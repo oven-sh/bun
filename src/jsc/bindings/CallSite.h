@@ -36,6 +36,13 @@ private:
     JSC::WriteBarrier<JSC::Unknown> m_thisValue;
     JSC::WriteBarrier<JSC::Unknown> m_function;
     JSC::WriteBarrier<JSC::Unknown> m_functionName;
+    JSC::WriteBarrier<JSC::Unknown> m_typeName;
+    JSC::WriteBarrier<JSC::Unknown> m_methodName;
+    JSC::WriteBarrier<JSC::JSString> m_displayName;
+    JSC::WriteBarrier<JSC::JSString> m_evalOrigin;
+    std::optional<uint64_t> m_promiseIndex;
+    bool m_isEngineBuiltin { false };
+    bool m_hasNamedItsSource { false };
     JSC::WriteBarrier<JSC::Unknown> m_sourceURL;
     OrdinalNumber m_lineNumber;
     OrdinalNumber m_columnNumber;
@@ -74,6 +81,13 @@ public:
     JSC::JSValue thisValue() const { return m_thisValue.get(); }
     JSC::JSValue function() const { return m_function.get(); }
     JSC::JSValue functionName() const { return m_functionName.get(); }
+    JSC::JSValue typeName() const { return m_typeName.get(); }
+    JSC::JSValue methodName() const { return m_methodName.get(); }
+    bool isEngineBuiltin() const { return m_isEngineBuiltin; }
+    bool hasNamedItsSource() const { return m_hasNamedItsSource; }
+    bool isNamedLikeV8() const { return !!m_displayName; }
+    JSC::JSString* evalOrigin() const { return m_evalOrigin.get(); }
+    std::optional<uint64_t> promiseIndex() const { return m_promiseIndex; }
     JSC::JSValue sourceURL() const { return m_sourceURL.get(); }
     OrdinalNumber lineNumber() const { return m_lineNumber; }
     OrdinalNumber columnNumber() const { return m_columnNumber; }
@@ -89,7 +103,7 @@ public:
     void setColumnNumber(OrdinalNumber columnNumber) { m_columnNumber = columnNumber; }
     void setSourceURL(JSC::VM& vm, JSC::JSString* sourceURL) { m_sourceURL.set(vm, this, sourceURL); }
 
-    void formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WTF::StringBuilder& sb);
+    void formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WTF::StringBuilder& sb, bool namesAnonymousFunctions = true);
 
 private:
     CallSite(JSC::VM& vm, JSC::Structure* structure)

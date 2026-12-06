@@ -1,6 +1,8 @@
 feature Tools "the Bun command line"
   entered-from command-line
   minimum 1000000
+  cxx-function V8 (^|\s)JSC::(rewordAsV8|describeAsV8|createErrorWithV8Message|\w+OfV8)\(
+  cxx-function V8ErrorMessagesInternal (^|\s)JSC::V8ErrorMessagesInternal::\w+\(
 
 feature Lint "bun lint"
   entered-from command-line

@@ -1822,8 +1822,9 @@ it("validates sigalgs on every secure context like Node's configSecureContext", 
 describe("sessionTimeout", () => {
   // SSLSession ::= SEQUENCE { ..., timeout [2] INTEGER, ..., ticketLifetimeHint [9] INTEGER OPTIONAL, ... }
   // BoringSSL folds a TLS 1.3 server's ticket lifetime into `timeout`; OpenSSL keeps it in the hint.
-  function sessionLifetime(der: Uint8Array) {
-    let pos = 0;
+  function sessionLifetime(der: Buffer) {
+    const prefix = "\0nodejs:tls:session:1\0".length;
+    let pos = prefix + 2 + der.readUInt16BE(prefix);
     function readHeader() {
       const tag = der[pos++];
       let length = der[pos++];

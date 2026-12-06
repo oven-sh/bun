@@ -566,6 +566,18 @@ describe.concurrent("Bun REPL", () => {
       expect(exitCode).toBe(0);
     });
 
+    test("an async throw from nextTick keeps the session alive", async () => {
+      const { stdout, stderr, exitCode } = await runRepl([
+        "process.nextTick(() => { throw new Error('from-tick') })",
+        "'REPL-SURVIVED:' + (7 * 6)",
+        ".exit",
+      ]);
+      const allOutput = stripAnsi(stdout + stderr);
+      expect(allOutput).toContain("from-tick");
+      expect(allOutput).toContain("REPL-SURVIVED:42");
+      expect(exitCode).toBe(1);
+    });
+
     test("a throwing inspect hook does not crash the loop", async () => {
       // format2 catches custom-inspect throws internally, but we verify no exception
       // leaks (BUN_JSC_validateExceptionChecks in CI) and the loop continues.
@@ -2098,7 +2110,7 @@ describe.concurrent("--interactive", () => {
         stderr: "pipe",
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect(stdout).toContain("Welcome to Bun");
+      expect(stdout).toContain("Welcome to Node.js");
       expect(stdout).toContain("> 2\n");
       expect(stderr).not.toContain("does not support a repl");
       expect(exitCode).toBe(0);
@@ -2149,7 +2161,7 @@ describe.concurrent("--interactive", () => {
         stderr: "pipe",
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect(stdout).toContain("Welcome to Bun");
+      expect(stdout).toContain("Welcome to Node.js");
       expect(stdout).toContain("> 2\n");
       expect(stderr).not.toContain("Missing script to execute");
       expect(exitCode).toBe(0);
@@ -2414,4 +2426,122 @@ describe.concurrent("node:repl prints a frozen thrown error and continues", () =
     },
     interactiveTimeout,
   );
+});
+
+test("node:repl previews run no code that has side effects", async () => {
+  const cases: [input: string, preview: string | null][] = [
+    ["1 + 1", "2"],
+    ["[3, 1, 2].map(x => x * 2).sort()", "[ 2, 4, 6 ]"],
+    ["pure(4)", "16"],
+    ["state.list.length", "0"],
+    ["util.inspect.name", "'inspect'"],
+    ["state.count++", null],
+    ["state.count = 5", null],
+    ["delete state.count", null],
+    ["bump()", null],
+    ["state.list.push(1)", null],
+    ["[1].map(bump)", null],
+    ["[1].forEach(x => state.list.push(x))", null],
+    ["state.getter", null],
+    ["`${state.text}`", null],
+    ["state.text + ''", null],
+    ["JSON.stringify(state.json)", null],
+    ["[...state.iterable]", null],
+    ["state.proxy.a", null],
+    ["Object.assign(state, { count: 9 })", null],
+    ["Array.prototype.push.call(state.list, 1)", null],
+    ["Reflect.apply(bump, null, [])", null],
+    ["new Promise(bump)", null],
+    ["state.sticky.exec('a')", null],
+    ["process.exit(9)", null],
+    ["fs.writeFileSync('x', '')", null],
+    ["while (true);", null],
+    ["new Map([[1, { a: [2] }]])", "Map(1) { 1 => { a: [Array] } }"],
+    ["shown.custom", null],
+    ["[shown.custom]", null],
+    ["shown.tagged", null],
+    ["shown.error", null],
+  ];
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const { PassThrough, Writable } = require("node:stream");
+        let written = "";
+        const output = new Writable({ write: (chunk, _, done) => ((written += chunk), done()) });
+        Object.assign(output, { isTTY: true, columns: 200 });
+        const server = require("node:repl").start({ input: new PassThrough(), output, terminal: true, useColors: false, prompt: "" });
+        server.write(\`
+          var state = { count: 0, list: [], sticky: /a/y }; util;
+          function pure(x) { return x * x }
+          function bump() { return state.count++ }
+          Object.defineProperty(state, "getter", { get: bump });
+          state.text = { toString: bump }; state.json = { toJSON: bump };
+          state.iterable = { [Symbol.iterator]() { bump(); return [][Symbol.iterator]() } };
+          state.proxy = new Proxy({}, { get: bump }); 0
+          var shown = { custom: { [util.inspect.custom]: bump }, tagged: { get [Symbol.toStringTag]() { return bump() } } };
+          shown.error = Object.defineProperty(new Error(), "message", { get: bump }); 0
+        \n\`);
+        const previews = ${JSON.stringify(cases.map(([input]) => input))}.map(input => {
+          server.write(input.slice(0, -1));
+          written = "";
+          server.write(input.slice(-1));
+          const shown = /\\n\\/\\/ ([^\\x1b]*)/.exec(written);
+          server.write("", { ctrl: true, name: "u" });
+          return shown && shown[1];
+        });
+        const { count, list, sticky } = server.context.state;
+        console.log(JSON.stringify({ previews, count, list, lastIndex: sticky.lastIndex }));
+        server.close();
+      `,
+    ],
+    env: { ...bunEnv, TERM: "xterm" },
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  expect(await proc.stdout.json()).toEqual({
+    previews: cases.map(([, preview]) => preview),
+    count: 0,
+    list: [],
+    lastIndex: 0,
+  });
+  expect(await proc.exited).toBe(0);
+});
+
+test.concurrent("node:repl with colors draws a pasted line once", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { PassThrough } = require("node:stream");
+      const input = new PassThrough(), output = new PassThrough();
+      let drawn = "";
+      output.write = text => (drawn += text);
+      require("node:repl").start({ input, output, terminal: true, useColors: true, preview: false });
+      for (const chunk of ["[11, 22", ", 33]\\n44;\\x1b[D55", "66\\x1b[201~"]) {
+        drawn = "";
+        input.write(chunk);
+        console.log(JSON.stringify(Bun.stripANSI(drawn)));
+      }
+      drawn = "";
+      input.write("77\\x1b");
+      setImmediate(() => {
+        console.log(JSON.stringify(Bun.stripANSI(drawn)));
+        process.exit();
+      });`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toMatchInlineSnapshot(`
+    ""> [11, 22"
+    "> [11, 22, 33]\\r\\n[ 11, 22, 33 ]\\n> > 44;> 4455;"
+    "> 445566;"
+    "> 44556677;"
+    "
+  `);
+  expect(exitCode).toBe(0);
 });

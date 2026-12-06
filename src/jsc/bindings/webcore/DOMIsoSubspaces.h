@@ -24,6 +24,7 @@ public:
     IsoSubspace* m_subspaceForNapiClass { nullptr };
     IsoSubspace* m_subspaceForJSSQLStatement { nullptr };
     IsoSubspace* m_subspaceForJSSQLDatabase { nullptr };
+    IsoSubspace* m_subspaceForNodeFFIDynamicLibrary { nullptr };
     IsoSubspace* m_subspaceForNodeSqliteDatabaseSync { nullptr };
     IsoSubspace* m_subspaceForNodeSqliteStatementSync { nullptr };
     IsoSubspace* m_subspaceForNodeSqliteStatementSyncIterator { nullptr };
@@ -163,6 +164,7 @@ public:
     IsoSubspace* m_subspaceForCookieMapIterator { nullptr };
 
     IsoSubspace* m_subspaceForDOMException { nullptr };
+    IsoSubspace* m_subspaceForQuotaExceededError { nullptr };
     IsoSubspace* m_subspaceForDOMURL { nullptr };
     IsoSubspace* m_subspaceForJSSign { nullptr };
     IsoSubspace* m_subspaceForJSVerify { nullptr };
@@ -179,6 +181,8 @@ public:
     IsoSubspace* m_subspaceForJSPrivateKeyObject { nullptr };
 
     IsoSubspace* m_subspaceForJSConnectionsList { nullptr };
+    IsoSubspace* m_subspaceForJSV8Serializer { nullptr };
+    IsoSubspace* m_subspaceForJSV8Deserializer { nullptr };
 };
 } // namespace WebCore
 

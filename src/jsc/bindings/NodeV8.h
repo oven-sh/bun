@@ -147,5 +147,9 @@ private:
 };
 
 JSC::JSValue createNodeV8Binding(JSC::JSGlobalObject* globalObject);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionSetHeapSnapshotNearHeapLimit);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionSetHeapProfileNearHeapLimit);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionGenerateHeapSnapshotWithNumericValues);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionGetHeapSizes);
 
 } // namespace Bun

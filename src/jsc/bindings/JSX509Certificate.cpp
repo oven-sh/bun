@@ -173,9 +173,15 @@ JSC_DEFINE_HOST_FUNCTION(x509CertificateConstructorConstruct, (JSGlobalObject * 
             return {};
         }
 
-        auto* functionGlobalObject = defaultGlobalObject(getFunctionRealm(globalObject, newTarget.getObject()));
+        // In Node this is a base class, so a `prototype` that is not an object falls back to Object.prototype.
+        JSValue prototype = newTarget.get(globalObject, vm.propertyNames->prototype);
         RETURN_IF_EXCEPTION(scope, {});
-        structure = InternalFunction::createSubclassStructure(globalObject, newTarget.getObject(), functionGlobalObject->m_JSX509CertificateClassStructure.get(functionGlobalObject));
+        if (!prototype.isObject()) {
+            auto* functionGlobalObject = getFunctionRealm(globalObject, newTarget.getObject());
+            RETURN_IF_EXCEPTION(scope, {});
+            prototype = functionGlobalObject->objectPrototype();
+        }
+        structure = zigGlobalObject->structureCache().emptyStructureForPrototypeFromBaseStructure(zigGlobalObject, asObject(prototype), structure);
         RETURN_IF_EXCEPTION(scope, {});
     }
 
@@ -698,7 +704,7 @@ JSValue JSX509Certificate::subjectAltName(JSGlobalObject* globalObject)
         return cached;
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSString* string = computeSubjectAltName(view(), globalObject);
+    JSString* string = computeSubjectAltName(view(), globalObject, false);
     RETURN_IF_EXCEPTION(scope, {});
     JSValue value = string ? JSValue(string) : jsNull();
     m_subjectAltName.set(vm, this, value);
@@ -765,7 +771,7 @@ __attribute__((minsize)) JSC::JSObject* JSX509Certificate::toLegacyObject(ncrypt
 
     // Set subjectaltname
     {
-        JSString* san = computeSubjectAltName(view, globalObject);
+        JSString* san = computeSubjectAltName(view, globalObject, true);
         RETURN_IF_EXCEPTION(scope, nullptr);
         Bun::putDirectNamed(vm, object, "subjectaltname"_s, san ? JSValue(san) : jsUndefined());
     }
@@ -975,9 +981,9 @@ JSC::JSObject* JSX509Certificate::toLegacyObject(JSGlobalObject* globalObject)
 
     // Set subjectaltname
     {
-        JSValue san = subjectAltName(globalObject);
+        JSString* san = computeSubjectAltName(view(), globalObject, true);
         RETURN_IF_EXCEPTION(scope, nullptr);
-        Bun::putDirectNamed(vm, object, "subjectaltname"_s, san.isString() ? san : jsUndefined());
+        Bun::putDirectNamed(vm, object, "subjectaltname"_s, san ? JSValue(san) : jsUndefined());
     }
 
     // Set infoAccess
@@ -1219,13 +1225,20 @@ JSValue JSX509Certificate::computeInfoAccess(ncrypto::X509View view, JSGlobalObj
     return object;
 }
 
-JSString* JSX509Certificate::computeSubjectAltName(ncrypto::X509View view, JSGlobalObject* globalObject)
+JSString* JSX509Certificate::computeSubjectAltName(ncrypto::X509View view, JSGlobalObject* globalObject, bool legacy)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto bio = view.getSubjectAltName();
+    bool hasExtension;
+    auto bio = view.getSubjectAltName(&hasExtension);
     if (!bio) {
+        if (!hasExtension)
+            return nullptr;
+        // A name that matches no host, so that checkServerIdentity() does not fall back to the common name.
+        if (legacy)
+            return jsNontrivialString(vm, "DNS:"_s);
+        Bun::ERR::CRYPTO_OPERATION_FAILED(scope, globalObject, "Failed to format subject alternative name"_s);
         return nullptr;
     }
 

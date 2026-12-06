@@ -835,6 +835,12 @@ impl SourceProvider for BundlerServices {
                 directory,
                 specifier: search.specifier.to_vec(),
                 is_require: search.kind == CodeImportKind::Require,
+                reason: match failure {
+                    CodeFailure::InvalidModuleSpecifier => Status::InvalidModuleSpecifier,
+                    CodeFailure::InvalidPackageTarget => Status::InvalidPackageTarget,
+                    CodeFailure::InvalidPackageConfiguration => Status::InvalidPackageConfiguration,
+                    _ => Status::PackagePathNotExported,
+                },
             });
         }
         found

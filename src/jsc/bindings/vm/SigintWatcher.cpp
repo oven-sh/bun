@@ -64,18 +64,8 @@ void SigintWatcher::install()
                 return;
             }
             ASSERT(success);
-            if (m_waiting.test_and_set()) {
-                m_waiting.clear();
-#if !OS(WINDOWS)
-                if (!signalInnermost()) {
-                    Bun__onPosixSignal(SIGINT);
-                }
-#else
-                signalInnermost();
-#endif
-            } else {
-                m_waiting.clear();
-            }
+            if (m_waiting.exchange(false))
+                dispatchSignal();
         }
     });
 }
@@ -103,9 +93,53 @@ void SigintWatcher::uninstall()
     }
 }
 
+void SigintWatcher::dispatchSignal()
+{
+    if (signalInnermost())
+        return;
+    if (m_startCount) {
+        m_hasPendingSignal = true;
+        return;
+    }
+#if !OS(WINDOWS)
+    Bun__onPosixSignal(SIGINT);
+#endif
+}
+
+// Not under m_receiversMutex: uninstall() joins the signal thread, which takes it in signalInnermost().
+void SigintWatcher::uninstallIfUnused(unsigned startCount)
+{
+    {
+        WTF::Locker lock(m_receiversMutex);
+        if (startCount || !m_receivers.isEmpty())
+            return;
+    }
+    uninstall();
+}
+
+void SigintWatcher::start()
+{
+    WTF::Locker transition(m_installMutex);
+    if (m_startCount++)
+        return;
+    m_hasPendingSignal = false;
+    install();
+}
+
+bool SigintWatcher::stop()
+{
+    WTF::Locker transition(m_installMutex);
+    if (!m_startCount)
+        return false;
+    uninstallIfUnused(m_startCount - 1);
+    m_startCount--;
+    bool wasNotDispatched = !m_installed && m_waiting.exchange(false);
+    return m_hasPendingSignal.exchange(false) || wasNotDispatched;
+}
+
 void SigintWatcher::signalReceived()
 {
-    if (!m_waiting.test_and_set()) {
+    if (!m_waiting.exchange(true)) {
         bool success = m_semaphore.signal();
         ASSERT(success);
     }
@@ -127,7 +161,6 @@ void SigintWatcher::registerReceiver(NodeVMRunTermination* receiver)
 void SigintWatcher::unregisterReceiver(NodeVMRunTermination* receiver)
 {
     WTF::Locker transition(m_installMutex);
-    bool nowEmpty;
     {
         WTF::Locker lock(m_receiversMutex);
         auto index = m_receivers.reverseFind(receiver);
@@ -135,11 +168,8 @@ void SigintWatcher::unregisterReceiver(NodeVMRunTermination* receiver)
         if (index == notFound)
             return;
         m_receivers.removeAt(index);
-        nowEmpty = m_receivers.isEmpty();
     }
-    // Not under m_receiversMutex: uninstall() joins the signal thread, which takes it in signalInnermost().
-    if (nowEmpty)
-        uninstall();
+    uninstallIfUnused(m_startCount);
 }
 
 SigintWatcher& SigintWatcher::get()
@@ -158,6 +188,22 @@ bool SigintWatcher::signalInnermost()
     receiver->setSigintReceived();
     receiver->vm().notifyNeedTermination();
     return true;
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionStartSigintWatchdog, (JSC::JSGlobalObject*, JSC::CallFrame*))
+{
+    SigintWatcher::get().start();
+    return JSC::JSValue::encode(JSC::jsBoolean(true));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionStopSigintWatchdog, (JSC::JSGlobalObject*, JSC::CallFrame*))
+{
+    return JSC::JSValue::encode(JSC::jsBoolean(SigintWatcher::get().stop()));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionWatchdogHasPendingSigint, (JSC::JSGlobalObject*, JSC::CallFrame*))
+{
+    return JSC::JSValue::encode(JSC::jsBoolean(SigintWatcher::get().hasPendingSignal()));
 }
 
 } // namespace Bun

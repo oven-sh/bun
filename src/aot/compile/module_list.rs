@@ -74,6 +74,7 @@ pub(super) fn collect_module_list(
         atoms: &loaded.atoms,
         aliases: Cfg {
             rewrite_jest_for_tests: runs_tests,
+            is_for_runtime: false,
         },
         input_of_file,
     };

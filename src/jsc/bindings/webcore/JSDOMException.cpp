@@ -30,6 +30,8 @@
 #include "JSDOMConvertStrings.h"
 #include "JSDOMGlobalObjectInlines.h"
 #include "JSDOMPrototype.h"
+#include <JavaScriptCore/ErrorInstanceInlines.h>
+#include <wtf/text/MakeString.h>
 
 namespace WebCore {
 using namespace JSC;
@@ -108,13 +110,7 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSDOMExceptionDOMConstru
 
     auto* structure = structureForNewTarget<DOMException>(lexicalGlobalObject, callFrame);
     RETURN_IF_EXCEPTION(throwScope, {});
-    auto object = DOMException::create(WTF::move(message), WTF::move(name));
-    if constexpr (IsExceptionOr<decltype(object)>)
-        RETURN_IF_EXCEPTION(throwScope, {});
-    static_assert(TypeOrExceptionOrUnderlyingType<decltype(object)>::isRef);
-    auto jsValue = toJSNewlyCreated<IDLInterface<DOMException>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, structure, WTF::move(object));
-    if constexpr (IsExceptionOr<decltype(object)>)
-        RETURN_IF_EXCEPTION(throwScope, {});
+    JSValue jsValue = JSDOMException::create(structure, castedThis->globalObject(), DOMException::create(WTF::move(message), WTF::move(name)), asObject(callFrame->newTarget()));
     if (!cause.isEmpty()) {
         jsValue.getObject()->putDirect(vm, vm.propertyNames->cause, cause, JSC::PropertyAttribute::DontEnum | 0);
     }
@@ -134,9 +130,9 @@ template<> void JSDOMExceptionDOMConstructor::initializeProperties(VM& vm, JSDOM
 
 static const HashTableValue JSDOMExceptionPrototypeTableValues[] = {
     { "constructor"_s, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum), NoIntrinsic, { HashTableValue::GetterSetterType, JSDOMExceptionPrototype::constructorGetter, 0 } },
-    { "code"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::DOMAttribute), NoIntrinsic, { HashTableValue::GetterSetterType, jsDOMException_code, 0 } },
-    { "name"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::DOMAttribute), NoIntrinsic, { HashTableValue::GetterSetterType, jsDOMException_name, 0 } },
-    { "message"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::DOMAttribute), NoIntrinsic, { HashTableValue::GetterSetterType, jsDOMException_message, 0 } },
+    { "code"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsDOMException_code, 0 } },
+    { "name"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsDOMException_name, 0 } },
+    { "message"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsDOMException_message, 0 } },
     { "INDEX_SIZE_ERR"_s, JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::ConstantInteger, NoIntrinsic, { HashTableValue::ConstantType, 1 } },
     { "DOMSTRING_SIZE_ERR"_s, JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::ConstantInteger, NoIntrinsic, { HashTableValue::ConstantType, 2 } },
     { "HIERARCHY_REQUEST_ERR"_s, JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::ConstantInteger, NoIntrinsic, { HashTableValue::ConstantType, 3 } },
@@ -175,6 +171,82 @@ template<> void JSDOMExceptionPrototype::finishCreation(VM& vm)
 
 const ClassInfo JSDOMException::s_info = { "DOMException"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSDOMException) };
 
+JSDOMException::JSDOMException(VM& vm, Structure* structure, Ref<DOMException>&& impl)
+    : Base(vm, structure, ErrorType::Error)
+    , m_wrapped(WTF::move(impl))
+{
+}
+
+JSDOMException* JSDOMException::create(Structure* structure, JSDOMGlobalObject* globalObject, Ref<DOMException>&& impl, JSObject* newTarget)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto* exception = new (NotNull, allocateCell<JSDOMException>(vm)) JSDOMException(vm, structure, WTF::move(impl));
+    exception->finishCreation(vm, newTarget);
+    return exception;
+}
+
+void JSDOMException::finishCreation(VM& vm, JSObject* newTarget)
+{
+    JSCell* subclassCaller = newTarget && newTarget != vm.topCallFrame->jsCallee() ? newTarget : nullptr;
+    Base::finishCreation(vm, String(), JSValue(), nullptr, TypeNothing, !newTarget, subclassCaller);
+    if (!m_returnAddresses && (!m_stackTrace || m_stackTrace->isEmpty()))
+        putDirect(vm, vm.propertyNames->stack, jsString(vm, stackHeader()), static_cast<unsigned>(PropertyAttribute::DontEnum));
+}
+
+Structure* JSDOMException::createStructure(VM& vm, JSGlobalObject* globalObject, JSValue prototype)
+{
+    return Bun::createClassStructure(vm, globalObject, prototype, TypeInfo(ErrorInstanceType, StructureFlags), info());
+}
+
+// Runs at the end of a collection too, so it allocates no cell.
+static String ownStringProperty(const JSObject* object, PropertyName name)
+{
+    unsigned attributes;
+    PropertyOffset offset = object->structure()->getConcurrently(name.uid(), attributes);
+    if (!isValidOffset(offset))
+        return {};
+    auto* string = dynamicDowncast<JSString>(object->getDirect(offset));
+    return string ? String(string->tryGetValueImpl()) : String();
+}
+
+String JSDOMException::nameForDisplay() const
+{
+    String name = ownStringProperty(this, vm().propertyNames->name);
+    return name.isNull() ? wrapped().name() : name;
+}
+
+String JSDOMException::messageForDisplay() const
+{
+    String message = ownStringProperty(this, vm().propertyNames->message);
+    return message.isNull() ? wrapped().message() : message;
+}
+
+String JSDOMException::stackHeader() const
+{
+    String name = nameForDisplay();
+    String message = messageForDisplay();
+    String header = tryMakeString(name, name.isEmpty() || message.isEmpty() ? ""_s : ": "_s, message);
+    return header.isNull() ? message : header;
+}
+
+void JSDOMException::setStack(VM& vm, const String& stack)
+{
+    setErrorInfoForEmbedderError({}, {}, {});
+    putDirect(vm, vm.propertyNames->stack, stack.isNull() ? jsUndefined() : jsString(vm, stack), static_cast<unsigned>(PropertyAttribute::DontEnum));
+}
+
+void JSDOMException::reconcileWeakReferencesAtGCEnd(VM& vm, CollectionScope collectionScope)
+{
+    Base::reconcileWeakReferencesAtGCEnd(vm, collectionScope);
+    if (!m_stackStringIsFramesOnly || m_errorInfoMaterialized)
+        return;
+    String header = stackHeader();
+    String stack = tryMakeString(header, m_stackString);
+    Locker locker { cellLock() };
+    m_stackString = stack.isNull() ? header : stack;
+    m_stackStringIsFramesOnly = false;
+}
+
 JSObject* JSDOMException::createPrototype(VM& vm, JSDOMGlobalObject& globalObject)
 {
     return JSDOMExceptionPrototype::create(vm, globalObject, globalObject.errorPrototype());
@@ -195,7 +267,7 @@ static inline JSValue jsDOMException_codeGetter(JSGlobalObject& lexicalGlobalObj
 
 JSC_DEFINE_CUSTOM_GETTER(jsDOMException_code, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName attributeName))
 {
-    return IDLAttribute<JSDOMException>::get<jsDOMException_codeGetter, CastedThisErrorBehavior::Assert>(*lexicalGlobalObject, thisValue, attributeName);
+    return IDLAttribute<JSDOMException>::getOrThrowInvalidThis<jsDOMException_codeGetter>(*lexicalGlobalObject, thisValue, attributeName);
 }
 
 static inline JSValue jsDOMException_nameGetter(JSGlobalObject& lexicalGlobalObject, JSDOMException& thisObject)
@@ -208,7 +280,7 @@ static inline JSValue jsDOMException_nameGetter(JSGlobalObject& lexicalGlobalObj
 
 JSC_DEFINE_CUSTOM_GETTER(jsDOMException_name, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName attributeName))
 {
-    return IDLAttribute<JSDOMException>::get<jsDOMException_nameGetter, CastedThisErrorBehavior::Assert>(*lexicalGlobalObject, thisValue, attributeName);
+    return IDLAttribute<JSDOMException>::getOrThrowInvalidThis<jsDOMException_nameGetter>(*lexicalGlobalObject, thisValue, attributeName);
 }
 
 static inline JSValue jsDOMException_messageGetter(JSGlobalObject& lexicalGlobalObject, JSDOMException& thisObject)
@@ -221,7 +293,25 @@ static inline JSValue jsDOMException_messageGetter(JSGlobalObject& lexicalGlobal
 
 JSC_DEFINE_CUSTOM_GETTER(jsDOMException_message, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName attributeName))
 {
-    return IDLAttribute<JSDOMException>::get<jsDOMException_messageGetter, CastedThisErrorBehavior::Assert>(*lexicalGlobalObject, thisValue, attributeName);
+    return IDLAttribute<JSDOMException>::getOrThrowInvalidThis<jsDOMException_messageGetter>(*lexicalGlobalObject, thisValue, attributeName);
 }
 
 }
+
+namespace Bun {
+
+WTF::String sanitizedErrorName(JSC::JSGlobalObject* globalObject, JSC::ErrorInstance* error)
+{
+    if (auto* exception = dynamicDowncast<WebCore::JSDOMException>(error))
+        return exception->nameForDisplay();
+    return error->sanitizedNameString(globalObject);
+}
+
+WTF::String sanitizedErrorMessage(JSC::JSGlobalObject* globalObject, JSC::ErrorInstance* error)
+{
+    if (auto* exception = dynamicDowncast<WebCore::JSDOMException>(error))
+        return exception->messageForDisplay();
+    return error->sanitizedMessageString(globalObject);
+}
+
+} // namespace Bun

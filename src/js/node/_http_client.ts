@@ -22,7 +22,8 @@ const {
   prepareError,
   kSkipPendingData,
 } = require("node:_http_common");
-const { kUniqueHeaders, parseUniqueHeadersOption, OutgoingMessage } = require("node:_http_outgoing");
+const { detachAbortSignal } = require("node:_http_incoming");
+const { kHighWaterMark, kUniqueHeaders, parseUniqueHeadersOption, OutgoingMessage } = require("node:_http_outgoing");
 const Agent = require("node:_http_agent");
 const { isURL, urlToHttpOptions } = require("internal/url");
 const {
@@ -32,7 +33,13 @@ const {
   checkShouldUseProxy,
   kPerRequestCheckServerIdentity,
 } = require("internal/http");
-const { validateInteger, validateBoolean, validateString, validateOneOf } = require("internal/validators");
+const {
+  validateInteger,
+  validateBoolean,
+  validateString,
+  validateOneOf,
+  validatePort,
+} = require("internal/validators");
 const { getTimerDuration } = require("internal/timers");
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
 const finished = require("internal/streams/end-of-stream");
@@ -73,6 +80,8 @@ const INVALID_PATH_REGEX = /[^\u0021-\u00ff]/;
 let perRequestCheckServerIdentityIndex = 0;
 const kError = Symbol("kError");
 const kPath = Symbol("kPath");
+const kAuthority = Symbol("kAuthority");
+const kProxyRewrittenToAbsolute = Symbol("kProxyRewrittenToAbsolute");
 // Chunks queued while parser.execute() is already running on this socket
 // (undefined when no execute() is in progress).
 const kPendingParserData = Symbol("kPendingParserData");
@@ -109,15 +118,122 @@ function closeRequest(req) {
   req.emit("close");
 }
 
+function getHostFromHeaderArray(headers) {
+  let host;
+  const isPairs = headers.length > 0 && ArrayIsArray(headers[0]);
+  if (isPairs) {
+    for (let i = 0; i < headers.length; i++) {
+      const entry = headers[i];
+      if (!ArrayIsArray(entry)) {
+        throw $ERR_INVALID_ARG_VALUE(
+          `options.headers[${i}]`,
+          typeof entry,
+          "must be an array when headers is passed as an array of pairs",
+        );
+      }
+      if (`${entry[0]}`.toLowerCase() === "host") {
+        if (host !== undefined) {
+          throw $ERR_INVALID_ARG_VALUE("options.headers", "(redacted)", "must not contain duplicate Host headers");
+        }
+        host = `${entry[1]}`;
+      }
+    }
+  } else {
+    for (let i = 0; i + 1 < headers.length; i += 2) {
+      if (`${headers[i]}`.toLowerCase() === "host") {
+        if (host !== undefined) {
+          throw $ERR_INVALID_ARG_VALUE("options.headers", "(redacted)", "must not contain duplicate Host headers");
+        }
+        host = `${headers[i + 1]}`;
+      }
+    }
+  }
+  return host;
+}
+
+function authoritiesMatch(canonicalHost, hostFromHeader) {
+  let parsed;
+  try {
+    parsed = new URL(`http://${hostFromHeader}`);
+  } catch {
+    return false;
+  }
+  if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+    return false;
+  }
+  return parsed.host === canonicalHost;
+}
+
+function validateRequestAuthority(pathOption, proxyAuthority, userHostHeader, headerArray) {
+  validatePort(proxyAuthority.port, "options.port", true);
+  pathOption = `${pathOption}`;
+  const requestBase = new URL(`http://${proxyAuthority.host}`);
+  requestBase.port = proxyAuthority.port;
+  const authority = requestBase.host;
+
+  const result: { requestBase: URL; requestURL?: URL } = { requestBase };
+  if (headerArray !== undefined) {
+    const host = getHostFromHeaderArray(headerArray);
+    if (host !== undefined && host !== authority) {
+      throw $ERR_INVALID_ARG_VALUE("Host in options.headers", host, `must match the request authority (${authority})`);
+    }
+  } else if (userHostHeader !== undefined) {
+    if (!authoritiesMatch(authority, userHostHeader)) {
+      throw $ERR_INVALID_ARG_VALUE(
+        "Host in options.headers",
+        userHostHeader,
+        `must match the request authority (${authority})`,
+      );
+    }
+  }
+
+  let requestURL;
+  let isAbsoluteForm = false;
+  try {
+    requestURL = new URL(pathOption);
+    isAbsoluteForm = true;
+  } catch {
+    if (pathOption.charCodeAt(0) !== 0x2f) {
+      throw $ERR_INVALID_ARG_VALUE("options.path", pathOption, "must be in absolute-form or start with /");
+    }
+    requestURL = new URL(requestBase.origin + pathOption);
+  }
+  result.requestURL = requestURL;
+  if (!isAbsoluteForm) {
+    return result;
+  }
+
+  if (requestURL.username || requestURL.password) {
+    requestURL.username = "";
+    requestURL.password = "";
+    throw $ERR_INVALID_ARG_VALUE(
+      "options.path",
+      requestURL.href,
+      "must not contain userinfo, use options.auth instead",
+    );
+  }
+
+  const { protocol } = requestURL;
+  if (protocol !== "http:") {
+    throw $ERR_INVALID_ARG_VALUE("options.path", protocol, "must use http: scheme when specified as an absolute URL");
+  }
+
+  if (authority !== requestURL.host) {
+    throw $ERR_INVALID_ARG_VALUE("options.path", requestURL, `must match the request authority (${authority})`);
+  }
+
+  return result;
+}
+
 // When proxying a HTTP request, the following needs to be done:
-// https://datatracker.ietf.org/doc/html/rfc7230#section-5.3.2
+// https://datatracker.ietf.org/doc/html/rfc9112#section-3.2.2
 // 1. Rewrite the request path to absolute-form.
 // 2. Add proxy-connection and proxy-authorization headers appropriately.
 //
 // This function checks whether the request should be rewritten for proxying
 // and modifies the headers as well as req.path if necessary.
 // The handling of the proxy server connection is done in createConnection.
-function rewriteForProxiedHttp(req, reqOptions) {
+function rewriteForProxiedHttp(req, reqOptions, proxyAuthority, userHostHeader?, headerArray?) {
   if (req._header) {
     $debug("request._header is already sent, skipping rewriteForProxiedHttp", reqOptions);
     return false;
@@ -133,6 +249,20 @@ function rewriteForProxiedHttp(req, reqOptions) {
   if (!shouldUseProxy) {
     return false;
   }
+  // Per RFC 9112 Section 3.2.2, CONNECT and OPTIONS * requests are not rewritten.
+
+  let requestURL;
+  const { method, path } = req;
+  if (method !== "CONNECT" && !(method === "OPTIONS" && path === "*")) {
+    const result = validateRequestAuthority(path, proxyAuthority, userHostHeader, headerArray);
+    if (headerArray === undefined) {
+      const currentHost = req.getHeader("host");
+      const { host } = result.requestBase;
+      if (currentHost !== undefined && currentHost !== host) req.setHeader("Host", host);
+    }
+    requestURL = result.requestURL;
+  }
+
   // Add proxy headers.
   const { auth } = agent[kProxyConfig];
   if (auth) {
@@ -144,16 +274,10 @@ function rewriteForProxiedHttp(req, reqOptions) {
     req.setHeader("proxy-connection", "close");
   }
 
-  // Convert the path to absolute-form.
-  // https://datatracker.ietf.org/doc/html/rfc7230#section-5.3.2
-  const requestHost = req.getHeader("host") || "localhost";
-  const requestBase = `http://${requestHost}`;
-  const requestURL = new URL(req.path, requestBase);
-  const reqOptionsPort = reqOptions.port;
-  if (reqOptionsPort) {
-    requestURL.port = reqOptionsPort;
+  if (requestURL !== undefined) {
+    req.path = requestURL.href;
+    req[kProxyRewrittenToAbsolute] = true;
   }
-  req.path = requestURL.href;
   return true;
 }
 
@@ -176,12 +300,15 @@ function ClientRequest(input?, options?, cb?): void {
   }
   OutgoingMessage.$call(this);
 
+  let pathIsFromURL = false;
   if (typeof input === "string") {
     const urlStr = input;
     input = urlToHttpOptions(new URL(urlStr));
+    pathIsFromURL = true;
   } else if (isURL(input)) {
     // url.URL instance
     input = urlToHttpOptions(input);
+    pathIsFromURL = true;
   } else {
     cb = options;
     options = input;
@@ -192,8 +319,16 @@ function ClientRequest(input?, options?, cb?): void {
     cb = options;
     options = input || kEmptyObject;
   } else {
+    const hasPathOverride = pathIsFromURL && options != null && Object.hasOwn(options, "path");
+    if (hasPathOverride) {
+      pathIsFromURL = false;
+    }
+
     options = ObjectAssign({ __proto__: null }, input, options);
   }
+
+  const { highWaterMark } = options;
+  if (highWaterMark != null) this[kHighWaterMark] = highWaterMark;
 
   let agent = options.agent;
   const defaultAgent = options._defaultAgent || Agent.globalAgent;
@@ -315,7 +450,12 @@ function ClientRequest(input?, options?, cb?): void {
 
   this.joinDuplicateHeaders = joinDuplicateHeaders;
 
-  this[kPath] = options.path || "/";
+  let path = options.path || "/";
+  if (method === "CONNECT" && pathIsFromURL && path[0] === "/") {
+    path = path.slice(1) || "/";
+  }
+
+  this[kPath] = path;
   if (cb) {
     this.once("response", cb);
   }
@@ -343,6 +483,7 @@ function ClientRequest(input?, options?, cb?): void {
   this.reusedSocket = false;
   this.host = host;
   this.protocol = protocol;
+  this[kProxyRewrittenToAbsolute] = false;
 
   // node's domain integration attaches every EventEmitter created inside
   // domain.run() to that domain via async context propagation. Capture the
@@ -367,6 +508,21 @@ function ClientRequest(input?, options?, cb?): void {
     }
   }
 
+  let hostHeaderFromOptions = host;
+  const posColon = hostHeaderFromOptions.indexOf(":");
+  if (
+    posColon !== -1 &&
+    hostHeaderFromOptions.includes(":", posColon + 1) &&
+    hostHeaderFromOptions.charCodeAt(0) !== 91 /* '[' */
+  ) {
+    hostHeaderFromOptions = `[${hostHeaderFromOptions}]`;
+  }
+  const proxyAuthority = { host: hostHeaderFromOptions, port };
+
+  if (port && +port !== defaultPort) {
+    hostHeaderFromOptions += ":" + port;
+  }
+  this[kAuthority] = hostHeaderFromOptions;
   const optionsHeaders = options.headers;
   const headersArray = ArrayIsArray(optionsHeaders);
   if (!headersArray) {
@@ -380,20 +536,10 @@ function ClientRequest(input?, options?, cb?): void {
       }
     }
 
+    const userHostHeader = this.getHeader("host");
+
     if (host && !this.getHeader("host") && setHost) {
-      let hostHeader = host;
-
-      // For the Host header, ensure that IPv6 addresses are enclosed
-      // in square brackets, as defined by URI formatting
-      // https://tools.ietf.org/html/rfc3986#section-3.2.2
-      const posColon = hostHeader.indexOf(":");
-      if (posColon !== -1 && hostHeader.includes(":", posColon + 1) && hostHeader.charCodeAt(0) !== 91 /* '[' */) {
-        hostHeader = `[${hostHeader}]`;
-      }
-
-      if (port && +port !== defaultPort) {
-        hostHeader += ":" + port;
-      }
+      const hostHeader = method === "CONNECT" && options.path ? String(this.path) : hostHeaderFromOptions;
       this.setHeader("Host", hostHeader);
     }
 
@@ -407,13 +553,13 @@ function ClientRequest(input?, options?, cb?): void {
         throw $ERR_HTTP_HEADERS_SENT("render");
       }
 
-      rewriteForProxiedHttp(this, optsWithoutSignal);
+      rewriteForProxiedHttp(this, optsWithoutSignal, proxyAuthority, userHostHeader);
       this._storeHeader(this.method + " " + this.path + " HTTP/1.1\r\n", this[kOutHeaders]);
     } else {
-      rewriteForProxiedHttp(this, optsWithoutSignal);
+      rewriteForProxiedHttp(this, optsWithoutSignal, proxyAuthority, userHostHeader);
     }
   } else {
-    rewriteForProxiedHttp(this, optsWithoutSignal);
+    rewriteForProxiedHttp(this, optsWithoutSignal, proxyAuthority, undefined, optionsHeaders);
     this._storeHeader(this.method + " " + this.path + " HTTP/1.1\r\n", optionsHeaders);
   }
 
@@ -492,7 +638,7 @@ ClientRequest.prototype._finish = function _finish() {
       detail: {
         req: {
           method: this.method,
-          url: `${this.protocol}//${this.host}${this.path}`,
+          url: this[kProxyRewrittenToAbsolute] ? this.path : `${this.protocol}//${this[kAuthority]}${this.path}`,
           headers: typeof this.getHeaders === "function" ? this.getHeaders() : {},
         },
       },
@@ -535,6 +681,10 @@ ClientRequest.prototype.destroy = function destroy(err) {
   const res = this.res;
   if (res) {
     res._dump();
+  }
+
+  if (this.writableFinished && this.res?.complete) {
+    return this;
   }
 
   this[kError] = err;
@@ -580,7 +730,7 @@ function socketCloseListenerInner() {
   if (res) {
     // Socket closed before we emitted 'end' below.
     if (!res.complete) {
-      res.destroy(new ConnResetException("aborted"));
+      res.destroy(new ConnResetException("aborted", req[kError] ? { cause: req[kError] } : undefined));
     }
     closeRequest(req);
     if (!res.aborted && res.readable) {
@@ -623,6 +773,7 @@ function socketErrorListenerInner(err) {
     // and we need to make sure we don't double-fire the error event.
     socket._hadError = true;
     emitErrorEvent(req, err);
+    req[kError] ||= err;
   }
 
   const parser = socket.parser;
@@ -924,6 +1075,8 @@ function responseKeepAlive(req) {
 function responseOnEnd() {
   const req = this.req;
   const socket = req.socket;
+
+  detachAbortSignal(this);
 
   if (socket) {
     if (req.timeoutCb) socket.removeListener("timeout", emitRequestTimeout);

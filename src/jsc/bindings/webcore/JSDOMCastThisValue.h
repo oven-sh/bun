@@ -40,6 +40,16 @@ enum class CastedThisErrorBehavior : uint8_t {
     Assert,
 };
 
+enum class ReceiverUse : uint8_t {
+    Get,
+    Set,
+    Call,
+};
+
+// A class that words the error for a receiver that is no instance by itself.
+template<typename JSClass>
+concept HasReceiverError = requires { &JSClass::throwReceiverError; };
+
 template<class JSClass>
 JSClass* castThisValue(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue thisValue)
 {

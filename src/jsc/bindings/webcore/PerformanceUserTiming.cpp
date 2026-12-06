@@ -26,12 +26,15 @@
 
 #include "config.h"
 #include "PerformanceUserTiming.h"
+#include "BunClientData.h"
 
 #include "MessagePort.h"
 #include "PerformanceMarkOptions.h"
 #include "PerformanceMeasureOptions.h"
 #include "SerializedScriptValue.h"
 #include <JavaScriptCore/JSCJSValueInlines.h>
+
+extern "C" double Bun__nodeTimingMilestone(void* bunVM, uint32_t index);
 
 namespace WebCore {
 
@@ -109,6 +112,13 @@ ExceptionOr<double> PerformanceUserTiming::convertMarkToTimestamp(const String& 
     auto iterator = m_marksMap.find(mark);
     if (iterator != m_marksMap.end())
         return iterator->value.last()->startTime();
+
+    // In the order of `Milestone` in src/jsc/node_timing.rs.
+    static constexpr ASCIILiteral nodeMilestones[] = { "nodeStart"_s, "v8Start"_s, "environment"_s, "bootstrapComplete"_s, "loopStart"_s, "loopExit"_s };
+    for (uint32_t i = 0; i < std::size(nodeMilestones); i++) {
+        if (mark == nodeMilestones[i])
+            return Bun__nodeTimingMilestone(bunVM(m_performance.scriptExecutionContext()->vm()), i);
+    }
 
     // `mark` comes from JS. Past `String::MaxLength`, `makeString` calls `CRASH()` and `tryMakeString` returns null.
     auto message = tryMakeString("No mark named '"_s, mark, "' exists"_s);

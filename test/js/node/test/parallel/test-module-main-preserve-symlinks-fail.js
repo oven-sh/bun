@@ -12,7 +12,7 @@ for (const args of flags) {
     try {
       execFileSync(node, args.concat(entryPoint));
     } catch (e) {
-      assert(e.toString().match(/not found/));
+      assert(e.toString().match(/Error: Cannot find module/));
       continue;
     }
     assert.fail('Executing node with inexistent entry point should ' +

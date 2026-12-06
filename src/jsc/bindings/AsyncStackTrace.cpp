@@ -13,6 +13,7 @@
 #include <JavaScriptCore/Interpreter.h>
 #include <JavaScriptCore/JSAsyncFunctionGenerator.h>
 #include <JavaScriptCore/JSCInlines.h>
+#include <JavaScriptCore/JSFunctionWithFields.h>
 #include <JavaScriptCore/JSPromiseReaction.h>
 #include <JavaScriptCore/Options.h>
 #include <JavaScriptCore/StackFrame.h>
@@ -171,6 +172,12 @@ static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, 
                 return nullptr;
             if (auto* generator = unwrapGeneratorFromContext(JSC::JSPromiseReaction::tryGetContext(reaction)))
                 return generator;
+            // `return promise` calls then(resolve, reject) once a promise hook was set or `then` was replaced.
+            JSC::JSFunctionWithFields* reject = nullptr;
+            if (auto* full = dynamicDowncast<JSC::JSFullPromiseReaction>(reaction); full && dynamicCastValue(full->onRejected(), &reject)) {
+                if (dynamicCastValue(reject->getField(JSC::JSFunctionWithFields::Field::ResolvingPromise), &p))
+                    continue;
+            }
             // No generator in context — follow the thenable chain to the
             // promise this reaction resolves/rejects.
             if (!dynamicCastValue(reaction->promise(), &p))
@@ -211,6 +218,8 @@ static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, 
         } else {
             results.append(JSC::StackFrame(vm, owner, asyncFunction, /* isAsyncFrame */ true));
         }
+        if (JSC::Options::useReceiverInStackTrace()) [[unlikely]]
+            results.last().setThisValue(vm, owner, generator->internalField(JSC::JSAsyncFunctionGenerator::Field::This).get());
     };
 
     JSC::JSAsyncFunctionGenerator* gen = getAwaitingGenerator(promise);

@@ -131,6 +131,14 @@ pub struct NqVtable<Owner = c_void, ConnCtx = c_void, StreamCtx = c_void> {
     ),
     pub on_origin:
         unsafe extern "C" fn(conn_ctx: &ConnCtx, chunk: *const u8, len: usize, fin: c_int),
+    pub on_h3_settings: extern "C" fn(
+        conn_ctx: &ConnCtx,
+        max_field_section_size: u64,
+        qpack_max_table_capacity: u64,
+        qpack_blocked_streams: u64,
+        enable_connect_protocol: c_int,
+        h3_datagram: c_int,
+    ),
     pub lookup_cert: extern "C" fn(
         owner: Option<&Owner>,
         local: *const sockaddr,
@@ -176,7 +184,7 @@ unsafe extern "C" {
     fn lsquic_conn_abort_error(
         c: *mut lsquic_conn,
         is_app: c_int,
-        code: c_uint,
+        code: u64,
         reason: *const c_char,
     );
     pub fn lsquic_conn_get_info(c: *mut lsquic_conn, info: *mut ConnInfo) -> c_int;
@@ -242,12 +250,14 @@ unsafe extern "C" {
     fn us_nq_settings_set_max_udp_payload_size_rx(s: *mut lsquic_engine_settings, v: u16);
     fn us_nq_settings_set_datagrams(s: *mut lsquic_engine_settings, v: c_int);
     fn us_nq_settings_set_h3_datagram(s: *mut lsquic_engine_settings, v: c_int);
+    fn us_nq_settings_set_ext_http_prio(s: *mut lsquic_engine_settings, v: c_int);
     fn us_nq_settings_set_send_prst(s: *mut lsquic_engine_settings, v: c_int);
     fn us_nq_settings_set_honor_prst(s: *mut lsquic_engine_settings, v: c_int);
     fn us_nq_settings_set_sreset_burst(s: *mut lsquic_engine_settings, v: c_uint);
     fn us_nq_settings_set_sreset_rate(s: *mut lsquic_engine_settings, v: f64);
     fn us_nq_settings_set_h3_connect_protocol(s: *mut lsquic_engine_settings, v: c_int);
     pub fn us_nq_settings_set_preferred_address(s: *mut lsquic_engine_settings, addr: *const u8);
+    safe fn lsquic_engine_verneg_count(e: &lsquic_engine) -> u64;
     safe fn lsquic_engine_sreset_stats(e: &lsquic_engine, sent: &mut u64, limited: &mut u64);
     fn us_nq_settings_set_max_datagram_frame_size(s: *mut lsquic_engine_settings, v: u16);
     fn us_nq_settings_set_max_h3_header_pairs(s: *mut lsquic_engine_settings, v: u16);
@@ -359,6 +369,7 @@ settings_setters! {
     max_udp_payload_size_rx => us_nq_settings_set_max_udp_payload_size_rx : u16,
     datagrams => us_nq_settings_set_datagrams : c_int,
     h3_datagram => us_nq_settings_set_h3_datagram : c_int,
+    ext_http_prio => us_nq_settings_set_ext_http_prio : c_int,
     send_prst => us_nq_settings_set_send_prst : c_int,
     honor_prst => us_nq_settings_set_honor_prst : c_int,
     sreset_burst => us_nq_settings_set_sreset_burst : c_uint,
@@ -401,6 +412,10 @@ impl EngineCell {
             unsafe { lsquic_engine_cid_in_use(e, cid.as_ptr(), cid.len()) != 0 }
         })
     }
+    /// The Version Negotiation packets that were sent.
+    pub fn verneg_count(&self) -> Option<u64> {
+        Some(lsquic_engine_verneg_count(self.engine()?))
+    }
     /// The stateless resets that were sent, and those that the rate limit held back.
     pub fn sreset_stats(&self) -> Option<(u64, u64)> {
         let engine = self.engine()?;
@@ -435,7 +450,7 @@ impl MiniConn {
         unsafe { lsquic_conn_set_ctx(self.0.as_ptr(), core::ptr::null_mut()) }
     }
     /// Makes the conn skip its TLS handshake and answer with a transport CONNECTION_CLOSE.
-    pub fn refuse(&self, code: c_uint) {
+    pub fn refuse(&self, code: u64) {
         // SAFETY: as above.
         unsafe { lsquic_conn_abort_error(self.0.as_ptr(), 0, code, core::ptr::null()) }
     }
@@ -443,6 +458,10 @@ impl MiniConn {
     pub fn sockaddrs(self) -> (PathAddr, PathAddr) {
         // SAFETY: as above.
         unsafe { self.0.as_ref() }.sockaddrs()
+    }
+    /// Those of the ClientHello, once TLS has parsed it.
+    pub fn peer_transport_params(self) -> Option<NqTransportParams> {
+        Conn(self.0).peer_transport_params()
     }
 }
 
@@ -480,7 +499,7 @@ impl Conn {
         // SAFETY: as above.
         unsafe { lsquic_conn_abort_silent(self.0.as_ptr()) }
     }
-    pub fn abort_error(&self, is_app: bool, code: c_uint, reason: &core::ffi::CStr) {
+    pub fn abort_error(&self, is_app: bool, code: u64, reason: &core::ffi::CStr) {
         // SAFETY: as above; `reason` is NUL-terminated by construction.
         unsafe { lsquic_conn_abort_error(self.0.as_ptr(), is_app as c_int, code, reason.as_ptr()) }
     }

@@ -41,6 +41,8 @@ public:
     unsigned detachesParserAfterRead : 1 = 0;
     /* Set by onClose() for the peerEnded / closeError getters: the peer's FIN, the error of a failed read. */
     unsigned peer_ended : 1 = 0;
+    /* Set by onClose(). A socket that is shut down gets no writable event for its last bytes. */
+    unsigned drainedAtClose : 1 = 0;
     int closeReadError = 0;
     /* req.socket._handle, a NewSocket<SSL> in src/runtime/socket/node_http_socket.rs. This holds the connection's ref on it. */
     void* m_socketHandle = nullptr;

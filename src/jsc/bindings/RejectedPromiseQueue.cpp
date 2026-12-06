@@ -23,8 +23,9 @@ NEVER_INLINE void RejectedPromiseQueue::makeRoom()
         m_entries.reserveCapacity(std::max<size_t>(16, capacity * 2));
 }
 
-void RejectedPromiseQueue::markReported(JSC::JSGlobalObject* owner, JSC::JSPromise* promise)
+void RejectedPromiseQueue::markReported(JSC::JSGlobalObject* owner, JSC::JSPromise* promise, uint32_t id)
 {
+    m_idBeingReported = id;
     JSC::VM& vm = owner->vm();
     JSC::JSWeakSet* reported = m_reported.get();
     if (!reported) {
@@ -35,7 +36,7 @@ void RejectedPromiseQueue::markReported(JSC::JSGlobalObject* owner, JSC::JSPromi
     reported->add(vm, promise);
 }
 
-void RejectedPromiseQueue::drainTo(JSC::JSCell* owner, JSC::MarkedArgumentBuffer& promises, JSC::MarkedArgumentBuffer& rejectionOwners)
+void RejectedPromiseQueue::drainTo(JSC::JSCell* owner, JSC::MarkedArgumentBuffer& promises, JSC::MarkedArgumentBuffer& rejectionOwners, JSC::MarkedArgumentBuffer& asyncContexts, WTF::Vector<uint32_t>& ids)
 {
     WTF::Locker locker { owner->cellLock() };
     for (Entry& entry : m_entries) {
@@ -43,6 +44,8 @@ void RejectedPromiseQueue::drainTo(JSC::JSCell* owner, JSC::MarkedArgumentBuffer
             continue;
         promises.append(entry.promise.get());
         rejectionOwners.append(entry.rejectionOwner.get());
+        asyncContexts.append(entry.asyncContext.get());
+        ids.append(entry.id);
     }
     m_entries.clear();
 }
@@ -76,6 +79,7 @@ void RejectedPromiseQueue::visit(JSC::JSCell* owner, Visitor& visitor)
         for (auto& entry : *entries) {
             visitor.append(entry.promise);
             visitor.append(entry.rejectionOwner);
+            visitor.append(entry.asyncContext);
         }
     }
     visitor.append(m_reported);

@@ -928,6 +928,10 @@ int us_socket_keepalive(us_socket_r s, int enabled, unsigned int delay) {
     return 0;
 }
 
+int us_socket_keepalive_probes(us_socket_r s, unsigned int interval, unsigned int count) {
+    return bsd_socket_keepalive_probes(us_poll_fd((struct us_poll_t *) s), interval, count);
+}
+
 void us_socket_pause(struct us_socket_t *s) {
     if (s->flags.is_paused) return;
     // closed cannot be paused because it is already closed

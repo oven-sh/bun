@@ -76,7 +76,16 @@ function whatIsCompressedIn(bytes: Buffer): Uint8Array[] {
   return contents;
 }
 
-const heldByWhatStays = ["exhaustive-deps", "rules-of-hooks", "use-memo", "Substitutions for pattern "];
+const heldByWhatStays = [
+  "exhaustive-deps",
+  "rules-of-hooks",
+  "use-memo",
+  "Substitutions for pattern ",
+  // Of the flags --experimental-top-level-await and --es-module-specifier-resolution.
+  "-top-level-await",
+  "-module-specifie",
+  "module-specifier",
+];
 const stillLeftOnLinux = [
   "error-message",
   "no-console",

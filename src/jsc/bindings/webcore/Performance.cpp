@@ -49,6 +49,8 @@
 #include "ScriptExecutionContext.h"
 #include <wtf/TZoneMallocInlines.h>
 #include "BunClientData.h"
+#include "RemovableFeatures.h"
+#include "ZigGlobalObject.h"
 
 namespace WebCore {
 
@@ -101,7 +103,7 @@ Vector<RefPtr<PerformanceEntry>> Performance::getEntries() const
     // if (m_navigationTiming)
     //     entries.append(m_navigationTiming);
 
-    // entries.appendVector(m_resourceTimingBuffer);
+    entries.appendVector(m_resourceTimingBuffer);
 
     if (m_userTiming) {
         entries.appendVector(m_userTiming->getMarks());
@@ -194,8 +196,55 @@ void Performance::clearResourceTimings()
     m_resourceTimingBuffer.clear();
 }
 
-void Performance::setResourceTimingBufferSize(unsigned)
+void Performance::setResourceTimingBufferSize(unsigned size)
 {
+    m_resourceTimingBufferSize = size;
+}
+
+bool Performance::wantsResourceTimings() const
+{
+    return m_resourceTimingBuffer.size() < m_resourceTimingBufferSize || !m_observers.isEmpty() || hasEventListeners(eventNames().resourcetimingbufferfullEvent);
+}
+
+// https://w3c.github.io/resource-timing/#dfn-add-a-performanceresourcetiming-entry
+void Performance::addResourceTiming(Ref<PerformanceResourceTiming>&& entry)
+{
+    queueEntry(entry.get());
+
+    if (m_resourceTimingBuffer.size() < m_resourceTimingBufferSize && !m_isResourceTimingBufferFullEventPending) {
+        m_resourceTimingBuffer.append(WTF::move(entry));
+        return;
+    }
+
+    if (!m_isResourceTimingBufferFullEventPending) {
+        auto* context = scriptExecutionContext();
+        if (!context)
+            return;
+        m_isResourceTimingBufferFullEventPending = true;
+        context->postTask([protectedThis = Ref { *this }](ScriptExecutionContext&) {
+            protectedThis->fireResourceTimingBufferFullEvent();
+        });
+    }
+    m_resourceTimingSecondaryBuffer.append(WTF::move(entry));
+}
+
+// https://w3c.github.io/resource-timing/#dfn-fire-a-buffer-full-event
+void Performance::fireResourceTimingBufferFullEvent()
+{
+    while (!m_resourceTimingSecondaryBuffer.isEmpty()) {
+        size_t excessBefore = m_resourceTimingSecondaryBuffer.size();
+        if (m_resourceTimingBuffer.size() >= m_resourceTimingBufferSize)
+            dispatchEvent(Event::create(eventNames().resourcetimingbufferfullEvent, Event::CanBubble::No, Event::IsCancelable::No));
+
+        size_t room = m_resourceTimingBufferSize > m_resourceTimingBuffer.size() ? m_resourceTimingBufferSize - m_resourceTimingBuffer.size() : 0;
+        size_t kept = std::min(room, m_resourceTimingSecondaryBuffer.size());
+        m_resourceTimingBuffer.append(m_resourceTimingSecondaryBuffer.span().first(kept));
+        m_resourceTimingSecondaryBuffer.removeAt(0, kept);
+
+        if (excessBefore <= m_resourceTimingSecondaryBuffer.size())
+            m_resourceTimingSecondaryBuffer.clear();
+    }
+    m_isResourceTimingBufferFullEventPending = false;
 }
 
 ExceptionOr<Ref<PerformanceMark>> Performance::mark(JSC::JSGlobalObject& globalObject, const String& markName, std::optional<PerformanceMarkOptions>&& markOptions)
@@ -294,6 +343,56 @@ void Performance::scheduleTaskIfNeeded()
         for (auto& observer : copyToVector(m_observers))
             observer->deliver();
     });
+}
+
+// Mirrors `ResourceTimes` in FetchTasklet.rs.
+struct FetchResourceTiming {
+    double start;
+    double responseStart;
+    double responseEnd;
+    double encodedBodySize;
+    double decodedBodySize;
+    uint32_t status;
+};
+
+extern "C" bool Bun__Performance__wantsResourceTimings(Zig::GlobalObject* globalObject)
+{
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(PerformanceTimeline, ReturnDefault, bool)
+    return globalObject->performance()->wantsResourceTimings();
+    BUN_END_REMOVABLE_ENTRY_POINT
+}
+
+extern "C" void Bun__Performance__addFetchTiming(JSC::JSGlobalObject* globalObject, const BunString* url, const FetchResourceTiming* times)
+{
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(PerformanceTimeline, Abort, void)
+    PerformanceResourceTiming::Attributes attributes {
+        .initiatorType = String("fetch"_s),
+        .nextHopProtocol = {},
+        .workerStart = 0.0,
+        .redirectStart = 0.0,
+        .redirectEnd = 0.0,
+        .fetchStart = times->start,
+        .domainLookupStart = times->start,
+        .domainLookupEnd = times->start,
+        .connectStart = times->start,
+        .connectEnd = times->start,
+        .secureConnectionStart = times->start,
+        .requestStart = times->start,
+        .finalResponseHeadersStart = times->responseStart,
+        .firstInterimResponseStart = 0.0,
+        .responseStart = times->responseStart,
+        .responseEnd = times->responseEnd,
+        .transferSize = times->encodedBodySize + 300,
+        .encodedBodySize = times->encodedBodySize,
+        .decodedBodySize = times->decodedBodySize,
+        .deliveryType = emptyString(),
+        .responseStatus = static_cast<double>(times->status),
+        .renderBlockingStatus = String("non-blocking"_s),
+        .contentType = emptyString(),
+        .contentEncoding = emptyString(),
+    };
+    defaultGlobalObject(globalObject)->performance()->addResourceTiming(PerformanceResourceTiming::create(url->toWTFString(), times->start, times->responseEnd, WTF::move(attributes)));
+    BUN_END_REMOVABLE_ENTRY_POINT
 }
 
 } // namespace WebCore

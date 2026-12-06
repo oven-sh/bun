@@ -43,6 +43,9 @@
 
 #include "JSPerformanceEntry.h"
 #include "JSPerformanceMark.h"
+#include "JSPerformanceResourceTiming.h"
+#include "MessagePort.h"
+#include "ErrorCode.h"
 #include "JSPerformanceMarkOptions.h"
 #include "JSPerformanceMeasure.h"
 #include "JSPerformanceMeasureOptions.h"
@@ -122,10 +125,115 @@ JSC_DEFINE_JIT_OPERATION(functionPerformanceNowWithoutTypeCheck, JSC::EncodedJSV
     return { functionPerformanceNowBody(vm) };
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsPerformancePrototypeFunction_markResourceTiming, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+static PerformanceResourceTiming::Value toResourceTimingValue(JSGlobalObject* globalObject, JSValue value)
 {
-    // TODO:
-    return JSValue::encode(jsUndefined());
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    if (value.isUndefined())
+        return {};
+    if (value.isNumber())
+        return value.asNumber();
+    if (value.isString())
+        RELEASE_AND_RETURN(scope, value.toWTFString(globalObject));
+    Vector<RefPtr<MessagePort>> ignoredMessagePorts;
+    auto serialized = SerializedScriptValue::create(*globalObject, value, {}, ignoredMessagePorts);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (serialized.hasException()) {
+        propagateException(*globalObject, scope, serialized.releaseException());
+        return {};
+    }
+    return serialized.releaseReturnValue();
+}
+
+static inline EncodedJSValue jsPerformancePrototypeFunction_markResourceTimingBody(JSGlobalObject* globalObject, CallFrame* callFrame, JSPerformance* castedThis)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue timingInfo = callFrame->argument(0);
+    JSValue bodyInfo = callFrame->argument(5);
+
+    String url = callFrame->argument(1).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    JSValue cacheModeValue = callFrame->argument(4);
+    String cacheMode = cacheModeValue.isString() ? cacheModeValue.toWTFString(globalObject) : String();
+    RETURN_IF_EXCEPTION(scope, {});
+    bool isCachedLocally = cacheMode == "local"_s;
+    if (!isCachedLocally && cacheMode != ""_s)
+        return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INTERNAL_ASSERTION, "cache must be an empty string or 'local'"_s);
+
+    auto get = [&](JSValue holder, ASCIILiteral name) -> JSValue {
+        return holder.isUndefinedOrNull() ? jsUndefined() : holder.get(globalObject, Identifier::fromString(vm, name));
+    };
+    auto read = [&](PerformanceResourceTiming::Value& attribute, JSValue holder, ASCIILiteral name) {
+        JSValue value = get(holder, name);
+        RETURN_IF_EXCEPTION(scope, );
+        attribute = toResourceTimingValue(globalObject, value);
+    };
+    auto numberOf = [](const PerformanceResourceTiming::Value& value) {
+        auto* number = std::get_if<double>(&value);
+        return number ? *number : PNaN;
+    };
+
+    JSValue connection = get(timingInfo, "finalConnectionTimingInfo"_s);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    PerformanceResourceTiming::Attributes attributes;
+    PerformanceResourceTiming::Value startTime;
+    const std::tuple<PerformanceResourceTiming::Value&, JSValue, ASCIILiteral> properties[] = {
+        { startTime, timingInfo, "startTime"_s },
+        { attributes.responseEnd, timingInfo, "endTime"_s },
+        { attributes.workerStart, timingInfo, "finalServiceWorkerStartTime"_s },
+        { attributes.redirectStart, timingInfo, "redirectStartTime"_s },
+        { attributes.redirectEnd, timingInfo, "redirectEndTime"_s },
+        { attributes.fetchStart, timingInfo, "postRedirectStartTime"_s },
+        { attributes.requestStart, timingInfo, "finalNetworkRequestStartTime"_s },
+        { attributes.finalResponseHeadersStart, timingInfo, "finalNetworkResponseStartTime"_s },
+        { attributes.firstInterimResponseStart, timingInfo, "firstInterimNetworkResponseStartTime"_s },
+        { attributes.encodedBodySize, timingInfo, "encodedBodySize"_s },
+        { attributes.decodedBodySize, timingInfo, "decodedBodySize"_s },
+        { attributes.domainLookupStart, connection, "domainLookupStartTime"_s },
+        { attributes.domainLookupEnd, connection, "domainLookupEndTime"_s },
+        { attributes.connectStart, connection, "connectionStartTime"_s },
+        { attributes.connectEnd, connection, "connectionEndTime"_s },
+        { attributes.secureConnectionStart, connection, "secureConnectionStartTime"_s },
+        { attributes.nextHopProtocol, connection, "ALPNNegotiatedProtocol"_s },
+        { attributes.contentType, bodyInfo, "contentType"_s },
+        { attributes.contentEncoding, bodyInfo, "contentEncoding"_s },
+    };
+    for (auto& [attribute, holder, name] : properties) {
+        read(attribute, holder, name);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    JSValue renderBlocking = get(timingInfo, "renderBlocking"_s);
+    RETURN_IF_EXCEPTION(scope, {});
+    attributes.initiatorType = toResourceTimingValue(globalObject, callFrame->argument(2));
+    RETURN_IF_EXCEPTION(scope, {});
+    attributes.responseStatus = toResourceTimingValue(globalObject, callFrame->argument(6));
+    RETURN_IF_EXCEPTION(scope, {});
+    attributes.deliveryType = toResourceTimingValue(globalObject, callFrame->argument(7));
+    RETURN_IF_EXCEPTION(scope, {});
+
+    for (auto* text : { &attributes.contentType, &attributes.contentEncoding, &attributes.deliveryType }) {
+        if (std::holds_alternative<std::monostate>(*text))
+            *text = emptyString();
+    }
+    if (std::holds_alternative<std::monostate>(attributes.firstInterimResponseStart))
+        attributes.firstInterimResponseStart = 0.0;
+    attributes.responseStart = numberOf(attributes.firstInterimResponseStart) > 0 ? attributes.firstInterimResponseStart : attributes.finalResponseHeadersStart;
+    attributes.transferSize = isCachedLocally ? 0.0 : numberOf(attributes.encodedBodySize) + 300;
+    attributes.renderBlockingStatus = String(renderBlocking.isTrue() ? "blocking"_s : "non-blocking"_s);
+
+    double endTime = numberOf(attributes.responseEnd);
+    auto entry = PerformanceResourceTiming::create(url, numberOf(startTime), endTime, WTF::move(attributes));
+    castedThis->wrapped().addResourceTiming(entry.copyRef());
+    RELEASE_AND_RETURN(scope, JSValue::encode(toJS<IDLInterface<PerformanceEntry>>(*globalObject, *castedThis->globalObject(), scope, static_cast<PerformanceEntry&>(entry.get()))));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsPerformancePrototypeFunction_markResourceTiming, (JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+{
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(PerformanceTimeline, jsPerformancePrototypeFunction_markResourceTiming);
+    // undici calls it without a receiver.
+    auto* performance = uncheckedDowncast<JSPerformance>(defaultGlobalObject(lexicalGlobalObject)->m_performanceObject.getInitializedOnMainThread(defaultGlobalObject(lexicalGlobalObject)));
+    return jsPerformancePrototypeFunction_markResourceTimingBody(lexicalGlobalObject, callFrame, performance);
 }
 
 // -- end copied --
@@ -365,6 +473,8 @@ static inline JSC::EncodedJSValue jsPerformancePrototypeFunction_setResourceTimi
     if (callFrame->argumentCount() < 1) [[unlikely]]
         return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
+    if (argument0.value().isBigInt() || argument0.value().isSymbol()) [[unlikely]]
+        return Bun::throwError(lexicalGlobalObject, throwScope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, makeString("maxSize is a "_s, argument0.value().isSymbol() ? "Symbol"_s : "BigInt"_s, " and cannot be converted to a number."_s));
     auto maxSize = convert<IDLUnsignedLong>(*lexicalGlobalObject, argument0.value());
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLUndefined>(*lexicalGlobalObject, throwScope, [&]() -> decltype(auto) { return impl.setResourceTimingBufferSize(WTF::move(maxSize)); })));

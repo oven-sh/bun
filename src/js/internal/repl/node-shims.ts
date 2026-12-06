@@ -5,46 +5,35 @@
 const util = require("node:util");
 const Module = require("node:module");
 const path = require("node:path");
+const { SafeWeakMap } = require("internal/primordials");
 const {
   ArrayPrototypeJoin,
   ArrayPrototypeMap,
   ArrayPrototypeSlice,
   RegExpPrototypeExec,
   RegExpPrototypeSymbolReplace,
-  RegExpPrototypeSymbolSplit,
   StringPrototypeIncludes,
+  StringPrototypeReplaceAll,
   StringPrototypeSplit,
 } = require("internal/repl/node-primordials");
 
 // ---- internal/util ----------------------------------------------------
 
-// Node's real implementation reconstructs the regex in an internal realm so a
-// tampered `RegExp.prototype[Symbol.replace]` can't observe it. Bun has no
-// internal realm; the load-time-captured intrinsics close the `[Symbol.*]`
-// override hole (a tampered `RegExp.prototype.exec` is still observable per
-// spec — see `@@replace`/`@@split` `Get(rx,"exec")`).
-function SideEffectFreeRegExpPrototypeSymbolReplace(
-  regexp: RegExp,
-  str: string,
-  replacement: string | Parameters<typeof String.prototype.replace>[1],
-) {
-  return RegExpPrototypeSymbolReplace(regexp, str, replacement);
-}
-
-function SideEffectFreeRegExpPrototypeSymbolSplit(regexp: RegExp, str: string, limit?: number) {
-  return RegExpPrototypeSymbolSplit(regexp, str, limit);
-}
+const {
+  SideEffectFreeRegExpPrototypeSymbolReplace,
+  SideEffectFreeRegExpPrototypeSymbolSplit,
+} = require("internal/util/side_effect_free_regexp");
 
 function decorateErrorStack<E extends { stack?: unknown } | null | undefined>(err: E) {
   // JSC materializes stacks eagerly so Node's overrideStackTrace never runs;
   // reproduce it by normalizing "<anonymous> (loc)" frames and cutting at the
   // last REPLn:l:c frame (drops the REPL top-level + vm runner frames).
   if (typeof err?.stack !== "string") return err;
-  let lines: string[] = StringPrototypeSplit(err.stack, "\n");
+  let lines: string[] = StringPrototypeSplit(isError(err) ? addCodeToStack(err, err.stack) : err.stack, "\n");
   lines = ArrayPrototypeMap(lines, l => RegExpPrototypeSymbolReplace(/^(\s+at )<anonymous> \((.+)\)$/, l, "$1$2"));
   let anonIdx = -1;
   for (let i = 0; i < lines.length; i++) {
-    if (RegExpPrototypeExec(/^\s+at REPL\d*:\d+:\d+$/, lines[i]) !== null) anonIdx = i;
+    if (RegExpPrototypeExec(/^\s+at (?:\S+\.<anonymous> \()?REPL\d*:\d+:\d+\)?$/, lines[i]) !== null) anonIdx = i;
   }
   if (anonIdx !== -1) lines = ArrayPrototypeSlice(lines, 0, anonIdx);
   const newStack = ArrayPrototypeJoin(lines, "\n");
@@ -58,6 +47,95 @@ function decorateErrorStack<E extends { stack?: unknown } | null | undefined>(er
   return err;
 }
 
+const syntaxErrorMessages: [v8: string, jsc: RegExp][] = [
+  ["Cannot use import statement outside a module", /^.*import call expects .*$/s],
+  ["Unexpected token 'export'", /^.*export declarations? .*$/is],
+  ["Unexpected end of input", /^Unexpected end of script.*$/s],
+  ["Unexpected identifier $1", /^Unexpected identifier ('.+?')(?:\. .*)?$/s],
+  ["Unexpected identifier '$1'", /^Unexpected private name (\S+?)(?:\. .*)?$/s],
+  ["Unexpected token $1", /^Unexpected (?:token|keyword) ('.+?')(?:\. .*)?$/s],
+  ["Unexpected number", /^Unexpected number '.*$/s],
+  ["Unexpected string", /^Unexpected string literal .*$/s],
+  ["Unexpected strict mode reserved word", /^Unexpected use of reserved word '.+?' in strict mode.*$/s],
+  ["Unexpected reserved word", /^Unexpected use of reserved word .*$/s],
+  [
+    "Invalid or unexpected token",
+    /^(?:Unexpected EOF|Invalid character|Unrecognized token|No identifiers allowed directly after numeric).*$/s,
+  ],
+  ["Invalid regular expression: missing /", /^Unterminated regular expression literal .*$/s],
+  ["Illegal return statement", /^Return statements are only valid inside functions.*$/s],
+  ["Illegal break statement", /^'break' is only valid inside .*$/s],
+  ["Illegal continue statement: no surrounding iteration statement", /^'continue' is only valid inside .*$/s],
+  ["Undefined label $1", /^Cannot use the undeclared label ('.+').*$/s],
+  [
+    "Identifier $1 has already been declared",
+    /^(?:Cannot declare .* (?:twice|that shadows .* variable)|Can't create duplicate variable.*?):? ('.+?').*$/s,
+  ],
+  [
+    "Duplicate parameter name not allowed in this context",
+    /^Cannot declare a parameter named .* already been declared.*$/s,
+  ],
+  [
+    "Unexpected eval or arguments in strict mode",
+    /^Cannot (?:modify|declare|name) .*'(?:eval|arguments)' in strict mode.*$/s,
+  ],
+  ["Delete of an unqualified identifier in strict mode.", /^Cannot delete unqualified property .*$/s],
+  ["Strict mode code may not include a with statement", /^'with' statements are not valid in strict mode.*$/s],
+  ["Octal literals are not allowed in strict mode.", /^Decimal integer literals with a leading zero .*$/s],
+  [
+    "In strict mode code, functions can only be declared at top level or inside a block.",
+    /^Function declarations are only allowed inside blocks? .* in strict mode.*$/s,
+  ],
+  ["Invalid left-hand side in assignment", /^Left (?:hand )?side of (?:assignment|operator '.+?') .*$/s],
+  ["Missing initializer in const declaration", /^const declared variable .* must have an initializer.*$/s],
+];
+
+/** Words a syntax error of JSC the way V8 does. */
+function rewordSyntaxError(err: Error) {
+  const { message, stack } = err;
+  if (typeof message !== "string") return;
+  for (let i = 0; i < syntaxErrorMessages.length; i++) {
+    const pattern = syntaxErrorMessages[i][1];
+    if (RegExpPrototypeExec(pattern, message) === null) continue;
+    const reworded = RegExpPrototypeSymbolReplace(pattern, message, syntaxErrorMessages[i][0]);
+    err.message = reworded;
+    err.stack = StringPrototypeReplaceAll(stack!, `SyntaxError: ${message}`, () => `SyntaxError: ${reworded}`);
+    return;
+  }
+}
+
+function isNativeFunction(fn: Function) {
+  return StringPrototypeIncludes(Function.prototype.toString.$call(fn), "[native code]");
+}
+
+/** The stack of one of Node's own errors names its code. */
+function addCodeToStack(err: object, stack: string) {
+  const { name, code, message } = err as { name?: unknown; code?: unknown; message?: unknown };
+  if (typeof name !== "string" || typeof code !== "string" || typeof message !== "string") return stack;
+  const toString = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(err), "toString")?.value;
+  if (typeof toString !== "function" || !isNativeFunction(toString)) return stack;
+  return StringPrototypeReplaceAll(stack, `${name}: ${message}`, () => toString.$call(err));
+}
+
+/** Node's `overrideStackTrace`: a custom formatter does not get the frames of the REPL itself. */
+function prepareStackWithoutReplFrames(err: { stack?: unknown }) {
+  const { prepareStackTrace } = Error;
+  if (typeof prepareStackTrace !== "function" || isNativeFunction(prepareStackTrace)) return;
+  try {
+    Error.prepareStackTrace = (error, frames: NodeJS.CallSite[]) => {
+      let end = frames.length;
+      while (end-- > 0) {
+        if (!frames[end].getFunctionName() && RegExpPrototypeExec(/^REPL\d+$/, frames[end].getFileName()!)) break;
+      }
+      return prepareStackTrace(error, end < 0 ? frames : ArrayPrototypeSlice(frames, 0, end));
+    };
+    void err.stack;
+  } catch {
+  } finally {
+    Error.prepareStackTrace = prepareStackTrace;
+  }
+}
+
 function isError(e: unknown): e is Error {
   return util.types.isNativeError(e) || e instanceof Error;
 }
@@ -69,21 +147,9 @@ const { shouldColorize } = require("internal/util/colors");
 // ---- internal/util/debuglog ----------------------------------------------
 
 function debuglog(set: string, cb?: (fn: (...args: unknown[]) => void) => void) {
-  const fn = util.debuglog(set);
+  const fn: (...args: unknown[]) => void = util.debuglog(set);
   if (typeof cb === "function") cb(fn);
   return fn;
-}
-
-// ---- internal/util/inspector ----------------------------------------------
-
-function sendInspectorCommand<T>(
-  cb: (session: InstanceType<$BunModules["node:inspector"]["Session"]>) => unknown,
-  onError: () => T,
-) {
-  // JSC's inspector protocol has no `Runtime.globalLexicalScopeNames` (V8-only),
-  // so let/const/class tab-completion in useGlobal:true mode is inert until a
-  // native binding enumerates JSGlobalObject::globalLexicalEnvironment().
-  return onError();
 }
 
 // ---- internal/util/types ----------------------------------------------
@@ -92,29 +158,7 @@ const isProxy = util.types.isProxy;
 
 // ---- internal/options ----------------------------------------------
 
-function getOptionValue(name: string) {
-  switch (name) {
-    case "--pending-deprecation":
-      return process.execArgv.includes("--pending-deprecation");
-    case "--experimental-repl-await":
-      return true;
-    case "--use-strict":
-      return false;
-    default:
-      return undefined;
-  }
-}
-
-// ---- internal/process/permission ----------------------------------------------
-
-function isEnabled() {
-  return false;
-}
-
-function has(scope: string, reference?: string): boolean;
-function has() {
-  return true;
-}
+const { getOptionValue } = require("internal/options");
 
 // ---- internal/bootstrap/realm ----------------------------------------------
 
@@ -168,7 +212,36 @@ function makeRequireFunction(_mod?: object) {
   } catch {
     cwd = path.dirname(process.execPath);
   }
-  return Module.createRequire(path.join(cwd, "<repl>"));
+  const referrer = path.join(cwd, "<repl>");
+  const boundRequire = Module.createRequire(referrer);
+  function withNodeError(fn: (...args: unknown[]) => unknown) {
+    return function (...args: unknown[]) {
+      try {
+        return fn.$apply(boundRequire, args);
+      } catch (err: any) {
+        if (err?.code !== "MODULE_NOT_FOUND" || err.referrer !== referrer) throw err;
+        throw Object.assign(new Error(`Cannot find module '${err.specifier}'\nRequire stack:\n- <repl>`), {
+          code: "MODULE_NOT_FOUND",
+          requireStack: ["<repl>"],
+        });
+      }
+    };
+  }
+  const resolve = Object.assign(withNodeError(boundRequire.resolve), { paths: boundRequire.resolve.paths });
+  const { main, extensions, cache } = boundRequire;
+  return Object.defineProperty(
+    Object.assign(withNodeError(boundRequire), { resolve, main, extensions, cache }),
+    "name",
+    { __proto__: null, value: "require", configurable: true } as PropertyDescriptor,
+  );
+}
+
+const sideEffectFreeGetters = new SafeWeakMap();
+
+/** Lets previews run a getter that the REPL itself defines on a context. */
+function markAsSideEffectFree<T extends Function>(getter: T) {
+  sideEffectFreeGetters.set(getter, true);
+  return getter;
 }
 
 let builtinLibs: string[] | undefined;
@@ -186,15 +259,23 @@ function getBuiltinLibs(): string[] {
   return builtinLibs!;
 }
 
+const isExposedModuleGlobal = $newCppFunction("NodeVM.cpp", "jsFunctionIsExposedModuleGlobal", 1);
+
+/** A global of `-e` that `addBuiltinLibsToObject` defines too. */
+function isBuiltinLibOfEval(name: string): boolean {
+  return isExposedModuleGlobal(name) && getBuiltinLibs().includes(name);
+}
+
 function addBuiltinLibsToObject(object: object, _dummy?: string) {
   // Make built-in modules available directly (loaded lazily). Builtin
   // specifiers don't need a cwd-anchored referrer, so anchor to execPath
   // (avoids ENOENT from process.cwd() in a deleted working directory).
   const builtinRequire = Module.createRequire(process.execPath);
   getBuiltinLibs().forEach(name => {
+    if (object === globalThis && isBuiltinLibOfEval(name)) delete object[name];
     // Node filters slash-modules here (not in getBuiltinLibs), so
     // repl.builtinModules and require-completion still offer them.
-    if (StringPrototypeIncludes(name, "/") || Object.getOwnPropertyDescriptor(object, name)) {
+    if (StringPrototypeIncludes(name, "/") || Object.hasOwn(object, name)) {
       return;
     }
 
@@ -215,7 +296,7 @@ function addBuiltinLibsToObject(object: object, _dummy?: string) {
           delete object[name];
           Object.defineProperty(object, name, {
             __proto__: null,
-            get: () => lib,
+            get: markAsSideEffectFree(() => lib),
             set: setReal,
             configurable: true,
             enumerable: false,
@@ -298,18 +379,8 @@ class CJSModuleShim {
 
 // ---- internalBinding('contextify') ----------------------------------------------
 
-function startSigintWatchdog() {
-  // breakOnSigint interruption of synchronous eval WORKS via Bun's own
-  // SigintWatcher (wired in NodeVMScript.cpp). Only Node's `had_pending_
-  // signals` race — SIGINT landing after the script exits but before raw mode
-  // is restored — is unimplemented, so stopSigintWatchdog() always reports no
-  // pending signal.
-  return true;
-}
-
-function stopSigintWatchdog() {
-  return false;
-}
+const startSigintWatchdog: () => boolean = $newCppFunction("vm/SigintWatcher.cpp", "jsFunctionStartSigintWatchdog", 0);
+const stopSigintWatchdog: () => boolean = $newCppFunction("vm/SigintWatcher.cpp", "jsFunctionStopSigintWatchdog", 0);
 
 // ---- internalBinding('util') ----------------------------------------------
 
@@ -322,47 +393,7 @@ const getOwnNonIndexProperties: (value: object, filter: number) => (string | sym
   2,
 );
 
-// ---- process.addUncaughtExceptionCaptureCallback polyfill ----------------
-// Bun only implements the single-callback set/clear API; emulate Node's
-// additive API with a dispatcher list. The shim occupies the exclusive slot
-// for the process lifetime once the first REPL starts — see repl.js
-// setupExceptionCapture() for the rationale.
-
-let captureCallbacks: ((err: unknown) => unknown)[] | null = null;
-
-function addUncaughtExceptionCaptureCallback(cb: (err: unknown) => unknown) {
-  if (!captureCallbacks) {
-    captureCallbacks = [];
-    try {
-      process.setUncaughtExceptionCaptureCallback((err: unknown) => {
-        // Indexed, not for..of: user code can delete Array.prototype[Symbol.iterator]
-        // and this runs while reporting that very error, so an unsafe iteration here
-        // replaces the user's exception with "{} is not iterable".
-        for (let i = 0; i < captureCallbacks!.length; i++) {
-          if (captureCallbacks![i](err)) return;
-        }
-        // No callback claimed it: Node's aux API falls through to the
-        // regular 'uncaughtException' flow (with the origin arg), then to
-        // the native fatal handler.
-        if (process.emit("uncaughtException", err, "uncaughtException")) return;
-        try {
-          process.stderr.write(`Uncaught ${util.inspect(err)}\n`);
-        } catch {}
-        process.exit(1);
-      });
-    } catch {
-      // A user capture callback already occupies the exclusive slot. Node's
-      // additive API coexists with it natively; without that engine support,
-      // defer to the user's callback and don't push (the dispatcher isn't
-      // wired, so a queued cb would never fire).
-      return;
-    }
-  }
-  captureCallbacks.push(cb);
-}
-
 export default {
-  addUncaughtExceptionCaptureCallback,
   // internalBinding('contextify')
   startSigintWatchdog,
   stopSigintWatchdog,
@@ -376,21 +407,18 @@ export default {
   SideEffectFreeRegExpPrototypeSymbolReplace,
   SideEffectFreeRegExpPrototypeSymbolSplit,
   decorateErrorStack,
+  prepareStackWithoutReplFrames,
+  rewordSyntaxError,
   deprecate: util.deprecate,
   isError,
   // internal/util/colors
   shouldColorize,
   // internal/util/debuglog
   debuglog,
-  // internal/util/inspector
-  sendInspectorCommand,
   // internal/util/types
   isProxy,
   // internal/options
   getOptionValue,
-  // internal/process/permission (consumed as a namespace: permission.isEnabled())
-  isEnabled,
-  has,
   // internal/bootstrap/realm
   BuiltinModule,
   // internal/modules/esm/get_format
@@ -402,7 +430,10 @@ export default {
   // internal/modules/helpers
   addBuiltinLibsToObject,
   getBuiltinLibs,
+  isBuiltinLibOfEval,
   makeRequireFunction,
+  markAsSideEffectFree,
+  sideEffectFreeGetters,
   // internal/vm
   makeContextifyScript,
 };

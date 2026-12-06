@@ -21,22 +21,63 @@ const { addAbortSignal: addAbortSignalNoValidate } = require("internal/streams/a
 const {
   toAsyncStreamable: kToAsyncStreamable,
   kValidatedSource,
-  kSyncWriteAccepted,
   drainableProtocol,
 } = require("internal/streams/iter/types");
 // A symbol that a pattern takes out of `require(..)` is a plain `symbol` for the type checker: `x[key as Keys["key"]]` says which.
 type Keys = typeof import("internal/streams/iter/types").default;
 type Writer = import("internal/streams/iter/types").Writer;
 
-const { validateBackpressure, toUint8Array } = require("internal/streams/iter/utils");
+const {
+  convertChunks,
+  getWriterSignal,
+  onSignalAbort,
+  validateBackpressure,
+  toWriterUint8Array,
+} = require("internal/streams/iter/utils");
 
 const destroyImpl = require("internal/streams/destroy");
+const { RingBuffer } = require("internal/streams/iter/ringbuffer");
 
-const SymbolAsyncIterator: typeof Symbol.asyncIterator = Symbol.asyncIterator;
-const SymbolIterator: typeof Symbol.iterator = Symbol.iterator;
-const SymbolAsyncDispose = Symbol.asyncDispose;
-const SymbolDispose = Symbol.dispose;
-const PromiseWithResolvers = Promise.withResolvers.bind(Promise);
+// Classic stream error channels require a truthy Error object.
+function toClassicError(reason, reasonMap?: WeakMap<object, unknown>) {
+  try {
+    if (Error.isError(reason) || reason instanceof Error) return reason;
+  } catch {
+    // Wrap values whose proxy traps make the Error check fail.
+  }
+  let error;
+  if (!reason) {
+    error = $ERR_FALSY_VALUE_REJECTION("Promise was rejected with falsy value");
+  } else {
+    error = $ERR_OPERATION_FAILED("Non-Error value");
+  }
+  error.reason = reason;
+  reasonMap?.set(error, { __proto__: null, reason });
+  return error;
+}
+
+function raceWithSignal(promise, signal) {
+  if (signal === undefined) return promise;
+  if (signal.aborted) return Promise.$reject(signal.reason);
+
+  const { promise: signaledPromise, resolve, reject } = Promise.withResolvers();
+  const onAbort = () => reject(signal.reason);
+  signal.addEventListener("abort", onAbort, {
+    __proto__: null,
+    once: true,
+  });
+  promise.$then(
+    value => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    },
+    reason => {
+      signal.removeEventListener("abort", onAbort);
+      reject(reason);
+    },
+  );
+  return signaledPromise;
+}
 
 // Lazy-loaded to avoid circular dependencies. Readable and Writable
 // both require this module's parent, so we defer the require.
@@ -105,12 +146,10 @@ async function normalizeBatch(raw: unknown[]) {
 // (Uint8Array subclass) and are yielded directly.
 const nop = () => {};
 
-interface BatchedAsyncIterator extends ReturnType<typeof createBatchedAsyncIterator> {
-  stream?: unknown;
-}
-
-async function* createBatchedAsyncIterator(stream: $Node.Readable, normalize: typeof normalizeBatch | null) {
+function createBatchedAsyncIterator(stream: $Node.Readable, normalize: typeof normalizeBatch | null) {
   let callback = nop;
+  let canceled = false;
+  let started = false;
 
   function next(this: unknown, resolve: (value?: unknown) => void) {
     if (this === stream) {
@@ -121,67 +160,106 @@ async function* createBatchedAsyncIterator(stream: $Node.Readable, normalize: ty
     }
   }
 
-  stream.on("readable", next);
-
-  let error;
-  const cleanup = eos(stream, { writable: false }, err => {
-    error = err ? aggregateTwoErrors(error, err) : null;
+  function wake() {
     callback();
     callback = nop;
-  });
+  }
 
-  try {
-    while (true) {
-      const chunk = stream.destroyed ? null : stream.read();
-      if (chunk !== null) {
-        const batch = [chunk];
-        while (batch.length < MAX_DRAIN_BATCH && stream._readableState?.length > 0) {
-          const c = stream.read();
-          if (c === null) break;
-          batch.push(c);
-        }
-        if (normalize !== null) {
-          const result = await normalize(batch);
-          if (result !== null) {
-            yield result;
+  async function* generate() {
+    stream.on("readable", next);
+
+    let error;
+    const cleanup = eos(stream, { writable: false }, err => {
+      error = err ? aggregateTwoErrors(error, err) : null;
+      stream.removeListener("readable", next);
+      wake();
+    });
+    const cleanupAll = () => {
+      stream.removeListener("close", cleanupAll);
+      cleanup();
+    };
+    stream.on("close", cleanupAll);
+
+    try {
+      while (!canceled) {
+        const chunk = stream.destroyed ? null : stream.read();
+        if (chunk !== null) {
+          const batch = [chunk];
+          while (batch.length < MAX_DRAIN_BATCH && stream._readableState?.length > 0) {
+            const c = stream.read();
+            if (c === null) break;
+            batch.push(c);
           }
+          if (normalize !== null) {
+            const result = await normalize(batch);
+            if (result !== null) {
+              yield result;
+            }
+          } else {
+            yield batch;
+          }
+        } else if (error) {
+          throw error;
+        } else if (error === null) {
+          return;
         } else {
-          yield batch;
+          await new Promise(next);
         }
-      } else if (error) {
-        throw error;
-      } else if (error === null) {
-        return;
+      }
+    } catch (err) {
+      error = aggregateTwoErrors(error, err as Error);
+      throw error;
+    } finally {
+      stream.removeListener("readable", next);
+      const state = stream._readableState;
+      if (error === undefined || state?.autoDestroy) {
+        destroyImpl.destroyer(stream, null);
+        if (state?.closeEmitted) cleanupAll();
       } else {
-        await new Promise(next);
+        cleanupAll();
       }
     }
-  } catch (err) {
-    error = aggregateTwoErrors(error, err as Error);
-    throw error;
-  } finally {
-    if (error === undefined || stream._readableState?.autoDestroy) {
-      destroyImpl.destroyer(stream, null);
-    } else {
-      stream.off("readable", next);
-      cleanup();
-    }
   }
+
+  const iterator = generate();
+  const iteratorNext = iterator.next;
+  const iteratorReturn = iterator.return;
+  const iteratorThrow = iterator.throw;
+
+  iterator.next = function (value) {
+    started = true;
+    return iteratorNext.$call(iterator, value);
+  };
+  iterator.return = function (value) {
+    canceled = true;
+    wake();
+    if (!started) stream.destroy();
+    return iteratorReturn.$call(iterator, value);
+  };
+  iterator.throw = function (reason) {
+    canceled = true;
+    wake();
+    if (!started) stream.destroy();
+    return iteratorThrow.$call(iterator, reason);
+  };
+
+  return iterator;
 }
 
 /**
  * Convert a classic Readable (or duck-type) to a stream/iter async iterable.
  *
  * If the object implements the toAsyncStreamable protocol, delegates to it.
- * Otherwise, duck-type checks for read() + EventEmitter (on/off) and
+ * Otherwise, duck-type checks for read(), pipe(), destroy(), and EventEmitter
+ * on()/removeListener() methods and
  * wraps with a batched async iterator.
  * @param {object} readable - A classic Readable or duck-type with
- *   read() and on()/off() methods.
+ *   read(), pipe(), destroy(), on(), and removeListener() methods.
  * @returns {AsyncIterable<Uint8Array[]>} A stream/iter async iterable source.
  */
 function fromReadable(readable: $Node.Readable & import("internal/streams/iter/types").Streamable) {
   if (readable == null || typeof readable !== "object") {
-    throw $ERR_INVALID_ARG_TYPE("readable", "Readable", readable);
+    throw $ERR_INVALID_ARG_TYPE("readable", ["Readable"], readable);
   }
 
   // Check cache first.
@@ -196,8 +274,14 @@ function fromReadable(readable: $Node.Readable & import("internal/streams/iter/t
   }
 
   // Duck-type path: object has read() and EventEmitter methods.
-  if (typeof readable.read !== "function" || typeof readable.on !== "function") {
-    throw $ERR_INVALID_ARG_TYPE("readable", "Readable", readable);
+  if (
+    typeof readable.read !== "function" ||
+    typeof readable.pipe !== "function" ||
+    typeof readable.destroy !== "function" ||
+    typeof readable.on !== "function" ||
+    typeof readable.removeListener !== "function"
+  ) {
+    throw $ERR_INVALID_ARG_TYPE("readable", ["Readable"], readable);
   }
 
   // Determine normalization. If the stream has _readableState, use it
@@ -205,7 +289,10 @@ function fromReadable(readable: $Node.Readable & import("internal/streams/iter/t
   const state = readable._readableState;
   const normalize = state && (state.objectMode || state.encoding) ? normalizeBatch : null;
 
-  const iter: BatchedAsyncIterator = createBatchedAsyncIterator(readable, normalize);
+  const iter: ReturnType<typeof createBatchedAsyncIterator> & { stream?: unknown } = createBatchedAsyncIterator(
+    readable,
+    normalize,
+  );
   iter[kValidatedSource] = true;
   iter.stream = readable;
 
@@ -237,8 +324,8 @@ const kNullPrototype: ClassicAdapterOptions = { __proto__: null };
  * @returns {stream.Readable}
  */
 function toReadable(source: AsyncIterable<Uint8Array[]>, options = kNullPrototype) {
-  if (typeof source?.[SymbolAsyncIterator] !== "function") {
-    throw $ERR_INVALID_ARG_TYPE("source", "AsyncIterable", source);
+  if (typeof source?.[Symbol.asyncIterator] !== "function") {
+    throw $ERR_INVALID_ARG_TYPE("source", ["AsyncIterable"], source);
   }
 
   validateObject(options, "options");
@@ -246,7 +333,7 @@ function toReadable(source: AsyncIterable<Uint8Array[]>, options = kNullPrototyp
   validateInteger(highWaterMark, "options.highWaterMark", 0);
 
   const ReadableCtor = lazyReadable();
-  const iterator = source[SymbolAsyncIterator]();
+  const iterator = source[Symbol.asyncIterator]();
   let backpressure: PromiseWithResolvers<void> | null | undefined;
   let pumping = false;
   let done = false;
@@ -272,13 +359,19 @@ function toReadable(source: AsyncIterable<Uint8Array[]>, options = kNullPrototyp
         backpressure.resolve();
         backpressure = null;
       }
-      if (typeof iterator.return === "function") {
-        iterator.return!().then(
+      try {
+        const returnMethod = iterator.return;
+        if (typeof returnMethod !== "function") {
+          cb(err);
+          return;
+        }
+        const returned = returnMethod.$call(iterator);
+        Promise.$resolve(returned).$then(
           () => cb(err),
-          e => cb(e || err),
+          error => cb(err || toClassicError(error)),
         );
-      } else {
-        cb(err);
+      } catch (error) {
+        cb(err || toClassicError(error));
       }
     },
   });
@@ -298,7 +391,7 @@ function toReadable(source: AsyncIterable<Uint8Array[]>, options = kNullPrototyp
         }
         for (let i = 0; i < batch.length; i++) {
           if (!readable.push(batch[i])) {
-            backpressure = PromiseWithResolvers();
+            backpressure = Promise.withResolvers();
             await backpressure.promise;
             if (done) return;
           }
@@ -306,7 +399,7 @@ function toReadable(source: AsyncIterable<Uint8Array[]>, options = kNullPrototyp
       }
     } catch (err) {
       done = true;
-      readable.destroy(err as Error);
+      readable.destroy(toClassicError(err));
     }
   }
 
@@ -326,8 +419,8 @@ function toReadable(source: AsyncIterable<Uint8Array[]>, options = kNullPrototyp
  * @returns {stream.Readable}
  */
 function toReadableSync(source: Iterable<Uint8Array[]>, options = kNullPrototype) {
-  if (typeof source?.[SymbolIterator] !== "function") {
-    throw $ERR_INVALID_ARG_TYPE("source", "Iterable", source);
+  if (typeof source?.[Symbol.iterator] !== "function") {
+    throw $ERR_INVALID_ARG_TYPE("source", ["Iterable"], source);
   }
 
   validateObject(options, "options");
@@ -335,7 +428,7 @@ function toReadableSync(source: Iterable<Uint8Array[]>, options = kNullPrototype
   validateInteger(highWaterMark, "options.highWaterMark", 0);
 
   const ReadableCtor = lazyReadable();
-  const iterator = source[SymbolIterator]();
+  const iterator = source[Symbol.iterator]();
   let hasBatch = false;
   let batch: Uint8Array[] | undefined;
   let batchIndex = 0;
@@ -344,30 +437,43 @@ function toReadableSync(source: Iterable<Uint8Array[]>, options = kNullPrototype
     __proto__: null,
     highWaterMark,
     read() {
-      for (;;) {
-        if (hasBatch) {
-          while (batchIndex < batch!.length) {
-            if (!this.push(batch![batchIndex++])) return;
+      try {
+        for (;;) {
+          if (hasBatch) {
+            while (batchIndex < batch!.length) {
+              if (!this.push(batch![batchIndex++])) return;
+            }
+            batch = undefined;
+            hasBatch = false;
+            batchIndex = 0;
           }
-          batch = undefined;
-          hasBatch = false;
-          batchIndex = 0;
-        }
 
-        const result = iterator.next();
-        const { done } = result;
-        if (done) {
-          this.push(null);
-          return;
+          const result = iterator.next();
+          const { done } = result;
+          if (done) {
+            this.push(null);
+            return;
+          }
+          batch = result.value;
+          hasBatch = true;
         }
-        batch = result.value;
-        hasBatch = true;
+      } catch (error) {
+        const classicError = toClassicError(error);
+        throw classicError;
       }
     },
     destroy(err, cb) {
       batch = undefined;
       hasBatch = false;
-      if (typeof iterator.return === "function") iterator.return();
+      try {
+        const returnMethod = iterator.return;
+        if (typeof returnMethod === "function") {
+          returnMethod.$call(iterator);
+        }
+      } catch (error) {
+        cb(err || toClassicError(error));
+        return;
+      }
       cb(err);
     },
   });
@@ -383,24 +489,42 @@ const fromWritableCache = new WeakMap<object, Map<string, object>>();
 /**
  * Create a stream/iter Writer adapter from a classic Writable (or duck-type).
  *
- * Duck-type requirements: write() and on()/off() methods.
+ * Duck-type requirements: write(), end(), destroy(), on(), and
+ * removeListener() methods.
  * Falls back to sensible defaults for missing properties like
  * writableHighWaterMark, writableLength, writableObjectMode.
  * @param {object} writable - A classic Writable or duck-type.
  * @param {object} [options]
- * @param {string} [options.backpressure] - 'strict', 'block',
+ * @param {string} [options.backpressure] - 'strict', 'unbounded',
  *   'drop-newest'. 'drop-oldest' is not supported.
  * @returns {object} A stream/iter Writer adapter.
  */
 interface DrainWaiter {
   __proto__?: null;
-  resolve: () => void;
-  reject: (err?: unknown) => void;
+  resolve: (value?: unknown) => void;
+  reject: (reason?: unknown) => void;
+  close: () => void;
 }
 
-function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
-  if (writable == null || typeof writable.write !== "function" || typeof writable.on !== "function") {
-    throw $ERR_INVALID_ARG_TYPE("writable", "Writable", writable);
+interface PendingWrite {
+  __proto__?: null;
+  chunks: Uint8Array[];
+  resolve: (value?: unknown) => void;
+  reject: (reason?: unknown) => void;
+  signal: AbortSignal | undefined;
+  onAbort: (() => void) | undefined;
+}
+
+function fromWritable(writable, options = kNullPrototype) {
+  if (
+    writable == null ||
+    typeof writable.write !== "function" ||
+    typeof writable.end !== "function" ||
+    typeof writable.destroy !== "function" ||
+    typeof writable.on !== "function" ||
+    typeof writable.removeListener !== "function"
+  ) {
+    throw $ERR_INVALID_ARG_TYPE("writable", ["Writable"], writable);
   }
 
   validateObject(options, "options");
@@ -446,269 +570,460 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
   // expose the full stream.Writable property set.
   const hwm = writable.writableHighWaterMark ?? 16384;
   let totalBytes = 0;
+  let errored = false;
+  let error;
+  let ending = false;
+  let endStarted = false;
+  let pendingEnd;
+  let needsDrain = false;
+  let finished = false;
+  let pendingWrites = new RingBuffer<PendingWrite>();
+  let drainWaiters: DrainWaiter[] = [];
+  let drainListenerInstalled = false;
+  let terminalListenersInstalled = false;
 
-  // Waiters pending on backpressure resolution (block policy only).
-  // Multiple un-awaited writes can each add a waiter, so this must be
-  // a list. A single persistent 'drain' listener and 'error' listener
-  // (installed once lazily) resolve or reject all waiters to avoid
-  // accumulating per-write listeners on the stream.
-  let waiters: DrainWaiter[] = [];
-  let listenersInstalled = false;
-  let onDrain: (() => void) | undefined;
-  let onError: ((err: unknown) => void) | undefined;
-
-  function installListeners() {
-    if (listenersInstalled) return;
-    listenersInstalled = true;
-    onDrain = () => {
-      const pending = waiters;
-      waiters = [];
-      for (let i = 0; i < pending.length; i++) {
-        pending[i].resolve();
-      }
-    };
-    onError = err => {
-      const pending = waiters;
-      waiters = [];
-      for (let i = 0; i < pending.length; i++) {
-        pending[i].reject(err);
-      }
-    };
+  function installDrainListener() {
+    if (drainListenerInstalled) return;
+    drainListenerInstalled = true;
     writable.on("drain", onDrain);
-    writable.on("error", onError);
   }
 
-  // Reject all pending waiters and remove the drain/error listeners.
-  function cleanup(err?) {
-    const pending = waiters;
-    waiters = [];
-    for (let i = 0; i < pending.length; i++) {
-      pending[i].reject(err ?? $makeAbortError());
+  function removeDrainListenerIfIdle() {
+    if (!drainListenerInstalled || pendingWrites.length !== 0 || drainWaiters.length !== 0) {
+      return;
     }
-    if (!listenersInstalled) return;
-    listenersInstalled = false;
-    writable.removeListener("drain", onDrain!);
-    writable.removeListener("error", onError!);
+    drainListenerInstalled = false;
+    writable.removeListener("drain", onDrain);
   }
 
-  function waitForDrain() {
-    const { promise, resolve, reject } = PromiseWithResolvers<void>();
-    waiters.push({ __proto__: null, resolve, reject });
-    installListeners();
-    return promise;
+  function removeTerminalListeners() {
+    if (!terminalListenersInstalled) return;
+    terminalListenersInstalled = false;
+    writable.removeListener("error", onError);
+    writable.removeListener("finish", onFinish);
+    writable.removeListener("close", onClose);
   }
 
-  function isWritable() {
+  function cleanupPendingSignal(entry) {
+    if (entry.signal === undefined) return;
+    entry.signal.removeEventListener("abort", entry.onAbort);
+    entry.signal = undefined;
+    entry.onAbort = undefined;
+  }
+
+  // Without preserveReason (a clean finish), reason is unused.
+  function cleanup(reason?: unknown, preserveReason = false, keepTerminalListeners = false) {
+    const pending = drainWaiters;
+    drainWaiters = [];
+    for (let i = 0; i < pending.length; i++) {
+      if (preserveReason) {
+        pending[i].reject(reason);
+      } else {
+        pending[i].close();
+      }
+    }
+
+    const writes = pendingWrites;
+    pendingWrites = new RingBuffer();
+    while (writes.length !== 0) {
+      const entry = writes.shift()!;
+      cleanupPendingSignal(entry);
+      entry.reject(preserveReason ? reason : $makeAbortError());
+    }
+
+    if (drainListenerInstalled) {
+      drainListenerInstalled = false;
+      writable.removeListener("drain", onDrain);
+    }
+    if (!keepTerminalListeners) removeTerminalListeners();
+  }
+
+  function isUnderlyingWritable() {
+    syncWritableError();
     // Duck-typed streams may not have these properties -- treat missing
     // as false (i.e., writable is still open).
     return (
-      !(writable.destroyed ?? false) && !(writable.writableFinished ?? false) && !(writable.writableEnded ?? false)
+      !errored &&
+      !finished &&
+      !(writable.destroyed ?? false) &&
+      !(writable.writableFinished ?? false) &&
+      !(writable.writableEnded ?? false)
     );
   }
 
+  function isWritable() {
+    return !ending && isUnderlyingWritable();
+  }
+
   function isFull() {
-    return (writable.writableLength ?? 0) >= hwm;
+    return needsDrain || (writable.writableNeedDrain ?? false) || (hwm > 0 && (writable.writableLength ?? 0) >= hwm);
   }
 
   function writeChunks(chunks) {
     let ok = true;
     for (let i = 0; i < chunks.length; i++) {
-      const bytes = toUint8Array(chunks[i]);
+      const bytes = chunks[i];
+      if (!writable.write(bytes)) {
+        needsDrain = true;
+        ok = false;
+      }
       totalBytes += bytes.byteLength;
-      ok = writable.write(bytes);
     }
     return ok;
+  }
+
+  function writeBatch(chunks) {
+    if (typeof writable.cork !== "function" || typeof writable.uncork !== "function") {
+      return writeChunks(chunks);
+    }
+    writable.cork();
+    try {
+      return writeChunks(chunks);
+    } finally {
+      writable.uncork();
+    }
+  }
+
+  function maybeStartEnd() {
+    if (ending && pendingWrites.length === 0) startEnd();
+  }
+
+  function settleDrainWaiters(value) {
+    const pending = drainWaiters;
+    drainWaiters = [];
+    for (let i = 0; i < pending.length; i++) {
+      pending[i].resolve(value);
+    }
+  }
+
+  function flushPendingWrites() {
+    while (pendingWrites.length !== 0 && isUnderlyingWritable() && !isFull()) {
+      const entry = pendingWrites.shift()!;
+      cleanupPendingSignal(entry);
+      let ok;
+      try {
+        ok = writeBatch(entry.chunks);
+      } catch (reason) {
+        entry.reject(reason);
+        continue;
+      }
+      if (errored) {
+        entry.reject(error);
+        break;
+      }
+      entry.resolve();
+      if (!ok) break;
+    }
+
+    if (pendingWrites.length !== 0) installDrainListener();
+    if (pendingWrites.length === 0) {
+      if (ending) {
+        settleDrainWaiters(false);
+      } else if (isUnderlyingWritable() && !isFull()) {
+        settleDrainWaiters(true);
+      }
+    }
+    removeDrainListenerIfIdle();
+    maybeStartEnd();
+  }
+
+  function queueWrite(chunks, signal) {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const entry: PendingWrite = {
+      __proto__: null,
+      chunks,
+      resolve,
+      reject,
+      signal: undefined,
+      onAbort: undefined,
+    };
+    pendingWrites.push(entry);
+    installDrainListener();
+
+    if (signal !== undefined) {
+      entry.signal = signal;
+      entry.onAbort = () => {
+        const index = pendingWrites.indexOf(entry);
+        // Defensive: every dequeue path removes this listener first.
+        if (index === -1) return;
+        pendingWrites.removeAt(index);
+        cleanupPendingSignal(entry);
+        reject(signal.reason);
+        removeDrainListenerIfIdle();
+        flushPendingWrites();
+      };
+      onSignalAbort(signal, entry.onAbort);
+    }
+
+    return promise;
+  }
+
+  function onDrain() {
+    needsDrain = false;
+    flushPendingWrites();
+  }
+
+  function finishWithError(reason, keepTerminalListeners = false) {
+    // Defensive: callers already check errored.
+    if (errored) return;
+    errored = true;
+    error = reason;
+    ending = false;
+    const end = pendingEnd;
+    pendingEnd = undefined;
+    cleanup(reason, true, keepTerminalListeners);
+    end?.reject(reason);
+  }
+
+  function syncWritableError() {
+    if (errored) return;
+    const reason = writable.errored;
+    if (reason !== undefined && reason !== null) {
+      finishWithError(reason, true);
+    }
+  }
+
+  function onError(reason) {
+    if (errored) {
+      removeTerminalListeners();
+      return;
+    }
+    finishWithError(reason);
+  }
+
+  function onFinish() {
+    if (errored || finished) return;
+    finished = true;
+    ending = false;
+    const end = pendingEnd;
+    pendingEnd = undefined;
+    cleanup();
+    end?.resolve(totalBytes);
+  }
+
+  function onClose() {
+    syncWritableError();
+    if (errored) {
+      removeTerminalListeners();
+      return;
+    }
+    // Duck-typed Writables may finish without emitting 'finish'.
+    if (writable.writableFinished ?? false) {
+      onFinish();
+      removeTerminalListeners();
+      return;
+    }
+
+    finished = true;
+    ending = false;
+    const end = pendingEnd;
+    pendingEnd = undefined;
+    const reason = $makeAbortError();
+    cleanup(reason, true);
+    end?.reject(reason);
+  }
+
+  function startEnd() {
+    // Defensive: nothing flushes again once the end has started.
+    if (endStarted || pendingEnd === undefined) return;
+    endStarted = true;
+    const end = pendingEnd;
+
+    try {
+      if (!(writable.writableEnded ?? false)) writable.end();
+      syncWritableError();
+      if (!errored && (writable.writableFinished ?? false)) onFinish();
+    } catch (reason) {
+      pendingEnd = undefined;
+      ending = false;
+      errored = true;
+      error = reason;
+      cleanup(reason, true, true);
+      end.reject(reason);
+      try {
+        writable.destroy(toClassicError(reason));
+      } catch {
+        removeTerminalListeners();
+      }
+    }
+  }
+
+  writable.on("error", onError);
+  writable.on("finish", onFinish);
+  writable.on("close", onClose);
+  terminalListenersInstalled = true;
+  syncWritableError();
+  if (!errored && (writable.writableFinished ?? false)) {
+    onFinish();
+  } else if (!errored && (writable.destroyed ?? false)) {
+    onClose();
   }
 
   const writer = {
     __proto__: null,
 
-    get desiredSize() {
+    get canWrite() {
       if (!isWritable()) return null;
-      return Math.max(0, hwm - (writable.writableLength ?? 0));
+      return pendingWrites.length === 0 && !isFull();
     },
 
-    writeSync(_chunk) {
+    writeSync(chunk) {
+      toWriterUint8Array(chunk);
       return false;
     },
 
-    writevSync(_chunks) {
+    writevSync(chunks) {
+      convertChunks(chunks);
       return false;
     },
 
-    // Backpressure semantics: write() resolves when the data is accepted
-    // into the Writable's internal buffer, NOT when _write() has flushed
-    // it to the underlying resource. This matches the Writer spec -- the
-    // PushWriter resolves on buffer acceptance too. Classic Writable flow
-    // control works the same way: write rapidly until write() returns
-    // false, then wait for 'drain'. The _write callback is involved in
-    // backpressure indirectly -- 'drain' fires after callbacks drain the
-    // buffer below highWaterMark. Per-write errors from _write surface
-    // as 'error' events caught by our generic error handler, rejecting
-    // the next pending operation rather than the already-resolved one.
-    //
-    // The options.signal parameter from the Writer interface is ignored.
-    // Classic stream.Writable has no per-write abort signal support;
-    // cancellation should be handled at the pipeline level instead.
-    write(chunk) {
+    // Writes made with available capacity resolve when accepted by the classic
+    // Writable. Writes made while it is full stay in this adapter until drain,
+    // so operation signals can cancel them before they are committed.
+    write(chunk, options) {
+      const bytes = toWriterUint8Array(chunk);
+      const signal = getWriterSignal(options);
+      syncWritableError();
+      if (errored) return Promise.$reject(error);
       if (!isWritable()) {
-        return Promise.reject($ERR_STREAM_WRITE_AFTER_END());
+        return Promise.$reject($ERR_STREAM_WRITE_AFTER_END_TypeError());
+      }
+      if (signal?.aborted) return Promise.$reject(signal.reason);
+
+      const hasPendingWrites = pendingWrites.length !== 0;
+      if (hasPendingWrites || isFull()) {
+        if (backpressure === "drop-newest") {
+          totalBytes += bytes.byteLength;
+          return Promise.$resolve();
+        }
+        if (backpressure === "strict" && hasPendingWrites) {
+          return Promise.$reject(
+            $ERR_INVALID_STATE_RangeError(
+              "Backpressure violation: too many pending writes. " + "Await each write() call to respect backpressure.",
+            ),
+          );
+        }
+        return queueWrite([bytes], signal);
       }
 
-      let bytes;
       try {
-        bytes = toUint8Array(chunk);
-      } catch (err) {
-        return Promise.reject(err);
+        writeChunks([bytes]);
+      } catch (reason) {
+        return Promise.$reject(reason);
       }
-
-      if (backpressure === "strict" && isFull()) {
-        return Promise.reject(
-          $ERR_INVALID_STATE_RangeError(
-            "Backpressure violation: buffer is full. " + "Await each write() call to respect backpressure.",
-          ),
-        );
-      }
-
-      if (backpressure === "drop-newest" && isFull()) {
-        // Silently discard. Still count bytes for consistency with
-        // PushWriter, which counts dropped bytes in totalBytes.
-        totalBytes += bytes.byteLength;
-        return Promise.resolve();
-      }
-
-      totalBytes += bytes.byteLength;
-      const ok = writable.write(bytes);
-      if (ok) return Promise.resolve();
-
-      // backpressure === 'block' (or strict with room that filled on
-      // this write -- writable.write() accepted the data but returned
-      // false indicating the buffer is now at/over hwm).
-      if (backpressure === "block") {
-        return waitForDrain();
-      }
-
-      // strict: the write was accepted (there was room before writing)
-      // but the buffer is now full. Resolve -- the *next* write will
-      // be rejected if the caller ignores backpressure.
-      return Promise.resolve();
+      if (errored) return Promise.$reject(error);
+      return Promise.$resolve();
     },
 
-    writev(chunks) {
-      if (!Array.isArray(chunks)) {
-        throw $ERR_INVALID_ARG_TYPE("chunks", "Array", chunks);
-      }
+    writev(chunks, options) {
+      chunks = convertChunks(chunks);
+      const signal = getWriterSignal(options);
+      syncWritableError();
+      if (errored) return Promise.$reject(error);
       if (!isWritable()) {
-        return Promise.reject($ERR_STREAM_WRITE_AFTER_END());
+        return Promise.$reject($ERR_STREAM_WRITE_AFTER_END_TypeError());
       }
+      if (signal?.aborted) return Promise.$reject(signal.reason);
+      if (chunks.length === 0) return Promise.$resolve();
 
-      if (backpressure === "strict" && isFull()) {
-        return Promise.reject(
-          $ERR_INVALID_STATE_RangeError(
-            "Backpressure violation: buffer is full. " + "Await each write() call to respect backpressure.",
-          ),
-        );
-      }
-
-      if (backpressure === "drop-newest" && isFull()) {
-        // Discard entire batch.
-        for (let i = 0; i < chunks.length; i++) {
-          totalBytes += toUint8Array(chunks[i]).byteLength;
+      const hasPendingWrites = pendingWrites.length !== 0;
+      if (hasPendingWrites || isFull()) {
+        if (backpressure === "drop-newest") {
+          for (let i = 0; i < chunks.length; i++) {
+            totalBytes += chunks[i].byteLength;
+          }
+          return Promise.$resolve();
         }
-        return Promise.resolve();
-      }
-
-      let ok = true;
-      if (typeof writable.cork === "function" && typeof writable.uncork === "function") {
-        writable.cork();
-        try {
-          ok = writeChunks(chunks);
-        } finally {
-          writable.uncork();
+        if (backpressure === "strict" && hasPendingWrites) {
+          return Promise.$reject(
+            $ERR_INVALID_STATE_RangeError(
+              "Backpressure violation: too many pending writes. " + "Await each write() call to respect backpressure.",
+            ),
+          );
         }
-      } else {
-        ok = writeChunks(chunks);
+        return queueWrite(chunks, signal);
       }
 
-      if (ok) return Promise.resolve();
-
-      if (backpressure === "block") {
-        return waitForDrain();
+      try {
+        writeBatch(chunks);
+      } catch (reason) {
+        return Promise.$reject(reason);
       }
 
-      return Promise.resolve();
+      if (errored) return Promise.$reject(error);
+      return Promise.$resolve();
     },
 
     endSync() {
       return -1;
     },
 
-    // options.signal is ignored for the same reason as write().
-    end() {
+    end(options) {
+      const signal = getWriterSignal(options);
+      syncWritableError();
+      if (errored) return Promise.$reject(error);
+      if (signal?.aborted) return Promise.$reject(signal.reason);
+      if (pendingEnd) return raceWithSignal(pendingEnd.promise, signal);
       if ((writable.writableFinished ?? false) || (writable.destroyed ?? false)) {
         cleanup();
-        return Promise.resolve(totalBytes);
+        return raceWithSignal(Promise.$resolve(totalBytes), signal);
       }
 
-      const { promise, resolve, reject } = PromiseWithResolvers();
-
-      if (!(writable.writableEnded ?? false)) {
-        writable.end();
-      }
-
-      eos(writable, { writable: true, readable: false }, err => {
-        cleanup(err);
-        if (err) reject(err);
-        else resolve(totalBytes);
-      });
-
-      return promise;
+      pendingEnd = Promise.withResolvers();
+      const { promise } = pendingEnd;
+      ending = true;
+      maybeStartEnd();
+      return raceWithSignal(promise, signal);
     },
 
     fail(reason) {
-      cleanup(reason);
-      if (typeof writable.destroy === "function") {
-        writable.destroy(reason);
+      syncWritableError();
+      if (errored || (writable.writableFinished ?? false) || (writable.destroyed ?? false)) {
+        return;
+      }
+      errored = true;
+      error = reason;
+      ending = false;
+      pendingEnd?.reject(reason);
+      pendingEnd = undefined;
+      cleanup(reason, true, true);
+      try {
+        writable.destroy(toClassicError(reason));
+      } catch (destroyError) {
+        removeTerminalListeners();
+        throw destroyError;
       }
     },
 
-    [SymbolAsyncDispose]() {
+    [Symbol.asyncDispose]() {
+      if (pendingEnd) return pendingEnd.promise;
       if (isWritable()) {
-        cleanup();
-        if (typeof writable.destroy === "function") {
-          writable.destroy();
-        }
+        this.fail();
       }
-      return Promise.resolve();
+      return Promise.$resolve();
     },
 
-    [SymbolDispose]() {
-      if (isWritable()) {
-        cleanup();
-        if (typeof writable.destroy === "function") {
-          writable.destroy();
-        }
-      }
+    [Symbol.dispose]() {
+      this.fail();
     },
   };
 
   // drainableProtocol
   writer[drainableProtocol] = function () {
     if (!isWritable()) return null;
-    if ((writable.writableLength ?? 0) < hwm) {
-      return Promise.resolve(true);
+    if (pendingWrites.length === 0 && !isFull()) {
+      return Promise.$resolve(true);
     }
-    const { promise, resolve } = PromiseWithResolvers();
-    waiters.push({
+    const { promise, resolve, reject } = Promise.withResolvers();
+    drainWaiters.push({
       __proto__: null,
-      resolve() {
-        resolve(true);
-      },
-      reject() {
+      resolve,
+      reject,
+      close() {
         resolve(false);
       },
     });
-    installListeners();
+    installDrainListener();
     return promise;
   };
 
@@ -730,7 +1045,7 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
  */
 function toWritable(writer: Writer) {
   if (typeof writer?.write !== "function") {
-    throw $ERR_INVALID_ARG_TYPE("writer", "Writer", writer);
+    throw $ERR_INVALID_ARG_TYPE("writer", ["Writer"], writer);
   }
 
   const WritableCtor = lazyWritable();
@@ -741,40 +1056,15 @@ function toWritable(writer: Writer) {
   const hasEnd = typeof writer.end === "function";
   const hasEndSync = hasEnd && typeof writer.endSync === "function";
   const hasFail = typeof writer.fail === "function";
-  const hasSyncWriteAccepted = typeof writer[kSyncWriteAccepted] === "function";
-
-  function syncWriteAccepted() {
-    return hasSyncWriteAccepted && writer[kSyncWriteAccepted as Keys["kSyncWriteAccepted"]]!();
-  }
-
-  function finishAfterSyncBackpressure(cb: $Node.ErrorCallback) {
-    let ondrain: Promise<boolean> | null | undefined;
-    try {
-      if (typeof writer[drainableProtocol] === "function") {
-        ondrain = writer[drainableProtocol as Keys["drainableProtocol"]]!();
-      }
-    } catch (err) {
-      cb(err as Error);
-      return;
-    }
-    if (ondrain !== null && ondrain !== undefined) {
-      ondrain.then(drained => {
-        if (drained === false) {
-          cb($ERR_INVALID_STATE_TypeError("Stream closed by consumer"));
-          return;
-        }
-        cb();
-      }, cb);
-      return;
-    }
-    queueMicrotask(cb);
-  }
-
+  const hasDispose = typeof writer[Symbol.dispose] === "function";
+  const hasAsyncDispose = typeof writer[Symbol.asyncDispose] === "function";
+  let writerEnded = false;
+  const classicErrorReasons = new WeakMap<object, any>();
   // Try-sync-first pattern: attempt the synchronous method and fall back to the
-  // async method if it returns false without accepting the data, or if it
-  // throws. When the sync path succeeds, the callback is deferred via
-  // queueMicrotask to preserve the async resolution contract that Writable
-  // internals expect from _write/_writev/_final callbacks.
+  // async method if it returns false (data not accepted synchronously).
+  // When the sync path succeeds, the callback is deferred via queueMicrotask
+  // to preserve the async resolution contract that Writable internals expect
+  // from _write/_writev/_final callbacks.
 
   function _write(chunk, encoding: string, cb: $Node.ErrorCallback) {
     const bytes = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
@@ -784,19 +1074,19 @@ function toWritable(writer: Writer) {
           queueMicrotask(cb);
           return;
         }
-        if (syncWriteAccepted()) {
-          // The chunk was accepted; false only signaled backpressure.
-          finishAfterSyncBackpressure(cb);
-          return;
-        }
-      } catch {
-        // Sync path threw -- fall through to async.
+        // WriteSync returned false: not accepted, fall through to async.
+      } catch (err) {
+        cb(toClassicError(err, classicErrorReasons));
+        return;
       }
     }
     try {
-      writer.write(bytes).then(() => cb(), cb);
+      writer.write(bytes).$then(
+        () => cb(),
+        err => cb(toClassicError(err, classicErrorReasons)),
+      );
     } catch (err) {
-      cb(err as Error);
+      cb(toClassicError(err, classicErrorReasons));
     }
   }
 
@@ -812,24 +1102,25 @@ function toWritable(writer: Writer) {
           queueMicrotask(cb);
           return;
         }
-        if (syncWriteAccepted()) {
-          // The chunks were accepted; false only signaled backpressure.
-          finishAfterSyncBackpressure(cb);
-          return;
-        }
-      } catch {
-        // Sync path threw -- fall through to async.
+        // WritevSync returned false: not accepted, fall through to async.
+      } catch (err) {
+        cb(toClassicError(err, classicErrorReasons));
+        return;
       }
     }
     try {
-      writer.writev!(chunks).then(() => cb(), cb);
+      writer.writev!(chunks).$then(
+        () => cb(),
+        err => cb(toClassicError(err, classicErrorReasons)),
+      );
     } catch (err) {
-      cb(err as Error);
+      cb(toClassicError(err, classicErrorReasons));
     }
   }
 
   function _final(cb: $Node.ErrorCallback) {
     if (!hasEnd) {
+      writerEnded = true;
       queueMicrotask(cb);
       return;
     }
@@ -837,43 +1128,75 @@ function toWritable(writer: Writer) {
       try {
         const result = writer.endSync!();
         if (result >= 0) {
+          writerEnded = true;
           queueMicrotask(cb);
           return;
         }
-      } catch {
-        // Sync path threw -- fall through to async.
+        // Result < 0: can't end synchronously, fall through to async.
+      } catch (err) {
+        cb(toClassicError(err, classicErrorReasons));
+        return;
       }
     }
     try {
-      writer.end!().then(() => cb(), cb);
+      writer.end!().$then(
+        () => {
+          writerEnded = true;
+          cb();
+        },
+        err => cb(toClassicError(err, classicErrorReasons)),
+      );
     } catch (err) {
-      cb(err as Error);
+      cb(toClassicError(err, classicErrorReasons));
     }
+  }
+
+  function _destroy(err, cb) {
+    if (!err && writerEnded) {
+      cb();
+      return;
+    }
+
+    let result;
+    try {
+      if (hasFail) {
+        if (err) {
+          const wrapped = classicErrorReasons.get(err);
+          classicErrorReasons.delete(err);
+          writer.fail!(wrapped === undefined ? err : wrapped.reason);
+        } else {
+          writer.fail!();
+        }
+      } else if (hasDispose) {
+        writer[Symbol.dispose]();
+      } else if (hasAsyncDispose) {
+        result = writer[Symbol.asyncDispose]();
+      }
+    } catch (error) {
+      cb(err || toClassicError(error, classicErrorReasons));
+      return;
+    }
+
+    if (result !== undefined) {
+      Promise.$resolve(result).$then(
+        () => cb(err),
+        error => cb(err || toClassicError(error, classicErrorReasons)),
+      );
+      return;
+    }
+    cb(err);
   }
 
   interface WriterWritableOptions {
     __proto__?: null;
-    highWaterMark: number;
     write: typeof _write;
     writev?: typeof _writev;
     final: typeof _final;
     destroy: typeof _destroy;
   }
 
-  function _destroy(err: Error | null, cb: $Node.ErrorCallback) {
-    if (err && hasFail) {
-      writer.fail!(err);
-    }
-    cb();
-  }
-
   const writableOptions: WriterWritableOptions = {
     __proto__: null,
-    // Use MAX_SAFE_INTEGER to effectively disable the Writable's
-    // internal buffering. The underlying stream/iter Writer has its
-    // own backpressure handling; we want _write to be called
-    // immediately so the Writer can manage flow control directly.
-    highWaterMark: Number.MAX_SAFE_INTEGER,
     write: _write,
     final: _final,
     destroy: _destroy,

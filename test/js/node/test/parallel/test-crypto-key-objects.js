@@ -24,7 +24,18 @@ const {
   generateKeyPairSync,
 } = require('crypto');
 
-const { hasOpenSSL3 } = require('../common/crypto');
+const {
+  hasOpenSSL,
+  hasFIPS,
+  isBoringSSL,
+} = require('../common/crypto');
+
+const fips3 = hasFIPS(3);
+const fips35 = hasFIPS(3, 5);
+const fips30 = fips3 && !fips35;
+const fips4 = hasFIPS(4);
+const rejectsXCurves = fips35;
+const fipsDigestErrorCode = 'ERR_OSSL_DIGEST_NOT_ALLOWED';
 
 const fixtures = require('../common/fixtures');
 
@@ -170,6 +181,23 @@ const privateDsa = fixtures.readKey('dsa_private_encrypted_1025.pem',
   assert.strictEqual(derivedPublicKey.asymmetricKeyType, 'rsa');
   assert.strictEqual(derivedPublicKey.symmetricKeySize, undefined);
 
+  // The private key should not be extractable from the derived public key.
+  assert.throws(() => derivedPublicKey.export({ format: 'pem', type: 'pkcs8' }),
+                { code: 'ERR_INVALID_ARG_VALUE' });
+  assert.throws(() => derivedPublicKey.export({ format: 'der', type: 'pkcs8' }),
+                { code: 'ERR_INVALID_ARG_VALUE' });
+  // JWK export should only contain public components, no 'd'.
+  {
+    const jwkExport = derivedPublicKey.export({ format: 'jwk' });
+    assert.strictEqual(jwkExport.kty, 'RSA');
+    assert.strictEqual(jwkExport.d, undefined);
+    assert.strictEqual(jwkExport.dp, undefined);
+    assert.strictEqual(jwkExport.dq, undefined);
+    assert.strictEqual(jwkExport.qi, undefined);
+    assert.strictEqual(jwkExport.p, undefined);
+    assert.strictEqual(jwkExport.q, undefined);
+  }
+
   const publicKeyFromJwk = createPublicKey({ key: publicJwk, format: 'jwk' });
   assert.strictEqual(publicKeyFromJwk.type, 'public');
   assert.strictEqual(publicKeyFromJwk.toString(), '[object KeyObject]');
@@ -184,15 +212,26 @@ const privateDsa = fixtures.readKey('dsa_private_encrypted_1025.pem',
 
   // It should also be possible to import an encrypted private key as a public
   // key.
-  const decryptedKey = createPublicKey({
-    key: privateKey.export({
+  const passphrase = 'password';
+  if (fips4) {
+    assert.throws(() => privateKey.export({
       type: 'pkcs8',
       format: 'pem',
       passphrase: '123',
       cipher: 'aes-128-cbc'
+    }), {
+      code: 'ERR_OSSL_PASSWORD_STRENGTH_TOO_WEAK',
+    });
+  }
+  const decryptedKey = createPublicKey({
+    key: privateKey.export({
+      type: 'pkcs8',
+      format: 'pem',
+      passphrase,
+      cipher: 'aes-128-cbc'
     }),
     format: 'pem',
-    passphrase: '123'
+    passphrase
   });
   assert.strictEqual(decryptedKey.type, 'public');
   assert.strictEqual(decryptedKey.asymmetricKeyType, 'rsa');
@@ -229,6 +268,18 @@ const privateDsa = fixtures.readKey('dsa_private_encrypted_1025.pem',
     code: 'ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS'
   });
 
+  // Importing an RSA private JWK where n does not equal p * q should fail.
+  assert.throws(
+    () => createPrivateKey({ key: { ...jwk, n: `A${publicJwk.n.slice(1)}` }, format: 'jwk' }),
+    { code: 'ERR_CRYPTO_INVALID_JWK' }
+  );
+
+  // Importing a public-only RSA JWK as a private key should fail.
+  assert.throws(
+    () => createPrivateKey({ key: publicJwk, format: 'jwk' }),
+    { code: 'ERR_CRYPTO_INVALID_JWK' }
+  );
+
   const publicDER = publicKey.export({
     format: 'der',
     type: 'pkcs1'
@@ -243,14 +294,14 @@ const privateDsa = fixtures.readKey('dsa_private_encrypted_1025.pem',
   assert(Buffer.isBuffer(privateDER));
 
   const plaintext = Buffer.from('Hello world', 'utf8');
-  const testDecryption = (fn, ciphertexts, decryptionKeys) => {
+  const testDecryption = common.mustCall((fn, ciphertexts, decryptionKeys) => {
     for (const ciphertext of ciphertexts) {
       for (const key of decryptionKeys) {
         const deciphered = fn(key, ciphertext);
         assert.deepStrictEqual(deciphered, plaintext);
       }
     }
-  };
+  }, 2);
 
   testDecryption(privateDecrypt, [
     // Encrypt using the public key.
@@ -299,14 +350,20 @@ const privateDsa = fixtures.readKey('dsa_private_encrypted_1025.pem',
   // This should not cause a crash: https://github.com/nodejs/node/issues/25247
   assert.throws(() => {
     createPrivateKey({ key: '' });
-  }, hasOpenSSL3 ? {
+  }, hasOpenSSL(3) ? {
     message: 'error:1E08010C:DECODER routines::unsupported',
-  } : {
-    message: /error:(0909006C|0900006e):PEM routines:(get_name|OPENSSL_internal):(no start line|NO_START_LINE)/,
-    code: /ERR_OSSL_(PEM_)?NO_START_LINE/,
-    reason: /no start line|NO_START_LINE/,
+  } : isBoringSSL ? {
+    message: 'error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE',
+    code: 'ERR_OSSL_PEM_NO_START_LINE',
+    reason: 'NO_START_LINE',
     library: 'PEM routines',
-    function: /get_name|OPENSSL_internal/,
+    function: 'OPENSSL_internal',
+  } : {
+    message: 'error:0909006C:PEM routines:get_name:no start line',
+    code: 'ERR_OSSL_PEM_NO_START_LINE',
+    reason: 'no start line',
+    library: 'PEM routines',
+    function: 'get_name',
   });
 
   // This should not abort either: https://github.com/nodejs/node/issues/29904
@@ -314,7 +371,7 @@ const privateDsa = fixtures.readKey('dsa_private_encrypted_1025.pem',
     createPrivateKey({ key: Buffer.alloc(0), format: 'der', type: 'spki' });
   }, {
     code: 'ERR_INVALID_ARG_VALUE',
-    message: "The property 'options.type' is invalid. Received 'spki'"
+    message: "The property 'key.type' is invalid. Received 'spki'"
   });
 
   // Unlike SPKI, PKCS#1 is a valid encoding for private keys (and public keys),
@@ -325,16 +382,19 @@ const privateDsa = fixtures.readKey('dsa_private_encrypted_1025.pem',
       type: 'pkcs1'
     });
     createPrivateKey({ key, format: 'der', type: 'pkcs1' });
-  }, hasOpenSSL3 ? {
+  }, hasOpenSSL(3) ? {
     message: /error:1E08010C:DECODER routines::unsupported/,
     library: 'DECODER routines'
+  } : isBoringSSL ? {
+    library: 'public key routines',
+    message: 'error:06000066:public key routines:OPENSSL_internal:DECODE_ERROR'
   } : {
-    message: /asn1 encoding|public key routines/,
-    library: /asn1 encoding routines|public key routines/
+    message: /asn1 encoding/,
+    library: 'asn1 encoding routines'
   });
 }
 
-const keyTypeTests = [
+for (const info of [
   { private: fixtures.readKey('ed25519_private.pem', 'ascii'),
     public: fixtures.readKey('ed25519_public.pem', 'ascii'),
     keyType: 'ed25519',
@@ -342,6 +402,17 @@ const keyTypeTests = [
       crv: 'Ed25519',
       x: 'K1wIouqnuiA04b3WrMa-xKIKIpfHetNZRv3h9fBf768',
       d: 'wVK6M3SMhQh3NK-7GRrSV-BVWQx1FO5pW8hhQeu_NdA',
+      kty: 'OKP'
+    } },
+  { private: fixtures.readKey('ed448_private.pem', 'ascii'),
+    public: fixtures.readKey('ed448_public.pem', 'ascii'),
+    keyType: 'ed448',
+    jwk: {
+      crv: 'Ed448',
+      x: 'oX_ee5-jlcU53-BbGRsGIzly0V-SZtJ_oGXY0udf84q2hTW2RdstLktvwpkVJOoNb7o' +
+         'Dgc2V5ZUA',
+      d: '060Ke71sN0GpIc01nnGgMDkp0sFNQ09woVo4AM1ffax1-mjnakK0-p-S7-Xf859QewX' +
+         'jcR9mxppY',
       kty: 'OKP'
     } },
   { private: fixtures.readKey('x25519_private.pem', 'ascii'),
@@ -353,37 +424,26 @@ const keyTypeTests = [
       d: 'mL_IWm55RrALUGRfJYzw40gEYWMvtRkesP9mj8o8Omc',
       kty: 'OKP'
     } },
-];
-    
-if (!common.openSSLIsBoringSSL) {
-  keyTypeTests.push(
-    { private: fixtures.readKey('ed448_private.pem', 'ascii'),
-      public: fixtures.readKey('ed448_public.pem', 'ascii'),
-      keyType: 'ed448',
-      jwk: {
-        crv: 'Ed448',
-        x: 'oX_ee5-jlcU53-BbGRsGIzly0V-SZtJ_oGXY0udf84q2hTW2RdstLktvwpkVJOoNb7o' +
-           'Dgc2V5ZUA',
-        d: '060Ke71sN0GpIc01nnGgMDkp0sFNQ09woVo4AM1ffax1-mjnakK0-p-S7-Xf859QewX' +
-           'jcR9mxppY',
-        kty: 'OKP'
-      } },
-    { private: fixtures.readKey('x448_private.pem', 'ascii'),
-      public: fixtures.readKey('x448_public.pem', 'ascii'),
-      keyType: 'x448',
-      jwk: {
-        crv: 'X448',
-        x: 'ioHSHVpTs6hMvghosEJDIR7ceFiE3-Xccxati64oOVJ7NWjfozE7ae31PXIUFq6cVYg' +
-          'vSKsDFPA',
-        d: 'tMNtrO_q8dlY6Y4NDeSTxNQ5CACkHiPvmukidPnNIuX_EkcryLEXt_7i6j6YZMKsrWy' +
-          'S0jlSYJk',
-        kty: 'OKP'
-      } },
-  );
-}
-
-for (const info of keyTypeTests) {
+  { private: fixtures.readKey('x448_private.pem', 'ascii'),
+    public: fixtures.readKey('x448_public.pem', 'ascii'),
+    keyType: 'x448',
+    jwk: {
+      crv: 'X448',
+      x: 'ioHSHVpTs6hMvghosEJDIR7ceFiE3-Xccxati64oOVJ7NWjfozE7ae31PXIUFq6cVYg' +
+         'vSKsDFPA',
+      d: 'tMNtrO_q8dlY6Y4NDeSTxNQ5CACkHiPvmukidPnNIuX_EkcryLEXt_7i6j6YZMKsrWy' +
+         'S0jlSYJk',
+      kty: 'OKP'
+    } },
+]) {
   const keyType = info.keyType;
+  const fipsUnsupported =
+    rejectsXCurves && keyType.startsWith('x');
+
+  if (isBoringSSL && keyType.endsWith('448')) {
+    common.printSkipMessage(`Skipping unsupported ${keyType} test case`);
+    continue;
+  }
 
   {
     const key = createPrivateKey(info.private);
@@ -397,19 +457,32 @@ for (const info of keyTypeTests) {
   }
 
   {
-    const key = createPrivateKey({ key: info.jwk, format: 'jwk' });
-    assert.strictEqual(key.type, 'private');
-    assert.strictEqual(key.asymmetricKeyType, keyType);
-    assert.strictEqual(key.symmetricKeySize, undefined);
-    assert.strictEqual(
-      key.export({ type: 'pkcs8', format: 'pem' }), info.private);
-    assert.deepStrictEqual(
-      key.export({ format: 'jwk' }), info.jwk);
+    if (fipsUnsupported) {
+      assert.throws(
+        () => createPrivateKey({ key: info.jwk, format: 'jwk' }),
+        { code: 'ERR_CRYPTO_INVALID_JWK' });
+    } else {
+      const key = createPrivateKey({ key: info.jwk, format: 'jwk' });
+      assert.strictEqual(key.type, 'private');
+      assert.strictEqual(key.asymmetricKeyType, keyType);
+      assert.strictEqual(key.symmetricKeySize, undefined);
+      assert.strictEqual(
+        key.export({ type: 'pkcs8', format: 'pem' }), info.private);
+      assert.deepStrictEqual(
+        key.export({ format: 'jwk' }), info.jwk);
+    }
   }
 
   {
-    for (const input of [
-      info.private, info.public, { key: info.jwk, format: 'jwk' }]) {
+    const inputs = [info.private, info.public];
+    if (fipsUnsupported) {
+      assert.throws(
+        () => createPublicKey({ key: info.jwk, format: 'jwk' }),
+        { code: 'ERR_CRYPTO_INVALID_JWK' });
+    } else {
+      inputs.push({ key: info.jwk, format: 'jwk' });
+    }
+    for (const input of inputs) {
       const key = createPublicKey(input);
       assert.strictEqual(key.type, 'public');
       assert.strictEqual(key.asymmetricKeyType, keyType);
@@ -422,9 +495,92 @@ for (const info of keyTypeTests) {
         key.export({ format: 'jwk' }), jwk);
     }
   }
+
+  // Raw format round-trip
+  {
+    const privKey = createPrivateKey(info.private);
+    const pubKey = createPublicKey(info.public);
+
+    const rawPriv = privKey.export({ format: 'raw-private' });
+    const rawPub = pubKey.export({ format: 'raw-public' });
+    assert(Buffer.isBuffer(rawPriv));
+    assert(Buffer.isBuffer(rawPub));
+
+    const privateOptions = {
+      key: rawPriv, format: 'raw-private', asymmetricKeyType: keyType,
+    };
+    const publicOptions = {
+      key: rawPub, format: 'raw-public', asymmetricKeyType: keyType,
+    };
+    if (fipsUnsupported) {
+      assert.throws(
+        () => createPrivateKey(privateOptions),
+        { code: 'ERR_INVALID_ARG_VALUE' });
+      assert.throws(
+        () => createPublicKey(publicOptions),
+        { code: 'ERR_INVALID_ARG_VALUE' });
+    } else {
+      const importedPriv = createPrivateKey(privateOptions);
+      assert.strictEqual(importedPriv.type, 'private');
+      assert.strictEqual(importedPriv.asymmetricKeyType, keyType);
+      assert.deepStrictEqual(
+        importedPriv.export({ format: 'raw-private' }), rawPriv);
+
+      const importedPub = createPublicKey(publicOptions);
+      assert.strictEqual(importedPub.type, 'public');
+      assert.strictEqual(importedPub.asymmetricKeyType, keyType);
+      assert.deepStrictEqual(
+        importedPub.export({ format: 'raw-public' }), rawPub);
+    }
+  }
 }
 
-const namedCurveEcTests = [
+// Importing an OKP private JWK where x does not match d should fail.
+{
+  const okpJwk = {
+    crv: 'Ed25519',
+    x: 'K1wIouqnuiA04b3WrMa-xKIKIpfHetNZRv3h9fBf768',
+    d: 'wVK6M3SMhQh3NK-7GRrSV-BVWQx1FO5pW8hhQeu_NdA',
+    kty: 'OKP'
+  };
+
+  assert.throws(
+    () => createPrivateKey({
+      key: { ...okpJwk, x: `A${okpJwk.x.slice(1)}` },
+      format: 'jwk',
+    }),
+    { code: 'ERR_CRYPTO_INVALID_JWK' }
+  );
+
+  // Importing a public-only OKP JWK as a private key should fail.
+  assert.throws(
+    () => createPrivateKey({
+      key: { kty: okpJwk.kty, crv: okpJwk.crv, x: okpJwk.x },
+      format: 'jwk',
+    }),
+    { code: 'ERR_CRYPTO_INVALID_JWK' }
+  );
+
+  // Importing an OKP JWK with missing crv should fail.
+  assert.throws(
+    () => createPublicKey({
+      key: { kty: okpJwk.kty, x: okpJwk.x },
+      format: 'jwk',
+    }),
+    { code: 'ERR_CRYPTO_INVALID_JWK' }
+  );
+
+  // Importing an OKP JWK with invalid crv should fail.
+  assert.throws(
+    () => createPublicKey({
+      key: { ...okpJwk, crv: 'invalid' },
+      format: 'jwk',
+    }),
+    { code: 'ERR_CRYPTO_INVALID_JWK' }
+  );
+}
+
+for (const info of [
   { private: fixtures.readKey('ec_p256_private.pem', 'ascii'),
     public: fixtures.readKey('ec_p256_public.pem', 'ascii'),
     keyType: 'ec',
@@ -435,6 +591,17 @@ const namedCurveEcTests = [
       kty: 'EC',
       x: 'X0mMYR_uleZSIPjNztIkAS3_ud5LhNpbiIFp6fNf2Gs',
       y: 'UbJuPy2Xi0lW7UYTBxPK3yGgDu9EAKYIecjkHX5s2lI'
+    } },
+  { private: fixtures.readKey('ec_secp256k1_private.pem', 'ascii'),
+    public: fixtures.readKey('ec_secp256k1_public.pem', 'ascii'),
+    keyType: 'ec',
+    namedCurve: 'secp256k1',
+    jwk: {
+      crv: 'secp256k1',
+      d: 'c34ocwTwpFa9NZZh3l88qXyrkoYSxvC0FEsU5v1v4IM',
+      kty: 'EC',
+      x: 'cOzhFSpWxhalCbWNdP2H_yUkdC81C9T2deDpfxK7owA',
+      y: '-A3DAZTk9IPppN-f03JydgHaFvL1fAHaoXf4SX4NXyo'
     } },
   { private: fixtures.readKey('ec_p384_private.pem', 'ascii'),
     public: fixtures.readKey('ec_p384_public.pem', 'ascii'),
@@ -461,26 +628,14 @@ const namedCurveEcTests = [
       y: 'Ad3flexBeAfXceNzRBH128kFbOWD6W41NjwKRqqIF26vmgW_8COldGKZjFkOSEASxPB' +
          'cvA2iFJRUyQ3whC00j0Np'
     } },
-];
-
-if (!common.openSSLIsBoringSSL) {
-  namedCurveEcTests.push(
-    { private: fixtures.readKey('ec_secp256k1_private.pem', 'ascii'),
-      public: fixtures.readKey('ec_secp256k1_public.pem', 'ascii'),
-      keyType: 'ec',
-      namedCurve: 'secp256k1',
-      jwk: {
-        crv: 'secp256k1',
-        d: 'c34ocwTwpFa9NZZh3l88qXyrkoYSxvC0FEsU5v1v4IM',
-        kty: 'EC',
-        x: 'cOzhFSpWxhalCbWNdP2H_yUkdC81C9T2deDpfxK7owA',
-        y: '-A3DAZTk9IPppN-f03JydgHaFvL1fAHaoXf4SX4NXyo'
-      } },
-  );
-}
-
-for (const info of namedCurveEcTests) {
+]) {
   const { keyType, namedCurve } = info;
+  const fipsUnsupported = fips3 && namedCurve === 'secp256k1';
+
+  if (isBoringSSL && !getCurves().includes(namedCurve)) {
+    common.printSkipMessage(`Skipping unsupported ${keyType} test case`);
+    continue;
+  }
 
   {
     const key = createPrivateKey(info.private);
@@ -495,20 +650,33 @@ for (const info of namedCurveEcTests) {
   }
 
   {
-    const key = createPrivateKey({ key: info.jwk, format: 'jwk' });
-    assert.strictEqual(key.type, 'private');
-    assert.strictEqual(key.asymmetricKeyType, keyType);
-    assert.deepStrictEqual(key.asymmetricKeyDetails, { namedCurve });
-    assert.strictEqual(key.symmetricKeySize, undefined);
-    assert.strictEqual(
-      key.export({ type: 'pkcs8', format: 'pem' }), info.private);
-    assert.deepStrictEqual(
-      key.export({ format: 'jwk' }), info.jwk);
+    if (fipsUnsupported) {
+      assert.throws(
+        () => createPrivateKey({ key: info.jwk, format: 'jwk' }),
+        { code: 'ERR_CRYPTO_INVALID_JWK' });
+    } else {
+      const key = createPrivateKey({ key: info.jwk, format: 'jwk' });
+      assert.strictEqual(key.type, 'private');
+      assert.strictEqual(key.asymmetricKeyType, keyType);
+      assert.deepStrictEqual(key.asymmetricKeyDetails, { namedCurve });
+      assert.strictEqual(key.symmetricKeySize, undefined);
+      assert.strictEqual(
+        key.export({ type: 'pkcs8', format: 'pem' }), info.private);
+      assert.deepStrictEqual(
+        key.export({ format: 'jwk' }), info.jwk);
+    }
   }
 
   {
-    for (const input of [
-      info.private, info.public, { key: info.jwk, format: 'jwk' }]) {
+    const inputs = [info.private, info.public];
+    if (fipsUnsupported) {
+      assert.throws(
+        () => createPublicKey({ key: info.jwk, format: 'jwk' }),
+        { code: 'ERR_CRYPTO_INVALID_JWK' });
+    } else {
+      inputs.push({ key: info.jwk, format: 'jwk' });
+    }
+    for (const input of inputs) {
       const key = createPublicKey(input);
       assert.strictEqual(key.type, 'public');
       assert.strictEqual(key.asymmetricKeyType, keyType);
@@ -520,13 +688,110 @@ for (const info of namedCurveEcTests) {
       delete jwk.d;
       assert.deepStrictEqual(
         key.export({ format: 'jwk' }), jwk);
+
+      // Private key material must not be extractable from a derived public key.
+      assert.throws(() => key.export({ format: 'pem', type: 'pkcs8' }),
+                    { code: 'ERR_INVALID_ARG_VALUE' });
+      assert.throws(() => key.export({ format: 'pem', type: 'sec1' }),
+                    { code: 'ERR_INVALID_ARG_VALUE' });
+      assert.throws(() => key.export({ format: 'der', type: 'pkcs8' }),
+                    { code: 'ERR_INVALID_ARG_VALUE' });
+      assert.throws(() => key.export({ format: 'der', type: 'sec1' }),
+                    { code: 'ERR_INVALID_ARG_VALUE' });
+    }
+  }
+
+  // Raw format round-trip
+  {
+    const privKey = createPrivateKey(info.private);
+    const pubKey = createPublicKey(info.public);
+
+    const rawPriv = privKey.export({ format: 'raw-private' });
+    const rawPub = pubKey.export({ format: 'raw-public' });
+    assert(Buffer.isBuffer(rawPriv));
+    assert(Buffer.isBuffer(rawPub));
+
+    const privateOptions = {
+      key: rawPriv, format: 'raw-private',
+      asymmetricKeyType: keyType, namedCurve,
+    };
+
+    const publicOptions = {
+      key: rawPub, format: 'raw-public',
+      asymmetricKeyType: keyType, namedCurve,
+    };
+    if (fipsUnsupported) {
+      assert.throws(
+        () => createPrivateKey(privateOptions),
+        { code: 'ERR_INVALID_ARG_VALUE' });
+      assert.throws(
+        () => createPublicKey(publicOptions),
+        { code: 'ERR_INVALID_ARG_VALUE' });
+    } else {
+      const importedPriv = createPrivateKey(privateOptions);
+      assert.strictEqual(importedPriv.type, 'private');
+      assert.strictEqual(importedPriv.asymmetricKeyType, keyType);
+      assert.deepStrictEqual(
+        importedPriv.export({ format: 'raw-private' }), rawPriv);
+
+      const importedPub = createPublicKey(publicOptions);
+      assert.strictEqual(importedPub.type, 'public');
+      assert.strictEqual(importedPub.asymmetricKeyType, keyType);
+      assert.deepStrictEqual(
+        importedPub.export({ format: 'raw-public' }), rawPub);
     }
   }
 }
 
+// Importing an EC private JWK where x does not match d should fail.
+{
+  const ecJwk = {
+    crv: 'P-256',
+    d: 'DxBsPQPIgMuMyQbxzbb9toew6Ev6e9O6ZhpxLNgmAEo',
+    kty: 'EC',
+    x: 'X0mMYR_uleZSIPjNztIkAS3_ud5LhNpbiIFp6fNf2Gs',
+    y: 'UbJuPy2Xi0lW7UYTBxPK3yGgDu9EAKYIecjkHX5s2lI'
+  };
+
+  assert.throws(
+    () => createPrivateKey({
+      key: { ...ecJwk, x: `A${ecJwk.x.slice(1)}` },
+      format: 'jwk',
+    }),
+    { code: 'ERR_CRYPTO_INVALID_JWK' }
+  );
+
+  // Importing a public-only EC JWK as a private key should fail.
+  assert.throws(
+    () => createPrivateKey({
+      key: { kty: ecJwk.kty, crv: ecJwk.crv, x: ecJwk.x, y: ecJwk.y },
+      format: 'jwk',
+    }),
+    { code: 'ERR_CRYPTO_INVALID_JWK' }
+  );
+
+  // Importing an EC JWK with missing crv should fail.
+  assert.throws(
+    () => createPublicKey({
+      key: { kty: ecJwk.kty, x: ecJwk.x, y: ecJwk.y },
+      format: 'jwk',
+    }),
+    { code: 'ERR_CRYPTO_INVALID_JWK' }
+  );
+
+  // Importing an EC JWK with invalid crv should fail.
+  assert.throws(
+    () => createPublicKey({
+      key: { ...ecJwk, crv: 'invalid' },
+      format: 'jwk',
+    }),
+    { code: 'ERR_CRYPTO_INVALID_CURVE' }
+  );
+}
+
 {
   // Reading an encrypted key without a passphrase should fail.
-  assert.throws(() => createPrivateKey(privateDsa), hasOpenSSL3 ? {
+  assert.throws(() => createPrivateKey(privateDsa), hasOpenSSL(3) ? {
     name: 'Error',
     message: 'error:07880109:common libcrypto routines::interrupted or ' +
              'cancelled',
@@ -542,8 +807,8 @@ for (const info of namedCurveEcTests) {
     key: privateDsa,
     format: 'pem',
     passphrase: Buffer.alloc(1025, 'a')
-  }), hasOpenSSL3 ? { name: 'Error' } : {
-    code: /ERR_OSSL_(PEM_)?BAD_PASSWORD_READ/,
+  }), hasOpenSSL(3) ? { name: 'Error' } : {
+    code: 'ERR_OSSL_PEM_BAD_PASSWORD_READ',
     name: 'Error'
   });
 
@@ -553,8 +818,10 @@ for (const info of namedCurveEcTests) {
     key: privateDsa,
     format: 'pem',
     passphrase: Buffer.alloc(1024, 'a')
-  }), {
-    message: /bad decrypt|BAD_DECRYPT/
+  }), fips4 ? {
+    code: 'ERR_OSSL_INVALID_SALT_LENGTH',
+  } : {
+    message: /bad decrypt|BAD_DECRYPT/,
   });
 
   const publicKey = createPublicKey(publicDsa);
@@ -565,11 +832,28 @@ for (const info of namedCurveEcTests) {
     () => publicKey.export({ format: 'jwk' }),
     { code: 'ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE' });
 
-  const privateKey = createPrivateKey({
-    key: privateDsa,
+  const privateKeyData =
+    createPrivateKey(fixtures.readKey('dsa_private.pem')).export({
+      type: 'pkcs8',
+      format: 'pem',
+      cipher: 'aes-256-cbc',
+      passphrase: 'password',
+    });
+  const privateKeyOptions = {
+    key: privateKeyData,
     format: 'pem',
-    passphrase: 'secret'
-  });
+    passphrase: 'password',
+  };
+  if (fips4) {
+    assert.throws(() => createPrivateKey({
+      key: privateDsa,
+      format: 'pem',
+      passphrase: 'secret',
+    }), {
+      code: 'ERR_OSSL_PASSWORD_STRENGTH_TOO_WEAK',
+    });
+  }
+  const privateKey = createPrivateKey(privateKeyOptions);
   assert.strictEqual(privateKey.type, 'private');
   assert.strictEqual(privateKey.asymmetricKeyType, 'dsa');
   assert.strictEqual(privateKey.symmetricKeySize, undefined);
@@ -578,9 +862,9 @@ for (const info of namedCurveEcTests) {
     { code: 'ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE' });
 }
 
-{
+if (!isBoringSSL) {
   // Test RSA-PSS.
-  if (!common.openSSLIsBoringSSL){
+  {
     // This key pair does not restrict the message digest algorithm or salt
     // length.
     const publicPem = fixtures.readKey('rsa_pss_public_2048.pem');
@@ -613,20 +897,27 @@ for (const info of namedCurveEcTests) {
       { code: 'ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE' });
 
     for (const key of [privatePem, privateKey]) {
-      // Any algorithm should work.
-      for (const algo of ['sha1', 'sha256']) {
-        // Any salt length should work.
-        for (const saltLength of [undefined, 8, 10, 12, 16, 18, 20]) {
-          const signature = createSign(algo)
-                            .update('foo')
-                            .sign({ key, saltLength });
+      if (fips30) {
+        // With no explicit parameters, this key defaults to SHA-1 for PSS.
+        assert.throws(() => createSign('sha256').update('foo').sign(key), {
+          code: fipsDigestErrorCode,
+        });
+      } else {
+        // Any algorithm should work.
+        for (const algo of ['sha1', 'sha256']) {
+          // Any salt length should work.
+          for (const saltLength of [undefined, 8, 10, 12, 16, 18, 20]) {
+            const signature = createSign(algo)
+                              .update('foo')
+                              .sign({ key, saltLength });
 
-          for (const pkey of [key, publicKey, publicPem]) {
-            const okay = createVerify(algo)
-                         .update('foo')
-                         .verify({ key: pkey, saltLength }, signature);
+            for (const pkey of [key, publicKey, publicPem]) {
+              const okay = createVerify(algo)
+                           .update('foo')
+                           .verify({ key: pkey, saltLength }, signature);
 
-            assert.ok(okay);
+              assert.ok(okay);
+            }
           }
         }
       }
@@ -641,7 +932,7 @@ for (const info of namedCurveEcTests) {
     });
   }
 
-  if (!common.openSSLIsBoringSSL) {
+  {
     // This key pair enforces sha1 as the message digest and the MGF1
     // message digest and a salt length of 20 bytes.
 
@@ -673,7 +964,7 @@ for (const info of namedCurveEcTests) {
     assert.deepStrictEqual(privateKey.asymmetricKeyDetails, expectedKeyDetails);
   }
 
-  if (!common.openSSLIsBoringSSL) {
+  {
     // This key pair enforces sha256 as the message digest and the MGF1
     // message digest and a salt length of at least 16 bytes.
     const publicPem =
@@ -694,12 +985,15 @@ for (const info of namedCurveEcTests) {
       // Signing with anything other than sha256 should fail.
       assert.throws(() => {
         createSign('sha1').sign(key);
-      }, /digest not allowed/);
+      }, fips30 ? {
+        code: fipsDigestErrorCode,
+      } : /digest not allowed/);
 
       // Signing with salt lengths less than 16 bytes should fail.
       for (const saltLength of [8, 10, 12]) {
         assert.throws(() => {
-          createSign('sha1').sign({ key, saltLength });
+          createSign(fips3 ? 'sha256' : 'sha1')
+            .sign({ key, saltLength });
         }, /pss saltlen too small/);
       }
 
@@ -718,9 +1012,44 @@ for (const info of namedCurveEcTests) {
         }
       }
     }
+
+    const der = publicKey.export({ format: 'der', type: 'spki' });
+    const saltLengthParam = Buffer.from([0xa2, 0x03, 0x02, 0x01, 0x10]);
+    const saltLengthOffset = der.indexOf(saltLengthParam);
+    assert.notStrictEqual(saltLengthOffset, -1);
+
+    const importMalformedPublicKey = common.mustCall((key) => {
+      const malformedKey = createPublicKey({
+        key,
+        format: 'der',
+        type: 'spki'
+      });
+      assert.strictEqual(malformedKey.asymmetricKeyType, 'rsa-pss');
+      assert.strictEqual(malformedKey.asymmetricKeyDetails.modulusLength, 2048);
+      assert.strictEqual(malformedKey.asymmetricKeyDetails.publicExponent,
+                         65537n);
+    }, 2);
+
+    {
+      const negativeSaltLength = Buffer.from(der);
+      negativeSaltLength[saltLengthOffset + saltLengthParam.length - 1] = 0x80;
+      importMalformedPublicKey(negativeSaltLength);
+    }
+
+    {
+      const oversizedSaltLength = Buffer.concat([
+        der.subarray(0, saltLengthOffset),
+        Buffer.from([0xa2, 0x0b, 0x02, 0x09, 1, 0, 0, 0, 0, 0, 0, 0, 0x10]),
+        der.subarray(saltLengthOffset + saltLengthParam.length),
+      ]);
+      oversizedSaltLength.writeUInt16BE(der.readUInt16BE(2) + 8, 2);
+      oversizedSaltLength[5] = der[5] + 8;
+      oversizedSaltLength[18] = der[18] + 8;
+      importMalformedPublicKey(oversizedSaltLength);
+    }
   }
 
-  if (!common.openSSLIsBoringSSL) {
+  {
     // This key enforces sha512 as the message digest and sha256 as the MGF1
     // message digest.
     const publicPem =
@@ -757,7 +1086,9 @@ for (const info of namedCurveEcTests) {
       for (const algo of ['sha1', 'sha256']) {
         assert.throws(() => {
           createSign(algo).sign(key);
-        }, /digest not allowed/);
+        }, fips30 && algo === 'sha1' ? {
+          code: fipsDigestErrorCode,
+        } : /digest not allowed/);
       }
 
       // sha512 should produce a valid signature.
@@ -774,6 +1105,8 @@ for (const info of namedCurveEcTests) {
       }
     }
   }
+} else {
+  common.printSkipMessage('Skipping unsupported RSA-PSS test case');
 }
 
 {
@@ -786,7 +1119,8 @@ for (const info of namedCurveEcTests) {
   }, {
     name: 'TypeError',
     code: 'ERR_INVALID_ARG_VALUE',
-    message: "The property 'options.cipher' is invalid. Received undefined"
+    message: "The property 'options.cipher' is required when a " +
+      'passphrase is specified. Received undefined',
   });
 }
 
@@ -813,24 +1147,31 @@ for (const info of namedCurveEcTests) {
 {
   // Exporting a JWK unsupported curve EC key
   const supported = ['prime256v1', 'secp256k1', 'secp384r1', 'secp521r1'];
-  // Find an unsupported curve regardless of whether a FIPS compliant crypto
-  // provider is currently in use.
-  const namedCurve = getCurves().find((curve) => !supported.includes(curve));
+  // FIPS-disallowed curves are omitted from getCurves(). Select one explicitly
+  // to keep checking their rejection; otherwise find a curve JWK cannot encode.
+  const namedCurve = fips3 ? 'secp256k1' :
+    getCurves().find((curve) => !supported.includes(curve));
   assert(namedCurve);
-  const keyPair = generateKeyPairSync('ec', { namedCurve });
-  const { publicKey, privateKey } = keyPair;
-  assert.throws(
-    () => publicKey.export({ format: 'jwk' }),
-    {
-      code: 'ERR_CRYPTO_JWK_UNSUPPORTED_CURVE',
-      message: `Unsupported JWK EC curve: ${namedCurve}.`
+  if (fips3) {
+    assert.throws(() => generateKeyPairSync('ec', { namedCurve }), {
+      code: 'ERR_OSSL_EC_UNKNOWN_GROUP',
     });
-  assert.throws(
-    () => privateKey.export({ format: 'jwk' }),
-    {
-      code: 'ERR_CRYPTO_JWK_UNSUPPORTED_CURVE',
-      message: `Unsupported JWK EC curve: ${namedCurve}.`
-    });
+  } else {
+    const keyPair = generateKeyPairSync('ec', { namedCurve });
+    const { publicKey, privateKey } = keyPair;
+    assert.throws(
+      () => publicKey.export({ format: 'jwk' }),
+      {
+        code: 'ERR_CRYPTO_JWK_UNSUPPORTED_CURVE',
+        message: `Unsupported JWK EC curve: ${namedCurve}.`
+      });
+    assert.throws(
+      () => privateKey.export({ format: 'jwk' }),
+      {
+        code: 'ERR_CRYPTO_JWK_UNSUPPORTED_CURVE',
+        message: `Unsupported JWK EC curve: ${namedCurve}.`
+      });
+  }
 }
 
 {
@@ -873,12 +1214,18 @@ for (const info of namedCurveEcTests) {
 
 {
   const first = generateKeyPairSync('ed25519');
-  const second = generateKeyPairSync(common.openSSLIsBoringSSL ? 'x25519' : 'ed448');
+  if (rejectsXCurves) {
+    assert.throws(() => generateKeyPairSync('x25519'), {
+      code: 'ERR_INVALID_ARG_VALUE',
+    });
+  } else {
+    const second = generateKeyPairSync('x25519');
 
-  assert(!first.publicKey.equals(second.publicKey));
-  assert(!first.publicKey.equals(second.privateKey));
-  assert(!first.privateKey.equals(second.privateKey));
-  assert(!first.privateKey.equals(second.publicKey));
+    assert(!first.publicKey.equals(second.publicKey));
+    assert(!first.publicKey.equals(second.privateKey));
+    assert(!first.privateKey.equals(second.privateKey));
+    assert(!first.privateKey.equals(second.publicKey));
+  }
 }
 
 {
@@ -901,4 +1248,39 @@ for (const info of namedCurveEcTests) {
       createPrivateKey({ key, format: 'jwk' });
     }, { code: 'ERR_INVALID_ARG_TYPE', message: /The "key\.key" property must be of type object/ });
   }
+}
+
+// Test that createPublicKey/createPrivateKey error messages use 'key.<property>' paths
+{
+  // createPrivateKey with invalid format
+  assert.throws(() => {
+    createPrivateKey({ key: Buffer.alloc(0), format: 'banana', type: 'pkcs8' });
+  }, {
+    code: 'ERR_INVALID_ARG_VALUE',
+    message: /key\.format/,
+  });
+
+  // createPrivateKey with invalid type
+  assert.throws(() => {
+    createPrivateKey({ key: Buffer.alloc(0), format: 'der', type: 'banana' });
+  }, {
+    code: 'ERR_INVALID_ARG_VALUE',
+    message: /key\.type/,
+  });
+
+  // createPublicKey with invalid format
+  assert.throws(() => {
+    createPublicKey({ key: Buffer.alloc(0), format: 'banana', type: 'spki' });
+  }, {
+    code: 'ERR_INVALID_ARG_VALUE',
+    message: /key\.format/,
+  });
+
+  // createPublicKey with invalid type
+  assert.throws(() => {
+    createPublicKey({ key: Buffer.alloc(0), format: 'der', type: 'banana' });
+  }, {
+    code: 'ERR_INVALID_ARG_VALUE',
+    message: /key\.type/,
+  });
 }

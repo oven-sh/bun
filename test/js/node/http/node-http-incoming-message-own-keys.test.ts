@@ -33,6 +33,7 @@ const symbolsBeforeTheStream = [
   "Symbol(kTrailers)",
   "Symbol(kTrailersCount)",
   "Symbol(kAbortController)",
+  "Symbol(kAbortSignalState)",
 ];
 const symbolsOfTheStream = ["Symbol(shapeMode)", "Symbol(kCapture)"];
 

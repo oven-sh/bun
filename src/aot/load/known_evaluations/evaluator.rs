@@ -860,6 +860,12 @@ impl<'a, 's> Evaluator<'a, 's> {
             return Value::Unknown;
         };
         let encoding = match args.get(1) {
+            // With `buffer` the call fills a view, and calls a function that may be there.
+            Some(options @ Value::Object(_))
+                if !matches!(self.property(options, b"buffer"), Value::Undefined) =>
+            {
+                return Value::Unknown;
+            }
             Some(Value::Object(id)) => self.objects[id.0].get(b"encoding"),
             Some(value) => value.clone(),
             None => Value::Undefined,

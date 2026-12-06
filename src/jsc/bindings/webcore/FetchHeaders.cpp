@@ -116,7 +116,7 @@ static ExceptionOr<void> appendToHeaderMap(const String& name, const String& val
 
         if (headerName != HTTPHeaderName::SetCookie) {
             if (!headers.setIndex(index, *valueToSet))
-                headers.set(headerName, *valueToSet);
+                headers.set(headerName, name, *valueToSet);
         } else if (!headers.tryAddSetCookie(normalizedValue)) [[unlikely]] {
             return Exception { OutOfMemoryError };
         }

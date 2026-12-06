@@ -12,6 +12,7 @@ const clusterRawBind: (
   address: unknown,
   port: number,
   flags: number,
+  isShared: boolean,
 ) => RawHandle | number = $bindgen("node_cluster_binding.bind.ts", "clusterRawBind");
 const closeRawHandle: (fd: number) => void = $bindgen("node_cluster_binding.bind.ts", "clusterCloseHandle");
 const validateFd: (fd: number, wantDgram: boolean) => number = $bindgen(
@@ -44,7 +45,7 @@ export default class SharedHandle {
       }
       return;
     }
-    const rval = clusterRawBind(addressType, address, typeof port === "number" ? port : 0, flags | 0);
+    const rval = clusterRawBind(addressType, address, typeof port === "number" ? port : 0, flags | 0, true);
     if (typeof rval === "number") this.errno = rval;
     else {
       this.handle = rval;

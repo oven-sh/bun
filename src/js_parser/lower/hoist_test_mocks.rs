@@ -279,6 +279,9 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
             return MockHoistOrder::BeforeHoisted;
         }
         if import.phase_defer
+            || record
+                .flags
+                .contains(js_ast::ImportRecordFlags::PHASE_SOURCE)
             || record.loader.is_some()
             || record.tag != js_ast::ImportRecordTag::None
         {
@@ -353,6 +356,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
                 options: Expr::EMPTY,
                 import_record_index: import.import_record_index,
                 namespace_ref: Ref::NONE,
+                phase_source: false,
             },
             loc,
         );

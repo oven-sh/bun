@@ -25,11 +25,9 @@ EncodedJSValue createFunction(JSGlobalObject* globalObject, unsigned length, ASC
     return JSValue::encode(JSFunction::create(getVM(globalObject), globalObject, length, name, function, ImplementationVisibility::Public));
 }
 
-EncodedJSValue createFunctionNamedAsBound(JSGlobalObject* globalObject, unsigned length, ASCIILiteral name, NativeFunction function)
+EncodedJSValue createFunctionHiddenInStackTraces(JSGlobalObject* globalObject, unsigned length, ASCIILiteral name, NativeFunction function)
 {
-    JSFunction* result = JSFunction::create(getVM(globalObject), globalObject, length, name, function, ImplementationVisibility::Public);
-    uncheckedDowncast<NativeExecutable>(result->executable())->setIsNamedAsBound();
-    return JSValue::encode(result);
+    return JSValue::encode(JSFunction::create(getVM(globalObject), globalObject, length, name, function, ImplementationVisibility::Private));
 }
 
 class BoundFunctionReplacement final : public JSFunction {

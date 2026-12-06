@@ -28,10 +28,7 @@
 
 #if ENABLE(WEB_CRYPTO)
 
-#include "CryptoAlgorithmPbkdf2Params.h"
 #include "CryptoKeyRaw.h"
-#include <JavaScriptCore/JSCJSValueInlines.h>
-#include <wtf/CrossThreadCopier.h>
 
 namespace WebCore {
 
@@ -47,36 +44,14 @@ CryptoAlgorithmIdentifier CryptoAlgorithmPBKDF2::identifier() const
 
 void CryptoAlgorithmPBKDF2::deriveBits(const CryptoAlgorithmParameters& parameters, Ref<CryptoKey>&& baseKey, std::optional<size_t> length, VectorCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
 {
-    if (!length) {
-        exceptionCallback(OperationError, "length cannot be null"_s);
-        return;
-    }
-    if (*length % 8) {
-        exceptionCallback(OperationError, "length must be a multiple of 8"_s);
-        return;
-    }
-
     dispatchOperationInWorkQueue(workQueue, context, WTF::move(callback), WTF::move(exceptionCallback),
-        [parameters = crossThreadCopy(downcast<CryptoAlgorithmPbkdf2Params>(parameters)), baseKey = WTF::move(baseKey), length = *length] {
+        [parameters = std::get<CryptoAlgorithmPbkdf2Params>(parameters.dictionary), baseKey = WTF::move(baseKey), length = *length] {
             return platformDeriveBits(parameters, downcast<CryptoKeyRaw>(baseKey.get()), length);
         });
 }
 
-void CryptoAlgorithmPBKDF2::importKey(CryptoKeyFormat format, KeyData&& data, const CryptoAlgorithmParameters& parameters, bool extractable, CryptoKeyUsageBitmap usages, KeyCallback&& callback, ExceptionCallback&& exceptionCallback)
+void CryptoAlgorithmPBKDF2::importKey(CryptoKeyFormat, KeyData&& data, const CryptoAlgorithmParameters& parameters, bool, CryptoKeyUsageBitmap usages, KeyCallback&& callback, ExceptionCallback&&)
 {
-    if (format != CryptoKeyFormat::Raw) {
-        exceptionCallback(NotSupportedError, ""_s);
-        return;
-    }
-    if (usages & (CryptoKeyUsageEncrypt | CryptoKeyUsageDecrypt | CryptoKeyUsageSign | CryptoKeyUsageVerify | CryptoKeyUsageWrapKey | CryptoKeyUsageUnwrapKey | CryptoKeyUsageKemMask)) {
-        exceptionCallback(SyntaxError, "Unsupported key usage for a PBKDF2 key"_s);
-        return;
-    }
-    if (extractable) {
-        exceptionCallback(SyntaxError, "PBKDF2 keys are not extractable"_s);
-        return;
-    }
-
     callback(CryptoKeyRaw::create(parameters.identifier, WTF::move(std::get<Vector<uint8_t>>(data)), usages));
 }
 

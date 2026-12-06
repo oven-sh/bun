@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4c73ad1978cefd870065b89eaf36d4c329a29a24f0008fcb06e721058f973a51.
+// Written against that file with the SHA-256 f18653e9db39660ab851b06323a001525a0fc8244acaa52b59bc362cf64a5364.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -8,8 +8,6 @@ const Readable = require("internal/streams/readable");
 const Writable = require("internal/streams/writable");
 const fs = require("node:fs");
 const { read, write, fsync, writev } = fs;
-// `bun run` loads node:fs/promises here. A test that has replaced a built-in function hears the calls of that load.
-if (CAN_REPLACE_BUILT_IN_FUNCTIONS) require("node:fs/promises");
 const fileHandles = require("internal/fs/file_handles");
 type FileHandleInternals = NonNullable<typeof fileHandles.internals>;
 type FileHandle = $Node.FileHandle;
@@ -198,7 +196,7 @@ function getValidatedPath(p: string | URL | null | undefined): string {
     if (typeof path !== "string") throw $ERR_INVALID_ARG_TYPE("path", "string or URL", p);
     return path;
   }
-  return require("node:path").resolve(p);
+  return p;
 }
 
 function copyObject<T extends object>(source: T): T {
@@ -279,6 +277,8 @@ function ReadStream(
   }
 
   options = copyObject(getStreamOptions(options));
+
+  if (options.highWaterMark === undefined) options.highWaterMark = 64 * 1024;
 
   // Only buffers are supported.
   options.decodeStrings = true;
@@ -370,9 +370,11 @@ const readStreamPrototype = ReadStream.prototype;
 
 Object.defineProperty(readStreamPrototype, "autoClose", {
   get(this: $Node.ReadStream) {
+    if (!Object.hasOwn(this, kFs)) throw $ERR_INVALID_THIS("ReadStream");
     return this._readableState.autoDestroy;
   },
   set(this: $Node.ReadStream, val: boolean) {
+    if (!Object.hasOwn(this, kFs)) throw $ERR_INVALID_THIS("ReadStream");
     this._readableState.autoDestroy = val;
   },
 });
@@ -1016,9 +1018,11 @@ writeStreamPrototype.destroySoon = writeStreamPrototype.end;
 
 Object.defineProperty(writeStreamPrototype, "autoClose", {
   get(this: $Node.WriteStream) {
+    if (!Object.hasOwn(this, kFs)) throw $ERR_INVALID_THIS("WriteStream");
     return this._writableState.autoDestroy;
   },
   set(this: $Node.WriteStream, val: boolean) {
+    if (!Object.hasOwn(this, kFs)) throw $ERR_INVALID_THIS("WriteStream");
     this._writableState.autoDestroy = val;
   },
 });

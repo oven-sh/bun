@@ -35,9 +35,9 @@ static const JSC::HashTableValue JSKeyObjectConstructorTableValues[] = {
 
 const JSC::ClassInfo JSKeyObjectConstructor::s_info = { "KeyObject"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSKeyObjectConstructor) };
 
-void JSKeyObjectConstructor::finishCreation(VM& vm, JSGlobalObject* globalObject, JSObject* prototype)
+void JSKeyObjectConstructor::finishCreation(VM& vm, JSGlobalObject* globalObject, JSObject* prototype, WTF::ASCIILiteral name)
 {
-    Base::finishCreation(vm, 2, "KeyObject"_s);
+    Base::finishCreation(vm, 2, name);
     putDirect(vm, vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
     Bun::reifyStaticPropertyTable(vm, JSKeyObjectConstructor::info(), JSKeyObjectConstructorTableValues, *this);
 }

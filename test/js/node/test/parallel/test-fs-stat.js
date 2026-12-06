@@ -172,12 +172,12 @@ fs.lstat(__filename, undefined, common.mustCall());
     Date.UTC(1970, 0, 1, 0, 0, 0),            // ctime
     Date.UTC(1970, 0, 1, 0, 0, 0)             // birthtime
   );
-  // common.expectWarning({
-  //   DeprecationWarning: [
-  //     ['fs.Stats constructor is deprecated.',
-  //      'DEP0180'],
-  //   ]
-  // });
+  common.expectWarning({
+    DeprecationWarning: [
+      ['fs.Stats constructor is deprecated.',
+       'DEP0180'],
+    ]
+  });
 }
 
 {
@@ -220,4 +220,13 @@ fs.lstat(__filename, undefined, common.mustCall());
       code: 'ERR_INVALID_ARG_TYPE',
     },
   );
+}
+
+{
+  // Test that the throwIfNoEntry option works and returns undefined
+  const opts = { throwIfNoEntry: false };
+  assert.ok(!(fs.statSync('./wont_exists', opts)));
+  fs.stat('./wont_exists', opts, common.mustSucceed((err, stats) => {
+    assert.strictEqual(stats, undefined);
+  }));
 }

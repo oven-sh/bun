@@ -33,9 +33,6 @@ tmpdir.refresh();
 
 let stat;
 
-const msg = 'Using fs.truncate with a file descriptor is deprecated.' +
-            ' Please use fs.ftruncate with a file descriptor instead.';
-
 // Check truncateSync
 fs.writeFileSync(filename, data);
 stat = fs.statSync(filename);
@@ -64,10 +61,6 @@ fs.ftruncateSync(fd);
 stat = fs.statSync(filename);
 assert.strictEqual(stat.size, 0);
 
-// truncateSync
-// common.expectWarning('DeprecationWarning', msg, 'DEP0081');
-fs.truncateSync(fd);
-
 fs.closeSync(fd);
 
 // Async tests
@@ -75,6 +68,7 @@ testTruncate(common.mustSucceed(() => {
   testFtruncate(common.mustSucceed());
 }));
 
+/* eslint-disable node-core/must-call-assert */
 function testTruncate(cb) {
   fs.writeFile(filename, data, function(er) {
     if (er) return cb(er);
@@ -131,6 +125,7 @@ function testFtruncate(cb) {
     });
   });
 }
+/* eslint-enable node-core/must-call-assert */
 
 // Make sure if the size of the file is smaller than the length then it is
 // filled with zeroes.
@@ -187,7 +182,7 @@ function testFtruncate(cb) {
     );
 
     assert.throws(
-      () => fs.ftruncate(fd, input, () => {}),
+      () => fs.ftruncate(fd, input),
       {
         code: 'ERR_INVALID_ARG_TYPE',
         name: 'TypeError',
@@ -198,7 +193,7 @@ function testFtruncate(cb) {
 
   [-1.5, 1.5].forEach((input) => {
     assert.throws(
-      () => fs.truncate(file5, input, () => {}),
+      () => fs.truncate(file5, input),
       {
         code: 'ERR_OUT_OF_RANGE',
         name: 'RangeError',
@@ -208,7 +203,7 @@ function testFtruncate(cb) {
     );
 
     assert.throws(
-      () => fs.ftruncate(fd, input, () => {}),
+      () => fs.ftruncate(fd, input),
       {
         code: 'ERR_OUT_OF_RANGE',
         name: 'RangeError',
@@ -243,21 +238,20 @@ function testFtruncate(cb) {
 
 {
   const file8 = path.resolve(tmp, 'non-existent-truncate-file.txt');
-  const validateError = (err) => {
+  fs.truncate(file8, 0, common.mustCall((err) => {
     assert.strictEqual(file8, err.path);
     assert.strictEqual(
       err.message,
-      `ENOENT: no such file or directory, truncate '${file8}'`);
+      `ENOENT: no such file or directory, open '${file8}'`);
     assert.strictEqual(err.code, 'ENOENT');
-    assert.strictEqual(err.syscall, 'truncate');
+    assert.strictEqual(err.syscall, 'open');
     return true;
-  };
-  fs.truncate(file8, 0, common.mustCall(validateError));
+  }));
 }
 
 ['', false, null, {}, []].forEach((input) => {
   assert.throws(
-    () => fs.truncate('/foo/bar', input, () => {}),
+    () => fs.truncate('/foo/bar', input),
     {
       code: 'ERR_INVALID_ARG_TYPE',
       name: 'TypeError',

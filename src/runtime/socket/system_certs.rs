@@ -178,6 +178,7 @@ extern "C" fn no_password(
 /// Returns the system store as a lazily-parsed set (NULL if empty or on error); the caller owns the reference.
 #[unsafe(no_mangle)]
 extern "C" fn us_load_system_certificates_posix() -> *mut boringssl::X509_LAZY_CERT_SET {
+    let _exemption = bun_sys::permission::exempt();
     let mut loader = Loader {
         certs: Vec::new(),
         seen: bun_collections::HashMap::new(),

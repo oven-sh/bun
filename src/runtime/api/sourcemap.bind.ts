@@ -2,7 +2,8 @@ import * as b from "../../codegen/bindgen-lib.ts";
 
 export default b.module({ rustPath: "crate::api::js_source_map" });
 
-const find = { returns: b.any.returning("object"), capability: "js", throws: true } as const;
+const js = { capability: "js", throws: true, passThis: true } as const;
+const find = { ...js, returns: b.any.returning("object") } as const;
 
 export const SourceMap = b.class({
   rustPath: "crate::api::js_source_map::JSSourceMap",
@@ -12,21 +13,27 @@ export const SourceMap = b.class({
     args: { payload: b.any, options: b.any },
     capability: "js",
     throws: true,
-    length: 0,
+    length: 1,
   },
-  internalFields: ["lineLengths", "payload"],
+  internalFields: ["ownLineLengths", "ownPayload", "values"],
   proto: {
     findEntry: { ...find, args: { lineOffset: b.any, columnOffset: b.any } },
     findOrigin: { ...find, args: { lineNumber: b.any, columnNumber: b.any } },
-    lineLengths: { internalField: "lineLengths" },
-    payload: { internalField: "payload" },
+    lineLengths: { ...js, getter: b.any },
+    payload: { ...js, getter: b.any },
   },
 });
 
-/** Returns before it looks at `path`: source maps are not enabled. */
-export const findSourceMap = b.fn({
-  args: { path: b.any },
-  returns: SourceMap.optional,
+export const ownSourceMap = b.fn({
+  args: { path: b.string, knownId: b.f64 },
+  returns: b.any,
+  capability: "js",
+  throws: true,
+});
+
+export const readSourceMap = b.fn({
+  args: { moduleURL: b.string, url: b.string },
+  returns: b.any,
   capability: "js",
   throws: true,
 });

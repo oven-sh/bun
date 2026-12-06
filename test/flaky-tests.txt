@@ -78,6 +78,7 @@ test/js/node/test/parallel/test-cluster-send-deadlock.js  # 1 of 80 builds; wind
 test/js/node/test/parallel/test-cluster-shared-leak.js  # 8 of 80 builds; windows; timeout
 test/js/node/test/parallel/test-watch-mode-kill-signal-default.mjs  # 4 of 80 builds; timeout
 test/js/node/test/parallel/test-watch-mode-kill-signal-override.mjs  # 2 of 80 builds; timeout
+test/js/node/test/sequential/test-watch-mode-worker.mjs  # a run has to end within 250 ms of the next write; 6 of 100 runs on a machine with 4 times more load than cores
 test/js/node/tls/node-tls-server.test.ts  # 2 of 80 builds; mac
 test/js/node/tls/renegotiation.test.ts  # 1 of 80 builds; pauseOnConnect acts on the first handshake only, not on a renegotiation: expect(receiv...
 test/js/node/watch/fs.watch.rewrite.test.ts  # 7 of 80 builds; parallel batch; recursive watch reports new path after subdirectory rename: expect(received).toBe(expe...

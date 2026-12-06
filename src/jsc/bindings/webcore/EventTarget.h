@@ -69,6 +69,10 @@ public:
     }
 
     EventListenerMap eventListenerMap;
+    // events.setMaxListeners(). Takes the default at the first use.
+    std::optional<double> maxListeners;
+    bool warnedOfMaxListeners { false };
+    bool hasWeakListeners { false };
     bool isFiringEventListeners { false };
 };
 
@@ -124,6 +128,13 @@ public:
     Vector<AtomString> eventTypes();
     const EventListenerVector& eventListeners(const AtomString& eventType);
 
+    void removeAllEventListeners(const AtomString& eventType);
+
+    double maxListeners();
+    void setMaxListeners(double);
+    // The number of listeners, the first time that it is above maxListeners().
+    std::optional<size_t> takeExceededMaxListeners(const AtomString& eventType);
+
     enum class EventInvokePhase { Capturing,
         Bubbling };
     void fireEventListeners(Event&, EventInvokePhase);
@@ -149,6 +160,7 @@ protected:
     EventTargetData& ensureEventTargetData();
 
     virtual void eventListenersDidChange() {}
+    bool hasStrongEventListeners(const AtomString& eventType) const;
 
     enum OnDidChangeListenerKind {
         Add,
@@ -163,6 +175,7 @@ private:
 
     void innerInvokeEventListeners(Event&, EventListenerVector, EventInvokePhase);
     void invalidateEventListenerRegions();
+    void removeCollectedEventListeners(const AtomString& eventType);
 };
 
 // EventTargetData lives on the WeakPtrImpl; subclasses no longer need their own storage.

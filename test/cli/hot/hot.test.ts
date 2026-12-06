@@ -1242,7 +1242,13 @@ it("throws ERR_STRING_TOO_LONG for a module whose transpiled text exceeds the st
   });
 });
 
-it.each(["--hot", "--watch"])("%s keeps running and reloading after uncaught exceptions", async flag => {
+// `bun --watch <file>` runs the file in a child process. With `-e`, the process starts itself again.
+const inOneProcess = [
+  ["--hot", "main.js"],
+  ["--watch", "-e", `require("./main.js")`],
+];
+
+it.each(inOneProcess)("%s keeps running and reloading after uncaught exceptions", async (flag, ...args) => {
   using dir = tempDir("hot-uncaught", {
     "main.js": `
       const server = Bun.serve({
@@ -1264,7 +1270,7 @@ it.each(["--hot", "--watch"])("%s keeps running and reloading after uncaught exc
     `,
   });
   await using runner = spawn({
-    cmd: [bunExe(), flag, "--no-clear-screen", "main.js"],
+    cmd: [bunExe(), flag, "--no-clear-screen", ...args],
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",
@@ -1284,25 +1290,50 @@ it.each(["--hot", "--watch"])("%s keeps running and reloading after uncaught exc
   expect(await runner.exited).toBe(0);
 });
 
-it.skipIf(!isWindows).each(["--hot", "--watch"])("%s keeps firing timers after an uncaught exception", async flag => {
-  using dir = tempDir("hot-uncaught-timers", {
-    "main.js": `
+it.skipIf(!isWindows).each(inOneProcess)(
+  "%s keeps firing timers after an uncaught exception",
+  async (flag, ...args) => {
+    using dir = tempDir("hot-uncaught-timers", {
+      "main.js": `
       setTimeout(() => {
         setTimeout(() => (console.log("timer fired"), process.exit(0)), 1);
         throw new Error("from a timer");
       }, 1);
     `,
-  });
+    });
+    await using runner = spawn({
+      cmd: [bunExe(), flag, "--no-clear-screen", ...args],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "ignore",
+      stdin: "ignore",
+    });
+    expect(await runner.stdout.text()).toBe("timer fired\n");
+    expect(await runner.exited).toBe(0);
+  },
+);
+
+it.each([
+  ["the entry point", `throw new Error("the bug");`],
+  ["a timer", `setTimeout(() => { throw new Error("the bug"); }, 1);`],
+  ["a promise", `Promise.reject(new Error("the bug"));`],
+])("--watch <file> runs the file again after an uncaught exception from %s", async (_, bug) => {
+  using dir = tempDir("watch-uncaught", { "main.js": `Bun.serve({ port: 0, fetch() {} });\n${bug}` });
   await using runner = spawn({
-    cmd: [bunExe(), flag, "--no-clear-screen", "main.js"],
+    cmd: [bunExe(), "--watch", "--no-clear-screen", "main.js"],
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",
-    stderr: "ignore",
+    stderr: "pipe",
     stdin: "ignore",
   });
-  expect(await runner.stdout.text()).toBe("timer fired\n");
-  expect(await runner.exited).toBe(0);
+  const stdout = follow(runner.stdout);
+  expect(await follow(runner.stderr)("error: the bug")).toBe(true);
+  expect(await stdout("Failed running")).toBe(true);
+
+  writeFileSync(join(String(dir), "main.js"), `setTimeout(() => console.log("timer fired"), 1);\n`);
+  expect(await stdout("timer fired\nCompleted running")).toBe(true);
 });
 
 it.each([

@@ -11,6 +11,7 @@
 #include "JSDecompressionStream.h"
 #include "JSReadableStream.h"
 #include "JSReadableStreamDefaultController.h"
+#include "ErrorCode.h"
 #include "JSStreamsRuntime.h"
 #include "JSTextDecoderStream.h"
 #include "JSTextEncoderStream.h"
@@ -338,7 +339,7 @@ void transformStreamDefaultControllerEnqueue(JSGlobalObject* globalObject, JSTra
     auto* stream = controller->m_stream.get();
     auto* readableController = transformReadableController(stream);
     if (!readableController || !readableStreamDefaultControllerCanCloseOrEnqueue(readableController)) {
-        throwTypeError(globalObject, scope, "Cannot enqueue a chunk into a TransformStream whose readable side is closed or has already requested close"_s);
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Cannot enqueue a chunk into a TransformStream whose readable side is closed or has already requested close"_s);
         return;
     }
     readableStreamDefaultControllerEnqueue(globalObject, readableController, chunk);
@@ -390,7 +391,7 @@ void transformStreamDefaultControllerTerminate(JSGlobalObject* globalObject, JST
         readableStreamDefaultControllerClose(globalObject, readableController);
         RETURN_IF_EXCEPTION(scope, void());
     }
-    JSObject* error = createTypeError(globalObject, "The TransformStream has been terminated"_s);
+    JSObject* error = Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "The TransformStream has been terminated"_s);
     RELEASE_AND_RETURN(scope, transformStreamErrorWritableAndUnblockWrite(globalObject, stream, error));
 }
 

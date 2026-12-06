@@ -5,6 +5,7 @@
 #include <wtf/Vector.h>
 #include <wtf/text/WTFString.h>
 #include <array>
+#include <limits>
 
 namespace Bun {
 
@@ -27,6 +28,14 @@ public:
         }
         for (size_t i = 0; i < values.size(); i++)
             m_functions[index].values[i].set(vm, owner, values[i]);
+    }
+
+    // What nothing replaces.
+    void add(JSC::VM& vm, JSC::JSCell* owner, JSC::JSValue value)
+    {
+        WTF::Locker locker { owner->cellLock() };
+        m_functions.append({ {}, std::numeric_limits<int>::min(), {} });
+        m_functions.last().values[0].set(vm, owner, value);
     }
 
     // After SQLite closed the connection.

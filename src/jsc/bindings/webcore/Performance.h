@@ -64,6 +64,7 @@ class PerformanceMeasure;
 class PerformanceNavigation;
 class PerformanceNavigationTiming;
 class PerformanceObserver;
+class PerformanceResourceTiming;
 class PerformanceTiming;
 class ScriptExecutionContext;
 struct PerformanceMarkOptions;
@@ -89,6 +90,9 @@ public:
 
     void clearResourceTimings();
     void setResourceTimingBufferSize(unsigned);
+    // False if an entry would be dropped with nobody having seen it.
+    bool wantsResourceTimings() const;
+    void addResourceTiming(Ref<PerformanceResourceTiming>&&);
 
     ExceptionOr<Ref<PerformanceMark>> mark(JSC::JSGlobalObject&, const String& markName, std::optional<PerformanceMarkOptions>&&);
     void clearMarks(const String& markName);
@@ -127,11 +131,15 @@ private:
 
     void queueEntry(PerformanceEntry&);
     void scheduleTaskIfNeeded();
+    void fireResourceTimingBufferFullEvent();
 
     // mutable RefPtr<PerformanceNavigation> m_navigation;
     mutable RefPtr<PerformanceTiming> m_timing;
 
     Vector<RefPtr<PerformanceEntry>> m_resourceTimingBuffer;
+    Vector<RefPtr<PerformanceEntry>> m_resourceTimingSecondaryBuffer;
+    unsigned m_resourceTimingBufferSize { 250 };
+    bool m_isResourceTimingBufferFullEventPending { false };
 
     bool m_hasScheduledTimingBufferDeliveryTask { false };
 

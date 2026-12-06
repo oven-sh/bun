@@ -1197,7 +1197,7 @@ booga"
 
     test.if(isPosix && !isRoot)("glob over an unreadable directory reports the real error", async () => {
       await using dir = tempDir("glob-eacces", { "placeholder.txt": "" });
-      const noaccess = join(dir, "noaccess").replaceAll("\\", "/");
+      const noaccess = join(String(dir), "noaccess").replaceAll("\\", "/");
       mkdirSync(noaccess);
       chmodSync(noaccess, 0o000);
       try {
@@ -1446,7 +1446,7 @@ booga"
     // (e.g. EACCES, ELOOP) left the shell promise unresolved forever.
     test.if(isPosix && !isRoot)("cd with EACCES fails with exit code 1 instead of hanging", async () => {
       await using dir = tempDir("cd-eacces", { "placeholder.txt": "" });
-      const noaccess = join(dir, "noaccess");
+      const noaccess = join(String(dir), "noaccess");
       mkdirSync(noaccess);
       chmodSync(noaccess, 0o000);
       try {
@@ -3937,4 +3937,11 @@ describe.concurrent("builtin errors", () => {
     `;
     expect(await run(script, { file: "x" })).toEqual({ seen: expected, stderr: "", exitCode: 0 });
   });
+});
+
+test("a Response whose stream has had a reader is refused as stdin", async () => {
+  const stream = new Blob(["abc"]).stream();
+  stream.getReader().releaseLock();
+  const response = new Response(stream);
+  expect(async () => await $`${BUN} -v < ${response}`.text()).toThrow("Body object should not be disturbed or locked");
 });

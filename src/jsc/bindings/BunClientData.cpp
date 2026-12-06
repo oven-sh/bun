@@ -27,6 +27,8 @@
 #include "ConsoleObject.h"
 #include "StrongRootBlock.h"
 #include "IsolatedModuleCache.h"
+#include "GCPerformanceEntries.h"
+#include "JSDOMException.h"
 
 namespace WebCore {
 using namespace JSC;
@@ -122,6 +124,7 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerMessagingProxy* worker)
 
     vm->clientData = clientData; // ~VM deletes this pointer.
     clientData->m_normalWorld = DOMWrapperWorld::create(*vm);
+    Bun::applyResourceLimits(*vm, worker ? worker->options().resourceLimits : Bun::WorkerResourceLimits {});
 
     vm->heap.addMarkingConstraint(makeUnique<WebCore::DOMGCOutputConstraint>(*vm, clientData->heapData()));
 
@@ -270,9 +273,18 @@ DOMClientIsoSubspaces::~DOMClientIsoSubspaces()
     deleteSubspaceTable<JSC::GCClient::IsoSubspace>(this);
 }
 
-void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope)
+void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope collectionScope)
 {
     Bun::JSCTaskScheduler::cancelWorkOfDeadRealms(this, vm);
+
+    auto& subspaces = heapData().subspaces();
+    for (auto* subspace : { subspaces.m_subspaceForDOMException, subspaces.m_subspaceForQuotaExceededError }) {
+        if (!subspace)
+            continue;
+        subspace->forEachMarkedCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind) {
+            static_cast<JSDOMException*>(cell)->reconcileWeakReferencesAtGCEnd(vm, collectionScope);
+        });
+    }
 }
 
 void JSVMClientData::setDecoderStringTable(std::span<const uint8_t> bytes)

@@ -22,6 +22,8 @@ pub(super) struct TlsConfig {
     pub verify_hostname: bool,
     pub verify_client: bool,
     pub keylog: bool,
+    /// How many algorithms, then their ids, a byte each.
+    pub certificate_compression: u32,
     /// 0-RTT early data (`enableEarlyData`, default on — RFC 8446 §2.3).
     pub enable_early_data: bool,
     pub ciphers: Option<Vec<u8>>,
@@ -136,6 +138,7 @@ impl TlsConfig {
             verify_hostname: false,
             verify_client: false,
             keylog: false,
+            certificate_compression: 0,
             enable_early_data: true,
             ciphers: None,
             groups: None,
@@ -179,6 +182,9 @@ impl TlsConfig {
         if let Some(v) = tls.get(global, "verifyClient")? {
             config.verify_client = v.to_boolean();
         }
+        if let Some(v) = tls.get(global, "certificateCompression")? {
+            config.certificate_compression = v.get_number().map_or(0, |packed| packed as u32);
+        }
         if let Some(v) = tls.get(global, "keylog")? {
             config.keylog = v.to_boolean();
         }
@@ -191,6 +197,8 @@ impl TlsConfig {
         if let Some(v) = tls.get(global, "groups")? {
             let mut bytes = bun_core::String::from_js(v, global)?.to_owned_slice();
             bytes.push(0);
+            // OpenSSL's mark for a group that gets a key share. BoringSSL picks the key shares by the order of the list.
+            bytes.retain(|&b| b != b'*');
             config.groups = Some(bytes);
         }
         Ok(config)
@@ -265,17 +273,9 @@ unsafe extern "C" fn keylog_cb(ssl: *const ssl::SSL, line: bun_core::CStrRef<'_>
     session.push_event(super::session::SessionEvent::Keylog(bytes));
 }
 
-/// BoringSSL calls this once it has parsed a server handshake's ClientHello.
-unsafe extern "C" fn client_hello_cb(hello: *const ssl::SSL_CLIENT_HELLO) -> c_int {
-    // SAFETY: BoringSSL passes a live ClientHello, and `ssl` is the SSL of its handshake.
-    if let Some(session) = unsafe { session_of((*hello).ssl) } {
-        session.on_client_hello();
-    }
-    ssl::ssl_select_cert_success
-}
-
+/// The last step of a ClientHello that can refuse it: BoringSSL has selected the certificate by now.
 unsafe extern "C" fn alpn_select_cb(
-    _ssl: &ssl::SSL,
+    ssl: &mut ssl::SSL,
     out: *mut *const u8,
     outlen: *mut u8,
     inbuf: *const u8,
@@ -299,6 +299,10 @@ unsafe extern "C" fn alpn_select_cb(
             inlen,
         ) == ssl::OPENSSL_NPN_NEGOTIATED
         {
+            if let Some(session) = session_of(ssl) {
+                let protocol = core::slice::from_raw_parts(*out, usize::from(*outlen));
+                session.on_client_hello(ssl.servername(), protocol);
+            }
             ssl::SSL_TLSEXT_ERR_OK
         } else {
             ssl::SSL_TLSEXT_ERR_ALERT_FATAL
@@ -370,11 +374,14 @@ impl TlsContext {
             }
 
             ssl::SSL_CTX_set_early_data_enabled(ctx, config.enable_early_data as c_int);
+            if !crate::socket::cert_compression::enable(&*ctx, config.certificate_compression) {
+                return Err("failed to enable certificate compression");
+            }
+
             if config.keylog {
                 ssl::SSL_CTX_set_keylog_callback(ctx, Some(keylog_cb));
             }
             if config.is_server {
-                ssl::SSL_CTX_set_select_certificate_cb(ctx, Some(client_hello_cb));
                 if config.verify_client {
                     // SSL_VERIFY_PEER alone matches Node's TLS 1.3 semantics (see QuicSession::maybe_report_handshake).
                     ssl::SSL_CTX_set_verify(ctx, ssl::SSL_VERIFY_PEER, None);
@@ -494,15 +501,19 @@ pub(super) fn ephemeral_key_info(
     if group == 0 {
         return None;
     }
-    let name = ssl::SSL_get_group_name(group).and_then(|name| name.to_cstr().to_str().ok());
-    // Named-group sizes (RFC 8446 §4.2.7 / Node's GetEphemeralKey).
-    let bits = match group {
-        ssl::SSL_GROUP_X25519 => 253,
-        ssl::SSL_GROUP_X448 => 448,
-        ssl::SSL_GROUP_SECP256R1 => 256,
-        ssl::SSL_GROUP_SECP384R1 => 384,
-        ssl::SSL_GROUP_SECP521R1 => 521,
-        _ => 0,
+    // Named-group sizes (RFC 8446 §4.2.7 / Node's GetEphemeralKey), under OpenSSL's short names.
+    let (name, bits) = match group {
+        ssl::SSL_GROUP_SECP256R1 => (Some("prime256v1"), 256),
+        ssl::SSL_GROUP_SECP384R1 => (Some("secp384r1"), 384),
+        ssl::SSL_GROUP_SECP521R1 => (Some("secp521r1"), 521),
+        _ => (
+            ssl::SSL_get_group_name(group).and_then(|name| name.to_cstr().to_str().ok()),
+            match group {
+                ssl::SSL_GROUP_X25519 => 253,
+                ssl::SSL_GROUP_X448 => 448,
+                _ => 0,
+            },
+        ),
     };
     Some(("ECDH", name, bits))
 }

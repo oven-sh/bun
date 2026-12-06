@@ -343,7 +343,7 @@ describe("Bun.deepEquals strict mode", () => {
 });
 
 describe("a key that only one side enumerates", () => {
-  type Row = [name: string, left: () => object, right: () => object, loose: boolean, strict: boolean];
+  type Row = [name: string, left: () => object, right: () => object, loose: boolean, strict: boolean, legacy?: boolean];
 
   const define = <T extends object>(object: T, key: PropertyKey, value: unknown, enumerable: boolean) =>
     Object.defineProperty(object, key, { value, enumerable, writable: true, configurable: true });
@@ -360,7 +360,8 @@ describe("a key that only one side enumerates", () => {
   const otherSymbol = Symbol("otherSymbol");
   const url = new URL("http://localhost/");
 
-  function check(left: () => object, right: () => object, loose: boolean, strict: boolean) {
+  // `legacy` is assert.deepEqual(). As in Node.js, a key that holds undefined counts there, and a symbol does not.
+  function check(left: () => object, right: () => object, loose: boolean, strict: boolean, legacy = strict) {
     for (const [a, b] of [
       [left(), right()],
       [right(), left()],
@@ -374,7 +375,7 @@ describe("a key that only one side enumerates", () => {
       }).toEqual({ loose, nested: loose, strict, skipPrototype: strict, nodeStrict: strict });
       (loose ? expect(a) : expect(a).not).toEqual(b);
       (strict ? expect(a) : expect(a).not).toStrictEqual(b);
-      (loose ? assert.deepEqual : assert.notDeepEqual)(a, b);
+      (legacy ? assert.deepEqual : assert.notDeepEqual)(a, b);
       (strict ? assert.deepStrictEqual : assert.notDeepStrictEqual)(a, b);
     }
   }
@@ -439,7 +440,7 @@ describe("a key that only one side enumerates", () => {
         false,
         false,
       ],
-      ["a symbol against a hidden one", () => ({ [symbol]: 1 }), () => hidden({}, symbol, 1), false, false],
+      ["a symbol against a hidden one", () => ({ [symbol]: 1 }), () => hidden({}, symbol, 1), false, false, true],
       ["a URL against a hidden one", () => ({ url }), () => hidden({}, "url", url), false, false],
       ["a URL against a hidden matcher", () => ({ url }), () => hidden({}, "url", expect.anything()), false, false],
       [
@@ -467,12 +468,11 @@ describe("a key that only one side enumerates", () => {
         false,
       ],
       ["the same keys in another order", () => ({ a: 1, b: 2, c: 3 }), () => ({ a: 1, c: 3, b: 2 }), true, true],
-    ])("%s", (_, left, right, loose, strict) =>
+    ])("%s", (_, left, right, ...expected) =>
       check(
         () => wrap(left()),
         () => wrap(right()),
-        loose,
-        strict,
+        ...expected,
       ),
     );
   });
@@ -525,7 +525,7 @@ describe("a key that only one side enumerates", () => {
       true,
       true,
     ],
-  ])("a symbol of an array %s", (_, left, right, loose, strict) => check(left, right, loose, strict));
+  ])("a symbol of an array %s", (_, left, right, loose, strict) => check(left, right, loose, strict, true));
 
   const error = (properties: object = {}, options?: ErrorOptions) => Object.assign(new Error("m", options), properties);
   class AssignsMessage extends Error {

@@ -41,6 +41,9 @@ const kTrailersCount = Symbol("kTrailersCount");
 
 type IncomingMessage = import("node:http").IncomingMessage;
 
+// `null` until the signal is read, then what ties it to the socket, and `false` once the exchange is over.
+const kAbortSignalState = Symbol("kAbortSignalState");
+
 function readStart(socket) {
   if (socket && !socket._paused && socket.readable) socket.resume();
 }
@@ -73,6 +76,7 @@ function IncomingMessage(socket) {
   this[kTrailersCount] = 0;
   this.rawTrailers = [];
   this[kAbortController] = null;
+  this[kAbortSignalState] = null;
 
   if (socket === kHandle) {
     // Native server fast-path: (kHandle, url, method, headers, rawHeaders, handle, hasBody, socket)
@@ -290,17 +294,36 @@ ObjectDefineProperty(IncomingMessage.prototype, "signal", {
     if (this[kAbortController] === null) {
       const ac = new AbortController();
       this[kAbortController] = ac;
-      if (this.destroyed) {
+      if (this.destroyed && (!this.readableEnded || !this.complete)) {
         ac.abort();
-      } else {
-        this.once("close", function () {
-          ac.abort();
-        });
+      } else if (this[kAbortSignalState] === null) {
+        attachAbortSignal(this);
       }
     }
     return this[kAbortController].signal;
   },
 });
+
+function attachAbortSignal(self) {
+  const socket = self.socket;
+  if (!socket) return;
+  if (socket.destroyed) return abortSignal(self);
+
+  const listener = abortSignal.bind(undefined, self);
+  self[kAbortSignalState] = { socket, listener };
+  socket.once("close", listener);
+}
+
+function detachAbortSignal(self) {
+  const attached = self[kAbortSignalState];
+  self[kAbortSignalState] = false;
+  if (attached) attached.socket.removeListener("close", attached.listener);
+}
+
+function abortSignal(self) {
+  detachAbortSignal(self);
+  self[kAbortController]?.abort();
+}
 
 // Like Node.js: req.setTimeout configures the inactivity timeout of the
 // underlying socket; the 'timeout' event itself reaches the request through
@@ -374,6 +397,7 @@ IncomingMessage.prototype._destroy = function _destroy(err, cb) {
   if (shouldEmitAborted) {
     this[abortedSymbol] = true;
     this.emit("aborted");
+    abortSignal(this);
   }
 
   const handle = this[kHandle];
@@ -738,4 +762,4 @@ function onError(self, error, cb) {
   }
 }
 
-export { IncomingMessage, kReqShouldKeepAlive, readStart, readStop };
+export { IncomingMessage, detachAbortSignal, kReqShouldKeepAlive, readStart, readStop };

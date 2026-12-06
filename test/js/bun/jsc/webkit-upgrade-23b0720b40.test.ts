@@ -141,7 +141,7 @@ describe.concurrent("WebKit 23b0720b40 upgrade", () => {
       [() => new vm.Script("\n  var 1a;", { filename: "f.js" }), ["f.js:2", "  var 1a;", "      ^", ""]],
       [
         () => vm.runInNewContext("\n  throw new Error('boom')"),
-        ["evalmachine.<anonymous>:2", "  throw new Error('boom')", "                         ^", ""],
+        ["evalmachine.<anonymous>:2", "  throw new Error('boom')", "  ^", ""],
       ],
     ];
     const header = (error: Error) => error.stack!.split("\n").slice(0, 4);

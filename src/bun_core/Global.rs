@@ -1,7 +1,7 @@
 #![allow(non_upper_case_globals, non_snake_case)]
 
 use core::ffi::{CStr, c_int};
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use const_format::{concatcp, formatcp};
 
@@ -43,6 +43,19 @@ pub fn top_level_dir() -> &'static [u8] {
     *TOP_LEVEL_DIR.read()
 }
 
+/// Invalidates the per-thread caches of `process.cwd()`, which load it before they read the directory.
+#[unsafe(no_mangle)]
+static Bun__cwdGeneration: AtomicU32 = AtomicU32::new(0);
+
+pub fn did_change_working_directory() {
+    Bun__cwdGeneration.fetch_add(1, Ordering::Release);
+}
+
+/// Whether the process started in [`top_level_dir`] and has not left it.
+pub fn is_in_initial_working_directory() -> bool {
+    Bun__cwdGeneration.load(Ordering::Acquire) == 0
+}
+
 static HAS_WORKING_DIRECTORY_IN_EXECUTABLE: AtomicBool = AtomicBool::new(false);
 static WORKING_DIRECTORY_IN_EXECUTABLE: crate::RwLock<Option<&'static [u8]>> =
     crate::RwLock::new(None);
@@ -52,6 +65,7 @@ pub fn set_working_directory_in_executable(directory: Option<&'static [u8]>) {
     let mut current = WORKING_DIRECTORY_IN_EXECUTABLE.write();
     *current = directory;
     HAS_WORKING_DIRECTORY_IN_EXECUTABLE.store(directory.is_some(), Ordering::Release);
+    did_change_working_directory();
 }
 
 /// Where `process.cwd()`, `path.resolve()` and the path arguments of `node:fs` and `Bun.file()` start, if not in the system's working directory.
@@ -848,15 +862,28 @@ pub fn set_ca_store_from_flags(has_flag: impl Fn(&'static [u8]) -> bool) {
     PASSED_CA_STORE_FLAG.store(index.unwrap_or(passed.len()) as u8, Ordering::Relaxed);
 }
 
-/// The roots in the default certificate store, besides `NODE_EXTRA_CA_CERTS` and OpenSSL's default paths.
+static REFUSES_SYSTEM_CA: AtomicBool = AtomicBool::new(false);
+
+/// `--no-use-system-ca`
+pub fn refuse_system_ca() {
+    REFUSES_SYSTEM_CA.store(true, Ordering::Relaxed);
+}
+
+pub fn refuses_system_ca() -> bool {
+    REFUSES_SYSTEM_CA.load(Ordering::Relaxed)
+}
+
+/// The roots in the default certificate store, besides `NODE_EXTRA_CA_CERTS`.
 #[repr(C)]
 struct DefaultCASources {
     bundled: bool,
     system: bool,
+    openssl_paths: bool,
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn Bun__defaultCASources() -> DefaultCASources {
+    let refuses_system = refuses_system_ca();
     let (bundled, system) = match ca_store_flag().map(ZStr::as_bytes) {
         Some(b"--use-system-ca") => (true, true),
         // Node exits if `NODE_USE_SYSTEM_CA=1` comes with this flag. Here a `.env` file can set the variable for the processes that this one spawns, which get the flag too.
@@ -864,10 +891,24 @@ extern "C" fn Bun__defaultCASources() -> DefaultCASources {
         // Read when asked, not at startup: a compiled executable parses no flags.
         _ => (
             true,
-            crate::env_var::NODE_USE_SYSTEM_CA.get().unwrap_or(false),
+            !refuses_system && crate::env_var::NODE_USE_SYSTEM_CA.get().unwrap_or(false),
         ),
     };
-    DefaultCASources { bundled, system }
+    DefaultCASources {
+        bundled,
+        system,
+        openssl_paths: !bundled || !refuses_system,
+    }
+}
+
+/// Whether `--use-system-ca` would add to it, or `--no-use-system-ca` take something out of it.
+pub fn default_ca_store_differs(uses_system: bool) -> bool {
+    let sources = Bun__defaultCASources();
+    sources.bundled
+        && match uses_system {
+            true => !sources.system,
+            false => sources.system || sources.openssl_paths,
+        }
 }
 
 /// The `tls.getCACertificates()` types that are part of `"default"`. OpenSSL's default paths have no type, as in Node.

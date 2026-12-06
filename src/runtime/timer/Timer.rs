@@ -3,7 +3,8 @@
 use bun_core::String as BunString;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_jsc::bindgen::{self, JsHeap};
-use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::event_loop::EventLoop;
+use bun_jsc::virtual_machine::{AsyncHooksEvent, VirtualMachine};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
 use bun_uws::Loop as UwsLoop;
 
@@ -188,13 +189,17 @@ impl All {
         let id = all.next_id();
 
         let wrapped_callback = callback.with_async_context_if_needed(cx.global());
-        Ok(ImmediateObject::init(
+        let immediate = ImmediateObject::init(
             cx,
             id,
             wrapped_callback,
             arguments,
             all.fake_timers.clock_while_active(clock),
-        ))
+            EventLoop::enqueue_immediate_task,
+        );
+        cx.vm()
+            .emit_async_hooks_event(AsyncHooksEvent::ImmediateInit, immediate);
+        Ok(immediate)
     }
 
     pub(crate) fn set_timeout(
@@ -229,6 +234,8 @@ impl All {
         if is_due_when_idle {
             timeout.event_loop_timer.is_due_when_idle.set(true);
         }
+        cx.vm()
+            .emit_async_hooks_event(AsyncHooksEvent::TimeoutInit, timeout.to_js());
         Ok(timeout.to_js())
     }
 
@@ -248,7 +255,7 @@ impl All {
         // Never 0, on either clock: it would be due again at the time it fired, so advancing the fake clock wouldn't end.
         let countdown_int =
             all.js_value_to_countdown(cx.global(), countdown, CountdownOverflowBehavior::OneMs, 1)?;
-        Ok(TimeoutObject::init(
+        let interval = TimeoutObject::init(
             cx,
             id,
             Kind::SetInterval,
@@ -256,8 +263,10 @@ impl All {
             wrapped_callback,
             arguments,
             all.fake_timers.clock_while_active(clock),
-        )
-        .to_js())
+        );
+        cx.vm()
+            .emit_async_hooks_event(AsyncHooksEvent::TimeoutInit, interval.to_js());
+        Ok(interval.to_js())
     }
 
     /// Largest id a JS number can represent exactly. A larger number or numeric string never matches a timer.
@@ -298,7 +307,10 @@ impl All {
             }
         } else {
             if let Some(timeout) = timer.as_class_ref::<TimeoutObject>() {
-                timeout.cancel();
+                if timeout.get_destroyed() {
+                    TimeoutObject::forget_callback(timer, global.bun_vm());
+                }
+                timeout.clear(global.bun_vm());
             }
             None
         };
@@ -353,6 +365,23 @@ pub(crate) fn set_immediate_export(
 ) -> JsResult<JSValue> {
     let context = global.bun_vm().context_of_caller();
     All::set_immediate(&global.js_thread(context), callback, arguments, Clock::Real)
+}
+
+// HOST_EXPORT(Bun__Timer__setNativeImmediate, c)
+pub(crate) fn set_native_immediate_export(
+    global: &JSGlobalObject,
+    callback: JSValue,
+    arguments: JSValue,
+) -> JsResult<JSValue> {
+    let context = global.bun_vm().context_of_caller();
+    Ok(ImmediateObject::init(
+        &global.js_thread(context),
+        timer_all().next_id(),
+        callback.with_async_context_if_needed(global),
+        arguments,
+        Clock::Real,
+        EventLoop::enqueue_native_immediate,
+    ))
 }
 
 // HOST_EXPORT(Bun__FakeTimers__setImmediate, c)
@@ -516,7 +545,7 @@ pub(crate) fn clear_immediate_export(global: &JSGlobalObject, id: JSValue) -> Js
         return All::clear_timeout(global, id);
     }
     if let Some(immediate) = id.as_class_ref::<ImmediateObject>() {
-        immediate.cancel();
+        immediate.clear(global.bun_vm());
     }
     Ok(JSValue::UNDEFINED)
 }

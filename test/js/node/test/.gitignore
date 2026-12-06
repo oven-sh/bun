@@ -14,5 +14,7 @@ fixtures/source-map
 fixtures/snapshot/*
 !fixtures/snapshot/typescript.js
 fixtures/repl*
+ffi/fixture_library/build
 .tmp.*
 **/fails.txt
+addons/*/build

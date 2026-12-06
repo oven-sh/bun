@@ -68,10 +68,12 @@ WTF::String formatStackTrace(
     WTF::OrdinalNumber& column,
     WTF::String& sourceURL,
     WTF::Vector<JSC::StackFrame>& stackTrace,
-    JSC::JSObject* errorInstance);
+    JSC::JSObject* errorInstance,
+    BunPositionSpace space);
 
 // JSC Host Functions - Error constructor methods
 JSC_DECLARE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace);
+bool throwIfStackCannotBeDefined(JSC::JSGlobalObject*, JSC::ThrowScope&, JSC::JSObject*);
 JSC_DECLARE_HOST_FUNCTION(errorConstructorFuncAppendStackTrace);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionDefaultErrorPrepareStackTrace);
 

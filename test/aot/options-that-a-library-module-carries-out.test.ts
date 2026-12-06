@@ -120,7 +120,7 @@ describe("--stack-trace-limit works like in bun run", () => {
     },
   );
 
-  test("in the execArgv of a Worker, and inherited by one", async () => {
+  test("refused in the execArgv of a Worker as in Node.js, and inherited by one", async () => {
     const lists = JSON.stringify([
       null,
       [],
@@ -130,13 +130,17 @@ describe("--stack-trace-limit works like in bun run", () => {
       ["--title=x"],
       ["--trace-env-native-stack"],
     ]);
-    for (const env of [{}, { BUN_OPTIONS: "--stack-trace-limit=6" }]) {
+    for (const [env, inherited] of [
+      [{}, "10 10"],
+      [{ BUN_OPTIONS: "--stack-trace-limit=6" }, "6 6"],
+    ] as const) {
       const expected = await run([bunExe(), "workers.js", lists], cwd, env);
       expect({ ...expected }).toMatchObject({
-        stdout: expect.stringContaining(`["--stack-trace-limit=3"] answers 3 3\n`),
+        stdout: expect.stringContaining(`["--stack-trace-limit=3"] refused: ERR_WORKER_INVALID_EXEC_ARGV`),
         stderr: "",
         exitCode: 0,
       });
+      expect(expected.stdout).toStartWith(`null answers ${inherited}\n`);
       expect(await run([workers, lists], cwd, env)).toEqual(expected);
     }
   });
@@ -186,9 +190,9 @@ describe("the options that print or write something for whoever started the prog
   });
 
   test("in the execArgv of a Worker", async () => {
-    const ran = await run([workers, JSON.stringify([["--trace-exit", "--stack-trace-limit=5"]])], cwd);
+    const ran = await run([workers, JSON.stringify([["--trace-exit"]])], cwd);
     expect(ran).toEqual({
-      stdout: `["--trace-exit","--stack-trace-limit=5"] answers 5 5\nhere 10\n`,
+      stdout: `["--trace-exit"] answers 10 10\nhere 10\n`,
       stderr: ignored("--trace-exit"),
       exitCode: 0,
     });

@@ -51,6 +51,8 @@ JSC::EncodedJSValue throwConstructorScriptExecutionContextUnavailableError(JSC::
 
 String makeThisTypeErrorMessage(ASCIILiteral interfaceName, ASCIILiteral functionName);
 
+// ERR_INVALID_THIS with the message of Node.js.
+JSC::EncodedJSValue throwValueOfThisError(JSC::JSGlobalObject&, JSC::ThrowScope&, ASCIILiteral interfaceName);
 WEBCORE_EXPORT JSC::EncodedJSValue throwThisTypeError(JSC::JSGlobalObject&, JSC::ThrowScope&, ASCIILiteral interfaceName, ASCIILiteral attributeName);
 
 WEBCORE_EXPORT JSC::EncodedJSValue rejectPromiseWithGetterTypeError(JSC::JSGlobalObject&, const JSC::ClassInfo*, JSC::PropertyName attributeName);

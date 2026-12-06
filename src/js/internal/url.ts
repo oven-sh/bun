@@ -18,6 +18,7 @@ interface HttpOptions {
 }
 
 function urlToHttpOptions(url: URL) {
+  if (!$isObject(url)) throw $ERR_INVALID_ARG_TYPE("url", "object", url);
   const options: HttpOptions = {
     __proto__: null,
     // Own properties only: the members of a URL are accessors of its prototype.

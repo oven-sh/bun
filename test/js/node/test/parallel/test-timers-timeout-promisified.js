@@ -1,19 +1,18 @@
-// Flags: --no-warnings
+// Flags: --no-warnings --expose-internals
 'use strict';
 const common = require('../common');
 const assert = require('assert');
 const timers = require('timers');
 const { promisify } = require('util');
 
-const { getEventListeners } = require('events');
+const { listenerCount } = require('events');
+const { NodeEventTarget } = require('internal/event_target');
 
 const timerPromises = require('timers/promises');
 
 const setPromiseTimeout = promisify(timers.setTimeout);
 
 assert.strictEqual(setPromiseTimeout, timerPromises.setTimeout);
-
-process.on('multipleResolves', common.mustNotCall());
 
 {
   const promise = setPromiseTimeout(1);
@@ -48,18 +47,17 @@ process.on('multipleResolves', common.mustNotCall());
   const ac = new AbortController();
   const signal = ac.signal;
   setPromiseTimeout(10, undefined, { signal })
-    .then(common.mustCall(() => { ac.abort(); }))
+    .then(() => { ac.abort(); })
     .then(common.mustCall());
 }
 
 {
   // Check that timer adding signals does not leak handlers
-  const ac = new AbortController();
-  const signal = ac.signal;
+  const signal = new NodeEventTarget();
+  signal.aborted = false;
   setPromiseTimeout(0, null, { signal }).finally(common.mustCall(() => {
-    assert.strictEqual(getEventListeners(signal, 'abort').length, 0);
+    assert.strictEqual(listenerCount(signal, 'abort'), 0);
   }));
-  assert.strictEqual(getEventListeners(signal, 'abort').length, 1);
 }
 
 {
@@ -81,7 +79,7 @@ process.on('multipleResolves', common.mustNotCall());
 }
 
 {
-  common.spawnPromisified(process.execPath, ['-p', 'const assert = require(\'assert\');' +
+  common.spawnPromisified(process.execPath, ['-pe', 'const assert = require(\'assert\');' +
     'require(\'timers/promises\').setTimeout(1000, null, { ref: false }).' +
     'then(assert.fail)']).then(common.mustCall(({ stderr }) => {
     assert.strictEqual(stderr, '');

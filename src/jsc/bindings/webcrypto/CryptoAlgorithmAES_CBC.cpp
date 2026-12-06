@@ -28,10 +28,7 @@
 
 #if ENABLE(WEB_CRYPTO)
 
-#include "CryptoAlgorithmAesCbcCfbParams.h"
-#include "CryptoAlgorithmAesKeyParams.h"
 #include "CryptoKeyAES.h"
-#include <wtf/CrossThreadCopier.h>
 
 namespace WebCore {
 
@@ -39,12 +36,6 @@ namespace CryptoAlgorithmAES_CBCInternal {
 static constexpr auto ALG128 = "A128CBC"_s;
 static constexpr auto ALG192 = "A192CBC"_s;
 static constexpr auto ALG256 = "A256CBC"_s;
-static const size_t IVSIZE = 16;
-}
-
-static inline bool usagesAreInvalidForCryptoAlgorithmAES_CBC(CryptoKeyUsageBitmap usages)
-{
-    return usages & (CryptoKeyUsageSign | CryptoKeyUsageVerify | CryptoKeyUsageDeriveKey | CryptoKeyUsageDeriveBits | CryptoKeyUsageKemMask);
 }
 
 Ref<CryptoAlgorithm> CryptoAlgorithmAES_CBC::create()
@@ -59,44 +50,25 @@ CryptoAlgorithmIdentifier CryptoAlgorithmAES_CBC::identifier() const
 
 void CryptoAlgorithmAES_CBC::encrypt(const CryptoAlgorithmParameters& parameters, Ref<CryptoKey>&& key, Vector<uint8_t>&& plainText, VectorCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
 {
-    using namespace CryptoAlgorithmAES_CBCInternal;
-
-    auto& aesParameters = downcast<CryptoAlgorithmAesCbcCfbParams>(parameters);
-    if (aesParameters.ivVector().size() != IVSIZE) {
-        exceptionCallback(OperationError, "algorithm.iv must contain exactly 16 bytes"_s);
-        return;
-    }
-
+    auto& aesParameters = std::get<CryptoAlgorithmAesCbcCfbParams>(parameters.dictionary);
     dispatchOperationInWorkQueue(workQueue, context, WTF::move(callback), WTF::move(exceptionCallback),
-        [parameters = crossThreadCopy(aesParameters), key = WTF::move(key), plainText = WTF::move(plainText)] {
+        [parameters = aesParameters, key = WTF::move(key), plainText = WTF::move(plainText)] {
             return platformEncrypt(parameters, downcast<CryptoKeyAES>(key.get()), plainText);
         });
 }
 
 void CryptoAlgorithmAES_CBC::decrypt(const CryptoAlgorithmParameters& parameters, Ref<CryptoKey>&& key, Vector<uint8_t>&& cipherText, VectorCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
 {
-    using namespace CryptoAlgorithmAES_CBCInternal;
-
-    auto& aesParameters = downcast<CryptoAlgorithmAesCbcCfbParams>(parameters);
-    if (aesParameters.ivVector().size() != IVSIZE) {
-        exceptionCallback(OperationError, "algorithm.iv must contain exactly 16 bytes"_s);
-        return;
-    }
-
+    auto& aesParameters = std::get<CryptoAlgorithmAesCbcCfbParams>(parameters.dictionary);
     dispatchOperationInWorkQueue(workQueue, context, WTF::move(callback), WTF::move(exceptionCallback),
-        [parameters = crossThreadCopy(aesParameters), key = WTF::move(key), cipherText = WTF::move(cipherText)] {
+        [parameters = aesParameters, key = WTF::move(key), cipherText = WTF::move(cipherText)] {
             return platformDecrypt(parameters, downcast<CryptoKeyAES>(key.get()), cipherText);
         });
 }
 
 void CryptoAlgorithmAES_CBC::generateKey(const CryptoAlgorithmParameters& parameters, bool extractable, CryptoKeyUsageBitmap usages, KeyOrKeyPairCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext&)
 {
-    const auto& aesParameters = downcast<CryptoAlgorithmAesKeyParams>(parameters);
-
-    if (usagesAreInvalidForCryptoAlgorithmAES_CBC(usages)) {
-        exceptionCallback(SyntaxError, "Unsupported key usage for an AES key"_s);
-        return;
-    }
+    const auto& aesParameters = std::get<CryptoAlgorithmAesKeyParams>(parameters.dictionary);
 
     auto result = CryptoKeyAES::generate(CryptoAlgorithmIdentifier::AES_CBC, aesParameters.length, extractable, usages);
     if (!result) {
@@ -111,12 +83,8 @@ void CryptoAlgorithmAES_CBC::importKey(CryptoKeyFormat format, KeyData&& data, c
 {
     using namespace CryptoAlgorithmAES_CBCInternal;
 
-    if (usagesAreInvalidForCryptoAlgorithmAES_CBC(usages)) {
-        exceptionCallback(SyntaxError, "Unsupported key usage for an AES key"_s);
-        return;
-    }
-
     RefPtr<CryptoKeyAES> result;
+    bool algMismatch = false;
     switch (format) {
     case CryptoKeyFormat::RawSecret:
     case CryptoKeyFormat::Raw:
@@ -134,7 +102,7 @@ void CryptoAlgorithmAES_CBC::importKey(CryptoKeyFormat format, KeyData&& data, c
             }
             return false;
         };
-        result = CryptoKeyAES::importJwk(parameters.identifier, WTF::move(std::get<JsonWebKey>(data)), extractable, usages, WTF::move(checkAlgCallback));
+        result = CryptoKeyAES::importJwk(parameters.identifier, WTF::move(std::get<JsonWebKey>(data)), extractable, usages, WTF::move(checkAlgCallback), &algMismatch);
         break;
     }
     default:
@@ -142,7 +110,7 @@ void CryptoAlgorithmAES_CBC::importKey(CryptoKeyFormat format, KeyData&& data, c
         return;
     }
     if (!result) {
-        exceptionCallback(DataError, ""_s);
+        exceptionCallback(DataError, algMismatch ? "JWK \"alg\" does not match the requested algorithm"_s : "Invalid key length"_s);
         return;
     }
 

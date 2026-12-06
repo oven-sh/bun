@@ -179,6 +179,16 @@ pub(crate) extern "C" fn Bun__ForceFileSinkToBeSynchronousForProcessObjectStdio(
     }
 }
 
+/// Whether `jsvalue` is a sink that has written all it was given.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__FileSink__isIdle(jsvalue: JSValue) -> bool {
+    JSSink::sink_from_js(jsvalue).is_some_and(|this| {
+        // SAFETY: the object's live sink.
+        let this: &FileSink = unsafe { this.as_ref() };
+        !this.writer.has_pending_data()
+    })
+}
+
 impl FileSink {
     /// `bun.spawn`'s subprocess exited while this `FileSink` was its stdin.
     pub(crate) fn on_attached_process_exit(&self, status: &SpawnStatus) {

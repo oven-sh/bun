@@ -952,7 +952,7 @@ public:
     BIOPointer toDER() const;
 
     BIOPointer getSubject() const;
-    BIOPointer getSubjectAltName() const;
+    BIOPointer getSubjectAltName(bool* hasExtension) const;
     BIOPointer getIssuer() const;
     BIOPointer getInfoAccess() const;
     BIOPointer getValidFrom() const;

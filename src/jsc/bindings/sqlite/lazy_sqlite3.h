@@ -76,11 +76,13 @@ typedef int (*lazy_sqlite3_sleep_type)(int);
 typedef int (*lazy_sqlite3_stmt_status_type)(sqlite3_stmt*, int op, int resetFlg);
 typedef int (*lazy_sqlite3_load_extension_type)(sqlite3* db, const char* zFile, const char* zProc, char** pzErrMsg);
 typedef const char* (*lazy_sqlite3_libversion_type)();
+typedef int (*lazy_sqlite3_libversion_number_type)();
 typedef void* (*lazy_sqlite3_malloc64_type)(sqlite3_uint64);
 typedef unsigned char* (*lazy_sqlite3_serialize_type)(sqlite3* db, const char* zSchema, sqlite3_int64* piSize, unsigned int mFlags);
 typedef int (*lazy_sqlite3_deserialize_type)(sqlite3* db, const char* zSchema, unsigned char* pData, sqlite3_int64 szDb, sqlite3_int64 szBuf, unsigned mFlags);
 typedef int (*lazy_sqlite3_stmt_readonly_type)(sqlite3_stmt* pStmt);
 typedef int (*lazy_sqlite3_stmt_busy_type)(sqlite3_stmt* pStmt);
+typedef sqlite3_stmt* (*lazy_sqlite3_next_stmt_type)(sqlite3*, sqlite3_stmt* pStmt);
 typedef int (*lazy_sqlite3_compileoption_used_type)(const char* zOptName);
 typedef int64_t (*lazy_sqlite3_last_insert_rowid_type)(sqlite3* db);
 typedef int (*lazy_sqlite3_trace_v2_type)(sqlite3*, unsigned uMask, int (*xCallback)(unsigned, void*, void*, void*), void* pCtx);
@@ -105,6 +107,13 @@ typedef void (*lazy_sqlite3_result_double_type)(sqlite3_context*, double);
 typedef void (*lazy_sqlite3_result_error_type)(sqlite3_context*, const char*, int);
 typedef void (*lazy_sqlite3_result_int64_type)(sqlite3_context*, sqlite3_int64);
 typedef void (*lazy_sqlite3_result_null_type)(sqlite3_context*);
+typedef int (*lazy_sqlite3_create_module_v2_type)(sqlite3*, const char* zName, const sqlite3_module*, void* pClientData, void (*xDestroy)(void*));
+typedef int (*lazy_sqlite3_declare_vtab_type)(sqlite3*, const char* zSQL);
+typedef int (*lazy_sqlite3_vtab_config_type)(sqlite3*, int op, ...);
+typedef char* (*lazy_sqlite3_mprintf_type)(const char*, ...);
+typedef sqlite3_value* (*lazy_sqlite3_value_dup_type)(const sqlite3_value*);
+typedef void (*lazy_sqlite3_value_free_type)(sqlite3_value*);
+typedef void (*lazy_sqlite3_result_value_type)(sqlite3_context*, sqlite3_value*);
 typedef void (*lazy_sqlite3_result_text64_type)(sqlite3_context*, const char*, sqlite3_uint64, void (*)(void*), unsigned char encoding);
 typedef sqlite3_backup* (*lazy_sqlite3_backup_init_type)(sqlite3* pDest, const char* zDestName, sqlite3* pSource, const char* zSourceName);
 typedef int (*lazy_sqlite3_backup_step_type)(sqlite3_backup*, int nPage);
@@ -170,11 +179,13 @@ inline lazy_sqlite3_db_filename_type lazy_sqlite3_db_filename;
 inline lazy_sqlite3_db_handle_type lazy_sqlite3_db_handle;
 inline lazy_sqlite3_load_extension_type lazy_sqlite3_load_extension;
 inline lazy_sqlite3_libversion_type lazy_sqlite3_libversion;
+inline lazy_sqlite3_libversion_number_type lazy_sqlite3_libversion_number;
 inline lazy_sqlite3_malloc64_type lazy_sqlite3_malloc64;
 inline lazy_sqlite3_serialize_type lazy_sqlite3_serialize;
 inline lazy_sqlite3_deserialize_type lazy_sqlite3_deserialize;
 inline lazy_sqlite3_stmt_readonly_type lazy_sqlite3_stmt_readonly;
 inline lazy_sqlite3_stmt_busy_type lazy_sqlite3_stmt_busy;
+inline lazy_sqlite3_next_stmt_type lazy_sqlite3_next_stmt;
 inline lazy_sqlite3_compileoption_used_type lazy_sqlite3_compileoption_used;
 inline lazy_sqlite3_config_type lazy_sqlite3_config;
 inline lazy_sqlite3_extended_result_codes_type lazy_sqlite3_extended_result_codes;
@@ -206,6 +217,13 @@ inline lazy_sqlite3_result_double_type lazy_sqlite3_result_double;
 inline lazy_sqlite3_result_error_type lazy_sqlite3_result_error;
 inline lazy_sqlite3_result_int64_type lazy_sqlite3_result_int64;
 inline lazy_sqlite3_result_null_type lazy_sqlite3_result_null;
+inline lazy_sqlite3_create_module_v2_type lazy_sqlite3_create_module_v2;
+inline lazy_sqlite3_declare_vtab_type lazy_sqlite3_declare_vtab;
+inline lazy_sqlite3_vtab_config_type lazy_sqlite3_vtab_config;
+inline lazy_sqlite3_mprintf_type lazy_sqlite3_mprintf;
+inline lazy_sqlite3_value_dup_type lazy_sqlite3_value_dup;
+inline lazy_sqlite3_value_free_type lazy_sqlite3_value_free;
+inline lazy_sqlite3_result_value_type lazy_sqlite3_result_value;
 inline lazy_sqlite3_result_text64_type lazy_sqlite3_result_text64;
 inline lazy_sqlite3_backup_init_type lazy_sqlite3_backup_init;
 inline lazy_sqlite3_backup_step_type lazy_sqlite3_backup_step;
@@ -265,11 +283,13 @@ inline lazy_sqlite3changeset_apply_type lazy_sqlite3changeset_apply;
 #define sqlite3_db_handle lazy_sqlite3_db_handle
 #define sqlite3_load_extension lazy_sqlite3_load_extension
 #define sqlite3_libversion lazy_sqlite3_libversion
+#define sqlite3_libversion_number lazy_sqlite3_libversion_number
 #define sqlite3_malloc64 lazy_sqlite3_malloc64
 #define sqlite3_serialize lazy_sqlite3_serialize
 #define sqlite3_deserialize lazy_sqlite3_deserialize
 #define sqlite3_stmt_readonly lazy_sqlite3_stmt_readonly
 #define sqlite3_stmt_busy lazy_sqlite3_stmt_busy
+#define sqlite3_next_stmt lazy_sqlite3_next_stmt
 #define sqlite3_column_int64 lazy_sqlite3_column_int64
 #define sqlite3_compileoption_used lazy_sqlite3_compileoption_used
 #define sqlite3_config lazy_sqlite3_config
@@ -302,6 +322,13 @@ inline lazy_sqlite3changeset_apply_type lazy_sqlite3changeset_apply;
 #define sqlite3_result_error lazy_sqlite3_result_error
 #define sqlite3_result_int64 lazy_sqlite3_result_int64
 #define sqlite3_result_null lazy_sqlite3_result_null
+#define sqlite3_create_module_v2 lazy_sqlite3_create_module_v2
+#define sqlite3_declare_vtab lazy_sqlite3_declare_vtab
+#define sqlite3_vtab_config lazy_sqlite3_vtab_config
+#define sqlite3_mprintf lazy_sqlite3_mprintf
+#define sqlite3_value_dup lazy_sqlite3_value_dup
+#define sqlite3_value_free lazy_sqlite3_value_free
+#define sqlite3_result_value lazy_sqlite3_result_value
 #define sqlite3_result_text64 lazy_sqlite3_result_text64
 #define sqlite3_backup_init lazy_sqlite3_backup_init
 #define sqlite3_backup_step lazy_sqlite3_backup_step
@@ -418,11 +445,13 @@ inline int lazyLoadSQLiteUnlocked(WTF::String* errorMessage = nullptr)
     lazy_sqlite3_db_handle = (lazy_sqlite3_db_handle_type)dlsym(sqlite3_handle, "sqlite3_db_handle");
     lazy_sqlite3_load_extension = (lazy_sqlite3_load_extension_type)dlsym(sqlite3_handle, "sqlite3_load_extension");
     lazy_sqlite3_libversion = (lazy_sqlite3_libversion_type)dlsym(sqlite3_handle, "sqlite3_libversion");
+    lazy_sqlite3_libversion_number = (lazy_sqlite3_libversion_number_type)dlsym(sqlite3_handle, "sqlite3_libversion_number");
     lazy_sqlite3_serialize = (lazy_sqlite3_serialize_type)dlsym(sqlite3_handle, "sqlite3_serialize");
     lazy_sqlite3_deserialize = (lazy_sqlite3_deserialize_type)dlsym(sqlite3_handle, "sqlite3_deserialize");
     lazy_sqlite3_malloc64 = (lazy_sqlite3_malloc64_type)dlsym(sqlite3_handle, "sqlite3_malloc64");
     lazy_sqlite3_stmt_readonly = (lazy_sqlite3_stmt_readonly_type)dlsym(sqlite3_handle, "sqlite3_stmt_readonly");
     lazy_sqlite3_stmt_busy = (lazy_sqlite3_stmt_busy_type)dlsym(sqlite3_handle, "sqlite3_stmt_busy");
+    lazy_sqlite3_next_stmt = (lazy_sqlite3_next_stmt_type)dlsym(sqlite3_handle, "sqlite3_next_stmt");
     lazy_sqlite3_compileoption_used = (lazy_sqlite3_compileoption_used_type)dlsym(sqlite3_handle, "sqlite3_compileoption_used");
     lazy_sqlite3_config = (lazy_sqlite3_config_type)dlsym(sqlite3_handle, "sqlite3_config");
     lazy_sqlite3_extended_result_codes = (lazy_sqlite3_extended_result_codes_type)dlsym(sqlite3_handle, "sqlite3_extended_result_codes");
@@ -454,6 +483,13 @@ inline int lazyLoadSQLiteUnlocked(WTF::String* errorMessage = nullptr)
     lazy_sqlite3_result_error = (lazy_sqlite3_result_error_type)dlsym(sqlite3_handle, "sqlite3_result_error");
     lazy_sqlite3_result_int64 = (lazy_sqlite3_result_int64_type)dlsym(sqlite3_handle, "sqlite3_result_int64");
     lazy_sqlite3_result_null = (lazy_sqlite3_result_null_type)dlsym(sqlite3_handle, "sqlite3_result_null");
+    lazy_sqlite3_create_module_v2 = (lazy_sqlite3_create_module_v2_type)dlsym(sqlite3_handle, "sqlite3_create_module_v2");
+    lazy_sqlite3_declare_vtab = (lazy_sqlite3_declare_vtab_type)dlsym(sqlite3_handle, "sqlite3_declare_vtab");
+    lazy_sqlite3_vtab_config = (lazy_sqlite3_vtab_config_type)dlsym(sqlite3_handle, "sqlite3_vtab_config");
+    lazy_sqlite3_mprintf = (lazy_sqlite3_mprintf_type)dlsym(sqlite3_handle, "sqlite3_mprintf");
+    lazy_sqlite3_value_dup = (lazy_sqlite3_value_dup_type)dlsym(sqlite3_handle, "sqlite3_value_dup");
+    lazy_sqlite3_value_free = (lazy_sqlite3_value_free_type)dlsym(sqlite3_handle, "sqlite3_value_free");
+    lazy_sqlite3_result_value = (lazy_sqlite3_result_value_type)dlsym(sqlite3_handle, "sqlite3_result_value");
     lazy_sqlite3_result_text64 = (lazy_sqlite3_result_text64_type)dlsym(sqlite3_handle, "sqlite3_result_text64");
     lazy_sqlite3_backup_init = (lazy_sqlite3_backup_init_type)dlsym(sqlite3_handle, "sqlite3_backup_init");
     lazy_sqlite3_backup_step = (lazy_sqlite3_backup_step_type)dlsym(sqlite3_handle, "sqlite3_backup_step");

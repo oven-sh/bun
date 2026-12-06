@@ -12,7 +12,7 @@ const whenChannelEvent = b.whenOperandOfCallOn("process", "event", "message", "d
 const channelFeatures = ["ProcessIpc", "Ipc", ...externalValueFeatures];
 
 export default b.declarations(
-  extendAll(["SourceMaps"], "node:module.SourceMap", "node:module.findSourceMap"),
+  extendAll(["SourceMaps"], "node:module.SourceMap"),
 
   extendAll(
     ["PerformanceTimeline"],
@@ -103,6 +103,7 @@ export default b.declarations(
   extendAll(
     ["ProcessInformation"],
     "process._rawDebug",
+    "process.addUncaughtExceptionCaptureCallback",
     "process.allowedNodeEnvironmentFlags",
     "process.assert",
     "process.config",

@@ -65,7 +65,6 @@ pub enum EncodeStatus {
 #[derive(Default)]
 pub struct Encoder {
     requested: Requested,
-    /// Until the stream starts.
     dictionary: Vec<u8>,
     spare: SpareMemory,
     stream: Option<Stream>,
@@ -112,6 +111,11 @@ impl Encoder {
         self.stream.is_none() && self.requested.set(key, value)
     }
 
+    /// Forgets the stream in progress and an error, but not the parameters and the dictionary.
+    pub fn reset_session(&mut self) {
+        self.stream = None;
+    }
+
     /// Advances `input` by what it consumed.
     #[inline(never)]
     pub fn compress(
@@ -127,7 +131,6 @@ impl Encoder {
                 let params = Params::new(&self.requested);
                 let stream = Stream::new(params, &self.dictionary, input, &mut self.spare)?;
                 self.round_trip = round_trip(&stream.params, &self.dictionary);
-                self.dictionary = Vec::new();
                 none.insert(stream)
             }
         };

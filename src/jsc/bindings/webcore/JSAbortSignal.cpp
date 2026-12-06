@@ -39,6 +39,7 @@
 #include "JSDOMOperation.h"
 #include "JSDOMPrototype.h"
 #include "JSEventListener.h"
+#include "JSEventTargetNode.h"
 #include "ScriptExecutionContext.h"
 #include <JavaScriptCore/JSArray.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -92,10 +93,17 @@ static const HashTableValue JSAbortSignalPrototypeTableValues[] = {
 
 template<> const ClassInfo JSAbortSignalPrototype::s_info = { "AbortSignal"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSAbortSignalPrototype) };
 
+static void putCallAbortListener(VM& vm, JSObject* prototype)
+{
+    prototype->putDirectWithoutTransition(vm, builtinNames(vm).callAbortListenerPrivateName(), JSFunction::create(vm, prototype->globalObject(), 2, String(), Bun::jsFunctionCallAbortListener, ImplementationVisibility::Private), PropertyAttribute::DontEnum | 0);
+}
+
 template<> void JSAbortSignalPrototype::finishCreation(VM& vm)
 {
     Base::finishCreation(vm);
     Bun::reifyStaticPropertyTable(vm, JSAbortSignal::info(), JSAbortSignalPrototypeTableValues, *this);
+    if (vm.hasCompiledCode())
+        JSC::callRemovable<Bun::Feature::Events, JSC::RemovedFeatureStub::ReturnDefault, putCallAbortListener>(vm, this);
     Bun::putToStringTagWithoutTransition(vm, this, info());
 }
 
@@ -206,6 +214,31 @@ JSC_DEFINE_HOST_FUNCTION(jsAbortSignalConstructorFunction_timeout, (JSGlobalObje
     return IDLOperation<JSAbortSignal>::callStatic<jsAbortSignalConstructorFunction_timeoutBody>(*lexicalGlobalObject, *callFrame, "timeout");
 }
 
+JSC_DEFINE_CUSTOM_GETTER(jsAbortSignal_dependentSignals, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName))
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto* signal = dynamicDowncast<JSAbortSignal>(JSValue::decode(thisValue));
+    if (!signal)
+        return JSValue::encode(jsUndefined());
+    auto* view = constructEmptyObject(globalObject, globalObject->objectPrototype(), 1);
+    view->putDirect(vm, vm.propertyNames->size, jsNumber(signal->wrapped().numberOfDependentSignals()));
+    return JSValue::encode(view);
+}
+
+// Node.js keeps the set under a symbol of the source signal.
+static void exposeDependentSignals(Zig::GlobalObject& globalObject, AbortSignal& source)
+{
+    auto& vm = globalObject.vm();
+    JSObject* wrapper = source.wrapper();
+    if (!wrapper || vm.hasCompiledCode() || !wrapper->isStructureExtensible())
+        return;
+    if (!globalObject.m_dependentSignalsSymbol)
+        globalObject.m_dependentSignalsSymbol.set(vm, &globalObject, Symbol::createWithDescription(vm, "kDependantSignals"_s));
+    auto name = Identifier::fromUid(globalObject.m_dependentSignalsSymbol->privateName());
+    if (!wrapper->getDirect(vm, name))
+        wrapper->putDirectCustomAccessor(vm, name, CustomGetterSetter::create(vm, jsAbortSignal_dependentSignals, nullptr), PropertyAttribute::DontEnum | PropertyAttribute::ReadOnly | PropertyAttribute::CustomAccessor);
+}
+
 static inline JSC::EncodedJSValue jsAbortSignalConstructorFunction_anyBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -219,23 +252,26 @@ static inline JSC::EncodedJSValue jsAbortSignalConstructorFunction_anyBody(JSC::
 
     // manual conversion to nodejs error handling
     Vector<RefPtr<AbortSignal>> signals;
-    if (argument0.value().isUndefinedOrNull()) {
-        Bun::ERR::INVALID_ARG_TYPE(throwScope, lexicalGlobalObject, "signals can not be converted to sequence"_s);
-        return {};
-    }
+    bool isSequence = argument0.value().isObject() && hasIteratorMethod(lexicalGlobalObject, argument0.value());
+    RETURN_IF_EXCEPTION(throwScope, {});
+    if (!isSequence)
+        return Bun::ERR::INVALID_ARG_TYPE(throwScope, lexicalGlobalObject, "signals cannot be converted to sequence."_s);
 
     size_t i = 0;
     forEachInIterable(lexicalGlobalObject, argument0.value(), [&](VM& vm, JSGlobalObject* globalObject, JSValue item) {
         if (auto* signal = JSAbortSignal::toWrapped(vm, item)) {
             signals.append(signal);
         } else {
-            Bun::ERR::INVALID_ARG_INSTANCE(throwScope, lexicalGlobalObject, makeString("signals["_s, i, "]"_s), "AbortSignal"_s, item);
+            Bun::throwError(lexicalGlobalObject, throwScope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, makeString("signals["_s, i, "] is not of type AbortSignal."_s));
         }
         i++;
     });
     RETURN_IF_EXCEPTION(throwScope, {});
 
-    RELEASE_AND_RETURN(throwScope, JSValue::encode(toJSNewlyCreated<IDLInterface<AbortSignal>>(*lexicalGlobalObject, *uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), throwScope, AbortSignal::any(*context, WTF::move(signals)))));
+    Ref result = AbortSignal::any(*context, WTF::move(signals));
+    for (Ref source : result->sourceSignals())
+        exposeDependentSignals(*defaultGlobalObject(lexicalGlobalObject), source);
+    RELEASE_AND_RETURN(throwScope, JSValue::encode(toJSNewlyCreated<IDLInterface<AbortSignal>>(*lexicalGlobalObject, *uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), throwScope, WTF::move(result))));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsAbortSignalConstructorFunction_any, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
@@ -256,6 +292,18 @@ static inline JSC::EncodedJSValue jsAbortSignalPrototypeFunction_throwIfAbortedB
 JSC_DEFINE_HOST_FUNCTION(jsAbortSignalPrototypeFunction_throwIfAborted, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     return IDLOperation<JSAbortSignal>::call<jsAbortSignalPrototypeFunction_throwIfAbortedBody>(*lexicalGlobalObject, *callFrame, "throwIfAborted");
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionIsAbortSignal, (JSGlobalObject*, CallFrame* callFrame))
+{
+    return JSValue::encode(jsBoolean(callFrame->argument(0).inherits<JSAbortSignal>()));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionAbortSignalWithReason, (JSGlobalObject*, CallFrame* callFrame))
+{
+    if (auto* signal = dynamicDowncast<JSAbortSignal>(callFrame->argument(0)))
+        signal->wrapped().signalAbort(callFrame->argument(1));
+    return JSValue::encode(jsUndefined());
 }
 
 size_t JSAbortSignal::estimatedSize(JSC::JSCell* cell, JSC::VM& vm)

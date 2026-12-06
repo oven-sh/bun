@@ -26,6 +26,7 @@
 
 #include "config.h"
 #include "Worker.h"
+#include "ModuleHooks.h"
 
 #include "InternalModuleRegistry.h"
 #include "ErrorCode.h"
@@ -33,6 +34,7 @@
 #include "Event.h"
 #include "EventNames.h"
 #include "StructuredSerializeOptions.h"
+#include <JavaScriptCore/Completion.h>
 #include <JavaScriptCore/IteratorOperations.h>
 #include <JavaScriptCore/ScriptCallStack.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -41,6 +43,7 @@
 #include "ScriptExecutionContext.h"
 #include <JavaScriptCore/JSMap.h>
 #include <JavaScriptCore/JSModuleLoader.h>
+#include <JavaScriptCore/JSSourceCode.h>
 #include "MessageEvent.h"
 #include "GlobalEventScope.h"
 #include "CloseEvent.h"
@@ -83,6 +86,20 @@ ExceptionOr<Ref<Worker>> Worker::create(ScriptExecutionContext& context, const S
     auto started = worker->m_contextProxy->startWorkerGlobalScope(url);
     if (started.hasException())
         return started.releaseException();
+    return worker;
+}
+
+Ref<Worker> Worker::createWithoutScript(ScriptExecutionContext& context, String&& message)
+{
+    auto worker = adoptRef(*new Worker(context, {}));
+    worker->suspendIfNeeded();
+    worker->m_contextProxy->closeWithoutWorkerGlobalScope();
+    queueTaskKeepingObjectAlive(worker.get(), TaskSource::DOMManipulation, [message = WTF::move(message)](Worker& worker) {
+        ErrorEvent::Init init;
+        init.message = message;
+        init.cancelable = true;
+        worker.EventTargetWithInlineData::dispatchEvent(ErrorEvent::create(eventNames().errorEvent, init, EventIsTrusted::Yes));
+    });
     return worker;
 }
 
@@ -183,8 +200,12 @@ extern "C" void WebWorker__workerGlobalScopeStarted(WorkerMessagingProxy* proxy,
     proxy->workerGlobalScopeStarted(*globalObject);
 }
 
+extern "C" void Bun__closeTransferredDescriptor(int64_t descriptor, bool isSocket);
+
 extern "C" void WebWorker__workerGlobalScopeDestroyed(WorkerMessagingProxy* proxy, int32_t exitCode, bool stoppedByParent)
 {
+    for (int fd : std::exchange(proxy->unmanagedFds, {}))
+        Bun__closeTransferredDescriptor(fd, false);
     proxy->workerGlobalScopeDestroyed(exitCode, stoppedByParent);
 }
 
@@ -196,6 +217,39 @@ extern "C" void WebWorker__parentContextWillDestroy(WorkerMessagingProxy* proxy)
 extern "C" void WebWorker__postOutOfMemoryError(WorkerMessagingProxy* proxy)
 {
     proxy->postOutOfMemoryErrorToWorkerObject();
+}
+
+extern "C" void WebWorker__postHeapSizeLimitError(WorkerMessagingProxy* proxy)
+{
+    proxy->postHeapSizeLimitErrorToWorkerObject();
+}
+
+extern "C" bool WebWorker__fetchesItsScript(WorkerMessagingProxy* proxy)
+{
+    return !proxy->options().webWorkerURL.isNull();
+}
+
+String webWorkerURLOfThread(Zig::GlobalObject* globalObject)
+{
+    auto* proxy = WebWorker__getMessagingProxy(globalObject->bunVM());
+    return proxy ? proxy->options().webWorkerURL.isolatedCopy() : String();
+}
+
+extern "C" BunString Bun__scriptOfURL(JSC::JSGlobalObject*, const BunString* url, bool allowsBlobWithoutType);
+
+String scriptOfURL(Zig::GlobalObject* globalObject, const String& url, bool allowsBlobWithoutType)
+{
+    BunString borrowed = Bun::toString(url);
+    auto script = Bun::OwnedString::adopt(Bun__scriptOfURL(globalObject, &borrowed, allowsBlobWithoutType));
+    if (script.isDead())
+        return {};
+    String text = script.transferToWTFString();
+    return text.isNull() ? emptyString() : text;
+}
+
+extern "C" double WebWorker__stackSizeInMegabytes(WorkerMessagingProxy* proxy)
+{
+    return proxy->options().resourceLimits.stackSize;
 }
 
 extern "C" void WebWorker__postFailedToStartError(WorkerMessagingProxy* proxy)
@@ -223,6 +277,23 @@ extern "C" void WebWorker__dispatchError(Zig::GlobalObject* globalObject, Worker
     proxy->postErrorToWorkerObject(*globalObject, messageStr, error);
 }
 
+// Leaves no exception but a termination.
+extern "C" bool WebWorker__reportErrorLikeNode(Zig::GlobalObject* globalObject, JSC::EncodedJSValue error)
+{
+    auto* reporter = globalObject->m_nodeWorkerErrorReporter.get();
+    if (!reporter)
+        return false;
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    MarkedArgumentBuffer args;
+    args.append(JSValue::decode(error));
+    JSC::call(globalObject, reporter, JSC::getCallData(reporter), jsUndefined(), args);
+    if (!scope.exception())
+        return true;
+    (void)scope.tryClearException();
+    return false;
+}
+
 JSC_DECLARE_HOST_FUNCTION(jsFunctionSetParentPort);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionSetNodeWorkerStdioPorts);
 
@@ -242,7 +313,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReceiveMessageOnPort, (JSGlobalObject * lexicalGlobal
         return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "The \"port\" argument must be a MessagePort instance"_s);
     }
 
-    if (auto* messagePort = dynamicDowncast<JSMessagePort>(port)) {
+    if (auto* messagePort = toJSMessagePort(vm, *asObject(port))) {
         // node: `undefined` when the queue is empty, otherwise `{ message }` — built
         // here so a posted `undefined`/falsy value is distinguishable from "empty".
         bool hadMessage = false;
@@ -253,9 +324,15 @@ JSC_DEFINE_HOST_FUNCTION(jsReceiveMessageOnPort, (JSGlobalObject * lexicalGlobal
         auto* result = JSC::constructEmptyObject(lexicalGlobalObject, lexicalGlobalObject->objectPrototype(), 1);
         Bun::putDirectNamed(vm, result, "message"_s, message);
         return JSC::JSValue::encode(result);
-    } else if (dynamicDowncast<JSBroadcastChannel>(port)) {
-        // TODO: support broadcast channels
-        return JSC::JSValue::encode(jsUndefined());
+    } else if (auto* channel = dynamicDowncast<JSBroadcastChannel>(port)) {
+        auto serialized = channel->wrapped().takeMessage();
+        if (!serialized)
+            return JSC::JSValue::encode(jsUndefined());
+        JSValue message = serialized->deserialize(*lexicalGlobalObject, lexicalGlobalObject, SerializationErrorMode::Throwing);
+        RETURN_IF_EXCEPTION(scope, {});
+        auto* result = JSC::constructEmptyObject(lexicalGlobalObject, lexicalGlobalObject->objectPrototype(), 1);
+        Bun::putDirectNamed(vm, result, "message"_s, message);
+        return JSC::JSValue::encode(result);
     }
 
     return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "The \"port\" argument must be a MessagePort instance"_s);
@@ -292,6 +369,28 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsMarkedAsUntransferable, (JSGlobalObject * l
     auto& vm = lexicalGlobalObject->vm();
     auto* object = callFrame->argument(0).getObject();
     return JSC::JSValue::encode(jsBoolean(object && !!object->getDirect(vm, builtinNames(vm).isUntransferablePrivateName())));
+}
+
+// Detaches the port and answers the one that takes its place, or undefined if it is closed.
+JSC_DEFINE_HOST_FUNCTION(jsFunctionTransferMessagePort, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    auto* object = callFrame->argument(0).getObject();
+    auto* port = object ? toJSMessagePort(lexicalGlobalObject->vm(), *object) : nullptr;
+    if (!port || port->wrapped().isDetached() || port->wrapped().isClosing())
+        return JSC::JSValue::encode(JSC::jsUndefined());
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    Ref transferred = MessagePort::entangle(*globalObject->currentScriptExecutionContext(), port->protectedWrapped()->disentangle());
+    return JSC::JSValue::encode(toJS(globalObject, globalObject, transferred.get()));
+}
+
+// (port, receiver)
+JSC_DEFINE_HOST_FUNCTION(jsFunctionMoveMessagePortToVMContext, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    auto* port = dynamicDowncast<JSMessagePort>(callFrame->argument(0));
+    auto* receiver = callFrame->argument(1).getObject();
+    if (port && receiver)
+        port->wrapped().moveToVMContext(*lexicalGlobalObject, *port, *receiver);
+    return JSC::JSValue::encode(JSC::jsUndefined());
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionSetEntryEvaluatedHook, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
@@ -417,7 +516,130 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionSetNodeWorkerStdioPorts, (JSGlobalObject * le
 // port), as Node runs its worker bootstrap before user code. Throws like require() would.
 extern "C" void Bun__Worker__loadNodeWorkerThreadsModule(Zig::GlobalObject* globalObject)
 {
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
     BUN_LOAD_INTERNAL_MODULE(globalObject, NodeWorkerThreads, "native:Cpp:Worker.cpp:createNodeWorkerConstructor");
+    RETURN_IF_EXCEPTION(scope, );
+    if (!WebWorker__getMessagingProxy(globalObject->bunVM())->options().isModuleHooksThread) [[likely]]
+        return;
+
+    JSObject* exports = asObject(globalObject->internalModuleRegistry()->internalField(Bun::InternalModuleRegistry::NodeWorkerThreads).get());
+    auto workerDataName = Identifier::fromString(vm, "workerData"_s);
+    JSValue workerData = exports->get(globalObject, workerDataName);
+    RETURN_IF_EXCEPTION(scope, );
+    exports->putDirect(vm, workerDataName, jsNull());
+    exports->putDirect(vm, Identifier::fromString(vm, "parentPort"_s), jsNull());
+    exports->putDirect(vm, Identifier::fromString(vm, "isInternalThread"_s), jsBoolean(true));
+    JSValue start = Bun::setUpModuleHooksThread(globalObject, workerData);
+    RETURN_IF_EXCEPTION(scope, );
+    globalObject->setNodeWorkerEntryEvaluatedHook(asObject(start));
+}
+
+extern "C" void WebWorker__configureNodeEntryPoint(void* bunVM, bool isBuiltin, const BunString* preloads, size_t preloadsLength);
+
+// (isBuiltin, preloads, reportError)
+JSC_DEFINE_HOST_FUNCTION(jsFunctionConfigureNodeWorker, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    Vector<String> preloads;
+    forEachInIterable(globalObject, callFrame->argument(1), [&](VM& vm, JSGlobalObject* globalObject, JSValue value) {
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        String preload = value.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, );
+        preloads.append(WTF::move(preload));
+    });
+    RETURN_IF_EXCEPTION(scope, {});
+    auto borrowed = WTF::map(preloads, [](auto& preload) { return Bun::toString(preload); });
+    WebWorker__configureNodeEntryPoint(globalObject->bunVM(), callFrame->argument(0).isTrue(), borrowed.begin(), borrowed.size());
+    globalObject->m_nodeWorkerErrorReporter.set(vm, globalObject, asObject(callFrame->argument(2)));
+    return JSValue::encode(jsUndefined());
+}
+
+// (key, source, url): `source` is run as it is written.
+JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateModuleSource, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String key = callFrame->argument(0).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    auto identifier = Identifier::fromString(vm, key);
+    auto* loader = globalObject->moduleLoader();
+    if (!callFrame->argument(1).isUndefined()) {
+        String source = callFrame->argument(1).toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        String href = callFrame->argument(2).isString() ? callFrame->argument(2).toWTFString(globalObject) : String();
+        RETURN_IF_EXCEPTION(scope, {});
+        WTF::URL url = !href.isNull() ? WTF::URL(href) : key.startsWith("data:"_s) ? WTF::URL(key)
+                                                                                   : WTF::URL::fileURLWithFileSystemPath(key);
+        auto* code = JSSourceCode::create(vm, makeSource(source, SourceOrigin(url), SourceTaintedOrigin::Untainted, key, TextPosition(), SourceProviderSourceType::Module));
+        loader->provideFetch(globalObject, identifier, ScriptFetchParameters::Type::JavaScript, code);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    RELEASE_AND_RETURN(scope, JSValue::encode(loader->requestImportModuleForKey(globalObject, identifier, Identifier(), nullptr, nullptr)));
+}
+
+// (source, url)
+JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateClassicScript, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    String source = callFrame->argument(0).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    String url = callFrame->argument(1).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    NakedPtr<JSC::Exception> exception;
+    JSC::evaluate(globalObject, makeSource(source, SourceOrigin(WTF::URL(url)), SourceTaintedOrigin::Untainted, url), JSValue(), exception);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (exception)
+        throwException(globalObject, scope, exception.get());
+    return JSValue::encode(jsUndefined());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionScriptOfURL, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String url = callFrame->argument(0).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    String script = scriptOfURL(defaultGlobalObject(globalObject), url, false);
+    return JSValue::encode(script.isNull() ? jsUndefined() : jsString(vm, script));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionAddUnmanagedFd, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto* proxy = WebWorker__getMessagingProxy(defaultGlobalObject(globalObject)->bunVM());
+    return JSValue::encode(jsBoolean(proxy->unmanagedFds.add(callFrame->argument(0).asInt32AsAnyInt()).isNewEntry));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionRemoveUnmanagedFd, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto* proxy = WebWorker__getMessagingProxy(defaultGlobalObject(globalObject)->bunVM());
+    return JSValue::encode(jsBoolean(proxy->unmanagedFds.remove(callFrame->argument(0).asInt32AsAnyInt())));
+}
+
+extern "C" void WebWorker__forgetUnmanagedFd(WorkerMessagingProxy* proxy, int fd)
+{
+    if (!proxy->unmanagedFds.isEmpty() && fd >= 0)
+        proxy->unmanagedFds.remove(fd);
+}
+
+JSValue createNodeWorkerBootstrapBinding(Zig::GlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto* binding = constructEmptyObject(globalObject, globalObject->objectPrototype(), 6);
+    auto add = [&](ASCIILiteral name, unsigned length, NativeFunction function) {
+        binding->putDirect(vm, Identifier::fromString(vm, name), JSFunction::create(vm, globalObject, length, name, function, ImplementationVisibility::Private));
+    };
+    add("configure"_s, 3, jsFunctionConfigureNodeWorker);
+    add("evaluateModule"_s, 2, jsFunctionEvaluateModuleSource);
+    add("evaluateScript"_s, 2, jsFunctionEvaluateClassicScript);
+    add("scriptOfURL"_s, 1, jsFunctionScriptOfURL);
+    add("addUnmanagedFd"_s, 1, jsFunctionAddUnmanagedFd);
+    add("removeUnmanagedFd"_s, 1, jsFunctionRemoveUnmanagedFd);
+    return binding;
 }
 
 // worker_threads (worker side): register the transferred port as this thread's parentPort.
@@ -429,6 +651,24 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionSetParentPort, (JSGlobalObject * lexicalGloba
         return JSValue::encode(jsUndefined());
     globalObject->setNodeParentPort(&port->wrapped());
     return JSValue::encode(jsUndefined());
+}
+
+// Converted before the message is serialized, so an invalid transfer list throws without detaching anything.
+Vector<JSC::Strong<JSC::JSObject>> convertTransferOrOptions(JSGlobalObject& globalObject, JSValue value)
+{
+    auto& vm = JSC::getVM(&globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (value.isUndefinedOrNull())
+        return {};
+    if (auto* object = value.getObject()) {
+        JSValue method = iteratorMethod(&globalObject, object);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!method.isUndefined())
+            RELEASE_AND_RETURN(scope, Converter<IDLSequence<IDLObject>>::convert(globalObject, object, method));
+    }
+    auto options = convertDictionary<StructuredSerializeOptions>(globalObject, value);
+    RETURN_IF_EXCEPTION(scope, {});
+    return WTF::move(options.transfer);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionPostMessage,
@@ -446,25 +686,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionPostMessage,
         return JSValue::encode(jsUndefined());
 
     JSC::JSValue value = callFrame->argument(0);
-    JSC::JSValue options = callFrame->argument(1);
-
-    Vector<JSC::Strong<JSC::JSObject>> transferList;
-
-    // postMessage(message, sequence<object>) and postMessage(message, { transfer })
-    // overloads. Both are converted per WebIDL before serializing, so an invalid
-    // transfer list throws a TypeError without detaching anything.
-    if (!options.isUndefinedOrNull()) {
-        bool isSequence = hasIteratorMethod(globalObject, options);
-        RETURN_IF_EXCEPTION(scope, {});
-        if (isSequence) {
-            transferList = convert<IDLSequence<IDLObject>>(*globalObject, options);
-            RETURN_IF_EXCEPTION(scope, {});
-        } else {
-            auto serializeOptions = convertDictionary<StructuredSerializeOptions>(*globalObject, options);
-            RETURN_IF_EXCEPTION(scope, {});
-            transferList = WTF::move(serializeOptions.transfer);
-        }
-    }
+    auto transferList = convertTransferOrOptions(*globalObject, callFrame->argument(1));
+    RETURN_IF_EXCEPTION(scope, {});
 
     Vector<RefPtr<MessagePort>> ports;
     ExceptionOr<Ref<SerializedScriptValue>> serialized = SerializedScriptValue::create(*globalObject, value, WTF::move(transferList), ports, SerializationForStorage::No, SerializationContext::WorkerPostMessage);

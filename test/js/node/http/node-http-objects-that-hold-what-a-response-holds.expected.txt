@@ -18,7 +18,7 @@ before getHeaders: string {}
 end: object ServerResponse
 after headersSent: boolean true
 after writableNeedDrain: boolean false
-after writableFinished: boolean true
+after writableFinished: boolean false
 after writableCorked: number 0
 after writableEnded: boolean true
 after finished: undefined undefined
@@ -75,7 +75,7 @@ write with a callback: boolean true
 end: object ServerResponse
 after headersSent: boolean true
 after writableNeedDrain: boolean false
-after writableFinished: boolean true
+after writableFinished: boolean false
 after writableCorked: number 0
 after writableEnded: boolean true
 after finished: undefined undefined
@@ -107,7 +107,7 @@ the response writableHighWaterMark: string number
 the response getHeaders: string {}
 the callback of write runs
 the callback of end runs
-the client reads "HTTP/1.1 201 Made\r\nx-one: 1\r\nx-one: 2\r\nx-two: 2\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nfirst,\r\n7\r\nsecond,\r\n4\r\nlast\r\n0\r\n\r\n"
+the client reads "HTTP/1.1 201 Made\r\nx-one: 1\r\nx-one: 2\r\nx-two: 2\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n11\r\nfirst,second,last\r\n0\r\n\r\n"
 == a spread response is entered by the methods of the prototype object
 setHeader: throws TypeError: what is called is not a function
 writeHead: throws TypeError: what is called is not a function
@@ -208,7 +208,7 @@ the response closes
 the client reads ""
 == a copy writes a continue, a processing and early hints
 writeContinue: undefined undefined
-writeProcessing: boolean true
+writeProcessing: undefined undefined
 writeEarlyHints: undefined undefined
 end: object ServerResponse
 the client reads "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nDate: ..\r\nConnection: close\r\nContent-Length: 11\r\n\r\nafter hints"
@@ -218,7 +218,7 @@ write: boolean true
 write: boolean true
 uncork: undefined undefined
 end: object ServerResponse
-the client reads "HTTP/1.1 200 OK\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n1\r\nb\r\n0\r\n\r\n"
+the client reads "HTTP/1.1 200 OK\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n"
 == a copy adds trailers
 setHeader: object ServerResponse
 write: boolean true
@@ -258,31 +258,31 @@ setHeader: object ServerResponse
 write: boolean true
 end: object ServerResponse
 headersSent: boolean true
-the client reads "HTTP/1.1 200 OK\r\nx-made-by: AnswersAProxy\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nwritten,\r\n5\r\nended\r\n0\r\n\r\n"
+the client reads "HTTP/1.1 200 OK\r\nx-made-by: AnswersAProxy\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\nd\r\nwritten,ended\r\n0\r\n\r\n"
 setHeader: object ServerResponse
 write: boolean true
 end: object ServerResponse
 headersSent: boolean true
-the client reads again "HTTP/1.1 200 OK\r\nx-made-by: AnswersAProxy\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nwritten,\r\n5\r\nended\r\n0\r\n\r\n"
+the client reads again "HTTP/1.1 200 OK\r\nx-made-by: AnswersAProxy\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\nd\r\nwritten,ended\r\n0\r\n\r\n"
 == a server whose responses are made by AnswersAnHeir
 setHeader: object ServerResponse
 write: boolean true
 end: object ServerResponse
 headersSent: boolean true
-the client reads "HTTP/1.1 200 OK\r\nx-made-by: AnswersAnHeir\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nwritten,\r\n5\r\nended\r\n0\r\n\r\n"
+the client reads "HTTP/1.1 200 OK\r\nx-made-by: AnswersAnHeir\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\nd\r\nwritten,ended\r\n0\r\n\r\n"
 setHeader: object ServerResponse
 write: boolean true
 end: object ServerResponse
 headersSent: boolean true
-the client reads again "HTTP/1.1 200 OK\r\nx-made-by: AnswersAnHeir\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nwritten,\r\n5\r\nended\r\n0\r\n\r\n"
+the client reads again "HTTP/1.1 200 OK\r\nx-made-by: AnswersAnHeir\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\nd\r\nwritten,ended\r\n0\r\n\r\n"
 == a server whose responses are made by AnswersACopy
 setHeader: object ServerResponse
 write: boolean true
 end: object ServerResponse
 headersSent: boolean true
-the client reads "HTTP/1.1 200 OK\r\nx-made-by: AnswersACopy\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nwritten,\r\n5\r\nended\r\n0\r\n\r\n"
+the client reads "HTTP/1.1 200 OK\r\nx-made-by: AnswersACopy\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\nd\r\nwritten,ended\r\n0\r\n\r\n"
 setHeader: object ServerResponse
 write: boolean true
 end: object ServerResponse
 headersSent: boolean true
-the client reads again "HTTP/1.1 200 OK\r\nx-made-by: AnswersACopy\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nwritten,\r\n5\r\nended\r\n0\r\n\r\n"
+the client reads again "HTTP/1.1 200 OK\r\nx-made-by: AnswersACopy\r\nDate: ..\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\nd\r\nwritten,ended\r\n0\r\n\r\n"

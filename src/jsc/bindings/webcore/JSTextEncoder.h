@@ -23,6 +23,7 @@
 #include "root.h"
 
 #include "JSDOMConvertDictionary.h"
+#include "JSDOMCastThisValue.h"
 #include "JSDOMInterface.h"
 #include "TextEncoder.h"
 
@@ -37,9 +38,12 @@ public:
 
     static JSC::JSObject* createPrototype(JSC::VM&, JSDOMGlobalObject&);
     static JSC::JSValue getConstructor(JSC::VM&, const JSC::JSGlobalObject*);
+    static JSC::EncodedJSValue throwReceiverError(JSC::JSGlobalObject*, JSC::ThrowScope&, ReceiverUse, StringView member);
 };
 
 template<> struct JSDOMWrapperConverterTraits<TextEncoder> {
     using WrapperClass = JSTextEncoder;
 };
+bool isInspectFunctionOfTextEncoder(JSC::JSValue);
+
 } // namespace WebCore

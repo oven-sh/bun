@@ -46,6 +46,14 @@ class JSObject;
 class JSValue;
 }
 
+namespace Bun {
+enum class AsyncHooksEvent : uint8_t;
+}
+
+namespace Zig {
+class GlobalObject;
+}
+
 namespace WebCore {
 
 class WebCoreOpaqueRoot;
@@ -108,10 +116,14 @@ public:
     // The message may legitimately be `undefined`/falsy, so emptiness is reported through hadMessage.
     JSValue tryTakeMessage(JSGlobalObject*, bool& hadMessage);
 
+    // node:worker_threads moveMessagePortToContext
+    void moveToVMContext(JSGlobalObject&, JSC::JSObject& wrapper, JSC::JSObject& receiver);
+
     void jsRef();
     void jsUnref();
     // Report the actual loop-ref state (matches Node's uv_has_ref), not the intent flag.
-    bool jsHasRef() { return m_keepAlive.isActive(); }
+    bool jsHasRef() { return m_keepAlive.isActive() || m_hadRefWhenClosed; }
+    JSC::JSValue emitAsyncHooksEvent(Zig::GlobalObject&, Bun::AsyncHooksEvent);
 
 private:
     MessagePort(ScriptExecutionContext&, Ref<MessagePortPipe>&&, uint8_t side);
@@ -128,6 +140,10 @@ private:
     void flushQueuedMessagesBeforeClose();
 
     bool isEntangled() const { return !m_isDetached; }
+
+    JSC::JSObject* receiverInVMContext(JSC::VM&);
+    static JSValue deserializeInVMContext(Zig::GlobalObject&, JSC::JSObject& receiver, SerializedScriptValue&, Vector<RefPtr<MessagePort>>&&, JSC::MarkedArgumentBuffer& portsInContext);
+    void dispatchInVMContext(Zig::GlobalObject&, Ref<SerializedScriptValue>&&, Vector<RefPtr<MessagePort>>&&);
 
 public:
     // Checked by the transfer path so a closing-but-not-yet-detached port
@@ -151,6 +167,9 @@ private:
     bool m_closeEventDispatched { false };
     bool m_hasMessageEventListener { false };
     bool m_startDeferredUntilEntrySettled { false };
+    bool m_isInVMContext { false };
+    // Until 'close' is fired.
+    bool m_hadRefWhenClosed { false };
     // Read from the GC thread: a port whose only listener is 'close' must survive
     // until that event is delivered, or the peer's close is lost to a collection.
     std::atomic<bool> m_hasCloseEventListener { false };
@@ -163,6 +182,8 @@ private:
     RefPtr<MessagePort> m_protectedThis;
 
     static void onDidChangeListenerImpl(EventTarget& self, const AtomString& eventType, OnDidChangeListenerKind kind);
+    // A peer on another thread closes at any moment. This side acts on it from peerClosed() on.
+    bool heardThatPeerClosed() const { return m_closeEventDispatched && m_pipe->isOtherSideClosedByRequest(m_side); }
     void updateKeepAlive() { m_keepAlive.setActive(m_isRefd && (m_protectedThis || m_messageEventCount > 0)); }
 };
 

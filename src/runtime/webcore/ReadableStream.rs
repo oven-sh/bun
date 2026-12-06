@@ -187,6 +187,11 @@ impl ReadableStream {
         Self::from_tag(tag, self.value, ptr)
     }
 
+    pub(crate) fn has_started_native_source(&self) -> bool {
+        !matches!(self.ptr, SourcePtr::JavaScript)
+            && (self.tag_if_unstarted()).is_some_and(|it| matches!(it.ptr, SourcePtr::JavaScript))
+    }
+
     /// Lift the whole payload out of an unread stream. On success the stream is spent (closed, disturbed, locked).
     pub(crate) fn to_any_blob(
         &mut self,

@@ -2039,23 +2039,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         specifier: Option<ValueId>,
     ) -> ValueId {
         match site.answer {
-            SiteAnswer::Module(module) => {
-                let outer = self
-                    .builder
-                    .set_tail_position(self.is_call_in_tail_position);
-                let may_load_again = self.may_load_again(module);
-                let required = match (site.plan, site.specifier) {
-                    (Some(plan), _) if !may_load_again => self.emit_planned_require(plan),
-                    (_, ImportSpecifier::Constant(text)) => {
-                        let text = self.file.intern_atom(text);
-                        self.emit_require_module(module, text)
-                    }
-                    (Some(plan), _) => self.emit_planned_require(plan),
-                    (None, _) => unreachable!("only a constant specifier names one module"),
-                };
-                self.builder.set_tail_position(outer);
-                required
-            }
+            SiteAnswer::Module(module) => match site.specifier {
+                ImportSpecifier::Constant(written) if self.is_refused_json(module) => {
+                    self.emit_require_of_refused_json(site, module, written)
+                }
+                _ => self.emit_require_of_one_module(site, module, self.is_call_in_tail_position),
+            },
             SiteAnswer::Computed(candidates) => {
                 let specifier = specifier.unwrap_or_else(|| self.builder.undefined());
                 let node = site.specifier_node;
@@ -2079,6 +2068,75 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             },
             SiteAnswer::Erased => self.builder.undefined(),
         }
+    }
+
+    fn emit_require_of_one_module(
+        &mut self,
+        site: &AnsweredSite<'_>,
+        module: ModuleRef,
+        is_in_tail_position: bool,
+    ) -> ValueId {
+        let outer = self.builder.set_tail_position(is_in_tail_position);
+        let may_load_again = self.may_load_again(module);
+        let required = match (site.plan, site.specifier) {
+            (Some(plan), _) if !may_load_again => self.emit_planned_require(plan),
+            (_, ImportSpecifier::Constant(text)) => {
+                let text = self.file.intern_atom(text);
+                self.emit_require_module(module, text)
+            }
+            (Some(plan), _) => self.emit_planned_require(plan),
+            (None, _) => unreachable!("only a constant specifier names one module"),
+        };
+        self.builder.set_tail_position(outer);
+        required
+    }
+
+    fn is_refused_json(&self, module: ModuleRef) -> bool {
+        let inputs = &self.file.inputs;
+        matches!(module, ModuleRef::File(file) if inputs.modules.load_failure(file).is_some()
+            && inputs.sources.public_path(file).ends_with(b".json"))
+    }
+
+    /// require() puts the path in front of the message. The module keeps its error, which import() gets as it is.
+    fn emit_require_of_refused_json(
+        &mut self,
+        site: &AnsweredSite<'_>,
+        module: ModuleRef,
+        written: Atom,
+    ) -> ValueId {
+        let answer = self.builder.create_variable(None);
+        let done = self.create_block();
+        let handler = self.begin_handler(BlockRole::CatchHandler, None);
+        let required = self.emit_require_of_one_module(site, module, false);
+        self.builder.write_variable(answer, required);
+        self.end_handler(handler);
+        self.jump(done);
+
+        self.continue_in(handler.block());
+        let thrown = self.builder.catch_value();
+        let constructor = self.emit_builtin_itself(BuiltinId::SyntaxError);
+        let is_of_parser = self.builder.instance_of(thrown, constructor);
+        let of_parser = self.create_block();
+        let other = self.create_block();
+        self.builder
+            .branch(is_of_parser, Edge::to(of_parser), Edge::to(other));
+
+        self.continue_in(other);
+        self.builder.throw(thrown);
+
+        self.continue_in(of_parser);
+        let path = self.emit_path_in_program(written, None, module, false);
+        let colon = self.emit_text(b": ");
+        let message = self.file.intern_bytes(b"message");
+        let message = PropertyName::Constant(self.file.text_key(message));
+        let message = self.emit_get(thrown, message);
+        let message = self.builder.to_string(message);
+        let message = self.builder.strcat(&[path, colon, message]);
+        let error = self.emit_construct(constructor, Arguments::Values(smallvec![message]), None);
+        self.builder.throw(error);
+
+        self.continue_in(done);
+        self.builder.read_variable(answer)
     }
 
     fn emit_path_from_own_directory(&mut self, text: ValueId) -> ValueId {

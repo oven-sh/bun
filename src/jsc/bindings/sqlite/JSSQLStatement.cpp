@@ -1,6 +1,7 @@
 
 
 #include "root.h"
+#include "BunPermission.h"
 
 #include "JavaScriptCore/Error.h"
 #include "JavaScriptCore/JSBigInt.h"
@@ -156,6 +157,8 @@ static constexpr int MAX_SQLITE_PREPARE_FLAG = SQLITE_PREPARE_PERSISTENT | SQLIT
         return {};                                                                                                  \
     }                                                                                                               \
     CHECK_NOT_BUSY(castedThis->version_db)
+
+extern "C" void Bun__exitAfterCallerOnUncaughtError(JSC::JSGlobalObject*, JSC::EncodedJSValue);
 
 namespace WebCore {
 class JSSQLStatement;
@@ -1122,6 +1125,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetCustomSQLite, (JSC::JSGlobalObject * l
 
     auto requestedPath = toCString(lexicalGlobalObject, scope, "path"_s, sqliteStrValue);
     RETURN_IF_EXCEPTION(scope, {});
+    Bun::Permission::check(lexicalGlobalObject, Bun::Permission::Scope::Addon);
+    RETURN_IF_EXCEPTION(scope, {});
 
 #if LAZY_LOAD_SQLITE
     static UTF8CString selectedSQLitePath;
@@ -1216,6 +1221,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementDeserialize, (JSC::JSGlobalObject * lexic
         return {};
     }
 
+    if (Bun__Permission__isEnabled()) [[unlikely]]
+        sqlite3_set_authorizer(db.get(), Bun::authorizeFileAccess, db.get());
     RELEASE_AND_RETURN(scope, JSValue::encode(JSSQLDatabase::create(lexicalGlobalObject, WTF::move(db), byteLength + slack)));
 }
 
@@ -1275,6 +1282,9 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementLoadExtensionFunction, (JSC::JSGlobalObje
         entryPoint = toCString(lexicalGlobalObject, scope, "entryPoint"_s, callFrame->argument(2));
         RETURN_IF_EXCEPTION(scope, {});
     }
+
+    Bun::Permission::check(lexicalGlobalObject, Bun::Permission::Scope::Addon);
+    RETURN_IF_EXCEPTION(scope, {});
 
     sqlite3* db = versionDB->handle();
     if (!db) [[unlikely]] {
@@ -1625,6 +1635,9 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementOpenStatementFunction, (JSC::JSGlobalObje
         openFlags = JSC::toInt32(flags.asNumber());
     }
 
+    Bun::Permission::checkSQLiteLocation(lexicalGlobalObject, path, openFlags & SQLITE_OPEN_READONLY);
+    RETURN_IF_EXCEPTION(scope, {});
+
     SqlitePtr<sqlite3> db;
     int statusCode = sqlite3_open_v2(path.legacyCStringPointer(), outPtr(db), openFlags, nullptr);
 
@@ -1636,6 +1649,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementOpenStatementFunction, (JSC::JSGlobalObje
     sqlite3_extended_result_codes(db.get(), 1);
 
     sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, NULL);
+    if (Bun__Permission__isEnabled()) [[unlikely]]
+        sqlite3_set_authorizer(db.get(), Bun::authorizeFileAccess, db.get());
     sqlite3_db_config(db.get(), SQLITE_DBCONFIG_DEFENSIVE, 1, NULL);
     RELEASE_AND_RETURN(scope, JSValue::encode(JSSQLDatabase::create(lexicalGlobalObject, WTF::move(db))));
 }
@@ -1798,7 +1813,7 @@ static void callUpdateHook(void* cell, int operation, const char* schema, const 
     // SQLite goes on with the statement whatever happens here.
     if (auto* exception = scope.exception(); exception && !vm.hasPendingTerminationException()) [[unlikely]] {
         scope.clearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+        Bun__exitAfterCallerOnUncaughtError(globalObject, JSValue::encode(exception));
         RETURN_IF_EXCEPTION(scope, void());
     }
 }

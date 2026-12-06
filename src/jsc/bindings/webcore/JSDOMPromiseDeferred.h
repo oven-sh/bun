@@ -156,6 +156,9 @@ public:
 
     JSC::JSValue promise() const;
 
+    // For results that are never thenables: a `then` inherited from a modified prototype must not see them.
+    void setFulfillsWithoutThenLookup() { m_fulfillsWithoutThenLookup = true; }
+
 private:
     DeferredPromise(JSDOMGlobalObject& globalObject, JSC::JSPromise& deferred, Mode mode)
         : DOMGuarded<JSC::JSPromise>(globalObject, deferred)
@@ -182,6 +185,7 @@ private:
     void handleUncaughtException(JSC::TopExceptionScope&, JSDOMGlobalObject& lexicalGlobalObject);
 
     Mode m_mode;
+    bool m_fulfillsWithoutThenLookup { false };
 };
 
 void fulfillPromiseWithArrayBuffer(Ref<DeferredPromise>&&, ArrayBuffer*);

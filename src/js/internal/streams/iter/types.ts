@@ -59,20 +59,6 @@ const kValidatedTransform = Symbol("kValidatedTransform");
  */
 const kValidatedSource = Symbol("kValidatedSource");
 
-/**
- * Internal sentinel for writers whose sync write methods can return false
- * after accepting data as a backpressure signal.
- */
-const kSyncWriteAccepted = Symbol("kSyncWriteAccepted");
-
-/**
- * Internal sentinel for writers whose sync write methods may return false
- * after accepting data when backpressure is applied. Such writers must expose
- * desiredSize so callers can distinguish accepted backpressure from a sync
- * write that was not performed.
- */
-const kSyncWriteAcceptedOnFalse = Symbol("kSyncWriteAcceptedOnFalse");
-
 type Chunk = Uint8Array | string;
 
 interface WriteOptions {
@@ -80,9 +66,13 @@ interface WriteOptions {
   signal?: AbortSignal;
 }
 
+interface StreamOptions extends WriteOptions {
+  budget?: number;
+  backpressure?: string;
+}
+
 /** What `pipeTo()` and `toWritable()` write to. Only `write()` is required. */
 interface Writer {
-  readonly desiredSize?: number | null;
   write(chunk: Chunk, options?: WriteOptions): Promise<void>;
   writev?(chunks: Chunk[], options?: WriteOptions): Promise<void>;
   writeSync?(chunk: Chunk): boolean;
@@ -91,8 +81,6 @@ interface Writer {
   endSync?(): number;
   fail?(reason?: unknown): void;
   [drainableProtocol]?(): Promise<boolean> | null;
-  [kSyncWriteAccepted]?(): boolean;
-  [kSyncWriteAcceptedOnFalse]?: boolean;
 }
 
 /** What the protocols add to a value that can be turned into a stream. */
@@ -101,13 +89,28 @@ interface Streamable {
   [toAsyncStreamable]?(): unknown;
 }
 
-export type { Chunk, Streamable, WriteOptions, Writer };
+interface ByteViewSnapshot {
+  __proto__?: null;
+  value: Uint8Array;
+  buffer: ArrayBufferLike;
+  bufferByteLength: number;
+  byteLength: number;
+  byteOffset: number;
+  detached: boolean;
+  sharedBufferView: Uint8Array | undefined;
+}
+
+interface BatchEntry {
+  __proto__?: null;
+  views: ByteViewSnapshot[];
+  byteLength: number;
+}
+
+export type { BatchEntry, ByteViewSnapshot, Chunk, StreamOptions, Streamable, WriteOptions, Writer };
 
 export default {
   broadcastProtocol,
   drainableProtocol,
-  kSyncWriteAccepted,
-  kSyncWriteAcceptedOnFalse,
   kValidatedSource,
   kValidatedTransform,
   shareProtocol,

@@ -86,11 +86,16 @@ public:
 
     // -- WorkerGlobalScopeProxy (parent thread) --------------------------------------------------
     ExceptionOr<void> startWorkerGlobalScope(const String& scriptURL);
+    void closeWithoutWorkerGlobalScope();
     void terminateWorkerGlobalScope();
     void postMessageToWorkerGlobalScope(MessageWithMessagePorts&&);
     // Queued while Pending, posted while Running, refused (false) once Closing.
     bool postTaskToWorkerGlobalScope(Function<void(ScriptExecutionContext&)>&&);
     void setKeepAlive(bool);
+    bool keepsParentAlive() const;
+    void requestInterrupt();
+    // In milliseconds. False unless the event loop of the thread is running.
+    bool eventLoopUtilization(double& idle, double& active);
     void workerObjectDestroyed();
     // The parent context is exiting: the thread has been asked to stop; wait for it and release what
     // workerGlobalScopeDestroyedInternal() would have released. Parent thread.
@@ -112,6 +117,7 @@ public:
     void postErrorToWorkerObject(Zig::GlobalObject&, const String& message, JSC::JSValue error);
     // The worker's heap is full, so the parent makes the error. Touches no heap of the worker: safe inside an allocation.
     void postOutOfMemoryErrorToWorkerObject();
+    void postHeapSizeLimitErrorToWorkerObject();
     // Parent thread: the thread was to start after the constructor had returned, and could not. What the constructor throws otherwise.
     void postFailedToStartErrorToWorkerObject();
     // The thread runs and has no event loop, so it gets no VM. `reason` is the name of the errno.
@@ -123,6 +129,8 @@ public:
 
     // -- Either thread ---------------------------------------------------------------------------
     WorkerOptions& options() { return m_options; }
+    // worker_threads `trackUnmanagedFds`. Worker thread only.
+    HashSet<int, DefaultHash<int>, WTF::SignedWithZeroKeyHashTraits<int>> unmanagedFds;
     ScriptExecutionContextIdentifier workerContextIdentifier() const { return m_workerContextIdentifier; }
 
     struct MessageInbox {

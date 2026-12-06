@@ -9,12 +9,11 @@ class Patched extends Error {}
 assert.AssertionError = Patched;
 const rest = await import("./rest.mjs");
 ok(true);
-console.log(rest.held() === Patched, rest.held().name, typeof rest.tracker());
+console.log(rest.held() === Patched, rest.held().name);
 
 // FILE: rest.mjs
-import { AssertionError, CallTracker } from "node:assert";
+import { AssertionError } from "node:assert";
 export const held = () => AssertionError;
-export const tracker = () => CallTracker;
 
 // FILE: tsconfig.json
 { "compilerOptions": { "target": "esnext", "module": "preserve", "moduleDetection": "force", "moduleResolution": "bundler", "allowImportingTsExtensions": true, "types": [], "jsx": "react-jsx", "allowJs": true, "resolveJsonModule": true, "noEmit": true }, "files": [] }

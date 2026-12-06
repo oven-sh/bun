@@ -30,10 +30,8 @@
 
 #include "../wtf-bindings.h"
 #include "CryptoKey.h"
-#include "CryptoAlgorithmAeadParams.h"
 #include "CryptoKeyRaw.h"
 #include "JsonWebKey.h"
-#include <wtf/CrossThreadCopier.h>
 #include <wtf/text/Base64.h>
 
 namespace WebCore {
@@ -41,35 +39,6 @@ namespace WebCore {
 namespace CryptoAlgorithmChaCha20Poly1305Internal {
 static constexpr auto ALG = "C20P"_s;
 static constexpr uint8_t TagLength = 128;
-}
-
-static inline bool usagesAreInvalidForChaCha20Poly1305(CryptoKeyUsageBitmap usages)
-{
-    return usages & (CryptoKeyUsageSign | CryptoKeyUsageVerify | CryptoKeyUsageDeriveKey | CryptoKeyUsageDeriveBits | CryptoKeyUsageKemMask);
-}
-
-// The only tag length ChaCha20-Poly1305 defines is 128 bits; anything else is an
-// OperationError rather than a silently truncated tag.
-static bool validateTagLength(std::optional<uint8_t>& tagLength, const CryptoAlgorithm::ExceptionCallback& exceptionCallback)
-{
-    using namespace CryptoAlgorithmChaCha20Poly1305Internal;
-    tagLength = tagLength.value_or(TagLength);
-    if (*tagLength != TagLength) {
-        exceptionCallback(OperationError, makeString(tagLength.value(), " is not a valid ChaCha20-Poly1305 tag length"_s));
-        return false;
-    }
-    return true;
-}
-
-// RFC 8439 fixes the ChaCha20-Poly1305 nonce at 96 bits; Node rejects any other
-// length up front instead of surfacing BoringSSL's generic AEAD failure.
-static bool validateIvLength(const CryptoAlgorithmAeadParams& parameters, const CryptoAlgorithm::ExceptionCallback& exceptionCallback)
-{
-    if (parameters.ivVector().size() != 12) {
-        exceptionCallback(OperationError, "algorithm.iv must contain exactly 12 bytes"_s);
-        return false;
-    }
-    return true;
 }
 
 Ref<CryptoAlgorithm> CryptoAlgorithmChaCha20Poly1305::create()
@@ -84,14 +53,10 @@ CryptoAlgorithmIdentifier CryptoAlgorithmChaCha20Poly1305::identifier() const
 
 void CryptoAlgorithmChaCha20Poly1305::encrypt(const CryptoAlgorithmParameters& parameters, Ref<CryptoKey>&& key, Vector<uint8_t>&& plainText, VectorCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
 {
-    auto& aeadParameters = downcast<CryptoAlgorithmAeadParams>(parameters);
-    if (!validateTagLength(aeadParameters.tagLength, exceptionCallback))
-        return;
-    if (!validateIvLength(aeadParameters, exceptionCallback))
-        return;
+    auto& aeadParameters = std::get<CryptoAlgorithmAeadParams>(parameters.dictionary);
 
     dispatchOperationInWorkQueue(workQueue, context, WTF::move(callback), WTF::move(exceptionCallback),
-        [parameters = crossThreadCopy(aeadParameters), key = WTF::move(key), plainText = WTF::move(plainText)] {
+        [parameters = aeadParameters, key = WTF::move(key), plainText = WTF::move(plainText)] {
             return platformEncrypt(parameters, downcast<CryptoKeyRaw>(key.get()), plainText);
         });
 }
@@ -100,40 +65,26 @@ void CryptoAlgorithmChaCha20Poly1305::decrypt(const CryptoAlgorithmParameters& p
 {
     using namespace CryptoAlgorithmChaCha20Poly1305Internal;
 
-    auto& aeadParameters = downcast<CryptoAlgorithmAeadParams>(parameters);
-    if (!validateTagLength(aeadParameters.tagLength, exceptionCallback))
-        return;
-    if (!validateIvLength(aeadParameters, exceptionCallback))
-        return;
+    auto& aeadParameters = std::get<CryptoAlgorithmAeadParams>(parameters.dictionary);
     if (cipherText.size() < TagLength / 8) {
         exceptionCallback(OperationError, ""_s);
         return;
     }
 
     dispatchOperationInWorkQueue(workQueue, context, WTF::move(callback), WTF::move(exceptionCallback),
-        [parameters = crossThreadCopy(aeadParameters), key = WTF::move(key), cipherText = WTF::move(cipherText)] {
+        [parameters = aeadParameters, key = WTF::move(key), cipherText = WTF::move(cipherText)] {
             return platformDecrypt(parameters, downcast<CryptoKeyRaw>(key.get()), cipherText);
         });
 }
 
 void CryptoAlgorithmChaCha20Poly1305::generateKey(const CryptoAlgorithmParameters& parameters, bool extractable, CryptoKeyUsageBitmap usages, KeyOrKeyPairCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext&)
 {
-    if (usagesAreInvalidForChaCha20Poly1305(usages)) {
-        exceptionCallback(SyntaxError, "Unsupported key usage for a ChaCha20-Poly1305 key"_s);
-        return;
-    }
-
     callback(CryptoKeyRaw::create(parameters.identifier, CryptoKey::randomData(s_keyLengthBits / 8), usages, extractable));
 }
 
 void CryptoAlgorithmChaCha20Poly1305::importKey(CryptoKeyFormat format, KeyData&& data, const CryptoAlgorithmParameters& parameters, bool extractable, CryptoKeyUsageBitmap usages, KeyCallback&& callback, ExceptionCallback&& exceptionCallback)
 {
     using namespace CryptoAlgorithmChaCha20Poly1305Internal;
-
-    if (usagesAreInvalidForChaCha20Poly1305(usages)) {
-        exceptionCallback(SyntaxError, "Unsupported key usage for a ChaCha20-Poly1305 key"_s);
-        return;
-    }
 
     Vector<uint8_t> keyData;
     switch (format) {
@@ -142,34 +93,6 @@ void CryptoAlgorithmChaCha20Poly1305::importKey(CryptoKeyFormat format, KeyData&
         break;
     case CryptoKeyFormat::Jwk: {
         auto& jwk = std::get<JsonWebKey>(data);
-        if (jwk.kty.isNull()) {
-            exceptionCallback(DataError, "Invalid keyData"_s);
-            return;
-        }
-        if (jwk.kty != "oct"_s) {
-            exceptionCallback(DataError, "Invalid JWK \"kty\" Parameter"_s);
-            return;
-        }
-        if (jwk.k.isNull()) {
-            exceptionCallback(DataError, "Invalid keyData"_s);
-            return;
-        }
-        if (usages && !jwk.use.isNull() && jwk.use != "enc"_s) {
-            exceptionCallback(DataError, "Invalid JWK \"use\" Parameter"_s);
-            return;
-        }
-        if (jwk.hasDuplicateKeyOps) {
-            exceptionCallback(DataError, "Duplicate key operation"_s);
-            return;
-        }
-        if (jwk.key_ops && ((jwk.usages & usages) != usages)) {
-            exceptionCallback(DataError, "Key operations and usage mismatch"_s);
-            return;
-        }
-        if (jwk.ext && !jwk.ext.value() && extractable) {
-            exceptionCallback(DataError, "JWK \"ext\" Parameter and extractable mismatch"_s);
-            return;
-        }
         if (!jwk.alg.isNull() && jwk.alg != ALG) {
             exceptionCallback(DataError, "JWK \"alg\" does not match the requested algorithm"_s);
             return;

@@ -767,6 +767,7 @@ pub mod signal_code;
 pub use signal_code::SignalCode;
 #[cfg(unix)]
 pub mod beneath;
+pub mod permission;
 pub mod tmp;
 pub use tmp::{DeleteTreeOnDrop, Tmpfile, UnlinkOnDrop};
 // `windows/mod.rs` is `#![cfg(windows)]`-gated internally; on POSIX this
@@ -1018,10 +1019,8 @@ pub mod O {
     pub const NOFOLLOW: i32 = 0o400000;
     #[cfg(unix)]
     pub const SYNC: i32 = libc::O_SYNC;
-    // Windows has no O_SYNC; node's stringToFlags() ORs in `undefined`
-    // (→ 0) there, so the 's' flag-string modifier is a no-op. Match that.
     #[cfg(windows)]
-    pub const SYNC: i32 = 0;
+    pub const SYNC: i32 = crate::windows_format::open_flags::SYNC;
     #[cfg(unix)]
     pub const NOCTTY: i32 = libc::O_NOCTTY;
     #[cfg(windows)]
@@ -1106,7 +1105,7 @@ impl Tag {
     pub const fstat: Tag = Tag(16);
     pub const fstatat: Tag = Tag(17);
     pub const fsync: Tag = Tag(18);
-    pub(crate) const ftruncate: Tag = Tag(19);
+    pub const ftruncate: Tag = Tag(19);
     #[cfg(not(windows))]
     pub(crate) const futimens: Tag = Tag(20);
     pub const getdents64: Tag = Tag(21);
@@ -1788,6 +1787,10 @@ mod posix_impl {
     /// Always `O_CLOEXEC`. A child gets a descriptor only through the spawn path.
     pub fn openat(dir: impl AsFd, path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
         let dir = dir.as_fd();
+        if let Some(pinned) = super::permission::pin_at(dir, path.as_bytes()) {
+            return openat(dir, &pinned, flags, mode).map_err(|e| e.with_path(path.as_bytes()));
+        }
+        super::permission::check_open(dir, path.as_bytes(), flags)?;
         let flags = flags | O::CLOEXEC;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -2304,6 +2307,8 @@ mod posix_impl {
     /// `mkdir_recursive_at` with an explicit `mode` for created directories
     /// (matches `bun.api.node.fs.NodeFS.mkdirRecursive`'s `mode` arg).
     pub fn mkdir_recursive_at_mode(dir: Fd, sub_path: &[u8], mode: Mode) -> Maybe<()> {
+        let pinned = super::permission::check_make_path(dir, sub_path)?;
+        let sub_path = pinned.as_ref().map_or(sub_path, |it| it.as_bytes());
         mkdir_recursive_with(sub_path, |p| match bun_paths::Path::from(p).check_len() {
             Ok(path) => mkdirat(dir, &path, mode),
             // The OS stops at a NUL, so it may not refuse this.
@@ -2923,8 +2928,18 @@ mod posix_impl {
             // `getattrlist` can fail where `open` succeeds: `EPERM` on a resource fork, `EACCES` under an ACL that denies only `readattr`, `ENOSPC` after a prefix, `ENOTSUP` on a volume without it.
             _ => {}
         }
-        let file = CloseOnDrop::new(open(path, O::RDONLY | O::NONBLOCK | O::NOCTTY, 0)?);
-        get_fd_path(file.fd(), out).map_err(|err| err.with_path(path.as_bytes()))
+        let opened = open(path, O::RDONLY | O::NONBLOCK | O::NOCTTY, 0).and_then(|fd| {
+            let file = CloseOnDrop::new(fd);
+            get_fd_path(file.fd(), out)
+                .map(|full| full.len())
+                .map_err(|err| err.with_path(path.as_bytes()))
+        });
+        let len = opened.or_else(|err| match realpath(path, out) {
+            // A pipe or a socket has no other name.
+            Ok(full) if full.starts_with(b"/dev/fd/") => Ok(full.len()),
+            _ => Err(err),
+        })?;
+        Ok(&mut out.0[..len])
     }
     /// Copies `ATTR_CMN_FULLPATH` and its NUL into `out`, and returns the length without the NUL.
     #[cfg(target_os = "macos")]
@@ -3589,6 +3604,8 @@ mod windows_impl {
         mkdir_recursive_at_mode(dir, sub, 0o777)
     }
     pub fn mkdir_recursive_at_mode(dir: Fd, sub: &[u8], mode: Mode) -> Maybe<()> {
+        let pinned = super::permission::check_make_path(dir, sub)?;
+        let sub = pinned.as_ref().map_or(sub, |it| it.as_bytes());
         // `NtCreateFile` does not take `.` or `C:..` for a name.
         let sub = bun_paths::Path::join(&[sub]);
         let has_root = !bun_paths::root(&sub).is_empty();
@@ -3713,6 +3730,20 @@ mod windows_impl {
             );
         }
         Ok(())
+    }
+    /// As libuv's `uv_chdir`: `SetCurrentDirectoryW` does not update the variable `=C:`, where `C:a` starts.
+    pub fn save_working_directory_of_drive() {
+        const COLON: u16 = b':' as u16;
+        let mut cwd = bun_paths::w_path_buffer_pool::get();
+        if let Ok(len) = w::GetCurrentDirectoryW(&mut cwd[..])
+            && let [letter, COLON, ..] = cwd[..len]
+        {
+            let name = [b'='.into(), letter, COLON, 0];
+            let _ = w::SetEnvironmentVariableW(
+                bun_core::WStr::from_slice_with_nul(&name),
+                Some(bun_core::WStr::from_buf(&cwd[..], len)),
+            );
+        }
     }
     pub fn fchdir(fd: Fd) -> Maybe<()> {
         let mut buf = bun_paths::path_buffer_pool::get();
@@ -3971,7 +4002,7 @@ pub fn self_process_peak_memory_usage() -> Option<usize> {
 #[path = "PosixStat.rs"]
 pub mod posix_stat;
 pub use posix_stat::PosixStat;
-pub use posix_stat::{stat_atime, stat_mtime};
+pub use posix_stat::{stat_atime, stat_ctime, stat_mtime};
 
 /// `std::io::Write` adapter for `Fd` (used by `File::buffered_writer`).
 /// Port of `File.Writer = std.Io.GenericWriter(File, anyerror, stdIoWrite)`.
@@ -5587,6 +5618,11 @@ pub(crate) fn open_file_at_windows_nt_path(
                 }
                 Ok(file.into_raw())
             }
+            Err(w::NTSTATUS::FILE_IS_A_DIRECTORY)
+                if (options.options & w::FILE_NON_DIRECTORY_FILE) != 0 =>
+            {
+                Err(Error::from_code(E::EISDIR, Tag::open))
+            }
             // See `open_dir_at_windows_nt_path`: Rtl mapping, not the curated table.
             Err(rc) => Err(Error::from_win32(
                 windows::Win32Error::from_nt_status(rc),
@@ -5685,6 +5721,7 @@ pub fn open_file_at_windows(dir_fd: Fd, path: &[u16], opts: NtCreateFileOptions)
 #[cfg(windows)]
 fn openat_windows_impl(dir: Fd, norm: &bun_core::WStr, flags: i32, perm: Mode) -> Maybe<Fd> {
     use bun_windows_sys::externs as w;
+    use windows_format::open_flags;
     if (flags & O::DIRECTORY) != 0 {
         // We interpret `O_PATH` as meaning "no iteration".
         return open_dir_at_windows_nt_path(
@@ -5728,10 +5765,17 @@ fn openat_windows_impl(dir: Fd, norm: &bun_core::WStr, flags: i32, perm: Mode) -
         (false, _, false) => w::FILE_OPEN,
     };
 
-    let mut opts: u32 = w::FILE_SYNCHRONOUS_IO_NONALERT;
+    let Some(caching) = open_flags::caching_options(flags) else {
+        return Err(Error::from_code(E::EINVAL, Tag::open));
+    };
+    let mut opts: u32 = w::FILE_SYNCHRONOUS_IO_NONALERT | caching;
     if (flags & O::NOFOLLOW) != 0 {
         opts |= w::FILE_OPEN_REPARSE_POINT;
     }
+    if (flags & open_flags::NON_DIRECTORY) != 0 {
+        opts |= w::FILE_NON_DIRECTORY_FILE;
+    }
+    let is_shared = flags & open_flags::EXCLUSIVE_LOCK == 0;
 
     let mut attributes: u32 = w::FILE_ATTRIBUTE_NORMAL;
     if (flags & O::CREAT) != 0 && (perm & 0x80) == 0 && perm != 0 {
@@ -5746,7 +5790,7 @@ fn openat_windows_impl(dir: Fd, norm: &bun_core::WStr, flags: i32, perm: Mode) -
             disposition,
             options: opts,
             attributes,
-            ..Default::default()
+            sharing_mode: if is_shared { FILE_SHARE } else { 0 },
         },
     )
 }
@@ -5754,6 +5798,16 @@ fn openat_windows_impl(dir: Fd, norm: &bun_core::WStr, flags: i32, perm: Mode) -
 /// `openatWindows` — UTF-16 input.
 #[cfg(windows)]
 pub fn openat_windows(dir: Fd, path: &[u16], flags: i32, perm: Mode) -> Maybe<Fd> {
+    if permission::is_enabled() {
+        let base = if dir == Fd::INVALID { Fd::cwd() } else { dir };
+        let written: bun_paths::Path = bun_paths::Path::from(path);
+        if let Some(pinned) = permission::pin_at(base, &written) {
+            permission::check_open(base, pinned.as_bytes(), flags)?;
+            let pinned = bun_paths::OSPath::from(pinned.as_bytes());
+            return openat_windows_impl(dir, &normalize_path_windows(dir, &pinned)?, flags, perm);
+        }
+        permission::check_open(base, &written, flags)?;
+    }
     openat_windows_impl(dir, &normalize_path_windows(dir, path)?, flags, perm)
 }
 /// `openatWindowsA` — UTF-8 input.
@@ -7176,6 +7230,9 @@ pub mod net {
         use libc::{sockaddr, socklen_t};
 
         pub fn socket(family: c_int, kind: c_int) -> Maybe<Fd> {
+            if crate::permission::refuses(crate::permission::Scope::Net, b"") {
+                return Err(crate::Error::from_code(crate::E::EACCES, Tag::socket));
+            }
             let fd = safe_libc::socket(family, kind, 0);
             if fd < 0 {
                 return Err(err_with(Tag::socket));

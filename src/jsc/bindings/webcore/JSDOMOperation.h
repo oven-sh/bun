@@ -52,8 +52,12 @@ public:
 
         auto* thisObject = cast(lexicalGlobalObject, callFrame);
         if constexpr (shouldThrow != CastedThisErrorBehavior::Assert) {
-            if (!thisObject) [[unlikely]]
-                return throwThisTypeError(lexicalGlobalObject, throwScope, JSClass::info()->className, operationName);
+            if (!thisObject) [[unlikely]] {
+                if constexpr (HasReceiverError<JSClass>)
+                    return JSClass::throwReceiverError(&lexicalGlobalObject, throwScope, ReceiverUse::Call, operationName);
+                else
+                    return throwThisTypeError(lexicalGlobalObject, throwScope, JSClass::info()->className, operationName);
+            }
         } else
             ASSERT(thisObject);
 

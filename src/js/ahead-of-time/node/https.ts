@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/https.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 287dedc8aa48d60346cbb0c0becfead2491695c90409e38e73018f1d0598cbc0.
+// Written against that file with the SHA-256 78c7e40ca5f34e0f4aa3bb488ad4d437b13ef9fe784ae272e1bd2a7a78b36fd7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:https"
@@ -656,7 +656,7 @@ function linkServerClass() {
 
 // Replaces the accessor with a data property. On a frozen `exports` defineProperty returns false and the accessor stays.
 function materializeServerExport(value) {
-  ReflectDefineProperty(https, "Server", { value, writable: true, configurable: true });
+  ReflectDefineProperty(https, "Server", { __proto__: null, value, writable: true, configurable: true });
   return value;
 }
 

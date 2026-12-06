@@ -10,6 +10,8 @@
 #include <JavaScriptCore/ScriptExecutable.h>
 #include <JavaScriptCore/FunctionExecutable.h>
 #include <JavaScriptCore/SourceProvider.h>
+#include <JavaScriptCore/StackVisitor.h>
+#include <JavaScriptCore/CodeBlock.h>
 #include <wtf/Stopwatch.h>
 #include <wtf/StringPrintStream.h>
 #include <wtf/text/StringBuilder.h>
@@ -147,7 +149,7 @@ static WTF::String formatLocation(const WTF::String& url, int lineNumber)
 }
 
 // Absolute file path → `file://` URL.
-static void normalizeURL(WTF::String& u)
+void normalizeURL(WTF::String& u)
 {
     if (u.isEmpty())
         return;
@@ -340,6 +342,28 @@ void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
     auto stackTraces = profiler->releaseStackTraces();
     profiler->clearData();
 
+    // One final synthetic sample of the current JS stack: the sampling thread only wakes once
+    // per interval, so a profile stopped right after starting can be empty. V8 records the stop
+    // call site and Node's tests rely on the stopping script appearing in the profile.
+    if (vm.topCallFrame) {
+        WTF::Vector<JSC::SamplingProfiler::StackFrame> frames;
+        JSC::StackVisitor::visit(vm.topCallFrame, vm, [&](JSC::StackVisitor& visitor) -> WTF::IterationStatus {
+            JSC::CodeBlock* codeBlock = visitor->codeBlock();
+            if (!codeBlock)
+                return WTF::IterationStatus::Continue;
+            JSC::SamplingProfiler::StackFrame frame(codeBlock->ownerExecutable());
+            frame.semanticLocation.lineColumn = visitor->computeLineAndColumn();
+            frames.append(WTF::move(frame));
+            return WTF::IterationStatus::Continue;
+        });
+        if (!frames.isEmpty()) {
+            JSC::SamplingProfiler::StackTrace trace;
+            trace.timestamp = MonotonicTime::now();
+            trace.frames = WTF::move(frames);
+            stackTraces.append(WTF::move(trace));
+        }
+    }
+
     // If neither output is requested, we're done
     if (!outJSON && !outText)
         return;
@@ -384,11 +408,40 @@ void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
         double startTime = s_profilingStartTime;
         double lastTime = s_profilingStartTime;
 
+        // V8 fills time outside JS with (idle) samples (Node drives them from
+        // the event-loop idle callback); JSC records nothing then, so infer
+        // one where the sample gap exceeds an extra sampling period.
+        int idleNodeId = 0;
+        auto appendIdleSampleBefore = [&](double sampleTime) {
+            double gap = sampleTime - lastTime;
+            if (gap <= 2.0 * s_samplingInterval)
+                return;
+            if (!idleNodeId) {
+                idleNodeId = nextNodeId++;
+                ProfileNode idleNode;
+                idleNode.id = idleNodeId;
+                idleNode.functionName = "(idle)"_s;
+                idleNode.url = ""_s;
+                idleNode.scriptId = 0;
+                idleNode.lineNumber = -1;
+                idleNode.columnNumber = -1;
+                idleNode.hitCount = 0;
+                nodes.append(WTF::move(idleNode));
+                nodes[0].children.append(idleNodeId);
+            }
+            nodes[idleNodeId - 1].hitCount++;
+            samples.append(idleNodeId);
+            // The sample that follows keeps one sampling period of its own.
+            timeDeltas.append(static_cast<long long>(gap - s_samplingInterval));
+            lastTime = sampleTime - s_samplingInterval;
+        };
+
         for (size_t idx : sortedIndices) {
             auto& stackTrace = stackTraces[idx];
+            double currentTime = stackTrace.timestamp.approximate<WTF::WallTime>().secondsSinceEpoch().value() * 1000000.0;
+            appendIdleSampleBefore(currentTime);
             if (stackTrace.frames.isEmpty()) {
                 samples.append(1);
-                double currentTime = stackTrace.timestamp.approximate<WTF::WallTime>().secondsSinceEpoch().value() * 1000000.0;
                 double delta = std::max(0.0, currentTime - lastTime);
                 timeDeltas.append(static_cast<long long>(delta));
                 lastTime = currentTime;
@@ -549,7 +602,6 @@ void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
 
             samples.append(currentParentId);
 
-            double currentTime = stackTrace.timestamp.approximate<WTF::WallTime>().secondsSinceEpoch().value() * 1000000.0;
             double delta = std::max(0.0, currentTime - lastTime);
             timeDeltas.append(static_cast<long long>(delta));
             lastTime = currentTime;

@@ -163,6 +163,8 @@ bitflags::bitflags! {
     #[derive(Clone, Copy, Default)]
     pub struct Flags: u8 {
         const IS_SYNC                      = 1 << 0;
+        /// `node:child_process` reports all 32 bits of a Windows exit code.
+        const REPORTS_WHOLE_EXIT_CODE      = 1 << 1;
         const HAS_STDIN_DESTRUCTOR_CALLED  = 1 << 2;
         const IS_STDIN_A_READABLE_STREAM   = 1 << 5;
         /// Terminal was created inline by spawn (vs. an existing Terminal passed
@@ -957,6 +959,12 @@ impl Subprocess<'_> {
     }
 
     pub(crate) fn exit_code_to_js(&self) -> JSValue {
+        #[cfg(windows)]
+        if self.flags.get().contains(Flags::REPORTS_WHOLE_EXIT_CODE)
+            && let Some(Status::Exited(exited)) = self.process().status()
+        {
+            return JSValue::js_number(exited.raw.into());
+        }
         self.get_exit_code().map_or(JSValue::NULL, |code| {
             JSValue::js_number_from_int32(i32::from(code))
         })
@@ -999,7 +1007,7 @@ impl Subprocess<'_> {
                 if !this_jsvalue.is_empty() {
                     if let Some(cb) = js::ipc_callback_get_cached(this_jsvalue) {
                         let global_this = self.global_this();
-                        global_this.bun_vm().event_loop().run_callback(
+                        global_this.bun_vm().event_loop().run_callback_keep_alive(
                             self.context,
                             cb,
                             global_this,

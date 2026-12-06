@@ -21,10 +21,10 @@ async function run(inputType) {
 }
 
 // 30 MB, plain-text ascii
-await run(new Buffer(1024 * 1024 * 1).fill("A".charCodeAt(0)).toString("utf-8"));
+await run(Buffer.alloc(1024 * 1024 * 1).fill("A".charCodeAt(0)).toString("utf-8"));
 
 // ~15 MB, UTF-16 emoji
-await run(new Buffer(1024 * 1024 * 1).fill("😃").toString("utf-8"));
+await run(Buffer.alloc(1024 * 1024 * 1).fill("😃").toString("utf-8"));
 
 // 30 MB, ArrayBufferView
 await run(new Uint8Array(1024 * 1024 * 1).fill("B".charCodeAt(0)));

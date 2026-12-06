@@ -21,7 +21,7 @@ const ENABLE_LOGGING = process.env.FUZZY_WUZZY_LOGGING === "1";
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { EventEmitter } from "events";
-import { isWindows } from "harness";
+import { isWindows, tempDir } from "harness";
 var calls = 0,
   constructs = 0,
   subclasses = 0;
@@ -66,6 +66,10 @@ function wrap(input, from) {
   return input;
 }
 
+const reports = tempDir("fuzzy-wuzzy-reports", {});
+process.report.directory = String(reports);
+afterAll(() => reports[Symbol.dispose]());
+
 // Don't allow these to be called
 delete (process as any).exit;
 delete (process as any)._reallyExit;
@@ -76,6 +80,8 @@ delete (process as any)._kill;
 delete (process as any)._destroy;
 delete (process as any)._events;
 delete (process as any).openStdin;
+// It warns while it loads.
+require("punycode");
 delete (process as any).emitWarning;
 require("stream").Readable.prototype.destroy = () => {};
 delete (globalThis as any).Loader;

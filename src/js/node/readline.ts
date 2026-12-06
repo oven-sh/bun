@@ -1,4 +1,4 @@
-// Ported from Node.js v26.3.0 lib/readline.js for Bun's node:repl.
+// Ported from Node.js v26.12.1 lib/readline.js for Bun's node:repl.
 // Attribution: derived from Node.js, MIT licensed (Node.js contributors).
 // prettier-ignore
 type CallbackCompleter = $Node.ReadlineCallbackCompleter;
@@ -155,7 +155,7 @@ function Interface(
     terminal,
   );
 
-  if (process.env.TERM === "dumb") {
+  if (this.terminal && process.env.TERM === "dumb") {
     this._ttyWrite = FunctionPrototypeBind(_ttyWriteDumb, this);
   }
 }
@@ -599,6 +599,7 @@ Object.defineProperty(__node_module__.exports, "promises", {
   },
   set(value) {
     Object.defineProperty(__node_module__.exports, "promises", {
+      __proto__: null,
       value,
       writable: true,
       enumerable: true,
@@ -626,6 +627,6 @@ Object.defineProperty(__node_module__.exports, Symbol.for("__BUN_INTERNALS_DO_NO
 
 // The builtin bundler dedupe-renames the second `function question`;
 // promisify(question).name must stay 'question' (test-util-promisify-custom-names).
-Object.defineProperty(Interface.prototype.question[kCustomPromisifiedSymbol], "name", { value: "question" });
+Object.defineProperty(Interface.prototype.question[kCustomPromisifiedSymbol], "name", { __proto__: null, value: "question" });
 
 export default __node_module__.exports;

@@ -23,6 +23,7 @@ use super::coordinator::{Coordinator, abort_handler};
 use super::frame::{self, Frame};
 use super::worker::{SpawnContext, Worker};
 use crate::Command;
+use crate::cli::node_options;
 use crate::cli::test::timings::Timings;
 use crate::test_command::{self, CommandLineReporter, TestCommand};
 use crate::test_runner::bun_test::FirstLast;
@@ -330,6 +331,7 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         argv.flag("--heap-prof-md", runtime.heap_prof.text_format);
         argv.flag("--heap-prof", !runtime.heap_prof.text_format);
         argv.pairs("--heap-prof-dir", unless_empty(runtime.heap_prof.dir));
+        argv.option("--heap-prof-interval", runtime.heap_prof.sampling_interval);
     }
     argv.pairs("--preload", ctx.preloads.iter().map(|it| &**it));
     if let Some(define) = &args.define {
@@ -372,6 +374,7 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         "--experimental-http3-fetch",
         runtime.experimental_http3_fetch,
     );
+    argv.flag("--enable-source-maps", args.enable_source_maps);
     argv.option(
         "--dns-result-order",
         Some(BStr::new(&runtime.dns_result_order)).filter(|order| *order != "verbatim"),
@@ -385,6 +388,20 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
     }
     if let Some(flag) = bun_core::Global::ca_store_flag() {
         argv.push(flag.as_bytes());
+    }
+    argv.flag("--no-use-system-ca", bun_core::Global::refuses_system_ca());
+    for name in node_options::TLS_VERSIONS {
+        let word = match node_options::flag_of_process(name) {
+            Some(true) => name.to_owned(),
+            _ => format!("--no-{}", &name[2..]),
+        };
+        let is_it = |arg| {
+            matches!(
+                node_options::normalize(arg).strip_prefix(word.as_bytes()),
+                Some([] | [b'=', ..])
+            )
+        };
+        argv.flag(&word, bun_core::argv().iter().any(is_it));
     }
     argv.flag(
         "--no-macros",

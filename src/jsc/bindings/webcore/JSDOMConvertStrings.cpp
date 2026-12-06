@@ -35,7 +35,7 @@ String identifierToString(JSGlobalObject& lexicalGlobalObject, const Identifier&
 {
     if (identifier.isSymbol()) [[unlikely]] {
         auto scope = DECLARE_THROW_SCOPE(lexicalGlobalObject.vm());
-        throwTypeError(&lexicalGlobalObject, scope, SymbolCoercionError);
+        throwTypeError(&lexicalGlobalObject, scope, "Cannot convert a Symbol value to a string"_s);
         return {};
     }
 

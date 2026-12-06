@@ -188,8 +188,8 @@ impl SecureContext {
             let message = match reason {
                 "key" => "Unable to load private key from PFX data",
                 "cert" => "Unable to load certificate from PFX data",
-                "mac" => "PFX MAC verification failed - is the passphrase correct?",
-                _ => "Unable to load PFX certificate",
+                "parse" | "" => "Unable to load PFX certificate",
+                reason => reason,
             };
             return Err(global.throw(format_args!("{message}")));
         }
@@ -216,7 +216,12 @@ impl SecureContext {
         let config = Self::config_from_js(global, options.to_js())?;
 
         let ctx_opts = config.as_usockets();
-        let d = ctx_opts.digest();
+        // Never a cache key. The verdict of a resumed session is checked again, so servers that differ only in this share sessions.
+        let d = uws::socket_context::BunSocketContextOptions {
+            reject_unauthorized: 0,
+            ..ctx_opts
+        }
+        .digest();
 
         let mut err = uws::create_bun_socket_error_t::none;
         let Some(ctx) = ctx_opts.create_ssl_context_with_digest(&d, &mut err) else {
@@ -366,6 +371,26 @@ impl SecureContext {
         Ok(())
     }
 
+    /// The length, then one RFC 8879 id per byte, as in Node.
+    pub(crate) fn set_certificate_compression<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        packed: u32,
+    ) -> bindgen::Result<'a, bool> {
+        self.own_ctx(heap)?;
+        Ok(crate::socket::cert_compression::enable(&self.ctx, packed))
+    }
+
+    pub(crate) fn set_options<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        options: f64,
+    ) -> bindgen::Result<'a, ()> {
+        self.own_ctx(heap)?;
+        c::us_ssl_ctx_set_options(&self.ctx, options as i64 as u32);
+        Ok(())
+    }
+
     /// `secureContext.context.setSessionIdContext(name)`, for the `sessionIdContext` option.
     pub(crate) fn set_session_id_context<'a>(
         &self,
@@ -453,6 +478,17 @@ impl SecureContext {
         if !self.apply_ticket_keys(keys) {
             return Err(heap.error(format_args!("Failed to set the session ticket keys")));
         }
+        Ok(())
+    }
+
+    /// From now on `secureContext.context.onticketkeycallback` gives the keys.
+    pub(crate) fn enable_ticket_key_callback<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+    ) -> bindgen::Result<'a, ()> {
+        let ctx = self.own_ctx(heap)?;
+        // SAFETY: `ctx` is live.
+        unsafe { c::us_ssl_ctx_enable_ticket_key_callback(ctx) };
         Ok(())
     }
 

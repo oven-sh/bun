@@ -1,4 +1,4 @@
-// Ported from Node.js lib/internal/quic/stats.js (v26.3.0).
+// Ported from Node.js lib/internal/quic/stats.js (v26.12.1).
 const { uncurryThis } = require("internal/primordials");
 const { isArrayBuffer } = require("node:util/types");
 const { inspect } = require("node:util");

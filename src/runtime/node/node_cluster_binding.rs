@@ -334,12 +334,14 @@ pub(crate) fn should_ignore_one_disconnect_event_listener(global: &JSGlobalObjec
 }
 
 pub(crate) fn cluster_raw_bind<'a>(
-    _cx: &mut JsScope<'a>,
+    cx: &mut JsScope<'a>,
     address_type: BindAddressType<'a>,
     address: BindAddress<'a>,
     port: f64,
     flags: i32,
+    #[cfg_attr(not(windows), expect(unused_variables))] is_shared: bool,
 ) -> JsResult<BindResult> {
+    crate::permission::check(cx.global(), crate::permission::Scope::Net, b"")?;
     let port = port as i32;
 
     #[cfg(windows)]
@@ -369,6 +371,7 @@ pub(crate) fn cluster_raw_bind<'a>(
             host_owned.as_zstr().into(),
             if port >= 0 { port } else { 0 },
             options,
+            is_shared.into(),
             &mut out_port,
             &mut err,
         );
@@ -380,6 +383,7 @@ pub(crate) fn cluster_raw_bind<'a>(
                     v4.into(),
                     if port >= 0 { port } else { 0 },
                     options,
+                    is_shared.into(),
                     &mut out_port,
                     &mut err2,
                 );
@@ -437,6 +441,13 @@ pub(crate) fn cluster_raw_bind<'a>(
                     let _ = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1);
                 }
                 let _ = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1);
+            }
+            if !is_udp
+                && flags & 0x2 != 0
+                && let Err(err) = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)
+            {
+                bsd_close_socket(fd.native());
+                return Err(-i32::from(err.errno));
             }
             if family == libc::AF_INET6 {
                 let _ = setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, flags & 0x1);
@@ -565,8 +576,73 @@ pub(crate) fn cluster_validate_fd(fd: f64, want_dgram: bool) -> i32 {
     }
 }
 
+/// Never connected. A socket that has lost its peer has no peer name either, but it has the rest of its input to read.
+pub(crate) fn is_unconnected_stream(fd: f64) -> bool {
+    #[cfg(not(windows))]
+    {
+        use bun_sys::posix::{PollFd, poll};
+        let has_input = || {
+            let mut fds = [PollFd {
+                fd: fd as i32,
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            poll(&mut fds, 0).is_ok() && fds[0].revents & libc::POLLIN != 0
+        };
+        cluster_validate_fd(fd, false) == 0 && !has_input()
+    }
+    #[cfg(windows)]
+    {
+        let _ = fd;
+        false
+    }
+}
+
 pub(crate) fn cluster_close_handle(fd: f64) {
     if fd.is_finite() && fd >= 0.0 {
         bun_uws::socket_transfer::bsd_close_socket(fd as u64 as bun_uws::LIBUS_SOCKET_DESCRIPTOR);
+    }
+}
+
+pub(crate) fn reserve_named_pipe(cx: &mut JsScope<'_>, path: &[u8]) -> JsResult<f64> {
+    crate::permission::check(cx.global(), crate::permission::Scope::Net, path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::IntoRawHandle as _;
+        Ok(match bun_io::PipeServer::reserve(path) {
+            Ok(handle) => handle.into_raw_handle().expose_provenance() as f64,
+            Err(err) => f64::from(err.js_errno()),
+        })
+    }
+    #[cfg(not(windows))]
+    Ok(f64::from(-bun_sys::UV_E::NOTSUP))
+}
+
+pub(crate) fn release_named_pipe(handle: f64) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+        let handle = core::ptr::with_exposed_provenance_mut(handle as usize);
+        // SAFETY: `bound_handle.ts` passes what `reserve_named_pipe` returned, once.
+        drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+    }
+    #[cfg(not(windows))]
+    let _ = handle;
+}
+
+pub(crate) fn cluster_sock_name(cx: &mut JsScope<'_>, fd: f64) -> JsResult<JSValue> {
+    let Ok(addr) = bun_sys::net::getsockname(bun_sys::Fd::from_native(fd as _)) else {
+        return Ok(JSValue::UNDEFINED);
+    };
+    let (bytes, port): (&[u8], u16) = if let Some(addr4) = addr.as_in4() {
+        (bun_core::bytes_of(&addr4.addr), u16::from_be(addr4.port))
+    } else if let Some(addr6) = addr.as_in6() {
+        (&addr6.addr, u16::from_be(addr6.port))
+    } else {
+        return Ok(JSValue::UNDEFINED);
+    };
+    match crate::socket::SocketAddress::init(bytes, port) {
+        Ok(address) => address.into_dto(cx.global()),
+        Err(_) => Ok(JSValue::UNDEFINED),
     }
 }

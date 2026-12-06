@@ -2,7 +2,7 @@ use bun_core::String as BunString;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, StringOrJsBytes};
 use bun_jsc::uuid::{self, UUID, UUID5, UUID7};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSGlobalObject, JSType, JSValue, JsClass as _};
+use bun_jsc::{JSGlobalObject, JSType, JSValue, JsClass as _, JsError};
 
 use crate::generated_bindgen::crypto::{EncodedUUID, UUIDEncodingOrTimestamp, UUIDTimestamp};
 use crate::node::Encoding;
@@ -16,42 +16,36 @@ impl Crypto {
         array: JsLocal<'a>,
     ) -> bindgen::Result<'a, JsLocal<'a>> {
         let global = cx.global();
-        // Web IDL's conversion to an ArrayBufferView, except that a view on shared or resizable memory is taken.
-        let view = array
-            .to_js()
-            .as_array_buffer(global)
-            .filter(|view| view.typed_array_type != JSType::ArrayBuffer);
-        if view.is_none() {
-            return Err(global
-                .throw_invalid_arguments(format_args!(
-                    "Failed to execute 'getRandomValues' on 'Crypto': 1st argument is not an ArrayBufferView."
-                ))
-                .into());
-        }
-
-        // https://w3c.github.io/webcrypto/#Crypto-method-getRandomValues accepts only integer-typed views.
-        let array_buffer = view.filter(|view| {
-            matches!(
-                view.typed_array_type,
-                JSType::Int8Array
-                    | JSType::Uint8Array
-                    | JSType::Uint8ClampedArray
-                    | JSType::Int16Array
-                    | JSType::Uint16Array
-                    | JSType::Int32Array
-                    | JSType::Uint32Array
-                    | JSType::BigInt64Array
-                    | JSType::BigUint64Array
-            )
+        // https://w3c.github.io/webcrypto/#Crypto-method-getRandomValues accepts only
+        // integer-typed views. This is an allow-list: DataView, ArrayBuffer and SharedArrayBuffer
+        // all pass `as_array_buffer` but are refused. So is a view on a shared or resizable buffer.
+        let array_buffer = array.to_js().as_array_buffer(global).filter(|buffer| {
+            !(buffer.shared || buffer.resizable)
+                && matches!(
+                    array.to_js().js_type(),
+                    JSType::Int8Array
+                        | JSType::Uint8Array
+                        | JSType::Uint8ClampedArray
+                        | JSType::Int16Array
+                        | JSType::Uint16Array
+                        | JSType::Int32Array
+                        | JSType::Uint32Array
+                        | JSType::BigInt64Array
+                        | JSType::BigUint64Array
+                )
         });
         let Some(mut array_buffer) = array_buffer else {
+            return Err(throw_refused(global, array.to_js()).into());
+        };
+
+        if array_buffer.byte_len > 65536 {
             return Err(global
                 .throw_dom_exception(
-                    bun_jsc::DOMExceptionCode::TypeMismatchError,
-                    format_args!("The data argument must be an integer-type TypedArray"),
+                    bun_jsc::DOMExceptionCode::QuotaExceededError,
+                    format_args!("The requested length exceeds 65,536 bytes"),
                 )
                 .into());
-        };
+        }
 
         bun_boringssl_sys::rand_bytes(array_buffer.byte_slice_mut());
 
@@ -81,6 +75,33 @@ impl Crypto {
     }
 }
 
+/// The order and the two buffer texts are Node's: https://github.com/nodejs/node/blob/v26.12.1/lib/internal/webidl.js#L910-L986
+#[cold]
+fn throw_refused(global: &JSGlobalObject, value: JSValue) -> JsError {
+    let view = value
+        .as_array_buffer(global)
+        .filter(|buffer| buffer.typed_array_type != JSType::ArrayBuffer);
+    let Some(view) = view else {
+        return global.throw_invalid_arguments(format_args!(
+            "Failed to execute 'getRandomValues' on 'Crypto': 1st argument is not an ArrayBufferView."
+        ));
+    };
+    if view.shared {
+        return global.throw_invalid_arguments(format_args!(
+            "Failed to execute 'getRandomValues' on 'Crypto': 1st argument is a view on a SharedArrayBuffer, which is not allowed."
+        ));
+    }
+    if view.resizable {
+        return global.throw_invalid_arguments(format_args!(
+            "Failed to execute 'getRandomValues' on 'Crypto': 1st argument is backed by a resizable ArrayBuffer, which is not allowed."
+        ));
+    }
+    global.throw_dom_exception(
+        bun_jsc::DOMExceptionCode::TypeMismatchError,
+        format_args!("The data argument must be an integer-type TypedArray"),
+    )
+}
+
 pub(crate) fn timing_safe_equal<'a>(
     heap: &JsHeap<'a>,
     buf1: &[u8],
@@ -94,6 +115,12 @@ pub(crate) fn timing_safe_equal<'a>(
     }
 
     Ok(bun_boringssl::c::constant_time_eq(buf1, buf2))
+}
+
+/// `random_get` of `node:wasi`, whose memory can be shared or resizable.
+pub(crate) fn fill_random<'a>(heap: &JsHeap<'a>, view: JsLocal<'a, bindgen::BufferSource>) {
+    // SAFETY: nothing else borrows the bytes of the one argument.
+    unsafe { view.with_bytes_mut(heap, bun_boringssl_sys::rand_bytes) }
 }
 
 fn encoding_from_label<'a>(heap: &JsHeap<'a>, label: &[u8]) -> bindgen::Result<'a, Encoding> {

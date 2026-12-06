@@ -177,6 +177,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     bun_http::async_http::load_env(vm.log, vm.env_loader());
     vm.load_extra_env();
     vm.is_main_thread.set(true);
+    vm.suppress_fatal_uncaught.set(true);
     jsc::virtual_machine::IS_MAIN_THREAD_VM.set(true);
 
     // Declaration order matters: `_api_lock` is bound before `pt` so LIFO drop

@@ -17,10 +17,6 @@ interface Case {
   strict: boolean;
   /** Whether assert.deepEqual(a, b) should succeed. */
   loose: boolean;
-  /** Set when Bun disagrees with `strict`; the text says what Bun does instead. */
-  strictBug?: string;
-  /** Set when Bun disagrees with `loose`; the text says what Bun does instead. */
-  looseBug?: string;
 }
 
 const sym = Symbol("shared");
@@ -120,27 +116,25 @@ const secretCryptoKey = (
 
 const cases: Case[] = [
   // Loose mode compares primitives with ==, strict mode with Object.is.
-  { name: "0 and -0", a: () => 0, b: () => -0, strict: false, loose: true, looseBug: "reports not equal" },
+  { name: "0 and -0", a: () => 0, b: () => -0, strict: false, loose: true },
   { name: "NaN and NaN", a: () => NaN, b: () => NaN, strict: true, loose: true },
-  { name: "[0] and [-0]", a: () => [0], b: () => [-0], strict: false, loose: true, looseBug: "reports not equal" },
-  { name: "'1' and 1", a: () => "1", b: () => 1, strict: false, loose: true, looseBug: "reports not equal" },
-  { name: "['1'] and [1]", a: () => ["1"], b: () => [1], strict: false, loose: true, looseBug: "reports not equal" },
+  { name: "[0] and [-0]", a: () => [0], b: () => [-0], strict: false, loose: true },
+  { name: "'1' and 1", a: () => "1", b: () => 1, strict: false, loose: true },
+  { name: "['1'] and [1]", a: () => ["1"], b: () => [1], strict: false, loose: true },
   {
     name: "'+00000000' and false",
     a: () => "+00000000",
     b: () => false,
     strict: false,
     loose: true,
-    looseBug: "reports not equal",
   },
-  { name: "'' and false", a: () => "", b: () => false, strict: false, loose: true, looseBug: "reports not equal" },
+  { name: "'' and false", a: () => "", b: () => false, strict: false, loose: true },
   {
     name: "null and undefined",
     a: () => null,
     b: () => undefined,
     strict: false,
     loose: true,
-    looseBug: "reports not equal",
   },
   {
     name: "{ a: -0 } and { a: 0 }",
@@ -148,9 +142,8 @@ const cases: Case[] = [
     b: () => ({ a: 0 }),
     strict: false,
     loose: true,
-    looseBug: "reports not equal",
   },
-  { name: "1n and 1", a: () => 1n, b: () => 1, strict: false, loose: true, looseBug: "reports not equal" },
+  { name: "1n and 1", a: () => 1n, b: () => 1, strict: false, loose: true },
   { name: "new String('a') and 'a'", a: () => new String("a"), b: () => "a", strict: false, loose: false },
   { name: "two boxed equal strings", a: () => new String("a"), b: () => new String("a"), strict: true, loose: true },
   { name: "two boxed equal numbers", a: () => new Number(1), b: () => new Number(1), strict: true, loose: true },
@@ -178,7 +171,6 @@ const cases: Case[] = [
     b: () => new String("test"),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
   {
     name: "a boxed string with an out-of-range indexed own property",
@@ -190,7 +182,6 @@ const cases: Case[] = [
     b: () => new String("ab"),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
 
   // Undefined-valued and missing properties. Both modes compare own key counts.
@@ -200,7 +191,6 @@ const cases: Case[] = [
     b: () => ({ a: undefined }),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
   {
     name: "{ a: undefined } and { b: undefined }",
@@ -208,7 +198,6 @@ const cases: Case[] = [
     b: () => ({ b: undefined }),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
   {
     name: "{ a: { b: undefined } } and { a: {} }",
@@ -216,7 +205,6 @@ const cases: Case[] = [
     b: () => ({ a: {} }),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
   {
     name: "[1] and [1, undefined]",
@@ -224,7 +212,6 @@ const cases: Case[] = [
     b: () => [1, undefined],
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
   {
     name: "a hole and an explicit undefined",
@@ -232,7 +219,6 @@ const cases: Case[] = [
     b: () => [undefined, 1],
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
 
   // Prototypes.
@@ -416,7 +402,6 @@ const cases: Case[] = [
     b: () => Object.create({ z: 1 }, { constructor: { value: Object, enumerable: true } }),
     strict: true,
     loose: true,
-    looseBug: "reports not equal",
   },
   {
     name: "own constructor: Uint8Array on objects with different prototypes",
@@ -492,7 +477,6 @@ const cases: Case[] = [
     b: () => Object.create({ [Symbol.toStringTag]: "X" }),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
   {
     name: "Object.create({ x: 1 }) and { x: 1 }",
@@ -542,7 +526,6 @@ const cases: Case[] = [
     b: () => withHiddenProperty({}, "x", 1),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
   {
     name: "an own __proto__ and another key",
@@ -571,7 +554,6 @@ const cases: Case[] = [
     b: () => Object.setPrototypeOf(new String("a"), null),
     strict: false,
     loose: true,
-    looseBug: "throws a TypeError",
   },
   {
     name: "new Number(1) and Object.create(Number.prototype)",
@@ -593,7 +575,6 @@ const cases: Case[] = [
     b: () => new Promise(() => {}),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
 
   // Symbol keys: compared in strict mode, ignored in loose mode.
@@ -603,7 +584,6 @@ const cases: Case[] = [
     b: () => ({}),
     strict: false,
     loose: true,
-    looseBug: "reports not equal",
   },
   {
     name: "two objects sharing a symbol key",
@@ -618,7 +598,6 @@ const cases: Case[] = [
     b: () => Object.defineProperty({}, sym, { value: 1, enumerable: false }),
     strict: false,
     loose: true,
-    looseBug: "reports not equal",
   },
   {
     name: "[1] and an array with a symbol key",
@@ -626,7 +605,6 @@ const cases: Case[] = [
     b: () => Object.assign([1], { [sym]: 1 }),
     strict: false,
     loose: true,
-    looseBug: "reports not equal",
   },
   {
     name: "typed arrays differing only in a symbol property",
@@ -641,7 +619,6 @@ const cases: Case[] = [
     b: () => ({ [Symbol("s")]: 1 }),
     strict: false,
     loose: true,
-    looseBug: "reports not equal",
   },
 
   // Only own enumerable properties participate.
@@ -681,7 +658,6 @@ const cases: Case[] = [
     b: () => new Date(0),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
 
   // RegExp.
@@ -693,7 +669,6 @@ const cases: Case[] = [
     b: () => /a/g,
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
 
   // Error.
@@ -759,7 +734,6 @@ const cases: Case[] = [
     b: () => Object.assign(new Error("x"), { cause: 1 }),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
 
   // Map and Set.
@@ -807,7 +781,6 @@ const cases: Case[] = [
     b: () => new Map(),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
   {
     name: "sets holding deep-equal objects",
@@ -827,7 +800,6 @@ const cases: Case[] = [
     b: () => new WeakMap(),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
   {
     name: "two empty WeakSets",
@@ -835,7 +807,6 @@ const cases: Case[] = [
     b: () => new WeakSet(),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
   {
     name: "a WeakMap and a WeakSet",
@@ -843,7 +814,6 @@ const cases: Case[] = [
     b: () => new WeakSet(),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
 
   // Typed arrays and buffers.
@@ -911,7 +881,6 @@ const cases: Case[] = [
     b: () => new DataView(new ArrayBuffer(2)),
     strict: true,
     loose: true,
-    looseBug: "reports not equal",
   },
   {
     name: "a Buffer and a Uint8Array with the same bytes",
@@ -926,7 +895,6 @@ const cases: Case[] = [
     b: () => new Uint8Array([1]),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
   {
     name: "an empty typed array with an extra own property",
@@ -934,7 +902,6 @@ const cases: Case[] = [
     b: () => new Uint8Array(0),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
   {
     name: "two views over the same ArrayBuffer, one with an extra own property",
@@ -942,7 +909,6 @@ const cases: Case[] = [
     b: () => new Uint8Array(sharedArrayBuffer),
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
   {
     // Strict mode compares the bytes; the property walk would see both as NaN and accept them.
@@ -961,7 +927,6 @@ const cases: Case[] = [
     b: () => [1],
     strict: false,
     loose: false,
-    looseBug: "reports equal",
   },
   { name: "arrays of different length", a: () => [1, 2], b: () => [1], strict: false, loose: false },
   { name: "'a' and ['a']", a: () => "a", b: () => ["a"], strict: false, loose: false },
@@ -1167,17 +1132,14 @@ function caught(fn: () => void): (Error & { code?: string }) | null {
 function describeMatrix(
   suite: string,
   mode: "strict" | "loose",
-  bugField: "strictBug" | "looseBug",
   equal: (actual: unknown, expected: unknown) => void,
   notEqual: (actual: unknown, expected: unknown) => void,
 ) {
   describe(suite, () => {
     for (const testCase of cases) {
       const expected = testCase[mode];
-      const bug = testCase[bugField];
       const label = `${expected ? "accepts" : "rejects"} ${testCase.name}`;
-      const run = bug ? test.failing : test;
-      run(bug ? `${label} (Bun ${bug})` : label, () => {
+      test(label, () => {
         const error = caught(() => equal(testCase.a(), testCase.b()));
         if (expected) {
           expect(error?.message ?? null).toBeNull();
@@ -1190,14 +1152,13 @@ function describeMatrix(
   });
 }
 
-describeMatrix("assert.deepStrictEqual", "strict", "strictBug", assert.deepStrictEqual, assert.notDeepStrictEqual);
-describeMatrix("assert.deepEqual", "loose", "looseBug", assert.deepEqual, assert.notDeepEqual);
+describeMatrix("assert.deepStrictEqual", "strict", assert.deepStrictEqual, assert.notDeepStrictEqual);
+describeMatrix("assert.deepEqual", "loose", assert.deepEqual, assert.notDeepEqual);
 
 describe("util.isDeepStrictEqual", () => {
   for (const testCase of cases) {
     const label = `${testCase.name} is ${testCase.strict ? "" : "not "}deep-strict-equal`;
-    const run = testCase.strictBug ? test.failing : test;
-    run(testCase.strictBug ? `${label} (Bun ${testCase.strictBug})` : label, () => {
+    test(label, () => {
       expect(util.isDeepStrictEqual(testCase.a(), testCase.b())).toBe(testCase.strict);
     });
   }
@@ -1416,4 +1377,76 @@ describe("AssertionError", () => {
     const error = caught(() => assert.deepStrictEqual(1, 2, custom));
     expect(error).toBe(custom);
   });
+});
+
+describe.each(["deepStrictEqual", "deepEqual", "partialDeepStrictEqual"] as const)("%s", method => {
+  function isEqual(actual: unknown, expected: unknown) {
+    const unequal = new Error();
+    try {
+      assert[method](actual, expected, unequal);
+      return true;
+    } catch (error) {
+      if (error !== unequal) throw error;
+      return false;
+    }
+  }
+
+  test("a cycle that closes at another place", () => {
+    function tree(parentOf: (root: object, kid: object) => object) {
+      const root: any = { name: "root", kids: [{ name: "kid" }] };
+      root.kids[0].parent = parentOf(root, root.kids[0]);
+      return root;
+    }
+    const toRoot = (root: object) => root;
+    const toKid = (_: object, kid: object) => kid;
+    expect([
+      isEqual(tree(toRoot), tree(toRoot)),
+      isEqual(tree(toKid), tree(toKid)),
+      isEqual(tree(toRoot), tree(toKid)),
+      isEqual(tree(toKid), tree(toRoot)),
+    ]).toEqual([true, true, method === "partialDeepStrictEqual", method === "partialDeepStrictEqual"]);
+  });
+});
+
+test.each(["deepStrictEqual", "deepEqual"] as const)("%s compares the items that are not enumerable", method => {
+  const hide = (array: unknown[], index: number, value: unknown) =>
+    Object.defineProperty(array, index, { value, enumerable: false });
+  const behindGetter = (value: unknown) => hide(Object.defineProperty([0, 0], 0, { get: () => 1 }), 1, value);
+  const inProxy = (value: unknown) => new Proxy(hide([0], 0, value), {});
+  assert[method](behindGetter(1), behindGetter(1));
+  assert[method](inProxy(1), inProxy(1));
+  expect(() => assert[method](behindGetter(1), behindGetter(2))).toThrow(assert.AssertionError);
+  expect(() => assert[method](inProxy(1), inProxy(2))).toThrow(assert.AssertionError);
+  expect(() => assert[method]([, ,], hide([, ,], 0, 1))).toThrow(assert.AssertionError);
+});
+
+test("partialDeepStrictEqual pairs the entries that are in the same order", () => {
+  assert.partialDeepStrictEqual(new Set([{}, [], [1]]), new Set([[], [1]]));
+  assert.partialDeepStrictEqual(new Map([{}, [], [1]].map(key => [key, 0])), new Map([[], [1]].map(key => [key, 0])));
+});
+
+test("partialDeepStrictEqual accepts a cycle when both sides come back", () => {
+  function pair(backOf: (first: object, second: object) => object) {
+    const first: any = { name: "a" };
+    const second: any = { name: "a", next: first };
+    first.next = second;
+    second.back = backOf(first, second);
+    first.back = first;
+    return first;
+  }
+  assert.partialDeepStrictEqual(
+    pair(first => first),
+    pair((_, second) => second),
+  );
+
+  const loop: any = {};
+  loop.a = loop.b = loop;
+  expect(() => assert.partialDeepStrictEqual(loop, { a: { b: { a: {} } } })).toThrow(assert.AssertionError);
+});
+
+test("partialDeepStrictEqual gives an entry the first one that contains it", () => {
+  const actual = () => [{ a: 1 }, { a: 1, b: 2 }, { c: 1 }];
+  const expected = () => [{ c: 1 }, { a: 1 }, { a: 1, b: 2 }];
+  assert.partialDeepStrictEqual(new Set(actual()), new Set(expected()));
+  assert.partialDeepStrictEqual(new Map(actual().map(key => [key, 0])), new Map(expected().map(key => [key, 0])));
 });

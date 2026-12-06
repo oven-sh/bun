@@ -21,6 +21,7 @@
 #pragma once
 
 #include "DOMURL.h"
+#include "JSDOMCastThisValue.h"
 #include "JSDOMInterface.h"
 
 namespace WebCore {
@@ -35,6 +36,7 @@ public:
 
     static JSC::JSObject* createPrototype(JSC::VM&, JSDOMGlobalObject&);
     static JSC::JSValue getConstructor(JSC::VM&, const JSC::JSGlobalObject*);
+    static JSC::EncodedJSValue throwReceiverError(JSC::JSGlobalObject*, JSC::ThrowScope&, ReceiverUse, StringView member);
 
     mutable JSC::WriteBarrier<JSC::Unknown> m_searchParams;
     // The last JSString handed out for href/toString/toJSON, or the constructor's argument when the URL was already

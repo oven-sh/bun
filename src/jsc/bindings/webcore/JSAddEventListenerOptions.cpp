@@ -50,6 +50,9 @@ template<> AddEventListenerOptions convertDictionary<AddEventListenerOptions>(JS
     // reach. See AddEventListenerOptions::resistStopPropagation.
     convertDictionaryMember<IDLBoolean>(lexicalGlobalObject, *object, builtinNames(vm).kResistStopPropagationPrivateName(), result.resistStopPropagation);
     RETURN_IF_EXCEPTION(throwScope, {});
+    JSValue weakOwner = object->get(&lexicalGlobalObject, builtinNames(vm).kWeakHandlerPrivateName());
+    RETURN_IF_EXCEPTION(throwScope, {});
+    result.weakOwner = weakOwner.getObject();
     return result;
 }
 

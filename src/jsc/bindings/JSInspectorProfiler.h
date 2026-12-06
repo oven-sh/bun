@@ -10,3 +10,5 @@ JSC_DECLARE_HOST_FUNCTION(jsFunction_isCPUProfilerRunning);
 JSC_DECLARE_HOST_FUNCTION(jsFunction_startPreciseCoverage);
 JSC_DECLARE_HOST_FUNCTION(jsFunction_stopPreciseCoverage);
 JSC_DECLARE_HOST_FUNCTION(jsFunction_collectPreciseCoverage);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_startV8Coverage);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_collectV8Coverage);

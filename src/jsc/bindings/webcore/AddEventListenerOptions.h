@@ -48,6 +48,8 @@ struct AddEventListenerOptions : EventListenerOptions {
     // modules, mirroring Node.js's kResistStopPropagation: a listener registered
     // with it still runs after another listener called stopImmediatePropagation().
     bool resistStopPropagation { false };
+    // Node.js's kWeakHandler: the listener lives only as long as this object does. The options object roots it during the call.
+    JSC::JSObject* weakOwner { nullptr };
 };
 
 } // namespace WebCore

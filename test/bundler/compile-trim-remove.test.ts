@@ -22,9 +22,12 @@ const parts: { remove: string; text: string; whole: string; cut: string }[] = [
     text: `console.log("started");
 const { dlopen, suffix } = await import("bun:ffi");
 console.log(typeof dlopen, typeof suffix);
-try { console.log(typeof dlopen(process.env.LIBC!, { ${getpid}: { returns: "int" } }).symbols.${getpid}()); } catch (error) { (${told})(error); }`,
-    whole: "started\nfunction string\nnumber\n",
-    cut: "started\nfunction string\nERR_FEATURE_REMOVED true\n",
+try { console.log(typeof dlopen(process.env.LIBC!, { ${getpid}: { returns: "int" } }).symbols.${getpid}()); } catch (error) { (${told})(error); }
+const ffi = await import("node:ffi");
+console.log(typeof ffi.dlopen, typeof ffi.getInt8);
+try { console.log(typeof ffi.dlopen(process.env.LIBC!, { ${getpid}: { return: "i32" } }).functions.${getpid}()); } catch (error) { (${told})(error); }`,
+    whole: "started\nfunction string\nnumber\nfunction function\nnumber\n",
+    cut: "started\nfunction string\nERR_FEATURE_REMOVED true\nfunction function\nERR_FEATURE_REMOVED true\n",
   },
   {
     remove: "native-addons",

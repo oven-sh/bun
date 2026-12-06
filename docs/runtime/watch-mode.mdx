@@ -32,7 +32,26 @@ To type check before every restart, add [`--check`](/runtime/check#watch-mode). 
 bun --watch --check index.tsx
 ```
 
-In `--watch` mode, Bun keeps track of all imported files and watches them for changes. When a file changes, Bun restarts the process with the same CLI arguments and environment variables as the initial run. If Bun crashes, `--watch` attempts to restart the process.
+In `--watch` mode, Bun keeps track of all imported files (excluding those in `node_modules`) and watches them for changes. When a file changes, Bun runs your code again with the same CLI arguments and environment variables as the initial run, and reads `.env` files and `bunfig.toml` again.
+
+Like `node --watch`, `bun --watch <file>` runs the file in a child process, a new one for each run, and prints what it is doing:
+
+```txt
+Completed running '/app/index.tsx'. Waiting for file changes before restarting...
+Change detected in '/app/index.tsx'
+Restarting '/app/index.tsx'
+```
+
+When the program ends, whether it finishes, calls `process.exit()`, throws an uncaught error or crashes, Bun waits for the next change. A program that is still starting or about to end gets a moment to finish before a restart.
+
+| Flag                           | Effect                                                                         |
+| ------------------------------ | ------------------------------------------------------------------------------ |
+| `--watch-path=<path>`          | Watch this file or directory instead of the imported files. Implies `--watch`. |
+| `--watch-preserve-output`      | Do not clear the terminal on restart. Same as `--no-clear-screen`.             |
+| `--watch-kill-signal=<signal>` | The signal that ends the previous run. Defaults to `SIGTERM`.                  |
+| `--env-file=<file>`            | Also restart when this file changes.                                           |
+
+`bun test --watch`, `bun build --watch` and `bun --watch --check` do not use a child process. They restart in place, right after a change.
 
 <Note>
 
@@ -83,9 +102,9 @@ bun --watch test
 </Note>
 
 <Note>
-  Before each restart, `bun run --watch` runs the handlers your script registered for the kill signal. The default is
-  `SIGTERM`, matching the signal Node.js sends its watched process. Use **`--watch-kill-signal`** to pick a different
-  signal, e.g. `bun --watch --watch-kill-signal SIGINT index.ts`.
+  Before each restart, `bun run --watch` sends the kill signal to your script and waits for it to exit. If a handler
+  keeps the script alive for more than 2 seconds, Bun ends it with `SIGKILL`. The default is `SIGTERM`, as in Node.js.
+  Use **`--watch-kill-signal`** to pick a different signal, e.g. `bun --watch --watch-kill-signal SIGINT index.ts`.
 </Note>
 
 ---

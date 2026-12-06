@@ -25,7 +25,8 @@ enum class UpdateResult {
 enum class AuthTagState {
     AuthTagUnknown,
     AuthTagKnown,
-    AuthTagPassedToOpenSSL
+    AuthTagPassedToOpenSSL,
+    AuthTagComputed
 };
 
 class JSCipher final : public JSC::JSDestructibleObject {
@@ -114,6 +115,7 @@ public:
     std::optional<uint32_t> m_authTagLen;
     char m_authTag[EVP_GCM_TLS_TAG_LEN];
     bool m_pendingAuthFailed;
+    bool m_hasOneShotUpdate { false };
     int32_t m_maxMessageSize;
     size_t m_sizeForGC { 0 };
 

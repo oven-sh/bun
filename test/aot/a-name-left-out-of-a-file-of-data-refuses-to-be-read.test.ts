@@ -96,8 +96,8 @@ const programs: Record<string, [text: string, underBun: string, compiled: string
   ],
   "the printers do not throw: util.inspect says <uninitialized>, console.log says undefined": [
     `import { inspect } from "node:util";\nimport { a } from "./rows.json";\n${byEval}const onOneLine = text => text.replace(/\\s+/g, " ");\nconsole.log(a, onOneLine(inspect(got)));\nconsole.log(a, onOneLine(Bun.inspect(got)));\n`,
-    "1 Module <[Object: null prototype] {}> [Module] { a: 1, b: 2, c: [ 3 ], default: { a: 1, b: 2, c: [ 3 ] } }\n1 Module { a: 1, b: 2, c: [ 3 ], default: { a: 1, b: 2, c: [ 3 ], }, }",
-    "1 Module <[Object: null prototype] {}> [Module] { a: 1, b: <uninitialized>, c: <uninitialized>, default: { a: 1, b: 2, c: [ 3 ] } }\n1 Module { a: 1, b: undefined, c: undefined, default: { a: 1, b: 2, c: [ 3 ], }, }",
+    "1 [Module: null prototype] { a: 1, b: 2, c: [ 3 ], default: { a: 1, b: 2, c: [ 3 ] } }\n1 Module { a: 1, b: 2, c: [ 3 ], default: { a: 1, b: 2, c: [ 3 ], }, }",
+    "1 [Module: null prototype] { a: 1, b: <uninitialized>, c: <uninitialized>, default: { a: 1, b: 2, c: [ 3 ] } }\n1 Module { a: 1, b: undefined, c: undefined, default: { a: 1, b: 2, c: [ 3 ], }, }",
   ],
   "the way out that the error names": [
     `import { a, b } from "./rows.json";\n${attempt}${byEval}console.log(a, b, attempt(() => got.b), attempt(() => got.c));\n`,

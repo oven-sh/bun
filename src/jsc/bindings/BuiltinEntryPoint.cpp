@@ -15,6 +15,10 @@ enum class BuiltinEntryPoint : uint8_t {
     Html = 0,
     // `bun bake`: src/js/internal/bake.ts
     Bake = 1,
+    // `bun inspect`: src/js/internal/debugger/inspect.ts
+    NodeInspect = 2,
+    // A node:worker_threads Worker whose script is no file to load: src/js/internal/worker/entry.ts
+    NodeWorker = 3,
 };
 
 // Runs the default export of a built-in module as the program, instead of a user file.
@@ -23,7 +27,13 @@ extern "C" JSPromise* Bun__loadBuiltinEntryPoint(Zig::GlobalObject* globalObject
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto id = entryPoint == BuiltinEntryPoint::Bake ? InternalModuleRegistry::InternalBake : InternalModuleRegistry::InternalHtml;
+    auto id = InternalModuleRegistry::InternalHtml;
+    if (entryPoint == BuiltinEntryPoint::Bake)
+        id = InternalModuleRegistry::InternalBake;
+    else if (entryPoint == BuiltinEntryPoint::NodeInspect)
+        id = InternalModuleRegistry::InternalDebuggerInspect;
+    else if (entryPoint == BuiltinEntryPoint::NodeWorker)
+        id = InternalModuleRegistry::InternalWorkerEntry;
     JSValue module = DeclaredModuleLoad::requireForCommandLine(globalObject, id);
     if (scope.exception()) [[unlikely]] {
         return JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
@@ -35,6 +45,7 @@ extern "C" JSPromise* Bun__loadBuiltinEntryPoint(Zig::GlobalObject* globalObject
     }
 
     MarkedArgumentBuffer args;
+    globalObject->resetAsyncContextAtEventLoop(vm);
     JSValue result = JSC::call(globalObject, moduleObject, args, "Failed to load the built-in entry point"_s);
     if (scope.exception()) [[unlikely]] {
         return JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);

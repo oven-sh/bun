@@ -70,12 +70,17 @@ WebWorker* WebWorker__create(
     bool defaultExecArgv,
     StringImpl** execArgvPtr,
     size_t execArgvLen,
+    const BunString* nodeOptions,
+    const BunString* useSystemCAVariable,
     BunString* preloadModulesPtr,
     size_t preloadModulesLen);
 // Raise a TerminationException in the worker VM at its next safepoint and wake its loop. Parent thread.
 void WebWorker__requestTermination(WebWorker*);
 // Toggle the keep-alive this worker holds on the parent event loop. Parent thread.
 void WebWorker__setRef(WebWorker*, bool);
+bool WebWorker__hasRef(WebWorker*);
+void WebWorker__requestInterrupt(WebWorker*);
+bool WebWorker__eventLoopUtilization(WebWorker*, double* idle, double* active);
 // Release that keep-alive. Parent thread.
 void WebWorker__releaseParentPollRef(WebWorker*);
 // Block until the OS thread has exited. Parent thread, after the worker reported destroyed or was
@@ -129,8 +134,7 @@ ExceptionOr<void> WorkerMessagingProxy::startWorkerGlobalScope(const String& scr
     // Constructed on a context whose active objects were already stopped: the Worker was stopped
     // at birth (suspendIfNeeded -> stop -> terminate) and there is nothing to start.
     if (m_askedToTerminate) {
-        m_state.store(State::Closed);
-        m_scriptExecutionContext = nullptr;
+        closeWithoutWorkerGlobalScope();
         return {};
     }
 
@@ -158,6 +162,8 @@ ExceptionOr<void> WorkerMessagingProxy::startWorkerGlobalScope(const String& scr
     bool errorIsInvalidExecArgv = false;
     BunString name = Bun::toString(m_options.name);
     BunString url = Bun::toString(scriptURL);
+    BunString nodeOptions = Bun::toString(m_options.nodeOptions ? *m_options.nodeOptions : emptyString());
+    BunString useSystemCA = Bun::toString(m_options.env ? m_options.env->get("NODE_USE_SYSTEM_CA"_s) : emptyString());
     m_workerThread.reset(WebWorker__create(
         this,
         WebCore::clientData(m_scriptExecutionContext->vm())->bunVM,
@@ -176,6 +182,8 @@ ExceptionOr<void> WorkerMessagingProxy::startWorkerGlobalScope(const String& scr
         !m_options.execArgv.has_value(),
         execArgv.data(),
         execArgv.size(),
+        m_options.nodeOptions ? &nodeOptions : nullptr,
+        m_options.env ? &useSystemCA : nullptr,
         preloadModules.begin(),
         preloadModules.size()));
     m_options.preloadModules.clear();
@@ -188,6 +196,12 @@ ExceptionOr<void> WorkerMessagingProxy::startWorkerGlobalScope(const String& scr
     return {};
 }
 
+void WorkerMessagingProxy::closeWithoutWorkerGlobalScope()
+{
+    m_state.store(State::Closed);
+    m_scriptExecutionContext = nullptr;
+}
+
 void WorkerMessagingProxy::terminateWorkerGlobalScope()
 {
     if (m_askedToTerminate)
@@ -197,11 +211,27 @@ void WorkerMessagingProxy::terminateWorkerGlobalScope()
         WebWorker__requestTermination(m_workerThread.get());
 }
 
+bool WorkerMessagingProxy::eventLoopUtilization(double& idle, double& active)
+{
+    return m_workerThread && !isClosingOrClosed() && WebWorker__eventLoopUtilization(m_workerThread.get(), &idle, &active);
+}
+
 void WorkerMessagingProxy::setKeepAlive(bool keepAlive)
 {
     if (m_askedToTerminate || !m_workerThread)
         return;
     WebWorker__setRef(m_workerThread.get(), keepAlive);
+}
+
+bool WorkerMessagingProxy::keepsParentAlive() const
+{
+    return m_workerThread && WebWorker__hasRef(m_workerThread.get());
+}
+
+void WorkerMessagingProxy::requestInterrupt()
+{
+    if (m_workerThread)
+        WebWorker__requestInterrupt(m_workerThread.get());
 }
 
 void WorkerMessagingProxy::workerObjectDestroyed()
@@ -343,10 +373,18 @@ static bool drainInbox(WorkerMessagingProxy::MessageInbox& inbox, Zig::GlobalObj
             if (scope.exception()) [[unlikely]] {
                 if (vm.hasPendingTerminationException())
                     return false;
+                JSValue error = scope.exception()->value();
                 scope.clearException();
-                dispatch(MessageEvent::create(eventNames().messageerrorEvent, MessageEvent::Init { {}, jsNull() }, MessageEvent::IsTrusted::Yes));
-            } else
+                auto errorEvent = MessageEvent::create(eventNames().messageerrorEvent, MessageEvent::Init { {}, jsNull() }, MessageEvent::IsTrusted::Yes);
+                errorEvent->setNodeValue(error);
+                dispatch(errorEvent);
+                errorEvent->setNodeValue({});
+                ensureStillAliveHere(error);
+            } else {
+                event->event->setNodeValue(event->event->cachedData().getValue());
                 dispatch(event->event);
+                event->event->setNodeValue({});
+            }
             bool terminating = globalObject.drainMicrotasks();
             RETURN_IF_EXCEPTION(scope, false);
             if (terminating)
@@ -546,6 +584,26 @@ void WorkerMessagingProxy::postOutOfMemoryErrorToWorkerObject()
             break;
         case WorkerOptions::Kind::Node:
             init.error = JSC::createOutOfMemoryError(context.globalObject(), limit);
+            break;
+        }
+        workerObject->dispatchEvent(ErrorEvent::create(eventNames().errorEvent, init, EventIsTrusted::Yes));
+    });
+}
+
+void WorkerMessagingProxy::postHeapSizeLimitErrorToWorkerObject()
+{
+    ScriptExecutionContext::postTaskTo(m_loaderContextIdentifier, [protectedThis = Ref { *this }](ScriptExecutionContext& context) {
+        RefPtr workerObject = protectedThis->m_workerObject;
+        if (!workerObject)
+            return;
+        constexpr auto message = "Worker terminated due to reaching memory limit: JS heap out of memory"_s;
+        ErrorEvent::Init init;
+        switch (protectedThis->m_options.kind) {
+        case WorkerOptions::Kind::Web:
+            init.message = makeString("RangeError: "_s, message);
+            break;
+        case WorkerOptions::Kind::Node:
+            init.error = Bun::createError(context.globalObject(), Bun::ErrorCode::ERR_WORKER_OUT_OF_MEMORY, message);
             break;
         }
         workerObject->dispatchEvent(ErrorEvent::create(eventNames().errorEvent, init, EventIsTrusted::Yes));

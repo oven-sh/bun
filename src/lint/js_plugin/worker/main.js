@@ -209,7 +209,8 @@ function fileOfPlugin(directory, specifier) {
     try {
       file = Bun.resolveSync(wanted, directory);
     } catch {
-      throw error;
+      // The error names the file that "main" names.
+      throw error.requestPath === wanted ? new Error(`Cannot find module '${wanted}'`) : error;
     }
   }
   // `fs` is what it is called.

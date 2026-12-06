@@ -32,6 +32,7 @@
 #include "JavaScriptCore/StackFrame.h"
 #include "JavaScriptCore/VM.h"
 #include "ZigGlobalObject.h"
+#include "JSDOMException.h"
 #include "helpers.h"
 #include "JavaScriptCore/JSObjectInlines.h"
 
@@ -42,6 +43,7 @@
 #include "wtf/text/StringToIntegerConversion.h"
 
 #include "ErrorStackFrame.h"
+#include "NodeCommandLine.h"
 #include "ErrorStackTrace.h"
 #include "ObjectBindings.h"
 
@@ -278,6 +280,8 @@ public:
 
     WTF::StringView stack;
     unsigned int offset = 0;
+    // As `node`, the frame of an anonymous function has no parentheses.
+    bool acceptsBareLocations = false;
 
     V8StackTraceIterator(WTF::StringView stack_)
         : stack(stack_)
@@ -319,7 +323,8 @@ public:
         if (openingParentheses != WTF::notFound)
             openingParentheses++;
 
-        if (openingParentheses == WTF::notFound || closingParentheses == WTF::notFound) {
+        bool isBare = openingParentheses == WTF::notFound || closingParentheses == WTF::notFound;
+        if (isBare) {
             // Special case: "unknown" frames don't have parentheses but are valid
             // These appear in stack traces from certain error paths
             if (line == "unknown"_s) {
@@ -329,11 +334,16 @@ public:
             }
 
             // For any other frame without parentheses, terminate parsing as before
-            offset = stack.length();
-            return false;
+            if (!acceptsBareLocations) {
+                offset = stack.length();
+                return false;
+            }
+            frame.isAsync = line.startsWith("async "_s);
+            if (frame.isAsync)
+                line = line.substring(6);
         }
 
-        auto lineInner = StringView_slice(line, openingParentheses + 1, closingParentheses);
+        auto lineInner = isBare ? line : StringView_slice(line, openingParentheses + 1, closingParentheses);
 
         {
             auto marker1 = 0;
@@ -405,6 +415,9 @@ public:
             }
         }
     done_block:
+
+        if (isBare)
+            return true;
 
         StringView functionName = line.substring(0, openingParentheses - 1);
 
@@ -531,7 +544,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
         except.type = 8;
     }
     if (except.type == SYNTAX_ERROR_CODE) {
-        except.message = Bun::toStringRef(err->sanitizedMessageString(global));
+        except.message = Bun::toStringRef(Bun::sanitizedErrorMessage(global, err));
     } else {
         // This one intentionally calls getters.
         JSC::JSValue message = obj->getIfPropertyExists(global, vm.propertyNames->message);
@@ -545,7 +558,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
             if (!scope.clearExceptionExceptTermination()) [[unlikely]]
                 return;
         } else {
-            except.message = Bun::toStringRef(err->sanitizedMessageString(global));
+            except.message = Bun::toStringRef(Bun::sanitizedErrorMessage(global, err));
         }
     }
 
@@ -553,7 +566,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
         return;
     }
 
-    except.name = Bun::toStringRef(err->sanitizedNameString(global));
+    except.name = Bun::toStringRef(Bun::sanitizedErrorName(global, err));
     if (!scope.clearExceptionExceptTermination()) [[unlikely]] {
         return;
     }
@@ -637,6 +650,14 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
                 if (!stack.isEmpty()) {
 
                     V8StackTraceIterator iterator(stack);
+                    if (Bun__pretendsToBeNode) [[unlikely]] {
+                        String message = except.message.toWTFString();
+                        String header = message.isEmpty() ? except.name.toWTFString() : tryMakeString(": "_s, message);
+                        if (auto start = stack.find(header); start < stack.find('\n') && StringView(stack).substring(start + header.length()).startsWith("\n    at "_s)) {
+                            iterator.offset = start + header.length();
+                            iterator.acceptsBareLocations = true;
+                        }
+                    }
                     const uint8_t frame_count = except.stack.frames_cap;
 
                     except.stack.frames_len = 0;

@@ -68,6 +68,7 @@ pub const BASE_PATH: &[u8] = build_options::BASE_PATH;
 pub const ENABLE_LOGS: bool = build_options::ENABLE_LOGS;
 pub const ENABLE_ASAN: bool = build_options::ENABLE_ASAN;
 pub const ENABLE_FUZZILLI: bool = build_options::ENABLE_FUZZILLI;
+pub const ENABLE_FFI: bool = build_options::ENABLE_FFI;
 pub const ENABLE_TINYCC: bool = build_options::ENABLE_TINYCC;
 
 // TYPE_ONLY: bun_semver::Version moves to bun_core (move-in pass).
@@ -108,7 +109,7 @@ impl OperatingSystem {
     }
 
     /// same format as `process.platform`
-    pub(crate) const fn name_string(self) -> &'static str {
+    pub const fn name_string(self) -> &'static str {
         match self {
             Self::Mac => "darwin",
             Self::Linux => "linux",
@@ -185,6 +186,14 @@ impl Architecture {
             Self::X64 => "x64",
             Self::Arm64 => "aarch64",
             Self::Wasm => "wasm",
+        }
+    }
+
+    /// `process.arch`
+    pub const fn node_name(self) -> &'static str {
+        match self {
+            Self::Arm64 => "arm64",
+            _ => self.npm_name(),
         }
     }
 }

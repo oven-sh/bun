@@ -102,7 +102,7 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
 
         for (let exec of target === "bun" ? [bunExe()] : [bunExe(), await nodeExeMatchingAbi()]) {
           const result = spawnSync({
-            cmd: [exec, join(dir, "main.js"), "self"],
+            cmd: [exec, join(String(dir), "main.js"), "self"],
             env: bunEnv,
             stdin: "inherit",
             stderr: "inherit",
@@ -126,7 +126,7 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
               }),
             });
 
-            const exe = join(dir, "main" + (process.platform === "win32" ? ".exe" : ""));
+            const exe = join(String(dir), "main" + (process.platform === "win32" ? ".exe" : ""));
             const build = spawnSync({
               cmd: [
                 bunExe(),
@@ -193,7 +193,7 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
 
         for (let exec of target === "bun" ? [bunExe()] : [bunExe(), await nodeExeMatchingAbi()]) {
           const result = spawnSync({
-            cmd: [exec, join(dir, "main.js"), "self"],
+            cmd: [exec, join(String(dir), "main.js"), "self"],
             env: bunEnv,
             stdin: "inherit",
             stderr: "inherit",
@@ -884,6 +884,26 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
       const result = await checkSameOutput("test_threadsafe_function_call_js_throws", []);
       expect(result).toContain("uncaughtException 3 call_js error 3");
       expect(result).toContain("done 3");
+    });
+
+    // Node dispatches the callback via CallbackIntoModule, so a throw is a
+    // fatal uncaught exception (enforced by default since node 26). A
+    // keep-alive report would leave the fixture's interval ticking forever.
+    it("a throw from the JS callback is a fatal uncaught exception", async () => {
+      await using proc = spawn({
+        cmd: [bunExe(), join(__dirname, "napi-app/tsfn-throw-fixture.js")],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(stderr).toContain("tsfn-boom");
+      expect(stdout).not.toContain("callback 2");
+      expect(exitCode).toBe(1);
     });
 
     // Items still queued when the function stops being dispatched. Node's

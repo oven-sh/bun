@@ -26,11 +26,14 @@
 
 #include "config.h"
 #include "MessagePort.h"
+#include "NodeAsyncHooks.h"
+#include <wtf/Scope.h>
 #include <wtf/SetForScope.h>
 #include <JavaScriptCore/JSArrayBuffer.h>
 
 #include "EventNames.h"
 #include "GlobalEventScope.h"
+#include "JSDOMExceptionHandling.h"
 #include "JSMessagePort.h"
 #include "MessageEvent.h"
 #include "MessagePortPipe.h"
@@ -82,14 +85,12 @@ ExceptionOr<void> MessagePort::postMessage(JSC::JSGlobalObject& state, JSC::JSVa
     // Node checks each entry in order: source port first, then detached.
     for (auto& transferable : options.transfer) {
         JSObject* obj = transferable.get();
-        if (auto* jsPort = dynamicDowncast<JSMessagePort>(obj)) {
+        if (auto* jsPort = toJSMessagePort(vm, *obj)) {
             if (&jsPort->wrapped() == this)
                 return Exception { DataCloneError, "Transfer list contains source port"_s };
             if (jsPort->wrapped().isDetached() || jsPort->wrapped().isClosing())
                 return Exception { DataCloneError, "MessagePort in transfer list is already detached"_s };
-        } else if (!obj->inherits<JSC::JSArrayBuffer>()) {
-            // MessagePort and ArrayBuffer are the only transferables bun serializes;
-            // node reports anything else here, in order, with this exact message.
+        } else if (!obj->inherits<JSC::JSArrayBuffer>() && !isJSTransferable(state, *obj)) {
             return Exception { DataCloneError, "Found invalid value in transferList."_s };
         }
     }
@@ -217,11 +218,15 @@ void MessagePort::close()
 
     m_isDetached = true;
 
+    m_hadRefWhenClosed = jsHasRef();
+    jsUnref();
+
     // m_pipe is held for the port's whole lifetime (the GC thread reads
     // it in hasPendingActivity()); marking our side Closed is sufficient.
-    m_pipe->close(m_side, MessagePortPipe::CloseKind::Explicit);
-
-    jsUnref();
+    // Last, so that the peer hears 'close' after this port.
+    auto closePipe = makeScopeExit([&] {
+        m_pipe->close(m_side, MessagePortPipe::CloseKind::Explicit);
+    });
 
     // Defer 'close' to a task (node fires it at uv close-callback timing, i.e.
     // after sync code and microtasks), so a listener added after close() still
@@ -241,6 +246,7 @@ void MessagePort::dispatchCloseEvent()
     if (m_closeEventDispatched)
         return;
     m_closeEventDispatched = true;
+    m_hadRefWhenClosed = false;
     auto* context = scriptExecutionContext();
     if (!context || !context->globalObject())
         return;
@@ -249,6 +255,14 @@ void MessagePort::dispatchCloseEvent()
     // close task runs after m_isDetached is set.
     if (Zig::GlobalObject::scriptExecutionStatus(globalObject, globalObject) == ScriptExecutionStatus::Running)
         EventTarget::dispatchEvent(Event::create(eventNames().closeEvent, Event::CanBubble::No, Event::IsCancelable::No));
+    emitAsyncHooksEvent(*globalObject, Bun::AsyncHooksEvent::MessagePortDestroy);
+}
+
+JSValue MessagePort::emitAsyncHooksEvent(Zig::GlobalObject& globalObject, Bun::AsyncHooksEvent event)
+{
+    if (!globalObject.diagnosticsHook(Bun::DiagnosticsHook::AsyncHooks) || globalObject.vm().hasCompiledCode()) [[likely]]
+        return {};
+    return Bun::emitAsyncHooksEventSlow(&globalObject, event, toJS(&globalObject, &globalObject, *this));
 }
 
 void MessagePort::peerClosed()
@@ -266,6 +280,7 @@ void MessagePort::peerClosed()
         flushQueuedMessagesBeforeClose();
     // Fire 'close' (guarded against a double dispatch) and release this side's loop refs
     // so the loop can idle, matching node.
+    jsUnref();
     dispatchCloseEvent();
     jsUnref();
 }
@@ -291,6 +306,8 @@ TransferredMessagePort MessagePort::disentangle()
 
     // We can't receive any messages or generate any events after this, so remove ourselves from the list of active ports.
     if (auto* context = scriptExecutionContext()) {
+        if (context->globalObject())
+            emitAsyncHooksEvent(*defaultGlobalObject(context->globalObject()), Bun::AsyncHooksEvent::MessagePortDestroy);
         context->willDestroyActiveDOMObject(*this);
         context->willDestroyDestructionObserver(*this);
     }
@@ -326,17 +343,102 @@ void MessagePort::dispatchOneMessage(ScriptExecutionContext& context, MessageWit
         return;
     }
 
+    if (m_isInVMContext) [[unlikely]] {
+        dispatchInVMContext(*globalObject, message.message.releaseNonNull(), WTF::move(ports));
+        if (auto* exception = scope.exception(); exception && scope.tryClearException())
+            reportException(globalObject, exception);
+        return;
+    }
+
     // https://html.spec.whatwg.org/multipage/web-messaging.html#message-port-post-message-steps (7.3): if
     // deserializing throws, catch it and fire messageerror instead.
     auto event = MessageEvent::create(*context.jsGlobalObject(), message.message.releaseNonNull(), {}, {}, {}, WTF::move(ports));
     if (scope.exception()) [[unlikely]] {
         if (vm->hasPendingTerminationException())
             return;
+        JSValue error = scope.exception()->value();
         scope.clearException();
-        dispatchEvent(MessageEvent::create(eventNames().messageerrorEvent, MessageEvent::Init { {}, jsNull() }, MessageEvent::IsTrusted::Yes));
+        auto errorEvent = MessageEvent::create(eventNames().messageerrorEvent, MessageEvent::Init { {}, error }, MessageEvent::IsTrusted::Yes);
+        errorEvent->setNodeValue(error);
+        dispatchEvent(errorEvent);
+        errorEvent->setNodeValue({});
+        ensureStillAliveHere(error);
         return;
     }
+    for (auto& port : event->event->ports())
+        port->emitAsyncHooksEvent(*globalObject, Bun::AsyncHooksEvent::MessagePortInit);
+    JSValue asyncId = emitAsyncHooksEvent(*globalObject, Bun::AsyncHooksEvent::MessagePortBefore);
+    event->event->setNodeValue(event->event->cachedData().getValue());
     dispatchEvent(event->event);
+    event->event->setNodeValue({});
+    if (asyncId && asyncId.isNumber()) [[unlikely]]
+        Bun::emitAsyncHooksEvent(globalObject, Bun::AsyncHooksEvent::SignalAfter, asyncId);
+}
+
+void MessagePort::moveToVMContext(JSGlobalObject& globalObject, JSObject& wrapper, JSObject& receiver)
+{
+    wrapper.putDirect(globalObject.vm(), builtinNames(globalObject.vm()).transferModePrivateName(), &receiver, PropertyAttribute::DontEnum | 0);
+    m_isInVMContext = true;
+    if (auto* context = scriptExecutionContext(); context && isEntangled())
+        m_pipe->registerCloseContext(m_side, *context, ThreadSafeWeakPtr<MessagePort> { *this });
+}
+
+// `receiver` is what moveToVMContext() was given: { wrap(port), emit(port, didFail, data, ...ports) }, functions of the context.
+static JSValue callReceiverInVMContext(JSGlobalObject& globalObject, JSObject& receiver, ASCIILiteral name, const ArgList& args)
+{
+    return JSC::call(&globalObject, receiver.getDirect(globalObject.vm(), Identifier::fromString(globalObject.vm(), name)), jsUndefined(), args, "not a function"_s);
+}
+
+JSObject* MessagePort::receiverInVMContext(VM& vm)
+{
+    auto* object = wrapper();
+    JSValue receiver = object ? object->getDirect(vm, builtinNames(vm).transferModePrivateName()) : JSValue();
+    return receiver ? receiver.getObject() : nullptr;
+}
+
+JSValue MessagePort::deserializeInVMContext(Zig::GlobalObject& globalObject, JSObject& receiver, SerializedScriptValue& message, Vector<RefPtr<MessagePort>>&& ports, MarkedArgumentBuffer& portsInContext)
+{
+    auto& vm = globalObject.vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    for (auto& port : ports) {
+        MarkedArgumentBuffer args;
+        args.append(toJS(&globalObject, &globalObject, *port));
+        RETURN_IF_EXCEPTION(scope, {});
+        portsInContext.appendWithCrashOnOverflow(callReceiverInVMContext(globalObject, receiver, "wrap"_s, args));
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    auto* context = asObject(receiver.getDirect(vm, Identifier::fromString(vm, "wrap"_s)))->realm();
+    RELEASE_AND_RETURN(scope, message.deserializeInVMContext(*context, portsInContext));
+}
+
+NEVER_INLINE void MessagePort::dispatchInVMContext(Zig::GlobalObject& globalObject, Ref<SerializedScriptValue>&& message, Vector<RefPtr<MessagePort>>&& ports)
+{
+    BUN_REMOVABLE_DEFINITION(MessageChannel, &MessagePort::dispatchInVMContext);
+    auto& vm = globalObject.vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* receiver = receiverInVMContext(vm);
+    if (!receiver)
+        return;
+
+    MarkedArgumentBuffer portsInContext;
+    // What the message owns is released before the listener runs.
+    JSValue data = deserializeInVMContext(globalObject, *receiver, Ref { WTF::move(message) }.get(), WTF::move(ports), portsInContext);
+    bool didFail = false;
+    if (auto* exception = scope.exception()) [[unlikely]] {
+        if (!scope.tryClearException())
+            return;
+        data = exception->value();
+        didFail = true;
+    }
+
+    MarkedArgumentBuffer args;
+    args.append(wrapper());
+    args.append(jsBoolean(didFail));
+    args.append(data);
+    for (size_t i = 0; !didFail && i < portsInContext.size(); ++i)
+        args.appendWithCrashOnOverflow(portsInContext.at(i));
+    scope.release();
+    callReceiverInVMContext(globalObject, *receiver, "emit"_s, args);
 }
 
 JSValue MessagePort::tryTakeMessage(JSGlobalObject* lexicalGlobalObject, bool& hadMessage)
@@ -355,6 +457,10 @@ JSValue MessagePort::tryTakeMessage(JSGlobalObject* lexicalGlobalObject, bool& h
 
     hadMessage = true;
     auto ports = MessagePort::entanglePorts(*context, WTF::move(message->transferredPorts));
+    if (auto* receiver = m_isInVMContext ? receiverInVMContext(lexicalGlobalObject->vm()) : nullptr) [[unlikely]] {
+        MarkedArgumentBuffer portsInContext;
+        return deserializeInVMContext(*defaultGlobalObject(lexicalGlobalObject), *receiver, *message->message, WTF::move(ports), portsInContext);
+    }
     return message->message.releaseNonNull()->deserialize(*lexicalGlobalObject, lexicalGlobalObject, WTF::move(ports), SerializationErrorMode::Throwing);
 }
 
@@ -453,7 +559,8 @@ void MessagePort::onDidChangeListenerImpl(EventTarget& self, const AtomString& e
     auto& port = static_cast<MessagePort&>(self);
     switch (kind) {
     case Add:
-        port.m_messageEventCount++;
+        if (!port.m_messageEventCount++ && port.isEntangled() && !port.heardThatPeerClosed())
+            port.m_isRefd = true;
         break;
     case Remove:
         if (port.m_messageEventCount > 0)
@@ -509,17 +616,20 @@ void MessagePort::jsRef()
     // A closed or transferred-away port can never receive messages again, so
     // taking a self-ref (and an event-loop ref) here would only leak:
     // close()/disentangle() have already run and nothing will ever release a
-    // ref taken afterwards. Same once the peer has closed: peerClosed() already
+    // ref taken afterwards. Same once peerClosed() has run: it already
     // ran jsUnref(), and nothing releases a ref re-taken after it, so `.ref()`
     // or a late `onmessage =` would pin the loop forever. Node no-ops both.
     // Only an explicit peer close counts: node never closes a channel because a
     // port was collected, so keying on Closed alone made this GC-dependent.
-    if (!isEntangled() || m_pipe->isOtherSideClosedByRequest(m_side))
+    if (!isEntangled() || heardThatPeerClosed())
         return;
 
     m_isRefd = true;
     if (!m_protectedThis)
         m_protectedThis = this;
+    // So that peerClosed() runs and releases this ref.
+    if (auto* context = scriptExecutionContext())
+        m_pipe->registerCloseContext(m_side, *context, ThreadSafeWeakPtr<MessagePort> { *this });
     updateKeepAlive();
 }
 

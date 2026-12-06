@@ -251,6 +251,10 @@ impl us_socket_t {
         c::us_socket_keepalive(self, enabled as c_int, delay)
     }
 
+    pub(crate) fn set_keepalive_probes(&self, interval: u32, count: u32) -> i32 {
+        c::us_socket_keepalive_probes(self, interval, count)
+    }
+
     /// Set the IP type-of-service / traffic class. Returns 0 on success or a
     /// negative platform errno.
     pub(crate) fn set_tos(&self, tos: i32) -> i32 {
@@ -319,6 +323,10 @@ impl us_socket_t {
     /// A shutdown before the first handshake step sends its FIN after that step.
     pub fn set_first_flight_before_fin(&self) {
         c::us_socket_set_first_flight_before_fin(self);
+    }
+
+    pub fn set_splits_short_records(&self, splits: bool) {
+        c::us_socket_set_splits_short_records(self, c_int::from(splits));
     }
 
     /// Feed bytes that were already read off the wire (e.g. a ClientHello the
@@ -534,6 +542,11 @@ pub(crate) mod c {
             enable: c_int,
             delay: c_uint,
         ) -> c_int;
+        pub(super) safe fn us_socket_keepalive_probes(
+            s: &us_socket_t,
+            interval: c_uint,
+            count: c_uint,
+        ) -> c_int;
 
         pub(super) safe fn us_socket_ext(s: &us_socket_t) -> NonNull<c_void>;
         pub(super) safe fn us_socket_group(s: &us_socket_t) -> *mut SocketGroup;
@@ -632,6 +645,7 @@ pub(crate) mod c {
         pub(super) safe fn us_socket_start_tls_handshake(s: &us_socket_t);
         pub(super) safe fn us_socket_release_held_flight(s: &us_socket_t);
         pub(super) safe fn us_socket_set_first_flight_before_fin(s: &us_socket_t);
+        pub(super) safe fn us_socket_set_splits_short_records(s: &us_socket_t, splits: c_int);
         pub(super) safe fn us_socket_set_owner_holds_tail(s: &us_socket_t);
     }
 }

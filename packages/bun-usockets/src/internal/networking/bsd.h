@@ -180,6 +180,8 @@ int bsd_socket_multicast_interface(LIBUS_SOCKET_DESCRIPTOR fd, const struct sock
 int bsd_socket_set_membership(LIBUS_SOCKET_DESCRIPTOR fd, const struct sockaddr_storage *addr, const struct sockaddr_storage *iface, int drop);
 int bsd_socket_set_source_specific_membership(LIBUS_SOCKET_DESCRIPTOR fd, const struct sockaddr_storage *source, const struct sockaddr_storage *group, const struct sockaddr_storage *iface, int drop);
 int bsd_socket_keepalive(LIBUS_SOCKET_DESCRIPTOR fd, int on, unsigned int delay);
+/* TCP_KEEPINTVL in seconds and TCP_KEEPCNT. 0 leaves one as it is. Returns 0 on success. */
+int bsd_socket_keepalive_probes(LIBUS_SOCKET_DESCRIPTOR fd, unsigned int interval, unsigned int count);
 /* IP type-of-service (IPv4 IP_TOS / IPv6 IPV6_TCLASS). set returns 0 or a
  * negative platform errno; get returns the value (>= 0) or a negative errno. */
 int bsd_socket_set_tos(LIBUS_SOCKET_DESCRIPTOR fd, int tos);
@@ -199,6 +201,7 @@ int bsd_bind_udp_fd(LIBUS_SOCKET_DESCRIPTOR fd, const struct sockaddr *addr, int
 void bsd_socket_flush(LIBUS_SOCKET_DESCRIPTOR fd);
 LIBUS_SOCKET_DESCRIPTOR bsd_create_socket(int domain, int type, int protocol, int *err);
 
+LIBUS_SOCKET_DESCRIPTOR bsd_set_nonblocking(LIBUS_SOCKET_DESCRIPTOR fd);
 void bsd_close_socket(LIBUS_SOCKET_DESCRIPTOR fd);
 void bsd_shutdown_socket(LIBUS_SOCKET_DESCRIPTOR fd);
 void bsd_shutdown_socket_read(LIBUS_SOCKET_DESCRIPTOR fd);
@@ -246,8 +249,9 @@ int bsd_disconnect_udp_socket(LIBUS_SOCKET_DESCRIPTOR fd);
 int bsd_socket_export(LIBUS_SOCKET_DESCRIPTOR fd, unsigned int target_pid, void *info_out);
 LIBUS_SOCKET_DESCRIPTOR bsd_socket_import(void *info, int *err);
 int bsd_socket_is_listening(LIBUS_SOCKET_DESCRIPTOR fd);
+void bsd_socket_listen_before_export(LIBUS_SOCKET_DESCRIPTOR fd);
 
-LIBUS_SOCKET_DESCRIPTOR bsd_create_bound_socket(const char *host, int port, int options, int *out_port, int *error);
+LIBUS_SOCKET_DESCRIPTOR bsd_create_bound_socket(const char *host, int port, int options, int is_shared, int *out_port, int *error);
 
 #ifdef __cplusplus
 }
@@ -300,10 +304,10 @@ us_fd_t bsd_create_listen_socket_unix(const char *path, size_t pathlen, int* err
 /* Creates an UDP socket bound to the hostname and port */
 us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *err);
 
-us_fd_t bsd_create_connect_socket(struct sockaddr_storage *addr, struct sockaddr_storage *local_addr);
+us_fd_t bsd_create_connect_socket(struct sockaddr_storage *addr, struct sockaddr_storage *local_addr, us_fd_t bound = {});
 
 /* Sets *connected to 1 if connect() itself returned 0, so the connection is already established. */
-us_fd_t bsd_create_connect_socket_unix(const char *server_path, size_t pathlen, int *connected);
+us_fd_t bsd_create_connect_socket_unix(const char *server_path, size_t pathlen, int *connected, us_fd_t bound = {});
 #endif
 
 #ifndef MSG_DONTWAIT

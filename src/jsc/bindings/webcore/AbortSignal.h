@@ -71,6 +71,7 @@ private:
         Aborted = 2,
         HasAbortEventListener = 4,
         IsFiringEventListeners = 8,
+        AbortedByOwnTimer = 16,
     };
 
 public:
@@ -95,6 +96,7 @@ public:
     const JSValueInWrappedObject& reason() const { return m_reason; }
     JSValue jsReason(JSC::JSGlobalObject& globalObject);
     CommonAbortReason commonReason() const { return m_commonReason; }
+    bool abortedByOwnTimer() const { return m_flags & static_cast<uint8_t>(AbortSignalFlags::AbortedByOwnTimer); }
 
     void cleanNativeBindings(void* ref);
     void addNativeCallback(NativeCallbackTuple callback)
@@ -126,6 +128,7 @@ public:
     void throwIfAborted(JSC::JSGlobalObject&);
 
     using AbortSignalSet = WeakListHashSet<AbortSignal, WeakPtrImplWithEventTargetData>;
+    unsigned numberOfDependentSignals() const { return m_dependentSignals.computeSize(); }
     const AbortSignalSet& sourceSignals() const { return m_sourceSignals; }
     AbortSignalSet& sourceSignals() { return m_sourceSignals; }
 
@@ -166,6 +169,8 @@ private:
     };
     explicit AbortSignal(ScriptExecutionContext*, Aborted = Aborted::No, JSC::JSValue reason = JSC::jsUndefined());
 
+    JSValue createCommonReason(JSC::JSGlobalObject&) const;
+    void shareDefaultReasonOf(const AbortSignal&);
     void markAsDependent() { setIsDependent(true); }
     void addSourceSignal(AbortSignal&);
     void addDependentSignal(AbortSignal&);

@@ -1392,6 +1392,16 @@ describe("exec()", () => {
 });
 
 describe("spawnSync()", () => {
+  it.skipIf(isWindows).each([{}, { input: "" }, { input: Buffer.alloc(0) }])(
+    "stdin is a pipe that has ended: %j",
+    options => {
+      const source = `const fs = require("fs"); console.log(fs.fstatSync(0).isSocket(), fs.readFileSync(0).length)`;
+      expect(spawnSync(bunExe(), ["-e", source], { ...options, env: bunEnv, encoding: "utf8" }).stdout).toBe(
+        "true 0\n",
+      );
+    },
+  );
+
   it("should spawn a process synchronously", () => {
     const { stdout } = spawnSync("bun", ["-v"], { encoding: "utf8" });
     expect(isValidSemver(stdout.trim())).toBe(true);
@@ -1582,6 +1592,26 @@ describe.skipIf(!isPosix)("exit signals are named with the OS's own numbering", 
   it.concurrent.each(platformSignals)("spawnSync({ killSignal: %s }) reports that signal", name => {
     const { status, signal } = spawnSync("sleep", ["1000"], { stdio: "ignore", timeout: 1, killSignal: name });
     expect({ status, signal }).toEqual({ status: null, signal: name });
+  });
+});
+
+describe.skipIf(!isWindows)("a signal that Windows can't send", () => {
+  const idle = ["-e", "setTimeout(() => {}, 30_000)"];
+
+  it("spawnSync({ killSignal }) ends the process", () => {
+    const options = { env: bunEnv, stdio: "ignore", timeout: 1, killSignal: "SIGHUP" } as const;
+    expect(spawnSync(bunExe(), idle, options)).toMatchObject({
+      status: null,
+      signal: "SIGKILL",
+      error: { code: "ETIMEDOUT" },
+    });
+  });
+
+  it("child.kill('SIGWINCH') throws", async () => {
+    const child = spawn(bunExe(), idle, { env: bunEnv, stdio: "ignore" }).on("error", () => {});
+    expect(() => child.kill("SIGWINCH")).toThrow(expect.objectContaining({ code: "ENOSYS", syscall: "kill" }));
+    child.kill("SIGBREAK");
+    expect(await once(child, "exit")).toEqual([null, "SIGKILL"]);
   });
 });
 
@@ -2247,6 +2277,111 @@ describe("spawn/execFile({signal}) does not leak abort listeners on spawn failur
   });
 });
 
+// `timeout` is one timer per call, and it calls child.kill(): spawn() arms it
+// for spawn and fork, execFile() for execFile and exec. As in Node, it keeps the
+// parent alive until it fires or the child is gone, child.unref() or not.
+describe("options.timeout", () => {
+  const fixture = path.join(import.meta.dir, "fixtures", "child-process-timeout-fixture.js");
+
+  // What the parent in the fixture reports as it exits, and whether the child
+  // it started is still there afterwards.
+  type Expected = { killed?: boolean; kills: number; events?: string[]; callback?: unknown; alive?: boolean };
+  const cases: Record<string, Expected> = {
+    // Only the deadline keeps the parent alive. It waits, signals once, and then reaps the child.
+    "spawn": { killed: true, kills: 1, events: ["exit", "close"], alive: false },
+    // Node emits no 'close' once the parent has called disconnect(), so the events are not part of this case.
+    "fork": { killed: true, kills: 1, alive: false },
+    "execFile": { killed: true, kills: 1, events: ["exit", "close"], callback: { killed: true }, alive: false },
+    "exec": { killed: true, kills: 1, events: ["exit", "close"], callback: { killed: true }, alive: false },
+    "execFile, pipes open at the deadline": {
+      killed: true,
+      kills: 1,
+      events: ["exit", "close"],
+      callback: { killed: true },
+    },
+    // The callback has its error, so the deadline is over. The child ends by itself.
+    "execFile, 'error' before the deadline": {
+      killed: false,
+      kills: 0,
+      events: ["error", "exit", "close"],
+      callback: { killed: false },
+    },
+    // The child is gone before the deadline. The parent hears of it, and the timer does not keep it.
+    "spawn, child exits first": { kills: 0, events: ["exit", "close"] },
+    "fork, child exits first": { kills: 0, events: ["exit", "close"] },
+    "execFile, child exits first": { kills: 0, events: ["exit", "close"], callback: "no error" },
+    // No 'close' comes after these 'exit's (Node emits one), so the events are not part of the cases.
+    "spawn, 'exit' listener pauses stdout": { killed: false, kills: 0 },
+    "execFile, 'exit' listener pauses the pipes": { killed: false, kills: 0 },
+    "spawn of a missing file": { kills: 0, events: ["error", "close"] },
+    // The timers are not the globals, which a fake-timers library replaces. A fake setTimeout would
+    // arm nothing, and the parent would be gone before the 'exit'. A fake clearTimeout would clear
+    // nothing, and the parent would wait for the deadline.
+    "spawn, timers replaced after the module loaded": { kills: 0, events: ["exit", "close"] },
+    "execFile, timers replaced after the module loaded": { kills: 0, events: ["exit", "close"], callback: "no error" },
+    // execFile()'s timer stops holding the parent at 'exit'. No 'exit' comes here, so only the clear releases it.
+    "execFile of a missing file, timers replaced after the module loaded": {
+      kills: 0,
+      events: ["error", "close"],
+      callback: { killed: false },
+    },
+    "timers replaced while the module loads, then restored": {
+      killed: true,
+      kills: 1,
+      events: ["exit", "close"],
+      alive: false,
+    },
+    // No timeout, no timer: the parent leaves at once and the child stays.
+    "no timeout": { killed: false, kills: 0, events: [], alive: true },
+    // The graph ends its child and its timers. No 'close' comes to clear the deadline.
+    "spawn in a Bun.ModuleGraph that is disposed": { killed: false, kills: 0 },
+  };
+
+  const isAlive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // One at a time: a case is two processes, and a debug build that starts
+  // them all together needs the whole test timeout for the slowest.
+  it.each(Object.entries(cases))("%s", async (mode, expected) => {
+    await using parent = Bun.spawn({
+      cmd: [bunExe(), fixture, mode],
+      // The runner sets this flag on ASAN lanes. With it the parent kills its
+      // child as it exits, whether or not the deadline was reached.
+      env: { ...bunEnv, BUN_FEATURE_FLAG_NO_ORPHANS: undefined },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([parent.stdout.text(), parent.stderr.text(), parent.exited]);
+    const report = stdout ? JSON.parse(stdout) : {};
+    // A child whose 'exit' the parent saw is reaped, and its pid can be another process by now.
+    const pid: number | undefined = report.events?.includes("exit") ? undefined : report.pid;
+    try {
+      const alive = pid !== undefined && isAlive(pid);
+      const reported = Object.fromEntries(
+        Object.keys(expected).map(key => [key, key === "alive" ? alive : report[key]]),
+      );
+      expect({ stderr, ...reported, exitCode, signalCode: parent.signalCode }).toEqual({
+        stderr: "",
+        ...expected,
+        exitCode: 0,
+        signalCode: null,
+      });
+    } finally {
+      if (pid !== undefined) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      }
+    }
+  });
+});
+
 // A 'data' handler runs inside the native read loop that delivered its chunk,
 // and node streams pull again from there, so that pull reads synchronously,
 // nested in the outer loop, and can run all the way to EOF. The reader used to
@@ -2350,4 +2485,101 @@ describe.skipIf(!isPosix)("child.stdout pull nested in a 'data' event", () => {
     // several seconds, and the fixtures give up on their markers after 15 s so
     // their own error, not a test timeout, is what gets reported.
   }, 30_000);
+});
+
+it("a child calls a replaced process.disconnect() once when its parent disconnects", async () => {
+  using dir = tempDir("replaced-disconnect", {
+    "parent.js": `
+      const child = require("node:child_process").fork(__dirname + "/child.js");
+      child.on("exit", code => console.log("exit", code));
+      child.once("message", () => child.disconnect());`,
+    "child.js": `
+      const { disconnect } = process;
+      process.disconnect = function () {
+        console.log("disconnect()", this === process);
+        disconnect.call(this);
+        process.once("disconnect", () => console.log("'disconnect'", process.connected));
+      };
+      process.on("message", () => {});
+      process.send("ready");`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "parent.js"], cwd: String(dir), env: bunEnv, stderr: "inherit" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "disconnect() true\n'disconnect' false\nexit 0\n", exitCode: 0 });
+});
+
+it("child.stdin has a readable side that has ended", async () => {
+  const child = spawn(bunExe(), ["-e", "process.stdin.pipe(process.stdout)"], { env: bunEnv });
+  const stdin = child.stdin as unknown as net.Socket;
+  const closed = once(child, "close");
+  expect(stdin.setEncoding("utf8")).toBe(stdin);
+  expect([stdin.unref(), stdin.ref(), stdin.pause(), stdin.resume()]).toEqual([stdin, stdin, stdin, stdin]);
+  expect({ readable: stdin.readable, writable: stdin.writable, read: stdin.read() }).toEqual({
+    readable: false,
+    writable: true,
+    read: null,
+  });
+  let stdout = "";
+  child.stdout.on("data", chunk => (stdout += chunk));
+  stdin.end("written");
+  expect(await closed).toEqual([0, null]);
+  expect(stdout).toBe("written");
+});
+
+it("spawn() works with Object.prototype.writable", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { spawn } = require("child_process");
+      require("fs").WriteStream, require("net");
+      Object.prototype.writable = true;
+      try {
+        spawn(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], { stdio: ["pipe", "inherit", "inherit"] }).stdin.end("written");
+      } catch (error) {
+        console.log(error.message);
+        process.exit(1);
+      }`,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["written", 0]);
+});
+
+it.each([[[, "pipe", "pipe"]], [[, , "pipe"]], [new Array(3)]])("spawnSync() takes input with stdio %p", stdio => {
+  const args = ["-e", "process.stdin.pipe(process.stdout)"];
+  const options = { env: bunEnv, input: "written", encoding: "utf8", stdio: stdio as any } as const;
+  expect(spawnSync(bunExe(), args, options)).toMatchObject({ stdout: "written", status: 0 });
+  expect(execFileSync(bunExe(), args, options)).toBe("written");
+});
+
+describe.concurrent("code that wraps the start of a process changes its environment", () => {
+  const print = `[process.execPath, ["-p", "process.env.ADDED + process.env.GIVEN"], { env: { ...process.env, GIVEN: "given" }, stdio: "inherit" }]`;
+  const wrap = (holder: string) => `
+    const holder = ${holder}, { spawn } = holder;
+    holder.spawn = function (options) {
+      options.envPairs.push("ADDED=added ");
+      return spawn.call(this, options);
+    };`;
+  it.each([
+    ["spawnSync", `process.binding("spawn_sync")`],
+    ["spawn", `require("child_process").ChildProcess.prototype`],
+  ])("%s()", async (method, holder) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `${wrap(holder)} require("child_process").${method}(...${print});`],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ stdout, exitCode }).toEqual({ stdout: "added given\n", exitCode: 0 });
+  });
+});
+
+it("spawnSync() does not read its input from Object.prototype", async () => {
+  const script = `Object.prototype.input = 1;
+    console.log(require("child_process").spawnSync(process.execPath, ["-p", "2"], { encoding: "utf8" }).stdout.trim());`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "2\n", exitCode: 0 });
 });

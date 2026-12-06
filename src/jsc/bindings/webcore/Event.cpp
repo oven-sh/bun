@@ -32,7 +32,11 @@
 // #include "Performance.h"
 // #include "UserGestureIndicator.h"
 // #include "WorkerGlobalScope.h"
+#include "BunClientData.h"
+#include "ScriptExecutionContext.h"
 #include <wtf/TZoneMallocInlines.h>
+
+extern "C" uint64_t Bun__readOriginTimer(void*);
 
 namespace WebCore {
 
@@ -138,13 +142,17 @@ Vector<Ref<EventTarget>> Event::composedPath() const
 
 DOMHighResTimeStamp Event::timeStampForBindings(ScriptExecutionContext& context) const
 {
-    // TODO:
-    return 0.0;
+    if (!m_timeStamp) {
+        double now = static_cast<double>(Bun__readOriginTimer(bunVM(context.vm()))) / 1000000.0;
+        m_timeStamp = std::max(0.0, now - (MonotonicTime::now() - m_createTime).milliseconds());
+    }
+    return *m_timeStamp;
 }
 
 void Event::resetAfterDispatch()
 {
     m_eventPath = nullptr;
+    m_nodeValue = {};
     setCurrentTarget(nullptr);
     m_eventPhase = NONE;
     m_propagationStopped = false;

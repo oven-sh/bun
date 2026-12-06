@@ -53,6 +53,8 @@ private:
     const std::optional<Seconds> m_timeout;
     std::atomic<bool> m_sigintReceived { false }; // read on this thread only once disarm()ed
     RefPtr<JSC::TerminationDeadline> m_deadline;
+    JSC::JSValue m_asyncIdStackLength; // empty while node:async_hooks tracks no resources
+    JSC::JSValue m_untrackedResource;
     bool m_listeningForSigint { false };
     // The run this one is nested in, if any: runs nest on the stack, so the innermost is tracked per thread.
     NodeVMRunTermination* const m_enclosing;

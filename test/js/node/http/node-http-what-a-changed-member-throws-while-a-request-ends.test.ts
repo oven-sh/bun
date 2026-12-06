@@ -32,11 +32,11 @@ test("what a changed member of a request or of its socket throws goes where _rea
   socket resume getter throws: the socket: get resume, the request: get resume; the client: 200 ok
   socket resume a number: the socket: TypeError, the request: TypeError; the client: 200 ok
   socket resume throws when called: the socket: call resume, the request: call resume; the client: 200 ok
-  socket readable getter throws: uncaught get readable, the socket: get readable, the request: get readable; the client: 200 ok
+  socket readable getter throws: uncaught get readable, the request: get readable; the client: 200 ok
   socket readableLength getter throws: nothing; the client: 200 ok
   socket readableHighWaterMark getter throws: nothing; the client: 200 ok
-  socket _paused getter throws: uncaught get _paused, the socket: get _paused, the request: get _paused; the client: 200 ok
-  socket parser getter throws: uncaught get parser, the socket: get parser, the request: get parser, uncaught get parser; the client: 200 ok
+  socket _paused getter throws: uncaught get _paused; the client: 200 ok
+  socket parser getter throws: uncaught get parser, uncaught get parser, uncaught get parser; the client: 200 ok
 GET, unread, without 'error' listeners
   req _consuming getter throws: uncaught get _consuming; the client: 200 ok
   req _consuming setter throws: nothing; the client: 200 ok
@@ -62,7 +62,7 @@ GET, unread, without 'error' listeners
   socket readableLength getter throws: nothing; the client: 200 ok
   socket readableHighWaterMark getter throws: nothing; the client: 200 ok
   socket _paused getter throws: uncaught get _paused; the client: 200 ok
-  socket parser getter throws: uncaught get parser, uncaught get parser; the client: 200 ok
+  socket parser getter throws: uncaught get parser, uncaught get parser, uncaught get parser; the client: 200 ok
 POST, unread, with 'error' listeners
   req _consuming getter throws: uncaught get _consuming; the client: 200 ok
   req _consuming setter throws: the socket: set _consuming, the request: set _consuming; the client: 200 ok
@@ -88,7 +88,7 @@ POST, unread, with 'error' listeners
   socket readableLength getter throws: nothing; the client: 200 ok
   socket readableHighWaterMark getter throws: nothing; the client: 200 ok
   socket _paused getter throws: the socket: get _paused, the request: get _paused; the client: 200 ok
-  socket parser getter throws: uncaught get parser, the socket: get parser, the request: get parser, uncaught get parser; the client: 200 ok
+  socket parser getter throws: uncaught get parser, the socket: get parser, the request: get parser, uncaught get parser, uncaught get parser; the client: 200 ok
 POST, unread, without 'error' listeners
   req _consuming getter throws: uncaught get _consuming; the client: 200 ok
   req _consuming setter throws: nothing; the client: 200 ok
@@ -114,7 +114,7 @@ POST, unread, without 'error' listeners
   socket readableLength getter throws: nothing; the client: 200 ok
   socket readableHighWaterMark getter throws: nothing; the client: 200 ok
   socket _paused getter throws: nothing; the client: 200 ok
-  socket parser getter throws: uncaught get parser, uncaught get parser; the client: 200 ok
+  socket parser getter throws: uncaught get parser, uncaught get parser, uncaught get parser; the client: 200 ok
 GET, data, with 'error' listeners
   req _consuming getter throws: the socket: get _consuming, the request: get _consuming; the client: ECONNRESET
   req _consuming setter throws: the socket: set _consuming, the request: set _consuming; the client: ECONNRESET
@@ -134,10 +134,10 @@ GET, data, with 'error' listeners
   socket resume getter throws: the socket: get resume, the request: get resume; the client: ECONNRESET
   socket resume a number: the socket: TypeError, the request: TypeError; the client: ECONNRESET
   socket resume throws when called: the socket: call resume, the request: call resume; the client: ECONNRESET
-  socket readable getter throws: uncaught get readable, the socket: get readable, the request: get readable; the client: 200 
+  socket readable getter throws: uncaught get readable, the request: get readable; the client: 200 
   socket readableLength getter throws: end; the client: 200 ok
   socket readableHighWaterMark getter throws: end; the client: 200 ok
-  socket _paused getter throws: uncaught get _paused, the socket: get _paused, the request: get _paused; the client: 200 
+  socket _paused getter throws: uncaught get _paused, end; the client: 200 
   socket parser getter throws: the socket: get parser, the request: get parser, uncaught get parser; the client: ECONNRESET
 GET, data, without 'error' listeners
   req _consuming getter throws: nothing; the client: ECONNRESET
@@ -161,7 +161,7 @@ GET, data, without 'error' listeners
   socket readable getter throws: uncaught get readable; the client: 200 
   socket readableLength getter throws: end; the client: 200 ok
   socket readableHighWaterMark getter throws: end; the client: 200 ok
-  socket _paused getter throws: uncaught get _paused; the client: 200 
+  socket _paused getter throws: uncaught get _paused, end; the client: 200 
   socket parser getter throws: uncaught get parser; the client: ECONNRESET
 POST, data, with 'error' listeners
   req _consuming getter throws: the socket: get _consuming, the request: get _consuming; the client: ECONNRESET

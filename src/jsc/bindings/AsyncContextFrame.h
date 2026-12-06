@@ -32,6 +32,9 @@ public:
     // Alias of call.
     static JSC::JSValue profiledCall(JSC::JSGlobalObject*, JSC::JSValue functionObject, JSC::JSValue thisValue, const JSC::ArgList&);
 
+    // A callback threw. The report comes after its async context is left, and runs in it again, as in node.
+    static void noteContextOfThrow(JSC::JSGlobalObject*);
+
     DECLARE_INFO;
     DECLARE_VISIT_CHILDREN;
 

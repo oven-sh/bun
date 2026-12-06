@@ -51,6 +51,7 @@
 #include "JSDOMPrototype.h"
 #include "JSJsonWebKey.h"
 #include <JavaScriptCore/JSArray.h>
+#include <JavaScriptCore/IteratorOperations.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSString.h>
 #include <variant>
@@ -161,8 +162,24 @@ JSValue JSSubtleCrypto::getConstructor(VM& vm, const JSGlobalObject* globalObjec
     return getDOMConstructor<JSSubtleCryptoDOMConstructor, DOMConstructorID::SubtleCrypto>(vm, *uncheckedDowncast<const JSDOMGlobalObject>(globalObject));
 }
 
+static Vector<CryptoKeyUsage> convertKeyUsages(JSGlobalObject& lexicalGlobalObject, JSValue value, ASCIILiteral method, ASCIILiteral ordinal)
+{
+    auto throwScope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
+    JSValue iteratorMethodValue;
+    if (value.isObject()) {
+        iteratorMethodValue = iteratorMethod(&lexicalGlobalObject, asObject(value));
+        RETURN_IF_EXCEPTION(throwScope, {});
+    }
+    if (!iteratorMethodValue || iteratorMethodValue.isUndefined()) {
+        Bun::throwError(&lexicalGlobalObject, throwScope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, makeString("Failed to execute '"_s, method, "' on 'SubtleCrypto': "_s, ordinal, " argument cannot be converted to sequence."_s));
+        return {};
+    }
+    RELEASE_AND_RETURN(throwScope, Converter<IDLSequence<IDLEnumeration<CryptoKeyUsage>>>::convert(lexicalGlobalObject, asObject(value), iteratorMethodValue));
+}
+
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_encryptBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -177,7 +194,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_encryptBody(JS
     auto key = convert<IDLInterface<CryptoKey>>(*lexicalGlobalObject, argument1.value(), [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentTypeError(lexicalGlobalObject, scope, 1, "key"_s, "SubtleCrypto"_s, "encrypt"_s, "CryptoKey"_s); });
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument2 = callFrame->uncheckedArgument(2);
-    auto data = convert<IDLUnion<IDLArrayBufferView, IDLArrayBuffer>>(*lexicalGlobalObject, argument2.value());
+    auto data = SubtleCrypto::convertBufferSource(*lexicalGlobalObject, argument2.value(), "Failed to execute 'encrypt' on 'SubtleCrypto': "_s, "3rd argument"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLPromise<IDLAny>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, [&]() -> decltype(auto) { return impl.encrypt(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(algorithm), *key, WTF::move(data), WTF::move(promise)); })));
 }
@@ -190,6 +207,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_encrypt, (JSGlobalObjec
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_decryptBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -204,7 +222,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_decryptBody(JS
     auto key = convert<IDLInterface<CryptoKey>>(*lexicalGlobalObject, argument1.value(), [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentTypeError(lexicalGlobalObject, scope, 1, "key"_s, "SubtleCrypto"_s, "decrypt"_s, "CryptoKey"_s); });
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument2 = callFrame->uncheckedArgument(2);
-    auto data = convert<IDLUnion<IDLArrayBufferView, IDLArrayBuffer>>(*lexicalGlobalObject, argument2.value());
+    auto data = SubtleCrypto::convertBufferSource(*lexicalGlobalObject, argument2.value(), "Failed to execute 'decrypt' on 'SubtleCrypto': "_s, "3rd argument"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLPromise<IDLAny>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, [&]() -> decltype(auto) { return impl.decrypt(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(algorithm), *key, WTF::move(data), WTF::move(promise)); })));
 }
@@ -217,6 +235,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_decrypt, (JSGlobalObjec
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_signBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -231,7 +250,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_signBody(JSC::
     auto key = convert<IDLInterface<CryptoKey>>(*lexicalGlobalObject, argument1.value(), [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentTypeError(lexicalGlobalObject, scope, 1, "key"_s, "SubtleCrypto"_s, "sign"_s, "CryptoKey"_s); });
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument2 = callFrame->uncheckedArgument(2);
-    auto data = convert<IDLUnion<IDLArrayBufferView, IDLArrayBuffer>>(*lexicalGlobalObject, argument2.value());
+    auto data = SubtleCrypto::convertBufferSource(*lexicalGlobalObject, argument2.value(), "Failed to execute 'sign' on 'SubtleCrypto': "_s, "3rd argument"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLPromise<IDLAny>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, [&]() -> decltype(auto) { return impl.sign(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(algorithm), *key, WTF::move(data), WTF::move(promise)); })));
 }
@@ -244,6 +263,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_sign, (JSGlobalObject *
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_verifyBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -258,10 +278,10 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_verifyBody(JSC
     auto key = convert<IDLInterface<CryptoKey>>(*lexicalGlobalObject, argument1.value(), [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentTypeError(lexicalGlobalObject, scope, 1, "key"_s, "SubtleCrypto"_s, "verify"_s, "CryptoKey"_s); });
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument2 = callFrame->uncheckedArgument(2);
-    auto signature = convert<IDLUnion<IDLArrayBufferView, IDLArrayBuffer>>(*lexicalGlobalObject, argument2.value());
+    auto signature = SubtleCrypto::convertBufferSource(*lexicalGlobalObject, argument2.value(), "Failed to execute 'verify' on 'SubtleCrypto': "_s, "3rd argument"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument3 = callFrame->uncheckedArgument(3);
-    auto data = convert<IDLUnion<IDLArrayBufferView, IDLArrayBuffer>>(*lexicalGlobalObject, argument3.value());
+    auto data = SubtleCrypto::convertBufferSource(*lexicalGlobalObject, argument3.value(), "Failed to execute 'verify' on 'SubtleCrypto': "_s, "4th argument"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLPromise<IDLAny>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, [&]() -> decltype(auto) { return impl.verify(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(algorithm), *key, WTF::move(signature), WTF::move(data), WTF::move(promise)); })));
 }
@@ -274,6 +294,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_verify, (JSGlobalObject
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_digestBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -285,11 +306,8 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_digestBody(JSC
     auto algorithm = convert<IDLUnion<IDLObject, IDLDOMString>>(*lexicalGlobalObject, argument0.value());
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument1 = callFrame->uncheckedArgument(1);
-    auto data = convert<IDLUnion<IDLArrayBufferView, IDLArrayBuffer>>(*lexicalGlobalObject, argument1.value());
-    if (throwScope.exception()) [[unlikely]] {
-        (void)throwScope.tryClearException();
-        return Bun::ERR::INVALID_ARG_TYPE(throwScope, lexicalGlobalObject, "data"_s, "ArrayBuffer, Buffer, TypedArray, or DataView"_s, argument1.value());
-    }
+    auto data = SubtleCrypto::convertBufferSource(*lexicalGlobalObject, argument1.value(), "Failed to execute 'digest' on 'SubtleCrypto': "_s, "2nd argument"_s);
+    RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLPromise<IDLAny>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, [&]() -> decltype(auto) { return impl.digest(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(algorithm), WTF::move(data), WTF::move(promise)); })));
 }
 
@@ -301,6 +319,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_digest, (JSGlobalObject
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_generateKeyBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -315,7 +334,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_generateKeyBod
     auto extractable = convert<IDLBoolean>(*lexicalGlobalObject, argument1.value());
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument2 = callFrame->uncheckedArgument(2);
-    auto keyUsages = convert<IDLSequence<IDLEnumeration<CryptoKeyUsage>>>(*lexicalGlobalObject, argument2.value());
+    auto keyUsages = convertKeyUsages(*lexicalGlobalObject, argument2.value(), "generateKey"_s, "3rd"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLPromise<IDLAny>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, [&]() -> decltype(auto) { return impl.generateKey(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(algorithm), WTF::move(extractable), WTF::move(keyUsages), WTF::move(promise)); })));
 }
@@ -328,6 +347,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_generateKey, (JSGlobalO
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_deriveKeyBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -348,7 +368,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_deriveKeyBody(
     auto extractable = convert<IDLBoolean>(*lexicalGlobalObject, argument3.value());
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument4 = callFrame->uncheckedArgument(4);
-    auto keyUsages = convert<IDLSequence<IDLEnumeration<CryptoKeyUsage>>>(*lexicalGlobalObject, argument4.value());
+    auto keyUsages = convertKeyUsages(*lexicalGlobalObject, argument4.value(), "deriveKey"_s, "5th"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLPromise<IDLAny>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, [&]() -> decltype(auto) { return impl.deriveKey(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(algorithm), *baseKey, WTF::move(derivedKeyType), WTF::move(extractable), WTF::move(keyUsages), WTF::move(promise)); })));
 }
@@ -361,6 +381,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_deriveKey, (JSGlobalObj
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_deriveBitsBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -375,8 +396,11 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_deriveBitsBody
     auto baseKey = convert<IDLInterface<CryptoKey>>(*lexicalGlobalObject, argument1.value(), [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentTypeError(lexicalGlobalObject, scope, 1, "baseKey"_s, "SubtleCrypto"_s, "deriveBits"_s, "CryptoKey"_s); });
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument2 = callFrame->argument(2);
-    auto length = convert<IDLNullable<IDLEnforceRangeAdaptor<IDLUnsignedLong>>>(*lexicalGlobalObject, argument2.value());
-    RETURN_IF_EXCEPTION(throwScope, {});
+    std::optional<unsigned> length;
+    if (!argument2.value().isUndefinedOrNull()) {
+        length = SubtleCrypto::convertEnforcingRange(*lexicalGlobalObject, argument2.value(), std::numeric_limits<uint32_t>::max(), "Failed to execute 'deriveBits' on 'SubtleCrypto': "_s, "3rd argument"_s);
+        RETURN_IF_EXCEPTION(throwScope, {});
+    }
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLPromise<IDLArrayBuffer>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, [&]() -> decltype(auto) { return impl.deriveBits(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(algorithm), *baseKey, WTF::move(length), WTF::move(promise)); })));
 }
 
@@ -388,6 +412,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_deriveBits, (JSGlobalOb
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_importKeyBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -407,19 +432,15 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_importKeyBody(
     auto format = *parsedFormat;
     EnsureStillAliveScope argument1 = callFrame->uncheckedArgument(1);
     SubtleCrypto::KeyDataVariant keyData;
-    if (format == SubtleCrypto::KeyFormat::Jwk) {
-        // JWK conversion errors (e.g. a throwing member getter) propagate,
-        // like node's.
-        keyData = convert<IDLUnion<IDLArrayBufferView, IDLArrayBuffer, IDLDictionary<JsonWebKey>>>(*lexicalGlobalObject, argument1.value());
+    JSC::JSValue keyDataValue = argument1.value();
+    auto* keyDataBuffer = dynamicDowncast<JSC::JSArrayBuffer>(keyDataValue);
+    if (!dynamicDowncast<JSC::JSArrayBufferView>(keyDataValue) && (!keyDataBuffer || keyDataBuffer->isShared())) {
+        if (!keyDataValue.isObject() && !keyDataValue.isUndefinedOrNull()) [[unlikely]]
+            return Bun::throwError(lexicalGlobalObject, throwScope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "Failed to execute 'importKey' on 'SubtleCrypto': 2nd argument cannot be converted to a dictionary"_s);
+        keyData = convert<IDLDictionary<JsonWebKey>>(*lexicalGlobalObject, keyDataValue);
         RETURN_IF_EXCEPTION(throwScope, {});
     } else {
-        // Node picks the converter by format: buffer formats never read the
-        // JWK members, so a poisoned getter cannot fire and no exception is
-        // swallowed when the argument is not buffer-like.
-        JSC::JSValue keyDataValue = argument1.value();
-        if (!dynamicDowncast<JSC::JSArrayBuffer>(keyDataValue) && !dynamicDowncast<JSC::JSArrayBufferView>(keyDataValue)) [[unlikely]]
-            return Bun::throwError(lexicalGlobalObject, throwScope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "Failed to execute 'importKey' on 'SubtleCrypto': 2nd argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView."_s);
-        auto bufferData = convert<IDLUnion<IDLArrayBufferView, IDLArrayBuffer>>(*lexicalGlobalObject, keyDataValue);
+        auto bufferData = SubtleCrypto::convertBufferSource(*lexicalGlobalObject, keyDataValue, "Failed to execute 'importKey' on 'SubtleCrypto': "_s, "2nd argument"_s);
         RETURN_IF_EXCEPTION(throwScope, {});
         std::visit([&](auto&& alternative) { keyData = WTF::move(alternative); }, WTF::move(bufferData));
     }
@@ -430,7 +451,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_importKeyBody(
     auto extractable = convert<IDLBoolean>(*lexicalGlobalObject, argument3.value());
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument4 = callFrame->uncheckedArgument(4);
-    auto keyUsages = convert<IDLSequence<IDLEnumeration<CryptoKeyUsage>>>(*lexicalGlobalObject, argument4.value());
+    auto keyUsages = convertKeyUsages(*lexicalGlobalObject, argument4.value(), "importKey"_s, "5th"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLPromise<IDLInterface<CryptoKey>>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, [&]() -> decltype(auto) { return impl.importKey(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(format), WTF::move(keyData), WTF::move(algorithm), WTF::move(extractable), WTF::move(keyUsages), WTF::move(promise)); })));
 }
@@ -443,6 +464,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_importKey, (JSGlobalObj
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_exportKeyBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -476,6 +498,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_exportKey, (JSGlobalObj
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_wrapKeyBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -513,6 +536,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_wrapKey, (JSGlobalObjec
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_unwrapKeyBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -531,7 +555,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_unwrapKeyBody(
     }
     auto format = *parsedFormat;
     EnsureStillAliveScope argument1 = callFrame->uncheckedArgument(1);
-    auto wrappedKey = convert<IDLUnion<IDLArrayBufferView, IDLArrayBuffer>>(*lexicalGlobalObject, argument1.value());
+    auto wrappedKey = SubtleCrypto::convertBufferSource(*lexicalGlobalObject, argument1.value(), "Failed to execute 'unwrapKey' on 'SubtleCrypto': "_s, "2nd argument"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument2 = callFrame->uncheckedArgument(2);
     auto unwrappingKey = convert<IDLInterface<CryptoKey>>(*lexicalGlobalObject, argument2.value(), [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentTypeError(lexicalGlobalObject, scope, 2, "unwrappingKey"_s, "SubtleCrypto"_s, "unwrapKey"_s, "CryptoKey"_s); });
@@ -546,7 +570,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_unwrapKeyBody(
     auto extractable = convert<IDLBoolean>(*lexicalGlobalObject, argument5.value());
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument6 = callFrame->uncheckedArgument(6);
-    auto keyUsages = convert<IDLSequence<IDLEnumeration<CryptoKeyUsage>>>(*lexicalGlobalObject, argument6.value());
+    auto keyUsages = convertKeyUsages(*lexicalGlobalObject, argument6.value(), "unwrapKey"_s, "7th"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLPromise<IDLInterface<CryptoKey>>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, [&]() -> decltype(auto) { return impl.unwrapKey(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(format), WTF::move(wrappedKey), *unwrappingKey, WTF::move(unwrapAlgorithm), WTF::move(unwrappedKeyAlgorithm), WTF::move(extractable), WTF::move(keyUsages), WTF::move(promise)); })));
 }
@@ -559,6 +583,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_unwrapKey, (JSGlobalObj
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_getPublicKeyBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -570,7 +595,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_getPublicKeyBo
     auto key = convert<IDLInterface<CryptoKey>>(*lexicalGlobalObject, argument0.value(), [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentTypeError(lexicalGlobalObject, scope, 0, "key"_s, "SubtleCrypto"_s, "getPublicKey"_s, "CryptoKey"_s); });
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument1 = callFrame->uncheckedArgument(1);
-    auto keyUsages = convert<IDLSequence<IDLEnumeration<CryptoKeyUsage>>>(*lexicalGlobalObject, argument1.value());
+    auto keyUsages = convertKeyUsages(*lexicalGlobalObject, argument1.value(), "getPublicKey"_s, "2nd"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLPromise<IDLInterface<CryptoKey>>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, [&]() -> decltype(auto) { return impl.getPublicKey(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), *key, WTF::move(keyUsages), WTF::move(promise)); })));
 }
@@ -583,6 +608,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_getPublicKey, (JSGlobal
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_encapsulateBitsBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -607,6 +633,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_encapsulateBits, (JSGlo
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_encapsulateKeyBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -627,7 +654,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_encapsulateKey
     auto extractable = convert<IDLBoolean>(*lexicalGlobalObject, argument3.value());
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument4 = callFrame->uncheckedArgument(4);
-    auto keyUsages = convert<IDLSequence<IDLEnumeration<CryptoKeyUsage>>>(*lexicalGlobalObject, argument4.value());
+    auto keyUsages = convertKeyUsages(*lexicalGlobalObject, argument4.value(), "encapsulateKey"_s, "5th"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLPromise<IDLAny>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, [&]() -> decltype(auto) { return impl.encapsulateKey(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(algorithm), *encapsulationKey, WTF::move(sharedKeyAlgorithm), WTF::move(extractable), WTF::move(keyUsages), WTF::move(promise)); })));
 }
@@ -640,6 +667,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_encapsulateKey, (JSGlob
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_decapsulateBitsBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -654,7 +682,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_decapsulateBit
     auto decapsulationKey = convert<IDLInterface<CryptoKey>>(*lexicalGlobalObject, argument1.value(), [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentTypeError(lexicalGlobalObject, scope, 1, "decapsulationKey"_s, "SubtleCrypto"_s, "decapsulateBits"_s, "CryptoKey"_s); });
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument2 = callFrame->uncheckedArgument(2);
-    auto ciphertext = convert<IDLUnion<IDLArrayBufferView, IDLArrayBuffer>>(*lexicalGlobalObject, argument2.value());
+    auto ciphertext = SubtleCrypto::convertBufferSource(*lexicalGlobalObject, argument2.value(), "Failed to execute 'decapsulateBits' on 'SubtleCrypto': "_s, "3rd argument"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLPromise<IDLArrayBuffer>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, [&]() -> decltype(auto) { return impl.decapsulateBits(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(algorithm), *decapsulationKey, WTF::move(ciphertext), WTF::move(promise)); })));
 }
@@ -667,6 +695,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_decapsulateBits, (JSGlo
 
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_decapsulateKeyBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
+    promise->setFulfillsWithoutThenLookup();
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     UNUSED_PARAM(throwScope);
@@ -681,7 +710,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_decapsulateKey
     auto decapsulationKey = convert<IDLInterface<CryptoKey>>(*lexicalGlobalObject, argument1.value(), [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentTypeError(lexicalGlobalObject, scope, 1, "decapsulationKey"_s, "SubtleCrypto"_s, "decapsulateKey"_s, "CryptoKey"_s); });
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument2 = callFrame->uncheckedArgument(2);
-    auto ciphertext = convert<IDLUnion<IDLArrayBufferView, IDLArrayBuffer>>(*lexicalGlobalObject, argument2.value());
+    auto ciphertext = SubtleCrypto::convertBufferSource(*lexicalGlobalObject, argument2.value(), "Failed to execute 'decapsulateKey' on 'SubtleCrypto': "_s, "3rd argument"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument3 = callFrame->uncheckedArgument(3);
     auto sharedKeyAlgorithm = convert<IDLUnion<IDLObject, IDLDOMString>>(*lexicalGlobalObject, argument3.value());
@@ -690,7 +719,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_decapsulateKey
     auto extractable = convert<IDLBoolean>(*lexicalGlobalObject, argument4.value());
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument5 = callFrame->uncheckedArgument(5);
-    auto keyUsages = convert<IDLSequence<IDLEnumeration<CryptoKeyUsage>>>(*lexicalGlobalObject, argument5.value());
+    auto keyUsages = convertKeyUsages(*lexicalGlobalObject, argument5.value(), "decapsulateKey"_s, "6th"_s);
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLPromise<IDLInterface<CryptoKey>>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, [&]() -> decltype(auto) { return impl.decapsulateKey(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(algorithm), *decapsulationKey, WTF::move(ciphertext), WTF::move(sharedKeyAlgorithm), WTF::move(extractable), WTF::move(keyUsages), WTF::move(promise)); })));
 }
@@ -703,12 +732,9 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoPrototypeFunction_decapsulateKey, (JSGlob
 
 JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoConstructorFunction_supports, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(WebCrypto, jsSubtleCryptoConstructorFunction_supports);
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
-
-    // Node requires `this` to be the SubtleCrypto constructor itself.
-    if (!dynamicDowncast<JSSubtleCryptoDOMConstructor>(callFrame->thisValue()))
-        return Bun::throwError(lexicalGlobalObject, throwScope, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type SubtleCrypto constructor"_s);
 
     if (callFrame->argumentCount() < 2) [[unlikely]]
         return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
@@ -718,9 +744,22 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoConstructorFunction_supports, (JSGlobalOb
     EnsureStillAliveScope argument1 = callFrame->uncheckedArgument(1);
     auto algorithm = convert<IDLUnion<IDLObject, IDLDOMString>>(*lexicalGlobalObject, argument1.value());
     RETURN_IF_EXCEPTION(throwScope, {});
-    JSValue lengthOrAdditionalAlgorithm = callFrame->argumentCount() > 2 ? callFrame->uncheckedArgument(2) : jsNull();
 
-    bool result = SubtleCrypto::supports(*lexicalGlobalObject, operation, WTF::move(algorithm), lengthOrAdditionalAlgorithm);
+    // https://webidl.spec.whatwg.org/#dfn-overload-resolution-algorithm: undefined, null and a Number select the length.
+    JSValue argument2 = callFrame->argument(2);
+    SubtleCrypto::LengthOrAdditionalAlgorithm lengthOrAdditionalAlgorithm;
+    if (argument2.isNumber()) {
+        lengthOrAdditionalAlgorithm = std::optional<unsigned> { SubtleCrypto::convertEnforcingRange(*lexicalGlobalObject, argument2, std::numeric_limits<uint32_t>::max(), "Failed to execute 'supports' on 'SubtleCrypto': "_s, "3rd argument"_s) };
+        RETURN_IF_EXCEPTION(throwScope, {});
+    } else if (argument2.isObject())
+        lengthOrAdditionalAlgorithm.emplace<SubtleCrypto::AlgorithmIdentifier>(std::in_place_type<JSC::Strong<JSC::JSObject>>, vm, asObject(argument2));
+    else if (!argument2.isUndefinedOrNull()) {
+        auto name = argument2.toWTFString(lexicalGlobalObject);
+        RETURN_IF_EXCEPTION(throwScope, {});
+        lengthOrAdditionalAlgorithm.emplace<SubtleCrypto::AlgorithmIdentifier>(WTF::move(name));
+    }
+
+    bool result = SubtleCrypto::supports(*lexicalGlobalObject, operation, WTF::move(algorithm), WTF::move(lengthOrAdditionalAlgorithm));
     RETURN_IF_EXCEPTION(throwScope, {});
     return JSValue::encode(jsBoolean(result));
 }

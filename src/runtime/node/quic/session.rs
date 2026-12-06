@@ -1,7 +1,7 @@
 //! Node's `internalBinding('quic').Session` analog (node/src/quic/session.{h,cc}).
 
 use core::cell::Cell;
-use core::ffi::{c_char, c_int, c_uint, c_void};
+use core::ffi::{c_char, c_int, c_void};
 use core::ptr::null_mut;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -36,6 +36,7 @@ const LISTENER_FLAG_DATAGRAM_STATUS: u32 = 0x4;
 const LISTENER_FLAG_SESSION_TICKET: u32 = 0x8;
 const LISTENER_FLAG_NEW_TOKEN: u32 = 0x10;
 const LISTENER_FLAG_ORIGIN: u32 = 0x20;
+const LISTENER_FLAG_APPLICATION: u32 = 0x40;
 
 /// RFC 9412 sec 2: each Origin-Entry is a 16-bit length prefix followed by
 /// the ASCII origin.
@@ -52,6 +53,8 @@ const STREAM_ID_UNI_BIT: u64 = 0x2;
 /// HTTP/3 application error codes (RFC 9114 §8.1).
 const H3_NO_ERROR: u64 = 0x100;
 pub(super) const H3_INTERNAL_ERROR: u64 = 0x102;
+/// The server did no application processing.
+pub(super) const H3_REQUEST_REJECTED: u64 = 0x10b;
 
 /// Node's `Session::Application::Type` (node/src/quic/application.h). 0 means no application.
 const APPLICATION_DEFAULT: u8 = 1;
@@ -139,10 +142,12 @@ pub(crate) struct SessionState {
     pub(crate) stream_open_allowed: u8,
     pub(crate) priority_supported: u8,
     pub(crate) headers_supported: u8,
+    pub(crate) stream_callbacks_supported: u8,
     pub(crate) wrapped: u8,
     pub(crate) application_type: u8,
     pub(crate) no_error_code: u64,
     pub(crate) internal_error_code: u64,
+    pub(crate) request_rejected_code: u64,
     pub(crate) max_datagram_size: u16,
     pub(crate) last_datagram_id: u64,
     pub(crate) max_pending_datagrams: u16,
@@ -280,6 +285,14 @@ pub(super) enum SessionEvent {
     EarlyDataFailed,
     /// HTTP/3 ORIGIN frame payload (RFC 9412).
     Origin(Vec<u8>),
+    /// The peer's HTTP/3 SETTINGS frame.
+    PeerSettings {
+        max_field_section_size: u64,
+        qpack_max_table_capacity: u64,
+        qpack_blocked_streams: u64,
+        enable_connect_protocol: bool,
+        enable_datagrams: bool,
+    },
     /// Version Negotiation packet (RFC 8999 sec 6).
     VersionNegotiation {
         server_versions: Vec<u32>,
@@ -345,6 +358,8 @@ pub(crate) struct QuicSession {
     close_when_bound: Cell<bool>,
     /// Set once TLS has parsed a server session's ClientHello, which queues the listen callback.
     announced: Cell<bool>,
+    /// The server name and the protocol that a server session took from the ClientHello.
+    client_hello: JsCell<Option<(Option<Vec<u8>>, Vec<u8>)>>,
     deferred_close: JsCell<Option<(bool, u64, Vec<u8>)>>,
     handshake_pending_ok: Cell<bool>,
     reject_unverified_peer: Cell<bool>,
@@ -399,6 +414,7 @@ impl QuicSession {
             new_token_reported: Cell::new(false),
             close_when_bound: Cell::new(false),
             announced: Cell::new(false),
+            client_hello: JsCell::new(None),
             deferred_close: JsCell::new(None),
             handshake_pending_ok: Cell::new(false),
             reject_unverified_peer: Cell::new(true),
@@ -457,10 +473,13 @@ impl QuicSession {
                 Some(Engine { is_http: false, .. }) => {
                     s.application_type = APPLICATION_DEFAULT;
                     s.headers_supported = HEADERS_UNSUPPORTED;
+                    s.stream_callbacks_supported = HEADERS_UNSUPPORTED;
                 }
                 Some(Engine { is_http: true, .. }) => {
                     s.application_type = APPLICATION_HTTP3;
                     s.headers_supported = HEADERS_SUPPORTED;
+                    s.stream_callbacks_supported = HEADERS_SUPPORTED;
+                    s.request_rejected_code = H3_REQUEST_REJECTED;
                     s.priority_supported = 1;
                     s.no_error_code = H3_NO_ERROR;
                     s.internal_error_code = H3_INTERNAL_ERROR;
@@ -489,10 +508,12 @@ impl QuicSession {
     }
 
     /// Node announces a session at its first Initial, after a Retry validated the address. Bun sends no Retry.
-    pub(super) fn on_client_hello(&self) {
+    pub(super) fn on_client_hello(&self, servername: Option<&[u8]>, protocol: &[u8]) {
         if self.announced.replace(true) {
             return;
         }
+        self.client_hello
+            .set(Some((servername.map(<[u8]>::to_vec), protocol.to_vec())));
         if let Some(endpoint) = self.endpoint_ref() {
             endpoint.announce(core::ptr::from_ref(self).cast_mut());
         }
@@ -734,7 +755,6 @@ impl QuicSession {
         match self.create_stream(global, self.handle(), Some(raw)) {
             Ok((key, qs, _handle)) => {
                 qs.mark_wrote_to_lsquic();
-                self.bump_stream_stat(raw.id(), false);
                 self.push_event(SessionEvent::StreamReady {
                     stream: key,
                     remote: true,
@@ -836,6 +856,10 @@ impl QuicSession {
 
     pub(super) fn process_events(&self, global: &JSGlobalObject, mut defer_closes: bool) {
         self.refresh_conn_stats();
+        for &(_, stream) in self.streams.get() {
+            // SAFETY: `streams` only lists streams whose wrapper is alive.
+            unsafe { &*stream }.refresh_acknowledged();
+        }
         // Every callback below can run user JS that destroys this session
         // (dropping the wrapper Strong) and can trigger GC, so hold a Strong
         // for the duration -- `deliver_pending_tickets` touches `self` after.
@@ -860,7 +884,12 @@ impl QuicSession {
                 self.schedule_process();
                 break;
             }
-            if !matches!(event, SessionEvent::PeerClose { .. } | SessionEvent::Closed) {
+            if !matches!(
+                event,
+                SessionEvent::PeerClose { .. }
+                    | SessionEvent::Closed
+                    | SessionEvent::HandshakeDone { ok: false }
+            ) {
                 defer_closes = true;
             }
             if self.destroyed.get() {
@@ -944,6 +973,9 @@ impl QuicSession {
                 // A remote stream that arrives already-reset while this
                 // session's close is in the same batch must never be
                 // surfaced (Node's onstream count excludes it).
+                if remote {
+                    self.bump_stream_stat(stream.stream_id() as u64, false);
+                }
                 if remote && self.conn.get().is_none() && stream.pre_reset_code().is_some() {
                     stream.suppress_announce();
                     return Ok(());
@@ -1182,6 +1214,40 @@ impl QuicSession {
                         supported_arr,
                     ],
                 );
+            }
+            SessionEvent::PeerSettings {
+                max_field_section_size,
+                qpack_max_table_capacity,
+                qpack_blocked_streams,
+                enable_connect_protocol,
+                enable_datagrams,
+            } => {
+                let local = self.application_options_object(global)?;
+                let options = JSValue::create_empty_object_with_null_prototype(global);
+                let own = |name: &str| -> JsResult<JSValue> {
+                    Ok(local.get(global, name)?.unwrap_or(JSValue::UNDEFINED))
+                };
+                let big = |v: u64| JSValue::from_uint64_no_truncate(global, v);
+                let put = |name: &str, value: JSValue| options.put(global, name.as_bytes(), value);
+                put("maxHeaderPairs", own("maxHeaderPairs")?);
+                put("maxHeaderLength", own("maxHeaderLength")?);
+                put("maxFieldSectionSize", big(max_field_section_size)?);
+                put("qpackMaxDtableCapacity", big(qpack_max_table_capacity)?);
+                put(
+                    "qpackEncoderMaxDtableCapacity",
+                    own("qpackEncoderMaxDtableCapacity")?,
+                );
+                put("qpackBlockedStreams", big(qpack_blocked_streams)?);
+                put(
+                    "enableConnectProtocol",
+                    JSValue::js_boolean(enable_connect_protocol),
+                );
+                put("enableDatagrams", JSValue::js_boolean(enable_datagrams));
+                self.application_options_js
+                    .set(Some(Strong::create(options, global)));
+                if self.has_listener(LISTENER_FLAG_APPLICATION) {
+                    callbacks::call(global, "onSessionApplication", self.handle(), &[options]);
+                }
             }
             SessionEvent::Origin(payload) => {
                 if !self.has_listener(LISTENER_FLAG_ORIGIN) {
@@ -1440,7 +1506,7 @@ impl QuicSession {
             if let Some(c) = self.conn() {
                 c.abort_error(
                     false,
-                    CRYPTO_ERROR_CERTIFICATE_REQUIRED as c_uint,
+                    CRYPTO_ERROR_CERTIFICATE_REQUIRED,
                     c"peer did not provide a certificate",
                 );
             }
@@ -1685,7 +1751,7 @@ impl QuicSession {
         let Some(c) = self.conn() else { return };
         if app || code != 0 || reason.len() > 1 {
             let creason = core::ffi::CStr::from_bytes_until_nul(reason).unwrap_or(c"close");
-            c.abort_error(app, code.min(u32::MAX as u64) as core::ffi::c_uint, creason);
+            c.abort_error(app, code, creason);
         } else {
             c.close();
         }
@@ -1971,6 +2037,35 @@ impl QuicSession {
         }
         Ok(JSValue::UNDEFINED)
     }
+    /// `(servername, protocol)`, once they are final.
+    fn with_tls_names<R>(&self, f: impl FnOnce(Option<&[u8]>, Option<&[u8]>) -> R) -> Option<R> {
+        if self.destroyed.get() {
+            return None;
+        }
+        if let Some((servername, protocol)) = self.client_hello.get() {
+            return Some(f(servername.as_deref(), Some(protocol)));
+        }
+        if self.with_state(|s| s.handshake_completed) == 0 {
+            return None;
+        }
+        let snapshot = self.hsk_snapshot.get().as_ref()?;
+        Some(f(snapshot.sni.as_deref(), snapshot.alpn.as_deref()))
+    }
+    pub(crate) fn get_servername(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let global = cx.global();
+        self.with_tls_names(|servername, _| match servername {
+            Some(name) if !name.is_empty() => bun_string_jsc::create_utf8_for_js(global, name),
+            _ => Ok(JSValue::FALSE),
+        })
+        .unwrap_or(Ok(JSValue::NULL))
+    }
+    pub(crate) fn get_alpn_protocol(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let global = cx.global();
+        self.with_tls_names(|_, protocol| {
+            bun_string_jsc::create_utf8_for_js(global, protocol.unwrap_or_default())
+        })
+        .unwrap_or(Ok(JSValue::NULL))
+    }
     pub(crate) fn get_ephemeral_key(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
         // SAFETY: only lsquic frees the `SSL`, and the one call that uses `ssl` does not call lsquic.
@@ -2008,7 +2103,9 @@ impl QuicSession {
         self.conn().map_or(null_mut(), |conn| conn.ssl().cast())
     }
     pub(crate) fn application_options(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let global = cx.global();
+        self.application_options_object(cx.global())
+    }
+    fn application_options_object(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
         if let Some(stored) = self.application_options_js.get().as_ref().map(Strong::get) {
             if !stored.is_empty_or_undefined_or_null() {
                 return Ok(stored);
@@ -2112,7 +2209,12 @@ impl QuicSession {
     }
     pub(crate) fn remote_transport_params(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
-        if let Some(tp) = self.conn().and_then(|c| c.peer_transport_params()) {
+        let live = match (self.conn(), self.mini_conn.get()) {
+            (Some(conn), _) => conn.peer_transport_params(),
+            (None, Some(mini)) => mini.peer_transport_params(),
+            (None, None) => None,
+        };
+        if let Some(tp) = live {
             return Self::transport_params_to_js(global, &tp);
         }
         match self
@@ -2241,7 +2343,7 @@ impl QuicSession {
             });
             conn.abort_error(
                 false,
-                CRYPTO_ERROR_BAD_CERTIFICATE as c_uint,
+                CRYPTO_ERROR_BAD_CERTIFICATE,
                 c"peer certificate verification failed",
             );
         }
@@ -2432,6 +2534,23 @@ impl QuicSession {
             let payload = self.origin_buf.with_mut(core::mem::take);
             self.push_event(SessionEvent::Origin(payload));
         }
+    }
+
+    pub(super) extern "C" fn on_h3_settings(
+        &self,
+        max_field_section_size: u64,
+        qpack_max_table_capacity: u64,
+        qpack_blocked_streams: u64,
+        enable_connect_protocol: c_int,
+        h3_datagram: c_int,
+    ) {
+        self.push_event(SessionEvent::PeerSettings {
+            max_field_section_size,
+            qpack_max_table_capacity,
+            qpack_blocked_streams,
+            enable_connect_protocol: enable_connect_protocol != 0,
+            enable_datagrams: h3_datagram != 0,
+        });
     }
 
     pub(super) extern "C" fn on_path_switch(

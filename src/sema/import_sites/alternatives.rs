@@ -4957,21 +4957,21 @@ impl Follower<'_, '_, '_> {
                         written.contains(key) || !may_change_or_hand_on_its_object(key)
                     });
                 }
-                let Some(written) = self.properties_of(literal) else {
-                    return false;
-                };
-                read.iter().all(|key| {
-                    let mut under_key = written.iter().filter(|it| it.0 == *key).peekable();
-                    match under_key.peek() {
-                        Some(_) => under_key.all(|it| {
-                            self.values_of(it.1).is_some_and(|named| {
+                self.lists_what_it_writes(literal)
+                    && read.iter().all(|key| {
+                        let Some(under_key) = self.values_under_key(literal, key) else {
+                            return false;
+                        };
+                        if under_key.is_empty() {
+                            return !may_change_or_hand_on_its_object(key);
+                        }
+                        under_key.into_iter().all(|value| {
+                            self.values_of(value).is_some_and(|named| {
                                 let mut named = named.iter();
                                 named.all(|it| self.cannot_change_what_it_is_called_on(it))
                             })
-                        }),
-                        None => !may_change_or_hand_on_its_object(key),
-                    }
-                })
+                        })
+                    })
             }
             Held::List(places) => {
                 let is_blind = |key: &Vec<u8>| {

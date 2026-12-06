@@ -320,8 +320,15 @@ pub mod c {
         ) -> Option<OwnedSslCtx>;
         // safe: no args; reads a process-global counter — no preconditions.
         pub safe fn us_ssl_ctx_live_count() -> c_long;
+        pub fn us_ssl_ctx_enable_ticket_key_callback(ctx: *mut SSL_CTX);
         // safe: no args; computed once per process and never freed.
         pub safe fn us_get_default_ca_store_digest() -> &'static [u8; 32];
+        /// `algorithm` is the RFC 8879 id. Returns 0 for one that `ctx` already has.
+        pub safe fn us_ssl_ctx_add_cert_compression(
+            ctx: &SSL_CTX,
+            algorithm: core::ffi::c_int,
+        ) -> core::ffi::c_int;
+        pub safe fn us_ssl_ctx_set_options(ctx: &SSL_CTX, options: u32);
         /// Appends the certificates in the NUL-terminated PEM `content` to
         /// `ctx`'s trust store; returns 0 when nothing could be added.
         pub fn us_ssl_ctx_add_ca_cert(

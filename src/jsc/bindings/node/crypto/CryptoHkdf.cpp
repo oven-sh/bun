@@ -216,7 +216,7 @@ JSC_DEFINE_HOST_FUNCTION(jsHkdf, (JSGlobalObject * lexicalGlobalObject, JSC::Cal
     V::validateFunction(scope, lexicalGlobalObject, callback, "callback"_s);
     RETURN_IF_EXCEPTION(scope, {});
 
-    NodeCryptoJob::schedule<HkdfJobCtx>(lexicalGlobalObject, callback, WTF::move(ctx.value()));
+    NodeCryptoJob::schedule<HkdfJobCtx>(lexicalGlobalObject, AsyncHooksEvent::DeriveBitsRequest, callback, WTF::move(ctx.value()));
 
     return JSValue::encode(jsUndefined());
 }

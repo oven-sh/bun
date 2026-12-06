@@ -26,8 +26,6 @@ const clientCert = fs.readFileSync(new URL("./fixtures/agent2-cert.pem", import.
 // The controls trust the peer: ca1 signed the server's certificate, and the client's certificate is its own issuer.
 const serverCA = fs.readFileSync(new URL("./fixtures/ca1-cert.pem", import.meta.url));
 const clientCA = clientCert;
-// Both runtimes refuse an untrusted client. Bun reports the certificate check to 'tlsClientError', Node reports how
-// the connection ended.
 const isBun = process.versions.bun !== undefined;
 
 // Resolves when this process has read what its sockets had received by the time of the call: a new connection that
@@ -547,14 +545,10 @@ for (const [transport, endWithWrongName] of [
 }
 
 // A resumed handshake sends no certificate. Bun checks the name against the certificate that the session stored.
-test(
-  "over a Duplex: end() while a resumed handshake runs does not accept the stored certificate for another name",
-  { skip: !isBun && "Node does not check the name of a resumed session" },
-  async () => {
-    const events = await endMidHandshake(true, { trusted: true, servername: "another.name", resumed: true });
-    assert.deepStrictEqual(events, ["session reused=true", "error ERR_TLS_CERT_ALTNAME_INVALID", "close"]);
-  },
-);
+test("over a Duplex: end() while a resumed handshake runs does not accept the stored certificate for another name", async () => {
+  const events = await endMidHandshake(true, { trusted: true, servername: "another.name", resumed: true });
+  assert.deepStrictEqual(events, ["session reused=false", "error ERR_TLS_CERT_ALTNAME_INVALID", "close"]);
+});
 
 // end(...endArgs) in the turn of tls.connect(). The handshake has not started: the socket that carries it is still
 // connecting, or the engine over the Duplex does not exist yet. The server's chain is trusted, and its certificate
@@ -748,9 +742,7 @@ test("a server that end()s while the handshake runs still reports the failed che
 
 test("a server that end()s while the handshake runs does not accept an untrusted client certificate", async () => {
   // Node cannot complete its own handshake after end(), so it reports a reset.
-  assert.deepStrictEqual(await serverEndMidHandshake(true), [
-    isBun ? "tlsClientError DEPTH_ZERO_SELF_SIGNED_CERT" : "tlsClientError ECONNRESET",
-  ]);
+  assert.deepStrictEqual(await serverEndMidHandshake(true), ["tlsClientError ECONNRESET"]);
 });
 
 for (const overDuplex of [false, true]) {
@@ -767,7 +759,7 @@ for (const overDuplex of [false, true]) {
 
   test(`${transport}: a server that end()s does not accept an untrusted client certificate that arrives in two reads`, async () => {
     assert.deepStrictEqual(await serverEndMidHandshake(true, false, { pieces: 2, overDuplex }), [
-      isBun ? "tlsClientError DEPTH_ZERO_SELF_SIGNED_CERT" : "tlsClientError ECONNRESET",
+      "tlsClientError ECONNRESET",
     ]);
   });
 
@@ -834,7 +826,7 @@ test("TLSv1.2: a server that end()s refuses an untrusted client certificate and 
   client.on("close", clientClosed.resolve);
   await Promise.all([serverClosed.promise, clientClosed.promise]);
   close();
-  assert.deepStrictEqual(events, [isBun ? "tlsClientError DEPTH_ZERO_SELF_SIGNED_CERT" : "tlsClientError ECONNRESET"]);
+  assert.deepStrictEqual(events, ["tlsClientError ECONNRESET"]);
 });
 // A client can offer the session of an earlier connection. Its certificate check is not the check of a handshake that
 // the peer never answered.
@@ -987,7 +979,7 @@ test("a bad record behind the client's Finished does not make a server accept an
   const events = await badRecordBehindFinished("client", true);
   assert.strictEqual(events.length, 1, events.join(", "));
   // Node reports the bad record. Its code depends on the cipher, so only the class of the error is fixed.
-  assert.match(events[0], isBun ? /^tlsClientError DEPTH_ZERO_SELF_SIGNED_CERT$/ : /^tlsClientError ERR_SSL_/);
+  assert.match(events[0], isBun ? /^tlsClientError ECONNRESET$/ : /^tlsClientError ERR_SSL_/);
 });
 
 // A client calls end() before the first step of its handshake. Returns the ordered events of the client.

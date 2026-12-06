@@ -8,6 +8,7 @@ import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { generateBuildOptionsRs } from "../../scripts/build/buildOptionsRs.ts";
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
 import { webkit } from "../../scripts/build/deps/webkit.ts";
 import { computeFlags } from "../../scripts/build/flags.ts";
@@ -90,6 +91,12 @@ test("--ffi=off defines BUN_DISABLE_FFI, and nothing else does", () => {
   expect(computeFlags(config({ ffi: false }, String(dir))).defines).toContain(define);
   expect(computeFlags(config({}, String(dir))).defines).not.toContain(define);
   expect(computeFlags(config({ ffi: true, shadowRealm: false }, String(dir))).defines).not.toContain(define);
+});
+
+test.each([true, false])("the Rust side learns of ffi: %p", ffi => {
+  using dir = tempDir("build-left-out-features", {});
+  const options = readFileSync(generateBuildOptionsRs(config({ ffi }, String(dir))), "utf8");
+  expect(options).toContain(`pub const ENABLE_FFI: bool = ${ffi};`);
 });
 
 test("--web-assembly=off takes a WebKit compiled without WebAssembly: a local one, or the one such prebuilt", () => {
@@ -181,6 +188,14 @@ describe.skipIf(callsNativeFunctions())("a Bun built with --ffi=off", () => {
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  test("has no node:ffi", async () => {
+    const source = `
+      const { builtinModules, isBuiltin } = require("node:module");
+      console.log(isBuiltin("node:ffi"), builtinModules.includes("node:ffi"), process.allowedNodeEnvironmentFlags.has("--experimental-ffi"));
+    `;
+    expect(await run(source)).toEqual({ stdout: "false false false", stderr: "", exitCode: 0 });
   });
 
   test.skipIf(isWindows || !compiler)("dlopen() and cc() load no library", async () => {

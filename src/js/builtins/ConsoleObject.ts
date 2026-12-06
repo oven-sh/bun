@@ -144,7 +144,7 @@ export function write(this: Console & { $writer: $Node.FileSink | undefined }, i
 // to do extra work at startup, since most people do not need `console.Console`.
 // TODO: probably could extract `getStringWidth`; probably make that a native function. note how it is copied from `readline.js`
 export function createConsoleConstructor(console: Console) {
-  const { inspect, formatWithOptions } = require("node:util");
+  const { inspect, formatWithOptions } = require("internal/util/inspect");
   require("node:buffer");
   const { isMapIterator, isSetIterator } = require("node:util/types");
 
@@ -206,10 +206,7 @@ export function createConsoleConstructor(console: Console) {
     for (let i = 0; i < row.length; i++) {
       const cell = row[i];
       const len = getStringWidth(cell);
-      const needed = (columnWidths[i] - len) / 2;
-      // round(needed) + ceil(needed) will always add up to the amount
-      // of spaces we need while also left justifying the output.
-      out += StringPrototypeRepeat.$call(" ", needed) + cell + StringPrototypeRepeat.$call(" ", Math.ceil(needed));
+      out += cell + StringPrototypeRepeat.$call(" ", columnWidths[i] - len);
       if (i !== row.length - 1) out += tableChars.middle;
     }
     out += tableChars.right;
@@ -268,8 +265,8 @@ export function createConsoleConstructor(console: Console) {
   const kBindProperties = Symbol("kBindProperties");
   const kBindStreamsEager = Symbol("kBindStreamsEager");
   const kBindStreamsLazy = Symbol("kBindStreamsLazy");
-  const kUseStdout = Symbol("kUseStdout");
-  const kUseStderr = Symbol("kUseStderr");
+  const kUseStdout = 1;
+  const kUseStderr = 2;
 
   type StreamSymbol = typeof kUseStdout | typeof kUseStderr;
   type ColorMode = "auto" | boolean;
@@ -305,7 +302,7 @@ export function createConsoleConstructor(console: Console) {
       groupIndentation?: number,
     ): void;
     [kWriteToConsole](this: ConsoleInstance, streamSymbol: StreamSymbol, string: string): boolean | undefined;
-    [kGetInspectOptions](this: ConsoleInstance, stream: ConsoleStream): ConsoleInspectOptions;
+    [kGetInspectOptions](this: ConsoleInstance, streamSymbol: StreamSymbol): ConsoleInspectOptions;
     [kFormatForStdout](this: ConsoleInstance, args: unknown[]): string;
     [kFormatForStderr](this: ConsoleInstance, args: unknown[]): string;
     log(this: ConsoleInstance, ...args: unknown[]): void;
@@ -538,7 +535,8 @@ export function createConsoleConstructor(console: Console) {
             const message = (e as Partial<Error>).message;
             // Console is a debugging utility, so it swallowing errors is not
             // desirable even in edge cases such as low stack space.
-            if (message === "Maximum call stack size exceeded.") throw e;
+            if (message === "Maximum call stack size exceeded." || message === "Maximum call stack size exceeded")
+              throw e;
             // Some memory is free again once an out-of-memory error has been thrown.
             if (
               !hasCalledWrite &&
@@ -559,8 +557,9 @@ export function createConsoleConstructor(console: Console) {
     },
     [kGetInspectOptions]: {
       ...consolePropAttributes,
-      value: function (this: ConsoleInstance, stream: ConsoleStream) {
+      value: function (this: ConsoleInstance, streamSymbol: StreamSymbol) {
         let color: ColorMode | undefined = this[kColorMode];
+        const stream = streamSymbol === kUseStdout ? this._stdout : this._stderr;
         if (color === "auto") {
           if (Bun.env["FORCE_COLOR"] !== undefined) {
             color = Bun.enableANSIColors;
@@ -584,14 +583,14 @@ export function createConsoleConstructor(console: Console) {
     [kFormatForStdout]: {
       ...consolePropAttributes,
       value: function (this: ConsoleInstance, args: unknown[]) {
-        const opts = this[kGetInspectOptions](this._stdout);
+        const opts = this[kGetInspectOptions](kUseStdout);
         return formatWithOptions(opts, ...args);
       },
     },
     [kFormatForStderr]: {
       ...consolePropAttributes,
       value: function (this: ConsoleInstance, args: unknown[]) {
-        const opts = this[kGetInspectOptions](this._stderr);
+        const opts = this[kGetInspectOptions](kUseStderr);
         return formatWithOptions(opts, ...args);
       },
     },
@@ -648,7 +647,7 @@ export function createConsoleConstructor(console: Console) {
         kUseStdout,
         inspect(object, {
           customInspect: false,
-          ...this[kGetInspectOptions](this._stdout),
+          ...this[kGetInspectOptions](kUseStdout),
           ...options,
         }),
       );
@@ -703,7 +702,9 @@ export function createConsoleConstructor(console: Console) {
       // It only makes sense to clear if _stdout is a TTY.
       // Otherwise, do nothing.
       if (this._stdout.isTTY && Bun.env["TERM"] !== "dumb") {
-        this._stdout.write("\x1B[2J\x1B[3J\x1B[H");
+        const { cursorTo, clearScreenDown } = require("internal/readline/callbacks");
+        cursorTo(this._stdout, 0, 0);
+        clearScreenDown(this._stdout);
       }
     },
 
@@ -754,6 +755,7 @@ export function createConsoleConstructor(console: Console) {
       }
 
       if (tabularData === null || typeof tabularData !== "object") return this.log(tabularData);
+      const { previewEntries } = require("internal/util/inspect");
       const final = (k: string[], v: string[][]) => this.log(table(k, v));
 
       const _inspect = (v: unknown): string => {
@@ -762,7 +764,7 @@ export function createConsoleConstructor(console: Console) {
           depth,
           maxArrayLength: 3,
           breakLength: Infinity,
-          ...this[kGetInspectOptions](this._stdout),
+          ...this[kGetInspectOptions](kUseStdout),
         };
         return inspect(v, opt);
       };
@@ -771,6 +773,9 @@ export function createConsoleConstructor(console: Console) {
       const mapIter = isMapIterator(tabularData);
       let isKeyValue = false;
       let i = 0;
+      if (mapIter) {
+        ({ 0: tabularData, 1: isKeyValue } = previewEntries(tabularData, true));
+      }
 
       if (isKeyValue || $isMap(tabularData)) {
         const keys: string[] = [];
@@ -793,7 +798,7 @@ export function createConsoleConstructor(console: Console) {
       }
 
       const setIter = isSetIterator(tabularData);
-      // if (setIter) tabularData = previewEntries(tabularData);
+      if (setIter) tabularData = previewEntries(tabularData);
 
       const setlike = setIter || mapIter || $isSet(tabularData);
       if (setlike) {

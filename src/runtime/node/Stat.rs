@@ -119,6 +119,10 @@ impl<const BIG: bool> StatType<BIG> {
             mtime_ms,
             ctime_ms,
             birthtime_ms,
+            Self::timespec_parts(a_time).1 as i32,
+            Self::timespec_parts(m_time).1 as i32,
+            Self::timespec_parts(c_time).1 as i32,
+            Self::timespec_parts(b_time).1 as i32,
         ))
     }
 }
@@ -143,6 +147,10 @@ unsafe extern "C" {
         mtime_ms: f64,
         ctime_ms: f64,
         birthtime_ms: f64,
+        atime_nsec: i32,
+        mtime_nsec: i32,
+        ctime_nsec: i32,
+        birthtime_nsec: i32,
     ) -> JSValue;
 
     safe fn Bun__createJSBigIntStatsObject(

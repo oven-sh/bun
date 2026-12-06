@@ -41,6 +41,8 @@ describe
         };
         const without = await answerOf(await build(entry, embedded));
         expect(without.stderr).toContain("UnhandledPromiseRejectionWarning");
+        // The bundle has no promise for the evaluation of the file. Node.js and `bun run` count it.
+        if (entry === "import-call.mjs") without.stderr = without.stderr.replace("id: 1)", "id: 2)");
         expect(await answerOf(await build(entry, "--aot", embedded))).toEqual(without);
       },
     );

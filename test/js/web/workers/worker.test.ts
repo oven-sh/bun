@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { once } from "events";
-import { bunEnv, bunExe, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, isWindows, tempDir } from "harness";
 import path from "path";
 import wt from "worker_threads";
 
@@ -831,5 +831,206 @@ describe("worker_threads", () => {
     });
     await p;
     expect(message).toEqual("hello");
+  });
+});
+
+test("parentPort of a web worker keeps track of its listeners", async () => {
+  using dir = tempDir("worker-parent-port-listeners", {
+    "worker.js": `
+      "use strict";
+      const { parentPort } = require("worker_threads");
+      parentPort.emit = parentPort.emit;
+      const seen = [], a = value => seen.push(value), state = () => [parentPort.eventNames(), parentPort.listenerCount("message")];
+      self.addEventListener("other", () => seen.push("other"));
+      parentPort.on("message", a).once("message", () => {}).on("custom", a);
+      const added = state();
+      self.dispatchEvent(new MessageEvent("message", { data: 1 }));
+      self.dispatchEvent(new CustomEvent("custom", { detail: 2 }));
+      parentPort.emit("message", 3);
+      const fired = state();
+      parentPort.removeAllListeners("custom");
+      const removedOne = state();
+      parentPort.removeAllListeners();
+      self.dispatchEvent(new Event("other"));
+      parentPort.setMaxListeners(20);
+      postMessage({ added, fired, removedOne, removedAll: state(), seen, max: parentPort.getMaxListeners() });
+    `,
+  });
+  const worker = new Worker(path.join(String(dir), "worker.js"));
+  const [[message]] = await Promise.all([once(worker, "message"), once(worker, "close")]);
+  expect(message.data).toEqual({
+    added: [["message", "custom"], 2],
+    fired: [["message", "custom"], 1],
+    removedOne: [["message"], 1],
+    removedAll: [[], 0],
+    seen: [1, 2, 3, "other"],
+    max: 20,
+  });
+});
+
+test("a web worker starts with null as a third argument", async () => {
+  // @ts-expect-error
+  const worker = new Worker("data:text/javascript,postMessage(require('worker_threads').isInternalThread)", {}, null);
+  const { promise, resolve, reject } = Promise.withResolvers<MessageEvent>();
+  worker.onmessage = resolve;
+  worker.onerror = reject;
+  expect((await promise).data).toBe(false);
+  worker.terminate();
+});
+
+test("Worker.prototype.postMessage() reads its second argument as Web IDL says", () => {
+  const worker = new Worker("data:text/javascript,");
+  try {
+    let reads = 0;
+    const buffer = new ArrayBuffer(1);
+    const transfer = {
+      get [Symbol.iterator]() {
+        reads++;
+        return () => [buffer].values();
+      },
+    };
+    worker.postMessage(buffer, transfer as any);
+    expect({ reads, byteLength: buffer.byteLength }).toEqual({ reads: 1, byteLength: 0 });
+    expect(worker.postMessage(1, { transfer: undefined })).toBeUndefined();
+    for (const invalid of [1, "*", [1], { transfer: null }, { transfer: 1 }]) {
+      expect(() => worker.postMessage(1, invalid as any)).toThrow(TypeError);
+    }
+  } finally {
+    worker.terminate();
+  }
+});
+
+describe.concurrent("--experimental-web-worker", () => {
+  async function run(files: Record<string, string>, ...flags: string[]) {
+    using dir = tempDir("experimental-web-worker", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--experimental-web-worker", ...flags, "main.js"],
+      cwd: String(dir),
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+  const printsFirstEvent = (...args: unknown[]) => `
+    const worker = new Worker(...${JSON.stringify(args)});
+    worker.onmessage = ({ data }) => (console.log(JSON.stringify(data)), worker.terminate());
+    worker.onerror = ({ message }) => console.log("error:", message);
+  `;
+
+  test("a classic script runs in a DedicatedWorkerGlobalScope", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": printsFirstEvent("dir/worker.mjs?query", { name: "a name" }),
+      "dir/worker.mjs": `
+        var declared = 1;
+        importScripts("imported.js", "data:text/javascript,order.push(2)");
+        import("./module.mjs").then(module => postMessage({
+          isScope: self instanceof DedicatedWorkerGlobalScope && this === self,
+          navigator: navigator instanceof WorkerNavigator && navigator.hardwareConcurrency > 0,
+          search: location.search,
+          required: require("./required.cjs"),
+          imported: module.default,
+          declared: self.declared,
+          name,
+          order,
+        }));`,
+      "dir/imported.js": `var order = [1];`,
+      "dir/module.mjs": `export default "module";`,
+      "dir/required.cjs": `module.exports = "required";`,
+    });
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({
+      isScope: true,
+      navigator: true,
+      search: "?query",
+      required: "required",
+      imported: "module",
+      declared: 1,
+      name: "a name",
+      order: [1, 2],
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  test("a module has no importScripts() and no require", async () => {
+    const worker = `let code; try { importScripts() } catch (e) { code = e.code } postMessage([code, typeof self.require, this === undefined]);`;
+    expect(await run({ "main.js": printsFirstEvent("w.cjs", { type: "module" }), "w.cjs": worker })).toEqual({
+      stdout: `["ERR_INVALID_STATE","undefined",true]\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("the constructor and importScripts() throw DOMExceptions", async () => {
+    const names = (call: string) =>
+      `["http://:", "http://localhost/a.js"].map(url => { try { ${call}(url) } catch (e) { return e instanceof DOMException && e.name } })`;
+    expect(
+      await run({
+        "main.js": `console.log(${names("new Worker")}.join());` + printsFirstEvent("w.js"),
+        "w.js": `postMessage(${names("importScripts")});`,
+      }),
+    ).toEqual({ stdout: `SyntaxError,NotSupportedError\n["SyntaxError","NetworkError"]\n`, stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["data:text/plain,postMessage(1)", "Failed to fetch the worker script: data:text/plain,postMessage(1)"],
+    ["blob:missing", "Failed to fetch the worker script: blob:missing"],
+    ["data:text/javascript,throw new RangeError('thrown')", "thrown"],
+  ])("%s ends in an error event", async (url, message) => {
+    expect(await run({ "main.js": printsFirstEvent(url) })).toEqual({
+      stdout: `error: ${message}\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a nested worker resolves its URL against the URL of its parent", async () => {
+    expect(
+      await run({
+        "main.js": printsFirstEvent("dir/outer.js"),
+        "dir/outer.js": `new Worker("inner.js").onmessage = ({ data }) => postMessage(data);`,
+        "dir/inner.js": `postMessage(location.pathname.split("/").slice(-2));`,
+      }),
+    ).toEqual({ stdout: `["dir","inner.js"]\n`, stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(isWindows)("the working directory has been removed", async () => {
+    const main = `
+      const fs = require("fs");
+      fs.mkdirSync("removed");
+      process.chdir("removed");
+      fs.rmdirSync("../removed");
+      try { new Worker("relative.js") } catch (e) { console.log(e.code) }
+      ${printsFirstEvent("data:text/javascript,postMessage(typeof importScripts)")}`;
+    expect(await run({ "main.js": main })).toEqual({ stdout: `ENOENT\n"function"\n`, stderr: "", exitCode: 0 });
+  });
+
+  test("a third argument is ignored", async () => {
+    const main = printsFirstEvent("data:text/javascript,postMessage(typeof importScripts)", {}, null);
+    expect(await run({ "main.js": main })).toEqual({ stdout: `"function"\n`, stderr: "", exitCode: 0 });
+  });
+
+  test("node:worker_threads is as without the flag", async () => {
+    const main = `new (require("worker_threads").Worker)("console.log(typeof importScripts)", { eval: true });`;
+    expect(await run({ "main.js": main })).toEqual({ stdout: "undefined\n", stderr: "", exitCode: 0 });
+  });
+
+  test("--permission applies to the thread and to its script", async () => {
+    const files = {
+      "main.js": `try { ${printsFirstEvent("w.js")} } catch (e) { console.log(e.code, e.permission) }`,
+      "w.js": `postMessage(1);`,
+    };
+    const flags = ["--no-warnings", "--permission", "--allow-fs-read=./main.js"];
+    expect((await run(files, ...flags)).stdout).toBe("ERR_ACCESS_DENIED WorkerThreads\n");
+    expect((await run(files, ...flags, "--allow-worker")).stdout).toStartWith("error: Access to this API");
+  });
+
+  test("--disallow-code-generation-from-strings=strict refuses a data: URL", async () => {
+    const main = `try { new Worker("data:text/javascript,console.log(1)") } catch (e) { console.log(e.name) }`;
+    expect(await run({ "main.js": main }, "--disallow-code-generation-from-strings=strict")).toEqual({
+      stdout: "EvalError\n",
+      stderr: "",
+      exitCode: 0,
+    });
   });
 });

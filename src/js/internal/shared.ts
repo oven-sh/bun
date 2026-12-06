@@ -30,6 +30,7 @@ function throwNotImplemented(feature: string, issue?: number, extra?: string): n
 function hideFromStack(...fns: Function[]) {
   for (const fn of fns) {
     Object.defineProperty(fn, "name", {
+      __proto__: null,
       value: "::bunternal::",
     });
   }
@@ -59,15 +60,21 @@ class ExceptionWithHostPort extends Error {
     // getSystemErrorName(err) to guard against invalid arguments from users.
     // This can be replaced with [ code ] = errmap.get(err) when this method
     // is no longer exposed to user land.
-    const code = require("node:util").getSystemErrorName(err);
+    let code;
     let details = "";
-    if (port && port > 0) {
-      details = ` ${address}:${port}`;
-    } else if (address) {
-      details = ` ${address}`;
-    }
-    if (additional) {
-      details += ` - Local (${additional})`;
+    if (!IS_COMPILED_AHEAD_OF_TIME && (err as any)?.code === "ERR_ACCESS_DENIED") {
+      code = "ERR_ACCESS_DENIED";
+      details = ` ${(err as any).message}`;
+    } else {
+      code = require("node:util").getSystemErrorName(err);
+      if (port && port > 0) {
+        details = ` ${address}:${port}`;
+      } else if (address) {
+        details = ` ${address}`;
+      }
+      if (additional) {
+        details += ` - Local (${additional})`;
+      }
     }
 
     super(`${syscall} ${code}${details}`);
@@ -96,8 +103,8 @@ class NodeAggregateError extends AggregateError {
 }
 
 class ConnResetException extends Error {
-  constructor(msg: string) {
-    super(msg);
+  constructor(msg: string, options?: ErrorOptions) {
+    super(msg, options);
     this.code = "ECONNRESET";
   }
   get ["constructor"]() {
@@ -146,6 +153,14 @@ function once<This, Arguments extends any[], Result>(
 
 const kEmptyObject = ObjectFreeze({ __proto__: null } as any);
 
+const ObjectPrototype = Object.prototype;
+const ObjectHasOwn = Object.hasOwn;
+/** `options[name]` as native code reads it. */
+function optionOf(options: any, name: string): any {
+  const value = options?.[name];
+  return value !== undefined && value === ObjectPrototype[name] && !ObjectHasOwn(options, name) ? undefined : value;
+}
+
 // process.send() options marking cluster-internal traffic; the flag is a private name so user code cannot set it.
 const kInternalSendOptions: any = { __proto__: null };
 $putByIdDirectPrivate(kInternalSendOptions, "internal", true);
@@ -193,9 +208,9 @@ function returnStackFrames(_err: unknown, frames: unknown[]) {
 // Port of node's IsInsideNodeModules: first real user frame inside node_modules?
 // Guarded so a tampered Error.* never escapes to callers like url.parse.
 // https://github.com/nodejs/node/blob/main/src/node_util.cc
-function isInsideNodeModules(frameLimit: number): boolean {
+function isInsideNodeModules(frameLimit: number = 10): boolean {
   let prevLimit: unknown, prevPrepare: unknown;
-  let frames: { getFileName(): string | null }[] | undefined;
+  let frames: { getFileName(): string | null; isNative(): boolean }[] | undefined;
   try {
     prevLimit = Error.stackTraceLimit;
     prevPrepare = Error.prepareStackTrace;
@@ -215,7 +230,13 @@ function isInsideNodeModules(frameLimit: number): boolean {
   try {
     for (const frame of frames) {
       const filename = frame.getFileName();
-      if (!filename || filename.startsWith("node:") || filename.startsWith("internal:") || filename === "native") {
+      if (
+        !filename ||
+        frame.isNative() ||
+        filename.startsWith("node:") ||
+        filename.startsWith("internal:") ||
+        filename === "native"
+      ) {
         continue;
       }
       return nodeModulesRE.test(filename);
@@ -270,14 +291,16 @@ function getLazy<T>(initializer: () => T) {
 // the registered observers on a fresh tick.
 // https://github.com/nodejs/node/blob/v25.2.1/lib/internal/perf/observe.js
 
-const observerCounts = new Map<string, number>();
+// The first five are at their NODE_PERFORMANCE_ENTRY_TYPE_* index.
+const kObserverCountIndex = { __proto__: null, gc: 0, http: 1, http2: 2, net: 3, dns: 4, quic: 5, function: 6 };
+const observerCounts = new Uint32Array(7);
 const kObservers = new Set<NodeEntryObserver>();
 
 /** Entry types routed through this JS-side registry instead of the native observer. */
-const kNodeEntryTypes = new Set(["net", "dns", "http", "http2", "function", "quic"]);
+const kNodeEntryTypes = new Set(["net", "dns", "http", "http2", "function", "quic", "gc"]);
 
 function hasObserver(type: string) {
-  return (observerCounts.get(type) ?? 0) > 0;
+  return observerCounts[kObserverCountIndex[type]] > 0;
 }
 
 /**
@@ -384,18 +407,18 @@ class NodeEntryObserver {
 
   observe(types: Iterable<string>) {
     for (const type of this.types) {
-      observerCounts.set(type, (observerCounts.get(type) ?? 1) - 1);
+      observerCounts[kObserverCountIndex[type]]--;
     }
     this.types = new Set(types);
     for (const type of this.types) {
-      observerCounts.set(type, (observerCounts.get(type) ?? 0) + 1);
+      observerCounts[kObserverCountIndex[type]]++;
     }
     kObservers.add(this);
   }
 
   disconnect() {
     for (const type of this.types) {
-      observerCounts.set(type, (observerCounts.get(type) ?? 1) - 1);
+      observerCounts[kObserverCountIndex[type]]--;
     }
     this.types.clear();
     this.buffer = [];
@@ -482,7 +505,6 @@ const kHandle = Symbol("kHandle");
 const kClusterOwner = Symbol("kClusterOwner");
 const kCapture = Symbol("kCapture");
 const kShapeMode = Symbol("shapeMode");
-const kWeakHandler = Symbol("kWeak");
 const kCustomPromisifyArgsSymbol = Symbol("customPromisifyArgs");
 
 // Filled by the module that writes the functions. What lies in a public prototype object when another module loads may be a program's patch.
@@ -495,7 +517,57 @@ const originals: {
     | undefined;
 } = { eventEmitter: undefined };
 
+// `hooks` is internal/async_hooks from when it tracks resources. Until then `untrackedResource` is the AsyncResource whose scope runs.
+const asyncWrap: {
+  hooks: $BunModules["internal/async_hooks"] | undefined;
+  untrackedResource: { asyncId(): number; triggerAsyncId(): number } | undefined;
+} = { hooks: undefined, untrackedResource: undefined };
+
+// node:domain fills these: `bindEmitter` takes each emitter before its construction, `emit` the events of an emitter
+// whose own `emit` hides the one of the prototype, `active` answers an AsyncResource, and `makeCallback` takes what
+// Node calls with MakeCallback() and no async context.
+const domainHooks: {
+  bindEmitter: ((emitter: object) => void) | undefined;
+  emit: ((emit: Function, emitter: object, args: ArrayLike<unknown>) => boolean) | undefined;
+  active: (() => $Node.Domain | null | undefined) | undefined;
+  makeCallback: ((target: object, method: Function, ...args: unknown[]) => unknown) | undefined;
+} = { bindEmitter: undefined, emit: undefined, active: undefined, makeCallback: undefined };
+
+let emittedExperimentalWarnings: Set<string> | undefined;
+function emitExperimentalWarning(feature: string) {
+  emittedExperimentalWarnings ??= new Set();
+  if (emittedExperimentalWarnings.$has(feature)) return;
+  emittedExperimentalWarnings.$add(feature);
+  process.emitWarning(`${feature} is an experimental feature and might change at any time`, "ExperimentalWarning");
+}
+
+/** What node:child_process looks up on each call, as Node does in `internal/child_process`. */
+const childProcessInternals: { releaseHTTPParser?: (socket: object) => void } = {};
+
+// Filled by internal/v8/coverage, which only a run that collects coverage loads.
+const v8Coverage: { take?(): void; stop?(): void } = { __proto__: null } as {};
+
+// For what a compiled program holds without node:util, and calls only where it has it.
+const loaded = { __proto__: null } as unknown as {
+  inspect: (value: unknown, options?: object) => string;
+  Script?: { prototype: object };
+  onScript?: (Script: { prototype: object }) => void;
+  textsOfHooks?: Map<string, string>;
+};
+
+/** A thread has one CPU profiler. */
+const cpuProfiler = { __proto__: null, isOfV8: false };
+
+/** A worker has something to do to node:fs, and many a worker never loads it. */
+const fsModule = { __proto__: null } as { isLoaded?: boolean; onLoad?(fs: $BunModules["node:fs"]): void };
+
 export default {
+  cpuProfiler,
+  fsModule,
+  v8Coverage,
+  loaded,
+  emitExperimentalWarning,
+  childProcessInternals,
   isStoppedModuleGraphRunning,
   kInternalAssertionSuffix,
   throwNotImplemented,
@@ -514,6 +586,7 @@ export default {
   resistStopPropagation,
 
   hasObserver,
+  observerCounts,
   startPerf,
   stopPerf,
   enqueueNodeEntry,
@@ -528,10 +601,12 @@ export default {
   kClusterOwner,
   kCapture,
   kShapeMode,
-  kWeakHandler,
   kCustomPromisifyArgsSymbol,
   kEmptyObject,
+  optionOf,
   kInternalSendOptions,
 
   originals,
+  domainHooks,
+  asyncWrap,
 } as const;

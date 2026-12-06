@@ -82,6 +82,8 @@ function socket<SSL extends boolean>(ssl: SSL) {
         flush: { capability: "js" },
         getAuthorizationError: { returns: b.any.returning("Error", "null"), capability: "js" },
         getTypeOfService: { returns: b.i32 },
+        /** Node's `handle.hasPendingRead()`: data, a FIN or an error that the loop has not polled for yet. */
+        hasPendingRead: { returns: b.bool },
         listener: { getter: b.any.returning("Listener", "undefined"), capability: "heap" },
         localAddress: cached,
         localFamily: { getter: textIfOpen, cache: true, capability: "js" },
@@ -94,23 +96,30 @@ function socket<SSL extends boolean>(ssl: SSL) {
         remoteFamily: { getter: textIfOpen, cache: true, capability: "js" },
         remotePort: { getter: b.u16.optional },
         resume: { capability: "js" },
-        setKeepAlive: { ...js, args: { enable: b.bool.loose, initialDelay: b.any }, returns: b.bool },
+        setKeepAlive: {
+          ...js,
+          args: { enable: b.bool.loose, initialDelay: b.any, interval: b.any, count: b.any },
+          length: 2,
+          returns: b.bool,
+        },
         /** No argument enables it, `undefined` disables it. */
         setNoDelay: { args: { noDelay: b.any.variadic }, returns: b.bool, length: 1 },
         setServername: { ...js, args: { name: b.any } },
         setTypeOfService: { ...js, args: { tos: b.any }, returns: b.i32 },
         setVerifyMode: { ...js, args: { requestCert: b.any, rejectUnauthorized: b.any } },
-        shutdown: { args: { halfClose: b.bool.loose }, capability: "js" },
+        shutdown: { ...js, args: { how: b.any } },
         terminate: { capability: "js" },
         timeout: { ...js, args: { seconds: b.any } },
         unref: { rustName: "js_unref" },
         upgradeTLS: { ...js, args: { options: b.any }, returns: b.any.returning("Array", "undefined") },
         write,
         /** Node's `handle.writeQueueSize`, for the `_handle` of a `net.Socket`. */
-        writeQueueSize: { getter: b.f64, enumerable: false },
+        writeQueueSize: { ...js, getter: b.f64, enumerable: false },
       }),
       "@@dispose": { ...end, rustName: "end", length: 0 },
       writeBuffered: { ...buffered, returns: b.any.returning("boolean", "number"), privateSymbol: "write" },
+      holdLoop: { rustName: "js_ref", privateSymbol: "holdLoop" },
+      releaseLoop: { rustName: "js_unref", privateSymbol: "releaseLoop" },
     },
   });
 }
@@ -174,9 +183,22 @@ export const upgradeDuplexToTLS = b.fn({
 export const releaseHeldFlight = b.fn({ args: { socket: SocketHandle } });
 export const checkServerIdentityInHandshake = b.fn({ args: { socket: SocketHandle, inHandshake: b.bool } });
 export const firstFlightBeforeFin = b.fn({ args: { socket: SocketHandle } });
+export const enableTLSCallbacks = b.fn({ args: { socket: SocketHandle, sessions: b.bool, ocsp: b.bool, psk: b.bool } });
+export const enableTLSTrace = b.fn({ args: { socket: SocketHandle } });
+export const answerTLSCallback = b.fn({
+  args: { socket: SocketHandle, kind: b.i32, data: b.bytes({ from: ["buffer"] }) },
+  returns: b.bool,
+});
+/** False unless all of `data` was written. */
+export const writeBypassingTLS = b.fn({
+  args: { socket: SocketHandle, data: b.bytes({ from: ["buffer"] }) },
+  returns: b.bool,
+});
 export const isNamedPipeSocket = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
 /** Node's `handle.hasPendingRead()`: data, a FIN or an error that the loop has not polled for yet. */
 export const hasPendingRead = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
+/** Whether this is `req.socket._handle` of a node:http server, and the connection has not left HTTP. */
+export const isOwnedByHTTP = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
 export const getBytesRead = b.fn({ args: { socket: SocketHandle }, returns: b.f64 });
 
 // `bun:internal-for-testing`

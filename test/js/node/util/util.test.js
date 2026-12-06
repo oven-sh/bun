@@ -930,3 +930,31 @@ describe("util.parseEnv", () => {
     expect(JSON.parse(JSON.stringify(parsed))).toEqual({ 0: "set", 2023: "y", A: "1", 4294967295: "notidx" });
   });
 });
+
+describe("inspect of an error", () => {
+  it("whose message has no string form", () => {
+    const error = new Error();
+    Object.defineProperty(error, "message", { value: Object.create(null) });
+    expect(util.inspect(error)).toBe("[object Error]");
+    const assigned = new Error("a");
+    assigned.message = Symbol();
+    expect(util.inspect(assigned)).toBe("[object Error]");
+  });
+
+  it("prints a long stack whose lines repeat without a period", () => {
+    const error = new Error("a");
+    error.stack = "Error: a\n" + Array.from({ length: 20_000 }, (_, i) => `    at ${i % 2 ? "a" : i}`).join("\n");
+    expect(util.inspect(error)).toBe(error.stack);
+  });
+
+  it("counts a stack that is an object toward the depth", () => {
+    let error = new Error("a");
+    for (let i = 0; i < 1000; i++) error = Object.assign(new Error("a"), { stack: error });
+    expect(util.inspect(error, { depth: 1 }).match(/Error: a/g)).toHaveLength(3);
+  });
+});
+
+it("stripVTControlCharacters() takes linear time", () => {
+  const text = Buffer.alloc(160_000, "\x1b]").toString();
+  expect(util.stripVTControlCharacters("\x1b]0;title\x07" + text + "\x1b[0m")).toBe(text);
+});

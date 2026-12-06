@@ -191,8 +191,8 @@ test("object URL created in one worker is usable and revocable across threads", 
         const urls = [];
         globalThis.files = [];
         for (let i = 0; i < 100; i++) {
-          const f = new File(["x"], "ignored");
-          f.name = "nm" + i + Math.random().toString(36).slice(2);
+          const f = new File(["x"], "nm" + i + Math.random().toString(36).slice(2));
+          f.name;
           files.push(f);
           urls.push(URL.createObjectURL(f));
         }

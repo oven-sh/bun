@@ -296,7 +296,9 @@ pub(crate) fn which<'a>(
         .unwrap_or_else(|| vm.env_loader().get(b"PATH").unwrap_or(b""));
     let cwd = options.cwd.unwrap_or_else(|| vm.top_level_dir());
 
+    use crate::permission::Scope;
     bun_which::which(path, cwd, command)
+        .filter(|it| !bun_sys::permission::refuses_unpinned(Scope::FileSystemRead, it))
         .map(|bin_path| heap.create_utf8_string(&bin_path))
         .transpose()
 }
@@ -995,6 +997,7 @@ pub(crate) fn index_of_line(buffer: &[u8], offset: f64) -> f64 {
 
 pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
     let global_object = cx.global();
+    crate::permission::check(global_object, crate::permission::Scope::Net, b"")?;
     // The server is the calling script's.
     let context = global_object.bun_vm().context_of_caller();
     let mut config = crate::server::ServerConfig::from_js(
@@ -1206,6 +1209,7 @@ pub(crate) fn alloc_unsafe<'a>(
 
 pub(crate) fn mmap(cx: &mut JsScope<'_>, path: &[u8], options: &MMapOptions) -> JsResult<JSValue> {
     let global_this = cx.global();
+    crate::permission::check(global_this, crate::permission::Scope::FileSystemRead, path)?;
 
     #[cfg(windows)]
     {
@@ -1565,7 +1569,7 @@ pub(crate) mod environment_variables {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__reportError(global_object: &JSGlobalObject, err: JSValue) {
     let vm = jsc::virtual_machine::VirtualMachine::get();
-    let _ = vm.uncaught_exception(global_object, err, false);
+    let _ = vm.uncaught_exception_keep_alive(global_object, err, false);
 }
 
 #[allow(non_snake_case)]

@@ -1,21 +1,29 @@
 // What the compiler reads in place of src/js/internal/net/symbols.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 647eb43fbafa30dc3a9e490ca8a8a20fde8011041f081edcf23bd755c3feec37.
+// Written against that file with the SHA-256 fd0b392b627c5a2e2a37f2392598eb7da3e464ebfebd5629f7c51aea56181395.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 export default {
   // The tls.Server that accepted this TLSSocket. Cleared by that server's 'connection' listener.
   kAcceptedTLS: Symbol("kAcceptedTLS"),
   kArmHandshakeTimeout: Symbol("kArmHandshakeTimeout"),
+  // net.BoundSocket.prototype method: gives up its handle.
+  kBoundSocketConsume: Symbol("kBoundSocketConsume"),
   // Set while a socket must receive nothing (an idle socket in an http.Agent
   // pool): the read path destroys the socket instead of delivering the bytes.
   kDestroyOnRead: Symbol("kDestroyOnRead"),
+  // The `enableTrace` option, on a tls.Server or a TLSSocket.
+  kEnableTrace: Symbol("kEnableTrace"),
   // True on a TLSSocket whose connection node:http's responses write to as well. They would overtake a write that waits in the stream's buffer.
   kSharesWrites: Symbol("kSharesWrites"),
   // net.Server.prototype method. node:http calls it on its own server, whose connections uWS accepts.
   kForeignListener: Symbol("kForeignListener"),
   // A function that node:http puts on a socket it handed to 'connect' or 'upgrade'. net.Socket calls it when the connection has closed.
   kHandleClosed: Symbol("kHandleClosed"),
+  // http.Server.prototype method. Here for whoever tells such a server from a net.Server without loading node:http.
+  kHTTPRealListen: Symbol("kRealListen"),
   kPreHandshakeWrite: Symbol("kPreHandshakeWrite"),
+  // `{ pskCallback, pskIdentityHint }` on a tls.Server or a TLSSocket that was given them.
+  kPsk: Symbol("kPsk"),
   // net.Socket.prototype method for child_process: Node's handle.readStop().
   kReadStop: Symbol("kReadStop"),
   // Internal handshake-settled signal: server-side sockets emit no user
@@ -25,6 +33,8 @@ export default {
   kSNIError: Symbol("kSNIError"),
   // tls.Server's addContext() map of hostname to SecureContext. https.Server adds the entries to its own listener.
   kSNIContexts: Symbol("kSNIContexts"),
+  // http.Server.prototype method: the tls.Server that holds its TLS options, if any.
+  kTLSServer: Symbol("kTLSServer"),
   kVerifyError: Symbol("kVerifyError"),
   // net.Socket.prototype method behind the client-side `new tls.TLSSocket(socket)`.
   kUpgradeClientTLS: Symbol("kUpgradeClientTLS"),
@@ -46,18 +56,25 @@ export default {
 
   constructors: { Socket: undefined },
   resumeOfSocket: undefined,
+  // node:tls lays them here, so that a program without it does not hold what node:net calls for its sockets alone.
+  partsOfTLS: undefined,
 } as unknown as {
   readonly kAcceptedTLS: unique symbol;
   readonly kArmHandshakeTimeout: unique symbol;
+  readonly kBoundSocketConsume: unique symbol;
   readonly kDestroyOnRead: unique symbol;
   readonly kSharesWrites: unique symbol;
   readonly kForeignListener: unique symbol;
   readonly kHandleClosed: unique symbol;
+  readonly kHTTPRealListen: unique symbol;
   readonly kPreHandshakeWrite: unique symbol;
+  readonly kEnableTrace: unique symbol;
+  readonly kPsk: unique symbol;
   readonly kReadStop: unique symbol;
   readonly kSecureConnectDone: unique symbol;
   readonly kSNIError: unique symbol;
   readonly kSNIContexts: unique symbol;
+  readonly kTLSServer: unique symbol;
   readonly kVerifyError: unique symbol;
   readonly kUpgradeClientTLS: unique symbol;
   readonly kStandaloneWrap: unique symbol;
@@ -68,4 +85,13 @@ export default {
   readonly kUpgradeServerTLS: unique symbol;
   readonly constructors: { Socket: $Node.SocketConstructor | undefined };
   resumeOfSocket: unknown;
+  partsOfTLS:
+    | (Pick<
+        $BunModules["internal/tls"],
+        "getSessionForReuse" | "hasStreamMethods" | "tlsHandshakeError" | "wrapSessionState"
+      > & {
+        callbacks(): typeof import("internal/tls_callbacks").default;
+        acceptedTransport(): typeof import("internal/net/accepted_transport").default;
+      })
+    | undefined;
 };

@@ -2084,7 +2084,7 @@ server.close();`,
       const legal = utf16 ? "/*! caf\u00e9\r a\u2028 b\u2029 c */\n" : "/*! a\r b */\n";
       using dir = tempDir("build-compile-line-starts", {
         "app.js": `${legal}import { internalModulesLoadedFromBytecode, sourceHasLineStarts } from "bun:internal-for-testing";
-import { toASCII } from "node:punycode";
+import { escape } from "node:querystring";
 import { inOther } from "./other.js";
 function here() {
   const stack = new Error("x").stack;
@@ -2092,7 +2092,7 @@ function here() {
 }
 // A short source does without.
 globalThis.padding = "${Buffer.alloc(1024, "p")}";
-const before = [sourceHasLineStarts(here), sourceHasLineStarts(inOther), sourceHasLineStarts(toASCII)];
+const before = [sourceHasLineStarts(here), sourceHasLineStarts(inOther), sourceHasLineStarts(escape)];
 const fromBytecode = internalModulesLoadedFromBytecode();
 console.log(JSON.stringify({ before, fromBytecode, positions: [here(), inOther()] }));`,
         "other.js": `
@@ -2162,11 +2162,11 @@ export function inOther() {
 
     expect(() =>
       Bun.build({
-        entrypoints: [join(dir, "index.js")],
+        entrypoints: [join(String(dir), "index.js")],
         compile: {
           // @ts-expect-error
           target: "bun-invalid-platform",
-          outfile: join(dir, "invalid-app"),
+          outfile: join(String(dir), "invalid-app"),
         },
       }),
     ).toThrowErrorMatchingInlineSnapshot(`"Unknown compile target: bun-invalid-platform"`);

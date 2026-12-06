@@ -52,15 +52,14 @@ mod _impl {
     // ─── local shims for upstream API gaps (Phase D) ──────────────────────────
 
     /// Unified error for `cpus_impl_*` so `?` works on both `JsResult` and
-    /// `crate::Error`/`bun_sys::Error`. The variant payload is discarded by
-    /// `cpus()`, which throws a `SystemError`.
+    /// `crate::Error`/`bun_sys::Error`.
     pub(crate) enum OsError {
-        Js,
+        Js(bun_jsc::JsError),
         Any,
     }
     impl From<bun_jsc::JsError> for OsError {
-        fn from(_: bun_jsc::JsError) -> Self {
-            Self::Js
+        fn from(err: bun_jsc::JsError) -> Self {
+            Self::Js(err)
         }
     }
     impl From<crate::Error> for OsError {
@@ -136,7 +135,8 @@ mod _impl {
 
         match result {
             Ok(v) => Ok(v),
-            Err(_) => {
+            Err(OsError::Js(err)) => Err(err),
+            Err(OsError::Any) => {
                 let err = SystemError {
                     message: BunString::static_("Failed to get CPU information"),
                     code: BunString::static_("ERR_SYSTEM_ERROR"),
@@ -145,6 +145,42 @@ mod _impl {
                 Err(global.throw_value(err.to_error_instance(global)))
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__Os__releaseString() -> BunString {
+        release()
+    }
+
+    #[cfg(windows)]
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__Os__version() -> BunString {
+        BunString::clone_utf8(&windows::system::version().product_name())
+    }
+
+    #[cfg(windows)]
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__Os__hostname(global: &JSGlobalObject) -> JSValue {
+        // SAFETY: called from a host function of this thread's global object.
+        let result = unsafe { JsScope::with(global.as_mut_ptr(), hostname) };
+        bun_jsc::to_js_host_fn_result(global, result)
+    }
+
+    #[cfg(not(windows))]
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__Os__cpus(global: &JSGlobalObject) -> JSValue {
+        // SAFETY: called from a host function of this thread's global object.
+        let result = unsafe { JsScope::with(global.as_mut_ptr(), cpus) };
+        bun_jsc::to_js_host_fn_result(global, result)
+    }
+
+    #[cfg(not(windows))]
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__Os__networkInterfaces(global: &JSGlobalObject) -> JSValue {
+        // SAFETY: called from a host function of this thread's global object.
+        let result = unsafe { JsScope::with(global.as_mut_ptr(), network_interfaces_posix) };
+        bun_jsc::to_js_host_fn_result(global, result)
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]

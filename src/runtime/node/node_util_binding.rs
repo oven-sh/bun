@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use bun_core::strings::EncodingNonAscii;
 use bun_core::{String as BunString, StringView, strings};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal};
@@ -88,6 +90,91 @@ pub(crate) fn diff_numbers(actual: &[u8], expected: &[u8]) -> Vec<i32> {
     hunks.into_iter().flat_map(ends).collect()
 }
 
+/// <https://github.com/nodejs/node/blob/v26.12.1/lib/internal/util/inspect.js> `getDuplicateErrorFrameRanges`
+pub(crate) fn get_duplicate_error_frame_ranges(stack: &[u8]) -> Vec<u32> {
+    const MINIMUM: usize = 3;
+    let frames: Vec<&[u8]> = strings::split(stack, b"\n").collect();
+    let mut positions_of = BTreeMap::<&[u8], Vec<usize>>::new();
+    for (at, frame) in frames.iter().enumerate() {
+        positions_of.entry(frame).or_default().push(at);
+    }
+    let mut result = Vec::new();
+    if frames.len() - positions_of.len() <= MINIMUM {
+        return result;
+    }
+
+    // Keeps the search linear. What is left when it is used up is printed as it is.
+    let mut budget = frames.len() * 64 + (1 << 16);
+    let mut spend = |steps: usize| {
+        budget = budget.saturating_sub(steps);
+        budget != 0
+    };
+    let mut next = 0;
+    while next < frames.len() - MINIMUM {
+        let at = next;
+        next += 1;
+        let positions = &positions_of[frames[at]];
+        let later = &positions[positions.partition_point(|&it| it <= at)..];
+        let mut range = later.last().map_or(0, |last| last - at);
+        if range < MINIMUM {
+            continue;
+        }
+        // The greatest common divisor of the distances goes first, then what came up on the way to it.
+        let mut fallbacks = Vec::new();
+        if later.len() > 1 {
+            range = 0;
+            for position in later {
+                let mut distance = position - at;
+                while distance != 0 {
+                    if !spend(fallbacks.len() + 1) {
+                        return result;
+                    }
+                    if range != 0 && !fallbacks.contains(&range) {
+                        fallbacks.push(range);
+                    }
+                    (range, distance) = (distance, range % distance);
+                }
+                if range == 1 {
+                    break;
+                }
+            }
+            fallbacks.retain(|&it| it != range);
+        }
+
+        let (mut best_range, mut best_repeats, mut repeats) = (range, 0, 0);
+        let mut start = at + range;
+        loop {
+            let same = frames.get(start..start + range).map_or(0, |candidate| {
+                let pairs = candidate.iter().zip(&frames[at..]);
+                pairs.take_while(|(a, b)| a == b).count()
+            });
+            if !spend(same + 1) {
+                return result;
+            }
+            if same == range {
+                repeats += 1;
+            } else {
+                let Some(fallback) = fallbacks.pop() else {
+                    break;
+                };
+                if best_range * best_repeats < range * repeats {
+                    (best_range, best_repeats) = (range, repeats);
+                }
+                (range, start, repeats) = (fallback, at, 0);
+            }
+            start += range;
+        }
+        if best_repeats != 0 && best_range * best_repeats >= range * repeats {
+            (range, repeats) = (best_range, best_repeats);
+        }
+        if repeats * range >= MINIMUM {
+            result.extend([at + range, range, repeats].map(|it| it as u32));
+            next = at + range * (repeats + 1);
+        }
+    }
+    result
+}
+
 fn split<T: Copy + PartialEq + From<u8>>(
     buffer: &[T],
     clone: impl Fn(&[T]) -> BunString,
@@ -134,6 +221,76 @@ impl<'a, T: Copy + PartialEq + From<u8>> SplitNewlineIterator<'a, T> {
             Some(&self.buffer[start..])
         }
     }
+}
+
+fn process_data_url(url: &[u8]) -> Option<bun_resolver::data_url::FetchDataURL> {
+    let end = strings::index_of_char_usize(url, b'#').unwrap_or(url.len());
+    bun_resolver::DataURL::process_for_fetch(&url[..end])
+}
+
+pub(crate) fn mime_type_of_data_url(url: &[u8]) -> Option<Vec<u8>> {
+    process_data_url(url).map(|data| data.mime_type)
+}
+
+pub(crate) fn body_of_data_url<'a>(
+    heap: &JsHeap<'a>,
+    url: &[u8],
+) -> bindgen::Result<'a, Option<JsLocal<'a, bindgen::BufferSource>>> {
+    process_data_url(url)
+        .map(|data| heap.create_buffer_from_box(data.body.into_boxed_slice()))
+        .transpose()
+}
+
+/// <https://mimesniff.spec.whatwg.org/#javascript-mime-type>
+fn is_javascript_mime_type(serialized: &[u8]) -> bool {
+    let end = strings::index_of_char_usize(serialized, b';').unwrap_or(serialized.len());
+    matches!(
+        &serialized[..end],
+        b"application/ecmascript"
+            | b"application/javascript"
+            | b"application/x-ecmascript"
+            | b"application/x-javascript"
+            | b"text/ecmascript"
+            | b"text/javascript"
+            | b"text/javascript1.0"
+            | b"text/javascript1.1"
+            | b"text/javascript1.2"
+            | b"text/javascript1.3"
+            | b"text/javascript1.4"
+            | b"text/javascript1.5"
+            | b"text/jscript"
+            | b"text/livescript"
+            | b"text/x-ecmascript"
+            | b"text/x-javascript"
+    )
+}
+
+/// The text of a `data:` or `blob:` URL that holds JavaScript. Dead for any other URL.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__scriptOfURL(
+    global: &bun_jsc::JSGlobalObject,
+    url: &BunString,
+    allows_blob_without_type: bool,
+) -> BunString {
+    use crate::webcore::BlobExt as _;
+    let decode =
+        |bytes: &[u8]| BunString::clone_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes));
+    let url = url.to_utf8();
+    let Some(blob_id) = url.slice().strip_prefix(b"blob:") else {
+        return process_data_url(url.slice())
+            .filter(|data| is_javascript_mime_type(&data.mime_type))
+            .map_or(BunString::DEAD, |data| decode(&data.body));
+    };
+    let end = strings::index_of_char_usize(blob_id, b'#').unwrap_or(blob_id.len());
+    crate::webcore::object_url_registry::ObjectURLRegistry::singleton()
+        .resolve_and_dupe(&blob_id[..end], global)
+        .filter(|blob| !blob.needs_to_read_file() && !blob.is_s3())
+        .filter(|blob| match blob.content_type() {
+            b"" => allows_blob_without_type,
+            given => bun_http_types::MimeType::serialize_mime_type(given)
+                .is_some_and(|it| is_javascript_mime_type(&it)),
+        })
+        .map_or(BunString::DEAD, |blob| decode(blob.shared_view()))
 }
 
 pub(crate) fn normalize_encoding<'a>(heap: &JsHeap<'a>, encoding: &BunString) -> JsLocal<'a> {

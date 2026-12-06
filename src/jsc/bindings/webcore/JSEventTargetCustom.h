@@ -28,6 +28,8 @@
 #include "JSDOMBinding.h"
 #include "JSDOMOperation.h"
 
+extern "C" const bool Bun__pretendsToBeNode;
+
 namespace WebCore {
 
 // Wrapper type for JSEventTarget's castedThis because JSDOMWindow and JSWorkerGlobalScope do not inherit JSEventTarget.
@@ -69,15 +71,15 @@ public:
     using Operation = JSC::EncodedJSValue(JSC::JSGlobalObject*, JSC::CallFrame*, ClassParameter);
 
     template<Operation operation, CastedThisErrorBehavior = CastedThisErrorBehavior::Throw>
-    static JSC::EncodedJSValue call(JSC::JSGlobalObject& lexicalGlobalObject, JSC::CallFrame& callFrame, ASCIILiteral operationName)
+    static JSC::EncodedJSValue call(JSC::JSGlobalObject& lexicalGlobalObject, JSC::CallFrame& callFrame, ASCIILiteral)
     {
         auto& vm = JSC::getVM(&lexicalGlobalObject);
         auto throwScope = DECLARE_THROW_SCOPE(vm);
 
         auto thisValue = callFrame.thisValue().toThis(&lexicalGlobalObject, JSC::ECMAMode::strict());
-        auto thisObject = jsEventTargetCast(vm, thisValue.isUndefinedOrNull() ? JSC::JSValue(&lexicalGlobalObject) : thisValue);
+        auto thisObject = jsEventTargetCast(vm, thisValue.isUndefinedOrNull() && !Bun__pretendsToBeNode ? JSC::JSValue(&lexicalGlobalObject) : thisValue);
         if (thisObject.isNull()) [[unlikely]]
-            return throwThisTypeError(lexicalGlobalObject, throwScope, "EventTarget", operationName);
+            return throwValueOfThisError(lexicalGlobalObject, throwScope, "EventTarget"_s);
 
         // Note: WebKit Ref-protects thisObject.wrapped() here, but Bun's req.signal lifecycle
         // depends on exact ref-counting; the JS cell already keeps wrapped alive via JSDOMWrapper.

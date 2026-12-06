@@ -125,12 +125,12 @@ JSPromise* writableStreamDefaultWriterWrite(JSGlobalObject* globalObject, JSWrit
     double chunkSize = writableStreamDefaultControllerGetChunkSize(globalObject, controller, chunk);
     RETURN_IF_EXCEPTION(scope, nullptr);
     if (writer->m_stream.get() != stream)
-        RELEASE_AND_RETURN(scope, promiseRejectedWith(globalObject, createTypeError(globalObject, "This WritableStreamDefaultWriter was released while the queuing strategy's size() was running"_s)));
+        RELEASE_AND_RETURN(scope, promiseRejectedWith(globalObject, Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: Mismatched WritableStreams"_s)));
     auto state = stream->m_state;
     if (state == WritableStreamState::Errored)
         RELEASE_AND_RETURN(scope, promiseRejectedWith(globalObject, stream->m_storedError.get()));
     if (writableStreamCloseQueuedOrInFlight(stream) || state == WritableStreamState::Closed)
-        RELEASE_AND_RETURN(scope, promiseRejectedWith(globalObject, createTypeError(globalObject, "Cannot write to a WritableStream that is closing or closed"_s)));
+        RELEASE_AND_RETURN(scope, promiseRejectedWith(globalObject, Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: WritableStream is closed"_s)));
     if (state == WritableStreamState::Erroring)
         RELEASE_AND_RETURN(scope, promiseRejectedWith(globalObject, stream->m_storedError.get()));
     ASSERT(state == WritableStreamState::Writable);
@@ -188,7 +188,7 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSWritableStreamDefaultW
 
     auto* stream = dynamicDowncast<JSWritableStream>(callFrame->argument(0));
     if (!stream)
-        return throwVMTypeError(lexicalGlobalObject, scope, "WritableStreamDefaultWriter constructor requires a WritableStream as its first argument"_s);
+        return Bun::ERR::INVALID_ARG_INSTANCE(scope, lexicalGlobalObject, "stream"_s, "WritableStream"_s, callFrame->argument(0));
 
     auto* structure = structureForNewTarget(vm, constructor, lexicalGlobalObject, asObject(callFrame->newTarget()));
     RETURN_IF_EXCEPTION(scope, {});
@@ -321,7 +321,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamDefaultWriterPrototypeGetter_closed, (J
 {
     const auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(JSValue::decode(thisValue));
     if (!writer) [[unlikely]]
-        return JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "The 'closed' getter can only be used on a WritableStreamDefaultWriter"_s)));
+        return JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type WritableStreamDefaultWriter"_s)));
     return JSValue::encode(writer->m_closedPromise.get());
 }
 
@@ -344,7 +344,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamDefaultWriterPrototypeGetter_ready, (JS
 {
     auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(JSValue::decode(thisValue));
     if (!writer) [[unlikely]]
-        return JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "The 'ready' getter can only be used on a WritableStreamDefaultWriter"_s)));
+        return JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type WritableStreamDefaultWriter"_s)));
     return JSValue::encode(writer->readyPromise(lexicalGlobalObject));
 }
 
@@ -369,7 +369,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultWriterPrototypeFunction_abort, (
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(callFrame->thisValue());
     if (!writer) [[unlikely]]
-        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "WritableStreamDefaultWriter.prototype.abort can only be called on a WritableStreamDefaultWriter"_s))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type WritableStreamDefaultWriter"_s))));
     if (!writer->m_stream)
         RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: Writer is not bound to a WritableStream"_s))));
     auto* promise = writableStreamDefaultWriterAbort(lexicalGlobalObject, writer, callFrame->argument(0));
@@ -383,7 +383,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultWriterPrototypeFunction_close, (
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(callFrame->thisValue());
     if (!writer) [[unlikely]]
-        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "WritableStreamDefaultWriter.prototype.close can only be called on a WritableStreamDefaultWriter"_s))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type WritableStreamDefaultWriter"_s))));
     auto* stream = writer->m_stream.get();
     if (!stream)
         RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: Writer is not bound to a WritableStream"_s))));
@@ -416,7 +416,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultWriterPrototypeFunction_write, (
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(callFrame->thisValue());
     if (!writer) [[unlikely]]
-        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "WritableStreamDefaultWriter.prototype.write can only be called on a WritableStreamDefaultWriter"_s))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type WritableStreamDefaultWriter"_s))));
     if (!writer->m_stream)
         RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: Writer is not bound to a WritableStream"_s))));
     auto* promise = writableStreamDefaultWriterWrite(lexicalGlobalObject, writer, callFrame->argument(0));

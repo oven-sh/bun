@@ -9,11 +9,8 @@ const fn = common.mustCall(AsyncResource.bind(() => {
 }));
 
 setImmediate(common.mustCall(() => {
-  // Bun: executionAsyncId() is not implemented (always returns the same id),
-  // so the asyncId inequality assertions from the upstream test are dropped.
-  // The bound function is still invoked to verify it works when called from
-  // a different async scope.
-  fn();
+  const asyncId = executionAsyncId();
+  assert.notStrictEqual(asyncId, fn());
 }));
 
 const asyncResource = new AsyncResource('test');
@@ -31,8 +28,9 @@ const fn2 = asyncResource.bind((a, b) => {
 assert.strictEqual(fn2.length, 2);
 
 setImmediate(common.mustCall(() => {
-  // Bun: asyncId comparisons dropped (see above); still invoke the bound fn.
-  fn2();
+  const asyncId = executionAsyncId();
+  assert.strictEqual(asyncResource.asyncId(), fn2());
+  assert.notStrictEqual(asyncId, fn2());
 }));
 
 const foo = {};

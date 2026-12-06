@@ -320,6 +320,7 @@ pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bu
     let root_len = eventpath.len();
 
     let mut event_id: usize = 0;
+    let mut is_traced = false;
 
     // first wait has infinite timeout - we're waiting for the next event and don't want to spin
     let mut timeout = Timeout::Infinite;
@@ -335,6 +336,7 @@ pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bu
         while let Some(FileEvent { action, filename }) = iter.next(&thread.platform.watcher.buf) {
             eventpath.truncate(root_len);
             eventpath.extend_from_slice(filename);
+            is_traced |= !crate::watcher_trace::is_own_name(bun_paths::basename(&eventpath));
 
             bun_core::scoped_log!(
                 watcher,
@@ -383,7 +385,7 @@ pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bu
                 if item_idx == 0 {
                     break;
                 }
-                process_watch_event_batch(this, thread, event_id)?;
+                process_watch_event_batch(this, thread, event_id, is_traced)?;
                 event_id = 0;
             }
         }
@@ -391,7 +393,7 @@ pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bu
 
     // Process any remaining events in the final batch
     if event_id > 0 {
-        process_watch_event_batch(this, thread, event_id)?;
+        process_watch_event_batch(this, thread, event_id, is_traced)?;
     }
 
     Ok(())
@@ -401,6 +403,7 @@ fn process_watch_event_batch(
     this: &Watcher,
     thread: &mut WatcherThread,
     event_count: usize,
+    is_traced: bool,
 ) -> bun_sys::Result<()> {
     if event_count == 0 {
         return Ok(());
@@ -434,7 +437,7 @@ fn process_watch_event_batch(
         last_event_index + 1
     );
 
-    this.dispatch_file_updates(thread, last_event_index + 1, &[]);
+    this.dispatch_file_updates(thread, last_event_index + 1, &[], is_traced);
     Ok(())
 }
 

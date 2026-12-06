@@ -1,10 +1,13 @@
 import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow, gcTick, isASAN, tempDir } from "harness";
+import { bunEnv, bunExe, expectRssDeltaBelow, gcTick, isASAN, isWindows, tempDir } from "harness";
+import { mkfifo } from "mkfifo";
 import type { BlobPropertyBag } from "node:buffer";
 import type { BinaryLike } from "node:crypto";
 import { openAsBlob } from "node:fs";
+import { open } from "node:fs/promises";
 import path from "node:path";
+import { inspect } from "node:util";
 
 test("blob: imports have sourcemapped stacktraces", async () => {
   const blob = new Blob(
@@ -59,7 +62,7 @@ for (const info of [
     expect(blob.slice(-Infinity).size).toBe(blob.size);
     expect(blob.slice(0, NaN).size).toBe(0);
     // @ts-expect-error
-    expect(blob.slice(Symbol(), "-123").size).toBe(6);
+    expect(() => blob.slice(Symbol(), "-123")).toThrow("start is a Symbol and cannot be converted to a number.");
     // @ts-expect-error
     expect(blob.slice(Object.create(null), "-123").size).toBe(6);
     // @ts-expect-error
@@ -1093,4 +1096,114 @@ test("fetch() sends no Content-Type for a Blob body with an empty type", async (
     ...both("slice with a type", "text/y"),
     ...both("Bun.file(path) slice", "text/plain;charset=utf-8"),
   });
+});
+
+test("a file among the parts of a Blob contributes its bytes", async () => {
+  using dir = tempDir("blob-file-part", { "part.txt": "0123456789" });
+  const file = Bun.file(`${dir}/part.txt`);
+  expect(await new Blob(["<", file, ">"]).text()).toBe("<0123456789>");
+  expect(await new Blob(["<", file.slice(2, 5), ">"]).text()).toBe("<234>");
+  expect(() => new Blob(["<", Bun.file(`${dir}/missing.txt`)])).toThrow(expect.objectContaining({ code: "ENOENT" }));
+});
+
+test.skipIf(isWindows)("a part of a Blob that is no regular file contributes nothing", async () => {
+  using dir = tempDir("blob-file-part", {});
+  mkfifo(`${dir}/fifo`, 0o666);
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `for (const part of [Bun.file("."), Bun.file("fifo"), Bun.stdin]) console.log(await new Blob(["<", part, ">"]).text());`,
+    ],
+    env: bunEnv,
+    cwd: String(dir),
+    stdin: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("<>\n<>\n<>\n");
+  expect(exitCode).toBe(0);
+});
+
+test("a file descriptor among the parts of a Blob contributes its bytes", async () => {
+  using dir = tempDir("blob-fd-part", { "part.txt": "0123456789" });
+  await using handle = await open(`${dir}/part.txt`);
+  const file = Bun.file(handle.fd);
+  expect(await new Blob(["<", file, file.slice(2, 5), ">"]).text()).toBe("<0123456789234>");
+  expect(await handle.readFile("utf8")).toBe("0123456789");
+});
+
+test("a file descriptor that is not open for reading contributes nothing to a Blob", async () => {
+  using dir = tempDir("blob-fd-part", { "part.txt": "0123456789" });
+  for (const flags of ["a", "w"]) {
+    await using handle = await open(`${dir}/part.txt`, flags);
+    await handle.write("text");
+    expect(await new Blob(["<", Bun.file(handle.fd), ">"]).text()).toBe("<>");
+  }
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const fd = fs.openSync("part.txt");
+       fs.closeSync(fd);
+       console.log(new Blob(["<", Bun.file(fd), ">"]).size);`,
+    ],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("2\n");
+  expect(exitCode).toBe(0);
+});
+
+test("util.inspect() of a file leaves its size open", async () => {
+  using dir = tempDir("blob-inspect", { "file.txt": "a" });
+  const file = Bun.file(`${dir}/file.txt`);
+  expect(inspect(file)).toBe("Blob { size: 1, type: 'text/plain;charset=utf-8' }");
+  await Bun.write(`${dir}/file.txt`, "abc");
+  expect(await file.text()).toBe("abc");
+  expect(file.size).toBe(3);
+});
+
+test("stream() joins the parts of a Blob", async () => {
+  const chunks = await Array.fromAsync(new Blob(Array(100).fill("a")).stream());
+  expect(chunks.map(chunk => chunk.byteLength)).toEqual([100]);
+});
+
+test("File has a prototype of its own, below that of Blob", async () => {
+  expect(Object.getPrototypeOf(File.prototype)).toBe(Blob.prototype);
+  expect(Object.getPrototypeOf(File)).toBe(Blob);
+  expect(File.prototype.constructor).toBe(File);
+
+  const file = new File(["abc"], "a.txt", { lastModified: 5 });
+  const form = new FormData();
+  form.append("blob", new Blob(["x"]), "b.txt");
+  const archived = await new Bun.Archive({ "c.txt": "c" }).files();
+  for (const made of [
+    file,
+    structuredClone(file),
+    form.get("blob"),
+    (await new Response(form).formData()).get("blob"),
+    archived.get("c.txt"),
+  ]) {
+    expect(Object.getPrototypeOf(made)).toBe(File.prototype);
+    expect(String(made)).toBe("[object File]");
+  }
+
+  class Upload extends File {}
+  expect(Object.getPrototypeOf(new Upload([], "d.txt"))).toBe(Upload.prototype);
+  expect(inspect([file, new Blob(["a"], { type: "a/b" })], { breakLength: Infinity })).toBe(
+    "[ File { size: 3, type: '', name: 'a.txt', lastModified: 5 }, Blob { size: 1, type: 'a/b' } ]",
+  );
+});
+
+test.each(["endings", "type"])("what the getter of the option %s throws propagates", name => {
+  const options = Object.defineProperty({}, name, {
+    get() {
+      throw new Error("from the getter");
+    },
+  });
+  expect(() => new Blob([], options)).toThrow("from the getter");
+  expect(() => new File([], "a", options)).toThrow("from the getter");
 });

@@ -55,6 +55,7 @@ BUN_DECLARE_FFI_DELETER(SerializedBlockList, BlockList__onStructuredCloneDestroy
 
 extern "C" uint64_t Histogram__retainForStructuredClone(JSC::EncodedJSValue histogram);
 extern "C" void Histogram__releaseStructuredClone(uint64_t id);
+extern "C" void Bun__closeTransferredDescriptor(int64_t descriptor, bool isSocket);
 
 namespace WebCore {
 
@@ -81,6 +82,30 @@ public:
 
 private:
     uint64_t m_id;
+};
+
+// An object that follows the protocol of internal/worker/js_transferable.
+struct SerializedJSTransferable {
+    WTF_MAKE_NONCOPYABLE(SerializedJSTransferable);
+
+public:
+    SerializedJSTransferable() = default;
+    SerializedJSTransferable(SerializedJSTransferable&& other)
+        : deserializeInfo(WTF::move(other.deserializeInfo))
+        , descriptor(std::exchange(other.descriptor, -1))
+        , isSocket(other.isSocket)
+    {
+    }
+    ~SerializedJSTransferable()
+    {
+        if (descriptor >= 0)
+            Bun__closeTransferredDescriptor(descriptor, isSocket);
+    }
+
+    String deserializeInfo;
+    // Owned by the message until the receiver takes it.
+    int64_t descriptor { -1 };
+    bool isSocket { false };
 };
 
 // Shared value type for fast path cloning: primitives (JSValue) or strings.
@@ -112,6 +137,7 @@ enum class FastPath : uint8_t {
     DenseArray,
 };
 
+class JSMessagePort;
 class MessagePort;
 enum class SerializationReturnCode;
 
@@ -134,6 +160,11 @@ using WasmMemoryHandleArray = Vector<RefPtr<JSC::SharedArrayBufferContents>>;
 // worker_threads.markAsUncloneable() / markAsUntransferable(): create() rejects a tagged object.
 void markAsUncloneable(JSC::VM&, JSC::JSObject&);
 void markAsUntransferable(JSC::VM&, JSC::JSObject&);
+// `mode` is a mask of JSTransferMode, or the MessagePort that the object stands for in a vm context.
+void markTransferMode(JSC::JSGlobalObject&, JSC::JSObject&, JSC::JSValue mode);
+// Null if the object is not a MessagePort and does not stand for one.
+JSMessagePort* toJSMessagePort(JSC::VM&, JSC::JSObject&);
+bool isJSTransferable(JSC::JSGlobalObject&, JSC::JSObject&);
 
 DECLARE_ALLOCATOR_WITH_HEAP_IDENTIFIER(SerializedScriptValue);
 class SerializedScriptValue : public ThreadSafeRefCounted<SerializedScriptValue> {
@@ -164,6 +195,8 @@ public:
 
     WEBCORE_EXPORT JSC::JSValue deserialize(JSC::JSGlobalObject&, JSC::JSGlobalObject*, SerializationErrorMode = SerializationErrorMode::Throwing, bool* didFail = nullptr);
     WEBCORE_EXPORT JSC::JSValue deserialize(JSC::JSGlobalObject&, JSC::JSGlobalObject*, const Vector<RefPtr<MessagePort>>&, SerializationErrorMode = SerializationErrorMode::Throwing, bool* didFail = nullptr);
+    // For a port that was moved to a vm context. `ports` has what stands for the transferred ports there. Throws.
+    JSC::JSValue deserializeInVMContext(JSC::JSGlobalObject& context, const JSC::ArgList& ports);
 
     JSC::JSValue deserialize(JSC::JSGlobalObject&, JSC::JSGlobalObject*, const Vector<RefPtr<MessagePort>>&, const Vector<String>& blobURLs, const Vector<String>& blobFilePaths, SerializationErrorMode = SerializationErrorMode::Throwing, bool* didFail = nullptr);
 
@@ -207,6 +240,7 @@ private:
     std::unique_ptr<ArrayBufferContentsArray> m_sharedBufferContentsArray;
     Vector<std::unique_ptr<SerializedBlockList>> m_serializedBlockLists;
     Vector<SerializedHistogram> m_serializedHistograms;
+    Vector<SerializedJSTransferable> m_jsTransferables;
 #if ENABLE(WEBASSEMBLY)
     std::unique_ptr<WasmModuleArray> m_wasmModulesArray;
     std::unique_ptr<WasmMemoryHandleArray> m_wasmMemoryHandlesArray;

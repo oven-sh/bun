@@ -501,8 +501,11 @@ static void notifyResponsesOnClose(JSNodeHTTPServerSocket* socket)
     }
 }
 
+extern "C" bool Bun__NodeHTTPServerSocket__hasUnsentBytes(us_socket_t*, bool ssl);
+
 void JSNodeHTTPServerSocket::onClose(int readError, bool peerEnded)
 {
+    this->drainedAtClose = ended && socket && !Bun__NodeHTTPServerSocket__hasUnsentBytes(socket, is_ssl) && !us_socket_ssl_spill_dropped(socket);
     this->socket = nullptr;
     if (m_socketHandle) {
         Bun__NodeHTTPSocket__forgetConnection(m_socketHandle, is_ssl);

@@ -139,6 +139,10 @@ extern "C" void JSC_JSModuleRecord__addRequestedModuleJSON(JSModuleRecord* modul
     Ref<ScriptFetchParameters> attributes = ScriptFetchParameters::create(ScriptFetchParameters::Type::JSON);
     moduleRecord->appendRequestedModule(moduleName, std::move(attributes), toModulePhase(phaseDefer));
 }
+extern "C" void JSC_JSModuleRecord__addRequestedModuleSource(JSModuleRecord* moduleRecord, const Identifier& moduleName)
+{
+    moduleRecord->appendRequestedModule(moduleName, JSC::ScriptFetchParameters::create(JSC::ScriptFetchParameters::Type::Source), AbstractModuleRecord::ModulePhase::Evaluation);
+}
 extern "C" void JSC_JSModuleRecord__addRequestedModuleHostDefined(JSModuleRecord* moduleRecord, const Identifier& moduleName, const Identifier& hostDefinedImportType, bool phaseDefer)
 {
     Ref<ScriptFetchParameters> attributes = ScriptFetchParameters::create(hostDefinedImportType.string());
@@ -150,6 +154,7 @@ static_assert(static_cast<uint8_t>(JSC::ScriptFetchParameters::Type::WebAssembly
 static_assert(static_cast<uint8_t>(JSC::ScriptFetchParameters::Type::JSON) == 3, "ScriptFetchParameters::Type tag drift vs to_script_fetch_parameters_type()");
 static_assert(static_cast<uint8_t>(JSC::ScriptFetchParameters::Type::Text) == 4, "ScriptFetchParameters::Type tag drift vs to_script_fetch_parameters_type()");
 static_assert(static_cast<uint8_t>(JSC::ScriptFetchParameters::Type::HostDefined) == 5, "ScriptFetchParameters::Type tag drift vs to_script_fetch_parameters_type()");
+static_assert(static_cast<uint8_t>(JSC::ScriptFetchParameters::Type::Source) == 7, "ScriptFetchParameters::Type tag drift vs to_script_fetch_parameters_type()");
 
 extern "C" void JSC_JSModuleRecord__addImportEntrySingle(JSModuleRecord* moduleRecord, const Identifier& importName, const Identifier& localName, const Identifier& moduleName, uint8_t moduleRequestType)
 {

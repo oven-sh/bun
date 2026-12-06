@@ -266,6 +266,11 @@ export async function generate(options: GenerateOptions): Promise<GeneratedFiles
     engineFiles: engine.engineFiles,
     syntaxUses: collectSyntaxUses(options.bunRoot, engine.engineFiles),
   });
+  // The compiler rehearses modules in a realm of the engine alone, on a thread that has no global object of Bun.
+  for (const builtinClass of model.classes) {
+    if (builtinClass.origin !== "Host" || builtinClass.prototypeCppExpression === null) continue;
+    builtinClass.prototypeCppExpression = `globalObject ? ${builtinClass.prototypeCppExpression} : nullptr`;
+  }
 
   const {
     engine: engineCode,

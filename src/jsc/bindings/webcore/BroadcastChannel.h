@@ -51,6 +51,7 @@ class JSValue;
 
 namespace WebCore {
 
+class BroadcastChannelInbox;
 class SerializedScriptValue;
 
 class BroadcastChannel final : public ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr<BroadcastChannel>, public EventTarget, public ActiveDOMObject {
@@ -78,6 +79,9 @@ public:
 
     // Called on this channel's context thread with one message.
     void dispatchMessage(Ref<SerializedScriptValue>&&);
+
+    // node:worker_threads receiveMessageOnPort
+    RefPtr<SerializedScriptValue> takeMessage();
 
     void jsRef() { m_keepAlive.setActive(!isClosed()); }
     void jsUnref() { m_keepAlive.setActive(false); }
@@ -108,6 +112,7 @@ private:
 
     const String m_name;
     const ScriptExecutionContextIdentifier m_contextId;
+    const Ref<BroadcastChannelInbox> m_inbox;
 
     std::atomic<uint64_t> m_state { 0 };
 

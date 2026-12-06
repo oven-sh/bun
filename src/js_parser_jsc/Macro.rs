@@ -90,20 +90,26 @@ fn call_macro(
         if let Some(replacement) = ModuleLoader::HardcodedModule::Alias::get(
             import_record_path,
             bun_ast::Target::Bun,
-            Default::default(),
+            ModuleLoader::HardcodedModule::Cfg {
+                rewrite_jest_for_tests: false,
+                is_for_runtime: true,
+            },
         ) {
             break 'brk replacement.path.as_bytes();
         }
 
         // SAFETY: the contract of `MacroContext::new`. Resolving runs no script.
         let resolver = unsafe { &mut (*transpiler).resolver };
-        let resolve_result = match resolver.log.redirect_to(ctx.resolver_log, || {
+        let was_for_runtime = core::mem::replace(&mut resolver.is_for_runtime, true);
+        let resolved = resolver.log.redirect_to(ctx.resolver_log, || {
             resolver.resolve(
                 source_dir,
                 import_record_path_without_macro_prefix,
                 bun_ast::ImportKind::Stmt,
             )
-        }) {
+        });
+        resolver.is_for_runtime = was_for_runtime;
+        let resolve_result = match resolved {
             Ok(r) => r,
             Err(bun_resolver::Error::ModuleNotFound) => {
                 log.add_resolve_error(
@@ -462,7 +468,7 @@ impl Invocation {
         };
         let promise = settled.as_any_promise().expect("a promise");
         if promise.status() == Status::Rejected {
-            vm.unhandled_rejection(vm.global(), promise.result(vm.jsc_vm()), settled);
+            vm.unhandled_rejection_keep_alive(vm.global(), promise.result(vm.jsc_vm()), settled);
             return Err(Error::MacroLoadError.into());
         }
         Ok(registered())
@@ -544,7 +550,7 @@ impl Conversion {
 
         let node = match Tag::get(value, global)?.tag.tag() {
             Tag::Error => {
-                let _ = vm.uncaught_exception(global, value, false);
+                let _ = vm.uncaught_exception_keep_alive(global, value, false);
                 return Err(Error::MacroFailed.into());
             }
             Tag::Undefined => Node::Undefined,
@@ -570,7 +576,7 @@ impl Conversion {
                         content_type: blob.content_type_slice().to_vec(),
                     }
                 } else if value.is::<ResolveMessage>() || value.is::<BuildMessage>() {
-                    let _ = vm.uncaught_exception(global, value, false);
+                    let _ = vm.uncaught_exception_keep_alive(global, value, false);
                     return Err(Error::MacroFailed.into());
                 } else {
                     Node::String(Vec::new())
@@ -611,7 +617,7 @@ impl Conversion {
                     || result.is_exception(global.vm())
                 {
                     promise.set_handled(vm.jsc_vm());
-                    vm.unhandled_rejection(global, result, value);
+                    vm.unhandled_rejection_keep_alive(global, result, value);
                     return Err(Error::MacroFailed.into());
                 }
                 self.next_cells.push(Strong::create(value, global));

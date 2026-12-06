@@ -5,7 +5,6 @@
 // fails, potentially crashing the process.
 
 const common = require('../common');
-if (common.isWindows) return; // TODO: BUN
 const tmpdir = require('../common/tmpdir');
 tmpdir.refresh();
 
@@ -29,13 +28,13 @@ const notBindingPath = `${notBindingDir}/build/Release/binding.node`;
 const strangeBindingPath = `${tmpdir.path}/binding-%s.node`;
 // Ensure that the addon directory exists, but skip the remainder of the test if
 // the addon has not been compiled.
-// fs.accessSync(notBindingDir);
-// try {
-//   fs.copyFileSync(notBindingPath, strangeBindingPath);
-// } catch (err) {
-//   if (err.code !== 'ENOENT') throw err;
-//   common.skip(`addon not found: ${notBindingPath}`);
-// }
+fs.accessSync(notBindingDir);
+try {
+  fs.copyFileSync(notBindingPath, strangeBindingPath);
+} catch (err) {
+  if (err.code !== 'ENOENT') throw err;
+  common.skip(`addon not found: ${notBindingPath}`);
+}
 
 // This error message should also not be passed to a printf-like function.
 assert.throws(() => {
@@ -43,5 +42,5 @@ assert.throws(() => {
 }, {
   name: 'Error',
   code: 'ERR_DLOPEN_FAILED',
-  message: /binding-%s\.node/
+  message: /^Module did not self-register: '.*binding-%s\.node'\.$/
 });

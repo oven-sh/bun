@@ -101,11 +101,20 @@ export default b.declarations(
     "setTimeout",
   ]),
   marked("HoldsPathOfMainModule", ["Bun.main"]),
-  // src/js/bun/ffi.ts takes the three for itself and deletes them at its top level.
-  marked("IsDeletedWhenModuleOfLibraryLoads", ["Bun.FFI.callback", "Bun.FFI.cfunction", "Bun.FFI.closeCallback"]),
+  // src/js/bun/ffi.ts takes the three for itself and deletes them at its top level. src/js/node/perf_hooks.ts puts another function in the place of the last.
+  marked("IsDeletedWhenModuleOfLibraryLoads", [
+    "Bun.FFI.callback",
+    "Bun.FFI.cfunction",
+    "Bun.FFI.closeCallback",
+    "Performance.prototype.toJSON",
+  ]),
   // JSEnvironmentVariableMap.cpp puts another object under both when the thread starts a worker with `env: SHARE_ENV`.
   marked("IsReplacedByHostThatSaysSo", ["Bun.env", "process.env"]),
-  marked("IsCalledWithoutStartupLoads", ["Buffer.prototype.inspect"]),
+  marked("IsCalledWithoutStartupLoads", [
+    "Buffer.prototype.inspect",
+    "TextDecoder.prototype.@@@nodejs.util.inspect.custom",
+    "TextEncoder.prototype.@@@nodejs.util.inspect.custom",
+  ]),
   // What registers a test, a suite or a hook answers undefined, and a modifier answers another function of the kind: ScopeFunctions.bind.ts, BunTest.bind.ts, jest.bind.ts.
   // expect() answers an Expect. A matcher answers undefined, a promise of it, or an object of one of the runner's classes: expect.bind.ts.
   // spyOn() and mock() answer a mock function: JSMockFunction in JSMockFunction.cpp. What lies below mock is not marked: mock.module() goes to the loader.
@@ -136,6 +145,9 @@ export default b.declarations(
     "%ExpectStatic%",
     "%ExpectStringContaining%",
     "%ExpectStringMatching%",
+    // A string or nothing.
+    "native:NewCppFunction:BunProcess.cpp:jsFunctionGetEnvUnlessOfProcess",
+    "%NativeFunctions%.BunProcessCppJsFunctionGetEnvUnlessOfProcess",
   ]),
   marked("InstancesHaveMethodCalledWithStartupLoads", classesWithInspectMethod),
   // console_print_runtime_object_inner() in src/runtime/jsc_hooks.rs prints them and walks no prototype.
@@ -159,6 +171,7 @@ export default b.declarations(
     "Bun.FFI.cfunction",
     "Bun.FFI.dlopen",
     "Bun.FFI.linkSymbols",
+    "native:Cpp:NodeFFI.cpp:Bun::createNodeFFIBinding",
   ]),
   marked("MayTerminateProcess", [
     "process._kill",
@@ -174,6 +187,7 @@ export default b.declarations(
     "%EventEmitter%.prototype.once",
     "%EventEmitter%.prototype.prependListener",
     "%EventEmitter%.prototype.prependOnceListener",
+    "process.addUncaughtExceptionCaptureCallback",
     "process.setUncaughtExceptionCaptureCallback",
   ]),
   marked("RunsWaitingJobs", [
@@ -198,4 +212,5 @@ export default b.declarations(
   b.extend("native:Bindgen:ffi.bind.ts:openLibrary", { loadsMachineCodeAs: "bun:ffi.dlopen" }),
   b.extend("native:Bindgen:ffi.bind.ts:linkLibrary", { loadsMachineCodeAs: "bun:ffi.linkSymbols" }),
   b.extend("native:Bindgen:ffi.bind.ts:makeFunction", { loadsMachineCodeAs: "bun:ffi.CFunction" }),
+  b.extend("native:Cpp:NodeFFI.cpp:Bun::createNodeFFIBinding", { loadsMachineCodeAs: "node:ffi.DynamicLibrary" }),
 );

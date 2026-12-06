@@ -52,7 +52,9 @@ const kConsoleCat = "node,node.console";
 const kRejectionsCat = "node,node.promises.rejections";
 const kThreadpoolAsyncCat = "node,node.threadpoolwork,node.threadpoolwork.async";
 const kThreadpoolSyncCat = "node,node.threadpoolwork,node.threadpoolwork.sync";
+const kVmScriptCat = "node,node.vm,node.vm.script";
 const kEnvironmentCat = "node,node.environment";
+const kModuleTimerCat = "node,node.module_timer";
 const kBootstrapCat = "node,node.bootstrap";
 
 function isTraceCategoryEnabled(category: string): boolean {
@@ -84,7 +86,15 @@ function enableCategoriesImpl(categories: string[]) {
     // trace_events.createTracing(...).enable() at runtime) install their
     // instrumentation too. Each installer is one-shot.
     installInstrumentation();
+    linkModuleTimer();
   }
+}
+
+let timesModules = false;
+function linkModuleTimer() {
+  if (timesModules === isCategoryGroupEnabled(kModuleTimerCat)) return;
+  timesModules = !timesModules;
+  require("internal/modules/require_trace").setTrace(timesModules ? trace : undefined);
 }
 
 function disableCategories(categories: string[]) {
@@ -99,6 +109,7 @@ function disableCategories(categories: string[]) {
       categoryRefs.$set(category, refs - 1);
     }
   }
+  linkModuleTimer();
 }
 
 function getEnabledCategories(): string | undefined {
@@ -169,6 +180,7 @@ let fsInstrumented = false;
 let consoleInstrumented = false;
 let rejectionsInstrumented = false;
 let threadpoolInstrumented = false;
+let vmInstrumented = false;
 function installInstrumentation() {
   if (
     !fsInstrumented &&
@@ -197,6 +209,20 @@ function installInstrumentation() {
     threadpoolInstrumented = true;
     installThreadpoolInstrumentation();
   }
+  if (!vmInstrumented && isCategoryGroupEnabled(kVmScriptCat)) {
+    vmInstrumented = true;
+    // A compiled program that holds node:vm counts as one that runs unseen code, so this does not name it.
+    const { loaded } = require("internal/shared");
+    const { Script } = loaded;
+    if (Script) installVmInstrumentation(Script);
+    else loaded.onScript = installVmInstrumentation;
+  }
+}
+
+function installVmInstrumentation({ prototype }: { prototype: any }) {
+  for (const method of ["runInContext", "runInNewContext", "runInThisContext"]) {
+    Object.defineProperty(prototype, method, { __proto__: null, value: wrapScriptMethod(prototype[method]) });
+  }
 }
 
 function flush() {
@@ -213,9 +239,13 @@ function flush() {
   }
 }
 
+function getFilePath() {
+  const pattern = filePattern ?? "node_trace.${rotation}.log";
+  return pattern.replaceAll("${pid}", String(process.pid)).replaceAll("${rotation}", "1");
+}
+
 function flushImpl() {
-  let fileName = filePattern ?? "node_trace.${rotation}.log";
-  fileName = fileName.replaceAll("${pid}", String(process.pid)).replaceAll("${rotation}", "1");
+  const fileName = getFilePath();
   if (!Bun.isMainThread) {
     // Worker VM: write only this thread's raw events to a side part file;
     // the main thread merges parts (and contributes metadata) at its flush.
@@ -292,7 +322,7 @@ function mergeWorkerParts(fileName: string) {
   }
   for (const name of names) {
     if (!name.startsWith(base) || !name.endsWith(".part")) continue;
-    const partPath = path.join(dir, name);
+    const partPath = $bindgen("node_path.bind.ts", "joinWithOriginalNormalize")(dir, name);
     try {
       const parsed = JSON.parse(fs.readFileSync(partPath, "utf8"));
       if ($isArray(parsed)) {
@@ -811,7 +841,30 @@ function wrapThreadpoolMethod(original: Wrapped, traceName: string) {
   };
 }
 
+function wrapScriptMethod(original: Wrapped) {
+  return function (this: unknown, ...args: unknown[]) {
+    if (!isCategoryGroupEnabled(kVmScriptCat)) return original.$apply(this, args);
+    const ts = now();
+    try {
+      return original.$apply(this, args);
+    } finally {
+      events.push({
+        pid: process.pid,
+        tid: getTid(),
+        ts,
+        ph: "X",
+        cat: kVmScriptCat,
+        name: "RunInContext",
+        dur: now() - ts,
+        args: {},
+      });
+    }
+  };
+}
+
 export default {
+  kAsyncBegin: 98 /* b */,
+  kAsyncEnd: 101 /* e */,
   enableCategories,
   disableCategories,
   getEnabledCategories,
@@ -823,6 +876,7 @@ export default {
   trace,
   initFromCli,
   setFilePattern,
+  getFilePath,
   emitWorkerThreadName,
   inspectorStart,
   inspectorStop,

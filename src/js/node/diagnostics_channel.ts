@@ -252,7 +252,7 @@ class Channel {
   }
 
   static [SymbolHasInstance](instance: unknown) {
-    if (instance == null) return false;
+    if (instance == null) throw new TypeError("Cannot convert undefined or null to object");
     const prototype = ObjectGetPrototypeOf(instance);
     return prototype === Channel.prototype || prototype === ActiveChannel.prototype;
   }
@@ -832,13 +832,6 @@ function createSqliteHook(channel: ActiveChannel) {
 }
 
 let onRequire: TracingChannel | undefined;
-let originalRequire: Traced | undefined;
-
-function traceRequire(parent: JSCommonJSModule, id: string, options: unknown) {
-  if (typeof id !== "string" || id === "") return originalRequire!.$call(parent, id, options, traceRequire);
-  const context = { __proto__: null, parentFilename: parent?.filename, id };
-  return onRequire!.traceSync(originalRequire!, context, parent, id, options, traceRequire);
-}
 
 function evaluateModule(module: JSCommonJSModule) {
   $evaluateCommonJSModule(module, undefined);
@@ -852,9 +845,8 @@ function traceEvaluation(module: JSCommonJSModule, id: string) {
 }
 
 function linkModuleRequire() {
-  originalRequire ??= $cpp("NodeDiagnosticsChannel.cpp", "createOriginalRequireFunction") as Traced;
   const { hasSubscribers } = (onRequire ??= new TracingChannel("module.require"));
-  $putByIdDirectPrivate($requireMap, "traceRequire", hasSubscribers ? traceRequire : undefined);
+  require("internal/modules/require_trace").setChannel(hasSubscribers ? onRequire : undefined);
   setHook("module.require", hasSubscribers ? traceEvaluation : undefined);
 }
 

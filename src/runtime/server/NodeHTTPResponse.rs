@@ -2509,6 +2509,37 @@ impl NodeHTTPResponse {
         )
     }
 
+    /// The whole response went through the socket's own `write()`.
+    pub(crate) fn end_written_elsewhere(&self, cx: &mut JsScope<'_>) {
+        if self.is_requested_completed_or_ended() || self.is_socket_closed_or_closing() {
+            return;
+        }
+        self.resume_socket();
+        let js_this = self.get_this_value();
+        if !js_this.is_empty() {
+            js::on_aborted_set_cached(js_this, cx.global(), JSValue::ZERO);
+        }
+        self.update_flags(|f| f.insert(Flags::ENDED));
+        if let Some(raw_response) = self.writer()
+            && !self.flags.get().contains(Flags::SOCKET_CLOSED)
+            && raw_response.state().is_response_pending()
+        {
+            raw_response.clear_aborted();
+            raw_response.clear_on_writable();
+            raw_response.clear_timeout();
+            raw_response.end_send_file(0, false);
+        }
+        self.on_request_complete();
+    }
+
+    pub(crate) fn join_next_chunk(&self) {
+        if !self.is_socket_closed_or_closing()
+            && let Some(raw_response) = self.writer()
+        {
+            raw_response.join_next_chunk();
+        }
+    }
+
     fn on_auto_flush(&self) -> bool {
         if !self.is_socket_closed_or_closing() {
             if let Some(raw_response) = self.writer() {

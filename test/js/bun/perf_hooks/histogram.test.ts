@@ -70,9 +70,10 @@ describe("Histogram", () => {
   test("invalid record arguments", () => {
     const h = createHistogram();
 
-    assert.throws(() => h.record(0), /out of range/);
     assert.throws(() => h.record(-1), /out of range/);
     assert.throws(() => h.record("invalid" as any), /must be of type number/);
+    h.record(0);
+    assert.strictEqual(h.count, 1);
   });
 
   test("histogram with custom options", () => {
@@ -263,7 +264,8 @@ describe("Histogram", () => {
   describe("edge cases", () => {
     test("recording zero", () => {
       const h = createHistogram();
-      assert.throws(() => h.record(0), /out of range/);
+      h.record(0);
+      assert.deepStrictEqual([h.count, h.min, h.max], [1, 0, 0]);
     });
 
     test("recording negative values", () => {
@@ -552,11 +554,16 @@ describe("Histogram", () => {
         mean: 20,
         exceeds: 0,
         stddev: 8.16496580927726,
+        skewness: 0,
+        kurtosis: 0,
+        ewmaMean: 0,
+        ewmaStddev: 0,
+        ewmaErrorRate: 0,
         percentiles: { 0: 10, 50: 20, 75: 30, 100: 30 },
       });
       assert.strictEqual(
         JSON.stringify(h),
-        '{"count":3,"min":10,"max":30,"mean":20,"exceeds":0,"stddev":8.16496580927726,"percentiles":{"0":10,"50":20,"75":30,"100":30}}',
+        '{"count":3,"min":10,"max":30,"mean":20,"exceeds":0,"stddev":8.16496580927726,"skewness":0,"kurtosis":0,"ewmaMean":0,"ewmaStddev":0,"ewmaErrorRate":0,"percentiles":{"0":10,"50":20,"75":30,"100":30}}',
       );
     });
 
@@ -602,7 +609,7 @@ describe("Histogram", () => {
 
     assert.strictEqual(
       inspect(h),
-      "Histogram {\n  min: 1,\n  max: 1,\n  mean: 1,\n  exceeds: 0,\n  stddev: 0,\n  count: 1,\n  percentiles: Map(2) { 0 => 1, 100 => 1 }\n}",
+      "Histogram {\n  min: 1,\n  max: 1,\n  mean: 1,\n  exceeds: 0,\n  stddev: 0,\n  skewness: 0,\n  kurtosis: 0,\n  count: 1,\n  percentiles: Map(2) { 0 => 1, 100 => 1 }\n}",
     );
     assert.strictEqual(inspect(h, { depth: -1 }), "[RecordableHistogram]");
     assert.strictEqual(inspect({ h }, { depth: 0 }), "{ h: [RecordableHistogram] }");
@@ -1097,13 +1104,10 @@ describe("Histogram", () => {
         1.5,
         NaN,
         Infinity,
-        0,
-        -0,
         -1,
         2 ** 53,
         1e21,
         -(2 ** 40),
-        0n,
         -1n,
         2n ** 63n,
         2n ** 64n + 5n,
@@ -1119,13 +1123,10 @@ describe("Histogram", () => {
           'RangeError ERR_OUT_OF_RANGE: The value of "val" is out of range. It must be an integer. Received 1.5',
           'RangeError ERR_OUT_OF_RANGE: The value of "val" is out of range. It must be an integer. Received NaN',
           'RangeError ERR_OUT_OF_RANGE: The value of "val" is out of range. It must be an integer. Received Infinity',
-          'RangeError ERR_OUT_OF_RANGE: The value of "val" is out of range. It must be >= 1 && <= 9007199254740991. Received 0',
-          'RangeError ERR_OUT_OF_RANGE: The value of "val" is out of range. It must be >= 1 && <= 9007199254740991. Received -0',
-          'RangeError ERR_OUT_OF_RANGE: The value of "val" is out of range. It must be >= 1 && <= 9007199254740991. Received -1',
-          'RangeError ERR_OUT_OF_RANGE: The value of "val" is out of range. It must be >= 1 && <= 9007199254740991. Received 9_007_199_254_740_992',
-          'RangeError ERR_OUT_OF_RANGE: The value of "val" is out of range. It must be >= 1 && <= 9007199254740991. Received 1e_+21',
-          'RangeError ERR_OUT_OF_RANGE: The value of "val" is out of range. It must be >= 1 && <= 9007199254740991. Received -1_099_511_627_776',
-          "RangeError ERR_OUT_OF_RANGE: value is out of range",
+          'RangeError ERR_OUT_OF_RANGE: The value of "val" is out of range. It must be >= 0 && <= 9007199254740991. Received -1',
+          'RangeError ERR_OUT_OF_RANGE: The value of "val" is out of range. It must be >= 0 && <= 9007199254740991. Received 9_007_199_254_740_992',
+          'RangeError ERR_OUT_OF_RANGE: The value of "val" is out of range. It must be >= 0 && <= 9007199254740991. Received 1e_+21',
+          'RangeError ERR_OUT_OF_RANGE: The value of "val" is out of range. It must be >= 0 && <= 9007199254740991. Received -1_099_511_627_776',
           "RangeError ERR_OUT_OF_RANGE: value is out of range",
           "RangeError ERR_OUT_OF_RANGE: value is out of range",
           "RangeError ERR_OUT_OF_RANGE: value is out of range",
@@ -1216,13 +1217,13 @@ describe("Histogram", () => {
           'RangeError ERR_OUT_OF_RANGE: The value of "options.lowest" is out of range. It must be >= 1 && <= 9007199254740991. Received 0',
           'RangeError ERR_OUT_OF_RANGE: The value of "options.lowest" is out of range. It must be >= 1 && <= 9007199254740991. Received 9_007_199_254_740_992',
           'TypeError ERR_INVALID_ARG_TYPE: The "options.lowest" property must be of type number. Received an instance of Object',
-          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be >= 2 && <= 9007199254740991. Received 1',
+          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be >= 2 * options.lowest (2n). Received 1',
           'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be an integer. Received 1.5',
           'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be an integer. Received Infinity',
           'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be an integer. Received NaN',
-          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be >= 2 && <= 9007199254740991. Received 9_007_199_254_740_992',
-          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be >= 9007199254740992 && <= 9007199254740991. Received 9_007_199_254_740_991',
-          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be >= 20 && <= 9007199254740991. Received 19',
+          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be >= 1 && <= 9007199254740991. Received 9_007_199_254_740_992',
+          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be >= 2 * options.lowest (9007199254740992n). Received 9_007_199_254_740_991',
+          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be >= 2 * options.lowest (20n). Received 19',
           'RangeError ERR_OUT_OF_RANGE: The value of "options.figures" is out of range. It must be an integer. Received 2.5',
           'RangeError ERR_OUT_OF_RANGE: The value of "options.figures" is out of range. It must be >= 1 && <= 5. Received 0',
           'RangeError ERR_OUT_OF_RANGE: The value of "options.figures" is out of range. It must be >= 1 && <= 5. Received 6',
@@ -1232,7 +1233,7 @@ describe("Histogram", () => {
       );
       assert.strictEqual(
         thrown(() => createHistogram({ lowest: 10n, highest: 19n })),
-        "RangeError ERR_INVALID_ARG_VALUE: The property 'options.highest' is invalid. Received 19n",
+        'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be >= 2 * options.lowest (20n). Received 19n',
       );
       assert.strictEqual(createHistogram(undefined).count, 0);
       assert.strictEqual(createHistogram({ lowest: 1n, highest: 2n ** 63n - 1n }).count, 0);
@@ -1268,10 +1269,10 @@ describe("Histogram", () => {
         [
           'RangeError ERR_OUT_OF_RANGE: The value of "options.lowest" is out of range. It must be >= 1n && <= 9223372036854775807n. Received 0n',
           'RangeError ERR_OUT_OF_RANGE: The value of "options.lowest" is out of range. It must be >= 1n && <= 9223372036854775807n. Received 9_223_372_036_854_775_808n',
-          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be <= 9223372036854775807n. Received 9_223_372_036_854_775_808n',
-          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be <= 9223372036854775807n. Received 18_446_744_073_709_551_626n',
-          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be >= 20 && <= 9007199254740991. Received 19',
-          "RangeError ERR_INVALID_ARG_VALUE: The property 'options.highest' is invalid. Received 19n",
+          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be >= 1n && <= 9223372036854775807n. Received 9_223_372_036_854_775_808n',
+          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be >= 1n && <= 9223372036854775807n. Received 18_446_744_073_709_551_626n',
+          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be >= 2 * options.lowest (20n). Received 19',
+          'RangeError ERR_OUT_OF_RANGE: The value of "options.highest" is out of range. It must be >= 2 * options.lowest (20n). Received 19n',
           "TypeError ERR_INVALID_ARG_VALUE: The property 'options.lowest' is too large for 3 significant figures. Received 2305843009213693952n",
         ],
       );
@@ -1301,12 +1302,7 @@ describe("Histogram", () => {
       const Base = Object.getPrototypeOf(Recordable);
       const code = (fn: () => unknown) => thrown(fn).split(":")[0];
       const invalidThis = (fn: () => unknown, type: string) =>
-        isNative
-          ? assert.match(
-              thrown(fn),
-              new RegExp(`^TypeError ERR_INVALID_THIS: Expected this to be instanceof ${type}\\b`),
-            )
-          : assert.strictEqual(thrown(fn), `TypeError ERR_INVALID_THIS: Value of "this" must be of type ${type}`);
+        assert.strictEqual(thrown(fn), `TypeError ERR_INVALID_THIS: Value of "this" must be of type ${type}`);
       // Node.js reads a property of it first, which is a TypeError with no code.
       const noReceiver = notInNode.skip ? [] : [undefined];
 
@@ -1316,15 +1312,7 @@ describe("Histogram", () => {
           if (key === "constructor" || typeof key === "symbol") continue;
           // In Node.js it is a getter that throws.
           if (key === "toJSON" && !isNative) continue;
-          const call = () => (get ?? value).call(receiver, "not looked at");
-          if (get && isNative) {
-            assert.strictEqual(
-              thrown(call),
-              `TypeError undefined: The Histogram.${String(key)} getter can only be used on instances of Histogram`,
-            );
-          } else {
-            invalidThis(call, "Histogram");
-          }
+          invalidThis(() => (get ?? value).call(receiver, "not looked at"), "Histogram");
         }
       }
       for (const receiver of [{}, interval, Recordable, ...noReceiver]) {
@@ -1369,14 +1357,33 @@ describe("Histogram", () => {
       assert.strictEqual(Object.getPrototypeOf(Base), Object.prototype);
       assert.strictEqual(Object.getPrototypeOf(Recordable.constructor), Base.constructor);
       assert.strictEqual(h.constructor, Recordable.constructor);
-      assert.deepStrictEqual(members(Recordable), ["RecordableHistogram/0", "add/1", "record/1", "recordDelta/0"]);
+      assert.deepStrictEqual(members(Recordable), [
+        "RecordableHistogram/0",
+        "add/1",
+        "record/1",
+        "recordCorrected/2",
+        "recordDelta/0",
+        "subtract/1",
+      ]);
       assert.deepStrictEqual(members(Base), [
         "Histogram/0",
         "[nodejs.util.inspect.custom]/2",
+        "burnRate/1",
+        "ccdf/1",
+        "cdf/1",
+        "cliffsD/1",
+        "cohensD/1",
+        "countAt/1",
+        "diff/1",
+        "export/0",
         "get count",
         "get countBigInt",
+        "get ewmaErrorRate",
+        "get ewmaMean",
+        "get ewmaStddev",
         "get exceeds",
         "get exceedsBigInt",
+        "get kurtosis",
         "get max",
         "get maxBigInt",
         "get mean",
@@ -1384,11 +1391,23 @@ describe("Histogram", () => {
         "get minBigInt",
         "get percentiles",
         "get percentilesBigInt",
+        "get resetCount",
+        "get skewness",
         "get stddev",
+        "ksTest/1",
+        "linearBuckets/1",
+        "logBuckets/2",
+        "mannWhitneyTest/1",
+        "meanCI/0",
         "percentile/1",
         "percentileBigInt/1",
+        "percentileCI/1",
+        "percentilesAt/1",
+        "qrde/0",
         "reset/0",
+        "snapshot/0",
         "toJSON/0",
+        "welchTest/1",
       ]);
       assert.strictEqual(
         Object.prototype.toString.call(h),
@@ -1577,9 +1596,8 @@ describe("Histogram", () => {
       assert.throws(() => serialize({ nested: [createHistogram()] }), /could not be cloned|can not be cloned/);
     });
 
-    // Node.js gives an empty object.
-    test("not into bytes, of an ELDHistogram", notInNode, () => {
-      assert.throws(() => serialize(monitorEventLoopDelay()), { name: "DataCloneError" });
+    test("an ELDHistogram becomes the bytes of an empty object", () => {
+      assert.strictEqual(serialize(monitorEventLoopDelay()).toString("hex"), "ff0f6f7b00");
     });
 
     test("through a MessagePort", async () => {

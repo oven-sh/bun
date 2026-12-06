@@ -52,6 +52,7 @@ static void init_debug_logging() {
 #endif
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -92,6 +93,15 @@ using bsd_addrinfo_ptr = std::unique_ptr<struct addrinfo, decltype([](struct add
 static int bsd_getaddrinfo(const char *host, const char *service, const struct addrinfo *hints, bsd_addrinfo_ptr *result) {
     struct addrinfo *list;
     int rc = getaddrinfo(host, service, hints, &list);
+#ifndef _WIN32
+    /* glibc takes the name of an interface only behind a link-local address, and its index behind any. */
+    const char *zone = rc != 0 && host ? strchr(host, '%') : NULL;
+    if (zone && zone - host < INET6_ADDRSTRLEN) {
+        char indexed[INET6_ADDRSTRLEN + 12];
+        snprintf(indexed, sizeof(indexed), "%.*s%%%u", (int) (zone - host), host, if_nametoindex(zone + 1));
+        rc = getaddrinfo(indexed, service, hints, &list);
+    }
+#endif
     if (rc == 0) result->reset(list);
     return rc;
 }
@@ -542,6 +552,17 @@ int bsd_socket_ttl_multicast(LIBUS_SOCKET_DESCRIPTOR fd, int ttl) {
     return bsd_socket_ttl_any(fd, ttl, IP_MULTICAST_TTL, IPV6_MULTICAST_HOPS);
 }
 
+int bsd_socket_keepalive_probes(LIBUS_SOCKET_DESCRIPTOR fd, unsigned int interval, unsigned int count) {
+    int rc = 0;
+#ifdef TCP_KEEPINTVL
+    if (interval) rc = setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, (const char *) &interval, sizeof(interval));
+#endif
+#ifdef TCP_KEEPCNT
+    if (count && !rc) rc = setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, (const char *) &count, sizeof(count));
+#endif
+    return rc;
+}
+
 int bsd_socket_keepalive(LIBUS_SOCKET_DESCRIPTOR fd, int on, unsigned int delay) {
 
 #ifndef _WIN32
@@ -734,10 +755,24 @@ void bsd_socket_flush(LIBUS_SOCKET_DESCRIPTOR fd) {
 #endif
 }
 
+extern "C" bool Bun__Permission__refusesNet();
+
 LIBUS_SOCKET_DESCRIPTOR bsd_create_socket(int domain, int type, int protocol, int *err) {
     bsd_winsock_ensure();
     if (err != NULL) {
         *err = 0;
+    }
+
+    if (UNLIKELY(Bun__Permission__refusesNet())) {
+#ifdef _WIN32
+        WSASetLastError(WSAEACCES);
+#else
+        errno = EACCES;
+#endif
+        if (err != NULL) {
+            *err = LIBUS_ERR;
+        }
+        return LIBUS_SOCKET_ERROR;
     }
 
     LIBUS_SOCKET_DESCRIPTOR created_fd;
@@ -1410,7 +1445,14 @@ int bsd_socket_is_listening(LIBUS_SOCKET_DESCRIPTOR fd) {
 #endif
 }
 
-LIBUS_SOCKET_DESCRIPTOR bsd_create_bound_socket(const char *host, int port, int options, int *out_port, int *error) {
+/* As uv__tcp_xfer_export. Fails, and changes nothing, on a socket that is connected. */
+void bsd_socket_listen_before_export(LIBUS_SOCKET_DESCRIPTOR fd) {
+    if (!bsd_socket_is_listening(fd)) {
+        listen(fd, SOMAXCONN);
+    }
+}
+
+LIBUS_SOCKET_DESCRIPTOR bsd_create_bound_socket(const char *host, int port, int options, int is_shared, int *out_port, int *error) {
     bsd_winsock_ensure();
     struct addrinfo hints;
     bsd_addrinfo_ptr result;
@@ -1476,10 +1518,12 @@ LIBUS_SOCKET_DESCRIPTOR bsd_create_bound_socket(const char *host, int port, int 
      * fails). libuv's approach (UV_HANDLE_SHARED_TCP_SOCKET, win/tcp.c) is to
      * listen in the primary before WSADuplicateSocket; every worker's
      * duplicate is then already listening and SO_ACCEPTCONN is reliably set. */
-    if (listen(fd.get(), 511) != 0) {
+    if (is_shared && listen(fd.get(), 511) != 0) {
         *error = LIBUS_ERR;
         return LIBUS_SOCKET_ERROR;
     }
+#else
+    (void) is_shared;
 #endif
     struct bsd_addr_t tmp;
     if (bsd_local_addr(fd.get(), &tmp) == 0) {
@@ -1731,7 +1775,17 @@ static us_fd_t internal_bsd_create_listen_socket_unix(struct sockaddr_un* server
     return listenFd;
 }
 
+extern "C" bool Bun__Permission__refusesToWrite(const char *path, size_t len);
+
 static us_fd_t bsd_bind_socket_unix(const char *path, size_t len, int backlog, int* error) {
+    if (len && path[0] && UNLIKELY(Bun__Permission__refusesToWrite(path, len))) {
+#if defined(_WIN32)
+        *error = WSAEACCES;
+#else
+        *error = errno = EACCES;
+#endif
+        return {};
+    }
     us_fd_t dirfd_workaround_for_unix_path_len;
     struct sockaddr_un server_address;
     size_t addrlen = 0;
@@ -2137,8 +2191,8 @@ static int is_loopback(struct sockaddr_storage *sockaddr) {
 }
 #endif
 
-us_fd_t bsd_create_connect_socket(struct sockaddr_storage *addr, struct sockaddr_storage *local_addr) {
-    us_fd_t fd{bsd_create_socket(addr->ss_family, SOCK_STREAM, 0, NULL)};
+us_fd_t bsd_create_connect_socket(struct sockaddr_storage *addr, struct sockaddr_storage *local_addr, us_fd_t bound) {
+    us_fd_t fd = bound ? std::move(bound) : us_fd_t{bsd_create_socket(addr->ss_family, SOCK_STREAM, 0, NULL)};
     if (!fd) {
         return {};
     }
@@ -2200,8 +2254,8 @@ us_fd_t bsd_create_connect_socket(struct sockaddr_storage *addr, struct sockaddr
     return fd;
 }
 
-static us_fd_t internal_bsd_create_connect_socket_unix(struct sockaddr_un* server_address, const size_t addrlen, int *connected) {
-    us_fd_t fd{bsd_create_socket(AF_UNIX, SOCK_STREAM, 0, NULL)};
+static us_fd_t internal_bsd_create_connect_socket_unix(struct sockaddr_un* server_address, const size_t addrlen, int *connected, us_fd_t bound) {
+    us_fd_t fd = bound ? std::move(bound) : us_fd_t{bsd_create_socket(AF_UNIX, SOCK_STREAM, 0, NULL)};
 
     if (!fd) {
         return {};
@@ -2215,7 +2269,7 @@ static us_fd_t internal_bsd_create_connect_socket_unix(struct sockaddr_un* serve
     return fd;
 }
 
-us_fd_t bsd_create_connect_socket_unix(const char *server_path, size_t len, int *connected) {
+us_fd_t bsd_create_connect_socket_unix(const char *server_path, size_t len, int *connected, us_fd_t bound) {
     struct sockaddr_un server_address;
     size_t addrlen = 0;
     us_fd_t dirfd_workaround_for_unix_path_len;
@@ -2232,7 +2286,7 @@ us_fd_t bsd_create_connect_socket_unix(const char *server_path, size_t len, int 
     }
 #endif
 
-    us_fd_t fd = internal_bsd_create_connect_socket_unix(&server_address, addrlen, connected);
+    us_fd_t fd = internal_bsd_create_connect_socket_unix(&server_address, addrlen, connected, std::move(bound));
 
 #if defined(__APPLE__)
     if (dirfd_workaround_for_unix_path_len) {

@@ -43,7 +43,9 @@ test("SourceMap payload getter", () => {
   };
   const sourceMap = new SourceMap(payload);
 
-  expect(sourceMap.payload).toBe(payload);
+  expect(sourceMap.payload).toEqual(payload);
+  expect(sourceMap.payload).not.toBe(payload);
+  expect(sourceMap.payload.sources).not.toBe(payload.sources);
 });
 
 test("SourceMap lineLengths getter", () => {
@@ -55,7 +57,8 @@ test("SourceMap lineLengths getter", () => {
   const lineLengths = [10, 20, 30];
   const sourceMap = new SourceMap(payload, { lineLengths });
 
-  expect(sourceMap.lineLengths).toBe(lineLengths);
+  expect(sourceMap.lineLengths).toEqual(lineLengths);
+  expect(sourceMap.lineLengths).not.toBe(lineLengths);
 });
 
 test("SourceMap lineLengths undefined when not provided", () => {
@@ -93,13 +96,13 @@ test("SourceMap findOrigin returns origin data", () => {
     sources: ["test.js"],
     mappings: "AAAA",
   });
-  const result = sourceMap.findOrigin(0, 0);
+  const result = sourceMap.findOrigin(1, 1);
 
   expect(result).toMatchInlineSnapshot(`
     {
-      "column": 0,
+      "columnNumber": 1,
       "fileName": "test.js",
-      "line": 0,
+      "lineNumber": 1,
       "name": undefined,
     }
   `);

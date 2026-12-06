@@ -10,6 +10,7 @@ pub mod context;
 pub mod error;
 pub mod global_cache;
 pub mod jsx;
+pub mod node_module_flags;
 pub mod offline_mode;
 pub mod schema;
 pub mod trim;

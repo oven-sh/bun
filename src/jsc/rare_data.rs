@@ -14,7 +14,6 @@ use bun_boringssl::c as boring;
 use bun_collections::StringArrayHashMap;
 use bun_core::strings;
 use bun_core::{Mutex, Output};
-use bun_paths::MAX_PATH_BYTES;
 use bun_ptr::RefPtr;
 use bun_sys::{self as syscall, Fd, Mode, Stdio};
 use bun_uws::{self as uws, InitializedGroup, SocketGroup};
@@ -250,7 +249,6 @@ pub struct RareData {
     // lazy RareData creation raced with worker spawn.
     spawn_sync_event_loop_: OnceCell<Box<SpawnSyncEventLoop>>,
 
-    pub path_buf: JsCell<PathBuf>,
     pub(crate) last_ropes: LastRopes,
 }
 
@@ -286,7 +284,6 @@ impl RareData {
             tls_default_ciphers: JsCell::new(None),
             tls_default_ca: JsCell::new(None),
             spawn_sync_event_loop_: OnceCell::new(),
-            path_buf: JsCell::default(),
             last_ropes: LastRopes::default(),
         }
     }
@@ -307,44 +304,6 @@ impl LastRopes {
         let key = string.address_and_version();
         // A rope takes 32 bytes.
         self.0[key.0 / 32 % self.0.len()].replace(key) == key
-    }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// PathBuf
-// ──────────────────────────────────────────────────────────────────────────
-
-/// Reusable heap buffer for path.resolve, path.relative, and path.toNamespacedPath.
-/// Three tiers, lazily allocated on first use. Safe because JS is single-threaded.
-#[derive(Default)]
-pub struct PathBuf {
-    pub(crate) small: Option<Box<[u8; 2 * MAX_PATH_BYTES]>>,
-    pub(crate) medium: Option<Box<[u8; 8 * MAX_PATH_BYTES]>>,
-    /// As long as the longest use so far: what is behind that is neither zeroed nor resident.
-    pub(crate) large: Vec<u8>,
-}
-
-impl PathBuf {
-    const S: usize = MAX_PATH_BYTES;
-
-    /// Returns the smallest lazily-allocated tier buffer that fits `min_len`, which may be no longer than that.
-    pub fn get(&mut self, min_len: usize) -> &mut [u8] {
-        if min_len <= 2 * Self::S {
-            &mut **self
-                .small
-                .get_or_insert_with(bun_core::boxed_zeroed::<[u8; 2 * MAX_PATH_BYTES]>)
-        } else if min_len <= 8 * Self::S {
-            &mut **self
-                .medium
-                .get_or_insert_with(bun_core::boxed_zeroed::<[u8; 8 * MAX_PATH_BYTES]>)
-        } else {
-            if self.large.len() < min_len {
-                let spare = (32 * Self::S).saturating_sub(self.large.len());
-                self.large.reserve_exact(spare);
-                self.large.resize(min_len, 0);
-            }
-            &mut self.large
-        }
     }
 }
 
@@ -979,6 +938,28 @@ pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
         Some(c) => c,
         None => uws::get_default_ciphers().as_bytes(),
     }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn default_ca_of_worker(uses_system: bool) -> Box<[Box<[u8]>]> {
+    bun_removable_features::removable_definition!(Tls, default_ca_of_worker);
+    bun_removable_features::removable_definition!(HttpClient, default_ca_of_worker);
+    unsafe extern "C" {
+        fn Bun__forEachDefaultCA(
+            uses_system: bool,
+            list: *mut c_void,
+            add: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+        );
+    }
+    unsafe extern "C" fn add(list: *mut c_void, pem: *const u8, len: usize) {
+        // SAFETY: the list below, and the text of one certificate, which is alive for this call.
+        unsafe { (*list.cast::<Vec<Box<[u8]>>>()).push(bun_core::ffi::slice(pem, len).into()) };
+    }
+    let mut list: Vec<Box<[u8]>> = Vec::new();
+    // SAFETY: `list` is only handed back to `add`.
+    unsafe { Bun__forEachDefaultCA(uses_system, (&raw mut list).cast(), add) };
+    list.into()
 }
 
 pub fn get_default_ca() -> Option<&'static [Box<[u8]>]> {

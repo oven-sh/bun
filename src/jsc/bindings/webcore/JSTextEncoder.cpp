@@ -23,6 +23,9 @@
 
 #include "JSTextEncoder.h"
 
+#include "ErrorCode.h"
+#include "streams/WebStreamsInspectCustom.h"
+
 #include <JavaScriptCore/JavaScript.h>
 #include <JavaScriptCore/APICast.h>
 
@@ -86,18 +89,40 @@ template<> const ClassInfo JSTextEncoderDOMConstructor::s_info = { "TextEncoder"
 
 static const HashTableValue JSTextEncoderPrototypeTableValues[] = {
     { "constructor"_s, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum), NoIntrinsic, { HashTableValue::GetterSetterType, JSTextEncoderPrototype::constructorGetter, 0 } },
-    { "encoding"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::DOMAttribute), NoIntrinsic, { HashTableValue::GetterSetterType, jsTextEncoder_encoding, 0 } },
+    { "encoding"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsTextEncoder_encoding, 0 } },
     { "encode"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsTextEncoderPrototypeFunction_encode, 1 } },
     { "encodeInto"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsTextEncoderPrototypeFunction_encodeInto, 2 } },
 };
 
 template<> const ClassInfo JSTextEncoderPrototype::s_info = { "TextEncoder"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSTextEncoderPrototype) };
 
+JSC_DEFINE_HOST_FUNCTION(jsTextEncoderPrototype_inspectCustom, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue thisValue = callFrame->thisValue().toThis(lexicalGlobalObject, ECMAMode::strict());
+    JSValue depth = callFrame->argument(0);
+    if (depth.isNumber() && depth.asNumber() < 0)
+        return JSValue::encode(thisValue);
+    if (!thisValue.inherits<JSTextEncoder>()) [[unlikely]]
+        return JSTextEncoder::throwReceiverError(lexicalGlobalObject, scope, ReceiverUse::Get, {});
+    JSObject* data = constructEmptyObject(lexicalGlobalObject);
+    Bun::putDirectNamed(vm, data, "encoding"_s, Bun::commonStrings(vm).utf8WithDashString());
+    return JSValue::encode(data);
+}
+
+bool isInspectFunctionOfTextEncoder(JSValue value)
+{
+    auto* function = dynamicDowncast<JSFunction>(value);
+    return function && function->isHostFunction() && function->nativeFunction() == JSC::toTagged(jsTextEncoderPrototype_inspectCustom);
+}
+
 template<> void JSTextEncoderPrototype::finishCreation(VM& vm)
 {
     Base::finishCreation(vm);
     Bun::reifyStaticPropertyTable(vm, JSTextEncoder::info(), JSTextEncoderPrototypeTableValues, *this);
     Bun::putToStringTagWithoutTransition(vm, this, info());
+    Bun::WebStreams::installInspectCustom(vm, this, jsTextEncoderPrototype_inspectCustom);
 }
 
 const ClassInfo JSTextEncoder::s_info = { "TextEncoder"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSTextEncoder) };
@@ -112,6 +137,13 @@ JSValue JSTextEncoder::getConstructor(VM& vm, const JSGlobalObject* globalObject
     return getDOMConstructor<JSTextEncoderDOMConstructor, DOMConstructorID::TextEncoder>(vm, *uncheckedDowncast<const JSDOMGlobalObject>(globalObject));
 }
 
+EncodedJSValue JSTextEncoder::throwReceiverError(JSGlobalObject* globalObject, ThrowScope& scope, ReceiverUse use, StringView)
+{
+    if (use == ReceiverUse::Call)
+        return Bun::ERR::PRIVATE_METHOD_RECEIVER(scope, globalObject, "TextEncoder"_s);
+    return Bun::ERR::PRIVATE_MEMBER_RECEIVER(scope, globalObject, "#encoding"_s);
+}
+
 static inline JSValue jsTextEncoder_encodingGetter(JSGlobalObject& lexicalGlobalObject, JSTextEncoder&)
 {
     return Bun::commonStrings(lexicalGlobalObject.vm()).utf8WithDashString();
@@ -119,7 +151,7 @@ static inline JSValue jsTextEncoder_encodingGetter(JSGlobalObject& lexicalGlobal
 
 JSC_DEFINE_CUSTOM_GETTER(jsTextEncoder_encoding, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName attributeName))
 {
-    return IDLAttribute<JSTextEncoder>::get<jsTextEncoder_encodingGetter, CastedThisErrorBehavior::Assert>(*lexicalGlobalObject, thisValue, attributeName);
+    return IDLAttribute<JSTextEncoder>::get<jsTextEncoder_encodingGetter>(*lexicalGlobalObject, thisValue, attributeName);
 }
 
 static inline JSC::EncodedJSValue jsTextEncoderPrototypeFunction_encodeBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSTextEncoder>::ClassParameter castedThis)

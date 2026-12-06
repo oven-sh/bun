@@ -44,3 +44,21 @@ test("--no-addons throws an error on process.dlopen", () => {
   expect(out).toBeEmpty();
   expect(err).toContain("\nerror: Cannot load native addon because loading addons is disabled.");
 });
+
+test.concurrent.each([
+  { execArgv: ["--no_addons"] },
+  { execArgv: ["--no-addons=1"] },
+  { env: { NODE_OPTIONS: "--no-addons" } },
+])("a Worker takes --no-addons from %j", async options => {
+  const source = `try { process.dlopen(); } catch (error) { console.log(error.code); }`;
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `new (require("node:worker_threads").Worker)(${JSON.stringify(source)}, { eval: true, ...${JSON.stringify(options)} })`,
+    ],
+    env,
+    stderr: "inherit",
+  });
+  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["ERR_DLOPEN_DISABLED\n", 0]);
+});

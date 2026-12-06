@@ -37,6 +37,8 @@ JSC_DEFINE_HOST_FUNCTION(callThrowTypeErrorForJSDOMConstructor, (JSGlobalObject 
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* callee = callframe->jsCallee();
     auto* constructor = dynamicDowncast<JSDOMConstructorBase>(callee);
+    if (constructor->errorCode() == Bun::ErrorCode::ERR_CONSTRUCT_CALL_REQUIRED)
+        return Bun::throwError(globalObject, scope, constructor->errorCode(), "Cannot call constructor without `new`"_s);
     const auto& name = constructor->name();
     Bun::throwError(globalObject, scope, constructor->errorCode(), makeString("Use `new "_s, name, "(...)` instead of `"_s, name, "(...)`"_s));
     return {};

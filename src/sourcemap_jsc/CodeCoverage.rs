@@ -100,6 +100,7 @@ impl<'a> Report<'a> {
                 CodeCoverage__withBlocksAndFunctions(
                     vm,
                     source_id,
+                    false,
                     (&raw mut generator).cast::<c_void>(),
                     Generator::do_,
                 )
@@ -541,6 +542,7 @@ unsafe extern "C" {
     fn CodeCoverage__withBlocksAndFunctions(
         vm: &VM,
         source_id: i32,
+        with_gaps: bool,
         ctx: *mut c_void,
         cb: extern "C" fn(&mut Generator, *const BasicBlockRange, usize, usize),
     ) -> bool;
@@ -602,6 +604,7 @@ pub struct BasicBlockRange {
     start_offset: c_int,
     end_offset: c_int,
     has_executed: bool,
+    is_in_loop_header: bool,
     execution_count: usize,
 }
 
@@ -1423,6 +1426,9 @@ extern "C" fn ByteRangeMapping__findExecutedLines(
     };
     v
 }
+
+#[path = "V8Coverage.rs"]
+mod v8;
 
 // move-out: TYPE_ONLY → bun_options_types::code_coverage_options::Fraction.
 // Lifted into options_types so the CLI tier can hold `CodeCoverageOptions.fractions`

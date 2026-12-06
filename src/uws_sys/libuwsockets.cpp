@@ -1170,6 +1170,14 @@ extern "C"
     }
   }
 
+  void uws_res_join_next_chunk(int ssl, uws_res_r res)
+  {
+    if (ssl)
+      ((uWS::HttpResponse<true> *)res)->joinNextChunk();
+    else
+      ((uWS::HttpResponse<false> *)res)->joinNextChunk();
+  }
+
   void uws_res_send_when_complete(int ssl, uws_res_r res)
   {
     if (ssl)

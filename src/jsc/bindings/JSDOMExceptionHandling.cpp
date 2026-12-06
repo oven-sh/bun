@@ -25,6 +25,7 @@
 
 #include "DOMException.h"
 #include "JSDOMException.h"
+#include "JSQuotaExceededError.h"
 #include "JSDOMExceptionHandling.h"
 #include "JSDOMPromiseDeferred.h"
 
@@ -94,7 +95,7 @@ String retrieveErrorMessage(JSGlobalObject& lexicalGlobalObject, VM& vm, JSValue
     // FIXME: <http://webkit.org/b/115087> Web Inspector: WebCore::reportException should not evaluate JavaScript handling exceptions
     // If this is a custom exception object, call toString on it to try and get a nice string representation for the exception.
     String errorMessage;
-    if (auto* error = dynamicDowncast<ErrorInstance>(exception))
+    if (auto* error = dynamicDowncast<ErrorInstance>(exception); error && !error->inherits<JSDOMException>())
         errorMessage = error->sanitizedToString(&lexicalGlobalObject);
     else
         errorMessage = exception.toWTFString(&lexicalGlobalObject);
@@ -113,11 +114,11 @@ JSValue createDOMExceptionObject(JSGlobalObject* lexicalGlobalObject, ExceptionC
     // frames[0].document.createElement(null, null); // throws an exception which should have the subframe's prototypes.
     // https://bugs.webkit.org/show_bug.cgi?id=222229
     JSDOMGlobalObject* globalObject = deprecatedGlobalObjectForPrototype(lexicalGlobalObject);
-    JSValue errorObject = toJSNewlyCreated(lexicalGlobalObject, globalObject, DOMException::create(ec, message));
-
-    ASSERT(errorObject);
-    addErrorInfo(lexicalGlobalObject, asObject(errorObject), true);
-    return errorObject;
+    if (ec == ExceptionCode::QuotaExceededError) {
+        auto& vm = JSC::getVM(globalObject);
+        return JSQuotaExceededError::create(vm, getDOMStructure<JSQuotaExceededError>(vm, *globalObject), message.isEmpty() ? String(DOMException::description(ec).message) : message);
+    }
+    return toJSNewlyCreated(lexicalGlobalObject, globalObject, DOMException::create(ec, message));
 }
 
 JSValue createDOMException(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec, const String& message, const String& extra)
@@ -266,14 +267,20 @@ JSC::EncodedJSValue rejectPromiseWithGetterTypeError(JSC::JSGlobalObject& lexica
     return createRejectedPromiseWithTypeError(lexicalGlobalObject, JSC::makeDOMAttributeGetterTypeErrorMessage(classInfo->className, String(attributeName.uid())), RejectedPromiseWithTypeErrorCause::NativeGetter);
 }
 
-String makeThisTypeErrorMessage(ASCIILiteral interfaceName, ASCIILiteral functionName)
+String makeThisTypeErrorMessage(ASCIILiteral interfaceName, ASCIILiteral)
 {
-    return makeString("Can only call "_s, interfaceName, '.', functionName, " on instances of "_s, interfaceName);
+    return makeString("Value of \"this\" must be of type "_s, interfaceName);
 }
 
 EncodedJSValue throwThisTypeError(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope, ASCIILiteral interfaceName, ASCIILiteral attributeName)
 {
     scope.throwException(&lexicalGlobalObject, Bun::createInvalidThisError(&lexicalGlobalObject, makeThisTypeErrorMessage(interfaceName, attributeName)));
+    return {};
+}
+
+EncodedJSValue throwValueOfThisError(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope, ASCIILiteral interfaceName)
+{
+    scope.throwException(&lexicalGlobalObject, Bun::createInvalidThisError(&lexicalGlobalObject, makeString("Value of \"this\" must be of type "_s, interfaceName)));
     return {};
 }
 

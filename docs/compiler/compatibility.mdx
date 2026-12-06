@@ -400,6 +400,8 @@ These differences are rare, and most of them come without a warning.
 | The same, with `--no-compile-function-source` or `--obfuscate`  | The executable won't start. Build with `--no-compile-autoload-bunfig`                      |
 | `--unhandled-rejections` or `--sql-preconnect` in `BUN_OPTIONS` | Pass the flag at build time with `--compile-exec-argv`                                     |
 | `ShadowRealm`                                                   | Use a `node:vm` context                                                                    |
+| `v8.promiseHooks`                                               | Pass `--no-aot`                                                                            |
+| `import source` and `import.source()`                           | Use `WebAssembly.compile()`                                                                |
 | `cc()` from `bun:ffi`, on Linux 6.7 and later                   | Compile the C file first, then `dlopen()` it                                               |
 | `?raw` and `?url` imports                                       | Use `with { type: "text" }` or `with { type: "file" }`                                     |
 | `console.*` diagnostics channels for the global `console`       | Replace the methods of `console`, or log through `new console.Console()`                   |

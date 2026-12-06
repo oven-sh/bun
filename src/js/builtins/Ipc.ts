@@ -24,7 +24,7 @@ export function serialize(message: unknown, handle: unknown, options: unknown) {
   const net = require("node:net");
   if (handle instanceof net.Server) {
     // The handle of an https.Server is none that a net.Server can adopt.
-    if (handle[require("internal/http").kRealListen]) throw $ERR_INVALID_HANDLE_TYPE();
+    if (handle[require("internal/net/symbols").kHTTPRealListen]) throw $ERR_INVALID_HANDLE_TYPE();
     const native = handle._handle;
     if (!native) return null;
     return [native, { cmd: "NODE_HANDLE", msg: message, type: "net.Server" }];
@@ -47,8 +47,24 @@ export function serialize(message: unknown, handle: unknown, options: unknown) {
       handle.setTimeout(0);
       (native as $Node.SocketHandle<unknown>).data = undefined;
       handle._handle = null;
+      require("internal/shared").childProcessInternals.releaseHTTPParser?.(handle);
+      (handle as any)._httpMessage?.detachSocket(handle);
     }
-    return [native, { cmd: "NODE_HANDLE", msg: message, type: "net.Socket" }];
+    const key = require("internal/socket_list").takeKey(handle);
+    return [native, { cmd: "NODE_HANDLE", msg: message, type: "net.Socket", key }];
+  }
+  if (handle instanceof net.BoundSocket) {
+    if (handle.isPipe) throw $ERR_INVALID_HANDLE_TYPE();
+    const bound = new (require("internal/net/bound_handle").BoundHandle)();
+    bound.fd = (handle as any)[require("internal/worker/js_transferable").kTransfer]().data.fd;
+    return [bound, { cmd: "NODE_HANDLE", msg: message, type: "net.BoundSocket" }, bound.fd, true];
+  }
+  const owner = (handle as object)[require("internal/async_hooks_tick").symbols.owner_symbol];
+  if (owner instanceof net.Server && owner._handle === handle) {
+    return [handle, { cmd: "NODE_HANDLE", msg: message, type: "net.Native" }];
+  }
+  if (handle instanceof require("internal/net/bound_handle").BoundHandle) {
+    return [handle, { cmd: "NODE_HANDLE", msg: message, type: "net.Native" }, (handle as { fd: number }).fd];
   }
   if (handle instanceof require("node:dgram").Socket) {
     const { kStateSymbol } = require("internal/dgram");
@@ -80,7 +96,23 @@ export function parseHandle(target: $Bindgen.Subprocess | null, serialized: $Nod
     case "net.Socket": {
       const socket = new net.Socket({ readable: true, writable: true });
       socket.connect({ fd, fdIsRawSocket: true });
+      const { key } = serialized;
+      if (key) {
+        const socketList = require("internal/socket_list");
+        socketList.setKey(socket, key);
+        // A ChildProcess does this when it is handed the socket.
+        if (target === null) socketList.didReceiveFromParent(socket);
+      }
       return () => emit(target, serialized.msg, socket);
+    }
+    case "net.BoundSocket": {
+      const bound = new (net as any)._TransferredBoundSocket();
+      bound[require("internal/worker/js_transferable").kDeserialize](require("internal/net/bound_handle").open(fd));
+      return () => emit(target, serialized.msg, bound);
+    }
+    case "net.Native": {
+      const handle = require("internal/net/bound_handle").open(fd);
+      return () => emit(target, serialized.msg, handle);
     }
     case "dgram.Native": {
       // A non-reading UDP handle (cluster-shared dgram socket): wrap the
@@ -108,7 +140,7 @@ export function parseHandle(target: $Bindgen.Subprocess | null, serialized: $Nod
 
 /**
  * Advanced-mode IPC Buffer tagging; the mechanism lives in
- * internal/serialization_buffers (shared with node:v8 serialize/deserialize).
+ * internal/serialization_buffers.
  * Returns null when the message holds no Buffers so the caller keeps the bare
  * wire format (and its zero-walk ack fast paths).
  *

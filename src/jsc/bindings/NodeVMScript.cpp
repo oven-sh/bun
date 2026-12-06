@@ -1,6 +1,9 @@
 #include "NodeVMScript.h"
+#include "BunDebugger.h"
+#include "NodeCommandLine.h"
 #include "CodeGenerationFromStrings.h"
 #include "BunClientData.h"
+#include <wtf/SetForScope.h>
 
 #include "ErrorCode.h"
 
@@ -139,6 +142,7 @@ constructScript(JSGlobalObject* globalObject, CallFrame* callFrame, JSValue newT
 
     RefPtr fetcher(NodeVMScriptFetcher::create(vm, importer, jsUndefined()));
 
+    setReferrerOfDefaultLoader(globalObject, *fetcher, options.filename);
     SourceCode source = makeSource(sourceString, JSC::SourceOrigin(sourceOriginURL(vm, options.filename), *fetcher), JSC::SourceTaintedOrigin::Untainted, options.filename, providerStartPosition(options.lineOffset, options.columnOffset));
 
     NodeVMScript* script = NodeVMScript::create(vm, globalObject, structure, WTF::move(source), WTF::move(options));
@@ -324,6 +328,8 @@ static JSC::EncodedJSValue runInContext(NodeVMGlobalObject* globalObject, NodeVM
     JSValue result {};
     {
         NodeVMRunTermination termination(globalObject, timeoutOf(options), options.breakOnSigint);
+        if (globalObject->hasDebugger() && !JSC::isFeatureRemoved(Bun::Feature::Inspector)) [[unlikely]]
+            inspectorWillRunInVMContext(globalObject, script->source().providerID());
         result = script->evaluate(globalObject, exception);
         // Node performs the afterEvaluate microtask checkpoint inside the timeout/SIGINT scope, so a
         // `timeout` also bounds microtasks the script scheduled on the context's own queue. A script cut
@@ -337,6 +343,7 @@ static JSC::EncodedJSValue runInContext(NodeVMGlobalObject* globalObject, NodeVM
     if (exception) [[unlikely]] {
         // Node only decorates the error stack with the source line when
         // displayErrors is not false (lib/vm.js decorateErrorStack).
+        SetForScope withoutScript(defaultGlobalObject(vm)->readsStackHeaderWithoutScript, timeoutOf(options) || options.breakOnSigint);
         if (options.displayErrors && handleException(globalObject, vm, exception, scope)) {
             return {};
         }
@@ -377,6 +384,9 @@ JSC_DEFINE_HOST_FUNCTION(scriptRunInThisContext, (JSGlobalObject * globalObject,
     JSValue result {};
     {
         NodeVMRunTermination termination(globalObject, timeoutOf(options), options.breakOnSigint);
+        // node --inspect-brk --eval
+        if (globalObject->hasDebugger() && Bun__pretendsToBeNode && !JSC::isFeatureRemoved(Bun::Feature::Inspector)) [[unlikely]]
+            inspectorWillRunEntryPointScript(globalObject);
         result = script->evaluate(globalObject, exception);
         termination.finish(scope);
     }
@@ -385,6 +395,7 @@ JSC_DEFINE_HOST_FUNCTION(scriptRunInThisContext, (JSGlobalObject * globalObject,
     if (exception) [[unlikely]] {
         // Node only decorates the error stack with the source line when
         // displayErrors is not false (lib/vm.js decorateErrorStack).
+        SetForScope withoutScript(defaultGlobalObject(vm)->readsStackHeaderWithoutScript, timeoutOf(options) || options.breakOnSigint);
         if (options.displayErrors && handleException(globalObject, vm, exception, scope)) {
             return {};
         }

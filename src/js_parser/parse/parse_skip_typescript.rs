@@ -1618,6 +1618,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         }
 
         let snapshot = self.parser_snapshot();
+        let ts_strip = self.ts_strip.take();
         self.lexer.is_log_disabled = true;
         // Metadata looks up type names, which adds unbound symbols to the module scope.
         let emit_decorator_metadata =
@@ -1634,6 +1635,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         })();
 
         self.restore_parser_snapshot(snapshot);
+        self.ts_strip = ts_strip;
         self.options.features.emit_decorator_metadata = emit_decorator_metadata;
         let is_arrow_fn = match result {
             Ok(()) => true,

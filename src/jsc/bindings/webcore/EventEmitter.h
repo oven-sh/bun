@@ -50,6 +50,7 @@ public:
     WEBCORE_EXPORT void addListenerForBindings(const Identifier& eventType, RefPtr<EventListener>&&, bool, bool);
     WEBCORE_EXPORT void removeListenerForBindings(const Identifier& eventType, RefPtr<EventListener>&&);
     WEBCORE_EXPORT void removeAllListenersForBindings(const Identifier& eventType);
+    bool emitPropagatingExceptions(const Identifier&, const MarkedArgumentBuffer&);
     WEBCORE_EXPORT bool emitForBindings(const Identifier&, const MarkedArgumentBuffer&);
 
     WEBCORE_EXPORT void addListener(const Identifier& eventType, Ref<EventListener>&&, bool, bool);
@@ -73,7 +74,7 @@ public:
 
     void setMaxListeners(unsigned count);
 
-    bool fireEventListeners(const Identifier& eventName, const MarkedArgumentBuffer& arguments);
+    bool fireEventListeners(const Identifier& eventName, const MarkedArgumentBuffer& arguments, bool propagateExceptions = false);
     bool isFiringEventListeners() const;
 
     const EventEmitterData* eventTargetData() const;
@@ -103,7 +104,7 @@ private:
     }
 
     bool removeListener(const Identifier& eventType, SimpleRegisteredEventListener&);
-    bool innerInvokeEventListeners(const Identifier&, SimpleEventListenerVector, const MarkedArgumentBuffer& arguments);
+    bool innerInvokeEventListeners(const Identifier&, SimpleEventListenerVector, const MarkedArgumentBuffer& arguments, bool propagateExceptions);
 
     EventEmitterData m_eventTargetData;
     unsigned m_maxListeners { 10 };

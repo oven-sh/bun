@@ -1,0 +1,47 @@
+#pragma once
+
+#include "root.h"
+#include "ModuleLoader.h"
+#include <JavaScriptCore/ScriptFetchParameters.h>
+
+// The native half of module.registerHooks() and module.register(). The other half is internal/modules/hooks.ts.
+// The loader calls these only while GlobalObject::moduleHooks() is set.
+namespace Bun {
+
+// Each answers an empty value without an exception if the hooks leave the request to the loader.
+JSValue resolveImportWithHooks(Zig::GlobalObject*, JSC::JSModuleLoader*, JSValue specifier, JSValue referrer);
+// The key of the module, or the promise that import() returns.
+JSValue resolveImportCallWithHooks(Zig::GlobalObject*, JSString* specifier, const WTF::String& referrer, JSC::ScriptFetchParameters*);
+JSValue resolveImportMetaWithHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& parentURL);
+JSValue resolveRequireWithHooks(Zig::GlobalObject*, JSC::CallFrame*);
+// What codeOfLoadResult() reads or, for an import that may wait, a promise for it.
+JSValue loadImportWithHooks(Zig::GlobalObject*, JSString* key, JSC::ScriptFetchParameters*, bool mayWait);
+JSValue loadRequireWithHooks(Zig::GlobalObject*, JSValue key, bool isExtension);
+JSValue specialRequireOfHooks(Zig::GlobalObject*, JSValue require, JSValue filename);
+
+// `result` keeps the text alive.
+CodeString codeOfLoadResult(Zig::GlobalObject*, JSValue result);
+
+// Answers the function to call after the preloads of the thread.
+JSValue setUpModuleHooksThread(Zig::GlobalObject*, JSValue workerData);
+JSValue callModuleHooksExport(JSC::JSGlobalObject*, ASCIILiteral name, const JSC::ArgList&);
+JSValue callModuleDefaultsExport(JSC::JSGlobalObject*, ASCIILiteral name, const JSC::ArgList&);
+// What `import source` binds.
+JSValue loadModuleSourceObject(Zig::GlobalObject*, JSString* key);
+// In the shape of what loadImportWithHooks() answers.
+JSValue wrapWasmModule(Zig::GlobalObject*, JSString* key, JSValue source = JSC::jsUndefined());
+void initializeImportMetaOfWasmWrapper(Zig::GlobalObject*, JSValue key, JSObject* importMeta, JSC::JSModuleRecord*);
+
+JSC_DECLARE_HOST_FUNCTION(jsFunctionSetModuleHooks);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionAbandonImport);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionResolveImportWithoutHooks);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionResolveRequireWithoutHooks);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionImportModuleByKey);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionFetchModuleAfterLoadHooks);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionDefaultLoaderOfPath);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionHasImportSuffix);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionClaimOfPlugins);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionResolveImportWithOnResolve);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionResolverConditions);
+
+} // namespace Bun

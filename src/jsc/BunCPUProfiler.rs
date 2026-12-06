@@ -1,6 +1,7 @@
 use core::ffi::c_int;
 
 use crate::VM;
+use crate::virtual_machine::VirtualMachine;
 use bun_core::String as BunString;
 use bun_paths::{NameTooLong, Path};
 use bun_sys::{self, Errno, Fd};
@@ -19,11 +20,10 @@ impl From<NameTooLong> for ProfilerError {
     }
 }
 
+#[derive(Clone)]
 pub struct CPUProfilerConfig {
-    // CLI-arg-backed and
-    // process-lifetime, so `&'static` is sound (no struct lifetime params).
-    pub name: &'static [u8],
-    pub dir: &'static [u8],
+    pub name: Box<[u8]>,
+    pub dir: Box<[u8]>,
     pub md_format: bool,
     pub json_format: bool,
     pub interval: u32,
@@ -48,15 +48,15 @@ unsafe extern "C" {
     safe fn Bun__SamplingProfiler__report(vm: &VM, out: &mut BunString);
 }
 
-pub fn set_sampling_interval(interval: u32) {
-    // Reachable from a Worker's execArgv: 0 stalls the sampler and the process
-    // never exits, and a value past c_int would panic the cast.
-    let clamped = interval.clamp(1, c_int::MAX as u32);
-    Bun__setSamplingInterval(clamped as c_int);
-}
-
-pub fn start_cpu_profiler(vm: &VM) {
-    Bun__startCPUProfiler(vm);
+impl VirtualMachine {
+    /// `on_exit` writes the profile.
+    pub fn start_cpu_profiler(&self, config: CPUProfilerConfig) {
+        // Reachable from a Worker's execArgv: 0 stalls the sampler and the process
+        // never exits, and a value past c_int would panic the cast.
+        Bun__setSamplingInterval(config.interval.clamp(1, c_int::MAX as u32) as c_int);
+        Bun__startCPUProfiler(self.jsc_vm());
+        self.cpu_profiler_config.set(Some(config));
+    }
 }
 
 /// Writes `vm`'s sampling profiler report into `directory` (absolute UTF-8), creating it if missing.
@@ -71,7 +71,7 @@ pub(crate) fn write_sampling_profiler_report(
     }
     let report = report.to_utf8();
 
-    let path = build_output_path(directory, b"", "SamplingProfile", ".txt")?;
+    let path = build_output_path(directory, b"", "SamplingProfile", ".txt", 0)?;
 
     write_file_creating_dir(&path, directory, report.slice())
         .map_err(|_| ProfilerError::WriteFailed)
@@ -80,6 +80,7 @@ pub(crate) fn write_sampling_profiler_report(
 pub(crate) fn stop_and_write_profile(
     vm: &VM,
     config: &CPUProfilerConfig,
+    thread_id: u32,
 ) -> Result<(), ProfilerError> {
     let mut json_string = BunString::EMPTY;
     let mut text_string = BunString::EMPTY;
@@ -92,12 +93,12 @@ pub(crate) fn stop_and_write_profile(
     );
     // Write JSON format if requested and not empty
     if config.json_format && !json_string.is_empty() {
-        write_profile_to_file(&json_string, config, false)?;
+        write_profile_to_file(&json_string, config, false, thread_id)?;
     }
 
     // Write text format if requested and not empty
     if config.md_format && !text_string.is_empty() {
-        write_profile_to_file(&text_string, config, true)?;
+        write_profile_to_file(&text_string, config, true, thread_id)?;
     }
 
     Ok(())
@@ -107,6 +108,7 @@ fn write_profile_to_file(
     profile_string: &BunString,
     config: &CPUProfilerConfig,
     is_md_format: bool,
+    thread_id: u32,
 ) -> Result<(), ProfilerError> {
     let profile_slice = profile_string.to_utf8();
 
@@ -116,9 +118,9 @@ fn write_profile_to_file(
     if !name.is_empty() && config.md_format && config.json_format {
         name.extend_from_slice(extension.as_bytes());
     }
-    let path = build_output_path(config.dir, &name, "CPU", extension)?;
+    let path = build_output_path(&config.dir, &name, "CPU", extension, thread_id)?;
 
-    write_file_creating_dir(&path, config.dir, profile_slice.slice())
+    write_file_creating_dir(&path, &config.dir, profile_slice.slice())
         .map_err(|_| ProfilerError::WriteFailed)
 }
 
@@ -148,18 +150,27 @@ pub(crate) fn build_output_path(
     name: &[u8],
     default_prefix: &str,
     default_extension: &str,
+    thread_id: u32,
 ) -> Result<Path, NameTooLong> {
     let mut path = Path::from_top_level_dir();
     path.resolve_in_place(&[dir, name]);
     if name.is_empty() {
-        push_diagnostic_filename(&mut path, default_prefix, default_extension);
+        path.push(
+            diagnostic_filename(
+                default_prefix.as_bytes(),
+                default_extension.as_bytes(),
+                thread_id,
+            )
+            .as_bytes(),
+        );
     }
     path.check_len()
 }
 
 /// Node's DiagnosticFilename: `<prefix>.<yyyymmdd>.<hhmmss>.<pid>.<tid>.<seq><extension>`.
 /// https://github.com/nodejs/node/blob/main/src/util.cc (MakeFilename)
-fn push_diagnostic_filename(path: &mut Path, prefix: &str, extension: &str) {
+fn diagnostic_filename(prefix: &[u8], extension: &[u8], thread_id: u32) -> String {
+    let (prefix, extension) = (bstr::BStr::new(prefix), bstr::BStr::new(extension));
     let pid = std::process::id();
 
     let (year, month, day, hour, minute, second) = local_time_now();
@@ -167,9 +178,23 @@ fn push_diagnostic_filename(path: &mut Path, prefix: &str, extension: &str) {
     static SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     let seq = SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
 
-    path.push_fmt(format_args!(
-        "{prefix}.{year:04}{month:02}{day:02}.{hour:02}{minute:02}{second:02}.{pid}.0.{seq:03}{extension}"
-    ));
+    format!(
+        "{prefix}.{year:04}{month:02}{day:02}.{hour:02}{minute:02}{second:02}.{pid}.{thread_id}.{seq:03}{extension}"
+    )
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__diagnosticFilename(
+    prefix: &BunString,
+    extension: &BunString,
+    thread_id: u32,
+) -> BunString {
+    let name = diagnostic_filename(
+        prefix.to_utf8().slice(),
+        extension.to_utf8().slice(),
+        thread_id,
+    );
+    BunString::clone_utf8(name.as_bytes())
 }
 
 #[cfg(not(windows))]

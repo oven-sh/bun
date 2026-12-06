@@ -57,6 +57,8 @@ pub struct Ast<'a> {
     /// off `parts`. What prints them prints them ahead of the statements it generates. The
     /// linker prints them for the entry point of a chunk and for a wrapped file, no others.
     pub directives: StoreSlice<Stmt>,
+    /// The URL of the file's last `sourceMappingURL` comment, as a range of the source. No comment: `len` is 0.
+    pub source_mapping_url: Range,
     /// `export default X` where `X` is an import binding in this file. When
     /// `X` resolves to a module namespace the linker binds importers of
     /// `default` through `X` (a namespace never changes identity, so the
@@ -131,6 +133,7 @@ impl<'a> Ast<'a> {
             import_records: ImportRecordList::new_in(arena),
             hashbang: StoreStr::EMPTY,
             directives: StoreSlice::EMPTY,
+            source_mapping_url: Range::NONE,
             export_default_alias_of_import: Ref::NONE,
             parts: PartList::new_in(arena),
             symbols: SymbolList::new_in(arena),

@@ -21,6 +21,7 @@
 #include "config.h"
 
 #include "JSMessageChannel.h"
+#include "NodeAsyncHooks.h"
 
 #include "JSDOMAttribute.h"
 #include "JSDOMBinding.h"
@@ -64,6 +65,11 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSMessageChannelDOMConst
     auto jsValue = toJSNewlyCreated<IDLInterface<MessageChannel>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, structure, WTF::move(object));
     if constexpr (IsExceptionOr<decltype(object)>)
         RETURN_IF_EXCEPTION(throwScope, {});
+    auto& channel = uncheckedDowncast<JSMessageChannel>(jsValue)->wrapped();
+    channel.port1().emitAsyncHooksEvent(*castedThis->globalObject(), Bun::AsyncHooksEvent::MessagePortInit);
+    RETURN_IF_EXCEPTION(throwScope, {});
+    channel.port2().emitAsyncHooksEvent(*castedThis->globalObject(), Bun::AsyncHooksEvent::MessagePortInit);
+    RETURN_IF_EXCEPTION(throwScope, {});
     return JSValue::encode(jsValue);
 }
 JSC_ANNOTATE_HOST_FUNCTION(JSMessageChannelDOMConstructorConstruct, JSMessageChannelDOMConstructor::construct);

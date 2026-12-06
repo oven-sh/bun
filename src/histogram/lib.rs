@@ -12,8 +12,10 @@
 //! the lower half is what the earlier buckets cover. So a value is known to within one slot, and every result
 //! is an edge or the middle of a slot.
 //!
-//! Nothing here depends on the platform's `libm`: the only float operations are the IEEE-exact ones.
+//! The counts and the percentiles do not depend on the platform's `libm`: their only float operations are the
+//! IEEE-exact ones.
 
+#![feature(float_erf, float_gamma)]
 #![forbid(unsafe_code)]
 #![deny(
     clippy::indexing_slicing,
@@ -22,6 +24,11 @@
     clippy::panic,
     clippy::unreachable
 )]
+
+mod analysis;
+mod export;
+
+pub use analysis::{Buckets, Dequantization, Interval, MannWhitneyTest, Qrde, WelchTest};
 
 /// What an empty histogram reports as its minimum.
 const EMPTY_MIN: u64 = i64::MAX as u64;
@@ -32,7 +39,9 @@ const CHUNK_LEN: usize = 512;
 
 #[derive(Clone)]
 pub struct Histogram {
+    lowest_discernible_value: u64,
     highest_trackable_value: u64,
+    figures: u32,
     unit_magnitude: u32,
     sub_bucket_half_count_magnitude: u32,
     /// One for every `CHUNK_LEN` slots that a value can reach, or none at all while the histogram is empty. A chunk
@@ -47,6 +56,52 @@ pub struct Histogram {
     /// The first and the last slot that is not zero. `first > last` while the histogram is empty.
     first: usize,
     last: usize,
+    /// How many times values were removed.
+    reset_count: u64,
+    /// By how many slots the counts are rotated in the exported form.
+    exported_index_offset: usize,
+    ewma: Ewma,
+}
+
+/// The exponentially weighted moving averages of the recorded values. They are kept if `alpha` is above 0.
+#[derive(Clone, Copy, Default)]
+struct Ewma {
+    alpha: f64,
+    /// `error_rate` is that of the values above it, unless it is 0.
+    threshold: u64,
+    has_samples: bool,
+    mean: f64,
+    variance: f64,
+    error_rate: f64,
+}
+
+impl Ewma {
+    #[cold]
+    fn update(&mut self, value: u64) {
+        let exceeded = f64::from(self.threshold > 0 && value > self.threshold);
+        let value = value as f64;
+        if !self.has_samples {
+            self.has_samples = true;
+            self.mean = value;
+            self.error_rate = exceeded;
+            return;
+        }
+        let difference = value - self.mean;
+        self.mean += self.alpha * difference;
+        self.variance = (1.0 - self.alpha) * (self.variance + self.alpha * difference * difference);
+        if self.threshold > 0 {
+            self.error_rate += self.alpha * (exceeded - self.error_rate);
+        }
+    }
+}
+
+pub enum DiffError {
+    /// The two differ in their range or precision.
+    Incompatible,
+    /// Values were removed after the earlier one was taken.
+    Reset,
+    /// The earlier one has values that the later one does not have.
+    NotEarlier,
 }
 
 /// The values that one slot stands for.
@@ -83,7 +138,9 @@ impl Histogram {
             return None;
         }
         Some(Self {
+            lowest_discernible_value: lowest,
             highest_trackable_value: highest,
+            figures,
             unit_magnitude,
             sub_bucket_half_count_magnitude,
             chunks: Vec::new(),
@@ -92,19 +149,69 @@ impl Histogram {
             exceeds: 0,
             first: usize::MAX,
             last: 0,
+            reset_count: 0,
+            exported_index_offset: 0,
+            ewma: Ewma::default(),
         })
+    }
+
+    /// Keeps moving averages in which a value has half of its weight after `half_life` more.
+    pub fn with_ewma(mut self, half_life: f64, threshold: u64) -> Self {
+        if half_life > 0.0 {
+            self.ewma.alpha = 1.0 - (-core::f64::consts::LN_2 / half_life).exp();
+        }
+        self.ewma.threshold = threshold;
+        self
+    }
+
+    fn empty_with_same_layout(&self) -> Self {
+        Self {
+            chunks: Vec::new(),
+            chunk_count: 0,
+            count: 0,
+            exceeds: 0,
+            first: usize::MAX,
+            last: 0,
+            reset_count: 0,
+            ewma: Ewma::default(),
+            ..*self
+        }
     }
 
     /// Whether `value` was counted. One above the highest trackable value adds to [`Self::exceeds`] instead.
     pub fn record(&mut self, value: u64) -> bool {
-        self.record_n(value, 1)
+        let recorded = self.record_n(value, 1);
+        if recorded && self.ewma.alpha > 0.0 {
+            self.ewma.update(value);
+        }
+        recorded
+    }
+
+    /// Also counts the values that samples every `expected_interval` would have seen while `value` passed.
+    pub fn record_corrected(&mut self, value: u64, expected_interval: u64) {
+        if !self.record(value) || expected_interval == 0 {
+            return;
+        }
+        let mut missing = value.saturating_sub(expected_interval);
+        while missing >= expected_interval {
+            let slot = self.slot(self.index_of(missing));
+            let n = (missing - slot.lowest.max(expected_interval)) / expected_interval + 1;
+            self.record_n(missing, n);
+            missing = missing.saturating_sub(n * expected_interval);
+        }
     }
 
     fn record_n(&mut self, value: u64, n: u64) -> bool {
-        if value <= self.highest_trackable_value
-            && let Some(count) = self.count.checked_add(n)
-        {
-            let index = self.index_of(value);
+        if value <= self.highest_trackable_value {
+            return self.add_to_slot(self.index_of(value), n);
+        }
+        self.exceeds = self.exceeds.saturating_add(n);
+        false
+    }
+
+    /// `index` is below `counts_len`, and `n` is not 0.
+    fn add_to_slot(&mut self, index: usize, n: u64) -> bool {
+        if let Some(count) = self.count.checked_add(n) {
             if !matches!(self.chunks.get(index / CHUNK_LEN), Some(Some(_))) {
                 self.add_chunk(index / CHUNK_LEN);
             }
@@ -126,8 +233,7 @@ impl Histogram {
     #[cold]
     fn add_chunk(&mut self, index: usize) {
         if self.chunks.is_empty() {
-            let last_slot = self.index_of(self.highest_trackable_value);
-            self.chunks = vec![None; last_slot / CHUNK_LEN + 1];
+            self.chunks = vec![None; self.counts_len().div_ceil(CHUNK_LEN)];
         }
         if let Some(chunk) = self.chunks.get_mut(index) {
             *chunk = Some(Box::new([0; CHUNK_LEN]));
@@ -150,7 +256,50 @@ impl Histogram {
         }
     }
 
-    /// Moves the counts out, which leaves `self` as it was when it was created.
+    /// Removes the counts of `other`, slot by slot.
+    pub fn subtract(&mut self, other: &Self) {
+        let mut rest = self.empty_with_same_layout();
+        for (index, n) in self.counts() {
+            let n = n.saturating_sub(other.count_at_index(index));
+            if n != 0 {
+                rest.add_to_slot(index, n);
+            }
+        }
+        rest.exceeds = self.exceeds.saturating_sub(other.exceeds);
+        rest.reset_count = self.reset_count + 1;
+        rest.ewma = self.ewma;
+        *self = rest;
+    }
+
+    /// What was recorded since `earlier`, a copy of `self`, was taken.
+    pub fn diff(&self, earlier: &Self) -> Result<Self, DiffError> {
+        if self.lowest_discernible_value != earlier.lowest_discernible_value
+            || self.highest_trackable_value != earlier.highest_trackable_value
+            || self.figures != earlier.figures
+            || self.exported_index_offset != earlier.exported_index_offset
+        {
+            return Err(DiffError::Incompatible);
+        }
+        if self.reset_count != earlier.reset_count {
+            return Err(DiffError::Reset);
+        }
+        if self.exceeds < earlier.exceeds
+            || (earlier.counts()).any(|(index, n)| self.count_at_index(index) < n)
+        {
+            return Err(DiffError::NotEarlier);
+        }
+        let mut diff = self.empty_with_same_layout();
+        for (index, n) in self.counts() {
+            let n = n - earlier.count_at_index(index);
+            if n != 0 {
+                diff.add_to_slot(index, n);
+            }
+        }
+        diff.exceeds = self.exceeds - earlier.exceeds;
+        Ok(diff)
+    }
+
+    /// Moves the counts out, which leaves `self` empty.
     pub fn take(&mut self) -> Self {
         let taken = Self {
             chunks: core::mem::take(&mut self.chunks),
@@ -161,12 +310,81 @@ impl Histogram {
     }
 
     pub fn reset(&mut self) {
-        self.chunks = Vec::new();
-        self.chunk_count = 0;
-        self.count = 0;
-        self.exceeds = 0;
-        self.first = usize::MAX;
-        self.last = 0;
+        *self = Self {
+            reset_count: self.reset_count + 1,
+            ewma: Ewma {
+                alpha: self.ewma.alpha,
+                threshold: self.ewma.threshold,
+                ..Ewma::default()
+            },
+            ..self.empty_with_same_layout()
+        };
+    }
+
+    pub fn reset_count(&self) -> u64 {
+        self.reset_count
+    }
+
+    pub fn ewma_mean(&self) -> f64 {
+        self.ewma.mean
+    }
+
+    pub fn ewma_stddev(&self) -> f64 {
+        self.ewma.variance.sqrt()
+    }
+
+    pub fn ewma_error_rate(&self) -> f64 {
+        self.ewma.error_rate
+    }
+
+    /// How many values are in the slot of `value`.
+    pub fn count_at(&self, value: u64) -> u64 {
+        self.count_at_index(self.index_of(value))
+    }
+
+    fn count_at_index(&self, index: usize) -> u64 {
+        let chunk = self.chunks.get(index / CHUNK_LEN).and_then(Option::as_ref);
+        let n = chunk.and_then(|chunk| chunk.get(index % CHUNK_LEN));
+        n.copied().unwrap_or(0)
+    }
+
+    /// The counts up to `step`, `2 * step` and so on. See [`Self::buckets_up_to`].
+    pub fn linear_buckets(&self, step: u64) -> impl Iterator<Item = (u64, u64)> {
+        self.buckets_up_to(step, move |level| level.saturating_add(step))
+    }
+
+    /// The counts up to `first`, `first * base` and so on, with the integer part of `base`.
+    pub fn log_buckets(&self, first: u64, base: f64) -> impl Iterator<Item = (u64, u64)> {
+        let base = base as u64;
+        self.buckets_up_to(first, move |level| {
+            if base < 2 {
+                u64::MAX
+            } else {
+                level.saturating_mul(base)
+            }
+        })
+    }
+
+    /// For every level until all values are counted: the lowest value of its slot, and how many values are in the
+    /// slots from the previous level up to that one.
+    fn buckets_up_to(
+        &self,
+        first: u64,
+        next: impl Fn(u64) -> u64,
+    ) -> impl Iterator<Item = (u64, u64)> {
+        let last_index = self.counts_len() - 1;
+        let mut counts = self.counts().peekable();
+        let mut level = first;
+        core::iter::from_fn(move || {
+            counts.peek()?;
+            let index = self.index_of(level).min(last_index);
+            let mut added = 0;
+            while let Some((_, n)) = counts.next_if(|&(at, _)| at <= index) {
+                added += n;
+            }
+            level = next(level);
+            Some((self.slot(index).lowest, added))
+        })
     }
 
     /// How many values were counted.
@@ -299,7 +517,13 @@ impl Histogram {
             + self.chunk_count * size_of::<Chunk>()
     }
 
-    /// `value` is at most `highest_trackable_value`.
+    /// How many slots there are: all those of the bucket that `highest_trackable_value` is in, and of those below it.
+    fn counts_len(&self) -> usize {
+        let half_count = 1 << self.sub_bucket_half_count_magnitude;
+        ((self.index_of(self.highest_trackable_value) | (half_count - 1)) + 1).max(2 * half_count)
+    }
+
+    /// Below `counts_len` if `value` is at most `highest_trackable_value`.
     fn index_of(&self, value: u64) -> usize {
         let magnitude = self.sub_bucket_half_count_magnitude;
         // The bit that a value has to reach to be past bucket 0.
@@ -327,10 +551,15 @@ impl Histogram {
 
     /// The slots in use and their counts, from the lowest.
     fn slots(&self) -> impl Iterator<Item = (Slot, u64)> {
+        self.counts().map(|(index, n)| (self.slot(index), n))
+    }
+
+    /// The indexes of the slots in use and their counts, from the lowest.
+    fn counts(&self) -> impl Iterator<Item = (usize, u64)> {
         self.existing_chunks()
             .flat_map(|(index, chunk)| chunk.iter().zip(index..))
             .filter(|&(&n, _)| n != 0)
-            .map(|(&n, index)| (self.slot(index), n))
+            .map(|(&n, index)| (index, n))
     }
 
     /// Each with the index of its first slot, from the lowest.

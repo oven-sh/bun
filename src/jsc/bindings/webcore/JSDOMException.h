@@ -23,20 +23,59 @@
 #include "root.h"
 
 #include "DOMException.h"
-#include "JSDOMInterface.h"
+#include "BunClientData.h"
+#include "JSDOMWrapperCache.h"
+#include <JavaScriptCore/ErrorInstance.h>
 #include <JavaScriptCore/ErrorPrototype.h>
 
 namespace WebCore {
 
-class JSDOMException : public JSDOMInterface<JSDOMException, DOMException> {
+// https://webidl.spec.whatwg.org/#js-DOMException-specialness: it has an [[ErrorData]] internal slot.
+class JSDOMException : public JSC::ErrorInstance {
 public:
-    using JSDOMInterface::JSDOMInterface;
+    using Base = JSC::ErrorInstance;
+    using DOMWrapped = DOMException;
 
     DECLARE_INFO;
-    static constexpr auto subspaceSlots = BUN_SUBSPACE_SLOTS(m_clientSubspaceForDOMException, m_subspaceForDOMException);
 
+    // `newTarget` is for the constructor, whose frames the stack leaves out.
+    static JSDOMException* create(JSC::Structure*, JSDOMGlobalObject*, Ref<DOMException>&&, JSC::JSObject* newTarget = nullptr);
+    static JSC::Structure* createStructure(JSC::VM&, JSC::JSGlobalObject*, JSC::JSValue prototype);
     static JSC::JSObject* createPrototype(JSC::VM&, JSDOMGlobalObject&);
+    static JSC::JSObject* prototype(JSC::VM& vm, JSDOMGlobalObject& globalObject) { return getDOMPrototype<JSDOMException>(vm, globalObject); }
     static JSC::JSValue getConstructor(JSC::VM&, const JSC::JSGlobalObject*);
+    static void destroy(JSC::JSCell* cell) { static_cast<JSDOMException*>(cell)->JSDOMException::~JSDOMException(); }
+
+    template<typename, JSC::SubspaceAccess mode> static JSC::GCClient::IsoSubspace* subspaceFor(JSC::VM& vm)
+    {
+        if constexpr (mode == JSC::SubspaceAccess::Concurrently)
+            return nullptr;
+        return subspaceForImpl<JSDOMException, UseCustomHeapCellType::Yes>(vm, BUN_SUBSPACE_SLOTS(m_clientSubspaceForDOMException, m_subspaceForDOMException));
+    }
+
+    static DOMException* toWrapped(JSC::VM&, JSC::JSValue value)
+    {
+        auto* wrapper = dynamicDowncast<JSDOMException>(value);
+        return wrapper ? &wrapper->wrapped() : nullptr;
+    }
+
+    DOMException& wrapped() const { return m_wrapped; }
+
+    // ErrorInstance::sanitizedNameString() and sanitizedMessageString() do not see the accessors of the prototype.
+    String nameForDisplay() const;
+    String messageForDisplay() const;
+
+    void setStack(JSC::VM&, const String&);
+    void reconcileWeakReferencesAtGCEnd(JSC::VM&, JSC::CollectionScope);
+
+protected:
+    JSDOMException(JSC::VM&, JSC::Structure*, Ref<DOMException>&&);
+    void finishCreation(JSC::VM&, JSC::JSObject* newTarget);
+
+private:
+    String stackHeader() const;
+
+    Ref<DOMException> m_wrapped;
 };
 
 template<> struct JSDOMWrapperConverterTraits<DOMException> {
@@ -44,3 +83,10 @@ template<> struct JSDOMWrapperConverterTraits<DOMException> {
 };
 
 } // namespace WebCore
+
+namespace Bun {
+
+WTF::String sanitizedErrorName(JSC::JSGlobalObject*, JSC::ErrorInstance*);
+WTF::String sanitizedErrorMessage(JSC::JSGlobalObject*, JSC::ErrorInstance*);
+
+} // namespace Bun

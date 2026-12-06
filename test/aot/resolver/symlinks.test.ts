@@ -20,9 +20,9 @@ const fixtures: LinkFixture[] = [
       links: { "linked.js": "real/a.js", "second.js": "linked.js", "dangling.js": "real/none.js" },
     }),
     answers: [
-      ["importer.js", "./linked.js", "real/a.js"],
-      ["importer.js", "./linked", "real/a.js"],
-      ["importer.js", "./second.js", "real/a.js"],
+      ["importer.js", "./linked.js", "real/a.js", "linked.js"],
+      ["importer.js", "./linked", "real/a.js", "linked.js"],
+      ["importer.js", "./second.js", "real/a.js", "second.js"],
       ["importer.js", "./dangling.js", null],
       ["importer.js", "./dangling", null],
     ],

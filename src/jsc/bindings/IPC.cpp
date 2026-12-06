@@ -2,6 +2,7 @@
 #include "headers-handwritten.h"
 #include "BunBuiltinNames.h"
 #include "WebCoreJSBuiltins.h"
+#include "NodeV8Serdes.h"
 #include "ZigGlobalObject.h"
 
 extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue IPCSerialize(Zig::GlobalObject* global, JSC::EncodedJSValue message, JSC::EncodedJSValue handle, JSC::EncodedJSValue options)
@@ -66,4 +67,14 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue IPCRestoreAdvancedB
     auto result = JSC::call(global, restoreFunction, callData, JSC::jsUndefined(), args);
     RETURN_IF_EXCEPTION(scope, {});
     return JSC::JSValue::encode(result);
+}
+
+extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue IPCDeserializeV8(Zig::GlobalObject* global, JSC::EncodedJSValue bytes)
+{
+    return JSC::JSValue::encode(Bun::deserializeFromChannel(global, JSC::JSValue::decode(bytes)));
+}
+
+extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue IPCSerializeV8(Zig::GlobalObject* global, JSC::EncodedJSValue message, bool isToBun)
+{
+    return JSC::JSValue::encode(Bun::serializeForChannel(global, JSC::JSValue::decode(message), isToBun));
 }

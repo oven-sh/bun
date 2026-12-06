@@ -15,6 +15,7 @@ const MODE_FONT: u32 = 2;
 /// The least for qualities 0 and 1.
 const FAST_WINDOW_BITS: u32 = 18;
 
+#[derive(Clone, Copy)]
 pub(super) struct Requested {
     mode: u32,
     quality: i32,

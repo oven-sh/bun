@@ -360,6 +360,21 @@ impl Handlers {
 // H2FrameParser
 // ──────────────────────────────────────────────────────────────────────────
 
+/// Indexes of the `optionsBuffer` of `node:http2`. `Flags` has a bit for each option that was given.
+#[derive(Clone, Copy)]
+enum SessionOption {
+    MaxSendHeaderBlockLength = 2,
+    PaddingStrategy = 4,
+    MaxHeaderListPairs = 5,
+    MaxOutstandingPings = 6,
+    MaxSessionMemory = 8,
+    MaxSettings = 9,
+    StreamResetRate = 10,
+    StreamResetBurst = 11,
+    LooseFieldWhitespace = 12,
+    Flags = 14,
+}
+
 const ENABLE_AUTO_CORK: bool = true;
 const ENABLE_ALLOCATOR_POOL: bool = true; // ENABLE HIVE ALLOCATOR OPTIMIZATION
 const MAX_BUFFER_SIZE: u32 = 32768;
@@ -383,6 +398,8 @@ thread_local! {
     static CORK_BUFFER: RefCell<Box<[u8; H2_CORK_BUFFER_SIZE]>> =
         RefCell::new(Box::new([0u8; H2_CORK_BUFFER_SIZE]));
     static CORK_OFFSET: Cell<u16> = const { Cell::new(0) };
+    /// Where the last DATA frame that `send_data` wrote starts in `CORK_BUFFER`, while it is there.
+    static CORKED_DATA_FRAME: Cell<Option<u16>> = const { Cell::new(None) };
     // Multi-frame DATA batches (send_data): all frame headers + payload slices of one
     // write are serialized here and hit the socket in a single _write, instead of one
     // cork flush per 16 KB frame. Reused across calls; capacity is capped after use.
@@ -954,15 +971,9 @@ impl H2FrameParser {
         block.deflate_bound() + PRIORITY_SPEC_LEN > self.max_send_header_block_length.get() as usize
     }
 
-    /// Encodes `scratch.block` into `scratch.encoded`. Returns false, with the HPACK table unchanged, if a field is too long.
-    fn encode_header_list(&self, scratch: &mut H2HeaderScratch) -> bool {
+    /// Encodes `scratch.block` into `scratch.encoded`.
+    fn encode_header_list(&self, scratch: &mut H2HeaderScratch) {
         let H2HeaderScratch { block, encoded } = scratch;
-        if block
-            .iter()
-            .any(|(name, value, _)| name.len() + value.len() > bun_hpack::MAX_FIELD_LEN)
-        {
-            return false;
-        }
         bun_output::scoped_log!(H2FrameParser, "encode header block: {} fields", block.len());
         encoded.clear();
         encoded.reserve(block.deflate_bound());
@@ -977,7 +988,6 @@ impl H2FrameParser {
                 out.field(name, value, indexing);
             }
         });
-        true
     }
 
     /// Serialize the SETTINGS entries that go on the wire: only the standard parameters JS set
@@ -1310,6 +1320,7 @@ impl H2FrameParser {
         self.register_auto_flush();
         bun_output::scoped_log!(H2FrameParser, "cork {:p}", self);
         CORK_OFFSET.with(|c| c.set(0));
+        CORKED_DATA_FRAME.set(None);
     }
 
     /// Takes the pending bytes out for the write: JS re-entering under it would send them again.
@@ -1916,6 +1927,7 @@ impl H2FrameParser {
             return;
         }
         CORK_OFFSET.with(|c| c.set(0));
+        CORKED_DATA_FRAME.set(None);
         CORK_BUFFER.with_borrow(|buf| out.extend_from_slice(&buf[0..off]));
     }
 
@@ -2932,10 +2944,8 @@ impl H2FrameParser {
     pub(crate) fn set_local_window_size(&self, _: &mut JsScope<'_>, window_size_value: u32) {
         self.window_size.set(window_size_value as u64);
         // Only the connection window moves. Stream windows follow SETTINGS_INITIAL_WINDOW_SIZE.
-        let advertised = self.engine.recv_window.get().size();
-        if i64::from(window_size_value) > advertised {
-            let increment = (i64::from(window_size_value) - advertised) as u32;
-            update(&self.engine.recv_window, |w| w.grow(i64::from(increment)));
+        let increment = update(&self.engine.recv_window, |w| w.resize(window_size_value));
+        if increment > 0 {
             // Write last. A JS transport can answer with DATA from inside self write.
             self.engine.send_window_update(self, 0, increment);
         }
@@ -2981,18 +2991,16 @@ impl H2FrameParser {
             JSValue::js_number(self.engine.last_stream_id.get() as f64),
         );
 
-        let settings = self.engine.remote_settings.get();
-        let remote_iws = settings.initial_window_size;
         let local_hts = self.engine.local_settings.get().header_table_size;
         result.put(
             global_object,
             b"remoteWindowSize",
-            JSValue::js_number(remote_iws as f64),
+            JSValue::js_number(self.engine.send_window.get().available() as f64),
         );
         result.put(
             global_object,
             b"localWindowSize",
-            JSValue::js_number(self.engine.recv_window.get().size() as f64),
+            JSValue::js_number(self.engine.recv_window.get().advertised() as f64),
         );
         result.put(
             global_object,
@@ -3292,16 +3300,11 @@ impl H2FrameParser {
                 offset += size;
                 let end_stream = offset >= payload.len() && can_close;
 
-                let padding = stream.padding_for(size, max_size - 1);
-                let payload_size = size
-                    + if padding != 0 {
-                        padding as usize + 1
-                    } else {
-                        0
-                    };
+                let padding = stream.padding_for(size, max_size);
+                let payload_size = size + padding.map_or(0, |padding| padding as usize + 1);
                 bun_output::scoped_log!(
                     H2FrameParser,
-                    "padding: {} size: {} max_size: {} payload_size: {}",
+                    "padding: {:?} size: {} max_size: {} payload_size: {}",
                     padding,
                     size,
                     max_size,
@@ -3309,12 +3312,16 @@ impl H2FrameParser {
                 );
                 self.consume_send_windows(stream, payload_size);
                 let mut flags: u8 = if end_stream { flags::END_STREAM } else { 0 };
-                if padding != 0 {
+                if padding.is_some() {
                     flags |= flags::PADDED;
                 }
                 if payload.len() <= MAX_PAYLOAD_SIZE_WITHOUT_FRAME {
                     // Single-frame payload: the cork coalesces it with neighbors.
-                    if padding != 0 {
+                    let start = CORK_OFFSET.get();
+                    let fits =
+                        start as usize + FRAME_HEADER_SIZE + payload_size <= H2_CORK_BUFFER_SIZE;
+                    CORKED_DATA_FRAME.set(fits.then_some(start));
+                    if let Some(padding) = padding {
                         let zeros = &[0u8; 255][..padding as usize];
                         self.write_frame(
                             FrameType::Data,
@@ -3360,7 +3367,7 @@ impl H2FrameParser {
                             &FrameHeader::new(FrameType::Data, flags, stream_id, payload_size)
                                 .to_bytes(),
                         );
-                        if padding != 0 {
+                        if let Some(padding) = padding {
                             batch.push(padding);
                             batch.extend_from_slice(slice);
                             batch.resize(batch.len() + payload_size - slice.len() - 1, 0);
@@ -3403,6 +3410,34 @@ impl H2FrameParser {
             }
         }
         Some((settled_state, callback_deferred))
+    }
+
+    /// Sets END_STREAM on the last DATA frame of the stream. Returns the state the stream settled on, or 0 if the frame has left.
+    pub(crate) fn end_last_data_frame(&self, _: &mut JsScope<'_>, stream_id: u32) -> u32 {
+        let (Some(start), Some(stream)) = (CORKED_DATA_FRAME.get(), self.open_stream(stream_id))
+        else {
+            return 0;
+        };
+        if Self::corked() != Some(self.as_ctx_ptr())
+            || !stream.takes_data()
+            || stream.wait_for_trailers.get()
+            || !stream.queue.get().is_empty()
+        {
+            return 0;
+        }
+        let is_of_stream = CORK_BUFFER.with_borrow_mut(|buffer| {
+            let header = &mut buffer[start as usize..][..FRAME_HEADER_SIZE];
+            let is_of_stream = header[5..] == stream_id.to_be_bytes();
+            if is_of_stream {
+                header[4] |= flags::END_STREAM;
+            }
+            is_of_stream
+        });
+        if !is_of_stream {
+            return 0;
+        }
+        let _keepalive = self.keepalive();
+        self.sent_end_stream(&stream, true) as u32
     }
 
     pub(crate) fn no_trailers(&self, _: &mut JsScope<'_>, stream_id: u32) {
@@ -3540,7 +3575,7 @@ impl H2FrameParser {
             return Ok(());
         }
 
-        if self.is_over_send_limit(&scratch.block) || !self.encode_header_list(&mut scratch) {
+        if self.is_over_send_limit(&scratch.block) {
             // node: 'frameError' + ERR_HTTP2_STREAM_ERROR (test-http2-exceeds-server-trailer-size.js).
             self.dispatch_with_2_extra(
                 js::on_frame_error_get_cached,
@@ -3551,6 +3586,7 @@ impl H2FrameParser {
             self.reset_stream(&stream, ErrorCode::FRAME_SIZE_ERROR, true);
             return Ok(());
         }
+        self.encode_header_list(&mut scratch);
         self.write_header_block(
             FrameType::Headers,
             flags::END_STREAM,
@@ -3735,11 +3771,14 @@ impl H2FrameParser {
                 )
                 .throw());
         };
-        if !self.encode_header_list(&mut scratch) {
+        if (scratch.block.iter())
+            .any(|(name, value, _)| name.len() + value.len() > bun_hpack::MAX_FIELD_LEN)
+        {
             // node never surfaces this through the pushStream callback.
             self.schedule_header_compression_session_error();
             return Ok(JSValue::js_number(-1.0));
         }
+        self.encode_header_list(&mut scratch);
         let _ = self
             .engine
             .streams
@@ -3964,19 +4003,11 @@ impl H2FrameParser {
         }
 
         // The encode updates the HPACK table, so nothing may return or throw until the block is written.
-        if !self.encode_header_list(&mut scratch) {
-            self.schedule_header_compression_session_error();
-            return Ok(());
-        }
+        self.encode_header_list(&mut scratch);
         let max_frame_size = self.engine.remote_settings.get().max_frame_size as usize;
         let encoded_size = scratch.encoded.len();
-        // CONTINUATION frames can't be padded, so only a block that fits one frame is. One byte is the Pad Length field.
-        let padding: u8 = if encoded_size >= max_frame_size {
-            0
-        } else {
-            stream.padding_for(encoded_size, max_frame_size - 1)
-        };
-        if padding != 0 {
+        // CONTINUATION frames can't be padded, so only a block that fits one frame is.
+        if let Some(padding) = stream.padding_for(encoded_size, max_frame_size) {
             flags |= flags::PADDED;
             scratch.encoded.insert(0, padding);
             scratch
@@ -4180,12 +4211,63 @@ impl H2FrameParser {
         u32::try_from(value.to_uint64_no_truncate()).unwrap_or(u32::MAX)
     }
 
+    fn apply_session_options(&self, options: &[u32; SessionOption::Flags as usize + 1]) {
+        let get = |option: SessionOption| {
+            (options[SessionOption::Flags as usize] & (1 << option as u32) != 0)
+                .then_some(options[option as usize])
+        };
+        let engine = &self.engine;
+        if let Some(value) = get(SessionOption::MaxSendHeaderBlockLength) {
+            self.max_send_header_block_length.set(value);
+        }
+        if let Some(value) = get(SessionOption::PaddingStrategy) {
+            engine.padding_strategy.set(match value {
+                1 => PaddingStrategy::Aligned,
+                2 => PaddingStrategy::Max,
+                _ => PaddingStrategy::None,
+            });
+        }
+        if let Some(value) = get(SessionOption::MaxHeaderListPairs) {
+            engine.max_header_list_pairs.set(value.max(4));
+        }
+        if let Some(value) = get(SessionOption::MaxOutstandingPings) {
+            self.max_outstanding_pings.set(u64::from(value));
+        }
+        if let Some(megabytes) = get(SessionOption::MaxSessionMemory) {
+            (engine.max_session_memory)
+                .set((megabytes.max(1) as usize).saturating_mul(1024 * 1024));
+        }
+        if let Some(value) = get(SessionOption::MaxSettings) {
+            engine.max_settings.set(value.max(1));
+        }
+        if let Some(is_loose) = get(SessionOption::LooseFieldWhitespace) {
+            engine.strict_field_whitespace.set(is_loose == 0);
+        }
+        if let Some(burst) = get(SessionOption::StreamResetBurst)
+            && let Some(rate) = get(SessionOption::StreamResetRate)
+        {
+            engine.set_stream_reset_limit(burst.max(1), rate.max(1));
+        }
+    }
+
     pub(crate) fn constructor<'a>(
         cx: &mut JsScope<'a>,
         structure: JsStructure<'a, Self>,
         options: &H2FrameParserOptions<'a>,
     ) -> JsResult<JsWrapper<'a, Self>> {
         let global_object = cx.global();
+        let mut session_options = [0u32; SessionOption::Flags as usize + 1];
+        if let Some(buffer) = options
+            .options_buffer
+            .to_js()
+            .as_array_buffer(global_object)
+        {
+            for (option, bytes) in
+                (session_options.iter_mut()).zip(buffer.byte_slice().as_chunks::<4>().0)
+            {
+                *option = u32::from_ne_bytes(*bytes);
+            }
+        }
 
         let init = H2FrameParser {
             abort_handle: bun_jsc::AbortHandle::for_owner::<H2FrameParser>(),
@@ -4291,40 +4373,6 @@ impl H2FrameParser {
                 .enforced_enable_push
                 .set(this_ref.engine.local_settings.get().enable_push);
 
-            if let Some(max_pings) = settings_js.get(global_object, "maxOutstandingPings")? {
-                if max_pings.is_number() {
-                    this_ref
-                        .max_outstanding_pings
-                        .set(max_pings.to_uint64_no_truncate());
-                }
-            }
-            if let Some(max_memory) = settings_js.get(global_object, "maxSessionMemory")? {
-                if max_memory.is_number() {
-                    let megabytes = Self::session_option_u32(max_memory).max(1) as usize;
-                    this_ref
-                        .engine
-                        .max_session_memory
-                        .set(megabytes.saturating_mul(1024 * 1024));
-                }
-            }
-            if let Some(max_header_list_pairs) =
-                settings_js.get(global_object, "maxHeaderListPairs")?
-            {
-                if max_header_list_pairs.is_number() {
-                    this_ref
-                        .engine
-                        .max_header_list_pairs
-                        .set(Self::session_option_u32(max_header_list_pairs).max(4));
-                }
-            }
-            if let Some(max_settings) = settings_js.get(global_object, "maxSettings")? {
-                if max_settings.is_number() {
-                    this_ref
-                        .engine
-                        .max_settings
-                        .set(Self::session_option_u32(max_settings).max(1));
-                }
-            }
             if let Some(max_rejected_streams) =
                 settings_js.get(global_object, "maxSessionRejectedStreams")?
             {
@@ -4344,36 +4392,6 @@ impl H2FrameParser {
                         .set(Self::session_option_u32(max_session_invalid_frames));
                 }
             }
-            if let Some(strict) =
-                settings_js.get(global_object, "strictFieldWhitespaceValidation")?
-            {
-                if strict.is_boolean() {
-                    this_ref
-                        .engine
-                        .strict_field_whitespace
-                        .set(strict.as_boolean());
-                }
-            }
-            // node: MathMax(1, x) per key (util.js), applied when both are given (node_http2.cc).
-            if let Some(reset_burst) = settings_js.get(global_object, "streamResetBurst")?
-                && let Some(reset_rate) = settings_js.get(global_object, "streamResetRate")?
-                && reset_burst.is_number()
-                && reset_rate.is_number()
-            {
-                this_ref.engine.set_stream_reset_limit(
-                    reset_burst.to_u32().max(1),
-                    reset_rate.to_u32().max(1),
-                );
-            }
-            if let Some(max_send_header_block_length) =
-                settings_js.get(global_object, "maxSendHeaderBlockLength")?
-            {
-                if max_send_header_block_length.is_number() {
-                    this_ref
-                        .max_send_header_block_length
-                        .set(max_send_header_block_length.to_int32() as u32);
-                }
-            }
             if let Some(strict_single_value) =
                 settings_js.get(global_object, "strictSingleValueFields")?
             {
@@ -4383,19 +4401,8 @@ impl H2FrameParser {
                         .set(strict_single_value.to_boolean());
                 }
             }
-            if let Some(padding_strategy) = settings_js.get(global_object, "paddingStrategy")? {
-                if padding_strategy.is_number() {
-                    this_ref
-                        .engine
-                        .padding_strategy
-                        .set(match padding_strategy.to_u32() {
-                            1 => PaddingStrategy::Aligned,
-                            2 => PaddingStrategy::Max,
-                            _ => PaddingStrategy::None,
-                        });
-                }
-            }
         }
+        this_ref.apply_session_options(&session_options);
         let is_server = options.session_type == 0;
         this_ref.engine.is_server.set(is_server);
         js::context_set_cached(js_value, global_object, options.context.to_js());
@@ -4480,6 +4487,7 @@ impl H2FrameParser {
         // socket; the process is exiting, so drop them and just release the slot's ref.
         if Self::corked() == Some(self.as_ctx_ptr()) {
             CORK_OFFSET.with(|c| c.set(0));
+            CORKED_DATA_FRAME.set(None);
             Self::set_corked(None);
         }
         // Removes the deferred task (its ctx is `self`) and releases the ref it holds.

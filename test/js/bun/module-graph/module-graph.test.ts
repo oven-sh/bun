@@ -840,7 +840,7 @@ describe("Bun.ModuleGraph — API validation and error attribution edges", () =>
       optionsNull: `TypeError [ERR_INVALID_ARG_TYPE]: The "options" argument must be of type object. Received null`,
       anyNames: "no throw",
       throwingGetter: "RangeError [undefined]: from getter",
-      receiver: "TypeError [ERR_INVALID_THIS]: Can only call ModuleGraph.import on instances of ModuleGraph",
+      receiver: 'TypeError [ERR_INVALID_THIS]: Value of "this" must be of type ModuleGraph',
       specifierType: `TypeError [ERR_INVALID_ARG_TYPE]: The "specifier" argument must be of type string. Received type number (123)`,
       empty: "ResolveMessage [ERR_MODULE_NOT_FOUND]: Cannot find module ''",
       directory: `ResolveMessage [ERR_MODULE_NOT_FOUND]: Cannot find module '${dir}'`,
@@ -3233,7 +3233,7 @@ describe("Bun.ModuleGraph — specifiers and paths", () => {
       expect(await g.import("./m.mjs")).toBe(await g.import(join(dir, "m.mjs"))); // relative to process.cwd()
       expect((await g.import("pkg")).where).toBe("main:t");
       expect((await rejection(g.import("pkg/nope"))).replace(/ imported from .*/, "")).toBe(
-        `ResolveMessage [ERR_MODULE_NOT_FOUND]: Cannot find package 'pkg'`,
+        `ResolveMessage [ERR_PACKAGE_PATH_NOT_EXPORTED]: Package subpath './nope' is not defined by "exports" in ${join(dir, "node_modules", "pkg", "package.json")}`,
       );
     } finally {
       process.chdir(previous);

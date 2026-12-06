@@ -9,8 +9,6 @@ for (const method of ['dir', 'log', 'warn']) {
     const out = new Writable({
       write: common.mustCall(function write(...args) {
         // Exceeds call stack.
-        // call twice to prevent jsc tail call optimization
-        write(...args);
         return write(...args);
       }),
     });

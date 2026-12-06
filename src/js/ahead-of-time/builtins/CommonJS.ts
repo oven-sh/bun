@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/CommonJS.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 643ce52f6598e6a7708c4c4fc250e007bf615ea9dcd36d131e20351f10496ff3.
+// Written against that file with the SHA-256 a3f35adc3dd1a3b924b2927ad77124568ab4597f455a059326b142a1485374b5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This file contains functions used for the CommonJS module loader
@@ -25,10 +25,16 @@ export function require(this: JSCommonJSModule, _id: string) {
 // Like Node, `this` is only used as the parent module and can be any value, even null.
 $overriddenName = "require";
 $visibility = "Private";
-export function overridableRequire(this: JSCommonJSModule, originalId: string, options?: { paths?: string[] }) {
+export function overridableRequire(
+  this: JSCommonJSModule,
+  originalId: string,
+  options?: { paths?: string[]; $filename?: string | null },
+) {
   // `filename` can be a user getter, so read it once, before the module is added to the require map.
   const parentFilename = this?.filename;
   const id = $resolveSync(originalId, parentFilename, false, false, options ? options.paths : undefined, this, options);
+  // Module._load() asks for it.
+  if (options?.$filename === null) $putByIdDirectPrivate(options as { $filename: unknown }, "filename", id);
   // The global require cache, or the one of the Bun.ModuleGraph this module belongs to.
   const requireMap: RequireMap = this?.$requireMap || $requireMap;
   if (id.startsWith("node:")) {

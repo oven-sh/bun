@@ -2,8 +2,8 @@ use core::cell::Cell;
 
 use bun_core::{Timespec, TimespecMockMode};
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
-use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSValue, JsCell, JsResult, JsThread, ScriptTimer, WrapperGuard};
+use bun_jsc::virtual_machine::{AsyncHooksEvent, VirtualMachine};
+use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsResult, JsThread, ScriptTimer, WrapperGuard};
 use bun_ptr::{RefCount, RefPtr};
 
 use crate::generated_bindgen::timer::js_Timeout as js;
@@ -169,6 +169,41 @@ impl TimeoutObject {
         self.phase.set(Phase::Cleared);
     }
 
+    /// `cancel` on behalf of script.
+    pub(super) fn clear(&self, vm: &VirtualMachine) {
+        let live = match self.phase.get() {
+            Phase::Live(armed) => Some(armed.this()),
+            _ => None,
+        };
+        self.cancel();
+        if let Some(this) = live {
+            if js::callback_get_cached(this).is_some_and(JSValue::to_boolean) {
+                Self::forget_callback(this, vm);
+                js::idle_timeout_set_cached(this, vm.global(), JSValue::js_number_from_int32(-1));
+            }
+            vm.emit_async_hooks_event(AsyncHooksEvent::TimerDestroy, this);
+        }
+    }
+
+    pub(super) fn forget_callback(this: JSValue, vm: &VirtualMachine) {
+        js::callback_set_cached(this, vm.global(), JSValue::UNDEFINED);
+        js::arguments_set_cached(this, vm.global(), JSValue::UNDEFINED);
+    }
+
+    fn map_callback(
+        this: JSValue,
+        vm: &VirtualMachine,
+        map: extern "C" fn(&JSGlobalObject, JSValue) -> JSValue,
+    ) {
+        let Some(callback) = js::callback_get_cached(this) else {
+            return;
+        };
+        let mapped = map(vm.global(), callback);
+        if mapped != callback {
+            js::callback_set_cached(this, vm.global(), mapped);
+        }
+    }
+
     pub(super) fn cancel_by_id(vm: &VirtualMachine, id: u64) {
         let timer = timer_all_of(vm).ids.with_mut(|ids| {
             let index = ids.get_index(&id)?;
@@ -181,7 +216,7 @@ impl TimeoutObject {
             Some(timer)
         });
         if let Some(timer) = timer {
-            timer.cancel();
+            timer.clear(vm);
         }
     }
 
@@ -218,7 +253,8 @@ impl TimeoutObject {
         let installs = fake_timers.installs();
 
         _entered = vm.enter_event_loop_scope();
-        js_timer::call(vm, timer.id, this, callback, arguments, thrown);
+        let before = AsyncHooksEvent::TimeoutBefore;
+        js_timer::call(vm, timer.id, before, this, callback, arguments, thrown);
 
         // `FakeTimers::clear` does not see a timer that is in its callback.
         if timer.event_loop_timer.clock.get() == Clock::Fake && fake_timers.installs() != installs {
@@ -235,6 +271,8 @@ impl TimeoutObject {
 
         if !timer.is_linked() && !timer.is_cleared() {
             timer.phase.set(Phase::Idle);
+            Self::map_callback(this, vm, js_timer::without_stores);
+            vm.emit_async_hooks_event(AsyncHooksEvent::TimerDestroy, this);
         }
     }
 
@@ -260,7 +298,12 @@ impl TimeoutObject {
         let has_clock = self.event_loop_timer.clock.get() == Clock::Real
             || timer_all_of(vm).fake_timers.is_active();
         if has_clock && !self.is_cleared() && self.may_arm(this) {
+            let has_fired = self.get_destroyed();
             self.start(this, vm);
+            if has_fired {
+                Self::map_callback(this, vm, js_timer::with_current_stores);
+                vm.emit_async_hooks_event(AsyncHooksEvent::TimeoutInit, this);
+            }
         }
         this
     }
@@ -279,7 +322,7 @@ impl TimeoutObject {
     }
 
     pub(crate) fn has_ref(&self) -> bool {
-        matches!(self.phase.get(), Phase::Live(armed) if armed.holds_loop())
+        self.refd.get()
     }
 
     pub(crate) fn get_destroyed(&self) -> bool {
@@ -294,16 +337,16 @@ impl TimeoutObject {
         Ok(self.id)
     }
 
-    pub(crate) fn dispose(&self, _cx: &mut JsScope<'_>) {
-        self.cancel();
+    pub(crate) fn dispose(&self, cx: &mut JsScope<'_>) {
+        self.clear(cx.global().bun_vm());
     }
 
     pub(crate) fn close<'a>(
         &self,
         this_value: JsWrapper<'a, Self>,
-        _cx: &mut JsScope<'a>,
+        cx: &mut JsScope<'a>,
     ) -> JsWrapper<'a, Self> {
-        self.cancel();
+        self.clear(cx.global().bun_vm());
         this_value
     }
 

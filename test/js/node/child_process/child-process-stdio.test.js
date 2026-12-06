@@ -180,7 +180,7 @@ describe.skipIf(!isPosix)("stdio handed to the child", () => {
         bunExe(),
         "-e",
         `const { spawn } = require("node:child_process");
-         const child = spawn(process.execPath, [${JSON.stringify(probe)}, "3"], { stdio: ["inherit", "inherit", "inherit", "ipc"] });
+         const child = spawn("env", ["-u", "NODE_CHANNEL_FD", process.execPath, ${JSON.stringify(probe)}, "3"], { stdio: ["inherit", "inherit", "inherit", "ipc"] });
          child.on("exit", code => process.exit(code ?? 1));`,
       ],
       env: bunEnv,

@@ -14,10 +14,10 @@ public:
     using Base = JSC::InternalFunction;
     static constexpr unsigned StructureFlags = Base::StructureFlags;
 
-    static JSKeyObjectConstructor* create(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::Structure* structure, JSC::JSObject* prototype)
+    static JSKeyObjectConstructor* create(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::Structure* structure, JSC::JSObject* prototype, WTF::ASCIILiteral name = "KeyObject"_s)
     {
         JSKeyObjectConstructor* constructor = new (NotNull, JSC::allocateCell<JSKeyObjectConstructor>(vm)) JSKeyObjectConstructor(vm, structure);
-        constructor->finishCreation(vm, globalObject, prototype);
+        constructor->finishCreation(vm, globalObject, prototype, name);
         return constructor;
     }
 
@@ -40,7 +40,7 @@ private:
     {
     }
 
-    void finishCreation(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSObject* prototype);
+    void finishCreation(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSObject* prototype, WTF::ASCIILiteral name);
 };
 
 } // namespace Bun

@@ -5,45 +5,62 @@
 // Creates a bonded pair of writer and async iterable for push-based streaming
 // with built-in backpressure.
 
-const { isNativeError } = require("node:util/types");
-const { validateAbortSignal, validateInteger } = require("internal/validators");
-
-const { drainableProtocol, kSyncWriteAccepted, kSyncWriteAcceptedOnFalse } = require("internal/streams/iter/types");
+const { drainableProtocol } = require("internal/streams/iter/types");
 
 const {
-  kPushDefaultHWM,
+  kPushDefaultBudget,
   kResolvedPromise,
-  clampHWM,
+  createBatchEntry,
   onSignalAbort,
-  toUint8Array,
+  toWriterUint8Array,
   convertChunks,
+  getWriterSignal,
   parsePullArgs,
-  validateBackpressure,
+  validateBatchEntry,
+  validateBudget,
 } = require("internal/streams/iter/utils");
+const { converters } = require("internal/streams/iter/webidl");
 
-const { pull: pullWithTransforms } = require("internal/streams/iter/pull");
+const { pullWithConsumerCleanup } = require("internal/streams/iter/pull");
 
 const { RingBuffer } = require("internal/streams/iter/ringbuffer");
 
-const PromiseWithResolvers = Promise.withResolvers.bind(Promise);
-const SymbolAsyncDispose = Symbol.asyncDispose;
-const SymbolAsyncIterator: typeof Symbol.asyncIterator = Symbol.asyncIterator;
-const SymbolDispose = Symbol.dispose;
+type BatchEntry = import("internal/streams/iter/types").BatchEntry;
+type StreamOptions = import("internal/streams/iter/types").StreamOptions;
 
-function isError(e) {
-  return isNativeError(e) || e instanceof Error;
+const consumerReturnErrors = new WeakSet();
+
+function isConsumerReturnError(error) {
+  return consumerReturnErrors.has(error);
+}
+
+function raceEndWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.$reject(signal.reason);
+
+  const { promise: signaledPromise, resolve, reject } = Promise.withResolvers();
+  const onAbort = () => reject(signal.reason);
+
+  signal.addEventListener("abort", onAbort, {
+    __proto__: null,
+    once: true,
+  });
+  promise.$then(
+    value => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    },
+    reason => {
+      signal.removeEventListener("abort", onAbort);
+      reject(reason);
+    },
+  );
+  return signaledPromise;
 }
 
 // =============================================================================
 // PushQueue - Internal Queue with Chunk-Based Backpressure
 // =============================================================================
-
-interface PushOptions {
-  __proto__?: null;
-  highWaterMark?: number;
-  backpressure?: string;
-  signal?: AbortSignal;
-}
 
 interface PendingDrain {
   __proto__?: null;
@@ -60,7 +77,7 @@ interface PendingEnd {
 
 interface PendingWrite {
   __proto__?: null;
-  chunks: Uint8Array[];
+  batch: BatchEntry;
   resolve: () => void;
   reject: (reason: unknown) => void;
 }
@@ -75,7 +92,7 @@ interface PendingRead {
 
 class PushQueue {
   /** Buffered chunks (each slot is from one write/writev call) */
-  #slots = new RingBuffer<Uint8Array[]>();
+  #slots = new RingBuffer<BatchEntry>();
   /** Pending writes waiting for buffer space */
   #pendingWrites = new RingBuffer<PendingWrite>();
   /** Pending reads waiting for data */
@@ -86,34 +103,38 @@ class PushQueue {
   #writerState = "open";
   /** Consumer state: 'active' | 'returned' | 'thrown' */
   #consumerState = "active";
-  /** Error that closed the stream */
-  #error = null;
+  /** Error that closed the writer */
+  #writerError;
+  /** Error supplied by the consumer */
+  #consumerError;
   /** Total bytes written */
   #bytesWritten = 0;
   /** Pending end promise (resolves when consumer drains past end sentinel) */
   #pendingEnd: PendingEnd | null = null;
 
   /** Configuration */
-  #highWaterMark: number;
-  #backpressure: string;
-  #signal: AbortSignal | undefined;
-  #abortHandler: (() => void) | undefined;
+  #budget;
+  #backpressure;
+  #signal;
+  #abortHandler;
+  /** Cumulative byte size of buffered batches */
+  #bufferedBytes = 0;
 
-  constructor(options: PushOptions = { __proto__: null }) {
-    const { highWaterMark = kPushDefaultHWM, backpressure = "strict", signal } = options;
-    validateInteger(highWaterMark, "options.highWaterMark");
-    validateBackpressure(backpressure);
-    if (signal !== undefined) {
-      validateAbortSignal(signal, "options.signal");
-    }
-    this.#highWaterMark = clampHWM(highWaterMark);
+  constructor(options: StreamOptions = { __proto__: null }) {
+    options = converters.PushStreamOptions(options, {
+      __proto__: null,
+      context: "options",
+    });
+    const { budget = kPushDefaultBudget, backpressure = "strict", signal } = options;
+    validateBudget(budget);
+    this.#budget = budget;
     this.#backpressure = backpressure;
     this.#signal = signal;
     this.#abortHandler = undefined;
 
     if (this.#signal) {
       this.#abortHandler = () => {
-        this.fail(isError(this.#signal!.reason) ? this.#signal!.reason : $makeAbortError("Aborted"));
+        this.fail(this.#signal.reason);
       };
       onSignalAbort(this.#signal, this.#abortHandler);
     }
@@ -124,15 +145,22 @@ class PushQueue {
   // ===========================================================================
 
   /**
-   * Get slots available before hitting highWaterMark.
+   * Check whether the slots buffer has capacity.
    * Returns null if writer is closed/errored or consumer has terminated.
-   * @returns {number | null}
+   * @returns {boolean | null}
    */
-  get desiredSize() {
+  get canWrite() {
     if (this.#writerState !== "open" || this.#consumerState !== "active") {
       return null;
     }
-    return Math.max(0, this.#highWaterMark - this.#slots.length);
+    if (this.#bufferedBytes >= this.#budget) {
+      return false;
+    }
+    return true;
+  }
+
+  get signal() {
+    return this.#signal;
   }
 
   /**
@@ -143,8 +171,8 @@ class PushQueue {
     if (this.#writerState !== "open") return false;
     if (this.#consumerState !== "active") return false;
     if (
-      (this.#backpressure === "strict" || this.#backpressure === "block") &&
-      this.#slots.length >= this.#highWaterMark
+      (this.#backpressure === "strict" || this.#backpressure === "unbounded") &&
+      this.#bufferedBytes >= this.#budget
     ) {
       return false;
     }
@@ -160,32 +188,45 @@ class PushQueue {
     if (this.#writerState !== "open") return false;
     if (this.#consumerState !== "active") return false;
 
-    if (this.#slots.length >= this.#highWaterMark) {
+    return this.#writeEntry(createBatchEntry(chunks));
+  }
+
+  #writeEntry(entry) {
+    const batchSize = entry.byteLength;
+
+    // Skip empty chunks -- zero-byte writes would accumulate infinitely
+    // without ever triggering backpressure under a byte-budget model.
+    if (batchSize === 0) return true;
+
+    if (this.#bufferedBytes >= this.#budget) {
       switch (this.#backpressure) {
         case "strict":
           return false;
-        case "block":
+        case "unbounded":
           return false;
         case "drop-oldest":
-          if (this.#slots.length > 0) {
-            this.#slots.shift();
+          while (this.#bufferedBytes >= this.#budget && this.#slots.length > 0) {
+            const evicted = this.#slots.shift()!;
+            this.#bufferedBytes -= evicted.byteLength;
           }
           break;
         case "drop-newest":
           // Discard this write, but return true
-          for (let i = 0; i < chunks.length; i++) {
-            this.#bytesWritten += chunks[i].byteLength;
-          }
+          this.#bytesWritten += batchSize;
           return true;
       }
     }
 
-    this.#slots.push(chunks);
-    for (let i = 0; i < chunks.length; i++) {
-      this.#bytesWritten += chunks[i].byteLength;
-    }
+    this.#slots.push(entry);
+    this.#bufferedBytes += batchSize;
+    this.#bytesWritten += batchSize;
 
     this.#resolvePendingReads();
+    // After drop-oldest, evicting a large chunk may bring us under budget.
+    // Resolve pending drains so writers waiting on backpressure can proceed.
+    if (this.#bufferedBytes < this.#budget) {
+      this.#resolvePendingDrains(true);
+    }
     return true;
   }
 
@@ -207,33 +248,32 @@ class PushQueue {
       throw $ERR_INVALID_STATE_TypeError("Writer is closing");
     }
     if (this.#writerState === "errored") {
-      throw this.#error;
+      throw this.#writerError;
     }
     if (this.#consumerState !== "active") {
-      throw this.#consumerState === "thrown" && this.#error
-        ? this.#error
-        : $ERR_INVALID_STATE_TypeError("Stream closed by consumer");
+      if (this.#consumerState === "thrown") throw this.#consumerError;
+      throw $ERR_INVALID_STATE_TypeError("Stream closed by consumer");
     }
 
     // Check for pre-aborted signal (after state checks per spec)
     signal?.throwIfAborted();
 
-    // Try sync first
-    if (this.writeSync(chunks)) {
+    const entry = createBatchEntry(chunks);
+    if (this.#writeEntry(entry)) {
       return;
     }
 
     // Buffer is full
     switch (this.#backpressure) {
       case "strict":
-        if (this.#pendingWrites.length >= this.#highWaterMark) {
+        if (this.#pendingWrites.length >= 1) {
           throw $ERR_INVALID_STATE_RangeError(
             "Backpressure violation: too many pending writes. " + "Await each write() call to respect backpressure.",
           );
         }
-        return this.#createPendingWrite(chunks, signal);
-      case "block":
-        return this.#createPendingWrite(chunks, signal);
+        return this.#createPendingWrite(entry, signal);
+      case "unbounded":
+        return this.#createPendingWrite(entry, signal);
       default:
         throw $ERR_INVALID_STATE("Unexpected: writeSync should have handled non-strict policy");
     }
@@ -245,17 +285,20 @@ class PushQueue {
    * promise rejects. Signal listeners are cleaned up on normal resolution.
    * @returns {Promise<void>}
    */
-  #createPendingWrite(chunks: Uint8Array[], signal?: AbortSignal) {
-    const { promise, resolve, reject } = PromiseWithResolvers<void>();
-    const entry: PendingWrite = { __proto__: null, chunks, resolve, reject };
+  #createPendingWrite(batch, signal) {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const entry = { __proto__: null, batch, resolve, reject };
     this.#pendingWrites.push(entry);
 
     if (signal) {
       const onAbort = () => {
         // Remove from queue so it doesn't occupy a slot
         const idx = this.#pendingWrites.indexOf(entry);
-        if (idx !== -1) this.#pendingWrites.removeAt(idx);
-        reject(signal.reason ?? $makeAbortError("Aborted"));
+        if (idx !== -1) {
+          this.#pendingWrites.removeAt(idx);
+          this.#resolvePendingReads();
+        }
+        reject(signal.reason);
       };
 
       // Wrap resolve/reject to clean up signal listener
@@ -289,30 +332,31 @@ class PushQueue {
       return this.#bytesWritten; // Idempotent
     }
 
-    this.#cleanup();
-    this.#rejectPendingWrites($ERR_INVALID_STATE_TypeError("Writer closed"));
     this.#resolvePendingDrains(false);
 
-    // If buffer is empty, close immediately
-    if (this.#slots.length === 0) {
+    // If there is no accepted work to drain, close immediately.
+    if (this.#slots.length === 0 && this.#pendingWrites.length === 0) {
       this.#writerState = "closed";
+      this.#cleanup();
       this.#resolvePendingReads();
       return this.#bytesWritten;
     }
 
-    // Buffer has data: transition to closing, defer completion until drained
+    // Accepted work remains: close after it drains and the consumer pulls EOF.
     this.#writerState = "closing";
     return -3; // Signal to PushWriter: create deferred end promise
   }
 
   /**
-   * Called by the read path when the consumer has drained all data while
-   * the writer is in the 'closing' state. Transitions to 'closed' and
-   * resolves the pending end promise.
+   * Called when the consumer pulls past all accepted data while the writer is
+   * closing. Transitions to 'closed' and resolves the pending end promise.
    */
   endDrained() {
-    if (this.#writerState !== "closing") return;
+    if (this.#writerState !== "closing" || this.#slots.length > 0 || this.#pendingWrites.length > 0) {
+      return;
+    }
     this.#writerState = "closed";
+    this.#cleanup();
     if (this.#pendingEnd) {
       this.#pendingEnd.resolve(this.#bytesWritten);
       this.#pendingEnd = null;
@@ -331,19 +375,18 @@ class PushQueue {
 
     const wasClosing = this.#writerState === "closing";
     this.#writerState = "errored";
-    this.#error = reason ?? $ERR_INVALID_STATE("Failed");
+    this.#writerError = reason;
     this.#cleanup();
-    this.#rejectPendingReads(this.#error);
-    this.#rejectPendingDrains(this.#error);
+    this.#rejectPendingReads(this.#writerError);
+    this.#rejectPendingDrains(this.#writerError);
+    this.#rejectPendingWrites(this.#writerError);
 
     if (wasClosing) {
       // Short-circuit the graceful drain: reject the pending end promise
       if (this.#pendingEnd) {
-        this.#pendingEnd.reject(this.#error);
+        this.#pendingEnd.reject(this.#writerError);
         this.#pendingEnd = null;
       }
-    } else {
-      this.#rejectPendingWrites(this.#error);
     }
   }
 
@@ -352,7 +395,7 @@ class PushQueue {
   }
 
   get error() {
-    return this.#error;
+    return this.#writerError;
   }
 
   get backpressurePolicy() {
@@ -363,33 +406,20 @@ class PushQueue {
     return this.#writerState;
   }
 
-  get pendingEndPromise() {
-    return this.#pendingEnd?.promise ?? null;
-  }
-
-  setPendingEnd(pending: PendingEnd) {
-    this.#pendingEnd = pending;
-  }
-
-  /**
-   * Force-enqueue chunks into the slots buffer, bypassing capacity checks.
-   * Used by PushWriter.writeSync() for 'block' policy where the data is
-   * accepted but false is returned as a backpressure signal.
-   */
-  forceEnqueue(chunks: Uint8Array[]) {
-    this.#slots.push(chunks);
-    for (let i = 0; i < chunks.length; i++) {
-      this.#bytesWritten += chunks[i].byteLength;
+  getPendingEndPromise() {
+    if (this.#pendingEnd === null) {
+      const { promise, resolve, reject } = Promise.withResolvers<number>();
+      this.#pendingEnd = { __proto__: null, promise, resolve, reject };
     }
-    this.#resolvePendingReads();
+    return this.#pendingEnd.promise;
   }
 
   /**
-   * Wait for backpressure to clear (desiredSize > 0).
+   * Wait for backpressure to clear (canWrite becomes true).
    * @returns {Promise<void>}
    */
   waitForDrain() {
-    const { promise, resolve, reject } = PromiseWithResolvers<boolean>();
+    const { promise, resolve, reject } = Promise.withResolvers<boolean>();
     this.#pendingDrains.push({ __proto__: null, resolve, reject });
     return promise;
   }
@@ -398,33 +428,36 @@ class PushQueue {
   // Consumer Methods
   // ===========================================================================
 
-  async read(): Promise<ReadResult> {
+  async read() {
+    if (this.#consumerState === "returned") {
+      return { __proto__: null, done: true, value: undefined };
+    }
+    if (this.#consumerState === "thrown") {
+      throw this.#consumerError;
+    }
+
     // If there's data in the buffer, return it immediately
     if (this.#slots.length > 0) {
       const result = this.#drain();
       this.#resolvePendingWrites();
-      // After draining, check if writer was closing and buffer is now empty
-      if (this.#writerState === "closing" && this.#slots.length === 0) {
-        this.endDrained();
-      }
-      return { __proto__: null, value: result, done: false };
+      return { __proto__: null, done: false, value: result };
     }
 
     // Buffer empty and writer closing = drain complete
     if (this.#writerState === "closing") {
       this.endDrained();
-      return { __proto__: null, value: undefined, done: true };
+      return { __proto__: null, done: true, value: undefined };
     }
 
     if (this.#writerState === "closed") {
-      return { __proto__: null, value: undefined, done: true };
+      return { __proto__: null, done: true, value: undefined };
     }
 
-    if (this.#writerState === "errored" && this.#error) {
-      throw this.#error;
+    if (this.#writerState === "errored") {
+      throw this.#writerError;
     }
 
-    const { promise, resolve, reject } = PromiseWithResolvers<IteratorResult<Uint8Array[], undefined>>();
+    const { promise, resolve, reject } = Promise.withResolvers<IteratorResult<Uint8Array[], undefined>>();
     this.#pendingReads.push({ __proto__: null, resolve, reject });
     return promise;
   }
@@ -432,14 +465,10 @@ class PushQueue {
   consumerReturn() {
     if (this.#consumerState !== "active") return;
     this.#consumerState = "returned";
-    this.#cleanup();
+    const error = $ERR_INVALID_STATE_TypeError("Stream closed by consumer");
+    consumerReturnErrors.add(error);
+    this.#terminateWriterFromConsumer(error);
     this.#resolvePendingReads();
-    this.#rejectPendingWrites($ERR_INVALID_STATE_TypeError("Stream closed by consumer"));
-    // If closing, reject the pending end promise
-    if (this.#writerState === "closing" && this.#pendingEnd) {
-      this.#pendingEnd.reject($ERR_INVALID_STATE_TypeError("Stream closed by consumer"));
-      this.#pendingEnd = null;
-    }
     // Resolve pending drains with false - no more data will be consumed
     this.#resolvePendingDrains(false);
   }
@@ -447,14 +476,9 @@ class PushQueue {
   consumerThrow(error) {
     if (this.#consumerState !== "active") return;
     this.#consumerState = "thrown";
-    this.#error = error;
-    this.#cleanup();
+    this.#consumerError = error;
+    this.#terminateWriterFromConsumer(error);
     this.#rejectPendingReads(error);
-    this.#rejectPendingWrites(error);
-    if (this.#writerState === "closing" && this.#pendingEnd) {
-      this.#pendingEnd.reject(error);
-      this.#pendingEnd = null;
-    }
     // Reject pending drains - the consumer errored
     this.#rejectPendingDrains(error);
   }
@@ -464,41 +488,73 @@ class PushQueue {
   // ===========================================================================
 
   #drain() {
-    if (this.#slots.length === 1) {
-      return this.#slots.shift()!;
-    }
-
-    const result: Uint8Array[] = [];
-    for (let i = 0; i < this.#slots.length; i++) {
-      const slot = this.#slots.get(i)!;
-      for (let j = 0; j < slot.length; j++) {
-        result.push(slot[j]);
+    try {
+      if (this.#slots.length === 1) {
+        const result = validateBatchEntry(this.#slots.shift()!);
+        this.#bufferedBytes = 0;
+        return result;
       }
+
+      const result: Uint8Array[] = [];
+      for (let i = 0; i < this.#slots.length; i++) {
+        const batch = validateBatchEntry(this.#slots.get(i)!);
+        for (let j = 0; j < batch.length; j++) {
+          result.push(batch[j]);
+        }
+      }
+      this.#slots.clear();
+      this.#bufferedBytes = 0;
+      return result;
+    } catch (error) {
+      this.#slots.clear();
+      this.#bufferedBytes = 0;
+      this.fail(error);
+      throw error;
     }
+  }
+
+  #terminateWriterFromConsumer(error) {
     this.#slots.clear();
-    return result;
+    this.#bufferedBytes = 0;
+    if (this.#writerState === "open" || this.#writerState === "closing") {
+      this.#writerState = "errored";
+      this.#writerError = error;
+    }
+    this.#cleanup();
+    this.#rejectPendingWrites(error);
+    if (this.#pendingEnd) {
+      this.#pendingEnd.reject(error);
+      this.#pendingEnd = null;
+    }
   }
 
   #resolvePendingReads() {
     while (this.#pendingReads.length > 0) {
-      if (this.#slots.length > 0) {
-        const pending = this.#pendingReads.shift()!;
-        const result = this.#drain();
-        this.#resolvePendingWrites();
-        pending.resolve({ __proto__: null, value: result, done: false });
-      } else if (this.#writerState === "closing" && this.#slots.length === 0) {
-        this.endDrained();
-        const pending = this.#pendingReads.shift()!;
-        pending.resolve({ __proto__: null, value: undefined, done: true });
-      } else if (this.#writerState === "closed") {
-        const pending = this.#pendingReads.shift()!;
-        pending.resolve({ __proto__: null, value: undefined, done: true });
-      } else if (this.#writerState === "errored" && this.#error) {
-        const pending = this.#pendingReads.shift()!;
-        pending.reject(this.#error);
-      } else if (this.#consumerState === "returned") {
+      if (this.#consumerState === "returned") {
         const pending = this.#pendingReads.shift()!;
         pending.resolve({ __proto__: null, done: true, value: undefined });
+      } else if (this.#consumerState === "thrown") {
+        const pending = this.#pendingReads.shift()!;
+        pending.reject(this.#consumerError);
+      } else if (this.#slots.length > 0) {
+        const pending = this.#pendingReads.shift()!;
+        try {
+          const result = this.#drain();
+          this.#resolvePendingWrites();
+          pending.resolve({ __proto__: null, done: false, value: result });
+        } catch (error) {
+          pending.reject(error);
+        }
+      } else if (this.#writerState === "closing" && this.#slots.length === 0 && this.#pendingWrites.length === 0) {
+        this.endDrained();
+        const pending = this.#pendingReads.shift()!;
+        pending.resolve({ __proto__: null, done: true, value: undefined });
+      } else if (this.#writerState === "closed") {
+        const pending = this.#pendingReads.shift()!;
+        pending.resolve({ __proto__: null, done: true, value: undefined });
+      } else if (this.#writerState === "errored") {
+        const pending = this.#pendingReads.shift()!;
+        pending.reject(this.#writerError);
       } else {
         break;
       }
@@ -506,16 +562,20 @@ class PushQueue {
   }
 
   #resolvePendingWrites() {
-    while (this.#pendingWrites.length > 0 && this.#slots.length < this.#highWaterMark) {
+    while (this.#pendingWrites.length > 0 && this.#bufferedBytes < this.#budget) {
       const pending = this.#pendingWrites.shift()!;
-      this.#slots.push(pending.chunks);
-      for (let i = 0; i < pending.chunks.length; i++) {
-        this.#bytesWritten += pending.chunks[i].byteLength;
+      try {
+        validateBatchEntry(pending.batch);
+        this.#slots.push(pending.batch);
+        this.#bufferedBytes += pending.batch.byteLength;
+        this.#bytesWritten += pending.batch.byteLength;
+        pending.resolve();
+      } catch (error) {
+        pending.reject(error);
       }
-      pending.resolve();
     }
 
-    if (this.#slots.length < this.#highWaterMark) {
+    if (this.#bufferedBytes < this.#budget) {
       this.#resolvePendingDrains(true);
     }
   }
@@ -561,105 +621,71 @@ class PushQueue {
 // =============================================================================
 
 class PushWriter {
-  #queue: PushQueue;
-  #syncWriteAccepted = false;
+  #queue;
 
   constructor(queue: PushQueue) {
     this.#queue = queue;
   }
 
-  [kSyncWriteAccepted]() {
-    return this.#syncWriteAccepted;
-  }
-
   [drainableProtocol]() {
-    const desired = this.desiredSize;
-    if (desired === null) return null;
-    if (desired > 0) return Promise.resolve(true);
+    const canWrite = this.canWrite;
+    if (canWrite === null) return null;
+    if (canWrite) return Promise.$resolve(true);
     return this.#queue.waitForDrain();
   }
 
-  get desiredSize() {
-    return this.#queue.desiredSize;
-  }
-
-  get [kSyncWriteAcceptedOnFalse]() {
-    return this.#queue.backpressurePolicy === "block";
+  get canWrite() {
+    return this.#queue.canWrite;
   }
 
   write(chunk, options) {
-    if (!options?.signal && this.#queue.canWriteSync()) {
-      const bytes = toUint8Array(chunk);
+    const bytes = toWriterUint8Array(chunk);
+    const signal = getWriterSignal(options);
+    if (!signal && this.#queue.canWriteSync()) {
       this.#queue.writeSync([bytes]);
       return kResolvedPromise;
     }
-    const bytes = toUint8Array(chunk);
-    return this.#queue.writeAsync([bytes], options?.signal);
+    return this.#queue.writeAsync([bytes], signal);
   }
 
   writev(chunks, options) {
-    if (!Array.isArray(chunks)) {
-      throw $ERR_INVALID_ARG_TYPE("chunks", "Array", chunks);
-    }
-    if (!options?.signal && this.#queue.canWriteSync()) {
-      const bytes = convertChunks(chunks);
-      this.#queue.writeSync(bytes);
+    const bytes = convertChunks(chunks);
+    const signal = getWriterSignal(options);
+    if (!signal && this.#queue.writeSync(bytes)) {
       return kResolvedPromise;
     }
-    const bytes = convertChunks(chunks);
-    return this.#queue.writeAsync(bytes, options?.signal);
+    return this.#queue.writeAsync(bytes, signal);
   }
 
   writeSync(chunk) {
-    this.#syncWriteAccepted = false;
-    const bytes = toUint8Array(chunk);
-    const result = this.#queue.writeSync([bytes]);
-    if (!result && this.#queue.backpressurePolicy === "block" && this.#queue.desiredSize === 0) {
-      // Block policy: force-enqueue and return false as backpressure signal.
-      // Data IS accepted; false tells caller to slow down.
-      this.#queue.forceEnqueue([bytes]);
-      this.#syncWriteAccepted = true;
-      return false;
-    }
-    this.#syncWriteAccepted = result;
-    return result;
+    const bytes = toWriterUint8Array(chunk);
+    return this.#queue.writeSync([bytes]);
   }
 
   writevSync(chunks) {
-    this.#syncWriteAccepted = false;
-    if (!Array.isArray(chunks)) {
-      throw $ERR_INVALID_ARG_TYPE("chunks", "Array", chunks);
-    }
     const bytes = convertChunks(chunks);
-    const result = this.#queue.writeSync(bytes);
-    if (!result && this.#queue.backpressurePolicy === "block" && this.#queue.desiredSize === 0) {
-      this.#queue.forceEnqueue(bytes);
-      this.#syncWriteAccepted = true;
-      return false;
-    }
-    this.#syncWriteAccepted = result;
-    return result;
+    return this.#queue.writeSync(bytes);
   }
 
-  end(_options) {
+  end(options) {
+    const signal = getWriterSignal(options);
+    const state = this.#queue.writerState;
+    if (state === "errored") return Promise.$reject(this.#queue.error);
+    if (state === "closed") {
+      return Promise.$resolve(this.#queue.totalBytesWritten);
+    }
+    if (signal?.aborted) return Promise.$reject(signal.reason);
+
     const result = this.#queue.end();
     if (result === -2) {
       // Errored: reject with stored error
-      return Promise.reject(this.#queue.error);
+      return Promise.$reject(this.#queue.error);
     }
     if (result === -3) {
-      // Closing: buffer has data, create deferred promise that resolves
-      // when consumer drains past the end sentinel
-      const pendingEndPromise = this.#queue.pendingEndPromise;
-      if (pendingEndPromise !== null) {
-        return pendingEndPromise;
-      }
-      const { promise, resolve, reject } = PromiseWithResolvers<number>();
-      this.#queue.setPendingEnd({ __proto__: null, promise, resolve, reject });
-      return promise;
+      return raceEndWithSignal(this.#queue.getPendingEndPromise(), signal);
     }
     // >= 0: byte count (immediate close or idempotent)
-    return Promise.resolve(result);
+    return Promise.$resolve(result);
   }
 
   endSync() {
@@ -673,19 +699,18 @@ class PushWriter {
     this.#queue.fail(reason);
   }
 
-  [SymbolAsyncDispose]() {
+  [Symbol.asyncDispose]() {
     const state = this.#queue.writerState;
     if (state === "closing") {
-      // Wait for graceful drain
-      return this.#queue.pendingEndPromise ?? Promise.resolve();
+      return this.#queue.getPendingEndPromise();
     }
     if (state === "open") {
       this.fail();
     }
-    return Promise.resolve();
+    return Promise.$resolve();
   }
 
-  [SymbolDispose]() {
+  [Symbol.dispose]() {
     this.fail();
   }
 }
@@ -697,7 +722,7 @@ class PushWriter {
 function createReadable(queue: PushQueue) {
   return {
     __proto__: null,
-    [SymbolAsyncIterator]() {
+    [Symbol.asyncIterator]() {
       return {
         __proto__: null,
         async next() {
@@ -705,11 +730,11 @@ function createReadable(queue: PushQueue) {
         },
         async return(): Promise<ReadResult> {
           queue.consumerReturn();
-          return { __proto__: null, value: undefined, done: true };
+          return { __proto__: null, done: true, value: undefined };
         },
         async throw(error: unknown): Promise<ReadResult> {
           queue.consumerThrow(error);
-          return { __proto__: null, value: undefined, done: true };
+          throw error;
         },
       };
     },
@@ -744,19 +769,15 @@ function push(...args) {
   // Apply transforms lazily if provided
   let readable: AsyncIterable<Uint8Array[]>;
   if (transforms.length > 0) {
-    const signal = options.signal;
-    if (signal) {
-      readable = pullWithTransforms(rawReadable, ...transforms, { __proto__: null, signal });
-    } else {
-      readable = pullWithTransforms(rawReadable, ...transforms);
-    }
+    readable = pullWithConsumerCleanup(rawReadable, transforms, queue.signal);
   } else {
-    readable = rawReadable;
+    readable = rawReadable as AsyncIterable<Uint8Array[]>;
   }
 
   return { __proto__: null, writer, readable };
 }
 
 export default {
+  isConsumerReturnError,
   push,
 };

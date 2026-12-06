@@ -105,6 +105,35 @@ JSValue JSEventTarget::getConstructor(VM& vm, const JSGlobalObject* globalObject
     return getDOMConstructor<JSEventTargetDOMConstructor, DOMConstructorID::EventTarget>(vm, *uncheckedDowncast<const JSDOMGlobalObject>(globalObject));
 }
 
+void warnIfMaxListenersExceeded(JSGlobalObject& lexicalGlobalObject, JSObject& target, EventTarget& impl, const AtomString& type)
+{
+    auto count = impl.takeExceededMaxListeners(type);
+    if (!count) [[likely]]
+        return;
+
+    auto& vm = JSC::getVM(&lexicalGlobalObject);
+    auto throwScope = DECLARE_THROW_SCOPE(vm);
+    // What util.inspect(target, { depth: -1 }) prints.
+    String name = JSObject::calculatedClassName(&target);
+    switch (impl.eventTargetInterface()) {
+    case AbortSignalEventTargetInterfaceType:
+    case MessagePortEventTargetInterfaceType:
+        name = makeString('[', name, ']');
+        break;
+    default:
+        break;
+    }
+    auto message = makeString("Possible EventTarget memory leak detected. "_s, *count, ' ', type, " listeners added to "_s, name, ". MaxListeners is "_s, impl.maxListeners(), ". Use events.setMaxListeners() to increase limit"_s);
+    auto* warning = JSC::ErrorInstance::create(vm, lexicalGlobalObject.errorStructure(JSC::ErrorType::Error), message, JSValue(), nullptr, RuntimeType::TypeNothing, JSC::ErrorType::Error);
+    RETURN_IF_EXCEPTION(throwScope, );
+    warning->putDirect(vm, vm.propertyNames->name, jsString(vm, String("MaxListenersExceededWarning"_s)));
+    warning->putDirect(vm, vm.propertyNames->target, &target);
+    warning->putDirect(vm, vm.propertyNames->type, jsString(vm, type));
+    warning->putDirect(vm, vm.propertyNames->count, jsNumber(*count));
+    throwScope.release();
+    Bun::Process::emitWarningErrorInstance(&lexicalGlobalObject, warning);
+}
+
 static inline JSC::EncodedJSValue jsEventTargetPrototypeFunction_addEventListenerBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSEventTarget>::ClassParameter castedThis)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -113,12 +142,12 @@ static inline JSC::EncodedJSValue jsEventTargetPrototypeFunction_addEventListene
     UNUSED_PARAM(callFrame);
     auto& impl = castedThis->wrapped();
     if (callFrame->argumentCount() < 2) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
+        return Bun::ERR::MISSING_ARGS(throwScope, lexicalGlobalObject, "The \"type\" and \"listener\" arguments must be specified"_s);
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     auto type = convert<IDLAtomStringAdaptor<IDLDOMString>>(*lexicalGlobalObject, argument0.value());
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument1 = callFrame->uncheckedArgument(1);
-    auto listener = convert<IDLNullable<IDLEventListener<JSEventListener>>>(*lexicalGlobalObject, argument1.value(), *castedThis, [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentMustBeObjectError(lexicalGlobalObject, scope, 1, "listener"_s, "EventTarget"_s, "addEventListener"_s); });
+    auto listener = convert<IDLNullable<IDLEventListener<JSEventListener>>>(*lexicalGlobalObject, argument1.value(), *castedThis, [&](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { Bun::ERR::INVALID_ARG_INSTANCE(scope, &lexicalGlobalObject, "listener"_s, "EventListener"_s, argument1.value()); });
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument2 = callFrame->argument(2);
     auto options = argument2.value().isUndefined() ? false : convert<IDLUnion<IDLDictionary<AddEventListenerOptions>, IDLBoolean>>(*lexicalGlobalObject, argument2.value());
@@ -127,9 +156,9 @@ static inline JSC::EncodedJSValue jsEventTargetPrototypeFunction_addEventListene
     if (!listener) {
         String warningMessage;
         if (argument1.value().isNull()) {
-            warningMessage = "addEventListener called with null listener, which has no effect."_s;
+            warningMessage = "addEventListener called with null which has no effect."_s;
         } else {
-            warningMessage = "addEventListener called with undefined listener, which has no effect."_s;
+            warningMessage = "addEventListener called with undefined which has no effect."_s;
         }
         auto errorInstance = JSC::ErrorInstance::create(vm, lexicalGlobalObject->errorStructure(JSC::ErrorType::Error), warningMessage, JSValue(), nullptr, RuntimeType::TypeNothing, JSC::ErrorType::Error);
         RETURN_IF_EXCEPTION(throwScope, {});
@@ -137,13 +166,15 @@ static inline JSC::EncodedJSValue jsEventTargetPrototypeFunction_addEventListene
         JSObject& target = *castedThis;
         errorInstance->putDirect(vm, vm.propertyNames->target, &target);
         RETURN_IF_EXCEPTION(throwScope, {});
-        errorInstance->putDirect(vm, vm.propertyNames->type, jsString(vm, WTF::move(type)));
+        errorInstance->putDirect(vm, vm.propertyNames->type, jsString(vm, type));
         Bun::Process::emitWarningErrorInstance(lexicalGlobalObject, errorInstance);
         RETURN_IF_EXCEPTION(throwScope, {});
     }
-    auto result = JSValue::encode(toJS<IDLUndefined>(*lexicalGlobalObject, throwScope, [&]() -> decltype(auto) { return impl.addEventListenerForBindings(WTF::move(type), WTF::move(listener), WTF::move(options)); }));
+    auto result = JSValue::encode(toJS<IDLUndefined>(*lexicalGlobalObject, throwScope, [&]() -> decltype(auto) { return impl.addEventListenerForBindings(type, WTF::move(listener), WTF::move(options)); }));
     RETURN_IF_EXCEPTION(throwScope, {});
     vm.writeBarrier(&static_cast<JSObject&>(*castedThis), argument1.value());
+    warnIfMaxListenersExceeded(*lexicalGlobalObject, *castedThis, impl, type);
+    RETURN_IF_EXCEPTION(throwScope, {});
     return result;
 }
 
@@ -160,12 +191,12 @@ static inline JSC::EncodedJSValue jsEventTargetPrototypeFunction_removeEventList
     UNUSED_PARAM(callFrame);
     auto& impl = castedThis->wrapped();
     if (callFrame->argumentCount() < 2) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
+        return Bun::ERR::MISSING_ARGS(throwScope, lexicalGlobalObject, "The \"type\" and \"listener\" arguments must be specified"_s);
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     auto type = convert<IDLAtomStringAdaptor<IDLDOMString>>(*lexicalGlobalObject, argument0.value());
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument1 = callFrame->uncheckedArgument(1);
-    auto listener = convert<IDLNullable<IDLEventListener<JSEventListener>>>(*lexicalGlobalObject, argument1.value(), *castedThis, [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentMustBeObjectError(lexicalGlobalObject, scope, 1, "listener"_s, "EventTarget"_s, "removeEventListener"_s); });
+    auto listener = convert<IDLNullable<IDLEventListener<JSEventListener>>>(*lexicalGlobalObject, argument1.value(), *castedThis, [&](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { Bun::ERR::INVALID_ARG_INSTANCE(scope, &lexicalGlobalObject, "listener"_s, "EventListener"_s, argument1.value()); });
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument2 = callFrame->argument(2);
     auto options = argument2.value().isUndefined() ? false : convert<IDLUnion<IDLDictionary<EventListenerOptions>, IDLBoolean>>(*lexicalGlobalObject, argument2.value());
@@ -189,9 +220,9 @@ static inline JSC::EncodedJSValue jsEventTargetPrototypeFunction_dispatchEventBo
     UNUSED_PARAM(callFrame);
     auto& impl = castedThis->wrapped();
     if (callFrame->argumentCount() < 1) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
+        return Bun::ERR::MISSING_ARGS(throwScope, lexicalGlobalObject, "The \"event\" argument must be specified"_s);
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
-    auto event = convert<IDLInterface<Event>>(*lexicalGlobalObject, argument0.value(), [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentTypeError(lexicalGlobalObject, scope, 0, "event"_s, "EventTarget"_s, "dispatchEvent"_s, "Event"_s); });
+    auto event = convert<IDLInterface<Event>>(*lexicalGlobalObject, argument0.value(), [&](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { Bun::ERR::INVALID_ARG_INSTANCE(scope, &lexicalGlobalObject, "event"_s, "Event"_s, argument0.value()); });
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLBoolean>(*lexicalGlobalObject, throwScope, impl.dispatchEventForBindings(*event))));
 }
@@ -217,12 +248,12 @@ JSC_DEFINE_HOST_FUNCTION(jsEventTargetGetEventListenersCount, (JSC::JSGlobalObje
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
-    auto* thisValue = dynamicDowncast<WebCore::JSEventTarget>(callFrame->argument(0));
-    if (!thisValue) return JSC::JSValue::encode(JSC::jsUndefined());
+    auto thisValue = WebCore::jsEventTargetCast(vm, callFrame->argument(0));
+    if (thisValue.isNull()) return JSC::JSValue::encode(JSC::jsUndefined());
     JSC::JSString* eventName = callFrame->argument(1).toString(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
     String str = eventName->value(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
-    auto size = thisValue->wrapped().eventListeners(makeAtomString(str)).size();
+    auto size = thisValue.wrapped().eventListeners(makeAtomString(str)).size();
     return JSC::JSValue::encode(JSC::jsNumber(size));
 }

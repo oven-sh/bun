@@ -315,6 +315,7 @@ where
                 port.to_string().as_bytes(),
                 proxy_auth.as_ref().map(|s| s.slice()),
                 Some(&encode_headers(proxy_header_names, proxy_header_values)),
+                false,
             );
 
             // Duplicate target_host (needed for SNI during TLS handshake).
@@ -406,7 +407,7 @@ where
                         break 'brk Some(raw);
                     }
                 }
-                Some(vm.default_client_ssl_ctx())
+                Some(vm.default_client_ssl_ctx()?)
             }
         } else {
             None

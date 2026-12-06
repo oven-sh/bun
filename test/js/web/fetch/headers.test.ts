@@ -586,7 +586,7 @@ describe("Headers", () => {
     test.each(["getSetCookie", "getAll"])("%s() throws when `this` is not a Headers", method => {
       for (const receiver of [{}, null, undefined, 42, new Response(), new Map([["set-cookie", "a=1"]])]) {
         expect(() => (Headers.prototype as any)[method].call(receiver, "set-cookie")).toThrow(
-          `Can only call Headers.${method} on instances of Headers`,
+          `Value of "this" must be of type Headers`,
         );
       }
       expect((Headers.prototype as any)[method].call(new Headers([["Set-Cookie", "a=1"]]), "set-cookie")).toEqual([

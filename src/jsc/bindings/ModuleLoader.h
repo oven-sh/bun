@@ -35,6 +35,9 @@ struct CodeString {
     EncodedSlice string;
     JSC::JSValue value;
     BunLoaderType loader;
+    // 1 for CommonJS, 2 for an ES module, or 0 to tell as for a file on disk.
+    uint8_t moduleType;
+    bool isFromModuleHooks;
 };
 
 union OnLoadResultValue {
@@ -97,7 +100,8 @@ JSValue fetchESMSourceCodeSync(
     ErrorableResolvedSource* res,
     BunString* specifier,
     BunString* referrer,
-    BunString* typeAttribute);
+    BunString* typeAttribute,
+    JSValue loadHooksResult = {});
 
 JSValue fetchESMSourceCodeAsync(
     Zig::GlobalObject* globalObject,
@@ -106,7 +110,8 @@ JSValue fetchESMSourceCodeAsync(
     ErrorableResolvedSource* res,
     BunString* specifier,
     BunString* referrer,
-    BunString* typeAttribute);
+    BunString* typeAttribute,
+    JSValue loadHooksResult = {});
 
 // Appends { ...object, default: object }. Returns object if any export was deferred (its value is empty), null otherwise or on exception.
 JSC::JSObject* appendInternalModuleExports(Zig::GlobalObject*, JSC::JSObject* object, WTF::Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues);
@@ -114,6 +119,7 @@ JSC::JSObject* appendInternalModuleExports(Zig::GlobalObject*, JSC::JSObject* ob
 JSC::JSObject* appendNativeModuleExports(Zig::GlobalObject*, uint32_t registryID, WTF::Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues);
 
 JSC::JSObject* createAsyncModuleRequiredError(JSC::JSGlobalObject*, const WTF::String& specifier);
+void nameRequiredJSONFileInError(JSC::VM&, JSC::JSValue thrown, const WTF::String& path);
 
 JSValue fetchCommonJSModule(
     Zig::GlobalObject* globalObject,

@@ -14,6 +14,7 @@ const { kValidatedTransform } = require("internal/streams/iter/types");
 const {
   checkRangesOrGetDefault,
   clampZlibChunkSize,
+  kValidateObjectAllowArray,
   validateFiniteNumber,
   validateObject,
 } = require("internal/validators");
@@ -125,9 +126,7 @@ function validateDictionary(dictionary) {
 
 function validateParams(params, maxParam: number, makeError: (key) => Error) {
   if (params === undefined) return;
-  if (typeof params !== "object" || params === null) {
-    throw $ERR_INVALID_ARG_TYPE("options.params", "Object", params);
-  }
+  validateObject(params, "options.params", kValidateObjectAllowArray);
   const keys = Object.keys(params);
   for (let i = 0; i < keys.length; i++) {
     const origKey = keys[i];
@@ -306,7 +305,7 @@ function makeZlibTransform(createHandleFn: CreateHandle, processFlag: number, fi
       let pendingBytes = 0;
 
       // Current write operation state (read by the callback for looping).
-      let resolveWrite: (() => void) | undefined, rejectWrite: ((reason: unknown) => void) | undefined;
+      let resolveWrite: ((complete: boolean) => void) | undefined, rejectWrite: ((reason: unknown) => void) | undefined;
       let writeInput: Uint8Array, writeFlush: number;
       let writeInOff: number, writeAvailIn: number, writeAvailOutBefore: number;
 
@@ -351,6 +350,14 @@ function makeZlibTransform(createHandleFn: CreateHandle, processFlag: number, fi
           writeAvailIn = availInAfter;
           writeAvailOutBefore = chunkSize - outOffset;
 
+          if (pendingBytes >= BATCH_HWM) {
+            const resolve = resolveWrite;
+            resolveWrite = undefined;
+            rejectWrite = undefined;
+            resolve!(false);
+            return;
+          }
+
           handle.write(writeFlush, writeInput, writeInOff, writeAvailIn, outBuf, outOffset, writeAvailOutBefore);
           return; // Will call onWriteComplete again.
         }
@@ -360,7 +367,7 @@ function makeZlibTransform(createHandleFn: CreateHandle, processFlag: number, fi
         const resolve = resolveWrite;
         resolveWrite = undefined;
         rejectWrite = undefined;
-        if (resolve) resolve();
+        if (resolve) resolve(true);
       }
 
       // onError: called by the engine when it encounters an error.
@@ -389,27 +396,31 @@ function makeZlibTransform(createHandleFn: CreateHandle, processFlag: number, fi
         resolveWrite = undefined;
         rejectWrite = undefined;
         if (reject) {
-          reject(signal.reason ?? $makeAbortError());
+          reject(signal.reason);
         }
       };
       signal.addEventListener("abort", onAbort, { __proto__: null, once: true });
 
-      // Dispatch input to the threadpool and return a promise.
-      function processInputAsync(input: Uint8Array, flushFlag: number) {
-        const { promise, resolve, reject } = Promise.withResolvers<void>();
+      function continueInputAsync() {
+        const { promise, resolve, reject } = Promise.withResolvers<boolean>();
         resolveWrite = resolve;
         rejectWrite = reject;
+        writeAvailOutBefore = chunkSize - outOffset;
+
+        handle.write(writeFlush, writeInput, writeInOff, writeAvailIn, outBuf, outOffset, writeAvailOutBefore);
+        return promise;
+      }
+
+      // Dispatch input to the threadpool and return a promise.
+      function processInputAsync(input, flushFlag) {
         writeInput = input;
         writeFlush = flushFlag;
         writeInOff = 0;
         writeAvailIn = input.byteLength;
-        writeAvailOutBefore = chunkSize - outOffset;
 
         // Keep input alive while the threadpool references it.
         handle.buffer = input;
-
-        handle.write(flushFlag, input, 0, writeAvailIn, outBuf, outOffset, writeAvailOutBefore);
-        return promise;
+        return continueInputAsync();
       }
 
       function drainBatch() {
@@ -432,14 +443,39 @@ function makeZlibTransform(createHandleFn: CreateHandle, processFlag: number, fi
         return batch;
       }
 
+      async function* processInputBatches(input, flushFlag) {
+        let complete = await processInputAsync(input, flushFlag);
+        while (!complete) {
+          while (pendingBytes >= BATCH_HWM) {
+            yield drainBatch();
+          }
+          signal?.throwIfAborted();
+          complete = await continueInputAsync();
+        }
+      }
+
       let finalized = false;
 
       const iter = source[Symbol.asyncIterator]();
+      const nextMethod = iter.next;
+      let returnMethod;
+      try {
+        returnMethod = iter.return;
+      } catch {
+        // Ignore cleanup-method access failures.
+      }
+
+      function readNext() {
+        const result = Promise.$resolve(nextMethod.$call(iter)).$then(undefined, undefined);
+        $pokePromiseAsHandled(result);
+        return result;
+      }
+
       try {
         // Manually iterate the source so we can pre-read: calling
         // iter.next() starts the upstream read + transform
         // before we await the current compression on the threadpool.
-        let nextResult = iter.next();
+        let nextResult = readNext();
 
         while (true) {
           const { value: chunks, done } = await nextResult;
@@ -451,21 +487,25 @@ function makeZlibTransform(createHandleFn: CreateHandle, processFlag: number, fi
             // Flush signal - finalize the engine.
             if (!finalized) {
               finalized = true;
-              await processInputAsync(kEmpty, finishFlag);
+              for await (const batch of processInputBatches(kEmpty, finishFlag)) {
+                yield batch;
+              }
               while (pending.length > 0) {
                 yield drainBatch();
               }
             }
-            nextResult = iter.next();
+            nextResult = readNext();
             continue;
           }
 
           // Pre-read: start upstream I/O + transform for the NEXT batch
           // while we compress the current batch on the threadpool.
-          nextResult = iter.next();
+          nextResult = readNext();
 
           for (let i = 0; i < chunks.length; i++) {
-            await processInputAsync(chunks[i], processFlag);
+            for await (const batch of processInputBatches(chunks[i], processFlag)) {
+              yield batch;
+            }
           }
 
           if (pendingBytes >= BATCH_HWM) {
@@ -481,7 +521,9 @@ function makeZlibTransform(createHandleFn: CreateHandle, processFlag: number, fi
         // Source ended - finalize if not already done by a null signal.
         if (!finalized && !signal.aborted) {
           finalized = true;
-          await processInputAsync(kEmpty, finishFlag);
+          for await (const batch of processInputBatches(kEmpty, finishFlag)) {
+            yield batch;
+          }
           while (pending.length > 0) {
             yield drainBatch();
           }
@@ -489,12 +531,16 @@ function makeZlibTransform(createHandleFn: CreateHandle, processFlag: number, fi
       } finally {
         signal.removeEventListener("abort", onAbort);
         handle.close();
-        // Close the upstream iterator so its finally blocks run promptly
-        // rather than waiting for GC.
-        try {
-          await iter.return?.();
-        } catch {
-          /* Intentional no-op. */
+        // Do not await return(): an async generator queues it behind any
+        // outstanding next(), which is allowed to remain pending forever.
+        if (typeof returnMethod === "function") {
+          try {
+            const returned = returnMethod.$call(iter);
+            const cleanup = Promise.$resolve(returned).$then(undefined, undefined);
+            $pokePromiseAsHandled(cleanup);
+          } catch {
+            // Cleanup errors cannot replace the transform's completion.
+          }
         }
       }
     },

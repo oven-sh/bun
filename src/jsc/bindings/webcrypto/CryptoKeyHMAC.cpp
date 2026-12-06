@@ -29,7 +29,7 @@
 
 #if ENABLE(WEB_CRYPTO)
 
-#include "CryptoAlgorithmHmacKeyParams.h"
+#include "CryptoAlgorithmParameters.h"
 #include "CryptoAlgorithmRegistry.h"
 #include "ExceptionOr.h"
 #include "JsonWebKey.h"
@@ -48,23 +48,20 @@ static size_t getKeyLengthFromHash(CryptoAlgorithmIdentifier hash)
     case CryptoAlgorithmIdentifier::SHA_384:
     case CryptoAlgorithmIdentifier::SHA_512:
         return 1024;
-    case CryptoAlgorithmIdentifier::SHA3_256:
-        return 1088;
-    case CryptoAlgorithmIdentifier::SHA3_384:
-        return 832;
-    case CryptoAlgorithmIdentifier::SHA3_512:
-        return 576;
     default:
         ASSERT_NOT_REACHED();
         return 0;
     }
 }
 
-CryptoKeyHMAC::CryptoKeyHMAC(Vector<uint8_t>&& key, CryptoAlgorithmIdentifier hash, bool extractable, CryptoKeyUsageBitmap usage)
+CryptoKeyHMAC::CryptoKeyHMAC(Vector<uint8_t>&& key, size_t lengthBits, CryptoAlgorithmIdentifier hash, bool extractable, CryptoKeyUsageBitmap usage)
     : CryptoKey(CryptoAlgorithmIdentifier::HMAC, CryptoKeyType::Secret, extractable, usage)
     , m_hash(hash)
     , m_key(WTF::move(key))
+    , m_lengthBits(lengthBits)
 {
+    if (auto remainder = lengthBits % 8)
+        m_key.last() &= static_cast<uint8_t>(0xFF << (8 - remainder));
 }
 
 CryptoKeyHMAC::~CryptoKeyHMAC() = default;
@@ -76,12 +73,7 @@ RefPtr<CryptoKeyHMAC> CryptoKeyHMAC::generate(size_t lengthBits, CryptoAlgorithm
         if (!lengthBits)
             return nullptr;
     }
-    // CommonHMAC only supports key length that is a multiple of 8. Therefore, here we are a little bit different
-    // from the spec as of 11 December 2014: https://www.w3.org/TR/WebCryptoAPI/#hmac-operations
-    if (lengthBits % 8)
-        return nullptr;
-
-    return adoptRef(new CryptoKeyHMAC(randomData(lengthBits / 8), hash, extractable, usages));
+    return adoptRef(new CryptoKeyHMAC(randomData((lengthBits + 7) / 8), lengthBits, hash, extractable, usages));
 }
 
 RefPtr<CryptoKeyHMAC> CryptoKeyHMAC::importRaw(size_t lengthBits, CryptoAlgorithmIdentifier hash, Vector<uint8_t>&& keyData, bool extractable, CryptoKeyUsageBitmap usages)
@@ -89,12 +81,10 @@ RefPtr<CryptoKeyHMAC> CryptoKeyHMAC::importRaw(size_t lengthBits, CryptoAlgorith
     size_t length = keyData.size() * 8;
     if (!length)
         return nullptr;
-    // CommonHMAC only supports key length that is a multiple of 8. Therefore, here we are a little bit different
-    // from the spec as of 11 December 2014: https://www.w3.org/TR/WebCryptoAPI/#hmac-operations
-    if (lengthBits && lengthBits != length)
+    if (lengthBits && (lengthBits + 7) / 8 != keyData.size())
         return nullptr;
 
-    return adoptRef(new CryptoKeyHMAC(WTF::move(keyData), hash, extractable, usages));
+    return adoptRef(new CryptoKeyHMAC(WTF::move(keyData), lengthBits ? lengthBits : length, hash, extractable, usages));
 }
 
 JsonWebKey CryptoKeyHMAC::exportJwk() const
@@ -102,7 +92,7 @@ JsonWebKey CryptoKeyHMAC::exportJwk() const
 
     JsonWebKey result {};
     result.kty = "oct"_s;
-    result.k = Bun::base64URLEncodeToString(m_key);
+    result.k = Bun::base64URLEncodeToString(m_key, WTF::FailureAction::Report);
     result.key_ops = usages();
     result.ext = extractable();
     return result;
@@ -110,7 +100,7 @@ JsonWebKey CryptoKeyHMAC::exportJwk() const
 
 ExceptionOr<std::optional<size_t>> CryptoKeyHMAC::getKeyLength(const CryptoAlgorithmParameters& parameters)
 {
-    auto& aesParameters = downcast<CryptoAlgorithmHmacKeyParams>(parameters);
+    auto& aesParameters = std::get<CryptoAlgorithmHmacKeyParams>(parameters.dictionary);
 
     size_t result = aesParameters.length ? *(aesParameters.length) : getKeyLengthFromHash(aesParameters.hashIdentifier);
     if (result)
@@ -124,7 +114,7 @@ auto CryptoKeyHMAC::algorithm() const -> KeyAlgorithm
     CryptoHmacKeyAlgorithm result;
     result.name = CryptoAlgorithmRegistry::singleton().name(algorithmIdentifier());
     result.hash.name = CryptoAlgorithmRegistry::singleton().name(m_hash);
-    result.length = m_key.size() * 8;
+    result.length = m_lengthBits;
     return result;
 }
 

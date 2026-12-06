@@ -1158,7 +1158,7 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
       expect(missing.stdout).toMatchInlineSnapshot(`
       "error: Cannot use the configuration file <dir>/.oxlintrc.json:
       Failed to load JS plugin: eslint-plugin-that-is-not-installed
-        ResolveMessage: Cannot find module 'eslint-plugin-that-is-not-installed'"
+        Error: Cannot find module 'eslint-plugin-that-is-not-installed'"
     `);
       for (const it of [syntax, throws, nameless, missing]) expect(it.exitCode).toBe(1);
     },

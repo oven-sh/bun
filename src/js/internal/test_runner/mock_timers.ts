@@ -30,112 +30,7 @@ const FunctionPrototypeToString = Function.prototype.toString;
 // require('internal/timers').TIMEOUT_MAX in Node
 const TIMEOUT_MAX = 2 ** 31 - 1;
 
-// The PriorityQueue is a basic implementation of a binary heap that accepts
-// a custom sorting function via its constructor. This function is passed
-// the two nodes to compare, similar to the native Array#sort. Crucially
-// this enables priority queues that are based on a comparison of more than
-// just a single criteria.
-class PriorityQueue<T> {
-  #compare: (a: T, b: T) => number = (a, b) => (a as number) - (b as number);
-  #heap: any[] = [undefined, undefined];
-  #setPosition: ((node: T, pos: number) => void) | undefined;
-  #size = 0;
-
-  constructor(comparator?: (a: T, b: T) => number, setPosition?: (node: T, pos: number) => void) {
-    if (comparator !== undefined) this.#compare = comparator;
-    if (setPosition !== undefined) this.#setPosition = setPosition;
-  }
-
-  insert(value: T) {
-    const heap = this.#heap;
-    const pos = ++this.#size;
-    heap[pos] = value;
-
-    this.percolateUp(pos);
-  }
-
-  peek(): T | undefined {
-    return this.#heap[1];
-  }
-
-  peekBottom(): T | undefined {
-    return this.#heap[this.#size];
-  }
-
-  percolateDown(pos: number) {
-    const compare = this.#compare;
-    const setPosition = this.#setPosition;
-    const hasSetPosition = setPosition !== undefined;
-    const heap = this.#heap;
-    const size = this.#size;
-    const hsize = size >> 1;
-    const item = heap[pos];
-
-    while (pos <= hsize) {
-      let child = pos << 1;
-      const nextChild = child + 1;
-      let childItem = heap[child];
-
-      if (nextChild <= size && compare(heap[nextChild], childItem) < 0) {
-        child = nextChild;
-        childItem = heap[nextChild];
-      }
-
-      if (compare(item, childItem) <= 0) break;
-
-      if (hasSetPosition) setPosition(childItem, pos);
-
-      heap[pos] = childItem;
-      pos = child;
-    }
-
-    heap[pos] = item;
-    if (hasSetPosition) setPosition(item, pos);
-  }
-
-  percolateUp(pos: number) {
-    const heap = this.#heap;
-    const compare = this.#compare;
-    const setPosition = this.#setPosition;
-    const hasSetPosition = setPosition !== undefined;
-    const item = heap[pos];
-
-    while (pos > 1) {
-      const parent = pos >> 1;
-      const parentItem = heap[parent];
-      if (compare(parentItem, item) <= 0) break;
-      heap[pos] = parentItem;
-      if (hasSetPosition) setPosition(parentItem, pos);
-      pos = parent;
-    }
-
-    heap[pos] = item;
-    if (hasSetPosition) setPosition(item, pos);
-  }
-
-  removeAt(pos: number) {
-    const heap = this.#heap;
-    let size = this.#size;
-    heap[pos] = heap[size];
-    heap[size] = undefined;
-    size = --this.#size;
-
-    if (size > 0 && pos <= size) {
-      if (pos > 1 && this.#compare(heap[pos >> 1], heap[pos]) > 0) this.percolateUp(pos);
-      else this.percolateDown(pos);
-    }
-  }
-
-  shift(): T | undefined {
-    const heap = this.#heap;
-    const value = heap[1];
-    if (value === undefined) return;
-
-    this.removeAt(1);
-
-    return value;
-  }
-}
+const PriorityQueue = require("internal/priority_queue");
 
 function validateStringArray(value: string[], name: string) {
   validateArray(value, name);
@@ -324,7 +219,7 @@ class MockTimers {
   }
 
   #restoreOriginalAbortSignalTimeout() {
-    Object.defineProperty(AbortSignal, "timeout", this.#realAbortSignalTimeout);
+    Object.defineProperty(AbortSignal, "timeout", Object.setPrototypeOf(this.#realAbortSignalTimeout, null));
   }
 
   #createTimer(isInterval: boolean, callback: TimerCallback, delay: number, ...args: unknown[]) {
@@ -623,7 +518,7 @@ class MockTimers {
             this.#setImmediatePromisified.bind(this);
         },
         "Date": () => {
-          this.#nativeDateDescriptor = Object.getOwnPropertyDescriptor(globalThis, "Date");
+          this.#nativeDateDescriptor = Object.setPrototypeOf(Object.getOwnPropertyDescriptor(globalThis, "Date"), null);
           (globalThis as { Date: unknown }).Date = this.#createDate();
         },
         "AbortSignal.timeout": () => {
@@ -634,7 +529,7 @@ class MockTimers {
             __proto__: null,
             configurable: true,
             writable: true,
-            value: function value(delay) {
+            value: function timeout(delay) {
               validateUint32(delay, "delay", false);
               const controller = new AbortController();
               // Don't keep an unused binding to the timer; mock tick controls it

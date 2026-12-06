@@ -216,9 +216,12 @@ static String encodeParamValue(const StringView& value)
     return makeString('"', escapeQuoteOrBackslash(value), '"');
 }
 
+enum class OnInvalidSyntax : bool { ReturnNull,
+    Throw };
+
 // Helper to parse type/subtype
 // Returns {type, subtype, parameters_start_index} or throws on error
-static std::tuple<String, String, size_t> parseTypeAndSubtype(JSGlobalObject* globalObject, GCOwnedDataScope<StringView>& input)
+static std::tuple<String, String, size_t> parseTypeAndSubtype(JSGlobalObject* globalObject, GCOwnedDataScope<StringView>& input, OnInvalidSyntax onInvalidSyntax)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -231,14 +234,16 @@ static std::tuple<String, String, size_t> parseTypeAndSubtype(JSGlobalObject* gl
     if (typeEnd == notFound) {
         StringView remaining = input->substring(position);
         int invalidTypeIndex = findFirstInvalidHTTPTokenChar(remaining);
-        Bun::ERR::INVALID_MIME_SYNTAX(scope, globalObject, "type"_s, input->toString(), invalidTypeIndex);
+        if (onInvalidSyntax == OnInvalidSyntax::Throw)
+            Bun::ERR::INVALID_MIME_SYNTAX(scope, globalObject, "type"_s, input->toString(), invalidTypeIndex);
         return {};
     }
 
     StringView typeView = input->substring(position, typeEnd - position);
     int invalidTypeIndex = findFirstInvalidHTTPTokenChar(typeView);
     if (typeView.isEmpty() || invalidTypeIndex != -1) {
-        Bun::ERR::INVALID_MIME_SYNTAX(scope, globalObject, "type"_s, input->toString(), invalidTypeIndex);
+        if (onInvalidSyntax == OnInvalidSyntax::Throw)
+            Bun::ERR::INVALID_MIME_SYNTAX(scope, globalObject, "type"_s, input->toString(), invalidTypeIndex);
         return {};
     }
     String type = typeView.convertToASCIILowercase();
@@ -263,7 +268,8 @@ static std::tuple<String, String, size_t> parseTypeAndSubtype(JSGlobalObject* gl
 
     int invalidSubtypeIndex = findFirstInvalidHTTPTokenChar(subtypeView);
     if (subtypeView.isEmpty() || invalidSubtypeIndex != -1) {
-        Bun::ERR::INVALID_MIME_SYNTAX(scope, globalObject, "subtype"_s, input->toString(), invalidSubtypeIndex);
+        if (onInvalidSyntax == OnInvalidSyntax::Throw)
+            Bun::ERR::INVALID_MIME_SYNTAX(scope, globalObject, "subtype"_s, input->toString(), invalidSubtypeIndex);
         return {};
     }
     String subtype = subtypeView.convertToASCIILowercase();
@@ -540,6 +546,41 @@ JSC_DEFINE_HOST_FUNCTION(callMIMEType, (JSGlobalObject * globalObject, CallFrame
     return throwVMError(globalObject, scope, createNotAConstructorError(globalObject, callFrame->jsCallee()));
 }
 
+static EncodedJSValue createMIMEType(JSGlobalObject* globalObject, Structure* structure, JSString* jsInputString, OnInvalidSyntax onInvalidSyntax)
+{
+    JSC::VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* zigGlobalObject = defaultGlobalObject(globalObject);
+
+    auto inputString = jsInputString->view(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    // 2. Parse type and subtype
+    String type, subtype;
+    size_t paramsStartIndex;
+    std::tie(type, subtype, paramsStartIndex) = parseTypeAndSubtype(globalObject, inputString, onInvalidSyntax);
+    RETURN_IF_EXCEPTION(scope, {}); // Check if parseTypeAndSubtype threw
+    if (type.isNull())
+        return JSC::JSValue::encode(jsNull());
+
+    // 3. Create and parse parameters
+    // We need the structure for JSMIMEParams to create the map and the instance
+    JSC::Structure* paramsStructure = zigGlobalObject->m_JSMIMEParamsClassStructure.get(zigGlobalObject);
+    JSMap* paramsMap = JSMap::create(vm, globalObject->mapStructure());
+    RETURN_IF_EXCEPTION(scope, {}); // OOM check for map
+
+    auto paramsStringView = inputString->substring(paramsStartIndex);
+    parseMIMEParamsString(globalObject, paramsMap, paramsStringView);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    JSMIMEParams* paramsInstance = JSMIMEParams::create(vm, paramsStructure, paramsMap);
+
+    // 4. Create the JSMIMEType instance
+    JSMIMEType* instance = JSMIMEType::create(vm, structure, WTF::move(type), WTF::move(subtype), paramsInstance);
+
+    return JSC::JSValue::encode(instance);
+}
+
 JSC_DEFINE_HOST_FUNCTION(constructMIMEType, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     JSC::VM& vm = globalObject->vm();
@@ -561,35 +602,20 @@ JSC_DEFINE_HOST_FUNCTION(constructMIMEType, (JSGlobalObject * globalObject, Call
         RETURN_IF_EXCEPTION(scope, {});
     }
 
-    // 1. Get input string
-    JSValue inputArg = callFrame->argument(0);
-    auto* jsInputString = inputArg.toString(globalObject);
+    auto* jsInputString = callFrame->argument(0).toString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    auto inputString = jsInputString->view(globalObject);
+    if (!callFrame->argument(1).isUndefinedOrNull())
+        return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_ILLEGAL_CONSTRUCTOR, "Illegal constructor"_s);
+    RELEASE_AND_RETURN(scope, createMIMEType(globalObject, structure, jsInputString, OnInvalidSyntax::Throw));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsMIMETypeConstructorFuncParse, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    auto* zigGlobalObject = defaultGlobalObject(globalObject);
+    auto* jsInputString = callFrame->argument(0).toString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-
-    // 2. Parse type and subtype
-    String type, subtype;
-    size_t paramsStartIndex;
-    std::tie(type, subtype, paramsStartIndex) = parseTypeAndSubtype(globalObject, inputString);
-    RETURN_IF_EXCEPTION(scope, {}); // Check if parseTypeAndSubtype threw
-
-    // 3. Create and parse parameters
-    // We need the structure for JSMIMEParams to create the map and the instance
-    JSC::Structure* paramsStructure = zigGlobalObject->m_JSMIMEParamsClassStructure.get(zigGlobalObject);
-    JSMap* paramsMap = JSMap::create(vm, globalObject->mapStructure());
-    RETURN_IF_EXCEPTION(scope, {}); // OOM check for map
-
-    auto paramsStringView = inputString->substring(paramsStartIndex);
-    parseMIMEParamsString(globalObject, paramsMap, paramsStringView);
-    RETURN_IF_EXCEPTION(scope, {});
-
-    JSMIMEParams* paramsInstance = JSMIMEParams::create(vm, paramsStructure, paramsMap);
-
-    // 4. Create the JSMIMEType instance
-    JSMIMEType* instance = JSMIMEType::create(vm, structure, WTF::move(type), WTF::move(subtype), paramsInstance);
-
-    return JSC::JSValue::encode(instance);
+    RELEASE_AND_RETURN(scope, createMIMEType(globalObject, zigGlobalObject->m_JSMIMETypeClassStructure.get(zigGlobalObject), jsInputString, OnInvalidSyntax::ReturnNull));
 }
 
 void JSMIMETypeConstructor::finishCreation(VM& vm, JSObject* prototype)
@@ -615,6 +641,8 @@ void setupJSMIMETypeClassStructure(LazyClassStructure::Initializer& init)
 
     // Create Instance Structure
     auto* instanceStructure = JSMIMEType::createStructure(vm, globalObject, prototype);
+
+    constructor->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "parse"_s), 1, jsMIMETypeConstructorFuncParse, ImplementationVisibility::Public, NoIntrinsic, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
     init.setPrototype(prototype);
     init.setStructure(instanceStructure);

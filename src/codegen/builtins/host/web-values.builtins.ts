@@ -149,7 +149,7 @@ const newHeaders = b.instance("Headers").fresh;
 
 // blob.cpp toJS(): a Blob of a form is handed out as a File: the very object that was appended, while that object lives, or one that
 // native code makes at the first read and hands out again at the later ones.
-const makesFiles = [...readsState, b.createdIn(b.instance("Blob").fresh, b.nativeCell(filesOfFormsCell))];
+const makesFiles = [...readsState, b.createdIn(b.instance("File").fresh, b.nativeCell(filesOfFormsCell))];
 const handsOutFiles = [...makesFiles, b.returnedFrom(filesOfFormsCell)];
 const formRead = { uses: { this: handsOutFiles }, reads: externalState } satisfies Partial<b.SignatureOptions>;
 const valueOfForm = b.union(b.string, b.instance("Blob"));
@@ -643,6 +643,14 @@ export default b.declarations(
     },
     fatal: decoderFlag,
     ignoreBOM: decoderFlag,
+    "@@@nodejs.util.inspect.custom": {
+      ...operandCodeOnly,
+      args: { depth: b.any.optional, options: b.any.optional },
+      returns: b.string,
+      throws: true,
+      uses: { this: readsState, depth: b.inspected, options: membersInspected("colors", "showHidden") },
+      implementation: b.hostCall,
+    },
   }),
 
   b.class("TextEncoder", {
@@ -683,6 +691,16 @@ export default b.declarations(
           uses: { this: b.inspected, source: convertedToCharacters, destination: changesState },
         },
       ],
+      // Below depth 0 it answers with the receiver, whatever that is.
+      "@@@nodejs.util.inspect.custom": {
+        this: b.any,
+        args: { depth: b.any.optional },
+        returns: b.union(b.operand("this"), b.instance("Object")),
+        capability: "heap",
+        throws: true,
+        uses: { this: [b.returned], depth: b.inspected },
+        implementation: b.hostCall,
+      },
     },
   }),
 

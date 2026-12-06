@@ -1,5 +1,6 @@
 #include "blob.h"
 #include "GeneratedBlob.h"
+#include "JSDOMFile.h"
 
 extern "C" void Blob__setAsFile(void* impl, const BunString* filename);
 
@@ -15,7 +16,7 @@ JSC::JSValue toJS(JSC::JSGlobalObject* lexicalGlobalObject, JSDOMGlobalObject* g
     BunString filename = Bun::toString(impl.fileName());
     Blob__setAsFile(impl.impl(), &filename);
 
-    JSC::JSValue value = Bun::Bindgen::createWrapper<JSBlob>(lexicalGlobalObject, Blob__dupe(impl.impl()));
+    JSC::JSValue value = Bun::JSFile::create(lexicalGlobalObject, Blob__dupe(impl.impl()));
     if (value && value.isObject())
         impl.setWrapper(asObject(value));
     return value;

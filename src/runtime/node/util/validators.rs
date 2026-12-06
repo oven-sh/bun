@@ -42,6 +42,70 @@ pub(crate) fn throw_err_invalid_arg_type(
     )
 }
 
+fn kind_of_name(name: &str) -> &'static str {
+    match bun_core::strings::contains_char(name.as_bytes(), b'.') {
+        true => "property",
+        false => "argument",
+    }
+}
+
+/// `ERR_INVALID_ARG_TYPE` in the words of Node.js. `expected` is what follows "must be".
+#[cold]
+pub(crate) fn invalid_arg_type(
+    global_this: &JSGlobalObject,
+    name: &str,
+    expected: &str,
+    value: JSValue,
+) -> JsError {
+    match JSGlobalObject::determine_specific_type(global_this, value) {
+        Ok(received) => throw_err_invalid_arg_type_with_message(
+            global_this,
+            format_args!(
+                "The \"{name}\" {} must be {expected}. Received {received}",
+                kind_of_name(name)
+            ),
+        ),
+        Err(err) => err,
+    }
+}
+
+/// `ERR_INVALID_ARG_VALUE` in the words of Node.js.
+#[cold]
+pub(crate) fn invalid_arg_value(
+    global_this: &JSGlobalObject,
+    name: &str,
+    value: JSValue,
+    reason: &str,
+) -> JsError {
+    match JSGlobalObject::inspect_for_error_message(global_this, value) {
+        Ok(received) => throw_err_invalid_arg_value(
+            global_this,
+            format_args!(
+                "The {} '{name}' {reason}. Received {received}",
+                kind_of_name(name)
+            ),
+        ),
+        Err(err) => err,
+    }
+}
+
+/// `validateArray(value, name)`, then `value.length`.
+pub(crate) fn length_of_array(
+    global_this: &JSGlobalObject,
+    value: JSValue,
+    name: &str,
+) -> JsResult<u32> {
+    if !value.is_array_or_proxy_of_one() {
+        return Err(invalid_arg_type(
+            global_this,
+            name,
+            "an instance of Array",
+            value,
+        ));
+    }
+    Ok(value.get_length(global_this)? as u32)
+}
+
 #[cold]
 fn throw_range_error(global_this: &JSGlobalObject, args: fmt::Arguments<'_>) -> JsError {
     global_this.err(jsc::ErrorCode::OUT_OF_RANGE, args).throw()

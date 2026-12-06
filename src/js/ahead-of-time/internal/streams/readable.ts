@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 187149b53a9f2817dfa45fdb83095da5cf50ca1a44dfe0a8bc21c06681f11625.
+// Written against that file with the SHA-256 7f226e2f72b63ea02350e5046c91592006d33aaef08d0a0781df08c4c03da2df.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -80,6 +80,8 @@ const enum Flag {
   HasPaused = 1 << 25,
   Paused = 1 << 26,
   DataListening = 1 << 27,
+  EndScheduled = 1 << 28,
+  EofReadablePending = 1 << 29,
 }
 
 const enum WritableFlag {
@@ -298,6 +300,10 @@ function Readable(this: $Node.Readable, options?: $Node.ReadableOptions): void {
     new.target !== undefined &&
     $isPlainHeirOf(this, Readable)
   ) {
+    if (shared.domainHooks.bindEmitter !== undefined) {
+      ("unlikely");
+      shared.domainHooks.bindEmitter(this);
+    }
     if (this._events === undefined || this._events === ($getPrototypeOf(this) as any)._events) {
       ("unlikely");
       this._events = Object.create(null);
@@ -837,7 +843,7 @@ function read(this: $Node.Readable, state: ReadableState, n: number) {
     ) {
       decided: {
         let flags = held | 0;
-        if (n !== 0) flags &= ~Flag.EmittedReadable;
+        if (n !== 0) flags &= ~(Flag.EmittedReadable | Flag.EofReadablePending);
         else if (
           (flags & Flag.NeedReadable) !== 0 &&
           ((mark !== 0 ? length >= mark : length > 0) || (flags & Flag.Ended) !== 0)
@@ -892,7 +898,7 @@ function read(this: $Node.Readable, state: ReadableState, n: number) {
     state.highWaterMark = computeNewHighWaterMark(n);
   }
 
-  if (n !== 0) state[kState] &= ~Flag.EmittedReadable;
+  if (n !== 0) state[kState] &= ~(Flag.EmittedReadable | Flag.EofReadablePending);
 
   // If we're doing read(0) to trigger a readable event, but we
   // already have a bunch of data in the buffer, then just trigger
@@ -1055,7 +1061,12 @@ function onEofChunk(stream: $Node.Readable, state: ReadableState): void {
     // If we are sync, wait until next tick to emit the data.
     // Otherwise we risk emitting data in the flow()
     // the readable code triggers during a read() call.
-    emitReadable(stream);
+    if ((state[kState] & (Flag.Flowing | Flag.NeedReadable)) !== 0 || stream.listenerCount("readable") > 0) {
+      emitReadable(stream);
+    } else {
+      // Nobody is observing: a 'readable' listener attached later gets the event (Readable.prototype.on).
+      state[kState] |= Flag.EofReadablePending;
+    }
   } else {
     // Emit 'readable' now to make sure it gets picked up.
     state[kState] &= ~Flag.NeedReadable;
@@ -1226,7 +1237,14 @@ Readable.prototype.pipe = function (this: $Node.Readable, destination: $Node.Str
     // flowing again.
     // So, if this is awaiting a drain, then we just call it now.
     // If we don't know, then assume that we are waiting for one.
-    if (ondrain && state.awaitDrainWriters && (!dest._writableState || dest._writableState.needDrain)) ondrain();
+    // nodejs/node#64310 removed the needDrain test. A destroyed source keeps it: Bun's resume() still runs on one.
+    if (
+      ondrain &&
+      state.awaitDrainWriters &&
+      ((state[kState] & Flag.Destroyed) === 0 || !dest._writableState || dest._writableState.needDrain)
+    ) {
+      ondrain();
+    }
   }
 
   function pause() {
@@ -1427,8 +1445,14 @@ Readable.prototype.on = function (this: $Node.Readable, ev: $Node.EventName, fn:
       $debug("on readable");
       if (state.length) {
         emitReadable(this);
-      } else if ((state[kState] & Flag.Reading) === 0) {
-        queueTick1(nReadingNextTick, this);
+      } else {
+        if ((state[kState] & Flag.EofReadablePending) !== 0) {
+          state[kState] &= ~Flag.EofReadablePending;
+          emitReadable(this);
+        }
+        if ((state[kState] & Flag.Reading) === 0) {
+          queueTick1(nReadingNextTick, this);
+        }
       }
     }
   }
@@ -1520,12 +1544,9 @@ function nReadingNextTick(self: $Node.Readable) {
 const resumingMethod = (Readable.prototype.resume = function (this: $Node.Readable) {
   const state: ReadableState =
     IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(this, Readable) ? this._readableState : this._readableState;
-  // Node 26 (nodejs/node#62557) early-returns on Flag.Destroyed. We narrow it to Flag.Destroyed && Flag.EndEmitted: fd-slicer-style readables set `destroyed` right
-  // before push(null), and the full guard strands their buffered tail when a
-  // piped dest drains (yauzl/extract-zip). Once 'end' has fired there is
-  // nothing left to flush, so becoming a no-op restores readableFlowing /
-  // isPaused() parity for consumers that resume() past EOF (Readable.toWeb).
-  if ((state[kState] & (Flag.Destroyed | Flag.EndEmitted)) === (Flag.Destroyed | Flag.EndEmitted)) {
+  // Node returns for any destroyed stream (nodejs/node#62557). fd-slicer (yauzl, extract-zip) assigns `destroyed`
+  // before push(null) without closing, and its buffered tail must still flow.
+  if ((state[kState] & Flag.Destroyed) !== 0 && (state[kState] & (Flag.Closed | Flag.EndEmitted)) !== 0) {
     return this;
   }
   if ((state[kState] & Flag.Flowing) === 0) {
@@ -1664,7 +1685,7 @@ Readable.prototype.wrap = function (this: $Node.Readable, stream: $Node.LegacyRe
 
   // Proxy all the other methods. Important when wrapping filters and duplexes.
   const streamKeys = ObjectKeys(stream);
-  for (let j = 1; j < streamKeys.length; j++) {
+  for (let j = 0; j < streamKeys.length; j++) {
     const i = streamKeys[j];
     if (this[i] === undefined && typeof stream[i] === "function") {
       this[i] = (stream[i] as (...args: unknown[]) => unknown).bind(stream);
@@ -2160,14 +2181,16 @@ function endReadable(stream: $Node.Readable) {
   const state: ReadableState = IS_COMPILED_AHEAD_OF_TIME ? stateOf(stream) : stream._readableState;
 
   $debug("endReadable");
-  if ((state[kState] & Flag.EndEmitted) === 0) {
-    state[kState] |= Flag.Ended;
+  if ((state[kState] & (Flag.EndEmitted | Flag.EndScheduled)) === 0) {
+    state[kState] |= Flag.Ended | Flag.EndScheduled;
     queueTick2(endReadableNT, state, stream);
   }
 }
 
 function endReadableNT(state: ReadableState, stream: $Node.Readable): void {
   $debug("endReadableNT");
+
+  state[kState] &= ~Flag.EndScheduled;
 
   // Check that we didn't get one last unshift.
   if ((state[kState] & (Flag.Errored | Flag.CloseEmitted | Flag.EndEmitted)) === 0 && state.length === 0) {

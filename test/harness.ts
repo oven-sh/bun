@@ -742,7 +742,6 @@ const isHeldByEndingProcess = (error: any) => isWindows && (error?.code === "EBU
 
 class DisposableString extends String {
   [Symbol.dispose]() {
-    // `rmSync` does not act on `maxRetries`.
     const deadline = Date.now() + 5000;
     while (true) {
       try {
@@ -912,7 +911,7 @@ export function unprivilegedSpawnOptions(dir: string): { uid?: number; gid?: num
   try {
     fs.chownSync(dir, NOBODY, NOBODY);
     for (const entry of fs.readdirSync(dir, { recursive: true, encoding: "utf8" })) {
-      fs.lchownSync(join(dir, entry), NOBODY, NOBODY);
+      fs.lchownSync(join(String(dir), entry), NOBODY, NOBODY);
     }
     const tmp = fs.realpathSync(temporaryFolderThatInstalls());
     for (let parent = dirname(fs.realpathSync(dir)); parent !== dirname(parent); parent = dirname(parent)) {
@@ -2262,8 +2261,9 @@ export function assertManifestsPopulated(absCachePath: string, registryUrl: stri
 // Bun.gc would take the async path, whose conservative scan can land on a
 // stack state that pins dead objects forever under gc()-polling loops.
 Object.defineProperty(globalThis, "gc", {
-  value: function gc(force = true) {
-    return Bun.gc(force);
+  value: function gc(force: boolean | { execution?: string } = true) {
+    if (typeof force === "object" && force?.execution === "async") return Promise.resolve(void Bun.gc(true));
+    return Bun.gc(!!force);
   },
   writable: true,
   enumerable: false,

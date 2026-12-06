@@ -18,14 +18,10 @@ function checkSupportReusePort() {
 }
 
 function hasMultiLocalhost() {
-  // Bun has no process.binding('tcp_wrap'); without a synchronous bind probe, report false so
-  // multi-localhost tests skip (node skips them on most platforms too).
+  // Bun has no TCP handle class. This binds as synchronously.
   try {
-    const { TCP, constants: TCPConstants } = process.binding('tcp_wrap');
-    const t = new TCP(TCPConstants.SOCKET);
-    const ret = t.bind('127.0.0.2', 0);
-    t.close();
-    return ret === 0;
+    new net.BoundSocket({ host: '127.0.0.2' }).close();
+    return true;
   } catch {
     return false;
   }

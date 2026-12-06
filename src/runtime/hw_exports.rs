@@ -16,7 +16,7 @@
 //!       → `src/runtime/webview/ChromeProcess.rs`
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
-use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::virtual_machine::{AsyncHooksEvent, VirtualMachine};
 use bun_jsc::{JSGlobalObject, JSInternalPromise, JSValue, StringJsc as _, ZigStackFrame};
 
 // ─── VirtualMachine ──────────────────────────────────────────────────────────
@@ -48,7 +48,7 @@ pub(crate) fn log_unhandled_exception(exception: JSValue) {
     VirtualMachine::get().run_error_handler(exception, None);
 }
 
-/// `export fn Bun__remapStackFramePositions(vm, frames, frames_count)` —
+/// `export fn Bun__remapStackFramePositions(vm, frames, frames_count, space)` —
 /// **may run on the heap-collector thread** (see oven-sh/bun#17087); the
 /// underlying method serializes on `remap_stack_frames_mutex`.
 ///
@@ -59,6 +59,7 @@ pub(crate) fn remap_stack_frame_positions(
     vm: &VirtualMachine,
     frames: *mut ZigStackFrame<'_>,
     frames_count: usize,
+    space: bun_jsc::saved_source_map::PositionSpace,
 ) {
     // The collector thread is not otherwise a Bun thread: give it the per-thread output source a source-map warning writes
     // through and the stack bound the map parser's recursion guard reads (idempotent), and flush what it wrote, since
@@ -66,7 +67,10 @@ pub(crate) fn remap_stack_frame_positions(
     let on_js_thread = VirtualMachine::is_loaded();
     bun_core::output::Source::configure_thread();
     // SAFETY: `frames[..frames_count]` is a live C++ array that only this call touches.
-    vm.remap_stack_frame_positions(unsafe { bun_core::ffi::slice_mut(frames, frames_count) });
+    vm.remap_stack_frame_positions(
+        unsafe { bun_core::ffi::slice_mut(frames, frames_count) },
+        space,
+    );
     if !on_js_thread {
         bun_core::output::flush();
     }
@@ -134,17 +138,92 @@ pub(crate) fn note_commonjs_evaluation(this: &VirtualMachine, specifier: JSValue
     if this.entry_point_result.evaluated_as_cjs.get() {
         return;
     }
-    let Some(main) = this.main() else {
-        return;
-    };
-    let global = this.global();
-    // A failed conversion just skips the note; must never panic at an FFI
-    // boundary.
-    let Ok(specifier_str) = bun_core::String::from_js(specifier, global) else {
-        return;
-    };
-    if specifier_str.eql_utf8(main) {
+    if is_main(this, specifier) {
         this.entry_point_result.evaluated_as_cjs.set(true);
+        this.entry_point_result.is_running_as_cjs.set(true);
+        this.emit_async_hooks_event(AsyncHooksEvent::EntryPointStart, JSValue::UNDEFINED);
+    }
+}
+
+// HOST_EXPORT(Bun__VM__didEvaluateCommonJSModule, c)
+pub(crate) fn did_evaluate_commonjs_module(
+    this: &VirtualMachine,
+    specifier: JSValue,
+    threw: bool,
+) -> bool {
+    let is_entry_point =
+        this.entry_point_result.is_running_as_cjs.get() && is_main(this, specifier);
+    if is_entry_point {
+        this.entry_point_result.is_running_as_cjs.set(false);
+        this.emit_async_hooks_event(AsyncHooksEvent::EntryPointEnd, JSValue::from(threw));
+    }
+    is_entry_point
+}
+
+// HOST_EXPORT(Bun__VM__startEmittingAsyncHooksEvents, c)
+pub(crate) fn start_emitting_async_hooks_events(this: &VirtualMachine) -> bool {
+    this.emits_async_hooks_events.set(true);
+    this.entry_point_result.is_running_as_cjs.get()
+}
+
+fn is_main(this: &VirtualMachine, specifier: JSValue) -> bool {
+    // A failed conversion must never panic at an FFI boundary.
+    this.main().is_some_and(|main| {
+        bun_core::String::from_js(specifier, this.global()).is_ok_and(|specifier| {
+            specifier.eql_utf8(main)
+                || (crate::cli::node_options::is_node()
+                    && specifier.eql(this.main_resolved_path.get()))
+        })
+    })
+}
+
+/// A handler gets what the CommonJS entry point threw ahead of the ticks and microtasks it queued, as in
+/// Node. False: the file keeps its error, and the promise of the entry point rejects with it.
+// HOST_EXPORT(Bun__VM__reportThrowOfCommonJSEntryPoint, c)
+pub(crate) fn report_throw_of_commonjs_entry_point(
+    this: &VirtualMachine,
+    specifier: JSValue,
+    exception: JSValue,
+) -> bool {
+    this.entry_point_result.is_running_as_cjs.get()
+        && is_main(this, specifier)
+        && report_throw_of_entry_point(this, exception)
+}
+
+// HOST_EXPORT(Bun__VM__reportThrowOfCompiledEntryPoint, c)
+pub(crate) fn report_throw_of_entry_point(this: &VirtualMachine, exception: JSValue) -> bool {
+    let global = this.global();
+    // A worker without one stops here, ahead of them too, and so does `node`.
+    if bun_jsc::virtual_machine::isBunTest.load(core::sync::atomic::Ordering::Relaxed)
+        || (this.worker_ref().is_none()
+            && !this.uncaught_exception_exits_like_node()
+            && !this.has_uncaught_exception_handler(global, true))
+    {
+        return false;
+    }
+    if crate::cli::node_options::is_node() {
+        let _ = this.uncaught_exception_of_entry_point(global, exception);
+        return true;
+    }
+    let result = &this.entry_point_result;
+    result.throw_being_reported.set(Some(exception));
+    let handled = this.uncaught_exception_of_entry_point(global, exception);
+    result.throw_being_reported.set(None);
+    result.throw_was_handled.set(Some(handled));
+    this.pending_internal_promise_reported_at
+        .set(this.hot_reload_counter.get());
+    false
+}
+
+/// The loader learns of the error behind the handler, which may require the entry point.
+// HOST_EXPORT(Bun__VM__throwOfEntryPointBeingReported, c)
+pub(crate) fn throw_of_entry_point_being_reported(
+    this: &VirtualMachine,
+    specifier: JSValue,
+) -> JSValue {
+    match this.entry_point_result.throw_being_reported.get() {
+        Some(exception) if is_main(this, specifier) => exception,
+        _ => JSValue::ZERO,
     }
 }
 

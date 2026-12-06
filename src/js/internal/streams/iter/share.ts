@@ -9,37 +9,37 @@ const { shareProtocol, shareSyncProtocol } = require("internal/streams/iter/type
 
 const { from, fromSync, isAsyncIterable, isSyncIterable } = require("internal/streams/iter/from");
 
-const { pull: pullWithTransforms, pullSync: pullSyncWithTransforms } = require("internal/streams/iter/pull");
+const { pullSync: pullSyncWithTransforms, pullWithConsumerCleanup } = require("internal/streams/iter/pull");
 
 const {
-  kMultiConsumerDefaultHWM,
-  clampHWM,
+  kMultiConsumerDefaultBudget,
+  createBatchEntry,
+  getProtocolMethod,
   getMinCursor,
-  hasProtocol,
   onSignalAbort,
-  wrapError,
   parsePullArgs,
-  validateBackpressure,
+  splitBatchEntry,
+  validateBatchEntry,
+  validateBudget,
 } = require("internal/streams/iter/utils");
+const { converters } = require("internal/streams/iter/webidl");
 
 const { RingBuffer } = require("internal/streams/iter/ringbuffer");
 
-const { validateAbortSignal, validateInteger, validateObject } = require("internal/validators");
+type BatchEntry = import("internal/streams/iter/types").BatchEntry;
+type StreamOptions = import("internal/streams/iter/types").StreamOptions;
 
 // =============================================================================
 // Async Share Implementation
 // =============================================================================
 
-interface ShareOptions {
-  __proto__?: null;
-  highWaterMark?: number;
-  backpressure?: string;
-  signal?: AbortSignal;
-}
+const kNoShareError = Symbol("kNoShareError");
+const kShareCancelled = Symbol("kShareCancelled");
+const kSetFactorySignal = Symbol("kSetFactorySignal");
 
 interface ResolvedShareOptions {
   __proto__?: null;
-  highWaterMark: number;
+  budget: number;
   backpressure: string;
   signal?: AbortSignal;
 }
@@ -50,12 +50,15 @@ interface ShareIteratorResult {
   value: unknown;
 }
 
-interface ShareConsumerState {
-  __proto__?: null;
+interface SyncShareConsumerState {
   cursor: number;
+  detached: boolean;
+  error: unknown;
+}
+
+interface ShareConsumerState extends SyncShareConsumerState {
   resolve: ((result: ShareIteratorResult) => void) | null;
   reject: ((reason: unknown) => void) | null;
-  detached: boolean;
   pendingNext: Promise<unknown>;
 }
 
@@ -65,62 +68,89 @@ interface ShareSourceIterator {
   return?(): Promise<IteratorResult<unknown>>;
 }
 
-interface SyncShareConsumerState {
-  __proto__?: null;
-  cursor: number;
-  detached: boolean;
+function throwIfShareError(error: unknown) {
+  if (error !== kNoShareError) throw error;
 }
 
 class ShareImpl {
   #source: AsyncIterable<unknown> | Iterable<unknown>;
   #options: ResolvedShareOptions;
-  #buffer = new RingBuffer();
+  #buffer = new RingBuffer<BatchEntry>();
   #bufferStart = 0;
   #consumers = new Set<ShareConsumerState>();
   #sourceIterator: ShareSourceIterator | null = null;
   #sourceExhausted = false;
-  #sourceError: unknown = null;
+  #sourceError: unknown = kNoShareError;
   #cancelled = false;
   #pulling = false;
-  #pullWaiters: (() => void)[] = [];
+  #pullWaiters: Array<() => void> = [];
+  #cancelPromise;
+  #resolveCancel;
+  #cancelError: unknown = kNoShareError;
   #cachedMinCursor = 0;
   #cachedMinCursorConsumers = 0;
+  #abortHandler;
+  /** Cumulative byte size of buffered entries */
+  #bufferedBytes = 0;
 
   constructor(source, options: ResolvedShareOptions) {
     this.#source = source;
     this.#options = options;
+    const { promise, resolve } = Promise.withResolvers();
+    this.#cancelPromise = promise;
+    this.#resolveCancel = resolve;
   }
 
   get consumerCount() {
     return this.#consumers.size;
   }
 
-  get bufferSize() {
-    return this.#buffer.length;
+  [kSetFactorySignal](signal) {
+    this.#abortHandler = () => this.cancel(signal.reason);
+    onSignalAbort(signal, this.#abortHandler);
   }
 
   pull(...args) {
-    const { transforms, options } = parsePullArgs(args);
+    const parsed = parsePullArgs(args);
+    const { transforms } = parsed;
+    const options = converters.PullOptions(parsed.options, {
+      __proto__: null,
+      context: "options",
+    });
+    const { signal } = options;
+
+    // Avoid registering a consumer that the pre-aborted pipeline will never
+    // read or detach.
+    if (signal?.aborted) {
+      return {
+        __proto__: null,
+        // eslint-disable-next-line require-yield
+        async *[Symbol.asyncIterator]() {
+          throw signal.reason;
+        },
+      };
+    }
+
     const rawConsumer = this.#createRawConsumer();
 
-    if (transforms.length > 0) {
-      if (options) {
-        return pullWithTransforms(rawConsumer, ...transforms, options);
-      }
-      return pullWithTransforms(rawConsumer, ...transforms);
+    if (transforms.length > 0 || signal) {
+      return pullWithConsumerCleanup(rawConsumer, transforms, signal);
     }
     return rawConsumer;
   }
 
   #createRawConsumer() {
-    const state: ShareConsumerState = {
-      __proto__: null,
-      cursor: this.#bufferStart,
-      resolve: null,
-      reject: null,
-      detached: false,
-      pendingNext: Promise.resolve(),
-    };
+    const state = Object.setPrototypeOf(
+      {
+        cursor: this.#bufferStart,
+        resolve: null,
+        reject: null,
+        detached: false,
+        error: kNoShareError,
+        pendingNext: Promise.$resolve(),
+      },
+      null,
+    );
 
     this.#consumers.add(state);
     if (this.#consumers.size === 1) {
@@ -137,32 +167,28 @@ class ShareImpl {
       __proto__: null,
       [Symbol.asyncIterator]() {
         const getNext = async () => {
-          if (self.#sourceError) {
-            state.detached = true;
-            self.#consumers.delete(state);
-            throw self.#sourceError;
-          }
-
           // Loop until we get data, source is exhausted, or
           // consumer is detached. Multiple consumers may be woken
           // after a single pull - those that find no data at their
           // cursor must re-pull rather than terminating prematurely.
           for (;;) {
             if (state.detached) {
-              if (self.#sourceError) throw self.#sourceError;
+              throwIfShareError(state.error);
               return { __proto__: null, done: true, value: undefined };
             }
 
             if (self.#cancelled) {
               state.detached = true;
+              state.error = self.#cancelError;
               self.#deleteConsumer(state);
+              throwIfShareError(state.error);
               return { __proto__: null, done: true, value: undefined };
             }
 
             // Check if data is available in buffer
             const bufferIndex = state.cursor - self.#bufferStart;
             if (bufferIndex < self.#buffer.length) {
-              const chunk = self.#buffer.get(bufferIndex);
+              const chunk = self.#readEntry(self.#buffer.get(bufferIndex));
               const cursor = state.cursor;
               state.cursor++;
               if (cursor === self.#cachedMinCursor && --self.#cachedMinCursorConsumers === 0) {
@@ -174,28 +200,45 @@ class ShareImpl {
             if (self.#sourceExhausted) {
               state.detached = true;
               self.#deleteConsumer(state);
-              if (self.#sourceError) throw self.#sourceError;
+              if (self.#sourceError !== kNoShareError) {
+                state.error = self.#sourceError;
+                throw state.error;
+              }
               return { __proto__: null, done: true, value: undefined };
             }
 
             // Need to pull from source - check buffer limit
-            const canPull = await self.#waitForBufferSpace();
-            if (!canPull) {
+            let shouldBuffer;
+            try {
+              shouldBuffer = await self.#waitForBufferSpace();
+            } catch (error) {
               state.detached = true;
+              if (self.#deleteConsumer(state)) {
+                self.#tryTrimBuffer();
+              }
+              throw error;
+            }
+            if (shouldBuffer === null) {
+              state.detached = true;
+              state.error = self.#cancelError;
               self.#deleteConsumer(state);
-              if (self.#sourceError) throw self.#sourceError;
+              throwIfShareError(state.error);
               return { __proto__: null, done: true, value: undefined };
             }
 
-            await self.#pullFromSource();
+            await self.#pullFromSource(!shouldBuffer);
+            if (!shouldBuffer) {
+              await self.#waitForBufferSpaceAfterDrop();
+            }
           }
         };
 
         return {
           __proto__: null,
           next() {
-            const next = state.pendingNext.then(getNext, getNext);
-            state.pendingNext = next.then(undefined, () => {});
+            const next = state.pendingNext.$then(getNext, getNext);
+            state.pendingNext = next;
+            $pokePromiseAsHandled(state.pendingNext);
             return next;
           },
 
@@ -225,19 +268,30 @@ class ShareImpl {
 
   cancel(reason?) {
     if (this.#cancelled) return;
+    const hasReason = arguments.length > 0;
     this.#cancelled = true;
 
-    if (reason !== undefined) {
-      this.#sourceError = reason;
+    if (hasReason) {
+      this.#cancelError = reason;
     }
 
-    if (this.#sourceIterator?.return) {
-      this.#sourceIterator.return().then(undefined, () => {});
+    this.#resolveCancel(kShareCancelled);
+    this.#resolveCancel = null;
+
+    try {
+      const returnMethod = this.#sourceIterator?.return;
+      if (typeof returnMethod === "function") {
+        const cleanup = Promise.$resolve(returnMethod.$call(this.#sourceIterator)).$then(undefined, undefined);
+        $pokePromiseAsHandled(cleanup);
+      }
+    } catch {
+      // Cancellation has precedence over source cleanup errors.
     }
 
     for (const consumer of this.#consumers) {
+      consumer.error = this.#cancelError;
       if (consumer.resolve) {
-        if (reason !== undefined) {
+        if (hasReason) {
           consumer.reject?.(reason);
         } else {
           consumer.resolve({ __proto__: null, done: true, value: undefined });
@@ -248,6 +302,9 @@ class ShareImpl {
       consumer.detached = true;
     }
     this.#consumers.clear();
+    this.#buffer.clear();
+    this.#bufferedBytes = 0;
+    this.#cleanupFactorySignal();
 
     for (let i = 0; i < this.#pullWaiters.length; i++) {
       this.#pullWaiters[i]();
@@ -262,23 +319,26 @@ class ShareImpl {
   // Internal methods
 
   async #waitForBufferSpace() {
-    while (this.#buffer.length >= this.#options.highWaterMark) {
-      if (this.#cancelled || this.#sourceError || this.#sourceExhausted) {
-        return !this.#cancelled;
+    while (this.#bufferedBytes >= this.#options.budget) {
+      if (this.#cancelled || this.#sourceError !== kNoShareError || this.#sourceExhausted) {
+        return this.#cancelled ? null : true;
       }
 
       switch (this.#options.backpressure) {
         case "strict":
-          throw $ERR_OUT_OF_RANGE("buffer size", `<= ${this.#options.highWaterMark}`, this.#buffer.length);
-        case "block": {
-          const { promise, resolve } = Promise.withResolvers<void>();
+          throw $ERR_OUT_OF_RANGE("buffered bytes", `< ${this.#options.budget}`, this.#bufferedBytes);
+        case "unbounded": {
+          const { promise, resolve } = Promise.withResolvers();
           this.#pullWaiters.push(resolve);
           await promise;
           break;
         }
         case "drop-oldest":
-          this.#buffer.shift();
-          this.#bufferStart++;
+          while (this.#bufferedBytes >= this.#options.budget && this.#buffer.length > 0) {
+            const evicted = this.#buffer.shift()!;
+            this.#bufferedBytes -= evicted.byteLength;
+            this.#bufferStart++;
+          }
           for (const consumer of this.#consumers) {
             if (consumer.cursor < this.#bufferStart) {
               this.#deleteConsumerFromMin(consumer);
@@ -288,15 +348,28 @@ class ShareImpl {
           this.#recomputeMinCursor();
           return true;
         case "drop-newest":
-          return true;
+          return false;
       }
     }
     return true;
   }
 
-  #pullFromSource() {
+  async #waitForBufferSpaceAfterDrop() {
+    while (
+      this.#bufferedBytes >= this.#options.budget &&
+      !this.#cancelled &&
+      this.#sourceError === kNoShareError &&
+      !this.#sourceExhausted
+    ) {
+      const { promise, resolve } = Promise.withResolvers();
+      this.#pullWaiters.push(resolve);
+      await promise;
+    }
+  }
+
+  #pullFromSource(discard = false) {
     if (this.#sourceExhausted || this.#cancelled) {
-      return Promise.resolve();
+      return Promise.$resolve();
     }
 
     if (this.#pulling) {
@@ -328,17 +401,22 @@ class ShareImpl {
           }
         }
 
-        const result = await this.#sourceIterator.next();
+        const result = await Promise.race([this.#sourceIterator.next(), this.#cancelPromise]);
+
+        if (this.#cancelled || result === kShareCancelled) return;
 
         if (result.done) {
           this.#sourceExhausted = true;
-        } else {
-          this.#buffer.push(result.value);
+        } else if (!discard) {
+          this.#bufferBatch(result.value);
         }
       } catch (error) {
-        this.#sourceError = wrapError(error);
+        this.#sourceError = error;
         this.#sourceExhausted = true;
       } finally {
+        if (this.#sourceExhausted && this.#consumers.size === 0) {
+          this.#cleanupFactorySignal();
+        }
         this.#pulling = false;
         for (let i = 0; i < this.#pullWaiters.length; i++) {
           this.#pullWaiters[i]();
@@ -348,12 +426,40 @@ class ShareImpl {
     })();
   }
 
+  #bufferBatch(batch) {
+    const entry = createBatchEntry(batch);
+    // 'drop-oldest' evicts whole entries. A single pulled batch can be much
+    // larger than the budget (for example when from() combines many values
+    // of a sync source), and evicting it would discard every chunk in it,
+    // including ones that no consumer has read. Split such batches so that
+    // eviction keeps the newest chunks that fit the budget.
+    const entries =
+      this.#options.backpressure === "drop-oldest" ? splitBatchEntry(entry, this.#options.budget) : undefined;
+    if (entries === undefined) {
+      this.#buffer.push(entry);
+    } else {
+      for (let i = 0; i < entries.length; i++) {
+        this.#buffer.push(entries[i]);
+      }
+    }
+    this.#bufferedBytes += entry.byteLength;
+  }
+
   #tryTrimBuffer() {
+    // Retain buffered data for consumers that attach while none are active.
+    // Without this, the last consumer detaching would discard entries that
+    // a late-joining consumer has not read and cannot get back from the
+    // source.
+    if (this.#consumers.size === 0) return;
     if (this.#cachedMinCursorConsumers === 0) {
       this.#recomputeMinCursor();
     }
     const trimCount = this.#cachedMinCursor - this.#bufferStart;
     if (trimCount > 0) {
+      for (let i = 0; i < trimCount; i++) {
+        const evicted = this.#buffer.get(i)!;
+        this.#bufferedBytes -= evicted.byteLength;
+      }
       this.#buffer.trimFront(trimCount);
       this.#bufferStart = this.#cachedMinCursor;
       for (let i = 0; i < this.#pullWaiters.length; i++) {
@@ -363,10 +469,28 @@ class ShareImpl {
     }
   }
 
+  #readEntry(entry) {
+    try {
+      return validateBatchEntry(entry);
+    } catch (error) {
+      this.cancel(error);
+      this.#buffer.clear();
+      this.#bufferedBytes = 0;
+      throw error;
+    }
+  }
+
   #recomputeMinCursor() {
     const { minCursor, minCursorConsumers } = getMinCursor(this.#consumers, this.#bufferStart + this.#buffer.length);
     this.#cachedMinCursor = minCursor;
     this.#cachedMinCursorConsumers = minCursorConsumers;
+  }
+
+  #cleanupFactorySignal() {
+    if (this.#abortHandler !== undefined) {
+      this.#options.signal!.removeEventListener("abort", this.#abortHandler);
+      this.#abortHandler = undefined;
+    }
   }
 
   #deleteConsumerFromMin(consumer) {
@@ -379,7 +503,11 @@ class ShareImpl {
 
   #deleteConsumer(consumer) {
     if (this.#consumers.delete(consumer)) {
-      return this.#deleteConsumerFromMin(consumer);
+      const shouldTrimBuffer = this.#deleteConsumerFromMin(consumer);
+      if (this.#sourceExhausted && this.#consumers.size === 0) {
+        this.#cleanupFactorySignal();
+      }
+      return shouldTrimBuffer;
     }
     return false;
   }
@@ -392,15 +520,18 @@ class ShareImpl {
 class SyncShareImpl {
   #source: Iterable<unknown>;
   #options: ResolvedShareOptions;
-  #buffer = new RingBuffer();
+  #buffer = new RingBuffer<BatchEntry>();
   #bufferStart = 0;
   #consumers = new Set<SyncShareConsumerState>();
   #sourceIterator: Iterator<unknown> | null = null;
   #sourceExhausted = false;
-  #sourceError: unknown = null;
+  #sourceError: unknown = kNoShareError;
   #cancelled = false;
+  #pulling = false;
   #cachedMinCursor = 0;
   #cachedMinCursorConsumers = 0;
+  /** Cumulative byte size of buffered entries */
+  #bufferedBytes = 0;
 
   constructor(source, options) {
     this.#source = source;
@@ -409,10 +540,6 @@ class SyncShareImpl {
 
   get consumerCount() {
     return this.#consumers.size;
-  }
-
-  get bufferSize() {
-    return this.#buffer.length;
   }
 
   pull(...transforms) {
@@ -425,11 +552,14 @@ class SyncShareImpl {
   }
 
   #createRawConsumer() {
-    const state: SyncShareConsumerState = {
-      __proto__: null,
-      cursor: this.#bufferStart,
-      detached: false,
-    };
+    const state = Object.setPrototypeOf(
+      {
+        cursor: this.#bufferStart,
+        detached: false,
+        error: kNoShareError,
+      },
+      null,
+    );
 
     this.#consumers.add(state);
     if (this.#consumers.size === 1) {
@@ -449,12 +579,14 @@ class SyncShareImpl {
           __proto__: null,
           next() {
             if (state.detached) {
+              throwIfShareError(state.error);
               return { __proto__: null, done: true, value: undefined };
             }
-            if (self.#sourceError) {
+            if (self.#sourceError !== kNoShareError) {
               state.detached = true;
+              state.error = self.#sourceError;
               self.#deleteConsumer(state);
-              throw self.#sourceError;
+              throw state.error;
             }
             if (self.#cancelled) {
               state.detached = true;
@@ -464,7 +596,7 @@ class SyncShareImpl {
 
             const bufferIndex = state.cursor - self.#bufferStart;
             if (bufferIndex < self.#buffer.length) {
-              const chunk = self.#buffer.get(bufferIndex);
+              const chunk = self.#readEntry(self.#buffer.get(bufferIndex));
               const cursor = state.cursor;
               state.cursor++;
               if (cursor === self.#cachedMinCursor && --self.#cachedMinCursorConsumers === 0) {
@@ -479,20 +611,28 @@ class SyncShareImpl {
               return { __proto__: null, done: true, value: undefined };
             }
 
-            // Check buffer limit
-            if (self.#buffer.length >= self.#options.highWaterMark) {
+            // Check buffer limit. 'unbounded' and 'drop-newest' are rejected
+            // by shareSync().
+            if (self.#bufferedBytes >= self.#options.budget) {
               switch (self.#options.backpressure) {
-                case "strict":
-                  throw $ERR_OUT_OF_RANGE("buffer size", `<= ${self.#options.highWaterMark}`, self.#buffer.length);
-                case "block":
-                  throw $ERR_OUT_OF_RANGE(
-                    "buffer size",
-                    `<= ${self.#options.highWaterMark} ` + "(blocking not available in sync context)",
-                    self.#buffer.length,
-                  );
+                case "strict": {
+                  const error = $ERR_OUT_OF_RANGE("buffered bytes", `< ${self.#options.budget}`, self.#bufferedBytes);
+                  // Detach before throwing, as the async share does. Neither
+                  // for...of nor a transform pipeline calls return() when
+                  // next() throws, so a consumer left registered here would
+                  // keep its cursor forever and wedge the other consumers.
+                  state.detached = true;
+                  if (self.#deleteConsumer(state)) {
+                    self.#tryTrimBuffer();
+                  }
+                  throw error;
+                }
                 case "drop-oldest":
-                  self.#buffer.shift();
-                  self.#bufferStart++;
+                  while (self.#bufferedBytes >= self.#options.budget && self.#buffer.length > 0) {
+                    const evicted = self.#buffer.shift()!;
+                    self.#bufferedBytes -= evicted.byteLength;
+                    self.#bufferStart++;
+                  }
                   for (const consumer of self.#consumers) {
                     if (consumer.cursor < self.#bufferStart) {
                       self.#deleteConsumerFromMin(consumer);
@@ -501,24 +641,21 @@ class SyncShareImpl {
                   }
                   self.#recomputeMinCursor();
                   break;
-                case "drop-newest":
-                  state.detached = true;
-                  self.#deleteConsumer(state);
-                  return { __proto__: null, done: true, value: undefined };
               }
             }
 
             self.#pullFromSource();
 
-            if (self.#sourceError) {
+            if (self.#sourceError !== kNoShareError) {
               state.detached = true;
+              state.error = self.#sourceError;
               self.#deleteConsumer(state);
-              throw self.#sourceError;
+              throw state.error;
             }
 
             const newBufferIndex = state.cursor - self.#bufferStart;
             if (newBufferIndex < self.#buffer.length) {
-              const chunk = self.#buffer.get(newBufferIndex);
+              const chunk = self.#readEntry(self.#buffer.get(newBufferIndex));
               const cursor = state.cursor;
               state.cursor++;
               if (cursor === self.#cachedMinCursor && --self.#cachedMinCursorConsumers === 0) {
@@ -558,17 +695,24 @@ class SyncShareImpl {
 
   cancel(reason?) {
     if (this.#cancelled) return;
+    const hasReason = arguments.length > 0;
     this.#cancelled = true;
 
-    if (reason !== undefined) {
+    if (hasReason) {
       this.#sourceError = reason;
     }
 
-    if (this.#sourceIterator?.return) {
-      this.#sourceIterator.return();
+    try {
+      const returnMethod = this.#sourceIterator?.return;
+      if (typeof returnMethod === "function") {
+        returnMethod.$call(this.#sourceIterator);
+      }
+    } catch {
+      // Cancellation has precedence over source cleanup errors.
     }
 
     for (const consumer of this.#consumers) {
+      if (hasReason) consumer.error = reason;
       consumer.detached = true;
     }
     this.#consumers.clear();
@@ -581,6 +725,14 @@ class SyncShareImpl {
   #pullFromSource() {
     if (this.#sourceExhausted || this.#cancelled) return;
 
+    // A source that reads from its own share would re-enter its own
+    // iterator. Fail that read without touching the share's state; the
+    // source sees the error and may handle it.
+    if (this.#pulling) {
+      throw $ERR_INVALID_STATE("shareSync() source cannot be read while it is producing a value");
+    }
+
+    this.#pulling = true;
     try {
       this.#sourceIterator ||= this.#source[Symbol.iterator]();
 
@@ -589,22 +741,63 @@ class SyncShareImpl {
       if (result.done) {
         this.#sourceExhausted = true;
       } else {
-        this.#buffer.push(result.value);
+        this.#bufferBatch(result.value);
       }
     } catch (error) {
-      this.#sourceError = wrapError(error);
+      this.#sourceError = error;
       this.#sourceExhausted = true;
+    } finally {
+      this.#pulling = false;
     }
   }
 
+  #bufferBatch(batch) {
+    const entry = createBatchEntry(batch);
+    // 'drop-oldest' evicts whole entries. A single pulled batch can be much
+    // larger than the budget (for example when from() combines many values
+    // of a sync source), and evicting it would discard every chunk in it,
+    // including ones that no consumer has read. Split such batches so that
+    // eviction keeps the newest chunks that fit the budget.
+    const entries =
+      this.#options.backpressure === "drop-oldest" ? splitBatchEntry(entry, this.#options.budget) : undefined;
+    if (entries === undefined) {
+      this.#buffer.push(entry);
+    } else {
+      for (let i = 0; i < entries.length; i++) {
+        this.#buffer.push(entries[i]);
+      }
+    }
+    this.#bufferedBytes += entry.byteLength;
+  }
+
   #tryTrimBuffer() {
+    // Retain buffered data for consumers that attach while none are active.
+    // Without this, the last consumer detaching would discard entries that
+    // a late-joining consumer has not read and cannot get back from the
+    // source.
+    if (this.#consumers.size === 0) return;
     if (this.#cachedMinCursorConsumers === 0) {
       this.#recomputeMinCursor();
     }
     const trimCount = this.#cachedMinCursor - this.#bufferStart;
     if (trimCount > 0) {
+      for (let i = 0; i < trimCount; i++) {
+        const evicted = this.#buffer.get(i)!;
+        this.#bufferedBytes -= evicted.byteLength;
+      }
       this.#buffer.trimFront(trimCount);
       this.#bufferStart = this.#cachedMinCursor;
+    }
+  }
+
+  #readEntry(entry) {
+    try {
+      return validateBatchEntry(entry);
+    } catch (error) {
+      this.cancel(error);
+      this.#buffer.clear();
+      this.#bufferedBytes = 0;
+      throw error;
     }
   }
 
@@ -630,28 +823,23 @@ class SyncShareImpl {
   }
 }
 
-function onShareCancel(shareImpl: ShareImpl, signal: AbortSignal) {
-  onSignalAbort(signal, () => shareImpl.cancel(signal.reason));
-}
-
 // =============================================================================
 // Public API
 // =============================================================================
 
-function share(source, options: ShareOptions = { __proto__: null }) {
+function share(source, options: StreamOptions = { __proto__: null }) {
   // Normalize source via from() - accepts strings, ArrayBuffers, protocols, etc.
   const normalized = from(source);
-  validateObject(options, "options");
-  const { highWaterMark = kMultiConsumerDefaultHWM, backpressure = "strict", signal } = options;
-  validateInteger(highWaterMark, "options.highWaterMark");
-  validateBackpressure(backpressure);
-  if (signal !== undefined) {
-    validateAbortSignal(signal, "options.signal");
-  }
+  options = converters.ShareOptions(options, {
+    __proto__: null,
+    context: "options",
+  });
+  const { budget = kMultiConsumerDefaultBudget, backpressure = "strict", signal } = options;
+  validateBudget(budget);
 
   const opts = {
     __proto__: null,
-    highWaterMark: clampHWM(highWaterMark),
+    budget,
     backpressure,
     signal,
   };
@@ -659,42 +847,48 @@ function share(source, options: ShareOptions = { __proto__: null }) {
   const shareImpl = new ShareImpl(normalized, opts);
 
   if (signal) {
-    onShareCancel(shareImpl, signal);
+    shareImpl[kSetFactorySignal](signal);
   }
 
   return shareImpl;
 }
 
-function shareSync(source, options: ShareOptions = { __proto__: null }) {
+function shareSync(source, options: StreamOptions = { __proto__: null }) {
   // Normalize source via fromSync() - accepts strings, ArrayBuffers, protocols, etc.
   const normalized = fromSync(source);
-  validateObject(options, "options");
-  const { highWaterMark = kMultiConsumerDefaultHWM, backpressure = "strict" } = options;
-  validateInteger(highWaterMark, "options.highWaterMark");
-  validateBackpressure(backpressure);
+  options = converters.ShareSyncOptions(options, {
+    __proto__: null,
+    context: "options",
+  });
+  const { budget = kMultiConsumerDefaultBudget, backpressure = "strict" } = options;
+  validateBudget(budget);
+  // A synchronous consumer can neither wait for the slowest consumer to
+  // release budget ('unbounded') nor keep pulling and discarding until it
+  // does ('drop-newest'): the slowest consumer cannot advance while the
+  // call is running.
+  if (backpressure === "unbounded" || backpressure === "drop-newest") {
+    throw $ERR_INVALID_ARG_VALUE(
+      "options.backpressure",
+      backpressure,
+      `${backpressure} is not supported by shareSync()`,
+    );
+  }
 
   const opts = {
     __proto__: null,
-    highWaterMark: clampHWM(highWaterMark),
+    budget,
     backpressure,
   };
 
   return new SyncShareImpl(normalized, opts);
 }
 
-function isShareable(value): value is Record<symbol, (options?: unknown) => unknown> {
-  return hasProtocol(value, shareProtocol);
-}
-
-function isSyncShareable(value): value is Record<symbol, (options?: unknown) => unknown> {
-  return hasProtocol(value, shareSyncProtocol);
-}
-
 const Share = {
   __proto__: null,
   from(input, options) {
-    if (isShareable(input)) {
-      const result = input[shareProtocol](options);
+    const protocol = getProtocolMethod(input, shareProtocol);
+    if (protocol !== undefined) {
+      const result = protocol.$call(input, options);
       if (result === null || typeof result !== "object") {
         throw $ERR_INVALID_RETURN_VALUE("an object", "[Symbol.for('Stream.shareProtocol')]", result);
       }
@@ -710,8 +904,9 @@ const Share = {
 const SyncShare = {
   __proto__: null,
   fromSync(input, options) {
-    if (isSyncShareable(input)) {
-      const result = input[shareSyncProtocol](options);
+    const protocol = getProtocolMethod(input, shareSyncProtocol);
+    if (protocol !== undefined) {
+      const result = protocol.$call(input, options);
       if (result === null || typeof result !== "object") {
         throw $ERR_INVALID_RETURN_VALUE("an object", "[Symbol.for('Stream.shareSyncProtocol')]", result);
       }

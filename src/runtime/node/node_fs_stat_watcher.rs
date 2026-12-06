@@ -380,6 +380,16 @@ impl Drop for StatWatcher {
 }
 
 impl StatWatcher {
+    #[cfg(not(windows))]
+    pub(crate) fn watched_path(&self) -> Option<&[u8]> {
+        (!self.closed.load(Ordering::Relaxed)).then_some(self.path.as_bytes())
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn keeps_event_loop_alive(&self) -> bool {
+        self.poll_ref.is_active()
+    }
+
     /// Safe `&JSGlobalObject` accessor for the JSC_BORROW `global_this` back-pointer.
     #[inline]
     fn global_this(&self) -> &JSGlobalObject {

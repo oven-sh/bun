@@ -60,4 +60,6 @@ using FetchHeadersIteratorBase = JSDOMIteratorBase<JSFetchHeaders, FetchHeadersI
 template<> const JSC::ClassInfo FetchHeadersIteratorBase::s_info;
 JSC::JSObject* fetchHeadersIteratorPrototype(JSDOMGlobalObject&);
 
+JSC_DECLARE_HOST_FUNCTION(jsFunctionPreviewFetchHeaders);
+
 } // namespace WebCore

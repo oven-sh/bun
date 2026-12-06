@@ -18,8 +18,8 @@ test.skipIf(!isLinux)(
     });
 
     await using proc = Bun.spawn({
-      // The last flag keeps debug builds from spawning llvm-symbolizer.
-      cmd: [bunExe(), "--watch", "index.js", "--debug-crash-handler-use-trace-string"],
+      // The first flag keeps debug builds from spawning llvm-symbolizer. With `-e`, the process starts itself again.
+      cmd: [bunExe(), "--debug-crash-handler-use-trace-string", "--watch", "-e", `require("./index.js")`],
       env: { ...bunEnv, BUN_CRASH_REPORT_URL: "", BUN_ENABLE_CRASH_REPORTING: "0" },
       cwd: String(dir),
       stdin: "ignore",

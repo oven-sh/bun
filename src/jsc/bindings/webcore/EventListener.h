@@ -57,6 +57,7 @@ public:
     virtual void visitJSFunction(JSC::SlotVisitor&) {}
 
     virtual bool isAttribute() const { return false; }
+    virtual bool isWeak() const { return false; }
     Type type() const { return m_type; }
 
 #if ASSERT_ENABLED

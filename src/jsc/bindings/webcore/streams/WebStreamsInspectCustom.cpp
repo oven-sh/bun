@@ -110,9 +110,8 @@ void installInspectCustom(VM& vm, JSObject* prototype, NativeFunction nativeFunc
 {
     auto* globalObject = prototype->globalObject();
     // Matches Node: { writable: true, enumerable: false, configurable: true }.
-    prototype->putDirectNativeFunction(vm, globalObject, WebCore::builtinNames(vm).inspectCustomPublicName(), 2,
-        nativeFunction, ImplementationVisibility::Public, NoIntrinsic,
-        static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));
+    auto* function = JSFunction::create(vm, globalObject, 2, "[nodejs.util.inspect.custom]"_s, nativeFunction, ImplementationVisibility::Public);
+    prototype->putDirect(vm, WebCore::builtinNames(vm).inspectCustomPublicName(), function, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));
 }
 
 } // namespace WebStreams

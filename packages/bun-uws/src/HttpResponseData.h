@@ -216,6 +216,8 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
         HTTP_ONLY_REQUEST = 1 << 29,
         /* The last read ended where that request ends. */
         HTTP_PEER_SENT_ALL = 1 << 30,
+        /* node:http: see HttpResponse::joinNextChunk(). */
+        HTTP_NODE_JOINS_NEXT_CHUNK = 1u << 31,
 
         /* Bits that describe the connection rather than the response in flight.
          * There is one HttpResponseData per socket, reused by every request on a

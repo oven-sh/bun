@@ -652,7 +652,7 @@ function linkServerClass() {
 
 // Replaces the accessor with a data property. On a frozen `exports` defineProperty returns false and the accessor stays.
 function materializeServerExport(value) {
-  ReflectDefineProperty(https, "Server", { value, writable: true, configurable: true });
+  ReflectDefineProperty(https, "Server", { __proto__: null, value, writable: true, configurable: true });
   return value;
 }
 

@@ -4,13 +4,15 @@ use bun_core::String as BunString;
 
 use crate::VM;
 use crate::bun_cpu_profiler::{build_output_path, write_file_creating_dir};
+use crate::virtual_machine::VirtualMachine;
 
+#[derive(Clone)]
 pub struct HeapProfilerConfig {
-    // The config originates from CLI args and lives until process exit, so
-    // `&'static [u8]` matches the ownership exactly.
-    pub name: &'static [u8],
-    pub dir: &'static [u8],
+    pub name: Box<[u8]>,
+    pub dir: Box<[u8]>,
     pub text_format: bool,
+    /// Samples allocations, in place of a snapshot at exit.
+    pub sampling_interval: Option<usize>,
 }
 
 // C++ function declarations
@@ -19,14 +21,29 @@ unsafe extern "C" {
     // to a non-null `*mut VM` and C++ mutation is interior to the opaque cell.
     safe fn Bun__generateHeapProfile(vm: &VM) -> BunString;
     safe fn Bun__generateHeapSnapshotV8(vm: &VM) -> BunString;
+    safe fn Bun__startSamplingHeap(vm: &VM, interval_bytes: usize);
+    safe fn Bun__stopSamplingHeap(vm: &VM) -> BunString;
+}
+
+impl VirtualMachine {
+    /// `on_exit` writes the profile.
+    pub fn start_heap_profiler(&self, config: HeapProfilerConfig) {
+        if let Some(interval) = config.sampling_interval {
+            Bun__startSamplingHeap(self.jsc_vm(), interval);
+        }
+        self.heap_profiler_config.set(Some(config));
+    }
 }
 
 pub(crate) fn generate_and_write_profile(
     vm: &VM,
     config: &HeapProfilerConfig,
+    thread_id: u32,
 ) -> Result<(), Error> {
     let profile_string = if config.text_format {
         Bun__generateHeapProfile(vm)
+    } else if config.sampling_interval.is_some() {
+        Bun__stopSamplingHeap(vm)
     } else {
         Bun__generateHeapSnapshotV8(vm)
     };
@@ -43,7 +60,7 @@ pub(crate) fn generate_and_write_profile(
     } else {
         ".heapprofile"
     };
-    let path = build_output_path(config.dir, config.name, "Heap", extension)
+    let path = build_output_path(&config.dir, &config.name, "Heap", extension, thread_id)
         .map_err(|_| Error::MaxPathExceeded)?;
 
     let dir = bun_paths::dirname_or_root(&path);

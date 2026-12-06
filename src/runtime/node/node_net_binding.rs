@@ -32,5 +32,11 @@ pub(crate) fn do_connect<'a>(
         SocketHandle::Tls(socket) => (None, Some(socket)),
         SocketHandle::Ignored(_) => (None, None),
     };
-    Listener::connect_inner(&cx.js_thread(), maybe_tcp, maybe_tls, options.to_js())
+    Listener::connect_inner(
+        &cx.js_thread(),
+        maybe_tcp,
+        maybe_tls,
+        options.to_js(),
+        crate::socket::HandlersOwner::NodeNet,
+    )
 }

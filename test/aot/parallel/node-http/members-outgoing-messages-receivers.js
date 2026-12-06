@@ -142,8 +142,11 @@ for (const [path, level] of [
   }
 }
 
+// A tick that throws leaves the ticks behind it to a later turn.
 let turns = 0;
+let seen = lines.length;
 (function turn() {
+  if (seen !== lines.length) [seen, turns] = [lines.length, 0];
   if (++turns < 4) return setImmediate(turn);
   process.stdout.write(lines.join("\n") + "\n", () => process.exit(0));
 })();

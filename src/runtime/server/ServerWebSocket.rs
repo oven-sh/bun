@@ -1249,7 +1249,10 @@ impl WsPackageSocket {
         };
         if let Err(e) = result {
             let err = global_object.take_error(e);
-            return handler.run_error_callback(JSValue::ZERO, global_object, this_value, err);
+            if global_object.has_exception() {
+                return Err(bun_jsc::JsError::Thrown);
+            }
+            let _ = handler.vm().uncaught_exception(global_object, err, false);
         }
         Ok(())
     }

@@ -333,6 +333,7 @@ bitflags::bitflags! {
         /// This directory has a node_modules subdirectory
         const HasNodeModules    = 1 << 1;
         const InsideNodeModules = 1 << 2;
+        const HasUnreadablePackageJson = 1 << 3;
     }
 }
 impl Flags {

@@ -21,6 +21,7 @@
 #include "config.h"
 #include "JSURLSearchParams.h"
 
+#include "ErrorCode.h"
 #include "IDLTypes.h"
 #include "JSDOMBinding.h"
 #include "JSDOMConstructor.h"
@@ -39,6 +40,7 @@
 #include "JSDOMOperation.h"
 #include "JSDOMPrototype.h"
 #include <JavaScriptCore/BuiltinNames.h>
+#include <JavaScriptCore/IteratorOperations.h>
 #include <JavaScriptCore/JSArray.h>
 
 #include <JavaScriptCore/ObjectConstructor.h>
@@ -75,6 +77,60 @@ static JSC_DECLARE_HOST_FUNCTION(jsURLSearchParamsPrototypeFunction_inspectCusto
 using JSURLSearchParamsPrototype = JSDOMPrototype<JSURLSearchParams>;
 using JSURLSearchParamsDOMConstructor = JSDOMConstructor<JSURLSearchParams>;
 
+using URLSearchParamsInit = std::variant<Vector<Vector<String>>, Vector<KeyValuePair<String, String>>, String>;
+
+static Vector<String> convertQueryPair(JSGlobalObject* globalObject, JSValue pair)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    Vector<String> strings;
+    if (JSObject* object = pair.getObject()) {
+        JSValue method = object->get(globalObject, vm.propertyNames->iteratorSymbol);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (method.isCallable()) {
+            strings = Converter<IDLSequence<IDLUSVString>>::convert(*globalObject, object, method);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+    }
+    if (strings.size() != 2) {
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_TUPLE, "Each query pair must be an iterable [name, value] tuple"_s);
+        return {};
+    }
+    return strings;
+}
+
+// The Web IDL union conversion, with the errors of Node.js.
+static URLSearchParamsInit convertURLSearchParamsInit(JSGlobalObject* globalObject, JSValue init)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (init.isUndefined())
+        return emptyString();
+    JSObject* object = init.getObject();
+    if (!object)
+        RELEASE_AND_RETURN(scope, convert<IDLUSVString>(*globalObject, init));
+
+    JSValue method = object->get(globalObject, vm.propertyNames->iteratorSymbol);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (method.isUndefinedOrNull())
+        RELEASE_AND_RETURN(scope, (convert<IDLRecord<IDLUSVString, IDLUSVString>>(*globalObject, init)));
+    if (!method.isCallable()) {
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_ARG_NOT_ITERABLE, "Query pairs must be iterable"_s);
+        return {};
+    }
+
+    Vector<Vector<String>> pairs;
+    forEachInIterable(*globalObject, object, method, [&pairs](VM& vm, JSGlobalObject& globalObject, JSValue pair) {
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        auto strings = convertQueryPair(&globalObject, pair);
+        RETURN_IF_EXCEPTION(scope, );
+        if (!pairs.tryAppend(WTF::move(strings))) [[unlikely]]
+            throwOutOfMemoryError(&globalObject, scope);
+    });
+    RETURN_IF_EXCEPTION(scope, {});
+    return pairs;
+}
+
 template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSURLSearchParamsDOMConstructor::construct(JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -82,7 +138,7 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSURLSearchParamsDOMCons
     auto* castedThis = uncheckedDowncast<JSURLSearchParamsDOMConstructor>(callFrame->jsCallee());
     ASSERT(castedThis);
     EnsureStillAliveScope argument0 = callFrame->argument(0);
-    auto init = argument0.value().isUndefined() ? emptyString() : convert<IDLUnion<IDLSequence<IDLSequence<IDLUSVString>>, IDLRecord<IDLUSVString, IDLUSVString>, IDLUSVString>>(*lexicalGlobalObject, argument0.value());
+    auto init = convertURLSearchParamsInit(lexicalGlobalObject, argument0.value());
     RETURN_IF_EXCEPTION(throwScope, {});
     auto* structure = structureForNewTarget<URLSearchParams>(lexicalGlobalObject, callFrame);
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -138,8 +194,11 @@ JSC_DEFINE_HOST_FUNCTION(jsURLSearchParamsPrototypeFunction_inspectCustom, (JSGl
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = callFrame->thisValue().toThis(lexicalGlobalObject, JSC::ECMAMode::strict());
     auto* thisObject = dynamicDowncast<JSURLSearchParams>(thisValue);
-    if (!thisObject) [[unlikely]]
+    if (!thisObject) [[unlikely]] {
+        if (!thisValue.isObject())
+            return throwThisTypeError(*lexicalGlobalObject, scope, "URLSearchParams"_s, "inspect"_s);
         return JSValue::encode(thisValue);
+    }
 
     JSValue depthValue = callFrame->argument(0);
     JSValue optionsValue = callFrame->argument(1);
@@ -295,7 +354,7 @@ static inline JSC::EncodedJSValue jsURLSearchParamsPrototypeFunction_appendBody(
     UNUSED_PARAM(callFrame);
     auto& impl = castedThis->wrapped();
     if (callFrame->argumentCount() < 2) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
+        return Bun::ERR::MISSING_ARGS(throwScope, lexicalGlobalObject, "The \"name\" and \"value\" arguments must be specified"_s);
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     auto name = convert<IDLUSVString>(*lexicalGlobalObject, argument0.value());
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -318,7 +377,7 @@ static inline JSC::EncodedJSValue jsURLSearchParamsPrototypeFunction_deleteBody(
     UNUSED_PARAM(callFrame);
     auto& impl = castedThis->wrapped();
     if (callFrame->argumentCount() < 1) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
+        return Bun::ERR::MISSING_ARGS(throwScope, lexicalGlobalObject, "The \"name\" argument must be specified"_s);
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     auto name = convert<IDLUSVString>(*lexicalGlobalObject, argument0.value());
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -346,7 +405,7 @@ static inline JSC::EncodedJSValue jsURLSearchParamsPrototypeFunction_getBody(JSC
     UNUSED_PARAM(callFrame);
     auto& impl = castedThis->wrapped();
     if (callFrame->argumentCount() < 1) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
+        return Bun::ERR::MISSING_ARGS(throwScope, lexicalGlobalObject, "The \"name\" argument must be specified"_s);
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     auto name = convert<IDLUSVString>(*lexicalGlobalObject, argument0.value());
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -366,7 +425,7 @@ static inline JSC::EncodedJSValue jsURLSearchParamsPrototypeFunction_getAllBody(
     UNUSED_PARAM(callFrame);
     auto& impl = castedThis->wrapped();
     if (callFrame->argumentCount() < 1) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
+        return Bun::ERR::MISSING_ARGS(throwScope, lexicalGlobalObject, "The \"name\" argument must be specified"_s);
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     auto name = convert<IDLUSVString>(*lexicalGlobalObject, argument0.value());
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -386,7 +445,7 @@ static inline JSC::EncodedJSValue jsURLSearchParamsPrototypeFunction_hasBody(JSC
     UNUSED_PARAM(callFrame);
     auto& impl = castedThis->wrapped();
     if (callFrame->argumentCount() < 1) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
+        return Bun::ERR::MISSING_ARGS(throwScope, lexicalGlobalObject, "The \"name\" argument must be specified"_s);
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     auto name = convert<IDLUSVString>(*lexicalGlobalObject, argument0.value());
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -414,7 +473,7 @@ static inline JSC::EncodedJSValue jsURLSearchParamsPrototypeFunction_setBody(JSC
     UNUSED_PARAM(callFrame);
     auto& impl = castedThis->wrapped();
     if (callFrame->argumentCount() < 2) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
+        return Bun::ERR::MISSING_ARGS(throwScope, lexicalGlobalObject, "The \"name\" and \"value\" arguments must be specified"_s);
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     auto name = convert<IDLUSVString>(*lexicalGlobalObject, argument0.value());
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -596,6 +655,24 @@ public:
         return instance;
     }
 
+    // What next() would still answer, without advancing.
+    JSValue remainingValues(JSGlobalObject* globalObject)
+    {
+        auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+        JSArray* values = constructEmptyArray(globalObject, nullptr);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!m_iterator)
+            return values;
+        auto iterator = *m_iterator;
+        while (auto entry = iterator.next()) {
+            JSValue value = asJS(*globalObject, entry);
+            RETURN_IF_EXCEPTION(scope, {});
+            values->putDirectIndex(globalObject, values->length(), value);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+        return values;
+    }
+
 private:
     URLSearchParamsIterator(JSC::Structure* structure, JSURLSearchParams& iteratedObject, IterationKind kind)
         : Base(structure, iteratedObject, kind)
@@ -615,6 +692,12 @@ const JSC::ClassInfo URLSearchParamsIterator::s_info = { "URLSearchParams Iterat
 
 template<>
 const JSC::ClassInfo URLSearchParamsIteratorPrototype::s_info = { "URLSearchParams Iterator"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(URLSearchParamsIteratorPrototype) };
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionPreviewURLSearchParamsIterator, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto* iterator = dynamicDowncast<URLSearchParamsIterator>(callFrame->argument(0));
+    return JSValue::encode(iterator ? iterator->remainingValues(globalObject) : jsUndefined());
+}
 
 JSC::JSObject* urlSearchParamsIteratorPrototype(JSDOMGlobalObject& globalObject)
 {

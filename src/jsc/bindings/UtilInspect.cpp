@@ -1,4 +1,7 @@
 #include "root.h"
+#include "ErrorStackFrame.h"
+#include "ErrorStackTrace.h"
+#include "headers-handwritten.h"
 #include "headers.h"
 #include "JavaScriptCore/JSObject.h"
 #include "JavaScriptCore/JSFunction.h"
@@ -7,10 +10,26 @@
 #include "JavaScriptCore/JSGlobalObject.h"
 #include "ZigGlobalObject.h"
 #include "JSBuffer.h"
+#include "JSTextEncoder.h"
 #include "JavaScriptCore/ObjectConstructor.h"
 #include "JavaScriptCore/PropertyNameArray.h"
 #include "JavaScriptCore/JSArray.h"
 #include "JavaScriptCore/IdentifierInlines.h"
+#include "JavaScriptCore/CodeBlock.h"
+#include "JavaScriptCore/PolymorphicCallStubRoutine.h"
+#include "JavaScriptCore/StackVisitor.h"
+#include "JavaScriptCore/JSMapInlines.h"
+#include "JavaScriptCore/JSMapIterator.h"
+#include "JavaScriptCore/JSSetInlines.h"
+#include "JavaScriptCore/JSSetIterator.h"
+#include "JavaScriptCore/JSWeakMap.h"
+#include "JavaScriptCore/JSWeakSet.h"
+#include "JavaScriptCore/WeakMapImplInlines.h"
+
+// BytecodeUseDef.h needs a generated header that is not on the path of every build.
+namespace JSC {
+void computeUsesForBytecodeIndexImpl(const JSInstruction*, Checkpoint, NOESCAPE const ScopedLambda<void(VirtualRegister)>&, NOESCAPE const ScopedLambda<const BitVector&(unsigned)>&);
+}
 
 namespace Bun {
 
@@ -56,8 +75,14 @@ extern "C" JSC::EncodedJSValue JSC__JSValue__callCustomInspectFunction(
     auto callData = JSC::getCallData(functionToCall);
     MarkedArgumentBuffer arguments;
     arguments.append(jsNumber(depth));
-    if (WebCore::isInspectFunctionOfBuffer(functionToCall)) {
-        // Of its operands it reads `showHidden` of the second.
+    bool needsNoInspect = WebCore::isInspectFunctionOfBuffer(functionToCall) || WebCore::isInspectFunctionOfTextEncoder(functionToCall);
+    if (auto* object = needsNoInspect ? nullptr : thisValue.getObject()) {
+        JSValue ofClass = object->getIfPropertyExists(globalObject, WebCore::builtinNames(vm).inspectWithoutUtilPrivateName());
+        RETURN_IF_EXCEPTION(scope, {});
+        needsNoInspect = ofClass == functionToCall;
+    }
+    if (needsNoInspect) {
+        // The one of Buffer reads `showHidden` of the second operand.
         arguments.append(constructEmptyObject(globalObject));
     } else {
         JSObject* options = Bun::createInspectOptionsObject(vm, globalObject, max_depth, colors);
@@ -73,10 +98,162 @@ extern "C" JSC::EncodedJSValue JSC__JSValue__callCustomInspectFunction(
     RELEASE_AND_RETURN(scope, JSValue::encode(inspectRet));
 }
 
+// After a tail call, the frame below a function is at the call of the function that made it.
+static bool isAtCallOf(StackVisitor& visitor, JSFunction* function)
+{
+    CodeBlock* codeBlock = visitor->codeBlock();
+    BytecodeIndex bytecodeIndex = visitor->bytecodeIndex();
+    if (!visitor->isInlinedDFGFrame() && !JITCode::isOptimizingJIT(codeBlock->jitType())) {
+        VirtualRegister callee;
+        auto keepFirst = [&](VirtualRegister used) {
+            if (!callee.isValid())
+                callee = used;
+        };
+        auto bitVector = [&](unsigned index) -> const BitVector& {
+            return codeBlock->bitVector(index);
+        };
+        computeUsesForBytecodeIndexImpl(codeBlock->instructionAt(bytecodeIndex), bytecodeIndex.checkpoint(), keepFirst, bitVector);
+        return callee.isValid() && visitor->callFrame()->r(callee).jsValue() == function;
+    }
+
+    // Optimized code does not keep the callee where the bytecode has it.
+    ICStatusMap statuses;
+    codeBlock->baselineAlternative()->getICStatusMap(statuses);
+    bool hasCalled = false;
+    if (auto* callLinkInfo = statuses.get(CodeOrigin(bytecodeIndex)).callLinkInfo) {
+        callLinkInfo->forEachDependentCell([&](JSCell* cell) {
+            hasCalled |= cell == function || cell == function->executable();
+        });
+    }
+    return hasCalled;
+}
+
+// (fn) => the text that the engine has of the script that called the running function `fn`
+// [url, isInFile, line, column, lineText, columnInLineText], as of a frame in internal/process/fatal_exception.
+JSC_DEFINE_HOST_FUNCTION(jsFunctionSourceOfCallTo, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue function = callFrame->argument(0);
+    bool foundFunction = false;
+    CodeBlock* codeBlock = nullptr;
+    BytecodeIndex bytecodeIndex;
+    String url;
+    StackVisitor::visit(callFrame, vm, [&](StackVisitor& visitor) {
+        if (!foundFunction) {
+            foundFunction = visitor->callee().isCell() && function == visitor->callee().asCell();
+            return IterationStatus::Continue;
+        }
+        CodeBlock* candidate = visitor->isNativeCalleeFrame() ? nullptr : visitor->codeBlock();
+        if (candidate && !candidate->unlinkedCodeBlock()->isBuiltinFunction() && (!Options::useTailCalls() || isAtCallOf(visitor, uncheckedDowncast<JSFunction>(function)))) {
+            codeBlock = candidate;
+            bytecodeIndex = visitor->bytecodeIndex();
+            url = Zig::sourceURL(visitor);
+        }
+        return IterationStatus::Done;
+    });
+    auto* provider = codeBlock ? codeBlock->source().provider() : nullptr;
+    if (!provider)
+        return JSValue::encode(jsUndefined());
+
+    auto position = getAdjustedPositionForBytecode(codeBlock, bytecodeIndex);
+    ZigStackFrame remapped;
+    remapped.position = position;
+    remapped.source_url = Bun::toStringRef(url);
+    bool isAsWritten = url.isEmpty() || isOfNodeVM(codeBlock) || url != provider->sourceURL();
+    if (!isAsWritten)
+        Bun__remapStackFramePositions(bunVM(globalObject), &remapped, 1, BunPositionSpace::Original);
+    bool wasMoved = remapped.position.line_zero_based != position.line_zero_based || remapped.position.column_zero_based != position.column_zero_based;
+    auto [text, column] = lineOfSourceAt(codeBlock, position);
+
+    MarkedArgumentBuffer values;
+    values.append(isAsWritten ? jsUndefined() : jsString(vm, remapped.source_url.toWTFString()));
+    values.append(jsBoolean(!isAsWritten && (wasMoved || provider->provenance() == SourceProvenance::Static)));
+    values.append(jsNumber(remapped.position.line().oneBasedInt()));
+    values.append(jsNumber(remapped.position.column().oneBasedInt()));
+    values.append(jsString(vm, text.toString()));
+    values.append(jsNumber(column));
+    ASSERT(!values.hasOverflowed());
+    RELEASE_AND_RETURN(scope, JSValue::encode(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), values)));
+}
+
+template<typename Iterator>
+static Iterator* cloneIterator(VM& vm, Structure* structure, Iterator* iterator)
+{
+    auto* clone = Iterator::create(vm, structure, iterator->iteratedObject(), iterator->kind());
+    if (auto* storage = iterator->tryGetStorage())
+        clone->setStorage(vm, storage);
+    clone->setEntry(vm, iterator->entry());
+    return clone;
+}
+
+// internalBinding("util").previewEntries(value[, isIterator])
+JSC_DEFINE_HOST_FUNCTION(jsFunctionPreviewEntries, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue value = callFrame->argument(0);
+
+    JSMapIterator* mapIterator = nullptr;
+    JSSetIterator* setIterator = nullptr;
+    if (auto* iterator = dynamicDowncast<JSMapIterator>(value))
+        mapIterator = cloneIterator(vm, globalObject->mapIteratorStructure(), iterator);
+    else if (auto* iterator = dynamicDowncast<JSSetIterator>(value))
+        setIterator = cloneIterator(vm, globalObject->setIteratorStructure(), iterator);
+    else if (auto* map = dynamicDowncast<JSMap>(value))
+        mapIterator = JSMapIterator::create(vm, globalObject->mapIteratorStructure(), map, IterationKind::Entries);
+    else if (auto* set = dynamicDowncast<JSSet>(value))
+        setIterator = JSSetIterator::create(vm, globalObject->setIteratorStructure(), set, IterationKind::Values);
+
+    MarkedArgumentBuffer entries;
+    bool isKeyValue = false;
+    if (mapIterator) {
+        IterationKind kind = mapIterator->kind();
+        isKeyValue = kind == IterationKind::Entries;
+        JSValue key, entry;
+        while (mapIterator->nextKeyValue(globalObject, key, entry)) {
+            if (kind != IterationKind::Values)
+                entries.append(key);
+            if (kind != IterationKind::Keys)
+                entries.append(entry);
+        }
+    } else if (setIterator) {
+        isKeyValue = setIterator->kind() == IterationKind::Entries;
+        while (JSValue key = setIterator->nextWithAdvance(vm)) {
+            entries.append(key);
+            if (isKeyValue)
+                entries.append(key);
+        }
+    } else if (auto* weakMap = dynamicDowncast<JSWeakMap>(value)) {
+        isKeyValue = true;
+        weakMap->takeSnapshot(entries);
+    } else if (auto* weakSet = dynamicDowncast<JSWeakSet>(value))
+        weakSet->takeSnapshot(entries);
+    else
+        return JSValue::encode(jsUndefined());
+
+    if (entries.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
+    JSArray* array = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), entries);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (callFrame->argumentCount() == 1)
+        return JSValue::encode(array);
+    RELEASE_AND_RETURN(scope, JSValue::encode(constructArrayPair(globalObject, array, jsBoolean(isKeyValue))));
+}
+
 // Port of V8's `internalBinding('util').getOwnNonIndexProperties(object, filter)` used by
 // util.inspect and the REPL completer: own keys minus array indices, without materializing
 // a name (or descriptor) per element the way Object.getOwnPropertyNames() on an array would.
 // `filter` is Node's PropertyFilter bitmask: ONLY_ENUMERABLE = 2, SKIP_STRINGS = 8, SKIP_SYMBOLS = 16.
+JSC_DEFINE_HOST_FUNCTION(jsFunctionGetSourceConstructorName, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    JSObject* object = callFrame->argument(0).getObject();
+    String name = object ? object->structure()->sourceConstructorName() : String();
+    return JSValue::encode(name.isEmpty() ? jsUndefined() : jsString(globalObject->vm(), name));
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionGetOwnNonIndexProperties, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
@@ -121,6 +298,44 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGetOwnNonIndexProperties, (JSGlobalObject * g
         return {};
     }
     RELEASE_AND_RETURN(scope, JSValue::encode(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), keys)));
+}
+
+String inspectLikeNode(Zig::GlobalObject* globalObject, JSValue value, JSValue options)
+{
+    auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
+    JSFunction* inspectFunction = globalObject->utilInspectFunction();
+    RETURN_IF_EXCEPTION(scope, {});
+    MarkedArgumentBuffer arguments;
+    arguments.append(value);
+    arguments.append(options);
+    JSValue text = JSC::call(globalObject, inspectFunction, getCallData(inspectFunction), jsUndefined(), arguments);
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, text.toWTFString(globalObject));
+}
+
+// Empty for what is no Error, for the errors of the parser, and if inspecting throws.
+extern "C" BunString Bun__inspectUncaughtError(JSGlobalObject* lexicalGlobalObject, EncodedJSValue encodedValue, bool colors)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = getVM(globalObject);
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    JSValue value = JSValue::decode(encodedValue);
+    if (auto* exception = dynamicDowncast<JSC::Exception>(value))
+        value = exception->value();
+    auto* error = dynamicDowncast<ErrorInstance>(value);
+    if (!error || error->errorType() == ErrorType::AggregateError || scope.exception())
+        return BunStringEmpty;
+
+    JSObject* options = constructEmptyObject(globalObject);
+    options->putDirect(vm, Identifier::fromString(vm, "colors"_s), jsBoolean(colors));
+    options->putDirect(vm, Identifier::fromString(vm, "customInspect"_s), jsBoolean(false));
+    options->putDirect(vm, Identifier::fromString(vm, "depth"_s), jsNumber(5));
+    String text = inspectLikeNode(globalObject, error, options);
+    if (scope.exception()) [[unlikely]] {
+        (void)scope.tryClearException();
+        return BunStringEmpty;
+    }
+    return Bun::toStringRef(text).leak();
 }
 
 }

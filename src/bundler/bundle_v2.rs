@@ -5732,6 +5732,7 @@ pub mod bv2_impl {
                         Target::Bun,
                         bun_resolve_builtins::HardcodedModule::Cfg {
                             rewrite_jest_for_tests: self.transpiler.options.rewrite_jest_for_tests,
+                            is_for_runtime: false,
                         },
                     ) {
                         // When bundling node builtins, remove the "node:" prefix.

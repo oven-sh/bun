@@ -31,7 +31,12 @@
 #include "JSDOMExceptionHandling.h"
 #include <JavaScriptCore/JSTypedArrays.h>
 #include "SerializedScriptValue.h"
+#include "ErrorCode.h"
 #include "MessagePort.h"
+#include "ZigGlobalObject.h"
+#include "streams/JSReadableStream.h"
+#include "streams/JSTransformStream.h"
+#include "streams/JSWritableStream.h"
 #include "JSStructuredSerializeOptions.h"
 
 namespace WebCore {
@@ -43,8 +48,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionStructuredClone, (JSC::JSGlobalObject * globa
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
     if (callFrame->argumentCount() == 0) {
-        throwTypeError(globalObject, throwScope, "structuredClone requires 1 argument"_s);
-        return {};
+        return Bun::ERR::MISSING_ARGS(throwScope, globalObject, "The \"The value argument must be specified\" argument must be specified"_s);
     }
 
     JSC::JSValue value = callFrame->argument(0);
@@ -53,8 +57,17 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionStructuredClone, (JSC::JSGlobalObject * globa
     // https://html.spec.whatwg.org/multipage/structured-data.html#dom-structuredclone
     // Convert the options dictionary (including its `transfer` sequence) per WebIDL
     // before serializing, so an invalid transfer list throws without detaching anything.
-    auto serializeOptions = convertDictionary<StructuredSerializeOptions>(*globalObject, options);
-    RETURN_IF_EXCEPTION(throwScope, {});
+    StructuredSerializeOptions serializeOptions;
+    if (!options.isUndefinedOrNull()) {
+        if (!options.isObject())
+            return Bun::ERR::INVALID_ARG_TYPE(throwScope, globalObject, "Failed to execute 'structuredClone': Options cannot be converted to a dictionary"_s);
+        JSValue transfer = options.get(globalObject, Identifier::fromString(vm, "transfer"_s));
+        RETURN_IF_EXCEPTION(throwScope, {});
+        if (!transfer.isUndefined()) {
+            serializeOptions.transfer = convertTransferList(*globalObject, transfer, "Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence."_s, BadTransferElement::ThrowStructuredCloneError);
+            RETURN_IF_EXCEPTION(throwScope, {});
+        }
+    }
 
     Vector<RefPtr<MessagePort>> ports;
     // structuredClone never leaves this agent cluster, so SABs may share their backing store per
@@ -68,6 +81,15 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionStructuredClone, (JSC::JSGlobalObject * globa
         RELEASE_AND_RETURN(throwScope, {});
     }
     RETURN_IF_EXCEPTION(throwScope, {});
+
+    if (!ports.isEmpty()) {
+        auto disentangled = MessagePort::disentanglePorts(WTF::move(ports));
+        if (disentangled.hasException()) {
+            WebCore::propagateException(*globalObject, throwScope, disentangled.releaseException());
+            RELEASE_AND_RETURN(throwScope, {});
+        }
+        ports = MessagePort::entanglePorts(*defaultGlobalObject(globalObject)->currentScriptExecutionContext(), disentangled.releaseReturnValue());
+    }
 
     JSValue deserialized = serialized.releaseReturnValue()->deserialize(*globalObject, globalObject, ports);
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -140,6 +162,26 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionStructuredCloneAdvanced, (JSC::JSGlobalObject
     RETURN_IF_EXCEPTION(throwScope, {});
 
     return JSValue::encode(deserialized);
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionMarkTransferMode, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    if (auto* object = callFrame->argument(0).getObject(); object && !lexicalGlobalObject->vm().hasCompiledCode())
+        markTransferMode(*lexicalGlobalObject, *object, callFrame->argument(1));
+    return JSC::JSValue::encode(JSC::jsUndefined());
+}
+
+// (stream, readable, writable)
+JSC_DEFINE_HOST_FUNCTION(jsFunctionSetSidesOfTransferredTransformStream, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    auto* stream = dynamicDowncast<JSTransformStream>(callFrame->argument(0));
+    auto* readable = dynamicDowncast<JSReadableStream>(callFrame->argument(1));
+    auto* writable = dynamicDowncast<JSWritableStream>(callFrame->argument(2));
+    if (stream && readable && writable) {
+        stream->m_readable.set(lexicalGlobalObject->vm(), stream, readable);
+        stream->m_writable.set(lexicalGlobalObject->vm(), stream, writable);
+    }
+    return JSC::JSValue::encode(JSC::jsUndefined());
 }
 
 } // namespace WebCore

@@ -83,7 +83,7 @@ KeyEncodingConfig parseKeyEncodingConfig(JSGlobalObject* globalObject, ThrowScop
         // defaults and output key object
         publicKeyEncoding.output_key_object = true;
     } else if (JSObject* publicKeyEncodingObj = publicKeyEncodingValue.getObject()) {
-        parsePublicKeyEncoding(globalObject, scope, publicKeyEncodingObj, keyTypeValue, "publicKeyEncoding"_s, publicKeyEncoding);
+        parsePublicKeyEncoding(globalObject, scope, publicKeyEncodingObj, keyTypeValue, "options.publicKeyEncoding"_s, publicKeyEncoding);
         RETURN_IF_EXCEPTION(scope, {});
     } else {
         ERR::INVALID_ARG_VALUE(scope, globalObject, "options.publicKeyEncoding"_s, publicKeyEncodingValue);
@@ -94,7 +94,7 @@ KeyEncodingConfig parseKeyEncodingConfig(JSGlobalObject* globalObject, ThrowScop
         // defaults and output key object
         privateKeyEncoding.output_key_object = true;
     } else if (JSObject* privateKeyEncodingObj = privateKeyEncodingValue.getObject()) {
-        parsePrivateKeyEncoding(globalObject, scope, privateKeyEncodingObj, keyTypeValue, "privateKeyEncoding"_s, privateKeyEncoding);
+        parsePrivateKeyEncoding(globalObject, scope, privateKeyEncodingObj, keyTypeValue, "options.privateKeyEncoding"_s, privateKeyEncoding);
         RETURN_IF_EXCEPTION(scope, {});
     } else {
         ERR::INVALID_ARG_VALUE(scope, globalObject, "options.privateKeyEncoding"_s, privateKeyEncodingValue);
@@ -145,36 +145,36 @@ JSC_DEFINE_HOST_FUNCTION(jsGenerateKeyPair, (JSC::JSGlobalObject * globalObject,
         std::optional<RsaKeyPairJobCtx> ctx = RsaKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        NodeCryptoJob::schedule<RsaKeyPairJobCtx>(globalObject, callbackValue, WTF::move(*ctx));
+        NodeCryptoJob::schedule<RsaKeyPairJobCtx>(globalObject, AsyncHooksEvent::KeyPairGenRequest, callbackValue, WTF::move(*ctx));
         return JSValue::encode(jsUndefined());
     }
     if (typeView == "dsa"_s) {
         std::optional<DsaKeyPairJobCtx> ctx = DsaKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        NodeCryptoJob::schedule<DsaKeyPairJobCtx>(globalObject, callbackValue, WTF::move(*ctx));
+        NodeCryptoJob::schedule<DsaKeyPairJobCtx>(globalObject, AsyncHooksEvent::KeyPairGenRequest, callbackValue, WTF::move(*ctx));
         return JSValue::encode(jsUndefined());
     }
     if (typeView == "ec"_s) {
         std::optional<EcKeyPairJobCtx> ctx = EcKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        NodeCryptoJob::schedule<EcKeyPairJobCtx>(globalObject, callbackValue, WTF::move(*ctx));
+        NodeCryptoJob::schedule<EcKeyPairJobCtx>(globalObject, AsyncHooksEvent::KeyPairGenRequest, callbackValue, WTF::move(*ctx));
         return JSValue::encode(jsUndefined());
     }
     // TODO: should just get `id` here
-    if (typeView == "ed25519"_s || typeView == "ed448"_s || typeView == "x25519"_s || typeView == "x448"_s || pqcKeyTypeToNid(typeView)) {
+    if (typeView == "ed25519"_s || typeView == "x25519"_s || pqcKeyTypeToNid(typeView)) {
         std::optional<NidKeyPairJobCtx> ctx = NidKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        NodeCryptoJob::schedule<NidKeyPairJobCtx>(globalObject, callbackValue, WTF::move(*ctx));
+        NodeCryptoJob::schedule<NidKeyPairJobCtx>(globalObject, AsyncHooksEvent::KeyPairGenRequest, callbackValue, WTF::move(*ctx));
         return JSValue::encode(jsUndefined());
     }
     if (typeView == "dh"_s) {
         std::optional<DhKeyPairJobCtx> ctx = DhKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        NodeCryptoJob::schedule<DhKeyPairJobCtx>(globalObject, callbackValue, WTF::move(*ctx));
+        NodeCryptoJob::schedule<DhKeyPairJobCtx>(globalObject, AsyncHooksEvent::KeyPairGenRequest, callbackValue, WTF::move(*ctx));
         return JSValue::encode(jsUndefined());
     }
 
@@ -249,7 +249,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGenerateKeyPairSync, (JSGlobalObject * globalObject, 
         RETURN_IF_EXCEPTION(scope, {});
         privateKeyValue = ctx->m_keyObj.exportPrivate(globalObject, scope, ctx->m_privateKeyEncoding);
         RETURN_IF_EXCEPTION(scope, {});
-    } else if (typeView == "ed25519"_s || typeView == "ed448"_s || typeView == "x25519"_s || typeView == "x448"_s || pqcKeyTypeToNid(typeView)) {
+    } else if (typeView == "ed25519"_s || typeView == "x25519"_s || pqcKeyTypeToNid(typeView)) {
         auto ctx = NidKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});

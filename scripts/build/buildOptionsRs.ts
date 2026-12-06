@@ -50,6 +50,7 @@ export function generateBuildOptionsRs(cfg: CodegenFields): string {
     `pub const IS_CANARY: bool = ${cfg.canary};`,
     `pub const CANARY_REVISION: &str = ${rstr(cfg.canaryRevision)};`,
     `pub const ENABLE_FUZZILLI: bool = ${cfg.fuzzilli};`,
+    `pub const ENABLE_FFI: bool = ${cfg.ffi};`,
     `pub const FALLBACK_HTML_VERSION: &str = "0000000000000000";`,
     "pub const VERSION: crate::Version = crate::Version {",
     `    major: ${Number(major)},`,

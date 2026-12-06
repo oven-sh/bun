@@ -280,6 +280,13 @@ impl JSValue {
     pub fn is_array(self) -> bool {
         self.is_cell() && self.js_type().is_array()
     }
+    /// `Array.isArray`, but `false` where that throws for a revoked proxy.
+    pub fn is_array_or_proxy_of_one(mut self) -> bool {
+        while self.is_cell() && self.js_type() == JSType::ProxyObject {
+            self = self.get_proxy_internal_field(ProxyField::Target);
+        }
+        self.is_array()
+    }
     #[inline]
     pub fn is_date(self) -> bool {
         self.is_cell() && self.js_type() == JSType::JSDate
@@ -1022,6 +1029,18 @@ impl JSValue {
         } else {
             Ok(Some(v))
         }
+    }
+    /// As Web IDL reads a dictionary: unlike [`get`](Self::get), it sees `Object.prototype`.
+    pub fn get_dictionary_member(
+        self,
+        global: &JSGlobalObject,
+        name: &[u8],
+    ) -> JsResult<Option<JSValue>> {
+        // SAFETY: the bytes are valid for the call.
+        let value = unsafe {
+            crate::cpp::JSC__JSValue__getDictionaryMember(self, global, name.as_ptr(), name.len())
+        }?;
+        Ok((!value.is_undefined()).then_some(value))
     }
     pub fn get_if_property_exists(
         self,
@@ -2447,7 +2466,7 @@ impl JSValue {
     /// `JSValue.isBuffer` — `instanceof Buffer` check via
     /// the C++ `JSBuffer__isBuffer` shim. Accepts any JSValue; the C++ side
     /// handles non-cells (returns false), so no precondition is asserted.
-    pub(crate) fn is_buffer(self, global: &JSGlobalObject) -> bool {
+    pub fn is_buffer(self, global: &JSGlobalObject) -> bool {
         unsafe extern "C" {
             safe fn JSBuffer__isBuffer(global: &JSGlobalObject, value: JSValue) -> bool;
         }

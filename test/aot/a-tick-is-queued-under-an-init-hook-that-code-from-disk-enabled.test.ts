@@ -10,7 +10,7 @@ const files = {
   "from-disk.cjs": `
     const { createHook } = require("node:async_hooks");
     const seen = [];
-    const hook = createHook({ init(asyncId, type, triggerAsyncId, resource) { seen.push(type + ":" + typeof resource.callback); } }).enable();
+    const hook = createHook({ init(asyncId, type, triggerAsyncId, resource) { if (type === "TickObject") seen.push(type + ":" + typeof resource.callback); } }).enable();
     module.exports = { seen, disable: () => hook.disable() };`,
   "body.mjs": `
     export async function run(hook) {

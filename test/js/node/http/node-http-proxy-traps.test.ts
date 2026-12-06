@@ -49,7 +49,6 @@ test("EventEmitter.call(proxy) performs every read and store in order", () => {
   ).toEqual([
     "_events",
     "_events",
-    "__proto__",
     "[shapeMode] =",
     "_maxListeners",
     "_maxListeners =",

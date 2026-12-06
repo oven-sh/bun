@@ -1,5 +1,5 @@
 const { isTypedArray, isArrayBuffer, isArrayBufferView } = require("node:util/types");
-const { validateString, validateBuffer } = require("internal/validators");
+const { validateArray, validateString, validateBuffer } = require("internal/validators");
 
 const StringPrototypeSplit: (this: string, separator: string | RegExp, limit?: number) => string[] =
   String.prototype.split;
@@ -215,11 +215,7 @@ function validateSecureContextOptions(options) {
     if (ecdhCurve !== "auto") {
       for (const curve of StringPrototypeSplit.$call(ecdhCurve, ":")) {
         if (!SUPPORTED_ECDH_GROUPS.has(curve)) {
-          // Not $ERR_*: Node's THROW_ERR_CRYPTO_OPERATION_FAILED has no bracketed
-          // toString; test-tls-ecdh-multiple.js pins /Error: Failed to set ECDH curve/.
-          const err = new Error("Failed to set ECDH curve") as Error & { code: string };
-          err.code = "ERR_CRYPTO_OPERATION_FAILED";
-          throw err;
+          throw $ERR_CRYPTO_OPERATION_FAILED("Failed to set ECDH curve");
         }
       }
     }
@@ -269,8 +265,28 @@ function validateSecureContextOptions(options) {
   }
 }
 
+// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/tls/secure-context.js#L215-L247
+function packCertificateCompression(algorithms) {
+  if (algorithms == null) return 0;
+  validateArray(algorithms, "options.certificateCompression");
+  if (algorithms.length > 3) {
+    throw $ERR_INVALID_ARG_VALUE("options.certificateCompression", algorithms, "can specify at most 3 algorithms");
+  }
+  let packed = algorithms.length;
+  for (let i = 0; i < algorithms.length; i++) {
+    const name = algorithms[i];
+    const id = name === "zlib" ? 1 : name === "brotli" ? 2 : name === "zstd" ? 3 : 0;
+    if (id === 0) {
+      throw $ERR_INVALID_ARG_VALUE(`options.certificateCompression[${i}]`, name, "must be 'zlib', 'brotli', or 'zstd'");
+    }
+    packed |= id << (8 * (i + 1));
+  }
+  return packed;
+}
+
 // Reads each option by name, as Node does, so an inherited one, a getter and a non-enumerable one count. A spread would drop them.
-function readSecureContextOptions(options) {
+function readSecureContextOptions(options, isOfServer = false) {
+  const { optionOf } = require("internal/shared");
   return {
     __proto__: null,
     pfx: options.pfx,
@@ -282,31 +298,33 @@ function readSecureContextOptions(options) {
     minVersion: options.minVersion,
     maxVersion: options.maxVersion,
     secureProtocol: options.secureProtocol,
-    crl: options.crl,
-    sigalgs: options.sigalgs,
+    crl: isOfServer ? options.crl : optionOf(options, "crl"),
+    sigalgs: isOfServer ? options.sigalgs : optionOf(options, "sigalgs"),
     ciphers: options.ciphers,
     ecdhCurve: options.ecdhCurve,
     dhparam: options.dhparam,
     honorCipherOrder: options.honorCipherOrder,
-    secureOptions: options.secureOptions,
-    sessionIdContext: options.sessionIdContext,
+    secureOptions: isOfServer ? options.secureOptions : optionOf(options, "secureOptions"),
+    sessionIdContext: optionOf(options, "sessionIdContext"),
     sessionTimeout: options.sessionTimeout,
     ticketKeys: options.ticketKeys,
     privateKeyIdentifier: options.privateKeyIdentifier,
     privateKeyEngine: options.privateKeyEngine,
-    allowPartialTrustChain: options.allowPartialTrustChain,
+    allowPartialTrustChain: isOfServer ? options.allowPartialTrustChain : optionOf(options, "allowPartialTrustChain"),
+    certificateCompression: optionOf(options, "certificateCompression"),
+    singleUse: optionOf(options, "singleUse"),
     // Not in Node: what else the native parser takes. ALPNProtocols belongs to the socket, not to the context.
     servername: options.servername,
-    serverName: options.serverName,
-    keyFile: options.keyFile,
-    certFile: options.certFile,
-    caFile: options.caFile,
-    dhParamsFile: options.dhParamsFile,
-    lowMemoryMode: options.lowMemoryMode,
+    serverName: optionOf(options, "serverName"),
+    keyFile: optionOf(options, "keyFile"),
+    certFile: optionOf(options, "certFile"),
+    caFile: optionOf(options, "caFile"),
+    dhParamsFile: optionOf(options, "dhParamsFile"),
+    lowMemoryMode: optionOf(options, "lowMemoryMode"),
     requestCert: options.requestCert,
     rejectUnauthorized: options.rejectUnauthorized,
-    clientRenegotiationLimit: options.clientRenegotiationLimit,
-    clientRenegotiationWindow: options.clientRenegotiationWindow,
+    clientRenegotiationLimit: optionOf(options, "clientRenegotiationLimit"),
+    clientRenegotiationWindow: optionOf(options, "clientRenegotiationWindow"),
   };
 }
 
@@ -518,13 +536,70 @@ function tlsHandshakeError(verifyError: { code?: string; reason?: string; messag
       err.library = match[1];
       err.function = match[2];
       err.reason = match[3];
-      err.code = `ERR_SSL_${match[3]}`;
+      err.code = `ERR_SSL_${match[3] === "UNCOMPRESSED_CERT_TOO_LARGE" ? "EXCESSIVE_MESSAGE_SIZE" : match[3]}`;
     } else {
       err.code = verifyErrorCode;
     }
     return err;
   }
   return new (require("internal/shared").ConnResetException)("socket hang up");
+}
+
+// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/tls/wrap.js#L118-L192
+let sessionStatePrefix: Buffer | undefined;
+function getSessionStatePrefix() {
+  return (sessionStatePrefix ??= Buffer.from("\0nodejs:tls:session:1\0"));
+}
+
+function getSessionServerIdentity(options) {
+  return options?.servername || options?.host || options?.socket?._host || "localhost";
+}
+
+function wrapSessionState(session, options) {
+  if (!Buffer.isBuffer(session)) return session;
+  const servername = Buffer.from(getSessionServerIdentity(options), "utf8");
+  const servernameLength = Buffer.allocUnsafe(2);
+  servernameLength.writeUInt16BE(servername.length, 0);
+  return Buffer.concat([getSessionStatePrefix(), servernameLength, servername, session]);
+}
+
+function getSessionForReuse(session, options) {
+  if (typeof session === "string") session = Buffer.from(session, "latin1");
+  if (options?.isServer || !Buffer.isBuffer(session)) return session;
+
+  const prefix = getSessionStatePrefix();
+  const prefixLength = prefix.length;
+  const servernameStart = prefixLength + 2;
+  const { length } = session;
+  if (length >= servernameStart && prefix.equals(session.subarray(0, prefixLength))) {
+    const servernameEnd = servernameStart + session.readUInt16BE(prefixLength);
+    if (length >= servernameEnd) {
+      const servername = session.toString("utf8", servernameStart, servernameEnd);
+      return servername === getSessionServerIdentity(options) ? session.subarray(servernameEnd) : undefined;
+    }
+  }
+  return options?.rejectUnauthorized === false ? session : undefined;
+}
+
+// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/tls/common.js#L127-L159
+function translatePeerCertificate(c) {
+  if (!c) return null;
+
+  if (c.issuerCertificate != null && c.issuerCertificate !== c) {
+    c.issuerCertificate = translatePeerCertificate(c.issuerCertificate);
+  }
+  if (c.infoAccess != null) {
+    const info = c.infoAccess;
+    const parsed: Record<string, unknown[]> = (c.infoAccess = Object.create(null));
+
+    info.replace(/([^\n:]*):([^\n]*)(?:\n|$)/g, (all: string, key: string, val: string) => {
+      // A value that contains a quote is a JSON string literal.
+      if (val.charCodeAt(0) === 0x22) val = JSON.parse(val);
+      if (key in parsed) parsed[key].push(val);
+      else parsed[key] = [val];
+    });
+  }
+  return c;
 }
 
 // Returns true if `stream` has every method the TLS engine calls on a wrapped stream.
@@ -542,17 +617,21 @@ function hasStreamMethods(stream) {
 
 export {
   SSL_OP_CIPHER_SERVER_PREFERENCE,
+  getSessionForReuse,
   hasStreamMethods,
   ignoredByHttpsServer,
   nativeCiphersAndVersions,
   nodeClientTlsKeys,
   nodeClientTlsToNative,
   normalizePemKeyOption,
+  packCertificateCompression,
   processPfxOptions,
   readSecureContextOptions,
   stripTls13CipherNames,
   throwOnInvalidTLSArray,
   tlsHandshakeError,
+  translatePeerCertificate,
   unsealPfxForNative,
   validateSecureContextOptions,
+  wrapSessionState,
 };

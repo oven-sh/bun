@@ -75,24 +75,18 @@ static ALWAYS_INLINE void noteCallerForDebugger(VM& vm, CallFrame* callFrame)
 
 using ScheduleTimer = JSC::EncodedJSValue (*)(JSC::JSGlobalObject*, JSC::EncodedJSValue callback, JSC::EncodedJSValue arguments, JSC::EncodedJSValue countdown);
 
-static ALWAYS_INLINE EncodedJSValue scheduleTimer(JSGlobalObject* globalObject, CallFrame* callFrame, ScheduleTimer schedule, ASCIILiteral requiresAFunction, ASCIILiteral expectsAFunction)
+static ALWAYS_INLINE EncodedJSValue scheduleTimer(JSGlobalObject* globalObject, CallFrame* callFrame, ScheduleTimer schedule)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSC::JSValue job = callFrame->argument(0);
     JSC::JSValue num = callFrame->argument(1);
 
-    if (callFrame->argumentCount() == 0) {
-        Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, requiresAFunction);
-        return {};
-    }
-
     JSC::JSValue arguments = callbackArguments(globalObject, scope, callFrame, 2);
     RETURN_IF_EXCEPTION(scope, {});
 
     if (!job.isObject() || !job.getObject()->isCallable()) [[unlikely]] {
-        Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, expectsAFunction);
-        return {};
+        return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "callback"_s, "function"_s, job);
     }
 
     noteCallerForDebugger(vm, callFrame);
@@ -107,16 +101,10 @@ static ALWAYS_INLINE EncodedJSValue scheduleImmediate(JSGlobalObject* globalObje
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    if (callFrame->argumentCount() == 0) {
-        Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "setImmediate requires 1 argument (a function)"_s);
-        return {};
-    }
-
     auto job = callFrame->argument(0);
 
     if (!job.isObject() || !job.getObject()->isCallable()) {
-        Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "setImmediate expects a function"_s);
-        return {};
+        return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "callback"_s, "function"_s, job);
     }
 
     JSC::JSValue arguments = callbackArguments(globalObject, scope, callFrame, 1);
@@ -174,13 +162,13 @@ static ALWAYS_INLINE bool isFakedForCompiledCode(JSGlobalObject* globalObject, F
 JSC_DEFINE_HOST_FUNCTION(functionSetTimeout,
     (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    return scheduleTimer(globalObject, callFrame, isFakedForCompiledCode(globalObject, FakeTimerFunction::SetTimeout) ? Bun__FakeTimers__setTimeout : Bun__Timer__setTimeout, "setTimeout requires 1 argument (a function)"_s, "setTimeout expects a function"_s);
+    return scheduleTimer(globalObject, callFrame, isFakedForCompiledCode(globalObject, FakeTimerFunction::SetTimeout) ? Bun__FakeTimers__setTimeout : Bun__Timer__setTimeout);
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionSetInterval,
     (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    return scheduleTimer(globalObject, callFrame, isFakedForCompiledCode(globalObject, FakeTimerFunction::SetInterval) ? Bun__FakeTimers__setInterval : Bun__Timer__setInterval, "setInterval requires 1 argument (a function)"_s, "setInterval expects a function"_s);
+    return scheduleTimer(globalObject, callFrame, isFakedForCompiledCode(globalObject, FakeTimerFunction::SetInterval) ? Bun__FakeTimers__setInterval : Bun__Timer__setInterval);
 }
 
 // https://developer.mozilla.org/en-US/docs/Web/API/Window/setImmediate
@@ -188,6 +176,12 @@ JSC_DEFINE_HOST_FUNCTION(functionSetImmediate,
     (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     return scheduleImmediate(globalObject, callFrame, isFakedForCompiledCode(globalObject, FakeTimerFunction::SetImmediate) ? Bun__FakeTimers__setImmediate : Bun__Timer__setImmediate);
+}
+
+JSC_DEFINE_HOST_FUNCTION(functionSetNativeImmediate,
+    (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    return scheduleImmediate(globalObject, callFrame, Bun__Timer__setNativeImmediate);
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionClearImmediate,
@@ -268,12 +262,12 @@ static bool calleeIsInstalled(CallFrame* callFrame)
 
 JSC_DEFINE_HOST_FUNCTION(functionFakeSetTimeout, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    return scheduleTimer(globalObject, callFrame, calleeIsInstalled(callFrame) ? Bun__FakeTimers__setTimeout : Bun__Timer__setTimeout, "setTimeout requires 1 argument (a function)"_s, "setTimeout expects a function"_s);
+    return scheduleTimer(globalObject, callFrame, calleeIsInstalled(callFrame) ? Bun__FakeTimers__setTimeout : Bun__Timer__setTimeout);
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionFakeSetInterval, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    return scheduleTimer(globalObject, callFrame, calleeIsInstalled(callFrame) ? Bun__FakeTimers__setInterval : Bun__Timer__setInterval, "setInterval requires 1 argument (a function)"_s, "setInterval expects a function"_s);
+    return scheduleTimer(globalObject, callFrame, calleeIsInstalled(callFrame) ? Bun__FakeTimers__setInterval : Bun__Timer__setInterval);
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionFakeSetImmediate, (JSGlobalObject * globalObject, CallFrame* callFrame))

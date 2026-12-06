@@ -36,4 +36,6 @@ namespace WebCore {
 
 JSC_DECLARE_HOST_FUNCTION(jsFunctionStructuredClone);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionStructuredCloneAdvanced);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionMarkTransferMode);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionSetSidesOfTransferredTransformStream);
 } // namespace WebCore

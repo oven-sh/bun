@@ -30,7 +30,12 @@ const programs = {
 
 const wasLeftOut =
   "Cannot load 'bun:internal-for-testing': it isn't in this executable. Import it by name somewhere in your program to keep it.";
-const allowed = { ...bunEnv, BUN_GARBAGE_COLLECTOR_LEVEL: "0", BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1" };
+const allowed = {
+  ...bunEnv,
+  BUN_GARBAGE_COLLECTOR_LEVEL: "0",
+  BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1",
+  NODE_NO_WARNINGS: "1",
+};
 const notAllowed = { ...allowed, BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: undefined };
 
 (canTrim && !isDebug ? describe.concurrent : describe.skip)(

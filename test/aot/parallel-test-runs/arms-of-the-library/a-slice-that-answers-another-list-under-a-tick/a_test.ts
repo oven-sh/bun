@@ -4,8 +4,8 @@ import { createHook } from "node:async_hooks";
 test("the hooks of a tick are those of the list that slice() answered", async () => {
   let inits = 0;
   const hook = createHook({
-    init() {
-      inits++;
+    init(_, type) {
+      if (type === "TickObject") inits++;
     },
   }).enable();
   const real = Array.prototype.slice;

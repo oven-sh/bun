@@ -1271,7 +1271,7 @@ pub mod ssl_wrapper {
 // from bun_uws_sys so `bun_uws::Loop` and `bun_uws_sys::Loop` are the same
 // type (bun_io's EventLoopCtxVTable is typed against the uws_sys version).
 pub use bun_uws_sys::loop_::{us_internal_free_closed_sockets, us_wakeup_loop};
-pub use bun_uws_sys::{InternalLoopData, Loop, NOW_NS_UNKNOWN, ThreadLoop};
+pub use bun_uws_sys::{InternalLoopData, Loop, LoopMetrics, NOW_NS_UNKNOWN, ThreadLoop};
 
 /// Extension methods on the re-exported `bun_uws_sys::InternalLoopData` for the
 /// typed parent-loop accessors. The sys crate only stores tag+ptr; this tier
@@ -1329,6 +1329,8 @@ pub type us_bun_socket_context_options_t<'a> = SocketContext::BunSocketContextOp
 /// Re-exported from `bun_uws_sys` so dispatch tables in both crates agree on
 /// one `#[repr(u8)]` enum.
 pub use bun_uws_sys::SocketKind;
+#[cfg(not(windows))]
+pub use bun_uws_sys::loop_::OpenSocket;
 
 pub use bun_uws_sys::CloseCode;
 pub use bun_uws_sys::QueuedInput;

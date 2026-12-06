@@ -1,4 +1,4 @@
-// Entry script for `bun --interactive` (`-i` is taken by `--install=fallback`): starts the Node.js-compatible
+// Entry script for `bun --interactive` and a bare `bun -i`: starts the Node.js-compatible
 // REPL (the ported node:repl) the way Node's internal/main/repl.js does. This
 // file runs as a regular entrypoint (not a builtin), so it reaches
 // createInternalRepl via a Symbol.for hook on node:repl and never re-implements
@@ -14,13 +14,20 @@ if (ext) {
   // Node loads this in place of the built-in REPL (lib/internal/main/repl.js).
   require(require("node:path").resolve(ext));
 } else {
+  if (process.execArgv.some(arg => /^--input[-_]type(?:=|$)/.test(arg))) {
+    console.error("Cannot specify --input-type for REPL");
+    process.exit(9);
+  }
+
   const REPL = require("node:repl");
   type ReplServer = $Node.EventEmitter & { historyManager?: { isFlushing?: boolean } };
   type CreateInternalRepl = (env: object, callback: (err: Error | null, replServer: ReplServer) => void) => void;
   const createInternalRepl = (REPL as Record<symbol, CreateInternalRepl>)[Symbol.for("bun.repl.createInternalRepl")];
 
   console.log(
-    `Welcome to Bun v${(globalThis as any).Bun.version} (Node.js-compatible REPL, node:repl ${process.version}).\n` +
+    (/node(\.exe)?$/.test(process.argv0)
+      ? `Welcome to Node.js ${process.version}.\n`
+      : `Welcome to Bun v${(globalThis as any).Bun.version} (Node.js-compatible REPL, node:repl ${process.version}).\n`) +
       'Type ".help" for more information.',
   );
 
@@ -81,9 +88,6 @@ function evalWithNodeBindings(code: string) {
     // rather than rethrowing: the REPL is already live, so an uncaught throw
     // races its EOF-driven exit and the process can leave 0 with the error
     // unreported (empty stdin loses that race every time).
-    try {
-      process.setUncaughtExceptionCaptureCallback(null);
-    } catch {}
     console.error(e);
     process.exit(1);
   } finally {

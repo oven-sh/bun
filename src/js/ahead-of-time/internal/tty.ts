@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/tty.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e3268540b773fe2f2ab4634cf969a4d200892400c818a2e17a03cfef573c59e2.
+// Written against that file with the SHA-256 d015e707fcd8bb05297781c3d8cd8a45b0e59766ff4a2d9ca03d365c7e704966.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 let OSRelease: string[] | undefined;
 
@@ -79,7 +79,7 @@ function warnOnDeactivatedColors(env: Record<string, string | undefined>) {
   }
 }
 
-function getColorDepth(env: Record<string, string | undefined>) {
+function getColorDepth(env: Record<string, string | undefined> = process.env) {
   const FORCE_COLOR = env.FORCE_COLOR;
   // Use level 0-3 to support the same levels as `chalk` does. This is done for
   // consistency throughout the ecosystem.

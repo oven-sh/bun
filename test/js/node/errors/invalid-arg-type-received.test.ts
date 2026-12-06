@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { bunExe } from "harness";
+import * as namespace from "node:os";
 import { join } from "node:path";
 import { run } from "../../../aot/harness/run";
 
@@ -23,7 +24,7 @@ class Bar extends Foo {}
 test.each([
   [new Foo(), "an instance of Foo"],
   [new Bar(), "an instance of Bar"],
-  [new (class {})(), "an instance of "],
+  [new (class {})(), "{}"],
   [new (Object.defineProperty(class Declared {}, "name", { value: "Stored" }))(), "an instance of Stored"],
   [{}, "an instance of Object"],
   [[], "an instance of Array"],
@@ -36,6 +37,18 @@ test.each([
   [{ constructor: { name: "Fake" } }, "an instance of Fake"],
   [Object.create({ constructor: Bar }), "an instance of Bar"],
   [Object.create(null), "[Object: null prototype] {}"],
+  [{ __proto__: null, a: 1 }, "[Object: null prototype]"],
+  [{ constructor: null, a: 1 }, "[Object]"],
+  [{ constructor: "text" }, "[Object]"],
+  [{ constructor: { name: 1 } }, "[Object]"],
+  [{ constructor: { name: Symbol() } }, "[Object]"],
+  [{ constructor: { name: { toString: null } } }, "[Object]"],
+  [new Proxy({ __proto__: null, [Symbol.for("nodejs.util.inspect.custom")]: () => "custom" }, {}), "custom"],
+  // Node names the kind of these.
+  [namespace, "[Object]"],
+  [new Proxy({ a: 1 }, { get: () => undefined }), "[Object]"],
+  [new Proxy({ a: 1 }, { get: (_, key) => (typeof key === "symbol" ? () => "trap" : undefined) }), "[Object]"],
+  [Object.assign(new Map([[1, 2]]), { constructor: undefined }), "[Object]"],
 ])("object %#", (value, expected) => {
   expect(received(value)).toBe(expected);
 });
@@ -68,7 +81,7 @@ test("describing a rejected argument runs the program's code where Node runs it"
   expect({ lines: stdout.split("\n"), stderr, exitCode }).toEqual({
     lines: [
       wrongType + "an instance of Point | ran nothing",
-      wrongType + "an instance of  | ran nothing",
+      wrongType + "{} | ran nothing",
       wrongType + "an instance of Object | ran nothing",
       wrongType + "an instance of Array | ran nothing",
       wrongType + "[Object: null prototype] {} | ran nothing",

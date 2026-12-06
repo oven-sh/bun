@@ -20,6 +20,7 @@
 
 #include "config.h"
 #include "JSPerformanceMarkOptions.h"
+#include "ErrorCode.h"
 
 #include "JSDOMConvertAny.h"
 #include "JSDOMConvertNumbers.h"
@@ -39,7 +40,17 @@ template<> PerformanceMarkOptions convertDictionary<PerformanceMarkOptions>(JSGl
         return result;
     convertDictionaryMember<IDLAny>(lexicalGlobalObject, *object, Identifier::fromString(vm, "detail"_s), result.detail);
     RETURN_IF_EXCEPTION(throwScope, {});
-    convertDictionaryMember<IDLDouble>(lexicalGlobalObject, *object, Identifier::fromString(vm, "startTime"_s), result.startTime);
+    JSValue startTime = object->get(&lexicalGlobalObject, Identifier::fromString(vm, "startTime"_s));
+    RETURN_IF_EXCEPTION(throwScope, {});
+    if (startTime.isUndefined())
+        return result;
+    double number = startTime.toNumber(&lexicalGlobalObject);
+    RETURN_IF_EXCEPTION(throwScope, {});
+    if (!startTime.isNumber() && !std::isfinite(number)) {
+        Bun::ERR::INVALID_ARG_TYPE(throwScope, &lexicalGlobalObject, "startTime"_s, "number"_s, startTime);
+        return {};
+    }
+    result.startTime = convert<IDLDouble>(lexicalGlobalObject, jsNumber(purifyNaN(number)));
     RETURN_IF_EXCEPTION(throwScope, {});
     return result;
 }

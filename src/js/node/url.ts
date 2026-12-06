@@ -575,7 +575,6 @@ function isIpv6Hostname(hostname: string) {
   );
 }
 
-let warnInvalidPort = true;
 function getHostname(self: $Node.Url, rest: string, hostname: string, url: string) {
   for (let i = 0; i < hostname.length; ++i) {
     const code = hostname.$charCodeAt(i);
@@ -588,12 +587,8 @@ function getHostname(self: $Node.Url, rest: string, hostname: string, url: strin
 
     if (!isValid) {
       // If leftover starts with :, then it represents an invalid port.
-      // But url.parse() is lenient about it for now.
-      // Issue a warning and continue.
-      if (warnInvalidPort && code === Char.COLON) {
-        const detail = `The URL ${url} is invalid. Future versions of Node.js will throw an error.`;
-        process.emitWarning(detail, "DeprecationWarning", "DEP0170");
-        warnInvalidPort = false;
+      if (code === Char.COLON) {
+        throw $ERR_INVALID_ARG_VALUE("url", "Invalid port in url", url);
       }
       self.hostname = hostname.slice(0, i);
       return `/${hostname.slice(i)}${rest}`;
@@ -1229,6 +1224,12 @@ function pathToFileURL(filepath: string, options?: { windows?: boolean } | null)
 // Ports of node's getPathFromURLWin32/getPathFromURLPosix
 // (lib/internal/url.js), used when the `windows` option is explicit; the
 // host-platform path stays on the native fast path below.
+function invalidFileURLPath(message: string, url: URL) {
+  const error: Error & { input?: URL } = $ERR_INVALID_FILE_URL_PATH(message);
+  error.input = url;
+  return error;
+}
+
 function getPathFromURLWin32(url: URL): string {
   const hostname = url.hostname;
   let pathname = url.pathname;
@@ -1236,7 +1237,7 @@ function getPathFromURLWin32(url: URL): string {
     if (pathname[n] === "%") {
       const third = (pathname.codePointAt(n + 2)! | 0x20) as number;
       if ((pathname[n + 1] === "2" && third === 102) || (pathname[n + 1] === "5" && third === 99)) {
-        throw $ERR_INVALID_FILE_URL_PATH("File URL path must not include encoded \\ or / characters");
+        throw invalidFileURLPath("File URL path must not include encoded \\ or / characters", url);
       }
     }
   }
@@ -1249,7 +1250,7 @@ function getPathFromURLWin32(url: URL): string {
   const letter = (pathname.codePointAt(1)! | 0x20) as number;
   const sep = pathname[2];
   if (letter < 0x61 /* a */ || letter > 0x7a /* z */ || sep !== ":") {
-    throw $ERR_INVALID_FILE_URL_PATH("File URL path must be absolute");
+    throw invalidFileURLPath("File URL path must be absolute", url);
   }
   return pathname.slice(1);
 }
@@ -1263,7 +1264,7 @@ function getPathFromURLPosix(url: URL): string {
     if (pathname[n] === "%") {
       const third = (pathname.codePointAt(n + 2)! | 0x20) as number;
       if (pathname[n + 1] === "2" && third === 102) {
-        throw $ERR_INVALID_FILE_URL_PATH("File URL path must not include encoded / characters");
+        throw invalidFileURLPath("File URL path must not include encoded / characters", url);
       }
     }
   }
@@ -1274,7 +1275,11 @@ function getPathFromURLPosix(url: URL): string {
 function fileURLToPath(url: string | URL, options?: { windows?: boolean }) {
   const windows = options?.windows;
   // Bun.fileURLToPath only accepts a string or a native URL, so foreign URLs are handled here.
-  if ((windows !== undefined && windows !== null) || (typeof url !== "string" && !(url instanceof URL))) {
+  // So is percent-encoding, which it does not reject when it is malformed.
+  if (
+    (windows !== undefined && windows !== null) ||
+    (typeof url === "string" ? url.includes("%") : !(url instanceof URL) || url.pathname.includes("%"))
+  ) {
     let parsed: URL;
     if (typeof url === "string") {
       parsed = new URL(url);
@@ -1358,7 +1363,7 @@ function fileURLToPathBuffer(path: unknown, options?: { windows?: boolean }): Bu
     const letter = decoded[1] | 0x20;
     const sep = decoded[2];
     if (letter < 0x61 || letter > 0x7a || sep !== Char.COLON) {
-      throw $ERR_INVALID_FILE_URL_PATH("File URL path must be absolute");
+      throw invalidFileURLPath("File URL path must be absolute", url);
     }
     return decoded.subarray(1);
   }

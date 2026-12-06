@@ -101,7 +101,7 @@ function getValidatedPath(p: string | URL): string {
     return path;
   }
   if (p.startsWith("file:")) return Bun.fileURLToPath(p);
-  return require("node:path").resolve(p);
+  return $bindgen("node_path.bind.ts", "resolveWithRealCwd")(p);
 }
 
 function throwIfNullBytesInFileName(filename: string): void {
@@ -130,6 +130,35 @@ function getValidatedFsPath(p: string | Uint8Array | URL, propName: string = "pa
     return p;
   }
   throw $ERR_INVALID_ARG_TYPE(propName, ["string", "Buffer", "URL"], p);
+}
+
+const octalReg = /^[0-7]+$/;
+function parseFileMode(value: unknown, name: string, def?: number): number {
+  value ??= def;
+  if (typeof value === "string") {
+    if (RegExpPrototypeExec.$call(octalReg, value) === null) {
+      throw $ERR_INVALID_ARG_VALUE(name, value, "must be a 32-bit unsigned integer or an octal string");
+    }
+    value = Number.parseInt(value, 8);
+  }
+
+  $bindgen("node_validators.bind.ts", "validateUint32")(value, name);
+  return (value as number) + 0;
+}
+
+let nonPortableTemplateWarn = true;
+function warnOnNonPortableTemplate(template: unknown): void {
+  if (!nonPortableTemplateWarn) return;
+  if (
+    typeof template === "string"
+      ? template.endsWith("X")
+      : $isTypedArrayView(template) && template[(template as Uint8Array).length - 1] === 0x58
+  ) {
+    nonPortableTemplateWarn = false;
+    process.emitWarning(
+      "mkdtemp() templates ending with X are not portable. For details see: https://nodejs.org/api/fs.html",
+    );
+  }
 }
 
 /** A Buffer can have one byte more than the `Uint32Array` that a zlib handle reports to can count. */
@@ -243,4 +272,6 @@ export default {
   getValidatedFsPath,
   /** `(filename)` */
   throwIfNullBytesInFileName,
+  parseFileMode,
+  warnOnNonPortableTemplate,
 };

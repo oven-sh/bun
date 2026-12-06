@@ -73,6 +73,7 @@ pub mod js_runtime_type;
 pub mod js_uint8_array;
 #[path = "MarkedArgumentBuffer.rs"]
 pub mod marked_argument_buffer;
+pub mod node_timing;
 pub use bun_yarr as regular_expression;
 #[path = "ScriptExecutionStatus.rs"]
 pub mod script_execution_status;
@@ -897,6 +898,12 @@ pub enum BuiltinName {
     defaultTimeout,
     /// Private name (`$fdIsWriteOnly` in builtins); user code cannot set it.
     fdIsWriteOnly,
+    /// Private name (`$boundFd` in builtins); user code cannot set it.
+    boundFd,
+    /// Private name (`$ownsNetHandle` in builtins); user code cannot set it.
+    ownsNetHandle,
+    /// Private name (`$fetchRoute` in builtins); user code cannot set it.
+    fetchRoute,
 }
 
 #[allow(non_upper_case_globals)]

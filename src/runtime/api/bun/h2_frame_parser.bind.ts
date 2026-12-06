@@ -32,6 +32,7 @@ export const H2FrameParserOptions = b.dictionary({
   handlers: H2Handlers,
   native: b.any,
   settings: b.any,
+  optionsBuffer: b.any,
   type: { type: b.u32.default(1), rustName: "session_type" },
 });
 
@@ -92,6 +93,7 @@ export const H2FrameParser = b.class({
       length: 1,
     },
     emitErrorToAllStreams: { args: { code: b.u32 }, capability: "js" },
+    endLastDataFrame: { args: { streamId: b.u32 }, returns: b.u32, capability: "js" },
     flush: {
       args: { socketDrained: b.bool.default(false) },
       returns: b.usize,

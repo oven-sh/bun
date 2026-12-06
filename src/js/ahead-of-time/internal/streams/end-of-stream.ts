@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/end-of-stream.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 20b231d3ac06f49b0bc42d984313e9160654655c50e9808bf8a5f60a08ae1e82.
+// Written against that file with the SHA-256 935807a8cf2c6d98c6c942e03e8fee07710673f8e3b3789c147ce4343555cb76.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/end-of-stream with
@@ -59,7 +59,7 @@ const PromisePrototypeThen = $Promise.prototype.$then;
 
 let addAbortListener: $BunModules["internal/abort_listener"]["addAbortListener"] | undefined;
 let AsyncResource: $BunModules["node:async_hooks"]["AsyncResource"] | undefined;
-let enabledHooksExist: $BunModules["internal/async_hooks"]["enabledHooksExist"] | undefined;
+let asyncWrap: $BunModules["internal/shared"]["asyncWrap"] | undefined;
 
 interface EosOptions {
   __proto__?: null;
@@ -90,8 +90,8 @@ function bindAsyncResource(fn: $Node.ErrorCallback, type: string): $Node.ErrorCa
 // binds an AsyncResource so hooks see STREAM_END_OF_STREAM events.
 function hasAsyncContext() {
   if ($getInternalField($asyncContext, 0) !== undefined) return true;
-  enabledHooksExist ??= require("internal/async_hooks").enabledHooksExist;
-  return enabledHooksExist();
+  const { hooks } = (asyncWrap ??= require("internal/shared").asyncWrap);
+  return hooks !== undefined && hooks.enabledHooksExist();
 }
 
 /**

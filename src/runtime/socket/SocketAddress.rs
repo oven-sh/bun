@@ -276,7 +276,9 @@ impl SocketAddress {
         let (ip, presentation) = match (options.address, options.family) {
             (Some(address), _) => {
                 let text = address.to_utf8();
-                let ip = ip_address::parse_uv_inet_pton(&text);
+                // `uv_ip6_addr()` looks at 39 bytes in front of a zone.
+                let cut = strings::index_of_char_usize(&text, b'%').is_some_and(|zone| zone > 39);
+                let ip = ip_address::parse_uv_inet_pton(if cut { &text[..39] } else { &text });
                 let goes_on = strings::index_of_any(&text, b"%\0").is_some();
                 drop(text);
                 (ip, if goes_on { BunString::DEAD } else { address })
@@ -355,6 +357,54 @@ impl SocketAddress {
             _presentation: JsCell::new(BunString::DEAD),
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn SocketAddress__onStructuredCloneSerialize(
+    this: &SocketAddress,
+    serializer: &mut bun_jsc::CloneSerializer,
+) {
+    use bun_io::Write as _;
+    let mut record = [0u8; CLONE_LEN];
+    record[1..3].copy_from_slice(&this.port().to_le_bytes());
+    if let Some(sin6) = this._addr.as_sin6() {
+        record[0] = 1;
+        record[3..19].copy_from_slice(&sin6.addr);
+        record[19..23].copy_from_slice(&sin6.flowinfo.to_le_bytes());
+        record[23..].copy_from_slice(&sin6.scope_id.to_le_bytes());
+    } else {
+        record[3..7].copy_from_slice(&this._addr.sin.addr.to_ne_bytes());
+    }
+    _ = serializer.write_all(&record);
+}
+
+const CLONE_LEN: usize = 27;
+
+/// `JSValue::ZERO`: the bytes are not a valid record.
+///
+/// # Safety
+/// `[*ptr, end)` is the unread part of the `SerializedScriptValue`'s buffer.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn SocketAddress__onStructuredCloneDeserialize(
+    global: &JSGlobalObject,
+    ptr: &mut *const u8,
+    end: *const u8,
+) -> JSValue {
+    // SAFETY: fn contract.
+    let unread = unsafe { bun_core::ffi::slice(*ptr, (end as usize) - (*ptr as usize)) };
+    let Some((record, rest)) = unread.split_first_chunk::<CLONE_LEN>() else {
+        return JSValue::ZERO;
+    };
+    *ptr = rest.as_ptr();
+    let [is_ipv6, p0, p1, addr @ .., f0, f1, f2, f3, s0, s1, s2, s3] = *record;
+    let port = u16::from_le_bytes([p0, p1]);
+    let address = if is_ipv6 == 1 {
+        let flowinfo = u32::from_le_bytes([f0, f1, f2, f3]);
+        SocketAddress::init_ipv6(addr, port, flowinfo, u32::from_le_bytes([s0, s1, s2, s3]))
+    } else {
+        SocketAddress::init_ipv4([addr[0], addr[1], addr[2], addr[3]], port)
+    };
+    bun_jsc::JsClass::to_js(address, global)
 }
 
 // =============================================================================

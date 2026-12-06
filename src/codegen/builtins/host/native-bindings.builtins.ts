@@ -1,6 +1,6 @@
 // The objects that the host answers for `$cpp(file, symbol)`, each from the code of the function of that name. operand-changes.builtins.ts says which binding answers which of the objects whose functions change an operand.
 import * as b from "bun-builtins-table";
-import { fsOperandUses, heapsOfViews } from "./fs-operands.ts";
+import { fsOperandUses, heapsOfViews, readFileSyncOperandUses } from "./fs-operands.ts";
 import { answering, constructing } from "./native-code.ts";
 
 const externalState = ["ExternalState"];
@@ -40,12 +40,16 @@ const convertsDomain = {
 } satisfies b.FunctionField;
 
 // The options of a node:fs operation decide the type of its result (args::*::from_js in node_fs.rs).
-const parsesFsOptions = (args: Readonly<Record<string, b.TableType>>, returns: b.TableType) =>
+const parsesFsOptions = (
+  args: Readonly<Record<string, b.TableType>>,
+  returns: b.TableType,
+  uses: readonly b.UseSpec[] = fsOperandUses,
+) =>
   ({
     ...operandCodeOnly,
     args,
     returns,
-    uses: Object.fromEntries(Object.keys(args).map(name => [name, fsOperandUses])),
+    uses: Object.fromEntries(Object.keys(args).map(name => [name, uses])),
     reads: heapsOfViews,
     writes: heapsOfViews,
     implementation: b.hostCall,
@@ -89,16 +93,30 @@ export default b.declarations(
     b.union(b.instance("Stats"), b.instance("BigIntStats")).fresh,
     withoutFsOptions(b.instance("Stats").fresh),
   ),
+  fsSyncFunction("fsyncSync", b.undefined),
+  fsSyncFunction("openSync", b.i32),
+  fsSyncFunction("unlinkSync", b.undefined),
   fsSyncFunction("lstatSync", statsIfFound, withoutFsOptions(b.instance("Stats").fresh)),
   fsSyncFunction(
     "readdirSync",
     b.instance("Array").holding({ element: b.union(b.string, b.instance("Buffer"), b.instance("Dirent")).fresh }).fresh,
     withoutFsOptions(b.instance("Array").holding({ element: b.string }).fresh),
   ),
-  fsSyncFunction("readFileSync", b.union(b.string, b.instance("Buffer")).fresh, {
-    ...parsesFsOptions({ path: b.any, encoding: stringEncodings, others: b.any.rest }, b.string),
-    isSpecialCase: true,
-  }),
+  // Only options that are an object can name a view under `buffer`: the Buffer then lies over its bytes, and a function there is called (fs-operands.ts).
+  b.static("native:Bindgen:node_fs_binding.bind.ts:readFileSync", [
+    {
+      ...parsesFsOptions({ path: b.any, encoding: stringEncodings, others: b.any.rest }, b.string),
+      isSpecialCase: true,
+    },
+    {
+      ...parsesFsOptions(
+        { path: b.any, options: b.primitiveValue.optional, others: b.any.rest },
+        b.union(b.string, b.instance("Buffer")).fresh,
+      ),
+      isSpecialCase: true,
+    },
+    parsesFsOptions({ operands: b.any.rest }, b.union(b.string, b.instance("Buffer")), readFileSyncOperandUses),
+  ]),
   fsSyncFunction("statSync", statsIfFound, withoutFsOptions(b.instance("Stats").fresh)),
 
   bagOfFunctions(ttyFunctions, {
@@ -161,6 +179,14 @@ export default b.declarations(
       construct: constructing(b.instance(`MIMEBinding.${name}`), b.hostCall),
     }),
   ),
+  b.static(`${mimeClasses}.MIMEType.parse`, {
+    args: { string: b.any.optional },
+    returns: b.union(b.instance("MIMEBinding.MIMEType"), b.null),
+    capability: "js",
+    throws: true,
+    uses: { string: [b.runs("ToPrimitive")] },
+    implementation: b.hostCall,
+  }),
   // createJSMIMEBinding(): an object with the two constructors: a call of it throws.
   b.static("native:Cpp:JSMIMEParams.cpp:createJSMIMEBinding", {
     getter: b.builtin(mimeClasses),

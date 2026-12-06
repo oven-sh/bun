@@ -1,7 +1,5 @@
 'use strict';
 const common = require('../common');
-if (common.isWindows)
-  common.skip('Bun does not support listening on a Windows named pipe yet');
 
 if (!common.hasCrypto)
   common.skip('missing crypto');
@@ -23,6 +21,7 @@ const server = https.createServer(options, common.mustCall((req, res) => {
 
 server.listen(common.PIPE, common.mustCall(() => {
   https.get({
+    agent: false,
     socketPath: common.PIPE,
     rejectUnauthorized: false
   });

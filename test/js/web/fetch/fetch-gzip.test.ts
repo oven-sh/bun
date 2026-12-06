@@ -1,6 +1,7 @@
 import { Socket } from "bun";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, gcTick, isASAN, isWindows, tempDir, tls } from "harness";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { truncateSync } from "node:fs";
 import { createServer } from "node:http";
@@ -1580,7 +1581,7 @@ it.each([
   ["br", (it: Buffer) => brotliCompressSync(it, { params: { 1: 2 } })],
   ["zstd", zstdCompressSync],
 ] as const)("a long %s body whose start is unlike the rest", async (coding, compress) => {
-  const [noise, zeros] = [crypto.getRandomValues(Buffer.alloc(1 << 20)), Buffer.alloc(4 << 20)];
+  const [noise, zeros] = [randomBytes(1 << 20), Buffer.alloc(4 << 20)];
   for (const parts of [
     [noise, zeros],
     [zeros, noise],

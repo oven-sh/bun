@@ -227,20 +227,15 @@ impl Stream {
             .is_some_and(|declared| self.recv_body_bytes.get() > declared)
     }
 
-    /// The Pad Length of a frame with `frame_len` octets of content, which may grow to `max_len`.
-    pub(crate) fn padding_for(&self, frame_len: usize, max_len: usize) -> u8 {
-        match self.padding_strategy.get() {
-            PaddingStrategy::None => 0,
-            PaddingStrategy::Aligned => {
-                let past_boundary = (frame_len + 9) % 8;
-                if past_boundary == 0 {
-                    return 0;
-                }
-                let padded_len = (frame_len + (8 - past_boundary)).min(max_len);
-                padded_len.saturating_sub(frame_len).min(255) as u8
-            }
-            PaddingStrategy::Max => max_len.saturating_sub(frame_len).min(255) as u8,
-        }
+    /// The Pad Length of a frame with `frame_len` octets of content, which may grow to `max_len` with that field.
+    pub(crate) fn padding_for(&self, frame_len: usize, max_len: usize) -> Option<u8> {
+        let wanted = match self.padding_strategy.get() {
+            PaddingStrategy::None => return None,
+            PaddingStrategy::Aligned => (8 - (frame_len + 9) % 8) % 8,
+            PaddingStrategy::Max => 256,
+        };
+        let added = wanted.min(max_len.saturating_sub(frame_len));
+        added.checked_sub(1).map(|padding| padding as u8)
     }
 }
 

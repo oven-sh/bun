@@ -68,10 +68,13 @@ const kFlowing = 1 << 24;
 const kHasPaused = 1 << 25;
 const kPaused = 1 << 26;
 const kDataListening = 1 << 27;
+const kEndScheduled = 1 << 28;
+const kEofReadablePending = 1 << 29;
 
 // TODO(benjamingr) it is likely slower to do it this way than with free functions
 function makeBitMapDescriptor(bit) {
   return {
+    __proto__: null,
     enumerable: false,
     get() {
       return (this[kState] & bit) !== 0;
@@ -603,7 +606,7 @@ Readable.prototype.read = function (n) {
   // If we're asking for more than the current hwm, then raise the hwm.
   if (n > state.highWaterMark) state.highWaterMark = computeNewHighWaterMark(n);
 
-  if (n !== 0) state[kState] &= ~kEmittedReadable;
+  if (n !== 0) state[kState] &= ~(kEmittedReadable | kEofReadablePending);
 
   // If we're doing read(0) to trigger a readable event, but we
   // already have a bunch of data in the buffer, then just trigger
@@ -736,7 +739,12 @@ function onEofChunk(stream, state) {
     // If we are sync, wait until next tick to emit the data.
     // Otherwise we risk emitting data in the flow()
     // the readable code triggers during a read() call.
-    emitReadable(stream);
+    if ((state[kState] & (kFlowing | kNeedReadable)) !== 0 || stream.listenerCount("readable") > 0) {
+      emitReadable(stream);
+    } else {
+      // Nobody is observing: a 'readable' listener attached later gets the event (Readable.prototype.on).
+      state[kState] |= kEofReadablePending;
+    }
   } else {
     // Emit 'readable' now to make sure it gets picked up.
     state[kState] &= ~kNeedReadable;
@@ -905,7 +913,14 @@ Readable.prototype.pipe = function (dest, pipeOpts) {
     // flowing again.
     // So, if this is awaiting a drain, then we just call it now.
     // If we don't know, then assume that we are waiting for one.
-    if (ondrain && state.awaitDrainWriters && (!dest._writableState || dest._writableState.needDrain)) ondrain();
+    // nodejs/node#64310 removed the needDrain test. A destroyed source keeps it: Bun's resume() still runs on one.
+    if (
+      ondrain &&
+      state.awaitDrainWriters &&
+      ((state[kState] & kDestroyed) === 0 || !dest._writableState || dest._writableState.needDrain)
+    ) {
+      ondrain();
+    }
   }
 
   function pause() {
@@ -1075,8 +1090,14 @@ Readable.prototype.on = function (ev, fn) {
       $debug("on readable");
       if (state.length) {
         emitReadable(this);
-      } else if ((state[kState] & kReading) === 0) {
-        process.nextTick(nReadingNextTick, this);
+      } else {
+        if ((state[kState] & kEofReadablePending) !== 0) {
+          state[kState] &= ~kEofReadablePending;
+          emitReadable(this);
+        }
+        if ((state[kState] & kReading) === 0) {
+          process.nextTick(nReadingNextTick, this);
+        }
       }
     }
   }
@@ -1153,13 +1174,9 @@ function nReadingNextTick(self) {
 // If the user uses them, then switch into old mode.
 Readable.prototype.resume = function () {
   const state = this._readableState;
-  // Node 26 (nodejs/node#62557) early-returns on kDestroyed. We narrow it to
-  // kDestroyed && kEndEmitted: fd-slicer-style readables set `destroyed` right
-  // before push(null), and the full guard strands their buffered tail when a
-  // piped dest drains (yauzl/extract-zip). Once 'end' has fired there is
-  // nothing left to flush, so becoming a no-op restores readableFlowing /
-  // isPaused() parity for consumers that resume() past EOF (Readable.toWeb).
-  if ((state[kState] & (kDestroyed | kEndEmitted)) === (kDestroyed | kEndEmitted)) {
+  // Node returns for any destroyed stream (nodejs/node#62557). fd-slicer (yauzl, extract-zip) assigns `destroyed`
+  // before push(null) without closing, and its buffered tail must still flow.
+  if ((state[kState] & kDestroyed) !== 0 && (state[kState] & (kClosed | kEndEmitted)) !== 0) {
     return this;
   }
   if ((state[kState] & kFlowing) === 0) {
@@ -1263,7 +1280,7 @@ Readable.prototype.wrap = function (stream) {
 
   // Proxy all the other methods. Important when wrapping filters and duplexes.
   const streamKeys = ObjectKeys(stream);
-  for (let j = 1; j < streamKeys.length; j++) {
+  for (let j = 0; j < streamKeys.length; j++) {
     const i = streamKeys[j];
     if (this[i] === undefined && typeof stream[i] === "function") {
       this[i] = stream[i].bind(stream);
@@ -1674,14 +1691,16 @@ function endReadable(stream) {
   const state = stream._readableState;
 
   $debug("endReadable");
-  if ((state[kState] & kEndEmitted) === 0) {
-    state[kState] |= kEnded;
+  if ((state[kState] & (kEndEmitted | kEndScheduled)) === 0) {
+    state[kState] |= kEnded | kEndScheduled;
     process.nextTick(endReadableNT, state, stream);
   }
 }
 
 function endReadableNT(state, stream) {
   $debug("endReadableNT");
+
+  state[kState] &= ~kEndScheduled;
 
   // Check that we didn't get one last unshift.
   if ((state[kState] & (kErrored | kCloseEmitted | kEndEmitted)) === 0 && state.length === 0) {

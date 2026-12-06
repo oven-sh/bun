@@ -106,7 +106,7 @@ test.each([
 // The sources lie beside the executable: a package name is walked up for from the folder of the importer's source, as under `bun run`, and from nowhere else.
 test.each([
   ["what the exports of the nearer copy of a package allow", { answer: "the nearer copy" }],
-  ["what they refuse", { threw: "MODULE_NOT_FOUND" }],
+  ["what they refuse", { threw: "ERR_PACKAGE_PATH_NOT_EXPORTED" }],
   ["a name that the tsconfig.json of the working directory maps", { threw: "MODULE_NOT_FOUND" }],
   ["a name that the package.json of the working directory maps", { threw: "MODULE_NOT_FOUND" }],
 ])(

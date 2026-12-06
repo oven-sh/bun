@@ -2,9 +2,7 @@
 const common = require('../common');
 const assert = require('assert');
 const cp = require('child_process');
-// bun: upstream uses '-i'; that short flag is --install=fallback in bun, so the
-// REPL is reached through the long form.
-const child = cp.spawn(process.execPath, ['--interactive']);
+const child = cp.spawn(process.execPath, ['-i']);
 let output = '';
 
 child.stdout.setEncoding('utf8');

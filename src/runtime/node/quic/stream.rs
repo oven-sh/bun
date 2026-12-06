@@ -11,7 +11,7 @@ use bun_jsc::{
 use bun_lsquic_sys as lsquic;
 
 use super::endpoint::alloc_exposed_array_buffer;
-use super::session::{H3_INTERNAL_ERROR, QuicSession, SessionEvent};
+use super::session::{H3_INTERNAL_ERROR, H3_REQUEST_REJECTED, QuicSession, SessionEvent};
 
 const QUIC_STREAM_HEADERS_KIND_HINTS: u32 = 0;
 const QUIC_STREAM_HEADERS_KIND_INITIAL: u32 = 1;
@@ -39,7 +39,9 @@ pub(crate) struct StreamState {
     pub(crate) wants_stop_sending: u8,
     pub(crate) received_early_data: u8,
     pub(crate) write_desired_size: u32,
-    pub(crate) high_water_mark: u32,
+    pub(crate) budget: u32,
+    /// The code that `closed` rejects with. Unlike `reset_code`, this side can have chosen it.
+    pub(crate) close_code: u64,
 }
 
 pub(crate) const STREAM_STATS_FIELDS: &[&str] = &[
@@ -61,13 +63,18 @@ pub(crate) const STREAM_STATS_FIELDS: &[&str] = &[
 const IDX_STATS_CREATED_AT: usize = 0;
 const IDX_STATS_OPENED_AT: usize = 1;
 const IDX_STATS_RECEIVED_AT: usize = 2;
+const IDX_STATS_ACKED_AT: usize = 3;
 const IDX_STATS_DESTROYED_AT: usize = 4;
 const IDX_STATS_BYTES_RECEIVED: usize = 5;
 const IDX_STATS_BYTES_SENT: usize = 6;
+const IDX_STATS_MAX_OFFSET: usize = 7;
+const IDX_STATS_MAX_OFFSET_ACK: usize = 8;
+const IDX_STATS_MAX_OFFSET_RECV: usize = 9;
+const IDX_STATS_FINAL_SIZE: usize = 10;
 const IDX_STATS_BYTES_ACCUMULATED: usize = 11;
 const IDX_STATS_MAX_BYTES_ACCUMULATED: usize = 12;
 
-const DEFAULT_HIGH_WATER_MARK: u32 = 16 * 1024;
+const DEFAULT_BUDGET: u32 = 16 * 1024;
 
 /// A stream with this many unread bytes stops raising its receive limit until JS has read half of them.
 const INBOUND_HOLD_BYTES: usize = 256 * 1024;
@@ -82,7 +89,6 @@ const DEFAULT_PRIORITY: (u8, bool) = (3, false);
 const PULL_STATUS_EOS: f64 = 0.0;
 const PULL_STATUS_DATA: f64 = 1.0;
 const PULL_STATUS_BLOCKED: f64 = 2.0;
-const PULL_STATUS_ERROR: f64 = -1.0;
 
 /// Identifies a stream within its session. Keys are never reused, so unlike a pointer,
 /// a stale key can't match a newer stream.
@@ -120,7 +126,6 @@ pub(super) struct Inbound {
     pub unread: usize,
     pub window_held: bool,
     pub ended: bool,
-    pub errored: bool,
 }
 
 /// `#[repr(C)]` so `vtable` is at offset 0 — the C shim reads it via
@@ -252,7 +257,7 @@ impl QuicStream {
         this.with_state(|s| {
             s.id = -1;
             s.pending = 1;
-            s.high_water_mark = DEFAULT_HIGH_WATER_MARK;
+            s.budget = DEFAULT_BUDGET;
         });
         if let Some(raw) = raw {
             this.bind_raw(raw);
@@ -428,7 +433,7 @@ impl QuicStream {
         self.this_value.get().get()
     }
     pub(super) fn pre_reset_code(&self) -> Option<u64> {
-        self.with_state(|s| (s.reset != 0).then_some(s.reset_code))
+        self.with_state(|s| (s.reset != 0).then_some(s.close_code))
     }
     pub(super) fn peer_stop_sending_code(&self) -> Option<u64> {
         self.peer_stop_sending_code.get()
@@ -473,6 +478,16 @@ impl QuicStream {
         }
         self.ls().is_some_and(|s| s.has_unacked_data())
     }
+    /// lsquic counts the packets that wait for an ACK, so the offset advances once none is left.
+    pub(super) fn refresh_acknowledged(&self) {
+        let sent = self.read_stat(IDX_STATS_MAX_OFFSET);
+        if sent != self.read_stat(IDX_STATS_MAX_OFFSET_ACK)
+            && self.ls().is_some_and(|s| !s.has_unacked_data())
+        {
+            self.write_stat(IDX_STATS_MAX_OFFSET_ACK, sent);
+            self.write_stat(IDX_STATS_ACKED_AT, super::now_ns());
+        }
+    }
     /// True until lsquic opens the stream.
     pub(super) fn is_pending(&self) -> bool {
         self.with_state(|s| s.pending != 0)
@@ -507,6 +522,7 @@ impl QuicStream {
         });
         if !data.is_empty() {
             self.add_stat(IDX_STATS_BYTES_RECEIVED, data.len() as u64);
+            self.add_stat(IDX_STATS_MAX_OFFSET_RECV, data.len() as u64);
             self.write_stat(IDX_STATS_RECEIVED_AT, super::now_ns());
             let acc = self.read_stat(IDX_STATS_BYTES_ACCUMULATED) + data.len() as u64;
             self.write_stat(IDX_STATS_BYTES_ACCUMULATED, acc);
@@ -517,6 +533,10 @@ impl QuicStream {
         }
         if fin {
             self.with_state(|s| s.fin_received = 1);
+            self.write_stat(
+                IDX_STATS_FINAL_SIZE,
+                self.read_stat(IDX_STATS_BYTES_RECEIVED),
+            );
         }
     }
 
@@ -565,8 +585,8 @@ impl QuicStream {
             self.stream_id() & STREAM_ID_UNI_BIT != 0 && self.with_state(|s| s.read_ended != 0);
         self.with_state(|s| {
             s.write_ended = 1;
-            if local_uni && code != 0 && s.reset_code == 0 {
-                s.reset_code = code;
+            if local_uni && code != 0 && s.close_code == 0 {
+                s.close_code = code;
             }
         });
         self.discard_outbound();
@@ -595,17 +615,15 @@ impl QuicStream {
         if self.destroyed.get() {
             return;
         }
-        self.inbound.with_mut(|inbound| {
-            inbound.chunks.clear();
-            inbound.unread = 0;
-            inbound.errored = true;
-            inbound.ended = true;
-        });
+        self.inbound.with_mut(|inbound| inbound.ended = true);
         self.with_state(|s| {
             s.reset = 1;
             // First reset wins: lsquic re-resets rejected 0-RTT streams with
             // code 0 after cancel_early_rejected recorded the application
             // error node reports, which would erase it.
+            if s.close_code == 0 {
+                s.close_code = code;
+            }
             if s.reset_code == 0 {
                 s.reset_code = code;
             }
@@ -699,6 +717,7 @@ impl QuicStream {
             self.blocked_reported.set(false);
             self.wrote_to_lsquic.set(true);
             self.add_stat(IDX_STATS_BYTES_SENT, n as u64);
+            self.add_stat(IDX_STATS_MAX_OFFSET, n as u64);
             if (n as usize) < offered {
                 self.note_write_blocked();
                 break;
@@ -723,8 +742,8 @@ impl QuicStream {
         let pending = self.outbound.get().data.len() as u32;
         let (was_full, hwm) = self.with_state(|s| {
             let was_full = s.write_desired_size == 0 && s.has_outbound != 0;
-            s.write_desired_size = s.high_water_mark.saturating_sub(pending);
-            (was_full, s.high_water_mark)
+            s.write_desired_size = s.budget.saturating_sub(pending);
+            (was_full, s.budget)
         });
         if was_full && pending < hwm {
             if let Some(session) = self.session_ref() {
@@ -809,7 +828,7 @@ impl QuicStream {
         }
         self.outbound.with_mut(Outbound::free);
         self.pending_headers.set(Vec::new());
-        // Received bytes stay readable, as in Node. Only a peer's reset discards them.
+        // Received bytes stay readable, as in Node.
         self.inbound.with_mut(|i| i.ended = true);
         self.with_state(|s| s.read_ended = 1);
         if let Some(wakeup) = self.take_wakeup() {
@@ -857,9 +876,7 @@ impl QuicStream {
             return Ok(());
         }
         let (status, buffer) = self.inbound.with_mut(|inbound| {
-            if inbound.errored {
-                (PULL_STATUS_ERROR, None)
-            } else if let Some(chunk) = inbound.chunks.pop_front() {
+            if let Some(chunk) = inbound.chunks.pop_front() {
                 inbound.unread -= chunk.len();
                 (PULL_STATUS_DATA, Some(chunk))
             } else if inbound.ended {
@@ -932,7 +949,7 @@ impl QuicStream {
         self.outbound.with_mut(|o| o.started = true);
         self.with_state(|s| {
             s.has_outbound = 1;
-            s.write_desired_size = s.high_water_mark;
+            s.write_desired_size = s.budget;
         });
         Ok(())
     }
@@ -960,7 +977,7 @@ impl QuicStream {
             append(buf.byte_slice());
         }
         let pending = self.outbound.get().data.len() as u32;
-        self.with_state(|s| s.write_desired_size = s.high_water_mark.saturating_sub(pending));
+        self.with_state(|s| s.write_desired_size = s.budget.saturating_sub(pending));
         if let Some(session) = self.session_ref() {
             session.note_stream_write();
         }
@@ -1052,7 +1069,7 @@ impl QuicStream {
         self.with_state(|s| {
             s.write_ended = 1;
             s.reset = 1;
-            s.reset_code = code;
+            s.close_code = code;
         });
         self.discard_outbound();
         match self.ls() {
@@ -1076,8 +1093,8 @@ impl QuicStream {
         self.with_state(|s| {
             s.read_ended = 1;
             // Mirrors Node treating the local stop as the close error.
-            if s.reset_code == 0 {
-                s.reset_code = code;
+            if s.close_code == 0 {
+                s.close_code = code;
             }
         });
         self.kick_write();
@@ -1103,8 +1120,8 @@ impl QuicStream {
             self.inbound.with_mut(|i| i.ended = true);
             self.with_state(|s| {
                 s.read_ended = 1;
-                if s.reset_code == 0 {
-                    s.reset_code = code;
+                if s.close_code == 0 {
+                    s.close_code = code;
                 }
             });
         }
@@ -1112,7 +1129,7 @@ impl QuicStream {
             self.with_state(|s| {
                 s.write_ended = 1;
                 s.reset = 1;
-                s.reset_code = code;
+                s.close_code = code;
             });
             self.discard_outbound();
         }
@@ -1373,8 +1390,6 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, s: &lsquic::lsquic_stre
                 // lsquic resets a request above the id of a GOAWAY without on_reset,
                 // and calls on_read on every tick until the stream is closed.
                 if stream.reset_received() {
-                    /// RFC 9114 §8.1: the server did no application processing.
-                    const H3_REQUEST_REJECTED: u64 = 0x10b;
                     qs.mark_reset(H3_REQUEST_REJECTED);
                     stream.close();
                     if let Some(session) = qs.session_ref() {
@@ -1407,6 +1422,7 @@ impl QuicStream {
 
     /// SAFETY: lsquic makes no more callbacks for the stream, which it frees after this one.
     pub(super) unsafe extern "C" fn on_stream_close(&self, _s: &lsquic::lsquic_stream) {
+        self.refresh_acknowledged();
         self.unfinished_at_close
             .set(self.ls().is_some_and(|s| !s.is_finished()));
         self.raw.set(None);

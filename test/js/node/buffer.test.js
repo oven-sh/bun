@@ -93,7 +93,7 @@ function getEncodingOps(encoding) {
     case "utf-16le":
     case "utf16le":
       return {
-        write: Buffer.prototype.utf16leWrite,
+        write: Buffer.prototype.ucs2Write,
       };
 
     case "utf-16be":
@@ -3491,11 +3491,7 @@ for (let withOverridenBufferWrite of [false, true]) {
           value: 1337,
           enumerable: true,
         });
-        // Node.js throws here, but we can handle it just fine
-        buf.fill("");
-        // `length` is an own enumerable property on `buf` now, which node counts as a
-        // difference, so compare the bytes rather than the objects.
-        expect(Array.from(buf)).toEqual([0, 0, 0, 0]);
+        expect(() => buf.fill("")).toThrow(expect.objectContaining({ code: "ERR_BUFFER_OUT_OF_BOUNDS" }));
       });
 
       it("allocUnsafeSlow().fill()", () => {
@@ -4267,15 +4263,7 @@ describe("*Write methods with NaN/invalid offset and length", () => {
   // Regression test: NaN offset/length values must be handled safely.
   // NaN offset should be treated as 0, and length should be clamped to buffer size.
   // This matches Node.js behavior where V8's IntegerValue converts NaN to 0.
-  const writeMethods = [
-    "utf8Write",
-    "utf16leWrite",
-    "latin1Write",
-    "asciiWrite",
-    "base64Write",
-    "base64urlWrite",
-    "hexWrite",
-  ];
+  const writeMethods = ["utf8Write", "latin1Write", "asciiWrite", "base64Write", "base64urlWrite", "hexWrite"];
 
   for (const method of writeMethods) {
     it(`${method} should handle NaN offset and custom length via ToNumber coercion`, () => {
@@ -4313,7 +4301,7 @@ describe("*Write methods with NaN/invalid offset and length", () => {
     });
   }
 
-  for (const method of ["utf16leWrite", "ucs2Write", "base64Write", "base64urlWrite", "hexWrite"]) {
+  for (const method of ["ucs2Write", "base64Write", "base64urlWrite", "hexWrite"]) {
     it(`${method} should clamp length larger than available buffer space`, () => {
       const buf = Buffer.from("string");
       const written = buf[method]("test".repeat(100), 0, 1000);
@@ -4384,7 +4372,6 @@ describe("raw <enc>Slice / <enc>Write bindings match Node", () => {
     "latin1Slice",
     "asciiSlice",
     "ucs2Slice",
-    "utf16leSlice",
     "base64Slice",
     "base64urlSlice",
     "hexSlice",
@@ -4473,13 +4460,12 @@ describe("raw <enc>Slice / <enc>Write bindings match Node", () => {
     // Node's utf8Write/latin1Write/asciiWrite go through a JS wrapper that rejects an
     // out-of-range length; base64/base64url/hex/ucs2 stay on the clamping C++ binding.
     const strict = ["utf8Write", "latin1Write", "asciiWrite"];
-    const clamping = ["ucs2Write", "utf16leWrite", "base64Write", "base64urlWrite", "hexWrite"];
+    const clamping = ["ucs2Write", "base64Write", "base64urlWrite", "hexWrite"];
     const source = {
       utf8Write: "hello",
       latin1Write: "hello",
       asciiWrite: "hello",
       ucs2Write: "hello",
-      utf16leWrite: "hello",
       base64Write: "aGVsbG8=",
       base64urlWrite: "aGVsbG8",
       hexWrite: "68656c6c6f",
@@ -4491,7 +4477,6 @@ describe("raw <enc>Slice / <enc>Write bindings match Node", () => {
     it.each(clamping)("%s clamps an oversized length to the space left", method => {
       const expected = {
         ucs2Write: { written: 2, hex: "cccccccccccc6800cc" },
-        utf16leWrite: { written: 2, hex: "cccccccccccc6800cc" },
         base64Write: { written: 3, hex: "cccccccccccc68656c" },
         base64urlWrite: { written: 3, hex: "cccccccccccc68656c" },
         hexWrite: { written: 3, hex: "cccccccccccc68656c" },
@@ -4543,7 +4528,6 @@ describe("raw <enc>Slice / <enc>Write bindings match Node", () => {
     it.each(clamping)("%s with a NaN offset and no length writes from offset 0", method => {
       const expected = {
         ucs2Write: { written: 8, hex: "680065006c006c00cc" },
-        utf16leWrite: { written: 8, hex: "680065006c006c00cc" },
         base64Write: { written: 5, hex: "68656c6c6fcccccccc" },
         base64urlWrite: { written: 5, hex: "68656c6c6fcccccccc" },
         hexWrite: { written: 5, hex: "68656c6c6fcccccccc" },
@@ -5466,7 +5450,7 @@ it("read*/write* called without a receiver throw the same error as .call(undefin
   ]) {
     // When a captured variable is called bare, JSC passes its scope object as `this`.
     const callee = Buffer.prototype[name];
-    expect(() => callee(a, b, c)).toThrow('The "buf" argument must be of type Buffer. Received undefined');
+    expect(() => callee(a, b, c)).toThrow('The "buf" argument must be an instance of Buffer. Received undefined');
     // `constructor` is captured, so it lives in that scope object and is still uninitialized during the call.
     // The error message must not read it to describe the receiver.
     let constructor;

@@ -544,15 +544,40 @@ describe.each(implementations)("ws client handshake request ($name)", ({ ws: imp
     type Socket = InstanceType<typeof WebSocket>;
     const found = "HTTP/1.1 302 Found\r\nLocation: /dest\r\nContent-Length: 0\r\n\r\n";
 
-    // Destroying the request destroys the socket, but npm ws has no listeners on it yet. It goes on to emit 'open', and
-    // learns about the socket from its 'close' event. The built-in's native client fails the handshake instead.
-    const destroyed = (error: string[]) => (builtin ? ["upgrade 101 rs=0", ...error] : [...openEvents, abnormalClose]);
+    // node:http leaves the socket of a completed exchange alone, so with npm ws these calls do nothing.
+    test.skipIf(builtin).each([
+      { call: "req.destroy()", act: req => req.destroy(), event: "upgrade" },
+      { call: "req.destroy(error)", act: req => req.destroy(new Error("boom")), event: "upgrade" },
+      { call: "req.abort()", act: req => req.abort(), event: "upgrade" },
+      { call: "req.destroy()", act: req => req.destroy(), event: "open" },
+      { call: "req.abort()", act: req => req.abort(), event: "open" },
+    ] as { call: string; act: RequestAction; event: string }[])(
+      "$call in an '$event' listener leaves the connection open",
+      async ({ act, event }) => {
+        await using client = await connectClient(implementation, { perMessageDeflate: false });
+        const { ws } = client;
+        const req: ClientRequest = (ws as any)._req;
+        ws.on(event, () => act(req));
+        const conn = await client.peer.connection();
+        await client.opened;
+        ws.send("still");
+        expect(await conn.next()).toBe('text "still"');
+        expect(client.events).toEqual(openEvents);
+      },
+    );
+
+    // The built-in's native client fails the handshake.
+    const destroyed = (error: string[]) => ["upgrade 101 rs=0", ...error];
     const aborted = ["upgrade 101 rs=0", ...closedBeforeOpen];
 
     test.each([
-      { call: "req.destroy()", act: req => req.destroy(), events: destroyed(hangUp) },
-      { call: "req.destroy(error)", act: req => req.destroy(new Error("boom")), events: destroyed(boom) },
-      { call: "req.abort()", act: req => req.abort(), events: destroyed(hangUp) },
+      ...(builtin
+        ? [
+            { call: "req.destroy()", act: req => req.destroy(), events: destroyed(hangUp) },
+            { call: "req.destroy(error)", act: req => req.destroy(new Error("boom")), events: destroyed(boom) },
+            { call: "req.abort()", act: req => req.abort(), events: destroyed(hangUp) },
+          ]
+        : []),
       { call: "req.destroy() and ws.terminate()", act: (req, ws) => (req.destroy(), ws.terminate()), events: aborted },
       { call: "req.destroy() and ws.close()", act: (req, ws) => (req.destroy(), ws.close()), events: aborted },
       { call: "ws.terminate() and req.destroy()", act: (req, ws) => (ws.terminate(), req.destroy()), events: aborted },
@@ -574,15 +599,16 @@ describe.each(implementations)("ws client handshake request ($name)", ({ ws: imp
 
     // Only the connection keeps the child alive, so it exits once the connection has closed.
     test.concurrent.each(["destroy", "abort"])(
-      "req.%s() in an 'upgrade' listener that then throws still closes the connection",
+      `req.%s() in an 'upgrade' listener that then throws ${builtin ? "still closes" : "does not close"} the connection`,
       async method => {
         await using peer = await createPeer({ allowHalfOpen: false });
         const script = `
           const ws = new WebSocket(process.env.PEER_URL);
           const req = ws._req;
           for (const name of ["open", "error", "close"]) ws.on(name, () => console.log(name));
-          ws.on("upgrade", () => {
+          ws.on("upgrade", ({ socket }) => {
             req.${method}();
+            ${builtin ? "" : `setImmediate(() => (console.log("destroyed " + socket.destroyed), socket.destroy()));`}
             throw new Error("thrown by the listener");
           });
         `;
@@ -591,7 +617,7 @@ describe.each(implementations)("ws client handshake request ($name)", ({ ws: imp
         expect(await conn.remainingFrames()).toEqual([]);
         // The throw leaves npm ws CONNECTING.
         expect(await child).toEqual({
-          lines: ['uncaught Error "thrown by the listener"', ...(builtin ? ["error", "close"] : [])],
+          lines: ['uncaught Error "thrown by the listener"', ...(builtin ? ["error", "close"] : ["destroyed false"])],
           stderr: "",
           exitCode: 0,
         });
@@ -600,8 +626,12 @@ describe.each(implementations)("ws client handshake request ($name)", ({ ws: imp
     );
 
     test.each([
-      { call: "req.destroy()", act: req => req.destroy() },
-      { call: "req.abort()", act: req => req.abort() },
+      ...(builtin
+        ? [
+            { call: "req.destroy()", act: req => req.destroy() },
+            { call: "req.abort()", act: req => req.abort() },
+          ]
+        : []),
       { call: "ws.terminate() and req.destroy()", act: (req, ws) => (ws.terminate(), req.destroy()) },
     ] as { call: string; act(req: ClientRequest, ws: Socket): void }[])(
       "$call in an 'open' listener emits 'close' 1006",
@@ -654,8 +684,8 @@ describe.each(implementations)("ws client handshake request ($name)", ({ ws: imp
 
   describe("the 'unexpected-response' request", () => {
     /** A client that has already emitted 'unexpected-response', plus that event's request. */
-    async function rejectedClient(options: ClientOptions = {}) {
-      const client = await connectClient(implementation, options, { respond: () => forbidden });
+    async function rejectedClient(options: ClientOptions = {}, response = forbidden) {
+      const client = await connectClient(implementation, options, { respond: () => response });
       try {
         const [req] = (await nextEvent(client.ws, "unexpected-response")) as [ClientRequest];
         return { ...client, req, [Symbol.asyncDispose]: client[Symbol.asyncDispose] };
@@ -709,6 +739,17 @@ describe.each(implementations)("ws client handshake request ($name)", ({ ws: imp
         requestEvents: ["close"],
       },
       { call: "req.abort()", act: req => void req.abort(), aborted: true, requestEvents: ["abort", "close"] },
+      // node:http drops the error once the response is complete.
+      ...(builtin
+        ? []
+        : [
+            {
+              call: "req.destroy(error) after the whole response",
+              act: req => req.destroy(new Error("boom")),
+              aborted: false,
+              requestEvents: ["close"],
+            },
+          ]),
     ] as { call: string; act: RequestAction; aborted: boolean; requestEvents: string[] }[])(
       "$call leaves the socket CONNECTING and emits nothing",
       async ({ act, aborted, requestEvents }) => {
@@ -724,8 +765,11 @@ describe.each(implementations)("ws client handshake request ($name)", ({ ws: imp
       },
     );
 
-    test("req.destroy(error) emits 'error' with that error, then 'close' 1006", async () => {
-      await using client = await rejectedClient();
+    test.each([
+      { when: "inside the response", response: forbidden.slice(0, -1) },
+      ...(builtin ? [{ when: "after the whole response", response: forbidden }] : []),
+    ])("req.destroy(error) $when emits 'error' with that error, then 'close' 1006", async ({ response }) => {
+      await using client = await rejectedClient({}, response);
       const { ws, req } = client;
       const error = new Error("boom");
       const watched = watchRequest(req);

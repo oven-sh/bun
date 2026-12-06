@@ -331,6 +331,10 @@ _http_incoming[IncomingMessage][prototype][_dump] cew function
 _http_incoming[IncomingMessage][prototype][_dump]: function function name="_dump" length=0 above=Function extensible=true
 _http_incoming[IncomingMessage][prototype][_dump][length] c-- number
 _http_incoming[IncomingMessage][prototype][_dump][name] c-- string
+_http_incoming[detachAbortSignal] cew function
+_http_incoming[detachAbortSignal]: function function name="detachAbortSignal" length=1 above=Function extensible=true
+_http_incoming[detachAbortSignal][length] c-- number
+_http_incoming[detachAbortSignal][name] c-- string
 _http_incoming[kReqShouldKeepAlive] cew symbol
 _http_incoming[readStart] cew function
 _http_incoming[readStart]: function function name="readStart" length=1 above=Function extensible=true
@@ -351,6 +355,14 @@ _http_outgoing[parseUniqueHeadersOption] cew function
 _http_outgoing[parseUniqueHeadersOption]: function function name="parseUniqueHeadersOption" length=1 above=Function extensible=true
 _http_outgoing[parseUniqueHeadersOption][length] c-- number
 _http_outgoing[parseUniqueHeadersOption][name] c-- string
+_http_outgoing[isValidHeaderName] cew function
+_http_outgoing[isValidHeaderName]: function function name="isValidHeaderName" length=1 above=Function extensible=true
+_http_outgoing[isValidHeaderName][length] c-- number
+_http_outgoing[isValidHeaderName][name] c-- string
+_http_outgoing[isValidHeaderValue] cew function
+_http_outgoing[isValidHeaderValue]: function function name="isValidHeaderValue" length=2 above=Function extensible=true
+_http_outgoing[isValidHeaderValue][length] c-- number
+_http_outgoing[isValidHeaderValue][name] c-- string
 _http_outgoing[validateHeaderName] cew function
 _http_outgoing[validateHeaderName] = _http_common[validateHeaderName]
 _http_outgoing[validateHeaderValue] cew function
@@ -506,9 +518,9 @@ _http_server[Server][prototype][constructor] = _http_server[Server]
 _http_server[Server][prototype][_requestCert] c-a accessor get=function set=function
 _http_server[Server][prototype][_rejectUnauthorized] c-a accessor get=function set=function
 _http_server[Server][prototype][_handshakeTimeout] c-a accessor get=function set=function
+_http_server[Server][prototype][_sharedCreds] c-a accessor get=function set=function
 _http_server[Server][prototype][_ALPNCallback] c-a accessor get=function set=function
 _http_server[Server][prototype][_SNICallback] c-a accessor get=function set=function
-_http_server[Server][prototype][_sharedCreds] c-a accessor get=function set=function
 _http_server[Server][prototype][listening] cea accessor get=function set=undefined
 _http_server[Server][prototype][ref] cew function
 _http_server[Server][prototype][ref]: function function name="" length=0 above=Function extensible=true
@@ -550,6 +562,10 @@ _http_server[Server][prototype][setTimeout] cew function
 _http_server[Server][prototype][setTimeout]: function function name="" length=2 above=Function extensible=true
 _http_server[Server][prototype][setTimeout][length] c-- number
 _http_server[Server][prototype][setTimeout][name] c-- string
+_http_server[Server][prototype][Symbol(kTLSServer)] cew function
+_http_server[Server][prototype][Symbol(kTLSServer)]: function function name="" length=0 above=Function extensible=true
+_http_server[Server][prototype][Symbol(kTLSServer)][length] c-- number
+_http_server[Server][prototype][Symbol(kTLSServer)][name] c-- string
 _http_server[Server][prototype][Symbol(IncomingMessage)] cew undefined
 _http_server[Server][prototype][Symbol(ServerResponse)] cew undefined
 _http_server[Server][prototype][Symbol(http.server.connectionsCheckingInterval)] cew undefined
@@ -634,7 +650,6 @@ _http_server[ServerResponse][prototype][_implicitHeader]: function function name
 _http_server[ServerResponse][prototype][_implicitHeader][length] c-- number
 _http_server[ServerResponse][prototype][_implicitHeader][name] c-- string
 _http_server[ServerResponse][prototype][writableNeedDrain] --a accessor get=function set=undefined
-_http_server[ServerResponse][prototype][writableFinished] --a accessor get=function set=undefined
 _http_server[ServerResponse][prototype][writableLength] --a accessor get=function set=undefined
 _http_server[ServerResponse][prototype][_send] cew function
 _http_server[ServerResponse][prototype][_send]: function function name="" length=4 above=Function extensible=true
@@ -660,7 +675,6 @@ _http_server[ServerResponse][prototype][flushHeaders] cew function
 _http_server[ServerResponse][prototype][flushHeaders]: function function name="" length=0 above=Function extensible=true
 _http_server[ServerResponse][prototype][flushHeaders][length] c-- number
 _http_server[ServerResponse][prototype][flushHeaders][name] c-- string
-_http_server[ServerResponse][prototype][Symbol(kFinishesWithoutLastWrite)] cew boolean
 _http_server[ServerResponse][prototype][Symbol(kPendingFinish)] cew undefined
 _http_server[setupConnectionsTracking] cew function
 _http_server[setupConnectionsTracking]: function function name="setupConnectionsTracking" length=0 above=Function extensible=true
@@ -1127,14 +1141,6 @@ async_hooks[AsyncLocalStorage][prototype][withScope] c-w function
 async_hooks[AsyncLocalStorage][prototype][withScope]: function function name="withScope" length=1 above=Function extensible=true
 async_hooks[AsyncLocalStorage][prototype][withScope][length] c-- number
 async_hooks[AsyncLocalStorage][prototype][withScope][name] c-- string
-async_hooks[AsyncLocalStorage][prototype][_enable] c-w function
-async_hooks[AsyncLocalStorage][prototype][_enable]: function function name="_enable" length=0 above=Function extensible=true
-async_hooks[AsyncLocalStorage][prototype][_enable][length] c-- number
-async_hooks[AsyncLocalStorage][prototype][_enable][name] c-- string
-async_hooks[AsyncLocalStorage][prototype][_propagate] c-w function
-async_hooks[AsyncLocalStorage][prototype][_propagate]: function function name="_propagate" length=3 above=Function extensible=true
-async_hooks[AsyncLocalStorage][prototype][_propagate][length] c-- number
-async_hooks[AsyncLocalStorage][prototype][_propagate][name] c-- string
 async_hooks[AsyncLocalStorage][bind] c-w function
 async_hooks[AsyncLocalStorage][bind]: function function name="bind" length=1 above=Function extensible=true
 async_hooks[AsyncLocalStorage][bind][length] c-- number
@@ -1160,65 +1166,76 @@ async_hooks[executionAsyncResource]: function function name="executionAsyncResou
 async_hooks[executionAsyncResource][length] c-- number
 async_hooks[executionAsyncResource][name] c-- string
 async_hooks[asyncWrapProviders] cew object
-async_hooks[asyncWrapProviders]: object above=Object extensible=true
-async_hooks[asyncWrapProviders][NONE] cew number
-async_hooks[asyncWrapProviders][DIRHANDLE] cew number
-async_hooks[asyncWrapProviders][DNSCHANNEL] cew number
-async_hooks[asyncWrapProviders][ELDHISTOGRAM] cew number
-async_hooks[asyncWrapProviders][FILEHANDLE] cew number
-async_hooks[asyncWrapProviders][FILEHANDLECLOSEREQ] cew number
-async_hooks[asyncWrapProviders][FIXEDSIZEBLOBCOPY] cew number
-async_hooks[asyncWrapProviders][FSEVENTWRAP] cew number
-async_hooks[asyncWrapProviders][FSREQCALLBACK] cew number
-async_hooks[asyncWrapProviders][FSREQPROMISE] cew number
-async_hooks[asyncWrapProviders][GETADDRINFOREQWRAP] cew number
-async_hooks[asyncWrapProviders][GETNAMEINFOREQWRAP] cew number
-async_hooks[asyncWrapProviders][HEAPSNAPSHOT] cew number
-async_hooks[asyncWrapProviders][HTTP2SESSION] cew number
-async_hooks[asyncWrapProviders][HTTP2STREAM] cew number
-async_hooks[asyncWrapProviders][HTTP2PING] cew number
-async_hooks[asyncWrapProviders][HTTP2SETTINGS] cew number
-async_hooks[asyncWrapProviders][HTTPINCOMINGMESSAGE] cew number
-async_hooks[asyncWrapProviders][HTTPCLIENTREQUEST] cew number
-async_hooks[asyncWrapProviders][JSSTREAM] cew number
-async_hooks[asyncWrapProviders][JSUDPWRAP] cew number
-async_hooks[asyncWrapProviders][MESSAGEPORT] cew number
-async_hooks[asyncWrapProviders][PIPECONNECTWRAP] cew number
-async_hooks[asyncWrapProviders][PIPESERVERWRAP] cew number
-async_hooks[asyncWrapProviders][PIPEWRAP] cew number
-async_hooks[asyncWrapProviders][PROCESSWRAP] cew number
-async_hooks[asyncWrapProviders][PROMISE] cew number
-async_hooks[asyncWrapProviders][QUERYWRAP] cew number
-async_hooks[asyncWrapProviders][SHUTDOWNWRAP] cew number
-async_hooks[asyncWrapProviders][SIGNALWRAP] cew number
-async_hooks[asyncWrapProviders][STATWATCHER] cew number
-async_hooks[asyncWrapProviders][STREAMPIPE] cew number
-async_hooks[asyncWrapProviders][TCPCONNECTWRAP] cew number
-async_hooks[asyncWrapProviders][TCPSERVERWRAP] cew number
-async_hooks[asyncWrapProviders][TCPWRAP] cew number
-async_hooks[asyncWrapProviders][TTYWRAP] cew number
-async_hooks[asyncWrapProviders][UDPSENDWRAP] cew number
-async_hooks[asyncWrapProviders][UDPWRAP] cew number
-async_hooks[asyncWrapProviders][SIGINTWATCHDOG] cew number
-async_hooks[asyncWrapProviders][WORKER] cew number
-async_hooks[asyncWrapProviders][WORKERHEAPSNAPSHOT] cew number
-async_hooks[asyncWrapProviders][WRITEWRAP] cew number
-async_hooks[asyncWrapProviders][ZLIB] cew number
-async_hooks[asyncWrapProviders][CHECKPRIMEREQUEST] cew number
-async_hooks[asyncWrapProviders][PBKDF2REQUEST] cew number
-async_hooks[asyncWrapProviders][KEYPAIRGENREQUEST] cew number
-async_hooks[asyncWrapProviders][KEYGENREQUEST] cew number
-async_hooks[asyncWrapProviders][KEYEXPORTREQUEST] cew number
-async_hooks[asyncWrapProviders][CIPHERREQUEST] cew number
-async_hooks[asyncWrapProviders][DERIVEBITSREQUEST] cew number
-async_hooks[asyncWrapProviders][HASHREQUEST] cew number
-async_hooks[asyncWrapProviders][RANDOMBYTESREQUEST] cew number
-async_hooks[asyncWrapProviders][RANDOMPRIMEREQUEST] cew number
-async_hooks[asyncWrapProviders][SCRYPTREQUEST] cew number
-async_hooks[asyncWrapProviders][SIGNREQUEST] cew number
-async_hooks[asyncWrapProviders][TLSWRAP] cew number
-async_hooks[asyncWrapProviders][VERIFYREQUEST] cew number
-async_hooks[asyncWrapProviders][INSPECTORJSBINDING] cew number
+async_hooks[asyncWrapProviders]: object above=null extensible=false
+async_hooks[asyncWrapProviders][NONE] -e- number
+async_hooks[asyncWrapProviders][DIRHANDLE] -e- number
+async_hooks[asyncWrapProviders][DNSCHANNEL] -e- number
+async_hooks[asyncWrapProviders][ELDHISTOGRAM] -e- number
+async_hooks[asyncWrapProviders][FILEHANDLE] -e- number
+async_hooks[asyncWrapProviders][FILEHANDLECLOSEREQ] -e- number
+async_hooks[asyncWrapProviders][BLOBREADER] -e- number
+async_hooks[asyncWrapProviders][FSEVENTWRAP] -e- number
+async_hooks[asyncWrapProviders][FSREQCALLBACK] -e- number
+async_hooks[asyncWrapProviders][FSREQPROMISE] -e- number
+async_hooks[asyncWrapProviders][GETADDRINFOREQWRAP] -e- number
+async_hooks[asyncWrapProviders][GETNAMEINFOREQWRAP] -e- number
+async_hooks[asyncWrapProviders][HEAPSNAPSHOT] -e- number
+async_hooks[asyncWrapProviders][HTTP2SESSION] -e- number
+async_hooks[asyncWrapProviders][HTTP2STREAM] -e- number
+async_hooks[asyncWrapProviders][HTTP2PING] -e- number
+async_hooks[asyncWrapProviders][HTTP2SETTINGS] -e- number
+async_hooks[asyncWrapProviders][HTTPINCOMINGMESSAGE] -e- number
+async_hooks[asyncWrapProviders][HTTPCLIENTREQUEST] -e- number
+async_hooks[asyncWrapProviders][LOCKS] -e- number
+async_hooks[asyncWrapProviders][DTLS_ENDPOINT] -e- number
+async_hooks[asyncWrapProviders][DTLS_SESSION] -e- number
+async_hooks[asyncWrapProviders][JSSTREAM] -e- number
+async_hooks[asyncWrapProviders][MESSAGEPORT] -e- number
+async_hooks[asyncWrapProviders][PIPECONNECTWRAP] -e- number
+async_hooks[asyncWrapProviders][PIPESERVERWRAP] -e- number
+async_hooks[asyncWrapProviders][PIPEWRAP] -e- number
+async_hooks[asyncWrapProviders][PROCESSWRAP] -e- number
+async_hooks[asyncWrapProviders][PROMISE] -e- number
+async_hooks[asyncWrapProviders][QUERYWRAP] -e- number
+async_hooks[asyncWrapProviders][QUIC_ENDPOINT] -e- number
+async_hooks[asyncWrapProviders][QUIC_LOGSTREAM] -e- number
+async_hooks[asyncWrapProviders][QUIC_SESSION] -e- number
+async_hooks[asyncWrapProviders][QUIC_STREAM] -e- number
+async_hooks[asyncWrapProviders][QUIC_UDP] -e- number
+async_hooks[asyncWrapProviders][SHUTDOWNWRAP] -e- number
+async_hooks[asyncWrapProviders][SIGNALWRAP] -e- number
+async_hooks[asyncWrapProviders][STATWATCHER] -e- number
+async_hooks[asyncWrapProviders][STREAMPIPE] -e- number
+async_hooks[asyncWrapProviders][TCPCONNECTWRAP] -e- number
+async_hooks[asyncWrapProviders][TCPSERVERWRAP] -e- number
+async_hooks[asyncWrapProviders][TCPWRAP] -e- number
+async_hooks[asyncWrapProviders][TTYWRAP] -e- number
+async_hooks[asyncWrapProviders][UDPSENDWRAP] -e- number
+async_hooks[asyncWrapProviders][UDPWRAP] -e- number
+async_hooks[asyncWrapProviders][SIGINTWATCHDOG] -e- number
+async_hooks[asyncWrapProviders][WORKER] -e- number
+async_hooks[asyncWrapProviders][WORKERCPUPROFILE] -e- number
+async_hooks[asyncWrapProviders][WORKERCPUUSAGE] -e- number
+async_hooks[asyncWrapProviders][WORKERHEAPPROFILE] -e- number
+async_hooks[asyncWrapProviders][WORKERHEAPSNAPSHOT] -e- number
+async_hooks[asyncWrapProviders][WORKERHEAPSTATISTICS] -e- number
+async_hooks[asyncWrapProviders][WRITEWRAP] -e- number
+async_hooks[asyncWrapProviders][ZLIB] -e- number
+async_hooks[asyncWrapProviders][CHECKPRIMEREQUEST] -e- number
+async_hooks[asyncWrapProviders][PBKDF2REQUEST] -e- number
+async_hooks[asyncWrapProviders][KEYPAIRGENREQUEST] -e- number
+async_hooks[asyncWrapProviders][KEYGENREQUEST] -e- number
+async_hooks[asyncWrapProviders][KEYEXPORTREQUEST] -e- number
+async_hooks[asyncWrapProviders][ARGON2REQUEST] -e- number
+async_hooks[asyncWrapProviders][CIPHERREQUEST] -e- number
+async_hooks[asyncWrapProviders][DERIVEBITSREQUEST] -e- number
+async_hooks[asyncWrapProviders][HASHREQUEST] -e- number
+async_hooks[asyncWrapProviders][RANDOMBYTESREQUEST] -e- number
+async_hooks[asyncWrapProviders][RANDOMPRIMEREQUEST] -e- number
+async_hooks[asyncWrapProviders][SCRYPTREQUEST] -e- number
+async_hooks[asyncWrapProviders][SIGNREQUEST] -e- number
+async_hooks[asyncWrapProviders][TLSWRAP] -e- number
+async_hooks[asyncWrapProviders][VERIFYREQUEST] -e- number
 async_hooks[AsyncResource] cew function
 async_hooks[AsyncResource]: function class name="AsyncResource" length=2 above=Function extensible=true
 async_hooks[AsyncResource][length] c-- number
@@ -1227,14 +1244,6 @@ async_hooks[AsyncResource][prototype] --- object
 async_hooks[AsyncResource][prototype]: object above=Object extensible=true
 async_hooks[AsyncResource][prototype][constructor] c-w function
 async_hooks[AsyncResource][prototype][constructor] = async_hooks[AsyncResource]
-async_hooks[AsyncResource][prototype][emitBefore] c-w function
-async_hooks[AsyncResource][prototype][emitBefore]: function function name="emitBefore" length=0 above=Function extensible=true
-async_hooks[AsyncResource][prototype][emitBefore][length] c-- number
-async_hooks[AsyncResource][prototype][emitBefore][name] c-- string
-async_hooks[AsyncResource][prototype][emitAfter] c-w function
-async_hooks[AsyncResource][prototype][emitAfter]: function function name="emitAfter" length=0 above=Function extensible=true
-async_hooks[AsyncResource][prototype][emitAfter][length] c-- number
-async_hooks[AsyncResource][prototype][emitAfter][name] c-- string
 async_hooks[AsyncResource][prototype][asyncId] c-w function
 async_hooks[AsyncResource][prototype][asyncId]: function async name="asyncId" length=0 above=Function extensible=true
 async_hooks[AsyncResource][prototype][asyncId][length] c-- number
@@ -1273,6 +1282,7 @@ child_process[ChildProcess][prototype][stdout] cea accessor get=function set=und
 child_process[ChildProcess][prototype][stderr] cea accessor get=function set=undefined
 child_process[ChildProcess][prototype][stdio] cea accessor get=function set=undefined
 child_process[ChildProcess][prototype][connected] c-a accessor get=function set=undefined
+child_process[ChildProcess][prototype][_handle] c-a accessor get=function set=undefined
 child_process[ChildProcess][prototype][spawn] c-w function
 child_process[ChildProcess][prototype][spawn]: function function name="spawn" length=1 above=Function extensible=true
 child_process[ChildProcess][prototype][spawn][length] c-- number
@@ -1303,7 +1313,7 @@ child_process[execFile]: function function name="execFile" length=4 above=Functi
 child_process[execFile][length] c-- number
 child_process[execFile][name] c-- string
 child_process[execFile][Symbol(nodejs.util.promisify.custom)] c-- function
-child_process[execFile][Symbol(nodejs.util.promisify.custom)]: function function name="" length=0 above=Function extensible=true
+child_process[execFile][Symbol(nodejs.util.promisify.custom)]: function function name="execFile" length=0 above=Function extensible=true
 child_process[execFile][Symbol(nodejs.util.promisify.custom)][length] c-- number
 child_process[execFile][Symbol(nodejs.util.promisify.custom)][name] c-- string
 child_process[execFile][Symbol(nodejs.util.promisify.custom)][Symbol(nodejs.util.promisify.custom)] cew function
@@ -1313,7 +1323,7 @@ child_process[exec]: function function name="exec" length=3 above=Function exten
 child_process[exec][length] c-- number
 child_process[exec][name] c-- string
 child_process[exec][Symbol(nodejs.util.promisify.custom)] c-- function
-child_process[exec][Symbol(nodejs.util.promisify.custom)]: function function name="" length=0 above=Function extensible=true
+child_process[exec][Symbol(nodejs.util.promisify.custom)]: function function name="exec" length=0 above=Function extensible=true
 child_process[exec][Symbol(nodejs.util.promisify.custom)][length] c-- number
 child_process[exec][Symbol(nodejs.util.promisify.custom)][name] c-- string
 child_process[exec][Symbol(nodejs.util.promisify.custom)][Symbol(nodejs.util.promisify.custom)] cew function
@@ -1351,10 +1361,18 @@ dgram[Socket][prototype][bind] cew function
 dgram[Socket][prototype][bind]: function function name="" length=2 above=Function extensible=true
 dgram[Socket][prototype][bind][length] c-- number
 dgram[Socket][prototype][bind][name] c-- string
+dgram[Socket][prototype][bindSync] cew function
+dgram[Socket][prototype][bindSync]: function function name="" length=0 above=Function extensible=true
+dgram[Socket][prototype][bindSync][length] c-- number
+dgram[Socket][prototype][bindSync][name] c-- string
 dgram[Socket][prototype][connect] cew function
 dgram[Socket][prototype][connect]: function function name="" length=3 above=Function extensible=true
 dgram[Socket][prototype][connect][length] c-- number
 dgram[Socket][prototype][connect][name] c-- string
+dgram[Socket][prototype][connectSync] cew function
+dgram[Socket][prototype][connectSync]: function function name="" length=2 above=Function extensible=true
+dgram[Socket][prototype][connectSync][length] c-- number
+dgram[Socket][prototype][connectSync][name] c-- string
 dgram[Socket][prototype][disconnect] cew function
 dgram[Socket][prototype][disconnect]: function function name="" length=0 above=Function extensible=true
 dgram[Socket][prototype][disconnect][length] c-- number
@@ -1768,6 +1786,10 @@ http[get]: function function name="get" length=3 above=Function extensible=true
 http[get][length] c-- number
 http[get][name] c-- string
 http[maxHeaderSize] cea accessor get=function set=function
+http[isValidHeaderName] cew function
+http[isValidHeaderName] = _http_outgoing[isValidHeaderName]
+http[isValidHeaderValue] cew function
+http[isValidHeaderValue] = _http_outgoing[isValidHeaderValue]
 http[validateHeaderName] cew function
 http[validateHeaderName] = _http_common[validateHeaderName]
 http[validateHeaderValue] cew function
@@ -1780,6 +1802,14 @@ http[setGlobalProxyFromEnv] cew function
 http[setGlobalProxyFromEnv]: function function name="setGlobalProxyFromEnv" length=0 above=Function extensible=true
 http[setGlobalProxyFromEnv][length] c-- number
 http[setGlobalProxyFromEnv][name] c-- string
+http[websocketMask] cew function
+http[websocketMask]: function function name="websocketMask" length=5 above=Function extensible=true
+http[websocketMask][length] c-- number
+http[websocketMask][name] c-- string
+http[websocketUnmask] cew function
+http[websocketUnmask]: function function name="websocketUnmask" length=2 above=Function extensible=true
+http[websocketUnmask][length] c-- number
+http[websocketUnmask][name] c-- string
 http[globalAgent] cea accessor get=function set=function
 http[ClientRequest] cew function
 http[ClientRequest] = _http_client[ClientRequest]
@@ -1961,6 +1991,51 @@ https[request]: function function name="request" length=0 above=Function extensi
 https[request][length] c-- number
 https[request][name] c-- string
 net: object above=Object extensible=true
+net[_TransferredBoundSocket] cew function
+net[_TransferredBoundSocket]: function function name="_TransferredBoundSocket" length=0 above=Function extensible=true
+net[_TransferredBoundSocket][length] c-- number
+net[_TransferredBoundSocket][name] c-- string
+net[_TransferredBoundSocket][prototype] cew object
+net[_TransferredBoundSocket][prototype]: object above=Object extensible=true
+net[_TransferredBoundSocket][prototype][constructor] c-w function
+net[_TransferredBoundSocket][prototype][constructor]: function class name="BoundSocket" length=0 above=Function extensible=true
+net[_TransferredBoundSocket][prototype][constructor][length] c-- number
+net[_TransferredBoundSocket][prototype][constructor][name] c-- string
+net[_TransferredBoundSocket][prototype][constructor][prototype] --- object
+net[_TransferredBoundSocket][prototype][constructor][prototype] = net[_TransferredBoundSocket][prototype]
+net[_TransferredBoundSocket][prototype][address] c-w function
+net[_TransferredBoundSocket][prototype][address]: function function name="address" length=0 above=Function extensible=true
+net[_TransferredBoundSocket][prototype][address][length] c-- number
+net[_TransferredBoundSocket][prototype][address][name] c-- string
+net[_TransferredBoundSocket][prototype][fd] c-w function
+net[_TransferredBoundSocket][prototype][fd]: function function name="fd" length=0 above=Function extensible=true
+net[_TransferredBoundSocket][prototype][fd][length] c-- number
+net[_TransferredBoundSocket][prototype][fd][name] c-- string
+net[_TransferredBoundSocket][prototype][close] c-w function
+net[_TransferredBoundSocket][prototype][close]: function function name="close" length=0 above=Function extensible=true
+net[_TransferredBoundSocket][prototype][close][length] c-- number
+net[_TransferredBoundSocket][prototype][close][name] c-- string
+net[_TransferredBoundSocket][prototype][isPipe] c-a accessor get=function set=undefined
+net[_TransferredBoundSocket][prototype][Symbol(Symbol.dispose)] c-w function
+net[_TransferredBoundSocket][prototype][Symbol(Symbol.dispose)]: function function name="[Symbol.dispose]" length=0 above=Function extensible=true
+net[_TransferredBoundSocket][prototype][Symbol(Symbol.dispose)][length] c-- number
+net[_TransferredBoundSocket][prototype][Symbol(Symbol.dispose)][name] c-- string
+net[_TransferredBoundSocket][prototype][Symbol(kBoundSocketConsume)] c-w function
+net[_TransferredBoundSocket][prototype][Symbol(kBoundSocketConsume)]: function function name="[kBoundSocketConsume]" length=0 above=Function extensible=true
+net[_TransferredBoundSocket][prototype][Symbol(kBoundSocketConsume)][length] c-- number
+net[_TransferredBoundSocket][prototype][Symbol(kBoundSocketConsume)][name] c-- string
+net[_TransferredBoundSocket][prototype][Symbol(messaging_transfer_list_symbol)] c-w function
+net[_TransferredBoundSocket][prototype][Symbol(messaging_transfer_list_symbol)]: function function name="[messaging_transfer_list_symbol]" length=0 above=Function extensible=true
+net[_TransferredBoundSocket][prototype][Symbol(messaging_transfer_list_symbol)][length] c-- number
+net[_TransferredBoundSocket][prototype][Symbol(messaging_transfer_list_symbol)][name] c-- string
+net[_TransferredBoundSocket][prototype][Symbol(messaging_transfer_symbol)] c-w function
+net[_TransferredBoundSocket][prototype][Symbol(messaging_transfer_symbol)]: function function name="[messaging_transfer_symbol]" length=0 above=Function extensible=true
+net[_TransferredBoundSocket][prototype][Symbol(messaging_transfer_symbol)][length] c-- number
+net[_TransferredBoundSocket][prototype][Symbol(messaging_transfer_symbol)][name] c-- string
+net[_TransferredBoundSocket][prototype][Symbol(messaging_deserialize_symbol)] c-w function
+net[_TransferredBoundSocket][prototype][Symbol(messaging_deserialize_symbol)]: function function name="[messaging_deserialize_symbol]" length=1 above=Function extensible=true
+net[_TransferredBoundSocket][prototype][Symbol(messaging_deserialize_symbol)][length] c-- number
+net[_TransferredBoundSocket][prototype][Symbol(messaging_deserialize_symbol)][name] c-- string
 net[createServer] cew function
 net[createServer]: function function name="createServer" length=2 above=Function extensible=true
 net[createServer][length] c-- number
@@ -1986,6 +2061,10 @@ net[Server][prototype][close] cew function
 net[Server][prototype][close]: function function name="close" length=1 above=Function extensible=true
 net[Server][prototype][close][length] c-- number
 net[Server][prototype][close][name] c-- string
+net[Server][prototype][_setupWorker] cew function
+net[Server][prototype][_setupWorker]: function function name="" length=1 above=Function extensible=true
+net[Server][prototype][_setupWorker][length] c-- number
+net[Server][prototype][_setupWorker][name] c-- string
 net[Server][prototype][_emitCloseIfDrained] cew function
 net[Server][prototype][_emitCloseIfDrained]: function function name="_emitCloseIfDrained" length=0 above=Function extensible=true
 net[Server][prototype][_emitCloseIfDrained][length] c-- number
@@ -2030,6 +2109,18 @@ net[Server][prototype][Symbol(kArmHandshakeTimeout)] cew function
 net[Server][prototype][Symbol(kArmHandshakeTimeout)]: function function name="" length=1 above=Function extensible=true
 net[Server][prototype][Symbol(kArmHandshakeTimeout)][length] c-- number
 net[Server][prototype][Symbol(kArmHandshakeTimeout)][name] c-- string
+net[Server][prototype][Symbol(messaging_transfer_list_symbol)] cew function
+net[Server][prototype][Symbol(messaging_transfer_list_symbol)]: function function name="" length=0 above=Function extensible=true
+net[Server][prototype][Symbol(messaging_transfer_list_symbol)][length] c-- number
+net[Server][prototype][Symbol(messaging_transfer_list_symbol)][name] c-- string
+net[Server][prototype][Symbol(messaging_transfer_symbol)] cew function
+net[Server][prototype][Symbol(messaging_transfer_symbol)]: function function name="" length=0 above=Function extensible=true
+net[Server][prototype][Symbol(messaging_transfer_symbol)][length] c-- number
+net[Server][prototype][Symbol(messaging_transfer_symbol)][name] c-- string
+net[Server][prototype][Symbol(messaging_deserialize_symbol)] cew function
+net[Server][prototype][Symbol(messaging_deserialize_symbol)]: function function name="" length=1 above=Function extensible=true
+net[Server][prototype][Symbol(messaging_deserialize_symbol)][length] c-- number
+net[Server][prototype][Symbol(messaging_deserialize_symbol)][name] c-- string
 net[createConnection] cew function
 net[createConnection]: function function name="createConnection" length=0 above=Function extensible=true
 net[createConnection][length] c-- number
@@ -2130,7 +2221,7 @@ net[Socket][prototype][resetAndDestroy]: function function name="resetAndDestroy
 net[Socket][prototype][resetAndDestroy][length] c-- number
 net[Socket][prototype][resetAndDestroy][name] c-- string
 net[Socket][prototype][setKeepAlive] cew function
-net[Socket][prototype][setKeepAlive]: function function name="setKeepAlive" length=0 above=Function extensible=true
+net[Socket][prototype][setKeepAlive]: function function name="setKeepAlive" length=4 above=Function extensible=true
 net[Socket][prototype][setKeepAlive][length] c-- number
 net[Socket][prototype][setKeepAlive][name] c-- string
 net[Socket][prototype][setNoDelay] cew function
@@ -2178,7 +2269,7 @@ net[Socket][prototype][Symbol(kCloseRawConnection)]: function function name="" l
 net[Socket][prototype][Symbol(kCloseRawConnection)][length] c-- number
 net[Socket][prototype][Symbol(kCloseRawConnection)][name] c-- string
 net[Socket][prototype][Symbol(kReinitializeHandle)] cew function
-net[Socket][prototype][Symbol(kReinitializeHandle)]: function function name="reinitializeHandle" length=1 above=Function extensible=true
+net[Socket][prototype][Symbol(kReinitializeHandle)]: function function name="reinitializeHandle" length=0 above=Function extensible=true
 net[Socket][prototype][Symbol(kReinitializeHandle)][length] c-- number
 net[Socket][prototype][Symbol(kReinitializeHandle)][name] c-- string
 net[Socket][prototype][Symbol(kReadStop)] cew function
@@ -2193,6 +2284,20 @@ net[Socket][prototype][Symbol(kUpgradeClientTLS)] cew function
 net[Socket][prototype][Symbol(kUpgradeClientTLS)]: function function name="" length=2 above=Function extensible=true
 net[Socket][prototype][Symbol(kUpgradeClientTLS)][length] c-- number
 net[Socket][prototype][Symbol(kUpgradeClientTLS)][name] c-- string
+net[Socket][prototype][Symbol(messaging_transfer_list_symbol)] cew function
+net[Socket][prototype][Symbol(messaging_transfer_list_symbol)]: function function name="" length=0 above=Function extensible=true
+net[Socket][prototype][Symbol(messaging_transfer_list_symbol)][length] c-- number
+net[Socket][prototype][Symbol(messaging_transfer_list_symbol)][name] c-- string
+net[Socket][prototype][Symbol(messaging_transfer_symbol)] cew function
+net[Socket][prototype][Symbol(messaging_transfer_symbol)]: function function name="" length=0 above=Function extensible=true
+net[Socket][prototype][Symbol(messaging_transfer_symbol)][length] c-- number
+net[Socket][prototype][Symbol(messaging_transfer_symbol)][name] c-- string
+net[Socket][prototype][Symbol(messaging_deserialize_symbol)] cew function
+net[Socket][prototype][Symbol(messaging_deserialize_symbol)]: function function name="" length=1 above=Function extensible=true
+net[Socket][prototype][Symbol(messaging_deserialize_symbol)][length] c-- number
+net[Socket][prototype][Symbol(messaging_deserialize_symbol)][name] c-- string
+net[BoundSocket] cew function
+net[BoundSocket] = net[_TransferredBoundSocket][prototype][constructor]
 net[_normalizeArgs] cew function
 net[_normalizeArgs]: function function name="normalizeArgs" length=1 above=Function extensible=true
 net[_normalizeArgs][length] c-- number
@@ -2223,47 +2328,47 @@ net[Stream] cew function
 net[Stream] = net[Socket]
 path: object above=Object extensible=true
 path[resolve] cew function
-path[resolve]: function native name="bound resolve" length=1 above=Function extensible=true
+path[resolve]: function native name="resolve" length=0 above=Function extensible=true
 path[resolve][length] c-- number
 path[resolve][name] c-- string
 path[normalize] cew function
-path[normalize]: function native name="bound normalize" length=1 above=Function extensible=true
+path[normalize]: function native name="normalize" length=1 above=Function extensible=true
 path[normalize][length] c-- number
 path[normalize][name] c-- string
 path[isAbsolute] cew function
-path[isAbsolute]: function native name="bound isAbsolute" length=1 above=Function extensible=true
+path[isAbsolute]: function native name="isAbsolute" length=1 above=Function extensible=true
 path[isAbsolute][length] c-- number
 path[isAbsolute][name] c-- string
 path[join] cew function
-path[join]: function native name="bound join" length=1 above=Function extensible=true
+path[join]: function native name="join" length=0 above=Function extensible=true
 path[join][length] c-- number
 path[join][name] c-- string
 path[relative] cew function
-path[relative]: function native name="bound relative" length=1 above=Function extensible=true
+path[relative]: function native name="relative" length=2 above=Function extensible=true
 path[relative][length] c-- number
 path[relative][name] c-- string
 path[toNamespacedPath] cew function
-path[toNamespacedPath]: function native name="bound toNamespacedPath" length=1 above=Function extensible=true
+path[toNamespacedPath]: function function name="toNamespacedPath" length=1 above=Function extensible=true
 path[toNamespacedPath][length] c-- number
 path[toNamespacedPath][name] c-- string
 path[dirname] cew function
-path[dirname]: function native name="bound dirname" length=1 above=Function extensible=true
+path[dirname]: function native name="dirname" length=1 above=Function extensible=true
 path[dirname][length] c-- number
 path[dirname][name] c-- string
 path[basename] cew function
-path[basename]: function native name="bound basename" length=1 above=Function extensible=true
+path[basename]: function native name="basename" length=2 above=Function extensible=true
 path[basename][length] c-- number
 path[basename][name] c-- string
 path[extname] cew function
-path[extname]: function native name="bound extname" length=1 above=Function extensible=true
+path[extname]: function native name="extname" length=1 above=Function extensible=true
 path[extname][length] c-- number
 path[extname][name] c-- string
 path[format] cew function
-path[format]: function native name="bound format" length=1 above=Function extensible=true
+path[format]: function native name="bound _format" length=1 above=Function extensible=true
 path[format][length] c-- number
 path[format][name] c-- string
 path[parse] cew function
-path[parse]: function native name="bound parse" length=1 above=Function extensible=true
+path[parse]: function native name="parse" length=1 above=Function extensible=true
 path[parse][length] c-- number
 path[parse][name] c-- string
 path[sep] cew string
@@ -2271,47 +2376,47 @@ path[delimiter] cew string
 path[win32] cew object
 path[win32]: object above=Object extensible=true
 path[win32][resolve] cew function
-path[win32][resolve]: function native name="bound resolve" length=1 above=Function extensible=true
+path[win32][resolve]: function native name="resolve" length=0 above=Function extensible=true
 path[win32][resolve][length] c-- number
 path[win32][resolve][name] c-- string
 path[win32][normalize] cew function
-path[win32][normalize]: function native name="bound normalize" length=1 above=Function extensible=true
+path[win32][normalize]: function native name="normalize" length=1 above=Function extensible=true
 path[win32][normalize][length] c-- number
 path[win32][normalize][name] c-- string
 path[win32][isAbsolute] cew function
-path[win32][isAbsolute]: function native name="bound isAbsolute" length=1 above=Function extensible=true
+path[win32][isAbsolute]: function native name="isAbsolute" length=1 above=Function extensible=true
 path[win32][isAbsolute][length] c-- number
 path[win32][isAbsolute][name] c-- string
 path[win32][join] cew function
-path[win32][join]: function native name="bound join" length=1 above=Function extensible=true
+path[win32][join]: function native name="join" length=0 above=Function extensible=true
 path[win32][join][length] c-- number
 path[win32][join][name] c-- string
 path[win32][relative] cew function
-path[win32][relative]: function native name="bound relative" length=1 above=Function extensible=true
+path[win32][relative]: function native name="relative" length=2 above=Function extensible=true
 path[win32][relative][length] c-- number
 path[win32][relative][name] c-- string
 path[win32][toNamespacedPath] cew function
-path[win32][toNamespacedPath]: function native name="bound toNamespacedPath" length=1 above=Function extensible=true
+path[win32][toNamespacedPath]: function function name="toNamespacedPath" length=1 above=Function extensible=true
 path[win32][toNamespacedPath][length] c-- number
 path[win32][toNamespacedPath][name] c-- string
 path[win32][dirname] cew function
-path[win32][dirname]: function native name="bound dirname" length=1 above=Function extensible=true
+path[win32][dirname]: function native name="dirname" length=1 above=Function extensible=true
 path[win32][dirname][length] c-- number
 path[win32][dirname][name] c-- string
 path[win32][basename] cew function
-path[win32][basename]: function native name="bound basename" length=1 above=Function extensible=true
+path[win32][basename]: function native name="basename" length=2 above=Function extensible=true
 path[win32][basename][length] c-- number
 path[win32][basename][name] c-- string
 path[win32][extname] cew function
-path[win32][extname]: function native name="bound extname" length=1 above=Function extensible=true
+path[win32][extname]: function native name="extname" length=1 above=Function extensible=true
 path[win32][extname][length] c-- number
 path[win32][extname][name] c-- string
 path[win32][format] cew function
-path[win32][format]: function native name="bound format" length=1 above=Function extensible=true
+path[win32][format]: function native name="bound _format" length=1 above=Function extensible=true
 path[win32][format][length] c-- number
 path[win32][format][name] c-- string
 path[win32][parse] cew function
-path[win32][parse]: function native name="bound parse" length=1 above=Function extensible=true
+path[win32][parse]: function native name="parse" length=1 above=Function extensible=true
 path[win32][parse][length] c-- number
 path[win32][parse][name] c-- string
 path[win32][sep] cew string
@@ -2685,18 +2790,6 @@ timers[clearImmediate]: function native name="clearImmediate" length=1 above=Fun
 timers[clearImmediate][length] c-- number
 timers[clearImmediate][name] c-- string
 timers[promises] cea accessor get=function set=function
-timers[active] cew function
-timers[active]: function function name="active" length=1 above=Function extensible=true
-timers[active][length] c-- number
-timers[active][name] c-- string
-timers[unenroll] cew function
-timers[unenroll]: function function name="unenroll" length=1 above=Function extensible=true
-timers[unenroll][length] c-- number
-timers[unenroll][name] c-- string
-timers[enroll] cew function
-timers[enroll]: function function name="enroll" length=2 above=Function extensible=true
-timers[enroll][length] c-- number
-timers[enroll][name] c-- string
 tls: object above=Object extensible=true
 tls[CLIENT_RENEG_LIMIT] cew number
 tls[CLIENT_RENEG_WINDOW] cew number
@@ -2720,6 +2813,10 @@ tls[DEFAULT_CIPHERS] cea accessor get=function set=function
 tls[DEFAULT_ECDH_CURVE] cea accessor get=function set=function
 tls[DEFAULT_MAX_VERSION] cea accessor get=function set=function
 tls[DEFAULT_MIN_VERSION] cea accessor get=function set=function
+tls[getCertificateCompressionAlgorithms] cew function
+tls[getCertificateCompressionAlgorithms]: function native name="getCertificateCompressionAlgorithms" length=0 above=Function extensible=true
+tls[getCertificateCompressionAlgorithms][length] c-- number
+tls[getCertificateCompressionAlgorithms][name] c-- string
 tls[getCiphers] cew function
 tls[getCiphers]: function function name="getCiphers" length=0 above=Function extensible=true
 tls[getCiphers][length] c-- number
@@ -3008,7 +3105,7 @@ url[URLSearchParams][prototype][size] cea accessor get=function set=undefined
 url[URLSearchParams][prototype][Symbol(Symbol.iterator)] c-w function
 url[URLSearchParams][prototype][Symbol(Symbol.iterator)] = url[URLSearchParams][prototype][entries]
 url[URLSearchParams][prototype][Symbol(nodejs.util.inspect.custom)] c-w function
-url[URLSearchParams][prototype][Symbol(nodejs.util.inspect.custom)]: function native name="anonymous" length=2 above=Function extensible=true
+url[URLSearchParams][prototype][Symbol(nodejs.util.inspect.custom)]: function native name="[nodejs.util.inspect.custom]" length=2 above=Function extensible=true
 url[URLSearchParams][prototype][Symbol(nodejs.util.inspect.custom)][length] c-- number
 url[URLSearchParams][prototype][Symbol(nodejs.util.inspect.custom)][name] c-- string
 url[URLSearchParams][prototype][Symbol(Symbol.toStringTag)] c-- string
@@ -3020,6 +3117,10 @@ url[URL][prototype] --- object
 url[URL][prototype]: object above=Object extensible=true
 url[URL][prototype][constructor] c-w function
 url[URL][prototype][constructor] = url[URL]
+url[URL][prototype][toString] cew function
+url[URL][prototype][toString]: function native name="toString" length=0 above=Function extensible=true
+url[URL][prototype][toString][length] c-- number
+url[URL][prototype][toString][name] c-- string
 url[URL][prototype][href] cea accessor get=function set=function
 url[URL][prototype][origin] cea accessor get=function set=undefined
 url[URL][prototype][protocol] cea accessor get=function set=function
@@ -3029,19 +3130,15 @@ url[URL][prototype][host] cea accessor get=function set=function
 url[URL][prototype][hostname] cea accessor get=function set=function
 url[URL][prototype][port] cea accessor get=function set=function
 url[URL][prototype][pathname] cea accessor get=function set=function
-url[URL][prototype][hash] cea accessor get=function set=function
 url[URL][prototype][search] cea accessor get=function set=function
 url[URL][prototype][searchParams] cea accessor get=function set=undefined
+url[URL][prototype][hash] cea accessor get=function set=function
 url[URL][prototype][toJSON] cew function
 url[URL][prototype][toJSON]: function native name="toJSON" length=0 above=Function extensible=true
 url[URL][prototype][toJSON][length] c-- number
 url[URL][prototype][toJSON][name] c-- string
-url[URL][prototype][toString] cew function
-url[URL][prototype][toString]: function native name="toString" length=0 above=Function extensible=true
-url[URL][prototype][toString][length] c-- number
-url[URL][prototype][toString][name] c-- string
 url[URL][prototype][Symbol(nodejs.util.inspect.custom)] c-w function
-url[URL][prototype][Symbol(nodejs.util.inspect.custom)]: function native name="anonymous" length=2 above=Function extensible=true
+url[URL][prototype][Symbol(nodejs.util.inspect.custom)]: function native name="[nodejs.util.inspect.custom]" length=2 above=Function extensible=true
 url[URL][prototype][Symbol(nodejs.util.inspect.custom)][length] c-- number
 url[URL][prototype][Symbol(nodejs.util.inspect.custom)][name] c-- string
 url[URL][prototype][Symbol(Symbol.toStringTag)] c-- string
@@ -3079,11 +3176,11 @@ url[URLPattern][prototype][search] cea accessor get=function set=undefined
 url[URLPattern][prototype][hash] cea accessor get=function set=undefined
 url[URLPattern][prototype][hasRegExpGroups] cea accessor get=function set=undefined
 url[URLPattern][prototype][test] cew function
-url[URLPattern][prototype][test]: function native name="test" length=0 above=Function extensible=true
+url[URLPattern][prototype][test]: function native name="test" length=2 above=Function extensible=true
 url[URLPattern][prototype][test][length] c-- number
 url[URLPattern][prototype][test][name] c-- string
 url[URLPattern][prototype][exec] cew function
-url[URLPattern][prototype][exec]: function native name="exec" length=0 above=Function extensible=true
+url[URLPattern][prototype][exec]: function native name="exec" length=2 above=Function extensible=true
 url[URLPattern][prototype][exec][length] c-- number
 url[URLPattern][prototype][exec][name] c-- string
 url[URLPattern][prototype][Symbol(Symbol.toStringTag)] c-- string
@@ -3116,6 +3213,10 @@ util[_errnoException] cew function
 util[_errnoException]: function function name="_errnoException" length=3 above=Function extensible=true
 util[_errnoException][length] c-- number
 util[_errnoException][name] c-- string
+util[_exceptionWithHostPort] cew function
+util[_exceptionWithHostPort]: function function name="_exceptionWithHostPort" length=5 above=Function extensible=true
+util[_exceptionWithHostPort][length] c-- number
+util[_exceptionWithHostPort][name] c-- string
 util[_extend] cew function
 util[_extend]: function function name="_extend" length=2 above=Function extensible=true
 util[_extend][length] c-- number
@@ -3129,7 +3230,7 @@ util[convertProcessSignalToExitCode]: function function name="convertProcessSign
 util[convertProcessSignalToExitCode][length] c-- number
 util[convertProcessSignalToExitCode][name] c-- string
 util[debug] cew function
-util[debug]: function function name="debuglog" length=1 above=Function extensible=true
+util[debug]: function function name="debuglog" length=2 above=Function extensible=true
 util[debug][length] c-- number
 util[debug][name] c-- string
 util[debuglog] cew function
@@ -3166,9 +3267,17 @@ util[inherits][length] c-- number
 util[inherits][name] c-- string
 util[inspect] cea accessor get=function set=function
 util[isDeepStrictEqual] cew function
-util[isDeepStrictEqual]: function native name="jsFunctionIsDeepStrictEqual" length=3 above=Function extensible=true
+util[isDeepStrictEqual]: function native name="isDeepStrictEqual" length=3 above=Function extensible=true
 util[isDeepStrictEqual][length] c-- number
 util[isDeepStrictEqual][name] c-- string
+util[isPartialDeepStrictEqual] cew function
+util[isPartialDeepStrictEqual]: function native name="isPartialDeepStrictEqual" length=2 above=Function extensible=true
+util[isPartialDeepStrictEqual][length] c-- number
+util[isPartialDeepStrictEqual][name] c-- string
+util[markPromiseAsHandled] cew function
+util[markPromiseAsHandled]: function function name="markPromiseAsHandled" length=1 above=Function extensible=true
+util[markPromiseAsHandled][length] c-- number
+util[markPromiseAsHandled][name] c-- string
 util[promisify] cew function
 util[promisify]: function function name="promisify" length=1 above=Function extensible=true
 util[promisify][length] c-- number
@@ -3183,8 +3292,16 @@ util[toUSVString] cew function
 util[toUSVString]: function function name="toUSVString" length=1 above=Function extensible=true
 util[toUSVString][length] c-- number
 util[toUSVString][name] c-- string
+util[transferableAbortSignal] cew function
+util[transferableAbortSignal]: function function name="transferableAbortSignal" length=1 above=Function extensible=true
+util[transferableAbortSignal][length] c-- number
+util[transferableAbortSignal][name] c-- string
+util[transferableAbortController] cew function
+util[transferableAbortController]: function function name="transferableAbortController" length=0 above=Function extensible=true
+util[transferableAbortController][length] c-- number
+util[transferableAbortController][name] c-- string
 util[aborted] cew function
-util[aborted]: function function name="aborted" length=2 above=Function extensible=true
+util[aborted]: function async name="aborted" length=2 above=AsyncFunction extensible=true
 util[aborted][length] c-- number
 util[aborted][name] c-- string
 util[types] cew object
@@ -3362,7 +3479,7 @@ util[types][isEventTarget]: function native name="isEventTarget" length=1 above=
 util[types][isEventTarget][length] c-- number
 util[types][isEventTarget][name] c-- string
 util[parseEnv] cew function
-util[parseEnv]: function native name="parseEnv" length=1 above=Function extensible=true
+util[parseEnv]: function function name="parseEnv" length=1 above=Function extensible=true
 util[parseEnv][length] c-- number
 util[parseEnv][name] c-- string
 util[parseArgs] cew function
@@ -3375,15 +3492,19 @@ util[TextDecoder][length] c-- number
 util[TextDecoder][name] c-- string
 util[TextDecoder][prototype] --- object
 util[TextDecoder][prototype]: object above=Object extensible=true
-util[TextDecoder][prototype][decode] -ew function
+util[TextDecoder][prototype][decode] cew function
 util[TextDecoder][prototype][decode]: function native name="decode" length=0 above=Function extensible=true
 util[TextDecoder][prototype][decode][length] c-- number
 util[TextDecoder][prototype][decode][name] c-- string
-util[TextDecoder][prototype][encoding] -ea accessor get=function set=undefined
-util[TextDecoder][prototype][fatal] -ea accessor get=function set=undefined
-util[TextDecoder][prototype][ignoreBOM] -ea accessor get=function set=undefined
+util[TextDecoder][prototype][encoding] cea accessor get=function set=undefined
+util[TextDecoder][prototype][fatal] cea accessor get=function set=undefined
+util[TextDecoder][prototype][ignoreBOM] cea accessor get=function set=undefined
 util[TextDecoder][prototype][constructor] c-w function
 util[TextDecoder][prototype][constructor] = util[TextDecoder]
+util[TextDecoder][prototype][Symbol(nodejs.util.inspect.custom)] c-w function
+util[TextDecoder][prototype][Symbol(nodejs.util.inspect.custom)]: function native name="[nodejs.util.inspect.custom]" length=2 above=Function extensible=true
+util[TextDecoder][prototype][Symbol(nodejs.util.inspect.custom)][length] c-- number
+util[TextDecoder][prototype][Symbol(nodejs.util.inspect.custom)][name] c-- string
 util[TextDecoder][prototype][Symbol(Symbol.toStringTag)] c-- string
 util[TextEncoder] cew function
 util[TextEncoder]: function native name="TextEncoder" length=0 above=Function extensible=true
@@ -3403,6 +3524,10 @@ util[TextEncoder][prototype][encodeInto]: function native name="encodeInto" leng
 util[TextEncoder][prototype][encodeInto][length] c-- number
 util[TextEncoder][prototype][encodeInto][name] c-- string
 util[TextEncoder][prototype][Symbol(Symbol.toStringTag)] c-- string
+util[TextEncoder][prototype][Symbol(nodejs.util.inspect.custom)] c-w function
+util[TextEncoder][prototype][Symbol(nodejs.util.inspect.custom)]: function native name="[nodejs.util.inspect.custom]" length=2 above=Function extensible=true
+util[TextEncoder][prototype][Symbol(nodejs.util.inspect.custom)][length] c-- number
+util[TextEncoder][prototype][Symbol(nodejs.util.inspect.custom)][name] c-- string
 util[MIMEType] cew function
 util[MIMEType]: function native name="MIMEType" length=1 above=Function extensible=true
 util[MIMEType][length] c-- number
@@ -3422,6 +3547,10 @@ util[MIMEType][prototype][toJSON] = util[MIMEType][prototype][toString]
 util[MIMEType][prototype][constructor] c-w function
 util[MIMEType][prototype][constructor] = util[MIMEType]
 util[MIMEType][prototype][Symbol(Symbol.toStringTag)] c-- string
+util[MIMEType][parse] c-w function
+util[MIMEType][parse]: function native name="parse" length=1 above=Function extensible=true
+util[MIMEType][parse][length] c-- number
+util[MIMEType][parse][name] c-- string
 util[MIMEParams] cew function
 util[MIMEParams]: function native name="MIMEParams" length=0 above=Function extensible=true
 util[MIMEParams][length] c-- number
@@ -3471,6 +3600,8 @@ util[diff] cew function
 util[diff]: function function name="diff" length=2 above=Function extensible=true
 util[diff][length] c-- number
 util[diff][name] c-- string
+util[debounce] cea accessor get=function set=undefined
+util[throttle] cea accessor get=function set=undefined
 util[isArray] cew function
 util[isArray]: function native name="isArray" length=1 above=Function extensible=true
 util[isArray][length] c-- number
@@ -3542,6 +3673,7 @@ worker_threads[Worker][prototype][constructor] c-w function
 worker_threads[Worker][prototype][constructor] = worker_threads[Worker]
 worker_threads[Worker][prototype][threadId] c-a accessor get=function set=undefined
 worker_threads[Worker][prototype][threadName] c-a accessor get=function set=undefined
+worker_threads[Worker][prototype][resourceLimits] c-a accessor get=function set=undefined
 worker_threads[Worker][prototype][ref] c-w function
 worker_threads[Worker][prototype][ref]: function function name="ref" length=0 above=Function extensible=true
 worker_threads[Worker][prototype][ref][length] c-- number
@@ -3632,7 +3764,7 @@ worker_threads[BroadcastChannel][prototype][unref][length] c-- number
 worker_threads[BroadcastChannel][prototype][unref][name] c-- string
 worker_threads[BroadcastChannel][prototype][Symbol(Symbol.toStringTag)] c-- string
 worker_threads[BroadcastChannel][prototype][Symbol(nodejs.util.inspect.custom)] c-w function
-worker_threads[BroadcastChannel][prototype][Symbol(nodejs.util.inspect.custom)]: function native name="anonymous" length=2 above=Function extensible=true
+worker_threads[BroadcastChannel][prototype][Symbol(nodejs.util.inspect.custom)]: function native name="[nodejs.util.inspect.custom]" length=2 above=Function extensible=true
 worker_threads[BroadcastChannel][prototype][Symbol(nodejs.util.inspect.custom)][length] c-- number
 worker_threads[BroadcastChannel][prototype][Symbol(nodejs.util.inspect.custom)][name] c-- string
 worker_threads[MessagePort] cew function
@@ -3640,7 +3772,7 @@ worker_threads[MessagePort]: function native name="MessagePort" length=0 above=F
 worker_threads[MessagePort][length] c-- number
 worker_threads[MessagePort][name] c-- string
 worker_threads[MessagePort][prototype] --- object
-worker_threads[MessagePort][prototype]: object above=EventTarget extensible=true
+worker_threads[MessagePort][prototype]: object above=NodeEventTarget extensible=true
 worker_threads[MessagePort][prototype][constructor] c-w function
 worker_threads[MessagePort][prototype][constructor] = worker_threads[MessagePort]
 worker_threads[MessagePort][prototype][onmessage] cea accessor get=function set=function
@@ -3670,8 +3802,12 @@ worker_threads[MessagePort][prototype][hasRef]: function native name="hasRef" le
 worker_threads[MessagePort][prototype][hasRef][length] c-- number
 worker_threads[MessagePort][prototype][hasRef][name] c-- string
 worker_threads[MessagePort][prototype][Symbol(Symbol.toStringTag)] c-- string
+worker_threads[MessagePort][prototype][Symbol(kCreateEvent)] --- function
+worker_threads[MessagePort][prototype][Symbol(kCreateEvent)]: function function name="value" length=2 above=Function extensible=true
+worker_threads[MessagePort][prototype][Symbol(kCreateEvent)][length] c-- number
+worker_threads[MessagePort][prototype][Symbol(kCreateEvent)][name] c-- string
 worker_threads[MessagePort][prototype][Symbol(nodejs.util.inspect.custom)] c-w function
-worker_threads[MessagePort][prototype][Symbol(nodejs.util.inspect.custom)]: function function name="value" length=2 above=Function extensible=true
+worker_threads[MessagePort][prototype][Symbol(nodejs.util.inspect.custom)]: function function name="value" length=3 above=Function extensible=true
 worker_threads[MessagePort][prototype][Symbol(nodejs.util.inspect.custom)][length] c-- number
 worker_threads[MessagePort][prototype][Symbol(nodejs.util.inspect.custom)][name] c-- string
 worker_threads[getEnvironmentData] cew function
@@ -3709,6 +3845,7 @@ worker_threads[receiveMessageOnPort][name] c-- string
 worker_threads[SHARE_ENV] cew symbol
 worker_threads[threadId] cew number
 worker_threads[threadName] cew string
+worker_threads[locks] cea accessor get=function set=undefined
 zlib: object above=Object extensible=true
 zlib[crc32] cew function
 zlib[crc32]: function native name="crc32" length=1 above=Function extensible=true
@@ -4230,13 +4367,13 @@ ReadableState level 1: objectMode:--a ended:--a endEmitted:--a reading:--a const
 WritableState level 0: highWaterMark:cew length:cew corked:cew onwrite:cew writelen:cew bufferedIndex:cew pendingcb:cew Symbol(kState):cew Symbol(kBufferedValue):cew
 WritableState level 1: objectMode:--a finalCalled:--a needDrain:--a ending:--a ended:--a finished:--a destroyed:--a decodeStrings:--a writing:--a sync:--a bufferProcessing:--a constructed:--a prefinished:--a errorEmitted:--a emitClose:--a autoDestroy:--a closed:--a closeEmitted:--a allBuffers:--a allNoop:--a errored:--a writable:--a defaultEncoding:--a writecb:--a afterWriteTickInfo:--a buffered:--a getBuffer:cew bufferedRequestCount:--a Symbol(kOnConstructed):cew
 net.Socket level 0: _events:cew _readableState:cew _writableState:cew allowHalfOpen:cew _maxListeners:cew _parent:cew _parentWrap:cew connecting:cew _host:cew _port:cew timeout:cew _pendingData:cew _pendingEncoding:cew _hadError:cew isServer:cew _handle:cew server:cew _server:cew _peername:cew _sockname:cew _closeAfterHandlingError:cew _eventsCount:cew Symbol(shapeMode):cew Symbol(kCapture):cew Symbol(kupgraded):cew Symbol(kStandaloneWrap):cew Symbol(kOnUpgradedClose):cew Symbol(kOwesRawClose):cew Symbol(kSetNoDelay):cew Symbol(kSetKeepAlive):cew Symbol(kSetKeepAliveInitialDelay):cew Symbol(khandlers):cew Symbol(kDestroyOnRead):cew Symbol(kBytesRead):cew Symbol(kBytesWritten):cew Symbol(kLastBytesSent):cew Symbol(closed):cew Symbol(ended):cew Symbol(kHungUp):cew Symbol(::buntlsconnectoptions::):cew Symbol(::buntimeout::):cew Symbol(kWriteReq):cew Symbol(ksocket):cew
-net.Socket level 1: constructor:c-w address:cew _onTimeout:cew bufferSize:--a bytesRead:-ea _bytesDispatched:--a bytesWritten:--a connect:cew end:cew _destroy:cew _final:cew localAddress:--a localFamily:--a localPort:--a _connecting:--a pending:--a resume:cew pause:cew read:cew _read:cew _reset:cew _getpeername:cew _getsockname:cew readyState:--a ref:cew remotePort:--a remoteAddress:--a remoteFamily:--a resetAndDestroy:cew setKeepAlive:cew setNoDelay:cew setTypeOfService:cew getTypeOfService:cew setTimeout:cew _unrefTimer:cew unref:cew destroySoon:cew _writev:cew _write:cew Symbol(kAttach):cew Symbol(kCloseRawConnection):cew Symbol(kReinitializeHandle):cew Symbol(kReadStop):cew Symbol(::bunUpgradeServerTLS::):cew Symbol(kUpgradeClientTLS):cew
+net.Socket level 1: constructor:c-w address:cew _onTimeout:cew bufferSize:--a bytesRead:-ea _bytesDispatched:--a bytesWritten:--a connect:cew end:cew _destroy:cew _final:cew localAddress:--a localFamily:--a localPort:--a _connecting:--a pending:--a resume:cew pause:cew read:cew _read:cew _reset:cew _getpeername:cew _getsockname:cew readyState:--a ref:cew remotePort:--a remoteAddress:--a remoteFamily:--a resetAndDestroy:cew setKeepAlive:cew setNoDelay:cew setTypeOfService:cew getTypeOfService:cew setTimeout:cew _unrefTimer:cew unref:cew destroySoon:cew _writev:cew _write:cew Symbol(kAttach):cew Symbol(kCloseRawConnection):cew Symbol(kReinitializeHandle):cew Symbol(kReadStop):cew Symbol(::bunUpgradeServerTLS::):cew Symbol(kUpgradeClientTLS):cew Symbol(messaging_transfer_list_symbol):cew Symbol(messaging_transfer_symbol):cew Symbol(messaging_deserialize_symbol):cew
 net.Socket level 2: constructor:c-w destroy:cew write:cew cork:cew uncork:cew setDefaultEncoding:cew _write:cew _writev:cew end:cew writable:--a writableHighWaterMark:--a writableObjectMode:--a writableBuffer:--a writableLength:--a writableFinished:--a writableCorked:--a writableEnded:--a writableNeedDrain:--a destroyed:--a
 net.Socket level 3: constructor:c-w destroy:cew _undestroy:cew _destroy:cew push:cew unshift:cew isPaused:cew setEncoding:cew read:cew _read:cew pipe:cew unpipe:cew on:cew addListener:cew removeListener:cew off:cew removeAllListeners:cew resume:cew pause:cew wrap:cew iterator:cew compose:cew readable:--a readableDidRead:--a readableAborted:--a readableHighWaterMark:--a readableBuffer:--a readableFlowing:--a readableLength:--a readableObjectMode:--a readableEncoding:--a errored:--a closed:--a destroyed:--a readableEnded:--a drop:c-w filter:c-w flatMap:c-w map:c-w take:c-w every:c-w forEach:c-w reduce:c-w toArray:c-w some:c-w find:c-w Symbol(nodejs.rejection):cew Symbol(Symbol.asyncDispose):cew Symbol(Symbol.asyncIterator):cew Symbol(Stream.toAsyncStreamable):cew
 net.Socket level 4: constructor:c-w pipe:cew eventNames:cew
 net.Socket level 5: setMaxListeners:cew constructor:cew getMaxListeners:cew emit:cew addListener:cew on:cew prependListener:cew once:cew prependOnceListener:cew removeListener:cew off:cew removeAllListeners:cew listeners:cew rawListeners:cew listenerCount:cew eventNames:cew _eventsCount:cew Symbol(kCapture):cew
-net.Server level 0: _events:cew _eventsCount:cew _maxListeners:cew _connections:cew _handle:cew _usingWorkers:cew workers:cew _unref:cew allowHalfOpen:cew keepAlive:cew keepAliveInitialDelay:cew highWaterMark:cew pauseOnConnect:cew noDelay:cew Symbol(shapeMode):cew Symbol(kCapture):cew Symbol(::bunnetserveroptions::):cew
-net.Server level 1: constructor:c-w listening:--a ref:cew unref:cew close:cew _emitCloseIfDrained:cew address:cew getConnections:cew listen:cew getsockname:cew Symbol(kForeignListener):cew Symbol(Symbol.asyncDispose):cew Symbol(kRealListen):cew Symbol(nodejs.rejection):cew Symbol(kClusterFauxListen):cew Symbol(kArmHandshakeTimeout):cew
+net.Server level 0: _events:cew _eventsCount:cew _maxListeners:cew _connections:cew _handle:cew _usingWorkers:cew _workers:cew _unref:cew allowHalfOpen:cew keepAlive:cew keepAliveInitialDelay:cew highWaterMark:cew pauseOnConnect:cew noDelay:cew Symbol(shapeMode):cew Symbol(kCapture):cew Symbol(::bunnetserveroptions::):cew
+net.Server level 1: constructor:c-w listening:--a ref:cew unref:cew close:cew _setupWorker:cew _emitCloseIfDrained:cew address:cew getConnections:cew listen:cew getsockname:cew Symbol(kForeignListener):cew Symbol(Symbol.asyncDispose):cew Symbol(kRealListen):cew Symbol(nodejs.rejection):cew Symbol(kClusterFauxListen):cew Symbol(kArmHandshakeTimeout):cew Symbol(messaging_transfer_list_symbol):cew Symbol(messaging_transfer_symbol):cew Symbol(messaging_deserialize_symbol):cew
 net.Server level 2: setMaxListeners:cew constructor:cew getMaxListeners:cew emit:cew addListener:cew on:cew prependListener:cew once:cew prependOnceListener:cew removeListener:cew off:cew removeAllListeners:cew listeners:cew rawListeners:cew listenerCount:cew eventNames:cew _eventsCount:cew Symbol(kCapture):cew
 http.Agent level 0: _events:cew _eventsCount:cew _maxListeners:cew options:cew defaultPort:cew protocol:cew requests:cew sockets:cew freeSockets:cew keepAliveMsecs:cew keepAlive:cew maxSockets:cew maxFreeSockets:cew scheduling:cew maxTotalSockets:cew totalSocketCount:cew agentKeepAliveTimeoutBuffer:cew Symbol(shapeMode):cew Symbol(kCapture):cew
 http.Agent level 1: constructor:c-w createConnection:cew getName:cew addRequest:cew createSocket:cew removeSocket:cew keepSocketAlive:cew reuseSocket:cew destroy:cew
@@ -4246,26 +4383,26 @@ https.Agent level 1: constructor:c-w createConnection:cew getName:cew _getSessio
 https.Agent level 2: constructor:c-w createConnection:cew getName:cew addRequest:cew createSocket:cew removeSocket:cew keepSocketAlive:cew reuseSocket:cew destroy:cew
 https.Agent level 3: setMaxListeners:cew constructor:cew getMaxListeners:cew emit:cew addListener:cew on:cew prependListener:cew once:cew prependOnceListener:cew removeListener:cew off:cew removeAllListeners:cew listeners:cew rawListeners:cew listenerCount:cew eventNames:cew _eventsCount:cew Symbol(kCapture):cew
 http.Server level 0: _events:cew _eventsCount:cew _maxListeners:cew _handle:cew _unref:cew timeout:cew maxRequestsPerSocket:cew maxHeadersCount:cea httpAllowHalfOpen:cea _connections:cew noDelay:cew maxHeaderSize:cew insecureHTTPParser:cew requestTimeout:cew headersTimeout:cew keepAliveTimeout:cew keepAliveTimeoutBuffer:cew connectionsCheckingInterval:cew requireHostHeader:cew joinDuplicateHeaders:cew shouldUpgradeCallback:cew rejectNonStandardBodyWrites:cew allowHalfOpen:cew highWaterMark:cew keepAlive:cew keepAliveInitialDelay:cew Symbol(shapeMode):cew Symbol(kCapture):cew Symbol(http.server.maxHeadersCount):cew Symbol(http.server.httpAllowHalfOpen):cew Symbol(::bunternal::):cew Symbol(http.server.trackedConnections):cew Symbol(kHandedOffSockets):cew Symbol(http.server.pendingDrainClose):cew Symbol(http.server.pendingCloseGenerations):cew Symbol(http.server.listenerGeneration):cew Symbol(tls):cew Symbol(IncomingMessage):cew Symbol(ServerResponse):cew Symbol(kOptimizeEmptyRequests):cew Symbol(kConstructed):cew Symbol(kHighWaterMark):cew Symbol(kUniqueHeaders):cew
-http.Server level 1: constructor:c-w _requestCert:c-a _rejectUnauthorized:c-a _handshakeTimeout:c-a _ALPNCallback:c-a _SNICallback:c-a _sharedCreds:c-a listening:cea ref:cew unref:cew closeAllConnections:cew _emitCloseIfDrained:cew getConnections:cew closeIdleConnections:cew close:cew address:cew listen:cew setTimeout:cew Symbol(IncomingMessage):cew Symbol(ServerResponse):cew Symbol(http.server.connectionsCheckingInterval):cew Symbol(http.server.clusterHandle):cew Symbol(http.server.clusterListeningId):cew Symbol(nodejs.rejection):cew Symbol(Symbol.asyncDispose):cew Symbol(kRealListen):cew Symbol(kLeaveHttp):cew
+http.Server level 1: constructor:c-w _requestCert:c-a _rejectUnauthorized:c-a _handshakeTimeout:c-a _sharedCreds:c-a _ALPNCallback:c-a _SNICallback:c-a listening:cea ref:cew unref:cew closeAllConnections:cew _emitCloseIfDrained:cew getConnections:cew closeIdleConnections:cew close:cew address:cew listen:cew setTimeout:cew Symbol(kTLSServer):cew Symbol(IncomingMessage):cew Symbol(ServerResponse):cew Symbol(http.server.connectionsCheckingInterval):cew Symbol(http.server.clusterHandle):cew Symbol(http.server.clusterListeningId):cew Symbol(nodejs.rejection):cew Symbol(Symbol.asyncDispose):cew Symbol(kRealListen):cew Symbol(kLeaveHttp):cew
 http.Server level 2: setMaxListeners:cew constructor:cew getMaxListeners:cew emit:cew addListener:cew on:cew prependListener:cew once:cew prependOnceListener:cew removeListener:cew off:cew removeAllListeners:cew listeners:cew rawListeners:cew listenerCount:cew eventNames:cew _eventsCount:cew Symbol(kCapture):cew
-http.IncomingMessage level 0: _consuming:cew _dumped:cew complete:cew _closed:cew rawTrailers:cew _events:cew _readableState:cew _maxListeners:cew socket:cew httpVersionMajor:cew httpVersionMinor:cew httpVersion:cew joinDuplicateHeaders:cew upgrade:cew url:cew method:cew statusCode:cew statusMessage:cew client:cew Symbol(aborted):cew Symbol(eofInProgress):cew Symbol(kHeaders):cew Symbol(kReqShouldKeepAlive):cew Symbol(kRawHeaders):cew Symbol(kHeaderSource):cew Symbol(kHeadersCount):cew Symbol(kTrailers):cew Symbol(kTrailersCount):cew Symbol(kAbortController):cew Symbol(shapeMode):cew Symbol(kCapture):cew Symbol(noBody):cew
+http.IncomingMessage level 0: _consuming:cew _dumped:cew complete:cew _closed:cew rawTrailers:cew _events:cew _readableState:cew _maxListeners:cew socket:cew httpVersionMajor:cew httpVersionMinor:cew httpVersion:cew joinDuplicateHeaders:cew upgrade:cew url:cew method:cew statusCode:cew statusMessage:cew client:cew Symbol(aborted):cew Symbol(eofInProgress):cew Symbol(kHeaders):cew Symbol(kReqShouldKeepAlive):cew Symbol(kRawHeaders):cew Symbol(kHeaderSource):cew Symbol(kHeadersCount):cew Symbol(kTrailers):cew Symbol(kTrailersCount):cew Symbol(kAbortController):cew Symbol(kAbortSignalState):cew Symbol(shapeMode):cew Symbol(kCapture):cew Symbol(noBody):cew
 http.IncomingMessage level 1: constructor:c-w httpVersion:cew httpVersionMajor:cew httpVersionMinor:cew url:cew method:cew statusCode:cew statusMessage:cew upgrade:cew joinDuplicateHeaders:cew connection:--a aborted:--a rawHeaders:-ea headers:--a headersDistinct:--a trailers:--a trailersDistinct:--a signal:c-a setTimeout:cew _read:cew _destroy:cew _addHeaderLines:cew _addHeaderLine:cew _addHeaderLineDistinct:cew _dumpAndCloseReadable:cew _dump:cew
 http.IncomingMessage level 2: constructor:c-w destroy:cew _undestroy:cew _destroy:cew push:cew unshift:cew isPaused:cew setEncoding:cew read:cew _read:cew pipe:cew unpipe:cew on:cew addListener:cew removeListener:cew off:cew removeAllListeners:cew resume:cew pause:cew wrap:cew iterator:cew compose:cew readable:--a readableDidRead:--a readableAborted:--a readableHighWaterMark:--a readableBuffer:--a readableFlowing:--a readableLength:--a readableObjectMode:--a readableEncoding:--a errored:--a closed:--a destroyed:--a readableEnded:--a drop:c-w filter:c-w flatMap:c-w map:c-w take:c-w every:c-w forEach:c-w reduce:c-w toArray:c-w some:c-w find:c-w Symbol(nodejs.rejection):cew Symbol(Symbol.asyncDispose):cew Symbol(Symbol.asyncIterator):cew Symbol(Stream.toAsyncStreamable):cew
 http.IncomingMessage level 3: constructor:c-w pipe:cew eventNames:cew
 http.IncomingMessage level 4: setMaxListeners:cew constructor:cew getMaxListeners:cew emit:cew addListener:cew on:cew prependListener:cew once:cew prependOnceListener:cew removeListener:cew off:cew removeAllListeners:cew listeners:cew rawListeners:cew listenerCount:cew eventNames:cew _eventsCount:cew Symbol(kCapture):cew
-http.OutgoingMessage level 0: _events:cew _eventsCount:cew _maxListeners:cew outputData:cew outputSize:cew writable:cew destroyed:cew _last:cew chunkedEncoding:cew shouldKeepAlive:cew maxRequestsOnConnectionReached:cew _defaultKeepAlive:cew useChunkedEncodingByDefault:cew sendDate:cew _removedConnection:cew _removedContLen:cew _removedTE:cew strictContentLength:cew _contentLength:cew _hasBody:cew _trailer:cew finished:cew _headerSent:cew _closed:cew _header:cew _keepAliveTimeout:cew _onPendingData:cew Symbol(shapeMode):cew Symbol(kCapture):cew Symbol(kBytesWritten):cew Symbol(kNeedDrain):cew Symbol(corked):cew Symbol(kChunkedBuffer):cew Symbol(kChunkedLength):cew Symbol(kSocket):cew Symbol(kOutHeaders):cew Symbol(errored):cew Symbol(kHighWaterMark):cew Symbol(kRejectNonStandardBodyWrites):cew Symbol(kLenientValidation):cew
+http.OutgoingMessage level 0: _events:cew _eventsCount:cew _maxListeners:cew outputData:cew outputSize:cew writable:cew destroyed:cew _last:cew chunkedEncoding:cew shouldKeepAlive:cew maxRequestsOnConnectionReached:cew _defaultKeepAlive:cew useChunkedEncodingByDefault:cew sendDate:cew _removedConnection:cew _removedContLen:cew _removedTE:cew strictContentLength:cew _contentLength:cew _hasBody:cew _trailer:cew finished:cew _headerSent:cew _closed:cew _header:cew _keepAliveTimeout:cew _onPendingData:cew Symbol(shapeMode):cew Symbol(kCapture):cew Symbol(kBytesWritten):cew Symbol(kNeedDrain):cew Symbol(corked):cew Symbol(kChunkedBuffer):cew Symbol(kChunkedLength):cew Symbol(kSocket):cew Symbol(kOutHeaders):cew Symbol(errored):cew Symbol(kHighWaterMark):cew Symbol(kRejectNonStandardBodyWrites):cew Symbol(kLenientValidation):cew Symbol(kWritableFinished):cew Symbol(kEndCallbacks):cew Symbol(kFlushError):cew
 http.OutgoingMessage level 1: constructor:c-w _isLenientHeaderValidation:cew errored:--a closed:--a writableFinished:--a writableObjectMode:--a writableLength:--a writableHighWaterMark:--a writableCorked:--a connection:--a socket:--a _renderHeaders:cew cork:cew uncork:cew setTimeout:cew destroy:cew _send:cew _writeRaw:cew _storeHeader:cew setHeader:cew setHeaders:cew appendHeader:cew getHeader:cew getHeaderNames:cew getRawHeaderNames:cew getHeaders:cew hasHeader:cew removeHeader:cew _implicitHeader:cew headersSent:cea writableEnded:--a writableNeedDrain:--a write:cew addTrailers:cew end:cew _finish:cew _flush:cew _flushOutput:cew flushHeaders:cew pipe:cew _headers:--a headers:--a _headerNames:--a Symbol(kFailHeldWrites):cew Symbol(nodejs.rejection):cew
 http.OutgoingMessage level 2: constructor:c-w pipe:cew eventNames:cew
 http.OutgoingMessage level 3: setMaxListeners:cew constructor:cew getMaxListeners:cew emit:cew addListener:cew on:cew prependListener:cew once:cew prependOnceListener:cew removeListener:cew off:cew removeAllListeners:cew listeners:cew rawListeners:cew listenerCount:cew eventNames:cew _eventsCount:cew Symbol(kCapture):cew
-http.ServerResponse level 0: _events:cew _eventsCount:cew _maxListeners:cew outputData:cew outputSize:cew writable:cew destroyed:cew _last:cew chunkedEncoding:cew shouldKeepAlive:cew maxRequestsOnConnectionReached:cew _defaultKeepAlive:cew useChunkedEncodingByDefault:cew sendDate:cew _removedConnection:cew _removedContLen:cew _removedTE:cew strictContentLength:cew _contentLength:cew _hasBody:cew _trailer:cew finished:cew _headerSent:cew _closed:cew _header:cew _keepAliveTimeout:cew _onPendingData:cew req:cew _sent100:cew _expect_continue:cew statusCode:cew statusMessage:cew Symbol(shapeMode):cew Symbol(kCapture):cew Symbol(kBytesWritten):cew Symbol(kNeedDrain):cew Symbol(corked):cew Symbol(kChunkedBuffer):cew Symbol(kChunkedLength):cew Symbol(kSocket):cew Symbol(kOutHeaders):cew Symbol(errored):cew Symbol(kHighWaterMark):cew Symbol(kRejectNonStandardBodyWrites):cew Symbol(kLenientValidation):cew Symbol(pendingCallbacks):cew Symbol(handle):cew
-http.ServerResponse level 1: constructor:c-w statusCode:cew headers:--a socket:--a connection:--a writableCorked:--a cork:cew uncork:cew _ended:cew _writeRaw:cew writeEarlyHints:cew writeInformation:cew writeProcessing:cew writeContinue:cew end:cew write:cew _callPendingCallbacks:cew detachSocket:cew _implicitHeader:cew writableNeedDrain:--a writableFinished:--a writableLength:--a _send:cew writeHead:cew assignSocket:cew destroy:cew emit:cew flushHeaders:cew Symbol(kFinishesWithoutLastWrite):cew Symbol(kPendingFinish):cew
+http.ServerResponse level 0: _events:cew _eventsCount:cew _maxListeners:cew outputData:cew outputSize:cew writable:cew destroyed:cew _last:cew chunkedEncoding:cew shouldKeepAlive:cew maxRequestsOnConnectionReached:cew _defaultKeepAlive:cew useChunkedEncodingByDefault:cew sendDate:cew _removedConnection:cew _removedContLen:cew _removedTE:cew strictContentLength:cew _contentLength:cew _hasBody:cew _trailer:cew finished:cew _headerSent:cew _closed:cew _header:cew _keepAliveTimeout:cew _onPendingData:cew req:cew _sent100:cew _expect_continue:cew statusCode:cew statusMessage:cew Symbol(shapeMode):cew Symbol(kCapture):cew Symbol(kBytesWritten):cew Symbol(kNeedDrain):cew Symbol(corked):cew Symbol(kChunkedBuffer):cew Symbol(kChunkedLength):cew Symbol(kSocket):cew Symbol(kOutHeaders):cew Symbol(errored):cew Symbol(kHighWaterMark):cew Symbol(kRejectNonStandardBodyWrites):cew Symbol(kLenientValidation):cew Symbol(kWritableFinished):cew Symbol(kEndCallbacks):cew Symbol(kFlushError):cew Symbol(pendingCallbacks):cew Symbol(handle):cew
+http.ServerResponse level 1: constructor:c-w statusCode:cew headers:--a socket:--a connection:--a writableCorked:--a cork:cew uncork:cew _ended:cew _writeRaw:cew writeEarlyHints:cew writeInformation:cew writeProcessing:cew writeContinue:cew end:cew write:cew _callPendingCallbacks:cew detachSocket:cew _implicitHeader:cew writableNeedDrain:--a writableLength:--a _send:cew writeHead:cew assignSocket:cew destroy:cew emit:cew flushHeaders:cew Symbol(kPendingFinish):cew
 http.ServerResponse level 2: constructor:c-w _isLenientHeaderValidation:cew errored:--a closed:--a writableFinished:--a writableObjectMode:--a writableLength:--a writableHighWaterMark:--a writableCorked:--a connection:--a socket:--a _renderHeaders:cew cork:cew uncork:cew setTimeout:cew destroy:cew _send:cew _writeRaw:cew _storeHeader:cew setHeader:cew setHeaders:cew appendHeader:cew getHeader:cew getHeaderNames:cew getRawHeaderNames:cew getHeaders:cew hasHeader:cew removeHeader:cew _implicitHeader:cew headersSent:cea writableEnded:--a writableNeedDrain:--a write:cew addTrailers:cew end:cew _finish:cew _flush:cew _flushOutput:cew flushHeaders:cew pipe:cew _headers:--a headers:--a _headerNames:--a Symbol(kFailHeldWrites):cew Symbol(nodejs.rejection):cew
 http.ServerResponse level 3: constructor:c-w pipe:cew eventNames:cew
 http.ServerResponse level 4: setMaxListeners:cew constructor:cew getMaxListeners:cew emit:cew addListener:cew on:cew prependListener:cew once:cew prependOnceListener:cew removeListener:cew off:cew removeAllListeners:cew listeners:cew rawListeners:cew listenerCount:cew eventNames:cew _eventsCount:cew Symbol(kCapture):cew
 AsyncLocalStorage level 0: 
-AsyncLocalStorage level 1: constructor:c-w enterWith:c-w exit:c-w run:c-w disable:c-w name:c-a getStore:c-w withScope:c-w _enable:c-w _propagate:c-w
-AsyncResource level 0: type:cew
-AsyncResource level 1: constructor:c-w emitBefore:c-w emitAfter:c-w asyncId:c-w triggerAsyncId:c-w emitDestroy:c-w runInAsyncScope:c-w bind:c-w
+AsyncLocalStorage level 1: constructor:c-w enterWith:c-w exit:c-w run:c-w disable:c-w name:c-a getStore:c-w withScope:c-w
+AsyncResource level 0: 
+AsyncResource level 1: constructor:c-w asyncId:c-w triggerAsyncId:c-w emitDestroy:c-w runInAsyncScope:c-w bind:c-w
 url.parse level 0: protocol:cew slashes:cew auth:cew host:cew port:cew hostname:cew hash:cew search:cew query:cew pathname:cew path:cew href:cew
 url.parse level 1: parse:cew format:cew resolve:cew resolveObject:cew parseHost:cew"
 `;

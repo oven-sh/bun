@@ -235,6 +235,7 @@ pub enum TarCompression {
     Zstd(i32),
 }
 
+#[expect(clippy::large_enum_variant, reason = "there is one for each archive")]
 enum Layer {
     Plain,
     Gzip(Gzip),

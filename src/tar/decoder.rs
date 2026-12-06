@@ -19,6 +19,10 @@ enum Place {
     BehindTheLast,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nearly every layer is gzip, and a box would be one more allocation for each package"
+)]
 enum Codec {
     Gzip(gzip::Decoder),
     /// Only [`MemoryDecoder`] finds one.

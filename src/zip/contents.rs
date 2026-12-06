@@ -2,7 +2,7 @@
 
 use bun_zlib::{Inflater, inflate};
 
-use crate::cipher::{CODE_LEN, Cipher};
+use crate::cipher::{CODE_LEN, Cipher, Hmac};
 use crate::deflate64::{self, Deflate64};
 use crate::format::{EMPTY_STREAM_LEN, LocalRecord, flag, method};
 use crate::source::read_at;
@@ -124,25 +124,35 @@ impl Pace {
 struct ReadAhead {
     bytes: Vec<u8>,
     consumed: usize,
-    cipher: Option<Cipher>,
+    lock: Option<Lock>,
 }
 
-fn decrypt_from(start: usize, bytes: &mut [u8], cipher: &mut Option<Cipher>) {
-    if let Some(cipher) = cipher {
-        cipher.decrypt(bytes.split_at_mut(start).1);
+struct Lock {
+    cipher: Cipher,
+    /// Once more, for a source that need not have the same bytes the second time
+    hmac: Option<Hmac>,
+}
+
+fn decrypt_from(start: usize, bytes: &mut [u8], lock: &mut Option<Lock>) {
+    if let Some(Lock { cipher, hmac }) = lock {
+        let bytes = bytes.split_at_mut(start).1;
+        if let Some(hmac) = hmac {
+            hmac.update(bytes);
+        }
+        cipher.decrypt(bytes);
     }
 }
 
 impl ReadAhead {
-    /// With nothing held
+    /// With nothing held. Returns what all of it has to pass before it is decrypted.
     fn unlock<S: Source + ?Sized>(
         &mut self,
         source: &S,
         contents: &Contents,
         password: Option<&[u8]>,
-    ) -> Result<(), S::Error> {
+    ) -> Result<Option<Hmac>, S::Error> {
         let Some(encryption) = contents.encryption else {
-            return Ok(());
+            return Ok(None);
         };
         let password = password.ok_or_else(|| Error::from(Problem::MissingPassword))?;
         let len = encryption.header_len();
@@ -150,25 +160,45 @@ impl ReadAhead {
         self.consumed = 0;
         source.read_into(contents.offset - len as u64, len, &mut self.bytes)?;
         self.consumed = len;
-        let cipher = Cipher::new(encryption, password, &mut self.bytes);
-        self.cipher = Some(cipher.map_err(Error::from)?);
-        Ok(())
+        let (cipher, [first, second]) =
+            Cipher::new(encryption, password, &mut self.bytes).map_err(Error::from)?;
+        let hmac = second.filter(|_| source.in_memory().is_none());
+        self.lock = Some(Lock { cipher, hmac });
+        Ok(first)
+    }
+
+    /// From `offset` on in the compressed bytes. It holds nothing afterwards.
+    fn authenticate<S: Source + ?Sized>(
+        &mut self,
+        source: &S,
+        contents: &Contents,
+        mut offset: u64,
+        mut hmac: Hmac,
+    ) -> Result<(), S::Error> {
+        self.consumed = 0;
+        while offset < contents.compressed_size {
+            let len = (contents.compressed_size - offset).min(S::MAX_READ as u64);
+            let at = contents.offset + offset;
+            hmac.update(read_at(source, at, len as usize, &mut self.bytes)?);
+            offset += len;
+        }
+        let code = read_at(source, contents.offset + offset, CODE_LEN, &mut self.bytes)?;
+        let checked = hmac.check(code);
+        self.bytes.clear();
+        Ok(checked.map_err(Error::from)?)
     }
 
     /// At the end of the stream
-    fn authenticate<S: Source + ?Sized>(
+    fn authenticate_rest<S: Source + ?Sized>(
         &mut self,
         source: &S,
         position: &Position,
     ) -> Result<(), S::Error> {
-        let Some(Cipher::Aes(counter)) = self.cipher.take() else {
-            return Ok(());
-        };
-        let (contents, start) = (&position.contents, self.bytes.len());
-        let read = position.consumed + (start - self.consumed) as u64;
-        let len = (contents.compressed_size - read) as usize + CODE_LEN;
-        source.read_into(contents.offset + read, len, &mut self.bytes)?;
-        Ok((counter.finish(self.bytes.split_at(start).1)).map_err(Error::from)?)
+        let read = position.consumed + (self.bytes.len() - self.consumed) as u64;
+        match self.lock.as_mut().and_then(|it| it.hmac.take()) {
+            Some(hmac) => self.authenticate(source, &position.contents, read, hmac),
+            None => Ok(()),
+        }
     }
 
     /// Enough to get on with of the `left` bytes at `offset`, which is as far as they have been consumed.
@@ -179,7 +209,7 @@ impl ReadAhead {
         left: u64,
     ) -> Result<&'a [u8], S::Error> {
         const { assert!(deflate64::LOOKAHEAD <= S::MAX_READ) };
-        if source.in_memory().is_some() && self.cipher.is_none() {
+        if source.in_memory().is_some() && self.lock.is_none() {
             return read_at(source, offset, left as usize, &mut self.bytes);
         }
         let held = self.bytes.len() - self.consumed;
@@ -187,7 +217,7 @@ impl ReadAhead {
         if held < deflate64::LOOKAHEAD && len != 0 {
             self.bytes.drain(..core::mem::take(&mut self.consumed));
             source.read_into(offset + held as u64, len, &mut self.bytes)?;
-            decrypt_from(held, &mut self.bytes, &mut self.cipher);
+            decrypt_from(held, &mut self.bytes, &mut self.lock);
         }
         Ok(self.bytes.split_at(self.consumed).1)
     }
@@ -246,13 +276,13 @@ impl<'a> Reader<'a> {
         contents: &Contents,
     ) -> Result<(), S::Error> {
         self.stop();
-        self.ahead.unlock(source, contents, self.password)
+        (self.ahead.unlock(source, contents, self.password)).map(drop)
     }
 
     fn stop(&mut self) {
         self.position = None;
         self.ahead.consume(usize::MAX);
-        self.ahead.cipher = None;
+        self.ahead.lock = None;
     }
 
     pub fn start(&mut self, contents: Contents, checksum: Checksum) -> Result<(), Problem> {
@@ -304,8 +334,10 @@ impl<'a> Reader<'a> {
         let Some(mut position) = self.position.take() else {
             return Ok(Progress::Done);
         };
-        if self.ahead.cipher.is_none() {
-            (self.ahead).unlock(source, &position.contents, self.password)?;
+        if self.ahead.lock.is_none()
+            && let Some(hmac) = (self.ahead).unlock(source, &position.contents, self.password)?
+        {
+            (self.ahead).authenticate(source, &position.contents, 0, hmac)?;
         }
         let end = out.len().saturating_add(max.max(1));
         let reserved = out.try_reserve_exact(position.room_for(max));
@@ -331,7 +363,7 @@ impl<'a> Reader<'a> {
                 position.decode(&mut self.decoders, source, &mut self.ahead, out, room)?;
             let progress = position.advance(used, out.split_at(start).1, has_ended);
             if progress.map_err(|it| position.error(it))? == Progress::Done {
-                self.ahead.authenticate(source, &position)?;
+                self.ahead.authenticate_rest(source, &position)?;
                 return Ok(Progress::Done);
             }
         }
@@ -358,10 +390,7 @@ impl Position {
     #[cold]
     fn error(&self, problem: Problem) -> Error {
         match (self.contents.encryption, problem.kind()) {
-            // One in 128 gets past the check.
-            (Some(Encryption::Traditional { .. }), Kind::CorruptEntry) => {
-                Problem::DamagedOrWrongPassword.into()
-            }
+            (Some(_), Kind::CorruptEntry) => Problem::DamagedOrWrongPassword.into(),
             _ => problem.into(),
         }
     }
@@ -397,7 +426,7 @@ impl Position {
         if let Codec::Store = self.codec {
             let (start, len) = (out.len(), left.min(room as u64) as usize);
             source.read_into(offset, len, out)?;
-            decrypt_from(start, out, &mut ahead.cipher);
+            decrypt_from(start, out, &mut ahead.lock);
             return Ok((len, len as u64 == left));
         }
 

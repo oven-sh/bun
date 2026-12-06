@@ -186,7 +186,7 @@ pub fn destination_of(name: &[u8], is_directory: bool) -> Result<Option<Vec<u8>>
 }
 
 /// A system call takes a walk through all of them.
-const MAX_DEPTH: usize = 256;
+pub(crate) const MAX_DEPTH: usize = 256;
 
 /// What DEFLATE can make of an archive of `len` bytes, 258 bytes of 2 bits.
 pub(crate) fn most_contents_of(len: u64) -> u64 {

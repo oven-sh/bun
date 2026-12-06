@@ -40,30 +40,31 @@ impl Encryption {
     }
 }
 
-#[expect(clippy::large_enum_variant, reason = "there is one for each reader")]
 pub(crate) enum Cipher {
     Traditional(Keys),
     Aes(Counter),
 }
 
 impl Cipher {
+    /// And what authenticates the encrypted bytes, for each time that they are read
     #[optimize(size)]
     pub(crate) fn new(
         encryption: Encryption,
         password: &[u8],
         header: &mut [u8],
-    ) -> Result<Self, Problem> {
+    ) -> Result<(Self, [Option<Hmac>; 2]), Problem> {
         match encryption {
             Encryption::Traditional { check } => {
                 let mut keys = Keys([0x1234_5678, 0x2345_6789, 0x3456_7890]);
                 password.iter().for_each(|&byte| keys.update(byte));
                 keys.decrypt(header);
                 (header.last().is_some_and(|last| check.contains(last)))
-                    .then_some(Self::Traditional(keys))
+                    .then_some((Self::Traditional(keys), [None, None]))
                     .ok_or(Problem::WrongPassword)
             }
             Encryption::Aes { key_len, .. } => {
-                Counter::new(key_len.into(), password, header).map(Self::Aes)
+                let (counter, hmacs) = Counter::new(key_len.into(), password, header)?;
+                Ok((Self::Aes(counter), hmacs.map(Some)))
             }
         }
     }
@@ -125,7 +126,7 @@ fn xor(bytes: &mut [u8], with: &[u8]) {
 }
 
 /// RFC 2104
-struct Hmac {
+pub(crate) struct Hmac {
     inner: SHA1,
     outer: SHA1,
 }
@@ -142,19 +143,25 @@ impl Hmac {
         Self { inner, outer }
     }
 
-    fn finish(mut self) -> [u8; SHA1::DIGEST] {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.inner.update(bytes);
+    }
+
+    #[optimize(size)]
+    pub(crate) fn check(mut self, code: &[u8]) -> Result<(), Problem> {
         let mut digest = [0; SHA1::DIGEST];
         self.inner.r#final(&mut digest);
         self.outer.update(&digest);
         self.outer.r#final(&mut digest);
-        digest
+        constant_time_eq(digest.split_at(CODE_LEN).0, code)
+            .then_some(())
+            .ok_or(Problem::DamagedOrWrongPassword)
     }
 }
 
 /// It is little-endian, unlike that of BoringSSL.
 pub(crate) struct Counter {
     key: Aes,
-    hmac: Hmac,
     count: u64,
     last: [u8; 16],
     /// Of `last`
@@ -163,7 +170,7 @@ pub(crate) struct Counter {
 
 impl Counter {
     #[optimize(size)]
-    fn new(key_len: usize, password: &[u8], header: &[u8]) -> Result<Self, Problem> {
+    fn new(key_len: usize, password: &[u8], header: &[u8]) -> Result<(Self, [Hmac; 2]), Problem> {
         const ITERATIONS: u32 = 1000;
         let (salt, verifier) = header.split_at(header.len().saturating_sub(VERIFIER_LEN));
         let mut derived = [0; 2 * MAX_KEY_LEN + VERIFIER_LEN];
@@ -178,19 +185,18 @@ impl Counter {
         if expected != verifier {
             return Err(Problem::WrongPassword);
         }
-        Ok(Self {
+        let counter = Self {
             key: Aes::new(key).ok_or(AllocError)?,
-            hmac: Hmac::new(hmac_key),
             count: 0,
             last: [0; 16],
             used: 16,
-        })
+        };
+        Ok((counter, [hmac_key; 2].map(Hmac::new)))
     }
 
     fn decrypt(&mut self, bytes: &mut [u8]) {
         /// On x64, BoringSSL works on 8 side by side.
         const BLOCKS: usize = 32;
-        self.hmac.inner.update(bytes);
         let unused = self.last.split_at(self.used).1;
         let (start, rest) = bytes.split_at_mut(unused.len().min(bytes.len()));
         xor(start, unused);
@@ -209,15 +215,5 @@ impl Counter {
                 (self.last, self.used) = (*last, part.len() - size_of_val(whole));
             }
         }
-    }
-
-    /// `rest` is what has not been decrypted, and the authentication code.
-    #[optimize(size)]
-    pub(crate) fn finish(mut self, rest: &[u8]) -> Result<(), Problem> {
-        let (rest, code) = rest.split_at(rest.len().saturating_sub(CODE_LEN));
-        self.hmac.inner.update(rest);
-        constant_time_eq(self.hmac.finish().split_at(CODE_LEN).0, code)
-            .then_some(())
-            .ok_or(Problem::WrongAuthenticationCode)
     }
 }

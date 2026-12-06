@@ -58,7 +58,6 @@ macro_rules! ctx_log {
 }
 
 use bun_jsc::bun_string_jsc;
-use bun_options_types::context::SILENT;
 
 // ─── Re-exports ──────────────────────────────────────────────────────────────
 pub(super) use super::html_bundle::{self as html_bundle, HTMLBundle};
@@ -917,7 +916,7 @@ fn copy_url_and_headers_of_mux_request(
 }
 
 fn warn_about_idle_timeout_once() {
-    if !SILENT.load() && !IDLE_TIMEOUT_WARNED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+    if !IDLE_TIMEOUT_WARNED.swap(true, core::sync::atomic::Ordering::Relaxed) {
         bun_core::warn!(
             "Bun.serve() timed out a request after 10 seconds. Pass `idleTimeout` to configure."
         );
@@ -2183,7 +2182,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         DEBUG
             && !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
-            && !SILENT.load()
+            && !self.vm().transpiler.get().options.cli_args().silent
     }
 
     /// Makes the `RequestContext` and the `Request` of a request that JavaScript answers. `None`: it was answered here.

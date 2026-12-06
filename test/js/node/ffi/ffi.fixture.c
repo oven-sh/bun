@@ -5,6 +5,7 @@
 #include <time.h>
 
 #ifdef _WIN32
+#include <windows.h>
 #define EXPORT __declspec(dllexport)
 #else
 #define EXPORT
@@ -88,7 +89,13 @@ EXPORT void print_on_unload(void) { prints = 1; }
 __attribute__((destructor)) static void unload(void) {
   if (on_unload) on_unload();
   if (unloads) ++*unloads;
+#ifdef _WIN32
+  // The stdio of a C runtime that is linked into the DLL is gone by now.
+  DWORD written;
+  if (prints) WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "unloaded\n", 9, &written, NULL);
+#else
   if (prints) fputs("unloaded\n", stdout), fflush(stdout);
+#endif
 }
 
 #ifdef WAITS_ON_LOAD

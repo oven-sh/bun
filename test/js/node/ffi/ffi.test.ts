@@ -527,19 +527,57 @@ describe.concurrent("DynamicLibrary", () => {
     expect(await run(`(async () => {${source}})()`)).toEqual(prints("1", "unloaded true"));
   });
 
-  describe.skipIf(isMusl)("close()", () => {
-    const opens = `const open = (path = library) => ffi.dlopen(path, {
-        version: { return: "i32" },
-        count_unload: { arguments: ["buffer"] },
-        print_on_unload: {},
-        call_repeatedly: { arguments: ["function", "i32"], return: "i32" },
-      });
-      const signature = { arguments: ["i32"], return: "i32" };
-      const inCallback = (use, { lib, functions } = open()) =>
-        functions.call_repeatedly(lib.registerCallback(signature, () => (use(lib, functions), 0)), 1);
-      const close = (lib, functions) => (functions.print_on_unload(), lib.close());
-      const closeNow = ({ lib, functions } = open()) => close(lib, functions);`;
+  const opens = `const open = (path = library) => ffi.dlopen(path, {
+      version: { return: "i32" },
+      count_unload: { arguments: ["buffer"] },
+      print_on_unload: {},
+      call_repeatedly: { arguments: ["function", "i32"], return: "i32" },
+    });
+    const signature = { arguments: ["i32"], return: "i32" };
+    const inCallback = (use, { lib, functions } = open()) =>
+      functions.call_repeatedly(lib.registerCallback(signature, () => (use(lib, functions), 0)), 1);
+    const close = (lib, functions) => (functions.print_on_unload(), lib.close());
+    const closeNow = ({ lib, functions } = open()) => close(lib, functions);`;
 
+  const inWorker = (body: string) =>
+    `const worker = new (require("node:worker_threads").Worker)(${JSON.stringify(
+      `const ffi = require("node:ffi"), library = ${JSON.stringify(library)}; ${opens} ${body}`,
+    )}, { eval: true });`;
+
+  test("leaves no copy of a library from a virtual file system", async () => {
+    using dir = tempDir("node-ffi-vfs", {});
+    const next = compileFixture(join(import.meta.dir, "ffi.fixture.c"), { flags: ["-DVERSION=2"] });
+    const source = `${opens}
+      const fs = require("node:fs"), files = require("node:vfs").create();
+      files.writeFileSync("/1", fs.readFileSync(library));
+      files.writeFileSync("/2", fs.readFileSync(${JSON.stringify(next)}));
+      const root = files.mount(), at = name => open(require("node:path").join(root, name));
+      const first = at("1"), second = at("2");
+      console.log(first.functions.version(), second.functions.version());
+      first.lib.close();
+      console.log(at("2").functions.version(), at("1").functions.version());`;
+    const env = { TMPDIR: String(dir), TMP: String(dir), TEMP: String(dir) };
+    expect(await run(source, ["--experimental-vfs", "--no-warnings"], env)).toEqual(prints("1 2", "2 1"));
+    if (!isWindows) expect(readdirSync(String(dir))).toEqual([]);
+  });
+
+  test.skipIf(isWindows)("leaves no copy if the Worker ends while it loads", async () => {
+    using dir = tempDir("node-ffi-vfs-worker", { copies: {} });
+    const waits = compileFixture(join(import.meta.dir, "ffi.fixture.c"), { flags: ["-DWAITS_ON_LOAD"] });
+    const source = `process.chdir(${JSON.stringify(String(dir))});
+      ${inWorker(`const files = require("node:vfs").create();
+        files.writeFileSync("/1", require("node:fs").readFileSync(${JSON.stringify(waits)}));
+        open(files.mount() + "/1");`)}
+      const fs = require("node:fs");
+      while (!fs.existsSync("loading"));
+      console.log(fs.readdirSync("copies").length);
+      worker.terminate().then(() => console.log(fs.readdirSync("copies").length));
+      fs.writeFileSync("go", "");`;
+    const env = { TMPDIR: join(String(dir), "copies") };
+    expect(await run(source, ["--experimental-vfs", "--no-warnings"], env)).toEqual(prints("1", "0"));
+  });
+
+  describe.skipIf(isMusl)("close()", () => {
     test("has unloaded the library when it returns", async () => {
       const source = `${opens}
         const { lib, functions } = open(), unloads = new Int32Array(1);
@@ -573,11 +611,6 @@ describe.concurrent("DynamicLibrary", () => {
         process.on("exit", () => console.error(calls));`;
       expect(await run(source)).toEqual({ stdout: "unloaded", stderr: "1", exitCode: 0 });
     });
-
-    const inWorker = (body: string) =>
-      `const worker = new (require("node:worker_threads").Worker)(${JSON.stringify(
-        `const ffi = require("node:ffi"), library = ${JSON.stringify(library)}; ${opens} ${body}`,
-      )}, { eval: true });`;
 
     test.each([`closeNow(); process.exit()`, `process.on("exit", () => closeNow())`])(
       "unloads with %s, also in a Worker",
@@ -645,39 +678,6 @@ describe.concurrent("DynamicLibrary", () => {
         ${ending};
         setImmediate(() => console.log(isLoaded()));`;
       expect(await run(source, [], { USER_OF_LIBRARY: user })).toEqual(prints("1", "false"));
-    });
-
-    test("leaves no copy of a library from a virtual file system", async () => {
-      using dir = tempDir("node-ffi-vfs", {});
-      const next = compileFixture(join(import.meta.dir, "ffi.fixture.c"), { flags: ["-DVERSION=2"] });
-      const source = `${opens}
-        const fs = require("node:fs"), files = require("node:vfs").create();
-        files.writeFileSync("/1", fs.readFileSync(library));
-        files.writeFileSync("/2", fs.readFileSync(${JSON.stringify(next)}));
-        const root = files.mount(), at = name => open(require("node:path").join(root, name));
-        const first = at("1"), second = at("2");
-        console.log(first.functions.version(), second.functions.version());
-        first.lib.close();
-        console.log(at("2").functions.version(), at("1").functions.version());`;
-      const env = { TMPDIR: String(dir), TMP: String(dir), TEMP: String(dir) };
-      expect(await run(source, ["--experimental-vfs", "--no-warnings"], env)).toEqual(prints("1 2", "2 1"));
-      if (!isWindows) expect(readdirSync(String(dir))).toEqual([]);
-    });
-
-    test.skipIf(isWindows)("leaves no copy if the Worker ends while it loads", async () => {
-      using dir = tempDir("node-ffi-vfs-worker", { copies: {} });
-      const waits = compileFixture(join(import.meta.dir, "ffi.fixture.c"), { flags: ["-DWAITS_ON_LOAD"] });
-      const source = `process.chdir(${JSON.stringify(String(dir))});
-        ${inWorker(`const files = require("node:vfs").create();
-          files.writeFileSync("/1", require("node:fs").readFileSync(${JSON.stringify(waits)}));
-          open(files.mount() + "/1");`)}
-        const fs = require("node:fs");
-        while (!fs.existsSync("loading"));
-        console.log(fs.readdirSync("copies").length);
-        worker.terminate().then(() => console.log(fs.readdirSync("copies").length));
-        fs.writeFileSync("go", "");`;
-      const env = { TMPDIR: join(String(dir), "copies") };
-      expect(await run(source, ["--experimental-vfs", "--no-warnings"], env)).toEqual(prints("1", "0"));
     });
 
     test("disables every callback while the script is being ended", async () => {

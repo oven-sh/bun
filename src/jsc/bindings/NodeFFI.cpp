@@ -52,6 +52,7 @@ JSC::JSValue Bun::createNodeFFIBinding(Zig::GlobalObject* globalObject)
 #if !OS(WINDOWS)
 #include <dlfcn.h>
 #include <limits.h>
+#include <unistd.h>
 #endif
 
 extern "C" void* Bun__VirtualMachine__uvLoop(void* bunVM);
@@ -151,6 +152,18 @@ static std::expected<void*, String> findSymbol(void* handle, const char* name)
 }
 
 #endif
+
+static void removeWithItsFolder(const String& path)
+{
+#if OS(WINDOWS)
+    if (FileSystem::deleteFile(path))
+        FileSystem::deleteEmptyDirectory(FileSystem::parentPath(path));
+#else
+    // With musl, what libstdc++.so allocates for FileSystem::parentPath() is freed by another allocator.
+    if (!unlink(makeUTF8CString(path).legacyCStringPointer()))
+        rmdir(makeUTF8CString(path.left(path.reverseFind('/'))).legacyCStringPointer());
+#endif
+}
 
 // No thread gets that of another one.
 static uint64_t currentThreadIdentifier()
@@ -905,8 +918,8 @@ JSC_DEFINE_HOST_FUNCTION(constructDynamicLibrary, (JSGlobalObject * globalObject
     bool isEmbedded = false;
     // The script that made the copy does not get to remove it if it is being ended.
     auto removeCopy = makeScopeExit([&] {
-        if (callFrame->argument(1).isString() && FileSystem::deleteFile(pathToLoad))
-            FileSystem::deleteEmptyDirectory(FileSystem::parentPath(pathToLoad));
+        if (callFrame->argument(1).isString())
+            removeWithItsFolder(pathToLoad);
     });
     if (pathValue.isString()) {
         path = pathValue.toWTFString(globalObject);

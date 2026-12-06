@@ -316,7 +316,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
         // The console host inherits it, and on Windows Server 2019 can stay after its terminal is closed.
         cwd: name === "subprocess in a terminal" ? import.meta.dir : String(dir),
         // Few threads that start on their own: they hold handles too.
-        env: { ...bunEnv, UV_THREADPOOL_SIZE: "2", BUN_JSC_useConcurrentJIT: "0", BUN_JSC_numberOfGCMarkers: "1" },
+        env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",

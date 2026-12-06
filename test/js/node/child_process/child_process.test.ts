@@ -423,7 +423,10 @@ describe("fork() IPC", () => {
         // Reads on once all three wait: beside a reader that keeps up, one write can take 4 MB.
         "child.js": `${shared}
           process.on("message", message => {
-            if (message === "leave") fs.writeFileSync("left", ""), waitFor("go");
+            if (message === "leave") {
+              fs.writeFileSync("left", "");
+              waitFor("go");
+            }
             if (message === "arrives") process.exit(0);
           });
           process.send("ready");`,

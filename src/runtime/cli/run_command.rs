@@ -2719,6 +2719,11 @@ impl RunCommand {
                     if target_name == b"format" {
                         pretty_errorln!("<r><d>note<r><d>:<r> The formatter is <b>bun fmt<r>");
                     }
+                    if target_name == b"stage" {
+                        pretty_errorln!(
+                            "<r><d>note<r><d>:<r> The only <b>bun stage<r> command is <b>bun stage publish<r>, and its flags go after \"publish\""
+                        );
+                    }
                 }
             }
             Global::exit(1);

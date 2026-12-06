@@ -370,8 +370,8 @@ impl PublishCommand {
         let options = &manager.options;
         if let Some(asked_by) = options.provenance_asked_by(package_json, manager.env_mut()) {
             Output::err_generic(
-                "{} is not supported yet: bun publish cannot generate provenance statements",
-                (asked_by,),
+                "{} is not supported yet: bun {} cannot generate provenance statements",
+                (asked_by, options.publish_config.kind.command_name()),
             );
             Global::crash();
         }
@@ -398,7 +398,8 @@ impl PublishCommand {
                 (bstr::BStr::new(package_version),),
             );
             bun_core::note!(
-                "pass a tag, for example <b>bun publish --tag next<r>, or <b>--tag latest<r> to publish it as \"latest\" anyway"
+                "pass a tag, for example <b>bun {} --tag next<r>, or <b>--tag latest<r> to publish it as \"latest\" anyway",
+                manager.options.publish_config.kind.command_name(),
             );
             Global::crash();
         }
@@ -415,6 +416,15 @@ impl PublishCommand {
             Global::package_json_version_with_sha,
         );
         Output::flush();
+
+        // With the note that `bun lint --help` and the others have.
+        let asks_for_help = |arg: &[u8]| matches!(arg, b"--help" | b"-h");
+        let mut flags = bun_core::argv().into_iter().take_while(|arg| *arg != b"--");
+        if kind == PublishKind::Staged && flags.any(asks_for_help) {
+            install::CommandLineArguments::print_stage_publish_help();
+            crate::cli::script_or_command::print_note_about_stage_script();
+            Global::exit(0);
+        }
 
         let cli = install::CommandLineArguments::parse_publish(kind)?;
 
@@ -986,13 +996,17 @@ impl PublishCommand {
             Global::crash();
         }
 
+        // As in npm, the answer has to be JSON, all of it, and not `null`. An object without a
+        // `stageId` is a staged package too.
         let bump = bun_alloc::Arena::new();
         let source = bun_ast::Source::init_path_string(b"???", response_buf.list.as_slice());
         let mut log = bun_ast::Log::init();
-        match json_mod::parse_utf8(&source, &mut log, &bump) {
-            Ok(json) => Ok(json.get_string_cloned(&bump, b"stageId")?.map(Box::from)),
-            Err(bun_parsers::Error::Alloc(_)) => Err(AllocError),
-            Err(_) => {
+        let json = match json_mod::parse_utf8_impl::<true>(&source, &mut log, &bump) {
+            Err(bun_parsers::Error::Alloc(_)) => return Err(AllocError),
+            Ok(json) if !source.contents.is_empty() && !matches!(json.data, ExprData::ENull(_)) => {
+                json
+            }
+            Ok(_) | Err(_) => {
                 Output::err_generic(
                     "the registry answered {} without JSON, so it is not known whether {}@{} was staged",
                     (
@@ -1005,7 +1019,9 @@ impl PublishCommand {
                 );
                 Global::crash();
             }
-        }
+        };
+        let stage_id = json.get_string_cloned(&bump, b"stageId")?;
+        Ok(stage_id.filter(|id| !id.is_empty()).map(Box::from))
     }
 
     fn press_enter_to_open_in_browser() {

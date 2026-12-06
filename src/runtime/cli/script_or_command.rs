@@ -153,7 +153,8 @@ pub(crate) fn count_before_command(positionals: &[&[u8]]) -> usize {
 #[inline(never)]
 pub(crate) fn command_after_flags() -> Option<&'static [u8]> {
     let args: Vec<&'static [u8]> = bun_core::argv().into_iter().collect();
-    let is_command = |arg: &&[u8]| matches!(*arg, b"check" | b"lint" | b"fmt" | b"compile");
+    let is_command =
+        |arg: &&[u8]| matches!(*arg, b"check" | b"lint" | b"fmt" | b"compile" | b"stage");
     if !args.iter().any(|arg| is_command(arg) || *arg == b"build") {
         return None;
     }
@@ -290,6 +291,10 @@ pub(crate) fn is_of_the_project(command: &[u8]) -> bool {
 /// Whether this process is asked for `bun stage publish`. `bun stage` has no other command, so any other line
 /// that starts with `stage` is for the project.
 pub(crate) fn asks_to_stage() -> bool {
+    // `bun publish` has no such word.
+    if !bun_core::argv().into_iter().any(|arg| arg == b"stage") {
+        return false;
+    }
     let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
     place_of_first_word(&args)
         .is_some_and(|at| args[at] == b"stage" && args.get(at + 1) == Some(&&b"publish"[..]))
@@ -299,9 +304,30 @@ pub(crate) fn asks_to_stage() -> bool {
 #[cold]
 #[inline(never)]
 pub(crate) fn command_of_stage() -> Tag {
-    match asks_to_stage() && !is_of_the_project(b"stage") {
-        true => Tag::PublishCommand,
-        false => Tag::AutoCommand,
+    if !asks_to_stage() {
+        return Tag::AutoCommand;
+    }
+    if !is_of_the_project(b"stage") {
+        return Tag::PublishCommand;
+    }
+    // With npm this line stages a package. Here the script can exit with code 0, and nothing is staged.
+    let is_silent = arguments_before(b"stage").contains(&&b"--silent"[..]);
+    if !is_silent && matches!(runs(b"stage"), Ok(Runs::Script)) {
+        bun_core::note!(
+            "package.json has a \"stage\" script, so <b>bun stage publish<r> runs that script and stages no package\n  To stage the package, pass <b>--no-script<r>"
+        );
+        bun_core::Output::flush();
+    }
+    Tag::AutoCommand
+}
+
+/// Printed at the end of `bun stage publish --help` if the project has a `stage` script.
+pub(crate) fn print_note_about_stage_script() {
+    if matches!(runs(b"stage"), Ok(Runs::Script)) {
+        bun_core::pretty!(
+            "\n<blue>note<r><d>:<r> package.json has a \"stage\" script, so <b>bun stage publish<r> runs that script and stages no package\n  To stage the package, pass <b>--no-script<r>\n"
+        );
+        bun_core::Output::flush();
     }
 }
 

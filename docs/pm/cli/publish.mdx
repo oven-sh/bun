@@ -218,19 +218,34 @@ npm stage approve 3f1c9a52-7f0e-4b6e-9d0a-2f4b8f0c1e77
 - The scripts see `npm_command=stage`.
 - The registry does not ask for a one-time password, and `bun stage publish` never prompts for one. `--otp` is still sent if you pass it.
 - `--tolerate-republish`, `--recursive` and `--filter` skip a version that is published. They cannot see a version that is only staged. The registry rejects a second upload of that version.
-- There is no `--stage` flag for `bun publish`. A version of Bun without staged publishing would ignore such a flag and publish directly.
+- There is no `--stage` flag for `bun publish`. Released versions of Bun that do not have staged publishing ignore a flag they do not know, and would publish directly.
 
 `publish` is the only `bun stage` command. Bun has no `bun stage approve`, `reject`, `list`, `view` or `download`.
 
-### If `package.json` has a `stage` script
+To stage from a `package.json` script, give the script a name other than `stage`:
 
-Before `bun stage publish` was a command, it ran the `stage` script of the project with the argument `publish`. It still does in a project that has a `stage` script, a `stage.ts` file or a `stage` executable in `node_modules/.bin`. Nothing is uploaded. Pass `--no-script` to stage the package in such a project:
-
-```sh terminal icon="terminal"
-bun stage publish --no-script
+```json package.json icon="file-json"
+{
+  "scripts": {
+    "release": "bun stage publish --tag next"
+  }
+}
 ```
 
-Inside the `stage` script itself, `bun stage publish` is the command: `"stage": "bun stage publish --tag next"` works.
+### If `package.json` has a `stage` script
+
+Before `bun stage publish` was a command, it ran the `stage` script of the project with the argument `publish`. It still does in a project that has a `stage` script, a `stage.ts` file or a `stage` executable in `node_modules/.bin`. Nothing is uploaded. For a `stage` script, Bun prints a note that says so. Pass `--no-script` to stage the package in such a project:
+
+```sh terminal icon="terminal"
+bun stage publish            # runs the "stage" script with the argument "publish"
+bun stage publish --no-script # stages the package
+```
+
+<Warning>
+  Do not name a script that runs `bun stage publish` `stage`. In that script `bun stage publish` is the command, so `bun
+  stage` and `bun run stage` work. But `bun stage publish` passes `publish` on to the script, where it is read as a
+  tarball path, and a version of Bun without the command runs the script again and again and stages nothing.
+</Warning>
 
 ---
 

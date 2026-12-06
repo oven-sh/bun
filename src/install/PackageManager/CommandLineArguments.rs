@@ -1406,7 +1406,7 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
     }
 
     /// The help of `bun stage publish`, which is `Subcommand::Publish` too.
-    fn print_stage_publish_help() {
+    pub fn print_stage_publish_help() {
         pretty_help(
             r"
 <b>Usage<r>: <b><green>bun stage publish<r> <cyan>[flags]<r> <blue>[dist]<r>

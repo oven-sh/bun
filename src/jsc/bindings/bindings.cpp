@@ -4164,6 +4164,12 @@ CPP_DECL uint8_t JSC__JSValue__pinArrayBuffer(JSC::EncodedJSValue v)
 {
     return static_cast<uint8_t>(pinStorage(JSC::JSValue::decode(v)));
 }
+// Closes the gap above for a borrow that can afford it. Returns false if memory ran out.
+CPP_DECL bool JSC__JSValue__materializeArrayBuffer(JSC::EncodedJSValue v)
+{
+    auto* view = dynamicDowncast<JSC::JSArrayBufferView>(JSC::JSValue::decode(v));
+    return !view || view->hasArrayBuffer() || view->possiblySharedBuffer();
+}
 // Only call this for a value that `pinStorage` returned `Pinned` for. That buffer still exists because pinned buffers can't be detached.
 CPP_DECL void JSC__JSValue__unpinArrayBuffer(JSC::EncodedJSValue v)
 {

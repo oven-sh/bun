@@ -437,7 +437,7 @@ private:
             httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_PEER_SENT_ALL;
         }
         /* Nor is anything parsed behind a complete response that closes the connection, while that response drains (onWritable closes then). */
-        if (httpResponseData->isDrainingBeforeClose() && !httpResponseData->isConnectRequest) [[unlikely]] {
+        if (httpResponseData->isDrainingBeforeClose()) [[unlikely]] {
             return s;
         }
 
@@ -683,7 +683,7 @@ private:
                 }
 
                 /* We absolutely have to terminate parsing if shutdown */
-                if (isShutDownByOwner<IsNodeHttp>((us_socket_t *) user) && (fin || !readsBodyBehindOwnFin(httpResponseData))) {
+                if (isShutDownByOwner<IsNodeHttp>((us_socket_t *) user) && !leaveAfterThisChunk && (fin || !readsBodyBehindOwnFin(httpResponseData))) {
                     if constexpr (IsNodeHttp) {
                         if (fin) {
                             httpResponseData->inStream = nullptr;
@@ -708,12 +708,7 @@ private:
             }
             if constexpr (IsNodeHttp) {
                 if (leaveAfterThisChunk && httpResponseData->socketData) {
-                    httpContextData->nodeHttpHooks->onUpgradeBodyEnded(httpResponseData->socketData);
-                    if (isClosedOrUpgraded((struct us_socket_t *) user)) {
-                        return nullptr;
-                    }
-                    /* A socket whose write side is shut down stays, with its parser detached. The rest of this read isn't HTTP either. */
-                    ((AsyncSocket<SSL> *) user)->uncork();
+                    httpContextData->parsing->upgradeBodyEnded = true;
                     return nullptr;
                 }
             }
@@ -737,6 +732,12 @@ private:
 
         /* Mark that we are no longer parsing Http */
         httpContextData->parsing = nullptr;
+        if (IsNodeHttp && thisParse.upgradeBodyEnded) [[unlikely]] {
+            ((AsyncSocket<SSL> *) s)->uncork();
+            /* The rest of the read goes along as the head. Dispatched afterwards, it would pass for the plaintext of a TLS session that the listener started. */
+            httpContextData->nodeHttpHooks->onUpgradeBodyEnded(httpResponseData->socketData, data + result.consumed, (size_t) length - result.consumed);
+            return s;
+        }
         if (result.error) {
             /* node:http compat: parse errors surface as the server's 'clientError'
              * event and the JS layer (the user's listener or the default handler)
@@ -1102,7 +1103,7 @@ private:
                         }
                     }
                     if (!isClosedOrUpgraded(s) && httpResponseData->socketData) {
-                        httpContextData->nodeHttpHooks->onUpgradeBodyEnded(httpResponseData->socketData);
+                        httpContextData->nodeHttpHooks->onUpgradeBodyEnded(httpResponseData->socketData, "", 0);
                     }
                 }
                 return s;

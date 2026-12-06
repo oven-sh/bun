@@ -575,6 +575,50 @@ describe("endpoint.close() while a session is live", () => {
     await server.closed;
     expect({ announced, resolved }).toEqual({ announced: 1, resolved: true });
   });
+
+  test.each(["close", "destroy"] as const)("%s() refuses a client whose ClientHello is half in", async how => {
+    // This key share takes the ClientHello past one datagram.
+    const groups = "X25519MLKEM768";
+    let announced = 0;
+    await using server = await listen(
+      session => {
+        announced++;
+        session.closed.catch(() => {});
+      },
+      { sni: { "*": { keys: [key], certs: [cert] } }, alpn: ["quic-test"], groups },
+    );
+    const { port } = server.address!;
+    const relay = createSocket("udp4");
+    const secondHalf = Promise.withResolvers<Buffer>();
+    let clientPort = 0;
+    let datagrams = 0;
+    relay.on("message", (datagram, from) => {
+      if (from.port === port) return void relay.send(datagram, clientPort, "127.0.0.1");
+      clientPort = from.port;
+      if (datagrams++ === 0 || server.closing) relay.send(datagram, port, "127.0.0.1");
+      else secondHalf.resolve(datagram);
+    });
+    await once(relay.bind(0, "127.0.0.1"), "listening");
+    try {
+      await using endpoint = new QuicEndpoint();
+      const client = await connect(`127.0.0.1:${relay.address().port}`, {
+        endpoint,
+        alpn: "quic-test",
+        groups,
+        verifyPeer: "manual",
+      } as SessionOptions);
+      client.closed.catch(() => {});
+      const held = await secondHalf.promise;
+      while (server.stats.packetsReceived < 1) await new Promise(setImmediate);
+      server[how]();
+      relay.send(held, port, "127.0.0.1");
+      await expect(client.opened).rejects.toThrow("QUIC transport error 2");
+      await server.closed;
+      expect(announced).toBe(0);
+    } finally {
+      relay.close();
+    }
+  });
 });
 
 // https://github.com/oven-sh/bun/issues/45499

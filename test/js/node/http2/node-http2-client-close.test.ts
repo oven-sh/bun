@@ -26,7 +26,8 @@ import EventEmitter, { once } from "node:events";
 import fs from "node:fs";
 import http2 from "node:http2";
 import net from "node:net";
-import { Duplex, duplexPair, pipeline, Writable } from "node:stream";
+import { Duplex, duplexPair, finished, pipeline, Readable, Writable } from "node:stream";
+import { text } from "node:stream/consumers";
 import { after, before, describe, test } from "node:test";
 import tls from "node:tls";
 import { promisify } from "node:util";
@@ -1216,6 +1217,91 @@ for (const transport of transports) {
     });
   });
 }
+
+describe("a respond() after an await whose HEADERS frame ends the stream leaves it open for the rest of the tick", () => {
+  for (const [name, method, status, options] of [
+    ["HEAD", "HEAD", 200, {}],
+    ["204", "GET", 204, {}],
+    ["endStream", "GET", 200, { endStream: true }],
+  ] as const) {
+    test(name, async () => {
+      const server = http2.createServer();
+      const client = http2.connect(`http://127.0.0.1:${await listen(server)}`);
+      try {
+        const opened = once(server, "stream");
+        const req = client.request({ ":path": "/", ":method": method }).resume();
+        const [stream] = (await opened) as [http2.ServerHttp2Stream];
+        await waits["setImmediate"]();
+        stream.respond({ ":status": status }, options);
+        assert.strictEqual(stream.closed, false);
+        const piped = new Promise(done => pipeline(Readable.from([]), stream, done));
+        const [[headers]] = await Promise.all([once(req, "response"), piped]);
+        assert.strictEqual(headers[":status"], status);
+      } finally {
+        client.destroy();
+        server.close();
+      }
+    });
+  }
+});
+
+describe("a request body that the peer's FIN cuts short is not taken for whole", () => {
+  const codeOf = (error?: unknown) => (error as NodeJS.ErrnoException | undefined)?.code;
+  const sink = (write: Writable["_write"]) => new Writable({ highWaterMark: 1, write });
+  const readers: Record<string, (stream: http2.ServerHttp2Stream) => Promise<unknown>> = {
+    "pipeline()": stream =>
+      new Promise(done =>
+        pipeline(
+          stream,
+          sink((_chunk, _encoding, next) => next()),
+          error => done(codeOf(error)),
+        ),
+      ),
+    "pipeline() into a sink that stalls": stream =>
+      new Promise(done =>
+        pipeline(
+          stream,
+          sink(() => {}),
+          error => done(codeOf(error)),
+        ),
+      ),
+    "finished()": stream =>
+      new Promise(done => finished(stream.resume(), { writable: false }, error => done(codeOf(error)))),
+    "text()": stream => text(stream).catch(codeOf),
+  };
+  for (const [name, read] of Object.entries(readers)) {
+    test(name, async () => {
+      const server = http2.createServer();
+      const socket = net.connect(await listen(server), "127.0.0.1");
+      try {
+        const opened = once(server, "stream");
+        const peer = rawPeer(socket, () => {});
+        peer.send([
+          frame(
+            F.HEADERS,
+            END_HEADERS,
+            1,
+            hp([
+              [":method", "POST"],
+              [":scheme", "http"],
+              [":path", "/"],
+              [":authority", "a"],
+            ]),
+          ),
+          frame(F.DATA, 0, 1, Buffer.from("partial")),
+          frame(F.DATA, 0, 1, Buffer.from("more")),
+        ]);
+        const result = read((await opened)[0]);
+        await peer.settled;
+        socket.end();
+        assert.strictEqual(await result, "ERR_STREAM_PREMATURE_CLOSE");
+      } finally {
+        socket.destroy();
+        server.close();
+      }
+    });
+  }
+});
 
 describe("a compat request", () => {
   test("is not aborted when a 204 answers it after an await", async () => {

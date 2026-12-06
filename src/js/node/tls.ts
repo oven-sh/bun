@@ -1281,6 +1281,7 @@ function connect(...args) {
     // Node's spread would drop an inherited one, which 1.4.4 took.
     ALPNProtocols: options.ALPNProtocols,
     rejectUnauthorized,
+    isServer: false,
   };
   if (!ObjectPrototypeHasOwnProperty.$call(options, "ciphers") || connectOptions.ciphers == null) {
     connectOptions.ciphers = getDefaultCiphers();

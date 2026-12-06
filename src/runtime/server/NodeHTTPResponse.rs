@@ -2211,6 +2211,9 @@ impl NodeHTTPResponse {
     ) -> JsResult<JSValue> {
         let len = chunk.len();
         let bytes = match chunk.buffer_value {
+            Some(buffer) if !buffer.materialize_array_buffer() => {
+                return Err(global_object.throw_out_of_memory());
+            }
             Some(buffer) => StringOrBuffer::buffer_from_js(global_object, buffer, Flavor::Async)?,
             None => chunk.bytes,
         };

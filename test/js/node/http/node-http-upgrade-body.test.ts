@@ -5,7 +5,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import path from "node:path";
-import type { Duplex } from "node:stream";
+import { duplexPair, type Duplex } from "node:stream";
 import tls from "node:tls";
 import { promisify } from "node:util";
 
@@ -268,6 +268,16 @@ describe("an Upgrade request with a body", () => {
   });
 });
 
+test("the stream that stands for a Duplex takes the calls that the Duplex has no method for", async () => {
+  const [serverSide, client] = duplexPair();
+  const server = http.createServer();
+  server.emit("connection", serverSide);
+  client.write("POST / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: x\r\nContent-Length: 4\r\n\r\nBO");
+  const [, stream] = await once(server, "upgrade");
+  stream.setTimeout(0).setNoDelay(true).setKeepAlive(true).unref().ref().resetAndDestroy();
+  expect([stream.destroyed, serverSide.destroyed]).toEqual([true, true]);
+});
+
 describe.each(["http", "https"])("%s: an Upgrade request with a body", scheme => {
   const upgrade = (framing: string) =>
     `POST /up HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: x\r\n${framing}\r\n\r\n`;
@@ -332,5 +342,113 @@ describe.each(["http", "https"])("%s: an Upgrade request with a body", scheme =>
     connection.read();
     await connection.closed;
     expect(connection.marks()).toEqual(["<end>"]);
+  });
+
+  // Not concurrent: an uncaught 'error' fails the test that is running.
+  test("a malformed chunk closes the connection, with no listener for 'error'", async () => {
+    using connection = await open();
+    const { server, client } = connection;
+    client.write(upgrade("Transfer-Encoding: chunked"));
+    const [, stream] = await once(server, "upgrade");
+    const closed = new Promise(resolve => stream.once("close", resolve));
+    client.resume().write("zz\r\n");
+    await Promise.all([closed, connection.closed]);
+    expect(stream.errored.code).toBe("HPE_INVALID_CHUNK_SIZE");
+  });
+
+  const wholeBodies = [
+    ["Content-Length: 4", "BODY"],
+    ["Transfer-Encoding: chunked", "4\r\nBODY\r\n0\r\n\r\n"],
+  ];
+
+  test.concurrent.each(wholeBodies)("what follows the body in its read is the head (%s)", async (framing, body) => {
+    using connection = await open();
+    const { server, client } = connection;
+    client.write(upgrade(framing) + body + "early");
+    const [req, stream, head] = await once(server, "upgrade");
+    client.end("later");
+    expect({
+      body: (await req.toArray()).join(""),
+      head: String(head),
+      tunnel: (await stream.toArray()).join(""),
+      bytesRead: stream.bytesRead,
+    }).toEqual({ body: "BODY", head: "early", tunnel: "later", bytesRead: client.bytesWritten });
+  });
+
+  test.concurrent.each(wholeBodies)(
+    "a TLS session that the listener starts gets only what the client sent in it (%s)",
+    async (framing, body) => {
+      using connection = await open();
+      const { server, client } = connection;
+      const received = Promise.withResolvers<string>();
+      server.on("upgrade", (_req, stream) => {
+        stream.write("101");
+        new tls.TLSSocket(stream, { isServer: true, ...tlsCert })
+          .toArray()
+          .then(chunks => received.resolve(chunks.join("")), received.reject);
+      });
+      client.write(upgrade(framing) + body + "early");
+      await once(client, "data");
+      tls.connect({ socket: client, host: "127.0.0.1", ca: tlsCert.cert }).end("in the session");
+      expect(await received.promise).toBe("in the session");
+    },
+  );
+
+  test.concurrent.each([
+    ["the read that ends the body", ["DYearly"]],
+    ["a read of its own", ["DY", "early"]],
+  ])("a reader that comes late gets what followed the body in %s", async (_, writes) => {
+    using connection = await open();
+    const { server, client } = connection;
+    client.write(upgrade("Content-Length: 4") + "BO");
+    const [req, stream] = await once(server, "upgrade");
+    for (const bytes of writes) {
+      client.write(bytes);
+      while (req.socket.bytesRead < client.bytesWritten) await new Promise(setImmediate);
+    }
+    let tunnel = "";
+    stream.on("data", (chunk: Buffer) => (tunnel += chunk));
+    client.end("later");
+    await once(stream, "end");
+    expect(tunnel).toBe("earlylater");
+  });
+
+  test.concurrent("a listener that ends the stream in the last chunk still gets what follows the body", async () => {
+    using connection = await open();
+    const { server, client } = connection;
+    client.allowHalfOpen = true;
+    client.write(upgrade("Content-Length: 4") + "BO");
+    const [req, stream] = await once(server, "upgrade");
+    await once(req, "data");
+    req.once("data", () => stream.end());
+    client.resume().write("DYearly");
+    await once(client, "end");
+    client.end("later");
+    expect((await stream.toArray()).join("")).toBe("earlylater");
+  });
+
+  // http-proxy and faye-websocket call these on what the listener got.
+  test.concurrent("the stream that stands for the socket has the members of a net.Socket", async () => {
+    using connection = await open();
+    const { server, client } = connection;
+    client.write(upgrade("Content-Length: 4") + "BO");
+    const [req, stream] = await once(server, "upgrade");
+    expect(stream).not.toBe(req.socket);
+    expect(stream.setTimeout(0).setNoDelay(true).setKeepAlive(true, 0).unref().ref()).toBe(stream);
+    const describeSocket = (socket: net.Socket) => ({
+      address: socket.address(),
+      local: [socket.localAddress, socket.localFamily, socket.localPort],
+      remote: [socket.remoteAddress, socket.remoteFamily, socket.remotePort],
+      bytes: [socket.bytesRead, socket.bytesWritten],
+      state: [socket.connecting, socket.pending, socket.readyState, socket.timeout],
+    });
+    expect(describeSocket(stream)).toEqual(describeSocket(req.socket));
+    expect(stream.remotePort).toBe(client.localPort);
+    await new Promise(timedOut => stream.setTimeout(1, timedOut));
+    stream.write("<bye>");
+    stream.destroySoon();
+    connection.read();
+    await connection.closed;
+    expect(connection.marks()).toEqual(["<bye>"]);
   });
 });

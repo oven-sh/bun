@@ -1094,7 +1094,9 @@ bitflags::bitflags! {
         const HTTP_END_CALLED               = 4;
         const HTTP_RESPONSE_PENDING         = 8;
         const HTTP_CONNECTION_CLOSE         = 16;
+        const HTTP_WROTE_CONTENT_LENGTH_HEADER = 32;
         const HTTP_REQUEST_BODY_TOO_LARGE   = 128;
+        const HTTP_ANCIENT_REQUEST          = 1 << 8;
         const HTTP_NODE_RECEIVED_FIN        = 1 << 15;
         const HTTP_NODE_CLOSE_AFTER_MESSAGE = 1 << 20;
         const HTTP_WROTE_CONNECTION_HEADER  = 1 << 27;
@@ -1130,6 +1132,13 @@ impl State {
     #[inline]
     pub fn is_http_connection_close(self) -> bool {
         self.bits() & State::HTTP_CONNECTION_CLOSE.bits() != 0
+    }
+
+    /// HTTP/1.0 has no chunks, so only the close ends a streamed body whose length the head doesn't give.
+    #[inline]
+    pub fn streams_until_close(self) -> bool {
+        self.contains(State::HTTP_ANCIENT_REQUEST)
+            && !self.contains(State::HTTP_WROTE_CONTENT_LENGTH_HEADER)
     }
 
     #[inline]

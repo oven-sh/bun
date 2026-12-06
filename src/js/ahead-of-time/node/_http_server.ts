@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c45b30b12ab6552a01ba06c8a1e8ea8ef4448dac3745fe9bbd2b9dc93e231d8a.
+// Written against that file with the SHA-256 6d80a5824924c123016d927878963e225cf671197966c73f9af3606482731c00.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1330,6 +1330,8 @@ Server.prototype.listen = function (this: $Node.HttpServer) {
       reusePort = options.reusePort === true;
       ipv6Only = options.ipv6Only === true;
       exclusive = reusePort || !!options.exclusive;
+      // Windows has only SO_REUSEADDR, which balances nothing and lets any other socket bind the port.
+      if (process.platform === "win32") reusePort = false;
       // Like net.Server.listen(), an explicit `port: undefined` or `port: null` binds any free port.
       if ((port === undefined && "port" in options) || port === null) port = 0;
     }
@@ -1714,7 +1716,7 @@ Server.prototype[kRealListen] = function (
       // through to 'request'.
       http_req.upgrade = is_upgrade;
       if (is_upgrade) {
-        // Like Node 26, a body is parsed and delivered through req. The connection leaves HTTP behind it, so the head is empty.
+        // Like Node 26, a body is parsed and delivered through req. The connection leaves HTTP behind it.
         if (hasBody) {
           socketHandle.leaveHttpAfterBody();
           handle.ondata = onUpgradeBodyData.bind(http_req);
@@ -2376,6 +2378,9 @@ function onServerClientError(
   // Node builds the message as `Parse Error: ${reason}`.
   err.reason = err.message.slice("Parse Error: ".length);
   err.rawPacket = Buffer.from(rawPacket);
+  // In the body of an Upgrade request. Node reports nothing there, so the 'upgrade' listener may not listen for it.
+  const upgradeStream = nodeSocket[kUpgradeStream];
+  if (upgradeStream?.listenerCount("error") === 0) upgradeStream.on("error", noopOnError);
   socketOnError.$call(nodeSocket, err);
 }
 
@@ -2467,32 +2472,28 @@ Server.prototype[kLeaveHttp] = function (
 function onUpgradeBodyData(this: $Node.IncomingMessage, chunk: Buffer | undefined, isLast: boolean, event: number) {
   const socket = this.socket as $Node.HttpServerSocket;
   if (event === NodeHTTPResponseAbortEvent.readParsed) {
-    if (!socket[kHandedOff]) emitUpgrade(socket, this, false);
+    if (!socket[kHandedOff]) emitUpgrade(socket, this, undefined);
     return;
   }
   if (isLast && !socket[kHandedOff]) socket[kUpgradeRequest] = this;
   onDataIncomingMessage.$call(this, chunk, isLast, event);
 }
-function emitUpgrade(socket: $Node.HttpServerSocket, req: $Node.IncomingMessage, complete: boolean) {
+// `head` is what followed the body, once that has ended.
+function emitUpgrade(socket: $Node.HttpServerSocket, req: $Node.IncomingMessage, head: Buffer | undefined) {
   if (socket.destroyed) return;
   const server = socket.server as $Node.HttpServer;
   detachFromHttp(socket, req);
   let stream: $Node.Duplex = socket;
-  if (!complete) {
+  if (head === undefined) {
     // Node's socketOnEnd stays on the socket until the body has ended.
     socket.on("end", socket.end);
     stream = socket[kUpgradeStream] = new UpgradeStream(socket, req);
-    // The stream destroyer (a `for await` that is left early) clears req.socket.
-    req.once("close", onUpgradeRequestClose.bind(socket));
   }
   try {
-    if (!server.emit("upgrade", req, stream, kEmptyBuffer)) socket.destroy();
+    if (!server.emit("upgrade", req, stream, head ?? kEmptyBuffer)) socket.destroy();
   } catch (err) {
     process.nextTick(rethrowUncaught, err);
   }
-}
-function onUpgradeRequestClose(this: $Node.HttpServerSocket) {
-  this[kUpgradeStream]?.requestBodyCompleted();
 }
 
 // https://github.com/nodejs/node/blob/v26.3.0/lib/_http_server.js (socketOnError)
@@ -2751,6 +2752,7 @@ class UpgradeStream extends Duplex {
 
     socket.on("close", () => this.destroy());
     this.on("close", () => socket.destroy());
+    socket.on("timeout", () => this.emit("timeout"));
 
     socket.on("end", () => {
       this.push(null);
@@ -2804,6 +2806,80 @@ class UpgradeStream extends Duplex {
   _destroy(err: Error | null, callback: $Node.ErrorCallback) {
     this[kSocket].destroy(err);
     callback(err);
+  }
+
+  // Not in Node. The peer decides whether a listener gets the socket or this stream, and listeners call these without a check.
+  setTimeout(msecs: number, callback?: () => void) {
+    (this[kSocket] as Partial<$Node.Socket>).setTimeout?.(msecs);
+    if (callback !== undefined) {
+      if (msecs === 0) this.removeListener("timeout", callback);
+      else this.once("timeout", callback);
+    }
+    return this;
+  }
+  setNoDelay(enable?: boolean) {
+    (this[kSocket] as Partial<$Node.Socket>).setNoDelay?.(enable);
+    return this;
+  }
+  setKeepAlive(enable?: boolean, initialDelay?: number) {
+    (this[kSocket] as Partial<$Node.Socket>).setKeepAlive?.(enable, initialDelay);
+    return this;
+  }
+  ref() {
+    (this[kSocket] as Partial<$Node.Socket>).ref?.();
+    return this;
+  }
+  unref() {
+    (this[kSocket] as Partial<$Node.Socket>).unref?.();
+    return this;
+  }
+  address() {
+    return (this[kSocket] as Partial<$Node.Socket>).address?.();
+  }
+  resetAndDestroy() {
+    (this[kSocket] as Partial<$Node.Socket>).resetAndDestroy?.();
+    return this.destroy();
+  }
+  destroySoon() {
+    if (this.writable) this.end();
+    if (this.writableFinished) this.destroy();
+    else this.once("finish", this.destroy);
+  }
+  get bytesRead() {
+    return (this[kSocket] as Partial<$Node.Socket>).bytesRead;
+  }
+  get bytesWritten() {
+    return (this[kSocket] as Partial<$Node.Socket>).bytesWritten;
+  }
+  get connecting() {
+    return (this[kSocket] as Partial<$Node.Socket>).connecting;
+  }
+  get localAddress() {
+    return (this[kSocket] as Partial<$Node.Socket>).localAddress;
+  }
+  get localFamily() {
+    return (this[kSocket] as Partial<$Node.Socket>).localFamily;
+  }
+  get localPort() {
+    return (this[kSocket] as Partial<$Node.Socket>).localPort;
+  }
+  get pending() {
+    return (this[kSocket] as Partial<$Node.Socket>).pending;
+  }
+  get readyState() {
+    return (this[kSocket] as Partial<$Node.Socket>).readyState;
+  }
+  get remoteAddress() {
+    return (this[kSocket] as Partial<$Node.Socket>).remoteAddress;
+  }
+  get remoteFamily() {
+    return (this[kSocket] as Partial<$Node.Socket>).remoteFamily;
+  }
+  get remotePort() {
+    return (this[kSocket] as Partial<$Node.Socket>).remotePort;
+  }
+  get timeout() {
+    return (this[kSocket] as Partial<$Node.Socket>).timeout;
   }
 }
 
@@ -3290,7 +3366,7 @@ function attachConnection(server: $Node.HttpServer, socket: $Node.HttpServerSock
   }
 }
 
-// A TLSSocket of the program's that was emitted as 'connection' finishes its handshake with this server as socket.server too.
+// The TLSSocket over a stream that was emitted as 'connection' comes here too.
 function attachSecureConnection(server: $Node.HttpServer, socket: $Node.HttpServerSocket) {
   if (socket[kHandle] === undefined) return;
   // What the peer's FIN ends is uWS's decision while it parses the connection, as on a plain one.
@@ -3458,9 +3534,9 @@ function closeWithConnection(
     isOwed = false;
     emitClose(socket, isException);
   }
-  http.onclose = function (this: $Node.NodeHTTPServerSocket, left?: $Node.HttpServerSocket) {
+  http.onclose = function (this: $Node.NodeHTTPServerSocket, left?: $Node.HttpServerSocket, head?: Buffer) {
     try {
-      onclose.$call(this, left);
+      onclose.$call(this, left, head);
     } catch (error) {
       setImmediate(emit);
       throw error;
@@ -3488,6 +3564,7 @@ function onConnectionClosed(
   this: $Node.NodeHTTPServerSocket,
   tracked: Set<$Node.HttpServerSocket>,
   left?: $Node.HttpServerSocket,
+  head?: Buffer,
 ) {
   const http = this;
   const socket = left ?? http.duplex!;
@@ -3501,7 +3578,11 @@ function onConnectionClosed(
     const req = socket[kUpgradeRequest];
     if (req !== undefined) {
       socket[kUpgradeRequest] = undefined;
-      emitUpgrade(socket, req, true);
+      emitUpgrade(socket, req, head);
+    } else {
+      socket[kUpgradeStream]?.requestBodyCompleted();
+      // Through the socket, which a listener can read as req.socket too.
+      if (head!.length !== 0) socket.push(head);
     }
     return;
   }
@@ -5485,6 +5566,8 @@ ServerResponse.prototype.end = function (
     return endWithoutSocket(this, true);
   }
   let draining = false;
+  // As in a Writable, it waits behind a write that is still going out, so it is no activity.
+  let isQueued = false;
   // A replaced writeHead() can have sent the head itself, with write().
   if (!this._headerSent) {
     const renderedHeaders = renderNativeHeaders(this, exchange, true) as string[];
@@ -5540,11 +5623,12 @@ ServerResponse.prototype.end = function (
       !(!chunk && handleFlags & NodeHTTPResponseFlags.ended) &&
       !(handleFlags & NodeHTTPResponseFlags.socket_closed)
     ) {
+      isQueued = handle.bufferedAmount > 0;
       draining = handle.end(chunk, encoding, undefined, strictContentLength(this, true, true))! < 0;
     }
   }
   this._header = " ";
-  noteResponseWrite(this);
+  if (!(isQueued && draining)) noteResponseWrite(this);
   uncorkSocketOf(this);
   this.finished = true;
 
@@ -5634,7 +5718,7 @@ function flushPendingFinish(this: $Node.ServerResponse) {
   const callback = this[kPendingFinish];
   if (callback === undefined) return;
   this[kPendingFinish] = undefined;
-  noteResponseWrite(this);
+  noteResponseDrain(this);
   queueResponseFinished(this, callback);
 }
 
@@ -6191,14 +6275,21 @@ function callObservableWriteHead(self: $Node.ServerResponse, fromEnd: boolean | 
 // A write that only reached the backpressure buffer doesn't count, so a peer that stopped reading still times out.
 function noteResponseWrite(res: $Node.ServerResponse) {
   const socket = res[kSocket] as $Node.HttpServerSocket | null;
-  if (!socket?.timeout) return;
+  // Nor does one behind socket.end(), which is dropped.
+  if (socket?.timeout && !socket.writableEnded) noteResponseBytesSent(socket);
+}
+function noteResponseDrain(res: $Node.ServerResponse) {
+  const socket = res[kSocket] as $Node.HttpServerSocket | null;
+  if (socket?.timeout) noteResponseBytesSent(socket);
+}
+function noteResponseBytesSent(socket: $Node.HttpServerSocket) {
   // The timer may have fired and a 'timeout' listener kept the socket. refresh() arms it again, like in Node.
   if (socket[kLastResponseWrite] === undefined) socket._unrefTimer();
   socket[kLastResponseWrite] = timerClockMs();
 }
 
 function allowWritesToContinue(this: $Node.ServerResponse) {
-  noteResponseWrite(this);
+  noteResponseDrain(this);
   this._callPendingCallbacks();
   this[kNeedDrain] = false;
   this.emit("drain");
@@ -6427,6 +6518,8 @@ function endInFullBehindHead(
   }
   // Native end() returns -(length + 1) while part of the body is still draining; 'finish' waits for it.
   let draining = false;
+  // As in a Writable, it waits behind a write that is still going out, so it is no activity.
+  let isQueued = false;
   // A replaced writeHead() can have sent the head itself, with write().
   if (!res._headerSent) {
     const renderedHeaders = renderNativeHeaders(
@@ -6454,11 +6547,12 @@ function endInFullBehindHead(
   } else {
     // No data after end() is nothing to do. `flags` was read above in the same tick.
     if (!(!chunk && flags & NodeHTTPResponseFlags.ended) && !(flags & NodeHTTPResponseFlags.socket_closed)) {
+      isQueued = handle.bufferedAmount > 0;
       draining = handle.end(chunk, encoding, undefined, strictContentLength(res, true, true))! < 0;
     }
   }
   res._header = " ";
-  noteResponseWrite(res);
+  if (!(isQueued && draining)) noteResponseWrite(res);
   uncorkSocketOf(res);
   // Like in Node, res.socket stays assigned until the 'finish' machinery detaches it, so a handler can reach it after end().
   res.finished = true;

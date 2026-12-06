@@ -1798,7 +1798,7 @@ impl<'a> Resolver<'a> {
             }
 
             // Probe the listing in one `entries_mutex` critical section: a
-            // concurrent resolver at a newer generation rewrites this `DirEntry`'s
+            // concurrent resolver at another generation rewrites this `DirEntry`'s
             // map in place under that lock. The entry stays valid after
             // unlock (EntryStore-owned).
             if let Some(query) = dir.get_entry(self.generation, name.filename) {
@@ -3525,7 +3525,7 @@ impl<'a> Resolver<'a> {
 
         if let Some(cached_entry) = rfs!().entries.at_index(cached_dir_entry_result.index) {
             if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
-                if entries.generation >= self.generation {
+                if !entries.is_stale_for(self.generation) {
                     dir_entries_option = cached_entry;
                     needs_iter = false;
                 } else {
@@ -3790,7 +3790,7 @@ impl<'a> Resolver<'a> {
 
                 let base = bun_paths::basename(abs_esm_path);
                 // One `entries_mutex` critical section for the probe and the
-                // listing fd: a concurrent resolver at a newer generation
+                // listing fd: a concurrent resolver at another generation
                 // rewrites the `DirEntry` in place under that lock. The entry
                 // stays valid after unlock (EntryStore-owned).
                 let looked_up = {
@@ -4592,7 +4592,7 @@ impl<'a> Resolver<'a> {
 
             if let Some(cached_entry) = rfs!().entries.at_index(cached_dir_entry_result.index) {
                 if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
-                    if entries.generation >= self.generation {
+                    if !entries.is_stale_for(self.generation) {
                         dir_entries_option = cached_entry;
                         needs_iter = false;
                     } else {

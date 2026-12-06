@@ -1924,16 +1924,27 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             return false;
         };
         if !sink.sends_head_itself() {
-            resp.commit_head();
+            this.commit_head(resp);
         }
         false
+    }
+
+    /// Sends the head ahead of the body, unless a body that fails would then pass for an empty one.
+    fn commit_head(&self, resp: uws::AnyResponse) {
+        // Only a reset says that such a body failed. A unix socket has none, and nginx takes one under TLS for the end.
+        if resp.state().streams_until_close()
+            && (SSL_ENABLED || self.server().config().address.is_unix())
+        {
+            return;
+        }
+        resp.commit_head();
     }
 
     /// Sends the whole head for a body that has no bytes yet.
     fn render_committed_head_corked(&self) {
         self.render_metadata();
         if let Some(resp) = self.resp.get() {
-            resp.commit_head();
+            self.commit_head(resp);
         }
     }
 
@@ -2062,7 +2073,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
                                 // `drain_microtasks()` above was a no-op, so the body's microtasks are still queued.
                                 this.defer_head_commit();
                             } else if !response_stream.sends_head_itself() {
-                                resp.commit_head();
+                                this.commit_head(resp);
                             }
                         }
 

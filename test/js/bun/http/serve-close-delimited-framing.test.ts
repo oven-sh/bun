@@ -3,9 +3,10 @@
 // stream closes after raw body bytes already went out (#38675, #28019).
 import { sweepSocketTimers } from "bun:internal-for-testing";
 import { describe, expect, it } from "bun:test";
-import { tls } from "harness";
+import { isWindows, tempDir, tls } from "harness";
 import { once } from "node:events";
 import net from "node:net";
+import { join } from "node:path";
 import nodeTls from "node:tls";
 import { Worker } from "node:worker_threads";
 
@@ -122,6 +123,38 @@ describe("a close-delimited body that is cut", () => {
       expect(await client.ending).toBe(expected);
     });
   });
+
+  // A unix socket has no reset, and nginx takes one under TLS for the end of the stream.
+  const earlyCuts: [transport: string, version: string, isWhole: boolean][] = [
+    ["unix", "1.0", false],
+    ["tls", "1.0", false],
+    ["tcp", "1.0", true],
+    ["unix", "1.1", true],
+    ["tls", "1.1", true],
+  ];
+  it.each(earlyCuts.filter(([transport]) => !isWindows || transport !== "unix"))(
+    "before its first byte over %s, HTTP/%s: the head was whole: %p",
+    async (transport, version, isWhole) => {
+      using dir = tempDir("close-delimited", {});
+      const unix = join(String(dir), "s");
+      const pulled = Promise.withResolvers<ReadableStreamDefaultController>();
+      using server = Bun.serve({
+        ...(transport === "unix" ? { unix } : { port: 0, hostname: "127.0.0.1" }),
+        tls: transport === "tls" ? tls : undefined,
+        fetch: () => new Response(new ReadableStream({ pull: c => (pulled.resolve(c), new Promise(() => {})) })),
+      });
+      const to = transport === "unix" ? { path: unix } : { port: server.port!, host: "127.0.0.1" };
+      const socket = transport === "tls" ? nodeTls.connect({ ...to, ca: tls.cert }) : net.connect(to);
+      let reply = "";
+      socket.on("data", chunk => (reply += chunk)).on("error", () => {});
+      socket.write(`GET / HTTP/${version}\r\nHost: x\r\n\r\n`);
+      const controller = await pulled.promise;
+      await once(socket, "data");
+      controller.error(Object.assign(new Error("cut"), { name: "AbortError" }));
+      await new Promise(closed => socket.on("close", closed));
+      expect(reply.endsWith("\r\n\r\n")).toBe(isWhole);
+    },
+  );
 
   it.each([
     [

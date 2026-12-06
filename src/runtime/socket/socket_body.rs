@@ -1476,6 +1476,10 @@ impl<const SSL: bool> NewSocket<SSL> {
                 // on_close will call mark_inactive again
                 return;
             }
+            // So will that of a close that waits. Until then the socket is in its listener's group.
+            if !self.closing.get().is_detached() {
+                return;
+            }
 
             self.update_flags(|f| f.remove(Flags::IS_ACTIVE));
             // Allow the JS wrapper to be GC'd now that the socket is idle.
@@ -2508,10 +2512,10 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     /// Sends the queue. Returns the errno of a send that failed for good, which drops the queue.
-    fn send_queue(&self) -> c_int {
+    fn send_queue(&self, record: fn(&mut PendingWrites, sys::SystemErrno)) -> c_int {
         let (sent, fatal_errno) = self.send_queued(|bytes| self.send(bytes));
         if fatal_errno != 0 {
-            self.fail_queued_writes(fatal_errno, PendingWrites::fail);
+            self.fail_queued_writes(fatal_errno, record);
             return fatal_errno;
         }
         self.buffered_data_for_node_net
@@ -2634,7 +2638,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             return WriteResult::OutOfMemory;
         }
         self.count_written(buffer.slice().len());
-        let fatal_errno = self.send_queue();
+        let fatal_errno = self.send_queue(PendingWrites::fail);
         if fatal_errno != 0 {
             return WriteResult::SendFailed(fatal_errno);
         }
@@ -2893,7 +2897,9 @@ impl<const SSL: bool> NewSocket<SSL> {
         if SSL && self.flags.get().contains(Flags::REJECTED) {
             return true;
         }
-        if self.buffered_data_for_node_net.get().len() > 0 && self.send_queue() != 0 {
+        if self.buffered_data_for_node_net.get().len() > 0
+            && self.send_queue(PendingWrites::fail_retry) != 0
+        {
             return false;
         }
 

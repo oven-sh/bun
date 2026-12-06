@@ -5,6 +5,7 @@ import {
   bunEnv,
   bunExe,
   isLinux,
+  isMacOS,
   isPosix,
   isRoot,
   isWindows,
@@ -1179,6 +1180,14 @@ describe("spawn()", () => {
           expect(await lines.next()).toEqual({ value: "reply:" + request, done: false });
         }
         expect((await spawned.exited)[0]).toBe(0);
+      });
+
+      // macOS gives a socket pair 8 KiB, and libuv raises that to 64 KiB.
+      it.if(isMacOS || isLinux)("take 64 KiB that the child doesn't read", async () => {
+        using spawned = spawnWithExtraPipes(`setInterval(() => {}, 1e9)`, 1);
+        const pipe = spawned.child.stdio[3] as net.Socket;
+        pipe.write(Buffer.alloc(64 * 1024));
+        expect(pipe.writableLength).toBe(0);
       });
 
       it("deliver a write larger than the pipe buffer", async () => {

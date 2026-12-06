@@ -350,6 +350,12 @@ pub struct DirEntry {
 }
 
 impl DirEntry {
+    /// A build takes no listing but its own: another one can have run while its plugins wrote files.
+    #[inline]
+    pub(crate) fn is_stale_for(&self, generation: Generation) -> bool {
+        generation != 0 && self.generation != generation
+    }
+
     pub(crate) fn init(dir: &'static [u8], generation: Generation) -> DirEntry {
         DirEntry {
             dir,

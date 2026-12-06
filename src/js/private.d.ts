@@ -2434,7 +2434,7 @@ declare namespace $Node {
   /** The native class `NodeHTTPServerSocket` (src/jsc/bindings/node/JSNodeHTTPServerSocket.cpp): one connection. */
   interface NodeHTTPServerSocket {
     /** With the socket: the connection is open, and it's the socket's from here on. */
-    onclose: ((left?: HttpServerSocket) => void) | undefined;
+    onclose: ((left?: HttpServerSocket, head?: Buffer) => void) | undefined;
     duplex: HttpServerSocket | null;
     readonly closed: boolean;
     readonly response: NodeHTTPResponse | null;

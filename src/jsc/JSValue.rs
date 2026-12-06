@@ -863,6 +863,11 @@ impl JSValue {
         }
         buffer
     }
+    /// Gives a view that has no `JSC::ArrayBuffer` yet one, without which a pin does not outlast a
+    /// `transfer()`. `false` if memory ran out.
+    pub fn materialize_array_buffer(self) -> bool {
+        JSC__JSValue__materializeArrayBuffer(self)
+    }
     /// Generic downcast. Dispatches via [`JsClass::from_js`].
     #[inline]
     pub fn as_class_ref<T: JsClass>(&self) -> Option<WrapperGuard<'_, T>> {
@@ -2022,6 +2027,7 @@ unsafe extern "C" {
     ) -> bool;
     /// 0 = nothing to pin, 1 = pinned an ArrayBuffer (unpin later), 2 = held a bufferless view (nothing to unpin).
     safe fn JSC__JSValue__pinArrayBuffer(this: JSValue) -> u8;
+    safe fn JSC__JSValue__materializeArrayBuffer(this: JSValue) -> bool;
     safe fn Bun__preferAsyncStackFromPromise(
         global: &JSGlobalObject,
         err: JSValue,

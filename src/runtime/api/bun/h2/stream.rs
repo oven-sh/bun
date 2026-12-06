@@ -256,8 +256,8 @@ pub(crate) struct StreamTable {
     /// The reads that are being parsed, one inside the other. Nothing is forgotten meanwhile.
     read_depth: Cell<u32>,
     read_count: Cell<u32>,
-    /// `end_read` has entries to forget.
-    has_forgettable: Cell<bool>,
+    /// The entries for `end_read` to forget.
+    forgettable: JsCell<Vec<u32>>,
     /// The `Http2Stream`s that closed with unread data. Weak, because their reader may never come.
     unread: JsCell<Vec<Weak<()>>>,
 }
@@ -376,7 +376,7 @@ impl StreamTable {
             return;
         }
         if self.is_reading() {
-            self.has_forgettable.set(true);
+            self.forgettable.with_mut(|ids| ids.push(stream.id));
         } else {
             self.map.with_mut(|map| map.remove(&stream.id));
         }
@@ -396,9 +396,14 @@ impl StreamTable {
 
     pub(crate) fn end_read(&self) {
         self.read_depth.set(self.read_depth.get() - 1);
-        if !self.is_reading() && self.has_forgettable.replace(false) {
-            self.map
-                .with_mut(|map| map.retain(|_, stream| !stream.is_forgettable()));
+        if !self.is_reading() {
+            self.forgettable.with_mut(|ids| {
+                for id in ids.drain(..) {
+                    if self.get(id).is_some_and(|stream| stream.is_forgettable()) {
+                        self.map.with_mut(|map| map.remove(&id));
+                    }
+                }
+            });
         }
     }
 
@@ -410,7 +415,7 @@ impl StreamTable {
         self.open_local.set(0);
         self.open_peer.set(0);
         self.open_request_bytes.set(0);
-        self.has_forgettable.set(false);
+        drop(self.forgettable.take());
     }
 
     /// Every entry, for a loop that runs JS. A stream added meanwhile isn't visited.

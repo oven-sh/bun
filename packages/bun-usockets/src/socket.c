@@ -384,7 +384,7 @@ struct us_socket_t *us_socket_close_lingering(struct us_socket_t *s) {
     us_socket_timeout(s, LIBUS_LINGER_SECONDS);
     s->group->loop->data.num_lingering += !s->lingering;
     s->lingering = 1;
-    /* The graceful TLS close waits for the peer's close_notify in the same way. */
+    /* The graceful TLS close sends the FIN behind its close_notify, and waits in the same way. */
     if (s->ssl) {
         return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, NULL);
     }

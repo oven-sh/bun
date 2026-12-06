@@ -498,6 +498,20 @@ impl QuicSession {
         }
     }
 
+    pub(super) fn waits_for_client_hello(&self) -> bool {
+        self.mini_conn.get().is_some() && !self.announced.get()
+    }
+
+    /// Ends a server session that script hasn't heard of.
+    pub(super) fn refuse(&self, code: c_uint) {
+        if let Some(mini) = self.mini_conn.get() {
+            mini.refuse(code);
+        } else if let Some(conn) = self.conn() {
+            conn.abort_error(false, code, c"");
+        }
+        self.discard();
+    }
+
     /// Frees a server session that was never announced.
     fn discard(&self) {
         // SAFETY: sessions only exist on the JS thread of this realm, which the global outlives.

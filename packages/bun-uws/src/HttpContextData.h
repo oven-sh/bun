@@ -51,8 +51,8 @@ struct NodeHttpSocketHooks {
     void (*onParseFailed)(void *socketData);
     /* A read ended inside a request head, or came behind the FIN. The socket can be closed when this returns. */
     void (*onUnheardRead)(void *socketData);
-    /* The body of an accepted Upgrade request has ended. The socket can have left this context when this returns. */
-    void (*onUpgradeBodyEnded)(void *socketData);
+    /* The body of an accepted Upgrade request has ended, and `head` followed it in the read. The socket can have left this context when this returns. */
+    void (*onUpgradeBodyEnded)(void *socketData, const char *head, size_t headLength);
     /* A TLS handshake ended, or an established session failed. The socket can be closed when this returns. */
     void (*onHandshake)(void *socketData, int success, struct us_bun_verify_error_t verifyError);
     /* The peer sent its FIN. The socket can be closed when this returns. Returns whether the socket's 'end' listener calls HttpResponse::finishParsing(). */
@@ -82,6 +82,8 @@ private:
         const char *endOfRead;
         /* The new owner already has what follows the request head in this read. */
         bool restOfReadTaken = false;
+        /* node:http: the parser stopped behind the body of an accepted Upgrade request. */
+        bool upgradeBodyEnded = false;
     };
     /* nullptr outside a parse. */
     Parse *parsing = nullptr;

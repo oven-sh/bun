@@ -8346,6 +8346,56 @@ describe.concurrent("end(data) larger than the send buffer", () => {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "close ETIMEDOUT\n", stderr: "", exitCode: 0 });
   });
 
+  it.skipIf(isWindows || !socketFaultInjection.available())(
+    "a stopped listener outlives that wait when open() throws behind the tail",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          /* js */ `
+          import { socketFaultInjection } from "bun:internal-for-testing";
+          import { once } from "node:events";
+          import net from "node:net";
+          const closed = Promise.withResolvers();
+          function listen() {
+            let listener = Bun.listen({
+              hostname: "127.0.0.1",
+              port: 0,
+              socket: {
+                open(socket) {
+                  listener = listener.stop();
+                  socketFaultInjection.set({ syscall: "send", action: "short", bytes: 1, repeat: 1 });
+                  socket.end("tail");
+                  socket.flush();
+                  throw new Error("from open()");
+                },
+                data() {},
+                error: (_socket, error) => console.log(error.message),
+                close: () => closed.resolve(),
+              },
+            });
+            return listener.port;
+          }
+          const peer = net.connect({ port: listen(), host: "127.0.0.1", allowHalfOpen: true });
+          let received = "";
+          await once(peer.on("data", chunk => (received += chunk)), "end");
+          Bun.gc(true);
+          peer.end();
+          await closed.promise;
+          console.log(received, "close");
+          `,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr }).toEqual({ stdout: "from open()\ntail close\n", stderr: "" });
+      expect(exitCode).toBe(0);
+    },
+  );
+
   it("stop(true) delivers what a write() that fell short took", async () => {
     let taken = -1;
     let received = 0;

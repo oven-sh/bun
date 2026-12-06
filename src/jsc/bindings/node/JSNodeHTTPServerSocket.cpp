@@ -5,6 +5,7 @@
 #include "DOMIsoSubspaces.h"
 #include "ScriptExecutionContext.h"
 #include "helpers.h"
+#include "JSBuffer.h"
 #include <JavaScriptCore/TopExceptionScope.h>
 #include <JavaScriptCore/JSCJSValueInlines.h>
 #include <JavaScriptCore/ObjectConstructor.h>
@@ -346,7 +347,7 @@ bool JSNodeHTTPServerSocket::finishParsing()
     return is_ssl ? reinterpret_cast<uWS::HttpResponse<true>*>(socket)->finishParsing() : reinterpret_cast<uWS::HttpResponse<false>*>(socket)->finishParsing();
 }
 
-void JSNodeHTTPServerSocket::onUpgradeBodyEnded()
+void JSNodeHTTPServerSocket::onUpgradeBodyEnded(std::span<const uint8_t> head)
 {
     if (!m_socketHandle) {
         return;
@@ -360,13 +361,27 @@ void JSNodeHTTPServerSocket::onUpgradeBodyEnded()
         args.append(duplex);
     }
     if (!leaveHttp(false)) {
+        if (isClosed()) {
+            return;
+        }
+        // A socket that is ending stays, with its parser detached.
         detachParser(true);
-        return;
     }
     if (!callback || !duplex || globalObject->scriptExecutionStatus(globalObject, this) != ScriptExecutionStatus::Running) {
         return;
     }
-    // onclose(socket): the connection is open, and it's the socket's from here on.
+    {
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+        auto* headBuffer = WebCore::createBuffer(globalObject, head);
+        if (auto* exception = scope.exception()) [[unlikely]] {
+            if (scope.tryClearException()) {
+                globalObject->reportUncaughtExceptionAtEventLoop(globalObject, exception);
+            }
+            return;
+        }
+        args.append(headBuffer);
+    }
+    // onclose(socket, head): the connection is open, and it's the socket's from here on.
     Bun__EventLoop__enter(globalObject);
     callStoredCallback(globalObject, callback, this, args);
     Bun__EventLoop__exit(globalObject);

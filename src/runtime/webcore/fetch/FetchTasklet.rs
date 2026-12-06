@@ -123,7 +123,8 @@ impl FetchTaskletDelivered {
         let tasklet = FetchTasklet::from_raw_mut(this.as_ptr());
         let unread_bytes = tasklet.take_unread_bytes() + tasklet.take_held_body_cost();
         drop(lock);
-        this.global_this.vm().report_extra_memory(unread_bytes);
+        let vm = VirtualMachine::get();
+        vm.jsc_vm().report_extra_memory(unread_bytes);
     }
 }
 
@@ -167,6 +168,8 @@ pub struct FetchTasklet {
     /// `None` while it is queued. Guarded by `mutex` up to `release_at_shutdown`.
     js_ref: Option<JsThreadRef>,
     pub global_this: GlobalRef,
+    /// `global_this`, once `promise` no longer keeps it alive for the updates to come.
+    realm: Option<jsc::Weak<()>>,
     pub(crate) request_body: HTTPRequestBody,
     /// This side's ref; the HTTP thread holds the other.
     pub(crate) request_body_streaming_buffer: Option<RefPtr<ThreadSafeStreamBuffer>>,
@@ -792,7 +795,16 @@ impl FetchTasklet {
         let this = js_ref.as_ptr();
         // SAFETY: `_js_ref` outlives the last use of `this`. What the HTTP thread writes is read under the lock.
         unsafe {
-            let vm = (*this).global_this.bun_vm();
+            let vm = VirtualMachine::get();
+            let realm = match (*this).realm.as_ref().map(jsc::Weak::get) {
+                // A `ShadowRealm`, or a file's under `bun test --isolate`. All that could read the body went with it.
+                Some(None) => {
+                    (*this).abandon_response_body();
+                    return Ok(());
+                }
+                realm => realm.flatten(),
+            };
+            let _realm = jsc::EnsureStillAlive(realm.unwrap_or_default());
             // The response, the upload's pump and what they settle continue the script that fetched.
             let _context = vm.enter_context((*this).context);
             let lock = (*this).mutex.lock_guard();
@@ -956,6 +968,10 @@ impl FetchTasklet {
         let mut unread_bytes = 0;
         let has_response = self.is_waiting_body;
         let result = self.deliver_progress(vm, &mut unread_bytes);
+        if !is_done && self.realm.is_none() && !self.promise.has_value() {
+            let global = self.global_this;
+            self.realm = Some(jsc::Weak::create_passive(global.to_js_value(), &global));
+        }
         if has_response {
             unread_bytes += self.take_held_body_cost();
         }
@@ -968,7 +984,7 @@ impl FetchTasklet {
         } else if left_transport {
             self.release_request_body();
         }
-        self.global_this.vm().report_extra_memory(unread_bytes);
+        vm.jsc_vm().report_extra_memory(unread_bytes);
         result
     }
 
@@ -2011,6 +2027,7 @@ impl FetchTasklet {
             http_ref: None,
             js_ref: None,
             global_this: GlobalRef::from(cx.global()),
+            realm: None,
             request_body: fetch_options.body,
             request_body_streaming_buffer: None,
             scheduled_response_buffer: MutableString::default(),

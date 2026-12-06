@@ -2,7 +2,9 @@ import { socketFaultInjection as fault } from "bun:internal-for-testing";
 import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { afterEach, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tls as certs, isWindows, tempDir } from "harness";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { readdirSync } from "node:fs";
 import net from "node:net";
 import tls from "node:tls";
 import { bytesWrittenUntil, patterned, receive } from "./unsent-bytes-helpers";
@@ -443,6 +445,31 @@ describe.skipIf(skip)("node:net under injected syscall faults", () => {
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "dropped\nserved\nexit 0\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    [3, "ENOMEM"],
+    [4, "ENOMEM"],
+    [4, "EAGAIN"],
+  ] as const)("poll_start → only stdio[%d] of a child that runs already fails with %s", async (refused, errno) => {
+    const openFds = () => readdirSync("/dev/fd").length;
+    const before = openFds();
+    fault.set({ syscall: "poll_start", action: "errno", errno, repeat: 1, after: refused - 3 });
+    const child = spawn("sh", ["-c", `echo served >&${7 - refused}`], {
+      stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
+    });
+    fault.clear();
+    const [[err], served, [code]] = await Promise.all([
+      once(child.stdio[refused]!, "error"),
+      (child.stdio[7 - refused] as net.Socket).toArray(),
+      once(child, "close"),
+    ]);
+    expect({ error: err.code, served: served.join(""), code, leaked: Math.max(0, openFds() - before) }).toEqual({
+      error: errno,
+      served: "served\n",
+      code: 0,
+      leaked: 0,
+    });
   });
 
   test("connect → ECONNREFUSED is reported on connecting socket", async () => {

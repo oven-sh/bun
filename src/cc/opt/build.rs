@@ -37,6 +37,7 @@ struct Builder<'a> {
 impl Builder<'_> {
     fn begin(&mut self, block: B) {
         self.at = block;
+        self.f.block_mut(block).scope = Some(self.scope);
         self.row += 1;
     }
     fn begin_what_is_never_reached(&mut self) {
@@ -507,7 +508,9 @@ impl Builder<'_> {
             }
             S_LABEL => {
                 self.is_supported &= s.x < BEGINS_HANDLER;
-                return self.place(s.a);
+                self.place(s.a);
+                self.f.block_mut(self.at).done |= [0, IS_STATEMENT, HAS_NAME][s.x.min(2) as usize];
+                return;
             }
             _ if !self.is_open() => self.begin_what_is_never_reached(),
             _ => {}
@@ -531,6 +534,7 @@ impl Builder<'_> {
                         .branch(self.at, condition, (3 - s.x) % 3, [next, taken]),
                 }
                 self.at = next;
+                self.f.block_mut(next).scope = Some(self.scope);
             }
             S_RET | S_RET2 => {
                 let mut values = Vec::new();
@@ -683,6 +687,7 @@ pub(super) fn build(input: &Input, world: &World<'_>) -> Option<Func> {
     it.body();
     if it.dispatch != NONE {
         it.begin(it.dispatch);
+        it.f.block_mut(it.dispatch).scope = None;
         let target = it.get(target);
         it.add(Inst::new(IJMP, VOID, 0, target, 0, 0));
         for (&l, number) in input.labels.iter().zip(1..) {

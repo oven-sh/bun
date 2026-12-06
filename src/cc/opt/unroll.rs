@@ -459,12 +459,12 @@ impl Unroller<'_> {
                 } else {
                     old.preds.iter().map(|&p| copy_of(p)).collect()
                 };
-                let (is_cold, has_avx2, done) = (old.is_cold, old.has_avx2, old.done);
                 *f.block_mut(new) = Block {
                     preds,
-                    is_cold,
-                    has_avx2,
-                    done,
+                    is_cold: old.is_cold,
+                    has_avx2: old.has_avx2,
+                    done: old.done,
+                    scope: old.scope,
                     ..Block::default()
                 };
             }

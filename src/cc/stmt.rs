@@ -702,7 +702,8 @@ impl Tu {
             self.stmt(S_BRF, 0, only.a, end);
         } else if only.op != S_JMP {
             entry = self.label();
-            self.jmp(entry);
+            // All ways into the loop lead through this jump.
+            self.stmt(S_JMP, 0, 0, entry);
         }
         self.loop_head(top, entry);
         self.f.flags |= FN_LOOPS | ((only.op == S_JMP) as u32 * FN_MAY_NOT_END);

@@ -7,7 +7,7 @@ use crate::ir::*;
 use crate::opt::alloc::Allocation;
 use crate::opt::frame::Variables;
 use crate::opt::func::{B, NONE};
-use crate::opt::layout::{Ends, lay_out};
+use crate::opt::layout::lay_out;
 use crate::opt::mir::*;
 use crate::opt::{Output, Prologue, World};
 use crate::target::System;
@@ -48,6 +48,7 @@ pub(super) struct Emitter<'a> {
     variables: Variables,
     frame: Frame,
     has_frame: bool,
+    saves: u64,
     out: Vec<u32>,
     /// The number of the word, and the symbol with the addend.
     references: Vec<Reference>,
@@ -132,10 +133,8 @@ impl Emitter<'_> {
             AT_ARGUMENTS => (SP, m.offset),
             AT_FRAME if m.symbol == ESTABLISHER_FRAME as u32 => self.in_frame(self.frame.bytes()),
             AT_FRAME => self.in_frame(self.frame.record + m.offset),
-            AT_SLOT => self.in_frame(match self.variables.place_of(self.f, m.symbol) {
-                Ok(offset) => self.frame.end_of_slots + offset + m.offset,
-                Err(offset) => self.frame.record + 16 + offset + m.offset,
-            }),
+            AT_SLOT => self
+                .in_frame(self.frame.end_of_slots + self.variables.place_of(m.symbol) + m.offset),
             _ => return None,
         })
     }
@@ -497,7 +496,9 @@ impl Emitter<'_> {
             System::Windows => a + 1 == *b,
             _ => (*a < V0) == (*b < V0),
         };
-        for class in self.frame.saved.chunk_by(go_together) {
+        let mut saved = self.frame.saved.clone();
+        saved.retain(|&r| self.saves & one(r) != 0);
+        for class in saved.chunk_by(go_together) {
             for it in class.chunks(2) {
                 all.push((it[0], it.get(1).copied(), at));
                 at += it.len() as i32 * 8;
@@ -570,8 +571,11 @@ impl Emitter<'_> {
                 self.add(FP, SP, self.frame.record);
             }
         } else {
-            for (i, it) in saves.into_iter().enumerate() {
-                self.save_or_restore(0, it, if i == 0 { -above } else { 0 });
+            if saves.first().is_none_or(|it| it.2 != 0) {
+                self.add(SP, SP, -above);
+            }
+            for it in saves {
+                self.save_or_restore(0, it, if it.2 == 0 { -above } else { 0 });
             }
             if self.frame.has_record {
                 self.add(FP, SP, above - 16);
@@ -601,8 +605,11 @@ impl Emitter<'_> {
         } else {
             self.add(SP, SP, below);
         }
-        for (i, it) in saves.into_iter().enumerate().rev() {
-            self.save_or_restore(LOADS_IT, it, if i == 0 { above } else { 0 });
+        for &it in saves.iter().rev() {
+            self.save_or_restore(LOADS_IT, it, if it.2 == 0 { above } else { 0 });
+        }
+        if saves.first().is_none_or(|it| it.2 != 0) {
+            self.add(SP, SP, above);
         }
     }
     fn go_to_function(&mut self, d: &MInst, callee: usize) {
@@ -767,7 +774,13 @@ impl Emitter<'_> {
             END => self.put(0xd420_0020),
             _ => {
                 match d.op {
-                    CALL_TO => self.go_to_function(d, d.x as usize),
+                    CALL_TO => {
+                        if !self.has_frame {
+                            self.save_or_restore(0, (FP, Some(LR), 0), -16);
+                            self.add(FP, SP, 0);
+                        }
+                        self.go_to_function(d, d.x as usize);
+                    }
                     LOOP_TO_CHANGE => self.loop_to_change(d),
                     PATTERN => self.pattern(d),
                     _ => {
@@ -863,26 +876,7 @@ pub(in crate::opt) fn emit(
     if frame.end_of_slots > MOST_BYTES_UP_TO_END_OF_SLOTS {
         return None;
     }
-    let (saved, is_windows) = (SAVED | one(LR), f.target.system == System::Windows);
-    let needs_frame = |code: &Code, b: B| {
-        code.insts_of(b).iter().any(|d| {
-            let lies_in_frame = |loc: Loc| match loc {
-                ..IN_SLOT => saved & one(loc as u8) != 0,
-                IN_SLOT..REMADE => true,
-                _ => code.remakes[(loc - REMADE) as usize].inst.m.at == AT_SLOT,
-            };
-            matches!(d.op, CALL_TO | PATTERN)
-                || matches!(d.m.at, AT_SLOT | AT_ARGUMENTS)
-                || (d.op != COPIES && code.operands_of(d).iter().any(|it| lies_in_frame(it.r)))
-        })
-    };
-    let ends = Ends {
-        branch: BRANCH,
-        computed_jump: JUMP_TO,
-        returns: [RETURN, END],
-    };
-    let may_wait = f.flags & (FN_ALLOCA | FN_FRAME) == 0 && !is_windows;
-    let layout = lay_out(code, &ends, f.labels, may_wait.then_some(&needs_frame));
+    let layout = lay_out(code, &machine(f, code), f.labels);
     let code = &*code;
     let mut e = Emitter {
         f,
@@ -892,6 +886,7 @@ pub(in crate::opt) fn emit(
         variables,
         frame,
         has_frame: false,
+        saves: 0,
         out: Vec::with_capacity(code.insts.len()),
         references: Vec::new(),
         own: Vec::new(),
@@ -910,7 +905,8 @@ pub(in crate::opt) fn emit(
         let next = layout.order.get(i + 1).copied().unwrap_or(NONE);
         number_of[b as usize] = i as u32;
         (e.has_frame, e.may_set_flags) =
-            (layout.has_frame[b as usize] && e.frame.bytes() != 0, NONE);
+            (block.frame & HAS_FRAME != 0 && e.frame.bytes() != 0, NONE);
+        e.saves = block.saves;
         (e.flags, e.known) = match block.preds[..] {
             [p] => (
                 flags_left[p as usize].0,
@@ -918,7 +914,7 @@ pub(in crate::opt) fn emit(
             ),
             _ => (Flags::default(), None),
         };
-        if layout.sets_up_frame == b && e.has_frame {
+        if block.frame & SETS_UP_FRAME != 0 && e.has_frame {
             end_of_prologue = e.set_up_frame();
         }
         let (last, rest) = code.insts_of(b).split_last().expect("has an end");
@@ -931,6 +927,10 @@ pub(in crate::opt) fn emit(
                 Err(true) => e.inst(d),
                 Err(false) => {}
             }
+        }
+        if block.frame & TAKES_DOWN_FRAME != 0 {
+            e.take_down_frame();
+            e.known = None;
         }
         let (succs, operands) = (&block.succs, code.operands_of(last));
         let jumps = match last.op {

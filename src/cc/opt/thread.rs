@@ -249,6 +249,10 @@ fn short_way_to(f: &Func, c: &Cfg, mut b: B, l: u32) -> Option<Vec<B>> {
         let [above] = f.block(b).preds[..] else {
             return None;
         };
+        let (end, is_first) = (f.end(above), f.block(above).succs[0] == b);
+        if end.op == BR && end.x == if is_first { UNLIKELY } else { LIKELY } {
+            return None;
+        }
         b = above;
     }
     None

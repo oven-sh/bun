@@ -58,9 +58,11 @@ impl Facts {
             before,
         });
     }
+    /// Zero stands for what a phi lacks.
     #[inline(always)]
-    fn noted(&self, f: &Func, v: V) -> Known {
+    pub(super) fn noted(&self, f: &Func, v: V) -> Known {
         match self.last_about(v) {
+            _ if v == 0 && !self.is_late => Known::exactly(0),
             Some(it) => it.known.and(f.known[v]),
             None => f.known[v],
         }
@@ -218,11 +220,7 @@ impl Facts {
             PHI if is_used && depth > 2 && d.x != HEADS_LOOP => {
                 let operands = f.operands_of_phi(v);
                 let of = |&v: &V| self.known_below(f, f.find(v), depth - 2, true);
-                let all = operands
-                    .iter()
-                    .filter(|&&it| it != 0)
-                    .map(of)
-                    .reduce(Known::or);
+                let all = operands.iter().map(of).reduce(Known::or);
                 all.filter(|_| operands.len() <= 4).unwrap_or(noted)
             }
             _ if !d.floats() => return noted,

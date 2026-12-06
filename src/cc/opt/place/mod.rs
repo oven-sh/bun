@@ -455,13 +455,22 @@ impl Selector<'_> {
             d.op != PHI || f.block_of[it] != to || self.used_in[it as usize] <= l
         };
         let is_way_back = c.dominates(to, pred) && f.is_empty(pred) && f.end(above).op == BR;
-        match is_way_back && c.loop_of[above as usize] == l && f.operands(v).all(ends_here) {
-            true => above,
-            false => pred,
+        if !is_way_back || c.loop_of[above as usize] != l || !f.operands(v).all(ends_here) {
+            return pred;
+        }
+        let mut tested = Vec::new();
+        (self.needs)(self, f.last(above), above, &mut tested);
+        let is_tested =
+            |it: V| f.at(it).op == PHI && tested.iter().any(|&other| self.owner(other) == it);
+        if f.operands(v).any(is_tested) || !self.may_be_computed_in(v, above) {
+            pred
+        } else {
+            above
         }
     }
     pub(super) fn may_be_computed_in(&self, v: V, b: B) -> bool {
-        self.marks[v as usize] & NEEDS_AVX2 == 0 || self.f.block(b).has_avx2
+        (self.marks[v as usize] & NEEDS_AVX2 == 0 || self.f.block(b).has_avx2)
+            && !self.f.ways_past_heads.iter().any(|it| it[1] == b)
     }
     /// As late as possible, or ahead of a loop if it runs less often there.
     fn out_of_loops(&self, v: V, latest: B) -> B {
@@ -797,6 +806,7 @@ pub(super) fn select<'a, T: Select>(
 ) -> Option<Code> {
     let (mut s, estimate) = Selector::new(f, c, world, T::emit, T::needs, T::is_trivial);
     s.find_zeroed(is_zeroed);
+    let variables = f.blocks_with_variables(c, world);
     for &b in &c.walk {
         T::fuse(&mut s, b);
         let (it, number) = (f.block(b), |&b: &B| c.entered(b));
@@ -809,6 +819,9 @@ pub(super) fn select<'a, T: Select>(
             label: it.label,
             is_cold: it.is_cold,
             has_avx2: it.has_avx2,
+            is_in_loop: c.loop_of[b as usize] != NONE,
+            finds_variables: variables[b as usize][0],
+            uses_variables: variables[b as usize][1],
             phis,
             ..MBlock::default()
         });
@@ -833,6 +846,20 @@ pub(super) fn select<'a, T: Select>(
         }
         above.push((b, s.placed.len()));
         s.block::<T>(b, plan.at(b));
+    }
+    for &way in &f.ways_past_heads {
+        let [from, head, empty] = way.map(|b| c.entered(b));
+        let (to, often) = (
+            s.code.blocks[empty as usize].succs[0],
+            s.code.blocks[from as usize].often,
+        );
+        s.code.blocks[from as usize].succs[0] = to;
+        s.code.blocks[to as usize].preds.push(from);
+        s.code.blocks[head as usize].preds.retain(|&p| p != from);
+        for b in [head, empty] {
+            let it = &mut s.code.blocks[b as usize];
+            (it.often, it.is_in_loop) = ((it.often - often).max(1e-3), false);
+        }
     }
     s.is_supported.then_some(s.code)
 }

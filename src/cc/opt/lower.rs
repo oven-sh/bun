@@ -5,6 +5,7 @@ use super::fold::is_unsigned;
 use super::func::*;
 use super::known::*;
 use super::library::{MEMCPY, MEMSET, QUADS_EQ, QUADS_UNORDERED};
+use super::tails::leave_by_calls;
 use crate::abi::BYTES_OF_HOME_ON_WINDOWS;
 use crate::features::LZCNT;
 use crate::ir::*;
@@ -357,35 +358,6 @@ impl Func {
         let base = self.plus(base, offset);
         Some(self.intern(Inst::new(ADD, I64, 0, base, index, 0).with(FINAL)))
     }
-    /// The callee returns to the caller of this function.
-    fn leaves_by_call(&mut self, b: B) {
-        let mut last = self
-            .block(b)
-            .insts
-            .iter()
-            .rev()
-            .copied()
-            .filter(|&v| self.at(v).op != ASSUME);
-        let (Some(end), Some(call)) = (last.next(), last.next()) else {
-            return;
-        };
-        let (d, ret) = (*self.at(call), *self.at(end));
-        let home = match self.target.convention() {
-            Convention::WindowsX64 | Convention::WindowsArm64 if self.flags & FN_VARARG != 0 => {
-                return;
-            }
-            Convention::WindowsX64 => BYTES_OF_HOME_ON_WINDOWS,
-            _ => 0,
-        };
-        if (d.op, ret.op) == (CALL, RET)
-            && d.x & (CALL_MULTI | CALL_TWICE) == 0
-            && self.extra[d.b] <= home
-            && ((ret.c == 0 && d.ty != F80) || (ret.c == 1 && self.find(self.extra[ret.b]) == call))
-        {
-            self.insts[call].fl = TAIL;
-            self.insts[end] = Inst::new(STOP, VOID, NEVER_RUNS, 0, 0, 0);
-        }
-    }
 }
 
 type Range = (i64, i64, u32);
@@ -716,6 +688,8 @@ pub(super) fn lower(f: &mut Func, c: &Cfg, world: &World<'_>) {
     if !c.loops.is_empty() {
         f.test_next_values(c);
     }
+    let often = frequencies(f, c);
+    leave_by_calls(f, c, world);
     for v in 1..f.insts.n() {
         let d = *f.at(v);
         if f.uses[v] != 0
@@ -727,27 +701,20 @@ pub(super) fn lower(f: &mut Func, c: &Cfg, world: &World<'_>) {
     }
     if !f.is_arm64 && (1..f.insts.n()).any(|v| f.ty(v) == F80) {
         f.go_between = f.new_slot(16, 16, 0);
-        // To read a register of the x87 that holds nothing is an invalid operation.
-        let zero = f.zero(F80);
-        for &b in &c.order {
-            for i in 0..f.block(b).phis.len() {
-                let phi = f.block(b).phis[i];
+    }
+    for &b in &c.order {
+        for i in 0..f.block(b).phis.len() {
+            let phi = f.block(b).phis[i];
+            // To read a register of the x87 that holds nothing is an invalid operation.
+            if matches!(f.ty(phi), I32 | F80) || f.known[phi] != Known::nothing(f.ty(phi)) {
                 for p in 0..f.block(b).preds.len() as u32 {
-                    if f.ty(phi) == F80 && f.incoming(phi, p) == 0 {
-                        f.set_incoming(phi, p, zero);
-                    }
+                    let v = f.incoming_or_zero(phi, p);
+                    f.set_incoming(phi, p, v);
                 }
             }
         }
     }
-    let often = frequencies(f, c);
-    let is_used = |v: V| f.at(v).op == SLOT && f.uses[v] != 0;
-    let needs_frame = f.flags & (FN_ALLOCA | FN_FRAME | FN_ENTRY_POINT | FN_TWICE) != 0
-        || (1..f.insts.n()).any(is_used);
     for &b in &c.order {
-        if !needs_frame {
-            f.leaves_by_call(b);
-        }
         for v in core::mem::take(&mut f.block_mut(b).insts) {
             let d = *f.at(v);
             match d.op {

@@ -134,15 +134,17 @@ impl Func {
             self.find(end.a),
         );
         let (mut cost, mut chosen, test) = (0, Vec::new(), *self.at(condition));
-        for &phi in &self.block(join).phis {
+        for phi in self.block(join).phis.clone() {
             let (p, q) = (
                 self.find(self.incoming(phi, yes)),
                 self.find(self.incoming(phi, no)),
             );
-            if p == q || p == 0 || q == 0 {
+            if p == q || (p.min(q) == 0 && (self.ty(phi) > I64 || self.will_do_for(phi, p.max(q))))
+            {
                 chosen.push((phi, p.max(q), p.max(q)));
                 continue;
             }
+            let [p, q] = [p, q].map(|it| if it == 0 { self.zero(self.ty(phi)) } else { it });
             let are_compared =
                 test.op == CMP && [(p, q), (q, p)].contains(&(test.a, test.b)) && self.ty(p) != F80;
             let is_cheap = (self.is_arm64 && self.ty(phi) <= F64)

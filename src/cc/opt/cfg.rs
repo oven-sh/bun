@@ -475,6 +475,28 @@ fn returns_soon(f: &Func, mut b: B) -> Option<V> {
     None
 }
 
+const LEAST_CASES_OF_INTERPRETER: usize = 16;
+
+/// Beside the number of ways out of a loop: it is no more than a jump back after something has been put right.
+const TRIES_AGAIN: u32 = 1 << 31;
+
+fn calls_in_each_turn(f: &Func, g: &impl Graph, c: &Cfg, l: u32) -> bool {
+    let head = c.loops[l as usize].header;
+    let (mut work, mut seen) = (vec![head], Vec::new());
+    while let Some(b) = work.pop() {
+        if seen.len() > 64 {
+            return false;
+        } else if seen.contains(&b) || f.block(b).insts.iter().any(|&v| f.at(v).op == CALL) {
+            continue;
+        } else if g.succs(b).contains(&head) {
+            return false;
+        }
+        seen.push(b);
+        work.extend(g.succs(b).iter().filter(|&&to| c.is_in(to, l)));
+    }
+    true
+}
+
 /// That a branch goes to its first successor. After Ball and Larus, "Branch Prediction for Free".
 fn chance_of_branch(f: &Func, c: &Cfg, b: B, ways_out: &[u32]) -> f32 {
     const SURE: f32 = 0.9995;
@@ -497,11 +519,11 @@ fn chance_of_branch(f: &Func, c: &Cfg, b: B, ways_out: &[u32]) -> f32 {
             });
             let counts =
                 |&it: &u32| f.block(c.loops[it as usize].header).done & TAKES_SHORT_TURNS == 0;
+            let ways = ways_out[left as usize] & !TRIES_AGAIN;
             match all.filter(counts).count() {
-                0 => CHANCE_OF_LONG_TURN / ways_out[left as usize].max(1) as f32,
-                levels => (0.03125f32.powi(levels as i32) * 2.0
-                    / ways_out[left as usize].max(2) as f32)
-                    .max(1e-6),
+                1 if ways != ways_out[left as usize] => 0.65,
+                0 => CHANCE_OF_LONG_TURN / ways.max(1) as f32,
+                levels => (0.03125f32.powi(levels as i32) * 2.0 / ways.max(2) as f32).max(1e-6),
             }
         };
         match [yes, no].map(|to| (c.is_in(to, l), goes_back(to))) {
@@ -561,6 +583,20 @@ impl Graph for Straightened {
     }
 }
 
+impl Tangle for Straightened {
+    fn join(&mut self, first: B, entries: &[(B, B)]) -> Option<B> {
+        for &(from, to) in entries {
+            self.succs[from as usize]
+                .iter_mut()
+                .filter(|it| **it == to)
+                .for_each(|it| *it = first);
+            self.preds[to as usize].retain(|&p| p != from);
+            self.preds[first as usize].push(from);
+        }
+        Some(first)
+    }
+}
+
 impl Straightened {
     fn of(f: &Func, c: &Cfg) -> Straightened {
         let (succs, preds) = f
@@ -569,38 +605,56 @@ impl Straightened {
             .map(|it| (it.succs.clone(), it.preds.clone()))
             .unzip();
         let mut it = Straightened { succs, preds };
-        let (mut distance, mut cycle_of) = (vec![NONE; f.blocks.len()], vec![NONE; f.blocks.len()]);
-        c.order.iter().for_each(|&b| cycle_of[b as usize] = 0);
-        let (mut heads, mut count) = (vec![0], 0);
-        while let Some(head) = heads.pop() {
-            for cycle in it.cycles_behind(head, &cycle_of, &mut distance) {
+        (&mut it as &mut dyn Tangle).untangle(&c.order, 16);
+        it
+    }
+}
+
+pub(super) trait Tangle: Graph {
+    /// These edges lead into the middle of the cycle that begins at `first`. Returns the only way into it, to which new blocks belong.
+    fn join(&mut self, first: B, entries: &[(B, B)]) -> Option<B>;
+}
+
+impl dyn Tangle + '_ {
+    /// The blocks are those that can be reached. None if cycles are left.
+    pub(super) fn untangle(&mut self, blocks: &[B], most_nested: u32) -> Option<()> {
+        const MOST_NEW_BLOCKS: usize = 256;
+        let (limit, mut is_done) = (self.count() + MOST_NEW_BLOCKS, true);
+        let (mut distance, mut cycle_of) = (vec![NONE; self.count()], vec![NONE; self.count()]);
+        blocks.iter().for_each(|&b| cycle_of[b as usize] = 0);
+        let (mut heads, mut count) = (vec![(0, 0)], 0);
+        while let Some((head, depth)) = heads.pop() {
+            if depth > most_nested {
+                is_done = false;
+                continue;
+            }
+            for cycle in self.cycles_behind(head, &cycle_of, &mut distance) {
                 count += 1;
                 cycle.iter().for_each(|&b| cycle_of[b as usize] = count);
                 let from_outside = |&b: &B| {
-                    let preds = it.preds[b as usize]
+                    let preds = self
+                        .preds(b)
                         .iter()
                         .filter(|&&p| cycle_of[p as usize] != count);
                     preds.map(move |&p| (p, b))
                 };
-                let entries: Vec<(B, B)> = cycle.iter().flat_map(from_outside).collect();
+                let mut entries: Vec<(B, B)> = cycle.iter().flat_map(from_outside).collect();
                 // What jumps into the middle tends to do so from afar.
                 let first = entries
                     .iter()
                     .max_by_key(|it| distance[it.0 as usize])
                     .expect("can be reached")
                     .1;
-                for &(from, to) in entries.iter().filter(|it| it.1 != first) {
-                    it.succs[from as usize]
-                        .iter_mut()
-                        .filter(|it| **it == to)
-                        .for_each(|it| *it = first);
-                    it.preds[to as usize].retain(|&p| p != from);
-                    it.preds[first as usize].push(from);
+                entries.retain(|it| it.1 != first);
+                heads.push((self.join(first, &entries)?, depth + 1));
+                if self.count() > limit {
+                    return None;
                 }
-                heads.push(first);
+                cycle_of.resize(self.count(), count);
+                distance.resize(self.count(), NONE);
             }
         }
-        it
+        is_done.then_some(())
     }
     /// Those that lie in the same cycle as `head` and do not include it. `distance` gets the longest way from `head`.
     // Tarjan, "Depth-First Search and Linear Graph Algorithms"
@@ -610,7 +664,7 @@ impl Straightened {
         let mut count = 0;
         (number[head as usize], lowest[head as usize]) = (0, 0);
         while let Some(&mut (b, ref mut seen)) = stack.last_mut() {
-            if let Some(&to) = self.succs[b as usize].get(*seen) {
+            if let Some(&to) = self.succs(b).get(*seen) {
                 *seen += 1;
                 if to == head || cycle_of[to as usize] != cycle_of[head as usize] {
                 } else if number[to as usize] == NONE {
@@ -638,7 +692,7 @@ impl Straightened {
             all.iter().for_each(|&b| distance[b as usize] = longest);
             for &to in all
                 .iter()
-                .flat_map(|&b| &self.succs[b as usize])
+                .flat_map(|&b| self.succs(b))
                 .filter(|&&to| number[to as usize] != NONE && to != head)
             {
                 distance[to as usize] = distance[to as usize].max(longest + 1);
@@ -673,6 +727,13 @@ impl Estimate {
                 .filter(leaves)
                 .for_each(|&to| ways_out[c.last_left(b, to) as usize] += 1);
         }
+        for (it, l) in c.loops.iter().zip(0..) {
+            if f.block(it.header).done & (HAS_NAME | IS_STATEMENT) == HAS_NAME
+                && calls_in_each_turn(f, g, c, l)
+            {
+                ways_out[l as usize] |= TRIES_AGAIN;
+            }
+        }
         let mut it = Estimate::of_branches(f, c, &ways_out);
         it.often = c.frequencies(g, &|b, i| it.chances_of_successors(b)[i]);
         it
@@ -687,7 +748,13 @@ impl Estimate {
                 chances.extend([chance, 1.0 - chance]);
                 continue;
             }
-            let weight = |&to: &B| if f.block(to).is_cold { 1e-4 } else { 1.0f32 };
+            let l = c.loop_of[b as usize];
+            let dispatches = succs.len() >= LEAST_CASES_OF_INTERPRETER && l != NONE;
+            let weight = |&to: &B| match f.block(to).is_cold {
+                true => 1e-4,
+                false if dispatches && !c.is_in(to, l) => 1.0 / 64.0,
+                false => 1.0f32,
+            };
             let sum: f32 = succs.iter().map(weight).sum();
             chances.extend(succs.iter().map(|to| weight(to) / sum));
         }

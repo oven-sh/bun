@@ -1,6 +1,10 @@
 //! The large ones choose first, and the important ones drive others out. After Olesen, "Greedy Register Allocation in LLVM 3.0".
 use super::*;
 
+/// What a register saves a use that can do without, and what it costs to save and to restore one.
+const CHEAP: f32 = 0.5;
+const PRICE: f32 = 2.2;
+
 impl Allocator<'_> {
     fn weight_of(&self, set: R, segments: &[Segment], uses: &[Use], size: u32) -> f32 {
         let is_short = size <= 2 && segments.len() == 1;
@@ -127,7 +131,7 @@ impl Allocator<'_> {
             .map(|&it| self.pieces[it as usize].loc as u8)
     }
     /// The register among these that saves the most copies.
-    fn wanted(&self, piece: u32, among: u64) -> Option<u8> {
+    pub(super) fn wanted(&self, piece: u32, among: u64) -> Option<u8> {
         let it = &self.pieces[piece as usize];
         let mut gain = [0f32; 64];
         let mut any = 0;
@@ -187,6 +191,8 @@ impl Allocator<'_> {
         }
         self.pieces[piece as usize].loc = register as Loc;
         self.used |= one(register);
+        let stretch = self.stretch_at(self.segments_of(piece)[0][0]);
+        self.stretches[stretch].1 |= one(register);
     }
     fn drive_out(&mut self, piece: u32, cascade: u32) {
         let register = core::mem::replace(&mut self.pieces[piece as usize].loc, NOWHERE);
@@ -268,31 +274,39 @@ impl Allocator<'_> {
         best.map(|r| self.take_over(piece, r, &best_others))
             .is_some()
     }
+    /// To save and to restore them has its price.
+    fn too_dear_for(&self, piece: u32) -> u64 {
+        let (it, (often, costly)) = (&self.pieces[piece as usize], self.price_for(piece));
+        if costly == 0 || it.stage == Stage::Done {
+            return 0;
+        }
+        let cost = |it: &Use| {
+            self.often(self.block_of[it.inst as usize])
+                * if self.how(it) & (FIXED | OR_MEMORY) != 0 {
+                    CHEAP
+                } else {
+                    1.0
+                }
+        };
+        let is_remade = self.sets[it.set as usize].remade_by != 0;
+        let sum: f32 = self.uses_of(piece).iter().map(cost).sum();
+        (sum < often * if is_remade { 8.0 } else { PRICE }) as u64 * costly
+    }
     fn try_to_assign(&mut self, piece: u32, [taken, fixed]: [u64; 2]) -> bool {
-        let Piece {
-            set, stage, weight, ..
-        } = self.pieces[piece as usize];
+        let set = self.pieces[piece as usize].set;
         let free = !(taken | fixed);
         let Some(&first) = self.order_for(set).iter().find(|&&r| free & one(r) != 0) else {
             return false;
         };
+        let costly = self.price_for(piece).1;
         let chosen = self.wanted(piece, free).unwrap_or_else(|| {
-            let is_paid_for = |r: &&u8| free & (self.used | !self.machine.saved) & one(**r) != 0;
+            let is_paid_for = |r: &&u8| free & !costly & one(**r) != 0;
             *self
                 .order_for(set)
                 .iter()
                 .find(is_paid_for)
                 .unwrap_or(&first)
         });
-        // To save and to restore it has its price.
-        if self.machine.saved & !self.used & one(chosen) != 0 && weight != f32::INFINITY {
-            let cost = |it: &Use| self.often(self.block_of[it.inst as usize]);
-            let is_remade = self.sets[set as usize].remade_by != 0;
-            let sum: f32 = self.uses_of(piece).iter().map(cost).sum();
-            if sum < if is_remade { 8.0 } else { 1.0 } && stage < Stage::Done {
-                return false;
-            }
-        }
         self.assign(piece, chosen);
         true
     }
@@ -398,8 +412,18 @@ impl Allocator<'_> {
             let Piece {
                 set, stage, weight, ..
             } = self.pieces[piece as usize];
-            let taken = self.taken_during(set, self.segments_of(piece));
-            if self.try_to_assign(piece, taken)
+            let is_merely_made = || self.uses_of(piece).iter().all(|it| self.how(it) & DEF != 0);
+            if self.sets[set as usize].remade_by != 0 && is_merely_made() {
+                self.spill(piece);
+                continue;
+            }
+            let mut taken = self.taken_during(set, self.segments_of(piece));
+            taken[1] |= self.too_dear_for(piece);
+            let others = self.not_meant_for(self.segments_of(piece));
+            if (others != 0
+                && (self.try_to_assign(piece, [taken[0], taken[1] | others])
+                    || self.split_at_borders(piece)))
+                || self.try_to_assign(piece, taken)
                 || (stage != Stage::Split && self.try_to_drive_out(piece, taken[1]))
             {
                 continue;

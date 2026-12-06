@@ -302,7 +302,7 @@ impl Sweep<'_> {
         let (f, c, facts) = (&*self.f, self.c, &mut self.facts);
         let mut all = first;
         for (&p, &v) in f.block(head).preds.iter().zip(f.operands_of_phi(phi)) {
-            if !c.dominates(head, p) || v == 0 {
+            if !c.dominates(head, p) {
                 continue;
             }
             let (count, mut at) = (facts.count(), p);
@@ -337,11 +337,12 @@ impl Sweep<'_> {
                 only = v;
             }
         }
-        let is_there = |v: V| match f.at(v).floats() {
-            true => f.operands(v).next().is_none(),
-            false => {
-                f.block_of[v] != f.block_of[phi] && self.c.dominates(f.block_of[v], f.block_of[phi])
-            }
+        let (b, c) = (f.block_of[phi], self.c);
+        let is_there = |v: V| {
+            let mut from = f.block(b).preds.iter().zip(f.operands_of_phi(phi));
+            from.any(|(&p, &it)| p == c.idom(b) && f.find(it) == v)
+                || (f.will_do_for(phi, v)
+                    && (f.at(v).floats() || (f.block_of[v] != b && c.dominates(f.block_of[v], b))))
         };
         let goes_round = f.at(phi).x == HEADS_LOOP && self.c.is_irreducible;
         (only == 0 || !(may_lack || goes_round) || is_there(only)).then_some(only)
@@ -409,15 +410,14 @@ impl Sweep<'_> {
         for i in 0..self.f.block(to).phis.len() {
             let phi = self.f.block(to).phis[i];
             let old = self.f.incoming(phi, index);
-            if old == 0 {
-                continue;
-            }
-            let v = self.resolve(old);
+            let v = if old == 0 { 0 } else { self.resolve(old) };
             let is_old = v == old
                 && !self.f.has_news(v, 0)
                 && phi < self.f.first_unseen
                 && (goes_back || self.f.at(phi).x != HEADS_LOOP || !self.f.has_news_from_loop(phi));
-            let (v, known) = if is_settled && is_old {
+            let (v, known) = if v == 0 {
+                (v, self.facts.noted(self.f, v))
+            } else if is_settled && is_old {
                 (v, self.f.known[v])
             } else {
                 has_news = true;

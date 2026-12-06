@@ -83,6 +83,10 @@ struct Allocator<'a> {
     /// By instruction: an operand of those that exclude each other lies in memory, or the result does.
     has_memory: Vec<u8>,
     regions: split::Regions,
+    /// By block, unless all are to have the frame: how many up to it are to lack it, and the number of those with it among which it lies.
+    borders: Vec<[u32; 2]>,
+    /// By that number: how often the frame is set up, and the registers in use.
+    stretches: Vec<(f32, u64)>,
     #[cfg(debug_assertions)]
     values: Vec<Operand>,
 }
@@ -121,6 +125,14 @@ impl Allocator<'_> {
     fn fits_anywhere(&self, it: &Use) -> bool {
         self.how(it) & FIXED != 0 || self.code.insts[it.inst as usize].op == COPIES
     }
+    fn stretch_at(&self, position: u32) -> usize {
+        (self.borders.get(self.block_at(position) as usize)).map_or(0, |it| it[1] as usize)
+    }
+    /// How often the frame is set up where the piece lies, and the registers that would have to be saved just for it.
+    fn price_for(&self, piece: u32) -> (f32, u64) {
+        let (often, used) = self.stretches[self.stretch_at(self.segments_of(piece)[0][0])];
+        (often, self.machine.saved & !used)
+    }
     fn order_for(&self, set: R) -> &'static [u8] {
         let ty = self.sets[set as usize].ty;
         self.machine.order[!is_general(ty) as usize + (ty == F80) as usize]
@@ -132,6 +144,9 @@ pub(super) fn allocate(code: &mut Code, machine: &Machine) -> Option<Allocation>
     let mut block_of = vec![NONE; code.insts.len()];
     for (it, b) in code.blocks.iter().zip(0..) {
         block_of[it.first as usize..it.end as usize].fill(b);
+    }
+    for &(inst, [early, late]) in &code.clobbers {
+        code.blocks[block_of[inst as usize] as usize].saves |= (early | late) & machine.saved;
     }
     let mut it = Allocator {
         machine,
@@ -146,6 +161,8 @@ pub(super) fn allocate(code: &mut Code, machine: &Machine) -> Option<Allocation>
         used: 0,
         has_memory: vec![0; code.insts.len()],
         regions: split::Regions::new(code),
+        borders: Vec::new(),
+        stretches: vec![(1.0, 0)],
         #[cfg(debug_assertions)]
         values: Vec::new(),
         code,

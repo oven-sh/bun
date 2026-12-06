@@ -14,13 +14,16 @@ mod alias;
 mod alloc;
 mod arm64;
 mod bits;
+mod borders;
 mod build;
 mod bytes;
 mod calls;
+mod cases;
 mod cfg;
 mod choices;
 #[cfg(debug_assertions)]
 pub(crate) mod debug;
+mod entries;
 mod facts;
 mod fold;
 mod frame;
@@ -42,6 +45,7 @@ mod scalars;
 mod splice;
 mod stores;
 mod sweep;
+mod tails;
 mod thread;
 mod tidy;
 mod traits;
@@ -329,7 +333,7 @@ fn prepare(input: &Input, world: &World<'_>) -> Option<(Func, Cfg)> {
     }
     const MOST_NESTED_LOOPS: u32 = 64;
     let f = &mut build::build(input, world)?;
-    let c = Cfg::of(f);
+    let mut c = Cfg::of(f);
     if c.loops.iter().any(|it| it.depth > MOST_NESTED_LOOPS) {
         return None;
     }
@@ -338,6 +342,16 @@ fn prepare(input: &Input, world: &World<'_>) -> Option<(Func, Cfg)> {
     }
     pass!(f, world, "built", ());
     pass!(f, world, "rename", rename::rename(f, &c));
+    if c.is_irreducible
+        && optional!(
+            f,
+            world,
+            "entries",
+            entries::join_entries(f, &c, MOST_NESTED_LOOPS)
+        )
+    {
+        c = Cfg::of(f);
+    }
     pass!(f, world, "describe", f.describe_calls(&c, world));
     let c = simplify(f, c, world, Phase::Early);
     let c = save_calls(f, c, world, Phase::Early);
@@ -463,6 +477,9 @@ fn improve<'a>(
         c = save_calls(f, c, world, Early);
         c = split_slots(f, c, world, Early);
     }
+    if optional!(f, world, "recursion", tails::save_recursion(f, &c, world)) {
+        c = simplify(f, c, world, Early);
+    }
     if optional!(f, world, "calls", calls::simplify_calls(f, &c, world, true)) || c.order.len() > 2
     {
         c = simplify(f, c, world, Straightens);
@@ -574,6 +591,12 @@ fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
     if !f.is_arm64 && optional!(f, world, "masks", vectors::choose_by_masks(f, patterns)) {
         c = settle(f, c, world, false);
     }
+    if optional!(f, world, "targets", cases::look_up_targets_late(f, &c)) {
+        c = settle(f, c, world, false);
+    }
+    if optional!(f, world, "cases", cases::fold_by_cases(f, &c)) {
+        c = settle(f, c, world, false);
+    }
     let world = &World {
         own_patterns: patterns,
         ..*world
@@ -582,6 +605,8 @@ fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
     pass!(f, world, "lower", lower::lower(f, &c, world));
     let c = settle(f, c, world, true);
     lower::forget_assumptions(f, &c);
+    entries::find_ways_past_heads(f, &c);
+    let c = c.renewed(f);
     f.find_blocks_with_avx2(&c, world.library[library::IF_AVX2 as usize]);
     let (select, emit) = match f.is_arm64 {
         true => (

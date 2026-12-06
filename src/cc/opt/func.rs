@@ -60,6 +60,11 @@ pub(super) const HAS_BEEN_WIDENED: u8 = 2;
 pub(super) const READS_AGAIN: u8 = 4;
 /// The loop takes those turns of the one around it that skip most of that.
 pub(super) const TAKES_SHORT_TURNS: u8 = 8;
+pub(super) const HAS_NAME: u8 = 16;
+/// `for`, `while` or `do`.
+pub(super) const IS_STATEMENT: u8 = 32;
+/// It is there for the loop to be entered at other places.
+pub(super) const CHOOSES_ENTRY: u8 = 64;
 
 /// Nothing lies below.
 pub(super) const LOWEST_ADDRESS: i64 = 1 << 16;
@@ -273,6 +278,8 @@ pub(super) struct Block {
     pub(super) has_avx2: bool,
     /// What has been done to the loop that it heads.
     pub(super) done: u8,
+    /// In which it begins, if that is known.
+    pub(super) scope: Option<u32>,
     /// As of the last sweep: a hash of the conditions that hold, and the number of predecessors.
     pub(super) context: u32,
     pub(super) preds_seen: u32,
@@ -297,6 +304,7 @@ pub(super) struct Slot {
 #[derive(Default, Clone)]
 pub(super) struct Func {
     pub(super) insts: UVec<Inst>,
+    /// It holds for what is computed in vain, too. A phi that lacks an operand gets zero if it has to.
     pub(super) known: UVec<Known>,
     /// Of what does not float.
     pub(super) block_of: UVec<B>,
@@ -335,6 +343,8 @@ pub(super) struct Func {
     pub(super) flags: u32,
     pub(super) features: Features,
     pub(super) symbol: u32,
+    /// From the end of a loop past its head, which does nothing but branch, to the block behind the empty one to which that leads.
+    pub(super) ways_past_heads: Vec<[B; 3]>,
     pub(super) labels: u32,
     pub(super) target: Target,
     pub(super) is_arm64: bool,
@@ -519,6 +529,11 @@ impl Func {
     pub(super) fn is_outdated(&self, v: V) -> bool {
         self.operands(v)
             .any(|it| self.repl[it] != 0 || self.news_in[it] > self.epoch_of[v])
+    }
+    /// In place of an operand that it lacks. The value is not computed for the purpose.
+    pub(super) fn will_do_for(&self, phi: V, v: V) -> bool {
+        let is_at_hand = !self.at(v).floats() || self.operands(v).next().is_none();
+        is_at_hand && (self.ty(v) > I64 || self.known[phi].or(self.known[v]) == self.known[phi])
     }
     pub(super) fn narrow(&mut self, v: V, known: Known) {
         let both = self.known[v].and(known);
@@ -731,6 +746,12 @@ impl Func {
         (self.extra.slice_mut(at, at + operands.len() as u32)).copy_from_slice(operands);
         v
     }
+    pub(super) fn phi_among(&mut self, block: B, operands: &[V]) -> V {
+        let v = self.phi_of(block, self.ty(operands[0]), operands);
+        let known = operands.iter().map(|&it| self.known[it]);
+        self.known[v] = known.reduce(Known::or).expect("has some");
+        v
+    }
     pub(super) fn index_of_pred(&self, block: B, pred: B) -> u32 {
         let at = self.block(block).preds.iter().position(|&it| it == pred);
         at.expect("leads there") as u32
@@ -798,9 +819,9 @@ impl Func {
         self.replace_succ(from, to, between);
         self.replace_pred(to, from, between);
         let is_cold = self.block(from).is_cold || self.block(to).is_cold;
-        let has_avx2 = self.block(from).has_avx2;
+        let (has_avx2, scope) = (self.block(from).has_avx2, self.block(to).scope);
         let it = self.block_mut(between);
-        (it.preds, it.succs) = (vec![from], vec![to]);
+        (it.preds, it.succs, it.scope) = (vec![from], vec![to], scope);
         (it.is_cold, it.has_avx2) = (is_cold, has_avx2);
         between
     }

@@ -48,6 +48,7 @@ pub(super) struct Regions {
     owner: Vec<u8>,
 }
 
+const WORK_THAT_OUTWEIGHS_FRAME: f32 = 3000.0;
 const THRESHOLD: f32 = 1.0 / 8192.0;
 
 impl Regions {
@@ -487,13 +488,10 @@ impl Allocator<'_> {
             };
             limit = parts.iter().filter(|it| !goes_through(it)).map(cost).sum();
         }
-        let mut best = (NO_REGISTER, Vec::new());
-        for &r in self.order_for(set) {
-            let price = if self.machine.saved & !self.used & one(r) != 0 {
-                1.0
-            } else {
-                0.0
-            };
+        let (mut best, (often, costly)) = ((NO_REGISTER, Vec::new()), self.price_for(piece));
+        let (order, wanted) = (self.order_for(set), self.wanted(piece, !0));
+        for &r in wanted.iter().chain(order) {
+            let price = if costly & one(r) != 0 { often } else { 0.0 };
             if let Some(cost) = self.find_region(piece, parts, r, limit - price) {
                 (limit, best) = (cost + price, (r, positive(&self.regions)));
             }
@@ -609,6 +607,106 @@ impl Allocator<'_> {
         }
         self.replace(piece, &c, [NO_REGISTER, r, NO_REGISTER], usize::MAX);
         true
+    }
+    /// The segments are those of the sets.
+    pub(super) fn find_way_around_frame(&mut self, segments: &[Vec<Segment>]) {
+        let (code, m) = (&*self.code, self.machine);
+        let work = code
+            .blocks
+            .iter()
+            .map(|it| it.often * (it.end - it.first) as f32);
+        if work.sum::<f32>() > WORK_THAT_OUTWEIGHS_FRAME {
+            self.stretches[0].0 = 0.0;
+            return;
+        }
+        let Some(registers) = m.kept_in_frame else {
+            return;
+        };
+        let mut needy: Vec<bool> = (0..code.blocks.len() as B)
+            .map(|b| code.needs_frame(b, &m.ops))
+            .collect();
+        if needy[0] {
+            return;
+        }
+        let mut changes = vec![[0i32; 2]; code.insts.len() * 2 + 1];
+        for (all, set) in segments
+            .iter()
+            .zip(&self.sets)
+            .filter(|it| it.1.remade_by == 0)
+        {
+            for &[start, end] in all {
+                changes[start as usize][!is_general(set.ty) as usize] += 1;
+                changes[end as usize][!is_general(set.ty) as usize] -= 1;
+            }
+        }
+        let room = [0, 1].map(|it| {
+            m.order[it]
+                .iter()
+                .filter(|&&r| registers & one(r) == 0)
+                .count() as i32
+        });
+        let (mut count, mut moved, mut saved) = ([0; 2], vec![0; needy.len()], 0);
+        for (it, position) in changes[..code.insts.len() * 2].iter().zip(0..) {
+            count = [count[0] + it[0], count[1] + it[1]];
+            let (b, op) = (
+                self.block_at(position) as usize,
+                code.insts[position as usize / 2].op,
+            );
+            needy[b] |= count[0] > room[0] || count[1] > room[1];
+            if op == LABEL || position == 4 {
+                moved[b] = (count[0] + count[1]).min(64) as u32;
+            } else if op == m.ops.call && position % 2 != 0 {
+                saved = saved.max(count[0]);
+            }
+            saved = saved.max(count[0] - room[0]);
+        }
+        let saved = saved.min(m.order[0].len() as i32 - room[0]) as u32;
+        let with = || code.blocks_with_frame(&m.ops, &needy, &|b| moved[b as usize], saved);
+        if let Some(with) = needy.contains(&true).then(with).flatten() {
+            let (stretch_of, mut often) = code.stretches(&with);
+            let borders = stretch_of.into_iter().scan(0, |lacking, it| {
+                *lacking += (it == 0) as u32;
+                Some([*lacking, it])
+            });
+            often[0] = 1.0;
+            self.borders = borders.collect();
+            self.stretches = often.into_iter().map(|it| (it, 0)).collect();
+        }
+    }
+    pub(super) fn is_to_lack_frame(&self, b: B) -> bool {
+        self.borders.get(b as usize).is_some_and(|it| it[1] == 0)
+    }
+    /// Those registers that it had better leave alone.
+    pub(super) fn not_meant_for(&self, segments: &[Segment]) -> u64 {
+        let lacks_frame = |it: &Segment| {
+            let [first, last] =
+                [it[0], it[1] - 1].map(|it| self.borders[self.block_at(it) as usize]);
+            first[1] == 0 || first[0] != last[0]
+        };
+        match !self.borders.is_empty() && segments.iter().any(lacks_frame) {
+            true => self.machine.kept_in_frame.unwrap_or(0),
+            false => 0,
+        }
+    }
+    /// Where the frame begins and ends.
+    pub(super) fn split_at_borders(&mut self, piece: u32) -> bool {
+        let (pieces, mut uses) = (
+            vec![Default::default(); self.stretches.len() + 3],
+            self.uses_of(piece),
+        );
+        let mut c = Cutter { pieces };
+        for &[mut start, end] in self.segments_of(piece) {
+            while start < end {
+                let until = end.min(self.range_of(self.block_at(start))[1]);
+                c.give(self.stretch_at(start) + 3, [start, until], &mut uses);
+                start = until;
+            }
+        }
+        let has_cut = c.pieces.iter().filter(|it| !it.0.is_empty()).count() > 1;
+        if has_cut {
+            self.replace(piece, &c, [NO_REGISTER; 3], 0);
+        }
+        has_cut
     }
     pub(super) fn split(&mut self, piece: u32) -> bool {
         if self.is_local(piece) {

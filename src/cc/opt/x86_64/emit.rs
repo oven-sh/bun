@@ -7,7 +7,7 @@ use crate::ir::*;
 use crate::opt::alloc::Allocation;
 use crate::opt::frame::Variables;
 use crate::opt::func::{B, NONE};
-use crate::opt::layout::{Ends, lay_out};
+use crate::opt::layout::lay_out;
 use crate::opt::mir::*;
 use crate::opt::{Output, Prologue, World};
 use crate::tier::Reference;
@@ -55,6 +55,7 @@ struct Emitter<'a> {
     variables: Variables,
     frame: Frame,
     has_frame: bool,
+    saves: u64,
     has_vex: bool,
     has_avx2: bool,
     scratch: u8,
@@ -64,6 +65,8 @@ struct Emitter<'a> {
     calls: Vec<(u32, u32, u8)>,
     /// Where calls and jumps lie that are no `Jump`s.
     transfers: Vec<[u32; 2]>,
+    /// Where instructions begin, and how many prefixes they can take that mean nothing.
+    rooms: Vec<[u32; 2]>,
     /// The last instruction that may become one with a jump.
     may_be_joined: [u32; 2],
     /// Those of the last one in the block that has taken one away.
@@ -251,10 +254,7 @@ impl Emitter<'_> {
             AT_ARGUMENTS => Rm::Memory(RSP, index, m.shift, m.offset),
             AT_FRAME => self.in_frame(self.frame_record() + m.offset, index, m.shift),
             AT_SLOT => {
-                let start = match self.variables.place_of(self.f, m.symbol) {
-                    Ok(offset) => self.frame.end_of_slots + offset,
-                    Err(offset) => self.frame_record() + 16 + offset,
-                };
+                let start = self.frame.end_of_slots + self.variables.place_of(m.symbol);
                 self.in_frame(start + m.offset, index, m.shift)
             }
             _ => Rm::Near(m),
@@ -610,6 +610,7 @@ impl Emitter<'_> {
                     && !matches!(it, Rm::Near(_)) =>
             {
                 self.out.truncate(self.counted_down[0] as usize);
+                self.rooms.pop_if(|it| it[0] >= self.counted_down[0]);
                 self.alu_number(5, of, first, 1);
                 Some(d.cc - 2)
             }
@@ -985,6 +986,14 @@ impl Emitter<'_> {
         self.bytes(&[0x41][..(r >> 3) as usize]);
         self.out.push(opcode | r & 7);
     }
+    /// The frame has the same size everywhere.
+    fn pushed_and_bytes(&self) -> (Vec<u8>, i32) {
+        let (frame, all) = (&self.frame, self.frame.pushed.iter().copied());
+        let saves = self.saves | (frame.has_pointer as u64 * one(RBP));
+        let pushed: Vec<u8> = all.filter(|&r| saves & one(r) != 0).collect();
+        let left_out = (frame.pushed.len() - pushed.len()) as i32;
+        (pushed, frame.bytes - frame.bytes_below + left_out * 8)
+    }
     /// Returns what Windows is to be told.
     fn set_up_frame(&mut self) -> Vec<u8> {
         let (is_windows, mut steps) = (self.f.target.follows_microsoft(), Vec::new());
@@ -996,14 +1005,14 @@ impl Emitter<'_> {
             };
             [&step(e, kind)[..], &number.to_le_bytes()[..size]].concat()
         };
-        for i in 0..self.frame.pushed.len() {
-            self.push_or_pop(0x50, self.frame.pushed[i]);
-            steps.push(step(self, PUSH_NONVOL | self.frame.pushed[i] << 4));
+        let (pushed, bytes) = self.pushed_and_bytes();
+        for (i, r) in pushed.into_iter().enumerate() {
+            self.push_or_pop(0x50, r);
+            steps.push(step(self, PUSH_NONVOL | r << 4));
             if i == 0 && self.frame.has_pointer && !is_windows {
                 self.copy(I64, RBP, RSP);
             }
         }
-        let bytes = self.frame.bytes - self.frame.bytes_below;
         if bytes >= 4096 && is_windows {
             self.rm(WIDE | 0x8d, R11, Rm::Memory(RSP, NO, 0, -bytes));
             self.touch_stack_down_to(R11, 10);
@@ -1056,7 +1065,7 @@ impl Emitter<'_> {
             let from = self.in_frame(self.frame.start_of_saves + i as i32 * 16, NO, 0);
             self.load(V128, self.frame.saved_vectors[i], from);
         }
-        let bytes = self.frame.bytes - self.frame.bytes_below;
+        let (pushed, bytes) = self.pushed_and_bytes();
         if self.frame.moves_stack_pointer {
             self.rm(WIDE | 0x8d, RSP, self.in_frame(self.frame.bytes, NO, 0));
         } else if bytes == 128 && self.f.target.follows_microsoft() {
@@ -1065,9 +1074,7 @@ impl Emitter<'_> {
         } else if bytes != 0 {
             self.alu_number(0, I64, Rm::Register(RSP), bytes as i64);
         }
-        for i in (0..self.frame.pushed.len()).rev() {
-            self.push_or_pop(0x58, self.frame.pushed[i]);
-        }
+        (pushed.into_iter().rev()).for_each(|r| self.push_or_pop(0x58, r));
     }
     fn go_to_function(&mut self, d: &MInst, is_call: bool) {
         if d.form & THROUGH_WORD_WITH_CODE != 0 {
@@ -1081,6 +1088,23 @@ impl Emitter<'_> {
         self.number(0, 4);
     }
 
+    fn note_room(&mut self, d: &MInst, start: u32) {
+        const MOST_PREFIXES: usize = 5;
+        let bytes = &self.out[start as usize..];
+        let is_prefix = |it: &&u8| matches!(**it, 0x40..0x50 | 0x66 | 0xf2 | 0xf3);
+        let prefixes = bytes.iter().take_while(is_prefix).count();
+        let is_plain = match (d.op, &bytes[prefixes..]) {
+            (_, []) | (PATTERN, [0x0f, 0x1e | 0x80..0x90, ..]) => false,
+            (PATTERN, [0x0f | 0xc4 | 0xc5, ..]) => !self.code.has_assembly,
+            (op, _) => op < CALL_TO,
+        };
+        let room = MOST_PREFIXES
+            .saturating_sub(prefixes)
+            .min(15usize.saturating_sub(bytes.len()));
+        if is_plain && room != 0 {
+            self.rooms.push([start, room as u32]);
+        }
+    }
     fn inst(&mut self, d: &MInst) {
         let (all, ty) = (self.code.operands_of(d), d.ty);
         let register = |i: usize| all[i].r as u8;
@@ -1349,6 +1373,12 @@ impl Emitter<'_> {
                 if d.form & CLEARS_UPPER_HALVES != 0 {
                     self.bytes(&[0xc5, 0xf8, 0x77]);
                 }
+                if !self.has_frame {
+                    self.push_or_pop(0x50, RBP);
+                    if self.frame.has_pointer {
+                        self.copy(I64, RBP, RSP);
+                    }
+                }
                 let start = self.here();
                 match self.last(d, d.x as usize) {
                     Err(_) => self.go_to_function(d, true),
@@ -1372,7 +1402,7 @@ impl Emitter<'_> {
             }
             JUMP_TO => {
                 let start = self.here();
-                self.rm(0xff, 4, self.place(all[0].r));
+                self.rm(0xff, 4, self.last(d, 0).expect("is no number"));
                 self.transfers.push([start, self.here()]);
             }
             RETURN => {
@@ -1566,6 +1596,8 @@ struct Placed {
     kept_clear: Option<u32>,
     /// If it begins a loop: the number of parts up to its end, or zero if there is another in it.
     parts_of_loop: Option<usize>,
+    /// The size of a gap behind it in which nothing has to run.
+    room: u32,
     at: u32,
 }
 
@@ -1587,6 +1619,39 @@ impl Placed {
         }
     }
 }
+
+/// Returns where the last one starts.
+fn move_gap_ahead(parts: &mut [Placed]) -> u32 {
+    let last = parts.len() - 1;
+    let end_of = |it: &Placed| it.at + it.size();
+    for first in (last.saturating_sub(3).max(1)..last).rev() {
+        let (ahead, those) = parts.split_at_mut(first);
+        if those[0].parts_of_loop.is_some() {
+            break;
+        }
+        let (end, room) = (end_of(&ahead[first - 1]), ahead[first - 1].room);
+        let fits = |&start: &u32| {
+            let mut at = start;
+            those
+                .iter()
+                .zip([0].into_iter().chain(those.iter().map(|it| it.room)))
+                .all(|(it, room)| {
+                    let gap = it.start_from(at) - at;
+                    at += gap + it.size();
+                    gap <= room
+                })
+        };
+        if let Some(mut at) = (those[0].at + 1..=end + room.min(MOST_MOVED)).find(fits) {
+            for it in those.iter_mut() {
+                it.at = it.start_from(at);
+                at = end_of(it);
+            }
+            return parts[last].at;
+        }
+    }
+    parts[last].start_from(end_of(&parts[last - 1]))
+}
+const MOST_MOVED: u32 = 24;
 
 fn best_start(parts: &[Placed], at: u32) -> u32 {
     let cost = |&start: &u32| {
@@ -1622,8 +1687,37 @@ fn jumps_of(cc: u8, [yes, no]: [B; 2], next: B) -> Vec<Jump> {
     all
 }
 
+const LONGEST_NOTHING: u32 = 11;
+const NEVER_GOES_ON: u32 = u32::MAX;
+
+/// The last ones between these places, from the end.
+fn room_in(rooms: &[[u32; 2]], [start, end]: [u32; 2]) -> impl Iterator<Item = &[u32; 2]> + Clone {
+    let those = rooms[..rooms.partition_point(|it| it[0] < end)]
+        .iter()
+        .rev();
+    those.take_while(move |it| it[0] >= start).take(8)
+}
+
+/// With prefixes for the last instructions between these places, as far as that saves instructions that do nothing.
+fn fill_gap(rooms: &[[u32; 2]], between: [u32; 2], gap: u32, prefixes: &mut Vec<[u32; 2]>) {
+    let those = room_in(rooms, between);
+    let left = gap.saturating_sub(those.clone().map(|it| it[1]).sum());
+    let (mut wanted, first) = (
+        gap - left.next_multiple_of(LONGEST_NOTHING).min(gap),
+        prefixes.len(),
+    );
+    if left.div_ceil(LONGEST_NOTHING) == gap.div_ceil(LONGEST_NOTHING) {
+        return;
+    }
+    for &[at, room] in those {
+        prefixes.extend((wanted != 0).then_some([at, room.min(wanted)]));
+        wanted -= room.min(wanted);
+    }
+    prefixes[first..].reverse();
+}
+
 fn pad(out: &mut Vec<u8>, to: u32) {
-    const NOTHING: [&[u8]; 9] = [
+    const NOTHING: [&[u8]; LONGEST_NOTHING as usize] = [
         &[0x90],
         &[0x66, 0x90],
         &[0x0f, 0x1f, 0],
@@ -1633,9 +1727,11 @@ fn pad(out: &mut Vec<u8>, to: u32) {
         &[0x0f, 0x1f, 0x80, 0, 0, 0, 0],
         &[0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0],
         &[0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0],
+        &[0x66, 0x2e, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0],
+        &[0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0],
     ];
     while out.len() < to as usize {
-        out.extend(NOTHING[(to as usize - out.len()).min(9) - 1]);
+        out.extend(NOTHING[(to as usize - out.len()).min(NOTHING.len()) - 1]);
     }
 }
 
@@ -1685,25 +1781,7 @@ pub(in crate::opt) fn emit(
     clear_upper_halves(f, code);
     let frame = frame_of(f, code, allocation, &variables);
     let (is_windows, machine) = (f.target.follows_microsoft(), machine(f));
-    let needs_frame = |code: &Code, b: B| {
-        code.insts_of(b).iter().any(|d| {
-            let lies_in_frame = |loc: Loc| match loc {
-                ..IN_SLOT => machine.saved & one(loc as u8) != 0,
-                IN_SLOT..REMADE => true,
-                _ => code.remakes[(loc - REMADE) as usize].inst.m.at == AT_SLOT,
-            };
-            matches!(d.op, CALL_TO | PATTERN)
-                || matches!(d.m.at, AT_SLOT | AT_ARGUMENTS)
-                || (d.op != COPIES && code.operands_of(d).iter().any(|it| lies_in_frame(it.r)))
-        })
-    };
-    let ends = Ends {
-        branch: BRANCH,
-        computed_jump: JUMP_TO,
-        returns: [RETURN, END],
-    };
-    let may_wait = !frame.has_pointer && !is_windows;
-    let layout = lay_out(code, &ends, f.labels, may_wait.then_some(&needs_frame));
+    let layout = lay_out(code, &machine, f.labels);
     let code = &*code;
     let mut e = Emitter {
         f,
@@ -1713,6 +1791,7 @@ pub(in crate::opt) fn emit(
         variables,
         frame,
         has_frame: false,
+        saves: 0,
         has_vex: false,
         has_avx2: false,
         scratch: machine.scratch_vector,
@@ -1720,6 +1799,7 @@ pub(in crate::opt) fn emit(
         near: Vec::new(),
         calls: Vec::new(),
         transfers: Vec::new(),
+        rooms: Vec::new(),
         may_be_joined: [0; 2],
         counted_down: [NONE; 2],
         flags: Flags::Unknown,
@@ -1740,7 +1820,7 @@ pub(in crate::opt) fn emit(
         let (block, start) = (&code.blocks[b as usize], e.here());
         let next = layout.order.get(i + 1).copied().unwrap_or(NONE);
         number_of[b as usize] = placed.len() as u32;
-        e.has_frame = layout.has_frame[b as usize];
+        (e.has_frame, e.saves) = (block.frame & HAS_FRAME != 0, block.saves);
         [e.has_vex, e.has_avx2] = [AVX, AVX2].map(|it| f.features & it != 0 || block.has_avx2);
         (e.flags, e.known) = match block.preds[..] {
             [p] => (
@@ -1750,7 +1830,7 @@ pub(in crate::opt) fn emit(
             _ => (Flags::Unknown, None),
         };
         e.counted_down = [NONE; 2];
-        if layout.sets_up_frame == b {
+        if block.frame & SETS_UP_FRAME != 0 {
             description = e.set_up_frame();
         }
         let (last, rest) = code.insts_of(b).split_last().expect("has an end");
@@ -1761,7 +1841,17 @@ pub(in crate::opt) fn emit(
                 e.occupied = occupied_behind(code, d, e.occupied);
             }
         } else {
-            rest.iter().for_each(|d| e.inst(d));
+            for d in rest {
+                let (start, [_, may_move]) = (e.here(), e.counted_down);
+                e.inst(d);
+                if start != may_move {
+                    e.note_room(d, start);
+                }
+            }
+        }
+        if block.frame & TAKES_DOWN_FRAME != 0 {
+            e.take_down_frame(last);
+            (e.flags, e.known) = (Flags::Unknown, None);
         }
         let jumps = match last.op {
             BRANCH => jumps_of(e.test(last, 0), [block.succs[0], block.succs[1]], next),
@@ -1805,6 +1895,12 @@ pub(in crate::opt) fn emit(
         {
             placed.push(Placed {
                 bytes: [part.bytes[0], from],
+                room: room_in(
+                    &e.rooms,
+                    [part.bytes[0] + part.kept_clear.unwrap_or(0), from],
+                )
+                .map(|it| it[1])
+                .sum(),
                 ..part
             });
             part = Placed {
@@ -1824,6 +1920,17 @@ pub(in crate::opt) fn emit(
             }
             part.jump = Some(jump);
         }
+        part.room = match part.jump {
+            None if last.op == JUMP => room_in(
+                &e.rooms,
+                [part.bytes[0] + part.kept_clear.unwrap_or(0), end],
+            )
+            .map(|it| it[1])
+            .sum(),
+            None if last.op == BRANCH => 0,
+            Some(it) if it.cc != ALWAYS => 0,
+            _ => NEVER_GOES_ON,
+        };
         placed.push(part);
         placed[first].parts_of_loop = layout.is_aligned[b as usize].then_some(0);
     }
@@ -1854,6 +1961,9 @@ pub(in crate::opt) fn emit(
         let mut at = 0u32;
         for i in 0..placed.len() {
             at = match placed[i].parts_of_loop {
+                None if i != 0 && placed[i].start_from(at) - at > placed[i - 1].room => {
+                    move_gap_ahead(&mut placed[..=i])
+                }
                 None => placed[i].start_from(at),
                 Some(0) => at.next_multiple_of(16),
                 Some(count) => best_start(&placed[i..i + count], at),
@@ -1876,10 +1986,27 @@ pub(in crate::opt) fn emit(
             .get(number_of[b as usize] as usize)
             .map_or(0, |it| it.at)
     };
-    let mut bytes = Vec::with_capacity(e.out.len() * 5 / 4);
-    for it in &placed {
+    let (mut bytes, mut prefixes) = (Vec::with_capacity(e.out.len() * 5 / 4), Vec::new());
+    for (i, it) in placed.iter().enumerate() {
         pad(&mut bytes, it.at);
-        bytes.extend(&e.out[it.bytes[0] as usize..it.bytes[1] as usize]);
+        let gap = placed
+            .get(i + 1)
+            .map_or(0, |next| next.at - it.at - it.size());
+        let (first, mut from) = (prefixes.len(), it.bytes[0]);
+        if gap != 0 && !matches!(it.room, 0 | NEVER_GOES_ON) {
+            fill_gap(
+                &e.rooms,
+                [from + it.kept_clear.unwrap_or(0), it.bytes[1]],
+                gap,
+                &mut prefixes,
+            );
+        }
+        for &[at, count] in &prefixes[first..] {
+            bytes.extend(&e.out[from as usize..at as usize]);
+            bytes.resize(bytes.len() + count as usize, 0x2e);
+            from = at;
+        }
+        bytes.extend(&e.out[from as usize..it.bytes[1] as usize]);
         if let Some(jump) = it.jump {
             let distance = place_of(jump.to).wrapping_sub(it.at + it.size());
             match (jump.is_near, jump.cc) {
@@ -1895,7 +2022,14 @@ pub(in crate::opt) fn emit(
     }
     let moved = |at: u32| {
         let it = &placed[placed.partition_point(|it| it.bytes[1] <= at)];
-        at - it.bytes[0] + it.at
+        let ahead = prefixes[..prefixes.partition_point(|it| it[0] <= at)]
+            .iter()
+            .rev();
+        let added: u32 = ahead
+            .take_while(|p| p[0] >= it.bytes[0])
+            .map(|it| it[1])
+            .sum();
+        at - it.bytes[0] + it.at + added
     };
     let label = |number: u32| match layout.block_of_label[number as usize] {
         NONE => 0,

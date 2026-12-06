@@ -2,8 +2,8 @@ mod emit;
 mod select;
 
 use super::func::Func;
-use super::mir::{FIRST_OWN, Machine, one};
-use crate::ir::{FN_ALLOCA, FN_FRAME, FN_SAVE_ALL, V128, numbered};
+use super::mir::{FIRST_OWN, Machine, Ops, one};
+use crate::ir::{FN_ALLOCA, FN_FRAME, FN_SAVE_ALL, FN_TWICE, V128, numbered};
 use crate::target::System;
 pub(super) use emit::emit;
 pub(super) use select::select;
@@ -104,6 +104,14 @@ pub(super) fn machine(f: &Func) -> Machine {
     ];
     let count = 15 - has_frame_pointer(f) as usize;
     let of_both = one(RBX) | one(RBP) | 0xf000;
+    let ops = Ops {
+        branch: BRANCH,
+        computed_jump: JUMP_TO,
+        returns: RETURN,
+        end: END,
+        call: CALL_TO,
+        pattern: PATTERN,
+    };
     match f.target.follows_microsoft() {
         true => Machine {
             order: [&WINDOWS[..count], &VECTORS_OF_WINDOWS, &ON_X87],
@@ -113,6 +121,8 @@ pub(super) fn machine(f: &Func) -> Machine {
             scratch_integer: None,
             first_vector: XMM0,
             stack_pointer: RSP,
+            kept_in_frame: None,
+            ops,
         },
         false => Machine {
             order: [&SYSTEM_V[..count], &VECTORS, &ON_X87],
@@ -122,6 +132,9 @@ pub(super) fn machine(f: &Func) -> Machine {
             scratch_integer: None,
             first_vector: XMM0,
             stack_pointer: RSP,
+            kept_in_frame: (f.flags & (FN_ALLOCA | FN_FRAME | FN_SAVE_ALL | FN_TWICE) == 0)
+                .then_some(of_both),
+            ops,
         },
     }
 }

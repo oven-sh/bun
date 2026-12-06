@@ -23,9 +23,15 @@ const MOST_LEVELS: usize = 6;
 
 impl Func {
     pub(super) fn can_be_inlined(&self, c: &Cfg) -> bool {
-        const OBSTACLES: u32 =
-            FN_VARARG | FN_ALLOCA | FN_LABELADDR | FN_FRAME | FN_ENTRY_POINT | FN_TWICE;
-        self.flags & OBSTACLES == 0 && !c.is_irreducible && self.symbol != NONE
+        const OBSTACLES: u32 = FN_VARARG | FN_ALLOCA | FN_LABELADDR | FN_ENTRY_POINT | FN_TWICE;
+        let looks_into_frame = |&v: &V| {
+            self.at(v).op == LOAD && self.at(self.base_and_offset(self.at(v).a).0).op == FRAMEADDR
+        };
+        let mut insts = c.order.iter().flat_map(|&b| &self.block(b).insts);
+        self.flags & OBSTACLES == 0
+            && !c.is_irreducible
+            && self.symbol != NONE
+            && !(self.flags & FN_FRAME != 0 && insts.any(looks_into_frame))
     }
     fn bytes_of_slots(&self) -> u64 {
         self.slots.iter().map(|it| it.size as u64).sum()
@@ -50,6 +56,13 @@ impl Func {
         let rest = c.order.iter().flat_map(|&b| &self.block(b).insts);
         floats.map(|v| cost_of_value(self, v)).sum::<i32>()
             + rest.map(|&v| cost_of_inst(self, self.at(v))).sum::<i32>()
+    }
+    fn bytes_on_stack(&self, &[value, place, size]: &[u32; 3]) -> u32 {
+        match place % A_FPR / A_BYTE {
+            _ if place >= A_COPY => size,
+            0 => self.bytes_of(self.ty(value)),
+            bytes => bytes,
+        }
     }
     /// What a register of the same kind holds.
     fn converted(&mut self, v: V, ty: u8) -> Option<V> {
@@ -94,17 +107,16 @@ impl Func {
             let offset_in = |it: &[u32; 3]| (parameter.a & A_OFFSET).wrapping_sub(it[1] & A_OFFSET);
             let is_it = |a: &&[u32; 3]| match a[1] {
                 ..A_STACK => a[1] == parameter.a,
-                A_STACK..A_COPY => {
-                    is_on_stack(parameter.a) && offset_in(a) < callee.bytes_of(it.to.ty(a[0]))
-                }
-                _ => is_on_stack(parameter.a) && offset_in(a) < a[2],
+                _ => is_on_stack(parameter.a) && offset_in(a) < it.to.bytes_on_stack(a),
             };
             let argument = arguments.iter().find(is_it)?;
             let (value, size) = (it.to.find(argument[0]), callee.bytes_of(parameter.x));
+            if is_on_stack(parameter.a)
+                && offset_in(argument) + size > it.to.bytes_on_stack(argument)
+            {
+                return None;
+            }
             let value = if argument[1] >= A_COPY {
-                if offset_in(argument) + size > argument[2] {
-                    return None;
-                }
                 let from = it.to.plus(value, offset_in(argument) as i64);
                 let load = Inst::new(LOAD, parameter.ty, parameter.x, from, 0, 0).with(STAYS);
                 loads.push(it.to.push(load, b));
@@ -134,7 +146,7 @@ impl Func {
                 }
                 let to = it.to.slot(new);
                 let to = it.to.plus(to, offset as i64);
-                let room = slot.size - offset;
+                let room = (slot.size - offset).min(it.to.bytes_on_stack(&[value, place, size]));
                 let mt = match (it.to.ty(value), room) {
                     (..=I64, 1) => U8,
                     (..=I64, 2 | 3) => U16,
@@ -166,6 +178,7 @@ impl Func {
             values.push(all.collect::<Option<Vec<V>>>()?);
         }
         let rest = self.split_block(b, behind);
+        self.block_mut(rest).scope = Some(scope);
         self.block_mut(b).insts.truncate(at);
         self.block_mut(b).insts.extend(loads);
         for it in ahead {
@@ -178,19 +191,12 @@ impl Func {
             let value = match values[..] {
                 [] => self.zero(ty),
                 [only] => only,
-                _ => {
-                    let phi = self.phi_of(rest, ty, &values);
-                    self.known[phi] = values
-                        .iter()
-                        .map(|&it| self.known[it])
-                        .reduce(Known::or)
-                        .expect("has some");
-                    phi
-                }
+                _ => self.phi_among(rest, &values),
             };
             self.replace(result, value);
         }
-        self.flags |= callee.flags & (FN_256 | FN_512 | FN_LOOPS | FN_ASM | FN_MAY_NOT_END);
+        self.flags |=
+            callee.flags & (FN_256 | FN_512 | FN_LOOPS | FN_ASM | FN_MAY_NOT_END | FN_FRAME);
         Some(first)
     }
 }
@@ -215,9 +221,16 @@ pub(super) fn inline_calls<'a>(
     // What has been inlined, and into which of these.
     let mut history = vec![(f.symbol, 0)];
     while let Some((call, often, is_in_loop, origin)) = work.pop() {
-        f.insts[call].fl |= KEPT;
         let d = *f.at(call);
-        let Some(callee) = callee_named(d.a) else {
+        let callee = callee_named(d.a);
+        // A function that inlines this one may have a frame pointer anyway.
+        if callee.is_some_and(|it| it.f.flags & FN_FRAME != 0)
+            && f.flags & (FN_FRAME | FN_ALLOCA) == 0
+        {
+            continue;
+        }
+        f.insts[call].fl |= KEPT;
+        let Some(callee) = callee else {
             continue;
         };
         let levels = core::iter::successors(Some(origin), |&it| (it != 0).then(|| history[it].1));

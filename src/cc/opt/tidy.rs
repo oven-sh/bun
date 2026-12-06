@@ -111,6 +111,7 @@ impl Func {
         let meeting = self.new_block();
         let indices: Vec<u32> = preds.iter().map(|&p| self.index_of_pred(to, p)).collect();
         self.block_mut(meeting).preds = preds.to_vec();
+        self.block_mut(meeting).scope = self.block(to).scope;
         self.add_pred(to, meeting, indices[0]);
         let last = self.block(to).preds.len() as u32 - 1;
         for i in 0..self.block(to).phis.len() {

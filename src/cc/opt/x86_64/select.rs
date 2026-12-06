@@ -116,7 +116,7 @@ fn without_registers(s: &S<'_>, v: V, offset: i64) -> Option<Address> {
     const NEAR: i64 = 1 << 18;
     let d = s.f.at(v);
     let at = match d.op {
-        SLOT => AT_SLOT,
+        SLOT => return s.f.address_in_slot(d.a, offset),
         OUT => AT_ARGUMENTS,
         FRAMEADDR if d.x == ESTABLISHER_FRAME => return Some(Address::at(AT_ARGUMENTS, 1, 0)),
         FRAMEADDR => AT_FRAME,
@@ -1457,11 +1457,11 @@ fn other(s: &mut S<'_>, v: V, d: &Inst) {
             draft.add(s);
             s.bind(v, r);
         }
-        SPSAVE => drop(
-            Draft::new(SAVE_STACK, I64, 0, 0)
-                .with(operand(s.result(v), DEF, I64))
-                .add(s),
-        ),
+        SPSAVE => {
+            let mut draft = Draft::new(SAVE_STACK, I64, 0, 0).with(operand(s.result(v), DEF, I64));
+            draft.d.m = Address::at(AT_ARGUMENTS, 0, 0);
+            draft.add(s);
+        }
         SPRESTORE => drop(Draft::new(RESTORE_STACK, I64, 0, 0).reads(s, d.a, 0).add(s)),
         JMP => drop(Draft::new(JUMP, VOID, 0, 0).add(s)),
         BR => {
@@ -1472,11 +1472,10 @@ fn other(s: &mut S<'_>, v: V, d: &Inst) {
             }
             draft.add(s);
         }
-        SWITCH | IJMP => drop(
-            Draft::new(JUMP_TO, VOID, 0, 0)
-                .reads(s, d.a, OR_MEMORY)
-                .add(s),
-        ),
+        SWITCH | IJMP => {
+            let target = register_or_memory(s, d.a, s.at);
+            (Draft::new(JUMP_TO, VOID, 0, 0).last(s, target, OR_MEMORY)).add(s);
+        }
         RET => {
             let values = f.extra.slice(d.b, d.b + d.c);
             let mut draft = Draft::new(RETURN, VOID, (is_windows(s) && d.c == 2) as u8, 0);
@@ -1713,7 +1712,9 @@ impl Select for X64 {
             if !it.floats() {
                 let is_callee =
                     it.op == CALL && it.fl & TAIL == 0 && it.x & CALL_DIRECT == 0 && it.a == v;
-                let can = is_callee || (it.op != PHI && it.arity() != 3 && can_read(s, user, v));
+                let can = is_callee
+                    || it.op == IJMP
+                    || (it.op != PHI && it.arity() != 3 && can_read(s, user, v));
                 if can && is_here(user) && is_unchanged_until(s.position[user as usize]) {
                     s.marks[v as usize] |= FUSED;
                 }
@@ -1766,6 +1767,7 @@ impl Select for X64 {
         let it = f.at(user);
         match it.op {
             CALL => it.fl & TAIL == 0 && it.x & CALL_DIRECT == 0 && it.a == load,
+            IJMP => true,
             _ if s.is_fused(user) => false,
             AND if !is_materialized(s, user) => {
                 f.at(s.user_of[user as usize]).op != SELECT && can_test(s, user, load)

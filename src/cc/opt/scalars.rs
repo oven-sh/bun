@@ -125,6 +125,8 @@ impl Func {
     }
 }
 
+const MOST_BYTES_PASSED_IN_PIECES: u32 = 32;
+
 /// The largest that fits.
 fn type_for(bytes: u32) -> u8 {
     [U8, U16, I32, I64, V128][bytes.ilog2().min(4) as usize]
@@ -202,6 +204,52 @@ impl Splitter<'_> {
         };
         self.set(piece, value);
     }
+    /// What is to be copied for a call from `start` on becomes several arguments.
+    fn pass(
+        &mut self,
+        [from, place, size]: [u32; 3],
+        pieces: &[Piece],
+        start: u32,
+        words: &mut Vec<u32>,
+    ) {
+        let first = pieces.partition_point(|it| it.end <= start);
+        for piece in pieces[first..]
+            .iter()
+            .take_while(|it| it.start < start + size)
+        {
+            let (mut at, stop) = (piece.start.max(start), piece.end.min(start + size));
+            if piece.ty == VOID {
+                words.extend([
+                    self.f.plus(from, (at - start) as i64),
+                    place + at - start,
+                    stop - at,
+                ]);
+                continue;
+            }
+            while at < stop {
+                let is_whole = self.f.bytes_of(piece.ty) == stop - at;
+                let (mt, whole) = (
+                    if is_whole {
+                        piece.ty
+                    } else {
+                        type_for(stop - at)
+                    },
+                    self.get(piece),
+                );
+                let (value, bytes) = (
+                    self.f.part_of(whole, at - piece.start, mt),
+                    self.f.bytes_of(mt),
+                );
+                let narrow = if bytes <= 2 { bytes * A_BYTE } else { 0 };
+                words.extend([
+                    value,
+                    A_STACK | narrow | ((place & A_OFFSET) + at - start),
+                    0,
+                ]);
+                at += bytes;
+            }
+        }
+    }
     /// `start` is where in the slot it begins.
     fn copy_or_fill(&mut self, d: Inst, pieces: &[Piece], start: u32, is_written: bool) {
         let end = start + d.c;
@@ -278,11 +326,19 @@ pub(super) fn split_slots(f: &mut Func, c: &Cfg) -> bool {
                 COPY => (2, d.c),
                 _ => (0, 0),
             };
+            let is_through_pointer = (d.op == CALL && d.x & CALL_DIRECT == 0) as usize;
             for (i, it) in f.operands(v).enumerate() {
                 if let Some((slot, offset)) = f.as_slot(it) {
+                    let (is_address, size) = match d.op {
+                        CALL if i >= is_through_pointer => {
+                            let [_, place, size] = f.arguments(v)[i - is_through_pointer];
+                            (place >= A_COPY && size <= MOST_BYTES_PASSED_IN_PIECES, size)
+                        }
+                        _ => (i < addresses, size),
+                    };
                     let is_inside =
                         offset >= 0 && offset + size as i64 <= f.slots[slot as usize].size as i64;
-                    stays[slot as usize] |= i >= addresses || !is_inside;
+                    stays[slot as usize] |= !is_address || !is_inside;
                     pairs.push([slot, v]);
                 }
             }
@@ -318,6 +374,16 @@ pub(super) fn split_slots(f: &mut Func, c: &Cfg) -> bool {
         cuts.clear();
         for &v in users.at(slot) {
             let d = f.at(v);
+            if d.op == CALL {
+                for &[it, _, size] in f.arguments(v) {
+                    let offset = f
+                        .as_slot(it)
+                        .filter(|it| it.0 == slot)
+                        .map(|it| it.1 as u32);
+                    cuts.extend(offset.into_iter().flat_map(|it| [it, it + size]));
+                }
+                continue;
+            }
             let address = if f.as_slot(d.a).is_some_and(|it| it.0 == slot) {
                 d.a
             } else {
@@ -383,11 +449,30 @@ pub(super) fn split_slots(f: &mut Func, c: &Cfg) -> bool {
             }
         }
         for v in old {
-            let d = *s.f.at(v);
+            let (d, f) = (*s.f.at(v), &*s.f);
             let split = |address: V| {
-                let (slot, offset) = s.f.as_slot(address)?;
+                let (slot, offset) = f.as_slot(address)?;
                 Some((&pieces[slot as usize][..], offset as u32)).filter(|it| !it.0.is_empty())
             };
+            if d.op == CALL && f.arguments(v).iter().any(|it| split(it[0]).is_some()) {
+                let all: Vec<_> = f
+                    .arguments(v)
+                    .iter()
+                    .map(|&it| (it, split(it[0])))
+                    .collect();
+                let mut words = f.extra.slice(d.b, d.b + WORDS_OF_CALL).to_vec();
+                for (it, place) in all {
+                    match place {
+                        Some((pieces, at)) => s.pass(it, pieces, at, &mut words),
+                        None => words.extend(it),
+                    }
+                }
+                (s.f.insts[v].b, s.f.insts[v].c) =
+                    (s.f.extra.n(), (words.len() as u32 - WORDS_OF_CALL) / 3);
+                s.f.extra.extend(&words);
+                s.f.block_mut(b).insts.push(v);
+                continue;
+            }
             let place = match d.op {
                 LOAD | STORE | ZERO => split(d.a).map(|it| (it, true)),
                 COPY => split(d.a)

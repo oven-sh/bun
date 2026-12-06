@@ -139,6 +139,12 @@ impl MInst {
     }
 }
 
+// In `frame` of a block.
+pub(super) const HAS_FRAME: u8 = 1;
+pub(super) const SETS_UP_FRAME: u8 = 2;
+/// Ahead of the jump at the end.
+pub(super) const TAKES_DOWN_FRAME: u8 = 4;
+
 #[derive(Default, Clone)]
 pub(super) struct MBlock {
     pub(super) first: u32,
@@ -151,6 +157,12 @@ pub(super) struct MBlock {
     pub(super) label: u32,
     pub(super) is_cold: bool,
     pub(super) has_avx2: bool,
+    pub(super) is_in_loop: bool,
+    pub(super) finds_variables: bool,
+    pub(super) uses_variables: bool,
+    pub(super) frame: u8,
+    /// The registers that are saved in the frame. At first just those that it destroys without naming them.
+    pub(super) saves: u64,
     /// Chosen among values by the predecessors.
     pub(super) phis: Vec<R>,
     /// Those of the successor for which it has none.
@@ -285,6 +297,19 @@ pub(super) struct Machine {
     pub(super) scratch_integer: Option<u8>,
     pub(super) first_vector: u8,
     pub(super) stack_pointer: u8,
+    /// Those that can only be used where there is a frame. None if that is everywhere.
+    pub(super) kept_in_frame: Option<u64>,
+    pub(super) ops: Ops,
+}
+
+/// The processor's own instructions that matter to others.
+pub(super) struct Ops {
+    pub(super) branch: u8,
+    pub(super) computed_jump: u8,
+    pub(super) returns: u8,
+    pub(super) end: u8,
+    pub(super) call: u8,
+    pub(super) pattern: u8,
 }
 
 pub(super) const fn one(register: u8) -> u64 {

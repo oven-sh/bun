@@ -489,9 +489,7 @@ impl<'a> Plan<'a> {
             if always_runs || a == 0 {
                 return a;
             }
-            let phi = f.phi_of(behind, f.ty(a), &[a, b]);
-            f.known[phi] = f.known[a].or(f.known[b]);
-            phi
+            f.phi_among(behind, &[a, b])
         };
         let progress = Progress {
             turns: either(built.progress.turns, from.turns),

@@ -1452,6 +1452,33 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
         }
         return found;
       }`,
+    "recursion.c": `
+      struct pair { long long a, b; };
+      __attribute__((noinline)) long long sum(long long n) { return n ? n + sum(n - 1) : 0; }
+      __attribute__((noinline)) struct pair odd(long long n);
+      __attribute__((noinline)) struct pair even(long long n) { if (n) return odd(n - 1); return (struct pair){ 1, 2 }; }
+      __attribute__((noinline)) struct pair odd(long long n) { if (n) return even(n - 1); return (struct pair){ 3, 4 }; }
+      int main(void) {
+        volatile long long n = 10000000;
+      #ifdef _WIN32
+        return (sum(n) == n * (n + 1) / 2) + 2;
+      #else
+        return (sum(n) == n * (n + 1) / 2) + even(n).b;
+      #endif
+      }`,
+    "frame.c": `
+      __attribute__((noinline)) int twice(int x) { static volatile int two = 2; return x * two; }
+      __attribute__((noinline)) int rarely(int a, int b) { if (__builtin_expect(a < 0, 0)) a = twice(a) + twice(b); a += b; a ^= a >> 3; a *= 5; a ^= a >> 7; a *= 9; a ^= b; a += a >> 2; return a * 11; }
+      int main(void) {
+        const unsigned char *at = (const unsigned char *)rarely;
+      #ifdef __aarch64__
+        unsigned first = *(const unsigned *)at;
+        return (first >> 5 & 31) == 31 && ((first >> 22) == 0x2a6 || (first >> 24) == 0xd1) ? 6 : 5; // stp [sp, #n]!, sub sp
+      #else
+        at += (at[0] & 0xf0) == 0x40;
+        return (at[0] & 0xf8) == 0x50 || ((at[0] | 2) == 0x83 && at[1] == 0xec) ? 6 : 5; // push, sub rsp
+      #endif
+      }`,
     "as-left.c": asLeftByParent,
     "address-in-code.c": `void f(void) {}\n__asm__(".text\\n.quad ${isMacOS ? "_" : ""}f");`,
     "unused.c": `void nowhere(void);\nstatic void unused(void) { nowhere(); }\nint main(void) {}`,
@@ -1668,6 +1695,20 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     expect(await build([bunExe(), "out/bits.js"], "--target=bun", "bits.c", "--outdir=out")).toMatchObject({
       stderr: "",
       exitCode: 3,
+    });
+  });
+
+  test("calls with which a function ends take no stack", async () => {
+    expect(await build([bunExe(), "out/recursion.js"], "--target=bun", "recursion.c", "--outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 3,
+    });
+  });
+
+  test.skipIf(isWindows)("a frame is set up only where it is needed", async () => {
+    expect(await build([bunExe(), "out/frame.js"], "--target=bun", "frame.c", "--outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 5,
     });
   });
 

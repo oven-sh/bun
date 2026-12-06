@@ -332,6 +332,7 @@ impl Allocator<'_> {
             }
         }
         self.note_fixed_registers();
+        self.find_way_around_frame(&segments);
         let (by_set, mut those) = (Lists::of(self.sets.len(), &pairs), Vec::new());
         for (segments, set) in segments.iter().zip(0..) {
             let (Some(first), Some(last)) = (segments.first(), segments.last()) else {

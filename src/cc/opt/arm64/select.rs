@@ -186,7 +186,7 @@ fn immediate(ty: u8, c: i64, subtracts: bool) -> Option<u32> {
 fn on_stack(s: &S<'_>, v: V, offset: i64) -> Option<Address> {
     let d = s.f.at(v);
     let at = match d.op {
-        SLOT => AT_SLOT,
+        SLOT => return s.f.address_in_slot(d.a, offset),
         OUT => AT_ARGUMENTS,
         FRAMEADDR => AT_FRAME,
         _ => return None,

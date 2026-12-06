@@ -211,7 +211,11 @@ impl Allocator<'_> {
         let words = count.div_ceil(64) as usize;
         let (mut is_stored, mut now) = (vec![!0u64; words * code.blocks.len()], vec![0; words]);
         let enter = |is_stored: &[u64], now: &mut [u64], b: usize| {
-            now.fill(if b == 0 { 0 } else { !0 });
+            now.fill(if b == 0 || self.is_to_lack_frame(b as B) {
+                0
+            } else {
+                !0
+            });
             for &p in &code.blocks[b].preds {
                 let theirs = &is_stored[p as usize * words..];
                 now.iter_mut()
@@ -324,7 +328,8 @@ impl Allocator<'_> {
             let machine = self.machine;
             let is_integer = |loc: Loc| loc < machine.first_vector as Loc;
             let [by_pieces, by_insts] = self.taken.during([ahead_of * 2 - 1, ahead_of * 2 + 2]);
-            let free = !(by_pieces | by_insts | named) & (self.used | !machine.saved);
+            let free = !(by_pieces | by_insts | named)
+                & !machine.kept_in_frame.unwrap_or(machine.saved & !self.used);
             let scratch = machine.scratch_integer.or_else(|| {
                 machine.order[0]
                     .iter()

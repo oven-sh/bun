@@ -1,28 +1,24 @@
-//! The order of the blocks, and where the frame is set up.
+//! The order of the blocks.
 use super::cfg::Cfg;
 use super::func::{B, NONE};
 use super::mir::*;
-
-/// What the processor's own instructions at the end of a block do.
-pub(super) struct Ends {
-    pub(super) branch: u8,
-    pub(super) computed_jump: u8,
-    pub(super) returns: [u8; 2],
-}
 
 impl Code {
     pub(super) fn insts_of(&self, b: B) -> &[MInst] {
         let it = &self.blocks[b as usize];
         &self.insts[it.first as usize..it.end as usize]
     }
-    fn size_of(&self, b: B) -> usize {
+    pub(super) fn size_of(&self, b: B) -> usize {
         self.insts_of(b)
             .iter()
             .filter(|it| !matches!(it.op, LABEL | COPIES))
             .count()
     }
-    fn last(&self, b: B) -> u8 {
+    pub(super) fn last(&self, b: B) -> u8 {
         self.insts[self.blocks[b as usize].end as usize - 1].op
+    }
+    pub(super) fn is_empty(&self, b: B) -> bool {
+        self.last(b) == JUMP && self.size_of(b) == 1
     }
     fn find_preds(&mut self) {
         self.blocks.iter_mut().for_each(|it| it.preds.clear());
@@ -42,7 +38,7 @@ impl Code {
     fn skip_empty_blocks(&mut self) -> Vec<B> {
         let mut target: Vec<B> = (0..self.blocks.len() as B).collect();
         for b in (1..self.blocks.len() as B).rev() {
-            if self.last(b) == JUMP && self.size_of(b) == 1 {
+            if self.is_empty(b) && self.blocks[b as usize].frame & !HAS_FRAME == 0 {
                 target[b as usize] = self.blocks[b as usize].succs[0];
             }
         }
@@ -74,7 +70,7 @@ impl Code {
         let other = &mut self.blocks[of as usize];
         other.often = (other.often - often).max(1e-9);
     }
-    fn new_copy(&mut self, of: B, often: f32) -> B {
+    pub(super) fn new_copy(&mut self, of: B, often: f32) -> B {
         let it = MBlock {
             often,
             label: 0,
@@ -86,10 +82,10 @@ impl Code {
         self.blocks.len() as B - 1
     }
     /// Each way gets its own jump, whose target is easier to predict. Short blocks are not worth a jump.
-    fn copy_tails(&mut self, ends: &Ends) {
+    fn copy_tails(&mut self, ops: &Ops) {
         const MOST_FOR_COMPUTED_JUMP: usize = 20;
         let dispatches = |c: &Code, b: B| {
-            c.last(b) == ends.computed_jump && c.size_of(b) <= MOST_FOR_COMPUTED_JUMP
+            c.last(b) == ops.computed_jump && c.size_of(b) <= MOST_FOR_COMPUTED_JUMP
         };
         for b in 0..self.blocks.len() as B {
             for _ in 0..3 {
@@ -104,14 +100,18 @@ impl Code {
                     .iter()
                     .position(|&it| dispatches(self, it));
                 let other = &self.blocks[to as usize];
-                if to == b || other.preds.len() < 2 || other.has_avx2 != it.has_avx2 {
+                if to == b
+                    || other.preds.len() < 2
+                    || other.has_avx2 != it.has_avx2
+                    || (it.frame & TAKES_DOWN_FRAME | other.frame & !HAS_FRAME) != 0
+                {
                     break;
-                } else if let (Some(next), true) = (next, last == ends.branch && size <= 10) {
+                } else if let (Some(next), true) = (next, last == ops.branch && size <= 10) {
                     self.append_copy(b, to);
                     let table = self.blocks[b as usize].succs[next];
                     self.blocks[b as usize].succs[next] = self.new_copy(table, often);
                 } else if dispatches(self, to)
-                    || (size <= 2 && !ends.returns.contains(&last) && to > b)
+                    || (size <= 2 && last != ops.returns && last != ops.end && to > b)
                 {
                     self.append_copy(b, to);
                 } else {
@@ -121,90 +121,8 @@ impl Code {
         }
         self.find_preds();
     }
-    /// By block: whether it runs with the frame. Returns the one that sets it up as well.
-    fn place_frame(
-        &mut self,
-        ends: &Ends,
-        block_of_label: &mut [B],
-        needs_frame: &dyn Fn(&Code, B) -> bool,
-    ) -> (Vec<bool>, B) {
-        let everywhere = (vec![true; self.blocks.len()], 0);
-        let c = Cfg::of_graph(self);
-        let needy: Vec<B> = c
-            .order
-            .iter()
-            .copied()
-            .filter(|&b| needs_frame(self, b))
-            .collect();
-        let Some(mut first) = needy
-            .iter()
-            .copied()
-            .reduce(|a, b| c.common_dominator(a, b))
-        else {
-            return (vec![false; self.blocks.len()], NONE);
-        };
-        while c.loop_of[first as usize] != NONE {
-            first = c.idom(first);
-        }
-        if first == 0 || c.is_irreducible || self.blocks[first as usize].often > 0.95 {
-            return everywhere;
-        }
-        let mut has_frame = vec![false; self.blocks.len()];
-        let (mut work, mut copies, mut copied) = (vec![first], vec![NONE; self.blocks.len()], 0);
-        has_frame[first as usize] = true;
-        let mut changes = Vec::new();
-        while let Some(b) = work.pop() {
-            for (i, &to) in self.blocks[b as usize].succs.iter().enumerate() {
-                if c.dominates(first, to) {
-                    if !core::mem::replace(&mut has_frame[to as usize], true) {
-                        work.push(to);
-                    }
-                    continue;
-                }
-                // It is also reached without.
-                if !ends.returns.contains(&self.last(to)) || self.size_of(to) > 8 {
-                    return everywhere;
-                }
-                changes.push((b, i, to));
-            }
-        }
-        let is_computed = |b: B| self.last(b) == ends.computed_jump;
-        let changes_tables = changes.iter().any(|it| is_computed(it.0));
-        if changes_tables
-            && c.order
-                .iter()
-                .any(|&b| is_computed(b) && !has_frame[b as usize])
-        {
-            return everywhere;
-        }
-        for (b, i, to) in changes {
-            if copies[to as usize] == NONE {
-                copies[to as usize] = self.new_copy(to, 0.0);
-                has_frame.push(true);
-                copied += 1;
-            }
-            let (copy, from) = (copies[to as usize], &mut self.blocks[b as usize]);
-            from.succs[i] = copy;
-            let often = from.often * from.chances[i];
-            self.blocks[copy as usize].often += often;
-        }
-        if copied != 0 {
-            let entries = self
-                .tables
-                .iter_mut()
-                .flat_map(|it| &mut it.1)
-                .chain(block_of_label);
-            for it in
-                entries.filter(|it| changes_tables && **it != NONE && copies[**it as usize] != NONE)
-            {
-                *it = copies[*it as usize];
-            }
-            self.find_preds();
-        }
-        (has_frame, first)
-    }
     /// After Pettis and Hansen, "Profile Guided Code Positioning".
-    fn order(&self, ends: &Ends) -> Vec<B> {
+    fn order(&self, ops: &Ops) -> Vec<B> {
         let count = self.blocks.len();
         let is_reached = |b: usize| b == 0 || !self.blocks[b].preds.is_empty();
         let mut edges = Vec::new();
@@ -215,7 +133,7 @@ impl Code {
             .filter(|it| is_reached(it.1 as usize))
         {
             let last = self.last(b);
-            if last != JUMP && last != ends.branch {
+            if last != JUMP && last != ops.branch {
                 continue;
             }
             for (&to, &chance) in block.succs.iter().zip(&block.chances) {
@@ -264,31 +182,20 @@ impl Code {
 
 pub(super) struct Layout {
     pub(super) order: Vec<B>,
-    pub(super) has_frame: Vec<bool>,
-    pub(super) sets_up_frame: B,
     /// By label, from 1 on.
     pub(super) block_of_label: Vec<B>,
     pub(super) is_aligned: Vec<bool>,
 }
 
-/// Without `needs_frame` all do.
-pub(super) fn lay_out(
-    code: &mut Code,
-    ends: &Ends,
-    labels: u32,
-    needs_frame: Option<&dyn Fn(&Code, B) -> bool>,
-) -> Layout {
+pub(super) fn lay_out(code: &mut Code, m: &Machine, labels: u32) -> Layout {
+    code.place_frame(m);
     let target = code.skip_empty_blocks();
     let mut block_of_label = vec![NONE; labels as usize + 1];
     for (it, &to) in code.blocks.iter().zip(&target).filter(|it| it.0.label != 0) {
         block_of_label[it.label as usize] = to;
     }
-    code.copy_tails(ends);
-    let (has_frame, sets_up_frame) = match needs_frame {
-        Some(it) => code.place_frame(ends, &mut block_of_label, it),
-        None => (vec![true; code.blocks.len()], 0),
-    };
-    let order = code.order(ends);
+    code.copy_tails(&m.ops);
+    let order = code.order(&m.ops);
     let mut place = vec![NONE; code.blocks.len()];
     order
         .iter()
@@ -307,8 +214,6 @@ pub(super) fn lay_out(
     }
     Layout {
         order,
-        has_frame,
-        sets_up_frame,
         block_of_label,
         is_aligned,
     }

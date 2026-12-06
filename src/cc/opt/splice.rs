@@ -200,6 +200,7 @@ impl<'a> Splice<'a> {
             let block = self.to.block_mut(new);
             (block.label, block.done, block.has_avx2) = (it.label, it.done, it.has_avx2);
             block.is_cold = it.is_cold || self.is_cold;
+            block.scope = it.scope.map(|it| it + self.first_scope);
         }
         self.blocks[b as usize]
     }
@@ -251,10 +252,10 @@ impl<'a> Splice<'a> {
                     only if only != 0 && operands.iter().all(|&it| it == only) => only,
                     _ => {
                         let made = self.to.phi_of(new, ty, &operands);
-                        let all = operands
-                            .iter()
-                            .filter(|&&it| it != 0)
-                            .map(|&it| self.to.known[it]);
+                        let all = operands.iter().map(|&it| match it {
+                            0 => Known::exactly(0),
+                            _ => self.to.known[it],
+                        });
                         self.to.known[made] =
                             all.reduce(Known::or).map_or(known, |it| it.and(known));
                         made

@@ -3,8 +3,9 @@ mod pairs;
 mod select;
 
 use super::func::Func;
-use super::mir::{Code, FIRST_OWN, Machine, one};
-use crate::ir::{F64, FN_ALLOCA, numbered};
+use super::mir::{Code, FIRST_OWN, Machine, Ops, one};
+use crate::ir::{F64, FN_ALLOCA, FN_FRAME, FN_TWICE, numbered};
+use crate::target::System;
 pub(super) use emit::emit;
 pub(super) use select::select;
 
@@ -82,5 +83,16 @@ pub(super) fn machine(f: &Func, code: &Code) -> Machine {
         scratch_integer: Some(X16),
         first_vector: V0,
         stack_pointer: SP,
+        kept_in_frame: (f.flags & (FN_ALLOCA | FN_FRAME | FN_TWICE) == 0
+            && f.target.system != System::Windows)
+            .then_some(SAVED | one(LR)),
+        ops: Ops {
+            branch: BRANCH,
+            computed_jump: JUMP_TO,
+            returns: RETURN,
+            end: END,
+            call: CALL_TO,
+            pattern: PATTERN,
+        },
     }
 }

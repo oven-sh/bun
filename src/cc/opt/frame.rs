@@ -1,6 +1,6 @@
 //! Where the variables lie that have stayed in memory.
 use super::func::{Func, Home};
-use super::mir::{AT_SLOT, Code};
+use super::mir::{AT_FRAME, AT_SLOT, Address, Code};
 
 pub(super) struct Variables {
     offsets: Vec<u32>,
@@ -23,8 +23,7 @@ impl Variables {
         code.slots_of_patterns
             .iter()
             .for_each(|&it| is_used[it as usize] = true);
-        let in_frame = |&slot: &usize| is_used[slot] && f.slots[slot].home == Home::Frame;
-        let mut slots: Vec<usize> = (0..f.slots.len()).filter(in_frame).collect();
+        let mut slots: Vec<usize> = (0..f.slots.len()).filter(|&it| is_used[it]).collect();
         slots.sort_by_key(|&it| f.slots[it].size);
         let (mut offsets, mut sizes) = (vec![0; f.slots.len()], vec![0u64; f.scopes.len()]);
         for &slot in &slots {
@@ -48,11 +47,17 @@ impl Variables {
             bytes: bytes.next_multiple_of(16) as u32,
         })
     }
-    /// From the first of them, or else from the first argument on the stack.
-    pub(super) fn place_of(&self, f: &Func, slot: u32) -> Result<i32, i32> {
-        match f.slots[slot as usize].home {
-            Home::Frame => Ok(self.offsets[slot as usize] as i32),
-            Home::Incoming(offset) => Err(offset as i32),
-        }
+    /// From the first of them.
+    pub(super) fn place_of(&self, slot: u32) -> i32 {
+        self.offsets[slot as usize] as i32
+    }
+}
+
+impl Func {
+    pub(super) fn address_in_slot(&self, slot: u32, offset: i64) -> Option<Address> {
+        (offset.abs() < 1 << 30).then(|| match self.slots[slot as usize].home {
+            Home::Frame => Address::at(AT_SLOT, slot, offset as i32),
+            Home::Incoming(start) => Address::at(AT_FRAME, 0, 16 + start as i32 + offset as i32),
+        })
     }
 }

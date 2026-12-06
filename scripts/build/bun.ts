@@ -111,6 +111,10 @@ function systemLibs(cfg: Config): string[] {
       "crypt32.lib",
       "advapi32.lib",
       "iphlpapi.lib",
+      "ole32.lib",
+      "oleaut32.lib",
+      "shell32.lib",
+      "user32.lib",
       "wsock32.lib", // ws2_32 + wsock32 — wsock32 has TransmitFile (sendfile equiv)
       "ws2_32.lib",
       "delayimp.lib", // required for /delayload: in release
@@ -297,17 +301,6 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
   noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_deflate.cpp"));
   noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_zstd_ladder.cpp"));
   noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_zstd_stages.cpp"));
-
-  // Windows-only cpp sources (rescle — PE resource editor for --compile).
-  if (cfg.windows) {
-    // rescle.h does `#define UNICODE` before including ATL; with PCH the
-    // headers are already past in MBCS mode and ATL's TCHAR mismatches.
-    const rescle = resolve(cfg.cwd, "src/jsc/bindings/windows/rescle.cpp");
-    const rescleBinding = resolve(cfg.cwd, "src/jsc/bindings/windows/rescle-binding.cpp");
-    cxxSources.push(rescle, rescleBinding);
-    noPchSources.add(rescle);
-    noPchSources.add(rescleBinding);
-  }
 
   // Codegen .cpp files — compiled like regular sources.
   cxxSources.push(...codegen.cppSources);
@@ -907,9 +900,8 @@ function emitDsymutil(n: Graph, cfg: Config, inputExe: string, exeName: string):
  *     non-Windows hosts. The resource route produces the same RT_MANIFEST
  *     id-1 resource with any linker.
  *
- * This resource section is what rescle's ResourceUpdater modifies when
- * `bun build --compile --windows-title ...` runs. Without it, the copied
- * bun.exe has no VersionInfo to update and rescle silently does nothing.
+ * This resource section is what src/sys/windows/rescle.rs modifies when
+ * `bun build --compile --windows-title ...` runs.
  */
 function emitWindowsResources(n: Graph, cfg: Config): string {
   assert(cfg.windows, "emitWindowsResources is windows-only");

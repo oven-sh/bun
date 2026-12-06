@@ -158,6 +158,8 @@ pub struct S3Credentials {
     pub insecure_http: bool,
     /// indicates if the endpoint is a virtual hosted style bucket
     pub virtual_hosted_style: bool,
+    /// The environment gave an endpoint without a host. Read only while `endpoint` is empty.
+    pub endpoint_has_no_host: bool,
 }
 
 // `S3Credentials` owns its bytes via
@@ -177,6 +179,7 @@ impl Clone for S3Credentials {
             storage_class: self.storage_class,
             insecure_http: self.insecure_http,
             virtual_hosted_style: self.virtual_hosted_style,
+            endpoint_has_no_host: self.endpoint_has_no_host,
         }
     }
 }
@@ -194,6 +197,7 @@ impl Default for S3Credentials {
             storage_class: None,
             insecure_http: false,
             virtual_hosted_style: false,
+            endpoint_has_no_host: false,
         }
     }
 }
@@ -211,6 +215,7 @@ impl S3Credentials {
         bucket: Box<[u8]>,
         session_token: Box<[u8]>,
         insecure_http: bool,
+        endpoint_has_no_host: bool,
     ) -> Self {
         Self {
             ref_count: RefCount::init(),
@@ -223,6 +228,7 @@ impl S3Credentials {
             storage_class: None,
             insecure_http,
             virtual_hosted_style: false,
+            endpoint_has_no_host,
         }
     }
 
@@ -247,6 +253,7 @@ impl S3Credentials {
             storage_class: None,
             insecure_http: self.insecure_http,
             virtual_hosted_style: self.virtual_hosted_style,
+            endpoint_has_no_host: self.endpoint_has_no_host,
         })
     }
 
@@ -370,6 +377,9 @@ impl S3Credentials {
                 // only the host part is needed here
                 break 'brk_host Box::<[u8]>::from(host);
             } else {
+                if self.endpoint_has_no_host {
+                    return Err(SignError::EndpointHasNoHost);
+                }
                 if !is_valid_host_component(region) {
                     return Err(SignError::InvalidEndpoint);
                 }
@@ -1069,6 +1079,8 @@ pub enum SignError {
     InvalidPath,
     #[error("InvalidEndpoint")]
     InvalidEndpoint,
+    #[error("EndpointHasNoHost")]
+    EndpointHasNoHost,
     #[error("InvalidSessionToken")]
     InvalidSessionToken,
     #[error("InvalidHeaderValue")]

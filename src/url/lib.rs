@@ -455,6 +455,10 @@ impl<'a> URL<'a> {
         let is_http = url.protocol().eq_ascii(b"http");
         // `whatwg::URL::hostname` is the host with its port.
         let mut host_with_path = url.hostname().to_owned_slice();
+        if host_with_path.is_empty() {
+            // `file://localhost`, `s3://<space>`: a host as written, none as `new URL()` reads it.
+            return None;
+        }
         let pathname = url.pathname();
         let path = pathname.to_utf8();
         host_with_path.extend_from_slice(strings::without_suffix_comptime(path.slice(), b"/"));

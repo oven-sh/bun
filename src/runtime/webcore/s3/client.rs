@@ -266,7 +266,7 @@ pub(crate) fn list_objects(
         Err(sign_err) => {
             drop(search_params);
 
-            let error_code_and_message = Error::get_sign_error_code_and_message(sign_err.into());
+            let error_code_and_message = error_jsc::sign_error_code_and_message(sign_err.into());
             return callback(S3ListObjectsResult::Failure(Error::S3Error {
                 code: error_code_and_message.code,
                 message: error_code_and_message.message,
@@ -614,7 +614,7 @@ fn download_stream(
         Ok(r) => r,
         Err(sign_err) => {
             drop(range);
-            let error_code_and_message = Error::get_sign_error_code_and_message(sign_err.into());
+            let error_code_and_message = error_jsc::sign_error_code_and_message(sign_err.into());
             return wrapper.on_error(&Error::S3Error {
                 code: error_code_and_message.code,
                 message: error_code_and_message.message,

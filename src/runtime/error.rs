@@ -60,8 +60,6 @@ pub enum Error {
     UnrecognizedCommand,
     #[error("MissingShell")]
     MissingShell,
-    #[error("NotFound")]
-    NotFound,
     #[error("EmptyKey")]
     EmptyKey,
     #[error("SelfExePathFailed")]
@@ -323,7 +321,6 @@ impl Error {
             Self::HTTPError => "HTTPError",
             Self::UnrecognizedCommand => "UnrecognizedCommand",
             Self::MissingShell => "MissingShell",
-            Self::NotFound => "NotFound",
             Self::EmptyKey => "EmptyKey",
             Self::SelfExePathFailed => "SelfExePathFailed",
             Self::SpawnFailed => "SpawnFailed",

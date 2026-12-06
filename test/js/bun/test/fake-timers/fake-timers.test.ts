@@ -2,7 +2,7 @@ import { RedisClient, SQL } from "bun";
 import { timerInternals } from "bun:internal-for-testing";
 import { heapStats } from "bun:jsc";
 import { vi as bunVi, jest, setSystemTime } from "bun:test";
-import { bunEnv, bunExe, isDebug, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
 import { spawnSync as childProcessSpawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -306,8 +306,15 @@ describe("clearAllTimers", () => {
     vi.advanceTimersByTime(100);
     expect(order.takeOrderMessages()).toEqual([]);
   });
-  test("throws error if fake timers not active", () => {
-    expect(() => vi.clearAllTimers()).toThrow("Fake timers are not active");
+  test.each([
+    ["vi", vi],
+    ['vi of "bun:test"', bunVi],
+    ["jest", jest],
+  ])("%s: does nothing with real timers, as in Vitest and Jest", async (_, api) => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, 1);
+    expect(api.clearAllTimers()).toBe(api);
+    await promise;
   });
 });
 describe("AbortSignal.timeout", () => {
@@ -848,21 +855,17 @@ describe("Date.now() mocking", () => {
   });
 
   test("Date.now() returns to real time when fake timers are disabled", () => {
+    const realBefore = Date.now();
     vi.useFakeTimers();
     const initialFakeTime = Date.now();
-    vi.advanceTimersByTime(1000);
-    const advancedFakeTime = Date.now();
-    expect(advancedFakeTime).toBe(initialFakeTime + 1000);
+    vi.advanceTimersByTime(3_600_000);
+    expect(Date.now()).toBe(initialFakeTime + 3_600_000);
 
     vi.useRealTimers();
 
-    // After disabling fake timers, Date.now() should return real time
-    // The real time should be close to when we started (within a few ms)
-    // It should NOT be the advanced fake time
     const realNow = Date.now();
-    // Allow 1ms tolerance for rounding
-    expect(Math.abs(realNow - initialFakeTime)).toBeLessThan(10);
-    expect(realNow).toBeLessThan(advancedFakeTime); // Real time hasn't advanced as much as fake time
+    expect(realNow).toBeGreaterThanOrEqual(realBefore);
+    expect(realNow).toBeLessThan(realBefore + 60_000);
   });
 
   test("Date.now() advances with advanceTimersToNextTimer", () => {
@@ -929,6 +932,66 @@ describe("timer controls called from inside a timer callback", () => {
     expect(performance.now()).toBe(105);
     vi.useRealTimers();
   });
+
+  test("an interval that a nested run cleared is not armed again", () => {
+    vi.useFakeTimers();
+    const interval: any = setInterval(() => {
+      interval.refresh();
+      interval._onTimeout = null;
+      vi.advanceTimersByTime(10);
+    }, 10);
+    vi.advanceTimersByTime(10);
+    expect({ timers: vi.getTimerCount(), hasRef: interval.hasRef(), destroyed: interval._destroyed }).toEqual({
+      timers: 0,
+      hasRef: false,
+      destroyed: true,
+    });
+  });
+
+  test("an interval that a nested run ended and the outer run arms again survives a collection", () => {
+    vi.useFakeTimers();
+    let fires = 0;
+    setInterval(function (this: any) {
+      if (++fires === 2) this._repeat = null;
+      if (fires !== 1) return;
+      this.refresh();
+      vi.advanceTimersByTime(10);
+      this._repeat = 10;
+    }, 10);
+    const rooted = heapStats().protectedObjectTypeCounts.Timeout;
+    vi.advanceTimersByTime(10);
+    Bun.gc(true);
+    expect(vi.getTimerCount()).toBe(1);
+    expect(heapStats().protectedObjectTypeCounts.Timeout).toBe(rooted);
+    vi.advanceTimersToNextTimer();
+    expect(fires).toBe(3);
+  });
+
+  test.concurrent("a timeout with _repeat fires again in its own callback", async () => {
+    const script = `
+      const { jest } = Bun.jest();
+      jest.useFakeTimers();
+      let fires = 0;
+      const t = setTimeout(() => { if (++fires === 1) { t.refresh(); jest.advanceTimersByTime(10); } }, 10);
+      t._repeat = 10;
+      jest.advanceTimersByTime(10);
+      console.log("fires:", fires, "timers:", jest.getTimerCount(), "destroyed:", t._destroyed);
+      jest.useRealTimers();`;
+    const stdout = "fires: 2 timers: 1 destroyed: false\n";
+    expect(await run(["-e", script])).toEqual({ stdout, stderr: "", exitCode: 0, signalCode: null });
+  });
+});
+
+// 35 s in a debug build. The order itself is also a unit test in EventLoopTimer.rs.
+test.skipIf(isDebug || isASAN)("equal deadlines keep their order across 2 ** 23 timers armed in between", () => {
+  vi.useFakeTimers();
+  const order: string[] = [];
+  setTimeout(() => order.push("first"), 1000);
+  const other = setTimeout(() => {}, 5000);
+  for (let i = 0; i < 2 ** 23; i++) other.refresh();
+  setTimeout(() => order.push("second"), 1000);
+  vi.advanceTimersByTime(1000);
+  expect(order).toEqual(["first", "second"]);
 });
 
 test("useRealTimers() called from a timer callback isn't undone when the advance completes", () => {
@@ -1011,15 +1074,14 @@ describe("performance.now() mocking", () => {
     vi.useFakeTimers();
     const initialFakeTime = performance.now();
     expect(initialFakeTime).toBe(0);
-    vi.advanceTimersByTime(1000);
-    const advancedFakeTime = performance.now();
-    expect(advancedFakeTime).toBe(1000);
+    vi.advanceTimersByTime(3_600_000);
+    expect(performance.now()).toBe(3_600_000);
 
     vi.useRealTimers();
 
-    // After disabling fake timers, performance.now() should return real time
     const realNow = performance.now();
-    expect(realNow - initialRealTime).toBeLessThan(100);
+    expect(realNow).toBeGreaterThanOrEqual(initialRealTime);
+    expect(realNow).toBeLessThan(initialRealTime + 60_000);
   });
 
   test("performance.now() advances with advanceTimersToNextTimer", () => {
@@ -2530,6 +2592,17 @@ describe("a faked setImmediate", () => {
     expect(fired).not.toHaveBeenCalled();
   });
 
+  test("ref() in its callback takes the ref", () => {
+    vi.useFakeTimers({ toFake: ["setImmediate"] });
+    let hasRef;
+    const immediate = setImmediate(() => {
+      hasRef = { afterUnref: immediate.unref().hasRef(), afterRef: immediate.ref().hasRef() };
+    });
+    vi.runAllTimers();
+    expect(hasRef).toEqual({ afterUnref: false, afterRef: true });
+    expect(immediate.hasRef()).toBe(false);
+  });
+
   test("useRealTimers() and clearAllTimers() drop it", () => {
     vi.useFakeTimers({ toFake: ["setImmediate"] });
     const immediates = [setImmediate(() => {}), setImmediate(() => {})];
@@ -2625,14 +2698,22 @@ describe("the timers of builtin modules stay real", () => {
 
 // "ws" is an npm package that Bun replaces, not a builtin module.
 describe("the timers of the ws package follow the fake clock", () => {
-  const url = (server: net.Server) => `ws://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  async function listen(onConnection: (socket: net.Socket) => void) {
+    const sockets: net.Socket[] = [];
+    const server = net.createServer(socket => onConnection(sockets[sockets.push(socket) - 1])).listen(0, "127.0.0.1");
+    // A socket that closes later queues ticks in a test that counts them.
+    onTestFinished(async () => {
+      const open = sockets.filter(socket => !socket.closed);
+      await Promise.all([once(server.close(), "close"), ...open.map(socket => once(socket.destroy(), "close"))]);
+    });
+    await once(server, "listening");
+    return `ws://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
 
   test("handshakeTimeout", async () => {
-    const server = net.createServer(() => {}).listen(0, "127.0.0.1");
-    onTestFinished(() => void server.close());
-    await once(server, "listening");
+    const url = await listen(() => {});
     vi.useFakeTimers();
-    const client = new WebSocket(url(server), { handshakeTimeout: 60_000 });
+    const client = new WebSocket(url, { handshakeTimeout: 60_000 });
     const failed = once(client, "error");
     vi.advanceTimersByTime(60_000);
     expect(await failed).toEqual([expect.objectContaining({ message: "Opening handshake has timed out" })]);
@@ -2640,22 +2721,18 @@ describe("the timers of the ws package follow the fake clock", () => {
 
   test("the wait for the peer's close frame", async () => {
     // Accepts the upgrade, then ignores every frame.
-    const server = net
-      .createServer(socket =>
-        socket.once("data", request => {
-          const key = /^sec-websocket-key: (.+)\r$/im.exec(request.toString())![1];
-          const accept = createHash("sha1")
-            .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
-            .digest("base64");
-          socket.write(
-            `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
-          );
-        }),
-      )
-      .listen(0, "127.0.0.1");
-    onTestFinished(() => void server.close());
-    await once(server, "listening");
-    const client = new WebSocket(url(server));
+    const url = await listen(socket =>
+      socket.once("data", request => {
+        const key = /^sec-websocket-key: (.+)\r$/im.exec(request.toString())![1];
+        const accept = createHash("sha1")
+          .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+          .digest("base64");
+        socket.write(
+          `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+        );
+      }),
+    );
+    const client = new WebSocket(url);
     await once(client, "open");
     vi.useFakeTimers();
     client.close();

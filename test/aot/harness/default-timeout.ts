@@ -12,7 +12,7 @@ import "./program-alone";
 
 /**
  * The least that scripts/runner.node.ts gives a case of a Bun with assertions (--timeout): a file that runs beside two others gets three times that.
- * A test file cannot read the flag. So under the runner no number is handed on that the flag covers, and what the runner gave holds.
+ * A file of a bucket cannot read the flag. So under the runner no number is handed on that the flag covers, and what the runner gave holds.
  */
 export const givenToABunWithAssertions = 270_000;
 
@@ -22,14 +22,18 @@ export const isGivenThatMuchByTheRunner = (variable: string | undefined, executa
 
 const isStartedByTheRunner = isGivenThatMuchByTheRunner(process.env.TEST_TMPDIR, process.execPath);
 
+/** The flag, where the runner starts a process for this file alone. It grows with the number of files that share the machine. */
+export const givenToThisFile = Number(process.env.TEST_CASE_TIMEOUT) || 0;
+
 /** Undefined: no limit is handed on, so that the flag of the runner holds. */
 export const atLeastWhatTheRunnerGave = (
   milliseconds: number,
   hasAssertions: boolean,
   byRunner = isStartedByTheRunner,
+  given = givenToThisFile,
 ) => {
-  if (!hasAssertions || milliseconds > givenToABunWithAssertions) return milliseconds;
-  return byRunner ? undefined : givenToABunWithAssertions;
+  if (!hasAssertions || milliseconds > givenToABunWithAssertions) return Math.max(milliseconds, given);
+  return byRunner ? undefined : Math.max(givenToABunWithAssertions, given);
 };
 
 /**
@@ -41,23 +45,22 @@ export function raisingLimits<T extends object>(
   hasAssertions: boolean,
   owner?: object,
   byRunner = isStartedByTheRunner,
+  given = givenToThisFile,
 ): T {
-  if (!hasAssertions) return registers;
+  if (!hasAssertions && !given) return registers;
   return new Proxy(registers, {
     apply(target, _, operands) {
-      const raised = operands.filter((operand, index) => {
-        if (index === 0 || typeof operand !== "number") return true;
-        return atLeastWhatTheRunnerGave(operand, true, byRunner) !== undefined;
-      });
-      const limits = raised.map((operand, index) =>
-        index > 0 && typeof operand === "number" ? atLeastWhatTheRunnerGave(operand, true, byRunner) : operand,
+      const limits = operands.flatMap((operand, index) =>
+        index > 0 && typeof operand === "number"
+          ? (atLeastWhatTheRunnerGave(operand, hasAssertions, byRunner, given) ?? [])
+          : [operand],
       );
       const result = Reflect.apply(target as Function, owner, limits);
-      return typeof result === "function" ? raisingLimits(result, true, undefined, byRunner) : result;
+      return typeof result === "function" ? raisingLimits(result, hasAssertions, undefined, byRunner, given) : result;
     },
     get(target, name) {
       const value = Reflect.get(target, name, target);
-      return typeof value === "function" ? raisingLimits(value, true, target, byRunner) : value;
+      return typeof value === "function" ? raisingLimits(value, hasAssertions, target, byRunner, given) : value;
     },
   });
 }

@@ -2,9 +2,8 @@
 
 // Rust only compiles a `.rs` file if it is reachable via a `mod` declaration —
 // `#[no_mangle]` alone does NOT make an orphaned file link. Every Windows-only
-// sibling (`uv_signal_handle_windows`, `win_watcher`) must have a
-// `#[cfg(windows)] pub mod` entry here or its C-ABI exports will be missing at
-// link time.
+// sibling must have a `#[cfg(windows)] mod` entry here or its C-ABI exports
+// will be missing at link time.
 
 // ─── compiling submodules ─────────────────────────────────────────────────
 #[path = "node/assert/myers_diff.rs"]
@@ -16,7 +15,7 @@ pub(crate) mod assert {
 #[path = "node/types.rs"]
 pub(crate) mod types;
 pub(crate) use types::{
-    BlobOrStringOrBuffer, Dirent, Encoding, FileBlobs, PathLike, PathOrBlob, PathOrFileDescriptor,
+    BlobOrStringOrBuffer, Dirent, Encoding, PathLike, PathOrBlob, PathOrFileDescriptor,
     StringObjects, StringOrBuffer, ThreadIsolated,
 };
 
@@ -25,11 +24,17 @@ pub(crate) mod path;
 
 #[path = "node/node_os.rs"]
 pub(crate) mod os;
+#[cfg(windows)]
+#[path = "node/node_os_windows.rs"]
+mod os_windows;
 
 #[path = "node/node_process.rs"]
 pub(crate) mod process;
 // codegen (`generated_js2native.rs`) addresses this by its file-stem name.
 pub(crate) use process as node_process;
+#[cfg(windows)]
+#[path = "node/node_process_windows.rs"]
+mod process_windows;
 
 #[path = "node/node_crypto_binding.rs"]
 pub(crate) mod crypto;
@@ -49,9 +54,6 @@ pub(crate) mod statfs;
 #[path = "node/time_like.rs"]
 pub(crate) mod time_like;
 
-#[path = "node/dir_iterator.rs"]
-pub(crate) mod dir_iterator;
-
 #[path = "node/node_fs_constant.rs"]
 pub(crate) mod node_fs_constant;
 
@@ -67,7 +69,7 @@ pub(crate) mod util {
 }
 pub(crate) use util::validators;
 
-// `crate::node::dirent::Kind` shim for dir_iterator.rs / node_fs.rs —
+// `crate::node::dirent::Kind` shim for node_fs.rs —
 // callers reach `.Kind` through `Dirent`. Rust can't hang an associated
 // module off a struct re-export, so expose a tiny module mirroring that shape.
 pub(crate) mod dirent {
@@ -80,15 +82,6 @@ pub(crate) mod fs;
 // fs.watch() / fs.watchFile() backends — declared here so `fs::watch` /
 // `fs::watch_file` can reach the real `Arguments` / `FSWatcher` /
 // `StatWatcher` types instead of opaque local stand-ins.
-#[cfg(not(windows))]
-#[path = "node/path_watcher.rs"]
-pub(crate) mod path_watcher;
-#[cfg(windows)]
-#[path = "node/win_watcher.rs"]
-pub(crate) mod win_watcher;
-// Force-references `Bun__UVSignalHandle__init` / `Bun__UVSignalHandle__close`
-// for C++ (`src/jsc/bindings/BunProcess.cpp`). Must be `mod`-declared or the
-// `#[no_mangle]` exports are never compiled into the binary.
 #[path = "node/memory_pressure.rs"]
 pub(crate) mod memory_pressure;
 #[path = "node/node_fs_binding.rs"]
@@ -97,9 +90,12 @@ pub(crate) mod node_fs_binding;
 pub(crate) mod node_fs_stat_watcher;
 #[path = "node/node_fs_watcher.rs"]
 pub(crate) mod node_fs_watcher;
+#[cfg(not(windows))]
+#[path = "node/path_watcher.rs"]
+pub(crate) mod path_watcher;
 #[cfg(windows)]
-#[path = "node/uv_signal_handle_windows.rs"]
-pub(crate) mod uv_signal_handle_windows;
+#[path = "node/win_watcher.rs"]
+pub(crate) mod win_watcher;
 
 #[path = "node/buffer.rs"]
 pub(crate) mod buffer;
@@ -122,6 +118,9 @@ pub(crate) mod quic;
 #[path = "node/node_http_binding.rs"]
 pub(crate) mod node_http_binding;
 
+#[path = "node/node_http_parser.rs"]
+pub(crate) mod node_http_parser;
+
 #[path = "node/node_util_binding.rs"]
 pub(crate) mod node_util_binding;
 
@@ -130,6 +129,9 @@ pub(crate) mod node_assert;
 
 #[path = "node/node_assert_binding.rs"]
 pub(crate) mod node_assert_binding;
+
+#[path = "node/node_zip_binding.rs"]
+pub(crate) mod node_zip_binding;
 
 #[path = "node/node_zlib_binding.rs"]
 pub(crate) mod node_zlib_binding;
@@ -151,15 +153,3 @@ pub(crate) mod zlib {
     pub(crate) use super::native_zlib_impl as native_zlib;
     pub(crate) use super::native_zstd_impl as native_zstd;
 }
-
-// ─── submodule re-exports ─────────────────────────────────────────────────
-
-#[cfg(unix)]
-pub(crate) type uid_t = libc::uid_t;
-#[cfg(not(unix))]
-pub(crate) type uid_t = bun_sys::windows::libuv::uv_uid_t;
-
-#[cfg(unix)]
-pub(crate) type gid_t = libc::gid_t;
-#[cfg(not(unix))]
-pub(crate) type gid_t = bun_sys::windows::libuv::uv_gid_t;

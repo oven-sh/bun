@@ -1,12 +1,21 @@
+use std::borrow::Cow;
+
 use bun_options_types::aot_options::AotOptions;
+use bun_sema::atom::Interner;
+use bun_sema::bind::{BindOptions, RuntimeBindOptions, bind};
+use bun_sema::hir::FnId;
+use bun_sema::program::FileId;
+use bun_sema::session::Session;
+use bun_sema_parser::{CompileParseOptions, parse_for_compile};
 use bun_trim::{UsedFeatures, UsedLocales};
 
-use super::{ModuleOrigin, ModuleSource, ReportInput, SourceTexts};
+use super::{Links, ModuleOrigin, ModuleSource, Outline, ReportInput, SourceTexts};
 use crate::engine::testing::ResultRecords;
 use crate::engine::{
     FunctionNameRecord, LayoutNameRecord, Position, SourceLocation, TextRange, Witness,
 };
-use crate::ir::ids::{ABSENT_WORD, ModuleId};
+use crate::ir::ids::{ABSENT_WORD, FunctionId, ModuleId};
+use crate::ir::parallel::run_serially;
 use crate::statistics::Statistics;
 
 pub(super) const PROGRAM: u32 = 0;
@@ -25,7 +34,12 @@ const DEPENDENCY_PATH: &[u8] = b"node_modules/b/b.js";
 const DEPENDENCY_TEXT: &[u8] = b"module.exports = {};\n";
 const RUNTIME_PATH: &[u8] = b"node:fs";
 
-const FUNCTIONS: [(u32, u32, &[u8]); 2] = [(0, PROGRAM, b"double"), (1, RUNTIME, b"readFile")];
+pub(super) const BODY_OF_PROGRAM: u32 = 2;
+const FUNCTIONS: [(u32, u32, &[u8]); 3] = [
+    (0, PROGRAM, b"double"),
+    (1, RUNTIME, b"readFile"),
+    (BODY_OF_PROGRAM, PROGRAM, b""),
+];
 const LAYOUTS: [(u32, &[u8]); 2] = [(0, b"Item"), (1, b"Order")];
 
 pub(super) fn location(module: u32, position: u32) -> SourceLocation {
@@ -52,11 +66,93 @@ fn source(path: &[u8], text: &[u8], origin: ModuleOrigin) -> Option<ModuleSource
 }
 
 fn texts() -> SourceTexts {
-    SourceTexts::new(vec![
+    let mut texts = SourceTexts::new(vec![
         source(PROGRAM_PATH, PROGRAM_TEXT, ModuleOrigin::Program),
-        source(DEPENDENCY_PATH, DEPENDENCY_TEXT, ModuleOrigin::Dependency),
+        source(DEPENDENCY_PATH, DEPENDENCY_TEXT, ModuleOrigin::Dependency)
+            .map(|source| source.with_package_name(Some(Box::from(*b"b")))),
         source(RUNTIME_PATH, b"", ModuleOrigin::Runtime),
-    ])
+    ]);
+    texts.set_module_bodies(vec![FunctionId::from_word(BODY_OF_PROGRAM)]);
+    let module = |module| Some(ModuleId::from_word(module));
+    let classes = [
+        (&b"Item"[..], module(PROGRAM)),
+        (b"Order", module(RUNTIME)),
+        (b"Order", module(DEPENDENCY)),
+        (b"Response", module(RUNTIME)),
+        (b"Window", None),
+        (b"", module(RUNTIME)),
+    ];
+    for (name, module) in classes {
+        texts.add_layout(name, module, [&b"size"[..]].into_iter());
+    }
+    let outlines = unlinked_outlines_of(&[PROGRAM_TEXT, DEPENDENCY_TEXT], &[]);
+    texts.set_outlines(outlines, &run_serially);
+    texts
+}
+
+/// A place has a `$` at the start of its name, or a `^` in front of it, which isn't part of the text.
+pub(super) fn text_and_places(marked: &str) -> (String, Vec<u32>) {
+    let (mut text, mut places) = (String::new(), Vec::new());
+    for character in marked.chars() {
+        if matches!(character, '$' | '^') {
+            places.push(text.len() as u32);
+        }
+        if character != '^' {
+            text.push(character);
+        }
+    }
+    (text, places)
+}
+
+pub(super) fn outline_of(text: impl AsRef<[u8]>, inner_modules: &[FnId]) -> Outline {
+    let mut outlines = unlinked_outlines_of(&[text.as_ref()], inner_modules);
+    Outline::link(&mut outlines, &run_serially);
+    outlines.remove(0).expect("an outline")
+}
+
+/// The first text is the program's, and the others are in packages.
+pub(super) fn unlinked_outlines_of(
+    texts: &[&[u8]],
+    inner_modules: &[FnId],
+) -> Vec<Option<Outline>> {
+    let session = Session::new();
+    let atoms = Interner::new_in(&session);
+    let options = CompileParseOptions {
+        path: b"/p/a.ts",
+        script_kind: None,
+        experimental_decorators: false,
+        every_file_is_a_module: true,
+        reads_jsdoc: false,
+        ignores_pure_comments: false,
+        accepts_legacy_octal: false,
+    };
+    let outline_of = |(file, &text): (u32, &&[u8])| {
+        let mut hir = parse_for_compile(session.arena(), &options, text, &atoms);
+        hir.text = Cow::Owned(text.into());
+        let runtime = RuntimeBindOptions {
+            jsx_factory_root: None,
+            jsx_fragment_root: None,
+            jsx_paths: [None; 2],
+            emits_decorator_metadata: false,
+            hoists_top_level_variables: false,
+            object_prototype_takes_names: false,
+        };
+        let options = BindOptions {
+            runtime: Some(runtime),
+            ..BindOptions::default()
+        };
+        let bound = bind(&hir, options, &atoms, session.arena());
+        let links = Links {
+            file: FileId(file),
+            is_in_program: file == 0,
+            inner_modules,
+            export_behind_import: &|_| None,
+            export_behind_member: &|_| None,
+            exports_read_from_object: &[],
+        };
+        Some(Outline::of(&hir, &bound, &links))
+    };
+    (0..).zip(texts).map(outline_of).collect()
 }
 
 fn append_name(text: &mut Vec<u8>, name: &[u8]) -> TextRange {
@@ -78,12 +174,18 @@ impl<'a> ReportFixture<'a> {
         ReportFixture {
             records,
             statistics: Statistics::default(),
-            options: AotOptions::default(),
+            // The thread pool has no threads in a unit test.
+            options: AotOptions {
+                thread_count: std::num::NonZero::new(1),
+                ..AotOptions::default()
+            },
             used_features: UsedFeatures {
                 features: Vec::new(),
                 causes: Vec::new(),
                 locales: UsedLocales::Listed(Vec::new()),
                 starts_workers_from_unseen_code: false,
+                names_bun_build: false,
+                can_reach_test_runner: false,
             },
         }
     }

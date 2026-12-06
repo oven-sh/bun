@@ -12,18 +12,15 @@ use core::cell::Cell;
 use core::ffi::c_void;
 
 use bun_io::Closer;
-#[cfg(windows)]
-use bun_io::pipe_reader::WindowsFlags as ReaderFlags;
-use bun_io::{BufferedReader, FileType, ReadState};
-#[cfg(unix)]
-use bun_io::{FilePollFlag, PosixFlags as ReaderFlags};
+use bun_io::pipe_reader::ReaderFlags;
+use bun_io::{BufferedReader, FileType, IoEvent, Owner, PollTag, ReadResult, ReadState};
 use bun_jsc::JsCell;
 use bun_ptr::RefPtr;
-use bun_sys::{self as sys, Fd};
+use bun_sys::{self as sys, Fd, File, MaybeOwnedFile};
 use bun_uws::{AnyResponse, WriteResult};
 
-use crate::server::jsc::{EventLoopHandle, VirtualMachine};
-use crate::server::{DirectoryRoute, FileRoute};
+use crate::server::jsc::VirtualMachine;
+use crate::server::{DirectoryRoute, FileRoute, PendingRequest};
 
 bun_output::declare_scope!(FileResponseStream, hidden);
 
@@ -31,24 +28,20 @@ bun_output::declare_scope!(FileResponseStream, hidden);
 pub(crate) struct FileResponseStream {
     ref_count: Cell<u32>,
     resp: Cell<AnyResponse>,
-    // LIFETIMES.tsv: `&'static VirtualMachine`. `BackRef` keeps the struct
-    // `'static` for the uWS callback userdata slot while giving safe `Deref`.
-    vm: Cell<bun_ptr::BackRef<VirtualMachine>>,
-    /// Typed enum mirror of `vm.event_loop()` for the io-layer FilePoll vtable
-    /// (`bun_io::EventLoopHandle` wraps `*const EventLoopHandle`).
-    event_loop_handle: Cell<EventLoopHandle>,
-    fd: Cell<Fd>,
-    auto_close: Cell<bool>,
-    idle_timeout: Cell<u8>,
+    event_loop: bun_io::EventLoopCtx,
+    reader: BufferedReader,
+    /// After `reader`, whose poll goes first.
+    fd: StreamFd,
 
     /// Taken by whichever of complete / abort / error fires first.
     owner: Cell<Option<StreamOwner>>,
 
     mode: Cell<Mode>,
-    reader: JsCell<BufferedReader>,
     sendfile: JsCell<Sendfile>,
 
     state: Cell<State>,
+    /// For the uWS callbacks and the reader, until `finish()`.
+    self_ref: JsCell<Option<RefPtr<Self>>>,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
@@ -90,16 +83,40 @@ bitflags::bitflags! {
     #[repr(transparent)]
     struct State: u8 {
         const RESPONSE_DONE = 1 << 0;
-        const FINISHED      = 1 << 1;
-        const ERRORED       = 1 << 2;
-        const RESP_DETACHED = 1 << 3;
-        const READ_REF_HELD = 1 << 4;
+        const ERRORED       = 1 << 1;
+        const RESP_DETACHED = 1 << 2;
+    }
+}
+
+/// The descriptor that a response is read from.
+pub(crate) struct StreamFd(MaybeOwnedFile);
+
+impl StreamFd {
+    pub(crate) fn borrowed(fd: Fd) -> Self {
+        Self(MaybeOwnedFile::Borrowed(fd))
+    }
+
+    pub(crate) fn get(&self) -> Fd {
+        self.0.fd()
+    }
+}
+
+impl From<File> for StreamFd {
+    fn from(file: File) -> Self {
+        Self(file.into())
+    }
+}
+
+impl Drop for StreamFd {
+    fn drop(&mut self) {
+        if let MaybeOwnedFile::Owned(file) = core::mem::take(&mut self.0) {
+            Closer::close(file);
+        }
     }
 }
 
 pub(crate) struct StartOptions {
-    pub fd: Fd,
-    pub auto_close: bool,
+    pub fd: StreamFd,
     pub resp: AnyResponse,
     pub vm: bun_ptr::BackRef<VirtualMachine>,
     pub file_type: FileType,
@@ -109,17 +126,15 @@ pub(crate) struct StartOptions {
     /// Maximum bytes to send; `None` reads to EOF. For regular files this
     /// should be `stat.size - offset` (after Range/slice clamping).
     pub length: Option<u64>,
-    pub idle_timeout: u8,
     pub owner: StreamOwner,
 }
 
 /// Who hears about the end of the stream. Exactly one of complete / abort /
 /// error is delivered, exactly once.
 pub(crate) enum StreamOwner {
-    /// The ref `FileRoute::on` took for this response; released on delivery.
-    FileRoute(RefPtr<FileRoute>),
-    /// Likewise for `DirectoryRoute::on`.
-    DirectoryRoute(RefPtr<DirectoryRoute>),
+    /// A reload can remove the route from the route table meanwhile.
+    FileRoute(PendingRequest<RefPtr<FileRoute>>),
+    DirectoryRoute(PendingRequest<RefPtr<DirectoryRoute>>),
     Ctx {
         ctx: *mut c_void,
         on_complete: fn(*mut c_void, AnyResponse),
@@ -139,8 +154,8 @@ enum StreamEnd {
 impl StreamOwner {
     fn deliver(self, resp: AnyResponse, end: StreamEnd) {
         match self {
-            StreamOwner::FileRoute(route) => route.on_response_complete(resp),
-            StreamOwner::DirectoryRoute(route) => route.on_response_complete(resp),
+            StreamOwner::FileRoute(route) => drop(route),
+            StreamOwner::DirectoryRoute(route) => drop(route),
             StreamOwner::Ctx {
                 ctx,
                 on_complete,
@@ -159,37 +174,32 @@ impl FileResponseStream {
     pub(crate) fn start(opts: StartOptions) {
         let use_sendfile = can_sendfile(opts.resp, opts.file_type, opts.length);
 
-        // Heap-allocate; the raw pointer is handed to uWS callbacks and freed
-        // via `heap::take` in `deref()` when the intrusive refcount hits 0.
-        let this: *mut FileResponseStream =
-            bun_core::heap::into_raw(Box::new(FileResponseStream {
-                ref_count: Cell::new(1),
-                resp: Cell::new(opts.resp),
-                vm: Cell::new(opts.vm),
-                event_loop_handle: Cell::new(EventLoopHandle::init(
-                    opts.vm.event_loop().cast::<()>(),
-                )),
-                fd: Cell::new(opts.fd),
-                auto_close: Cell::new(opts.auto_close),
-                idle_timeout: Cell::new(opts.idle_timeout),
-                owner: Cell::new(Some(opts.owner)),
-                mode: Cell::new(if use_sendfile {
-                    Mode::Sendfile
-                } else {
-                    Mode::Reader
-                }),
-                reader: JsCell::new(BufferedReader::init::<FileResponseStream>()),
-                sendfile: JsCell::new(Sendfile::default()),
-                state: Cell::new(State::default()),
-            }));
-        // SAFETY: `this` is the live allocation above; the guard's ref defers
-        // any free until after `this_ref` is dead at the end of this frame.
-        let _guard = unsafe { RefPtr::init_ref(this) };
-        // SAFETY: `this` is live for at least as long as `_guard`.
-        let this_ref = unsafe { &*this };
+        let owned = RefPtr::new(FileResponseStream {
+            ref_count: Cell::new(1),
+            resp: Cell::new(opts.resp),
+            event_loop: opts.vm.loop_ctx(),
+            fd: opts.fd,
+            owner: Cell::new(Some(opts.owner)),
+            mode: Cell::new(if use_sendfile {
+                Mode::Sendfile
+            } else {
+                Mode::Reader
+            }),
+            reader: BufferedReader::init(),
+            sendfile: JsCell::new(Sendfile::default()),
+            state: Cell::new(State::default()),
+            self_ref: JsCell::new(None),
+        });
+        owned.self_ref.set(Some(owned.clone()));
+        let this = owned.as_ptr();
+        let this_ref: &Self = &owned;
 
         let resp = this_ref.resp.get();
-        resp.timeout(opts.idle_timeout);
+        // Arm without storing a value: `server.timeout()` may have set one, and sendfile(2) makes no uWS write that would arm it.
+        resp.reset_timeout();
+        if opts.length.is_some() {
+            resp.mark_fixed_length_file_body();
+        }
         resp.on_aborted(
             |p: *mut FileResponseStream, r| {
                 // SAFETY: uWS hands back the userdata pointer set below; the
@@ -223,65 +233,72 @@ impl FileResponseStream {
             return;
         }
 
-        // BufferedReader path
-        this_ref.reader.with_mut(|reader| {
-            reader.flags.remove(ReaderFlags::CLOSE_HANDLE); // we own fd via auto_close
-            reader.flags.set(ReaderFlags::POLLABLE, opts.pollable);
-            reader
-                .flags
-                .set(ReaderFlags::NONBLOCKING, opts.file_type != FileType::File);
-            #[cfg(unix)]
-            if opts.file_type == FileType::Socket {
-                reader.flags.insert(ReaderFlags::SOCKET);
-            }
-            // The reader reports the end of the body as EOF, so `on_read_chunk` ends the response there like at a real EOF.
-            reader.set_limit(opts.length.map(|len| len as usize));
-            reader.set_parent(this.cast::<c_void>());
-        });
-
-        // SAFETY: `start()`/`start_file_offset()` re-enter this object through
-        // the parent pointer (`loop_`/`event_loop`), so no cell borrow spans them.
-        let reader = this_ref.reader_mut();
-        let start_result = if opts.offset > 0 {
-            reader.start_file_offset(opts.fd, opts.pollable, opts.offset as usize)
-        } else {
-            reader.start(opts.fd, opts.pollable)
-        };
-        if let Err(err) = start_result {
-            this_ref.fail_with(err);
-            return;
-        }
-
-        // SAFETY: as above — `update_ref` re-enters `event_loop` through the parent pointer.
-        this_ref.reader_mut().update_ref(true);
-
-        #[cfg(unix)]
-        if let Some(poll) = this_ref.reader.get().handle.get_poll() {
-            if this_ref
-                .reader
-                .get()
-                .flags
-                .contains(ReaderFlags::NONBLOCKING)
-            {
-                poll.set_flag(FilePollFlag::Nonblocking);
-            }
-            match opts.file_type {
-                FileType::Socket => poll.set_flag(FilePollFlag::Socket),
-                FileType::NonblockingPipe | FileType::Pipe => poll.set_flag(FilePollFlag::Fifo),
-                FileType::File => {}
-            }
-        }
-
-        // hold a ref for the in-flight read; released in on_reader_done/on_reader_error
-        this_ref.hold_read_ref();
-        // SAFETY: `reader` is live for the stream's lifetime; `read` is the
-        // raw re-entrancy-safe entry (its dispatch runs user JS).
-        unsafe { BufferedReader::read(this_ref.reader.as_ptr()) };
+        // The caller's fd can be at any position, so read its file at `offset` even when that's 0.
+        let positional =
+            opts.offset > 0 || (!this_ref.fd.0.is_owned() && opts.file_type == FileType::File);
+        this_ref.start_reader(
+            opts.file_type,
+            opts.pollable,
+            positional.then_some(opts.offset),
+            opts.length,
+        );
     }
 
-    #[inline]
-    fn as_ptr(&self) -> *mut Self {
-        std::ptr::from_ref(self).cast_mut()
+    /// Reads with `pread` from `offset`, or with `read` from the fd's position if `None`.
+    fn start_reader(
+        &self,
+        file_type: FileType,
+        pollable: bool,
+        offset: Option<u64>,
+        length: Option<u64>,
+    ) {
+        let Some(this) = self.self_ref.get().as_ref().map(RefPtr::as_ptr) else {
+            return;
+        };
+        let reader = &self.reader;
+        reader.update_flags(|f| {
+            f.set(ReaderFlags::POLLABLE, pollable);
+            f.set(ReaderFlags::NONBLOCKING, file_type != FileType::File);
+            f.set(ReaderFlags::SOCKET, file_type == FileType::Socket);
+        });
+        // The reader reports the end of the body as EOF, so `on_read_chunk` ends the response there like at a real EOF.
+        reader.set_limit(length.map(|len| len as usize));
+        let owner = Owner::new(PollTag::FileResponseStream, this.cast());
+        // SAFETY: `owner` points to the heap allocation that holds this reader.
+        unsafe { reader.set_owner(owner) };
+
+        let event_loop = self.event_loop;
+        let fd = MaybeOwnedFile::Borrowed(self.fd.get());
+        let start_result = match offset {
+            Some(offset) => reader.start_file_offset(event_loop, fd, pollable, offset as usize),
+            None => reader.start(event_loop, fd, pollable),
+        };
+        match start_result {
+            Ok(result) => self.on_read_result(result),
+            Err(err) => return self.fail_with(err),
+        }
+
+        reader.update_ref(true);
+
+        self.read(None);
+    }
+
+    fn arm_on_writable(&self) {
+        // Not a pointer made from `self`: the callback's guard may free through it.
+        let Some(this) = self.self_ref.get() else {
+            return;
+        };
+        self.resp.get().on_writable(
+            |p: *mut FileResponseStream, off, r| {
+                // SAFETY: uWS hands back the userdata pointer set below; the
+                // guard keeps `*p` alive across the handler.
+                unsafe {
+                    let _guard = RefPtr::init_ref(p);
+                    (*p).on_writable(off, r)
+                }
+            },
+            this.as_ptr(),
+        );
     }
 
     #[inline]
@@ -297,14 +314,13 @@ impl FileResponseStream {
 
     // ───────────────────────── reader backend ─────────────────────────
 
-    #[allow(
-        clippy::mut_from_ref,
-        reason = "reader is a separate cell payload; see doc"
-    )]
-    fn reader_mut(&self) -> &mut BufferedReader {
-        // SAFETY: `reader` is live for the stream's lifetime; the io crate's
-        // re-entrancy contract (see doc) covers the nested call.
-        unsafe { &mut *self.reader.as_ptr() }
+    pub(crate) fn read(&self, event: Option<IoEvent>) {
+        let result = self
+            .reader
+            .read_chunks(self.event_loop, event, |chunk, state| {
+                self.on_read_chunk(&chunk, state)
+            });
+        self.on_read_result(result);
     }
 
     fn on_read_chunk(&self, chunk: &[u8], state: ReadState) -> bool {
@@ -313,70 +329,31 @@ impl FileResponseStream {
         }
 
         let resp = self.resp.get();
-        resp.timeout(self.idle_timeout.get());
 
         if state == ReadState::Eof {
             self.insert_state(State::RESPONSE_DONE);
             self.detach_resp();
-            resp.end(chunk, resp.should_close_connection());
+            resp.end(chunk, self.should_close_connection());
             self.deliver(resp, StreamEnd::Complete);
             return false;
         }
 
         match resp.write(chunk) {
             WriteResult::Backpressure(_) => {
-                // release the read ref; on_writable re-takes it. Adopts the ref
-                // taken before `reader.read()` — no fresh `ref_()` here.
-                let _guard2 = self.take_read_ref();
-                resp.on_writable(
-                    |p: *mut FileResponseStream, off, r| {
-                        // SAFETY: uWS hands back the userdata pointer set below;
-                        // the guard keeps `*p` alive across the handler.
-                        unsafe {
-                            let _guard = RefPtr::init_ref(p);
-                            (*p).on_writable(off, r)
-                        }
-                    },
-                    self.as_ptr(),
-                );
-                // SAFETY: reader entry point; `pause()` does not call back into
-                // this object.
-                self.reader_mut().pause();
+                self.arm_on_writable();
+                self.reader.pause();
                 false
             }
             WriteResult::WantMore(_) => true,
         }
     }
 
-    pub(crate) fn on_reader_done(&self) {
-        // Adopts the in-flight read ref taken before `reader.read()`.
-        let _guard = self.take_read_ref();
-        self.finish();
-    }
-
-    fn on_reader_error(&self, err: sys::Error) {
-        // Adopts the in-flight read ref taken before `reader.read()`.
-        let _guard = self.take_read_ref();
-        self.fail_with(err);
-    }
-
-    fn hold_read_ref(&self) {
-        if self.state.get().contains(State::READ_REF_HELD) {
-            return;
+    fn on_read_result(&self, result: ReadResult) {
+        match result {
+            ReadResult::Pending => {}
+            ReadResult::Done => self.finish(),
+            ReadResult::Err(err) => self.fail_with(err),
         }
-        self.insert_state(State::READ_REF_HELD);
-        self.ref_();
-    }
-
-    fn take_read_ref(&self) -> Option<RefPtr<Self>> {
-        if !self.state.get().contains(State::READ_REF_HELD) {
-            return None;
-        }
-        self.state
-            .set(self.state.get().difference(State::READ_REF_HELD));
-        // SAFETY: `self` is the live intrusive allocation; `READ_REF_HELD`
-        // witnesses exactly one outstanding ref taken in `hold_read_ref`.
-        Some(unsafe { RefPtr::from_raw(self.as_ptr()) })
     }
 
     fn on_writable(&self, _: u64, _: AnyResponse) -> bool {
@@ -386,18 +363,13 @@ impl FileResponseStream {
             return self.on_sendfile();
         }
 
-        if self.reader.get().is_done() {
+        if self.reader.is_done() {
             self.finish();
             return true;
         }
-        self.resp.get().timeout(self.idle_timeout.get());
-        self.hold_read_ref();
         // A paused POSIX reader ignores `read()`.
-        self.reader_mut().unpause();
-        // SAFETY: `read()` dispatches `on_read_chunk`/`on_reader_done` back
-        // into this object through the parent pointer, so no cell borrow
-        // spans it.
-        unsafe { BufferedReader::read(self.reader.as_ptr()) };
+        self.on_read_result(self.reader.unpause());
+        self.read(None);
         true
     }
 
@@ -461,6 +433,13 @@ impl FileResponseStream {
                 }
                 sys::E::EINTR => continue,
                 sys::E::EAGAIN => return self.arm_sendfile_writable(),
+                // The kernel, a seccomp filter or the file's filesystem doesn't allow sendfile(2).
+                sys::E::EINVAL | sys::E::ENOSYS | sys::E::ENOTSUP | sys::E::EPERM => {
+                    self.mode.set(Mode::Reader);
+                    let sf = self.sendfile.get();
+                    self.start_reader(FileType::File, false, Some(sf.offset), Some(sf.remain));
+                    return true;
+                }
                 _ => {
                     self.fail_with(
                         sys::Error::from_code(errno, sys::Tag::sendfile).with_fd(self.fd.get()),
@@ -480,19 +459,9 @@ impl FileResponseStream {
         bun_output::scoped_log!(FileResponseStream, "armSendfileWritable");
         if !self.sendfile.get().has_set_on_writable {
             self.sendfile.with_mut(|sf| sf.has_set_on_writable = true);
-            self.resp.get().on_writable(
-                |p: *mut FileResponseStream, off, r| {
-                    // SAFETY: uWS hands back the userdata pointer set below; the
-                    // guard keeps `*p` alive across the handler.
-                    unsafe {
-                        let _guard = RefPtr::init_ref(p);
-                        (*p).on_writable(off, r)
-                    }
-                },
-                self.as_ptr(),
-            );
+            self.arm_on_writable();
         }
-        self.resp.get().mark_needs_more();
+        self.resp.get().request_writable();
         true
     }
 
@@ -505,7 +474,7 @@ impl FileResponseStream {
         self.insert_state(State::RESPONSE_DONE);
         self.detach_resp();
         let resp = self.resp.get();
-        resp.end_send_file(self.sendfile.get().offset, resp.should_close_connection());
+        resp.end_send_file(self.sendfile.get().offset, self.should_close_connection());
         self.deliver(resp, StreamEnd::Complete);
         // `end_send_file` bypasses every shouldCloseConnection() gate: it does
         // not go through internalEnd, and the onWritable gate is skipped
@@ -535,9 +504,20 @@ impl FileResponseStream {
         if !self.state.get().contains(State::RESPONSE_DONE) {
             self.insert_state(State::RESPONSE_DONE);
             self.detach_resp();
+            // An `abort` listener may close the fd, and epoll cannot remove a closed fd.
+            self.reader.release_handle();
             self.deliver(self.resp.get(), StreamEnd::Abort);
         }
         self.finish();
+    }
+
+    /// A file that ran out before `StartOptions::length` leaves the client waiting for the rest of its Content-Length, so close.
+    fn should_close_connection(&self) -> bool {
+        let ended_short = match self.mode.get() {
+            Mode::Reader => self.reader.is_below_limit(),
+            Mode::Sendfile => self.sendfile.get().remain > 0,
+        };
+        ended_short || self.resp.get().should_close_connection()
     }
 
     fn fail_with(&self, err: sys::Error) {
@@ -567,16 +547,12 @@ impl FileResponseStream {
         bun_output::scoped_log!(
             FileResponseStream,
             "finish (already={})",
-            self.state.get().contains(State::FINISHED)
+            self.self_ref.get().is_none()
         );
-        // If the request aborts before the reader gets its first byte, no reader callback will release this ref.
-        // On Windows, a pending uv read needs the stream alive and releases the ref itself.
-        #[cfg(unix)]
-        drop(self.take_read_ref());
-        if self.state.get().contains(State::FINISHED) {
+        // Never the last ref: every entry point that can reach here holds its own.
+        let Some(_self_ref) = self.self_ref.take() else {
             return;
-        }
-        self.insert_state(State::FINISHED);
+        };
 
         if !self.state.get().contains(State::RESPONSE_DONE) {
             self.insert_state(State::RESPONSE_DONE);
@@ -584,73 +560,8 @@ impl FileResponseStream {
             let resp = self.resp.get();
             // `end` writes a chunked body's final chunk, or `Content-Length: 0` if no
             // length was declared, and runs the uWS close check.
-            resp.end(b"", resp.should_close_connection());
+            resp.end(b"", self.should_close_connection());
             self.deliver(resp, StreamEnd::Complete);
-        }
-
-        // Release the owner ref from `heap::into_raw` in `start()`. Every entry
-        // point that can reach here holds its own ref, so the free lands on
-        // that guard's drop, not here.
-        // SAFETY: `self` is live and owns the ref; nothing touches `self` after.
-        unsafe { Self::deref(self.as_ptr()) };
-    }
-
-    fn event_loop(&self) -> EventLoopHandle {
-        EventLoopHandle::init(self.vm.get().event_loop().cast::<()>())
-    }
-
-    fn r#loop(&self) -> *mut bun_io::Loop {
-        #[cfg(windows)]
-        {
-            // SAFETY: `r#loop()` returns the live uws WindowsLoop; its `uv_loop`
-            // is set by C `us_create_loop` and valid for the loop's lifetime.
-            return unsafe { (*self.event_loop().r#loop()).uv_loop() };
-        }
-        #[cfg(not(windows))]
-        {
-            self.event_loop().r#loop()
-        }
-    }
-}
-
-// BufferedReader vtable parent.
-// `loop_` delegates to the inherent `r#loop()` which already does the
-// cfg(windows) `.uv_loop` projection. The read/done/error arms take a ref for
-// the duration of the handler since it can end in `finish()`.
-bun_io::impl_buffered_reader_parent! {
-    FileResponseStream for FileResponseStream;
-    feature = Serve;
-    has_on_read_chunk = true;
-    on_read_chunk   = |this, chunk, state| {
-        let _guard = RefPtr::init_ref(this);
-        (*this).on_read_chunk(&chunk, state)
-    };
-    on_reader_done  = |this| {
-        let _guard = RefPtr::init_ref(this);
-        (*this).on_reader_done()
-    };
-    on_reader_error = |this, err| {
-        let _guard = RefPtr::init_ref(this);
-        (*this).on_reader_error(err)
-    };
-    loop_           = |this| (*this).r#loop();
-    event_loop      = |this| (*this).event_loop_handle.get().as_event_loop_ctx();
-    // The reader still uses itself (embedded here) after dispatching the `on_reader_done` that releases the owning ref.
-    ref_            = |this| (*this).ref_();
-    deref           = |this| Self::deref(this);
-}
-
-impl Drop for FileResponseStream {
-    fn drop(&mut self) {
-        bun_output::scoped_log!(FileResponseStream, "deinit");
-        // `start()` cleared CLOSE_HANDLE, so the reader's `Drop` doesn't unregister the poll.
-        #[cfg(unix)]
-        self.reader_mut().handle.close_without_closing_fd();
-        if self.auto_close.get() {
-            #[cfg(windows)]
-            Closer::close(self.fd.get(), bun_sys::windows::libuv::Loop::get());
-            #[cfg(not(windows))]
-            Closer::close(self.fd.get(), ());
         }
     }
 }

@@ -15,7 +15,7 @@ pub(crate) use bun_sema::hir_from_data::{
 };
 pub(crate) use bun_sema::import_sites::{
     AutomaticJsx, ImportSite, ImportSiteKind, ImportSpecifier, JsxCallee, JsxImport, JsxImportSet,
-    JsxMode, ResolvedForm, ResolvedFrom, find_key_attribute, is_ignored_key, jsx_callee,
+    JsxMode, NamedPath, ResolvedForm, ResolvedFrom, find_key_attribute, is_ignored_key, jsx_callee,
     jsx_children, macro_callee,
 };
 pub(crate) use bun_sema::module_format::{CommonJsEvidence, DeclaredModuleType, ModuleFormat};
@@ -323,6 +323,7 @@ impl<'s> Workspace<'s> {
             experimental_decorators: source.experimental_decorators,
             every_file_is_a_module: false,
             reads_jsdoc: source.reads_jsdoc,
+            accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };
         let mut hir = parse_for_compile(self.arena, &options, source.text, &self.atoms);

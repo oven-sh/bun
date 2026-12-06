@@ -1,7 +1,7 @@
 // https://github.com/oven-sh/bun/issues/15734
 import { describe, expect, test } from "bun:test";
 import { writeFileSync } from "fs";
-import { bunEnv, bunExe, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, substDrive, tempDir } from "harness";
 import { join, sep } from "path";
 
 // `bun build --compile` copies + rewrites the whole bun binary (~1GB under
@@ -377,9 +377,39 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
       expect(await run(String(dir))).toEqual({ stdout: "a\n", stderr: "", code: 0 });
 
       // Both names are stored as U+FFFD.
-      // expect().rejects would wait in a nested event loop tick, which can drop the concurrent tests' pipe events.
       const error = await compile(String(dir), ["--asset", "./b"]).catch(error => error);
       expect(error?.message).toContain("collides");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!isWindows)(
+    "node:fs reads what is named with [dir] on a drive that stands for a directory",
+    async () => {
+      using dir = tempDir("bunfs-subst-drive", {
+        "w/src/index.ts": /* ts */ `
+          import fs from "node:fs";
+          import beside from "./beside.txt" with { type: "file" };
+          import above from "../above.txt" with { type: "file" };
+          const { path } = await import("../in-memory/path.js");
+          console.log(fs.readFileSync(beside, "utf8"), fs.readFileSync(above, "utf8"), fs.statSync(path).isFile());
+        `,
+        "w/src/beside.txt": "beside",
+        "w/above.txt": "above",
+      });
+      {
+        using drive = substDrive(String(dir));
+        const inMemory = join(drive.root, "w", "in-memory", "path.js");
+        await Bun.build({
+          entrypoints: [join(drive.root, "w", "src", "index.ts"), inMemory],
+          files: { [inMemory]: `export const { path } = import.meta;` },
+          root: join(drive.root, "w", "src"),
+          naming: { asset: "[dir]/[name].[ext]" },
+          splitting: true,
+          compile: { outfile: join(String(dir), "app") },
+        });
+      }
+      expect(await run(String(dir))).toEqual({ stdout: "beside above true\n", stderr: "", code: 0 });
     },
     TIMEOUT,
   );
@@ -405,6 +435,50 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
     TIMEOUT,
   );
 
+  test(
+    "embedded files are Bun.serve() routes",
+    async () => {
+      using dir = tempDir("bunfs-serve-route", {
+        "index.ts": /* ts */ `
+          import { embeddedFiles, file, serve } from "bun";
+          import asset from "./asset.txt" with { type: "file" };
+          import "./icon.ico" with { type: "file" };
+
+          const routes: Record<string, Blob> = { "/asset.txt": file(asset) };
+          for (const blob of embeddedFiles) {
+            // "icon-a1b2c3d4.ico" -> "/embedded/icon.ico"
+            routes["/embedded/" + blob.name.replace(/-[a-z0-9]+\\./, ".")] = blob;
+          }
+
+          using server = serve({
+            port: 0,
+            routes,
+            fetch: () => new Response("fallback", { status: 404 }),
+          });
+          for (const path of ["/asset.txt", "/embedded/asset.txt", "/embedded/icon.ico", "/missing"]) {
+            const res = await fetch(new URL(path, server.url));
+            console.log(path, res.status, res.headers.get("Content-Type"), JSON.stringify(await res.text()));
+          }
+        `,
+        "asset.txt": "embedded text",
+        "icon.ico": "not really an icon",
+      });
+      await compile(String(dir));
+      const { stdout, stderr, code } = await run(String(dir));
+      expect({ stdout: stdout.trim().split(/\r?\n/), stderr }).toEqual({
+        stdout: [
+          `/asset.txt 200 text/plain;charset=utf-8 "embedded text"`,
+          `/embedded/asset.txt 200 text/plain;charset=utf-8 "embedded text"`,
+          `/embedded/icon.ico 200 image/x-icon "not really an icon"`,
+          `/missing 404 text/plain;charset=utf-8 "fallback"`,
+        ],
+        stderr: "",
+      });
+      expect(code).toBe(0);
+    },
+    TIMEOUT,
+  );
+
   test.each([
     [["build", "./index.ts", "--asset", "./public"], "--asset requires --compile"],
     [
@@ -418,6 +492,10 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
           [
             ["build", "--compile", "./index.ts", "--outfile", "app", "--asset", "/dev/null"],
             "is not a regular file or directory",
+          ] as const,
+          [
+            ["build", "--compile", "./index.ts", "--outfile", "app", "--asset", "./public\\"],
+            "failed to read asset",
           ] as const,
         ]),
   ])(

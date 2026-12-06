@@ -28,7 +28,7 @@ impl Default for ObjectURLRegistry {
     }
 }
 
-/// Holds no VM-affine state: `blob.global_this` is null and `blob.name` is a
+/// Holds no VM-affine state: `blob.global_this` is `None` and `blob.name` is a
 /// shared impl (pre-hashed, never atomized in place), so dupes may clone it
 /// into any VM.
 pub(crate) struct Entry {
@@ -42,22 +42,15 @@ const _: fn() = || {
 
 impl Entry {
     pub(crate) fn init(blob: &Blob) -> Box<Entry> {
-        let blob = blob.dupe_with_content_type(true);
-        blob.global_this.set(core::ptr::null());
+        let blob = blob.dupe();
+        blob.global_this.set(None);
         blob.name.with_mut(|name| name.make_thread_shareable());
         Box::new(Entry { blob })
     }
 }
 
-impl Drop for Entry {
-    fn drop(&mut self) {
-        self.blob.deinit();
-        // The allocation itself is freed by the `Box<Entry>` drop.
-    }
-}
-
 impl ObjectURLRegistry {
-    pub(crate) fn register(&self, vm: &mut VirtualMachine, blob: &Blob) -> UUID {
+    pub(crate) fn register(&self, vm: &VirtualMachine, blob: &Blob) -> UUID {
         let uuid = vm.rare_data().next_uuid();
         let entry = Entry::init(blob);
 
@@ -78,8 +71,8 @@ impl ObjectURLRegistry {
         let uuid = uuid_from_pathname(pathname)?;
         let map = self.map.lock();
         let entry = map.get(&uuid.bytes)?;
-        let blob = entry.blob.dupe_with_content_type(true);
-        blob.global_this.set(global_object);
+        let blob = entry.blob.dupe();
+        blob.set_global_this(global_object);
         Some(blob)
     }
 
@@ -116,7 +109,7 @@ fn uuid_from_pathname(pathname: &[u8]) -> Option<UUID> {
 
 pub(crate) fn create_object_url(object: BlobOrBuildArtifact<'_>) -> bun_core::String {
     let registry = ObjectURLRegistry::singleton();
-    let uuid = registry.register(VirtualMachine::get().as_mut(), object.blob());
+    let uuid = registry.register(VirtualMachine::get(), object.blob());
     bun_core::String::create_format(format_args!("blob:{}", uuid))
 }
 

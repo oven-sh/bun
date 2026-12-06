@@ -12,8 +12,7 @@
 //! arena memory) and whether or not its author thought about teardown.
 //!
 //! Counting *is* holding the ticket: there is no separate register/finished
-//! call to forget. A ticket also carries which of the VM's loops its completion
-//! belongs on, and posting through it cannot fail — there is no "VM already
+//! call to forget. Posting through a ticket cannot fail — there is no "VM already
 //! gone" case for work that holds one.
 //!
 //! [`VmHandle`] is the uncounted form: what something that merely *refers* to a
@@ -33,7 +32,6 @@
 
 #[cfg(debug_assertions)]
 use core::panic::Location;
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -41,7 +39,9 @@ use bun_threading::{Condvar, Guarded};
 
 use crate::event_loop::EventLoop;
 use crate::virtual_machine::VirtualMachine;
-use bun_event_loop::ConcurrentTask::ConcurrentTask as ConcurrentTaskItem;
+use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
+use bun_event_loop::ConcurrentTask::{ConcurrentTask as ConcurrentTaskItem, OwnedConcurrentTask};
+use bun_event_loop::{BoxedTask, EventLoopTask, TaskTag, Taskable};
 
 pub use bun_event_loop::Posted;
 
@@ -63,21 +63,6 @@ enum State {
     /// No ticket is outstanding and none can be created: nothing off-thread
     /// reaches the VM any more. Weak posts are refused.
     Closed = 3,
-}
-
-/// Which of the VM's two embedded loops a completion belongs to, fixed when
-/// the ticket is taken on the JS thread (work started while a macro runs
-/// completes into the macro loop); a weak poster passes the kind its JS-side
-/// initiator captured the same way (C++ `BunLoopKind`). `Bun.spawnSync`'s
-/// isolated loop is not one of these: its producers post through that loop's
-/// own [`JsPoster`].
-///
-/// [`JsPoster`]: bun_event_loop::JsPoster
-#[repr(u8)] // C++: `BunLoopKind` (BunLoopKind.h)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LoopKind {
-    Regular = 0,
-    Macro = 1,
 }
 
 /// `state` (read by every native→JS entry on the JS thread) and `vm`, on
@@ -157,15 +142,11 @@ impl Shared {
     }
 
     #[inline]
-    fn loop_of(&self, kind: LoopKind) -> &EventLoop {
+    fn event_loop(&self) -> &EventLoop {
         // SAFETY: caller holds a ticket or is inside the weak gate before
-        // `Closed`; the VM and both embedded loops are alive.
-        unsafe {
-            match kind {
-                LoopKind::Regular => &(*self.hot.vm).regular_event_loop,
-                LoopKind::Macro => &(*self.hot.vm).macro_event_loop,
-            }
-        }
+        // `Closed`; the VM and its embedded loop are alive.
+        // Callers keep to what `EventLoop` allows other threads.
+        unsafe { &(*self.hot.vm).event_loop }
     }
 
     #[cold]
@@ -177,8 +158,8 @@ impl Shared {
 
     /// Push + wake; while draining, also wake the waiting teardown (it sleeps
     /// on the condvar, not on the loop).
-    fn deliver(&self, kind: LoopKind, task: NonNull<ConcurrentTaskItem>) {
-        let el = self.loop_of(kind);
+    fn deliver(&self, task: OwnedConcurrentTask) {
+        let el = self.event_loop();
         el.post(task);
         if self.state() >= State::Draining {
             self.notify();
@@ -187,10 +168,40 @@ impl Shared {
         }
     }
 
-    fn add_keep_alive(&self, kind: LoopKind, delta: i32) {
-        let el = self.loop_of(kind);
+    fn add_keep_alive(&self, delta: i32) {
+        let el = self.event_loop();
         let _ = el.concurrent_ref.fetch_add(delta, Ordering::SeqCst);
         el.wakeup();
+    }
+
+    #[inline]
+    fn enter(&self) -> Option<Access<'_>> {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let a = Access(self);
+        (self.state() != State::Closed).then_some(a)
+    }
+
+    fn wake(&self) {
+        if let Some(_a) = self.enter() {
+            self.event_loop().wakeup();
+        }
+    }
+
+    /// Runs `queue` unless the VM is closed.
+    fn post_with<T>(&self, tag: TaskTag, task: T, queue: impl FnOnce(T)) -> Posted<T> {
+        test_gate::weak_post(self, tag, || {
+            let Some(_a) = self.enter() else {
+                return Posted::Refused(task);
+            };
+            queue(task);
+            Posted::Queued
+        })
+    }
+
+    pub(crate) fn post<T: Taskable>(&self, task: T::Payload) -> Posted<T::Payload> {
+        self.post_with(T::TAG, task, |task| {
+            self.deliver(ConcurrentTaskItem::create::<T>(task));
+        })
     }
 }
 
@@ -198,20 +209,19 @@ impl Shared {
 
 /// One unit of "something of this VM's is on another thread". See the module
 /// doc. `Send + Sync`; obtain on the JS thread with [`VirtualMachine::ticket`]
-/// (or by cloning one you hold, on any thread), keep it in the in-flight
+/// (or on any thread by cloning one, or with [`VmHandle::try_ticket`]), keep it in the in-flight
 /// operation — never in a JS-owned or VM-owned object — and drop it when the
 /// operation's last touch of the VM's memory from another thread is done
 /// (normally: right after posting the completion).
 pub struct Ticket {
     shared: Arc<Shared>,
-    kind: LoopKind,
     #[cfg(debug_assertions)]
     id: u64,
 }
 
 impl Ticket {
     #[track_caller]
-    fn issue(shared: &Arc<Shared>, kind: LoopKind) -> Ticket {
+    fn issue(shared: &Arc<Shared>) -> Ticket {
         shared.tickets.fetch_add(1, Ordering::SeqCst);
         #[cfg(debug_assertions)]
         let id = {
@@ -223,30 +233,24 @@ impl Ticket {
         };
         Ticket {
             shared: Arc::clone(shared),
-            kind,
             #[cfg(debug_assertions)]
             id,
         }
     }
 
-    /// Queue `task` on the loop this ticket was taken for and wake it. Any
+    /// Queue `task` on the VM's loop and wake it. Any
     /// thread. Cannot fail: the VM waits for this ticket before it goes.
     ///
     /// The JS thread may consume `task` — and free whatever it points into —
     /// before this returns, so `self` must not live inside that memory: move
     /// the ticket out of the work's struct first, post, then drop it.
-    pub fn post(&self, task: NonNull<ConcurrentTaskItem>) {
+    pub fn post(&self, task: OwnedConcurrentTask) {
         test_gate::before_ticket_post(self);
         debug_assert!(
             self.shared.state() != State::Closed,
             "ticket post after its VM closed (a ticket was created after the wait)"
         );
-        self.shared.deliver(self.kind, task);
-    }
-
-    /// Release a keep-alive taken on the VM's loop (any thread).
-    pub fn unref_keep_alive(&self) {
-        self.shared.add_keep_alive(self.kind, -1);
+        self.shared.deliver(task);
     }
 
     /// Whether the VM is still running script (not stopping). What an
@@ -266,11 +270,18 @@ impl Ticket {
     }
 }
 
+impl bun_event_loop::PostToJs for Ticket {
+    fn post(&self, task: OwnedConcurrentTask) -> Posted {
+        Ticket::post(self, task);
+        Posted::Queued
+    }
+}
+
 impl Clone for Ticket {
-    /// One more ticket for the same VM and loop (any thread).
+    /// One more ticket for the same VM (any thread).
     #[track_caller]
     fn clone(&self) -> Ticket {
-        Ticket::issue(&self.shared, self.kind)
+        Ticket::issue(&self.shared)
     }
 }
 
@@ -283,6 +294,15 @@ impl Drop for Ticket {
         {
             self.shared.notify();
         }
+    }
+}
+
+/// A [`Ticket`] that also keeps its loop alive.
+pub(crate) struct KeepAliveTicket(Ticket);
+
+impl Drop for KeepAliveTicket {
+    fn drop(&mut self) {
+        self.0.shared.add_keep_alive(-1);
     }
 }
 
@@ -301,6 +321,12 @@ impl Drop for Access<'_> {
         if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1 && self.0.state() == State::Closed {
             self.0.notify();
         }
+    }
+}
+
+impl PartialEq for VmHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -324,52 +350,45 @@ impl VmHandle {
         }))
     }
 
-    #[inline]
-    fn enter(&self) -> Option<Access<'_>> {
-        self.0.active.fetch_add(1, Ordering::SeqCst);
-        let a = Access(&self.0);
-        (self.0.state() != State::Closed).then_some(a)
-    }
-
     // ── any-thread API ─────────────────────────────────────────────────────
 
-    /// Queue `task` on the VM's `kind` loop and wake it, or hand it back if
-    /// the VM is closed. For posters that hold no ticket (their payload is
-    /// their own to free on refusal).
-    pub fn post(&self, kind: LoopKind, task: NonNull<ConcurrentTaskItem>) -> Posted {
-        test_gate::weak_post(&self.0, task, |task| {
-            let Some(_a) = self.enter() else {
-                return Posted::Refused(task);
-            };
-            self.0.deliver(kind, task);
-            Posted::Queued
+    /// Queue `task` on the VM's loop and wake it, or hand it back if
+    /// the VM is closed. For posters that hold no ticket.
+    pub fn post<T: Taskable>(&self, task: T::Payload) -> Posted<T::Payload> {
+        self.0.post::<T>(task)
+    }
+
+    /// As [`post`](Self::post), but a loop that is asleep stays asleep until something else wakes it.
+    pub fn post_without_waking<T: Taskable>(&self, task: T::Payload) -> Posted<T::Payload> {
+        self.0.post_with(T::TAG, task, |task| {
+            let node = ConcurrentTaskItem::create::<T>(task);
+            self.0.event_loop().post(node);
         })
     }
 
-    /// Queue a C++ `EventLoopTask` on the VM's `kind` loop from another
-    /// thread (WebCore's `postTaskTo` / `postTaskConcurrently`), or delete it
-    /// unrun if the VM is closed.
-    ///
-    /// # Safety
-    /// `task` is a live heap `WebCore::EventLoopTask` the caller hands over.
-    pub unsafe fn post_cpp_task(&self, kind: LoopKind, task: *mut crate::cpp_task::CppTask) {
-        unsafe extern "C" {
-            fn Bun__deleteEventLoopTask(task: *mut crate::cpp_task::CppTask);
-        }
-        let ct = ConcurrentTaskItem::create(bun_event_loop::Task::init(task));
-        if let Posted::Refused(ct) = self.post(kind, ct) {
-            // SAFETY: refused ⇒ we own both boxes.
-            unsafe {
-                drop(bun_core::heap::take(ct.as_ptr()));
-                Bun__deleteEventLoopTask(task);
-            }
-        }
+    /// As [`post`](Self::post), for a task that `node` returns a field of.
+    pub fn post_intrusive<T: BoxedTask>(
+        &self,
+        task: Box<T>,
+        node: fn(&mut T) -> &mut ConcurrentTaskItem,
+    ) -> Posted<Box<T>> {
+        self.0.post_with(T::TAG, task, |task| {
+            self.0.deliver(ConcurrentTaskItem::in_box(task, node));
+        })
+    }
+
+    /// A ticket for work that another thread starts, or `None` once the VM has begun its final wait.
+    #[track_caller]
+    pub fn try_ticket(&self) -> Option<Ticket> {
+        // Counted first: `close_and_wait` stores the state before it reads the count.
+        let ticket = Ticket::issue(&self.0);
+        (!ticket.cancelled()).then_some(ticket)
     }
 
     /// Adjust the VM's keep-alive from another thread (no-op once closed).
-    pub fn add_keep_alive(&self, kind: LoopKind, delta: i32) {
-        if let Some(_a) = self.enter() {
-            self.0.add_keep_alive(kind, delta);
+    pub fn add_keep_alive(&self, delta: i32) {
+        if let Some(_a) = self.0.enter() {
+            self.0.add_keep_alive(delta);
         }
     }
 
@@ -392,20 +411,18 @@ impl VmHandle {
     /// `worker.terminate()`); no-op once the VM is closed.
     pub fn request_termination(&self) {
         self.stop();
-        if let Some(_a) = self.enter() {
+        if let Some(_a) = self.0.enter() {
             // SAFETY: inside the gate before `Closed` ⇒ the VM is alive;
             // `notify_need_termination` is thread-safe (VMTraps). Raw field
             // read, no `&VirtualMachine` formed off-thread.
-            unsafe { (*(*self.0.hot.vm).jsc_vm.cast_const()).notify_need_termination() };
-            self.0.loop_of(LoopKind::Regular).wakeup();
+            unsafe { (*(*self.0.hot.vm).jsc_vm.get().cast_const()).notify_need_termination() };
+            self.0.event_loop().wakeup();
         }
     }
 
     /// Wake the VM's loop (no-op once closed). Any thread.
     pub fn wake(&self) {
-        if let Some(_a) = self.enter() {
-            self.0.loop_of(LoopKind::Regular).wakeup();
-        }
+        self.0.wake();
     }
 
     /// May native code call into user JS / settle its promises right now?
@@ -457,9 +474,7 @@ impl VmHandle {
         loop {
             service();
             let mut g = s.drained.0.lock();
-            if !s.loop_of(LoopKind::Regular).concurrent_tasks.is_empty()
-                || !s.loop_of(LoopKind::Macro).concurrent_tasks.is_empty()
-            {
+            if !s.event_loop().concurrent_tasks.is_empty() {
                 continue;
             }
             if s.tickets.load(Ordering::SeqCst) == 0 {
@@ -513,8 +528,7 @@ impl VmHandle {
 }
 
 impl VirtualMachine {
-    /// JS thread: a ticket for work about to leave this thread — this VM, and
-    /// the loop it is currently ticking. Hold it in the in-flight operation
+    /// JS thread: a ticket for work about to leave this thread. Hold it in the in-flight operation
     /// and drop it after the completion is posted. Infallible until the wait
     /// has finished (after which nothing on this thread starts off-thread work).
     #[track_caller]
@@ -526,7 +540,13 @@ impl VirtualMachine {
             !h.closed(),
             "off-thread work started after the VM finished draining"
         );
-        Ticket::issue(&h.0, self.current_loop_kind())
+        Ticket::issue(&h.0)
+    }
+
+    #[track_caller]
+    pub(crate) fn keep_alive_ticket(&self) -> KeepAliveTicket {
+        self.event_loop().ref_keep_alive();
+        KeepAliveTicket(self.ticket())
     }
 
     /// See [`VmHandle::closed`].
@@ -536,11 +556,36 @@ impl VirtualMachine {
     }
 }
 
-/// JS thread: [`VirtualMachine::current_loop_kind`] for C++ (`BunLoopKind`),
-/// captured by the initiator of work whose completion is posted weakly.
-#[unsafe(no_mangle)]
-pub extern "C" fn Bun__VM__currentLoopKind(vm: &VirtualMachine) -> LoopKind {
-    vm.current_loop_kind()
+// ── VmBound ───────────────────────────────────────────────────────────────
+
+/// A value that only its VM's thread can reach, inside a struct that threads share. `T` is never dropped, so empty it on the JS thread.
+pub struct VmBound<T> {
+    handle: VmHandle,
+    value: core::mem::ManuallyDrop<T>,
+}
+
+// SAFETY: `value` is only reached through `get`, which asks for the VM it was made on, and a
+// `&VirtualMachine` does not leave its thread. `handle` keeps `Shared` allocated, so no later VM gets its address.
+unsafe impl<T> Send for VmBound<T> {}
+// SAFETY: as above.
+unsafe impl<T> Sync for VmBound<T> {}
+
+impl<T> VmBound<T> {
+    pub fn new(vm: &VirtualMachine, value: T) -> Self {
+        VmBound {
+            handle: vm.handle(),
+            value: core::mem::ManuallyDrop::new(value),
+        }
+    }
+
+    pub fn handle(&self) -> &VmHandle {
+        &self.handle
+    }
+
+    /// `None` if `vm` is another VM.
+    pub fn get<'a>(&'a self, vm: &'a VirtualMachine) -> Option<&'a T> {
+        Arc::ptr_eq(&self.handle.0, &vm.handle_ref().0).then(|| &*self.value)
+    }
 }
 
 // ── Test suite only: deterministic late completions ───────────────────────
@@ -558,7 +603,7 @@ pub extern "C" fn Bun__VM__currentLoopKind(vm: &VirtualMachine) -> LoopKind {
 #[cfg(debug_assertions)]
 mod test_gate {
     use super::{Ordering, Posted, Shared, State, Ticket, VmHandle};
-    type Task = core::ptr::NonNull<super::ConcurrentTaskItem>;
+    use bun_event_loop::TaskTag;
 
     impl VmHandle {
         pub(crate) fn arm_test_gate(&self) {
@@ -606,14 +651,16 @@ mod test_gate {
             ));
         }
     }
-    pub(super) fn weak_post(s: &Shared, task: Task, post: impl FnOnce(Task) -> Posted) -> Posted {
+    pub(super) fn weak_post<T>(
+        s: &Shared,
+        tag: TaskTag,
+        post: impl FnOnce() -> Posted<T>,
+    ) -> Posted<T> {
         if !armed(s) {
-            return post(task);
+            return post();
         }
         park_until_draining(s);
-        // SAFETY: handed over by the caller and not yet queued anywhere.
-        let tag = unsafe { task.as_ref() }.task.tag;
-        let r = post(task);
+        let r = post();
         let outcome = match r {
             Posted::Queued => "released by the wait",
             Posted::Refused(_) => "refused",
@@ -636,7 +683,7 @@ mod test_gate {
 #[cfg(not(debug_assertions))]
 mod test_gate {
     use super::{Posted, Shared, Ticket, VmHandle};
-    type Task = core::ptr::NonNull<super::ConcurrentTaskItem>;
+    use bun_event_loop::TaskTag;
     impl VmHandle {
         #[inline(always)]
         pub(crate) fn arm_test_gate(&self) {}
@@ -644,8 +691,12 @@ mod test_gate {
     #[inline(always)]
     pub(super) fn before_ticket_post(_: &Ticket) {}
     #[inline(always)]
-    pub(super) fn weak_post(_: &Shared, task: Task, post: impl FnOnce(Task) -> Posted) -> Posted {
-        post(task)
+    pub(super) fn weak_post<T>(
+        _: &Shared,
+        _: TaskTag,
+        post: impl FnOnce() -> Posted<T>,
+    ) -> Posted<T> {
+        post()
     }
     #[inline(always)]
     pub(super) fn draining(_: &VmHandle) {}
@@ -659,15 +710,6 @@ mod test_gate {
 // `EventLoopTaskNoContext`) is carried by a Rust task that holds the ticket
 // (`ConcurrentCppTask`), so no ticket crosses the FFI.
 
-/// A `VmHandle` view over a reference C++ holds, for the duration of one call.
-pub struct BorrowedRef(core::mem::ManuallyDrop<VmHandle>);
-impl core::ops::Deref for BorrowedRef {
-    type Target = VmHandle;
-    fn deref(&self) -> &VmHandle {
-        &self.0
-    }
-}
-
 impl VmHandle {
     /// Hand C++ one strong count on this handle.
     pub fn into_ref(self) -> *const Shared {
@@ -677,11 +719,12 @@ impl VmHandle {
     /// # Safety
     /// `r` is a live reference obtained from [`VmHandle::into_ref`] that its
     /// holder keeps for the duration.
-    pub unsafe fn borrow_ref(r: *const Shared) -> BorrowedRef {
-        // SAFETY: fn contract; ManuallyDrop leaves the holder's count untouched.
-        BorrowedRef(core::mem::ManuallyDrop::new(VmHandle(unsafe {
-            Arc::from_raw(r)
-        })))
+    pub unsafe fn clone_from_ref(r: *const Shared) -> VmHandle {
+        // SAFETY: fn contract.
+        unsafe {
+            Arc::increment_strong_count(r);
+            Self::from_ref(r)
+        }
     }
 
     /// # Safety
@@ -703,9 +746,9 @@ pub extern "C" fn Bun__VmHandle__retain(vm: &VirtualMachine) -> *const Shared {
 /// # Safety
 /// `r` is a live reference its holder keeps for the duration of the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__VmHandle__retainRef(r: *const Shared) -> *const Shared {
+pub unsafe extern "C" fn Bun__VmHandle__retainRef(r: *const Shared) {
     // SAFETY: fn contract.
-    unsafe { VmHandle::borrow_ref(r) }.clone().into_ref()
+    unsafe { Arc::increment_strong_count(r) };
 }
 
 /// Any thread: give a reference up.
@@ -718,57 +761,42 @@ pub unsafe extern "C" fn Bun__VmHandle__release(r: *const Shared) {
     drop(unsafe { VmHandle::from_ref(r) });
 }
 
-/// Any thread: post a C++ task to the VM's `kind` loop through a reference and
-/// give the reference up (queued, or deleted unrun if the VM is closed).
-///
-/// # Safety
-/// `r` came from `Bun__VmHandle__retain*` and is not used afterwards; `task` is
-/// a live heap `WebCore::EventLoopTask` handed over.
+/// Any thread (WebCore's `postTaskTo` / `postTaskConcurrently`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__VmHandle__postAndRelease(
-    r: *const Shared,
-    task: *mut crate::cpp_task::CppTask,
-    kind: LoopKind,
-) {
-    // SAFETY: fn contract.
-    let handle = unsafe { VmHandle::from_ref(r) };
-    // SAFETY: fn contract.
-    unsafe { handle.post_cpp_task(kind, task) };
+pub extern "C" fn Bun__VmHandle__post(r: &Shared, task: crate::cpp_task::CppTask) {
+    drop(r.post::<crate::CppTask>(task));
 }
 
-/// JS thread: adjust this VM's keep-alive directly.
+/// The JS thread, or the collector's while the JS thread is stopped.
 #[unsafe(no_mangle)]
-pub extern "C" fn Bun__eventLoop__refKeepAlive(vm: &VirtualMachine, delta: core::ffi::c_int) {
-    if delta > 0 {
-        vm.event_loop_shared().ref_keep_alive();
+pub extern "C" fn Bun__eventLoop__refKeepAlive(vm: &VirtualMachine) {
+    vm.event_loop().ref_keep_alive();
+}
+
+/// `Bun::EventLoopKeepAlive`.
+#[unsafe(no_mangle)]
+pub extern "C" fn Bun__eventLoop__setKeptAlive(kept_alive: bool) {
+    let event_loop = VirtualMachine::get().event_loop();
+    if kept_alive {
+        event_loop.ref_keep_alive();
     } else {
-        vm.event_loop_shared().unref_keep_alive();
+        event_loop.unref_keep_alive();
     }
 }
 
-/// Any thread: adjust the keep-alive on the VM's `kind` loop (no-op once the
+/// Any thread: adjust the keep-alive on the VM's loop (no-op once the
 /// VM is closed).
-///
-/// # Safety
-/// `r` is a live reference its holder keeps for the duration of the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__VmHandle__refKeepAlive(
-    r: *const Shared,
-    kind: LoopKind,
-    delta: core::ffi::c_int,
-) {
-    // SAFETY: fn contract.
-    unsafe { VmHandle::borrow_ref(r) }.add_keep_alive(kind, delta.signum());
+pub extern "C" fn Bun__VmHandle__refKeepAlive(r: &Shared, delta: core::ffi::c_int) {
+    if let Some(_a) = r.enter() {
+        r.add_keep_alive(delta.signum());
+    }
 }
 
 /// Any thread: wake the VM's loop (no-op once closed).
-///
-/// # Safety
-/// `r` is a live reference its holder keeps for the duration of the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__VmHandle__wake(r: *const Shared) {
-    // SAFETY: fn contract.
-    unsafe { VmHandle::borrow_ref(r) }.wake()
+pub extern "C" fn Bun__VmHandle__wake(r: &Shared) {
+    r.wake()
 }
 
 /// Any thread: Node's `can_call_into_js()`.
@@ -800,7 +828,7 @@ const _: () = assert!(State::Open as u8 == 0);
 /// takes one more ticket.
 pub enum ConcurrentPoster {
     Js(Ticket),
-    Mini(bun_ptr::BackRef<bun_event_loop::MiniEventLoop::MiniEventLoop, bun_ptr::Mut>),
+    Mini(&'static bun_event_loop::MiniEventLoop::Inbox),
 }
 
 impl Clone for ConcurrentPoster {
@@ -808,7 +836,7 @@ impl Clone for ConcurrentPoster {
     fn clone(&self) -> Self {
         match self {
             ConcurrentPoster::Js(t) => ConcurrentPoster::Js(t.clone()),
-            ConcurrentPoster::Mini(m) => ConcurrentPoster::Mini(*m),
+            ConcurrentPoster::Mini(m) => ConcurrentPoster::Mini(m),
         }
     }
 }
@@ -825,101 +853,74 @@ impl ConcurrentPoster {
                 let vm = unsafe { &*owner.bun_vm().cast::<VirtualMachine>() };
                 ConcurrentPoster::Js(vm.ticket())
             }
-            bun_event_loop::EventLoopHandle::Mini(mini) => ConcurrentPoster::Mini(*mini),
+            bun_event_loop::EventLoopHandle::Mini(mini) => ConcurrentPoster::Mini(&mini.inbox),
         }
     }
 
-    pub fn is_js(&self) -> bool {
-        matches!(self, ConcurrentPoster::Js(..))
-    }
-
     /// Post a JS-loop `ConcurrentTask`. Panics (debug) if this poster is `Mini`.
-    pub fn post_js(&self, task: NonNull<ConcurrentTaskItem>) {
+    pub fn post_js(&self, task: OwnedConcurrentTask) {
         match self {
             ConcurrentPoster::Js(t) => t.post(task),
             ConcurrentPoster::Mini(_) => debug_assert!(false, "post_js on a Mini poster"),
         }
     }
 
-    /// Post a mini-loop task (the mini loop outlives its work).
-    pub fn post_mini(
+    /// For a task that `node` returns a field of.
+    pub fn post_intrusive<T: BoxedTask + MiniTask>(
         &self,
-        task: NonNull<bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext>,
+        task: Box<T>,
+        node: fn(&mut T) -> &mut EventLoopTask,
     ) {
         match self {
-            ConcurrentPoster::Mini(mini) => mini.enqueue_task_concurrent(task),
-            ConcurrentPoster::Js(..) => debug_assert!(false, "post_mini on a Js poster"),
+            ConcurrentPoster::Js(t) => {
+                t.post(ConcurrentTaskItem::in_box(task, |task| {
+                    node(task).insert_js()
+                }));
+            }
+            ConcurrentPoster::Mini(inbox) => {
+                inbox.post_intrusive(task, |task| node(task).insert_mini())
+            }
         }
     }
 }
 
 // ── Erased form for crates below bun_jsc (spawn, bundler) ─────────────────
 
-struct PosterData {
-    handle: VmHandle,
-    kind: LoopKind,
-}
-
-unsafe fn poster_post(data: *const (), task: NonNull<ConcurrentTaskItem>) -> Posted {
-    // SAFETY: `data` is a leaked `Arc<PosterData>` pointer (see `to_js_poster`).
-    let d = unsafe { &*data.cast::<PosterData>() };
-    d.handle.post(d.kind, task)
-}
-unsafe fn poster_clone(data: *const ()) -> *const () {
-    // SAFETY: as above; bump the Arc count and hand out the same pointer.
-    unsafe { Arc::increment_strong_count(data.cast::<PosterData>()) };
-    data
-}
-unsafe fn poster_drop(data: *const ()) {
-    // SAFETY: as above; balances `into_raw`/`increment_strong_count`.
-    unsafe { drop(Arc::from_raw(data.cast::<PosterData>())) };
-}
-static POSTER_VTABLE: bun_event_loop::JsPosterVTable = bun_event_loop::JsPosterVTable {
-    post: poster_post,
-    clone: poster_clone,
-    drop: poster_drop,
-};
-
-impl VmHandle {
-    /// An erased weak poster for `kind`, for code that cannot name `VmHandle`.
-    pub fn to_js_poster(&self, kind: LoopKind) -> bun_event_loop::JsPoster {
-        let data = Arc::into_raw(Arc::new(PosterData {
-            handle: self.clone(),
-            kind,
-        }))
-        .cast::<()>();
-        // SAFETY: `data`/vtable pair as documented on `JsPoster::from_raw`.
-        unsafe { bun_event_loop::JsPoster::from_raw(data, &POSTER_VTABLE) }
+impl bun_event_loop::PostToJs for VmHandle {
+    fn post(&self, task: OwnedConcurrentTask) -> Posted {
+        self.0.post_with(task.tag(), task, |task| {
+            self.0.deliver(task);
+        })
     }
 }
 
 impl VirtualMachine {
-    /// JS thread: an erased weak poster for the current loop of this VM.
+    /// JS thread: an erased weak poster, for code that cannot name `VmHandle`.
     pub fn js_poster(&self) -> bun_event_loop::JsPoster {
-        self.handle_ref().to_js_poster(self.current_loop_kind())
+        Arc::new(self.handle())
     }
 }
 
 // ── Isolated event loops (Bun.spawnSync) ──────────────────────────────────
 //
-// spawnSync runs a third, heap-allocated `EventLoop` on the JS thread while it
+// spawnSync runs a second, heap-allocated `EventLoop` on the JS thread while it
 // blocks; process exits (waiter thread) and pool completions for that call
 // must land on *its* concurrent queue, not the VM's. It gets its own small
 // weak poster with the same gate discipline, closed before the loop is freed.
 // The VM cannot tear down under it: its creator drives it synchronously.
 
-/// Opaque outside this crate: the poster of a spawnSync isolated loop.
-pub struct IsolatedPosterInner {
+/// The poster of a spawnSync isolated loop.
+pub(crate) struct IsolatedPoster {
     open: core::sync::atomic::AtomicBool,
     active: AtomicU32,
     event_loop: *const EventLoop,
 }
 // SAFETY: `event_loop` is dereferenced only under the gate (open && counted).
-unsafe impl Send for IsolatedPosterInner {}
+unsafe impl Send for IsolatedPoster {}
 // SAFETY: as above.
-unsafe impl Sync for IsolatedPosterInner {}
+unsafe impl Sync for IsolatedPoster {}
 
-impl IsolatedPosterInner {
+impl IsolatedPoster {
     pub(crate) fn new(event_loop: *const EventLoop) -> Arc<Self> {
         Arc::new(Self {
             open: core::sync::atomic::AtomicBool::new(true),
@@ -936,46 +937,21 @@ impl IsolatedPosterInner {
             core::hint::spin_loop();
         }
     }
+}
 
-    pub(crate) fn post(&self, task: NonNull<ConcurrentTaskItem>) -> Posted {
+impl bun_event_loop::PostToJs for IsolatedPoster {
+    fn post(&self, task: OwnedConcurrentTask) -> Posted {
         self.active.fetch_add(1, Ordering::SeqCst);
-        let open = self.open.load(Ordering::SeqCst);
-        if open {
+        let posted = if self.open.load(Ordering::SeqCst) {
             // SAFETY: gate held and open ⇒ the isolated loop is alive.
             let el = unsafe { &*self.event_loop };
             el.post(task);
             el.wakeup();
-        }
-        self.active.fetch_sub(1, Ordering::SeqCst);
-        if open {
             Posted::Queued
         } else {
             Posted::Refused(task)
-        }
-    }
-
-    pub(crate) fn to_js_poster(this: &Arc<Self>) -> bun_event_loop::JsPoster {
-        let data = Arc::into_raw(Arc::clone(this)).cast::<()>();
-        // SAFETY: data/vtable pair per `JsPoster::from_raw`.
-        unsafe { bun_event_loop::JsPoster::from_raw(data, &ISOLATED_POSTER_VTABLE) }
+        };
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        posted
     }
 }
-
-unsafe fn isolated_post(data: *const (), task: NonNull<ConcurrentTaskItem>) -> Posted {
-    // SAFETY: leaked Arc<IsolatedPosterInner>.
-    unsafe { &*data.cast::<IsolatedPosterInner>() }.post(task)
-}
-unsafe fn isolated_clone(data: *const ()) -> *const () {
-    // SAFETY: as above.
-    unsafe { Arc::increment_strong_count(data.cast::<IsolatedPosterInner>()) };
-    data
-}
-unsafe fn isolated_drop(data: *const ()) {
-    // SAFETY: as above.
-    unsafe { drop(Arc::from_raw(data.cast::<IsolatedPosterInner>())) };
-}
-static ISOLATED_POSTER_VTABLE: bun_event_loop::JsPosterVTable = bun_event_loop::JsPosterVTable {
-    post: isolated_post,
-    clone: isolated_clone,
-    drop: isolated_drop,
-};

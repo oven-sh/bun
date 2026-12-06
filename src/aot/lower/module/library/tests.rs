@@ -43,6 +43,7 @@ fn with_runtime_source<R>(text: &str, then: impl FnOnce(&LibrarySource<'_, '_>) 
         experimental_decorators: false,
         every_file_is_a_module: false,
         reads_jsdoc: true,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
     let mut hir = parse_for_compile(arena, &parse_options, text.as_bytes(), &atoms);
@@ -133,12 +134,14 @@ fn lower_library_file_for(
     let files = [("main.js", program), (path, text)];
     let options = LoweringOptions {
         platform: host_platform(),
-        embeds_function_text: false,
+        embeds_function_source: false,
+        reparses_function_sources: false,
         removable: Default::default(),
         minifies_identifiers: false,
         obfuscates: false,
         counts_executions: false,
         runs_tests: false,
+        divides_small_files: false,
     };
     let mut lowered = lower_program(&files, options);
     assert_eq!(lowered.len(), 2, "the entry point and the library file");
@@ -284,9 +287,13 @@ fn directive_selects_function_form_and_without_one_it_is_method() {
 }
 
 #[test]
-fn always_inline_changes_nothing() {
+fn always_inline_is_kept_for_the_function_behind_it() {
     let directives = collect_directives("$alwaysInline;\nexport function probe() {}");
-    assert_eq!(directives, [PendingDirectives::default()]);
+    let expected = PendingDirectives {
+        is_always_inlined: true,
+        ..PendingDirectives::default()
+    };
+    assert_eq!(directives, [expected]);
 }
 
 #[test]

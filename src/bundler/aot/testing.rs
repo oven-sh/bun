@@ -1,7 +1,7 @@
 //! For tests of the front end that stop behind a stage of their own: what `build` hands `bun_aot::compile`.
 
 use super::options::{OptionsInput, options_from_bundler};
-use super::services::BundlerServices;
+use super::services::{BundlerServices, NamesWanted};
 use crate::Transpiler;
 use crate::bundle_v2::BundleV2;
 use bun_alloc::Arena;
@@ -45,12 +45,12 @@ fn set_up_process(directory: &'static [u8]) -> bool {
 /// front end starts, and `log` says why.
 pub fn with_front_end_inputs<R>(
     inputs: &FrontEndInputs<'_>,
-    log: &mut Log,
+    log: &Log,
     then: impl FnOnce(&Options<'_>, &dyn SourceProvider, &mut Log) -> R,
 ) -> Option<R> {
     // A build fills the loader it is handed, so each has its own, as in `Bun.build`.
     let mut environment = Loader::init();
-    let mut event_loop = bun_event_loop::AnyEventLoop::default();
+    let event_loop = bun_event_loop::AnyEventLoop::default();
     let arena = Arena::new();
     let transform_options = crate::options::TransformOptions {
         absolute_working_dir: Some(Box::from(inputs.working_directory)),
@@ -64,7 +64,7 @@ pub fn with_front_end_inputs<R>(
     }
     FileSystem::get().set_top_level_dir(directory);
     let environment = Some(&raw mut environment);
-    let transpiler = Transpiler::init(&arena, &raw mut *log, transform_options, environment);
+    let transpiler = Transpiler::init(&arena, log, transform_options, environment);
     let transpiler = arena.alloc(transpiler.ok()?);
     transpiler.options.compile_mode = crate::options::CompileMode::Executable;
     // As the command line has it without `--env`.
@@ -93,20 +93,24 @@ pub fn with_front_end_inputs<R>(
         .opts
         .root_dir
         .clone_from(&transpiler.options.root_dir);
-    let event_loop = Some(NonNull::from(&mut event_loop));
-    let started = BundleV2::init_without_starting_threads(
-        transpiler, None, &arena, event_loop, false, None, &arena,
-    );
-    let mut bundle = started.ok()?;
+    let event_loop = Some(NonNull::from(&event_loop));
+    let mut bundle =
+        BundleV2::init_without_starting_threads(transpiler, None, &arena, event_loop, None, &arena);
     let services = BundlerServices::new(
         NonNull::from(&mut *bundle).cast(),
         MODULE_PREFIX,
         &inputs.options.user_defined_names,
+        NamesWanted {
+            runs_in_place: inputs.options.runs_in_place,
+            loads_code_from_disk: inputs.options.loads_code_from_disk,
+            root_directory: Box::from(&options.paths.root_directory[..]),
+        },
     );
-    let result = then(&options, &services, log);
+    let mut compiler_log = Log::init();
+    let result = then(&options, &services, &mut compiler_log);
+    compiler_log.append_to(log);
     drop(services.shut_down());
-    bundle.deinit_without_freeing_arena();
-    bun_sema_driver::wake_idle_region_threads();
     drop(bundle);
+    bun_sema_driver::wake_idle_region_threads();
     Some(result)
 }

@@ -1,5 +1,5 @@
 feature NodeQuic "node:quic"
-  c-function us_nq_loop_flush_if_pending us_nq_loop_drain
+  c-function us_quic_loop_process us_quic_loop_flush_if_pending
 
 feature NodeHttp2 "node:http2"
 
@@ -13,6 +13,8 @@ feature NodeZlib "node:zlib"
 feature NodeZlibBrotli "Brotli streams in node:zlib"
 
 feature NodeZlibZstd "zstd streams in node:zlib"
+
+feature NodeZlibZip "ZIP archives in node:zlib"
 
 feature Histogram "perf_hooks.createHistogram and perf_hooks.monitorEventLoopDelay"
 

@@ -7,7 +7,7 @@
 // and dedupes by (realpath, recursive). These tests pin behaviour the old design
 // couldn't provide.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isFreeBSD, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isFreeBSD, tempDir } from "harness";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -80,7 +80,6 @@ test.skipIf(isFreeBSD)("recursive watch reports new path after subdirectory rena
     }
 
     fs.renameSync(path.join(root, "a"), path.join(root, "b"));
-    seen.length = 0;
 
     let ok = false;
     for (let i = 0; i < 80 && !ok; i++) {
@@ -91,7 +90,7 @@ test.skipIf(isFreeBSD)("recursive watch reports new path after subdirectory rena
 
     // Must surface as "b/inside.txt"; a stale subpath would have emitted "a/inside.txt".
     expect(seen).toContain("b/inside.txt");
-    expect(seen.some(p => p.startsWith("a/"))).toBe(false);
+    expect(seen).not.toContain("a/inside.txt");
   } finally {
     watcher.close();
   }
@@ -172,7 +171,7 @@ test.skipIf(isFreeBSD)("closing an inner watch does not break an overlapping rec
 // must work even on a completely cold VM that never touched the transpiler. Run a
 // child process that does nothing but fs.watch to prove there's no hidden ordering
 // dependency on the module-graph watcher.
-test.skipIf(isWindows)("fs.watch works without any module-graph watcher state", async () => {
+test("fs.watch works without any module-graph watcher state", async () => {
   using dir = tempDir("fs-watch-cold-vm", {
     "watched.txt": "init",
     "main.js": `

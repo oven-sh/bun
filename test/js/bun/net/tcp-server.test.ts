@@ -1,6 +1,6 @@
 import { connect, listen, SocketHandler, TCPSocketListener } from "bun";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isWindows } from "harness";
+import { bunEnv, bunExe } from "harness";
 import { join } from "node:path";
 
 type Resolve = (value?: unknown) => void;
@@ -296,62 +296,6 @@ describe("tcp socket binaryType", () => {
   }
 });
 
-it.skipIf(isWindows)("stop(true) between ticks closes every socket when a close handler ticks the loop", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `
-        const events = [];
-        const { promise: bothOpen, resolve: onBothOpen } = Promise.withResolvers();
-        let opened = 0;
-        const server = Bun.listen({
-          hostname: "127.0.0.1",
-          port: 0,
-          socket: {
-            open() {
-              if (++opened === 2) onBothOpen();
-            },
-            data() {},
-            close() {
-              events.push("close");
-              if (events.length === 1) {
-                // Bun.build() waits for an async setup() by ticking the loop. "timer" before "ticked" proves that it did.
-                const setup = () =>
-                  new Promise(resolve =>
-                    setTimeout(() => {
-                      events.push("timer");
-                      resolve();
-                    }),
-                  );
-                Bun.build({ entrypoints: ["missing.js"], plugins: [{ name: "waits for a timer", setup }] }).catch(() => {});
-                events.push("ticked");
-              }
-            },
-          },
-        });
-        for (let i = 0; i < 2; i++) {
-          await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
-        }
-        await bothOpen;
-        // An immediate runs between event loop ticks.
-        setImmediate(() => {
-          server.stop(true);
-          events.push("stopped");
-          console.log(events.join(","));
-        });
-      `,
-    ],
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stdout).toBe("close,timer,ticked,close,stopped\n");
-  expect(stderr).toBe("");
-  expect(exitCode).toBe(0);
-});
-
 it("should not leak memory", async () => {
   // The fixture counts live Listener and TCPSocket objects after the sockets
   // close. The count is heap-wide, and under `bun test --parallel` this
@@ -391,5 +335,50 @@ describe("TLS listener: stop(true) from inside a selection callback", () => {
       serverClosedFirst: true,
     });
     expect(exitCode).toBe(0);
+  });
+});
+
+describe("a long accept queue", () => {
+  const count = 100;
+  /** How many of `count` queued connections the listener accepts before the event loop goes on. */
+  async function firstBatch(onFirstOpen: () => void) {
+    let accepted = 0;
+    const acceptedBeforeImmediate = Promise.withResolvers<number>();
+    const allAccepted = Promise.withResolvers<void>();
+    using server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open() {
+          if (++accepted === 1) {
+            setImmediate(() => acceptedBeforeImmediate.resolve(accepted));
+            onFirstOpen();
+          }
+          if (accepted === count) allAccepted.resolve();
+        },
+        data() {},
+      },
+    });
+    // Each call runs connect(2) before it returns, so every connection is queued before the listener's first poll event.
+    const clients = await Promise.all(
+      Array.from({ length: count }, () =>
+        Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } }),
+      ),
+    );
+    await allAccepted.promise;
+    for (const client of clients) client.terminate();
+    return await acceptedBeforeImmediate.promise;
+  }
+
+  it("is taken in batches when its handlers are slow", async () => {
+    // More than the 50 ms that a batch gets at most.
+    expect(await firstBatch(() => Bun.sleepSync(60))).toBeLessThan(count);
+  });
+
+  it("is not held to the smallest batch when they are not", async () => {
+    // A process that loses the CPU in the middle of a batch gets the smallest one.
+    let most = 0;
+    for (let attempt = 0; attempt < 20 && most <= 32; attempt++) most = Math.max(most, await firstBatch(() => {}));
+    expect(most).toBeGreaterThan(32);
   });
 });

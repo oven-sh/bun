@@ -1,8 +1,8 @@
-use core::cell::Cell;
 use core::cmp::Ordering;
 
 use bun_collections::index_sort;
 use bun_core::{Output, strings};
+use bun_paths::Path;
 use bun_semver::{ExternalString, String as SemverString};
 
 use crate::bun_json::Expr;
@@ -66,11 +66,6 @@ impl<'a> ResolverContext for GitResolver<'a> {
         true
     }
 
-    fn count(&mut self, builder: &mut StringBuilder<'_>, _json: &Expr) {
-        builder.count(self.resolved);
-        builder.count(self.locked_repo.as_deref().unwrap_or_default());
-    }
-
     fn resolve(
         &mut self,
         builder: &mut StringBuilder<'_>,
@@ -113,10 +108,6 @@ impl<'a> ResolverContext for TarballResolver<'a> {
         true
     }
 
-    fn count(&mut self, builder: &mut StringBuilder<'_>, _json: &Expr) {
-        builder.count(self.url);
-    }
-
     fn resolve(
         &mut self,
         builder: &mut StringBuilder<'_>,
@@ -143,8 +134,8 @@ impl<'a> ResolverContext for TarballResolver<'a> {
 fn read_contained_package_json(package_dir: &[u8], folder: &[u8]) -> bun_sys::Maybe<Vec<u8>> {
     use bun_sys::O;
     let mut dir = bun_sys::Dir::open(package_dir)?;
-    for component in strings::split_any(folder, b"/\\") {
-        if !matches!(component, b"" | b".") {
+    for component in bun_paths::components(folder) {
+        if component != b"." {
             dir = dir.open_at_with(component, O::RDONLY | O::CLOEXEC | O::NOFOLLOW)?;
         }
     }
@@ -184,7 +175,7 @@ impl PackageManager {
             }
             if existing.resolution.tag.is_tarball() && existing.meta.integrity.tag.is_supported() {
                 let name = self.lockfile.str(&existing.name).to_vec();
-                self.log_mut().add_warning_fmt(
+                self.log.add_warning_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
@@ -276,13 +267,15 @@ impl PackageManager {
             let row = self.lockfile.buffers.dependencies[next].clone();
             next += 1;
             let buf = self.lockfile.buffers.string_bytes.as_slice();
-            if row.version.tag != VersionTag::Folder
-                || row.behavior.is_bundled()
+            let dependency::Value::Folder(folder) = &row.version.value else {
+                continue;
+            };
+            if row.behavior.is_bundled()
                 || (self.lockfile.overrides).contains_name(row.name_hash, row.name.slice(buf), buf)
             {
                 continue;
             }
-            let folder = row.version.folder().slice(buf).to_vec();
+            let folder = bun_paths::from_portable(folder.slice(buf)).into_owned();
             // The resolver rejects a folder outside the package, so its package.json is not read.
             if crate::bin::bin_target_escapes_package_dir(&folder) {
                 continue;
@@ -291,7 +284,7 @@ impl PackageManager {
                 Ok(json) => json,
                 Err(err) => {
                     if row.behavior.is_required() {
-                        self.log_mut().add_error_fmt(
+                        self.log.add_error_fmt(
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
@@ -311,7 +304,7 @@ impl PackageManager {
             };
             let path = bun_resolver::fs::FileSystem::get()
                 .dirname_store()
-                .append(&[package_dir, b"/", &folder, b"/package.json"].concat())?;
+                .append(&Path::from_parts(&[package_dir, &folder, b"package.json"]))?;
             let source = bun_ast::Source::init_path_string(path, &json[..]);
 
             for declared in parse(self, &source)? {
@@ -322,20 +315,18 @@ impl PackageManager {
                 {
                     continue;
                 }
-                let adopted = match declared.version.tag {
-                    VersionTag::Folder => self.rebase_contained_folder(declared, &folder)?,
-                    VersionTag::Npm
-                    | VersionTag::DistTag
-                    | VersionTag::Git
-                    | VersionTag::Github => declared,
-                    VersionTag::Tarball
-                        if matches!(
-                            declared.version.tarball().uri,
-                            dependency::tarball::Uri::Remote(_)
-                        ) =>
-                    {
-                        declared
+                let adopted = match &declared.version.value {
+                    &dependency::Value::Folder(path) => {
+                        self.rebase_contained_folder(declared, path, &folder)?
                     }
+                    dependency::Value::Npm(_)
+                    | dependency::Value::DistTag(_)
+                    | dependency::Value::Git(_)
+                    | dependency::Value::Github(_)
+                    | dependency::Value::Tarball(dependency::TarballInfo {
+                        uri: dependency::URI::Remote(_),
+                        ..
+                    }) => declared,
                     // `workspace:`, `link:`, `catalog:` and a tarball's path mean something in the
                     // project of the package's author. Here they would be read in the user's.
                     _ => continue,
@@ -359,26 +350,24 @@ impl PackageManager {
     }
 
     /// Returns `row`, a `file:` dependency that the package.json in the folder `base` declares,
-    /// with its path made relative to the package's root.
+    /// with its path `folder` made relative to the package's root.
     fn rebase_contained_folder(
         &mut self,
         row: Dependency,
+        folder: SemverString,
         base: &[u8],
     ) -> Result<Dependency, bun_alloc::AllocError> {
-        let folder = (row.version.folder()).slice(self.lockfile.buffers.string_bytes.as_slice());
+        let folder = folder.slice(self.lockfile.buffers.string_bytes.as_slice());
+        let folder: &[u8] = &bun_paths::from_portable(folder);
         // An absolute path is left as it is, and the resolver rejects it.
         if bun_paths::is_absolute(folder) {
             return Ok(row);
         }
-        let joined = [base, b"/", folder].concat();
-        let mut spill = Vec::new();
-        let literal = [
-            b"file:".as_slice(),
-            bun_paths::resolve_path::normalize_string_spill::<true, bun_paths::platform::Loose>(
-                &mut spill, &joined,
-            ),
-        ]
-        .concat();
+        let joined = Path::join(&[base, folder]).into_portable();
+        let literal = match bun_paths::without_trailing_sep(&joined) {
+            b"." => b"file:".to_vec(),
+            joined => [b"file:", joined].concat(),
+        };
         let literal = self.lockfile.string_buf().append(&literal)?;
         let sliced = literal.sliced(self.lockfile.buffers.string_bytes.as_slice());
         let version = dependency::parse_with_tag(
@@ -387,7 +376,7 @@ impl PackageManager {
             sliced.slice,
             VersionTag::infer(sliced.slice),
             &sliced,
-            Some(self.log_mut()),
+            Some(self.log),
             None,
         )
         .unwrap_or_default();
@@ -440,11 +429,6 @@ impl PackageManager {
                     // package.json doesn't exist, no dependencies to worry about but we need to decide on a name for the dependency
                     {
                         let mut builder = self.lockfile.string_builder();
-
-                        builder.count(&fallback_name);
-                        resolver.count(&mut builder, &Expr::default());
-
-                        bun_core::handle_oom(builder.allocate());
 
                         let name = builder.append::<ExternalString>(&fallback_name);
                         pkg.name = name.value;
@@ -521,7 +505,7 @@ impl PackageManager {
             let parsed = listed.package.parse(
                 &mut listed.lockfile,
                 self,
-                &mut bun_ast::Log::init(),
+                &bun_ast::Log::init(),
                 &source,
                 &mut OnlyDependencies,
                 Features::NPM,
@@ -605,13 +589,9 @@ impl PackageManager {
             return true;
         };
         let install_peer = self.look_ahead.in_peer_pass;
-        if let Err(err) = run_tasks::resolve_waiters_of_appended_package(
-            self,
-            task_id,
-            &package,
-            install_peer,
-            &Cell::new(false),
-        ) {
+        if let Err(err) =
+            run_tasks::resolve_waiters_of_appended_package(self, task_id, &package, install_peer)
+        {
             let dependency = self.lockfile.buffers.dependencies[row as usize].clone();
             enqueue::add_dependency_error(self, &dependency, err);
         }
@@ -625,7 +605,6 @@ impl PackageManager {
     pub(crate) fn process_dependency_list_item(
         &mut self,
         item: &TaskCallbackContext,
-        any_root: Option<&Cell<bool>>,
         install_peer: bool,
     ) -> Result<(), crate::Error> {
         match *item {
@@ -657,12 +636,6 @@ impl PackageManager {
                         from_command: false,
                     })?;
                 }
-                if is_root
-                    && let Some(any_root) = any_root
-                    && self.lockfile.buffers.resolutions[dependency_id as usize] != resolution
-                {
-                    any_root.set(true);
-                }
             }
             // A linker's `run_tasks` starts this checkout. Here it would be dropped.
             TaskCallbackContext::GitCheckout { .. } => {
@@ -687,7 +660,7 @@ impl PackageManager {
     pub(crate) fn is_ready_for_peers(&self) -> bool {
         self.has_peers_to_process()
             // An error ends the install, so the peers are not worth their requests.
-            && !self.log_mut().has_errors()
+            && !self.log.has_errors()
     }
 
     /// Queues the deferred peers for `drain_dependency_list`, in `peer_batch_order`. The first

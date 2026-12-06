@@ -4,7 +4,8 @@ use crate::builtins::table::{self, BuiltinId, MemberLookup};
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, Parent, SymbolId};
 use bun_sema::fold::{Constant, FoldedValue};
-use bun_sema::hir::{BinOp, ExprId, ExprKind, MemberKey, StmtId, StmtKind, UnOp};
+use bun_sema::hir::{BinOp, ExprId, ExprKind, MemberKey, NodeData, StmtId, StmtKind, UnOp};
+use smallvec::SmallVec;
 
 #[derive(Copy, Clone)]
 enum Node {
@@ -21,8 +22,20 @@ impl Resolver<'_, '_> {
         }
     }
 
-    fn reads_member(&self, value: ExprId, member: BuiltinId, filled: Option<SymbolId>) -> bool {
+    fn find_variable_named(&self, name: ExprId) -> Option<SymbolId> {
         let (hir, bound) = (self.input.hir, self.input.bound);
+        match (hir[name].kind, bound.binding(name)) {
+            (ExprKind::Ident(_), Binding::Symbol(variable))
+                if bound.dynamic_lookup_scope(NodeData::Expr(name)).is_none() =>
+            {
+                Some(variable)
+            }
+            _ => None,
+        }
+    }
+
+    fn reads_member(&self, value: ExprId, member: BuiltinId, filled: Option<SymbolId>) -> bool {
+        let hir = self.input.hir;
         let mut value = hir.skip_type_assertions(value);
         while let ExprKind::Assign {
             op: None,
@@ -33,7 +46,7 @@ impl Resolver<'_, '_> {
             value = hir.skip_type_assertions(stored);
         }
         if let (ExprKind::Ident(_), Some(filled)) = (hir[value].kind, filled) {
-            return bound.binding(value) == Binding::Symbol(filled);
+            return self.find_variable_named(value) == Some(filled);
         }
         if let Some(exact) = self.value_of(value) {
             return table::canonical_id(exact.path.id) == member;
@@ -56,7 +69,7 @@ impl Resolver<'_, '_> {
         test: ExprId,
         member: BuiltinId,
     ) -> Option<SymbolId> {
-        let (hir, bound) = (self.input.hir, self.input.bound);
+        let hir = self.input.hir;
         let ExprKind::Binary { op, left, right } = hir[hir.skip_type_assertions(test)].kind else {
             return None;
         };
@@ -71,23 +84,30 @@ impl Resolver<'_, '_> {
             else {
                 return None;
             };
-            match (hir[target].kind, bound.binding(target)) {
-                (ExprKind::Ident(_), Binding::Symbol(variable))
-                    if self.reads_member(value, member, None) =>
-                {
-                    Some(variable)
-                }
-                _ => None,
-            }
+            self.find_variable_named(target)
+                .filter(|_| self.reads_member(value, member, None))
         })
     }
 
+    /// Nothing in `test` may give the variable another value: no other store into it, and nothing that runs code.
     fn leaves_variable_filled(&self, test: ExprId, member: BuiltinId, variable: SymbolId) -> bool {
-        let (hir, bound) = (self.input.hir, self.input.bound);
+        let hir = self.input.hir;
         let leaves = |part: ExprId| self.leaves_variable_filled(part, member, variable);
-        match hir[hir.skip_type_assertions(test)].kind {
-            ExprKind::Ident(_)
-            | ExprKind::This
+        let mut test = hir.skip_type_assertions(test);
+        while let ExprKind::Binary {
+            op: BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::EqEqEq | BinOp::NotEqEq,
+            left,
+            right,
+        } = hir[test].kind
+        {
+            if !leaves(right) {
+                return false;
+            }
+            test = hir.skip_type_assertions(left);
+        }
+        match hir[test].kind {
+            ExprKind::Ident(_) => self.find_variable_named(test).is_some(),
+            ExprKind::This
             | ExprKind::Null
             | ExprKind::True
             | ExprKind::False
@@ -98,21 +118,14 @@ impl Resolver<'_, '_> {
                 op: UnOp::Not | UnOp::Typeof | UnOp::Void,
                 operand,
             } => leaves(operand),
-            ExprKind::Binary {
-                op: BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::EqEqEq | BinOp::NotEqEq,
-                left,
-                right,
-            } => leaves(left) && leaves(right),
             ExprKind::Assign {
                 op: None,
                 target,
                 value,
-            } => match (hir[target].kind, bound.binding(target)) {
-                (ExprKind::Ident(_), Binding::Symbol(stored)) if stored == variable => {
-                    self.reads_member(value, member, None)
-                }
-                (ExprKind::Ident(_), Binding::Symbol(_)) => leaves(value),
-                _ => false,
+            } => match self.find_variable_named(target) {
+                Some(stored) if stored == variable => self.reads_member(value, member, None),
+                Some(_) => leaves(value),
+                None => false,
             },
             _ => false,
         }
@@ -149,12 +162,19 @@ impl Resolver<'_, '_> {
         member: BuiltinId,
         filled: Option<SymbolId>,
     ) -> Option<bool> {
-        let (hir, decisions) = (self.input.hir, self.input.decisions);
-        let test = hir.skip_type_assertions(test);
-        if self.reads_member(test, member, filled) {
-            return Some(true);
+        let hir = self.input.hir;
+        // A row of tests nests to the left, as deep as it is long.
+        let mut row: SmallVec<[(BinOp, ExprId, ExprId); 8]> = SmallVec::new();
+        let mut first = hir.skip_type_assertions(test);
+        while let ExprKind::Binary {
+            op: op @ (BinOp::And | BinOp::Or),
+            left,
+            right,
+        } = hir[first].kind
+        {
+            row.push((op, left, right));
+            first = hir.skip_type_assertions(left);
         }
-        let answer = |test: ExprId| self.find_answer_where_member_is_there(test, member, filled);
         let answer_behind = |left: ExprId, right: ExprId| {
             let filled = self
                 .find_variable_filled_with_member(left, member)
@@ -162,29 +182,36 @@ impl Resolver<'_, '_> {
                 .filter(|&variable| self.leaves_variable_filled(left, member, variable));
             self.find_answer_where_member_is_there(right, member, filled)
         };
+        let mut answer = self.find_answer_of_single_test(first, member, filled);
+        while let Some((op, left, right)) = row.pop() {
+            let behind = answer_behind(left, right);
+            let settles = op == BinOp::Or;
+            answer = match (answer, behind) {
+                (Some(it), _) | (_, Some(it)) if it == settles => Some(settles),
+                (Some(_), Some(_)) => Some(!settles),
+                _ => None,
+            };
+        }
+        answer
+    }
+
+    fn find_answer_of_single_test(
+        &self,
+        test: ExprId,
+        member: BuiltinId,
+        filled: Option<SymbolId>,
+    ) -> Option<bool> {
+        let (hir, decisions) = (self.input.hir, self.input.decisions);
+        if self.reads_member(test, member, filled) {
+            return Some(true);
+        }
         match hir[test].kind {
             ExprKind::Unary {
                 op: UnOp::Not,
                 operand,
-            } => answer(operand).map(|it| !it),
-            ExprKind::Binary {
-                op: BinOp::And,
-                left,
-                right,
-            } => match (answer(left), answer_behind(left, right)) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            },
-            ExprKind::Binary {
-                op: BinOp::Or,
-                left,
-                right,
-            } => match (answer(left), answer_behind(left, right)) {
-                (Some(true), _) | (_, Some(true)) => Some(true),
-                (Some(false), Some(false)) => Some(false),
-                _ => None,
-            },
+            } => self
+                .find_answer_where_member_is_there(operand, member, filled)
+                .map(|it| !it),
             ExprKind::Binary {
                 op: op @ (BinOp::EqEq | BinOp::EqEqEq | BinOp::NotEq | BinOp::NotEqEq),
                 left,

@@ -1,18 +1,18 @@
 // What the compiler reads in place of src/js/node/_http_incoming.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 28181b2c5a22f824a8caebb17a1f5a3d65525df1d060b79b1a452932b3f20a1f.
+// Written against that file with the SHA-256 7470c1fa258f956881da850ac8274fccea7e1117be92340f4c743d264de38c76.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_incoming"
 // This is a port of Node.js's lib/_http_incoming.js adapted so that the
 // native Bun.serve-based node:http server can construct IncomingMessage
-// instances directly from its native handle (the `kHandle` constructor form).
+// instances directly from its native handle (the `kMadeOverHandle` constructor form).
 // https://github.com/nodejs/node/blob/v26.3.0/lib/_http_incoming.js
 const Readable = require("internal/streams/readable");
 const { Stream } = require("internal/streams/legacy");
 // callback-style stream.finished (returns a cleanup function)
 const finished = require("internal/streams/end-of-stream");
 const streamState = require("internal/streams/state");
-const { advanceFlags, addFlags, removeFlags, isReadableState, internals, createUnreadByteState } = streamState;
+const { advanceFlags, addFlags, internals, createUnreadByteState } = streamState;
 const kState: typeof streamState.kState = streamState.kState;
 const EventEmitterPrototype = require("node:events").prototype;
 const kDecoderValue: typeof streamState.kDecoderValue = streamState.kDecoderValue;
@@ -21,6 +21,7 @@ const shared = require("internal/shared");
 const {
   nextTick: originalNextTick,
   enqueueTick1,
+  ticksAreUnhooked,
   queueTick1,
   queueTick2,
   queueTick3,
@@ -38,17 +39,17 @@ const {
   emitEOFIncomingMessageOuter,
   clearServerParserIncoming,
   onDataIncomingMessage,
+  takeBodyDataInFull,
   takeRequestTrailers,
 } = http;
 // A symbol taken out of a pattern is a plain `symbol` for the type checker, and what it keys is untyped.
 const kCapture: typeof shared.kCapture = shared.kCapture;
 const kShapeMode: typeof shared.kShapeMode = shared.kShapeMode;
-const kAutoDestroyed: typeof shared.kAutoDestroyed = shared.kAutoDestroyed;
 const abortedSymbol: typeof http.abortedSymbol = http.abortedSymbol;
 const kAbortController: typeof http.kAbortController = http.kAbortController;
 const eofInProgress: typeof http.eofInProgress = http.eofInProgress;
 const kHandle: typeof http.kHandle = http.kHandle;
-const kHandoffResponse: typeof http.kHandoffResponse = http.kHandoffResponse;
+const kMadeOverHandle: typeof http.kMadeOverHandle = http.kMadeOverHandle;
 const kHeaderSource: typeof http.kHeaderSource = http.kHeaderSource;
 const noBodySymbol: typeof http.noBodySymbol = http.noBodySymbol;
 const kReqShouldKeepAlive: typeof http.kReqShouldKeepAlive = http.kReqShouldKeepAlive;
@@ -62,12 +63,20 @@ const constructReadable = internals.constructReadable!;
 const resumeOnNextTick = internals.resumeOnNextTick!;
 const endOnNextTick = internals.endOnNextTick!;
 const preallocatedEvents = internals.preallocatedEvents!;
+const holdsNoAccessor = internals.holdsNoAccessor!;
+const hearsNothingUnderClose = internals.hearsNothingUnderClose!;
+const hearsNothingUnderEnd = internals.hearsNothingUnderEnd!;
+const hearsNothingUnderReadable = internals.hearsNothingUnderReadable!;
+const hearsNothingButErrors = internals.hearsNothingButErrors!;
+const isPlainReadableState = internals.isPlainReadableState!;
 const finishReadOfNothing = internals.finishReadOfNothing!;
 const finishResume = internals.finishResume!;
 const readMoreLater = internals.readMoreLater!;
 const readMoreOnNextTick = internals.readMoreOnNextTick!;
 const emitReadableNow = internals.emitReadableNow!;
 const finishEnd = internals.finishEnd!;
+const emitsToListeners = internals.emitsToListeners!;
+const emitData = internals.emitData!;
 const { read, push, resume, removeAllListeners } = internals.readableMethods!;
 const { destroy, closeAfterThrow } = internals.destroyMethods!;
 const {
@@ -99,6 +108,7 @@ const kNeedReadable = 1 << 13;
 const kEmittedReadable = 1 << 14;
 const kReadableListening = 1 << 15;
 const kResumeScheduled = 1 << 16;
+const kMultiAwaitDrain = 1 << 17;
 const kReadingMore = 1 << 18;
 const kDataEmitted = 1 << 19;
 const kDefaultUTF8Encoding = 1 << 20;
@@ -107,11 +117,16 @@ const kEncoding = 1 << 22;
 const kHasFlowing = 1 << 23;
 const kFlowing = 1 << 24;
 const kHasPaused = 1 << 25;
+const kPaused = 1 << 26;
 const kDataListening = 1 << 27;
 
 const kFlagsUntouched = kAutoDestroy | kEmitClose | kConstructed | kSync | kReadingMore | kDefaultUTF8Encoding;
 const kFlagsResumed = kFlagsUntouched | kHasFlowing | kFlowing | kHasPaused | kResumeScheduled;
+// What resume() has stored where it reads process.nextTick.
+const kFlagsResuming = kFlagsResumed & ~kHasPaused;
 const kFlagsReading = (kFlagsResumed | kReading | kNeedReadable) & ~(kSync | kReadingMore | kResumeScheduled);
+// What read(0) inside resume_() has stored where _read() reads process.nextTick.
+const kFlagsInRead = kFlagsReading | kSync | kResumeScheduled;
 const kFlagsEnded = (kFlagsReading | kEnded) & ~(kReading | kNeedReadable);
 const kFlagsDestroyed = kFlagsEnded | kEndEmitted | kDestroyed;
 const kFlagsClosed = kFlagsDestroyed | kClosed;
@@ -186,7 +201,6 @@ declare global {
       _dumpAndCloseReadable(): void;
       _dump(): void;
       [kHeaders]: IncomingHttpHeaders | null;
-      [kAutoDestroyed]: boolean | undefined;
       [kHeadersDistinct]?: Dictionary<string[]>;
       [kHeadersCount]: number;
       [kRawHeaders]: string[] | null;
@@ -195,6 +209,9 @@ declare global {
       [kTrailersCount]: number;
       [kAbortController]: AbortController | null;
     }
+
+    /** A stream that a program passes to a response in place of a request, with the members that the response reads. */
+    interface SubstituteRequest extends Readable, Omit<IncomingMessage, keyof Readable> {}
 
     type IncomingMessageConstructor = typeof IncomingMessage;
   }
@@ -220,7 +237,7 @@ function storeUnderName(message: $Node.IncomingMessage, name: string, value: unk
 
 function IncomingMessage(
   this: $Node.IncomingMessage,
-  socket?: $Node.HttpSocket | null | typeof kHandle,
+  socket?: $Node.HttpSocket | null | typeof kMadeOverHandle,
   nativeUrl: string | undefined = undefined,
   nativeMethod: string | undefined = undefined,
   _nativeHeaders: undefined = undefined,
@@ -230,8 +247,17 @@ function IncomingMessage(
   nativeSocket: $Node.HttpServerSocket | undefined = undefined,
   nativeHighWaterMark: number | undefined = undefined,
 ) {
-  const isFromNativeServer = socket === kHandle;
-  const isUnreadFromNativeServer = isFromNativeServer && nativeHighWaterMark !== undefined && this._construct == null;
+  const isFromNativeServer = socket === kMadeOverHandle;
+  const isUnreadFromNativeServer =
+    isFromNativeServer &&
+    nativeHighWaterMark !== undefined &&
+    IS_COMPILED_AHEAD_OF_TIME &&
+    $findsDeclaredMember(Object.prototype, "__proto__") &&
+    $findsDeclaredMember(Number, "isInteger") &&
+    $findsDeclaredMember(Math, "floor") &&
+    $isPlainHeirOf(this, IncomingMessage) &&
+    $findsNoMember(this, "_construct") &&
+    this._events === undefined;
   if (isUnreadFromNativeServer) {
     // The stores of below for this one case, in their order, with nothing between them: behind each choice and each call a compiler ahead of time asks anew whether the object is still as it was made.
     const rawTrailers: string[] = [];
@@ -260,7 +286,7 @@ function IncomingMessage(
     this.socket = nativeSocket;
     this.client = nativeSocket;
     this.upgrade = null;
-    this._events = events;
+    this._events = events as unknown as $Node.Events;
     this._readableState = state;
     this[kShapeMode] = true;
     this._maxListeners ??= undefined;
@@ -277,7 +303,8 @@ function IncomingMessage(
   this.complete = false;
   this._closed = false;
   this[kHeaders] = null;
-  this[kReqShouldKeepAlive] = undefined;
+  // The dispatcher that hands over a high-water mark stores no answer of its own.
+  this[kReqShouldKeepAlive] = isFromNativeServer && nativeHighWaterMark !== undefined ? true : undefined;
   this[kRawHeaders] = null;
   this[kHeaderSource] = isFromNativeServer ? nativeHandle : undefined;
   this[kHeadersCount] = 0;
@@ -295,7 +322,7 @@ function IncomingMessage(
     this.client = nativeSocket;
     this.upgrade = null;
     // A Readable looks on its options for names that they do not hold.
-    if (IS_COMPILED_AHEAD_OF_TIME && $isObjectPrototypeWithoutAddedNames()) {
+    if (IS_COMPILED_AHEAD_OF_TIME && $isObjectPrototypeWithoutAddedNames() && $isPlainHeirOf(this, IncomingMessage)) {
       constructReadable(this, nativeSocket ? nativeSocket.readableHighWaterMark : undefined);
     } else Readable.$call(this, nativeSocket ? { highWaterMark: nativeSocket.readableHighWaterMark } : undefined);
     addFlags(this._readableState, kReadingMore);
@@ -325,6 +352,18 @@ function IncomingMessage(
   this._readableState.readingMore = true;
 }
 $toClass(IncomingMessage, "IncomingMessage", Readable);
+
+function isPlainRequest(stream: $Node.AnyStream | ReadableStream | WritableStream): stream is $Node.AnyStream {
+  return (
+    $isPlainInstanceOf(stream, IncomingMessage) &&
+    $findsDeclaredMember(stream, "pipe", IncomingMessage) &&
+    $findsDeclaredMember(stream, "on", IncomingMessage) &&
+    $findsNoMember(stream, "_writableState") &&
+    $findsNoMember(stream, "write") &&
+    isPlainReadableState((stream as $Node.AnyStream)._readableState)
+  );
+}
+internals.isPlainRequest = isPlainRequest;
 Object.$defineProperty(IncomingMessage, "length", { __proto__: null, value: 1, configurable: true });
 const IncomingMessagePrototype: object = IncomingMessage.prototype;
 
@@ -360,7 +399,7 @@ ObjectDefineProperty(IncomingMessage.prototype, "aborted", {
 });
 
 // Materializes on first read from the bytes captured on the native handle
-// (takeRawHeaders). Assignment (the llhttp client path, or user code)
+// (takeRawHeaders). Assignment (the client path, or user code)
 // short-circuits materialization through the setter.
 function getRawHeaders(this: $Node.IncomingMessage) {
   let raw = this[kRawHeaders];
@@ -398,26 +437,25 @@ function findsWithoutAsking(message: object, name: string, own: unknown): boolea
 
 // Whether a read of `message.rawHeaders` reaches the accessor above, which is not configurable.
 function readsRawHeadersThroughAccessor(message: $Node.IncomingMessage): boolean {
+  if (IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(message, "rawHeaders", IncomingMessage)) return true;
   if (ObjectHasOwn(message, "rawHeaders")) return false;
   const parent: object | null = ObjectGetPrototypeOf(message);
   if (parent === IncomingMessagePrototype) return true;
   return parent !== null && ObjectPrototypeLookupGetter.$call(parent, "rawHeaders") === getRawHeaders;
 }
 
-// Whether a read of `message.readableEnded` reaches the accessor of Readable.prototype, which is not configurable.
-function readsReadableEndedThroughAccessor(message: $Node.IncomingMessage): boolean {
-  // An heir may declare an accessor of its own, and the question answers for the class that the message is of.
-  if (IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(message, "readableEnded")) {
+// Whether reads of `message.readableEnded` and `message.destroyed` reach the accessors of Readable.prototype, which are not configurable.
+function readsItsEndThroughAccessors(message: $Node.IncomingMessage): boolean {
+  if (
+    IS_COMPILED_AHEAD_OF_TIME &&
+    $findsDeclaredMember(message, "readableEnded", IncomingMessage) &&
+    $findsDeclaredMember(message, "destroyed", IncomingMessage)
+  ) {
     return true;
   }
-  if (ObjectHasOwn(message, "readableEnded")) return false;
-  let level: object | null = ObjectGetPrototypeOf(message);
-  if (level === IncomingMessagePrototype) {
-    if (ObjectHasOwn(IncomingMessagePrototype, "readableEnded")) return false;
-    level = ObjectGetPrototypeOf(IncomingMessagePrototype);
-  }
+  let level: object | null = message;
   while (level !== ReadablePrototype) {
-    if (level === null || ObjectHasOwn(level, "readableEnded")) return false;
+    if (level === null || ObjectHasOwn(level, "readableEnded") || ObjectHasOwn(level, "destroyed")) return false;
     level = ObjectGetPrototypeOf(level);
   }
   return true;
@@ -554,13 +592,12 @@ function resumeIfReadable(socket: $Node.HttpSocket) {
 }
 
 function resumeReadableConnection(req: $Node.IncomingMessage, socket: $Node.HttpSocket) {
-  if (req.upgrade || socket[kHandoffResponse] !== undefined) {
+  if (req.upgrade || socket.parser === null) {
     ("unlikely");
-    // Upgrade request with a body (Node 26 semantics): reading the request must not flip the raw socket into flowing mode - tunnel bytes pushed to the socket before the 'upgrade' listener attaches its own 'data' handler would be discarded by a flowing stream with no readers.
+    // Upgrade request with a body (Node 26 semantics): reading the request must not flip the raw socket into flowing mode - raw bytes pushed to the socket before the 'upgrade' listener attaches its own 'data' handler would be discarded by a flowing stream with no readers.
     onIncomingMessageResumeNodeHTTPResponse.$call(req);
   } else if (!socket._paused) {
-    const resumeUnlessFlowing = socket.$resumeUnlessFlowing;
-    if (resumeUnlessFlowing !== undefined) resumeUnlessFlowing.$call(socket, true);
+    if (socket.$resumeUnlessFlowing !== undefined) http.requestRoad.resumeUnlessFlowing!(socket, true);
     else {
       ("unlikely");
       if (IS_COMPILED_AHEAD_OF_TIME) $callNoInline(resumeIfReadable, undefined, socket);
@@ -572,8 +609,10 @@ function resumeReadableConnection(req: $Node.IncomingMessage, socket: $Node.Http
 const incomingMessageRead = function _read(this: $Node.IncomingMessage, _n: number) {
   if (!this._consuming) {
     const state = this._readableState;
-    if (isReadableState(state)) removeFlags(state, kReadingMore);
-    else {
+    // The accessor of the class clears a bit. Any other state, and any other thing under the name, is stored into by name.
+    if (IS_COMPILED_AHEAD_OF_TIME && isPlainReadableState(state) && $findsDeclaredMember(state, "readingMore")) {
+      state[kState] &= ~kReadingMore;
+    } else {
       ("unlikely");
       (state as $Node.ReadableState).readingMore = false;
     }
@@ -640,9 +679,7 @@ const incomingMessageDestroy = function _destroy(
     // (node's _destroy null-socket check).
     this[kHandle] = undefined;
     handle.onabort = handle.ondata = undefined;
-    let connection: $Node.IncomingMessage["socket"];
-    if (!handle.finished && shouldEmitAborted && (connection = this.socket)) {
-      http.responseRoad.flushSocketHeldChunk?.(connection);
+    if (!handle.finished && shouldEmitAborted && this.socket) {
       handle.abort();
     }
     const socket = this.socket;
@@ -665,7 +702,11 @@ const incomingMessageDestroy = function _destroy(
     socket.destroy(err);
     const state = { cleanup: undefined as undefined | (() => void) };
     state.cleanup = finished(socket, onFinishedAfterDestroy.bind(this, state, err, cb));
+  } else if (err == null && !this.aborted) {
+    cb();
   } else {
+    // pipeline() and `for await` destroy a request but keep its connection (req.socket is null). The rest of the body is dropped, not held back.
+    if (!socket && !this.complete) readStart(this.client);
     process.nextTick(onError, this, err, cb);
   }
 };
@@ -985,38 +1026,86 @@ const dump = function _dump(this: $Node.IncomingMessage) {
     this.removeAllListeners("data");
     if (endsUnwatched(this)) return;
     // ondata stays armed: it drops the chunks and still delivers the last one, which completes the request.
-    this.resume();
+    if (this._readableState.ended && !this.destroyed && this.readableLength === 0) this.read(0);
+    else this.resume();
   }
 };
 IncomingMessage.prototype._dump = dump;
 
-function isUnheard(req: $Node.IncomingMessage, name: string) {
-  if (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "emit")) && !findsWithoutAsking(req, "emit", emit))
+// A table of listeners as it was born holds its names as data and no other name: a look into it runs no code of the program. Any other table is not looked into: whoever asks goes the long way, where plain's text looks. The looks stand beside the table's maker.
+function isCloseUnheard(req: $Node.IncomingMessage): boolean {
+  if (
+    !(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "emit", IncomingMessage)) &&
+    !findsWithoutAsking(req, "emit", emit)
+  )
     return false;
-  // A stream whose `_events` are preallocated has no `_eventsCount` of its own until a listener is added, so the count is not what is asked first.
+  return IS_COMPILED_AHEAD_OF_TIME && hearsNothingUnderClose(req._events);
+}
+
+function isEndUnheard(req: $Node.IncomingMessage): boolean {
+  if (
+    !(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "emit", IncomingMessage)) &&
+    !findsWithoutAsking(req, "emit", emit)
+  )
+    return false;
+  return IS_COMPILED_AHEAD_OF_TIME && hearsNothingUnderEnd(req._events);
+}
+
+function isReadableUnheard(req: $Node.IncomingMessage): boolean {
+  if (
+    !(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "emit", IncomingMessage)) &&
+    !findsWithoutAsking(req, "emit", emit)
+  )
+    return false;
+  return IS_COMPILED_AHEAD_OF_TIME && hearsNothingUnderReadable(req._events);
+}
+
+// `resume` is no name of the born table: where it is absent it is looked for on Object.prototype.
+function isResumeUnheard(req: $Node.IncomingMessage): boolean {
+  if (
+    !(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "emit", IncomingMessage)) &&
+    !findsWithoutAsking(req, "emit", emit)
+  )
+    return false;
   const events = req._events;
-  if (events === undefined) return req._eventsCount === 0;
-  return events[name] === undefined;
+  return (
+    IS_COMPILED_AHEAD_OF_TIME &&
+    holdsNoAccessor(events) &&
+    $isObjectPrototypeWithoutAddedNames() &&
+    events!.resume === undefined
+  );
+}
+
+// The end of an untouched request looks, in plain's text, under removeListener and data (removeAllListeners("data")), resume, readable, end and close. A store into the table does not move the count.
+function isEndOfUntouchedRequestUnheard(req: $Node.IncomingMessage): boolean {
+  return IS_COMPILED_AHEAD_OF_TIME && hearsNothingButErrors(req._events) && $isObjectPrototypeWithoutAddedNames();
 }
 
 function endsUnwatched(req: $Node.IncomingMessage) {
   let state: $Node.ReadableState;
   try {
-    // A process.nextTick of the program's own is handed the callbacks: it sees those of the long road.
     if (
-      !(IS_COMPILED_AHEAD_OF_TIME && $isPlainInstanceOf(req, IncomingMessage)) ||
+      !(IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(req, IncomingMessage)) ||
       !req[noBodySymbol] ||
-      (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "resume")) &&
-        !findsWithoutAsking(req, "resume", resume)) ||
-      !ticksAreUnseen()
+      (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "resume", IncomingMessage)) &&
+        !findsWithoutAsking(req, "resume", resume))
     ) {
       return false;
     }
     state = req._readableState;
-    if (!advanceFlags(state, kFlagsUntouched, kFlagsResumed)) return false;
+    if (!advanceFlags(state, kFlagsUntouched, kFlagsResuming)) return false;
   } catch {
     return false;
   }
+  // resume() reads process.nextTick here, behind those stores: what an accessor there throws comes out of _dump() as it comes out of resume().
+  if (!ticksAreUnseen() || state[kState] !== kFlagsResuming) {
+    ("unlikely");
+    // A process.nextTick of the program's own is handed the callback of the long road, and an accessor may have touched the request: the rest of resume().
+    queueTick2(resumeOnNextTick, req, state);
+    state[kState] = (state[kState] | kHasPaused) & ~kPaused;
+    return true;
+  }
+  state[kState] = kFlagsResumed | 0;
   queueTick2(resumeUnwatched, req, state);
   return true;
 }
@@ -1025,16 +1114,17 @@ function resumesUnwatched(req: $Node.IncomingMessage, state: $Node.ReadableState
   try {
     return (
       IS_COMPILED_AHEAD_OF_TIME &&
-      $isPlainInstanceOf(req, IncomingMessage) &&
+      $isPlainHeirOf(req, IncomingMessage) &&
       !!req[kHandle] &&
       !req._consuming &&
       !req[eofInProgress] &&
-      ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "read")) || findsWithoutAsking(req, "read", read)) &&
-      ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_read")) ||
+      ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "read", IncomingMessage)) ||
+        findsWithoutAsking(req, "read", read)) &&
+      ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_read", IncomingMessage)) ||
         findsWithoutAsking(req, "_read", incomingMessageRead)) &&
       req._readableState === state &&
-      isUnheard(req, "resume") &&
-      advanceFlags(state, kFlagsResumed, kFlagsReading)
+      $findsDeclaredMember(state, "readingMore") &&
+      advanceFlags(state, kFlagsResumed, kFlagsInRead)
     );
   } catch {
     return false;
@@ -1046,29 +1136,42 @@ function resumeUnwatched(req: $Node.IncomingMessage, state: $Node.ReadableState)
     ("unlikely");
     return resumeOnNextTick(req, state);
   }
+  let unseen = false;
   try {
     req._consuming = true;
     resumeConnection(req);
     req[eofInProgress] = true;
+    // The socket's resume() may be the program's: the look and the word stand behind it.
+    unseen = isResumeUnheard(req) && ticksAreUnseen() && state[kState] === kFlagsInRead;
+    if (!unseen) {
+      ("unlikely");
+      queueTick1(emitEOFIncomingMessageOuter, req);
+    }
   } catch (err) {
-    state[kState] |= kSync | kResumeScheduled;
+    unseen = false;
     const stream: $Node.Readable = req;
     errorOrDestroy(stream, err as Error);
+  }
+  if (!unseen) {
+    ("unlikely");
     finishReadOfNothing(state);
     return finishResume(req, state);
   }
-  if (ring.read === ring.write && ticksAreUnseen()) endUnwatched(req);
-  else queueTick1(endUnwatched, req);
+  state[kState] = kFlagsReading | 0;
+  if (ring.read === ring.write) endUnwatched(req);
+  else enqueueTick1(endUnwatched, req);
 }
 
 function endsItsBodyUnwatched(req: $Node.IncomingMessage): boolean {
   try {
     return (
       IS_COMPILED_AHEAD_OF_TIME &&
-      $isPlainInstanceOf(req, IncomingMessage) &&
-      ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "push")) || findsWithoutAsking(req, "push", push)) &&
-      ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "read")) || findsWithoutAsking(req, "read", read)) &&
-      isUnheard(req, "readable") &&
+      $isPlainHeirOf(req, IncomingMessage) &&
+      isReadableUnheard(req) &&
+      ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "push", IncomingMessage)) ||
+        findsWithoutAsking(req, "push", push)) &&
+      ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "read", IncomingMessage)) ||
+        findsWithoutAsking(req, "read", read)) &&
       advanceFlags(req._readableState, kFlagsReading, kFlagsEnded)
     );
   } catch {
@@ -1109,20 +1212,22 @@ function destroyUnwatched(
 
 function handleToDestroyUnwatched(req: $Node.IncomingMessage, state: $Node.ReadableState) {
   try {
-    if (!(IS_COMPILED_AHEAD_OF_TIME && $isPlainInstanceOf(req, IncomingMessage))) return undefined;
+    if (!(IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(req, IncomingMessage)) || !isEndUnheard(req)) return undefined;
     const handle = req[kHandle] as $Node.NodeHTTPResponse | undefined;
+    let side = 0;
     if (
       !handle ||
       !req.complete ||
-      mayHaveWritableSide(req) ||
-      (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "destroy")) &&
+      (side = writableSideOf(req)) === 2 ||
+      (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "destroy", IncomingMessage)) &&
         !findsWithoutAsking(req, "destroy", destroy)) ||
-      (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_destroy")) &&
+      (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_destroy", IncomingMessage)) &&
         !findsWithoutAsking(req, "_destroy", incomingMessageDestroy)) ||
       req._readableState !== state ||
+      // destroy() reads it once more.
+      (side === 1 && !!req._writableState) ||
       !readsItsSocketUnseen(req) ||
-      !isUnheard(req, "end") ||
-      !readsReadableEndedThroughAccessor(req) ||
+      !readsItsEndThroughAccessors(req) ||
       !advanceFlags(state, kFlagsEnded, kFlagsDestroyed)
     ) {
       return undefined;
@@ -1139,30 +1244,51 @@ function destroyOnNextTick(req: $Node.IncomingMessage, state: $Node.ReadableStat
     ("unlikely");
     return endOnNextTick(state, req);
   }
-  req[kAutoDestroyed] = true;
+  let unseen: boolean;
   try {
     req[kHandle] = undefined;
     handle.onabort = undefined;
+    unseen = ticksAreUnseen();
   } catch (err) {
     return closeAfterThrow(req, state, err);
   }
-  queueTick1(closeUnwatched, req);
+  if (!unseen) {
+    ("unlikely");
+    return closeAsDestroyDoes(req, state);
+  }
+  enqueueTick1(closeUnwatched, req);
+}
+
+// _destroy() reads process.nextTick once, behind the mark and its stores, and what that read throws closes the request. A function of the program's own is handed what _destroy() hands it.
+function closeAsDestroyDoes(req: $Node.IncomingMessage, state: $Node.ReadableState) {
+  let isCalled = false;
+  function onDestroy(err?: Error | null) {
+    if (isCalled) return;
+    isCalled = true;
+    closeAfterThrow(req, state, err);
+  }
+  try {
+    emitErrorNextTickIfErrorListenerNT(req, null, onDestroy);
+  } catch (err) {
+    onDestroy(err as Error);
+  }
 }
 
 function mayDumpInPlace(req: $Node.IncomingMessage): boolean {
   try {
     return (
       IS_COMPILED_AHEAD_OF_TIME &&
-      $isPlainInstanceOf(req, IncomingMessage) &&
+      $isPlainHeirOf(req, IncomingMessage) &&
       req._readableState[kState] === kFlagsUntouched &&
       req[noBodySymbol] &&
       !req._dumped &&
-      ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_dump")) || findsWithoutAsking(req, "_dump", dump)) &&
-      ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "resume")) ||
+      ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_dump", IncomingMessage)) ||
+        findsWithoutAsking(req, "_dump", dump)) &&
+      ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "resume", IncomingMessage)) ||
         findsWithoutAsking(req, "resume", resume)) &&
-      ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "removeAllListeners")) ||
+      ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "removeAllListeners", IncomingMessage)) ||
         findsWithoutAsking(req, "removeAllListeners", removeAllListeners)) &&
-      readsReadableEndedThroughAccessor(req)
+      readsItsEndThroughAccessors(req)
     );
   } catch {
     return false;
@@ -1181,25 +1307,69 @@ function beginDump(req: $Node.IncomingMessage): boolean {
   return true;
 }
 
-function closeUnwatched(self: $Node.IncomingMessage) {
-  if (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(self, "listenerCount"))) {
-    ("unlikely");
-    self.listenerCount("error");
-  }
-  self._readableState[kState] |= kClosed;
-  if (ring.read === ring.write && ticksAreUnseen()) emitCloseUnwatched(self);
-  else if (ProcessNextTick === originalNextTick) enqueueTick1(emitCloseUnwatched, self);
-  else {
-    ("unlikely");
-    ProcessNextTick(emitCloseUnwatched, self);
+// What the tick of _destroy() does, and behind it the callback that destroy() hands to _destroy().
+function closeWatched(self: $Node.IncomingMessage) {
+  void (self.listenerCount("error") == 0);
+  const r = self._readableState;
+  const w = self._writableState;
+  if (w) w[kState] |= kClosed;
+  if (r) r[kState] |= kClosed;
+  ProcessNextTick(emitCloseWatched, self);
+}
+
+// As emitCloseNT() of the streams.
+function emitCloseWatched(self: $Node.IncomingMessage) {
+  const r = self._readableState;
+  const w = self._writableState;
+  if (w) w[kState] |= kCloseEmitted;
+  if (r) r[kState] |= kCloseEmitted;
+  if ((w && (w[kState] & kEmitClose) !== 0) || (r && (r[kState] & kEmitClose) !== 0)) {
+    if (!emitsToListeners(self, "close")) self.emit("close");
   }
 }
 
+// Asked in the tick itself. The questions run no code of the program, and none runs between them and the stores.
+function closeUnwatched(self: $Node.IncomingMessage) {
+  if (!(
+    IS_COMPILED_AHEAD_OF_TIME &&
+    $isPlainHeirOf(self, IncomingMessage) &&
+    $findsNoMember(self, "_writableState") &&
+    $findsDeclaredMember(self, "listenerCount", IncomingMessage) &&
+    holdsNoAccessor(self._events)
+  )) {
+    ("unlikely");
+    return closeWatched(self);
+  }
+  const state = self._readableState;
+  if (!(IS_COMPILED_AHEAD_OF_TIME && isPlainReadableState(state))) {
+    ("unlikely");
+    return closeWatched(self);
+  }
+  state[kState] |= kClosed;
+  if (ProcessNextTick !== originalNextTick) {
+    ("unlikely");
+    ProcessNextTick(emitCloseUnwatched, self);
+  } else if (ring.read === ring.write && ticksAreUnhooked()) emitCloseAsked(self, state);
+  else enqueueTick1(emitCloseUnwatched, self);
+}
+
 function emitCloseUnwatched(req: $Node.IncomingMessage) {
+  if (!(IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(req, IncomingMessage) && $findsNoMember(req, "_writableState"))) {
+    ("unlikely");
+    return emitCloseWatched(req);
+  }
   const state = req._readableState;
+  if (!(IS_COMPILED_AHEAD_OF_TIME && isPlainReadableState(state))) {
+    ("unlikely");
+    return emitCloseWatched(req);
+  }
+  emitCloseAsked(req, state);
+}
+
+function emitCloseAsked(req: $Node.IncomingMessage, state: $Node.ReadableState) {
   const flags = state[kState] | kCloseEmitted;
   state[kState] = flags;
-  if (!isUnheard(req, "close") && (flags & kEmitClose) !== 0) req.emit("close");
+  if ((flags & kEmitClose) !== 0 && !emitsToListeners(req, "close")) req.emit("close");
 }
 
 function takeCloseTick(req: $Node.IncomingMessage): boolean {
@@ -1209,17 +1379,25 @@ function takeCloseTick(req: $Node.IncomingMessage): boolean {
     tick.next !== ring.write ||
     tick.callback !== closeUnwatched ||
     tick.first !== req ||
-    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "listenerCount")) &&
-      !findsWithoutAsking(req, "listenerCount", listenerCount)) ||
-    !isUnheard(req, "close")
+    ProcessNextTick !== originalNextTick ||
+    !ticksAreUnhooked() ||
+    !(
+      IS_COMPILED_AHEAD_OF_TIME &&
+      $isPlainHeirOf(req, IncomingMessage) &&
+      $findsNoMember(req, "_writableState") &&
+      $findsDeclaredMember(req, "listenerCount", IncomingMessage)
+    )
   ) {
     return false;
   }
+  const state = req._readableState;
+  if (!(IS_COMPILED_AHEAD_OF_TIME && isPlainReadableState(state))) return false;
+  if (!isCloseUnheard(req)) return false;
+  state[kState] |= kClosed | kCloseEmitted;
+  ring.read = tick.next;
   tick.callback = undefined;
   tick.frame = undefined;
   tick.first = undefined;
-  ring.read = tick.next;
-  closeUnwatched(req);
   return true;
 }
 
@@ -1232,9 +1410,11 @@ function resumeRequestBody(stream: $Node.Readable, state: $Node.ReadableState): 
   try {
     if (
       (flags & ~kDecoding) !== kBodyResumed ||
+      !(IS_COMPILED_AHEAD_OF_TIME && isPlainReadableState(state)) ||
+      !(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(state, "readingMore")) ||
       state.length !== 0 ||
-      !(IS_COMPILED_AHEAD_OF_TIME && $isPlainInstanceOf(req, IncomingMessage)) ||
-      (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_read")) &&
+      !(IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(req, IncomingMessage)) ||
+      (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_read", IncomingMessage)) &&
         !findsWithoutAsking(req, "_read", incomingMessageRead))
     )
       return false;
@@ -1244,9 +1424,9 @@ function resumeRequestBody(stream: $Node.Readable, state: $Node.ReadableState): 
       req._consuming ||
       req[eofInProgress] ||
       req[noBodySymbol] ||
-      (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "read")) && !findsWithoutAsking(req, "read", read)) ||
-      req._readableState !== state ||
-      !isUnheard(req, "resume")
+      (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "read", IncomingMessage)) &&
+        !findsWithoutAsking(req, "read", read)) ||
+      req._readableState !== state
     ) {
       ("unlikely");
       return false;
@@ -1271,7 +1451,7 @@ function resumeRequestBody(stream: $Node.Readable, state: $Node.ReadableState): 
   } catch (err) {
     errorOrDestroy(stream, err as Error);
   }
-  if (state[kState] === asked && state.length === 0) {
+  if (isResumeUnheard(req) && state[kState] === asked && state.length === 0) {
     state[kState] = (flags & kDecoding) | kBodyReading;
   } else {
     ("unlikely");
@@ -1291,158 +1471,152 @@ internals.onRequestBodyData = onBodyData;
 
 // `stream` and `chunk` as in addChunk(): a TypeError about a replaced emit() quotes the call.
 function takeBodyData(stream: $Node.IncomingMessage, bytes: Buffer | undefined, isLast: boolean, aborted: number) {
-  // Behind the yes no read off the request runs code of the program: an accessor laid on one of its fields lies outside its slot.
-  if (
-    aborted !== NodeHTTPResponseAbortEvent.none ||
-    !(IS_COMPILED_AHEAD_OF_TIME && $isPlainInstanceOf(stream, IncomingMessage))
-  ) {
+  if (aborted !== NodeHTTPResponseAbortEvent.none) {
     ("unlikely");
     return onDataIncomingMessage.$call(stream, bytes, isLast, aborted);
   }
-  const state = stream._readableState;
-  const flags = state[kState];
-  const word = flags & ~kDecoding;
   // Only the native server hands over a body this way.
   const socket: $Node.HttpServerSocket | null | undefined = stream.socket as any;
+  if (socket?.timeout) socket._unrefTimer?.();
+  // Behind the yes no read off the request runs code of the program: an accessor laid on one of its fields lies outside its slot.
+  if (!(IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(stream, IncomingMessage))) {
+    ("unlikely");
+    return takeBodyDataInFull(stream, socket, bytes, isLast);
+  }
+  const state = stream._readableState;
+  if (!(IS_COMPILED_AHEAD_OF_TIME && isPlainReadableState(state)) || !ticksAreUnseen()) {
+    ("unlikely");
+    return takeBodyDataInFull(stream, socket, bytes, isLast);
+  }
+  if (isLast && bytes === undefined) return takeEndOfBody(stream, state, socket);
+  const flags = state[kState];
+  const word = flags & ~(kDecoding | kDataEmitted);
   if (
-    !isLast ||
+    isLast ||
     bytes === undefined ||
     (word !== kBodyReading &&
       (word !== kBodyAwaited || bytes.length * ((flags & kDecoder) !== 0 ? 2 : 1) >= state.highWaterMark)) ||
     state.length !== 0 ||
     stream._dumped ||
-    stream.upgrade ||
-    stream[eofInProgress] ||
-    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(stream, "push")) &&
-      !findsWithoutAsking(stream, "push", push)) ||
-    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(stream, "read")) &&
-      !findsWithoutAsking(stream, "read", read)) ||
-    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(stream, "_read")) &&
-      !findsWithoutAsking(stream, "_read", incomingMessageRead)) ||
-    (socket != null && !(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(socket, "_unrefTimer"))) ||
-    !ticksAreUnseen()
+    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(stream, "push", IncomingMessage)) &&
+      !findsWithoutAsking(stream, "push", push))
   ) {
     ("unlikely");
-    return onDataIncomingMessage.$call(stream, bytes, isLast, aborted);
+    return takeBodyDataInFull(stream, socket, bytes, isLast);
   }
 
-  socket?._unrefTimer();
-
-  state[kState] = flags & ~kReading;
+  const decoding = flags & ~kReading;
+  state[kState] = decoding;
   const chunk = (flags & kDecoder) !== 0 ? state[kDecoderValue]!.write(bytes) : bytes;
   const given = (flags & kDecoding) | kBodyGiven;
   const length = chunk.length as number;
-  if (length !== 0 && word === kBodyReading) {
+  // The decoder's write() may be the program's.
+  const isAsTested = (flags & kDecoder) === 0 || (state[kState] === decoding && state.length === 0);
+  if (!isAsTested) {
+    ("unlikely");
+    if (length !== 0) addDecodedChunk(stream, state, chunk, length);
+  } else if (length !== 0 && word === kBodyReading) {
     state.awaitDrainWriters = null;
     state[kState] = given;
-    stream.emit("data", chunk);
+    emitData(stream, chunk);
   }
-  if (length !== 0 && word === kBodyAwaited) {
+  if (isAsTested && length !== 0 && word === kBodyAwaited) {
     state.length = length;
     state.buffer.push(chunk);
-    state[kState] = (flags & kDecoding) | kBodyBuffered;
+    state[kState] = (flags & (kDecoding | kDataEmitted)) | kBodyBuffered;
     queueTick1(emitReadableNow, stream);
-    markEndInProgress(stream, state);
-    queueTick2(finishBufferedBody, stream, state);
-  } else if (state[kState] === given && state.length === 0) {
+    queueTick2(readOn, stream, state);
+  } else if (isAsTested && state[kState] === given && state.length === 0) {
     state[kState] = given | kReadingMore;
-    markEndInProgress(stream, state);
-    queueTick2(finishBody, stream, state);
+    queueTick2(readOn, stream, state);
   } else {
     ("unlikely");
     readMoreLater(stream, state);
     if ((state[kState] & kEnded) !== 0 || (state.length >= state.highWaterMark && state.length !== 0)) {
       const finSent = socket?.[kHandle]?.finSent === true;
+      if (stream.upgrade) stream[kHandle]?.pause();
       // Nothing reads this body and a pause would hide the peer's FIN: uWS drops the later reads, so that FIN closes the connection.
-      if (finSent && !stream._consuming) socket![kHandle]!.stopParsing();
-      else if (socket && (finSent || !socket.writableEnded)) {
-        socket.pause();
-        stream[kHandle]?.pause();
+      else if (finSent && !stream._consuming) socket![kHandle]!.stopParsing();
+      else if (socket && (finSent || !socket.writableEnded)) socket.pause();
+    }
+  }
+}
+
+const queueEndOfBody = function emitEOFIncomingMessage(req: $Node.IncomingMessage, state: $Node.ReadableState) {
+  req[eofInProgress] = true;
+  queueTick2(endBody, req, state);
+};
+
+function takeEndOfBody(
+  req: $Node.IncomingMessage,
+  state: $Node.ReadableState,
+  socket: $Node.HttpServerSocket | null | undefined,
+) {
+  try {
+    queueEndOfBody(req, state);
+  } catch (err) {
+    req.destroy(err as Error);
+    throw err;
+  } finally {
+    if (!req.upgrade && socket && !socket._paused && socket.readable) {
+      if (socket.$resumeUnlessFlowing !== undefined) http.requestRoad.resumeUnlessFlowing!(socket, false);
+      else {
+        ("unlikely");
+        socket.resume();
       }
     }
-    emitEOFIncomingMessage(stream);
-  }
-  if (!stream.upgrade && socket && !socket._paused && socket.readable) {
-    const resumeUnlessFlowing = socket.$resumeUnlessFlowing;
-    if (resumeUnlessFlowing !== undefined) resumeUnlessFlowing.$call(socket, false);
-    else {
-      ("unlikely");
-      socket.resume();
-    }
   }
 }
 
-function markEndInProgress(req: $Node.IncomingMessage, state: $Node.ReadableState) {
-  try {
-    req[eofInProgress] = true;
-  } catch (error) {
-    queueTick2(readMoreOnNextTick, req, state);
-    throw error;
+// As readable's addChunk() adds a chunk at the end, less its look for more, which the caller takes.
+function addDecodedChunk(
+  stream: $Node.IncomingMessage,
+  state: $Node.ReadableState,
+  chunk: string | Buffer,
+  length: number,
+) {
+  if ((state[kState] & (kFlowing | kSync | kDataListening)) === (kFlowing | kDataListening) && state.length === 0) {
+    if ((state[kState] & kMultiAwaitDrain) !== 0) (state.awaitDrainWriters as Set<$Node.AnyStream>).clear();
+    else state.awaitDrainWriters = null;
+    state[kState] |= kDataEmitted;
+    emitData(stream, chunk);
+    return;
+  }
+  state.length += length;
+  state.buffer.push(chunk);
+  if ((state[kState] & kNeedReadable) === 0) return;
+  state[kState] &= ~kNeedReadable;
+  if ((state[kState] & kEmittedReadable) === 0) {
+    state[kState] |= kEmittedReadable;
+    queueTick1(emitReadableNow, stream);
   }
 }
 
-function readMoreThenEnd(req: $Node.IncomingMessage, state: $Node.ReadableState) {
-  try {
-    readMoreOnNextTick(req, state);
-  } catch (error) {
-    queueTick1(emitEOFIncomingMessageOuter, req);
-    throw error;
-  }
-  emitEOFIncomingMessageOuter(req);
-}
-
-function finishBody(req: $Node.IncomingMessage, state: $Node.ReadableState) {
-  const flags = state[kState];
-  if (
-    (flags & ~kDecoding) !== (kBodyGiven | kReadingMore) ||
-    state.length !== 0 ||
-    !req[kHandle] ||
-    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "read")) && !findsWithoutAsking(req, "read", read)) ||
-    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_read")) &&
-      !findsWithoutAsking(req, "_read", incomingMessageRead))
-  ) {
+// A tick runs in a later turn than the one that queued it: what was asked there is asked again.
+const readOn = function maybeReadMore_(req: $Node.IncomingMessage, state: $Node.ReadableState) {
+  if (!(IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(req, IncomingMessage) && isPlainReadableState(state))) {
     ("unlikely");
-    return readMoreThenEnd(req, state);
+    return readMoreOnNextTick(req, state);
   }
-  const asked = flags | kReading | kSync;
-  state[kState] = asked;
-  try {
-    resumeConnection(req);
-  } catch (err) {
-    const stream: $Node.Readable = req;
-    errorOrDestroy(stream, err as Error);
-  }
-  // oxlint-disable-next-line bun/no-duplicate-conditional-property-access
-  if (state[kState] !== asked || state.length !== 0) {
-    ("unlikely");
-    finishReadOfNothing(state);
-    if (state.length !== 0) return readMoreThenEnd(req, state);
-    state[kState] &= ~kReadingMore;
-    return emitEOFIncomingMessageOuter(req);
-  }
-  state[kState] = (flags & kDecoding) | kBodyReadingOn;
-  endBody(req, state);
-}
-
-function finishBufferedBody(req: $Node.IncomingMessage, state: $Node.ReadableState) {
   const flags = state[kState];
   const length = state.length;
   if (
-    (flags & ~kDecoding) !== kBodyAnnounced ||
-    length === 0 ||
-    length >= state.highWaterMark ||
-    !req[kHandle] ||
-    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "read")) && !findsWithoutAsking(req, "read", read)) ||
-    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_read")) &&
+    req._readableState !== state ||
+    (length === 0
+      ? (flags & ~kDecoding) !== (kBodyGiven | kReadingMore)
+      : (flags & ~(kDecoding | kDataEmitted)) !== kBodyAnnounced || length >= state.highWaterMark) ||
+    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "read", IncomingMessage)) &&
+      !findsWithoutAsking(req, "read", read)) ||
+    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_read", IncomingMessage)) &&
       !findsWithoutAsking(req, "_read", incomingMessageRead))
   ) {
     ("unlikely");
-    return readMoreThenEnd(req, state);
+    return readMoreOnNextTick(req, state);
   }
   const asked = flags | kReading | kSync;
   state[kState] = asked;
   try {
-    resumeConnection(req);
+    incomingMessageRead.$call(req, state.highWaterMark);
   } catch (err) {
     const stream: $Node.Readable = req;
     errorOrDestroy(stream, err as Error);
@@ -1451,13 +1625,12 @@ function finishBufferedBody(req: $Node.IncomingMessage, state: $Node.ReadableSta
   if (state[kState] !== asked || state.length !== length) {
     ("unlikely");
     finishReadOfNothing(state);
-    if (state.length !== length) return readMoreThenEnd(req, state);
+    if (state.length !== length) return readMoreOnNextTick(req, state);
     state[kState] &= ~kReadingMore;
-    return emitEOFIncomingMessageOuter(req);
+    return;
   }
   state[kState] = (flags | kReading) & ~kReadingMore;
-  endBody(req, state);
-}
+};
 
 function releaseParserOnNextTick(req: $Node.IncomingMessage) {
   const socket = req.socket;
@@ -1470,25 +1643,42 @@ function releaseParserOnNextTick(req: $Node.IncomingMessage) {
 }
 
 function endBody(req: $Node.IncomingMessage, state: $Node.ReadableState) {
-  const handle = req[kHandle] as $Node.NodeHTTPResponse | undefined;
+  if (!(IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(req, IncomingMessage) && isPlainReadableState(state))) {
+    ("unlikely");
+    return emitEOFIncomingMessageOuter(req);
+  }
   if (
-    handle === undefined ||
-    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "push")) && !findsWithoutAsking(req, "push", push)) ||
-    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "read")) && !findsWithoutAsking(req, "read", read))
+    req[kHandle] === undefined ||
+    req[noBodySymbol] ||
+    req._readableState !== state ||
+    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "push", IncomingMessage)) &&
+      !findsWithoutAsking(req, "push", push)) ||
+    (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "read", IncomingMessage)) &&
+      !findsWithoutAsking(req, "read", read))
   ) {
     ("unlikely");
     return emitEOFIncomingMessageOuter(req);
   }
   req.complete = true;
-  const rawTrailers = takeRequestTrailers(req, handle);
+  const rawTrailers = takeRequestTrailers(req);
   if (rawTrailers !== undefined) {
     ("unlikely");
     req._addHeaderLines(rawTrailers, rawTrailers.length);
     req.push(null);
     return releaseParserOnNextTick(req);
   }
-  const flags = state[kState];
+  let flags = state[kState];
+  if ((flags & (kEnded | kSync)) !== 0) {
+    ("unlikely");
+    req.push(null);
+    return releaseParserOnNextTick(req);
+  }
+  const wasReadingOn = (flags & ~kDecoding) === kBodyReadingOn;
+  let asked = flags;
   if ((flags & kDecoder) !== 0) {
+    // The decoder's end() may be the program's: it finds the request no longer reading, as behind push(null).
+    asked = flags & ~kReading;
+    state[kState] = asked;
     const rest = state[kDecoderValue]!.end();
     if (rest?.length) {
       ("unlikely");
@@ -1496,7 +1686,12 @@ function endBody(req: $Node.IncomingMessage, state: $Node.ReadableState) {
       state.length += rest.length as number;
     }
   }
-  if (state.length !== 0 || (flags & kFlowing) === 0 || !isUnheard(req, "readable")) {
+  flags = state[kState];
+  let isUnheard = false;
+  if (wasReadingOn && flags === asked && state.length === 0) {
+    isUnheard = isReadableUnheard(req);
+  }
+  if (!isUnheard) {
     state[kState] = (flags & ~(kReading | kNeedReadable)) | kEnded | kEmittedReadable;
     emitReadableNow(req);
     return releaseParserOnNextTick(req);
@@ -1518,18 +1713,19 @@ function endBody(req: $Node.IncomingMessage, state: $Node.ReadableState) {
 
 function emitBodyEnd(req: $Node.IncomingMessage, state: $Node.ReadableState) {
   state[kState] |= kEndEmitted;
-  req.emit("end");
+  if (!emitsToListeners(req, "end")) req.emit("end");
   return finishEnd(state, req);
 }
 
 function destroyEndedRequest(state: $Node.ReadableState, stream: $Node.Readable): boolean {
   const req: $Node.IncomingMessage = stream as any;
   let handle: $Node.IncomingMessage[typeof kHandle];
+  let side = 0;
   try {
     if (
       (state[kState] & kDestroysItselfMask) !== kDestroysItself ||
-      !(IS_COMPILED_AHEAD_OF_TIME && $isPlainInstanceOf(req, IncomingMessage)) ||
-      (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_destroy")) &&
+      !(IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(req, IncomingMessage)) ||
+      (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_destroy", IncomingMessage)) &&
         !findsWithoutAsking(req, "_destroy", incomingMessageDestroy))
     )
       return false;
@@ -1537,27 +1733,34 @@ function destroyEndedRequest(state: $Node.ReadableState, stream: $Node.Readable)
     if (
       !handle ||
       !req.complete ||
-      mayHaveWritableSide(req) ||
-      (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "destroy")) &&
+      (side = writableSideOf(req)) === 2 ||
+      (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "destroy", IncomingMessage)) &&
         !findsWithoutAsking(req, "destroy", destroy)) ||
       req._readableState !== state ||
-      !readsReadableEndedThroughAccessor(req) ||
-      !readsItsSocketUnseen(req) ||
-      !ticksAreUnseen()
+      // destroy() reads it once more.
+      (side === 1 && !!req._writableState) ||
+      !readsItsEndThroughAccessors(req) ||
+      !readsItsSocketUnseen(req)
     ) {
       ("unlikely");
       return false;
     }
-    req[kAutoDestroyed] = true;
   } catch {
     return false;
   }
   state[kState] |= kDestroyed;
+  let unseen: boolean;
   try {
     req[kHandle] = undefined;
     handle.onabort = handle.ondata = undefined;
+    unseen = ticksAreUnseen();
   } catch (err) {
     closeAfterThrow(req, state, err);
+    return true;
+  }
+  if (!unseen) {
+    ("unlikely");
+    closeAsDestroyDoes(req, state);
     return true;
   }
   const tick = ring.read!;
@@ -1570,7 +1773,7 @@ function destroyEndedRequest(state: $Node.ReadableState, stream: $Node.Readable)
   ) {
     tick.callback = releaseParserThenClose;
   } else {
-    queueTick1(closeUnwatched, req);
+    enqueueTick1(closeUnwatched, req);
   }
   return true;
 }
@@ -1583,16 +1786,23 @@ function releaseParserThenClose(parser: $Node.HTTPParser | $Node.HttpServerParse
 internals.destroyEndedRequest = destroyEndedRequest;
 
 // `writable` and `_writableState` are names that a request lacks. What the request itself holds under one of them is not asked here: the road that reads it asks, once.
-function mayHaveWritableSide(req: $Node.IncomingMessage): boolean {
+// 0: a lookup of neither name finds anything. 1: each was read once and is falsy. 2: the request may have a writable side.
+function writableSideOf(req: $Node.IncomingMessage): number {
   if (
     IS_COMPILED_AHEAD_OF_TIME &&
-    $isPlainInstanceOf(req, IncomingMessage) &&
+    $isPlainHeirOf(req, IncomingMessage) &&
     $findsNoMember(req, "writable") &&
     $findsNoMember(req, "_writableState")
   ) {
-    return false;
+    return 0;
   }
-  return ObjectHasOwn(req, "writable") || ObjectHasOwn(req, "_writableState") || !!req.writable || !!req._writableState;
+  return ObjectHasOwn(req, "writable") || ObjectHasOwn(req, "_writableState") || !!req.writable || !!req._writableState
+    ? 2
+    : 1;
+}
+
+function mayHaveWritableSide(req: $Node.IncomingMessage): boolean {
+  return writableSideOf(req) === 2;
 }
 
 function hasNoListenerAndNoWritableSide(req: $Node.IncomingMessage): boolean {
@@ -1607,9 +1817,13 @@ function beginUnseenDump(req: $Node.IncomingMessage): void {
 
 function staysUnseen(req: $Node.IncomingMessage): boolean {
   try {
-    if (!(IS_COMPILED_AHEAD_OF_TIME && $isPlainInstanceOf(req, IncomingMessage))) return false;
+    if (!(IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(req, IncomingMessage))) return false;
+    if (!isEndOfUntouchedRequestUnheard(req)) return false;
     const state = req._readableState;
     return (
+      IS_COMPILED_AHEAD_OF_TIME &&
+      isPlainReadableState(state) &&
+      $findsDeclaredMember(state, "readingMore") &&
       state[kState] === kFlagsResumed &&
       state.length === 0 &&
       req[noBodySymbol] &&
@@ -1635,8 +1849,11 @@ function queueDump(req: $Node.IncomingMessage, state: $Node.ReadableState): void
 // One statement a question: where two arms meet, a compiler ahead of time forgets what it has asked of the request, and `&&` is such a place.
 function endsUnseen(req: $Node.IncomingMessage): boolean {
   try {
-    if (!(IS_COMPILED_AHEAD_OF_TIME && $isPlainInstanceOf(req, IncomingMessage))) return false;
+    if (!(IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(req, IncomingMessage))) return false;
+    if (!isEndOfUntouchedRequestUnheard(req)) return false;
     const state = req._readableState;
+    if (!(IS_COMPILED_AHEAD_OF_TIME && isPlainReadableState(state))) return false;
+    if (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(state, "readingMore"))) return false;
     if (state[kState] !== kFlagsUntouched) return false;
     if (state.length !== 0) return false;
     if (!req[noBodySymbol]) return false;
@@ -1652,7 +1869,9 @@ function endsUnseen(req: $Node.IncomingMessage): boolean {
 // Readable.prototype.removeAllListeners() goes on to what a lookup from Stream.prototype finds.
 function streamsRemoveAllListenersAsEmittersDo(): boolean {
   return (
-    (IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(plainStream, "removeAllListeners")) ||
+    (IS_COMPILED_AHEAD_OF_TIME &&
+      $isPlainInstanceOf(plainStream, PlainStream) &&
+      $findsDeclaredMember(plainStream, "removeAllListeners")) ||
     findsWithoutAsking(StreamPrototype, "removeAllListeners", eventEmitterRemoveAllListeners)
   );
 }
@@ -1660,15 +1879,16 @@ function streamsRemoveAllListenersAsEmittersDo(): boolean {
 function keepsItsMethods(req: $Node.IncomingMessage): boolean {
   if (!(
     IS_COMPILED_AHEAD_OF_TIME &&
-    $findsDeclaredMember(req, "emit") &&
-    $findsDeclaredMember(req, "_dump") &&
-    $findsDeclaredMember(req, "removeAllListeners") &&
-    $findsDeclaredMember(req, "resume") &&
-    $findsDeclaredMember(req, "read") &&
-    $findsDeclaredMember(req, "push") &&
-    $findsDeclaredMember(req, "destroy") &&
-    $findsDeclaredMember(req, "listenerCount") &&
-    $findsDeclaredMember(req, "readableEnded")
+    $findsDeclaredMember(req, "emit", IncomingMessage) &&
+    $findsDeclaredMember(req, "_dump", IncomingMessage) &&
+    $findsDeclaredMember(req, "removeAllListeners", IncomingMessage) &&
+    $findsDeclaredMember(req, "resume", IncomingMessage) &&
+    $findsDeclaredMember(req, "read", IncomingMessage) &&
+    $findsDeclaredMember(req, "push", IncomingMessage) &&
+    $findsDeclaredMember(req, "destroy", IncomingMessage) &&
+    $findsDeclaredMember(req, "listenerCount", IncomingMessage) &&
+    $findsDeclaredMember(req, "readableEnded", IncomingMessage) &&
+    $findsDeclaredMember(req, "destroyed", IncomingMessage)
   )) {
     ("unlikely");
     return readsTheMethodsOfItsClass(req);
@@ -1676,12 +1896,12 @@ function keepsItsMethods(req: $Node.IncomingMessage): boolean {
   if (!streamsRemoveAllListenersAsEmittersDo()) return false;
   // Once a stream has taken `read` or `destroy` from its options, no stream is known to have kept these two.
   if (
-    !(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_read")) &&
+    !(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_read", IncomingMessage)) &&
     !findsWithoutAsking(req, "_read", incomingMessageRead)
   )
     return false;
   if (
-    !(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_destroy")) &&
+    !(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(req, "_destroy", IncomingMessage)) &&
     !findsWithoutAsking(req, "_destroy", incomingMessageDestroy)
   )
     return false;
@@ -1701,7 +1921,7 @@ function readsTheMethodsOfItsClass(req: $Node.IncomingMessage): boolean {
     findsWithoutAsking(req, "destroy", destroy) &&
     findsWithoutAsking(req, "_destroy", incomingMessageDestroy) &&
     findsWithoutAsking(req, "listenerCount", listenerCount) &&
-    readsReadableEndedThroughAccessor(req) &&
+    readsItsEndThroughAccessors(req) &&
     hasNoListenerAndNoWritableSide(req)
   );
 }
@@ -1712,8 +1932,7 @@ function readsItsSocketUnseen(req: $Node.IncomingMessage): boolean {
 }
 
 function endUnseen(req: $Node.IncomingMessage): void {
-  // The one store that a request closed in any way refuses comes first, so that a request is ended whole or not at all.
-  req[kAutoDestroyed] = true;
+  // A frozen request refuses the first store, so that a request is ended whole or not at all.
   req._dumped = true;
   req[kShapeMode] = false;
   req._consuming = true;
@@ -1725,7 +1944,12 @@ function endUnseen(req: $Node.IncomingMessage): void {
 
 // Whether a read of a field of the request runs no code of the program.
 function readsUnseen(req: $Node.IncomingMessage): boolean {
-  return IS_COMPILED_AHEAD_OF_TIME && $isPlainInstanceOf(req, IncomingMessage) ? true : false;
+  return IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(req, IncomingMessage) ? true : false;
+}
+
+// Asked here: the question wants the file's own binding of the class.
+function chainIsPlain(): boolean {
+  return IS_COMPILED_AHEAD_OF_TIME && $isPrototypeChainPlain(IncomingMessage) ? true : false;
 }
 
 http.requestRoad.endsUnseen = endsUnseen;
@@ -1737,6 +1961,7 @@ http.requestRoad.queueDump = queueDump;
 http.requestRoad.mayDumpInPlace = mayDumpInPlace;
 http.requestRoad.beginDump = beginDump;
 http.requestRoad.readsUnseen = readsUnseen;
+http.requestRoad.chainIsPlain = chainIsPlain;
 
 function onError(self: $Node.IncomingMessage, error: Error | null | undefined, cb: $Node.ErrorCallback) {
   // This is to keep backward compatible behavior.
@@ -1747,5 +1972,7 @@ function onError(self: $Node.IncomingMessage, error: Error | null | undefined, c
     cb(error);
   }
 }
+
+http.responseRoad.IncomingMessage = IncomingMessage;
 
 export { IncomingMessage, kReqShouldKeepAlive, readStart, readStop };

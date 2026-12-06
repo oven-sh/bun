@@ -2,354 +2,406 @@ use bun_trim::UnseenCodeCause;
 
 use super::levels::AccessColumn;
 use crate::ir::generated::{
-    AllocationEscapeReason, AllocationHeapCause, CodeForm, IllTypedCause, KnowledgeLevel,
-    TypeTestFailure, UnprovenCause,
+    AccessCost, AccessKind, AllocationEscapeReason, AllocationHeapCause, CodeForm, KnowledgeLevel,
+    TypeOriginReason, TypeTestFailure, UnprovenCause,
 };
 
 pub(super) const DOCUMENTATION_URL: &[u8] = b"https://bun.com/docs/compiler/explain#";
-
-pub(super) struct CauseWording {
-    pub message: &'static str,
-    pub fix: &'static str,
-}
-
-pub(super) struct GuardWording {
-    pub counted_as: &'static str,
-    pub headline: &'static str,
-    pub fix: &'static str,
-}
-
-pub(super) struct IllTypedWording {
-    pub code: &'static str,
-    pub message: &'static str,
-    pub fix: &'static str,
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(super) enum GuardClass {
-    OtherType,
-    UnknownObject,
-    UnknownCallee,
-    UnprovenContents,
-    ProofWithheld,
-    ReadBeforeInitialized,
-}
-
-impl GuardClass {
-    pub(super) const COUNT: usize = 6;
-    pub(super) const ALL: [GuardClass; GuardClass::COUNT] = [
-        GuardClass::OtherType,
-        GuardClass::UnknownObject,
-        GuardClass::UnknownCallee,
-        GuardClass::UnprovenContents,
-        GuardClass::ProofWithheld,
-        GuardClass::ReadBeforeInitialized,
-    ];
-}
 
 pub(super) const ESCAPE_REASONS: [(AllocationEscapeReason, &str);
     AllocationEscapeReason::NAMES.len()] = [
     (AllocationEscapeReason::RETURNED, "it is returned"),
     (AllocationEscapeReason::THROWN, "it is thrown"),
-    (
-        AllocationEscapeReason::STORED_IN_UNKNOWN_MEMORY,
-        "it is stored somewhere the compiler can't track",
-    ),
-    (
-        AllocationEscapeReason::PASSED_TO_UNKNOWN_CODE,
-        "it is passed to code the compiler can't see",
-    ),
-    (
-        AllocationEscapeReason::RETAINED_BY_CALLEE,
-        "a callee keeps a reference to it",
-    ),
-    (
-        AllocationEscapeReason::STORED_IN_ESCAPING_OBJECT,
-        "it is stored in an object that escapes",
-    ),
-    (
-        AllocationEscapeReason::LEAKED_BY_CONTAINER,
-        "it is in a collection that escapes",
-    ),
-    (
-        AllocationEscapeReason::LIMIT_REACHED,
-        "escape analysis hit a limit",
-    ),
 ];
 
-pub(super) fn cause_wording(cause: UnprovenCause) -> CauseWording {
-    let (message, fix) = match cause {
+/// What an entry is about. Each has a message, a fix and a section in the documentation.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) enum Topic {
+    Cause(UnprovenCause),
+    Origin(TypeOriginReason),
+    /// `super()` reads the `__proto__` of a class.
+    Inheritance,
+    DynamicImport,
+    BoundFunction,
+    DataFile,
+    CommonJsExports,
+    Decorator,
+}
+
+pub(super) struct Wording {
+    /// What stands in front of a name and behind it.
+    pub named: Option<(&'static str, &'static str)>,
+    pub unnamed: &'static str,
+    pub fix: &'static str,
+}
+
+impl Wording {
+    pub(super) fn message(&self, name: &[u8]) -> Vec<u8> {
+        match self.named {
+            Some((before, after)) if !name.is_empty() => {
+                [before.as_bytes(), name, after.as_bytes()].concat()
+            }
+            _ => self.unnamed.as_bytes().to_vec(),
+        }
+    }
+}
+
+/// Without that, the cause of the operation says everything that is known.
+pub(super) fn says_more_than_cause(reason: TypeOriginReason) -> bool {
+    !matches!(
+        reason,
+        TypeOriginReason::Unknown | TypeOriginReason::Untracked
+    )
+}
+
+pub(super) fn topic_code(topic: Topic) -> &'static str {
+    match topic {
+        Topic::Cause(cause) => cause_code(cause),
+        Topic::Origin(reason) => origin_code(reason),
+        Topic::Inheritance => "inheritance",
+        Topic::DynamicImport => "dynamic-import",
+        Topic::BoundFunction => "bound-function",
+        Topic::DataFile => "data-file",
+        Topic::CommonJsExports => "commonjs-exports",
+        Topic::Decorator => "decorator",
+    }
+}
+
+pub(super) fn topic_wording(topic: Topic) -> Wording {
+    match topic {
+        Topic::Cause(cause) => cause_wording(cause),
+        Topic::Origin(reason) => origin_wording(reason),
+        Topic::Inheritance => Wording {
+            named: None,
+            unnamed: "The compiler can't tell which fields this inherits",
+            fix: "Hold an object of the parent class in a field instead of extending it. For an error class, leave it",
+        },
+        Topic::DynamicImport => Wording {
+            named: None,
+            unnamed: "The compiler can't tell what this module exports, because it's loaded at run time",
+            fix: "If you know the path, use a static import",
+        },
+        Topic::BoundFunction => Wording {
+            named: None,
+            unnamed: "The compiler can't follow a function or an object through bind()",
+            fix: "If this binds a function, write an arrow function, like value => object.method(value)",
+        },
+        Topic::DataFile => Wording {
+            named: None,
+            unnamed: "The compiler can't tell what this file holds",
+            ..origin_wording(TypeOriginReason::BuiltinResult)
+        },
+        Topic::CommonJsExports => Wording {
+            named: None,
+            unnamed: "Code that the compiler can't see can change what this CommonJS file exports",
+            fix: "Make it an ES module, with export in place of module.exports",
+        },
+        Topic::Decorator => Wording {
+            named: None,
+            unnamed: "A decorator can replace or change this class, so the compiler can't rely on its members",
+            fix: "Move the fields and methods that this code uses to a class without decorators",
+        },
+    }
+}
+
+fn cause_wording(cause: UnprovenCause) -> Wording {
+    let (unnamed, fix) = match cause {
         UnprovenCause::Unknown => (
-            "The compiler recorded no reason for this slow path.",
-            "this is a bug in Bun: please report it.",
-        ),
-        UnprovenCause::ResultDisabled => (
-            "The part of the analysis that proves this was left out of the build.",
-            "no build option does that, so this is a bug in Bun: please report it.",
+            "The compiler took a slow path here and recorded no reason",
+            "This is a bug in Bun. Report it at https://github.com/oven-sh/bun/issues",
         ),
         UnprovenCause::UnknownObject => (
-            "An object from untyped code is used as this type here, so it can have any shape.",
-            "build a new object of this type from it where it enters typed code.",
-        ),
-        UnprovenCause::NonLayoutObject => (
-            "An array, a function or a built-in object is used as this type here.",
-            "pass an object literal or a class instance, or declare the parameter with the type that is actually passed.",
-        ),
-        UnprovenCause::BuiltinBase => (
-            "This class extends a built-in class. The built-in constructor allocates the instances, so their fields can't be at fixed offsets.",
-            "fine for an error class. For a class with many instances, hold the built-in object in a field instead of extending it.",
-        ),
-        UnprovenCause::UnknownBase => (
-            "This class extends a class that comes from untyped code.",
-            "extend one of your own classes, or store the other object in a field.",
-        ),
-        UnprovenCause::ClassEvaluatedAgain => (
-            "This class declaration, or one it extends, can be evaluated more than once.",
-            "define the class at the top level of a module, not in a function or a loop.",
-        ),
-        UnprovenCause::ReachesNativeCode => (
-            "An object of this type is passed to a built-in function here that may add, delete or redefine its properties.",
-            "pass only the fields the function needs, or a copy.",
-        ),
-        UnprovenCause::ReachesUnknownJavaScript => (
-            "An object of this type is passed to untyped code here, which may add, delete or redefine its properties.",
-            "pass only the fields the other code needs. Instead of Object.defineProperty, declare the property in the class. Instead of Object.create, use a class and extends.",
-        ),
-        UnprovenCause::UnknownWriter => (
-            "Untyped code can write to a field of this type, so the field may hold any value.",
-            "keep the object out of that code, or pass only the fields it needs.",
+            "The compiler can't tell what kind of object this is",
+            "Follow the object back to where it comes from. Copy data from outside with { id: Number(value.id) }, fill arrays with push(), and don't mix instances of a class with literals",
         ),
         UnprovenCause::UnknownCallee => (
-            "The callee isn't known at build time, so the result has no type.",
-            "call the function directly, or narrow the result.",
-        ),
-        UnprovenCause::UnprovenContents => (
-            "The array, Map or Set this value is read from may contain values of other types.",
-            "only add to the collection from typed code, or narrow the element after reading it.",
-        ),
-        UnprovenCause::OtherNewTarget => (
-            "This class is constructed with a different new.target (Reflect.construct, or a subclass from untyped code).",
-            "construct it with new.",
-        ),
-        UnprovenCause::UndescribedNativeResult => (
-            "The value is the result of a built-in function whose result type the compiler doesn't know.",
-            "narrow the result.",
-        ),
-        UnprovenCause::UnseenCode => (
-            "The value comes from code that isn't in the executable.",
-            "keep eval'd code and modules loaded at run time away from this value.",
-        ),
-        UnprovenCause::UncheckedConversionOfUntracked => (
-            "A value that nothing checked against its declared type can reach this access.",
-            "follow the 'why' line of this entry.",
-        ),
-        UnprovenCause::DataFromOutside => (
-            "The value comes from outside the program (JSON.parse, response.json(), a file loaded at run time).",
-            "check its fields, and build a new object of this type from them.",
-        ),
-        UnprovenCause::ThrownByRunTime => (
-            "The value was caught, and anything can be thrown.",
-            "narrow it first, for example with instanceof Error.",
-        ),
-        UnprovenCause::ParameterOfEscapedFunction => (
-            "A function is handed to code the compiler can't see here, which can call it with any arguments.",
-            "call the function from your own code, or hand over a small wrapper that checks its arguments.",
-        ),
-        UnprovenCause::ContentsOfEscapedObject => (
-            "An object is handed to code the compiler can't see here, which can write anything into it.",
-            "hand over a copy, or only the fields that code needs.",
-        ),
-        UnprovenCause::ResultOfUnknownCallee => (
-            "The value is returned by a call whose callee isn't known at build time.",
-            "give the callee a function type.",
-        ),
-        UnprovenCause::ObjectWithoutLayout => (
-            "The object is made by a function that the compiler found no fixed layout for.",
-            "use a class or an object literal.",
+            "The compiler can't tell which function gets called",
+            "If it's one of yours, call it by its name, with a static import if it's in another file",
         ),
         UnprovenCause::Untracked => (
-            "The compiler stopped tracking the objects that reach this access.",
-            "give the value a declared type, or split the function.",
-        ),
-        UnprovenCause::LayoutOutsideFamily => (
-            "An object reaches this access with a shape its declared type doesn't include.",
-            "trace the object back from here. An unsound cast hides it from TypeScript.",
+            "The compiler can't tell the type of a value that's used here",
+            "Check its type first, like typeof value === \"number\", or convert it once, where you get it. For a Date, use getTime()",
         ),
     };
-    CauseWording { message, fix }
-}
-
-pub(super) fn guard_class(cause: UnprovenCause) -> GuardClass {
-    match cause {
-        UnprovenCause::Unknown => GuardClass::OtherType,
-        UnprovenCause::ResultDisabled => GuardClass::ProofWithheld,
-        UnprovenCause::UnknownCallee | UnprovenCause::ResultOfUnknownCallee => {
-            GuardClass::UnknownCallee
-        }
-        UnprovenCause::UnprovenContents => GuardClass::UnprovenContents,
-        UnprovenCause::UnknownObject
-        | UnprovenCause::NonLayoutObject
-        | UnprovenCause::BuiltinBase
-        | UnprovenCause::UnknownBase
-        | UnprovenCause::ClassEvaluatedAgain
-        | UnprovenCause::ReachesNativeCode
-        | UnprovenCause::ReachesUnknownJavaScript
-        | UnprovenCause::UnknownWriter
-        | UnprovenCause::OtherNewTarget
-        | UnprovenCause::UndescribedNativeResult
-        | UnprovenCause::UnseenCode
-        | UnprovenCause::UncheckedConversionOfUntracked
-        | UnprovenCause::DataFromOutside
-        | UnprovenCause::ThrownByRunTime
-        | UnprovenCause::ParameterOfEscapedFunction
-        | UnprovenCause::ContentsOfEscapedObject
-        | UnprovenCause::ObjectWithoutLayout
-        | UnprovenCause::Untracked
-        | UnprovenCause::LayoutOutsideFamily => GuardClass::UnknownObject,
+    Wording {
+        named: None,
+        unnamed,
+        fix,
     }
 }
 
-pub(super) fn guard_wording(class: GuardClass) -> GuardWording {
-    match class {
-        GuardClass::OtherType => GuardWording {
-            counted_as: "on a value of the wrong type",
-            headline: "a value of the wrong type reaches this guard",
-            fix: "trace the value back from here: an unsound cast ('as', 'any' or '!') hides the mismatch from TypeScript",
-        },
-        GuardClass::UnknownObject => GuardWording {
-            counted_as: "on a value from untyped code",
-            headline: "the value may come from untyped code",
-            fix: "narrow it first: typeof for a primitive. For an object, check its fields and build a new object of the type from them",
-        },
-        GuardClass::UnknownCallee => GuardWording {
-            counted_as: "on the result of an unknown callee",
-            headline: "the value is returned by a call whose callee isn't known at build time",
-            fix: "call the function directly, or narrow the result",
-        },
-        GuardClass::UnprovenContents => GuardWording {
-            counted_as: "on an element of a collection",
-            headline: "the array, Map or Set it's read from may contain values of other types",
-            fix: "only add to the collection from typed code, or narrow the element after reading it",
-        },
-        GuardClass::ProofWithheld => GuardWording {
-            counted_as: "because part of the analysis was left out of the build",
-            headline: "the part of the analysis that proves this was left out of the build",
-            fix: "no build option does that, so this is a bug in Bun: please report it",
-        },
-        GuardClass::ReadBeforeInitialized => GuardWording {
-            counted_as: "on a variable that may be read too early",
-            headline: "the variable may be read before it's initialized",
-            fix: "initialize it before the code that reads it can run",
-        },
+fn origin_wording(reason: TypeOriginReason) -> Wording {
+    let (named, unnamed, fix) = match reason {
+        TypeOriginReason::Unknown | TypeOriginReason::Untracked => {
+            return cause_wording(UnprovenCause::Untracked);
+        }
+        TypeOriginReason::BuiltinResult | TypeOriginReason::CallResult => (
+            Some(("The compiler can't tell what ", " returns")),
+            "The compiler can't tell what kind of value this is",
+            "Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a list, push a copy of each item into a new array",
+        ),
+        TypeOriginReason::PropertyRead => (
+            Some(("The compiler can't tell what ", " holds")),
+            "The compiler can't tell what kind of value is read here",
+            "If it doesn't change, read it once and convert it there, like Number(value) or String(value). For a list, push each converted item into a new array",
+        ),
+        TypeOriginReason::OutsideCaller => (
+            Some((
+                "Code that the compiler can't see calls ",
+                ", so its arguments can be anything",
+            )),
+            "Code that the compiler can't see calls this function, so its arguments can be anything",
+            "Read what you need from the arguments once, at the start of the function, and convert it, like Number(value). If bind() gets the function, write an arrow function there",
+        ),
+        TypeOriginReason::ExposedObject => (
+            Some((
+                "Code that the compiler can't see can change the fields of ",
+                " objects",
+            )),
+            "Code that the compiler can't see can change the fields of these objects",
+            "Pass on only the values that are needed, like { id: user.id }, not the object or a spread of it. Don't cast parsed data to this type. If eval() is what sees it, read the fields before the loop",
+        ),
+        TypeOriginReason::ExposedVariable => (
+            Some((
+                "Code that the compiler can't see, like eval(), can assign anything to ",
+                "",
+            )),
+            "Code that the compiler can't see, like eval(), can assign anything to this variable",
+            "Make it a const",
+        ),
+        TypeOriginReason::CaughtException => (
+            None,
+            "A caught error can be anything",
+            "Keep it apart from your own objects, in a variable or a list of its own",
+        ),
+        TypeOriginReason::OtherValue => (
+            Some(("Objects get mixed with values that aren't objects in ", "")),
+            "Objects get mixed with values that aren't objects",
+            "Use null for an empty value, and keep other values in a variable or a field of their own. Copy parsed data into an object of your own first",
+        ),
+        TypeOriginReason::ArrayArgument => (
+            Some((
+                "",
+                " may not be a number, so new Array() may store it as an element",
+            )),
+            "This may not be a number, so new Array() may store it as an element",
+            "Convert it, like new Array(Number(length))",
+        ),
+        TypeOriginReason::OtherBuiltin => (
+            None,
+            "A built-in value, like an array or a Map, isn't laid out like your own objects",
+            "Keep it in a variable or a field of its own. Don't mix it with your own objects or add fields to it",
+        ),
+        TypeOriginReason::OtherFunction => (
+            Some(("The function ", " gets mixed with objects")),
+            "This function gets mixed with objects",
+            "Keep it apart from your objects, in a variable or a field of its own",
+        ),
+        TypeOriginReason::ManyShapes => (
+            Some(("Too many kinds of objects come together in ", "")),
+            "Too many kinds of objects come together here",
+            "Give them one class, or keep them apart",
+        ),
+        TypeOriginReason::ManyFunctions => (
+            None,
+            "More than one function can be called here",
+            "Call each function by its name, for example in a switch",
+        ),
+        TypeOriginReason::ChangedShape => (
+            Some((
+                "This can add, delete or redefine properties of ",
+                " objects",
+            )),
+            "This can add, delete or redefine properties",
+            "Declare every property up front and assign them one by one. To clear one, assign undefined",
+        ),
+        TypeOriginReason::MissingField => (
+            None,
+            "The object may not have this field yet",
+            "Set the field on every path of the constructor, or in every object literal",
+        ),
+        TypeOriginReason::CheckedElement => (
+            None,
+            "The compiler can't prove that this element exists",
+            "Fill the array with push(), and loop over it with for...of or from 0 to its length",
+        ),
+        TypeOriginReason::CheckedResult => (
+            Some(("In rare cases, ", " can return anything")),
+            "In rare cases, this call can return anything",
+            "Write it out with a loop, an index or plain assignments",
+        ),
+        TypeOriginReason::CheckedKeys => (
+            None,
+            "The object may have more properties than its type says",
+            "Name the properties one by one, like { x: point.x, y: point.y }",
+        ),
+        TypeOriginReason::StaticField => (
+            None,
+            "A static field is added to its class when the class is created",
+            "Declare the class once, at the top level of a file",
+        ),
+        TypeOriginReason::ComputedName => (
+            None,
+            "The name of this property is only known at run time",
+            "Use a Map, or an array if the keys are small integers",
+        ),
+        TypeOriginReason::BuiltinProperty => (
+            None,
+            "This is a built-in value, so the compiler can't speed up access to its properties",
+            "If the result is the same on each iteration, read it before the loop. Otherwise leave it",
+        ),
+    };
+    Wording {
+        named,
+        unnamed,
+        fix,
     }
 }
 
-pub(super) fn ill_typed_cause_wording(cause: IllTypedCause) -> Option<IllTypedWording> {
-    let (code, message, fix) = match cause {
-        IllTypedCause::None => return None,
-        IllTypedCause::Unclassified => (
-            "unclassified",
-            "The compiler recorded no reason for this guard.",
-            "this is a bug in Bun: please report it.",
-        ),
-        IllTypedCause::FromLooseType => (
-            "loose-type",
-            "The value comes from 'any', 'unknown', 'object', '{}', 'Function' or a bare type parameter.",
-            "narrow it, or give the source a precise type.",
-        ),
-        IllTypedCause::Assertion => (
-            "unsound-cast",
-            "An 'as' cast changes the type here, and nothing checks it.",
-            "remove the cast, or narrow the value first.",
-        ),
-        IllTypedCause::SuppressedError => (
-            "suppressed-error",
-            "The type checker doesn't accept this value here.",
-            "fix the type error.",
-        ),
-        IllTypedCause::DeclarationWithoutBody => (
-            "declaration-only",
-            "The type comes from a 'declare' or a .d.ts file, which the compiler can't check against the code.",
-            "compile the typed source of the package, or narrow the value.",
-        ),
-        IllTypedCause::OutsideData => (
-            "external-data",
-            "The value comes from outside the program (JSON.parse, response.json(), structuredClone, a message).",
-            "check its fields, and build a new object of this type from them.",
-        ),
-        IllTypedCause::LayoutOutsideFamily => (
-            "unexpected-shape",
-            "An object reaches this point with a shape its declared type doesn't include.",
-            "trace the object back from here: an unsound cast hides it from TypeScript.",
-        ),
-        IllTypedCause::MemberWithoutSlot => (
-            "not-a-plain-object",
-            "A primitive, function, array, built-in object or proxy is used as this object type.",
-            "pass an object literal or a class instance.",
-        ),
-        IllTypedCause::NativeWritesOperand => (
-            "passed-to-builtin",
-            "The object is passed to a built-in function that may write to it.",
-            "pass a copy, or only the fields the function needs.",
-        ),
-        IllTypedCause::UnseenWriter => (
-            "written-by-runtime-code",
-            "Code that isn't in the executable can write to this object.",
-            "keep the object out of eval'd code and modules loaded at run time.",
-        ),
-        IllTypedCause::UnseenCaller => (
-            "called-by-runtime-code",
-            "Code that isn't in the executable can call this function with any arguments.",
-            "keep the function out of eval'd code and modules loaded at run time.",
-        ),
-        IllTypedCause::UnprovenCallee => (
-            "unknown-callee",
-            "The callee isn't known at build time.",
-            "call the function directly.",
-        ),
-        IllTypedCause::OtherThis => (
-            "other-this",
-            "The method can run with a different 'this' (call, apply, bind, or read off its object and called later).",
-            "call it as a method, or use an arrow function.",
-        ),
-        IllTypedCause::CalledByEngine => (
-            "called-by-builtin",
-            "A built-in calls this function (a callback, getter, toString or iterator), so its arguments aren't proven.",
-            "nothing to fix if the guard passes: it costs a few instructions.",
-        ),
-        IllTypedCause::ContainerWriterUnseen => (
-            "untyped-collection",
-            "Something the compiler can't see may add to this array, Map, Set or Promise.",
-            "only add to the collection from typed code.",
-        ),
-        IllTypedCause::ElementMayBeAbsent => (
-            "element-may-be-missing",
-            "The index may be out of bounds, or the array may have holes, so the read can produce undefined.",
-            "check the index, or loop with for...of.",
-        ),
-        IllTypedCause::ScopeOpenedByEval => (
-            "direct-eval",
-            "A direct eval() in this scope can reassign the variable.",
-            "use indirect eval, (0, eval)(code), or move the eval out of this scope.",
-        ),
-        IllTypedCause::ReadBeforeInitialized => (
-            "read-before-init",
-            "The field or variable can be read before it's initialized.",
-            "initialize it in the declaration or first in the constructor.",
-        ),
-    };
-    Some(IllTypedWording { code, message, fix })
+pub(super) const FIX_WHERE_OBJECTS_ARE_PASSED_ON: &str = "Pass on only the values that are needed, like { id: user.id }, not the object or a spread of it";
+pub(super) const FIX_WHERE_EVAL_SEES_OBJECTS: &str =
+    "eval() sees this variable. Read the fields before the loop";
+pub(super) const FIX_FOR_MAP_OF_UNKNOWN_LIST: &str =
+    "Fill a new array with push() in place of this map(), so that the compiler knows it's an array";
+pub(super) const WORDING_OF_SHARED_TYPE: Wording = Wording {
+    named: Some((
+        "Data from outside gets the type ",
+        ", so the compiler can't trust the fields of your own objects",
+    )),
+    unnamed: "Data from outside gets the type of your own objects, so the compiler can't trust their fields",
+    fix: "Type it as any or unknown, and copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class",
+};
+
+pub(super) const WORDING_OF_ACCESSOR_IN_LITERAL: Wording = Wording {
+    named: None,
+    unnamed: "A getter or a setter in an object literal has no fixed place in the object",
+    fix: "Use a class, or a plain property",
+};
+
+/// An operator needs the type of its operand, not an object of a known kind.
+pub(super) fn fix_for_operand(topic: Topic) -> Option<&'static str> {
+    use TypeOriginReason::{BuiltinResult, CallResult, PropertyRead};
+    matches!(
+        topic,
+        Topic::DataFile | Topic::Origin(BuiltinResult | CallResult | PropertyRead)
+    )
+    .then_some(
+        "Convert the value once, where you get it, like Number(value) or String(value). For a list, push each converted item into a new array",
+    )
 }
 
-pub(super) fn failure_sentence(failure: TypeTestFailure) -> &'static str {
-    match failure {
-        TypeTestFailure::TakesGenericPath => "when it fails, only this operation is slower",
-        TypeTestFailure::Throws => {
-            "when it fails, the operation throws, as it does in plain JavaScript"
+/// The fix gains little, doesn't always apply, or makes the code worse to read.
+pub(super) fn is_optional(topic: Topic) -> bool {
+    matches!(
+        topic,
+        Topic::Inheritance
+            | Topic::DynamicImport
+            | Topic::Origin(
+                TypeOriginReason::BuiltinProperty
+                    | TypeOriginReason::CheckedElement
+                    | TypeOriginReason::CheckedKeys
+                    | TypeOriginReason::CheckedResult
+                    | TypeOriginReason::ManyFunctions
+                    | TypeOriginReason::StaticField
+            )
+    )
+}
+
+/// The fix has to read the value too.
+pub(super) fn comes_from_outside(topic: Topic) -> bool {
+    matches!(
+        topic,
+        Topic::DataFile
+            | Topic::Cause(UnprovenCause::UnknownObject)
+            | Topic::Origin(
+                TypeOriginReason::BuiltinResult
+                    | TypeOriginReason::CallResult
+                    | TypeOriginReason::OutsideCaller
+                    | TypeOriginReason::PropertyRead
+            )
+    )
+}
+
+pub(super) fn entry_point_sentence(reason: TypeOriginReason) -> &'static str {
+    match reason {
+        TypeOriginReason::ArrayArgument => "It's passed to new Array() here",
+        _ => "It ends up among objects here",
+    }
+}
+
+pub(super) fn operation_subject(kind: AccessKind) -> &'static str {
+    match kind {
+        AccessKind::Unknown => "This operation",
+        AccessKind::Read => "This read",
+        AccessKind::Store | AccessKind::Define => "This write",
+        AccessKind::Has => "This 'in' check",
+        AccessKind::Delete => "This delete",
+        AccessKind::Call | AccessKind::Construct => "This call",
+        AccessKind::Truthiness => "This condition",
+        AccessKind::Equality | AccessKind::Comparison => "This comparison",
+        AccessKind::Arithmetic => "This operator",
+        AccessKind::Conversion => "This conversion",
+        AccessKind::TypeOf => "This typeof",
+        AccessKind::InstanceOf => "This instanceof",
+        AccessKind::Iteration => "This loop",
+        AccessKind::Spread => "This spread",
+    }
+}
+
+pub(super) fn extra_work(kind: AccessKind, cost: AccessCost) -> &'static str {
+    match (kind, cost) {
+        (_, AccessCost::Free | AccessCost::TestsSlot | AccessCost::TestsReceiver) => {
+            "needs an extra check"
         }
-        TypeTestFailure::Leaves => {
-            "when it fails, the rest of the call runs in the function's slow version"
-        }
+        (
+            AccessKind::Read
+            | AccessKind::Store
+            | AccessKind::Define
+            | AccessKind::Has
+            | AccessKind::Delete,
+            _,
+        ) => "does a slow lookup",
+        (AccessKind::Call | AccessKind::Construct, _) => "has to find out which function to run",
+        (AccessKind::Iteration | AccessKind::Spread, _) => "has to find out how to iterate",
+        (
+            AccessKind::Unknown
+            | AccessKind::Truthiness
+            | AccessKind::Equality
+            | AccessKind::Arithmetic
+            | AccessKind::Comparison
+            | AccessKind::Conversion
+            | AccessKind::TypeOf
+            | AccessKind::InstanceOf,
+            _,
+        ) => "has to find out which types it got",
+    }
+}
+
+pub(super) fn origin_code(reason: TypeOriginReason) -> &'static str {
+    match reason {
+        TypeOriginReason::Unknown => "",
+        TypeOriginReason::Untracked => "untracked-value",
+        TypeOriginReason::BuiltinResult => "builtin-result",
+        TypeOriginReason::CallResult => "call-result",
+        TypeOriginReason::PropertyRead => "property-read",
+        TypeOriginReason::OutsideCaller => "outside-caller",
+        TypeOriginReason::ExposedObject => "exposed-object",
+        TypeOriginReason::ExposedVariable => "exposed-variable",
+        TypeOriginReason::CaughtException => "caught-exception",
+        TypeOriginReason::OtherValue => "other-value",
+        TypeOriginReason::ArrayArgument => "array-argument",
+        TypeOriginReason::OtherBuiltin => "other-builtin",
+        TypeOriginReason::OtherFunction => "other-function",
+        TypeOriginReason::ManyShapes => "many-shapes",
+        TypeOriginReason::ManyFunctions => "many-functions",
+        TypeOriginReason::ChangedShape => "changed-shape",
+        TypeOriginReason::MissingField => "missing-field",
+        TypeOriginReason::CheckedElement => "checked-element",
+        TypeOriginReason::CheckedResult => "checked-result",
+        TypeOriginReason::CheckedKeys => "checked-keys",
+        TypeOriginReason::StaticField => "static-field",
+        TypeOriginReason::BuiltinProperty => "builtin-property",
+        TypeOriginReason::ComputedName => "computed-name",
     }
 }
 
@@ -357,40 +409,10 @@ pub(super) fn heap_cause_sentence(cause: AllocationHeapCause) -> Option<&'static
     match cause {
         AllocationHeapCause::None => None,
         AllocationHeapCause::NotTracked => Some("escape analysis doesn't track it"),
-        AllocationHeapCause::HasNoFrameForm => Some("this kind of object is never stack-allocated"),
         AllocationHeapCause::Escapes => Some("it can outlive the call that creates it"),
-        AllocationHeapCause::SeveralLiveInstances => {
-            Some("more than one object created here can be live at the same time")
-        }
-        AllocationHeapCause::HasUntrackedAlias => {
-            Some("it has an alias the compiler doesn't track")
-        }
         AllocationHeapCause::LiveAcrossSuspension => Some("it is live across an await or a yield"),
-        AllocationHeapCause::LiveAtReturnCall => {
-            Some("it is live at a tail call, which replaces the stack frame")
-        }
-        AllocationHeapCause::HeldByHeapCell => Some("a heap object references it"),
-        AllocationHeapCause::HeldAcrossIterations => {
+        AllocationHeapCause::RetainedAcrossIterations => {
             Some("an object that outlives one loop iteration references it")
-        }
-        AllocationHeapCause::ChangedByUse => {
-            Some("an operation may change its shape, its prototype or its storage")
-        }
-        AllocationHeapCause::SeenByNativeCode => {
-            Some("it is passed to a built-in function or looked up by a computed key")
-        }
-        AllocationHeapCause::ClosureIsNotOnlyCalled => {
-            Some("the function is used as a value, not only called")
-        }
-        AllocationHeapCause::LayoutDefersClosures => {
-            Some("one of its methods is created lazily and captures the object")
-        }
-        AllocationHeapCause::FieldsCreatedLater => {
-            Some("some of its fields are added after it is created")
-        }
-        AllocationHeapCause::ExceedsLimit => Some("it has too many fields to stack-allocate"),
-        AllocationHeapCause::MaterializationDoesNotPay => {
-            Some("moving it to the heap later would not be cheaper")
         }
     }
 }
@@ -423,27 +445,11 @@ pub(super) fn level_label(level: KnowledgeLevel) -> &'static str {
     }
 }
 
-pub(super) fn column_label(column: AccessColumn) -> &'static str {
-    match column {
-        AccessColumn::Free => "free",
-        AccessColumn::Tested => "tested",
-        AccessColumn::ByName => "by name",
-    }
-}
-
 pub(super) fn column_key(column: AccessColumn) -> &'static str {
     match column {
         AccessColumn::Free => "free",
         AccessColumn::Tested => "tested",
         AccessColumn::ByName => "byName",
-    }
-}
-
-pub(super) fn column_description(column: AccessColumn) -> &'static str {
-    match column {
-        AccessColumn::Free => "free: one load or store at a fixed offset",
-        AccessColumn::Tested => "tested: a test of its own, then a load or store at a fixed offset",
-        AccessColumn::ByName => "by name: looked up by name",
     }
 }
 
@@ -458,40 +464,9 @@ pub(super) fn form_label(form: CodeForm) -> &'static str {
 pub(super) fn cause_code(cause: UnprovenCause) -> &'static str {
     match cause {
         UnprovenCause::Unknown => "unknown",
-        UnprovenCause::ResultDisabled => "analysis-disabled",
         UnprovenCause::UnknownObject => "unknown-object",
-        UnprovenCause::NonLayoutObject => "not-a-plain-object",
-        UnprovenCause::BuiltinBase => "builtin-base",
-        UnprovenCause::UnknownBase => "untyped-base",
-        UnprovenCause::ClassEvaluatedAgain => "class-not-top-level",
-        UnprovenCause::ReachesNativeCode => "passed-to-builtin",
-        UnprovenCause::ReachesUnknownJavaScript => "passed-to-untyped-code",
-        UnprovenCause::UnknownWriter => "written-by-untyped-code",
         UnprovenCause::UnknownCallee => "unknown-callee",
-        UnprovenCause::UnprovenContents => "untyped-collection",
-        UnprovenCause::OtherNewTarget => "other-new-target",
-        UnprovenCause::UndescribedNativeResult => "builtin-result",
-        UnprovenCause::UnseenCode => "runtime-code",
-        UnprovenCause::UncheckedConversionOfUntracked => "unchecked-value",
-        UnprovenCause::DataFromOutside => "external-data",
-        UnprovenCause::ThrownByRunTime => "caught-value",
-        UnprovenCause::ParameterOfEscapedFunction => "called-by-unknown-code",
-        UnprovenCause::ContentsOfEscapedObject => "read-from-shared-object",
-        UnprovenCause::ResultOfUnknownCallee => "unknown-callee-result",
-        UnprovenCause::ObjectWithoutLayout => "no-fixed-layout",
         UnprovenCause::Untracked => "lost-track",
-        UnprovenCause::LayoutOutsideFamily => "unexpected-shape",
-    }
-}
-
-pub(super) fn guard_cause_code(class: GuardClass) -> &'static str {
-    match class {
-        GuardClass::OtherType => "wrong-type",
-        GuardClass::UnknownObject => "untyped-value",
-        GuardClass::UnknownCallee => "unknown-callee",
-        GuardClass::UnprovenContents => "untyped-collection",
-        GuardClass::ProofWithheld => "analysis-disabled",
-        GuardClass::ReadBeforeInitialized => "read-before-init",
     }
 }
 
@@ -499,7 +474,7 @@ pub(super) fn failure_code(failure: TypeTestFailure) -> &'static str {
     match failure {
         TypeTestFailure::TakesGenericPath => "rejoins",
         TypeTestFailure::Throws => "throws",
-        TypeTestFailure::Leaves => "leaves",
+        TypeTestFailure::ExitsToSlowVersion => "leaves",
     }
 }
 

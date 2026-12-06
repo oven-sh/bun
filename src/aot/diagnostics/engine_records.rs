@@ -14,10 +14,22 @@ use crate::report::{ModuleLocator, ModuleOrigin, SourceTexts};
 fn is_about_load_by_unknown_name(record: &UserDiagnosticRecord) -> bool {
     matches!(
         record.kind,
-        UserDiagnosticKind::CodeOutsideImageIsRefused
-            | UserDiagnosticKind::ModuleNamedAtRunTimeIsRefused
-            | UserDiagnosticKind::LoaderIsHeldByUnseenCode
+        UserDiagnosticKind::NonConstantImportPath
+            | UserDiagnosticKind::NonConstantModuleName
+            | UserDiagnosticKind::RequirePassedToUnseenCode
     )
+}
+
+/// The package of a diagnostic that only says that code in a package is slower than it could be. Nothing fails, and the
+/// user can't edit the package. So the build counts these by package, and `--explain` lists them.
+pub(crate) fn package_with_slow_code<'t>(
+    record: &UserDiagnosticRecord,
+    texts: &'t SourceTexts,
+) -> Option<&'t [u8]> {
+    if record.kind != UserDiagnosticKind::RegExpPatternNotConstant {
+        return None;
+    }
+    texts.package_name(position_of(record.location)?.module)
 }
 
 impl Diagnostics {
@@ -26,12 +38,16 @@ impl Diagnostics {
         result: &EngineResult,
         texts: &SourceTexts,
         runs_tests: bool,
+        lists_slow_code_in_packages: bool,
     ) {
         let mut locator = ModuleLocator::new(texts);
         for record in result
             .user_diagnostics()
             .iter()
             .filter(|record| !(runs_tests && is_about_load_by_unknown_name(record)))
+            .filter(|record| {
+                lists_slow_code_in_packages || package_with_slow_code(record, texts).is_none()
+            })
         {
             self.add_user_diagnostic(record, result.text(record.message), texts, &mut locator);
         }
@@ -59,9 +75,15 @@ impl Diagnostics {
         );
     }
 
-    pub(crate) fn add_worker_start_without_name(&mut self, witness: &Witness, texts: &SourceTexts) {
+    pub(crate) fn add_worker_start_without_name(
+        &mut self,
+        witness: &Witness,
+        names_left_out: &[u8],
+        texts: &SourceTexts,
+    ) {
         if witness.function_id().is_some() {
-            self.add_at_witness(Code::WorkerStartedFromUnknownValue, &[], witness, texts);
+            let code = Code::WorkerStartedFromUnknownValue;
+            self.add_at_witness(code, &[names_left_out], witness, texts);
         }
     }
 

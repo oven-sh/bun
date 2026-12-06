@@ -7,40 +7,52 @@ use std::ptr::NonNull;
 use bun_alloc::Arena;
 use bun_ast::expr::Data as ExprData;
 use bun_ast::fold_string_addition::{FoldStringAdditionKind, fold_string_addition};
-use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, S, Stmt};
+use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, Log, S, Stmt};
 use bun_collections::VecExt;
 use bun_core::strings;
 use bun_glob::BunGlobWalker;
-use bun_paths::resolve_path::{self, platform};
-use bun_paths::{fs, path_buffer_pool};
+use bun_paths::{Path, from_portable, fs};
 
 use crate::lexer::T;
 use crate::p::P;
 use crate::parser::TransposeState;
 
 type ResolveAlias =
-    unsafe fn(*mut (), importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>;
+    unsafe fn(*mut (), &Log, importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>;
 
 /// Not a `link_interface!`: some test binaries link the parser without the resolver.
 #[derive(Clone, Copy)]
-pub struct ImportMetaGlobHost {
+pub struct ImportMetaGlobHost<'a> {
     resolver: *mut (),
+    resolver_log: Option<&'a Log>,
     resolve_alias: ResolveAlias,
 }
 
-impl ImportMetaGlobHost {
+impl<'a> ImportMetaGlobHost<'a> {
+    pub const WITHOUT_ALIASES: Self = Self {
+        resolver: std::ptr::null_mut(),
+        resolver_log: None,
+        resolve_alias: |_, _, _, _| None,
+    };
+
     /// # Safety
     /// `resolve_alias` must be safe to call with `resolver` for as long as the parse runs.
-    pub unsafe fn new(resolver: *mut (), resolve_alias: ResolveAlias) -> Self {
+    pub unsafe fn new(
+        resolver: *mut (),
+        resolver_log: &'a Log,
+        resolve_alias: ResolveAlias,
+    ) -> Self {
         Self {
             resolver,
+            resolver_log: Some(resolver_log),
             resolve_alias,
         }
     }
 
     fn resolve_alias(self, importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        let log = self.resolver_log?;
         // SAFETY: the contract of `new`.
-        unsafe { (self.resolve_alias)(self.resolver, importer_dir, glob) }
+        unsafe { (self.resolve_alias)(self.resolver, log, importer_dir, glob) }
     }
 }
 
@@ -194,15 +206,11 @@ fn is_node_modules(name: &[u8]) -> bool {
 
 fn path_below<'p>(ancestor: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
     let below = path.strip_prefix(ancestor)?;
-    if below.is_empty()
-        || ancestor
-            .last()
-            .is_none_or(|&last| bun_paths::is_sep_native(last))
-    {
+    if below.is_empty() || ancestor.last().is_none_or(|&last| bun_paths::is_sep(last)) {
         return Some(below);
     }
     let (&separator, below) = below.split_first()?;
-    bun_paths::is_sep_native(separator).then_some(below)
+    bun_paths::is_sep(separator).then_some(below)
 }
 
 /// Vite leaves these unescaped in `query` keys and values, plus `=` in values.
@@ -225,48 +233,25 @@ fn append_query_component(out: &mut Vec<u8>, text: &[u8], is_key: bool) {
 }
 
 fn absolute_from(dir: &[u8], path: &[u8]) -> Option<Vec<u8>> {
-    let mut buf = path_buffer_pool::get();
-    resolve_path::join_abs_string_buf_checked::<platform::Auto>(dir, &mut buf[..], &[path])
-        .filter(|joined| joined.len() < bun_paths::MAX_PATH_BYTES)
-        .map(<[u8]>::to_vec)
+    let absolute = Path::resolve(&[dir, path]).check_len().ok()?;
+    Some(absolute.to_vec())
 }
 
 fn with_posix_separators(path: &[u8]) -> Vec<u8> {
-    let mut path = path.to_vec();
-    resolve_path::platform_to_posix_in_place::<u8>(&mut path);
-    path
+    bun_paths::to_portable(path).into_owned()
 }
 
-/// `from` and `to` must be absolute and normalized.
 fn specifier_from(from: &[u8], to: &[u8]) -> Option<Vec<u8>> {
-    let mut path = Vec::new();
-    if cfg!(windows) {
-        // Each directory in `from` takes at least two bytes and can become `../`.
-        let mut buf = vec![0u8; from.len() * 2 + to.len() + 8];
-        let below =
-            resolve_path::relative_platform_buf::<platform::Loose, true>(&mut buf, from, to);
-        if !below.starts_with(b"../") {
-            path.extend_from_slice(b"./");
-        }
-        path.extend_from_slice(below);
-    } else {
-        // `resolve_path` treats `\` as a separator on every platform, but here it's part of a file name.
-        let len = bun_node_path::relative_buf_len::<u8>(from, to);
-        let mut buffers = vec![0u8; 3 * len];
-        let (buf, rest) = buffers.split_at_mut(len);
-        let (from_buf, tmp_buf) = rest.split_at_mut(len);
-        let below = bun_node_path::relative_posix_t(from, to, buf, from_buf, tmp_buf).ok()?;
-        if !below.starts_with(b"../") {
-            path.extend_from_slice(b"./");
-        }
-        path.extend_from_slice(below);
+    let mut path = Path::relative(from, to).into_portable();
+    if !path.starts_with(b"../") {
+        path.prepend(b"./");
     }
-    (path.len() < bun_paths::MAX_PATH_BYTES).then_some(path)
+    Some(path.check_len().ok()?.to_vec())
 }
 
-fn is_not_an_import_path(path: &[u8], is_bundling: bool) -> bool {
+fn is_not_an_import_path(path: &[u8], relative: &[u8], is_bundling: bool) -> bool {
     !strings::is_valid_utf8(path)
-        || (!cfg!(windows) && strings::contains_char(path, b'\\'))
+        || (!cfg!(windows) && strings::contains_char(relative, b'\\'))
         // The runtime parses everything after `?` as a query.
         || (!is_bundling && strings::contains_char(path, b'?'))
 }
@@ -341,13 +326,15 @@ impl Pattern {
     #[optimize(size)]
     fn new(negated: bool, dir: &[u8], text: &[u8]) -> Option<Pattern> {
         let text = &*without_extglobs(text);
-        let mut buf = vec![0u8; text.len() + 1];
-        let normalized: &[u8] = resolve_path::normalize_string_generic_t::<u8, true, false>(
-            text,
-            &mut buf,
-            b'/',
-            |char| char == b'/',
-        );
+        let mut segments: Vec<&[u8]> = Vec::new();
+        for segment in strings::tokenize(text, b"/") {
+            match segment {
+                b"." => {}
+                b".." if segments.last().is_some_and(|last| *last != b"..") => _ = segments.pop(),
+                _ => segments.push(segment),
+            }
+        }
+        let normalized: &[u8] = &segments.join(&b'/');
 
         // Unescape plain names here, because on Windows the walker treats `\` as a separator.
         let mut names = Vec::with_capacity(normalized.len());
@@ -415,14 +402,11 @@ fn find_files(
         shared_dir = Some(shared);
 
         if pattern.is_name {
-            let mut buf = path_buffer_pool::get();
-            if let Some(file) = absolute_from(&pattern.dir, &pattern.glob)
-                && matches!(
-                    bun_sys::exists_at_type(bun_sys::Fd::cwd(), resolve_path::z(&file, &mut buf)),
-                    Ok(bun_sys::ExistsAtType::File)
-                )
+            let file = Path::resolve(&[&pattern.dir, &pattern.glob]);
+            if let Ok(bun_sys::ExistsAtType::File) =
+                bun_sys::exists_at_type(bun_sys::Fd::cwd(), &file)
             {
-                files.push(file);
+                files.push(file.to_vec());
             }
             continue;
         }
@@ -472,7 +456,7 @@ fn find_files(
 
 /// Kept out of `P` so this code isn't monomorphized for every parser configuration.
 struct Arguments<'a, 'log> {
-    log: &'log mut bun_ast::Log,
+    log: &'log bun_ast::Log,
     source: &'a bun_ast::Source<'a>,
     arena: &'a Arena,
 }
@@ -554,7 +538,7 @@ impl<'a> Arguments<'a, '_> {
         &mut self,
         &Literals { globs, options }: &Literals<'a>,
         loc: Loc,
-        host: ImportMetaGlobHost,
+        host: ImportMetaGlobHost<'_>,
         is_bundling: bool,
     ) -> Result<Expansion<'a>, Invalid<'a>> {
         // Vite's `?raw` and `?url` map to loaders, and the bundler can't resolve a path with a query.
@@ -584,8 +568,8 @@ impl<'a> Arguments<'a, '_> {
         let root = fs::FileSystem::instance().top_level_dir().to_vec();
         let root = &root[..strings::index_of_char_usize(&root, 0).unwrap_or(root.len())];
         let source = self.source;
-        let importer_dir = (source.path.is_file() && bun_paths::is_absolute(source.path.text))
-            .then(|| source.path.name().dir);
+        let importer_dir = bun_paths::dirname(source.path.text)
+            .filter(|_| source.path.is_file() && bun_paths::is_absolute(source.path.text));
         let is_relative = globs
             .iter()
             .all(|(glob, _)| matches!(glob.first(), Some(b'.' | b'!')));
@@ -600,8 +584,8 @@ impl<'a> Arguments<'a, '_> {
         }
         let base_dir = match options.base {
             [] => Some(importer_dir.unwrap_or(root).to_vec()),
-            [b'/', base @ ..] => absolute_from(root, base),
-            base => absolute_from(importer_dir.unwrap_or(root), base),
+            [b'/', base @ ..] => absolute_from(root, &from_portable(base)),
+            base => absolute_from(importer_dir.unwrap_or(root), &from_portable(base)),
         };
         let Some(base_dir) = base_dir else {
             return self.invalid(
@@ -688,7 +672,8 @@ impl<'a> Arguments<'a, '_> {
                     format_args!("The path to \"{}\" is too long", bstr::BStr::new(file)),
                 );
             };
-            if is_not_an_import_path(&import_path, is_bundling) {
+            let relative = importer_dir.map_or(&key, |_| &import_path);
+            if is_not_an_import_path(&import_path, relative, is_bundling) {
                 self.warn(
                     path_loc,
                     format_args!(
@@ -979,7 +964,7 @@ pub(crate) fn is_object_keys_call(symbols: &[js_ast::Symbol], call: &E::Call) ->
     let object = &symbols[object.ref_.inner_index() as usize];
     dot.name == b"keys"
         && object.kind == js_ast::symbol::Kind::Unbound
-        && object.original_name.slice() == b"Object"
+        && object.original_name == b"Object"
 }
 
 fn dot(target: Expr, name: &[u8]) -> Expr {
@@ -1007,7 +992,7 @@ fn then_export(arena: &Arena, import: Expr, parameter: js_ast::Ref, name: &[u8])
     )
 }
 
-impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
+impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
     pub(crate) fn depends_on_more_than_source(&self) -> bool {
         self.macro_call_count != 0
             || matches!(

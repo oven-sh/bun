@@ -16,7 +16,7 @@
 // the expected site) and the process exited cleanly; on the ASAN build the
 // release paths are also checked for use-after-free and leaks. Builds with
 // debug assertions only (debug, ASAN): the gate does not exist in release.
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isAndroid, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
 import fs from "node:fs";
@@ -62,6 +62,17 @@ const ROWS: Row[] = [
     ticket: "node_fs.rs",
   },
   { name: "Bun.file().text()", worker: `Bun.file(process.execPath).slice(0, 65536).text();`, ticket: "read_file.rs" },
+  {
+    name: "Bun.write from a Buffer",
+    worker: `Bun.write(workerData.dir + "/out.bin", Buffer.alloc(1 << 20, 7));`,
+    ticket: "write_file.rs",
+  },
+  {
+    name: "Bun.write from a Bun.file()",
+    worker: `Bun.write(workerData.dir + "/out.bin", Bun.file(workerData.dir + "/in.bin"));`,
+    ticket: "copy_file.rs",
+    files: { "in.bin": "x" },
+  },
   {
     // Same read job, different completion: the image's read chain is handed
     // ECANCELED at teardown and has to free itself.
@@ -139,6 +150,12 @@ const ROWS: Row[] = [
     ticket: "node_fs.rs",
     files: { "src/a/b/c.txt": "x", "src/d.txt": "y", "src/e/f.txt": "z" },
   },
+  {
+    // The input and the output are JS buffers.
+    name: "zlib.gzip",
+    worker: `require("node:zlib").gzip(Buffer.alloc(1 << 20, 3), () => {});`,
+    ticket: "node_zlib_binding.rs",
+  },
   // ── thread pool: Bun.$ builtins (interpreter state a JS wrapper owns) ────
   {
     // Subtasks created on the pool inherit the parent's ticket (new_child).
@@ -148,8 +165,8 @@ const ROWS: Row[] = [
     files: { "a/b/c/d.txt": "x", "a/e.txt": "y", "f/g/h.txt": "z" },
   },
   {
-    // The builtin's pool task hands the copy to an fs.cp task carrying a
-    // clone of its poster; that task's last subtask posts the completion.
+    // The builtin's pool task hands itself and its poster to an fs.cp task;
+    // that task's last subtask posts the completion.
     name: "$ cp -R",
     worker: `Bun.$\`cp -R \${workerData.dir}/src \${workerData.dir}/dst\`.quiet().catch(() => {});`,
     ticket: "cp.rs",
@@ -163,13 +180,7 @@ const ROWS: Row[] = [
     ticket: "rm.rs",
     files: { "gone/a/b/c.txt": "x", "gone/d.txt": "y", "gone/e/f/g.txt": "z" },
   },
-  // ── thread pool: storage inside a JS-owned object ────────────────────────
-  {
-    // The zlib stream's native part is the pool task; input/output are JS buffers.
-    name: "zlib.gzip",
-    worker: `require("node:zlib").gzip(Buffer.alloc(1 << 20, 3), () => {});`,
-    ticket: "node_zlib_binding.rs",
-  },
+  // ── thread pool: storage inside the VM ───────────────────────────────────
   {
     // The transpile job is a slot inside the VM itself.
     name: "import() of a TypeScript module",
@@ -191,7 +202,7 @@ const ROWS: Row[] = [
   {
     name: "Bun.build",
     worker: `Bun.build({ entrypoints: [require("node:path").join(workerData.dir, "entry.ts")] });`,
-    ticket: "js_bundle_completion_task.rs",
+    ticket: "bundle_thread.rs",
     files: { "entry.ts": `export default 1;\n` },
   },
   // ── weak posters (no ticket): delivered while draining, or refused ───────
@@ -271,54 +282,71 @@ describe.skipIf(!isDebug && !isASAN)("work that comes back after its worker bega
 });
 
 const cc = isWindows ? null : process.env.CC || Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
-test.concurrent.skipIf(!cc)("napi_queue_async_work fails in a finalizer during a worker's final GC", async () => {
-  using dir = tempDir("worker-late-napi", {});
-  const addon = path.join(String(dir), "addon.node");
-  await using build = Bun.spawn({
-    cmd: [
-      cc!,
-      "-shared",
-      "-fPIC",
-      ...(isMacOS ? ["-undefined", "dynamic_lookup"] : []),
-      `-I${path.resolve(import.meta.dir, "../../../../src/runtime/napi")}`,
-      path.join(import.meta.dir, "worker-late-completion-napi-fixture.c"),
-      "-o",
-      addon,
-    ],
-    env: bunEnv,
-    stderr: "inherit",
+describe.skipIf(!cc)("native addon", () => {
+  let dir: ReturnType<typeof tempDir>;
+  let addon: string;
+  beforeAll(async () => {
+    dir = tempDir("worker-late-napi", {});
+    addon = path.join(String(dir), "addon.node");
+    await using build = Bun.spawn({
+      cmd: [
+        cc!,
+        "-shared",
+        "-fPIC",
+        ...(isMacOS ? ["-undefined", "dynamic_lookup"] : []),
+        `-I${path.resolve(import.meta.dir, "../../../../src/runtime/napi")}`,
+        `-I${path.resolve(import.meta.dir, "../../../../src/jsc/bindings/libuv")}`,
+        path.join(import.meta.dir, "worker-late-completion-napi-fixture.c"),
+        "-o",
+        addon,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    expect(await build.exited).toBe(0);
   });
-  expect(await build.exited).toBe(0);
-  // The worker keeps the external reachable, so it's only finalized when the worker's heap is destroyed.
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `new (require("node:worker_threads").Worker)(
-        "globalThis.keep = require(" + JSON.stringify(process.argv[1]) + ").queueFromFinalizer();",
-        { eval: true },
-      );`,
-      addon,
-    ],
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
+  afterAll(() => dir[Symbol.dispose]());
+
+  test.concurrent.each([
+    // 23 is napi_cannot_run_js.
+    ["napi_queue_async_work", "queueFromFinalizer", "queued from finalizer: 23\n"],
+    ["uv_queue_work", "queueUvWorkFromFinalizer", "cancelled: 1\n"],
+  ])("%s fails in a finalizer during a worker's final GC", async (_, makeExternal, expected) => {
+    // The worker keeps the external reachable, so it's only finalized when the worker's heap is destroyed.
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `new (require("node:worker_threads").Worker)(
+          "globalThis.keep = require(" + JSON.stringify(process.argv[1]) + ").${makeExternal}();",
+          { eval: true },
+        );`,
+        addon,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
   });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  // 23 is napi_cannot_run_js.
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "queued from finalizer: 23\n", stderr: "", exitCode: 0 });
 });
 
 // A `Bun.file()` / `Bun.stdin` read of a pipe or tty that has no data yet
 // parks on the io loop instead of blocking a pool thread, so terminate() can
 // and does cancel it: the worker goes away promptly and the read never settles.
-describe.skipIf(isWindows)("terminate() cancels a read parked on the io loop", () => {
+describe.skipIf(isWindows)("terminate() cancels a read or write parked on the io loop", () => {
+  const moreThanFits = `new Uint8Array(4 << 20)`;
+  // `.size` makes the file find out that it is not a regular one.
+  const knownPipe = `(file => (file.size, file))(Bun.file(fs.openSync(workerData, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK)))`;
   test.concurrent.each([
     ["Bun.stdin.text()", [`Bun.stdin.text()`]],
     ["Bun.file(fifo).text()", [`Bun.file(workerData).text()`]],
     ["Bun.file(fifo).bytes() twice", [`Bun.file(workerData).bytes()`, `Bun.file(workerData).bytes()`]],
-  ])("%s", async (_, reads) => {
+    ["Bun.write(Bun.file(fd))", [`Bun.write(${knownPipe}, ${moreThanFits})`]],
+  ])("%s", async (name, reads) => {
     const worker = `
+      const fs = require("node:fs");
       const { parentPort, workerData } = require("node:worker_threads");
       const settled = w => v => parentPort.postMessage(w);
       for (const p of [${reads.join(",")}]) p.then(settled("resolved"), settled("rejected"));
@@ -344,6 +372,8 @@ describe.skipIf(isWindows)("terminate() cancels a read parked on the io loop", (
         w.on("message", async m => {
           seen.push(m);
           if (m !== "reading") return;
+          // Blocks until the write has begun.
+          if (${name.startsWith("Bun.write")}) require("node:fs").readSync(writer, Buffer.alloc(1));
           const code = await w.terminate();
           console.log(JSON.stringify({ code, seen }));
           require("node:fs").closeSync(writer);
@@ -372,25 +402,58 @@ describe.skipIf(isWindows)("terminate() cancels a read parked on the io loop", (
 // entirely the test's to decide — no timing thresholds. Debug builds also name
 // what the wait is waiting for.
 describe.skipIf(isWindows)("terminate() waits for work that cannot be cancelled", () => {
+  test("Bun.write() to the path of a FIFO delivers every byte", async () => {
+    using dir = tempDir("worker-terminate-waits", {});
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const fs = require("node:fs");
+        require("node:child_process").execFileSync("mkfifo", ["fifo"]);
+        const reader = fs.openSync("fifo", fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+        const page = Buffer.alloc(65536);
+        const read = () => {
+          try {
+            return fs.readSync(reader, page);
+          } catch (e) {
+            if (e.code !== "EAGAIN") throw e;
+            return 0;
+          }
+        };
+        const w = new (require("node:worker_threads").Worker)('Bun.write("fifo", new Uint8Array(1 << 20))', { eval: true });
+        let total = 0, gone = false;
+        while (!(total = read())) await Bun.sleep(1);
+        w.terminate().then(() => (gone = true));
+        for (let n; (n = read()) || !gone; total += n) await Bun.sleep(1);
+        console.log(total);
+      `,
+      ],
+      cwd: String(dir),
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe(`${1 << 20}\n`);
+    expect(exitCode).toBe(0);
+  });
+
   test("a pool thread parked in read() holds the worker's teardown until it returns", async () => {
     using dir = tempDir("worker-terminate-waits", {});
     const fifo = path.join(String(dir), "fifo");
+    mkfifo(fifo);
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
         "-e",
         `
         const { Worker } = require("node:worker_threads");
-        const { execFileSync } = require("node:child_process");
-        const fifo = ${JSON.stringify(fifo)};
-        execFileSync("mkfifo", [fifo]);
         const w = new Worker(
-          'require("node:fs").readFile(require("node:worker_threads").workerData, () => {});' +
-          'require("node:worker_threads").parentPort.postMessage("reading");',
-          { eval: true, workerData: fifo },
+          'require("node:fs").readFile(require("node:worker_threads").workerData, () => {});',
+          { eval: true, workerData: ${JSON.stringify(fifo)} },
         );
         w.on("error", e => { console.error("worker error:", e); process.exitCode = 1; });
-        w.once("message", () => {
+        Bun.stdin.text().then(() => {
           w.terminate().then(code => console.log("exit code:", code));
           console.log("terminating");
         });
@@ -399,9 +462,22 @@ describe.skipIf(isWindows)("terminate() waits for work that cannot be cancelled"
       // The gate env also brings the debug build's outstanding-ticket report
       // forward (2s instead of 10s).
       env: { ...bunEnv, BUN_DEBUG_TEST_WORKER_TEARDOWN_GATE: "1" },
+      stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
     });
+    // A read that no thread has started yet is cancelled. This open fails until the other end is being opened.
+    let writer: number | undefined;
+    const deadline = Date.now() + 60_000;
+    while (writer === undefined && proc.exitCode === null) {
+      try {
+        writer = fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+      } catch (error: any) {
+        if (error.code !== "ENXIO" || Date.now() > deadline) throw error;
+        await Bun.sleep(1);
+      }
+    }
+    proc.stdin.end();
     let stdout = "";
     let stderr = "";
     const out = proc.stdout.getReader();
@@ -438,8 +514,9 @@ describe.skipIf(isWindows)("terminate() waits for work that cannot be cancelled"
     }
     // ...it has not resolved, because the read has not returned.
     expect(stdout).toBe("terminating\n");
-    // Release the read: open the FIFO for writing and close it (EOF).
-    fs.closeSync(fs.openSync(fifo, "w"));
+    expect(proc.exitCode).toBeNull();
+    // Release the read (EOF).
+    fs.closeSync(writer!);
     await Promise.all([
       pump(
         out,
@@ -523,6 +600,76 @@ describe.skipIf(!isASAN || isWindows)("terminating a worker while a request body
       stdout: "worker exit code: 1\n",
       leak: "",
     });
+    expect(exitCode).toBe(0);
+  });
+});
+
+// When body bytes and the failure after them reach the JS thread together, one task delivers the bytes and a second
+// task, which owns the fetch's ref, rejects the next read. Here the thread ends between the two tasks.
+describe.skipIf(!isASAN)("ending a thread between a fetch body's last chunk and its error", () => {
+  const fixture = `
+    const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
+    const [clientThread, end] = isMainThread ? process.argv.slice(2) : workerData.argv;
+    const closed = isMainThread ? new Int32Array(new SharedArrayBuffer(4)) : workerData.closed;
+    const peer = isMainThread ? new Worker(__filename, { workerData: { argv: [clientThread, end], closed } }) : parentPort;
+
+    function serve() {
+      const server = require("node:net").createServer(socket => {
+        socket.on("error", () => {});
+        socket.once("data", () => socket.write("HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n"));
+        peer.once("message", () => {
+          socket.on("close", () => {
+            Atomics.store(closed, 0, 1);
+            Atomics.notify(closed, 0);
+          });
+          socket.end("5\\r\\nhello\\r\\n");
+        });
+      });
+      server.listen(0, "127.0.0.1", () => peer.postMessage(server.address().port));
+      if (!isMainThread) return;
+      peer.on("message", message => message === "terminate" && peer.terminate());
+      peer.on("exit", code => {
+        console.log("worker exit code:", code);
+        server.close();
+      });
+    }
+
+    async function client() {
+      const port = await new Promise(resolve => peer.once("message", resolve));
+      const reader = (await fetch("http://127.0.0.1:" + port)).body.getReader();
+      const read = reader.read();
+      peer.postMessage("reading");
+      // Block until the connection is gone, so the HTTP thread reports the chunk and the failure before this thread runs again.
+      Atomics.wait(closed, 0, 0);
+      require("node:fs").writeSync(1, "read: " + Buffer.from((await read).value) + "\\n");
+      if (end === "exit") process.exit(0);
+      peer.postMessage("terminate");
+      Atomics.wait(closed, 0, 1);
+    }
+
+    if ((clientThread === "main") === isMainThread) client();
+    else serve();
+  `;
+
+  test.concurrent.each([
+    ["process.exit() on the main thread", "main", "exit", "read: hello\n"],
+    ["process.exit() in a worker", "worker", "exit", "read: hello\nworker exit code: 0\n"],
+    ["worker.terminate()", "worker", "terminate", "read: hello\nworker exit code: 1\n"],
+  ])("releases the fetch after %s", async (_, clientThread, end, expected) => {
+    using dir = tempDir("fetch-teardown-before-body-error", { "fixture.js": fixture });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), path.join(String(dir), "fixture.js"), clientThread, end],
+      env: {
+        ...bunEnv,
+        BUN_DESTRUCT_VM_ON_EXIT: "1",
+        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
+        LSAN_OPTIONS: `print_suppressions=0:suppressions=${path.join(import.meta.dirname, "../../../leaksan.supp")}`,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({ stdout: expected, stderr: "" });
     expect(exitCode).toBe(0);
   });
 });

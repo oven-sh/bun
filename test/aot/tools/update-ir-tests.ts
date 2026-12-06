@@ -253,7 +253,7 @@ if (!testaot || paths.length === 0) {
   console.error(
     testaot
       ? "usage: bun test/aot/tools/update-ir-tests.ts [--counts | --check-inputs | --check-anew | --print-anew] <file or folder> .."
-      : "there is no testaot",
+      : "testaot not found: set $TESTAOT, or put testaot next to the Bun that runs this",
   );
   process.exit(2);
 }

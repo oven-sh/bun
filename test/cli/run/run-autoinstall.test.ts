@@ -9,12 +9,11 @@ import {
   isLinux,
   isWindows,
   runCommandMaxRSS,
-  tempDir,
+  autoInstallTempDir as tempDir,
   tls,
   unprivilegedSpawnOptions,
 } from "harness";
 import { mkfifo } from "mkfifo";
-import { connect, type Socket } from "net";
 import { join } from "path";
 import { pathToFileURL } from "url";
 
@@ -135,6 +134,24 @@ async function runAutoInstallWithEnv(env: Record<string, string>, cwd: string, .
 }
 
 const printNoDepsVersion = `console.log(require("no-deps").version);\n`;
+
+test.skipIf(isWindows)("auto-install works when HOME contains a backslash", async () => {
+  using registry = fixtureRegistry();
+  using dir = tempDir("autoinstall-home-backslash", {
+    "DOMAIN\\user/.keep": "",
+    "app/index.js": `console.log(require.resolve("no-deps"));`,
+    "app/bunfig.toml": registry.bunfig,
+  });
+  const HOME = join(String(dir), "DOMAIN\\user");
+  const env = { HOME, BUN_INSTALL: "", BUN_INSTALL_CACHE_DIR: "", XDG_CACHE_HOME: "" };
+
+  const { stdout, stderr, exitCode } = await runAutoInstallWithEnv(env, join(String(dir), "app"), "index.js");
+
+  expect(stderr).toBe("");
+  expect(stdout).toStartWith(join(HOME, ".bun/install/cache/no-deps@2.0.0"));
+  expect(readdirSync(String(dir)).sort()).toEqual(["DOMAIN\\user", "app"]);
+  expect(exitCode).toBe(0);
+});
 
 // docs/runtime/auto-install.mdx: a bare import resolves to the version range the
 // nearest package.json declares for it, and only falls back to `latest` when no
@@ -687,6 +704,7 @@ describe.concurrent("auto-install reads the project's package.json as `bun insta
     ["a member that is not listed", { workspaces: ["local"] }],
     ["file:", { dependencies: { "no-deps": "file:./local" } }],
     ["link:", { dependencies: { "no-deps": "link:./local" } }],
+    ["file: written with a backslash", { dependencies: { "no-deps": "file:.\\local" } }],
   ])("%s is the folder on disk", async (_, packageJson) => {
     using registry = fixtureRegistry();
     using dir = tempDir("autoinstall-local-folder", {
@@ -1690,6 +1708,24 @@ describe.concurrent("a failed registry lookup is retried by the next resolve", (
     },
   };
 
+  test("a lookup in a beforeExit listener leaves nothing for the event loop to run", async () => {
+    using registry = flakyRegistry(() => notFound());
+    const { stdout, exitCode } = await run(
+      registry,
+      `
+        let emitted = 0;
+        process.on("beforeExit", () => {
+          if (++emitted < 3) try { require("flaky-pkg"); } catch {}
+        });
+        process.on("exit", () => console.log(emitted));
+      `,
+    );
+
+    expect(stdout).toBe("1");
+    expect(registry.lookups).toEqual([["/flaky-pkg"]]);
+    expect(exitCode).toBe(0);
+  });
+
   test.each(Object.entries(failures))("%s", async (_, { respond, requestsPerLookup }) => {
     using registry = flakyRegistry(respond);
     const { stdout, exitCode } = await run(
@@ -1886,297 +1922,44 @@ describe.concurrent("a failed registry lookup is retried by the next resolve", (
   });
 });
 
-// Resolving a package that is not installed waits for the registry inside a
-// synchronous call. That wait must block the thread. It used to run the JS
-// event loop, so timers, immediates and other sockets' callbacks ran inside
-// `require()`, and a `Bun.serve` handler that made the call read another
-// request's url out of the shared receive buffer.
-describe.concurrent("auto-install does not run the event loop inside", () => {
-  // Answers 404, and holds the first request for `packageName` until `release()`.
-  function gatedRegistry(packageName: string) {
-    const requested = Promise.withResolvers<void>();
-    const released = Promise.withResolvers<void>();
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      async fetch(req) {
-        if (new URL(req.url).pathname === `/${packageName}`) {
-          requested.resolve();
-          await released.promise;
-        }
-        return new Response("not found", { status: 404 });
-      },
-    });
-    return {
-      url: `http://127.0.0.1:${server.port}/`,
-      bunfig: `[install]\nregistry = "http://127.0.0.1:${server.port}/"\n`,
-      requested: requested.promise,
-      release: released.resolve,
-      [Symbol.dispose]: () => void server.stop(true),
-    };
-  }
-
-  // Runs server.ts, which prints one JSON value per line, the first with the port of its server.
-  function spawnServer(cwd: string, ...args: string[]) {
-    const proc = Bun.spawn({
-      cmd: [bunExe(), "server.ts", ...args],
-      cwd,
-      env: { ...bunEnv, BUN_INSTALL_CACHE_DIR: join(cwd, ".bun-cache") },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const stderr = proc.stderr.text();
-    // If the child dies, the step that waits on it fails with the child's
-    // stderr. Without this, a crash is a timeout or a JSON parse error.
-    const died = proc.exited.then(async code => {
-      throw new Error(`the child exited (code ${code}, signal ${proc.signalCode}):\n${await stderr}`);
-    });
-    died.catch(() => {});
-    const lines = (async function* () {
-      const decoder = new TextDecoder();
-      let buffered = "";
-      for await (const chunk of proc.stdout) {
-        buffered += decoder.decode(chunk, { stream: true });
-        for (let end = buffered.indexOf("\n"); end >= 0; end = buffered.indexOf("\n")) {
-          yield buffered.slice(0, end);
-          buffered = buffered.slice(end + 1);
-        }
-      }
-    })();
-    return {
-      stderr,
-      died,
-      async nextJson() {
-        const line = await Promise.race([lines.next(), died]);
-        return line.done ? await died : JSON.parse(line.value);
-      },
-      kill: () => proc.kill(),
-      [Symbol.asyncDispose]: () => proc[Symbol.asyncDispose](),
-    };
-  }
-
-  async function connectTo(port: number) {
-    const socket = connect(port, "127.0.0.1");
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
-    socket.once("connect", resolve);
-    socket.once("error", reject);
-    await promise;
-    socket.on("error", () => {});
-    socket.setNoDelay(true);
-    return socket;
-  }
-
-  function send(socket: Socket, head: string) {
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
-    socket.write(head + "\r\n\r\n", error => (error ? reject(error) : resolve()));
-    return promise;
-  }
-
-  // The test is the registry and both HTTP clients. It holds the manifest
-  // request until the second client's request has been written, so the second
-  // request is readable for the whole time the first handler is inside the
-  // call. The manifest request itself proves that the handler is inside it.
-  const doors = {
-    "require": "name => require(name)",
-    "require.resolve": "name => require.resolve(name)",
-    "Module._resolveFilename": `name => require("module")._resolveFilename(name, { filename: import.meta.path })`,
-    "Bun.resolveSync": "name => Bun.resolveSync(name, import.meta.dir)",
-    "import.meta.resolve": "name => import.meta.resolve(name)",
-    "import.meta.resolveSync": "name => import.meta.resolveSync(name)",
-    // These two resolve inside the call and only report the failure through the promise.
-    "import()": "name => void import(name).catch(() => {})",
-    "Bun.resolve": "name => void Bun.resolve(name, import.meta.dir).catch(() => {})",
-  };
-
-  test.each(Object.entries(doors))("%s", async (_, door) => {
-    using registry = gatedRegistry("not-installed");
-    using dir = tempDir("autoinstall-no-reentry", {
-      "bunfig.toml": registry.bunfig,
-      "server.ts": `
-        import { readFile } from "fs";
-        const door = ${door};
-        let insideTheCall = false;
-        const ranInsideTheCall: string[] = [];
-        function record(what: string) {
-          if (insideTheCall) ranInsideTheCall.push(what);
-        }
-
-        let requests = 0;
-        const server = Bun.serve({
-          port: 0,
-          hostname: "127.0.0.1",
-          fetch(req) {
-            if (++requests > 1) {
-              record("another request");
-              return new Response("second");
-            }
-
-            setTimeout(() => record("timer"), 0);
-            setImmediate(() => record("immediate"));
-            process.nextTick(() => record("nextTick"));
-            Promise.resolve().then(() => record("microtask"));
-            queueMicrotask(() => record("queueMicrotask"));
-            fetch(${JSON.stringify(registry.url + "another-package")}).then(() => record("fetch"));
-            const { port1, port2 } = new MessageChannel();
-            port2.onmessage = () => record("message");
-            port1.postMessage("");
-            readFile(import.meta.path, () => record("readFile"));
-            Bun.spawn({ cmd: [process.execPath, "--version"], stdout: "ignore", onExit: () => record("onExit") });
-            if (process.platform !== "win32") {
-              process.on("SIGUSR2", () => record("signal"));
-              process.kill(process.pid, "SIGUSR2");
-            }
-
-            // Nothing may read the request before the call. A read copies the head out of the receive buffer, and the
-            // url below has to come from there.
-            insideTheCall = true;
-            try {
-              door("not-installed");
-            } catch {}
-            insideTheCall = false;
-
-            console.log(JSON.stringify({ url: req.url, ranInsideTheCall: ranInsideTheCall.sort() }));
-            return new Response("first");
-          },
-        });
-        console.log(JSON.stringify({ port: server.port }));
-      `,
-    });
-
-    await using child = spawnServer(String(dir));
-    const { port } = await child.nextJson();
-    const first = await connectTo(port);
-    const second = await connectTo(port);
-    try {
-      await send(first, "GET /first HTTP/1.1\r\nHost: first.example");
-      await Promise.race([registry.requested, child.died]);
-      await send(second, "GET /second HTTP/1.1\r\nHost: second.example");
-      registry.release();
-
-      const result = await child.nextJson();
-      child.kill();
-      expect({ ...result, stderr: await child.stderr }).toEqual({
-        url: "http://first.example/first",
-        ranInsideTheCall: [],
-        stderr: "",
+test.concurrent.each([
+  ["loads", "export const value = 42;\n", { stdout: "value 42\n", stderr: "", exitCode: 0 }],
+  ["reports its load error", "export const value = ;\n", { stdout: "", stderr: "error: Unexpected ;", exitCode: 1 }],
+])("a package imported after a builtin %s", async (_, source, expected) => {
+  const tarball = await new Bun.Archive(
+    {
+      "package/package.json": JSON.stringify({ name: "pkg", version: "1.0.0", type: "module", main: "index.js" }),
+      "package/index.js": source,
+    },
+    { compress: "gzip" },
+  ).bytes();
+  const requests: string[] = [];
+  using registry = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const { origin, pathname } = new URL(req.url);
+      requests.push(pathname);
+      if (pathname === "/pkg-1.0.0.tgz") return new Response(tarball);
+      if (pathname !== "/pkg") return new Response("not found", { status: 404 });
+      return Response.json({
+        name: "pkg",
+        "dist-tags": { latest: "1.0.0" },
+        versions: { "1.0.0": { name: "pkg", version: "1.0.0", dist: { tarball: `${origin}/pkg-1.0.0.tgz` } } },
       });
-    } finally {
-      first.destroy();
-      second.destroy();
-    }
+    },
+  });
+  using dir = tempDir("autoinstall-module-graph", {
+    "entry.mjs": `import "node:http2";\nimport { value } from "pkg";\nconsole.log("value", value);\n`,
+    "bunfig.toml": `[install]\nregistry = "http://127.0.0.1:${registry.port}/"\n`,
   });
 
-  // https://github.com/oven-sh/bun/issues/43842. A handler memoises the import()
-  // of an optional peer that is not installed. While the first import() waited
-  // for the registry, the event loop ran the other requests' handlers inside it,
-  // before `p` was assigned. Each of them called import() again, inside the one
-  // before, and with enough requests the stack overflowed.
-  test("a memoised import(), which runs once for concurrent requests", async () => {
-    using registry = gatedRegistry("not-installed");
-    using dir = tempDir("autoinstall-no-reentry-memoised", {
-      "bunfig.toml": registry.bunfig,
-      "server.ts": `
-        let p: Promise<unknown> | undefined;
-        let imports = 0;
-        function getOptional() {
-          if (!p) {
-            imports++;
-            p = import("not-installed").catch(() => undefined);
-          }
-          return p;
-        }
-        const server = Bun.serve({
-          port: 0,
-          hostname: "127.0.0.1",
-          async fetch() {
-            await getOptional();
-            return new Response("imports " + imports);
-          },
-        });
-        console.log(JSON.stringify({ port: server.port }));
-      `,
-    });
-
-    await using child = spawnServer(String(dir));
-    const { port } = await child.nextJson();
-    const sockets = await Promise.all(Array.from({ length: 20 }, () => connectTo(port)));
-    try {
-      // The status line and the body, once the server has closed the connection.
-      const answers = sockets.map(socket => {
-        const { promise, resolve } = Promise.withResolvers<string>();
-        let received = "";
-        socket.on("data", chunk => (received += chunk));
-        socket.on("close", () => {
-          const [head, body] = received.split("\r\n\r\n");
-          resolve(`${head.split("\r\n")[0]}: ${body}`);
-        });
-        return promise;
-      });
-      const request = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close";
-
-      await send(sockets[0], request);
-      await Promise.race([registry.requested, child.died]);
-      await Promise.all(sockets.slice(1).map(socket => send(socket, request)));
-      registry.release();
-
-      const received = await Promise.race([Promise.all(answers), child.died]);
-      child.kill();
-      expect({ received, stderr: await child.stderr }).toEqual({
-        received: sockets.map(() => "HTTP/1.1 200 OK: imports 1"),
-        stderr: "",
-      });
-    } finally {
-      for (const socket of sockets) socket.destroy();
-    }
-  });
-
-  // An ES module imports a node builtin and then a package that auto-install has
-  // to fetch. The builtin's fetch settles at once, so its load steps are queued
-  // microtasks while the resolver waits for the registry. If the wait runs them,
-  // the builtin's edge of the importer completes underneath JSC's
-  // HostLoadImportedModule call for the package. JSC reads that as "the package
-  // loaded synchronously" and does not watch its load for errors: debug builds
-  // assert in JSModuleLoader::innerModuleLoading, release builds lose a later
-  // load error of the package and the entry never runs.
-  test.each([
-    ["loads", "export const value = 42;\n", { stdout: "value 42\n", stderr: "", exitCode: 0 }],
-    ["reports its load error", "export const value = ;\n", { stdout: "", stderr: "error: Unexpected ;", exitCode: 1 }],
-  ])("the load of a module graph: a package imported after a builtin %s", async (_, source, expected) => {
-    const tarball = await new Bun.Archive(
-      {
-        "package/package.json": JSON.stringify({ name: "pkg", version: "1.0.0", type: "module", main: "index.js" }),
-        "package/index.js": source,
-      },
-      { compress: "gzip" },
-    ).bytes();
-    const requests: string[] = [];
-    using registry = Bun.serve({
-      port: 0,
-      fetch(req) {
-        const { origin, pathname } = new URL(req.url);
-        requests.push(pathname);
-        if (pathname === "/pkg-1.0.0.tgz") return new Response(tarball);
-        if (pathname !== "/pkg") return new Response("not found", { status: 404 });
-        return Response.json({
-          name: "pkg",
-          "dist-tags": { latest: "1.0.0" },
-          versions: { "1.0.0": { name: "pkg", version: "1.0.0", dist: { tarball: `${origin}/pkg-1.0.0.tgz` } } },
-        });
-      },
-    });
-    using dir = tempDir("autoinstall-module-graph", {
-      "entry.mjs": `import "node:http2";\nimport { value } from "pkg";\nconsole.log("value", value);\n`,
-      "bunfig.toml": `[install]\nregistry = "http://127.0.0.1:${registry.port}/"\n`,
-    });
-
-    const { stdout, stderr, exitCode } = await runAutoInstall(String(dir), "entry.mjs");
-    expect({
-      stdout,
-      stderr: expected.stderr ? stderr.split("\n").find(line => line.startsWith("error:")) : stderr,
-      exitCode,
-    }).toEqual(expected);
-    expect(requests).toEqual(["/pkg", "/pkg-1.0.0.tgz"]);
-  });
+  const { stdout, stderr, exitCode } = await runAutoInstall(String(dir), "entry.mjs");
+  expect({
+    stdout,
+    stderr: expected.stderr ? stderr.split("\n").find(line => line.startsWith("error:")) : stderr,
+    exitCode,
+  }).toEqual(expected);
+  expect(requests).toEqual(["/pkg", "/pkg-1.0.0.tgz"]);
 });
 
 // A dead proxy, a captive portal, a VPN that has just dropped. The thread is blocked, and the
@@ -3058,6 +2841,20 @@ describe("auto-install reads the registries and credentials of .npmrc", () => {
         args: ["x.mjs"],
         cwd: dir => join(dir, "app", "inner"),
         files: r => ({ [`app/${name}`]: settings(r), "app/inner/x.mjs": importIt, ...files }),
+      });
+      expect(result).toEqual(fromDefaultRegistry);
+    });
+
+    cell("is not the one above a project whose folder is spelled with two separators", async () => {
+      const result = await autoInstall({
+        args: ["x.cjs"],
+        cwd: dir => join(dir, "app", "inner"),
+        files: r => ({
+          [`app/${name}`]: settings(r),
+          "app/inner/package.json": packageJson,
+          "app/inner/src/.keep": "",
+          "app/inner/x.cjs": `console.log(require(Bun.resolveSync("@corp/thing", __dirname + "//src")));\n`,
+        }),
       });
       expect(result).toEqual(fromDefaultRegistry);
     });

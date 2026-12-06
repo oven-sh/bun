@@ -124,7 +124,7 @@ fn build_diagnostics_follow_effect() {
             "Err internal compiler error (Check): TS2322: internal at /project/a.ts:3:7",
         ]
     );
-    assert_eq!((log.errors, log.warnings), (2, 1));
+    assert_eq!((log.errors.get(), log.warnings.get()), (2, 1));
 }
 
 #[test]
@@ -198,7 +198,8 @@ fn import_statement_in_commonjs_lists_evidence_in_order() {
             ["/project/main.ts:1:1 Err TS100106: \
                  Cannot use import statement with CommonJS-only features"]
         );
-        let notes = log.msgs[0].notes.iter();
+        let msgs = log.msgs.take();
+        let notes = msgs[0].notes.iter();
         let notes: Vec<String> = notes.map(|note| text(&note.text)).collect();
         assert_eq!(
             notes,
@@ -232,7 +233,8 @@ fn failed_calls_warn_and_failed_statements_stop() {
 #[test]
 fn failed_import_is_located_at_import_site() {
     let log = bind(&[("main.ts", "export {};\nimport \"./missing\";\n")]);
-    let [message] = &log.msgs[..] else {
+    let msgs = log.msgs.with_taken(|it| it.clone());
+    let [message] = &msgs[..] else {
         panic!("{:?}", describe(&log));
     };
     let location = message.data.location.as_ref().expect("a location");
@@ -298,9 +300,8 @@ fn macro_exports_stop_build() {
     assert_eq!(
         describe(&written_for_failed_build(&files)),
         [
-            "/project/main.ts:1:1 Err TS100113: cannot use macro in export statement",
-            "/project/main.ts:2:1 Err TS100114: \
-             export from cannot be used with \"type\": \"macro\"",
+            "/project/main.ts:1:1 Err TS100113: An \"export * from\" statement cannot import a macro",
+            "/project/main.ts:2:1 Err TS100114: An \"export {...} from\" statement cannot import a macro",
         ]
     );
 }

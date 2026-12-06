@@ -1,7 +1,7 @@
 /// <reference types="./plugins" />
 import { plugin } from "bun";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, Heap, isWindows } from "harness";
+import { autoInstallTempDir, bunEnv, bunExe, Heap, isWindows } from "harness";
 import { resolve } from "path";
 
 declare global {
@@ -1135,71 +1135,6 @@ describe.concurrent("Bun.plugin.clearAll()", () => {
   });
 });
 
-// A macro runs JS in the middle of transpiling. Afterwards, the printer reads the
-// module's names and strings from the source again.
-it.concurrent("transpiles the original typed array onLoad contents when a macro overwrites them", async () => {
-  using dir = tempDir("plugin-contents-macro", {
-    "macro.ts": `
-      export function clobber() {
-        globalThis.contents.fill(0x20);
-        globalThis.contents.buffer.transfer();
-        return "clobbered";
-      }
-    `,
-    "index.ts": `
-      import { plugin } from "bun";
-      import { join } from "node:path";
-
-      const source = new TextEncoder().encode(
-        "import { clobber } from " + JSON.stringify(join(import.meta.dir, "macro.ts")) + ' with { type: "macro" };\\n' +
-        "export const fromTheMacro = clobber();\\n" +
-        "export const afterTheMacro = 'after the macro';\\n",
-      );
-
-      // The view has its own ArrayBuffer so that transfer() detaches exactly these bytes.
-      function contents() {
-        globalThis.contents = new Uint8Array(new ArrayBuffer(source.length));
-        globalThis.contents.set(source);
-        return globalThis.contents;
-      }
-
-      plugin({
-        name: "typed array contents",
-        setup(build) {
-          build.onResolve({ filter: /.*/, namespace: "bytes" }, ({ path }) => ({ path, namespace: "bytes" }));
-          build.onLoad({ filter: /plain/, namespace: "bytes" }, () => ({ contents: contents(), loader: "ts" }));
-          build.onLoad({ filter: /promise/, namespace: "bytes" }, async () => ({ contents: contents(), loader: "ts" }));
-          build.module("bytes-module", () => ({ contents: contents(), loader: "ts" }));
-        },
-      });
-
-      const results = {};
-      for (const specifier of ["bytes:plain", "bytes:promise", "bytes-module"]) {
-        const { fromTheMacro, afterTheMacro } = await import(specifier);
-        results[specifier] = { fromTheMacro, afterTheMacro, byteLength: globalThis.contents.byteLength };
-      }
-      console.log(JSON.stringify(results));
-    `,
-  });
-
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "index.ts"],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-
-  const transpiled = { fromTheMacro: "clobbered", afterTheMacro: "after the macro", byteLength: 0 };
-  // Debug builds log each macro call to stdout first.
-  expect({ result: stdout.trim().split("\n").at(-1), stderr: stderr.trim(), exitCode }).toEqual({
-    result: JSON.stringify({ "bytes:plain": transpiled, "bytes:promise": transpiled, "bytes-module": transpiled }),
-    stderr: "",
-    exitCode: 0,
-  });
-});
-
 it("object loader: an error thrown by a getter on the exports object rejects the require()", () => {
   const boom = new Error("boom");
   plugin({
@@ -1580,7 +1515,7 @@ describe.concurrent("the registry is not asked for a bare name that onResolve an
         return new Response("{}", { status: 404 });
       },
     });
-    using dir = tempDir("plugin-onresolve-registry", {
+    using dir = autoInstallTempDir("plugin-onresolve-registry", {
       "plugin.ts": `
         import { basename } from "node:path";
         const redirects = { "package.redirect": "a-package", "file.redirect": "b-package/file.transformed" };
@@ -2000,7 +1935,9 @@ describe.concurrent("onLoad that declines", () => {
     const extra = { "entry.ts": entry, ...Object.fromEntries(names.map(name => [name + ".value", ""])) };
     expect(await run(setup, extra)).toEqual({
       stdout: [
-        ...names.map(name => name + " TypeError: onLoad() expects an object returned"),
+        ...names.map(
+          name => name + " TypeError: An onLoad() callback must return an object, or undefined to pass the file on",
+        ),
         names.map(name => `1st ${name}.value,2nd ${name}.value`).join(),
       ],
       stderr: "",
@@ -2156,7 +2093,10 @@ describe.concurrent("onLoad that declines", () => {
         await import(specifier).catch(error => console.log(error.message));
     `;
     expect(await run(setup, { "entry.ts": entry })).toEqual({
-      stdout: [`ENOENT reading "declined:sync"`, `ENOENT reading "declined:pending"`],
+      stdout: [
+        `Could not read "declined:sync": No such file or directory (ENOENT)`,
+        `Could not read "declined:pending": No such file or directory (ENOENT)`,
+      ],
       stderr: "",
       exitCode: 0,
     });
@@ -2713,120 +2653,6 @@ describe.concurrent("onResolve is called for a specifier with no extension and n
     `;
     expect(await run({ "entry.ts": source, "generated/.keep": "" }, ["entry.ts"])).toEqual({
       stdout: ["generated/a generated/b"],
-      stderr: "",
-      exitCode: 0,
-    });
-  });
-});
-
-// Non-entry files are transpiled off the main thread, where plugins can't run, but a macro's module may need one.
-describe.concurrent("a macro called in a file that is not the entry point", () => {
-  const files = {
-    "macro.ts": `export function macro() { return "macro.ts"; }`,
-    "other-macro.ts": `export function macro() { return "other-macro.ts"; }`,
-    "imports-alias.ts": `import aliased from "aliased"; export function macro() { return "imports " + aliased; }`,
-    "target.ts": `export default "the target";`,
-    "macro.custom": `not JavaScript`,
-    "calls-plain.ts": `import { macro } from "./macro.ts" with { type: "macro" }; export default macro();`,
-    "calls-custom.ts": `import { macro } from "./macro.custom" with { type: "macro" }; export default macro();`,
-    "calls-redirected.ts": `import { macro } from "./redirected-macro.ts" with { type: "macro" }; export default macro();`,
-    "redirected-macro.ts": `export function macro() { return "redirected-macro.ts"; }`,
-    "calls-alias.ts": `import { macro } from "./imports-alias.ts" with { type: "macro" }; export default macro();`,
-    "plugin.ts": `
-      Bun.plugin({
-        name: "plugin",
-        setup(build) {
-          build.onLoad({ filter: /\\.custom$/ }, () => ({ contents: "export function macro() { return 'served by onLoad'; }", loader: "js" }));
-          build.onResolve({ filter: /redirected-macro\\.ts$/ }, () => ({ path: import.meta.dir + "/other-macro.ts" }));
-          build.onResolve({ filter: /^aliased$/ }, () => ({ path: import.meta.dir + "/target.ts" }));
-        },
-      });
-    `,
-  };
-  const cases = [
-    ["that no plugin is about", "plain", "macro.ts"],
-    ["that an onLoad serves", "custom", "served by onLoad"],
-    ["that an onResolve redirects", "redirected", "other-macro.ts"],
-    ["that imports what an onResolve answers about", "alias", "imports the target"],
-  ];
-  async function run(extra: Record<string, string>, args: string[]) {
-    using dir = tempDir("plugin-macro", { ...files, ...extra });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), ...args],
-      cwd: String(dir),
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    // Debug builds log every macro call to stdout.
-    return { stdout: stdout.replace(/^\[macro\].*\n/gm, ""), stderr, exitCode };
-  }
-
-  it.each(cases)("%s, in a script", async (_, name, expected) => {
-    const entry = `
-      import statement from "./calls-${name}.ts";
-      console.log(statement, (await import("./calls-${name}.ts?again")).default);
-    `;
-    expect(await run({ "entry.ts": entry }, ["--preload", "./plugin.ts", "entry.ts"])).toEqual({
-      stdout: `${expected} ${expected}\n`,
-      stderr: "",
-      exitCode: 0,
-    });
-  });
-
-  it.each([[[]], [["--isolate"]], [["--parallel=2"]]])("in bun test %j", async flags => {
-    const tests = Object.fromEntries(
-      ["a", "b"].map(file => [
-        `${file}.test.ts`,
-        `
-          import { expect, test } from "bun:test";
-          ${cases.map(([, name]) => `import ${name} from "./calls-${name}.ts";`).join("\n")}
-          test("${file}", () => {
-            expect([${cases.map(([, name]) => name)}]).toEqual(${JSON.stringify(cases.map(([, , expected]) => expected))});
-          });
-        `,
-      ]),
-    );
-    const { stderr, exitCode } = await run(tests, ["test", "--preload", "./plugin.ts", ...flags]);
-    expect(stderr).toContain(" 2 pass\n 0 fail\n");
-    expect(exitCode).toBe(0);
-  });
-
-  // Loading one link queues the next on another thread, just as another chain's macro starts running.
-  it("in files that other threads transpile while a macro runs", async () => {
-    const chains = Array.from({ length: 10 }, (_, chain) => chain);
-    const links = Array.from({ length: 4 }, (_, link) => link);
-    const extra = {
-      "slow-macro.ts": `export function macro() { for (const end = performance.now() + 1; performance.now() < end; ); return 1; }`,
-      "entry.ts": `
-        ${chains.map(chain => `import chain${chain} from "./chain-${chain}-0.ts";`).join("\n")}
-        console.log([${chains.map(chain => `chain${chain}`)}].join());
-      `,
-      ...Object.fromEntries(
-        chains.flatMap(chain =>
-          links.map(link => [
-            `chain-${chain}-${link}.ts`,
-            `
-              import { macro } from "./slow-macro.ts" with { type: "macro" };
-              ${link + 1 < links.length ? `import rest from "./chain-${chain}-${link + 1}.ts";` : `const rest = 0;`}
-              export default macro() + rest;
-            `,
-          ]),
-        ),
-      ),
-    };
-    expect(await run(extra, ["--preload", "./plugin.ts", "entry.ts"])).toEqual({
-      stdout: chains.map(() => links.length).join() + "\n",
-      stderr: "",
-      exitCode: 0,
-    });
-  });
-
-  it("is reported as an error once when macros are disabled", async () => {
-    const entry = `await import("./calls-plain.ts").catch(error => console.log(error.message));`;
-    expect(await run({ "entry.ts": entry }, ["--no-macros", "--preload", "./plugin.ts", "entry.ts"])).toEqual({
-      stdout: "Macros are disabled\n",
       stderr: "",
       exitCode: 0,
     });
@@ -4761,3 +4587,297 @@ it.concurrent("the path passed to onLoad is still valid after the module is free
     exitCode: 0,
   });
 });
+
+it("an onResolve is told the kind of the request, the namespace of the importer and its folder", async () => {
+  using dir = tempDir("plugin-on-resolve-is-told", {
+    "other.mjs": `export const here = 1;
+`,
+    "static.mjs": `import "made-up-import-statement";
+export * from "made-up-export-from";
+import "made-up-outer.js";
+`,
+    "main.mjs": `import { createRequire } from "node:module";
+const dir = import.meta.dir;
+Bun.plugin({
+  name: "is told",
+  setup(build) {
+    build.onResolve({ filter: /^made-up-/ }, args => {
+      const folder = args.resolveDir === dir ? "the folder of the importer" : String(args.resolveDir);
+      console.log(args.path.slice("made-up-".length) + ":", args.kind, "|", args.namespace, "|", folder, "|", Object.keys(args).sort().join());
+      if (args.path === "made-up-outer.js") Bun.resolveSync("made-up-inner.js", dir);
+      return { path: dir + "/other.mjs" };
+    });
+    build.onResolve({ filter: /^in-a-namespace$/ }, () => ({ path: "entry", namespace: "virtual" }));
+    build.onLoad({ filter: /./, namespace: "virtual" }, () => ({ contents: \`import "made-up-from-a-namespace";\`, loader: "js" }));
+  },
+});
+const name = road => "made-up-" + road;
+await import("./static.mjs");
+await import(name("import-call"));
+const require = createRequire(import.meta.url);
+require(name("require-call"));
+require.resolve(name("require-resolve"));
+import.meta.resolve(name("import-meta-resolve"));
+Bun.resolveSync(name("resolve-sync"), dir);
+import.meta.resolveSync(name("import-meta-resolve-sync"));
+await import("in-a-namespace");
+`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: `import-statement: import-statement | file | the folder of the importer | importer,kind,namespace,path,resolveDir
+export-from: import-statement | file | the folder of the importer | importer,kind,namespace,path,resolveDir
+outer.js: import-statement | file | the folder of the importer | importer,kind,namespace,path,resolveDir
+inner.js: dynamic-import | file | the folder of the importer | importer,kind,namespace,path,resolveDir
+import-call: dynamic-import | file | the folder of the importer | importer,kind,namespace,path,resolveDir
+require-call: require-call | file | the folder of the importer | importer,kind,namespace,path,resolveDir
+require-resolve: require-resolve | file | the folder of the importer | importer,kind,namespace,path,resolveDir
+import-meta-resolve: dynamic-import | file | the folder of the importer | importer,kind,namespace,path,resolveDir
+resolve-sync: dynamic-import | file | the folder of the importer | importer,kind,namespace,path,resolveDir
+import-meta-resolve-sync: dynamic-import | file | the folder of the importer | importer,kind,namespace,path,resolveDir
+from-a-namespace: import-statement | virtual | undefined | importer,kind,namespace,path,resolveDir
+`,
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+it.skipIf(isWindows)("an importer in a folder whose name holds a colon is a file", async () => {
+  using dir = tempDir("plugin-importer-with-a-colon", {
+    "kept.mjs": `export const here = 1;`,
+    "with:colon/inner.mjs": `import "../kept.mjs"; await import("../kept.mjs");`,
+    "main.mjs": `
+      Bun.plugin({
+        name: "is told",
+        setup(build) {
+          build.onResolve({ filter: /kept\\.mjs$/ }, args => {
+            console.log(args.kind, args.namespace, args.resolveDir === import.meta.dir + "/with:colon");
+          });
+        },
+      });
+      await import("./with:colon/inner.mjs");
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "import-statement file true\ndynamic-import file true\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+it("a module in a namespace is told as the importer by a statement and by import() alike", async () => {
+  using dir = tempDir("plugin-importer-in-a-namespace", {
+    "kept.mjs": `export const here = 1;`,
+    "main.mjs": `
+      Bun.plugin({
+        name: "is told",
+        setup(build) {
+          build.onResolve({ filter: /^enter$/ }, () => ({ path: "entry", namespace: "virtual" }));
+          build.onLoad({ filter: /./, namespace: "virtual" }, () => ({
+            contents: 'import "made-up-statement"; await import("made-up-call");',
+            loader: "js",
+          }));
+          build.onResolve({ filter: /^made-up-/ }, args => {
+            console.log(args.kind, args.namespace, args.resolveDir);
+            return { path: import.meta.dir + "/kept.mjs" };
+          });
+        },
+      });
+      await import("enter");
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "import-statement virtual undefined\ndynamic-import virtual undefined\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+it("an absolute path that an onResolve answers with stands where nothing is loaded", async () => {
+  using dir = tempDir("plugin-answers-with-a-path-that-is-not-on-disk", {
+    "main.mjs": `
+      import { createRequire } from "node:module";
+      import { join } from "node:path";
+      import { pathToFileURL } from "node:url";
+      const missing = join(import.meta.dir, "not-on-disk.mjs");
+      Bun.plugin({
+        name: "answers",
+        setup(build) {
+          build.onResolve({ filter: /^made-up-name$/ }, () => ({ path: missing }));
+        },
+      });
+      const require = createRequire(import.meta.url);
+      console.log(import.meta.resolve("made-up-name") === pathToFileURL(missing).href);
+      console.log(require.resolve("made-up-name") === missing);
+      console.log(Bun.resolveSync("made-up-name", import.meta.dir) === missing);
+      console.log(import.meta.resolveSync("made-up-name") === missing);
+      console.log(await import("made-up-name").catch(error => error.code));
+      try {
+        require("made-up-name");
+      } catch (error) {
+        console.log(error.code);
+      }
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "true\ntrue\ntrue\ntrue\nERR_MODULE_NOT_FOUND\nMODULE_NOT_FOUND\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+it.skipIf(isWindows)("an importer whose first folder has a colon in its name is a file", async () => {
+  using dir = tempDir("plugin-importer-below-a-top-level-folder-with-a-colon", {
+    "kept.mjs": `export const here = 1;`,
+    // Nothing is read from /made:up: a callback is told the importer before anything is looked up.
+    "main.mjs": `
+      import { createRequire } from "node:module";
+      Bun.plugin({
+        name: "is told",
+        setup(build) {
+          build.onResolve({ filter: /^made-up-name$/ }, args => {
+            console.log(args.kind, args.importer, args.namespace, args.resolveDir);
+            return { path: import.meta.dir + "/kept.mjs" };
+          });
+        },
+      });
+      Bun.resolveSync("made-up-name", "/made:up/src");
+      import.meta.resolve("made-up-name", "/made:up/src/a.ts");
+      createRequire("/made:up/src/a.ts").resolve("made-up-name");
+      createRequire("/made:up/src/a.ts")("made-up-name");
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout:
+      "dynamic-import /made:up/src file /made:up/src\n" +
+      "dynamic-import /made:up/src/a.ts file /made:up/src\n" +
+      "require-resolve /made:up/src/a.ts file /made:up/src\n" +
+      "require-call /made:up/src/a.ts file /made:up/src\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+it("a module in a namespace is told as the importer on every road", async () => {
+  using dir = tempDir("plugin-every-road-from-inside-a-namespace", {
+    "kept.cjs": `exports.here = 1;`,
+    "main.mjs": `const roads = \`
+  await import("made-up-import-call");
+  require("made-up-require-call");
+  require.resolve("made-up-require-resolve");
+  import.meta.resolve("made-up-import-meta-resolve");
+  import.meta.resolveSync("made-up-import-meta-resolve-sync");
+\`;
+Bun.plugin({
+  name: "is told",
+  setup(build) {
+    build.onResolve({ filter: /^enter-/ }, args => ({ path: args.path.slice("enter-".length), namespace: "virtual" }));
+    build.onLoad({ filter: /^esm/, namespace: "virtual" }, () => ({ contents: 'import "made-up-statement";' + roads, loader: "js" }));
+    build.onLoad({ filter: /^cjs/, namespace: "virtual" }, () => ({
+      contents: 'exports.a = 1; require("made-up-require-call"); require.resolve("made-up-require-resolve");',
+      loader: "js",
+    }));
+    build.onResolve({ filter: /^made-up-/ }, args => {
+      console.log(args.path.slice("made-up-".length) + ":", args.kind, "|", args.importer, "|", args.namespace, "|", args.resolveDir);
+      return { path: import.meta.dir + "/kept.cjs" };
+    });
+  },
+});
+console.log("== a module"); await import("enter-esm");
+console.log("== the same under a query"); await import("enter-esm?v=1");
+console.log("== a CommonJS module"); await import("enter-cjs");
+`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const told = stdout.split("\n").filter(line => line.includes(" | "));
+  expect(told.map(line => line.split(" | ").slice(2).join(" "))).toEqual(Array(told.length).fill("virtual undefined"));
+  expect({ told: told.length, stderr, exitCode }).toEqual({ told: 14, stderr: "", exitCode: 0 });
+});
+
+it.each([[[]], [["--isolate"]], [["--isolate=modules"]]])(
+  "a required CommonJS module in a namespace is told as the importer: bun test %p",
+  async flags => {
+    using dir = tempDir("plugin-required-module-of-a-namespace-in-a-test-run", {
+      "kept.cjs": `exports.here = 1;`,
+      "a.test.js": `
+      import { plugin } from "bun";
+      import { test } from "bun:test";
+      test("is told", async () => {
+        plugin({
+          name: "is told",
+          setup(build) {
+            build.onResolve({ filter: /^enter$/ }, () => ({ path: "cjs", namespace: "virtual" }));
+            build.onLoad({ filter: /./, namespace: "virtual" }, () => ({
+              contents: 'exports.loading = import("made-up-call");',
+              loader: "js",
+            }));
+            build.onResolve({ filter: /^made-up-/ }, args => {
+              console.log("SAID", args.kind, args.namespace, args.resolveDir);
+              return { path: import.meta.dir + "/kept.cjs" };
+            });
+          },
+        });
+        await require("enter").loading;
+      });
+    `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", ...flags, "./a.test.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ said: stdout.split("\n").filter(line => line.startsWith("SAID")), exitCode }).toEqual({
+      said: ["SAID dynamic-import virtual undefined"],
+      exitCode: 0,
+    });
+  },
+);

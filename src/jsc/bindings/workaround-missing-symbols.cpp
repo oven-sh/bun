@@ -1,12 +1,5 @@
 #if defined(WIN32)
 
-#include <cstdint>
-#include <algorithm>
-#include <sys/stat.h>
-#include <uv.h>
-#include <fcntl.h>
-#include <windows.h>
-#include <string.h>
 #include <cstdlib>
 
 #undef _environ
@@ -15,31 +8,6 @@
 // Some libraries need these symbols. Windows makes it
 extern "C" char** environ = nullptr;
 extern "C" char** _environ = nullptr;
-
-extern "C" int strncasecmp(const char* s1, const char* s2, size_t n)
-{
-    return _strnicmp(s1, s2, n);
-}
-
-extern "C" int fstat64(
-    _In_ int _FileHandle,
-    _Out_ struct _stat64* _Stat)
-{
-
-    return _fstat64(_FileHandle, _Stat);
-}
-
-extern "C" int stat64(
-    _In_z_ char const* _FileName,
-    _Out_ struct _stat64* _Stat)
-{
-    return _stat64(_FileName, _Stat);
-}
-
-extern "C" int kill(int pid, int sig)
-{
-    return uv_kill(pid, sig);
-}
 
 #endif
 
@@ -162,7 +130,7 @@ double __wrap_log2(double x) { return log2(x); }
 // glibc's when present so we keep the vDSO fast path on modern systems; on
 // glibc < 2.25 issue the raw syscall ourselves. The kernel syscall has existed
 // since Linux 3.17; on older kernels syscall() returns -1/ENOSYS, which all
-// callers (BoringSSL, c-ares, highway) handle by falling back to /dev/urandom.
+// callers (BoringSSL, highway) handle by falling back to /dev/urandom.
 ssize_t __wrap_getrandom(void* buf, size_t buflen, unsigned int flags)
 {
     using gr_fn = ssize_t (*)(void*, size_t, unsigned int);

@@ -106,10 +106,10 @@ export async function measureLeast(cwd: string, args: string[], runs: number): P
   };
 }
 
-declare("a counter of instructions", () =>
+declare("instruction counter", () =>
   countsInstructions()
     ? undefined
     : process.platform === "darwin"
-      ? "/usr/bin/time -l counts no instructions here"
-      : "perf_event_open() hands out no counter here",
+      ? "/usr/bin/time -l reports 0 instructions retired (macOS in a virtual machine has no hardware counters)"
+      : "perf_event_open() could not open an instruction counter",
 );

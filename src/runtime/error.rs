@@ -24,8 +24,6 @@ pub enum Error {
     SyntaxError,
     #[error("JSError")]
     JSError,
-    #[error("FailedToOpenSocket")]
-    FailedToOpenSocket,
     #[error("InvalidPath")]
     InvalidPath,
     #[error("failed to parse multipart data")]
@@ -46,12 +44,6 @@ pub enum Error {
     InvalidValue,
     #[error("ConnectionFailed")]
     ConnectionFailed,
-    #[error("InvalidOptions")]
-    InvalidOptions,
-    #[error("FailedToInitPipe")]
-    FailedToInitPipe,
-    #[error("FailedToBindPipe")]
-    FailedToBindPipe,
     #[error("HTTPForbidden")]
     HTTPForbidden,
     #[error("ExampleNotFound")]
@@ -72,8 +64,6 @@ pub enum Error {
     NotFound,
     #[error("EmptyKey")]
     EmptyKey,
-    #[error("FormatFailed")]
-    FormatFailed,
     #[error("SelfExePathFailed")]
     SelfExePathFailed,
     #[error("SpawnFailed")]
@@ -110,20 +100,10 @@ pub enum Error {
     CouldntReadCurrentDirectory,
     #[error("FailedToGetTempPath")]
     FailedToGetTempPath,
-    #[error("UnableToEncode")]
-    UnableToEncode,
     #[error("InvalidHeaderName")]
     InvalidHeaderName,
     #[error("FormatError")]
     FormatError,
-    #[error("ReadError")]
-    ReadError,
-    #[error("OpenError")]
-    OpenError,
-    #[error("UnexpectedPendingResolution")]
-    UnexpectedPendingResolution,
-    #[error("AsyncModule")]
-    AsyncModule,
     #[error("BlobNotFound")]
     BlobNotFound,
     #[error("InvalidRoutePattern")]
@@ -222,8 +202,6 @@ pub enum Error {
     #[error(transparent)]
     Resolver(#[from] bun_resolver::Error),
     #[error(transparent)]
-    Paths(#[from] bun_paths::Error),
-    #[error(transparent)]
     Parsers(#[from] bun_parsers::Error),
     #[error(transparent)]
     Bunfig(#[from] bun_bunfig::Error),
@@ -236,11 +214,7 @@ pub enum Error {
     #[error(transparent)]
     Clap(#[from] bun_clap::Error),
     #[error(transparent)]
-    Zlib(#[from] bun_zlib::ZlibError),
-    #[error(transparent)]
     Http(#[from] bun_http::Error),
-    #[error(transparent)]
-    Hpack(#[from] bun_http::lshpack::HpackError),
     #[error(transparent)]
     JsPrinter(#[from] bun_js_printer::Error),
     #[error(transparent)]
@@ -257,29 +231,11 @@ impl From<bun_sys::Error> for Error {
     }
 }
 
-impl From<bun_uws::ConnectError> for Error {
-    #[inline]
-    fn from(_: bun_uws::ConnectError) -> Self {
-        Self::FailedToOpenSocket
-    }
-}
-
-impl From<bun_uws::ssl_wrapper::InitError> for Error {
-    #[inline]
-    fn from(e: bun_uws::ssl_wrapper::InitError) -> Self {
-        match e {
-            bun_uws::ssl_wrapper::InitError::OutOfMemory => Self::Alloc(bun_alloc::AllocError),
-            bun_uws::ssl_wrapper::InitError::InvalidOptions => Self::InvalidOptions,
-        }
-    }
-}
-
 impl From<bun_archive::Error> for Error {
     fn from(e: bun_archive::Error) -> Self {
         match e {
             bun_archive::Error::Sys(s) => Self::Sys(s),
             bun_archive::Error::Alloc(a) => Self::Alloc(a),
-            bun_archive::Error::LeavesDestination(e) => Self::Sys(e.into()),
             _ => Self::Unexpected,
         }
     }
@@ -349,7 +305,6 @@ impl Error {
             Self::SnapshotInConcurrentGroup => "SnapshotInConcurrentGroup",
             Self::SyntaxError => "SyntaxError",
             Self::JSError => "JSError",
-            Self::FailedToOpenSocket => "FailedToOpenSocket",
             Self::InvalidPath => "InvalidPath",
             Self::FailedToParseMultipartData => "failed to parse multipart data",
             Self::BoundaryIsTooLong => "boundary is too long",
@@ -360,9 +315,6 @@ impl Error {
             Self::TooSmall => "TooSmall",
             Self::InvalidValue => "InvalidValue",
             Self::ConnectionFailed => "ConnectionFailed",
-            Self::InvalidOptions => "InvalidOptions",
-            Self::FailedToInitPipe => "FailedToInitPipe",
-            Self::FailedToBindPipe => "FailedToBindPipe",
             Self::HTTPForbidden => "HTTPForbidden",
             Self::ExampleNotFound => "ExampleNotFound",
             Self::GitHubRepositoryNotFound => "GitHubRepositoryNotFound",
@@ -373,7 +325,6 @@ impl Error {
             Self::MissingShell => "MissingShell",
             Self::NotFound => "NotFound",
             Self::EmptyKey => "EmptyKey",
-            Self::FormatFailed => "FormatFailed",
             Self::SelfExePathFailed => "SelfExePathFailed",
             Self::SpawnFailed => "SpawnFailed",
             Self::PipeStartFailed => "PipeStartFailed",
@@ -394,13 +345,8 @@ impl Error {
             Self::ThreadSpawnFailed => "ThreadSpawnFailed",
             Self::CouldntReadCurrentDirectory => "CouldntReadCurrentDirectory",
             Self::FailedToGetTempPath => "FailedToGetTempPath",
-            Self::UnableToEncode => "UnableToEncode",
             Self::InvalidHeaderName => "InvalidHeaderName",
             Self::FormatError => "FormatError",
-            Self::ReadError => "ReadError",
-            Self::OpenError => "OpenError",
-            Self::UnexpectedPendingResolution => "UnexpectedPendingResolution",
-            Self::AsyncModule => "AsyncModule",
             Self::BlobNotFound => "BlobNotFound",
             Self::InvalidRoutePattern => "InvalidRoutePattern",
             Self::InvalidRequest => "InvalidRequest",
@@ -449,16 +395,13 @@ impl Error {
             Self::Spawn(e) => e.name(),
             Self::Install(e) => e.name(),
             Self::Resolver(e) => e.name(),
-            Self::Paths(e) => e.name(),
             Self::Parsers(e) => e.name(),
             Self::Bunfig(e) => e.name(),
             Self::JsParser(e) => e.name(),
             Self::JsLexer(e) => <&'static str>::from(e),
             Self::StdFmt(_) => "FmtError",
             Self::Clap(e) => e.name(),
-            Self::Zlib(e) => <&'static str>::from(e),
             Self::Http(e) => e.name(),
-            Self::Hpack(e) => <&'static str>::from(e),
             Self::JsPrinter(e) => e.name(),
             Self::Sourcemap(e) => e.name(),
             Self::StandaloneGraph(e) => e.name(),

@@ -220,24 +220,18 @@ describe.concurrent("process.execve", () => {
   test.skipIf(isWindows)("closes listening sockets in the replacement process", async () => {
     using dir = tempDir("process-execve-socket", {
       "index.js": `
-        const { createServer } = require("net");
+        const { fstatSync, readdirSync } = require("fs");
+        const sockets = () =>
+          readdirSync("/dev/fd").filter(fd => {
+            try {
+              return fd > 2 && fstatSync(+fd).isSocket();
+            } catch {}
+          }).length;
         if (process.argv[2] === "replaced") {
-          const port = parseInt(process.env.PORT, 10);
-          const server = createServer();
-          server.on("error", (e) => { console.error("LISTEN_ERROR:" + e.code); process.exit(1); });
-          server.listen(port, () => {
-            console.log("RELISTENED:" + port);
-            server.close();
-          });
+          console.log(process.argv[3], "->", sockets());
         } else {
-          const server = createServer();
-          server.listen(0, () => {
-            const port = server.address().port;
-            process.execve(
-              process.execPath,
-              [process.execPath, __filename, "replaced"],
-              { ...process.env, PORT: String(port) },
-            );
+          require("net").createServer().listen(0, () => {
+            process.execve(process.execPath, [process.execPath, __filename, "replaced", String(sockets())]);
           });
         }
       `,
@@ -253,8 +247,7 @@ describe.concurrent("process.execve", () => {
 
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-    expect(stderr).not.toContain("LISTEN_ERROR");
-    expect(stdout).toContain("RELISTENED:");
+    expect(stdout, stderr).toBe("1 -> 0\n");
     expect(exitCode).toBe(0);
   });
 

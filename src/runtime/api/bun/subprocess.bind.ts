@@ -15,9 +15,11 @@ const whatChildHasWritten = table.union(
   table.strictNull,
 );
 const output = { ...stdio, getter: b.any.returning(whatChildHasWritten.spec) } as const;
-/** Writable.rs `to_js`: the sink of a pipe, the number of a descriptor, undefined for all else. `null` where a terminal stands in. */
-const whatChildReads = table.union(table.instance("FileSink"), table.f64, table.undefined, table.strictNull);
-const input = { ...stdio, getter: b.any.returning(whatChildReads.spec) } as const;
+/** Writable.rs `to_js`: the sink of a pipe, the number of a descriptor, undefined for all else. `null` where a terminal stands in. `Bun.spawn` puts the stream that it reads from into the field itself. */
+const input = {
+  ...stdio,
+  getter: b.any.returning("FileSink", "ReadableStream", "number", "undefined", "null"),
+} as const;
 /** `get_stdio`: a new list each time, `null` for the first three and for a pipe that is gone, the number of a descriptor for the others. */
 const extraPipes = table.instance("Array").holding({ element: table.union(table.f64, table.strictNull) }).fresh;
 
@@ -26,14 +28,19 @@ export const Subprocess = b.class({
   rustPath: "crate::api::bun::subprocess::Subprocess<'static>",
   refCounted: true,
   finalize: true,
+  thisValue: "this_value",
   memoryCost: true,
   internalFields: ["exitedPromise", "ipcCallback", "onDisconnectCallback", "onExitCallback", "terminal"],
   proto: {
     connected: { getter: b.bool },
     disconnect: {},
     exitCode: { getter: b.u8.nullable },
-    exited: { getter: b.any.returning("Promise"), capability: "js", passThis: true },
-    kill: { args: { signal: b.any }, capability: "js", throws: true, passThis: true },
+    exited: {
+      getter: b.any.returning(table.instance("Promise").holding({ value: table.f64, reason: table.any }).spec),
+      capability: "js",
+      passThis: true,
+    },
+    kill: { args: { signal: b.any }, capability: "js", throws: true },
     killed: { getter: b.bool },
     pid: { getter: b.i32 },
     readable: { ...output, throws: true, cache: "stdout", rustName: "stdout" },
@@ -46,9 +53,9 @@ export const Subprocess = b.class({
       throws: true,
       length: 1,
       uses: {
-        message: [...table.handedOver, table.storedIn(table.nativeCell(sentMessagesCell))],
-        handle: [...table.handedOver, table.storedIn(table.nativeCell(sentHandlesCell))],
-        options: [...table.handedOver, table.storedIn(table.nativeCell(sentOptionsCell))],
+        message: [...table.retainedByNativeCode, table.storedIn(table.nativeCell(sentMessagesCell))],
+        handle: [...table.retainedByNativeCode, table.storedIn(table.nativeCell(sentHandlesCell))],
+        options: [...table.retainedByNativeCode, table.storedIn(table.nativeCell(sentOptionsCell))],
       },
     },
     signalCode: { getter: b.any.returning("string", "number", "null"), capability: "js" },

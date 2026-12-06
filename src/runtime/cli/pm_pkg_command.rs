@@ -12,7 +12,7 @@ use bun_core::{Global, Output};
 use bun_install::PackageManager;
 use bun_js_printer as js_printer;
 use bun_parsers::json;
-use bun_paths as path;
+use bun_paths::Path;
 
 pub(crate) struct PmPkgCommand;
 
@@ -134,24 +134,11 @@ impl PmPkgCommand {
     }
 
     fn find_package_json(cwd: &[u8]) -> Box<[u8]> {
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let mut current_dir = cwd;
-
-        loop {
-            let pkg_path = path::resolve_path::join_abs_string_buf_z::<path::platform::Auto>(
-                current_dir,
-                &mut path_buf,
-                &[b"package.json"],
-            );
-            if bun_sys::exists_z(pkg_path) {
-                return Box::<[u8]>::from(pkg_path.as_bytes());
+        for dir in bun_paths::ancestors(cwd) {
+            let pkg_path = Path::from_parts(&[dir, b"package.json"]);
+            if bun_sys::exists_z(&pkg_path) {
+                return pkg_path.as_bytes().into();
             }
-
-            let parent = path::resolve_path::dirname::<path::platform::Auto>(current_dir);
-            if strings::eql(parent, current_dir) {
-                break;
-            }
-            current_dir = parent;
         }
 
         Output::err_generic("No package.json found", ());
@@ -173,8 +160,7 @@ impl PmPkgCommand {
         };
 
         let source = Source::init_path_string(&path[..], &contents[..]);
-        // SAFETY: CLI dispatch is single-threaded; no other borrow of `ctx.log` is live.
-        let log: &mut Log = unsafe { ctx.log_mut() };
+        let log = ctx.log;
         let result = match json::parse_package_json_utf8_with_opts(
             json::JSONOptions {
                 json_warn_duplicate_keys: false,
@@ -353,17 +339,13 @@ impl PmPkgCommand {
                     continue;
                 };
                 let bin_path = str.slice8();
-                let mut pkg_dir = path::resolve_path::dirname::<path::platform::Auto>(&pkg.path);
-                if pkg_dir.is_empty() {
-                    pkg_dir = cwd;
-                }
-                let mut buf = bun_paths::path_buffer_pool::get();
-                // A path that's too long can't exist.
-                let full_path = path::resolve_path::join_abs_string_buf_z_checked::<
-                    path::platform::Auto,
-                >(pkg_dir, &mut buf[..], &[bin_path]);
+                let pkg_dir = bun_paths::dirname(&pkg.path).unwrap_or(cwd);
 
-                if !full_path.is_some_and(bun_sys::exists_z) {
+                let target = bun_paths::from_portable(bin_path);
+                let mut full_path = Path::resolve(&[pkg_dir, &target]);
+                full_path.copy_trailing_sep_from(bin_path);
+
+                if !bun_sys::exists_z(&full_path) {
                     bun_core::warn!(
                         "No bin file found at {}",
                         bun_core::fmt::EscapeControlChars(bstr::BStr::new(bin_path))
@@ -611,11 +593,12 @@ impl PmPkgCommand {
 
         let source = Source::init_path_string(key, data);
         let mut log = Log::init();
-        match json::parse_utf8_impl::<true>(&source, &mut log, cli_arena()) {
+        match json::parse_utf8_impl::<true>(&source, &log, cli_arena()) {
             Ok(expr) if Self::has_only_json_literals(expr, data) => expr,
             _ => {
                 let reason: &[u8] = log
                     .msgs
+                    .get_mut()
                     .iter()
                     .find(|msg| msg.kind == bun_ast::Kind::Err)
                     .map_or(b"Syntax Error", |msg| &msg.data.text);

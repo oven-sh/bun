@@ -1,10 +1,11 @@
 // Bun's own tests of its transpiler, run as compiled code. transpiler-parity-<n>.test.ts each ask a few of the files listed here.
-import { afterAll, expect } from "bun:test";
+import { expect } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { basename, join } from "path";
 import { slot } from "./harness/commands";
 import { run as runCommand } from "./harness/run";
+import { afterAll } from "./harness/default-timeout";
 import { beforeAll, describe, test } from "./supported";
 
 type CompileMode = "test file" | "child processes" | "bundles";
@@ -53,6 +54,10 @@ const untypedParameters = "TS7006: the parameters of the decorator have no types
 // A type error stops the build.
 // In mode `bundles` a test with several entry points is one test per entry point, `<id>/<file name of the entry point>`.
 const expectedFailures: Record<string, Record<string, string>> = {
+  "test/bundler/transpiler/preserve-use-strict-cjs.test.ts": {
+    '"use strict"; after another directive preserves strict mode with the inspector enabled':
+      "--aot does not support the debugger (BUN_INSPECT) for a program that is compiled",
+  },
   "test/bundler/transpiler/ts-use-define-for-class-fields.test.ts": {
     [`${classFields} > false: computed literal keys use [[Set]] semantics`]: fieldOverridesAccessor,
     [`${classFields} > false: computed non-literal key keeps the class native`]:
@@ -83,6 +88,8 @@ const expectedFailures: Record<string, Record<string, string>> = {
     "bundler > autoImportTreeShaking > jsx/AutoImportDroppedWhenJsxUnusedBundledCjs": undeclaredIntrinsicElements,
     "bundler > autoImportTreeShaking > jsx/AutoImportKeptWhenJsxUsedBundledCjs": undeclaredIntrinsicElements,
     [`${fastRefresh} > jsx/FastRefreshClassStatementMethods.tsx`]: "TS2339: the class C declares neither c nor v",
+    [`${fastRefresh} > jsx/FastRefreshSiblingSignaturesAreDistinct`]:
+      "TS2488: `make` does not return a list on every path",
   },
   "test/bundler/esbuild/ts.test.ts": {
     "bundler > ts/DeclareClassFields": "TS2304: nothing declares c, d, C and D",
@@ -282,10 +289,6 @@ export function parity(paths: string[]) {
 
 /** What is left out and why, and that every file that is named is there. */
 export function theLists() {
-  for (const [path, reason] of Object.entries(skipped)) {
-    test.todo(`${path}: ${reason}`);
-  }
-
   test("every listed file exists", () => {
     const paths = [...files.map(file => file.path), ...Object.keys(skipped)];
     expect(paths.filter(path => !existsSync(join(repoRoot, path)))).toEqual([]);

@@ -1,6 +1,6 @@
 // What lies in a private field leaves its class by one road: Bun.deepMatch(), toMatchObject() and expect.objectContaining() compare private fields too. Where the build follows an object to one of
-// them, by the binding of the function that is called, it compiles the class for that. Where it cannot, a number or a text in the field is compared all the same, and an object in it is
-// refused aloud: it was compiled as out of everybody's reach.
+// them, by the binding of the function that is called, or lets Bun.deepMatch() out of its sight, it compiles the class for that. Where it does neither, a number or a text in the field is
+// compared all the same, and an object in it is refused aloud: it was compiled as out of everybody's reach.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
@@ -9,7 +9,7 @@ import { describe, test as oneAtATime } from "./supported";
 
 const test = oneAtATime.concurrent;
 const refusal =
-  "Cannot compare what the private field #kept holds: the build followed no object with this field to Bun.deepMatch(), toMatchObject() or expect.objectContaining(), so what the field holds was compiled for its class alone. Call the comparison by its own name, and make one of the two objects where it is called.";
+  "Cannot compare the private field #kept: the build saw no object with this field reach Bun.deepMatch(), toMatchObject() or expect.objectContaining(). Call the comparison directly, and create one of the two objects where you call it.";
 
 const holder = `class Holder { #kept; constructor(kept) { this.#kept = kept; } }\n`;
 const says = (call: string) =>
@@ -34,9 +34,9 @@ describe("in an executable", () => {
     expect(await built(text)).toEqual({ said: ["true", "false", "true", "false", "true"], exitCode: 0 });
   });
 
-  test("under a name that nobody knows it compares what is no object and refuses the object", async () => {
+  test("under a name that nobody knows it compares the objects", async () => {
     const text = `${holder}globalThis.compare = Bun.deepMatch;\nconst compare = globalThis[JSON.parse('"compare"')];\n${says("compare(new Holder(pattern), new Holder(value))")}console.log(said.join("\\n"));\n`;
-    expect(await built(text)).toEqual({ said: ["true", "false", "true", "false", refusal], exitCode: 0 });
+    expect(await built(text)).toEqual({ said: ["true", "false", "true", "false", "true"], exitCode: 0 });
   });
 });
 

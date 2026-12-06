@@ -8,6 +8,7 @@ use super::errors_names_and_exports::fully_qualified_name_of;
 use super::*;
 use crate::bind::{Decl, PatParent, ScopeId, ScopeKind};
 use crate::util::SharedSort;
+use bun_core::strings;
 use smallvec::SmallVec;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -619,8 +620,8 @@ impl<'p, 's> Checker<'p, 's> {
                         };
                         let (hir, index) = (self.hir(file), index + 1);
                         let literal = hir.id_at(hir.template_texts(exprs), index);
-                        text.extend_from_slice(self.constant_text(value));
-                        text.extend_from_slice(self.atoms().bytes(literal));
+                        self.append_constant_text(&mut text, self.constant_text(value));
+                        self.append_constant_text(&mut text, self.atoms().bytes(literal));
                         template_result.resolved_other_files |= result.resolved_other_files;
                         template_result.has_external_references |= result.has_external_references;
                         template_result.run_time_inputs |= result.run_time_inputs;
@@ -680,7 +681,8 @@ impl<'p, 's> Checker<'p, 's> {
                     .and_then(|n| Evaluated::number(n).value)
             }
             (Some(a), Some(b), Some(BinOp::Add)) => {
-                let text = [self.constant_text(a), self.constant_text(b)].concat();
+                let mut text = self.constant_text(a).to_vec();
+                self.append_constant_text(&mut text, self.constant_text(b));
                 Some(EnumValue::String(self.atoms().intern(&text)))
             }
             _ => None,
@@ -2837,6 +2839,16 @@ impl<'p, 's> Checker<'p, 's> {
         self.atoms().bytes(atom)
     }
 
+    /// `text += more`. Two halves of a surrogate pair that meet are one character in a compiled program.
+    /// TypeScript's types keep them apart.
+    fn append_constant_text(&self, text: &mut Vec<u8>, more: &[u8]) {
+        if self.files().is_compile_build() {
+            strings::push_wtf8(text, more);
+        } else {
+            text.extend_from_slice(more);
+        }
+    }
+
     /// `isConstantVariable(symbol)` and the conditions `evaluateEntity` checks on its
     /// `ValueDeclaration`: a constant declared by an identifier, whose type is inferred from its
     /// initializer, declared before `location`.
@@ -3442,6 +3454,10 @@ impl<'p, 's> Checker<'p, 's> {
                         && (hir.find_ancestor(hir.node(node), is_const_assertion)).is_some();
                 let Some(sym) = self.resolve_type_reference_name(file, scope, name, ignore_errors)
                 else {
+                    // A type name in a comment of a package's JavaScript is no error if it does not resolve.
+                    if self.is_inferred_file(file) {
+                        return TypeId::ANY;
+                    }
                     let names: SmallVec<[Atom; 4]> = hir.texts(name).collect();
                     let args = self.types_from_nodes(file, args);
                     return self.unresolved_name_type(&names, &args);
@@ -3770,13 +3786,11 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             self.symbol_to_string(sym)
         };
-        let subject = self.subject_of_arguments(&[Arg::Sym(sym)]);
         self.error_at(
             at,
             code,
             &[Arg::Bytes(&name), Arg::Number(least), Arg::Number(most)],
-        )
-        .subject = subject;
+        );
         is_js.then_some(most)
     }
 
@@ -4884,19 +4898,21 @@ impl<'p, 's> Checker<'p, 's> {
         let scope = self.begin_scope();
         let target = self.instantiated_target(sig);
         let read = Read::First(count);
+        let cut_around = std::mem::replace(&mut self.cut_parameters, 0);
         let params = self.sig_params_of_declaration(file, func, mapper, target, read);
+        let is_cut = std::mem::replace(&mut self.cut_parameters, cut_around) != 0;
         let first = (params.iter()).position(|param| param.ty == TypeId::UNRESOLVED);
         match (self.end_scope_by_counters(scope), first) {
-            (Ok(_), Some(first)) if count != usize::MAX => {
+            (Ok(_), Some(first)) if count != usize::MAX && !is_cut => {
                 let partial: &'p [SigParam] = params.leak();
                 self.partial_sig_params.insert(sig, (first, partial));
                 List::Permanent(partial)
             }
-            (Ok(stored), _) => {
+            (Ok(stored), _) if !is_cut => {
                 let cached = (self.p.sig_params).insert_ref(&self.task, sig, params.into(), stored);
                 self.cached_sig_params(sig, cached.1)
             }
-            (Err(_), _) => List::Own(params.to_vec()),
+            _ => List::Own(params.to_vec()),
         }
     }
 
@@ -5001,7 +5017,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `m.MapsThisOnly()`
-    fn maps_this_only(&self, mapper: MapperId) -> bool {
+    pub(super) fn maps_this_only(&self, mapper: MapperId) -> bool {
         matches!(
             self.types().mapping(mapper),
             &[(source, _)] if matches!(self.data(source), TypeData::ThisParam(_))
@@ -5031,12 +5047,10 @@ impl<'p, 's> Checker<'p, 's> {
         // TypeScript resolves a parameter's type when there's an argument to check against it. The
         // one caller of an immediately invoked function expression has `actual` arguments.
         let has_argument = actual.is_some_and(|actual| i < actual);
-        if !has_argument {
-            self.eager.push(self.stack.len());
-        }
+        let early = (!has_argument).then(|| self.begin_early_parameter());
         let declared = self.type_of_param(file, p);
-        if !has_argument {
-            self.eager.pop();
+        if let Some(early) = early {
+            self.end_early_parameter(early);
         }
         // `isOptionalParameter`: it has no other caller, so a parameter that gets no argument
         // is optional.
@@ -5064,6 +5078,16 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `isThislessVariableLikeDeclaration`: if a mapper `maps_this_only`, `instantiateSymbol` returns the parameter `p`
+    /// unchanged, whatever its type is.
+    pub(super) fn is_thisless_parameter(&self, file: FileId, p: ParamId) -> bool {
+        let hir = self.hir(file);
+        match hir[p].ty.is_some() {
+            true => super::errors_unused::is_thisless_type(hir, hir[p].ty),
+            false => hir[p].default.is_none(),
+        }
+    }
+
     /// Returns the type of `declared`, a result of `declared_parameter`, in a signature that has `mapper`.
     /// `UNRESOLVED` if it isn't known and neither `is_asked` nor a rest parameter.
     fn instantiate_parameter(
@@ -5073,18 +5097,11 @@ impl<'p, 's> Checker<'p, 's> {
         maps_this_only: bool,
         is_asked: bool,
     ) -> TypeId {
-        // `instantiateSymbol` returns a symbol that `isThisless` unchanged, whatever its type is
-        // (`isThislessVariableLikeDeclaration`).
-        if maps_this_only && let Some((file, p)) = declared.declaration {
-            let hir = self.hir(file);
-            let value_declaration = &hir[p];
-            let is_kept = match value_declaration.ty.is_some() {
-                true => super::errors_unused::is_thisless_type(hir, value_declaration.ty),
-                false => value_declaration.default.is_none(),
-            };
-            if is_kept {
-                return declared.ty;
-            }
+        if maps_this_only
+            && let Some((file, p)) = declared.declaration
+            && self.is_thisless_parameter(file, p)
+        {
+            return declared.ty;
         }
         if is_asked || declared.rest {
             return self.instantiate(declared.ty, mapper);
@@ -5421,7 +5438,11 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let declaration = &self.hir(file)[func];
         if declaration.this_param.is_some() {
+            let this_parameter = declaration.this_param;
             let declared = self.type_of_this_parameter(file, func);
+            if self.maps_this_only(mapper) && self.is_thisless_parameter(file, this_parameter) {
+                return Some((declared, sig));
+            }
             let ty = self.instantiate(declared, mapper);
             // `instantiateSymbol(sig.thisParameter, m)`, as for the parameters.
             if let Some(target) = self.instantiated_target(sig)

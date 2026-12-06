@@ -4669,6 +4669,13 @@
           "multiple": false
         },
         {
+          "name": "library",
+          "description": "Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "aot",
           "description": "Compile JavaScript and TypeScript to machine code at build time. Requires --compile",
           "hasValue": false,
@@ -4704,6 +4711,21 @@
           "valueType": "val",
           "required": false,
           "multiple": true
+        },
+        {
+          "name": "aot-order",
+          "description": "With --aot: lay the executable out by order files that runs of it wrote",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": true
+        },
+        {
+          "name": "aot-record-order",
+          "description": "With --aot: build an executable that writes an order file when it runs",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
         },
         {
           "name": "no-compile-function-source",

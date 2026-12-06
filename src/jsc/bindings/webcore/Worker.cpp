@@ -203,9 +203,14 @@ extern "C" void WebWorker__postFailedToStartError(WorkerMessagingProxy* proxy)
     proxy->postFailedToStartErrorToWorkerObject();
 }
 
+extern "C" void WebWorker__postInitFailedError(WorkerMessagingProxy* proxy, Bun::OwnedString reason)
+{
+    proxy->postInitFailedErrorToWorkerObject(reason.transferToWTFString());
+}
+
 // An uncaught error inside the worker: dispatch 'error' on the worker's own global scope, then report
 // it to the Worker object.
-extern "C" void WebWorker__dispatchError(Zig::GlobalObject* globalObject, WorkerMessagingProxy* proxy, BunString message, JSC::EncodedJSValue errorValue)
+extern "C" void WebWorker__dispatchError(Zig::GlobalObject* globalObject, WorkerMessagingProxy* proxy, Bun::OwnedString message, JSC::EncodedJSValue errorValue)
 {
     JSC::JSValue error = JSC::JSValue::decode(errorValue);
     String messageStr = message.transferToWTFString();

@@ -1,7 +1,7 @@
 /**
  * Configure-time model of the Rust build: every compilation unit from the plan
  * (`plan.ts`) with its rustc argv, environment, outputs and edges resolved —
- * the data `emit.ts` turns into ninja edges and `run.ts` executes.
+ * the data `emit.ts` turns into edges and `run.ts` executes.
  *
  * The rules for turning a cargo unit into a rustc command line are cargo's
  * (`cargo::core::compiler::{build_base_args, build_deps_args, lto,
@@ -273,7 +273,7 @@ export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
       case "build-script-run": {
         unit.outDir = join(pdir, "build", pkgDir);
         unit.scriptOutDir = join(unit.outDir, "out");
-        // What run.ts writes after parsing the script's stdout: the directives, as JSON. restat'd, so
+        // What run.ts writes after parsing the script's stdout: the directives, as JSON. Only if changed, so
         // dependents only rebuild when the directives (not merely the run) changed.
         unit.output = join(unit.outDir, "output.json");
         break;
@@ -310,9 +310,9 @@ interface ManifestCommon {
   crateName: string;
   cwd: string;
   env: Record<string, string>;
-  /** The file ninja knows this unit by: rlib (lib), dylib (proc-macro), executable (build-script), output.json (build-script-run). */
+  /** The file the graph knows this unit by: rlib (lib), dylib (proc-macro), executable (build-script), output.json (build-script-run). */
   output: string;
-  /** The ninja depfile run.ts writes for the unit's edge. */
+  /** The depfile run.ts writes for the unit's edge. */
   depfile: string;
   /**
    * The dynamic-library search path for the process (proc-macro dylibs, anything a build script loads): the variable
@@ -330,8 +330,6 @@ export interface RustcUnitManifest extends ManifestCommon {
   args: string[];
   /** lib units: the `.rmeta` the same rustc produces ahead of `output`. */
   rmeta: string | undefined;
-  /** lib units: the name ninja knows the `.rmeta` by (its path from the build directory), which is what an early-output announcement has to say. */
-  rmetaNinjaName: string | undefined;
   /** bin units: where run.ts copies `output` once rustc has linked it (a second output of the edge). */
   binDestination: string | undefined;
   /** Which of the build script's `rustc-link-arg*` directives apply to this target (cargo `LinkArgTarget`). */
@@ -362,7 +360,7 @@ export interface BuildScriptRunManifest extends ManifestCommon {
     /**
      * `rerun-if-env-changed`: the variables the script named on its last run, with the values configure saw.
      * Configure runs before every build, so a changed value changes this manifest and reruns the script — cargo's
-     * behaviour, minus builds that bypass configure and invoke ninja directly.
+     * behaviour.
      */
     trackedEnv: Record<string, string>;
   };
@@ -441,7 +439,7 @@ function rustcUnitManifest(ctx: ManifestContext, unit: RustUnit): RustcUnitManif
 
   args.push("--crate-name", unit.crateName, `--edition=${unit.edition}`, src);
   // cargo's own choice for every unit: run.ts renders the diagnostics, and a library's metadata artifact message is
-  // what it turns into ninja's early-output announcement.
+  // what it turns into the early-output announcement.
   args.push("--error-format=json", "--json=diagnostic-rendered-ansi,artifacts,future-incompat");
   for (const t of unit.crateTypes) args.push("--crate-type", t);
   // cargo: dep-info,metadata,link for rlib-only libs (pipelining), dep-info,link for everything that links.
@@ -568,11 +566,10 @@ function rustcUnitManifest(ctx: ManifestContext, unit: RustUnit): RustcUnitManif
     env,
     output: unit.output,
     rmeta: unit.rmeta,
-    rmetaNinjaName: unit.rmeta === undefined ? undefined : relative(cfg.buildDir, unit.rmeta),
     binDestination: unit.kind === "bin" ? ctx.binDestination : undefined,
     linkArgSelectors: unit.kind === "bin" ? ["all", "bins", `bin=${unit.targetName}`] : ["all"],
     depInfo: unit.depInfo,
-    depfile: `${unit.depInfo}.ninja`,
+    depfile: `${unit.depInfo}.edge`,
     buildScriptOutput: unit.buildScript?.output,
     // cargo build_scripts.to_link: the package's own script, then those of linkable dependencies on the *same*
     // platform — a proc-macro's (host) subgraph contributes its dylib, not its native search paths.
@@ -737,13 +734,11 @@ function stripArg(s: UnitGraphUnit["profile"]["strip"]): string | undefined {
  *  - proc-macros, and what they alone depend on, are host code, compiled into the compiler and not into the program;
  *  - std depends on both panic runtimes, `panic_abort` and `panic_unwind`, and both define `__rust_start_panic`.
  *    rustc links the one the panic strategy names (rustc_metadata `inject_panic_runtime`) and leaves the other out.
- * (The third, the allocator shim, is a function in the root crate: src/runtime/bin_entry/mod.rs.)
+ * (The third, the allocator shim, is a function in src/global_allocator.)
  */
-export function linkedRlibs(graph: RustGraph): RustUnit[] {
-  const otherPanicRuntime = graph.root.profile.panic === "abort" ? "panic_unwind" : "panic_abort";
-  return [graph.root, ...transitiveLinkInputs(graph.root, "same-platform")].filter(
-    unit => unit.crateName !== otherPanicRuntime,
-  );
+export function linkedRlibs(graph: RustGraph, root: RustUnit = graph.root): RustUnit[] {
+  const otherPanicRuntime = root.profile.panic === "abort" ? "panic_unwind" : "panic_abort";
+  return [root, ...transitiveLinkInputs(root, "same-platform")].filter(unit => unit.crateName !== otherPanicRuntime);
 }
 
 /**

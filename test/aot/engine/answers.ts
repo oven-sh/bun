@@ -4,12 +4,14 @@
 // The records are made with the front end of the Bun under test (../tools/answers-test-from-source.ts, ../tools/update-ir-tests.ts).
 // Then `testaot run` does what the head says: it holds what `walk`, `link` or `plan` print against the check lines; it builds a program that tells
 // its answers, runs it in the shell, has the shell run the text itself, and compares answer by answer.
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { bunOfScripts } from "../harness/bun-of-scripts";
 import { slot } from "../harness/commands";
-import { expectEveryTestPasses, skipOrFail, whyNoShell } from "./testaot";
+import { test } from "../harness/default-timeout";
+import { expectEveryTestPasses, jsc, skipOrFail, testaot, whyNoShell } from "./testaot";
 
 // `--mechanisms=none`, say: then only the run in the shell runs, on code that no mechanism has touched.
 const moreFlags = (process.env.AOT_ANSWERS_FLAGS ?? "").split(" ").filter(Boolean);
@@ -17,7 +19,8 @@ const moreFlags = (process.env.AOT_ANSWERS_FLAGS ?? "").split(" ").filter(Boolea
 export const answersTests = (part: number, parts: number) =>
   testsMadeOf(
     "answers",
-    ["answers-test-from-source.ts", "--stored"],
+    // It erases types with the transpiler of the Bun that runs it.
+    [bunExe(), "answers-test-from-source.ts", "--stored"],
     /\.(ts|js|mjs)$/,
     "programs that tell their answers",
     part,
@@ -27,7 +30,7 @@ export const answersTests = (part: number, parts: number) =>
 export const fromSourceTests = (part: number, parts: number) =>
   testsMadeOf(
     "from-source",
-    ["update-ir-tests.ts", "--print-anew"],
+    [bunOfScripts, "update-ir-tests.ts", "--print-anew"],
     /\.ir$/,
     "tests that hold their source",
     part,
@@ -50,8 +53,9 @@ function testsMadeOf(folderName: string, tool: string[], isTest: RegExp, title: 
       mine.map(name =>
         slot(async () => {
           await using child = Bun.spawn({
-            cmd: [bunExe(), join(import.meta.dir, "..", "tools", tool[0]), tool[1], join(folder, name)],
-            env: bunEnv,
+            cmd: [tool[0], join(import.meta.dir, "..", "tools", tool[1]), tool[2], join(folder, name)],
+            // What is not named, ../shell/tools looks for in and beside the Bun that runs the tool.
+            env: { ...bunEnv, FRONT_END: bunExe(), TESTAOT: testaot, JSC: jsc },
             stdin: "ignore",
             stdout: "pipe",
             stderr: "pipe",

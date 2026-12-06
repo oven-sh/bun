@@ -23,6 +23,8 @@ interface IpcSendOptions {
 export function serialize(message: unknown, handle: unknown, options: unknown) {
   const net = require("node:net");
   if (handle instanceof net.Server) {
+    // The handle of an https.Server is none that a net.Server can adopt.
+    if (handle[require("internal/http").kRealListen]) throw $ERR_INVALID_HANDLE_TYPE();
     const native = handle._handle;
     if (!native) return null;
     return [native, { cmd: "NODE_HANDLE", msg: message, type: "net.Server" }];
@@ -34,8 +36,14 @@ export function serialize(message: unknown, handle: unknown, options: unknown) {
     if (!native) return null;
     if (!(options as IpcSendOptions | undefined)?.keepOpen) {
       // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L120-L148
-      const { server } = handle;
-      if (server) server._connections--;
+      // Not `server`, which emit('connection') on an http.Server points away from the one that counted the socket.
+      const server = handle._server;
+      if (server) {
+        server._connections--;
+        server._emitCloseIfDrained?.();
+        // node:http destroys the socket once its handle has gone out, which must not count again.
+        handle._server = undefined;
+      }
       handle.setTimeout(0);
       (native as $Node.SocketHandle<unknown>).data = undefined;
       handle._handle = null;
@@ -52,9 +60,7 @@ export function serialize(message: unknown, handle: unknown, options: unknown) {
 }
 /**
  * @param {Serialized} serialized
- * @param {unknown} handle
- * @param {(handle: Handle) => void} emit
- * @returns {void}
+ * @returns {(() => void) | undefined} what delivers the message now, once the caller has let go of `fd`
  */
 export function parseHandle(target: $Bindgen.Subprocess | null, serialized: $Node.SerializedIPCHandle, fd: number) {
   const emit: (target: $Bindgen.Subprocess | null, message: unknown, handle: object) => void = $bindgen(
@@ -74,8 +80,7 @@ export function parseHandle(target: $Bindgen.Subprocess | null, serialized: $Nod
     case "net.Socket": {
       const socket = new net.Socket({ readable: true, writable: true });
       socket.connect({ fd, fdIsRawSocket: true });
-      emit(target, serialized.msg, socket);
-      return;
+      return () => emit(target, serialized.msg, socket);
     }
     case "dgram.Native": {
       // A non-reading UDP handle (cluster-shared dgram socket): wrap the
@@ -83,13 +88,8 @@ export function parseHandle(target: $Bindgen.Subprocess | null, serialized: $Nod
       const { UDP } = require("internal/dgram");
       const wrap = new UDP();
       const err = wrap.open(fd);
-      if (err) {
-        // The wrap only owns the descriptor on success; don't leak it.
-        require("node:fs").closeSync(fd);
-        throw new Error(`failed to open received dgram handle: ${err}`);
-      }
-      emit(target, serialized.msg, wrap);
-      return;
+      if (err) throw new Error(`failed to open received dgram handle: ${err}`);
+      return () => emit(target, serialized.msg, wrap);
     }
     case "dgram.Socket": {
       // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js handleConversion['dgram.Socket'].got

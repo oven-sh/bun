@@ -202,7 +202,7 @@ public:
             }
         }
         // Non-ASCII path: transcode. The NUL terminator is the frame delimiter.
-        auto utf8 = m_sb.toString().utf8();
+        auto utf8 = WTF::makeUTF8CString(m_sb.toString());
         auto bytes = byteCast<char>(utf8.spanIncludingNullTerminator());
         sink(bytes.data(), bytes.size());
     }
@@ -275,21 +275,25 @@ enum class Method : uint8_t {
 constexpr ASCIILiteral kActionabilityIIFE = R"js((async (sel, timeout) => {
 const deadline = performance.now() + timeout;
 let last;
+document.querySelector(sel);
 for (;;) {
+  await new Promise(f => requestAnimationFrame(f));
   const el = document.querySelector(sel);
   if (el) {
     const r = el.getBoundingClientRect();
     const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
     if (r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx < innerWidth && cy < innerHeight) {
-      if (last && last.l === r.left && last.t === r.top && last.w === r.width && last.h === r.height) {
+      const held = [];
+      for (let e = el; e; e = e.parentElement)
+        for (const a of e.getAnimations()) if (a.pending && a.timeline?.currentTime != null) held.push([a, a.currentTime]);
+      if (last && last.l === r.left && last.t === r.top && last.w === r.width && last.h === r.height && !last.held.some(([a, t]) => a.playState === "running" && a.currentTime === t)) {
         const hit = document.elementFromPoint(cx, cy);
         if (hit === el || el.contains(hit)) return [cx, cy];
       }
-      last = { l: r.left, t: r.top, w: r.width, h: r.height };
+      last = { l: r.left, t: r.top, w: r.width, h: r.height, held };
     } else last = undefined;
   } else last = undefined;
   if (performance.now() > deadline) throw "timeout waiting for '" + sel + "' to be actionable";
-  await new Promise(f => requestAnimationFrame(f));
 }
 }))js"_s;
 
@@ -312,7 +316,7 @@ for (;;) {
 // writes go through the same fd via us_socket_write. Socketpair not two
 // pipes because usockets' bsd_recv calls recv() which fails ENOTSOCK on a
 // pipe — the error was misread as EOF and onClose fired before any data.
-// Windows has no inheritable sockets: ChromeProcess.rs drives two libuv pipes instead and everything from onData on is shared.
+// Windows has no inheritable sockets: ChromeProcess.rs drives two pipes instead and everything from onData on is shared.
 //
 // pending maps CDP id → {methodTag, slot selector, weak view}. Promises
 // live in the WriteBarrier slots on JSWebView (visitChildren marks them);

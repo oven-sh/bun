@@ -113,20 +113,13 @@ fn testing_impl<'a>(
     };
     use bun_jsc::LogJsc as _;
 
-    let arena = Arena::new();
-    // The CSS parser allocates into this bump arena; freed when it drops.
-    //
-    // SAFETY: `StyleSheet::parse` requires `&'static Bump`
-    // because the rule tree stores lifetime-erased refs (see the css_parser.rs
-    // notes on `'bump` threading). The arena strictly outlives every value parsed
-    // out of it below.
-    let alloc: &'static Arena = unsafe { bun_ptr::detach_lifetime_ref(&arena) };
+    let alloc = &Arena::new();
 
     let global = cx.global();
     let browsers = targets.map(Browsers::from);
-    let mut log = Log::init();
+    let log = Log::init();
 
-    let mut parser_options = ParserOptions::default(Some(&mut log));
+    let mut parser_options = ParserOptions::default(Some(&log));
     parser_options.flags |= flags;
 
     let mut import_records = Vec::<ImportRecord>::default();
@@ -232,15 +225,7 @@ pub(crate) fn attr_test<'a>(
     };
     use bun_jsc::LogJsc as _;
 
-    let arena = Arena::new();
-    // StyleAttribute::parse allocates its
-    // AST into this bump; freed when `arena` drops at end of scope.
-    //
-    // SAFETY: `StyleAttribute` stores `DeclarationBlock<'static>` (lifetime
-    // erased crate-wide until 'bump threads through the rule tree — see the
-    // css_parser.rs notes). The arena strictly outlives the parsed
-    // `stylesheet` below.
-    let alloc: &'static Arena = unsafe { bun_ptr::detach_lifetime_ref(&arena) };
+    let alloc = &Arena::new();
 
     let global = cx.global();
     let targets = Targets {
@@ -248,9 +233,9 @@ pub(crate) fn attr_test<'a>(
         ..Default::default()
     };
 
-    let mut log = Log::init();
+    let log = Log::init();
 
-    let parser_options = ParserOptions::default(Some(&mut log));
+    let parser_options = ParserOptions::default(Some(&log));
 
     let mut import_records = Vec::<ImportRecord>::default();
     match StyleAttribute::parse(

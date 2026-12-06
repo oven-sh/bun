@@ -13,7 +13,6 @@ pub(crate) use crate::server::SavedRequest;
 
 pub(crate) use crate::socket;
 pub(crate) use crate::socket::Listener;
-pub(crate) use crate::socket::NewSocket;
 pub(crate) use crate::socket::SocketAddress;
 
 pub(crate) use crate::crypto;
@@ -32,10 +31,12 @@ pub(crate) mod bun_object;
 pub(crate) mod crash_handler_jsc;
 #[path = "api/cron.rs"]
 pub(crate) mod cron;
-#[path = "api/cron_parser.rs"]
-pub(crate) mod cron_parser;
+#[path = "api/cron_os.rs"]
+pub(crate) mod cron_os;
 #[path = "api/csrf_jsc.rs"]
 pub(crate) mod csrf_jsc;
+#[path = "api/DiffObject.rs"]
+pub(crate) mod diff_object;
 #[path = "api/filesystem_router.rs"]
 pub(crate) mod filesystem_router;
 #[path = "api/glob.rs"]
@@ -80,7 +81,7 @@ pub(crate) mod yaml_object;
 // inline `mod bun { }` below is a re-export façade only — module bodies are
 // declared flat to avoid the non-mod-rs nested-path resolution rules.
 
-// Process struct + posix_spawn/uv_spawn machinery.
+// Process struct + spawn machinery.
 #[path = "api/bun/process.rs"]
 pub(crate) mod bun_process;
 
@@ -100,11 +101,11 @@ pub(crate) mod js_bun_spawn_bindings;
 #[path = "api/bun/Terminal.rs"]
 pub(crate) mod bun_terminal_body;
 
-// H2FrameParser — ~338 jsc refs (Strong, JsRef, host_fn getters, AbortSignal).
-// From-scratch node:http2 engine rewrite (will replace h2_frame_parser.rs).
+// node:http2's protocol state and receive half.
 #[path = "api/bun/h2/mod.rs"]
 pub(crate) mod h2;
 
+// node:http2's JS binding, transport and send half.
 #[path = "api/bun/h2_frame_parser.rs"]
 pub(crate) mod h2_frame_parser_body;
 
@@ -136,7 +137,6 @@ pub(crate) mod bun {
 pub(crate) use crate::api::bun::h2_frame_parser::H2FrameParser;
 pub(crate) use crate::api::bun::ssl_context_cache as SSLContextCache;
 pub(crate) use crate::api::js_bundler::BuildArtifact;
-pub(crate) use crate::api::js_bundler::JSBundler;
 
 // ─── shared scaffold for Bun.{TOML,JSONC,JSON5,YAML,XML}.parse ───────────────
 //
@@ -150,23 +150,19 @@ fn with_text_format_source<R>(
     path: &'static [u8],
     f: impl FnOnce(&bun_alloc::Arena, &mut bun_ast::Log, &bun_ast::Source) -> bun_jsc::JsResult<R>,
 ) -> bun_jsc::JsResult<R> {
-    // A private mi_heap costs microseconds to create, more than parsing a
-    // small document: keep one per thread and recycle it between calls.
-    // `#[thread_local]` rather than `thread_local!` so there is no
-    // destructor racing mimalloc's own thread teardown (as in
-    // `ast_memory_allocator.rs`); a parked heap is reclaimed with the thread.
-    #[thread_local]
-    static ARENA: core::cell::Cell<Option<bun_alloc::Arena>> = core::cell::Cell::new(None);
-    struct Recycle(Option<bun_alloc::Arena>);
-    impl Drop for Recycle {
+    use core::cell::Cell;
+    // A private mi_heap costs microseconds to create, more than parsing a small document.
+    struct Recycle<'a>(Option<bun_alloc::Arena>, &'a Cell<Option<bun_alloc::Arena>>);
+    impl Drop for Recycle<'_> {
         fn drop(&mut self) {
             if let Some(mut arena) = self.0.take() {
                 arena.reset_retain_with_limit(2 * 1024 * 1024);
-                ARENA.set(Some(arena));
+                self.1.set(Some(arena));
             }
         }
     }
-    let recycle = Recycle(Some(ARENA.take().unwrap_or_default()));
+    let slot = &global.bun_vm().text_format_arena;
+    let recycle = Recycle(Some(slot.take().unwrap_or_default()), slot);
     let arena = recycle.0.as_ref().expect("set above");
     let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
     let _ast_scope = ast_memory_allocator.enter();

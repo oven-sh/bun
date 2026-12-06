@@ -2,20 +2,20 @@ use bun_collections::array_hash_map::{self, ArrayHashContext, ArrayHashMap, Iter
 
 use crate::shell::EnvStr;
 
-pub(crate) struct EnvMap {
-    map: EnvMapInner,
+pub(crate) struct EnvMap<'a> {
+    map: EnvMapInner<'a>,
 }
 
-pub(crate) type Iterator<'a> = Iter<'a, EnvStr, EnvStr>;
+pub(crate) type Iterator<'m, 'a> = Iter<'m, EnvStr<'a>, EnvStr<'a>>;
 
 // Named `EnvMapInner` to avoid rustc confusing it with the unrelated mmap
 // `sys::c::MapType` / `sys::posix::MapType` in diagnostic suggestions.
-type EnvMapInner = ArrayHashMap<EnvStr, EnvStr, EnvMapContext>;
+type EnvMapInner<'a> = ArrayHashMap<EnvStr<'a>, EnvStr<'a>, EnvMapContext>;
 
 #[derive(Default)]
 struct EnvMapContext;
 
-impl ArrayHashContext<EnvStr> for EnvMapContext {
+impl ArrayHashContext<EnvStr<'_>> for EnvMapContext {
     fn hash(&self, s: &EnvStr) -> u32 {
         #[cfg(windows)]
         {
@@ -46,8 +46,8 @@ impl ArrayHashContext<EnvStr> for EnvMapContext {
     }
 }
 
-impl EnvMap {
-    pub(crate) fn init() -> EnvMap {
+impl<'a> EnvMap<'a> {
+    pub(crate) fn init() -> Self {
         EnvMap {
             map: EnvMapInner::new(),
         }
@@ -65,30 +65,21 @@ impl EnvMap {
         size
     }
 
-    pub(crate) fn init_with_capacity(cap: usize) -> EnvMap {
+    pub(crate) fn init_with_capacity(cap: usize) -> Self {
         EnvMap {
             map: EnvMapInner::with_capacity(cap),
         }
     }
 
-    /// NOTE: This will `.ref()` value, so you should `defer value.deref()` it
-    /// before handing it to this function!!!
-    pub(crate) fn insert(&mut self, key: EnvStr, val: EnvStr) {
-        let result = self.map.get_or_put(key).expect("OOM");
-        if !result.found_existing {
-            key.ref_();
-        } else {
-            result.value_ptr.deref();
-        }
-        val.ref_();
-        *result.value_ptr = val;
+    pub(crate) fn insert(&mut self, key: EnvStr<'a>, val: EnvStr<'a>) {
+        self.map.put(key, val).expect("OOM");
     }
 
-    pub(crate) fn iterator(&mut self) -> Iterator<'_> {
+    pub(crate) fn iterator(&mut self) -> Iterator<'_, 'a> {
         self.map.iterator()
     }
 
-    pub(crate) fn iter(&self) -> impl core::iter::Iterator<Item = (&EnvStr, &EnvStr)> {
+    pub(crate) fn iter(&self) -> impl core::iter::Iterator<Item = (&EnvStr<'a>, &EnvStr<'a>)> {
         self.map.keys().iter().zip(self.map.values())
     }
 
@@ -96,39 +87,13 @@ impl EnvMap {
         self.map.ensure_total_capacity(new_capacity).expect("OOM");
     }
 
-    /// NOTE: Make sure you deref the string when done!
-    pub(crate) fn get(&self, key: EnvStr) -> Option<EnvStr> {
-        let val = *self.map.get(&key)?;
-        val.ref_();
-        Some(val)
+    pub(crate) fn get<'s>(&'s self, key: &'s [u8]) -> Option<&'s [u8]> {
+        self.map.get(&EnvStr::Slice(key)).map(EnvStr::slice)
     }
 
-    pub(crate) fn clone(&self) -> EnvMap {
-        let new = EnvMap {
+    pub(crate) fn clone(&self) -> Self {
+        EnvMap {
             map: self.map.clone().expect("OOM"),
-        };
-        new.ref_strings();
-        new
-    }
-
-    fn ref_strings(&self) {
-        for (key, value) in self.map.keys().iter().zip(self.map.values()) {
-            key.ref_();
-            value.ref_();
         }
-    }
-
-    fn deref_strings(&self) {
-        for (key, value) in self.map.keys().iter().zip(self.map.values()) {
-            key.deref();
-            value.deref();
-        }
-    }
-}
-
-impl Drop for EnvMap {
-    fn drop(&mut self) {
-        self.deref_strings();
-        // map storage freed by its own Drop
     }
 }

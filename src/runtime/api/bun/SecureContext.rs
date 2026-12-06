@@ -13,14 +13,17 @@
 //! allocates one of these and one `SSL_CTX` total — `tls.ts` no longer hashes
 //! in JS.
 
+use crate::api::SSLContextCache::SSLContextCache;
 use crate::crypto::boringssl_jsc::err_to_js;
+use crate::generated_bindgen::ssl_config::TLSOptions;
+use crate::socket::SSLConfig;
+use crate::socket::ssl_config::ParsedTls;
 use crate::socket::uws_jsc::create_bun_socket_error_to_js;
-use crate::socket::{SSLConfig, SSLConfigFromJs};
 use bun_boringssl_sys as boringssl;
 use bun_core::EncodedSlice;
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::JsClass as _;
-use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
+use bun_jsc::bindgen::{self, BufferSource, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 use bun_uws as uws;
 use core::cell::Cell;
@@ -30,8 +33,10 @@ pub(crate) struct SecureContext {
     /// `BunSocketContextOptions.digest()` — exactly the fields that reach
     /// `us_ssl_ctx_from_options`. Stored so an `intern()` WeakGCMap hit (keyed by
     /// the low 64 bits) can do a full content-equality check before reusing.
-    /// Also `ctx`'s session id context, so `addCACert` folds each added certificate into it.
-    pub(crate) digest: Cell<[u8; 32]>,
+    /// Also part of `ctx`'s session id context, so `addCACert` folds each added certificate into it.
+    digest: Cell<[u8; 32]>,
+    /// The `sessionIdContext` option, padded with zeros.
+    session_name: Cell<[u8; SESSION_NAME_MAX]>,
     /// Approximate cert/key/CA byte length plus the BoringSSL `SSL_CTX` floor
     /// (~50 KB), so the GC can account for the off-heap allocation.
     pub(crate) extra_memory: usize,
@@ -47,6 +52,33 @@ pub(crate) fn live_count() -> f64 {
     c::us_ssl_ctx_live_count() as f64
 }
 
+/// An out-string of `us_ssl_parse_pkcs12`: null, or `len` bytes from libc `malloc`.
+#[derive(Default)]
+struct MallocPem {
+    ptr: *mut core::ffi::c_char,
+    len: usize,
+}
+
+impl MallocPem {
+    fn bytes(&self) -> Option<&[u8]> {
+        // SAFETY: see the type.
+        (!self.ptr.is_null())
+            .then(|| unsafe { core::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) })
+    }
+}
+
+impl Drop for MallocPem {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn free(ptr: *mut core::ffi::c_void);
+        }
+        if !self.ptr.is_null() {
+            // SAFETY: see the type.
+            unsafe { free(self.ptr.cast()) };
+        }
+    }
+}
+
 impl SecureContext {
     pub(crate) fn constructor(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<Self> {
         let global = cx.global();
@@ -54,11 +86,31 @@ impl SecureContext {
         SecureContext::create(global, &config)
     }
 
+    /// The `SSL_CTX` of `options.secureContext`. `None` if `options` isn't an object or names none.
+    pub(crate) fn ctx_from_options(
+        global: &JSGlobalObject,
+        options: JSValue,
+    ) -> JsResult<Option<boringssl::OwnedSslCtx>> {
+        if !options.is_object() {
+            return Ok(None);
+        }
+        let Some(value) = options.get_truthy(global, "secureContext")? else {
+            return Ok(None);
+        };
+        match value.as_class_ref::<SecureContext>() {
+            Some(context) => Ok(Some(context.ctx.clone())),
+            None => Err(global.throw_invalid_argument_type_value(
+                b"secureContext",
+                b"SecureContext",
+                value,
+            )),
+        }
+    }
+
     fn config_from_js(global: &JSGlobalObject, options: JSValue) -> JsResult<SSLConfig> {
-        // SAFETY: `bun_vm()` returns the live per-global VM pointer; valid for the call.
-        let vm = global.bun_vm().as_mut();
+        let given = ParsedTls::given(global, &TLSOptions::from_js(global, options)?, false)?;
         // Only a server reads `rejectUnauthorized` back from a context (`server_ctx_rejects_unauthorized`).
-        Ok(SSLConfig::from_js(vm, global, options, true)?.unwrap_or_else(SSLConfig::zero))
+        Ok(global.bun_vm().tls_config(given.unwrap_or_default(), true))
     }
 
     /// `SecureContext.parsePkcs12(pfx, passphrase)` - parses a PKCS#12 blob
@@ -103,15 +155,11 @@ impl SecureContext {
         if pfx_bytes.is_empty() {
             return Err(global.throw(format_args!("PFX certificate argument is mandatory")));
         }
-        let mut out_key: *mut core::ffi::c_char = core::ptr::null_mut();
-        let mut out_cert: *mut core::ffi::c_char = core::ptr::null_mut();
-        let mut out_ca: *mut core::ffi::c_char = core::ptr::null_mut();
-        let mut key_len = 0usize;
-        let mut cert_len = 0usize;
-        let mut ca_len = 0usize;
+        let mut key = MallocPem::default();
+        let mut cert = MallocPem::default();
+        let mut ca = MallocPem::default();
         let mut err_reason: *const core::ffi::c_char = core::ptr::null();
-        // SAFETY: the buffers are live for the call; the out-pointers are
-        // freed below with libc free per the helper's contract.
+        // SAFETY: the buffers are live for the call.
         let ok = unsafe {
             c::us_ssl_parse_pkcs12(
                 pfx_bytes.as_ptr().cast(),
@@ -119,18 +167,15 @@ impl SecureContext {
                 pass_owned
                     .as_ref()
                     .map_or(core::ptr::null(), |v| v.as_ptr().cast()),
-                &raw mut out_key,
-                &raw mut key_len,
-                &raw mut out_cert,
-                &raw mut cert_len,
-                &raw mut out_ca,
-                &raw mut ca_len,
+                &raw mut key.ptr,
+                &raw mut key.len,
+                &raw mut cert.ptr,
+                &raw mut cert.len,
+                &raw mut ca.ptr,
+                &raw mut ca.len,
                 &raw mut err_reason,
             )
         };
-        unsafe extern "C" {
-            fn free(ptr: *mut core::ffi::c_void);
-        }
         if ok == 0 {
             let reason = if err_reason.is_null() {
                 ""
@@ -148,39 +193,11 @@ impl SecureContext {
             };
             return Err(global.throw(format_args!("{message}")));
         }
-        let _free = scopeguard::guard((out_key, out_cert, out_ca), |(key, cert, ca)| {
-            // SAFETY: allocated by the helper with malloc; `ca` may be null.
-            unsafe {
-                free(key.cast());
-                free(cert.cast());
-                if !ca.is_null() {
-                    free(ca.cast());
-                }
-            }
-        });
         let result = JSValue::create_empty_object(global, 0);
-        // SAFETY: the helper returned NUL-terminated PEM (ASCII) strings of the
-        // given lengths; `to_js` copies into the JS heap.
-        let (key_slice, cert_slice, ca_slice) = unsafe {
-            (
-                core::slice::from_raw_parts(out_key.cast::<u8>(), key_len),
-                core::slice::from_raw_parts(out_cert.cast::<u8>(), cert_len),
-                (!out_ca.is_null() && ca_len > 0)
-                    .then(|| core::slice::from_raw_parts(out_ca.cast::<u8>(), ca_len)),
-            )
-        };
-        result.put(
-            global,
-            b"key",
-            EncodedSlice::latin1(key_slice).to_js(global),
-        );
-        result.put(
-            global,
-            b"cert",
-            EncodedSlice::latin1(cert_slice).to_js(global),
-        );
-        if let Some(ca_slice) = ca_slice {
-            result.put(global, b"ca", EncodedSlice::latin1(ca_slice).to_js(global));
+        for (name, pem) in [(&b"key"[..], &key), (b"cert", &cert), (b"ca", &ca)] {
+            if let Some(pem) = pem.bytes() {
+                result.put(global, name, EncodedSlice::latin1(pem).to_js(global));
+            }
         }
         Ok(result)
     }
@@ -219,9 +236,11 @@ impl SecureContext {
         let sc = SecureContext {
             ctx,
             digest: Cell::new(d),
+            session_name: Cell::default(),
             extra_memory: ctx_opts.approx_cert_bytes() + SSL_CTX_BASE_COST,
             shared: false,
         };
+        sc.apply_session_id_context();
         Ok(sc.into_js(&cx.heap))
     }
 
@@ -236,11 +255,10 @@ impl SecureContext {
 
         let cached = cpp::Bun__SecureContextCache__get(global, key);
         if !cached.is_empty() {
-            if let Some(existing) = Self::from_js(cached) {
+            if let Some(existing) = Self::from_js(&cached) {
                 // 64-bit key collision is ~2⁻⁶⁴ but a false hit hands the wrong
                 // cert to a connection. Full-digest compare is 32 bytes; cheap.
-                // SAFETY: the struct is stored inline in the wrapper, which `cached` keeps alive.
-                if unsafe { (*existing).digest.get() } == d {
+                if existing.digest.get() == d {
                     return Ok(cached);
                 }
             }
@@ -270,19 +288,7 @@ impl SecureContext {
         d: [u8; 32],
     ) -> JsResult<SecureContext> {
         let mut err = uws::create_bun_socket_error_t::none;
-        // Note: spec is `global.bunVM().rareData().sslCtxCache()`. In the
-        // Rust crate split, `bun_jsc::RareData::ssl_ctx_cache()` returns an
-        // opaque cycle-break stub; the concrete per-VM `SSLContextCache` lives
-        // on this crate's `RuntimeState` (one per JS thread, same lifetime as
-        // `RareData`). Reach it via the thread-local — same instance
-        // `Bun__RareData__sslCtxCache` hands out over FFI.
-        let state = crate::jsc_hooks::runtime_state();
-        debug_assert!(!state.is_null(), "RuntimeState not installed");
-        // SAFETY: `state` is the boxed per-thread `RuntimeState` installed by
-        // `init_runtime_state`; the embedded `ssl_ctx_cache` has a stable
-        // address for the VM's lifetime and is only touched from the JS thread.
-        let cache = unsafe { &mut (*state).ssl_ctx_cache };
-        let Some(ctx) = cache.get_or_create_digest(ctx_opts, d, &mut err) else {
+        let Some(ctx) = SSLContextCache::get_or_create_digest(ctx_opts, d, &mut err) else {
             // `err` is only set for the input-validation paths (bad PEM, missing
             // file, …). When BoringSSL itself fails (e.g. unsupported curve) the
             // enum is still `.none`; surface the library error stack instead of
@@ -308,6 +314,7 @@ impl SecureContext {
         Ok(SecureContext {
             ctx,
             digest: Cell::new(d),
+            session_name: Cell::default(),
             extra_memory: ctx_opts.approx_cert_bytes() + SSL_CTX_BASE_COST,
             shared: true,
         })
@@ -324,33 +331,29 @@ impl SecureContext {
     /// `secureContext.context.addCACert(pem)` — appends the certificates in
     /// the given PEM string or buffer to this context's trust store, the way
     /// Node's SecureContext exposes it.
-    pub(crate) fn add_ca_cert(&self, cx: &mut JsScope<'_>, cert: JsLocal<'_>) -> JsResult<()> {
+    pub(crate) fn add_ca_cert<'a>(
+        &self,
+        cx: &mut JsScope<'a>,
+        cert: JsLocal<'a>,
+    ) -> bindgen::Result<'a, ()> {
+        let ctx = self.own_ctx(&cx.heap)?;
         let global = cx.global();
-        if self.shared {
-            return Err(global.throw(format_args!(
-                "cannot mutate a shared SecureContext; use tls.createSecureContext()"
-            )));
-        }
         let pem = cert.to_js().to_utf8(global)?;
         let bytes = pem.slice();
         if bytes.is_empty() {
-            return Err(
-                global.throw_invalid_arguments(format_args!("addCACert requires a certificate"))
-            );
+            return Err(global
+                .throw_invalid_arguments(format_args!("addCACert requires a certificate"))
+                .into());
         }
         // The C side wants a NUL-terminated PEM document.
         let mut owned = bytes.to_vec();
         owned.push(0);
-        // SAFETY: `self.ctx` is the live SSL_CTX this object owns a reference
+        // SAFETY: `ctx` is the live SSL_CTX this object owns a reference
         // to, and `owned` is a NUL-terminated buffer valid for the call.
-        let ok = unsafe {
-            c::us_ssl_ctx_add_ca_cert(
-                self.ctx.as_ptr(),
-                owned.as_ptr().cast::<core::ffi::c_char>(),
-            )
-        };
+        let ok =
+            unsafe { c::us_ssl_ctx_add_ca_cert(ctx, owned.as_ptr().cast::<core::ffi::c_char>()) };
         if ok == 0 {
-            return Err(global.throw(format_args!("Invalid CA certificate")));
+            return Err(global.throw(format_args!("Invalid CA certificate")).into());
         }
         // Its trust set changed, so it stops sharing sessions with same-option contexts.
         let mut folded = [0u8; 32];
@@ -359,15 +362,109 @@ impl SecureContext {
         hasher.update(bytes);
         hasher.r#final(&mut folded);
         self.digest.set(folded);
-        // SAFETY: `self.ctx` is live; the call copies the 32 bytes.
-        unsafe {
-            boringssl::SSL_CTX_set_session_id_context(
+        self.apply_session_id_context();
+        Ok(())
+    }
+
+    /// `secureContext.context.setSessionIdContext(name)`, for the `sessionIdContext` option.
+    pub(crate) fn set_session_id_context<'a>(
+        &self,
+        cx: &mut JsScope<'a>,
+        name: &[u8],
+    ) -> bindgen::Result<'a, ()> {
+        self.own_ctx(&cx.heap)?;
+        let mut padded = [0u8; SESSION_NAME_MAX];
+        let Some(head) = padded.get_mut(..name.len()) else {
+            return Err(cx
+                .global()
+                .throw_type_error(format_args!(
+                    "sessionIdContext must be at most {SESSION_NAME_MAX} bytes. Received {}",
+                    name.len()
+                ))
+                .into());
+        };
+        head.copy_from_slice(name);
+        self.session_name.set(padded);
+        self.apply_session_id_context();
+        Ok(())
+    }
+
+    /// A resumed handshake skips client authentication, so this covers all that decides who is let in.
+    pub(crate) fn session_id_context(&self) -> [u8; 32] {
+        let mut id = self.digest.get();
+        let name = self.session_name.get();
+        let verifies = boringssl::SSL_CTX_get_verify_mode(&self.ctx) != boringssl::SSL_VERIFY_NONE;
+        if name == [0; SESSION_NAME_MAX] && !verifies {
+            return id;
+        }
+        let mut hasher = bun_sha_hmac::SHA256::init();
+        hasher.update(&id);
+        hasher.update(&name);
+        if verifies {
+            // Another process with these ticket keys can have other default roots. Whatever `ca` says: a context that SNI selects may have none.
+            hasher.update(c::us_get_default_ca_store_digest());
+        }
+        hasher.r#final(&mut id);
+        id
+    }
+
+    fn apply_session_id_context(&self) {
+        self.ctx.set_session_id_context(&self.session_id_context());
+    }
+
+    /// The `SSL_CTX` for a member that changes it. A digest-interned one also serves other consumers, so it's refused.
+    fn own_ctx<'a>(&self, heap: &JsHeap<'a>) -> bindgen::Result<'a, *mut boringssl::SSL_CTX> {
+        if self.shared {
+            return Err(heap.error(format_args!(
+                "cannot mutate a shared SecureContext; use tls.createSecureContext()"
+            )));
+        }
+        Ok(self.ctx.as_ptr())
+    }
+
+    /// `secureContext.context.getTicketKeys()`, for `tls.Server#getTicketKeys()`.
+    pub(crate) fn get_ticket_keys<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+    ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
+        let mut keys = [0u8; TICKET_KEYS_LEN];
+        // SAFETY: `self.ctx` is live and `keys` has the length BoringSSL requires.
+        let ok = unsafe {
+            boringssl::SSL_CTX_get_tlsext_ticket_keys(
                 self.ctx.as_ptr(),
-                folded.as_ptr(),
-                folded.len(),
-            );
+                keys.as_mut_ptr().cast(),
+                keys.len(),
+            )
+        };
+        // Setting the keys stops BoringSSL's 48-hour rotation, so a copy given to another server stays valid as in Node.
+        if ok != 1 || (!self.shared && !self.apply_ticket_keys(&keys)) {
+            return Err(heap.error(format_args!("Failed to get the session ticket keys")));
+        }
+        heap.create_buffer(&keys)
+    }
+
+    /// `secureContext.context.setTicketKeys(keys)`, for `tls.Server#setTicketKeys()` and the `ticketKeys` option.
+    pub(crate) fn set_ticket_keys<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        keys: &[u8],
+    ) -> bindgen::Result<'a, ()> {
+        self.own_ctx(heap)?;
+        if !self.apply_ticket_keys(keys) {
+            return Err(heap.error(format_args!("Failed to set the session ticket keys")));
         }
         Ok(())
+    }
+
+    fn apply_ticket_keys(&self, keys: &[u8]) -> bool {
+        // SAFETY: `self.ctx` is live; the call copies `keys` and rejects any length but 48.
+        unsafe {
+            boringssl::SSL_CTX_set_tlsext_ticket_keys(
+                self.ctx.as_ptr(),
+                keys.as_ptr().cast(),
+                keys.len(),
+            ) == 1
+        }
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
@@ -376,6 +473,10 @@ impl SecureContext {
 }
 
 const SSL_CTX_BASE_COST: usize = 50 * 1024;
+/// A 16-byte name, a 16-byte HMAC key and a 16-byte AES key.
+const TICKET_KEYS_LEN: usize = 48;
+/// `SSL_MAX_SID_CTX_LENGTH`, Node's limit.
+const SESSION_NAME_MAX: usize = 32;
 
 use bun_uws_sys::socket_context::c;
 

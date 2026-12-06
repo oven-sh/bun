@@ -3,19 +3,15 @@
 
 use crate::shell::ExitCode;
 use crate::shell::ast;
-use crate::shell::interpreter::{Interpreter, Node, NodeId, ShellExecEnv, StateKind, log};
+use crate::shell::interpreter::{EnvId, Interpreter, Node, NodeId, log};
 use crate::shell::io::IO;
 use crate::shell::states::base::Base;
 use crate::shell::states::stmt::Stmt;
 use crate::shell::yield_::Yield;
 
-pub(crate) struct Script {
+pub(crate) struct Script<'a> {
     pub(crate) base: Base,
-    /// Back-reference into the bumpalo-allocated AST (`ShellArgs::__arena`).
-    /// The arena outlives every state node (it's dropped only when the
-    /// interpreter is finalized), so the BackRef invariant holds. Stored
-    /// lifetime-erased to keep `Node` lifetime-free.
-    pub node: bun_ptr::BackRef<ast::Script>,
+    pub node: ast::Script<'a>,
     pub(crate) io: IO,
     pub(crate) state: ScriptState,
 }
@@ -30,17 +26,17 @@ impl Default for ScriptState {
     }
 }
 
-impl Script {
+impl<'a> Script<'a> {
     pub(crate) fn init(
-        interp: &Interpreter,
-        shell: *mut ShellExecEnv,
-        node: &ast::Script,
+        interp: &mut Interpreter<'a>,
+        shell: EnvId,
+        node: ast::Script<'a>,
         parent: NodeId,
         io: IO,
     ) -> NodeId {
         let id = interp.alloc_node(Node::Script(Script {
             base: Base::new(parent, shell),
-            node: bun_ptr::BackRef::new(node),
+            node,
             io,
             state: ScriptState::default(),
         }));
@@ -48,14 +44,14 @@ impl Script {
         id
     }
 
-    pub(crate) fn start(interp: &Interpreter, this: NodeId) -> Yield {
+    pub(crate) fn start(interp: &mut Interpreter, this: NodeId) -> Yield {
         if Self::stmt_count(interp, this) == 0 {
             return Self::finish(interp, this, 0);
         }
         Yield::Next(this)
     }
 
-    pub(crate) fn next(interp: &Interpreter, this: NodeId) -> Yield {
+    pub(crate) fn next(interp: &mut Interpreter, this: NodeId) -> Yield {
         let (idx, shell) = {
             let me = interp.as_script_mut(this);
             let len = Self::stmt_count_of(me);
@@ -73,13 +69,13 @@ impl Script {
         Stmt::start(interp, stmt)
     }
 
-    fn finish(interp: &Interpreter, this: NodeId, exit_code: ExitCode) -> Yield {
+    fn finish(interp: &mut Interpreter, this: NodeId, exit_code: ExitCode) -> Yield {
         let parent = interp.as_script(this).base.parent;
         interp.child_done(parent, this, exit_code)
     }
 
     pub(crate) fn child_done(
-        interp: &Interpreter,
+        interp: &mut Interpreter,
         this: NodeId,
         child: NodeId,
         exit_code: ExitCode,
@@ -96,32 +92,6 @@ impl Script {
         Self::next(interp, this)
     }
 
-    pub(crate) fn deinit(interp: &Interpreter, this: NodeId) {
-        log!("Script {} deinit", this);
-        let parent = interp.as_script(this).base.parent;
-        let parent_kind = if parent == NodeId::INTERPRETER {
-            None
-        } else {
-            Some(interp.node(parent).kind())
-        };
-        let me = interp.as_script_mut(this);
-        // io.deref() — IO uses Rc fields; Drop on the cloned `io` handles the
-        // refcount decrement, no explicit call needed.
-        if !matches!(parent_kind, None | Some(StateKind::Subshell)) {
-            // The shell env is owned by the parent when the parent is the
-            // Interpreter or a Subshell; otherwise this Script represents a
-            // command substitution which duped from the parent and must
-            // deinitialize it.
-            if !me.base.shell.is_null() {
-                // SAFETY: `me.base.shell` is the duped env this Script owned;
-                // null-checked and exclusively held here.
-                ShellExecEnv::deinit_impl(me.base.shell);
-                me.base.shell = core::ptr::null_mut();
-            }
-        }
-        // free_node is done by the caller (Interpreter::deinit_node).
-    }
-
     // ── AST helpers ────────────────────────────────────────────────────────
 
     #[inline]
@@ -135,7 +105,7 @@ impl Script {
     }
 
     #[inline]
-    fn stmt_at(interp: &Interpreter, this: NodeId, idx: usize) -> &ast::Stmt {
+    fn stmt_at<'b>(interp: &Interpreter<'b>, this: NodeId, idx: usize) -> &'b ast::Stmt<'b> {
         let me = interp.as_script(this);
         &me.node.stmts[idx]
     }

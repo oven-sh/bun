@@ -44,11 +44,26 @@ import(path.join(__dirname, "plugins", "module.mjs")).then(m => console.log("imp
 };
 
 // A test's timeout also counts the time its commands wait. Only a build keeps a processor busy for seconds, so the other commands do not queue behind builds.
-async function run(cwd: string, cmd: string[], env = bunEnv) {
+// The timeout names no command, so one that takes long names itself.
+async function run(cwd: string, cmd: string[], env = bunEnv, limit?: number) {
   const isBuild = cmd[0] === bunExe() && cmd[1] === "build";
-  const start = () => runCommand(cmd, cwd, env);
-  const { stdout, stderr, exitCode } = await (isBuild ? slot(start) : start());
-  return { stdout, stderr, exitCode };
+  let isWaiting = isBuild;
+  let seconds = 0;
+  const naming = setInterval(() => {
+    seconds += 30;
+    const state = isWaiting ? "still waits for a processor" : "has not ended";
+    console.error(`After ${seconds} s a command ${state}: ${cmd.join(" ")} (in ${cwd})`);
+  }, 30_000);
+  const start = () => {
+    isWaiting = false;
+    return runCommand(cmd, cwd, env, limit);
+  };
+  try {
+    const { stdout, stderr, exitCode } = await (isBuild ? slot(start) : start());
+    return { stdout, stderr, exitCode };
+  } finally {
+    clearInterval(naming);
+  }
 }
 
 const build = (app: string, ...entryPoints: string[]) =>
@@ -220,9 +235,6 @@ test("a module that was not compiled is not loaded from disk", async () => {
     stdout: plain.stdout.replace("left-on-disk not compiled true 42 true", "left-on-disk MODULE_NOT_FOUND"),
   });
 }, 120_000);
-
-// An in-place executable asks the disk for a name that is put together at run time: a compiled module is not found once its source file is gone.
-const movedAway = (name: string) => test.todo(name + ", once the sources have moved away");
 
 const byPath = scene(
   "by-path",
@@ -660,7 +672,6 @@ test("entry points accept glob patterns", async () => {
   expect(none.exitCode).toBe(1);
 }, 120_000);
 
-movedAway("a computed package name resolves like the same literal name");
 const computedNames = scene(
   "computed-names",
   {
@@ -718,7 +729,6 @@ test("a package subpath resolves to the nearest copy of the package", async () =
   expect(await run(project, ["./built.exe"], { ...bunEnv, BUN_JSC_crashIfInterpreterIsUsed: "1" })).toEqual(plain);
 }, 120_000);
 
-movedAway("package.json is found for every compiled package");
 const packageJson = scene(
   "package-json",
   {
@@ -776,6 +786,21 @@ console.log(require(path.join(__dirname, "vendor", "addon", ["addon", "node"].jo
 `,
 };
 
+const limitOfTheSystemCompiler = 90_000;
+// A compiler that is killed can leave a child behind that holds its pipes, so this does not wait for them.
+async function runSystemCompiler(folder: string, command: string[]) {
+  const { promise: timeIsUp, reject } = Promise.withResolvers<never>();
+  const timer = setTimeout(
+    () => reject(new Error(`The C compiler took over ${limitOfTheSystemCompiler / 1000} s: ${command.join(" ")}`)),
+    limitOfTheSystemCompiler,
+  );
+  try {
+    return await Promise.race([run(folder, command, bunEnv, limitOfTheSystemCompiler), timeIsUp]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // addon.node, and vendor/ with an addon that links to a shared library beside it.
 async function compileAddons() {
   const isDarwin = process.platform === "darwin";
@@ -817,7 +842,7 @@ async function compileAddons() {
       ...(isWindows ? [] : [`-Wl,-rpath,${isDarwin ? "@loader_path" : "$ORIGIN"}/../lib`]),
     ],
   ]) {
-    const compiled = await run(folder, command);
+    const compiled = await runSystemCompiler(folder, command);
     expect({ stderr: compiled.exitCode ? compiled.stderr : "", exitCode: compiled.exitCode }).toEqual({
       stderr: "",
       exitCode: 0,
@@ -1135,7 +1160,6 @@ test("write access to a folder on disk follows the disk's permissions", async ()
   expect(await run(String(dir), [...exe])).toEqual({ stdout: "written\n", stderr: "", exitCode: 0 });
 }, 120_000);
 
-movedAway("fs finds compiled files by path and in directory listings");
 const namesOfFiles = scene(
   "names-of-files",
   {
@@ -1199,7 +1223,6 @@ test("fs tells folders of compiled files from paths that begin alike, once the f
   expect(await run(String(dir), [...exe])).toEqual(plain);
 }, 120_000);
 
-movedAway("Bun.Glob finds embedded files");
 const glob = scene(
   "glob",
   {
@@ -1237,7 +1260,6 @@ test("Bun.Glob finds embedded files", async () => {
   expect(await run(String(dir), [...exe])).toEqual(plain);
 }, 120_000);
 
-movedAway("require.resolve searches from the folders in its paths option");
 test("require.resolve searches from the folders in its paths option", async () => {
   using dir = tempDir("aot-in-place-resolve-paths", {
     "store/a-hook/node_modules/a-hook/package.json": `{ "name": "a-hook", "main": "index.cjs" }`,
@@ -1265,7 +1287,6 @@ console.log(require("a-library"), require("a-hook")(["a", "library"].join("-"), 
   expect(await run(String(dir), ["./built.exe"])).toEqual({ ...plain, stdout: "the library true\n" });
 }, 120_000);
 
-movedAway("a computed package name resolves in a symlinked package store");
 const store = scene(
   "store",
   {

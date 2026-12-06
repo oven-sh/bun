@@ -38,11 +38,23 @@ impl Walker<'_, '_> {
         Some(id)
     }
 
+    /// The table of closures keeps a function that captures nothing, with its prototype. A constructor of a test file that
+    /// may run again captures the instance, so it goes when the run goes.
+    pub(super) fn hold_run_of_test_file(&mut self, constructor: WalkedFunctionId) {
+        let (modules, file) = (self.input.modules, self.input.file);
+        if modules.is_test_file(file) && modules.has_instances(file) {
+            self.record_slot_use(constructor, self.file_scope, ScopeSlot::ModuleInstance);
+        }
+    }
+
     fn push_function(&mut self, function: FnId, id: WalkedFunctionId) {
         let context = self.enter_unit(id, self.bound.fns[function.idx()].scope);
         self.push_task(Task::MarkCreated(id), context);
         let flags = self.hir[function].flags;
         let can_be_suspended = flags.intersects(Flags::ASYNC | Flags::GENERATOR);
+        if !can_be_suspended && matches!(self.hir[function].kind, FnKind::Decl | FnKind::Expr) {
+            self.hold_run_of_test_file(id);
+        }
         let is_strict = self.bound.is_strict_scope(context.lexical_scope);
         let is_arrow = self.hir.runtime_function_kind(function) == FnKind::Arrow;
         if can_be_suspended && is_strict && !is_arrow {
@@ -118,11 +130,7 @@ impl Walker<'_, '_> {
         let function = match self.bound.code_unit(context.lexical_scope) {
             CodeUnit::Function(function) => function,
             CodeUnit::FieldInitializer(member) => {
-                let (compiled, signed) =
-                    (self.input.compiled, self.input.fields_under_signed_members);
-                if class::is_evaluated_in_constructor(
-                    self.hir, self.bound, compiled, signed, member,
-                ) {
+                if self.fields_evaluated_in_constructors.contains(&member) {
                     self.use_lexical_slot(context, ScopeSlot::NewTarget);
                 }
                 return;
@@ -299,7 +307,7 @@ impl Walker<'_, '_> {
         if eval.constructor_symbols.is_empty() {
             return;
         }
-        let (compiled, signed) = (self.input.compiled, self.input.fields_under_signed_members);
+        let in_constructors = &self.fields_evaluated_in_constructors;
         let parent_of = |&scope: &ScopeId| bound.runtime_parent_scope(hir, scope).some();
         let scopes: SmallVec<[ScopeId; 1]> = std::iter::successors(eval.scope.some(), parent_of)
             .filter_map(|scope| {
@@ -307,7 +315,8 @@ impl Walker<'_, '_> {
                     return None;
                 };
                 let constructor = bound.constructor_of_field_value(hir, scope)?;
-                class::is_evaluated_in_constructor(hir, bound, compiled, signed, field)
+                in_constructors
+                    .contains(&field)
                     .then(|| bound.fns[constructor.idx()].scope)
             })
             .collect();
@@ -338,11 +347,7 @@ impl Walker<'_, '_> {
                 return self.record_eval_arguments_slots(eval, context, time);
             }
             CodeUnit::FieldInitializer(member) => {
-                let (compiled, signed) =
-                    (self.input.compiled, self.input.fields_under_signed_members);
-                if class::is_evaluated_in_constructor(
-                    self.hir, self.bound, compiled, signed, member,
-                ) {
+                if self.fields_evaluated_in_constructors.contains(&member) {
                     self.record_eval_arguments_slots(eval, context, time);
                 }
                 return;

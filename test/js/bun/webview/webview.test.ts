@@ -154,6 +154,10 @@ it("navigate + evaluate round-trip", async () => {
 // host now shares one WKProcessPool across all views. Sequential on
 // purpose: the cap is on lifetime instances, not concurrent ones.
 it("survives more than 64 lifetime create/navigate/close cycles", async () => {
+  // WebKit's networking process exits with the last view, and each start of it takes about a second.
+  await using keepsNetworking = new Bun.WebView({ width: 64, height: 64, backend: "webkit", dataStore: "ephemeral" });
+  await keepsNetworking.navigate(html("<p>open</p>"));
+
   for (let i = 1; i <= 70; i++) {
     const view = new Bun.WebView({ width: 64, height: 64, backend: "webkit", dataStore: "ephemeral" });
     let watchdog: ReturnType<typeof setTimeout> | undefined;
@@ -467,7 +471,7 @@ it("screenshot encoding options", async () => {
 
 it("screenshot Blob survives GC (mmap-backed store)", async () => {
   // The WebKit path mmap's the shm segment directly into the Blob's store
-  // — no copy. The store's allocator vtable munmap's on free (when the
+  // — no copy. The store unmaps it when dropped (when the
   // Blob's refcount drops). This verifies the mapping is valid across a
   // GC cycle and that `await blob.bytes()` reads live pages.
   await using view = new Bun.WebView({ width: 200, height: 150 });

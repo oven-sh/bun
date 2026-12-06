@@ -200,6 +200,7 @@ fn host_module_source_is_file_candidate() {
         let file = CodeFile {
             path: b"/bun/fs.ts",
             host_module: Some(HostModuleId(3)),
+            required: None,
         };
         let expected = ComputedResolution::Candidates {
             candidates: &[ComputedCandidate::File(file)],

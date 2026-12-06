@@ -62,10 +62,7 @@ impl<const CAPACITY: usize> HiveBitSet<CAPACITY> {
         (self.masks[index / WORD_BITS].get() >> (index % WORD_BITS)) & 1 != 0
     }
 
-    /// Private — toggling occupancy from outside `HiveArray` while a
-    /// `HiveSlot`/`HiveBox` for the same index is alive would let a
-    /// re-`claim()` alias it. Use [`HiveArray::claim`]/[`get_init`](HiveArray::get_init)/
-    /// [`put`](HiveArray::put)/[`box_at`](HiveArray::box_at).
+    /// Private: toggling a slot whose `HiveSlot` is alive would let a re-`claim()` alias it.
     #[inline]
     fn set(&self, index: usize) {
         debug_assert!(index < CAPACITY);
@@ -79,19 +76,6 @@ impl<const CAPACITY: usize> HiveBitSet<CAPACITY> {
         debug_assert!(index < CAPACITY);
         let w = index / WORD_BITS;
         self.masks[w].set(self.masks[w].get() & !(1usize << (index % WORD_BITS)));
-    }
-
-    #[inline]
-    pub fn find_first_set(&self) -> Option<usize> {
-        let mut i = 0;
-        while i < Self::NUM_WORDS {
-            let m = self.masks[i].get();
-            if m != 0 {
-                return Some(i * WORD_BITS + m.trailing_zeros() as usize);
-            }
-            i += 1;
-        }
-        None
     }
 
     #[inline]
@@ -165,18 +149,17 @@ impl<const CAPACITY: usize> HiveBitSetIter<CAPACITY> {
 /// The pointers are intended to be stable
 /// Sorta related to https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2021/p0447r15.html
 ///
-/// All slot operations take `&self` and the buffer is `UnsafeCell` — slot
-/// pointers come from `UnsafeCell::get()` and so survive `&self` reborrows of
+/// All slot operations take `&self`: each slot is an `UnsafeCell`, so its pointer survives `&self` reborrows of
 /// the pool (the `bumpalo` / `typed-arena` shape). `HiveArray` is `!Sync`.
 pub struct HiveArray<T, const CAPACITY: usize> {
-    buffer: UnsafeCell<[MaybeUninit<T>; CAPACITY]>,
+    buffer: [UnsafeCell<MaybeUninit<T>>; CAPACITY],
     pub used: HiveBitSet<CAPACITY>,
 }
 
 impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
-    pub const fn init() -> Self {
+    const fn init() -> Self {
         Self {
-            buffer: UnsafeCell::new([const { MaybeUninit::uninit() }; CAPACITY]),
+            buffer: [const { UnsafeCell::new(MaybeUninit::uninit()) }; CAPACITY],
             used: HiveBitSet::init_empty(),
         }
     }
@@ -202,7 +185,7 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
         unsafe {
             core::ptr::addr_of_mut!((*out).used).write(HiveBitSet::init_empty());
         }
-        // `buffer: UnsafeCell<[MaybeUninit<T>; CAPACITY]>` intentionally untouched.
+        // `buffer: [UnsafeCell<MaybeUninit<T>>; CAPACITY]` intentionally untouched.
     }
 
     /// Heap-allocate an empty hive without staging `Self` on the stack.
@@ -215,93 +198,24 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
         }
     }
 
-    /// Raw pointer to slot `index`. Carries the buffer's `UnsafeCell` tag so
+    /// Raw pointer to slot `index`. Carries the slot's `UnsafeCell` tag so
     /// it survives later `&self` reborrows. Safe to obtain; deref requires
     /// the slot to be claimed and initialized.
     #[inline]
     pub fn ptr_at(&self, index: usize) -> *mut T {
-        // `assert!`, not `debug_assert!` — `ptr.add()` past the end is UB, not
-        // a panic, in release builds. Keep this a safe `pub fn`.
-        assert!(index < CAPACITY);
-        // SAFETY: `index < CAPACITY` (asserted above); in-bounds offset.
-        unsafe {
-            self.buffer
-                .get()
-                .cast::<MaybeUninit<T>>()
-                .add(index)
-                .cast::<T>()
-        }
+        self.buffer[index].get().cast::<T>()
     }
 
-    /// Recover a [`HiveBox`] for a slot whose [`index_of`](Self::index_of)
-    /// was stored across a callback. `None` if `index` is out of bounds or
-    /// the slot is free — a stale index is `None`, not UB.
-    ///
-    /// # Safety
-    /// The slot at `index`, if occupied, must hold a fully-initialized `T`,
-    /// and no other live access path ([`HiveSlot`], [`HiveBox`], `*mut T`) to
-    /// it may exist. The bitset check cannot prove this: [`claim`](Self::claim)
-    /// sets the `used` bit *before* the slot is written, so safe code holding a
-    /// claim token can have an occupied-but-uninit slot. Pools that only use
-    /// [`get_init`](Self::get_init) (which writes before returning) trivially
-    /// satisfy this.
-    #[inline]
-    pub unsafe fn box_at(&self, index: usize) -> Option<HiveBox<'_, T, CAPACITY>> {
-        if index >= CAPACITY || !self.used.is_set(index) {
-            return None;
-        }
-        Some(HiveBox {
-            // SAFETY: `index < CAPACITY` (checked above); `ptr_at` is in-bounds.
-            slot: unsafe { NonNull::new_unchecked(self.ptr_at(index)) },
-            owner: self,
-        })
-    }
-
-    /// One-shot claim + write. Preferred entry point — no uninit window.
-    ///
-    /// Returns `None` (and does **not** consume `value`'s slot) if the hive
-    /// is full; on `None` the caller still owns `value` and must drop it.
-    #[inline]
-    pub fn get_init(&self, value: T) -> Option<NonNull<T>> {
-        Some(self.claim()?.write(value))
-    }
-
-    /// Low-level reservation. Only when [`get_init`](Self::get_init) is
-    /// insufficient — typically when the caller must interleave fallible
-    /// work between claim and commit, or perform `repr(C)` placement-new
-    /// through [`HiveSlot::addr`].
+    /// Reserves a slot to [`write`](HiveSlot::write). `None` if the hive is full.
     pub fn claim(&self) -> Option<HiveSlot<'_, T, CAPACITY>> {
         let index = self.used.find_first_unset()?;
         self.used.set(index);
-        // SAFETY: `index < CAPACITY` ⇒ in-bounds; `UnsafeCell::get` is non-null.
-        let slot = unsafe {
-            NonNull::new_unchecked(self.buffer.get().cast::<MaybeUninit<T>>().add(index))
-        };
+        let slot = NonNull::from_ref(&self.buffer[index]).cast::<MaybeUninit<T>>();
         asan::unpoison(slot.as_ptr().cast(), size_of::<T>());
         Some(HiveSlot {
             slot,
             owner: Some(self),
         })
-    }
-
-    /// Recycle a slot **without** running `T::drop`. If `value` does not point
-    /// into this hive, returns `false` and is a no-op. Use when the caller has
-    /// already moved the contents out / destructured them, or when `T` is POD
-    /// and the slot is being released on an error path before it was fully
-    /// initialized.
-    ///
-    /// # Safety
-    /// No live token ([`HiveSlot`], [`HiveBox`]) may exist for this slot — once
-    /// the `used` bit is cleared, [`claim`](Self::claim) can hand it out
-    /// again, aliasing the stale token's `DerefMut`/`Drop`.
-    pub(crate) unsafe fn put_raw(&self, value: *mut T) -> bool {
-        let Some(index) = self.index_of(value) else {
-            return false;
-        };
-        debug_assert!(self.used.is_set(index as usize));
-        asan::poison(value.cast(), size_of::<T>());
-        self.used.unset(index as usize);
-        true
     }
 
     pub fn at(&self, index: u16) -> *mut T {
@@ -311,9 +225,9 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
         ret
     }
 
-    pub fn index_of(&self, value: *const T) -> Option<u32> {
+    fn index_of(&self, value: *const T) -> Option<u32> {
         asan::assert_unpoisoned(value.cast::<u8>());
-        let start = self.buffer.get().cast::<T>();
+        let start = self.buffer.as_ptr().cast::<T>();
         // One-past-the-end pointer of `buffer`; `wrapping_add` is sound for
         // the in-allocation offset and matches `add` exactly here.
         let end = start.wrapping_add(CAPACITY);
@@ -347,9 +261,7 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
 
         // Several `T` carry owned heap data (e.g. `NumberScope.name_counts:
         // StringHashMap`, `NetworkTask.url_buf: Box<[u8]>`); drop the slot
-        // before recycling so the put/get cycle does not leak it. Callers that
-        // pre-clean fields (`PooledSocket::release_parked_refs`) leave only
-        // trivially-droppable residuals, so this is idempotent for them.
+        // before recycling so the put/get cycle does not leak it.
         // SAFETY: caller contract — `value` is a fully-initialized `T` in `buffer`.
         unsafe { core::ptr::drop_in_place(value) };
         asan::poison(value.cast(), size_of::<T>());
@@ -368,10 +280,9 @@ impl<T, const CAPACITY: usize> Drop for HiveArray<T, CAPACITY> {
             while let Some(index) = iter.next() {
                 let slot = self.ptr_at(index);
                 self.used.unset(index);
-                // SAFETY: `get_init` sets `used` and writes the slot in one `&self`
-                // call, and `claim()` hands out a `HiveSlot<'_>` that borrows the pool
+                // SAFETY: `claim()` hands out a `HiveSlot<'_>` that borrows the pool
                 // (its Drop unsets the bit if never written). Whoever forgets the token
-                // instead (`assume_init`, `ManuallyDrop`) has written the slot. So by the
+                // instead (`write`, `ManuallyDrop`) has written the slot. So by the
                 // time `&mut self` is obtainable every `used` slot is fully initialized.
                 unsafe { core::ptr::drop_in_place(slot) };
                 asan::poison(slot.cast(), size_of::<T>());
@@ -395,8 +306,7 @@ impl<T, const CAPACITY: usize> Drop for HiveArray<T, CAPACITY> {
 ///
 /// `HiveSlot` encodes the invariant **"a `used` slot is always fully
 /// initialized"** in the type system: you cannot obtain the stable
-/// initialized `*mut T` without going through [`write`](Self::write) (or the
-/// `unsafe` [`assume_init`](Self::assume_init) escape hatch). If the token is
+/// initialized `*mut T` without going through [`write`](Self::write). If the token is
 /// dropped (early return, `?`, panic) the slot is released **without** running
 /// `T::drop` — it was never written.
 ///
@@ -409,7 +319,7 @@ pub struct HiveSlot<'h, T, const CAPACITY: usize> {
 
 impl<'h, T, const CAPACITY: usize> HiveSlot<'h, T, CAPACITY> {
     /// Stable address of the slot. Safe to capture (e.g. register as a
-    /// libuv/uws user-data pointer) **before** [`write`](Self::write), as long
+    /// uws user-data pointer) **before** [`write`](Self::write), as long
     /// as nothing dereferences it until after `write()`.
     #[inline]
     pub fn addr(&self) -> NonNull<T> {
@@ -427,19 +337,6 @@ impl<'h, T, const CAPACITY: usize> HiveSlot<'h, T, CAPACITY> {
         // the `UnsafeCell` tag alive for callers holding sibling slot pointers.
         unsafe { p.as_ptr().write(value) };
         p
-    }
-
-    /// Caller has fully initialized the slot by writing through
-    /// [`addr`](Self::addr). Consumes the token.
-    ///
-    /// # Safety
-    /// Every field of `T` must be initialized, including padding-adjacent
-    /// niches (enum discriminants, `NonNull`, `Box`, `&`). Calling this on a
-    /// partially-written slot is the exact UB this type exists to prevent.
-    #[inline]
-    pub unsafe fn assume_init(self) -> NonNull<T> {
-        let this = ManuallyDrop::new(self);
-        this.slot.cast::<T>()
     }
 }
 
@@ -461,58 +358,6 @@ impl<T, const CAPACITY: usize> Drop for HiveSlot<'_, T, CAPACITY> {
             // in `Fallback::claim` and has not been freed.
             drop(unsafe { Box::from_raw(self.slot.as_ptr()) });
         }
-    }
-}
-
-/// Single-owner handle to an initialized [`HiveArray`] slot. `Box<T>`-shaped:
-/// `Drop` returns the slot to the pool, [`into_inner`](Self::into_inner)
-/// extracts the value. Single-owner (no `Clone`), so [`DerefMut`] is sound.
-///
-/// For pools whose tokens cross an opaque round-trip as a slot *index* (e.g.
-/// the c-ares callback context in `dns_jsc`), store
-/// [`HiveArray::index_of`] and recover via [`HiveArray::box_at`].
-pub struct HiveBox<'a, T, const CAPACITY: usize> {
-    slot: NonNull<T>,
-    owner: &'a HiveArray<T, CAPACITY>,
-}
-
-impl<'a, T, const CAPACITY: usize> HiveBox<'a, T, CAPACITY> {
-    /// Extract the value, freeing the slot.
-    #[inline]
-    pub fn into_inner(self) -> T {
-        let this = ManuallyDrop::new(self);
-        // SAFETY: `slot` is a fully-initialized `T` exclusively owned by this box.
-        let value = unsafe { core::ptr::read(this.slot.as_ptr()) };
-        // SAFETY: `this` is being consumed — no other token for this slot exists.
-        unsafe { this.owner.put_raw(this.slot.as_ptr()) };
-        value
-    }
-}
-
-impl<T, const CAPACITY: usize> Deref for HiveBox<'_, T, CAPACITY> {
-    type Target = T;
-    #[inline]
-    fn deref(&self) -> &T {
-        // SAFETY: `slot` is a fully-initialized, exclusively-owned `T`.
-        unsafe { self.slot.as_ref() }
-    }
-}
-
-impl<T, const CAPACITY: usize> core::ops::DerefMut for HiveBox<'_, T, CAPACITY> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: `slot` is a fully-initialized, exclusively-owned `T`; no
-        // `Clone` impl, so this is the only `&mut` access path.
-        unsafe { self.slot.as_mut() }
-    }
-}
-
-impl<T, const CAPACITY: usize> Drop for HiveBox<'_, T, CAPACITY> {
-    #[inline]
-    fn drop(&mut self) {
-        // SAFETY: `slot` is a fully-initialized `T` owned by this box; `put`
-        // drops it in place and frees the slot.
-        unsafe { self.owner.put(self.slot.as_ptr()) };
     }
 }
 
@@ -563,9 +408,14 @@ impl<T, const CAPACITY: usize> Fallback<T, CAPACITY> {
         // `Self`, and valid for writes of `size_of::<Self>()` bytes.
         unsafe { Self::init_in_place(boxed.as_mut_ptr()) };
         // SAFETY: `init_in_place` fully initialized `hive.used`; `hive.buffer`
-        // is `[MaybeUninit<T>; CAPACITY]`, for which uninitialized bytes are a
+        // is `[UnsafeCell<MaybeUninit<T>>; CAPACITY]`, for which uninitialized bytes are a
         // valid representation. Every field of `Self` is therefore valid.
         unsafe { boxed.assume_init() }
+    }
+
+    /// Whether a slot of the inline hive is claimed.
+    pub fn is_in_use(&self) -> bool {
+        self.hive.used.iter_set().next().is_some()
     }
 
     /// One-shot claim + write. Preferred entry point — no uninit window.
@@ -688,8 +538,7 @@ impl<T, const CAPACITY: usize> HiveRef<T, CAPACITY> {
 }
 
 /// Owning handle to a refcounted [`HiveRef`] pool slot. `Clone` increments,
-/// `Drop` decrements and recycles when the count hits zero. Cross FFI with
-/// [`as_ptr`](Self::as_ptr) / [`from_raw`](Self::from_raw), like `Rc`/`Box`.
+/// `Drop` decrements and recycles when the count hits zero.
 pub struct HiveRefHandle<T, const CAP: usize> {
     ptr: NonNull<HiveRef<T, CAP>>,
 }
@@ -713,18 +562,6 @@ impl<T, const CAP: usize> HiveRefHandle<T, CAP> {
         let ptr = unsafe { HiveRef::init(value, pool) };
         Self {
             ptr: NonNull::new(ptr).expect("Fallback::get_init returned null"),
-        }
-    }
-
-    /// Reclaim ownership of a `+1` ref previously leaked as a raw pointer
-    /// (e.g. via [`as_ptr`](Self::as_ptr) + `mem::forget`).
-    ///
-    /// # Safety
-    /// `ptr` must be a live slot whose `+1` has not already been released.
-    #[inline]
-    pub unsafe fn from_raw(ptr: *mut HiveRef<T, CAP>) -> Self {
-        Self {
-            ptr: NonNull::new(ptr).expect("HiveRefHandle::from_raw(null)"),
         }
     }
 
@@ -788,17 +625,11 @@ mod tests {
         assert_eq!(drops.get(), 0);
 
         // write() commits and put() drops.
-        let p = a.get_init(mk(7)).unwrap();
+        let p = a.claim().unwrap().write(mk(7));
         assert!(a.used.is_set(0));
         assert_eq!(drops.get(), 0);
         // SAFETY: `p` is a fully-initialized hive slot.
         unsafe { a.put(p.as_ptr()) };
-        assert_eq!(drops.get(), 1);
-
-        // put_raw() does not drop.
-        let p = a.get_init(mk(8)).unwrap();
-        // SAFETY: `p` is the only token for its slot.
-        assert!(unsafe { a.put_raw(p.as_ptr()) });
         assert_eq!(drops.get(), 1);
 
         // Fallback heap path: dropped token deallocates without Drop.
@@ -811,8 +642,8 @@ mod tests {
         assert_eq!(drops.get(), 2);
 
         // Dropping the pool itself drops every still-occupied slot.
-        a.get_init(mk(10)).unwrap();
-        a.get_init(mk(11)).unwrap();
+        a.claim().unwrap().write(mk(10));
+        a.claim().unwrap().write(mk(11));
         assert_eq!(drops.get(), 2);
         drop(a);
         assert_eq!(drops.get(), 4);
@@ -832,14 +663,14 @@ mod tests {
             assert_eq!(*p.as_ptr(), [30, 40]);
         }
         // SAFETY: `p` is the only token for its slot.
-        assert!(unsafe { a.put_raw(p.as_ptr()) });
+        assert!(unsafe { a.put(p.as_ptr()) });
     }
 
     #[test]
     fn at_returns_claimed_slot() {
         let a = HiveArray::<u64, 4>::init();
-        let p0 = a.get_init(100).unwrap();
-        let p1 = a.get_init(200).unwrap();
+        let p0 = a.claim().unwrap().write(100);
+        let p1 = a.claim().unwrap().write(200);
         assert_eq!(a.at(0), p0.as_ptr());
         assert_eq!(a.at(1), p1.as_ptr());
         assert_eq!(a.ptr_at(0), p0.as_ptr());
@@ -850,9 +681,9 @@ mod tests {
             assert_eq!(*a.at(1), 200);
         }
         // SAFETY: only token for its slot.
-        assert!(unsafe { a.put_raw(p0.as_ptr()) });
+        assert!(unsafe { a.put(p0.as_ptr()) });
         // SAFETY: only token for its slot.
-        assert!(unsafe { a.put_raw(p1.as_ptr()) });
+        assert!(unsafe { a.put(p1.as_ptr()) });
     }
 
     #[test]
@@ -1071,20 +902,19 @@ mod tests {
     #[test]
     fn hive_bitset_iteration() {
         let a = HiveArray::<u8, 8>::init();
-        assert_eq!(a.used.find_first_set(), None);
+        assert_eq!(a.used.iter_set().next(), None);
         assert_eq!(a.used.find_first_unset(), Some(0));
 
         // Claim slots 0..3, then free 0 and 2 so the set is {1, 3}.
-        let s0 = a.get_init(0).unwrap();
-        let _s1 = a.get_init(1).unwrap();
-        let s2 = a.get_init(2).unwrap();
-        let _s3 = a.get_init(3).unwrap();
+        let s0 = a.claim().unwrap().write(0);
+        let _s1 = a.claim().unwrap().write(1);
+        let s2 = a.claim().unwrap().write(2);
+        let _s3 = a.claim().unwrap().write(3);
         // SAFETY: only token for its slot.
-        assert!(unsafe { a.put_raw(s0.as_ptr()) });
+        assert!(unsafe { a.put(s0.as_ptr()) });
         // SAFETY: only token for its slot.
-        assert!(unsafe { a.put_raw(s2.as_ptr()) });
+        assert!(unsafe { a.put(s2.as_ptr()) });
 
-        assert_eq!(a.used.find_first_set(), Some(1));
         assert_eq!(a.used.find_first_unset(), Some(0));
 
         let mut it = a.used.iter_set();
@@ -1106,67 +936,12 @@ mod tests {
         unsafe {
             HiveArray::init_in_place(a.as_mut_ptr());
             let a = &*a.as_ptr();
-            assert_eq!(a.used.find_first_set(), None);
-            let p = a.get_init(7).unwrap();
+            assert_eq!(a.used.iter_set().next(), None);
+            let p = a.claim().unwrap().write(7);
             assert_eq!(*p.as_ptr(), 7);
             // `p` is the only token for its slot; already inside the outer
             // `unsafe` block.
-            assert!(a.put_raw(p.as_ptr()));
+            assert!(a.put(p.as_ptr()));
         }
-    }
-
-    #[test]
-    fn hive_box_lifecycle() {
-        let drops = core::cell::Cell::new(0u32);
-        let mk = |v| Tracked { v, drops: &drops };
-
-        let pool = HiveArray::<Tracked, 4>::init();
-        fn box_for<'p, 'c>(
-            pool: &'p HiveArray<Tracked<'c>, 4>,
-            p: NonNull<Tracked<'c>>,
-        ) -> (usize, HiveBox<'p, Tracked<'c>, 4>) {
-            let i = pool.index_of(p.as_ptr()).unwrap() as usize;
-            // SAFETY: `p` was just returned by `get_init`; no other access path.
-            (i, unsafe { pool.box_at(i) }.unwrap())
-        }
-
-        // box_at → Deref/DerefMut → Drop returns the slot, drops T.
-        {
-            let (i, mut b) = box_for(&pool, pool.get_init(mk(1)).unwrap());
-            assert_eq!(b.v, 1);
-            b.v = 11;
-            assert_eq!(b.v, 11);
-            assert!(pool.used.is_set(i));
-        }
-        assert_eq!(drops.get(), 1);
-        assert!(!pool.used.is_set(0));
-
-        // box_at → into_inner extracts T without running its Drop.
-        let (i, b) = box_for(&pool, pool.get_init(mk(2)).unwrap());
-        let val = b.into_inner();
-        assert_eq!(val.v, 2);
-        assert_eq!(drops.get(), 1);
-        assert!(!pool.used.is_set(i));
-        drop(val);
-        assert_eq!(drops.get(), 2);
-
-        // Claim → store index → recover via box_at — the dns.rs pattern.
-        let p0 = pool.get_init(mk(10)).unwrap();
-        let p1 = pool.get_init(mk(20)).unwrap();
-        let (i0, i1) = (
-            pool.index_of(p0.as_ptr()).unwrap() as usize,
-            pool.index_of(p1.as_ptr()).unwrap() as usize,
-        );
-        // SAFETY: `i0`/`i1` were claimed above; no other access path.
-        let v1 = unsafe { pool.box_at(i1) }.unwrap().into_inner();
-        let v0 = unsafe { pool.box_at(i0) }.unwrap().into_inner();
-        assert_eq!(v0.v, 10);
-        assert_eq!(v1.v, 20);
-        assert!(!pool.used.is_set(i0));
-        assert!(!pool.used.is_set(i1));
-        // Stale index: bit was unset by `into_inner()`, second recovery is `None`.
-        // SAFETY: stale/OOB indices are caught at runtime — `None`, not UB.
-        assert!(unsafe { pool.box_at(i0) }.is_none());
-        assert!(unsafe { pool.box_at(999) }.is_none());
     }
 }

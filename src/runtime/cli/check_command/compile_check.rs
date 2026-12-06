@@ -2,8 +2,9 @@ use core::num::NonZeroU32;
 
 use bstr::BStr;
 use bun_aot::report;
+use bun_aot::report::build_rows::{format_line_count, format_rate, format_untyped_files};
 use bun_core::{Global, Output};
-use bun_options_types::aot_options::{AotOptions, ExplainSet};
+use bun_options_types::aot_options::{AotOptions, DependencyTypeErrors, ExplainSet};
 use bun_options_types::context::ContextData;
 use bun_options_types::schema::api;
 use bun_sema::util::SharedSort;
@@ -12,7 +13,7 @@ use bun_sema_driver::{CommandLine, CompilerOption};
 
 use super::{Destination, Options, style_for, usage_error, working_directory};
 use crate::cli::compile_command::{
-    self, CompileFailure, CompileOutcome, CompileProduct, RequestOrigin,
+    self, CompileFailure, CompileOutcome, CompileProduct, RequestOrigin, time_since_start,
 };
 use crate::cli::{arguments, compile_options, run_compiled};
 
@@ -52,13 +53,12 @@ pub(super) fn check_arguments(command_line: &CommandLine) {
     }
 }
 
-pub(super) fn exec(options: &Options) -> ! {
-    let ctx = crate::cli::command::get();
+pub(super) fn exec(ctx: &mut ContextData, options: &Options) -> ! {
     let cwd = working_directory();
     set_compile_context(ctx, options, &cwd);
     match compile_command::compile_from_context(ctx, CompileProduct::ReportsOnly) {
         Err(error) => {
-            compile_command::print_log(ctx.log_ref());
+            compile_command::print_log(ctx.log);
             Output::err_generic("{}", (error.name(),));
             Global::exit(1);
         }
@@ -110,6 +110,10 @@ fn set_compile_context(ctx: &mut ContextData, options: &Options, cwd: &[u8]) {
         explain,
         thread_count: NonZeroU32::new(u32::try_from(options.threads).unwrap_or(u32::MAX)),
         looks_for_type_errors: true,
+        dependency_type_errors: match options.all {
+            true => DependencyTypeErrors::Listed,
+            false => DependencyTypeErrors::Counted,
+        },
         ..Default::default()
     };
     aot.code_generation_from_strings =
@@ -130,19 +134,19 @@ fn report_compile_check(
         Err(files_checked) => *files_checked,
     };
     let outcome = outcome.ok();
-    let log = ctx.log_ref();
+    let log = ctx.log;
     let mut out = Vec::new();
     match style_for(cwd, options.pretty, Destination::stdout(), false).layout {
-        Layout::Plain => {
-            for message in &log.msgs {
+        Layout::Plain => log.msgs.with_taken(|msgs| {
+            for message in msgs {
                 write_plain_message(&mut out, message.kind, &message.data, cwd, b"");
                 for note in message.notes.iter() {
                     write_plain_message(&mut out, bun_ast::Kind::Note, note, cwd, b"  ");
                 }
             }
-        }
+        }),
         Layout::Pretty | Layout::Agent => {
-            let stdout = std::ptr::from_mut::<bun_core::io::Writer>(Output::writer());
+            let stdout = Output::writer();
             let _ = log.print(stdout);
         }
     }
@@ -150,17 +154,23 @@ fn report_compile_check(
         report::write_lines(&outcome.report_messages, true, &mut out);
     }
     let _ = Output::writer().write_all(&out);
-    if log.errors > 0 {
+    if log.has_errors() {
         bun_core::pretty_errorln!("{}", BStr::new(&errors_line(log, files_checked)));
     } else if let Some(outcome) = &outcome {
-        let files = format::plural(outcome.module_count as usize, b"file", b"files");
-        let note = &outcome.untyped_note;
-        let separator = if note.is_empty() { "" } else { ", " };
+        let clean_files =
+            u64::from(outcome.module_count) - outcome.unverified_dependency_file_count;
+        let files = format::plural(clean_files as usize, b"file", b"files");
+        let whole_check = time_since_start(bun_core::time::nano_timestamp());
+        let counts = [
+            Some(format_line_count(outcome.line_count)),
+            format_rate(outcome.line_count, whole_check),
+            format_untyped_files(outcome.untyped_file_count),
+        ];
+        let counts: Vec<String> = counts.into_iter().flatten().collect();
         bun_core::pretty_errorln!(
-            "<green>✓<r> No type errors in {}{}{}",
+            "<green>✓<r> No type errors in {}, {}",
             files,
-            separator,
-            BStr::new(note)
+            counts.join(", ")
         );
     } else {
         Output::err_generic("the build failed", ());
@@ -169,9 +179,7 @@ fn report_compile_check(
     if let Some(outcome) = outcome {
         let mut lines = Vec::new();
         report::write_lines(&outcome.report_messages, false, &mut lines);
-        let mut report_log = bun_ast::Log::init();
-        report::add_messages_to_log(outcome.report_messages, &mut report_log);
-        compile_command::print_report_log(report_log);
+        compile_command::print_report_messages(outcome.report_messages);
         lines.extend_from_slice(&outcome.summary);
         let _ = Output::error_writer().write_all(&lines);
     }
@@ -181,22 +189,28 @@ fn report_compile_check(
 
 /// The last line of plain `bun check`: sema/driver/format.rs.
 fn errors_line(log: &bun_ast::Log, files_checked: u32) -> Vec<u8> {
-    let errors = log
-        .msgs
-        .iter()
-        .filter(|message| message.kind == bun_ast::Kind::Err);
-    let mut files: Vec<&[u8]> = errors
-        .filter_map(|message| message.data.location.as_ref())
-        .map(|location| &location.file[..])
-        .collect();
-    files.shared_sort_unstable();
-    files.dedup();
+    let file_count = log.msgs.with_taken(|msgs| {
+        let errors = msgs
+            .iter()
+            .filter(|message| message.kind == bun_ast::Kind::Err);
+        let mut files: Vec<&[u8]> = errors
+            .filter_map(|message| message.data.location.as_ref())
+            .map(|location| &location.file[..])
+            .collect();
+        files.shared_sort_unstable();
+        files.dedup();
+        files.len()
+    });
 
     let mut line = b"Found ".to_vec();
-    line.extend_from_slice(&format::plural(log.errors as usize, b"error", b"errors"));
-    if !files.is_empty() {
+    line.extend_from_slice(&format::plural(
+        log.errors.get() as usize,
+        b"error",
+        b"errors",
+    ));
+    if file_count > 0 {
         line.extend_from_slice(b" in ");
-        line.extend_from_slice(&format::plural(files.len(), b"file", b"files"));
+        line.extend_from_slice(&format::plural(file_count, b"file", b"files"));
     }
     if files_checked > 0 {
         line.extend_from_slice(b", checked ");
@@ -213,6 +227,7 @@ fn write_plain_message(
     indent: &[u8],
 ) {
     use bun_ast::Kind;
+    use bun_core::fmt::{escape_control_chars, escape_control_chars_multiline};
     use std::io::Write;
     let label: &[u8] = match kind {
         Kind::Err => b"error ",
@@ -223,13 +238,10 @@ fn write_plain_message(
     out.extend_from_slice(indent);
     if let Some(location) = data.location.as_ref().filter(|it| it.line > 0) {
         let file: &[u8] = &location.file;
-        out.extend_from_slice(match bun_paths::is_absolute(file) {
-            true => bun_paths::resolve_path::relative(cwd, file),
-            false => file,
-        });
-        let _ = write!(out, "({},{}): ", location.line, location.column);
+        let relative = bun_paths::is_absolute(file).then(|| bun_paths::Path::relative(cwd, file));
+        let file = escape_control_chars(relative.as_ref().map_or(file, |it| it.as_bytes()));
+        let _ = write!(out, "{file}({},{}): ", location.line, location.column);
     }
     out.extend_from_slice(label);
-    out.extend_from_slice(&data.text);
-    out.push(b'\n');
+    let _ = writeln!(out, "{}", escape_control_chars_multiline(&data.text));
 }

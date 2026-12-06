@@ -41,6 +41,7 @@ const fn code_file(path: &'static str) -> CodeFile<'static> {
     CodeFile {
         path: path.as_bytes(),
         host_module: None,
+        required: None,
     }
 }
 

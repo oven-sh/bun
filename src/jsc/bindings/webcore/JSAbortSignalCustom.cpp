@@ -25,14 +25,13 @@
 
 #include "config.h"
 #include "JSDOMWrapper.h"
-#include <wtf/NeverDestroyed.h>
 #include "JSAbortSignal.h"
 
 namespace WebCore {
 
-bool JSAbortSignalOwner::isReachableFromOpaqueRoots(JSC::Handle<JSC::Unknown> handle, void*, JSC::AbstractSlotVisitor& visitor, ASCIILiteral* reason)
+bool JSAbortSignal::isReachableFromOpaqueRoots(JSC::AbstractSlotVisitor& visitor, ASCIILiteral* reason) const
 {
-    auto& abortSignal = uncheckedDowncast<JSAbortSignal>(handle.slot()->asCell())->wrapped();
+    auto& abortSignal = wrapped();
     if (abortSignal.isFiringEventListeners()) {
         if (reason) [[unlikely]]
             *reason = "EventTarget firing event listeners"_s;
@@ -49,7 +48,7 @@ bool JSAbortSignalOwner::isReachableFromOpaqueRoots(JSC::Handle<JSC::Unknown> ha
         if (abortSignal.hasAbortEventListener()) {
             if (abortSignal.isDependent()) {
                 // This runs on GC marker threads, so it must not mutate the signal:
-                // sourceSignals().isEmptyIgnoringNullReferences() prunes dead entries.
+                // sourceSignals().computeIsEmpty() clears a set of dead entries.
                 if (abortSignal.hasAliveSourceSignals()) {
                     if (reason) [[unlikely]]
                         *reason = "Has Source Signals And Abort Event Listener"_s;

@@ -230,7 +230,21 @@ impl<'p, 's> Checker<'p, 's> {
     /// The type of `sym` as a value.
     #[inline]
     pub fn type_of_symbol(&mut self, sym: Sym) -> TypeId {
+        let snapshot = match self.task.view() {
+            Some(view) if self.task.file != Some(sym.file) => {
+                view.snapshot_without_hidden_commits(sym.file)
+            }
+            _ => None,
+        };
+        if let Some(snapshot) = snapshot
+            && let Some(known) = self.recent_symbol_types.get(sym, snapshot)
+        {
+            return known;
+        }
         if let Some(known) = self.p.symbol_types.get(&self.task, &sym) {
+            if let Some(snapshot) = snapshot {
+                self.recent_symbol_types.put(sym, snapshot, known);
+            }
             return known;
         }
         self.resolve_type_of_symbol(sym)
@@ -407,11 +421,20 @@ impl<'p, 's> Checker<'p, 's> {
             // assigned.
             Ok(stored) if table_flags.contains(SymFlags::ENUM_MEMBER) => {
                 self.p.symbol_types.rewrite(&self.task, sym, ty, stored);
+                self.recent_symbol_types.forget(sym);
             }
             Ok(stored) => {
-                self.p.symbol_types.insert(&self.task, sym, ty, stored);
+                if self.p.symbol_types.insert(&self.task, sym, ty, stored) != ty {
+                    self.note_unassigned_type();
+                }
             }
-            Err(open) => self.cache_provisionally(Query::Symbol(sym), u64::from(ty.0), open),
+            Err(open) => {
+                self.cache_provisionally(Query::Symbol(sym), u64::from(ty.0), open);
+                let assigned = self.p.symbol_types.get(&self.task, &sym);
+                if assigned.is_some_and(|assigned| assigned != ty) {
+                    self.note_unassigned_type();
+                }
+            }
         }
         ty
     }
@@ -869,7 +892,7 @@ impl<'p, 's> Checker<'p, 's> {
             if self.files().is_shorthand_ambient_module_symbol(sym) {
                 return TypeId::ANY;
             }
-            if self.p.aot_symbols().is_bun_module_without_values(sym) {
+            if self.p.aot_symbols.is_bun_module_without_values(sym) {
                 return TypeId::ANY;
             }
             return self.intern(TypeData::Anon {
@@ -2298,7 +2321,8 @@ impl<'p, 's> Checker<'p, 's> {
         let result = Prop {
             name: prop.name,
             // `createSymbolWithType`
-            flags: PropFlags::OPTIONAL | (prop.flags & PropFlags::READONLY),
+            flags: PropFlags::OPTIONAL
+                | prop.flags & (PropFlags::READONLY | PropFlags::ACCESSOR | PropFlags::WRITE_ONLY),
             source: Self::copy_of(missing, &[prop], true, self.arena),
             mapper: MapperId::IDENTITY,
             name_type: self.name_type_of_copy(TypeId::UNRESOLVED, prop),
@@ -2856,6 +2880,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.taint_from(pushed_at);
             }
             let quick = self.quick_type_of_expr(file, e);
+            self.check_callee_in_flow_loop(file, e);
             self.quick_initializers.pop();
             let _ = self.leave(Query::Expr(file, e));
             if let Some(quick) = quick {
@@ -2873,9 +2898,29 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             self.type_of_expr(file, e)
         };
+        let mode_of_check = match self.is_rechecking() {
+            true => check_mode,
+            false => self.mode_of_recheck,
+        };
+        let mode_outside = std::mem::replace(&mut self.mode_of_recheck, mode_of_check);
         self.check_expression_in_flow_loop(file, e);
+        self.mode_of_recheck = mode_outside;
         self.type_only_node = outside;
         ty
+    }
+
+    /// `getQuickTypeOfExpression` checks the callee of `e`.
+    fn check_callee_in_flow_loop(&mut self, file: FileId, e: ExprId) {
+        let hir = self.hir(file);
+        match hir[e].kind {
+            ExprKind::Await(awaited) => self.check_callee_in_flow_loop(file, awaited),
+            ExprKind::Call(call) | ExprKind::New(call)
+                if !matches!(hir[hir[call].callee].kind, ExprKind::Super) =>
+            {
+                self.check_expression_in_flow_loop(file, hir[call].callee);
+            }
+            _ => {}
+        }
     }
 
     /// Call after `type_of_expr(e)`. tsgo's `checkExpression` is the whole check of `e`, and nothing it reports is
@@ -3571,6 +3616,7 @@ impl<'p, 's> Checker<'p, 's> {
         // Which properties go into the rest, and the names of the others.
         let (mut rest_indexes, mut excluded_keys): (Vec<usize>, Vec<TypeId>) =
             (Vec::new(), Vec::new());
+        let omitted_names: crate::util::FxHashSet<Atom> = omitted.iter().copied().collect();
         if let Some(members) = &members {
             for (i, prop) in members.shape().props.iter().enumerate() {
                 // `getLiteralTypeFromProperty`: a property that isn't public, or is named `#name`,
@@ -3584,7 +3630,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let Some(key) = self.key_type_of_prop(apparent, prop) else {
                     continue;
                 };
-                let is_omitted = omitted.contains(&prop.name)
+                let is_omitted = omitted_names.contains(&prop.name)
                     || !omitted_keys.is_never() && self.is_assignable(key, omitted_keys);
                 if !is_omitted && self.is_spreadable_property(prop) {
                     rest_indexes.push(i);
@@ -4015,11 +4061,12 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `anyType` for `isResolvingReturnTypeOfSignature`. If a comparison is waiting for a return type, it is still in
     /// progress, and `r.relation.set` stores its result over the result of this one. `relations` retains the first
-    /// entry, so this one isn't stored.
+    /// entry, so this one isn't stored there. See `keep_any_return_comparison`.
     #[cold]
     fn any_for_return_type_in_resolution(&mut self) -> TypeId {
         let height = self.stack.len();
         if self.non_circular_returns.iter().any(|&at| at < height) {
+            self.any_returns_in_resolution += 1;
             self.mark_tainted_from(self.frames.len());
         }
         TypeId::ANY

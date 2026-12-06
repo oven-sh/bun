@@ -679,36 +679,39 @@ static PACK_PARAMS: ParamTable = &[
     ],
 ];
 
-static PUBLISH_PARAMS: ParamTable = &[
+static PUBLISH_PARAMS: ParamTable = &[SHARED_PARAMS, PUBLISH_ONLY_PARAMS];
+
+static STAGE_PUBLISH_PARAMS: ParamTable = &[
     SHARED_PARAMS,
-    &[
-        clap::param!("<POS> ...                              Package tarball to publish"),
-        clap::param!("--access <STR>                         Set access level for scoped packages"),
-        clap::param!(
-            "--tag <STR>                            Tag the release. Default is \"latest\""
-        ),
-        clap::param!(
-            "--otp <STR>                            Provide a one-time password for authentication"
-        ),
-        clap::param!(
-            "--auth-type <STR>                      Specify the type of one-time password authentication (default is 'web')"
-        ),
-        clap::param!(
-            "--gzip-level <STR>                     Specify a custom compression level for gzip. Default is 9."
-        ),
-        clap::param!(
-            "--tolerate-republish                   Don't exit with code 1 when republishing over an existing version number"
-        ),
-        clap::param!(
-            "-F, --filter <STR>...                  Publish each matching workspace package"
-        ),
-        clap::param!(
-            "-r, --recursive                        Publish every workspace package whose version is not on the registry"
-        ),
-        clap::param!("--provenance <STR>?"),
-        clap::param!("--no-provenance"),
-        clap::param!("--provenance-file <STR>"),
-    ],
+    PUBLISH_ONLY_PARAMS,
+    &[clap::param!(
+        "--no-script                            Stage the package even if the project has a \"stage\" script"
+    )],
+];
+
+const PUBLISH_ONLY_PARAMS: &[ParamType] = &[
+    clap::param!("<POS> ...                              Package tarball to publish"),
+    clap::param!("--access <STR>                         Set access level for scoped packages"),
+    clap::param!("--tag <STR>                            Tag the release. Default is \"latest\""),
+    clap::param!(
+        "--otp <STR>                            Provide a one-time password for authentication"
+    ),
+    clap::param!(
+        "--auth-type <STR>                      Specify the type of one-time password authentication (default is 'web')"
+    ),
+    clap::param!(
+        "--gzip-level <STR>                     Specify a custom compression level for gzip. Default is 9."
+    ),
+    clap::param!(
+        "--tolerate-republish                   Don't exit with code 1 when republishing over an existing version number"
+    ),
+    clap::param!("-F, --filter <STR>...                  Publish each matching workspace package"),
+    clap::param!(
+        "-r, --recursive                        Publish every workspace package whose version is not on the registry"
+    ),
+    clap::param!("--provenance <STR>?"),
+    clap::param!("--no-provenance"),
+    clap::param!("--provenance-file <STR>"),
 ];
 
 static WHY_PARAMS: ParamTable = &[
@@ -1402,6 +1405,36 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
         Output::flush();
     }
 
+    /// The help of `bun stage publish`, which is `Subcommand::Publish` too.
+    fn print_stage_publish_help() {
+        pretty_help(
+            r"
+<b>Usage<r>: <b><green>bun stage publish<r> <cyan>[flags]<r> <blue>[dist]<r>
+
+  Stage a package on the npm registry. It is not public until a maintainer approves it with 2FA.
+
+<b>Flags:<r>",
+        );
+        clap::simple_help(&STAGE_PUBLISH_PARAMS.concat());
+        pretty_help(
+            r"
+
+<b>Examples:<r>
+  <d>Stage the current package.<r>
+  <b><green>bun stage publish<r>
+
+  <d>Stage a pre-existing package tarball with tag 'next'.<r>
+  <b><green>bun stage publish<r> <cyan>--tag next<r> <blue>./path/to/tarball.tgz<r>
+
+  <d>Stage every workspace package that is not on the registry yet, dependencies first.<r>
+  <b><green>bun stage publish<r> <cyan>--recursive<r>
+
+Full documentation is available at <magenta>https://bun.com/docs/pm/cli/publish#bun-stage-publish<r>.
+",
+        );
+        Output::flush();
+    }
+
     /// `bun run` runs `bun x` where a script says `npx`, so `bunx` skips the flags of the other
     /// package managers, and Bun's own flags without a value. Returns `None` if `arg` is neither.
     /// Otherwise returns whether `next`, the argument after `arg`, is its value.
@@ -1451,9 +1484,26 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
     }
 
     pub fn parse(subcommand: Subcommand) -> Result<CommandLineArguments, crate::Error> {
+        Self::parse_as(subcommand, Options::PublishKind::Direct)
+    }
+
+    /// `bun publish`, or `bun stage publish`, which has `--no-script` too.
+    pub fn parse_publish(kind: Options::PublishKind) -> Result<CommandLineArguments, crate::Error> {
+        Self::parse_as(Subcommand::Publish, kind)
+    }
+
+    fn parse_as(
+        subcommand: Subcommand,
+        publish_kind: Options::PublishKind,
+    ) -> Result<CommandLineArguments, crate::Error> {
         Output::set_is_verbose(Output::is_verbose());
         crate::bin::Linker::ensure_umask();
 
+        let stages = publish_kind == Options::PublishKind::Staged;
+        let print_help = || match stages {
+            true => Self::print_stage_publish_help(),
+            false => Self::print_help(subcommand),
+        };
         let table: ParamTable = match subcommand {
             Subcommand::Install => INSTALL_PARAMS,
             Subcommand::Update => UPDATE_PARAMS,
@@ -1466,6 +1516,7 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
             Subcommand::PatchCommit => PATCH_COMMIT_PARAMS,
             Subcommand::Outdated => OUTDATED_PARAMS,
             Subcommand::Pack => PACK_PARAMS,
+            Subcommand::Publish if stages => STAGE_PUBLISH_PARAMS,
             Subcommand::Publish => PUBLISH_PARAMS,
             Subcommand::Why => WHY_PARAMS,
             Subcommand::Dedupe => DEDUPE_PARAMS,
@@ -1541,22 +1592,31 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
             }
             Err(err) => {
                 if let (clap::Error::InvalidArgument, Some(flag)) = (err, diag.long()) {
-                    let command: &'static str = subcommand.into();
+                    let command: &'static str = match stages {
+                        true => publish_kind.command_name(),
+                        false => subcommand.into(),
+                    };
                     Output::err_generic(
                         "bun {} has no <b>--{}<r> flag.",
                         (command, bstr::BStr::new(flag)),
                     );
-                    bun_core::note!("Run 'bun {} --help' for more information", command);
+                    // The flag that Yarn has, and the one that reads like it.
+                    let asks_to_stage = subcommand == Subcommand::Publish && !stages;
+                    if asks_to_stage && matches!(flag, b"stage" | b"staged") {
+                        bun_core::note!("To stage a package, run <b>bun stage publish<r>");
+                    } else {
+                        bun_core::note!("Run 'bun {} --help' for more information", command);
+                    }
                     Global::exit(1);
                 }
-                Self::print_help(subcommand);
+                print_help();
                 let _ = diag.report(Output::error_writer(), err);
                 Global::exit(1);
             }
         };
 
         if args.flag(b"--help") {
-            Self::print_help(subcommand);
+            print_help();
             Global::exit(0);
         }
 
@@ -1740,6 +1800,7 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                 None => args.flag(b"--no-provenance").then_some(false),
             };
 
+            cli.publish_config.kind = publish_kind;
             cli.tolerate_republish = args.flag(b"--tolerate-republish");
             cli.recursive = args.flag(b"--recursive");
         }

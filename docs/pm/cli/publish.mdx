@@ -186,6 +186,52 @@ A setting that turns provenance off is fine. As in npm, the command line wins ov
 bun publish --no-provenance # or --provenance=false
 ```
 
+## `bun stage publish`
+
+`bun stage publish` uploads the package as a staged version, like [`npm stage publish`](https://docs.npmjs.com/cli/commands/npm-stage). The registry keeps a staged version back: nobody can install it until a maintainer approves it with two-factor authentication (2FA). The upload itself never asks for a one-time password, so a CI job can stage a release with a token that cannot publish directly.
+
+```sh terminal icon="terminal"
+bun stage publish
+```
+
+```txt
+bun stage publish v1.4.6 (367d939d)
+
+packed 203B package.json
+packed 30B index.ts
+
+Total files: 2
+...
+Registry: https://registry.npmjs.org/
+
+ + my-package@1.0.0 (staged with id 3f1c9a52-7f0e-4b6e-9d0a-2f4b8f0c1e77)
+```
+
+Approve or reject the staged version with npm 11.15 or later:
+
+```sh terminal icon="terminal"
+npm stage approve 3f1c9a52-7f0e-4b6e-9d0a-2f4b8f0c1e77
+```
+
+`bun stage publish` takes the flags and the tarball path of `bun publish`, and runs the same lifecycle scripts. These things are different:
+
+- The scripts see `npm_command=stage`.
+- The registry does not ask for a one-time password, and `bun stage publish` never prompts for one. `--otp` is still sent if you pass it.
+- `--tolerate-republish`, `--recursive` and `--filter` skip a version that is published. They cannot see a version that is only staged. The registry rejects a second upload of that version.
+- There is no `--stage` flag for `bun publish`. A version of Bun without staged publishing would ignore such a flag and publish directly.
+
+`publish` is the only `bun stage` command. Bun has no `bun stage approve`, `reject`, `list`, `view` or `download`.
+
+### If `package.json` has a `stage` script
+
+Before `bun stage publish` was a command, it ran the `stage` script of the project with the argument `publish`. It still does in a project that has a `stage` script, a `stage.ts` file or a `stage` executable in `node_modules/.bin`. Nothing is uploaded. Pass `--no-script` to stage the package in such a project:
+
+```sh terminal icon="terminal"
+bun stage publish --no-script
+```
+
+Inside the `stage` script itself, `bun stage publish` is the command: `"stage": "bun stage publish --tag next"` works.
+
 ---
 
 <Publish />

@@ -474,6 +474,7 @@ pub(crate) mod help_command {
   <b><blue>link<r>      <d>[\\<package\\>]<r>          Register or link a local npm package
   <b><blue>unlink<r>                         Unregister a local npm package
   <b><blue>publish<r>                        Publish a package to the npm registry
+  <b><blue>stage publish<r>                  Stage a package on the npm registry, to approve with 2FA
   <b><blue>patch <d>\\<pkg\\><r>                    Prepare a package for patching
   <b><blue>pm <d>\\<subcommand\\><r>                Additional package management utilities
   <b><blue>info<r>      <d>{:<16}<r>     Display package metadata from the registry
@@ -870,6 +871,9 @@ pub(crate) mod command {
                 true => Tag::AutoCommand,
                 false => Tag::FormatCommand,
             };
+        }
+        if x == RootCommandMatcher::case(b"stage") {
+            return super::script_or_command::command_of_stage();
         }
         if x == RootCommandMatcher::case(b"info") {
             return Tag::InfoCommand;

@@ -1518,6 +1518,13 @@ pub(crate) fn get_cert_error_from_no(error_no: i32) -> crate::Error {
 // These helpers centralize the unsafe deref of the `Option<NonNull<_>>`
 // fields so the state-machine bodies stay readable.
 impl<'a> HTTPClient<'a> {
+    /// The method of the request that was sent last. A redirect can change it: a 303 makes it
+    /// `GET`, and so do a 301 and a 302 after a `POST`.
+    #[inline]
+    pub fn method(&self) -> MethodRef {
+        self.method
+    }
+
     #[inline]
     /// Whether closing this socket gracefully would queue our FIN behind
     /// request-body bytes that have not yet been handed to the kernel - the

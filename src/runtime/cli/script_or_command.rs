@@ -1,4 +1,4 @@
-//! `bun check`, `bun lint`, `bun fmt` and `bun compile` ran the script of that name in `package.json` before they were commands, so where a project has such a script they still do. In that script, and in what it
+//! `bun check`, `bun lint`, `bun fmt`, `bun compile` and `bun stage publish` ran the script of that name in `package.json` (`stage` for the last) before they were commands, so where a project has such a script they still do. In that script, and in what it
 //! runs, they are the commands: `"lint": "bun lint"`. So it is with a file `lint.ts` and with
 //! `node_modules/.bin/lint`. With `--no-script` they are the commands whatever the project has.
 //! A `package.json` that names the script and can't be parsed stops `bun lint` and `bun fmt`, which can write files.
@@ -247,7 +247,7 @@ fn asks_the_command(command: &[u8], arg: &[u8]) -> bool {
         // `bun fmt` takes that for "off", and goes on to write files.
         _ if arg.ends_with(b"=false") => false,
         b"--help" | b"-h" | b"--no-script" => true,
-        b"--help-all" | b"--doctor" => command != b"check" && command != b"compile",
+        b"--help-all" | b"--doctor" => matches!(command, b"lint" | b"fmt"),
         b"--aot" => command == b"check",
         b"--library" => command == b"compile",
         b"--explain" => command == b"lint",
@@ -284,6 +284,24 @@ pub(crate) fn is_of_the_project(command: &[u8]) -> bool {
         Err(_) if is_before(&[b"--help", b"-h"]) => false,
         Err(_) if is_before(&[b"--version", b"-v", b"--revision"]) => true,
         Err(unparsable) => unparsable.stop(command),
+    }
+}
+
+/// Whether this process is asked for `bun stage publish`. `bun stage` has no other command, so any other line
+/// that starts with `stage` is for the project.
+pub(crate) fn asks_to_stage() -> bool {
+    let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
+    place_of_first_word(&args)
+        .is_some_and(|at| args[at] == b"stage" && args.get(at + 1) == Some(&&b"publish"[..]))
+}
+
+/// What `bun stage` runs: `Tag::PublishCommand` for `bun stage publish` where the project has no `stage` of its own.
+#[cold]
+#[inline(never)]
+pub(crate) fn command_of_stage() -> Tag {
+    match asks_to_stage() && !is_of_the_project(b"stage") {
+        true => Tag::PublishCommand,
+        false => Tag::AutoCommand,
     }
 }
 
@@ -523,6 +541,7 @@ fn command_of_script(name: &[u8]) -> Option<&'static [u8]> {
         b"lint" | b"prelint" | b"postlint" => Some(b"lint"),
         b"fmt" | b"prefmt" | b"postfmt" => Some(b"fmt"),
         b"compile" | b"precompile" | b"postcompile" => Some(b"compile"),
+        b"stage" | b"prestage" | b"poststage" => Some(b"stage"),
         _ => None,
     }
 }
@@ -559,10 +578,10 @@ pub(crate) fn note_package_script(env: &mut bun_dotenv::Loader, name: &[u8], dir
         }
     };
     // `name` takes the place of what another package manager has said, for what the script runs.
-    for command in [&b"check"[..], b"lint", b"fmt", b"compile"] {
-        if let Some(inherited) = package_of_inherited_script(command) {
-            note(command, &inherited);
-        }
+    if let Some(command) = env_var::npm_lifecycle_event::get().and_then(command_of_script)
+        && let Some(inherited) = package_of_inherited_script(command)
+    {
+        note(command, &inherited);
     }
     if let Some(command) = command_of_script(name) {
         note(command, dir);
@@ -574,7 +593,7 @@ pub(crate) fn note_package_script(env: &mut bun_dotenv::Loader, name: &[u8], dir
 
 /// `note_package_script` for the file or the executable `name` that `bun <name>` or `bun run <name>` starts in `cwd`.
 pub(crate) fn note_file_or_executable(env: &mut bun_dotenv::Loader, name: &[u8], cwd: &[u8]) {
-    if matches!(name, b"check" | b"lint" | b"fmt" | b"compile") {
+    if matches!(name, b"check" | b"lint" | b"fmt" | b"compile" | b"stage") {
         note_package_script(env, name, cwd);
     }
 }

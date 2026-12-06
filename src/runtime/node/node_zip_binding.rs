@@ -15,6 +15,7 @@ use bun_jsc::{
 };
 use bun_sys::{Fd, File};
 use bun_threading::Guarded;
+use bun_threading::work_pool::{self, Kind};
 use bun_zip::{
     Archive, Checksum, Compression, Compressor, Contents, Directory, EntryKind, Header, Member,
     Modified, NewEntry, PART_LEN, Problem, Progress, Reader, Sizes, Source, Sum, ZstdStream,
@@ -886,6 +887,18 @@ struct Task {
 impl JobContext for Task {
     type OffThread = Self;
     type Js = JSPromiseStrong;
+
+    fn work(task: &Self) -> work_pool::Work<'_> {
+        match &task.work {
+            Work::Open(_) | Work::Content(_, Input::File(_), _) | Work::Read(_, Input::File(_)) => {
+                work_pool::Work::Slow(Kind::Archive)
+            }
+            Work::Content(_, Input::Bytes(_), _)
+            | Work::Read(_, Input::Bytes(_))
+            | Work::Compress(..)
+            | Work::Part(_) => work_pool::Work::Fast,
+        }
+    }
 
     #[inline(never)]
     #[optimize(size)]

@@ -550,6 +550,22 @@ describe("uv stubs", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent("files are read and data is compressed while work holds every thread it can have", async () => {
+    const { stdout, stderr, exitCode } = await runInChild(
+      `addon.queueBlockingWorks();
+       require("fs").readFile(${JSON.stringify(addonPath)}, (_, bytes) => {
+         require("zlib").gzip(bytes, error => {
+           console.log(error);
+           addon.releaseBlockingWorks();
+         });
+       });`,
+      { UV_THREADPOOL_SIZE: "2" },
+    );
+    expect(stderr).toBe("");
+    expect(stdout).toBe("null\n");
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent.skipIf(!isWindows).each([
     [
       "is queued",

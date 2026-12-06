@@ -13,6 +13,8 @@ enum class RsaKeyVariant {
 };
 
 struct RsaKeyPairJobCtx : KeyPairJobCtx {
+    static constexpr bool testsPrimes = true;
+
     RsaKeyPairJobCtx(RsaKeyVariant variant, uint32_t modulusLength, uint32_t exponent, const KeyEncodingConfig& encodingConfig)
         : KeyPairJobCtx(encodingConfig.publicKeyEncoding, encodingConfig.privateKeyEncoding)
         , m_variant(variant)

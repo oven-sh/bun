@@ -507,6 +507,13 @@ one reference (`StringImpl::setMutableFlags()`). Rules:
 Worked examples: `ObjectURLRegistry`, `StandaloneModuleGraph::File`, the
 structured-clone object fast paths.
 
+### The work pool
+
+Every task says what it does (`bun_threading::Work`), and that picks the pool. `Work::Fast` has a thread per core and must
+never block: debug builds panic when such a task calls the file system. Files are `Work::File`, whose thread is replaced
+when it blocks. What is known to wait or to take long is `Work::Slow(Kind)`. A task that reads and then computes is two
+tasks. Threads of the slow pool come and go, so a `#[thread_local]` that owns memory leaks there.
+
 ## Common Patterns
 
 ```rust

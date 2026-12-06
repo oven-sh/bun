@@ -195,6 +195,10 @@ impl FdOp for ReadFile {
     const INTEREST: Interest = Interest::Readable;
     type Js = PendingReadFileCompletion;
 
+    fn target(&self) -> bun_threading::work_pool::Target<'_> {
+        self.store.data.as_file().pathlike.target()
+    }
+
     fn open(&mut self) -> Result<(JobFd, Step), Box<SystemError>> {
         let file = self.store.data.as_file();
         let fd = fd_job::open(&file.pathlike, bun_sys::O::RDONLY, false)?;

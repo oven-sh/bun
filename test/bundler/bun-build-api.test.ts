@@ -422,17 +422,16 @@ describe("Bun.build", () => {
     expect(after - base).toBeLessThanOrEqual(limit);
   });
 
-  // A pool thread holds a build's ASTs until it tears its worker down; macOS and Windows read files on a second pool.
+  // A pool thread holds a build's ASTs until it tears its worker down.
   // The 250ms load outlasts an idle pool thread's first park (100ms, timed), so they are all parked for good at the end.
   // With `aot` the compiler's own front end loads the files. It parses each file that may hold components on a worker of the bundler,
   // which runs the React Compiler as a bundle does.
   test.concurrent.each([
-    { env: {}, options: {} },
-    { env: { BUN_FEATURE_FLAG_FORCE_IO_POOL: "1" }, options: {} },
-    ...(unsupported ? [] : [{ env: {}, options: { compile: { aot: true, outfile: "./out" }, reactCompiler: true } }]),
+    { options: {} },
+    ...(unsupported ? [] : [{ options: { compile: { aot: true, outfile: "./out" }, reactCompiler: true } }]),
   ])(
     "every pool thread a build ran on tears its worker down once the build is done %j",
-    async ({ env, options }) => {
+    async ({ options }) => {
       const files: Record<string, string> = { "entry.js": `export * from "slow";\n` };
       for (let i = 0; i < 32; i++) {
         files[`m${i}.js`] =
@@ -462,7 +461,7 @@ describe("Bun.build", () => {
       using dir = tempDir("bun-build-api-worker-teardown", files);
       await using proc = Bun.spawn({
         cmd: [bunExe(), "worker-teardown-fixture.ts", JSON.stringify(options)],
-        env: { ...bunEnv, ...env },
+        env: bunEnv,
         cwd: String(dir),
         stdout: "pipe",
         stderr: "inherit",
@@ -2892,6 +2891,30 @@ test.skipIf(isWindows)(
   30_000,
 );
 
+// Not tried with a named pipe as a source.
+test.skipIf(isWindows)(
+  "Bun.build leaves threads to others while more sources than there are cores are slow to read",
+  async () => {
+    using dir = tempDir("build-slow-sources", {
+      "other.js": `export default "other";`,
+      "run.js": `
+      import { silentPipes } from ${JSON.stringify(join(import.meta.dir, "..", "js", "bun", "io", "fifo-helpers.ts"))};
+      const { paths, untilOpened } = await silentPipes(import.meta.dir, Array.from({ length: 8 }, (_, i) => i + ".js"));
+      const slow = Bun.build({
+        entrypoints: ["entry.js"],
+        files: { "entry.js": paths.map((_, i) => 'import "slow:' + i + '";').join("") },
+        plugins: [{ name: "slow", setup: build => build.onResolve({ filter: /^slow:/ }, ({ path }) => ({ path: paths[path.slice(5)] })) }],
+      });
+      const answer = await untilOpened();
+      console.log((await import("./other.js")).default);
+      await answer("slow();");
+      console.log((await (await slow).outputs[0].text()).match(/slow\\(\\)/g).length);
+    `,
+    });
+    expect(await bunRun(join(String(dir), "run.js"), { UV_THREADPOOL_SIZE: "2" })).toSpawn("other\n8");
+  },
+);
+
 describe.concurrent("Bun.build with a path longer than the path buffer", () => {
   const components = Math.ceil((MAX_PATH_BYTES * 1.25) / 201);
 
@@ -3016,8 +3039,7 @@ describe.concurrent("Bun.build while another build waits for its plugins", () =>
   async function spawn(cmd: string[], cwd?: string) {
     await using proc = Bun.spawn({
       cmd,
-      // As on macOS and Windows.
-      env: { ...bunEnv, BUN_FEATURE_FLAG_FORCE_IO_POOL: "1" },
+      env: bunEnv,
       cwd,
       stdout: "pipe",
       stderr: "pipe",

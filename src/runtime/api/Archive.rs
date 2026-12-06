@@ -31,6 +31,7 @@ use bun_paths::{Path, portable};
 #[cfg(unix)]
 use bun_sys::beneath::{self, Symlinks};
 use bun_sys::{Dir, E, Fd, File, MaybeOwnedFile, Mode, O, S, Tmpfile};
+use bun_threading::work_pool::{Kind, Work};
 use bun_zip::{CodePage, Compression, DosTime, Problem, Source as _};
 use bun_zlib::deflate::Container;
 use bun_zlib::one_shot::{self, Level};
@@ -2032,6 +2033,10 @@ impl Task {
 impl bun_jsc::JobContext for Task {
     type OffThread = Self;
     type Js = TaskJs;
+
+    fn work(_: &Self) -> Work<'_> {
+        Work::Slow(Kind::Archive)
+    }
 
     #[inline(never)]
     #[optimize(size)]

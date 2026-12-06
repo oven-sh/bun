@@ -30,8 +30,7 @@ use bun_event_loop::{Task, Taskable};
 use bun_io::{JsKeepAlive, KeepAlive};
 #[cfg(windows)]
 use bun_iocp::blocking::CancelToken;
-use bun_threading::ThreadPool;
-use bun_threading::work_pool::{Batch, Task as WorkPoolTask, WorkPool};
+use bun_threading::work_pool::{Task as WorkPoolTask, Work, WorkOf, WorkPool};
 
 use crate::StopReason;
 use crate::debugger::AsyncTaskTracker;
@@ -193,10 +192,8 @@ pub trait JobContext: Sized + 'static {
     /// Whether the job is queued under `ContextId::NONE`: [`then`](Self::then) also runs after the scheduling context stops or `bun test --isolate` moves on.
     const OUTLIVES_SCRIPT: bool = false;
 
-    /// The pool that [`Job::schedule`] hands the job to.
-    fn pool() -> &'static ThreadPool {
-        WorkPool::get()
-    }
+    /// What [`run`](Self::run) does. Any thread, before it is called.
+    fn work(off: &Self::OffThread) -> Work<'_>;
 
     /// Pool thread, VM not yet in its final wait when the pool reached the job
     /// (a job reached later is handed back unrun, as Node's environment
@@ -228,10 +225,8 @@ pub trait OwnedJob: Sized + 'static {
     /// Whether [`run`](Self::run) is also called during the VM's final wait.
     const SHOULD_RUN_DURING_TEARDOWN: bool = false;
 
-    /// As [`JobContext::pool`]. [`resume`](Self::resume) runs on the [`WorkPool`].
-    fn pool() -> &'static ThreadPool {
-        WorkPool::get()
-    }
+    /// As [`JobContext::work`], and for [`resume`](Self::resume) too.
+    fn work(off: &Self::OffThread) -> Work<'_>;
 
     /// Pool thread, or the caller of `Job::run_inline`. See `SHOULD_RUN_DURING_TEARDOWN`.
     fn run(job: Running<Self>);
@@ -298,8 +293,8 @@ impl<C: JobContext> OwnedJob for C {
     type Resume = Infallible;
     const OUTLIVES_SCRIPT: bool = <C as JobContext>::OUTLIVES_SCRIPT;
 
-    fn pool() -> &'static ThreadPool {
-        <C as JobContext>::pool()
+    fn work(off: &C::OffThread) -> Work<'_> {
+        <C as JobContext>::work(off)
     }
 
     fn run(job: Running<Self>) {
@@ -418,6 +413,7 @@ struct Pooled<S, R> {
     /// [`Running::suspend`]. `None` when the job returns to the JS thread.
     next_turn: Option<(Ticket, Option<R>)>,
     task: WorkPoolTask,
+    work_of: WorkOf,
 }
 
 impl<C: OwnedJob> Job<C> {
@@ -425,7 +421,7 @@ impl<C: OwnedJob> Job<C> {
     #[track_caller]
     pub fn schedule(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) {
         // SAFETY: the pool owns the job now.
-        C::pool().schedule(unsafe { Batch::from(Self::create(cx, off, js)) });
+        unsafe { WorkPool::schedule(Self::create(cx, off, js), Self::work_of) };
     }
 
     /// Like [`schedule`](Self::schedule), for a `run` that takes less time than the way to the pool and back.
@@ -467,6 +463,7 @@ impl<C: OwnedJob> Job<C> {
                     node: Default::default(),
                     callback: Self::run_on_pool,
                 },
+                work_of: Self::work_of,
             },
             concurrent_task: ConcurrentTask::default(),
             _keep_alive: JsKeepAlive::active(),
@@ -482,13 +479,24 @@ impl<C: OwnedJob> Job<C> {
         }
     }
 
+    /// SAFETY: `task` is what `create` returned.
+    unsafe fn of_task(task: *mut WorkPoolTask) -> *mut Self {
+        // SAFETY: fn contract.
+        unsafe {
+            let pooled = from_field_ptr!(Pooled<C::Shared, C::Resume>, task, task);
+            from_field_ptr!(Self, pooled, pooled)
+        }
+    }
+
+    unsafe fn work_of(task: *mut WorkPoolTask) -> Work<'static> {
+        // SAFETY: a live job, whose `off` no thread changes while it waits for the pool.
+        C::work(unsafe { &(*Self::of_task(task)).off })
+    }
+
     fn run_on_pool(task: *mut WorkPoolTask) {
         // SAFETY: the pool, through the `task.callback` slot wired in `create`,
         // or `run_inline` passes exactly that field of a live job.
-        let this: *mut Self = unsafe {
-            let pooled = from_field_ptr!(Pooled<C::Shared, C::Resume>, task, task);
-            from_field_ptr!(Self, pooled, pooled)
-        };
+        let this = unsafe { Self::of_task(task) };
         // SAFETY: live job, whose `next_turn` is the pool's for this callback.
         let (ticket, resume) = unsafe { (*this).pooled.next_turn.take().expect("job") };
         let job = Running {
@@ -609,7 +617,10 @@ impl<S, R> Suspended<S, R> {
     #[inline]
     pub fn resume(self) {
         // SAFETY: the pool is done with the task of a job that it has called, and owns the job now.
-        unsafe { WorkPool::schedule(&raw mut (*self.job.hand_on()).task) };
+        unsafe {
+            let job = self.job.hand_on();
+            WorkPool::schedule(&raw mut (*job).task, (*job).work_of);
+        }
     }
 }
 
@@ -677,6 +688,9 @@ pub enum Never {}
 impl JobContext for Never {
     type OffThread = ();
     type Js = ();
+    fn work((): &()) -> Work<'_> {
+        Work::Fast
+    }
     fn run(_: &mut (), done: Completion<Self>) -> Option<Completion<Self>> {
         Some(done)
     }

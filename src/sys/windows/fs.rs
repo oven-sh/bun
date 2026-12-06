@@ -187,6 +187,7 @@ fn create_file(
     nt_path: &NtPath,
     params: &open_flags::CreateParams,
 ) -> Result<OwnedHandle, Win32Error> {
+    bun_core::blocking::debug_assert_allowed();
     if let Some(console) = path_syntax::to_console_path(nt_path.full_name()) {
         let disposition = match params.disposition {
             w::FILE_CREATE => w::CREATE_NEW,
@@ -641,6 +642,7 @@ fn open_and_stat(nt_path: &NtPath, follow: FollowSymlinks) -> Result<Stat, Win32
 }
 
 fn stat_path(path: &ZStr, follow: FollowSymlinks) -> Result<Stat, Win32Error> {
+    bun_core::blocking::debug_assert_allowed();
     let mut buf = w_path_buffer_pool::get();
     let len = path_syntax::len_without_trailing_sep(wtf16::encode(path.as_bytes(), &mut buf[..])?);
     let nt_path = NtPath::new(buf, len)?;

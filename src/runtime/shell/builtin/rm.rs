@@ -6,6 +6,7 @@ use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
 use bun_paths::Path;
 use bun_ptr::{AliasableBox, BackRef, RefPtr, VecCellExt as _};
 use bun_sys::{E, File, Maybe, dir_iterator};
+use bun_threading::work_pool::{Target, Work, WorkPool};
 
 use crate::node::fs::{
     find_embedded_shell_folder, forget_shell_operand, is_on_disk_at, note_found_on_disk,
@@ -486,8 +487,14 @@ impl DirTask {
         });
         // SAFETY: the callback reclaims the ref with `from_raw`. See `ParentTask` for the shared parent.
         unsafe {
-            bun_threading::work_pool::WorkPool::schedule(&raw mut (*this.into_raw()).work_task)
-        };
+            WorkPool::schedule(&raw mut (*this.into_raw()).work_task, |task| {
+                let kind = (*bun_core::from_field_ptr!(DirTask, work_task, task)).kind();
+                Work::File(Target::PathAt(
+                    kind.task_manager().cwd,
+                    kind.path().as_bytes(),
+                ))
+            });
+        }
     }
 
     fn kind(&self) -> &DirTaskKind {

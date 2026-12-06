@@ -1,6 +1,6 @@
 #![warn(unused_must_use)]
 
-use core::cell::OnceCell;
+use core::cell::{Cell, OnceCell};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use bun_ast::ExportsKind;
@@ -538,6 +538,54 @@ pub struct RuntimeTranspilerCache {
     /// `None` if the output is not to be saved.
     parsed: Option<ParsedForCache>,
     pub entry: Option<Entry>,
+    /// The `input_hash`, and what the file has for it.
+    read_ahead: Option<(u64, Option<Entry>)>,
+    /// `None`: it is applied at once.
+    update: Option<Cell<Option<Update>>>,
+}
+
+/// What is left to do to the file of an entry.
+pub(crate) struct Update {
+    pub(crate) path: Path,
+    /// `None` removes it.
+    contents: Option<Contents<Box<[u8]>>>,
+}
+
+struct Contents<Bytes> {
+    input_byte_length: u64,
+    input_hash: u64,
+    features_hash: u64,
+    exports_kind: ExportsKind,
+    output_code: Bytes,
+    sourcemap: Bytes,
+    esm_record: Vec<u8>,
+}
+
+impl<Bytes: core::ops::Deref<Target = [u8]>> Contents<Bytes> {
+    fn save(&self, path: &Path) {
+        let result = RuntimeTranspilerCache::to_file(
+            path,
+            self.input_byte_length,
+            self.input_hash,
+            self.features_hash,
+            &self.sourcemap,
+            &self.esm_record,
+            &StringView::ascii(&self.output_code),
+            self.exports_kind,
+        );
+        if let Err(err) = result {
+            bun_core::scoped_log!(cache, "put() = {}", err.name());
+        }
+    }
+}
+
+impl Update {
+    pub(crate) fn apply(self) {
+        match self.contents {
+            Some(contents) => contents.save(&self.path),
+            None => _ = sys::unlink(&self.path),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -550,6 +598,32 @@ struct Key {
     test_features_hash: u64,
     /// For a file with `imports_vitest`.
     vitest_features_hash: u64,
+}
+
+impl Key {
+    fn with<Bytes>(
+        &self,
+        parsed: &ParsedForCache,
+        output_code: Bytes,
+        sourcemap: Bytes,
+        esm_record: Vec<u8>,
+    ) -> Contents<Bytes> {
+        Contents {
+            input_byte_length: self.input_byte_length,
+            input_hash: self.input_hash,
+            features_hash: if parsed.imports_vitest {
+                self.vitest_features_hash
+            } else if parsed.uses_test_api {
+                self.test_features_hash
+            } else {
+                self.features_hash
+            },
+            exports_kind: parsed.exports_kind,
+            output_code,
+            sourcemap,
+            esm_record,
+        }
+    }
 }
 
 pub(crate) fn hash(bytes: &[u8]) -> u64 {
@@ -633,9 +707,53 @@ impl RuntimeTranspilerCache {
         Some(below(env_var::HOME.get()?, cache_subdir))
     }
 
+    /// For a transpile that leaves the file to other threads: see `read_ahead` and `take_update`.
+    pub(crate) fn detached() -> Self {
+        Self {
+            update: Some(Cell::new(None)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn read_ahead(&mut self, source: &[u8], may_run_react_compiler: bool) {
+        if !Self::is_disabled() && (source.len() >= MINIMUM_CACHE_SIZE || may_run_react_compiler) {
+            let input_hash = hash(source);
+            let entry = Self::from_file(input_hash, None, source.len() as u64);
+            self.read_ahead = Some((input_hash, entry.ok()));
+        }
+    }
+
+    pub(crate) fn take_update(&self) -> Option<Update> {
+        self.update.as_ref()?.take()
+    }
+
+    fn look_up(&mut self) -> crate::CrateResult<Entry> {
+        let key = &self.key;
+        let feature_hashes = [
+            key.features_hash,
+            key.test_features_hash,
+            key.vitest_features_hash,
+        ];
+        let read_ahead = self.read_ahead.take().filter(|it| it.0 == key.input_hash);
+        let (Some((_, entry)), Some(update)) = (read_ahead, &self.update) else {
+            let _blocking = bun_core::blocking::allow();
+            return Self::from_file(key.input_hash, Some(feature_hashes), key.input_byte_length);
+        };
+        let entry = entry.ok_or(crate::CrateError::MissingData)?;
+        if feature_hashes.contains(&entry.metadata.features_hash) {
+            return Ok(entry);
+        }
+        update.set(Some(Update {
+            path: Self::get_cache_file_path(key.input_hash)?,
+            contents: None,
+        }));
+        Err(crate::CrateError::MismatchedFeatureHash)
+    }
+
+    /// `feature_hashes`: `None` takes any.
     pub(crate) fn from_file(
         input_hash: u64,
-        feature_hashes: [u64; 3],
+        feature_hashes: Option<[u64; 3]>,
         input_stat_size: u64,
     ) -> crate::CrateResult<Entry> {
         let _tracer = bun_core::perf::trace("RuntimeTranspilerCache.fromFile");
@@ -651,7 +769,7 @@ impl RuntimeTranspilerCache {
     pub(crate) fn from_file_with_cache_file_path(
         cache_file_path: &ZStr,
         input_hash: u64,
-        feature_hashes: [u64; 3],
+        feature_hashes: Option<[u64; 3]>,
         input_stat_size: u64,
     ) -> crate::CrateResult<Entry> {
         let mut metadata_bytes_buf = [0u8; Metadata::SIZE];
@@ -679,7 +797,7 @@ impl RuntimeTranspilerCache {
             return Err(crate::CrateError::InvalidInputHash);
         }
 
-        if !feature_hashes.contains(&entry.metadata.features_hash) {
+        if feature_hashes.is_some_and(|it| !it.contains(&entry.metadata.features_hash)) {
             // delete the cache in this case
             return Err(crate::CrateError::MismatchedFeatureHash);
         }
@@ -690,7 +808,8 @@ impl RuntimeTranspilerCache {
         Ok(entry)
     }
 
-    pub(crate) fn to_file(
+    fn to_file(
+        cache_file_path: &Path,
         input_byte_length: u64,
         input_hash: u64,
         features_hash: u64,
@@ -701,7 +820,6 @@ impl RuntimeTranspilerCache {
     ) -> crate::CrateResult<()> {
         let _tracer = bun_core::perf::trace("RuntimeTranspilerCache.toFile");
 
-        let cache_file_path = Self::get_cache_file_path(input_hash)?;
         bun_core::scoped_log!(
             cache,
             "filename to put into: '{}'",
@@ -717,7 +835,7 @@ impl RuntimeTranspilerCache {
 
         Entry::save(
             cache_dir.as_ref().map_or_else(Fd::cwd, sys::File::fd),
-            &cache_file_path,
+            cache_file_path,
             input_byte_length,
             input_hash,
             features_hash,
@@ -765,23 +883,19 @@ impl RuntimeTranspilerCache {
                 .serialize(&mut esm_record)
                 .map_err(|_| bun_js_printer::Error::WriteFailed)?;
         }
-        let result = Self::to_file(
-            self.key.input_byte_length,
-            self.key.input_hash,
-            if parsed.imports_vitest {
-                self.key.vitest_features_hash
-            } else if parsed.uses_test_api {
-                self.key.test_features_hash
-            } else {
-                self.key.features_hash
-            },
-            sourcemap,
-            &esm_record,
-            &StringView::ascii(output_code),
-            parsed.exports_kind,
-        );
-        if let Err(err) = result {
-            bun_core::scoped_log!(cache, "put() = {}", err.name());
+        let Ok(path) = Self::get_cache_file_path(self.key.input_hash) else {
+            return Ok(());
+        };
+        match &self.update {
+            Some(update) => {
+                let (output_code, sourcemap) = (output_code.into(), sourcemap.into());
+                let contents = self.key.with(parsed, output_code, sourcemap, esm_record);
+                update.set(Some(Update {
+                    path,
+                    contents: Some(contents),
+                }));
+            }
+            None => (self.key.with(parsed, output_code, sourcemap, esm_record)).save(&path),
         }
         Ok(())
     }
@@ -844,11 +958,7 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
             vitest_features_hash,
         };
 
-        self.entry = match Self::from_file(
-            input_hash,
-            [features_hash, test_features_hash, vitest_features_hash],
-            source.contents.len() as u64,
-        ) {
+        self.entry = match self.look_up() {
             Ok(e) => Some(e),
             Err(err) => {
                 bun_core::scoped_log!(

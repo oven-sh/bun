@@ -4,6 +4,7 @@ use bun_io::fd_wait::{FdWait, Interest, JobFd, LazyPoller, Parking, Waiter};
 use bun_jsc::job::{JsAffine, OwnedJob, Running, Suspended};
 use bun_jsc::{Job, JsResult, JsThread, SystemError};
 use bun_sys::{E, Fd, File, O};
+use bun_threading::{Work, work_pool};
 
 use crate::node::fs as node_fs;
 use crate::node::types::PathLikeExt as _;
@@ -22,6 +23,7 @@ pub(crate) trait FdOp: Send + Sized + 'static {
     const INTEREST: Interest;
     type Js: JsAffine;
 
+    fn target(&self) -> work_pool::Target<'_>;
     /// Pool thread, once. Takes the first step too.
     fn open(&mut self) -> Result<(JobFd, Step), Box<SystemError>>;
     /// Pool thread. `ready`: the wait has just ended.
@@ -64,6 +66,10 @@ impl<Op: FdOp> OwnedJob for FdJob<Op> {
     type Shared = Parking<Parked>;
     type Resume = Woken;
     const OUTLIVES_SCRIPT: bool = false;
+
+    fn work(this: &Self) -> Work<'_> {
+        Work::File(this.op.target())
+    }
 
     fn run(mut job: Running<Self>) {
         match job.off().op.open() {

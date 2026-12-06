@@ -8,6 +8,8 @@
 //! module; the rest carry the body inline (mostly `run_from_main_thread()` →
 //! resume the parent state via NodeId).
 
+use bun_threading::work_pool::{Target, Work};
+
 use crate::shell::interpreter::{Interpreter, NodeId, PoolTask, ShellTask, ShellWork};
 use crate::shell::yield_::Yield;
 
@@ -38,6 +40,10 @@ pub(crate) struct ShellGlobTask {
 
 impl ShellWork for ShellGlobTask {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellGlobTask;
+    fn work(&self) -> Work<'_> {
+        Work::File(Target::PathIn(&self.walker.cwd, &self.walker.pattern))
+    }
+
     fn run_from_thread_pool(&mut self, _: &ShellTask) {
         match Self::walk_impl(&mut self.walker, &mut self.result) {
             Ok(Ok(())) => {}

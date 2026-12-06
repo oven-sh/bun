@@ -644,6 +644,7 @@ fn transpile(
         module_type,
         keep_json_and_toml_as_one_statement: true,
         allow_bytecode_cache: true,
+        source_file: None,
     };
     let mut parsed = transpiler.parse_maybe_return_file_only::<false>(parse_options, None)?;
     if log.has_errors()

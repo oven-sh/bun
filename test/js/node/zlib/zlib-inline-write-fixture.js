@@ -1,26 +1,9 @@
-// Prints which writes are done when write() returns, while both threads of the pool (UV_THREADPOOL_SIZE=2) are stuck.
+// Prints which writes are done when write() returns, while the pool starts no job.
+import { holdWorkPool } from "bun:internal-for-testing";
 import { once } from "node:events";
-import fs from "node:fs";
-import net from "node:net";
 import zlib from "node:zlib";
 
-const ends = [];
-const stuck = [];
-for (const pipe of process.argv.slice(2)) {
-  if (process.platform === "win32") {
-    const server = net.createServer().listen(pipe);
-    await once(server, "listening");
-    stuck.push(fs.promises.readFile(pipe));
-    const [socket] = await once(server, "connection");
-    ends.push(() => (socket.end(), server.close()));
-  } else {
-    // More than fits. On macOS a read() that starts as the last writer closes never returns.
-    stuck.push(fs.promises.writeFile(pipe, Buffer.alloc(2 << 20)).catch(() => {}));
-    // Returns once the other end is open.
-    const fd = fs.openSync(pipe, "r");
-    ends.push(() => fs.closeSync(fd));
-  }
-}
+holdWorkPool(true);
 
 const text = Buffer.alloc(1 << 20, "ab");
 const bomb = zlib.brotliCompressSync(text, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } });
@@ -39,6 +22,6 @@ for (const [name, stream, flush, input] of [
   written.push(once(stream, "data").then(() => stream.destroy()));
 }
 
-for (const close of ends) close();
-await Promise.all([...stuck, ...written]);
+holdWorkPool(false);
+await Promise.all(written);
 console.log(JSON.stringify(isDone));

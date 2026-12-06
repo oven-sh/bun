@@ -20,13 +20,16 @@ pub fn try_spawn_dedicated(job: impl FnOnce() + Send + 'static) -> bool {
     builder.name("Watcher".into()).spawn(run).is_ok()
 }
 
+#[cfg(not(test))]
 pub fn spawn(job: impl FnOnce() + Send + 'static) {
-    sys::queue_long_function(|| {
-        if !cfg!(test) {
-            bun_core::Output::Source::configure_thread_no_js();
-        }
-        job();
-    });
+    use bun_threading::work_pool::{Kind, Work, WorkPool};
+    WorkPool::go(job, |_| Work::Slow(Kind::Pipe), |job| job());
+}
+
+/// The pool needs the rest of Bun.
+#[cfg(test)]
+pub fn spawn(job: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(job);
 }
 
 /// Blocks one thread until another thread enters a wait of any kind.

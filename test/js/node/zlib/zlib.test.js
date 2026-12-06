@@ -1,9 +1,8 @@
 import { deflateSync, gunzipSync, gzipSync, inflateSync } from "bun";
 import { describe, expect, it, spyOn } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tmpdirSync } from "harness";
-import { mkfifo } from "mkfifo";
 import * as buffer from "node:buffer";
-import { randomFillSync, randomUUID } from "node:crypto";
+import { randomFillSync } from "node:crypto";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { resolve } from "node:path";
@@ -1978,12 +1977,9 @@ describe("a whole buffer at once", () => {
 });
 
 it("does not do long work for short input in write()", async () => {
-  using dir = tempDir("zlib-inline-write", {});
-  const pipes = ["a", "b"].map(name => resolve(isWindows ? `\\\\.\\pipe\\${randomUUID()}` : String(dir), name));
-  if (!isWindows) for (const pipe of pipes) mkfifo(pipe);
   await using proc = Bun.spawn({
-    cmd: [bunExe(), resolve(import.meta.dir, "zlib-inline-write-fixture.js"), ...pipes],
-    env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+    cmd: [bunExe(), resolve(import.meta.dir, "zlib-inline-write-fixture.js")],
+    env: bunEnv,
     stderr: "inherit",
   });
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
@@ -2193,25 +2189,22 @@ describe("deflate finds the matches", () => {
   });
 });
 
-it.skipIf(isWindows)("streams leave nothing but long work to the thread pool", async () => {
+it("streams leave nothing but long work to the thread pool", async () => {
   async function fixture() {
-    const [fs, zlib] = [require("node:fs"), require("node:zlib")];
+    const [{ holdWorkPool }, zlib] = [require("bun:internal-for-testing"), require("node:zlib")];
     const text = Buffer.from(Array.from({ length: 60000 }, (_, i) => (i * i) % 9973).join());
-    // The threads are stuck writing. On macOS a read() that starts as the last writer closes never returns.
-    const moreThanFits = Buffer.alloc(2 << 20);
     // One letter for each write: whether it got done while all threads were stuck.
     async function where(stream, chunks, undo, expected) {
       let [log, output] = ["", []];
       stream.on("data", chunk => output.push(chunk));
       for (const chunk of chunks) {
-        const stuck = ["a", "b"].map(fifo => fs.promises.writeFile(fifo, moreThanFits));
-        const readers = ["a", "b"].map(fifo => fs.openSync(fifo, "r"));
+        holdWorkPool(true);
         let isDone = false;
         const written = new Promise(resolve => stream.write(chunk, resolve)).then(() => (isDone = true));
         for (let i = 0; i < 8; i++) await new Promise(setImmediate);
         log += isDone ? "." : "T";
-        readers.forEach(fd => fs.closeSync(fd));
-        await Promise.all([Promise.allSettled(stuck), written]);
+        holdWorkPool(false);
+        await written;
       }
       await new Promise(resolve => stream.on("end", resolve).end());
       console.log(stream.constructor.name, log, undo(Buffer.concat(output)).equals(expected));
@@ -2237,12 +2230,9 @@ it.skipIf(isWindows)("streams leave nothing but long work to the thread pool", a
     await where(zlib.createBrotliDecompress(), [zlib.brotliCompressSync(zeros, { params: { 1: 5 } })], it => it, zeros);
     await where(zlib.createGunzip(), [zlib.gzipSync(zeros)], it => it, zeros);
   }
-  using dir = tempDir("zlib-pool", {});
-  for (const fifo of ["a", "b"]) mkfifo(resolve(String(dir), fifo), 0o666);
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", `(${fixture})()`],
     env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
-    cwd: String(dir),
     stderr: "inherit",
   });
   expect(await proc.stdout.text()).toMatchInlineSnapshot(`

@@ -23,7 +23,9 @@ use bun_jsc::{
 use bun_ptr::CellExt;
 use bun_threading::Condition as Condvar;
 use bun_threading::guarded::GuardedLock;
-use bun_threading::work_pool::{IntrusiveWorkTask as _, Task as WorkPoolTask, WorkPool};
+use bun_threading::work_pool::{
+    IntrusiveWorkTask as _, Kind, Task as WorkPoolTask, Work, WorkPool,
+};
 use bun_threading::{Guarded, Mutex};
 
 // ─── local shims for upstream-crate gaps (see PORTING.md §extension traits) ───
@@ -2020,7 +2022,7 @@ impl napi_async_work {
         unsafe {
             (*off_thread).ticket = Some(ticket);
             NapiEnv__asyncWorkEnteredThreadPool((*off_thread).env);
-            WorkPool::schedule(&raw mut (*off_thread).task);
+            WorkPool::schedule(&raw mut (*off_thread).task, |_| Work::Slow(Kind::Addon));
         }
         true
     }

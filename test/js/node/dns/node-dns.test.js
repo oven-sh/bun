@@ -3070,86 +3070,79 @@ describe.concurrent.skipIf(!isLinux || !cc)("the threads of the system's resolve
     },
   );
 
-  const refuseThreads = `
+  const waitForTestNames = `
     #define _GNU_SOURCE
     #include <dlfcn.h>
-    #include <errno.h>
-    #include <fcntl.h>
-    #include <pthread.h>
     #include <string.h>
-    #include <sys/syscall.h>
-    #include <unistd.h>
-    static int main_thread_sleeps(void) {
-      char stat[64] = {0};
-      int fd = open("/proc/self/stat", O_RDONLY);
-      ssize_t length = read(fd, stat, sizeof stat - 1);
-      close(fd);
-      return length > 0 && strstr(stat, ") S ");
+    ${waitForRelease}
+    typedef int lookup(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+    int getaddrinfo(const char *a, const char *b, const struct addrinfo *c, struct addrinfo **d) {
+      return strstr(a, ".test") ? wait_for_release() : ((lookup *)dlsym(RTLD_NEXT, "getaddrinfo"))(a, b, c, d);
     }
+  `;
+
+  test("answer while more lookups wait than there are cores", async () => {
+    const result = await runWithShim(
+      waitForTestNames,
+      `
+        const codes = Array.from({ length: 16 }, (_, i) => dns.promises.lookup(i + ".test").catch(err => err.code));
+        while (!(fs.statSync("waiting", { throwIfNoEntry: false })?.size >= 16)) await new Promise(setImmediate);
+        console.log((await dns.promises.lookup("localhost", 4)).address);
+        fs.writeFileSync("release", "");
+        console.log(...new Set(await Promise.all(codes)));
+      `,
+    );
+    expect(result).toEqual({ stdout: "127.0.0.1\nENOTFOUND\n", stderr: "", exitCode: 0 });
+  });
+
+  const refuseThreads = `
+    ${waitForTestNames}
+    #include <errno.h>
+    #include <pthread.h>
     typedef int create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
     int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg) {
       size_t stack = 0;
       if (attr) pthread_attr_getstacksize(attr, &stack);
       if (stack == ${isASAN ? 32 : 4} << 20 && !access("refuse", F_OK)) {
-        if (syscall(SYS_gettid) != getpid()) {
-          close(open("starting", O_WRONLY | O_CREAT, 0600));
-          // Not for ever: ASAN holds a lock around this call, which the main thread may need first.
-          for (int i = 0; i < 1000 && (access("joining", F_OK) || !main_thread_sleeps()); i++) usleep(1000);
-        }
-        return write(2, "refused\\n", 8) == 8 ? EAGAIN : EIO;
+        close(open("refused", O_WRONLY | O_CREAT, 0600));
+        return EAGAIN;
       }
       return ((create *)dlsym(RTLD_NEXT, "pthread_create"))(thread, attr, start, arg);
     }
   `;
-  const fillSharedPool = `
-    await Promise.all([fs.promises.readFile("shim.c"), fs.promises.readFile("shim.so")]);
-    while (countThreads("Bun Pool") < 2) await fs.promises.readFile("shim.c");
-    function countThreads(name) {
-      const names = fs.readdirSync("/proc/self/task").map(id => fs.readFileSync("/proc/self/task/" + id + "/comm", "latin1"));
-      return names.filter(comm => comm.startsWith(name)).length;
-    }
-  `;
 
-  test("fall back to the shared pool until one can be started", async () => {
+  test("are those that read files when none can be started", async () => {
     const result = await runWithShim(
       refuseThreads,
       `
-        ${fillSharedPool}
+        await fs.promises.readFile("shim.c");
         fs.writeFileSync("refuse", "");
-        console.log((await dns.promises.lookup("localhost", 4)).address, countThreads("Bun DNS") > 0);
-        fs.unlinkSync("refuse");
-        console.log((await dns.promises.lookup("localhost", 4)).address, countThreads("Bun DNS") > 0);
+        console.log((await dns.promises.lookup("localhost", 4)).address);
       `,
     );
-    expect(result).toEqual({ stdout: "127.0.0.1 false\n127.0.0.1 true\n", stderr: "refused\n", exitCode: 0 });
+    expect(result).toEqual({ stdout: "127.0.0.1\n", stderr: "", exitCode: 0 });
   });
 
-  test("fall back to the shared pool while another thread tries to start the first", async () => {
+  test("are asked for again after the system has refused one", async () => {
     const result = await runWithShim(
       refuseThreads,
       `
-        ${fillSharedPool}
-        const worker = new worker_threads.Worker(
-          \`
-            import { lookup } from "node:dns/promises";
-            import { parentPort } from "node:worker_threads";
-            parentPort.once("message", async () => parentPort.postMessage(await lookup("localhost", 4)));
-            parentPort.postMessage("ready");
-          \`,
-          { eval: true },
-        );
-        await Promise.all([events.once(worker, "message"), dns.promises.lookup("127.0.0.1")]);
+        const { slowPoolCounts } = require("bun:internal-for-testing");
+        const codes = [];
+        do {
+          codes.push(dns.promises.lookup(codes.length + ".test").catch(err => err.code));
+          while (!(fs.statSync("waiting", { throwIfNoEntry: false })?.size >= codes.length)) await new Promise(setImmediate);
+        } while (slowPoolCounts().idle);
         fs.writeFileSync("refuse", "");
-        let settled = false;
-        const answer = events.once(worker, "message").finally(() => (settled = true));
-        worker.postMessage("go");
-        while (!settled && !fs.existsSync("starting")) await new Promise(setImmediate);
-        fs.writeFileSync("joining", "");
-        const [here, [there]] = await Promise.all([dns.promises.lookup("localhost", 4), answer]);
-        console.log(here.address, there.address);
+        const answer = dns.promises.lookup("localhost", 4);
+        while (!fs.existsSync("refused")) await new Promise(setImmediate);
+        fs.unlinkSync("refuse");
+        console.log((await answer).address);
+        fs.writeFileSync("release", "");
+        console.log(...new Set(await Promise.all(codes)));
       `,
     );
-    expect(result).toEqual({ stdout: "127.0.0.1 127.0.0.1\n", stderr: "refused\nrefused\n", exitCode: 0 });
+    expect(result).toEqual({ stdout: "127.0.0.1\nENOTFOUND\n", stderr: "", exitCode: 0 });
   });
 });
 

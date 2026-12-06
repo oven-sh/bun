@@ -8,6 +8,8 @@
 namespace Bun {
 
 struct CheckPrimeJobCtx {
+    static constexpr bool testsPrimes = true;
+
     CheckPrimeJobCtx(ncrypto::BignumPointer candidate, int32_t checks);
     ~CheckPrimeJobCtx();
 
@@ -22,6 +24,8 @@ struct CheckPrimeJobCtx {
 };
 
 struct GeneratePrimeJobCtx {
+    static constexpr bool testsPrimes = true;
+
     GeneratePrimeJobCtx(int32_t size, bool safe, ncrypto::BignumPointer prime, ncrypto::BignumPointer add, ncrypto::BignumPointer rem, bool bigint);
     ~GeneratePrimeJobCtx();
 

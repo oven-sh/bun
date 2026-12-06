@@ -631,26 +631,13 @@ unsafe impl Sync for Entry {}
 pub fn read_file_contents_in_arena<'a>(
     file: &bun_sys::File,
     arena: &'a bun_alloc::Arena,
-    byte_order_mark: ByteOrderMark,
 ) -> crate::CrateResult<&'a [u8]> {
     crate::fs::FileSystem::set_max_fd(file.handle().native());
 
     let mut initial_buf = [const { MaybeUninit::uninit() }; 16384];
     let mut initial_buf = BorrowedBuf::from(&mut initial_buf[..]);
-
-    // Optimization: don't call stat() unless the file is big enough that we
-    // need to dynamically allocate memory to read it.
-    let initial_len = file.read_all_buf(initial_buf.unfilled())?;
-    let cap = if initial_len + 1 < initial_buf.capacity() {
-        initial_len
-    } else {
-        let size = file.get_end_pos()?;
-        debug!("stat({}) = {}", file.handle(), size);
-        if size == 0 {
-            return Ok(b"");
-        }
-        // A hot reload can write the file between `stat` and `read`. What it grew by is cut off.
-        size.max(initial_len)
+    let Some(cap) = read_start(file, &mut initial_buf)? else {
+        return Ok(b"");
     };
 
     let slot = arena.alloc_uninit_slice::<u8>(cap + 1);
@@ -665,8 +652,7 @@ pub fn read_file_contents_in_arena<'a>(
     }
 
     let contents = buf.into_filled_mut();
-    let is_converted = byte_order_mark == ByteOrderMark::Converted;
-    if let Some(bom) = BOM::detect(&contents[..total]).filter(|_| is_converted) {
+    if let Some(bom) = BOM::detect(&contents[..total]) {
         debug!("Convert {} BOM", bom.tag_name());
         match bom {
             BOM::Utf8 => {
@@ -690,6 +676,47 @@ pub fn read_file_contents_in_arena<'a>(
     Ok(&contents[..total])
 }
 
+/// Returns the length to make room for, or `None` for a file that has no size.
+fn read_start(
+    file: &bun_sys::File,
+    initial_buf: &mut BorrowedBuf<'_, u8>,
+) -> crate::CrateResult<Option<usize>> {
+    // A small file needs no stat().
+    let initial_len = file.read_all_buf(initial_buf.unfilled())?;
+    if initial_len + 1 < initial_buf.capacity() {
+        return Ok(Some(initial_len));
+    }
+    let size = file.get_end_pos()?;
+    debug!("stat({}) = {}", file.handle(), size);
+    // A hot reload can write the file between `stat` and `read`. What it grew by is cut off.
+    Ok((size > 0).then(|| size.max(initial_len)))
+}
+
+pub fn read_file_contents(
+    file: &bun_sys::File,
+    byte_order_mark: ByteOrderMark,
+) -> crate::CrateResult<Vec<u8>> {
+    crate::fs::FileSystem::set_max_fd(file.handle().native());
+
+    let mut initial_buf = [const { MaybeUninit::uninit() }; 16384];
+    let mut initial_buf = BorrowedBuf::from(&mut initial_buf[..]);
+    let cap = read_start(file, &mut initial_buf)?.unwrap_or(0);
+
+    let mut contents = Vec::with_capacity(cap + 1);
+    if cap > 0 {
+        contents.extend_from_slice(initial_buf.filled());
+        let rest = cap - contents.len();
+        append_with(&mut contents, rest, |rest| file.read_all_buf(rest))?;
+    }
+    let is_converted = byte_order_mark == ByteOrderMark::Converted;
+    if let Some(bom) = BOM::detect(&contents).filter(|_| is_converted) {
+        contents = bom.remove_and_convert_to_utf8_and_free(contents);
+    }
+    contents.push(0);
+    contents.pop();
+    Ok(contents)
+}
+
 /// What becomes of a byte order mark at the start of a file that is read.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum ByteOrderMark {
@@ -697,54 +724,6 @@ pub enum ByteOrderMark {
     Kept,
     /// The mark goes, and UTF-16 becomes UTF-8.
     Converted,
-}
-
-pub fn read_file_contents(file: &bun_sys::File) -> crate::CrateResult<Vec<u8>> {
-    crate::fs::FileSystem::set_max_fd(file.handle().native());
-
-    let mut initial_buf = [const { MaybeUninit::uninit() }; 16384];
-    let mut initial_buf = BorrowedBuf::from(&mut initial_buf[..]);
-
-    // Don't call stat() unless the file is too big for `initial_buf`.
-    let read_count = file.read_all_buf(initial_buf.unfilled())?;
-    if read_count + 1 < initial_buf.capacity() {
-        // The NUL sentinel stays in the spare capacity.
-        let mut allocation: Vec<u8> = Vec::with_capacity(read_count + 1);
-        allocation.extend_from_slice(initial_buf.filled());
-        allocation.push(0);
-        allocation.truncate(read_count);
-
-        if let Some(bom) = BOM::detect(&allocation) {
-            debug!("Convert {} BOM", bom.tag_name());
-            allocation = bom.remove_and_convert_to_utf8_and_free(allocation);
-        }
-
-        return Ok(allocation);
-    }
-    let initial_read = initial_buf.filled();
-
-    let size = file.get_end_pos()?;
-    debug!("stat({}) = {}", file.handle(), size);
-    if size == 0 {
-        return Ok(Vec::new());
-    }
-
-    let cap = size.max(initial_read.len());
-    let mut buf: Vec<u8> = Vec::with_capacity(cap + 1);
-    buf.extend_from_slice(initial_read);
-
-    let tail_len = cap + 1 - initial_read.len();
-    // stick a zero at the end
-    buf.spare_capacity_mut()[tail_len - 1].write(0);
-    let read_count = append_with(&mut buf, tail_len, |tail| file.read_all_buf(tail))?;
-    debug!("read({}, {}) = {}", file.handle(), size, read_count);
-
-    if let Some(bom) = BOM::detect(&buf) {
-        debug!("Convert {} BOM", bom.tag_name());
-        buf = bom.remove_and_convert_to_utf8_and_free(buf);
-    }
-
-    Ok(buf)
 }
 
 // `Path` / `PathName` — re-exported from the canonical `bun_paths::fs` via

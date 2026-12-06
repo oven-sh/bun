@@ -3,6 +3,7 @@
 use bun_core::{ZBox, ZStr};
 use bun_sys::windows::named_pipe;
 use bun_sys::{self as sys, E, Fd, File, FileKind, O, Tag};
+use bun_threading::work_pool;
 
 use super::blocking::BlockingIo;
 use crate::node::fs::DEFAULT_PERMISSION;
@@ -32,6 +33,13 @@ impl Target {
                     original_path: original_path.slice().into(),
                 }
             }
+        }
+    }
+
+    pub(super) fn for_pool(&self) -> work_pool::Target<'_> {
+        match self {
+            Self::Fd(fd) => work_pool::Target::Fd(*fd),
+            Self::Path { original_path, .. } => work_pool::Target::Path(original_path),
         }
     }
 

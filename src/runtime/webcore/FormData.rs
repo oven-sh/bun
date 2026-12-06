@@ -7,6 +7,7 @@ use bun_jsc::bindgen::JsHeap;
 use bun_jsc::{DOMFormData, JSGlobalObject, JSValue, JsError, JsResult};
 use bun_semver::{self, SlicedString};
 use core::ffi::c_void;
+use std::borrow::Cow;
 
 use crate::generated_bindgen::blob::BlobOrBuildArtifact;
 use crate::webcore::Blob;
@@ -17,7 +18,75 @@ declare_scope!(FormData, visible);
 
 pub(crate) struct FormData {}
 
-pub(crate) use bun_core::form_data::Encoding;
+/// What separates the parts of a multipart body. It is never empty.
+#[derive(Debug)]
+pub(crate) struct Boundary(Box<[u8]>);
+
+impl Boundary {
+    fn new(boundary: Cow<'_, [u8]>) -> Option<Boundary> {
+        (!boundary.is_empty()).then(|| Boundary(boundary.into()))
+    }
+}
+
+impl core::ops::Deref for Boundary {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// The parser that `formData()` runs.
+#[derive(Debug)]
+pub(crate) enum Encoding {
+    URLEncoded,
+    Multipart(Boundary),
+}
+
+impl Encoding {
+    /// The parser that a `Content-Type` asks for. `None` for another type, and for multipart without a boundary.
+    pub(crate) fn get(content_type: &[u8]) -> Option<Encoding> {
+        match Self::of_leading_type(content_type) {
+            Some(encoding) => encoding,
+            None => Self::of_other_value(content_type),
+        }
+    }
+
+    /// `None` unless `value` starts with one of the two types.
+    fn of_leading_type(value: &[u8]) -> Option<Option<Encoding>> {
+        if starts_with_type(value, b"application/x-www-form-urlencoded") {
+            return Some(Some(Encoding::URLEncoded));
+        }
+        if starts_with_type(value, b"multipart/form-data") {
+            let boundary = MimeType::parameter(value, b"boundary").and_then(Boundary::new);
+            return Some(boundary.map(Encoding::Multipart));
+        }
+        None
+    }
+
+    /// The type of a `Blob` can have whitespace before it. Two `Content-Type` headers are one value with a comma, and
+    /// the last MIME type of it counts.
+    fn of_other_value(content_type: &[u8]) -> Option<Encoding> {
+        let value = strings::trim_left(content_type, MimeType::HTTP_WHITESPACE);
+        if value.len() != content_type.len() {
+            return Self::get(value);
+        }
+        if !strings::contains_char(value, b',') {
+            return None;
+        }
+        Self::of_leading_type(MimeType::last_in_list(value)?)?
+    }
+}
+
+/// Whether `value` is `media_type`, with or without parameters. A space or a tab can stand where the `;` belongs, as
+/// it could before: `application/x-www-form-urlencoded charset=UTF-8` keeps its parser.
+fn starts_with_type(value: &[u8], media_type: &[u8]) -> bool {
+    strings::starts_with_case_insensitive_ascii(value, media_type)
+        && matches!(
+            value.get(media_type.len()),
+            None | Some(b';' | b' ' | b'\t')
+        )
+}
 
 /// Raw slice into the input buffer. Not using `bun.Semver.String` because
 /// file bodies are binary data that can contain null bytes, which
@@ -75,9 +144,9 @@ pub(crate) fn from_bytes(
     input: &[u8],
     boundary: Option<&[u8]>,
 ) -> JsResult<JSValue> {
-    let encoding = match boundary {
-        Some(boundary) if !boundary.is_empty() => Encoding::Multipart(Box::from(boundary)),
-        _ => Encoding::URLEncoded,
+    let encoding = match boundary.map(Cow::Borrowed).and_then(Boundary::new) {
+        Some(boundary) => Encoding::Multipart(boundary),
+        None => Encoding::URLEncoded,
     };
     // SAFETY: parsing runs no JavaScript, and nor does making the `FormData` or appending to it. An append that throws
     // ends the parse.

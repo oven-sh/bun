@@ -3315,7 +3315,7 @@ test("a worker inside a process with an IPC channel has no process.send of its o
         const { fork } = require("node:child_process");
         const child = fork(__filename, ["child"]);
         child.on("message", m => console.log(JSON.stringify(m)));
-        child.on("exit", code => process.exit(code));
+        child.on("close", code => process.exit(code));
       }
     `,
   });

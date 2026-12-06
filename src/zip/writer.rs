@@ -216,10 +216,9 @@ fn at_least(field: u16, version: u16) -> u16 {
 
 /// See [`Standing`].
 fn is_objectionable(header: &Header<'_>) -> bool {
-    const AES: u16 = 99;
     let is_control = |byte: &u8| *byte < b' ' && !matches!(byte, b'\t' | b'\n' | b'\r');
     let is_text = |it: &[u8]| !it.iter().any(is_control) && strings::is_valid_utf8(it);
-    header.method() == AES
+    header.method() == method::AES
         || (header.flags() & flag::UTF8 != 0 && !(is_text(header.name) && is_text(header.comment)))
 }
 

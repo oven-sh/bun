@@ -467,7 +467,7 @@ When Bun writes a zip archive:
 
 Bun reads Zip64, entries with data descriptors, archives with data in front of them (such as self-extracting executables) or behind them, archives of more than 4 GiB that macOS wrote without Zip64, and the compression methods store, Deflate, Deflate64 and Zstandard. It checks each file against its CRC-32. Without Zip64, a header has room for the lower 32 bits of a size only, so a file can be longer than its header says by a multiple of 4 GiB.
 
-Bun treats `\` in a path as `/`. It takes each name in a path for UTF-8 if it is valid UTF-8, and for CP437 otherwise. An archive does not record any other code page, so names in Shift JIS, GBK or CP866 do not read as they were written, unless the entry also has its name in Unicode. In Shift JIS, Big5 and GBK, the byte of `\` can be the second half of a character. If the path has a `/` in it, such a byte becomes `＼`.
+Bun treats `\` in a path as `/`. It takes each name in a path for UTF-8 if it is valid UTF-8, and for CP437 otherwise. An archive does not record any other code page, so names in Shift JIS, GBK or CP866 need the [`encoding` option](#encoding-of-paths), unless the entry also has its name in Unicode. In Shift JIS, Big5 and GBK, the byte of `\` can be the second half of a character. If the path has a `/` in it, such a byte becomes `＼`.
 
 `files()` and `extract()` select the same entries for the same glob: both match it against the path that the entry is extracted to, so `lib/**` matches `./lib/a.ts`. `files()` returns the file under that path, `lib/a.ts`. Both skip an empty entry whose path is the target directory itself, such as `./`. If the first entry has no name, `files()` returns it under `""`, and `extract()` rejects if it has contents. They check the headers of the entries they select before they decompress anything. Use a glob to leave out entries that Bun cannot read.
 
@@ -483,17 +483,76 @@ For what `extract()` makes of an entry, see [Extracting to Disk](#extracting-to-
 
 Errors about the archive itself have one of these codes:
 
-| `code`                        | Cause                                                                                                |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `ERR_ZIP_INVALID_ARCHIVE`     | The archive is truncated, malformed or ambiguous, or its entries overlap                             |
-| `ERR_ZIP_UNSUPPORTED_FEATURE` | An entry is encrypted or uses another compression method, or the archive is split into several files |
-| `ERR_ZIP_ENTRY_CORRUPT`       | The contents of an entry do not match its size or CRC-32                                             |
-| `ERR_ZIP_ENTRY_TOO_LARGE`     | A path is longer than 65,535 bytes                                                                   |
-| `ERR_ZIP_ARCHIVE_TOO_LARGE`   | The selected entries add up to more than 64 MiB and more than 1,032 times the size of the archive    |
+| `code`                        | Cause                                                                                              |
+| ----------------------------- | -------------------------------------------------------------------------------------------------- |
+| `ERR_ZIP_INVALID_ARCHIVE`     | The archive is truncated, malformed or ambiguous, or its entries overlap                           |
+| `ERR_ZIP_UNSUPPORTED_FEATURE` | An entry uses another compression or encryption method, or the archive is split into several files |
+| `ERR_ZIP_MISSING_PASSWORD`    | An entry is encrypted, and there is no `password`                                                  |
+| `ERR_ZIP_INVALID_PASSWORD`    | An entry has another password                                                                      |
+| `ERR_ZIP_ENTRY_CORRUPT`       | The contents of an entry do not match its size, CRC-32 or authentication code                      |
+| `ERR_ZIP_ENTRY_TOO_LARGE`     | A path is longer than 65,535 bytes                                                                 |
+| `ERR_ZIP_ARCHIVE_TOO_LARGE`   | The selected entries add up to more than 64 MiB and more than 1,032 times the size of the archive  |
 
 Each directory in a path counts as 4 KiB. Deflate never goes past that ratio. Zstandard and Deflate64 can, for example for a file that is nearly all zeros.
 
 To read such a file, to stream a single entry, or to add entries to an existing zip file, use `ZipFile` from [`node:zlib`](/runtime/nodejs-compat#node-zlib).
+
+The `password` and `encoding` options tell `files()` and `extract()` how to read an existing zip archive. The constructor throws if you set one for an object of files, or along with `compress` or `format: "tar"`. `Bun.Archive.write()` does not take them. If the data is a tarball, `files()` and `extract()` reject with `ERR_INVALID_ARG_VALUE`.
+
+### Passwords
+
+```ts
+const archive = new Bun.Archive(Bun.file("secret.zip"), { password: process.env.ZIP_PASSWORD });
+await archive.extract("./output");
+```
+
+Bun decrypts ZipCrypto and the AES encryption of WinZip (AE-1 and AE-2, with keys of 128, 192 and 256 bits). It does not decrypt the Strong Encryption of PKWARE, and it does not write encrypted archives.
+
+- Bun encodes a string as UTF-8. For a password in another encoding, pass its bytes.
+- `extract()` tries the password on the first encrypted entries before it writes anything.
+- ZipCrypto lets up to 1 in 128 wrong passwords pass its check. The `code` of the error is `ERR_ZIP_ENTRY_CORRUPT` then, and the file that the entry was to replace stays.
+- Bun reads entries that are not encrypted as usual. Neither method encrypts or authenticates paths, sizes or permissions.
+- If entries have different passwords, use one `Bun.Archive` and one glob for each password.
+
+### Encoding of Paths
+
+```ts
+const archive = new Bun.Archive(Bun.file("資料.zip"), { encoding: "shift_jis" });
+```
+
+`encoding` applies to each path that the archive does not mark as UTF-8 and does not also have in Unicode. `extract()` spells the target of a symlink like the entries that it leads to. The option takes the labels of `TextDecoder`, other than those of UTF-16 and ISO-2022-JP, and the code pages that Windows uses for zip archives:
+
+| `encoding`                 | Windows in                                  |
+| -------------------------- | ------------------------------------------- |
+| `"cp437"`                  | English (United States)                     |
+| `"cp850"`                  | Western European languages                  |
+| `"cp852"`                  | Central European languages                  |
+| `"cp866"`                  | Russian, Ukrainian, Belarusian or Bulgarian |
+| `"cp855"`                  | Serbian (Cyrillic)                          |
+| `"cp737"`                  | Greek                                       |
+| `"cp857"`                  | Turkish                                     |
+| `"cp775"`                  | Estonian, Latvian or Lithuanian             |
+| `"cp862"`                  | Hebrew                                      |
+| `"cp720"`                  | Arabic or Persian                           |
+| `"cp874"`                  | Thai                                        |
+| `"cp1258"`                 | Vietnamese                                  |
+| `"cp932"` or `"shift_jis"` | Japanese                                    |
+| `"cp936"` or `"gbk"`       | Simplified Chinese                          |
+| `"cp950"` or `"big5"`      | Traditional Chinese                         |
+| `"cp949"` or `"euc-kr"`    | Korean                                      |
+
+If a path is not valid in the encoding, `files()` and `extract()` reject with `ERR_ENCODING_INVALID_ENCODED_DATA`, whatever the glob is. Some tools write UTF-8 and do not mark it. To accept both, try `"utf-8"` first:
+
+```ts
+async function read(file: Blob) {
+  try {
+    return await new Bun.Archive(file, { encoding: "utf-8" }).files();
+  } catch (error: any) {
+    if (error.code !== "ERR_ENCODING_INVALID_ENCODED_DATA") throw error;
+    return await new Bun.Archive(file, { encoding: "shift_jis" }).files();
+  }
+}
+```
 
 ## Examples
 
@@ -598,6 +657,14 @@ interface ZipArchiveOptions {
   level?: number;
 }
 
+interface ZipArchiveReadOptions {
+  format?: "zip";
+  /** For encrypted entries. */
+  password?: string | Bun.ArrayBufferView | ArrayBufferLike;
+  /** For paths that the archive does not have in Unicode, such as "shift_jis" or "cp850". */
+  encoding?: string;
+}
+
 interface ArchiveExtractOptions {
   /** Glob pattern(s) to filter extraction. Supports negative patterns with "!" prefix. */
   glob?: string | readonly string[];
@@ -612,6 +679,7 @@ class Archive {
    * @param options - Format and compression options. Uncompressed tar by default.
    */
   constructor(data: ArchiveInput, options?: ArchiveOptions | ZipArchiveOptions);
+  constructor(data: Blob | Bun.ArrayBufferView | ArrayBufferLike, options: ZipArchiveReadOptions | undefined);
 
   /**
    * Create an archive and write it to a file

@@ -66,7 +66,7 @@ impl FetchRequestBodySink {
         bun_sys::Result::Ok(())
     }
 
-    fn write_chunk(&mut self, chunk: EncodedChunk<'_>) -> Writable {
+    fn write_chunk(&mut self, chunk: EncodedChunk<'_>) -> Writable<'_> {
         if self.ended {
             return Writable::Done;
         }
@@ -97,17 +97,16 @@ impl FetchRequestBodySink {
         // on each so the event loop reaches the I/O poll before resuming; batching
         // sync writes here lets the HTTP thread re-enqueue the drain ack before
         // the microtask loop yields and starves uWS callbacks and timers.
-        self.pending.consumed = len;
-        self.pending.result = Writable::Owned(len);
-        Writable::Pending(core::ptr::from_mut(&mut self.pending))
+        self.pending.set_result(Ok(len));
+        Writable::Pending(&self.pending)
     }
 
-    pub(crate) fn write(&mut self, data: &StreamResult<'_>) -> Writable {
+    pub(crate) fn write(&mut self, data: &StreamResult<'_>) -> Writable<'_> {
         bun_core::scoped_log!(FetchRequestBodySinkLog, "write({})", data.slice().len());
         self.write_chunk(EncodedChunk::Bytes(data.slice()))
     }
 
-    pub(crate) fn write_latin1(&mut self, data: &StreamResult<'_>) -> Writable {
+    pub(crate) fn write_latin1(&mut self, data: &StreamResult<'_>) -> Writable<'_> {
         let bytes = data.slice();
         if bun_core::strings::is_all_ascii(bytes) {
             return self.write_chunk(EncodedChunk::Bytes(bytes));
@@ -115,7 +114,7 @@ impl FetchRequestBodySink {
         self.write_chunk(EncodedChunk::Latin1(bytes))
     }
 
-    pub(crate) fn write_utf16(&mut self, text: &[u16]) -> Writable {
+    pub(crate) fn write_utf16(&mut self, text: &[u16]) -> Writable<'_> {
         self.write_chunk(EncodedChunk::Utf16(text))
     }
 
@@ -124,8 +123,7 @@ impl FetchRequestBodySink {
         cx: &bun_jsc::JsThread<'_>,
         wait: bool,
     ) -> bun_sys::Result<JSValue> {
-        use crate::webcore::streams::PendingState;
-        if self.pending.state == PendingState::Pending {
+        if self.pending.is_pending() {
             return bun_sys::Result::Ok(self.pending.promise(cx));
         }
         if self.done || self.ended {
@@ -137,7 +135,7 @@ impl FetchRequestBodySink {
         if wait && self.pending_bytes > 0 {
             // Bytes were scheduled to the HTTP thread since the last drain ack,
             // so an `on_drain` is guaranteed to arrive and resolve this.
-            self.pending.result = Writable::Owned(self.pending_bytes);
+            self.pending.set_result(Ok(self.pending_bytes));
             return bun_sys::Result::Ok(self.pending.promise(cx));
         }
         bun_sys::Result::Ok(JSPromise::resolved_promise_value(

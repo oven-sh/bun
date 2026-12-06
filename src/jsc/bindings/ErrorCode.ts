@@ -32,6 +32,7 @@ const errors: ErrorCodeMapping = [
   ["ERR_CONSOLE_WRITABLE_STREAM", TypeError, "TypeError"],
   ["ERR_CONSTRUCT_CALL_INVALID", TypeError],
   ["ERR_CONSTRUCT_CALL_REQUIRED", TypeError],
+  ["ERR_CPU_PROFILE_TOO_MANY", Error],
   ["ERR_CRYPTO_CUSTOM_ENGINE_NOT_SUPPORTED", Error],
   ["ERR_CRYPTO_ECDH_INVALID_FORMAT", TypeError],
   ["ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY", Error],
@@ -370,6 +371,7 @@ const errors: ErrorCodeMapping = [
   ["ERR_ZIP_INVALID_ARCHIVE", Error],
   ["ERR_ZIP_NOT_WRITABLE", TypeError],
   ["ERR_ZIP_UNSUPPORTED_FEATURE", Error],
-  ["ERR_CPU_PROFILE_TOO_MANY", Error],
+  ["ERR_ZIP_INVALID_PASSWORD", Error],
+  ["ERR_ZIP_MISSING_PASSWORD", Error],
 ];
 export default errors;

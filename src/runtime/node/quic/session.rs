@@ -1464,10 +1464,10 @@ impl QuicSession {
         // SAFETY: only lsquic drives or frees the `SSL`, and it is not called while `ssl` is in use.
         let mut ssl = unsafe { conn.ssl().cast::<bun_boringssl_sys::SSL>().as_mut() };
         let alpn = ssl.as_deref_mut().and_then(tls::negotiated_alpn);
+        let local_cert_der = ssl.as_deref_mut().and_then(tls::local_certificate_der);
         let ssl = ssl.as_deref();
         let validation = ssl.and_then(tls::validation_error);
         let peer_cert_der = ssl.and_then(tls::peer_certificate_der);
-        let local_cert_der = ssl.and_then(tls::local_certificate_der);
         let ephemeral = ssl.and_then(tls::ephemeral_key_info);
         let early_data = ssl.map_or((false, false), tls::early_data_info);
         let peer_transport_params = conn.peer_transport_params();
@@ -1940,7 +1940,7 @@ impl QuicSession {
     pub(crate) fn get_certificate(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
         // SAFETY: only lsquic frees the `SSL`, and the one call that uses `ssl` does not call lsquic.
-        let ssl = unsafe { self.conn_ssl().as_ref() };
+        let ssl = unsafe { self.conn_ssl().as_mut() };
         if let Some(der) = ssl.and_then(tls::local_certificate_der) {
             return ArrayBuffer::create_buffer(global, der.as_slice());
         }

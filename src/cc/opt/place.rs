@@ -199,16 +199,40 @@ impl Selector<'_> {
             }
         }
     }
-    fn find_carries<T: Select>(&mut self, planned: &[V]) {
-        for &v in planned {
-            let Some(mut it) = T::as_carried(self, v) else {
+    /// What can be computed in one go waits for each other.
+    fn sort_early(&self, early: &mut [(u32, V)]) {
+        let (f, insts) = (self.f, &self.f.block(self.at).insts);
+        for (position, v) in early.iter_mut() {
+            let Some(it) = self.carried_with(*v) else {
                 continue;
             };
-            it.includes_rest &= self.carried_with(it.rest).is_none();
-            if it.low != it.rest && it.members().all(|v| self.carried_with(v).is_none()) {
-                self.place_in_carried.resize(self.f.insts.len(), 0);
-                self.carried.push(it);
-                self.set_place_in_carried(it, self.carried.len() as u32);
+            let later = self.position[it.high as usize];
+            let reads = (f.operands(*v)).any(|it| self.is_fused(it) && !f.at(it).floats());
+            let between = &insts[*position as usize..later.max(*position) as usize];
+            if !reads || between.iter().all(|&it| f.is_removable(it)) {
+                *position = later;
+            }
+        }
+        early.sort_by_key(|it| it.0);
+    }
+    fn begin(&mut self, b: B) {
+        (self.at, self.reached) = (b, 0);
+        for it in core::mem::take(&mut self.carried) {
+            self.set_place_in_carried(it, 0);
+        }
+    }
+    fn consider(&mut self, mut it: Carried) {
+        it.includes_rest &= self.carried_with(it.rest).is_none();
+        if it.low != it.rest && it.members().all(|v| self.carried_with(v).is_none()) {
+            self.place_in_carried.resize(self.f.insts.len(), 0);
+            self.carried.push(it);
+            self.set_place_in_carried(it, self.carried.len() as u32);
+        }
+    }
+    fn find_carries<T: Select>(&mut self, planned: &[V]) {
+        for &v in planned {
+            if let Some(it) = T::as_carried(self, v) {
+                self.consider(it);
             }
         }
         if !self.carried.is_empty() {
@@ -585,10 +609,7 @@ impl Selector<'_> {
     }
     fn block<T: Select>(&mut self, b: B, planned: &[V]) {
         let f = self.f;
-        (self.at, self.reached) = (b, 0);
-        for it in core::mem::take(&mut self.carried) {
-            self.set_place_in_carried(it, 0);
-        }
+        self.begin(b);
         let insts = &f.block(b).insts;
         // What ends the life of an operand comes as soon as possible, all else when it is needed.
         let (mut early, mut needed) = (Vec::new(), Vec::new());
@@ -609,18 +630,7 @@ impl Selector<'_> {
             }
         }
         self.find_carries::<T>(planned);
-        for (position, v) in &mut early {
-            let Some(it) = self.carried_with(*v) else {
-                continue;
-            };
-            let later = self.position[it.high as usize];
-            let reads = (f.operands(*v)).any(|it| self.is_fused(it) && !f.at(it).floats());
-            let between = &insts[*position as usize..later.max(*position) as usize];
-            if !reads || between.iter().all(|&it| f.is_removable(it)) {
-                *position = later;
-            }
-        }
-        early.sort_by_key(|it| it.0);
+        self.sort_early(&mut early);
         let (mut early, first) = (early.into_iter().peekable(), self.code.insts.len() as u32);
         let planned_again = planned.iter().filter(|&&v| T::is_trivial(self, v));
         for v in planned_again.copied().collect::<Vec<V>>() {

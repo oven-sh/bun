@@ -23,6 +23,7 @@ use super::coordinator::{Coordinator, abort_handler};
 use super::frame::{self, Frame};
 use super::worker::{SpawnContext, Worker};
 use crate::Command;
+use crate::cli::node_options;
 use crate::cli::test::timings::Timings;
 use crate::test_command::{self, CommandLineReporter, TestCommand};
 use crate::test_runner::bun_test::FirstLast;
@@ -389,10 +390,19 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         argv.push(flag.as_bytes());
     }
     argv.flag("--no-use-system-ca", bun_core::Global::refuses_system_ca());
-    argv.option(
-        "--tls-cipher-list",
-        crate::cli::node_options::text_of_process("--tls-cipher-list").map(BStr::new),
-    );
+    for name in node_options::TLS_VERSIONS {
+        let word = match node_options::flag_of_process(name) {
+            Some(true) => name.to_owned(),
+            _ => format!("--no-{}", &name[2..]),
+        };
+        let is_it = |arg| {
+            matches!(
+                node_options::normalize(arg).strip_prefix(word.as_bytes()),
+                Some([] | [b'=', ..])
+            )
+        };
+        argv.flag(&word, bun_core::argv().iter().any(is_it));
+    }
     argv.flag(
         "--no-macros",
         matches!(ctx.debug.macros, MacroOptions::Disable),

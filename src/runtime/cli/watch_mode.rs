@@ -564,6 +564,11 @@ impl Supervisor {
         if self.watched_paths.is_empty() {
             self.stamps.clear();
         }
+        for index in 0..self.stamps.count() {
+            if self.stamps.values()[index].lacks_content() {
+                self.stamps.values_mut()[index] = Stamp::of(&self.stamps.keys()[index]);
+            }
+        }
         for path in &self.known_files {
             self.watch_file(path);
             bun_core::handle_oom(self.stamps.put(path, Stamp::of(path)));
@@ -644,7 +649,9 @@ impl Supervisor {
                 break;
             };
             let changed = match event {
-                Event::Touched { path, is_unwatched } => self.did_touch(&path, is_unwatched),
+                Event::Touched { path, is_unwatched } => {
+                    self.did_touch(&path, is_unwatched, pending.is_some())
+                }
                 Event::Reported { run, path, stamp } if run == self.run => {
                     last_report = Instant::now();
                     self.did_report(path, stamp)
@@ -695,37 +702,44 @@ impl Supervisor {
             .0
     }
 
-    fn did_report(&mut self, path: Box<[u8]>, seen: Stamp) -> Option<(Box<[u8]>, Stamp)> {
+    fn did_report(&mut self, path: Box<[u8]>, mut stamp: Stamp) -> Option<(Box<[u8]>, Stamp)> {
         if !self.watched_paths.is_empty() || self.stamps.contains(&path) {
             return None;
         }
         self.watch_file(&path);
-        let now = Stamp::of(&path);
-        bun_core::handle_oom(self.stamps.put(&path, now));
-        (now != seen).then_some((path, now))
+        let differs = stamp.update(&path, true);
+        bun_core::handle_oom(self.stamps.put(&path, stamp));
+        differs.then_some((path, stamp))
     }
 
     /// One change can come as several events, also after the restart. Only a new stamp counts.
-    fn did_touch(&mut self, touched: &[u8], is_unwatched: bool) -> Option<(Box<[u8]>, Stamp)> {
+    fn did_touch(
+        &mut self,
+        touched: &[u8],
+        is_unwatched: bool,
+        will_restart: bool,
+    ) -> Option<(Box<[u8]>, Stamp)> {
         let mut changed = None;
         for index in 0..self.stamps.count() {
             let path = &self.stamps.keys()[index];
             if !holds(touched, path) {
                 continue;
             }
-            let now = Stamp::of(path);
-            if is_unwatched || now != self.stamps.values()[index] || now == Stamp::default() {
+            let mut now = self.stamps.values()[index];
+            let differs = now.update(path, !will_restart);
+            if is_unwatched || differs || now == Stamp::default() {
                 self.watch_file(path);
             }
-            if now != self.stamps.values()[index] {
+            if differs {
                 changed = Some((path.clone(), now));
-                self.stamps.values_mut()[index] = now;
             }
+            self.stamps.values_mut()[index] = now;
         }
         if self.watched_paths.iter().any(|it| holds(it, touched)) {
             self.watch_tree(touched);
             if !self.stamps.contains(touched) {
-                let now = Stamp::of(touched);
+                let mut now = Stamp::default();
+                now.update(touched, false);
                 bun_core::handle_oom(self.stamps.put(touched, now));
                 // A directory that only has to be watched anew has named what changed in it.
                 if !is_unwatched || !NAMES_CHANGED_FILES {
@@ -829,7 +843,7 @@ impl Supervisor {
                 }
                 Event::Signal(signal) => self.exit_on(signal),
                 Event::Touched { path, is_unwatched } => {
-                    self.did_touch(&path, is_unwatched);
+                    self.did_touch(&path, is_unwatched, true);
                 }
                 Event::Reported { .. } | Event::Noticed { .. } => {}
             }

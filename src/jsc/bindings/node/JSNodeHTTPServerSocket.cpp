@@ -16,7 +16,6 @@
 extern "C" void Bun__NodeHTTPResponse_setClosed(void* zigResponse);
 extern "C" void Bun__NodeHTTPResponse_onReadParsed(void* zigResponse);
 extern "C" void Bun__NodeHTTP__drainMicrotasks();
-extern "C" void Bun__NodeHTTP__parseUnderScript(void* context, void (*parse)(void*));
 extern "C" void Bun__NodeHTTPResponse_spillPendingWrite(void* zigResponse);
 extern "C" uint64_t Bun__NodeHTTPResponse_bufferedAmount(void* zigResponse);
 extern "C" void Bun__NodeHTTPResponse_updateParked(void* zigResponse);
@@ -346,18 +345,6 @@ bool JSNodeHTTPServerSocket::finishParsing()
         return false;
     }
     return is_ssl ? reinterpret_cast<uWS::HttpResponse<true>*>(socket)->finishParsing() : reinterpret_cast<uWS::HttpResponse<false>*>(socket)->finishParsing();
-}
-
-void JSNodeHTTPServerSocket::parseHeard(std::span<const uint8_t> chunk, bool hasResponse)
-{
-    if (isClosed()) {
-        return;
-    }
-    std::string_view bytes { reinterpret_cast<const char*>(chunk.data()), chunk.size() };
-    auto parse = [&] {
-        is_ssl ? uWS::HttpContext<true>::parseHeard(socket, bytes, hasResponse) : uWS::HttpContext<false>::parseHeard(socket, bytes, hasResponse);
-    };
-    Bun__NodeHTTP__parseUnderScript(&parse, [](void* context) { (*static_cast<decltype(parse)*>(context))(); });
 }
 
 void JSNodeHTTPServerSocket::onUpgradeBodyEnded()

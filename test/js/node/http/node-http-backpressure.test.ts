@@ -759,6 +759,84 @@ describe("backpressure", () => {
       expect(state).toEqual({ writableFinishedAtClose: false, streamFinished: "ERR_STREAM_PREMATURE_CLOSE" });
     });
 
+    it.each([
+      ["the client resets", (_res, client) => client.resetAndDestroy()],
+      ["socket.destroy()", res => res.socket!.destroy()],
+      ["res.destroy()", res => res.destroy()],
+    ] as [string, (res: http.ServerResponse, client: net.Socket) => void][])(
+      "the end() callback gets ECANCELED ahead of 'close': %s",
+      async (_, close) => {
+        const events: string[] = [];
+        const handled = Promise.withResolvers<http.ServerResponse>();
+        const closed = Promise.withResolvers<void>();
+        await using server = createServer(false, (req, res) => {
+          res.on("close", () => (events.push("close"), setImmediate(closed.resolve)));
+          writeBodyInChunks(
+            res,
+            true,
+            (err?: NodeJS.ErrnoException) => events.push(`${err?.syscall} ${err?.code}`),
+            () => {},
+          );
+          handled.resolve(res);
+        });
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1").on("error", () => {});
+        client.pause().write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        const res = await handled.promise;
+        await new Promise(setImmediate);
+        close(res, client);
+        await closed.promise;
+        client.destroy();
+        expect(events).toEqual(["write ECANCELED", "close"]);
+      },
+    );
+
+    it.each([
+      ["before", socket => socket.removeAllListeners("close").destroy()],
+      ["after", socket => socket.destroy().removeAllListeners("close")],
+    ] as [string, (socket: net.Socket) => void][])(
+      "the callbacks get ECANCELED without the 'close' listeners of the socket: removed %s destroy()",
+      async (_, close) => {
+        const written = Promise.withResolvers<any>();
+        const ended = Promise.withResolvers<any>();
+        const handled = Promise.withResolvers<http.ServerResponse>();
+        await using server = createServer(false, (req, res) => {
+          res.write(Buffer.alloc(16 * 1024 * 1024), written.resolve);
+          res.end(ended.resolve);
+          handled.resolve(res);
+        });
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1").on("error", () => {});
+        client.pause().write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        const res = await handled.promise;
+        await new Promise(setImmediate);
+        close(res.socket!);
+        const errors = await Promise.all([written.promise, ended.promise]);
+        client.destroy();
+        expect(errors.map(error => error?.code)).toEqual(["ECANCELED", "ECANCELED"]);
+      },
+    );
+
+    it("the end() callback gets ECANCELED without process.binding()", async () => {
+      const child = spawn(
+        process.execPath,
+        [
+          "-e",
+          `const server = require("http").createServer((req, res) => {
+            res.end(Buffer.alloc(16 * 1024 * 1024), error => (console.log(error.code), process.exit()));
+            setImmediate(() => res.destroy());
+          }).listen(0, "127.0.0.1", () => {
+            const client = require("net").connect(server.address().port, "127.0.0.1", () => delete process.binding);
+            client.on("error", () => {}).pause().write("GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n");
+          });`,
+        ],
+        { stdio: ["ignore", "pipe", "inherit"] },
+      );
+      let stdout = "";
+      child.stdout.on("data", chunk => (stdout += chunk));
+      expect([await once(child, "close"), stdout]).toEqual([[0, null], "ECANCELED\n"]);
+    });
+
     // Reads are paused while a request waits behind the backed-up response, so
     // the failed write is the only sign of the client's death.
     it.each([

@@ -71,6 +71,7 @@ WebWorker* WebWorker__create(
     StringImpl** execArgvPtr,
     size_t execArgvLen,
     const BunString* nodeOptions,
+    const BunString* useSystemCAVariable,
     BunString* preloadModulesPtr,
     size_t preloadModulesLen);
 // Raise a TerminationException in the worker VM at its next safepoint and wake its loop. Parent thread.
@@ -162,6 +163,7 @@ ExceptionOr<void> WorkerMessagingProxy::startWorkerGlobalScope(const String& scr
     BunString name = Bun::toString(m_options.name);
     BunString url = Bun::toString(scriptURL);
     BunString nodeOptions = Bun::toString(m_options.nodeOptions ? *m_options.nodeOptions : emptyString());
+    BunString useSystemCA = Bun::toString(m_options.env ? m_options.env->get("NODE_USE_SYSTEM_CA"_s) : emptyString());
     m_workerThread.reset(WebWorker__create(
         this,
         WebCore::clientData(m_scriptExecutionContext->vm())->bunVM,
@@ -181,6 +183,7 @@ ExceptionOr<void> WorkerMessagingProxy::startWorkerGlobalScope(const String& scr
         execArgv.data(),
         execArgv.size(),
         m_options.nodeOptions ? &nodeOptions : nullptr,
+        m_options.env ? &useSystemCA : nullptr,
         preloadModules.begin(),
         preloadModules.size()));
     m_options.preloadModules.clear();
@@ -587,26 +590,6 @@ void WorkerMessagingProxy::postOutOfMemoryErrorToWorkerObject()
     });
 }
 
-void WorkerMessagingProxy::postInitFailedErrorToWorkerObject(String&& reason)
-{
-    ScriptExecutionContext::postTaskTo(m_loaderContextIdentifier, [protectedThis = Ref { *this }, reason = WTF::move(reason).isolatedCopy()](ScriptExecutionContext& context) {
-        RefPtr workerObject = protectedThis->m_workerObject;
-        if (!workerObject)
-            return;
-        String message = makeString("Worker initialization failure: "_s, reason);
-        ErrorEvent::Init init;
-        switch (protectedThis->m_options.kind) {
-        case WorkerOptions::Kind::Web:
-            init.message = message;
-            break;
-        case WorkerOptions::Kind::Node:
-            init.error = Bun::createError(context.globalObject(), Bun::ErrorCode::ERR_WORKER_INIT_FAILED, message);
-            break;
-        }
-        workerObject->dispatchEvent(ErrorEvent::create(eventNames().errorEvent, init, EventIsTrusted::Yes));
-    });
-}
-
 void WorkerMessagingProxy::postHeapSizeLimitErrorToWorkerObject()
 {
     ScriptExecutionContext::postTaskTo(m_loaderContextIdentifier, [protectedThis = Ref { *this }](ScriptExecutionContext& context) {
@@ -640,6 +623,26 @@ void WorkerMessagingProxy::postFailedToStartErrorToWorkerObject()
             break;
         case WorkerOptions::Kind::Node:
             init.error = JSC::createTypeError(context.globalObject(), "Failed to spawn worker thread"_s);
+            break;
+        }
+        workerObject->dispatchEvent(ErrorEvent::create(eventNames().errorEvent, init, EventIsTrusted::Yes));
+    });
+}
+
+void WorkerMessagingProxy::postInitFailedErrorToWorkerObject(String&& reason)
+{
+    ScriptExecutionContext::postTaskTo(m_loaderContextIdentifier, [protectedThis = Ref { *this }, reason = WTF::move(reason).isolatedCopy()](ScriptExecutionContext& context) {
+        RefPtr workerObject = protectedThis->m_workerObject;
+        if (!workerObject)
+            return;
+        String message = makeString("Worker initialization failure: "_s, reason);
+        ErrorEvent::Init init;
+        switch (protectedThis->m_options.kind) {
+        case WorkerOptions::Kind::Web:
+            init.message = makeString("Error: "_s, message);
+            break;
+        case WorkerOptions::Kind::Node:
+            init.error = Bun::createError(context.globalObject(), Bun::ErrorCode::ERR_WORKER_INIT_FAILED, message);
             break;
         }
         workerObject->dispatchEvent(ErrorEvent::create(eventNames().errorEvent, init, EventIsTrusted::Yes));
@@ -699,6 +702,15 @@ void WorkerMessagingProxy::workerGlobalScopeDestroyedInternal(int32_t exitCode, 
     }
 
     releaseWorkerThread();
+
+    // The ports that the worker never received close now, or their peers keep this loop alive.
+    m_options.dataMessagePorts.clear();
+    Deque<MessageWithMessagePorts> undelivered;
+    {
+        Locker locker { m_toWorker.lock };
+        undelivered = std::exchange(m_toWorker.queue, {});
+    }
+
     m_scriptExecutionContext = nullptr;
 }
 

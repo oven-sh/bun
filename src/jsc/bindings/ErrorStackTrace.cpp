@@ -741,7 +741,7 @@ static String functionNameOfCompiledFrame(JSC::VM& vm, const JSC::StackFrame& fr
         functionName = sourceURL(vm, frame);
 
     if ((flags && (*flags & static_cast<unsigned int>(FunctionNameFlags::AddNewKeyword))) && frame.isConstructor() && !functionName.isEmpty())
-        return makeString("new "_s, functionName);
+        return joinedOr(functionName, "new "_s, functionName);
 
     return functionName;
 }
@@ -799,7 +799,7 @@ String functionName(JSC::VM& vm, const JSC::StackFrame& frame, unsigned int* fla
     }
 
     if ((flags && (*flags & static_cast<unsigned int>(FunctionNameFlags::AddNewKeyword))) && isConstructor && !functionName.isEmpty()) {
-        return makeString("new "_s, functionName);
+        return joinedOr(functionName, "new "_s, functionName);
     }
 
     return functionName;

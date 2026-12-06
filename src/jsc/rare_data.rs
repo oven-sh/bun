@@ -947,9 +947,10 @@ pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
 }
 
 #[cold]
-pub(crate) fn bundled_and_extra_ca() -> Box<[Box<[u8]>]> {
+pub(crate) fn default_ca_of_worker(uses_system: bool) -> Box<[Box<[u8]>]> {
     unsafe extern "C" {
-        fn Bun__forEachBundledAndExtraCA(
+        fn Bun__forEachDefaultCA(
+            uses_system: bool,
             list: *mut c_void,
             add: unsafe extern "C" fn(*mut c_void, *const u8, usize),
         );
@@ -960,7 +961,7 @@ pub(crate) fn bundled_and_extra_ca() -> Box<[Box<[u8]>]> {
     }
     let mut list: Vec<Box<[u8]>> = Vec::new();
     // SAFETY: `list` is only handed back to `add`.
-    unsafe { Bun__forEachBundledAndExtraCA((&raw mut list).cast(), add) };
+    unsafe { Bun__forEachDefaultCA(uses_system, (&raw mut list).cast(), add) };
     list.into()
 }
 

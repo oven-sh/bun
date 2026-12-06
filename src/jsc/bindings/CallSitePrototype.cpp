@@ -260,9 +260,13 @@ JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetPromiseIndex, (JSGlobalObject * glo
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncToString, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     ENTER_PROTO_FUNC();
-    WTF::StringBuilder sb;
+    WTF::StringBuilder sb { WTF::OverflowPolicy::RecordOverflow };
     callSite->formatAsString(vm, globalObject, sb, false);
     RETURN_IF_EXCEPTION(scope, {});
+    if (sb.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
     return JSC::JSValue::encode(jsString(vm, sb.toString()));
 }
 

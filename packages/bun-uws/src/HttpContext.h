@@ -342,36 +342,6 @@ private:
 
     template <bool IsNodeHttp>
     static us_socket_t *onData(us_socket_t *s, char *data, int length) {
-        return parseRead<IsNodeHttp>(s, data, length);
-    }
-
-    /* node:http: parses what the program pushed and parseHeard() left for a time when no script is running. Returns false if the socket is no HTTP connection any more. */
-    static bool parseParkedHeardBytes(us_socket_t *s) {
-        auto *httpResponseData = reinterpret_cast<HttpResponseData<SSL> *>(us_socket_ext(s));
-        if (httpResponseData->parkedRequestBytes.isEmpty()) [[likely]] {
-            return true;
-        }
-        WTF::Vector<char> parked = std::exchange(httpResponseData->parkedRequestBytes, {});
-        std::string padded = withReadPadding({parked.span().data(), parked.size()});
-        parseRead<true>(s, padded.data() + LIBUS_RECV_BUFFER_PADDING, (int) parked.size(), true);
-        return !isClosedOrUpgraded(s);
-    }
-
-    static std::string withReadPadding(std::string_view bytes) {
-        std::string padded(bytes.length() + LIBUS_RECV_BUFFER_PADDING * 2, 0);
-        memcpy(padded.data() + LIBUS_RECV_BUFFER_PADDING, bytes.data(), bytes.length());
-        return padded;
-    }
-
-    static void parkHeardBytes(us_socket_t *s, const char *data, size_t length) {
-        auto *httpResponseData = reinterpret_cast<HttpResponseData<SSL> *>(us_socket_ext(s));
-        httpResponseData->parkedRequestBytes.append(std::span<const char>(data, length));
-        httpResponseData->isIdle = false;
-        us_socket_request_writable(s);
-    }
-
-    template <bool IsNodeHttp>
-    static us_socket_t *parseRead(us_socket_t *s, char *data, int length, bool isHeard = false, bool isUnderScript = false) {
         // total overhead is about 210k down to 180k
         // ~210k req/sec is the original perf with write in data
         // ~200k req/sec is with cork and formatting
@@ -382,7 +352,7 @@ private:
         HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(s);
 
         if constexpr (IsNodeHttp) {
-            ((HttpResponseData<SSL, true> *) httpResponseData)->bytesRead += isHeard ? 0 : (unsigned int) length;
+            ((HttpResponseData<SSL, true> *) httpResponseData)->bytesRead += (unsigned int) length;
             /* The FIN waited for the response, so the kernel can still hold its end. A timeout that closes under these bytes resets it. */
             constexpr uint32_t finFollowedDrain = HttpResponseData<SSL>::HTTP_NODE_SHUTDOWN_AFTER_DRAIN | HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED;
             if ((httpResponseData->state & finFollowedDrain) == finFollowedDrain && httpResponseData->socketData) [[unlikely]] {
@@ -441,32 +411,12 @@ private:
         }
 
         if constexpr (IsNodeHttp) {
-            if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_RAW_READS) && httpResponseData->socketData && !isHeard) [[unlikely]] {
-                typename HttpContextData<SSL>::RawRead rawRead{s, data, length, httpContextData->rawRead};
-                httpContextData->rawRead = &rawRead;
+            if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_RAW_READS) && httpResponseData->socketData) [[unlikely]] {
                 httpContextData->nodeHttpHooks->onRawRead(httpResponseData->socketData, data, length);
-                httpContextData->rawRead = rawRead.outer;
                 /* That ran JavaScript: a closed or upgraded socket no longer has an HttpResponseData. */
-                if (rawRead.isParsed) {
-                    if (rawRead.left == 0 || us_socket_is_closed(s)) {
-                        return s;
-                    }
-                    data += length - rawRead.left;
-                    length = rawRead.left;
-                    if (us_socket_kind(s) != socketKind()) {
-                        return us_socket_is_shut_down(s) ? s : us_dispatch_data(s, data, length);
-                    }
-                    if (us_socket_is_shut_down(s) && !httpResponseData->isParserDetached()) {
-                        return s;
-                    }
-                } else if (isClosedOrUpgraded(s)) {
+                if (isClosedOrUpgraded(s)) {
                     return s;
-                } else {
-                    ((HttpResponseData<SSL, true> *) httpResponseData)->bytesParsedAhead += (unsigned int) (length - std::min(rawRead.heard, length));
                 }
-            }
-            if (!isHeard && !parseParkedHeardBytes(s)) [[unlikely]] {
-                return us_socket_is_closed(s) || us_socket_is_shut_down(s) ? s : us_dispatch_data(s, data, length);
             }
         }
 
@@ -495,7 +445,7 @@ private:
         ((AsyncSocket<SSL> *) s)->cork();
 
         /* Mark that we are inside the parser now */
-        typename HttpContextData<SSL>::Parse thisParse{s, httpContextData->parsing, data + length, false, isUnderScript};
+        typename HttpContextData<SSL>::Parse thisParse{s, data + length};
         httpContextData->parsing = &thisParse;
         const bool wasIdle = httpResponseData->isIdle;
         httpResponseData->isIdle = false;
@@ -503,8 +453,6 @@ private:
         /* Bun.serve: a connection has one response slot. While it's taken, the parser parks the next request instead of parsing it. */
         if constexpr (!IsNodeHttp) {
             httpResponseData->updateParkAtNextBoundary();
-        } else {
-            httpResponseData->parkAtNextBoundary = false;
         }
 
         /* node:http compat: maintain the headers/request timeout window (see
@@ -785,26 +733,18 @@ private:
                 if (fin) {
                     httpResponseData->updateParkAtNextBoundary();
                 }
-            } else {
-                httpResponseData->parkAtNextBoundary = fin && httpContextData->parsing->isUnderScript;
             }
             return user;
         }};
 
         auto result = (IsNodeHttp ? http1::Bun__RequestParser__readForNode : http1::Bun__RequestParser__read)(&socket, data, (size_t) length, &options);
 
-        if (result.isParked) [[unlikely]] {
-            if constexpr (!IsNodeHttp) {
-                httpResponseData->parkRequestBytes(data + result.consumed, (unsigned int) ((size_t) length - result.consumed));
-            } else if (auto *rawRead = httpContextData->rawRead; rawRead && rawRead->data == data) {
-                rawRead->left = (int) ((size_t) length - result.consumed);
-            } else {
-                parkHeardBytes(s, data + result.consumed, (size_t) length - result.consumed);
-            }
+        if (!IsNodeHttp && result.isParked) [[unlikely]] {
+            httpResponseData->parkRequestBytes(data + result.consumed, (unsigned int) ((size_t) length - result.consumed));
         }
 
         /* Mark that we are no longer parsing Http */
-        httpContextData->parsing = thisParse.outer;
+        httpContextData->parsing = nullptr;
         if (result.error) {
             /* node:http compat: parse errors surface as the server's 'clientError'
              * event and the JS layer (the user's listener or the default handler)
@@ -903,7 +843,7 @@ private:
             }
 
             /* A read that started no message (empty lines, RFC 9112 2.2) leaves an idle connection idle. */
-            if (wasIdle && !(IsNodeHttp && result.isParked) && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->nodeHttpQueuedPipelinedCount == 0
+            if (wasIdle && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->nodeHttpQueuedPipelinedCount == 0
                 && !httpResponseData->hasIncompleteRequestBody() && !httpResponseData->hasBufferedPartialRequestHeaders()) {
                 httpResponseData->isIdle = true;
             }
@@ -971,11 +911,6 @@ private:
 
     template <bool IsNodeHttp>
     static us_socket_t *onWritable(us_socket_t *s) {
-        if constexpr (IsNodeHttp) {
-            if (!parseParkedHeardBytes(s)) [[unlikely]] {
-                return s;
-            }
-        }
         auto *asyncSocket = reinterpret_cast<AsyncSocket<SSL> *>(s);
         auto *httpResponseData = reinterpret_cast<HttpResponseData<SSL> *>(asyncSocket->getAsyncSocketData());
 
@@ -1155,9 +1090,6 @@ private:
          * HPE_INVALID_EOF_STATE through 'clientError'; the JS layer decides what
          * (if anything) to write and when to destroy the connection. */
         if constexpr (IsNodeHttp) {
-            if (!parseParkedHeardBytes(s)) [[unlikely]] {
-                return us_socket_is_closed(s) ? s : us_dispatch_end(s);
-            }
             HttpContextData<SSL> *httpContextData = getSocketContextDataS(s);
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(s);
 
@@ -1296,47 +1228,6 @@ private:
     };
 
 public:
-    /* node:http: the JS socket emitted 'data'. It's a read of the connection, or something that the program pushed.
-     * A response that has ended keeps the JS socket until the tick of its 'finish'. */
-    static void parseHeard(us_socket_t *s, std::string_view chunk, bool socketHasResponse) {
-        HttpContextData<SSL> *httpContextData = getSocketContextDataS(s);
-        auto *httpResponseData = (HttpResponseData<SSL, true> *) us_socket_ext(s);
-        size_t parsed = (size_t) std::min<uint64_t>(httpResponseData->bytesParsedAhead, chunk.length());
-        httpResponseData->bytesParsedAhead -= parsed;
-        chunk.remove_prefix(parsed);
-        if (chunk.empty() || chunk.length() > INT_MAX) {
-            return;
-        }
-        if (httpContextData->isParsing(s)) {
-            return;
-        }
-        const bool waits = !httpResponseData->parkedRequestBytes.isEmpty()
-            || (socketHasResponse && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && !httpResponseData->hasIncompleteRequestBody());
-        auto *rawRead = httpContextData->rawRead;
-        if (rawRead && rawRead->socket != s) {
-            rawRead = nullptr;
-        }
-        if (rawRead && !rawRead->isParsed) {
-            if (rawRead->heard == 0 && chunk.length() == (size_t) rawRead->length && !waits) {
-                rawRead->isParsed = true;
-                parseRead<true>(s, rawRead->data, rawRead->length, true, true);
-            } else {
-                rawRead->heard += (int) std::min<size_t>(chunk.length(), (size_t) (rawRead->length - rawRead->heard));
-            }
-            return;
-        }
-        if (rawRead && rawRead->left) {
-            parkHeardBytes(s, rawRead->data + rawRead->length - rawRead->left, (size_t) rawRead->left);
-            rawRead->left = 0;
-            return parkHeardBytes(s, chunk.data(), chunk.length());
-        }
-        if (waits) {
-            return parkHeardBytes(s, chunk.data(), chunk.length());
-        }
-        std::string padded = withReadPadding(chunk);
-        parseRead<true>(s, padded.data() + LIBUS_RECV_BUFFER_PADDING, (int) chunk.length(), true, true);
-    }
-
     /* Construct a new HttpContext using specified loop. SSL_CTX is built and
      * owned by TemplatedApp; we only learn about it at listen() time. */
     explicit HttpContext(Loop *loop) {

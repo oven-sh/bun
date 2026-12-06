@@ -765,8 +765,10 @@ impl JSValkeyClient {
         self.asked_server_identity.set(false);
         let ssl_ctx: Option<&uws::SslCtx> = match &self.tls {
             valkey::TLS::None => None,
-            // SAFETY: the VM holds it, and no script runs before the connect.
-            valkey::TLS::Enabled => Some(unsafe { &*crate::jsc_hooks::default_client_ssl_ctx(vm) }),
+            valkey::TLS::Enabled => crate::jsc_hooks::default_client_ssl_ctx(vm).map(|ctx| {
+                // SAFETY: the VM holds it, and no script runs before the connect.
+                unsafe { &*ctx }
+            }),
             valkey::TLS::Custom(custom) => {
                 let config = vm.tls_config((**custom).clone(), false);
                 let hash = config.content_hash();
@@ -776,15 +778,15 @@ impl JSValkeyClient {
                         SSLContextCache::get_or_create_for_client(&config.as_usockets(), &mut err);
                     self._secure.set(ctx.map(|ctx| (hash, ctx)));
                 }
-                let Some((_, secure)) = self._secure.get() else {
-                    let failure = self.dial_failure("Failed to create TLS context");
-                    // Only the VM's termination fails a rejection, and that stays pending.
-                    let _ = self.fail(failure.get());
-                    return Err((hold, Some(failure)));
-                };
-                Some(secure)
+                self._secure.get().as_ref().map(|(_, secure)| &**secure)
             }
         };
+        if ssl_ctx.is_none() && !matches!(self.tls, valkey::TLS::None) {
+            let failure = self.dial_failure("Failed to create TLS context");
+            // Only the VM's termination fails a rejection, and that stays pending.
+            let _ = self.fail(failure.get());
+            return Err((hold, Some(failure)));
+        }
 
         let target = self.address.target();
         let dialed = if ssl_ctx.is_some() {

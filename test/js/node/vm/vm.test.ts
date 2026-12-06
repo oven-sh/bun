@@ -4137,3 +4137,21 @@ test.each([
   }
   expect(stack.split("\n", 3)).toEqual(header);
 });
+
+test.each([
+  ["runInNewContext", (code: string, filename: string) => runInNewContext(code, {}, { filename })],
+  ["runInThisContext", (code: string, filename: string) => runInThisContext(code, { filename })],
+  ["compileFunction", (code: string, filename: string) => compileFunction("return " + code, [], { filename })()],
+])("an error from an anonymous function of %s is printed with its callers once its stack was read", (_, run) => {
+  const code = `(() => {\n  return new Error("boom");\n})`;
+  using dir = tempDir("vm-anonymous-frame", { "script.js": code });
+  const anonymous = run(code, join(String(dir), "script.js"));
+  function caller() {
+    const error = anonymous();
+    capture(error.stack);
+    return error;
+  }
+  const printed = Bun.inspect(caller());
+  expect(printed).toContain(`2 |   return new Error("boom");`);
+  expect(printed).toMatch(/at <anonymous> \(\S*script\.js:2:10\)\n +at caller \(/);
+});

@@ -941,6 +941,28 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     expect(bun.output()).toStartWith("a is 1\n");
   });
 
+  it.skipIf(isWindows)("restarts for a file that keeps its size and its time", async () => {
+    using dir = tempDir("watch-same-tick", {
+      "lib/a.json": "0",
+      "main.js": `
+        const { writeFileSync, readFileSync } = require("fs");
+        const file = __dirname + "/lib/a.json";
+        const isFirstRun = readFileSync(file, "utf8") === "0";
+        process.kill(process.ppid, "SIGSTOP");
+        // Only the first write to a mapped page dates the file.
+        const mapped = isFirstRun ? (writeFileSync(file, "0"), Bun.mmap(file)) : [];
+        if (isFirstRun) mapped[0] = "1".charCodeAt();
+        const a = require(file);
+        mapped[0] = "2".charCodeAt();
+        process.kill(process.ppid, "SIGCONT");
+        console.log("a is " + a);
+      `,
+    });
+    await using bun = watch(String(dir), ["--watch", "main.js"]);
+    await bun.waitFor("a is 2\n");
+    expect(bun.output()).toStartWith("a is 1\n");
+  });
+
   it("hands the options of the config file to the program", async () => {
     using dir = tempDir("watch-config-file", {
       "c.json": JSON.stringify({ nodeOptions: { title: "from-file" }, watch: { watch: true } }),

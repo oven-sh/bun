@@ -3483,10 +3483,12 @@ impl OptionsEnvArg for &'static ZStr {
 }
 
 pub fn is_bootstrap_flag(argument: &[u8]) -> bool {
-    const PREFIXES: [&[u8]; 11] = [
+    if !argument.starts_with(b"--") {
+        return false;
+    }
+    const PREFIXES: [&[u8]; 10] = [
         b"--heapsnapshot-",
         b"--report-",
-        b"--report_",
         b"--experimental-loader",
         b"--experimental-vfs",
         b"--loader",
@@ -3496,14 +3498,21 @@ pub fn is_bootstrap_flag(argument: &[u8]) -> bool {
         b"--trace-sync-io",
         b"--stack-trace-limit",
     ];
-    PREFIXES.iter().any(|prefix| argument.starts_with(prefix))
-        || argument == b"--test"
-        || argument == b"--no-async-context-frame"
-        || argument == b"--entry-url"
-        || argument == b"--bench"
-        || argument == b"--experimental-test-coverage"
-        || argument == b"--experimental-eventsource"
-        || argument == b"--no-experimental-websocket"
+    let end = crate::strings::index_of_char_usize(argument, b'=').unwrap_or(argument.len());
+    let name: Vec<u8> = (argument[..end].iter())
+        .map(|&byte| if byte == b'_' { b'-' } else { byte })
+        .collect();
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        || matches!(
+            &*name,
+            b"--test"
+                | b"--no-async-context-frame"
+                | b"--entry-url"
+                | b"--bench"
+                | b"--experimental-test-coverage"
+                | b"--experimental-eventsource"
+                | b"--no-experimental-websocket"
+        )
 }
 
 static HAS_PRESET_BOOTSTRAP_FLAG: core::sync::atomic::AtomicBool =

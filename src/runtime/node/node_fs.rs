@@ -7765,7 +7765,7 @@ impl NodeFS {
         let result = match flavor {
             Flavor::Sync => self.rm_on_disk_with_retries(args),
             // `fs.promises.rm` retries from a timer.
-            Flavor::Async => self.rm_on_disk(args),
+            Flavor::Async => self.rmdir_first(args).and_then(|()| self.rm_on_disk(args)),
         };
         match (&result, was_there) {
             (Ok(()), true) => forget_in_executable(args.path.slice()),
@@ -7773,6 +7773,17 @@ impl NodeFS {
             (Err(_), _) => {}
         }
         result
+    }
+
+    /// `_rmdir` of `lib/internal/fs/rimraf.js`, for the name that `rmdir` never takes.
+    fn rmdir_first(&mut self, args: &args::Rm) -> Maybe<()> {
+        if cfg!(windows) || !args.recursive || paths::basename(args.path.slice()) != b"." {
+            return Ok(());
+        }
+        match sys::posix::rmdir(args.path.slice_z(&mut self.sync_error_buf)) {
+            Err(err) if err.get_errno() == E::EINVAL => Err(err.with_path(args.path.slice())),
+            _ => Ok(()),
+        }
     }
 
     /// <https://github.com/nodejs/node/blob/v26.12.1/src/node_file.cc#L1802>
@@ -9682,7 +9693,9 @@ pub(crate) fn zig_delete_tree(
         }
 
         if need_to_retry {
-            if top.has_missing_entry && top.had_missing_entry {
+            if (top.has_missing_entry && top.had_missing_entry)
+                || paths::basename(name.as_bytes()) == b".."
+            {
                 return Err(dt_err(E::ENOTEMPTY));
             }
             // Since we closed the handle that the previous iterator used, we

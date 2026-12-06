@@ -151,7 +151,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:tls`](https://nodejs.org/api/tls.html)
 
-🟡 `pskCallback` works up to TLS 1.2. The handshake does not wait for the callback of `'newSession'`. Bun uses BoringSSL, so `tlsSocket.renegotiate()` always fails and `getSharedSigalgs()` returns no information.
+🟡 `pskCallback` works up to TLS 1.2. The handshake does not wait for the callback of `'newSession'`. `--tls-cipher-list` is accepted and has no effect. Bun uses BoringSSL, so `tlsSocket.renegotiate()` always fails and `getSharedSigalgs()` returns no information.
 
 ### [`node:util`](https://nodejs.org/api/util.html)
 

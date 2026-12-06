@@ -95,9 +95,8 @@ pub struct WebWorker {
     /// Borrowed from the proxy's `WorkerOptions` (alive as long as the proxy).
     argv_ptr: *const WTFStringImpl,
     argv_len: usize,
-    exec_argv_ptr: *const WTFStringImpl,
-    exec_argv_len: usize,
-    inherit_exec_argv: bool,
+    /// Of this Worker's proxy or of an ancestor's: its thread holds that one, and joins this thread before it ends.
+    exec_argv: Option<*const [WTFStringImpl]>,
     /// The `NODE_OPTIONS` that hold here in place of the process's.
     node_options: Option<Box<[u8]>>,
     pub(crate) limits: WorkerLimits,
@@ -466,16 +465,11 @@ impl WebWorker {
         unsafe { bun_core::ffi::slice(self.argv_ptr, self.argv_len) }
     }
 
-    /// `None` when
-    /// `inherit_exec_argv` (the worker inherits the parent's execArgv),
-    /// otherwise `Some(slice)` (possibly empty) borrowed from C++ WorkerOptions.
+    /// The `execArgv` of the nearest Worker, from this one up, that was given one. `None` for the process's.
     #[inline]
     pub fn exec_argv(&self) -> Option<&[WTFStringImpl]> {
-        if self.inherit_exec_argv {
-            return None;
-        }
-        // SAFETY: see `argv()`.
-        Some(unsafe { bun_core::ffi::slice(self.exec_argv_ptr, self.exec_argv_len) })
+        // SAFETY: see the field.
+        self.exec_argv.map(|words| unsafe { &*words })
     }
 
     pub fn node_options(&self) -> Option<&[u8]> {
@@ -519,6 +513,7 @@ impl WebWorker {
         exec_argv_ptr: *const WTFStringImpl,
         exec_argv_len: usize,
         node_options: Option<&BunString>,
+        use_system_ca_variable: Option<&BunString>,
         preload_modules_ptr: *const BunString,
         preload_modules_len: usize,
     ) -> Option<bun_ptr::RefPtr<WebWorker>> {
@@ -633,6 +628,7 @@ impl WebWorker {
                 return None;
             }
         }
+        let has_own_options = node_options.is_some() || !inherit_exec_argv;
         let node_options = own_node_options.or_else(|| parent_node_options.map(Box::from));
         let (mut cpu_profiler, mut heap_profiler) = (None, None);
         if inherit_exec_argv && is_node_worker {
@@ -674,18 +670,25 @@ impl WebWorker {
                 (cpu_profiler, heap_profiler) = (flags.cpu_profiler, flags.heap_profiler);
             }
         }
-        let mut limits = match parent.worker_ref() {
-            Some(parent) if inherit_exec_argv => parent.limits,
-            _ => WorkerLimits::default(),
-        };
-        if node_options.is_some() || !inherit_exec_argv {
-            let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+        let exec_argv = match inherit_exec_argv {
+            true => parent.worker_ref().and_then(WebWorker::exec_argv),
             // SAFETY: caller passed valid (ptr,len) borrowed from C++ WorkerOptions.
-            let exec_argv = (!inherit_exec_argv)
-                .then(|| unsafe { bun_core::ffi::slice(exec_argv_ptr, exec_argv_len) });
+            false => Some(unsafe { bun_core::ffi::slice(exec_argv_ptr, exec_argv_len) }),
+        };
+        let mut limits = (parent.worker_ref()).map_or_else(WorkerLimits::default, |it| it.limits);
+        if has_own_options {
+            let hooks = runtime_hooks().expect("RuntimeHooks not installed");
             // SAFETY: the hook only reads the strings, which the caller keeps alive.
-            let own = unsafe { (hooks.limits_of_worker)(node_options.as_deref(), exec_argv) };
-            if own.freezes_intrinsics && !crate::compiled_program::can_load_unused_library_modules()
+            limits = unsafe { (hooks.limits_of_worker)(node_options.as_deref(), exec_argv) };
+            let is_on_in_env = match use_system_ca_variable {
+                Some(value) => bun_core::env_var::string_is_truthy(&value.to_utf8()),
+                None => bun_core::env_var::NODE_USE_SYSTEM_CA.get() == Some(true),
+            };
+            if is_on_in_env || !bun_core::Global::default_ca_store_differs(true) {
+                limits.uses_system_ca.get_or_insert(is_on_in_env);
+            }
+            if limits.freezes_intrinsics
+                && !crate::compiled_program::can_load_unused_library_modules()
             {
                 *error_message = BunString::static_(
                     "Initiated Worker with invalid execArgv flags: --frozen-intrinsics",
@@ -693,9 +696,7 @@ impl WebWorker {
                 *error_is_invalid_exec_argv = true;
                 return None;
             }
-            limits.refuses_system_ca |= own.refuses_system_ca;
-            limits.freezes_intrinsics |= own.freezes_intrinsics;
-            if own.refuses_addons {
+            if limits.refuses_addons {
                 transform_options.allow_addons = Some(false);
             }
         }
@@ -744,9 +745,7 @@ impl WebWorker {
             }),
             argv_ptr,
             argv_len,
-            exec_argv_ptr,
-            exec_argv_len,
-            inherit_exec_argv,
+            exec_argv: exec_argv.map(core::ptr::from_ref),
             node_options,
             limits,
             unresolved_specifier: spec_slice.slice().to_vec().into_boxed_slice(),
@@ -1172,14 +1171,14 @@ impl WebWorker {
         let dot_slash = OnceCell::new();
 
         if !self.has_requested_terminate() {
-            if let Err(errno) = bun_uws::Loop::try_get() {
-                self.exit_called.store(true, Ordering::Relaxed);
+            if let Err(err) = bun_uws::Loop::try_get() {
                 WebWorker__postInitFailedError(
                     self.messaging_proxy,
-                    BunString::static_(<&'static str>::from(errno)),
+                    BunString::clone_utf8(<&str>::from(err).as_bytes()),
                 );
                 self.shutdown();
-                return 1;
+                // Node reports 0 for a worker that never had an environment.
+                return i32::from(!self.is_node_worker);
             }
             let options = virtual_machine::Options {
                 args: transform_options,

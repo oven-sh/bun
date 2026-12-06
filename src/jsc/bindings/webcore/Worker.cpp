@@ -572,7 +572,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateModuleSource, (JSGlobalObject * lexic
         RETURN_IF_EXCEPTION(scope, {});
         String href = callFrame->argument(2).isString() ? callFrame->argument(2).toWTFString(globalObject) : String();
         RETURN_IF_EXCEPTION(scope, {});
-        WTF::URL url = !href.isNull() ? WTF::URL(href) : key.startsWith("data:"_s) ? WTF::URL(key) : WTF::URL::fileURLWithFileSystemPath(key);
+        WTF::URL url = !href.isNull() ? WTF::URL(href) : key.startsWith("data:"_s) ? WTF::URL(key)
+                                                                                   : WTF::URL::fileURLWithFileSystemPath(key);
         auto* code = JSSourceCode::create(vm, makeSource(source, SourceOrigin(url), SourceTaintedOrigin::Untainted, key, TextPosition(), SourceProviderSourceType::Module));
         loader->provideFetch(globalObject, identifier, ScriptFetchParameters::Type::JavaScript, code);
         RETURN_IF_EXCEPTION(scope, {});

@@ -120,6 +120,7 @@ public:
     void postHeapSizeLimitErrorToWorkerObject();
     // Parent thread: the thread was to start after the constructor had returned, and could not. What the constructor throws otherwise.
     void postFailedToStartErrorToWorkerObject();
+    // The thread runs and has no event loop, so it gets no VM. `reason` is the name of the errno.
     void postInitFailedErrorToWorkerObject(String&& reason);
     // The thread's global scope, VM and per-thread state are gone; only the OS thread remains.
     // stoppedByParent: it stopped because it was asked to and never called process.exit() itself.

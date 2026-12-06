@@ -70,7 +70,7 @@ JSC_DEFINE_HOST_FUNCTION(getBundledRootCertificates, (JSC::JSGlobalObject * glob
 
 extern "C" void __attribute__((__noreturn__)) Bun__outOfMemory();
 
-extern "C" void Bun__forEachBundledAndExtraCA(void* list, void (*add)(void*, const Latin1Character*, size_t))
+extern "C" void Bun__forEachDefaultCA(bool usesSystem, void* list, void (*add)(void*, const Latin1Character*, size_t))
 {
     auto addCertificate = [&](std::span<const uint8_t> der, PEMStyle style) {
         auto pem = pemFromDER(der, style);
@@ -82,10 +82,29 @@ extern "C" void Bun__forEachBundledAndExtraCA(void* list, void (*add)(void*, con
     for (size_t i = 0; i < size; i++)
         addCertificate({ certs[i], lens[i] }, PEMStyle::RootCertificates);
 
+    Vector<X509*> parsed;
+    if (usesSystem) {
+        const us_system_certs_t& system = us_get_root_system_certs();
+        for (size_t i = 0, n = system.lazy ? X509_LAZY_CERT_SET_num(system.lazy) : 0; i < n; i++) {
+            if (X509* certificate = X509_LAZY_CERT_SET_get0(system.lazy, i))
+                parsed.append(certificate);
+        }
+        ERR_clear_error();
+        for (size_t i = 0; i < sk_X509_num(system.parsed); i++)
+            parsed.append(sk_X509_value(system.parsed, i));
+    }
     STACK_OF(X509)* extra = us_get_root_extra_cert_instances();
-    for (size_t i = 0; i < sk_X509_num(extra); i++) {
+    for (size_t i = 0; i < sk_X509_num(extra); i++)
+        parsed.append(sk_X509_value(extra, i));
+    if (usesSystem) {
+        for (X509* certificate : us_get_openssl_default_certs()) {
+            if (!parsed.containsIf([&](X509* other) { return !X509_cmp(certificate, other); }))
+                parsed.append(certificate);
+        }
+    }
+    for (X509* certificate : parsed) {
         uint8_t* der = nullptr;
-        int length = i2d_X509(sk_X509_value(extra, i), &der);
+        int length = i2d_X509(certificate, &der);
         if (length < 0)
             Bun__outOfMemory();
         addCertificate({ der, static_cast<size_t>(length) }, PEMStyle::OpenSSL);

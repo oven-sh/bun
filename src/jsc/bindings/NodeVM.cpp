@@ -1221,14 +1221,32 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmWasmCompileDisallowed, (JSC::JSGlobalObject * g
 }
 #endif // ENABLE(WEBASSEMBLY)
 
+static std::atomic<JSC::TaggedNativeFunction> captureStackTraceOfEngine;
+
+JSC_DEFINE_HOST_FUNCTION(jsNodeVmCaptureStackTrace, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSObject* object = callFrame->argument(0).getObject();
+    if (object && object->type() == ProxyObjectType) [[unlikely]]
+        return throwVMTypeError(globalObject, scope, "invalid_argument"_s);
+    if (object && throwIfStackCannotBeDefined(globalObject, scope, object)) [[unlikely]]
+        return {};
+    RELEASE_AND_RETURN(scope, captureStackTraceOfEngine.load(std::memory_order_relaxed)(globalObject, callFrame));
+}
+
 void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     Base::finishCreation(vm);
     RETURN_IF_EXCEPTION(scope, );
     applyDisableProtoFlag(this);
+    auto* errorConstructor = m_errorStructure.constructor(this);
     if (Bun__pretendsToBeNode) [[unlikely]]
-        m_errorStructure.constructor(this)->putDirectNativeFunction(vm, this, vm.propertyNames->captureStackTrace, 2, errorConstructorFuncCaptureStackTrace, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontEnum | 0);
+        errorConstructor->putDirectNativeFunction(vm, this, vm.propertyNames->captureStackTrace, 2, errorConstructorFuncCaptureStackTrace, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontEnum | 0);
+    else {
+        captureStackTraceOfEngine.store(uncheckedDowncast<JSFunction>(errorConstructor->getDirect(vm, vm.propertyNames->captureStackTrace))->nativeFunction(), std::memory_order_relaxed);
+        errorConstructor->putDirectNativeFunction(vm, this, vm.propertyNames->captureStackTrace, 0, jsNodeVmCaptureStackTrace, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontEnum | 0);
+    }
 
     // microtaskMode: "afterEvaluate" — give this context its own microtask
     // queue, like Node's contextify own_microtask_queue. Microtasks enqueued

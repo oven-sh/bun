@@ -304,7 +304,7 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
     static constexpr unsigned char PROTOCOL_DECIDED = 255;
     unsigned char h2PrefaceMatched = 0;
 
-    /* What the parser left for later (parkAtNextBoundary), from parkedRequestBytesStart on. */
+    /* Bun.serve: what the parser left for later (parkAtNextBoundary), from parkedRequestBytesStart on. */
     unsigned int parkedRequestBytesStart = 0;
     WTF::Vector<char> parkedRequestBytes;
     /* The buffer HttpContext::replayParkedRequestBytes is parsing, or nullptr. */
@@ -387,8 +387,6 @@ struct HttpResponseData<SSL, true> : HttpResponseData<SSL, false> {
     bool requestTimeoutReported = false;
     /* The parse error that set HTTP_NODE_PARSING_STOPPED, if one did. */
     HttpParserError parseError = HTTP_PARSER_ERROR_NONE;
-    /* Parsed while the JS socket still buffers them. */
-    uint64_t bytesParsedAhead = 0;
 };
 
 /* Readable name for the IsNodeHttp=true specialization (used by the node:http

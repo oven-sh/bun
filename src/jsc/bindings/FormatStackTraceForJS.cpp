@@ -508,7 +508,7 @@ WTF::String formatStackTrace(
                 sourceURLForFrame = Zig::joinedOr(sourceURLForFrame, "async "_s, sourceURLForFrame);
         }
 
-        if (functionName.isEmpty() && !Bun__pretendsToBeNode && !isOfNodeVM(frame.codeBlock())) {
+        if (functionName.isEmpty() && !Bun__pretendsToBeNode) {
             if (flags & (static_cast<unsigned int>(FunctionNameFlags::Eval) | static_cast<unsigned int>(FunctionNameFlags::Function))) {
                 functionName = "<anonymous>"_s;
             }
@@ -1062,6 +1062,36 @@ extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__captureFramesOfResolve
     object->putDirectCustomAccessor(vm, vm.propertyNames->stack, CustomGetterSetter::create(vm, stackOfResolveMessageGetter, errorInstanceLazyStackCustomSetter), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
 }
 
+bool throwIfStackCannotBeDefined(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSObject* object)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto type = object->type();
+    bool isExtensible;
+    bool hasStack;
+    unsigned attributes = 0;
+    if (type == JSC::CompiledObjectType || type == JSC::SlimClosureType || type == JSC::SlimClosureWithPropertiesType) {
+        // Their Structure doesn't tell.
+        isExtensible = object->methodTable()->isExtensible(object, globalObject);
+        RETURN_IF_EXCEPTION(scope, true);
+        JSC::PropertySlot slot(object, JSC::PropertySlot::InternalMethodType::GetOwnProperty);
+        hasStack = object->methodTable()->getOwnPropertySlot(object, globalObject, vm.propertyNames->stack, slot);
+        RETURN_IF_EXCEPTION(scope, true);
+        attributes = hasStack ? slot.attributes() : 0;
+    } else {
+        isExtensible = object->isStructureExtensible() || type == JSC::GlobalProxyType;
+        hasStack = isValidOffset(object->getDirectOffset(vm, vm.propertyNames->stack, attributes));
+    }
+    if (!isExtensible) [[unlikely]] {
+        throwTypeError(globalObject, scope, "Cannot define property stack, object is not extensible"_s);
+        return true;
+    }
+    if (hasStack && (attributes & JSC::PropertyAttribute::DontDelete)) [[unlikely]] {
+        throwTypeError(globalObject, scope, "Cannot redefine property: stack"_s);
+        return true;
+    }
+    return false;
+}
+
 JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -1077,6 +1107,8 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
 
     JSC::JSObject* errorObject = objectArg.asCell()->getObject();
     JSC::JSValue caller = callFrame->argument(1);
+    if (throwIfStackCannotBeDefined(lexicalGlobalObject, scope, errorObject)) [[unlikely]]
+        return {};
 
     auto stackTraceLimit = lexicalGlobalObject->stackTraceLimit();
     if (!stackTraceLimit) [[unlikely]] {

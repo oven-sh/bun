@@ -901,10 +901,14 @@ extern "C" fn Bun__defaultCASources() -> DefaultCASources {
     }
 }
 
-/// Whether `--no-use-system-ca` would take something out of it.
-pub fn default_ca_store_has_system_roots() -> bool {
+/// Whether `--use-system-ca` would add to it, or `--no-use-system-ca` take something out of it.
+pub fn default_ca_store_differs(uses_system: bool) -> bool {
     let sources = Bun__defaultCASources();
-    sources.bundled && (sources.system || sources.openssl_paths)
+    sources.bundled
+        && match uses_system {
+            true => !sources.system,
+            false => sources.system || sources.openssl_paths,
+        }
 }
 
 /// The `tls.getCACertificates()` types that are part of `"default"`. OpenSSL's default paths have no type, as in Node.

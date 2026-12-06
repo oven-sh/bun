@@ -228,7 +228,7 @@ pub(crate) fn visit_option_words<'w>(
         params,
         &mut iterator,
         NODE_SHORT_ALIASES,
-        super::node_options::long_flag_takes_value,
+        super::node_options::FLAGS,
     );
     while let Ok(Some(arg)) = stream.next() {
         let names = &arg.param.names;

@@ -229,7 +229,8 @@ pub(crate) unsafe fn runtime_state_ptr_of(vm: *mut VirtualMachine) -> *mut Runti
 /// (`RareData.default_client_ssl_ctx`) is in `bun_jsc` but population requires
 /// `RuntimeState.ssl_ctx_cache` (this crate). The cached `SSL_CTX*` is held
 /// until `tls.DEFAULT_CIPHERS` is assigned so the weak-cache entry never tombstones.
-pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> *mut bun_uws::SslCtx {
+/// `None` if BoringSSL refuses the defaults of the thread.
+pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> Option<*mut bun_uws::SslCtx> {
     let slot = &vm.rare_data().default_client_ssl_ctx;
     if slot.get().is_none() {
         let mut err = bun_uws::create_bun_socket_error_t::none;
@@ -242,20 +243,18 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> *mut bun_uws::SslCt
         // digest. The +1 ref returned here is held, so the entry never tombstones.
         let config = vm.tls_config(Default::default(), false);
         let opts = config.as_usockets();
-        match SSLContextCache::get_or_create_digest(&opts, opts.digest(), &mut err) {
-            Some(ctx) => slot.set(Some(ctx)),
-            None => bun_core::Output::panic(format_args!(
-                "default client SSL_CTX init failed: {}",
-                bun_core::fmt::s(err.message().unwrap_or(b"unknown")),
-            )),
-        }
+        slot.set(SSLContextCache::get_or_create_digest(
+            &opts,
+            opts.digest(),
+            &mut err,
+        ));
     }
-    slot.get().as_ref().unwrap().as_ptr().cast()
+    slot.get().as_ref().map(|ctx| ctx.as_ptr().cast())
 }
 
 /// The `RuntimeHooks` slot, which the WebSocket client alone calls.
 #[inline(never)]
-fn default_client_ssl_ctx_for_websocket(vm: &VirtualMachine) -> *mut bun_uws::SslCtx {
+fn default_client_ssl_ctx_for_websocket(vm: &VirtualMachine) -> Option<*mut bun_uws::SslCtx> {
     bun_removable_features::removable_definition!(WebSocket, default_client_ssl_ctx_for_websocket);
     default_client_ssl_ctx(vm)
 }
@@ -1294,6 +1293,14 @@ mod without_on_load_plugins {
             &mut virtual_source_to_use,
             &mut source_blob,
         )?;
+        // A pipe gave its text to the loader already.
+        if flags == FetchFlags::PrintSource
+            && lr.virtual_source.is_none()
+            && bun_sys::stat(&bun_core::ZBox::from_bytes(lr.path.text))
+                .is_ok_and(|stat| !bun_sys::is_regular_file(stat.st_mode as bun_sys::Mode))
+        {
+            return Err(bun_jsc::CrateError::ParseError);
+        }
         let module_type = lr
             .package_json
             .map(|pkg| pkg.module_type)

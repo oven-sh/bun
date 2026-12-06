@@ -1518,8 +1518,14 @@ pub(crate) fn connect(
 
     let port = u16::try_from(port).unwrap_or(0);
 
-    if socket.connect(&connect_host, port) == -1 {
-        let error = dgram_last_error(bun_sys::Tag::connect);
+    let ret = socket.connect(&connect_host, port);
+    if ret != 0 {
+        let error = if ret == -1 {
+            dgram_last_error(bun_sys::Tag::connect)
+        } else {
+            // What `uv_ip4_addr()` and `uv_ip6_addr()` answer.
+            bun_sys::Error::from_code_int(SystemErrno::EINVAL as c_int, bun_sys::Tag::connect)
+        };
         return Err(global_this.throw_value(error.to_js(global_this)));
     }
     this.connect_info.set(Some(ConnectInfo { port }));

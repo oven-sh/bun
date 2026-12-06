@@ -453,6 +453,10 @@ describe.skipIf(isWindows)("default store and OpenSSL's default paths", () => {
         console.log("connected:", connected.join());
       }`;
     const all = "fetch,connect,WebSocket,https,tls";
+    const der = Buffer.from(new X509Certificate(ca1).raw);
+    // The tag of notBefore.
+    der[der.indexOf("3020170d", 0, "hex") + 2] = 0x04;
+    const unparsable = `-----BEGIN CERTIFICATE-----\n${der.toString("base64")}\n-----END CERTIFICATE-----\n`;
 
     async function connected(args: string[], env: Record<string, string>, worker?: object) {
       const server = https.createServer(
@@ -464,12 +468,12 @@ describe.skipIf(isWindows)("default store and OpenSSL's default paths", () => {
       const PORT = String((server.address() as AddressInfo).port);
       using dir = tempDir("flags-of-thread", {
         "ca.pem": localhost.cert,
+        "with-another.pem": unparsable + localhost.cert,
         "main.test.js": `${clients}; test("prints", print);`,
         "main.js": `${clients}
           const { Worker, isMainThread, workerData } = require("worker_threads");
-          const { env, ...options } = ${JSON.stringify(worker ?? {})};
-          if (isMainThread && ${worker !== undefined}) new Worker(__filename, { ...options, env: { ...process.env, ...env } });
-          else if (workerData === "nested") new Worker(__filename);
+          const [level, ...rest] = isMainThread ? ${JSON.stringify([worker ?? []].flat())} : workerData;
+          if (level) new Worker(__filename, { ...level, workerData: rest, env: level.env && { ...process.env, ...level.env } });
           else print();`,
       });
       try {
@@ -496,7 +500,8 @@ describe.skipIf(isWindows)("default store and OpenSSL's default paths", () => {
       }
     }
 
-    const off = "--no-use-system-ca";
+    const [on, off] = ["--use-system-ca", "--no-use-system-ca"];
+    const [inEnv, notInEnv] = [{ NODE_USE_SYSTEM_CA: "1" }, { NODE_USE_SYSTEM_CA: "0" }];
     test.each([
       [["main.js"], {}, undefined, all],
       [["main.js"], {}, { execArgv: [] }, all],
@@ -504,21 +509,62 @@ describe.skipIf(isWindows)("default store and OpenSSL's default paths", () => {
       [["main.js"], {}, { execArgv: [off] }, ""],
       [["main.js"], {}, { execArgv: ["--no_use_system_ca"] }, ""],
       [["main.js"], {}, { execArgv: [off + "=1"] }, ""],
-      [["main.js"], {}, { execArgv: [off], workerData: "nested" }, ""],
+      [["main.js"], {}, [{ execArgv: [off] }, {}], ""],
       [["main.js"], {}, { env: { NODE_OPTIONS: off } }, ""],
       [["main.js"], { NODE_EXTRA_CA_CERTS: "ca.pem" }, { execArgv: [off] }, all],
       [["--use-openssl-ca", "main.js"], {}, { execArgv: [off] }, all],
+      [[off, "main.js"], {}, { execArgv: ["--use-system-ca"] }, all],
+      [[off, "main.js"], {}, [{ execArgv: [on] }, {}], all],
+      [[off, "main.js"], {}, [{ execArgv: [on] }, { env: {} }], all],
+      [[off, "main.js"], {}, [{ execArgv: [on] }, {}, { env: { NODE_OPTIONS: "--no-warnings" } }], all],
+      [[off, "main.js"], {}, [{ execArgv: [on] }, {}, { execArgv: [] }], ""],
+      [[off, "main.js"], {}, [{ execArgv: [on] }, { execArgv: [off] }, {}], ""],
+      [[on, "main.js"], {}, [{ execArgv: [off] }, { env: {} }, { env: {} }], ""],
+      [[on, "main.js"], {}, [{ execArgv: [off] }, {}, { env: { NODE_OPTIONS: on } }], ""],
+      [["main.js"], {}, [{ env: { NODE_OPTIONS: off } }, {}, { execArgv: [] }], ""],
+      [["main.js"], {}, [{ env: { NODE_OPTIONS: off } }, {}, { env: { NODE_OPTIONS: on } }], all],
+      [[off, "main.js"], {}, { env: inEnv }, ""],
+      [[off, "main.js"], {}, { execArgv: [], env: inEnv }, all],
+      [[off, "main.js"], {}, [{ execArgv: [], env: inEnv }, {}, {}], all],
+      [[off, "main.js"], {}, [{ execArgv: [] }, {}, { env: inEnv }], all],
+      [[off, "main.js"], {}, [{ execArgv: [], env: inEnv }, {}, { execArgv: [] }], all],
+      [[off, "main.js"], {}, [{ execArgv: [], env: inEnv }, {}, { env: notInEnv }], ""],
+      [[off, "main.js"], {}, [{ execArgv: [], env: inEnv }, {}, { execArgv: [off] }], ""],
+      [[off, "main.js"], inEnv, [{}, {}, {}], ""],
+      [[off, "main.js"], inEnv, [{}, {}, { execArgv: [] }], all],
+      [["main.js"], {}, [{ execArgv: ["--tls-min-v1.3"] }, {}, {}], "fetch,connect,WebSocket"],
+      [["--tls-min-v1.3", "main.js"], {}, [{ execArgv: [] }, {}, { env: {} }], all],
+      [[off, "main.js"], { SSL_CERT_FILE: "with-another.pem" }, { execArgv: [on] }, all],
+      [[on, "main.js"], {}, { execArgv: [] }, ""],
+      [[on, "main.js"], {}, [{ env: {} }, {}], all],
+      [["main.js"], inEnv, { env: notInEnv }, ""],
+      [["main.js"], inEnv, [{}, { execArgv: [] }], all],
+      [["main.js"], {}, { env: notInEnv }, all],
+      [["test", "--tls-cipher-list", "AES256-SHA"], {}, undefined, all],
+      [["test", "--parallel=2", "--tls_min_v1.3=1"], { NODE_OPTIONS: "--tls-min-v1.2" }, undefined, "fetch,connect,WebSocket"], // prettier-ignore
+      [[off + "=1", "main.js"], {}, undefined, ""],
+      [["main.js"], { BUN_OPTIONS: off + "=1" }, undefined, ""],
+      [["test", off + "=1"], {}, undefined, ""],
+      [["--tls-min-v1.3", "main.js"], {}, undefined, "fetch,connect,WebSocket"],
+      [["--tls-min-v1.3", "main.js"], {}, {}, "fetch,connect,WebSocket"],
+      [["--tls-min-v1.3", "main.js"], {}, { execArgv: [] }, all],
+      [["--tls-min-v1.2", "--tls-min-v1.3", "main.js"], {}, undefined, all],
+      [["main.js"], { NODE_OPTIONS: "--tls-min-v1.3" }, undefined, "fetch,connect,WebSocket"],
+      [["test", "--tls-min-v1.3"], {}, undefined, "fetch,connect,WebSocket"],
+      [["test", "--tls-min-v1.3"], { NODE_OPTIONS: "--tls-min-v1.2" }, undefined, "fetch,connect,WebSocket"],
+      [["test", "--parallel=2", "--tls_min_v1.3"], { NODE_OPTIONS: "--tls-min-v1.2" }, undefined, "fetch,connect,WebSocket"], // prettier-ignore
+      [["test", "--parallel=2", "--no-tls-min-v1.3"], { NODE_OPTIONS: "--tls-min-v1.3" }, undefined, all],
+      [["test", "--parallel=2", "--tls-min-v1.3"], {}, undefined, "fetch,connect,WebSocket"],
+      [["main.js"], {}, { execArgv: ["--tls-min-v1.3"] }, "fetch,connect,WebSocket"],
       [["--no_use_system_ca", "main.js"], {}, undefined, ""],
-      [["--no_use_system_ca", "main.js"], { NODE_USE_SYSTEM_CA: "1" }, {}, ""],
+      [["--no_use_system_ca", "main.js"], { NODE_USE_SYSTEM_CA: "1" }, { env: {} }, ""],
       [["main.js"], { BUN_OPTIONS: "--no_use_system_ca" }, undefined, ""],
       [[off, "--use_system_ca", "main.js"], {}, undefined, all],
       [["test", "--no_use_system_ca"], {}, undefined, ""],
       [["test", off], { NODE_USE_SYSTEM_CA: "1" }, undefined, ""],
       [["test", "--use-system-ca", off], {}, undefined, ""],
-      [["--tls-cipher-list=ECDHE-RSA-AES128-GCM-SHA256", "main.js"], {}, undefined, all],
-      [["--tls-cipher-list=ECDHE-RSA-AES256-GCM-SHA384", "main.js"], {}, undefined, ""],
-      [["--tls_cipher_list", "TLS_AES_128_GCM_SHA256", "main.js"], {}, {}, ""],
-      [["test", "--parallel=2", "--tls-cipher-list=ECDHE-RSA-AES256-GCM-SHA384"], {}, undefined, ""],
+      [["--tls-cipher-list", "AES256-SHA", "main.js"], {}, undefined, all],
+      [["main.js"], { NODE_OPTIONS: "--tls-cipher-list=DEFAULT@SECLEVEL=0" }, {}, all],
     ] as [string[], Record<string, string>, object | undefined, string][])(
       "bun %j with %j, Worker %j -> %j",
       async (args, env, worker, expected) => {

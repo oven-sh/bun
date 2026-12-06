@@ -555,7 +555,7 @@ impl<Id> ComptimeClap<Id> {
             unknown_long_flags_are_errors: opt.unknown_long_flags_are_errors,
             ignored_long_flags: opt.ignored_long_flags,
             unknown_long_flags: opt.unknown_long_flags,
-            node_flag_takes_value: opt.node_flag_takes_value,
+            node_flags: opt.node_flags,
         };
 
         while let Some(arg) = stream.next()? {

@@ -220,10 +220,6 @@ crypto_exports.getRandomValues = function getRandomValues(value) {
   return crypto.getRandomValues(value);
 };
 crypto_exports.constants = $processBindingConstants.crypto;
-{
-  const cipherList = require("internal/options").getOptionValue("--tls-cipher-list");
-  if (cipherList) crypto_exports.constants.defaultCipherList = cipherList;
-}
 
 crypto_exports.KeyObject = KeyObject;
 

@@ -16,6 +16,7 @@ const {
   kIncomingMessage,
 } = require("node:_http_common");
 const { ConnectionsList } = process.binding("http_parser") as any;
+const { UV_ECANCELED, UV_EINVAL } = process.binding("uv");
 const AsyncContextFrame = require("internal/async_context_frame");
 const {
   validateObject,
@@ -1018,7 +1019,7 @@ Server.prototype.listen = function () {
 
     // Windows has no descriptor to listen on. Node reports EINVAL there too.
     if (fd !== undefined && (fd !== (fd | 0) || process.platform === "win32")) {
-      throw new ErrnoException(process.binding("uv").UV_EINVAL, "listen");
+      throw new ErrnoException(UV_EINVAL, "listen");
     }
 
     // listenInCluster
@@ -1797,7 +1798,7 @@ function detachFromHttp(socket, req) {
   socket.removeListener("end", nativeSocketOnEnd);
   socket.removeListener("pause", onSocketPause);
   socket.removeListener("resume", nativeSocketOnResume);
-  socket.removeListener("data", nativeSocketOnData);
+  socket.removeListener("data", noopOnData);
   socket.removeListener("newListener", unconsumeForListener);
   delete socket._onTimeout;
   // Only that function ignores the keep-alive timer, which stays armed while a request is in flight.
@@ -2637,7 +2638,7 @@ function nativeConnectionListener(server: Server, socket) {
   socket.parser = createServerParserShim(socket);
   asyncWrap.hooks?.initHTTPConnection(socket);
   // uWS reads for the parser. The listener keeps the socket flowing like Node's, so that 'end' comes at the peer's FIN.
-  socket.on("data", nativeSocketOnData);
+  socket.on("data", noopOnData);
   socket.on("end", nativeSocketOnEnd);
   if (socket._eventsCount !== 2) {
     socket.on("timeout", socketOnTimeout);
@@ -2680,11 +2681,7 @@ function nativeConnectionListener(server: Server, socket) {
 function unconsumeForListener(this: any, event) {
   if (event === "data" || event === "readable") unconsume(this);
 }
-function nativeSocketOnData(this: any, chunk) {
-  const frame = AsyncContextFrame.current();
-  this[kHandle]?.parseHeard(chunk, this._httpMessage != null);
-  AsyncContextFrame.exchange(frame);
-}
+function noopOnData() {}
 // From here on the socket gets every read before the HTTP parser does, like Node's parser.unconsume().
 function unconsume(socket) {
   const parser = socket.parser;
@@ -2707,7 +2704,7 @@ function tookReadsFromParser(socket) {
   return (
     socket.parser?._consumed === false &&
     socket[kStopParsingOnCloseListener] === true &&
-    socket.listenerCount("data", nativeSocketOnData) === 0
+    socket.listenerCount("data", noopOnData) === 0
   );
 }
 function removeAllListeners(this: any, _event) {
@@ -2822,8 +2819,10 @@ function onConnectionClosed(this: any, tracked, left) {
     } else if (http.drainedAtClose) {
       flushPendingFinish.$call(message);
       socket[kFinishedAtClose] = message;
-    } else {
+    } else if (!socket.destroyed) {
       failHeldCallbacks(message, message[kErrored] ?? socket.errored);
+    } else {
+      setImmediate(failCallbacksStillHeld, message, socket);
     }
   }
   if (socket.destroyed || http.closeError) {
@@ -3601,9 +3600,13 @@ function failHeldCallbacks(res, error) {
   const callback = res[kPendingFinish];
   res[kPendingFinish] = undefined;
   if (callback) res[kPendingCallbacks].push(callback);
-  error ??= $ERR_STREAM_DESTROYED("write");
+  error ??= new ErrnoException(UV_ECANCELED, "write");
   failPendingWriteCallbacks(res, error);
   if (res.finished) process.nextTick(flushEndCallbacks, res, error);
+}
+// The 'close' of the response fails them ahead of itself, unless the program took the listeners off the socket.
+function failCallbacksStillHeld(res, socket) {
+  if (res[kPendingFinish] !== undefined) failHeldCallbacks(res, res[kErrored] ?? socket.errored);
 }
 
 // Node sends the writes of a tick at its end, so a destroy() in that tick fails them.

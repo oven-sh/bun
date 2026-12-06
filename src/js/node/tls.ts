@@ -459,7 +459,6 @@ function newNativeSecureContext(options, cached = false) {
   options.cert ||= null;
   options.ca ||= null;
   options.sessionTimeout ??= 0;
-  options.ciphers ??= cipherListOption;
   if (options.ecdhCurve === undefined) options.ecdhCurve = DEFAULT_ECDH_CURVE;
   const rejectUnauthorized = options.rejectUnauthorized;
   if (rejectUnauthorized !== undefined && typeof rejectUnauthorized !== "boolean") options.rejectUnauthorized = true;
@@ -1278,12 +1277,9 @@ let DEFAULT_ECDH_CURVE = "auto";
 // https://github.com/Jarred-Sumner/uSockets/blob/fafc241e8664243fc0c51d69684d5d02b9805134/src/crypto/openssl.cpp#L519-L523
 let DEFAULT_MIN_VERSION = "TLSv1.2",
   DEFAULT_MAX_VERSION = "TLSv1.3";
-// --tls-cipher-list, until tls.DEFAULT_CIPHERS is assigned.
-let cipherListOption: string | undefined;
 let hasAssignedDefaultCiphers = false;
 let traceTls = false;
 let tlsTracingWarned = false;
-let defaultCACertificateTypes: string[] = getDefaultCACertificateTypes();
 
 // Node seeds the protocol-version defaults from its --tls-min-vX.Y /
 // --tls-max-vX.Y CLI flags; the equivalent flags reach us through
@@ -1292,6 +1288,13 @@ let defaultCACertificateTypes: string[] = getDefaultCACertificateTypes();
 {
   const execArgv = require("internal/options").getOptionNames();
   const ofCommandLine = execArgv.slice(execArgv.length - process.execArgv.length);
+  // `bun test --tls-min-v1.3` is not in process.execArgv.
+  for (const bound of ["min-v1.0", "min-v1.1", "min-v1.2", "min-v1.3", "max-v1.2", "max-v1.3"]) {
+    const flag = `--tls-${bound}`;
+    const isOn = require("internal/options").getOptionValue(flag) === true;
+    if (isOn && !execArgv.includes(flag)) ofCommandLine.push(flag);
+    else if (!isOn && !ofCommandLine.includes(flag)) execArgv.push(`--no-tls-${bound}`);
+  }
   // A bound on the command line takes the place of the one in NODE_OPTIONS.
   const hasFlag = (flag: string) => {
     const family = flag.slice(0, "--tls-min-".length);
@@ -1305,22 +1308,10 @@ let defaultCACertificateTypes: string[] = getDefaultCACertificateTypes();
   else if (hasFlag("--tls-min-v1.3")) DEFAULT_MIN_VERSION = "TLSv1.3";
   if (hasFlag("--tls-max-v1.3")) DEFAULT_MAX_VERSION = "TLSv1.3";
   else if (hasFlag("--tls-max-v1.2")) DEFAULT_MAX_VERSION = "TLSv1.2";
-  cipherListOption = require("internal/options").getOptionValue("--tls-cipher-list") || undefined;
 
-  if (ArrayPrototypeIncludes.$call(defaultCACertificateTypes, "bundled")) {
-    const ofProcess = ArrayPrototypeIncludes.$call(defaultCACertificateTypes, "system");
-    let useSystemCA = ofProcess;
-    if (!Bun.isMainThread) {
-      const on = execArgv.lastIndexOf("--use-system-ca");
-      const off = execArgv.lastIndexOf("--no-use-system-ca");
-      useSystemCA = on === off ? !/^(?:|0|false|no|off)$/i.test(process.env.NODE_USE_SYSTEM_CA ?? "") : on > off;
-    }
-    startLoadingCertificatesOffThread(useSystemCA);
-    // The default store is one for the process, so a Worker that differs gets a list of its own.
-    if (useSystemCA !== ofProcess && getTLSDefaultCA() == null) {
-      defaultCACertificateTypes = useSystemCA ? ["bundled", "system", "extra"] : ["bundled", "extra"];
-      setTLSDefaultCA(cacheDefaultCACertificates());
-    }
+  const types: string[] = getDefaultCACertificateTypes();
+  if (ArrayPrototypeIncludes.$call(types, "bundled")) {
+    startLoadingCertificatesOffThread(ArrayPrototypeIncludes.$call(types, "system"));
   }
 }
 
@@ -1514,7 +1505,7 @@ function cacheDefaultCACertificates() {
   if (defaultCACertificates) return defaultCACertificates;
   defaultCACertificates = [];
 
-  const types = defaultCACertificateTypes;
+  const types = getDefaultCACertificateTypes();
   for (let i = 0; i < types.length; ++i) {
     const certs = getCACertificates(types[i]);
     for (let j = 0; j < certs.length; ++j) {
@@ -1600,7 +1591,6 @@ function getCACertificates(type = "default") {
 }
 
 function getDefaultCiphers() {
-  if (cipherListOption !== undefined) return cipherListOption;
   if (!hasAssignedDefaultCiphers) return $processBindingConstants.crypto.defaultCoreCipherList;
   // TLS_ will always be present until SSL_CTX_set_cipher_list is supported see default_ciphers.h
   const ciphers = getTLSDefaultCiphers();
@@ -1627,7 +1617,6 @@ const tlsExports = {
       newNativeSecureContext({ ciphers: value });
     }
     setTLSDefaultCiphers(value);
-    cipherListOption = undefined;
     hasAssignedDefaultCiphers = true;
   },
   get DEFAULT_ECDH_CURVE() {

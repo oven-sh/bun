@@ -429,8 +429,6 @@ pub struct VirtualMachine {
     pub deferred_task_called_js: Cell<bool>,
     /// When true, drainMicrotasksWithGlobal is suppressed.
     pub(crate) suppress_microtask_drain: core::cell::Cell<bool>,
-    /// A `node:http` server is parsing what its socket emitted as 'data'.
-    pub parses_http_under_script: Cell<bool>,
     /// Set when a `bun test` test or hook finishes. The next microtask drain with no JS on the stack runs the next one.
     pub has_pending_test_step: core::cell::Cell<bool>,
 
@@ -2961,11 +2959,11 @@ pub struct WorkerExecArgvFlags {
     pub invalid: Option<bun_core::ZBox>,
 }
 
-/// What Node's options in a Worker's `execArgv` or `NODE_OPTIONS` take away from it.
+/// What Node's options in a Worker's `execArgv` or `NODE_OPTIONS` change for it.
 #[derive(Copy, Clone, Default)]
 pub struct WorkerLimits {
-    /// `--no-use-system-ca`
-    pub refuses_system_ca: bool,
+    /// `--use-system-ca`, `--no-use-system-ca` or `NODE_USE_SYSTEM_CA=1`. `None` for the store of the process.
+    pub uses_system_ca: Option<bool>,
     /// `--no-addons`
     pub refuses_addons: bool,
     /// `--frozen-intrinsics`
@@ -3050,7 +3048,7 @@ pub struct RuntimeHooks {
     /// supply explicit options. The storage slot lives in `RareData`
     /// (low-tier) but population reaches `RuntimeState.ssl_ctx_cache`
     /// (`bun_runtime`, b2-cycle).
-    pub default_client_ssl_ctx: fn(vm: &VirtualMachine) -> *mut uws::SslCtx,
+    pub default_client_ssl_ctx: fn(vm: &VirtualMachine) -> Option<*mut uws::SslCtx>,
     /// `RareData.sslCtxCache().getOrCreateOpts(opts, &err)` — per-VM
     /// digest-keyed weak `SSL_CTX*` cache. Returns a +1 ref or `None` on
     /// BoringSSL rejection (`err` populated). `SSLContextCache` lives in
@@ -3176,7 +3174,7 @@ impl VirtualMachine {
 
     /// `RareData.defaultClientSslCtx()` — the VM-wide default-trust-store
     /// client `SSL_CTX*` (see [`RuntimeHooks::default_client_ssl_ctx`]).
-    pub fn default_client_ssl_ctx(&self) -> *mut uws::SslCtx {
+    pub fn default_client_ssl_ctx(&self) -> Option<*mut uws::SslCtx> {
         let hooks = runtime_hooks().expect("RuntimeHooks not installed");
         (hooks.default_client_ssl_ctx)(self)
     }
@@ -3441,7 +3439,6 @@ impl VirtualMachine {
             has_started_debugger: Cell::new(false),
             is_inside_deferred_task_queue: Cell::new(false),
             suppress_microtask_drain: Cell::new(false),
-            parses_http_under_script: Cell::new(false),
             has_pending_test_step: Cell::new(false),
             channel_ref: Default::default(),
             channel_ref_overridden: Cell::new(false),
@@ -4505,23 +4502,20 @@ impl VirtualMachine {
             .get_tls_reject_unauthorized()
     }
 
-    /// The TLS 1.2 list assigned through `tls.DEFAULT_CIPHERS` or `--tls-cipher-list`, `None` when never assigned.
+    /// The TLS 1.2 list assigned through `tls.DEFAULT_CIPHERS`, `None` when never assigned.
     pub(crate) fn tls_default_ciphers(&self) -> Option<&[u8]> {
-        let of_process = bun_http::ssl_config::cipher_list_of_process();
-        (self.rare_data.get())
-            .and_then(|rare| rare.tls_default_ciphers())
-            .or(of_process)
+        self.rare_data.get()?.tls_default_ciphers()
     }
 
     /// Returns the `tls.setDefaultCACertificates()` list, or `None` if it was never called.
-    /// The default store is one for the process, so a Worker that trusts less has a list from the start.
+    /// The default store is one for the process, so a Worker that differs has a list from the start.
     pub(crate) fn tls_default_ca(&self) -> Option<&[Box<[u8]>]> {
-        if (self.worker_ref()).is_some_and(|worker| worker.limits.refuses_system_ca)
-            && bun_core::Global::default_ca_store_has_system_roots()
+        if let Some(uses_system) = (self.worker_ref()).and_then(|it| it.limits.uses_system_ca)
+            && bun_core::Global::default_ca_store_differs(uses_system)
             && self.rare_data().tls_default_ca().is_none()
         {
             self.rare_data()
-                .set_tls_default_ca(crate::rare_data::bundled_and_extra_ca());
+                .set_tls_default_ca(crate::rare_data::default_ca_of_worker(uses_system));
         }
         self.rare_data.get()?.tls_default_ca()
     }

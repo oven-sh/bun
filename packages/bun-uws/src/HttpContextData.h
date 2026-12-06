@@ -79,30 +79,12 @@ private:
     /* A read that HttpContext::onData() is parsing. */
     struct Parse {
         struct us_socket_t *socket;
-        /* A handler of that one pushed data on this socket (HttpContext::parseHeard). */
-        Parse *outer;
         const char *endOfRead;
         /* The new owner already has what follows the request head in this read. */
         bool restOfReadTaken = false;
-        /* No tick or job can run, so it ends with the first request that ends. */
-        bool isUnderScript = false;
     };
-    /* The innermost one, nullptr outside a parse. */
+    /* nullptr outside a parse. */
     Parse *parsing = nullptr;
-
-    /* node:http: a read that the listeners of the JS socket are hearing. The first of them stands for the parser. */
-    struct RawRead {
-        struct us_socket_t *socket;
-        char *data;
-        int length;
-        RawRead *outer;
-        /* What that listener got of it in pieces. */
-        int heard = 0;
-        bool isParsed = false;
-        /* What that parse left of it. */
-        int left = 0;
-    };
-    RawRead *rawRead = nullptr;
 
     HttpRouter<RouterData> router;
     /* Set by enableNodeHttpCompat(). A socket only has socketData in such a context. */
@@ -140,17 +122,12 @@ public:
 
     /* Per socket: the response of another one can complete under a parse, in a microtask of the dispatch. */
     bool isParsing(struct us_socket_t *s) const {
-        for (Parse *parse = parsing; parse; parse = parse->outer) {
-            if (parse->socket == s) {
-                return true;
-            }
-        }
-        return false;
+        return parsing && parsing->socket == s;
     }
 
     void markRestOfReadTaken(struct us_socket_t *s) {
-        for (Parse *parse = parsing; parse; parse = parse->outer) {
-            parse->restOfReadTaken |= parse->socket == s;
+        if (isParsing(s)) {
+            parsing->restOfReadTaken = true;
         }
     }
 };

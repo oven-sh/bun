@@ -273,6 +273,72 @@ describe.concurrent("NODE_OPTIONS", () => {
     });
   });
 
+  test.each([
+    "--abort-on-uncaught-exception",
+    "--enable-source-maps",
+    "--experimental-require-module",
+    "--no-use-system-ca",
+    "--no_addons",
+    "--no_env_file",
+    "--report-compact",
+    "--trace-sync-io",
+  ])("the value in %s=1 is ignored", async flag => {
+    expect(await run("", `${flag}=1`, "-p", "1")).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["install"],
+    ["pm", "cache"],
+    ["exec", "exit 0"],
+    ["build", "a.js"],
+    ["x", "--help"],
+    ["upgrade", "--help"],
+  ])("BUN_OPTIONS=--enable-source-maps=1 bun %s", async (...args) => {
+    using dir = tempDir("bun-options-value", { "package.json": "{}", "a.js": "" });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_OPTIONS: "--enable-source-maps=1 --no-use-system-ca=1 --trace-sync-io=0" },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).not.toContain("does not take a value");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["--no_env_file=false", "process.env.A", "1"],
+    ["--expose_gc=false", "typeof gc", "undefined"],
+    ["--entry_url=1 --no_experimental_websocket=1", "typeof WebSocket", "undefined"],
+  ])("bun %s -p %j", async (flags, source, expected) => {
+    using dir = tempDir("flag-with-value", { ".env": "A=1" });
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...flags.split(" "), "-p", source], cwd: String(dir), env: bunEnv });
+    expect([await proc.stdout.text(), await proc.exited]).toEqual([expected + "\n", 0]);
+  });
+
+  test.each(["--abort-on-uncaught-exception=false", "--jitless=false"])("%s is no option", async flag => {
+    for (const [argv0, NODE_OPTIONS, args, exitCode] of [
+      ["bun", "", [flag], 1],
+      ["bun", flag, [], 1],
+      ["node", "", [flag], 9],
+      ["node", flag, [], 9],
+    ] as const) {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...args, "-e", `console.log(typeof WebAssembly); throw 1`],
+        argv0,
+        env: { ...bunEnv, NODE_OPTIONS },
+        stderr: "ignore",
+      });
+      expect([await proc.stdout.text(), await proc.exited]).toEqual([exitCode === 1 ? "object\n" : "", exitCode]);
+    }
+  });
+
+  test("--permission=0 is --permission", async () => {
+    const { stdout } = await run("", "--permission=0", "-p", "process.permission.has('fs.read')");
+    expect(stdout).toBe("false\n");
+  });
+
   test("options of other Node versions are skipped", async () => {
     expect(await run("--not-an-option value --no-experimental-fetch --title=abc", "-p", "process.title")).toEqual({
       stdout: "abc\n",
@@ -1678,6 +1744,20 @@ describe.concurrent("the console of node", () => {
     const { stderr } = await node(`process.stderr; throw new Error(Buffer.alloc(2e6, "a").toString())`);
     expect(stderr).toInclude("Error: " + Buffer.alloc(2e6, "a").toString());
   });
+
+  test.each(["boom", "", "failed\n    at 10.0.0.1:5432"])(
+    "Bun.inspect() has the callers of an anonymous function once the stack was read: %j",
+    async message => {
+      const { stdout } = await node(`function caller(make) { return make(); }
+        const error = caller(() => new Error(${JSON.stringify(message)}));
+        error.stack;
+        console.log(Bun.inspect(error));`);
+      expect(stdout.match(/^ {6}at .*/gm)!.slice(0, 2)).toEqual([
+        expect.stringMatching(/at \S+:2:36$/),
+        expect.stringMatching(/at caller \(\S+:1:32\)$/),
+      ]);
+    },
+  );
 
   test("keeps its place among the writes to process.stdout", async () => {
     const { stdout } = await node(`for (let i = 0; i < 2000; i++) {

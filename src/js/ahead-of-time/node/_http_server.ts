@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c3588a1f66eab555b863a571162ed3f54f0a1b1e57945ff61bcfc03b660276ff.
+// Written against that file with the SHA-256 668a492a58b0423c25651928fc2472b28c2b2febf93a4af5a2e6e01c280e7895.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -54,6 +54,7 @@ interface ConnectionsList {
   expired(headersTimeout: number, requestTimeout: number): $Node.HTTPParser[];
 }
 const { ConnectionsList } = process.binding("http_parser") as { ConnectionsList: new () => ConnectionsList };
+const { UV_ECANCELED, UV_EINVAL } = process.binding("uv");
 const AsyncContextFrame = require("internal/async_context_frame");
 const {
   validateObject,
@@ -1456,7 +1457,7 @@ Server.prototype.listen = function (this: $Node.HttpServer) {
 
     // Windows has no descriptor to listen on. Node reports EINVAL there too.
     if (fd !== undefined && (fd !== (fd | 0) || process.platform === "win32")) {
-      throw new ErrnoException(process.binding("uv").UV_EINVAL, "listen");
+      throw new ErrnoException(UV_EINVAL, "listen");
     }
 
     // listenInCluster
@@ -2504,7 +2505,7 @@ function detachFromHttp(socket: $Node.HttpServerSocket, req: $Node.IncomingMessa
   socket.removeListener("end", nativeSocketOnEnd);
   socket.removeListener("pause", onSocketPause);
   socket.removeListener("resume", nativeSocketOnResume);
-  socket.removeListener("data", nativeSocketOnData);
+  socket.removeListener("data", noopOnData);
   socket.removeListener("newListener", unconsumeForListener);
   delete (socket as any)._onTimeout;
   // Only that function ignores the keep-alive timer, which stays armed while a request is in flight.
@@ -3434,7 +3435,7 @@ function nativeConnectionListener(server: $Node.HttpServer, socket: $Node.HttpSe
   socket.parser = createServerParserShim(socket);
   asyncWrap.hooks?.initHTTPConnection(socket);
   // uWS reads for the parser. The listener keeps the socket flowing like Node's, so that 'end' comes at the peer's FIN.
-  socket.on("data", nativeSocketOnData);
+  socket.on("data", noopOnData);
   socket.on("end", nativeSocketOnEnd);
   socket.on("timeout", socketOnTimeout);
   socket.on("error", socketOnError);
@@ -3489,11 +3490,7 @@ function resumeUnlessFlowing(this: $Node.HttpServerSocket, asksWhetherReadable: 
 function unconsumeForListener(this: $Node.HttpServerSocket, event: $Node.EventName) {
   if (event === "data" || event === "readable") unconsume(this);
 }
-function nativeSocketOnData(this: $Node.HttpServerSocket, chunk: Uint8Array) {
-  const frame = AsyncContextFrame.current();
-  this[kHandle]?.parseHeard(chunk, this._httpMessage != null);
-  AsyncContextFrame.exchange(frame);
-}
+function noopOnData() {}
 // From here on the socket gets every read before the HTTP parser does, like Node's parser.unconsume().
 function unconsume(socket: $Node.HttpServerSocket) {
   const parser = socket.parser;
@@ -3516,7 +3513,7 @@ function tookReadsFromParser(socket: $Node.HttpServerSocket) {
   return (
     socket.parser?._consumed === false &&
     socket[kStopParsingOnCloseListener] === true &&
-    socket.listenerCount("data", nativeSocketOnData) === 0
+    socket.listenerCount("data", noopOnData) === 0
   );
 }
 function removeAllListeners(this: $Node.HttpServerSocket, _event?: string | symbol) {
@@ -3640,8 +3637,10 @@ function onConnectionClosed(
     } else if (http.drainedAtClose) {
       flushPendingFinish.$call(message);
       socket[kFinishedAtClose] = message;
-    } else {
+    } else if (!socket.destroyed) {
       failHeldCallbacks(message, message[kErrored] ?? socket.errored);
+    } else {
+      setImmediate(failCallbacksStillHeld, message, socket);
     }
   }
   if (socket.destroyed || http.closeError) {
@@ -4924,9 +4923,13 @@ function failHeldCallbacks(res: $Node.ServerResponse, error: Error | null | unde
   const callback = res[kPendingFinish];
   res[kPendingFinish] = undefined;
   if (callback) addPendingCallback(res, callback);
-  error ??= $ERR_STREAM_DESTROYED("write");
+  error ??= new ErrnoException(UV_ECANCELED, "write");
   failPendingWriteCallbacks(res, error);
   if (res.finished) process.nextTick(flushEndCallbacks, res, error);
+}
+// The 'close' of the response fails them ahead of itself, unless the program took the listeners off the socket.
+function failCallbacksStillHeld(res: $Node.ServerResponse, socket: $Node.HttpServerSocket) {
+  if (res[kPendingFinish] !== undefined) failHeldCallbacks(res, res[kErrored] ?? socket.errored);
 }
 
 // Node sends the writes of a tick at its end, so a destroy() in that tick fails them.

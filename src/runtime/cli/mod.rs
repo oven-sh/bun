@@ -1358,7 +1358,7 @@ pub(crate) mod command {
                     [&full_argv[..options_len], full_argv]
                 });
                 bun::set_argv(options_argv);
-                super::node_options::ignore_environment();
+                super::node_options::read_only(options_argv);
 
                 // Handle actual options to parse.
                 let result = init(Tag::AutoCommand, log)?;
@@ -1371,6 +1371,7 @@ pub(crate) mod command {
 
             // If no compile_exec_argv, skip executable name if present
             offset_for_passthrough = 1.min(bun::argv().len());
+            super::node_options::read_only(&bun::argv().as_slice()[..offset_for_passthrough]);
 
             break 'brk write_context_no_parse(log);
         };

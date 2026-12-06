@@ -164,7 +164,7 @@ struct alignas(8) HttpParser {
     /* node:http: every byte until the peer's FIN is body. onEnd delivers the fin and clears this. */
     bool nodeHttpBodyUntilEof;
     bool isConnectRequest;
-    /* The read stops at the next request boundary. HttpContext::onData derives it, and parks the rest. */
+    /* Bun.serve: the read stops at the next request boundary. HttpContext::onData derives it, and parks the rest. */
     bool parkAtNextBoundary;
 
     HttpParser() { http1::Bun__RequestParser__construct(this, BUN_DEFAULT_MAX_HTTP_HEADER_SIZE); }

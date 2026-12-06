@@ -596,4 +596,26 @@ describe("bundler", () => {
       validate: expectFullJSCConfiguration,
     },
   });
+
+  for (const [name, compile] of [
+    ["", true],
+    ["WithExecArgv", { execArgv: ["--smol"] }],
+  ] as const) {
+    itBundled("compile/ArgumentsOfACompiledProgramAreItsOwn" + name, {
+      compile,
+      backend: "cli",
+      files: {
+        "/entry.ts": /* js */ `
+          const source = 'console.log([require("tls").DEFAULT_MIN_VERSION, Object.isFrozen(Array.prototype), typeof preloaded].join())';
+          new Function("require", source)(require);
+          for (const options of [{}, { env: {} }]) new (require("worker_threads").Worker)(source, { eval: true, ...options });`,
+      },
+      runtimeFiles: { "/preload.js": `globalThis.preloaded = 1;` },
+      run: {
+        args: ["--tls-min-v1.3", "--frozen-intrinsics", "--require", "./preload.js"],
+        setCwd: true,
+        stdout: "TLSv1.2,false,undefined\nTLSv1.2,false,undefined\nTLSv1.2,false,undefined",
+      },
+    });
+  }
 });

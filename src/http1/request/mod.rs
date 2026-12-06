@@ -122,9 +122,9 @@ impl RequestParser {
         take(&mut self.trailers)
     }
 
-    /// `Bun.serve()`: not behind the last request. Parking can pause reads, and closing over unread bytes resets the connection.
+    /// Not behind the last request: parking can pause reads, and closing over unread bytes resets the connection.
     fn is_parking<const IS_NODE: bool>(&self) -> bool {
-        self.parks_next_request && (IS_NODE || !self.is_closing)
+        !IS_NODE && self.parks_next_request && !self.is_closing
     }
 
     fn check_trailers(&self, options: &RequestOptions) -> Result<(), RequestError> {

@@ -2239,6 +2239,12 @@ test.each([
   );
 });
 
+test("Error.captureStackTrace of a node:vm context throws for a Proxy too", () => {
+  expect(() => runInContext("Error.captureStackTrace(new Proxy({}, {}))", createContext({}))).toThrow(
+    expect.objectContaining({ name: "TypeError", message: "invalid_argument" }),
+  );
+});
+
 test("Error.captureStackTrace accepts objects that aren't themselves a Proxy", () => {
   const context = createContext({});
   const inherits = Object.create(new Proxy({}, {}));

@@ -188,6 +188,24 @@ macro_rules! parse_params {
     };
 }
 
+/// What Node does with a long flag.
+#[derive(Clone, Copy)]
+pub struct NodeFlags {
+    /// For one that is no param.
+    pub takes_value: fn(&[u8]) -> bool,
+    /// For a param without a value, in `--flag=value`.
+    pub unexpected_value: fn(&[u8]) -> UnexpectedValue,
+    /// `_` in its name also stands for `-`.
+    pub reads_underscores: bool,
+}
+
+pub enum UnexpectedValue {
+    IsIgnored,
+    IsRefused,
+    /// It is read as a flag that is no param.
+    SkipsFlag,
+}
+
 /// The names a `Param` can have.
 #[derive(Clone, Copy, Default)]
 pub struct Names {
@@ -403,9 +421,7 @@ pub struct ParseOptions<'a> {
     pub preset_args: &'static [&'static [u8]],
     /// `preset_args` stand for the arguments of the process.
     pub reads_only_preset_args: bool,
-    /// For a command that takes Node's flags: whether the argument after a flag that no param
-    /// names is its value. `_` in the name of a flag then also stands for `-`.
-    pub node_flag_takes_value: Option<fn(&[u8]) -> bool>,
+    pub node_flags: Option<NodeFlags>,
 }
 
 /// Long flags, written without the dashes, that are skipped instead of failing the parse when
@@ -545,7 +561,7 @@ pub fn parse<Id: 'static>(
             unknown_long_flags: opt.unknown_long_flags,
             preset_args: &[],
             reads_only_preset_args: false,
-            node_flag_takes_value: opt.node_flag_takes_value,
+            node_flags: opt.node_flags,
         },
     )?;
     Ok(Args { clap })
@@ -575,7 +591,7 @@ pub fn parse_with_table<Id: 'static>(
             unknown_long_flags: opt.unknown_long_flags,
             preset_args: &[],
             reads_only_preset_args: false,
-            node_flag_takes_value: opt.node_flag_takes_value,
+            node_flags: opt.node_flags,
         },
     )?;
     Ok(Args { clap })

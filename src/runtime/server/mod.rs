@@ -701,7 +701,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         resp: &mut uws_sys::NewAppResponse<SSL>,
     ) {
         use bun_http_jsc::method_jsc::MethodJsc as _;
-        use node_http_response::{Flags as NhrFlags, drain_microtasks_of_parse};
+        use node_http_response::Flags as NhrFlags;
 
         jsc::mark_binding!();
 
@@ -809,7 +809,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                         vm.event_loop().leave_async_context_of_callback();
                         has_drained = false;
                     } else {
-                        has_drained = drain_microtasks_of_parse(vm);
+                        vm.drain_microtasks();
                     }
                     // The drain ran script: an exception it left (a termination
                     // request landing in it) ends this dispatch like a throw
@@ -892,7 +892,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
         drop(strong_promise);
         if needs_to_drain {
-            drain_microtasks_of_parse(vm);
+            vm.drain_microtasks();
         }
     }
 

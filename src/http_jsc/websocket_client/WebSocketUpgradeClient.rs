@@ -407,7 +407,7 @@ where
                         break 'brk Some(raw);
                     }
                 }
-                Some(vm.default_client_ssl_ctx())
+                Some(vm.default_client_ssl_ctx()?)
             }
         } else {
             None

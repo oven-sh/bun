@@ -109,7 +109,7 @@ pub(crate) fn limits_of_worker(
 ) -> WorkerLimits {
     bun_removable_features::removable_definition!(Worker, limits_of_worker);
     with_options_of_worker(environment, exec_argv, |options| WorkerLimits {
-        refuses_system_ca: options.has("--use-system-ca") && !options.flag("--use-system-ca"),
+        uses_system_ca: (options.has("--use-system-ca")).then(|| options.flag("--use-system-ca")),
         refuses_addons: !options.flag("--addons"),
         freezes_intrinsics: options.flag("--frozen-intrinsics"),
     })

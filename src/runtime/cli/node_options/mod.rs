@@ -279,6 +279,46 @@ fn takes_value_by_table(name: &[u8]) -> bool {
     (is_node() || name != b"--run") && find(name).is_some_and(NodeOption::takes_value)
 }
 
+/// Node ignores the value of its booleans. The flags that Bun 1.4 knew by this spelling go on refusing one.
+fn unexpected_value_of_long_flag(name: &[u8]) -> bun_clap::UnexpectedValue {
+    use bun_clap::UnexpectedValue::{IsIgnored, IsRefused, SkipsFlag};
+    let dashed = normalize(name);
+    match &*dashed {
+        b"abort-on-uncaught-exception" | b"jitless" => SkipsFlag,
+        b"enable-source-maps"
+        | b"entry-url"
+        | b"experimental-dtls"
+        | b"experimental-print-required-tla"
+        | b"experimental-shadow-realm"
+        | b"experimental-vfs"
+        | b"frozen-intrinsics"
+        | b"permission"
+        | b"permission-audit"
+        | b"trace-sync-io" => IsIgnored,
+        it if it.starts_with(b"allow-")
+            || it.starts_with(b"report-")
+            || it.ends_with(b"require-module") =>
+        {
+            IsIgnored
+        }
+        it if it == name => IsRefused,
+        it if call_removable!(NodeOptions, ReturnDefault, is_boolean_by_table, it) => IsIgnored,
+        _ => SkipsFlag,
+    }
+}
+
+#[inline(never)]
+fn is_boolean_by_table(name: &[u8]) -> bool {
+    let positive = name.strip_prefix(b"no-").unwrap_or(name);
+    find(&[b"--", positive].concat()).is_some_and(|option| option.kind == Kind::Boolean)
+}
+
+pub(crate) const FLAGS: bun_clap::NodeFlags = bun_clap::NodeFlags {
+    takes_value: long_flag_takes_value,
+    unexpected_value: unexpected_value_of_long_flag,
+    reads_underscores: true,
+};
+
 /// The other one of `x` and `no-x`, if `--name` has the last word.
 #[cold]
 pub(crate) fn overruled_by(name: &[u8]) -> Option<Vec<u8>> {
@@ -502,6 +542,22 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
             break;
         }
 
+        // V8 refuses `--jitless=false`.
+        if attached.is_some()
+            && found.is_some_and(|option| option.kind == Kind::V8Option)
+            && !name.starts_with(b"--max-")
+            && name != b"--disallow-code-generation-from-strings"
+        {
+            if knows_process_options && !runs_among_processes_of_bun() {
+                parsed.error = message(&[b"bad option: ", word]);
+                break;
+            }
+            if !repeats_exec_argv_of_process(word, source) {
+                parsed.unhandled.push(word.into());
+            }
+            continue;
+        }
+
         for (cause, implied, value) in IMPLICATIONS {
             let cause = cause.as_bytes();
             let applies = match cause.strip_prefix(b"--no-") {
@@ -544,7 +600,7 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
                 continue;
             }
             // `--no-env-file`
-            if has_bun_flags && bun_param(word).is_some() {
+            if has_bun_flags && bun_param(&normalize(written_name)).is_some() {
                 parsed.of_bun.push(word.into());
                 continue;
             }
@@ -676,16 +732,22 @@ static PRESET: OnceLock<Vec<Setting>> = OnceLock::new();
 static PRESET_WORDS: OnceLock<Vec<Box<[u8]>>> = OnceLock::new();
 static PRESET_WORD_SLICES: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
 
-/// A compiled executable is not configured through Node's environment variable or files.
-pub(crate) fn ignore_environment() {
+/// A compiled executable is not configured through Node's environment variable or files, and its
+/// arguments are the program's. `argv` has its name, the embedded flags and `BUN_OPTIONS`.
+pub(crate) fn read_only(argv: &'static [&'static bun_core::ZStr]) {
     IGNORES_ENVIRONMENT.store(true, Ordering::Relaxed);
+    let _ = ARGV.set(argv);
 }
 
 fn process_argv() -> Vec<&'static [u8]> {
-    let argv = ARGV.get().copied();
-    (argv.unwrap_or_else(|| bun_core::argv().as_slice()).iter())
-        .map(|word| word.as_bytes())
-        .collect()
+    let argv =
+        ARGV.get()
+            .copied()
+            .unwrap_or_else(|| match bun_standalone_graph::Graph::get_ref() {
+                Some(_) => &[],
+                None => bun_core::argv().as_slice(),
+            });
+    argv.iter().map(|word| word.as_bytes()).collect()
 }
 
 fn process_exec_argv() -> Vec<&'static [u8]> {
@@ -1374,6 +1436,15 @@ pub(crate) struct Options<'a>(pub &'a [Setting]);
 pub(crate) fn process() -> Options<'static> {
     Options(process_settings())
 }
+
+pub(crate) const TLS_VERSIONS: [&str; 6] = [
+    "--tls-min-v1.0",
+    "--tls-min-v1.1",
+    "--tls-min-v1.2",
+    "--tls-min-v1.3",
+    "--tls-max-v1.2",
+    "--tls-max-v1.3",
+];
 
 /// `None` where `--trim` removed Node's options: the executable reads Bun's own flags alone.
 pub(crate) fn flag_of_process(name: &'static str) -> Option<bool> {

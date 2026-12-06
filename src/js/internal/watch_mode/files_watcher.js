@@ -12,7 +12,7 @@ const { TIMEOUT_MAX } = require("internal/test_runner/shims");
 
 const EventEmitter = require("node:events");
 const { addAbortListener } = require("internal/abort_listener");
-const { statSync, watch } = require("node:fs");
+const { readFileSync, statSync, watch } = require("node:fs");
 const { resolve, dirname, sep } = require("node:path");
 const { clearTimeout, setTimeout } = require("node:timers");
 
@@ -26,6 +26,8 @@ const isParentPath = (parentCandidate, childCandidate) => {
   const normalizedParent = StringPrototypeEndsWith(parent, sep) ? parent : parent + sep;
   return StringPrototypeStartsWith(child, normalizedParent);
 };
+
+const hashOf = file => `${Bun.hash(readFileSync(file)) | 1n}`;
 
 class FilesWatcher extends EventEmitter {
   #watchers = new SafeMap();
@@ -154,12 +156,14 @@ class FilesWatcher extends EventEmitter {
       const records = (pending + chunk).split("\0");
       pending = records.pop();
       for (const record of records) {
-        const { 0: changed, 1: size } = record.split(":", 2);
-        const file = record.slice(changed.length + size.length + 2);
+        const { 0: changed, 1: size, 2: content } = record.split(":", 3);
+        const file = record.slice(changed.length + size.length + content.length + 3);
         try {
           this.filterFile(file, key);
           const now = file && statSync(file, { bigint: true, throwIfNoEntry: false });
-          if (now && `${now.ctimeNs}` !== changed) this.#onChange(file, "change");
+          if (now && (`${now.ctimeNs}` !== changed || (content !== "0" && hashOf(file) !== content))) {
+            this.#onChange(file, "change");
+          }
         } catch {
           // Failed watching file. ignore
         }

@@ -1930,7 +1930,7 @@ impl NodeHTTPResponse {
         }
         self.on_data_or_aborted(b"", true, AbortEvent::None, callback);
         if self.flags.get().contains(Flags::DRAINS_AT_END_OF_REQUEST) {
-            drain_microtasks_of_parse(VirtualMachine::get());
+            VirtualMachine::get().drain_microtasks();
         }
     }
 
@@ -2794,32 +2794,7 @@ fn capture_headers(request: &bun_http1::request::Request<'_>) -> (Vec<u8>, Dispa
 
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__NodeHTTP__drainMicrotasks() {
-    drain_microtasks_of_parse(VirtualMachine::get());
-}
-
-/// Returns false where the script that called the parser is still running: they run after it.
-#[inline]
-pub(crate) fn drain_microtasks_of_parse(vm: &VirtualMachine) -> bool {
-    let drains = !vm.parses_http_under_script.get();
-    if drains {
-        vm.drain_microtasks();
-    }
-    drains
-}
-
-/// # Safety
-/// `parse` takes `context`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__NodeHTTP__parseUnderScript(
-    context: *mut c_void,
-    parse: unsafe extern "C" fn(*mut c_void),
-) {
-    let vm = VirtualMachine::get();
-    let _entered = vm.event_loop().enter_scope_without_checkpoint();
-    let outer = vm.parses_http_under_script.replace(true);
-    // SAFETY: the caller's contract.
-    unsafe { parse(context) };
-    vm.parses_http_under_script.set(outer);
+    VirtualMachine::get().drain_microtasks();
 }
 
 /// # Safety

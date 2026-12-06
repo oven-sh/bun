@@ -118,6 +118,8 @@ impl Taskable for S3HttpSimpleTask {
     /// A response the HTTP thread handed back during teardown: its native
     /// completion is what finishes the caller's operation (and settles a promise
     /// nobody can observe — script is forbidden), so run it.
+    // Out of line, the linker folds it with the entry point that has the same body, which `--trim` then keeps.
+    #[inline(always)]
     fn release_unrun(this: Self::Payload) {
         let _ = this.on_response();
     }

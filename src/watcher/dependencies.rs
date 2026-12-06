@@ -1,11 +1,11 @@
-//! How a program tells the process that restarts it which files it depends on: `<changed>:<size>:<path>\0` on a pipe.
+//! How a program tells the process that restarts it which files it depends on: `<changed>:<size>:<content>:<path>\0` on a pipe.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::io::Write as _;
 
 use bun_collections::StringSet;
 use bun_core::strings;
-use bun_sys::{Fd, File};
+use bun_sys::{Fd, File, O};
 use bun_threading::Guarded;
 
 /// Tells one state of a file from another. The default is for a file that is missing.
@@ -13,17 +13,67 @@ use bun_threading::Guarded;
 pub struct Stamp {
     changed: u64,
     size: u64,
+    /// A hash, if the next write could still get the same `changed`. Otherwise 0.
+    content: u64,
 }
+
+/// In nanoseconds. FAT has the coarsest. Linux before 6.13 counts timer ticks on every file system.
+const LONGEST_CLOCK_STEP: i128 = 2_000_000_000;
+const LARGEST_HASHED_FILE: u64 = 1024 * 1024;
 
 impl Stamp {
     pub fn of(path: &[u8]) -> Stamp {
+        let time = bun_core::time::nano_timestamp();
+        let (mut stamp, is_file) = Stamp::without_content(path);
+        if is_file && stamp.is_recent_at(time) {
+            stamp.content = stamp.hash(path);
+        }
+        stamp
+    }
+
+    /// Whether the file at `path` is another than the one that got `self`.
+    pub fn update(&mut self, path: &[u8], compares_content: bool) -> bool {
+        let time = bun_core::time::nano_timestamp();
+        let (now, is_file) = Stamp::without_content(path);
+        let compares_content = compares_content && is_file && self.content != 0;
+        let differs = (now.changed, now.size) != (self.changed, self.size)
+            || (compares_content && self.content != now.hash(path));
+        if differs || (compares_content && !now.is_recent_at(time)) {
+            *self = now;
+        }
+        differs
+    }
+
+    /// Whether [`Stamp::of`] can tell more by now.
+    pub fn lacks_content(self) -> bool {
+        self.content == 0 && self.is_recent_at(bun_core::time::nano_timestamp())
+    }
+
+    fn without_content(path: &[u8]) -> (Stamp, bool) {
         bun_sys::stat(&bun_paths::Path::from(path)).map_or_else(
-            |_| Stamp::default(),
-            |stat| Stamp {
-                changed: bun_sys::stat_ctime(&stat).ns(),
-                size: stat.st_size as u64,
+            |_| (Stamp::default(), false),
+            |stat| {
+                let stamp = Stamp {
+                    changed: bun_sys::stat_ctime(&stat).ns(),
+                    size: stat.st_size as u64,
+                    content: 0,
+                };
+                (stamp, bun_sys::is_regular_file(stat.st_mode as _))
             },
         )
+    }
+
+    fn is_recent_at(self, time: i128) -> bool {
+        time - i128::from(self.changed) <= LONGEST_CLOCK_STEP
+    }
+
+    fn hash(self, path: &[u8]) -> u64 {
+        if self.size > LARGEST_HASHED_FILE {
+            return 0;
+        }
+        File::openat(Fd::cwd(), path, O::RDONLY | O::NONBLOCK, 0)
+            .and_then(|file| file.read_to_end())
+            .map_or(0, |bytes| bun_wyhash::hash(&bytes) | 1)
     }
 
     pub fn is_empty(self) -> bool {
@@ -71,9 +121,13 @@ pub fn report(path: &[u8]) {
         && !reporter.reported.contains(path)
     {
         bun_core::handle_oom(reporter.reported.insert(path));
-        let Stamp { changed, size } = Stamp::of(path);
-        let mut record = Vec::with_capacity(path.len() + 48);
-        let _ = write!(record, "{changed}:{size}:");
+        let Stamp {
+            changed,
+            size,
+            content,
+        } = Stamp::of(path);
+        let mut record = Vec::with_capacity(path.len() + 64);
+        let _ = write!(record, "{changed}:{size}:{content}:");
         record.extend_from_slice(path);
         record.push(0);
         let _ = reporter.pipe.write_all(&record);
@@ -96,7 +150,7 @@ pub fn notify(notice: Notice) {
     #[cold]
     fn write(notice: Notice) {
         if let Some(reporter) = &*REPORTER.lock() {
-            let record = [b'0' + notice as u8, b':', b'0', b':', 0];
+            let record = [b'0' + notice as u8, b':', b'0', b':', b'0', b':', 0];
             let _ = reporter.pipe.write_all(&record);
         }
     }
@@ -121,16 +175,23 @@ pub fn read_reports(pipe: &File, mut on_report: impl FnMut(Report<'_>)) {
         };
         for record in strings::split(&pending[..end], b"\0") {
             if let Some((changed, rest)) = strings::split_once_char(record, b':')
-                && let Some((size, path)) = strings::split_once_char(rest, b':')
+                && let Some((size, rest)) = strings::split_once_char(rest, b':')
+                && let Some((content, path)) = strings::split_once_char(rest, b':')
                 && let Ok(changed) = bun_core::fmt::parse_int(changed, 10)
                 && let Ok(size) = bun_core::fmt::parse_int(size, 10)
+                && let Ok(content) = bun_core::fmt::parse_int(content, 10)
             {
+                let stamp = Stamp {
+                    changed,
+                    size,
+                    content,
+                };
                 on_report(match (path, changed) {
                     (b"", 0) => Report::Notice(Notice::KeepScreen),
                     (b"", 1) => Report::Notice(Notice::Starting),
                     (b"", 2) => Report::Notice(Notice::Ending),
                     (b"", _) => Report::Notice(Notice::Settled),
-                    _ => Report::File(path, Stamp { changed, size }),
+                    _ => Report::File(path, stamp),
                 });
             }
         }

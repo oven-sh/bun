@@ -154,7 +154,7 @@ const BASE_PARAMS_: &[ParamType] = concat_params!(
             "--use-openssl-ca                  Use OpenSSL's default CA store instead of the bundled one"
         ),
         parse_param!("--use-bundled-ca                  Use bundled CA store"),
-        parse_param!("--no-use-system-ca"),
+        parse_param!("--no-use-system-ca <STR>?"),
         parse_param!("-h, --help                        Display this menu and exit"),
     ],
     &[parse_param!("<POS>...")],
@@ -445,6 +445,7 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     // node:net reads these two from `process.execArgv`.
     parse_param!("--network-family-autoselection-attempt-timeout <STR>"),
     parse_param!("--tls-keylog <STR>"),
+    // Skipped, with its value.
     parse_param!("--tls-cipher-list <STR>"),
     // For bun's own use and tests: no help text.
     parse_param!("--debug-aot"),
@@ -1333,7 +1334,7 @@ fn only_launches(cmd: CommandTag) -> bool {
         } else {
             NODE_SHORT_ALIASES
         },
-        node_flag_takes_value: Some(node_options::long_flag_takes_value),
+        node_flags: Some(node_options::FLAGS),
         ..Default::default()
     };
     let Ok(args) = clap::parse_with_table::<clap::Help>(tag_table(cmd), options) else {
@@ -1403,10 +1404,14 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             unknown_long_flags: Some(&mut unknown_long_flags),
             preset_args,
             reads_only_preset_args: as_node.is_some(),
-            node_flag_takes_value: takes_node_options.then_some(match cmd {
-                // `bun test` ignores such a flag, and the next argument is a filter.
-                CommandTag::TestCommand => |_| false,
-                _ => node_options::long_flag_takes_value,
+            node_flags: Some(match takes_node_options && cmd != CommandTag::TestCommand {
+                true => node_options::FLAGS,
+                // These ignore such a flag, and the next argument is theirs.
+                false => clap::NodeFlags {
+                    takes_value: |_| false,
+                    reads_underscores: takes_node_options,
+                    ..node_options::FLAGS
+                },
             }),
             ..Default::default()
         },
@@ -1695,7 +1700,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         }
     }
 
-    let refuses_system_ca = args.flag(b"--no-use-system-ca")
+    let refuses_system_ca = args.option(b"--no-use-system-ca").is_some()
         && !(takes_node_options
             && args.flag(b"--use-system-ca")
             && node_options::flag_of_process("--use-system-ca") == Some(true));
@@ -1866,13 +1871,6 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         } else if crate::permission::has_grant_flag(&args) {
             bun_core::pretty_errorln!("TypeError [ERR_MISSING_OPTION]: --permission is required");
             Global::exit(1);
-        }
-
-        if let Some(list) = args
-            .option(b"--tls-cipher-list")
-            .filter(|it| !it.is_empty())
-        {
-            bun_http::ssl_config::set_cipher_list_of_process(list);
         }
 
         if args.flag(b"--no-ffi-cc") {

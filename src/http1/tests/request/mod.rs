@@ -1081,13 +1081,6 @@ fn parked() {
     };
     let log = early.parse(&post("Content-Length: 2\r\n", b"abc"));
     assert_eq!(log, "(POST / 1.1 [Content-Length=2] {ab})|c");
-
-    let node = Setup {
-        after_body: Then::Park,
-        ..NODE
-    };
-    let log = node.parse(b"GET / HTTP/1.0\r\n\r\nab");
-    assert_eq!(log, "(GET / 1.0 [] close)|ab");
 }
 
 #[test]

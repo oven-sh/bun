@@ -38,9 +38,6 @@ pub(crate) fn drain_microtasks(cx: &mut JsScope<'_>) {
     // `global` straight through instead of re-deriving it via
     // TLS→vm→event_loop→vm→global (4 dependent loads — perf root-cause #1).
     let vm = VirtualMachine::get();
-    if vm.parses_http_under_script.get() {
-        return;
-    }
     let jsc_vm = global.vm();
     let _ = vm.event_loop().drain_microtasks_with_global(global, jsc_vm);
 }

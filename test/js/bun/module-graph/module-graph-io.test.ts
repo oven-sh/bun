@@ -9,6 +9,7 @@ import nodeTls from "node:tls";
 import { inspect, promisify } from "node:util";
 import zlib from "node:zlib";
 import { join } from "path";
+import { reservedPort } from "../../../_util/reserved-port";
 import { Lifetimes } from "./module-graph-lifetimes";
 
 const fixtureDirs: string[] = [];
@@ -117,8 +118,8 @@ describe.concurrent("ModuleGraph: what a graph opens is the graph's", () => {
   test("dispose() closes Bun.serve, Bun.listen and UDP sockets the graph opened", async () => {
     const dir = fixture({
       "servers.mjs": `
-        const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("graph") });
-        const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {}, open() {} } });
+        const server = Bun.serve({ port: ${await reservedPort()}, hostname: "127.0.0.1", fetch: () => new Response("graph") });
+        const listener = Bun.listen({ hostname: "127.0.0.1", port: ${await reservedPort()}, socket: { data() {}, open() {} } });
         const udp = await Bun.udpSocket({ hostname: "127.0.0.1", port: 0 });
         export const ports = { http: server.port, tcp: listener.port, udp: udp.port };
       `,
@@ -295,7 +296,7 @@ describe.concurrent("ModuleGraph: what a graph opens is the graph's", () => {
         export const heardCount = () => heard;
       `,
       "worker.mjs": `
-        const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("worker") });
+        const server = Bun.serve({ port: ${await reservedPort()}, hostname: "127.0.0.1", fetch: () => new Response("worker") });
         postMessage(server.port);
       `,
     });
@@ -643,7 +644,7 @@ describe.concurrent("ModuleGraph: what a graph opens is the graph's", () => {
           Bun.udpSocket({ hostname: "127.0.0.1", port: 0 }).then(() => { bound = "bound"; }, () => { bound = "failed"; });
           Bun.connect({ hostname: "127.0.0.1", port: globalThis.__moduleGraphIoLatePort, socket: { data() {}, close() { dialed = "closed"; } } })
             .then(() => { dialed = "connected"; }, () => { dialed = "refused"; });
-          return Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("late") }).port;
+          return Bun.serve({ port: ${await reservedPort()}, hostname: "127.0.0.1", fetch: () => new Response("late") }).port;
         };
         export const tick = () => ticks;
       `,
@@ -1213,12 +1214,11 @@ describe.concurrent("ModuleGraph: a request through an Agent of the host's is st
         "tenant.mjs": `
         import https from "node:https";
         // No agent: the host's https.globalAgent.
-        export const get = (port, told) => { https.get({ host: "localhost", port, path: "/", rejectUnauthorized: false }, response => { response.resume(); told(Bun.ModuleGraph.current); }); };
-        export const getFromNobody = port => { https.get({ host: "localhost", port, path: "/", rejectUnauthorized: false }); };
+        export const get = (port, told) => { https.get({ host: "127.0.0.1", port, path: "/", rejectUnauthorized: false }, response => { response.resume(); told(Bun.ModuleGraph.current); }); };
+        export const getFromNobody = port => { https.get({ host: "127.0.0.1", port, path: "/", rejectUnauthorized: false }); };
       `,
         "main.mjs": `
         import https from "node:https";
-        import net from "node:net";
         import fs from "node:fs";
         const origin = https.createServer({ key: fs.readFileSync(import.meta.dir + "/key.pem"), cert: fs.readFileSync(import.meta.dir + "/cert.pem") }, (request, response) => response.end("ok"));
         await new Promise(resolve => origin.listen(0, "127.0.0.1", resolve));
@@ -1233,12 +1233,8 @@ describe.concurrent("ModuleGraph: a request through an Agent of the host's is st
         out.response = await told.promise;
 
         // Nobody answers on this port (or, with a proxy, the proxy refuses the CONNECT), and the request has no 'error' listener.
-        const closed = net.createServer();
-        await new Promise(resolve => closed.listen(0, "127.0.0.1", resolve));
-        const closedPort = closed.address().port;
-        await new Promise(resolve => closed.close(resolve));
         told = Promise.withResolvers();
-        graph.run(() => app.getFromNobody(closedPort));
+        graph.run(() => app.getFromNobody(${await reservedPort()}));
         out.error = await told.promise;
 
         console.log(JSON.stringify(out));
@@ -1250,7 +1246,7 @@ describe.concurrent("ModuleGraph: a request through an Agent of the host's is st
         const proxy = net.createServer(client => {
           client.once("data", head => {
             const [, host, port] = /^CONNECT ([^:]+):(\\d+) /.exec(head.toString("latin1")) ?? [];
-            const upstream = net.connect(Number(port), host === "localhost" ? "127.0.0.1" : host);
+            const upstream = net.connect(Number(port), host);
             upstream.once("connect", () => { client.write("HTTP/1.1 200 Connection Established\\r\\n\\r\\n"); upstream.pipe(client); client.pipe(upstream); });
             upstream.once("error", () => client.end("HTTP/1.1 502 Bad Gateway\\r\\n\\r\\n"));
             client.on("error", () => upstream.destroy());

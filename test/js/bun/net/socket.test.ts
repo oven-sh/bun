@@ -45,21 +45,47 @@ const refusedShape: ErrorShape = { name: "Error", code: "ECONNREFUSED", message:
 // so a concurrent `port: 0` listener can't be assigned the same port. `localAddress` makes the
 // holder bind() first. Linux can reuse a port that connect() picked as the local port of a later
 // connect(), and a connect to its own port succeeds.
+async function holdPort(hostname: string, localPort = 0) {
+  const sink = Bun.listen({ hostname, port: 0, socket: { data() {} } });
+  try {
+    const holder = await Bun.connect({
+      hostname,
+      port: sink.port,
+      localAddress: hostname,
+      localPort,
+      socket: { data() {} },
+    } as any);
+    return {
+      port: holder.localPort,
+      [Symbol.dispose]() {
+        holder.terminate();
+        sink.stop(true);
+      },
+    };
+  } catch (error) {
+    sink.stop(true);
+    throw error;
+  }
+}
+// On both addresses of "localhost".
 async function refusedPort() {
-  const sink = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-  const holder = await Bun.connect({
-    hostname: "127.0.0.1",
-    port: sink.port,
-    localAddress: "127.0.0.1",
-    socket: { data() {} },
-  } as any);
-  return {
-    port: holder.localPort,
-    [Symbol.dispose]() {
-      holder.terminate();
-      sink.stop(true);
-    },
-  };
+  for (;;) {
+    const v4 = await holdPort("127.0.0.1");
+    try {
+      const v6 = await holdPort("::1", v4.port);
+      return {
+        port: v4.port,
+        [Symbol.dispose]() {
+          v4[Symbol.dispose]();
+          v6[Symbol.dispose]();
+        },
+      };
+    } catch (error: any) {
+      // Anything else: there is no ::1.
+      if (error.code !== "EADDRINUSE") return v4;
+      v4[Symbol.dispose]();
+    }
+  }
 }
 
 describe.concurrent("socket", () => {

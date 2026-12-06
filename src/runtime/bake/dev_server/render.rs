@@ -157,7 +157,6 @@ impl DevServer {
         let global = self.vm().global();
         let params_js_value = {
             let url_bunstr = match &req {
-                // SAFETY: r is a uws Request ptr valid for the duration of the handler callback
                 SavedRequestUnion::Stack(r) => bun_core::StringView::borrow_utf8((**r).url()),
                 SavedRequestUnion::Saved(data) => bun_core::StringView::new(data.request.url.get()),
             };

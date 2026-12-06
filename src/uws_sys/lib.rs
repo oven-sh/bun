@@ -270,6 +270,8 @@ pub mod quic;
 pub mod request;
 #[path = "Response.rs"]
 pub mod response;
+#[path = "Router.rs"]
+pub mod router;
 #[path = "SocketContext.rs"]
 pub mod socket_context;
 #[path = "SocketGroup.rs"]

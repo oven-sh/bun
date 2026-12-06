@@ -11,6 +11,7 @@
 #include <JavaScriptCore/JSFunction.h>
 #include "JSFetchHeaders.h"
 #include "HTTPLatin1String.h"
+#include "_libusockets.h"
 #include <bun-uws/src/App.h>
 #include <bun-uws/src/Http3Response.h>
 #include <bun-uws/src/Http2Context.h>
@@ -236,12 +237,12 @@ extern "C" void NodeHTTP_assignOnNodeJSCompat(bool is_ssl, void* uws_app)
     }
 }
 
-extern "C" void NodeHTTP_setUsingCustomExpectHandler(bool is_ssl, void* uws_app, bool value)
+extern "C" void NodeHTTP_setUsingCustomExpectHandler(const uws_any_app_t* app, bool value)
 {
-    if (is_ssl) {
-        reinterpret_cast<uWS::TemplatedApp<true>*>(uws_app)->setUsingCustomExpectHandler(value);
+    if (app->ssl) {
+        reinterpret_cast<uWS::TemplatedApp<true>*>(app->app)->setUsingCustomExpectHandler(value);
     } else {
-        reinterpret_cast<uWS::TemplatedApp<false>*>(uws_app)->setUsingCustomExpectHandler(value);
+        reinterpret_cast<uWS::TemplatedApp<false>*>(app->app)->setUsingCustomExpectHandler(value);
     }
 }
 

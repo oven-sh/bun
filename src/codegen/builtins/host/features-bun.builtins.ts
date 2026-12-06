@@ -506,6 +506,7 @@ export default b.declarations(
       "checkServerIdentityInHandshake",
       "firstFlightBeforeFin",
       "releaseHeldFlight",
+      "usePsk",
     ),
     ...nativeBindings(
       "NewCppFunction",

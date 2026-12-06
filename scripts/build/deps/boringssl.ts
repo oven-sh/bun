@@ -24,7 +24,7 @@ import { quote } from "../shell.ts";
 import type { Dependency, DirectBuild } from "../source.ts";
 import { LIBC_ALLOCATION_SYMBOLS, depSourceDir } from "../source.ts";
 
-const BORINGSSL_COMMIT = "fe703e9faa3bfd22b04eb192066856557b7e015c";
+const BORINGSSL_COMMIT = "3b0ec9f1c48faf732ff266a876053a503da3cb2d";
 
 export const boringssl: Dependency = {
   name: "boringssl",
@@ -36,7 +36,11 @@ export const boringssl: Dependency = {
     commit: BORINGSSL_COMMIT,
   }),
 
-  patches: ["patches/boringssl/ip-name-constraints.patch", "patches/boringssl/credentials-inherit-sigalgs.patch"],
+  patches: [
+    "patches/boringssl/ip-name-constraints.patch",
+    "patches/boringssl/credentials-inherit-sigalgs.patch",
+    "patches/boringssl/psk-cipher-aliases.patch",
+  ],
 
   build: cfg => {
     // win-x64 uses NASM-syntax .asm; everything else (including win-aarch64)

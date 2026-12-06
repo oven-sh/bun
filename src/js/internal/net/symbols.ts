@@ -12,6 +12,8 @@ export default {
   // A function that node:http puts on a socket it handed to 'connect' or 'upgrade'. net.Socket calls it when the connection has closed.
   kHandleClosed: Symbol("kHandleClosed"),
   kPreHandshakeWrite: Symbol("kPreHandshakeWrite"),
+  // What readPskOptions() of internal/tls answered, on a TLSSocket and on the options of a listener.
+  kPsk: Symbol("kPsk"),
   // net.Socket.prototype method for child_process: Node's handle.readStop().
   kReadStop: Symbol("kReadStop"),
   // Internal handshake-settled signal: server-side sockets emit no user

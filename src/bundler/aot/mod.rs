@@ -35,7 +35,6 @@ pub use database_log::read_database_with_log;
 pub use metafile::{MetafileFiles, MetafileOutput, write_metafile, write_metafile_files};
 pub use options::expand_entry_points;
 use options::{OptionsInput, options_from_bundler};
-pub(crate) use page_bundles::ENTRY_NAMESPACE as PAGES_ENTRY_NAMESPACE;
 pub use paths::FileIdentity;
 pub use services::FileFinder;
 pub use services::FilesForFileSystem;

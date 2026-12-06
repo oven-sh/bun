@@ -301,6 +301,60 @@ devTest("onResolve + onLoad virtual file", {
     ]);
   },
 });
+devTest("onResolve with a namespace is for the imports of the modules in that namespace", {
+  framework: minimalFramework,
+  pluginFile: `
+    import * as path from 'path';
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          const disk = path.join(import.meta.dirname, 'disk.ts');
+          build.onResolve({ filter: /^virtual:entry$/ }, () => ({ path: 'entry', namespace: 'virtual' }));
+          build.onLoad({ filter: /.*/, namespace: 'virtual' }, (args) => ({
+            contents: args.path === 'entry'
+              ? 'import told from "virtual:told"; import disk from ' + JSON.stringify(disk) + '; export default [told, disk];'
+              : 'export default ' + JSON.stringify(args.path) + ';',
+            loader: 'ts',
+          }));
+          build.onResolve({ filter: /^virtual:told$|disk\\.ts$/, namespace: 'file' }, (args) => {
+            throw new Error('the file callback ran for ' + args.path);
+          });
+          // Declines disk.ts: the resolver finds it.
+          build.onResolve({ filter: /^virtual:told$|disk\\.ts$/, namespace: 'virtual' }, (args) => {
+            if (args.path === 'virtual:told') return { path: 'told-' + args.namespace, namespace: 'virtual' };
+          });
+        },
+      }
+    ];
+  `,
+  files: {
+    "disk.ts": `
+      export default "disk";
+    `,
+    "routes/index.ts": `
+      import value from 'virtual:entry';
+
+      export default function (req, meta) {
+        return Response.json(value);
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals(["told-virtual", "disk"]);
+    await dev.write(
+      "routes/index.ts",
+      `
+        import value from 'virtual:entry';
+
+        export default function (req, meta) {
+          return Response.json([...value, "again"]);
+        }
+      `,
+    );
+    await dev.fetch("/").equals(["told-virtual", "disk", "again"]);
+  },
+});
 // devTest("onLoad with watchFile", {
 //   framework: minimalFramework,
 //   pluginFile: `

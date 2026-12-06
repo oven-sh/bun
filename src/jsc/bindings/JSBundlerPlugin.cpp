@@ -100,22 +100,25 @@ bool BundlerPlugin::anyLoadMatchesCrossThread(JSC::VM& vm, Bun::OwnedString* nam
     return group != nullptr && anyFilterMatches(vm, *group, pathString);
 }
 
-bool BundlerPlugin::anyResolveMatchesCrossThread(JSC::VM& vm, std::span<const Latin1Character> importerNamespace, Bun::OwnedString* path)
+static size_t findNamespace(const Vector<String>& namespaces, StringView name)
+{
+    return namespaces.findIf([&](const String& registered) { return StringView(registered) == name; });
+}
+
+bool BundlerPlugin::isPluginNamespace(StringView name)
+{
+    return !name.isEmpty() && findNamespace(this->onLoad.namespaces, name) != notFound;
+}
+
+bool BundlerPlugin::anyResolveMatchesCrossThread(JSC::VM& vm, StringView importerNamespace, Bun::OwnedString* path)
 {
     auto pathString = path->transferToWTFString();
     auto& list = this->onResolve;
 
-    Vector<FilterRegExp>* group = nullptr;
-    if (importerNamespace.empty()) {
-        group = &list.fileNamespace;
-    } else {
-        // A registered namespace is ASCII (BundlerPlugin.ts checks it), so the UTF-8 bytes compare as Latin-1.
-        for (size_t i = 0, length = list.namespaces.size(); i < length; i++) {
-            if (WTF::equal(list.namespaces[i].impl(), importerNamespace)) {
-                group = &list.groups[i];
-                break;
-            }
-        }
+    Vector<FilterRegExp>* group = &list.fileNamespace;
+    if (isPluginNamespace(importerNamespace)) {
+        size_t index = findNamespace(list.namespaces, importerNamespace);
+        group = index == notFound ? nullptr : &list.groups[index];
     }
 
     if (group != nullptr && anyFilterMatches(vm, *group, pathString))
@@ -589,9 +592,10 @@ extern "C" bool JSBundlerPlugin__anyLoadMatches(Bun::JSBundlerPlugin* pluginObje
     return pluginObject->plugin.anyLoadMatchesCrossThread(pluginObject->vm(), namespaceString, path);
 }
 
-extern "C" bool JSBundlerPlugin__anyResolveMatches(Bun::JSBundlerPlugin* pluginObject, const uint8_t* importerNamespace, size_t importerNamespaceLength, Bun::OwnedString* path)
+extern "C" bool JSBundlerPlugin__anyResolveMatches(Bun::JSBundlerPlugin* pluginObject, FfiSlice<Latin1Character> importerNamespace, Bun::OwnedString* path)
 {
-    return pluginObject->plugin.anyResolveMatchesCrossThread(pluginObject->vm(), { byteCast<Latin1Character>(importerNamespace), importerNamespaceLength }, path);
+    // A namespace that a plugin can have is ASCII (BundlerPlugin.ts checks it), so the UTF-8 bytes compare as Latin-1.
+    return pluginObject->plugin.anyResolveMatchesCrossThread(pluginObject->vm(), std::span { importerNamespace.ptr, importerNamespace.len }, path);
 }
 
 extern "C" void JSBundlerPlugin__answerCancelled(uint8_t kind, void* context);
@@ -651,8 +655,10 @@ extern "C" void JSBundlerPlugin__matchOnResolve(Bun::JSBundlerPlugin* plugin, Bu
     dispatchRequest(plugin, BundlerPlugin::RequestKind::Resolve, context, plugin->onResolveFunction.get(plugin), [&](auto* globalObject, auto& scope, auto& arguments, JSValue id) {
         arguments.append(path->transferToJS(globalObject));
         RETURN_IF_EXCEPTION(scope, void());
-        arguments.append(namespaceString->transferToJS(globalObject));
-        RETURN_IF_EXCEPTION(scope, void());
+        String importerNamespace = namespaceString->transferToWTFString();
+        if (!plugin->plugin.isPluginNamespace(importerNamespace))
+            importerNamespace = "file"_s;
+        arguments.append(JSC::jsString(plugin->vm(), importerNamespace));
         arguments.append(importer->transferToJS(globalObject));
         RETURN_IF_EXCEPTION(scope, void());
         arguments.append(id);

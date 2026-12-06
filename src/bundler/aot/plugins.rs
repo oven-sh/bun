@@ -14,7 +14,6 @@ use crate::DeferredBatchTask::DeferredBatch;
 use crate::bun_fs as Fs;
 use crate::bundle_v2::api::JSBundler::{
     Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, Resolve, ResolveOwner, ResolveValue,
-    importer_namespace_for_plugins,
 };
 use crate::bundle_v2::dispatch::CompletionHandle;
 use crate::options::Target;
@@ -221,7 +220,7 @@ impl PluginRequests {
         request: &ResolveRequest<'_>,
         log: &mut Log,
     ) -> Result<Resolution, Failed> {
-        let importer_namespace = importer_namespace_for_plugins(request.importer.namespace);
+        let importer_namespace = request.importer.namespace;
         if !self.has_resolve_plugin(importer_namespace, request.specifier) {
             return Ok(Resolution::NotHandled);
         }
@@ -265,7 +264,7 @@ impl PluginRequests {
 
     // The filters are matched one thread at a time.
     fn has_resolve_plugin(&self, importer_namespace: &[u8], specifier: &[u8]) -> bool {
-        // `specifiers_matched` is for the importers that are files.
+        // `specifiers_matched` is for the importers that are files. Elsewhere a filter with a namespace can match.
         if importer_namespace != FILE_NAMESPACE {
             return (self.plugins()).has_resolve_matches(importer_namespace, specifier);
         }

@@ -177,20 +177,18 @@ export function runSetupFunction(
     [RegExp, napiModule: unknown, symbol: string, external?: undefined | unknown][]
   >();
 
+  /** Checks the arguments of a hook. `namespace` is `undefined` when the hook got none. */
   function validate(
+    hook: "onLoad" | "onResolve" | "onBeforeParse",
     filterObject: PluginConstraints,
     callback: (AnyFunction | object) & NapiModule,
-    map: Map<string, unknown[][]> | typeof onResolvePlugins,
     symbol: string | undefined,
-    external: unknown,
-  ) {
+  ): { filter: RegExp; namespace: string | undefined } {
     if (!filterObject || !$isObject(filterObject)) {
       throw new TypeError('Expected an object with "filter" RegExp');
     }
 
-    let isOnBeforeParse = false;
-    if (map === onBeforeParsePlugins) {
-      isOnBeforeParse = true;
+    if (hook === "onBeforeParse") {
       // TODO: how to check if it a napi module here?
       if (!callback || !$isObject(callback) || !callback.$napiDlopenHandle) {
         throw new TypeError(
@@ -203,14 +201,11 @@ export function runSetupFunction(
       }
     } else {
       if (!callback || !$isCallable(callback)) {
-        throw new TypeError(
-          `${map === onLoadPlugins ? "onLoad" : "onResolve"}() expects a callback function as its second argument`,
-        );
+        throw new TypeError(`${hook}() expects a callback function as its second argument`);
       }
     }
 
-    const isOnResolve = map === onResolvePlugins;
-    var { filter, namespace = isOnResolve ? undefined : "file" } = filterObject;
+    var { filter, namespace } = filterObject;
 
     if (!filter) {
       throw new TypeError('Expected an object with "filter" RegExp');
@@ -220,34 +215,34 @@ export function runSetupFunction(
       throw new TypeError("filter must be a RegExp");
     }
 
-    if (namespace && !(typeof namespace === "string")) {
+    if (!namespace) {
+      return { filter, namespace: undefined };
+    }
+
+    if (!(typeof namespace === "string")) {
       throw new TypeError("namespace must be a string");
     }
 
-    if ((namespace?.length ?? 0) === 0) {
-      namespace = isOnResolve ? undefined : "file";
-    }
-
-    if (namespace !== undefined && !/^([/$a-zA-Z0-9_\\-]+)$/.test(namespace)) {
+    if (!/^([/$a-zA-Z0-9_\\-]+)$/.test(namespace)) {
       throw new TypeError('namespace can only contain letters, digits, "/", "$", "_" and "-"');
     }
 
-    if (isOnResolve) {
-      $arrayPush(onResolvePlugins, [filter, callback, namespace]);
-      return;
-    }
+    return { filter, namespace };
+  }
 
-    var callbacks = map.$get(namespace);
+  function addToNamespace<Entry>(map: Map<string, Entry[]>, namespace: string, entry: Entry) {
+    var entries = map.$get(namespace);
 
-    if (!callbacks) {
-      map.$set(namespace, [isOnBeforeParse ? [filter, callback, symbol, external] : [filter, callback]]);
+    if (!entries) {
+      map.$set(namespace, [entry]);
     } else {
-      $arrayPush(callbacks, isOnBeforeParse ? [filter, callback, symbol, external] : [filter, callback]);
+      $arrayPush(entries, entry);
     }
   }
 
   function onLoad(this: PluginBuilderExt, filterObject: PluginConstraints, callback: OnLoadCallback): PluginBuilderExt {
-    validate(filterObject, callback, onLoadPlugins, undefined, undefined);
+    const { filter, namespace = "file" } = validate("onLoad", filterObject, callback, undefined);
+    addToNamespace(onLoadPlugins, namespace, [filter, callback]);
     return this;
   }
 
@@ -256,7 +251,8 @@ export function runSetupFunction(
     filterObject: PluginConstraints,
     callback: OnResolveCallback,
   ): PluginBuilderExt {
-    validate(filterObject, callback, onResolvePlugins, undefined, undefined);
+    const { filter, namespace } = validate("onResolve", filterObject, callback, undefined);
+    $arrayPush(onResolvePlugins, [filter, callback, namespace]);
     return this;
   }
 
@@ -265,7 +261,8 @@ export function runSetupFunction(
     filterObject: PluginConstraints,
     { napiModule, external, symbol }: OnBeforeParseOptions,
   ): PluginBuilderExt {
-    validate(filterObject, napiModule, onBeforeParsePlugins, symbol, external);
+    const { filter, namespace = "file" } = validate("onBeforeParse", filterObject, napiModule, symbol);
+    addToNamespace(onBeforeParsePlugins, namespace, [filter, napiModule, symbol, external]);
     return this;
   }
 
@@ -447,7 +444,7 @@ export function runOnResolvePlugins(
           path: inputPath,
           importer,
           namespace: inputNamespace,
-          resolveDir: require("node:path").dirname(importer),
+          resolveDir: inputNamespace === "file" ? require("node:path").dirname(importer) : undefined,
           kind,
           // pluginData
         });

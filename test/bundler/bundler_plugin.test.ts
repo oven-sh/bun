@@ -646,8 +646,8 @@ describe("bundler", () => {
         builder.onResolve({ filter: /^virtual:dep$/, namespace: "other" }, () => {
           calls.push("other");
         });
-        builder.onResolve({ filter: /^virtual:dep$/, namespace: "virtual" }, args => {
-          calls.push({ ...args });
+        builder.onResolve({ filter: /^virtual:dep$/, namespace: "virtual" }, ({ path, importer, namespace, kind }) => {
+          calls.push({ path, importer, namespace, kind });
           return { path: "dep", namespace: "virtual" };
         });
         builder.onResolve({ filter: /^virtual:dep$/ }, () => {
@@ -659,7 +659,7 @@ describe("bundler", () => {
       },
       onAfterBundle() {
         expect(calls).toEqual([
-          { path: "virtual:dep", importer: "entry", namespace: "virtual", resolveDir: ".", kind: "import-statement" },
+          { path: "virtual:dep", importer: "entry", namespace: "virtual", kind: "import-statement" },
         ]);
       },
     };
@@ -718,6 +718,57 @@ describe("bundler", () => {
       },
     };
   });
+  itBundled("plugin/ResolveNamespaceFollowsEachImporterOfAChain", ({ root }) => {
+    const calls: string[] = [];
+    return {
+      files: {
+        "index.ts": /* ts */ `
+          import { word } from "first";
+          console.log(word);
+        `,
+        "on-disk.ts": /* ts */ `
+          export { word } from "fourth";
+        `,
+        "word.ts": /* ts */ `
+          export const word = "word";
+        `,
+      },
+      plugins(builder) {
+        // index.ts -> a:first -> b:second -> on-disk.ts -> word.ts
+        const answers: Record<string, { path: string; namespace?: string }> = {
+          first: { path: "first", namespace: "a" },
+          second: { path: "second", namespace: "b" },
+          third: { path: path.join(root, "on-disk.ts") },
+          fourth: { path: path.join(root, "word.ts") },
+        };
+        builder.onLoad({ filter: /.*/, namespace: "a" }, () => ({
+          contents: `export { word } from "second";`,
+          loader: "js",
+        }));
+        builder.onLoad({ filter: /.*/, namespace: "b" }, () => ({
+          contents: `export { word } from "third";`,
+          loader: "js",
+        }));
+        for (const namespace of ["file", "a", "b"]) {
+          builder.onResolve({ filter: /^(first|second|third|fourth)$/, namespace }, args => {
+            calls.push(`${args.path} from ${args.importer}: ${namespace} callback, told ${args.namespace}`);
+            return answers[args.path];
+          });
+        }
+      },
+      run: {
+        stdout: "word",
+      },
+      onAfterBundle() {
+        expect(calls).toEqual([
+          `first from ${path.join(root, "index.ts")}: file callback, told file`,
+          "second from first: a callback, told a",
+          "third from second: b callback, told b",
+          `fourth from ${path.join(root, "on-disk.ts")}: file callback, told file`,
+        ]);
+      },
+    };
+  });
   itBundled("plugin/ResolveFromNamespaceThatPluginsLeaveGoesToTheResolver", ({ root }) => {
     let declined = 0;
     return {
@@ -755,28 +806,73 @@ describe("bundler", () => {
       },
     };
   });
-  itBundled("plugin/ResolveFromNodeFallbackIsToldFileNamespace", ({ root }) => {
-    const namespaces = new Set<string>();
+  // A namespace is a plugin's when it has an onLoad. The importers elsewhere are told as files.
+  itBundled("plugin/ResolveFromModuleThatBunMadeIsToldFileNamespace", ({ root }) => {
+    const told: Record<string, string[]> = { events: [], "from-data-url": [] };
     return {
       target: "browser",
       files: {
         "index.ts": /* ts */ `
           import { Readable } from "stream";
-          console.log(typeof Readable);
+          import word from "data:text/javascript,export { default } from 'from-data-url';";
+          console.log(typeof Readable, word);
+        `,
+        "word.ts": /* ts */ `
+          export default "word";
         `,
       },
       plugins(builder) {
-        // The fallback for "stream" is a module that bun writes. It requires "events".
-        builder.onResolve({ filter: /^events$/, namespace: "file" }, args => {
+        // The fallback for "stream" is a module that bun has in it. It requires "events".
+        builder.onResolve({ filter: /^(events|from-data-url)$/, namespace: "file" }, args => {
           expect(args.importer.startsWith(root)).toBe(false);
-          namespaces.add(args.namespace);
+          told[args.path].push(args.namespace);
+          if (args.path === "from-data-url") return { path: path.join(root, "word.ts") };
+        });
+        for (const namespace of ["node", "dataurl"]) {
+          builder.onResolve({ filter: /^(events|from-data-url)$/, namespace }, args => {
+            throw new Error(`the ${namespace} callback ran for ${args.path}`);
+          });
+        }
+      },
+      run: {
+        stdout: "function word",
+      },
+      onAfterBundle() {
+        expect({ events: [...new Set(told.events)], "from-data-url": told["from-data-url"] }).toEqual({
+          events: ["file"],
+          "from-data-url": ["file"],
+        });
+      },
+    };
+  });
+  itBundled("plugin/ResolveFromPluginNamespaceWithTheNameOfOneThatBunUses", () => {
+    const calls: string[] = [];
+    return {
+      files: {
+        "index.ts": /* ts */ `
+          import { word } from "own:entry";
+          console.log(word);
+        `,
+      },
+      plugins(builder) {
+        builder.onResolve({ filter: /^own:entry$/ }, () => ({ path: "own-entry", namespace: "node" }));
+        builder.onLoad({ filter: /^own-/, namespace: "node" }, args => ({
+          contents: args.path === "own-entry" ? `export { word } from "own-dep";` : `export const word = "word";`,
+          loader: "js",
+        }));
+        builder.onResolve({ filter: /^own-dep$/, namespace: "file" }, () => {
+          calls.push("file");
+        });
+        builder.onResolve({ filter: /^own-dep$/, namespace: "node" }, args => {
+          calls.push(`node, told ${args.namespace}`);
+          return { path: "own-dep", namespace: "node" };
         });
       },
       run: {
-        stdout: "function",
+        stdout: "word",
       },
       onAfterBundle() {
-        expect([...namespaces]).toEqual(["file"]);
+        expect(calls).toEqual(["node, told node"]);
       },
     };
   });

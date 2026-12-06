@@ -148,6 +148,49 @@ build.onLoad({ filter: /.*/, namespace: "virtual" }, (args: any) => {
     ],
     prints: "outer inner real\n",
   },
+  "the namespace of each importer of a chain of modules": {
+    files: {
+      "main.ts": `// @ts-ignore\nimport { word } from "first"; console.log(word);`,
+      "on-disk.ts": `// @ts-ignore\nexport { word } from "fourth";`,
+      "word.ts": `export const word = "word";`,
+    },
+    plugins: [
+      `const answers: Record<string, any> = { first: { path: "first", namespace: "a" }, second: { path: "second", namespace: "b" }, third: { path: join(folder, "on-disk.ts") }, fourth: { path: join(folder, "word.ts") } };
+build.onLoad({ filter: /.*/, namespace: "a" }, () => ({ contents: 'export { word } from "second";', loader: "js" }));
+build.onLoad({ filter: /.*/, namespace: "b" }, () => ({ contents: 'export { word } from "third";', loader: "js" }));
+for (const namespace of ["file", "a", "b"])
+  build.onResolve({ filter: /^(first|second|third|fourth)$/, namespace }, (args: any) => { tell("onResolve in " + namespace, args); return answers[args.path]; });`,
+    ],
+    prints: "word\n",
+  },
+  "an onResolve with a namespace is the only one for a specifier that a file imports first": {
+    alone: true,
+    files: {
+      "main.ts": `import { who } from "dep";\n// @ts-ignore\nimport { who as inVirtual } from "virtual:module"; console.log(who, inVirtual);`,
+      "node_modules/dep/package.json": `{ "name": "dep", "version": "1.0.0", "main": "./index.js", "types": "./index.d.ts" }`,
+      "node_modules/dep/index.js": `exports.who = "the package";`,
+      "node_modules/dep/index.d.ts": `export const who: string;`,
+      "for-virtual.ts": `export const who = "the file for virtual";`,
+    },
+    plugins: [
+      `build.onResolve({ filter: /^virtual:/ }, (args: any) => ({ path: args.path.slice(8), namespace: "virtual" }));
+build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({ contents: 'export { who } from "dep";', loader: "js" }));
+build.onResolve({ filter: /^dep$/, namespace: "virtual" }, (args: any) => { tell("onResolve in virtual", args); return { path: join(folder, "for-virtual.ts") }; });`,
+    ],
+    prints: "the package the file for virtual\n",
+  },
+  "an import from a module that a data: URL holds": {
+    alone: true,
+    files: {
+      "main.ts": `// @ts-ignore\nimport { y } from "data:text/javascript,export { y } from 'data:text/javascript,export const y = 1'"; console.log(y);`,
+    },
+    plugins: [
+      `build.onResolve({ filter: /.*/, namespace: "file" }, (args: any) => void tell("onResolve in file", { ...args, path: args.path.slice(0, 20), importer: args.importer.slice(0, 20) }));
+build.onResolve({ filter: /.*/, namespace: "dataurl" }, (args: any) => void tell("onResolve in dataurl", args));
+build.onResolve({ filter: /.*/, namespace: "entrytext" }, (args: any) => void tell("onResolve in entrytext", args));`,
+    ],
+    prints: "1\n",
+  },
   "imports that are erased, and files of the project that nothing imports": {
     alone: true,
     files: {

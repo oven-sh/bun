@@ -17,7 +17,7 @@ use crate::mal_prelude::*;
 use crate::options::{CompileMode, Loader, ModuleType, OutputFile, OutputKind, Side, Target};
 use crate::{BundleV2, Chunk, Index, LinkerContext, LinkerGraph, Transpiler};
 
-pub(crate) const ENTRY_NAMESPACE: &[u8] = b"bun-aot-page";
+const ENTRY_NAMESPACE: &[u8] = b"bun-aot-page";
 const ENTRY_FILE_NAME: &[u8] = b"page-entry.js";
 const NO_OUTPUT_FILE: u32 = u32::MAX;
 

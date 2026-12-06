@@ -365,6 +365,15 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         }
     }
 
+    /// Hands the owner the data that is already queued for a socket that reads, before the event loop polls it. The end of the stream stays for the event loop.
+    /// Nothing on Windows, where the port completes a child's exit after the reads it has deferred.
+    pub fn read_queued_data(&self) {
+        #[cfg(not(windows))]
+        if let InternalSocket::Connected(s) = self.socket {
+            s.read_queued_data();
+        }
+    }
+
     /// Closes with a FIN before it returns; TLS sends close_notify but does not wait for the peer's, which `CloseCode::Normal` does.
     pub fn close_now(&self) {
         match self.socket {

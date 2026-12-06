@@ -112,6 +112,12 @@ impl us_socket_t {
         c::us_socket_read_now(self);
     }
 
+    #[cfg(not(windows))]
+    pub(crate) fn read_queued_data(&self) {
+        bun_core::scoped_log!(uws, "us_socket_read_queued_data({:p})", self);
+        c::us_socket_read_queued_data(self);
+    }
+
     pub fn close(&self, code: CloseCode) {
         self.close_with_reason(code, ptr::null_mut());
     }
@@ -571,6 +577,8 @@ pub(crate) mod c {
         pub(super) safe fn us_socket_resume(s: &us_socket_t);
         #[cfg(not(windows))]
         pub(super) safe fn us_socket_read_now(s: &us_socket_t);
+        #[cfg(not(windows))]
+        pub(super) safe fn us_socket_read_queued_data(s: &us_socket_t);
         pub(super) fn us_socket_close(
             s: &us_socket_t,
             code: c_int,

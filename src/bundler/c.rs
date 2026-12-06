@@ -212,8 +212,8 @@ pub mod compiler {
         }
 
         fn fail(&self, error: &Diagnostic) -> ! {
-            let mut log = bun_ast::Log::init();
-            log.errors += 1;
+            let log = bun_ast::Log::init();
+            log.errors.update(|n| n + 1);
             log.add_msg(*message_of(error));
             let _ = log.print(bun_core::Output::error_writer());
             bun_core::Global::exit(1)

@@ -11,6 +11,7 @@ use bun_aot::load::source_provider::{
 use bun_aot::{SourceProvider, WithoutServices};
 use bun_ast::{ASTMemoryAllocator, Loader, Log, Msg, SideEffects};
 use bun_core::ZBox;
+use bun_core::scoped::SetForScope;
 use bun_js_parser::{Define, ExpandedImportMetaGlob};
 use bun_options_types::aot_options::ReadListener;
 use bun_paths::{Path, to_native_in_place};
@@ -41,6 +42,7 @@ pub(crate) struct BuildContext {
 // SAFETY: immutable after its phase. `build` finishes setting up the carrier before `compile`
 // starts, and the fields read through this pointer do not change until `compile` returns.
 // `plugins.rs` alone makes a `&mut BundleV2` from it, under its lock.
+// Only `work_beside_engine` accesses the transpiler's log.
 unsafe impl Send for BuildContext {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for BuildContext {}
@@ -78,6 +80,7 @@ pub struct FileFinder(Resolver<'static>);
 
 // SAFETY: one thread at a time holds it. What it points to belongs to the transpiler it was made from, which is not
 // written while it lives, or to every resolver of the process, which share it under their own locks.
+// Only `find` and `is_named_by_tsconfig` use the resolver, after replacing `log`, which borrows the transpiler's log.
 unsafe impl Send for FileFinder {}
 
 impl FileFinder {
@@ -112,11 +115,10 @@ impl FileFinder {
 
     pub fn is_named_by_tsconfig(&mut self, search: &FileSearch<'_>) -> bool {
         with_ast_scope(|_| {
-            let resolver = &mut self.0;
-            let mut unread_log = Log::init();
-            // SAFETY: the resolver and `unread_log` outlive the guard.
-            let _log_scope =
-                unsafe { Resolver::scoped_log(&raw mut *resolver, NonNull::from(&mut unread_log)) };
+            let unread_log = Log::init();
+            // SAFETY: the guard restores the previous `log` field before `unread_log` is dropped.
+            let log = unsafe { bun_ptr::detach_lifetime_ref(&unread_log) };
+            let mut resolver = SetForScope::new(&mut self.0, |it| &mut it.log, log);
             let directory = bun_paths::to_native(to_native(search.directory));
             resolver.is_named_by_tsconfig(&directory, search.specifier, import_kind(search.kind))
         })
@@ -124,12 +126,11 @@ impl FileFinder {
 
     // The resolver reads `package.json` and `tsconfig.json` into the thread's store of trees.
     fn find_in_ast_scope(&mut self, search: &FileSearch<'_>) -> FoundCode {
-        let resolver = &mut self.0;
+        let unread_log = Log::init();
+        // SAFETY: the guard restores the previous `log` field before `unread_log` is dropped.
+        let log = unsafe { bun_ptr::detach_lifetime_ref(&unread_log) };
+        let mut resolver = SetForScope::new(&mut self.0, |it| &mut it.log, log);
         let kind = import_kind(search.kind);
-        let mut unread_log = Log::init();
-        // SAFETY: the resolver and `unread_log` outlive the guard.
-        let _log_scope =
-            unsafe { Resolver::scoped_log(&raw mut *resolver, NonNull::from(&mut unread_log)) };
         resolver.prefer_module_field = search.prefers_module_field;
         resolver.esm_failure = None;
         let mut directory =
@@ -203,7 +204,7 @@ pub(crate) fn with_test_context<R>(
 ) -> R {
     static OUTPUT: std::sync::Once = std::sync::Once::new();
     OUTPUT.call_once(bun_core::output::stdio::init);
-    let mut log = Log::init();
+    let log = Log::init();
     let event_loop = bun_event_loop::AnyEventLoop::default();
     let arena = Arena::new();
     let transform_options = crate::options::TransformOptions {
@@ -212,8 +213,7 @@ pub(crate) fn with_test_context<R>(
         ..Default::default()
     };
     let transpiler = arena.alloc(
-        Transpiler::init(&arena, &raw mut log, transform_options, None)
-            .expect("default options are valid"),
+        Transpiler::init(&arena, &log, transform_options, None).expect("default options are valid"),
     );
     configure(&mut transpiler.options);
     let mut bundle = BundleV2::init(
@@ -783,6 +783,7 @@ impl SourceProvider for BundlerServices {
             .map(|it| pair(&it.source_path, &it.public_path))
             .collect();
         // SAFETY: the front end has ended, so no thread resolves or loads; `build`, which owns the carrier, waits in `bun_aot::compile`.
+        // The compiler has its own log, so no other thread uses `resolver.log`.
         let resolver = unsafe {
             &mut (*self.context.bundle_pointer().as_ptr())
                 .transpiler

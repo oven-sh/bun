@@ -9,7 +9,7 @@
  *       forbidden imports, static initializers, hardening bits, debug info,
  *       and on Windows arm64 weak references that LLVM miscompiled.
  *
- *   verify-binary.ts duplicates <nm> <rspfile> <report>
+ *   verify-binary.ts duplicates <nm> <rspfile> <report> [windows arch]
  *       Every object and archive on bun's link line, scanned for a symbol
  *       with two strong external definitions (the linker picks one silently
  *       when the other sits in an archive member it never loads). <report>
@@ -25,9 +25,12 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { closeSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { type BinaryExpectations, symbolList, versionScriptGlobals } from "./binary-expectations.ts";
 import { BuildError, assert } from "./error.ts";
+import { unquote } from "./shell.ts";
+import { readArchive } from "./trim/archive.ts";
+import { CoffObject, IMAGE_COMDAT_SELECT_NODUPLICATES, IMAGE_SYM_CLASS_EXTERNAL } from "./trim/coff-objects.ts";
 
 export interface VerifySpec {
   /** Display name (`bun-profile`). */
@@ -753,18 +756,6 @@ function toolErrors(stderr: string): string[] {
     .map(l => l.replace(/^.*?(?:error|warning): /, ""));
 }
 
-/** True for LLVM bitcode (raw or wrapped), which llvm-objdump -t cannot read; those inputs stay with llvm-nm. */
-function isBitcode(path: string): boolean {
-  const fd = openSync(path, "r");
-  try {
-    const magic = Buffer.alloc(4);
-    readSync(fd, magic, 0, 4, 0);
-    return magic.equals(Buffer.from([0x42, 0x43, 0xc0, 0xde])) || magic.readUInt32LE(0) === 0x0b17c0de;
-  } finally {
-    closeSync(fd);
-  }
-}
-
 interface Definition {
   obj: string;
   name: string;
@@ -775,60 +766,61 @@ interface Definition {
 
 /**
  * COFF objects: llvm-nm shows a COMDAT definition (every inline function,
- * template instantiation and vftable) exactly like a strong one, so COFF
- * members are read with `llvm-objdump -t` instead, which prints each
- * section's COMDAT selection. Returns the definitions plus the set of
- * objects it covered (nm's lines for those are then ignored). Bitcode
- * members are skipped by objdump and stay with nm.
+ * template instantiation and vftable) exactly like a strong one, so their
+ * symbol tables are read here. Returns the strong definitions, the objects
+ * that were read (nm's lines for those are ignored), and the inputs that
+ * hold something else, which are left to nm.
  */
-function coffDefinitions(
-  objdump: string,
-  allInputs: string[],
+export function coffDefinitions(
+  inputs: string[],
   errors: string[],
-): { defs: Definition[]; objects: Set<string> } {
+): { defs: Definition[]; objects: Set<string>; others: string[] } {
   const defs: Definition[] = [];
   const objects = new Set<string>();
-  const IMAGE_COMDAT_SELECT_NODUPLICATES = 1;
-  // A standalone bitcode .obj makes objdump stop at it ("not a valid object
-  // file"), so those go to nm only; inside archives objdump skips them itself.
-  const inputs = allInputs.filter(f => !isBitcode(f));
-  for (const { stdout: out, stderr } of chunkedRun(objdump, ["-t"], inputs)) {
-    errors.push(...toolErrors(stderr));
-    // One block per object: `<path>:\tfile format coff-…` or `<archive>(<member>):…`.
-    for (const block of out.split(/^(?=\S.*:\tfile format )/m)) {
-      const header = block.match(/^(.*?)(?:\(([^()]*)\))?:\tfile format (\S+)/);
-      if (!header || !/^coff/i.test(header[3]!)) continue;
-      const obj = header[2] !== undefined ? `${header[1]}:${header[2]}` : header[1]!; // nm -A's spelling
-      objects.add(obj);
-      // Import-library members (`COFF-import-file` stubs, and the descriptor
-      // objects an import library names after its DLL — rustc bundles both
-      // for raw-dylib links) are import-table glue, not definitions; two
-      // crates importing the same DLL legitimately repeat them.
-      if (header[3] !== undefined && (/import/i.test(header[3]) || /\.(dll|exe)$/i.test(header[2] ?? ""))) continue;
-      const comdat = new Map<number, number>(); // section number → COMDAT selection (0 = not COMDAT)
-      const externals: { sec: number; name: string }[] = [];
-      const lines = block.split("\n");
-      for (let i = 0; i < lines.length; i++) {
-        const m = lines[i]!.match(
-          /^\[ *\d+\]\(sec +(-?\d+)\)\(fl 0x[0-9a-f]+\)\(ty +[0-9a-f]+\)\(scl +(\d+)\) \(nx (\d)\) 0x[0-9a-f]+ (.+)$/,
-        );
-        if (!m) continue;
-        const [sec, scl, nx, name] = [Number(m[1]), Number(m[2]), Number(m[3]), m[4]!];
-        if (scl === 3 && nx === 1) {
-          // Section definition symbol; its AUX record carries the selection.
-          const aux = lines[i + 1]?.match(/^AUX scnlen .* comdat (\d+)/);
-          if (aux) comdat.set(sec, Number(aux[1]));
-        } else if (scl === 2 && sec > 0) {
-          externals.push({ sec, name }); // IMAGE_SYM_CLASS_EXTERNAL, defined
+  const others: string[] = [];
+  for (const input of inputs) {
+    let fd: number | undefined;
+    try {
+      const members = [...readArchive(input)].flatMap(([name, list]) => list.map(member => ({ name, ...member })));
+      fd = openSync(input, "r");
+      let allRead = true;
+      for (const { name, offset, size } of members.length > 0
+        ? members
+        : [{ name: undefined, offset: 0, size: fstatSync(fd).size }]) {
+        const obj = name === undefined ? input : `${input}:${name}`; // nm -A's spelling
+        // Import stubs, and the descriptor objects an import library names
+        // after its DLL (rustc bundles both for raw-dylib links), are
+        // import-table glue, not definitions; two crates importing the same
+        // DLL legitimately repeat them.
+        const isImport = /\.(dll|exe)$/i.test(name ?? "") || isImportStub(fd, offset);
+        const object = isImport ? undefined : CoffObject.open(fd, offset, size);
+        if (!isImport && object === undefined) {
+          allRead = false;
+          continue;
         }
+        objects.add(obj);
+        object?.symbolClass.forEach((storage, symbol) => {
+          const section = object.sections[object.symbolSection[symbol]! - 1];
+          if (storage !== IMAGE_SYM_CLASS_EXTERNAL || section === undefined) return;
+          if (section.selection !== 0 && section.selection !== IMAGE_COMDAT_SELECT_NODUPLICATES) return;
+          defs.push({ obj, name: object.nameOf(symbol), size: "", foldable: false });
+        });
       }
-      for (const { sec, name } of externals) {
-        const selection = comdat.get(sec) ?? 0;
-        defs.push({ obj, name, size: "", foldable: selection !== 0 && selection !== IMAGE_COMDAT_SELECT_NODUPLICATES });
-      }
+      if (!allRead) others.push(input);
+    } catch (error) {
+      errors.push(`${input}: ${(error as Error).message}`);
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
   }
-  return { defs, objects };
+  return { defs, objects, others };
+}
+
+/** IMPORT_OBJECT_HEADER: the two signatures that /bigobj objects start with too, and version 0. */
+function isImportStub(fd: number, offset: number): boolean {
+  const header = Buffer.alloc(6);
+  readSync(fd, header, 0, header.length, offset);
+  return header.equals(Buffer.from([0, 0, 0xff, 0xff, 0, 0]));
 }
 
 /** What arm64PointerLoads cannot tell from a load of the variable's value. From the output of `llvm-nm -A -m`. */
@@ -840,28 +832,23 @@ export function weakReferencesToVariables(outputs: string[]): string[] {
     .map(([, obj, name]) => `${name} in ${obj}`);
 }
 
-function verifyDuplicates(
-  nm: string,
-  objdump: string | undefined,
-  rspfile: string,
-  reportPath: string,
-  windowsArm64: boolean,
-): number {
+function verifyDuplicates(nm: string, rspfile: string, reportPath: string, windowsArch: string | undefined): number {
+  const windowsArm64 = windowsArch === "aarch64";
   // .res (compiled Windows resources) is a link input with no symbols and
   // no object format nm reads; everything else on the line must scan.
   const inputs = readFileSync(rspfile, "utf8")
     .split("\n")
-    .map(l => l.trim())
+    .map(l => unquote(l.trim()))
     .filter(l => l.length > 0 && !l.endsWith(".res"));
   assert(inputs.length > 0, `duplicates: ${rspfile} lists no inputs`);
   const defs: Definition[] = [];
-  // --coff: the target is Windows. COFF members go through objdump (above);
+  // A Windows target: COFF members are read above;
   // for the LTO bitcode members nm's Darwin form is right except for MS-ABI
   // vftables/vbtables/RTTI descriptors (??_7 ??_8 ??_R): COMDAT by ABI, but
   // with RTTI on clang models the vftable as an external *alias* into that
   // COMDAT, which nm reports as a plain external definition.
   const errors: string[] = []; // inputs a tool could not read — reported, never skipped silently
-  const coff = objdump !== undefined ? coffDefinitions(objdump, inputs, errors) : undefined;
+  const coff = windowsArch !== undefined ? coffDefinitions(inputs, errors) : undefined;
   for (const d of coff?.defs ?? []) defs.push(d); // not push(...): more entries than an argument list holds
   const msAbiComdat = (name: string): boolean => coff !== undefined && /^\?\?_[78R]/.test(name);
   // -A: prefix each line with the object (archive:member for archives).
@@ -874,7 +861,7 @@ function verifyDuplicates(
   for (const { stdout: out, stderr } of chunkedRun(
     nm,
     ["-A", "-S", "-m", "--extern-only", ...(windowsArm64 ? [] : ["--defined-only"]), "--no-demangle"],
-    inputs,
+    coff?.others ?? inputs,
   )) {
     if (windowsArm64) outputs.push(out);
     errors.push(...toolErrors(stderr).filter(e => !/no symbols$/.test(e)));
@@ -915,7 +902,6 @@ function verifyDuplicates(
       else objs.push(obj);
     }
   }
-  const scanned = defs.length;
   const dups = [...strong].filter(([, objs]) => objs.length > 1);
   const odr = [...weakSizes].filter(([, sizes]) => sizes.size > 1);
   const lines: string[] = [];
@@ -931,7 +917,7 @@ function verifyDuplicates(
     return 1;
   }
   console.log(
-    `${dups.length} duplicate strong symbols${dups.length ? ` in ${scanned} definitions across ${inputs.length} inputs` : ""}`,
+    `${dups.length} duplicate strong symbols${dups.length ? ` among ${strong.size} across ${inputs.length} inputs` : ""}`,
   );
   for (const [name, objs] of dups.slice(0, 50)) console.log(`  ${name}\n${objs.map(o => `      ${o}`).join("\n")}`);
   if (dups.length > 50) console.log(`  … ${dups.length - 50} more in ${reportPath}`);
@@ -995,15 +981,15 @@ function scan(argv: string[]): number {
     return failed > 0 ? 1 : 0;
   }
   if (mode === "duplicates") {
-    // duplicates <nm> <rspfile> <report> [<objdump> <arch>, for a Windows target]
-    const [nm, rspfile, reportPath, objdump, arch] = args;
+    // duplicates <nm> <rspfile> <report> [<arch>, for a Windows target]
+    const [nm, rspfile, reportPath, windowsArch] = args;
     assert(
       nm !== undefined && rspfile !== undefined && reportPath !== undefined,
       "duplicates: missing <nm> <rspfile> <report>",
     );
-    return verifyDuplicates(nm, objdump, rspfile, reportPath, arch === "aarch64");
+    return verifyDuplicates(nm, rspfile, reportPath, windowsArch);
   }
-  console.error("usage: verify-binary.ts binary <spec.json> | duplicates <nm> <rspfile> <report> [objdump arch]");
+  console.error("usage: verify-binary.ts binary <spec.json> | duplicates <nm> <rspfile> <report> [windows arch]");
   return 2;
 }
 

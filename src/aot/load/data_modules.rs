@@ -30,17 +30,18 @@ pub(crate) fn parse_data_module<'s>(
     let (mut failure, mut failed_at) = (None, None);
     let module = messages.with_log(|log| {
         let module = provider.parse_data(source, arena, atoms, log);
+        let msgs = log.msgs.get_mut();
         if matches!(module, Err(DataFailure::InvalidText))
-            && let Some(first) = log.msgs.iter().position(|it| it.kind == Kind::Err)
+            && let Some(first) = msgs.iter().position(|it| it.kind == Kind::Err)
         {
-            failure = Some(log.msgs[first].data.text.to_vec());
-            failed_at.clone_from(&log.msgs[first].data.location);
-            for message in log.msgs.iter_mut().filter(|it| it.kind == Kind::Err) {
+            failure = Some(msgs[first].data.text.to_vec());
+            failed_at.clone_from(&msgs[first].data.location);
+            for message in msgs.iter_mut().filter(|it| it.kind == Kind::Err) {
                 message.kind = Kind::Warn;
             }
-            log.warnings += core::mem::take(&mut log.errors);
+            log.warnings.update(|n| n + log.errors.take());
         }
-        for message in log.msgs.iter_mut().filter(|it| it.data.location.is_none()) {
+        for message in msgs.iter_mut().filter(|it| it.data.location.is_none()) {
             message.data.location = Some(Location {
                 file: Box::from(to_native(source.path)),
                 ..Default::default()
@@ -458,7 +459,7 @@ mod tests {
         assert_eq!(parsed.host_values, undefined);
         assert!(parsed.web_assembly.is_none());
         assert_eq!(parsed.failure, None);
-        assert_eq!(written_log(&messages).errors, 1);
+        assert_eq!(written_log(&messages).errors.get(), 1);
     }
 
     #[test]
@@ -475,7 +476,7 @@ mod tests {
         let said = &b"\"/project/a.json\" is not valid JSON"[..];
         assert_eq!(parsed.failure.as_deref(), Some(said));
         let log = written_log(&messages);
-        assert_eq!((log.errors, log.warnings), (0, 1));
+        assert_eq!((log.errors.get(), log.warnings.get()), (0, 1));
     }
 
     #[test]
@@ -490,7 +491,7 @@ mod tests {
         };
         let parsed = parse_data_module(&WithoutServices, &messages, &source, arena, &atoms);
         assert!(parsed.web_assembly.is_none());
-        assert_eq!(written_log(&messages).errors, 1);
+        assert_eq!(written_log(&messages).errors.get(), 1);
     }
 
     #[test]

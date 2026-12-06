@@ -231,16 +231,13 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
     // Renamed in a second pass, once every top-level symbol in the chunk is
     // in the root scope. Interleaving the passes let a nested local shadow a
     // later part's top-level symbol (#41054).
-    let mut nested_scopes: Vec<(u32, *const bun_ast::Scope)> = Vec::new();
+    let mut nested_scopes = Vec::new();
 
     for &source_index in files_in_order {
         // A dev server module is a closure that nothing outside refers to, like a
         // CommonJS closure. `bun build --format=internal_bake_dev` links across files.
         if c.dev_server.is_some() {
-            nested_scopes.push((
-                source_index,
-                &raw const all_module_scopes[source_index as usize],
-            ));
+            nested_scopes.push((source_index, None));
             continue;
         }
 
@@ -258,10 +255,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
             // The symbol "require_foo" is stored in "file.ast.WrapperRef". We want
             // to be able to minify everything inside the closure without worrying
             // about collisions with other CommonJS modules. Set up the scopes such
-            // that it appears as if the file was structured this way all along. It's
-            // not completely accurate (e.g. we don't set the parent of the module
-            // scope to this new top-level scope) but it's good enough for the
-            // renaming code.
+            // that it appears as if the file was structured this way all along.
             WrapKind::Cjs => {
                 r.add_top_level_symbol(symbols, all_wrapper_refs[source_index as usize]);
 
@@ -320,10 +314,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                         }
                     }
                 }
-                nested_scopes.push((
-                    source_index,
-                    &raw const all_module_scopes[source_index as usize],
-                ));
+                nested_scopes.push((source_index, None));
                 continue;
             }
 
@@ -355,13 +346,10 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
             }
 
             r.add_top_level_declared_symbols(symbols, &part.declared_symbols);
-            // `part.scopes` lists every scope visited for the part; the walk
-            // below recurses, so only the module scope's children go in.
-            for &scope in part.scopes.iter() {
-                // SAFETY: live arena-allocated scope (see below).
-                let parent = unsafe { (*scope).parent };
-                if parent.is_some_and(|parent| parent.parent.is_none()) {
-                    nested_scopes.push((source_index, scope.cast_const()));
+            let children = &all_module_scopes[source_index as usize].children;
+            for i in part.scopes[0]..part.scopes[1] {
+                if matches!(&children[i as usize], Some(child) if child.visit_span().is_some()) {
+                    nested_scopes.push((source_index, Some(i)));
                 }
             }
         }
@@ -477,16 +465,19 @@ pub(crate) fn run_nested_rename_task(
         source_index,
         worker.arena(),
     );
+    let module_scope = &c.graph.ast.items_module_scope()[source_index as usize];
     if c.dev_server.is_some() {
-        let module_scope = &c.graph.ast.items_module_scope()[source_index as usize];
         renamer::for_each_reserved_name_in_scope(module_scope, &c.graph.symbols, &mut |name| {
             nested.reserve(name)
         });
     }
     let mut sorted: Vec<u32> = Vec::new();
-    for &(_, scope) in scopes {
-        // SAFETY: live arena-allocated scope (see `rename_symbols_in_chunk`).
-        nested.assign_names_recursive(unsafe { &*scope }, &mut sorted);
+    for &(_, child) in scopes {
+        let scope = match child {
+            Some(i) => module_scope.children[i as usize].as_deref().unwrap(),
+            None => module_scope,
+        };
+        nested.assign_names_recursive(scope, scope.visit_span(), &mut sorted);
     }
     let names = nested.into_names();
     drop(worker);

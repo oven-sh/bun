@@ -161,11 +161,14 @@ impl EncodingLabel {
         }
     }
 
+    /// ASCII whitespace: TAB, LF, FF, CR, SPACE.
+    pub(crate) fn trim(label: &[u8]) -> &[u8] {
+        strings::trim(label, b" \t\r\n\x0C")
+    }
+
     /// https://encoding.spec.whatwg.org/#concept-encoding-get
-    pub(crate) fn which(input_: &[u8]) -> Option<EncodingLabel> {
-        // ASCII whitespace: TAB, LF, FF, CR, SPACE.
-        let input = strings::trim(input_, b" \t\r\n\x0C");
-        strings::in_map_case_insensitive(input, &STRING_MAP)
+    pub(crate) fn which(input: &[u8]) -> Option<EncodingLabel> {
+        strings::in_map_case_insensitive(Self::trim(input), &STRING_MAP)
     }
 }
 

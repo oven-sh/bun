@@ -434,7 +434,6 @@ export async function fetchPrebuilt(
 
   // ─── Short-circuit: already at this identity? ───
   if (prebuiltIsCurrent(dest, identity, sha256)) {
-    console.log(`up to date`);
     return;
   }
   if (existsSync(stampPath)) {

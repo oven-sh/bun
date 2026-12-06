@@ -830,7 +830,6 @@ dependencies = [
  "bun_boringssl",
  "bun_collections",
  "bun_core",
- "bun_errno",
  "bun_highway",
  "bun_http",
  "bun_http1",
@@ -2021,7 +2020,6 @@ dependencies = [
  "bun_sys",
  "enumset",
  "libc",
- "strum",
  "thiserror",
 ]
 
@@ -2321,10 +2319,12 @@ name = "bun_zip"
 version = "0.0.0"
 dependencies = [
  "bun_alloc",
+ "bun_boringssl_sys",
  "bun_collections",
  "bun_core",
  "bun_deflate",
  "bun_highway",
+ "bun_sha_hmac",
  "bun_zlib",
  "bun_zstd",
  "thiserror",

@@ -14,8 +14,8 @@ unsafe extern "C" {
     pub(crate) safe fn Bun__FFI__isDisabled() -> bool;
 }
 
-fn report(log: &mut bun_ast::Log, error: bun_ast::Msg) -> crate::Error {
-    log.errors += 1;
+fn report(log: &bun_ast::Log, error: bun_ast::Msg) -> crate::Error {
+    log.errors.update(|n| n + 1);
     log.add_msg(error);
     crate::Error::ParseError
 }
@@ -27,7 +27,7 @@ pub(crate) fn load(
     contents: Option<&[u8]>,
     is_static: bool,
     watch: &mut dyn FnMut(&[u8]),
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> crate::Result<JSValue> {
     bun_removable_features::call_removable_or!(
         Ffi,
@@ -76,9 +76,9 @@ pub(crate) fn load_embedded_addon(cx: &mut JsScope<'_>, path: &[u8]) -> JsResult
         return Err(global.throw_type_error(format_args!("\"{path}\" is no embedded C file")));
     };
     let mut log = bun_ast::Log::init();
-    match platform::load_and_evaluate(global, path, contents, &mut log) {
-        Err(_) if log.errors != 0 => {
-            let text = bstr::BStr::new(&log.msgs[0].data.text);
+    match platform::load_and_evaluate(global, path, contents, &log) {
+        Err(_) if log.has_errors() => {
+            let text = bstr::BStr::new(&log.msgs.get_mut()[0].data.text);
             Err(global.throw(format_args!("{text}")))
         }
         loaded => Ok(loaded?),
@@ -89,7 +89,7 @@ pub(crate) fn load_embedded_addon(cx: &mut JsScope<'_>, path: &[u8]) -> JsResult
 pub(crate) fn run_embedded(
     graph: &'static Graph,
     arguments: &[Box<[u8]>],
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> crate::Result<()> {
     let mut files = graph.files.values().iter();
     match files.find(|it| it.loader == Loader::C && platform::is_program(it.contents.as_bytes())) {
@@ -106,7 +106,7 @@ pub(crate) fn run(
     path: &[u8],
     embedded: Option<&[u8]>,
     arguments: &[Box<[u8]>],
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> crate::Result<()> {
     bun_removable_features::call_removable_or!(
         Ffi,
@@ -156,7 +156,7 @@ mod platform {
         _: Option<&[u8]>,
         _: bool,
         _: &mut dyn FnMut(&[u8]),
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> crate::Result<JSValue> {
         Err(report(log, *unsupported_platform()))
     }
@@ -165,7 +165,7 @@ mod platform {
         _: &JSGlobalObject,
         _: &[u8],
         _: &[u8],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> crate::Result<JSValue> {
         Err(report(log, *unsupported_platform()))
     }
@@ -175,7 +175,7 @@ mod platform {
         _: &[u8],
         _: Option<&[u8]>,
         _: &[Box<[u8]>],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> crate::Result<()> {
         Err(report(log, *unsupported_platform()))
     }
@@ -603,7 +603,7 @@ mod platform {
         contents: Option<&[u8]>,
         is_static: bool,
         watch: &mut dyn FnMut(&[u8]),
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> crate::Result<&'static Loaded> {
         throw_if_disabled(global)?;
         if !contents.is_some_and(comes_with_program) {
@@ -623,7 +623,7 @@ mod platform {
         contents: Option<&[u8]>,
         is_static: bool,
         watch: &mut dyn FnMut(&[u8]),
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> crate::Result<JSValue> {
         let loaded = find_or_compile_if_allowed(global, path, contents, is_static, watch, log)?;
         Ok(host_fn::new_function_with_data(
@@ -652,7 +652,7 @@ mod platform {
         global: &JSGlobalObject,
         path: &[u8],
         contents: &[u8],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> crate::Result<JSValue> {
         let loaded =
             find_or_compile_if_allowed(global, path, Some(contents), true, &mut |_| {}, log)?;
@@ -729,7 +729,7 @@ mod platform {
         path: &[u8],
         embedded: Option<&[u8]>,
         arguments: &[Box<[u8]>],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> crate::Result<()> {
         if embedded.is_some_and(|it| role_of(it) != Some(Role::WholeBundle)) {
             return Ok(());

@@ -860,8 +860,8 @@ impl<'a> Build<'a> {
                 };
                 let application = self.load_application(shared, project, &request_that_finds);
                 if application.is_err() {
-                    for (_, mut log) in host.take_failed_loads() {
-                        host.say(&mut log);
+                    for (_, log) in host.take_failed_loads() {
+                        host.say(&log);
                     }
                     self.diagnostics.add_load_messages(shared.messages);
                 }
@@ -899,7 +899,7 @@ impl<'a> Build<'a> {
                 refused.push((file, first_error_of(&log)));
                 warn_instead_of_errors(&mut log);
             }
-            host.say(&mut log);
+            host.say(&log);
         }
         for &file in guessed {
             let source = parsed_source(files, file);

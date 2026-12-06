@@ -13,7 +13,7 @@
 
 use bun_core::WTFStringImplExt as _;
 use bun_options_types::LoaderExt as _;
-use core::cell::{Cell, UnsafeCell};
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr;
 
@@ -336,9 +336,7 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
                 .as_ref()
                 .is_some_and(|program| program.allows_code_from_disk)
         });
-        if !reads_tsconfig {
-            t.configure_linker_with_auto_jsx(false);
-        } else {
+        if reads_tsconfig {
             t.configure_linker();
         }
     });
@@ -697,32 +695,26 @@ fn import_preload<'a>(
         } {
             ResolveResultUnion::Success(r) => r,
             ResolveResultUnion::Failure(e) => {
-                if let Some(log) = vm.log.get() {
-                    // SAFETY: `log` outlives what the VM runs.
-                    let _ = unsafe { &mut *log.as_ptr() }.add_error_fmt(
-                        None,
-                        bun_ast::Loc::EMPTY,
-                        format_args!(
-                            "could not resolve the preload {1}: {0}",
-                            e.name(),
-                            bun_core::fmt::format_json_string_latin1(preload_slice),
-                        ),
-                    );
-                }
+                vm.log.add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "could not resolve the preload {1}: {0}",
+                        e.name(),
+                        bun_core::fmt::format_json_string_latin1(preload_slice),
+                    ),
+                );
                 return Err(e.into());
             }
             ResolveResultUnion::NotFound => {
-                if let Some(log) = vm.log.get() {
-                    // SAFETY: `log` outlives what the VM runs.
-                    let _ = unsafe { &mut *log.as_ptr() }.add_error_fmt(
-                        None,
-                        bun_ast::Loc::EMPTY,
-                        format_args!(
-                            "preload not found: {}",
-                            bun_core::fmt::format_json_string_latin1(preload_slice),
-                        ),
-                    );
-                }
+                vm.log.add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "preload not found: {}",
+                        bun_core::fmt::format_json_string_latin1(preload_slice),
+                    ),
+                );
                 return Err(bun_jsc::CrateError::ModuleNotFound);
             }
         };
@@ -1210,7 +1202,7 @@ mod without_on_load_plugins {
         specifier: &bun_core::String,
         referrer: &bun_core::String,
         loader: Option<Loader>,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         flags: FetchFlags,
     ) -> bun_jsc::CrateResult<ResolvedSource> {
         debug_assert!(VirtualMachine::is_loaded());
@@ -1249,7 +1241,7 @@ mod without_on_load_plugins {
             specifier: lr.specifier,
             referrer: referrer_clone.slice(),
             input_specifier: specifier,
-            log: UnsafeCell::from_mut(log),
+            log,
             virtual_source: lr.virtual_source,
             global_object,
             flags,
@@ -1753,7 +1745,7 @@ struct TranspileArgs<'a> {
     specifier: &'a [u8],
     referrer: &'a [u8],
     input_specifier: &'a bun_core::String,
-    log: &'a UnsafeCell<bun_ast::Log>,
+    log: &'a bun_ast::Log,
     virtual_source: Option<&'a bun_ast::Source<'a>>,
     global_object: &'a JSGlobalObject,
     flags: FetchFlags,
@@ -1949,42 +1941,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 
             let mut cache = RuntimeTranspilerCache::default();
 
-            // ── Swap `vm.transpiler.log` (and linker/resolver/pm logs) ──────
-            // `parse_maybe_return_file_only` writes diagnostics
-            // to `vm.transpiler.log`; the per-call `args.log` is what
-            // `Bun__transpileFile` later passes to `process_fetch_log`
-            //. Without this swap, parse errors land in the
-            // VM's stale log and the user-visible error formatting reads an
-            // empty buffer.
-            // Note: `vm.transpiler` is already read live below
-            // (`.reset_store()`, `.linker`, `.log` at :338) so the original
-            // "uninitialized Transpiler" gate was stale.
-            // `transpiler.log` is never null (set in `Transpiler::init`).
-            let old_log = jsc_vm.transpiler.get().log;
-            let old_log_nn = core::ptr::NonNull::new(old_log).expect("transpiler.log is non-null");
-            let args_log_nn = core::ptr::NonNull::from(args.log).cast::<bun_ast::Log>();
             let transpiler = jsc_vm.transpiler.as_ptr();
-            // SAFETY: field writes on the JS thread. `_log_guard` restores the fields before this function returns.
-            unsafe {
-                (*transpiler).log = args.log.get();
-                (*transpiler).resolver.log = args_log_nn;
-                (*transpiler).linker.log = args.log.get();
-                if let Some(pm) = (*transpiler).resolver.package_manager {
-                    (*pm.cast::<bun_install::PackageManager>().as_ptr()).log = args.log.get();
-                }
-            }
-            let _log_guard = scopeguard::guard(transpiler, move |transpiler| {
-                // SAFETY: as above; restores the log pointers swapped there.
-                unsafe {
-                    (*transpiler).log = old_log;
-                    (*transpiler).resolver.log = old_log_nn;
-                    (*transpiler).linker.log = old_log;
-                    if let Some(pm) = (*transpiler).resolver.package_manager {
-                        (*pm.cast::<bun_install::PackageManager>().as_ptr()).log = old_log;
-                    }
-                }
-            });
-
             let is_node_override = !DATA_ONLY && specifier.starts_with(node_fallbacks::IMPORT_PATH);
 
             let has_any_macro_remappings = !DATA_ONLY && jsc_vm.has_any_macro_remappings.get();
@@ -2061,6 +2018,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 let mut data_url_body = Vec::new();
                 let mut parse_options = ParseOptions {
                     arena: &arena_guard.1,
+                    log: args.log,
                     path: *path,
                     loader,
                     dirname_fd: bun_sys::Fd::INVALID,
@@ -2096,8 +2054,9 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     macro_last_argument: None,
                     replace_exports: Default::default(),
                 };
-                let own = (jsc_vm.transpiler)
-                    .with_mut(|t| t.find_aot_package_config(parse_options.path.text, loader));
+                let own = jsc_vm.log.redirect_to(args.log, || {
+                    (jsc_vm.transpiler).with_mut(|t| t.find_aot_package_config(path.text, loader))
+                });
                 if let Some(own) = own {
                     parse_options.apply_aot_package_config(&own);
                 }
@@ -2170,8 +2129,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     maybe_watch_file(jsc_vm, &mut input_file, is_node_override, path, hash);
                 }
 
-                // SAFETY: `transpiler.log` was swapped to non-null `args.log` above.
-                if unsafe { (*(*transpiler).log).errors > 0 } {
+                if args.log.has_errors() {
                     arena_guard.2.set(false);
                     // Node compile cache: record the failed module so exit-time
                     // persist logs the "was not initialized" skip (Node parity).
@@ -2373,12 +2331,13 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     // `package_json_type_module` so the C++ loader applies the
                     // correct evaluation context on cache hits.
                     let tag = if is_commonjs_module && source.path.is_file() {
-                        // SAFETY: JS thread;
-                        // `read_dir_info` is re-entrant on the JS
-                        // thread and returns a stable cache slot.
-                        let pkg = match unsafe {
-                            (*transpiler).resolver.read_dir_info(source.path.name().dir)
-                        } {
+                        let dir_info = jsc_vm.log.redirect_to(args.log, || {
+                            // SAFETY: JS thread;
+                            // `read_dir_info` is re-entrant on the JS
+                            // thread and returns a stable cache slot.
+                            unsafe { (*transpiler).resolver.read_dir_info(source.path.name().dir) }
+                        });
+                        let pkg = match dir_info {
                             Ok(Some(dir_info)) => {
                                 dir_info.package_json.or(dir_info.enclosing_package_json)
                             }
@@ -2407,16 +2366,14 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 }
 
                 // Link import records.
-                // SAFETY: `options` is only read and `linker` is JS-thread-exclusive.
-                unsafe {
-                    (*transpiler).linker.link::<false, true>(
-                        &(*transpiler).options,
-                        path,
-                        &mut parse_result,
-                        &jsc_vm.origin,
-                        options::ImportPathFormat::AbsolutePath,
-                    )?;
-                }
+                bun_bundler::Linker::link::<false, true>(
+                    args.log,
+                    &jsc_vm.transpiler.get().options,
+                    path,
+                    &mut parse_result,
+                    &jsc_vm.origin,
+                    options::ImportPathFormat::AbsolutePath,
+                )?;
 
                 let printed_ast = bun_jsc::resolved_source::PrintedAst::new(&parse_result.ast);
                 let is_commonjs_module = printed_ast.is_commonjs_module;
@@ -2507,10 +2464,13 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         // A `.cjs` under `"type":"module"` still tags as `PackageJsonTypeModule`.
                         let dir = path.name().dir;
                         let module_type_ = if path.is_file() && bun_paths::is_absolute(dir) {
-                            // SAFETY: JS thread; `read_dir_info` is
-                            // re-entrant on the JS thread and returns a
-                            // stable cache slot.
-                            match unsafe { (*transpiler).resolver.read_dir_info(dir) } {
+                            let dir_info = jsc_vm.log.redirect_to(args.log, || {
+                                // SAFETY: JS thread; `read_dir_info` is
+                                // re-entrant on the JS thread and returns a
+                                // stable cache slot.
+                                unsafe { (*transpiler).resolver.read_dir_info(dir) }
+                            });
+                            match dir_info {
                                 Ok(Some(dir_info)) => dir_info
                                     .package_json
                                     .or(dir_info.enclosing_package_json)
@@ -2581,8 +2541,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 args.virtual_source.map(|source| &*source.contents),
                 is_input_static(jsc_vm, args),
                 &mut |file| auto_watch_file(jsc_vm, file),
-                // SAFETY: nothing else borrows `args.log` in this arm.
-                unsafe { &mut *args.log.get() },
+                args.log,
             )?;
             Ok(ResolvedSource {
                 jsvalue_for_export: evaluate,
@@ -2719,8 +2678,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         global_object,
                         path.text,
                         args.virtual_source,
-                        // SAFETY: nothing else borrows `args.log` in this arm.
-                        unsafe { &mut *args.log.get() }
+                        args.log
                     )?;
                     return Ok(ResolvedSource {
                         jsvalue_for_export: exports,
@@ -2844,7 +2802,7 @@ fn css_module_exports(
     global: &JSGlobalObject,
     path_text: &[u8],
     virtual_source: Option<&bun_ast::Source<'_>>,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> crate::Result<JSValue> {
     use bun_bundler::css_module_graph::{Failure, load_exports, read};
 
@@ -3980,7 +3938,7 @@ fn transpile_file<const DATA_ONLY: bool>(
         specifier: lr.specifier,
         referrer: referrer_slice.slice(),
         input_specifier: specifier,
-        log: UnsafeCell::from_mut(&mut log),
+        log: &log,
         virtual_source: lr.virtual_source,
         global_object: global,
         flags: FetchFlags::Transpile,
@@ -4037,7 +3995,7 @@ pub(crate) fn transpile_as_loaded(
 ) -> Option<ResolvedSource> {
     let jsc_vm = global.bun_vm();
     let virtual_source = bun_ast::Source::init_path_string(path, source);
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     let fs_path = Fs::Path::init(path);
     let loaders = &jsc_vm.transpiler.get().options.loaders;
     let loader = loaders.get(fs_path.name().ext).copied()?;
@@ -4055,7 +4013,7 @@ pub(crate) fn transpile_as_loaded(
         specifier: path,
         referrer: b"",
         input_specifier: &specifier,
-        log: UnsafeCell::from_mut(&mut log),
+        log: &log,
         virtual_source: Some(&virtual_source),
         global_object: global,
         flags: FetchFlags::Transpile,
@@ -4189,7 +4147,7 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
         specifier,
         referrer: referrer_slice.slice(),
         input_specifier: specifier_str,
-        log: UnsafeCell::from_mut(&mut log),
+        log: &log,
         virtual_source: Some(&virtual_source),
         global_object: global,
         flags: FetchFlags::Transpile,

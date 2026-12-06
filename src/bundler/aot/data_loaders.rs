@@ -158,10 +158,10 @@ fn parse_structured_value<'s>(
     atoms: &Interner<'s>,
     log: &mut Log,
 ) -> Result<&'s DataValue<'s>, DataFailure> {
-    let errors_before = log.errors;
+    let errors_before = log.errors.get();
     with_ast_scope(|scratch| {
         let Some(root) = parse_tree(format, source, log, scratch) else {
-            if log.errors == errors_before {
+            if log.errors.get() == errors_before {
                 let path = BStr::new(source.path.text);
                 log.add_error_fmt(
                     Some(source),
@@ -295,7 +295,7 @@ mod tests {
     fn assert_fails_with_error(loader: Loader, contents: &[u8]) {
         load(loader, contents, |outcome| {
             assert!(matches!(outcome.result, Err(DataFailure::InvalidText)));
-            assert!(outcome.log.errors >= 1);
+            assert!(outcome.log.errors.get() >= 1);
         });
     }
 
@@ -413,7 +413,7 @@ mod tests {
             b"<script src=\"./client.ts\"></script>",
             |outcome| {
                 assert_eq!(outcome.result.unwrap(), DataModule::Page);
-                assert_eq!(outcome.log.errors, 0);
+                assert_eq!(outcome.log.errors.get(), 0);
                 assert!(outcome.embedded.into_output_files().is_empty());
             },
         );

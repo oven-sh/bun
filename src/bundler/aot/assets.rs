@@ -69,7 +69,7 @@ impl EmbeddedFiles {
         log: &mut Log,
     ) -> Result<(Vec<u8>, Option<Vec<Vec<u8>>>), Failed> {
         let contents = &self.compile_c(context, file).map_err(|error| {
-            log.errors += 1;
+            log.errors.update(|n| n + 1);
             log.add_msg(*error);
             Failed
         })?;
@@ -498,7 +498,7 @@ mod tests {
                 .unwrap();
             assert_eq!(eager_paths, lazy_paths);
             assert_eq!(describe(eager), describe(lazy));
-            assert_eq!(log.errors, 0);
+            assert_eq!(log.errors.get(), 0);
         });
     }
 
@@ -533,7 +533,7 @@ mod tests {
             create_output(b"shared.map", b"/shared", b"map", u32::MAX),
         ]);
         assert!(embedded.check_names(&mut log).is_ok());
-        assert_eq!(log.errors, 0);
+        assert_eq!(log.errors.get(), 0);
         let files = embedded.into_output_files();
         assert_eq!(
             summarize(&files),
@@ -590,8 +590,8 @@ mod tests {
             create_output(b"x", b"/second", b"2", u32::MAX),
         ]);
         assert!(embedded.check_names(&mut log).is_err());
-        assert_eq!(log.errors, 1);
-        let text = &log.msgs[0].data.text;
+        assert_eq!(log.errors.get(), 1);
+        let text = &log.msgs.get_mut()[0].data.text;
         assert!(text.starts_with(b"TS100054"));
         assert!(strings::contains(text, b"/first"));
         assert!(strings::contains(text, b"/second"));
@@ -608,7 +608,7 @@ mod tests {
                 create_output(b"x.min.js", b"/lib/x.min.js", copies[1], u32::MAX),
             ]);
             assert!(embedded.check_names(&mut log).is_ok());
-            assert_eq!(log.errors, 0);
+            assert_eq!(log.errors.get(), 0);
             let files = embedded.into_output_files();
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].value.as_slice(), b"text");
@@ -627,9 +627,9 @@ mod tests {
             create_output(b"y", b"/b/y", b"2", u32::MAX),
         ]);
         assert!(embedded.check_names(&mut log).is_err());
-        assert_eq!(log.errors, 2);
-        assert!(strings::contains(&log.msgs[0].data.text, b"/b/x"));
-        assert!(strings::contains(&log.msgs[1].data.text, b"/b/y"));
+        assert_eq!(log.errors.get(), 2);
+        assert!(strings::contains(&log.msgs.get_mut()[0].data.text, b"/b/x"));
+        assert!(strings::contains(&log.msgs.get_mut()[1].data.text, b"/b/y"));
     }
 
     #[test]
@@ -711,14 +711,14 @@ mod tests {
                 let embedded = EmbeddedFiles::default();
                 let mut log = Log::init();
                 assert!(embedded.embed_file(context, &file, &mut log).is_err());
-                assert_eq!(log.errors, 1);
+                assert_eq!(log.errors.get(), 1);
                 assert!(
-                    log.msgs[0]
+                    log.msgs.get_mut()[0]
                         .data
                         .text
                         .starts_with(b"the embedded file \"/project/aaa")
                 );
-                assert!(log.msgs[0].data.text.ends_with(b"\" is too long"));
+                assert!(log.msgs.get_mut()[0].data.text.ends_with(b"\" is too long"));
                 assert!(embedded.check_names(&mut log).is_ok());
                 assert!(embedded.into_output_files().is_empty());
             },

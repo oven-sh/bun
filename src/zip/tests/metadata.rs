@@ -310,8 +310,15 @@ fn file_without_contents() {
         |it| (it.made_by, it.attributes) = (0, 0o120777 << 16)
     ));
     assert!(!is_empty(|it| it.local.name = b"b".to_vec()));
+    fn encrypt(it: &mut Raw, len: u32) {
+        [it.local.flags, it.central.flags] = [ENCRYPTED; 2];
+        [it.local.compressed_size, it.central.compressed_size] = [len; 2];
+        it.data = vec![0; len as usize];
+    }
+    assert!(is_empty(|it| encrypt(it, 0)) && is_empty(|it| encrypt(it, 12)));
+    assert!(!is_empty(|it| encrypt(it, 5)) && !is_empty(|it| encrypt(it, 13)));
     assert!(!is_empty(
-        |it| [it.local.flags, it.central.flags] = [ENCRYPTED; 2]
+        |it| [it.local.flags, it.central.flags] = [ENCRYPTED | 0x40; 2]
     ));
 }
 

@@ -7,7 +7,7 @@ pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     !update(!0, bytes)
 }
 
-fn update(state: u32, bytes: &[u8]) -> u32 {
+pub(crate) fn update(state: u32, bytes: &[u8]) -> u32 {
     static TABLE: [u32; 256] = {
         let (mut table, mut at) = ([0; 256], 0);
         while at < 256 * 8 {

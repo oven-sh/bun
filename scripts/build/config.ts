@@ -581,7 +581,7 @@ export interface Toolchain extends JsToolchain {
   dsymutil: string | undefined;
   ccache: string | undefined;
   cmake: string | undefined;
-  /** Cargo executable. Required only if a rust dep (lolhtml) is being built. */
+  /** Cargo executable. rust.ts fails without it. */
   cargo: string | undefined;
   /** CARGO_HOME. Set alongside cargo; undefined when cargo is unavailable. */
   cargoHome: string | undefined;
@@ -909,8 +909,7 @@ function resolveBase(partial: PartialConfig, host: Host, os: OS, arch: Arch, js:
   // host-target objects at the same obj/ paths, and mixing COFF into an ELF
   // build dir (or vice versa) forces a full rebuild each time you switch.
   const crossWindowsSuffix = windows && host.os !== "windows" ? `-windows-${arch}` : "";
-  // mode=codegen writes a manifest and a compile_commands.json with no native edges in them, so it gets a
-  // directory of its own: build/debug is where clangd reads compile_commands.json.
+  // mode=codegen gets a directory of its own: it does not wait for a build of build/debug, or make it run again.
   const codegenSuffix = partial.mode === "codegen" ? "-codegen" : "";
   const defaultBuildDirName =
     computeBuildDirName({ debug, release, asan, assertions }) + crossWindowsSuffix + codegenSuffix;
@@ -1003,7 +1002,6 @@ export type CodegenFields = Pick<
   | "buildDir"
   | "codegenDir"
   | "typesDir"
-  | "cacheDir"
   | "packageManager"
   | "assertions"
   | "canary"

@@ -90,7 +90,8 @@ const countMappedBytes = (file: Buffer) => getMappedSegments(file).reduce((sum, 
 // Both restated with oven-sh/WebKit#1036: they measured 69,803,456 and 27,164,096.
 // The first went up by 260,000 with oven-sh/bun#49771: it measured 70,170,933 with zip, against 69,908,867 without.
 // And by 2,590,000 with oven-sh/bun#49937, where bun_cc, its assembler and its optimizer took the place of TinyCC: it measured 72,739,046.
-const mostMappedBytes: Record<string, number> = { "": 73_000_000, "--trim": 27_340_000 };
+// And by 300,000 where that optimizer learned to vectorize loops: a local build grew by 272,008.
+const mostMappedBytes: Record<string, number> = { "": 73_300_000, "--trim": 27_340_000 };
 // The bytes of the feature ImageCompiler in the trim table: about 22.50 MB when this was set, with about the 250 KB of room it had before.
 // Restated once, where the compiler was merged: it measured 23,647,988.
 // And once with oven-sh/bun#47605, from what CI measured there and 1%: 23,755,040.

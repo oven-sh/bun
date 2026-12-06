@@ -1,7 +1,7 @@
 import { S3Client, type S3Options } from "bun";
 import { describe, expect, it } from "bun:test";
-import { createHash, createHmac } from "node:crypto";
 import { tempDir } from "harness";
+import { createHash, createHmac } from "node:crypto";
 import path from "node:path";
 
 const credentials = {

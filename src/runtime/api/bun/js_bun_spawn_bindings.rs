@@ -1,5 +1,4 @@
 use core::cell::Cell;
-use core::ffi::c_char;
 use core::ptr::NonNull;
 
 use crate::ipc as IPC;
@@ -59,13 +58,6 @@ fn subprocess_ipc_owner(ptr: *mut SubprocessT<'_>) -> Option<IPC::SendQueueOwner
 
 bun_output::declare_scope!(Subprocess, hidden);
 
-// Reading the symbol address has no precondition (the value itself is a
-// rodata `const char*`); kept `safe` to match the identical declaration in
-// `runtime/shell/subproc.rs` so the two extern blocks don't diverge.
-unsafe extern "C" {
-    safe static BUN_DEFAULT_PATH_FOR_SPAWN: *const c_char;
-}
-
 struct Argv0Result {
     argv0: ZBox,
     arg0: ZBox,
@@ -116,8 +108,9 @@ fn get_argv0(
         path
     } else if cfg!(unix) {
         // If the user explicitly passed an empty $PATH, we fallback to the OS-specific default (which libuv also does)
-        // SAFETY: BUN_DEFAULT_PATH_FOR_SPAWN is a NUL-terminated static C string.
-        unsafe { bun_core::ffi::cstr(BUN_DEFAULT_PATH_FOR_SPAWN) }.to_bytes()
+        bun_spawn::ffi::BUN_DEFAULT_PATH_FOR_SPAWN
+            .to_cstr()
+            .to_bytes()
     } else {
         b""
     };
@@ -333,7 +326,6 @@ fn spawn_maybe_sync(
         // We skip this on Windows due to test failures.
         #[cfg(not(windows))]
         {
-            // Since the event loop is recursively called, we need to check if it's safe to recurse.
             if !StackCheck::init().is_safe_to_recurse() {
                 return Err(cx.global().throw_stack_overflow());
             }
@@ -1188,7 +1180,7 @@ fn spawn_maybe_sync(
     let mut promise_for_stream: JSValue = JSValue::ZERO;
     let [stdin, stdout, stderr] = stdio;
     let stdin_stream = match &stdin {
-        Stdio::ReadableStream(stream) => Some(stream.value),
+        Stdio::ReadableStream(stream) => Some(stream.value()),
         _ => None,
     };
 
@@ -1265,9 +1257,19 @@ fn spawn_maybe_sync(
     });
 
     #[cfg(unix)]
+    let mut posix_ipc_err: Option<sys::Error> = None;
+    #[cfg(unix)]
     if !is_sync && let Some(mode) = maybe_ipc_mode {
         let owner = subprocess_ipc_owner(subprocess_ptr);
-        (subprocess.ipc_data).set(IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd));
+        match IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd) {
+            Ok(queue) => subprocess.ipc_data.set(Some(queue)),
+            Err(err) => {
+                posix_ipc_err = Some(err);
+                subprocess.stdio_pipes.with_mut(|v| {
+                    v[usize::try_from(ipc_channel).expect("int cast")] = ExtraPipe::Unavailable;
+                });
+            }
+        }
     }
 
     let (sync_wrapper, wrapper);
@@ -1395,9 +1397,14 @@ fn spawn_maybe_sync(
         }
         _ => None,
     };
-    if let Some(err) = &setup_err {
+    #[cfg(unix)] // Windows adopts the pipe at create and start() cannot fail there.
+    if setup_err.is_some() {
         // A Buffer left here pins the wrapper.
         subprocess.close_stdin_buffer();
+    } else {
+        setup_err = posix_ipc_err;
+    }
+    if let Some(err) = &setup_err {
         // Only this call can reap a sync child: it is killed once watched, and the error thrown after the wait.
         if !is_sync {
             // Not `kill_signal`, which the child may ignore: nobody is handed it to end it another way.

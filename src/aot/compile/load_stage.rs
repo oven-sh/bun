@@ -718,7 +718,11 @@ impl<'a> Build<'a> {
             }
             Some(_) => Some(ChosenThreads::new(self.threads)),
         };
-        let disk = create_disk(options, self.threads);
+        let mut disk = create_disk(options, self.threads);
+        if self.provider.has_resolve_plugins() {
+            // A plugin may wait for another build.
+            disk = disk.without_reader_threads();
+        }
         let application_session = sessions.application;
         let atoms = Interner::new_in(application_session);
         let builtin_names = BuiltinNames::new(&atoms);
@@ -856,8 +860,8 @@ impl<'a> Build<'a> {
                 };
                 let application = self.load_application(shared, project, &request_that_finds);
                 if application.is_err() {
-                    for (_, mut log) in host.take_failed_loads() {
-                        host.say(&mut log);
+                    for (_, log) in host.take_failed_loads() {
+                        host.say(&log);
                     }
                     self.diagnostics.add_load_messages(shared.messages);
                 }
@@ -895,7 +899,7 @@ impl<'a> Build<'a> {
                 refused.push((file, first_error_of(&log)));
                 warn_instead_of_errors(&mut log);
             }
-            host.say(&mut log);
+            host.say(&log);
         }
         for &file in guessed {
             let source = parsed_source(files, file);

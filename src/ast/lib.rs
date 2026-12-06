@@ -1,18 +1,20 @@
 // `#[thread_local]` for the per-node-allocation hot-path TLS
 // (`DATA_STORE_OVERRIDE`, `Expr/Stmt::data::Store::{INSTANCE,
-// MEMORY_ALLOCATOR, DISABLE_RESET}`, `store_ast_alloc_heap::ARENA`): bare
+// MEMORY_ALLOCATOR}`, `store_ast_alloc_heap::ARENA`): bare
 // `__thread` slot, vs the `thread_local!`
-// macro's `LocalKey` wrapper. All are `Cell<*mut _>` / `Cell<bool>` (no
+// macro's `LocalKey` wrapper. All are `Cell<*mut _>` (no
 // destructor, const init).
 #![feature(thread_local)]
 //! A [`Source`] borrows for `'a`. A diagnostic owns its bytes, so a [`Log`] may outlive the `Source`.
 
+use core::cell::Cell;
 use core::fmt;
 use std::borrow::Cow;
 
 // `bun_alloc::AllocError` removed — the `add_*` / `clone` family is now
 // infallible (`Vec::push` / `io::Write` on `Vec<u8>` cannot fail in Rust).
 use bun_core::Output;
+use bun_ptr::{CellExt as _, VecCellExt as _};
 
 // Discriminants are wire-stable for serialization.
 #[repr(u8)]
@@ -1158,33 +1160,95 @@ impl Range {
 // ───────────────────────────────────────────────────────────────────────────
 
 pub struct Log {
-    pub warnings: u32,
-    pub errors: u32,
-    pub msgs: Vec<Msg>,
-    pub level: Level,
+    pub warnings: Cell<u32>,
+    pub errors: Cell<u32>,
+    pub msgs: Msgs,
+    pub level: Cell<Level>,
 
     /// Incremental line/column scanner for the messages this log creates, so
     /// a flood of diagnostics against one source doesn't rescan it from byte
     /// 0 for every message; see [`LineColumnTracker`]. Boxed and allocated
     /// lazily by the first located diagnostic: most logs never report
     /// anything, and `Log` is embedded by value in types that are sensitive
-    /// to its size (e.g. `TaskError` in the isolated installer).
-    pub line_column_tracker: Option<Box<LineColumnTracker>>,
+    /// to its size.
+    pub line_column_tracker: Cell<Option<Box<LineColumnTracker>>>,
+}
+
+/// The messages of a [`Log`].
+pub struct Msgs(Cell<Vec<Msg>>);
+
+impl Msgs {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Moves the messages out while `f` runs. Messages added re-entrantly are appended afterwards.
+    pub fn with_taken<R>(&self, f: impl FnOnce(&mut Vec<Msg>) -> R) -> R {
+        let mut msgs = self.take();
+        let result = f(&mut msgs);
+        msgs.append(&mut self.take());
+        self.0.set(msgs);
+        result
+    }
+
+    pub fn get_mut(&mut self) -> &mut Vec<Msg> {
+        self.0.get_mut()
+    }
+
+    pub fn take(&self) -> Vec<Msg> {
+        self.0.take()
+    }
+
+    pub fn push(&self, msg: Msg) {
+        self.0.with_taken(|msgs| msgs.push(msg));
+    }
+
+    fn append(&self, mut msgs: Vec<Msg>) {
+        if self.is_empty() {
+            self.0.set(msgs);
+        } else {
+            self.0.with_taken(|to| to.append(&mut msgs));
+        }
+    }
+
+    pub fn truncate(&self, len: usize) {
+        if len < self.len() {
+            self.0.with_taken(|msgs| msgs.truncate(len));
+        }
+    }
+
+    pub fn clear(&self) {
+        self.truncate(0);
+    }
+}
+
+/// RAII guard that restores the contents of a [`Log`] on drop.
+#[must_use]
+pub struct LogScope<'a> {
+    log: &'a Log,
+    saved: Log,
+}
+
+impl LogScope<'_> {
+    /// Restores the saved contents and returns the current ones.
+    pub fn end(self) -> Log {
+        self.log.replace(Log::default())
+    }
+}
+
+impl Drop for LogScope<'_> {
+    fn drop(&mut self) {
+        self.log.replace(core::mem::take(&mut self.saved));
+    }
 }
 
 impl Default for Log {
     fn default() -> Self {
-        Log {
-            warnings: 0,
-            errors: 0,
-            msgs: Vec::new(),
-            level: if cfg!(debug_assertions) {
-                Level::Info
-            } else {
-                Level::Warn
-            },
-            line_column_tracker: None,
-        }
+        Log::empty()
     }
 }
 
@@ -1229,21 +1293,28 @@ bun_core::comptime_string_map! {
 pub static DEFAULT_LOG_LEVEL: bun_core::AtomicCell<Level> = bun_core::AtomicCell::new(Level::Warn);
 
 impl Log {
+    const fn empty() -> Log {
+        Log {
+            warnings: Cell::new(0),
+            errors: Cell::new(0),
+            msgs: Msgs(Cell::new(Vec::new())),
+            level: Cell::new(if cfg!(debug_assertions) {
+                Level::Info
+            } else {
+                Level::Warn
+            }),
+            line_column_tracker: Cell::new(None),
+        }
+    }
+
     /// [`range_data`], but with the line/column computed through this log's
     /// [`LineColumnTracker`] so successive diagnostics against the same
     /// source resume the previous scan instead of restarting from byte 0.
-    fn tracked_range_data(
-        &mut self,
-        source: Option<&Source>,
-        r: Range,
-        text: impl IntoText,
-    ) -> Data {
+    fn tracked_range_data(&self, source: Option<&Source>, r: Range, text: impl IntoText) -> Data {
         let location = if source.is_some() {
-            Location::init_or_null_tracked(
-                source,
-                r,
-                self.line_column_tracker.get_or_insert_default(),
-            )
+            self.line_column_tracker.with_taken(|tracker| {
+                Location::init_or_null_tracked(source, r, tracker.get_or_insert_default())
+            })
         } else {
             Location::init_or_null(source, r)
         };
@@ -1254,37 +1325,31 @@ impl Log {
     }
 
     pub fn memory_cost(&self) -> usize {
-        let mut cost: usize = 0;
-        for msg in &self.msgs {
-            cost += msg.memory_cost();
-        }
-        cost
+        (self.msgs).with_taken(|msgs| msgs.iter().map(Msg::memory_cost).sum())
     }
 
     #[inline]
     pub fn has_errors(&self) -> bool {
-        self.errors > 0
+        self.errors.get() > 0
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&self) {
         self.msgs.clear();
-        self.warnings = 0;
-        self.errors = 0;
+        self.warnings.set(0);
+        self.errors.set(0);
         // Drop the per-source scan cache with the messages it was built for;
         // its identity check is pointer-based, so don't let it outlive the
         // logical reuse boundary.
-        self.line_column_tracker = None;
+        self.line_column_tracker.set(None);
     }
 
     pub fn has_any(&self) -> bool {
-        (self.warnings + self.errors) > 0
+        (self.warnings.get() + self.errors.get()) > 0
     }
 
     pub fn init() -> Log {
-        let level = DEFAULT_LOG_LEVEL.load();
         Log {
-            msgs: Vec::new(),
-            level,
+            level: Cell::new(DEFAULT_LOG_LEVEL.load()),
             ..Default::default()
         }
     }
@@ -1296,8 +1361,8 @@ impl Log {
     }
 
     #[inline]
-    pub fn add_debug_fmt(&mut self, source: Option<&Source>, l: Loc, args: fmt::Arguments<'_>) {
-        if !Kind::Debug.should_print(self.level) {
+    pub fn add_debug_fmt(&self, source: Option<&Source>, l: Loc, args: fmt::Arguments<'_>) {
+        if !Kind::Debug.should_print(self.level.get()) {
             return;
         }
         let text = alloc_print(args);
@@ -1317,22 +1382,72 @@ impl Log {
     // `to_js`/`to_js_aggregate_error`/`to_js_array` live in `bun_logger_jsc`.
 
     /// Moves the messages and the counts of `self` to the end of `other`.
-    pub fn append_to(&mut self, other: &mut Log) {
-        other.msgs.append(&mut self.msgs);
-        other.warnings += core::mem::take(&mut self.warnings);
-        other.errors += core::mem::take(&mut self.errors);
+    pub fn append_to(&self, other: &Log) {
+        if !self.msgs.is_empty() {
+            other.msgs.append(self.msgs.take());
+        }
+        let (warnings, errors) = (self.warnings.take(), self.errors.take());
+        other.warnings.update(|n| n + warnings);
+        other.errors.update(|n| n + errors);
         // See `reset` — the scan cache goes with the messages.
-        self.line_column_tracker = None;
+        self.line_column_tracker.set(None);
+    }
+
+    /// Borrows `self` for `'static`: it stays in this stack frame, which never returns.
+    pub fn with_static(self, f: impl FnOnce(&'static Log) -> !) -> ! {
+        struct AbortOnUnwind;
+        impl Drop for AbortOnUnwind {
+            fn drop(&mut self) {
+                std::process::abort()
+            }
+        }
+        let _guard = AbortOnUnwind;
+        // SAFETY: `f` diverges, and unwinding aborts before `self` is dropped. `Log` is not `Sync`,
+        // so the reference cannot be sent to a thread that outlives this stack.
+        f(unsafe { bun_ptr::detach_lifetime_ref(&self) })
+    }
+
+    /// Replaces the contents of `self`, level included, until the guard is dropped.
+    pub fn set_for_scope(&self, log: Log) -> LogScope<'_> {
+        LogScope {
+            log: self,
+            saved: self.replace(log),
+        }
+    }
+
+    /// Moves the contents of `other` into `self` while `f` runs, then moves them back.
+    pub fn redirect_to<R>(&self, other: &Log, f: impl FnOnce() -> R) -> R {
+        if core::ptr::eq(self, other) {
+            return f();
+        }
+        let scope = self.set_for_scope(other.replace(Log {
+            level: other.level.clone(),
+            ..Default::default()
+        }));
+        let result = f();
+        other.replace(scope.end()).append_to(other);
+        result
+    }
+
+    /// Like [`Cell::replace`].
+    pub fn replace(&self, log: Log) -> Log {
+        let tracker = log.line_column_tracker.into_inner();
+        Log {
+            warnings: self.warnings.replace(log.warnings.get()).into(),
+            errors: self.errors.replace(log.errors.get()).into(),
+            msgs: Msgs(self.msgs.0.replace(log.msgs.0.into_inner()).into()),
+            level: self.level.replace(log.level.get()).into(),
+            line_column_tracker: self.line_column_tracker.replace(tracker).into(),
+        }
     }
 
     // TODO: remove `deinit` because it does not de-initialize the log; it clears it
-    pub fn clear_and_free(&mut self) {
-        self.msgs.clear();
-        self.msgs.shrink_to_fit();
+    pub fn clear_and_free(&self) {
+        self.msgs.take();
         // self.warnings = 0;
         // self.errors = 0;
         // See `reset` — the scan cache goes with the messages.
-        self.line_column_tracker = None;
+        self.line_column_tracker.set(None);
     }
 }
 
@@ -1348,7 +1463,7 @@ impl Log {
     #[cold]
     #[inline(never)]
     fn add_formatted_msg(
-        &mut self,
+        &self,
         kind: Kind,
         source: Option<&Source>,
         r: Range,
@@ -1357,8 +1472,8 @@ impl Log {
         redact_sensitive_information: bool,
     ) {
         match kind {
-            Kind::Err => self.errors += 1,
-            Kind::Warn => self.warnings += 1,
+            Kind::Err => self.errors.update(|n| n + 1),
+            Kind::Warn => self.warnings.update(|n| n + 1),
             _ => {}
         }
         let data = self.tracked_range_data(source, r, text);
@@ -1373,7 +1488,7 @@ impl Log {
 
     #[cold]
     pub fn add_resolve_error(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         args: fmt::Arguments<'_>,
@@ -1386,7 +1501,7 @@ impl Log {
         // `alloc_print`. `fmt::Arguments` is opaque, so callers must pass
         // `specifier_arg` explicitly.
         let specifier = BabyString::r#in(&text, specifier_arg);
-        self.errors += 1;
+        self.errors.update(|n| n + 1);
 
         let data = self.tracked_range_data(source, r, text);
 
@@ -1406,7 +1521,7 @@ impl Log {
 
     #[cold]
     pub fn add_resolve_error_with_text_dupe(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         args: fmt::Arguments<'_>,
@@ -1424,8 +1539,8 @@ impl Log {
     }
 
     #[cold]
-    pub fn add_range_error(&mut self, source: Option<&Source>, r: Range, text: &'static [u8]) {
-        self.errors += 1;
+    pub fn add_range_error(&self, source: Option<&Source>, r: Range, text: &'static [u8]) {
+        self.errors.update(|n| n + 1);
         let data = self.tracked_range_data(source, r, text);
         self.add_msg(Msg {
             kind: Kind::Err,
@@ -1435,19 +1550,14 @@ impl Log {
     }
 
     #[inline]
-    pub fn add_range_error_fmt(
-        &mut self,
-        source: Option<&Source>,
-        r: Range,
-        args: fmt::Arguments<'_>,
-    ) {
+    pub fn add_range_error_fmt(&self, source: Option<&Source>, r: Range, args: fmt::Arguments<'_>) {
         let text = alloc_print(args);
         self.add_formatted_msg(Kind::Err, source, r, text, Box::default(), false)
     }
 
     #[inline]
     pub fn add_range_error_fmt_with_notes(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         notes: Box<[Data]>,
@@ -1459,7 +1569,7 @@ impl Log {
 
     #[inline]
     pub fn add_error_fmt<'a>(
-        &mut self,
+        &self,
         source: impl Into<Option<&'a Source<'a>>>,
         l: Loc,
         args: fmt::Arguments<'_>,
@@ -1480,7 +1590,7 @@ impl Log {
 
     // TODO(dylan-conway): rename and replace `addErrorFmt`
     #[inline]
-    pub fn add_error_fmt_opts(&mut self, args: fmt::Arguments<'_>, opts: AddErrorOptions<'_>) {
+    pub fn add_error_fmt_opts(&self, args: fmt::Arguments<'_>, opts: AddErrorOptions<'_>) {
         let text = alloc_print(args);
         self.add_formatted_msg(
             Kind::Err,
@@ -1496,7 +1606,7 @@ impl Log {
     }
 
     /// Use a bun.sys.Error's message in addition to some extra context.
-    pub fn add_sys_error(&mut self, e: &bun_sys::Error, args: fmt::Arguments<'_>) {
+    pub fn add_sys_error(&self, e: &bun_sys::Error, args: fmt::Arguments<'_>) {
         let Some((tag_name, sys_errno)) = e.get_error_code_tag_name() else {
             return self.add_error_fmt(None, Loc::EMPTY, args);
         };
@@ -1505,12 +1615,8 @@ impl Log {
     }
 
     #[cold]
-    pub fn add_zig_error_with_note(
-        &mut self,
-        err_name: &'static str,
-        note_args: fmt::Arguments<'_>,
-    ) {
-        self.errors += 1;
+    pub fn add_zig_error_with_note(&self, err_name: &'static str, note_args: fmt::Arguments<'_>) {
+        self.errors.update(|n| n + 1);
 
         let notes: Box<[Data]> = Box::new([range_data(None, Range::NONE, alloc_print(note_args))]);
 
@@ -1524,11 +1630,11 @@ impl Log {
     }
 
     #[cold]
-    pub fn add_range_warning(&mut self, source: Option<&Source>, r: Range, text: &'static [u8]) {
-        if !Kind::Warn.should_print(self.level) {
+    pub fn add_range_warning(&self, source: Option<&Source>, r: Range, text: &'static [u8]) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
-        self.warnings += 1;
+        self.warnings.update(|n| n + 1);
         let data = self.tracked_range_data(source, r, text);
         self.add_msg(Msg {
             kind: Kind::Warn,
@@ -1538,8 +1644,8 @@ impl Log {
     }
 
     #[inline]
-    pub fn add_warning_fmt(&mut self, source: Option<&Source>, l: Loc, args: fmt::Arguments<'_>) {
-        if !Kind::Warn.should_print(self.level) {
+    pub fn add_warning_fmt(&self, source: Option<&Source>, l: Loc, args: fmt::Arguments<'_>) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
         let text = alloc_print(args);
@@ -1558,26 +1664,23 @@ impl Log {
 
     /// A warning at `loc` that never prints the source line, which may hold a secret the redactor cannot recognise.
     #[cold]
-    pub fn add_warning_fmt_no_excerpt(
-        &mut self,
-        source: &Source,
-        loc: Loc,
-        args: fmt::Arguments<'_>,
-    ) {
-        if !Kind::Warn.should_print(self.level) {
+    pub fn add_warning_fmt_no_excerpt(&self, source: &Source, loc: Loc, args: fmt::Arguments<'_>) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
         let range = Range { loc, len: 1 };
         let text = alloc_print(args);
         self.add_formatted_msg(Kind::Warn, Some(source), range, text, Box::default(), false);
-        if let Some(location) = self.msgs.last_mut().and_then(|m| m.data.location.as_mut()) {
-            location.line_text = None;
-        }
+        self.msgs.with_taken(|msgs| {
+            if let Some(location) = msgs.last_mut().and_then(|m| m.data.location.as_mut()) {
+                location.line_text = None;
+            }
+        });
     }
 
     #[cold]
     pub fn add_warning_fmt_line_col(
-        &mut self,
+        &self,
         filepath: &[u8],
         line: u32,
         col: u32,
@@ -1588,17 +1691,17 @@ impl Log {
 
     #[cold]
     pub fn add_warning_fmt_line_col_with_notes(
-        &mut self,
+        &self,
         filepath: &[u8],
         line: u32,
         col: u32,
         args: fmt::Arguments<'_>,
         notes: Box<[Data]>,
     ) {
-        if !Kind::Warn.should_print(self.level) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
-        self.warnings += 1;
+        self.warnings.update(|n| n + 1);
 
         // TODO: do this properly
 
@@ -1622,12 +1725,12 @@ impl Log {
 
     #[inline]
     pub fn add_range_warning_fmt(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         args: fmt::Arguments<'_>,
     ) {
-        if !Kind::Warn.should_print(self.level) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
         let text = alloc_print(args);
@@ -1636,17 +1739,17 @@ impl Log {
 
     #[cold]
     pub fn add_range_warning_fmt_with_note(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         args: fmt::Arguments<'_>,
         note_args: fmt::Arguments<'_>,
         note_range: Range,
     ) {
-        if !Kind::Warn.should_print(self.level) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
-        self.warnings += 1;
+        self.warnings.update(|n| n + 1);
 
         let notes: Box<[Data]> =
             Box::new([self.tracked_range_data(source, note_range, alloc_print(note_args))]);
@@ -1662,7 +1765,7 @@ impl Log {
 
     #[inline]
     pub fn add_range_warning_fmt_with_notes(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         notes: Box<[Data]>,
@@ -1674,17 +1777,17 @@ impl Log {
 
     #[cold]
     pub fn add_range_error_fmt_with_note(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         args: fmt::Arguments<'_>,
         note_args: fmt::Arguments<'_>,
         note_range: Range,
     ) {
-        if !Kind::Err.should_print(self.level) {
+        if !Kind::Err.should_print(self.level.get()) {
             return;
         }
-        self.errors += 1;
+        self.errors.update(|n| n + 1);
 
         let notes: Box<[Data]> =
             Box::new([self.tracked_range_data(source, note_range, alloc_print(note_args))]);
@@ -1699,11 +1802,11 @@ impl Log {
     }
 
     #[cold]
-    pub fn add_warning(&mut self, source: Option<&Source>, l: Loc, text: &'static [u8]) {
-        if !Kind::Warn.should_print(self.level) {
+    pub fn add_warning(&self, source: Option<&Source>, l: Loc, text: &'static [u8]) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
-        self.warnings += 1;
+        self.warnings.update(|n| n + 1);
         let data = self.tracked_range_data(
             source,
             Range {
@@ -1721,16 +1824,16 @@ impl Log {
 
     #[cold]
     pub fn add_warning_with_note(
-        &mut self,
+        &self,
         source: Option<&Source>,
         l: Loc,
         warn: &'static [u8],
         note_args: fmt::Arguments<'_>,
     ) {
-        if !Kind::Warn.should_print(self.level) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
-        self.warnings += 1;
+        self.warnings.update(|n| n + 1);
 
         let notes: Box<[Data]> = Box::new([self.tracked_range_data(
             source,
@@ -1751,8 +1854,8 @@ impl Log {
     }
 
     #[cold]
-    pub fn add_range_debug(&mut self, source: Option<&Source>, r: Range, text: &'static [u8]) {
-        if !Kind::Debug.should_print(self.level) {
+    pub fn add_range_debug(&self, source: Option<&Source>, r: Range, text: &'static [u8]) {
+        if !Kind::Debug.should_print(self.level.get()) {
             return;
         }
         let data = self.tracked_range_data(source, r, text);
@@ -1765,7 +1868,7 @@ impl Log {
 
     #[inline]
     pub fn add_range_error_with_notes(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         text: impl IntoText,
@@ -1776,13 +1879,13 @@ impl Log {
 
     #[cold]
     fn add_range_error_with_notes_text(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         text: Cow<'static, [u8]>,
         notes: Box<[Data]>,
     ) {
-        self.errors += 1;
+        self.errors.update(|n| n + 1);
         let data = self.tracked_range_data(source, r, text);
         self.add_msg(Msg {
             kind: Kind::Err,
@@ -1792,20 +1895,20 @@ impl Log {
         })
     }
 
-    pub fn add_msg(&mut self, msg: Msg) {
+    pub fn add_msg(&self, msg: Msg) {
         self.msgs.push(msg);
     }
 
     /// Generic only over the text conversion; the body is shared so each
     /// `&[u8; N]` literal length does not get its own copy.
     #[inline]
-    pub fn add_error(&mut self, source: Option<&Source>, loc: Loc, text: impl IntoText) {
+    pub fn add_error(&self, source: Option<&Source>, loc: Loc, text: impl IntoText) {
         self.add_error_text(source, loc, text.into_text());
     }
 
     #[cold]
-    fn add_error_text(&mut self, _source: Option<&Source>, loc: Loc, text: Cow<'static, [u8]>) {
-        self.errors += 1;
+    fn add_error_text(&self, _source: Option<&Source>, loc: Loc, text: Cow<'static, [u8]>) {
+        self.errors.update(|n| n + 1);
         let data = self.tracked_range_data(
             _source,
             Range {
@@ -1823,8 +1926,8 @@ impl Log {
 
     // TODO(dylan-conway): rename and replace `addError`
     #[cold]
-    pub fn add_error_opts(&mut self, text: &'static [u8], opts: AddErrorOptions<'_>) {
-        self.errors += 1;
+    pub fn add_error_opts(&self, text: &'static [u8], opts: AddErrorOptions<'_>) {
+        self.errors.update(|n| n + 1);
         let data = self.tracked_range_data(
             opts.source,
             Range {
@@ -1842,7 +1945,7 @@ impl Log {
     }
 
     pub fn add_symbol_already_declared_error(
-        &mut self,
+        &self,
         source: &Source,
         name: &[u8],
         new_loc: Loc,
@@ -1867,27 +1970,30 @@ impl Log {
     }
 
     pub fn print(&self, mut to: impl fmt::Write) -> fmt::Result {
-        if Output::ENABLE_ANSI_COLORS_STDERR.load(core::sync::atomic::Ordering::Relaxed) {
-            self.print_with_enable_ansi_colors::<true>(&mut to)
-        } else {
-            self.print_with_enable_ansi_colors::<false>(&mut to)
-        }
+        self.msgs.with_taken(|msgs| {
+            if Output::ENABLE_ANSI_COLORS_STDERR.load(core::sync::atomic::Ordering::Relaxed) {
+                self.print_with_enable_ansi_colors::<true>(msgs, &mut to)
+            } else {
+                self.print_with_enable_ansi_colors::<false>(msgs, &mut to)
+            }
+        })
     }
 
     pub(crate) fn print_with_enable_ansi_colors<const ENABLE_ANSI_COLORS: bool>(
         &self,
+        msgs: &[Msg],
         to: &mut impl fmt::Write,
     ) -> fmt::Result {
         let mut needs_newline = false;
-        if self.warnings > 0 && self.errors > 0 {
+        if self.warnings.get() > 0 && self.errors.get() > 0 {
             // Print warnings at the top
             // errors at the bottom
             // This is so if you're reading from a terminal
             // and there are a bunch of warnings
             // You can more easily see where the errors are
-            for msg in &self.msgs {
+            for msg in msgs {
                 if msg.kind != Kind::Err {
-                    if msg.kind.should_print(self.level) {
+                    if msg.kind.should_print(self.level.get()) {
                         if needs_newline {
                             to.write_str("\n\n")?;
                         }
@@ -1897,9 +2003,9 @@ impl Log {
                 }
             }
 
-            for msg in &self.msgs {
+            for msg in msgs {
                 if msg.kind == Kind::Err {
-                    if msg.kind.should_print(self.level) {
+                    if msg.kind.should_print(self.level.get()) {
                         if needs_newline {
                             to.write_str("\n\n")?;
                         }
@@ -1909,8 +2015,8 @@ impl Log {
                 }
             }
         } else {
-            for msg in &self.msgs {
-                if msg.kind.should_print(self.level) {
+            for msg in msgs {
+                if msg.kind.should_print(self.level.get()) {
                     if needs_newline {
                         to.write_str("\n\n")?;
                     }
@@ -2293,7 +2399,7 @@ impl<'a> Source<'a> {
     pub const MAX_PARSEABLE_LEN: usize = i32::MAX as usize;
 
     /// Parsers call this before reading a source, whichever way it reached them.
-    pub fn check_parseable_len(&self, log: &mut Log, what: &str) -> Result<(), SourceTooLarge> {
+    pub fn check_parseable_len(&self, log: &Log, what: &str) -> Result<(), SourceTooLarge> {
         if self.contents.len() <= Self::MAX_PARSEABLE_LEN {
             return Ok(());
         }
@@ -2955,34 +3061,6 @@ pub fn initialize_store_or_reset() {
     stmt::data::Store::begin();
 }
 
-/// RAII guard that pins the thread-local `disable_reset` flag on both AST
-/// `Store`s for its scope.
-#[must_use = "disable_reset is restored on drop; bind to a named local"]
-pub struct DisableStoreReset {
-    prev_expr: bool,
-    prev_stmt: bool,
-}
-impl DisableStoreReset {
-    #[inline]
-    pub fn new() -> Self {
-        let prev_expr = expr::data::Store::disable_reset();
-        let prev_stmt = stmt::data::Store::disable_reset();
-        expr::data::Store::set_disable_reset(true);
-        stmt::data::Store::set_disable_reset(true);
-        Self {
-            prev_expr,
-            prev_stmt,
-        }
-    }
-}
-impl Drop for DisableStoreReset {
-    #[inline]
-    fn drop(&mut self) {
-        expr::data::Store::set_disable_reset(self.prev_expr);
-        stmt::data::Store::set_disable_reset(self.prev_stmt);
-    }
-}
-
 #[cfg(test)]
 mod range_of_identifier_tests {
     use super::*;
@@ -3056,6 +3134,7 @@ mod location_tests {
 
         let lines: Vec<i32> = log
             .msgs
+            .get_mut()
             .iter()
             .map(|msg| &msg.data)
             .chain([&note])
@@ -3067,6 +3146,56 @@ mod location_tests {
             })
             .collect();
         assert_eq!(lines, [1, -1, -1]);
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    fn add(log: &Log, text: &'static [u8]) {
+        log.add_error(None, Loc::EMPTY, text);
+    }
+
+    fn contents(log: &Log) -> (u32, Vec<u8>) {
+        let text = |msgs: &mut Vec<Msg>| msgs.iter().map(|msg| msg.data.text[0]).collect();
+        (log.errors.get(), log.msgs.with_taken(text))
+    }
+
+    #[test]
+    fn scopes_nest() {
+        let (log, other) = (Log::default(), Log::default());
+        let level = log.level.get();
+        other.level.set(Level::Verbose);
+        add(&log, b"a");
+        add(&other, b"b");
+
+        let scope = log.set_for_scope(Log::default());
+        add(&log, b"c");
+        log.redirect_to(&other, || {
+            assert_eq!(contents(&log), (1, b"b".to_vec()));
+            assert_eq!(log.level.get(), Level::Verbose);
+            add(&other, b"g");
+            add(&log, b"d");
+            let _discarded = log.set_for_scope(Log::default());
+            add(&log, b"e");
+        });
+        log.redirect_to(&log, || add(&log, b"f"));
+
+        assert_eq!(contents(&scope.end()), (2, b"cf".to_vec()));
+        assert_eq!(contents(&other), (3, b"bdg".to_vec()));
+        assert_eq!(other.level.get(), Level::Verbose);
+        assert_eq!(contents(&log), (1, b"a".to_vec()));
+        assert_eq!(log.level.get(), level);
+    }
+
+    #[test]
+    fn reentrant_add_is_kept() {
+        let log = Log::default();
+        add(&log, b"a");
+        log.msgs.with_taken(|_| add(&log, b"b"));
+        log.append_to(&log);
+        assert_eq!(contents(&log), (2, b"ab".to_vec()));
     }
 }
 

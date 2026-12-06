@@ -50,8 +50,8 @@ fn create_page_outputs(
     log: &mut Log,
 ) -> Result<PageOutputs, Failed> {
     with_ast_scope(|heap| {
-        let mut page_log = Log::init();
-        let mut transpiler = create_page_transpiler(context, heap, &raw mut page_log);
+        let page_log = Log::init();
+        let mut transpiler = create_page_transpiler(context, heap, &page_log);
         let any_loop = AnyEventLoop::default();
         let carrier = context.bundle();
 
@@ -71,7 +71,7 @@ fn create_page_outputs(
         let result = run(&mut bundle, pages, heap);
         drop(bundle);
 
-        let has_page_errors = page_log.errors > 0;
+        let has_page_errors = page_log.has_errors();
         page_log.append_to(log);
 
         result.map_err(|error| {
@@ -90,7 +90,7 @@ fn create_page_outputs(
 fn create_page_transpiler<'h>(
     context: &BuildContext,
     heap: &'h Arena,
-    log: *mut Log,
+    log: &'h Log,
 ) -> Transpiler<'h> {
     let mut transpiler = Transpiler::for_worker(context.bundle().transpiler(), heap, log);
 
@@ -156,7 +156,7 @@ fn run<'h>(
     bundle.graph.entry_points.push(Index::init(index));
 
     bundle.wait_for_parse();
-    if bundle.transpiler.log().errors > 0 {
+    if bundle.transpiler.log().has_errors() {
         return Err(crate::Error::BuildFailed);
     }
     bundle.fail_if_no_entry_points()?;
@@ -171,14 +171,14 @@ fn run<'h>(
     bundle.add_server_component_boundaries_as_extra_entry_points()?;
 
     let mut linker = LinkerContext::load(bundle, linker_graph, &reachable_files)?;
-    let mut chunks = linker.link(bundle.transpiler.log_mut())?;
-    if bundle.transpiler.log().errors > 0 {
+    let mut chunks = linker.link(bundle.transpiler.log())?;
+    if bundle.transpiler.log().has_errors() {
         return Err(crate::Error::BuildFailed);
     }
 
     let output_files = crate::linker_context_mod::generate_chunks_in_parallel::<false>(
         &mut linker,
-        bundle.transpiler.log_mut(),
+        bundle.transpiler.log(),
         &mut chunks,
     )?;
 
@@ -243,7 +243,7 @@ fn report_page_count(
     bundled_count: usize,
     requested_count: usize,
 ) -> crate::Error {
-    bundle.transpiler().log_mut().add_error_fmt(
+    bundle.transpiler().log().add_error_fmt(
         None,
         Loc::EMPTY,
         format_args!("{bundled_count} pages were bundled, {requested_count} were asked for"),

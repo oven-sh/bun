@@ -223,8 +223,6 @@ export function parseCMake(src: string, file: string): Invocation[] {
 export interface CMakeEvaluation {
   /** A variable's value as a list; empty when it is not set. */
   list(name: string): string[];
-  /** Every file read, the `include()`d ones too: what the result depends on. */
-  files: string[];
 }
 
 export interface CMakeEvaluateOptions {
@@ -247,7 +245,6 @@ const trueConstant = /^(ON|YES|TRUE|Y|-?[0-9]*\.?[0-9]*[1-9][0-9]*\.?[0-9]*)$/i;
 
 export function evaluateCMake(file: string, options: CMakeEvaluateOptions): CMakeEvaluation {
   const vars = new Map(Object.entries(options.variables));
-  const files: string[] = [];
 
   const expand = (text: string): string => {
     // Innermost references first, so ${${_framework}_SOURCES} resolves.
@@ -347,7 +344,6 @@ export function evaluateCMake(file: string, options: CMakeEvaluateOptions): CMak
   };
 
   const run = (path: string): void => {
-    files.push(path);
     const invocations = parseCMake(readFileSync(path, "utf8"), path);
     const include = (name: string): void => {
       const target = isAbsolute(name) ? name : resolve(dirname(path), name);
@@ -413,7 +409,7 @@ export function evaluateCMake(file: string, options: CMakeEvaluateOptions): CMak
   };
   run(file);
 
-  return { list: name => (vars.get(name) ?? "").split(";").filter(s => s !== ""), files };
+  return { list: name => (vars.get(name) ?? "").split(";").filter(s => s !== "") };
 }
 
 function render(args: Arg[]): string {

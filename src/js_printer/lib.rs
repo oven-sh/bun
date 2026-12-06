@@ -2558,15 +2558,14 @@ pub(crate) mod __gated_printer {
                     else {
                         return false;
                     };
-                    symbol.kind == js_ast::symbol::Kind::Unbound
-                        && symbol.original_name.slice() == b"eval"
+                    symbol.kind == js_ast::symbol::Kind::Unbound && symbol.original_name == b"eval"
                 }
                 _ => false,
             }
         }
 
         #[inline]
-        fn symbols(&self) -> &'a js_ast::symbol::Map {
+        fn symbols(&self) -> &'a js_ast::symbol::Map<'a> {
             self.renamer.symbols
         }
 
@@ -7499,9 +7498,6 @@ impl GenerateSourceMap {
 // `bun_crash_handler::current_action` / `bun_core::perf::trace` /
 // `bun_sourcemap::chunk::Builder: Default` blockers are all real now, so the
 // former `__gated_entry_points` wrapper has been flattened away).
-// `print_ast` is live (borrowck reshape: `opts` re-reads routed through
-// `printer.options`, `*mut Symbol` for `must_not_be_renamed`, raw-ptr
-// `Scope.parent` backref). `print_json` is live as well.
 // ───────────────────────────────────────────────────────────────────────────
 use self::__gated_printer::{Printer, slice_of};
 use SourceMap::chunk::LineOffsetTables;
@@ -7569,10 +7565,6 @@ pub fn print_ast<'a, const ASCII_ONLY: bool, const GENERATE_SOURCE_MAP: bool>(
 
     // Declared out here so that what `renamer` borrows outlives the branch that makes it.
     let mut minify_renamer;
-    // `Scope` isn't `Copy` here and the only
-    // consumer (`compute_reserved_names_for_scope`) walks `members`/`generated`/
-    // `children` — never `parent` — so we re-point at the in-place
-    // `tree.module_scope` instead (lives for `'a`).
     let module_scope = &tree.module_scope;
     let stable_source_indices = [source.index.0];
     let renamer = if opts.minify_identifiers {
@@ -7592,14 +7584,6 @@ pub fn print_ast<'a, const ASCII_ONLY: bool, const GENERATE_SOURCE_MAP: bool>(
         }
 
         let mut reserved_names = rename::compute_initial_reserved_names(opts.module_type)?;
-        for child in module_scope.children.slice() {
-            // `StoreRef<Scope>` has safe `DerefMut`; copy the handle to a mut
-            // local so the write goes through the encapsulated arena invariant
-            // rather than an open-coded `(*ptr).field = …`.
-            let mut child = *child;
-            child.parent = Some(NonNull::from(module_scope).into());
-        }
-
         rename::compute_reserved_names_for_scope(module_scope, &symbols, &mut reserved_names);
         minify_renamer =
             rename::MinifyRenamer::init(&tree.nested_scope_slot_counts, reserved_names)?;

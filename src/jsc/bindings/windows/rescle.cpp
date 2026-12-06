@@ -778,7 +778,6 @@ BOOL CALLBACK ResourceUpdater::OnEnumResourceLanguage(HANDLE hModule, LPCWSTR lp
             const auto resId = reinterpret_cast<ptrdiff_t>(lpszName);
             instance->rcDataLngMap_[wIDLanguage][resId] = std::vector<BYTE>(pResource, pResource + cbResource);
 
-            UnlockResource(hResData);
             FreeResource(hResData);
         }
         default:

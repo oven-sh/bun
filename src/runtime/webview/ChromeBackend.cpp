@@ -269,7 +269,6 @@ static constexpr us_socket_vtable_t s_cdpVTable = {
     .on_writable = cdpOnWritable,
     .on_close = cdpOnClose,
     .on_timeout = nullptr,
-    .on_long_timeout = nullptr,
     .on_end = cdpOnEnd,
     .on_connect_error = nullptr,
     .on_connecting_error = nullptr,
@@ -1362,7 +1361,7 @@ void Transport::updateKeepAlive()
     if (want == m_sockRefd || !m_global) return;
     m_sockRefd = want;
     Bun__VmHandle__refKeepAlive(
-        WebCore::clientData(m_global->vm())->vmHandle.get(), BunLoopKind::Regular, want ? 1 : -1);
+        WebCore::clientData(m_global->vm())->vmHandle.get(), want ? 1 : -1);
 
     // WebSocket mode: close the connection when the last view is gone.
     // We're connected to the USER'S Chrome — keeping the WS open after

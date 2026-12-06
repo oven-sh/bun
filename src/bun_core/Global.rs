@@ -8,6 +8,8 @@ use const_format::{concatcp, formatcp};
 use crate::env;
 use crate::env::version_string;
 use crate::output as Output;
+#[cfg(unix)]
+use crate::signal::{DefaultAction, sigaction};
 
 use crate::USE_MIMALLOC;
 // MOVE_DOWN: bun_core::ZStr → bun_core (move-in pass).
@@ -175,9 +177,17 @@ pub fn dump_stack_trace(trace: &[usize], limits: DumpStackTraceOptions) {
     }
 }
 
+#[cfg(not(test))]
+bun_dispatch::declare_linked! {
+    fn __bun_crash_handler_dump_stack_trace(
+        first_address: Option<usize>,
+        limits: DumpStackTraceOptions,
+    );
+}
+
 /// Capture and dump the current call stack. Dispatches to
 /// `bun_crash_handler::dump_current_stack_trace`.
-/// The upward call is routed through a link-time `extern "Rust"`
+/// The upward call is routed through a `declare_linked!`
 /// symbol defined by `bun_crash_handler` so the function pointer lives in
 /// read-only `.text` instead of a writable `AtomicPtr` slot — memory corruption
 /// cannot redirect it. Under `cfg(test)` (this crate's standalone test binary
@@ -185,15 +195,6 @@ pub fn dump_stack_trace(trace: &[usize], limits: DumpStackTraceOptions) {
 pub fn dump_current_stack_trace(first_address: Option<usize>, limits: DumpStackTraceOptions) {
     #[cfg(not(test))]
     {
-        unsafe extern "Rust" {
-            // Defined `#[no_mangle] extern "Rust"` in `bun_crash_handler` and
-            // linked into every binary that depends on this crate; all args
-            // by-value, no unsafe preconditions.
-            safe fn __bun_crash_handler_dump_stack_trace(
-                first_address: Option<usize>,
-                limits: DumpStackTraceOptions,
-            );
-        }
         __bun_crash_handler_dump_stack_trace(first_address, limits)
     }
     #[cfg(test)]
@@ -649,7 +650,7 @@ fn run_exit_callbacks() {
     }
 }
 
-// libc process-termination entry points used by `exit` /
+// libc's ways to end or signal this process, for other crates and `exit` /
 // `raise_ignoring_panic_handler_raw` below. All take by-value `c_int` or no
 // args and are `noreturn`/kernel-validated — no memory-safety preconditions,
 // so `safe fn` discharges the link-time proof and the call sites are plain
@@ -659,13 +660,14 @@ unsafe extern "C" {
     #[cfg(windows)]
     #[link_name = "abort"]
     safe fn libc_abort() -> !;
+    #[cfg(windows)]
     #[link_name = "raise"]
     safe fn libc_raise(sig: c_int) -> c_int;
     #[cfg(unix)]
     #[link_name = "exit"]
     safe fn libc_exit(code: c_int) -> !;
     #[cfg(not(windows))]
-    safe fn _exit(code: c_int) -> !;
+    pub safe fn _exit(code: c_int) -> !;
     #[cfg(all(unix, not(target_os = "macos")))]
     safe fn quick_exit(code: c_int) -> !;
 }
@@ -725,14 +727,9 @@ pub fn raise_ignoring_panic_handler_raw(sig: c_int) -> ! {
     // signals (we never installed over them); on Windows remove the VEH.
     #[cfg(unix)]
     if CRASH_HANDLER_INSTALLED.load(Ordering::Relaxed) && !crate::env::ENABLE_ASAN {
-        // SAFETY: zeroed sigaction with SIG_DFL is a valid disposition.
-        unsafe {
-            let mut act: libc::sigaction = crate::ffi::zeroed();
-            act.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&raw mut act.sa_mask);
-            for s in CRASH_HANDLER_SIGNALS {
-                let _ = libc::sigaction(s, &raw const act, core::ptr::null_mut());
-            }
+        let act = DefaultAction::default();
+        for s in CRASH_HANDLER_SIGNALS {
+            let _ = sigaction(s, Some(&act), None);
         }
     }
     #[cfg(windows)]
@@ -764,26 +761,12 @@ pub fn raise_ignoring_panic_handler_raw(sig: c_int) -> ! {
 /// the signal (PID 1 in a pid namespace). Async-signal-safe.
 #[cfg(not(windows))]
 pub fn raise_default_action(sig: c_int) -> ! {
-    // SAFETY: zeroed sigset + SIG_DFL handler is a valid Sigaction.
-    unsafe {
-        let mut sa: libc::sigaction = crate::ffi::zeroed();
-        sa.sa_sigaction = libc::SIG_DFL;
-        libc::sigemptyset(&raw mut sa.sa_mask);
-        sa.sa_flags = libc::SA_RESETHAND;
-        let _ = libc::sigaction(sig, &raw const sa, core::ptr::null_mut());
-    }
+    let _ = sigaction(sig, Some(&DefaultAction::default()), None);
 
     // raise() only makes a blocked signal pending, and `sig` is blocked inside its own handler.
-    // SAFETY: zeroed sigset is valid; sigemptyset/sigaddset initialize it.
-    unsafe {
-        let mut set: libc::sigset_t = crate::ffi::zeroed();
-        libc::sigemptyset(&raw mut set);
-        libc::sigaddset(&raw mut set, sig);
-        let _ = libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, core::ptr::null_mut());
-    }
+    crate::signal::unblock(sig);
 
-    // kill self; `raise` has no preconditions (see the `safe fn` decl above).
-    let _ = libc_raise(sig);
+    crate::signal::raise(sig);
     _exit(128 + sig)
 }
 
@@ -833,40 +816,13 @@ const USER_AGENT_Z: &str = concatcp!(user_agent, "\0");
 #[unsafe(no_mangle)]
 static Bun__userAgent: &[u8; USER_AGENT_Z.len()] = USER_AGENT_Z.as_bytes().as_array().unwrap();
 
-/// The certificate authorities that TLS trusts when a connection names none, besides those in
-/// `NODE_EXTRA_CA_CERTS`.
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum CAStore {
-    /// The bundled ones, and those in OpenSSL's default certificate file and directory.
-    Bundled = 0,
-    /// Those of `Bundled`, and the system's.
-    System = 1,
-    /// Only those in OpenSSL's default certificate file and directory.
-    OpenSSL = 2,
-}
-
-/// A `CAStore`. `root_certs.cpp` reads this when it builds the default certificate store. `Relaxed`
-/// is enough for it and for `PASSED_CA_STORE_FLAG`: they are written while the arguments are parsed,
-/// before there is another thread.
-#[unsafe(no_mangle)]
-static Bun__Node__CAStore: AtomicU8 = AtomicU8::new(CAStore::Bundled as u8);
-
-pub fn ca_store() -> CAStore {
-    match Bun__Node__CAStore.load(Ordering::Relaxed) {
-        store if store == CAStore::System as u8 => CAStore::System,
-        store if store == CAStore::OpenSSL as u8 => CAStore::OpenSSL,
-        _ => CAStore::Bundled,
-    }
-}
-
 const CA_STORE_FLAGS: [&CStr; 3] = [c"--use-system-ca", c"--use-openssl-ca", c"--use-bundled-ca"];
 
 pub fn is_ca_store_flag(arg: &[u8]) -> bool {
     CA_STORE_FLAGS.iter().any(|flag| flag.to_bytes() == arg)
 }
 
-/// Index into `CA_STORE_FLAGS`, or its length.
+/// Index into `CA_STORE_FLAGS`, or its length. `Relaxed` is enough: it is written while the arguments are parsed, before there is another thread.
 static PASSED_CA_STORE_FLAG: AtomicU8 = AtomicU8::new(CA_STORE_FLAGS.len() as u8);
 
 /// The one of `CA_STORE_FLAGS` that was passed, to pass on to a `bun` that this process spawns.
@@ -878,8 +834,7 @@ pub fn ca_store_flag() -> Option<&'static ZStr> {
         .map(ZStr::from_cstr)
 }
 
-/// Handles `CA_STORE_FLAGS`. Exits with an error if more than one is passed, and falls back to
-/// `NODE_USE_SYSTEM_CA` if none is.
+/// Handles `CA_STORE_FLAGS`. Exits with an error if more than one is passed.
 pub fn set_ca_store_from_flags(has_flag: impl Fn(&'static [u8]) -> bool) {
     let passed = CA_STORE_FLAGS.map(|flag| has_flag(flag.to_bytes()));
     let count = passed.iter().filter(|&&passed| passed).count();
@@ -889,20 +844,42 @@ pub fn set_ca_store_from_flags(has_flag: impl Fn(&'static [u8]) -> bool) {
         );
         exit(1);
     }
-    let store = match passed {
-        [true, ..] => CAStore::System,
-        // Node exits if `NODE_USE_SYSTEM_CA=1` comes with this flag:
-        // https://github.com/nodejs/node/blob/v26.3.0/src/node_options.cc#L212
-        // Here a `.env` file can set the variable for the processes that this one spawns, which get
-        // the flag too.
-        [_, true, _] => CAStore::OpenSSL,
-        [_, _, true] => CAStore::Bundled,
-        _ if crate::env_var::NODE_USE_SYSTEM_CA.get().unwrap_or(false) => CAStore::System,
-        _ => CAStore::Bundled,
-    };
-    Bun__Node__CAStore.store(store as u8, Ordering::Relaxed);
     let index = passed.iter().position(|&passed| passed);
     PASSED_CA_STORE_FLAG.store(index.unwrap_or(passed.len()) as u8, Ordering::Relaxed);
+}
+
+/// The roots in the default certificate store, besides `NODE_EXTRA_CA_CERTS` and OpenSSL's default paths.
+#[repr(C)]
+struct DefaultCASources {
+    bundled: bool,
+    system: bool,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__defaultCASources() -> DefaultCASources {
+    let (bundled, system) = match ca_store_flag().map(ZStr::as_bytes) {
+        Some(b"--use-system-ca") => (true, true),
+        // Node exits if `NODE_USE_SYSTEM_CA=1` comes with this flag. Here a `.env` file can set the variable for the processes that this one spawns, which get the flag too.
+        Some(b"--use-openssl-ca") => (false, false),
+        // Read when asked, not at startup: a compiled executable parses no flags.
+        _ => (
+            true,
+            crate::env_var::NODE_USE_SYSTEM_CA.get().unwrap_or(false),
+        ),
+    };
+    DefaultCASources { bundled, system }
+}
+
+/// The `tls.getCACertificates()` types that are part of `"default"`. OpenSSL's default paths have no type, as in Node.
+pub fn default_ca_certificate_types() -> impl Iterator<Item = &'static str> {
+    let sources = Bun__defaultCASources();
+    [
+        (sources.bundled, "bundled"),
+        (sources.system, "system"),
+        (true, "extra"),
+    ]
+    .into_iter()
+    .filter_map(|(used, name)| used.then_some(name))
 }
 
 /// Prevent the linker from dead-code-eliminating `#[no_mangle]` symbols that are

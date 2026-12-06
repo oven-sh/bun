@@ -31,7 +31,7 @@ pub(crate) fn is_typed_file(file: &OutputFile) -> bool {
 
 pub(crate) fn add_typed_files(
     request: &TypedOutputs<'_>,
-    log: &mut Log,
+    log: &Log,
     output_files: &mut Vec<OutputFile>,
 ) -> CompilerOptions {
     let mut outdir = Path::resolve(&[request.working_directory, request.outdir]);

@@ -13,7 +13,7 @@ use bun_ast::{E, Expr, Flags, G, S, Stmt};
 
 type Error = crate::Error;
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
     /// This assumes the "function" token has already been parsed
     pub(crate) fn parse_fn_stmt(
         &mut self,
@@ -68,14 +68,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
 
         // Introduce a fake block scope for function declarations inside if statements
-        let mut if_stmt_scope_index: usize = 0;
         let has_if_scope = opts.lexical_decl == LexicalDecl::AllowFnInsideIf;
         if has_if_scope {
-            if_stmt_scope_index = p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc)?;
+            p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc)?;
         }
 
-        let scope_index: usize =
-            p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, p.lexer.loc())?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, p.lexer.loc())?;
 
         let mut func = p.parse_fn(
             name,
@@ -105,15 +103,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             if opts.is_typescript_declare
                 || func.flags.contains(Flags::Function::IsForwardDeclaration)
             {
-                p.pop_and_discard_scope(scope_index);
+                p.pop_and_discard_scope();
 
-                // Discard the fake block scope introduced above. A forward declaration
-                // emits nothing (`S::TypeScript`), so the block must be removed from
-                // `scopes_in_order` too — a plain `pop_scope()` only updates
-                // `current_scope` and would leave the block orphaned in the scope order,
-                // desyncing the visit pass (scope mismatch / pop past the topmost scope).
+                // Discard the fake block scope introduced above too.
                 if has_if_scope {
-                    p.pop_and_discard_scope(if_stmt_scope_index);
+                    p.pop_and_discard_scope();
                 }
 
                 if opts.is_typescript_declare && opts.scope.is_namespace() && opts.is_export {
@@ -350,7 +344,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // shadows any variable called "arguments" in any parent scopes. But only do
         // this if it wasn't already declared above because arguments are allowed to
         // be called "arguments", in which case the real "arguments" is inaccessible.
-        if !p.current_scope().members.contains_key(arguments_str) {
+        if !p.current_scope.members.contains_key(arguments_str) {
             func.arguments_ref = p
                 .declare_symbol(
                     js_ast::symbol::Kind::Arguments,
@@ -428,8 +422,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         let mut name: Option<js_ast::LocRef> = None;
 
-        let _ = p
-            .push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, loc)
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, loc)
             .expect("unreachable");
 
         // The name is optional
@@ -494,8 +487,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let loc = p.lexer.loc();
         let mut pushed_scope_for_function_body = false;
         if p.lexer.token == T::TOpenBrace {
-            let _ =
-                p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, p.lexer.loc())?;
+            p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, p.lexer.loc())?;
             pushed_scope_for_function_body = true;
         }
 
@@ -572,7 +564,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 .arrow_expression_bodies
                 .insert(arrow_loc.start, p.lexer.loc().start);
         }
-        let _ = p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, arrow_loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, arrow_loc)?;
         // `pop_scope` is called explicitly before each return below.
 
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();

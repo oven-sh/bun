@@ -36,6 +36,8 @@ export const boringssl: Dependency = {
     commit: BORINGSSL_COMMIT,
   }),
 
+  patches: ["patches/boringssl/ip-name-constraints.patch", "patches/boringssl/credentials-inherit-sigalgs.patch"],
+
   build: cfg => {
     // win-x64 uses NASM-syntax .asm; everything else (including win-aarch64)
     // uses gas .S that clang assembles.
@@ -67,9 +69,8 @@ export const boringssl: Dependency = {
         }),
       },
       cflags: cfg.windows
-        ? ["/std:c++17", "/GR-", "/clang:-fno-strict-aliasing"]
+        ? ["/GR-", "/clang:-fno-strict-aliasing"]
         : [
-            "-std=c++17",
             "-fno-exceptions",
             "-fno-rtti",
             "-fno-strict-aliasing",
@@ -78,6 +79,7 @@ export const boringssl: Dependency = {
             // GNU_STACK note is ELF-only.
             ...(cfg.linux || cfg.freebsd ? ["-Wa,--noexecstack"] : []),
           ],
+      cxxflags: [cfg.windows ? "/std:c++17" : "-std=c++17"],
       // nasm needs -I with a trailing slash and CodeView debug info to
       // match cmake's `-gcv8`. Absolute path quoted — a checkout root
       // with a space (C:\Users\John Doe\bun) would otherwise split argv.

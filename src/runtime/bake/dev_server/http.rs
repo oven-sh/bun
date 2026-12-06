@@ -280,7 +280,7 @@ fn on_js_request(dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
         let json_bytes =
             bun_core::handle_oom(entry.render_json(source_id.kind(), bake::Side::Client));
         let response = StaticRoute::init_from_any_blob(
-            crate::webcore::blob::Any::from_array_list(json_bytes),
+            crate::webcore::blob::Any::from_owned_slice(json_bytes),
             crate::server::static_route::InitFromBytesOptions {
                 server: dev.server,
                 mime_type: Some(&MimeType::JSON),
@@ -343,9 +343,9 @@ fn on_src_request(_dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
 }
 
 fn on_request(dev: &mut DevServer, req: &mut Request, mut resp: AnyResponse) -> JsResult<()> {
-    let mut params: router::MatchedParams = Default::default();
     let pathname = extract_pathname_from_url(req.url());
-    if let Some(route_index) = dev.router.match_slow(pathname, &mut params) {
+    let matched = dev.router.match_slow(pathname, &mut Default::default());
+    if let Some(route_index) = matched {
         let route_bundle_index = dev
             .get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index))
             .expect("oom");

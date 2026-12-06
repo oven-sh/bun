@@ -62,7 +62,7 @@ pub(crate) fn add_declaration_files(
     root_directory: &[u8],
     outdir: Option<&[u8]>,
     format: Option<Format>,
-    log: &mut Log,
+    log: &Log,
     output_files: &mut Vec<OutputFile>,
 ) -> Vec<Vec<u8>> {
     let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
@@ -143,7 +143,7 @@ fn place_beside_bundles(
     placed: &mut Vec<Placed>,
     bundles: &[&OutputFile],
     format: Format,
-    log: &mut Log,
+    log: &Log,
 ) {
     let imported: BTreeSet<Vec<u8>> = (placed.iter())
         .flat_map(|it| it.file.imported_sources().map(<[u8]>::to_vec))

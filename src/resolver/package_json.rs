@@ -89,7 +89,7 @@ pub struct PackageJSON {
     /// The `PackageJSON` itself is the owner so the bytes free if it ever drops.
     /// (This owner field keeps that erased borrow, and the map values above, alive.)
     pub(crate) source_contents: Box<[u8]>,
-    pub(crate) json_tape: Option<Box<js_ast::E::JsonTape>>,
+    pub(crate) json_tape: Option<Box<js_ast::E::JsonTape<'static>>>,
     pub(crate) main_fields: MainFieldMap,
     pub module_type: ModuleType,
     pub version: Box<[u8]>,
@@ -285,7 +285,7 @@ impl SideEffects {
 impl PackageJSON {
     pub fn parse_macros_json(
         macros: js_ast::Expr,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         json_source: &bun_ast::Source,
     ) -> MacroMap {
         let mut macro_map = MacroMap::default();
@@ -375,11 +375,7 @@ impl PackageJSON {
         let include_scripts = include_scripts_ == IncludeScripts::IncludeScripts;
 
         let r_fs = fs::FileSystem::get();
-        // SAFETY: PORT (Stacked Borrows) — `r.log()` returns a RAW `*mut` (see
-        // the `Resolver::log()` note), and no other `&mut *r.log` retag occurs
-        // while this one is live in this function. Caller upholds the
-        // single-thread `Resolver` aliasing contract.
-        let r_log: &mut bun_ast::Log = unsafe { &mut *r.log() };
+        let r_log = r.log;
 
         let package_json_path_ =
             Path::resolve(&[r_fs.top_level_dir(), input_path, b"package.json"]);
@@ -404,7 +400,7 @@ impl PackageJSON {
         // (allocator dropped — global mimalloc)
 
         let entry_contents: Box<[u8]> =
-            match (r.caches.fs).read_file_and_close(package_json_path, dirname_fd) {
+            match crate::cache::Fs::read_file_and_close(package_json_path, dirname_fd) {
                 Ok(contents) => contents.into_boxed_slice(),
                 Err(err) => {
                     if err != crate::Error::Sys(bun_errno::SystemErrno::EISDIR) {
@@ -775,7 +771,7 @@ impl PackageJSON {
                                 &package_json.version,
                                 DependencyVersionTag::Npm,
                                 &sliced,
-                                Some(&mut *r_log),
+                                Some(r_log),
                             ) {
                                 if dependency_version.is_exact_npm() {
                                     if let Some(resolved) = pm.lockfile_resolve(
@@ -904,7 +900,7 @@ impl PackageJSON {
                                         name_hash,
                                         version_str,
                                         &sliced_str,
-                                        Some(&mut *r_log),
+                                        Some(r_log),
                                         !strings::contains(package_json_path, NODE_MODULES_NEEDLE),
                                     ) {
                                         let dependency = Dependency {
@@ -1050,7 +1046,7 @@ impl ExportsMap {
 
     pub(crate) fn parse(
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         json: js_ast::Expr,
     ) -> Option<ExportsMap> {
         let mut visitor = Visitor {
@@ -1071,7 +1067,7 @@ impl ExportsMap {
 
 pub(crate) struct Visitor<'a> {
     pub(crate) source: &'a bun_ast::Source<'a>,
-    pub(crate) log: &'a mut bun_ast::Log,
+    pub(crate) log: &'a bun_ast::Log,
     stack_check: StackCheck,
 }
 

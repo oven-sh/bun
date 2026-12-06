@@ -26,12 +26,15 @@
 //! own data up via `interp.as_<state>(this)` / `interp.as_<state>_mut(this)`.
 
 use bun_collections::VecExt;
-use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
+use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
+use bun_event_loop::BoxedTask;
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::{HasJsRef as _, JsCell, JsCellRefExt as _, JsRef};
-use bun_ptr::AliasableBox;
-use core::cell::Cell;
+use bun_ptr::{AliasableBox, RefPtr};
+use core::cell::{Cell, RefCell};
 use core::fmt;
+use core::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 use bun_sys::{self, Fd, File};
@@ -39,9 +42,11 @@ use bun_sys::{self, Fd, File};
 pub(crate) use crate::generated_bindgen::interpreter::js_ShellInterpreter as js;
 pub(crate) use crate::shell::env_map::EnvMap;
 use crate::shell::io::IO;
+use crate::shell::io_writer;
+use crate::shell::ref_counted_str::RefCountedStr;
 use crate::shell::states::assigns::Assigns;
 use crate::shell::states::r#async::Async;
-use crate::shell::states::base::{Base, Env};
+use crate::shell::states::base::Base;
 use crate::shell::states::binary::Binary;
 pub(crate) use crate::shell::states::cmd::Cmd;
 use crate::shell::states::cond_expr::CondExpr;
@@ -52,7 +57,7 @@ use crate::shell::states::script::Script;
 use crate::shell::states::stmt::Stmt;
 use crate::shell::states::subshell::Subshell;
 use crate::shell::yield_::Yield;
-use crate::shell::{ShellErr, ast};
+use crate::shell::{EnvStr, ShellErr, ast};
 
 bun_core::declare_scope!(SHELL, visible);
 
@@ -104,23 +109,23 @@ impl fmt::Display for NodeId {
 /// One slot in the interpreter's state arena. All state structs
 /// live as enum variants in a single `Vec<Node>` so the only outstanding
 /// borrow at any time is `&mut Interpreter`.
-pub(crate) enum Node {
+pub(crate) enum Node<'a> {
     /// Freed slot, available for reuse by `alloc_node`.
     Free,
-    Script(Script),
-    Stmt(Stmt),
-    Binary(Binary),
-    Pipeline(Pipeline),
-    Cmd(Cmd),
-    Assigns(Assigns),
-    Expansion(Expansion),
-    If(If),
-    CondExpr(CondExpr),
-    Async(Async),
-    Subshell(Subshell),
+    Script(Script<'a>),
+    Stmt(Stmt<'a>),
+    Binary(Binary<'a>),
+    Pipeline(Pipeline<'a>),
+    Cmd(Cmd<'a>),
+    Assigns(Assigns<'a>),
+    Expansion(Expansion<'a>),
+    If(If<'a>),
+    CondExpr(CondExpr<'a>),
+    Async(Async<'a>),
+    Subshell(Subshell<'a>),
 }
 
-impl Node {
+impl Node<'_> {
     pub(crate) fn kind(&self) -> StateKind {
         match self {
             Node::Free => StateKind::Free,
@@ -178,13 +183,29 @@ impl Node {
 /// Generate `Interpreter::as_<kind>{,_mut}` typed accessors. These panic on
 /// tag mismatch.
 macro_rules! node_accessors {
-    ($($variant:ident => $ty:ty, $get:ident, $get_mut:ident);* $(;)?) => {
-        impl Interpreter {
+    ($($variant:ident => $ty:ident, $get:ident, $get_mut:ident);* $(;)?) => {
+        impl<'a> Node<'a> {
             $(
                 #[inline]
                 #[track_caller]
-                pub(crate) fn $get(&self, id: NodeId) -> &$ty {
-                    match &self.nodes.get()[id.idx()] {
+                pub(crate) fn $get_mut(&mut self) -> &mut $ty<'a> {
+                    match self {
+                        Node::$variant(v) => v,
+                        other => panic!(
+                            concat!("expected Node::", stringify!($variant), ", got {:?}"),
+                            other.kind()
+                        ),
+                    }
+                }
+            )*
+        }
+
+        impl<'a> Interpreter<'a> {
+            $(
+                #[inline]
+                #[track_caller]
+                pub(crate) fn $get(&self, id: NodeId) -> &$ty<'a> {
+                    match &self.nodes[id.idx()] {
                         Node::$variant(v) => v,
                         other => panic!(
                             concat!("expected Node::", stringify!($variant), " at {}, got {:?}"),
@@ -194,16 +215,8 @@ macro_rules! node_accessors {
                 }
                 #[inline]
                 #[track_caller]
-                #[allow(clippy::mut_from_ref)]
-                pub(crate) fn $get_mut(&self, id: NodeId) -> &mut $ty {
-                    // SAFETY: R-2 single-JS-thread invariant — see `nodes_mut`.
-                    match unsafe { &mut self.nodes.get_mut()[id.idx()] } {
-                        Node::$variant(v) => v,
-                        other => panic!(
-                            concat!("expected Node::", stringify!($variant), " at {}, got {:?}"),
-                            id, other.kind()
-                        ),
-                    }
+                pub(crate) fn $get_mut(&mut self, id: NodeId) -> &mut $ty<'a> {
+                    self.nodes[id.idx()].$get_mut()
                 }
             )*
         }
@@ -256,139 +269,115 @@ pub(crate) type Rejection = (crate::jsc::JSValue, crate::jsc::JSValue);
 
 /// This interpreter works by basically turning the AST into a state machine so
 /// that execution can be suspended and resumed to support async.
-// R-2 (host-fn re-entrancy): every JS-exposed method — and the entire
-// state-machine dispatch reachable from `run_from_js` — takes `&self`.
-// Per-field interior mutability via `Cell` (Copy) / `JsCell` (non-Copy) makes
-// the noalias-based `&mut self` caching miscompile structurally impossible:
-// `finish()` calls `resolve.call(...)` which can synchronously re-enter
-// another `ShellInterpreter` host fn (or, via `Yield::run`, another
-// interpreter entirely — see `DbgDepthGuard::MAX_DEPTH`). With every field
-// behind `UnsafeCell`, an overlapping `&Interpreter` is sound.
-pub(crate) struct Interpreter {
+pub(crate) struct Interpreter<'a> {
     /// Flat arena of state-machine nodes. Indices are `NodeId`s; freed slots
     /// are recycled via `free_list`.
-    pub(crate) nodes: JsCell<Vec<Node>>,
-    free_list: JsCell<Vec<u32>>,
+    pub(crate) nodes: Vec<Node<'a>>,
+    free_list: Vec<u32>,
+
+    root_io: IO,
+    pub(crate) envs: ShellExecEnvs<'a>,
+
+    event_loop: EventLoopHandle,
+    /// The `ShellInterpreter` that owns this. `None` until `run_script`.
+    owner: Option<ShellInterpreterPtr>,
+    /// Copy of `ShellInterpreter::context`.
+    context: Option<bun_jsc::ContextId>,
+
+    pub(crate) async_commands_executing: u32,
+
+    /// Set by [`ShellInterpreter::take_failure`].
+    failed: bool,
+    /// Set when the root `Script` finishes.
+    exit_code: Option<ExitCode>,
+
+    pub(crate) var_argv: VarArgv,
+
+    /// Declared last: `'a` borrows its arena.
+    args: ShellArgs<'a>,
+}
+
+/// Source of the values of `$N`.
+pub(crate) struct VarArgv {
+    event_loop: EventLoopHandle,
+    /// Lazily-populated UTF-8 cache of a Worker's argv.
+    vm_args_utf8: Vec<bun_core::Utf8Bytes<'static>>,
+    /// `bun run` CLI context on the mini event loop. Null when constructed from JS.
+    command_ctx: *mut bun_options_types::context::ContextData,
+}
+
+/// Back-pointer for I/O callbacks and tasks. Dangles once the interpreter is dropped.
+#[derive(Clone, Copy)]
+pub(crate) struct ShellInterpreterPtr(NonNull<ShellInterpreter>);
+
+impl ShellInterpreterPtr {
+    pub(crate) fn new(interp: &ShellInterpreter) -> Self {
+        Self(NonNull::from(interp))
+    }
+
+    /// SAFETY: the interpreter outlives `'a`, and the caller runs on the thread of the interpreter.
+    pub(crate) unsafe fn get<'a>(self) -> &'a ShellInterpreter {
+        // SAFETY: fn contract.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+/// Payload of the JS class. I/O events and tasks point here.
+pub(crate) struct ShellInterpreter {
+    /// `None` after `drop_interp`. Re-entrant calls run from [`Yield::run`], outside the borrow.
+    interp: RefCell<Option<Interpreter<'static>>>,
 
     pub(crate) event_loop: EventLoopHandle,
 
-    // Drop order: `nodes`, `root_io` and `root_shell` each borrow from what follows, up to `args`.
-    pub(crate) root_io: JsCell<IO>,
-    pub(crate) root_shell: JsCell<ShellExecEnv>,
-    pub args: JsCell<Box<ShellArgs>>,
-
-    pub(crate) keep_alive: bun_io::JsKeepAlive,
+    keep_alive: bun_io::JsKeepAlive,
     /// The `Bun.ModuleGraph` context whose script started this (`run_from_js`), if any. Every
     /// child the script spawns belongs to it, and once it stops the script runs no further.
     pub(crate) context: Cell<Option<bun_jsc::ContextId>>,
 
-    pub(crate) async_commands_executing: Cell<u32>,
-
     /// `None` on the mini event loop.
     global_this: Option<crate::jsc::GlobalRef>,
 
-    pub(crate) flags: Cell<InterpreterFlags>,
-    pub(crate) exit_code: Cell<Option<ExitCode>>,
+    quiet: bool,
+    /// Set by `run_from_js`.
+    started: Cell<bool>,
+    /// Set by `finish`.
+    exit_code: Cell<Option<ExitCode>>,
     /// The JS wrapper. Strong from `run_from_js` until `finish` has settled the promise.
     pub(crate) this_value: JsCell<JsRef>,
     pub(crate) estimated_size_for_gc: usize,
-
-    /// Lazily-populated UTF-8 cache for the JS-side argv (`$@`/`$N` expansion
-    /// when running under a Worker). See [`Interpreter::get_vm_args_utf8`].
-    pub(crate) vm_args_utf8: JsCell<Vec<bun_core::Utf8Bytes<'static>>>,
-
-    /// `bun run` CLI context for `$N` expansion on the mini event loop.
-    /// Null when constructed from JS (no `ContextData` is reachable).
-    pub(crate) command_ctx: *mut bun_options_types::context::ContextData,
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct InterpreterFlags(u8);
-impl InterpreterFlags {
-    pub(crate) const fn done(self) -> bool {
-        self.0 & 0b1 != 0
-    }
-    pub(crate) fn set_done(&mut self, v: bool) {
-        if v { self.0 |= 0b1 } else { self.0 &= !0b1 }
-    }
-    pub(crate) const fn quiet(self) -> bool {
-        self.0 & 0b10 != 0
-    }
-    pub(crate) fn set_quiet(&mut self, v: bool) {
-        if v { self.0 |= 0b10 } else { self.0 &= !0b10 }
-    }
-    /// Set by [`Interpreter::take_failure`].
-    pub(crate) const fn failed(self) -> bool {
-        self.0 & 0b100 != 0
-    }
-    pub(crate) fn set_failed(&mut self, v: bool) {
-        if v { self.0 |= 0b100 } else { self.0 &= !0b100 }
-    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
 // Construction / standalone-exec entrypoints
 // ────────────────────────────────────────────────────────────────────────────
 
-impl ShellArgs {
-    /// Heap-allocated (returned as `Box`) because the interpreter stores
-    /// `Box<ShellArgs>` and state nodes hold `*const ast::*` into the arena;
-    /// the box must not move once `parse()` has filled `script_ast`.
-    pub(crate) fn init() -> Box<ShellArgs> {
-        Box::new(ShellArgs {
+impl ShellArgs<'static> {
+    pub(crate) fn try_new<E>(
+        build: impl for<'a> FnOnce(&'a bun_alloc::Arena) -> Result<ast::Script<'a>, E>,
+    ) -> Result<Self, E> {
+        let this = ShellArgs(AliasableBox::new(ShellArgsInner {
+            script_ast: Cell::new(ast::Script { stmts: &[] }),
             __arena: bun_alloc::Arena::new(),
-            // Overwritten by `parse()` before `run()`. An empty stmt list is
-            // a safe placeholder.
-            script_ast: ast::Script { stmts: &[] },
-        })
-    }
-
-    #[inline]
-    pub(crate) fn arena(&self) -> &bun_alloc::Arena {
-        &self.__arena
-    }
-
-    /// Store the parsed AST root alongside its owning arena. This is the single
-    /// self-referential lifetime-erasure point: `script` borrows `self.__arena`
-    /// for `'a`, but `ShellArgs` is heap-allocated and the arena is never moved
-    /// or dropped while the interpreter (and thus every state node holding
-    /// `*const ast::*`) is live. Widening `'a` → `'static` here is therefore
-    /// sound — every later dereference happens through raw pointers under
-    /// `unsafe`, which is where the real invariant is checked.
-    ///
-    /// `Interpreter::parse` returns the lifetime-tied `Script<'a>` so callers
-    /// that *don't* store (e.g. `TestingAPIs::shell_parse`) get the correct
-    /// borrow scope; only callers that move the arena into long-lived storage
-    /// route through this helper.
-    #[inline]
-    pub(crate) fn set_script_ast(&mut self, script: bun_shell_parser::ast::Script<'_>) {
-        // `ast::Script` is `bun_shell_parser::ast::Script<'static>` — identical
-        // type, only the lifetime parameter differs. `self.__arena` owns every
-        // node `script.stmts` references and is dropped only when this
-        // `ShellArgs` is, so the widened references remain valid for the
-        // interpreter's lifetime. Re-construct field-by-field via a slice
-        // pointer cast (`Stmt<'a>` and `Stmt<'static>` are layout-identical).
-        let stmts = script.stmts;
-        // SAFETY: lifetime-only widen; arena outlives `self` (see above).
-        let stmts: &'static [ast::Stmt] =
-            unsafe { core::slice::from_raw_parts(stmts.as_ptr().cast::<ast::Stmt>(), stmts.len()) };
-        self.script_ast = ast::Script { stmts };
+        }));
+        // SAFETY: the arena is boxed and dropped last. `build` and `with_mut` are generic over `'a`,
+        // so only `script_ast` and the owning `Interpreter` can store a borrow.
+        let arena = unsafe { bun_ptr::detach_lifetime_ref(&this.0.__arena) };
+        this.0.script_ast.set(build(arena)?);
+        Ok(this)
     }
 
     /// Reports the arena's `allocated_bytes()` (a superset — tokens + strpool
     /// + AST nodes). This is for GC `estimatedSize` reporting only, where
-    /// over-approximation is preferable to a tree walk on a lifetime-erased
-    /// AST mirror.
+    /// over-approximation is preferable to a tree walk.
     pub(crate) fn memory_cost(&self) -> usize {
-        core::mem::size_of::<ShellArgs>() + self.__arena.allocated_bytes()
+        core::mem::size_of::<ShellArgsInner>() + self.0.__arena.allocated_bytes()
     }
 }
 
-/// Only used by the construction path (`Interpreter::init`).
+/// Only used by the construction path (`ShellInterpreter::init`).
 pub(crate) type ShellResult<T> = Result<T, ShellErr>;
 
-impl Interpreter {
+impl Interpreter<'_> {
     /// Lex `src` (ASCII or Unicode), build a `Parser`, and return the root
     /// `ast::Script`. Tokens and AST nodes are bump-allocated into `arena`.
     ///
@@ -397,9 +386,9 @@ impl Interpreter {
     /// `out_parse_err` is populated likewise.
     pub(crate) fn parse<'a>(
         arena: &'a bun_alloc::Arena,
-        src: &'a [u8],
+        src: &[u8],
         jsobjs_len: u32,
-        jsstrings_to_escape: &'a [bun_core::String],
+        jsstrings_to_escape: &[bun_core::String],
         out_parser: &mut Option<bun_shell_parser::Parser<'a>>,
         out_lex_result: &mut Option<bun_shell_parser::LexResult<'a>>,
     ) -> crate::Result<bun_shell_parser::ast::Script<'a>> {
@@ -420,9 +409,10 @@ impl Interpreter {
         *out_parser = Some(Parser::new(arena, lex_result));
         Ok(out_parser.as_mut().unwrap().parse()?)
     }
+}
 
-    /// Builds the root `ShellExecEnv` (export env from the event loop's
-    /// `DotEnv::Loader`, cwd from `getcwd()`, cwd_fd from `open(O_DIRECTORY)`),
+impl ShellInterpreter {
+    /// Builds the root `ShellExecEnv` (cwd from `getcwd()`, cwd_fd from `open(O_DIRECTORY)`),
     /// and dups stdin into an `IOReader`.
     /// stdout/stderr stay `.pipe` here — `setup_io_before_run()` (called from
     /// `run()`) upgrades them to real `IOWriter`s unless `quiet` was set.
@@ -431,40 +421,18 @@ impl Interpreter {
     /// dropped.
     ///
     /// Note: `allocator` parameter dropped (always global mimalloc).
-    /// `ctx` is stored for `bun run` argv access from builtins; held as a raw
-    /// pointer because the interpreter outlives any single `&mut ContextData`
-    /// borrow.
+    /// `ctx` is stored for `bun run` argv access from builtins.
     // `ShellErr` is the shared shell-wide error type defined in `shell_body.rs`;
     // boxing it here would change `pub fn` signatures across every
     // `?`-propagating shell caller.
     #[allow(clippy::result_large_err)]
-    pub(crate) fn init(
+    fn init(
         ctx: *mut bun_options_types::context::ContextData,
         event_loop: EventLoopHandle,
-        shargs: Box<ShellArgs>,
-        export_env_: Option<EnvMap>,
+        shargs: ShellArgs<'static>,
+        export_env: EnvMap<'static>,
         cwd_: Option<&[u8]>,
-    ) -> ShellResult<Interpreter> {
-        // ── export_env ─────────────────────────────────────────────────────
-        // On the `.js` event loop, take `export_env_` (or empty); on `.mini`,
-        // populate from `event_loop.env()` (the loop's `DotEnv::Loader`).
-        let export_env = if matches!(event_loop, EventLoopHandle::Js { .. }) {
-            export_env_.unwrap_or_else(EnvMap::init)
-        } else {
-            // SAFETY: `event_loop.env()` returns the `MiniEventLoop`'s
-            // `DotEnv::Loader`, which is set by `init_global()` and outlives
-            // the interpreter (thread-lifetime singleton).
-            let env_loader = unsafe { &mut *event_loop.env() };
-            let mut export_env = EnvMap::init_with_capacity(env_loader.map.map.count());
-            let mut iter = env_loader.iterator();
-            while let Some(entry) = iter.next() {
-                let key = crate::shell::EnvStr::init_slice(&entry.key_ptr[..]);
-                let value = crate::shell::EnvStr::init_slice(&entry.value_ptr.value[..]);
-                export_env.insert(key, value);
-            }
-            export_env
-        };
-
+    ) -> ShellResult<ShellInterpreter> {
         // ── cwd / cwd_fd ───────────────────────────────────────────────────
         // Hoisted PathBuffer so the error's borrowed `.path` stays valid until
         // we've converted it to an owned `ShellErr`. Heap-pooled (not stack) —
@@ -481,8 +449,7 @@ impl Interpreter {
             Err(e) => return Err(ShellErr::new_sys(&e)),
         };
 
-        // Downstream `cwd()` strips the trailing 0.
-        let cwd_arr = cwd_z.as_bytes_with_nul().to_vec();
+        let cwd = RefCountedStr::init(cwd_z.as_bytes().into());
 
         // ── stdin ──────────────────────────────────────────────────────────
         log!("Duping stdin");
@@ -496,52 +463,60 @@ impl Interpreter {
             Err(e) => return Err(ShellErr::new_sys(&e)),
         };
 
-        let stdin_reader = IOReader::init(stdin_fd, event_loop);
+        let stdin_reader = IOReader::init(stdin_fd, event_loop, None);
 
         // ── assemble ───────────────────────────────────────────────────────
-        let interpreter = Interpreter {
-            nodes: JsCell::new(Vec::new()),
-            free_list: JsCell::new(Vec::new()),
+        let interpreter = ShellInterpreter {
+            interp: RefCell::new(Some(Interpreter {
+                nodes: Vec::new(),
+                free_list: Vec::new(),
+                root_io: IO {
+                    stdin: crate::shell::io::InKind::Fd(stdin_reader),
+                    // `setup_io_before_run()` upgrades these to IOWriters if `!quiet`.
+                    stdout: crate::shell::io::OutKind::Pipe(EnvId::ROOT),
+                    stderr: crate::shell::io::OutKind::Pipe(EnvId::ROOT),
+                },
+                envs: ShellExecEnvs {
+                    owned: Vec::new(),
+                    root: ShellExecEnv {
+                        buffered_stdout: Vec::new(),
+                        buffered_stderr: Vec::new(),
+                        shell_env: EnvMap::init(),
+                        cmd_local_env: EnvMap::init(),
+                        export_env,
+                        __prev_cwd: cwd.clone(),
+                        __cwd: cwd,
+                        cwd_fd,
+                    },
+                },
+                event_loop,
+                owner: None,
+                context: None,
+                async_commands_executing: 0,
+                failed: false,
+                // `async_cmd_done` finishes the script only after `on_root_child_done` sets `exit_code`.
+                exit_code: None,
+                var_argv: VarArgv {
+                    event_loop,
+                    vm_args_utf8: Vec::new(),
+                    command_ctx: ctx,
+                },
+                args: shargs,
+            })),
             event_loop,
-            args: JsCell::new(shargs),
-            root_shell: JsCell::new(ShellExecEnv {
-                _buffered_stdout: Bufio::default(),
-                _buffered_stderr: Bufio::default(),
-                shell_env: EnvMap::init(),
-                cmd_local_env: EnvMap::init(),
-                export_env,
-                __prev_cwd: cwd_arr.clone(),
-                __cwd: cwd_arr,
-                cwd_fd,
-            }),
-            root_io: JsCell::new(IO {
-                stdin: crate::shell::io::InKind::Fd(stdin_reader),
-                // By default stdout/stderr should be IOWriters on dup'd
-                // stdout/stderr, but if the user later calls `.setQuiet(true)`
-                // that work is wasted. So they start as `.pipe` and `run()`
-                // upgrades them via `setup_io_before_run()` if `!quiet`.
-                stdout: crate::shell::io::OutKind::Pipe,
-                stderr: crate::shell::io::OutKind::Pipe,
-            }),
             keep_alive: bun_io::JsKeepAlive::default(),
             context: Cell::new(None),
-            async_commands_executing: Cell::new(0),
             global_this: None,
-            flags: Cell::new(InterpreterFlags::default()),
-            // Starts at `None` so `async_cmd_done` only finishes once
-            // `on_root_child_done` has recorded the real exit code.
+            quiet: false,
+            started: Cell::new(false),
             exit_code: Cell::new(None),
             this_value: JsCell::new(JsRef::empty()),
             estimated_size_for_gc: 0,
-            vm_args_utf8: JsCell::new(Vec::new()),
-            command_ctx: ctx,
         };
 
         // ── optional cwd override ───────────────────────────────────────────
         if let Some(c) = cwd_ {
-            if let Err(e) = interpreter
-                .root_shell
-                .with_mut(|rs| rs.change_cwd_impl(c, true))
+            if let Err(e) = interpreter.with_mut(|interp| interp.envs.root.change_cwd_impl(c, true))
             {
                 return Err(ShellErr::new_sys(&e));
             }
@@ -549,7 +524,9 @@ impl Interpreter {
 
         Ok(interpreter)
     }
+}
 
+impl Interpreter<'_> {
     /// Standalone-shell entrypoint for `bun <file>.sh`: parse `src` (already
     /// read by the caller), construct an interpreter on a `MiniEventLoop`,
     /// drive it to completion, and return the exit code. Differs from
@@ -601,21 +578,12 @@ impl Interpreter {
         // We are the script's shell (`bun run <script>`, `bun exec`, `bun x.sh`).
         bun_spawn::ctrl_c::install();
 
-        let mut shargs = ShellArgs::init();
-
         // ── parse ──────────────────────────────────────────────────────────
-        // `out_parser`/`out_lex_result` borrow `shargs.__arena`, so they're
-        // scoped to a block that ends before `shargs.set_script_ast` below.
-        let arena_ptr: *const bun_alloc::Arena = shargs.arena();
-        let script = {
-            // SAFETY: `shargs` lives on this stack frame for the whole block;
-            // arena is not moved/dropped while `out_parser`/`out_lex_result`
-            // borrow it.
-            let arena = unsafe { &*arena_ptr };
+        let shargs = ShellArgs::try_new(|arena| {
             let mut out_parser: Option<bun_shell_parser::Parser<'_>> = None;
             let mut out_lex_result: Option<bun_shell_parser::LexResult<'_>> = None;
             match Self::parse(arena, src, 0, &[], &mut out_parser, &mut out_lex_result) {
-                Ok(s) => s,
+                Ok(s) => Ok(s),
                 Err(err) => {
                     let what = if from_source { "script " } else { "" };
                     let errstr: &[u8] = if let Some(lex) = out_lex_result.as_ref() {
@@ -634,19 +602,26 @@ impl Interpreter {
                     bun_core::Global::exit(1);
                 }
             }
-        };
-        shargs.set_script_ast(script);
+        })?;
 
         // ── init ───────────────────────────────────────────────────────────
         let evtloop = EventLoopHandle::init_mini(mini);
+        // SAFETY: `init_global()` set the loader, which is never freed. It is not mutated until this
+        // function returns, and `interp`, which owns every borrow of its strings, is dropped by then.
+        let env_loader = unsafe { &*evtloop.env() };
+        let mut export_env = EnvMap::init_with_capacity(env_loader.map.map.count());
+        for (key, value) in env_loader.map.map.iter() {
+            export_env.insert(EnvStr::Slice(key), EnvStr::Slice(&value.value));
+        }
         // Boxed: `run` hands out its address.
-        let interp = match Self::init(std::ptr::from_mut(ctx), evtloop, shargs, None, cwd) {
-            Ok(i) => Box::new(i),
-            Err(e) => e.throw_mini(),
-        };
+        let interp =
+            match ShellInterpreter::init(std::ptr::from_mut(ctx), evtloop, shargs, export_env, cwd)
+            {
+                Ok(i) => Box::new(i),
+                Err(e) => e.throw_mini(),
+            };
 
         // ── run ────────────────────────────────────────────────────────────
-        interp.exit_code.set(Some(1));
         if let Err(e) = interp.run() {
             let name = e.name();
             drop(interp);
@@ -659,11 +634,16 @@ impl Interpreter {
         }
 
         // ── tick until done ────────────────────────────────────────────────
-        while !interp.flags.get().done() {
+        loop {
+            if let Some(exit_code) = interp.exit_code.get() {
+                return Ok(exit_code);
+            }
             mini.tick_once(core::ptr::null_mut());
+            // `tick_once` doesn't poll while a task is queued, and `yes` queues itself again.
+            if mini.has_tasks() {
+                mini.loop_.tick_without_idle();
+            }
         }
-
-        Ok(interp.exit_code.get().expect("exit_code set by finish()"))
     }
 }
 
@@ -691,12 +671,12 @@ macro_rules! shell_state_dispatch {
     (@norm [ $( ($v:ident, $h:ident) )+ ]) => {
         /// Signal to `parent` that `child` finished with `exit_code`. This is the
         /// single hoisted `match` dispatching on the parent's state tag.
-        pub(crate) fn child_done(&self, parent: NodeId, child: NodeId, exit_code: ExitCode) -> Yield {
+        pub(crate) fn child_done(&mut self, parent: NodeId, child: NodeId, exit_code: ExitCode) -> Yield {
             self.propagate_interrupt(parent, child);
             if parent == NodeId::INTERPRETER {
                 return self.on_root_child_done(child, exit_code);
             }
-            match self.nodes.get()[parent.idx()].kind() {
+            match self.nodes[parent.idx()].kind() {
                 $( StateKind::$v => $h::child_done(self, parent, child, exit_code), )+
                 StateKind::Free => unreachable!("child_done on freed {}", parent),
             }
@@ -704,8 +684,8 @@ macro_rules! shell_state_dispatch {
 
         /// Advance node `id` by one step. The trampoline (`Yield::run`) calls
         /// this; replaces the per-variant `&mut State` dispatch in Yield.
-        pub(crate) fn next_node(&self, id: NodeId) -> Yield {
-            match self.nodes.get()[id.idx()].kind() {
+        pub(crate) fn next_node(&mut self, id: NodeId) -> Yield {
+            match self.nodes[id.idx()].kind() {
                 $( StateKind::$v => $h::next(self, id), )+
                 StateKind::Free => unreachable!("next on freed {}", id),
             }
@@ -713,8 +693,8 @@ macro_rules! shell_state_dispatch {
 
         /// Start node `id`. Most states return `Yield::<Kind>(id)` immediately;
         /// the trampoline then calls `next_node`.
-        pub(crate) fn start_node(&self, id: NodeId) -> Yield {
-            match self.nodes.get()[id.idx()].kind() {
+        pub(crate) fn start_node(&mut self, id: NodeId) -> Yield {
+            match self.nodes[id.idx()].kind() {
                 $( StateKind::$v => $h::start(self, id), )+
                 StateKind::Free => unreachable!("start on freed {}", id),
             }
@@ -726,56 +706,53 @@ macro_rules! shell_state_dispatch {
     };
 }
 
-impl Interpreter {
-    // ─── R-2 interior-mutability helpers ─────────────────────────────────────
-
-    /// `&self` → `*mut Self` for ctx slots.
-    #[inline]
-    pub(crate) fn as_ctx_ptr(&self) -> *mut Self {
-        std::ptr::from_ref::<Self>(self).cast_mut()
+impl<'a> Interpreter<'a> {
+    pub(crate) fn owner(&self) -> ShellInterpreterPtr {
+        self.owner.expect("set by run_script")
     }
 
-    /// Read-modify-write the packed `Cell<InterpreterFlags>` through `&self`.
-    #[inline]
-    fn update_flags(&self, f: impl FnOnce(&mut InterpreterFlags)) {
-        let mut v = self.flags.get();
-        f(&mut v);
-        self.flags.set(v);
+    pub(crate) fn init_reader(&self, file: File) -> Rc<IOReader> {
+        IOReader::init(file, self.event_loop, self.owner)
     }
 
-    /// Mutable projection of the node arena from `&self`.
-    ///
-    /// # Safety
-    /// R-2 single-JS-thread invariant: the state machine never holds two
-    /// `&mut` into `nodes` simultaneously (borrowck previously enforced this
-    /// via `&mut Interpreter`; that discipline is preserved at every call
-    /// site). Do **not** hold the returned borrow across any call that may
-    /// reach `finish()`/`throw()` (the only paths that re-enter JS).
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    unsafe fn nodes_mut(&self) -> &mut Vec<Node> {
-        // SAFETY: forwarded to caller — see fn-level contract.
-        unsafe { self.nodes.get_mut() }
+    pub(crate) fn init_exclusive_reader(&self, file: File) -> Rc<IOReader> {
+        IOReader::init_exclusive(file, self.event_loop, self.owner)
+    }
+
+    pub(crate) fn init_writer(&self, file: File, flags: io_writer::Flags) -> Rc<IOWriter> {
+        IOWriter::init(file, flags, self.event_loop, self.owner(), None)
+    }
+
+    pub(crate) fn enqueue_task_after_yield<T: BoxedTask + MiniTask>(
+        &self,
+        task: Box<T>,
+        node: impl FnOnce(&mut T) -> &mut AnyTaskWithExtraContext,
+    ) {
+        match self.event_loop {
+            // Next loop iteration, after I/O has had a turn.
+            EventLoopHandle::Js { owner } => {
+                owner.enqueue_task_after_yield(bun_jsc::Task::from_boxed(task))
+            }
+            EventLoopHandle::Mini(mini) => mini.inbox.post_intrusive(task, node),
+        }
     }
 
     // ── arena management ───────────────────────────────────────────────────
 
     /// Allocate a fresh slot in the node arena and return its id. Reuses
     /// freed slots when available.
-    pub(crate) fn alloc_node(&self, node: Node) -> NodeId {
-        if let Some(slot) = self.free_list.with_mut(|f| f.pop()) {
-            self.nodes.with_mut(|n| n[slot as usize] = node);
+    pub(crate) fn alloc_node(&mut self, node: Node<'a>) -> NodeId {
+        if let Some(slot) = self.free_list.pop() {
+            self.nodes[slot as usize] = node;
             return NodeId(slot);
         }
-        self.nodes.with_mut(|n| {
-            let id = NodeId(n.len() as u32);
-            n.push(node);
-            id
-        })
+        let id = NodeId(self.nodes.len() as u32);
+        self.nodes.push(node);
+        id
     }
 
     /// Drop the node and recycle its slot. A `deinit` of the node's own must run first.
-    pub(crate) fn free_node(&self, id: NodeId) {
+    pub(crate) fn free_node(&mut self, id: NodeId) {
         // Guard: callers may have stored `NodeId::NONE` in `currently_executing`
         // when `spawn_expr` failed (Subshell init error path). Nothing
         // touches `currently_executing` on that path, so the later
@@ -783,11 +760,18 @@ impl Interpreter {
         if id == NodeId::NONE || id == NodeId::INTERPRETER {
             return;
         }
-        self.nodes.with_mut(|n| {
-            debug_assert!(!matches!(n[id.idx()], Node::Free), "double-free of {}", id);
-            n[id.idx()] = Node::Free;
-        });
-        self.free_list.with_mut(|f| f.push(id.0));
+        debug_assert!(!matches!(self.node(id), Node::Free), "double-free of {id}");
+        self.nodes[id.idx()] = Node::Free;
+        self.envs.remove(id);
+        self.free_list.push(id.0);
+    }
+
+    /// Gives a subshell or pipeline member its env.
+    pub(crate) fn set_own_env(&mut self, id: NodeId, env: Box<ShellExecEnv<'a>>) {
+        let shell = self.envs.insert(id, env);
+        if let Some(base) = self.nodes[id.idx()].base_mut() {
+            base.shell = shell;
+        }
     }
 
     /// A child that a Ctrl+C we left to it killed marks its node `interrupted`
@@ -797,7 +781,7 @@ impl Interpreter {
     /// `interrupted`) to the member, and the pipeline takes it from its rightmost
     /// member only. Anywhere else it ends us the way it ended the child, so
     /// `a; b` and `a || b` stop at `a`.
-    fn propagate_interrupt(&self, parent: NodeId, child: NodeId) {
+    fn propagate_interrupt(&mut self, parent: NodeId, child: NodeId) {
         if !self.node(child).base().is_some_and(|b| b.interrupted) {
             if bun_spawn::ctrl_c::Child::alive() == 0 {
                 // A Ctrl+C the job handled is used up with the job (bash resets it per wait).
@@ -821,7 +805,7 @@ impl Interpreter {
         if !self.in_pipeline(parent) {
             bun_spawn::ctrl_c::exit_like_child();
         }
-        if let Some(base) = self.node_mut(parent).base_mut() {
+        if let Some(base) = self.nodes[parent.idx()].base_mut() {
             base.interrupted = true;
         }
     }
@@ -833,19 +817,9 @@ impl Interpreter {
             || self.node(id).base().is_some_and(|b| b.interrupted)
     }
 
-    /// Whose script the shell's completion continues: the one that started it (a `Bun.ModuleGraph`'s),
-    /// if it has one.
-    fn task_context(&self) -> bun_jsc::ContextId {
-        match self.context.get() {
-            Some(context) => context,
-            None => bun_jsc::ContextId::NONE,
-        }
-    }
-
     /// The `Bun.ModuleGraph` whose script started this was disposed (or its realm is going).
     pub(crate) fn context_stopped(&self) -> bool {
         self.context
-            .get()
             .is_some_and(|id| !bun_jsc::virtual_machine::VirtualMachine::get().is_context_live(id))
     }
 
@@ -883,15 +857,8 @@ impl Interpreter {
     }
 
     #[inline]
-    pub(crate) fn node(&self, id: NodeId) -> &Node {
-        &self.nodes.get()[id.idx()]
-    }
-
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    fn node_mut(&self, id: NodeId) -> &mut Node {
-        // SAFETY: see `nodes_mut` — single-JS-thread, no overlapping borrow.
-        unsafe { &mut self.nodes_mut()[id.idx()] }
+    pub(crate) fn node(&self, id: NodeId) -> &Node<'a> {
+        &self.nodes[id.idx()]
     }
 
     // ── hoisted dispatch (PORTING.md §Dispatch hot-path) ───────────────────
@@ -911,40 +878,37 @@ impl Interpreter {
     }
 
     /// Init + start a child state node for an `ast::Expr`. For `.subshell`,
-    /// dupes the parent shell env first; all other variants borrow `shell`.
+    /// dupes the parent shell env first; all other variants share `shell`.
     ///
     /// Note: `Async` must NOT call this — `Async` restricts its child to
     /// pipeline/cmd/if/condexpr and inits without starting (see `Async::next`).
     pub(crate) fn spawn_expr(
-        &self,
-        shell: *mut ShellExecEnv,
-        expr: &ast::Expr,
+        &mut self,
+        shell: EnvId,
+        expr: &ast::Expr<'a>,
         parent: NodeId,
         io: IO,
     ) -> (Option<NodeId>, Yield) {
         let child = match expr {
-            ast::Expr::Cmd(c) => Cmd::init(self, Env::inherited(shell), *c, parent, io),
+            ast::Expr::Cmd(c) => Cmd::init(self, shell, *c, parent, io),
             ast::Expr::Binary(b) => Binary::init(self, shell, *b, parent, io),
             ast::Expr::Pipeline(p) => Pipeline::init(self, shell, *p, parent, io),
             ast::Expr::Assign(a) => Assigns::init(self, shell, *a, parent, AssignCtx::Shell),
-            ast::Expr::If(i) => If::init(self, Env::inherited(shell), *i, parent, io),
-            ast::Expr::CondExpr(c) => CondExpr::init(self, Env::inherited(shell), *c, parent, io),
+            ast::Expr::If(i) => If::init(self, shell, *i, parent, io),
+            ast::Expr::CondExpr(c) => CondExpr::init(self, shell, *c, parent, io),
             ast::Expr::Subshell(s) => {
                 // Stmt/Binary callers dupe
                 // the env here so `Subshell::start`/`next` can use `shell`
                 // as-is. (Pipeline dupes itself and calls `Subshell::init`
                 // directly, so it does NOT go through this path.)
-                // SAFETY: `shell` is the live parent `ShellExecEnv` borrowed for the
-                // dupe; `self` is the live interpreter.
                 match Subshell::init_dupe_shell_state(self, shell, *s, parent, io) {
                     Ok(id) => id,
                     Err(e) => {
-                        self.throw(ShellErr::new_sys(&e));
                         // No child exists, so `parent` is the node that failed.
                         // Return `None` so callers leave `currently_executing`
                         // unset (no `NodeId::NONE` sentinel needed in
                         // `deinit_node`/`free_node` for this path).
-                        return (None, Yield::Failed(parent));
+                        return (None, Yield::Throw(parent, ShellErr::new_sys(&e)));
                     }
                 }
             }
@@ -955,7 +919,7 @@ impl Interpreter {
     }
 
     /// Run the per-state cleanup, then recycle the slot.
-    pub(crate) fn deinit_node(&self, id: NodeId) {
+    pub(crate) fn deinit_node(&mut self, id: NodeId) {
         // Guard the `NodeId::NONE` sentinel: `spawn_expr` returns it on
         // Subshell init failure, and Stmt/Binary `currently_executing` may
         // hold it. Indexing `nodes[u32::MAX-1]` would be OOB.
@@ -963,14 +927,14 @@ impl Interpreter {
             return;
         }
         // NOTE: keep in sync with shell_state_dispatch! table (irregular Async/Free arms keep this hand-rolled for v1).
-        match self.nodes.get()[id.idx()].kind() {
+        match self.nodes[id.idx()].kind() {
             StateKind::Stmt => Stmt::deinit(self, id),
             StateKind::Binary => Binary::deinit(self, id),
             StateKind::Pipeline => Pipeline::deinit(self, id),
-            StateKind::Cmd => Cmd::deinit(self, id),
             StateKind::Expansion => Expansion::deinit(self, id),
             StateKind::Async => return, // Freed by `async_cmd_done`.
             StateKind::Script
+            | StateKind::Cmd
             | StateKind::Assign
             | StateKind::IfClause
             | StateKind::Condexpr
@@ -982,43 +946,75 @@ impl Interpreter {
 
     // ── root (Interpreter-as-parent) ───────────────────────────────────────
 
-    fn on_root_child_done(&self, child: NodeId, exit_code: ExitCode) -> Yield {
+    fn on_root_child_done(&mut self, child: NodeId, exit_code: ExitCode) -> Yield {
         // Only `Script` can be a direct child of the interpreter.
-        debug_assert!(matches!(self.nodes.get()[child.idx()], Node::Script(_)));
+        debug_assert!(matches!(self.nodes[child.idx()], Node::Script(_)));
         log!("Interpreter script finish {}", exit_code);
         self.free_node(child);
-        self.exit_code.set(Some(exit_code));
-        if self.async_commands_executing.get() == 0 {
-            return self.finish(exit_code);
+        self.exit_code = Some(exit_code);
+        if self.async_commands_executing == 0 {
+            return Yield::Finish(exit_code);
         }
         Yield::suspended()
     }
 
-    pub(crate) fn async_cmd_done(&self, async_id: NodeId) {
+    pub(crate) fn async_cmd_done(&mut self, async_id: NodeId) -> Yield {
         self.free_node(async_id);
-        self.async_commands_executing
-            .set(self.async_commands_executing.get() - 1);
-        if self.async_commands_executing.get() == 0 {
-            if let Some(exit) = self.exit_code.get() {
-                self.finish(exit).run(self);
-            }
+        self.async_commands_executing -= 1;
+        match self.exit_code {
+            Some(exit) if self.async_commands_executing == 0 => Yield::Finish(exit),
+            _ => Yield::done(),
         }
     }
 
     #[inline]
     pub(crate) fn root_io(&self) -> &IO {
-        self.root_io.get()
+        &self.root_io
+    }
+
+    /// A node threw a JS error (`fail`): the script winds down and `finish` settles nothing.
+    #[inline]
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+}
+
+impl ShellInterpreter {
+    /// Panics if already borrowed, or after `drop_interp`.
+    pub(crate) fn with_mut<R>(&self, f: impl FnOnce(&mut Interpreter<'_>) -> R) -> R {
+        f(self
+            .interp
+            .borrow_mut()
+            .as_mut()
+            .expect("set until drop_interp"))
+    }
+
+    pub(crate) fn resume(&self, f: impl FnOnce(&mut Interpreter<'_>) -> Yield) {
+        self.with_mut(f).run(self);
+    }
+
+    /// The context of the `Bun.ModuleGraph` that started this script, if any.
+    fn task_context(&self) -> bun_jsc::ContextId {
+        match self.context.get() {
+            Some(context) => context,
+            None => bun_jsc::ContextId::NONE,
+        }
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
-        let mut size = self.args.get().memory_cost();
-        size += self.root_shell.get().memory_cost();
-        size += self.root_io.get().memory_cost();
-        let vm_args = self.vm_args_utf8.get();
-        for arg in vm_args {
+        // Heap snapshots call this on marking threads, while the JS thread is blocked in a synchronous GC.
+        let interp = self.interp.try_borrow();
+        let Ok(Some(interp)) = interp.as_deref() else {
+            return 0;
+        };
+        let mut size = interp.args.memory_cost();
+        size += interp.envs.root.memory_cost();
+        size += interp.root_io.memory_cost();
+        for arg in &interp.var_argv.vm_args_utf8 {
             size += arg.slice().len();
         }
-        size += vm_args.capacity() * core::mem::size_of::<bun_core::Utf8Bytes>();
+        size +=
+            interp.var_argv.vm_args_utf8.capacity() * core::mem::size_of::<bun_core::Utf8Bytes>();
         size
     }
 
@@ -1063,15 +1059,9 @@ impl Interpreter {
     /// When `!quiet`, dup stdout/stderr (or open
     /// the null device if the process was started with that stream closed),
     /// wrap each in an `IOWriter`, and install them as `root_io.stdout/stderr`
-    /// so command output reaches the terminal. On the JS event loop the
-    /// `captured` slot is also wired to `_buffered_stdout/err` so
-    /// `Bun.$` callers can read it back.
+    /// so command output reaches the terminal.
     fn setup_io_before_run(&self) -> bun_sys::Result<()> {
-        // Root stdin's async poll callbacks drive `Yield::run` through it.
-        if let crate::shell::io::InKind::Fd(ref r) = self.root_io.get().stdin {
-            r.set_interp(self);
-        }
-        if self.flags.get().quiet() {
+        if self.quiet {
             return Ok(());
         }
         let event_loop = self.event_loop;
@@ -1093,49 +1083,47 @@ impl Interpreter {
         };
 
         let [stdout_writer, stderr_writer] = [stdout, stderr].map(|file| {
-            let flags = crate::shell::io_writer::Flags {
+            let flags = io_writer::Flags {
                 pollable: is_pollable(file.fd()),
                 ..Default::default()
             };
-            let writer = IOWriter::init(file, flags, event_loop);
-            writer.set_interp(self);
-            writer
+            // `Bun.$` reads stdout/stderr back after completion. The mini path does not capture.
+            let captured = matches!(event_loop, EventLoopHandle::Js { .. }).then(Cell::default);
+            IOWriter::init(
+                file,
+                flags,
+                event_loop,
+                ShellInterpreterPtr::new(self),
+                captured,
+            )
         });
 
-        // On the JS event loop, hook captured buffers so the JS
-        // `Bun.$` API can read stdout/stderr after completion. The mini path
-        // does not capture (it writes straight to the dup'd fd).
-        let (cap_out, cap_err) = if matches!(event_loop, EventLoopHandle::Js { .. }) {
-            self.root_shell
-                .with_mut(|rs| (Some(rs.buffered_stdout()), Some(rs.buffered_stderr())))
-        } else {
-            (None, None)
-        };
-
-        self.root_io.with_mut(|io| {
-            io.stdout = crate::shell::io::OutKind::Fd(crate::shell::io::OutFd {
-                writer: stdout_writer,
-                captured: cap_out,
-            });
-            io.stderr = crate::shell::io::OutKind::Fd(crate::shell::io::OutFd {
-                writer: stderr_writer,
-                captured: cap_err,
-            });
+        self.with_mut(|interp| {
+            interp.root_io.stdout = crate::shell::io::OutKind::Fd(stdout_writer);
+            interp.root_io.stderr = crate::shell::io::OutKind::Fd(stderr_writer);
         });
 
         Ok(())
     }
 
-    pub(crate) fn run(&self) -> bun_sys::Result<()> {
+    fn run(&self) -> bun_sys::Result<()> {
         log!("Interpreter(0x{:x}) run", std::ptr::from_ref(self) as usize);
         self.setup_io_before_run()?;
 
-        let shell = self.root_shell.as_ptr();
-        let ast = &self.args.get().script_ast;
-        let io = self.root_io.get().clone();
-        let root = Script::init(self, Env::inherited(shell), ast, NodeId::INTERPRETER, io);
-        Script::start(self, root).run(self);
+        self.run_script();
         Ok(())
+    }
+
+    fn run_script(&self) {
+        self.resume(|interp| {
+            interp.owner = Some(ShellInterpreterPtr::new(self));
+            interp.context = self.context.get();
+            let crate::shell::io::InKind::Fd(stdin) = &interp.root_io.stdin;
+            stdin.set_interp(interp.owner());
+            let (ast, io) = (interp.args.0.script_ast.get(), interp.root_io.clone());
+            let root = Script::init(interp, EnvId::ROOT, ast, NodeId::INTERPRETER, io);
+            Script::start(interp, root)
+        });
     }
 
     pub(crate) fn finish(&self, exit_code: ExitCode) -> Yield {
@@ -1147,15 +1135,17 @@ impl Interpreter {
             exit_code
         );
 
+        self.exit_code.set(Some(exit_code));
         if matches!(self.event_loop, EventLoopHandle::Js { .. }) {
-            self.exit_code.set(Some(exit_code));
             // Roots the wrapper until the promise is settled.
             let this_value = self.this_value.replace(JsRef::empty());
             if let Some(this_jsvalue) = this_value.try_get() {
-                if self.failed() {
+                let (failed, [stdout, stderr]) =
+                    self.with_mut(|interp| (interp.failed, interp.take_buffered_output()));
+                if failed {
                     // The trampoline that ran `fail` rejects the promise.
                     self.keep_alive.disable();
-                    self.release_root();
+                    self.drop_interp();
                 } else if let Some(resolve) = js::resolve_get_cached(this_jsvalue) {
                     let loop_ = self.event_loop;
                     // `global_this` is `Some` on the `EventLoopHandle::Js` path
@@ -1163,11 +1153,10 @@ impl Interpreter {
                     let global_this = self
                         .global_this_ref()
                         .expect("global_this set on Js event-loop path");
-                    let buffers = self
-                        .get_buffered_stdout(global_this)
-                        .and_then(|out| Ok((out, self.get_buffered_stderr(global_this)?)));
+                    let buffers = JSValue::create_buffer(global_this, stdout)
+                        .and_then(|out| Ok((out, JSValue::create_buffer(global_this, stderr)?)));
                     self.keep_alive.disable();
-                    self.release_root();
+                    self.drop_interp();
                     let _entered = loop_.entered();
                     // The shell state machine (`Yield`) has no exception channel,
                     // so the promise is settled by a top-level call of its own:
@@ -1206,18 +1195,8 @@ impl Interpreter {
                     js::reject_set_cached(this_jsvalue, global_this, JSValue::UNDEFINED);
                 }
             }
-        } else {
-            self.update_flags(|f| f.set_done(true));
-            self.exit_code.set(Some(exit_code));
         }
-
         Yield::done()
-    }
-
-    /// A node threw a JS error (`fail`): the script winds down and `finish` settles nothing.
-    #[inline]
-    pub(crate) fn failed(&self) -> bool {
-        self.flags.get().failed()
     }
 
     /// Node `id` threw and holds nothing in flight: kill the subprocesses and wind the tree down.
@@ -1226,23 +1205,22 @@ impl Interpreter {
         if let Some(first) = self.take_failure() {
             *rejection = Some(first);
         }
-        if self.failed() {
-            let node_count = self.nodes.get().len();
-            for i in 0..node_count {
-                let cmd = NodeId(i as u32);
-                if matches!(self.node(cmd).kind(), StateKind::Cmd) {
-                    Cmd::kill_subprocess(self, cmd);
+        self.with_mut(|interp| {
+            if interp.failed() {
+                for node in &interp.nodes {
+                    if let Node::Cmd(cmd) = node {
+                        cmd.kill_subprocess();
+                    }
                 }
             }
-        }
-        let parent = self
-            .node(id)
-            .base()
-            .map_or(NodeId::INTERPRETER, |b| b.parent);
-        self.child_done(parent, id, 1)
+            let parent = interp
+                .node(id)
+                .base()
+                .map_or(NodeId::INTERPRETER, |b| b.parent);
+            interp.child_done(parent, id, 1)
+        })
     }
 
-    /// Runs JS, which can turn the event loop and free any node of the script.
     pub(crate) fn reject(&self, (reject, error): Rejection) {
         let global_this = self
             .global_this_ref()
@@ -1261,7 +1239,7 @@ impl Interpreter {
     fn take_failure(&self) -> Option<Rejection> {
         use crate::jsc::JSValue;
 
-        // Mini event loop: `Interpreter::throw` prints and exits instead.
+        // Mini event loop: `throw` prints and exits instead.
         let global_this = self.global_this_ref()?;
         log!(
             "Interpreter(0x{:x}) take failure",
@@ -1282,10 +1260,9 @@ impl Interpreter {
         };
 
         // A second pipeline member failed: the promise is already rejected.
-        if self.failed() {
+        if self.with_mut(|interp| core::mem::replace(&mut interp.failed, true)) {
             return None;
         }
-        self.update_flags(|f| f.set_failed(true));
 
         let error = error?;
         let this_jsvalue = self.this_value.try_get()?;
@@ -1304,8 +1281,12 @@ impl Interpreter {
             std::ptr::from_ref(self) as usize
         );
 
+        // `finish` drops all nodes, so only one root `Script` may run.
+        if self.started.replace(true) {
+            return Ok(());
+        }
         if let Err(e) = self.setup_io_before_run() {
-            self.release_root();
+            self.drop_interp();
             let shellerr = ShellErr::new_sys(&e);
             return Err(throw_shell_err(
                 shellerr,
@@ -1320,11 +1301,7 @@ impl Interpreter {
                 .map(bun_jsc::ScriptExecutionContext::id),
         );
 
-        let shell = self.root_shell.as_ptr();
-        let ast = &self.args.get().script_ast;
-        let io = self.root_io.get().clone();
-        let root = Script::init(self, Env::inherited(shell), ast, NodeId::INTERPRETER, io);
-        Script::start(self, root).run(self);
+        self.run_script();
         if global_this.has_exception() {
             return Err(crate::jsc::JsError::Thrown);
         }
@@ -1332,11 +1309,9 @@ impl Interpreter {
         Ok(())
     }
 
-    /// Frees what the script ran on without waiting for the wrapper to be collected.
-    fn release_root(&self) {
-        self.root_io.set(IO::default());
-        self.root_shell.with_mut(|rs| *rs = ShellExecEnv::empty());
-
+    /// Drops the `Interpreter` without waiting for the wrapper to be collected.
+    fn drop_interp(&self) {
+        debug_assert!(self.with_mut(|interp| interp.free_list.len() == interp.nodes.len()));
         // Note: free the parse arena eagerly. `bun_alloc::Arena` is
         // a `MimallocArena` (a full `mi_heap_t`): every shell parse pulls
         // several fresh 64 KiB pages, and with `MI_DEBUG=3` each page-init
@@ -1344,58 +1319,35 @@ impl Interpreter {
         // shell-load.test.ts fixture (30 000 back-to-back `$\`...\`` calls)
         // those pages are held until JSC finalizes the wrapper, so RSS grows
         // ~220 KiB per pending interpreter and >50 % of CPU is spent
-        // re-scanning freshly-mmap'd zero pages. Resetting here returns the
+        // re-scanning freshly-mmap'd zero pages. Dropping it here returns the
         // pages to mimalloc's pool immediately so subsequent parses reuse them
         // (`memid.initially_zero == false` → the expensive scan is skipped)
-        // and memory stays flat. The new heap created by `reset()` allocates
-        // no pages until first use, so the per-interpreter footprint left for
-        // the finalizer is just the bare `mi_heap_t`. `script_ast` is cleared
-        // first because every node it references lives in the arena being
-        // destroyed; nothing dereferences it after this point (the only
-        // remaining reader is `memory_cost()`, which queries
-        // `__arena.allocated_bytes()` and never touches the AST).
-        self.args.with_mut(|a| {
-            a.script_ast = ast::Script { stmts: &[] };
-            a.__arena.reset();
-        });
+        // and memory stays flat.
+        *self.interp.borrow_mut() = None;
     }
+}
 
-    pub(crate) fn get_buffered_stdout(
-        &self,
-        global_this: &crate::jsc::JSGlobalObject,
-    ) -> bun_jsc::JsResult<crate::jsc::JSValue> {
-        io_to_js_value(
-            global_this,
-            self.root_shell.with_mut(|rs| rs.buffered_stdout()),
-        )
+impl Interpreter<'_> {
+    fn take_buffered_output(&mut self) -> [Vec<u8>; 2] {
+        let (io, env) = (&self.root_io, &mut self.envs.root);
+        [
+            (&io.stdout, &mut env.buffered_stdout),
+            (&io.stderr, &mut env.buffered_stderr),
+        ]
+        .map(|(out, buffered)| match out {
+            crate::shell::io::OutKind::Fd(writer) => {
+                writer.captured.as_ref().map(Cell::take).unwrap_or_default()
+            }
+            _ => core::mem::take(buffered),
+        })
     }
+}
 
-    pub(crate) fn get_buffered_stderr(
-        &self,
-        global_this: &crate::jsc::JSGlobalObject,
-    ) -> bun_jsc::JsResult<crate::jsc::JSValue> {
-        io_to_js_value(
-            global_this,
-            self.root_shell.with_mut(|rs| rs.buffered_stderr()),
-        )
-    }
-
-    /// Appends the value of `$N` to
-    /// `out`. Takes the relevant interpreter fields by-part so callers can
-    /// split-borrow alongside the node arena.
-    ///
-    /// # Safety
-    /// `command_ctx` must be null or point to a live `ContextData` that
-    /// outlives this call.
-    pub(crate) fn append_var_argv(
-        out: &mut Vec<u8>,
-        original_int: u8,
-        event_loop: EventLoopHandle,
-        command_ctx: *mut bun_options_types::context::ContextData,
-        vm_args_utf8: &mut Vec<bun_core::Utf8Bytes<'static>>,
-    ) {
+impl VarArgv {
+    /// Appends the value of `$N` to `out`.
+    pub(crate) fn append(&mut self, out: &mut Vec<u8>, original_int: u8) {
         let mut int = original_int;
-        match event_loop {
+        match self.event_loop {
             EventLoopHandle::Js { .. } => {
                 if int == 0 {
                     if let Ok(p) = bun_core::self_exe_path() {
@@ -1405,7 +1357,8 @@ impl Interpreter {
                 }
                 int -= 1;
 
-                let vm_ptr = event_loop
+                let vm_ptr = self
+                    .event_loop
                     .bun_vm()
                     .cast::<bun_jsc::virtual_machine::VirtualMachine>();
                 if vm_ptr.is_null() {
@@ -1427,14 +1380,14 @@ impl Interpreter {
                     if int as usize >= argv.len() {
                         return;
                     }
-                    if vm_args_utf8.len() != argv.len() {
-                        vm_args_utf8.reserve(argv.len());
+                    if self.vm_args_utf8.len() != argv.len() {
+                        self.vm_args_utf8.reserve(argv.len());
                         for arg in argv {
-                            vm_args_utf8
+                            self.vm_args_utf8
                                 .push(crate::node::process::worker_option_string(*arg).into_utf8());
                         }
                     }
-                    out.extend_from_slice(vm_args_utf8[int as usize].slice());
+                    out.extend_from_slice(self.vm_args_utf8[int as usize].slice());
                     return;
                 }
 
@@ -1443,12 +1396,11 @@ impl Interpreter {
                 }
             }
             EventLoopHandle::Mini(_) => {
-                if command_ctx.is_null() {
+                if self.command_ctx.is_null() {
                     return;
                 }
-                // SAFETY: `command_ctx` is the process-global `ContextData`
-                // (see `init`); it outlives the interpreter.
-                let ctx = unsafe { &*command_ctx };
+                // SAFETY: derived from the `ctx` argument of `init_and_run_impl`, which outlives the interpreter.
+                let ctx = unsafe { &*self.command_ctx };
                 if int as usize > ctx.passthrough.len() {
                     return;
                 }
@@ -1464,34 +1416,22 @@ impl Interpreter {
     }
 }
 
-impl Drop for Interpreter {
+impl Drop for ShellInterpreter {
     fn drop(&mut self) {
         log!(
             "Interpreter(0x{:x}) drop",
             std::ptr::from_ref(self) as usize
         );
-        // `Cmd` has no `Drop`.
-        if self.free_list.get().len() != self.nodes.get().len() {
-            let node_count = self.nodes.get().len();
-            for i in 0..node_count {
-                let id = NodeId(i as u32);
-                if matches!(self.nodes.get()[id.idx()].kind(), StateKind::Cmd) {
-                    Cmd::deinit_from_finalizer(self, id);
+        if let Some(interp) = self.interp.get_mut()
+            && interp.free_list.len() != interp.nodes.len()
+        {
+            for node in &mut interp.nodes {
+                if let Node::Cmd(cmd) = node {
+                    cmd.deinit_from_finalizer();
                 }
             }
         }
     }
-}
-
-/// Moves the captured stdout/stderr
-/// `Vec<u8>` into a JS `Buffer` (ownership transfers to JSC's deallocator)
-/// and resets the source to empty.
-fn io_to_js_value(
-    global_this: &crate::jsc::JSGlobalObject,
-    buf: *mut Vec<u8>,
-) -> bun_jsc::JsResult<crate::jsc::JSValue> {
-    // SAFETY: `buf` points into a live `ShellExecEnv` (root or borrowed).
-    crate::jsc::JSValue::create_buffer(global_this, core::mem::take(unsafe { &mut *buf }))
 }
 
 /// On the mini event
@@ -1518,181 +1458,102 @@ pub(crate) fn throw_shell_err(
 // ────────────────────────────────────────────────────────────────────────────
 
 /// Shell execution environment (env vars, cwd, captured stdout/stderr).
-pub(crate) struct ShellExecEnv {
-    pub(crate) _buffered_stdout: Bufio,
-    pub(crate) _buffered_stderr: Bufio,
-    pub(crate) shell_env: EnvMap,
-    pub(crate) cmd_local_env: EnvMap,
-    pub(crate) export_env: EnvMap,
-    pub(crate) __prev_cwd: Vec<u8>,
-    pub(crate) __cwd: Vec<u8>,
+pub(crate) struct ShellExecEnv<'a> {
+    pub(crate) buffered_stdout: Vec<u8>,
+    pub(crate) buffered_stderr: Vec<u8>,
+    pub(crate) shell_env: EnvMap<'a>,
+    pub(crate) cmd_local_env: EnvMap<'a>,
+    pub(crate) export_env: EnvMap<'a>,
+    __prev_cwd: RefPtr<RefCountedStr>,
+    __cwd: RefPtr<RefCountedStr>,
     pub(crate) cwd_fd: OwnedFd,
 }
 
-pub(crate) enum Bufio {
-    Owned(Vec<u8>),
-    Borrowed(*mut Vec<u8>),
+/// Index into [`ShellExecEnvs`]: the id of the node that owns the env.
+#[derive(Clone, Copy)]
+pub(crate) struct EnvId(NodeId);
+
+impl EnvId {
+    pub(crate) const ROOT: EnvId = EnvId(NodeId::INTERPRETER);
 }
 
-impl Default for Bufio {
-    fn default() -> Self {
-        Bufio::Owned(Vec::<u8>::default())
+pub(crate) struct ShellExecEnvs<'a> {
+    owned: Vec<Option<Box<ShellExecEnv<'a>>>>,
+    root: ShellExecEnv<'a>,
+}
+
+impl<'a> ShellExecEnvs<'a> {
+    /// `free_node(owner)` drops the env.
+    pub(crate) fn insert(&mut self, owner: NodeId, env: Box<ShellExecEnv<'a>>) -> EnvId {
+        if self.owned.len() <= owner.idx() {
+            self.owned.resize_with(owner.idx() + 1, || None);
+        }
+        self.owned[owner.idx()] = Some(env);
+        EnvId(owner)
     }
-}
 
-impl Bufio {
-    pub(crate) fn memory_cost(&self) -> usize {
-        match self {
-            Bufio::Owned(o) => o.memory_cost(),
-            // SAFETY: borrowed buffer points into a live parent `ShellExecEnv`
-            // (set by `dupe_for_subshell`); the parent outlives the child.
-            Bufio::Borrowed(b) => unsafe { (**b).memory_cost() },
+    pub(crate) fn remove(&mut self, owner: NodeId) {
+        if let Some(env) = self.owned.get_mut(owner.idx()) {
+            *env = None;
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum ShellExecEnvKind {
-    #[default]
-    Normal,
-    CmdSubst,
-    Subshell,
-    Pipeline,
+impl<'a> core::ops::Index<EnvId> for ShellExecEnvs<'a> {
+    type Output = ShellExecEnv<'a>;
+
+    fn index(&self, EnvId(owner): EnvId) -> &Self::Output {
+        if owner == NodeId::INTERPRETER {
+            return &self.root;
+        }
+        self.owned[owner.idx()]
+            .as_ref()
+            .expect("env outlives its nodes")
+    }
 }
 
-impl ShellExecEnv {
-    fn empty() -> ShellExecEnv {
-        ShellExecEnv {
-            _buffered_stdout: Bufio::default(),
-            _buffered_stderr: Bufio::default(),
-            shell_env: EnvMap::init(),
-            cmd_local_env: EnvMap::init(),
-            export_env: EnvMap::init(),
-            __prev_cwd: Vec::new(),
-            __cwd: Vec::new(),
-            cwd_fd: OwnedFd(Fd::INVALID),
+impl core::ops::IndexMut<EnvId> for ShellExecEnvs<'_> {
+    fn index_mut(&mut self, EnvId(owner): EnvId) -> &mut Self::Output {
+        if owner == NodeId::INTERPRETER {
+            return &mut self.root;
         }
+        self.owned[owner.idx()]
+            .as_mut()
+            .expect("env outlives its nodes")
     }
+}
 
+impl<'a> ShellExecEnv<'a> {
     pub(crate) fn memory_cost(&self) -> usize {
         let mut size = core::mem::size_of::<ShellExecEnv>();
         size += self.shell_env.memory_cost();
         size += self.cmd_local_env.memory_cost();
         size += self.export_env.memory_cost();
-        size += self.__cwd.capacity();
-        size += self.__prev_cwd.capacity();
-        size += self._buffered_stderr.memory_cost();
-        size += self._buffered_stdout.memory_cost();
+        size += self.cwd().len();
+        size += self.prev_cwd().len();
+        size += self.buffered_stderr.memory_cost();
+        size += self.buffered_stdout.memory_cost();
         size
     }
 
     #[inline]
     pub(crate) fn cwd(&self) -> &[u8] {
-        if self.__cwd.is_empty() {
-            return b"";
-        }
-        &self.__cwd[..self.__cwd.len().saturating_sub(1)]
+        self.__cwd.byte_slice()
     }
 
     #[inline]
     pub(crate) fn prev_cwd(&self) -> &[u8] {
-        if self.__prev_cwd.is_empty() {
-            return b"";
-        }
-        &self.__prev_cwd[..self.__prev_cwd.len().saturating_sub(1)]
-    }
-
-    pub(crate) fn buffered_stdout(&mut self) -> *mut Vec<u8> {
-        // Return the raw `*mut` directly — no `&mut Vec<u8>` is materialised,
-        // so the `Bufio::Borrowed` aliasing concern (which forces
-        // [`buffered_stdout_mut`] to be `unsafe fn`) does not apply here. The
-        // dereference obligation is on whoever later writes through it.
-        match &mut self._buffered_stdout {
-            Bufio::Owned(o) => std::ptr::from_mut(o),
-            Bufio::Borrowed(b) => *b,
-        }
-    }
-
-    pub(crate) fn buffered_stderr(&mut self) -> *mut Vec<u8> {
-        match &mut self._buffered_stderr {
-            Bufio::Owned(o) => std::ptr::from_mut(o),
-            Bufio::Borrowed(b) => *b,
-        }
-    }
-
-    /// Mutably borrow the captured-stdout buffer (owned, or the parent env's
-    /// buffer for subshell/pipeline children — see `Bufio`).
-    ///
-    /// # Safety
-    /// In the `Bufio::Borrowed` arm the returned `&mut Vec<u8>` aliases the
-    /// PARENT `ShellExecEnv`'s buffer. Caller must ensure no other
-    /// `&`/`&mut` to that buffer is live (including via a `&mut` of the
-    /// parent env). The shell trampoline mutates one node at a time so this
-    /// holds in practice, but `&mut self` alone does not encode it — hence
-    /// `unsafe fn`. The parent env strictly outlives this child (parents
-    /// `deinit` after children), so the pointer is never dangling.
-    #[inline]
-    pub(crate) unsafe fn buffered_stdout_mut(&mut self) -> &mut Vec<u8> {
-        match &mut self._buffered_stdout {
-            Bufio::Owned(o) => o,
-            // SAFETY: caller contract.
-            Bufio::Borrowed(b) => unsafe { &mut **b },
-        }
-    }
-
-    /// See [`buffered_stdout_mut`].
-    ///
-    /// # Safety
-    /// See [`buffered_stdout_mut`].
-    #[inline]
-    pub(crate) unsafe fn buffered_stderr_mut(&mut self) -> &mut Vec<u8> {
-        match &mut self._buffered_stderr {
-            Bufio::Owned(o) => o,
-            // SAFETY: caller contract; see `buffered_stdout_mut`.
-            Bufio::Borrowed(b) => unsafe { &mut **b },
-        }
+        self.__prev_cwd.byte_slice()
     }
 
     /// Heap-allocates a
     /// fresh env for a subshell/pipeline child: dups `cwd_fd`, clones
-    /// `shell_env`/`export_env`, gives it a fresh empty `cmd_local_env`, and
-    /// borrows or owns buffered stdout/stderr per `kind` (subshell/pipeline
-    /// borrow the parent's buffers so output bubbles up; cmd-subst owns).
-    pub(crate) fn dupe_for_subshell(
-        &mut self,
-        io: &IO,
-        kind: ShellExecEnvKind,
-    ) -> bun_sys::Result<AliasableBox<ShellExecEnv>> {
-        use crate::shell::io::OutKind;
-
+    /// `shell_env`/`export_env`, and gives it a fresh empty `cmd_local_env`.
+    pub(crate) fn dupe_for_subshell(&self) -> bun_sys::Result<Box<Self>> {
         let cwd_fd = OwnedFd(bun_sys::dup(self.cwd_fd.fd())?);
-
-        // For `.fd` with a captured
-        // buffer, borrow that; for `.ignore`, own a fresh one; for `.pipe`,
-        // own when normal/cmd_subst, borrow parent's when subshell/pipeline.
-        let bufio_for = |out: &OutKind, parent_buf: *mut Vec<u8>| -> Bufio {
-            match out {
-                OutKind::Fd(f) => match f.captured {
-                    Some(cap) => Bufio::Borrowed(cap),
-                    None => Bufio::Owned(Vec::<u8>::default()),
-                },
-                OutKind::Ignore => Bufio::Owned(Vec::<u8>::default()),
-                OutKind::Pipe => match kind {
-                    ShellExecEnvKind::Normal | ShellExecEnvKind::CmdSubst => {
-                        Bufio::Owned(Vec::<u8>::default())
-                    }
-                    ShellExecEnvKind::Subshell | ShellExecEnvKind::Pipeline => {
-                        Bufio::Borrowed(parent_buf)
-                    }
-                },
-            }
-        };
-        let stdout = bufio_for(&io.stdout, self.buffered_stdout());
-        let stderr = bufio_for(&io.stderr, self.buffered_stderr());
-
-        Ok(AliasableBox::new(ShellExecEnv {
-            _buffered_stdout: stdout,
-            _buffered_stderr: stderr,
+        Ok(Box::new(ShellExecEnv {
+            buffered_stdout: Vec::new(),
+            buffered_stderr: Vec::new(),
             shell_env: self.shell_env.clone(),
             cmd_local_env: EnvMap::init(),
             export_env: self.export_env.clone(),
@@ -1705,8 +1566,7 @@ impl ShellExecEnv {
     /// `cd -`.
     #[inline]
     pub(crate) fn change_prev_cwd(&mut self) -> bun_sys::Result<()> {
-        let prev = bun_paths::Path::from(self.prev_cwd());
-        self.change_cwd_impl(&prev, false)
+        self.change_cwd_impl(self.__prev_cwd.clone().byte_slice(), false)
     }
 
     /// Thin `in_init = false` wrapper. Accepts the un-terminated slice and
@@ -1754,28 +1614,18 @@ impl ShellExecEnv {
             0,
         )?);
 
-        self.__prev_cwd.clear();
-        self.__prev_cwd.extend_from_slice(&self.__cwd[..]);
-
-        self.__cwd.clear();
-        // include trailing NUL.
-        self.__cwd.extend_from_slice(new_cwd_z.as_bytes_with_nul());
-
-        debug_assert_eq!(*self.__cwd.last().unwrap(), 0);
-        debug_assert_eq!(*self.__prev_cwd.last().unwrap(), 0);
+        let cwd = RefCountedStr::init(new_cwd_z.as_bytes().into());
+        self.__prev_cwd = core::mem::replace(&mut self.__cwd, cwd);
 
         // Only `OLDPWD` is gated on `!in_init`;
         // `PWD` is written unconditionally so the very first env (built during
         // `init()` with `in_init = true`) still exports the resolved cwd.
-        // `init_slice` erases the borrow of `self`, so it goes before `&mut self.export_env`.
-        use crate::shell::env_str::EnvStr;
         if !in_init {
-            let oldpwd = EnvStr::init_slice(self.prev_cwd());
-            self.export_env
-                .insert(EnvStr::init_slice(b"OLDPWD"), oldpwd);
+            let oldpwd = EnvStr::Refcounted(self.__prev_cwd.clone());
+            self.export_env.insert(EnvStr::Slice(b"OLDPWD"), oldpwd);
         }
-        let pwd = EnvStr::init_slice(self.cwd());
-        self.export_env.insert(EnvStr::init_slice(b"PWD"), pwd);
+        let pwd = EnvStr::Refcounted(self.__cwd.clone());
+        self.export_env.insert(EnvStr::Slice(b"PWD"), pwd);
 
         Ok(())
     }
@@ -1784,8 +1634,8 @@ impl ShellExecEnv {
     /// assignment appeared (`FOO=1 cmd` → cmd-local, bare `FOO=1` → shell).
     pub(crate) fn assign_var(
         &mut self,
-        label: crate::shell::env_str::EnvStr,
-        value: crate::shell::env_str::EnvStr,
+        label: EnvStr<'a>,
+        value: EnvStr<'a>,
         assign_ctx: AssignCtx,
     ) {
         match assign_ctx {
@@ -1818,11 +1668,14 @@ impl ShellExecEnv {
 // ShellArgs (AST + arena)
 // ────────────────────────────────────────────────────────────────────────────
 
-pub(crate) struct ShellArgs {
+/// Self-referential: boxed for a stable address.
+pub(crate) struct ShellArgs<'a>(AliasableBox<ShellArgsInner<'a>>);
+
+struct ShellArgsInner<'a> {
+    /// Root AST node. Borrows from `__arena`, so it is set after boxing.
+    script_ast: Cell<ast::Script<'a>>,
     /// Arena owning the parsed AST nodes, tokens, and string pool.
-    pub(crate) __arena: bun_alloc::Arena,
-    /// Root AST node. State nodes hold `*const ast::*` into this arena.
-    pub(crate) script_ast: ast::Script,
+    __arena: bun_alloc::Arena,
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1918,9 +1771,7 @@ impl OwnedFd {
 impl Drop for OwnedFd {
     fn drop(&mut self) {
         use bun_sys::FdExt;
-        if self.0.is_valid() {
-            let _ = self.0.close_allowing_bad_file_descriptor(None);
-        }
+        let _ = self.0.close_allowing_bad_file_descriptor(None);
     }
 }
 
@@ -2087,9 +1938,9 @@ pub(crate) struct ShellTask {
     /// interpreter state a JS wrapper may own.
     pub(super) poster: Option<bun_jsc::ConcurrentPoster>,
     keep_alive: bun_io::KeepAlive,
-    /// Does not finish before its tasks have reported.
-    pub(super) interp: *mut Interpreter,
-    /// Intrusive node for the worker→main bounce.
+    /// Live when the task runs: the interpreter does not finish before its tasks have reported.
+    pub(super) interp: ShellInterpreterPtr,
+    /// Intrusive queue node for posting the task from the worker to the main thread.
     pub(crate) concurrent_task: bun_event_loop::EventLoopTask,
 }
 
@@ -2131,7 +1982,7 @@ impl ShellTask {
             )),
             event_loop: interp.event_loop.as_event_loop_ctx(),
             keep_alive: Default::default(),
-            interp: interp.as_ctx_ptr(),
+            interp: interp.owner(),
             concurrent_task: Default::default(),
         }
     }
@@ -2154,7 +2005,7 @@ impl ShellTask {
 pub(crate) trait ShellWork: Send + 'static {
     const TAG: bun_event_loop::TaskTag;
     fn run_from_thread_pool(&mut self, task: &ShellTask);
-    fn run_from_main_thread(&mut self, interp: &Interpreter) -> Yield;
+    fn run_from_main_thread(&mut self, interp: &mut Interpreter) -> Yield;
 }
 
 /// Owned by the pool, then by the queue of the interpreter's loop.
@@ -2211,9 +2062,9 @@ impl<W: ShellWork> bun_event_loop::BoxedTask for PoolTask<W> {
 impl<W: ShellWork> MiniTask for PoolTask<W> {
     fn run_from_main_thread(mut self: Box<Self>) {
         log!("ShellTask runFromJS");
-        // SAFETY: see the field; this is its thread.
-        let interp = unsafe { &*self.task.interp };
-        let next = self.work.run_from_main_thread(interp);
+        // SAFETY: the interpreter is live (see `ShellTask::interp`), and this runs on its thread.
+        let interp = unsafe { self.task.interp.get() };
+        let next = interp.with_mut(|interp| self.work.run_from_main_thread(interp));
         drop(self);
         next.run(interp);
     }
@@ -2234,7 +2085,7 @@ pub(crate) fn create_shell_interpreter<'a>(
     resolve: JsLocal<'a>,
     reject: JsLocal<'a>,
     parsed_shell_script: JsLocal<'a>,
-) -> crate::jsc::JsResult<JsWrapper<'a, Interpreter>> {
+) -> crate::jsc::JsResult<JsWrapper<'a, ShellInterpreter>> {
     use crate::shell::parsed_shell_script::{self, ParsedShellScript};
 
     let global = cx.global();
@@ -2256,12 +2107,12 @@ pub(crate) fn create_shell_interpreter<'a>(
     // bun_vm() returns the live thread-local VM for a Bun-owned global; that
     // pointer is the live `jsc::EventLoop` `EventLoopHandle::init` expects.
     let event_loop = EventLoopHandle::init(global.bun_vm().event_loop_ptr());
-    let mut interpreter = match Interpreter::init(
+    let mut interpreter = match ShellInterpreter::init(
         // command_ctx — unused on the JS event-loop path.
         core::ptr::null_mut(),
         event_loop,
         shargs,
-        export_env,
+        export_env.unwrap_or_else(EnvMap::init),
         cwd_slice.as_ref().map(|c| c.slice()),
     ) {
         ShellResult::Ok(i) => i,
@@ -2272,7 +2123,7 @@ pub(crate) fn create_shell_interpreter<'a>(
         }
     };
 
-    interpreter.update_flags(|f| f.set_quiet(quiet));
+    interpreter.quiet = quiet;
     interpreter.global_this = Some(global.into());
     interpreter.estimated_size_for_gc = interpreter.memory_cost();
 
@@ -2284,7 +2135,7 @@ pub(crate) fn create_shell_interpreter<'a>(
     if let Some(jsobjs) = parsed_shell_script::js::jsobjs_get_cached(parsed_shell_script_js) {
         js::jsobjs_set_cached(js_value, global, jsobjs);
     }
-    let interp = Interpreter::wrapped_by(this_value);
+    let interp = ShellInterpreter::wrapped_by(this_value);
     this_value.set_js_ref_weak();
     interp.keep_alive.ref_(global.bun_vm().loop_ctx());
     bun_analytics::features::shell.fetch_add(1, Ordering::Relaxed);

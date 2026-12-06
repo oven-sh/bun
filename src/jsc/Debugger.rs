@@ -340,7 +340,10 @@ impl Debugger {
             std::thread::Builder::new()
                 .name("Debugger".to_string())
                 .stack_size(16 * 1024 * 1024)
-                .spawn(move || Debugger::start_js_debugger_thread(env_map, init))
+                .spawn(move || {
+                    bun_ast::Log::default()
+                        .with_static(|log| Debugger::start_js_debugger_thread(log, env_map, init))
+                })
                 .map_err(|_| crate::CrateError::ThreadSpawnFailed)?;
             // The `JoinHandle` is dropped here, detaching the thread.
         }
@@ -361,7 +364,11 @@ impl Debugger {
     /// its environment setup: `Transpiler::configure_defines` is not run here.
     /// It would reload the `.env` files and JSON-parse `NODE_ENV`, and its
     /// failure (say a stray `\r` in `NODE_ENV`) would abort the debuggee.
-    fn start_js_debugger_thread(env_map: bun_dotenv::Map, init: DebuggerThreadInit) {
+    fn start_js_debugger_thread(
+        log: &'static bun_ast::Log,
+        env_map: bun_dotenv::Map,
+        init: DebuggerThreadInit,
+    ) -> ! {
         // This thread serves the inspector up to (and during) `process.exit()`,
         // so it's never joined and its VM is never torn down.
         bun_core::asan::disable_leak_checks_on_current_thread();
@@ -369,14 +376,13 @@ impl Debugger {
         bun_core::scoped_log!(debugger, "startJSDebuggerThread");
         jsc::mark_binding();
 
-        let mut log = bun_ast::Log::default();
         let mut env_loader = bun_dotenv::Loader::init_with_map(env_map);
         let options = crate::virtual_machine::InitOptions {
             env_loader: Some(core::ptr::NonNull::from(&mut env_loader)),
             is_main_thread: false,
             ..Default::default()
         };
-        let vm = VirtualMachine::init(&raw mut log, options)
+        let vm = VirtualMachine::init(log, options)
             .unwrap_or_else(|_| panic!("Failed to create Debugger VM"));
         vm.event_loop().ensure_waker();
 
@@ -414,12 +420,10 @@ impl Debugger {
 
         let _ = this.global().handle_rejected_promises();
 
-        if let Some(log) = this.log_ref() {
-            if !log.msgs.is_empty() {
-                let _ = log.print(bun_core::Output::error_writer());
-                bun_core::pretty_errorln!("\n");
-                bun_core::Output::flush();
-            }
+        if !this.log.msgs.is_empty() {
+            let _ = this.log.print(bun_core::Output::error_writer());
+            bun_core::pretty_errorln!("\n");
+            bun_core::Output::flush();
         }
 
         bun_core::scoped_log!(debugger, "wake");
@@ -427,9 +431,6 @@ impl Debugger {
         bun_threading::Futex::wake(&FUTEX_ATOMIC, 1);
 
         debuggee.wake();
-        // `vm.event_loop` may have flipped between `regular_event_loop` and
-        // `macro_event_loop` inside the re-entrant JS above;
-        // `event_loop()` re-reads the slot.
         this.event_loop().tick();
         debuggee.wake();
 

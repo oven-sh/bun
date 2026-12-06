@@ -244,8 +244,8 @@ fn start_program(vm: &VirtualMachine) -> Result<LintVm, Vec<u8>> {
     }
 }
 
-/// Creates a VM for this thread. `log` outlives it.
-fn start_vm(log: *mut bun_ast::Log) -> Result<(), Vec<u8>> {
+/// Creates a VM for this thread.
+fn start_vm(log: &'static bun_ast::Log) -> Result<(), Vec<u8>> {
     bun_core::scoped_log!(lint_js, "a VM begins");
     let failed = |what: &str| {
         [
@@ -306,10 +306,12 @@ impl Vm for ThreadVm {
             let mut call = Call { content, serve };
             state.call.set(Some(NonNull::from(&mut call).cast()));
             let _call_guard = CallGuard(state, global);
-            let _scope = vm.enter_event_loop_scope();
             let kind = JSValue::js_number_from_int32(kind as i32);
-            let result = (state.handle.get().call(global, JSValue::UNDEFINED, &[kind]))
-                .map_err(|error| message_of(global, global.take_exception(error)))?;
+            let result = {
+                let _scope = vm.enter_event_loop_scope();
+                (state.handle.get().call(global, JSValue::UNDEFINED, &[kind]))
+                    .map_err(|error| message_of(global, global.take_exception(error)))?
+            };
             let mut returned = result;
             if let Some(promise) = result.as_any_promise() {
                 // Like `wait_for_promise`, but gives up on a promise that nothing can settle anymore. Node.js exits in
@@ -454,7 +456,7 @@ impl Start {
     }
 
     /// As [`start_vm`].
-    fn start_vm(&self, log: *mut bun_ast::Log) -> Result<(), Vec<u8>> {
+    fn start_vm(&self, log: &'static bun_ast::Log) -> Result<(), Vec<u8>> {
         let mut first = None;
         self.initialize.call_once(|| {
             // A no-op if a regular expression in a config has already started JSC (`bun_yarr`).
@@ -927,7 +929,10 @@ impl Crew {
             // thread creates its own VM and is done with it before `end_all` returns.
             std::thread::Builder::new()
                 .stack_size(bun_sema_driver::WORKER_STACK_SIZE as usize)
-                .spawn(move || Crew::run_member(&for_thread, at))
+                .spawn(move || {
+                    bun_ast::Log::default()
+                        .with_static(|log| Crew::run_member(&for_thread, at, log))
+                })
                 .map_err(|_| b"Could not start a thread for the plugins.".to_vec())?;
             if state.all.is_empty() {
                 state.memory.begin(crew.demand.left());
@@ -1014,11 +1019,10 @@ impl Crew {
 
     /// The thread function of the member `at`. The thread is never joined: once it's done with its VM it waits until
     /// the process exits.
-    fn run_member(crew: &Arc<Crew>, at: usize) -> ! {
+    fn run_member(crew: &Arc<Crew>, at: usize, log: &'static bun_ast::Log) -> ! {
         name_this_thread(at);
         bun_sema_driver::run_regions_inline_on_this_thread();
-        let mut log = bun_ast::Log::default();
-        let failure = crew.start.start_vm(&raw mut log).err();
+        let failure = crew.start.start_vm(log).err();
         {
             let mut state = crew.state.lock();
             state.all[at].thread = Some(std::thread::current().id());
@@ -1068,9 +1072,9 @@ impl Crew {
                 }
             }
         }
-        // This frame never returns, and a VM that `end_vm` kept still points at `log`.
+        // This frame never returns, and a VM that `end_vm` did not free still borrows the log.
         if !VirtualMachine::is_loaded() {
-            drop(log);
+            log.clear_and_free();
         }
         wait_for_exit()
     }

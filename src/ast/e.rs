@@ -957,29 +957,20 @@ const _: () = assert!(core::mem::offset_of!(PropertyJSON, value) == 16);
 
 /// Where a [`JsonTape`]'s buffers (and, in arena mode, the tape itself) live.
 #[derive(Clone, Copy)]
-pub enum TapeAlloc {
+pub enum TapeAlloc<'a> {
     Global,
-    Arena(core::ptr::NonNull<Bump>),
+    Arena(&'a Bump),
 }
 
-// SAFETY: an arena tape is built and read on the thread that owns the arena.
-unsafe impl Send for TapeAlloc {}
-// SAFETY: see the `Send` impl.
-unsafe impl Sync for TapeAlloc {}
-
 // SAFETY: both arms forward to allocators that uphold the `Allocator` contract.
-unsafe impl core::alloc::Allocator for TapeAlloc {
+unsafe impl core::alloc::Allocator for TapeAlloc<'_> {
     fn allocate(
         &self,
         layout: core::alloc::Layout,
     ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
         match self {
             TapeAlloc::Global => core::alloc::Allocator::allocate(&std::alloc::Global, layout),
-            TapeAlloc::Arena(a) => {
-                // SAFETY: the arena outlives the tape (the type's contract).
-                let arena: &Bump = unsafe { a.as_ref() };
-                core::alloc::Allocator::allocate(&arena, layout)
-            }
+            TapeAlloc::Arena(arena) => core::alloc::Allocator::allocate(arena, layout),
         }
     }
 
@@ -989,12 +980,10 @@ unsafe impl core::alloc::Allocator for TapeAlloc {
             TapeAlloc::Global => unsafe {
                 core::alloc::Allocator::deallocate(&std::alloc::Global, ptr, layout)
             },
-            TapeAlloc::Arena(a) => {
-                // SAFETY: the arena outlives the tape (the type's contract).
-                let arena: &Bump = unsafe { a.as_ref() };
-                // SAFETY: forwarding the caller's contract to the arena.
-                unsafe { core::alloc::Allocator::deallocate(&arena, ptr, layout) }
-            }
+            // SAFETY: forwarding the caller's contract to the arena.
+            TapeAlloc::Arena(arena) => unsafe {
+                core::alloc::Allocator::deallocate(arena, ptr, layout)
+            },
         }
     }
 }
@@ -1011,23 +1000,23 @@ pub enum StrEncoding {
 }
 
 /// Everything one parsed JSON document allocates that does not borrow the source.
-pub struct JsonTape {
-    props: Vec<PropertyJSON, TapeAlloc>,
-    items: Vec<JsonValue, TapeAlloc>,
-    prop_value_locs: Vec<crate::Loc, TapeAlloc>,
-    item_locs: Vec<crate::Loc, TapeAlloc>,
-    str_chunks: Vec<Vec<u8, TapeAlloc>, TapeAlloc>,
+pub struct JsonTape<'a> {
+    props: Vec<PropertyJSON, TapeAlloc<'a>>,
+    items: Vec<JsonValue, TapeAlloc<'a>>,
+    prop_value_locs: Vec<crate::Loc, TapeAlloc<'a>>,
+    item_locs: Vec<crate::Loc, TapeAlloc<'a>>,
+    str_chunks: Vec<Vec<u8, TapeAlloc<'a>>, TapeAlloc<'a>>,
     pub encoding: StrEncoding,
 }
 
-impl JsonTape {
+impl<'a> JsonTape<'a> {
     const STR_CHUNK: usize = 4096;
 
-    pub fn empty() -> JsonTape {
+    pub fn empty() -> Self {
         Self::empty_in(TapeAlloc::Global)
     }
 
-    pub fn empty_in(alloc: TapeAlloc) -> JsonTape {
+    pub fn empty_in(alloc: TapeAlloc<'a>) -> Self {
         JsonTape {
             props: Vec::new_in(alloc),
             items: Vec::new_in(alloc),
@@ -1055,12 +1044,12 @@ impl JsonTape {
     /// Build the pointer with this rather than a bare `NonNull::from`, so the
     /// borrow it is derived from cannot silently be the wrong one.
     #[inline]
-    pub fn root_ptr(&mut self) -> core::ptr::NonNull<JsonTape> {
+    pub fn root_ptr(&mut self) -> core::ptr::NonNull<Self> {
         core::ptr::NonNull::from(self)
     }
 
     #[inline]
-    fn alloc(&self) -> TapeAlloc {
+    fn alloc(&self) -> TapeAlloc<'a> {
         *self.props.allocator()
     }
 
@@ -1094,7 +1083,7 @@ impl JsonTape {
             .is_some_and(|c| c.capacity() - c.len() >= len);
         if !fits {
             let cap = len.max(Self::STR_CHUNK);
-            let chunk: Vec<u8, TapeAlloc> = Vec::with_capacity_in(cap, self.alloc());
+            let chunk = Vec::with_capacity_in(cap, self.alloc());
             self.str_chunks.push(chunk);
         }
         let chunk = self.str_chunks.last_mut().expect("chunk pushed above");
@@ -1146,7 +1135,7 @@ impl JsonTape {
 /// `Data::EObjectJSON`: a `(first, count)` span of the document's property-row tape.
 #[repr(C)]
 pub struct ObjectJSON {
-    tape: core::ptr::NonNull<JsonTape>,
+    tape: core::ptr::NonNull<JsonTape<'static>>,
     first: u32,
     count: u32,
     pub close_brace_loc: crate::Loc,
@@ -1173,16 +1162,17 @@ impl ObjectJSON {
     /// (sibling properties, the enclosing object, later strings), and each of
     /// those writes would invalidate a reborrow-derived pointer, making every
     /// later [`properties`](Self::properties) read UB.
+    /// The tape's arena must not move while the node is read.
     #[inline]
     pub unsafe fn new(
-        tape: core::ptr::NonNull<JsonTape>,
+        tape: core::ptr::NonNull<JsonTape<'_>>,
         first: u32,
         count: u32,
         is_single_line: bool,
         close_brace_loc: crate::Loc,
     ) -> Self {
         ObjectJSON {
-            tape,
+            tape: tape.cast(),
             first,
             count,
             close_brace_loc,
@@ -1192,7 +1182,7 @@ impl ObjectJSON {
 
     /// The tape this node's rows live on.
     #[inline]
-    pub fn tape(&self) -> &JsonTape {
+    pub fn tape(&self) -> &JsonTape<'_> {
         // SAFETY: per the constructor's contract the tape outlives this node.
         unsafe { self.tape.as_ref() }
     }
@@ -1235,7 +1225,7 @@ impl ObjectJSON {
 /// `Data::EArrayJSON`: a `(first, count)` span of the document's item tape.
 #[repr(C)]
 pub struct ArrayJSON {
-    tape: core::ptr::NonNull<JsonTape>,
+    tape: core::ptr::NonNull<JsonTape<'static>>,
     first: u32,
     count: u32,
     pub close_bracket_loc: crate::Loc,
@@ -1254,14 +1244,14 @@ impl ArrayJSON {
     /// Same provenance contract as [`ObjectJSON::new`].
     #[inline]
     pub unsafe fn new(
-        tape: core::ptr::NonNull<JsonTape>,
+        tape: core::ptr::NonNull<JsonTape<'_>>,
         first: u32,
         count: u32,
         is_single_line: bool,
         close_bracket_loc: crate::Loc,
     ) -> Self {
         ArrayJSON {
-            tape,
+            tape: tape.cast(),
             first,
             count,
             close_bracket_loc,
@@ -1271,7 +1261,7 @@ impl ArrayJSON {
 
     /// The tape this node's rows live on.
     #[inline]
-    pub fn tape(&self) -> &JsonTape {
+    pub fn tape(&self) -> &JsonTape<'_> {
         // SAFETY: see `ObjectJSON::properties`.
         unsafe { self.tape.as_ref() }
     }
@@ -1736,8 +1726,6 @@ impl EString {
         }
     }
     /// Ensure `data` is UTF-8 (transcode from UTF-16 rope if needed).
-    /// `lexer.rs::to_utf8_e_string` only ever calls this on a freshly-decoded
-    /// non-rope string; the heavy rope-walk path is in the gated impl below.
     pub fn to_utf8(&mut self, bump: &Bump) -> Result<(), AllocError> {
         if !self.is_utf16 {
             return Ok(());
@@ -1881,10 +1869,8 @@ impl EString {
 }
 
 // ── EString surface ────────────────────────────────────────────────────────
-// Ordering / equality / const-literal / rope-mutation helpers.
+// Ordering / equality / rope-mutation helpers.
 impl EString {
-    pub const EMPTY: EString = EString::from_static(b"");
-
     pub fn is_identifier(&mut self, bump: &Bump) -> bool {
         if !self.is_utf8() {
             return crate::lexer_tables::is_identifier_utf16(self.slice16());
@@ -2448,7 +2434,7 @@ mod json_tape_tests {
     /// Mirrors `Parser`'s ownership: the tape is a heap allocation the parser
     /// holds as a `NonNull` and reaches only through that pointer, handing the
     /// same pointer to every node it builds.
-    struct TapeOwner(NonNull<JsonTape>);
+    struct TapeOwner(NonNull<JsonTape<'static>>);
 
     impl TapeOwner {
         fn new() -> Self {
@@ -2457,12 +2443,12 @@ mod json_tape_tests {
                     .expect("non-null"),
             )
         }
-        fn ptr(&self) -> NonNull<JsonTape> {
+        fn ptr(&self) -> NonNull<JsonTape<'static>> {
             self.0
         }
         /// `Parser::tape_mut` — a fresh reborrow of the root pointer per call.
         #[allow(clippy::mut_from_ref)]
-        fn get(&self) -> &mut JsonTape {
+        fn get(&self) -> &mut JsonTape<'static> {
             // SAFETY: sole owner; each call hands out one short-lived borrow.
             unsafe { &mut *self.0.as_ptr() }
         }
@@ -2563,7 +2549,9 @@ mod json_tape_tests {
         let tape_ptr = owner.root_ptr();
         // From here on reach the tape only through `tape_ptr`, as the parser does.
         // SAFETY: `tape_ptr` roots the tape; `owner` is untouched until it drops.
-        let tape = |p: NonNull<JsonTape>| -> &mut JsonTape { unsafe { &mut *p.as_ptr() } };
+        let tape = |p: NonNull<JsonTape<'static>>| -> &mut JsonTape<'static> {
+            unsafe { &mut *p.as_ptr() }
+        };
 
         let kb = tape(tape_ptr).alloc_str(b"b");
         let (first, count) = tape(tape_ptr).append_props(&[prop(kb, JsonValue::Null)], &[]);

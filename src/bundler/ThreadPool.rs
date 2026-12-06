@@ -27,7 +27,6 @@ use crate::BundleV2;
 use crate::options_impl::Target;
 use crate::parse_task::{ContentsOrFd, ParseTask, ParseTaskStage};
 use crate::transpiler::Transpiler;
-use bun_js_parser as js_ast;
 
 bun_core::declare_scope!(ThreadPool, visible);
 
@@ -279,7 +278,6 @@ pub struct Worker {
     /// `'static` stands for the borrow of `heap`.
     pub(crate) transpiler: Transpiler<'static>,
     other_transpiler: Option<Box<Transpiler<'static>>>,
-    pub(crate) macro_load_states: js_ast::Macro::MacroLoadStates,
 
     pub(crate) temporary_arena: bun_alloc::Arena,
     pub(crate) stmt_list: StmtList,
@@ -331,7 +329,6 @@ impl Drop for WorkerGuard {
 impl Drop for Worker {
     fn drop(&mut self) {
         bun_core::scoped_log!(ThreadPool, "Worker.drop()");
-        js_ast::Macro::collect_vm_garbage();
         WORKER_LIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -359,9 +356,10 @@ impl Worker {
         WORKER_LIVE_COUNT.fetch_add(1, Ordering::SeqCst);
         Output::Source::configure_thread();
         let heap = AliasableBox::new(ThreadLocalArena::new());
-        // SAFETY: `heap` is the last field to drop.
+        // SAFETY: `heap` is the last field to drop, so it outlives the transpilers that borrow the
+        // arena and the log allocated in it. A `Worker` is used by one thread at a time.
         let arena: &'static ThreadLocalArena = unsafe { &*heap.as_ptr() };
-        let log: *mut bun_ast::Log = arena.alloc(bun_ast::Log::init());
+        let log = arena.alloc(bun_ast::Log::init());
         // `'static` stands for the bundle's lifetime, here and in the transpilers made from `ctx`.
         let ctx = bun_ptr::BackRef::from(NonNull::from(ctx).cast::<BundleV2<'static>>());
 
@@ -369,7 +367,6 @@ impl Worker {
             ctx,
             transpiler: Transpiler::for_worker(ctx.transpiler(), arena, log),
             other_transpiler: None,
-            macro_load_states: Default::default(),
             temporary_arena: bun_alloc::Arena::new(),
             stmt_list: StmtList::init(),
             // Shares `heap` with the parser: mimalloc caches only the last heap a thread touched.
@@ -388,7 +385,7 @@ impl Worker {
 
     pub(crate) fn transpiler_for_target(&mut self, target: Target) -> &mut Transpiler<'static> {
         if target == Target::Browser && self.transpiler.options.target != target {
-            let (arena, log) = (self.arena(), self.transpiler.log);
+            let (arena, log) = (self.arena(), self.transpiler.log());
             let other = self.other_transpiler.get_or_insert_with(|| {
                 let client = self.ctx.client_transpiler_ref().unwrap();
                 Box::new(Transpiler::for_worker(client, arena, log))

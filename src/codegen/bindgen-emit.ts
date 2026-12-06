@@ -2288,7 +2288,7 @@ unsafe impl bun_jsc::HasJsRef for ${type.rustPath} {
 
 /** Thunks call the struct's inherent methods by path. */
 function rustForClass(type: ClassType, scope: RustScope): string {
-  const { rustPath, refCounted } = type;
+  const { rustPath, rustTarget, refCounted } = type;
   const receiverArgument = {
     ref: [refCounted ? "wrapped" : "this.payload_ref()"],
     mut: ["this.payload_mut()"],
@@ -2316,7 +2316,7 @@ function rustForClass(type: ClassType, scope: RustScope): string {
 
   for (const signature of type.illegalConstructor ? [] : type.constructions) {
     const returnsPointer = refCounted && !type.passStructure;
-    const call = `<${rustPath}>::${signature.rustName}(${[
+    const call = `<${rustTarget}>::${signature.rustName}(${[
       ...capabilityArgument[signature.capability],
       ...(type.passStructure ? ["bindgen::JsStructure::from_extern(structure, &cx.heap)"] : []),
       ...rustArguments(signature),
@@ -2339,7 +2339,7 @@ ${
   for (const method of type.methods) {
     const isStatic = method.receiver === "static";
     const throughCaller = type.functions.some(fn => fn.signatures.includes(method) && isCalledByProtoCaller(type, fn));
-    const call = `<${rustPath}>::${method.rustName}(${[
+    const call = `<${rustTarget}>::${method.rustName}(${[
       ...leading(method.receiver, method.passThis, method.capability),
       ...(throughCaller
         ? method.args.map(({ type }, i) =>
@@ -2368,7 +2368,7 @@ ${
             `${checkedWordsOf(method.returns)?.includes("this") ? "let receiver = JSValue::from_cell(this);\n" : ""}${takeThis(method.receiver, method.passThis || throughCaller)}${rustTakeArguments(args, scope)}let result = ${
               throughCaller
                 ? // It captures nothing, so it's passed as a function pointer, whose type decides what `this` is.
-                  `<${rustPath}>::${type.protoCaller}(${[...leading("ref", true, "js"), ...args.map(rustArgumentName)].join(", ")}, |this, cx, ${method.args.length ? "all_arguments" : "_"}| ${call})`
+                  `<${rustTarget}>::${type.protoCaller}(${[...leading("ref", true, "js"), ...args.map(rustArgumentName)].join(", ")}, |this, cx, ${method.args.length ? "all_arguments" : "_"}| ${call})`
                 : infallible(call, method.throws, method.returns)
             };
 ${rustReturnKeepingStringsAlive(method, rustHoldResult(method.answersThis ? unit : method.returns, { member: `${type.name}.${method.name}`, receiver: isStatic ? undefined : "receiver" }, `bindgen::host_fn_return(cx, result, |heap, value| ${inRealmOfReceiver(method.returns)})`))}`,
@@ -2377,7 +2377,7 @@ ${rustReturnKeepingStringsAlive(method, rustHoldResult(method.answersThis ? unit
   }
 
   for (const getter of [...type.getters, ...type.staticGetters]) {
-    const get = `<${rustPath}>::${getter.rustName}(${leading(getter.receiver, getter.passThis, getter.capability).join(", ")})`;
+    const get = `<${rustTarget}>::${getter.rustName}(${leading(getter.receiver, getter.passThis, getter.capability).join(", ")})`;
     thunks += rustThunk(
       getterSymbolName(type, getter),
       // The table of a constructor points at the thunk itself: a custom getter's receiver and property name follow.
@@ -2388,7 +2388,7 @@ ${rustHoldResult(getter.type, { member: `${type.name}.${getter.name}` }, `bindge
       getter.isStatic,
     );
     if (!getter.hasSetter) continue;
-    const set = `<${rustPath}>::${getter.setterRustName}(${[...leading(getter.setterReceiver, getter.passThis, getter.setterCapability), "value"].join(", ")})`;
+    const set = `<${rustTarget}>::${getter.setterRustName}(${[...leading(getter.setterReceiver, getter.passThis, getter.setterCapability), "value"].join(", ")})`;
     thunks += rustThunk(
       setterSymbolName(type, getter),
       [...(getter.isStatic ? [] : ["this: *mut core::ffi::c_void"]), `value: ${getter.type.rustExternType(scope)}`],
@@ -2410,7 +2410,7 @@ pub static ${symbolName(type, "structSize")}: usize = size_of::<${rustPath}>();
     .map(
       key => `#[unsafe(no_mangle)]
 pub extern "C" fn ${symbolName(type, key)}(this: &${rustPath}) -> usize {
-    <${rustPath}>::${snakeCase(key)}(this)
+    <${rustTarget}>::${snakeCase(key)}(this)
 }
 `,
     )
@@ -2488,7 +2488,7 @@ unsafe extern "C" {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ${classSymbolName(type, "finalize")}(wrapped: bun_ptr::RefPtr<${rustPath}>) {
-    ${type.thisValue ? "bun_jsc::HasJsRef::finalize_js_ref(&*wrapped);\n    " : ""}${type.finalize ? `<${rustPath}>::finalize(&wrapped);\n    ` : ""}drop(wrapped);
+    ${type.thisValue ? "bun_jsc::HasJsRef::finalize_js_ref(&*wrapped);\n    " : ""}${type.finalize ? `<${type.rustTarget}>::finalize(&wrapped);\n    ` : ""}drop(wrapped);
 }
 ${rustImplHasJsRef(type)}${type.overridesToJS ? "" : rustImplJsClass(type, `js_${name}::to_js(bun_ptr::RefPtr::new(self), global)`)}
 `;
@@ -2584,8 +2584,12 @@ ${
     /// As \`from_js\`, a new ref on the struct.
     #[inline]
     pub fn ref_from_js(value: JSValue) -> Option<bun_ptr::RefPtr<${rustPath}>> {
+        from_js(&value).as_ref().map(ref_from_guard)
+    }
+    #[inline]
+    pub fn ref_from_guard(wrapped: &bun_jsc::WrapperGuard<'_, ${rustPath}>) -> bun_ptr::RefPtr<${rustPath}> {
         // SAFETY: the pointer of the ref that the object holds.
-        from_js(&value).map(|wrapped| unsafe { bun_ptr::RefPtr::init_ref(wrapped.as_ptr()) })
+        unsafe { bun_ptr::RefPtr::init_ref(wrapped.as_ptr()) }
     }
 `
       : ""

@@ -13,12 +13,11 @@
 // when they have ended. A compiled run has one answer, the one that `bun test` gives most often: it alone is run, and held to what the file says.
 // A file one-thread.txt in the folder says why plain Bun reads the files of the project on one thread: with threads, files complete in the order in which the threads finish.
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { existsSync, readFileSync, readdirSync, renameSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { test } from "../supported";
+import { limitThatACaseGets, test } from "../supported";
 import { slots } from "./commands";
-import { atLeastWhatTheRunnerGave, givenToThisFile } from "./default-timeout";
 import { run } from "./run";
 import { sharedSlot } from "./shared-slots";
 
@@ -92,18 +91,20 @@ const wordsOfAll = process.env.AOT_TEST_RUN_WORDS ?? "";
 // CI runs three of these files at once, and each of their tests starts two runs, so that six runs stand beside one another for each processor. The files count their runs together.
 const runsUnderWay = join(dirname(bunExe()), "test-runs-under-way");
 
-// What a case asks for, and what it gets: ../supported raises the limit where Bun has assertions. Where the flag of the runner says the limit, the runner hands it on in TEST_CASE_TIMEOUT.
+// What a case asks for, and what ../supported says that it gets. Undefined: nothing says it, and a run has no limit.
 const limitOfACase = 180_000;
-const limitThatACaseGets =
-  atLeastWhatTheRunnerGave(limitOfACase, isASAN || isDebug) ?? (givenToThisFile || undefined);
+const limitOfThisCase = limitThatACaseGets(limitOfACase);
+const leftOfItsCase = (caseBegan: number) =>
+  limitOfThisCase === undefined ? undefined : limitOfThisCase - (performance.now() - caseBegan);
 // A run that has not ended half a minute before its case does is killed, and the case fails with what the run wrote up to there: a case that passes its own limit shows nothing of its runs, and
 // `bun test` ends no child of a case that ran beside others, so that the run would hold its slot until the file ends. The time counts from where the case began: a run waits for its slot, and the
-// run under under.txt starts when the other two have ended. `run` takes 0 for no limit, so a run that starts too late has a millisecond.
+// run under under.txt starts when the other two have ended. A run that starts in the last minute of its case has half a minute all the same, or what is left of the case: it may still end in
+// time. One that starts when its case is over has a millisecond: `run` takes 0 for no limit.
 const beforeTheCaseEnds = 30_000;
-const leftForARun = (caseBegan: number) =>
-  limitThatACaseGets === undefined
+const limitOfARun = (left: number | undefined) =>
+  left === undefined
     ? undefined
-    : Math.max(1, Math.round(limitThatACaseGets - beforeTheCaseEnds - (performance.now() - caseBegan)));
+    : Math.max(1, Math.round(Math.max(left - beforeTheCaseEnds, Math.min(left, beforeTheCaseEnds))));
 // What `run` answers for a child that a signal ended: this much above the number of the signal. The limit ends a run with SIGKILL, which is 9.
 const endedBySignal = 128;
 
@@ -136,18 +137,24 @@ async function outcomeOf(dir: string, words: string, caseBegan: number, ...flags
   };
   const files = testFilesIn(dir);
   const { stdout, stderr, exitCode, limit, lasted } = await sharedSlot(runsUnderWay, slots, async () => {
-    const limit = leftForARun(caseBegan);
+    const limit = limitOfARun(leftOfItsCase(caseBegan));
     const started = performance.now();
     const ended = await run([bunExe(), "test", ...flags, ...files], dir, env, limit);
     return { ...ended, limit, lasted: performance.now() - started };
   });
-  const lines = stderr.split("\n").filter(Boolean);
   // The times differ from run to run, and each run has a folder of its own.
-  const steady = lines.map(line => line.replace(/ \[[\d.]+m?s\]$/, "").replaceAll(dir, "."));
+  const steady = stderr
+    .split("\n")
+    .filter(Boolean)
+    .map(line => line.replace(/ \[[\d.]+m?s\]$/, "").replaceAll(dir, "."));
   // `bun test` names a test file above its tests, and with --rerun-each the run too: `a_test.mjs: (run #2)`.
   const names = new Set(files.map(file => file.slice("./".length)));
   const namesATestFile = (line: string) =>
     names.has(/^(.+?):(?: \(run #\d+\))?$/.exec(line)?.[1].replaceAll("\\", "/") ?? "");
+  // What a run counts at its end, every line from ` N pass` to `Ran N tests across M files.`: the tests by how they ended, the errors between them, the snapshots, the calls of expect() and the
+  // test files.
+  const ran = steady.findLastIndex(line => /^Ran \d+ tests? across \d+ files?\.$/.test(line));
+  const counted = steady.findLastIndex((line, index) => index < ran && /^ \d+ pass$/.test(line));
   const outcome = {
     printed: stdout.split("\n").filter(line => line && !line.startsWith("bun test v")),
     // Each test under the file that it is of: the tests of two files may have one title.
@@ -157,20 +164,18 @@ async function outcomeOf(dir: string, words: string, caseBegan: number, ...flags
     errors: steady
       .filter(line => /^(error|[A-Za-z]*Error)\b/.test(line))
       .map(line => line.replace(/ \(\d+:\d+\)$/, "")),
-    // What a run counts at its end: the tests by how they ended, the errors between them, the calls of expect() and the test files.
-    counts: steady.filter(line =>
-      /^ \d+ (pass|fail|skip|todo|errors?|expect\(\) calls)$|^Ran \d+ tests? across \d+ files?\.$/.test(line),
-    ),
+    counts: counted < 0 ? [] : steady.slice(counted, ran + 1),
     exitCode,
     // A run that dies says why here.
-    lastWords: exitCode > 1 ? lines.slice(-12) : [],
+    lastWords: exitCode > 1 ? steady.slice(-12) : [],
     // The lines on which a sanitizer names a fault. Its report ends a run with 1, as a failed test does, unless it is told to abort.
-    reported: lines.filter(line => /^(==\d+==ERROR|SUMMARY): /.test(line)),
+    reported: steady.filter(line => /^(==\d+==ERROR|SUMMARY): /.test(line)),
   };
   const isKilledAtItsLimit = limit !== undefined && exitCode === endedBySignal + 9 && lasted >= limit;
-  const seconds = [lasted, beforeTheCaseEnds].map(milliseconds => Math.round(milliseconds / 1000));
-  const killed = `KILLED after ${seconds[0]} s, ${seconds[1]} s before the time limit of its case`;
-  stderrOf.set(outcome, isKilledAtItsLimit ? `${stderr}\n${killed}` : stderr);
+  const inSeconds = (milliseconds: number) => Math.round(milliseconds / 1000);
+  const left = inSeconds(leftOfItsCase(caseBegan) ?? 0);
+  const when = left > 0 ? `${left} s before the time limit of its case` : "when the time limit of its case had passed";
+  stderrOf.set(outcome, isKilledAtItsLimit ? `${stderr}\nKILLED after ${inSeconds(lasted)} s, ${when}` : stderr);
   return outcome;
 }
 

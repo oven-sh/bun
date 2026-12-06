@@ -1,13 +1,14 @@
 // `--trim --trim-locales de` keeps the data of German and removes the other languages'. A program that asks for a language that was removed ends with exit code 70.
-// ICU also opens the data of its own default locale, which it takes from the host: the first date format of a process makes a calendar in it. No program sees that locale
-// (Bun's default is en-US on every host), so the language of the host decides nothing: not where it was removed, and not where the host has none (LANG=C is en_US_POSIX to ICU).
+// The host has two ways to bring in another language. ICU takes its default locale from LANG (LANG=C is en_US_POSIX to it), and falls back to it. Intl takes its own from the
+// display language of Windows, elsewhere from setlocale(). Where the language of either was removed, en-US takes its place.
+import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isMacOS, isWindows, tempDirWithBunTypes as tempDir } from "harness";
-import { statSync } from "node:fs";
+import { bunEnv, bunExe, isCI, isGlibc, isMacOS, isWindows, tempDirWithBunTypes as tempDir } from "harness";
+import { existsSync, mkdirSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/commands";
 import { run } from "../aot/harness/run";
-import { inTurn } from "../aot/harness/shared-builds";
+import { inTurn, sharedBuilds } from "../aot/harness/shared-builds";
 import { copyWithoutDebugInformation, withoutDebugInformation } from "../aot/harness/without-debug-information";
 
 // Asked of the Bun under test itself, so that a release build, which has no bun:internal-for-testing, runs this file too.
@@ -48,6 +49,9 @@ console.log(new Intl.RelativeTimeFormat("de").format(-1, "day"), new Intl.ListFo
   // The locale comes with the command line: of a locale that the build can read, --aot makes the pattern itself, and the program asks for no data.
   "removed.ts": `console.log(new Date(0).toLocaleDateString(process.argv[2], { timeZone: "UTC" }));`,
 };
+
+// It is printed through C's stderr.
+const wasRemoved = `error: the locale data this program needs was removed by --trim. Add the locale to compile.trim.locales to keep it.${isWindows ? "\r\n" : "\n"}`;
 
 (canTrim ? describe.concurrent : describe.skip)("--trim-locales", () => {
   for (const flags of [[], ["--aot"]]) {
@@ -116,14 +120,256 @@ console.log(new Intl.RelativeTimeFormat("de").format(-1, "day"), new Intl.ListFo
           }).toEqual({
             host,
             stdout: "",
-            // It is printed through C's stderr.
-            stderr: `error: the locale data this program needs was removed by --trim. Add the locale to compile.trim.locales to keep it.${isWindows ? "\r\n" : "\n"}`,
+            stderr: wasRemoved,
             exitCode: 70,
           });
         }
       },
     );
   }
+});
+
+const formatsIn = (tag: string) => `
+console.log(when.toLocaleString(${tag}, { timeZone: "Europe/Berlin", dateStyle: "full", timeStyle: "full" }));
+console.log(amount.toLocaleString(${tag}, { style: "currency", currency: "EUR", currencyDisplay: "name" }));
+console.log(amount.toLocaleString(${tag}, { style: "unit", unit: "liter", unitDisplay: "long" }));
+console.log(new Intl.DisplayNames(${tag}, { type: "language" }).of("de"), new Intl.DisplayNames(${tag}, { type: "region" }).of("JP"));
+console.log(["z", "ä", "a"].sort(new Intl.Collator(${tag}).compare).join(), "ä".localeCompare("z", ${tag}));
+describeLocale(new Intl.Locale(${tag}));`;
+// What depends on the command line is not formatted by the build.
+const start = `
+const when = new Date(Date.UTC(2024, 0, 15, 3, 4, 5) + process.argv.length);
+const amount = process.argv.length > 0 ? 2 : 1;
+function describeLocale(locale: any) {
+  console.log(JSON.stringify([locale.getHourCycles(), locale.getCollations(), locale.getNumberingSystems(), locale.getWeekInfo(), locale.getTextInfo()]));
+}`;
+const constants = (...tags: string[]) => start + tags.map(tag => formatsIn(JSON.stringify(tag))).join("");
+// On Windows the executable's import of GetUserDefaultUILanguage becomes GetThreadLocale, so this thread has to ask first.
+const setLocale = `
+import { CString, dlopen, read, toArrayBuffer } from "bun:ffi";
+const { SETLOCALE } = process.env;
+if (SETLOCALE && process.platform === "win32") {
+  const k32 = dlopen("kernel32.dll", {
+    GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
+    VirtualProtect: { args: ["ptr", "usize", "u32", "ptr"], returns: "i32" },
+    LocaleNameToLCID: { args: ["ptr", "u32"], returns: "u32" },
+    SetThreadLocale: { args: ["u32"], returns: "i32" },
+    GetThreadLocale: { args: [], returns: "u32" },
+  }).symbols;
+  const id = k32.LocaleNameToLCID(Buffer.from(SETLOCALE.replaceAll("_", "-") + "\\0", "utf16le"), 0);
+  if (!(id & 0x3ff) || !k32.SetThreadLocale(id)) throw new Error("Windows has no language identifier for " + SETLOCALE);
+  const image = k32.GetModuleHandleW(null);
+  let replaced = 0;
+  for (let library = image + read.u32(image + read.u32(image, 0x3c) + 144); read.u32(library, 16); library += 20) {
+    for (let i = 0, name; (name = read.u64(image + read.u32(library), i)); i += 8) {
+      if (name >> 63n || String(new CString(image + Number(name) + 2)) !== "GetUserDefaultUILanguage") continue;
+      const slot = image + read.u32(library, 16) + i;
+      if (!k32.VirtualProtect(slot, 8, 4 /* PAGE_READWRITE */, new Uint32Array(1))) continue;
+      new BigUint64Array(toArrayBuffer(slot, 0, 8))[0] = BigInt(k32.GetThreadLocale.ptr);
+      replaced++;
+    }
+  }
+  if (!replaced) throw new Error("GetUserDefaultUILanguage was not replaced");
+} else if (SETLOCALE) {
+  const { setlocale } = dlopen("libc.so.6", { setlocale: { args: ["i32", "cstring"], returns: "cstring" } }).symbols;
+  const LC_CTYPE = 0;
+  if (String(setlocale(LC_CTYPE, Buffer.from(SETLOCALE + "\\0"))) !== SETLOCALE) throw new Error("setlocale() failed");
+}`;
+const { folder, build } = sharedBuilds("compile-trim-locales-other-language", {
+  "arguments.ts": `${setLocale}
+${start}
+process.env.TZ = "Europe/Berlin";
+console.log(String(when), new Intl.Collator().resolvedOptions().locale, "i".toLocaleUpperCase());
+if (process.env.COLLATIONS) console.log(Intl.supportedValuesOf("collation").join());
+for (const tag of process.argv.slice(2)) {${formatsIn("tag")}
+}`,
+  "globals.ts": `${setLocale}
+import { runInNewContext } from "node:vm";
+const source = '[new Intl.NumberFormat().resolvedOptions().locale, (1234.5).toLocaleString(), "i".toLocaleUpperCase()].join(" ")';
+console.log(eval(source));
+console.log(runInNewContext(source));
+const worker = new Worker("data:text/javascript," + encodeURIComponent("postMessage(" + source + ")"));
+worker.onmessage = ({ data }) => (console.log(data), worker.terminate());`,
+  "replaced.ts": constants("in", "iw", "ji", "jw", "mo", "adp", "ru-Latn"),
+  "unsupported.ts": constants("ars", "sh", "tl"),
+});
+
+type Env = Record<string, string | undefined>;
+const inLanguage = (host: string) => ({
+  ...bunEnv,
+  LANG: host,
+  LC_ALL: host,
+  LC_MESSAGES: host,
+  SETLOCALE: isWindows ? "en_US" : undefined,
+});
+const english = inLanguage("en_US.UTF-8");
+const onEach = <T>(hosts: string[], answer: (host: string) => T | Promise<T>) =>
+  Promise.all(hosts.map(async host => ({ host, ...(await answer(host)) })));
+
+// glibc sets a locale of any name if LOCPATH has its files.
+const localeFiles = "/usr/lib/locale/C.utf8";
+function afterSetlocale(name: string, env: Env) {
+  if (isWindows) return { ...env, SETLOCALE: name };
+  const LOCPATH = join(folder, "locales", crypto.randomUUID());
+  mkdirSync(LOCPATH, { recursive: true });
+  symlinkSync(localeFiles, join(LOCPATH, name));
+  return { ...env, LOCPATH, SETLOCALE: name };
+}
+// On Windows the default of ICU is the regional format, whatever LANG says. 0x409 is en-US.
+const canSetLocale = isWindows
+  ? isCI || dlopen("kernel32.dll", { GetUserDefaultLCID: { returns: "u32" } }).symbols.GetUserDefaultLCID() === 0x409
+  : isGlibc && existsSync(localeFiles);
+
+async function expectInAllGlobals(cmd: string[], printed: Record<string, string>) {
+  const hosts = Object.keys(printed);
+  expect(await onEach(hosts, host => run(cmd, folder, afterSetlocale(host, english)))).toEqual(
+    hosts.map(host => ({ host, stdout: Array(3).fill(`${printed[host]}\n`).join(""), stderr: "", exitCode: 0 })),
+  );
+}
+const languagesOfSystem = {
+  de_DE: "de-DE 1.234,5 I",
+  tr_TR: "tr-TR 1.234,5 İ",
+  zh_TW: "zh-TW 1,234.5 I",
+  nb_NO: "nb-NO 1\xA0234,5 I",
+  he_IL: "he-IL 1,234.5 I",
+  fil_PH: "fil-PH 1,234.5 I",
+  es_419: "es-419 1,234.5 I",
+  quz_PE: "quz-PE 1,234.5 I",
+};
+
+test.skipIf(!canSetLocale)("the default locale of Intl is the language of the system", () =>
+  expectInAllGlobals([bunExe(), "globals.ts"], languagesOfSystem),
+);
+
+// macOS has the system's ICU, of which nothing is removed.
+(canTrim && !isMacOS ? describe.concurrent : describe.skip)("a locale that leads to another language", () => {
+  async function runWhole(entry: string, tags: string[], env: Env) {
+    const whole = await run([bunExe(), entry, ...tags], folder, env);
+    expect(whole).toMatchObject({ stderr: "", exitCode: 0 });
+    return whole;
+  }
+
+  // Intl formats these in its default locale.
+  const notSupported = ["tl", "sh", "ars", "hy-arevmda", "zh-guoyu", "zh-hakka", "zh-xiang", "zh-x-lvariant-hakka"];
+  const withEnglish = () => build("arguments.ts", `--trim-locales=${notSupported},he,id,ro,de`);
+  const replaced = ["in", "iw", "ji", "jw", "mo", "adp"];
+  const withoutEnglish = () => build("arguments.ts", `--trim-locales=${replaced},ru,eu,de`);
+
+  test(`--trim-locales=${notSupported}, which Intl doesn't support`, async () => {
+    const { executable } = await withEnglish();
+    expect(await run([executable, ...notSupported], folder, english)).toEqual(
+      await runWhole("arguments.ts", notSupported, english),
+    );
+  });
+
+  test(`--trim-locales=${replaced}, which have newer codes`, async () => {
+    const { executable } = await withoutEnglish();
+    expect(await run([executable, ...replaced], folder, english)).toEqual(
+      await runWhole("arguments.ts", replaced, english),
+    );
+    expect(await run([executable, "en"], folder, english)).toMatchObject({ stderr: wasRemoved, exitCode: 70 });
+  });
+
+  test("--trim-locales=he,id,ro serves the old codes", async () => {
+    const { executable } = await withEnglish();
+    const old = ["iw", "in", "mo"];
+    expect(await run([executable, ...old], folder, english)).toEqual(await runWhole("arguments.ts", old, english));
+  });
+
+  // ICU has no ru_Latn, and falls back to its default locale. With ICU_DATA it opens more.
+  test.each([undefined, "nowhere"])("a script that the language doesn't have, ICU_DATA=%s", async ICU_DATA => {
+    const { executable } = await withoutEnglish();
+    const expected = await runWhole("arguments.ts", ["ru-Latn"], english);
+    const hosts = ["en_US.UTF-8", "C", "sv_SE.UTF-8", "en_Latn_GB.UTF-8"];
+    expect(
+      await onEach(hosts, host => run([executable, "ru-Latn"], folder, { ...inLanguage(host), ICU_DATA })),
+    ).toEqual(await onEach(hosts, () => expected));
+  });
+
+  test("a host with an old code that was kept", async () => {
+    const { executable } = await withEnglish();
+    const env = inLanguage("tl_PH.UTF-8");
+    expect(await run([executable, "tl-Cyrl"], folder, env)).toEqual(await runWhole("arguments.ts", ["tl-Cyrl"], env));
+  });
+
+  test.skipIf(!!unsupported).each(["replaced.ts", "unsupported.ts"])("--aot --trim: constants, %s", async entry => {
+    const { executable } = await build(entry, "--aot", "--trim");
+    expect(await run([executable], folder, english)).toEqual(await runWhole(entry, [], english));
+  });
+
+  test('Intl.supportedValuesOf("collation") lists what was kept', async () => {
+    const { executable } = await withoutEnglish();
+    const { stdout, stderr, exitCode } = await run([executable], folder, { ...english, COLLATIONS: "1" });
+    expect({ collations: stdout.split("\n")[1], stderr, exitCode }).toEqual({
+      collations: "emoji,eor,phonebk",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  describe.skipIf(!canSetLocale)("the default locale of Intl", () => {
+    const exceptOnWindows = (...names: string[]) => (isWindows ? [] : names);
+
+    test("is the language of the system without --trim", async () => {
+      await expectInAllGlobals([(await build("globals.ts")).executable], languagesOfSystem);
+    });
+
+    test("is the same in node:vm and in a Worker", async () => {
+      const { executable } = await build("globals.ts", "--trim-locales=en,de");
+      await expectInAllGlobals([executable], { de_DE: "de-DE 1.234,5 I", tr_TR: "en-US 1,234.5 I" });
+    });
+
+    // Windows keeps the names of time zones, which String(date) prints, in all languages.
+    const zoneOnWindows: Env = { sv_SE: "centraleuropeisk normaltid", tr_TR: "Orta Avrupa Standart Saati" };
+
+    // Only Intl.Collator doesn't support eu. ji is yi to Intl. In place of what is no language tag it takes the default of ICU.
+    test.each([
+      ["tl", withEnglish, ["sv_SE", "tr_TR", ...exceptOnWindows("ji_US", "xx__EURO")]],
+      ["eu", withoutEnglish, ["sv_SE", "tr_TR", "en_GB", ...exceptOnWindows("xx__EURO")]],
+    ])("in place of %s: is en-US where its language was removed", async (tag, kept, hosts) => {
+      const { executable } = await kept();
+      const expected = await runWhole("arguments.ts", [tag], english);
+      const swedish = inLanguage("sv_SE.UTF-8");
+      expect(await onEach(hosts, host => run([executable, tag], folder, afterSetlocale(host, swedish)))).toEqual(
+        await onEach(hosts, host => ({
+          ...expected,
+          stdout: expected.stdout.replace(/(?<=\().*?(?=\))/, zone => (isWindows && zoneOnWindows[host]) || zone),
+        })),
+      );
+    });
+
+    test.each([
+      ["tl", withEnglish],
+      ["eu", withoutEnglish],
+    ])("in place of %s: stays where its language was kept", async (tag, kept) => {
+      const { executable } = await kept();
+      const env = afterSetlocale("de_DE", english);
+      const expected = await runWhole("arguments.ts", [tag], env);
+      expect(expected.stdout).toStartWith("Mon Jan 15 2024 04:04:05 GMT+0100 (Mitteleuropäische Normalzeit) de-DE I\n");
+      expect(await run([executable, tag], folder, env)).toEqual(expected);
+    });
+
+    // ICU falls back to its own default. Calendars look for sw, ru and zh, the likely languages of the last three.
+    const withoutData = ["quz_PE", ...exceptOnWindows("swh", "und_Cyrl", "cmn")];
+
+    test("stays where its language has no data", async () => {
+      const { executable } = await (isWindows ? withEnglish : withoutEnglish)();
+      const env = (host: string) => afterSetlocale(host, inLanguage("de_DE.UTF-8"));
+      expect(await onEach(withoutData, host => run([executable, "xx"], folder, env(host)))).toEqual(
+        await onEach(withoutData, host => runWhole("arguments.ts", ["xx"], env(host))),
+      );
+    });
+
+    test("without data, where the default of ICU was removed", async () => {
+      const [{ executable }, { executable: noEnglish }] = await Promise.all([withEnglish(), withoutEnglish()]);
+      const env = afterSetlocale("quz_PE", inLanguage("sv_SE.UTF-8"));
+      if (!isWindows) {
+        expect(await run([executable, "xx"], folder, env)).toEqual(await runWhole("arguments.ts", ["xx"], english));
+      }
+      expect(await run([noEnglish, "xx"], folder, env)).toMatchObject({ stderr: wasRemoved, exitCode: 70 });
+      expect(await run([noEnglish, "eu"], folder, env)).toEqual(await runWhole("arguments.ts", ["eu"], english));
+    });
+  });
 });
 
 describe.concurrent("--trim-locales without --trim", () => {

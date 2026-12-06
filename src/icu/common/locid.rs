@@ -10,6 +10,7 @@ use crate::common::memory::{
 };
 use crate::common::putil::uprv_get_default_locale_id;
 use crate::common::slice_ext::{SliceExt, SoftUnwrap};
+use crate::common::udata::{U_ICUDATA_ALIAS, searches_files};
 use crate::common::uloc::{
     EN, Language, Region, Script, US, check_not_default, ulocimp_canonicalize,
     ulocimp_get_keyword_value, ulocimp_get_name, ulocimp_get_name_to, ulocimp_set_keyword_value,
@@ -17,7 +18,7 @@ use crate::common::uloc::{
 use crate::common::uloc_data::KNOWN_LANGUAGES;
 use crate::common::uloc_tag::{ultag_is_language_subtag, ultag_is_script_subtag};
 use crate::common::umutex::{AtomicRef, OnceBox, StaticMap};
-use crate::common::uresimp::ures_open_direct;
+use crate::common::uresimp::*;
 use crate::common::utypes::*;
 use bun_core::strings;
 use std::ffi::{CStr, CString};
@@ -533,6 +534,33 @@ fn host_locale() -> Result<&'static Locale, UErrorCode> {
     let id = uprv_get_default_locale_id()?;
     let name = check_not_default(id).and_then(|()| ulocimp_canonicalize(id))?;
     check_not_default(&name).and_then(|()| intern_locale(&name))
+}
+
+/// For a locale of the host, whose place en_US takes.
+#[cold]
+pub(crate) fn is_language_removed(locale: &Locale) -> Result<bool, UErrorCode> {
+    /// The first that has the language answers for all. The last three keep English, and the last two keep all on Windows.
+    const TREES: [&[u8]; 7] = [
+        U_ICUDATA_CURR,
+        U_ICUDATA_LANG,
+        U_ICUDATA_REGION,
+        U_ICUDATA_UNIT,
+        U_ICUDATA_COLL,
+        U_ICUDATA_ZONE,
+        U_ICUDATA_ALIAS,
+    ];
+    let mut name = locale.get_base_name();
+    if matches!(name, b"en_US" | b"") {
+        return Ok(false);
+    }
+    let mut is_removed = TREES.iter().find_map(|tree| ures_is_removed(tree, name));
+    if is_removed.is_none() {
+        // A language without data gets its text from the default locale. All that formats text keeps this tree.
+        name = default_locale().get_base_name();
+        is_removed = ures_is_removed(U_ICUDATA_CURR, name);
+    }
+    Ok(is_removed == Some(true)
+        && (!searches_files()? || TREES.iter().any(|tree| ures_lacks_file(tree, name))))
 }
 
 /// Sets the host's locale if `id` is `None`. Does nothing if `id` is ill-formed.

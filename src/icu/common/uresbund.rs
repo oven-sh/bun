@@ -12,7 +12,7 @@ use crate::common::memory::{
 };
 use crate::common::resource::{ResourceSink, ResourceValue};
 use crate::common::slice_ext::{SliceExt, SoftUnwrap};
-use crate::common::udata::{bundle_may_be_replaced, searches_files};
+use crate::common::udata::{self, bundle_may_be_replaced, searches_files, unless_removed};
 use crate::common::uinvchar::{append_invariant_chars, invariant_chars, invariant_prefix};
 use crate::common::uloc::{
     Language, Script, Subtag, Subtags, UKeywordsContext, find_row, uloc_get_default,
@@ -314,6 +314,23 @@ fn chop_locale(name: &[u8]) -> Option<&[u8]> {
     find_last_byte(name, b'_').map(|at| name.slice(..at))
 }
 
+fn with_truncations(base_name: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let base_name = base_name.slice(..base_name.len().min(Name::CAPACITY));
+    std::iter::successors(Some(base_name), |name| chop_locale(name))
+}
+
+/// Whether `--trim` removed `base_name` or a truncation of it: coll/de_ stays without coll/de. `None` if the tree has none.
+pub(crate) fn ures_is_removed(tree: &[u8], base_name: &[u8]) -> Option<bool> {
+    with_truncations(base_name)
+        .filter_map(|name| udata::is_removed(tree, b"res", name))
+        .max()
+}
+
+/// Whether one of them leads to a removed bundle that no file replaces.
+pub(crate) fn ures_lacks_file(tree: &'static [u8], base_name: &[u8]) -> bool {
+    with_truncations(base_name).any(|name| unless_removed(|| ures_open(Some(tree), name)).is_none())
+}
+
 fn name_or_und(name: &[u8]) -> &[u8] {
     if name.is_empty() { b"und" } else { name }
 }
@@ -579,6 +596,15 @@ impl Search<'_> {
         }
         Ok(found)
     }
+
+    /// Takes en_US if `--trim` removed the default locale, and nothing if it removed both.
+    fn find_default(&mut self) -> Result<Option<Entry>, UErrorCode> {
+        // The full ID, with its keywords.
+        [self.default_locale, b"en_US"]
+            .into_iter()
+            .find_map(|name| unless_removed(|| self.find_with_parents(name)))
+            .unwrap_or(Ok(None))
+    }
 }
 
 // ICU4C: uresbund.cpp, entryOpen
@@ -587,10 +613,9 @@ fn entry_open(
     locale_id: &[u8],
     open_type: UResOpenType,
 ) -> Result<(Entry, Opened), UErrorCode> {
-    let default_locale = uloc_get_default().to_bytes();
     let mut search = Search {
         tree,
-        default_locale,
+        default_locale: uloc_get_default().to_bytes(),
         open_type,
         opened: Opened::Requested,
         has_failed: false,
@@ -601,8 +626,7 @@ fn entry_open(
     }
     let mut found = None;
     if open_type == UResOpenType::LocaleDefaultRoot && search.try_default {
-        // The full ID, with its keywords.
-        found = search.find_with_parents(default_locale)?;
+        found = search.find_default()?;
         search.has_failed = false;
     }
     if found.is_none() {
@@ -1589,7 +1613,7 @@ pub(crate) fn ures_get_calendar_type(locale_id: &[u8]) -> Result<Vec<u8>, UError
     fail_on_oom(|| find_calendar_type(&base_name, &requested))
 }
 
-/// Returns the keys of the table `keyword` in all bundles of a tree, except "default" and "private-...".
+/// Returns the keys of the table `keyword` in all bundles of a tree that `--trim` left, except "default" and "private-...".
 pub(crate) fn ures_get_keyword_values(
     tree: Tree,
     keyword: &[u8],
@@ -1597,10 +1621,9 @@ pub(crate) fn ures_get_keyword_values(
     let installed = ures_open_direct(tree, b"res_index")?.get_by_key(b"InstalledLocales")?;
     let mut values = Vec::new();
     for locale in installed.keys_of_items().map_while(Result::transpose) {
-        let Ok(bundle) = &ures_open(tree, locale?.as_bytes()) else {
-            continue;
-        };
-        let Ok(table) = &bundle.get_by_key(keyword) else {
+        let locale = locale?.as_bytes();
+        let Some(Ok(table)) = &unless_removed(|| ures_open(tree, locale)?.get_by_key(keyword))
+        else {
             continue;
         };
         for key in table.keys_of_items().map_while(Result::ok).flatten() {

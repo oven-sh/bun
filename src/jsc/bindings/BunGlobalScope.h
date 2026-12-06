@@ -29,6 +29,13 @@ public:
 
     static bool setPrototype(JSC::JSObject*, JSC::JSGlobalObject*, JSC::JSValue prototype, bool shouldThrowIfCantSet);
 
+#if OS(DARWIN) || defined(BUN_SYSTEM_ICU)
+    static constexpr WTF::String (*defaultLanguage)() = nullptr;
+#else
+    // The language of the system, or en-US if `--trim` removed its data (bun_icu_default_locale.cpp).
+    static WTF::String defaultLanguage();
+#endif
+
     JSC::Structure* encodeIntoObjectStructure() const { return m_encodeIntoObjectStructure.getInitializedOnMainThread(this); }
 
     /**

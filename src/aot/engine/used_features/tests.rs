@@ -305,6 +305,18 @@ fn host_default_locale_makes_list_unknown() {
 }
 
 #[test]
+fn key_of_supported_values_makes_list_unknown() {
+    let key = LocaleUseRecord {
+        builtin: BuiltinId::IntlSupportedValuesOf.to_wire(),
+        ..constant(FR)
+    };
+    assert_eq!(
+        locales_of(&[constant(DE), key]),
+        UsedLocales::Unknown(at(1))
+    );
+}
+
+#[test]
 fn constant_tags_are_sorted_and_unique() {
     let records = [FR, EN_US, DE, FR, EN_US].map(constant);
     assert_eq!(locales_of(&records), listed(&["de", "en-US", "fr"]));

@@ -8,6 +8,7 @@ use crate::common::loclikely::{
 use crate::common::memory::{Appendable, oom_checked, try_shared};
 use crate::common::putil::uprv_get_utc_time;
 use crate::common::slice_ext::SliceExt;
+use crate::common::udata::unless_removed;
 use crate::common::uenum::{Item, StringEnumeration};
 use crate::common::uinvchar::{invariant_prefix, uprv_is_invariant_ustring};
 use crate::common::uloc::{ulocimp_canonicalize, ulocimp_get_keyword_value};
@@ -225,14 +226,14 @@ fn has_month_names(locale: &Locale) -> bool {
         _ = used.add_likely_subtags();
         used = Locale::from_parts(used.get_language(), used.get_country(), b"", b"");
     }
-    ures_open(None, used.get_base_name())
-        .and_then(|mut calendars| {
-            // Without this key the calendar is looked up at the top level.
-            _ = calendars.descend(b"calendar");
-            calendars.get_by_key_with_fallback(b"gregorian")
-        })
-        .and_then(|gregorian| gregorian.get_by_key_with_fallback(b"monthNames"))
-        .is_ok()
+    let month_names = unless_removed(|| {
+        let mut calendars = ures_open(None, used.get_base_name())?;
+        // Without this key the calendar is looked up at the top level.
+        _ = calendars.descend(b"calendar");
+        (calendars.get_by_key_with_fallback(b"gregorian")?).get_by_key_with_fallback(b"monthNames")
+    });
+    // What `--trim` removed was a locale: "zh", which is the likely language of "cmn".
+    month_names.is_none_or(|names| names.is_ok())
 }
 
 impl WeekData {

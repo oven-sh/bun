@@ -1498,7 +1498,7 @@ const JSC::GlobalObjectMethodTable& GlobalObject::globalObjectMethodTable()
         &currentScriptExecutionOwner,
         &scriptExecutionStatus,
         &unsafeEvalNoop, // reportViolationForUnsafeEval
-        nullptr, // defaultLanguage
+        defaultLanguage,
 #if ENABLE(WEBASSEMBLY)
         &compileStreaming,
         &instantiateStreaming,
@@ -1538,7 +1538,7 @@ const JSC::GlobalObjectMethodTable& EvalGlobalObject::globalObjectMethodTable()
         &currentScriptExecutionOwner,
         &scriptExecutionStatus,
         &unsafeEvalNoop, // reportViolationForUnsafeEval
-        nullptr, // defaultLanguage
+        defaultLanguage,
 #if ENABLE(WEBASSEMBLY)
         &compileStreaming,
         &instantiateStreaming,
@@ -1578,7 +1578,7 @@ const JSC::GlobalObjectMethodTable& StandaloneGlobalObject::globalObjectMethodTa
         &currentScriptExecutionOwner,
         &scriptExecutionStatus,
         &unsafeEvalNoop, // reportViolationForUnsafeEval
-        nullptr, // defaultLanguage
+        defaultLanguage,
 #if ENABLE(WEBASSEMBLY)
         &compileStreaming,
         &instantiateStreaming,

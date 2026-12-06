@@ -506,16 +506,9 @@ pub(crate) fn list_as_eslint_8(
     if let Some(directory) = directories.find(has_none) {
         return Err([b"No ESLint configuration found in ", directory, b"."].concat());
     }
-    let listed = targets.into_iter().filter_map(|it| {
-        let is_ignored = match it.status {
-            Status::Matched(_) => false,
-            Status::Ignored => true,
-            Status::External | Status::Unconfigured => return None,
-        };
-        Some(Listed {
-            path: it.path,
-            is_ignored,
-        })
+    let listed = targets.into_iter().filter_map(|it| match it.status {
+        Status::Matched(_) | Status::Ignored => Some(Listed { path: it.path }),
+        Status::External | Status::Unconfigured => None,
     });
     Ok(listed.collect())
 }

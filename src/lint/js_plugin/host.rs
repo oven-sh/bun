@@ -919,8 +919,6 @@ fn about(it: &Json, needs_config_file: bool) -> About {
             Some(b"layout") => Some(Kind::Layout),
             _ => None,
         },
-        is_fixable: it.get(b"fixable").and_then(Json::as_bool) == Some(true),
-        has_suggestions: it.get(b"hasSuggestions").and_then(Json::as_bool) == Some(true),
         schema: match it.get(b"schema") {
             None | Some(Json::Null) => Schema::None,
             Some(Json::Bool(false)) => Schema::Any,
@@ -945,7 +943,7 @@ fn about(it: &Json, needs_config_file: bool) -> About {
 }
 
 /// Reads a plugin's description:
-/// `{ name, isAlias, id, file, export, hasNothing, rules: [{ name, at, type, fixable, hasSuggestions, schema, .. }] }`,
+/// `{ name, isAlias, id, file, export, hasNothing, rules: [{ name, at, type, schema, .. }] }`,
 /// where `..` is `defaultOptions`, `deprecated` and `replacedBy`. The rules are numbered from `first`, in that order.
 /// `position` is the plugin's index. `needs_config_file` means no module exports it.
 fn plugin_from_description(

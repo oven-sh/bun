@@ -44,7 +44,7 @@ function writeCopyFor(platform: number, path: string) {
 }
 
 /** An executable of Windows without code: an identity, the descriptions, and the head of the built-in modules. */
-function writeExecutableOfWindows(engine: Buffer, path: string) {
+function writeExecutableOfWindows(engine: Uint8Array, path: string) {
   const description = Buffer.from(engine);
   description[offsetOfPlatform] = platforms.windows;
   const padded = (bytes: Buffer, multiple: number) =>
@@ -234,13 +234,19 @@ await Promise.all(archs.map((arch, index) => Bun.build({
 `,
     });
     const folder = String(dir);
-    const described = Bun.spawnSync({
+    await using lister = Bun.spawn({
       cmd: [testaot!, "list", "runtime-description", "--target-runtime=other-cpu"],
       env: toolEnv,
+      stderr: "pipe",
     });
-    expect(described.stderr.toString()).toBe("");
+    const [description, stderr, exitCode] = await Promise.all([
+      lister.stdout.bytes(),
+      lister.stderr.text(),
+      lister.exited,
+    ]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
     writeExecutableOfWindows(recordAt(findEngine()), join(folder, `${process.arch}.exe`));
-    writeExecutableOfWindows(described.stdout, join(folder, `${otherArch}.exe`));
+    writeExecutableOfWindows(description, join(folder, `${otherArch}.exe`));
 
     const atOnce = ["x64", "arm64", "x64", "arm64"];
     const build = (name: string, ...archs: string[]) => spawned([bunExe(), "build.ts", name, ...archs], folder, env);

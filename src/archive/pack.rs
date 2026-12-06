@@ -207,9 +207,9 @@ struct Zstd {
 }
 
 impl Zstd {
-    fn start(level: i32, len: Option<u64>) -> Self {
+    fn start(level: u8, len: Option<u64>) -> Self {
         Self {
-            stream: Box::new(ZstdStream::new(level, len)),
+            stream: Box::new(ZstdStream::new(level.into(), len)),
             compressed: Vec::new(),
         }
     }
@@ -232,7 +232,7 @@ impl Zstd {
 pub enum TarCompression {
     Gzip(Level),
     /// With the level, which is 1 to 22.
-    Zstd(i32),
+    Zstd(u8),
 }
 
 #[expect(clippy::large_enum_variant, reason = "there is one for each archive")]
@@ -342,7 +342,7 @@ pub fn to_file(files: Arc<[NewFile]>, recipe: Recipe, file: &File) -> Result<u64
 
 /// A zstd frame around `tarball`, which is taken as it is.
 #[optimize(size)]
-fn wrap(tarball: &Input, level: i32, sink: Sink) -> Result<Output> {
+fn wrap(tarball: &Input, level: u8, sink: Sink) -> Result<Output> {
     let (view, buffer) = (tarball.view(), Vec::new());
     let mut output = Output { sink, buffer };
     let mut zstd = Zstd::start(level, Some(view.size()));
@@ -360,12 +360,12 @@ fn wrap(tarball: &Input, level: i32, sink: Sink) -> Result<Output> {
     Ok(output)
 }
 
-pub fn wrap_to_vec(tarball: &Input, level: i32) -> Result<Vec<u8>> {
+pub fn wrap_to_vec(tarball: &Input, level: u8) -> Result<Vec<u8>> {
     Ok(wrap(tarball, level, Sink::Memory)?.buffer)
 }
 
 /// To a file like that of [`to_file`].
-pub fn wrap_to_file(tarball: &Input, level: i32, file: &File) -> Result<u64> {
+pub fn wrap_to_file(tarball: &Input, level: u8, file: &File) -> Result<u64> {
     let (fd, written) = (file.fd(), 0);
     Ok(wrap(tarball, level, Sink::File { fd, written })?.len())
 }

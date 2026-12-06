@@ -245,7 +245,7 @@ The rules below are the same for tarballs and zip archives, with or without a gl
 **Errors**
 
 - `extract()` rejects when it cannot create or write a file or a directory. The error has the `code` of the system call, or `"EXDEV"` for a symlink that is absolute or leads out of the target directory, and the `path` of the entry relative to the target directory.
-- A damaged tarball gives a `ReadError` without a `code`. `extract()` also rejects when the directories of a tarball, at 4 KiB each, add up to more than 64 MiB and more than 1,032 times its size. For a zip archive, see [Zip Archives](#zip-archives).
+- A damaged tarball gives a `ReadError` without a `code`. `extract()` also rejects when the directories of a tarball, at 4 KiB each, add up to more than 64 MiB and more than 1,032 times its size, or 32,768 times its size if it has a Zstandard layer. For a zip archive, see [Zip Archives](#zip-archives).
 - What Bun already wrote stays, except for a file that it could not finish.
 
 On Windows, `extract()` does not check the junctions and symlinks that already exist in the target directory.

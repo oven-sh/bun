@@ -573,7 +573,7 @@ impl Options {
         match self.compress {
             None => Ok(None),
             Some(Method::Gzip) => Ok(Some(TarCompression::Gzip(self.deflate_level(global)?))),
-            Some(Method::Zstd) => Ok(Some(TarCompression::Zstd(self.zstd_level(global)?))),
+            Some(Method::Zstd) => Ok(Some(TarCompression::Zstd(self.zstd_level(global)? as u8))),
             Some(_) => Err(global.throw_invalid_arguments(format_args!(
                 "Archive: compress option must be \"gzip\" or \"zstd\", unless format is \"zip\""
             ))),

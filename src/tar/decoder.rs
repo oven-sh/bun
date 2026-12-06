@@ -338,11 +338,6 @@ fn inner_output_limit(archive: &[u8]) -> usize {
     archive.len().saturating_mul(1032).max(64 * MIB)
 }
 
-/// The same for zstd, which makes a block of 128 KiB of 4 bytes.
-fn inner_zstd_output_limit(archive: &[u8]) -> usize {
-    archive.len().saturating_mul(32768).max(64 * MIB)
-}
-
 impl<'a> MemoryDecoder<'a> {
     /// Fails for what is not an archive, and if the first block of a layer does not decompress.
     pub fn new(data: &'a [u8], options: Options) -> Result<Self> {
@@ -353,7 +348,7 @@ impl<'a> MemoryDecoder<'a> {
             holes: 0,
         };
         this.decoder.inner_output_limit = inner_output_limit(data);
-        this.decoder.inner_zstd_output_limit = inner_zstd_output_limit(data);
+        this.decoder.inner_zstd_output_limit = zstd::most_output_of(data.len());
         let max_layers = match options.dialect {
             Dialect::General => MAX_LAYERS,
             Dialect::Npm => 1,
@@ -395,6 +390,12 @@ impl<'a> MemoryDecoder<'a> {
 
     pub fn entry(&self) -> &Entry {
         self.decoder.entry()
+    }
+
+    /// One makes more of an archive than gzip does.
+    pub fn has_zstd_layer(&self) -> bool {
+        let is_zstd = |layer: &Layer| matches!(layer.codec, Codec::Zstd(_));
+        self.decoder.layers.iter().any(is_zstd)
     }
 
     pub fn skipped_header(&self) -> bool {

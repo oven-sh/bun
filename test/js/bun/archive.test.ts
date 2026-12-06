@@ -813,6 +813,11 @@ describe("Bun.Archive", () => {
       expect(await extract(16384, Buffer.of())).toBe(0);
       expect(await extract(16384 + 1, Buffer.of())).toBe("The archive has too many directories");
       expect(await extract(16384 + 1, Buffer.alloc(66_000))).toBe(0);
+
+      // Zstandard makes up to 32,768 times the size of the archive, and here less than 4 bytes stand for a directory.
+      const zstd = Bun.zstdCompressSync(Buffer.concat([...headers, Buffer.alloc(1024)]));
+      expect(zstd.length * 1032).toBeLessThan(headers.length * 4096);
+      expect(await new Bun.Archive(zstd).extract(String(dir), { glob: "none" })).toBe(0);
     });
 
     // `tar --acls` stores these. GNU tar and node-tar take the permissions from the header.

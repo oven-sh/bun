@@ -12,6 +12,11 @@ pub fn starts_like_frame(data: &[u8]) -> bool {
     data.starts_with(&MAGIC)
 }
 
+/// What one layer can make of an archive of `len` bytes, a block of 128 KiB of 4 bytes, but not less than 64 MiB.
+pub fn most_output_of(len: usize) -> usize {
+    len.saturating_mul(32768).max(64 * 1024 * 1024)
+}
+
 fn of_codec(error: bun_zstd_decoder::Error) -> Error {
     match error {
         bun_zstd_decoder::Error::MemoryAllocation => Error::Alloc(bun_alloc::AllocError),

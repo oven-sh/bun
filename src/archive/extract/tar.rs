@@ -32,11 +32,14 @@ struct Directories {
 }
 
 impl Directories {
-    fn new(archive_len: usize) -> Self {
+    fn new(archive_len: usize, has_zstd_layer: bool) -> Self {
         Self {
             by_path: HashMap::default(),
             has_passed_over: false,
-            disk_left: most_contents_of(archive_len as u64),
+            disk_left: match has_zstd_layer {
+                true => bun_tar::zstd::most_output_of(archive_len) as u64,
+                false => most_contents_of(archive_len as u64),
+            },
             // Names take next to nothing once they are compressed.
             memory_left: archive_len.max(128 * 1024 * 1024),
         }
@@ -190,7 +193,8 @@ pub fn tarball(
     let mut reader = open_archive(data)?;
     let disk = Destination::make(root).map_err(Failure::Write)?;
     let was_empty = cfg!(windows) || disk.is_empty();
-    let (mut directories, mut detours) = (Directories::new(data.len()), Detours::default());
+    let directories = Directories::new(data.len(), reader.has_zstd_layer());
+    let (mut directories, mut detours) = (directories, Detours::default());
     let (mut symlinks, mut extracted) = (DeferredSymlinks::default(), Vec::new());
     let (mut strategy, mut count) = (WriteStrategy::default(), 0u32);
 

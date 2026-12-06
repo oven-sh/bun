@@ -421,9 +421,7 @@ impl ShellInterpreter {
     /// dropped.
     ///
     /// Note: `allocator` parameter dropped (always global mimalloc).
-    /// `ctx` is stored for `bun run` argv access from builtins; held as a raw
-    /// pointer because the interpreter outlives any single `&mut ContextData`
-    /// borrow.
+    /// `ctx` is stored for `bun run` argv access from builtins.
     // `ShellErr` is the shared shell-wide error type defined in `shell_body.rs`;
     // boxing it here would change `pub fn` signatures across every
     // `?`-propagating shell caller.
@@ -1401,8 +1399,7 @@ impl VarArgv {
                 if self.command_ctx.is_null() {
                     return;
                 }
-                // SAFETY: `command_ctx` is the process-global `ContextData`
-                // (see `init`); it outlives the interpreter.
+                // SAFETY: derived from the `ctx` argument of `init_and_run_impl`, which outlives the interpreter.
                 let ctx = unsafe { &*self.command_ctx };
                 if int as usize > ctx.passthrough.len() {
                     return;

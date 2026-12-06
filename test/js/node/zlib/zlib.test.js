@@ -2197,19 +2197,21 @@ it.skipIf(isWindows)("streams leave nothing but long work to the thread pool", a
   async function fixture() {
     const [fs, zlib] = [require("node:fs"), require("node:zlib")];
     const text = Buffer.from(Array.from({ length: 60000 }, (_, i) => (i * i) % 9973).join());
+    // The threads are stuck writing. On macOS a read() that starts as the last writer closes never returns.
+    const moreThanFits = Buffer.alloc(2 << 20);
     // One letter for each write: whether it got done while all threads were stuck.
     async function where(stream, chunks, undo, expected) {
       let [log, output] = ["", []];
       stream.on("data", chunk => output.push(chunk));
       for (const chunk of chunks) {
-        const stuck = ["a", "b"].map(fifo => fs.promises.readFile(fifo));
-        const writers = ["a", "b"].map(fifo => fs.openSync(fifo, "w"));
+        const stuck = ["a", "b"].map(fifo => fs.promises.writeFile(fifo, moreThanFits));
+        const readers = ["a", "b"].map(fifo => fs.openSync(fifo, "r"));
         let isDone = false;
         const written = new Promise(resolve => stream.write(chunk, resolve)).then(() => (isDone = true));
         for (let i = 0; i < 8; i++) await new Promise(setImmediate);
         log += isDone ? "." : "T";
-        writers.forEach(fd => fs.closeSync(fd));
-        await Promise.all([...stuck, written]);
+        readers.forEach(fd => fs.closeSync(fd));
+        await Promise.all([Promise.allSettled(stuck), written]);
       }
       await new Promise(resolve => stream.on("end", resolve).end());
       console.log(stream.constructor.name, log, undo(Buffer.concat(output)).equals(expected));

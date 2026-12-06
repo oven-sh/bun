@@ -82,7 +82,7 @@ struct ParseOutput<'t> {
 
 fn parse_impl(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     opts: JSONOptions,
     check_len: bool,
 ) -> crate::Result<ParseOutput<'static>> {
@@ -91,7 +91,7 @@ fn parse_impl(
 
 fn parse_impl_in<'t>(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     opts: JSONOptions,
     check_len: bool,
     tape_alloc: E::TapeAlloc<'t>,
@@ -107,26 +107,30 @@ fn parse_impl_in<'t>(
     if let Some(e) = sidx.index_error {
         return Err(report_index_error(e, source, log));
     }
-    let log_mark = (log.errors, log.msgs.len());
+    let log_mark = (log.errors.get(), log.msgs.len());
     let result = run_stage2(source, log, &mut sidx, opts, check_len, tape_alloc);
 
-    let drop_stage2_errors = |log: &mut bun_ast::Log| {
-        let mut i = log_mark.1;
-        while i < log.msgs.len() {
-            if log.msgs[i].kind == bun_ast::Kind::Err {
-                log.msgs.remove(i);
-            } else {
-                i += 1;
+    let drop_stage2_errors = |log: &bun_ast::Log| {
+        log.msgs.with_taken(|msgs| {
+            let mut i = log_mark.1;
+            while i < msgs.len() {
+                if msgs[i].kind == bun_ast::Kind::Err {
+                    msgs.remove(i);
+                } else {
+                    i += 1;
+                }
             }
-        }
-        log.errors = log_mark.0;
+        });
+        log.errors.set(log_mark.0);
     };
     let min_stage2_err = |log: &bun_ast::Log| {
-        log.msgs[log_mark.1..]
-            .iter()
-            .filter(|m| m.kind == bun_ast::Kind::Err)
-            .filter_map(|m| m.data.location.as_ref().map(|l| l.offset))
-            .min()
+        log.msgs.with_taken(|msgs| {
+            msgs[log_mark.1..]
+                .iter()
+                .filter(|m| m.kind == bun_ast::Kind::Err)
+                .filter_map(|m| m.data.location.as_ref().map(|l| l.offset))
+                .min()
+        })
     };
     let rejected_comment = |sidx: &StructuralIndex, before: usize| {
         !opts.allow_comments
@@ -142,11 +146,13 @@ fn parse_impl_in<'t>(
             IndexError::DocumentTooLarge => 0,
         };
         if !rejected_comment(&sidx, pos) {
-            let earlier_stage2_err = log.msgs[log_mark.1..]
-                .iter()
-                .filter(|m| m.kind == bun_ast::Kind::Err)
-                .filter_map(|m| m.data.location.as_ref())
-                .any(|l| l.offset + l.length.max(1) <= pos);
+            let earlier_stage2_err = log.msgs.with_taken(|msgs| {
+                msgs[log_mark.1..]
+                    .iter()
+                    .filter(|m| m.kind == bun_ast::Kind::Err)
+                    .filter_map(|m| m.data.location.as_ref())
+                    .any(|l| l.offset + l.length.max(1) <= pos)
+            });
             if !earlier_stage2_err {
                 drop_stage2_errors(log);
                 return Err(report_index_error(e, source, log));
@@ -170,7 +176,7 @@ fn parse_impl_in<'t>(
         );
         return Err(crate::Error::SyntaxError);
     }
-    if sidx.index_error.is_some() || (result.is_ok() && log.errors > log_mark.0) {
+    if sidx.index_error.is_some() || (result.is_ok() && log.errors.get() > log_mark.0) {
         return Err(crate::Error::SyntaxError);
     }
     result
@@ -178,7 +184,7 @@ fn parse_impl_in<'t>(
 
 fn run_stage2<'s, 't>(
     source: &'s bun_ast::Source<'s>,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     sidx: &mut StructuralIndex<'s>,
     opts: JSONOptions,
     check_len: bool,
@@ -204,7 +210,7 @@ fn run_stage2<'s, 't>(
 fn report_index_error(
     err: IndexError,
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> crate::Error {
     match err {
         IndexError::UnterminatedBlockComment { .. } => {
@@ -300,7 +306,7 @@ pub fn guess_indentation(s: &[u8]) -> Indentation {
 /// Parse JSON into the classic `E::Object` / `E::Array` AST, with every string stored as UTF-8.
 pub fn parse_utf8(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     parse_utf8_impl::<false>(source, log, bump)
@@ -309,7 +315,7 @@ pub fn parse_utf8(
 #[inline]
 pub fn parse_utf8_impl<const CHECK_LEN: bool>(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     if source.contents.is_empty() {
@@ -320,7 +326,7 @@ pub fn parse_utf8_impl<const CHECK_LEN: bool>(
 
 fn parse_classic(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
     opts: JSONOptions,
     check_len: bool,
@@ -352,7 +358,7 @@ fn parse_classic(
 pub fn clone_out_of_store(
     root: &Expr,
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     root.deep_clone(bump).map_err(|err| {
@@ -370,25 +376,19 @@ pub fn clone_out_of_store(
 
 impl ParsedJson {
     /// Strict JSON.
-    pub fn parse_json(
-        source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
-    ) -> crate::Result<ParsedJson> {
+    pub fn parse_json(source: &bun_ast::Source, log: &bun_ast::Log) -> crate::Result<ParsedJson> {
         parse_to_rows(source, log, JSON_OPTS, false)
     }
 
     /// JSONC (comments and trailing commas).
-    pub fn parse_jsonc(
-        source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
-    ) -> crate::Result<ParsedJson> {
+    pub fn parse_jsonc(source: &bun_ast::Source, log: &bun_ast::Log) -> crate::Result<ParsedJson> {
         parse_to_rows(source, log, TSCONFIG_OPTS, false)
     }
 
     /// JSONC, with nothing but whitespace and comments after the value.
     pub fn parse_jsonc_document(
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> crate::Result<ParsedJson> {
         parse_to_rows(source, log, TSCONFIG_OPTS, true)
     }
@@ -396,7 +396,7 @@ impl ParsedJson {
     /// package.json (comments & trailing commas allowed).
     pub fn parse_package_json(
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> crate::Result<ParsedJson> {
         parse_to_rows(source, log, PACKAGE_JSON_OPTS, false)
     }
@@ -404,7 +404,7 @@ impl ParsedJson {
     /// A document fetched from an npm registry: strict JSON with no duplicate-key warnings.
     pub fn parse_npm_manifest(
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> crate::Result<ParsedJson> {
         const MANIFEST_OPTS: JSONOptions = JSONOptions {
             json_warn_duplicate_keys: false,
@@ -417,7 +417,7 @@ impl ParsedJson {
 /// [`ParsedJson::parse_json`], with the whole document (tape included) allocated in `arena`.
 pub fn parse_json_into_arena(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     arena: &Bump,
 ) -> crate::Result<Expr> {
     parse_to_rows_in(source, log, JSON_OPTS, arena)
@@ -426,7 +426,7 @@ pub fn parse_json_into_arena(
 /// [`parse_json_into_arena`] for the JSONC dialect (comments, trailing commas).
 pub fn parse_jsonc_into_arena(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     arena: &Bump,
 ) -> crate::Result<Expr> {
     parse_to_rows_in(source, log, TSCONFIG_OPTS, arena)
@@ -434,7 +434,7 @@ pub fn parse_jsonc_into_arena(
 
 fn parse_to_rows(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     opts: JSONOptions,
     check_len: bool,
 ) -> crate::Result<ParsedJson> {
@@ -460,7 +460,7 @@ fn parse_to_rows(
 
 fn parse_to_rows_in(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     opts: JSONOptions,
     arena: &Bump,
 ) -> crate::Result<Expr> {
@@ -480,7 +480,7 @@ fn parse_to_rows_in(
 /// Parse package.json (comments & trailing commas allowed) into the classic `E::Object` AST.
 pub fn parse_package_json_utf8(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     if source.contents.is_empty() {
@@ -499,7 +499,7 @@ pub struct JsonResult {
 pub fn parse_package_json_utf8_with_opts(
     opts: JSONOptions,
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<JsonResult> {
     if source.contents.is_empty() {
@@ -516,7 +516,7 @@ pub fn parse_package_json_utf8_with_opts(
 }
 
 /// The strings of the result are in `bump`: `json` belongs to an object that the next macro can free.
-pub fn parse_for_macro(json: &[u8], log: &mut bun_ast::Log, bump: &Bump) -> crate::Result<Expr> {
+pub fn parse_for_macro(json: &[u8], log: &bun_ast::Log, bump: &Bump) -> crate::Result<Expr> {
     if json.is_empty() {
         return Ok(empty_object_expr());
     }
@@ -528,7 +528,7 @@ pub fn parse_for_macro(json: &[u8], log: &mut bun_ast::Log, bump: &Bump) -> crat
 #[inline]
 pub fn parse_ts_config(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     if source.contents.is_empty() {
@@ -540,7 +540,7 @@ pub fn parse_ts_config(
 /// `.env` / `--define` values: JSON, keywords, or an implicitly-quoted string.
 pub fn parse_env_json(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     let contents: &[u8] = &source.contents;
@@ -624,7 +624,7 @@ fn leads_a_number(contents: &[u8]) -> bool {
 
 fn parse_auto_quoted_string(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     let contents: &[u8] = &source.contents;
@@ -659,7 +659,7 @@ fn parse_auto_quoted_string(
 /// Extracts the top-level `name` and `version` strings from a package.json.
 pub struct PackageJSONVersionChecker<'a> {
     source: &'a bun_ast::Source<'a>,
-    log: &'a mut bun_ast::Log,
+    log: &'a bun_ast::Log,
 
     pub(crate) found_version_buf: [u8; 1024],
     pub(crate) found_name_buf: [u8; 1024],
@@ -670,7 +670,7 @@ pub struct PackageJSONVersionChecker<'a> {
 }
 
 impl<'a> PackageJSONVersionChecker<'a> {
-    pub fn init(source: &'a bun_ast::Source<'a>, log: &'a mut bun_ast::Log) -> Self {
+    pub fn init(source: &'a bun_ast::Source<'a>, log: &'a bun_ast::Log) -> Self {
         Self {
             source,
             log,
@@ -683,10 +683,10 @@ impl<'a> PackageJSONVersionChecker<'a> {
         }
     }
 
-    /// Whether the checker's exclusively-borrowed `Log` recorded any errors.
+    /// Whether the checker's `Log` recorded any errors.
     #[inline]
     pub fn has_errors(&self) -> bool {
-        self.log.errors > 0
+        self.log.has_errors()
     }
 
     #[inline]
@@ -934,7 +934,7 @@ fn skip_json_value(contents: &[u8], p: usize) -> Option<usize> {
 pub fn materialize(
     root: &Expr,
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     materialize_impl(root, source, bump, false).inspect_err(|_| {
@@ -1125,13 +1125,14 @@ mod tests {
         };
         let first_msg = log
             .msgs
+            .get_mut()
             .first()
             .map(|m| String::from_utf8_lossy(&m.data.text).into_owned())
             .unwrap_or_default();
         Parsed {
             root: r.ok(),
-            errors: log.errors as usize,
-            warnings: log.warnings as usize,
+            errors: log.errors.get() as usize,
+            warnings: log.warnings.get() as usize,
             first_msg,
             _bump: bump,
             _tape: tape,
@@ -1614,7 +1615,7 @@ mod tests {
                 parsed.root.data,
                 js_ast::expr::Data::EObjectJSON(_)
             ));
-            assert_eq!(log.warnings as usize, warnings, "{path}");
+            assert_eq!(log.warnings.get() as usize, warnings, "{path}");
         }
     }
 

@@ -1288,7 +1288,17 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     stop_dns_for_vm_teardown,
     stop_active_handles_for_vm_teardown,
     disarm_all_timers_for_vm_teardown,
+    start_telemetry: bun_telemetry_jsc::before_entry_point,
+    flush_telemetry: bun_telemetry_jsc::flush,
 };
+
+#[bun_core::define_linked(bun_telemetry_jsc)]
+fn __bun_os_hostname_and_release() -> (bun_core::String, bun_core::String) {
+    (
+        crate::node::os::hostname_string(),
+        crate::node::os::release(),
+    )
+}
 
 // ════════════════════════════════════════════════════════════════════════════
 // WebWorker / Debugger runtime hooks

@@ -710,6 +710,11 @@ extern "C"
     }
   }
 
+  uint32_t *uws_res_telemetry_tag(int ssl, uws_res_r res) {
+    if (ssl) return &((uWS::HttpResponse<true> *)res)->getHttpResponseData()->telemetryTag;
+    return &((uWS::HttpResponse<false> *)res)->getHttpResponseData()->telemetryTag;
+  }
+
   void uws_res_mark_fixed_length_file_body(int ssl, uws_res_r res) {
     if (ssl) {
       uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;

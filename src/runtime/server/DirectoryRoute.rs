@@ -9,6 +9,7 @@ use bun_io::FileType;
 use bun_ptr::RefPtr;
 use bun_resolver::fs::StatHash;
 use bun_sys::{self, Fd, File};
+use bun_telemetry_jsc::http_server::AnsweredRequest;
 use bun_uws::{AnyRequest, AnyResponse};
 
 use crate::server::file_response_stream::{StartOptions as FileResponseStreamOptions, StreamOwner};
@@ -110,6 +111,13 @@ impl DirectoryRoute {
     fn on(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse, method: Method) {
         debug_assert!(self.server.get().is_some());
         let route = PendingRequest::new(self);
+        let mut span = route
+            .server
+            .get()
+            .map_or_else(AnsweredRequest::default, |server| {
+                server.begin_span(&req, resp, route.as_ptr().cast_const().cast())
+            });
+        span.set_status(404);
 
         let mut path_buf = bun_paths::path_buffer_pool::get();
         let Some((rel_len, had_trailing_slash)) =
@@ -131,6 +139,7 @@ impl DirectoryRoute {
                     return;
                 }
                 req.set_yield(false);
+                span.set_status(301);
                 write_status(resp, 301);
                 resp.write_header(b"location", &loc.0[..n]);
                 resp.end(b"", resp.should_close_connection());
@@ -162,6 +171,7 @@ impl DirectoryRoute {
             status_for_preconditions(&req, method, 200, Some(etag), || last_modified_ms, range);
 
         req.set_yield(false);
+        span.set_status(status_code);
         write_status(resp, status_code);
 
         let ext: &[u8] = if is_index {
@@ -226,7 +236,7 @@ impl DirectoryRoute {
             pollable: false,
             offset: body_offset,
             length: Some(body_len),
-            owner: StreamOwner::DirectoryRoute(route),
+            owner: StreamOwner::DirectoryRoute(route, span),
         });
     }
 

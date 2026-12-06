@@ -3493,6 +3493,29 @@ pub(crate) fn write_file_with_source_destination(
 ///   comes from JS must go through [`write_destination_from_js`] first.
 pub(crate) fn write_file_internal(
     cx: &bun_jsc::JsThread<'_>,
+    destination: &mut PathOrBlob,
+    data: JSValue,
+    options: WriteFileOptions,
+) -> JsResult<JSValue> {
+    // S3 is no file system.
+    let is_s3 = match destination {
+        PathOrBlob::Path(path_or_fd) => is_s3_path(path_or_fd),
+        PathOrBlob::Blob(blob) => blob.is_s3(),
+    };
+    if is_s3 {
+        return write_to_destination(cx, destination, data, options);
+    }
+    let span = bun_telemetry_jsc::fs::begin_promise(cx.global(), "write", || match destination {
+        PathOrBlob::Path(PathOrFileDescriptor::Path(path)) => Some(path.slice()),
+        PathOrBlob::Path(PathOrFileDescriptor::Fd(_)) => None,
+        PathOrBlob::Blob(blob) => blob.store.get().as_ref()?.get_path(),
+    });
+    let result = write_to_destination(cx, destination, data, options);
+    span.end_with(cx.global(), result)
+}
+
+fn write_to_destination(
+    cx: &bun_jsc::JsThread<'_>,
     path_or_blob_: &mut PathOrBlob,
     data: JSValue,
     options: WriteFileOptions,

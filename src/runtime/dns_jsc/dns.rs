@@ -35,6 +35,7 @@ use bun_jsc::{
 };
 use bun_ptr::RefPtr;
 use bun_sys::{self as sys};
+use bun_telemetry_jsc::{Failed, Instrument, NativeSpan, PromiseSpan, Record, SpanKind};
 use bun_threading::{Guarded, ThreadPool, WorkPool};
 use bun_uws::{ConnectingSocket, Loop};
 use bun_wyhash::hash as wyhash;
@@ -319,7 +320,7 @@ impl bun_jsc::JobContext for ServiceLookup {
     fn then(this: Self, (request, global): Self::Js, _: &bun_jsc::JsThread<'_>) -> JsResult<()> {
         let lookup = DNSLookup {
             global_this: global,
-            caller: Caller::Node(request, Order::Verbatim),
+            caller: Caller::Node(request, Order::Verbatim, NativeSpan::NONE),
             context: this.context,
         };
         let answered = Answered {
@@ -375,9 +376,14 @@ impl NodeRequest {
     }
 }
 
+fn describe_lookup(record: &mut Record, name: &[u8]) {
+    record.set_name(b"dns.lookup");
+    record.attr("dns.question.name", name);
+}
+
 enum Caller {
     Bun(JSPromiseStrong),
-    Node(NodeRequest, Order),
+    Node(NodeRequest, Order, NativeSpan),
 }
 
 struct DNSLookup {
@@ -408,9 +414,10 @@ impl DNSLookup {
         global_this: &JSGlobalObject,
         req: (ReqWrap<'_>, JsLocal<'_>),
         order: Order,
+        span: NativeSpan,
     ) -> Self {
         let request = NodeRequest::new(global_this, req);
-        Self::init(global_this, Caller::Node(request, order))
+        Self::init(global_this, Caller::Node(request, order, span))
     }
 
     /// Runs script. The caller's loop scope or task drains the microtasks.
@@ -433,7 +440,8 @@ impl DNSLookup {
                 let _context = vm.enter_context(self.context);
                 crate::dispatch::fold(outcome.settle(promise, kind, name, global));
             }
-            Caller::Node(request, order) => {
+            Caller::Node(request, order, span) => {
+                span.end_with(|r| outcome.describe_getaddrinfo(r));
                 if global.bun_vm().is_context_live(self.context) {
                     let arguments = outcome.to_arguments(kind, order, request.ttl, global);
                     request.complete(global, arguments);
@@ -483,6 +491,18 @@ impl Outcome {
         let error =
             answer_jsc::error_for_promise(error, kind.syscall(), hostname, promise.get(), global);
         promise.reject(global, error)
+    }
+
+    /// With the `code` that `DNSException` in `internal/dns.ts` gives the error.
+    fn describe_getaddrinfo(&self, record: &mut Record) {
+        let code = match self {
+            Self::Native(Ok(list)) if !list.is_empty() => return,
+            Self::Native(Err(it)) if !matches!(it.uv, UV_EAI_NODATA | UV_EAI_NONAME) => {
+                bun_sys::UV_E::name(it.uv).unwrap_or_default()
+            }
+            _ => "ENOTFOUND",
+        };
+        record.fail_with_code(code.as_bytes(), b"");
     }
 
     /// For `oncomplete`.
@@ -2096,7 +2116,7 @@ macro_rules! record_fns {
             req: (ReqWrap<'a>, JsLocal<'a>),
             name: &[u8],
         ) -> JsResult<c_int> {
-            let lookup = DNSLookup::with_request(cx.global(), req, Order::Verbatim);
+            let lookup = DNSLookup::with_request(cx.global(), req, Order::Verbatim, NativeSpan::NONE);
             self.resolve_record(RecordType::$record, name, lookup);
             Ok(0)
         }
@@ -2211,7 +2231,7 @@ impl Resolver {
         let Some(ip) = parse_address(&name) else {
             return Ok(UV_EINVAL);
         };
-        let lookup = DNSLookup::with_request(cx.global(), req, Order::Verbatim);
+        let lookup = DNSLookup::with_request(cx.global(), req, Order::Verbatim, NativeSpan::NONE);
         let send = |client: &mut Client, query| client.reverse(ip, query);
         self.ask(QueryKind::Addr, wyhash(&name), &name, lookup, send);
         Ok(0)
@@ -2257,9 +2277,12 @@ impl Resolver {
             }
         };
 
+        let span = PromiseSpan::start(global_this, Instrument::Dns, SpanKind::Client, |r| {
+            describe_lookup(r, name);
+        });
         let (lookup, promise) = DNSLookup::with_promise(global_this);
         global_resolver(global_this).do_lookup(name, port, options, lookup);
-        Ok(promise)
+        span.end_with(global_this, Ok(promise))
     }
 
     /// https://github.com/nodejs/node/blob/v26.12.1/src/cares_wrap.cc#L1976-L2040
@@ -2274,9 +2297,13 @@ impl Resolver {
         const DNS_ORDER_IPV4_FIRST: i32 = 1;
         const DNS_ORDER_IPV6_FIRST: i32 = 2;
 
+        let span = NativeSpan::start(cx.global(), Instrument::Dns, SpanKind::Client, |r| {
+            describe_lookup(r, hostname);
+        });
         // https://github.com/nodejs/node/blob/v26.12.1/deps/uv/src/unix/getaddrinfo.c#L144-L170
         let Some(host) = to_ascii_unless_mdns(hostname).filter(|it| (1..256).contains(&it.len()))
         else {
+            span.settle(Failed(b"EINVAL", b""));
             return Ok(UV_EINVAL);
         };
         let options = GetAddrInfoOptions {
@@ -2294,7 +2321,7 @@ impl Resolver {
             DNS_ORDER_IPV6_FIRST => Order::Ipv6first,
             _ => Order::Verbatim,
         };
-        let lookup = DNSLookup::with_request(cx.global(), req, order);
+        let lookup = DNSLookup::with_request(cx.global(), req, order, span);
         global_resolver(cx.global()).do_lookup(&host, 0, options, lookup);
         Ok(0)
     }

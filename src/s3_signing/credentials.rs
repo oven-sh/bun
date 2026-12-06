@@ -1293,8 +1293,7 @@ struct Trimall<'a>(&'a [u8]);
 
 impl core::fmt::Display for Trimall<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let words = self.0.split(|byte| matches!(byte, b' ' | b'\t'));
-        for (index, word) in words.filter(|word| !word.is_empty()).enumerate() {
+        for (index, word) in strings::tokenize_any(self.0, b" \t").enumerate() {
             if index > 0 {
                 f.write_str(" ")?;
             }

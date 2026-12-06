@@ -368,11 +368,10 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
         return;
     }
 
-    let unix: Option<&'static [u8]> = env_var::BUN_INSPECT.get().filter(|value| !value.is_empty());
+    let unix: Option<&'static [u8]> = env_var::BUN_INSPECT.get_not_empty();
     let connect_to: &'static [u8] = env_var::BUN_INSPECT_CONNECT_TO.get().unwrap_or(b"");
 
-    // The suffix says when the program starts. It is not part of the address, whatever form the address
-    // has, and nothing else knows it: what reads the address gets the text before the suffix.
+    // Nothing else knows the suffix: what reads the address gets the text before it.
     let without_break = unix.and_then(|value| value.strip_suffix(b"?break=1"));
     let without_wait = unix.and_then(|value| value.strip_suffix(b"?wait=1"));
     let set_breakpoint_on_first_line = without_break.is_some();

@@ -732,7 +732,7 @@ export class BunTestController implements vscode.Disposable {
         ? `${this.signal!.url}?wait=1`
         : `${this.signal!.url}`;
 
-    // right now there isnt a way to tell socket method to wait for the connection
+    // A Bun that reads `?wait=1` as part of a unix:// path never dials the socket: such a signal takes --inspect-wait.
     if (!inspectorUrl?.includes("?wait=1")) {
       args.push(`--inspect-wait=${this.signal!.url}`);
       inspectorUrl = undefined;

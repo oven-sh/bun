@@ -136,6 +136,8 @@ export default function (
   send: (message: string | string[]) => void,
   close: () => void,
   isAutomatic: boolean,
+  // The program does not start before a client attaches here, and no flag opened a second endpoint.
+  waitsForClient: boolean,
   urlIsServer: boolean,
   isNodeInspector: boolean,
   reportNodeInspectorServerStarted: (url: string, controlCallback?: (message: string) => void, error?: string) => void,
@@ -253,9 +255,9 @@ export default function (
   }
 
   // If the user types --inspect, we print the URL to the console.
-  // If the user is using an editor extension, don't print anything: it set BUN_INSPECT to a URL that it chose.
-  // A path that Bun made is in no URL that anybody has, so that URL is printed for BUN_INSPECT too.
-  if (!isAutomatic || debug.hasRandomPath) {
+  // If the user is using an editor extension, don't print anything.
+  // A program that waits for a client at a URL that only Bun knows can go on only if that URL is printed.
+  if (!isAutomatic || (waitsForClient && debug.isUrlOnlyKnownHere)) {
     const debugUrl = debug.url;
     if (debugUrl) {
       const { protocol, href, host, pathname } = debugUrl;
@@ -314,8 +316,8 @@ function unescapeUnixSocketUrl(href: string) {
 
 class Debugger {
   #url?: URL;
-  // The address had no path, so the path is one that `parseUrl` made.
-  #hasRandomPath = false;
+  // `parseUrl` made the path, or the system gave the port.
+  #isUrlOnlyKnownHere = false;
   #createBackend: (refEventLoop: boolean, receive: (...messages: string[]) => void) => Backend;
   // node:inspector mode: connections speak the V8 Chrome DevTools Protocol and
   // /json discovery endpoints are served.
@@ -373,7 +375,7 @@ class Debugger {
 
     const listenAt = parseUrl(url);
     this.#url = listenAt.url;
-    this.#hasRandomPath = listenAt.hasRandomPath;
+    this.#isUrlOnlyKnownHere = listenAt.hasRandomPath;
     this.#listen();
   }
 
@@ -381,8 +383,8 @@ class Debugger {
     return this.#url;
   }
 
-  get hasRandomPath(): boolean {
-    return this.#hasRandomPath;
+  get isUrlOnlyKnownHere(): boolean {
+    return this.#isUrlOnlyKnownHere;
   }
 
   // Stops the node:inspector server and terminates its connections
@@ -411,6 +413,7 @@ class Debugger {
       });
 
       this.#server = server;
+      this.#isUrlOnlyKnownHere ||= !Number(port);
       this.#url!.hostname = server.hostname!;
       this.#url!.port = `${server.port}`;
       return;

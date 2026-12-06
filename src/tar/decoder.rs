@@ -83,8 +83,6 @@ pub struct Decoder {
     /// What the layers behind the first have put out, and may.
     inner_output: usize,
     inner_output_limit: usize,
-    /// One of the layers is zstd, which makes more of its input than gzip does.
-    has_zstd_layer: bool,
 }
 
 impl Decoder {
@@ -101,7 +99,6 @@ impl Decoder {
             tar: Reader::new(options),
             inner_output: 0,
             inner_output_limit: usize::MAX,
-            has_zstd_layer: false,
         })
     }
 
@@ -138,7 +135,7 @@ impl Decoder {
         let start = layer.out.len();
         loop {
             let (below, rest) = self.layers.split_at_mut(index);
-            let Some(layer) = rest.first_mut() else {
+            let Some((layer, above)) = rest.split_first_mut() else {
                 return Ok((used_total, true));
             };
             let (source, source_eof) = match below.last() {
@@ -157,7 +154,9 @@ impl Decoder {
                 self.inner_output = self.inner_output.saturating_add(produced);
                 let limit = self.inner_output_limit;
                 if self.inner_output > limit {
-                    decoded = Err(match self.has_zstd_layer {
+                    let is_zstd = |layer: &Layer| matches!(layer.codec, Codec::Zstd(_));
+                    let inner = below.iter().skip(1).chain(above.iter());
+                    decoded = Err(match is_zstd(layer) || inner.into_iter().any(is_zstd) {
                         true => Error::InnerZstdLayersTooLarge { limit },
                         false => Error::InnerLayersTooLarge { limit },
                     });
@@ -320,7 +319,8 @@ fn holes_limit(archive: &[u8]) -> usize {
         .clamp(64 * MIB, 1024 * MIB)
 }
 
-/// Every layer multiplies the size. Held to what one layer can make of the input: 258 bytes of 2 bits.
+/// Every layer multiplies the size. Held to what one layer of gzip can make of the input: 258 bytes of 2 bits.
+/// An outermost layer of zstd is held to the same, as it can make 32 times more.
 fn inner_output_limit(archive: &[u8]) -> usize {
     archive.len().saturating_mul(1032).max(64 * MIB)
 }
@@ -346,9 +346,10 @@ impl<'a> MemoryDecoder<'a> {
             let codec = if gzip::starts_like_header(source) {
                 Codec::Gzip(gzip::Decoder::new(options.dialect))
             } else if options.zstd && zstd::starts_like_frame(source) {
-                this.decoder.has_zstd_layer = true;
-                this.decoder.inner_output_limit = zstd::most_output_of(data.len());
-                Codec::Zstd(Box::new(zstd::Decoder::new(!layers.is_empty())))
+                Codec::Zstd(Box::new(match layers.is_empty() {
+                    true => zstd::Decoder::outermost(inner_output_limit(data)),
+                    false => zstd::Decoder::inner(),
+                }))
             } else {
                 break;
             };
@@ -378,11 +379,6 @@ impl<'a> MemoryDecoder<'a> {
 
     pub fn entry(&self) -> &Entry {
         self.decoder.entry()
-    }
-
-    /// One makes more of an archive than gzip does.
-    pub fn has_zstd_layer(&self) -> bool {
-        self.decoder.has_zstd_layer
     }
 
     pub fn skipped_header(&self) -> bool {

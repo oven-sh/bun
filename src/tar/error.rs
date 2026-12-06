@@ -82,6 +82,10 @@ pub enum Error {
         "The gzip and zstd layers inside the first one decompress to more than {limit} bytes, the most that is read from an archive of this size"
     )]
     InnerZstdLayersTooLarge { limit: usize },
+    #[error(
+        "The zstd layer decompresses to more than {limit} bytes, the most that is read from an archive of this size"
+    )]
+    ZstdLayerTooLarge { limit: usize },
     #[error("truncated zstd input")]
     TruncatedZstd,
     #[error("zstd decompression failed")]

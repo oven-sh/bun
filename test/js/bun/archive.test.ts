@@ -815,10 +815,13 @@ describe("Bun.Archive", () => {
       expect(await extract(16384 + 1, Buffer.of())).toBe("The archive has too many directories");
       expect(await extract(16384 + 1, Buffer.alloc(66_000))).toBe(0);
 
-      // Zstandard makes up to 32,768 times the size of the archive, and here less than 4 bytes stand for a directory.
-      const zstd = Bun.zstdCompressSync(Buffer.concat([...headers, Buffer.alloc(1024)]));
-      expect(zstd.length * 1032).toBeLessThan(headers.length * 4096);
-      expect(await new Bun.Archive(zstd).extract(String(dir), { glob: "none" })).toBe(0);
+      // The same for a layer of Zstandard, in which less than 4 bytes stand for a directory.
+      const zstd = (count: number) =>
+        new Bun.Archive(Bun.zstdCompressSync(Buffer.concat([...headers.slice(0, count), Buffer.alloc(1024)])))
+          .extract(String(dir), { glob: "none" })
+          .catch(error => error.message);
+      expect(await zstd(16384)).toBe(0);
+      expect(await zstd(16384 + 1)).toBe("The archive has too many directories");
     });
 
     // `tar --acls` stores these. GNU tar and node-tar take the permissions from the header.
@@ -3789,24 +3792,26 @@ describe("Bun.Archive", () => {
         expect(statSync(join(String(dir), "out")).size).toBeGreaterThan(32 * MiB);
       });
 
-      // 128 MiB of zeros in an archive of a few KiB, which is held, with a window of 2 MiB and a block of 64 KiB.
+      // 60 MiB of zeros in an archive of a few KiB, which is held, with a window of 2 MiB and a block of 64 KiB.
       test("the tarball inside is not held when the archive is extracted", async () => {
         using dir = tempDir("archive-zstd-memory", { zeros: "" });
-        truncateSync(join(String(dir), "zeros"), 128 * MiB);
+        truncateSync(join(String(dir), "zeros"), 60 * MiB);
         await Bun.Archive.write(join(String(dir), "tar.zst"), { zeros: Bun.file(join(String(dir), "zeros")) }, zst);
         expect(statSync(join(String(dir), "tar.zst")).size).toBeLessThan(MiB);
         expect(await peakOf(String(dir), `await new Bun.Archive(Bun.file("tar.zst")).extract("out");`)).toBeLessThan(
           32,
         );
-        expect(statSync(join(String(dir), "out", "zeros")).size).toBe(128 * MiB);
+        expect(statSync(join(String(dir), "out", "zeros")).size).toBe(60 * MiB);
       });
     });
 
-    // 32,768 times the size of the archive, which is as far as one layer goes, but not less than 64 MiB.
-    describe("inside another layer", () => {
+    // 1,032 times the size of the archive, which is as far as gzip goes, but not less than 64 MiB. zstd goes 32 times further.
+    describe("output limits", () => {
       const floor = 64 * MiB;
-      const tooLarge = (limit: number) =>
-        `The gzip and zstd layers inside the first one decompress to more than ${limit} bytes, the most that is read from an archive of this size`;
+      const outerTooLarge = (limit: number) =>
+        `The zstd layer decompresses to more than ${limit} bytes, the most that is read from an archive of this size`;
+      const innerTooLarge = (limit: number, layers = "gzip and zstd") =>
+        `The ${layers} layers inside the first one decompress to more than ${limit} bytes, the most that is read from an archive of this size`;
       // A file, then zeros up to `length`. One frame to a MiB, as compressing them all takes long.
       function layered(length: number, compress: (bytes: Uint8Array) => Buffer) {
         const file = ustarEntry("file", Buffer.from("x"));
@@ -3814,49 +3819,87 @@ describe("Bun.Archive", () => {
         const last = compress(Buffer.alloc(rest % MiB));
         return Buffer.concat([compress(file), ...Array(Math.floor(rest / MiB)).fill(zeros), last]);
       }
-
-      test("is read up to 64 MiB", async () => {
-        expect(await Promise.all([floor, floor + 1].map(length => keys(zstd(layered(length, zstd)))))).toEqual([
-          ["file"],
-          tooLarge(floor),
-        ]);
-      });
-
       // A skippable frame behind the outer layer holds no data, but it is part of the archive.
-      const size = 4096;
+      const size = 160 * 512;
       const padded = (bytes: Buffer) => Buffer.concat([bytes, skippableFrame(size - bytes.length - 8)]);
 
-      test("is read further in a longer archive", async () => {
-        const lengths = [size * 32768, size * 32768 + 1];
-        expect(await Promise.all(lengths.map(length => keys(padded(zstd(layered(length, zstd))))))).toEqual([
+      test("one layer is read up to 64 MiB", async () => {
+        expect(await Promise.all([floor, floor + 1].map(length => keys(layered(length, zstd))))).toEqual([
           ["file"],
-          tooLarge(size * 32768),
+          outerTooLarge(floor),
         ]);
       });
 
-      // An archive has one limit for all of its layers, which is that of zstd if one of them is zstd.
-      test.each([
-        ["zstd around gzip", (length: number) => zstd(layered(length, gzip))],
-        ["gzip around zstd", (length: number) => gzip(layered(length, zstd))],
-        ["zstd around gzip around zstd", (length: number) => zstd(gzip(layered(length, zstd)))],
-        ["gzip around gzip around zstd", (length: number) => gzip(gzip(layered(length, zstd)))],
-      ])("gzip layers count like zstd layers next to one: %s", async (_, wrap) => {
-        const [short, long] = [wrap(floor + MiB), wrap(size * 32768 + MiB)];
-        expect(await Promise.all([keys(short), keys(padded(short)), keys(padded(long))])).toEqual([
-          tooLarge(floor),
+      test("one layer is read further in a longer archive", async () => {
+        const lengths = [size * 1032, size * 1032 + 1];
+        expect(await Promise.all(lengths.map(length => keys(padded(layered(length, zstd)))))).toEqual([
           ["file"],
-          tooLarge(size * 32768),
+          outerTooLarge(size * 1032),
         ]);
+      });
+
+      // A tarball has no list of its entries, so all of it is read for any of them.
+      test("all of the tarball counts, whatever is selected", async () => {
+        const archive = new Bun.Archive(layered(floor + 1, zstd));
+        expect(await message(archive.files("file"))).toBe(outerTooLarge(floor));
+        expect(await message(archive.files("none"))).toBe(outerTooLarge(floor));
+      });
+
+      test("a file that is too long is not left behind", async () => {
+        using dir = tempDir("archive-zstd-limit", { zeros: "" });
+        const at = (name: string) => join(String(dir), name);
+        truncateSync(at("zeros"), 3 * floor);
+        await Bun.Archive.write(at("in.tar.zst"), { zeros: Bun.file(at("zeros")) }, zst);
+        expect(statSync(at("in.tar.zst")).size).toBeLessThan(floor / 1032);
+        for (const archive of [
+          new Bun.Archive(Bun.file(at("in.tar.zst"))),
+          new Bun.Archive(readFileSync(at("in.tar.zst"))),
+        ]) {
+          expect(await message(archive.files())).toBe(outerTooLarge(floor));
+          expect(await message(archive.extract(at("out")))).toBe(outerTooLarge(floor));
+          expect(await message(archive.extract(at("out"), { glob: "none" }))).toBe(outerTooLarge(floor));
+          expect(readdirSync(at("out"))).toEqual([]);
+        }
+        // What Bun writes stays a tarball for other tools, and for a limit that the caller chooses.
+        const tar = Bun.zstdDecompressSync(readFileSync(at("in.tar.zst")));
+        expect(tar.length).toBeGreaterThan(3 * floor);
+      });
+
+      test("the layers inside the first are read up to 64 MiB together", async () => {
+        expect(await Promise.all([floor, floor + 1].map(length => keys(zstd(layered(length, zstd)))))).toEqual([
+          ["file"],
+          innerTooLarge(floor),
+        ]);
+      });
+
+      test("the layers inside the first are read further in a longer archive", async () => {
+        const lengths = [size * 1032, size * 1032 + 1];
+        expect(await Promise.all(lengths.map(length => keys(padded(zstd(layered(length, zstd))))))).toEqual([
+          ["file"],
+          innerTooLarge(size * 1032),
+        ]);
+      });
+
+      test.each([
+        ["gzip in zstd", (length: number) => zstd(layered(length, gzip)), "gzip"],
+        ["gzip in gzip in zstd", (length: number) => zstd(gzip(layered(length, gzip))), "gzip"],
+        ["zstd in gzip", (length: number) => gzip(layered(length, zstd)), "gzip and zstd"],
+        ["zstd in gzip in zstd", (length: number) => zstd(gzip(layered(length, zstd))), "gzip and zstd"],
+        ["zstd in gzip in gzip", (length: number) => gzip(gzip(layered(length, zstd))), "gzip and zstd"],
+        ["gzip in zstd in gzip", (length: number) => gzip(zstd(layered(length, gzip))), "gzip and zstd"],
+      ])("the limit is that of gzip for any layers: %s", async (_, wrap, layers) => {
+        const [short, long] = [wrap(floor + MiB), wrap(size * 1032 + MiB)];
+        expect(
+          await Promise.all([keys(wrap(floor - MiB)), keys(short), keys(padded(short)), keys(padded(long))]),
+        ).toEqual([["file"], innerTooLarge(floor, layers), ["file"], innerTooLarge(size * 1032, layers)]);
       });
 
       test("extract() stops there too", async () => {
         using dir = tempDir("archive-zstd-inner-layers", {});
-        const archive = new Bun.Archive(zstd(layered(floor + 512, zstd)));
-        expect(await message(archive.extract(String(dir)))).toBe("ReadError");
-      });
-
-      test("one layer has no such limit", async () => {
-        expect(await keys(layered(floor + 512, zstd))).toEqual(["file"]);
+        const inner = new Bun.Archive(zstd(layered(floor + 512, zstd)));
+        expect(await message(inner.extract(String(dir)))).toBe("ReadError");
+        const outer = new Bun.Archive(layered(floor + 512, zstd));
+        expect(await message(outer.extract(String(dir)))).toBe(outerTooLarge(floor));
       });
     });
   });

@@ -42,11 +42,6 @@ pub fn starts_like_frame(data: &[u8]) -> bool {
     }
 }
 
-/// What one layer can make of an archive of `len` bytes, a block of 128 KiB of 4 bytes, but not less than 64 MiB.
-pub fn most_output_of(len: usize) -> usize {
-    len.saturating_mul(32768).max(64 * 1024 * 1024)
-}
-
 #[derive(Clone, Copy)]
 enum State {
     BetweenFrames,
@@ -61,21 +56,30 @@ pub struct Decoder {
     codec: bun_zstd_decoder::Decoder,
     state: State,
     is_inner: bool,
+    /// What it has put out, and may. A block of 128 KiB takes 4 bytes, which is 32 times what gzip makes of them.
+    made: usize,
+    most: usize,
 }
 
 impl Decoder {
-    /// `is_inner`: it reads what another layer puts out.
-    pub fn new(is_inner: bool) -> Self {
-        let mut codec = bun_zstd_decoder::Decoder::new();
-        if is_inner {
-            // It only refuses this in the middle of a frame.
-            let _ = codec.set_parameter(WINDOW_LOG_MAX_KEY, INNER_WINDOW_LOG_MAX);
-        }
+    /// For the archive as it is given. It puts out `most` bytes and no more.
+    pub fn outermost(most: usize) -> Self {
         Self {
-            codec,
+            codec: bun_zstd_decoder::Decoder::new(),
             state: State::BetweenFrames,
-            is_inner,
+            is_inner: false,
+            made: 0,
+            most,
         }
+    }
+
+    /// For what another layer puts out. The reader counts the output of these layers together.
+    pub fn inner() -> Self {
+        let mut this = Self::outermost(usize::MAX);
+        // It only refuses this in the middle of a frame.
+        let _ = (this.codec).set_parameter(WINDOW_LOG_MAX_KEY, INNER_WINDOW_LOG_MAX);
+        this.is_inner = true;
+        this
     }
 
     fn of_codec(&self, error: bun_zstd_decoder::Error) -> Error {
@@ -105,15 +109,21 @@ impl Decoder {
             let mut used = 0usize;
             let step = self.step(rest, eof, out, limit, &mut used);
             pos = pos.saturating_add(used);
-            match step {
-                Ok(None) => {}
-                Ok(Some(progress)) => return Ok((pos, progress)),
-                Err(error) => {
-                    self.state = State::Failed(error);
-                    out.truncate(before);
-                    return Err(error);
+            let failure = match step {
+                Ok(None) => continue,
+                Ok(Some(progress)) => {
+                    let produced = out.len().saturating_sub(before);
+                    self.made = self.made.saturating_add(produced);
+                    if self.made <= self.most {
+                        return Ok((pos, progress));
+                    }
+                    Error::ZstdLayerTooLarge { limit: self.most }
                 }
-            }
+                Err(error) => error,
+            };
+            self.state = State::Failed(failure);
+            out.truncate(before);
+            return Err(failure);
         }
     }
 

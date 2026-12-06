@@ -11283,9 +11283,11 @@ declare module "bun" {
      *   - **Blob/TypedArray/ArrayBuffer**: Wraps existing archive data (tar, tar.gz, tar.zst or zip). `files()` and `extract()`
      *     reject when the entries they select from a zip archive, or the inner layers of a tarball that was gzipped
      *     more than once, decompress to more than 1,032 times its size. Up to 64 MiB are always read.
-     *     If one of the layers is Zstandard, the limit is 32,768 times the size. A Zstandard frame that needs a
-     *     window of more than 128 MiB (`zstd --long=28` and above) is rejected, as by `Bun.zstdDecompressSync()`.
-     *     `zstdDecompressSync()` of `node:zlib` reads it with a higher `ZSTD_d_windowLogMax`.
+     *     The same limit holds for the tarball inside a `.tar.zst`, whatever `files()` and `extract()` select from it,
+     *     because Zstandard can make 32,768 times the size of its input. `Bun.zstdDecompressSync()` has no such limit.
+     *     A Zstandard frame that needs a window of more than 128 MiB (`zstd --long=28` and above) is rejected,
+     *     as by `Bun.zstdDecompressSync()`. `zstdDecompressSync()` of `node:zlib` reads it with a higher
+     *     `ZSTD_d_windowLogMax`.
      * @param options - Archive options, including format and compression settings
      *
      * @example

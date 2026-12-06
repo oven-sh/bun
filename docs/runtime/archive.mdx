@@ -245,7 +245,7 @@ The rules below are the same for tarballs and zip archives, with or without a gl
 **Errors**
 
 - `extract()` rejects when it cannot create or write a file or a directory. The error has the `code` of the system call, or `"EXDEV"` for a symlink that is absolute or leads out of the target directory, and the `path` of the entry relative to the target directory.
-- A damaged tarball gives a `ReadError` without a `code`. `extract()` also rejects when the directories of a tarball, at 4 KiB each, add up to more than 64 MiB and more than 1,032 times its size, or 32,768 times its size if it has a Zstandard layer. For a zip archive, see [Zip Archives](#zip-archives).
+- A damaged tarball gives a `ReadError` without a `code`. `extract()` also rejects when the directories of a tarball, at 4 KiB each, add up to more than 64 MiB and more than 1,032 times its size. For a zip archive, see [Zip Archives](#zip-archives).
 - What Bun already wrote stays, except for a file that it could not finish.
 
 On Windows, `extract()` does not check the junctions and symlinks that already exist in the target directory.
@@ -439,7 +439,7 @@ The `options` argument accepts:
 - `{ compress: "zstd", level: number }` - Zstandard with custom level 1-22 (1 = fastest, 22 = smallest)
 - `{ format: "zip" }` - Zip, see [Zip Archives](#zip-archives)
 
-Bun also reads an archive that was gzipped more than once. `files()` and `extract()` reject once the inner gzip layers decompress to more than 1,032 times the size of the archive as it was given. A single layer never goes past that ratio. Bun always reads up to 64 MiB from the inner layers.
+Bun also reads an archive that was gzipped more than once. `files()` and `extract()` reject once the inner gzip layers decompress to more than 1,032 times the size of the archive as it was given. A single gzip layer never goes past that ratio. Bun always reads up to 64 MiB from the inner layers.
 
 ### Zstandard
 
@@ -448,7 +448,7 @@ A `.tar.zst` that Bun writes is one Zstandard frame around the tarball, with a c
 - Bun compresses on one thread and looks back at most 8 MiB, at any level. Levels 20 to 22 therefore gain little over level 19.
 - Bun detects a Zstandard layer by the first four bytes of a frame (`28 B5 2F FD`). Skippable frames in the first 512 bytes can come before it, as `pzstd` writes them.
 - Bun reads frames that follow each other as one stream. `files()` rejects when a checksum does not match, and when something other than a frame follows the last frame.
-- Bun reads Zstandard and gzip layers inside each other, in any order. If one of the layers is Zstandard, the limit for the inner layers is 32,768 times the size of the archive as it was given, and 64 MiB at least.
+- Bun reads Zstandard and gzip layers inside each other, in any order. The limit for the inner layers is the same for both.
 - If you set `compress` for existing archive data, Bun compresses the data as it is. It does not decompress a `.tar.gz` to make a `.tar.zst`.
 
 Bun rejects a frame that needs a window of more than 128 MiB, which `zstd --long=28` and above can create. `files()` and `extract()` reject with a message that names the window. `Bun.zstdDecompressSync()` has the same limit. To read such an archive, decompress it with `node:zlib` and a higher limit first:
@@ -463,7 +463,14 @@ await pipeline(createReadStream("cache.tzst"), createZstdDecompress({ params }),
 const archive = new Bun.Archive(Bun.file("cache.tar"));
 ```
 
-A Zstandard layer inside another layer can ask for a window of 8 MiB at most.
+A Zstandard layer inside another layer can ask for a window of 8 MiB at most. Because `compress` wraps existing data as it is, do not set it for a `.tar.zst` from `zstd --ultra -20` and above, or from `zstd --long`: Bun does not read the result back if a frame inside asks for more.
+
+Zstandard can make 32,768 times the size of its input, where gzip makes 1,032 times at most. Bun holds a Zstandard layer to what gzip can make. `files()` and `extract()` reject once the tarball inside a `.tar.zst` is longer than 1,032 times the archive as it was given, and longer than 64 MiB. The message names the limit. This counts the whole tarball, whatever a glob selects, because a tarball has no list of its entries. Bun also writes such an archive without an error, for example from one large file of zeros. To read it, decompress it first, which has no such limit:
+
+```ts
+const tarball = Bun.zstdDecompressSync(await Bun.file("zeros.tar.zst").bytes());
+const archive = new Bun.Archive(tarball);
+```
 
 ## Zip Archives
 

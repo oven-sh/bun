@@ -1441,7 +1441,9 @@ impl Opened {
         match extracted {
             // Nothing is wrong with these, and there is something to do about them.
             Err(Failure::Tar(
-                tar::Error::ZstdWindowTooLarge | tar::Error::InnerZstdWindowTooLarge,
+                tar::Error::ZstdWindowTooLarge
+                | tar::Error::InnerZstdWindowTooLarge
+                | tar::Error::ZstdLayerTooLarge { .. },
             )) => extracted.map(Outcome::Extracted),
             Err(Failure::Tar(_)) => Ok(Outcome::NotExtracted),
             extracted => extracted.map(Outcome::Extracted),

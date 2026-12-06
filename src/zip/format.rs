@@ -10,6 +10,8 @@ pub mod method {
     pub const ZSTD: u16 = 93;
     /// What APPNOTE.TXT 6.3.7 assigned to it.
     pub const ZSTD_DEPRECATED: u16 = 20;
+    /// The method is in an extra field.
+    pub(crate) const AES: u16 = 99;
 }
 
 /// 4.4.4

@@ -3,6 +3,6 @@
 mod read;
 mod write;
 
-pub use read::{ReadFile, count_files, extract, is_embedded, read_files};
+pub use read::{ReadFile, ReadOptions, count_files, extract, is_embedded, read_files};
 pub use write::Settings;
 pub(crate) use write::write;

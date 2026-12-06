@@ -733,7 +733,8 @@ impl UpgradeCommand {
             let zip = Input::Memory(Arc::new(core::mem::take(&mut zip_file_buffer.list)));
             // The executable has to run for all who share the installation.
             let umask = sys::umask(0o022);
-            let unzipped = bun_archive::zip::extract(zip, tmpdir_z.as_bytes(), None, None);
+            let unzipped =
+                bun_archive::zip::extract(zip, tmpdir_z.as_bytes(), None, None, <_>::default());
             sys::umask(umask);
             if let Err(err) = unzipped {
                 let _ = save_dir.delete_children();

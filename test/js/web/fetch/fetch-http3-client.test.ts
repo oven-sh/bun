@@ -21,6 +21,7 @@ const { liveCounts } = fetchH3Internals;
 const serve = () =>
   Bun.serve({
     port: 0,
+    hostname: "127.0.0.1",
     tls,
     http3: true,
     http1: false,
@@ -499,7 +500,8 @@ describe("fetch protocol: http3", () => {
   });
 
   test("hostname (DNS path) instead of IP literal", async () => {
-    const res = await fetch(`https://localhost:${server.port}/hello`, h3);
+    using both = Bun.serve({ port: 0, tls, http3: true, http1: false, fetch: () => new Response("hello over h3") });
+    const res = await fetch(`https://localhost:${both.port}/hello`, h3);
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("hello over h3");
   });
@@ -549,7 +551,14 @@ describe("fetch protocol: http3", () => {
     // unusable so the next fetch (new port → new session) isn't disrupted by
     // the draining ones still on the shared UDP socket.
     for (let i = 0; i < 30; i++) {
-      const s = Bun.serve({ port: 0, tls, http3: true, http1: false, routes: { "/n": () => new Response(String(i)) } });
+      const s = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls,
+        http3: true,
+        http1: false,
+        routes: { "/n": () => new Response(String(i)) },
+      });
       const res = await fetch(`https://127.0.0.1:${s.port}/n`, h3);
       expect(await res.text()).toBe(String(i));
       s.stop(true);
@@ -575,6 +584,7 @@ describe("fetch protocol: http3", () => {
       // content-length can take the whole pooled QUIC session down with it.
       await using origin = Bun.serve({
         port: 0,
+        hostname: "127.0.0.1",
         tls,
         http3: true,
         http1: false,
@@ -689,6 +699,7 @@ describe("fetch protocol: http3", () => {
     let handlerRuns = Promise.withResolvers<void>();
     using origin = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -772,6 +783,7 @@ describe("aborted upload", () => {
   beforeAll(() => {
     server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -1055,6 +1067,7 @@ test("a response header set over the size limit fails that request and no other 
   let heldRequests = 0;
   await using origin = Bun.serve({
     port: 0,
+    hostname: "127.0.0.1",
     tls,
     http3: true,
     http1: false,
@@ -1105,6 +1118,7 @@ test("a response header set over the size limit fails that request and no other 
 test("a response header value of more than 64 KB is delivered, up to the size limit", async () => {
   await using origin = Bun.serve({
     port: 0,
+    hostname: "127.0.0.1",
     tls,
     http3: true,
     http1: false,
@@ -1145,6 +1159,7 @@ test("retries on a fresh session when a pooled session is stale (port reuse)", a
   let release: () => void = () => {};
   const a = Bun.serve({
     port: 0,
+    hostname: "127.0.0.1",
     reusePort: true,
     tls,
     http3: true,
@@ -1161,7 +1176,15 @@ test("retries on a fresh session when a pooled session is stale (port reuse)", a
   expect(await fetch(`https://127.0.0.1:${port}/`, h3).then(r => r.text())).toBe("a");
   const inflight = fetch(`https://127.0.0.1:${port}/hang`, h3);
   await Bun.sleep(50);
-  const b = Bun.serve({ port, reusePort: true, tls, http3: true, http1: false, fetch: () => new Response("b") });
+  const b = Bun.serve({
+    port,
+    hostname: "127.0.0.1",
+    reusePort: true,
+    tls,
+    http3: true,
+    http1: false,
+    fetch: () => new Response("b"),
+  });
   // Abrupt stop sends CONNECTION_CLOSE then closes the fd, so /hang's
   // stream closes before any response — that's the retryOrFail trigger.
   a.stop(true);
@@ -1208,7 +1231,14 @@ describe("a response body that isn't read yet", () => {
       const { streams } = liveCounts();
       let res: Response;
       {
-        await using server = Bun.serve({ port: 0, tls, http3: true, http1: false, fetch: respond });
+        await using server = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          tls,
+          http3: true,
+          http1: false,
+          fetch: respond,
+        });
         res = await fetch(`https://127.0.0.1:${server.port}/`, h3);
         // A graceful stop closes the connection once the client has acknowledged the response.
         void server.stop();
@@ -1228,6 +1258,7 @@ describe("a response body that isn't read yet", () => {
     const large = Buffer.alloc(5.5 * MiB, "abcdefghijklmnop");
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -1358,6 +1389,7 @@ test("follows a redirect onto another origin's idle pooled connection right away
   const redirectServed = Promise.withResolvers<void>();
   using origin = Bun.serve({
     port: 0,
+    hostname: "127.0.0.1",
     tls,
     http3: true,
     http1: false,
@@ -1479,6 +1511,7 @@ test.skipIf(!isLinux || !cc)("a retry whose reconnect fails before it returns re
     const second = await fetch(url, opts).then(r => "status " + r.status, reason);
     console.log(JSON.stringify({ first, second }));
   `;
+  using both = Bun.serve({ port: 0, tls, http3: true, http1: false, fetch: () => new Response() });
   using dir = tempDir("h3-retry-connect", { "shim.c": PROBE_SHIM_C, "fixture.ts": fixture });
   const shim = join(String(dir), "shim.so");
   await using build = Bun.spawn({
@@ -1495,7 +1528,7 @@ test.skipIf(!isLinux || !cc)("a retry whose reconnect fails before it returns re
     env: {
       ...bunEnv,
       LD_PRELOAD: bunEnv.LD_PRELOAD ? `${shim}:${bunEnv.LD_PRELOAD}` : shim,
-      H3_ORIGIN_PORT: String(server.port),
+      H3_ORIGIN_PORT: String(both.port),
       H3_ALLOW_PROBES: "1",
     },
     stdout: "pipe",
@@ -1529,6 +1562,7 @@ test.each(["POST", "PATCH"])("does not send a %s again after it was written", as
   const release = Promise.withResolvers<void>();
   const a = Bun.serve({
     port: 0,
+    hostname: "127.0.0.1",
     reusePort: true,
     tls,
     http3: true,
@@ -1550,6 +1584,7 @@ test.each(["POST", "PATCH"])("does not send a %s again after it was written", as
     await received.promise;
     b = Bun.serve({
       port,
+      hostname: "127.0.0.1",
       reusePort: true,
       tls,
       http3: true,
@@ -1711,6 +1746,7 @@ test.each([
   );
   await using b = Bun.serve({
     port: 0,
+    hostname: "127.0.0.1",
     tls,
     http3: true,
     http1: false,
@@ -1787,6 +1823,7 @@ describe("Alt-Svc upgrade (--experimental-http3-fetch)", () => {
     const { liveCounts } = fetchH3Internals;
     using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls: ${JSON.stringify(tls)},
       http3: true,
       fetch: () => new Response("ok"),
@@ -1855,7 +1892,8 @@ describe("Alt-Svc upgrade (--experimental-http3-fetch)", () => {
           hostname: "127.0.0.1",
           socket: {
             data(socket, m, port, address) {
-              if (!(m[0] & 0x80)) return;
+              // Version 0 is the answer of such a peer. On macOS the client of another test can have this port on [::].
+              if (!(m[0] & 0x80) || m.readUInt32BE(1) === 0) return;
               const dcid = m.subarray(6, 6 + m[5]);
               const scid = m.subarray(7 + m[5], 7 + m[5] + m[6 + m[5]]);
               dials.add(scid.toString("hex"));
@@ -1955,6 +1993,7 @@ describe("Alt-Svc upgrade (--experimental-http3-fetch)", () => {
       using origin = Bun.serve({ port: 0, tls: cert, fetch: () => new Response("from-origin") });
       using other = Bun.serve({
         port: 0,
+        hostname: "127.0.0.1",
         tls: cert,
         http3: true,
         http1: false,
@@ -2040,6 +2079,7 @@ describe("per-request tls options over http3", () => {
     const pems = (names: string[]) => names.map(name => read(`${name}.pem`));
     using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls: { key: read("leaf.key"), cert: pems(chain).join("") },
       http3: true,
       http1: false,
@@ -2058,6 +2098,7 @@ describe("per-request tls options over http3", () => {
   test("presents the client certificate", async () => {
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls: { ...tls, requestCert: true, rejectUnauthorized: true, ca: tls.cert },
       http3: true,
       http1: false,
@@ -2073,7 +2114,7 @@ describe("per-request tls options over http3", () => {
       import { fetchH3Internals, sslCtxLiveCount } from "bun:internal-for-testing";
       const tls = ${JSON.stringify(tls)};
       const servers = Array.from({ length: 4 }, () =>
-        Bun.serve({ port: 0, tls, http3: true, http1: false, fetch: () => new Response("ok") }),
+        Bun.serve({ port: 0, hostname: "127.0.0.1", tls, http3: true, http1: false, fetch: () => new Response("ok") }),
       );
       const counts = new Set();
       for (const server of servers) {
@@ -2112,7 +2153,7 @@ describe("per-request tls options over http3", () => {
     const fixture = `
       import { fetchH3Internals } from "bun:internal-for-testing";
       const tls = ${JSON.stringify(tls)};
-      using server = Bun.serve({ port: 0, tls, http3: true, fetch: () => new Response("ok") });
+      using server = Bun.serve({ port: 0, hostname: "127.0.0.1", tls, http3: true, fetch: () => new Response("ok") });
       const sessions = [];
       for (let i = 0; i < 2; i++) {
         await fetch("https://127.0.0.1:" + server.port + "/", { tls: { ca: tls.cert } }).then(r => r.text());
@@ -2139,6 +2180,7 @@ test.each([
   const node = join(import.meta.dir, "..", "..", "node");
   const server = Bun.serve({
     port: 0,
+    hostname: "127.0.0.1",
     tls: { key: Bun.file(join(node, keyFile)), cert: Bun.file(join(node, certFile)) },
     http3: true,
     http1: false,
@@ -2156,7 +2198,7 @@ test.each([
 test("protocol: http3 is refused once tls.DEFAULT_CIPHERS is assigned, as it is with a ciphers option", async () => {
   const fixture = `
     import tls from "node:tls";
-    const server = Bun.serve({ port: 0, tls: ${JSON.stringify(tls)}, http3: true, fetch: () => new Response("ok") });
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", tls: ${JSON.stringify(tls)}, http3: true, fetch: () => new Response("ok") });
     const attempt = options =>
       fetch(server.url, { protocol: "http3", tls: { rejectUnauthorized: false, ...options } }).then(
         res => res.text(),

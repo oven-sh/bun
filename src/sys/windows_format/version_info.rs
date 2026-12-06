@@ -78,6 +78,11 @@ struct Node<'a> {
     body: &'a [u8],
 }
 
+/// Zeros after the last node are padding.
+fn has_node(siblings: &[u8]) -> bool {
+    siblings.iter().any(|&byte| byte != 0)
+}
+
 fn next_node<'a>(siblings: &mut &'a [u8]) -> Option<Node<'a>> {
     let header: Header = read_prefix(siblings)?;
     let node = take(siblings, header.length.into());
@@ -98,7 +103,7 @@ impl StringTable {
             encoding: digits.fold(0, |value, digit| value.saturating_mul(16) | digit),
             strings: Vec::new(),
         };
-        while !node.body.is_empty() {
+        while has_node(node.body) {
             let string = next_node(&mut node.body)?;
             let value = code_units(take(string.body, string.value_length * 2));
             table.strings.push((string.key, value.collect()));
@@ -187,13 +192,13 @@ impl VersionInfo {
 
         let mut string_tables = Vec::new();
         let mut translations = Vec::new();
-        while !children.is_empty() {
+        while has_node(children) {
             let mut child = next_node(&mut children)?;
             if child.key == w!("StringFileInfo") {
-                while !child.body.is_empty() {
+                while has_node(child.body) {
                     string_tables.push(StringTable::parse(next_node(&mut child.body)?)?);
                 }
-            } else if child.key == w!("VarFileInfo") && !child.body.is_empty() {
+            } else if child.key == w!("VarFileInfo") && has_node(child.body) {
                 translations.extend_from_slice(next_node(&mut child.body)?.body);
                 translations.resize(translations.len().next_multiple_of(4), 0);
             }
@@ -429,6 +434,21 @@ mod tests {
     fn ignores_what_follows_the_root() {
         let padded = [&sample()[..], b"PADDINGX"].concat();
         assert_eq!(rewrite(&padded).unwrap(), rewrite(&sample()).unwrap());
+    }
+
+    #[test]
+    fn zeros_after_the_last_child_are_padding() {
+        for padding in [&[0; 2][..], &[0; 4], &[0; 8]] {
+            let table = node("040904b0", TEXT, 0, &[&string("A", "x"), padding]);
+            let padded = node("StringFileInfo", TEXT, 0, &[&table, padding]);
+            let childless = node("VarFileInfo", TEXT, 0, &[padding]);
+            let parts = [bytes_of(&FIXED), &padded, &childless, padding];
+            let strings = strings(&[("040904b0", &[&string("A", "x\0")])]);
+            assert_eq!(
+                rewrite(&node("VS_VERSION_INFO", BINARY, 52, &parts)).unwrap(),
+                root(FIXED, [&strings, &translations(&[])]),
+            );
+        }
     }
 
     #[test]

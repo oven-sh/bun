@@ -690,7 +690,7 @@ const RT_RCDATA = 10;
 const RT_GROUP_ICON = 14;
 const RT_VERSION = 16;
 
-type Resource = [type: number, name: number | string, language: number, data: Buffer];
+type Resource = [type: number | string, name: number | string, language: number, data: Buffer];
 
 const u16 = (...values: number[]) => Buffer.from(new Uint16Array(values).buffer);
 const u32 = (...values: number[]) => Buffer.from(new Uint32Array(values).buffer);
@@ -760,7 +760,7 @@ function readResources(pe: Buffer): Resource[] {
       entries(name.target).map(({ key, target }): Resource => {
         const start = toOffset(section.readUInt32LE(target));
         const data = Buffer.from(pe.subarray(start, start + section.readUInt32LE(target + 4)));
-        return [type.key as number, name.key, key as number, data];
+        return [type.key, name.key, key as number, data];
       }),
     ),
   );
@@ -797,6 +797,22 @@ function icon(...images: Buffer[]) {
     file: Buffer.concat([header, ...images.flatMap((_, i) => [entry(i), u32(offsets[i])]), ...images]),
     group: Buffer.concat([header, ...images.flatMap((_, i) => [entry(i), u16(i + 1)])]),
   };
+}
+
+// What ties an executable to its en-US .mui file, as in where.exe, with RT_VERSION in both.
+function muiConfig(file: "exe" | "mui"): Resource {
+  const types = Buffer.concat([utf16("MUI"), Buffer.alloc(10), u32(RT_VERSION, 0)]);
+  const lists = file === "exe" ? [0xa0, 14, 0xb0, 4, 0, 0, 0xb8, 12] : [0, 0, 0, 0, 0xa0, 12, 0, 0];
+  const config = Buffer.concat([
+    u32(0xfecdfecd, 0, 0x10000, 0, file === "exe" ? 0x11 : 0x12, 0, file === "exe" ? 2 : 0),
+    Buffer.alloc(32, 1), // checksums
+    Buffer.alloc(24),
+    u32(0x88, 14, 0x98, 4, ...lists, 0),
+    ...(file === "exe" ? [types, types] : [types]),
+    utf16("en-US\0\0\0"),
+  ]);
+  config.writeUInt32LE(config.length, 4);
+  return ["MUI", 1, 1033, config];
 }
 
 describe.skipIf(!isWindows).concurrent("resources of the template", () => {
@@ -850,6 +866,18 @@ describe.skipIf(!isWindows).concurrent("resources of the template", () => {
       stderr: "",
       exitCode: 0,
       resources: [data, [RT_VERSION, 1, 1033, version]],
+    });
+  });
+
+  test("the version is read from the .mui file that Windows picks", async () => {
+    const mui = templateWith([muiConfig("mui"), [RT_VERSION, 1, 1033, versionInfo({ Comments: "a\0" })]]);
+    expect(await compile([muiConfig("exe"), plain], ["--windows-title=T"], { "en-US/app.exe.mui": mui })).toEqual({
+      stderr: "",
+      exitCode: 0,
+      resources: [
+        muiConfig("exe"),
+        [RT_VERSION, 1, 1033, versionInfo({ Comments: "a\0\0", ProductName: "T\0", OriginalFilename: "\0" })],
+      ],
     });
   });
 

@@ -36,9 +36,12 @@ use bun_core::vec::try_zeroed;
 use bun_core::{WStr, WStrRef, bytes_of_mut, slice_as_bytes_mut, w};
 use bun_windows_sys::{GENERIC_READ, HMODULE};
 
+use super::kernel32::{
+    LoadLibraryExW, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_WRITECOPY, VirtualQuery,
+};
 use super::{
     BOOL, CreateFileW, DWORD, FALSE, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, HANDLE, LPCWSTR,
-    OPEN_EXISTING, TRUE, Win32Error, check, get_full_path_name, kernel32,
+    OPEN_EXISTING, TRUE, Win32Error, check, get_full_path_name,
 };
 use crate::File;
 use crate::windows_format::icon;
@@ -94,6 +97,16 @@ fn int_resource(id: u16) -> LPCWSTR {
     ptr::without_provenance(id.into())
 }
 
+/// All zero if Windows does not tell.
+fn region_at(address: *const c_void) -> MEMORY_BASIC_INFORMATION {
+    let mut region = MaybeUninit::zeroed();
+    // SAFETY: a valid out-param of integers and pointers, which failure leaves all zero.
+    unsafe {
+        VirtualQuery(address, region.as_mut_ptr(), size_of_val(&region));
+        region.assume_init()
+    }
+}
+
 enum Name {
     Id(u16),
     /// Ends with a NUL.
@@ -130,7 +143,7 @@ impl Module {
         let path = full_path.as_deref().map_or(path, WStr::from_slice_with_nul);
         let flags = DONT_RESOLVE_DLL_REFERENCES | LOAD_LIBRARY_AS_DATAFILE;
         // SAFETY: `path` is NUL-terminated, and no code of a data file runs.
-        let module = unsafe { kernel32::LoadLibraryExW(path.as_ptr(), ptr::null_mut(), flags) };
+        let module = unsafe { LoadLibraryExW(path.as_ptr(), ptr::null_mut(), flags) };
         if module.is_null() {
             return Err(Win32Error::get());
         }
@@ -183,31 +196,28 @@ impl Module {
         languages
     }
 
-    /// `None` if the resource is missing or empty. What is outside of the file is cut off.
+    /// `None` if the resource is missing or empty. What is outside of its file is cut off.
     fn data(&self, kind: u16, id: u16, language: u16) -> Option<&[u8]> {
         // SAFETY: the module is loaded, and each handle is checked before it is passed on.
-        let (data, size) = unsafe {
+        let (info, data, size) = unsafe {
             let info = FindResourceExW(self.0, int_resource(kind), int_resource(id), language);
             let info = (!info.is_null()).then_some(info)?;
             let global = LoadResource(self.0, info);
             let global = (!global.is_null()).then_some(global)?;
-            (LockResource(global), SizeofResource(self.0, info))
+            (info, LockResource(global), SizeofResource(self.0, info))
         };
         if data.is_null() || size == 0 {
             return None;
         }
-        let mut region = MaybeUninit::<kernel32::MEMORY_BASIC_INFORMATION>::zeroed();
-        // SAFETY: a valid out-param of integers and pointers, which failure leaves all zero.
-        let region = unsafe {
-            kernel32::VirtualQuery(data, region.as_mut_ptr(), size_of_val(&region));
-            region.assume_init()
-        };
-        // The low bits of the handle tell how the file is mapped.
-        if region.AllocationBase.addr() != self.0.addr() & !3 {
+        let region = region_at(data);
+        // `info` points into the file that lists the resource, which can be a `.mui` file.
+        if region.AllocationBase != region_at(info).AllocationBase
+            || !matches!(region.Protect, PAGE_READONLY | PAGE_WRITECOPY)
+        {
             return Some(&[]);
         }
         let mapped = region.BaseAddress.addr() + region.RegionSize - data.addr();
-        // SAFETY: inside the view, which stays until `self` drops. Only this build writes the file, afterwards.
+        // SAFETY: readable pages of a view that stays until `self` drops. Nothing writes the file meanwhile.
         Some(unsafe { core::slice::from_raw_parts(data.cast(), mapped.min(size as usize)) })
     }
 

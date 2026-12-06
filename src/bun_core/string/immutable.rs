@@ -2374,8 +2374,6 @@ fn non_ascii_to_utf16_alloc(
     out.try_reserve(bytes.len() + if sentinel { 1 } else { 0 })
         .map_err(|_| ToUTF16Error::OutOfMemory)?;
     let mut remaining = bytes;
-    let gain = bytes.len().saturating_sub(out_length);
-    let mut valid_runs = unicode_draft::ValidRuns::first(&mut out, &mut remaining, res.count, gain);
     while let Some(i) = first_non_ascii(remaining) {
         let i = i as usize;
         // Copy ASCII prefix as-is (one u16 per byte).
@@ -2387,9 +2385,6 @@ fn non_ascii_to_utf16_alloc(
         let replacement = unicode_draft::convert_utf8_bytes_into_utf16(remaining);
         remaining = &remaining[(replacement.len as usize).max(1)..];
         push_codepoint_utf16(&mut out, replacement.code_point);
-        if !replacement.fail {
-            valid_runs.next(&mut out, &mut remaining);
-        }
     }
     unicode_draft::append_u8_as_u16(&mut out, remaining);
     if sentinel {

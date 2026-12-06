@@ -7664,8 +7664,10 @@ describe("css tests", () => {
     minify_test(".foo { color-scheme: only light; }", ".foo{color-scheme:light only}");
     minify_test(".foo { color-scheme: only dark; }", ".foo{color-scheme:dark only}");
     minify_test(".foo { color-scheme: dark light only; }", ".foo{color-scheme:dark light only}");
-    minify_test(".foo { color-scheme: foo bar light; }", ".foo{color-scheme:light}");
-    minify_test(".foo { color-scheme: only foo dark bar; }", ".foo{color-scheme:dark only}");
+    minify_test(".foo { color-scheme: foo bar light; }", ".foo{color-scheme:foo bar light}");
+    minify_test(".foo { color-scheme: only foo dark bar; }", ".foo{color-scheme:only foo dark bar}");
+    minify_test(".foo { color-scheme: dark foo; }", ".foo{color-scheme:dark foo}");
+    minify_test(".foo { color-scheme: normal dark; }", ".foo{color-scheme:normal dark}");
     prefix_test(
       ".foo { color-scheme: dark; }",
       `.foo {
@@ -8739,6 +8741,136 @@ describe("color-mix()", () => {
     ".a { color: color-mix(in xyz-d50, color(xyz-d50 none .2 .3), color(xyz-d50 .3 .2 .1)) }",
     ".a{color:color(xyz-d50 .3 .2 .2)}",
   );
+
+  // https://drafts.csswg.org/css-color-4/#hue-interpolation
+  describe.each([
+    ["oklch", ".1"],
+    ["lch", "30"],
+  ])("hues in %s", (space, chroma) => {
+    const color = (hue: string) => `${space}(50% ${chroma} ${hue})`;
+    const mix_test = (method: string, first: string, second: string, expected: string, percentage = "") =>
+      minify_test(
+        `.a{color:color-mix(in ${space} ${method},${color(first)} ${percentage},${color(second)})}`,
+        `.a{color:${color(expected)}}`,
+      );
+
+    describe("are constrained to 0..360 before the fixup", () => {
+      mix_test("", "160deg", "350deg", "75");
+      mix_test("", "-200deg", "350deg", "75");
+      mix_test("", "350deg", "-200deg", "75");
+      mix_test("", "1090", "30", "25", "25%");
+      mix_test("", "-1070", "30", "25", "25%");
+      mix_test("", "-.75turn", "300", "15");
+      mix_test("shorter hue", "-200", "350", "75");
+      mix_test("shorter hue", "10", "740", "15");
+      mix_test("longer hue", "380", "10", "282.5", "25%");
+      mix_test("longer hue", "10", "380", "107.5", "25%");
+      mix_test("longer hue", "-30", "340", "67.5", "25%");
+      mix_test("increasing hue", "-30", "340", "335");
+      mix_test("increasing hue", "10", "380", "15");
+      mix_test("decreasing hue", "380", "10", "15");
+      mix_test("decreasing hue", "340", "-30", "335");
+    });
+
+    describe("360 is 0", () => {
+      mix_test("", "360", "180", "90");
+      mix_test("longer hue", "360", "0", "270", "25%");
+      mix_test("increasing hue", "0", "360", "0");
+      mix_test("decreasing hue", "360", "0", "0");
+      mix_test("decreasing hue", "0", "-360", "0");
+    });
+
+    // 359.999999 is 360 as a 32-bit float. WebKit and Gecko mix it as 0, Blink as 360.
+    describe.each(["-.000001", "359.999999"])("%s is 0", hue => {
+      mix_test("", hue, "180", "90");
+      mix_test("longer hue", "180", hue, "135", "75%");
+      mix_test("longer hue", hue, "0", "270", "25%");
+      mix_test("increasing hue", "0", hue, "0");
+      mix_test("decreasing hue", hue, "0", "0");
+    });
+
+    describe("a whole number of half turns apart", () => {
+      mix_test("longer hue", "29.23", "389.23", "299.23", "25%");
+      mix_test("longer hue", "389.23", "29.23", "299.23", "25%");
+      mix_test("longer hue", "10.1", "-349.9", "280.1", "25%");
+      mix_test("increasing hue", "370.1", "10.1", "10.1");
+      mix_test("increasing hue", "10.1", "730.1", "10.1");
+      mix_test("decreasing hue", "10.1", "370.1", "10.1");
+      mix_test("decreasing hue", "730.1", "370.1", "10.1");
+      mix_test("decreasing hue", "-110.26", "249.74", "249.74");
+      mix_test("longer hue", "283.58", "-76.42", "193.58", "25%");
+      mix_test("", "10.2", "550.2", "100.2");
+      mix_test("", "200.3", "380.3", "110.3");
+      mix_test("longer hue", "200.2", "380.2", "110.2");
+      mix_test("longer hue", "76.17", "-463.83", "166.17");
+      mix_test("", "128.02", "-51.98", "218.02");
+      mix_test("", ".49turn", "-.01turn", "266.4");
+      mix_test("increasing hue", ".6turn", "-.4turn", "216");
+      mix_test("decreasing hue", "1.6turn", ".6turn", "216");
+      mix_test("increasing hue", "328.73grad", "728.73grad", "295.857");
+      mix_test("decreasing hue", "328.73grad", "728.73grad", "295.857");
+      // On either side of 0.
+      mix_test("increasing hue", "0", "calc(2.1turn - .1turn)", "0");
+      mix_test("longer hue", "calc(2.1turn - .1turn)", "0", "270", "25%");
+      // These are two hues.
+      mix_test("increasing hue", "-10", "-10.0001", "170");
+      mix_test("increasing hue", "370.101", "10.1", "190.101");
+      mix_test("decreasing hue", "10.1", "370.101", "190.101");
+      mix_test("", "30", "1e9", "335");
+      mix_test("decreasing hue", "0", "10000081", "180.5");
+    });
+
+    describe("in range keep their digits", () => {
+      mix_test("", ".123456", ".123456", ".123456");
+      mix_test("increasing hue", ".001234", ".001236", ".001235");
+      mix_test("decreasing hue", ".012346", ".012344", ".012345");
+    });
+
+    describe("missing", () => {
+      mix_test("", "none", "-200", "160");
+      mix_test("longer hue", "none", "-200", "340");
+      mix_test("", "none", "none", "none");
+    });
+
+    // Only Gecko still takes `specified hue`. It constrains a hue when it parses it.
+    describe("specified hue makes no fixup", () => {
+      mix_test("specified hue", "160", "350", "255");
+      mix_test("specified hue", "-200", "350", "255");
+      mix_test("specified hue", "380", "10", "15");
+      mix_test("specified hue", ".123456", ".123456", ".123456");
+    });
+  });
+
+  // An hsl() or hwb() with `none` keeps the hue as written.
+  minify_test(".a{color:color-mix(in hsl,hsl(-260 none 50%),hsl(300 100% 50%))}", ".a{color:#f50}");
+  minify_test(".a{color:color-mix(in hsl increasing hue,hsl(-100 none 50%),hsl(300 100% 50%))}", ".a{color:#a0f}");
+  minify_test(".a{color:color-mix(in hsl decreasing hue,hsl(460 none 50%),hsl(60 100% 50%))}", ".a{color:#af0}");
+  minify_test(".a{color:color-mix(in hwb,hwb(-260 none 0%),hwb(300 0% 0%))}", ".a{color:#f50}");
+
+  minify_test(
+    ".a{color:color-mix(in oklch,oklch(from oklch(50% .1 160) l c calc(h - 360)),oklch(50% .1 350))}",
+    ".a{color:oklch(50% .1 75)}",
+  );
+  test.each(["orange", "teal", "indigo", "crimson"])("%s and calc(h + 360) are one hue", name => {
+    const mix = (hue: string) =>
+      cssInternals.minifyTest(
+        `.a{color:color-mix(in oklch longer hue,oklch(from ${name} l c h) 25%,oklch(from ${name} l c ${hue}))}`,
+        "",
+      );
+    expect(mix("h")).toStartWith(".a{color:oklch(");
+    expect(mix("calc(h + 360)")).toBe(mix("h"));
+    expect(mix("calc(h - 360)")).toBe(mix("h"));
+  });
+  minify_test(
+    ".a{color:color-mix(in oklch,light-dark(oklch(50% .1 -200),oklch(50% .1 -210)),oklch(50% .1 350))}",
+    ".a{color:light-dark(oklch(50% .1 75),oklch(50% .1 70))}",
+  );
+  test("the fallbacks have the mixed hue", () => {
+    const compile = (color: string) => cssInternals.minifyTest(`.a{color:${color}}`, "", { chrome: 90 << 16 });
+    const output = compile("color-mix(in oklch,oklch(50% .1 -200deg),oklch(50% .1 350deg))");
+    expect(output).toStartWith(".a{color:#845a0f;color:lab(");
+    expect(output).toBe(compile("oklch(50% .1 75)"));
+  });
 });
 
 describe("color() color spaces", () => {
@@ -10325,6 +10457,58 @@ describe("color-scheme keeps the order of its schemes", () => {
      @media (prefers-color-scheme: dark){a{--buncss-light: ;--buncss-dark:initial;}}`,
     { chrome: 90 << 16 },
   );
+});
+
+describe("color-scheme keywords in any letter case", () => {
+  minify_test("a{color-scheme:NORMAL}", "a{color-scheme:normal}");
+  minify_test("a{color-scheme:LIGHT}", "a{color-scheme:light}");
+  minify_test("a{color-scheme:DARK}", "a{color-scheme:dark}");
+  minify_test("a{color-scheme:Dark light}", "a{color-scheme:dark light}");
+  minify_test("a{color-scheme:dark Light}", "a{color-scheme:dark light}");
+  minify_test("a{color-scheme:Light dark}", "a{color-scheme:light dark}");
+  minify_test("a{color-scheme:light Dark}", "a{color-scheme:light dark}");
+  minify_test("a{color-scheme:light ONLY}", "a{color-scheme:light only}");
+  minify_test("a{color-scheme:ONLY light}", "a{color-scheme:light only}");
+  minify_test("a{color-scheme:DARK LIGHT ONLY}", "a{color-scheme:dark light only}");
+  // A browser drops these.
+  minify_test("a{color-scheme:light NORMAL}", "a{color-scheme:light NORMAL}");
+  minify_test("a{color-scheme:only light ONLY}", "a{color-scheme:only light ONLY}");
+  minify_test("a{color-scheme:light ONLY dark}", "a{color-scheme:light ONLY dark}");
+  describe.each(["light inherit", "LIGHT inherit", "inherit light", "INHERIT Dark", "dark default"])("%s", value => {
+    minify_test(`a{color-scheme:${value}}`, `a{color-scheme:${value}}`);
+  });
+  // U+212A KELVIN SIGN lowercases to "k" in Unicode. Only ASCII letters fold.
+  minify_test("a{color-scheme:dar\u212A}", "a{color-scheme:dar\u212A}");
+
+  prefix_test("a{color-scheme:DARK}", "a{--buncss-light: ;--buncss-dark:initial;color-scheme:dark;}", {
+    chrome: 90 << 16,
+  });
+  prefix_test(
+    "a{color-scheme:Light dark}",
+    `a{--buncss-light:initial;--buncss-dark: ;color-scheme:light dark;}
+     @media (prefers-color-scheme: dark){a{--buncss-light: ;--buncss-dark:initial;}}`,
+    { chrome: 90 << 16 },
+  );
+});
+
+describe("color-scheme with a scheme we do not know is kept as written", () => {
+  describe.each([
+    "foo light",
+    "foo Light",
+    "light foo",
+    "DARK foo",
+    "light foo dark",
+    "light foo only",
+    "only light foo",
+    "only foo",
+    "foo only",
+    "ONLY foo",
+    "foo ONLY",
+    "only",
+  ])("%s", value => {
+    minify_test(`a{color-scheme:${value}}`, `a{color-scheme:${value}}`);
+  });
+  prefix_test("a{color-scheme:foo dark}", "a{color-scheme:foo dark;}", { chrome: 90 << 16 });
 });
 
 describe("scrollbar pseudo-classes", () => {

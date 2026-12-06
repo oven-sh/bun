@@ -108,12 +108,12 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     String scriptUrl;
     if (auto* domUrl = dynamicDowncast<JSDOMURL>(argument0.value())) {
-        auto url = domUrl->wrapped().href();
-        if (url.hasException()) [[unlikely]] {
-            propagateException(*lexicalGlobalObject, throwScope, url.releaseException());
+        auto* url = domUrl->wrapped().href();
+        if (!url) [[unlikely]] {
+            throwOutOfMemoryError(lexicalGlobalObject, throwScope);
             return {};
         }
-        scriptUrl = url.returnValue().string();
+        scriptUrl = url->string();
     } else if (argument0.value().isString()) {
         scriptUrl = argument0.value().getString(lexicalGlobalObject);
     } else {

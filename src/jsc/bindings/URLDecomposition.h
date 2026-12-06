@@ -63,7 +63,8 @@ public:
     WEBCORE_EXPORT String pathname() const;
     ExceptionOr<void> setPathname(StringView);
 
-    WEBCORE_EXPORT ExceptionOr<String> search() const;
+    // The null string if the URL does not fit in a String with the query of the searchParams of a DOMURL.
+    WEBCORE_EXPORT String search() const;
     ExceptionOr<void> setSearch(const String&);
 
     WEBCORE_EXPORT String hash() const;
@@ -75,8 +76,8 @@ protected:
 private:
     // Its query can be behind the searchParams of a DOMURL. For the getters of the other parts.
     virtual const URL& fullURLIgnoringSearchParams() const = 0;
-    // Fails if the URL does not fit in a String with the query of the searchParams.
-    virtual ExceptionOr<URL> fullURL() const = 0;
+    // nullptr if the URL does not fit in a String with the query of the searchParams.
+    virtual const URL* fullURL() const = 0;
     virtual ExceptionOr<void> setFullURL(const URL&) = 0;
 };
 

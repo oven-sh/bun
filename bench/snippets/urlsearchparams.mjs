@@ -109,4 +109,24 @@ bench("new URLSearchParams(absurdlyHugeObject)", () => {
   });
 });
 
+const shortPairs = new URLSearchParams({ q: "bun url parser", page: "2", sort: "desc", lang: "en" });
+const asciiValue = new URLSearchParams({ data: "a".repeat(64 * 1024) });
+// The same characters in a two-byte string: the first one is not Latin-1.
+const asciiValueInTwoByteString = new URLSearchParams({ data: "\u4e2d" + "a".repeat(64 * 1024 - 1) });
+const latin1Value = new URLSearchParams({ data: "\u00e9".repeat(64 * 1024) });
+const cjkValue = new URLSearchParams({ data: "\u4e2d".repeat(64 * 1024) });
+
+bench("params.toString() (4 short pairs)", () => shortPairs.toString());
+bench("params.toString() (64 KB ASCII value)", () => asciiValue.toString());
+bench("params.toString() (64 KB ASCII value in a two-byte string)", () => asciiValueInTwoByteString.toString());
+bench("params.toString() (64 KB Latin-1 value)", () => latin1Value.toString());
+bench("params.toString() (64 KB CJK value)", () => cjkValue.toString());
+
+const url = new URL("https://example.com/search?q=bun&page=1#results");
+let page = 0;
+bench("url.searchParams.set() then url.href", () => {
+  url.searchParams.set("page", String(++page & 1023));
+  return url.href;
+});
+
 await run();

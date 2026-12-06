@@ -193,13 +193,13 @@ JSValue JSDOMURL::getConstructor(VM& vm, const JSGlobalObject* globalObject)
 JSString* JSDOMURL::href(JSGlobalObject& lexicalGlobalObject) const
 {
     auto& vm = JSC::getVM(&lexicalGlobalObject);
-    auto url = wrapped().href();
-    if (url.hasException()) [[unlikely]] {
+    auto* url = wrapped().href();
+    if (!url) [[unlikely]] {
         auto throwScope = DECLARE_THROW_SCOPE(vm);
-        propagateException(lexicalGlobalObject, throwScope, url.releaseException());
+        throwOutOfMemoryError(&lexicalGlobalObject, throwScope);
         return nullptr;
     }
-    const String& href = url.returnValue().string();
+    const String& href = url->string();
     if (JSString* cached = m_href.get(); cached && cached->tryGetValueImpl() == href.impl()) [[likely]]
         return cached;
     JSString* string = JSC::jsString(vm, href);
@@ -510,7 +510,12 @@ static inline JSValue jsDOMURL_searchGetter(JSGlobalObject& lexicalGlobalObject,
     auto& vm = JSC::getVM(&lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     auto& impl = thisObject.wrapped();
-    RELEASE_AND_RETURN(throwScope, (toJS<IDLUSVString>(lexicalGlobalObject, throwScope, impl.search())));
+    String search = impl.search();
+    if (search.isNull()) [[unlikely]] {
+        throwOutOfMemoryError(&lexicalGlobalObject, throwScope);
+        return {};
+    }
+    RELEASE_AND_RETURN(throwScope, (toJS<IDLUSVString>(lexicalGlobalObject, throwScope, WTF::move(search))));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsDOMURL_search, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, PropertyName attributeName))
@@ -680,13 +685,13 @@ JSC_DEFINE_HOST_FUNCTION(jsDOMURLPrototypeFunction_inspectCustom, (JSGlobalObjec
         return JSValue::encode(thisValue);
 
     auto& impl = thisObject->wrapped();
-    auto url = impl.href();
-    if (url.hasException()) [[unlikely]] {
-        propagateException(*lexicalGlobalObject, scope, url.releaseException());
+    auto* url = impl.href();
+    if (!url) [[unlikely]] {
+        throwOutOfMemoryError(lexicalGlobalObject, scope);
         return {};
     }
-    const String href = url.returnValue().string();
-    const String search = url.returnValue().query().isEmpty() ? emptyString() : url.returnValue().queryWithLeadingQuestionMark().toString();
+    const String href = url->string();
+    const String search = url->query().isEmpty() ? emptyString() : url->queryWithLeadingQuestionMark().toString();
     JSObject* data = constructEmptyObject(lexicalGlobalObject);
     Bun::putDirectNamed(vm, data, "href"_s, jsString(vm, href));
     Bun::putDirectNamed(vm, data, "origin"_s, jsString(vm, impl.origin()));

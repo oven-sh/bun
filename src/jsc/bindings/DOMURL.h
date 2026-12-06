@@ -49,12 +49,12 @@ public:
     static RefPtr<DOMURL> parse(const String& url, const String& base, BaseURLCache* = nullptr);
     static bool canParse(const String& url, const String& base, BaseURLCache* = nullptr);
 
-    // Fails if the searchParams changed and the URL does not fit in a String with their query.
-    ExceptionOr<const URL&> href() const
+    // nullptr if the searchParams changed and the URL does not fit in a String with their query.
+    const URL* href() const
     {
         if (m_searchParamsDirty && !flushPendingSearchParamsUpdate()) [[unlikely]]
-            return Exception { OutOfMemoryError };
-        return m_url;
+            return nullptr;
+        return &m_url;
     }
     // Its query can be behind the searchParams. For a reader of the other parts, which cannot fail.
     const URL& urlIgnoringSearchParams() const { return m_url; }
@@ -77,12 +77,7 @@ private:
     DOMURL(URL&& completeURL);
 
     const URL& fullURLIgnoringSearchParams() const final { return m_url; }
-    ExceptionOr<URL> fullURL() const final
-    {
-        if (m_searchParamsDirty && !flushPendingSearchParamsUpdate()) [[unlikely]]
-            return Exception { OutOfMemoryError };
-        return URL { m_url };
-    }
+    const URL* fullURL() const final { return href(); }
     ExceptionOr<void> setFullURL(const URL&) final;
     bool flushPendingSearchParamsUpdate() const;
 

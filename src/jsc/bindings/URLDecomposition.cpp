@@ -66,10 +66,10 @@ String URLDecomposition::protocol() const
 
 ExceptionOr<void> URLDecomposition::setProtocol(StringView value)
 {
-    auto currentURL = this->fullURL();
-    if (currentURL.hasException())
-        return currentURL.releaseException();
-    URL copy = currentURL.releaseReturnValue();
+    auto* currentURL = this->fullURL();
+    if (!currentURL) [[unlikely]]
+        return Exception { OutOfMemoryError };
+    URL copy = *currentURL;
     copy.setProtocol(value);
     return setFullURL(copy);
 }
@@ -81,10 +81,10 @@ String URLDecomposition::username() const
 
 ExceptionOr<void> URLDecomposition::setUsername(StringView user)
 {
-    auto currentURL = this->fullURL();
-    if (currentURL.hasException())
-        return currentURL.releaseException();
-    auto fullURL = currentURL.releaseReturnValue();
+    auto* currentURL = this->fullURL();
+    if (!currentURL) [[unlikely]]
+        return Exception { OutOfMemoryError };
+    URL fullURL = *currentURL;
     if (fullURL.host().isEmpty() || fullURL.protocolIsFile())
         return {};
     fullURL.setUser(user);
@@ -98,10 +98,10 @@ String URLDecomposition::password() const
 
 ExceptionOr<void> URLDecomposition::setPassword(StringView password)
 {
-    auto currentURL = this->fullURL();
-    if (currentURL.hasException())
-        return currentURL.releaseException();
-    auto fullURL = currentURL.releaseReturnValue();
+    auto* currentURL = this->fullURL();
+    if (!currentURL) [[unlikely]]
+        return Exception { OutOfMemoryError };
+    URL fullURL = *currentURL;
     if (fullURL.host().isEmpty() || fullURL.protocolIsFile())
         return {};
     fullURL.setPassword(password);
@@ -125,10 +125,10 @@ static unsigned countASCIIDigits(StringView string)
 
 ExceptionOr<void> URLDecomposition::setHost(StringView value)
 {
-    auto currentURL = this->fullURL();
-    if (currentURL.hasException())
-        return currentURL.releaseException();
-    auto fullURL = currentURL.releaseReturnValue();
+    auto* currentURL = this->fullURL();
+    if (!currentURL) [[unlikely]]
+        return Exception { OutOfMemoryError };
+    URL fullURL = *currentURL;
     if (value.isEmpty() && !fullURL.protocolIsFile() && fullURL.hasSpecialScheme())
         return {};
 
@@ -170,10 +170,10 @@ String URLDecomposition::hostname() const
 
 ExceptionOr<void> URLDecomposition::setHostname(StringView host)
 {
-    auto currentURL = this->fullURL();
-    if (currentURL.hasException())
-        return currentURL.releaseException();
-    auto fullURL = currentURL.releaseReturnValue();
+    auto* currentURL = this->fullURL();
+    if (!currentURL) [[unlikely]]
+        return Exception { OutOfMemoryError };
+    URL fullURL = *currentURL;
     if (host.isEmpty() && !fullURL.protocolIsFile() && fullURL.hasSpecialScheme())
         return {};
     if (fullURL.hasOpaquePath())
@@ -221,10 +221,10 @@ std::optional<std::optional<uint16_t>> URLDecomposition::parsePort(StringView st
 
 ExceptionOr<void> URLDecomposition::setPort(StringView value)
 {
-    auto currentURL = this->fullURL();
-    if (currentURL.hasException())
-        return currentURL.releaseException();
-    auto fullURL = currentURL.releaseReturnValue();
+    auto* currentURL = this->fullURL();
+    if (!currentURL) [[unlikely]]
+        return Exception { OutOfMemoryError };
+    URL fullURL = *currentURL;
     if (fullURL.host().isEmpty() || fullURL.protocolIsFile())
         return {};
     auto port = parsePort(value, fullURL.protocol());
@@ -241,23 +241,22 @@ String URLDecomposition::pathname() const
 
 ExceptionOr<void> URLDecomposition::setPathname(StringView value)
 {
-    auto currentURL = this->fullURL();
-    if (currentURL.hasException())
-        return currentURL.releaseException();
-    auto fullURL = currentURL.releaseReturnValue();
+    auto* currentURL = this->fullURL();
+    if (!currentURL) [[unlikely]]
+        return Exception { OutOfMemoryError };
+    URL fullURL = *currentURL;
     if (fullURL.hasOpaquePath())
         return {};
     fullURL.setPath(value);
     return setFullURL(fullURL);
 }
 
-ExceptionOr<String> URLDecomposition::search() const
+String URLDecomposition::search() const
 {
-    auto currentURL = this->fullURL();
-    if (currentURL.hasException())
-        return currentURL.releaseException();
-    auto& fullURL = currentURL.returnValue();
-    return fullURL.query().isEmpty() ? String { emptyString() } : fullURL.queryWithLeadingQuestionMark().toString();
+    auto* fullURL = this->fullURL();
+    if (!fullURL) [[unlikely]]
+        return {};
+    return fullURL->query().isEmpty() ? emptyString() : fullURL->queryWithLeadingQuestionMark().toString();
 }
 
 // makeStringByReplacingAll() aborts if its result is too long for a String.
@@ -299,10 +298,10 @@ String URLDecomposition::hash() const
 
 ExceptionOr<void> URLDecomposition::setHash(StringView value)
 {
-    auto currentURL = this->fullURL();
-    if (currentURL.hasException())
-        return currentURL.releaseException();
-    auto fullURL = currentURL.releaseReturnValue();
+    auto* currentURL = this->fullURL();
+    if (!currentURL) [[unlikely]]
+        return Exception { OutOfMemoryError };
+    URL fullURL = *currentURL;
     if (value.isEmpty())
         fullURL.removeFragmentIdentifier();
     else

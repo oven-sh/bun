@@ -208,12 +208,12 @@ static void convertOptions(JSGlobalObject* lexicalGlobalObject, JSObject* object
         options.proxyURL = convert<IDLUSVString>(*lexicalGlobalObject, proxyValue);
         RETURN_IF_EXCEPTION(throwScope, );
     } else if (auto* domUrl = dynamicDowncast<JSDOMURL>(proxyValue)) {
-        auto url = domUrl->wrapped().href();
-        if (url.hasException()) [[unlikely]] {
-            propagateException(*lexicalGlobalObject, throwScope, url.releaseException());
+        auto* url = domUrl->wrapped().href();
+        if (!url) [[unlikely]] {
+            throwOutOfMemoryError(lexicalGlobalObject, throwScope);
             return;
         }
-        options.proxyURL = url.returnValue().string();
+        options.proxyURL = url->string();
     } else if (auto* proxy = proxyValue.getObject()) {
         JSValue proxyUrlValue = get(proxy, Identifier::fromString(vm, "url"_s));
         RETURN_IF_EXCEPTION(throwScope, );

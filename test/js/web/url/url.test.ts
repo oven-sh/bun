@@ -779,9 +779,9 @@ describe("url.searchParams that do not fit in the URL", () => {
     });
   });
 
-  // The child commits about 5 GB, and a debug or ASAN build needs minutes for it.
+  // The child commits about 2 GB, and a debug or ASAN build needs minutes for it.
   const memory = Math.min(os.totalmem(), process.constrainedMemory() || Infinity);
-  test.skipIf(isDebug || isASAN || memory < 16 * 1024 ** 3)(
+  test.skipIf(isDebug || isASAN || memory < 8 * 1024 ** 3)(
     "at the real limit",
     async () => {
       await using proc = Bun.spawn({
@@ -819,7 +819,7 @@ describe("url.searchParams that do not fit in the URL", () => {
         signalCode: null,
       });
     },
-    120_000,
+    60_000,
   );
 });
 

@@ -481,9 +481,9 @@ describe("pairs that are too long for a string when serialized", () => {
   });
 
   // A string of 2 ** 30 Latin-1 characters used to abort even when all of them are ASCII and the result fits. The child
-  // commits about 6 GB, and a debug or ASAN build needs minutes for it.
+  // commits about 3 GB, and a debug or ASAN build needs minutes for it.
   const memory = Math.min(os.totalmem(), process.constrainedMemory() || Infinity);
-  test.skipIf(isDebug || isASAN || memory < 16 * 1024 ** 3)(
+  test.skipIf(isDebug || isASAN || memory < 8 * 1024 ** 3)(
     "at the real limit",
     async () => {
       await using proc = Bun.spawn({
@@ -518,6 +518,6 @@ describe("pairs that are too long for a string when serialized", () => {
         signalCode: null,
       });
     },
-    120_000,
+    60_000,
   );
 });

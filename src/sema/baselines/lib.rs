@@ -18,7 +18,6 @@ use bun_sema_driver::{Category, Diagnostic, Report, Request, TaskSize};
 use bun_threading::Guarded;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
 
 /// Replaces `println!` and `eprintln!`, which nothing in Bun uses. The standard library's streams
 /// keep its panic hook's output capture linked in, and with it the backtrace printer, which imports
@@ -239,19 +238,9 @@ impl Bundle {
     }
 }
 
-/// `None` if the file is unreadable or malformed. The bundle is never freed: `Host::read` returns `'static` contents.
-fn read_bundle(path: &str) -> Option<&'static Bundle> {
-    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    static BUNDLE: OnceLock<Bundle> = OnceLock::new();
-    let is_first = BYTES.set(read_file(path)?).is_ok();
-    assert!(is_first, "a process reads one bundle");
-    let bundle = Bundle::parse(BYTES.get()?)?;
-    Some(BUNDLE.get_or_init(|| bundle))
-}
-
 /// An in-memory file system, except for the default library and `tests/lib`, which are read from
 /// the bundle, or else from disk.
-pub struct Virtual {
+pub struct Virtual<'a> {
     /// Keyed by path. On a case-insensitive file system, keyed by the lowercased path, with the
     /// original path alongside.
     files: BTreeMap<Vec<u8>, (Vec<u8>, Cow<'static, [u8]>)>,
@@ -262,16 +251,16 @@ pub struct Virtual {
     is_case_sensitive: bool,
     /// Path prefixes that are mapped to the bundle or the disk, and their locations there.
     mounted: Vec<(Vec<u8>, Vec<u8>)>,
-    bundle: Option<&'static Bundle>,
+    bundle: Option<&'a Bundle>,
     disk: bun_sema_driver::host::Disk,
 }
 
-impl Virtual {
+impl<'a> Virtual<'a> {
     fn new(
         is_case_sensitive: bool,
         mounted: Vec<(Vec<u8>, Vec<u8>)>,
-        bundle: Option<&'static Bundle>,
-    ) -> Virtual {
+        bundle: Option<&'a Bundle>,
+    ) -> Virtual<'a> {
         Virtual {
             bundle,
             files: BTreeMap::new(),
@@ -344,7 +333,7 @@ impl Virtual {
     }
 }
 
-impl Host for Virtual {
+impl Host for Virtual<'_> {
     fn script_kind(&self, _path: &[u8]) -> Option<bun_sema::resolve::ScriptKind> {
         None
     }
@@ -1313,7 +1302,7 @@ pub struct Suite<'a> {
 pub struct Setup<'a> {
     /// The paths of the libraries, tests and baselines are paths in this bundle, or on disk if
     /// `None`.
-    pub bundle: Option<&'static Bundle>,
+    pub bundle: Option<&'a Bundle>,
     /// The directory with `lib.*.d.ts`.
     pub lib_dir: &'a str,
     /// TypeScript's `tests/lib`.
@@ -2447,18 +2436,19 @@ pub fn run_from_command_line(args: &[&[u8]]) -> bool {
         return false;
     };
     let (only, out) = (flag("only"), flag("out"));
-    let bundle = match flag("bundle") {
-        None => None,
-        Some(path) => match read_bundle(&path) {
-            Some(bundle) => Some(bundle),
-            None => {
-                error_line!("cannot read {path}");
-                return false;
-            }
-        },
-    };
+    let bundle_path = flag("bundle");
+    let bundle_bytes = bundle_path.as_deref().and_then(read_file);
+    let bundle = bundle_bytes.as_deref().and_then(|bytes| {
+        // SAFETY: `Host::read` returns file contents as `'static`. Everything that reads them is
+        // dropped before `bundle_bytes`, and `run`'s threads are scoped.
+        Bundle::parse(unsafe { &*std::ptr::from_ref(bytes) })
+    });
+    if let (Some(path), None) = (&bundle_path, &bundle) {
+        error_line!("cannot read {path}");
+        return false;
+    }
     let setup = Setup {
-        bundle,
+        bundle: bundle.as_ref(),
         lib_dir: &lib_dir,
         test_lib: &test_lib,
         only: only.as_deref(),

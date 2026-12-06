@@ -19,24 +19,22 @@ function make(kind, length) {
   }
   const text = jscDescribe(made);
   const address = kind === "fields" ? /0x[0-9a-f]+/.exec(text)[0] : /butterfly (0x[0-9a-f]+)/.exec(text)[1];
-  return { address: BigInt(address), reference: new WeakRef(made), words: new BigUint64Array(4) };
-}
-function writeOverTheStack(depth) {
-  const list = [0, 0, 0, 0, 0, 0, 0, 0];
-  return depth ? writeOverTheStack(depth - 1) + list.length : 0;
+  return { address: BigInt(address), reference: new WeakRef(made), held: new BigUint64Array(4), words: new BigUint64Array(4) };
 }
 const made = kinds.map(([kind, length]) => Array.from({ length: 8 }, () => make(kind, length)));
 // One in 50 stays, and the last: every block stays, with pages that hold nothing alive.
 kinds.push(["fractions", 12, "many"]);
 made.push(Array.from({ length: 4000 }, () => make("fractions", 12)));
 const kept = made.at(-1).filter((_, i) => i % 50 === 0 || i === 3999).map(({ reference }) => reference.deref());
+for (const copies of made) for (const { address, held } of copies) readSync(fd, held, 0, 32, address);
 await new Promise(resolve => setTimeout(resolve, 5));
-writeOverTheStack(200);
 fullGC();
 for (const copies of made) for (const { address, words } of copies) readSync(fd, words, 0, 32, address);
 for (let i = 0; i < kinds.length; i++) {
   const collected = made[i].filter(({ reference }) => reference.deref() === undefined);
-  const overwritten = collected.filter(({ words }) => words.every(word => word === 0xbadbeef0n || word === givenBack));
+  // A cell that is too large for a block goes back to the allocator, which may have used it again or given its pages back by now.
+  const isLarge = kinds[i][1] === 40000;
+  const overwritten = collected.filter(({ held, words }) => words.every((word, at) => isLarge ? word !== held[at] : word === 0xbadbeef0n || word === givenBack));
   console.log(kinds[i].join(" "), collected.length > 0, overwritten.length === collected.length);
 }
 console.log(kept.length, "stay, some lay in a page that was given back", made.at(-1).some(({ words }) => words.every(word => word === givenBack)));

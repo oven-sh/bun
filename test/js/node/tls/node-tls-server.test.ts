@@ -1532,7 +1532,7 @@ describe.each(["a socket", "a stream"])("bytes after the ClientHello while an SN
   );
 
   /** Writes `flight`, answers the SNICallback once it's asked, and resolves to what the server does next. */
-  async function answerTo(flight: Buffer) {
+  async function answerTo(flight: Buffer, { staysPending = false } = {}) {
     const asked = Promise.withResolvers<(err: null) => void>();
     const server: Server = createServer({ ...COMMON_CERT, SNICallback: (_, cb) => asked.resolve(cb) });
     server.on("tlsClientError", () => {});
@@ -1556,7 +1556,8 @@ describe.each(["a socket", "a stream"])("bytes after the ClientHello while an SN
       raw.on("end", () => answered.resolve("closed"));
       raw.on("close", () => answered.resolve("closed"));
       raw.write(flight);
-      (await asked.promise)(null);
+      const answer = await asked.promise;
+      if (!staysPending) answer(null);
       return await answered.promise;
     } finally {
       raw.destroy();
@@ -1581,7 +1582,9 @@ describe.each(["a socket", "a stream"])("bytes after the ClientHello while an SN
   });
 
   it("closes a client that sends more than BoringSSL would skip", async () => {
-    expect(await answerTo(Buffer.concat([earlyDataFlight, earlyData(16384 - 27 + 1)]))).toBe("closed");
+    // More than a segment, so the rest can come in a later read.
+    const flight = Buffer.concat([earlyDataFlight, earlyData(16384 - 27 + 1)]);
+    expect(await answerTo(flight, { staysPending: true })).toBe("closed");
   });
 });
 

@@ -3,7 +3,7 @@ use super::World;
 use super::alias::*;
 use super::cfg::{Cfg, frequencies};
 use super::func::*;
-use super::library::CALLOC;
+use super::library::{CALLOC, IF_AVX2};
 use super::traits::IS_HARMLESS;
 use crate::ir::*;
 
@@ -293,6 +293,9 @@ impl Loads<'_> {
                 return Some(first);
             }
         }
+        if !self.seen.iter().all(|it| self.f.fits_in(load.ty, it.0)) {
+            return None;
+        }
         let var = self.f.new_var(load.ty);
         for i in 0..self.seen.len() {
             if let (p, _, AtEnd::Value(value)) = self.seen[i] {
@@ -328,6 +331,7 @@ impl Loads<'_> {
         let can_be_read = |&it: &usize| {
             let address = self.seen[it].1;
             address != 0
+                && self.f.fits_in(load.ty, self.seen[it].0)
                 && (is_sure
                     || self
                         .objects
@@ -447,7 +451,7 @@ impl Loads<'_> {
                 let d = *self.f.at(v);
                 at += 1;
                 let is_candidate = match d.op {
-                    LOAD => d.fl & (VOLATILE | IN_ORDER) == 0,
+                    LOAD => d.fl & (VOLATILE | IN_ORDER) == 0 && self.f.fits_in(d.ty, ahead),
                     CALL => self.f.is_like_arithmetic(v),
                     DIV..=UMOD => d.ty <= I64,
                     _ => false,
@@ -514,6 +518,7 @@ impl Func {
 
 /// Uses have been counted, and loops are in shape. A sweep has to follow.
 pub(super) fn save_loads(f: &mut Func, c: &Cfg, world: &World<'_>) -> bool {
+    f.find_blocks_with_avx2(c, world.library[IF_AVX2 as usize]);
     let mut it = Loads {
         objects: Objects::of(f, c, world),
         often: frequencies(f, c),

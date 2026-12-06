@@ -1,47 +1,46 @@
-use super::Element;
+use super::{Element, Registers};
 use crate::ir::*;
 use crate::lex::{self, *};
-use crate::target::Arch;
-use crate::*;
 
 /// How many there are in a register of this type, and of what size.
-pub(super) fn lanes(ty: u8, size: u32) -> &'static str {
+pub(crate) fn lanes(ty: u8, size: u32) -> &'static str {
     [["8b", "4h", "2s", "1d"], ["16b", "8h", "4s", "2d"]][(ty == V128) as usize]
         [size.ilog2() as usize]
 }
 
-impl Tu {
-    pub(super) fn neon(&mut self, name: &str, size: u32, a: u32, b: u32) -> u32 {
-        let ty = self.nd(a).ty;
+impl dyn Registers + '_ {
+    pub(crate) fn neon(&mut self, name: &str, size: u32, a: u32, b: u32) -> u32 {
+        let ty = self.type_of(a);
         let t = lanes(ty, size);
-        self.insn(ty, &format!("=rr {name} %0.{t},%1.{t},%2.{t}"), &[a, b])
+        let flag = match name {
+            "add" | "orr" | "eor" => "ca",
+            "sub" => "a",
+            _ => "",
+        };
+        self.insn(
+            ty,
+            &format!("=rr{flag} {name} %0.{t},%1.{t},%2.{t}"),
+            &[a, b],
+        )
     }
 
-    pub(super) fn neon1(&mut self, name: &str, size: u32, a: u32) -> u32 {
-        let ty = self.nd(a).ty;
+    pub(crate) fn neon1(&mut self, name: &str, size: u32, a: u32) -> u32 {
+        let ty = self.type_of(a);
         let t = lanes(ty, size);
         self.insn(ty, &format!("=r {name} %0.{t},%1.{t}"), &[a])
     }
 
-    pub(super) fn negative_of(&mut self, e: Element, a: u32) -> u32 {
-        match self.arch() {
-            Arch::X64 => self.negative_on_x64(e, a),
-            Arch::Arm64 if self.nd(a).ty == e.mt => self.un(NEG, e.mt, 0, a),
-            Arch::Arm64 => self.neon1("fneg", e.size, a),
-        }
-    }
-
     pub(super) fn shift_on_arm64(&mut self, k: u8, e: Element, a: u32, count: u32) -> u32 {
-        let (ty, sign) = (self.nd(a).ty, if e.is_unsigned { 'u' } else { 's' });
+        let (ty, sign) = (self.type_of(a), e.sign());
         let (is_left, t) = (k == lex::SHL, lanes(ty, e.size));
         let [to, from, by] = match t {
             "1d" => ["%d0".into(), "%d1".into(), "%dS".into()],
             _ => ['0', '1', 'S'].map(|it| format!("%{it}.{t}")),
         };
-        let number = self.nd(count).imm();
-        if self.is_const(count) && number == 0 {
+        let number = self.number_in(count);
+        if number == Some(0) {
             return a;
-        } else if self.is_const(count) && (0..e.size as i64 * 8).contains(&number) {
+        } else if let Some(number) = number.filter(|it| (0..e.size as i64 * 8).contains(it)) {
             let name = if is_left {
                 "shl".into()
             } else {
@@ -57,7 +56,7 @@ impl Tu {
 
     pub(super) fn compute_on_arm64(&mut self, k: u8, e: Element, a: u32, b: u32) -> Option<u32> {
         let (a, b) = if matches!(k, LT | LE) { (b, a) } else { (a, b) };
-        let bytes = MT_SIZE[self.nd(a).ty as usize] as usize;
+        let bytes = MT_SIZE[self.type_of(a) as usize] as usize;
         let name = match (k, e.is_float()) {
             (AMP, _) => return Some(self.neon("and", 1, a, b)),
             (BAR, _) => return Some(self.neon("orr", 1, a, b)),
@@ -112,7 +111,7 @@ impl Tu {
         };
         Some(match (a.is_float(), b.is_float()) {
             (false, false) => {
-                let (sign, mut size) = (if a.is_unsigned { 'u' } else { 's' }, a.size);
+                let (sign, mut size) = (a.sign(), a.size);
                 let (mut text, mut from) = (String::from("=r "), '1');
                 while size < b.size {
                     let (narrow, wide) = (lanes(F64, size), lanes(V128, size * 2));

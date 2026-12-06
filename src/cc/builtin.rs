@@ -65,13 +65,15 @@ const L_CREAL: u8 = 130;
 const L_CIMAG: u8 = 131;
 const L_CONJ: u8 = 132;
 const L_MEMPCPY: u8 = 133;
+const L_LRINT: u8 = 134;
+const L_LROUND: u8 = 135;
 // Microsoft's, which no library has.
-const L_RETURN_ADDRESS: u8 = 134;
-const L_PLACE_OF_RETURN_ADDRESS: u8 = 135;
-const L_ALLOCA_OF_MICROSOFT: u8 = 136;
-const L_EXCEPTION_INFO: u8 = 137;
-const L_EXCEPTION_CODE: u8 = 138;
-const L_ABNORMAL_TERMINATION: u8 = 139;
+const L_RETURN_ADDRESS: u8 = 136;
+const L_PLACE_OF_RETURN_ADDRESS: u8 = 137;
+const L_ALLOCA_OF_MICROSOFT: u8 = 138;
+const L_EXCEPTION_INFO: u8 = 139;
+const L_EXCEPTION_CODE: u8 = 140;
+const L_ABNORMAL_TERMINATION: u8 = 141;
 pub(crate) static LIBC: &[(&str, u8)] = &[
     ("memcpy", L_MEMCPY),
     ("mempcpy", L_MEMPCPY),
@@ -100,6 +102,14 @@ pub(crate) static LIBC: &[(&str, u8)] = &[
     ("roundevenf", L_ROUNDEVEN),
     ("round", L_ROUND),
     ("roundf", L_ROUND),
+    ("lrint", L_LRINT),
+    ("lrintf", L_LRINT),
+    ("llrint", L_LRINT),
+    ("llrintf", L_LRINT),
+    ("lround", L_LROUND),
+    ("lroundf", L_LROUND),
+    ("llround", L_LROUND),
+    ("llroundf", L_LROUND),
     ("fmax", L_FMAX),
     ("fmaxf", L_FMAX),
     ("fmin", L_FMIN),
@@ -440,6 +450,21 @@ impl Tu {
                     .flatten()
                     .map(|it| rvx(it, T_FLOAT + (vt - F32) as u32 * 4))
             }
+            (k @ (L_LRINT | L_LROUND), 1) => {
+                let vt = F64 - self.name(id).ends_with(b"f") as u8;
+                let how = if k == L_LRINT { L_RINT } else { L_ROUND };
+                let ty = if self.name(id).starts_with(b"ll") {
+                    T_LLONG
+                } else {
+                    T_LONG
+                };
+                (result == self.t(ty).mt
+                    && self.nd(arg(self, 0)).ty == vt
+                    && self.nd(arg(self, 0)).op != FCONST)
+                    .then(|| self.math_in_place(how, vt, &[arg(self, 0)]))
+                    .flatten()
+                    .map(|it| rvx(self.convert(F2I, result, it), ty))
+            }
             (k @ (L_RETURN_ADDRESS | L_PLACE_OF_RETURN_ADDRESS), 0) => {
                 self.f.flags |= FN_FRAME;
                 let frame = self.mk(FRAMEADDR, I64, 0x10, 0, 0, 0, 0);
@@ -510,19 +535,22 @@ impl Tu {
             }
         }
         let (features, r) = (self.features_with(vt), if vt == F32 { 's' } else { 'd' });
+        let u = k.wrapping_sub(L_FLOOR);
         let text = match (self.g.options.target.arch, k, args.len()) {
             (Arch::X64, L_FLOOR..=L_ROUNDEVEN, 1) if features & SSE4_1 != 0 => {
                 let how = [9, 10, 11, 4, 12, 8][(k - L_FLOOR) as usize];
-                format!("=0 ~rounds{r} ${how},%1,[%1,]%0")
+                format!("=0u{u} ~rounds{r} ${how},%1,[%1,]%0")
             }
-            (Arch::X64, L_FMA, 3) if features & FMA != 0 => format!("=trr vfmadd213s{r} %3,%2,%0"),
+            (Arch::X64, L_FMA, 3) if features & FMA != 0 => {
+                format!("=trru{u} vfmadd213s{r} %3,%2,%0")
+            }
             (Arch::Arm64, L_FLOOR..=L_ROUND, 1) => {
                 let how = b"mpzxina"[(k - L_FLOOR) as usize] as char;
-                format!("=r frint{how} %{r}0,%{r}1")
+                format!("=ru{u} frint{how} %{r}0,%{r}1")
             }
-            (Arch::Arm64, L_FMAX, 2) => format!("=rr fmaxnm %{r}0,%{r}1,%{r}2"),
-            (Arch::Arm64, L_FMIN, 2) => format!("=rr fminnm %{r}0,%{r}1,%{r}2"),
-            (Arch::Arm64, L_FMA, 3) => format!("=rrr fmadd %{r}0,%{r}1,%{r}2,%{r}3"),
+            (Arch::Arm64, L_FMAX, 2) => format!("=rru{u} fmaxnm %{r}0,%{r}1,%{r}2"),
+            (Arch::Arm64, L_FMIN, 2) => format!("=rru{u} fminnm %{r}0,%{r}1,%{r}2"),
+            (Arch::Arm64, L_FMA, 3) => format!("=rrru{u} fmadd %{r}0,%{r}1,%{r}2,%{r}3"),
             _ => return None,
         };
         Some(self.insn(vt, &text, args))

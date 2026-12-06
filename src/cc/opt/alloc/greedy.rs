@@ -105,11 +105,11 @@ impl Allocator<'_> {
             }
         }
         if all[1] & self.calls_that_damage(set) != 0 {
-            all[1] |= self.machine.saved;
+            all[1] = !0;
         }
         all
     }
-    /// What marks calls, if they save but a part of the value.
+    /// What marks calls and the like, if they leave but a part of the value.
     pub(super) fn calls_that_damage(&self, set: R) -> u64 {
         let ty = self.sets[set as usize].ty;
         (ty > self.machine.widest_saved && !is_general(ty)) as u64 * one(self.machine.stack_pointer)

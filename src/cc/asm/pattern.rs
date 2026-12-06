@@ -17,6 +17,9 @@ const ENDS_VEX: u8 = 254;
 const OTHERWISE: u8 = 255;
 const STANDS_FOR_DISTANCE: u32 = 0x5a3c_1e0f;
 
+/// In the number of a pattern that lies among those of the optimizer.
+pub(crate) const OF_OPTIMIZER: u32 = 1 << 30;
+
 pub(crate) const HAS_TO_BE_CONSTANT: &str = "an argument of a builtin function has to be constant";
 
 // Among the effects: what it does with lanes, and the logarithm of their size.
@@ -26,6 +29,9 @@ pub(crate) const MEANS_FIRST: u32 = 2 << 8;
 pub(crate) const MEANS_EXTRACT: u32 = 3 << 8;
 pub(crate) const MEANS_INSERT: u32 = 4 << 8;
 pub(crate) const MEANS_JOIN: u32 = 5 << 8;
+/// In place of the size: which of `floor`, `ceil`, `trunc`, `rint`, `nearbyint`, `roundeven`, `round`, `fmax`, `fmin` and `fma`.
+pub(crate) const MEANS_FUNCTION: u32 = 6 << 8;
+pub(crate) const MEANS_SUM: u32 = 7 << 8;
 pub(crate) const SHIFT_OF_SIZE: u32 = 12;
 
 /// Where an operand lies.
@@ -84,7 +90,8 @@ pub(crate) struct Pattern {
 }
 
 impl Patterns {
-    pub(crate) fn at(&self, at: u32) -> Pattern {
+    pub(crate) fn at(&self, number: u32) -> Pattern {
+        let at = number & !OF_OPTIMIZER;
         Pattern {
             effects: self.words[at + 2],
             results: self.words[at + 3] & 0xffff,
@@ -128,9 +135,10 @@ impl Patterns {
     ///
     /// The result: `=` in a register, `&` in none of the operands', `_` none.
     /// An operand: `r` in a register, `R` not the result's, `o` or in memory, `0` in the result's unless with VEX, `t` in the result's,
-    /// `m` an address to read from, `M` to write to, `i` a number, `n` or else in a register, for which the text goes on behind `|`.
-    /// Then: `c` the first two operands may trade places, `v` it has effects, `l` it loads, `k` it keeps the bits as they are.
-    /// With lanes of the size `b`, `w`, `d`, `q`, `x` or `y`: `s` it fills all, `f` it clears all but the first, `e` it reads one, `p` it writes one, `j` it joins two.
+    /// `z` in `xmm0`, `G` in the vector register whose number follows in two digits, as for each of several results `F`, `m` an address to read from, `M` to write to, `i` a number, `n` or else in a register, for which the text goes on behind `|`.
+    /// Then: `c` the first two operands may trade places, `v` it has effects, `l` it loads, `k` it keeps the bits as they are, `a` so it does if the second operand is zero.
+    /// With lanes of the size `b`, `w`, `d`, `q`, `x` or `y`: `s` it fills all, `f` it clears all but the first, `e` it reads one, `p` it writes one, `j` it joins two, `h` it adds all up.
+    /// `u` and a digit: it is a function of the library.
     /// In the text: `%S` and `%R` scratch registers, `~` the `v` of VEX, and in brackets what only VEX has.
     pub(crate) fn described_by(&mut self, description: &[u8], arch: Arch) -> Option<u32> {
         let key = hash(description);
@@ -145,9 +153,16 @@ impl Patterns {
         let (letters, mut rest) =
             description.split_at(bun_highway::index_of_char(description, b' ')?);
         let (mut effects, mut how) = (0, Vec::new());
-        for letter in letters {
+        let mut results = !matches!(letters.first()?, b'_' | b'F') as usize;
+        let mut letters = letters.iter();
+        while let Some(letter) = letters.next() {
             match letter {
                 b'_' => {}
+                b'F' | b'G' => {
+                    let number = (letters.next()? - b'0') * 10 + (letters.next()? - b'0');
+                    how.push((crate::arm64::FIRST_FPR + number) as u32);
+                    results += (*letter == b'F') as usize;
+                }
                 b'c' => effects |= P_COMMUTES,
                 b'v' => effects |= P_STAYS | P_READS | P_WRITES,
                 b'l' => effects |= P_READS,
@@ -157,10 +172,16 @@ impl Patterns {
                 b'e' => effects |= MEANS_EXTRACT,
                 b'p' => effects |= MEANS_INSERT,
                 b'j' => effects |= MEANS_JOIN,
+                b'h' => effects |= MEANS_SUM,
+                b'a' => effects |= P_IGNORES_ZERO,
+                b'u' => {
+                    effects |= MEANS_FUNCTION | ((letters.next()? - b'0') as u32) << SHIFT_OF_SIZE
+                }
                 b'b' | b'w' | b'd' | b'q' | b'x' | b'y' => {
                     let size = bun_highway::index_of_char(b"bwdqxy", *letter)?;
                     effects |= (size as u32) << SHIFT_OF_SIZE;
                 }
+                b'z' => how.push(crate::x64::FIRST_FPR as u32),
                 _ => how.push(
                     H_ANY
                         | match letter {
@@ -178,7 +199,6 @@ impl Patterns {
             }
             effects |= ((*letter == b'm') as u32 * P_READS) | ((*letter == b'M') as u32 * P_WRITES);
         }
-        let results = (*letters.first()? != b'_') as usize;
         let mut text = Vec::with_capacity(rest.len() * 2);
         while let [c, behind @ ..] = rest {
             rest = behind;
@@ -379,8 +399,14 @@ impl Encoder {
         }
         let entry = self.entry_for(pattern, bound, manner);
         if self.table[entry] == 0 {
-            self.fill(patterns, pattern, bound, manner, target.arch)
-                .ok_or("an operand does not go with its modifier")?;
+            self.fill(
+                patterns,
+                pattern & !OF_OPTIMIZER,
+                bound,
+                manner,
+                target.arch,
+            )
+            .ok_or("an operand does not go with its modifier")?;
             let start = self.bytes.len();
             let (all, is_near) = (self.filled.len(), bound.iter().any(|it| it.kind == B_NEAR));
             let near = bun_highway::memmem(&self.filled, b"(%rip)").filter(|_| is_near);

@@ -11,7 +11,7 @@ use crate::ir::*;
 use crate::target::Convention;
 
 impl Func {
-    fn widened(&mut self, op: u8, v: V) -> V {
+    pub(super) fn widened(&mut self, op: u8, v: V) -> V {
         if self.ty(v) == I32 {
             self.un(op, I64, 0, v)
         } else {
@@ -126,7 +126,7 @@ impl Func {
         let zero = self.int(I32, 0);
         self.cmp(cc, order, zero)
     }
-    fn lowered(&mut self, d: Inst) -> Option<V> {
+    pub(super) fn lowered(&mut self, d: Inst) -> Option<V> {
         Some(match d.op {
             DIV..=UMOD if d.ty <= I64 => {
                 let is_odd = |c: i64| c == 0 || c == -1 || (d.op == MOD && c == least(d.ty));
@@ -577,7 +577,7 @@ impl Func {
         Lists::of(self.insts.len(), &pairs.collect::<Vec<_>>())
     }
     /// In a block for which this holds, be it by way of what floats and is not `skipped`. In case of doubt it is.
-    fn is_used_in(
+    pub(super) fn is_used_in(
         &self,
         v: V,
         users: &Lists,

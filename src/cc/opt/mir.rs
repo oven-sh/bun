@@ -150,6 +150,7 @@ pub(super) struct MBlock {
     pub(super) often: f32,
     pub(super) label: u32,
     pub(super) is_cold: bool,
+    pub(super) has_avx2: bool,
     /// Chosen among values by the predecessors.
     pub(super) phis: Vec<R>,
     /// Those of the successor for which it has none.

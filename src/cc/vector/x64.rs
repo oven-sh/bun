@@ -1,8 +1,7 @@
-use super::{Element, size_of};
+use super::{Element, Registers, size_of};
 use crate::features::*;
-use crate::ir::*;
+use crate::ir::{self, *};
 use crate::lex::{self, *};
-use crate::*;
 
 fn letter(e: Element) -> char {
     b"bwdq"[e.size.ilog2() as usize] as char
@@ -12,11 +11,14 @@ fn floats(e: Element) -> &'static str {
     if e.mt == F32 { "ps" } else { "pd" }
 }
 
-impl Tu {
+impl dyn Registers + '_ {
     /// `name` may go on with a number.
-    pub(super) fn sse(&mut self, name: &str, commutes: bool, a: u32, b: u32) -> u32 {
-        let ty = self.nd(a).ty;
-        let flag = if commutes { "c" } else { "" };
+    pub(crate) fn sse(&mut self, name: &str, commutes: bool, a: u32, b: u32) -> u32 {
+        let ty = self.type_of(a);
+        let adds = ["padd", "psub", "por", "pxor"]
+            .iter()
+            .any(|it| name.starts_with(it));
+        let flag = [["", "a"], ["c", "ca"]][commutes as usize][adds as usize];
         let text = match ty {
             V256 | V512 => format!("=ro{flag} v{name} %2,%1,%0"),
             V128 => format!("=0o{flag} ~{name} %2,[%1,]%0"),
@@ -26,21 +28,21 @@ impl Tu {
     }
 
     /// With one operand.
-    pub(super) fn sse1(&mut self, name: &str, ty: u8, a: u32) -> u32 {
-        let from = self.nd(a).ty;
+    pub(crate) fn sse1(&mut self, name: &str, ty: u8, a: u32) -> u32 {
+        let from = self.type_of(a);
         let prefix = if ty.max(from) > V128 { 'v' } else { '~' };
         let place = if from >= V128 { 'o' } else { 'r' };
         self.insn(ty, &format!("={place} {prefix}{name} %1,%0"), &[a])
     }
 
     fn avx(&mut self, name: &str, a: u32, b: u32) -> u32 {
-        let ty = self.nd(a).ty;
+        let ty = self.type_of(a);
         let place = if ty >= V128 { 'o' } else { 'r' };
         self.insn(ty, &format!("=r{place} {name} %2,%1,%0"), &[a, b])
     }
 
     /// Whether there are the instructions of this part of AVX-512 for registers of this type.
-    fn has_avx512(&self, part: Features, ty: u8) -> bool {
+    pub(crate) fn has_avx512(&self, part: Features, ty: u8) -> bool {
         let wanted = part | if ty == V512 { 0 } else { AVX512VL };
         self.features_with(ty) & wanted == wanted
     }
@@ -53,8 +55,8 @@ impl Tu {
         }
     }
 
-    pub(super) fn bitwise(&mut self, name: &str, a: u32, b: u32) -> u32 {
-        let ty = self.nd(a).ty;
+    pub(crate) fn bitwise(&mut self, name: &str, a: u32, b: u32) -> u32 {
+        let ty = self.type_of(a);
         let name = match ty {
             V512 => format!("p{name}q"),
             _ if self.computes_integers(8, ty) => format!("p{name}"),
@@ -64,7 +66,7 @@ impl Tu {
     }
 
     fn inverse_of(&mut self, a: u32) -> u32 {
-        let all = self.repeated(self.nd(a).ty, &[255]);
+        let all = self.repeated(self.type_of(a), &[255]);
         self.bitwise("xor", a, all)
     }
 
@@ -73,15 +75,15 @@ impl Tu {
     }
 
     pub(super) fn negative_on_x64(&mut self, e: Element, a: u32) -> u32 {
-        let signs = self.sign_bits(self.nd(a).ty, e);
-        match self.nd(a).ty {
+        let signs = self.sign_bits(self.type_of(a), e);
+        match self.type_of(a) {
             V512 => self.bitwise("xor", a, signs),
             _ => self.sse("xorps", true, a, signs),
         }
     }
 
     fn shift_by(&mut self, name: &str, a: u32, count: u32) -> u32 {
-        let ty = self.nd(a).ty;
+        let ty = self.type_of(a);
         let text = if ty > V128 || name == "psraq" {
             format!("=rn v{name} %u2,%1,%0|vmovd %k2,%xS; v{name} %xS,%1,%0")
         } else {
@@ -91,7 +93,7 @@ impl Tu {
     }
 
     fn shift_by_number(&mut self, name: &str, a: u32, count: i64) -> u32 {
-        let count = self.iconst(I32, count);
+        let count = self.number(count);
         self.shift_by(name, a, count)
     }
 
@@ -103,21 +105,21 @@ impl Tu {
     }
 
     pub(super) fn shift_on_x64(&mut self, k: u8, e: Element, a: u32, count: u32) -> Option<u32> {
-        let ty = self.nd(a).ty;
+        let ty = self.type_of(a);
         if !self.computes_integers(e.size, ty) {
             return None;
         }
         let keeps_sign = k == lex::SHR && !e.is_unsigned;
         let name = if k == lex::SHL { "psll" } else { "psrl" };
         if e.size == 1 {
-            let count = match keeps_sign && self.is_const(count) {
-                true => self.iconst(I32, (self.nd(count).b).min(7) as i64),
-                false => count,
+            let count = match self.number_in(count).filter(|_| keeps_sign) {
+                Some(number) => self.number((number as u32).min(7) as i64),
+                None => count,
             };
             let op = if k == lex::SHL { ir::SHL } else { ir::SHR };
             let shifted_byte = |it: &mut Self, byte: i64| {
-                let byte = it.iconst(I32, byte);
-                let byte = it.bin(op, I32, byte, count);
+                let byte = it.number(byte);
+                let byte = it.scalar(op, byte, count);
                 it.splat(ty, U8, byte)
             };
             let (words, mask) = (
@@ -144,7 +146,7 @@ impl Tu {
     }
 
     fn shift_each(&mut self, k: u8, e: Element, a: u32, counts: u32) -> Option<u32> {
-        let ty = self.nd(a).ty;
+        let ty = self.type_of(a);
         let is_there = match e.size {
             1 => false,
             2 => self.has_avx512(AVX512BW, ty),
@@ -170,7 +172,7 @@ impl Tu {
     }
 
     fn multiply(&mut self, e: Element, a: u32, b: u32) -> u32 {
-        let ty = self.nd(a).ty;
+        let ty = self.type_of(a);
         match e.size {
             2 => return self.sse("pmullw", true, a, b),
             4 => return self.sse("pmulld", true, a, b),
@@ -221,7 +223,7 @@ impl Tu {
     }
 
     fn compare(&mut self, k: u8, e: Element, a: u32, b: u32) -> u32 {
-        let (ty, letter) = (self.nd(a).ty, letter(e));
+        let (ty, letter) = (self.type_of(a), letter(e));
         if ty == V512 {
             return self.compare_512_bits(k, e, a, b);
         } else if e.is_float() {
@@ -259,7 +261,7 @@ impl Tu {
                 let commutes = matches!(k, STAR | PLUS);
                 return Some(self.sse(&format!("{name}{}", floats(e)), commutes, a, b));
             }
-            _ if !e.is_float() && !self.computes_integers(e.size, self.nd(a).ty) => return None,
+            _ if !e.is_float() && !self.computes_integers(e.size, self.type_of(a)) => return None,
             _ => {}
         }
         Some(match k {
@@ -273,7 +275,7 @@ impl Tu {
     }
 
     pub(super) fn convert_on_x64(&mut self, a: Element, b: Element, ty: u8, n: u32) -> Option<u32> {
-        let from = self.nd(n).ty;
+        let from = self.type_of(n);
         let widest = ty.max(from);
         let sign = if a.is_unsigned || b.is_unsigned {
             "u"
@@ -325,7 +327,7 @@ impl Tu {
                 F32 => "=osd vbroadcastss %1,%0".into(),
                 F64 if ty > V128 => "=osq vbroadcastsd %1,%0".into(),
                 F64 => "=osq vmovddup %1,%0".into(),
-                I32 | I64 if self.nd(scalar).op == LOAD => {
+                I32 | I64 if self.is_load(scalar) => {
                     let same = self.same_bits(scalar, mt + 2);
                     return self.splat_on_x64(ty, mt + 2, same);
                 }

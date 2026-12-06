@@ -29,6 +29,8 @@ pub(super) const IS_COMPUTED: u8 = 4;
 const EARLY: u8 = 8;
 /// In the innermost loop in which it changes.
 const USED_IN_OWN_LOOP: u8 = 16;
+/// It has to stay among the blocks that have it.
+const NEEDS_AVX2: u8 = 128;
 
 pub(super) struct Selector<'a> {
     pub(super) f: &'a Func,
@@ -184,6 +186,7 @@ impl Selector<'_> {
             }
             (f.block(b).phis.iter()).for_each(|&v| self.earliest[v as usize] = b);
         }
+        let has_avx2_in_places = c.order.iter().any(|&b| f.block(b).has_avx2);
         for v in (1..f.insts.n()).filter(|&v| f.uses[v] != 0 && f.at(v).floats()) {
             let place = |it: V| (self.earliest[it as usize], self.position[it as usize]);
             let last = f
@@ -191,6 +194,13 @@ impl Selector<'_> {
                 .map(place)
                 .max_by_key(|&(b, i)| (c.height(b), i));
             (self.earliest[v as usize], self.position[v as usize]) = last.unwrap_or((0, 0));
+            if has_avx2_in_places {
+                let d = f.at(v);
+                let own = d.ty > V128 || (d.op == INSN && d.fl & TAKES_AVX2 != 0);
+                let of_operands = f.operands(v).map(|it| self.marks[it as usize]);
+                self.marks[v as usize] |=
+                    of_operands.fold(own as u8 * NEEDS_AVX2, |all, it| all | it & NEEDS_AVX2);
+            }
         }
         let outside = c.loops.len() as u32;
         let note = |s: &mut Self, v: V, user: V, l: u32, marks: u8| {
@@ -269,14 +279,18 @@ impl Selector<'_> {
             false => pred,
         }
     }
+    pub(super) fn may_be_computed_in(&self, v: V, b: B) -> bool {
+        self.marks[v as usize] & NEEDS_AVX2 == 0 || self.f.block(b).has_avx2
+    }
     /// As late as possible, or ahead of a loop if it runs less often there.
     fn out_of_loops(&self, v: V, latest: B) -> B {
         let (c, earliest) = (self.c, self.earliest[v as usize]);
         let (mut best, mut l) = (latest, c.loop_of[latest as usize]);
         while let Some(it) = c.loops.get(l as usize)
             && !c.is_in(earliest, l)
+            && let ahead = c.idom(it.header)
+            && self.may_be_computed_in(v, ahead)
         {
-            let ahead = c.idom(it.header);
             if self.often[ahead as usize] * 2.0 < self.often[best as usize] {
                 best = ahead;
             }
@@ -289,8 +303,16 @@ impl Selector<'_> {
         let c = self.c;
         let above = c.common_dominator(blocks[0], blocks[blocks.len() - 1]);
         let once = self.out_of_loops(v, above);
-        let cost = self.often[once as usize];
-        if blocks.len() == 1 || depth == 0 {
+        let may = self.may_be_computed_in(v, once);
+        let cost = if may {
+            self.often[once as usize]
+        } else {
+            f32::INFINITY
+        };
+        if depth == 0 && !may {
+            out.extend(blocks);
+            return 0.0;
+        } else if blocks.len() == 1 || depth == 0 {
             out.push(once);
             return cost;
         }
@@ -544,6 +566,7 @@ pub(super) fn select<'a, T: Select>(
             often: s.often[b as usize],
             label: it.label,
             is_cold: it.is_cold,
+            has_avx2: it.has_avx2,
             phis,
             ..MBlock::default()
         });

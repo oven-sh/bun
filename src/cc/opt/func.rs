@@ -1,5 +1,5 @@
 //! A function in SSA form. What has an effect or may trap stands in a block. All else floats, exists once, and gets its place when code is selected.
-use crate::features::Features;
+use crate::features::{AVX, Features};
 use crate::ir::*;
 use crate::target::Target;
 use crate::util::UVec;
@@ -14,7 +14,7 @@ pub(super) const NONE: u32 = u32::MAX;
 // `GET`, `SET`: of the variable `a`. `ORDER`: what the function `x` of the library makes of two numbers. `PHI`: operands at `a`, room for `b`.
 // `BR`: to the first successor unless `a` is zero. `SWITCH`: `c` ranges at `b`, or else to the first successor. `RET`: `c` values at `b`.
 numbered! { NAMES_OF_MORE_OPS from OPAQUE + 1; pub(super)
-    SLOT, OUT, TABLE, HIGHEST_BIT, FMIN, FMAX, ORDER, VCONST, PHI, PARAM, PART, GET, SET, ASSUME,
+    SLOT, OUT, TABLE, HIGHEST_BIT, ROUND, FMIN, FMAX, ORDER, VCONST, PHI, PARAM, PART, GET, SET, ASSUME,
     JMP, BR, SWITCH, RET, IJMP, STOP,
 }
 
@@ -28,6 +28,15 @@ pub(super) const IS_ALIGNED: u8 = 32;
 pub(super) const UNCHANGING: u8 = 64;
 /// Not to be taken apart again.
 pub(super) const FINAL: u8 = 128;
+/// Of `INSN`.
+pub(super) const TAKES_AVX2: u8 = 1;
+// In `x` of `ROUND`, and in the bits `ROUNDING` of that of `F2I`, where zero stands for `TO_ZERO`.
+// From 1 on: down, up, to zero, as set, the same without an exception, to even, away from zero.
+pub(super) const TO_ZERO: u8 = 3;
+pub(super) const AS_SET: u8 = 4;
+pub(super) const AS_SET_QUIETLY: u8 = 5;
+pub(super) const ROUNDING: u8 = 7;
+pub(super) const ROUNDING_ON_X64: [u8; 7] = [0, 9, 10, 11, 4, 12, 8];
 // Of a call.
 pub(super) const TAIL: u8 = 1;
 /// It is not worth inlining.
@@ -39,6 +48,11 @@ pub(super) const FRESH: u8 = 16;
 pub(super) const HAS_BEEN_SHORTENED: u8 = 32;
 /// Than the function of the C library that has this name.
 pub(super) const HAS_OTHER_TYPES: u8 = 64;
+
+// In `done` of a block.
+pub(super) const ROTATED: u8 = 1;
+/// The loop takes the turns that are left by another, which takes several at once.
+pub(super) const HAS_BEEN_WIDENED: u8 = 2;
 
 /// Nothing lies below.
 pub(super) const LOWEST_ADDRESS: i64 = 1 << 16;
@@ -133,6 +147,7 @@ static FLOATS: [bool; 256] = {
         OUT,
         TABLE,
         HIGHEST_BIT,
+        ROUND,
         FMIN,
         FMAX,
         ORDER,
@@ -155,6 +170,7 @@ static ARITY: [u8; 256] = {
     let one = [
         LOAD,
         HIGHEST_BIT,
+        ROUND,
         ZERO,
         ALLOCA,
         SPRESTORE,
@@ -244,6 +260,8 @@ pub(super) struct Block {
     /// Its number among the labels whose address is taken, from 1 on.
     pub(super) label: u32,
     pub(super) is_cold: bool,
+    /// It only runs on processors that do, which may not hold for the rest.
+    pub(super) has_avx2: bool,
     /// What has been done to the loop that it heads.
     pub(super) done: u8,
     /// As of the last sweep: a hash of the conditions that hold, and the number of predecessors.
@@ -769,8 +787,10 @@ impl Func {
         self.replace_succ(from, to, between);
         self.replace_pred(to, from, between);
         let is_cold = self.block(from).is_cold || self.block(to).is_cold;
+        let has_avx2 = self.block(from).has_avx2;
         let it = self.block_mut(between);
-        (it.preds, it.succs, it.is_cold) = (vec![from], vec![to], is_cold);
+        (it.preds, it.succs) = (vec![from], vec![to]);
+        (it.is_cold, it.has_avx2) = (is_cold, has_avx2);
         between
     }
     /// The instructions from `at` on go to a new block, to which nothing leads yet.
@@ -778,11 +798,12 @@ impl Func {
         let rest = self.new_block();
         let it = self.block_mut(block);
         let (insts, succs) = (it.insts.split_off(at), core::mem::take(&mut it.succs));
-        let (is_cold, context) = (it.is_cold, it.context);
+        let (is_cold, has_avx2, context) = (it.is_cold, it.has_avx2, it.context);
         insts.iter().for_each(|&v| self.block_of[v] = rest);
         (succs.iter()).for_each(|&to| self.replace_pred(to, block, rest));
         let it = self.block_mut(rest);
-        (it.insts, it.succs, it.is_cold, it.context) = (insts, succs, is_cold, context);
+        (it.insts, it.succs, it.context) = (insts, succs, context);
+        (it.is_cold, it.has_avx2) = (is_cold, has_avx2);
         rest
     }
     /// All other edges go away.
@@ -812,6 +833,10 @@ impl Func {
         let it = self.block_mut(block);
         it.insts.clear();
         it.phis.clear();
+    }
+    /// The processor has the registers for it wherever the block runs.
+    pub(super) fn fits_in(&self, ty: u8, block: B) -> bool {
+        ty <= V128 || self.features & AVX != 0 || self.block(block).has_avx2
     }
     /// Does nothing but jump.
     pub(super) fn is_empty(&self, block: B) -> bool {

@@ -92,6 +92,20 @@ static void take_turns(int first) {
 }
 static result_t take_odd_turns(void *unused) { take_turns(1); return 0; }
 
+// Each thread writes to elements of its own. One never writes to the counter.
+static int marks[256], hits;
+static uint8_t owners[256];
+static atomic_int arrived, lost;
+static __attribute__((noinline)) void mark(int me) { for (int i = 0; i < 256; i++) if (owners[i] == me) marks[i]++; }
+static __attribute__((noinline)) void count(int me) { for (int i = 0; i < 256; i++) if (owners[i] == me + 1) hits++; }
+static result_t mark_own(void *unused) {
+  int me = arrived++;
+  while (arrived < 2) {}
+  for (int turn = 0; turn < 4 * TURNS; turn++) mark(me), count(me);
+  for (int i = me; i < 256; i += 2) if (marks[i] != 4 * TURNS) lost++;
+  return 0;
+}
+
 static void print(u128 value) { printf("%llx %llx\n", (unsigned long long)(value >> 64), (unsigned long long)value); }
 
 int main(void) {
@@ -100,6 +114,9 @@ int main(void) {
   for (int i = 0; i < THREADS; i++) JOIN();
   int i = 0;
   START(take_odd_turns), take_turns(0), JOIN();
+  for (int at = 0; at < 256; at++) owners[at] = at & 1;
+  START(mark_own), mark_own(0), JOIN();
+  printf("%d %d\n", lost, hits);
   print(wide), print(plain_wide);
   struct three t = three;
   struct tagged g = tagged;

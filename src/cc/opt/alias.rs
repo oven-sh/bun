@@ -3,6 +3,7 @@ use super::World;
 use super::cfg::Cfg;
 use super::func::*;
 use super::traits::*;
+use crate::asm::OF_OPTIMIZER;
 use crate::ir::*;
 
 /// A piece of memory.
@@ -184,6 +185,11 @@ impl<'a> Objects<'a> {
             _ => v,
         }
     }
+    /// It has been made since.
+    pub(super) fn note_stand_in(&mut self, f: &Func, new: V, old: V) {
+        self.roots.resize(f.insts.len(), NONE);
+        self.roots[new as usize] = self.root(f, old);
+    }
     fn let_escape(&mut self, f: &Func, v: V, does: bool) {
         let root = self.root(f, v);
         self.escapes[root as usize] |= does;
@@ -206,6 +212,11 @@ impl<'a> Objects<'a> {
                     let is_kept = place < A_COPY && keeps & bit_of_argument(place) != 0;
                     self.let_escape(f, it, is_kept);
                 }
+                return;
+            }
+            INSN if d.a & OF_OPTIMIZER != 0 => {
+                let takes_addresses = d.x as u32 & (P_READS | P_WRITES) != 0;
+                (f.operands(v)).for_each(|it| self.let_escape(f, it, !takes_addresses));
                 return;
             }
             INSN if d.x as u32 & P_IS_STATEMENT == 0 => {

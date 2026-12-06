@@ -14,7 +14,7 @@ macro_rules! known { ($($name:ident $text:literal $(+ $next:literal)*),* $(,)?) 
 }
 // What follows a plus has the next number.
 known! {
-    MEMCPY "memcpy", MEMSET "memset", MEMMOVE "memmove", PUTS "puts", PUTCHAR "putchar", FPUTS "fputs", FPUTC "fputc", FWRITE "fwrite",
+    MEMCPY "memcpy", MEMSET "memset", IF_AVX2 "__bun_cc_if_avx2", MEMMOVE "memmove", PUTS "puts", PUTCHAR "putchar", FPUTS "fputs", FPUTC "fputc", FWRITE "fwrite",
     ADD_QUADS "__addtf3" + "__subtf3" + "__multf3" + "__divtf3",
     QUAD_FROM_I32 "__floatsitf" + "__floatditf", QUAD_FROM_U64 "__floatunditf",
     I32_FROM_QUAD "__fixtfsi" + "__fixtfdi", U64_FROM_QUAD "__fixunstfdi",
@@ -24,6 +24,9 @@ known! {
     STRCHR "strchr", MEMCHR "memchr", ISDIGIT "isdigit", PRINTF "printf", FPRINTF "fprintf", FREE "free", CALLOC "calloc",
     SQUARE_ROOT "sqrt", POWER "pow", MAXIMUM "fmax", MINIMUM "fmin",
 }
+
+/// Nothing but its address is of interest.
+pub(crate) const IS_THERE_WITH_AVX2: &[u8] = NAMES[IF_AVX2 as usize - 1].as_bytes();
 
 /// The symbols of those that may be called though the program does not do so. Zero if there is none.
 pub(crate) type Library = [u32; QUADS_UNORDERED as usize + 1];

@@ -96,6 +96,8 @@ int main(void) {
 
 `vector_size`, `immintrin.h` and `arm_neon.h` work as in GCC and Clang. Macros such as `__AVX2__` describe the oldest processor that Bun runs on. To ask for more, use `__attribute__((target("avx2")))` or `#pragma GCC target("avx2")`, and check with `__builtin_cpu_supports("avx2")`.
 
+The optimizer also vectorizes plain loops. On x64 it uses AVX2 for them if the processor that runs the code has it, and SSE4.2 if not. The results are the same either way: Bun does not reorder floating point sums, and does not fuse a multiplication with an addition unless you call `fma`.
+
 ### Windows
 
 On Windows Bun compiles the dialect of Microsoft's compiler: `_MSC_VER` is defined and `__GNUC__` is not, `long` has 32 bits, and `__declspec`, `__try` and the functions of `intrin.h` are there. So are the extensions of GCC, such as `__attribute__` and statement expressions.

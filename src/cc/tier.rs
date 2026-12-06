@@ -505,6 +505,7 @@ impl Tu {
         let (l, kept) = (&mut self.g.link, &mut self.g.tier.kept);
         opt::library(l.target, |name, is_needed| {
             let g = l.global(name, true);
+            l.syms[g].fl |= (name == opt::IS_THERE_WITH_AVX2) as u16 * G_WEAK;
             let is_usual =
                 !self.g.options.no_builtin && !l.defines(g) && l.syms[g].fl & G_FUNC != 0;
             if is_usual {

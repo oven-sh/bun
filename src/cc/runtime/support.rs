@@ -109,6 +109,7 @@ pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
         b"__bun_cc_lock" => lock as *const (),
         b"__bun_cc_unlock" => unlock as *const (),
         b"__bun_cc_machine_has" => bun_cc::this_machine_has as *const (),
+        b"__bun_cc_if_avx2" => return bun_cc::this_machine_has_avx2() as u64,
         b"__bun_cc_float_from_half" => bun_cc::float_from_half as *const (),
         b"__bun_cc_half_from_double" => bun_cc::half_from_double as *const (),
         b"__bun_cc_half_from_long_double" => bun_cc::half_from_long_double as *const (),

@@ -1,5 +1,5 @@
 //! Takes vector registers apart and puts them together.
-use super::{UNSIGNED, in_register, size_of};
+use super::{Registers, UNSIGNED, in_register, size_of};
 use crate::asm::*;
 use crate::inline::each_child;
 use crate::ir::*;
@@ -7,7 +7,7 @@ use crate::target::Arch;
 use crate::*;
 
 /// In a description.
-fn letter_for(size: u32) -> char {
+pub(crate) fn letter_for(size: u32) -> char {
     b"bwdqxy"[size.ilog2() as usize] as char
 }
 
@@ -24,6 +24,7 @@ impl Tu {
         let p = self.g.link.patterns.at(pattern);
         let count = p.operands;
         if p.effects & (MEANING | P_KEEPS_BITS) != 0
+            && p.effects & MEANING != MEANS_FUNCTION
             && let Some(n) = self.fold_instruction(p.effects, ty, base)
         {
             self.args.truncate(base);
@@ -207,12 +208,6 @@ impl Tu {
         n
     }
 
-    /// The same few bytes over and over.
-    pub(super) fn repeated(&mut self, ty: u8, unit: &[u8]) -> u32 {
-        let bytes: [u8; 64] = core::array::from_fn(|i| unit[i % unit.len()]);
-        self.value_of_bytes(ty, &bytes)
-    }
-
     /// A node that may be used any number of times.
     pub(crate) fn rereadable(&mut self, n: u32) -> u32 {
         let d = *self.nd(n);
@@ -253,14 +248,76 @@ impl Tu {
         }
     }
 
+    pub(super) fn source_of_splat(&mut self, n: u32, mt: u8) -> Option<u32> {
+        let d = *self.nd(n);
+        if self.has_effects(&d, P_KEEPS_BITS) {
+            return self.source_of_splat(self.ir.extra[d.b], mt);
+        }
+        let effects = (d.op == INSN).then(|| self.g.link.patterns.at(d.a).effects)?;
+        let source = self.ir.extra[d.b];
+        (effects & MEANING == MEANS_SPLAT
+            && 1 << (effects >> SHIFT_OF_SIZE & 7) == size_of(mt)
+            && self.nd(source).ty == vt_of(mt))
+        .then_some(source)
+    }
+
+    /// No more than 16 bytes, of scalars of one type. What is missing is zero.
+    pub(super) fn register_from(&mut self, size: u32, mt: u8, values: &[u32]) -> u32 {
+        let (ty, each) = (in_register(size), size_of(mt) as usize);
+        let (mut bytes, mut unknown) = ([0; 16], Vec::new());
+        for (i, &n) in values.iter().enumerate() {
+            match self.bytes_of_constant(n) {
+                Some(known) => bytes[i * each..][..each].copy_from_slice(&known[..each]),
+                None => unknown.push(i),
+            }
+        }
+        let first = *self.nd(values[0]);
+        let is_full = unknown.len() * each == size as usize;
+        let is_first = |&n: &u32| {
+            let d = self.nd(n);
+            self.is_simple(n) && (d.op, d.a, d.b, d.c) == (first.op, first.a, first.b, first.c)
+        };
+        if is_full && values.iter().all(is_first) {
+            return self.registers().splat(ty, mt, values[0]);
+        }
+        let mut n = if is_full {
+            unknown.remove(0);
+            self.same_bits(values[0], ty)
+        } else if bytes == [0; 16] && unknown.first() == Some(&0) && each >= 4 {
+            unknown.remove(0);
+            self.registers().with_zeros(ty, mt, values[0])
+        } else {
+            self.value_of_bytes(ty, &bytes)
+        };
+        for i in unknown {
+            n = self.registers().with_lane(n, mt, i as u32, values[i]);
+        }
+        n
+    }
+
     /// The part with this number, of those that have this type.
     pub(crate) fn lane(&mut self, n: u32, mt: u8, i: u32) -> u32 {
-        let (ty, size) = (self.nd(n).ty, size_of(mt));
-        if ty <= I64 && mt <= F64 {
-            let shift = self.iconst(I32, (i * size * 8) as i64);
-            let n = self.bin(ir::SHR, ty, n, shift);
-            return self.from_bits(n, mt);
-        } else if i == 0 {
+        let ty = self.nd(n).ty;
+        if ty > I64 || mt > F64 {
+            return self.registers().lane(n, mt, i);
+        }
+        let shift = self.iconst(I32, (i * size_of(mt) * 8) as i64);
+        let n = self.bin(ir::SHR, ty, n, shift);
+        self.from_bits(n, mt)
+    }
+}
+
+impl dyn Registers + '_ {
+    /// The same few bytes over and over.
+    pub(crate) fn repeated(&mut self, ty: u8, unit: &[u8]) -> u32 {
+        let bytes: [u8; 64] = core::array::from_fn(|i| unit[i % unit.len()]);
+        self.value_of_bytes(ty, &bytes)
+    }
+
+    /// The part with this number, of those that have this type.
+    pub(crate) fn lane(&mut self, n: u32, mt: u8, i: u32) -> u32 {
+        let (ty, size) = (self.type_of(n), size_of(mt));
+        if i == 0 {
             let n = self.same_bits(n, mt);
             return if mt < I32 { self.ext(mt, n) } else { n };
         } else if ty > V128 && (mt < V128 || self.arch() == Arch::Arm64) {
@@ -284,14 +341,14 @@ impl Tu {
             (_, F32) => "=ried mov %s0,%1.s[%2]",
             _ => "=rieq mov %d0,%1.d[%2]",
         };
-        let i = self.iconst(I32, i as i64);
+        let i = self.number(i as i64);
         let n = self.insn(vt_of(mt), description, &[n, i]);
         if mt < I32 { self.ext(mt, n) } else { n }
     }
 
     /// If the register is wider than 128 bits and the part is narrower, `n` is read twice.
     pub(crate) fn with_lane(&mut self, n: u32, mt: u8, i: u32, new: u32) -> u32 {
-        let (ty, size) = (self.nd(n).ty, size_of(mt));
+        let (ty, size) = (self.type_of(n), size_of(mt));
         if ty > V128 && mt < V128 {
             let part = self.lane(n, V128, i * size / 16);
             let part = self.with_lane(part, mt, i % (16 / size), new);
@@ -315,14 +372,14 @@ impl Tu {
             (_, F32) => "=tRipd mov %0.s[%3],%2.s[0]",
             _ => "=tRipq mov %0.d[%3],%2.d[0]",
         };
-        let i = self.iconst(I32, i as i64);
+        let i = self.number(i as i64);
         self.insn(ty, description, &[n, new, i])
     }
 
     /// Of two halves, each of so many bytes.
     pub(crate) fn join(&mut self, low: u32, high: u32, size: u32) -> u32 {
         let ty = in_register(size * 2);
-        if self.nd(high).ty == I64 {
+        if self.type_of(high) == I64 {
             let low = self.same_bits(low, ty);
             return self.with_lane(low, I64, 1, high);
         }
@@ -362,57 +419,9 @@ impl Tu {
         }
     }
 
-    pub(super) fn source_of_splat(&mut self, n: u32, mt: u8) -> Option<u32> {
-        let d = *self.nd(n);
-        if self.has_effects(&d, P_KEEPS_BITS) {
-            return self.source_of_splat(self.ir.extra[d.b], mt);
-        }
-        let effects = (d.op == INSN).then(|| self.g.link.patterns.at(d.a).effects)?;
-        let source = self.ir.extra[d.b];
-        (effects & MEANING == MEANS_SPLAT
-            && 1 << (effects >> SHIFT_OF_SIZE & 7) == size_of(mt)
-            && self.nd(source).ty == vt_of(mt))
-        .then_some(source)
-    }
-
-    /// No more than 16 bytes, of scalars of one type. What is missing is zero.
-    pub(super) fn register_from(&mut self, size: u32, mt: u8, values: &[u32]) -> u32 {
-        let (ty, each) = (in_register(size), size_of(mt) as usize);
-        let (mut bytes, mut unknown) = ([0; 16], Vec::new());
-        for (i, &n) in values.iter().enumerate() {
-            match self.bytes_of_constant(n) {
-                Some(known) => bytes[i * each..][..each].copy_from_slice(&known[..each]),
-                None => unknown.push(i),
-            }
-        }
-        let first = *self.nd(values[0]);
-        let is_full = unknown.len() * each == size as usize;
-        let is_first = |&n: &u32| {
-            let d = self.nd(n);
-            self.is_simple(n) && (d.op, d.a, d.b, d.c) == (first.op, first.a, first.b, first.c)
-        };
-        if is_full && values.iter().all(is_first) {
-            return self.splat(ty, mt, values[0]);
-        }
-        let mut n = if is_full {
-            unknown.remove(0);
-            self.same_bits(values[0], ty)
-        } else if bytes == [0; 16] && unknown.first() == Some(&0) && each >= 4 {
-            unknown.remove(0);
-            self.with_zeros(ty, mt, values[0])
-        } else {
-            self.value_of_bytes(ty, &bytes)
-        };
-        for i in unknown {
-            n = self.with_lane(n, mt, i as u32, values[i]);
-        }
-        n
-    }
-
     /// A scalar of four or eight bytes in the first lane.
-    pub(super) fn with_zeros(&mut self, ty: u8, mt: u8, scalar: u32) -> u32 {
-        let d = self.nd(scalar);
-        if mt == F32 && d.op == LOAD && d.fl & F_VOL == 0 {
+    pub(crate) fn with_zeros(&mut self, ty: u8, mt: u8, scalar: u32) -> u32 {
+        if mt == F32 && self.is_load(scalar) {
             let bits = self.same_bits(scalar, I32);
             return self.with_zeros(ty, I32, bits);
         }

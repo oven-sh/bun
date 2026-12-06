@@ -403,6 +403,46 @@ impl Lists {
     }
 }
 
+impl Func {
+    fn tells_that_there_is(&self, symbol: u32, condition: V, holds: bool, depth: u32) -> bool {
+        let d = self.at(condition);
+        match (d.op, holds) {
+            (CMP, _) => {
+                (self.at(d.a).op, self.at(d.a).a) == (GADDR, symbol)
+                    && d.x == if holds { C_NE } else { C_EQ }
+                    && self.constant(d.b) == Some(0)
+            }
+            (AND, true) | (OR, false) if depth != 0 => [d.a, d.b]
+                .iter()
+                .any(|&it| self.tells_that_there_is(symbol, it, holds, depth - 1)),
+            _ => false,
+        }
+    }
+    /// From those of which it is known, and the tests for the symbol that comes with it.
+    pub(super) fn find_blocks_with_avx2(&mut self, c: &Cfg, symbol: u32) {
+        for &b in &c.order[1..] {
+            if let [p] = self.block(b).preds[..]
+                && self.end(p).op == BR
+                && self.tells_that_there_is(symbol, self.end(p).a, self.block(p).succs[0] == b, 3)
+            {
+                self.block_mut(b).has_avx2 = true;
+            }
+        }
+        let mut has_changed = c.order.iter().any(|&b| self.block(b).has_avx2);
+        while core::mem::take(&mut has_changed) {
+            for &b in &c.order[1..] {
+                let it = self.block(b);
+                let has_it = |&other: &B| self.block(other).has_avx2;
+                let follows = has_it(&c.idom(b))
+                    || it.preds.iter().all(|p| has_it(p) || c.dominates(b, *p))
+                    || matches!(&it.succs[..], [only] if has_it(only));
+                has_changed |=
+                    follows && !core::mem::replace(&mut self.block_mut(b).has_avx2, true);
+            }
+        }
+    }
+}
+
 /// The blocks from which all ways lead to something that hardly ever happens.
 pub(super) fn find_cold_blocks(f: &mut Func, c: &Cfg) {
     for &b in c.order.iter().rev() {

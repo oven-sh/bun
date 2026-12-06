@@ -269,6 +269,7 @@ pub(super) fn keep_in_variables(f: &mut Func, c: &Cfg, world: &World<'_>) -> boo
             if !(is_written_anyway || is_own)
                 || saved < (exit_often + often[ahead as usize]) * 1.5
                 || exits.len() > 8
+                || !f.fits_in(vt_of(d.x), ahead)
                 || accesses.iter().any(is_in_the_way)
                 || !may!(f, "promote {store}")
             {

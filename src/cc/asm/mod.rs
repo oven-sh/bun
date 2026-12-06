@@ -20,10 +20,10 @@ use crate::util::lossy;
 use expr::{Operator, Value};
 use text::{Lower, Text, is_in_name, length_of_character, length_of_string};
 
-pub(crate) use pattern::{Bound, Encoder, Manner};
+pub(crate) use pattern::{Bound, Encoder, Manner, OF_OPTIMIZER};
 pub(crate) use pattern::{
-    HAS_TO_BE_CONSTANT, MEANING, MEANS_EXTRACT, MEANS_FIRST, MEANS_INSERT, MEANS_JOIN, MEANS_SPLAT,
-    Patterns, SHIFT_OF_SIZE,
+    HAS_TO_BE_CONSTANT, MEANING, MEANS_EXTRACT, MEANS_FIRST, MEANS_FUNCTION, MEANS_INSERT,
+    MEANS_JOIN, MEANS_SPLAT, MEANS_SUM, Patterns, SHIFT_OF_SIZE,
 };
 pub(crate) use statement::Statement;
 pub(crate) use unit::{State, is_assembly};

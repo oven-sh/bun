@@ -103,7 +103,8 @@ impl Code {
                     .succs
                     .iter()
                     .position(|&it| dispatches(self, it));
-                if to == b || self.blocks[to as usize].preds.len() < 2 {
+                let other = &self.blocks[to as usize];
+                if to == b || other.preds.len() < 2 || other.has_avx2 != it.has_avx2 {
                     break;
                 } else if let (Some(next), true) = (next, last == ends.branch && size <= 10) {
                     self.append_copy(b, to);

@@ -3,7 +3,7 @@ mod select;
 
 use super::func::Func;
 use super::mir::{FIRST_OWN, Machine, one};
-use crate::ir::{FN_ALLOCA, FN_FRAME, FN_SAVE_ALL, I64, V128, numbered};
+use crate::ir::{FN_ALLOCA, FN_FRAME, FN_SAVE_ALL, V128, numbered};
 use crate::target::System;
 pub(super) use emit::emit;
 pub(super) use select::select;
@@ -81,6 +81,10 @@ const BITS_512: i64 = 1 << 17;
 const MERGES: i64 = 1 << 18;
 /// Waits for what the result has held, unless that is cleared.
 const WAITS: i64 = 1 << 19;
+/// The byte from bit 24 on follows.
+const WITH_BYTE: i64 = 1 << 20;
+/// The upper half of the operand, which is not zero, stays if the lower half is.
+const MAY_KEEP_UPPER_HALF: i64 = 1 << 21;
 
 const VECTORS: [u8; 15] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30];
 const VECTORS_OF_WINDOWS: [u8; 15] = [16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
@@ -111,7 +115,7 @@ pub(super) fn machine(f: &Func) -> Machine {
         false => Machine {
             order: [&SYSTEM_V[..count], &VECTORS, &ON_X87],
             saved: of_both,
-            widest_saved: I64,
+            widest_saved: V128,
             scratch_vector: XMM0 + 15,
             scratch_integer: None,
             first_vector: XMM0,

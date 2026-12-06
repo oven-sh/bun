@@ -34,6 +34,7 @@ pub(crate) const WRAPS: Features = 1 << 126;
 pub(crate) const OPAQUE: Features = 1 << 125;
 /// It may look at the state of the unit for floating point numbers, or change it.
 pub(crate) const STRICT: Features = 1 << 124;
+pub(crate) const DOTPROD: Features = bit_of(OF_ARM64, "dotprod");
 pub(crate) const LSE: Features = bit_of(OF_ARM64, "lse");
 
 const fn bit_of(lines: &[&str], name: &str) -> Features {
@@ -292,6 +293,10 @@ pub(crate) fn of_this_machine() -> Features {
 pub extern "C" fn this_machine_has(low: u64, high: u64) -> bool {
     static ALL: OnceLock<Features> = OnceLock::new();
     ((high as Features) << 64 | low as Features) & !*ALL.get_or_init(of_this_machine) == 0
+}
+
+pub fn this_machine_has_avx2() -> bool {
+    Target::HOST.arch == Arch::X64 && this_machine_has(AVX2 as u64, 0)
 }
 
 impl Options {

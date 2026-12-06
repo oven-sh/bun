@@ -824,7 +824,13 @@ fn form_of(s: &S<'_>, v: V) -> Form {
         TRUNC => Form::SameAs(d.a),
         F2F => one(FMOV | double(from) | 4 << 15 | double(ty) >> 7),
         I2F | U2F => one(wide(from) | double(ty) | 0x1e22_0000 | ((d.op == U2F) as u32) << 16),
-        F2I | F2U => one(w | double(from) | 0x1e38_0000 | ((d.op == F2U) as u32) << 16),
+        F2I | F2U => {
+            let how = [0x38, 0x30, 0x28, 0, 0, 0, 0x20, 0x24][(d.x & ROUNDING) as usize];
+            let is_narrow = d.x & FOR_32_BITS != 0;
+            let (w, is_unsigned) = (w * !is_narrow as u32, is_narrow || d.op == F2U);
+            one(w | double(from) | (0x1e00 | how | is_unsigned as u32) << 16)
+        }
+        ROUND => one(double(ty) | 0x1e24_4000 | [0, 2, 1, 3, 6, 7, 0, 4][d.x as usize] << 15),
         BITCAST if ty <= I64 => one(w | w >> 9 | FMOV_TO_GPR),
         BITCAST if from <= I64 => one(wide(from) | wide(from) >> 9 | FMOV_FROM_GPR),
         BITCAST if MT_SIZE[ty as usize] <= MT_SIZE[from as usize] => Form::SameAs(d.a),
@@ -1078,7 +1084,7 @@ fn atomic(s: &mut S<'_>, v: V, d: &Inst) {
 
 /// Each result and operand has three `words`: its kind, its type and the number of its register, and then a number.
 fn pattern(s: &mut S<'_>, v: V, d: &Inst) {
-    let (f, patterns) = (s.f, &s.world.link.patterns);
+    let (f, patterns) = (s.f, s.world.patterns_with(d.a));
     let it = patterns.at(d.a);
     let (mut operands, mut words, mut results) = (Vec::new(), Vec::new(), Vec::new());
     let (values, parts) = (
@@ -1451,7 +1457,7 @@ impl Select for Arm64 {
                     None => needs_test(&test_of(s, d.a, false), out),
                 },
                 INSN => {
-                    let patterns = &s.world.link.patterns;
+                    let patterns = s.world.patterns_with(d.a);
                     let it = patterns.at(d.a);
                     let operands = f.operands(v).zip(it.results..);
                     out.extend(

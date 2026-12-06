@@ -932,6 +932,13 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 9 });
   });
 
+  test("a function of the library has the type that the program gives it", async () => {
+    const source = `
+      int llrint(double);
+      int main(void) { volatile double x = -2.6; long long y = llrint(x); return y == -3 ? sizeof llrint(x) : 9; }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 4 });
+  });
+
   test("#pragma once goes by the file, not by its path or text", async () => {
     const once = `#pragma once\n#include "value.h"\n`;
     const files = {
@@ -1384,6 +1391,18 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
       __attribute__((noinline)) static void *deepest(void) { return __builtin_frame_address(0); }
       __attribute__((noinline)) static void *down(int n) { return n ? down(n - 1) : deepest(); }
       int main(void) { return down(0) == down(9) ? 5 : 6; }`,
+    "lanes.c": `
+      __attribute__((noinline)) void add(float *to, const float *from, int n) { for (int i = 0; i < n; i++) to[i] = from[i] + 1; }
+      int main(void) {
+        const unsigned char *at = (const unsigned char *)add;
+        for (int i = 0; i < 256; i++, at++)
+      #ifdef __aarch64__
+          if (i % 4 == 0 && (*(const unsigned *)at & 0xffe0fc00) == 0x4e20d400) return 5; // fadd v.4s
+      #else
+          if (at[0] == 0xc5 && (at[1] & 7) == 4 && at[2] == 0x58) return 5; // vaddps ymm
+      #endif
+        return 6;
+      }`,
     "as-left.c": asLeftByParent,
     "address-in-code.c": `void f(void) {}\n__asm__(".text\\n.quad ${isMacOS ? "_" : ""}f");`,
     "unused.c": `void nowhere(void);\nstatic void unused(void) { nowhere(); }\nint main(void) {}`,
@@ -1570,6 +1589,13 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
 
   test("the code is optimized", async () => {
     expect(await build([bunExe(), "out/tail.js"], "--target=bun", "tail.c", "--outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 5,
+    });
+  });
+
+  test("loops take several turns at once", async () => {
+    expect(await build([executable], "--compile", "lanes.c", "--outfile=out")).toMatchObject({
       stderr: "",
       exitCode: 5,
     });

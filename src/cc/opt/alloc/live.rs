@@ -1,5 +1,6 @@
 //! When values live, and which of them can share a place.
 use super::*;
+use crate::ir::V128;
 use crate::opt::cfg::Lists;
 
 /// From where a result lives, or up to where an operand has to.
@@ -179,6 +180,7 @@ impl Allocator<'_> {
         let code = &mut *self.code;
         let (mut copies, mut is_narrow) = (Vec::new(), vec![false; code.insts.len() * 2 + 1]);
         let mut comes_from_register = false;
+        let has_avx2_in_places = code.blocks.iter().any(|it| it.has_avx2);
         for (d, i) in code.insts.iter().zip(0u32..) {
             // What arrives in a certain register must not be taken for what leaves for one at the same time.
             let has = |how: u8| code.operands_of(d).iter().any(|it| it.how & how == how);
@@ -216,7 +218,21 @@ impl Allocator<'_> {
                             .any(|it| it[0] <= call * 2 && call * 2 + 1 < it[1])
                     };
                     let is_narrow = |at: u32| is_narrow[at as usize];
+                    let [x, y] = [a, b].map(|r| code.registers[r as usize].ty > V128);
+                    let lacks_avx2 = |it: &Segment| {
+                        let [first, last] =
+                            [it[0], it[1] - 1].map(|at| self.block_of[at as usize / 2] as usize);
+                        code.blocks[first..=last].iter().any(|it| !it.has_avx2)
+                    };
+                    let must_stay_narrow = || {
+                        code.insts[inst as usize].op == COPIES
+                            || (has_avx2_in_places
+                                && segments[if x { b } else { a } as usize]
+                                    .iter()
+                                    .any(lacks_avx2))
+                    };
                     if overlap(&segments[a as usize], &segments[b as usize], is_narrow)
+                        || (x != y && must_stay_narrow())
                         || code
                             .calls_that_return_twice
                             .iter()

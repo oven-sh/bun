@@ -2,6 +2,7 @@
 use super::func::*;
 use super::{Input, World};
 use crate::abi::parts_of_result;
+use crate::asm::{MEANING, MEANS_FUNCTION, SHIFT_OF_SIZE};
 use crate::inline::each_child;
 use crate::ir::*;
 use crate::target::{Arch, Convention};
@@ -266,6 +267,23 @@ impl Builder<'_> {
         let mut words: Vec<u32> = operands.map(|&n| self.value(n)).collect();
         if pattern.effects & P_KEEPS_BITS != 0 {
             return self.f.un(BITCAST, d.ty, 0, words[0]);
+        } else if pattern.effects & MEANING == MEANS_FUNCTION && !self.is_strict(F32) {
+            match (pattern.effects >> SHIFT_OF_SIZE) as u8 + 1 {
+                how @ ..=ROUNDING => {
+                    return self.f.intern(Inst::new(ROUND, d.ty, how, words[0], 0, 0));
+                }
+                8 => {
+                    return self
+                        .f
+                        .intern(Inst::new(FMAX, d.ty, 0, words[0], words[1], 0));
+                }
+                9 => {
+                    return self
+                        .f
+                        .intern(Inst::new(FMIN, d.ty, 0, words[0], words[1], 0));
+                }
+                _ => {}
+            }
         }
         let more = pattern.results.saturating_sub(1);
         let variables = self.ir.extra.slice(d.b + d.c, d.b + d.c + more);

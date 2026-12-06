@@ -198,7 +198,7 @@ impl<'a> Splice<'a> {
             let (new, it) = (self.to.new_block(), self.from.block(b));
             self.blocks[b as usize] = new;
             let block = self.to.block_mut(new);
-            (block.label, block.done) = (it.label, it.done);
+            (block.label, block.done, block.has_avx2) = (it.label, it.done, it.has_avx2);
             block.is_cold = it.is_cold || self.is_cold;
         }
         self.blocks[b as usize]

@@ -26,7 +26,7 @@ impl Func {
             .map(|it| self.cost_of_computing(it, at_hand, depth - 1))
             .sum::<u32>()
     }
-    fn is_made_of(&self, v: V, part: V, depth: u32) -> bool {
+    pub(super) fn is_made_of(&self, v: V, part: V, depth: u32) -> bool {
         let v = self.find(v);
         v == part
             || (depth != 0
@@ -103,6 +103,7 @@ impl Func {
         for (it, other) in [(x, y), (y, x)] {
             if let [load, _] = self.block(it).insts[..]
                 && is_plain(self.at(load))
+                && self.fits_in(self.ty(load), b)
                 && self.end(b).x == 0
                 && self
                     .merely_leads_to(other)
@@ -144,7 +145,9 @@ impl Func {
             }
             let are_compared =
                 test.op == CMP && [(p, q), (q, p)].contains(&(test.a, test.b)) && self.ty(p) != F80;
-            if self.ty(phi) > I64 && !(are_compared || (self.is_arm64 && self.ty(phi) <= F64)) {
+            let is_cheap = (self.is_arm64 && self.ty(phi) <= F64)
+                || self.yields_mask_for(condition, self.ty(phi));
+            if self.ty(phi) > I64 && !(are_compared || is_cheap) {
                 return false;
             }
             let at_hand = |v: V| self.is_computed_by(b, v);
@@ -164,6 +167,7 @@ impl Func {
             };
             self.set_incoming(phi, yes, value);
         }
+        self.block_mut(x).has_avx2 &= self.block(y).has_avx2;
         self.only_go_to(b, 0);
         self.detach(y);
         true
@@ -207,6 +211,7 @@ impl Func {
                 let last = self.last(b);
                 self.insts[last] = Inst::new(BR, VOID, 0, either, 0, 0);
                 self.block_mut(b).succs = vec![out, rest];
+                self.block_mut(out).has_avx2 &= self.block(also_out).has_avx2;
                 self.replace_pred(rest, next, b);
                 self.detach(also_out);
                 let it = self.block_mut(next);

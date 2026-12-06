@@ -68,6 +68,14 @@ pub(super) fn may(symbol: u32, what: Arguments<'_>) -> bool {
     }
     number <= limit
 }
+pub(super) fn tell(topic: &str, what: Arguments<'_>) {
+    if let (true, Some(it)) = (
+        values_of(b"show=").any(|it| it == topic.as_bytes()),
+        SETTINGS.get(),
+    ) {
+        (it.print)(&format!("{what}\n"));
+    }
+}
 fn printer_for(f: &Func, world: &World<'_>, pass: &str) -> Option<fn(&str)> {
     let name = name_of_function(f.symbol, world);
     let is_meant = |it: &[u8]| match it.strip_prefix(name).or_else(|| it.strip_prefix(b"*")) {

@@ -3,8 +3,7 @@ use super::cfg::Cfg;
 use super::func::*;
 use super::inline::*;
 use super::traits::*;
-use super::{Input, Library, Output, Wish, World, finish, improve, prepare};
-use crate::asm::Encoder;
+use super::{Input, Library, Output, Tools, Wish, World, finish, improve, prepare};
 use crate::features::OPAQUE;
 use crate::ir::*;
 use crate::link::{G_FUNC, G_LOCAL, G_OPTIMIZED, G_POINTED_TO, Link};
@@ -53,14 +52,14 @@ impl Kept {
 fn in_parallel<T: Send>(
     order: &[usize],
     link: &Link,
-    work: &(dyn Fn(usize, &mut Encoder) -> T + Sync),
+    work: &(dyn Fn(usize, &mut Tools) -> T + Sync),
 ) -> Vec<T> {
     const BYTES_OF_STACK: usize = 64 << 20;
     let next = AtomicUsize::new(0);
     let take_part = || {
-        let (mut encoder, mut done) = (Encoder::default(), Vec::new());
+        let (mut tools, mut done) = (Tools::default(), Vec::new());
         while let Some(&i) = order.get(next.fetch_add(1, Relaxed)) {
-            done.push((i, work(i, &mut encoder)));
+            done.push((i, work(i, &mut tools)));
         }
         done
     };
@@ -172,6 +171,7 @@ pub(crate) fn compile_all(
         link,
         traits: &kept.traits,
         library,
+        own_patterns: &link.patterns,
         trusts_callees: false,
     };
     let mut prepared = in_parallel(&largest_first, link, &|i, _| {
@@ -328,6 +328,7 @@ pub(crate) fn compile_all(
         link,
         traits: &kept.traits,
         library,
+        own_patterns: &link.patterns,
         trusts_callees: false,
     };
     in_parallel(&order, link, &|i, _| {
@@ -391,9 +392,9 @@ pub(crate) fn compile_all(
         }
         to_finish.push(Guarded::init(it.filter(|_| is_used[i])));
     }
-    let outcomes = in_parallel(&largest_first, link, &|i, encoder| {
+    let outcomes = in_parallel(&largest_first, link, &|i, tools| {
         let it = to_finish[i].lock().take();
-        match it.and_then(|it| finish(it.f, &world, encoder)) {
+        match it.and_then(|it| finish(it.f, &world, tools)) {
             Some(code) => Outcome::Code(Box::new(code)),
             None if is_used[i] => Outcome::Refused,
             None => Outcome::Unused,

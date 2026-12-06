@@ -1130,11 +1130,15 @@ impl Tu {
                         },
                     )
                 } else {
-                    self.convert(
+                    let r = self.convert(
                         if tm == I64 && tu { F2U } else { F2I },
                         if big { I64 } else { I32 },
                         n,
-                    )
+                    );
+                    if big && tm == I32 && self.nd(r).op == F2I {
+                        self.ir.nodes[r].x = FOR_32_BITS;
+                    }
+                    r
                 };
                 if tm == I64 {
                     return Ok(r);

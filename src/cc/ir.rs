@@ -43,6 +43,8 @@ pub(crate) const ALIGNED: u32 = 2;
 /// In `x` of `ASM`. `a` is the statement. In `extra` at `b`: the number of labels, `c` operands and the labels.
 pub(crate) const HAS_CODE: u8 = 1;
 pub(crate) const INHERITED: u8 = 7;
+/// In `x` of `F2I` with a result of 64 bits: C wants it to fit into 32 without a sign.
+pub(crate) const FOR_32_BITS: u8 = 8;
 // In `x` of arithmetic, and in the second byte of `c` of `RMW`.
 /// The result, taken for signed, is exact.
 pub(crate) const EXACT: u8 = 1;
@@ -62,6 +64,8 @@ pub(crate) const P_IS_STATEMENT: u32 = 16;
 pub(crate) const P_KEEPS_BITS: u32 = 32;
 /// It needs a general register of its own.
 pub(crate) const P_TAKES_INTEGER: u32 = 64;
+/// If the second operand is zero, the result is the first.
+pub(crate) const P_IGNORES_ZERO: u32 = 128;
 /// In place of the number of a register.
 pub(crate) const H_ANY: u32 = 255;
 pub(crate) const H_NUMBER: u32 = 1 << 8;

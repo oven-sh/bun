@@ -140,6 +140,11 @@ pub(super) fn known_of_result(d: &Inst, from: u8, x: Known, y: Known) -> Known {
     let wide = |k: Known| (k.lo as i128, k.hi as i128);
     let count = (y.lo == y.hi).then_some(y.lo as u32 & (bits - 1));
     let it = match d.op {
+        // It may be computed where the program does not divide. The quotient is zero then.
+        UDIV | UMOD if d.floats() && !y.excludes(0) => {
+            Known::within(ty, 0, x.unsigned(ty).1 as i128)
+        }
+        MOD if d.floats() && !y.excludes(0) => Known::between(x.lo.min(0), x.hi.max(0)),
         ADD | SUB => {
             let ((a, b), (c, e)) = (wide(x), wide(y));
             let range = match d.op {
@@ -251,23 +256,147 @@ impl Func {
             _ => Known::nothing(d.ty),
         }
     }
+    /// Of a floating point number, unless it is none: integers between which it lies. `noted` tells the same.
+    fn range_of_number(&self, v: V, noted: &dyn Fn(V) -> Known, depth: u32) -> Known {
+        let d = self.at(v);
+        let around = |lo: f64, hi: f64| {
+            let room = |it: f64| it.abs() / 4194304.0;
+            Known::between(
+                (lo - room(lo)).floor() as i64,
+                (hi + room(hi)).ceil() as i64,
+            )
+        };
+        let of = |it: V| self.range_of_number(it, noted, depth - 1);
+        let found = match d.op {
+            FCONST => {
+                (self.number_in(v)).map(|it| Known::between(it.floor() as i64, it.ceil() as i64))
+            }
+            _ if depth == 0 || !d.floats() => None,
+            I2F => Some(self.known[d.a]).map(|it| around(it.lo as f64, it.hi as f64)),
+            ROUND => Some(of(d.a)),
+            F2F => Some(of(d.a)).map(|it| around(it.lo as f64, it.hi as f64)),
+            MUL | ADD
+                if let Some(c) = self
+                    .number_in(d.b)
+                    .filter(|it| it.is_finite() && *it != 0.0) =>
+            {
+                let x = of(d.a);
+                let [a, b] = [x.lo, x.hi].map(|it| {
+                    if d.op == MUL {
+                        it as f64 * c
+                    } else {
+                        it as f64 + c
+                    }
+                });
+                (x.lo != i64::MIN && x.hi != i64::MAX).then(|| around(a.min(b), a.max(b)))
+            }
+            FMIN | FMAX => {
+                let (x, y) = (of(d.a), of(d.b));
+                let both = match d.op {
+                    FMIN => Known::between(x.lo.min(y.lo), x.hi.min(y.hi)),
+                    _ => Known::between(x.lo.max(y.lo), x.hi.max(y.hi)),
+                };
+                let both = if self.number_in(d.a).is_some() {
+                    both
+                } else {
+                    both.or(y)
+                };
+                Some(if self.number_in(d.b).is_some() || !self.is_arm64 {
+                    both
+                } else {
+                    both.or(x)
+                })
+            }
+            SELECT => {
+                let [yes, no] = [(d.b, true), (d.c, false)].map(|(it, holds)| {
+                    match self.bound_set_by(d.a, holds) {
+                        Some((of, bound)) => {
+                            let noted = |v: V| {
+                                if v == of {
+                                    bound.and(noted(v))
+                                } else {
+                                    noted(v)
+                                }
+                            };
+                            self.range_of_number(it, &noted, depth - 1)
+                        }
+                        None => of(it),
+                    }
+                });
+                Some(yes.or(no))
+            }
+            _ => None,
+        };
+        found.map_or_else(|| noted(v), |it| it.and(noted(v)))
+    }
+    pub(super) fn fits_32_bits(&self, number: V, noted: &dyn Fn(V) -> Known) -> bool {
+        let range = self.range_of_number(number, noted, 4);
+        range.lo >= least(I32) && range.hi <= most(I32)
+    }
+    /// For a floating point number that is compared with a constant.
+    pub(super) fn bound_set_by(&self, condition: V, holds: bool) -> Option<(V, Known)> {
+        let d = self.at(condition);
+        if d.op != CMP || self.ty(d.a) <= I64 {
+            return None;
+        }
+        let (v, number, cc) = match self.number_in(d.b) {
+            Some(number) => (d.a, number, d.x & 15),
+            None => (d.b, self.number_in(d.a)?, swapped(d.x & 15)),
+        };
+        match cc ^ ((d.x & C_NEG != 0) == holds) as u8 {
+            _ if number.is_nan() => None,
+            C_LT | C_LE => Some((v, Known::between(i64::MIN, number.ceil() as i64))),
+            C_GT | C_GE => Some((v, Known::between(number.floor() as i64, i64::MAX))),
+            _ => None,
+        }
+    }
+    /// A sum, a difference or a product of signed numbers cannot overflow.
+    pub(super) fn has_room_for(&self, d: &Inst) -> bool {
+        let range = known_of_result(d, d.ty, self.known[d.a], self.known[d.b]);
+        range.lo > least(d.ty)
+    }
     fn known_of_choice(&self, d: &Inst) -> Known {
-        let (mut yes, mut no, c) = (self.known[d.b], self.known[d.c], self.at(d.a));
-        if c.op == CMP && self.ty(c.a) == d.ty {
-            let (x, y) = (self.known[c.a], self.known[c.b]);
-            let given = |k: Known, v: V, cc: u8| match v {
-                _ if v == c.a => k.given(cc, y, d.ty),
-                _ if v == c.b => k.given(swapped(cc), x, d.ty),
+        let [yes, no] = self.known_on_both_sides(d, true);
+        yes.or(no)
+    }
+    fn known_on_both_sides(&self, d: &Inst, looks_inside: bool) -> [Known; 2] {
+        let c = self.at(d.a);
+        if c.op != CMP || self.ty(c.a) != d.ty {
+            return [self.known[d.b], self.known[d.c]];
+        }
+        let (x, y, tested) = (self.known[c.a], self.known[c.b], self.at(c.a));
+        let given = |k: Known, v: V, cc: u8| match v {
+            _ if v == c.a => k.given(cc, y, d.ty),
+            _ if v == c.b => k.given(swapped(cc), x, d.ty),
+            _ => k,
+        };
+        [(d.b, c.x), (d.c, c.x ^ 1)].map(|(v, cc)| {
+            let (it, k) = (self.at(v), self.known[v]);
+            let is_opposite = (it.op, tested.op, it.a, it.b) == (SUB, SUB, tested.b, tested.a);
+            let more = match it.op {
+                SELECT if looks_inside => {
+                    let [yes, no] = self.known_on_both_sides(it, false);
+                    given(yes, it.b, cc).or(given(no, it.c, cc))
+                }
+                NEG | SUB if is_opposite || (it.op, it.a) == (NEG, c.a) => {
+                    let x = x.given(cc, y, d.ty);
+                    Known::within(d.ty, -(x.hi as i128), -(x.lo as i128))
+                }
+                SUB if self.has_room_for(it) && (cc < C_B || (x.lo >= 0 && y.lo >= 0)) => {
+                    let signed = if cc < C_B { cc } else { cc - (C_B - C_LT) };
+                    match (it.a, it.b) {
+                        pair if pair == (c.a, c.b) => k.given(signed, Known::exactly(0), d.ty),
+                        pair if pair == (c.b, c.a) => {
+                            k.given(swapped(signed), Known::exactly(0), d.ty)
+                        }
+                        _ => k,
+                    }
+                }
                 _ => k,
             };
-            (yes, no) = (given(yes, d.b, c.x), given(no, d.c, c.x ^ 1));
-            let negative = self.at(d.b);
-            if c.x == C_LT && y.lo == 0 && y.hi == 0 && negative.op == NEG && negative.a == c.a {
-                let lo = if x.lo > least(d.ty) { 0 } else { yes.lo };
-                yes = yes.and(Known::between(lo, most(d.ty)));
-            }
-        }
-        yes.or(no)
+            let both = k.and(more);
+            given(if both.lo <= both.hi { both } else { k }, v, cc)
+        })
     }
 }
 

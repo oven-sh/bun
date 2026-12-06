@@ -25,6 +25,7 @@ impl Func {
         block.insts.extend(it.insts);
         block.succs = it.succs;
         block.is_cold |= it.is_cold;
+        block.has_avx2 |= it.has_avx2;
         block.done |= it.done;
         block.context *= (block.context == it.context) as u32;
     }

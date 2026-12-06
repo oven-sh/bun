@@ -1700,6 +1700,9 @@ impl<'a> Gen<'a> {
                 let ins = 0x1e22_0000 | ((d.op == U2F) as u32) << 16;
                 self.unary(wide(from) | double(d.ty) | ins, d.ty, self.low(d.a), hint)
             }
+            F2I if d.x & FOR_32_BITS != 0 => {
+                self.unary(double(from) | 0x1e39_0000, d.ty, d.a, hint)
+            }
             F2I | F2U => {
                 let ins = 0x1e38_0000 | ((d.op == F2U) as u32) << 16;
                 self.unary(wide(d.ty) | double(from) | ins, d.ty, d.a, hint)

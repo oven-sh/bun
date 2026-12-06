@@ -4,6 +4,9 @@ mod lanes;
 mod shuffle;
 mod x64;
 
+pub(crate) use arm64::lanes;
+pub(crate) use lanes::letter_for;
+
 use crate::expr::*;
 use crate::features::*;
 use crate::ir::*;
@@ -23,14 +26,17 @@ pub(crate) struct State {
 /// What a vector consists of.
 #[derive(Copy, Clone, PartialEq)]
 pub(crate) struct Element {
-    mt: u8,
-    size: u32,
-    is_unsigned: bool,
+    pub(crate) mt: u8,
+    pub(crate) size: u32,
+    pub(crate) is_unsigned: bool,
 }
 
 impl Element {
-    fn is_float(self) -> bool {
+    pub(crate) fn is_float(self) -> bool {
         self.mt > I64
+    }
+    pub(crate) fn sign(self) -> char {
+        if self.is_unsigned { 'u' } else { 's' }
     }
 
     fn signed(self) -> Element {
@@ -51,7 +57,7 @@ fn in_register(size: u32) -> u8 {
     IN_REGISTER[size.ilog2() as usize]
 }
 
-fn size_of(mt: u8) -> u32 {
+pub(crate) fn size_of(mt: u8) -> u32 {
     MT_SIZE[mt as usize] as u32
 }
 
@@ -63,9 +69,123 @@ struct Kept {
     ty: Ty,
 }
 
-impl Tu {
+/// What makes values that lie in vector registers, and has a number for each.
+pub(crate) trait Registers {
+    fn arch(&self) -> Arch;
+    fn features_with(&self, ty: u8) -> Features;
+    fn type_of(&self, n: u32) -> u8;
+    /// One that is not volatile.
+    fn is_load(&self, n: u32) -> bool;
+    fn number_in(&self, n: u32) -> Option<i64>;
+    /// Of 32 bits.
+    fn number(&mut self, number: i64) -> u32;
+    fn scalar(&mut self, op: u8, a: u32, b: u32) -> u32;
+    fn ext(&mut self, mt: u8, n: u32) -> u32;
+    fn insn(&mut self, ty: u8, description: &str, operands: &[u32]) -> u32;
+    fn same_bits(&mut self, n: u32, to: u8) -> u32;
+    fn value_of_bytes(&mut self, mt: u8, bytes: &[u8]) -> u32;
+    fn bytes_of_constant(&mut self, n: u32) -> Option<[u8; 64]>;
+    fn rereadable(&mut self, n: u32) -> u32;
+}
+
+impl Registers for Tu {
     fn arch(&self) -> Arch {
         self.g.options.target.arch
+    }
+    fn features_with(&self, ty: u8) -> Features {
+        Tu::features_with(self, ty)
+    }
+    fn type_of(&self, n: u32) -> u8 {
+        self.nd(n).ty
+    }
+    fn is_load(&self, n: u32) -> bool {
+        self.nd(n).op == LOAD && self.nd(n).fl & F_VOL == 0
+    }
+    fn number_in(&self, n: u32) -> Option<i64> {
+        self.is_const(n).then(|| self.nd(n).imm())
+    }
+    fn number(&mut self, number: i64) -> u32 {
+        self.iconst(I32, number)
+    }
+    fn scalar(&mut self, op: u8, a: u32, b: u32) -> u32 {
+        self.bin(op, I32, a, b)
+    }
+    fn ext(&mut self, mt: u8, n: u32) -> u32 {
+        Tu::ext(self, mt, n)
+    }
+    fn insn(&mut self, ty: u8, description: &str, operands: &[u32]) -> u32 {
+        Tu::insn(self, ty, description, operands)
+    }
+    fn same_bits(&mut self, n: u32, to: u8) -> u32 {
+        Tu::same_bits(self, n, to)
+    }
+    fn value_of_bytes(&mut self, mt: u8, bytes: &[u8]) -> u32 {
+        Tu::value_of_bytes(self, mt, bytes)
+    }
+    fn bytes_of_constant(&mut self, n: u32) -> Option<[u8; 64]> {
+        Tu::bytes_of_constant(self, n)
+    }
+    fn rereadable(&mut self, n: u32) -> u32 {
+        Tu::rereadable(self, n)
+    }
+}
+
+impl dyn Registers + '_ {
+    /// `k` is the token of the operator. None if there are no instructions for it.
+    pub(crate) fn compute(&mut self, k: u8, e: Element, a: u32, b: u32) -> Option<u32> {
+        match self.arch() {
+            Arch::X64 => self.compute_on_x64(k, e, a, b),
+            Arch::Arm64 => self.compute_on_arm64(k, e, a, b),
+        }
+    }
+
+    pub(crate) fn shift_all(&mut self, k: u8, e: Element, a: u32, count: u32) -> Option<u32> {
+        match self.arch() {
+            Arch::X64 => self.shift_on_x64(k, e, a, count),
+            Arch::Arm64 => Some(self.shift_on_arm64(k, e, a, count)),
+        }
+    }
+
+    /// The first lanes, as many as a register of this type holds.
+    pub(crate) fn convert(&mut self, from: Element, to: Element, ty: u8, n: u32) -> Option<u32> {
+        match self.arch() {
+            Arch::X64 => self.convert_on_x64(from, to, ty, n),
+            Arch::Arm64 => self.convert_on_arm64(from, to, ty, n),
+        }
+    }
+
+    /// The bits of `yes` where the lanes of the mask are set.
+    pub(crate) fn blend(&mut self, mask: u32, yes: u32, no: u32) -> u32 {
+        let ty = self.type_of(mask);
+        match self.arch() {
+            Arch::Arm64 => self.insn(ty, "=tRR bsl %0.16b,%2.16b,%3.16b", &[mask, yes, no]),
+            _ if self.features_with(ty) & AVX == 0 => {
+                self.insn(ty, "=toz ~pblendvb %3,%2,[%1,]%0", &[no, yes, mask])
+            }
+            _ => self.insn(ty, "=ror vpblendvb %3,%2,%1,%0", &[no, yes, mask]),
+        }
+    }
+
+    /// Without the bits that are set in the mask.
+    pub(crate) fn cleared(&mut self, a: u32, mask: u32) -> u32 {
+        match self.arch() {
+            Arch::X64 => self.sse("pandn", false, mask, a),
+            Arch::Arm64 => self.neon("bic", 1, a, mask),
+        }
+    }
+
+    /// Of floating point numbers.
+    pub(crate) fn negative_of(&mut self, e: Element, a: u32) -> u32 {
+        match self.arch() {
+            Arch::X64 => self.negative_on_x64(e, a),
+            Arch::Arm64 => self.neon1("fneg", e.size, a),
+        }
+    }
+}
+
+impl Tu {
+    pub(crate) fn registers(&mut self) -> &mut dyn Registers {
+        self
     }
 
     fn features_asked_for(&self) -> Features {
@@ -246,7 +366,7 @@ impl Tu {
         };
         while size < widest && parts.len() > 1 {
             parts = (parts.as_chunks().0.iter())
-                .map(|&[low, high]| self.join(low, high, size))
+                .map(|&[low, high]| self.registers().join(low, high, size))
                 .collect();
             size *= 2;
         }
@@ -306,7 +426,7 @@ impl Tu {
             return self.vector_from(ty, &vec![scalar; t.len as usize]);
         };
         let size = self.size_of_parts(ty);
-        let mut part = self.splat(in_register(size), e.mt, scalar.n);
+        let mut part = (self.registers()).splat(in_register(size), e.mt, scalar.n);
         if (size as i64) < t.size {
             part = self.rereadable(part);
         }
@@ -458,7 +578,7 @@ impl Tu {
             return self.err("bad conversion from or to a vector");
         }
         if e.k == E_PAIR {
-            let n = self.join(e.n, e.aux, 8);
+            let n = self.registers().join(e.n, e.aux, 8);
             return Ok(rvx(n, to));
         } else if self.is_wide(to) {
             let v = self.keep_vector(e);
@@ -568,7 +688,12 @@ impl Tu {
         let mut parts = Vec::new();
         for i in 0..self.t(ty).size as u32 / size {
             let part = self.bytes_of(v, size, i);
-            parts.push(self.negative_of(element, part));
+            parts.push(
+                match self.nd(part).ty == element.mt && self.arch() == Arch::Arm64 {
+                    true => self.un(NEG, element.mt, 0, part),
+                    false => self.registers().negative_of(element, part),
+                },
+            );
         }
         Ok(self.vector_of_parts(ty, parts, size))
     }
@@ -670,11 +795,7 @@ impl Tu {
             return self.shift_all(k, e, size, a, count);
         }
         if !are_known && lanes > 1 {
-            let n = match self.arch() {
-                Arch::X64 => self.compute_on_x64(k, e, a, b),
-                Arch::Arm64 => self.compute_on_arm64(k, e, a, b),
-            };
-            if let Some(n) = n {
+            if let Some(n) = self.registers().compute(k, e, a, b) {
                 return Ok(n);
             }
         }
@@ -685,7 +806,7 @@ impl Tu {
             let low = self.compute(k, e, half, x, y)?;
             let (x, y) = (self.lane(a, ty - 1, 1), self.lane(b, ty - 1, 1));
             let high = self.compute(k, e, lanes - half, x, y)?;
-            return Ok(self.join(low, high, size_of(ty - 1)));
+            return Ok(self.registers().join(low, high, size_of(ty - 1)));
         }
         let (scalar, mut values) = (Self::scalar_type(e), Vec::new());
         let to = if k < LT { e } else { e.signed() };
@@ -703,11 +824,7 @@ impl Tu {
     fn shift_all(&mut self, k: u8, e: Element, size: u32, a: u32, count: u32) -> Res<u32> {
         let ty = self.nd(a).ty;
         if !self.is_const(count) || self.bytes_of_constant(a).is_none() {
-            let n = match self.arch() {
-                Arch::X64 => self.shift_on_x64(k, e, a, count),
-                Arch::Arm64 => Some(self.shift_on_arm64(k, e, a, count)),
-            };
-            if let Some(n) = n {
+            if let Some(n) = self.registers().shift_all(k, e, a, count) {
                 return Ok(n);
             }
         }
@@ -716,7 +833,7 @@ impl Tu {
             let (low, high) = (self.lane(a, ty - 1, 0), self.lane(a, ty - 1, 1));
             let low = self.shift_all(k, e, size / 2, low, count)?;
             let high = self.shift_all(k, e, size / 2, high, count)?;
-            return Ok(self.join(low, high, size / 2));
+            return Ok(self.registers().join(low, high, size / 2));
         }
         let (scalar, mut values) = (Self::scalar_type(e), Vec::new());
         for i in 0..size / e.size {
@@ -776,10 +893,7 @@ impl Tu {
                 for i in 0..all / lanes {
                     let part = self.bytes_of(v, lanes * a.size, i);
                     let ty = in_register(lanes * b.size);
-                    parts.extend(match self.arch() {
-                        Arch::X64 => self.convert_on_x64(a, b, ty, part),
-                        Arch::Arm64 => self.convert_on_arm64(a, b, ty, part),
-                    });
+                    parts.extend(self.registers().convert(a, b, ty, part));
                     if parts.is_empty() {
                         break;
                     }

@@ -483,10 +483,28 @@ fn form_of(s: &S<'_>, v: V, b: B) -> Form {
         SQRT => Form::Read(scalar(d.ty) | MERGES | WAITS | 0x51, rm(d.a)),
         F2F => Form::Read(scalar(from) | MERGES | WAITS | 0x5a, rm(d.a)),
         I2F => Form::Read(scalar(d.ty) | wide(from) | MERGES | WAITS | 0x2a, rm(d.a)),
-        F2I => Form::Read(scalar(from) | wide(d.ty) | 0x2c, rm(d.a)),
+        F2I => Form::Read(
+            scalar(from) | wide(d.ty) | 0x2c | (d.x & ROUNDING != 0) as i64,
+            rm(d.a),
+        ),
+        ROUND => {
+            let opcode = VECTOR | MERGES | WAITS | P66 | E3A | (0x0a + (d.ty == F64) as i64);
+            Form::Read(
+                opcode | WITH_BYTE | (ROUNDING_ON_X64[d.x as usize] as i64) << 24,
+                rm(d.a),
+            )
+        }
         CLZ => Form::Read(PF3 | E0F | wide(from) | 0xbd, rm(d.a)),
-        HIGHEST_BIT => Form::Read(E0F | wide(from) | 0xbd, rm(d.a)),
-        CTZ => Form::Read(PF3 | E0F | wide(from) | 0xbc, rm(d.a)),
+        CTZ if f.features & BMI != 0 => Form::Read(PF3 | E0F | wide(from) | 0xbc, rm(d.a)),
+        // Of zero they leave what has been in the result.
+        HIGHEST_BIT | CTZ => {
+            let opcode = if d.op == CTZ { PF3 | 0xbc } else { 0xbd };
+            let keeps = (from == I32 && !s.is_zeroed(d.a)) as i64 * MAY_KEEP_UPPER_HALF;
+            Form::Read(
+                E0F | wide(from) | WAITS | keeps | opcode,
+                Last::Register(d.a),
+            )
+        }
         POPCNT => Form::Read(PF3 | E0F | wide(from) | WAITS | 0xb8, rm(d.a)),
         EXT => Form::Read(opcode_of_load(d.x), Last::Register(d.a)),
         SEXT => match *f.at(d.a) {
@@ -669,6 +687,9 @@ fn type_in_memory(d: &Inst) -> u8 {
         _ => d.x,
     }
 }
+fn has_vex_in(s: &S<'_>, b: B) -> bool {
+    s.f.features & AVX != 0 || s.f.block(b).has_avx2
+}
 fn is_windows(s: &S<'_>) -> bool {
     s.f.target.follows_microsoft()
 }
@@ -689,8 +710,7 @@ fn registers_of_results(types: impl Iterator<Item = u8>) -> impl Iterator<Item =
     })
 }
 fn clears_upper_halves(s: &S<'_>, mut values: impl Iterator<Item = V>) -> u8 {
-    let holds_wide = s.f.flags & (FN_256 | FN_512) != 0 && s.f.features & AVX != 0;
-    (holds_wide && !values.any(|it| s.f.ty(it) > V128)) as u8 * CLEARS_UPPER_HALVES
+    (has_vex_in(s, s.at) && !values.any(|it| s.f.ty(it) > V128)) as u8 * CLEARS_UPPER_HALVES
 }
 
 fn multiply_by(s: &mut S<'_>, v: V, d: &Inst, c: i64) {
@@ -914,9 +934,9 @@ fn atomic(s: &mut S<'_>, v: V, d: &Inst) {
 
 /// Each result and operand has four `words`: its kind, its type and the numbers of its registers, and then a number or the rest of an address.
 fn pattern(s: &mut S<'_>, v: V, d: &Inst) {
-    let (f, patterns) = (s.f, &s.world.link.patterns);
+    let (f, patterns) = (s.f, s.world.patterns_with(d.a));
     let it = patterns.at(d.a);
-    let has_vex = f.features & AVX != 0;
+    let has_vex = has_vex_in(s, s.at);
     let (mut operands, mut words, mut near) = (Vec::new(), Vec::new(), Address::NONE);
     let values: Vec<R> = f
         .extra
@@ -1072,7 +1092,7 @@ fn pattern(s: &mut S<'_>, v: V, d: &Inst) {
 }
 
 fn floats(s: &mut S<'_>, v: V, d: &Inst) {
-    let (ty, has_vex) = (d.ty, s.f.features & AVX != 0);
+    let (ty, has_vex) = (d.ty, has_vex_in(s, s.at));
     let (opcode, commutes) = match d.op {
         ADD => (scalar(ty) | 0x58, true),
         MUL => (scalar(ty) | 0x59, true),
@@ -1482,7 +1502,8 @@ fn can_read(s: &S<'_>, user: V, load: V) -> bool {
         ADD | MUL => is_whole,
         SUB | DIV..=UMOD | FMIN | FMAX => is_whole && d.b == load,
         SHL..=SAR => is_whole && d.a == load && number.is_none() && has(BMI2),
-        SQRT | F2F | I2F | F2I | CLZ | HIGHEST_BIT | CTZ | POPCNT => is_whole,
+        SQRT | ROUND | F2F | I2F | F2I | CLZ | POPCNT => is_whole,
+        CTZ => is_whole && has(BMI),
         SEXT => matches!(mt, I8 | I16 | I32),
         CMP if f.ty(load) > I64 => {
             load == if matches!(d.x & 15, C_LT | C_LE) {
@@ -1498,10 +1519,12 @@ fn can_read(s: &S<'_>, user: V, load: V) -> bool {
             _ => is_whole,
         },
         INSN => {
-            let (patterns, operands) = (&s.world.link.patterns, f.extra.slice(d.b, d.b + d.c));
+            let (patterns, operands) = (s.world.patterns_with(d.a), f.extra.slice(d.b, d.b + d.c));
             let it = patterns.at(d.a);
             let how = |i: usize| patterns.how(it, it.results + i as u32);
-            let fits = has(AVX) || mt != V128 || f.at(load).fl & IS_ALIGNED != 0;
+            let fits = has_vex_in(s, s.earliest[load as usize])
+                || mt != V128
+                || f.at(load).fl & IS_ALIGNED != 0;
             let takes_memory = |(i, &v): (usize, &V)| {
                 how(i) & H_MEMORY != 0
                     || (how(i) & H_OR_MEMORY != 0 && (is_fused_load(s, v) || is_literal(s, v)))
@@ -1594,7 +1617,7 @@ impl Select for X64 {
                     needs_last(s, register_or_memory(s, d.a, b), b, out);
                 }
                 INSN => {
-                    let patterns = &s.world.link.patterns;
+                    let patterns = s.world.patterns_with(d.a);
                     let it = patterns.at(d.a);
                     for (value, i) in f.operands(v).zip(it.results..) {
                         let how = patterns.how(it, i);
@@ -1657,7 +1680,7 @@ impl Select for X64 {
                     s.marks[v as usize] |= FUSED;
                 }
                 continue;
-            } else if s.earliest[user as usize] != b {
+            } else if s.earliest[user as usize] != b || !s.may_be_computed_in(user, b) {
                 continue;
             }
             let is_only = f.uses[user] == 1;

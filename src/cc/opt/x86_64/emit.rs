@@ -56,6 +56,7 @@ struct Emitter<'a> {
     frame: Frame,
     has_frame: bool,
     has_vex: bool,
+    has_avx2: bool,
     scratch: u8,
     out: Vec<u8>,
     /// Where the distance is, how far the instruction goes on behind it, and to what.
@@ -117,6 +118,7 @@ impl Emitter<'_> {
         } else {
             15
         };
+        debug_assert!(opcode & BITS_256 == 0 || self.has_vex || self.f.flags & FN_256 != 0);
         if opcode & BITS_512 != 0 {
             self.bytes(&[
                 0x62,
@@ -316,7 +318,7 @@ impl Emitter<'_> {
                 self.rm(VECTOR | MERGES | E0F | needs_vex | 0x57, r, it);
             }
             V512 => self.rm_number(BITS_512 | MERGES | P66 | E3A | 0x25, r, it, 255, 1),
-            V256 if self.f.features & AVX2 == 0 => {
+            V256 if !self.has_avx2 => {
                 self.same_bits(ty, r, 0);
                 self.rm_number(VECTOR | MERGES | BITS_256 | E0F | 0xc2, r, it, 15, 1);
             }
@@ -841,10 +843,18 @@ impl Emitter<'_> {
         }
     }
     fn pattern(&mut self, d: &MInst) {
-        let (all, patterns) = (self.code.operands_of(d), &self.world.link.patterns);
+        let (all, patterns) = (
+            self.code.operands_of(d),
+            self.world.patterns_with(d.imm as u32),
+        );
         let it = patterns.at(d.imm as u32);
         let words =
             &self.code.words[(d.imm >> 32) as usize..][..(it.results + it.operands) as usize * 4];
+        debug_assert!(
+            self.has_vex
+                || self.f.flags & (FN_256 | FN_512) != 0
+                || all.iter().all(|it| it.ty <= V128)
+        );
         let mut places: Vec<Loc> = all.iter().map(|it| it.r).collect();
         if all.first().is_some_and(|it| it.how & TIED != 0) && places[0] != places[1] {
             if all[0].how & COMMUTES != 0 && places[0] == places[2] {
@@ -1103,11 +1113,17 @@ impl Emitter<'_> {
                     Rm::Register(from) if from >= XMM0 && (self.has_vex || from == r) => {
                         third = from
                     }
+                    Rm::Register(same) if same == r && d.imm & MAY_KEEP_UPPER_HALF != 0 => {
+                        self.rm(0x89, r, from)
+                    }
                     _ if d.imm & WAITS == 0 || Self::uses_register(from, r) && r < XMM0 => {}
                     _ if r >= XMM0 => self.same_bits(F32, r, 0),
                     _ => self.set_number(I32, r, 0, false),
                 }
-                self.rm3(d.imm, r, third, from, 0);
+                self.rm3(d.imm, r, third, from, (d.imm & WITH_BYTE != 0) as u32);
+                if d.imm & WITH_BYTE != 0 {
+                    self.out.push((d.imm >> 24) as u8);
+                }
                 match d.imm & (VECTOR | E0F | 0xf8) == E0F | 0xb8 && d.imm as u8 <= 0xbd {
                     true => self.flags = Flags::Unknown,
                     false => self.writes(Rm::Register(r)),
@@ -1377,7 +1393,8 @@ impl Emitter<'_> {
                     0xc0 * !self.f.target.follows_microsoft() as u8,
                     0,
                 ]),
-                _ => drop(bring(self)),
+                2 => drop(bring(self)),
+                _ => self.bytes(&[0xc5, 0xf8, 0x77]),
             },
             ALLOCATE => {
                 let (to, r) = (bring(self), register(0));
@@ -1435,6 +1452,55 @@ fn find_what_is_occupied(code: &Code, order: &[B]) -> Vec<u64> {
         }
     }
     all
+}
+
+/// Instructions without VEX are slow while the upper halves of the registers for vectors are in use.
+fn clear_upper_halves(f: &Func, code: &mut Code) {
+    let has_assembly = code.has_assembly && f.flags & (FN_256 | FN_512) != 0;
+    let leaves = |d: &MInst| matches!(d.op, CALL_TO | LEAVE_BY_CALL | RETURN);
+    let behind = |code: &Code, d: &MInst, are_used: bool| {
+        (are_used && !(leaves(d) && d.form & CLEARS_UPPER_HALVES != 0))
+            || (has_assembly && d.op == PATTERN)
+            || code.operands_of(d).iter().any(|it| it.ty > V128)
+    };
+    let has_vex = |code: &Code, b: B| f.features & AVX != 0 || code.blocks[b as usize].has_avx2;
+    let mut at_start = vec![false; code.blocks.len()];
+    let mut has_changed =
+        has_assembly || code.registers.iter().any(|it| matches!(it.ty, V256 | V512));
+    let are_never_used = !has_changed;
+    while core::mem::take(&mut has_changed) {
+        for b in 0..code.blocks.len() as B {
+            let all = code.insts_of(b).iter();
+            if all.fold(at_start[b as usize], |ahead, d| behind(code, d, ahead)) {
+                for &to in code.blocks[b as usize]
+                    .succs
+                    .iter()
+                    .filter(|&&to| has_vex(code, to))
+                {
+                    has_changed |= !core::mem::replace(&mut at_start[to as usize], true);
+                }
+            }
+        }
+    }
+    for b in 0..code.blocks.len() as B {
+        let (it, mut are_used) = (&code.blocks[b as usize], at_start[b as usize]);
+        let (first, end) = (it.first as usize, it.end as usize);
+        for i in first..end {
+            let d = code.insts[i];
+            if leaves(&d) && !are_used {
+                code.insts[i].form &= !CLEARS_UPPER_HALVES;
+            }
+            are_used = !are_never_used && behind(code, &d, are_used);
+        }
+        if are_used && code.insts[end - 1].op == JUMP && !has_vex(code, it.succs[0]) {
+            let start = code.insts.len() as u32;
+            code.insts.extend_from_within(first..end - 1);
+            code.insts
+                .extend([MInst::new(BARRIER, VOID, 3, 0), code.insts[end - 1]]);
+            let it = &mut code.blocks[b as usize];
+            (it.first, it.end) = (start, code.insts.len() as u32);
+        }
+    }
 }
 
 /// A jump at the end of a block. The condition is `ALWAYS` if it has none.
@@ -1581,6 +1647,7 @@ pub(in crate::opt) fn emit(
     encoder: &mut Encoder,
 ) -> Option<Output> {
     let variables = Variables::of(f, code)?;
+    clear_upper_halves(f, code);
     let frame = frame_of(f, code, allocation, &variables);
     let (is_windows, machine) = (f.target.follows_microsoft(), machine(f));
     let needs_frame = |code: &Code, b: B| {
@@ -1611,7 +1678,8 @@ pub(in crate::opt) fn emit(
         variables,
         frame,
         has_frame: false,
-        has_vex: f.features & AVX != 0,
+        has_vex: false,
+        has_avx2: false,
         scratch: machine.scratch_vector,
         out: Vec::with_capacity(code.insts.len() * 4),
         near: Vec::new(),
@@ -1636,6 +1704,7 @@ pub(in crate::opt) fn emit(
         let next = layout.order.get(i + 1).copied().unwrap_or(NONE);
         number_of[b as usize] = placed.len() as u32;
         e.has_frame = layout.has_frame[b as usize];
+        [e.has_vex, e.has_avx2] = [AVX, AVX2].map(|it| f.features & it != 0 || block.has_avx2);
         (e.flags, e.known) = match block.preds[..] {
             [p] => (
                 flags_left[p as usize].0,

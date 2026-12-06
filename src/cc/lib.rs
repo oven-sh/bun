@@ -44,7 +44,7 @@ mod wide;
 mod x64;
 
 pub use entries::Engine;
-pub use features::this_machine_has;
+pub use features::{this_machine_has, this_machine_has_avx2};
 pub use float::{float_from_half, half_from_double, half_from_long_double};
 pub use link::{BYTES_OF_PROGRAM, EXECUTABLE};
 #[cfg(debug_assertions)]

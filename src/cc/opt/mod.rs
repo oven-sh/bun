@@ -41,21 +41,24 @@ mod sweep;
 mod thread;
 mod tidy;
 mod traits;
+mod unroll;
+mod vectors;
 #[cfg(debug_assertions)]
 mod verify;
 mod x86_64;
 
-use crate::asm::Encoder;
+use crate::asm::{Encoder, OF_OPTIMIZER, Patterns};
 use crate::features::Features;
 use crate::ir::*;
 use crate::link::*;
 use crate::tier::{Reference, Save};
 use cfg::Cfg;
 use func::*;
-pub(crate) use library::{Library, library};
+pub(crate) use library::{IS_THERE_WITH_AVX2, Library, library};
 pub(crate) use program::{Kept, Outcome, compile_all};
 use sweep::Search;
 use traits::Traits;
+use unroll::Aim;
 
 /// A function as it has been read.
 pub(crate) struct Input {
@@ -110,6 +113,7 @@ struct World<'a> {
     link: &'a Link,
     traits: &'a traits::Table,
     library: &'a Library,
+    own_patterns: &'a Patterns,
     /// Not to keep what is passed to them, which is yet to be found out.
     trusts_callees: bool,
 }
@@ -119,6 +123,12 @@ impl<'a> World<'a> {
         World {
             trusts_callees: true,
             ..*self
+        }
+    }
+    fn patterns_with(&self, number: u32) -> &'a Patterns {
+        match number & OF_OPTIMIZER {
+            0 => &self.link.patterns,
+            _ => self.own_patterns,
         }
     }
     fn traits_of(&self, call: &Inst) -> Traits {
@@ -355,6 +365,38 @@ fn save_calls(f: &mut Func, c: Cfg, world: &World<'_>, phase: Phase) -> Cfg {
     }
 }
 
+fn save_loads(f: &mut Func, mut c: Cfg, world: &World<'_>) -> Cfg {
+    for _ in 0..2 {
+        if !optional!(f, world, "loads", loads::save_loads(f, &c, world)) {
+            break;
+        }
+        c = simplify(f, c, world, Phase::Straightens);
+        c = save_calls(f, c, world, Phase::Straightens);
+        c = split_slots(f, c, world, Phase::Straightens);
+    }
+    c
+}
+
+fn save_stores(f: &mut Func, mut c: Cfg, world: &World<'_>) -> Cfg {
+    if optional!(f, world, "promote", stores::keep_in_variables(f, &c, world)) {
+        pass!(f, world, "rename", rename::rename(f, &c));
+        c = simplify(f, c, world, Phase::Early);
+    }
+    if optional!(f, world, "stores", stores::remove_dead_stores(f, &c, world)) {
+        c = simplify(f, c, world, Phase::Early);
+    }
+    c
+}
+
+fn unroll(f: &mut Func, mut c: Cfg, world: &World<'_>, aim: Aim) -> (Cfg, bool) {
+    if !optional!(f, world, "unroll", unroll::unroll_loops(f, &c, world, aim)) {
+        return (c, false);
+    }
+    c = simplify(f, c, world, Phase::Straightens);
+    c = split_slots(f, c, world, Phase::Straightens);
+    (save_loads(f, c, world), true)
+}
+
 fn compact(f: &Func, c: &Cfg) -> (Func, Cfg) {
     let mut f = f.compacted(c);
     let c = Cfg::of(&mut f);
@@ -400,34 +442,73 @@ fn improve<'a>(
     if optional!(f, world, "rotate", thread::rotate_loops(f, &c)) {
         c = simplify(f, c, world, Straightens);
     }
-    for _ in 0..2 {
-        if !optional!(f, world, "loads", loads::save_loads(f, &c, world)) {
+    c = save_loads(f, c, world);
+    for _ in 0..3 {
+        let has_changed;
+        (c, has_changed) = unroll(f, c, world, Aim::FreeSlots);
+        if !has_changed {
             break;
         }
-        c = simplify(f, c, world, Straightens);
-        c = save_calls(f, c, world, Straightens);
-        c = split_slots(f, c, world, Straightens);
     }
-    if optional!(f, world, "promote", stores::keep_in_variables(f, &c, world)) {
-        pass!(f, world, "rename", rename::rename(f, &c));
-        c = simplify(f, c, world, Early);
-    }
-    if optional!(f, world, "stores", stores::remove_dead_stores(f, &c, world)) {
-        c = simplify(f, c, world, Early);
-    }
+    c = save_stores(f, c, world);
     lower::narrow_loads(f);
     let (f, c) = compact(f, &c);
     let cost = f.can_be_inlined(&c).then(|| f.cost(&c));
     (f, cost)
 }
 
-fn finish(mut f: Func, world: &World<'_>, encoder: &mut Encoder) -> Option<Output> {
-    let f = &mut f;
-    let c = Cfg::of(f);
+/// What a thread keeps from one function to the next.
+#[derive(Default)]
+struct Tools {
+    encoder: Encoder,
+    patterns: Patterns,
+}
+
+fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
+    let (f, Tools { encoder, patterns }) = (&mut f, tools);
+    let mut c = Cfg::of(f);
     cfg::find_cold_blocks(f, &c);
+    let mut has_lanes = false;
+    for round in 0..4 {
+        let has_vectors = optional!(
+            f,
+            world,
+            "vectors",
+            vectors::use_vectors(f, &c, world, patterns)
+        );
+        if has_vectors {
+            c = simplify(f, c, world, Phase::Early);
+        }
+        let has_changed;
+        (c, has_changed) = unroll(f, c, world, Aim::SaveBranches);
+        has_lanes |= has_vectors;
+        if has_changed {
+            c = save_stores(f, c, world);
+        } else if round == 0 {
+            break;
+        } else {
+            lower::narrow_loads(f);
+            (*f, c) = compact(f, &c);
+            break;
+        }
+    }
+    for _ in 0..has_lanes as u32 * 8 {
+        if !optional!(f, world, "lanes", vectors::add_lanes_later(f, &c, patterns)) {
+            break;
+        }
+        c = simplify(f, c, world, Phase::Early);
+    }
+    if !f.is_arm64 && optional!(f, world, "masks", vectors::choose_by_masks(f, patterns)) {
+        c = settle(f, c, world, false);
+    }
+    let world = &World {
+        own_patterns: patterns,
+        ..*world
+    };
     pass!(f, world, "lower", lower::lower(f, &c, world));
     let c = settle(f, c, world, true);
     lower::forget_assumptions(f, &c);
+    f.find_blocks_with_avx2(&c, world.library[library::IF_AVX2 as usize]);
     let (select, emit) = match f.is_arm64 {
         true => (
             arm64::select as fn(_, _, _) -> _,

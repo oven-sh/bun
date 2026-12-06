@@ -1,5 +1,5 @@
 //! Puts the bytes of vectors in another order.
-use super::{Kept, in_register, size_of};
+use super::{Kept, Registers, in_register, size_of};
 use crate::expr::*;
 use crate::features::*;
 use crate::ir::*;
@@ -85,86 +85,8 @@ fn instruction_of_x64_for_one(order: &Order) -> Option<String> {
     }
 }
 
-impl Tu {
-    /// Each source counts as large as the largest.
-    pub(super) fn shuffle(&mut self, sources: &[Kept], order: &Order, to: Ty) -> Ex {
-        let sizes = || sources.iter().map(|it| self.t(it.ty).size as u32);
-        let (from, least) = (sizes().fold(0, u32::max), sizes().fold(u32::MAX, u32::min));
-        let size = order.len() as u32;
-        let known = sources.iter().map(|it| match it.is_address {
-            true => None,
-            false => self.bytes_of_constant(it.n),
-        });
-        if let Some(known) = known.collect::<Option<Vec<_>>>() {
-            let byte = |&it: &i32| {
-                known[it.max(0) as usize / from as usize][it.max(0) as usize % from as usize]
-            };
-            let mut bytes = order.iter().map(byte).collect::<Vec<_>>();
-            bytes.resize(bytes.len().max(4), 0);
-            let each = (bytes.len() as u32).min(16);
-            let parts = (bytes.chunks(16))
-                .map(|it| self.value_of_bytes(in_register(each), it))
-                .collect();
-            return self.vector_of_parts(to, parts, each.min(size));
-        }
-        let mut each = self.size_of_parts(to);
-        while each > 16 {
-            let (mut parts, count) = (Vec::new(), from / each);
-            for order in order.chunks(each as usize).filter(|_| each <= least) {
-                let (used, order) = Self::parts_used(order, each);
-                let mut read = |i: usize| {
-                    let part = *used.get(i).or_else(|| used.first())?;
-                    Some(self.bytes_of(sources[(part / count) as usize], each, part % count))
-                };
-                let operands = read(0).zip(read(1)).filter(|_| used.len() <= 2);
-                let part =
-                    operands.and_then(|(a, b)| self.shuffle_wide(a, b, used.len() == 1, &order));
-                parts.extend(part);
-            }
-            if parts.len() as u32 == size / each {
-                return self.vector_of_parts(to, parts, each);
-            }
-            each /= 2;
-        }
-        let (unit, mut parts) = (least.min(16), Vec::new());
-        for order in order.chunks(16) {
-            let (used, relative) = Self::parts_used(order, unit);
-            let mut order = [-1; 16];
-            for (to, it) in order.iter_mut().zip(relative).filter(|it| it.1 >= 0) {
-                *to = it / unit as i32 * 16 + it % unit as i32;
-            }
-            let count = from / unit;
-            let operands = (used.iter())
-                .map(|it| self.bytes_of(sources[(it / count) as usize], unit, it % count))
-                .collect::<Vec<_>>();
-            let operands = (operands.into_iter())
-                .map(|it| self.same_bits(it, V128))
-                .collect::<Vec<_>>();
-            let part = self.shuffle_16_bytes(&operands, &order);
-            parts.push(self.same_bits(part, in_register(size.min(16))));
-        }
-        self.vector_of_parts(to, parts, size.min(16))
-    }
-
-    /// And the order if these lie in a row.
-    fn parts_used(order: &Order, size: u32) -> (Vec<u32>, Vec<i32>) {
-        let mut used = Vec::new();
-        let relative = order.iter().map(|&it| {
-            let Ok(byte) = u32::try_from(it) else {
-                return it;
-            };
-            let known = used.iter().position(|&part| part == byte / size);
-            let at = known.unwrap_or(used.len());
-            if known.is_none() {
-                used.push(byte / size);
-            }
-            (at as u32 * size + byte % size) as i32
-        });
-        let relative = relative.collect();
-        (used, relative)
-    }
-
-    fn shuffle_16_bytes(&mut self, operands: &[u32], order: &Order) -> u32 {
+impl dyn Registers + '_ {
+    pub(crate) fn shuffle_16_bytes(&mut self, operands: &[u32], order: &Order) -> u32 {
         let one = match *operands {
             [] => return self.repeated(V128, &[0]),
             [a] if agrees(order, |i| i) => return a,
@@ -201,7 +123,7 @@ impl Tu {
         }
         let Some(b) = b else {
             let name = instruction_of_x64_for_one(order)?;
-            return Some(self.sse1(&name, self.nd(a).ty, a));
+            return Some(self.sse1(&name, self.type_of(a), a));
         };
         let name = instruction_of_x64(order)?;
         Some(self.sse(&name, false, a, b))
@@ -262,8 +184,14 @@ impl Tu {
     }
 
     /// With registers of more than 128 bits.
-    fn shuffle_wide(&mut self, a: u32, b: u32, is_one: bool, order: &Order) -> Option<u32> {
-        let ty = self.nd(a).ty;
+    pub(crate) fn shuffle_wide(
+        &mut self,
+        a: u32,
+        b: u32,
+        is_one: bool,
+        order: &Order,
+    ) -> Option<u32> {
+        let ty = self.type_of(a);
         let size = size_of(ty) as i32;
         if agrees(order, |i| i) {
             return Some(a);
@@ -347,7 +275,7 @@ impl Tu {
     }
 
     fn shuffle_within_lanes(&mut self, a: u32, b: u32, order: &Order) -> Option<u32> {
-        let ty = self.nd(a).ty;
+        let ty = self.type_of(a);
         let mut picked =
             [a, b]
                 .into_iter()
@@ -363,6 +291,86 @@ impl Tu {
                 });
         let (first, second) = (picked.next()?, picked.next());
         Some(second.map_or(first, |it| self.bitwise("or", first, it)))
+    }
+}
+
+impl Tu {
+    /// Each source counts as large as the largest.
+    pub(super) fn shuffle(&mut self, sources: &[Kept], order: &Order, to: Ty) -> Ex {
+        let sizes = || sources.iter().map(|it| self.t(it.ty).size as u32);
+        let (from, least) = (sizes().fold(0, u32::max), sizes().fold(u32::MAX, u32::min));
+        let size = order.len() as u32;
+        let known = sources.iter().map(|it| match it.is_address {
+            true => None,
+            false => self.bytes_of_constant(it.n),
+        });
+        if let Some(known) = known.collect::<Option<Vec<_>>>() {
+            let byte = |&it: &i32| {
+                known[it.max(0) as usize / from as usize][it.max(0) as usize % from as usize]
+            };
+            let mut bytes = order.iter().map(byte).collect::<Vec<_>>();
+            bytes.resize(bytes.len().max(4), 0);
+            let each = (bytes.len() as u32).min(16);
+            let parts = (bytes.chunks(16))
+                .map(|it| self.value_of_bytes(in_register(each), it))
+                .collect();
+            return self.vector_of_parts(to, parts, each.min(size));
+        }
+        let mut each = self.size_of_parts(to);
+        while each > 16 {
+            let (mut parts, count) = (Vec::new(), from / each);
+            for order in order.chunks(each as usize).filter(|_| each <= least) {
+                let (used, order) = Self::parts_used(order, each);
+                let mut read = |i: usize| {
+                    let part = *used.get(i).or_else(|| used.first())?;
+                    Some(self.bytes_of(sources[(part / count) as usize], each, part % count))
+                };
+                let operands = read(0).zip(read(1)).filter(|_| used.len() <= 2);
+                let (it, is_one) = (self.registers(), used.len() == 1);
+                let part = operands.and_then(|(a, b)| it.shuffle_wide(a, b, is_one, &order));
+                parts.extend(part);
+            }
+            if parts.len() as u32 == size / each {
+                return self.vector_of_parts(to, parts, each);
+            }
+            each /= 2;
+        }
+        let (unit, mut parts) = (least.min(16), Vec::new());
+        for order in order.chunks(16) {
+            let (used, relative) = Self::parts_used(order, unit);
+            let mut order = [-1; 16];
+            for (to, it) in order.iter_mut().zip(relative).filter(|it| it.1 >= 0) {
+                *to = it / unit as i32 * 16 + it % unit as i32;
+            }
+            let count = from / unit;
+            let operands = (used.iter())
+                .map(|it| self.bytes_of(sources[(it / count) as usize], unit, it % count))
+                .collect::<Vec<_>>();
+            let operands = (operands.into_iter())
+                .map(|it| self.same_bits(it, V128))
+                .collect::<Vec<_>>();
+            let part = self.registers().shuffle_16_bytes(&operands, &order);
+            parts.push(self.same_bits(part, in_register(size.min(16))));
+        }
+        self.vector_of_parts(to, parts, size.min(16))
+    }
+
+    /// And the order if these lie in a row.
+    fn parts_used(order: &Order, size: u32) -> (Vec<u32>, Vec<i32>) {
+        let mut used = Vec::new();
+        let relative = order.iter().map(|&it| {
+            let Ok(byte) = u32::try_from(it) else {
+                return it;
+            };
+            let known = used.iter().position(|&part| part == byte / size);
+            let at = known.unwrap_or(used.len());
+            if known.is_none() {
+                used.push(byte / size);
+            }
+            (at as u32 * size + byte % size) as i32
+        });
+        let relative = relative.collect();
+        (used, relative)
     }
 
     fn shuffle_elements(&mut self, sources: &[Kept], indices: &[i64], to: Ty) -> Ex {
@@ -436,15 +444,16 @@ impl Tu {
             return Ok(self.shuffle_elements(&sources, &known.collect::<Vec<_>>(), ty));
         }
         if let ([a], 16, V128) = (&sources[..], t.len, t.mt) {
-            let (mask, low) = (self.part_of(mask, V128, 0), self.repeated(V128, &[15]));
-            let n = match self.arch() {
+            let (mask, it) = (self.part_of(mask, V128, 0), self.registers());
+            let low = it.repeated(V128, &[15]);
+            let n = match it.arch() {
                 Arch::X64 => {
-                    let mask = self.bitwise("and", mask, low);
-                    self.sse("pshufb", false, a.n, mask)
+                    let mask = it.bitwise("and", mask, low);
+                    it.sse("pshufb", false, a.n, mask)
                 }
                 Arch::Arm64 => {
-                    let mask = self.neon("and", 1, mask, low);
-                    self.insn(V128, "=rr tbl %0.16b,{%1.16b},%2.16b", &[a.n, mask])
+                    let mask = it.neon("and", 1, mask, low);
+                    it.insn(V128, "=rr tbl %0.16b,{%1.16b},%2.16b", &[a.n, mask])
                 }
             };
             return Ok(rvx(n, ty));

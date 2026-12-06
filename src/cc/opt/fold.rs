@@ -39,6 +39,9 @@ pub(super) fn after_division_of_halves(op: u8, ty: u8, x: Known, y: Known) -> Op
     }
 }
 
+fn may_be_offset(ty: u8, c: i64) -> bool {
+    c.unsigned_abs() >> if ty == I64 { 31 } else { 16 } == 0
+}
 pub(super) fn is_unsigned(cc: u8) -> bool {
     (C_B..=C_A).contains(&cc)
 }
@@ -154,8 +157,24 @@ impl Func {
             CMP => self.cmp(d.x, d.a, d.b),
             NEG..=BITCAST => self.un(d.op, d.ty, d.x, d.a),
             SELECT => self.select(d.a, d.b, d.c),
+            INSN if let Some(same) =
+                self.what_zero_leaves(d.ty, d.x as u32, self.extra.slice(d.b, d.b + d.c)) =>
+            {
+                same
+            }
             _ => self.intern(d),
         }
+    }
+    /// Of the operands of a pattern.
+    pub(super) fn what_zero_leaves(&self, ty: u8, effects: u32, operands: &[V]) -> Option<V> {
+        let is_zero = |v: V| self.at(v).op == FCONST && self.at(v).imm() == 0;
+        let left = match *operands {
+            _ if effects & P_IGNORES_ZERO == 0 => return None,
+            [a, b] if is_zero(b) => a,
+            [a, b] if is_zero(a) && effects & P_COMMUTES != 0 => b,
+            _ => return None,
+        };
+        (self.ty(left) == ty).then_some(left)
     }
 
     /// A value that has the same bits where `wanted` has any.
@@ -301,6 +320,13 @@ impl Func {
                     let product = self.with_constant(MUL, d.a, c);
                     self.plus(product, k.wrapping_mul(c))
                 }
+                (SUB, _)
+                    if ty == I64
+                        && let Some(k) = self.constant(d.a) =>
+                {
+                    let product = self.with_constant(MUL, d.b, c.wrapping_neg());
+                    self.plus(product, k.wrapping_mul(c))
+                }
                 (NEG, _) => self.with_constant(MUL, d.a, c.wrapping_neg()),
                 (SELECT, _) => return self.into_arms(d, |f, it| f.with_constant(MUL, it, c)),
                 _ => return None,
@@ -437,6 +463,15 @@ impl Func {
                 let shifted = self.shift(SHL, d.a, s);
                 self.plus(shifted, k << s)
             }
+            (SUB, _)
+                if ty == I64
+                    && s < 4
+                    && let Some(k) = self.constant(d.a) =>
+            {
+                let negated = self.un(NEG, I64, 0, d.b);
+                let shifted = self.shift(SHL, negated, s);
+                self.plus(shifted, k << s)
+            }
             (SHR | SAR, Some(k)) if k as u32 == s => self.with_constant(AND, d.a, -1 << s),
             (SHR | AND, Some(k))
                 if !self.is_arm64 && self.is_only_use(a) && takes_bits_apart(self, a) =>
@@ -516,6 +551,7 @@ impl Func {
                     for (sum, is_left) in [(a, true), (b, false)] {
                         if let Some((v, c)) = self.as_op(sum, ADD)
                             && self.at(sum).fl & FINAL == 0
+                            && (self.is_only_use(sum) || may_be_offset(ty, c))
                         {
                             let (l, r) = if is_left { (v, b) } else { (a, v) };
                             let may_be_address =
@@ -524,6 +560,13 @@ impl Func {
                             let (rest, c) = (self.bin_with(ADD, ty, fl, l, r), self.int(ty, c));
                             return Some(self.bin_with(ADD, ty, fl, rest, c));
                         }
+                    }
+                    if y.op == SUB
+                        && fl & POINTS != 0
+                        && self.constant(y.a).is_some_and(|c| may_be_offset(ty, c))
+                    {
+                        let rest = self.bin_with(SUB, ty, POINTS, a, y.b);
+                        return Some(self.bin_with(ADD, ty, POINTS, rest, y.a));
                     }
                 }
                 let ((p, m), (q, n)) = (self.as_product(a), self.as_product(b));
@@ -982,6 +1025,19 @@ impl Func {
                         let wide = self.un(ZEXT, I64, 0, v);
                         return Some(self.plus(wide, c));
                     }
+                } else if d.op == SUB
+                    && let Some(c) = self.constant(d.a)
+                    && self.at(d.b).op != CLZ
+                    && (op == SEXT || k.lo >= 0)
+                    && (d.fl & EXACT != 0
+                        || (c - self.known[d.b].hi >= least(I32)
+                            && c - self.known[d.b].lo <= most(I32)))
+                {
+                    let (c, wide) = (self.int(I64, c), self.un(SEXT, I64, 0, d.b));
+                    return Some(self.bin(SUB, I64, c, wide));
+                } else if d.op == NEG && op == SEXT && self.known[d.a].lo > least(I32) {
+                    let wide = self.un(SEXT, I64, 0, d.a);
+                    return Some(self.un(NEG, I64, 0, wide));
                 }
                 let (v, by) = self.as_product(a);
                 if by > 1 && op == SEXT && d.fl & EXACT != 0 && (k.lo < 0 || self.at(v).op == TRUNC)
@@ -1029,7 +1085,15 @@ impl Func {
                 self.un(I2F, ty, 0, d.a)
             }
             U2F if k.lo >= 0 => self.un(I2F, ty, 0, a),
-            F2I => {
+            F2I if ty == I64 && self.fits_32_bits(a, &|_| Known::nothing(I64)) => {
+                let low = self.un(F2I, I32, x & ROUNDING, a);
+                self.un(SEXT, I64, 0, low)
+            }
+            F2I if d.op == ROUND && d.x == TO_ZERO => self.un(F2I, ty, x & !ROUNDING, d.a),
+            F2I if d.op == ROUND && self.is_arm64 != matches!(d.x, AS_SET | AS_SET_QUIETLY) => {
+                self.un(F2I, ty, x & !ROUNDING | d.x, d.a)
+            }
+            F2I if x & ROUNDING == 0 => {
                 let number = self.number_in(a)?;
                 let fits = number > least(ty) as f64 - 1.0 && number < -(least(ty) as f64);
                 return fits.then(|| self.int(ty, number as i64));
@@ -1080,6 +1144,12 @@ impl Func {
         let d = *self.at(v);
         if d.op == F2F && d.floats() && self.ty(d.a) == F32 {
             return Some(d.a);
+        } else if d.op == I2F
+            && d.floats()
+            && self.known[d.a].lo >= -1 << 24
+            && self.known[d.a].hi <= 1 << 24
+        {
+            return Some(self.un(I2F, F32, 0, d.a));
         }
         let number = self.number_in(v).filter(|&it| it as f32 as f64 == it)?;
         Some(self.number(F32, number))

@@ -383,7 +383,10 @@ impl Emitter<'_> {
         self.rrr(0x4ea0_1c00, r, yes, yes);
     }
     fn pattern(&mut self, d: &MInst) {
-        let (all, patterns) = (self.code.operands_of(d), &self.world.link.patterns);
+        let (all, patterns) = (
+            self.code.operands_of(d),
+            self.world.patterns_with(d.imm as u32),
+        );
         let it = patterns.at(d.imm as u32);
         if all.first().is_some_and(|it| it.how & TIED != 0) {
             self.copy(all[0].ty.min(all[1].ty), all[0].r as u8, all[1].r as u8);

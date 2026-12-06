@@ -331,7 +331,7 @@ impl Tu {
         if mt >= V128 {
             let half = if mt == V128 { I64 } else { mt - 1 };
             let (low, high) = (self.read(c, off, half), self.read(c, off + size / 2, half));
-            return self.join(low, high, size / 2);
+            return self.registers().join(low, high, size / 2);
         }
         if sum == 0 {
             sum = self.iconst(I64, 0);
@@ -379,7 +379,7 @@ impl Tu {
                 (first, val) = (self.set_var(t, val), self.var_node(t));
             }
             let old = self.var_node(p.var);
-            let n = self.with_lane(old, mt, (off - p.off) / size, val);
+            let n = (self.registers()).with_lane(old, mt, (off - p.off) / size, val);
             let (n, back) = (self.set_var(p.var, n), self.read(c, off, mt));
             let n = self.comma(n, back);
             return self.comma(first, n);

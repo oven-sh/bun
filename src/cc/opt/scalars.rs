@@ -105,7 +105,9 @@ fn pieces_of(f: &Func, size: u32, accesses: &mut [(u32, u8)], cuts: &mut Vec<u32
                 overlaps
             };
             let (those, others) = rest.split_at(rest.iter().take_while(overlaps).count());
-            let are_whole = those.iter().all(|it| it.0 == at && end_of(it) == end);
+            let are_whole = those
+                .iter()
+                .all(|it| it.0 == at && end_of(it) == end && f.fits_in(it.1, 0));
             let is_cut = cuts[cuts.partition_point(|&it| it <= at)] < end;
             let ty = match end - at {
                 _ if are_whole && !is_cut => vt_of(those[those.len() / 2].1),

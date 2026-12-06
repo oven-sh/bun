@@ -8,9 +8,6 @@ use crate::ir::*;
 /// Whoever comes from the first block to the second goes on to the third.
 pub(super) type Shortcut = [B; 3];
 
-// In `done`.
-const ROTATED: u8 = 1;
-
 impl Func {
     fn is_worth_copying(&self, b: B, most: u32) -> bool {
         let cost = |&v: &V| match self.at(v).op {
@@ -24,6 +21,7 @@ impl Func {
     fn copy_to_pred(&mut self, b: B, pred: B, copier: &mut Copier, repair: &mut Repair) {
         let index = self.index_of_pred(b, pred);
         let end = self.block_mut(pred).insts.pop().expect("has an end");
+        self.block_mut(pred).has_avx2 |= self.block(b).has_avx2;
         copier.begin();
         for i in 0..self.block(b).phis.len() {
             let phi = self.block(b).phis[i];

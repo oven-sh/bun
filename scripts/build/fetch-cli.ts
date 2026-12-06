@@ -24,10 +24,11 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { downloadWithRetry, extractTarGz, fetchPrebuilt, pinnedSha256 } from "./download.ts";
 import { BuildError, assert } from "./error.ts";
 import { writeIfChanged } from "./fs.ts";
+import { unquote } from "./shell.ts";
 import { formatElapsed } from "./tty.ts";
 
 /**
@@ -159,7 +160,7 @@ const NM_ARGV_BUDGET = 16_000;
 function checkUndefined(name: string, nm: string, rspfile: string, stamp: string, symbols: string[]): void {
   const objects = readFileSync(rspfile, "utf8")
     .split("\n")
-    .map(line => line.trim())
+    .map(line => unquote(line.trim()))
     .filter(line => line.length > 0);
   assert(objects.length > 0, `check-undefined ${name}: ${rspfile} lists no objects`);
 
@@ -289,8 +290,6 @@ async function fetchDep(
     const existing = readFileSync(refPath, "utf8").trim();
     if (existing === identity) {
       // No-op. Don't touch .ref.
-      // Printed so the [N/M] line has closure instead of silence.
-      console.log(`up to date`);
       return;
     }
     // Identity mismatch. Blow it away.
@@ -320,11 +319,7 @@ async function fetchDep(
   await extractTarGz(tarballPath, dest);
 
   // ─── Apply patches ───
-  for (let i = 0; i < patches.length; i++) {
-    const p = patches[i]!;
-    console.log(`applying ${basename(p)}`);
-    applyPatch(dest, p, patchContents[i]!);
-  }
+  patches.forEach((patch, i) => applyPatch(dest, patch, patchContents[i]!));
 
   // ─── Write stamp ───
   // Written LAST — if anything above failed, no stamp means next build retries.

@@ -11,6 +11,7 @@ import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync }
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
+import { BuildError } from "./error.ts";
 
 /**
  * In milliseconds. The pid that a killed build left can be another process's by now (a reboot, a new container), so
@@ -29,16 +30,16 @@ function isRunning(pid: number): boolean {
   }
 }
 
-/** By ^Z: it touches nothing, and is going to go on. */
-function isSuspended(pid: number): boolean {
-  if (process.platform === "win32") return false;
+/** As ps(1) has it: `T` is suspended by ^Z and going to go on, `Z` has exited and nobody has asked how. */
+function stateOf(pid: number): string | undefined {
+  if (process.platform === "win32") return undefined;
   if (process.platform !== "linux") {
-    return /^\s*T/.test(spawnSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8" }).stdout ?? "");
+    return spawnSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8" }).stdout?.trim()[0];
   }
   try {
-    return /^State:\s*T/m.test(readFileSync(`/proc/${pid}/status`, "utf8"));
+    return /^State:\s*(\S)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1];
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -49,7 +50,6 @@ export async function lockBuildDir(
   times = TIMES,
 ): Promise<() => void> {
   const directory = join(buildDir, ".build-lock");
-  mkdirSync(directory, { recursive: true });
   const fileOf = (turn: number) => join(directory, String(turn));
   const turns = () => readdirSync(directory).map(Number).filter(Number.isInteger);
   const latest = () => Math.max(0, ...turns());
@@ -65,18 +65,26 @@ export async function lockBuildDir(
     const pid = Number(holder);
     if (pid > 0 && (pid === process.pid || !isRunning(pid))) return true;
     const { mtimeMs } = statSync(fileOf(turn));
-    const alive = mtimeMs !== touched || (untouched > times.touch && pid > 0 && isSuspended(pid));
-    untouched = alive ? 0 : untouched + times.poll;
+    const state = mtimeMs === touched && untouched > times.touch && pid > 0 ? stateOf(pid) : undefined;
+    if (state === "Z") return true;
+    untouched = mtimeMs !== touched || state === "T" ? 0 : untouched + times.poll;
     touched = mtimeMs;
     if (pid > 0 && !told) onWait(`waiting for process ${pid}, which is building ${buildDir}`);
     told ||= pid > 0;
     return untouched > times.abandoned;
   };
 
-  let mine: number;
+  const failed = (cause: unknown) => new BuildError(`could not lock ${buildDir}`, { cause });
+  let mine = 0;
   for (;;) {
-    const last = latest();
     try {
+      // Every time: `bun run clean` does not wait.
+      mkdirSync(directory, { recursive: true });
+    } catch (error) {
+      throw failed(error);
+    }
+    try {
+      const last = latest();
       if (last > 0 && !isOver(last)) {
         await sleep(times.poll);
         continue;
@@ -86,7 +94,9 @@ export async function lockBuildDir(
     } catch (error) {
       // Someone else has the next turn.
       if (["EEXIST", "ENOENT"].includes((error as NodeJS.ErrnoException).code!)) continue;
-      throw error;
+      // A full disk has room for the name.
+      if ((error as NodeJS.ErrnoException).code === "ENOSPC") rmSync(fileOf(mine), { force: true });
+      throw failed(error);
     }
     if (latest() === mine) break;
     // The number was free because that turn has come and gone.

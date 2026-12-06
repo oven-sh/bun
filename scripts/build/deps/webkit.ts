@@ -1611,17 +1611,11 @@ function standaloneExeLinkFlags(cfg: Config): string[] {
     "Bun__thisThreadHasVM",
     "Bun__reportUnhandledError",
   ];
-  // Windows: WTF's registry/shell/token calls (LanguageWin, FileSystemWin,
-  // OSAllocatorWin) — bun's own link gets these through its delay-load set —
-  // and /lld-allow-duplicate-weak for the hooks' COFF weak externals, same
+  // Windows: /lld-allow-duplicate-weak for the hooks' COFF weak externals, same
   // as bun's own link (flags.ts has the explanation); with no definition at
   // all they resolve to the absolute-0 default, the hook-absent value a
   // standalone test binary wants.
-  return cfg.darwin
-    ? bunHooks.map(sym => `-Wl,-U,_${sym}`)
-    : cfg.windows
-      ? ["advapi32.lib", "shell32.lib", "user32.lib", "/lld-allow-duplicate-weak"]
-      : [];
+  return cfg.darwin ? bunHooks.map(sym => `-Wl,-U,_${sym}`) : cfg.windows ? ["/lld-allow-duplicate-weak"] : [];
 }
 
 // ─── JavaScriptCore: LLInt ───

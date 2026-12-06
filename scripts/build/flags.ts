@@ -1934,10 +1934,6 @@ export function bunIncludes(cfg: Config): string[] {
     // NODEJS_HEADERS_PATH comes from the nodejs dep; added separately
   ];
 
-  if (cfg.windows) {
-    includes.push(join(cwd, "src/jsc/bindings/windows"));
-  }
-
   return includes;
 }
 
@@ -1975,12 +1971,6 @@ export const fileOverrides: FileOverride[] = [
     extraFlags: keepTrimmedFunctions,
     when: c => c.trimmable && c.lto,
     desc: "Defines the C functions that trimming cuts to remove HTTP/3",
-  },
-  {
-    file: "src/jsc/bindings/windows/rescle.cpp",
-    extraFlags: "/EHsc",
-    when: c => c.windows,
-    desc: "Vendored electron/rcedit; VersionInfo ctor throws std::system_error caught in OnEnumResourceLanguage. Self-contained throw/catch — already excluded from PCH",
   },
   {
     file: "src/jsc/bindings/highway_brotli.cpp",

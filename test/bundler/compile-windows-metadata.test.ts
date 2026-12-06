@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { promises as fs } from "fs";
+import { existsSync, promises as fs } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
 
@@ -224,6 +224,7 @@ describe.skipIf(!isWindows).concurrent("Windows compile metadata", () => {
       // Version input "10.20.30.40" (multi-digit 4-part) round-trips unchanged.
       expect(await readVersionInfo(outfile)).toMatchObject({
         ProductName: "Simple App",
+        CompanyName: "Oven",
         ProductVersion: "10.20.30.40",
         FileVersion: "10.20.30.40",
         OriginalFilename: "",
@@ -423,10 +424,11 @@ describe.skipIf(!isWindows).concurrent("Windows compile metadata", () => {
       { version: "1.-2.3.4" },
       { version: "65536.0.0.0" }, // > 65535
       { version: "" },
+      { version: ".1" },
     ])("invalid version format should error gracefully: $version", async ({ version }) => {
-      // InvalidVersionFormat is raised by the Rust-side validator *before* the
-      // rescle C++ bindings touch the output, so we can compile against a
-      // ~128 KiB minimal PE template instead of cloning the full debug bun.exe.
+      // InvalidVersionFormat is raised *before* rescle touches the output, so
+      // we can compile against a ~128 KiB minimal PE template instead of
+      // cloning the full debug bun.exe.
       using dir = tempDir("windows-invalid-version", {
         "app.js": `console.log("Invalid version test");`,
       });
@@ -493,7 +495,7 @@ describe.skipIf(!isWindows).concurrent("Windows compile metadata", () => {
     });
 
     // Every --windows-* string field flows through the same
-    // `to_utf16_alloc_for_real` -> rescle `SetVersionString` wide-string path,
+    // `to_utf16_alloc_for_real` -> `VersionInfo::set_string` wide-string path,
     // so a single build that mixes Latin-1 symbols, ASCII punctuation, BMP CJK
     // and surrogate-pair emoji round-tripping across the four fields covers the
     // same encoding surface as two separate compiles would.
@@ -564,7 +566,7 @@ describe.skipIf(!isWindows).concurrent("Windows compile metadata", () => {
 
       await expectBuildOk(proc);
 
-      // rescle-binding.cpp skips empty title/description but still clears
+      // rescle skips empty title/description but still clears
       // OriginalFilename unconditionally, so asserting on it proves the
       // metadata pass ran (and that the output is a readable PE).
       expect(await readVersionInfo(outfile)).toMatchObject({ OriginalFilename: "" });
@@ -671,6 +673,308 @@ describe.skipIf(!isWindows).concurrent("Windows compile metadata", () => {
         ProductVersion: "2.0.0.0",
       });
     });
+  });
+});
+
+const RT_ICON = 3;
+const RT_STRING = 6;
+const RT_RCDATA = 10;
+const RT_GROUP_ICON = 14;
+const RT_VERSION = 16;
+
+type Resource = [type: number, name: number | string, language: number, data: Buffer];
+
+const u16 = (...values: number[]) => Buffer.from(new Uint16Array(values).buffer);
+const u32 = (...values: number[]) => Buffer.from(new Uint32Array(values).buffer);
+const utf16 = (text: string) => Buffer.from(text, "utf16le");
+const aligned = (bytes: Buffer, to: number) => Buffer.concat([bytes, Buffer.alloc(-bytes.length & (to - 1))]);
+
+// `minimalPE64Template()` and a .rsrc section. `resources` is sorted like a resource directory: strings, then numbers.
+function templateWith(resources: Resource[]): Buffer {
+  const pe = minimalPE64Template();
+  const optOff = 64 + 24;
+  const rva = pe.readUInt32LE(optOff + 240 + 12) + pe.readUInt32LE(optOff + 240 + 8); // the end of .text
+  let section = Buffer.alloc(0);
+  const append = (bytes: Buffer) => {
+    const offset = section.length;
+    section = aligned(Buffer.concat([section, bytes]), 8);
+    return offset;
+  };
+  const directory = (rows: Resource[], level: 0 | 1 | 2): number => {
+    const keys = [...new Set(rows.map(row => row[level]))];
+    const strings = keys.filter(key => typeof key === "string").length;
+    const offset = append(
+      Buffer.concat([u32(0, 0, 0), u16(strings, keys.length - strings), Buffer.alloc(8 * keys.length)]),
+    );
+    keys.forEach((key, i) => {
+      const below = rows.filter(row => row[level] === key);
+      const name = typeof key === "string" ? 2 ** 31 + append(Buffer.concat([u16(key.length), utf16(key)])) : key;
+      const target =
+        level === 2
+          ? append(u32(rva + append(below[0][3]), below[0][3].length, 0, 0))
+          : 2 ** 31 + directory(below, (level + 1) as 1 | 2);
+      u32(name, target).copy(section, offset + 16 + 8 * i);
+    });
+    return offset;
+  };
+  directory(resources, 0);
+
+  const raw = aligned(section, 512);
+  const header = optOff + 240 + 40;
+  pe.writeUInt16LE(2, 64 + 6); // NumberOfSections
+  pe.writeUInt32LE(rva + aligned(raw, 4096).length, optOff + 56); // SizeOfImage
+  u32(rva, section.length).copy(pe, optOff + 112 + 2 * 8); // Resource directory
+  pe.write(".rsrc", header, "latin1");
+  u32(section.length, rva, raw.length, pe.length, 0, 0, 0, 0x40000040).copy(pe, header + 8);
+  return Buffer.concat([pe, raw]);
+}
+
+function readResources(pe: Buffer): Resource[] {
+  const peOff = pe.readUInt32LE(0x3c);
+  const shOff = peOff + 24 + pe.readUInt16LE(peOff + 20);
+  const toOffset = (rva: number) => {
+    for (let o = shOff + 40 * (pe.readUInt16LE(peOff + 6) - 1); ; o -= 40) {
+      if (pe.readUInt32LE(o + 12) <= rva) return rva - pe.readUInt32LE(o + 12) + pe.readUInt32LE(o + 20);
+    }
+  };
+  const section = pe.subarray(toOffset(pe.readUInt32LE(peOff + 24 + 112 + 2 * 8)));
+  const entries = (offset: number) =>
+    Array.from({ length: section.readUInt16LE(offset + 12) + section.readUInt16LE(offset + 14) }, (_, i) => {
+      const name = section.readUInt32LE(offset + 16 + 8 * i);
+      const text = name - 2 ** 31 + 2;
+      return {
+        key: text > 0 ? section.toString("utf16le", text, text + 2 * section.readUInt16LE(text - 2)) : name,
+        target: section.readUInt32LE(offset + 20 + 8 * i) % 2 ** 31,
+      };
+    });
+  return entries(0).flatMap(type =>
+    entries(type.target).flatMap(name =>
+      entries(name.target).map(({ key, target }): Resource => {
+        const start = toOffset(section.readUInt32LE(target));
+        const data = Buffer.from(pe.subarray(start, start + section.readUInt32LE(target + 4)));
+        return [type.key as number, name.key, key as number, data];
+      }),
+    ),
+  );
+}
+
+function versionNode(key: string, type: number, valueLength: number, ...parts: Buffer[]): Buffer {
+  let node = Buffer.concat([u16(0, valueLength, type), utf16(key + "\0")]);
+  for (const part of parts) node = Buffer.concat([aligned(node, 4), part]);
+  node.writeUInt16LE(node.length);
+  return node;
+}
+
+function versionInfo(strings: Record<string, string>, translations = u16(0x409, 1200), version = [1, 2]): Buffer {
+  const nodes = Object.entries(strings).map(([key, value]) => versionNode(key, 1, value.length, utf16(value)));
+  const value = translations.length ? [translations] : [];
+  return versionNode(
+    "VS_VERSION_INFO",
+    0,
+    52,
+    u32(0xfeef04bd, 0x10000, ...version, ...version, 0x3f, 0, 4, 1, 0, 0, 0),
+    versionNode("StringFileInfo", 1, 0, versionNode("040904b0", 1, 0, ...nodes)),
+    versionNode("VarFileInfo", 1, 0, versionNode("Translation", 0, translations.length, ...value)),
+  );
+}
+
+// An .ico file, and the RT_GROUP_ICON that describes it.
+function icon(...images: Buffer[]) {
+  const entry = (i: number) =>
+    Buffer.concat([Buffer.from([16 << i, 16 << i, 0, 0]), u16(1, 32), u32(images[i].length)]);
+  let offset = 6 + 16 * images.length;
+  const offsets = images.map(image => (offset += image.length) - image.length);
+  const header = u16(0, 1, images.length);
+  return {
+    file: Buffer.concat([header, ...images.flatMap((_, i) => [entry(i), u32(offsets[i])]), ...images]),
+    group: Buffer.concat([header, ...images.flatMap((_, i) => [entry(i), u16(i + 1)])]),
+  };
+}
+
+describe.skipIf(!isWindows).concurrent("resources of the template", () => {
+  async function compile(resources: Resource[], flags: string[], files: Record<string, Buffer> = {}) {
+    using dir = tempDir("windows-resources", { "app.js": "", "template.exe": templateWith(resources), ...files });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", "--compile-executable-path=template.exe", "app.js", ...flags],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const exe = join(String(dir), "app.exe");
+    return { stderr, exitCode, resources: existsSync(exe) ? readResources(await fs.readFile(exe)) : [] };
+  }
+
+  const plain: Resource = [RT_VERSION, 1, 1033, versionInfo({})];
+  const titled: Resource = [RT_VERSION, 1, 1033, versionInfo({ ProductName: "T\0", OriginalFilename: "\0" })];
+
+  test("the first language is edited, and every string that stays gets a second NUL", async () => {
+    const result = await compile(
+      [
+        [RT_VERSION, 1, 1031, versionInfo({ Comments: "a\0", FileVersion: "0\0", OriginalFilename: "b\0" })],
+        [RT_VERSION, 1, 1033, versionInfo({ CompanyName: "c\0" })],
+      ],
+      ["--windows-publisher=P", "--windows-version=3.4.5"],
+    );
+    const edited = {
+      Comments: "a\0\0",
+      FileVersion: "3.4.5.0\0",
+      OriginalFilename: "\0",
+      CompanyName: "P\0",
+      ProductVersion: "3.4.5.0\0",
+    };
+    expect(result).toEqual({
+      stderr: "",
+      exitCode: 0,
+      resources: [
+        [RT_VERSION, 1, 1031, versionInfo(edited, undefined, [0x3_0004, 0x5_0000])],
+        [RT_VERSION, 1, 1033, versionInfo({ CompanyName: "c\0\0" })],
+      ],
+    });
+  });
+
+  test("a template without a version gets one", async () => {
+    const data: Resource = [RT_RCDATA, 1, 1031, Buffer.from("data")];
+    const version = versionInfo({ ProductName: "T\0", OriginalFilename: "\0" });
+    u32(0xfeef04bd, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0).copy(version, 40);
+    expect(await compile([data], ["--windows-title=T"])).toEqual({
+      stderr: "",
+      exitCode: 0,
+      resources: [data, [RT_VERSION, 1, 1033, version]],
+    });
+  });
+
+  test("the icon goes to the first language that has an image or a group", async () => {
+    const old = icon(Buffer.from("old")).group;
+    const { file, group } = icon(Buffer.from("new"));
+    const template: Resource[] = [
+      [RT_ICON, 1, 1031, Buffer.from("alt")],
+      [RT_ICON, 1, 1033, Buffer.from("old")],
+      [RT_GROUP_ICON, 5, 1033, old],
+      [RT_GROUP_ICON, 6, 1031, old],
+      plain,
+    ];
+    expect(await compile(template, ["--windows-icon=a.ico", "--windows-title=T"], { "a.ico": file })).toEqual({
+      stderr: "",
+      exitCode: 0,
+      resources: [
+        [RT_ICON, 1, 1031, Buffer.from("new")],
+        template[1],
+        template[2],
+        [RT_GROUP_ICON, 6, 1031, group],
+        titled,
+      ],
+    });
+  });
+
+  test.each([
+    { count: 0, translations: u16() },
+    { count: 3, translations: u16(0x409, 1200, 0x407, 1252, 0x411, 932) },
+  ])("$count translations stay", async ({ translations }) => {
+    expect(await compile([[RT_VERSION, 1, 1033, versionInfo({}, translations)]], ["--windows-title=T"])).toEqual({
+      stderr: "",
+      exitCode: 0,
+      resources: [[RT_VERSION, 1, 1033, versionInfo({ ProductName: "T\0", OriginalFilename: "\0" }, translations)]],
+    });
+  });
+
+  test("string tables and RCDATA are left alone", async () => {
+    const others: Resource[] = [
+      [RT_STRING, 1, 1033, Buffer.concat([u16(4), utf16("a\0b\0"), Buffer.alloc(30)])],
+      [RT_RCDATA, 1, 1031, Buffer.from("deutsch")],
+      [RT_RCDATA, 1, 1033, Buffer.from("english")],
+    ];
+    expect(await compile([...others, plain], ["--windows-title=T"])).toEqual({
+      stderr: "",
+      exitCode: 0,
+      resources: [...others, titled],
+    });
+  });
+
+  test("the group has all 32 bits of the size of an image", async () => {
+    const images = [Buffer.alloc(100, 1), Buffer.alloc(70_000, 2)];
+    const { file, group } = icon(...images);
+    const template: Resource[] = [
+      [RT_ICON, 1, 1033, Buffer.from("old")],
+      [RT_GROUP_ICON, 7, 1033, icon(Buffer.from("old")).group],
+      plain,
+    ];
+    expect(await compile(template, ["--windows-icon=a.ico", "--windows-title=T"], { "a.ico": file })).toEqual({
+      stderr: "",
+      exitCode: 0,
+      resources: [
+        [RT_ICON, 1, 1033, images[0]],
+        [RT_ICON, 2, 1033, images[1]],
+        [RT_GROUP_ICON, 7, 1033, group],
+        titled,
+      ],
+    });
+  });
+
+  test.each([
+    { node: "StringFileInfo", offset: 92, length: 0 },
+    { node: "040904b0", offset: 128, length: 8 },
+    { node: "Comments", offset: 152, length: 8 },
+    { node: "Translation", offset: 212, length: 8 },
+  ])("$node with a length of $length is an error", async ({ node, offset, length }) => {
+    const damaged = versionInfo({ Comments: "a\0" });
+    expect(damaged.indexOf(utf16(node))).toBe(offset + 6);
+    damaged.writeUInt16LE(length, offset);
+    const { stderr, ...rest } = await compile([[RT_VERSION, 1, 1033, damaged]], ["--windows-title=T"]);
+    expect(stderr).toContain("Failed to set Windows metadata: InvalidVersionInfo");
+    expect(rest).toEqual({ exitCode: 1, resources: [[RT_VERSION, 1, 1033, damaged]] });
+  });
+
+  test("a version that claims to go on past the end of the file is not read there", async () => {
+    const version = versionInfo({});
+    version.writeUInt16LE(0xffff, 0);
+    version.writeUInt16LE(0xf000, version.indexOf(utf16("VarFileInfo")) - 6);
+    const template = templateWith([[RT_VERSION, 1, 1033, version]]);
+    template.writeUInt32LE(0xffff, template.lastIndexOf(u32(version.length, 0, 0)));
+    // The missing icon ends the build before Windows is asked to copy the resource.
+    const { stderr, exitCode } = await compile([], ["--windows-icon=a.ico"], { "template.exe": template });
+    expect(stderr).toStartWith("Cannot open icon file 'a.ico'\nFailed to set Windows metadata: FailedToSetIcon\n");
+    expect(exitCode).toBe(1);
+  });
+
+  test.each([
+    { file: undefined, error: "Cannot open icon file '日本.ico'" },
+    { file: Buffer.from("\x89PNG\r\n"), error: "Reserved header is not 0 or image type is not icon for '日本.ico'" },
+  ])("$error", async ({ file, error }) => {
+    const { stderr, ...rest } = await compile([plain], ["--windows-icon=日本.ico"], file && { "日本.ico": file });
+    expect(stderr).toStartWith(`${error}\nFailed to set Windows metadata: FailedToSetIcon\n`);
+    expect(rest).toEqual({ exitCode: 1, resources: [plain] });
+  });
+
+  test("the error has the code that Windows reports", async () => {
+    // An empty image asks to delete RT_ICON 1, which the template does not have.
+    const { stderr, ...rest } = await compile([plain], ["--windows-icon=a.ico"], {
+      "a.ico": icon(Buffer.alloc(0)).file,
+    });
+    expect(stderr).toMatch(/^Failed to set Windows metadata: FailedToCommit \(Windows error [1-9]\d*\)\n$/);
+    expect(rest).toEqual({ exitCode: 1, resources: [plain] });
+  });
+
+  test.each([
+    { length: 32617, logs: [] },
+    { length: 32618, logs: ["Failed to set Windows metadata: VersionInfoTooLarge"] },
+  ])("Bun.build() with a title of $length characters", async ({ length, logs }) => {
+    using dir = tempDir("windows-resources-api", { "app.js": "", "template.exe": templateWith([plain]) });
+    const title = Buffer.alloc(length, "T").toString();
+    const result = await Bun.build({
+      entrypoints: [join(String(dir), "app.js")],
+      compile: {
+        executablePath: join(String(dir), "template.exe"),
+        outfile: join(String(dir), "app.exe"),
+        windows: { title },
+      },
+      throw: false,
+    });
+    expect(result.logs.map(log => log.message)).toEqual(logs);
+    expect(readResources(await fs.readFile(join(String(dir), "app.exe")))).toEqual([
+      logs.length ? plain : [RT_VERSION, 1, 1033, versionInfo({ ProductName: title + "\0", OriginalFilename: "\0" })],
+    ]);
   });
 });
 

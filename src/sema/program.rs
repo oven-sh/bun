@@ -7736,10 +7736,7 @@ impl<'s> Files<'s> {
         let trees = unsafe { &mut *cell.module.trees.get() };
         // The load has left a stub of a module that was never bound.
         if trees.bound.symbols.len() > 0 || !trees.hir.stmts.is_empty() {
-            if trees.hir.owns_its_lists() {
-                // SAFETY: caller contract, and no other program shares the cells of a file that owns its lists.
-                unsafe { trees.hir.clear_caches() };
-            }
+            trees.hir.clear_caches();
             trees.hir = stub_of(&mut trees.hir);
             trees.bound = Bound::empty_in(trees.hir.arena());
         }
@@ -7755,10 +7752,6 @@ impl<'s> Files<'s> {
         self.forget_what_went(index);
         // SAFETY: caller contract.
         let trees = unsafe { &mut *self.modules[index].module.trees.get() };
-        if trees.hir.owns_its_lists() {
-            // SAFETY: caller contract, and no other program shares the cells of a file that owns its lists.
-            unsafe { trees.hir.clear_caches() };
-        }
         trees.hir.free_long_lists();
         trees.bound.free_long_lists();
     }
@@ -7859,10 +7852,6 @@ impl<'s> Files<'s> {
         // `bind_reached` reads a module that waits again, so what is left of one does not grow with its text.
         if waits_alone {
             let hir = &mut loaded.module.trees.get_mut().hir;
-            if hir.owns_its_lists() {
-                // SAFETY: the file is of this load alone, and no other thread has seen it yet.
-                unsafe { hir.clear_caches() };
-            }
             hir.free_long_lists();
             hir.text = Cow::default();
         }

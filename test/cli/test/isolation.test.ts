@@ -4116,6 +4116,39 @@ describe.concurrent("BUN_TEST_INPUT_REUSE skips test files whose record still ho
     expect(again.stderr).toContain("reuse: throws.test.ts runs: mark resolve-threw");
   });
 
+  test("a file whose code holds what a macro returned or what import.meta.glob matched runs", async () => {
+    using dir = tempDir("input-reuse-macro", {
+      "package.json": `{ "name": "macro" }`,
+      "value.txt": `first`,
+      "globbed/a.ts": ``,
+      "macro.ts": `
+        import { readFileSync } from "node:fs";
+        export const read = () => readFileSync(import.meta.dir + "/value.txt", "utf8");
+      `,
+      "calls-macro.ts": `import { read } from "./macro.ts" with { type: "macro" }; export const value = read();`,
+      "macro.test.ts": `
+        import { expect, test } from "bun:test";
+        import { read } from "./macro.ts" with { type: "macro" };
+        test("macro", () => expect(read()).toBe("first"));
+      `,
+      "imports-macro.test.ts": `
+        import { expect, test } from "bun:test";
+        test("imports", async () => expect((await import("./calls-macro.ts")).value).toBe("first"));
+      `,
+      "glob.test.ts": `
+        import { expect, test } from "bun:test";
+        test("glob", () => expect(Object.keys(import.meta.glob("./globbed/*.ts"))).toEqual(["./globbed/a.ts"]));
+      `,
+    });
+    const three = ["./macro.test.ts", "./imports-macro.test.ts", "./glob.test.ts"];
+    const first = await runTests(String(dir), ["--isolate"], three, record);
+    const again = await runTests(String(dir), ["--isolate"], three, reuse);
+    expect({ first: first.exitCode, reused: reusedFiles(again.stderr) }).toEqual({ first: 0, reused: [] });
+    expect(again.stderr).toMatch(/reuse: macro\.test\.ts runs: mark macro/);
+    expect(again.stderr).toMatch(/reuse: imports-macro\.test\.ts runs: mark macro/);
+    expect(again.stderr).toContain("reuse: glob.test.ts runs: mark macro-or-glob");
+  });
+
   // Windows has no executable bit: every file is executable by its mode and to access().
   test.skipIf(isWindows)("the owner's permission bits and access() with a mode are inputs", async () => {
     using dir = tempDir("input-reuse-mode", {

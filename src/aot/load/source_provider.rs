@@ -49,6 +49,8 @@ pub struct ModuleName<'a> {
 pub struct ResolveRequest<'a> {
     pub specifier: &'a [u8],
     pub importer: ModuleName<'a>,
+    /// Whether an onLoad plugin gave the contents of the importer.
+    pub is_importer_from_plugin: bool,
     pub kind: ImportKind,
 }
 

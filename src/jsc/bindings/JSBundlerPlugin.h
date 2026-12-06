@@ -133,11 +133,8 @@ public:
 
 public:
     bool anyLoadMatchesCrossThread(JSC::VM&, Bun::OwnedString* namespaceStr, Bun::OwnedString* path);
+    // `importerNamespace` is empty for "file".
     bool anyResolveMatchesCrossThread(JSC::VM&, StringView importerNamespace, Bun::OwnedString* path);
-    // Whether an onLoad is registered for the namespace. BundlerPlugin.ts takes no other namespace from an onResolve
-    // answer, so a module anywhere else is a file or one that bun made itself (the runtime, a node fallback, a
-    // data: URL). onResolve plugins are told "file" as the namespace of such an importer.
-    bool isPluginNamespace(StringView);
 
     // The onResolve / onLoad requests this plugin chain currently holds (handed over by the bundle thread,
     // not yet answered). A request has exactly one answer, produced on this (the JS) thread: by the plugin

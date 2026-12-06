@@ -166,6 +166,8 @@ impl<'a> PluginModules<'a> {
             let provider_request = ResolveRequest {
                 specifier: request.specifier,
                 importer: self.module_name(request.importer),
+                is_importer_from_plugin: (self.loaded(request.importer))
+                    .is_some_and(|importer| importer.is_from_plugin),
                 kind: import_kind(request.kind, request.form),
             };
             let provider = self.provider;

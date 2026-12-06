@@ -14,6 +14,7 @@ use crate::DeferredBatchTask::DeferredBatch;
 use crate::bun_fs as Fs;
 use crate::bundle_v2::api::JSBundler::{
     Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, Resolve, ResolveOwner, ResolveValue,
+    importer_namespace_for_plugins,
 };
 use crate::bundle_v2::dispatch::CompletionHandle;
 use crate::options::Target;
@@ -220,7 +221,10 @@ impl PluginRequests {
         request: &ResolveRequest<'_>,
         log: &mut Log,
     ) -> Result<Resolution, Failed> {
-        let importer_namespace = request.importer.namespace;
+        let importer_namespace = importer_namespace_for_plugins(
+            request.importer.namespace,
+            request.is_importer_from_plugin,
+        );
         if !self.has_resolve_plugin(importer_namespace, request.specifier) {
             return Ok(Resolution::NotHandled);
         }

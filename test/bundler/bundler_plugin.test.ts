@@ -806,7 +806,7 @@ describe("bundler", () => {
       },
     };
   });
-  // A namespace is a plugin's when it has an onLoad. The importers elsewhere are told as files.
+  // An importer is told with its namespace when an onLoad gave its contents. Every other importer is told as a file.
   itBundled("plugin/ResolveFromModuleThatBunMadeIsToldFileNamespace", ({ root }) => {
     const told: Record<string, string[]> = { events: [], "from-data-url": [] };
     return {
@@ -845,13 +845,16 @@ describe("bundler", () => {
       },
     };
   });
+  // The fallback for "stream" is in the namespace "node" too, but no plugin loads it.
   itBundled("plugin/ResolveFromPluginNamespaceWithTheNameOfOneThatBunUses", () => {
-    const calls: string[] = [];
+    const calls = new Set<string>();
     return {
+      target: "browser",
       files: {
         "index.ts": /* ts */ `
+          import { Readable } from "stream";
           import { word } from "own:entry";
-          console.log(word);
+          console.log(typeof Readable, word);
         `,
       },
       plugins(builder) {
@@ -860,19 +863,19 @@ describe("bundler", () => {
           contents: args.path === "own-entry" ? `export { word } from "own-dep";` : `export const word = "word";`,
           loader: "js",
         }));
-        builder.onResolve({ filter: /^own-dep$/, namespace: "file" }, () => {
-          calls.push("file");
+        builder.onResolve({ filter: /^(own-dep|events)$/, namespace: "file" }, args => {
+          calls.add(`file callback: ${args.path}, told ${args.namespace}`);
         });
-        builder.onResolve({ filter: /^own-dep$/, namespace: "node" }, args => {
-          calls.push(`node, told ${args.namespace}`);
-          return { path: "own-dep", namespace: "node" };
+        builder.onResolve({ filter: /^(own-dep|events)$/, namespace: "node" }, args => {
+          calls.add(`node callback: ${args.path}, told ${args.namespace}`);
+          if (args.path === "own-dep") return { path: "own-dep", namespace: "node" };
         });
       },
       run: {
-        stdout: "word",
+        stdout: "function word",
       },
       onAfterBundle() {
-        expect(calls).toEqual(["node, told node"]);
+        expect([...calls].sort()).toEqual(["file callback: events, told file", "node callback: own-dep, told node"]);
       },
     };
   });

@@ -919,6 +919,12 @@ pub mod bv2_impl {
                     importer_namespace: &[u8],
                     specifier: &[u8],
                 ) -> bool {
+                    let importer_namespace: &[u8] =
+                        if bun_paths::fs::is_file_namespace(importer_namespace) {
+                            b""
+                        } else {
+                            importer_namespace
+                        };
                     let mut path_string = BunString::clone_utf8(specifier);
                     JSBundlerPlugin__anyResolveMatches(
                         self,
@@ -1064,6 +1070,21 @@ pub mod bv2_impl {
                 }
             }
 
+            /// The namespace of an importer as onResolve plugins are told it: `args.namespace`, and what a filter
+            /// with a namespace is compared with. It is the importer's own namespace when an onLoad plugin gave the
+            /// importer's contents. Every other importer is told as a file: a file, and a module that bun reads
+            /// itself (the runtime, a node fallback, a data: URL), whatever the name of its namespace.
+            pub(crate) fn importer_namespace_for_plugins(
+                namespace: &[u8],
+                is_loaded_by_plugin: bool,
+            ) -> &[u8] {
+                if is_loaded_by_plugin {
+                    namespace
+                } else {
+                    b"file"
+                }
+            }
+
             /// An entry point has no importer. onResolve plugins are told this namespace for it.
             pub(crate) const ENTRY_POINT_IMPORTER_NAMESPACE: &[u8] = b"file";
 
@@ -1071,8 +1092,7 @@ pub mod bv2_impl {
             pub struct MiniImportRecord<'a> {
                 pub(crate) kind: ImportKind,
                 pub source_file: &'a [u8],
-                /// The namespace of the importer's path, or `ENTRY_POINT_IMPORTER_NAMESPACE`. The plugins are told
-                /// "file" in its place when it is not theirs: `BundlerPlugin::isPluginNamespace`.
+                /// From `importer_namespace_for_plugins`, or `ENTRY_POINT_IMPORTER_NAMESPACE`.
                 pub(crate) importer_namespace: &'a [u8],
                 pub(crate) specifier: &'a [u8],
                 pub(crate) importer_source_index: u32,
@@ -5197,13 +5217,18 @@ pub mod bv2_impl {
                 if !matches!(plugin_answer, PluginAnswer::NotAsked) {
                     return false;
                 }
-                if plugins.has_resolve_matches(importer.namespace, import_record.path.text) {
+                let importer_namespace = jsc_api::JSBundler::importer_namespace_for_plugins(
+                    importer.namespace,
+                    self.graph.input_files.items_flags()[source_index as usize]
+                        .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN),
+                );
+                if plugins.has_resolve_matches(importer_namespace, import_record.path.text) {
                     // This is where onResolve plugins are enqueued
                     bun_core::scoped_log!(
                         Bundle,
                         "enqueue onResolve: {} from {}:{}",
                         bstr::BStr::new(&import_record.path.text),
-                        bstr::BStr::new(importer.namespace),
+                        bstr::BStr::new(importer_namespace),
                         bstr::BStr::new(importer.text)
                     );
                     self.increment_scan_counter();
@@ -5224,7 +5249,7 @@ pub mod bv2_impl {
                     self.dispatch_resolve(jsc_api::JSBundler::MiniImportRecord {
                         kind: import_record.kind,
                         source_file: importer.text,
-                        importer_namespace: importer.namespace,
+                        importer_namespace,
                         specifier: import_record.path.text,
                         importer_source_index: source_index,
                         import_record_index,

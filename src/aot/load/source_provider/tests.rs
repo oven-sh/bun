@@ -64,6 +64,7 @@ fn has_no_plugins_or_defines() {
     let request = ResolveRequest {
         specifier: b"./b",
         importer: PROGRAM_FILE,
+        is_importer_from_plugin: false,
         kind: ImportKind::Stmt,
     };
     let resolution = WithoutServices.resolve(&request, &mut log).unwrap();

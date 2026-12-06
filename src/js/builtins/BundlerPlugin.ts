@@ -324,7 +324,13 @@ export function runSetupFunction(
 
     if (anyOnResolve) {
       var onResolveList = this.onResolve;
-      this.onResolve = onResolveList ? onResolveList.concat(onResolvePlugins) : onResolvePlugins;
+      if (!onResolveList) {
+        this.onResolve = onResolvePlugins;
+      } else {
+        for (let i = 0; i < onResolvePlugins.length; i++) {
+          $arrayPush(onResolveList, onResolvePlugins[i]);
+        }
+      }
     }
 
     if (anyOnLoad) {
@@ -447,7 +453,7 @@ export function runOnResolvePlugins(
           path: inputPath,
           importer,
           namespace: inputNamespace,
-          resolveDir: inputNamespace === "file" ? require("node:path").dirname(importer) : undefined,
+          resolveDir: require("node:path").dirname(importer),
           kind,
           // pluginData
         });

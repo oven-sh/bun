@@ -30,6 +30,7 @@ const jumpSlot = { x64: 7, arm64: 1026 };
 const globalData = { x64: 6, arm64: 1025 };
 const absolute = { x64: 1, arm64: 257 };
 const operandOpcodes = [0x8d, 0x8b, 0xff, 0x3b, 0x39, 0x89];
+const prefixes = [0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3];
 
 function signed(value: number, bits: number): number {
   return value >= 2 ** (bits - 1) ? value - 2 ** bits : value;
@@ -234,8 +235,8 @@ function placesIn(elf: Image, wanted: (name: string) => boolean): Place[] {
       const isOperand = (before & 0xc7) === 0x05 && operandOpcodes.includes(file[at - 2]!);
       if (!isBranch && !isOperand) continue;
       const name = nameAt(base + at + 4 + word);
-      const opcode = before === 0xe8 || before === 0xe9 ? at - 1 : at - 2;
-      if (name !== undefined && isAnOpcode(elf, opcode, offset, base)) found(name, base + at);
+      const isShortBranch = before === 0xe8 || before === 0xe9;
+      if (name !== undefined && isAnOpcode(elf, at - (isShortBranch ? 1 : 2), offset, base)) found(name, base + at);
     }
   }
   return places;
@@ -256,14 +257,12 @@ export function placesThatCall(file: Uint8Array, names: readonly string[]): Plac
 
 const isIn = (value: number, ...ranges: number[]) => ranges.some((low, index) => index % 2 === 0 && value >= low && value <= ranges[index + 1]!);
 
-const legacyPrefixes = [0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3];
-
 // How many bytes the x64 instruction at `at` takes, or 0 for one that this does not know.
 function instructionLength(file: Uint8Array, at: number): number {
   let next = at;
   let hasSmallOperands = false;
   let hasSmallAddresses = false;
-  for (; legacyPrefixes.includes(file[next]!); next++) {
+  for (; prefixes.includes(file[next]!); next++) {
     hasSmallOperands ||= file[next] === 0x66;
     hasSmallAddresses ||= file[next] === 0x67;
   }
@@ -287,7 +286,6 @@ function instructionLength(file: Uint8Array, at: number): number {
     immediate = (opcode & 7) === 4 ? 1 : (opcode & 7) === 5 ? word : 0;
   } else if (table === 0) {
     if (isIn(opcode, 0x60, 0x62, 0x82, 0x82, 0x9a, 0x9a, 0xce, 0xce, 0xd4, 0xd6, 0xea, 0xea)) return 0;
-    if (opcode === 0x8f && (file[next]! & 0x38) !== 0) return 0; // XOP
     hasOperandByte = isIn(opcode, 0x63, 0x63, 0x69, 0x69, 0x6b, 0x6b, 0x80, 0x8f, 0xc0, 0xc1, 0xc6, 0xc7, 0xd0, 0xd3, 0xd8, 0xdf, 0xf6, 0xf7, 0xfe, 0xff);
     if (isIn(opcode, 0x6a, 0x6b, 0x70, 0x80, 0x83, 0x83, 0xa8, 0xa8, 0xb0, 0xb7, 0xc0, 0xc1, 0xc6, 0xc6, 0xcd, 0xcd, 0xe0, 0xe7, 0xeb, 0xeb)) immediate = 1;
     else if (isIn(opcode, 0x68, 0x69, 0x81, 0x81, 0xa9, 0xa9, 0xc7, 0xc7)) immediate = word;
@@ -314,12 +312,10 @@ function instructionLength(file: Uint8Array, at: number): number {
 }
 
 // Whether the instructions from `from` on end where `to` begins. `0f 05` is `syscall` only there: `0f 84 0f 05 00 00` is a jump.
-function leadsTo(file: Uint8Array, from: number, to: number, mayCrossPadding = false): boolean {
+function leadsTo(file: Uint8Array, from: number, to: number): boolean {
   while (from < to) {
     const length = instructionLength(file, from);
     if (length === 0) return true;
-    // A linker pads with zeros behind the `ret`, `int3` or `jmp` that ends a section, and an odd number of them reads as no instructions.
-    if (mayCrossPadding && [0xc3, 0xcc, 0xe9].includes(file[from]!) && file[from + length] === 0 && from + length < to) return true;
     from += length;
   }
   return from === to;
@@ -330,23 +326,22 @@ function leadsTo(file: Uint8Array, from: number, to: number, mayCrossPadding = f
 // Without a list, a function begins at a multiple of 16 behind `cc`. It is no call only if none of the three nearest such places leads to it.
 function beginsAnInstruction({ file, functionStarts }: Image, at: number, start: number, base: number): boolean {
   const listed = functionStarts.findLast(address => address - base <= at);
-  if (listed !== undefined) return listed - base < start || leadsTo(file, listed - base, at, true);
+  if (listed !== undefined) return listed - base < start || leadsTo(file, listed - base, at);
   let heads = 0;
   for (let head = at & ~15; head > start && head > at - 65536 && heads < 3; head -= 16) {
     if (file[head - 1] !== 0xcc) continue;
-    if (leadsTo(file, head, at, true)) return true;
+    if (leadsTo(file, head, at)) return true;
     heads++;
   }
   return heads === 0;
 }
 
-// An opcode begins its instruction or stands behind prefixes: `48 8d 05` is `lea`, and the `ff 05` of `83 7d ff 05` is no `inc`.
+// `83 7d ff 05` is `cmpl $5, -1(%rbp)`, and has no `incl` in it.
 function isAnOpcode(image: Image, at: number, start: number, base: number): boolean {
-  for (; !beginsAnInstruction(image, at, start, base); at--) {
-    const before = image.file[at - 1]!;
-    if (at <= start || ((before & 0xf0) !== 0x40 && !legacyPrefixes.includes(before))) return false;
-  }
-  return true;
+  if (beginsAnInstruction(image, at, start, base)) return true;
+  if ((image.file[at - 1]! & 0xf0) === 0x40 && beginsAnInstruction(image, --at, start, base)) return true;
+  while (prefixes.includes(image.file[at - 1]!)) if (beginsAnInstruction(image, --at, start, base)) return true;
+  return false;
 }
 
 function numberLoadedAhead(elf: Image, at: number, start: number, isFirstArgument: boolean): number | undefined {

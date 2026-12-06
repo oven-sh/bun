@@ -163,8 +163,7 @@ async function fetchOne(item: Item): Promise<void> {
     skipped++;
   } else {
     try {
-      const name = basename(new URL(item.url).pathname);
-      await downloadWithRetry(item.url, path, name, downloadRetry, undefined, item.sha256);
+      await downloadWithRetry(item.url, path, downloadRetry, item.sha256);
     } catch (err) {
       // 404 = the enumerated variant has no published artifact — expected,
       // the build will just download that one if it ever needs it. Anything

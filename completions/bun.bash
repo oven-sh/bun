@@ -202,7 +202,12 @@ _bun_completions() {
             COMPREPLY=( $(compgen -f -W "--recursive --filter --access --tag --otp --auth-type --gzip-level --tolerate-republish --dry-run --ignore-scripts --registry --config --silent --verbose --cwd --help -r -F -c -h" -- "${cur_word}") );
             return;;
         stage)
-            COMPREPLY=( $(compgen -f -W "publish --recursive --filter --access --tag --otp --auth-type --gzip-level --tolerate-republish --no-script --dry-run --ignore-scripts --registry --config --silent --verbose --cwd --help -r -F -c -h" -- "${cur_word}") );
+            # The flags go after `publish`.
+            if [[ "${COMP_WORDS[2]}" == "publish" && ${COMP_CWORD} -gt 2 ]]; then
+                COMPREPLY=( $(compgen -f -W "--recursive --filter --access --tag --otp --auth-type --gzip-level --tolerate-republish --no-script --dry-run --ignore-scripts --registry --config --silent --verbose --cwd --help -r -F -c -h" -- "${cur_word}") );
+            else
+                COMPREPLY=( $(compgen -W "publish" -- "${cur_word}") );
+            fi
             return;;
         x)
             COMPREPLY=( $(compgen -W "--bun --package --no-install --cwd --env-file --minimum-release-age --trust --verbose --silent --help -p -h" -- "${cur_word}") );

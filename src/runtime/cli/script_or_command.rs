@@ -300,6 +300,29 @@ pub(crate) fn asks_to_stage() -> bool {
         .is_some_and(|at| args[at] == b"stage" && args.get(at + 1) == Some(&&b"publish"[..]))
 }
 
+/// Says what `bun stage publish` runs in a project that has its own `stage`, where it stages no package: on stderr
+/// before that runs, and on stdout at the end of `bun stage publish --help`.
+macro_rules! note_about_own_stage {
+    ($print:ident, $before:literal, $has:expr) => {
+        bun_core::$print!(
+            concat!(
+                $before,
+                "<blue>note<r><d>:<r> {}, so <b>bun stage publish<r> runs that and stages no package\n  To stage the package, pass <b>--no-script<r>\n"
+            ),
+            $has
+        )
+    };
+}
+
+/// What the project has that takes `bun stage publish`, if anything.
+fn own_stage() -> Option<&'static str> {
+    match runs(b"stage") {
+        Ok(Runs::Script) => Some("package.json has a \"stage\" script"),
+        Ok(Runs::Other) => Some("This project has a \"stage\" file or executable"),
+        Ok(Runs::Command) | Err(_) => None,
+    }
+}
+
 /// What `bun stage` runs: `Tag::PublishCommand` for `bun stage publish` where the project has no `stage` of its own.
 #[cold]
 #[inline(never)]
@@ -310,23 +333,23 @@ pub(crate) fn command_of_stage() -> Tag {
     if !is_of_the_project(b"stage") {
         return Tag::PublishCommand;
     }
-    // With npm this line stages a package. Here the script can exit with code 0, and nothing is staged.
-    let is_silent = arguments_before(b"stage").contains(&&b"--silent"[..]);
-    if !is_silent && matches!(runs(b"stage"), Ok(Runs::Script)) {
-        bun_core::note!(
-            "package.json has a \"stage\" script, so <b>bun stage publish<r> runs that script and stages no package\n  To stage the package, pass <b>--no-script<r>"
-        );
+    // With npm this line stages a package. Here what runs can exit with code 0, and nothing is staged.
+    // `--filter` and the like ask for scripts by name.
+    let before = arguments_before(b"stage");
+    let is_quiet = |arg: &&[u8]| *arg == b"--silent" || is_about_scripts(arg);
+    if !before.iter().any(is_quiet)
+        && let Some(has) = own_stage()
+    {
+        note_about_own_stage!(pretty_error, "", has);
         bun_core::Output::flush();
     }
     Tag::AutoCommand
 }
 
-/// Printed at the end of `bun stage publish --help` if the project has a `stage` script.
-pub(crate) fn print_note_about_stage_script() {
-    if matches!(runs(b"stage"), Ok(Runs::Script)) {
-        bun_core::pretty!(
-            "\n<blue>note<r><d>:<r> package.json has a \"stage\" script, so <b>bun stage publish<r> runs that script and stages no package\n  To stage the package, pass <b>--no-script<r>\n"
-        );
+/// Printed at the end of `bun stage publish --help` if the project has a `stage` of its own.
+pub(crate) fn print_note_about_own_stage() {
+    if let Some(has) = own_stage() {
+        note_about_own_stage!(pretty, "\n", has);
         bun_core::Output::flush();
     }
 }

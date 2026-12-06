@@ -234,7 +234,7 @@ To stage from a `package.json` script, give the script a name other than `stage`
 
 ### If `package.json` has a `stage` script
 
-Before `bun stage publish` was a command, it ran the `stage` script of the project with the argument `publish`. It still does in a project that has a `stage` script, a `stage.ts` file or a `stage` executable in `node_modules/.bin`. Nothing is uploaded. For a `stage` script, Bun prints a note that says so. Pass `--no-script` to stage the package in such a project:
+Before `bun stage publish` was a command, it ran the `stage` script of the project with the argument `publish`. It still does in a project that has a `stage` script, a `stage.ts` file or a `stage` executable in `node_modules/.bin`. Nothing is uploaded, and Bun prints a note that says so. Pass `--no-script` to stage the package in such a project:
 
 ```sh terminal icon="terminal"
 bun stage publish            # runs the "stage" script with the argument "publish"

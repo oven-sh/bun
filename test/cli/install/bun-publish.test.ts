@@ -4325,9 +4325,10 @@ describe.concurrent("bun stage publish", () => {
   }
 
   const methods = (mock: MockRegistry) => mock.requests.map(it => `${it.method} ${it.pathname}`);
-  const scriptNote =
-    'note: package.json has a "stage" script, so bun stage publish runs that script and stages no package\n' +
-    "  To stage the package, pass --no-script\n";
+  const noteAbout = (has: string) =>
+    `note: ${has}, so bun stage publish runs that and stages no package\n  To stage the package, pass --no-script\n`;
+  const scriptNote = noteAbout('package.json has a "stage" script');
+  const fileNote = noteAbout('This project has a "stage" file or executable');
   const printsNpmCommand = Object.fromEntries(
     ["prepublishOnly", "prepack", "publish", "postpublish"].map(name => [name, `echo ${name} $npm_command`]),
   );
@@ -4785,34 +4786,32 @@ describe.concurrent("bun stage publish", () => {
           stdin: "ignore",
           env: { ...env, npm_lifecycle_event: "stage", npm_package_json },
         });
-        const [out, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-        return { out, exitCode };
+        const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { out, err, exitCode };
       };
       const [own, others] = await Promise.all([
         as(join(String(dir), "package.json")),
         as(join(String(other), "package.json")),
       ]);
+      expect(own.err).toBe("");
       expect(own.out).toEndWith(`\n + stage-by-npm@1.0.0 (staged with id ${stageId})\n`);
+      expect(others.err).toBe(`${scriptNote}$ echo the stage script ran publish\n`);
       expect(others.out).toBe("the stage script ran publish\n");
       expect([own.exitCode, others.exitCode]).toEqual([0, 0]);
       expect(methods(registry.mock)).toEqual(["POST /-/stage/package/stage-by-npm"]);
     });
 
-    test.skipIf(isWindows)("bun stage publish runs node_modules/.bin/stage", async () => {
+    test("bun stage publish runs node_modules/.bin/stage", async () => {
       using registry = stageRegistry();
-      using dir = stagePackage(
-        registry.mock,
-        { name: "stage-bin", version: "1.0.0" },
-        { "node_modules/.bin/stage": '#!/bin/sh\necho the executable got "$@"\n' },
-      );
-      chmodSync(join(String(dir), "node_modules/.bin/stage"), 0o755);
+      using dir = stagePackage(registry.mock, { name: "stage-bin", version: "1.0.0" });
+      writeBinCommand(String(dir), "stage", "the executable ran");
 
       const executable = await bun(String(dir), "stage", "publish");
-      expect(executable.out).toBe("the executable got publish\n");
-      expect(executable.exitCode).toBe(0);
+      expect(executable).toEqual({ out: "the executable ran\n", err: fileNote, exitCode: 0 });
       expect(registry.mock.requests).toEqual([]);
 
-      const { out, exitCode } = await bun(String(dir), "stage", "publish", "--no-script");
+      const { out, err, exitCode } = await bun(String(dir), "stage", "publish", "--no-script");
+      expect(err).toBe("");
       expect(out).toEndWith(`\n + stage-bin@1.0.0 (staged with id ${stageId})\n`);
       expect(exitCode).toBe(0);
     });
@@ -4875,7 +4874,8 @@ describe.concurrent("bun stage publish", () => {
         },
       );
 
-      const { out, exitCode } = await bun(String(dir), "stage", "publish");
+      const { out, err, exitCode } = await bun(String(dir), "stage", "publish");
+      expect(err).toBe(fileNote);
       expect(out).toStartWith("stage.ts got publish\nbun stage publish v");
       expect(out).toEndWith(`\n + stage-file@1.0.0 (staged with id ${stageId})\n`);
       expect(methods(registry.mock)).toEqual(["POST /-/stage/package/stage-file"]);

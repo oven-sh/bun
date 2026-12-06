@@ -422,7 +422,7 @@ impl PublishCommand {
         let mut flags = bun_core::argv().into_iter().take_while(|arg| *arg != b"--");
         if kind == PublishKind::Staged && flags.any(asks_for_help) {
             install::CommandLineArguments::print_stage_publish_help();
-            crate::cli::script_or_command::print_note_about_stage_script();
+            crate::cli::script_or_command::print_note_about_own_stage();
             Global::exit(0);
         }
 

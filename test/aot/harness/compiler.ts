@@ -1,7 +1,7 @@
 import { bunEnv, bunExe } from "harness";
 import "./capabilities";
 
-/** Not every build of Bun includes the compiler. One without it says so before it looks for the entry point. */
+/** A Bun that was linked without a build id refuses `--aot`, and says so before it looks for the entry point. */
 export const unsupported: string | undefined = /^error: --aot ((?:only supports|isn't available) .*)$/m.exec(
   Bun.spawnSync({
     cmd: [bunExe(), "build", "--compile", "--aot", "./no-such-file.ts"],
@@ -11,4 +11,4 @@ export const unsupported: string | undefined = /^error: --aot ((?:only supports|
     stderr: "pipe",
   }).stderr.toString(),
 )?.[1];
-if (unsupported) console.error(`SKIPPED: the tests of --aot in this file: ${unsupported}`);
+if (unsupported) console.error(`SKIPPED: the --aot tests in this file: ${unsupported}`);

@@ -131,14 +131,11 @@ console.log(descend(process.argv.length + 9));
   });
 
   // This is how a failed authentication ends without FEAT_FPAC. A hardened build authenticates here itself.
-  test.if(!!without("a hardened build"))(
-    "a return that faults names the place, and gives no address away",
-    async () => {
-      const { stderr, frames } = await crashed("returned to");
-      expect(frames).toEqual(callers);
-      expect(stderr).toMatch(/ x30=code\+0x\w+ sp=stack\+0x0 pc=code\+0x\w+$/m);
-    },
-  );
+  test.if(!!without("hardened build"))("a return that faults names the place, and gives no address away", async () => {
+    const { stderr, frames } = await crashed("returned to");
+    expect(frames).toEqual(callers);
+    expect(stderr).toMatch(/ x30=code\+0x\w+ sp=stack\+0x0 pc=code\+0x\w+$/m);
+  });
 });
 
 // `crash()` resets fatal-signal dispositions to SIG_DFL before re-raising so

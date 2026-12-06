@@ -76,11 +76,15 @@ fn checked(module: u32, offset: u32) -> AccessRecord {
     access(module, offset, tested, cause)
 }
 
+const ORIGIN_OF_WARNINGS: [TypeOriginRecord; 1] =
+    [origin_at(TypeOriginReason::ChangedShape, NO_LOCATION)];
+
 fn warned_of(module: u32, offset: u32) -> AccessRecord {
-    in_loop(AccessRecord {
+    let record = AccessRecord {
         kind: AccessKind::Arithmetic,
-        ..by_name(module, offset, UnprovenCause::Untracked)
-    })
+        ..unknown_object(module, offset)
+    };
+    in_loop(with_origin(record, 0))
 }
 
 fn unknown_objects(module: u32, count: usize, offset: u32) -> Vec<AccessRecord> {
@@ -272,6 +276,7 @@ impl FullCause {
 fn accesses(records: &[AccessRecord]) -> ResultRecords<'_> {
     ResultRecords {
         accesses: records,
+        type_origins: &ORIGIN_OF_WARNINGS,
         ..ResultRecords::default()
     }
 }
@@ -526,7 +531,7 @@ fn what_the_program_cannot_fix_ranks_last() {
     );
 }
 
-fn array_argument(location: SourceLocation, entry: SourceLocation) -> TypeOriginRecord {
+const fn array_argument(location: SourceLocation, entry: SourceLocation) -> TypeOriginRecord {
     TypeOriginRecord {
         reason: TypeOriginReason::ArrayArgument,
         location,
@@ -539,7 +544,7 @@ fn array_argument(location: SourceLocation, entry: SourceLocation) -> TypeOrigin
     }
 }
 
-fn origin_at(reason: TypeOriginReason, location: SourceLocation) -> TypeOriginRecord {
+const fn origin_at(reason: TypeOriginReason, location: SourceLocation) -> TypeOriginRecord {
     TypeOriginRecord {
         reason,
         ..array_argument(location, NO_LOCATION)
@@ -739,12 +744,15 @@ fn advice_follows_from_how_often_it_runs_and_who_can_change_it() {
     let advice = |record| collect_with(&[record], &origins)[0].advice;
     let read = |module, origin| with_origin(unknown_object(module, 0), origin);
     let expected = [
-        (read(PROGRAM, 0), [RunsOnce, FixIfCalledOften, Fix]),
+        (
+            read(PROGRAM, 0),
+            [RunsOnce, FixIfCalledOften, FixIfCalledOften],
+        ),
         (read(PROGRAM, 1), [RunsOnce, CostsLittle, Optional]),
         (read(PROGRAM, 2), [RunsOnce, FixIfReadAgain, FixIfReadAgain]),
         (
             with_origin(checked(PROGRAM, 0), 2),
-            [RunsOnce, FixIfReadAgain, Fix],
+            [RunsOnce, FixIfReadAgain, FixIfReadAgain],
         ),
         (read(PROGRAM, 3), [RunsOnce, CostsLittle, CostsLittle]),
         (
@@ -806,32 +814,61 @@ fn value_from_outside_that_is_read_once_needs_no_copy() {
 
 #[test]
 fn value_from_outside_that_is_read_again_needs_a_copy() {
-    let cases: [(&str, &[Operation]); 9] = [
+    let cases: [(&str, &[Operation]); 4] = [
         (
             "const a = this.b.^filter(f); for (;;) for (const c of a) ^c.d",
             &[CHECK],
         ),
-        ("const b = ^a(); for (;;) ^b.c", &[LOOKUP]),
-        ("const b = ^a(); for (;;) ^b.c", &[CHECK]),
         (
             "const b = ^a(); for (;;) for (const c of b) ^c.d",
             &[LOOKUP],
         ),
-        ("const b = JSON.^parse(a); for (;;) f(^b.c)", &[LOOKUP]),
         ("const b = [{}, ^a()]; for (const c of b) ^c.d", &[LOOKUP]),
         (
             "const b = ^a().map(c => ({})); for (const c of b) ^c.d",
             &[LOOKUP],
         ),
-        ("^a(); for (const b of this.c) d += Number(^b.e)", &[CHECK]),
-        ("for (;;) { const b = ^a(); f({ c: ^b + 1 }) }", &[OPERATOR]),
     ];
     expect_advice_on_parsed_value(Advice::Fix, &cases);
 }
 
 #[test]
-fn copy_is_up_to_the_reader_where_the_text_does_not_tell() {
+fn what_tends_to_be_fast_already_is_no_warning() {
     let cases: [(&str, &[Operation]); 7] = [
+        ("const b = ^a(); for (;;) ^b.c", &[LOOKUP]),
+        ("const b = ^a(); for (;;) ^b.c", &[CHECK]),
+        ("const b = JSON.^parse(a); for (;;) f(^b.c)", &[LOOKUP]),
+        ("const b = ^a(); for (;;) for (const ^c of b);", &[LOOKUP]),
+        (
+            "const b = ^a(); for (;;) for (let c = 0; ; c++) ^b[c]",
+            &[LOOKUP],
+        ),
+        (
+            "const b = ^a(); for (;;) for (const c of b) ^c.length",
+            &[LOOKUP],
+        ),
+        ("for (;;) { const b = ^a(); f({ c: ^b + 1 }) }", &[OPERATOR]),
+    ];
+    expect_advice_on_parsed_value(Advice::FixIfStillSlow, &cases);
+}
+
+#[test]
+fn bind_is_replaced_by_an_arrow_function() {
+    let program = Marked::new("const b = a.^bind(c); for (;;) ^b()");
+    let place = location(PROGRAM, program.places[0]);
+    let origins = [origin_at(TypeOriginReason::BuiltinResult, place)];
+    let records = [in_loop(with_origin(OPERATOR(program.places[1]), 0))];
+    program.with_names(b"", |names| {
+        let cause = ranked_causes(&records, &origins, names).remove(0);
+        let expected = (Topic::BoundFunction, Advice::FixIfCalledOften);
+        assert_eq!((cause.topic, cause.advice), expected);
+    });
+}
+
+#[test]
+fn copy_is_up_to_the_reader_where_the_text_does_not_tell() {
+    let cases: [(&str, &[Operation]); 8] = [
+        ("^a(); for (const b of this.c) d += Number(^b.e)", &[CHECK]),
         ("Array.from(^this.a.values()).some(b => ^b.c)", &[CHECK]),
         (
             "const a = this.b.^filter(f); for (const c of a) ^c.d",
@@ -1470,7 +1507,11 @@ fn instance_of_a_built_in_class_is_only_in_the_way_of_members_that_it_lacks() {
         ("new $A; $b.size", &[CHECK_FOR_ITEM], mixed),
         ("new $A; $b.added = 1; $c.added", &[STORE, LOOKUP], mixed),
         ("new $A; $b.size; $c.price", &[LOOKUP, CHECK], mixed),
-        ("new $A; $b < c", &[OPERATOR], (operand, Advice::Fix)),
+        (
+            "new $A; $b < c",
+            &[OPERATOR],
+            (operand, Advice::FixIfStillSlow),
+        ),
     ];
     for (text, operations, expected) in cases {
         let found = judged(text, made_by(BuiltinId::Map), b"", operations);
@@ -1493,8 +1534,8 @@ fn each_operator_that_needs_a_conversion_has_an_entry() {
     assert_eq!(
         found,
         [
-            (Advice::Fix, at(PROGRAM, 10), 0),
-            (Advice::Fix, at(PROGRAM, 20), 0),
+            (Advice::FixIfStillSlow, at(PROGRAM, 10), 0),
+            (Advice::FixIfStillSlow, at(PROGRAM, 20), 0),
             (Advice::LeaveToPackage, at(DEPENDENCY, 0), 1),
         ]
     );
@@ -1685,7 +1726,7 @@ fn variable_of_a_data_file_is_data_from_outside() {
         (cause.topic, cause.advice)
     };
     assert_eq!(found(LOOKUP), (Topic::DataFile, Advice::FixIfReadAgain));
-    assert_eq!(found(CHECK), (Topic::DataFile, Advice::Fix));
+    assert_eq!(found(CHECK), (Topic::DataFile, Advice::FixIfReadAgain));
 }
 
 #[test]
@@ -1787,10 +1828,8 @@ fn operand_is_converted_and_not_copied() {
     let origins = [result_of(BuiltinId::JSONParse, location(PROGRAM, 0))];
     let records = [in_loop(with_origin(OPERATOR(LINE_2_COLUMN_14), 0))];
     let entries = text_entries(with_origins(&records, &origins));
-    assert_eq!(
-        note_with(NoteLabel::Fix, &entries[1]).as_deref(),
-        fix_for_operand(Topic::Origin(TypeOriginReason::BuiltinResult))
-    );
+    let fix = fix_for_operand(Topic::Origin(TypeOriginReason::BuiltinResult));
+    assert!(note_with(NoteLabel::Fix, &entries[1]).is_some_and(|it| it.ends_with(fix.unwrap())));
 }
 
 #[test]
@@ -1799,10 +1838,8 @@ fn value_among_own_objects_is_copied_and_not_converted() {
     let records = [OPERATOR(LINE_2_COLUMN_14), CHECK_FOR_ITEM(LINE_2_COLUMN_14)];
     let records = records.map(|record| in_loop(with_origin(record, 0)));
     let entries = text_entries(with_origins(&records, &origins));
-    assert_eq!(
-        note_with(NoteLabel::Fix, &entries[1]).as_deref(),
-        Some(fix_for(Topic::Origin(TypeOriginReason::BuiltinResult)))
-    );
+    let fix = fix_for(Topic::Origin(TypeOriginReason::BuiltinResult));
+    assert!(note_with(NoteLabel::Fix, &entries[1]).is_some_and(|it| it.ends_with(fix)));
 }
 
 #[test]
@@ -1814,7 +1851,7 @@ fn read_with_a_key_may_need_a_map() {
         let records = [in_loop(with_origin(OPERATOR(program.places[1]), 0))];
         program.with_names(b"", |names| {
             let cause = ranked_causes(&records, &origins, names).remove(0);
-            fix_of(&cause, names).ends_with(b"use a Map")
+            fix_of(&cause, names).ends_with(b"a Map can be faster")
         })
     };
     assert!(names_a_map("$a[b]; $c + 1"));
@@ -1896,7 +1933,8 @@ fn bug_is_shown_beside_a_warning() {
         .filter_map(|it| note_with(NoteLabel::Docs, it));
     assert_eq!(
         links.collect::<Vec<_>>(),
-        ["lost-track", "unknown"].map(|it| format!("https://bun.com/docs/compiler/explain#{it}"))
+        ["changed-shape", "unknown"]
+            .map(|it| format!("https://bun.com/docs/compiler/explain#{it}"))
     );
 }
 
@@ -1918,8 +1956,8 @@ fn value_that_crosses_into_or_out_of_a_package_is_fixed_in_the_program() {
     let cases = [
         (
             vec![in_loop(read(PROGRAM, 0))],
-            EntryLevel::Warning,
-            format!("{fix}{at_boundary}"),
+            EntryLevel::Note,
+            format!("Only worth it if you read each value more than once. {fix}{at_boundary}"),
         ),
         (
             vec![read(PROGRAM, 0), in_loop(read(DEPENDENCY, 0))],
@@ -1938,8 +1976,8 @@ fn value_that_crosses_into_or_out_of_a_package_is_fixed_in_the_program() {
         ),
         (
             vec![in_loop(read(DEPENDENCY, 1))],
-            EntryLevel::Warning,
-            fix.to_owned(),
+            EntryLevel::Note,
+            format!("Only worth it if you read each value more than once. {fix}"),
         ),
         (
             vec![shared_in_package],
@@ -1965,11 +2003,9 @@ fn value_that_crosses_into_or_out_of_a_package_is_fixed_in_the_program() {
 }
 
 #[test]
-fn text_matches_the_example_in_the_documentation() {
-    let origins = [result_of(
-        BuiltinId::JSONParse,
-        location(PROGRAM, LINE_1_COLUMN_5),
-    )];
+fn text_has_the_parts_of_the_example_in_the_documentation() {
+    let place = location(PROGRAM, LINE_1_COLUMN_5);
+    let origins = [origin_at(TypeOriginReason::ChangedShape, place)];
     let (tested, cause) = (KnowledgeLevel::Expected, UnprovenCause::UnknownObject);
     let read = access(PROGRAM, LINE_2_COLUMN_14, tested, cause);
     let records = [in_loop(with_origin(read, 0))];
@@ -1990,7 +2026,7 @@ fn text_matches_the_example_in_the_documentation() {
     assert_eq!(entry.position, at(PROGRAM, LINE_1_COLUMN_5));
     assert_eq!(
         text_of(entry),
-        "The compiler can't tell what JSON.parse() returns"
+        topic_wording(Topic::Origin(TypeOriginReason::ChangedShape)).unnamed
     );
     assert_eq!(
         notes_of(entry),
@@ -2002,12 +2038,12 @@ fn text_matches_the_example_in_the_documentation() {
             ),
             (
                 NoteLabel::Fix,
-                fix_for(Topic::Origin(TypeOriginReason::BuiltinResult)).to_owned(),
+                fix_for(Topic::Origin(TypeOriginReason::ChangedShape)).to_owned(),
                 None,
             ),
             (
                 NoteLabel::Docs,
-                "https://bun.com/docs/compiler/explain#builtin-result".to_owned(),
+                "https://bun.com/docs/compiler/explain#changed-shape".to_owned(),
                 None,
             ),
         ]
@@ -2184,7 +2220,7 @@ fn fix_that_may_lead_nowhere_is_no_warning() {
     for reason in [BuiltinResult, CallResult, OutsideCaller, PropertyRead] {
         assert_eq!(
             [advice(reason, here, 0), advice(reason, here, 1)],
-            [Advice::Fix, Advice::FixIfCalledOften],
+            [Advice::FixIfStillSlow, Advice::FixIfCalledOften],
             "{reason:?}"
         );
     }
@@ -2193,7 +2229,7 @@ fn fix_that_may_lead_nowhere_is_no_warning() {
         ..in_loop(with_origin(OPERATOR(LINE_2_COLUMN_14), 0))
     };
     let after = |builtin| collect_with(&[shared], &[result_of(builtin, here)])[0].advice;
-    assert_eq!(after(BuiltinId::JSONParse), Advice::Fix);
+    assert_eq!(after(BuiltinId::JSONParse), Advice::FixIfStillSlow);
     assert_eq!(
         after(BuiltinId::ArrayPrototypeSlice),
         Advice::FixIfCalledOften
@@ -2292,7 +2328,7 @@ fn line_has_one_entry_in_the_text_and_all_in_json() {
 
 #[test]
 fn second_warning_on_a_line_has_another_place() {
-    use TypeOriginReason::{ChangedShape, ComputedName};
+    use TypeOriginReason::{ChangedShape, OtherValue};
     let shown = |places: &[(TypeOriginReason, u32)]| -> Vec<Option<Position>> {
         let origins: Vec<_> = (places.iter())
             .map(|&(reason, offset)| origin_at(reason, location(PROGRAM, offset)))
@@ -2309,16 +2345,13 @@ fn second_warning_on_a_line_has_another_place() {
     };
     let (first, second) = (at(PROGRAM, 0), at(PROGRAM, 1));
     assert_eq!(
-        shown(&[(ComputedName, 0), (ChangedShape, 1)]),
+        shown(&[(OtherValue, 0), (ChangedShape, 1)]),
         [first, second]
     );
+    assert_eq!(shown(&[(OtherValue, 0), (OtherValue, 1)]), [first, second]);
+    assert_eq!(shown(&[(OtherValue, 0), (ChangedShape, 0)]), [first]);
     assert_eq!(
-        shown(&[(ComputedName, 0), (ComputedName, 1)]),
-        [first, second]
-    );
-    assert_eq!(shown(&[(ComputedName, 0), (ChangedShape, 0)]), [first]);
-    assert_eq!(
-        shown(&[(ComputedName, 0), (ChangedShape, 0), (ChangedShape, 1)]),
+        shown(&[(OtherValue, 0), (ChangedShape, 0), (ChangedShape, 1)]),
         [first, second]
     );
 }
@@ -2519,7 +2552,7 @@ fn json_lists_causes_by_rank() {
     let json = json_lines(accesses(&records));
     let expected = [
         (
-            r#""level":"warn","runs":"in-loop","reason":"lost-track""#,
+            r#""level":"warn","runs":"in-loop","reason":"unknown-object""#,
             r#""file":"src/a.ts","line":2,"column":14,"inDependency":false,"#,
         ),
         (

@@ -2,7 +2,7 @@
 
 use core::hint::select_unpredictable;
 
-use bun_highway::brotli::tally;
+use bun_highway::brotli::{Description, Sums, reprice, sum_up, tally};
 use bun_highway::with_avx2;
 
 use super::log2::fixed_point_log2;
@@ -49,11 +49,7 @@ impl Items {
     pub(super) fn push_counts(&mut self, counts: &[u32]) -> Result<()> {
         memory::try_reserve(&mut self.ends, 1)?;
         memory::try_reserve(&mut self.entries, counts.len())?;
-        let used = with_avx2(
-            #[inline(always)]
-            || SymbolSet::matching(counts, |count| count != 0),
-        );
-        for symbol in &used {
+        for symbol in &SymbolSet::matching(counts, |count| count != 0) {
             self.entries.push(Entry {
                 symbol: symbol as u32,
                 count: counts[symbol],
@@ -159,115 +155,42 @@ pub(super) struct Limit {
 /// Fits a quicker multiplication.
 const SMALL: u32 = 0x7FFF;
 
-/// Plus a constant, with 8 bits after the point.
-#[inline(always)]
-fn log2(value: u32) -> u32 {
-    fixed_point_log2(value as i32 as f32) as u32 >> 15
-}
-
-#[inline(always)]
-fn times_log2(counts: Lanes, mask: u32) -> Lanes {
-    let mut sums = [[0; _]; _];
-    tally(&[counts, [0; _]], 0, &[0; _], mask, &mut [0; _], &mut sums);
-    sums[0]
-}
-
-/// What the description of a prefix code costs, with 12 bits after the point.
-#[derive(Clone, Copy, Default)]
-struct Description {
-    fixed: u32,
-    per_symbol: u32,
-    /// Also per symbol, times the logarithms of the share of the alphabet and of the average count.
-    sparse: u32,
-    uneven: u32,
-    log2_size: u32,
-    /// The alphabet counts as so much more than the eights that are in use.
-    nearby: u32,
-}
-
-impl Description {
-    fn new(alphabet_size: usize, percent: u32) -> Self {
-        let hundredths = match alphabet_size {
-            LITERAL_SYMBOLS => [600, 30, 230, 50],
-            COMMAND_SYMBOLS => [6000, 230, 50, 32],
-            _ => [500, 140, 170, 0],
-        };
-        let [fixed, per_symbol, sparse, uneven] =
-            hundredths.map(|price| price * percent * 256 / 625);
-        let nearby = if alphabet_size == LITERAL_SYMBOLS {
-            24
-        } else {
-            alphabet_size as u32
-        };
-        let log2_size = log2(alphabet_size as u32);
-        Self {
-            fixed,
-            per_symbol,
-            sparse,
-            uneven,
-            log2_size,
-            nearby,
-        }
+fn description_of(alphabet_size: usize, percent: u32) -> Description {
+    let hundredths = match alphabet_size {
+        LITERAL_SYMBOLS => [600, 30, 230, 50],
+        COMMAND_SYMBOLS => [6000, 230, 50, 32],
+        _ => [500, 140, 170, 0],
+    };
+    let [fixed, per_symbol, sparse, uneven] = hundredths.map(|price| price * percent * 256 / 625);
+    let nearby = if alphabet_size == LITERAL_SYMBOLS {
+        24
+    } else {
+        alphabet_size as u32
+    };
+    Description {
+        fixed,
+        per_symbol,
+        sparse,
+        uneven,
+        log2_size: fixed_point_log2(alphabet_size as f32) as u32 >> 15,
+        nearby,
     }
 }
 
-/// What the cost of a histogram depends on.
-#[derive(Clone, Copy, Default)]
-struct Sums {
-    total: Lanes,
-    times_log2: Lanes,
-    used: Lanes,
-    largest: Lanes,
-    /// A bit for each eight literals, if there ever was one of them.
-    eights: Lanes,
-}
-
-impl Sums {
-    #[inline(always)]
-    fn costs(&self, description: &Description, mask: u32) -> Lanes<i32> {
-        let (mut apart, mut rest, mut costs) = ([0; LANES], [0; LANES], [0; LANES]);
-        for i in 0..LANES {
-            // No code is shorter than one bit.
-            apart[i] = if 2 * self.largest[i] > self.total[i] {
-                self.largest[i]
-            } else {
-                0
-            };
-            rest[i] = self.total[i] - apart[i];
-        }
-        let products = [times_log2(apart, mask), times_log2(rest, mask)];
-        for (i, cost) in costs.iter_mut().enumerate() {
-            let (total, used) = (self.total[i], self.used[i]);
-            let first_bits = if apart[i] != 0 { total * BIT as u32 } else { 0 };
-            let symbols = (products[0][i].wrapping_add(products[1][i]))
-                .wrapping_add(first_bits)
-                .wrapping_sub(self.times_log2[i]);
-            // Among three, only one can be so short.
-            let least = if used > 2 {
-                (2 * total - self.largest[i]) * BIT as u32
-            } else {
-                0
-            };
-            // With all that is missing, other symbols could join for free.
-            let symbols =
-                symbols.wrapping_add((least.wrapping_sub(symbols) as i32).max(0) as u32 / 4);
-            let times = |a: u32, b: u32| (a & SMALL) * (b & SMALL);
-            let average = (log2(total) - log2(used)).min(4 << 8);
-            let span = log2(8 * self.eights[i].count_ones() + description.nearby)
-                .min(description.log2_size);
-            let logs = times(description.sparse, span.wrapping_sub(log2(used)))
-                + times(description.uneven, average);
-            let code = description.fixed / 256
-                + times(used, (description.per_symbol + logs / 256) / 16) / 16;
-            let symbols = if used > 1 { symbols } else { 0 };
-            *cost = if used != 0 {
-                symbols.wrapping_add(code) as i32
-            } else {
-                0
-            };
-        }
-        costs
-    }
+#[inline(always)]
+fn costs_of(mut sums: Sums, description: &Description) -> Lanes<i32> {
+    let mut added = [0; _];
+    reprice(
+        &mut sums,
+        0,
+        0,
+        description,
+        &[0; _],
+        u32::MAX,
+        &mut [0; _],
+        &mut added,
+    );
+    added
 }
 
 /// For a prefix code and its symbols. See [`Prices::description`].
@@ -275,22 +198,15 @@ impl Sums {
 pub(super) fn cost_of(counts: &[u32], description: u32) -> i32 {
     #[inline(always)]
     fn sum(counts: &[u32], mask: u32) -> Sums {
-        let (mut sums, mut eights) = (Sums::default(), 0);
-        for counts in counts.as_chunks::<LANES>().0 {
-            let products = times_log2(*counts, mask);
-            eights = eights << 1 | u32::from(*counts != [0; _]);
-            for (i, &count) in counts.iter().enumerate() {
-                sums.total[i] += count;
-                sums.times_log2[i] = sums.times_log2[i].wrapping_add(products[i]);
-                sums.used[i] += u32::from(count != 0);
-                sums.largest[i] = count.max(sums.largest[i]);
-            }
+        let mut sums = Sums::default();
+        for counts in counts.as_chunks().0 {
+            sum_up(counts, mask, &mut sums);
         }
-        for sums in [&mut sums.total, &mut sums.times_log2, &mut sums.used] {
+        for sums in [&mut sums.total, &mut sums.products, &mut sums.used] {
             sums[0] = sums.iter().fold(0, |all, &sum| sum.wrapping_add(all));
         }
         sums.largest[0] = sums.largest.into_iter().fold(0, u32::max);
-        sums.eights[0] = eights;
+        sums.eights[0] = sums.eights.iter().fold(0, |all, eights| all | eights);
         sums
     }
     with_avx2(
@@ -300,7 +216,7 @@ pub(super) fn cost_of(counts: &[u32], description: u32) -> i32 {
             if sums.largest[0] > SMALL {
                 sums = sum(counts, u32::MAX);
             }
-            sums.costs(&Description::new(counts.len(), description), u32::MAX)[0]
+            costs_of(sums, &description_of(counts.len(), description))[0]
         },
     )
 }
@@ -319,7 +235,7 @@ pub(super) struct Clusters {
     alphabet_size: usize,
     description: Description,
     is_small: bool,
-    /// For each group and symbol, and [`times_log2`] of them.
+    /// For each group and symbol, and the products of [`tally`].
     counts: Vec<[Lanes; 2]>,
     /// For each group and entry of the item that was tried.
     products: Vec<Lanes>,
@@ -360,9 +276,6 @@ impl Clusters {
     #[inline(always)]
     fn try_adding_below(&mut self, mask: u32, item: &[Entry], own: usize, count: usize) {
         let size = self.alphabet_size;
-        let eights = item
-            .iter()
-            .fold(0, |eights, entry| eights | 1 << (entry.symbol / 8 % 32));
         let groups = self.groups[..count.div_ceil(LANES)]
             .iter_mut()
             .zip(&mut self.added);
@@ -371,7 +284,7 @@ impl Clusters {
                 &self.counts[index * size..],
                 &mut self.products[index * size..],
             );
-            let (mut sums, mut signs, mut total) = (group.sums, [0; LANES], 0);
+            let (mut sums, mut costs, mut signs) = (group.sums, group.costs, [0; LANES]);
             if let Some(sign) = signs.get_mut(own.wrapping_sub(index * LANES)) {
                 *sign = u32::MAX;
                 let symbol = group.most_frequent[own % LANES];
@@ -379,28 +292,23 @@ impl Clusters {
                 sums.largest[own % LANES] =
                     sums.largest[own % LANES].saturating_sub(entry.map_or(0, |entry| entry.count));
             }
-            let mut tallies = [sums.times_log2, sums.used, sums.largest];
+            let (mut total, mut eights) = (0, 0);
             for (entry, products) in item.iter().zip(products) {
-                tally(
-                    &counts[entry.symbol as usize],
-                    entry.count,
-                    &signs,
-                    mask,
-                    products,
-                    &mut tallies,
-                );
-                total += entry.count;
+                (total, eights) = (total + entry.count, eights | 1 << (entry.symbol / 8 % 32));
+                let old = &counts[entry.symbol as usize];
+                tally(old, entry.count, &signs, mask, products, &mut sums);
             }
-            [sums.times_log2, sums.used, sums.largest] = tallies;
-            let signed = |value: u32, i: usize| (value ^ signs[i]).wrapping_sub(signs[i]);
-            for i in 0..LANES {
-                sums.total[i] = sums.total[i].wrapping_add(signed(total, i));
-                sums.eights[i] |= eights;
-            }
-            let costs = sums.costs(&self.description, mask);
-            for i in 0..LANES {
-                added[i] = signed(costs[i].wrapping_sub(group.costs[i]) as u32, i) as i32;
-            }
+            reprice(
+                &mut sums,
+                total,
+                eights,
+                &self.description,
+                &signs,
+                mask,
+                &mut costs,
+                added,
+            );
+            debug_assert!((0..LANES).all(|i| (sums.largest[i]..=mask).contains(&sums.total[i])));
             (group.tried_sums, group.tried_costs) = (sums, costs);
         }
     }
@@ -421,7 +329,7 @@ impl Clusters {
         }
         group.most_frequent[lane] = most_frequent;
         group.sums.total[lane] = group.tried_sums.total[lane];
-        group.sums.times_log2[lane] = group.tried_sums.times_log2[lane];
+        group.sums.products[lane] = group.tried_sums.products[lane];
         group.sums.used[lane] = group.tried_sums.used[lane];
         group.sums.largest[lane] = largest;
         group.sums.eights[lane] = group.tried_sums.eights[lane];
@@ -547,11 +455,8 @@ impl Clusters {
         limit: Limit,
         description: u32,
     ) -> Result<()> {
-        (self.alphabet_size, self.description, self.count) = (
-            alphabet_size,
-            Description::new(alphabet_size, description),
-            0,
-        );
+        (self.alphabet_size, self.description, self.count) =
+            (alphabet_size, description_of(alphabet_size, description), 0);
         self.is_small = items.entries.iter().map(|entry| entry.count).sum::<u32>() <= SMALL / 2;
         self.counts.clear();
         self.groups.clear();
@@ -593,9 +498,9 @@ impl Clusters {
     ) -> Result<()> {
         self.begin(items, alphabet_size, limit, prices.first_description)?;
         if self.count > 1 {
-            self.description = Description::new(alphabet_size, prices.description);
+            self.description = description_of(alphabet_size, prices.description);
             for group in &mut self.groups {
-                group.costs = group.sums.costs(&self.description, u32::MAX);
+                group.costs = costs_of(group.sums, &self.description);
             }
             self.count = self.merge(prices.change)?;
             if self.count > 1 {

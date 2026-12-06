@@ -13,13 +13,15 @@ use crate::format::MAX_STORED_LEN;
 pub(super) struct Stream<'s, 'o> {
     sink: &'s mut Sink<'o>,
     writer: BitWriter,
+    ends_with_input: bool,
 }
 
 impl<'s, 'o> Stream<'s, 'o> {
-    pub(super) fn new(sink: &'s mut Sink<'o>, position: usize) -> Self {
+    pub(super) fn new(sink: &'s mut Sink<'o>, position: usize, ends_with_input: bool) -> Self {
         Self {
             sink,
             writer: BitWriter::at(position),
+            ends_with_input,
         }
     }
 
@@ -28,6 +30,7 @@ impl<'s, 'o> Stream<'s, 'o> {
     }
 
     pub(super) fn write_stored(&mut self, mut data: &[u8], is_final: bool) -> Result<()> {
+        let is_final = is_final && self.ends_with_input;
         loop {
             let (block, rest) = data.split_at(data.len().min(MAX_STORED_LEN));
             let len = block.len() as u32;
@@ -71,6 +74,7 @@ impl<'s, 'o> Stream<'s, 'o> {
         if 3 + self.stored_cost(data) <= plan.bits as usize {
             self.write_stored(data, is_final)?;
         } else {
+            let is_final = is_final && self.ends_with_input;
             let output = self
                 .sink
                 .bytes_up_to(self.writer.end_after(plan.bits) + SLACK)?;

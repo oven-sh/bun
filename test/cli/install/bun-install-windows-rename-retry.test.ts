@@ -205,7 +205,7 @@ describe.skipIf(!isWindows).concurrent("bun install renames into the cache while
       expect(result).toMatchObject({ exitCode: 0 });
       expect(existsSync(join(s.project, "node_modules", PKG, "bin.exe"))).toBe(true);
     } else {
-      expect(result.stderr).toContain(`moving "${PKG}" to cache dir failed`);
+      expect(result.stderr).toContain(`could not move "${PKG}" to the cache directory`);
       expect(result.stderr).toContain(ENV);
       expect(result.stderr).toContain("NtSetInformationFile");
       expect(result.exitCode).toBe(1);
@@ -237,7 +237,7 @@ describe.skipIf(!isWindows).concurrent("bun install renames into the cache while
         expect(result).toMatchObject({ exitCode: 0 });
         expect(readFileSync(join(s.project, "node_modules", PKG, "index.js"), "utf8")).toContain('"patched"');
       } else {
-        expect(result.stderr).toContain("renaming changes to cache dir");
+        expect(result.stderr).toContain("failed to move the patched package into the cache directory");
         expect(result.stderr).toContain(ENV);
         expect(result.exitCode).not.toBe(0);
       }

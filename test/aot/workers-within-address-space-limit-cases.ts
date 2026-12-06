@@ -860,7 +860,7 @@ export function workersWithinAddressSpaceLimit(part: number, parts: number) {
       240_000,
     );
 
-    inPart(test.skipIf(!isLinux || isASAN || !without("a locked environment")))(
+    inPart(test.skipIf(!isLinux || isASAN || !without("locked environment")))(
       "a Worker starts in the room of Workers that were just terminated at 8 of the 128 places where the cells begin",
       async () => {
         const places = Array.from({ length: 8 }, (_, i) => String(16 * i + 1));
@@ -1000,7 +1000,7 @@ export function workersWithinAddressSpaceLimit(part: number, parts: number) {
       240_000,
     );
 
-    inPart(test.skipIf(!isLinux || isASAN || !without("a locked environment")))(
+    inPart(test.skipIf(!isLinux || isASAN || !without("locked environment")))(
       "the main thread exits while a Worker of its own waits for room, and that one never starts, where the exit waits for every thread",
       async () => {
         const [result] = await runEach(

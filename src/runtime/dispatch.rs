@@ -9,9 +9,7 @@
 //!   1. [`run_task`] — `bun_event_loop::Task` (~96 variants).
 //!   2. [`__bun_run_io`] — `bun_io::Owner`.
 //!
-//! Low-tier crates declare these as `extern "Rust"`; this crate defines them
-//! `#[no_mangle]` so the linker resolves the call directly — no runtime
-//! registration, no `AtomicPtr`, no init-order hazard.
+//! Low-tier crates declare these with `declare_linked!`; this crate defines them.
 //!
 //! **Adding a variant** (do all four):
 //!   1. tag constant in `bun_event_loop::task_tag` (or a `bun_io::PollTag`);
@@ -32,7 +30,7 @@ use bun_io::{IoEvent, Owner, PollTag};
 use bun_core::Timespec;
 use bun_event_loop::EventLoopTimer::{EventLoopTimer, Tag as EventLoopTimerTag};
 
-use bun_jsc::event_loop::{EventLoop, Stopped};
+use bun_jsc::event_loop::{EventLoop, QueuedImmediate, Stopped};
 use bun_jsc::task::report_error_or_terminate;
 use bun_jsc::virtual_machine::{
     DeadContextStopAgain, GraphContextStopAgain, GraphContextStopAndFree, VirtualMachine,
@@ -103,9 +101,11 @@ use crate::shell::io_writer::IOWriter as ShellIoWriter;
 use crate::shell::states::r#async::ShellAsyncTask;
 use crate::shell::subproc::{PipeReader as ShellPipeReader, ShellSubprocess};
 
+use crate::socket::DeferredWriteCompletion;
 use crate::webcore::fetch::fetch_tasklet::FetchTasklet;
 use crate::webcore::file_reader::{FileReader, Source as FileReaderSource};
 use crate::webcore::file_sink::FileSink;
+use crate::webcore::readable_stream::NativeRef;
 use crate::webcore::s3::download_stream::S3HttpDownloadStreamingTask;
 use crate::webcore::s3::multipart::WriterCollected as S3UploadWriterCollected;
 use crate::webcore::s3::simple_request::{RefusedRequest as S3RefusedRequest, S3HttpSimpleTask};
@@ -116,11 +116,12 @@ use crate::api::bun_subprocess::subprocess_pipe_reader::PipeReader as Subprocess
 use crate::api::bun_terminal_body::Terminal;
 use crate::api::cron::CronJob;
 use crate::api::cron_os::OsJob;
-use crate::api::js_bundle_completion_task::JSBundleCompletionTask;
+use crate::api::js_bundle_completion_task::{JSBundleCompletionTask, StuckBuildsProbe};
 use crate::api::native_promise_context::DeferredDerefTask as NativePromiseContextDeferredDerefTask;
 
 use crate::napi::{FinishedAsyncWork, NapiFinalizerTask, ThreadSafeFunction, TsfnRefRequest};
 
+use bun_js_parser_jsc::Macro::Invocation as MacroInvocation;
 use bun_jsc::PosixSignalTask;
 use bun_jsc::RuntimeTranspilerStore;
 use bun_jsc::cpp_task::CppTask;
@@ -155,10 +156,10 @@ use crate::api::bun_process::waiter_thread_posix::ResultTask as ProcessWaiterThr
 use bun_bundler::DeferredBatchTask::DeferredBatch;
 type BundleV2ParseTaskResult = bun_bundler::parse_task::Result<'static>;
 
-use crate::socket::upgraded_duplex::UpgradedDuplex;
+use crate::socket::fd_pipe::FdPipe;
+use crate::socket::upgraded_duplex::{UpgradedDuplex, UpgradedDuplexFree};
 #[cfg(windows)]
 use crate::socket::windows_named_pipe::WindowsNamedPipe;
-use crate::socket::{DuplexUpgradeContext, DuplexUpgradeContextFree};
 
 use crate::valkey_jsc::js_valkey::JSValkeyClient as Valkey;
 use bun_sql_jsc::mysql::js_my_sql_connection::JSMySQLConnection as MySQLConnection;
@@ -166,7 +167,7 @@ use bun_sql_jsc::postgres::PostgresSQLConnection;
 use bun_sql_jsc::shared::connection_timers::TimedConnection as _;
 
 use crate::test_runner::bun_test::{BunTest, clone_active_strong};
-use crate::timer::{DateHeaderTimer, EventLoopDelayMonitor};
+use crate::timer::{DateHeaderTimer, EventLoopDelayMonitor, ImmediateObject};
 use bun_jsc::abort_signal::Timeout as AbortSignalTimeout;
 use bun_jsc::garbage_collection_controller::GarbageCollectionController;
 use bun_jsc::web_worker::WebWorker;
@@ -209,6 +210,13 @@ pub(crate) fn run_task(
         task_tag::SendQueueDeferred => task_arm!(task, [Ipc], |queue: crate::ipc::SendQueue| {
             queue.run_deferred();
         }),
+        task_tag::H2HeldInput => task_arm!(
+            task,
+            [Sockets],
+            |parser: crate::api::H2FrameParser| -> JsResult<()> {
+                crate::api::H2FrameParser::run_held_input_task(parser)
+            }
+        )?,
         task_tag::BundleV2PluginResolve => in_features!(
             [Bundler],
             (
@@ -238,6 +246,9 @@ pub(crate) fn run_task(
             [Bundler],
             |build: JSBundleCompletionTask| -> JsResult<()> { build.on_complete() }
         )?,
+        task_tag::StuckBuildsProbe => task_arm!(task, [Bundler], |probe: StuckBuildsProbe| {
+            probe.run(VirtualMachine::get());
+        }),
         task_tag::FetchTaskletPromiseSettle => task_arm!(
             task,
             [Fetch],
@@ -246,19 +257,22 @@ pub(crate) fn run_task(
                 holder.run()
             }
         )?,
-        task_tag::DuplexUpgradeContext => {
-            task_arm!(task, [Sockets], |context: DuplexUpgradeContext| {
-                context.run_start_tls();
+        task_tag::UpgradedDuplex => {
+            task_arm!(task, [Sockets], |engine: UpgradedDuplex| {
+                engine.start_tls();
             })
         }
-        task_tag::DuplexUpgradeContextFree => {
-            task_arm!(task, [Sockets], |context: DuplexUpgradeContextFree| {
-                drop(context);
+        task_tag::UpgradedDuplexFree => {
+            task_arm!(task, [Sockets], |engine: UpgradedDuplexFree| {
+                drop(engine);
             })
         }
+        task_tag::FdPipe => task_arm!(task, [Sockets], |pipe: FdPipe| {
+            FdPipe::close_and_free(pipe);
+        }),
         #[cfg(windows)]
-        task_tag::WindowsNamedPipeContext => {
-            drop(payload!(task, crate::socket::WindowsNamedPipeContext));
+        task_tag::WindowsNamedPipe => {
+            drop(payload!(task, WindowsNamedPipe));
         }
         task_tag::ValkeyDeferredClose => {
             task_arm!(
@@ -322,6 +336,13 @@ pub(crate) fn run_task(
                 unsafe { bun_bundler::parse_task::on_complete(result) };
             })
         }
+        task_tag::FetchTaskletDelivered => task_arm!(
+            task,
+            [Fetch],
+            |tasklet: crate::webcore::fetch::FetchTaskletDelivered| {
+                crate::webcore::fetch::FetchTaskletDelivered::run(&tasklet);
+            }
+        ),
         task_tag::FetchTaskletRequestDrain => task_arm!(
             task,
             [Fetch],
@@ -367,17 +388,17 @@ pub(crate) fn run_task(
         }
         // A server that speaks TLS was given TLS options, which is what retains `TlsSockets`.
         task_tag::HTTPServerDeinit => task_arm!(task, [Serve], |server: HTTPServer| {
-            server.run_scheduled_close();
+            drop(server);
         }),
         task_tag::HTTPSServerDeinit => task_arm!(task, [TlsSockets], |server: HTTPSServer| {
-            server.run_scheduled_close();
+            drop(server);
         }),
         task_tag::DebugHTTPServerDeinit => task_arm!(task, [Serve], |server: DebugHTTPServer| {
-            server.run_scheduled_close();
+            drop(server);
         }),
         task_tag::DebugHTTPSServerDeinit => {
             task_arm!(task, [TlsSockets], |server: DebugHTTPSServer| {
-                server.run_scheduled_close();
+                drop(server);
             })
         }
         #[cfg(windows)]
@@ -512,6 +533,11 @@ pub(crate) fn run_task(
                 vm.transpiler_store.run_from_js_thread(el, global, vm);
             }
         ),
+        task_tag::MacroInvocation => task_arm!(
+            task,
+            [RuntimeTranspiler, Bundler],
+            |invocation: MacroInvocation| { invocation.run(VirtualMachine::get()) }
+        ),
 
         // ── hot-reload (early-returns from the drain loop) ───────────────
         task_tag::HotReloadTask => {
@@ -588,6 +614,20 @@ pub(crate) fn run_task(
         task_tag::StreamPending => task_arm!(task, [WebStreams], |pending: StreamPending| {
             (*pending).run(StreamResult::Done);
         }),
+        task_tag::TCPSocketWriteCompletion => {
+            task_arm!(task, [Sockets], |completion: DeferredWriteCompletion<
+                false,
+            >| {
+                completion.run();
+            })
+        }
+        task_tag::TLSSocketWriteCompletion => {
+            task_arm!(task, [Sockets], |completion: DeferredWriteCompletion<
+                true,
+            >| {
+                completion.run();
+            })
+        }
 
         _ => {
             // A value outside `task_tag::COUNT` is a producer bug, but it's
@@ -638,7 +678,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 71,
+    task_tag::COUNT == 78,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -669,7 +709,9 @@ pub(crate) fn tick_queue_with_count(
                 let vm = global.bun_vm();
                 let entered = vm.enter_context(context);
                 if !(vm.script_allowed() && vm.is_context_live(context)) {
-                    __bun_release_task_unrun(task);
+                    // SAFETY: this runs on the JS thread, and `task` was just dequeued. Teardown drains the VM's queues
+                    // before it destroys the JSC heap, and a spawnSync loop only ticks during a call from script.
+                    unsafe { __bun_release_task_unrun(task) };
                     if global.has_exception() {
                         report_error_or_terminate(global, bun_jsc::JsError::Thrown)?;
                     }
@@ -700,13 +742,13 @@ pub(crate) fn tick_queue_with_count(
 // Poll and pipe dispatch
 // ════════════════════════════════════════════════════════════════════════════
 
-/// Hot-path dispatcher for polls and completions. `bun_io` declares it `extern "Rust"` and
+/// Hot-path dispatcher for polls and completions. `bun_io` declares it with `declare_linked!` and
 /// calls this directly (link-time resolved) so it never names `Subprocess` /
 /// `FileSink` / `DNSResolver` / etc.
 ///
 /// # Safety
 /// `owner.ptr()` is the live value that the arm of `owner.tag()` casts it to.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_io)]
 unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
     /// Runs `$body` through [`in_features!`] with `$this = $cast(owner.ptr().cast::<$Ty>())`.
     macro_rules! io_arm {
@@ -763,12 +805,19 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
         PollTag::GetAddrInfoRequest => {
             crate::dns_jsc::dns_sd::SharedConnection::on_readable();
         }
+        #[cfg(not(windows))]
+        PollTag::FdPipe => {
+            in_features!([Sockets], (pipe: *mut FdPipe = owner.ptr().cast()) {
+                // SAFETY: fn contract.
+                unsafe { (*pipe).on_poll() }
+            })
+        }
 
         // A ref is held across the handler, which may release every other one.
         PollTag::FileReader => {
             // SAFETY: fn contract.
             let this = unsafe { RefPtr::init_ref(owner.ptr().cast::<FileReaderSource>()) };
-            FileReader::read(&this, Some(event));
+            FileReader::read(&NativeRef::new(this), Some(event));
         }
         PollTag::FileResponseStream => io_arm!(
             [Serve],
@@ -837,7 +886,7 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
         }
         PollTag::ShellPipeReader => {
             io_arm!([Shell], clone_rc, ShellPipeReader, |this, _, event| {
-                this.read(Some(event))
+                this.on_io(event)
             })
         }
         #[cfg(not(windows))]
@@ -854,7 +903,7 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
             })
         }
 
-        // Neither JS nor a nested tick runs under these.
+        // No JS runs under these.
         PollTag::FilterRunHandle => io_arm!(
             [Tools],
             <*mut _>::as_mut_unchecked,
@@ -943,35 +992,14 @@ unsafe fn clone_rc<T>(ptr: *mut T) -> Rc<T> {
 // `bun_jsc::event_loop` extern impls (link-time)
 // ════════════════════════════════════════════════════════════════════════════
 
-/// `__bun_run_immediate_task` body — cast the low-tier erased `*mut ()` to the
-/// real `crate::timer::ImmediateObject` and run the task (low tier stores
-/// `*mut ()`, high tier owns the cast).
-///
-/// # Safety
-/// `task` was produced by `enqueue_immediate_task` from a live
-/// `timer::ImmediateObject`, and the queue's ref comes with it.
-#[unsafe(no_mangle)]
-unsafe fn __bun_run_immediate_task(task: *mut (), vm: &VirtualMachine) -> bool {
-    // SAFETY: per fn contract — the only producer (`ImmediateObject::init`)
-    // stores a `*mut crate::timer::ImmediateObject`, so the cast is the identity.
-    let queued = unsafe { bun_ptr::RefPtr::from_raw(task.cast::<crate::timer::ImmediateObject>()) };
-    crate::timer::ImmediateObject::run(queued, vm)
+#[bun_core::define_linked(bun_jsc)]
+fn __bun_run_immediate_task(task: QueuedImmediate, vm: &VirtualMachine) -> bool {
+    ImmediateObject::run(ImmediateObject::from_queue(task), vm)
 }
 
-/// `__bun_cancel_pending_immediate` body — VM-teardown release of the event
-/// loop's `+1` ref on a still-queued `ImmediateObject` (low tier stores
-/// `*mut ()`, high tier owns the cast). Does not run the callback.
-///
-/// # Safety
-/// `task` was produced by `enqueue_immediate_task` from a live
-/// `timer::ImmediateObject` whose event-loop ref has not yet been released;
-/// `RuntimeState` is still installed.
-#[unsafe(no_mangle)]
-unsafe fn __bun_cancel_pending_immediate(task: *mut ()) {
-    // SAFETY: per fn contract — the only producer (`ImmediateObject::init`)
-    // stores a `*mut crate::timer::ImmediateObject`, so the cast is the identity.
-    let queued = unsafe { bun_ptr::RefPtr::from_raw(task.cast::<crate::timer::ImmediateObject>()) };
-    queued.release_unrun();
+#[bun_core::define_linked(bun_jsc)]
+fn __bun_cancel_pending_immediate(task: QueuedImmediate) {
+    ImmediateObject::from_queue(task).release_unrun();
 }
 
 /// `__bun_run_wtf_timer` body — cast the low-tier erased `*mut ()` to the real
@@ -980,7 +1008,7 @@ unsafe fn __bun_cancel_pending_immediate(task: *mut ()) {
 /// # Safety
 /// `timer` was published by `WTFTimer::update` into `imminent_gc_timer` and
 /// remains live until consumed; `vm` owns it.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_jsc)]
 unsafe fn __bun_run_wtf_timer(timer: *mut (), vm: &VirtualMachine) {
     // SAFETY: per fn contract — the only producer (`WTFTimer::update`) stores a
     // `*mut crate::timer::WTFTimer`, so the cast is the identity.
@@ -1012,7 +1040,7 @@ pub(crate) unsafe fn fire_timer(
     now: &Timespec,
     vm: &VirtualMachine,
 ) -> bun_event_loop::JsResult<()> {
-    use crate::timer::{ImmediateObject, TimeoutObject, WTFTimer};
+    use crate::timer::{TimeoutObject, WTFTimer};
 
     /// Recover the embedding container from `t` (the popped timer slot).
     macro_rules! owner {
@@ -1112,19 +1140,10 @@ pub(crate) unsafe fn fire_timer(
                 |c, _now, _vm| RefPtr::init_ref(c).timer_callback()
             )
         }
-        EventLoopTimerTag::UpgradedDuplex => {
-            feature_timer_arm!(
-                [Sockets],
-                UpgradedDuplex,
-                event_loop_timer,
-                |c, _now, _vm| (*c).on_timeout()
-            )
-        }
         EventLoopTimerTag::DnsSdConnection => {
             #[cfg(target_os = "macos")]
             {
-                // SAFETY: per fn contract, and the thread has one timer with this tag.
-                unsafe { crate::dns_jsc::dns_sd::SharedConnection::on_early_out() };
+                crate::dns_jsc::dns_sd::SharedConnection::on_early_out();
                 Ok(())
             }
             #[cfg(not(target_os = "macos"))]
@@ -1260,16 +1279,6 @@ pub(crate) unsafe fn fire_timer(
                 Ok(())
             }
         ),
-        EventLoopTimerTag::QuicEndpoint => in_features!(
-            [NodeQuic],
-            (
-                c: *mut crate::node::quic::QuicEndpoint =
-                    owner!(crate::node::quic::QuicEndpoint, event_loop_timer),
-            ) -> JsResult<()> {
-                crate::node::quic::QuicEndpoint::on_timer_fire(c);
-                Ok(())
-            }
-        ),
         EventLoopTimerTag::ViWait => in_features!(
             [Test],
             (
@@ -1317,11 +1326,11 @@ pub(crate) fn fold(result: JsResult<()>) {
     }
 }
 
-/// `__bun_tick_queue_with_count` body — declared `extern "Rust"` in
+/// `__bun_tick_queue_with_count` body — declared with `declare_linked!` in
 /// `bun_jsc::event_loop`. `el` is the queue to drain; for
 /// `SpawnSyncEventLoop.tickTasksOnly`
 /// this is the isolated loop, **not** `vm.event_loop()`.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_jsc)]
 fn __bun_tick_queue_with_count(
     el: &EventLoop,
     vm: &VirtualMachine,
@@ -1333,14 +1342,16 @@ fn __bun_tick_queue_with_count(
 // (former duplicate `__bun_run_tasks` removed r6 — `bun_jsc::task::run_tasks`
 // had no callers; `__bun_tick_queue_with_count` above is the sole entry point.)
 
-/// `__bun_release_task_unrun` — declared `extern "Rust"` in
+/// `__bun_release_task_unrun` — declared with `declare_linked!` in
 /// `bun_jsc::event_loop`. A queued task that will never be dispatched (its VM
 /// is tearing down: script is forbidden and the loop no longer ticks) is freed
 /// through its type's `release_unrun`.
 /// One arm per tag, no fallthrough: a tag cannot exist without its type
-/// having decided how it is released. JS thread, JSC heap alive.
-#[unsafe(no_mangle)]
-fn __bun_release_task_unrun(task: bun_event_loop::Task) {
+/// having decided how it is released.
+///
+/// SAFETY: called on the JS thread while the JSC heap is live. `task` was just dequeued, or the queue rejected it.
+#[bun_core::define_linked(bun_jsc)]
+unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
     macro_rules! release {
         ($ty:ty) => {
             <$ty as Taskable>::release_unrun(payload!(task, $ty))
@@ -1372,8 +1383,9 @@ fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         }
         task_tag::ShellYesTask => release_in!([Shell], ShellYesTask),
         task_tag::CppTask => release!(CppTask),
-        task_tag::DuplexUpgradeContext => release_in!([Sockets], DuplexUpgradeContext),
-        task_tag::DuplexUpgradeContextFree => release_in!([Sockets], DuplexUpgradeContextFree),
+        task_tag::UpgradedDuplex => release_in!([Sockets], UpgradedDuplex),
+        task_tag::UpgradedDuplexFree => release_in!([Sockets], UpgradedDuplexFree),
+        task_tag::FdPipe => release_in!([Sockets], FdPipe),
         task_tag::FetchTasklet => release_in!([Fetch], FetchTasklet),
         task_tag::FetchTaskletDeinit => {
             release_in!([Fetch], crate::webcore::fetch::FetchTaskletDeinitHop)
@@ -1387,7 +1399,9 @@ fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::FSWatchTask => release_in!([NodeFs], FSWatchTask),
         task_tag::HotReloadTask => release_in!([HotReload], hot_reloader::HotReloadTask),
         task_tag::JSBundleCompletionTask => release_in!([Bundler], JSBundleCompletionTask),
+        task_tag::StuckBuildsProbe => release_in!([Bundler], StuckBuildsProbe),
         task_tag::JSCDeferredWorkTask => release!(JSCDeferredWorkTask),
+        task_tag::MacroInvocation => release_in!([RuntimeTranspiler, Bundler], MacroInvocation),
         task_tag::BundleV2PluginResolveAnswered => {
             release_in!(
                 [Bundler],
@@ -1407,6 +1421,9 @@ fn __bun_release_task_unrun(task: bun_event_loop::Task) {
             )
         }
         task_tag::BundleV2ParseTaskResult => release_in!([Bundler], BundleV2ParseTaskResult),
+        task_tag::FetchTaskletDelivered => {
+            release_in!([Fetch], crate::webcore::fetch::FetchTaskletDelivered)
+        }
         task_tag::FetchTaskletRequestDrain => {
             release_in!([Fetch], crate::webcore::fetch::FetchTaskletRequestDrain)
         }
@@ -1455,6 +1472,7 @@ fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::S3HttpSimpleTask => release_in!([S3Client], S3HttpSimpleTask),
         task_tag::S3RefusedRequest => release_in!([S3Client], S3RefusedRequest),
         task_tag::S3UploadWriterCollected => release_in!([S3Client], S3UploadWriterCollected),
+        task_tag::H2HeldInput => release_in!([Sockets], crate::api::H2FrameParser),
         task_tag::SendQueueDeferred => release_in!([Ipc], crate::ipc::SendQueue),
         task_tag::ServerAllConnectionsClosedTask => {
             release_in!([Serve], ServerAllConnectionsClosedTask)
@@ -1482,6 +1500,10 @@ fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::AsyncCpTask => release_in!([NodeFs], crate::node::fs::AsyncCpTask),
         task_tag::ShellAsyncCpTask => release_in!([Shell], crate::node::fs::ShellAsyncCpTask),
         task_tag::StreamPending => release_in!([WebStreams], StreamPending),
+        task_tag::TCPSocketWriteCompletion => {
+            release_in!([Sockets], DeferredWriteCompletion<false>)
+        }
+        task_tag::TLSSocketWriteCompletion => release_in!([Sockets], DeferredWriteCompletion<true>),
         task_tag::ThreadSafeFunction => release_in!([NativeAddons], ThreadSafeFunction),
         task_tag::ThreadSafeFunctionRefRequest => release_in!([NativeAddons], TsfnRefRequest),
         task_tag::UvLoopDispatch => release_in!([NativeAddons], crate::napi::uv::UvLoop),
@@ -1491,9 +1513,9 @@ fn __bun_release_task_unrun(task: bun_event_loop::Task) {
             release_in!([Valkey], crate::valkey_jsc::js_valkey::ValkeyDeferredClose)
         }
         // ── Windows-only producers ───────────────────────────────────────
-        task_tag::WindowsNamedPipeContext => {
+        task_tag::WindowsNamedPipe => {
             #[cfg(windows)]
-            release!(crate::socket::WindowsNamedPipeContext);
+            release!(WindowsNamedPipe);
             #[cfg(not(windows))]
             unreachable!("windows-only tag");
         }

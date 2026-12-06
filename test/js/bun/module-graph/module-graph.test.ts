@@ -2775,7 +2775,10 @@ describe("Bun.ModuleGraph — shared code and file changes", () => {
     const later = await ModuleGraph({ env: { T: "2" } })
       .import(join(dir, "gone.mjs"))
       .then(m => "v=" + m.v, described);
-    expect([first.v, later]).toEqual(["1", `BuildMessage [undefined]: ENOENT reading "${join(dir, "gone.mjs")}"`]);
+    expect([first.v, later]).toEqual([
+      "1",
+      `BuildMessage [undefined]: Could not read "${join(dir, "gone.mjs")}": No such file or directory (ENOENT)`,
+    ]);
   });
 });
 

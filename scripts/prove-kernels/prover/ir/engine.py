@@ -5,7 +5,7 @@ import sys
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import lru_cache, reduce
-from itertools import groupby, islice, takewhile
+from itertools import groupby, takewhile
 from typing import Callable
 
 import z3
@@ -131,12 +131,6 @@ def location(function, it, is_innermost=False):
 
 def source(function, it):
     return line_of(*location(function, it)) if "dbg" in it.metadata else ""
-
-
-def is_excluded(condition, facts):
-    """Without trying hard."""
-    nearest = islice(solve.widenings(condition, facts), 2)
-    return any(solve.check([*it.values(), condition], 1)[0] == "unsat" for it in nearest)
 
 
 @dataclass
@@ -402,13 +396,15 @@ class Run(engine.Run):
             state.set_bytes(*values[:3])
         elif name == "llvm.masked.load":
             return state.load_masked(it.type.lane.size, *values)
-        elif name == "llvm.aarch64.neon.st2":
+        elif name in ("llvm.aarch64.neon.st2", "llvm.aarch64.neon.st3", "llvm.aarch64.neon.st4"):
             lanes = zip(*(value.split(it.operands[0].type.lane.size) for value in values[:-1]))
             state.store(values[-1], Value.join(map(Value.join, lanes)), 1)
-        elif name in ("llvm.aarch64.neon.ld2", "llvm.aarch64.neon.ld4"):
+        elif name in ("llvm.aarch64.neon.ld2", "llvm.aarch64.neon.ld3", "llvm.aarch64.neon.ld4"):
             size, count = it.type.fields[0].lane.size, len(it.type.fields)
             lanes = state.load(values[0], it.type.size, 1, size).split(size)
             return Value.join(lane for first in range(count) for lane in lanes[first::count])
+        elif name in ("llvm.aarch64.neon.ld1x2", "llvm.aarch64.neon.ld1x4"):
+            return state.load(values[0], it.type.size, 1, it.type.fields[0].lane.size)
         elif name == "llvm.assume":
             state.establish("what is assumed holds", And(Not(formula(values[0].poison)), truth(values[0])))
         elif name == "llvm.is.constant":
@@ -447,7 +443,7 @@ class Run(engine.Run):
             if count > UNROLLED_MAX:
                 raise NoProof(f"a loop without a cut at {self.place(state)}")
             if count > 1 or frame.label in frame.function.loop_heads or self.kernel.is_replay:
-                ways = [(a, b) for a, b in ways if not is_excluded(formula(a), state.facts)]
+                ways = [(a, b) for a, b in ways if not solve.is_excluded(formula(a), state.facts)]
         if len(ways) == 1:
             state.assume(ways[0][0])
             state.jump(ways[0][1])

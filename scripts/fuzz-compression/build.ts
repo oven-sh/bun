@@ -148,7 +148,7 @@ async function build(mode: string, targets: string[]) {
   const cpu = [`--target=${triple}`, forClang];
   const [darwin, lto] = [has("m1"), has("lto")];
   const config = { linux: !darwin, darwin, x64: !isArm64, arm64: isArm64, release: true, lto, rustLto: lto } as Config;
-  if (!existsSync(join(libraries, triple))) throw new Error("Run libraries.ts first");
+  if (!existsSync(join(libraries, triple, "libzstrict.a"))) throw new Error("Run libraries.ts first");
 
   const [built, tree] = [join(out, mode), join(out, mode, "tree")];
   // What was a copy stays one: Cargo would take the original for older than what it has built.
@@ -195,7 +195,7 @@ async function build(mode: string, targets: string[]) {
     `-L${join(libraries, triple)}`,
     `-Wl,--defsym=fuzz_libraries=${Bun.hash(Buffer.concat(archives))}`,
     isArm64 ? "-lFuzzer" : "-fsanitize=fuzzer",
-    ..."-lz -lzstd -lbrotli -lstdc++ -fuse-ld=lld -Wl,--gc-sections".split(" "),
+    ..."-lz -lzstrict -lzstd -lbrotli -lstdc++ -fuse-ld=lld -Wl,--gc-sections".split(" "),
   ];
   const guidance = ["level=4", "inline-8bit-counters", "pc-table"].map(it => `-Cllvm-args=-sanitizer-coverage-${it}`);
   const testedFlags = [

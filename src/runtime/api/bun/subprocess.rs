@@ -103,7 +103,7 @@ pub struct Subprocess<'a> {
     /// Follows the `signal` option until `clear_abort_signal`; armed only in a
     /// `Bun.ModuleGraph` context, which kills it when disposed (children
     /// of the realm's own script are the process auto-killer's).
-    pub(crate) abort_handle: bun_jsc::AbortHandle,
+    pub(crate) abort_handle: bun_jsc::AbortHandleOf<Subprocess<'static>>,
     /// The context of the script that spawned the child: its exit is reported there.
     pub(crate) context: bun_jsc::ContextId,
 
@@ -733,6 +733,11 @@ impl Subprocess<'_> {
         let mut did_update_has_pending_activity = false;
 
         let event_loop = jsc_vm.event_loop();
+
+        // A channel that ended before this exit was seen reports its end first, in no context, as its task does.
+        if !is_sync && let Some(ipc_data) = self.ipc() {
+            ipc_data.run_pending();
+        }
 
         // The exit is reported to the script that spawned the child.
         let _context = jsc_vm.enter_context(self.context);

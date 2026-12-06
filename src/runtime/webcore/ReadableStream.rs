@@ -1,6 +1,5 @@
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use crate::webcore::jsc::SysErrorJsc as _;
 use crate::webcore::jsc::bindgen::{JsLocal, JsScope, JsWrapper};
@@ -9,16 +8,18 @@ use crate::webcore::jsc::{
 };
 // `bun_jsc` not yet a dep; alias to local shim so `bun_jsc::Strong` etc. resolve.
 use crate::webcore::jsc as bun_jsc;
-use bun_ptr::RefPtr;
+use bun_ptr::{BackRef, RefPtr};
 use bun_sys as syscall;
 
+use crate::webcore::blob::BodyFacts;
 use crate::webcore::streams;
 use crate::webcore::{self, Blob, ByteBlobLoader, ByteStream, FileReader};
 
 #[derive(Copy, Clone)]
 pub(crate) struct ReadableStream {
-    pub value: JSValue,
-    pub ptr: Source,
+    value: JSValue,
+    /// The native source wrapped by the `m_nativePtr` of `value`.
+    ptr: SourcePtr,
 }
 
 /// Outcome of [`ReadableStream::wire_native_sink`].
@@ -112,6 +113,8 @@ unsafe extern "C" {
     ) -> bool;
     /// A held `JSReadableStream`'s tag and native source (`Invalid` if `value` is anything else). Pure.
     safe fn ReadableStreamTag__taggedStream(value: JSValue, ptr: &mut *mut c_void) -> Tag;
+    /// The same, but `JavaScript` for a stream that something has started or locked. Pure.
+    safe fn ReadableStreamTag__unstarted(value: JSValue, ptr: &mut *mut c_void) -> Tag;
     /// `possible_readable_stream` is read+overwritten in place; `ptr` is a
     /// stack out-param. Reference params discharge the only preconditions.
     safe fn ReadableStreamTag__tagged(
@@ -128,6 +131,8 @@ unsafe extern "C" {
         possible_readable_stream: JSValue,
         global_object: &JSGlobalObject,
     ) -> bool;
+    safe fn ReadableStream__bodyFacts(possible_readable_stream: JSValue) -> u8;
+    safe fn ReadableStream__setBodyFacts(possible_readable_stream: JSValue, facts: u8);
     safe fn ReadableStream__isClosedUnread(
         possible_readable_stream: JSValue,
         global_object: &JSGlobalObject,
@@ -139,7 +144,6 @@ unsafe extern "C" {
     safe fn ReadableStream__textDecodeFrom(global: &JSGlobalObject, source: JSValue) -> JSValue;
     safe fn ReadableStream__markConsumedAsBody(stream: JSValue, global: &JSGlobalObject);
     safe fn ReadableStream__closeConsumedAsBody(stream: JSValue, global: &JSGlobalObject);
-    safe fn ReadableStream__lockNative(stream: JSValue, global: &JSGlobalObject);
     safe fn ReadableStream__tryLockNative(stream: JSValue, global: &JSGlobalObject) -> bool;
     /// BunStreamSource.cpp: queue the adapter's close on the microtask queue.
     safe fn Bun__NativeStreamSourceAdapter__onClose(global: &JSGlobalObject, adapter: JSValue);
@@ -176,12 +180,11 @@ impl ReadableStream {
         Ok(Some((out_stream1, out_stream2)))
     }
 
-    /// Re-read this stream's tag (its native source may have changed hands). Pure, like `from_js_direct`.
-    pub(crate) fn reload_tag(&mut self) {
-        *self = ReadableStream::from_js_direct(self.value).unwrap_or(ReadableStream {
-            ptr: Source::Invalid,
-            value: JSValue::ZERO,
-        });
+    /// This stream, tagged for a consumer that reads the native source itself. `JavaScript` if the stream was started or locked: its queue may hold chunks.
+    fn tag_if_unstarted(&self) -> Option<ReadableStream> {
+        let mut ptr = core::ptr::null_mut();
+        let tag = ReadableStreamTag__unstarted(self.value, &mut ptr);
+        Self::from_tag(tag, self.value, ptr)
     }
 
     /// Lift the whole payload out of an unread stream. On success the stream is spent (closed, disturbed, locked).
@@ -189,22 +192,9 @@ impl ReadableStream {
         &mut self,
         global_this: &JSGlobalObject,
     ) -> Option<webcore::blob::Any> {
-        if self.is_disturbed(global_this) || self.is_locked(global_this) {
-            return None;
-        }
-
-        self.reload_tag();
-
-        let blob = match self.ptr {
-            Source::Blob(blobby) => {
-                // SAFETY: ptr came from ReadableStreamTag__tagged; valid while stream alive.
-                let blobby = unsafe { &*blobby };
-                blobby.to_any_blob(global_this)?
-            }
-            Source::File(_) => {
-                // BACKREF: see `Source::file()` — payload valid while stream alive.
-                // R-2: `lazy`/`started` are `JsCell`/`Cell`; shared borrow suffices.
-                let blobby = self.ptr.file().expect("matched File");
+        let mut blob = match self.tag_if_unstarted()?.source().get() {
+            Source::Blob(blobby) => blobby.to_any_blob(global_this)?,
+            Source::File(blobby) => {
                 let webcore::file_reader::Lazy::Blob(store) = blobby.lazy.get() else {
                     return None;
                 };
@@ -220,9 +210,7 @@ impl ReadableStream {
                 debug_assert!(!blobby.started.get());
                 webcore::blob::Any::Blob(blob)
             }
-            Source::Bytes(_) => {
-                // BACKREF: see `Source::bytes()` — payload valid while stream alive.
-                let bytes = self.ptr.bytes().expect("matched Bytes");
+            Source::Bytes(bytes) => {
                 // If we've received the complete body by the time this function is called
                 // we can avoid streaming it and convert it to a Blob
                 bytes.to_any_blob()?
@@ -231,8 +219,9 @@ impl ReadableStream {
             Source::JavaScript if ReadableStream__isClosedUnread(self.value, global_this) => {
                 webcore::blob::Any::Blob(Blob::init_empty(global_this))
             }
-            Source::JavaScript | Source::Invalid => return None,
+            Source::JavaScript => return None,
         };
+        blob.set_facts(self.body_facts());
 
         self.done();
         ReadableStream__closeConsumedAsBody(self.value, global_this);
@@ -242,13 +231,10 @@ impl ReadableStream {
     pub(crate) fn done(&self) {
         // done is called when we are done consuming the stream
         // this will resolve any pending promises to done: true
-        match self.ptr {
-            // SAFETY: ptrs came from ReadableStreamTag__tagged; valid while stream alive.
-            Source::Blob(source) => unsafe { (*NewSource::from_context_ptr(source)).cancel() },
-            // SAFETY: ptr came from ReadableStreamTag__tagged; valid while stream alive.
-            Source::File(source) => unsafe { (*NewSource::from_context_ptr(source)).cancel() },
-            // SAFETY: ptr came from ReadableStreamTag__tagged; valid while stream alive.
-            Source::Bytes(source) => unsafe { (*NewSource::from_context_ptr(source)).cancel() },
+        match self.source().get() {
+            Source::Blob(source) => source.cancel(),
+            Source::File(source) => source.cancel(),
+            Source::Bytes(source) => source.cancel(),
             _ => {}
         }
     }
@@ -284,13 +270,23 @@ impl ReadableStream {
     /// Like [`Self::cancel`] but pending reads reject with `reason` instead of resolving `{done: true}`.
     pub(crate) fn error(&self, global_this: &JSGlobalObject, reason: JSValue) -> JsResult<()> {
         let result = bun_jsc::cpp::ReadableStream__error(self.value, global_this, reason);
-        if let Some(bytes) = self.ptr.bytes() {
-            bytes.error_native_consumer(reason);
-        } else if let Some(file) = self.ptr.file() {
-            file.error_native_consumer(reason);
+        match self.source().get() {
+            Source::Bytes(bytes) => bytes.error_native_consumer(reason),
+            Source::File(file) => file.error_native_consumer(reason),
+            _ => {}
         }
         self.done();
         result
+    }
+
+    /// What the body this stream was made from knew about its bytes.
+    pub(crate) fn body_facts(&self) -> BodyFacts {
+        BodyFacts::from_bits_truncate(ReadableStream__bodyFacts(self.value))
+    }
+
+    /// For a stream that Bun just made out of a body or a Blob.
+    pub(crate) fn set_body_facts(stream: JSValue, facts: BodyFacts) {
+        ReadableStream__setBodyFacts(stream, (facts | BodyFacts::NATIVE_STREAM).bits());
     }
 
     /// A Body consumer owns this stream now; it stays disturbed and locked (the spec reader is never released).
@@ -298,17 +294,7 @@ impl ReadableStream {
         ReadableStream__markConsumedAsBody(self.value, global_object);
     }
 
-    /// Mark the stream disturbed + locked-without-reader. Called by native
-    /// fast-paths after wiring a `SinkHandle` directly so `.locked`,
-    /// `.getReader()`, and body-mixin disturbed checks behave as they would
-    /// after `readStreamIntoSink` acquires a reader. It doesn't check the
-    /// stream's state, so callers must do that first.
-    pub(crate) fn lock_native(&self, global_object: &JSGlobalObject) {
-        ReadableStream__lockNative(self.value, global_object);
-    }
-
-    /// Calls [`Self::lock_native`] if the stream hasn't been started or locked.
-    /// Otherwise returns `false` without touching the stream.
+    /// Locks the stream for a native consumer about to attach to its source. Returns `false`, changing nothing, if it was started or locked.
     pub(crate) fn try_lock_native(&self, global_object: &JSGlobalObject) -> bool {
         ReadableStream__tryLockNative(self.value, global_object)
     }
@@ -328,13 +314,13 @@ impl ReadableStream {
     ) -> NativeWireResult {
         use streams::{SourceHandle, Start, StreamError, StreamResult, Writable};
 
-        if let Some(byte_stream) = self.ptr.bytes() {
+        if let Source::Bytes(byte_stream) = self.source().get() {
             if byte_stream.sink.get().is_none() {
                 if !self.try_lock_native(global) {
                     return NativeWireResult::NotNative;
                 }
-                set_source(SourceHandle::ByteStream(byte_stream));
-                byte_stream.parent_const().set_sink_owner(owner_cell);
+                set_source(SourceHandle::ByteStream(BackRef::new(byte_stream)));
+                byte_stream.set_sink_owner(owner_cell);
                 byte_stream.sink.set(sink);
                 byte_stream.sink_paused.set(false);
                 byte_stream.signal_consumer_attached();
@@ -374,7 +360,7 @@ impl ReadableStream {
             }
         }
 
-        if let Some(file_reader) = self.ptr.file() {
+        if let Source::File(file_reader) = self.source().get() {
             if !file_reader.done.get() && file_reader.sink.get().is_none() {
                 if !self.try_lock_native(global) {
                     return NativeWireResult::NotNative;
@@ -386,18 +372,18 @@ impl ReadableStream {
                         err_js.ensure_still_alive();
                         let err =
                             StreamError::JSValue(jsc::strong::Optional::create(err_js, global));
-                        file_reader.parent_const().end_locked_stream(Some(&err));
+                        file_reader.end_locked_stream(Some(&err));
                         return NativeWireResult::EndedInline(Some(err));
                     }
                     Some(Start::OwnedAndDone(bytes)) => {
                         let _ = sink.write(&StreamResult::OwnedAndDone(bytes));
-                        file_reader.parent_const().end_locked_stream(None);
+                        file_reader.end_locked_stream(None);
                         return NativeWireResult::EndedInline(None);
                     }
                     Some(_) | None => {}
                 }
-                set_source(SourceHandle::FileReader(file_reader));
-                file_reader.parent_const().set_sink_owner(owner_cell);
+                set_source(SourceHandle::FileReader(BackRef::new(file_reader)));
+                file_reader.set_sink_owner(owner_cell);
                 file_reader.sink.set(sink);
                 file_reader.sink_paused.set(true);
                 file_reader.pull_into_sink();
@@ -409,17 +395,12 @@ impl ReadableStream {
     }
 
     pub(crate) fn is_disturbed(&self, global_object: &JSGlobalObject) -> bool {
-        is_disturbed_value(self.value, global_object)
+        ReadableStream__isDisturbed(self.value, global_object)
     }
 
     pub(crate) fn is_locked(&self, global_object: &JSGlobalObject) -> bool {
         // SAFETY: FFI call; value is a valid ReadableStream JSValue.
         ReadableStream__isLocked(self.value, global_object)
-    }
-
-    /// Fetch's "body is unusable" (<https://fetch.spec.whatwg.org/#body-unusable>).
-    pub(crate) fn is_disturbed_or_locked(&self, global_object: &JSGlobalObject) -> bool {
-        self.is_disturbed(global_object) || self.is_locked(global_object)
     }
 
     /// A pure `dynamicDowncast<JSReadableStream>` type test: no tagging, no conversion.
@@ -430,48 +411,69 @@ impl ReadableStream {
     /// As [`from_js`](Self::from_js), but only matches a value that already is a `ReadableStream`
     /// (no async-iterable conversion): pure — no script, no exception, no trap poll.
     pub(crate) fn from_js_direct(value: JSValue) -> Option<ReadableStream> {
-        let mut ptr: *mut c_void = core::ptr::null_mut();
+        let mut ptr = core::ptr::null_mut();
         let tag = ReadableStreamTag__taggedStream(value, &mut ptr);
         Self::from_tag(tag, value, ptr)
     }
 
     fn from_tag(tag: Tag, value: JSValue, ptr: *mut c_void) -> Option<ReadableStream> {
-        match tag {
-            Tag::JavaScript => Some(ReadableStream {
-                value,
-                ptr: Source::JavaScript,
-            }),
-            Tag::Blob => Some(ReadableStream {
-                value,
-                // SAFETY: tag == Blob ⇒ ptr is a non-null *ByteBlobLoader from C++.
-                ptr: Source::Blob(ptr.cast::<ByteBlobLoader>()),
-            }),
-            Tag::File => Some(ReadableStream {
-                value,
-                // SAFETY: tag == File ⇒ ptr is a non-null *FileReader from C++.
-                ptr: Source::File(ptr.cast::<FileReader>()),
-            }),
-            Tag::Bytes => Some(ReadableStream {
-                value,
-                // SAFETY: tag == Bytes ⇒ ptr is a non-null *ByteStream from C++.
-                ptr: Source::Bytes(ptr.cast::<ByteStream>()),
-            }),
-            _ => None,
+        let ptr = match tag {
+            Tag::Invalid => return None,
+            Tag::JavaScript => SourcePtr::JavaScript,
+            Tag::Blob => SourcePtr::Blob(ptr.cast()),
+            Tag::File => SourcePtr::File(ptr.cast()),
+            Tag::Bytes => SourcePtr::Bytes(ptr.cast()),
+        };
+        Some(ReadableStream { value, ptr })
+    }
+
+    pub(crate) fn from_byte_stream(
+        global: &JSGlobalObject,
+        source: &jsc::WrapperGuard<'_, NewSource<ByteStream>>,
+        text_mode: bool,
+    ) -> JsResult<ReadableStream> {
+        Ok(ReadableStream {
+            value: if text_mode {
+                Self::from_native_text(global, source.to_js())?
+            } else {
+                Self::from_native(global, source.to_js())?
+            },
+            ptr: SourcePtr::Bytes(source.as_ptr()),
+        })
+    }
+
+    pub(crate) fn value(&self) -> JSValue {
+        self.value
+    }
+
+    pub(crate) fn source(&self) -> SourceGuard<'_> {
+        // SAFETY: `value` is on the stack and roots the wrapper in its `m_nativePtr`, which is set once.
+        // That wrapper owns a ref on the source.
+        let source = unsafe {
+            match self.ptr {
+                SourcePtr::JavaScript => Source::JavaScript,
+                SourcePtr::Blob(ptr) => Source::Blob(&*ptr),
+                SourcePtr::File(ptr) => Source::File(&*ptr),
+                SourcePtr::Bytes(ptr) => Source::Bytes(&*ptr),
+            }
+        };
+        SourceGuard {
+            source,
+            _stream: jsc::EnsureStillAlive(self.value),
         }
     }
 
     pub(crate) fn from_js(
-        value: JSValue,
+        mut value: JSValue,
         global_this: &JSGlobalObject,
     ) -> JsResult<Option<ReadableStream>> {
         value.ensure_still_alive();
-        let mut out = value;
-        let mut ptr: *mut c_void = core::ptr::null_mut();
+        let mut ptr = core::ptr::null_mut();
 
         let tag = bun_jsc::from_js_host_call_generic(global_this, || {
-            ReadableStreamTag__tagged(global_this, &mut out, &mut ptr)
+            ReadableStreamTag__tagged(global_this, &mut value, &mut ptr)
         })?;
-        Ok(Self::from_tag(tag, out, ptr))
+        Ok(Self::from_tag(tag, value, ptr))
     }
 
     pub(crate) fn from_native(global_this: &JSGlobalObject, native: JSValue) -> JsResult<JSValue> {
@@ -530,19 +532,18 @@ impl ReadableStream {
         let Some(store) = blob.store.get() else {
             return ReadableStream::empty(cx.global());
         };
-        match &store.data {
+        let stream = match &store.data {
             webcore::blob::store::Data::Bytes(_) => {
-                let reader = RefPtr::new(NewSource {
-                    global_this: Cell::new(Some(cx.global().into())),
-                    context: ByteBlobLoader::new(blob, recommended_chunk_size),
-                    ..Default::default()
-                });
+                let reader = NewSource::new(
+                    cx.global(),
+                    ByteBlobLoader::new(blob, recommended_chunk_size),
+                );
                 NewSource::into_readable_stream(reader, cx)
             }
             webcore::blob::store::Data::File(_) => {
-                let reader = RefPtr::new(NewSource {
-                    global_this: Cell::new(Some(cx.global().into())),
-                    context: FileReader {
+                let reader = NewSource::new(
+                    cx.global(),
+                    FileReader {
                         event_loop: core::cell::Cell::new(jsc::EventLoopHandle::init(
                             cx.vm().event_loop_ptr(),
                         )),
@@ -555,8 +556,7 @@ impl ReadableStream {
                         lazy: bun_jsc::JsCell::new(webcore::file_reader::Lazy::Blob(store.clone())),
                         ..Default::default()
                     },
-                    ..Default::default()
-                });
+                );
                 NewSource::into_readable_stream(reader, cx)
             }
             webcore::blob::store::Data::S3(s3) => {
@@ -575,24 +575,25 @@ impl ReadableStream {
                     cx,
                 )
             }
-        }
+        }?;
+        Self::set_body_facts(stream, blob.body_facts.get());
+        Ok(stream)
     }
 
     pub(crate) fn from_pipe(
         cx: &bun_jsc::JsThread<'_>,
         buffered_reader: &bun_io::BufferedReader,
     ) -> JsResult<JSValue> {
-        let source = RefPtr::new(NewSource {
-            global_this: Cell::new(Some(cx.global().into())),
-            context: FileReader {
+        let source = NewSource::new(
+            cx.global(),
+            FileReader {
                 event_loop: core::cell::Cell::new(jsc::EventLoopHandle::init(
                     cx.vm().event_loop_ptr(),
                 )),
                 ..Default::default()
             },
-            ..Default::default()
-        });
-        source.context.set_reader_owner();
+        );
+        source.set_reader_owner();
         source.context.reader.from(buffered_reader);
 
         let source = NewSource::wrap(source, cx);
@@ -602,7 +603,7 @@ impl ReadableStream {
         // wrapper before JS can GC it. `on_start` skips a second ref via the
         // same `io_ref`; `on_reader_done` releases.
         if !source.context.reader.is_done() {
-            source.context.io_ref.set(Some(source.context.ref_guard()));
+            source.io_ref.set(Some(source.ref_guard()));
         }
 
         Ok(stream)
@@ -614,9 +615,9 @@ impl ReadableStream {
         bytes: Vec<u8>,
         err: syscall::Error,
     ) -> JsResult<JSValue> {
-        let source = RefPtr::new(NewSource {
-            global_this: Cell::new(Some(cx.global().into())),
-            context: FileReader {
+        let source = NewSource::new(
+            cx.global(),
+            FileReader {
                 event_loop: core::cell::Cell::new(jsc::EventLoopHandle::init(
                     cx.vm().event_loop_ptr(),
                 )),
@@ -626,8 +627,7 @@ impl ReadableStream {
                 done: Cell::new(true),
                 ..Default::default()
             },
-            ..Default::default()
-        });
+        );
         NewSource::into_readable_stream(source, cx)
     }
 
@@ -661,11 +661,6 @@ impl ReadableStream {
     }
 }
 
-pub(crate) fn is_disturbed_value(value: JSValue, global_object: &JSGlobalObject) -> bool {
-    // SAFETY: FFI call; value may be any JSValue (C++ side checks).
-    ReadableStream__isDisturbed(value, global_object)
-}
-
 pub(crate) fn is_locked_value(value: JSValue, global_object: &JSGlobalObject) -> bool {
     ReadableStream__isLocked(value, global_object)
 }
@@ -674,7 +669,7 @@ pub(crate) fn is_locked_value(value: JSValue, global_object: &JSGlobalObject) ->
 
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq)]
-pub(crate) enum Tag {
+enum Tag {
     Invalid = -1,
 
     /// ReadableStreamDefaultController or ReadableByteStreamController
@@ -690,10 +685,6 @@ pub(crate) enum Tag {
     /// we can skip the FileLoader and just use the underlying File
     File = 2,
 
-    /// This is a direct readable stream
-    /// That means we can turn it into whatever we want
-    Direct = 3,
-
     Bytes = 4,
 }
 
@@ -704,61 +695,50 @@ pub(crate) enum Tag {
 // instead of materialising an invalid enum.
 bun_core::assert_ffi_discr!(
     Tag, i32;
-    Invalid = -1, JavaScript = 0, Blob = 1, File = 2, Direct = 3, Bytes = 4,
+    Invalid = -1, JavaScript = 0, Blob = 1, File = 2, Bytes = 4,
 );
 
-// Clone/Copy: bitwise OK — variant pointers are non-owning handles to
-// JSC-managed loader objects (lifetime governed by the stream/JS heap).
+/// Keeps the stream alive. The stream roots the wrapper that owns a ref on the source.
+pub(crate) struct SourceGuard<'a> {
+    source: Source<'a>,
+    _stream: jsc::EnsureStillAlive,
+}
+
+impl SourceGuard<'_> {
+    pub(crate) fn get(&self) -> Source<'_> {
+        self.source
+    }
+
+    #[inline]
+    pub(crate) fn bytes(&self) -> Option<&NewSource<ByteStream>> {
+        match self.source {
+            Source::Bytes(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
-pub(crate) enum Source {
-    Invalid,
+pub(crate) enum Source<'a> {
     /// ReadableStreamDefaultController or ReadableByteStreamController
     JavaScript,
     /// ReadableByteStreamController
     /// but with a BlobLoader
     /// we can skip the BlobLoader and just use the underlying Blob
-    Blob(*mut ByteBlobLoader),
+    Blob(&'a NewSource<ByteBlobLoader>),
     /// ReadableByteStreamController
     /// but with a FileLoader
     /// we can skip the FileLoader and just use the underlying File
-    File(*mut FileReader),
-    Bytes(*mut ByteStream),
+    File(&'a NewSource<FileReader>),
+    Bytes(&'a NewSource<ByteStream>),
 }
 
-impl Source {
-    /// Shared borrow of the `Bytes` payload as a [`BackRef`](bun_ptr::BackRef).
-    ///
-    /// The pointer is the JS wrapper's heap allocation returned by
-    /// `ReadableStreamTag__tagged` and is non-null and live while the owning
-    /// `ReadableStream` JSValue is rooted (caller's `Strong`/stack root) — the
-    /// BACKREF outlives-holder invariant. Every `ByteStream` field touched
-    /// through this borrow is `Cell`/`JsCell`-backed, so re-entrant JS that
-    /// re-derives a fresh `&ByteStream` from the wrapper aliases shared-only.
-    ///
-    /// Centralises the per-site raw-pointer deref so call sites are
-    /// unsafe-free; the one audited deref lives in [`bun_ptr::BackRef::get`].
-    #[inline]
-    pub(crate) fn bytes(self) -> Option<bun_ptr::BackRef<ByteStream>> {
-        match self {
-            Source::Bytes(p) => Some(bun_ptr::BackRef::from(
-                NonNull::new(p).expect("Source::Bytes payload is non-null"),
-            )),
-            _ => None,
-        }
-    }
-
-    /// Shared borrow of the `File` payload as a [`BackRef`](bun_ptr::BackRef).
-    ///
-    /// Same invariant as [`bytes`](Self::bytes).
-    #[inline]
-    pub(crate) fn file(self) -> Option<bun_ptr::BackRef<FileReader>> {
-        match self {
-            Source::File(p) => Some(bun_ptr::BackRef::from(
-                NonNull::new(p).expect("Source::File payload is non-null"),
-            )),
-            _ => None,
-        }
-    }
+#[derive(Copy, Clone)]
+enum SourcePtr {
+    JavaScript,
+    Blob(*const NewSource<ByteBlobLoader>),
+    File(*const NewSource<FileReader>),
+    Bytes(*const NewSource<ByteStream>),
 }
 
 // ─── NewSource ───────────────────────────────────────────────────────────────
@@ -786,26 +766,23 @@ pub trait SourceContext: Sized {
     /// `js_${NAME}InternalReadableStreamSource::sink_owner_set_cached`
     fn js_sink_owner_set_cached(this: JSValue, global: &JSGlobalObject, value: JSValue);
 
-    fn on_start(&self) -> streams::Start;
-    fn on_pull(&self, buf: &mut [u8], view: JSValue) -> streams::Result<'_>;
-    fn on_cancel(&self);
-    /// Per-context teardown side-effects (unref pollers, flush pending callbacks,
-    /// release handles). **Must NOT free the enclosing `NewSource<Self>` allocation** —
-    /// that is done by the caller ([`NewSource::decrement_count`]) *after* this
-    /// returns, via `Box::from_raw`, which then runs `Drop` on every field. Freeing
-    /// here would deallocate the storage backing the live `&self` borrow (UAF).
+    fn on_start(self: &NewSource<Self>) -> streams::Start;
+    fn on_pull<'a>(self: &'a NewSource<Self>, buf: &mut [u8], view: JSValue)
+    -> streams::Result<'a>;
+    fn on_cancel(self: &NewSource<Self>);
+    /// Called from `Drop for NewSource`.
     fn deinit_fn(&self) {}
 
     /// The JS wrapper was collected while native refs remain. Runs inside a GC
     /// sweep: no JS. `ByteStream` tells its producer nobody can read it now.
     /// `FileReader` releases its across-read ref.
-    fn wrapper_finalized(&self) {}
+    fn wrapper_finalized(self: &NewSource<Self>) {}
 
     /// `setRefUnrefFn` — default no-op.
     fn set_ref_unref(&self, _enable: bool) {}
 
     /// `drainInternalBuffer` — default returns empty.
-    fn drain_internal_buffer(&self) -> Vec<u8> {
+    fn drain_internal_buffer(self: &NewSource<Self>) -> Vec<u8> {
         Vec::<u8>::default()
     }
 
@@ -816,7 +793,7 @@ pub trait SourceContext: Sized {
 
     /// `toBufferedValue` — default throws "not implemented".
     fn to_buffered_value(
-        &self,
+        self: &NewSource<Self>,
         cx: &bun_jsc::JsThread<'_>,
         _action: streams::BufferActionTag,
     ) -> JsResult<JSValue> {
@@ -824,33 +801,23 @@ pub trait SourceContext: Sized {
     }
 }
 
-// `repr(C)` keeps `context` at offset 0: C++ `wrapped()` returns `*mut NewSource<C>` and
-// [`ReadableStream::from_js`] casts that straight to `*mut C`.
-// With Rust's default repr the field is reordered and the cast reads
-// adjacent fields as the loader, returning empty bodies.
-#[repr(C)]
+#[derive(bun_ptr::CellRefCounted)]
 pub struct NewSource<C: SourceContext> {
     pub context: C,
     pub cancelled: Cell<bool>,
-    /// One ref is the JS wrapper's. The rest: a `FileReader` mid-read, a `ByteStream`'s producer, scoped `RefPtr`s.
-    pub ref_count: Cell<u32>,
+    /// The JS wrapper owns one ref. Every other ref is a [`NativeRef`].
+    ref_count: Cell<u32>,
     /// Upstream producer to notify on cancel/drain/consumer-attach. Replaces
     /// the per-signal fn-ptr + ctx-ptr pairs with one typed handle.
     pub producer: Cell<streams::SourceHandle>,
     /// Reassigned in `start()`.
-    pub global_this: Cell<Option<jsc::GlobalRef>>,
+    pub global_this: Cell<jsc::GlobalRef>,
     /// Back-reference to the owning `JS{Blob,Bytes,File}InternalReadableStreamSource`
     /// wrapper. Starts `Weak` (set in [`Self::to_readable_stream`]), is
-    /// [`JsRef::upgrade`]d to `Strong` in [`Self::increment_count`] while a
-    /// native I/O ref is held (FileReader `io_ref`), and
-    /// [`JsRef::downgrade`]d back to `Weak` in [`Self::decrement_count`] when
-    /// only the wrapper's own ref remains.
+    /// `Strong` while a [`NativeRef`] roots it.
     pub this_jsvalue: JsCell<jsc::JsRef>,
     /// The producer's native ref does not root the wrapper ([`Self::unroot_wrapper`]).
     pub wrapper_unrooted: Cell<bool>,
-    /// R-2: written by context methods (`ByteStream::to_any_blob`,
-    /// `ByteBlobLoader::to_any_blob`) through their parent accessor, so
-    /// interior-mutable.
     pub is_closed: Cell<bool>,
     /// The context of the script that started reading ([`Self::start`]). The stream's
     /// end is not reported to a `Bun.ModuleGraph` that was disposed meanwhile: closing the JS
@@ -860,22 +827,19 @@ pub struct NewSource<C: SourceContext> {
     /// reads from (a file, a child's pipe nobody is reading) is closed with that graph. The same
     /// for a test file under `bun test --isolate`: a read that never ends would keep its buffer,
     /// and with it the file's whole realm, for the rest of the run.
-    pub abort_handle: jsc::AbortHandle,
+    pub abort_handle: jsc::AbortHandleOf<Self>,
 }
 
 jsc::impl_abort_handle_owner!(
     [C: SourceContext] NewSource<C>,
     abort_handle,
-    // A stopping context's stack does not reach the wrapper, which owns this and roots its peers.
-    keep_alive = |this| -> Option<jsc::EnsureStillAlive> {
-        // SAFETY: trait contract — `this` is live.
-        unsafe { (*this).this_jsvalue.try_get() }.map(jsc::EnsureStillAlive)
-    },
     |this, _cause| {
         // SAFETY: trait contract — `this` is live.
         let wrapper = unsafe { (*this).this_jsvalue.get() };
+        // The wrapper owns `this` and roots its peers, and nothing on the stack roots it when a context stops.
+        let keep_alive = wrapper.try_get().map(jsc::EnsureStillAlive);
         // Collected and not swept yet: so are those peers, and the finalizer releases this.
-        if wrapper.try_get().is_none() && !wrapper.is_finalized() {
+        if keep_alive.is_none() && !wrapper.is_finalized() {
             return;
         }
         // SAFETY: as above; `wrapper` is not used again.
@@ -883,20 +847,20 @@ jsc::impl_abort_handle_owner!(
     }
 );
 
-impl<C: SourceContext + Default> Default for NewSource<C> {
-    fn default() -> Self {
-        Self {
-            context: C::default(),
+impl<C: SourceContext> NewSource<C> {
+    pub(crate) fn new(global: &JSGlobalObject, context: C) -> RefPtr<Self> {
+        RefPtr::new(Self {
+            context,
             cancelled: Cell::new(false),
             ref_count: Cell::new(1),
             producer: Cell::new(streams::SourceHandle::None),
-            global_this: Cell::new(None),
+            global_this: Cell::new(global.into()),
             this_jsvalue: JsCell::new(jsc::JsRef::empty()),
             wrapper_unrooted: Cell::new(false),
             is_closed: Cell::new(false),
             reader_context: Cell::new(None),
             abort_handle: jsc::AbortHandle::for_owner::<Self>(),
-        }
+        })
     }
 }
 
@@ -963,28 +927,52 @@ macro_rules! source_context_codegen {
     };
 }
 
-impl<C: SourceContext> bun_ptr::AnyRefCounted for NewSource<C> {
-    #[inline]
-    unsafe fn rc_ref(this: *mut Self) {
-        // SAFETY: caller contract — `this` is live.
-        unsafe { (*this).increment_count() }
-    }
-    #[inline]
-    unsafe fn rc_deref(this: *mut Self) {
-        // SAFETY: forwarded caller contract.
-        unsafe { Self::decrement_count(this) }
-    }
-    #[inline]
-    unsafe fn rc_has_one_ref(this: *const Self) -> bool {
-        // SAFETY: caller contract — `this` is live.
-        unsafe { (*this).ref_count.get() == 1 }
+/// A ref other than the wrapper's. Roots the wrapper (unless `wrapper_unrooted`), which roots `producer` and the sink.
+pub(crate) struct NativeRef<C: SourceContext>(RefPtr<NewSource<C>>);
+
+impl<C: SourceContext> NativeRef<C> {
+    pub(crate) fn new(source: RefPtr<NewSource<C>>) -> Self {
+        // `on_close` reads the wrapper with no JS frame on the stack.
+        if !source.wrapper_unrooted.get() {
+            source.upgrade_wrapper();
+        }
+        Self(source)
     }
 }
 
-// Enforce the layout invariant `from_js`/`Source` rely on.
-const _: () = assert!(core::mem::offset_of!(NewSource<ByteBlobLoader>, context) == 0);
-const _: () = assert!(core::mem::offset_of!(NewSource<ByteStream>, context) == 0);
-const _: () = assert!(core::mem::offset_of!(NewSource<FileReader>, context) == 0);
+impl<C: SourceContext> Clone for NativeRef<C> {
+    fn clone(&self) -> Self {
+        Self::new(self.0.clone())
+    }
+}
+
+impl<C: SourceContext> core::ops::Deref for NativeRef<C> {
+    type Target = NewSource<C>;
+    fn deref(&self) -> &NewSource<C> {
+        &self.0
+    }
+}
+
+impl<C: SourceContext> Drop for NativeRef<C> {
+    fn drop(&mut self) {
+        if self.ref_count.get() == 2 {
+            self.this_jsvalue.with_mut(jsc::JsRef::downgrade);
+        }
+    }
+}
+
+impl<C: SourceContext> core::ops::Deref for NewSource<C> {
+    type Target = C;
+    fn deref(&self) -> &C {
+        &self.context
+    }
+}
+
+impl<C: SourceContext> Drop for NewSource<C> {
+    fn drop(&mut self) {
+        self.context.deinit_fn();
+    }
+}
 
 impl<C: SourceContext> NewSource<C> {
     /// Point the `owner` slot at the GC cell of the peer producing into this
@@ -1006,19 +994,7 @@ impl<C: SourceContext> NewSource<C> {
 
     #[inline]
     pub fn global_this(&self) -> jsc::GlobalRef {
-        self.global_this
-            .get()
-            .expect("NewSource.global_this used before init")
-    }
-
-    /// Inverse of the `*mut Self as *mut C` cast [`ReadableStream::from_js`]
-    /// performs: `ctx` must be that pointer (whole-allocation provenance), not
-    /// one derived from a `&C`/`&mut C` — use the context's
-    /// `impl_field_parent!` accessors for those.
-    #[inline]
-    pub unsafe fn from_context_ptr(ctx: *mut C) -> *mut Self {
-        // SAFETY: caller contract.
-        unsafe { bun_core::from_field_ptr!(Self, context, ctx) }
+        self.global_this.get()
     }
 
     pub fn update_ref(&self, enable: bool) {
@@ -1030,7 +1006,7 @@ impl<C: SourceContext> NewSource<C> {
             return;
         }
         self.cancelled.set(true);
-        self.context.on_cancel();
+        C::on_cancel(self);
         let mut p = self.producer.replace(streams::SourceHandle::None);
         p.close(None);
     }
@@ -1061,7 +1037,7 @@ impl<C: SourceContext> NewSource<C> {
         Bun__NativeStreamSourceAdapter__onClose(global_this, adapter);
     }
 
-    /// A stream that [`ReadableStream::lock_native`] locked has no reader or controller, so its source ends it: errored with `err`, else closed.
+    /// A stream that [`ReadableStream::try_lock_native`] locked has no reader or controller, so its source ends it: errored with `err`, else closed.
     pub fn end_locked_stream(&self, err: Option<&streams::StreamError>) {
         if !self.is_reader_live() {
             return;
@@ -1078,22 +1054,10 @@ impl<C: SourceContext> NewSource<C> {
         ));
     }
 
-    pub fn increment_count(&self) {
-        self.ref_count.set(self.ref_count.get() + 1);
-        // A ref beyond the JS wrapper's own is held (in practice a FileReader
-        // `io_ref`). Root the wrapper so
-        // `on_close`, reached from `on_reader_done` off the event loop with
-        // no JS frame on the stack, never reads a dead-but-unswept cell.
-        if !self.wrapper_unrooted.get() {
-            self.upgrade_wrapper();
-        }
-    }
-
     fn upgrade_wrapper(&self) {
-        if let Some(global) = self.global_this.get().as_deref() {
-            if self.this_jsvalue.get().is_not_empty() {
-                self.this_jsvalue.with_mut(|r| r.upgrade(global));
-            }
+        if self.this_jsvalue.get().is_not_empty() {
+            let global = &*self.global_this();
+            self.this_jsvalue.with_mut(|r| r.upgrade(global));
         }
     }
 
@@ -1109,45 +1073,6 @@ impl<C: SourceContext> NewSource<C> {
         self.wrapper_unrooted.set(false);
         if self.ref_count.get() > 1 {
             self.upgrade_wrapper();
-        }
-    }
-
-    /// Release one reference. If the count hits zero, runs context teardown and
-    /// **frees the allocation**.
-    ///
-    /// Takes a raw pointer (not `&mut self`) because the zero-refcount path
-    /// deallocates `*this`; holding a live `&mut Self` across that drop would be
-    /// a dangling-reference UAF (Stacked Borrows: protected tag on freed memory).
-    ///
-    /// SAFETY: `this` must point at a live `NewSource<C>` produced by
-    /// [`RefPtr::new`]. Caller must not dereference `this`
-    /// — nor any interior pointer such as `&context` — after this returns.
-    pub unsafe fn decrement_count(this: *mut Self) {
-        // SAFETY: caller contract — `this` is live for the duration of this block.
-        let remaining = unsafe {
-            let r = &(*this).ref_count;
-            #[cfg(debug_assertions)]
-            if r.get() == 0 {
-                panic!("Attempted to decrement ref count below zero");
-            }
-            r.set(r.get() - 1);
-            r.get()
-        };
-        if remaining == 1 {
-            // Only the JS wrapper's own ref remains: drop the Strong root so
-            // the wrapper becomes collectable again.
-            // SAFETY: caller contract — `this` is live while remaining > 0.
-            unsafe { (*this).this_jsvalue.with_mut(jsc::JsRef::downgrade) };
-        }
-        if remaining == 0 {
-            // SAFETY: still live; run side-effect teardown while fields are valid.
-            unsafe {
-                (*this).context.deinit_fn();
-            }
-            // SAFETY: `this` originated from `RefPtr::new`. No
-            // `&mut` borrow of `*this` is live at this point — reclaim and drop,
-            // which runs `Drop` on `context` and all other fields, then frees.
-            drop(unsafe { bun_core::heap::take(this) });
         }
     }
 
@@ -1172,11 +1097,6 @@ impl<C: SourceContext> NewSource<C> {
     pub fn memory_cost(&self) -> usize {
         self.context.memory_cost_fn()
     }
-
-    // Teardown is folded into [`Self::decrement_count`]'s
-    // zero-refcount path. A `&mut self` deinit here would free the storage
-    // backing the live `self` borrow (dangling UAF), so the drop is performed
-    // there via raw `*mut Self` instead.
 }
 
 // ─── codegen-facing inherent methods ─────────────────────────────────────────
@@ -1200,16 +1120,16 @@ impl<C: SourceContext> NewSource<C> {
         let Some(mut buffer) = view.as_array_buffer(global_this) else {
             return Ok(JSValue::UNDEFINED);
         };
-        let result = self.context.on_pull(buffer.slice_mut(), view);
+        let result = C::on_pull(self, buffer.slice_mut(), view);
         Self::process_result(this_value.to_js(), &cx, flags.to_js(), result)
     }
 
     pub fn start(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let cx = cx.js_thread();
         let global_this = cx.global();
-        self.global_this.set(Some(global_this.into()));
+        self.global_this.set(global_this.into());
         self.reader_context.set(Some(cx.context().id()));
-        match self.context.on_start() {
+        match C::on_start(self) {
             streams::Start::Empty => Ok(JSValue::js_number(0.0)),
             streams::Start::Ready => Ok(JSValue::js_number(16384.0)),
             streams::Start::ChunkSize(size) => Ok(JSValue::js_number(size as f64)),
@@ -1259,12 +1179,12 @@ impl<C: SourceContext> NewSource<C> {
     pub fn finalize(&self) {
         // The wrapper's ref, released after this, keeps the count > 0 across the refs this drops.
         if self.ref_count.get() > 1 {
-            self.context.wrapper_finalized();
+            C::wrapper_finalized(self);
         }
     }
 
-    pub fn drain(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let list = self.context.drain_internal_buffer();
+    pub fn drain_from_js(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let list = C::drain_internal_buffer(self);
         if list.len() > 0 {
             return jsc::ArrayBuffer::from_default_allocator(
                 cx.global(),
@@ -1282,7 +1202,7 @@ impl<C: SourceContext> NewSource<C> {
         cx: &mut JsScope<'_>,
         action: streams::BufferActionTag,
     ) -> JsResult<JSValue> {
-        self.context.to_buffered_value(&cx.js_thread(), action)
+        C::to_buffered_value(self, &cx.js_thread(), action)
     }
 
     pub fn text(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {

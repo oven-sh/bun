@@ -1,4 +1,6 @@
+import { isDebug } from "harness";
 import zlib from "node:zlib";
+import { inflateSlowly } from "../zlib-golden/read";
 import { describe as describeInflated, inflate } from "./inflate";
 import { lastBytes, replay } from "./replay";
 
@@ -180,12 +182,13 @@ replay<Input>("deflate", 169, async (it, [program, bytes], check) => {
   const windowBits = { DeflateRaw: -15, Deflate: 15, Gzip: 31 }[it.format];
   const expected = [describeInflated(input, output.length)];
   await inflate({ windowBits, expected, ways: [0, ...(it.ways ?? [])] }, [dictionary, output], check);
-  if (it.format !== "Deflate") {
-    // Only a zlib header makes the window binding.
-    const options = { ...(dictionary.length && { dictionary }), finishFlush: zlib.constants.Z_SYNC_FLUSH };
-    const header = zlib.deflateSync("", { ...options, windowBits: it.options.windowBits }).subarray(0, -5);
-    const blocks = it.format === "Gzip" ? output.subarray(10, -8) : output;
-    check(zlib.inflateSync(Buffer.concat([header, blocks]), options).length, input.length, "window");
+  // Debug builds check it themselves.
+  if (it.options.windowBits! < 15 && !isDebug) {
+    const blocks = output.subarray(
+      ...{ DeflateRaw: [0], Deflate: [output[1] & 32 ? 6 : 2, -4], Gzip: [10, -8] }[it.format],
+    );
+    const window = 1 << Math.max(it.options.windowBits!, 9);
+    check(inflateSlowly(blocks, input.length, window, dictionary).equals(input), true, "window");
   }
   return [describe(output, it.format)];
 });

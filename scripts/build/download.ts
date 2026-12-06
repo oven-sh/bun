@@ -168,18 +168,13 @@ export const downloadRetry: RetryPolicy = {
  * Checks `prefetchDir/by-url/` first — on a CI image with a warm prefetch
  * cache the network is never touched for matching URLs.
  *
- * @param logPrefix Unused: under ninja, stream.ts already prefixes every line
- *   with the dep name.
  * @param retry Tests pass a schedule with no backoff to drive the full
  *   attempt count without sleeping through it.
  */
 export async function downloadWithRetry(
   url: string,
   dest: string,
-  logPrefix: string,
   retry: RetryPolicy = downloadRetry,
-  /** Gives the whole download up when it fires (an `AbortSignal.timeout`): for a caller that has a fallback. */
-  signal?: AbortSignal,
   /** What the file must hash to (lowercase hex). Other bytes never land at `dest`. */
   sha256?: string,
 ): Promise<void> {
@@ -213,7 +208,7 @@ export async function downloadWithRetry(
 
     const tmpPath = `${dest}.${process.pid}.partial`;
     try {
-      const res = await fetch(url, { headers: { "User-Agent": "bun-build-system" }, ...(signal ? { signal } : {}) });
+      const res = await fetch(url, { headers: { "User-Agent": "bun-build-system" } });
       if (!res.ok || res.body === null) {
         lastError = new BuildError(`HTTP ${res.status} ${res.statusText} for ${url}`);
         // 4xx is deterministic (bad URL, missing artifact) and won't succeed
@@ -314,11 +309,8 @@ export function prebuiltIsCurrent(tree: string, identity: string, sha256: string
  * have one: `<repo>-<commit>/`).
  *
  * `-m` sets extracted mtimes to NOW instead of the archive's stored mtimes.
- * This is CRITICAL for correct incremental builds: tarballs store commit-time
- * mtimes (e.g. 2023), so re-fetching at a new commit gives headers 2024-ish
- * mtimes — older than any .o we built yesterday. Downstream ninja staleness
- * checks miss the change entirely. With -m, everything extracted is "now",
- * so any .o built BEFORE this extraction is correctly stale.
+ * The build tells a changed file by its mtime and size, and two archives can
+ * store the same ones for different bytes.
  *
  * @param stripComponents How many top-level dirs to strip. 1 for github
  *   archives. 0 for tarballs that are already flat (e.g. prebuilt WebKit
@@ -415,7 +407,7 @@ function prebuiltDownloadError(name: string, url: string, cause: unknown): Error
  *
  * Generic mechanism for the `{ kind: "prebuilt" }` Source variant. Download a
  * tarball with pre-compiled libraries, extract to `dest/`, write `.identity`
- * stamp. On next fetch, if stamp matches, skip download (restat prunes).
+ * stamp. On next fetch, if stamp matches, skip download.
  *
  * Tarball layout assumption: single top-level directory. We extract to a
  * staging dir, hoist the single child into `dest/`. Matches GitHub release
@@ -442,8 +434,7 @@ export async function fetchPrebuilt(
 
   // ─── Short-circuit: already at this identity? ───
   if (prebuiltIsCurrent(dest, identity, sha256)) {
-    console.log(`up to date`);
-    return; // restat no-op
+    return;
   }
   if (existsSync(stampPath)) {
     const existing = readFileSync(stampPath, "utf8").trim();
@@ -469,7 +460,7 @@ export async function fetchPrebuilt(
   await mkdir(destParent, { recursive: true });
   const tarballPath = `${dest}${suffix}.tar.gz`;
   try {
-    await downloadWithRetry(url, tarballPath, name, downloadRetry, undefined, sha256);
+    await downloadWithRetry(url, tarballPath, downloadRetry, sha256);
   } catch (err) {
     throw prebuiltDownloadError(name, url, err);
   }

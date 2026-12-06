@@ -10,9 +10,10 @@ import z3
 from z3 import And, BitVec, BitVecVal, Bool, If, Implies, Not, Or, UGE, UGT, ULE, ULT
 
 from .. import memory
-from ..build import witness_index
+from ..build import head, witness_index
 from ..contract import Contract
 from ..engine import NoProof
+from ..proved import serial
 from ..values import Value, formula, known, variables
 from .engine import Kernel
 from .memory import SIZE_MAX, Bytes, Cells, Hostile, Pointer, Region, word
@@ -48,7 +49,7 @@ class Borrowed(Hostile):
         row = (
             table.row(state, start)
             if hasattr(table, "at")
-            else BitVec(f"{table.name}[#{start.get_id()}]", 8 * table.row_size)
+            else BitVec(f"{table.name}[{serial(start)}]", 8 * table.row_size)
         )
         state.assume(table.invariant(row, start))
         return (Value.of(row) + Value.zero(size))[within : within + size]
@@ -282,7 +283,7 @@ class World:
     def function(self, file, name, declaration=""):
         functions = (self.module.function(it) for it in self.module.bodies)
         functions = [it for it in functions if it.location and str(it.location[0]).endswith(file)]
-        line = lambda it: it.location[0].read_text().split("\n")[it.location[1] - 1 :][:3]
+        line = lambda it: head(it.location[0].read_text().split("\n"), it.location[1])
         [found] = [it for it in functions if re.fullmatch(name, it.source_name) and declaration in "".join(line(it))]
         return found
 

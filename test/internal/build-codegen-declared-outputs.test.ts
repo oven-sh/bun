@@ -3,13 +3,8 @@
  * script writes, the Generated*.h headers included, not only the .cpp files
  * that get compiled.
  *
- * Compiles only order-depend on codegen; the compiler's depfile is what rebuilds
- * a TU when a generated header changes, and within one build ninja re-checks a
- * depfile entry after the step that writes it only if the entry is a declared
- * output of that step. A header no edge declares is stat'd once at startup, so
- * a TU including one (BunObject.cpp includes GeneratedBunObject.h) was
- * recompiled by the build AFTER the one that regenerated the header, and the
- * first build linked the stale object against the fresh generated code.
+ * A file that no edge declares is not written again when it goes missing, and
+ * a depfile that names it does not lead the build to the step that writes it.
  *
  * The step is checked twice: what its emitter declares, and what its script
  * writes when run for real into a scratch dir.
@@ -17,12 +12,11 @@
 import { describe, expect, test } from "bun:test";
 import { bunExe, bunRun, tempDir } from "harness";
 import { readdirSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { resolve } from "node:path";
 
 import { emitBindgen, registerCodegenRules, type CodegenOutputs } from "../../scripts/build/codegen.ts";
-import { registerDirStamps } from "../../scripts/build/compile.ts";
 import { resolveConfig, type Config, type Toolchain } from "../../scripts/build/config.ts";
-import { Ninja } from "../../scripts/build/ninja.ts";
+import { Graph } from "../../scripts/build/graph.ts";
 import { quote } from "../../scripts/build/shell.ts";
 import type { Sources } from "../../scripts/glob-sources.ts";
 
@@ -65,9 +59,8 @@ function mockToolchain(): Toolchain {
 
 interface Configured {
   cfg: Config;
-  n: Ninja;
+  n: Graph;
   o: CodegenOutputs;
-  dirStamp: string;
 }
 
 /**
@@ -81,8 +74,7 @@ function configure(buildDir: string): Configured {
     { os: "linux", arch: "x64", abi: "gnu", buildType: "Debug", buildDir, linuxSysroot: buildDir },
     mockToolchain(),
   );
-  const n = new Ninja({ buildDir });
-  registerDirStamps(n, cfg);
+  const n = new Graph({ buildDir });
   registerCodegenRules(n, cfg);
   const o: CodegenOutputs = {
     all: [],
@@ -97,7 +89,7 @@ function configure(buildDir: string): Configured {
     bundledHelpers: resolve(cfg.codegenDir, "runtime.out.js"),
     rootInstall: resolve(buildDir, "stamps", "install.stamp"),
   };
-  return { cfg, n, o, dirStamp: resolve(cfg.codegenDir, ".dir") };
+  return { cfg, n, o };
 }
 
 /** Just the lists the emitter under test reads; it never looks at the rest of `Sources`. */
@@ -105,34 +97,13 @@ function sourceLists(lists: Partial<Sources>): Sources {
   return lists as Sources;
 }
 
-/**
- * The outputs of the `build` line in `n` that produces `output`, spelled as in
- * build.ninja (buildDir-relative), sorted. Ninja.build() also declares every
- * build-dir output under its absolute path (so depfile entries resolve to the
- * edge); those aliases are checked to be exactly the relative set and dropped.
- */
-function edgeOutputs(n: Ninja, output: string): string[] {
-  const lines = n
-    .toString()
-    .replace(/ \$\n +/g, " ")
-    .split("\n");
-  for (const line of lines) {
-    if (!line.startsWith("build ")) continue;
-    const outputs = line
-      .slice("build ".length, line.search(/(?<!\$): /))
-      .split(/(?<!\$) /)
-      .filter(token => token !== "|");
-    if (!outputs.includes(n.rel(output))) continue;
-    const unescaped = outputs.map(o => o.replaceAll("$:", ":"));
-    const relative = unescaped.filter(o => !isAbsolute(o)).sort();
-    const aliases = unescaped.filter(o => isAbsolute(o)).sort();
-    expect(aliases).toEqual(relative.map(o => resolve(n.buildDir, o)).sort());
-    return relative;
-  }
-  throw new Error(`no build edge produces ${output}`);
+/** The outputs of the edge in `n` that produces `output`, from the build directory, sorted. */
+function edgeOutputs(n: Graph, output: string): string[] {
+  const edge = n.target(output);
+  return [...edge.outputs, ...edge.implicitOutputs].map(path => n.rel(path)).sort();
 }
 
-/** `names` in the codegen dir, spelled as in build.ninja, sorted. */
+/** `names` in the codegen dir, from the build directory, sorted. */
 function inCodegenDir({ cfg, n }: Configured, names: string[]): string[] {
   return names.map(name => n.rel(resolve(cfg.codegenDir, name))).sort();
 }
@@ -160,13 +131,13 @@ describe("emitBindgen", () => {
   test("declares a .cpp and a .h per .bind.ts, the tables, a .rs per crate and the .d.ts, on one edge", () => {
     using dir = tempDir("build-codegen-bindgen", {});
     const c = configure(String(dir));
-    const { cfg, n, o, dirStamp } = c;
+    const { cfg, n, o } = c;
     const bindgen = [
       resolve(cfg.cwd, "src", "runtime", "node", "node_os.bind.ts"),
       resolve(cfg.cwd, "src", "jsc", "fmt_jsc.bind.ts"),
     ];
 
-    emitBindgen({ n, cfg, sources: sourceLists({ bindgen, bindgenCodegen: [] }), o, dirStamp });
+    emitBindgen({ n, cfg, sources: sourceLists({ bindgen, bindgenCodegen: [] }), o });
 
     const inDir = (name: string) => resolve(cfg.codegenDir, name);
     const cpp = ["GeneratedFmtJsc.cpp", "GeneratedNodeOs.cpp"].map(inDir);
@@ -192,18 +163,15 @@ describe("emitBindgen", () => {
     async () => {
       using dir = tempDir("build-codegen-bindgen-generate", {});
       const c = configure(String(dir));
-      const { cfg, n, o, dirStamp } = c;
+      const { cfg, n, o } = c;
       const bindgen = repoBindFiles(cfg);
       expect(bindgen).not.toBeEmpty();
 
-      emitBindgen({ n, cfg, sources: sourceLists({ bindgen, bindgenCodegen: [] }), o, dirStamp });
+      emitBindgen({ n, cfg, sources: sourceLists({ bindgen, bindgenCodegen: [] }), o });
 
       const script = resolve(cfg.cwd, "src", "codegen", "bindgen.ts");
       const typesDir = resolve(String(dir), "types");
-      const schemas = n
-        .toString()
-        .replaceAll("$:", ":")
-        .match(/--(sources|types-only)=[^\s'"]*/g)!;
+      const schemas = n.edges.flatMap(edge => edge.vars.args.match(/--(sources|types-only)=[^\s'"]*/g) ?? []);
       expect(
         await bunRun([
           "run",

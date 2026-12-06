@@ -307,11 +307,17 @@ export const calls: Record<string, string[]> = {
   "native:Bindgen:pack_command.bind.ts:readTarball": [
     `import { readTarball } from "bun:internal-for-testing";\n${temporary}\nawait Bun.write(folder + "/a.tgz", await new Bun.Archive({ "package/package.json": "{}" }, { compress: "gzip" }).bytes());\nreadTarball(folder + "/a.tgz")`,
   ],
+  "native:Bindgen:node_tls_binding.bind.ts:getDefaultCA": [
+    'import { getCACertificates, setDefaultCACertificates } from "node:tls";\nsetDefaultCACertificates(getCACertificates("default"));\ngetCACertificates("default")',
+  ],
   "native:NewCppFunction:NodeTLS.cpp:getBundledRootCertificates": [
     'import { getCACertificates } from "node:tls";\nconst list = getCACertificates("bundled");\nlist',
   ],
   "native:NewCppFunction:NodeTLS.cpp:getExtraCACertificates": [
     'import { getCACertificates } from "node:tls";\nconst list = getCACertificates("extra");\nlist',
+  ],
+  "native:NewCppFunction:NodeTLS.cpp:getOpenSSLDefaultCertificates": [
+    'import { getCACertificates } from "node:tls";\nconst list = getCACertificates("default");\nlist',
   ],
   "native:NewCppFunction:NodeTLS.cpp:getSystemCACertificates": [
     'import { getCACertificates } from "node:tls";\nconst list = getCACertificates("system");\nlist',
@@ -636,6 +642,7 @@ export const notCalled: Record<string, string> = {
   "native:Bindgen:ffi.bind.ts:openLibrary": ofOneModule("bun:ffi"),
   "native:Bindgen:ffi.bind.ts:printSource": ofOneModule("bun:ffi"),
   "native:Bindgen:node_fs_binding.bind.ts:binding": ofOneModule("internal/fs/binding"),
+  "native:Bindgen:node_tls_binding.bind.ts:getDefaultCACertificateTypes": ofOneModule("node:tls"),
   "native:Bindgen:node_util_binding.bind.ts:diffNumbers": ofOneModule("internal/util/diff"),
   "native:Bindgen:node_util_binding.bind.ts:extractedSplitNewLinesFastPathStringsOnly":
     ofOneModule("internal/util/inspect"),
@@ -648,6 +655,7 @@ export const notCalled: Record<string, string> = {
     "native code hands it to a function of builtins/stdio, which hands it to nobody",
   "native:NewCppFunction:NodeTLS.cpp:parseCACertificates": ofOneModule("node:tls"),
   "native:NewCppFunction:UtilInspect.cpp:jsFunctionGetOwnNonIndexProperties": ofOneModule("internal/util/inspect"),
+  "%ZipIndex%.prototype.names": ofOneModule("internal/zip"),
   "%NpmJscNpmManifestTestHelpers%.parseManifest": "it reads a manifest that `bun install` has stored",
   "node:module.findSourceMap": "it answers undefined for every file that was tried",
   "Bun.secrets.delete": "it writes to the store of secrets of the operating system",

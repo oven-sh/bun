@@ -28,7 +28,7 @@ use js_ast::OpCode as Op;
 // The 25+ per-variant `e_*` helpers are private; only `visit_expr` /
 // `visit_expr_as` are surfaced.
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
     // PERF(port:noalias): `e: &mut Expr` is lowered to a `noalias` LLVM param, so reads
     // through `e` can be cached in registers across child recursion. The by-value
     // `Expr -> Expr` shape moved 24B in + 24B out per frame; the in-place form moves 8B
@@ -265,7 +265,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 p.commonjs_module_exports_assigned_deoptimized = true;
             }
 
-            p.record_assignment(result.r#ref);
+            Self::record_assignment(&mut p.symbols, result.r#ref);
         }
 
         let mut original_name: Option<&[u8]> = None;
@@ -648,9 +648,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // Visit the interpolation values before the macro dispatch below: its
         // early-return paths (dead code, macros disabled, node_modules, macro
         // failure) replace the whole expression without visiting the parts,
-        // which would leave the scopes recorded during the parse pass for any
-        // arrows/functions inside them unconsumed and trip "Scope mismatch
-        // while visiting" on the next scope push. Mirrors e_call, which visits
+        // whose scopes have to be entered. Mirrors e_call, which visits
         // its arguments before macro handling.
         // `Template.parts` is arena-owned.
         for part in e_.parts_mut().iter_mut() {
@@ -1169,9 +1167,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 r,
                 format_args!(
                     "Cannot assign to property on import \"{}\"",
-                    // `original_name: StoreStr` has a safe `Deref<Target=[u8]>`.
                     BStr::new(
-                        &*p.symbols[e_
+                        p.symbols[e_
                             .target
                             .data
                             .e_identifier()
@@ -1632,7 +1629,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 .original_name;
                             e2.right = p.maybe_keep_expr_symbol_name(
                                 e2.right,
-                                name.slice(),
+                                name,
                                 was_anonymous_named_expr,
                             );
                         }
@@ -1781,7 +1778,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             .original_name;
                         property.initializer = Some(p.maybe_keep_expr_symbol_name(
                             property.initializer.expect("unreachable"),
-                            name.slice(),
+                            name,
                             was_anonymous_named_expr,
                         ));
                     }
@@ -1894,10 +1891,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 // https://github.com/tc39/ecma262/issues/2062.
                 if e_.optional_chain.is_none()
                     && target_was_identifier_before_visit
-                    && p.symbols[ident.ref_.inner_index() as usize]
-                        .original_name
-                        .slice()
-                        == b"eval"
+                    && p.symbols[ident.ref_.inner_index() as usize].original_name == b"eval"
                 {
                     e_.kind = E::CallKind::DirectEval;
 
@@ -1909,13 +1903,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         p.record_usage(p.exports_ref);
                     }
 
-                    // Walk `Scope.parent` (`Option<StoreRef<Scope>>`) via the safe
-                    // arena back-pointer.
-                    let mut scope_iter: Option<js_ast::StoreRef<js_ast::Scope>> =
-                        Some(p.current_scope);
-                    while let Some(mut scope) = scope_iter {
+                    if p.options.bundle {
+                        p.scope_contains_direct_eval
+                            .resize(p.visit_scope_count as usize, false);
+                    }
+                    for scope in p.outer_scopes.iter_mut().chain([&mut p.current_scope]) {
                         scope.contains_direct_eval = true;
-                        scope_iter = scope.parent;
+                        let index = scope.visit_span[0] as usize;
+                        if let Some(flag) = p.scope_contains_direct_eval.get_mut(index) {
+                            *flag = true;
+                        }
                     }
 
                     // TODO: Log a build note for this like esbuild does
@@ -2331,8 +2328,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let Ok(macro_result) = p.call_macro(macro_ref_data.import_record_id, expr, name)
                 else {
                     if p.log().msgs.len() == start_error_count {
-                        p.log()
-                            .add_error(Some(p.source), expr.loc, b"macro threw exception");
+                        p.log().add_error(
+                            Some(p.source),
+                            expr.loc,
+                            b"This macro threw an exception",
+                        );
                     }
                     return;
                 };
@@ -2357,16 +2357,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         {
             'try_record_hook: {
                 let original_name: &[u8] = match &e_.target.data {
-                    Data::EIdentifier(id) => p.symbols[id.ref_.inner_index() as usize]
-                        .original_name
-                        .slice(),
-                    Data::EImportIdentifier(id) => p.symbols[id.ref_.inner_index() as usize]
-                        .original_name
-                        .slice(),
-                    Data::ECommonjsExportIdentifier(id) => p.symbols
-                        [id.ref_.inner_index() as usize]
-                        .original_name
-                        .slice(),
+                    Data::EIdentifier(id) => {
+                        p.symbols[id.ref_.inner_index() as usize].original_name
+                    }
+                    Data::EImportIdentifier(id) => {
+                        p.symbols[id.ref_.inner_index() as usize].original_name
+                    }
+                    Data::ECommonjsExportIdentifier(id) => {
+                        p.symbols[id.ref_.inner_index() as usize].original_name
+                    }
                     Data::EDot(dot) => dot.name.slice(),
                     _ => break 'try_record_hook,
                 };
@@ -2393,9 +2392,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     // Also check for `React.useState(...)`
                     if let Data::EDot(dot) = &e_.target.data {
                         if let Data::EImportIdentifier(id) = &dot.target.data {
-                            let name = p.symbols[id.ref_.inner_index() as usize]
-                                .original_name
-                                .slice();
+                            let name = p.symbols[id.ref_.inner_index() as usize].original_name;
                             break 'check_for_usestate name == b"React";
                         }
                     }
@@ -2563,7 +2560,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let dupe: &'a mut [Stmt] = p.arena.alloc_slice_copy(e_.body.stmts.slice());
         let rc_candidate = p.enter_react_compiler_candidate(
             false,
-            p.current_scope().parent == Some(p.module_scope),
+            p.outer_scopes.len() == 1,
             e_.has_react_hooks_suppression,
             e_.args.slice(),
             e_.has_rest_arg,
@@ -2714,13 +2711,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if p.options.features.minify_syntax
             && p.options.bundle
             && !p.options.features.minify_keep_names
-            // SAFETY: current_scope is a live arena ptr while the parser exists.
-            && !p.current_scope().contains_direct_eval
+            && !p.current_scope.contains_direct_eval
             && e_.func.name.is_some()
             && !e_.func.name.unwrap().ref_.is_empty()
-            && p.symbols[e_.func.name.unwrap().ref_.inner_index() as usize]
-                .use_count_estimate
-                == 0
+            && p.symbols[e_.func.name.unwrap().ref_.inner_index() as usize].use_count_estimate == 0
         {
             e_.func.name = None;
         }
@@ -2743,10 +2737,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if let Some(name) = e_.func.name {
             final_expr = p.keep_expr_symbol_name(
                 final_expr,
-                // SAFETY: original_name is arena-owned, valid for 'a.
-                p.symbols[name.ref_.inner_index() as usize]
-                    .original_name
-                    .slice(),
+                p.symbols[name.ref_.inner_index() as usize].original_name,
             );
             replaced = true;
         }
@@ -2800,13 +2791,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if p.options.features.minify_syntax
             && p.options.bundle
             && !p.options.features.minify_keep_names
-            // SAFETY: current_scope is a live arena ptr while the parser exists.
-            && !p.current_scope().contains_direct_eval
+            && !p.current_scope.contains_direct_eval
             && e_.class_name.is_some()
             && !e_.class_name.unwrap().ref_.is_empty()
-            && p.symbols[e_.class_name.unwrap().ref_.inner_index() as usize]
-                .use_count_estimate
-                == 0
+            && p.symbols[e_.class_name.unwrap().ref_.inner_index() as usize].use_count_estimate == 0
         {
             e_.class_name = None;
         }

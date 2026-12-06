@@ -12,10 +12,14 @@ workspace = true
 [dependencies]
 thiserror.workspace = true
 bun_tar.workspace = true
+bun_zip.workspace = true
+bun_zlib.workspace = true
 bun_core.workspace = true
 bun_alloc.workspace = true
 bun_errno.workspace = true
 bun_collections.workspace = true
+bun_deflate.workspace = true
 bun_paths.workspace = true
 bun_sys.workspace = true
+bun_threading.workspace = true
 bun_wyhash.workspace = true

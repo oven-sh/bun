@@ -1,5 +1,6 @@
-//! Extracts tar archives to disk. The format itself is `bun_tar`'s.
+//! Moves archives to and from the disk. The formats themselves are `bun_tar`'s and `bun_zip`'s.
 #![warn(unused_must_use)]
+// `#[optimize(size)]` is for what is large, and not where the time goes.
 
 use bun_alloc::AllocError;
 use bun_collections::StringArrayHashMap;
@@ -11,10 +12,15 @@ use bun_sys::beneath::{self, Symlinks};
 use bun_sys::{self, Fd, FdExt, File};
 use bun_wyhash::hash;
 
+mod crew;
 pub mod error;
-pub use error::{Error, ReadDataError, Result};
+pub use error::{Error, Failure, ReadDataError, Result};
+pub mod extract;
+pub mod input;
 mod npm_path;
 pub use npm_path::{normalize_npm_entry_path, npm_entry_destination};
+pub mod pack;
+pub mod zip;
 
 pub use bun_tar as tar;
 use bun_tar::{Dialect, Entry, Event, MemoryDecoder, Options};
@@ -53,21 +59,21 @@ pub fn open_memory(bytes: &[u8], dialect: Dialect) -> bun_tar::Result<MemoryDeco
     MemoryDecoder::new(bytes, Options::for_host(dialect))
 }
 
-/// Writes the contents of the current entry to `file`, then closes it.
-// Closing asynchronously gains nothing on Windows and can make NtSetInformationFile fail.
-pub fn read_data_into_file(
+/// Writes the contents of the current entry to `file`.
+fn read_data_into(
     reader: &mut MemoryDecoder<'_>,
     file: File,
     strategy: &mut WriteStrategy,
-) -> Result<(), ReadDataError> {
+) -> Result<File, ReadDataError> {
     let mut writer = EntryWriter::new(file);
     loop {
         match reader.next()? {
             Event::Data { offset, bytes } => writer.write(strategy, offset, bytes)?,
-            Event::EndOfEntry { size } => return Ok(writer.finish(size)?),
-            Event::NeedInput | Event::Entry(_) | Event::EndOfArchive => return Ok(()),
+            Event::EndOfEntry { size } => break writer.finish(size)?,
+            Event::NeedInput | Event::Entry(_) | Event::EndOfArchive => break,
         }
     }
+    Ok(writer.file)
 }
 
 fn log_archive_error(path: &[OSPathChar], err: impl core::fmt::Display) {
@@ -202,12 +208,8 @@ const MAX_OS_PATH: usize = if cfg!(windows) {
     MAX_PATH_BYTES
 };
 
-/// Where the entry `name` is extracted. Both slashes separate, and `..` stops at the destination. Empty for an entry to skip, `None` for a name that is too long.
-pub fn entry_destination(name: &[OSPathChar]) -> Option<OSPath> {
-    destination_keeping(b'/', name)
-}
-
-fn destination_keeping(trailing_sep: u8, name: &[OSPathChar]) -> Option<OSPath> {
+/// Where the entry `name` of a package is extracted. Both slashes separate, and `..` stops at the destination. Empty for an entry to skip, as on Windows one that has a root, and `None` for a name that is too long.
+pub fn unrooted_entry_destination(name: &[OSPathChar]) -> Option<OSPath> {
     if name.len() >= MAX_OS_PATH {
         return None;
     }
@@ -222,15 +224,9 @@ fn destination_keeping(trailing_sep: u8, name: &[OSPathChar]) -> Option<OSPath> 
             path.clear();
         }
     }
-    if name.last() == Some(&(trailing_sep as OSPathChar)) {
+    if name.last() == Some(&(SEP as OSPathChar)) {
         path.push_trailing_sep();
     }
-    Some(path)
-}
-
-/// [`entry_destination`], but on Windows a name that has a root is skipped.
-pub fn unrooted_entry_destination(name: &[OSPathChar]) -> Option<OSPath> {
-    let mut path = destination_keeping(SEP, name)?;
     if cfg!(windows) && !bun_paths::root(name).is_empty() {
         path.clear();
     }
@@ -332,7 +328,7 @@ pub fn create_deferred_symlinks(dir_fd: Fd, symlinks: &[DeferredSymlink], log: b
     for symlink in symlinks {
         let (target, path) = (symlink.target.as_zstr(), symlink.path.as_bytes());
         let is_safe = |path: &[u8]| is_symlink_target_safe(path, target.as_bytes());
-        match beneath::symlinkat_where_safe(target, dir_fd, path, is_safe) {
+        match beneath::symlinkat_where_safe(target, dir_fd, path, &is_safe) {
             Ok(()) => created += 1,
             Err(_) => {
                 if log {
@@ -712,9 +708,7 @@ impl Archiver {
                                 }
                             }
                         }
-                        if let Err(err) =
-                            read_data_into_file(&mut reader, output, &mut write_strategy)
-                        {
+                        if let Err(err) = read_data_into(&mut reader, output, &mut write_strategy) {
                             if options.log {
                                 log_archive_error(path_slice, err);
                             }

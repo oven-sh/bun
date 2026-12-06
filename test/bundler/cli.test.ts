@@ -554,7 +554,7 @@ test("exits with the build error when a build fails while the IO pool is still r
     stderr: "pipe",
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  expect(normalizeBunSnapshot(stderr, dir)).toBe('error: ModuleNotFound resolving "./missing.ts" (entry point)');
+  expect(normalizeBunSnapshot(stderr, dir)).toBe('error: Could not find the entry point "./missing.ts"');
   expect(exitCode).toBe(1);
 });
 

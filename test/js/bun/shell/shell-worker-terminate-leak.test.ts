@@ -292,7 +292,7 @@ test.skipIf(!isASAN || isWindows)(
 test.skipIf(!isLinux)(
   "worker.terminate() kills a live Bun.$ subprocess",
   async () => {
-    // The interpreter teardown SIGKILLs the child the same way Cmd::deinit
+    // The interpreter teardown SIGKILLs the child the same way SubprocExec::drop
     // does for a live child. Nothing reaps it afterwards (the watcher was
     // detached), so "killed" shows as zombie or gone, read from /proc.
     using dir = tempDir("shell-worker-terminate-kill", {

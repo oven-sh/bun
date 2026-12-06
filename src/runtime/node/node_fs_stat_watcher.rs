@@ -354,7 +354,7 @@ pub(crate) struct StatWatcher {
     scheduler: RefPtr<StatWatcherScheduler>,
 
     /// Armed until `close()`: the watcher closes with the context that started it.
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
 bun_jsc::impl_abort_handle_owner!(StatWatcher, abort_handle, |this, _cause| {

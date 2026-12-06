@@ -38,7 +38,7 @@ pub(crate) trait StoreExt {
         pathlike: PathLike<'static>,
         mime_type: Option<MimeType>,
         credentials: S3Credentials,
-    ) -> Result<RefPtr<Store>, crate::Error>
+    ) -> Result<Box<Store>, crate::Error>
     where
         Self: Sized;
     fn init_file(
@@ -92,28 +92,24 @@ fn mime_from_path_ext(sliced: &[u8]) -> Option<MimeType> {
 
 impl StoreExt for Store {
     fn to_any_blob(this: &mut RefPtr<Store>) -> Option<super::Any> {
-        if this.has_one_ref() {
-            // SAFETY: no other ref is left, and nothing borrows from this one.
-            if let Data::Bytes(bytes) = unsafe { &mut (*this.as_ptr()).data } {
-                return Some(super::Any::from_owned_slice(bytes.take_vec()));
-            }
-        }
-
-        None
+        let Data::Bytes(bytes) = Store::get_mut(this)? else {
+            return None;
+        };
+        Some(super::Any::from_owned_slice(bytes.take_vec()))
     }
 
     fn init_s3(
         pathlike: PathLike<'static>,
         mime_type: Option<MimeType>,
         credentials: S3Credentials,
-    ) -> Result<RefPtr<Store>, crate::Error> {
+    ) -> Result<Box<Store>, crate::Error> {
         let path = pathlike.thread_isolated_copy();
 
         // Compute the extension-derived fallback before moving `path` into the
         // Store so we don't need to clone the owned PathLike.
         let mime_type = mime_type.or_else(|| mime_from_path_ext(path.slice()));
 
-        Ok(RefPtr::new(Store::new(
+        Ok(Box::new(Store::new(
             Data::S3(S3::init(path, mime_type, credentials)),
             bun_http_types::MimeType::NONE,
         )))
@@ -265,7 +261,7 @@ impl S3Ext for S3 {
     ) -> JsResult<JSValue> {
         if !list_options.is_empty_or_undefined_or_null() && !list_options.is_object() {
             return Err(cx.global().throw_invalid_arguments(format_args!(
-                "S3Client.listObjects() needs a S3ListObjectsOption as it's first argument"
+                "S3Client.list() expects an options object as its first argument"
             )));
         }
 

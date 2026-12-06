@@ -67,7 +67,7 @@ describe("compile/aot/perf/apply-arguments-cost", () => {
   }
 
   for (const [loop, instructions] of rows) {
-    test.skipIf(isSlowBuild || !!without("a counter of instructions"))(
+    test.skipIf(isSlowBuild || !!without("instruction counter"))(
       `${loop}: at most ${instructions} instructions more than an array`,
       async () => {
         const [array, list] = [await costOf("arrays"), await costOf(loop)];

@@ -453,8 +453,7 @@ JSValue moduleGraphAsyncContextAtEventLoop(Zig::GlobalObject* globalObject)
 }
 
 // Makes `graph`'s context current; null: the realm's own, out of whatever graph's context is
-// current (a completion of the host's run from an event-loop tick nested under a graph's script,
-// an event the graph's script dispatches to something of the host's). Returns the async context
+// current (an event the graph's script dispatches to something of the host's). Returns the async context
 // to restore, or the empty value when already there.
 static JSValue makeContextCurrent(Zig::GlobalObject* globalObject, JSModuleGraph* graph)
 {
@@ -552,6 +551,18 @@ extern "C" EncodedJSValue Bun__ModuleGraph__enterRootContext(JSGlobalObject* lex
 extern "C" void Bun__ModuleGraph__leaveContext(JSGlobalObject* lexicalGlobalObject, EncodedJSValue previous)
 {
     leaveModuleGraphContext(defaultGlobalObject(lexicalGlobalObject), JSValue::decode(previous));
+}
+
+// VirtualMachine::leave_entered_contexts. Returns the async context to restore. Empty: nothing to do.
+extern "C" EncodedJSValue Bun__ModuleGraph__leaveEnteredContexts(JSGlobalObject* lexicalGlobalObject)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    ASSERT(!globalObject->vm().entryScope);
+    JSValue entered = moduleGraphAsyncContextAtEventLoop(globalObject);
+    if (entered.isUndefined())
+        return JSValue::encode(JSValue());
+    leaveModuleGraphContext(globalObject, jsUndefined());
+    return JSValue::encode(entered);
 }
 
 bool shouldDropCallbackOfStoppedModuleGraph(Zig::GlobalObject* globalObject, JSValue asyncContext)

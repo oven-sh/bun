@@ -132,72 +132,73 @@ describe("Worker destruction", () => {
   });
 });
 
+// The process that the tests below run a fixture in, where nothing else opens a descriptor. A number that was closed can
+// name another file by now, so each Worker opens a file of its own, and isOpen() asks whether the number still names that file.
+const descriptorFixture = (body: string) => `
+  const { Worker } = require("node:worker_threads");
+  const fs = require("node:fs");
+  const path = require("node:path");
+  let files = 0;
+  function newFile() {
+    const file = path.join(__dirname, "file" + files);
+    fs.writeFileSync(file, Buffer.alloc(++files, "x"));
+    return file;
+  }
+  function isOpen(fd, file) {
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true });
+      const named = fs.statSync(file, { bigint: true });
+      return opened.ino === named.ino && opened.dev === named.dev && opened.size === named.size;
+    } catch {
+      return false;
+    }
+  }
+  // -2 is the descriptor of a Worker that cannot say which one it has: whichever names the file.
+  function stateOf(fd, file) {
+    if (fd === -1) throw new Error("the Worker opened nothing");
+    const open = (fd === -2 ? Array.from({ length: 1024 }, (_, fd) => fd) : [fd]).filter(fd => isOpen(fd, file));
+    for (const fd of open) fs.closeSync(fd);
+    return open.length === 0 ? "closed" : "open";
+  }
+  // Runs source in a Worker, which gives report() the descriptor that it opened. Answers with the state of that descriptor
+  // after the "exit" event of the Worker, and with the exit code.
+  async function run(source, options = {}, terminate = false) {
+    const file = newFile();
+    const shared = new Int32Array(new SharedArrayBuffer(4)).fill(-1);
+    const worker = new Worker(
+      'const { parentPort, workerData: { file, shared } } = require("node:worker_threads"); const fs = require("node:fs");' +
+        "const report = fd => { Atomics.store(shared, 0, fd); parentPort.postMessage(fd); };" +
+        source,
+      Object.assign(options, { eval: true, workerData: { file, shared } }),
+    );
+    worker.on("error", error => error.message === "expected" || console.error(error));
+    if (terminate) worker.once("message", () => worker.terminate());
+    const exitCode = await new Promise(resolve => worker.on("exit", resolve));
+    return [stateOf(Atomics.load(shared, 0), file), exitCode];
+  }
+  (async () => {
+    ${body}
+  })();
+`;
+
+async function runDescriptorFixture(body: string, files: Record<string, string> = {}) {
+  using dir = tempDir("worker-descriptors", { ...files, "main.js": descriptorFixture(body) });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  return JSON.parse(stdout);
+}
+
 // What a Worker of node:worker_threads closes when it exits, and what it leaves open. Node.js v26.3.0 gives the same answers.
 describe.concurrent("trackUnmanagedFds", () => {
-  // Runs in a process of its own, in which nothing else opens a descriptor. A number that was closed can name another file
-  // by now, so each Worker opens a file of its own, and isOpen() asks whether the number still names that file.
-  const fixture = (body: string) => `
-    const { Worker } = require("node:worker_threads");
-    const fs = require("node:fs");
-    const path = require("node:path");
-    let files = 0;
-    function newFile() {
-      const file = path.join(__dirname, "file" + files);
-      fs.writeFileSync(file, Buffer.alloc(++files, "x"));
-      return file;
-    }
-    function isOpen(fd, file) {
-      try {
-        const opened = fs.fstatSync(fd, { bigint: true });
-        const named = fs.statSync(file, { bigint: true });
-        return opened.ino === named.ino && opened.dev === named.dev && opened.size === named.size;
-      } catch {
-        return false;
-      }
-    }
-    function stateOf(fd, file) {
-      if (fd < 0) throw new Error("the Worker opened nothing");
-      if (!isOpen(fd, file)) return "closed";
-      fs.closeSync(fd);
-      return "open";
-    }
-    // Runs source in a Worker, which gives report() the descriptor that it opened. Answers with the state of that descriptor
-    // after the "exit" event of the Worker, and with the exit code.
-    async function run(source, options = {}, terminate = false) {
-      const file = newFile();
-      const shared = new Int32Array(new SharedArrayBuffer(4)).fill(-1);
-      const worker = new Worker(
-        'const { parentPort, workerData: { file, shared } } = require("node:worker_threads"); const fs = require("node:fs");' +
-          "const report = fd => { Atomics.store(shared, 0, fd); parentPort.postMessage(fd); };" +
-          source,
-        Object.assign(options, { eval: true, workerData: { file, shared } }),
-      );
-      worker.on("error", error => error.message === "expected" || console.error(error));
-      if (terminate) worker.once("message", () => worker.terminate());
-      const exitCode = await new Promise(resolve => worker.on("exit", resolve));
-      return [stateOf(Atomics.load(shared, 0), file), exitCode];
-    }
-    (async () => {
-      ${body}
-    })();
-  `;
-
-  async function runFixture(body: string, files: Record<string, string> = {}) {
-    using dir = tempDir("track-unmanaged-fds", { ...files, "main.js": fixture(body) });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "main.js"],
-      env: bunEnv,
-      cwd: String(dir),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-    return JSON.parse(stdout);
-  }
-
   test("the option is read as Node.js reads it: !!(options.trackUnmanagedFds ?? true), once", async () => {
-    const result = await runFixture(`
+    const result = await runDescriptorFixture(`
       let getterCalls = 0;
       const options = {
         "omitted": {},
@@ -243,7 +244,7 @@ describe.concurrent("trackUnmanagedFds", () => {
   });
 
   test("what every form of fs.open() gave is closed however the Worker exits, and left open with `false`", async () => {
-    const result = await runFixture(`
+    const result = await runDescriptorFixture(`
       const open = "report(fs.openSync(file));";
       const idle = "setInterval(() => {}, 1000);";
       const scenarios = {
@@ -286,7 +287,7 @@ describe.concurrent("trackUnmanagedFds", () => {
   });
 
   test("fs.close() takes the number back: the exit of the Worker leaves the next file of that number open", async () => {
-    const result = await runFixture(`
+    const result = await runDescriptorFixture(`
       const result = { "never closed": (await run("report(fs.openSync(file));"))[0] };
       const closes = {
         closeSync: "fs.closeSync(fd); parentPort.postMessage(fd);",
@@ -316,7 +317,7 @@ describe.concurrent("trackUnmanagedFds", () => {
   });
 
   test("a Worker that a tracking Worker makes tracks, whatever its own option says", async () => {
-    const result = await runFixture(`
+    const result = await runDescriptorFixture(`
       // The outer Worker stores the state of the descriptor of the inner one at the "exit" event of the inner one.
       async function nested(outerOptions, innerOptions) {
         const file = newFile();
@@ -353,7 +354,7 @@ describe.concurrent("trackUnmanagedFds", () => {
 
   // Node.js has no global Worker. Bun's tracks only when `trackUnmanagedFds` is set.
   test("the global Worker closes what fs.open() gave only with `trackUnmanagedFds: true`", async () => {
-    const result = await runFixture(
+    const result = await runDescriptorFixture(
       `
       const result = {};
       await Promise.all(
@@ -383,6 +384,114 @@ describe.concurrent("trackUnmanagedFds", () => {
       },
     );
     expect(result).toEqual({ default: "open", true: "closed", false: "open" });
+  });
+});
+
+// Node.js closes a FileHandle when the thread that has it ends, whatever `trackUnmanagedFds` says: the FileHandle owns its
+// descriptor. Node.js v26.3.0 gives the same answers.
+describe.concurrent("a FileHandle of a Worker", () => {
+  test("is closed however the Worker exits, with and without `trackUnmanagedFds`", async () => {
+    const result = await runDescriptorFixture(`
+      const keep = "fs.promises.open(file).then(handle => { globalThis.handle = handle; report(handle.fd); ";
+      const idle = "setInterval(() => {}, 1000);";
+      const scenarios = {
+        "the loop drains": [keep + "});"],
+        "process.exit()": [keep + "process.exit(3); });"],
+        "an uncaught exception": [keep + "setImmediate(() => { throw new Error('expected'); }); });"],
+        "terminate()": [keep + "});" + idle, true],
+        // What writes the file is a FileHandle that script never sees.
+        "terminate(), writeFile() of an iterable that has not ended": [
+          "fs.promises.writeFile(file, (async function* () { yield 'x'; report(-2); await new Promise(() => {}); })());" + idle,
+          true,
+        ],
+      };
+      const result = {};
+      await Promise.all(
+        Object.entries(scenarios).map(async ([name, [source, terminate]]) => {
+          result[name] = {
+            default: await run(source, {}, terminate),
+            false: await run(source, { trackUnmanagedFds: false }, terminate),
+          };
+        }),
+      );
+      console.log(JSON.stringify(result));
+    `);
+    const exitsWith = (exitCode: number) => ({ default: ["closed", exitCode], false: ["closed", exitCode] });
+    expect(result).toEqual({
+      "the loop drains": exitsWith(0),
+      "process.exit()": exitsWith(3),
+      "an uncaught exception": exitsWith(1),
+      "terminate()": exitsWith(1),
+      "terminate(), writeFile() of an iterable that has not ended": exitsWith(1),
+    });
+  });
+
+  test("in a transferList is the Worker's from the start: its exit closes it, and the sender closes nothing", async () => {
+    const result = await runDescriptorFixture(`
+      async function transfer(source, { workerData = handle => ({ handle }), terminate = false } = {}) {
+        const file = newFile();
+        const handle = await fs.promises.open(file);
+        const fd = handle.fd;
+        const worker = new Worker('const { parentPort, workerData } = require("node:worker_threads");' + source, {
+          eval: true,
+          trackUnmanagedFds: false,
+          workerData: workerData(handle),
+          transferList: [handle],
+        });
+        worker.on("error", console.error);
+        const messages = [];
+        worker.on("message", message => messages.push(message));
+        const exited = new Promise(resolve => worker.on("exit", resolve));
+        const ofSender = handle.fd;
+        if (terminate) worker.terminate();
+        await handle.close();
+        await exited;
+        return { ofSender, messages, state: stateOf(fd, file) };
+      }
+      const result = {
+        "terminate() at once": await transfer("", { terminate: true }),
+        "never read": await transfer(""),
+        "read, and left open": await transfer('workerData.handle.readFile("utf8").then(text => parentPort.postMessage(text));'),
+        "not in workerData": await transfer("", { workerData: () => ({}) }),
+      };
+      console.log(JSON.stringify(result));
+    `);
+    const closed = { ofSender: -1, messages: [], state: "closed" };
+    expect(result).toEqual({
+      "terminate() at once": closed,
+      "never read": closed,
+      "read, and left open": { ...closed, messages: ["xxx"] },
+      "not in workerData": closed,
+    });
+  });
+
+  // Node.js has no global Worker.
+  test("of the global Worker is closed when the Worker is terminated", async () => {
+    const result = await runDescriptorFixture(
+      `
+      const file = newFile();
+      const shared = new Int32Array(new SharedArrayBuffer(4)).fill(-1);
+      const worker = new globalThis.Worker(path.join(__dirname, "worker.js"));
+      worker.addEventListener("error", console.error);
+      const opened = new Promise(resolve => worker.addEventListener("message", resolve, { once: true }));
+      worker.postMessage({ file, shared });
+      await opened;
+      const closed = new Promise(resolve => worker.addEventListener("close", resolve, { once: true }));
+      worker.terminate();
+      await closed;
+      console.log(JSON.stringify(stateOf(Atomics.load(shared, 0), file)));
+    `,
+      {
+        "worker.js": `
+          self.onmessage = async ({ data: { file, shared } }) => {
+            globalThis.handle = await require("node:fs/promises").open(file);
+            Atomics.store(shared, 0, globalThis.handle.fd);
+            postMessage("opened");
+          };
+        `,
+      },
+    );
+    expect(result).toBe("closed");
   });
 });
 

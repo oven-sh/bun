@@ -1,4 +1,4 @@
-import { tempDir, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, tempDir, tempDirWithFiles } from "harness";
 import { join } from "path";
 const assert = require("assert");
 const os = require("os");
@@ -424,6 +424,122 @@ it("teardown waits for every concurrent in-flight write", async () => {
   await p2; // must not reject with EBADF
   expect(fs.statSync(join(dir, "a.bin")).size).toBe(big.byteLength * 2);
   expect(fh.fd).toBe(-1);
+});
+
+// A FileHandle owns its descriptor, as in Node.js: what closes it is the object, and not a callback that the loop runs
+// later. Each fixture runs in a process of its own, where it knows which numbers are free.
+describe("the descriptor of a FileHandle", () => {
+  const prelude = `
+    const fsp = require("node:fs/promises");
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const file = path.join(__dirname, "file");
+    const reports = [];
+    process.on("uncaughtException", error => reports.push(error.code));
+    // Whether fd is a descriptor of the file of that name.
+    function names(fd, name) {
+      try {
+        const opened = fs.fstatSync(fd, { bigint: true });
+        const named = fs.statSync(name, { bigint: true });
+        return opened.ino === named.ino && opened.dev === named.dev;
+      } catch {
+        return false;
+      }
+    }
+    const turn = () => new Promise(resolve => setImmediate(resolve));
+  `;
+
+  async function run(script) {
+    using dir = tempDir("file-handle-descriptor", { "main.js": prelude + script, "file": "x", "other": "y" });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return JSON.parse(stdout);
+  }
+
+  it("is closed by the collection of a FileHandle that was left open, which the next turn of the loop reports", async () => {
+    const result = await run(`
+      (async () => {
+        const count = 20;
+        const fds = await (async () => {
+          const fds = [];
+          for (let i = 0; i < count; i++) fds.push((await fsp.open(file)).fd);
+          return fds;
+        })();
+        const open = () => fds.filter(fd => names(fd, file)).length;
+        // The loop does not turn between these collections, so nothing that it runs can be what closes a descriptor.
+        const reportedBefore = reports.length;
+        for (let i = 0; i < 10 && open() !== 0; i++) Bun.gc(true);
+        const openAfterCollection = open();
+        const reportedByCollection = reports.length - reportedBefore;
+        for (let i = 0; i < 100 && reports.length < count; i++) await turn();
+        console.log(
+          JSON.stringify({ openAfterCollection, reportedByCollection, reports: [...new Set(reports)], count: reports.length }),
+        );
+      })();
+    `);
+    expect(result).toEqual({ openAfterCollection: 0, reportedByCollection: 0, reports: ["ERR_INVALID_STATE"], count: 20 });
+  });
+
+  it("is not closed again by the collection of a FileHandle that was closed", async () => {
+    const result = await run(`
+      const other = path.join(__dirname, "other");
+      const closers = {
+        "close()": handle => handle.close(),
+        "close() that waits for a read": async handle => {
+          const read = handle.read(Buffer.alloc(1), 0, 1, 0);
+          const closed = handle.close();
+          await read;
+          await closed;
+        },
+        "a source with autoClose": handle => {
+          for (const chunk of handle.pullSync({ autoClose: true }));
+        },
+      };
+      (async () => {
+        const result = {};
+        for (const [name, close] of Object.entries(closers)) {
+          let collected;
+          const fd = await (async () => {
+            const handle = await fsp.open(file);
+            collected = new WeakRef(handle);
+            const fd = handle.fd;
+            await close(handle);
+            return fd;
+          })();
+          // The number is free, so the next file gets it. Nothing but this descriptor may close it from here on.
+          const reopened = fs.openSync(other);
+          for (let i = 0; i < 100 && collected.deref() !== undefined; i++) {
+            Bun.gc(true);
+            await turn();
+          }
+          await turn();
+          result[name] = {
+            sameNumber: reopened === fd,
+            collected: collected.deref() === undefined,
+            stillOpen: names(reopened, other),
+          };
+          if (names(reopened, other)) fs.closeSync(reopened);
+        }
+        console.log(JSON.stringify({ result, reports }));
+      })();
+    `);
+    const untouched = { sameNumber: true, collected: true, stillOpen: true };
+    expect(result).toEqual({
+      result: {
+        "close()": untouched,
+        "close() that waits for a read": untouched,
+        "a source with autoClose": untouched,
+      },
+      reports: [],
+    });
+  });
 });
 
 // node rejects abortable fs APIs with an AbortError (an Error whose code is the

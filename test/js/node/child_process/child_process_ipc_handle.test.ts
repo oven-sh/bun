@@ -952,10 +952,14 @@ server.listen(0, '127.0.0.1', connect);
 `,
       "child.js": `
 require('node:fs').closeSync(0); // the next descriptor this process receives is fd 0
+let deadline;
 process.on('message', (m, sock) => {
   const fd = sock && sock._handle && sock._handle.fd;
-  // Another thread had a file open on fd 0 just then.
-  if (fd > 0) return sock.destroy(), process.send('another');
+  // Unless another thread had a file open there just then.
+  if (fd > 0 && Date.now() < (deadline ??= Date.now() + 3000)) {
+    sock.destroy();
+    return process.send('another');
+  }
   sock.end('hi', () => process.send({ message: m, receivedFd: fd, writable: true }));
 });
 `,

@@ -159,7 +159,7 @@ macro_rules! handler_maybe_flush {
         // If two vendor prefixes for the same property have different
         // values, we need to flush what we have immediately to preserve order.
         if let Some((v, prefixes)) = &$this.$field {
-            if !SmallList::eql($val, v) && !prefixes.contains($vp) {
+            if !SmallList::eql($val, v) && !$context.overrides($vp, *prefixes) {
                 $this.flush($dest, $context);
             }
         }

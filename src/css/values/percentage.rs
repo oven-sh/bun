@@ -159,11 +159,7 @@ impl<D> DimensionPercentage<D> {
     {
         match input.try_parse(Calc::<Self>::parse) {
             Ok(Calc::Value(v)) => return Ok(*v),
-            // `calc(0)` is a number, and unlike `0` not a dimension.
-            Ok(Calc::Number(_)) => {
-                return Err(input.new_custom_error(ParserError::invalid_value));
-            }
-            Ok(calc) => return Ok(Self::Calc(Box::new(calc))),
+            Ok(calc) => return crate::values::calc::CalcValue::from_calc(calc, input),
             Err(_) => {}
         }
 

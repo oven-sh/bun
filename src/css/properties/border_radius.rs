@@ -175,7 +175,7 @@ macro_rules! maybe_flush {
         // If two vendor prefixes for the same property have different
         // values, we need to flush what we have immediately to preserve order.
         if let Some(existing) = &$self.$prop {
-            if !Size2D::eql(&existing.0, $val) && !existing.1.contains($vp) {
+            if !Size2D::eql(&existing.0, $val) && !$ctx.overrides($vp, existing.1) {
                 $self.flush($d, $ctx);
             }
         }

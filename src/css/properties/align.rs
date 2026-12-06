@@ -981,7 +981,7 @@ macro_rules! handle_property_maybe_flush {
         // If two vendor prefixes for the same property have different
         // values, we need to flush what we have immediately to preserve order.
         if let Some(v) = &$this.$field {
-            if !($val == &v.0) && !v.1.contains($vp) {
+            if !($val == &v.0) && !$context.overrides($vp, v.1) {
                 $this.flush($dest, $context);
             }
         }

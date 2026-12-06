@@ -51,17 +51,6 @@ impl css::generic::IsCompatible for BoxShadow {
     }
 }
 
-pub(crate) fn parse_blur_and_spread<'bump, T: css::generic::Parse<'bump>>(
-    input: &mut css::Parser<'_, 'bump>,
-    zero: fn() -> T,
-) -> (T, T) {
-    let Ok(blur) = input.try_parse(|i| i.parse_non_negative(T::parse)) else {
-        return (zero(), zero());
-    };
-    let spread = input.try_parse(T::parse);
-    (blur, spread.unwrap_or_else(|_| zero()))
-}
-
 impl BoxShadow {
     pub(crate) fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> css::Result<'bump, Self> {
         let mut color: Option<CssColor> = None;
@@ -87,14 +76,15 @@ impl BoxShadow {
 
             if lengths.is_none() {
                 let value = input.try_parse(|p: &mut css::Parser| -> css::Result<Lengths> {
-                    let horizontal = Length::parse(p)?;
-                    let vertical = Length::parse(p)?;
-                    let (blur, spread) = parse_blur_and_spread(p, Length::zero);
+                    let x = Length::parse(p)?;
+                    let y = Length::parse(p)?;
+                    let blur = p.try_parse(|p| p.parse_non_negative(Length::parse)).ok();
+                    let spread = blur.as_ref().and_then(|_| p.try_parse(Length::parse).ok());
                     Ok(Lengths {
-                        x: horizontal,
-                        y: vertical,
-                        blur,
-                        spread,
+                        x,
+                        y,
+                        blur: blur.unwrap_or_else(Length::zero),
+                        spread: spread.unwrap_or_else(Length::zero),
                     })
                 });
 
@@ -215,7 +205,7 @@ impl BoxShadowHandler {
                 // update in place (avoids holding &mut self.box_shadows
                 // across self.flush()).
                 let needs_flush = if let Some(bxs) = &self.box_shadows {
-                    !SmallList::eql(&bxs.0, box_shadows) && !bxs.1.contains(prefix)
+                    !SmallList::eql(&bxs.0, box_shadows) && !context.overrides(prefix, bxs.1)
                 } else {
                     false
                 };
@@ -306,20 +296,17 @@ impl BoxShadowHandler {
                 dest.push(Property::BoxShadow((rgb, prefixes)));
                 if prefixes.contains(VendorPrefix::NONE) {
                     prefixes = VendorPrefix::NONE;
-                } else {
-                    // Only output RGB for prefixed property (e.g. -webkit-box-shadow)
-                    return;
                 }
             }
 
             if fallbacks.contains(ColorFallbackKind::P3) {
                 let p3 = build_color_fallback!(to_p3);
-                dest.push(Property::BoxShadow((p3, VendorPrefix::NONE)));
+                dest.push(Property::BoxShadow((p3, prefixes)));
             }
 
             if fallbacks.contains(ColorFallbackKind::LAB) {
                 let lab = build_color_fallback!(to_lab);
-                dest.push(Property::BoxShadow((lab, VendorPrefix::NONE)));
+                dest.push(Property::BoxShadow((lab, prefixes)));
             } else {
                 dest.push(Property::BoxShadow((box_shadows, prefixes)));
             }

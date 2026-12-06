@@ -113,6 +113,59 @@ pub enum Calc<V> {
     Function(Box<MathFunction<V>>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalcType {
+    Number,
+    Value,
+}
+
+impl<V> Calc<V> {
+    /// `None` if it mixes the two, as `max(0, 1em)` does.
+    fn calc_type(&self) -> Option<CalcType> {
+        fn common<'a, V: 'a>(args: impl IntoIterator<Item = &'a Calc<V>>) -> Option<CalcType> {
+            let mut types = args.into_iter().map(Calc::calc_type);
+            let first = types.next()??;
+            types.all(|other| other == Some(first)).then_some(first)
+        }
+        match self {
+            Calc::Value(_) => Some(CalcType::Value),
+            Calc::Number(_) => Some(CalcType::Number),
+            Calc::Sum { left, right } => common([&**left, &**right]),
+            Calc::Product { expression, .. } => expression.calc_type(),
+            Calc::Function(function) => match &**function {
+                MathFunction::Calc(arg) | MathFunction::Abs(arg) => arg.calc_type(),
+                MathFunction::Sign(arg) => arg.calc_type().and(Some(CalcType::Number)),
+                MathFunction::Min(args) | MathFunction::Max(args) | MathFunction::Hypot(args) => {
+                    common(args)
+                }
+                MathFunction::Clamp { min, center, max } => common([min, center, max]),
+                MathFunction::Round {
+                    value: a,
+                    interval: b,
+                    ..
+                }
+                | MathFunction::Rem {
+                    dividend: a,
+                    divisor: b,
+                }
+                | MathFunction::Mod {
+                    dividend: a,
+                    divisor: b,
+                } => common([a, b]),
+            },
+        }
+    }
+
+    /// `calc(0)` is a number, and unlike `0` not a length.
+    fn expect_value<'bump>(self, input: &css::Parser<'_, 'bump>) -> CssResult<'bump, Box<Self>> {
+        if self.calc_type() == Some(CalcType::Value) {
+            Ok(Box::new(self))
+        } else {
+            Err(input.new_custom_error(css::ParserError::invalid_value))
+        }
+    }
+}
+
 // ───────────────────────────── CalcValue trait ─────────────────────────────
 // Every type that can appear inside `Calc<V>` implements this.
 //
@@ -1709,10 +1762,7 @@ impl CalcValue for Length {
         c: Calc<Self>,
         input: &mut css::Parser<'_, 'bump>,
     ) -> CssResult<'bump, Self> {
-        match c {
-            Calc::Number(_) => Err(input.new_custom_error(css::ParserError::invalid_value)),
-            c => Ok(Length::Calc(Box::new(c))),
-        }
+        c.expect_value(input).map(Length::Calc)
     }
 }
 
@@ -1763,10 +1813,7 @@ macro_rules! dim_pct_protocol {
                 c: Calc<Self>,
                 input: &mut css::Parser<'_, 'bump>,
             ) -> CssResult<'bump, Self> {
-                match c {
-                    Calc::Number(_) => Err(input.new_custom_error(css::ParserError::invalid_value)),
-                    c => Ok(DimensionPercentage::Calc(Box::new(c))),
-                }
+                c.expect_value(input).map(DimensionPercentage::Calc)
             }
         }
     };

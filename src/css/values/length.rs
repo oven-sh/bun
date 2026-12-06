@@ -3,7 +3,7 @@ use crate::css_parser as css;
 use crate::css_parser::{CssResult, Maybe, Parser, PrintErr, Printer, Token};
 use crate::targets::Browsers;
 use crate::values::angle::Angle;
-use crate::values::calc::{Calc, MathFunction};
+use crate::values::calc::{Calc, CalcValue, MathFunction};
 use crate::values::number::CSSNumber;
 use crate::values::percentage::DimensionPercentage;
 use crate::values::protocol;
@@ -194,19 +194,19 @@ define_length_units! {
     /// A length in `ex` unit. An `ex` is equal to the x-height of the font.
     Ex: b"ex" => Some(Feature::ExUnit),
     /// A length in the `rex` unit. A `rex` is equal to the value of the `ex` unit on the root element.
-    Rex: b"rex" => None,
+    Rex: b"rex" => Some(Feature::RexUnit),
     /// A length in the `ch` unit. A `ch` is equal to the width of the zero ("0") character in the current font.
     Ch: b"ch" => Some(Feature::ChUnit),
     /// A length in the `rch` unit. An `rch` is equal to the value of the `ch` unit on the root element.
-    Rch: b"rch" => None,
+    Rch: b"rch" => Some(Feature::RchUnit),
     /// A length in the `cap` unit. A `cap` is equal to the cap-height of the font.
     Cap: b"cap" => Some(Feature::CapUnit),
     /// A length in the `rcap` unit. An `rcap` is equal to the value of the `cap` unit on the root element.
-    Rcap: b"rcap" => None,
+    Rcap: b"rcap" => Some(Feature::RcapUnit),
     /// A length in the `ic` unit. An `ic` is equal to the width of the "水" (CJK water ideograph) character in the current font.
     Ic: b"ic" => Some(Feature::IcUnit),
     /// A length in the `ric` unit. An `ric` is equal to the value of the `ic` unit on the root element.
-    Ric: b"ric" => None,
+    Ric: b"ric" => Some(Feature::RicUnit),
     /// A length in the `lh` unit. An `lh` is equal to the computed value of the `line-height` property.
     Lh: b"lh" => Some(Feature::LhUnit),
     /// A length in the `rlh` unit. An `rlh` is equal to the value of the `lh` unit on the root element.
@@ -445,11 +445,7 @@ impl Length {
         match input.try_parse(Calc::<Length>::parse) {
             // PERF: I don't like this redundant allocation
             Ok(Calc::Value(v)) => return Ok(*v),
-            // `calc(0)` is a number, and unlike `0` not a length.
-            Ok(Calc::Number(_)) => {
-                return Err(input.new_custom_error(css::ParserError::invalid_value));
-            }
-            Ok(calc) => return Ok(Self::Calc(Box::new(calc))),
+            Ok(calc) => return CalcValue::from_calc(calc, input),
             Err(_) => {}
         }
 

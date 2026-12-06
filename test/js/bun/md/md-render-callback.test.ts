@@ -313,6 +313,20 @@ describe("Bun.markdown.render", () => {
     expect(result).toBe("HELLO WORLD");
   });
 
+  test("collapseWhitespace: the text callback gets one space for a run of spaces and tabs", () => {
+    const render = (options?: Bun.markdown.Options) => {
+      const texts: string[] = [];
+      const text = (text: string) => (texts.push(text), text);
+      const result = Markdown.render("a    b\tc d \n  e\n", { text, paragraph: (c: string) => `<p>${c}</p>` }, options);
+      return { result, texts };
+    };
+    expect(render({ collapseWhitespace: true })).toEqual({
+      result: "<p>a b c d\ne</p>",
+      texts: ["a ", "b", " ", "c d", "e"],
+    });
+    expect(render()).toEqual({ result: "<p>a    b\tc d \ne</p>", texts: ["a    b\tc d ", "e"] });
+  });
+
   test("returning null omits element", () => {
     const result = Markdown.render("# Title\n\n![logo](img.png)\n\nHello\n", {
       image: () => null,

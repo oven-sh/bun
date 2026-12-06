@@ -358,7 +358,7 @@ impl<'a> Parser<'a> {
             map[b'.' as usize] = MARK_OTHER;
         }
         if flags.collapse_whitespace {
-            for c in *b" \t\r" {
+            for c in *b" \t" {
                 map[c as usize] = MARK_OTHER;
             }
         }

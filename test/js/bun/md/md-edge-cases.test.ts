@@ -2002,6 +2002,92 @@ test("white space is between the destination of a link and its title", () => {
   expect(Markdown.html('[a](<b> "c")\n')).toBe('<p><a href="b" title="c">a</a></p>\n');
 });
 
+describe("collapseWhitespace", () => {
+  const html = (text: string, options = {}) => Markdown.html(text, { collapseWhitespace: true, ...options });
+
+  test.each([
+    ["a    b\n  c", "<p>a b\nc</p>\n"],
+    ["a\tb", "<p>a b</p>\n"],
+    ["a \tb\t c", "<p>a b c</p>\n"],
+    ["foo  bar \t baz", "<p>foo bar baz</p>\n"],
+    ["a b", "<p>a b</p>\n"],
+    ["*a*   **b**\t_c_", "<p><em>a</em> <strong>b</strong> <em>c</em></p>\n"],
+    ["a  \\*  b", "<p>a * b</p>\n"],
+    ["# a   b", "<h1>a b</h1>\n"],
+    ["a   b\n---", "<h2>a b</h2>\n"],
+    ["- a   b\n- c\t\td", "<ul>\n<li>a b</li>\n<li>c d</li>\n</ul>\n"],
+    ["> a    b", "<blockquote>\n<p>a b</p>\n</blockquote>\n"],
+    ["[  a  ](u)", '<p><a href="u"> a </a></p>\n'],
+    ["[a   b]: /u\n\n[c    d][a b]", '<p><a href="/u">c d</a></p>\n'],
+    ["<https://a.b/c>   d", '<p><a href="https://a.b/c">https://a.b/c</a> d</p>\n'],
+  ])("a run of spaces and tabs in text is one space: %j", (text, expected) => {
+    expect(html(text)).toBe(expected);
+    expect(html(text)).toBe(Markdown.html(text, { collapse_whitespace: true }));
+  });
+
+  test("the text of the cells of a table", () => {
+    expect(html("| a   b | c\td |\n|---|---|\n| e    f | g |", { tables: true })).toBe(
+      "<table>\n<thead>\n<tr><th>a b</th><th>c d</th></tr>\n</thead>\n" +
+        "<tbody>\n<tr><td>e f</td><td>g</td></tr>\n</tbody>\n</table>\n",
+    );
+  });
+
+  test("the id of a heading is of the text that is left", () => {
+    const ids = { headings: { ids: true } };
+    expect(html("# a\tb\n\n## c    d", ids)).toBe('<h1 id="a-b">a b</h1>\n<h2 id="c-d">c d</h2>\n');
+    expect(Markdown.html("# a\tb\n\n## c    d", ids)).toBe('<h1 id="ab">a\tb</h1>\n<h2 id="c-d">c    d</h2>\n');
+  });
+
+  test.each([
+    ["`a    b`", "<p><code>a    b</code></p>\n"],
+    ["    a    b", "<pre><code>a    b\n</code></pre>\n"],
+    ["```\na    b\n```", "<pre><code>a    b\n</code></pre>\n"],
+    ["<div>\na    b\n</div>", "<div>\na    b\n</div>\n"],
+    ["a <b  c>", "<p>a <b  c></p>\n"],
+    ['![a](u "b   c")', '<p><img src="u" alt="a" title="b   c" /></p>\n'],
+    ["[a](<b   c>)", '<p><a href="b%20%20%20c">a</a></p>\n'],
+    ["a&#32;&#32;b", "<p>a  b</p>\n"],
+    ["a\u00A0\u00A0b", "<p>a\u00A0\u00A0b</p>\n"],
+    // md4c also takes \v and \f for this option. Here they are not blanks.
+    ["a\v\vb", "<p>a\v\vb</p>\n"],
+    ["a\f\fb", "<p>a\f\fb</p>\n"],
+    ["a\v\nb", "<p>a\v\nb</p>\n"],
+  ])("what is not text, or not a space or a tab, stays: %j", (text, expected) => {
+    expect(html(text)).toBe(expected);
+    expect(Markdown.html(text)).toBe(expected);
+  });
+
+  test("the alt text of an image and the text of a wiki link", () => {
+    expect(html("![a    b\tc](u)")).toBe('<p><img src="u" alt="a b c" /></p>\n');
+    expect(html("[[a    b]] [[c|d\te]]", { wikiLinks: true })).toBe(
+      '<p><x-wikilink data-target="a    b">a b</x-wikilink> <x-wikilink data-target="c">d e</x-wikilink></p>\n',
+    );
+  });
+
+  test.each([
+    ["a \nb", "<p>a\nb</p>\n"],
+    ["a\t\nb", "<p>a\nb</p>\n"],
+    ["a   \t\nb", "<p>a\nb</p>\n"],
+    ["a  \nb", "<p>a<br />\nb</p>\n"],
+    ["a   \nb", "<p>a<br />\nb</p>\n"],
+    ["a\t  \nb", "<p>a<br />\nb</p>\n"],
+    ["a   b  \nc", "<p>a b<br />\nc</p>\n"],
+    ["a   \\\nb", "<p>a <br />\nb</p>\n"],
+    ["*a*  \nb", "<p><em>a</em><br />\nb</p>\n"],
+    ["*a* \t\nb", "<p><em>a</em>\nb</p>\n"],
+  ])("a run before a line ending goes away, and two spaces still make a hard break: %j", (text, expected) => {
+    expect(html(text)).toBe(expected);
+  });
+
+  test("without the option the same text is as it was written", () => {
+    expect(Markdown.html("a    b\n  c")).toBe("<p>a    b\nc</p>\n");
+    expect(Markdown.html("a\tb")).toBe("<p>a\tb</p>\n");
+    expect(Markdown.html("[  a  ](u)")).toBe('<p><a href="u">  a  </a></p>\n');
+    expect(Markdown.html("a   \\\nb")).toBe("<p>a   <br />\nb</p>\n");
+    expect(Markdown.html("a   \nb")).toBe("<p>a<br />\nb</p>\n");
+  });
+});
+
 describe("HTML start conditions", () => {
   test.each([
     // The tag name can be the last thing in the input.
@@ -2085,6 +2171,7 @@ test("after an empty list item and a blank line in a block quote, indentation is
 // the time of the processor: that holds on a busy machine and in a debug build.
 test.each([
   ["CommonMark", {}],
+  ["collapseWhitespace", { collapseWhitespace: true }],
   [
     "every extension",
     {

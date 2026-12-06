@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   bunEnv,
   bunExe,
+  isAndroid,
   isASAN,
   isDebug,
   isLinux,
@@ -3715,6 +3716,8 @@ describe.concurrent("the encoding option", () => {
       return lstatSync(path, { throwIfNoEntry: false }) && [readlinkSync(path), existsSync(path)];
     }
 
+    const alias = (name: string | Buffer, data = "a"): Raw => ({ name, data, flags: 0, mode: 0o120777 });
+
     type Case = [string, Raw[], string | Buffer, Encoding | undefined, Partial<Raw>?];
     test.each<Case>([
       ["表", [old(table)], table, "sjis"],
@@ -3731,6 +3734,10 @@ describe.concurrent("the encoding option", () => {
       ["é", [old(hex("82"))], hex("82"), undefined],
       ["ò＼", [old(stored("d/", table, "a")), old(stored("d/", table, "/"))], table, undefined, { name: "d/link" }],
       ["ò＼/a", [old(stored(table, "/a"))], stored(table, "/a"), undefined],
+      ["b/学习", [old(stored("a/", study), "a/学习"), alias("b")], stored("b/", study), "gbk"],
+      ["表/日本語", [{ name: "a/日本語" }, alias(table)], stored(table, "/日本語"), "sjis"],
+      ["鏈琝", [{ name: "本/b" }, old(hex("e69cac5c2f61"))], hex("e69cac5c"), "gbk"],
+      ["学习", [{ name: "学习" }], study, "gbk"],
     ])("is decoded like a name: %s", async (expected, ...archive) => {
       expect(await target(...archive)).toEqual([expected, true]);
     });
@@ -3746,24 +3753,44 @@ describe.concurrent("the encoding option", () => {
       ["../本", [old(table), { name: "本" }], "../本", "sjis", { name: "a/link" }],
       ["本", [old(table), { name: "a/本" }], "本", "sjis", { name: "a/link" }],
       ["日本語", [old(table), { name: "日本語" }], "日本語", "sjis"],
+      ["日本語/a", [old(table), { name: "日本語/a" }], "日本語/a", "sjis"],
+      ["b/本", [old(table), { name: "a/本" }, alias("b")], "b/本", "sjis"],
+      ["本/b", [old(table), { name: "a/b" }, { ...alias("本"), flags: 0x800 }], "本/b", "sjis"],
+      ["ѧϰ", [old(stored(study, "/a")), { name: "ѧϰ/b" }], study, "gbk"],
       ["é", [{ name: "é" }, { name: "à" }, renamed("x/é", "x/à")], "é", undefined],
       ["é", [{ name: "é" }, { name: "à" }, renamed("x/é", "x/à")], "é", "latin1"],
       ["é", [renamed("é/a", "à/a"), { name: "é/b" }], "é", undefined],
-    ])("stays if it is UTF-8 and leads to an entry: %s", async (expected, ...archive) => {
+    ])("stays if it is UTF-8, as the names in the archive are: %s", async (expected, ...archive) => {
       expect(await target(...archive)).toEqual([expected, true]);
     });
 
     test.each<Case>([
       ["表", [], table, "sjis"],
       ["本", [], "本", "sjis"],
-      ["譛ｬ", [old(table), { name: "本本" }, { name: "a/本" }], "本", "sjis"],
+      ["譛ｬ", [old(table), { name: "本本" }], "本", "sjis"],
+      ["a/譛ｬ", [old(table), { name: "a/b" }], "a/本", "sjis"],
+      ["本", [old(stored("??"), "学习")], "本", "sjis"],
+      ["学习", [old(hex("d5d5"), "照")], study, "gbk"],
       ["é", [], hex("82"), "sjis"],
+      ["表/é", [], stored(table, "/", hex("82")), "sjis"],
       ["é", [{ name: "à" }, renamed("x/é", "x/à")], "é", undefined],
       ["é", [renamed("é", "à")], "é", undefined],
       ["é/b", [renamed("é/a", "à/a"), { name: "à/b" }], "é/b", undefined],
       ["Θ", [old(hex("e9"), "é")], hex("e9"), undefined],
-    ])("does not go by the names of other entries: %s", async (expected, ...archive) => {
+    ])("does not take the name of another entry: %s", async (expected, ...archive) => {
       expect(await target(...archive)).toEqual([expected, false]);
+    });
+
+    test("is not decoded if it has too many parts", async () => {
+      const [most, more] = [255, 256].map(count => Buffer.alloc(count, "\\").toString());
+      expect(await target([old(table)], `本/a${most.slice(1)}`, "sjis")).toEqual([`譛ｬ/a${most.slice(1)}`, false]);
+      expect(await target([old(table)], `本/a${more.slice(1)}`, "sjis")).toEqual([`本/a${more.slice(1)}`, false]);
+    });
+
+    test.skipIf(!isLinux)("has to be short enough once it is decoded", async () => {
+      const folder = Array(10).fill(Buffer.alloc(199, "d")).join("/");
+      const [data, decoded] = [Buffer.alloc(2400, hex("8130d330")), Buffer.alloc(1200, "\u0452").toString()];
+      expect(await target([], data, "gb18030", { name: `${folder}/link` })).toEqual([decoded, false]);
     });
 
     test("that is skipped", async () => {
@@ -3772,7 +3799,7 @@ describe.concurrent("the encoding option", () => {
         stored("../", table),
         stored(table, "/../a"),
         stored(table, Buffer.alloc(256, "/")),
-        Buffer.alloc(isLinux ? 2000 : 400, hex("b1")),
+        Buffer.alloc(isLinux || isAndroid ? 2000 : 400, hex("b1")),
       ]) {
         expect(await target([], data, "sjis")).toBeUndefined();
       }

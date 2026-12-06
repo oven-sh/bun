@@ -18,8 +18,8 @@ use bun_zip::{
 use crate::Failure;
 use crate::crew::{Shift, Work, work_together};
 use crate::extract::{
-    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, destination_of, identity,
-    is_excluded, most_contents_of, path_for, selects, with_path,
+    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, MAX_DEPTH, destination_of,
+    identity, is_excluded, most_contents_of, path_for, selects, with_path,
 };
 use crate::input::{Input, Result, SharedBytes, View};
 
@@ -784,44 +784,63 @@ fn on_the_way<'a>(
     Ok(directories)
 }
 
-/// Of all entries with more than ASCII in their name, as if they were directories. Sorted.
-#[optimize(size)]
-fn destinations_in(archive: &Archive) -> Result<Vec<Vec<u8>>> {
-    let mut all = Vec::new();
-    for entry in archive.entries() {
-        let name = entry.header.name()?;
-        if !name.is_ascii() {
-            all.try_reserve(1)?;
-            all.extend(destination_of(&name, true)?);
+/// Those with more than ASCII in them, in whatever folder: the way to one can lead through symlinks.
+struct Names {
+    /// Sorted
+    hashes: Vec<u64>,
+    /// Whether any is stored in another encoding
+    are_mixed: bool,
+}
+
+impl Names {
+    #[optimize(size)]
+    fn of(archive: &Archive) -> Result<Self> {
+        let (mut hashes, mut are_mixed) = (Vec::new(), false);
+        for Entry { header, .. } in archive.entries() {
+            let (stored, path) = (header.raw_name(), header.name()?);
+            are_mixed |= !stored.is_ascii() && *path != *stored;
+            for name in strings::tokenize_any(&path, b"/\\").filter(|it| !it.is_ascii()) {
+                hashes.try_reserve(1)?;
+                hashes.push(hash(name));
+            }
         }
+        hashes.sort_unstable();
+        Ok(Self { hashes, are_mixed })
     }
-    sort_by(&mut all, Ord::cmp)?;
-    Ok(all)
+
+    /// For a target that can be UTF-8 as well as what it is `decoded` from
+    #[optimize(size)]
+    fn speak_for(&self, target: &[u8], decoded: &[u8]) -> bool {
+        let is_known = |name: &&[u8]| self.hashes.binary_search(&hash(name)).is_ok();
+        let [known, others] =
+            [target, decoded].map(|it| strings::split(it, b"/").filter(is_known).count());
+        known >= others && (known > 0 || !self.are_mixed)
+    }
 }
 
-/// To one of [`destinations_in`] the archive, or to a directory on the way
-#[optimize(size)]
-fn leads_to_entry(link: &[u8], target: &[u8], destinations: &[Vec<u8>]) -> Result<bool> {
-    let path = Path::join(&[bun_paths::dirname(link).unwrap_or_default(), target]);
-    Ok(destination_of(&path, true)?.is_some_and(|path| {
-        let at = destinations.partition_point(|it| *it < path);
-        (destinations.get(at)).is_some_and(|it| it.starts_with(&path))
-    }))
-}
-
-/// Like a name
+/// Name by name, each of which need not be in `encoding`
 #[optimize(size)]
 fn decode_target(target: &[u8], encoding: Option<Decode<'_>>) -> Result<Vec<u8>> {
-    let mut decoded = Vec::new();
-    match encoding.map(|decode| decode(target, &mut decoded)) {
-        None | Some(Err(Problem::OtherEncoding)) => {}
-        Some(result) => return Ok(result.map(|()| decoded)?),
-    }
     // Where there are symlinks, a backslash is no slash. `decode_name` goes by whether there is one.
     let mut with_slash = Path::from(target);
     with_slash.extend_from_slice(b"/");
-    let decoded = decode_name(&with_slash)?;
-    gathered(decoded[..decoded.len() - 1].iter().copied())
+    let usual = decode_name(&with_slash)?;
+    let (mut decoded, mut other) = (Vec::new(), Vec::new());
+    for (stored, usual) in strings::split(target, b"/").zip(strings::split(&usual, b"/")) {
+        other.clear();
+        let name = match encoding.filter(|_| !stored.is_ascii()) {
+            Some(decode) => match decode(stored, &mut other) {
+                Err(Problem::OtherEncoding) => usual,
+                result => result.map(|()| &*other)?,
+            },
+            None => usual,
+        };
+        decoded.try_reserve(name.len() + 1)?;
+        decoded.extend_from_slice(name);
+        decoded.push(b'/');
+    }
+    decoded.pop();
+    Ok(decoded)
 }
 
 /// Returns how many files, directories and symlinks there are now. With `to_ms`, they have the times of their entries.
@@ -880,7 +899,7 @@ pub fn extract(
 
     let (mut symlinks, mut target) = (DeferredSymlinks::default(), Vec::new());
     let mut reader = reader_with(options.password.as_ref());
-    let mut destinations = None;
+    let mut names = None;
     for link in (chosen[count..].iter()).filter(|it| it.contents.size < MAX_PATH_BYTES as u64) {
         target.clear();
         let read = reader.read_all(&input.view(), link.contents, Checksum::Verify, &mut target);
@@ -895,25 +914,25 @@ pub fn extract(
             ));
         }
         let mut target = Cow::Borrowed(in_header.unwrap_or(&target));
-        path.set(link.with.path_in(&paths));
-        if entry.is_some_and(|it| it.header.lacks_encoding_of(&target))
-            && DeferredSymlinks::may_take(&path, &target)
+        let count_of = |slash| strings::count_char(&target, slash);
+        if cfg!(unix)
+            && entry.is_some_and(|it| it.header.lacks_encoding_of(&target))
+            && count_of(b'/') + count_of(b'\\') < MAX_DEPTH
         {
             let decoded = decode_target(&target, options.encoding)?;
             // A symlink whose own name is ASCII has no reason to be flagged.
             let is_utf8 = *decoded != *target && strings::is_valid_utf8(&target) && {
-                let all = match &destinations {
-                    Some(all) => all,
-                    None => destinations.insert(destinations_in(&archive)?),
+                let names = match &names {
+                    Some(names) => names,
+                    None => names.insert(Names::of(&archive)?),
                 };
-                let link = Path::from(&path);
-                leads_to_entry(&link, &target, all)?
-                    || !(archive.has_decoded_names() || leads_to_entry(&link, &decoded, all)?)
+                names.speak_for(&target, &decoded)
             };
             if !is_utf8 {
                 target = decoded.into();
             }
         }
+        path.set(link.with.path_in(&paths));
         symlinks.add(&path, &target, link.with.modified, filter)?;
     }
 

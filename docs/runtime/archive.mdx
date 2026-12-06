@@ -521,7 +521,7 @@ Bun decrypts ZipCrypto and the AES encryption of WinZip (AE-1 and AE-2, with key
 const archive = new Bun.Archive(Bun.file("資料.zip"), { encoding: "shift_jis" });
 ```
 
-`encoding` applies to each path that the archive does not mark as UTF-8 and does not also have in Unicode. It also applies to the target of a symlink, unless the target is UTF-8 and leads to an entry. The option takes the labels of `TextDecoder`, other than those of UTF-16 and ISO-2022-JP, and the code pages that Windows uses for zip archives:
+`encoding` applies to each path that the archive does not mark as UTF-8 and does not also have in Unicode. The option takes the labels of `TextDecoder`, other than those of UTF-16 and ISO-2022-JP, and the code pages that Windows uses for zip archives:
 
 | `encoding`                 | Windows in                                  |
 | -------------------------- | ------------------------------------------- |
@@ -541,6 +541,8 @@ const archive = new Bun.Archive(Bun.file("資料.zip"), { encoding: "shift_jis" 
 | `"cp936"` or `"gbk"`       | Simplified Chinese                          |
 | `"cp950"` or `"big5"`      | Traditional Chinese                         |
 | `"cp949"` or `"euc-kr"`    | Korean                                      |
+
+An archive has no Unicode form of the target of a symlink, so `encoding` applies to it even if the paths do not need it. A target that is valid UTF-8 stays if that fits the names in the archive. A name in a target that is not valid in the encoding is read as without the option.
 
 If a path is not valid in the encoding, `files()` and `extract()` reject with `ERR_ENCODING_INVALID_ENCODED_DATA`, whatever the glob is. Some tools write UTF-8 and do not mark it. To accept both, try `"utf-8"` first:
 

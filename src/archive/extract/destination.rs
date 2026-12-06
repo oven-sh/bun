@@ -186,7 +186,7 @@ pub fn destination_of(name: &[u8], is_directory: bool) -> Result<Option<Vec<u8>>
 }
 
 /// A system call takes a walk through all of them.
-const MAX_DEPTH: usize = 256;
+pub(crate) const MAX_DEPTH: usize = 256;
 
 /// What DEFLATE can make of an archive of `len` bytes, 258 bytes of 2 bits.
 pub(crate) fn most_contents_of(len: u64) -> u64 {
@@ -534,14 +534,6 @@ pub(crate) struct DeferredSymlinks {
 
 #[cfg(unix)]
 impl DeferredSymlinks {
-    /// As far as no filter has a say in it
-    pub(crate) fn may_take(path: &OSPath, target: &[u8]) -> bool {
-        target.len() < MAX_PATH_BYTES
-            && strings::count_char(target, b'/') < MAX_DEPTH
-            && !strings::contains_char(target, 0)
-            && is_symlink_target_safe(path, target)
-    }
-
     /// Returns whether it is one to make.
     pub(crate) fn add(
         &mut self,
@@ -557,7 +549,12 @@ impl DeferredSymlinks {
             make_legal_on_macos(target.as_mut_slice());
         }
         let target = target.as_bytes();
-        if !Self::may_take(path, target) || !may_lead(filter, path, target) {
+        if target.len() >= MAX_PATH_BYTES
+            || strings::count_char(target, b'/') >= MAX_DEPTH
+            || strings::contains_char(target, 0)
+            || !is_symlink_target_safe(path, target)
+            || !may_lead(filter, path, target)
+        {
             return Ok(false);
         }
         let len = path.len() + target.len() + 2;
@@ -645,10 +642,6 @@ impl DeferredSymlinks {
 
 #[cfg(windows)]
 impl DeferredSymlinks {
-    pub(crate) fn may_take(_: &OSPath, _: &[u8]) -> bool {
-        false
-    }
-
     pub(crate) fn add(
         &mut self,
         _: &OSPath,

@@ -56,6 +56,8 @@ pub(crate) struct FileSink {
     pipe: JsCell<streams::PipeCell>,
     /// A write or source failure that is not a JS value; a JS one lives on `pipe` and sets `stream_js_error`.
     stream_error: JsCell<Option<streams::StreamError>>,
+    /// A `write()` or `end()` found the other end closed.
+    reader_gone: Cell<bool>,
     stream_js_error: Cell<bool>,
     /// `Bun.write` only: why a `flush()` lost its bytes. The source got it too, so an error of its own goes first.
     flush_error: JsCell<Option<streams::StreamError>>,
@@ -462,6 +464,12 @@ impl FileSink {
             return;
         };
         crate::dispatch::fold(detach(cell, global));
+    }
+
+    fn note_reader_gone(&self, err: &sys::Error) {
+        if matches!(err.get_errno(), sys::E::EPIPE | sys::E::ECONNRESET) {
+            self.reader_gone.set(true);
+        }
     }
 
     fn has_stream_error(&self) -> bool {
@@ -1038,6 +1046,7 @@ impl FileSink {
                 sys::Result::Ok(JSValue::js_number(written as f64))
             }
             WriteResult::Err(err) => {
+                self.note_reader_gone(&err);
                 // `writer.end()` below runs `on_close`, which settles a piped stream with it.
                 self.record_stream_error(streams::StreamError::Error(err.clone()));
                 self.done.set(true);
@@ -1192,6 +1201,7 @@ impl FileSink {
                 streams::Writable::Temporary(amt as u64)
             }
             WriteResult::Err(err) => {
+                self.note_reader_gone(&err);
                 // A backpressured `write()` left its promise outstanding. `Writable::Err` becomes a
                 // second, already rejected promise, and the caller of `write()` is awaiting the first:
                 // the failure would be reported twice, once as an unhandled rejection. As in `end()`,
@@ -1256,6 +1266,7 @@ impl FileSink {
             run_pending_armed: Cell::new(false),
             pipe: JsCell::new(streams::PipeCell::default()),
             stream_error: JsCell::new(None),
+            reader_gone: Cell::new(false),
             stream_js_error: Cell::new(false),
             flush_error: JsCell::new(None),
             stream_bytes: Cell::new(None),
@@ -1468,7 +1479,14 @@ impl FileSink {
             readable_stream::NativeWireResult::NotNative => {}
         }
 
-        self.assign_to_js_stream(stream, controller, global_this)
+        let result = self.assign_to_js_stream(stream, controller, global_this)?;
+        // A child need not read its stdin. Other failures at this point, such as a locked stream, stay reported.
+        if self.reader_gone.get()
+            && let Some(pump) = result.as_any_promise()
+        {
+            pump.set_handled(global_this.vm());
+        }
+        Ok(result)
     }
 
     /// Pump a JS `stream` in through the pipe's `controller`; the writer is ended when the pump settles.

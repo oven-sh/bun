@@ -1357,8 +1357,6 @@ pub use bun_uws_sys::socket::{
 /// handler body serves HTTP/1.1 and HTTP/3. Re-exported from `bun_uws_sys` —
 /// the sys-crate version already carries `header`/`method`/`url`/`set_yield`,
 /// so route handlers need no local extension trait.
-/// Variants: `H1(*mut Request)`, `H3(*mut H3::Request)` (same field types as
-/// the previous local enum — both crates name `bun_uws_sys::{Request, h3::Request}`).
 pub use bun_uws_sys::AnyRequest;
 
 /// Transport-agnostic response handle. Re-exported from `bun_uws_sys` — the

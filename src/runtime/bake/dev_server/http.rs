@@ -2,9 +2,9 @@
 
 use super::*;
 
-/// Handler dispatch for `dev_route_tramp`. A fn pointer cannot be a const
+/// Handler dispatch for `on_dev_route`. A fn pointer cannot be a const
 /// generic, so use a `ConstParamTy` enum instead and
-/// `match` inside the trampoline (the optimizer folds the constant `match`).
+/// `match` on it (the optimizer folds the constant `match`).
 #[derive(Copy, Clone, Eq, PartialEq, ::core::marker::ConstParamTy)]
 pub(super) enum DevHandlerId {
     JsRequest,
@@ -144,90 +144,35 @@ pub(super) fn origin_forbidden(resp: AnyResponse) {
     });
 }
 
-/// `extern "C"` trampoline: recovers `&mut DevServer` from user-data and wraps
-/// the raw `uws_res` as `AnyResponse`, then calls the handler for `ID`.
-pub(super) extern "C" fn dev_route_tramp<const SSL: bool, const ID: DevHandlerId>(
-    res: *mut bun_uws_sys::uws_res,
-    req: *mut bun_uws_sys::Request,
-    ud: *mut c_void,
-) {
-    // SAFETY: `ud` is the `DevServer` that `set_routes` registered; the server clears
-    // the routes before it drops it. uWS passes a non-null `Request*` that is valid
-    // for the callback and that nothing else uses meanwhile. Every handler below takes
-    // `&mut DevServer`, so this asks for no more exclusivity than they do.
-    let (dev, req) = unsafe { (&mut *ud.cast::<DevServer>(), &mut *req) };
-    let resp = if SSL {
-        AnyResponse::SSL(res.cast::<bun_uws_sys::response::TLSResponse>())
-    } else {
-        AnyResponse::TCP(res.cast::<bun_uws_sys::response::TCPResponse>())
-    };
+pub(super) fn on_dev_route<const SSL: bool, const ID: DevHandlerId>(
+    dev: &mut DevServer,
+    req: &Request,
+    res: &mut bun_uws_sys::response::Response<SSL>,
+) -> JsResult<()> {
+    let resp = AnyResponse::from(&mut *res);
     if !is_allowed_dev_host(dev, req) {
-        return host_forbidden(resp);
+        host_forbidden(resp);
+        return Ok(());
     }
     if matches!(ID, DevHandlerId::ReportError | DevHandlerId::UnrefSourceMap)
         && !is_allowed_dev_origin(req)
     {
-        return origin_forbidden(resp);
+        origin_forbidden(resp);
+        return Ok(());
     }
     match ID {
         DevHandlerId::JsRequest => on_js_request(dev, req, resp),
         DevHandlerId::AssetRequest => on_asset_request(dev, req, resp),
         DevHandlerId::SrcRequest => on_src_request(dev, req, resp),
-        DevHandlerId::ReportError => on_report_error_request(dev, req, resp),
-        DevHandlerId::UnrefSourceMap => on_unref_source_map_request(dev, req, resp),
+        DevHandlerId::ReportError => ErrorReportRequest::run(dev, req, res),
+        DevHandlerId::UnrefSourceMap => UnrefSourceMapRequest::run(dev, req, res),
         DevHandlerId::NotFound => on_not_found(dev, req, resp),
-        DevHandlerId::Request => {
-            // The catch-all route can reach a framework request handler; this
-            // trampoline folds what bundling for it left pending.
-            crate::dispatch::fold(on_request(dev, req, resp));
-        }
+        DevHandlerId::Request => return on_request(dev, req, resp),
     }
+    Ok(())
 }
 
-fn on_report_error_request(dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
-    use bun_uws_sys::thunk::OpaqueHandle as _;
-    match resp {
-        AnyResponse::SSL(r) => {
-            ErrorReportRequest::run(dev, req, bun_uws_sys::response::TLSResponse::as_handle(r))
-        }
-        AnyResponse::TCP(r) => {
-            ErrorReportRequest::run(dev, req, bun_uws_sys::response::TCPResponse::as_handle(r))
-        }
-        AnyResponse::H3(_) | AnyResponse::H2(_) => not_found(resp),
-    }
-}
-
-fn on_unref_source_map_request(dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
-    use bun_uws_sys::thunk::OpaqueHandle as _;
-    match resp {
-        AnyResponse::SSL(r) => {
-            UnrefSourceMapRequest::run(dev, req, bun_uws_sys::response::TLSResponse::as_handle(r))
-        }
-        AnyResponse::TCP(r) => {
-            UnrefSourceMapRequest::run(dev, req, bun_uws_sys::response::TCPResponse::as_handle(r))
-        }
-        AnyResponse::H3(_) | AnyResponse::H2(_) => not_found(resp),
-    }
-}
-
-// `ResponseLike` for the concrete `Response<SSL>` (used by `on_websocket_upgrade`).
-impl<const SSL: bool> ResponseLike for bun_uws_sys::response::Response<SSL> {
-    fn write_status(&mut self, status: &[u8]) {
-        bun_uws_sys::response::Response::<SSL>::write_status(self, status)
-    }
-    fn end(&mut self, data: &[u8], close_connection: bool) {
-        bun_uws_sys::response::Response::<SSL>::end(self, data, close_connection)
-    }
-    fn as_any_response(&mut self) -> bun_uws::AnyResponse {
-        if SSL {
-            bun_uws::AnyResponse::SSL(std::ptr::from_mut::<Self>(self).cast())
-        } else {
-            bun_uws::AnyResponse::TCP(std::ptr::from_mut::<Self>(self).cast())
-        }
-    }
-}
-
-fn on_not_found(_: &mut DevServer, _: &mut Request, resp: AnyResponse) {
+fn on_not_found(_: &mut DevServer, _: &Request, resp: AnyResponse) {
     not_found(resp);
 }
 
@@ -253,7 +198,7 @@ pub(super) fn on_outdated_js_corked(resp: AnyResponse) {
     );
 }
 
-fn on_js_request(dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
+fn on_js_request(dev: &mut DevServer, req: &Request, resp: AnyResponse) {
     let route_id = req.parameter(0);
     let is_map = strings::has_suffix_comptime(route_id, b".js.map");
     if !is_map && !strings::has_suffix_comptime(route_id, b".js") {
@@ -308,7 +253,7 @@ fn on_js_request(dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
     );
 }
 
-fn on_asset_request(dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
+fn on_asset_request(dev: &mut DevServer, req: &Request, resp: AnyResponse) {
     let param = req.parameter(0);
     if param.len() < ::core::mem::size_of::<u64>() * 2 {
         return not_found(resp);
@@ -327,7 +272,7 @@ fn on_asset_request(dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
 
 pub(super) use bun_core::fmt::parse_hex_to_u64;
 
-fn on_src_request(_dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
+fn on_src_request(_dev: &mut DevServer, req: &Request, resp: AnyResponse) {
     if req.header(b"open-in-editor").is_none() {
         resp.write_status(b"501 Not Implemented");
         resp.end(
@@ -342,7 +287,7 @@ fn on_src_request(_dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
     resp.end(b"TODO", false);
 }
 
-fn on_request(dev: &mut DevServer, req: &mut Request, mut resp: AnyResponse) -> JsResult<()> {
+fn on_request(dev: &mut DevServer, req: &Request, resp: AnyResponse) -> JsResult<()> {
     let pathname = extract_pathname_from_url(req.url());
     let matched = dev.router.match_slow(pathname, &mut Default::default());
     if let Some(route_index) = matched {
@@ -350,7 +295,7 @@ fn on_request(dev: &mut DevServer, req: &mut Request, mut resp: AnyResponse) -> 
             .get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index))
             .expect("oom");
         let mut ctx = RequestEnsureRouteBundledCtx {
-            req: ReqOrSaved::Req(req),
+            req,
             resp,
             kind: deferred_request::HandlerKind::ServerHandler,
             route_bundle_index,
@@ -377,11 +322,11 @@ fn on_request(dev: &mut DevServer, req: &mut Request, mut resp: AnyResponse) -> 
         return Ok(());
     }
 
-    send_built_in_not_found(&mut resp);
+    send_built_in_not_found(resp);
     Ok(())
 }
 
-fn send_built_in_not_found<R: ResponseLike>(resp: &mut R) {
+fn send_built_in_not_found(resp: AnyResponse) {
     let message = b"404 Not Found";
     resp.write_status(b"404 Not Found");
     resp.end(message, true);
@@ -400,10 +345,11 @@ impl bun_uws_sys::body_reader_mixin::BodyReaderHandler for UnrefSourceMapRequest
 }
 
 impl UnrefSourceMapRequest {
-    fn run<R>(dev: &mut DevServer, _: &mut Request, resp: &mut R)
-    where
-        R: bun_uws_sys::body_reader_mixin::BodyResponse,
-    {
+    fn run<const SSL: bool>(
+        dev: &mut DevServer,
+        _: &Request,
+        resp: &mut bun_uws_sys::response::Response<SSL>,
+    ) {
         let dev = PendingRequest::new(bun_ptr::BackRef::new_mut(dev));
         uws::BodyReaderMixin::read_body(UnrefSourceMapRequest { dev }, resp);
     }

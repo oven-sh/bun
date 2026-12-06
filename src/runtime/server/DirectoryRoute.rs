@@ -107,7 +107,7 @@ impl DirectoryRoute {
         self.on(req, resp, method);
     }
 
-    fn on(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse, method: Method) {
+    fn on(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse, method: Method) {
         debug_assert!(self.server.get().is_some());
         let route = PendingRequest::new(self);
 
@@ -116,7 +116,7 @@ impl DirectoryRoute {
             resolve_subpath(req.url(), &route.url_prefix, &mut path_buf.0[..])
         else {
             bun_output::scoped_log!(DirectoryRoute, "reject {}", bstr::BStr::new(req.url()));
-            write_miss(&mut req, resp);
+            write_miss(&req, resp);
             return;
         };
         let rel: &[u8] = &path_buf.0[..rel_len];
@@ -127,7 +127,7 @@ impl DirectoryRoute {
                 let mut loc = bun_paths::path_buffer_pool::get();
                 let n = build_slash_redirect(req.url(), &mut loc.0[..]);
                 if n == 0 {
-                    write_miss(&mut req, resp);
+                    write_miss(&req, resp);
                     return;
                 }
                 req.set_yield(false);
@@ -138,7 +138,7 @@ impl DirectoryRoute {
             }
             None => {
                 bun_output::scoped_log!(DirectoryRoute, "miss  {}", bstr::BStr::new(rel));
-                write_miss(&mut req, resp);
+                write_miss(&req, resp);
                 return;
             }
         };
@@ -325,7 +325,7 @@ enum Subpath {
     RedirectSlash,
 }
 
-fn write_miss(req: &mut AnyRequest, resp: AnyResponse) {
+fn write_miss(req: &AnyRequest, resp: AnyResponse) {
     req.set_yield(false);
     write_status(resp, 404);
     resp.end(b"", resp.should_close_connection());

@@ -67,7 +67,7 @@ private:
     }
 
 public:
-    /* WebSockets in src/uws_sys/WebSocket.rs, which OwnedApp owns. */
+    /* WebSockets in src/uws_sys/WebSocket.rs, which App in App.rs owns. */
     const void *webSockets = nullptr;
 
     /* Server name. See us_listen_socket_add_server_name for ownClientAuth. */

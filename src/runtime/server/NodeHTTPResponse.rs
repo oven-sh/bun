@@ -342,7 +342,7 @@ fn on_timeout_shim(this: *mut NodeHTTPResponse, resp: uws::AnyResponse) {
     // R-2: deref as shared (`&*const`) — bodies take `&self`.
     unsafe { (*this.cast_const()).on_timeout(resp) }
 }
-fn on_data_shim(this: *mut NodeHTTPResponse, chunk: &[u8], last: bool) {
+fn on_data_shim(this: *mut NodeHTTPResponse, _: uws::AnyResponse, chunk: &[u8], last: bool) {
     // SAFETY: see on_timeout_shim.
     unsafe { (*this.cast_const()).on_data(chunk, last) }
 }
@@ -2755,15 +2755,12 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
     has_body: &mut bool,
     hands_off_head: &mut bool,
     dispatch_bits: &mut u32,
-    request: *mut uws_sys::Request,
+    request_ref: &uws_sys::Request,
     is_ssl: i32,
     response_ptr: *mut c_void,
     is_current: bool,
     node_response_ptr: &mut Option<RefPtr<NodeHTTPResponse>>,
 ) -> JSValue {
-    // S008: `uws::Request` is an `opaque_ffi!` ZST — safe deref.
-    let request_ref = bun_opaque::opaque_deref(request.cast_const());
-
     let vm = VirtualMachine::get();
     let method = HttpMethod::which(request_ref.method()).unwrap_or(HttpMethod::OPTIONS);
     // Like llhttp, the framing decides, not the method. CONNECT has no body: no byte after its head is parsed.

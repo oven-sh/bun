@@ -90,7 +90,7 @@ impl<'a> UsIoVec<'a> {
     }
 
     pub(crate) fn as_slice(self) -> &'a [u8] {
-        // SAFETY: these are the parts of the slice that `new` took.
+        // SAFETY: `base` and `len` describe the slice passed to `new`, or bytes from C that are valid for `'a`.
         unsafe { core::slice::from_raw_parts(self.base, self.len) }
     }
 }

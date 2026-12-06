@@ -35,7 +35,6 @@ typedef struct uws_h3_res_s uws_h3_res_t;
 typedef struct uws_h3_req_s uws_h3_req_t;
 
 typedef void (*uws_h3_method_handler)(uws_h3_res_t*, uws_h3_req_t*, void*);
-typedef void (*uws_h3_listen_handler)(us_quic_udp_t*, void*);
 
 /* ───── app ───── */
 
@@ -56,40 +55,18 @@ bool uws_h3_app_add_server_name(uws_h3_app_t* app, const char* hostname,
     return ((H3App*)app)->addServerNameWithOptions(hostname, options);
 }
 
-#define H3_ROUTE(name, method)                                                                       \
-    void uws_h3_app_##name(uws_h3_app_t* app, const char* pattern, size_t pattern_len,               \
-        uws_h3_method_handler handler, void* user_data)                                              \
-    {                                                                                                \
-        if (handler == nullptr) return;                                                              \
-        ((H3App*)app)->method(sv(pattern, pattern_len), [handler, user_data](auto* res, auto* req) { \
-            handler((uws_h3_res_t*)res, (uws_h3_req_t*)req, user_data);                              \
-        });                                                                                          \
-    }
-H3_ROUTE(get, get)
-H3_ROUTE(post, post)
-H3_ROUTE(options, options)
-H3_ROUTE(delete, del)
-H3_ROUTE(patch, patch)
-H3_ROUTE(put, put)
-H3_ROUTE(head, head)
-H3_ROUTE(connect, connect)
-H3_ROUTE(trace, trace)
-H3_ROUTE(any, any)
-#undef H3_ROUTE
-
-void uws_h3_app_listen_with_config(uws_h3_app_t* app, const char* host, uint16_t port,
-    int32_t options, uws_h3_listen_handler handler, void* user_data)
+us_quic_udp_t* uws_h3_app_listen_with_config(uws_h3_app_t* app, const char* host, uint16_t port, int32_t options)
 {
     std::string h = host && host[0] ? std::string(host) : std::string {};
-    ((H3App*)app)->listen(h, port, options, [handler, user_data](us_quic_udp_t* ls) {
-        handler(ls, user_data);
-    });
+    us_quic_udp_t* socket;
+    ((H3App*)app)->listen(h, port, options, [&](us_quic_udp_t* ls) { socket = ls; });
+    return socket;
 }
 
 int uws_h3_listen_socket_port(us_quic_udp_t* ls) { return us_quic_listen_socket_port(ls); }
-int uws_h3_listen_socket_local_address(us_quic_udp_t* ls, char* buf, int len)
+int uws_h3_listen_socket_local_address(us_quic_udp_t* ls, char (&buf)[16])
 {
-    return us_quic_listen_socket_local_address(ls, buf, len);
+    return us_quic_listen_socket_local_address(ls, buf, sizeof(buf));
 }
 void uws_h3_listen_socket_close(us_quic_udp_t* ls) { us_quic_listen_socket_close(ls); }
 
@@ -230,29 +207,37 @@ void uws_h3_req_set_yield(uws_h3_req_t* req, bool y) { ((Http3Request*)req)->set
 
 /* The FFI contract requires a non-null pointer; a default-
  * constructed string_view has data() == nullptr, so normalise empties. */
-static inline size_t ffi_sv(std::string_view v, const char** dest)
+static inline void ffi_sv(std::string_view v, us_iovec_t* dest)
 {
-    *dest = v.empty() ? "" : v.data();
-    return v.length();
+    *dest = { (void*)(v.empty() ? "" : v.data()), v.length() };
 }
 
-size_t uws_h3_req_get_url(uws_h3_req_t* req, const char** dest)
+void uws_h3_req_get_url(uws_h3_req_t* req, us_iovec_t* dest)
 {
-    return ffi_sv(((Http3Request*)req)->getFullUrl(), dest);
+    ffi_sv(((Http3Request*)req)->getFullUrl(), dest);
 }
 
-size_t uws_h3_req_get_method(uws_h3_req_t* req, const char** dest)
+void uws_h3_req_get_method(uws_h3_req_t* req, us_iovec_t* dest)
 {
-    return ffi_sv(((Http3Request*)req)->getMethod(), dest);
+    ffi_sv(((Http3Request*)req)->getMethod(), dest);
 }
 
 uint64_t uws_h3_req_get_content_length(uws_h3_req_t* req) { return ((Http3Request*)req)->getContentLength(); }
 
-size_t uws_h3_req_get_header(uws_h3_req_t* req, const char* lower, size_t lower_len, const char** dest)
+void uws_h3_req_get_header(uws_h3_req_t* req, const us_iovec_t* lower, us_iovec_t* dest)
 {
-    return ffi_sv(((Http3Request*)req)->getHeader(sv(lower, lower_len)), dest);
+    ffi_sv(((Http3Request*)req)->getHeader(sv((const char*)lower->iov_base, lower->iov_len)), dest);
 }
 
 #pragma clang attribute pop
+
+/* Not always_inline, so that the switch in uws_add_route is not duplicated in every caller. */
+void uws_h3_app_route(uws_h3_app_t* app, uws_route_kind_t kind, const us_iovec_t* pattern, uws_h3_method_handler handler, void* user_data)
+{
+    uWS::MoveOnlyFunction<void(Http3Response*, Http3Request*)> route = [handler, user_data](auto* res, auto* req) {
+        handler((uws_h3_res_t*)res, (uws_h3_req_t*)req, user_data);
+    };
+    uws_add_route((H3App*)app, kind, sv((const char*)pattern->iov_base, pattern->iov_len), std::move(route));
+}
 
 } // extern "C"

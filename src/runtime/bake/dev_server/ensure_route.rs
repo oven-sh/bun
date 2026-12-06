@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) struct RequestEnsureRouteBundledCtx<'a> {
-    pub(super) req: ReqOrSaved<'a>,
+    pub(super) req: &'a Request,
     pub(super) resp: AnyResponse,
     pub(super) kind: deferred_request::HandlerKind,
     pub(super) route_bundle_index: route_bundle::Index,
@@ -15,12 +15,11 @@ impl RequestEnsureRouteBundledCtx<'_> {
         dev: &mut DevServer,
         bundle_field: BundleQueueType,
     ) -> JsResult<Deferral> {
-        let req = ::core::mem::replace(&mut self.req, ReqOrSaved::Aborted);
         Ok(dev.defer_request(
             bundle_field,
             self.route_bundle_index,
             self.kind,
-            req,
+            self.req,
             self.resp,
         )?)
     }
@@ -28,14 +27,11 @@ impl RequestEnsureRouteBundledCtx<'_> {
     fn on_loaded(&mut self, dev: &mut DevServer) -> JsResult<()> {
         match self.kind {
             deferred_request::HandlerKind::ServerHandler => {
-                let req = match ::core::mem::replace(&mut self.req, ReqOrSaved::Aborted) {
-                    ReqOrSaved::Req(r) => SavedRequestUnion::Stack(r),
-                    ReqOrSaved::Aborted => unreachable!(),
-                };
+                let req = SavedRequestUnion::Stack(self.req);
                 dev.on_framework_request_with_bundle(self.route_bundle_index, req, self.resp)
             }
             deferred_request::HandlerKind::BundledHtmlPage => {
-                let method = self.req.method();
+                let method = Method::which(self.req.method()).unwrap_or(Method::POST);
                 dev.on_html_request_with_bundle(self.route_bundle_index, self.resp, method);
                 Ok(())
             }
@@ -235,32 +231,15 @@ pub(super) fn ensure_route_is_bundled(
     }
 }
 
-pub(super) enum ReqOrSaved<'a> {
-    Req(&'a mut Request),
-    Aborted,
-}
-
-impl ReqOrSaved<'_> {
-    fn method(&self) -> Method {
-        match self {
-            ReqOrSaved::Req(req) => Method::which(req.method()).unwrap_or(Method::POST),
-            ReqOrSaved::Aborted => unreachable!(),
-        }
-    }
-}
-
 impl DevServer {
     fn defer_request(
         &mut self,
         bundle_field: BundleQueueType,
         route_bundle_index: route_bundle::Index,
         kind: deferred_request::HandlerKind,
-        req: ReqOrSaved<'_>,
+        req: &Request,
         resp: AnyResponse,
     ) -> crate::Result<Deferral> {
-        let ReqOrSaved::Req(req) = req else {
-            unreachable!()
-        };
         let method = Method::which(req.method()).unwrap_or(Method::GET);
 
         match kind {
@@ -361,7 +340,7 @@ impl DevServer {
     pub(crate) fn respond_for_html_bundle(
         &mut self,
         html: &bun_ptr::RefPtr<HTMLBundleRoute>,
-        req: &mut Request,
+        req: &Request,
         resp: AnyResponse,
     ) -> Result<(), AllocError> {
         if !is_allowed_dev_host(self, req) {
@@ -372,7 +351,7 @@ impl DevServer {
             .get_or_put_route_bundle(route_bundle::UnresolvedIndex::Html(html))
             .map_err(|_| AllocError)?;
         let mut ctx = RequestEnsureRouteBundledCtx {
-            req: ReqOrSaved::Req(req),
+            req,
             resp,
             kind: deferred_request::HandlerKind::BundledHtmlPage,
             route_bundle_index,

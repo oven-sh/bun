@@ -1,36 +1,6 @@
 use crate::AnyResponse;
 use crate::response::Response;
 
-/// Response types that can drive a `BodyReaderMixin`: must support registering
-/// data/abort callbacks.
-///
-/// Only `Response<SSL>` is wired today (DevServer's only consumer is HTTP/1.x).
-pub trait BodyResponse: Sized + 'static {
-    fn on_data<U, H>(&mut self, handler: H, ctx: *mut U)
-    where
-        H: Fn(*mut U, AnyResponse, &[u8], bool) + Copy + 'static;
-    fn on_aborted<U, H>(&mut self, handler: H, ctx: *mut U)
-    where
-        H: Fn(*mut U, AnyResponse) + Copy + 'static;
-}
-
-impl<const SSL: bool> BodyResponse for Response<SSL> {
-    #[inline]
-    fn on_data<U, H>(&mut self, handler: H, ctx: *mut U)
-    where
-        H: Fn(*mut U, AnyResponse, &[u8], bool) + Copy + 'static,
-    {
-        Response::<SSL>::on_data(self, handler, ctx)
-    }
-    #[inline]
-    fn on_aborted<U, H>(&mut self, handler: H, ctx: *mut U)
-    where
-        H: Fn(*mut U, AnyResponse) + Copy + 'static,
-    {
-        Response::<SSL>::on_aborted(self, handler, ctx)
-    }
-}
-
 /// Dropped once the request is answered or aborted.
 pub trait BodyReaderHandler: 'static {
     fn on_body(&self, body: &[u8], resp: AnyResponse) -> crate::Result<()>;
@@ -45,7 +15,7 @@ pub struct BodyReaderMixin<H: BodyReaderHandler> {
 const MAX_BODY_SIZE: usize = 1024 * 1024 * 128;
 
 impl<H: BodyReaderHandler> BodyReaderMixin<H> {
-    pub fn read_body<R: BodyResponse>(handler: H, resp: &mut R) {
+    pub fn read_body<const SSL: bool>(handler: H, resp: &mut Response<SSL>) {
         let this = bun_core::heap::into_raw(Box::new(Self {
             handler,
             body: Vec::new(),

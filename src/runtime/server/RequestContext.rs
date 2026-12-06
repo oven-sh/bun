@@ -33,7 +33,6 @@ use crate::webcore::{
 // chunking, a response never owns the connection (no `Connection: close`,
 // no `Transfer-Encoding`, no upgrade), and the response handle stays valid
 // after `end()` until its `onAborted` fires to say the stream is gone.
-pub(crate) type Req<const SSL_ENABLED: bool, const MUX: bool> = c_void;
 
 pub(crate) type ResponseStream<const SSL_ENABLED: bool> =
     crate::webcore::streams::HTTPServerWritable<SSL_ENABLED>;
@@ -100,7 +99,8 @@ pub(crate) struct RequestContext<const SSL_ENABLED: bool, const DEBUG_MODE: bool
     /// BACKREF to the `Server`, which outlives its requests. `None` once detached.
     server: JsCell<Option<PendingRequest<bun_ptr::BackRef<NewServer<SSL_ENABLED, DEBUG_MODE>>>>>,
     pub(crate) resp: AttachedResponse<Self>,
-    pub(crate) req: Cell<Option<*mut Req<SSL_ENABLED, MUX>>>,
+    /// HTTP/1 only: HTTP/2 and HTTP/3 populate url/headers eagerly.
+    req: Cell<Option<NonNull<uws::Request>>>,
     pub(crate) request_weakref: JsCell<request::WeakRef>,
     pub(crate) signal: JsCell<Option<jsc::PendingAbortSignal>>,
     pub method: Method,
@@ -174,8 +174,6 @@ pub(crate) struct RequestContext<const SSL_ENABLED: bool, const DEBUG_MODE: bool
 impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
     RequestContext<SSL_ENABLED, DEBUG_MODE, MUX>
 {
-    pub(crate) const IS_MUX: bool = MUX;
-
     #[inline]
     pub(crate) fn as_ctx_ptr(&self) -> *mut Self {
         let p = self.root.get();
@@ -262,6 +260,10 @@ impl<const SSL: bool, const DBG: bool, const MUX: bool> Dispatch<SSL, DBG, MUX> 
     pub(crate) fn new(ctx: &RequestContext<SSL, DBG, MUX>) -> Self {
         ctx.dispatch_count.update(|count| count + 1);
         Self(bun_ptr::BackRef::new(ctx))
+    }
+
+    pub(crate) fn as_non_null(&self) -> NonNull<RequestContext<SSL, DBG, MUX>> {
+        self.0.into()
     }
 }
 
@@ -518,8 +520,10 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         self.flags.set_has_abort_handler(true);
         if resp.is_closed() {
             // `req` is still set only while the dispatch is on the stack: snapshot as `to_async` would have.
-            if let (Some(req), Some(request)) = (self.req.get(), self.request()) {
-                self.to_async_without_abort_handler(req, request);
+            if let Some(request) = self.request()
+                && let Some(req) = self.req()
+            {
+                self.to_async_without_abort_handler(Some(req), request);
             }
             Self::on_abort(self.as_ctx_ptr(), resp);
             return;
@@ -1252,32 +1256,36 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         this.send_writable_bytes_for_complete_response_buffer(write_offset, resp)
     }
 
-    #[inline]
-    fn any_request(r: *mut Req<SSL_ENABLED, MUX>) -> uws::AnyRequest {
-        if MUX {
-            uws::AnyRequest::H3(r.cast::<bun_uws_sys::h3::Request>())
-        } else {
-            uws::AnyRequest::H1(r.cast::<bun_uws_sys::Request>())
-        }
+    pub(crate) fn req(&self) -> Option<&uws::Request> {
+        // SAFETY: guaranteed by the contract of `create`.
+        (self.req.get().filter(|_| !MUX)).map(|req| unsafe { req.as_ref() })
     }
 
-    pub(crate) fn create(
+    pub(crate) fn detach_request(&self) {
+        self.req.set(None);
+    }
+
+    /// SAFETY: once an HTTP/1 `req` is destroyed, either `detach_request` has run or `req()` is never called
+    /// again, and no reference returned by `req()` is live.
+    pub(crate) unsafe fn create(
         slot: HiveSlot<'_, Self, REQUEST_CONTEXT_POOL_CAPACITY>,
         server: &NewServer<SSL_ENABLED, DEBUG_MODE>,
-        req: *mut Req<SSL_ENABLED, MUX>,
+        req: uws::AnyRequest<'_>,
         resp: uws::AnyResponse,
         method: Method,
-    ) -> NonNull<Self> {
-        let any_req = Self::any_request(req);
-        let range = RangeRequest::raw_from_request(&any_req);
-        let if_range = RangeRequest::if_range_from_request(&any_req, range);
+    ) -> Dispatch<SSL_ENABLED, DEBUG_MODE, MUX> {
+        let range = RangeRequest::raw_from_request(&req);
+        let if_range = RangeRequest::if_range_from_request(&req, range);
         let root = slot.addr().as_ptr();
         // SAFETY: adopts the initial ref of the value written below. `from_raw` does not read the slot.
         let base_ref = unsafe { RefPtr::from_raw(root) };
         let this = slot.write(Self {
             root: Cell::new(root),
             resp: AttachedResponse(JsCell::new(Some((resp, base_ref)))),
-            req: Cell::new(Some(req)),
+            req: Cell::new(match req {
+                uws::AnyRequest::H1(req) => Some(req.into()),
+                uws::AnyRequest::H3(_) => None,
+            }),
             method,
             server: JsCell::new(Some(PendingRequest::new(bun_ptr::BackRef::new(server)))),
             range,
@@ -1290,7 +1298,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             response_root: ResponseRoot::default(),
             ref_count: Cell::new(1),
             pin_count: Cell::new(0),
-            dispatch_count: Cell::new(0),
+            dispatch_count: Cell::new(1),
             response_weakref: JsCell::new(response::WeakRef::EMPTY),
             blob: JsCell::new(AnyBlob::Blob(Blob::default())),
             sendfile: Cell::new(SendfileContext::default()),
@@ -1309,7 +1317,8 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         });
 
         ctx_log!("create<d> ({:p})<r>", this.as_ptr());
-        this
+        // SAFETY: `this` was just initialized. `deinit` does not release its slot while `dispatch_count` is nonzero.
+        Dispatch(unsafe { bun_ptr::BackRef::from_raw(this.as_ptr()) })
     }
 
     fn on_close(this: *mut Self, resp: uws::AnyResponse) {
@@ -2154,42 +2163,12 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         }
     }
 
-    fn to_async_without_abort_handler(
-        &self,
-        req: *mut Req<SSL_ENABLED, MUX>,
-        request_object: &Request,
-    ) {
+    fn to_async_without_abort_handler(&self, req: Option<&uws::Request>, request_object: &Request) {
         debug_assert!(self.server.get().is_some());
-
-        // For HTTP/3, prepareJsRequestContextFor() already eagerly
-        // populated url+headers (the lazy getRequest() path is H1-only),
-        // so the guards below short-circuit and `req` is never read.
-        if !MUX {
-            // `Req<SSL,H3>` is erased to `c_void`; for !MUX the concrete
-            // type is `uws::Request`, so the cast is nominal.
-            request_object
-                .request_context
-                .get()
-                .set_request(req.cast::<uws::Request>());
-        }
-
-        if request_object.ensure_url().is_err() {
-            request_object.url.set(BunString::EMPTY);
-        }
-
-        // we have to clone the request headers here since they will soon belong to a different request
-        if !request_object.has_fetch_headers() {
-            if !MUX {
-                request_object.set_fetch_headers(Some(response::HeadersRef::create_from_uws(req)));
-            }
-        }
-
-        // This object dies after the stack frame is popped
-        // so we have to clear it in here too
-        request_object.request_context.get().detach_request();
+        request_object.detach_uws_request(req);
     }
 
-    pub(crate) fn to_async(&self, req: *mut Req<SSL_ENABLED, MUX>, request_object: &Request) {
+    pub(crate) fn to_async(&self, req: Option<&uws::Request>, request_object: &Request) {
         ctx_log!("toAsync");
         self.to_async_without_abort_handler(req, request_object);
         if DEBUG_MODE {
@@ -4240,19 +4219,8 @@ impl<'a, const SSL: bool, const DBG: bool, const MUX: bool> core::fmt::Display
         }
 
         if !this.flags.has_abort_handler() {
-            if let Some(req) = this.req.get() {
-                // Inlined `req_url` body to avoid carrying the
-                // `Transport`/`NativePromiseContextType` bounds onto this
-                // formatter impl.
-                // SAFETY: req is the live uWS request handle.
-                let url: &[u8] = unsafe {
-                    if MUX {
-                        (*req.cast::<bun_uws_sys::h3::Request>()).url()
-                    } else {
-                        (*req.cast::<bun_uws_sys::Request>()).url()
-                    }
-                };
-                return write!(writer, "{}", bstr::BStr::new(url));
+            if let Some(req) = this.req() {
+                return write!(writer, "{}", bstr::BStr::new(req.url()));
             }
         }
 

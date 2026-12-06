@@ -77,6 +77,12 @@ struct Http3Request {
         if (authority.empty()) authority = host;
         else if (!host.empty() && host != authority) return;
         if (authority.empty()) return;
+        /* We own no writable buffer, so lowercase into a per-request scratch. */
+        size_t n = getMethod().size();
+        for (size_t i = 0; i < n; i++) {
+            char c = method[i];
+            methodLower[i] = (char) (c | ((unsigned char) (c - 'A') < 26 ? 0x20 : 0));
+        }
         malformed = false;
     }
 
@@ -102,14 +108,8 @@ struct Http3Request {
 
     std::string_view getCaseSensitiveMethod() { return method; }
 
-    /* We own no writable buffer, so lowercase into a per-request scratch. */
     std::string_view getMethod() {
-        size_t n = method.size() < sizeof(methodLower) ? method.size() : sizeof(methodLower);
-        for (size_t i = 0; i < n; i++) {
-            char c = method[i];
-            methodLower[i] = (char) (c | ((unsigned char) (c - 'A') < 26 ? 0x20 : 0));
-        }
-        return {methodLower, n};
+        return {methodLower, method.size() < sizeof(methodLower) ? method.size() : sizeof(methodLower)};
     }
 
     std::string_view getHeader(std::string_view lowerCasedHeader) {

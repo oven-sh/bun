@@ -41,30 +41,9 @@ uws_h2_app_t* uws_h2_create_app(int ssl, uws_app_t* parent, bool allow_http1, un
 }
 
 void uws_h2_app_destroy(uws_h2_app_t* app) { delete (H2App*)app; }
-void uws_h2_app_on_schedule_drain(uws_h2_app_t* app, void (*cb)(void*, void*), void* user) { ((H2App*)app)->onScheduleDrain((void (*)(void*, uWS::Http2Context*))cb, user); }
+void uws_h2_app_on_schedule_drain(uws_h2_app_t* app, void (*cb)(void*, void*)) { ((H2App*)app)->onScheduleDrain((void (*)(void*, uWS::Http2Context*))cb, app); }
 bool uws_h2_app_drain(uws_h2_app_t* app) { return ((H2App*)app)->drain(); }
 void uws_h2_app_clear_routes(uws_h2_app_t* app) { ((H2App*)app)->clearRoutes(); }
-
-#define H2_ROUTE(name, method)                                                                         \
-    void uws_h2_app_##name(uws_h2_app_t* app, const char* pattern, size_t pattern_len,                 \
-        uws_h2_method_handler handler, void* user_data)                                                \
-    {                                                                                                  \
-        if (handler == nullptr) return;                                                                \
-        ((H2App*)app)->method(h2sv(pattern, pattern_len), [handler, user_data](auto* res, auto* req) { \
-            handler((uws_h2_res_t*)res, (uws_h3_req_t*)req, user_data);                                \
-        });                                                                                            \
-    }
-H2_ROUTE(get, get)
-H2_ROUTE(post, post)
-H2_ROUTE(options, options)
-H2_ROUTE(delete, del)
-H2_ROUTE(patch, patch)
-H2_ROUTE(put, put)
-H2_ROUTE(head, head)
-H2_ROUTE(connect, connect)
-H2_ROUTE(trace, trace)
-H2_ROUTE(any, any)
-#undef H2_ROUTE
 
 /* ───── response ───── */
 
@@ -194,5 +173,14 @@ uint64_t uws_h2_res_get_remote_address_info(uws_h2_res_t* res, const char** dest
 }
 
 #pragma clang attribute pop
+
+/* Not always_inline, so that the switch in uws_add_route is not duplicated in every caller. */
+void uws_h2_app_route(uws_h2_app_t* app, uws_route_kind_t kind, const us_iovec_t* pattern, uws_h2_method_handler handler, void* user_data)
+{
+    uWS::MoveOnlyFunction<void(Http2Response*, Http2Request*)> route = [handler, user_data](auto* res, auto* req) {
+        handler((uws_h2_res_t*)res, (uws_h3_req_t*)req, user_data);
+    };
+    uws_add_route((H2App*)app, kind, h2sv((const char*)pattern->iov_base, pattern->iov_len), std::move(route));
+}
 
 } // extern "C"

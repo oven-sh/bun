@@ -2,6 +2,7 @@ use bun_collections::HashMap;
 use bun_core::strings;
 use bun_core::{Output, feature_flags};
 use bun_uws::AnyWebSocket;
+use bun_uws_sys::router::{Router, Routes as _};
 use bun_uws_sys::web_socket::Event;
 use bun_uws_sys::{Opcode, SendStatus};
 
@@ -308,19 +309,19 @@ impl bun_uws_sys::web_socket::WebSocketHandler for HmrSocket {
     unsafe fn on_event(this: *mut Self, ws: AnyWebSocket, event: Event<'_>) {
         match event {
             // SAFETY: `this` is the live user-data pointer (per trait contract). The dev server
-            // closes its sockets before it goes, and `on_websocket_upgrade` keeps it without
+            // closes its sockets before it is freed, and the upgrade handler keeps it alive without
             // borrowing it.
             Event::Open => unsafe { (*this).on_open(&*(*this).dev, ws) },
             Event::Message(message, _) => {
-                // SAFETY: both are live, see `Open`. The borrows end with the call, and ask for no
-                // more exclusivity than the HTTP handlers do (see `dev_route_tramp`).
+                // SAFETY: `this` and `dev` are live, see `Open`. The borrows end with the call, and their aliasing
+                // requirements are no stricter than those of the HTTP handlers (see `set_routes`).
                 if unsafe { (*this).on_message(&mut *(*this).dev, ws, message) }.is_err() {
                     ws.close();
                 }
             }
             Event::Close(..) => {
-                // SAFETY: `on_websocket_upgrade` gave up this `Box`, and uWS is done with it. `dev`
-                // is live or null. For its exclusivity, see `Message`.
+                // SAFETY: `this` comes from `into_raw` in the upgrade handler, and uWS no longer uses it. `dev`
+                // is live or null. For aliasing, see `Message`.
                 let (dev, socket) = unsafe { ((*this).dev.as_mut(), bun_core::heap::take(this)) };
                 if let Some(dev) = dev {
                     let removed = dev.active_websocket_connections.remove(&this);
@@ -333,57 +334,49 @@ impl bun_uws_sys::web_socket::WebSocketHandler for HmrSocket {
     }
 }
 
-impl<const SSL: bool> bun_uws_sys::web_socket::WebSocketUpgradeServer<SSL> for DevServer {
-    unsafe fn on_websocket_upgrade(
-        this: *mut Self,
-        res: &mut bun_uws_sys::NewAppResponse<SSL>,
-        req: &mut Request,
-        upgrade_ctx: &WebSocketUpgradeContext,
-        id: usize,
-    ) {
-        debug_assert_eq!(id, 0);
-        // Note: DevServer always registers `*mut Self` with `id == 0`
-        // (`set_routes` → `app.ws(prefix, this, 0, ..)`); live for the upgrade
-        // callback's duration. `res.upgrade(..)` synchronously runs `on_open`,
-        // which reads the DevServer through the socket's backref, so no
-        // `&mut DevServer` may span it — the pre-upgrade borrows below are
-        // scoped to their statements.
-        //
-        // SAFETY: `this` is the live DevServer registered for the upgrade callback.
-        if !is_allowed_dev_host(unsafe { &*this }, req) {
-            host_forbidden(res.as_any_response());
-            return;
-        }
-        if !is_allowed_dev_origin(req) {
-            origin_forbidden(res.as_any_response());
-            return;
-        }
-        let dw = bun_core::heap::into_raw(HmrSocket::new(this));
-        // SAFETY: `this` is live (see above).
-        let server = unsafe {
-            let _ = (*this).active_websocket_connections.insert(dw, ());
-            (*this).server.unwrap()
-        };
-        // `upgrade` ends the HTTP connection, and a stopped server frees `this` with its last one.
-        let _pending = PendingRequest::new(server);
-        let upgraded = res.upgrade(
-            dw.cast(),
-            req.header(b"sec-websocket-key").unwrap_or(b""),
-            req.header(b"sec-websocket-protocol").unwrap_or(b""),
-            req.header(b"sec-websocket-extension").unwrap_or(b""),
-            upgrade_ctx,
-        );
-        if !upgraded {
-            // The connection was already closed, so uWS never stored `dw` and `Close` won't come.
-            // SAFETY: `this` is live (see above).
-            let _ = unsafe { (*this).active_websocket_connections.remove(&dw) };
-            // SAFETY: `dw` was allocated above and nothing else owns it.
-            drop(unsafe { bun_core::heap::take(dw) });
-        }
-    }
-}
-
 impl DevServer {
+    pub(super) fn set_hmr_route<const SSL: bool>(&mut self, router: Router<'_, uws::NewApp<SSL>>) {
+        let path = const_format::concatcp!(INTERNAL_PREFIX, "/hmr").as_bytes();
+        let dev = std::ptr::from_mut::<Self>(self);
+        let router = router.for_web_sockets::<HmrSocket>(Default::default(), dev.cast());
+        let get = Some(Method::GET);
+        router.route_raw(get, path, dev, |this, req, (res, upgrade_ctx)| {
+            // SAFETY: `this` is the live DevServer registered for the upgrade callback.
+            // `res.upgrade(..)` synchronously runs `on_open`, which reads the DevServer through
+            // the socket's backref, so the borrows below are scoped to their statements.
+            if !is_allowed_dev_host(unsafe { &*this }, req) {
+                host_forbidden(res.into());
+                return;
+            }
+            if !is_allowed_dev_origin(req) {
+                origin_forbidden(res.into());
+                return;
+            }
+            let dw = bun_core::heap::into_raw(HmrSocket::new(this));
+            // SAFETY: `this` is live (see above).
+            let server = unsafe {
+                let _ = (*this).active_websocket_connections.insert(dw, ());
+                (*this).server.unwrap()
+            };
+            // `upgrade` ends the HTTP connection, and a stopped server frees `this` with its last one.
+            let _pending = PendingRequest::new(server);
+            let upgraded = res.upgrade(
+                dw.cast(),
+                req.header(b"sec-websocket-key").unwrap_or(b""),
+                req.header(b"sec-websocket-protocol").unwrap_or(b""),
+                req.header(b"sec-websocket-extension").unwrap_or(b""),
+                upgrade_ctx,
+            );
+            if !upgraded {
+                // The connection was already closed, so uWS never stored `dw` and `Close` won't come.
+                // SAFETY: `this` is live (see above).
+                let _ = unsafe { (*this).active_websocket_connections.remove(&dw) };
+                // SAFETY: `dw` was allocated above and nothing else owns it.
+                drop(unsafe { bun_core::heap::take(dw) });
+            }
+        });
+    }
+
     pub(crate) fn publish(&self, topic: HmrTopic, message: &[u8], opcode: Opcode) {
         if let Some(s) = &self.server {
             let _ = s.publish(&topic.uws_topic(), message, opcode, false);

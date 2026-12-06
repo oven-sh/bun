@@ -58,9 +58,7 @@ pub use weak_ptr::WeakPtr;
 // Intrusive parent-from-field recovery — canonical helpers live in `bun_core`
 // (lowest tier, every crate can reach them); re-exported here so callers can
 // spell `bun_ptr::container_of` / `bun_ptr::from_field_ptr!`.
-pub use bun_core::{
-    IntrusiveField, container_of, from_field_ptr, impl_field_parent, intrusive_field,
-};
+pub use bun_core::{IntrusiveField, container_of, from_field_ptr, intrusive_field};
 
 // C-callback `void *user_data` → `&mut T` recovery — same tiering rationale
 // as `container_of`; canonical impl lives in `bun_core`, re-exported here so
@@ -553,41 +551,20 @@ impl<T: AnyRefCounted> AsCtxPtr for T {}
 
 #[cfg(test)]
 mod container_of_tests {
-    //! The shapes `container_of` / `impl_field_parent!` are used in, kept
-    //! Miri-clean under Tree Borrows (`bun run rust:miri`). Stacked Borrows
-    //! rejects every reference-derived form by design; only
-    //! `raw_place_projection` is defined under both models.
-    use core::cell::Cell;
-
     struct Parent {
-        count: Cell<u32>,
         plain: u32,
-        by_mut: ByMut,
+        child: Child,
     }
-    /// A `Freeze` child reached through `&mut self`.
-    struct ByMut {
+    struct Child {
         hits: u32,
     }
-
-    bun_core::impl_field_parent! { ByMut => Parent.by_mut; fn parent; fn mut parent_ptr; }
 
     impl Parent {
         fn boxed() -> *mut Parent {
             bun_core::heap::into_raw(Box::new(Parent {
-                count: Cell::new(0),
                 plain: 0,
-                by_mut: ByMut { hits: 0 },
+                child: Child { hits: 0 },
             }))
-        }
-    }
-
-    impl ByMut {
-        fn touch(&mut self) {
-            self.hits += 1;
-            self.parent().count.set(10);
-            // SAFETY: `plain` is disjoint from `by_mut`; deref at point of use.
-            unsafe { (*self.parent_ptr()).plain = 20 };
-            self.hits += 1;
         }
     }
 
@@ -596,31 +573,12 @@ mod container_of_tests {
         let p = Parent::boxed();
         // SAFETY: `p` is live; the field pointer keeps whole-`Parent` provenance.
         unsafe {
-            let field = &raw mut (*p).by_mut;
-            let back: *mut Parent = bun_core::from_field_ptr!(Parent, by_mut, field);
+            let field = &raw mut (*p).child;
+            let back: *mut Parent = bun_core::from_field_ptr!(Parent, child, field);
             assert!(core::ptr::eq(back, p));
             (*back).plain = 1;
-            (*back).by_mut.hits = 1;
-            assert_eq!(((*p).plain, (*p).by_mut.hits), (1, 1));
-            drop(bun_core::heap::take(p));
-        }
-    }
-
-    /// `&mut self` arms, called the way the runtime calls them: through a
-    /// `&mut Parent` that is a protected function argument.
-    #[test]
-    fn mut_receiver_under_parent_borrow() {
-        fn drive(parent: &mut Parent) {
-            parent.by_mut.touch();
-            assert_eq!(
-                (parent.count.get(), parent.plain, parent.by_mut.hits),
-                (10, 20, 2)
-            );
-        }
-        let p = Parent::boxed();
-        // SAFETY: `p` is live and uniquely owned here.
-        unsafe {
-            drive(&mut *p);
+            (*back).child.hits = 1;
+            assert_eq!(((*p).plain, (*p).child.hits), (1, 1));
             drop(bun_core::heap::take(p));
         }
     }

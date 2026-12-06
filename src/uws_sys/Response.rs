@@ -10,7 +10,9 @@
 //! - Offers safe casting between Rust and C representations
 //! - Maintains zero-cost abstractions over the underlying µWebSockets API
 
+use core::cell::Cell;
 use core::ffi::{c_int, c_void};
+use core::marker::PhantomData;
 
 use bun_http1::request::RequestParser;
 
@@ -74,14 +76,8 @@ impl<const SSL: bool> Response<SSL> {
         SSL as i32
     }
 
-    /// The `AnyResponse` variant for this `SSL` flag.
-    #[inline]
-    pub fn res_to_any(res: *mut c::uws_res) -> AnyResponse {
-        if SSL {
-            AnyResponse::SSL(res.cast())
-        } else {
-            AnyResponse::TCP(res.cast())
-        }
+    pub(crate) fn from_raw(res: &mut c::uws_res) -> &mut Self {
+        Self::as_handle(std::ptr::from_mut(res).cast())
     }
 
     #[inline]
@@ -415,24 +411,10 @@ impl<const SSL: bool> Response<SSL> {
     where
         H: Fn(*mut U, u64, AnyResponse) -> bool + Copy + 'static,
     {
-        extern "C" fn handle<U, H, const SSL: bool>(
-            this: &mut c::uws_res,
-            amount: u64,
-            data: *mut c_void,
-        ) -> bool
-        where
-            H: Fn(*mut U, u64, AnyResponse) -> bool + Copy + 'static,
-        {
-            // null user-data is always a no-op.
-            if data.is_null() {
-                return true;
-            }
-            thunk::zst::<H>()(data.cast::<U>(), amount, Response::<SSL>::res_to_any(this))
-        }
         c::uws_res_on_writable(
             Self::ssl_flag(),
             self.as_raw(),
-            Some(handle::<U, H, SSL>),
+            Some(on_writable_thunk::<_, Self, U, H>),
             user_data.cast(),
         );
     }
@@ -445,20 +427,10 @@ impl<const SSL: bool> Response<SSL> {
     where
         H: Fn(*mut U, AnyResponse) + Copy + 'static,
     {
-        extern "C" fn handle<U, H, const SSL: bool>(this: &mut c::uws_res, user_data: *mut c_void)
-        where
-            H: Fn(*mut U, AnyResponse) + Copy + 'static,
-        {
-            // null user-data is always a no-op.
-            if user_data.is_null() {
-                return;
-            }
-            thunk::zst::<H>()(user_data.cast::<U>(), Response::<SSL>::res_to_any(this))
-        }
         c::uws_res_on_aborted(
             Self::ssl_flag(),
             self.as_raw(),
-            Some(handle::<U, H, SSL>),
+            Some(on_aborted_or_timeout_thunk::<_, Self, U, H>),
             optional_data.cast(),
         );
     }
@@ -471,20 +443,10 @@ impl<const SSL: bool> Response<SSL> {
     where
         H: Fn(*mut U, AnyResponse) + Copy + 'static,
     {
-        extern "C" fn handle<U, H, const SSL: bool>(this: &mut c::uws_res, user_data: *mut c_void)
-        where
-            H: Fn(*mut U, AnyResponse) + Copy + 'static,
-        {
-            // null user-data is always a no-op.
-            if user_data.is_null() {
-                return;
-            }
-            thunk::zst::<H>()(user_data.cast::<U>(), Response::<SSL>::res_to_any(this))
-        }
         c::uws_res_on_timeout(
             Self::ssl_flag(),
             self.as_raw(),
-            Some(handle::<U, H, SSL>),
+            Some(on_aborted_or_timeout_thunk::<_, Self, U, H>),
             optional_data.cast(),
         );
     }
@@ -501,30 +463,10 @@ impl<const SSL: bool> Response<SSL> {
     where
         H: Fn(*mut U, AnyResponse, &[u8], bool) + Copy + 'static,
     {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn handle<U, H, const SSL: bool>(
-            this: &mut c::uws_res,
-            chunk_ptr: *const u8,
-            len: usize,
-            last: bool,
-            user_data: *mut c_void,
-        ) where
-            H: Fn(*mut U, AnyResponse, &[u8], bool) + Copy + 'static,
-        {
-            // null user-data is always a no-op.
-            if user_data.is_null() {
-                return;
-            }
-            // SAFETY: uWS callback contract — `chunk_ptr[..len]` is valid for the call.
-            let chunk = unsafe { thunk::c_slice(chunk_ptr, len) };
-            let res = Response::<SSL>::res_to_any(this);
-            thunk::zst::<H>()(user_data.cast::<U>(), res, chunk, last)
-        }
         c::uws_res_on_data(
             Self::ssl_flag(),
             self.as_raw(),
-            Some(handle::<U, H, SSL>),
+            Some(on_data_thunk::<_, Self, U, H>()),
             optional_data.cast(),
         );
     }
@@ -535,47 +477,94 @@ impl<const SSL: bool> Response<SSL> {
 
     /// Run `handler` while the response is corked.
     pub(crate) fn corked<F: FnOnce()>(&mut self, f: F) {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr op explicitly.
-        extern "C" fn handle<F: FnOnce()>(user_data: *mut c_void) {
-            // SAFETY: user_data points at a stack `ManuallyDrop<F>` valid for this synchronous call.
-            let f = unsafe { core::ptr::read(user_data.cast::<F>()) };
-            f();
-        }
-        let mut f = core::mem::ManuallyDrop::new(f);
-        // cork is synchronous so the stack-allocated closure outlives the FFI call.
-        c::uws_res_cork(
-            Self::ssl_flag(),
-            self.as_raw(),
-            (&raw mut *f).cast::<c_void>(),
-            handle::<F>,
-        );
+        CorkContext::with(f, |ctx, callback| {
+            c::uws_res_cork(Self::ssl_flag(), self.as_raw(), ctx, callback)
+        })
     }
 
     pub(crate) fn run_corked_with_type<U>(&mut self, handler: fn(&U), data: &U) {
-        // cork is synchronous, so we can stack-allocate the (handler, data) pair
-        // and recover it inside the trampoline.
-        type Ctx<'a, U> = (fn(&U), &'a U);
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr op explicitly.
-        extern "C" fn handle<U>(user_data: *mut c_void) {
-            // SAFETY: user_data points at a stack Ctx<U> valid for this synchronous call.
-            let ctx = unsafe { &*user_data.cast::<Ctx<'_, U>>() };
-            (ctx.0)(ctx.1);
-        }
-        let mut ctx: Ctx<'_, U> = (handler, data);
-        // cork is synchronous so the stack-allocated ctx outlives the FFI call.
-        c::uws_res_cork(
-            Self::ssl_flag(),
-            self.as_raw(),
-            (&raw mut ctx).cast::<c_void>(),
-            handle::<U>,
-        );
+        self.corked(move || handler(data))
     }
 }
 
-pub type TCPResponse = Response<false>;
-pub type TLSResponse = Response<true>;
+// C passes the response as `&mut Raw`, and its concrete type is `R`. Null user data is always a no-op.
+pub(crate) extern "C" fn on_writable_thunk<Raw, R, U, H>(
+    res: &mut Raw,
+    offset: u64,
+    user_data: *mut c_void,
+) -> bool
+where
+    AnyResponse: From<*mut R>,
+    H: Fn(*mut U, u64, AnyResponse) -> bool + Copy + 'static,
+{
+    let res = std::ptr::from_mut(res).cast::<R>();
+    user_data.is_null() || thunk::zst::<H>()(user_data.cast(), offset, res.into())
+}
+
+pub(crate) extern "C" fn on_aborted_or_timeout_thunk<Raw, R, U, H>(
+    res: &mut Raw,
+    user_data: *mut c_void,
+) where
+    AnyResponse: From<*mut R>,
+    H: Fn(*mut U, AnyResponse) + Copy + 'static,
+{
+    if !user_data.is_null() {
+        thunk::zst::<H>()(user_data.cast(), std::ptr::from_mut(res).cast::<R>().into())
+    }
+}
+
+pub(crate) type OnDataCallback<Raw> =
+    unsafe extern "C" fn(&mut Raw, *const u8, usize, bool, *mut c_void);
+
+pub(crate) fn on_data_thunk<Raw, R, U, H>() -> OnDataCallback<Raw>
+where
+    AnyResponse: From<*mut R>,
+    H: Fn(*mut U, AnyResponse, &[u8], bool) + Copy + 'static,
+{
+    extern "C" fn handle<Raw, R, U, H>(
+        res: &mut Raw,
+        chunk_ptr: *const u8,
+        len: usize,
+        last: bool,
+        user_data: *mut c_void,
+    ) where
+        AnyResponse: From<*mut R>,
+        H: Fn(*mut U, AnyResponse, &[u8], bool) + Copy + 'static,
+    {
+        if !user_data.is_null() {
+            // SAFETY: uWS callback contract — `chunk_ptr[..len]` is valid for the call.
+            let chunk = unsafe { thunk::c_slice(chunk_ptr, len) };
+            let res = std::ptr::from_mut(res).cast::<R>();
+            thunk::zst::<H>()(user_data.cast(), res.into(), chunk, last)
+        }
+    }
+    handle::<Raw, R, U, H>
+}
+
+/// A type-erased pointer to the closure that `cork` runs. A unique, invariant `'f` pairs it with its `CorkCallback`.
+#[repr(transparent)]
+pub(crate) struct CorkContext<'f>(*mut c_void, PhantomData<Cell<&'f ()>>);
+
+pub(crate) type CorkCallback<'f> = extern "C" fn(CorkContext<'f>);
+
+impl CorkContext<'_> {
+    pub(crate) fn with<F: FnOnce()>(
+        f: F,
+        cork: impl for<'f> FnOnce(CorkContext<'f>, CorkCallback<'f>),
+    ) {
+        extern "C" fn callback<F: FnOnce()>(ctx: CorkContext<'_>) {
+            // SAFETY: this function is only exposed as the `CorkCallback<'f>` of the context created below, and
+            // a call consumes that context.
+            let f = unsafe { ctx.0.cast::<F>().read() };
+            f();
+        }
+        let mut f = core::mem::ManuallyDrop::new(f);
+        cork(CorkContext((&raw mut f).cast(), PhantomData), callback::<F>)
+    }
+}
+
+type TCPResponse = Response<false>;
+type TLSResponse = Response<true>;
 
 // SAFETY: `Response<SSL>` is a `#[repr(C)]` ZST (`UnsafeCell<[u8; 0]>`) with
 // align 1; C++ owns the real bytes.
@@ -759,11 +748,9 @@ impl AnyResponse {
 
     pub fn on_data<U: 'static, H>(self, handler: H, optional_data: *mut U)
     where
-        H: Fn(*mut U, &[u8], bool) + Copy + 'static,
+        H: Fn(*mut U, AnyResponse, &[u8], bool) + Copy + 'static,
     {
-        any_dispatch!(self, |r| {
-            r.on_data(move |u, _, d, l| handler(u, d, l), optional_data)
-        })
+        any_dispatch!(self, |r| r.on_data(handler, optional_data))
     }
 
     pub fn write_status(self, status: &[u8]) {
@@ -1052,16 +1039,14 @@ impl AnyResponse {
     }
 }
 
-impl From<*mut TLSResponse> for AnyResponse {
+impl<const SSL: bool> From<*mut Response<SSL>> for AnyResponse {
     #[inline]
-    fn from(r: *mut TLSResponse) -> Self {
-        AnyResponse::SSL(r)
-    }
-}
-impl From<*mut TCPResponse> for AnyResponse {
-    #[inline]
-    fn from(r: *mut TCPResponse) -> Self {
-        AnyResponse::TCP(r)
+    fn from(r: *mut Response<SSL>) -> Self {
+        if SSL {
+            AnyResponse::SSL(r.cast())
+        } else {
+            AnyResponse::TCP(r.cast())
+        }
     }
 }
 impl From<*mut H3Response> for AnyResponse {
@@ -1074,6 +1059,14 @@ impl From<*mut H2Response> for AnyResponse {
     #[inline]
     fn from(r: *mut H2Response) -> Self {
         AnyResponse::H2(r)
+    }
+}
+impl<R> From<&mut R> for AnyResponse
+where
+    AnyResponse: From<*mut R>,
+{
+    fn from(r: &mut R) -> Self {
+        std::ptr::from_mut(r).into()
     }
 }
 
@@ -1318,19 +1311,14 @@ pub mod c {
         pub(crate) safe fn uws_res_on_data(
             ssl: i32,
             res: &mut uws_res,
-            handler: Option<
-                unsafe extern "C" fn(&mut uws_res, *const u8, usize, bool, *mut c_void),
-            >,
+            handler: Option<OnDataCallback<uws_res>>,
             optional_data: *mut c_void,
         );
-        // safe: cork is synchronous — `ctx` is passed straight back to
-        // `corker` without being dereferenced by the C++ shim itself, so the
-        // call has no preconditions beyond the live opaque handle.
-        pub(crate) safe fn uws_res_cork(
+        pub(crate) safe fn uws_res_cork<'f>(
             ssl: i32,
             res: &mut uws_res,
-            ctx: *mut c_void,
-            corker: unsafe extern "C" fn(*mut c_void),
+            ctx: CorkContext<'f>,
+            callback: CorkCallback<'f>,
         );
     }
 }

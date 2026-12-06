@@ -6,11 +6,14 @@
 use core::ffi::c_void;
 use core::ptr;
 
-use crate::SocketAddress;
-use crate::response::{State, WriteResult};
-use crate::thunk;
-use crate::{AnyRequest, AnyResponse};
-use bun_ptr::{AnyRefCounted, RefPtr};
+use crate::response::{
+    CorkCallback, CorkContext, OnDataCallback, State, WriteResult, on_aborted_or_timeout_thunk,
+    on_data_thunk, on_writable_thunk,
+};
+use crate::router::sealed::{Clear, Sealed};
+use crate::router::{RouteKind, Router, Routes};
+use crate::{AnyResponse, SocketAddress, UsIoVec, thunk};
+use bun_http_types::Method::Method;
 
 pub use crate::h3::Request;
 
@@ -149,16 +152,7 @@ impl Response {
     where
         H: Fn(*mut UD, u64, AnyResponse) -> bool + Copy + 'static,
     {
-        extern "C" fn cb<UD, H>(r: &mut Response, off: u64, p: *mut c_void) -> bool
-        where
-            H: Fn(*mut UD, u64, AnyResponse) -> bool + Copy + 'static,
-        {
-            if p.is_null() {
-                return true;
-            }
-            thunk::zst::<H>()(p.cast::<UD>(), off, AnyResponse::H2(r))
-        }
-        c::uws_h2_res_on_writable(self, Some(cb::<UD, H>), ud.cast())
+        c::uws_h2_res_on_writable(self, Some(on_writable_thunk::<_, Self, UD, H>), ud.cast())
     }
     pub(crate) fn clear_on_writable(&mut self) {
         c::uws_h2_res_clear_on_writable(self)
@@ -167,16 +161,11 @@ impl Response {
     where
         H: Fn(*mut UD, AnyResponse) + Copy + 'static,
     {
-        extern "C" fn cb<UD, H>(r: &mut Response, p: *mut c_void)
-        where
-            H: Fn(*mut UD, AnyResponse) + Copy + 'static,
-        {
-            if p.is_null() {
-                return;
-            }
-            thunk::zst::<H>()(p.cast::<UD>(), AnyResponse::H2(r))
-        }
-        c::uws_h2_res_on_aborted(self, Some(cb::<UD, H>), ud.cast())
+        c::uws_h2_res_on_aborted(
+            self,
+            Some(on_aborted_or_timeout_thunk::<_, Self, UD, H>),
+            ud.cast(),
+        )
     }
     pub(crate) fn clear_aborted(&mut self) {
         c::uws_h2_res_on_aborted(self, None, ptr::null_mut())
@@ -185,16 +174,11 @@ impl Response {
     where
         H: Fn(*mut UD, AnyResponse) + Copy + 'static,
     {
-        extern "C" fn cb<UD, H>(r: &mut Response, p: *mut c_void)
-        where
-            H: Fn(*mut UD, AnyResponse) + Copy + 'static,
-        {
-            if p.is_null() {
-                return;
-            }
-            thunk::zst::<H>()(p.cast::<UD>(), AnyResponse::H2(r))
-        }
-        c::uws_h2_res_on_timeout(self, Some(cb::<UD, H>), ud.cast())
+        c::uws_h2_res_on_timeout(
+            self,
+            Some(on_aborted_or_timeout_thunk::<_, Self, UD, H>),
+            ud.cast(),
+        )
     }
     pub(crate) fn clear_timeout(&mut self) {
         c::uws_h2_res_on_timeout(self, None, ptr::null_mut())
@@ -203,54 +187,16 @@ impl Response {
     where
         H: Fn(*mut UD, AnyResponse, &[u8], bool) + Copy + 'static,
     {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD, H>(
-            r: &mut Response,
-            chunk_ptr: *const u8,
-            len: usize,
-            last: bool,
-            p: *mut c_void,
-        ) where
-            H: Fn(*mut UD, AnyResponse, &[u8], bool) + Copy + 'static,
-        {
-            if p.is_null() {
-                return;
-            }
-            // SAFETY: uWS callback contract — `chunk_ptr[..len]` is valid for the call.
-            let chunk = unsafe { thunk::c_slice(chunk_ptr, len) };
-            thunk::zst::<H>()(p.cast::<UD>(), AnyResponse::H2(r), chunk, last);
-        }
-        c::uws_h2_res_on_data(self, Some(cb::<UD, H>), ud.cast())
+        c::uws_h2_res_on_data(self, Some(on_data_thunk::<_, Self, UD, H>()), ud.cast())
     }
     pub(crate) fn clear_on_data(&mut self) {
         c::uws_h2_res_on_data(self, None, ptr::null_mut())
     }
     pub(crate) fn corked<F: FnOnce()>(&mut self, f: F) {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr op explicitly.
-        extern "C" fn handle<F: FnOnce()>(user_data: *mut c_void) {
-            // SAFETY: user_data points at a stack `ManuallyDrop<F>` valid for this synchronous call.
-            let f = unsafe { core::ptr::read(user_data.cast::<F>()) };
-            f();
-        }
-        let mut f = core::mem::ManuallyDrop::new(f);
-        c::uws_h2_res_cork(self, (&raw mut *f).cast::<c_void>(), handle::<F>);
+        CorkContext::with(f, |ctx, callback| c::uws_h2_res_cork(self, ctx, callback))
     }
     pub(crate) fn run_corked_with_type<UD>(&mut self, handler: fn(&UD), ud: &UD) {
-        // cork is synchronous, so we stack-allocate the (handler, ud) pair and
-        // recover it inside the trampoline — same shape as H1's
-        // `Response::run_corked_with_type` so `AnyResponse` can dispatch uniformly.
-        type Ctx<'a, UD> = (fn(&UD), &'a UD);
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD>(p: *mut c_void) {
-            // SAFETY: p points at a stack Ctx<UD> valid for this synchronous call.
-            let ctx = unsafe { &*p.cast::<Ctx<'_, UD>>() };
-            (ctx.0)(ctx.1);
-        }
-        let mut ctx: Ctx<'_, UD> = (handler, ud);
-        c::uws_h2_res_cork(self, (&raw mut ctx).cast(), cb::<UD>)
+        self.corked(move || handler(ud))
     }
 }
 
@@ -258,228 +204,49 @@ impl Response {
 // App
 // ──────────────────────────────────────────────────────────────────────────
 
-bun_opaque::opaque_ffi! { pub struct App; }
+bun_opaque::opaque_handle! { pub struct App; }
 
-#[derive(Copy, Clone)]
-enum RouteKind {
-    Get,
-    Post,
-    Put,
-    Delete,
-    Patch,
-    Head,
-    Options,
-    Connect,
-    Trace,
-    Any,
-}
-
-impl RouteKind {
-    fn from_method(m: bun_http_types::Method::Method) -> Option<RouteKind> {
-        use bun_http_types::Method::Method as M;
-        Some(match m {
-            M::GET => RouteKind::Get,
-            M::POST => RouteKind::Post,
-            M::PUT => RouteKind::Put,
-            M::DELETE => RouteKind::Delete,
-            M::PATCH => RouteKind::Patch,
-            M::OPTIONS => RouteKind::Options,
-            M::HEAD => RouteKind::Head,
-            M::CONNECT => RouteKind::Connect,
-            M::TRACE => RouteKind::Trace,
-            _ => return None,
-        })
-    }
-}
-
-/// Stamps one `pub fn $name<UD, H>(&mut self, p, ud, h)` per HTTP verb,
-/// each forwarding to [`App::route`] with the matching [`RouteKind`].
-/// `connect`/`trace` are intentionally omitted — exposed only via
-/// [`App::method`].
-macro_rules! h2_route_methods {
-    ($($name:ident => $kind:ident),* $(,)?) => {$(
-        pub fn $name<UD, H>(&mut self, p: &[u8], ud: *mut UD, h: H)
-        where
-            H: Fn(&UD, &mut Request, &mut Response) + Copy + 'static,
-        {
-            Self::route(RouteKind::$kind, self, p, ud, h);
-        }
-    )*};
-}
-
-pub struct OwnedApp(core::ptr::NonNull<App>);
-
-impl OwnedApp {
-    /// Attach an HTTP/2 context to `parent`: its connections that negotiate
-    /// "h2" via ALPN (or, without TLS, open with the prior-knowledge preface)
-    /// are served by this app's routes. With `allow_http1 == false` the
-    /// parent stops serving HTTP/1.x.
-    pub fn new<const SSL: bool>(
-        parent: &mut crate::app::App<SSL>,
-        allow_http1: bool,
-        idle_timeout_s: u32,
-        max_request_body_size: u64,
-    ) -> Option<Self> {
-        // SAFETY: parent is a live TemplatedApp<SSL>
-        let p = unsafe {
-            c::uws_h2_create_app(
-                i32::from(SSL),
-                std::ptr::from_mut(parent).cast::<crate::app::uws_app_t>(),
-                allow_http1,
-                idle_timeout_s,
-                max_request_body_size,
-            )
-        };
-        core::ptr::NonNull::new(p).map(Self)
-    }
-
-    pub fn as_ptr(&self) -> *mut App {
-        self.0.as_ptr()
-    }
-}
-
-impl Drop for OwnedApp {
-    fn drop(&mut self) {
-        // SAFETY: created in `new`, destroyed once.
-        unsafe { c::uws_h2_app_destroy(self.as_ptr()) }
-    }
-}
+use c::uws_h2_app_destroy;
+bun_opaque::owned_handle! { pub(crate) OwnedApp(App) => uws_h2_app_destroy; }
 
 impl App {
     /// Streams parked on backpressure need another drain pass outside the
-    /// current call; `cb(user, ctx)` should arrange for [`drain`] to run soon.
-    pub fn on_schedule_drain(
-        &mut self,
-        cb: unsafe extern "C" fn(user: *mut c_void, ctx: *mut c_void),
-        user: *mut c_void,
-    ) {
-        // SAFETY: live handle; cb/user are stored and invoked on this thread.
-        unsafe { c::uws_h2_app_on_schedule_drain(self, cb, user) }
+    /// current call; `cb(app, ctx)` should arrange for [`drain`] to run soon.
+    /// SAFETY: `cb` neither drains nor drops the app.
+    pub unsafe fn on_schedule_drain(&self, cb: extern "C" fn(app: &App, ctx: *mut c_void)) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { c::uws_h2_app_on_schedule_drain(self, cb) }
     }
     /// Returns true if more streams are still queued (keep the task).
-    pub fn drain(&mut self) -> bool {
+    pub fn drain(&self) -> bool {
         c::uws_h2_app_drain(self)
     }
-    pub fn clear_routes(&mut self) {
+}
+
+impl Clear for Router<'_, App> {
+    fn clear(self) {
         c::uws_h2_app_clear_routes(self)
     }
+}
 
-    fn route<UD, H>(which: RouteKind, this: &mut App, pattern: &[u8], ud: *mut UD, _handler: H)
+impl Sealed for Router<'_, App> {}
+impl<'r> Routes<'r> for Router<'r, App> {
+    type Request = Request;
+    type Response<'a> = &'a mut Response;
+
+    fn route_raw<U, H>(self, method: Option<Method>, pattern: &[u8], data: *mut U, _handler: H)
     where
-        H: Fn(&UD, &mut Request, &mut Response) + Copy + 'static,
+        H: Fn(*mut U, &Request, &mut Response) + Copy + 'static,
     {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD, H>(res: &mut Response, req: &mut Request, p: *mut c_void)
+        extern "C" fn cb<U, H>(res: &mut Response, req: &Request, data: *mut c_void)
         where
-            H: Fn(&UD, &mut Request, &mut Response) + Copy + 'static,
+            H: Fn(*mut U, &Request, &mut Response) + Copy + 'static,
         {
-            // SAFETY: uWS callback contract — `p` is the registered `*mut UD`
-            // (non-null by route registration).
-            let Some(ud) = (unsafe { p.cast::<UD>().as_ref() }) else {
-                return;
-            };
-            thunk::zst::<H>()(ud, req, res);
+            thunk::zst::<H>()(data.cast(), req, res)
         }
-        Self::route_raw(which, this, pattern, Some(cb::<UD, H>), ud.cast());
-    }
-
-    /// `route` for an intrusively-refcounted `U` as the route userdata; see
-    /// [`method_ref`](Self::method_ref).
-    fn route_ref<U: AnyRefCounted + 'static, H>(
-        which: RouteKind,
-        this: &mut App,
-        pattern: &[u8],
-        owner: &RefPtr<U>,
-    ) where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        extern "C" fn cb<U: AnyRefCounted + 'static, H>(
-            res: &mut Response,
-            req: &mut Request,
-            p: *mut c_void,
-        ) where
-            H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-        {
-            // SAFETY: `p` is the pointer registered with this thunk; the registrant holds a ref on it while the route is registered.
-            let owner = unsafe { RefPtr::init_ref(p.cast::<U>()) };
-            thunk::zst::<H>()(owner, AnyRequest::H3(req), AnyResponse::H2(res));
+        if let Some(kind) = RouteKind::from_method(method) {
+            c::uws_h2_app_route(self, kind, &UsIoVec::new(pattern), cb::<U, H>, data.cast())
         }
-        Self::route_raw(
-            which,
-            this,
-            pattern,
-            Some(cb::<U, H>),
-            owner.as_ptr().cast(),
-        );
-    }
-
-    fn route_raw(
-        which: RouteKind,
-        this: &mut App,
-        pattern: &[u8],
-        cb: c::Handler,
-        ud: *mut c_void,
-    ) {
-        let f = match which {
-            RouteKind::Get => c::uws_h2_app_get,
-            RouteKind::Post => c::uws_h2_app_post,
-            RouteKind::Put => c::uws_h2_app_put,
-            RouteKind::Delete => c::uws_h2_app_delete,
-            RouteKind::Patch => c::uws_h2_app_patch,
-            RouteKind::Head => c::uws_h2_app_head,
-            RouteKind::Options => c::uws_h2_app_options,
-            RouteKind::Connect => c::uws_h2_app_connect,
-            RouteKind::Trace => c::uws_h2_app_trace,
-            RouteKind::Any => c::uws_h2_app_any,
-        };
-        // SAFETY: this is a live FFI handle; pattern ptr/len valid for read; trampoline is `extern "C"`
-        unsafe { f(this, pattern.as_ptr(), pattern.len(), cb, ud) }
-    }
-
-    h2_route_methods! {
-        get     => Get,
-        post    => Post,
-        put     => Put,
-        delete  => Delete,
-        patch   => Patch,
-        head    => Head,
-        options => Options,
-        any     => Any,
-    }
-
-    pub fn method<UD, H>(&mut self, m: bun_http_types::Method::Method, p: &[u8], ud: *mut UD, h: H)
-    where
-        H: Fn(&UD, &mut Request, &mut Response) + Copy + 'static,
-    {
-        if let Some(kind) = RouteKind::from_method(m) {
-            Self::route(kind, self, p, ud, h);
-        }
-    }
-
-    /// [`method`](Self::method) with an intrusively-refcounted `U` as the
-    /// route userdata. The registrant keeps a ref on `owner` for as long as the
-    /// route is registered, so the trampoline can hand the handler a ref of its own.
-    pub fn method_ref<U: AnyRefCounted + 'static, H>(
-        &mut self,
-        m: bun_http_types::Method::Method,
-        p: &[u8],
-        _h: H,
-        owner: &RefPtr<U>,
-    ) where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        if let Some(kind) = RouteKind::from_method(m) {
-            Self::route_ref::<U, H>(kind, self, p, owner);
-        }
-    }
-
-    /// [`any`](Self::any) counterpart of [`method_ref`](Self::method_ref).
-    pub fn any_ref<U: AnyRefCounted + 'static, H>(&mut self, p: &[u8], _h: H, owner: &RefPtr<U>)
-    where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        Self::route_ref::<U, H>(RouteKind::Any, self, p, owner);
     }
 }
 
@@ -490,98 +257,23 @@ impl App {
 mod c {
     use super::*;
 
-    pub(super) type Handler =
-        Option<unsafe extern "C" fn(&mut Response, &mut Request, *mut c_void)>;
-
-    // Opaque handles in this module are `#[repr(C)]` with `UnsafeCell<[u8; 0]>`,
+    // Opaque handles in this module are `#[repr(C)]` with a zero-sized `UnsafeCell`,
     // so `&T`/`&mut T` are ABI-identical to a non-null pointer. Shims whose
     // only pointer arg is the opaque handle (plus value types) are `safe fn`.
-    // Shims with (ptr,len), nullable raw, *mut c_void ctx stay unsafe.
     unsafe extern "C" {
-        pub(super) fn uws_h2_create_app(
-            ssl: i32,
-            parent: *mut crate::app::uws_app_t,
-            allow_http1: bool,
-            idle_timeout_s: u32,
-            max_request_body_size: u64,
-        ) -> *mut App;
         pub(super) fn uws_h2_app_destroy(app: *mut App);
         pub(super) fn uws_h2_app_on_schedule_drain(
-            app: *mut App,
-            cb: unsafe extern "C" fn(user: *mut c_void, ctx: *mut c_void),
-            user: *mut c_void,
+            app: &App,
+            cb: extern "C" fn(app: &App, ctx: *mut c_void),
         );
-        pub(super) safe fn uws_h2_app_drain(app: &mut App) -> bool;
-        pub(super) safe fn uws_h2_app_clear_routes(app: &mut App);
-        pub(super) fn uws_h2_app_get(
-            app: *mut App,
-            p: *const u8,
-            n: usize,
-            h: Handler,
-            ud: *mut c_void,
-        );
-        pub(super) fn uws_h2_app_post(
-            app: *mut App,
-            p: *const u8,
-            n: usize,
-            h: Handler,
-            ud: *mut c_void,
-        );
-        pub(super) fn uws_h2_app_put(
-            app: *mut App,
-            p: *const u8,
-            n: usize,
-            h: Handler,
-            ud: *mut c_void,
-        );
-        pub(super) fn uws_h2_app_delete(
-            app: *mut App,
-            p: *const u8,
-            n: usize,
-            h: Handler,
-            ud: *mut c_void,
-        );
-        pub(super) fn uws_h2_app_patch(
-            app: *mut App,
-            p: *const u8,
-            n: usize,
-            h: Handler,
-            ud: *mut c_void,
-        );
-        pub(super) fn uws_h2_app_head(
-            app: *mut App,
-            p: *const u8,
-            n: usize,
-            h: Handler,
-            ud: *mut c_void,
-        );
-        pub(super) fn uws_h2_app_options(
-            app: *mut App,
-            p: *const u8,
-            n: usize,
-            h: Handler,
-            ud: *mut c_void,
-        );
-        pub(super) fn uws_h2_app_connect(
-            app: *mut App,
-            p: *const u8,
-            n: usize,
-            h: Handler,
-            ud: *mut c_void,
-        );
-        pub(super) fn uws_h2_app_trace(
-            app: *mut App,
-            p: *const u8,
-            n: usize,
-            h: Handler,
-            ud: *mut c_void,
-        );
-        pub(super) fn uws_h2_app_any(
-            app: *mut App,
-            p: *const u8,
-            n: usize,
-            h: Handler,
-            ud: *mut c_void,
+        pub(super) safe fn uws_h2_app_drain(app: &App) -> bool;
+        pub(super) safe fn uws_h2_app_clear_routes(app: Router<'_, App>);
+        pub(super) safe fn uws_h2_app_route(
+            app: Router<'_, App>,
+            kind: RouteKind,
+            pattern: &UsIoVec<'_>,
+            handler: extern "C" fn(&mut Response, &Request, *mut c_void),
+            user_data: *mut c_void,
         );
         pub(super) safe fn uws_h2_res_state(res: &mut Response) -> State;
         pub(super) fn uws_h2_res_end(res: *mut Response, p: *const u8, n: usize, close: bool);
@@ -643,16 +335,13 @@ mod c {
         );
         pub(super) safe fn uws_h2_res_on_data(
             res: &mut Response,
-            cb: Option<unsafe extern "C" fn(&mut Response, *const u8, usize, bool, *mut c_void)>,
+            cb: Option<OnDataCallback<Response>>,
             ud: *mut c_void,
         );
-        // safe: cork is synchronous — `ud` is passed straight back to `cb`
-        // without being dereferenced by the C++ shim itself, so the call has
-        // no preconditions beyond the live opaque handle.
-        pub(super) safe fn uws_h2_res_cork(
+        pub(super) safe fn uws_h2_res_cork<'f>(
             res: &mut Response,
-            ud: *mut c_void,
-            cb: unsafe extern "C" fn(*mut c_void),
+            ctx: CorkContext<'f>,
+            callback: CorkCallback<'f>,
         );
         // Out-params are `&mut` (non-null, valid for write); the C shim only
         // stores into them and returns a length — no read-through precondition.

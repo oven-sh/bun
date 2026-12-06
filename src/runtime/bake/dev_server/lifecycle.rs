@@ -1,6 +1,7 @@
 //! Creating and destroying the dev server, and loading the framework's server runtime.
 
 use super::*;
+use bun_uws_sys::router::{Router, Routes as _};
 use std::sync::Arc;
 
 /// DevServer is stored on the heap, storing its allocator.
@@ -571,60 +572,59 @@ impl DevServer {
     pub(crate) fn set_routes<const SSL: bool, const DEBUG: bool>(
         &mut self,
         server: &crate::server::NewServer<SSL, DEBUG>,
-        app: &mut uws::NewApp<SSL>,
+        router: Router<'_, uws::NewApp<SSL>>,
     ) -> crate::Result<bool> {
         // TODO: all paths here must be prefixed with publicPath if set.
         self.server = Some(AnyServer::from(server));
         // The server has its routes now; the scan of the pages ran before it had them.
         self.report_pages_hidden_by_server_routes();
-        let dev = std::ptr::from_mut::<Self>(self).cast::<c_void>();
+        let dev = std::ptr::from_mut::<Self>(self);
 
-        // Each `dev_route_tramp::<SSL, ID>` is a distinct C function with its handler baked in.
         macro_rules! route {
-            ($method:ident, $pattern:expr, $id:expr) => {
-                app.$method($pattern, Some(dev_route_tramp::<SSL, { $id }>), dev)
+            ($method:expr, $pattern:expr, $id:expr) => {
+                router.route_raw($method, $pattern, dev, |dev, req, resp| {
+                    // SAFETY: the server clears the routes, or destroys the app, before it drops `dev`.
+                    // Every handler takes `&mut DevServer`, so this borrow adds no aliasing requirement to theirs.
+                    let result = on_dev_route::<SSL, { $id }>(unsafe { &mut *dev }, req, resp);
+                    // Reports a pending exception from bundling for a framework request handler.
+                    crate::dispatch::fold(result)
+                })
             };
         }
 
         route!(
-            get,
+            Some(Method::GET),
             const_format::concatcp!(CLIENT_PREFIX, "/:route").as_bytes(),
             DevHandlerId::JsRequest
         );
         route!(
-            get,
+            Some(Method::GET),
             const_format::concatcp!(ASSET_PREFIX, "/:asset").as_bytes(),
             DevHandlerId::AssetRequest
         );
         route!(
-            get,
+            Some(Method::GET),
             const_format::concatcp!(INTERNAL_PREFIX, "/src/*").as_bytes(),
             DevHandlerId::SrcRequest
         );
         route!(
-            post,
+            Some(Method::POST),
             const_format::concatcp!(INTERNAL_PREFIX, "/report_error").as_bytes(),
             DevHandlerId::ReportError
         );
         route!(
-            post,
+            Some(Method::POST),
             const_format::concatcp!(INTERNAL_PREFIX, "/unref").as_bytes(),
             DevHandlerId::UnrefSourceMap
         );
-        route!(any, INTERNAL_PREFIX.as_bytes(), DevHandlerId::NotFound);
+        route!(None, INTERNAL_PREFIX.as_bytes(), DevHandlerId::NotFound);
 
-        app.ws::<Self, HmrSocket>(
-            const_format::concatcp!(INTERNAL_PREFIX, "/hmr").as_bytes(),
-            dev,
-            0,
-            Default::default(),
-            dev,
-        );
+        self.set_hmr_route(router);
 
         // Only attach a catch-all handler if the framework has filesystem
         // router types. Otherwise, this can just be Bun.serve's default handler.
         if !self.framework.file_system_router_types.is_empty() {
-            route!(any, b"/*", DevHandlerId::Request);
+            route!(None, b"/*", DevHandlerId::Request);
             Ok(true)
         } else {
             Ok(false)

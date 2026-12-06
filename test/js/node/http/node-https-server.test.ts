@@ -2254,7 +2254,7 @@ describe.concurrent("pskCallback", () => {
     ["requestCert", { requestCert: true }, "UNABLE_TO_GET_ISSUER_CERT", "ECONNRESET"],
     [
       "a hint that is too long",
-      { pskIdentityHint: Buffer.alloc(129, "a").toString() },
+      { pskIdentityHint: Buffer.alloc(257, "a").toString() },
       "ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED",
       "ECONNRESET",
     ],

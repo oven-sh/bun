@@ -24,7 +24,7 @@ import { quote } from "../shell.ts";
 import type { Dependency, DirectBuild } from "../source.ts";
 import { LIBC_ALLOCATION_SYMBOLS, depSourceDir } from "../source.ts";
 
-const BORINGSSL_COMMIT = "fe703e9faa3bfd22b04eb192066856557b7e015c";
+const BORINGSSL_COMMIT = "e38faf165f7f9749a9201b14a0955886252c18c4";
 
 export const boringssl: Dependency = {
   name: "boringssl",

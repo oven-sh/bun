@@ -3627,7 +3627,7 @@ void us_ssl_on_alpn_offer(SSL *ssl) {
   SSL_CTX_set_select_certificate_cb(SSL_get_SSL_CTX(ssl), us_select_cert_cb);
 }
 
-static_assert(PSK_MAX_IDENTITY_LEN == 128 && PSK_MAX_PSK_LEN == 256, "Mismatching limits in src/js/internal/tls.ts");
+static_assert(PSK_MAX_IDENTITY_LEN == 256 && PSK_MAX_PSK_LEN == 512, "Mismatching limits in src/js/internal/tls.ts");
 
 static unsigned int us_psk_ask(SSL *ssl, const char *peer_name, char *identity, unsigned int identity_size,
                                uint8_t *psk, unsigned int psk_size) {

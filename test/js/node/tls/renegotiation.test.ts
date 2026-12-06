@@ -1873,7 +1873,7 @@ it.concurrent.each([
       maxVersion: "TLSv1.2",
       pskCallback(socket, identity) {
         (socket.identities ??= []).push(identity);
-        return Buffer.alloc(256, 1);
+        return Buffer.alloc(512, 1);
       },
     }, socket => {
       socket.on("error", () => {});
@@ -1887,7 +1887,7 @@ it.concurrent.each([
     env: { ...bunEnv, SERVER_CERT: tls.cert, SERVER_KEY: tls.key },
   });
   const port = Number((await lines(server.stdout).next()).value);
-  const identity = Buffer.alloc(128, "a").toString();
+  const identity = Buffer.alloc(256, "a").toString();
   for (const transport of ["dialed", "over a Duplex"]) {
     let session: Buffer | undefined;
     for (const expected of [
@@ -1895,7 +1895,7 @@ it.concurrent.each([
       { calls: 0, seen: [afterResumption] },
     ]) {
       let calls = 0;
-      const key = Buffer.alloc(256, 1);
+      const key = Buffer.alloc(512, 1);
       const seen: string[] = [];
       const raw = transport === "dialed" ? undefined : netConnect(port, "127.0.0.1");
       const client = tlsConnect({

@@ -6999,8 +6999,8 @@ describe("pskCallback", () => {
     );
 
     it.each([
-      ["129 bytes", text(129)],
-      ["130 bytes in 65 characters", text(130, "é")],
+      ["257 bytes", text(257)],
+      ["258 bytes in 129 characters", text(258, "é")],
     ])("a hint of %s fails the connection", async (_, pskIdentityHint) => {
       const seen = await handshake(transport, { pskIdentityHint });
       expect(seen.server).toEqual([hintFailed]);
@@ -7020,7 +7020,7 @@ describe("pskCallback", () => {
     });
 
     it("refuses a key whose byteLength property is not its length", async () => {
-      const oversized = () => Object.defineProperty(Buffer.alloc(257, 1), "byteLength", { value: 256 });
+      const oversized = () => Object.defineProperty(Buffer.alloc(513, 1), "byteLength", { value: 512 });
       function detached() {
         const key = new Uint8Array(psk);
         return Object.defineProperty(key, "byteLength", { get: () => key.buffer.transfer().byteLength });
@@ -7093,13 +7093,13 @@ describe("pskCallback", () => {
   });
 
   it("a hint that is too long fails a client-side new TLSSocket()", async () => {
-    const seen = await handshake("new TLSSocket() over a net.Socket", {}, { pskIdentityHint: text(129) });
+    const seen = await handshake("new TLSSocket() over a net.Socket", {}, { pskIdentityHint: text(257) });
     expect(seen.client).toEqual([hintFailed]);
   });
 
   it("'connection' comes before the 'tlsClientError' of a hint that is too long", async () => {
     const events: string[] = [];
-    const server = createServer({ ...serverDefaults, pskIdentityHint: text(129) } as Options);
+    const server = createServer({ ...serverDefaults, pskIdentityHint: text(257) } as Options);
     server.on("connection", () => events.push("connection"));
     const serverSideClosed = watchServer(server, events);
     const client = connect({ ...clientDefaults, ...(await listen(server)) } as Options);
@@ -7110,13 +7110,13 @@ describe("pskCallback", () => {
   it("a server without a callback doesn't use the hint", async () => {
     const seen = await handshake(
       listening,
-      { ...COMMON_CERT, ciphers: undefined, pskCallback: undefined, pskIdentityHint: text(129) },
+      { ...COMMON_CERT, ciphers: undefined, pskCallback: undefined, pskIdentityHint: text(257) },
       { ca: COMMON_CERT.cert, ciphers: undefined },
     );
     expect(seen).toEqual(completed);
   });
 
-  it.each([[{ isServer: true }], [{ pskIdentityHint: text(129) }], [{ pskIdentityHint: 1 }]])(
+  it.each([[{ isServer: true }], [{ pskIdentityHint: text(257) }], [{ pskIdentityHint: 1 }]])(
     "tls.connect() ignores a server's option (%#)",
     async options => {
       expect(await handshake(listening, {}, options)).toEqual(completed);
@@ -7182,12 +7182,12 @@ describe("pskCallback", () => {
 
   it.each([
     ["empty", ""],
-    ["128 bytes", text(128)],
-    ["128 bytes in 64 characters", text(128, "é")],
+    ["256 bytes", text(256)],
+    ["256 bytes in 128 characters", text(256, "é")],
     ["astral", "🔑"],
     ["led by a byte order mark", "﻿alice"],
   ])("an identity and a hint that are %s arrive as they were sent", async (_, name) => {
-    const key = Buffer.alloc(256, 7);
+    const key = Buffer.alloc(512, 7);
     const names: unknown[] = [];
     const seen = await handshake(
       listening,
@@ -7198,15 +7198,20 @@ describe("pskCallback", () => {
   });
 
   it.each([
-    ["server", "a key of 257 bytes", Buffer.alloc(257), "ERR_INVALID_ARG_VALUE"],
-    ["server", "a key of 129 16-bit elements", { psk: new Uint16Array(129) }, "ERR_INVALID_ARG_VALUE"],
+    ["server", "a key of 513 bytes", Buffer.alloc(513), "ERR_INVALID_ARG_VALUE"],
+    ["server", "a key of 257 16-bit elements", { psk: new Uint16Array(257) }, "ERR_INVALID_ARG_VALUE"],
     ["server", "a string", "key", "ERR_INVALID_ARG_TYPE"],
     ["server", "an ArrayBuffer", new ArrayBuffer(16), "ERR_INVALID_ARG_TYPE"],
     ["server", "a promise", Promise.resolve(psk), "ERR_INVALID_ARG_TYPE"],
-    ["client", "a key of 257 bytes", { psk: Buffer.alloc(257), identity: "alice" }, "ERR_INVALID_ARG_VALUE"],
-    ["client", "a key of 129 16-bit elements", { psk: new Uint16Array(129), identity: "a" }, "ERR_INVALID_ARG_VALUE"],
-    ["client", "an identity of 129 bytes", { psk, identity: text(129) }, "ERR_INVALID_ARG_VALUE"],
-    ["client", "an identity of 130 bytes in 65 characters", { psk, identity: text(130, "é") }, "ERR_INVALID_ARG_VALUE"],
+    ["client", "a key of 513 bytes", { psk: Buffer.alloc(513), identity: "alice" }, "ERR_INVALID_ARG_VALUE"],
+    ["client", "a key of 257 16-bit elements", { psk: new Uint16Array(257), identity: "a" }, "ERR_INVALID_ARG_VALUE"],
+    ["client", "an identity of 257 bytes", { psk, identity: text(257) }, "ERR_INVALID_ARG_VALUE"],
+    [
+      "client",
+      "an identity of 258 bytes in 129 characters",
+      { psk, identity: text(258, "é") },
+      "ERR_INVALID_ARG_VALUE",
+    ],
     ["client", "no identity", { psk }, "ERR_INVALID_ARG_TYPE"],
     ["client", "no key", { identity: "alice" }, "ERR_INVALID_ARG_TYPE"],
     ["client", "a string", "key", "ERR_INVALID_ARG_TYPE"],
@@ -7222,7 +7227,7 @@ describe("pskCallback", () => {
     ["server", { psk: "secret" }],
     ["client", "secret"],
     ["client", { psk: "secret", identity: "alice" }],
-    ["client", { psk: Buffer.alloc(257, "secret"), identity: "alice" }],
+    ["client", { psk: Buffer.alloc(513, "secret"), identity: "alice" }],
   ] as const)("the error on the %s doesn't print the key (%#)", async (side, answer) => {
     let message;
     const options = {
@@ -7232,7 +7237,7 @@ describe("pskCallback", () => {
       },
     };
     await handshake(listening, side === "server" ? options : {}, side === "client" ? options : {});
-    expect(message).toMatch(/Received (type string \('\.\.\.'\)|257)$/);
+    expect(message).toMatch(/Received (type string \('\.\.\.'\)|513)$/);
   });
 
   it("validates the options", () => {
@@ -7284,7 +7289,7 @@ describe("pskCallback", () => {
     expect({ seen, identities }).toEqual({ seen: serverRefused, identities: asked });
   });
 
-  it.each([129, 4096])("the limits hold for %d bytes if Buffer.byteLength() is replaced", async bytes => {
+  it.each([257, 4096])("the limits hold for %d bytes if Buffer.byteLength() is replaced", async bytes => {
     const { byteLength } = Buffer;
     const tooLong = text(bytes);
     Buffer.byteLength = (value: any, encoding?: any) => (value === tooLong ? 0 : byteLength(value, encoding));

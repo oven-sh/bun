@@ -501,7 +501,8 @@ function packJSTransferables(options: NodeWorkerOptions): NodeWorkerOptions {
         // May throw DataCloneError (e.g. FileHandle in use); propagate synchronously like Node.
         const { data, deserializeInfo } = item[kTransfer]();
         neutered.push([item, data]);
-        if (typeof data?.fd === "number" && data.fd >= 0) fdsInTransit.push(data.fd);
+        const fd = data?.fd;
+        if (typeof fd === "number" && fd >= 0) fdsInTransit.push(fd);
         (replacements ??= new Map()).set(item, {
           [kJSTransferableMarker]: deserializeInfo,
           data,

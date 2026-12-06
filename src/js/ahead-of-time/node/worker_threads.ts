@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1bce81111f292c9af9678eecca1319c49896a3629e79afa9ea13037469a1bd55.
+// Written against that file with the SHA-256 eaa2fc25564c1efed27202d561aaec8688ff0cca47bb8e24ea2e17998f1dd9ca.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -533,7 +533,8 @@ function packJSTransferables(options: NodeWorkerOptions): NodeWorkerOptions {
         // May throw DataCloneError (e.g. FileHandle in use); propagate synchronously like Node.
         const { data, deserializeInfo } = item[kTransfer]();
         neutered.push([item, data]);
-        if (typeof data?.fd === "number" && data.fd >= 0) fdsInTransit.push(data.fd);
+        const fd = data?.fd;
+        if (typeof fd === "number" && fd >= 0) fdsInTransit.push(fd);
         (replacements ??= new Map()).set(item, {
           [kJSTransferableMarker]: deserializeInfo,
           data,

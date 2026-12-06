@@ -360,7 +360,7 @@ pub(super) fn count_bits(f: &mut Func, c: &Cfg) -> bool {
             continue;
         };
         if may!(f, "bits {head}") {
-            for &b in c.order.iter().filter(|_| values.contains(&0)) {
+            for &b in &c.order {
                 let mut insts = core::mem::take(&mut f.block_mut(b).insts);
                 insts.retain(|&v| f.at(v).op != ASSUME || f.is_invariant(f.at(v).a, c, l, 6));
                 f.block_mut(b).insts = insts;

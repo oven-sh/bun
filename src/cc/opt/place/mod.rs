@@ -644,16 +644,14 @@ impl Selector<'_> {
         }
         self.add(MInst::new(mir::COPIES, VOID, 0, 0), &operands);
     }
-    fn block<T: Select>(&mut self, b: B, planned: &[V]) {
-        let f = self.f;
-        self.begin(b);
-        let insts = &f.block(b).insts;
-        // What ends the life of an operand comes as soon as possible, all else when it is needed.
+    /// With their positions.
+    fn find_early(&mut self, planned: &[V]) -> Vec<(u32, V)> {
+        let (f, b) = (self.f, self.at);
         let (mut early, mut needed) = (Vec::new(), Vec::new());
         for &v in planned {
             self.planned_in[v as usize] = b;
             needed.clear();
-            T::needs(self, v, b, &mut needed);
+            (self.needs)(self, v, b, &mut needed);
             self.note_reads(v, &needed);
             let is_here = |&it: &V| match f.at(it).floats() {
                 true => self.marks[it as usize] & EARLY != 0,
@@ -667,51 +665,48 @@ impl Selector<'_> {
                 early.push((self.position[v as usize], v));
             }
         }
-        for &v in insts {
+        for &v in &f.block(b).insts {
             needed.clear();
-            T::needs(self, v, b, &mut needed);
+            (self.needs)(self, v, b, &mut needed);
             self.note_reads(v, &needed);
         }
-        let (&end, rest) = insts.split_last().expect("has an end");
-        let condition = f.at(f.at(end).a * (f.at(end).op == BR) as u32);
-        let sets_flags = condition.op != CMP || matches!(f.constant(condition.b), Some(-1..=1));
-        self.find_carries::<T>(planned);
-        self.sort_early(&mut early);
-        let (mut early, first) = (early.into_iter().peekable(), self.code.insts.len() as u32);
-        let planned_again = planned.iter().filter(|&&v| T::is_trivial(self, v));
-        for v in planned_again.copied().collect::<Vec<V>>() {
-            self.bind(v, 0);
-        }
-        if sets_flags && f.at(end).op == BR {
+        if f.end(b).op == BR && !self.compares_at_end() {
             self.keep_for_last(&needed);
         }
-        let first_placed = self.placed.len();
-        self.lives.seen = first_placed;
-        self.add(MInst::new(mir::LABEL, VOID, 0, 0), &[]);
-        if b == 0 {
-            T::enter(self);
-        }
+        early
+    }
+    /// The flags that an operand leaves do not do.
+    fn compares_at_end(&self) -> bool {
+        let (f, end) = (self.f, self.f.end(self.at));
+        let condition = f.at(end.a * (end.op == BR) as u32);
+        condition.op == CMP && !matches!(f.constant(condition.b), Some(-1..=1))
+    }
+    /// What ends the life of an operand comes as soon as possible, all else when it is needed.
+    fn fill_block(&mut self, planned: &[V], early: &[(u32, V)]) {
+        let (f, b, mut needed) = (self.f, self.at, Vec::new());
+        let (&end, rest) = f.block(b).insts.split_last().expect("has an end");
+        let mut early = early.iter().peekable();
         for (&v, i) in rest.iter().zip(1..) {
             if !self.is_fused(v) && self.register_of[v as usize] == 0 {
                 needed.clear();
-                T::needs(self, v, b, &mut needed);
+                (self.needs)(self, v, b, &mut needed);
                 self.compute_all(&needed);
                 self.wait_for_operands(v);
-                T::emit(self, v);
+                (self.emit)(self, v);
                 if self.register_of[v as usize] == 0 {
                     self.note_done(v);
                 }
             }
             self.reached = i;
-            while let Some((_, v)) = early.next_if(|it| it.0 <= i) {
+            while let Some(&(_, v)) = early.next_if(|it| it.0 <= i) {
                 self.marks[v as usize] &= !EARLY;
                 self.compute_all(&[v]);
             }
             self.end_lives();
         }
         needed.clear();
-        T::needs(self, end, b, &mut needed);
-        if !sets_flags {
+        (self.needs)(self, end, b, &mut needed);
+        if self.compares_at_end() {
             self.compute_all(&needed);
         }
         for turn in 0..3 {
@@ -722,13 +717,33 @@ impl Selector<'_> {
             }
         }
         self.compute_all(&needed);
-        self.forget_lives(first_placed);
+        self.forget_lives();
         if let [to] = f.block(b).succs[..] {
             self.copy_to_phis(b, to);
         }
-        T::emit(self, end);
-        let it = &mut self.code.blocks[self.c.entered(b) as usize];
-        (it.first, it.end) = (first, self.code.insts.len() as u32);
+        (self.emit)(self, end);
+        self.code.blocks[self.c.entered(b) as usize].end = self.code.insts.len() as u32;
+    }
+    fn open_block(&mut self, planned: &[V]) {
+        for &v in planned {
+            if (self.is_trivial)(self, v) {
+                self.bind(v, 0);
+            }
+        }
+        self.begin_lives();
+        self.code.blocks[self.c.entered(self.at) as usize].first = self.code.insts.len() as u32;
+        self.add(MInst::new(mir::LABEL, VOID, 0, 0), &[]);
+    }
+    fn block<T: Select>(&mut self, b: B, planned: &[V]) {
+        self.begin(b);
+        let mut early = self.find_early(planned);
+        self.find_carries::<T>(planned);
+        self.sort_early(&mut early);
+        self.open_block(planned);
+        if b == 0 {
+            T::enter(self);
+        }
+        self.fill_block(planned, &early);
     }
 }
 

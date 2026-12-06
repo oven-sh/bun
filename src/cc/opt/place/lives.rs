@@ -1,5 +1,6 @@
 //! In which order the values of a block are computed.
 use super::*;
+use core::ops::Range;
 
 /// Of a value, in the block that is being worked on.
 #[derive(Copy, Clone, Default)]
@@ -26,8 +27,8 @@ pub(super) struct Lives {
     /// With the place of the one before.
     readers: Vec<[u32; 2]>,
     read: Vec<V>,
-    /// How much of `placed` has been looked at.
-    pub(super) seen: usize,
+    /// The part of `placed` that is of this block, as far as it has been looked at.
+    seen: Range<usize>,
     candidates: Vec<V>,
     registers_taken: u32,
     /// By instructions that have had to wait too long.
@@ -210,8 +211,12 @@ impl Selector<'_> {
         };
         self.reads_of(v).iter().any(is_in_use)
     }
-    pub(super) fn forget_lives(&mut self, first_placed: usize) {
-        let (it, placed) = (&mut self.lives, self.placed[first_placed..].iter());
+    pub(super) fn begin_lives(&mut self) {
+        self.lives.seen = self.placed.len()..self.placed.len();
+    }
+    pub(super) fn forget_lives(&mut self) {
+        let placed = self.placed[self.lives.seen.start..].iter();
+        let it = &mut self.lives;
         let readers = it.readers.drain(..).map(|it| it[0]);
         for v in it
             .read
@@ -226,8 +231,8 @@ impl Selector<'_> {
     }
     pub(super) fn end_lives(&mut self) {
         loop {
-            while let Some(&(v, _)) = self.placed.get(self.lives.seen) {
-                self.lives.seen += 1;
+            while let Some(&(v, _)) = self.placed.get(self.lives.seen.end) {
+                self.lives.seen.end += 1;
                 self.note_done(v);
             }
             let Some(v) = self.lives.candidates.pop() else {

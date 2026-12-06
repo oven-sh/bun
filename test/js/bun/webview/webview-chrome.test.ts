@@ -537,6 +537,46 @@ it("chrome: close() rejects pending promises", async () => {
   await expect(p).rejects.toThrow(/closed/);
 });
 
+// Page.crash kills the view's renderer process. The browser lives on and keeps
+// the session attached, but never answers Runtime.evaluate on it, and Chrome
+// 153 itself segfaults on the Emulation command that resize() sends to such a
+// tab. So the crash ends the view and leaves the other one alone.
+it("chrome: a renderer crash rejects the view's pending work and closes only that view", async () => {
+  const view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  const other = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  const message = (e: unknown) => (e as Error).message;
+  try {
+    await view.navigate(html("<button id=b>crashing</button>"));
+    await other.navigate(html("<title>other</title>"));
+    const { targetInfo } = await view.cdp<{ targetInfo: { targetId: string } }>("Target.getTargetInfo");
+    const listed = async () => {
+      const { targetInfos } = await other.cdp<{ targetInfos: { targetId: string }[] }>("Target.getTargets");
+      return targetInfos.some(info => info.targetId === targetInfo.targetId);
+    };
+    expect(await listed()).toBe(true);
+    // Both reject in the same turn, so both need a handler before the
+    // first await, or the second one reports as an unhandled rejection.
+    const settled = await Promise.allSettled([view.evaluate("new Promise(() => {})"), view.cdp("Page.crash")]);
+    expect(settled.map(s => (s.status === "rejected" ? message(s.reason) : s.status))).toEqual([
+      "page crashed (renderer process died)",
+      "page crashed (renderer process died)",
+    ]);
+    const closed = (method: string) => `WebView.${method}: view is closed (its renderer process crashed)`;
+    expect(() => view.click("#b", { timeout: 1000 })).toThrow(closed("click"));
+    expect(() => view.resize(300, 300)).toThrow(closed("resize"));
+    expect(() => view.reload()).toThrow(closed("reload"));
+
+    expect(await other.evaluate("document.title")).toBe("other");
+    // Bun closed the crashed tab. Chrome answers that before the tab leaves
+    // its list, so ask until it has.
+    let stillListed = true;
+    while (stillListed) stillListed = await listed();
+  } finally {
+    view.close();
+    other.close();
+  }
+});
+
 it("chrome: two views have independent sessions", async () => {
   const a = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
   const b = new Bun.WebView({ backend: chrome, width: 200, height: 200 });

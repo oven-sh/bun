@@ -8,6 +8,8 @@ const prelude = `
   const later = (value, ms = 1) => new Promise(resolve => setTimeout(resolve, ms, value));
   const laterReject = (value, ms = 1) => new Promise((_, reject) => setTimeout(reject, ms, value));
   const never = () => new Promise(() => {});
+  // In place of a time limit, which the next attempt would have to beat.
+  const endAttempt = () => setImmediate(() => { throw new Error("ends the attempt"); });
 `;
 
 async function run(cmd: string[], files: Record<string, string>, written: string[] = []) {
@@ -384,17 +386,6 @@ describe.concurrent(".resolves and .rejects", () => {
         late.resolve(1);
         await later();
       });
-      const first = Promise.withResolvers();
-      let attempt = 0;
-      test("the matchers of an earlier attempt", async () => {
-        expect.assertions(1);
-        if (++attempt === 1) {
-          expect(first.promise).resolves.toBe("settles during the second attempt");
-          await never();
-        }
-        first.resolve(1);
-        await expect(later(1)).resolves.toBe(1);
-      }, { retry: 1, timeout: 500 });
     `);
     expect(stdout).toEqual([]);
     expect(report).toEqual([
@@ -405,9 +396,27 @@ describe.concurrent(".resolves and .rejects", () => {
       "(fail) too late",
       "  ^ this test timed out after 50ms.",
       "(pass) next",
-      "(pass) the matchers of an earlier attempt (attempt 2)",
     ]);
     expect({ exitCode, signalCode }).toEqual({ exitCode: 1, signalCode: null });
+  });
+
+  test("the matchers of an earlier attempt do not count in the next one", async () => {
+    const { report, exitCode, signalCode } = await runTests(`
+      const first = Promise.withResolvers();
+      let attempt = 0;
+      test("retried", async () => {
+        expect.assertions(1);
+        if (++attempt === 1) {
+          expect(first.promise).resolves.toBe("settles during the second attempt");
+          endAttempt();
+          await never();
+        }
+        first.resolve(1);
+        await expect(later(1)).resolves.toBe(1);
+      }, { retry: 1 });
+    `);
+    expect(report).toEqual(["error: ends the attempt", "(pass) retried (attempt 2)"]);
+    expect({ exitCode, signalCode }).toEqual({ exitCode: 0, signalCode: null });
   });
 
   test("a pending matcher rejects when its test ends, so finally blocks and disposers run", async () => {
@@ -450,12 +459,13 @@ describe.concurrent(".resolves and .rejects", () => {
         if (++attempts > 1) await later();
         if (isTaken) throw new Error("still taken");
         isTaken = true;
+        if (attempts === 1) endAttempt();
         try {
           await expect(attempts > 1 ? later(1) : never()).resolves.toBe(1);
         } finally {
           isTaken = false;
         }
-      }, { retry: 1, timeout: 250 });
+      }, { retry: 1 });
       describe("concurrent", () => {
         const besideIt = Promise.withResolvers();
         test.concurrent("after an await", async () => {
@@ -493,6 +503,7 @@ describe.concurrent(".resolves and .rejects", () => {
       "(fail) keeps the promise",
       "error: The test that called this matcher has ended",
       "(fail) another test that awaits it fails",
+      "error: ends the attempt",
       "(pass) the next attempt finds what the first one took released (attempt 2)",
       "(pass) concurrent > beside it",
       "(fail) concurrent > after an await",

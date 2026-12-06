@@ -468,6 +468,8 @@ struct us_socket_t {
   unsigned char send_rejected : 1;
   /* us_socket_set_owner_holds_tail */
   unsigned char owner_holds_tail : 1;
+  /* A lingering close shut the write side down behind its close_notify, not the owner. */
+  unsigned char ssl_close_sent_fin : 1;
   union {
     /* Consecutive send() failures with an errno that is neither
      * would-block/transient nor a known peer-gone error (see

@@ -2203,7 +2203,14 @@ int us_internal_ssl_sealed_close_notify(struct us_socket_t *s) {
 /* A graceful close has sealed its close_notify and waits for the peer's. Its owner let go. */
 static int ssl_close_waits_for_peer(struct us_socket_t *s) {
   return (SSL_get_shutdown(s_ssl(s)) & (SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN)) == SSL_SENT_SHUTDOWN &&
-         us_internal_socket_can_raw_write(s) && !s->ssl_shutdown_after_spill && !s->ssl_fatal_error;
+         (us_internal_socket_can_raw_write(s) || s->ssl_close_sent_fin) && !s->ssl_shutdown_after_spill && !s->ssl_fatal_error;
+}
+
+/* Nothing waits for a lingering close, and Windows resets the sockets of a process that exits unless they were shut down. */
+static void ssl_send_lingering_fin(struct us_socket_t *s) {
+  if (!s->lingering || s->ssl_spilled || !us_internal_socket_can_raw_write(s)) return;
+  s->ssl_close_sent_fin = 1;
+  us_internal_socket_raw_shutdown(s);
 }
 
 static void ssl_received_close_notify(struct us_socket_t *s) {
@@ -2246,8 +2253,13 @@ struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void 
     return s;
   }
   /* A second graceful close leaves the first one waiting, for the kernel or for the peer, with its deadline. */
-  if (code == LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN && !reason && !ssl_gone(s) &&
-      ((s->ssl_close_after_spill && !s->ssl_fatal_error) || ssl_close_waits_for_peer(s))) return s;
+  if (code == LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN && !reason && !ssl_gone(s)) {
+    if (s->ssl_close_after_spill && !s->ssl_fatal_error) return s;
+    if (ssl_close_waits_for_peer(s)) {
+      ssl_send_lingering_fin(s);
+      return s;
+    }
+  }
   {
     /* Ciphertext batched in this dispatch and still held (the handshake's
      * final flight, a fatal alert sealed by a failing SSL_read) goes to the
@@ -2321,6 +2333,7 @@ struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void 
   if (s->ssl_spilled) ssl_defer_close(s, code);
   /* For a peer that does not answer, whatever else it sends (us_internal_ssl_on_timeout). */
   else ssl_bound_close(s);
+  ssl_send_lingering_fin(s);
   return s;
 }
 #define ssl_close us_internal_ssl_close

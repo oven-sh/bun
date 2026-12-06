@@ -1351,7 +1351,14 @@ class ChildProcess extends EventEmitter {
             // net.connect({fd}) -> usockets will close it on socket close.
             const fd = handle && handle.stdio[i];
             if (fd == null) return null;
-            return require("node:net").connect({ fd });
+            const net = require("node:net");
+            try {
+              return net.connect({ fd });
+            } catch (err) {
+              // The child runs already, so only this pipe fails. On Windows `fd` is a HANDLE, which fs can't close.
+              if (process.platform !== "win32") require("node:fs").closeSync(fd);
+              return new net.Socket().destroy(err as Error);
+            }
         }
         return null;
     }

@@ -1433,6 +1433,28 @@ describe("https.Server wraps a socket passed to emit('connection') in TLS", () =
   );
 
   test.each([
+    ["https", "secureConnection", ["secureConnection", "secure", "request"]],
+    ["http", "connection", ["secure", "request"]],
+  ])("a TLSSocket of the program's finishes its handshake without the %s server", async (scheme, event, expected) => {
+    const events: string[] = [];
+    const server = scheme === "https" ? https.createServer(identity) : http.createServer();
+    for (const name of ["secureConnection", "keylog", "request"]) server.on(name, () => events.push(name));
+    server.on("request", (_req, res) => res.end("ok"));
+    await using front = net.createServer(socket => {
+      const secured = new tls.TLSSocket(socket, { isServer: true, ...identity });
+      secured.on("secure", () => events.push("secure"));
+      server.emit(event, secured);
+    });
+    const client = tls.connect({ port: await listen(front as any), host: "127.0.0.1", ...verified });
+    client.write("GET / HTTP/1.1\r\nHost: agent1\r\nConnection: close\r\n\r\n");
+    const response = (await client.toArray()).join("");
+    expect({ events, responses: response.match(/HTTP\/1\.1 \d+/g) }).toEqual({
+      events: expected,
+      responses: ["HTTP/1.1 200"],
+    });
+  });
+
+  test.each([
     ["calls 'clientError' listeners", true],
     ["destroys the socket without a 'clientError' listener", false],
   ])("%s when the handshake times out", async (_label, handled) => {

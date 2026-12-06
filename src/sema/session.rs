@@ -20,7 +20,8 @@
 
 pub use bun_alloc::{Arena, ArenaBox, ArenaVec, ArenaVecExt, transfer_arena, vec_from_iter_in};
 
-use crate::util::{AppendVec, FxBuild};
+use crate::util::FxBuild;
+use crate::util::memory::TypedArena;
 use bun_threading::Guarded;
 use std::alloc::{AllocError, Allocator, Layout};
 use std::any::Any;
@@ -77,7 +78,7 @@ pub struct Session {
     /// the thread that allocates in it.
     first: Link,
     /// Values passed to `keep`.
-    kept: AppendVec<Box<dyn Any + Send + Sync>>,
+    kept: TypedArena<Box<dyn Any + Send + Sync>>,
     /// See `set_readers_are_tasks`.
     are_readers_tasks: AtomicBool,
 }
@@ -129,28 +130,25 @@ impl Session {
         Session {
             number: NEXT_SESSION_NUMBER.fetch_add(1, Ordering::Relaxed),
             first: OnceLock::new(),
-            kept: AppendVec::new(),
+            kept: TypedArena::new(),
             are_readers_tasks: AtomicBool::new(false),
         }
     }
 
-    /// While this is set, whoever looks up something in a table of the session does it in a `ReadingTask`. So what a table
-    /// no longer uses is freed when the tasks that may be reading it have ended.
-    pub fn set_readers_are_tasks(&self, are_tasks: bool) {
-        self.are_readers_tasks.store(are_tasks, Ordering::Relaxed);
+    /// From now on, a slice that a table replaces is freed once the tasks that may be reading it have ended.
+    ///
+    /// SAFETY: a slice that is passed to `free_after_tasks` before `clear_readers_are_tasks` is borrowed only while a
+    /// `ReadingTask` runs that began before the borrow and has not called `repin` since.
+    pub unsafe fn set_readers_are_tasks(&self) {
+        self.are_readers_tasks.store(true, Ordering::Relaxed);
     }
 
-    /// Returns false if it can't tell when `block` is no longer read.
-    ///
-    /// # Safety
-    /// `block` was allocated in the session. From now on no thread finds it anymore.
-    pub(crate) unsafe fn free_when_unread(&self, block: NonNull<u8>) -> bool {
-        let are_tasks = self.are_readers_tasks.load(Ordering::Relaxed);
-        if are_tasks {
-            // SAFETY: caller contract. `forget_blocks_of` is called when the session ends.
-            unsafe { crate::program::free_after_tasks(self.number, block) };
-        }
-        are_tasks
+    pub fn clear_readers_are_tasks(&self) {
+        self.are_readers_tasks.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn number_if_readers_are_tasks(&self) -> Option<u64> {
+        (self.are_readers_tasks.load(Ordering::Relaxed)).then_some(self.number)
     }
 
     /// Returns the calling thread's arena, creating it on the thread's first call.
@@ -202,10 +200,10 @@ impl Session {
 
     /// Takes ownership of a value that owns memory on the regular heap and drops it with the session.
     /// Use it for values the program refers to, since nothing drops the program.
-    pub fn keep<T: Send + Sync + 'static>(&self, value: T) -> &T {
-        let at = self.kept.push(Box::new(value));
-        let kept: &(dyn Any + Send + Sync) = &**self.kept.get(at);
-        kept.downcast_ref().expect("it was boxed as a `T`")
+    #[allow(clippy::mut_from_ref)]
+    pub fn keep<T: Send + Sync + 'static>(&self, value: T) -> &mut T {
+        let kept: &mut (dyn Any + Send + Sync) = &mut **self.kept.alloc(Box::new(value));
+        kept.downcast_mut().expect("it was boxed as a `T`")
     }
 
     /// Drops `sessions` in parallel right before the process exits and returns their memory to the OS immediately.
@@ -467,7 +465,7 @@ mod tests {
     fn kept_values_are_dropped_with_the_session() {
         let counted = std::sync::Arc::new(());
         let session = Session::new();
-        let lists: Vec<&Vec<std::sync::Arc<()>>> = std::thread::scope(|scope| {
+        let lists: Vec<&mut Vec<std::sync::Arc<()>>> = std::thread::scope(|scope| {
             let spawned: Vec<_> = (1..5)
                 .map(|len| {
                     let (session, counted) = (&session, &counted);

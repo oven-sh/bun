@@ -18,6 +18,7 @@ use bun_sema_driver::{Category, Diagnostic, Report, Request, TaskSize};
 use bun_threading::Guarded;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 /// Replaces `println!` and `eprintln!`, which nothing in Bun uses. The standard library's streams
 /// keep its panic hook's output capture linked in, and with it the backtrace printer, which imports
@@ -238,45 +239,14 @@ impl Bundle {
     }
 }
 
-/// Owns a `Bundle` and the bytes it points into. `Host::read` returns file contents as `'static`,
-/// so both are borrowed as `'static` and freed here.
-struct OwnedBundle {
-    bundle: *mut Bundle,
-    bytes: *mut [u8],
-}
-
-impl OwnedBundle {
-    /// `None` if the file cannot be read or is malformed.
-    fn read(path: &str) -> Option<OwnedBundle> {
-        let bytes = Box::into_raw(read_file(path)?.into_boxed_slice());
-        // SAFETY: `bytes` comes from `Box::into_raw`. It's freed below, or in `drop` after
-        // `bundle`.
-        let Some(bundle) = Bundle::parse(unsafe { &*bytes }) else {
-            // SAFETY: same as above, and nothing refers to it.
-            drop(unsafe { Box::from_raw(bytes) });
-            return None;
-        };
-        let bundle = Box::into_raw(Box::new(bundle));
-        Some(OwnedBundle { bundle, bytes })
-    }
-
-    /// # Safety
-    /// The reference, and any slice read through it, must not be used after `self` is dropped.
-    unsafe fn get(&self) -> &'static Bundle {
-        // SAFETY: `bundle` comes from `Box::into_raw` and is freed in `drop`.
-        unsafe { &*self.bundle }
-    }
-}
-
-impl Drop for OwnedBundle {
-    fn drop(&mut self) {
-        // SAFETY: both come from `Box::into_raw`. `get`'s contract guarantees nothing still refers
-        // to them.
-        unsafe {
-            drop(Box::from_raw(self.bundle));
-            drop(Box::from_raw(self.bytes));
-        }
-    }
+/// `None` if the file is unreadable or malformed. The bundle is never freed: `Host::read` returns `'static` contents.
+fn read_bundle(path: &str) -> Option<&'static Bundle> {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    static BUNDLE: OnceLock<Bundle> = OnceLock::new();
+    let is_first = BYTES.set(read_file(path)?).is_ok();
+    assert!(is_first, "a process reads one bundle");
+    let bundle = Bundle::parse(BYTES.get()?)?;
+    Some(BUNDLE.get_or_init(|| bundle))
 }
 
 /// An in-memory file system, except for the default library and `tests/lib`, which are read from
@@ -2477,10 +2447,9 @@ pub fn run_from_command_line(args: &[&[u8]]) -> bool {
         return false;
     };
     let (only, out) = (flag("only"), flag("out"));
-    // Declared before everything that reads from it, so it's dropped last.
     let bundle = match flag("bundle") {
         None => None,
-        Some(path) => match OwnedBundle::read(&path) {
+        Some(path) => match read_bundle(&path) {
             Some(bundle) => Some(bundle),
             None => {
                 error_line!("cannot read {path}");
@@ -2489,9 +2458,7 @@ pub fn run_from_command_line(args: &[&[u8]]) -> bool {
         },
     };
     let setup = Setup {
-        // SAFETY: `setup` and the outcomes are dropped before `bundle`, and `run`'s threads are
-        // scoped.
-        bundle: bundle.as_ref().map(|bundle| unsafe { bundle.get() }),
+        bundle,
         lib_dir: &lib_dir,
         test_lib: &test_lib,
         only: only.as_deref(),

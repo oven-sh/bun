@@ -2451,7 +2451,7 @@ impl<'s, 'r> CopiesInSession<'s, 'r> {
         let session = context.session;
         let arena = session.arena();
         let analyzed = &parsed.code.analyzed;
-        let keep_settings = || session.keep(analyzed.settings.clone());
+        let keep_settings = || &*session.keep(analyzed.settings.clone());
         update.settings =
             Some(*(self.settings.lock().entry(analyzed.settings)).or_insert_with(keep_settings));
         update.package = analyzed.package.map(|package| {

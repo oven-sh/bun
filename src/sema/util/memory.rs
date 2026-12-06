@@ -7,6 +7,7 @@
 //!
 //! - `AppendVec`: a vector that any thread can append to and read without a lock.
 //! - `LocalVec`: the same for one thread, without atomic read-modify-write operations.
+//! - `TypedArena`: an `AppendVec` without `get`, whose `alloc` returns `&mut T`.
 //! - `Segmented`: an `AppendVec` or a `LocalVec` with fixed-size chunks.
 //! - `Cells`: atomic integers for a growing range of indices, initially all zero.
 //! - `Newest`: the newest of a series of slices of cells, read without a lock.
@@ -237,8 +238,7 @@ const FIRST_CHUNK_BITS: u32 = 10;
 pub struct Stable<T, L: Length, A: Allocator + Clone = Global, const FIRST: u32 = FIRST_CHUNK_BITS>
 {
     chunks: Chunks<MaybeUninit<T>, FIRST, A>,
-    /// Elements below `len` are initialized, except those that an in-progress `push` or a caller of
-    /// `reserve` hasn't written yet.
+    /// Elements below `len` are initialized, except those that an in-progress `push` hasn't written yet.
     len: L,
 }
 
@@ -285,34 +285,14 @@ impl<T, L: Length, A: Allocator + Clone, const FIRST: u32> Stable<T, L, A, FIRST
     #[inline]
     pub fn push(&self, value: T) -> u32 {
         let index = self.len.add(1);
-        // SAFETY: `add` returns each index to only one call, and this call hasn't returned it yet.
-        unsafe { self.write(index, value) };
+        let slot = (self.chunks).slot_or_install(index, Box::new_uninit_slice_in);
+        // SAFETY: the slot is inside its chunk. `add` returns each index to only one call, and this
+        // call hasn't returned it yet, so nothing else accesses the slot.
+        unsafe { slot.write(MaybeUninit::new(value)) };
         index
     }
 
-    /// Reserves `count` more elements and returns the index of the first.
-    ///
-    /// # Safety
-    /// The caller must pass each of the indices to `write` before the vector is dropped or drained,
-    /// and may pass an index to `get` only after writing it.
-    pub unsafe fn reserve(&self, count: u32) -> u32 {
-        self.len.add(count)
-    }
-
-    /// Initializes element `index`.
-    ///
-    /// # Safety
-    /// The index must come from `reserve` and be written only once, and no other thread may access
-    /// the element at the same time.
-    #[inline]
-    pub unsafe fn write(&self, index: u32, value: T) {
-        let slot = (self.chunks).slot_or_install(index, Box::new_uninit_slice_in);
-        // SAFETY: the slot is inside its chunk, and only this call accesses it. Its old contents
-        // are uninitialized, so overwriting them leaks nothing.
-        unsafe { slot.write(MaybeUninit::new(value)) };
-    }
-
-    /// Returns element `index`, which must have been returned by `push` or passed to `write`. An
+    /// Returns element `index`, which must have been returned by `push`. An
     /// `AppendVec` checks that only in debug builds, because the comparison would add three
     /// instructions to the checker's most frequent operation.
     #[inline]
@@ -357,28 +337,24 @@ impl<T, L: Length, A: Allocator + Clone, const FIRST: u32> Drop for Stable<T, L,
     }
 }
 
-/// A vector that several threads fill. One thread reserves a range of elements, then
-/// each reserved element is written exactly once, by any thread.
-pub(crate) trait Fill<T> {
-    /// # Safety
-    /// See `Stable::reserve`.
-    unsafe fn reserve(&self, count: u32) -> u32;
+/// An `AppendVec` without `get`, so `alloc` returns the only borrow of the new element.
+pub(crate) struct TypedArena<T>(AppendVec<T>);
 
-    /// # Safety
-    /// See `Stable::write`.
-    unsafe fn write(&self, index: u32, value: T);
-}
-
-impl<T, L: Length, A: Allocator + Clone> Fill<T> for Stable<T, L, A> {
-    unsafe fn reserve(&self, count: u32) -> u32 {
-        // SAFETY: the caller upholds the contract of `Stable::reserve`.
-        unsafe { Stable::reserve(self, count) }
+impl<T> TypedArena<T> {
+    pub(crate) fn new() -> Self {
+        TypedArena(AppendVec::new())
     }
 
-    #[inline]
-    unsafe fn write(&self, index: u32, value: T) {
-        // SAFETY: the caller upholds the contract of `Stable::write`.
-        unsafe { Stable::write(self, index, value) }
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) fn alloc(&self, value: T) -> &mut T {
+        let index = self.0.push(value);
+        // SAFETY: `push` has initialized the element and returns its index only to this call. Only
+        // `drain` and `drop` access it again, and they need `&mut self`.
+        unsafe { (*self.0.chunks.slot(index)).assume_init_mut() }
+    }
+
+    pub(crate) fn drain(&mut self, take: impl FnMut(u32, T)) {
+        self.0.drain(take);
     }
 }
 
@@ -418,7 +394,7 @@ pub(crate) struct Segmented<'a, T, L: Length, A: Allocator + Clone = Global> {
     /// Used by `get_layered`, indexed like `directories`. A number refers to an element only if it's
     /// below its limit. An unused entry's limit is 0, which rejects every number.
     limits: [L; 4],
-    /// Same as the `len` field of `Stable`.
+    /// Elements below `len` are initialized, except those that `push` or `add_placeholders` hasn't written yet.
     len: L,
     alloc: A,
     /// Borrow of the shared vector passed to `layer_over`.
@@ -545,11 +521,23 @@ impl<T, L: Length, A: Allocator + Clone> Segmented<'_, T, L, A> {
         let index = self.len.add(1);
         // SAFETY: `add` returns each index to only one call, and this call hasn't returned it yet,
         // so nothing else accesses the element.
-        unsafe { Fill::write(self, index, value) };
+        unsafe { self.write(index, value) };
         if L::IS_CHECKED {
             self.limits[1].add(1);
         }
         index
+    }
+
+    /// SAFETY: nothing else accesses element `index` during the call, and no reference to it is live.
+    #[inline]
+    unsafe fn write(&self, index: u32, value: T) {
+        let segment = self.segment((index >> SEGMENT_BITS) as usize);
+        if segment.is_none_or(|segment| segment.load(Ordering::Acquire).is_null()) {
+            self.install(index);
+        }
+        // SAFETY: the segment is allocated, and only this call accesses the element. The old
+        // contents, which may be uninitialized, aren't dropped.
+        unsafe { self.slot(index).write(MaybeUninit::new(value)) };
     }
 
     /// Returns element `index`, which must have been returned by `push` or passed to `write`. A
@@ -607,23 +595,6 @@ impl<T, L: Length, A: Allocator + Clone> Drop for Segmented<'_, T, L, A> {
         self.release(0);
         // SAFETY: nothing uses the directory after the drop.
         unsafe { Self::free_directory(self.directory.get(), &self.alloc) };
-    }
-}
-
-impl<T, L: Length, A: Allocator + Clone> Fill<T> for Segmented<'_, T, L, A> {
-    unsafe fn reserve(&self, count: u32) -> u32 {
-        self.len.add(count)
-    }
-
-    #[inline]
-    unsafe fn write(&self, index: u32, value: T) {
-        let segment = self.segment((index >> SEGMENT_BITS) as usize);
-        if segment.is_none_or(|segment| segment.load(Ordering::Acquire).is_null()) {
-            self.install(index);
-        }
-        // SAFETY: the segment is allocated, and only this call accesses the element. The old
-        // contents, which may be uninitialized, aren't dropped.
-        unsafe { self.slot(index).write(MaybeUninit::new(value)) };
     }
 }
 
@@ -712,8 +683,7 @@ impl<T, A: Allocator + Clone> Segmented<'_, T, AtomicU32, A> {
         when_reserved: impl FnOnce(),
         new: impl Fn() -> T,
     ) -> Placeholders<'_> {
-        // SAFETY: the loop below writes every reserved index before any of them escapes this call.
-        let next = unsafe { self.reserve(count) };
+        let next = self.len.add(count);
         when_reserved();
         for index in next..next + count {
             // SAFETY: the index was reserved above, so no other thread writes this slot, and it's
@@ -1184,12 +1154,28 @@ pub struct Newest<C, A: Allocator + Clone = Global, S: Series<C, A> = Fixed<C, 1
     owns: Owns<C>,
 }
 
+/// Owns the block of a slice that `Newest` replaced. Has no `Drop`: earlier readers may still borrow the slice.
+pub struct ReplacedBlock<'a, A> {
+    block: NonNull<u8>,
+    alloc: &'a A,
+}
+
+impl<'a, A> ReplacedBlock<'a, A> {
+    pub(crate) fn allocator(&self) -> &'a A {
+        self.alloc
+    }
+
+    pub(crate) fn into_non_null(self) -> NonNull<u8> {
+        self.block
+    }
+}
+
 /// `Alloc::free_when_unread`
-pub type FreeWhenUnread<A> = unsafe fn(&A, NonNull<u8>, Layout) -> bool;
+pub type FreeWhenUnread<A> = fn(ReplacedBlock<'_, A>) -> Result<(), ReplacedBlock<'_, A>>;
 
 /// The slices that a reader may still be using are freed with the whole `Newest`.
-pub(crate) unsafe fn free_with_all<A>(_: &A, _: NonNull<u8>, _: Layout) -> bool {
-    false
+pub(crate) fn free_with_all<A>(block: ReplacedBlock<'_, A>) -> Result<(), ReplacedBlock<'_, A>> {
+    Err(block)
 }
 
 impl<C: Zeroed, A: Allocator + Clone + Default, S: Series<C, A>> Default for Newest<C, A, S> {
@@ -1224,8 +1210,8 @@ impl<C: Zeroed, A: Allocator + Clone, S: Series<C, A>> Newest<C, A, S> {
         if newest.0.is_null() {
             return &[];
         }
-        // SAFETY: `replace` stored this address and length after it initialized that many cells. Only `free_retired`
-        // frees them, and only after they're retired.
+        // SAFETY: `replace` stored this address and length after it initialized that many cells. Once they're replaced,
+        // `free_retired` frees them, or the owner of the `ReplacedBlock` does after the last borrow has ended.
         unsafe { std::slice::from_raw_parts(newest.first(), newest.len()) }
     }
 
@@ -1258,9 +1244,8 @@ impl<C: Zeroed, A: Allocator + Clone, S: Series<C, A>> Newest<C, A, S> {
         let old = (self.newest.entry(series)).swap(Slice::new(first, len).0, Ordering::Release);
         let old = Slice(old);
         if let Some(block) = NonNull::new(old.first()) {
-            let layout = Slice::<C>::layout(old.len());
-            // SAFETY: `replace` allocated the slice with this layout, and it isn't the newest of its series anymore.
-            if !unsafe { free_when_unread(&self.alloc, block.cast(), layout) } {
+            let (block, alloc) = (block.cast(), &self.alloc);
+            if free_when_unread(ReplacedBlock { block, alloc }).is_err() {
                 self.retire(old);
             }
         }
@@ -1402,6 +1387,22 @@ mod tests {
     }
 
     #[test]
+    fn threads_mutate_what_they_allocated_in_a_typed_arena() {
+        let mut arena = TypedArena::<Box<u32>>::new();
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let values: Vec<_> = (0..MANY / 3).map(|_| arena.alloc(Box::new(0))).collect();
+                    values.into_iter().for_each(|value| **value += 1);
+                });
+            }
+        });
+        let mut sum = 0;
+        arena.drain(|_, value| sum += *value);
+        assert_eq!(sum, MANY / 3 * 3);
+    }
+
+    #[test]
     #[should_panic]
     fn a_local_vector_checks_the_index() {
         let vec = LocalVec::<u32>::new();
@@ -1534,32 +1535,6 @@ mod tests {
         assert!(seen.iter().copied().eq(0..THREADS * EACH));
         drop(vec);
         assert_eq!(alive.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn threads_write_indices_reserved_by_one_thread() {
-        const THREADS: u32 = 4;
-        const EACH: u32 = if cfg!(miri) { 300 } else { 5_000 };
-        let vec = AppendVec::<Box<u32>>::new();
-        vec.push(Box::new(u32::MAX));
-        // SAFETY: every reserved index is written exactly once below, before it's read.
-        let first = unsafe { vec.reserve(THREADS * EACH) };
-        assert_eq!(first, 1);
-        std::thread::scope(|scope| {
-            for thread in 0..THREADS {
-                let vec = &vec;
-                scope.spawn(move || {
-                    for index in (first + thread..first + THREADS * EACH).step_by(THREADS as usize)
-                    {
-                        // SAFETY: the threads write disjoint indices of the reserved range.
-                        unsafe { vec.write(index, Box::new(index)) };
-                    }
-                });
-            }
-        });
-        for index in first..vec.len() {
-            assert_eq!(**vec.get(index), index);
-        }
     }
 
     #[test]
@@ -1925,8 +1900,7 @@ mod tests {
         let blocks = AtomicUsize::new(0);
         let vec = Segmented::<Box<u32>, AtomicU32, _>::new_in(Counting(&blocks));
         vec.push(Box::new(u32::MAX));
-        // SAFETY: every reserved index is written exactly once below, before it's read.
-        let first = unsafe { vec.reserve(THREADS * EACH) };
+        let first = vec.len.add(THREADS * EACH);
         assert_eq!(first, 1);
         std::thread::scope(|scope| {
             for thread in 0..THREADS {

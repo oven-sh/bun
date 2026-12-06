@@ -1353,7 +1353,7 @@ impl<'a> Transpiler<'a> {
                 let define: &'p js_ast::defines::Define;
                 let transpiler = core::ptr::from_mut(self);
                 // SAFETY: `self` is not used again until the parser returns, and neither table is
-                // replaced while a parse is in flight. Erased to `'p` so the returned `Ast<'p>`
+                // replaced before the returned `Ast` is printed. Erased to `'p` so that `Ast<'p>`
                 // is not pinned to the `&mut self` borrow.
                 unsafe {
                     define = &*(*transpiler).options.define;
@@ -1640,15 +1640,7 @@ fn parse_data_loader<'a>(
                     symbols[count] = bun_ast::Symbol {
                         original_name: match bun_core::MutableString::ensure_valid_identifier(name)
                         {
-                            // The identifier lives in the
-                            // per-parse arena. Arena-copy the
-                            // owned `Box<[u8]>` so it is freed
-                            // with the arena instead of leaking
-                            // (PORTING.md §Forbidden patterns
-                            // bars `heap::alloc` for `&'static`).
-                            // SAFETY: ARENA — `arena` outlives
-                            // the returned `ParseResult.ast`.
-                            Ok(boxed) => bun_ast::StoreStr::new(arena.alloc_slice_copy(&boxed)),
+                            Ok(boxed) => arena.alloc_slice_copy(&boxed),
                             Err(_) => return None,
                         },
                         ..Default::default()

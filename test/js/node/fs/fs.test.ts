@@ -5,7 +5,6 @@ import {
   bunExe,
   gc,
   getMaxFD,
-  isASAN,
   isDebug,
   isFreeBSD,
   isGlibc,
@@ -5199,11 +5198,22 @@ describe("fs/promises", () => {
     100000,
   );
 
+  const branches = (depth: number) =>
+    Object.fromEntries(
+      [0, 1, 2, 3].flatMap(i => [[`file-${i}.txt`, ""], ...(depth ? [[`dir-${i}`, branches(depth - 1)]] : [])]),
+    );
+  // 553 entries. Those of "wide" take more than one system call.
+  const tree = {
+    ...branches(3),
+    wide: Object.fromEntries(Array.from({ length: 128 }, (_, i) => [`${i}`.padEnd(100, "-"), ""])),
+  };
+
   for (let withFileTypes of [false, true] as const) {
     const iterCount = isDebug ? 16 : 200;
-    const full = resolve(import.meta.dir, "../");
 
     const doIt = async () => {
+      using dir = tempDir("readdir-recursive", tree);
+      const full = String(dir);
       const maxFD = getMaxFD();
 
       await Promise.all(
@@ -5219,7 +5229,7 @@ describe("fs/promises", () => {
       // Sort the results for determinism.
       if (withFileTypes) {
         for (let i = 0; i < iterCount; i++) {
-          results[i].sort((a, b) => a.path.localeCompare(b.path));
+          results[i].sort((a, b) => a.path.localeCompare(b.path) || a.name.localeCompare(b.name));
         }
       } else {
         for (let i = 0; i < iterCount; i++) {
@@ -5227,13 +5237,13 @@ describe("fs/promises", () => {
         }
       }
 
-      expect(results[0].length).toBeGreaterThan(0);
+      expect(results[0]).toHaveLength(553);
       for (let i = 1; i < iterCount; i++) {
         expect(results[i]).toEqual(results[0]);
       }
 
       if (!withFileTypes) {
-        expect(results[0]).toContain(relative(full, import.meta.path));
+        expect(results[0]).toContain(join("dir-3", "dir-2", "dir-1", "file-0.txt"));
       } else {
         expect(results[0][0].path).toEqual(full);
       }
@@ -5269,23 +5279,22 @@ describe("fs/promises", () => {
 
     if (withFileTypes) {
       describe("withFileTypes", () => {
-        it("readdir(path, {recursive: true} should work x 100", doIt, 10_000);
-        it("readdir(path, {recursive: true} should fail x 100", fail, 10_000);
+        it("readdir(path, {recursive: true} should work x 100", doIt);
+        it("readdir(path, {recursive: true} should fail x 100", fail);
       });
     } else {
-      it("readdir(path, {recursive: true} should work x 100", doIt, 10_000);
-      it("readdir(path, {recursive: true} should fail x 100", fail, 10_000);
+      it("readdir(path, {recursive: true} should work x 100", doIt);
+      it("readdir(path, {recursive: true} should fail x 100", fail);
     }
   }
 
   for (let withFileTypes of [false, true] as const) {
     const warmup = 1;
     const iterCount = isDebug ? 4 : 200;
-    // Sorting the 200 lists of some 7,000 names takes 12 of 14 seconds where ASAN sees the allocations of strings.
-    const timeout = isASAN ? 30_000 : 10_000;
-    const full = resolve(import.meta.dir, "../");
 
     const doIt = async () => {
+      using dir = tempDir("readdir-recursive", tree);
+      const full = String(dir);
       for (let i = 0; i < warmup; i++) {
         readdirSync(full, { withFileTypes } as any);
       }
@@ -5300,13 +5309,13 @@ describe("fs/promises", () => {
       for (let i = 0; i < iterCount; i++) {
         results[i].sort();
       }
-      expect(results[0].length).toBeGreaterThan(0);
+      expect(results[0]).toHaveLength(553);
       for (let i = 1; i < iterCount; i++) {
         expect(results[i]).toEqual(results[0]);
       }
 
       if (!withFileTypes) {
-        expect(results[0]).toContain(relative(full, import.meta.path));
+        expect(results[0]).toContain(join("dir-3", "dir-2", "dir-1", "file-0.txt"));
       } else {
         expect(results[0][0].path).toEqual(full);
       }
@@ -5316,9 +5325,9 @@ describe("fs/promises", () => {
     };
 
     if (withFileTypes) {
-      it("readdirSync(path, {recursive: true, withFileTypes: true} should work x 100", doIt, timeout);
+      it("readdirSync(path, {recursive: true, withFileTypes: true} should work x 100", doIt);
     } else {
-      it("readdirSync(path, {recursive: true} should work x 100", doIt, timeout);
+      it("readdirSync(path, {recursive: true} should work x 100", doIt);
     }
   }
 

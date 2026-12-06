@@ -956,7 +956,7 @@ pub(crate) fn is_object_keys_call(symbols: &[js_ast::Symbol], call: &E::Call) ->
     let object = &symbols[object.ref_.inner_index() as usize];
     dot.name == b"keys"
         && object.kind == js_ast::symbol::Kind::Unbound
-        && object.original_name.slice() == b"Object"
+        && object.original_name == b"Object"
 }
 
 fn dot(target: Expr, name: &[u8]) -> Expr {

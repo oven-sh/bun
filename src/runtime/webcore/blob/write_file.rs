@@ -79,7 +79,7 @@ impl FdOp for WriteFile {
 
         // Only what the store knows by now: fstat() is expensive, and a path is opened with O_NONBLOCK.
         self.could_block =
-            pathlike.is_fd() && file.seekable.is_some() && !sys::is_regular_file(file.mode);
+            pathlike.is_fd() && file.seekable().is_some() && !sys::is_regular_file(file.mode());
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if !self.could_block && self.range.len() > 1024 {

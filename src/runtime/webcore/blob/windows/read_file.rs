@@ -14,14 +14,12 @@ use crate::node::fs::error_for_caller;
 use crate::webcore::blob::read_file::{
     PendingReadFileCompletion, ReadFileCompletion, directory_error,
 };
-use crate::webcore::blob::store::Data;
 use crate::webcore::blob::{Blob, SizeType, Store, stat_to_js_mtime};
 use crate::webcore::node_types::PathOrFileDescriptor;
 
 const MAX_BUFFER_LEN: usize = bun_jsc::ArrayBuffer::MAX_SIZE as usize;
 
 pub(crate) struct ReadFile {
-    /// Mutated on the JS thread, so `run` must not access it.
     store: RefPtr<Store>,
     target: Target,
     offset: SizeType,
@@ -63,10 +61,8 @@ impl OwnedJob for ReadFile {
     }
 
     fn then(this: Self, completion: Self::Js, _: &JsThread<'_>) -> JsResult<()> {
-        if let Some(last_modified) = this.last_modified
-            && let Data::File(file) = Store::data_mut(&this.store)
-        {
-            file.last_modified = last_modified;
+        if let Some(last_modified) = this.last_modified {
+            this.store.data.as_file().set_last_modified(last_modified);
         }
         let result = match this.result {
             Ok(bytes) => Ok(bytes.into()),

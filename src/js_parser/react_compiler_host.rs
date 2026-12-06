@@ -23,25 +23,30 @@ pub(crate) struct ReactCompilerCandidate {
     pub(crate) is_top_level: bool,
 }
 
-pub struct ReactCompilerHost<'p, 'a, const TS: bool, const SCAN_ONLY: bool> {
-    p: &'p mut P<'a, TS, SCAN_ONLY>,
+pub struct ReactCompilerHost<'p, 'a, 'log, const TS: bool, const SCAN_ONLY: bool> {
+    p: &'p mut P<'a, 'log, TS, SCAN_ONLY>,
 }
 
-impl<'p, 'a, const TS: bool, const SCAN_ONLY: bool> ReactCompilerHost<'p, 'a, TS, SCAN_ONLY> {
+impl<'p, 'a, 'log, const TS: bool, const SCAN_ONLY: bool>
+    ReactCompilerHost<'p, 'a, 'log, TS, SCAN_ONLY>
+{
     #[inline]
-    pub(crate) fn new(p: &'p mut P<'a, TS, SCAN_ONLY>) -> Self {
+    pub(crate) fn new(p: &'p mut P<'a, 'log, TS, SCAN_ONLY>) -> Self {
         Self { p }
     }
 }
 
 impl<'a, const TS: bool, const SCAN_ONLY: bool> bun_react_compiler::Host
-    for ReactCompilerHost<'_, 'a, TS, SCAN_ONLY>
+    for ReactCompilerHost<'_, 'a, '_, TS, SCAN_ONLY>
 {
-    fn symbols(&self) -> &[js_ast::Symbol] {
+    fn symbols(&self) -> &[js_ast::Symbol<'_>] {
         self.p.symbols.as_slice()
     }
-    fn module_scope(&self) -> &js_ast::Scope {
-        &self.p.module_scope
+    fn module_members(&self) -> &js_ast::scope::Members<'_> {
+        &self.p.module_scope().members
+    }
+    fn module_generated(&self) -> &[js_ast::Ref] {
+        &self.p.module_scope().generated
     }
     fn import_records(&self) -> &[js_ast::ImportRecord<'_>] {
         self.p.import_records.items()
@@ -50,20 +55,18 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> bun_react_compiler::Host
         let Some(symbol) = self.p.symbols.get(ref_.inner_index() as usize) else {
             return false;
         };
-        let name = symbol.original_name.slice();
+        let name = symbol.original_name;
         // `current_scope` is the body of the function being compiled, and its parent holds the arguments.
-        let mut outer = self.p.current_scope().parent.and_then(|args| args.parent);
-        while let Some(scope) = outer {
-            if (scope.members.get(name)).is_some_and(|member| member.ref_ == ref_) {
-                return true;
-            }
-            outer = scope.parent;
-        }
-        false
+        self.p.open_scopes().skip(2).any(|scope| {
+            scope
+                .members
+                .get(name)
+                .is_some_and(|member| member.ref_ == ref_)
+        })
     }
     fn namespace_of_import_item(&self, item: js_ast::Ref) -> Option<js_ast::Ref> {
         let symbol = self.p.symbols.get(item.inner_index() as usize)?;
-        let name = symbol.original_name.slice();
+        let name = symbol.original_name;
         let mut all = self.p.import_items_for_namespace.iter();
         all.find_map(|(namespace, items)| (items.get(name)?.ref_ == item).then_some(*namespace))
     }
@@ -78,7 +81,7 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> bun_react_compiler::Host
         self.p.load_name_from_ref(ref_)
     }
 
-    fn scope_for_loc(&self, _loc: bun_ast::Loc) -> Option<&js_ast::Scope> {
+    fn members_for_loc(&self, _loc: bun_ast::Loc) -> Option<&js_ast::scope::Members<'_>> {
         // Post-visit, identifier refs are already resolved; lowering's
         // inline name→symbol resolution is unused.
         None
@@ -147,7 +150,7 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> bun_react_compiler::Host
         let name = p.arena.alloc_slice_copy(name);
         let ref_ = p.new_symbol(js_ast::symbol::Kind::Other, name);
         // current_scope is the FunctionBody of the function being compiled.
-        VecExt::append(&mut p.current_scope_mut().generated, ref_);
+        VecExt::append(&mut p.current_scope.generated, ref_);
         ref_
     }
 
@@ -205,28 +208,26 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> bun_react_compiler::Host
     }
 }
 
-impl<'a, const TS: bool, const SCAN_ONLY: bool> P<'a, TS, SCAN_ONLY> {
+impl<'a, const TS: bool, const SCAN_ONLY: bool> P<'a, '_, TS, SCAN_ONLY> {
     /// Drops the replaced body's symbols, or the renamer prints a new local `count` as `count2`.
     pub(crate) fn drop_symbols_of_replaced_function(&mut self, name: Option<js_ast::Ref>) {
-        let mut body = self.current_scope;
+        let body = &mut *self.current_scope;
         debug_assert!(body.kind == js_ast::scope::Kind::FunctionBody);
-        body.members = js_ast::scope::Members::EMPTY;
+        body.members = js_ast::scope::Members::Empty;
         body.children.clear();
-        if let Some(mut args) = body.parent {
+        if let Some(args) = self.outer_scopes.last_mut() {
             debug_assert!(args.kind == js_ast::scope::Kind::FunctionArgs);
             // Still printed: `arguments`, and `name` when a function expression declares it here.
-            let mut kept = js_ast::scope::Members::EMPTY;
+            let mut kept = js_ast::scope::Members::Empty;
             for (key, member) in args.members.iter() {
                 let kind = self.symbols[member.ref_.inner_index() as usize].kind;
                 if kind == js_ast::symbol::Kind::Arguments || Some(member.ref_) == name {
-                    // SAFETY: `put` stores `key` by reference, so it has to
-                    // outlive `args`. It is already the key of a member of
-                    // `args`, stored under the same contract.
-                    unsafe { kept.put(key, *member) };
+                    kept.put(key, *member);
                 }
             }
             args.members = kept;
-            args.children.retain(|child| *child == body);
+            args.children.retain(Option::is_none);
+            args.next_child = 1;
         }
     }
 

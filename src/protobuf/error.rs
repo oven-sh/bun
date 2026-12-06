@@ -14,7 +14,7 @@ pub struct Error {
 }
 
 impl Error {
-    pub(crate) fn add_to(&self, log: &mut Log, path: &[u8], text: &[u8]) {
+    pub(crate) fn add_to(&self, log: &Log, path: &[u8], text: &[u8]) {
         let source = match &self.imported_file {
             Some((path, text)) => Source::init_path_string(path, text),
             None => Source::init_path_string(path, text),

@@ -246,8 +246,30 @@ fn contents_without_a_file() {
         assert_eq!(by_size(name.as_bytes(), UNIX, 0), to_some);
     }
     for name in [b"\x81\\", b"\xfe\\"] {
-        assert_eq!(by_size(name, 0, 0), [false; 4]);
+        assert_eq!(by_size(name, 0, 0), [false, false, true, false]);
     }
+    for made_by in [0, 10 << 8, UNIX] {
+        assert!(has(b"a", made_by, 0o40700, (0, 6)) && !has(b"a", made_by, 0o40700, (0, 5)));
+    }
+    let link = |made_by, stream: &[u8]| {
+        let entry = Raw::stored("a", stream).both(|it| (it.size, it.crc32) = (0, 0));
+        let entry = entry.with(|it| {
+            (it.made_by, it.attributes) = (made_by, 0o120777 << 16);
+            it.central.extra = field(0x0d, &bytes![vec![1; 12], "b"]);
+        });
+        let archive = located(&archive(&[entry])[..]).unwrap();
+        let entry = archive.entry(0).unwrap();
+        [entry.has_contents_without_file(), entry.has_one_type()]
+    };
+    assert_eq!([0, UNIX].map(|it| link(it, b"\x03\0")), [[false, true]; 2]);
+    assert_eq!(
+        [0, UNIX].map(|it| link(it, b"\x4b\x04\0")),
+        [[false; 2], [false, true]]
+    );
+    assert_eq!(
+        [0, UNIX].map(|it| link(it, &[0; 6])),
+        [[true; 2], [false, true]]
+    );
     for name in [&b"\x95a\\"[..], b"\x80\\", b"\xff\\", b"\x95\\.."] {
         assert_eq!(by_size(name, 0, 0), to_some);
     }
@@ -442,6 +464,10 @@ fn every_day_that_dos_knows() {
                 let [first, last] = [0, 86399].map(|it| DosTime::from_local_seconds(seconds + it));
                 assert_eq!(first.fields(), [year, month, day, 0, 0, 0]);
                 assert_eq!(last.fields(), [year, month, day, 23, 59, 58]);
+                assert_eq!(
+                    [first, last].map(DosTime::local_seconds),
+                    [seconds, seconds + 86398]
+                );
                 seconds += 86400;
             }
         }

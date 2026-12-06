@@ -697,6 +697,50 @@ describe.concurrent("the thread that runs macros", () => {
     },
   );
 
+  test.each(["build page.ts", "build --app ./prints.ts", "test ./prints.ts", "lint page.ts"])(
+    "has the options of bun %s",
+    async command => {
+      const { lines, stderr, exitCode } = await run({
+        "bunfig.toml": `[define]\nDEFINED = '"defined"'`,
+        "m.ts": `export const m = () => "a " + typeof DEFINED;`,
+        "page.ts": page,
+        "prints.ts": `import { result } from "./page.ts";\nconsole.log(result);`,
+        "eslint.config.js": `
+          import plugin from "./plugin.js";
+          export default [{ files: ["page.ts"], plugins: { plugin }, rules: { "plugin/rule": "error" } }];`,
+        "plugin.js": `
+          import { result as message } from "./page.ts";
+          const create = context => ({ Program: node => context.report({ node, message }) });
+          export default { rules: { rule: { create } } };`,
+        "index.ts": `
+          const { stdout } = Bun.spawnSync([process.execPath, ...${JSON.stringify(command.split(" "))}]);
+          console.log(stdout.includes("a string"));`,
+      });
+      expect({ lines, stderr, exitCode }).toEqual({ lines: ["true"], stderr: "", exitCode: 0 });
+    },
+  );
+
+  test("loads the plugins of [serve.static] in a compiled executable", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]`,
+      "plugin.ts": `export default { name: "plugin", setup: () => void (globalThis.isSetUp = true) };`,
+      "index.html": `<p></p>`,
+      "m.ts": `
+        import html from "./index.html";
+        export async function m() {
+          using server = Bun.serve({ port: 0, development: false, routes: { "/": html } });
+          await fetch(server.url, { method: "HEAD" });
+          return String(globalThis.isSetUp);
+        }`,
+      "page.ts": page,
+      "program.ts": `console.log((await import(process.cwd() + "/page.ts")).result);`,
+      "index.ts": `
+        const { outputs } = await Bun.build({ entrypoints: ["./program.ts"], compile: { outfile: "./program" } });
+        Bun.spawnSync([outputs[0].path], { stdio: ["ignore", "inherit", "inherit"] });`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["true"], stderr: "", exitCode: 0 });
+  });
+
   test("does not have the options of Bun.build()", async () => {
     const { lines, stderr, exitCode } = await run({
       "m.ts": `export const m = () => typeof DEFINED;`,

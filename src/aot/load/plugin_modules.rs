@@ -286,13 +286,13 @@ impl<'a> PluginModules<'a> {
                 Some(text) => Ok(Some(text.into_owned())),
                 None => bun_protobuf::read_from_disk(path),
             };
-            let mut log = Log::init();
+            let log = Log::init();
             let options = bun_protobuf::Options {
                 target: bun_protobuf::Target::Bun,
                 read: &read,
                 is_schema_by_name: &|_| true,
             };
-            bun_protobuf::compile_or_log(self.provider_path(path), &text, &options, &mut log)
+            bun_protobuf::compile_or_log(self.provider_path(path), &text, &options, &log)
                 .ok_or_else(|| Guarded::new(Some(log)))
         });
         match compiled {
@@ -310,10 +310,10 @@ impl<'a> PluginModules<'a> {
         }
     }
 
-    fn say_of_load(&self, path: &[u8], has_failed: bool, mut log: Log) {
+    fn say_of_load(&self, path: &[u8], has_failed: bool, log: Log) {
         match has_failed && self.holds_failures.load(atomic::Ordering::Relaxed) {
             true => self.failed_loads.lock().push((path.to_vec(), log)),
-            false => self.messages.say(&mut log),
+            false => self.messages.say(&log),
         }
     }
 
@@ -542,15 +542,22 @@ impl<'a> PluginModules<'a> {
 }
 
 pub(crate) fn first_error_of(log: &Log) -> Vec<u8> {
-    let first = log.msgs.iter().find(|it| it.kind == Kind::Err);
-    first.map_or_else(Vec::new, |it| it.data.text.to_vec())
+    log.msgs.with_taken(|msgs| {
+        let first = msgs.iter().find(|it| it.kind == Kind::Err);
+        first.map_or_else(Vec::new, |it| it.data.text.to_vec())
+    })
 }
 
 pub(crate) fn warn_instead_of_errors(log: &mut Log) {
-    for message in log.msgs.iter_mut().filter(|it| it.kind == Kind::Err) {
+    for message in log
+        .msgs
+        .get_mut()
+        .iter_mut()
+        .filter(|it| it.kind == Kind::Err)
+    {
         message.kind = Kind::Warn;
-        log.errors -= 1;
-        log.warnings += 1;
+        log.errors.update(|n| n - 1);
+        log.warnings.update(|n| n + 1);
     }
 }
 

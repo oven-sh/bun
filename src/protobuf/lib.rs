@@ -68,7 +68,7 @@ pub fn compile_or_log(
     path: &[u8],
     schema: &[u8],
     options: &Options<'_>,
-    log: &mut Log,
+    log: &Log,
 ) -> Option<Vec<u8>> {
     let module = compile(path, schema, options);
     module.map_err(|error| error.add_to(log, path, schema)).ok()

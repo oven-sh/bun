@@ -24,6 +24,11 @@ export interface Ran {
   inputs: string | undefined;
   /** What it read beyond its edge's inputs, by its own account (depfile.ts). */
   discovered: number[];
+  /**
+   * A hash like `inputs`, of what a compiler wrote: one that outlived a killed build can write there later. Not for
+   * other commands, whose outputs are edited by hand (vendor/) or shared between build directories.
+   */
+  wrote?: string | undefined;
   /** Unix milliseconds: when the build that ran it started. The times below are milliseconds since then. */
   build: number;
   start: number;
@@ -47,7 +52,7 @@ export class BuildLog {
   /** When this build started: the `build` of what it records. */
   readonly build = Date.now();
 
-  private readonly mode: "read" | "write";
+  private mode: "read" | "write";
   private readonly zero = performance.now();
   private readonly ids = new Map<string, number>();
   private readonly lastWriter: (Ran | undefined)[] = [];
@@ -64,7 +69,9 @@ export class BuildLog {
     if (mode === "read") return;
     if (!loaded) {
       writeFileSync(this.file, SIGNATURE);
-      for (const name of ["build.ninja", ".ninja_deps", ".ninja_log"]) rmSync(join(buildDir, name), { force: true });
+      for (const name of ["build.ninja", "configure.json", ".ninja_deps", ".ninja_log"]) {
+        rmSync(join(buildDir, name), { force: true });
+      }
     }
     const last = new Set(this.lastWriter);
     const dead = this.history.length - this.history.filter(ran => last.has(ran)).length;
@@ -111,7 +118,14 @@ export class BuildLog {
   }
 
   private append(line: number[] | Ran): void {
-    if (this.mode === "write") appendFileSync(this.file, this.unwrittenPaths() + JSON.stringify(line) + "\n");
+    if (this.mode === "read") return;
+    try {
+      appendFileSync(this.file, this.unwrittenPaths() + JSON.stringify(line) + "\n");
+    } catch (error) {
+      // What came after the hole would take the whole log with it.
+      this.mode = "read";
+      throw error;
+    }
   }
 
   private unwrittenPaths(): string {
@@ -133,21 +147,22 @@ export class BuildLog {
     const whole = bytes.lastIndexOf("\n") + 1;
     const text = bytes.toString("utf8", 0, whole);
     if (!text.startsWith(SIGNATURE)) return false;
-    let lines: (string | number[] | Ran)[];
+    const known = (file: number) => file < this.paths.length;
     try {
-      lines = JSON.parse(`[${text.slice(SIGNATURE.length, -1).replaceAll("\n", ",")}]`);
+      const lines: (string | number[] | Ran)[] = JSON.parse(
+        `[${text.slice(SIGNATURE.length, -1).replaceAll("\n", ",")}]`,
+      );
+      for (const line of lines) {
+        if (typeof line === "string") {
+          // Two writers (lock.ts cannot see into another container) number the table differently from here on.
+          if (this.ids.has(line)) return false;
+          this.id(line);
+        } else if (Array.isArray(line)) this.supersede(line);
+        else if (line.outputs.every(known) && line.discovered.every(known)) this.remember(line);
+        else return false;
+      }
     } catch {
       return false;
-    }
-    const known = (file: number) => file < this.paths.length;
-    for (const line of lines) {
-      if (typeof line === "string") {
-        // Two writers (lock.ts cannot see into another container) number the table differently from here on.
-        if (this.ids.has(line)) return false;
-        this.id(line);
-      } else if (Array.isArray(line)) this.supersede(line);
-      else if (line.outputs.every(known) && line.discovered.every(known)) this.remember(line);
-      else return false;
     }
     this.written = this.paths.length;
     if (whole < bytes.length && this.mode === "write") truncateSync(this.file, whole);

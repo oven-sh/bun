@@ -100,15 +100,12 @@ export function resolveJsToolchain(packageManager: PackageManager = "bun"): JsTo
  * lld-link, llvm-rc) even from a linux/macOS host.
  *
  * Throws BuildError with a hint if a required tool is missing. Optional
- * tools (ccache, cmake, cargo if no rust deps needed) become `undefined`.
+ * tools (ccache, cmake) become `undefined`, and so does cargo, which rust.ts asks for.
  */
 export function resolveToolchain(targetOs?: OS, packageManager: PackageManager = "bun"): Toolchain {
   const host = detectHost();
   const llvm = resolveLlvmToolchain(host.os, host.arch, targetOs ?? host.os);
 
-  // cargo — required for lolhtml. Not found → build will fail at that dep
-  // with a clear "install rust" hint. We don't hard-fail here because
-  // someone might be testing a subset that doesn't need lolhtml.
   const rust = findCargo(host.os);
 
   // Windows: MSVC link.exe path (to prevent Git Bash's /usr/bin/link
@@ -143,8 +140,8 @@ export interface ConfigureResult {
 
 /** What the user asked for, *before* profile expansion. */
 export interface ConfigureInput {
-  /** Profile name to resolve via getProfile(). Omitted = no profile base. */
-  profile?: string;
+  /** Profile name to resolve via getProfile(). */
+  profile: string;
   /** Explicit CLI overrides layered on top of the profile. */
   overrides?: PartialConfig;
 }
@@ -179,10 +176,16 @@ function ccacheEnv(cfg: Config): Record<string, string> {
 
 /** Expand profile → PartialConfig. Overrides win. */
 function partialOf(input: ConfigureInput): PartialConfig {
-  return {
-    ...(input.profile !== undefined ? getProfile(input.profile) : {}),
-    ...(input.overrides ?? {}),
-  };
+  return { ...getProfile(input.profile), ...input.overrides };
+}
+
+/** What an input asks of its build directory, spelled one way. */
+export function optionsOf(input: ConfigureInput): string {
+  return Object.entries(partialOf(input))
+    .filter(([name]) => name !== "buildDir")
+    .map(([name, value]) => `--${name}=${value}`)
+    .sort()
+    .join(" ");
 }
 
 /** The mode an input asks for. `codegen` is configured by configureCodegen(), `full` by configure(). */
@@ -266,10 +269,8 @@ export async function configure(cfg: Config, toolchain: Toolchain): Promise<Conf
 
   checkWorkarounds(cfg);
 
-  // Windows cross-compile: make sure the MSVC CRT + Windows SDK splat is
-  // usable BEFORE the graph is emitted — emitBun() enumerates its include
-  // dirs (llvm-rc's /I flags) at configure time, so the sysroot must exist
-  // by then, not just before the build runs. CI fetches a missing sysroot into
+  // Windows cross-compile: every compile and link reads the MSVC CRT + Windows
+  // SDK splat, and no edge produces it. CI fetches a missing sysroot into
   // the per-build cache; local builds require a provisioned one (the fetch
   // would be a surprise multi-GB download) and only get the case-alias
   // fixup + completeness check.

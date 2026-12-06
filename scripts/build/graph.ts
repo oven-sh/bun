@@ -26,7 +26,7 @@ const ruleVars = {
   copy_exe: [],
   dsymutil: [],
   duplicate_symbols: [],
-  rc: ["rcflags"],
+  rc: [],
   shim_verify: ["spec"],
   smoke_test: [],
   strip: ["stripflags"],
@@ -367,7 +367,8 @@ export class Graph {
 
   responseFile(edge: Edge): { path: string; content: string } | undefined {
     if (this.ruleOf(edge).responseFile !== true) return undefined;
-    return { path: `${edge.outputs[0]}.rsp`, content: edge.inputs.map(p => quoteForHost(this.rel(p))).join("\n") };
+    // No shell reads it, and clang-cl does not know single quotes on any host.
+    return { path: `${edge.outputs[0]}.rsp`, content: edge.inputs.map(p => quote(this.rel(p), true)).join("\n") };
   }
 
   /**

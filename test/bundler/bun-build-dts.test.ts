@@ -187,6 +187,29 @@ describe.concurrent("bun build --dts", () => {
     );
   });
 
+  // `while (true)` becomes a new `for (;;)` here. Its label has to be on that loop, not on a block that also holds
+  // the temporaries of the decorated class.
+  test("--minify-syntax: the label of a `while (true)` stays on the loop", async () => {
+    using dir = tempDir("build-dts-labelled-loop", {
+      ...project,
+      "src/index.ts": `function dec(_: unknown, _c: unknown): void {}
+export function labelled(): string[] {
+  const out: string[] = [];
+  l: while (true || class { @dec m() {} }) {
+    if (out.push("m" + out.length) < 2) continue l;
+    break l;
+  }
+  return out;
+}
+`,
+      "run.mjs": `import { labelled } from "./out/index.js";\nconsole.log(labelled().join());\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", "--minify-syntax");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "out/index.js"), "utf8")).toContain("l:\n    for (;; ) {");
+    expect(await bun(String(dir), "run.mjs")).toEqual({ stdout: "m0,m1\n", stderr: "", exitCode: 0 });
+  });
+
   test("a statement that never runs is left out", async () => {
     using dir = tempDir("build-dts-dead", {
       ...project,

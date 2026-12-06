@@ -36,6 +36,19 @@ fn list_to_stmts<'a>(list: StmtList<'a>) -> StmtNodeList {
     StmtNodeList::from_bump(list)
 }
 
+/// A loop, or a label that can be on one. `continue label` is valid only while the label is on it.
+fn is_loop_or_label(data: &StmtData) -> bool {
+    matches!(
+        data,
+        StmtData::SFor(_)
+            | StmtData::SForIn(_)
+            | StmtData::SForOf(_)
+            | StmtData::SWhile(_)
+            | StmtData::SDoWhile(_)
+            | StmtData::SLabel(_)
+    )
+}
+
 // a direct `impl P` block. The 30+ per-variant `s_*` helpers are private; only
 // `visit_and_append_stmt` is surfaced. Full draft body preserved under  mod _draft below.
 
@@ -1422,11 +1435,42 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             _ => {}
         }
 
-        data.stmt = p.visit_single_stmt(data.stmt, StmtsKind::None);
+        data.stmt = if is_loop_or_label(&data.stmt.data) {
+            // `continue label` needs the label on the loop: a list of its own would put it on a block.
+            let len = stmts.len();
+            p.visit_and_append_stmt(stmts, &mut data.stmt)?;
+            match stmts[len..].last() {
+                Some(&visited) if is_loop_or_label(&visited.data) => {
+                    stmts.truncate(stmts.len() - 1);
+                    visited
+                }
+                _ => {
+                    // Out of stack: the statement is not visited, and nothing is appended.
+                    debug_assert!(stmts.len() == len);
+                    Self::take_single_stmt(p, stmts, len, data.stmt.loc)
+                }
+            }
+        } else {
+            p.visit_single_stmt(data.stmt, StmtsKind::None)
+        };
         p.pop_scope();
 
         stmts.push(*stmt);
         Ok(())
+    }
+
+    /// Takes `stmts[len..]` out of the list as one statement.
+    #[cold]
+    #[inline(never)]
+    fn take_single_stmt(
+        p: &mut Self,
+        stmts: &mut StmtList<'a>,
+        len: usize,
+        loc: bun_ast::Loc,
+    ) -> Stmt {
+        let taken = p.arena.alloc_slice_copy(&stmts[len..]);
+        stmts.truncate(len);
+        p.stmts_to_single_stmt(loc, taken)
     }
 
     fn s_expr(

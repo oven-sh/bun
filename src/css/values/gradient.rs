@@ -392,7 +392,9 @@ impl RadialGradient {
         vendor_prefix: VendorPrefix,
     ) -> Result<'bump, RadialGradient> {
         // todo_stuff.depth
-        let shape = input.try_parse(EndingShape::parse).ok();
+        let shape = input
+            .try_parse(|i| i.parse_non_negative(EndingShape::parse))
+            .ok();
         let position = input
             .try_parse(|input_: &mut css::Parser| -> Result<Position> {
                 input_.expect_ident_matching(b"at")?;

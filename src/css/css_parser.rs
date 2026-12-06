@@ -2904,7 +2904,7 @@ pub enum ParseUntilErrorBehavior {
 
 bitflags::bitflags! {
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
-    pub struct ParserOpts: u8 {
+    pub struct ParserOpts: u16 {
         const CSS_MODULES = 0b1;
         /// Makes `TokenList::parse` keep `url()` as a raw token instead of creating an import record.
         const RAW_URL_TOKENS = 0b10;
@@ -2912,11 +2912,28 @@ bitflags::bitflags! {
         const GLOBAL_SCOPE = 0b100;
         /// For `Bun.color`: clips a relative color or `color-mix()` that a style sheet keeps as written.
         const CLIP_COLORS = 0b1000;
-        /// Lengths and percentages have the range `[0,∞]`: a math function below zero means zero, a literal is invalid.
+        /// Numeric values have the range `[0,∞]`: a math function below zero means zero, a literal is invalid.
         const NON_NEGATIVE = 0b10000;
+        /// `LengthPercentageOrAuto` takes no `auto`.
+        const NO_AUTO = 0b100000;
+        const NO_PERCENTAGE = 0b1000000;
+        /// In an unknown at-rule, where `#f00` may be no color and `0.50` no number.
+        const UNKNOWN_GRAMMAR = 0b10000000;
+        const IN_GRADIENT = 0b100000000;
+        const NO_COLOR_FUNCTION = 0b1000000000;
     }
 }
 impl ParserOpts {
+    fn from_options(options: &ParserOptions) -> Self {
+        let mut flags = Self::empty();
+        flags.set(Self::CSS_MODULES, options.css_modules.is_some());
+        flags.set(
+            Self::NO_COLOR_FUNCTION,
+            options.flags.contains(ParserFlags::NO_COLOR_FUNCTION),
+        );
+        flags
+    }
+
     #[inline]
     pub(crate) fn css_modules(self) -> bool {
         self.contains(Self::CSS_MODULES)
@@ -3154,27 +3171,22 @@ impl<'a, 'bump> Parser<'a, 'bump> {
         result
     }
 
-    pub(crate) fn parse_with_raw_url_tokens<R>(
+    pub(crate) fn parse_with_flags<R>(
         &mut self,
+        flags: ParserOpts,
         func: impl FnOnce(&mut Parser<'_, 'bump>) -> CssResult<'bump, R>,
     ) -> CssResult<'bump, R> {
-        let saved = self.flags;
-        self.flags.insert(ParserOpts::RAW_URL_TOKENS);
+        let saved = core::mem::replace(&mut self.flags, flags);
         let result = func(self);
         self.flags = saved;
         result
     }
 
-    pub(crate) fn parse_with_non_negative<R>(
+    pub(crate) fn parse_non_negative<R>(
         &mut self,
-        non_negative: bool,
         func: impl FnOnce(&mut Parser<'_, 'bump>) -> CssResult<'bump, R>,
     ) -> CssResult<'bump, R> {
-        let saved = self.flags;
-        self.flags.set(ParserOpts::NON_NEGATIVE, non_negative);
-        let result = func(self);
-        self.flags = saved;
-        result
+        self.parse_with_flags(self.flags | ParserOpts::NON_NEGATIVE, func)
     }
 
     /// Parses the argument of `:global(...)` or `:local(...)`.
@@ -3253,10 +3265,11 @@ impl<'a, 'bump> Parser<'a, 'bump> {
 
     pub(crate) fn expect_percentage(&mut self) -> CssResult<'bump, f32> {
         let start_location = self.current_source_location();
-        let non_negative = self.flags.non_negative();
+        let flags = self.flags;
         let tok = self.next()?;
         if let Token::Percentage { unit_value, .. } = tok
-            && !(non_negative && *unit_value < 0.0)
+            && !(flags.non_negative() && *unit_value < 0.0)
+            && !flags.contains(ParserOpts::NO_PERCENTAGE)
         {
             return Ok(*unit_value);
         }
@@ -3291,8 +3304,11 @@ impl<'a, 'bump> Parser<'a, 'bump> {
     /// Parse a `<number-token>` and return the float value.
     pub(crate) fn expect_number(&mut self) -> CssResult<'bump, f32> {
         let start_location = self.current_source_location();
+        let non_negative = self.flags.non_negative();
         let tok = self.next()?;
-        if let Token::Number(n) = tok {
+        if let Token::Number(n) = tok
+            && !(non_negative && n.value < 0.0)
+        {
             return Ok(n.value);
         }
         let tok = *tok;

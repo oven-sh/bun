@@ -66,7 +66,7 @@ impl<'bump> Animation<'bump> {
 
         loop {
             if duration.is_none() {
-                if let Ok(value) = input.try_parse(Time::parse) {
+                if let Ok(value) = input.try_parse(|i| i.parse_non_negative(Time::parse)) {
                     duration = Some(value);
                     continue;
                 }
@@ -77,7 +77,7 @@ impl<'bump> Animation<'bump> {
                     continue;
                 }
             }
-            if delay.is_none() {
+            if delay.is_none() && duration.is_some() {
                 if let Ok(value) = input.try_parse(Time::parse) {
                     delay = Some(value);
                     continue;
@@ -346,7 +346,7 @@ impl AnimationIterationCount {
     // Port of `css.DeriveParse(@This()).parse` — payload (`number: f32`) declared
     // first, single void variant (`infinite`) last → try number, then ident.
     pub fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> css::Result<'bump, Self> {
-        if let Ok(v) = input.try_parse(CSSNumberFns::parse) {
+        if let Ok(v) = input.try_parse(|i| i.parse_non_negative(CSSNumberFns::parse)) {
             return Ok(AnimationIterationCount::Number(v));
         }
         input.expect_ident_matching(b"infinite")?;

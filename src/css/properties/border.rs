@@ -71,7 +71,8 @@ where
 
         loop {
             if width.is_none() {
-                if let Ok(value) = input.try_parse(BorderSideWidth::parse) {
+                if let Ok(value) = input.try_parse(|i| i.parse_non_negative(BorderSideWidth::parse))
+                {
                     width = Some(value);
                     any = true;
                 }

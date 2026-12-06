@@ -31,8 +31,7 @@ impl TextShadow {
                 let value = input.try_parse(|i: &mut css::Parser| -> css::Result<Lengths> {
                     let horizontal = Length::parse(i)?;
                     let vertical = Length::parse(i)?;
-                    let blur = i.try_parse(Length::parse).ok().unwrap_or_else(Length::zero);
-                    let spread = i.try_parse(Length::parse).ok().unwrap_or_else(Length::zero);
+                    let (blur, spread) = super::box_shadow::parse_blur_and_spread(i, Length::zero);
                     Ok((horizontal, vertical, blur, spread))
                 });
 

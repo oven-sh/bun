@@ -51,6 +51,17 @@ impl css::generic::IsCompatible for BoxShadow {
     }
 }
 
+pub(crate) fn parse_blur_and_spread<'bump, T: css::generic::Parse<'bump>>(
+    input: &mut css::Parser<'_, 'bump>,
+    zero: fn() -> T,
+) -> (T, T) {
+    let Ok(blur) = input.try_parse(|i| i.parse_non_negative(T::parse)) else {
+        return (zero(), zero());
+    };
+    let spread = input.try_parse(T::parse);
+    (blur, spread.unwrap_or_else(|_| zero()))
+}
+
 impl BoxShadow {
     pub(crate) fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> css::Result<'bump, Self> {
         let mut color: Option<CssColor> = None;
@@ -78,8 +89,7 @@ impl BoxShadow {
                 let value = input.try_parse(|p: &mut css::Parser| -> css::Result<Lengths> {
                     let horizontal = Length::parse(p)?;
                     let vertical = Length::parse(p)?;
-                    let blur = p.try_parse(Length::parse).ok().unwrap_or_else(Length::zero);
-                    let spread = p.try_parse(Length::parse).ok().unwrap_or_else(Length::zero);
+                    let (blur, spread) = parse_blur_and_spread(p, Length::zero);
                     Ok(Lengths {
                         x: horizontal,
                         y: vertical,

@@ -211,8 +211,9 @@ macro_rules! property_helper {
 }
 
 macro_rules! logical_property_helper {
-    ($self:expr, $d:expr, $ctx:expr, $prop:ident, $val:expr) => {{
-        if $self.category != PropertyCategory::Logical {
+    ($self:expr, $d:expr, $ctx:expr, $prop:ident, $val:expr, $may_be_dropped:expr) => {{
+        if $self.category != PropertyCategory::Logical || ($self.$prop.is_some() && $may_be_dropped)
+        {
             $self.flush($d, $ctx);
         }
 
@@ -281,6 +282,10 @@ impl<'bump> BorderRadiusHandler<'bump> {
         context: &mut PropertyHandlerContext<'_, 'bump>,
     ) -> bool {
         let bump = dest.bump();
+        let browsers = context.targets.browsers;
+        let is_compatible = |radius: &Size2D<LengthPercentage>| {
+            browsers.is_none_or(|browsers| size2d_lp_is_compatible(radius, &browsers))
+        };
         // `Property::deep_clone` is still gated; reconstruct the
         // matched variant directly (Size2D<LP> deep-clones via inherent method).
         match property {
@@ -302,7 +307,8 @@ impl<'bump> BorderRadiusHandler<'bump> {
                     dest,
                     context,
                     start_start,
-                    Property::BorderStartStartRadius(r.deep_clone(bump))
+                    Property::BorderStartStartRadius(r.deep_clone(bump)),
+                    !is_compatible(r)
                 )
             }
             Property::BorderStartEndRadius(r) => {
@@ -311,7 +317,8 @@ impl<'bump> BorderRadiusHandler<'bump> {
                     dest,
                     context,
                     start_end,
-                    Property::BorderStartEndRadius(r.deep_clone(bump))
+                    Property::BorderStartEndRadius(r.deep_clone(bump)),
+                    !is_compatible(r)
                 )
             }
             Property::BorderEndEndRadius(r) => {
@@ -320,7 +327,8 @@ impl<'bump> BorderRadiusHandler<'bump> {
                     dest,
                     context,
                     end_end,
-                    Property::BorderEndEndRadius(r.deep_clone(bump))
+                    Property::BorderEndEndRadius(r.deep_clone(bump)),
+                    !is_compatible(r)
                 )
             }
             Property::BorderEndStartRadius(r) => {
@@ -329,14 +337,23 @@ impl<'bump> BorderRadiusHandler<'bump> {
                     dest,
                     context,
                     end_start,
-                    Property::BorderEndStartRadius(r.deep_clone(bump))
+                    Property::BorderEndStartRadius(r.deep_clone(bump)),
+                    !is_compatible(r)
                 )
             }
             Property::BorderRadius((val, vp)) => {
-                self.start_start = None;
-                self.start_end = None;
-                self.end_end = None;
-                self.end_start = None;
+                let corners = [
+                    &val.top_left,
+                    &val.top_right,
+                    &val.bottom_right,
+                    &val.bottom_left,
+                ];
+                if vp.contains(VendorPrefix::NONE) && corners.into_iter().all(is_compatible) {
+                    self.start_start = None;
+                    self.start_end = None;
+                    self.end_end = None;
+                    self.end_start = None;
+                }
 
                 maybe_flush!(self, dest, context, top_left, &val.top_left, *vp);
                 maybe_flush!(self, dest, context, top_right, &val.top_right, *vp);
@@ -375,7 +392,8 @@ impl<'bump> BorderRadiusHandler<'bump> {
                                 dest,
                                 context,
                                 start_start,
-                                Property::Unparsed(unparsed.deep_clone(bump))
+                                Property::Unparsed(unparsed.deep_clone(bump)),
+                                !unparsed.is_always_valid()
                             )
                         }
                         PropertyIdTag::BorderStartEndRadius => {
@@ -384,7 +402,8 @@ impl<'bump> BorderRadiusHandler<'bump> {
                                 dest,
                                 context,
                                 start_end,
-                                Property::Unparsed(unparsed.deep_clone(bump))
+                                Property::Unparsed(unparsed.deep_clone(bump)),
+                                !unparsed.is_always_valid()
                             )
                         }
                         PropertyIdTag::BorderEndEndRadius => {
@@ -393,7 +412,8 @@ impl<'bump> BorderRadiusHandler<'bump> {
                                 dest,
                                 context,
                                 end_end,
-                                Property::Unparsed(unparsed.deep_clone(bump))
+                                Property::Unparsed(unparsed.deep_clone(bump)),
+                                !unparsed.is_always_valid()
                             )
                         }
                         PropertyIdTag::BorderEndStartRadius => {
@@ -402,7 +422,8 @@ impl<'bump> BorderRadiusHandler<'bump> {
                                 dest,
                                 context,
                                 end_start,
-                                Property::Unparsed(unparsed.deep_clone(bump))
+                                Property::Unparsed(unparsed.deep_clone(bump)),
+                                !unparsed.is_always_valid()
                             )
                         }
                         _ => {

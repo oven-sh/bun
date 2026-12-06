@@ -75,7 +75,11 @@ impl Percentage {
     }
 
     pub(crate) fn sign(self) -> f32 {
-        css::signfns::sign_f32(self.v)
+        if self.v == 0.0 {
+            self.v
+        } else {
+            self.v.signum()
+        }
     }
 
     fn try_sign(self) -> Option<f32> {
@@ -322,10 +326,11 @@ impl<D> DimensionPercentage<D> {
         let mut a = self;
         let mut b = other;
 
-        if a.is_zero() {
+        // Not `0%`: a value with a percentage is `auto` where there is nothing to resolve it against.
+        if matches!(&a, Self::Dimension(a) if a.is_zero()) {
             return b;
         }
-        if b.is_zero() {
+        if matches!(&b, Self::Dimension(b) if b.is_zero()) {
             return a;
         }
 

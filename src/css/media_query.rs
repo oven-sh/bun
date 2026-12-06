@@ -1174,7 +1174,9 @@ impl<'bump> MediaFeatureValue<'bump> {
         // Keep `url()` raw because the linker prints an `@import`'s media query with another file's
         // import records.
         if let Ok(env) = input.try_parse(|i| {
-            i.parse_with_raw_url_tokens(|i| EnvironmentVariable::parse(i, options, 0))
+            i.parse_with_flags(i.flags | css::css_parser::ParserOpts::RAW_URL_TOKENS, |i| {
+                EnvironmentVariable::parse(i, options, 0)
+            })
         }) {
             return Ok(MediaFeatureValue::Env(env));
         }

@@ -297,7 +297,9 @@ impl<V: CalcValue> Calc<V> {
     pub fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         // The range of the property clamps the result, not the arguments.
         let non_negative = input.flags.non_negative();
-        let calc = input.parse_with_non_negative(false, |i| Self::parse_with(i, &|_| None))?;
+        let calc = input.parse_with_flags(input.flags - css::ParserOpts::NON_NEGATIVE, |i| {
+            Self::parse_with(i, &|_| None)
+        })?;
         Ok(match calc {
             Calc::Value(v) if non_negative && v.try_sign().is_some_and(|sign| sign < 0.0) => {
                 // `try_map` refuses a percentage, which is +0 when multiplied by -0.
@@ -306,6 +308,7 @@ impl<V: CalcValue> Calc<V> {
                     zero.unwrap_or_else(|| Self::mul_value_f32(*v, -0.0)),
                 ))
             }
+            Calc::Number(number) if non_negative && number < 0.0 => Calc::Number(0.0),
             calc => calc,
         })
     }
@@ -1704,9 +1707,12 @@ impl CalcValue for Length {
     }
     fn from_calc<'bump>(
         c: Calc<Self>,
-        _input: &mut css::Parser<'_, 'bump>,
+        input: &mut css::Parser<'_, 'bump>,
     ) -> CssResult<'bump, Self> {
-        Ok(Length::Calc(Box::new(c)))
+        match c {
+            Calc::Number(_) => Err(input.new_custom_error(css::ParserError::invalid_value)),
+            c => Ok(Length::Calc(Box::new(c))),
+        }
     }
 }
 
@@ -1755,9 +1761,12 @@ macro_rules! dim_pct_protocol {
             #[inline] fn into_calc(self) -> Calc<Self> { DimensionPercentage::into_calc(self) }
             fn from_calc<'bump>(
                 c: Calc<Self>,
-                _input: &mut css::Parser<'_, 'bump>,
+                input: &mut css::Parser<'_, 'bump>,
             ) -> CssResult<'bump, Self> {
-                Ok(DimensionPercentage::Calc(Box::new(c)))
+                match c {
+                    Calc::Number(_) => Err(input.new_custom_error(css::ParserError::invalid_value)),
+                    c => Ok(DimensionPercentage::Calc(Box::new(c))),
+                }
             }
         }
     };

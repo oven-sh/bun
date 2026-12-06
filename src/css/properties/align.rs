@@ -22,11 +22,28 @@ pub enum AlignContent {
     /// Default alignment.
     Normal,
     /// A baseline position.
-    BaselinePosition(BaselinePosition),
+    BaselinePosition(FirstBaseline),
     /// A content distribution keyword.
     ContentDistribution(ContentDistribution),
     /// A content position keyword.
     ContentPosition(AlignContentContentPosition),
+}
+
+/// `align-content: last baseline` stays unparsed, as Blink drops it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FirstBaseline;
+
+impl FirstBaseline {
+    fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
+        match BaselinePosition::parse(input)? {
+            BaselinePosition::First => Ok(Self),
+            BaselinePosition::Last => Err(input.new_custom_error(css::ParserError::invalid_value)),
+        }
+    }
+
+    fn to_css(self, dest: &mut Printer) -> Result<(), PrintErr> {
+        BaselinePosition::First.to_css(dest)
+    }
 }
 
 // `#[derive(css::ToCss)]` + `#[css(generate_to_css)]` on the lifted
@@ -730,7 +747,7 @@ impl PlaceSelf {
     pub(crate) fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
         self.align.to_css(dest)?;
         let is_equal = match &self.justify {
-            JustifySelf::Auto => true,
+            JustifySelf::Auto => matches!(self.align, AlignSelf::Auto),
             JustifySelf::Normal => matches!(self.align, AlignSelf::Normal),
             JustifySelf::Stretch => matches!(self.align, AlignSelf::Stretch),
             JustifySelf::BaselinePosition(p) => match &self.align {

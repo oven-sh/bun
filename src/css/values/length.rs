@@ -44,12 +44,12 @@ impl LengthPercentage {
     pub(crate) fn parse_non_negative<'bump>(
         input: &mut Parser<'_, 'bump>,
     ) -> CssResult<'bump, Self> {
-        input.parse_with_non_negative(true, Self::parse)
+        input.parse_non_negative(Self::parse)
     }
 }
 
 /// Either a [`<length-percentage>`](https://www.w3.org/TR/css-values-4/#typedef-length-percentage), or the `auto` keyword.
-#[derive(Clone, PartialEq, css::Parse, css::ToCss)]
+#[derive(Clone, PartialEq)]
 pub enum LengthPercentageOrAuto {
     /// The `auto` keyword.
     Auto,
@@ -58,7 +58,23 @@ pub enum LengthPercentageOrAuto {
 }
 
 impl LengthPercentageOrAuto {
-    // parse + to_css — provided by #[derive(css::Parse, css::ToCss)]. is_compatible KEPT.
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
+        if !input.flags.contains(css::ParserOpts::NO_AUTO)
+            && input
+                .try_parse(|i| i.expect_ident_matching(b"auto"))
+                .is_ok()
+        {
+            return Ok(Self::Auto);
+        }
+        LengthPercentage::parse(input).map(Self::Length)
+    }
+
+    pub(crate) fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
+        match self {
+            Self::Auto => dest.write_str("auto"),
+            Self::Length(length) => length.to_css(dest),
+        }
+    }
 
     pub(crate) fn is_compatible(&self, browsers: &Browsers) -> bool {
         match self {
@@ -67,6 +83,8 @@ impl LengthPercentageOrAuto {
         }
     }
 }
+
+crate::impl_parse_tocss_via_inherent!(LengthPercentageOrAuto);
 
 const PX_PER_IN: f32 = 96.0;
 const PX_PER_CM: f32 = PX_PER_IN / 2.54;

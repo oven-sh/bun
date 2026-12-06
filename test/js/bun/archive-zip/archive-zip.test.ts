@@ -3788,8 +3788,9 @@ describe.concurrent("the encoding option", () => {
     });
 
     test.skipIf(!isLinux)("has to be short enough once it is decoded", async () => {
-      const folder = Array(10).fill(Buffer.alloc(199, "d")).join("/");
-      const [data, decoded] = [Buffer.alloc(2400, hex("8130d330")), Buffer.alloc(1200, "\u0452").toString()];
+      // ext4 with blocks of 1 KiB has room for 1023 bytes.
+      const folder = Array(11).fill(Buffer.alloc(199, "d")).join("/");
+      const [data, decoded] = [Buffer.alloc(2000, hex("8130d330")), Buffer.alloc(1000, "\u0452").toString()];
       expect(await target([], data, "gb18030", { name: `${folder}/link` })).toEqual([decoded, false]);
     });
 

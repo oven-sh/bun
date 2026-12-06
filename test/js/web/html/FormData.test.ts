@@ -380,6 +380,91 @@ describe("FormData", () => {
     }
   });
 
+  // A name and a file name are bytes of the body. A NUL byte is one of them.
+  describe("multipart name and filename with a NUL byte", () => {
+    const boundary = "nulname";
+    const contentType = `multipart/form-data; boundary=${boundary}`;
+    const headers = { "Content-Type": contentType };
+    const multipart = (...dispositions: string[]) =>
+      dispositions.map(d => `--${boundary}\r\nContent-Disposition: form-data; ${d}\r\n\r\nv\r\n`).join("") +
+      `--${boundary}--\r\n`;
+    const entriesOf = async (form: FormData | Promise<FormData>) =>
+      [...(await form)].map(([name, value]) => [name, typeof value === "string" ? value : { filename: value.name }]);
+    // @ts-expect-error
+    const fromMultipart: (input: string | Uint8Array | Blob, boundary: string) => FormData = FormData.from;
+    const streamOf = (body: string) => new Blob([body]).stream();
+
+    const parsers: [label: string, parse: (body: string) => Promise<unknown[]>][] = [
+      ["Response", body => entriesOf(new Response(body, { headers }).formData())],
+      ["Request", body => entriesOf(new Request("http://localhost/", { method: "POST", body, headers }).formData())],
+      ["Blob", body => entriesOf(new Blob([body], { type: contentType }).formData())],
+      ["FormData.from(string)", body => entriesOf(fromMultipart(body, boundary))],
+      ["FormData.from(bytes)", body => entriesOf(fromMultipart(new TextEncoder().encode(body), boundary))],
+      ["FormData.from(Blob)", body => entriesOf(fromMultipart(new Blob([body]), boundary))],
+      ["Response with a ReadableStream body", body => entriesOf(new Response(streamOf(body), { headers }).formData())],
+      ["Bun.readableStreamToFormData", body => entriesOf(Bun.readableStreamToFormData(streamOf(body), boundary))],
+      [
+        "Bun.serve request",
+        async body => {
+          await using server = Bun.serve({
+            port: 0,
+            fetch: async req => Response.json(await entriesOf(req.formData())),
+          });
+          return (await (await fetch(server.url, { method: "POST", body, headers })).json()) as unknown[];
+        },
+      ],
+    ];
+
+    // NUL alone, first, inside and last, in names of 1 to 9 bytes.
+    const names = ["\0", "a\0b", "\0lead", "abcdef\0", "abc\0defg", "abcdefg\0", "a\0bcde\u00e9", "abcd\0efgh"];
+
+    describe.each(parsers)("%s", (_label, parse) => {
+      it("keeps every name whole and apart", async () => {
+        expect(await parse(multipart(...names.map(name => `name="${name}"`)))).toEqual(names.map(name => [name, "v"]));
+      });
+
+      it("keeps every file name whole", async () => {
+        expect(await parse(multipart(...names.map(name => `name="f"; filename="${name}"`)))).toEqual(
+          names.map(name => ["f", { filename: name }]),
+        );
+      });
+    });
+
+    it("round-trips through new Response(formData)", async () => {
+      const form = new FormData();
+      form.append("a\0b", "v");
+      form.append("a\0c", "w");
+      form.append("\0lead", new File(["x"], "n\0m.txt"));
+      const parsed = await new Response(form).formData();
+      expect(await entriesOf(parsed)).toEqual([
+        ["a\0b", "v"],
+        ["a\0c", "w"],
+        ["\0lead", { filename: "n\0m.txt" }],
+      ]);
+      expect(parsed.has("a\0b")).toBe(true);
+      expect(parsed.get("a\0c")).toBe("w");
+      // The whole file name has the extension that gives the type.
+      expect((parsed.get("\0lead") as File).type).toBe("text/plain;charset=utf-8");
+    });
+
+    it("takes a NUL name as the name when another name follows the file name", async () => {
+      // The parameter scan stops at the first name once it has a file name.
+      const parse = (first: string) =>
+        entriesOf(new Response(multipart(`name="${first}"; filename="f"; name="later"`), { headers }).formData());
+      expect([await parse("a"), await parse("\0")]).toEqual([[["a", { filename: "f" }]], [["\0", { filename: "f" }]]]);
+    });
+
+    it.each([`name=""`, `name=`, `name=""; filename="f"`, `name="x"; name=""`])(
+      "still skips a part with the empty name: %s",
+      async disposition => {
+        const parsed = await new Response(multipart(disposition, `name="k"`), { headers }).formData();
+        expect(await entriesOf(parsed)).toEqual([["k", "v"]]);
+        // @ts-expect-error
+        expect(parsed.toJSON()).toEqual({ k: "v" });
+      },
+    );
+  });
+
   test("FormData.from (URLSearchParams)", () => {
     expect(
       // @ts-expect-error

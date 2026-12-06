@@ -5,7 +5,6 @@ use bun_core::{EncodedSlice, strings};
 use bun_http::MimeType;
 use bun_jsc::bindgen::JsHeap;
 use bun_jsc::{DOMFormData, JSGlobalObject, JSValue, JsError, JsResult};
-use bun_semver::{self, SlicedString};
 use core::ffi::c_void;
 
 use crate::generated_bindgen::blob::BlobOrBuildArtifact;
@@ -19,28 +18,13 @@ pub(crate) struct FormData {}
 
 pub(crate) use bun_core::form_data::Encoding;
 
-/// Raw slice into the input buffer. Not using `bun.Semver.String` because
-/// file bodies are binary data that can contain null bytes, which
-/// Semver.String's inline storage treats as terminators.
+/// A part of a multipart body. Each slice borrows the input and keeps every byte: a name can hold a NUL.
+#[derive(Default)]
 pub(crate) struct Field<'a> {
-    /// Borrows into the caller-owned input buffer (binary body slice).
     pub value: &'a [u8],
-    pub(crate) filename: bun_semver::String,
-    pub(crate) content_type: bun_semver::String,
+    pub(crate) filename: &'a [u8],
+    pub(crate) content_type: &'a [u8],
     pub(crate) is_file: bool,
-    pub(crate) zero_count: u8,
-}
-
-impl Default for Field<'_> {
-    fn default() -> Self {
-        Field {
-            value: b"",
-            filename: bun_semver::String::default(),
-            content_type: bun_semver::String::default(),
-            is_file: false,
-            zero_count: 0,
-        }
-    }
 }
 
 impl FormData {
@@ -168,23 +152,18 @@ pub(crate) fn to_js_from_multipart_data(
     }
 
     impl<'a> Wrapper<'a> {
-        fn on_entry(
-            wrap: &mut Self,
-            name: bun_semver::String,
-            field: &Field<'_>,
-            buf: &[u8],
-        ) -> JsResult<()> {
+        fn on_entry(wrap: &mut Self, name: &[u8], field: &Field<'_>) -> JsResult<()> {
             let value_str: &[u8] = field.value;
-            let key = EncodedSlice::utf8(name.slice(buf));
+            let key = EncodedSlice::utf8(name);
 
             if field.is_file {
-                let filename_str = field.filename.slice(buf);
+                let filename_str = field.filename;
 
                 let mut blob = Blob::try_create(value_str, wrap.global, false)
                     .map_err(|_| wrap.global.throw_out_of_memory())?;
                 let filename = EncodedSlice::utf8(filename_str);
 
-                let mut declared = field.content_type.slice(buf).to_ascii_lowercase();
+                let mut declared = field.content_type.to_ascii_lowercase();
                 // A browser takes the last type of `image/png;, text/html`. `codecs=vp8,opus` is one type.
                 if strings::index_of_char_usize(&declared, b',')
                     .is_some_and(|comma| strings::contains_char(&declared[comma..], b'/'))
@@ -235,10 +214,9 @@ pub(crate) fn for_each_multipart_entry<C>(
     input: &[u8],
     boundary: &[u8],
     ctx: &mut C,
-    mut iterator: impl FnMut(&mut C, bun_semver::String, &Field<'_>, &[u8]) -> JsResult<()>,
+    mut iterator: impl FnMut(&mut C, &[u8], &Field<'_>) -> JsResult<()>,
 ) -> crate::Result<()> {
     let mut slice = input;
-    let subslicer = SlicedString::init(input, input);
 
     let mut buf = [0u8; 76];
     {
@@ -278,8 +256,8 @@ pub(crate) fn for_each_multipart_entry<C>(
         remain = &remain[header_end + 4..];
 
         let mut field = Field::default();
-        let mut name = bun_semver::String::default();
-        let mut filename: Option<bun_semver::String> = None;
+        let mut name: &[u8] = b"";
+        let mut filename: Option<&[u8]> = None;
         let mut header_chunk = header;
         let mut is_file = false;
         while !header_chunk.is_empty() {
@@ -334,9 +312,9 @@ pub(crate) fn for_each_multipart_entry<C>(
                     }
 
                     if strings::eql_case_insensitive_ascii(eql_key, b"name", true) {
-                        name = subslicer.sub(field_value).value();
+                        name = field_value;
                     } else if strings::eql_case_insensitive_ascii(eql_key, b"filename", true) {
-                        filename = Some(subslicer.sub(field_value).value());
+                        filename = Some(field_value);
                         is_file = true;
                     }
 
@@ -365,12 +343,12 @@ pub(crate) fn for_each_multipart_entry<C>(
                     .iter()
                     .all(|&b| b == b'\t' || (0x20..=0x7E).contains(&b))
                 {
-                    field.content_type = subslicer.sub(trimmed).value();
+                    field.content_type = trimmed;
                 }
             }
         }
 
-        if name.len() + field.zero_count as usize == 0 {
+        if name.is_empty() {
             continue;
         }
 
@@ -382,7 +360,7 @@ pub(crate) fn for_each_multipart_entry<C>(
         field.filename = filename.unwrap_or_default();
         field.is_file = is_file;
 
-        iterator(ctx, name, &field, input).map_err(|_| crate::Error::JSError)?;
+        iterator(ctx, name, &field).map_err(|_| crate::Error::JSError)?;
     }
 
     Ok(())

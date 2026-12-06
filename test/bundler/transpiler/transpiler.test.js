@@ -6017,14 +6017,24 @@ it.concurrent("reports the stack overflow when the stack runs out between a labe
     };
     // Most of the depth is "if": the visit pass needs more stack for one than the parse pass does.
     const ifs = count => Buffer.alloc(count * 5, "if(x)").toString();
-    // The depth limit differs between builds, so go deeper until the transpiler throws.
-    let depth = 100;
-    while (error(ifs(depth) + ";")?.message !== OVERFLOW) depth += 100;
-    // The stack now runs out in the loops. One more label in front moves that place by the distance
-    // between a label and its statement.
+    const overflows = depth => error(ifs(depth) + ";")?.message === OVERFLOW;
+    // The depth limit differs between builds. Double the depth until the transpiler throws, then bisect.
+    let shallow = 0;
+    let deep = 128;
+    while (!overflows(deep)) {
+      shallow = deep;
+      if ((deep *= 2) > 1 << 20) throw new Error("no stack overflow at a depth of " + shallow);
+    }
+    while (deep - shallow > 1) {
+      const middle = (shallow + deep) >> 1;
+      if (overflows(middle)) deep = middle;
+      else shallow = middle;
+    }
+    // A few levels before the limit, the stack runs out in the loops. One more label in front moves
+    // that place by the distance between a label and its statement.
     let found = false;
     for (let labels = 0; labels < 64 && !found; labels++) {
-      let source = ifs(depth - 100);
+      let source = ifs(Math.max(shallow - 8, 0));
       for (let i = 0; i < labels; i++) source += "p" + i + ":";
       for (let i = 0; i < 128; i++) source += "l" + i + ":while(x)";
       const e = error(source + ";");

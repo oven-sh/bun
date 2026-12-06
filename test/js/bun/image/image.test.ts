@@ -1199,6 +1199,75 @@ describe("Bun.Image", () => {
       expect(() => new Bun.Image(src).placeholder("hash" as any)).toThrow(/dataurl/);
     });
 
+    describe(".jpegWithin()", () => {
+      const noisy = makePng(96, 64, (x, y) => [
+        (x * x * 7 + y * 13) & 255,
+        (x * y * 5) & 255,
+        (y * y * 3 + x) & 255,
+        255,
+      ]);
+      const at = (quality: number) => new Bun.Image(noisy).jpeg({ quality }).bytes();
+
+      async function searchByHand(maxBytes: number, quality: number, tryQualityFirst: boolean) {
+        let [low, high] = [1, quality];
+        let smallest: Uint8Array | undefined, fitting: Uint8Array | undefined;
+        if (tryQualityFirst) {
+          smallest = await at(high--);
+          if (smallest.length <= maxBytes) return smallest;
+        }
+        for (let i = 0; i < 5 && low <= high; i++) {
+          const middle = (low + high) >> 1;
+          const out = await at(middle);
+          if (!smallest || out.length < smallest.length) smallest = out;
+          if (out.length <= maxBytes) [fitting, low] = [out, middle + 1];
+          else high = middle - 1;
+        }
+        return (fitting ?? smallest)!;
+      }
+
+      test.each([
+        [90, true],
+        [90, false],
+        [100, true],
+        [2, true],
+        [1, true],
+        [1, false],
+      ])("at quality %p with tryQualityFirst %p gives what separate encodes give", async (quality, tryQualityFirst) => {
+        const sizes = await Promise.all([1, 30, 44, 45, 70, 89, 90, 100].map(async q => (await at(q)).length));
+        for (const maxBytes of [0, ...sizes, ...sizes.map(size => size - 1)]) {
+          const got = await new Bun.Image(noisy).jpegWithin({ maxBytes, quality, tryQualityFirst }).bytes();
+          expect(got).toEqual(await searchByHand(maxBytes, quality, tryQualityFirst));
+        }
+      });
+
+      test("gives what .jpeg() gives when that fits", async () => {
+        for (const progressive of [false, true]) {
+          expect(await new Bun.Image(noisy).resize(40).jpegWithin({ maxBytes: Infinity, progressive }).bytes()).toEqual(
+            await new Bun.Image(noisy).resize(40).jpeg({ progressive }).bytes(),
+          );
+        }
+      });
+
+      test("fits a limit between two qualities", async () => {
+        const [low, high] = [(await at(20)).length, (await at(80)).length];
+        const got = await new Bun.Image(noisy).jpegWithin({ maxBytes: high - 1 }).bytes();
+        expect(got.length).toBeWithin(low, high);
+      });
+
+      test("a later .jpeg() drops the limit", async () => {
+        expect(await new Bun.Image(noisy).jpegWithin({ maxBytes: 0 }).jpeg({ quality: 90 }).bytes()).toEqual(
+          await at(90),
+        );
+      });
+
+      test.each([[undefined], [{}], [{ maxBytes: "1" }], [{ maxBytes: NaN }], [{ maxBytes: -1 }]])(
+        "throws on %p",
+        options => {
+          expect(() => new Bun.Image(noisy).jpegWithin(options as any)).toThrow("maxBytes");
+        },
+      );
+    });
+
     test(".jpeg({progressive: true}) emits SOF2 (multi-scan)", async () => {
       const baseline = await new Bun.Image(gradientPng).jpeg({ quality: 80 }).bytes();
       const prog = await new Bun.Image(gradientPng).jpeg({ quality: 80, progressive: true }).bytes();

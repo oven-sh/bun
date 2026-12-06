@@ -15,7 +15,6 @@ use bun_collections::VecExt;
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 
 use crate::Error;
-use bun_core::strings;
 
 use bun_ast::LexerLog as _;
 
@@ -36,7 +35,7 @@ use bun_ast::{B, Binding, E, Expr, ExprNodeIndex, ExprNodeList, Flags, G, LocRef
 // File-split mixin: Round-C lowered `const JSX: JSXTransformType` → `J: JsxT`,
 // so this is a direct `impl P` block.
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
     #[inline]
     pub(crate) fn parse_expr_or_bindings(
         &mut self,
@@ -192,8 +191,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.allow_private_identifiers = true;
 
         // A scope is needed for private identifiers
-        let scope_index = p
-            .push_scope_for_parse_pass(js_ast::scope::Kind::ClassBody, body_loc)
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::ClassBody, body_loc)
             .expect("unreachable");
 
         while !p.lexer.token.is_close_brace_or_eof() {
@@ -215,7 +213,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
             // Parse decorators for this property
             let first_decorator_loc = p.lexer.loc();
-            let property_scope_index = p.scopes_in_order.len();
+            let property_scope_index = p.current_scope.children.len();
             if opts.allow_ts_decorators {
                 opts.ts_decorators = p.parse_type_script_decorators()?.into();
                 opts.has_class_decorators = class_opts.ts_decorators.len() > 0;
@@ -264,14 +262,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             } else {
                 // The property was dropped (e.g. a TypeScript overload signature or
                 // abstract method), which drops its decorators and computed key too.
-                // Discard any scopes recorded while parsing them or the visit pass
-                // will hit a scope order mismatch.
+                // Discard any scopes recorded while parsing them.
                 p.discard_scopes_up_to(property_scope_index);
             }
         }
 
         if class_opts.is_type_script_declare {
-            p.pop_and_discard_scope(scope_index);
+            p.pop_and_discard_scope();
         } else {
             p.pop_scope();
         }
@@ -447,7 +444,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // values that introduce new scopes and declare new symbols. If this is an
         // arrow function, then those new scopes will need to be parented under the
         // scope of the arrow function itself.
-        let scope_index = p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, loc)?;
 
         // Allow "in" inside parentheses
         let old_allow_in = p.allow_in;
@@ -631,7 +628,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // If we get here, it's not an arrow function so undo the pushing of the
         // scope we did earlier. This needs to flatten any child scopes into the
         // parent scope as if the scope was never pushed in the first place.
-        p.pop_and_flatten_scope(scope_index);
+        p.pop_and_flatten_scope();
 
         // If this isn't an arrow function, then types aren't allowed
         if type_colon_range.len > 0 {
@@ -767,14 +764,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             class_opts.ts_decorators = dec.values;
         }
 
-        let scope_index = p
-            .push_scope_for_parse_pass(js_ast::scope::Kind::ClassName, loc)
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::ClassName, loc)
             .expect("unreachable");
         let class = p.parse_class(class_keyword, name, &class_opts)?;
 
         if Self::IS_TYPESCRIPT_ENABLED {
             if opts.is_typescript_declare {
-                p.pop_and_discard_scope(scope_index);
+                p.pop_and_discard_scope();
                 if opts.scope.is_namespace() && opts.is_export {
                     p.has_non_local_export_declare_inside_namespace = true;
                 }
@@ -800,17 +796,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         // The alias may now be a utf-16 (not wtf-16) string (see https://github.com/tc39/ecma262/pull/2154)
         if p.lexer.token == T::TStringLiteral {
-            let estr = p.lexer.to_e_string()?;
-            if estr.is_utf8() {
-                // SAFETY: E::String slices are arena-owned for 'a.
-                return Ok(unsafe { bun_collections::detach_lifetime(estr.slice8()) });
-            } else {
-                // Lone surrogates are replaced with U+FFFD; the surrogate-error
-                // diagnostic path is dropped until the strict variant lands.
-                let alias_utf8 = strings::to_utf8_alloc_with_type(estr.slice16());
-                let leaked: &'a [u8] = p.arena.alloc_slice_copy(&alias_utf8);
-                return Ok(leaked);
-            }
+            // Lone surrogates are replaced with U+FFFD.
+            return Ok(p.lexer.utf8_string_value()?);
         }
 
         // The alias may be a keyword
@@ -1371,11 +1358,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
     pub(crate) fn parse_path(&mut self) -> Result<ParsedPath<'a>, Error> {
         let p = self;
-        let path_text = p.lexer.to_utf8_e_string()?;
+        let text = p.lexer.utf8_string_value()?;
         let mut path = ParsedPath {
             loc: p.lexer.loc(),
-            // SAFETY: E::String slice8() is arena-owned for 'a.
-            text: unsafe { bun_collections::detach_lifetime(path_text.slice8()) },
+            text,
             is_macro: false,
             import_tag: bun_ast::ImportRecordTag::None,
             loader: None,
@@ -1421,8 +1407,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             break 'brk Some(SupportedAttribute::BunBakeGraph);
                         }
                     } else if p.lexer.token == T::TStringLiteral {
-                        let estr = p.lexer.to_utf8_e_string()?;
-                        let string_literal_text = estr.slice8();
+                        let string_literal_text = p.lexer.utf8_string_value()?;
                         if string_literal_text == b"type" {
                             break 'brk Some(SupportedAttribute::Type);
                         }
@@ -1443,8 +1428,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 p.lexer.expect(T::TColon)?;
 
                 p.lexer.expect(T::TStringLiteral)?;
-                let estr = p.lexer.to_utf8_e_string()?;
-                let string_literal_text = estr.slice8();
+                let string_literal_text = p.lexer.utf8_string_value()?;
                 if let Some(attr) = supported_attribute {
                     match attr {
                         SupportedAttribute::Type => {
@@ -1513,7 +1497,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let is_use_strict = is_prologue && is_use_strict_token(source.contents(), loc);
 
         if is_use_strict {
-            mark_use_strict(p.current_scope);
+            mark_use_strict(p.current_scope, p.outer_scopes.last_mut());
         }
 
         let value: &'a [u8] = if p.options.keep_directives {
@@ -1524,7 +1508,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             // the printer writes the value. As the last statement of a REPL line it stays a
             // string expression, which is the result of the line.
             return if p.options.repl_mode
-                && p.current_scope == p.module_scope
+                && p.is_in_module_scope()
                 && p.lexer.token == T::TEndOfFile
             {
                 None
@@ -1682,12 +1666,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             binding: arg_binding,
                             ..Default::default()
                         });
-                        let _ = p
-                            .push_scope_for_parse_pass(
-                                js_ast::scope::Kind::FunctionArgs,
-                                async_range.loc,
-                            )
-                            .expect("unreachable");
+                        p.push_scope_for_parse_pass(
+                            js_ast::scope::Kind::FunctionArgs,
+                            async_range.loc,
+                        )
+                        .expect("unreachable");
                         let mut data = FnOrArrowDataParse {
                             needs_async_loc: async_range.loc,
                             ..Default::default()
@@ -1719,7 +1702,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 });
                             p.lexer.next()?;
 
-                            let _ = p.push_scope_for_parse_pass(
+                            p.push_scope_for_parse_pass(
                                 js_ast::scope::Kind::FunctionArgs,
                                 async_range.loc,
                             )?;
@@ -1819,12 +1802,12 @@ fn is_use_strict_token(contents: &[u8], loc: bun_ast::Loc) -> bool {
 }
 
 /// What a Use Strict Directive does to the scope of the body it starts.
-fn mark_use_strict(mut scope: js_ast::StoreRef<js_ast::Scope>) {
+fn mark_use_strict(scope: &mut js_ast::Scope, parent: Option<&mut &mut js_ast::Scope>) {
     scope.strict_mode = StrictModeKind::ExplicitStrictMode;
     // The directive of a function body also makes its parameters strict:
     // `function f(arguments) { "use strict" }` is a syntax error.
     if scope.kind == js_ast::scope::Kind::FunctionBody
-        && let Some(mut parent) = scope.parent
+        && let Some(parent) = parent
         && parent.kind == js_ast::scope::Kind::FunctionArgs
         && parent.strict_mode == StrictModeKind::SloppyMode
     {

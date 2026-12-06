@@ -404,6 +404,8 @@ const errors: ErrorCodeMapping = [
   ["ERR_ZIP_INVALID_ARCHIVE", Error],
   ["ERR_ZIP_NOT_WRITABLE", TypeError],
   ["ERR_ZIP_UNSUPPORTED_FEATURE", Error],
+  ["ERR_ZIP_INVALID_PASSWORD", Error],
+  ["ERR_ZIP_MISSING_PASSWORD", Error],
   ["ERR_SOURCE_MAP_CORRUPT", Error],
   ["ERR_SOURCE_MAP_MISSING_SOURCE", Error],
   ["ERR_FS_WATCH_QUEUE_OVERFLOW", Error],

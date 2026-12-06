@@ -200,10 +200,9 @@ async function serve(cwd: string, cmd: string[], requests: string, more: Record<
       await (await fetch(base + "/", { redirect: "manual" })).arrayBuffer();
       break;
     } catch {
-      if (server.exitCode !== null)
-        throw new Error(
-          `the server ended with ${server.exitCode}: ${await server.stdout.text()}${await server.stderr.text()}`,
-        );
+      const ended = server.signalCode ?? server.exitCode;
+      if (ended !== null)
+        throw new Error(`the server ended with ${ended}: ${await server.stdout.text()}${await server.stderr.text()}`);
       await Bun.sleep(5);
     }
   }

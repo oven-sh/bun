@@ -539,7 +539,9 @@ it.skipIf(isWindows)(
 
 it("a refusal of exports or imports has the code and the message of Node.js", async () => {
   using dir = tempDir("resolve-error-exports", {
-    "package.json": JSON.stringify({ imports: { "#null": null, "#gone": "./gone.js", "#url": "some:url" } }),
+    "package.json": JSON.stringify({
+      imports: { "#null": null, "#gone": "./gone.js", "#url": "some:url", "#package": "gone" },
+    }),
     "node_modules/p/package.json": JSON.stringify({
       exports: {
         "./a": [{ other: "./gone.js" }, "./a.js"],
@@ -556,7 +558,7 @@ it("a refusal of exports or imports has the code and the message of Node.js", as
     "index.cjs": `
       const show = error => error.code + " " + error.message.split(__dirname).join("").replaceAll("\\\\", "/");
       (async () => {
-        for (const name of ["p", "p/a", "p/x", "p/number", "p/bare", "p/gone", "mixed", "main", "#", "#x", "#null", "#gone", "#url"]) {
+        for (const name of ["p", "p/a", "p/x", "p/number", "p/bare", "p/gone", "mixed", "main", "#", "#x", "#null", "#gone", "#url", "#package"]) {
           try { console.log(require(name)) } catch (error) { console.log(show(error).split("\\n")[0]) }
           console.log(await import(name).then(it => it.default, show));
         }
@@ -593,6 +595,8 @@ it("a refusal of exports or imports has the code and the message of Node.js", as
     ERR_MODULE_NOT_FOUND Cannot find module '/gone.js' imported from /index.cjs
     ERR_INVALID_PACKAGE_TARGET Invalid "imports" target "some:url" defined for '#url' in the package config /package.json imported from /index.cjs
     ERR_INVALID_PACKAGE_TARGET Invalid "imports" target "some:url" defined for '#url' in the package config /package.json imported from /index.cjs
+    MODULE_NOT_FOUND Cannot find module '#package'
+    ERR_MODULE_NOT_FOUND Cannot find package '#package' imported from /index.cjs
     ERR_MODULE_NOT_FOUND Cannot find module '/gone .mjs' imported from /index.cjs
     ERR_UNSUPPORTED_ESM_URL_SCHEME Only URLs with a scheme in: file, data, and node are supported by the default ESM loader. Received protocol 'other:'
     ERR_INVALID_MODULE_SPECIFIER Invalid module "@x" is not a valid package name imported from /index.cjs

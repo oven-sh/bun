@@ -22,7 +22,7 @@ use js_ast::{
 };
 use js_lexer::T;
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
     fn parse_method_expression(
         &mut self,
         kind: PropertyKind,
@@ -38,8 +38,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
 
         let loc = p.lexer.loc();
-        let scope_index = p
-            .push_scope_for_parse_pass(ScopeKind::FunctionArgs, loc)
+        p.push_scope_for_parse_pass(ScopeKind::FunctionArgs, loc)
             .expect("unreachable");
         let mut is_constructor = false;
 
@@ -121,7 +120,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // "class Foo { foo(): void; foo(): void {} }"
         if func.flags.contains(flags::Function::IsForwardDeclaration) {
             // Skip this property entirely
-            p.pop_and_discard_scope(scope_index);
+            p.pop_and_discard_scope();
             if let Some(member_lo) = opts.ts_strip_member_lo {
                 p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, member_lo);
             }
@@ -427,7 +426,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                             && !p.lexer.has_newline_before
                                             && raw == b"declare"
                                         {
-                                            let scope_index = p.scopes_in_order.len();
+                                            let scope_index = p.current_scope.children.len();
                                             if let Some(_prop) =
                                                 p.parse_property(kind, opts, None)?
                                             {
@@ -461,7 +460,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                             && raw == b"abstract"
                                         {
                                             opts.is_ts_abstract = true;
-                                            let scope_index = p.scopes_in_order.len();
+                                            let scope_index = p.current_scope.children.len();
                                             if let Some(prop) =
                                                 p.parse_property(kind, opts, None)?
                                             {
@@ -548,7 +547,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 ..Default::default()
                             };
 
-                            let _ = p.push_scope_for_parse_pass(ScopeKind::ClassStaticInit, loc)?;
+                            p.push_scope_for_parse_pass(ScopeKind::ClassStaticInit, loc)?;
                             let mut _parse_opts = ParseStatementOptions::default();
                             let stmts = p.parse_stmts_up_to(T::TCloseBrace, &mut _parse_opts)?;
 

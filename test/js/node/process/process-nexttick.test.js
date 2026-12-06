@@ -1,8 +1,8 @@
 // Running this file in jest/vitest does not work as expected. Jest & Vitest
 // mess with timers, producing unreliable results. You must manually test this
 // in Node.
-import { expect, it } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { describe, expect, it } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
 const isBun = !!process.versions.bun;
 
 it("a callback whose exception a listener takes leaves no store to the next callback", async () => {
@@ -294,7 +294,8 @@ it("the ticks of a burst are let go as they run", async () => {
       `
         const { heapStats } = require("bun:jsc");
         const size = () => (Bun.gc(true), heapStats().heapSize);
-        const count = 200_000;
+        // Many, beside the 8,192 nodes that the ring keeps.
+        const count = 400_000;
         let ran = 0, whenHalfRan = 0;
         function tick() { if (++ran === count / 2) whenHalfRan = size(); }
         process.nextTick(async () => {
@@ -314,7 +315,7 @@ it("the ticks of a burst are let go as they run", async () => {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toBe("");
   const bytesATick = JSON.parse(stdout);
-  expect(bytesATick.ran).toBe(200_000);
+  expect(bytesATick.ran).toBe(400_000);
   expect(bytesATick.waiting).toBeLessThan(105);
   expect(bytesATick.whenHalfRan).toBeLessThan(bytesATick.waiting * 0.6);
   expect(bytesATick.after).toBeLessThan(5);
@@ -1241,4 +1242,208 @@ it("process.nextTick and AsyncLocalStorage.enterWith don't conflict", async () =
 
   expect(call1).toBe(true);
   expect(call2).toBe(true);
+});
+
+describe.each([[[]], [["--bun", "node"]]])("the entry point throws: bun %j", prefix => {
+  const isNode = prefix.length > 0;
+  async function run(files, args) {
+    using dir = tempDir("top-level-throw", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...prefix, ...args],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, errors: Array.from(stderr.matchAll(/^error: (\w+)/gim), match => match[1]), exitCode };
+  }
+
+  describe.each([
+    ["a tick", `process.nextTick(() => { throw new Error("later"); });`],
+    ["a microtask", `queueMicrotask(() => { throw new Error("later"); });`],
+    ["a rejection", `Promise.reject(new Error("later"));`],
+  ])("and %s ends the run", (_, pending) => {
+    const code = `${pending} throw new Error("first");`;
+    // `node` stops at the throw of a script.
+    const ofScript = isNode ? ["first"] : ["first", "later"];
+    it.concurrent.each([
+      [".js", { "a.js": code }, ["a.js"], ofScript],
+      [".cjs", { "a.cjs": code }, ["a.cjs"], ofScript],
+      ["-e", {}, ["-e", code], ofScript],
+      [".mjs", { "a.mjs": code }, ["a.mjs"], ["first", "later"]],
+      ["behind an await", { "a.mjs": `await 0; ${code}` }, ["a.mjs"], ["first", "later"]],
+    ])("%s", async (_, files, args, errors) => {
+      expect(await run(files, args)).toEqual({ stdout: "", errors, exitCode: 1 });
+    });
+
+    it.concurrent("in a Worker", async () => {
+      const files = {
+        "w.mjs": code,
+        "a.cjs": `new (require("worker_threads").Worker)(__dirname + "/w.mjs").on("error", e => console.log(e.message));`,
+      };
+      expect(await run(files, ["a.cjs"])).toEqual({ stdout: "first\n", errors: [], exitCode: 0 });
+    });
+  });
+
+  it.concurrent.each(["w.cjs", "w.mjs"])("a listener of 'exit' in the Worker %s sets the exit code", async file => {
+    const files = {
+      [file]: `process.on("exit", () => (process.exitCode = 42)); throw new Error("first");`,
+      "a.cjs": `new (require("worker_threads").Worker)(__dirname + "/${file}").on("error", () => {}).on("exit", console.log);`,
+    };
+    expect(await run(files, ["a.cjs"])).toEqual({ stdout: "42\n", errors: [], exitCode: 0 });
+  });
+
+  it.concurrent("a listener in a Worker with { eval: true } gets it once", async () => {
+    const code = `process.on("uncaughtException", (e, origin) => require("fs").writeSync(1, origin + "\\n")); throw new Error("first");`;
+    const files = { "a.cjs": `new (require("worker_threads").Worker)(${JSON.stringify(code)}, { eval: true });` };
+    expect(await run(files, ["a.cjs"])).toEqual({ stdout: "uncaughtException\n", errors: [], exitCode: 0 });
+  });
+
+  const startWorker = file =>
+    `new (require("worker_threads").Worker)(__dirname + "/${file}").on("error", e => console.log(e.message)).on("exit", console.log);`;
+
+  describe.each([
+    ["a rejection", `Promise.reject(new Error("first"));`],
+    ["a rejection after the load", `setTimeout(() => Promise.reject(new Error("first")));`],
+    ["a tick that throws", `process.nextTick(() => { throw new Error("first"); });`],
+  ])("%s ends a Worker that has set process.exitCode", (_, code) => {
+    it.concurrent.each([
+      ["w.cjs", "", 1],
+      ["w.mjs", "", 1],
+      ["w.cjs", `process.on("exit", () => (process.exitCode = 42));`, 42],
+    ])("%s %s", async (file, listener, exitCode) => {
+      const files = { [file]: `process.exitCode = 5; ${listener} ${code}`, "a.cjs": startWorker(file) };
+      expect(await run(files, ["a.cjs"])).toEqual({ stdout: `first\n${exitCode}\n`, errors: [], exitCode: 0 });
+    });
+  });
+
+  it.concurrent.each([
+    `process.on("uncaughtException", () => { throw new Error("listener"); });`,
+    `process.setUncaughtExceptionCaptureCallback(() => { throw new Error("listener"); });`,
+  ])("a Worker ends with what this throws: %s", async handler => {
+    const files = {
+      "w.mjs": `${handler} process.nextTick(() => { throw new Error("later"); }); throw new Error("first");`,
+      "a.cjs": startWorker("w.mjs"),
+    };
+    expect(await run(files, ["a.cjs"])).toEqual({ stdout: "listener\n1\n", errors: [], exitCode: 0 });
+  });
+
+  it.concurrent("a later import() of the entry point that was caught is not reported", async () => {
+    const code = `if (globalThis.ran) throw new Error("caught");
+      globalThis.ran = true;
+      setTimeout(() => {
+        delete require.cache[__filename];
+        import(__filename).catch(() => {}).then(() => setTimeout(() => { throw new Error("later"); }));
+      });`;
+    expect(await run({ "a.cjs": code }, ["a.cjs"])).toEqual({ stdout: "", errors: ["later"], exitCode: 1 });
+    expect(await run({ "w.cjs": code, "a.cjs": startWorker("w.cjs") }, ["a.cjs"])).toEqual({
+      stdout: "later\n1\n",
+      errors: [],
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent("a listener of 'unhandledRejection' that throws does not hide it", async () => {
+    const code = `process.on("unhandledRejection", () => { throw new Error("listener"); });
+      const p = new Promise((_, reject) => setTimeout(() => reject(new Error("first")), 1));
+      p.finally(() => {});
+      await p;`;
+    const { errors, exitCode } = await run({ "a.mjs": code }, ["a.mjs"]);
+    expect(errors).toContain("first");
+    expect(exitCode).not.toBe(0);
+    expect(await run({ "w.mjs": code, "a.cjs": startWorker("w.mjs") }, ["a.cjs"])).toEqual({
+      stdout: "first\n1\n",
+      errors: [],
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent("the parent of a Worker gets a reason that is no error as it is", async () => {
+    const files = {
+      "w.mjs": `const p = new Promise((_, reject) => setTimeout(() => reject({ code: "E_MINE", detail: 1 }), 1));
+        p.finally(() => {});
+        await p;`,
+      "a.cjs": `new (require("worker_threads").Worker)(__dirname + "/w.mjs").on("error", e => console.log(JSON.stringify(e)));`,
+    };
+    expect(await run(files, ["--unhandled-rejections=throw", "a.cjs"])).toEqual({
+      stdout: `{"code":"E_MINE","detail":1}\n`,
+      errors: [],
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent("what a listener took is not printed later", async () => {
+    const files = {
+      "a.mjs": `process.once("uncaughtException", e => console.log(e.message));
+        setTimeout(() => { throw new Error("later"); });
+        throw new Error("first");`,
+    };
+    expect(await run(files, ["a.mjs"])).toEqual({ stdout: "first\n", errors: ["later"], exitCode: 1 });
+  });
+
+  it.concurrent("ticks run ahead of jobs after a require() of a module that failed", async () => {
+    const files = {
+      "b.mjs": `throw new Error("caught");`,
+      "a.cjs": `let done = false;
+        process.nextTick(() => { done = true; console.log("tick"); });
+        (async () => { while (!done) await null; console.log("job"); })();
+        try { require("./b.mjs"); } catch {}`,
+    };
+    expect(await run(files, ["a.cjs"])).toEqual({ stdout: "tick\njob\n", errors: [], exitCode: 0 });
+  });
+});
+
+describe("the entry point throws", () => {
+  async function run(files, args) {
+    using dir = tempDir("top-level-throw", files);
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, errors: Array.from(stderr.matchAll(/^error: (\w+)/gim), match => match[1]), exitCode };
+  }
+  const throwsOnce = `if (!globalThis.threw) { globalThis.threw = true; throw new Error("first"); } console.log("main");`;
+
+  it.concurrent.each([
+    ["a preload", `await import("./a.cjs").catch(e => console.log("caught " + e.message)); process.exit(0);`],
+    [
+      "a wrapper of Module.runMain",
+      `require("module").runMain = () => import("./a.cjs").catch(e => console.log("caught " + e.message));`,
+    ],
+  ])("%s catches it", async (_, preload) => {
+    expect(await run({ "p.js": preload, "a.cjs": throwsOnce }, ["--preload", "./p.js", "a.cjs"])).toEqual({
+      stdout: "caught first\n",
+      errors: [],
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent("what a wrapper of Module.runMain caught is not printed later", async () => {
+    const files = {
+      "p.js": `require("module").runMain = () => import("./a.cjs").catch(() => setTimeout(() => { throw new Error("later"); }));`,
+      "a.cjs": throwsOnce,
+    };
+    expect(await run(files, ["--preload", "./p.js", "a.cjs"])).toEqual({ stdout: "", errors: ["later"], exitCode: 1 });
+  });
+
+  it.concurrent("what it wrote to a child arrives", async () => {
+    const files = {
+      "a.cjs": `require("child_process")
+          .spawn(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], { stdio: ["pipe", "inherit", "inherit"], detached: true })
+          .stdin.end("x");
+        throw new Error("first");`,
+    };
+    expect(await run(files, ["a.cjs"])).toEqual({ stdout: "x", errors: ["first"], exitCode: 1 });
+  });
+
+  it.concurrent.each([
+    ["the preload of a Worker throws", `throw new Error("first");`, ""],
+    ["the Worker throws behind its preload", "", `export {}; throw new Error("first");`],
+  ])("ticks run when %s", async (_, inPreload, inWorker) => {
+    const files = {
+      "p.cjs": `process.nextTick(() => require("fs").writeSync(1, "tick\\n")); ${inPreload}`,
+      "w.mjs": inWorker,
+      "a.cjs": `new (require("worker_threads").Worker)(__dirname + "/w.mjs", { execArgv: ["-r", __dirname + "/p.cjs"] })
+        .on("error", e => console.log(e.message));`,
+    };
+    expect(await run(files, ["a.cjs"])).toEqual({ stdout: "tick\nfirst\n", errors: [], exitCode: 0 });
+  });
 });

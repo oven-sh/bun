@@ -9,6 +9,9 @@ const DIRECT: i32 = 0o40000;
 
 pub(crate) const SYNC: i32 = 0o4000000;
 
+/// `openat` fails with `EISDIR` for a directory.
+pub const NON_DIRECTORY: i32 = 0o1000000;
+
 /// Cache hint for sequential access.
 pub const SEQUENTIAL: i32 = 0o100000;
 

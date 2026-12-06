@@ -78,13 +78,7 @@ pub(crate) fn assign_unminified(
     let mut buf: Vec<u8> = Vec::new();
     c.cross_chunk_names.reserve(refs.len());
     for ref_ in refs {
-        let original = c
-            .graph
-            .symbols
-            .get_const(ref_)
-            .unwrap()
-            .original_name
-            .slice();
+        let original = c.graph.symbols.get_const(ref_).unwrap().original_name;
         let base = bun_core::MutableString::ensure_valid_identifier(original)?;
         let mut name: &[u8] = &base;
         // `used[base]` remembers the last suffix handed out for `base`, so a

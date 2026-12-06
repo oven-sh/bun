@@ -1,6 +1,6 @@
 import { listen, serve, spawn } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isWindows, tls as localhost, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tls as localhost, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
 import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
@@ -502,6 +502,8 @@ describe.skipIf(isWindows)("default store and OpenSSL's default paths", () => {
 
     const [on, off] = ["--use-system-ca", "--no-use-system-ca"];
     const [inEnv, notInEnv] = [{ NODE_USE_SYSTEM_CA: "1" }, { NODE_USE_SYSTEM_CA: "0" }];
+    // The store of macOS is the keychain, which SSL_CERT_FILE is no part of.
+    const system = isMacOS ? "" : all;
     test.each([
       [["main.js"], {}, undefined, all],
       [["main.js"], {}, { execArgv: [] }, all],
@@ -513,10 +515,10 @@ describe.skipIf(isWindows)("default store and OpenSSL's default paths", () => {
       [["main.js"], {}, { env: { NODE_OPTIONS: off } }, ""],
       [["main.js"], { NODE_EXTRA_CA_CERTS: "ca.pem" }, { execArgv: [off] }, all],
       [["--use-openssl-ca", "main.js"], {}, { execArgv: [off] }, all],
-      [[off, "main.js"], {}, { execArgv: ["--use-system-ca"] }, all],
-      [[off, "main.js"], {}, [{ execArgv: [on] }, {}], all],
-      [[off, "main.js"], {}, [{ execArgv: [on] }, { env: {} }], all],
-      [[off, "main.js"], {}, [{ execArgv: [on] }, {}, { env: { NODE_OPTIONS: "--no-warnings" } }], all],
+      [[off, "main.js"], {}, { execArgv: ["--use-system-ca"] }, system],
+      [[off, "main.js"], {}, [{ execArgv: [on] }, {}], system],
+      [[off, "main.js"], {}, [{ execArgv: [on] }, { env: {} }], system],
+      [[off, "main.js"], {}, [{ execArgv: [on] }, {}, { env: { NODE_OPTIONS: "--no-warnings" } }], system],
       [[off, "main.js"], {}, [{ execArgv: [on] }, {}, { execArgv: [] }], ""],
       [[off, "main.js"], {}, [{ execArgv: [on] }, { execArgv: [off] }, {}], ""],
       [[on, "main.js"], {}, [{ execArgv: [off] }, { env: {} }, { env: {} }], ""],
@@ -524,17 +526,17 @@ describe.skipIf(isWindows)("default store and OpenSSL's default paths", () => {
       [["main.js"], {}, [{ env: { NODE_OPTIONS: off } }, {}, { execArgv: [] }], ""],
       [["main.js"], {}, [{ env: { NODE_OPTIONS: off } }, {}, { env: { NODE_OPTIONS: on } }], all],
       [[off, "main.js"], {}, { env: inEnv }, ""],
-      [[off, "main.js"], {}, { execArgv: [], env: inEnv }, all],
-      [[off, "main.js"], {}, [{ execArgv: [], env: inEnv }, {}, {}], all],
-      [[off, "main.js"], {}, [{ execArgv: [] }, {}, { env: inEnv }], all],
-      [[off, "main.js"], {}, [{ execArgv: [], env: inEnv }, {}, { execArgv: [] }], all],
+      [[off, "main.js"], {}, { execArgv: [], env: inEnv }, system],
+      [[off, "main.js"], {}, [{ execArgv: [], env: inEnv }, {}, {}], system],
+      [[off, "main.js"], {}, [{ execArgv: [] }, {}, { env: inEnv }], system],
+      [[off, "main.js"], {}, [{ execArgv: [], env: inEnv }, {}, { execArgv: [] }], system],
       [[off, "main.js"], {}, [{ execArgv: [], env: inEnv }, {}, { env: notInEnv }], ""],
       [[off, "main.js"], {}, [{ execArgv: [], env: inEnv }, {}, { execArgv: [off] }], ""],
       [[off, "main.js"], inEnv, [{}, {}, {}], ""],
-      [[off, "main.js"], inEnv, [{}, {}, { execArgv: [] }], all],
+      [[off, "main.js"], inEnv, [{}, {}, { execArgv: [] }], system],
       [["main.js"], {}, [{ execArgv: ["--tls-min-v1.3"] }, {}, {}], "fetch,connect,WebSocket"],
       [["--tls-min-v1.3", "main.js"], {}, [{ execArgv: [] }, {}, { env: {} }], all],
-      [[off, "main.js"], { SSL_CERT_FILE: "with-another.pem" }, { execArgv: [on] }, all],
+      [[off, "main.js"], { SSL_CERT_FILE: "with-another.pem" }, { execArgv: [on] }, system],
       [[on, "main.js"], {}, { execArgv: [] }, ""],
       [[on, "main.js"], {}, [{ env: {} }, {}], all],
       [["main.js"], inEnv, { env: notInEnv }, ""],

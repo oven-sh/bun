@@ -156,6 +156,7 @@ impl ZipIndex {
             size_step: 0,
             compressed_size: entry.compressed_size(),
             offset: 0,
+            encryption: None,
         };
         let member = ZipMember {
             headers: Headers::Read(Arc::clone(&self.0), index),
@@ -559,6 +560,7 @@ pub(crate) fn create_member<'a>(
             size_step: 0,
             compressed_size: 0,
             offset: 0,
+            encryption: None,
         },
         refused: None,
         flags: 0,
@@ -589,7 +591,7 @@ impl Compressed {
 struct Reading {
     member: ZipMember,
     /// `None` when it is over.
-    reader: Guarded<Option<Box<Reader>>>,
+    reader: Guarded<Option<Box<Reader<'static>>>>,
 }
 
 impl Reading {

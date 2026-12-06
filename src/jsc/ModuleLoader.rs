@@ -104,7 +104,7 @@ bun_core::declare_linked! {
         specifier: &bun_core::String,
         referrer: &bun_core::String,
         loader: Option<bun_ast::Loader>,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         flags: FetchFlags,
     ) -> crate::CrateResult<ResolvedSource>;
     /// Defined in `bun_runtime::jsc_hooks`. `None` when the specifier is not a

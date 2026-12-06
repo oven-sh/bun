@@ -522,11 +522,12 @@ plugins = []`,
       "bunfig.toml": `[serve.static]
 plugins = ["./plugin.js"]`,
       "plugin.js": `
+import { appendFileSync } from "node:fs";
 export default {
   name: "test-plugin",
   setup(build) {
+    appendFileSync(import.meta.dir + "/setups.txt", "setup;");
     // Add a small delay to simulate plugin initialization
-    console.log("plugin setup");
     return new Promise(resolve => setTimeout(resolve, 1000));
   }
 }`,
@@ -576,13 +577,11 @@ export default {
       expect(text).toContain(`<title>${pages[i]} Page</title>`);
     });
 
-    // Make another request and verify it's fast (plugins already loaded)
-    const startTime = performance.now();
+    // Make another request and verify that the plugins are not loaded again
     const secondHomeResponse = await fetch(`http://${hostname}:${port}/ooga`);
-    const duration = performance.now() - startTime;
 
     expect(secondHomeResponse.status).toBe(200);
-    expect(duration).toBeLessThan(500); // Should be much faster than initial plugin load
+    expect(await Bun.file(join(String(dir), "setups.txt")).text()).toBe("setup;");
 
     subprocess.kill();
   });
@@ -611,9 +610,6 @@ async function waitForServer(
     cwd: dir,
     stdio: ["inherit", "inherit", "inherit"],
     ipc(message, subprocess) {
-      subprocess.send({
-        files: entryPoints,
-      });
       defer.resolve({
         subprocess,
         port: message.port,
@@ -621,6 +617,7 @@ async function waitForServer(
       });
     },
   });
+  process.send({ files: entryPoints });
   return defer.promise;
 }
 

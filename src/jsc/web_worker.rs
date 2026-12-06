@@ -521,14 +521,7 @@ impl WebWorker {
         log!("[{}] create", this_context_id);
 
         let spec_slice = specifier_str.to_utf8();
-        // The transpiler holds its address: it is neither moved nor named until the guard below has run.
-        let mut temp_log = bun_ast::Log::default();
-        let prev_log = parent.transpiler.get().log;
-        parent.transpiler.with_mut(|t| t.set_log(&raw mut temp_log));
-        // RAII: log pointer restored on every return path, before `temp_log` drops.
-        scopeguard::defer! {
-            parent.transpiler.with_mut(|t| t.set_log(prev_log));
-        }
+        let temp_log = parent.log.set_for_scope(bun_ast::Log::default());
 
         // SAFETY: caller passed valid (ptr,len) (or `(null,0)`); slice borrowed from C++.
         let preload_modules: &[BunString] =
@@ -555,7 +548,7 @@ impl WebWorker {
             *error_message = match unresolved {
                 Unresolved::Because(text) => BunString::static_(text),
                 Unresolved::Logged => {
-                    let (global, log) = (parent.global(), parent.transpiler.get().log());
+                    let (global, log) = (parent.global(), temp_log.end());
                     let out: jsc::JsResult<BunString> = (|| {
                         let out =
                             log.to_js(global, format_args!("Error resolving Worker entry point"))?;
@@ -573,6 +566,7 @@ impl WebWorker {
             // preloads dropped by RAII.
             return None;
         }
+        drop(temp_log);
 
         // The VM of the Worker is created for a program. The Worker resolves the specifier again and reports what is wrong with it.
         let specifier = spec_slice.slice();
@@ -1167,7 +1161,7 @@ impl WebWorker {
             mut env_loader,
             proxy_env_slots,
         } = init;
-        let mut log = bun_ast::Log::default();
+        let log = bun_ast::Log::default();
         let dot_slash = OnceCell::new();
 
         if !self.has_requested_terminate() {
@@ -1186,7 +1180,9 @@ impl WebWorker {
                 graph: crate::virtual_machine::standalone_module_graph(),
                 ..Default::default()
             };
-            let vm = match self.start_vm(&raw mut log, options, proxy_env_slots) {
+            // SAFETY: `shutdown` frees the VM and every value that borrows `vm.log` before `log` is dropped.
+            let log = unsafe { bun_ptr::detach_lifetime_ref(&log) };
+            let vm = match self.start_vm(log, options, proxy_env_slots) {
                 Ok(vm) => vm,
                 Err(err) => {
                     bun_core::output::panic(format_args!(
@@ -1212,7 +1208,7 @@ impl WebWorker {
     /// Phase 1: build the worker's VirtualMachine and publish `vm`.
     fn start_vm(
         &self,
-        log: *mut bun_ast::Log,
+        log: &'static bun_ast::Log,
         options: virtual_machine::Options,
         proxy_env_slots: jsc::rare_data::ProxyEnvSlots,
     ) -> crate::CrateResult<&'static VirtualMachine> {
@@ -1304,11 +1300,10 @@ impl WebWorker {
             Ok(p) => p,
             Err(unresolved) => {
                 vm.exit_handler.exit_code.set(1);
-                let vm_log = vm.log_mut().unwrap();
-                if vm_log.errors == 0
+                if !vm.log.has_errors()
                     && let Unresolved::Because(text) = unresolved
                 {
-                    vm_log.add_error(None, bun_ast::Loc::EMPTY, text);
+                    vm.log.add_error(None, bun_ast::Loc::EMPTY, text);
                 }
                 self.flush_logs(vm);
                 return;
@@ -1323,9 +1318,7 @@ impl WebWorker {
                 b"': this executable loads code from disk, so a Worker starts only at the files that the build saw a Worker start at. Pass the file to bun compile as another entry point.",
             ]
             .concat();
-            vm.log_mut()
-                .unwrap()
-                .add_error(None, bun_ast::Loc::EMPTY, message);
+            vm.log.add_error(None, bun_ast::Loc::EMPTY, message);
             self.flush_logs(vm);
             return;
         }
@@ -1362,8 +1355,10 @@ impl WebWorker {
         let promise = match vm.load_entry_point_for_web_worker(path) {
             Ok(p) => p,
             Err(_) => {
-                // process.exit() may have run during load; don't clobber its code.
-                if !self.exit_called.load(Ordering::Relaxed) {
+                // process.exit() or the listeners of 'exit' may have run during load; don't clobber their code.
+                if !self.exit_called.load(Ordering::Relaxed)
+                    && vm.unhandled_error_counter.get() == 0
+                {
                     vm.exit_handler.exit_code.set(1);
                 }
                 self.flush_logs(vm);
@@ -1562,13 +1557,12 @@ impl WebWorker {
     /// object would run into the pending termination.
     fn flush_logs(&self, vm: &VirtualMachine) {
         jsc::mark_binding();
-        let vm_log = vm.log_ref().unwrap();
-        if vm_log.msgs.is_empty() || !vm.script_allowed() {
+        if vm.log.msgs.is_empty() || !vm.script_allowed() {
             return;
         }
         let global = vm.global();
         let result: jsc::JsResult<(JSValue, BunString)> = (|| {
-            let err = vm_log.to_js(global, format_args!("Error in worker"))?;
+            let err = vm.log.to_js(global, format_args!("Error in worker"))?;
             let str = err.to_bun_string(global)?;
             Ok((err, str))
         })();
@@ -1663,15 +1657,13 @@ fn on_unhandled_rejection(
         return;
     }
 
-    if vm.exit_handler.exit_code.get() == 0 {
-        vm.exit_handler.exit_code.set(1);
-    }
+    vm.exit_handler.exit_code.set(1);
 
     // The realm that raised the error may be a node:vm context.
     let global_object = vm.global();
 
-    let mut error_instance = error_instance_or_exception
-        .to_error()
+    let mut error_instance = (vm.unreported_throw_of_entry_point(error_instance_or_exception))
+        .or_else(|| error_instance_or_exception.to_error())
         .unwrap_or(error_instance_or_exception);
 
     // A parse failure rejects with a BuildMessage, which doesn't survive structured
@@ -1719,12 +1711,8 @@ fn resolve_entry_point_specifier_quietly<'s>(
     str: &'s [u8],
     dot_slash: &'s OnceCell<Vec<u8>>,
 ) -> Option<&'s [u8]> {
-    let mut log = bun_ast::Log::default();
-    let log_before = parent.transpiler.get().log;
-    parent.transpiler.with_mut(|t| t.set_log(&raw mut log));
-    let path = resolve_entry_point_specifier(parent, str, dot_slash).ok();
-    parent.transpiler.with_mut(|t| t.set_log(log_before));
-    path
+    let _unread_log = parent.log.set_for_scope(bun_ast::Log::default());
+    resolve_entry_point_specifier(parent, str, dot_slash).ok()
 }
 
 /// Why [`resolve_entry_point_specifier`] has no path.
@@ -1828,16 +1816,9 @@ fn resolve_entry_point_specifier<'s>(
     }
 
     let transpiler = parent.transpiler.as_ptr();
-    let said_before = {
-        // SAFETY: `parent` is this thread's VM, and only its own
-        // thread mutates its `transpiler` and the log that it writes to. No two
-        // references to the log overlap: this one ends with the block,
-        // `resolve_entry_point` makes its own where it fails, and the one in the
-        // `Err` arm is made when that call has returned.
-        let log = unsafe { &*(*transpiler).log };
-        (log.msgs.len(), log.errors)
-    };
-    // SAFETY: as above.
+    let log = parent.log;
+    let said_before = (log.msgs.len(), log.errors.get());
+    // SAFETY: `parent` is this thread's VM, and only its own thread mutates its `transpiler`.
     let resolved_entry_point = match unsafe { (*transpiler).resolve_entry_point(str, dot_slash) } {
         Ok(resolved) => resolved,
         Err(error) => {
@@ -1845,10 +1826,8 @@ fn resolve_entry_point_specifier<'s>(
                 .filter(|_| crate::compiled_program::program_of_executable().is_some())
                 .and_then(|graph| str.strip_prefix(graph.base_public_path_with_default_suffix()));
             if let Some(below_root) = below_root {
-                // SAFETY: as above.
-                let log = unsafe { &mut *(*transpiler).log };
                 log.msgs.truncate(said_before.0);
-                log.errors = said_before.1;
+                log.errors.set(said_before.1);
                 log.add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,

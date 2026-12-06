@@ -233,9 +233,11 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
     ["process.exit()", "process.exit(7)", 7],
     ["an uncaught exception", "throw new Error('expected')", 1],
   ])("after %s", (_, exitScript, expectedExitCode) => {
-    test.each(resources)("%s", async (name, openScript) => {
-      using dir = tempDir("worker-handles", {
-        "worker.js": `
+    test.each(resources)(
+      "%s",
+      async (name, openScript) => {
+        using dir = tempDir("worker-handles", {
+          "worker.js": `
           ${prelude}
           (async () => {
             ${openScript};
@@ -244,7 +246,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
             parentPort.on("message", () => {});
           })();
         `,
-        "main.js": `
+          "main.js": `
           const { Worker } = require("worker_threads");
           const { once } = require("events");
           const net = require("net");
@@ -295,32 +297,34 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
             const before = countHandles();
             for (let i = 0; i < 6; i++) await round();
             // Each of the two pool threads keeps a Thread and an Event from its first call to Winsock, and an Event
-            // from its first read. The collector of this thread starts when it is needed.
+            // from its first read. The threads of the engine start when they are needed, and end after 10 s without work.
             const allowed = { Thread: 3, Event: 4 };
             const leaks = () =>
               Object.entries(countHandles())
                 .map(([name, count]) => [name, count - (before[name] ?? 0)])
                 .filter(([name, growth]) => growth > (allowed[name] ?? 0));
             // Handles in use by another thread are closed when its task finishes.
-            for (const deadline = Date.now() + ${isCI ? 20_000 : 2000}; leaks().length && Date.now() < deadline; ) await Bun.sleep(5);
+            for (const deadline = Date.now() + 20_000; leaks().length && Date.now() < deadline; ) await Bun.sleep(5);
             console.log(JSON.stringify({ exitCodes: [...new Set(exitCodes)], counted: before.File > 0, leaks: leaks() }));
             server.close();
           })();
         `,
-      });
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), join(String(dir), "main.js")],
-        // The console host inherits it, and on Windows Server 2019 can stay after its terminal is closed.
-        cwd: name === "subprocess in a terminal" ? import.meta.dir : String(dir),
-        // Few threads that start on their own: they hold handles too.
-        env: { ...bunEnv, UV_THREADPOOL_SIZE: "2", BUN_JSC_useConcurrentJIT: "0", BUN_JSC_numberOfGCMarkers: "1" },
-        stdin: "pipe",
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-      expect(JSON.parse(stdout)).toEqual({ exitCodes: [expectedExitCode], counted: true, leaks: [] });
-    });
+        });
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), join(String(dir), "main.js")],
+          // The console host inherits it, and on Windows Server 2019 can stay after its terminal is closed.
+          cwd: name === "subprocess in a terminal" ? import.meta.dir : String(dir),
+          // Fewer pool threads than rounds: they hold handles too.
+          env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+        expect(JSON.parse(stdout)).toEqual({ exitCodes: [expectedExitCode], counted: true, leaks: [] });
+      },
+      isCI ? undefined : 30_000,
+    );
   });
 });

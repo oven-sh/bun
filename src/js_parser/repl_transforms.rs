@@ -16,7 +16,7 @@ use bun_ast::{B, Binding, E, Expr, ExprNodeList, G, S, Stmt};
 
 use crate::p::P;
 
-impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
+impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
     /// Apply REPL-mode transforms to the AST.
     /// This transforms code for interactive evaluation:
     /// - Wraps the last expression in { value: expr } for result capture
@@ -158,12 +158,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
 
                         // Add this.funcName = funcName assignment
                         let this_expr = self.new_expr(E::This {}, stmt.loc);
-                        // `original_name` is an arena-owned `StoreStr` valid for 'a; `.slice()`
-                        // detaches the borrow from `self.symbols` so the &mut self calls below
-                        // don't conflict.
-                        let name_str: &[u8] = self.symbols[name_ref.inner_index() as usize]
-                            .original_name
-                            .slice();
+                        let name_str = self.symbols[name_ref.inner_index() as usize].original_name;
                         let this_dot = self.new_expr(
                             E::Dot {
                                 target: this_expr,

@@ -7487,6 +7487,11 @@ impl NodeFS {
                 // below sets the final size. O_APPEND writes at EOF, so it keeps it.
                 let mut flags = args.flag.as_int();
                 if (flags & sys::O::APPEND) == 0 {
+                    // Without O_TRUNC, Windows opens a directory for writing.
+                    #[cfg(windows)]
+                    if (flags & (sys::O::TRUNC | sys::O::EXCL)) == sys::O::TRUNC {
+                        flags |= sys::windows_format::open_flags::NON_DIRECTORY;
+                    }
                     flags &= !sys::O::TRUNC;
                 }
                 match sys::openat(args.dirfd, path, flags, args.mode) {
@@ -7570,19 +7575,11 @@ impl NodeFS {
         // O_TRUNC): `r+` & co. overwrite in place, and Node never resizes a
         // descriptor it was handed.
         if (args.flag.as_int() & sys::O::TRUNC) != 0
-            && let PathOrFileDescriptor::Path(path) = &args.file
+            && matches!(args.file, PathOrFileDescriptor::Path(_))
         {
             // If this errors, we silently ignore it.
             // Not all files are seekable (and thus, not all files can be truncated).
-            let resized = sys::ftruncate(file.fd(), (written as u64 & ((1u64 << 63) - 1)) as i64);
-            // Without O_TRUNC, Windows opens a directory for writing.
-            if cfg!(windows)
-                && resized.is_err()
-                && sys::fstat(file.fd()).is_ok_and(|stat| sys::S::ISDIR(stat.st_mode as _))
-            {
-                let error = sys::Error::from_code(E::EISDIR, sys::Tag::open);
-                return Err(error.with_path(path.slice()));
-            }
+            let _ = sys::ftruncate(file.fd(), (written as u64 & ((1u64 << 63) - 1)) as i64);
         }
 
         if let Some(err) = write_err {

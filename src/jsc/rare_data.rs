@@ -5,7 +5,6 @@ use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::bindgen::JsHeap;
-use crate::node_path::PathOrFileDescriptor;
 use crate::spawn_sync_event_loop::SpawnSyncEventLoop;
 use crate::strong::Optional as Strong;
 use crate::virtual_machine::VirtualMachine;
@@ -881,12 +880,7 @@ impl RareData {
                 Stdio::StdErr => Output::stderr_descriptor_type() == terminal,
             };
             let store = RefPtr::new(Store::new(
-                Data::File(File {
-                    pathlike: PathOrFileDescriptor::Fd(fd),
-                    is_atty: Some(is_atty),
-                    mode,
-                    ..Default::default()
-                }),
+                Data::File(File::init_stdio(fd, is_atty, mode)),
                 bun_http_types::MimeType::NONE,
             ));
             StdioStore { store, mode }
@@ -947,7 +941,10 @@ pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
 }
 
 #[cold]
+#[inline(never)]
 pub(crate) fn default_ca_of_worker(uses_system: bool) -> Box<[Box<[u8]>]> {
+    bun_removable_features::removable_definition!(Tls, default_ca_of_worker);
+    bun_removable_features::removable_definition!(HttpClient, default_ca_of_worker);
     unsafe extern "C" {
         fn Bun__forEachDefaultCA(
             uses_system: bool,

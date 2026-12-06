@@ -2863,7 +2863,8 @@ function getCombinedPath(execPath: string): string {
 /** Node's checkout has no package.json above its tests. */
 function copyOutOfRepository(testPath: string): string {
   const suite = dirname(dirname(testPath));
-  const copy = join(ownTemporaryFolder(mkdtempSync(join(tmpdir(), "bun-node-checkout-"))), "test");
+  // cmd.exe spells its working directory as the disk does, which %TEMP% need not.
+  const copy = join(realpathSync.native(ownTemporaryFolder(mkdtempSync(join(tmpdir(), "bun-node-checkout-")))), "test");
   for (const path of ["common", "fixtures/run-script", relative(suite, testPath)]) {
     cpSync(join(suite, path), join(copy, path), { recursive: true });
   }

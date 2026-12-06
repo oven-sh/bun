@@ -214,6 +214,10 @@ macro_rules! impl_variant_dispatch {
                 match *self { $( $Enum::$Var(v) => Colorspace::components(&v), )+ }
             }
             #[inline]
+            fn channel_kinds(&self) -> [ChannelKind; 3] {
+                match *self { $( $Enum::$Var(_) => <$Payload>::CHANNEL_KINDS, )+ }
+            }
+            #[inline]
             pub fn css_name(&self) -> &'static str {
                 match *self { $( $Enum::$Var(_) => $name, )+ }
             }
@@ -481,7 +485,7 @@ impl CssColor {
             CssColor::Predefined(predefined) => write_predefined(predefined, dest),
             CssColor::Float(float) => {
                 // Serialize as hex.
-                let srgb = SRGB::from_float_color(float);
+                let srgb = SRGB::from_float_color(float).resolve_missing();
                 let as_css_color = srgb.into_css_color();
                 as_css_color.to_css(dest)
                 // `as_css_color` drops here.
@@ -533,7 +537,7 @@ impl CssColor {
 
     /// Project this color into the given fallback colorspace.
     pub(crate) fn get_fallback(&self, _arena: &Arena, kind: ColorFallbackKind) -> CssColor {
-        if matches!(self, CssColor::Rgba(_)) {
+        if matches!(self, CssColor::Rgba(_) | CssColor::Float(_)) {
             return self.clone();
         }
         let converted = match kind.bits() {
@@ -744,6 +748,30 @@ impl CssColor {
         T::try_from_css_color(self)
     }
 
+    /// Converts to `T`, where a channel is missing if its analog in this color is.
+    /// https://drafts.csswg.org/css-color-4/#interpolation-missing
+    fn to_interpolation_space<T: Colorspace + ColorGamut>(&self, clip: bool) -> Option<T> {
+        let mut converted = self.to_space::<T>(clip)?;
+        let (kinds, (a, b, c, alpha)) = match self {
+            CssColor::Lab(color) => (color.channel_kinds(), color.components()),
+            CssColor::Predefined(color) => (color.channel_kinds(), color.components()),
+            CssColor::Float(color) => (color.channel_kinds(), color.components()),
+            _ => return Some(converted),
+        };
+
+        let (x, y, z, converted_alpha) = converted.components_mut();
+        for (channel, kind) in [x, y, z].into_iter().zip(T::CHANNEL_KINDS) {
+            let mut source = kinds.into_iter().zip([a, b, c]);
+            if source.any(|(source_kind, value)| source_kind == kind && value.is_nan()) {
+                *channel = f32::NAN;
+            }
+        }
+        if alpha.is_nan() {
+            *converted_alpha = f32::NAN;
+        }
+        Some(converted)
+    }
+
     /// Mixes this color with another color, including the specified amount of each.
     /// Implemented according to the [`color-mix()`](https://www.w3.org/TR/css-color-5/#color-mix) function.
     // PERF: these little allocations feel bad
@@ -793,8 +821,8 @@ impl CssColor {
 
         // https://drafts.csswg.org/css-color-5/#color-mix-result
         // An operand stored as `T` is not converted (`From<T> for T`), so it is mixed as written.
-        let mut first_color = self.to_space::<T>(clip)?;
-        let mut second_color = other.to_space::<T>(clip)?;
+        let mut first_color = self.to_interpolation_space::<T>(clip)?;
+        let mut second_color = other.to_interpolation_space::<T>(clip)?;
 
         // https://drafts.csswg.org/css-color-4/#interpolation-missing
         first_color.fill_missing_components(&second_color);
@@ -943,11 +971,27 @@ impl ColorFallbackKind {
 // Colorspace traits
 // ──────────────────────────────────────────────────────────────────────────
 
+/// Channels of one kind are [analogous](https://drafts.csswg.org/css-color-4/#analogous-components).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ChannelKind {
+    Red,
+    Green,
+    Blue,
+    Lightness,
+    Colorfulness,
+    Hue,
+    OpponentA,
+    OpponentB,
+    Whiteness,
+    Blackness,
+}
+
 /// Trait every colorspace implements. The
 /// first three struct fields plus `alpha` are exposed by index.
 pub trait Colorspace: Copy + Sized + FromAnyColorspace {
     const CHANNEL_NAMES: (&'static [u8], &'static [u8], &'static [u8]);
     const CHANNEL_TYPES: (ChannelType, ChannelType, ChannelType);
+    const CHANNEL_KINDS: [ChannelKind; 3];
 
     fn components(&self) -> (f32, f32, f32, f32);
     fn components_mut(&mut self) -> (&mut f32, &mut f32, &mut f32, &mut f32);
@@ -957,6 +1001,11 @@ pub trait Colorspace: Copy + Sized + FromAnyColorspace {
     }
     fn types(&self) -> (ChannelType, ChannelType, ChannelType) {
         Self::CHANNEL_TYPES
+    }
+
+    fn has_missing(&self) -> bool {
+        let (a, b, c, alpha) = self.components();
+        a.is_nan() || b.is_nan() || c.is_nan() || alpha.is_nan()
     }
 
     fn resolve_missing(&self) -> Self {
@@ -1108,21 +1157,11 @@ pub(crate) fn parse_color_function<'bump>(
             LABColor::Oklch(OKLCH { l, c, h, alpha })
         }),
         b"color" => parse_predefined(input, &mut parser),
-        b"hsl" | b"hsla" => parse_hsl_hwb::<HSL>(input, &mut parser, true, |h, s, l, a| {
-            let hsl = HSL { h, s, l, alpha: a };
-            if !h.is_nan() && !s.is_nan() && !l.is_nan() && !a.is_nan() {
-                CssColor::Rgba(RGBA::from(hsl))
-            } else {
-                CssColor::Float(Box::new(FloatColor::Hsl(hsl)))
-            }
+        b"hsl" | b"hsla" => parse_hsl_hwb::<HSL>(input, &mut parser, true, |h, s, l, alpha| {
+            HSL { h, s, l, alpha }.into_css_color()
         }),
-        b"hwb" => parse_hsl_hwb::<HWB>(input, &mut parser, false, |h, w, b, a| {
-            let hwb = HWB { h, w, b, alpha: a };
-            if !h.is_nan() && !w.is_nan() && !b.is_nan() && !a.is_nan() {
-                CssColor::Rgba(RGBA::from(hwb))
-            } else {
-                CssColor::Float(Box::new(FloatColor::Hwb(hwb)))
-            }
+        b"hwb" => parse_hsl_hwb::<HWB>(input, &mut parser, false, |h, w, b, alpha| {
+            HWB { h, w, b, alpha }.into_css_color()
         }),
         b"rgb" | b"rgba" => parse_rgb(input, &mut parser),
         b"color-mix" => input.parse_nested_block(parse_color_mix),
@@ -1332,13 +1371,7 @@ pub(crate) fn parse_lch<'bump, T: Colorspace + ColorGamut>(
         parser.parse_relative::<T, CssColor, _>(i, |i, p| {
             if let Some(from) = &mut p.from {
                 from.scale.0 = l_basis;
-
-                // Relative angles should be normalized.
-                // https://www.w3.org/TR/css-color-5/#relative-LCH
-                from.components.2 = from.components.2.rem_euclid(360.0);
-                if from.components.2 < 0.0 {
-                    from.components.2 += 360.0;
-                }
+                constrain_hue(&mut from.components.2);
             }
 
             let l = p.parse_number_or_percentage(i)?.unit_value(l_basis);
@@ -1383,6 +1416,7 @@ pub(crate) fn parse_hsl_hwb_components<'bump>(
 ) -> CssResult<'bump, (f32, f32, f32, bool)> {
     if let Some(from) = &mut parser.from {
         from.scale = (1.0, 100.0, 100.0);
+        constrain_hue(&mut from.components.0);
     }
 
     let h = parse_angle_or_number(input, parser)?;
@@ -1420,11 +1454,15 @@ pub(crate) fn parse_angle_or_number<'bump>(
     input: &mut css::Parser<'_, 'bump>,
     parser: &ComponentParser,
 ) -> CssResult<'bump, f32> {
-    let result = parser.parse_angle_or_number(input)?;
-    Ok(match result {
+    if parser.parse_none(input) {
+        return Ok(f32::NAN);
+    }
+    let hue = match parser.parse_angle_or_number(input)? {
         css::color::AngleOrNumber::Number { value } => value,
         css::color::AngleOrNumber::Angle { degrees } => degrees,
-    })
+    };
+    // https://drafts.csswg.org/css-color-4/#example-hue-normalization
+    Ok(if hue.is_finite() { hue } else { 0.0 })
 }
 
 fn parse_rgb<'bump>(
@@ -1502,6 +1540,7 @@ macro_rules! define_colorspace {
         $(#[$meta:meta])*
         $name:ident { $a:ident, $b:ident, $c:ident }
         types = ($ta:expr, $tb:expr, $tc:expr);
+        kinds = ($ka:ident, $kb:ident, $kc:ident);
         gamut = $gamut:ident;
         premultiply = $pre:ident;
         into_css = $into_css:expr;
@@ -1528,6 +1567,8 @@ macro_rules! define_colorspace {
             const CHANNEL_NAMES: (&'static [u8], &'static [u8], &'static [u8]) =
                 (stringify!($a).as_bytes(), stringify!($b).as_bytes(), stringify!($c).as_bytes());
             const CHANNEL_TYPES: (ChannelType, ChannelType, ChannelType) = ($ta, $tb, $tc);
+            const CHANNEL_KINDS: [ChannelKind; 3] =
+                [ChannelKind::$ka, ChannelKind::$kb, ChannelKind::$kc];
 
             #[inline]
             fn components(&self) -> (f32, f32, f32, f32) {
@@ -1659,6 +1700,7 @@ define_colorspace! {
     /// A color in the [CIE Lab](https://www.w3.org/TR/css-color-4/#cie-lab) color space.
     LAB { l, a, b }
     types = (CT_PCT, CT_NUM, CT_NUM);
+    kinds = (Lightness, OpponentA, OpponentB);
     gamut = unbounded;
     premultiply = rectangular;
     into_css = |c: &LAB| CssColor::Lab(Box::new(LABColor::Lab(*c)));
@@ -1668,15 +1710,18 @@ define_colorspace! {
     /// A color in the [`sRGB`](https://www.w3.org/TR/css-color-4/#predefined-sRGB) color space.
     SRGB { r, g, b }
     types = (CT_PCT, CT_PCT, CT_PCT);
+    kinds = (Red, Green, Blue);
     gamut = bounded;
     premultiply = rectangular;
     into_css = |srgb: &SRGB| {
-        if srgb.is_nearly_in_gamut() {
+        if !srgb.is_nearly_in_gamut() {
+            CssColor::Predefined(Box::new(PredefinedColor::Srgb(*srgb)))
+        } else if srgb.has_missing() {
+            CssColor::Float(Box::new(FloatColor::Rgb(*srgb)))
+        } else {
             // Serializes through 8-bit RGBA, matching upstream lightningcss
             // (`color(srgb, ...)` would be more precise but would change output).
             CssColor::Rgba(RGBA::from(*srgb))
-        } else {
-            CssColor::Predefined(Box::new(PredefinedColor::Srgb(*srgb)))
         }
     };
 }
@@ -1696,24 +1741,39 @@ define_colorspace! {
     /// A color in the [`hsl`](https://www.w3.org/TR/css-color-4/#the-hsl-notation) color space.
     HSL { h, s, l }
     types = (CT_ANG, CT_PCT, CT_PCT);
+    kinds = (Hue, Colorfulness, Lightness);
     gamut = hsl_hwb;
     premultiply = polar;
-    into_css = |c: &HSL| CssColor::Rgba(RGBA::from(*c));
+    into_css = |c: &HSL| {
+        if c.has_missing() {
+            CssColor::Float(Box::new(FloatColor::Hsl(*c)))
+        } else {
+            CssColor::Rgba(RGBA::from(*c))
+        }
+    };
 }
 
 define_colorspace! {
     /// A color in the [`hwb`](https://www.w3.org/TR/css-color-4/#the-hwb-notation) color space.
     HWB { h, w, b }
     types = (CT_ANG, CT_PCT, CT_PCT);
+    kinds = (Hue, Whiteness, Blackness);
     gamut = hsl_hwb;
     premultiply = polar;
-    into_css = |c: &HWB| CssColor::Rgba(RGBA::from(*c));
+    into_css = |c: &HWB| {
+        if c.has_missing() {
+            CssColor::Float(Box::new(FloatColor::Hwb(*c)))
+        } else {
+            CssColor::Rgba(RGBA::from(*c))
+        }
+    };
 }
 
 define_colorspace! {
     /// A color in the [`sRGB-linear`](https://www.w3.org/TR/css-color-4/#predefined-sRGB-linear) color space.
     SRGBLinear { r, g, b }
     types = (CT_PCT, CT_PCT, CT_PCT);
+    kinds = (Red, Green, Blue);
     gamut = bounded;
     premultiply = rectangular;
     into_css = |c: &SRGBLinear| CssColor::Predefined(Box::new(PredefinedColor::SrgbLinear(*c)));
@@ -1723,6 +1783,7 @@ define_colorspace! {
     /// A color in the [`display-p3`](https://www.w3.org/TR/css-color-4/#predefined-display-p3) color space.
     P3 { r, g, b }
     types = (CT_PCT, CT_PCT, CT_PCT);
+    kinds = (Red, Green, Blue);
     gamut = bounded;
     premultiply = none;
     into_css = |c: &P3| CssColor::Predefined(Box::new(PredefinedColor::DisplayP3(*c)));
@@ -1732,6 +1793,7 @@ define_colorspace! {
     /// A color in the [`a98-rgb`](https://www.w3.org/TR/css-color-4/#predefined-a98-rgb) color space.
     A98 { r, g, b }
     types = (CT_PCT, CT_PCT, CT_PCT);
+    kinds = (Red, Green, Blue);
     gamut = bounded;
     premultiply = none;
     into_css = |c: &A98| CssColor::Predefined(Box::new(PredefinedColor::A98(*c)));
@@ -1741,6 +1803,7 @@ define_colorspace! {
     /// A color in the [`prophoto-rgb`](https://www.w3.org/TR/css-color-4/#predefined-prophoto-rgb) color space.
     ProPhoto { r, g, b }
     types = (CT_PCT, CT_PCT, CT_PCT);
+    kinds = (Red, Green, Blue);
     gamut = bounded;
     premultiply = none;
     into_css = |c: &ProPhoto| CssColor::Predefined(Box::new(PredefinedColor::Prophoto(*c)));
@@ -1750,6 +1813,7 @@ define_colorspace! {
     /// A color in the [`rec2020`](https://www.w3.org/TR/css-color-4/#predefined-rec2020) color space.
     Rec2020 { r, g, b }
     types = (CT_PCT, CT_PCT, CT_PCT);
+    kinds = (Red, Green, Blue);
     gamut = bounded;
     premultiply = none;
     into_css = |c: &Rec2020| CssColor::Predefined(Box::new(PredefinedColor::Rec2020(*c)));
@@ -1759,6 +1823,7 @@ define_colorspace! {
     /// A color in the [`xyz-d50`](https://www.w3.org/TR/css-color-4/#predefined-xyz) color space.
     XYZd50 { x, y, z }
     types = (CT_PCT, CT_PCT, CT_PCT);
+    kinds = (Red, Green, Blue);
     gamut = unbounded;
     premultiply = rectangular;
     into_css = |c: &XYZd50| CssColor::Predefined(Box::new(PredefinedColor::XyzD50(*c)));
@@ -1768,6 +1833,7 @@ define_colorspace! {
     /// A color in the [`xyz-d65`](https://www.w3.org/TR/css-color-4/#predefined-xyz) color space.
     XYZd65 { x, y, z }
     types = (CT_PCT, CT_PCT, CT_PCT);
+    kinds = (Red, Green, Blue);
     gamut = unbounded;
     premultiply = rectangular;
     into_css = |c: &XYZd65| CssColor::Predefined(Box::new(PredefinedColor::XyzD65(*c)));
@@ -1777,6 +1843,7 @@ define_colorspace! {
     /// A color in the [CIE LCH](https://www.w3.org/TR/css-color-4/#cie-lab) color space.
     LCH { l, c, h }
     types = (CT_PCT, CT_NUM, CT_ANG);
+    kinds = (Lightness, Colorfulness, Hue);
     gamut = unbounded;
     premultiply = polar_hue_last;
     into_css = |c: &LCH| CssColor::Lab(Box::new(LABColor::Lch(*c)));
@@ -1786,6 +1853,7 @@ define_colorspace! {
     /// A color in the [OKLab](https://www.w3.org/TR/css-color-4/#ok-lab) color space.
     OKLAB { l, a, b }
     types = (CT_PCT, CT_NUM, CT_NUM);
+    kinds = (Lightness, OpponentA, OpponentB);
     gamut = unbounded;
     premultiply = rectangular;
     into_css = |c: &OKLAB| CssColor::Lab(Box::new(LABColor::Oklab(*c)));
@@ -1795,6 +1863,7 @@ define_colorspace! {
     /// A color in the [OKLCH](https://www.w3.org/TR/css-color-4/#ok-lab) color space.
     OKLCH { l, c, h }
     types = (CT_PCT, CT_NUM, CT_ANG);
+    kinds = (Lightness, Colorfulness, Hue);
     gamut = unbounded;
     premultiply = polar_hue_last;
     into_css = |c: &OKLCH| CssColor::Lab(Box::new(LABColor::Oklch(*c)));
@@ -1880,6 +1949,13 @@ impl ComponentParser {
         Ok(value.clamp(0.0, 1.0))
     }
 
+    fn parse_none(&self, input: &mut css::Parser) -> bool {
+        self.allow_none
+            && input
+                .try_parse(|i| i.expect_ident_matching(b"none"))
+                .is_ok()
+    }
+
     fn parse_number_or_percentage<'bump>(
         &self,
         input: &mut css::Parser<'_, 'bump>,
@@ -1893,13 +1969,14 @@ impl ComponentParser {
         }
 
         if let Ok(value) = input.try_parse(CSSNumberFns::parse) {
-            Ok(NumberOrPercentage::Number { value })
+            Ok(NumberOrPercentage::Number {
+                value: nan_as_zero(value),
+            })
         } else if let Ok(value) = input.try_parse(Percentage::parse) {
             Ok(NumberOrPercentage::Percentage {
-                unit_value: value.v,
+                unit_value: nan_as_zero(value.v),
             })
-        } else if self.allow_none {
-            input.expect_ident_matching(b"none")?;
+        } else if self.parse_none(input) {
             Ok(NumberOrPercentage::Number { value: f32::NAN })
         } else {
             Err(input.new_custom_error(css::ParserError::invalid_value))
@@ -1924,9 +2001,6 @@ impl ComponentParser {
             })
         } else if let Ok(value) = input.try_parse(CSSNumberFns::parse) {
             Ok(css::color::AngleOrNumber::Number { value })
-        } else if self.allow_none {
-            input.expect_ident_matching(b"none")?;
-            Ok(css::color::AngleOrNumber::Number { value: f32::NAN })
         } else {
             Err(input.new_custom_error(css::ParserError::invalid_value))
         }
@@ -1934,9 +2008,8 @@ impl ComponentParser {
 
     fn parse_percentage<'bump>(&self, input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, f32> {
         if let Ok(val) = input.try_parse(Percentage::parse) {
-            Ok(val.v)
-        } else if self.allow_none {
-            input.expect_ident_matching(b"none")?;
+            Ok(nan_as_zero(val.v))
+        } else if self.parse_none(input) {
             Ok(f32::NAN)
         } else {
             Err(input.new_custom_error(css::ParserError::invalid_value))
@@ -1945,14 +2018,19 @@ impl ComponentParser {
 
     fn parse_number<'bump>(&self, input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, f32> {
         if let Ok(val) = input.try_parse(CSSNumberFns::parse) {
-            Ok(val)
-        } else if self.allow_none {
-            input.expect_ident_matching(b"none")?;
+            Ok(nan_as_zero(val))
+        } else if self.parse_none(input) {
             Ok(f32::NAN)
         } else {
             Err(input.new_custom_error(css::ParserError::invalid_value))
         }
     }
+}
+
+/// A channel holds `none` as NaN. The NaN of a `calc()` is 0:
+/// https://drafts.csswg.org/css-values-4/#calc-ieee
+fn nan_as_zero(value: f32) -> f32 {
+    if value.is_nan() { 0.0 } else { value }
 }
 
 /// Helper trait so `parse_from` can build a light-dark wrapper for the result
@@ -2071,7 +2149,9 @@ impl RelativeComponentParser {
         if let Ok(value) =
             input.try_parse(|i| RelativeComponentParser::parse_calc(i, this, allowed))
         {
-            return Ok(NumberOrPercentage::Number { value });
+            return Ok(NumberOrPercentage::Number {
+                value: nan_as_zero(value),
+            });
         }
 
         // A keyword as a percentage, `calc(l + 15%)`, which browsers reject.
@@ -2085,7 +2165,7 @@ impl RelativeComponentParser {
             }
         }) {
             return Ok(NumberOrPercentage::Percentage {
-                unit_value: value.v,
+                unit_value: nan_as_zero(value.v),
             });
         }
 
@@ -2379,22 +2459,35 @@ pub enum HueInterpolationMethod {
     Increasing,
     /// Angles are adjusted so that θ₂ - θ₁ ∈ (-360, 0].
     Decreasing,
-    /// No fixup is performed. Angles are interpolated in the same way as every other component.
-    Specified,
+}
+
+/// Constrains a hue to [0, 360) and bounds the rounding error: as an f32, 370.1 gives 10.100006.
+fn constrain_hue(hue: &mut f32) -> f32 {
+    if (0.0..360.0).contains(hue) {
+        return 0.0;
+    }
+    const MAX_ERROR: f32 = 0.001;
+    let error = (hue.abs().max(360.0) * 2.0 * f32::EPSILON).min(MAX_ERROR);
+    // `rem_euclid` rounds a hue just below 0 up to 360.
+    *hue = hue.rem_euclid(360.0) % 360.0;
+    error
 }
 
 impl HueInterpolationMethod {
     fn interpolate(self, a: &mut f32, b: &mut f32) {
         // https://drafts.csswg.org/css-color/#hue-interpolation
-        if self == HueInterpolationMethod::Specified {
-            *a = ((*a).rem_euclid(360.0) + 360.0).rem_euclid(360.0);
-            *b = ((*b).rem_euclid(360.0) + 360.0).rem_euclid(360.0);
+        let error = constrain_hue(a).max(constrain_hue(b));
+        let mut delta = *b - *a;
+        // Each fixup changes direction at a multiple of 180, and 10.1 and 370.1 are one hue.
+        let nearest_half_turn = (delta / 180.0).round() * 180.0;
+        if (delta - nearest_half_turn).abs() < error {
+            delta = nearest_half_turn % 360.0;
+            *b = *a + delta;
         }
 
         match self {
             HueInterpolationMethod::Shorter => {
                 // https://www.w3.org/TR/css-color-4/#hue-shorter
-                let delta = *b - *a;
                 if delta > 180.0 {
                     *a += 360.0;
                 } else if delta < -180.0 {
@@ -2403,7 +2496,6 @@ impl HueInterpolationMethod {
             }
             HueInterpolationMethod::Longer => {
                 // https://www.w3.org/TR/css-color-4/#hue-longer
-                let delta = *b - *a;
                 if 0.0 < delta && delta < 180.0 {
                     *a += 360.0;
                 } else if -180.0 < delta && delta <= 0.0 {
@@ -2411,18 +2503,17 @@ impl HueInterpolationMethod {
                 }
             }
             HueInterpolationMethod::Increasing => {
-                // https://www.w3.org/TR/css-color-4/#hue-decreasing
-                if *b < *a {
+                // https://www.w3.org/TR/css-color-4/#hue-increasing
+                if delta < 0.0 {
                     *b += 360.0;
                 }
             }
             HueInterpolationMethod::Decreasing => {
                 // https://www.w3.org/TR/css-color-4/#hue-decreasing
-                if *a < *b {
+                if delta > 0.0 {
                     *a += 360.0;
                 }
             }
-            HueInterpolationMethod::Specified => {}
         }
     }
 }

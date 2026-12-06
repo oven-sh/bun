@@ -5618,6 +5618,11 @@ pub(crate) fn open_file_at_windows_nt_path(
                 }
                 Ok(file.into_raw())
             }
+            Err(w::NTSTATUS::FILE_IS_A_DIRECTORY)
+                if (options.options & w::FILE_NON_DIRECTORY_FILE) != 0 =>
+            {
+                Err(Error::from_code(E::EISDIR, Tag::open))
+            }
             // See `open_dir_at_windows_nt_path`: Rtl mapping, not the curated table.
             Err(rc) => Err(Error::from_win32(
                 windows::Win32Error::from_nt_status(rc),
@@ -5766,6 +5771,9 @@ fn openat_windows_impl(dir: Fd, norm: &bun_core::WStr, flags: i32, perm: Mode) -
     let mut opts: u32 = w::FILE_SYNCHRONOUS_IO_NONALERT | caching;
     if (flags & O::NOFOLLOW) != 0 {
         opts |= w::FILE_OPEN_REPARSE_POINT;
+    }
+    if (flags & open_flags::NON_DIRECTORY) != 0 {
+        opts |= w::FILE_NON_DIRECTORY_FILE;
     }
     let is_shared = flags & open_flags::EXCLUSIVE_LOCK == 0;
 

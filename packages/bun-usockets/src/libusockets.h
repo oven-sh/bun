@@ -184,6 +184,7 @@ struct us_udp_packet_buffer_t;
  * SSL_CTX` / `typedef struct ssl_st SSL`. */
 struct ssl_ctx_st;
 struct ssl_st;
+struct x509_st;
 
 /* Public interface for UDP sockets */
 
@@ -449,7 +450,9 @@ enum {
 void us_ssl_enable_trace(struct ssl_st *ssl);
 void us_ssl_enable_tls_callbacks(struct ssl_st *ssl, int sessions, int ocsp, int psk);
 int us_ssl_answer_tls_callback(struct ssl_st *ssl, int kind, const unsigned char *data, size_t length);
-/* node:tls setKeyCert() on a server: gives this connection `ctx`'s certificate, key and CAs, with `sid_ctx` as its session
+/* The local certificate, borrowed: of several, the one the handshake selected, like OpenSSL's SSL_get_certificate. */
+struct x509_st *us_ssl_get_certificate(struct ssl_st *ssl);
+/* node:tls setKeyCert() on a server: gives this connection `ctx`'s certificates, keys and CAs, with `sid_ctx` as its session
  * id context. A context that SNI selects later replaces them. Returns 0 if `ctx` has no certificate. */
 int us_ssl_set_key_cert(struct ssl_st *ssl, struct ssl_ctx_st *ctx, const unsigned char *sid_ctx, size_t sid_ctx_length);
 

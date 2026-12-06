@@ -514,8 +514,8 @@ pub(crate) fn tokens_of(
     mut rescans: &[u32],
     arena: &bun_alloc::Arena,
 ) -> Vec<CapturedToken> {
-    let mut log = bun_ast::Log::init();
-    let mut lexer = Lexer::init_without_reading(&mut log, source, arena);
+    let log = bun_ast::Log::init();
+    let mut lexer = Lexer::init_without_reading(&log, source, arena);
     let mut tokens = Vec::new();
     lexer.step();
     let mut scanned = lexer.next();
@@ -569,7 +569,7 @@ pub(crate) fn tokens_of(
 
 use crate::p::P;
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
     /// Whether strip-mode span recording is enabled for this parse.
     #[inline]
     pub fn ts_strip_active(&self) -> bool {

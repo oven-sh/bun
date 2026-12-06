@@ -43,6 +43,13 @@ const startsAProgram = {
 
 const sendsACrashReport = ["fork", "execve"];
 
+const speaksTls = [
+  ...featuresOf("sql", "redis", "s3", "fetch", "sockets", "http3", "websocket"),
+  featureNamed("Tls"),
+  featureNamed("TlsSockets"),
+  featureNamed("NodeDtls"),
+];
+
 const loadsNativeCode = {
   functions: ["dlopen", "dlmopen"],
   features: [
@@ -50,14 +57,7 @@ const loadsNativeCode = {
     featureNamed("NodeFs"),
     featureOf("process.versions"),
     // macOS reads the system's certificates through Security.framework, which it opens by name.
-    ...(isMacOS
-      ? [
-          ...featuresOf("sql", "redis", "s3", "fetch", "sockets", "http3", "websocket"),
-          featureNamed("Tls"),
-          featureNamed("TlsSockets"),
-          featureNamed("NodeDtls"),
-        ]
-      : []),
+    ...(isMacOS ? speaksTls : []),
   ],
 };
 
@@ -165,6 +165,15 @@ if (isASAN)
   },
 );
 
+test.skipIf(!isLinux || isASAN || !canTrim)(
+  "an executable without TLS and the tools does not read the certificates of the system",
+  async () => {
+    const path = "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem";
+    expect((await build([])).file.includes(path)).toBe(true);
+    expect((await build([...loadsNativeCode.features, ...speaksTls])).file.includes(path)).toBe(false);
+  },
+);
+
 // A Mach-O file for arm64 of 1.1 KB: a stub and a slot for posix_spawn, a section of code that calls the stub, and a
 // section of constants with the same four bytes and with a run of 0x10 bytes. Four of those read as `adr x16, .+0x20200`,
 // and the slot lies that far behind the first. The constants are in __TEXT or, as --trim leaves them behind a cut, in a
@@ -254,6 +263,18 @@ test.each([
   ["a jump that begins the second function is a place", "c300e939000000", "800602", 3],
   // the last byte of an instruction; call stub
   ["a call in a function that begins ahead of the section is a place", "00e83a000000", "f005", 2],
+  // ret; one zero; mov rax, [rip + stub]
+  ["an operand behind `ret` and a zero that pads is a place", "c300488b0537000000", "8006", 5],
+  // The same ahead of a call.
+  ["a call behind `rep ret` and a zero is a place", "f3c300e838000000", "8006", 4],
+  ["a call behind `int3` and a zero is a place", "cc00e839000000", "8006", 3],
+  ["a call behind `hlt` and a zero is a place", "f400e839000000", "8006", 3],
+  ["a call behind `ud2` and a zero is a place", "0f0b00e838000000", "8006", 4],
+  ["a call behind `jmp rel8` and a zero is a place", "ebfe00e838000000", "8006", 4],
+  ["a call behind `jmp rel32` and a zero is a place", "e9fbffffff00e835000000", "8006", 7],
+  ["a call behind `jmp r11` and a zero is a place", "41ffe300e837000000", "8006", 5],
+  // vprotd xmm0, xmm1, 7; call [rip + stub]
+  ["a call behind an XOP instruction is a place", "8fe878c2c107ff1534000000", "8006", 8],
 ])("in a Mach-O file for x64 %s", (_, code, distances, place) => {
   const { file, base, text, functionStarts } = machOWithOneStub(false);
   file.writeUInt32LE(0x01000007, 4);

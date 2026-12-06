@@ -116,7 +116,9 @@ impl<H: ReadBytesHandler> read_file::ReadFileCompletion for H {
 // This crate layers behaviour via the `BlobExt` extension trait below.
 // ──────────────────────────────────────────────────────────────────────────
 
-pub(crate) use bun_jsc::webcore_types::{Blob, BlobContentType, BodyFacts, MAX_SIZE, SizeType};
+pub(crate) use bun_jsc::webcore_types::{
+    Blob, BlobContentType, BodyFacts, MAX_SIZE, RefCountedBlob, SizeType,
+};
 
 /// 1: Initial
 /// 2: Added byte for whether it's a dom file, length and bytes for `stored_name`,
@@ -163,7 +165,7 @@ pub(crate) trait BlobExt {
     ) -> JsResult<()>;
     fn image(
         &self,
-        this_value: JsWrapper<'_, Blob>,
+        this_value: JsWrapper<'_, RefCountedBlob>,
         cx: &mut JsScope<'_>,
         options: JsLocal<'_>,
     ) -> JsResult<JSValue>;
@@ -199,7 +201,7 @@ pub(crate) trait BlobExt {
         W: core::fmt::Write;
     fn stream(
         &self,
-        this_value: JsWrapper<'_, Blob>,
+        this_value: JsWrapper<'_, RefCountedBlob>,
         cx: &mut JsScope<'_>,
         chunk_size: JsLocal<'_>,
     ) -> JsResult<JSValue>;
@@ -250,10 +252,11 @@ pub(crate) trait BlobExt {
     fn get_mime_type_or_content_type(&self) -> Option<MimeType>;
     fn get_type(&self, cx: &mut JsScope<'_>) -> JSValue;
     fn get_name_string(&self) -> Option<&BunString>;
-    fn get_name(&self, _: JsWrapper<'_, Blob>, cx: &mut JsScope<'_>) -> JsResult<JSValue>;
+    fn get_name(&self, _: JsWrapper<'_, RefCountedBlob>, cx: &mut JsScope<'_>)
+    -> JsResult<JSValue>;
     fn set_name(
         &self,
-        this_value: JsWrapper<'_, Blob>,
+        this_value: JsWrapper<'_, RefCountedBlob>,
         cx: &mut JsScope<'_>,
         value: JsLocal<'_>,
     ) -> JsResult<()>;
@@ -268,7 +271,7 @@ pub(crate) trait BlobExt {
         cx: &mut JsScope<'_>,
         parts: JsLocal<'_>,
         options: JsLocal<'_>,
-    ) -> JsResult<RefPtr<Blob>>
+    ) -> JsResult<RefPtr<RefCountedBlob>>
     where
         Self: Sized;
     fn init_with_all_ascii(
@@ -295,7 +298,6 @@ pub(crate) trait BlobExt {
     fn create(bytes_: &[u8], global_this: &JSGlobalObject, was_string: bool) -> Blob
     where
         Self: Sized;
-    fn shared_view_raw(&self) -> *mut [u8];
     /// The Blob's bytes, or `None` for a file- or S3-backed Blob, which has to be read first.
     fn in_memory_view(&self) -> Option<&[u8]>;
     fn set_is_ascii_flag(&self, is_all_ascii: bool);
@@ -642,7 +644,7 @@ impl BlobExt for Blob {
     /// knowledge.
     fn image(
         &self,
-        this_value: JsWrapper<'_, Blob>,
+        this_value: JsWrapper<'_, RefCountedBlob>,
         cx: &mut JsScope<'_>,
         options: JsLocal<'_>,
     ) -> JsResult<JSValue> {
@@ -795,9 +797,9 @@ impl BlobExt for Blob {
                 FormDataEntry::String(unsafe { *value_ptr.cast::<EncodedSlice>() })
             } else {
                 FormDataEntry::File {
-                    // SAFETY: `value_ptr` is the `Blob` that the entry's `WebCore::Blob` holds a
+                    // SAFETY: `value_ptr` is the `RefCountedBlob` that the entry's `WebCore::Blob` owns a
                     // ref on; the `DOMFormData` is borrowed past `joiner.done()`.
-                    blob: unsafe { &*value_ptr.cast::<Blob>() },
+                    blob: unsafe { &*value_ptr.cast::<RefCountedBlob>() },
                     filename: if filename.is_null() {
                         EncodedSlice::EMPTY
                     } else {
@@ -909,7 +911,7 @@ impl BlobExt for Blob {
             let content_type = self.content_type_slice();
             let offset = self.offset.get();
             let store = self.store().expect("infallible: store present");
-            match Store::data_mut(store) {
+            match &store.data {
                 store::Data::S3(s3) => {
                     S3File::write_format::<F, W, ENABLE_ANSI_COLORS>(
                         s3,
@@ -1055,7 +1057,7 @@ impl BlobExt for Blob {
     }
     fn stream(
         &self,
-        this_value: JsWrapper<'_, Blob>,
+        this_value: JsWrapper<'_, RefCountedBlob>,
         cx: &mut JsScope<'_>,
         chunk_size: JsLocal<'_>,
     ) -> JsResult<JSValue> {
@@ -1151,8 +1153,11 @@ impl BlobExt for Blob {
         match self.store.get() {
             _ if self.size.get() == MAX_SIZE => self.resolve_size(),
             // A failed stat is not an answer to keep: the file may exist by now.
-            Some(store) if matches!(&store.data, store::Data::File(file) if file.seekable.is_none()) => {
-                resolve_file_stat(store)
+            Some(store)
+                if let store::Data::File(file) = &store.data
+                    && file.seekable().is_none() =>
+            {
+                resolve_file_stat(file)
             }
             _ => {}
         }
@@ -1171,7 +1176,8 @@ impl BlobExt for Blob {
         let store::Data::File(file) = &store.data else {
             return JSValue::FALSE;
         };
-        JSValue::from(bun_sys::S::ISREG(file.mode) || bun_sys::S::ISFIFO(file.mode))
+        let mode = file.mode();
+        JSValue::from(bun_sys::S::ISREG(mode) || bun_sys::S::ISFIFO(mode))
     }
     fn write(
         &self,
@@ -1576,7 +1582,11 @@ impl BlobExt for Blob {
     }
 
     // TODO: Move this to a separate `File` object or BunFile
-    fn get_name(&self, _: JsWrapper<'_, Blob>, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+    fn get_name(
+        &self,
+        _: JsWrapper<'_, RefCountedBlob>,
+        cx: &mut JsScope<'_>,
+    ) -> JsResult<JSValue> {
         Ok(match self.get_name_string() {
             Some(name) => name.to_js(cx.global())?,
             None => JSValue::UNDEFINED,
@@ -1585,7 +1595,7 @@ impl BlobExt for Blob {
 
     fn set_name(
         &self,
-        this_value: JsWrapper<'_, Blob>,
+        this_value: JsWrapper<'_, RefCountedBlob>,
         cx: &mut JsScope<'_>,
         value: JsLocal<'_>,
     ) -> JsResult<()> {
@@ -1623,20 +1633,12 @@ impl BlobExt for Blob {
     // TODO: Move this to a separate `File` object or BunFile
     fn get_last_modified(&self) -> f64 {
         if let Some(store) = self.store.get() {
-            if matches!(store.data, store::Data::File(_)) {
-                // do not hold a pattern-bound `&File` across
-                // `resolve_file_stat` — it materializes `&mut File` on the same
-                // memory (Stacked Borrows UB; the optimizer may legally cache the
-                // pre-call `last_modified` and return the stale `INIT_TIMESTAMP`).
-                // Re-read via `Store::data_mut` (raw-ptr-backed accessor) after
-                // the mutating call.
-                let last_modified = Store::data_mut(store).as_file().last_modified;
+            if let store::Data::File(file) = &store.data {
                 // last_modified can be already set during read.
-                if last_modified == jsc::INIT_TIMESTAMP && !self.is_s3() {
-                    resolve_file_stat(store);
+                if file.last_modified() == jsc::INIT_TIMESTAMP {
+                    resolve_file_stat(file);
                 }
-                // Fresh borrow after possible mutation by `resolve_file_stat`.
-                return Store::data_mut(store).as_file().last_modified as f64;
+                return file.last_modified() as f64;
             }
         }
 
@@ -1658,14 +1660,14 @@ impl BlobExt for Blob {
         if let Some(store) = self.store.get() {
             if let store::Data::File(file) = &store.data {
                 // A slice has its size without a stat, and `clone()` learns the mode without filling `seekable`.
-                let mode_seen_by_clone = file.mode_seen_by_clone.filter(|_| has_size);
-                if !file
-                    .seekable
+                let mode_seen_by_clone = file.mode_seen_by_clone().filter(|_| has_size);
+                let seekable = file.seekable();
+                if !seekable
                     .or_else(|| mode_seen_by_clone.map(bun_sys::S::ISREG))
                     .unwrap_or(false)
                 {
                     // Printing is not to leave the 0 of a failed stat behind: the body would read as empty.
-                    if !has_size && file.seekable.is_none() {
+                    if !has_size && seekable.is_none() {
                         self.size.set(MAX_SIZE);
                     }
                     return u64::MAX;
@@ -1752,7 +1754,7 @@ impl BlobExt for Blob {
                 if let store::Data::File(file) =
                     &self.store().expect("infallible: store present").data
                 {
-                    if !file.seekable.unwrap_or(true) && file.max_size == MAX_SIZE {
+                    if !file.seekable().unwrap_or(true) && file.max_size() == MAX_SIZE {
                         return f64::INFINITY;
                     }
                 }
@@ -1766,17 +1768,8 @@ impl BlobExt for Blob {
             self.size.set(0);
             return;
         };
-        // dispatch on the copied `DataTag` rather than
-        // `match &store.data { File(file) => … }`. The latter goes through
-        // `RefPtr<Store>::Deref → &Store → &Data` (no `UnsafeCell`), and that shared
-        // borrow is live across the arm body where `resolve_file_stat`
-        // materializes `&mut File` on the same memory via the raw
-        // `heap::alloc` pointer — Stacked Borrows UB, and under noalias the
-        // optimizer may legally cache the pre-call `seekable: None` and fall
-        // through to `self.size.get() = 0`. `Store::data_mut` centralises
-        // the raw-ptr deref so each read here is a fresh, safe borrow.
-        match Store::data_mut(store).tag() {
-            store::DataTag::Bytes => {
+        match &store.data {
+            store::Data::Bytes(_) => {
                 let offset = self.offset.get();
                 let store_size = store.size();
                 if store_size != MAX_SIZE {
@@ -1785,15 +1778,13 @@ impl BlobExt for Blob {
                     self.size.set(window_size(self.size.get(), available));
                 }
             }
-            store::DataTag::File => {
-                if Store::data_mut(store).as_file().seekable.is_none() {
-                    resolve_file_stat(store);
+            store::Data::File(file) => {
+                if file.seekable().is_none() {
+                    resolve_file_stat(file);
                 }
-                // Fresh borrow after possible mutation by `resolve_file_stat`.
-                let file = Store::data_mut(store).as_file();
 
-                if file.seekable.is_some() && file.max_size != MAX_SIZE {
-                    let store_size = file.max_size;
+                let (seekable, store_size) = (file.seekable(), file.max_size());
+                if seekable.is_some() && store_size != MAX_SIZE {
                     let offset = self.offset.get();
                     self.offset.set(store_size.min(offset));
                     let available = store_size - self.offset.get();
@@ -1804,12 +1795,12 @@ impl BlobExt for Blob {
                 // For non-seekable files (pipes, FIFOs), the size is genuinely
                 // unknown — leave it as max_size so that stream readers don't
                 // treat it as an empty file.
-                if file.seekable == Some(false) {
+                if seekable == Some(false) {
                     return;
                 }
                 self.size.set(0);
             }
-            store::DataTag::S3 => self.size.set(0),
+            store::Data::S3(_) => self.size.set(0),
         }
     }
 
@@ -1821,11 +1812,8 @@ impl BlobExt for Blob {
         let Some(store) = self.store.get() else {
             return (self.offset.get(), 0);
         };
-        // see `resolve_size` — dispatch on the copied tag and re-read
-        // via `Store::data_mut` after `resolve_file_stat` so no
-        // `Deref`-produced `&Data`/`&File` is live across the mutating call.
-        match Store::data_mut(store).tag() {
-            store::DataTag::Bytes => {
+        match &store.data {
+            store::Data::Bytes(_) => {
                 let offset = self.offset.get();
                 let store_size = store.size();
                 if store_size != MAX_SIZE {
@@ -1835,31 +1823,29 @@ impl BlobExt for Blob {
                 }
                 (self.offset.get(), self.size.get())
             }
-            store::DataTag::File => {
-                if Store::data_mut(store).as_file().seekable.is_none() {
-                    resolve_file_stat(store);
+            store::Data::File(file) => {
+                if file.seekable().is_none() {
+                    resolve_file_stat(file);
                 }
-                // Fresh borrow after possible mutation by `resolve_file_stat`.
-                let file = Store::data_mut(store).as_file();
-                if file.seekable.is_some() && file.max_size != MAX_SIZE {
-                    let store_size = file.max_size;
+                let (seekable, store_size) = (file.seekable(), file.max_size());
+                if seekable.is_some() && store_size != MAX_SIZE {
                     let offset = store_size.min(self.offset.get());
                     let available = store_size - offset;
                     return (offset, window_size(self.size.get(), available));
                 }
-                if file.seekable == Some(false) {
+                if seekable == Some(false) {
                     return (self.offset.get(), self.size.get());
                 }
                 (self.offset.get(), 0)
             }
-            store::DataTag::S3 => (self.offset.get(), 0),
+            store::Data::S3(_) => (self.offset.get(), 0),
         }
     }
     fn constructor(
         cx: &mut JsScope<'_>,
         parts: JsLocal<'_>,
         options: JsLocal<'_>,
-    ) -> JsResult<RefPtr<Blob>> {
+    ) -> JsResult<RefPtr<RefCountedBlob>> {
         let global_this = cx.global();
         let parts = parts.to_js();
         let options = options.to_js();
@@ -1949,54 +1935,6 @@ impl BlobExt for Blob {
     fn create(bytes_: &[u8], global_this: &JSGlobalObject, was_string: bool) -> Blob {
         bun_core::handle_oom(Self::try_create(bytes_, global_this, was_string))
     }
-
-    /// Raw-pointer counterpart of [`shared_view`]: returns a `*mut [u8]` into
-    /// the Store's byte buffer with **mutable provenance** (derived through
-    /// `RefPtr<Store>::as_ptr()` → the original `heap::alloc` tag), suitable for
-    /// the `Transfer` path that hands the buffer to JSC as a writable
-    /// ArrayBuffer backing, without
-    /// laundering a `&[u8]` through `as *const _ as *mut _` (which would carry
-    /// read-only provenance and make the downstream `&mut *view_ptr` retag UB).
-    ///
-    /// Returns a dangling-empty slice when there is no byte store.
-    /// An embedded file's bytes are read-only: `template_blob` keeps a ref, so `has_one_ref` is false.
-    ///
-    /// # Aliasing
-    /// The returned pointer aliases the Store's payload. Callers must
-    /// not hold a live `&`/`&mut` into the same Store across uses of this
-    /// pointer, and must keep a `RefPtr<Store>` alive for the pointer's lifetime.
-    fn shared_view_raw(&self) -> *mut [u8] {
-        let empty = || {
-            core::ptr::slice_from_raw_parts_mut(core::ptr::NonNull::<u8>::dangling().as_ptr(), 0)
-        };
-        if self.size.get() == 0 {
-            return empty();
-        }
-        let Some(store_ref) = self.store() else {
-            return empty();
-        };
-        // `Store::data_mut` derefs the original `heap::alloc` `*mut Store`
-        // (mutable provenance over the whole allocation) without materializing
-        // a `Deref`-produced `&Store`, so the brief `&mut` to the payload does
-        // not alias any outstanding borrow (other `RefPtr<Store>`s only hold raw
-        // `NonNull<Store>`, never a long-lived `&Store`; JS execution is
-        // single-threaded).
-        match Store::data_mut(store_ref) {
-            store::Data::Bytes(bytes) => {
-                let v = bytes.slice_raw();
-                let len = v.len();
-                if len == 0 {
-                    return empty();
-                }
-                // Defensive: `offset` may originate from untrusted structured-clone data.
-                let off = (self.offset.get() as usize).min(len);
-                let clamped = (len - off).min(self.size.get() as usize);
-                core::ptr::slice_from_raw_parts_mut(v.cast::<u8>().wrapping_add(off), clamped)
-            }
-            _ => empty(),
-        }
-    }
-
     fn in_memory_view(&self) -> Option<&[u8]> {
         if self.needs_to_read_file() || self.is_s3() {
             return None;
@@ -2028,7 +1966,7 @@ impl BlobExt for Blob {
             return self.do_read_from_s3::<ToStringWithBytesFn>(cx);
         }
 
-        let view_ptr = self.shared_view_raw();
+        let view_ptr: *const [u8] = self.shared_view();
         if view_ptr.len() == 0 {
             return Ok(JSValue::js_empty_string(cx.global()));
         }
@@ -2162,10 +2100,7 @@ impl BlobExt for Blob {
             return self.do_read_from_s3::<ToArrayBufferViewWithBytesFn<TYPED_ARRAY_VIEW>>(cx);
         }
 
-        // `shared_view_raw` yields a `*mut [u8]` with mutable provenance (via
-        // `RefPtr<Store>::as_ptr`). The `Clone` arm only reads (`buf`);
-        // `Transfer` hands the ptr to JSC as an ArrayBuffer's writable backing.
-        let view_ptr = self.shared_view_raw();
+        let view_ptr: *const [u8] = self.shared_view();
         if view_ptr.len() == 0 {
             return jsc::ArrayBuffer::create::<TYPED_ARRAY_VIEW>(cx.global(), b"");
         }
@@ -2180,14 +2115,22 @@ impl BlobExt for Blob {
             Lifetime::Clone => {
                 self.to_array_buffer_view_with_bytes::<TYPED_ARRAY_VIEW>(global, buf)
             }
-            Lifetime::Transfer if self.store().is_some_and(|s| !s.has_one_ref()) => {
-                let copied = self.to_array_buffer_view_with_bytes::<TYPED_ARRAY_VIEW>(global, buf);
-                self.detach();
-                copied
-            }
             Lifetime::Transfer => {
                 // Move the existing +1 out. Cloning then `transfer()` would leak a ref.
-                let store = self.take_store().expect("transfer with null store");
+                let mut store = self.take_store().expect("transfer with null store");
+                let start = match Store::get_mut(&mut store) {
+                    Some(store::Data::Bytes(bytes)) => bytes.as_mut_ptr(),
+                    _ => None,
+                };
+                let Some(start) = start else {
+                    self.store.set(Some(store));
+                    let copied =
+                        self.to_array_buffer_view_with_bytes::<TYPED_ARRAY_VIEW>(global, buf);
+                    self.detach();
+                    return copied;
+                };
+                let start = start.with_addr(view_ptr.addr());
+                let view_ptr = core::ptr::slice_from_raw_parts_mut(start, view_ptr.len());
                 // SAFETY: `buf` is not used again and nothing else borrows the bytes. After `take()` the
                 // store ref is moved out of `self`, so JSC becomes the sole owner via the deallocator.
                 // A `RefPtr` is a thin pointer.
@@ -2332,7 +2275,6 @@ impl BlobExt for Blob {
                                     charset: Cell::new(blob.charset.get()),
                                     is_jsdom_file: Cell::new(blob.is_jsdom_file.get()),
                                     body_facts: Cell::new(blob.body_facts.get()),
-                                    ref_count: bun_ptr::RawRefCount::init(0), // setNotHeapAllocated
                                     global_this: Cell::new(blob.global_this.get()),
                                     last_modified: Cell::new(blob.last_modified.get()),
                                     name: blob.name.clone(),
@@ -2647,7 +2589,7 @@ impl BlobExt for Blob {
                         unreachable!()
                     };
                     return Blob::init_with_store(
-                        bun_core::handle_oom(Store::init_s3(path, None, credentials)),
+                        bun_core::handle_oom(Store::init_s3(path, None, credentials)).into(),
                         global_this,
                     );
                 }
@@ -2687,7 +2629,6 @@ impl BlobExt for Blob {
                 }
 
                 core::mem::replace(path_or_fd, PathOrFileDescriptor::Path(PathLike::default()))
-                    .thread_isolated_copy()
             }
             PathOrFileDescriptor::Fd(fd) => {
                 if let Some(tag) = fd.stdio_tag() {
@@ -2935,7 +2876,7 @@ impl<'a> FormDataContext<'a> {
 
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Blob__onStructuredCloneSerialize(
-    this: &Blob,
+    this: &RefCountedBlob,
     serializer: &mut bun_jsc::CloneSerializer,
 ) {
     let _ = this.on_structured_clone_serialize(serializer);
@@ -3021,7 +2962,7 @@ fn on_structured_clone_deserialize<B: AsRef<[u8]>>(
             let bytes_len = reader.read_int_le::<u32>()?;
             let bytes = read_slice(reader, bytes_len as usize)?;
 
-            let blob = Blob::init(bytes, global_this);
+            let mut blob = Blob::init(bytes, global_this);
 
             'versions: {
                 if version == 1 {
@@ -3031,10 +2972,9 @@ fn on_structured_clone_deserialize<B: AsRef<[u8]>>(
                 let name_len = reader.read_int_le::<u32>()?;
                 let name = read_slice(reader, name_len as usize)?;
 
-                if let Some(store) = blob.store() {
-                    if let store::Data::Bytes(bytes_store) = &mut Store::data_mut(store) {
-                        bytes_store.stored_name = name.into_boxed_slice();
-                    }
+                let store = blob.store.as_mut().as_mut().and_then(Store::get_mut);
+                if let Some(store::Data::Bytes(bytes_store)) = store {
+                    bytes_store.stored_name = name.into_boxed_slice();
                 }
                 // else: `name` drops here.
 
@@ -3177,12 +3117,12 @@ impl URLSearchParamsConverter {
 // ──────────────────────────────────────────────────────────────────────────
 
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Blob__dupeFromJS(value: JSValue) -> Option<RefPtr<Blob>> {
+pub(crate) extern "C" fn Blob__dupeFromJS(value: JSValue) -> Option<RefPtr<RefCountedBlob>> {
     Some(Blob__dupe(&*Blob::from_js(&value)?))
 }
 
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Blob__setAsFile(this: &Blob, path_str: &BunString) {
+pub(crate) extern "C" fn Blob__setAsFile(this: &RefCountedBlob, path_str: &BunString) {
     this.is_jsdom_file.set(true);
     if !path_str.is_empty() {
         this.name.set(path_str.clone());
@@ -3190,12 +3130,12 @@ pub(crate) extern "C" fn Blob__setAsFile(this: &Blob, path_str: &BunString) {
 }
 
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Blob__dupe(this: &Blob) -> RefPtr<Blob> {
+pub(crate) extern "C" fn Blob__dupe(this: &Blob) -> RefPtr<RefCountedBlob> {
     Blob::new(this.dupe())
 }
 
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Blob__getFileNameString(this: &Blob) -> BunString {
+pub(crate) extern "C" fn Blob__getFileNameString(this: &RefCountedBlob) -> BunString {
     this.get_name_string()
         .map_or(BunString::EMPTY, Clone::clone)
 }
@@ -3767,8 +3707,8 @@ pub(crate) fn write_file_internal(
         debug_assert!(!matches!(blob_store.data, store::Data::Bytes(_)));
         // TODO only reset last_modified on success paths instead of resetting
         // last_modified at the beginning for better performance.
-        if let store::Data::File(ref mut file) = *Store::data_mut(blob_store) {
-            file.last_modified = jsc::INIT_TIMESTAMP;
+        if let store::Data::File(file) = &blob_store.data {
+            file.set_last_modified(jsc::INIT_TIMESTAMP);
         }
     }
 
@@ -3807,7 +3747,7 @@ pub(crate) fn write_file_internal(
                 if b.offset.get() == 0 && !b.is_s3()
                     && !(b.store.get().is_some()
                         && matches!(b.store().expect("infallible: store present").data, store::Data::File(ref f)
-                            if f.mode != 0 && bun_core::kind_from_mode(f.mode) == bun_core::FileKind::File))));
+                            if bun_core::kind_from_mode(f.mode()) == bun_core::FileKind::File))));
         if fast_path_ok {
             if data.is_string() {
                 let len = data.get_length(cx.global())?;
@@ -3884,7 +3824,7 @@ pub(crate) fn write_file_internal(
             let new_blob = match is_held_at_source_path(path) {
                 true => {
                     let empty = PathOrFileDescriptor::Path(PathLike::default());
-                    let path = core::mem::replace(path, empty).thread_isolated_copy();
+                    let path = core::mem::replace(path, empty);
                     let store = bun_core::handle_oom(Store::init_file(path, None));
                     Blob::init_with_store(store, cx.global())
                 }
@@ -4450,7 +4390,7 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
 
 bun_jsc::jsc_abi_extern! {
     #[allow(improper_ctypes)]
-    safe fn Bun__createJSFile(global: &JSGlobalObject, blob: RefPtr<Blob>) -> JSValue;
+    safe fn Bun__createJSFile(global: &JSGlobalObject, blob: RefPtr<RefCountedBlob>) -> JSValue;
 }
 
 // C++ side declares `extern "C" SYSV_ABI void* JSDOMFile__construct(...)` (JSDOMFile.cpp).
@@ -4461,7 +4401,7 @@ bun_jsc::jsc_host_abi! {
         bits: JSValue,
         name: JSValue,
         options: JSValue,
-    ) -> Option<RefPtr<Blob>> {
+    ) -> Option<RefPtr<RefCountedBlob>> {
         match jsdom_file_construct(global_this, bits, name, options) {
             Ok(b) => Some(b),
             Err(jsc::JsError::Thrown) => None,
@@ -4483,7 +4423,7 @@ pub(crate) fn jsdom_file_construct(
     bits: JSValue,
     name: JSValue,
     options: JSValue,
-) -> JsResult<RefPtr<Blob>> {
+) -> JsResult<RefPtr<RefCountedBlob>> {
     jsc::mark_binding();
 
     let name = BunString::from_js(name, global_this)?;
@@ -4780,7 +4720,7 @@ impl S3BlobDownloadTask {
 // ──────────────────────────────────────────────────────────────────────────
 
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__Blob__getSizeForBindings(this: &Blob) -> u64 {
+pub(crate) extern "C" fn Bun__Blob__getSizeForBindings(this: &RefCountedBlob) -> u64 {
     this.get_size_for_bindings()
 }
 
@@ -4819,7 +4759,7 @@ pub(crate) unsafe extern "C" fn Blob__fromBytes(
     global_this: &JSGlobalObject,
     ptr: *const u8,
     len: usize,
-) -> RefPtr<Blob> {
+) -> RefPtr<RefCountedBlob> {
     if ptr.is_null() || len == 0 {
         return Blob::new(Blob::init_empty(global_this));
     }
@@ -4839,7 +4779,7 @@ pub(crate) unsafe extern "C" fn Blob__fromBytesWithType(
     ptr: *const u8,
     len: usize,
     mime: CStrRef<'_>,
-) -> RefPtr<Blob> {
+) -> RefPtr<RefCountedBlob> {
     // SAFETY: forwarded from caller's contract.
     let blob = unsafe { Blob__fromBytes(global_this, ptr, len) };
     let mime_slice = mime.to_cstr().to_bytes();
@@ -4862,7 +4802,7 @@ pub(crate) unsafe extern "C" fn Blob__fromMmapWithType(
     ptr: *mut u8,
     len: usize,
     mime: CStrRef<'_>,
-) -> RefPtr<Blob> {
+) -> RefPtr<RefCountedBlob> {
     #[cfg(not(unix))]
     {
         // Windows Chrome backend never calls this; if it ever does, fall back to copying.
@@ -4911,46 +4851,25 @@ fn window_size(current: SizeType, available: SizeType) -> SizeType {
 }
 
 /// resolve file stat like size, last_modified
-fn resolve_file_stat(store: &RefPtr<Store>) {
-    // `Store::data_mut` encapsulates the raw-pointer deref under the
-    // `RefPtr<Store>` liveness invariant; the caller holds the only ref across
-    // this call, so an exclusive borrow is sound.
-    let file = Store::data_mut(store).as_file_mut();
-    match &file.pathlike {
+fn resolve_file_stat(file: &store::File) {
+    let stat = match &file.pathlike {
         PathOrFileDescriptor::Path(path) => {
             if permission::refuses(Scope::FileSystemRead, path.slice()) {
                 return;
             }
-            let mut buffer = bun_paths::Path::new();
-            match bun_sys::stat(path.slice_z(&mut buffer)) {
-                bun_sys::Result::Ok(stat) => {
-                    file.max_size = if bun_sys::S::ISREG(stat.st_mode as _) || stat.st_size > 0 {
-                        ((stat.st_size.max(0)) as u64) as SizeType
-                    } else {
-                        MAX_SIZE
-                    };
-                    file.mode = stat.st_mode as bun_sys::Mode;
-                    file.seekable = Some(bun_sys::S::ISREG(stat.st_mode as _));
-                    file.last_modified = stat_to_js_mtime(&stat);
-                }
-                // the file may not exist yet. That's okay.
-                _ => {}
-            }
+            bun_sys::stat(path.slice_z(&mut bun_paths::Path::new()))
         }
-        PathOrFileDescriptor::Fd(fd) => match bun_sys::fstat(*fd) {
-            bun_sys::Result::Ok(stat) => {
-                file.max_size = if bun_sys::S::ISREG(stat.st_mode as _) || stat.st_size > 0 {
-                    ((stat.st_size.max(0)) as u64) as SizeType
-                } else {
-                    MAX_SIZE
-                };
-                file.mode = stat.st_mode as bun_sys::Mode;
-                file.seekable = Some(bun_sys::S::ISREG(stat.st_mode as _));
-                file.last_modified = stat_to_js_mtime(&stat);
-            }
-            _ => {}
-        },
-    }
+        PathOrFileDescriptor::Fd(fd) => bun_sys::fstat(*fd),
+    };
+    // the file may not exist yet. That's okay.
+    let Ok(stat) = stat else { return };
+    let max_size = if bun_sys::S::ISREG(stat.st_mode as _) || stat.st_size > 0 {
+        ((stat.st_size.max(0)) as u64) as SizeType
+    } else {
+        MAX_SIZE
+    };
+    file.set_stat(stat.st_mode as bun_sys::Mode, max_size);
+    file.set_last_modified(stat_to_js_mtime(&stat));
 }
 
 /// Whether a second Blob over `store` reads the same bytes from the start.
@@ -4958,42 +4877,41 @@ fn resolve_file_stat(store: &RefPtr<Store>) {
 /// opens it again); it is stat'd here if that is not yet known. A file
 /// descriptor never does: its offset, and for a pipe its bytes, are shared.
 pub(crate) fn store_reads_repeatably(store: &RefPtr<Store>) -> bool {
-    match Store::data_mut(store).tag() {
-        store::DataTag::Bytes | store::DataTag::S3 => true,
-        store::DataTag::File => {
-            if let PathOrFileDescriptor::Fd(_) = Store::data_mut(store).as_file().pathlike {
+    match &store.data {
+        store::Data::Bytes(_) | store::Data::S3(_) => true,
+        store::Data::File(file) => {
+            if file.pathlike.is_fd() {
                 return false;
             }
-            if Store::data_mut(store).as_file().seekable.is_none() {
-                resolve_file_stat(store);
+            if file.seekable().is_none() {
+                resolve_file_stat(file);
             }
-            Store::data_mut(store).as_file().seekable != Some(false)
+            file.seekable() != Some(false)
         }
     }
 }
 
 /// Whether two Blobs over `store` would compete for its bytes (an fd, a pipe, a terminal). A directory or a closed fd has none: each Blob fails when read.
 pub(crate) fn store_yields_bytes_once(store: &RefPtr<Store>) -> bool {
-    if !matches!(store.data, store::Data::File(_)) {
+    let store::Data::File(file) = &store.data else {
         return false;
-    }
-    let is_fd = Store::data_mut(store).as_file().pathlike.is_fd();
+    };
+    let is_fd = file.pathlike.is_fd();
     // What the tee of an fd does next, so this costs no extra `fstat`.
-    if is_fd && Store::data_mut(store).as_file().seekable.is_none() {
-        resolve_file_stat(store);
+    if is_fd && file.seekable().is_none() {
+        resolve_file_stat(file);
     }
-    let file = Store::data_mut(store).as_file_mut();
-    let mode = if file.seekable.is_some() {
-        Some(file.mode)
+    let mode = if file.seekable().is_some() {
+        Some(file.mode())
     } else if let PathOrFileDescriptor::Path(path) = &file.pathlike {
         // Not `resolve_file_stat`: the `Bun.file()` sharing `store` answers from what that caches.
-        if file.mode_seen_by_clone.is_none() {
+        if file.mode_seen_by_clone().is_none() {
             let mut buffer = bun_paths::Path::new();
             if let bun_sys::Result::Ok(stat) = bun_sys::stat(path.slice_z(&mut buffer)) {
-                file.mode_seen_by_clone = Some(stat.st_mode as bun_sys::Mode);
+                file.set_mode_seen_by_clone(stat.st_mode as bun_sys::Mode);
             }
         }
-        file.mode_seen_by_clone
+        file.mode_seen_by_clone()
     } else {
         None
     };
@@ -5238,18 +5156,14 @@ impl Any {
         let Any::Blob(blob) = self else {
             return;
         };
-        let Some(s) = blob.store.get() else {
-            return;
-        };
-        let store::Data::Bytes(bytes) = &s.data else {
+        let data = blob.store.as_mut().as_mut().and_then(Store::get_mut);
+        let Some(store::Data::Bytes(bytes)) = data else {
             return;
         };
         // A slice can hold the last reference to its parent's store.
-        let views_whole_store = blob.offset.get() == 0 && blob.size.get() >= bytes.len();
-        if !s.has_one_ref() || !views_whole_store {
-            return;
+        if blob.offset.get() == 0 && blob.size.get() >= bytes.len() {
+            *self = Any::from_owned_slice(bytes.take_vec());
         }
-        *self = Any::from_owned_slice(Store::data_mut(s).as_bytes_mut().take_vec());
     }
 
     pub(crate) fn to_action_value(

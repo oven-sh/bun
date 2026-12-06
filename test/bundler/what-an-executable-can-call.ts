@@ -290,6 +290,7 @@ function instructionLength(file: Uint8Array, at: number): number {
     immediate = (opcode & 7) === 4 ? 1 : (opcode & 7) === 5 ? word : 0;
   } else if (table === 0) {
     if (isIn(opcode, 0x60, 0x62, 0x82, 0x82, 0x9a, 0x9a, 0xce, 0xce, 0xd4, 0xd6, 0xea, 0xea)) return 0;
+    if (opcode === 0x8f && (file[next]! & 0x38) !== 0) return 0; // XOP
     hasOperandByte = isIn(opcode, 0x63, 0x63, 0x69, 0x69, 0x6b, 0x6b, 0x80, 0x8f, 0xc0, 0xc1, 0xc6, 0xc7, 0xd0, 0xd3, 0xd8, 0xdf, 0xf6, 0xf7, 0xfe, 0xff);
     if (isIn(opcode, 0x6a, 0x6b, 0x70, 0x80, 0x83, 0x83, 0xa8, 0xa8, 0xb0, 0xb7, 0xc0, 0xc1, 0xc6, 0xc6, 0xcd, 0xcd, 0xe0, 0xe7, 0xeb, 0xeb)) immediate = 1;
     else if (isIn(opcode, 0x68, 0x69, 0x81, 0x81, 0xa9, 0xa9, 0xc7, 0xc7)) immediate = word;
@@ -315,11 +316,20 @@ function instructionLength(file: Uint8Array, at: number): number {
   return next + immediate - at;
 }
 
+// `ret`, `int3`, `jmp`, `hlt`, `ud2` and `jmp` through a register or memory.
+function canEndASection(file: Uint8Array, at: number): boolean {
+  while (prefixes.includes(file[at]!) || (file[at]! & 0xf0) === 0x40) at++;
+  const opcode = file[at]!, next = file[at + 1]!;
+  return [0xc3, 0xcc, 0xe9, 0xeb, 0xf4].includes(opcode) || (opcode === 0x0f && next === 0x0b) || (opcode === 0xff && (next & 0x38) === 0x20);
+}
+
 // Whether the instructions from `from` on end where `to` begins. `0f 05` is `syscall` only there: `0f 84 0f 05 00 00` is a jump.
-function leadsTo(file: Uint8Array, from: number, to: number): boolean {
+function leadsTo(file: Uint8Array, from: number, to: number, mayCrossPadding = false): boolean {
   while (from < to) {
     const length = instructionLength(file, from);
     if (length === 0) return true;
+    // A linker pads with zeros behind a section, and an odd number of them reads as no instructions.
+    if (mayCrossPadding && file[from + length] === 0 && from + length < to && canEndASection(file, from)) return true;
     from += length;
   }
   return from === to;
@@ -330,11 +340,11 @@ function leadsTo(file: Uint8Array, from: number, to: number): boolean {
 // Without a list, a function begins at a multiple of 16 behind `cc`. It is no call only if none of the three nearest such places leads to it.
 function beginsAnInstruction({ file, functionStarts }: Image, at: number, start: number, base: number): boolean {
   const listed = functionStarts.findLast(address => address - base <= at);
-  if (listed !== undefined) return listed - base < start || leadsTo(file, listed - base, at);
+  if (listed !== undefined) return listed - base < start || leadsTo(file, listed - base, at, true);
   let heads = 0;
   for (let head = at & ~15; head > start && head > at - 65536 && heads < 3; head -= 16) {
     if (file[head - 1] !== 0xcc) continue;
-    if (leadsTo(file, head, at)) return true;
+    if (leadsTo(file, head, at, true)) return true;
     heads++;
   }
   return heads === 0;

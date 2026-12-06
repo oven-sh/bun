@@ -200,7 +200,7 @@ impl JSBundleCompletionTask {
         bundle_thread::enqueue(task, vm, call);
     }
 
-    fn fail_to_start(mut self: Box<Self>, err: &dyn core::fmt::Display, ticket: &jsc::Ticket) {
+    fn fail_to_start(self: Box<Self>, err: &dyn core::fmt::Display, ticket: &jsc::Ticket) {
         self.log.add_error_fmt(
             None,
             bun_ast::Loc::EMPTY,
@@ -242,7 +242,7 @@ fn executable_entry_point_name(executable_path: &[u8]) -> &[u8] {
 }
 
 /// `BundleOptions::type_check`. `Config::from_js` has thrown where the type checker is removed.
-fn check_types(checked: options::TypeChecked<'_, '_>, log: &mut bun_ast::Log) -> bool {
+fn check_types(checked: options::TypeChecked<'_, '_>, log: &bun_ast::Log) -> bool {
     bun_removable_features::removable_body!(Check, Abort, {
         crate::cli::check_command::check_for_bun_build(checked, log)
     })
@@ -250,7 +250,7 @@ fn check_types(checked: options::TypeChecked<'_, '_>, log: &mut bun_ast::Log) ->
 
 fn check_types_and_emit_declarations(
     checked: options::TypeChecked<'_, '_>,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> bool {
     bun_removable_features::removable_body!(Check, Abort, {
         crate::cli::check_command::check_and_emit_declarations(checked, log)
@@ -297,7 +297,7 @@ impl JSBundleCompletionTask {
                 return;
             }
             if let Some(option) = declarations.typed_files_skipped_for {
-                check_command::warn_about_skipped_typed_files(option, &mut self.log);
+                check_command::warn_about_skipped_typed_files(option, &self.log);
             }
             let working_directory = bun_resolver::fs::FileSystem::get().top_level_dir();
             let outdir =
@@ -313,7 +313,7 @@ impl JSBundleCompletionTask {
                     drops_source_maps: declarations.drops_source_maps,
                     writes_package_json: false,
                 };
-                compile_command::add_typed_files(&request, &mut self.log, output_files);
+                compile_command::add_typed_files(&request, &self.log, output_files);
             } else {
                 drop(check_command::take_module_types());
             }
@@ -400,7 +400,7 @@ impl JSBundleCompletionTask {
     fn do_compilation(
         config: &JSBundlerConfig,
         env: &mut bun_dotenv::Loader,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         output_files: &mut Vec<OutputFile>,
     ) -> CompileResult {
         let compile_options = config
@@ -694,7 +694,7 @@ impl JSBundleCompletionTask {
             let compile_result = Self::do_compilation(
                 &self.config,
                 &mut self.env,
-                &mut self.log,
+                &self.log,
                 &mut build.output_files,
             );
             // `defer compile_result.deinit()` — `CompileResult` is a Rust enum
@@ -1076,7 +1076,7 @@ impl JSBundleCompletionTask {
                     Ok(Some(section)) => options::CompileTargetBuiltins::Target(section),
                     Ok(None) => options::CompileTargetBuiltins::None,
                     Err(err) => {
-                        transpiler.log_mut().add_error_fmt(
+                        transpiler.log().add_error_fmt(
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!("{}", bstr::BStr::new(err.slice())),
@@ -1120,7 +1120,7 @@ impl JSBundleCompletionTask {
         }
 
         // It knows a source by its address, and the log outlives the sources.
-        self.log.line_column_tracker = None;
+        self.log.line_column_tracker.set(None);
         // Without the turn, what the checker has emitted is another build's.
         if let Some(declarations) = self.declarations.take()
             && seat.has_turn()
@@ -1183,10 +1183,10 @@ impl JSBundleCompletionTask {
         seat: &'a bundle_thread::Seat,
         generation: bun_core::Generation,
     ) -> bun_bundler::Result<BuildResult> {
-        let log = &mut self.log;
+        let log = &self.log;
         let opts = Self::transform_options(&self.config);
         let env = Some(&raw mut self.env);
-        let transpiler = transpiler.insert(Transpiler::init(heap, &raw mut *log, opts, env)?);
+        let transpiler = transpiler.insert(Transpiler::init(heap, log, opts, env)?);
         let config = Self::configure_bundler(&mut self.config, &mut self.declarations, transpiler)?;
         transpiler.resolver.generation = generation;
 

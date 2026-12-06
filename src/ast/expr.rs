@@ -9,7 +9,7 @@ use bun_alloc::{AllocError, Arena as Bump};
 use bun_collections::VecExt;
 use bun_core::{self};
 
-use crate::{DebugOnlyDisabler, E, G, Op, Ref};
+use crate::{DebugOnlyDisabler, E, G, Op, Ref, Symbol};
 use bun_alloc::ArenaVecExt as _;
 // Re-export so downstream crates can name `ast::expr::StoreRef` (some callers
 // route through `expr::`).
@@ -2068,22 +2068,20 @@ impl Data {
     /// Hashes each scalar individually so the output is deterministic — no
     /// padding bytes are fed to the hasher (this is only consumed by React
     /// Refresh signature generation; only stability is required).
-    pub fn write_to_hasher<H, S>(&self, hasher: &mut H, symbol_table: &mut S)
+    pub fn write_to_hasher<H>(&self, hasher: &mut H, symbol_table: &[Symbol])
     where
         H: bun_core::Hasher + ?Sized,
-        S: crate::base::SymbolTable + ?Sized,
     {
         self.write_to_hasher_with_check(hasher, symbol_table, bun_core::StackCheck::init());
     }
 
-    fn write_to_hasher_with_check<H, S>(
+    fn write_to_hasher_with_check<H>(
         &self,
         hasher: &mut H,
-        symbol_table: &mut S,
+        symbol_table: &[Symbol],
         stack_check: bun_core::StackCheck,
     ) where
         H: bun_core::Hasher + ?Sized,
-        S: crate::base::SymbolTable + ?Sized,
     {
         if !stack_check.is_safe_to_recurse() {
             return;
@@ -2091,15 +2089,8 @@ impl Data {
 
         use bun_core::write_any_to_hasher as raw;
         #[inline(always)]
-        fn name_of<H: bun_core::Hasher + ?Sized, S: crate::base::SymbolTable + ?Sized>(
-            h: &mut H,
-            symbol_table: &mut S,
-            r: Ref,
-        ) {
-            let sym = r.get_symbol(symbol_table);
-            // SAFETY: `original_name` is an arena-owned slice valid for the
-            // parser/AST arena that `symbol_table` borrows from.
-            h.update(sym.original_name.slice());
+        fn name_of<H: bun_core::Hasher + ?Sized>(h: &mut H, symbol_table: &[Symbol], r: Ref) {
+            h.update(symbol_table[r.inner_index() as usize].original_name);
         }
 
         raw(hasher, self.tag() as u8);

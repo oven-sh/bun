@@ -9,12 +9,13 @@ const method = { returns: b.any.returning("Promise"), ...js } as const;
 const unlink = { ...method, args: { options: b.any }, length: 0 } as const;
 
 export const Blob = b.class({
-  rustPath: "bun_jsc::webcore_types::Blob",
+  rustPath: "bun_jsc::webcore_types::RefCountedBlob",
   refCounted: true,
   final: false,
   configurable: true,
   overridesToJS: true,
   rustTraits: ["crate::webcore::blob::BlobExt"],
+  rustTarget: "bun_jsc::webcore_types::Blob",
   estimatedSize: true,
   nodeInvalidThis: true,
   types: [table.viewType("Blob"), table.viewType("bun.BunFile"), table.exactType("$Bindgen.Blob")],

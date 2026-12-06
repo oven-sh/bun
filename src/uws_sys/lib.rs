@@ -151,7 +151,7 @@ pub use bun_core::Timespec;
 /// openssl.cpp's functions that need only an `SSL*`: what the TLS engine over a `us_socket_t` and `SSLWrapper` share.
 pub mod ssl {
     use super::{SslCtx, us_bun_verify_error_t};
-    use bun_boringssl_sys::{OwnedSsl, OwnedSslCtx, SSL, SSL_SESSION};
+    use bun_boringssl_sys::{OwnedSsl, OwnedSslCtx, SSL, SSL_SESSION, X509};
     use core::ffi::{c_char, c_int, c_uint, c_void};
     unsafe extern "C" {
         /// `SSL_new` and the setup of a client or a server. Never null.
@@ -216,6 +216,8 @@ pub mod ssl {
             data: *const u8,
             length: usize,
         ) -> c_int;
+        /// The local certificate: of several, the one the handshake selected.
+        pub safe fn us_ssl_get_certificate(ssl: &mut SSL) -> Option<&X509>;
         /// `setKeyCert()` on a server. Returns 0 if `ctx` has no certificate.
         pub fn us_ssl_set_key_cert(
             ssl: *mut SSL,

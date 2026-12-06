@@ -945,7 +945,7 @@ pub struct WrapperGuard<'a, T, const MAPPED: bool = false> {
 }
 impl<'a, T> WrapperGuard<'a, T> {
     /// # Safety
-    /// `native` is null, or points to the struct that `wrapper` holds or to a part of it that is not `HasJsRef`, valid and only shared until `wrapper` is collected.
+    /// `native` is null, or points to the struct that `wrapper` holds or to a part of it that is neither `HasJsRef` nor refcounted, valid and only shared until `wrapper` is collected.
     #[doc(hidden)]
     pub unsafe fn new(wrapper: &'a JSValue, native: *mut T) -> Option<Self> {
         // SAFETY: forwarded.
@@ -1347,13 +1347,11 @@ impl LogJsc for bun_ast::Log {
         global: &JSGlobalObject,
         message: core::fmt::Arguments<'_>,
     ) -> JsResult<JSValue> {
-        let msgs = &self.msgs;
         // Cap at 256 — the consumer's stack buffer holds at most 256 JSValues.
-        let count = msgs.len().min(256);
-        match count {
+        self.msgs.with_taken(|msgs| match msgs.len().min(256) {
             0 => Ok(JSValue::UNDEFINED),
             1 => msg_to_js(&msgs[0], global),
-            _ => {
+            count => {
                 // On-stack array: conservative GC stack scan keeps these
                 // JSValues alive until `create_aggregate_error` stores them;
                 // a heap `Vec` is invisible to the scan, so a GC triggered by
@@ -1364,10 +1362,12 @@ impl LogJsc for bun_ast::Log {
                 }
                 global.create_aggregate_error(&errors_stack[..count], message)
             }
-        }
+        })
     }
     fn to_js_array(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        JSValue::create_array_from_iter(global, self.msgs.iter(), |msg| msg_to_js(msg, global))
+        self.msgs.with_taken(|msgs| {
+            JSValue::create_array_from_iter(global, msgs.iter(), |msg| msg_to_js(msg, global))
+        })
     }
     fn to_js_aggregate_error(
         &self,

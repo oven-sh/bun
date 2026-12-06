@@ -21,7 +21,7 @@ type DupMap = bun_collections::HashMap<u64, (), bun_collections::IdentityContext
 pub(crate) struct Parser<'a, 's, 'i, 't> {
     contents: &'s [u8],
     source: &'s Source<'s>,
-    log: &'a mut Log,
+    log: &'a Log,
     idx: &'i mut StructuralIndex<'s>,
     pub cursor: usize,
     opts: JSONOptions,
@@ -42,7 +42,7 @@ pub(crate) struct Parser<'a, 's, 'i, 't> {
 impl<'s> LexerLog<'s> for Parser<'_, 's, '_, '_> {
     type Err = crate::Error;
     #[inline]
-    fn log_mut(&mut self) -> &mut Log {
+    fn log(&self) -> &Log {
         self.log
     }
     #[inline]
@@ -89,7 +89,7 @@ pub(crate) fn is_exotic_whitespace(cp: CodePoint) -> bool {
 impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
     pub(crate) fn new(
         source: &'s Source<'s>,
-        log: &'a mut Log,
+        log: &'a Log,
         idx: &'i mut StructuralIndex<'s>,
         opts: JSONOptions,
         tape_alloc: E::TapeAlloc<'t>,
@@ -1380,14 +1380,14 @@ fn decode_string_escapes<'s, const ALLOW_RAW_CONTROL: bool, L: LexerLog<'s, Err 
 }
 
 struct MiniLog<'a, 's> {
-    log: &'a mut Log,
+    log: &'a Log,
     source: &'s Source<'s>,
     prev_error_loc: Loc,
 }
 
 impl<'s> LexerLog<'s> for MiniLog<'_, 's> {
     type Err = crate::Error;
-    fn log_mut(&mut self) -> &mut Log {
+    fn log(&self) -> &Log {
         self.log
     }
     fn source(&self) -> &'s Source<'s> {
@@ -1406,7 +1406,7 @@ impl<'s> LexerLog<'s> for MiniLog<'_, 's> {
 
 pub(crate) fn decode_auto_quoted(
     source: &Source,
-    log: &mut Log,
+    log: &Log,
     bump: &Bump,
     body: &[u8],
     opts: JSONOptions,

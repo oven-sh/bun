@@ -130,7 +130,7 @@ fn insert_after_super<'a>(
 
 // ── impl P ───────────────────────────────────────────────────────────────────
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
     // ── Expression builder helpers ───────────────────────
 
     /// recordUsage + E.Identifier in one call.
@@ -157,7 +157,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     /// newSymbol + scope.generated.append in one call.
     fn new_sym(&mut self, kind: js_ast::symbol::Kind, name: &'a [u8]) -> Ref {
         let ref_ = self.new_symbol(kind, name);
-        VecExt::append(&mut self.current_scope_mut().generated, ref_);
+        VecExt::append(&mut self.current_scope.generated, ref_);
         ref_
     }
 
@@ -840,15 +840,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     /// Both run once per call or instance, and the nearest statement list is
     /// outside the function or class they belong to.
     fn is_param_default_or_field_initializer(&self) -> bool {
-        let mut scope = self.current_scope_ref();
-        loop {
-            match scope.kind {
-                js_ast::scope::Kind::FunctionArgs => return true,
-                // Set for a field's initializer, not for its key or decorators.
-                js_ast::scope::Kind::ClassBody => return scope.forbid_arguments,
-                _ if scope.kind_stops_hoisting() => return false,
-                _ => scope = scope.parent.unwrap(),
-            }
+        let scope = self
+            .open_scopes()
+            .find(|s| s.kind == js_ast::scope::Kind::ClassBody || s.kind_stops_hoisting())
+            .unwrap();
+        match scope.kind {
+            js_ast::scope::Kind::FunctionArgs => true,
+            // Set for a field's initializer, not for its key or decorators.
+            js_ast::scope::Kind::ClassBody => scope.forbid_arguments,
+            _ => false,
         }
     }
 
@@ -981,8 +981,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             if let Some(private_index) = private_index
                 && lowered_names.contains_key(&private_index)
             {
-                let private_name: &'a [u8] =
-                    p.symbols[private_index as usize].original_name.slice();
+                let private_name = p.symbols[private_index as usize].original_name;
                 let name_expr = p.new_expr(E::EString::init(private_name), loc);
                 let existing = private_lowered_map.get(&private_index).copied();
                 let storage = if let Some(existing) = existing {
@@ -1138,7 +1137,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             if is_constructor(&prop) {
                 constructor = Some(members.len());
             } else if let Some(private_index) = private_index {
-                let name: &'a [u8] = p.symbols[private_index as usize].original_name.slice();
+                let name = p.symbols[private_index as usize].original_name;
                 field_name = FieldName::Key(p.new_expr(E::EString::init(name), loc));
             } else {
                 // Only a field that may carry effects has to name its function itself.
@@ -1270,9 +1269,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 );
                 let evaluate = p.assign_to(dec, list, loc);
                 let name: &'a [u8] = match &class.class_name {
-                    Some(name) => p.symbols[name.ref_.inner_index() as usize]
-                        .original_name
-                        .slice(),
+                    Some(name) => p.symbols[name.ref_.inner_index() as usize].original_name,
                     None => name_from_context.unwrap_or(b""),
                 };
                 // A named class has the binding its body reads (`visit_class`).
@@ -1461,9 +1458,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if !prop.flags.contains(Flags::Property::IsComputed)
             && let js_ast::ExprData::EIdentifier(id) = &key.data
         {
-            let name: &'a [u8] = self.symbols[id.ref_.inner_index() as usize]
-                .original_name
-                .slice();
+            let name = self.symbols[id.ref_.inner_index() as usize].original_name;
             return self.new_expr(E::EString::init(name), key.loc);
         }
         key

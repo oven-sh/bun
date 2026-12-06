@@ -63,7 +63,7 @@ const okRow = (value: string) => [
 /** Complete the handshake, then answer the first simple query with `frames`; returns the query's rejection. */
 async function queryError(frames: Buffer[]): Promise<any> {
   current = { atStartup: [pgReadyForQuery()], atQuery: [frames] };
-  const db = new SQL({ url: `postgres://u@127.0.0.1:${port}/db`, max: 1, connectionTimeout: 1, idleTimeout: 1 });
+  const db = new SQL({ url: `postgres://u@127.0.0.1:${port}/db`, max: 1 });
   try {
     await db`select x`.simple();
     throw new Error("expected the query to reject");
@@ -89,7 +89,7 @@ test("postgres: ErrorResponse field with an empty value does not wedge the conne
       okRow("second"),
     ],
   };
-  const db = new SQL({ url: `postgres://u@127.0.0.1:${port}/db`, max: 1, connectionTimeout: 1, idleTimeout: 1 });
+  const db = new SQL({ url: `postgres://u@127.0.0.1:${port}/db`, max: 1 });
   try {
     let err: any;
     try {
@@ -124,7 +124,7 @@ test("postgres: NoticeResponse field with an empty value does not wedge the conn
     atStartup: [pgReadyForQuery()],
     atQuery: [[notice, ...okRow("first")], okRow("second")],
   };
-  const db = new SQL({ url: `postgres://u@127.0.0.1:${port}/db`, max: 1, connectionTimeout: 1, idleTimeout: 1 });
+  const db = new SQL({ url: `postgres://u@127.0.0.1:${port}/db`, max: 1 });
   try {
     const first: any = await db`select n`.simple();
     expect(first[0]).toEqual({ n: "first" });
@@ -200,7 +200,7 @@ test("postgres: well-formed ParameterStatus and NotificationResponse during star
     ],
     atQuery: [okRow("after")],
   };
-  const db = new SQL({ url: `postgres://u@127.0.0.1:${port}/db`, max: 1, connectionTimeout: 1, idleTimeout: 1 });
+  const db = new SQL({ url: `postgres://u@127.0.0.1:${port}/db`, max: 1 });
   try {
     const rows: any = await db`select n`.simple();
     expect(rows[0]).toEqual({ n: "after" });

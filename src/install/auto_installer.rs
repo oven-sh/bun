@@ -133,7 +133,7 @@ fn resolution_from_hooks(r: &hooks::Resolution) -> resolution::Resolution {
 
 /// Bumped by every `Inbox::wake` of the auto-install manager.
 static WAKES: AtomicU32 = AtomicU32::new(0);
-/// Threads blocked on `WAKES` (Workers share the manager). At zero a wake skips the syscall.
+/// Threads blocked on `WAKES`. At zero a wake skips the syscall.
 static PARKED: AtomicU32 = AtomicU32::new(0);
 
 /// Blocks the thread. Uses SeqCst because each side writes its own word and then reads the other's.
@@ -292,7 +292,7 @@ impl hooks::AutoInstaller for PackageManager {
             path = directories::path_for_resolution(self, package_id, &r);
         } else if path.is_err() && r.tag != resolution::Tag::Npm {
             let buf = self.lockfile.buffers.string_bytes.as_slice();
-            self.log_mut().add_error_fmt(
+            self.log.add_error_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
@@ -371,7 +371,7 @@ impl hooks::AutoInstaller for PackageManager {
         name_hash: Option<u64>,
         version: &[u8],
         sliced: &SlicedString,
-        log: Option<&mut bun_ast::Log>,
+        log: Option<&bun_ast::Log>,
     ) -> Option<hooks::DependencyVersion> {
         // `pm` is threaded so `parse_with_tag` can record `npm:` aliases into
         // `pm.known_npm_aliases`.
@@ -385,7 +385,7 @@ impl hooks::AutoInstaller for PackageManager {
         version: &[u8],
         tag: hooks::DependencyVersionTag,
         sliced: &SlicedString,
-        log: Option<&mut bun_ast::Log>,
+        log: Option<&bun_ast::Log>,
     ) -> Option<hooks::DependencyVersion> {
         dependency::parse_with_tag(name, Some(name_hash), version, tag, sliced, log, None)
     }
@@ -403,7 +403,7 @@ fn __bun_resolver_parse_dependency(
     name_hash: hooks::PackageNameHash,
     version: &[u8],
     sliced: &SlicedString,
-    log: Option<&mut bun_ast::Log>,
+    log: Option<&bun_ast::Log>,
 ) -> Option<hooks::DependencyVersion> {
     dependency::parse(
         name,
@@ -423,8 +423,7 @@ fn __bun_resolver_parse_dependency(
 // upcast to the `dyn AutoInstaller` trait object the resolver stores.
 //
 // SAFETY (callee contract):
-//   • `log` is the resolver's `NonNull<bun_ast::Log>` (Transpiler-owned,
-//     process-lifetime; `init_with_runtime` stores it raw).
+//   • The manager stores `log`, so only the calling thread may access that field afterwards.
 //   • `install` is `BundleOptions.install` (`?*Api.BunInstall`). The pointee is
 //     the CLI-owned `Box<BunInstall>` (process-lifetime), read-only.
 //   • `env` is the resolver's unwrapped `env_loader` (Transpiler-owned,
@@ -432,7 +431,7 @@ fn __bun_resolver_parse_dependency(
 #[bun_core::define_linked(bun_resolver)]
 #[inline(never)]
 unsafe fn __bun_resolver_init_package_manager(
-    mut log: core::ptr::NonNull<bun_ast::Log>,
+    log: &'static bun_ast::Log,
     install: Option<core::ptr::NonNull<crate::bun_schema::api::BunInstall>>,
     mut env: core::ptr::NonNull<bun_dotenv::Loader>,
     prefer_offline: bool,
@@ -449,13 +448,12 @@ unsafe fn __bun_resolver_init_package_manager(
     // (see `run_command::wire_transpiler_from_ctx`); read-only borrow.
     let bun_install: Option<&crate::bun_schema::api::BunInstall> =
         install.map(|p| unsafe { p.as_ref() });
-    // SAFETY: caller guarantees `log` / `env` point at process-lifetime
+    // SAFETY: caller guarantees `env` points at process-lifetime
     // Transpiler-owned storage with no aliasing `&mut` live across this call.
-    let (log_ref, env_ref): (&mut bun_ast::Log, &mut bun_dotenv::Loader) =
-        unsafe { (log.as_mut(), env.as_mut()) };
+    let env_ref = unsafe { env.as_mut() };
 
     let pm: *mut PackageManager = crate::package_manager::init_with_runtime(
-        log_ref,
+        log,
         bun_install,
         &crate::package_manager::CommandLineArguments {
             prefer_offline,
@@ -472,7 +470,7 @@ unsafe fn __bun_resolver_init_package_manager(
             | bun_resolver::Error::UnreadableConfig),
         ) => err,
         other => {
-            log_ref.add_zig_error_with_note(
+            log.add_zig_error_with_note(
                 other.name(),
                 format_args!("while initializing the auto-install package manager"),
             );

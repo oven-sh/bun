@@ -8,6 +8,7 @@ use core::ffi::{c_int, c_void};
 use core::ptr::NonNull;
 
 use bun_bundler::Transpiler;
+use bun_core::StringView;
 use bun_core::scoped::{ScopedCell as _, ScopedFlag as _, SetForScope};
 use bun_io as Async;
 use bun_resolver::StandaloneModuleGraph as _;
@@ -86,6 +87,7 @@ pub struct EntryPointResult {
     pub throw_being_reported: Cell<Option<JSValue>>,
     /// Whether a handler took that throw, until the promise of the entry point rejects with it.
     pub throw_was_handled: Cell<Option<bool>>,
+    pub throw_was_reported: Cell<bool>,
 }
 
 /// Downstream-compat alias: lib.rs previously exposed `virtual_machine::InitOptions`.
@@ -211,16 +213,13 @@ fn used_before_init() -> ! {
 pub struct VirtualMachine {
     pub global: EnginePtr<JSGlobalObject>,
     // allocator dropped per §Allocators (global mimalloc)
-    // LIFETIME-ERASED: `Transpiler<'a>` borrows `log`/`allocator`; VM is
-    // self-referential and cannot carry `<'a>`, so we erase to `'static` and the
-    // owner guarantees the borrowed `log` outlives the VM (see `init`).
+    // LIFETIME-ERASED: `Transpiler<'a>` borrows the VM's arena, and the VM cannot carry `<'a>`.
     pub transpiler: JsCell<Transpiler<'static>>,
     /// `None` when hot reload is disabled.
     pub bun_watcher: JsCell<Option<bun_watcher::OwnedWatcher>>,
     pub(crate) console: Box<crate::console_object::ConsoleObject>,
-    // BORROW_PARAM (`&'a mut bun_ast::Log` per LIFETIMES.tsv) — raw NonNull
-    // used because VM is self-referential and cannot carry `<'a>`.
-    pub log: Cell<Option<NonNull<bun_ast::Log>>>,
+    /// The same log as `transpiler.resolver.log`.
+    pub log: &'static bun_ast::Log,
     /// Path of the entry module: the user's module that runs first. `None` when there is none, as
     /// for `bun bake`, where the program is a built-in module (`main_entry_point`). BACKREF —
     /// borrows process-argv, the resolver's
@@ -971,6 +970,7 @@ pub(crate) fn pretends_to_be_node() -> bool {
 }
 
 unsafe extern "C" {
+    safe fn Bun__errorOfMain(global: &JSGlobalObject, main: &StringView<'_>) -> JSValue;
     safe fn Bun__exceptionThatThrew(global: &JSGlobalObject, value: JSValue) -> JSValue;
     safe fn Bun__locateFatalException(
         global: &JSGlobalObject,
@@ -1540,22 +1540,6 @@ impl VirtualMachine {
             .swap(0, core::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The log that [`init`](Self::init) was lent.
-    #[inline]
-    pub fn log_ref(&self) -> Option<&bun_ast::Log> {
-        // Reborrow `&mut Log` → `&Log`; the single `unsafe` deref lives in
-        // `log_mut()` (set-once `Option<NonNull>` accessor pattern).
-        self.log_mut().map(|l| &*l)
-    }
-
-    /// Safe `&mut bun_ast::Log` accessor. See [`Self::log_ref`].
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub fn log_mut(&self) -> Option<&mut bun_ast::Log> {
-        // SAFETY: `init`'s caller keeps the log alive while the VM runs; single-JS-thread invariant.
-        self.log.get().map(|mut p| unsafe { p.as_mut() })
-    }
-
     /// Safe `&WebWorker` accessor for the optional owning worker. The
     /// `WebWorker` is a heap allocation owned by C++ that outlives this VM.
     #[inline]
@@ -2084,6 +2068,7 @@ impl VirtualMachine {
         global_object: &JSGlobalObject,
         err: JSValue,
     ) -> bool {
+        self.entry_point_result.throw_was_reported.set(true);
         if let Some(handled) = self.entry_point_result.throw_was_handled.take() {
             return handled;
         }
@@ -2179,6 +2164,7 @@ impl VirtualMachine {
                 // normal path; process_exit() RETURNS on a worker, so the
                 // main-thread process_exit(7)+panic below would crash.
                 self.exit_handler.exit_code.set(1);
+                self.entry_point_result.throw_was_reported.set(true);
                 (self.on_unhandled_rejection.get())(self, global_object, err);
                 return false;
             }
@@ -2204,6 +2190,7 @@ impl VirtualMachine {
         let (err, thrown) = if substitute.is_empty() {
             (err, thrown)
         } else {
+            self.entry_point_result.throw_was_reported.set(true);
             (substitute, substitute)
         };
         if handled && origin == UncaughtExceptionOrigin::Exception {
@@ -2280,8 +2267,25 @@ impl VirtualMachine {
     fn print_fatal_report(&self, global_object: &JSGlobalObject, err: JSValue) {
         self.unhandled_error_counter.update(|n| n + 1);
         self.exit_handler.exit_code.set(1);
+        if let Some(first) = self.unreported_throw_of_entry_point(err) {
+            (self.on_unhandled_rejection.get())(self, global_object, first);
+        }
         (self.on_unhandled_rejection.get())(self, global_object, err);
         Self::print_version_after_fatal_report();
+    }
+
+    /// For a run that `fatal` ends before whoever loads the entry point gets to look.
+    pub(crate) fn unreported_throw_of_entry_point(&self, fatal: JSValue) -> Option<JSValue> {
+        let load = self.pending_internal_promise()?;
+        let can_be_caught = self.is_in_preload.get() || self.has_patched_run_main.get();
+        let error = match load.status() {
+            _ if self.entry_point_result.throw_was_reported.get() => return None,
+            crate::js_promise::Status::Rejected => load.result(self.jsc_vm()),
+            crate::js_promise::Status::Fulfilled => return None,
+            _ if can_be_caught => return None,
+            _ => Bun__errorOfMain(self.global(), &StringView::borrow_utf8(self.main()?)),
+        };
+        (!error.is_empty() && error != fatal.to_error().unwrap_or(fatal)).then_some(error)
     }
 
     /// The listeners of 'exit' run before the report, and can change the exit code.
@@ -2296,6 +2300,9 @@ impl VirtualMachine {
         self.exit_handler.exit_code.set(1);
         self.exits_like_node.set(true);
         ExitHandler::dispatch_on_exit(self);
+        if let Some(first) = self.unreported_throw_of_entry_point(err) {
+            self.print_error_like_node(first);
+        }
         Bun__printFatalException(global_object, err, location);
         Self::print_version_after_fatal_report();
         (hooks.process_exit)(global_object, self.exit_handler.exit_code.get());
@@ -3281,9 +3288,9 @@ impl VirtualMachine {
     /// Note: every step that names a `bun_runtime` / `bun_webcore` type
     /// (`Timer.All.init`, `Body.Value.HiveAllocator`, `configureDebugger`) is
     /// dispatched through `RuntimeHooks::init_runtime_state` so `bun_jsc` does
-    /// not name those types directly. `log` outlives what the VM runs.
+    /// not name those types directly.
     pub fn init(
-        log: *mut bun_ast::Log,
+        log: &'static bun_ast::Log,
         mut opts: InitOptions,
     ) -> crate::CrateResult<&'static VirtualMachine> {
         jsc::mark_binding();
@@ -3333,7 +3340,7 @@ impl VirtualMachine {
             transpiler: JsCell::new(transpiler),
             bun_watcher: JsCell::new(None),
             console,
-            log: Cell::new(NonNull::new(log)),
+            log,
             main: JsCell::new(None),
             main_entry_point: Cell::new(MainEntryPoint::File),
             did_look_for_server: Cell::new(false),
@@ -3467,12 +3474,15 @@ impl VirtualMachine {
         vm.reach_milestone(Milestone::NodeStart);
         if opts.is_main_thread {
             MAIN_THREAD_VM.store(this.as_ptr(), core::sync::atomic::Ordering::Release);
+            let args = &vm.transpiler.get().options.transform_options;
+            bun_options_types::context::set_shared_args(std::sync::Arc::clone(args));
         }
 
         vm.transpiler.with_mut(|t| {
             t.options.emit_dce_annotations = false;
             t.options.global_cache = opts.global_cache;
             t.resolver.opts.global_cache = opts.global_cache;
+            t.resolver.package_manager_log = opts.is_main_thread.then_some(log);
             t.resolver.opts.preserve_symlinks = preserve_symlinks;
             t.resolver.prefer_module_field = false;
             if bun_options_types::node_module_flags::RequireModule::LikeNode.is_set() {
@@ -3892,8 +3902,17 @@ impl VirtualMachine {
             if !self.transpiler.get().options.disable_transpilation {
                 self.has_loaded.set(true);
             }
-            jsc::from_js_host_call_generic(global, || Bun__loadBuiltinEntryPoint(global, builtin))?
-                .ok_or(crate::CrateError::JSError)?
+            let promise = jsc::from_js_host_call_generic(global, || {
+                Bun__loadBuiltinEntryPoint(global, builtin)
+            })?
+            .ok_or(crate::CrateError::JSError)?;
+            if matches!(builtin, BuiltinEntryPoint::NodeWorker) {
+                // The Worker reports it. Rejected already: a script threw.
+                promise.set_handled();
+                (self.entry_point_result.evaluated_as_cjs)
+                    .set(promise.status() == crate::js_promise::Status::Rejected);
+            }
+            promise
         } else if self.main_entry_point.get() != MainEntryPoint::File
             && !self.transpiler.get().options.disable_transpilation
         {
@@ -4014,7 +4033,8 @@ pub fn process_fetch_log(
         })
     };
 
-    let error = match log.msgs.len() {
+    let msgs = log.msgs.get_mut();
+    let error = match msgs.len() {
         0 => {
             let msg = bun_ast::Msg {
                 data: bun_ast::range_data(
@@ -4030,7 +4050,7 @@ pub fn process_fetch_log(
         1 => {
             // Note: `Msg` is not `Copy`, so move it out — the caller deinits
             // the log immediately after, so consuming the vec is sound.
-            let msg = log.msgs.swap_remove(0);
+            let msg = msgs.swap_remove(0);
             msg_to_js(msg)
         }
 
@@ -4042,8 +4062,8 @@ pub fn process_fetch_log(
             // the earlier cells and free their native
             // `BuildMessage`/`ResolveMessage` out from under us.
             let mut errors_stack: [JSValue; 256] = [JSValue::default(); 256];
-            let len = log.msgs.len().min(errors_stack.len());
-            for (i, msg) in log.msgs.drain(..len).enumerate() {
+            let len = msgs.len().min(errors_stack.len());
+            for (i, msg) in msgs.drain(..len).enumerate() {
                 errors_stack[i] = msg_to_js(msg);
             }
 
@@ -4522,7 +4542,9 @@ impl VirtualMachine {
     /// Returns the `tls.setDefaultCACertificates()` list, or `None` if it was never called.
     /// The default store is one for the process, so a Worker that differs has a list from the start.
     pub(crate) fn tls_default_ca(&self) -> Option<&[Box<[u8]>]> {
+        use bun_removable_features::{Feature, is_removed};
         if let Some(uses_system) = (self.worker_ref()).and_then(|it| it.limits.uses_system_ca)
+            && !(is_removed(Feature::Tls) && is_removed(Feature::HttpClient))
             && bun_core::Global::default_ca_store_differs(uses_system)
             && self.rare_data().tls_default_ca().is_none()
         {
@@ -4915,13 +4937,11 @@ impl VirtualMachine {
     /// `PackageManager` is exactly that struct, just type-erased at a lower
     /// tier.
     ///
-    /// Panics when the lazy init fails. Only for `bun:internal-for-testing`'s `parseLockfile`.
+    /// Only for `bun:internal-for-testing`'s `parseLockfile`.
     #[inline]
-    pub fn package_manager(&self) -> *mut bun_install::PackageManager {
-        self.transpiler
-            .with_mut(Transpiler::get_package_manager)
-            .expect("package manager init")
-            .cast()
+    pub fn package_manager(&self) -> bun_bundler::Result<*mut bun_install::PackageManager> {
+        let manager = self.transpiler.with_mut(Transpiler::get_package_manager)?;
+        Ok(manager.cast())
     }
 
     /// Starts the process again with the same arguments, as `--watch` does on a change. Emits the
@@ -5024,9 +5044,9 @@ impl VirtualMachine {
         let global = self.global();
         let reason = if global.has_exception() {
             Err(jsc::JsError::Thrown)
-        } else if let Some(log) = self.log_mut().filter(|log| log.has_errors()) {
-            let reason = log.to_js(global, format_args!("Failed to load"));
-            log.reset();
+        } else if self.log.has_errors() {
+            let reason = self.log.to_js(global, format_args!("Failed to load"));
+            self.log.reset();
             reason
         } else {
             Ok(global.create_error_instance(format_args!(
@@ -5074,11 +5094,10 @@ impl VirtualMachine {
     /// Note: shares ~90% with [`init`]; the differences are (a) the
     /// transpiler is built without `Config::configureTransformOptionsForBunVM`,
     /// (b) `standalone_module_graph` is mandatory and propagated into the
-    /// resolver, (c) `configureLinkerWithAutoJSX(false)` instead of
-    /// `configureLinker()`. Rather than re-open-code the 80-line struct init,
+    /// resolver. Rather than re-open-code the 80-line struct init,
     /// we route through [`init`] and patch the deltas.
     pub fn init_with_module_graph(
-        log: *mut bun_ast::Log,
+        log: &'static bun_ast::Log,
         opts: Options,
     ) -> crate::CrateResult<&'static VirtualMachine> {
         let graph = opts.graph.expect("init_with_module_graph requires graph");
@@ -5097,9 +5116,6 @@ impl VirtualMachine {
         vm.transpiler
             .with_mut(|t| t.resolver.standalone_module_graph = Some(graph));
         vm.let_heap_take_initial_module_graph(graph);
-        // Avoid reading from tsconfig.json & package.json when in standalone mode
-        vm.transpiler
-            .with_mut(|t| t.configure_linker_with_auto_jsx(false));
         IS_SMOL_MODE.store(opts.smol, core::sync::atomic::Ordering::Relaxed);
         Ok(vm)
     }
@@ -5110,7 +5126,7 @@ impl VirtualMachine {
     /// note). All accesses on `worker` here are read-only.
     pub(crate) fn init_worker(
         worker: &crate::web_worker::WebWorker,
-        log: *mut bun_ast::Log,
+        log: &'static bun_ast::Log,
         opts: Options,
     ) -> crate::CrateResult<&'static VirtualMachine> {
         let init_opts = InitOptions {
@@ -5144,8 +5160,6 @@ impl VirtualMachine {
             t.resolver.standalone_module_graph = opts.graph.map(|graph| graph as _);
             if opts.graph.is_none() {
                 t.configure_linker();
-            } else {
-                t.configure_linker_with_auto_jsx(false);
             }
         });
         Ok(vm)
@@ -5153,7 +5167,7 @@ impl VirtualMachine {
 
     /// Creates a `VirtualMachine` configured for the bake (dev server) runtime.
     pub fn init_bake(
-        log: *mut bun_ast::Log,
+        log: &'static bun_ast::Log,
         opts: Options,
     ) -> crate::CrateResult<&'static VirtualMachine> {
         let init_opts = InitOptions {
@@ -5718,52 +5732,7 @@ impl VirtualMachine {
         }
 
         // Swap in a fresh log so resolver errors don't pollute the VM's main log.
-        // `vm.log` is set in `init` and never cleared.
-        let old_log: NonNull<bun_ast::Log> = jsc_vm.log.get().expect("vm.log set in init");
-        let old_transpiler_log: *mut bun_ast::Log = jsc_vm.transpiler.get().log;
-        let mut log = bun_ast::Log::default();
-        let log_ptr = &raw mut log;
-        jsc_vm.log.set(NonNull::new(log_ptr));
-        jsc_vm.transpiler.with_mut(|t| t.set_log(log_ptr));
-        if let Some(pm) = jsc_vm.transpiler.get().resolver.package_manager {
-            // SAFETY: the `dyn AutoInstaller` is always `PackageManager`
-            // (sole impl — see `VirtualMachine::package_manager`).
-            unsafe { (*pm.cast::<bun_install::PackageManager>().as_ptr()).log = log_ptr };
-        }
-        // Note: the restore must fire on every exit
-        // (including `?` from `ResolveMessage::create` below), so the VM's
-        // `log` cannot be left pointing at the dropped stack `log`.
-        struct RestoreLog<'a> {
-            vm: &'a VirtualMachine,
-            old_log: NonNull<bun_ast::Log>,
-            old_transpiler_log: *mut bun_ast::Log,
-        }
-        impl Drop for RestoreLog<'_> {
-            fn drop(&mut self) {
-                let jsc_vm = self.vm;
-                jsc_vm.log.set(Some(self.old_log));
-                jsc_vm.transpiler.with_mut(|t| {
-                    t.log = self.old_transpiler_log;
-                    t.resolver.log = self.old_log;
-                    t.linker.log = self.old_log.as_ptr();
-                });
-                // `_resolve` may have lazily created the PM with
-                // `pm.log = resolver.log` (our stack `log`), so restore even
-                // if it was `None` when we swapped.
-                if let Some(pm) = jsc_vm.transpiler.get().resolver.package_manager {
-                    // SAFETY: sole `dyn AutoInstaller` impl is `PackageManager`.
-                    unsafe {
-                        (*pm.cast::<bun_install::PackageManager>().as_ptr()).log =
-                            self.old_log.as_ptr();
-                    }
-                }
-            }
-        }
-        let restore = RestoreLog {
-            vm: jsc_vm,
-            old_log,
-            old_transpiler_log,
-        };
+        let log = jsc_vm.log.set_for_scope(bun_ast::Log::default());
 
         jsc_vm.transpiler.with_mut(|t| {
             t.resolver.esm_failure = None;
@@ -5792,14 +5761,15 @@ impl VirtualMachine {
             (jsc_vm.transpiler).with_mut(|t| t.resolver.bust_dir_cache(folder));
         }
         if let Err(err) = resolve_result {
+            let mut log = log.end();
             let import_kind = mode.import_kind();
+            let msgs = log.msgs.get_mut();
             // Find a `.resolve`-metadata msg if the log has one.
-            let resolve_msg_index = log
-                .msgs
+            let resolve_msg_index = msgs
                 .iter()
                 .position(|m| matches!(m.metadata, bun_ast::Metadata::Resolve(_)));
             let mut msg = match resolve_msg_index {
-                Some(i) => log.msgs[i].clone(),
+                Some(i) => msgs[i].clone(),
                 None => {
                     let printed = crate::ResolveMessage::fmt(
                         specifier_utf8.slice(),
@@ -5820,7 +5790,7 @@ impl VirtualMachine {
             };
             // `log` dies with this frame. Deduplicated: `_resolve`'s retry can log a failure twice.
             let mut notes = core::mem::take(&mut msg.notes).into_vec();
-            for (i, logged) in log.msgs.iter().enumerate() {
+            for (i, logged) in msgs.iter().enumerate() {
                 if Some(i) == resolve_msg_index
                     || !matches!(logged.kind, bun_ast::Kind::Err | bun_ast::Kind::Warn)
                     || notes.iter().any(|note| note.text == logged.data.text)
@@ -5875,6 +5845,7 @@ impl VirtualMachine {
             let as_url = (node_may_know_more && mode.is_esm())
                 .then(|| explain_failure_of_url(&specifier_utf8, importer))
                 .flatten();
+            let discarded = jsc_vm.log.set_for_scope(bun_ast::Log::default());
             let node_error = match as_url {
                 Some(error) => Some(error),
                 _ if node_may_know_more => jsc_vm.transpiler.with_mut(|t| {
@@ -5890,7 +5861,7 @@ impl VirtualMachine {
                 }
                 _ => refusal.map(|code| NodeError::new(code, String::new())),
             };
-            drop(restore);
+            drop(discarded);
             if IS_A_FILE_PATH && bun_watcher::dependencies::is_reporting() {
                 crate::hot_reloader::report_missing_dependency(specifier, source);
             }
@@ -5910,7 +5881,7 @@ impl VirtualMachine {
 
         let path = bun_core::String::clone_utf8(result.path);
         if let Some(package) = package_with_invalid_main {
-            drop(restore);
+            drop(log);
             let package_json_path = bun_core::String::clone_utf8(package.source.path.text);
             let main = bun_core::String::clone_utf8(package.main());
             // SAFETY: the strings outlive the call.
@@ -6603,11 +6574,7 @@ impl VirtualMachine {
                 self.had_errors
                     .set(self.had_errors.get() || build_error.msg.kind == bun_ast::Kind::Err);
                 if exception_list.is_some() {
-                    // `log_mut()` is the centralized set-once `Option<NonNull>`
-                    // accessor — single audited deref lives there.
-                    if let Some(log) = self.log_mut() {
-                        let _ = log.add_msg(build_error.msg.clone());
-                    }
+                    self.log.add_msg(build_error.msg.clone());
                 }
                 bun_core::Output::flush();
                 return true;
@@ -6623,11 +6590,7 @@ impl VirtualMachine {
                 self.had_errors
                     .set(self.had_errors.get() || resolve_error.msg.kind == bun_ast::Kind::Err);
                 if exception_list.is_some() {
-                    // `log_mut()` is the centralized set-once `Option<NonNull>`
-                    // accessor — single audited deref lives there.
-                    if let Some(log) = self.log_mut() {
-                        let _ = log.add_msg(resolve_error.msg.clone());
-                    }
+                    self.log.add_msg(resolve_error.msg.clone());
                 }
                 bun_core::Output::flush();
                 return true;
@@ -7046,7 +7009,7 @@ impl VirtualMachine {
                     let text = bun_sys::File::read_from(bun_sys::Fd::cwd(), top_path.slice());
                     break 'code bun_core::Utf8Bytes::Owned(text.unwrap_or_default());
                 }
-                let mut log = bun_ast::Log::default();
+                let log = bun_ast::Log::default();
                 let Ok(original_source) = bun_removable_features::call_removable_or!(
                     RuntimeTranspiler,
                     ReturnDefault,
@@ -7057,7 +7020,7 @@ impl VirtualMachine {
                     &frames[top].source_url,
                     &bun_core::String::EMPTY,
                     None,
-                    &mut log,
+                    &log,
                     FetchFlags::PrintSource,
                 ) else {
                     // Source is gone; the frames still get remapped below.

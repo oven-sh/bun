@@ -18,7 +18,7 @@ type PResult<T> = crate::CrateResult<T>;
 // The 30+ per-token `t_*` helpers are private; only `parse_prefix` is surfaced. Helper
 // names pfx_-prefixed to avoid colliding with parseStmt.rs / parseSuffix.rs mixins on the same `P`.
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
     fn pfx_t_super(p: &mut Self, level: Level) -> PResult<Expr> {
         let loc = p.lexer.loc();
         let super_range = p.lexer.range();
@@ -265,8 +265,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 ..Default::default()
             }]);
 
-            let _ = p
-                .push_scope_for_parse_pass(scope::Kind::FunctionArgs, loc)
+            p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, loc)
                 .expect("unreachable");
             // pop_scope runs before `?` propagates
             let mut fn_or_arrow_data = FnOrArrowDataParse {
@@ -544,8 +543,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.lexer.next()?;
         let mut name: Option<js_ast::LocRef> = None;
 
-        let _ = p
-            .push_scope_for_parse_pass(scope::Kind::ClassName, loc)
+        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc)
             .expect("unreachable");
 
         // Parse an optional class name
@@ -609,8 +607,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.lexer.next()?;
         let mut name: Option<js_ast::LocRef> = None;
 
-        let _ = p
-            .push_scope_for_parse_pass(scope::Kind::ClassName, loc)
+        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc)
             .expect("unreachable");
 
         // Parse an optional class name

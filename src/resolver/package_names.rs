@@ -1,7 +1,6 @@
 //! What a build asks so that an executable finds its entry points by the names of their packages.
 
 use core::ops::DerefMut;
-use core::ptr::NonNull;
 
 use bun_ast::{ImportKind, Log};
 use bun_core::scoped::SetForScope;
@@ -201,11 +200,6 @@ pub fn add_hidden_names(mut names: Vec<PackageName>, hidden: Vec<PackageName>) -
 }
 
 impl Resolver<'_> {
-    #[must_use]
-    fn logging_to<'r>(&'r mut self, log: &'r mut Log) -> impl DerefMut<Target = Self> {
-        SetForScope::new(self, |this| &mut this.log, NonNull::from(log))
-    }
-
     /// A bundler takes `module` where it can. `bun run`, whose answers these are, takes `main`.
     #[must_use]
     fn preferring_main_field(&mut self) -> impl DerefMut<Target = Self> {
@@ -248,9 +242,8 @@ impl Resolver<'_> {
         let folder = bun_paths::to_native(root.source_path);
         let folder = bun_paths::without_trailing_sep(&folder);
         let public_root = bun_paths::without_trailing_sep(root.public_path);
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
-        let mut this = this.preferring_main_field();
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
         let this = &mut *this;
         let mut names = Vec::new();
         let separator = &[bun_paths::SEP][..];
@@ -380,9 +373,8 @@ impl Resolver<'_> {
             .collect();
         compiled.sort_unstable();
         compiled.dedup();
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
-        let mut this = this.preferring_main_field();
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
         let this = &mut *this;
         let mut places = list_places(folders);
         places.retain(|place| {
@@ -514,9 +506,8 @@ impl Resolver<'_> {
         asked.dedup();
         let separator = &[bun_paths::SEP][..];
         let generation = self.generation;
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
-        let mut this = this.preferring_main_field();
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
         let this = &mut *this;
         let mut names = Vec::new();
         let is_compiled = |path: &[u8]| {
@@ -699,9 +690,8 @@ impl Resolver<'_> {
         let places = list_places(folders);
 
         // A name that leads nowhere is no error of the build.
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
-        let mut this = this.preferring_main_field();
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
         let this = &mut *this;
         let mut names = Vec::new();
         // Only a folder above an entry point can lead to one.
@@ -828,8 +818,7 @@ impl Resolver<'_> {
     ) -> Vec<PackageName> {
         let root_directory = bun_paths::to_native(root.source_path);
         let root_directory = bun_paths::without_trailing_sep(&root_directory);
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
+        let _unread_log = self.log.set_for_scope(Log::default());
         let mut names = Vec::new();
         for name in refused {
             let Some(package) = Package::parse_name(&name.specifier) else {
@@ -840,7 +829,7 @@ impl Resolver<'_> {
                 .filter(|folder| last_component(folder) != NODE_MODULES)
                 .find(|&folder| {
                     let installed = Path::from_parts(&[folder, NODE_MODULES, package]);
-                    this.read_dir_info_ignore_error(&installed).is_some()
+                    self.read_dir_info_ignore_error(&installed).is_some()
                 });
             let Some(relative) = place.and_then(|it| to_relative_specifier(root_directory, it))
             else {

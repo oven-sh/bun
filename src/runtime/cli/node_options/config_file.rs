@@ -137,9 +137,8 @@ impl Reader<'_> {
         }
         bun_ast::initialize_store();
         let source = bun_ast::Source::init_path_string(path, contents);
-        let mut log = bun_ast::Log::init();
-        let Ok(parsed) = bun_parsers::json::ParsedJson::parse_npm_manifest(&source, &mut log)
-        else {
+        let log = bun_ast::Log::init();
+        let Ok(parsed) = bun_parsers::json::ParsedJson::parse_npm_manifest(&source, &log) else {
             invalid!("Can't parse {path}");
         };
         let bun_ast::ExprData::EObjectJSON(root) = &parsed.root.data else {

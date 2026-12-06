@@ -138,7 +138,7 @@ pub(crate) mod run_compiled;
 pub(crate) mod startup_options;
 #[path = "upgrade_command.rs"]
 pub(crate) mod upgrade_command;
-// MOVE_UP: `--analyze` branch + `Cli.log_` access of
+// MOVE_UP: `--analyze` branch of
 // `bun_install::update_package_json_and_install{,_catch_error}` — see file header.
 #[path = "add_command.rs"]
 pub(crate) mod add_command;
@@ -250,8 +250,7 @@ pub(crate) static Bun__Node__DisabledWarnings: std::sync::OnceLock<Vec<Box<[u8]>
 
 /// Backing storage for [`cli_arena`]. Written exactly once in [`Cli::start`]
 /// during single-threaded process startup (before `Command::start`, hence
-/// before any `cli_arena()` / `cli_dupe` caller), then read freely — same
-/// "init once in `start()`" shape as `cli::LOG_`.
+/// before any `cli_arena()` / `cli_dupe` caller), then read freely.
 ///
 /// `RacyCell<MaybeUninit<…>>`, **not** `std::sync::LazyLock`: `LazyLock`'s init
 /// thunk and the `std::sync::Once` poison/slow path it forces are `#[cold]`, and
@@ -353,10 +352,6 @@ pub(crate) mod cli {
 
     pub(crate) use bun_options_types::compile_target::CompileTarget;
 
-    // Process-global, init in start().
-    pub(crate) static LOG_: bun_core::RacyCell<core::mem::MaybeUninit<bun_ast::Log>> =
-        bun_core::RacyCell::new(core::mem::MaybeUninit::uninit());
-
     /// `#[inline(never)]`: this is the first Rust call after `main()` (see
     /// `src/runtime/bin_entry/mod.rs`) and the head of the `bun <file>` / `bun run`
     /// startup chain. It must stay a concrete symbol so lld's
@@ -367,13 +362,11 @@ pub(crate) mod cli {
     /// crate-alphabetical order, scattering the cold-start path across pages
     /// shared with bundler/install/css/panic-format bodies.
     #[inline(never)]
-    pub(crate) fn start() {
+    pub(crate) fn start() -> ! {
         // `bun_crash_handler::cli_state::is_main_thread()` (used to print the
         // `panic(main thread): …` header) compares against a stored OS tid.
         bun_crash_handler::cli_state::set_main_thread_id(bun_threading::current_thread_id());
         bun_core::set_start_time(bun_core::time::nano_timestamp());
-        // SAFETY: single-threaded process startup; nothing else refers to `LOG_` yet.
-        let log = unsafe { (*LOG_.get()).write(bun_ast::Log::init()) };
         // Init the process-lifetime CLI arena here (not via `LazyLock` on first
         // use) — see `super::CLI_ARENA`. The write happens before any worker
         // thread is spawned and before `Command::start` (the first
@@ -382,7 +375,12 @@ pub(crate) mod cli {
         unsafe { (*super::CLI_ARENA.get()).write(bun_alloc::Arena::new()) };
 
         // (The panic hook is installed by `bun_crash_handler::init()` in `bin_entry::main`.)
-        if let Err(err) = Command::start(log) {
+        bun_ast::Log::init().with_static(dispatch)
+    }
+
+    fn dispatch(log: &'static bun_ast::Log) -> ! {
+        let slot = &mut core::mem::MaybeUninit::uninit();
+        if let Err(err) = Command::start(Command::UninitContext { slot, log }) {
             // Print accumulated diagnostics BEFORE the
             // generic `handle_root_error` "An internal error occurred (..)"
             // message. The bake production path returns `error.BuildFailed`
@@ -391,6 +389,7 @@ pub(crate) mod cli {
             let _ = log.print(bun_core::Output::error_writer());
             bun_crash_handler::handle_root_error(err);
         }
+        Global::exit(0)
     }
 }
 pub(crate) use cli as Cli;
@@ -615,19 +614,10 @@ pub(crate) mod command {
     pub(crate) use bun_options_types::command_tag::{LOADS_CONFIG, USES_GLOBAL_OPTIONS};
     pub(crate) use bun_options_types::context::{Context, ContextData, HotReload};
 
-    // Process-lifetime
-    // storage, written exactly once in `create_context_data` during
-    // single-threaded startup. The pointer to it is published via
-    // `bun_options_types::context::set_global` (single source of truth).
-    static CONTEXT_DATA: bun_core::RacyCell<core::mem::MaybeUninit<ContextData>> =
-        bun_core::RacyCell::new(core::mem::MaybeUninit::uninit());
-
-    /// Process-global CLI context handle.
-    #[inline]
-    pub(crate) fn get() -> Context<'static> {
-        // SAFETY: only called after `create_context_data` published the ctx
-        // during single-threaded startup; callers treat the result as read-mostly.
-        unsafe { &mut *bun_options_types::context::global_ptr() }
+    /// `slot` is in the stack frame of `Cli::dispatch`, which never returns.
+    pub(crate) struct UninitContext<'a> {
+        pub(crate) slot: &'a mut core::mem::MaybeUninit<ContextData>,
+        pub(crate) log: &'static bun_ast::Log,
     }
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -1014,36 +1004,17 @@ pub(crate) mod command {
         Tag::AutoCommand
     }
 
-    /// Initialize the process-global `CONTEXT_DATA` and publish it via
-    /// `Context::set_global`. Shared by `create_context_data` and the
-    /// standalone-graph fast path in `start()`.
-    fn write_context_no_parse(log: &mut bun_ast::Log) -> &'static mut ContextData {
-        // SAFETY: single-threaded CLI startup; first and only write to
-        // `CONTEXT_DATA` for the process lifetime. `log` is the `&'static mut`
-        // borrow of `Cli::LOG_` taken in `Cli::start()`, so storing its raw
-        // address is sound for the process lifetime.
-        //
-        // One `ContextData::default()` is constructed and written in place,
-        // then the two non-default fields are patched on the live storage —
-        // avoids the second `Default` temporary (and its drop) that the
-        // `..Default::default()` struct-update form would build on the stack.
-        unsafe {
-            let ctx = (*CONTEXT_DATA.get()).write(ContextData::default());
-            ctx.log = std::ptr::from_mut::<bun_ast::Log>(log);
-            ctx.start_time = bun_core::start_time();
-            bun_options_types::context::set_global(ctx);
-            ctx
-        }
+    fn write_context_no_parse(uninit: UninitContext<'_>) -> &mut ContextData {
+        let UninitContext { slot, log } = uninit;
+        let ctx = slot.write(ContextData::new(log));
+        ctx.start_time = bun_core::start_time();
+        ctx
     }
 
-    /// `ContextData.create` — populates the global ctx and runs `Arguments::parse`.
+    /// `ContextData.create` — populates `uninit` and runs `Arguments::parse`.
     ///
     /// `Tag` lacks `ConstParamTy` (lower-tier crate), so `cmd` is a runtime
     /// arg; the runtime `USES_GLOBAL_OPTIONS` set covers per-command gating.
-    /// Returns `&'static mut` to the process-global `CONTEXT_DATA`. Sound
-    /// because CLI dispatch is single-threaded and this is the sole live
-    /// borrow at the time of return; callers thread it down via the `ctx`
-    /// parameter rather than re-deriving.
     ///
     /// `#[inline(never)]`: this is the `init` step of the `bun run <script>`
     /// dispatch chain (`exec_auto_or_run → init → RunCommand::exec_with_cfg`)
@@ -1054,11 +1025,11 @@ pub(crate) mod command {
     #[inline(never)]
     pub(crate) fn create_context_data(
         cmd: Tag,
-        log: &mut bun_ast::Log,
-    ) -> crate::Result<&'static mut ContextData> {
+        uninit: UninitContext<'_>,
+    ) -> crate::Result<&mut ContextData> {
         bun_crash_handler::cli_state::set_cmd_char(cmd.char());
 
-        let ctx = write_context_no_parse(log);
+        let ctx = write_context_no_parse(uninit);
 
         if USES_GLOBAL_OPTIONS[cmd] {
             ctx.args = arguments::parse(cmd, ctx)?;
@@ -1086,7 +1057,7 @@ pub(crate) mod command {
     /// / `exec_auto_or_run` adjacent), instead of fat-LTO inlining it into
     /// `Cli::start` and re-scattering the per-tag tail calls.
     #[inline(never)]
-    pub(crate) fn start(log: &mut bun_ast::Log) -> crate::Result<()> {
+    pub(crate) fn start(uninit: UninitContext<'_>) -> crate::Result<()> {
         use bun_removable_features::call_removable;
 
         crate::cli::startup_options::refuse_code_without_interpreter();
@@ -1124,7 +1095,7 @@ pub(crate) mod command {
             if let Some(graph) = bun_standalone_graph::Graph::from_executable() {
                 // Never taken for a plain `bun` binary; ~2 KB of argv-splice
                 // and ctx-setup code lives behind this cold call.
-                return boot_standalone(graph?, log);
+                return boot_standalone(graph?, uninit);
             }
             // Only `bun build --compile` removes the command line, so this file had a program.
             if bun_removable_features::is_removed(bun_removable_features::Feature::Tools) {
@@ -1141,7 +1112,7 @@ pub(crate) mod command {
                 .starts_with(run_compiled::PROGRAM_FILE_FLAG)
             && let Some(graph) = run_compiled::load_program_file()?
         {
-            return boot_standalone(graph, log);
+            return boot_standalone(graph, uninit);
         }
 
         // Fast path: `bun -v` / `bun --version` / `bun --revision`, the
@@ -1215,7 +1186,13 @@ pub(crate) mod command {
                     .map(bun_core::ZStr::as_bytes)
                     .is_some_and(looks_like_run_entrypoint)
                 {
-                    return call_removable!(Tools, Abort, exec_auto_or_run, Tag::AutoCommand, log);
+                    return call_removable!(
+                        Tools,
+                        Abort,
+                        exec_auto_or_run,
+                        Tag::AutoCommand,
+                        uninit
+                    );
                 }
             }
         }
@@ -1241,7 +1218,7 @@ pub(crate) mod command {
 
         match tag {
             Tag::AutoCommand | Tag::RunCommand => {
-                call_removable!(Tools, Abort, exec_auto_or_run, tag, log)
+                call_removable!(Tools, Abort, exec_auto_or_run, tag, uninit)
             }
             Tag::HelpCommand => HelpCommand::exec(),
             Tag::ReservedCommand => ReservedCommand::exec(),
@@ -1252,42 +1229,42 @@ pub(crate) mod command {
             Tag::InstallCompletionsCommand => {
                 call_removable!(Tools, Abort, exec_install_completions)
             }
-            Tag::PackageManagerCommand => call_removable!(Install, Abort, exec_pm, log),
-            Tag::RunAsNodeCommand => call_removable!(Tools, Abort, exec_run_as_node, log),
-            Tag::InfoCommand => call_removable!(Install, Abort, bun_info, log),
-            Tag::BuildCommand => call_removable!(BuildCommand, Abort, exec_build, log),
-            Tag::CompileCommand => call_removable!(AotCompiler, Abort, exec_compile, log),
-            Tag::InstallCommand => call_removable!(Install, Abort, exec_install, log),
-            Tag::AddCommand => call_removable!(Install, Abort, exec_add, log),
-            Tag::UpdateCommand => call_removable!(Install, Abort, exec_update, log),
-            Tag::PatchCommand => call_removable!(Install, Abort, exec_patch, log),
-            Tag::PatchCommitCommand => call_removable!(Install, Abort, exec_patch_commit, log),
-            Tag::OutdatedCommand => call_removable!(Install, Abort, exec_outdated, log),
+            Tag::PackageManagerCommand => call_removable!(Install, Abort, exec_pm, uninit),
+            Tag::RunAsNodeCommand => call_removable!(Tools, Abort, exec_run_as_node, uninit),
+            Tag::InfoCommand => call_removable!(Install, Abort, bun_info, uninit),
+            Tag::BuildCommand => call_removable!(BuildCommand, Abort, exec_build, uninit),
+            Tag::CompileCommand => call_removable!(AotCompiler, Abort, exec_compile, uninit),
+            Tag::InstallCommand => call_removable!(Install, Abort, exec_install, uninit),
+            Tag::AddCommand => call_removable!(Install, Abort, exec_add, uninit),
+            Tag::UpdateCommand => call_removable!(Install, Abort, exec_update, uninit),
+            Tag::PatchCommand => call_removable!(Install, Abort, exec_patch, uninit),
+            Tag::PatchCommitCommand => call_removable!(Install, Abort, exec_patch_commit, uninit),
+            Tag::OutdatedCommand => call_removable!(Install, Abort, exec_outdated, uninit),
             Tag::UpdateInteractiveCommand => {
-                call_removable!(Install, Abort, exec_update_interactive, log)
+                call_removable!(Install, Abort, exec_update_interactive, uninit)
             }
-            Tag::PublishCommand => call_removable!(Install, Abort, exec_publish, log),
-            Tag::AuditCommand => call_removable!(Install, Abort, exec_audit, log),
-            Tag::CheckCommand => call_removable!(Check, Abort, exec_check, log),
-            Tag::LintCommand => call_removable!(Lint, Abort, exec_lint, log),
-            Tag::FormatCommand => call_removable!(Fmt, Abort, exec_format, log),
-            Tag::DedupeCommand => call_removable!(Install, Abort, exec_dedupe, log),
-            Tag::PruneCommand => call_removable!(Install, Abort, exec_prune, log),
-            Tag::WhyCommand => call_removable!(Install, Abort, exec_why, log),
-            Tag::BunxCommand => call_removable!(Install, Abort, exec_bunx, log),
-            Tag::ReplCommand => call_removable!(Repl, Abort, exec_repl, log),
-            Tag::RemoveCommand => call_removable!(Install, Abort, exec_remove, log),
-            Tag::LinkCommand => call_removable!(Install, Abort, exec_link, log),
-            Tag::UnlinkCommand => call_removable!(Install, Abort, exec_unlink, log),
-            Tag::TestCommand => call_removable!(TestCommand, Abort, exec_test, log),
-            Tag::GetCompletionsCommand => call_removable!(Tools, Abort, bun_getcompletes, log),
-            Tag::CreateCommand => call_removable!(Create, Abort, bun_create, log),
-            Tag::UpgradeCommand => call_removable!(Upgrade, Abort, exec_upgrade, log),
-            Tag::ExecCommand => call_removable!(Tools, Abort, exec_exec, log),
+            Tag::PublishCommand => call_removable!(Install, Abort, exec_publish, uninit),
+            Tag::AuditCommand => call_removable!(Install, Abort, exec_audit, uninit),
+            Tag::CheckCommand => call_removable!(Check, Abort, exec_check, uninit),
+            Tag::LintCommand => call_removable!(Lint, Abort, exec_lint, uninit),
+            Tag::FormatCommand => call_removable!(Fmt, Abort, exec_format, uninit),
+            Tag::DedupeCommand => call_removable!(Install, Abort, exec_dedupe, uninit),
+            Tag::PruneCommand => call_removable!(Install, Abort, exec_prune, uninit),
+            Tag::WhyCommand => call_removable!(Install, Abort, exec_why, uninit),
+            Tag::BunxCommand => call_removable!(Install, Abort, exec_bunx, uninit),
+            Tag::ReplCommand => call_removable!(Repl, Abort, exec_repl, uninit),
+            Tag::RemoveCommand => call_removable!(Install, Abort, exec_remove, uninit),
+            Tag::LinkCommand => call_removable!(Install, Abort, exec_link, uninit),
+            Tag::UnlinkCommand => call_removable!(Install, Abort, exec_unlink, uninit),
+            Tag::TestCommand => call_removable!(TestCommand, Abort, exec_test, uninit),
+            Tag::GetCompletionsCommand => call_removable!(Tools, Abort, bun_getcompletes, uninit),
+            Tag::CreateCommand => call_removable!(Create, Abort, bun_create, uninit),
+            Tag::UpgradeCommand => call_removable!(Upgrade, Abort, exec_upgrade, uninit),
+            Tag::ExecCommand => call_removable!(Tools, Abort, exec_exec, uninit),
             Tag::FuzzilliCommand if !bun_core::Environment::ENABLE_FUZZILLI => {
                 Err(crate::Error::UnrecognizedCommand)
             }
-            Tag::FuzzilliCommand => call_removable!(Tools, Abort, exec_fuzzilli, log),
+            Tag::FuzzilliCommand => call_removable!(Tools, Abort, exec_fuzzilli, uninit),
         }
     }
 
@@ -1306,7 +1283,7 @@ pub(crate) mod command {
     #[inline(never)]
     fn boot_standalone(
         graph: &'static bun_standalone_graph::Graph,
-        log: &mut bun_ast::Log,
+        uninit: UninitContext<'_>,
     ) -> CmdResult {
         #[cfg(bun_hardened)]
         if bun_resolver::StandaloneModuleGraph::compiled_program(graph).is_some() {
@@ -1361,7 +1338,7 @@ pub(crate) mod command {
                 super::node_options::read_only(options_argv);
 
                 // Handle actual options to parse.
-                let result = init(Tag::AutoCommand, log)?;
+                let result = init(Tag::AutoCommand, uninit)?;
 
                 // Restore full argv so passthrough calculation works correctly
                 bun::set_argv(full_argv);
@@ -1373,7 +1350,7 @@ pub(crate) mod command {
             offset_for_passthrough = 1.min(bun::argv().len());
             super::node_options::read_only(&bun::argv().as_slice()[..offset_for_passthrough]);
 
-            break 'brk write_context_no_parse(log);
+            break 'brk write_context_no_parse(uninit);
         };
 
         ctx.args.target = Some(bun_options_types::schema::api::Target::Bun);
@@ -1396,9 +1373,9 @@ pub(crate) mod command {
     /// `bun [run] <script>` / `bun --version` / bare `bun`. The dominant tag
     /// pair — kept out-of-line so `start` is a jump table, but *not* `#[cold]`.
     #[inline(never)]
-    fn exec_auto_or_run(tag: Tag, log: &mut bun_ast::Log) -> CmdResult {
+    fn exec_auto_or_run(tag: Tag, uninit: UninitContext<'_>) -> CmdResult {
         // Bare `bun` help is served by the empty-positionals fallthrough.
-        let ctx = init(tag, log)?;
+        let ctx = init(tag, uninit)?;
         ctx.args.target = Some(bun_options_types::schema::api::Target::Bun);
 
         // Scripts have no entry point to start from: the project is checked, as by `bun check`.
@@ -1409,7 +1386,7 @@ pub(crate) mod command {
         }
         if runs_several
             && ctx.runtime_options.check
-            && !super::check_command::check_project_before(None)
+            && !super::check_command::check_project_before(&ctx.args, None)
         {
             Global::exit(1);
         }
@@ -1470,7 +1447,7 @@ pub(crate) mod command {
 
         // `bun --check` and `bun run --check` are `bun check`, also where that is a script.
         if no_target && ctx.runtime_options.check && ctx.runtime_options.eval.script.is_empty() {
-            super::check_command::CheckCommand::exec_without_arguments();
+            super::check_command::CheckCommand::exec_without_arguments(ctx);
         }
 
         if !ctx.positionals.is_empty() {
@@ -1530,15 +1507,15 @@ pub(crate) mod command {
 
     #[cold]
     #[inline(never)]
-    fn exec_run_as_node(log: &mut bun_ast::Log) -> CmdResult {
-        let ctx = init(Tag::RunAsNodeCommand, log)?;
+    fn exec_run_as_node(uninit: UninitContext<'_>) -> CmdResult {
+        let ctx = init(Tag::RunAsNodeCommand, uninit)?;
         run_command::RunCommand::exec_as_if_node(ctx)
     }
 
     #[cold]
     #[inline(never)]
-    fn exec_bunx(log: &mut bun_ast::Log) -> CmdResult {
-        let ctx = init(Tag::BunxCommand, log)?;
+    fn exec_bunx(uninit: UninitContext<'_>) -> CmdResult {
+        let ctx = init(Tag::BunxCommand, uninit)?;
         let start_idx = if IS_BUNX_EXE.load(core::sync::atomic::Ordering::Relaxed) {
             0
         } else {
@@ -1550,35 +1527,35 @@ pub(crate) mod command {
 
     #[cold]
     #[inline(never)]
-    fn exec_repl(log: &mut bun_ast::Log) -> CmdResult {
+    fn exec_repl(uninit: UninitContext<'_>) -> CmdResult {
         // Inits with RunCommand (repl reuses run params).
-        let ctx = init(Tag::RunCommand, log)?;
+        let ctx = init(Tag::RunCommand, uninit)?;
         super::repl_command::ReplCommand::exec(ctx)
     }
 
     #[cold]
     #[inline(never)]
-    fn exec_build(log: &mut bun_ast::Log) -> CmdResult {
-        let ctx = init(Tag::BuildCommand, log)?;
+    fn exec_build(uninit: UninitContext<'_>) -> CmdResult {
+        let ctx = init(Tag::BuildCommand, uninit)?;
         super::build_command::BuildCommand::exec(ctx, None)?;
         Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    fn exec_compile(log: &mut bun_ast::Log) -> CmdResult {
-        let ctx = init(Tag::CompileCommand, log)?;
+    fn exec_compile(uninit: UninitContext<'_>) -> CmdResult {
+        let ctx = init(Tag::CompileCommand, uninit)?;
         super::compile_command::CompileCommand::exec_command(ctx)?;
         Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    fn exec_check(log: &mut bun_ast::Log) -> CmdResult {
+    fn exec_check(uninit: UninitContext<'_>) -> CmdResult {
         // CheckCommand parses its own argv.
-        init(Tag::CheckCommand, log)?;
+        let ctx = init(Tag::CheckCommand, uninit)?;
         let argv = argv_zslice();
-        super::check_command::CheckCommand::exec(after_command(&argv, b"check"))
+        super::check_command::CheckCommand::exec(ctx, after_command(&argv, b"check"))
     }
 
     /// What follows `command`, which stands after the flags of `bun` and those of `BUN_OPTIONS`.
@@ -1626,9 +1603,9 @@ pub(crate) mod command {
 
     #[cold]
     #[inline(never)]
-    fn exec_lint(log: &mut bun_ast::Log) -> CmdResult {
+    fn exec_lint(uninit: UninitContext<'_>) -> CmdResult {
         // LintCommand parses its own argv.
-        let ctx = init(Tag::LintCommand, log)?;
+        let ctx = init(Tag::LintCommand, uninit)?;
         let argv = argv_zslice();
         print_help_if_asked_before(b"lint", Tag::LintCommand);
         let knows = super::lint_command::LintCommand::has_flag;
@@ -1637,9 +1614,9 @@ pub(crate) mod command {
 
     #[cold]
     #[inline(never)]
-    fn exec_format(log: &mut bun_ast::Log) -> CmdResult {
+    fn exec_format(uninit: UninitContext<'_>) -> CmdResult {
         // FormatCommand parses its own argv.
-        let ctx = init(Tag::FormatCommand, log)?;
+        let ctx = init(Tag::FormatCommand, uninit)?;
         let argv = argv_zslice();
         print_help_if_asked_before(b"fmt", Tag::FormatCommand);
         let knows = super::format_command::FormatCommand::has_flag;
@@ -1651,15 +1628,15 @@ pub(crate) mod command {
 
     #[cold]
     #[inline(never)]
-    fn exec_audit(log: &mut bun_ast::Log) -> CmdResult {
-        let ctx = init(Tag::AuditCommand, log)?;
+    fn exec_audit(uninit: UninitContext<'_>) -> CmdResult {
+        let ctx = init(Tag::AuditCommand, uninit)?;
         match super::audit_command::AuditCommand::exec(ctx)? {}
     }
 
     #[cold]
     #[inline(never)]
-    fn exec_exec(log: &mut bun_ast::Log) -> CmdResult {
-        let ctx = init(Tag::ExecCommand, log)?;
+    fn exec_exec(uninit: UninitContext<'_>) -> CmdResult {
+        let ctx = init(Tag::ExecCommand, uninit)?;
         if ctx.positionals.len() > 1 {
             super::exec_command::ExecCommand::exec(ctx)?;
         } else {
@@ -1670,8 +1647,8 @@ pub(crate) mod command {
 
     #[cold]
     #[inline(never)]
-    fn exec_fuzzilli(log: &mut bun_ast::Log) -> CmdResult {
-        let ctx = init(Tag::FuzzilliCommand, log)?;
+    fn exec_fuzzilli(uninit: UninitContext<'_>) -> CmdResult {
+        let ctx = init(Tag::FuzzilliCommand, uninit)?;
         super::fuzzilli_command::FuzzilliCommand::exec(ctx)
     }
 
@@ -1682,8 +1659,8 @@ pub(crate) mod command {
             $(
                 #[cold]
                 #[inline(never)]
-                fn $name(log: &mut bun_ast::Log) -> CmdResult {
-                    let ctx = init(Tag::$tag, log)?;
+                fn $name(uninit: UninitContext<'_>) -> CmdResult {
+                    let ctx = init(Tag::$tag, uninit)?;
                     $($path)+(ctx)
                 }
             )*
@@ -1744,12 +1721,12 @@ pub(crate) mod command {
 
     #[cold]
     #[inline(never)]
-    fn bun_getcompletes(log: &mut bun_ast::Log) -> crate::Result<()> {
+    fn bun_getcompletes(uninit: UninitContext<'_>) -> crate::Result<()> {
         use super::add_completions;
         use super::run_command::{Filter, RunCommand};
         use super::shell_completions::ShellCompletions;
 
-        let ctx = init(Tag::GetCompletionsCommand, log)?;
+        let ctx = init(Tag::GetCompletionsCommand, uninit)?;
         // `ctx.positionals` is `Vec<Box<[u8]>>`; clone into a local
         // owned vec so `filter` doesn't borrow `ctx` (passed `&mut` below).
         let positionals: Vec<Box<[u8]>> = ctx.positionals.clone();
@@ -1857,7 +1834,7 @@ pub(crate) mod command {
 
     #[cold]
     #[inline(never)]
-    fn bun_create(log: &mut bun_ast::Log) -> crate::Result<()> {
+    fn bun_create(uninit: UninitContext<'_>) -> crate::Result<()> {
         use super::bunx_command::BunxCommand;
         use super::create_command::{CreateCommand, ExampleTag};
         use bun_core::ZStr;
@@ -1871,7 +1848,7 @@ pub(crate) mod command {
         }
 
         // Create command wraps bunx
-        let ctx = init(Tag::CreateCommand, log)?;
+        let ctx = init(Tag::CreateCommand, uninit)?;
         let args = argv_zslice();
 
         if args.len() <= 2 {
@@ -1993,10 +1970,7 @@ To create a project with the official Next.js scaffolding tool, run
     fn bun_lockb(ctx: &mut ContextData) -> crate::Result<()> {
         use bun_install::lockfile::Printer;
 
-        // SAFETY: single-threaded CLI dispatch; `ctx.log` was populated by
-        // `create_context_data` and no other `&mut Log` borrow is live for the
-        // rest of this function.
-        let log = unsafe { ctx.log_mut() };
+        let log = ctx.log;
         let entry = &ctx.args.entry_points[0];
 
         for arg in bun::argv() {
@@ -2024,12 +1998,12 @@ To create a project with the official Next.js scaffolding tool, run
 
     #[cold]
     #[inline(never)]
-    fn bun_info(log: &mut bun_ast::Log) -> crate::Result<()> {
+    fn bun_info(uninit: UninitContext<'_>) -> crate::Result<()> {
         use bun_install::package_manager_real::{CommandLineArguments, Subcommand as PmSubcommand};
         use bun_install::{PackageManager, Subcommand};
 
         let cli = CommandLineArguments::parse(PmSubcommand::Info)?;
-        let ctx = init(Tag::InfoCommand, log)?;
+        let ctx = init(Tag::InfoCommand, uninit)?;
         let (pm, _) = PackageManager::init(ctx, &cli, Subcommand::Info)?;
 
         // `["info", "<spec>", "<field>"...]`

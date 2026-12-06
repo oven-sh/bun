@@ -31,6 +31,7 @@ pub struct Importer<'a> {
 pub struct Findings {
     pub(crate) refusal: Option<Box<Refusal>>,
     pub(crate) folder_without_entry_point: Option<DirInfoRef>,
+    pub(crate) import_names_a_package: bool,
     pub folder_with_unreadable_package_json: Option<&'static [u8]>,
     /// `require()` got the index file of this package.
     pub package_with_invalid_main: Option<&'static PackageJSON>,
@@ -134,8 +135,8 @@ pub fn has_encoded_separator(path: &[u8]) -> bool {
 fn is_malformed(package_json: &Path) -> bool {
     bun_sys::File::read_from(bun_sys::Fd::cwd(), package_json).is_ok_and(|contents| {
         let source = bun_ast::Source::init_path_string(package_json.as_bytes(), &*contents);
-        let mut log = bun_ast::Log::default();
-        match bun_parsers::json::ParsedJson::parse_package_json(&source, &mut log) {
+        let log = bun_ast::Log::default();
+        match bun_parsers::json::ParsedJson::parse_package_json(&source, &log) {
             Ok(json) => !json.root.is_object(),
             Err(error) => !matches!(error, bun_parsers::Error::StackOverflow),
         }
@@ -303,6 +304,9 @@ impl crate::Resolver<'_> {
             let mut folder = Path::from(bun_paths::without_trailing_sep(folder.abs_path));
             folder.copy_trailing_sep_from(specifier);
             return Some(NodeError::directory_import(&folder, importer.path));
+        }
+        if self.findings.import_names_a_package {
+            return None;
         }
         if specifier.starts_with(b"#") {
             let scope = self.package_scope(importer.path);

@@ -5407,6 +5407,21 @@ static bool isEntryEvaluating(Zig::GlobalObject* globalObject, JSModuleLoader* m
     return cyclic && cyclic->status() >= JSC::CyclicModuleRecord::Status::Evaluating;
 }
 
+extern "C" EncodedJSValue Bun__errorOfMain(Zig::GlobalObject* globalObject, const BunString* main)
+{
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+    auto* entry = globalObject->moduleLoader()->registryEntry(JSC::Identifier::fromString(globalObject->vm(), globalObject->keyOfEntryPoint.isNull() ? main->toWTFString() : globalObject->keyOfEntryPoint));
+    JSValue error = entry && !entry->fetchError() ? entry->error(globalObject) : JSValue();
+    scope.assertNoExceptionExceptTermination();
+    globalObject->vm().defaultMicrotaskQueue().allOf([&](const JSC::QueuedTask& task) {
+        bool settles = entry && ((task.job() == InternalMicrotask::ModuleRegistryModuleSettled && task.arguments()[2] == entry) || (task.job() == InternalMicrotask::AsyncModuleExecutionDone && task.arguments()[2] == entry->record()));
+        if (settles && static_cast<JSPromise::Status>(task.payload()) == JSPromise::Status::Rejected)
+            error = task.arguments()[1];
+        return !error;
+    });
+    return JSValue::encode(error);
+}
+
 extern "C" bool Bun__isEntryEvaluating(Zig::GlobalObject* globalObject)
 {
     return isEntryEvaluating(globalObject, globalObject->moduleLoader());

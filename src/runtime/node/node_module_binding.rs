@@ -71,7 +71,7 @@ pub(crate) fn strip_type_script_types(code: &[u8]) -> StrippedTypeScript {
     options.suppress_warnings_about_weird_code = true;
     let define = bun_js_parser::Define::default();
     let mut log = bun_ast::Log::init();
-    let stripped = bun_js_parser::Parser::init(options, &mut log, &source, &define, &arena)
+    let stripped = bun_js_parser::Parser::init(options, &log, &source, &define, &arena)
         .and_then(|parser| parser.strip_typescript());
 
     let failure = |is_invalid: bool, message: &[u8], lo: usize, hi: usize| {
@@ -85,7 +85,7 @@ pub(crate) fn strip_type_script_types(code: &[u8]) -> StrippedTypeScript {
         }
     };
     // amaro does not look at scopes.
-    let error = log.msgs.iter().find(|msg| {
+    let error = log.msgs.get_mut().iter().find(|msg| {
         msg.kind == bun_ast::Kind::Err && !msg.data.text.ends_with(b" has already been declared")
     });
     if let Some(error) = error {

@@ -31,7 +31,7 @@ impl<'a> ImportScanner<'a> {
         const SCAN_ONLY: bool,
         const HOT_MODULE_RELOADING_TRANSFORMATIONS: bool,
     >(
-        p: &mut P<'p, TYPESCRIPT, SCAN_ONLY>,
+        p: &mut P<'p, '_, TYPESCRIPT, SCAN_ONLY>,
         stmts: &'a mut [Stmt],
         will_transform_to_common_js: bool,
         // Const generics can't gate a param type on a const, so use Option and
@@ -344,8 +344,7 @@ impl<'a> ImportScanner<'a> {
                             }
                             // Follow the chain of replacements to the live symbol.
                             let link = js_ast::symbol::follow_symbols(&p.symbols, name_ref);
-                            // SAFETY: arena-owned slice valid for 'p.
-                            let name = symbol.original_name.slice();
+                            let name = symbol.original_name;
                             let member = p
                                 .module_scope()
                                 .get_member_with_hash(name, js_ast::Scope::get_member_hash(name));
@@ -422,8 +421,7 @@ impl<'a> ImportScanner<'a> {
                                 // Make sure the printer prints this as a property access
                                 let symbol: &mut Symbol =
                                     &mut p.symbols[name_ref.inner_index() as usize];
-                                // SAFETY: `original_name` is an arena-owned slice valid for 'p.
-                                let original_name = symbol.original_name.slice();
+                                let original_name = symbol.original_name;
 
                                 symbol.namespace_alias =
                                     Some(bun_alloc::ast_box(G::NamespaceAlias {
@@ -544,8 +542,7 @@ impl<'a> ImportScanner<'a> {
                                 .contains(import_record::Flags::CONTAINS_IMPORT_STAR)
                                 || !st.star_name_loc.is_empty()
                             {
-                                // SAFETY: arena-owned slice valid for 'p.
-                                let original_name = symbol.original_name.slice();
+                                let original_name = symbol.original_name;
                                 symbol.namespace_alias =
                                     Some(bun_alloc::ast_box(G::NamespaceAlias {
                                         namespace_ref,
@@ -608,11 +605,8 @@ impl<'a> ImportScanner<'a> {
                 js_ast::StmtData::SFunction(st) => {
                     if st.func.flags.contains(bun_ast::flags::Function::IsExport) {
                         if let Some(name) = st.func.name {
-                            // SAFETY: arena-owned slice valid for 'p.
-                            let original_name: &'p [u8] = p.symbols
-                                [name.ref_.inner_index() as usize]
-                                .original_name
-                                .slice();
+                            let original_name =
+                                p.symbols[name.ref_.inner_index() as usize].original_name;
                             p.record_export(name.loc, original_name, name.ref_)?;
                         } else {
                             p.log().add_range_error(
@@ -629,11 +623,8 @@ impl<'a> ImportScanner<'a> {
                 js_ast::StmtData::SClass(st) => {
                     if st.is_export {
                         if let Some(name) = st.class.class_name {
-                            // SAFETY: arena-owned slice valid for 'p.
-                            let original_name: &'p [u8] = p.symbols
-                                [name.ref_.inner_index() as usize]
-                                .original_name
-                                .slice();
+                            let original_name =
+                                p.symbols[name.ref_.inner_index() as usize].original_name;
                             p.record_export(name.loc, original_name, name.ref_)?;
                         } else {
                             p.log().add_range_error(

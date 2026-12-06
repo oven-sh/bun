@@ -3550,8 +3550,7 @@ describe.concurrent("ModuleGraph isolation: competing graphs", () => {
 async function runsFixture(script: string, ...args: string[]) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), join(dir, script), ...args],
-    // Some count objects, and a compilation on another thread keeps the arguments of the call that started it.
-    env: { ...bunEnv, BUN_JSC_useConcurrentJIT: "0" },
+    env: bunEnv,
     stdout: "pipe",
     stderr: "inherit",
     timeout: 30_000,
@@ -3846,7 +3845,7 @@ describe.concurrent("ModuleGraph isolation: a disposed graph leaves nothing behi
     await using proc = Bun.spawn({
       cmd: [bunExe(), join(dir, "disposed-while-building-pages.mjs")],
       cwd: join(dir, "serve-plugin"),
-      env: { ...bunEnv, BUN_JSC_useConcurrentJIT: "0" },
+      env: bunEnv,
       stdout: "pipe",
       stderr: "inherit",
       timeout: 30_000,
@@ -4424,8 +4423,8 @@ test("ModuleGraph isolation: work that continues from one thread-pool step to th
   using made = await newGraph();
   const [ofGraph, ofHost] = [newState("decompress-graph"), newState("decompress-host")];
   const inGraph: Promise<ArrayBuffer> = made.graph.run(() => made.app.decompressALot(ofGraph, gzipped));
-  // Some steps in, not all.
-  await until(() => ofGraph.ticks > 2);
+  // Some steps in, not all: a turn of the loop takes a quarter of them at most, a timer may come after the last.
+  while (ofGraph.ticks <= 2) await new Promise(resolve => setImmediate(resolve));
   made.graph.dispose();
   const stoppedAt = ofGraph.ticks;
   // The host's, started afterwards, runs to the end.

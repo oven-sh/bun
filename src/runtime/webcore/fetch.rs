@@ -412,9 +412,7 @@ fn fetch_impl(
     let vm_verbose_fetch = vm.get_verbose_fetch();
 
     let mut idle_timeout_seconds: Option<core::ffi::c_uint> = None;
-    let mut verbose: http::HTTPVerboseLevel = if vm
-        .log_ref()
-        .is_some_and(|l| l.level.at_least(bun_ast::Level::Debug))
+    let mut verbose: http::HTTPVerboseLevel = if vm.log.level.get().at_least(bun_ast::Level::Debug)
     {
         http::HTTPVerboseLevel::Headers
     } else {

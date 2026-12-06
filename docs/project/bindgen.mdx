@@ -279,7 +279,7 @@ arguments there are.
 | `b.bufferSource.arrayBuffer`                     | `ExternalShared<JSCArrayBuffer>` | the same; the bytes of a view are copied                      |
 | `b.bytes(options)`                               | `&'a [u8]`, and others           | see [Bytes](#bytes)                                           |
 | `b.byteSpan`                                     | `&'a [u8]`                       | not a JS value: [bytes from C++](#calls-between-c-and-rust)   |
-| `b.blob`                                         | `ExternalShared<Blob>`           | a `Blob`                                                      |
+| `b.blob`                                         | `RefPtr<RefCountedBlob>`         | a `Blob`                                                      |
 | `b.callable`                                     | `JsLocal<'a, Callable>`          | a function, or a proxy of one                                 |
 | `b.object`                                       | `JsLocal<'a, JSObject>`          | an object                                                     |
 | `b.jsArray`                                      | `JsLocal<'a, JSArray>`           | an array, as itself                                           |
@@ -702,6 +702,7 @@ is collected, make the class [`refCounted`](#refcounted).
 | `forBind`         | the receiver of every member is [a function bound to an instance](#forbind)                    |
 | `protoCaller`     | the method that [calls every native function of `proto`](#protocaller)                         |
 | `rustTraits`      | traits to bring into scope, for members that are trait methods                                 |
+| `rustTarget`      | with `refCounted`: the `Deref` target of the struct, whose methods implement the members       |
 | `prototypeBase`   | `"Error"`: the prototype inherits from `Error.prototype`, and its `name` is the class's        |
 | `nodeInvalidThis` | functions and getters word `ERR_INVALID_THIS` as Node.js does                                  |
 | `webIDL`          | the class is [what WebCore's bindings make of an interface](#webidl)                           |
@@ -1016,6 +1017,7 @@ Native callbacks have no capability. What they need to reach the JS object takes
 | `js_FetchSession::wrap(session, global)`  | the same, as a `WrapperGuard`, to go on using both |
 | `js_FetchSession::from_js(&value)`        | the struct, if `value` is an instance              |
 | `js_FetchSession::ref_from_js(value)`     | the same, as a new `RefPtr`                        |
+| `js_FetchSession::ref_from_guard(&guard)` | a new `RefPtr`, from a `WrapperGuard`              |
 
 The struct also implements `bun_jsc::JsClass`, so `value.as_class_ref::<FetchSession>()` works.
 

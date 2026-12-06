@@ -822,7 +822,9 @@ describe("backpressure", () => {
         [
           "-e",
           `const server = require("http").createServer((req, res) => {
-            res.end(Buffer.alloc(16 * 1024 * 1024), error => (console.log(error.code), process.exit()));
+            const chunk = Buffer.alloc(${CHUNK.length});
+            for (let i = 1; i < ${BODY / CHUNK.length}; i++) res.write(chunk);
+            res.end(chunk, error => (console.log(error.code), process.exit()));
             setImmediate(() => res.destroy());
           }).listen(0, "127.0.0.1", () => {
             const client = require("net").connect(server.address().port, "127.0.0.1", () => delete process.binding);

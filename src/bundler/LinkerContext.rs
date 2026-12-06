@@ -124,6 +124,7 @@ pub(crate) struct LinkerContext<'l, 'a> {
 // SAFETY: workers share `&LinkerContext`. Of `bundle` they read the graph, the transpilers and the
 // framework, and get their `Worker` from the pool, which locks its map. What the rows of
 // `bundle.graph.ast` point to is shared with `graph.ast`; see `LinkerGraph` for what workers write.
+// Workers do not access the transpilers' log.
 unsafe impl Sync for LinkerContext<'_, '_> {}
 
 impl<'l, 'a> LinkerContext<'l, 'a> {
@@ -410,7 +411,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         self.graph
     }
 
-    fn process_html_import_files(&mut self, log: &mut Log) -> Result<(), LinkError> {
+    fn process_html_import_files(&mut self, log: &Log) -> Result<(), LinkError> {
         let parse_graph = self.parse_graph();
         let server_source_indices = &parse_graph.html_imports;
         let mut is_page_missing = false;
@@ -514,7 +515,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     }
 
     #[inline(never)]
-    pub(crate) fn link(&mut self, log: &mut Log) -> Result<Box<[Chunk<'a>]>, LinkError> {
+    pub(crate) fn link(&mut self, log: &Log) -> Result<Box<[Chunk<'a>]>, LinkError> {
         if self.options.source_maps != SourceMapOption::None {
             self.compute_data_for_source_map();
         }
@@ -1367,7 +1368,7 @@ impl<'a> LinkerContext<'_, 'a> {
     }
 
     fn validate_tla(
-        log: &mut Log,
+        log: &Log,
         source_index: crate::IndexInt,
         tla_keywords: &[Range],
         tla_checks: &mut [TlaCheck],
@@ -1859,9 +1860,7 @@ impl<'a> LinkerContext<'_, 'a> {
 
                         let source = &all_sources[r#ref.source_index() as usize];
 
-                        // SAFETY: `Symbol.original_name` is a `*const [u8]` arena
-                        // pointer; valid for the link step.
-                        let original_name: &[u8] = symbol.original_name.slice();
+                        let original_name = symbol.original_name;
                         // The hash itself is short-lived; use a scratch bump.
                         let scratch = ::bun_alloc::Arena::new();
                         let final_generated_name = crate::bun_css::css_modules::scoped_name(
@@ -1932,7 +1931,8 @@ impl<'a> LinkerContext<'_, 'a> {
                         crate::chunk::QueryKind::Scb => {
                             out.push(
                                 self.graph.files.items_entry_point_chunk_index()
-                                    [piece.query.index() as usize],
+                                    [piece.query.index() as usize]
+                                    .load(Ordering::Relaxed),
                             );
                         }
                         crate::chunk::QueryKind::None | crate::chunk::QueryKind::HtmlImport => {}
@@ -2050,7 +2050,7 @@ impl<'a> LinkerContext<'_, 'a> {
                 let sym = self.graph.symbol(export_ref);
                 debug_tree_shake!(
                     "Export name: {} (in {})",
-                    bstr::BStr::new(sym.original_name.slice()),
+                    bstr::BStr::new(sym.original_name),
                     bstr::BStr::new(
                         &self.parse_graph().input_files.items_source()
                             [export_ref.source_index() as usize]
@@ -2605,7 +2605,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         css_asts: &CssAsts,
         sources: &[Source],
         loaders: &[Loader],
-        log: &mut Log,
+        log: &Log,
     ) -> ScanCssImportsResult {
         for record in file_import_records.iter() {
             if record.source_index.is_valid() {
@@ -2650,7 +2650,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 }
             }
         }
-        if log.errors > 0 {
+        if log.has_errors() {
             ScanCssImportsResult::Errors
         } else {
             ScanCssImportsResult::Ok
@@ -2913,9 +2913,9 @@ struct ImportMatcher<'m, 'a> {
     entry_point_kinds: &'m [EntryPoint::Kind],
     code_splitting: bool,
     output_format: Format,
-    symbols: &'m mut bun_ast::symbol::Map,
+    symbols: &'m mut bun_ast::symbol::Map<'a>,
     cycle_detector: &'m mut Vec<ImportTracker>,
-    log: &'m mut Log,
+    log: &'m Log,
 }
 
 impl<'m, 'a> ImportMatcher<'m, 'a> {
@@ -2923,7 +2923,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         &self.bundle.graph.input_files.items_source()[index as usize]
     }
 
-    fn symbol_mut(&mut self, ref_: Ref) -> &mut bun_ast::Symbol {
+    fn symbol_mut(&mut self, ref_: Ref) -> &mut bun_ast::Symbol<'a> {
         let symbol = self.symbols.get_mut(ref_);
         symbol.expect("infallible: ref in symbol table")
     }
@@ -3942,7 +3942,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     /// recording the bindings in its `imports_to_bind`.
     pub(crate) fn match_imports_with_exports_for_file(
         &mut self,
-        log: &mut Log,
+        log: &Log,
         cycle_detector: &mut Vec<ImportTracker>,
         source_index: crate::IndexInt,
         member_resolutions: &mut ImportMemberResolutions,
@@ -4254,7 +4254,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     #[inline]
     pub(crate) fn generate_code_for_lazy_export(
         &mut self,
-        log: &mut Log,
+        log: &Log,
         source_index: crate::IndexInt,
     ) -> Result<(), AllocError> {
         crate::linker_context::generate_code_for_lazy_export::generate_code_for_lazy_export(
@@ -4270,7 +4270,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         &mut self,
         source_index: crate::IndexInt,
         module_ref: Ref,
-        name: &[u8],
+        name: &'a [u8],
         alias: &[u8],
     ) -> Result<(Ref, u32), AllocError> {
         let r#ref =

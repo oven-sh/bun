@@ -14,8 +14,12 @@ const { createPrivateKey } = await import('node:crypto');
 const key = createPrivateKey(fixtures.readKey('agent1-key.pem'));
 const cert = fixtures.readKey('agent1-cert.pem');
 
+// Bun: the client can read the close along with the end of the handshake.
+const streamsCreated = Promise.withResolvers();
+
 const serverEndpoint = await listen(mustCall(async (serverSession) => {
   await serverSession.opened;
+  await streamsCreated.promise;
   await serverSession.close();
 }), {
   sni: { '*': { keys: [key], certs: [cert] } },
@@ -88,6 +92,7 @@ const streamClosedPromises = [];
 
 // Wait for all streams to close (they close when the session closes
 // in response to the server's CONNECTION_CLOSE).
+streamsCreated.resolve();
 await Promise.all(streamClosedPromises);
 await clientSession.close();
 await serverEndpoint.close();

@@ -329,7 +329,11 @@ describe.concurrent("WriteStream destroy()", () => {
         warmup.destroy();
         await once(warmup, "close");
         // Another thread closes the descriptor of the warmup.
-        while (${exhaustDescriptors} && copiesOfStdout() > copies) await Bun.sleep(1);
+        const deadline = Date.now() + 10_000;
+        while (${exhaustDescriptors} && copiesOfStdout() > copies) {
+          if (Date.now() > deadline) throw new Error("the warmup left its descriptor open");
+          await Bun.sleep(1);
+        }
 
         const held = [];
         let code;

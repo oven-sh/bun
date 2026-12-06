@@ -1245,6 +1245,60 @@ describe("a respond() after an await whose HEADERS frame ends the stream leaves 
   }
 });
 
+describe("a session that ends in the tick in which a HEADERS frame ended a stream reaches that stream", () => {
+  const request = [
+    frame(
+      F.HEADERS,
+      END_HEADERS,
+      1,
+      hp([
+        [":method", "POST"],
+        [":scheme", "http"],
+        [":path", "/"],
+        [":authority", "a"],
+      ]),
+    ),
+    frame(F.DATA, END_STREAM, 1, Buffer.from("body")),
+  ];
+
+  test("destroy() after sendTrailers()", async () => {
+    const server = http2.createServer();
+    const socket = net.connect(await listen(server), "127.0.0.1");
+    try {
+      const opened = once(server, "stream") as Promise<[http2.ServerHttp2Stream]>;
+      const peer = rawPeer(socket, () => {});
+      peer.send(request);
+      const [[stream]] = await Promise.all([opened, peer.settled]);
+      const outcome = once(stream, "close").catch(error => error.message);
+      let destroyed = false;
+      stream.on("wantTrailers", () => {
+        stream.sendTrailers({ a: "b" });
+        stream.session!.destroy(new Error("destroyed"));
+        destroyed = stream.destroyed;
+      });
+      stream.respond({}, { waitForTrailers: true });
+      stream.end();
+      assert.deepStrictEqual([await outcome, destroyed], ["destroyed", true]);
+    } finally {
+      socket.destroy();
+      server.close();
+    }
+  });
+
+  test("a transport that is destroyed before respond()", async () => {
+    const [socket, transport] = duplexPair();
+    const session = http2.performServerHandshake(transport);
+    const opened = once(session, "stream") as Promise<[http2.ServerHttp2Stream]>;
+    const peer = rawPeer(socket, () => {});
+    peer.send(request);
+    const [[stream]] = await Promise.all([opened, peer.settled]);
+    assert.strictEqual(String(stream.read(1)), "b");
+    transport.destroy();
+    stream.respond({}, { endStream: true });
+    await Promise.all([once(stream, "close"), once(session, "close")]);
+  });
+});
+
 describe("a request body that the peer's FIN cuts short is not taken for whole", () => {
   const codeOf = (error?: unknown) => (error as NodeJS.ErrnoException | undefined)?.code;
   const sink = (write: Writable["_write"]) => new Writable({ highWaterMark: 1, write });

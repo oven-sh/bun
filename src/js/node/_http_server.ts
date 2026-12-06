@@ -648,7 +648,7 @@ function checkConnections(this: Server) {
 
 // https://github.com/nodejs/node/blob/v26.3.0/lib/_http_server.js (onRequestTimeout)
 function onRequestTimeout(socket) {
-  socketOnError.$call(socket, $ERR_HTTP_REQUEST_TIMEOUT("Request timeout"));
+  refuseRequest(socket, $ERR_HTTP_REQUEST_TIMEOUT("Request timeout"));
 }
 
 Server.prototype.ref = function () {
@@ -1659,10 +1659,7 @@ function onServerClientError(listenerGeneration, socket: unknown, errorCode: num
   // Node builds the message as `Parse Error: ${reason}`.
   err.reason = err.message.slice("Parse Error: ".length);
   err.rawPacket = Buffer.from(rawPacket);
-  // In the body of an Upgrade request. Node reports nothing there, so the 'upgrade' listener may not listen for it.
-  const upgradeStream = nodeSocket[kUpgradeStream];
-  if (upgradeStream?.listenerCount("error") === 0) upgradeStream.on("error", noopOnError);
-  socketOnError.$call(nodeSocket, err);
+  refuseRequest(nodeSocket, err);
 }
 
 // Node.js hands the connection over to 'connect'/'upgrade' listeners with the
@@ -1843,6 +1840,12 @@ function socketOnError(this: any, err) {
   }
 }
 function noopOnError() {}
+function refuseRequest(socket, err) {
+  // In the body of an Upgrade request, whose listener may not listen for errors yet.
+  const upgradeStream = socket[kUpgradeStream];
+  if (upgradeStream?.listenerCount("error") === 0) upgradeStream.on("error", noopOnError);
+  socketOnError.$call(socket, err);
+}
 
 // From here to onSocketResume(), Node's connection listener over any Duplex: https://github.com/nodejs/node/blob/v26.5.0/lib/_http_server.js#L763-L1413
 function connectionListenerInternal(server, socket) {
@@ -2064,6 +2067,8 @@ class UpgradeStream extends Duplex {
 
   // Not in Node. The peer decides whether a listener gets the socket or this stream, and listeners call these without a check.
   setTimeout(msecs, callback) {
+    // It would close a connection that is parsed in JS.
+    this[kSocket].removeListener("timeout", socketOnTimeout);
     this[kSocket].setTimeout?.(msecs);
     if (callback !== undefined) {
       if (msecs === 0) this.removeListener("timeout", callback);
@@ -2102,39 +2107,79 @@ class UpgradeStream extends Duplex {
   get bytesRead() {
     return this[kSocket].bytesRead;
   }
+  set bytesRead(value) {
+    keepAssignedValue(this, "bytesRead", value);
+  }
   get bytesWritten() {
     return this[kSocket].bytesWritten;
+  }
+  set bytesWritten(value) {
+    keepAssignedValue(this, "bytesWritten", value);
   }
   get connecting() {
     return this[kSocket].connecting;
   }
+  set connecting(value) {
+    keepAssignedValue(this, "connecting", value);
+  }
   get localAddress() {
     return this[kSocket].localAddress;
+  }
+  set localAddress(value) {
+    keepAssignedValue(this, "localAddress", value);
   }
   get localFamily() {
     return this[kSocket].localFamily;
   }
+  set localFamily(value) {
+    keepAssignedValue(this, "localFamily", value);
+  }
   get localPort() {
     return this[kSocket].localPort;
+  }
+  set localPort(value) {
+    keepAssignedValue(this, "localPort", value);
   }
   get pending() {
     return this[kSocket].pending;
   }
+  set pending(value) {
+    keepAssignedValue(this, "pending", value);
+  }
   get readyState() {
     return this[kSocket].readyState;
+  }
+  set readyState(value) {
+    keepAssignedValue(this, "readyState", value);
   }
   get remoteAddress() {
     return this[kSocket].remoteAddress;
   }
+  set remoteAddress(value) {
+    keepAssignedValue(this, "remoteAddress", value);
+  }
   get remoteFamily() {
     return this[kSocket].remoteFamily;
+  }
+  set remoteFamily(value) {
+    keepAssignedValue(this, "remoteFamily", value);
   }
   get remotePort() {
     return this[kSocket].remotePort;
   }
+  set remotePort(value) {
+    keepAssignedValue(this, "remotePort", value);
+  }
   get timeout() {
     return this[kSocket].timeout;
   }
+  set timeout(value) {
+    keepAssignedValue(this, "timeout", value);
+  }
+}
+
+function keepAssignedValue(object, name, value) {
+  Object.defineProperty(object, name, { value, writable: true, configurable: true, enumerable: true });
 }
 
 // A socket that uWS handed over closes with no 'error' when its connection fails, and so does the stream that stands for it.

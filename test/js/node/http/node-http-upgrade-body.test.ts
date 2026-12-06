@@ -278,6 +278,40 @@ test("the stream that stands for a Duplex takes the calls that the Duplex has no
   expect([stream.destroyed, serverSide.destroyed]).toEqual([true, true]);
 });
 
+describe("an Upgrade request with a body, on a connection that was emitted as 'connection'", () => {
+  async function upgrade() {
+    const server = http.createServer({ connectionsCheckingInterval: 10 });
+    const front = net.createServer(socket => server.emit("connection", socket));
+    await Promise.all([server, front].map(listener => once(listener.listen(0, "127.0.0.1"), "listening")));
+    const client = net.connect((front.address() as net.AddressInfo).port, "127.0.0.1").on("error", () => {});
+    client.write("POST / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: x\r\nContent-Length: 4\r\n\r\nBO");
+    const [req, stream] = await once(server, "upgrade");
+    return {
+      server,
+      req,
+      stream,
+      [Symbol.dispose]() {
+        client.destroy();
+        front.close();
+        server.close();
+      },
+    };
+  }
+
+  test("the timeout of the stream leaves the connection open", async () => {
+    using connection = await upgrade();
+    await new Promise(timedOut => connection.stream.setTimeout(1, timedOut));
+    expect(connection.req.socket.destroyed).toBe(false);
+  });
+
+  test("requestTimeout closes the connection, with no listener for 'error'", async () => {
+    using connection = await upgrade();
+    connection.server.requestTimeout = connection.server.headersTimeout = 1;
+    await new Promise(closed => connection.stream.once("close", closed));
+    expect(connection.stream.errored.code).toBe("ERR_HTTP_REQUEST_TIMEOUT");
+  });
+});
+
 describe.each(["http", "https"])("%s: an Upgrade request with a body", scheme => {
   const upgrade = (framing: string) =>
     `POST /up HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: x\r\n${framing}\r\n\r\n`;
@@ -444,6 +478,8 @@ describe.each(["http", "https"])("%s: an Upgrade request with a body", scheme =>
     });
     expect(describeSocket(stream)).toEqual(describeSocket(req.socket));
     expect(stream.remotePort).toBe(client.localPort);
+    Object.assign(stream, { remoteAddress: "192.0.2.1", localPort: 1, connecting: true });
+    expect([stream.remoteAddress, stream.localPort, stream.connecting]).toEqual(["192.0.2.1", 1, true]);
     await new Promise(timedOut => stream.setTimeout(1, timedOut));
     stream.write("<bye>");
     stream.destroySoon();

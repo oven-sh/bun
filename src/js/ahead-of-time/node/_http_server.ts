@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6d80a5824924c123016d927878963e225cf671197966c73f9af3606482731c00.
+// Written against that file with the SHA-256 94cad12ece056fa11038ff3e1a158852bdf2fa9999239723dbfb63c1c921bf08.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1074,7 +1074,7 @@ function checkConnections(this: $Node.HttpServer) {
 
 // https://github.com/nodejs/node/blob/v26.3.0/lib/_http_server.js (onRequestTimeout)
 function onRequestTimeout(socket: $Node.HttpSocket) {
-  socketOnError.$call(socket, $ERR_HTTP_REQUEST_TIMEOUT("Request timeout"));
+  refuseRequest(socket, $ERR_HTTP_REQUEST_TIMEOUT("Request timeout"));
 }
 
 Server.prototype.ref = function (this: $Node.HttpServer) {
@@ -2378,10 +2378,7 @@ function onServerClientError(
   // Node builds the message as `Parse Error: ${reason}`.
   err.reason = err.message.slice("Parse Error: ".length);
   err.rawPacket = Buffer.from(rawPacket);
-  // In the body of an Upgrade request. Node reports nothing there, so the 'upgrade' listener may not listen for it.
-  const upgradeStream = nodeSocket[kUpgradeStream];
-  if (upgradeStream?.listenerCount("error") === 0) upgradeStream.on("error", noopOnError);
-  socketOnError.$call(nodeSocket, err);
+  refuseRequest(nodeSocket, err);
 }
 
 // Node.js hands the connection over to 'connect'/'upgrade' listeners with the
@@ -2550,6 +2547,12 @@ function socketOnError(this: $Node.HttpSocket, err: Error) {
   }
 }
 function noopOnError() {}
+function refuseRequest(socket: $Node.HttpSocket, err: Error) {
+  // In the body of an Upgrade request, whose listener may not listen for errors yet.
+  const upgradeStream = socket[kUpgradeStream];
+  if (upgradeStream?.listenerCount("error") === 0) upgradeStream.on("error", noopOnError);
+  socketOnError.$call(socket, err);
+}
 
 // $isPrepared says that the socket has its listener of 'close'. After a look by value under the symbol that says so too, the next request asks again.
 function forgetPreparation(this: $Node.HttpServerSocket): void {
@@ -2810,6 +2813,8 @@ class UpgradeStream extends Duplex {
 
   // Not in Node. The peer decides whether a listener gets the socket or this stream, and listeners call these without a check.
   setTimeout(msecs: number, callback?: () => void) {
+    // It would close a connection that is parsed in JS.
+    this[kSocket].removeListener("timeout", socketOnTimeout);
     (this[kSocket] as Partial<$Node.Socket>).setTimeout?.(msecs);
     if (callback !== undefined) {
       if (msecs === 0) this.removeListener("timeout", callback);
@@ -2848,39 +2853,79 @@ class UpgradeStream extends Duplex {
   get bytesRead() {
     return (this[kSocket] as Partial<$Node.Socket>).bytesRead;
   }
+  set bytesRead(value) {
+    keepAssignedValue(this, "bytesRead", value);
+  }
   get bytesWritten() {
     return (this[kSocket] as Partial<$Node.Socket>).bytesWritten;
+  }
+  set bytesWritten(value) {
+    keepAssignedValue(this, "bytesWritten", value);
   }
   get connecting() {
     return (this[kSocket] as Partial<$Node.Socket>).connecting;
   }
+  set connecting(value) {
+    keepAssignedValue(this, "connecting", value);
+  }
   get localAddress() {
     return (this[kSocket] as Partial<$Node.Socket>).localAddress;
+  }
+  set localAddress(value) {
+    keepAssignedValue(this, "localAddress", value);
   }
   get localFamily() {
     return (this[kSocket] as Partial<$Node.Socket>).localFamily;
   }
+  set localFamily(value) {
+    keepAssignedValue(this, "localFamily", value);
+  }
   get localPort() {
     return (this[kSocket] as Partial<$Node.Socket>).localPort;
+  }
+  set localPort(value) {
+    keepAssignedValue(this, "localPort", value);
   }
   get pending() {
     return (this[kSocket] as Partial<$Node.Socket>).pending;
   }
+  set pending(value) {
+    keepAssignedValue(this, "pending", value);
+  }
   get readyState() {
     return (this[kSocket] as Partial<$Node.Socket>).readyState;
+  }
+  set readyState(value) {
+    keepAssignedValue(this, "readyState", value);
   }
   get remoteAddress() {
     return (this[kSocket] as Partial<$Node.Socket>).remoteAddress;
   }
+  set remoteAddress(value) {
+    keepAssignedValue(this, "remoteAddress", value);
+  }
   get remoteFamily() {
     return (this[kSocket] as Partial<$Node.Socket>).remoteFamily;
+  }
+  set remoteFamily(value) {
+    keepAssignedValue(this, "remoteFamily", value);
   }
   get remotePort() {
     return (this[kSocket] as Partial<$Node.Socket>).remotePort;
   }
+  set remotePort(value) {
+    keepAssignedValue(this, "remotePort", value);
+  }
   get timeout() {
     return (this[kSocket] as Partial<$Node.Socket>).timeout;
   }
+  set timeout(value) {
+    keepAssignedValue(this, "timeout", value);
+  }
+}
+
+function keepAssignedValue(object: object, name: string, value: unknown) {
+  Object.defineProperty(object, name, { value, writable: true, configurable: true, enumerable: true });
 }
 
 // A socket that uWS handed over closes with no 'error' when its connection fails, and so does the stream that stands for it.

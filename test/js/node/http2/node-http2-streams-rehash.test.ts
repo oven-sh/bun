@@ -238,24 +238,29 @@ test.skipIf(isDebug || isASAN)("the CPU time of a request does not follow the nu
   await once(server.listen(0, "127.0.0.1"), "listening");
   const { port } = server.address() as net.AddressInfo;
   const session = http2.connect(`http://127.0.0.1:${port}`, { maxSessionMemory: 1000 });
-  async function cpuTimeOfRequests() {
+  async function cpuTimeOfRequest() {
     const times: number[] = [];
-    for (let run = 0; run < 5; run++) {
+    for (let run = 0; run < 3; run++) {
       const before = process.cpuUsage();
-      for (let i = 0; i < 400; i++) await once(session.request().resume(), "close");
-      const { user, system } = process.cpuUsage(before);
-      times.push(user + system);
+      let [requests, spent] = [0, 0];
+      // Windows reports CPU time in 15.6 ms ticks.
+      while (spent < 100_000) {
+        for (let i = 0; i < 100; i++, requests++) await once(session.request().resume(), "close");
+        const { user, system } = process.cpuUsage(before);
+        spent = user + system;
+      }
+      times.push(spent / requests);
     }
     return Math.min(...times);
   }
   try {
     await once(session, "remoteSettings");
-    const alone = await cpuTimeOfRequests();
+    const alone = await cpuTimeOfRequest();
     answers = false;
     for (let i = 0; i < 40_000; i++) session.request().on("error", () => {});
     await new Promise(pong => session.ping(pong));
     answers = true;
-    expect((await cpuTimeOfRequests()) / alone).toBeLessThan(3);
+    expect((await cpuTimeOfRequest()) / alone).toBeLessThan(3);
   } finally {
     session.destroy();
   }

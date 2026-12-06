@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 36fd4858511256d42eaae5cd8d0308ee2e9dfd1fc6ef6dbd5d6269191387531b.
+// Written against that file with the SHA-256 21e4675d47c09070ace2220458b427de6f67c42ad5b502580dd19b2dae137cb0.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -4341,6 +4341,8 @@ class ServerHttp2Session extends Http2Session {
   #remoteSettings: Settings | null = null;
   #pingCallbacks: Array<[PingCallback, number]> | null = null;
   #strictFieldWhitespaceValidation: boolean = true;
+  // The streams whose close waits a tick. The native table has reported it, so forEachStream() skips them.
+  #closingStreams: Set<ServerHttp2Stream> = new SafeSet();
   static #Handlers = {
     streamStart(self: ServerHttp2Session, stream_id: number) {
       if (!self) return;
@@ -4372,7 +4374,8 @@ class ServerHttp2Session extends Http2Session {
       if (!self || typeof stream !== "object") return;
       if (state === 7 && stream[kSendingHeaders]) {
         if (!stream.headersSent) stream[bunHTTP2StreamStatus] |= StreamState.EndStreamSent | StreamState.WritableClosed;
-        process.nextTick(ServerHttp2Session.#Handlers.streamEnd, self, stream, state);
+        self.#closingStreams.add(stream);
+        process.nextTick(ServerHttp2Session.#finishClose, self, stream);
         return;
       }
       if (state == 6) {
@@ -4594,6 +4597,7 @@ class ServerHttp2Session extends Http2Session {
   #onClose() {
     this[kTransportClosed] = true;
     this.#parser?.readHeldInput();
+    this.#finishClosingStreams();
     const parser = this.#parser;
     // Read before the sweep and close() below, which make a lost transport look like a graceful close.
     const closedAndIdle = this.#isClosedAndIdle();
@@ -4712,6 +4716,16 @@ class ServerHttp2Session extends Http2Session {
   // close() or destroy() was called and no stream is open on the wire.
   #isClosedAndIdle() {
     return this.#closed && !this.#parser?.hasOpenStreams();
+  }
+
+  static #finishClose(self: ServerHttp2Session, stream: ServerHttp2Stream) {
+    if (self.#closingStreams.delete(stream)) ServerHttp2Session.#Handlers.streamEnd(self, stream, 7);
+  }
+
+  #finishClosingStreams() {
+    for (const stream of this.#closingStreams) {
+      if (!stream[kSendingHeaders]) ServerHttp2Session.#finishClose(this, stream);
+    }
   }
 
   [kReleaseUnannouncedStream](streamId: number) {
@@ -4952,6 +4966,7 @@ class ServerHttp2Session extends Http2Session {
   }
 
   destroy(error: Error | number | undefined = NGHTTP2_NO_ERROR, code?: number) {
+    this.#finishClosingStreams();
     // Idempotent like Node's. `destroyed` reads this latch.
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js (Http2Session#destroy)
     if (this.#destroying) {

@@ -1,4 +1,6 @@
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 const { isWindows } = require("../../node/test/common");
 
@@ -44,24 +46,28 @@ describe("yes is killed", () => {
   });
 });
 
-// A busy machine is late in some runs, a kill that waits for something else to wake the event loop in all of them.
+// The child records how long it ran. How long it takes to start and to be torn down is up to the machine.
 test.each([
-  ["Bun.spawn", "maxBuffer", "yes", { maxBuffer: 256 }],
-  ["Bun.spawn", "timeout", "sleep 5", { timeout: 100 }],
-  ["Bun.spawnSync", "maxBuffer", "yes", { maxBuffer: 256 }],
-  ["Bun.spawnSync", "timeout", "sleep 5", { timeout: 100 }],
-])("%s kills at once for %s", async (api, _, command, limit) => {
-  const cmd = [bunExe(), "exec", command];
-  const options = { ...limit, env: bunEnv, killSignal: "SIGKILL", stdout: "pipe", stderr: "pipe" } as const;
-  let fastest = Infinity;
-  for (let run = 0; run < 3 && fastest >= 1000; run++) {
-    const start = performance.now();
-    const proc = api === "Bun.spawn" ? Bun.spawn(cmd, options) : Bun.spawnSync(cmd, options);
-    if ("exited" in proc) await proc.exited;
-    fastest = Math.min(fastest, performance.now() - start);
-    expect(proc.signalCode).toBe("SIGKILL");
-  }
-  expect(fastest).toBeLessThan(1000);
+  ["Bun.spawn", "maxBuffer", { maxBuffer: 256 }, 100],
+  ["Bun.spawn", "timeout", { timeout: 100 }, 200],
+  ["Bun.spawnSync", "maxBuffer", { maxBuffer: 256 }, 100],
+  ["Bun.spawnSync", "timeout", { timeout: 100 }, 200],
+])("%s kills at once for %s", async (api, _, limit, window) => {
+  using dir = tempDir("spawn-kills-at-once", { ran: "0" });
+  const cmd = [
+    bunExe(),
+    "-e",
+    `const fd = fs.openSync("ran", "r+");
+     const start = Date.now();
+     fs.writeSync(1, Buffer.alloc(257, "y"));
+     for (;;) fs.writeSync(fd, String(Date.now() - start), 0);`,
+  ];
+  const options = { ...limit, cwd: String(dir), env: bunEnv, killSignal: "SIGKILL", stdout: "pipe" } as const;
+  const proc = api === "Bun.spawn" ? Bun.spawn(cmd, options) : Bun.spawnSync(cmd, options);
+  if ("exited" in proc) await proc.exited;
+  expect(proc.signalCode).toBe("SIGKILL");
+  // On a busy Windows Server a thread waits for up to 190 ms for each turn.
+  expect(Number(readFileSync(join(String(dir), "ran"), "utf8"))).toBeLessThan(isWindows ? 500 : window);
 });
 
 describe("Bun.spawnSync kills a child that it is told to kill before it waits", () => {

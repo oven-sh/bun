@@ -373,6 +373,8 @@ describe.concurrent("in a subprocess", () => {
     // of payload strings as free memory), after which a correct
     // implementation shows roughly no growth and leaking one string per
     // notification shows the pass's full payload volume.
+    // Steady state moves by a few MiB between passes, and by up to 8 under ASAN.
+    const leak = isASAN || isDebug ? 48 : 24;
     const result = await run(
       `
       const channels = ["a", "b", "c", "d"];
@@ -392,9 +394,9 @@ describe.concurrent("in a subprocess", () => {
         await pass();
         return Math.round((rss() - base) / 1024 / 1024);
       };
-      // 256 KiB per segment, 96 segments = 24 MiB per pass.
-      const small = await measure(segment(256, Buffer.alloc(1024, 0x61).toString()), 96);
-      const large = await measure(segment(4, Buffer.alloc(64 * 1024, 0x62).toString()), 96);
+      // 256 KiB per segment.
+      const small = await measure(segment(256, Buffer.alloc(1024, 0x61).toString()), ${leak * 4});
+      const large = await measure(segment(4, Buffer.alloc(64 * 1024, 0x62).toString()), ${leak * 4});
       console.log(JSON.stringify({ small, large }));
       await sql.close();
     `,
@@ -403,11 +405,9 @@ describe.concurrent("in a subprocess", () => {
     expect(result.stderr).toBe("");
     expect(result.exitCode).toBe(0);
     const growth = JSON.parse(result.stdout);
-    // Steady state moves by a few MiB between passes, by up to 8 under ASAN; a leak adds ~24 MiB.
-    const limit = isASAN || isDebug ? 12 : 6;
     expect(growth).toEqual({ small: expect.any(Number), large: expect.any(Number) });
-    expect(growth.small, JSON.stringify(growth)).toBeLessThan(limit);
-    expect(growth.large, JSON.stringify(growth)).toBeLessThan(limit);
+    expect(growth.small, JSON.stringify(growth)).toBeLessThan(leak / 4);
+    expect(growth.large, JSON.stringify(growth)).toBeLessThan(leak / 4);
   }, 30_000);
 });
 

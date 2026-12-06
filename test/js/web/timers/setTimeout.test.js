@@ -222,8 +222,8 @@ it("Bun.sleep works with a Date object", async () => {
 
 it("Bun.sleep(Date) fulfills after Date", async () => {
   const offset = isWindows ? 100 : 50;
-  let ten_ms = new Date();
   const init = performance.now();
+  let ten_ms = new Date();
   ten_ms.setMilliseconds(ten_ms.getMilliseconds() + offset);
   await Bun.sleep(ten_ms);
   expect(Math.ceil(performance.now() - init + tolerance)).toBeGreaterThanOrEqual(offset);
@@ -395,12 +395,11 @@ it("setTimeout should refresh after already been run", done => {
 
   setTimeout(() => {
     timer.refresh();
+    setTimeout(() => {
+      expect(count).toBe(2);
+      done();
+    }, 200);
   }, 100);
-
-  setTimeout(() => {
-    expect(count).toBe(2);
-    done();
-  }, 300);
 });
 
 it("setTimeout should not refresh after clearTimeout", done => {

@@ -303,8 +303,8 @@ pub(crate) fn asks_to_stage() -> bool {
 /// Says what `bun stage publish` runs in a project that has its own `stage`, where it stages no package: on stderr
 /// before that runs, and on stdout at the end of `bun stage publish --help`.
 macro_rules! note_about_own_stage {
-    ($print:ident, $before:literal, $has:expr) => {
-        bun_core::$print!(
+    ($to:ident, $before:literal, $has:expr) => {
+        bun_core::$to!(
             concat!(
                 $before,
                 "<blue>note<r><d>:<r> {}, so <b>bun stage publish<r> runs that and stages no package\n  To stage the package, pass <b>--no-script<r>\n"

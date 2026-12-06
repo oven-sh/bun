@@ -999,8 +999,8 @@ impl PublishCommand {
         // `stageId` is a staged package too.
         let bump = bun_alloc::Arena::new();
         let source = bun_ast::Source::init_path_string(b"???", response_buf.list.as_slice());
-        let mut log = bun_ast::Log::init();
-        let json = match json_mod::parse_utf8_impl::<true>(&source, &mut log, &bump) {
+        let log = bun_ast::Log::init();
+        let json = match json_mod::parse_utf8_impl::<true>(&source, &log, &bump) {
             Err(bun_parsers::Error::Alloc(_)) => return Err(AllocError),
             Ok(json) if !source.contents.is_empty() && !matches!(json.data, ExprData::ENull(_)) => {
                 json

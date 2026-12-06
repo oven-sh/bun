@@ -1,4 +1,5 @@
 import { describe, expect } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { itBundled } from "../expectBundled";
 
@@ -3425,6 +3426,210 @@ describe("bundler", () => {
         .frame { border: 4px solid; border-image: linear-gradient(red, #00f) 1; }
         .menu { max-width: calc(100vw - 32px); max-width: var(--menu-max-width, calc(100vw - 32px)); }
       `);
+    },
+  });
+});
+
+describe("bundler", () => {
+  const modern = /* css */ `
+    .a { inset-inline-start: 1px; border-start-start-radius: 2px; color: oklch(60% 0.1 20); fill: color(display-p3 0 1 0) }
+    .b:dir(rtl) { top: 0 }
+    .c { font-family: system-ui; .d { top: 0 } }
+    @media (width >= 1px) { .e:is(.f, .g):fullscreen { top: 0 } }
+  `;
+  const declarations =
+    ".a{color:oklch(60% .1 20);fill:color(display-p3 0 1 0);border-start-start-radius:2px;inset-inline-start:1px}.b:dir(rtl){top:0}";
+  const media = "@media (width>=1px){.e:is(.f,.g):fullscreen{top:0}}\n";
+  const flat = declarations + ".c{font-family:system-ui}.c .d{top:0}" + media;
+  const nested = declarations + ".c{font-family:system-ui;& .d{top:0}}" + media;
+
+  for (const backend of ["api", "cli"] as const) {
+    for (const [name, options, out] of [
+      ["Default", {}, flat],
+      ["DefaultOfBun", { target: "bun" }, nested],
+      ["ESNext", { cssTarget: "esnext" }, nested],
+      ["NewerBrowser", { cssTarget: "chrome120" }, nested],
+      ["OldestVersionCounts", { cssTarget: ["chrome120", "chrome119", "esnext"] }, flat],
+      ["MinorVersion", { cssTarget: "safari17.2" }, nested],
+      ["MinorVersionBelow", { cssTarget: "Safari17.1, iOS17.2" }, flat],
+      ["AppliesToBun", { target: "bun", cssTarget: "chrome119" }, flat],
+    ] as const) {
+      itBundled(`css/${backend}/CSSTarget${name}`, {
+        backend,
+        ...(options as {}),
+        files: { "/entry.css": modern },
+        outfile: "/out.css",
+        minifyWhitespace: true,
+        onAfterBundle(api) {
+          api.expectFile("/out.css").toBe(out);
+        },
+      });
+    }
+
+    itBundled(`css/${backend}/CSSTargetES2020`, {
+      backend,
+      cssTarget: "es2020",
+      files: { "/entry.css": `.a:dir(rtl) { color: lab(50% 20 30) } @media (width >= 1px) { .b { top: 0 } }` },
+      outfile: "/out.css",
+      minifyWhitespace: true,
+      onAfterBundle(api) {
+        api
+          .expectFile("/out.css")
+          .toBe(
+            ".a:dir(rtl){color:#a16945;color:color(display-p3 .598686 .422118 .293048);color:lab(50% 20 30)}" +
+              "@media (min-width:1px){.b{top:0}}\n",
+          );
+      },
+    });
+  }
+
+  itBundled("css/CSSTargetOfHTMLInAServerBuild", {
+    target: "bun",
+    files: {
+      "/entry.js": `import page from "./index.html"; console.log(page);`,
+      "/index.html": `<link rel="stylesheet" href="./page.css">`,
+      "/page.css": `.a { .b { top: 0 } }`,
+    },
+    outdir: "/out",
+    minifyWhitespace: true,
+    onAfterBundle(api) {
+      const css = readdirSync(api.outdir).find(file => file.endsWith(".css"))!;
+      api.expectFile(`/out/${css}`).toBe(".a .b{top:0}\n");
+    },
+  });
+
+  itBundled("css/SubpathImports", {
+    files: {
+      "/entry.css": `@import "#reset"; @import "#print" print; .a { fill: url(#reset) }`,
+      "/package.json": JSON.stringify({
+        imports: { "#reset": { style: "./reset.css", default: "./reset.js" }, "#print": "./print.css" },
+      }),
+      "/reset.css": `.reset { top: 0 }`,
+      "/print.css": `.print { top: 1px }`,
+    },
+    outfile: "/out.css",
+    minifyWhitespace: true,
+    onAfterBundle(api) {
+      api.expectFile("/out.css").toBe(".reset{top:0}@media print{.print{top:1px}}.a{fill:url(#reset)}\n");
+    },
+  });
+
+  itBundled("css/ImportUsesCustomConditions", {
+    files: {
+      "/entry.css": `@import "p";`,
+      "/node_modules/p/package.json": JSON.stringify({ exports: { dark: "./dark.css", style: "./light.css" } }),
+      "/node_modules/p/dark.css": `.dark { top: 0 }`,
+      "/node_modules/p/light.css": `.light { top: 0 }`,
+    },
+    conditions: ["dark"],
+    outfile: "/out.css",
+    minifyWhitespace: true,
+    onAfterBundle(api) {
+      api.expectFile("/out.css").toBe(".dark{top:0}\n");
+    },
+  });
+
+  itBundled("css/SubpathImportMissing", {
+    files: { "/entry.css": `@import "#missing";`, "/package.json": `{}` },
+    outfile: "/out.css",
+    bundleErrors: { "/entry.css": ['Could not resolve: "#missing"'] },
+  });
+
+  itBundled("css/RootRelativeURLResolvesFromTheProjectRoot", {
+    backend: "cli",
+    files: {
+      "/src/entry.css": `@import "/styles/b.css"; .a { background: url(/images/a.png) }`,
+      "/styles/b.css": `.b { top: 0 }`,
+      "/images/a.png": "x",
+    },
+    outfile: "/out.css",
+    minifyWhitespace: true,
+    onAfterBundle(api) {
+      api.expectFile("/out.css").toBe(".b{top:0}.a{background:url(data:image/png;base64,eA==)}\n");
+    },
+  });
+
+  itBundled("css/RootRelativeURLWithoutAFileIsLeftToTheBrowser", {
+    backend: "cli",
+    files: { "/entry.css": `@import "/missing/b.css" print; .a { background: url(/missing/a.png?v=1#x) }` },
+    outfile: "/out.css",
+    minifyWhitespace: true,
+    bundleWarnings: {
+      "/entry.css": ['Could not resolve: "/missing/b.css"', 'Could not resolve: "/missing/a.png?v=1#x"'],
+    },
+    onAfterBundle(api) {
+      api.expectFile("/out.css").toBe('@import "/missing/b.css" print;.a{background:url(/missing/a.png?v=1#x)}\n');
+    },
+  });
+
+  itBundled("css/DataURLInURLIsKept", {
+    files: {
+      "/entry.css": /* css */ `
+        .a { --a: url("data:text/css,a{}"); --b: url("data:text/plain,b"); --c: url("data:application/json,1"); --d: url("data:text/javascript,1") }
+      `,
+    },
+    outfile: "/out.css",
+    minifyWhitespace: true,
+    onAfterBundle(api) {
+      api
+        .expectFile("/out.css")
+        .toBe(
+          ".a{--a:url(data:text/css,a{});--b:url(data:text/plain,b);--c:url(data:application/json,1);--d:url(data:text/javascript,1)}\n",
+        );
+    },
+  });
+
+  itBundled("css/FileLoaderCopiesASmallFile", {
+    files: { "/entry.css": `.a { background: url(./a.png), url(./b.gif) }`, "/a.png": "x", "/b.gif": "x" },
+    loader: { ".png": "file" },
+    assetNaming: "[name].[ext]",
+    outdir: "/out",
+    minifyWhitespace: true,
+    onAfterBundle(api) {
+      api.expectFile("/out/entry.css").toBe('.a{background:url("./a.png"),url(data:image/gif;base64,eA==)}\n');
+      api.expectFile("/out/a.png").toBe("x");
+    },
+  });
+
+  itBundled("css/PathOfACopiedFileIsEscaped", {
+    files: { "/entry.css": `.a { background: url(./é.png) }`, "/é.png": "x" },
+    loader: { ".png": "file" },
+    assetNaming: "[name].[ext]",
+    outdir: "/out",
+    minifyWhitespace: true,
+    onAfterBundle(api) {
+      api.expectFile("/out/entry.css").toBe('.a{background:url("./\\e9.png")}\n');
+    },
+  });
+
+  itBundled("css/ImportOfAFileThatIsNotCSSWarns", {
+    backend: "cli",
+    files: { "/entry.css": `@import "./a.pcss"; .b { top: 0 }`, "/a.pcss": `.a { top: 1px }` },
+    outfile: "/out.css",
+    bundleWarnings: { "/entry.css": ['Ignoring the @import of "a.pcss", which is not a CSS file'] },
+  });
+
+  itBundled("css/URLOfATOMLFile", {
+    files: { "/entry.css": `.a { --a: url(./a.toml) }`, "/a.toml": `a = 1` },
+    outfile: "/out.css",
+    bundleErrors: { "/entry.css": ['Cannot import a ".toml" file into a CSS file'] },
+  });
+
+  itBundled("css/OutputIsASCII", {
+    files: { "/entry.css": `@charset "utf-8"; .é::before { content: "\\f101→" }` },
+    outfile: "/out.css",
+    minifyWhitespace: true,
+    onAfterBundle(api) {
+      expect(readFileSync(api.outfile, "latin1")).toBe('.\\e9 :before{content:"\\f101\\2192"}\n');
+    },
+  });
+
+  itBundled("css/LicenseCommentAfterAnImport", {
+    files: { "/entry.css": `@import "./b.css"; /*! a */ .a { top: 0 }`, "/b.css": `.b { top: 1px } /*! b */` },
+    outfile: "/out.css",
+    minifyWhitespace: true,
+    onAfterBundle(api) {
+      api.expectFile("/out.css").toBe("/*! b */.b{top:1px}/*! a */.a{top:0}\n");
     },
   });
 });

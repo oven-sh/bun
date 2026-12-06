@@ -10997,3 +10997,393 @@ describe("which prefixed names are known", () => {
     "a{-webkit-border-top-left-radius:1px;-webkit-border-top-left-radius:-1px}",
   );
 });
+
+describe("output that means what the source means", () => {
+  const chrome = (version: number) => ({ chrome: version << 16 });
+  /** Rows are [source, minified output]. No output: the source is printed as written. */
+  const rows = (targets: Record<string, number> | undefined, table: string[][]) =>
+    test.each(table.map(([source, expected = source]) => [source, expected]))("%s", (source, expected) => {
+      expect(cssInternals.minifyTest(source, "", targets)).toBe(expected);
+    });
+
+  describe("a literal out of range overrides nothing, a math function clamps", () => {
+    rows(undefined, [
+      ["a{line-height:1;line-height:-1}"],
+      ["a{line-height:calc(1 - 2)}", "a{line-height:0}"],
+      ["a{font:12px/1 a;font:12px/-1 b}"],
+      ["a{font:12px a;font:-12px b}"],
+      ["a{font-weight:400;font-weight:0}"],
+      ["a{font-weight:400;font-weight:1001}"],
+      ["a{font-stretch:50%;font-stretch:-50%}"],
+      ["a{flex-grow:1;flex-grow:-1}"],
+      ["a{flex-shrink:1;flex-shrink:-1}"],
+      ["a{flex:1;flex:-1}"],
+      ["a{flex-grow:calc(1 - 2)}", "a{flex-grow:0}"],
+      ["a{transition-duration:1s;transition-duration:-1s}"],
+      ["a{transition-duration:calc(1s - 2s)}", "a{transition-duration:0s}"],
+      ["a{transition:top 1s;transition:top -1s}"],
+      ["a{transition:top 2s -1s}"],
+      ["a{border:1px solid red;border:-1px solid blue}"],
+      ["a{border-top:1px solid red;border-top:-1px solid blue}"],
+      ["a{border:calc(1px - 2px) solid red}", "a{border:0 solid red}"],
+      ["a{outline:calc(1px - 2px) solid red}", "a{outline:0 solid red}"],
+      ["a{background:red;background:url(a.png) 0 0/-1px}"],
+      ["a{background-size:1px;background-size:-1px}"],
+      ["a{background-size:calc(1px - 2px)}", "a{background-size:0}"],
+      ["a{mask-size:calc(1px - 2px)}", "a{mask-size:0}"],
+      ["a{border-image-width:1;border-image-width:-1}"],
+      ["a{border-image-slice:1;border-image-slice:-1}"],
+      ["a{border-image-outset:1;border-image-outset:-1}"],
+      ["a{border-spacing:calc(1px - 2px)}", "a{border-spacing:0}"],
+      ["a{box-shadow:0 0 1px red;box-shadow:0 0 -1px blue}"],
+      ["a{box-shadow:0 0 calc(1px - 2px) red}", "a{box-shadow:0 0 red}"],
+      ["a{box-shadow:0 0 1px -1px red}"],
+      ["a{text-shadow:0 0 1px red;text-shadow:0 0 -1px blue}"],
+      [
+        "a{background-image:radial-gradient(calc(1px - 2px),red,blue)}",
+        "a{background-image:radial-gradient(0,red,#00f)}",
+      ],
+      ["a{width:1px;width:fit-content(-1px)}"],
+      ["a{width:fit-content(calc(1px - 2px))}", "a{width:fit-content(0)}"],
+      ["a{aspect-ratio:calc(1 - 2)}", "a{aspect-ratio:0}"],
+      ["a{scroll-padding:calc(1px - 2px)}", "a{scroll-padding:0}"],
+    ]);
+  });
+
+  describe("padding takes no auto, scroll-margin no auto and no percentage", () => {
+    rows(undefined, [
+      ["a{padding:1px;padding:auto}"],
+      ["a{padding-top:1px;padding-top:auto}"],
+      [
+        "a{padding-top:auto;padding-right:1px;padding-bottom:1px;padding-left:1px}",
+        "a{padding-top:auto;padding-bottom:1px;padding-left:1px;padding-right:1px}",
+      ],
+      ["a{scroll-margin:1px;scroll-margin:auto}"],
+      ["a{scroll-margin:1px;scroll-margin:10%}"],
+      ["a{scroll-margin:1px;scroll-margin:calc(10% + 1px)}"],
+    ]);
+  });
+
+  describe("calc() keeps 0% and does not add a number to a length", () => {
+    rows(undefined, [
+      ["a{height:calc(0% + 10px)}"],
+      ["a{height:calc(10px + 0%)}"],
+      ["a{height:calc(10px - 0%)}"],
+      ["a{width:1px;width:calc(1px + 1)}"],
+      ["a{width:1px;width:calc(0 + 1px)}"],
+    ]);
+  });
+
+  describe("alignment shorthands", () => {
+    rows(undefined, [
+      ["a{place-self:center auto}"],
+      ["a{align-self:center;justify-self:auto}", "a{place-self:center auto}"],
+      ["a{align-content:last baseline;justify-content:stretch}"],
+      ["a{align-content:center;align-content:last baseline}"],
+      ["a{place-content:center;place-content:last baseline}"],
+      ["a{align-content:baseline;justify-content:center}", "a{place-content:baseline center}"],
+    ]);
+  });
+
+  describe("logical border radii", () => {
+    rows(undefined, [
+      ["a{border-start-start-radius:1px;border-start-start-radius:foo(2px)}"],
+      ["a{border-start-start-radius:1px;-webkit-border-radius:2px}"],
+      ["a{border-start-start-radius:1px;border-radius:2px}", "a{border-radius:2px}"],
+    ]);
+    rows(chrome(95), [
+      ["a{border-start-start-radius:1px;border-start-start-radius:1cqw}"],
+      ["a{border-start-start-radius:1px;border-radius:1cqw}"],
+    ]);
+  });
+
+  describe("a size keyword that a browser lacks stays behind its fallback", () => {
+    rows(undefined, [
+      ["a{width:100%;width:stretch}"],
+      ["a{width:100px;width:fit-content(10px)}"],
+      ["a{width:-webkit-fill-available;width:-moz-available}"],
+      ["a{width:100%;width:contain}"],
+    ]);
+    rows(chrome(80), [
+      ["a{width:-webkit-fill-available;width:-moz-available}"],
+      [
+        "a{width:-moz-available;width:-webkit-fill-available;width:stretch}",
+        "a{width:-webkit-fill-available;width:-moz-available;width:stretch}",
+      ],
+      ["a{width:-webkit-fit-content;width:-moz-fit-content;width:fit-content}", "a{width:fit-content}"],
+    ]);
+  });
+
+  describe("an unknown property keeps its place among those of its family", () => {
+    rows(undefined, [
+      ["a{margin-left:1px;-webkit-margin-start:2px}"],
+      ["a{padding-top:1px;-webkit-padding-before:2px}"],
+      ["a{border-left:1px solid red;-webkit-border-start:2px solid blue}"],
+      ["a{width:1px;-webkit-logical-width:2px}"],
+      ["a{min-width:1px;-webkit-min-logical-width:2px}"],
+      ["a{gap:1px;grid-gap:2px}"],
+      ["a{row-gap:1px;grid-row-gap:2px}"],
+      ["a{column-gap:1px;-webkit-column-gap:2px}"],
+      ["a{background:red;background-blend-mode:multiply}"],
+      ["a{background:red;-webkit-background-size:1px}"],
+      ["a{font-variant-caps:small-caps;font-variant:normal}"],
+      ["a{scroll-margin:1px;scroll-snap-margin:2px}"],
+      [
+        "a{border:1px solid red;border-collapse:collapse;border-top-color:blue}",
+        "a{border-collapse:collapse;border:1px solid red;border-top-color:#00f}",
+      ],
+    ]);
+  });
+
+  describe("a transition list that does not repeat evenly is kept", () => {
+    rows(undefined, [
+      ["a{transition:color 1s,top 2s;transition-property:top}", "a{transition:top 1s;transition-duration:1s,2s}"],
+      ["a{transition:top 1s;transition-duration:1s,2s}"],
+      [
+        "a{transition:color 1s,top 2s,left 3s;transition-delay:1s,2s}",
+        "a{transition:color 1s 1s,top 2s 2s,left 3s 1s;transition-delay:1s,2s}",
+      ],
+      ["a{transition:color 1s,top 2s;transition-duration:3s}", "a{transition:color 3s,top 3s}"],
+    ]);
+  });
+
+  describe("color fallbacks for properties without a handler", () => {
+    rows(chrome(90), [
+      ["a{fill:oklch(60% .1 20)}", "a{fill:#b46767;fill:lab(52.5688% 31.9202 14.0471)}"],
+      ["a{stroke:lab(50% 20 30)}", "a{stroke:#a16945;stroke:lab(50% 20 30)}"],
+      ["a{caret-color:lab(50% 20 30)}", "a{caret-color:#a16945;caret-color:lab(50% 20 30)}"],
+      ["a{accent-color:lab(50% 20 30)}", "a{accent-color:#a16945;accent-color:lab(50% 20 30)}"],
+      ["a{outline:1px solid lab(50% 20 30)}", "a{outline:1px solid #a16945;outline:1px solid lab(50% 20 30)}"],
+      ["a{outline-color:lab(50% 20 30)}", "a{outline-color:#a16945;outline-color:lab(50% 20 30)}"],
+      [
+        "a{text-decoration-color:lab(50% 20 30)}",
+        "a{text-decoration-color:#a16945;text-decoration-color:lab(50% 20 30)}",
+      ],
+      [
+        "a{text-decoration:underline lab(50% 20 30)}",
+        "a{text-decoration:underline #a16945;text-decoration:underline lab(50% 20 30)}",
+      ],
+      ["a{text-emphasis-color:lab(50% 20 30)}", "a{text-emphasis-color:#a16945;text-emphasis-color:lab(50% 20 30)}"],
+      [
+        "a{column-rule:1px solid lab(50% 20 30)}",
+        "a{column-rule:1px solid #a16945;column-rule:1px solid lab(50% 20 30)}",
+      ],
+      ["a{scrollbar-color:lab(50% 20 30) red}", "a{scrollbar-color:#a16945 red;scrollbar-color:lab(50% 20 30) red}"],
+      [
+        "a{filter:drop-shadow(0 0 1px lab(50% 20 30))}",
+        "a{filter:drop-shadow(0 0 1px #a16945);filter:drop-shadow(0 0 1px lab(50% 20 30))}",
+      ],
+      ["a{fill:red;fill:lab(50% 20 30)}"],
+      ["a{fill:var(--a,lab(50% 20 30))}"],
+      ["a{--a:lab(50% 20 30)}"],
+      ["a{fill:lab(50% 20 30)!important}", "a{fill:#a16945!important;fill:lab(50% 20 30)!important}"],
+    ]);
+    rows(chrome(111), [
+      ["a{color:color(display-p3 0 1 0)}"],
+      ["a{color:red;color:color(display-p3 0 1 0)}", "a{color:color(display-p3 0 1 0)}"],
+      ["a{background:var(--a,color(display-p3 0 1 0))}"],
+      ["a{fill:lab(50% 20 30)}"],
+    ]);
+  });
+
+  describe("a derived color keeps a gradient out of legacy sRGB interpolation", () => {
+    rows(undefined, [
+      [
+        "a{background:linear-gradient(color-mix(in srgb,red,blue),#fff)}",
+        "a{background:linear-gradient(color(srgb .501961 0 .501961),#fff)}",
+      ],
+      [
+        "a{background:linear-gradient(rgb(from red r g b),blue)}",
+        "a{background:linear-gradient(color(srgb 1 0 0),#00f)}",
+      ],
+      [
+        "a{background:radial-gradient(hsl(from red h s l),blue)}",
+        "a{background:radial-gradient(color(srgb 1 0 0),#00f)}",
+      ],
+      [
+        "a{background:linear-gradient(light-dark(rgb(from red r g b),red),blue)}",
+        "a{background:linear-gradient(light-dark(color(srgb 1 0 0),red),#00f)}",
+      ],
+      [
+        "a{background:linear-gradient(var(--a),color-mix(in srgb,red,blue))}",
+        "a{background:linear-gradient(var(--a),color(srgb .501961 0 .501961))}",
+      ],
+      ["a{background:linear-gradient(rgb(255 0 0),blue)}", "a{background:linear-gradient(red,#00f)}"],
+      ["a{color:color-mix(in srgb,red,blue)}", "a{color:purple}"],
+    ]);
+  });
+
+  describe("unless a target has no color()", () => {
+    rows(chrome(110), [
+      ["a{--a:linear-gradient(color-mix(in srgb,red,blue),#fff)}", "a{--a:linear-gradient(purple,#fff)}"],
+      ["a{mask:linear-gradient(rgb(from red r g b),#fff)}", "a{mask:linear-gradient(red,#fff)}"],
+    ]);
+    rows(chrome(111), [
+      ["a{--a:linear-gradient(rgb(from red r g b),#fff)}", "a{--a:linear-gradient(color(srgb 1 0 0),#fff)}"],
+    ]);
+  });
+
+  describe("a value kept as tokens can be a selector", () => {
+    rows(undefined, [
+      ["a{--a:.b *}"],
+      ["a{--a:* .b}"],
+      ["a{--a:a * b}"],
+      ["a{--a::is(a) b}"],
+      ["a{--a:[a] b}"],
+      ["a{--a:[a] .b}"],
+      ["a{--a:calc(1px * 2)}", "a{--a:calc(1px*2)}"],
+      ["a{--a:calc(var(--b) * 2)}", "a{--a:calc(var(--b)*2)}"],
+      ["a{--a:calc(2 * var(--b))}", "a{--a:calc(2*var(--b))}"],
+      ["a{--a:f(a) 1px}", "a{--a:f(a)1px}"],
+    ]);
+  });
+
+  describe("a token with a new spelling does not join its neighbor", () => {
+    rows(undefined, [
+      ["a{--a:rgb(255,0,0)a}", "a{--a:red a}"],
+      ["a{--a:rgb(255,0,0)1px}", "a{--a:red 1px}"],
+      ["a{--a:rgb(255,0,0)(a)}", "a{--a:red (a)}"],
+      ["a{--a:a#ff0000}"],
+      ["a{--a:1px#ff0000}"],
+      ["a{--a:#ff0000(a)}"],
+      ["a{--a:#ff0000}", "a{--a:red}"],
+      ["a{--a:a.0}"],
+      ["a{--a:#a.50}"],
+      ["a{--a:@0.5}"],
+      ["a{--a:1\\65 3}"],
+    ]);
+  });
+
+  describe("an unknown at-rule has no colors and no numbers", () => {
+    rows(undefined, [
+      ["@foo #ff0000 0.50 rgb(255,0,0);"],
+      ["@foo{a #ff0000 (b) c{width:0.50px}}"],
+      ["@tailwind-thing .a :is(b) c;"],
+      ["@apply-to li:nth-child(2) > a * b;"],
+    ]);
+  });
+
+  describe("the output is ASCII", () => {
+    rows(undefined, [
+      ['a{content:"→"}', 'a{content:"\\2192"}'],
+      ['a{content:"\\f101"}'],
+      ['a{content:"é1"}', 'a{content:"\\e9 1"}'],
+      ['a{content:"é g"}', 'a{content:"\\e9  g"}'],
+      ['a{content:"ég"}', 'a{content:"\\e9g"}'],
+      [".é{top:0}", ".\\e9 {top:0}"],
+      [".é a{top:0}", ".\\e9  a{top:0}"],
+      [".éa,#ü{top:0}", ".\\e9 a,#\\fc {top:0}"],
+      ["a{--é:é}", "a{--\\e9 :\\e9 }"],
+      ['a{font-family:"メイリオ"}', 'a{font-family:"\\30e1\\30a4\\30ea\\30aa"}'],
+      ["a{background:url(é.png)}", "a{background:url(\\e9.png)}"],
+      ["@media (é:é){a{top:0}}", "@media (\\e9 :\\e9 ){a{top:0}}"],
+      ['@supports (content:"é"){a{top:0}}', '@supports (content:"\\e9 "){a{top:0}}'],
+      ["@supports selector(.é a){a{top:0}}", "@supports selector(.\\e9  a){a{top:0}}"],
+      ["@supports selector(.\\é){a{top:0}}", "@supports selector(.\\e9 ){a{top:0}}"],
+      ["@container é (é:é é){a{top:0}}", "@container \\e9  (\\e9 :\\e9  \\e9 ){a{top:0}}"],
+      ["@layer é{a{top:0}}", "@layer \\e9 {a{top:0}}"],
+      ['a[é="é"]{top:0}', "a[\\e9 =\\e9 ]{top:0}"],
+      ["@é é;", "@\\e9  \\e9 ;"],
+      ['a{content:"😀"}', 'a{content:"\\1f600"}'],
+    ]);
+  });
+
+  test("a long unit after a number below 1", () => {
+    for (const [unit, printed] of [
+      ["あ".repeat(20), "\\3042".repeat(20) + " "],
+      ["x".repeat(80), "x".repeat(80)],
+    ]) {
+      expect(cssInternals.minifyTest(`a{--a:0.5${unit}}`, "")).toBe(`a{--a:.5${printed}}`);
+    }
+  });
+
+  test.each(["é", "@é", "#é", "é(", '"é"', "url(é)"])("an error shows %s as written", token => {
+    expect(() => cssInternals.minifyTest(`@media a ${token}{}`, "")).toThrow(`Unexpected token: ${token}`);
+  });
+
+  describe("license comments are kept wherever they are", () => {
+    rows(undefined, [
+      ["a{top:0}/*! b */b{top:1px}", "/*! b */a{top:0}b{top:1px}"],
+      ["/*! a */a{top:0}/*! b */", "/*! a *//*! b */a{top:0}"],
+      ["a{/*! b */top:0}", "/*! b */a{top:0}"],
+      ["@media print{/*! b */a{top:0}}", "/*! b */@media print{a{top:0}}"],
+      ["a{top:0/*! b */}/* c */", "/*! b */a{top:0}"],
+      ["a{b:hover{/*! b */top:0}}", "/*! b */a{& b:hover{top:0}}"],
+      ["a{/*! b */top:0}b{/*! b */top:1px}", "/*! b */a{top:0}b{top:1px}"],
+      ['a{content:"/*! b */"}'],
+    ]);
+  });
+
+  describe("@container takes a list", () => {
+    rows(undefined, [
+      ["@container a (width>1px),b (width>2px){a{top:0}}"],
+      ["@container a,b{a{top:0}}"],
+      ["@container (width>1px),style(--a:1){a{top:0}}"],
+      ["a{@container a (width>1px),(width>2px){top:0}}"],
+    ]);
+  });
+
+  describe(":scope in :has() is not the anchor", () => {
+    rows(undefined, [
+      ["a:has(:scope b){top:0}"],
+      ["a:has(:scope>b){top:0}"],
+      ["a:has(:scope){top:0}"],
+      ["a:has(>:scope){top:0}"],
+      ["a:has(b,:scope+c){top:0}"],
+      ["a:has(>b,c){top:0}"],
+    ]);
+  });
+
+  describe("a :has() that browsers drop does not take a neighbor with it", () => {
+    rows(undefined, [
+      ["a:has(:has(b)){top:0}c{top:0}"],
+      ["a:has(:not(:has(b))){top:0}c{top:0}"],
+      ["a:has(b:before){top:0}c{top:0}"],
+      ["a:has(:is(b,:has(c))){top:0}d{top:0}", "a:has(:is(b,:has(c))),d{top:0}"],
+    ]);
+  });
+
+  describe("a vendor prefix that the author wrote in a selector stays", () => {
+    describe.each([undefined, chrome(111)])("%j", targets => {
+      rows(targets, [
+        ["a:not(:-webkit-autofill){top:0}"],
+        ["a:-moz-read-only :is(b,c){top:0}"],
+        ["_:-ms-fullscreen :not(a){top:0}"],
+        [":-moz-any(a,b) :not(c){top:0}"],
+        ["::-webkit-input-placeholder{top:0}::-moz-placeholder{top:0}"],
+        ["a:-moz-read-only::placeholder{top:0}a:read-only::-moz-placeholder{top:0}"],
+        // `:-webkit-any()` weighs as much as a class.
+        [":-webkit-any(a,b){top:0}:is(a,b){top:0}"],
+      ]);
+    });
+    rows(chrome(111), [[".a:-webkit-autofill{:is(.b,.c){top:0}}", ".a:-webkit-autofill :is(.b,.c){top:0}"]]);
+  });
+
+  describe("next to the rule without the prefix, the targets decide", () => {
+    const all = "::-webkit-input-placeholder{top:0}::-moz-placeholder{top:0}::placeholder{top:0}";
+    const reversed = "::placeholder{top:0}::-moz-placeholder{top:0}::-webkit-input-placeholder{top:0}";
+    rows(undefined, [[all], [reversed]]);
+    rows(chrome(111), [
+      [all, "::placeholder{top:0}"],
+      [reversed, "::placeholder{top:0}"],
+      ["a:not(b)::-moz-placeholder{top:0}a:not(b)::placeholder{top:0}", "a:not(b)::placeholder{top:0}"],
+    ]);
+    rows({ chrome: 30 << 16, firefox: 30 << 16 }, [
+      [all],
+      [reversed, all],
+      ["::-webkit-input-placeholder{top:0}::placeholder{top:0}", all],
+    ]);
+  });
+
+  describe("compiled nesting", () => {
+    rows(chrome(95), [
+      ["@scope (.a){.b{.c{top:0}}}", "@scope(.a){.b{& .c{top:0}}}"],
+      ["@scope (.a){.b{&+&{top:0}}}", "@scope(.a){.b{&+&{top:0}}}"],
+      ["@scope (.a){.b,.c{.d &{top:0}}}", "@scope(.a){.b,.c{.d &{top:0}}}"],
+      [".a::before,.b,.c{.d{top:0}}", ":is(.b,.c) .d{top:0}.a:before .d{top:0}"],
+      [".a::before,.b{top:0;@media print{top:1px}}", ".a:before,.b{top:0}@media print{.a:before,.b{top:1px}}"],
+      [".a,.b:has(c){.d{top:0}}", ":is(.a,.b:has(c)) .d{top:0}"],
+      [".a,.b:has(c){top:0;.d{top:0}}", ".a,.b:has(c){top:0}:is(.a,.b:has(c)) .d{top:0}"],
+    ]);
+  });
+});

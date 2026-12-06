@@ -4172,6 +4172,102 @@ class Foo {
     expectParseError("class Foo { #x() { this.#x += 1 } }", 'Writing to read-only method "#x" will throw');
   });
 
+  describe("continue to a label of a chain of labels on a loop", () => {
+    const min = new Bun.Transpiler({ minify: { whitespace: true } });
+    const print = (code, loader) => {
+      try {
+        return min.transformSync(code, loader);
+      } catch (e) {
+        return e.message;
+      }
+    };
+
+    // Every label of `a: b: for (...)` is a continue target. Each line prints as written.
+    const accepted = [
+      "a:b:for(;;)continue a;",
+      "a:b:while(x)continue a;",
+      "a:b:do continue a;while(x);",
+      "a:b:for(k in o)continue a;",
+      "a:b:for(k of o)continue a;",
+      "async function f(){a:b:for await(k of o)continue a}",
+      "a:b:c:for(;;)continue a;",
+      "a:b:c:for(;;)continue b;",
+      "a:b:for(;;)for(;;)continue a;",
+      "a:b:for(;;){x;continue a}",
+      "a:b:for(;;)switch(x){case 1:continue a}",
+      "a:b:for(;;)try{continue a}finally{}",
+      "a:b:for(;;)c:{continue a}",
+      "a:for(;;)b:c:for(;;){continue a;continue b;continue c}",
+      "L:for(;;)A:continue L;",
+      "a:b:for(;;)break a;a:for(;;)continue a;",
+    ];
+    // The label is not on a loop, or a statement sits between the label and the loop.
+    const rejected = [
+      ["a:b:{continue a}", "a"],
+      ["a:{b:for(;;)continue a}", "a"],
+      ["a:if(x)b:for(;;)continue a;", "a"],
+      ["a:b:{for(;;)continue a}", "a"],
+      ["a:b:if(x)continue b;", "b"],
+      ["a:b:switch(x){case 1:continue a}", "a"],
+      ["a:b:with(o)for(;;)continue a;", "a"],
+      ["a:b:try{for(;;)continue a}catch{}", "a"],
+      ["A:for(;;)L:continue L;", "L"],
+    ];
+
+    it.each(["js", "ts"])("with the %s loader", loader => {
+      expect(accepted.map(code => print(code, loader))).toEqual(accepted);
+      expect(rejected.map(([code]) => print(code, loader))).toEqual(
+        rejected.map(([, label]) => `Cannot "continue" to label ${label}`),
+      );
+    });
+
+    it("in code that the parser reads twice, across a function, and after minify joins labels", () => {
+      expect({
+        genericArrow: print("f=<T,>(x: T) => { a: b: for (;;) { continue a } }", "ts"),
+        arrowAfterConditional: print("r=x ? (y) : z => { a: b: for (;;) { continue a } }", "ts"),
+        arrowAfterConditionalOnBlock: print("r=x ? (y) : z => { a: b: { continue a } }", "ts"),
+        declareNamespace: print("declare namespace N { a: b: for (;;) { continue a } }", "ts"),
+        acrossFunction: print("a:b:for(;;)(()=>{continue a});", "js"),
+      }).toEqual({
+        genericArrow: "f=(x)=>{a:b:for(;;){continue a}};",
+        arrowAfterConditional: "r=x?y:(z)=>{a:b:for(;;){continue a}};",
+        arrowAfterConditionalOnBlock: 'Cannot "continue" to label a',
+        declareNamespace: "",
+        acrossFunction: 'There is no containing label named "a"',
+      });
+
+      // minify.syntax prints `a: { b: for }` as the chain `a: b: for`. `a` still labels a block.
+      const minSyntax = new Bun.Transpiler({ minify: { whitespace: true, syntax: true } });
+      expect(minSyntax.transformSync("a:{b:for(;;)break a}")).toBe("a:b:for(;;)break a;");
+      expect(() => minSyntax.transformSync("a:{b:for(;;)continue a}")).toThrow('Cannot "continue" to label a');
+
+      // scanImports does not run the pass that reports the error.
+      expect(min.scanImports("a:{continue a}")).toEqual([]);
+    });
+
+    it("continues the loop at run time", async () => {
+      const src = `
+        const seen = [];
+        outer: inner: for (let i = 0; i < 3; i++) {
+          for (let j = 0; j < 3; j++) {
+            if (j === 1) continue outer;
+            seen.push(i + ":" + j);
+          }
+        }
+        console.log(seen.join(" "));
+      `;
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", src],
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("0:0 1:0 2:0\n");
+      expect(exitCode).toBe(0);
+    });
+  });
+
   it("class bodies keep `this` and the class name as written", () => {
     expectPrinted_(
       "class Foo { static x = this; static { this.y = Foo } z = () => this }",

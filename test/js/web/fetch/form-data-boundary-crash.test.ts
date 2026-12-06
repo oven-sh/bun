@@ -25,16 +25,16 @@ test('Blob.formData() rejects on boundary=" (lone double-quote)', async () => {
   expect(blob.formData()).rejects.toThrow();
 });
 
-test('Response.formData() rejects on boundary="abc (unclosed double-quote)', async () => {
+test('Response.formData() rejects a body that boundary="abc (unclosed double-quote) does not delimit', async () => {
   const response = new Response("body", {
     headers: { "content-type": 'multipart/form-data; boundary="abc' },
   });
-  expect(response.formData()).rejects.toThrow();
+  await expect(response.formData()).rejects.toThrow("FormData parse error missing final boundary");
 });
 
-test('Response.formData() rejects on boundary="; (lone double-quote before semicolon)', async () => {
+test('Response.formData() rejects a body that boundary="; (double-quote before semicolon) does not delimit', async () => {
   const response = new Response("body", {
     headers: { "content-type": 'multipart/form-data; boundary="; charset=utf-8' },
   });
-  expect(response.formData()).rejects.toThrow();
+  await expect(response.formData()).rejects.toThrow("FormData parse error missing final boundary");
 });

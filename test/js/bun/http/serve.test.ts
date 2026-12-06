@@ -3217,6 +3217,26 @@ describe("a reader gives the same result whether or not the request body has arr
       }),
     );
   });
+
+  const form = (boundary: string) =>
+    `--${boundary}\r\nContent-Disposition: form-data; name="k"\r\n\r\nv\r\n--${boundary}--\r\n`;
+
+  it("formData() takes the boundary without the space before the next parameter", async () => {
+    const read = async (req: Request) => [...(await req.formData())];
+    expect(await readEachWay("multipart/form-data; boundary=abc ; charset=utf-8", form("abc"), read)).toEqual(
+      eachWay([["k", "v"]]),
+    );
+  });
+
+  it("formData() rejects an empty boundary", async () => {
+    expect(await readEachWay('multipart/form-data; boundary=""', form(""), req => req.formData())).toEqual(
+      eachWay({
+        name: "TypeError",
+        code: "ERR_FORMDATA_PARSE_ERROR",
+        message: "Can't decode form data from body because of incorrect MIME type/boundary",
+      }),
+    );
+  });
 });
 
 it.each(["hello", "héllo"])("sends text/plain for the string body %j after .body was read", async body => {

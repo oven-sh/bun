@@ -1286,6 +1286,24 @@ impl SignedHeaders {
 // CanonicalRequest
 // ──────────────────────────────────────────────────────────────────────────
 
+/// The value of a header as SigV4 signs it: no whitespace at the ends, and each run of
+/// whitespace inside as one space. The store does the same to the value that it receives, so the
+/// request sends the value as it is.
+struct Trimall<'a>(&'a [u8]);
+
+impl core::fmt::Display for Trimall<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let words = self.0.split(|byte| matches!(byte, b' ' | b'\t'));
+        for (index, word) in words.filter(|word| !word.is_empty()).enumerate() {
+            if index > 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{}", BStr::new(word))?;
+        }
+        Ok(())
+    }
+}
+
 struct CanonicalRequest;
 
 impl CanonicalRequest {
@@ -1320,19 +1338,16 @@ impl CanonicalRequest {
             BStr::new(query)
         );
         if key.cache_control {
-            w!("cache-control:{}\n", BStr::new(cache_control.unwrap()));
+            w!("cache-control:{}\n", Trimall(cache_control.unwrap()));
         }
         if key.content_disposition {
             w!(
                 "content-disposition:{}\n",
-                BStr::new(content_disposition.unwrap())
+                Trimall(content_disposition.unwrap())
             );
         }
         if key.content_encoding {
-            w!(
-                "content-encoding:{}\n",
-                BStr::new(content_encoding.unwrap())
-            );
+            w!("content-encoding:{}\n", Trimall(content_encoding.unwrap()));
         }
         if key.content_md5 {
             w!("content-md5:{}\n", BStr::new(content_md5.unwrap()));

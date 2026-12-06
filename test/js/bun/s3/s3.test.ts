@@ -501,6 +501,17 @@ for (let credentials of allCredentials) {
                 const response = await fetch(s3file.presign());
                 expect(response.headers.get("cache-control")).toBe("no-cache");
               }
+              {
+                // The server signs each run of whitespace inside a value as one space.
+                const s3file = bucket.file(tmpfile.name, options!);
+                await s3file.write("Hello Bun!", {
+                  cacheControl: "public,  max-age=60",
+                  contentDisposition: ' attachment;  filename="a  b.txt" ',
+                });
+                const response = await fetch(s3file.presign());
+                expect(response.headers.get("cache-control")).toBe("public,  max-age=60");
+                expect(response.headers.get("content-disposition")).toBe('attachment;  filename="a  b.txt"');
+              }
             });
             it("should be able to set cache-control in writer", async () => {
               await using tmpfile = await tmp();

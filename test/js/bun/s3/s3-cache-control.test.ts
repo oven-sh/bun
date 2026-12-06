@@ -86,7 +86,8 @@ function expectedSignature(request: Recorded) {
     request.method,
     request.pathname,
     request.search.slice(1),
-    ...signedHeaders.split(";").map(name => `${name}:${request.headers[name]}`),
+    // SigV4 signs a value with each run of whitespace as one space.
+    ...signedHeaders.split(";").map(name => `${name}:${request.headers[name].trim().replace(/[ \t]+/g, " ")}`),
     "",
     signedHeaders,
     request.headers["x-amz-content-sha256"],
@@ -467,6 +468,29 @@ describe.concurrent("s3 - cacheControl", () => {
         ["PutObject", "max-age=1"],
       ]);
       // The endpoint computes the signature from the value that it received, as S3 does.
+      const signatures = endpoint.requests.map(expectedSignature);
+      expect(signatures.map(it => it.signature)).toEqual(signatures.map(it => it.expected));
+    });
+
+    it("sends the whitespace inside the value, and signs each run of it as one space", async () => {
+      using endpoint = recordingEndpoint();
+      const headers = {
+        cacheControl: "public,  max-age=60,\timmutable",
+        contentDisposition: ' attachment;  filename="a  b.txt" ',
+        contentEncoding: "\tidentity ",
+      };
+      const file = new S3Client(endpoint.options).file("key");
+
+      await file.write("data", headers);
+      await writeWith(file.writer(headers), "data");
+
+      expect(
+        endpoint.requests.map(({ headers }) => [
+          headers["cache-control"],
+          headers["content-disposition"],
+          headers["content-encoding"],
+        ]),
+      ).toEqual(Array(2).fill(["public,  max-age=60,\timmutable", 'attachment;  filename="a  b.txt"', "identity"]));
       const signatures = endpoint.requests.map(expectedSignature);
       expect(signatures.map(it => it.signature)).toEqual(signatures.map(it => it.expected));
     });

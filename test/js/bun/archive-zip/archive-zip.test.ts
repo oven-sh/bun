@@ -3223,10 +3223,11 @@ describe.concurrent("the password option", () => {
     code: "ERR_ZIP_ENTRY_CORRUPT",
     message: `ZIP entry is corrupt: entry "a" ${why}`,
   });
+  const damagedOrOther = corrupt("is damaged, or has another password");
   const read = (entries: Raw[], options: Bun.ZipArchiveReadOptions = { password }, glob?: string) =>
     texts(new Bun.Archive(build(entries), options), glob);
 
-  describe.each(kinds)("%s", (kind, encrypt) => {
+  describe.each(kinds)("%s", (_, encrypt) => {
     test.each([0, 8, 93])("with method %d", async method => {
       const lengths = [0, 1, 15, 16, 17, 511, 512, 513, 2000];
       const digits = noise(1000).toString("hex");
@@ -3282,8 +3283,7 @@ describe.concurrent("the password option", () => {
     test("with a damaged byte", async () => {
       const entry = encrypt({ name: "a", data: text });
       entry.compressed![100] ^= 1;
-      const why = { Z: "is damaged, or has another password", 1: "failed CRC-32 verification" };
-      expect(await failure(read([entry]))).toEqual(corrupt(why[kind[0]] ?? why[kind[3]] ?? "failed authentication"));
+      expect(await failure(read([entry]))).toEqual(damagedOrOther);
     });
 
     test("with less than the encryption adds", async () => {
@@ -3418,7 +3418,7 @@ describe.concurrent("the password option", () => {
     const lucky = "174";
     for (const method of [0, 8, 93]) {
       const first = zipCrypto(password, { name: "a", data: text, method });
-      expect(await failure(read([first], { password: lucky }))).toEqual(corrupt("is damaged, or has another password"));
+      expect(await failure(read([first], { password: lucky }))).toEqual(damagedOrOther);
       const second = zipCrypto(password, { name: "b", data: "b" });
       expect(await failure(read([first, first, second], { password: lucky }))).toEqual(invalid("b"));
     }
@@ -3428,9 +3428,7 @@ describe.concurrent("the password option", () => {
     using dir = tempDir("zip-password", { a: "as it was" });
     const data = counting(MiB + 1);
     const bytes = build([zipCrypto(password, { name: "a", data })]);
-    expect(await failure(new Bun.Archive(bytes, { password: "106" }).extract(String(dir)))).toEqual(
-      corrupt("is damaged, or has another password"),
-    );
+    expect(await failure(new Bun.Archive(bytes, { password: "106" }).extract(String(dir)))).toEqual(damagedOrOther);
     expect(readFileSync(join(String(dir), "a"), "utf8")).toBe("as it was");
     expect(await new Bun.Archive(bytes, { password }).extract(String(dir))).toBe(1);
     expect(data.equals(readFileSync(join(String(dir), "a")))).toBe(true);
@@ -3442,7 +3440,7 @@ describe.concurrent("the password option", () => {
       for (const back of [1, 10]) {
         const compressed = Buffer.from(entry.compressed!);
         compressed[compressed.length - back] ^= 1;
-        expect(await failure(read([{ ...entry, compressed }]))).toEqual(corrupt("failed authentication"));
+        expect(await failure(read([{ ...entry, compressed }]))).toEqual(damagedOrOther);
       }
     }
   });
@@ -3450,9 +3448,34 @@ describe.concurrent("the password option", () => {
   test("the CRC-32 counts for AE-1 only", async () => {
     const entry = { name: "a", data: "a", crc32: 1 };
     expect(await read([winZipAes(password, entry)])).toEqual({ a: "a" });
-    expect(await failure(read([winZipAes(password, entry, { version: 1 })]))).toEqual(
-      corrupt("failed CRC-32 verification"),
-    );
+    expect(await failure(read([winZipAes(password, entry, { version: 1 })]))).toEqual(damagedOrOther);
+  });
+
+  test("there is one error for contents of AES that do not fit the headers", async () => {
+    for (const data of ["text", "\0text", "\x07text", "\x03\0"]) {
+      const entry = winZipAes(password, { name: "a", data });
+      const first = Buffer.concat([entry.compressed!.subarray(0, 19), entry.compressed!.subarray(-10)]);
+      for (const change of [
+        ...[8, 9, 93].map(method => ({ extra: aesField(2, 3, method) })),
+        ...[data[0], "?"].map(it => ({ extra: aesField(1, 3, 0), compressed: first, size: 1, crc32: crc32(it) })),
+      ]) {
+        expect(await failure(read([{ ...entry, ...change }]))).toEqual(damagedOrOther);
+      }
+    }
+  });
+
+  test("a long file with AES is authenticated before it is created", async () => {
+    const entry = winZipAes(password, { name: "a", data: counting(MiB + 1) });
+    const intact = build([entry]);
+    entry.compressed![entry.compressed!.length - 11] ^= 1;
+    using dir = tempDir("zip-password", { "in.zip": build([entry]), "out/a/b": "" });
+    const out = join(String(dir), "out");
+    for (const data of [build([entry]), Bun.file(join(String(dir), "in.zip"))]) {
+      expect(await failure(new Bun.Archive(data, { password }).extract(out))).toEqual(damagedOrOther);
+    }
+    expect(await failure(new Bun.Archive(intact, { password }).extract(out))).toMatchObject({
+      code: isWindows ? expect.stringMatching(/^E[A-Z]+$/) : "EISDIR",
+    });
   });
 
   const aes = winZipAes(password, { name: "a", data: "a" });
@@ -3692,40 +3715,67 @@ describe.concurrent("the encoding option", () => {
       return lstatSync(path, { throwIfNoEntry: false }) && [readlinkSync(path), existsSync(path)];
     }
 
-    test.each<[string, Raw[], string | Buffer, Encoding | undefined, Partial<Raw>?]>([
+    type Case = [string, Raw[], string | Buffer, Encoding | undefined, Partial<Raw>?];
+    test.each<Case>([
       ["表", [old(table)], table, "sjis"],
       ["学习", [old(study)], study, "gbk"],
       ["表", [old(table, "表")], table, "sjis"],
       ["学习", [old(study, "学习")], study, "gbk"],
-      ["学习", [old(study, "学习")], study, undefined],
-      ["表", [{ name: "表" }], "表", "sjis"],
-      ["表", [old(table)], "表", "sjis", { flags: 0x800 }],
-      ["本", [old(table), { name: "本" }], "本", "sjis"],
-      ["日本語", [old(table), { name: "日本語" }], "日本語", "sjis"],
-      ["日本語/a", [old(table), { name: "日本語/a" }], "日本語/a", "sjis"],
-      ["./本//語", [old(table), { name: "本/" }, { name: "本/語" }], "./本//語", "sjis"],
+      ["学习", [old(stored(study, "/a"), "学习/a")], study, "gbk"],
+      ["学习/a", [old(stored(study, "/a"))], stored(study, "/a"), "gbk"],
       ["学习/照", [{ name: stored(study, "/") }, old(hex("d1a7cfb02fd5d5"))], hex("d1a7cfb02fd5d5"), "gbk"],
       ["学习/照", [old(hex("d1a7cfb02fd5d5"), "学习/照")], hex("d1a7cfb02fd5d5"), "gbk"],
-      ["学习/a", [old(stored(study, "/a"))], stored(study, "/a"), "gbk"],
+      ["../../学习/", [old(stored(study, "/a"))], stored("../../", study, "/"), "gbk", { name: "a/b/link" }],
       ["表/ﾃｩ", [old(stored(table, "/")), old(stored(table, "/é"))], stored(table, "/é"), "sjis"],
+      ["é", [old(hex("e9"), "é")], hex("e9"), "latin1"],
       ["é", [old(hex("82"))], hex("82"), undefined],
-      ["é", [old(hex("e9"), "é")], hex("e9"), undefined],
       ["ò＼", [old(stored("d/", table, "a")), old(stored("d/", table, "/"))], table, undefined, { name: "d/link" }],
       ["ò＼/a", [old(stored(table, "/a"))], stored(table, "/a"), undefined],
-    ])("is spelled like what it leads to: %s", async (expected, ...archive) => {
+    ])("is decoded like a name: %s", async (expected, ...archive) => {
       expect(await target(...archive)).toEqual([expected, true]);
     });
 
-    test("is read like a name otherwise, and need not be in the encoding", async () => {
-      expect(await target([], table, "sjis")).toEqual(["表", false]);
-      expect(await target([], "本", "sjis")).toEqual(["本", false]);
-      expect(await target([], hex("82"), "sjis")).toEqual(["é", false]);
-      expect(await target([], stored("/opt/", hex("82")), "sjis")).toBeUndefined();
+    const renamed = (name: string, path: string) => old(stored(name), path);
+    test.each<Case>([
+      ["表", [{ name: "表" }], "表", "sjis"],
+      ["表", [old(table)], "表", "sjis", { flags: 0x800 }],
+      ["本", [old(table), { name: "本" }], "本", "sjis"],
+      ["本", [old(table), { name: "本/a" }], "本", "sjis"],
+      ["本/a", [old(table), { name: "本/a" }], "本/a", "sjis"],
+      ["./本//語", [old(table), { name: "本/語" }], "./本//語", "sjis"],
+      ["../本", [old(table), { name: "本" }], "../本", "sjis", { name: "a/link" }],
+      ["本", [old(table), { name: "a/本" }], "本", "sjis", { name: "a/link" }],
+      ["日本語", [old(table), { name: "日本語" }], "日本語", "sjis"],
+      ["é", [{ name: "é" }, { name: "à" }, renamed("x/é", "x/à")], "é", undefined],
+      ["é", [{ name: "é" }, { name: "à" }, renamed("x/é", "x/à")], "é", "latin1"],
+      ["é", [renamed("é/a", "à/a"), { name: "é/b" }], "é", undefined],
+    ])("stays if it is UTF-8 and leads to an entry: %s", async (expected, ...archive) => {
+      expect(await target(...archive)).toEqual([expected, true]);
     });
 
-    test("that becomes too long", async () => {
-      const long = old(stored("d/", hex("e9"), "/"), `d/${Buffer.alloc(200, "é")}/`);
-      expect(await target([long], Buffer.alloc(99, hex("e92f")), "latin1")).toBeUndefined();
+    test.each<Case>([
+      ["表", [], table, "sjis"],
+      ["本", [], "本", "sjis"],
+      ["譛ｬ", [old(table), { name: "本本" }, { name: "a/本" }], "本", "sjis"],
+      ["é", [], hex("82"), "sjis"],
+      ["é", [{ name: "à" }, renamed("x/é", "x/à")], "é", undefined],
+      ["é", [renamed("é", "à")], "é", undefined],
+      ["é/b", [renamed("é/a", "à/a"), { name: "à/b" }], "é/b", undefined],
+      ["Θ", [old(hex("e9"), "é")], hex("e9"), undefined],
+    ])("does not go by the names of other entries: %s", async (expected, ...archive) => {
+      expect(await target(...archive)).toEqual([expected, false]);
+    });
+
+    test("that is skipped", async () => {
+      for (const data of [
+        stored("/opt/", hex("82")),
+        stored("../", table),
+        stored(table, "/../a"),
+        stored(table, Buffer.alloc(256, "/")),
+        Buffer.alloc(isLinux ? 2000 : 400, hex("b1")),
+      ]) {
+        expect(await target([], data, "sjis")).toBeUndefined();
+      }
     });
   });
 

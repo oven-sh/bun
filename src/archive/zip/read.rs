@@ -610,8 +610,11 @@ impl Extraction {
             reader.read(&input, buffer, PIECE_LEN)
         };
         let mut progress = read(reader, buffer)?;
-        // Only the end tells for sure that it is the right password.
-        if progress == Progress::More && file.contents.encryption.is_some() && self.disk.has(path) {
+        // Only the CRC-32 tells for sure that it is the right password.
+        if let (Progress::More, Some(Encryption::Traditional { .. })) =
+            (progress, file.contents.encryption)
+            && self.disk.has(path)
+        {
             while read(reader, buffer)? == Progress::More {}
             reader.start(file.contents, Checksum::Verify)?;
             progress = read(reader, buffer)?;
@@ -781,67 +784,44 @@ fn on_the_way<'a>(
     Ok(directories)
 }
 
-fn last_name(path: &[u8]) -> &[u8] {
-    let path = strings::trim_right(path, b"/");
-    strings::last_index_of_char(path, b'/').map_or(path, |at| &path[at + 1..])
-}
-
-/// As it is stored, and in UTF-8
-type Spelling<'a> = (&'a [u8], Cow<'a, [u8]>);
-
-/// Of the last name in each path, unless it is ASCII. Sorted.
+/// Of all entries with more than ASCII in their name, as if they were directories. Sorted.
 #[optimize(size)]
-fn spellings_in(archive: &Archive) -> Result<Vec<Spelling<'_>>> {
+fn destinations_in(archive: &Archive) -> Result<Vec<Vec<u8>>> {
     let mut all = Vec::new();
-    for Entry { header, .. } in archive.entries() {
-        let stored = last_name(header.raw_name());
-        if stored.is_ascii() {
-            continue;
+    for entry in archive.entries() {
+        let name = entry.header.name()?;
+        if !name.is_ascii() {
+            all.try_reserve(1)?;
+            all.extend(destination_of(&name, true)?);
         }
-        let name = match header.name()? {
-            Cow::Borrowed(path) => last_name(path).into(),
-            Cow::Owned(path) => gathered(last_name(&path).iter().copied())?.into(),
-        };
-        all.try_reserve(1)?;
-        all.push((stored, name));
     }
     sort_by(&mut all, Ord::cmp)?;
     Ok(all)
 }
 
-/// Like the names that it leads to, and `None` if that is too long. `encoding` is for those that are not in `spellings`.
+/// To one of [`destinations_in`] the archive, or to a directory on the way
 #[optimize(size)]
-fn decode_target(
-    target: &[u8],
-    spellings: &[Spelling<'_>],
-    encoding: Option<Decode<'_>>,
-    may_be_utf8: bool,
-) -> Result<Option<Vec<u8>>> {
-    let (usual, mut decoded, mut other) = (decode_name(target)?, Vec::new(), Vec::new());
-    decoded.try_reserve_exact(MAX_PATH_BYTES)?;
-    // Otherwise, the path of what it leads to is not either, whatever its folders are flagged as.
-    let is_utf8 = *usual == *target;
-    for (stored, usual) in strings::split(target, b"/").zip(strings::split(&usual, b"/")) {
-        let listed = spellings.get(spellings.partition_point(|it| it.0 < stored));
-        let listed = listed.filter(|it| it.0 == stored && (is_utf8 || *it.1 != *stored));
-        let is_unicode = stored.is_ascii() || (may_be_utf8 && is_utf8);
-        other.clear();
-        let name = match (listed, encoding) {
-            (Some((_, name)), _) => name,
-            (None, Some(decode)) if !is_unicode => match decode(stored, &mut other) {
-                Err(Problem::OtherEncoding) => usual,
-                result => result.map(|()| &*other)?,
-            },
-            (None, _) => usual,
-        };
-        if decoded.len() + name.len() >= MAX_PATH_BYTES {
-            return Ok(None);
-        }
-        decoded.extend_from_slice(name);
-        decoded.push(b'/');
+fn leads_to_entry(link: &[u8], target: &[u8], destinations: &[Vec<u8>]) -> Result<bool> {
+    let path = Path::join(&[bun_paths::dirname(link).unwrap_or_default(), target]);
+    Ok(destination_of(&path, true)?.is_some_and(|path| {
+        let at = destinations.partition_point(|it| *it < path);
+        (destinations.get(at)).is_some_and(|it| it.starts_with(&path))
+    }))
+}
+
+/// Like a name
+#[optimize(size)]
+fn decode_target(target: &[u8], encoding: Option<Decode<'_>>) -> Result<Vec<u8>> {
+    let mut decoded = Vec::new();
+    match encoding.map(|decode| decode(target, &mut decoded)) {
+        None | Some(Err(Problem::OtherEncoding)) => {}
+        Some(result) => return Ok(result.map(|()| decoded)?),
     }
-    decoded.pop();
-    Ok(Some(decoded))
+    // Where there are symlinks, a backslash is no slash. `decode_name` goes by whether there is one.
+    let mut with_slash = Path::from(target);
+    with_slash.extend_from_slice(b"/");
+    let decoded = decode_name(&with_slash)?;
+    gathered(decoded[..decoded.len() - 1].iter().copied())
 }
 
 /// Returns how many files, directories and symlinks there are now. With `to_ms`, they have the times of their entries.
@@ -900,10 +880,7 @@ pub fn extract(
 
     let (mut symlinks, mut target) = (DeferredSymlinks::default(), Vec::new());
     let mut reader = reader_with(options.password.as_ref());
-    let spellings = match cfg!(unix) && has_links {
-        true => spellings_in(&archive)?,
-        false => Vec::new(),
-    };
+    let mut destinations = None;
     for link in (chosen[count..].iter()).filter(|it| it.contents.size < MAX_PATH_BYTES as u64) {
         target.clear();
         let read = reader.read_all(&input.view(), link.contents, Checksum::Verify, &mut target);
@@ -918,14 +895,25 @@ pub fn extract(
             ));
         }
         let mut target = Cow::Borrowed(in_header.unwrap_or(&target));
-        if entry.is_some_and(|it| it.header.lacks_encoding_of(&target)) {
-            let may_be_utf8 = !archive.has_decoded_names();
-            match decode_target(&target, &spellings, options.encoding, may_be_utf8)? {
-                Some(decoded) => target = decoded.into(),
-                None => continue,
+        path.set(link.with.path_in(&paths));
+        if entry.is_some_and(|it| it.header.lacks_encoding_of(&target))
+            && DeferredSymlinks::may_take(&path, &target)
+        {
+            let decoded = decode_target(&target, options.encoding)?;
+            // A symlink whose own name is ASCII has no reason to be flagged.
+            let is_utf8 = *decoded != *target && strings::is_valid_utf8(&target) && {
+                let all = match &destinations {
+                    Some(all) => all,
+                    None => destinations.insert(destinations_in(&archive)?),
+                };
+                let link = Path::from(&path);
+                leads_to_entry(&link, &target, all)?
+                    || !(archive.has_decoded_names() || leads_to_entry(&link, &decoded, all)?)
+            };
+            if !is_utf8 {
+                target = decoded.into();
             }
         }
-        path.set(link.with.path_in(&paths));
         symlinks.add(&path, &target, link.with.modified, filter)?;
     }
 

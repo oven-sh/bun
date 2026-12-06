@@ -89,8 +89,6 @@ pub enum Problem {
     Truncated { produced: u64, expected: u64 },
     #[error("failed CRC-32 verification")]
     WrongCrc32,
-    #[error("failed authentication")]
-    WrongAuthenticationCode,
     #[error("is damaged, or has another password")]
     DamagedOrWrongPassword,
     #[error("failed to inflate: {0}")]
@@ -182,7 +180,6 @@ impl Problem {
             | Self::WrongSize { .. }
             | Self::Truncated { .. }
             | Self::WrongCrc32
-            | Self::WrongAuthenticationCode
             | Self::DamagedOrWrongPassword
             | Self::Inflate(_)
             | Self::Decompress(_)

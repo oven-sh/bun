@@ -510,6 +510,7 @@ Bun decrypts ZipCrypto and the AES encryption of WinZip (AE-1 and AE-2, with key
 
 - Bun encodes a string as UTF-8. For a password in another encoding, pass its bytes.
 - `extract()` tries the password on the first encrypted entries before it writes anything.
+- Bun checks the authentication code of an AES entry before it decrypts the entry.
 - ZipCrypto lets up to 1 in 128 wrong passwords pass its check. The `code` of the error is `ERR_ZIP_ENTRY_CORRUPT` then, and the file that the entry was to replace stays.
 - Bun reads entries that are not encrypted as usual. Neither method encrypts or authenticates paths, sizes or permissions.
 - If entries have different passwords, use one `Bun.Archive` and one glob for each password.
@@ -520,7 +521,7 @@ Bun decrypts ZipCrypto and the AES encryption of WinZip (AE-1 and AE-2, with key
 const archive = new Bun.Archive(Bun.file("資料.zip"), { encoding: "shift_jis" });
 ```
 
-`encoding` applies to each path that the archive does not mark as UTF-8 and does not also have in Unicode. `extract()` spells the target of a symlink like the entries that it leads to. The option takes the labels of `TextDecoder`, other than those of UTF-16 and ISO-2022-JP, and the code pages that Windows uses for zip archives:
+`encoding` applies to each path that the archive does not mark as UTF-8 and does not also have in Unicode. It also applies to the target of a symlink, unless the target is UTF-8 and leads to an entry. The option takes the labels of `TextDecoder`, other than those of UTF-16 and ISO-2022-JP, and the code pages that Windows uses for zip archives:
 
 | `encoding`                 | Windows in                                  |
 | -------------------------- | ------------------------------------------- |

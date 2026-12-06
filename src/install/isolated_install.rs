@@ -2294,9 +2294,8 @@ pub(crate) fn install_isolated_packages(
                     if !is_new_bun_modules && !installer.manager().options.enable.force_install() {
                         if let Ok(store_path) =
                             installer.abs_real_store_path(entry_id, Which::Final)
-                            && let (Ok(src), Ok(dest)) =
-                                (sys::Dir::open(folder), sys::Dir::open(&store_path))
-                            && crate::package_install::is_linked_folder(&src, &dest)
+                            && let Ok(dest) = sys::Dir::open(&store_path)
+                            && crate::package_install::is_linked_folder(folder, &dest)
                         {
                             installer.start_relink_task(entry_id);
                             continue;

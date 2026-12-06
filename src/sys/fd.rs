@@ -219,8 +219,7 @@ impl FdExt for Fd {
 //   openat, pread, preadv, pwrite, pwritev, read, readNonblocking, readlinkat,
 //   readv, recv, recvNonBlock, renameat, renameat2, send, sendNonBlock,
 //   sendfile, stat→fstat, statat→fstatat, symlinkat, truncate→ftruncate,
-//   unlinkat, updateNonblocking, write, writeNonblocking, writev,
-//   getFdPath, getFdPathW, getFdPathZ.
+//   unlinkat, updateNonblocking, write, writeNonblocking, writev.
 // TODO: move these methods defined in bun.sys.File to bun.sys, then delete
 // bun.sys.File.
 

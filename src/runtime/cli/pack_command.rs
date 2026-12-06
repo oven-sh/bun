@@ -649,13 +649,11 @@ fn resolve_installed(project: &[u8], from: &[u8], name: &[u8]) -> Option<(Box<[u
             continue;
         }
         let candidate: &ZStr = &Path::join(&[dir, b"node_modules", name]);
-        let Some(found) = open_dir_if_present(&Dir::cwd(), candidate) else {
-            continue;
-        };
-        let real_path = found
-            .get_fd_path(&mut real_path_buf)
-            .unwrap_or_else(|err| fail_open_dir(err.into(), candidate.as_bytes()));
-        return Some((Box::from(&*real_path), dir.len() == from.len()));
+        match bun_sys::get_full_path(candidate, Some(bun_sys::O::DIRECTORY), &mut real_path_buf) {
+            Ok(real_path) => return Some((real_path.as_bytes().into(), dir.len() == from.len())),
+            Err(err) if err.syscall == bun_sys::Tag::open && is_absent(err.get_errno()) => {}
+            Err(err) => fail_open_dir(err.into(), candidate.as_bytes()),
+        }
     }
     None
 }
@@ -670,7 +668,7 @@ fn iterate_bundled_deps(
     stats: &mut Stats,
     manager: &mut PackageManager,
     workspace_manifests: &mut Option<WorkspaceManifests>,
-    root_dir: &Dir,
+    root_path: &[u8],
     log_level: LogLevel,
 ) -> Result<Vec<BundledFile>, AllocError> {
     let mut bundle = Bundle::default();
@@ -678,19 +676,21 @@ fn iterate_bundled_deps(
         return Ok(bundle.files);
     }
 
-    let mut root_path_buf = bun_paths::path_buffer_pool::get();
-    let root_path: &[u8] = root_dir
-        .get_fd_path(&mut root_path_buf)
-        .unwrap_or_else(|err| fail_open_dir(err.into(), b"."));
+    let real_path_of = |dir: &[u8]| -> Box<[u8]> {
+        let mut buf = bun_paths::path_buffer_pool::get();
+        match bun_sys::get_full_path(&Path::from(dir), Some(bun_sys::O::DIRECTORY), &mut buf) {
+            Ok(real_path) => real_path.as_bytes().into(),
+            Err(err) => fail_open_dir(err.into(), dir),
+        }
+    };
+    let project_path = path::fs::FileSystem::instance().top_level_dir();
+    bundle.project_path = real_path_of(project_path);
+    let root_path: &[u8] = &if without_trailing_sep(project_path) == without_trailing_sep(root_path)
     {
-        let project_path = path::fs::FileSystem::instance().top_level_dir();
-        let mut project_path_buf = bun_paths::path_buffer_pool::get();
-        bundle.project_path = (Dir::cwd().open_dir(project_path, ITERABLE))
-            .and_then(|project_dir| {
-                Ok(Box::from(&*project_dir.get_fd_path(&mut project_path_buf)?))
-            })
-            .unwrap_or_else(|err| fail_open_dir(err.into(), project_path));
-    }
+        bundle.project_path.clone()
+    } else {
+        real_path_of(root_path)
+    };
 
     let is_in = |group: &[u8], name: &[u8]| {
         (package_json.get(group)).is_some_and(|dependencies| dependencies.get(name).is_some())
@@ -1756,7 +1756,7 @@ pub(crate) fn pack(
         &mut ctx.stats,
         ctx.manager,
         &mut workspace_manifests,
-        &root_dir,
+        abs_workspace_path,
         log_level,
     )?;
 

@@ -127,7 +127,7 @@ impl FileSystemRouter {
                     if entry.base().first() == Some(&b'.') {
                         continue 'outer;
                     }
-                    if entry.kind(&vm.fs().fs, false) == Fs::EntryKind::Dir {
+                    if entry.kind(&vm.fs().fs) == Fs::EntryKind::Dir {
                         for banned_dir in Router::BANNED_DIRS.iter() {
                             if entry.base() == *banned_dir {
                                 continue 'outer;

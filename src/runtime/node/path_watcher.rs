@@ -314,39 +314,26 @@ pub(crate) fn watch(
     // Resolve to a canonical path so `fs.watch("./x")` and `fs.watch("/abs/x")` dedup;
     // FSEvents reports events by realpath so macOS needs this for prefix matching too.
     //
-    // Open with O_PATH|O_DIRECTORY first and retry without O_DIRECTORY on ENOTDIR —
-    // that tells us file-vs-dir without a separate stat, follows symlinks, and the
-    // resulting fd feeds `getFdPath` for the realpath. One or two syscalls instead
-    // of lstat + open + (stat) in the old code. `O.PATH` is 0 on macOS (degrades to
-    // O_RDONLY, which is what F_GETPATH needs anyway).
+    // ENOTDIR tells a file from a directory without a separate stat.
     let mut resolve_buf = path::path_buffer_pool::get();
-    let mut is_file = false;
-    let probe = match sys::open(path, sys::O::PATH | sys::O::DIRECTORY | sys::O::CLOEXEC, 0) {
-        Ok(fd) => Some(sys::CloseOnDrop::new(fd)),
-        Err(e) if e.get_errno() != E::ENOTDIR => return Err(e.without_path()),
-        // Opening a FIFO waits for a writer without O_PATH, and with O_NONBLOCK it wakes one that waits.
-        #[cfg(target_os = "macos")]
-        Err(_) if sys::stat(path).is_ok_and(|st| bun_core::S::ISFIFO(st.st_mode as _)) => None,
-        Err(_) => {
-            is_file = true;
-            match sys::open(path, sys::O::PATH | sys::O::CLOEXEC, 0) {
-                Ok(fd) => Some(sys::CloseOnDrop::new(fd)),
-                Err(e2) => return Err(e2.without_path()),
-            }
-        }
+    let mut full_len = |flags| sys::get_full_path(path, flags, &mut resolve_buf).map(|it| it.len());
+    let mut result = full_len(Some(sys::O::PATH | sys::O::DIRECTORY));
+    let is_file =
+        matches!(&result, Err(e) if e.syscall == sys::Tag::open && e.get_errno() == E::ENOTDIR);
+    // Opening a FIFO waits for a writer without O_PATH, and with O_NONBLOCK it wakes one that waits.
+    #[cfg(target_os = "macos")]
+    let is_fifo = is_file && sys::stat(path).is_ok_and(|st| bun_core::S::ISFIFO(st.st_mode as _));
+    #[cfg(not(target_os = "macos"))]
+    let is_fifo = false;
+    if is_file {
+        result = full_len((!is_fifo).then_some(sys::O::PATH));
+    }
+    let resolved = match result {
+        Ok(len) => ZStr::from_buf(&resolve_buf[..], len),
+        Err(e) if e.syscall == sys::Tag::open && !is_fifo => return Err(e.without_path()),
+        // fall back to the caller's path; best effort
+        Err(_) => path,
     };
-    let resolved = match &probe {
-        Some(probe) => sys::get_fd_path_z(probe.fd(), &mut resolve_buf),
-        #[cfg(target_os = "macos")]
-        None => match sys::get_full_path(path, &mut resolve_buf).map(|full| full.len()) {
-            Ok(len) => Ok(ZStr::nul_terminate(&mut resolve_buf, len)),
-            Err(e) => Err(e),
-        },
-        #[cfg(not(target_os = "macos"))]
-        None => Ok(path),
-    };
-    // fall back to the caller's path; best effort
-    let resolved = resolved.unwrap_or(path);
 
     let mut key_buf = path::path_buffer_pool::get();
     let key = PathWatcherManager::make_key(key_buf.as_mut_slice(), resolved.as_bytes(), recursive);
@@ -363,8 +350,6 @@ pub(crate) fn watch(
         return Ok(Handle(existing));
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
-    let _ = is_file;
     let mut handlers = ArrayHashMap::default();
     handle_oom(handlers.put(ctx, ChangeEvent::default()));
     let id = manager.watchers.insert(PathWatcher {
@@ -373,7 +358,7 @@ pub(crate) fn watch(
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
         is_file,
         #[cfg(target_os = "macos")]
-        is_fifo: probe.is_none(),
+        is_fifo,
         handlers,
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
         descriptors: Vec::new(),

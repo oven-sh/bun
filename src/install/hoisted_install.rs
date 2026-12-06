@@ -348,6 +348,8 @@ pub(crate) fn install_hoisted_packages(
                 node_modules: NodeModulesFolder {
                     tree_id: tree::INVALID_ID,
                     path: Vec::new(),
+                    #[cfg(unix)]
+                    real_path: Default::default(),
                 },
                 skip_verify_installed_version_number,
                 skip_delete,

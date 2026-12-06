@@ -21,7 +21,7 @@ use crate::windows_format::reparse::{self, JunctionError, LinkTarget};
 use crate::windows_format::wtf16::{self, EncodeError};
 use crate::windows_format::{file_time, open_flags, path_syntax};
 use crate::{
-    Error, FILE_SHARE, Fd, FdKind, IoVec, IoVecMut, Maybe, Mode, NtCreateFileOptions, Tag,
+    Error, FILE_SHARE, Fd, FdKind, IoVec, IoVecMut, Maybe, Mode, NtCreateFileOptions, O, Tag,
     TimeLike, syslog,
 };
 
@@ -1021,6 +1021,30 @@ pub fn realpath<'a>(path: &ZStr, buf: &'a mut PathBuffer) -> Maybe<&'a [u8]> {
         nul_terminate(decoded_len, &mut buf[..])
     });
     map_path_error(result, Tag::realpath, path).map(|len| &buf[..len])
+}
+
+/// See [`crate::get_full_path`].
+pub(crate) fn open_to_get_path(path: &ZStr, flags: Option<i32>) -> Maybe<Fd> {
+    match flags {
+        Some(flags) if flags & O::DIRECTORY != 0 => crate::openat(Fd::cwd(), path, flags, 0),
+        Some(_) => {
+            let result = resolve_nt_path_to_open(path).and_then(|nt_path| {
+                let options = w::FILE_NON_DIRECTORY_FILE;
+                open_synchronous(nt_path.root_and_name(), w::GENERIC_READ, options)
+            });
+            let into_fd = |file: OwnedHandle| Fd::from_system(file.into_raw_handle());
+            map_path_error(result.map(into_fd), Tag::open, path)
+        }
+        None => super::CreateFileW(
+            &*crate::long_path(path, Tag::open)?,
+            0,
+            FILE_SHARE,
+            w::OPEN_EXISTING,
+            w::FILE_FLAG_BACKUP_SEMANTICS,
+        )
+        .map(|file| Fd::from_system(file.into_raw_handle()))
+        .map_err(|err| Error::from_win32(err, Tag::open).with_path(path.as_bytes())),
+    }
 }
 
 /// The path of `file` below `\Device`, which does not depend on where its volume is mounted.

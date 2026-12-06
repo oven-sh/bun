@@ -8,8 +8,6 @@ use bun_core::{MutableString, ZStr};
 use bun_paths::OSPath;
 use bun_paths::{self as path, OSPathSlice};
 use bun_semver::String as SemverString;
-#[cfg(not(windows))]
-use bun_sys::OpenDirOptions;
 use bun_sys::{self as sys, Dir, EntryKind, Fd, walker_skippable};
 use bun_threading::thread_pool::Batch;
 #[cfg(windows)]
@@ -469,7 +467,19 @@ fn is_hardlinked_copy(root: &mut FolderRoot<'_>, rel: &mut Vec<u8>, src: &Dir, d
         })
 }
 
-pub(crate) fn is_linked_folder(src: &Dir, dest: &Dir) -> bool {
+/// Opens a `file:` folder. On Windows the backends read its files by this path.
+pub(crate) fn open_folder(folder: &[u8]) -> sys::Maybe<Dir> {
+    if cfg!(windows) {
+        Dir::open(&path::Path::resolve(&[bun_core::top_level_dir(), folder]))
+    } else {
+        Dir::open(folder)
+    }
+}
+
+pub(crate) fn is_linked_folder(folder: &[u8], dest: &Dir) -> bool {
+    let Ok(src) = &open_folder(folder) else {
+        return false;
+    };
     let (Ok(dest_stat), Ok(src_stat)) = (sys::fstat(dest.fd()), sys::fstat(src.fd())) else {
         return false;
     };
@@ -477,7 +487,7 @@ pub(crate) fn is_linked_folder(src: &Dir, dest: &Dir) -> bool {
     // is a link to the folder, not a copy of it.
     dest_stat.st_dev == src_stat.st_dev
         && dest_stat.st_ino != src_stat.st_ino
-        && is_hardlinked_copy(&mut FolderRoot(src, None), &mut Vec::new(), src, dest)
+        && is_hardlinked_copy(&mut FolderRoot(folder, None), &mut Vec::new(), src, dest)
 }
 
 /// Real paths to compare a symlink's resolved target against. `top_level_dir` cannot be used for
@@ -489,15 +499,15 @@ struct RealPaths {
 
 /// The `RealPaths` of a `file:` folder. They are resolved when the first symlink is found, because
 /// most folders have no symlinks.
-struct FolderRoot<'a>(&'a Dir, Option<RealPaths>);
+struct FolderRoot<'a>(&'a [u8], Option<RealPaths>);
 
 impl FolderRoot<'_> {
     fn get(&mut self) -> Option<&RealPaths> {
         if self.1.is_none() {
-            let mut fd_path = path::path_buffer_pool::get();
             let mut real = path::path_buffer_pool::get();
-            let fd_path = sys::get_fd_path_z(self.0.fd(), &mut fd_path).ok()?;
-            let folder = sys::realpath(fd_path, &mut real).ok()?.into();
+            let folder = sys::realpath(&path::Path::from(self.0), &mut real)
+                .ok()?
+                .into();
             let project = crate::lockfile_real::LinkedMembers::real_path_of(b".");
             if project.is_empty() {
                 return None;
@@ -512,8 +522,8 @@ impl FolderRoot<'_> {
 /// skip them. Only call this for a folder that the user named. Returns a warning per omitted link.
 pub(crate) fn lay_folder_links(folder: &[u8], dest: &Dir) -> Vec<Box<[u8]>> {
     let mut left_out: Vec<Box<[u8]>> = Vec::new();
-    if let Ok(src) = Dir::open(folder) {
-        let root = &mut FolderRoot(&src, None);
+    if let Ok(src) = open_folder(folder) {
+        let root = &mut FolderRoot(folder, None);
         lay_links_below(root, &mut Vec::new(), &src, dest, &mut left_out);
     }
     crate::prune::sort_names(&mut left_out);
@@ -647,6 +657,9 @@ fn lay_link(
     let name = &bun_core::ZBox::from_bytes(&rel[dir_len..]);
     let _ = dest.delete_tree(name.as_bytes());
     match FolderLink::of(root, rel, dir_len, src) {
+        #[cfg(windows)]
+        FolderLink::Link(_) => unreachable!("Windows keeps no link"),
+        #[cfg(not(windows))]
         FolderLink::Link(text) => sys::symlinkat(&bun_core::ZBox::from_bytes(&text), dest, name)
             .map_err(|_| "failed to create link"),
         FolderLink::File(real, target) => {
@@ -658,9 +671,7 @@ fn lay_link(
             }
             #[cfg(windows)]
             {
-                if let Ok(dir) = sys::get_fd_path_owned(dest.fd())
-                    && sys::link(&real, &path::Path::from_parts(&[&dir, name])).is_ok()
-                {
+                if (sys::path_at(dest.fd(), name).and_then(|to| sys::link(&real, &to))).is_ok() {
                     return Ok(());
                 }
             }
@@ -1080,13 +1091,8 @@ impl<'a> PackageInstall<'a> {
         let Ok(node_modules) = Dir::open(&self.node_modules.path) else {
             return false;
         };
-        let (Ok(dest), Ok(src)) = (
-            open_dir(node_modules.fd(), self.destination_dir_subpath),
-            open_dir(self.cache_dir, self.cache_dir_subpath),
-        ) else {
-            return false;
-        };
-        is_linked_folder(&src, &dest)
+        open_dir(node_modules.fd(), self.destination_dir_subpath)
+            .is_ok_and(|dest| is_linked_folder(self.cache_dir_subpath, &dest))
     }
 
     fn read_installed_package_json<'m>(
@@ -1766,9 +1772,6 @@ impl<'a> PackageInstall<'a> {
         // cache_dir_subpath in here is actually the full path to the symlink pointing to the linked package
         let symlinked_path = self.cache_dir_subpath;
         let mut to_buf = bun_paths::path_buffer_pool::get();
-        // Open the target relative to cache_dir, then resolve its canonical path.
-        // Returning a borrow of `to_buf` from an `FnMut` closure is rejected by
-        // borrowck, so inline the open/getFdPath/close.
         // `bun_sys::Error::into()` would yield raw errno tags (`ENOENT`/`EACCES`),
         // so map the openat errno to the named error tag to preserve the
         // user-visible error tag
@@ -1785,27 +1788,17 @@ impl<'a> PackageInstall<'a> {
                 _ => e.into(),
             }
         };
-        let to_path: &[u8] = {
-            // `symlinked_path` is always a package *directory*; `O::DIRECTORY`
-            // routes to `open_dir_at_windows_nt_path`, then `get_fd_path`
-            // resolves via `GetFinalPathNameByHandleW`.
-            let dir = match sys::openat(
-                self.cache_dir,
-                symlinked_path,
-                sys::O::RDONLY | sys::O::DIRECTORY,
-                0,
-            ) {
-                Ok(fd) => sys::File::from_fd(fd),
-                Err(err) => {
-                    return InstallResult::fail(realpath_err(err), Step::LinkingDependency);
-                }
-            };
-            match sys::get_fd_path(dir.fd(), &mut to_buf) {
-                Ok(s) => &*s,
-                Err(err) => {
-                    return InstallResult::fail(realpath_err(err), Step::LinkingDependency);
-                }
-            }
+        let base = match self.cache_dir == Fd::cwd() {
+            true => b"",
+            false => self.cache_dir_path,
+        };
+        let to_path = match sys::get_full_path(
+            &path::Path::from_parts(&[base, symlinked_path]),
+            Some(sys::O::DIRECTORY),
+            &mut to_buf,
+        ) {
+            Ok(real) => real,
+            Err(err) => return InstallResult::fail(realpath_err(err), Step::LinkingDependency),
         };
         // When we're linking on Windows, we want to avoid keeping the source directory handle open
         #[cfg(windows)]
@@ -1816,17 +1809,14 @@ impl<'a> PackageInstall<'a> {
             }
             let dest_z: &ZStr = &path::Path::from(&dest_wide[..]);
 
-            let to_len = to_path.len();
-            let target_z = ZStr::nul_terminate(&mut to_buf, to_len);
-
             // https://github.com/npm/cli/blob/162c82e845d410ede643466f9f8af78a312296cc/workspaces/arborist/lib/arborist/reify.js#L738
             // https://github.com/npm/cli/commit/0e58e6f6b8f0cd62294642a502c17561aaf46553
-            match sys::symlink_or_junction(dest_z, target_z, None) {
+            match sys::symlink_or_junction(dest_z, to_path, None) {
                 Err(err_) => 'brk: {
                     let mut err = err_;
                     if err.get_errno() == sys::E::EEXIST {
                         let _ = sys::rmdirat(destination_dir.fd(), self.destination_dir_subpath);
-                        match sys::symlink_or_junction(dest_z, target_z, None) {
+                        match sys::symlink_or_junction(dest_z, to_path, None) {
                             Err(e) => err = e,
                             Ok(_) => break 'brk,
                         }
@@ -1842,40 +1832,17 @@ impl<'a> PackageInstall<'a> {
         }
         #[cfg(not(windows))]
         {
-            let owned_dest_dir: Option<Dir> = if let Some(dir) = subdir {
-                Some(
-                    match bun_sys::make_path::make_open_path(
-                        destination_dir,
-                        dir,
-                        OpenDirOptions::default(),
-                    ) {
-                        Ok(d) => d,
-                        Err(err) => {
-                            return InstallResult::fail(err.into(), Step::LinkingDependency);
-                        }
-                    },
-                )
-            } else {
-                None
-            };
-            let dest_dir: &Dir = owned_dest_dir.as_ref().unwrap_or(destination_dir);
-            let dest: &ZStr = dest_path.substring(subdir.map_or(0, |dir| dir.len() + 1));
-            debug_assert_eq!(dest.as_bytes(), path::basename(dest_path));
-
-            let mut dest_buf = bun_paths::path_buffer_pool::get();
-            let dest_dir_path = match sys::get_fd_path(dest_dir.fd(), &mut dest_buf) {
-                Ok(p) => p,
+            let target = match self.node_modules.relative_link(subdir, to_path) {
+                Ok(target) => target,
                 Err(err) => return InstallResult::fail(err.into(), Step::LinkingDependency),
             };
-
-            let target: &ZStr = &path::Path::relative(dest_dir_path, to_path);
-            if let Err(err) = sys::symlinkat(target, dest_dir.fd(), dest).or_else(|err| {
+            if let Err(err) = sys::symlinkat(&target, destination_dir, dest_path).or_else(|err| {
                 // A workspace's own node_modules outlives a wiped root node_modules.
                 if err.get_errno() != sys::E::EEXIST {
                     return Err(err);
                 }
-                let _ = sys::unlinkat(dest_dir.fd(), dest);
-                sys::symlinkat(target, dest_dir.fd(), dest)
+                let _ = sys::unlinkat(destination_dir, dest_path);
+                sys::symlinkat(&target, destination_dir, dest_path)
             }) {
                 return InstallResult::fail(err.into(), Step::LinkingDependency);
             }

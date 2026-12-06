@@ -864,6 +864,25 @@ it("a link: dependency whose link is in place is not linked again", async () => 
   expect(await realpath(link)).toBe(await realpath(join(String(dir), "other")));
 });
 
+it("names the global directory when its node_modules is a file", async () => {
+  using dir = tempDir("link-dir-is-file", {
+    "package.json": JSON.stringify({ name: "linkme", version: "1.0.0" }),
+    "global/node_modules": "",
+  });
+  await using proc = spawn({
+    cmd: [bunExe(), "unlink"],
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+    env: { ...env, BUN_INSTALL_GLOBAL_DIR: join(String(dir), "global") },
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr.trim()).toBe(
+    `error: ENOTDIR: failed to open global link dir node_modules at '${join(String(dir), "global")}'`,
+  );
+  expect(exitCode).toBe(1);
+});
+
 it("link and unlink --dry-run do not touch the global link directory", async () => {
   using dir = tempDir("link-dry-run", {
     "package.json": JSON.stringify({ name: "linkme-dry", version: "1.0.0" }),

@@ -219,18 +219,12 @@ impl Scripts {
             let cwd: &[u8] = cwd_;
 
             #[cfg(windows)]
-            let cwd: &[u8] = 'brk: {
-                let Ok(cwd_handle) =
-                    bun_sys::open_dir_no_renaming_or_deleting_windows(Fd::INVALID, cwd_)
-                        .map(bun_sys::Dir::from_fd)
-                else {
-                    break 'brk cwd_;
-                };
-                match cwd_handle.get_fd_path(&mut cwd_buf) {
-                    Ok(p) => p,
-                    Err(_) => cwd_,
-                }
-            };
+            let cwd: &[u8] = bun_sys::get_full_path(
+                &ZBox::from_bytes(cwd_),
+                Some(bun_sys::O::DIRECTORY),
+                &mut cwd_buf,
+            )
+            .map_or(cwd_, |real| real.as_bytes());
 
             return Some(List {
                 items: scripts,

@@ -118,6 +118,8 @@ impl ShellWork for ShellMvCheckTargetTask {
                 target_fd: fd,
                 no_clobber: self.no_clobber,
                 cwd,
+                cwd_path: Builtin::shell(interp, cmd).cwd().into(),
+                real_folders: Default::default(),
                 error_signal,
                 err: None,
             });
@@ -139,6 +141,8 @@ pub(crate) struct ShellMvBatchedTask {
     pub(crate) target_fd: Option<bun_sys::Fd>,
     pub(crate) no_clobber: bool,
     pub(crate) cwd: bun_sys::Fd,
+    cwd_path: Box<[u8]>,
+    real_folders: [core::cell::OnceCell<Option<Vec<u8>>>; 2],
     /// [`Builtin::stop`]
     pub(crate) error_signal: BackRef<AtomicBool>,
     pub(crate) err: Option<bun_sys::Error>,
@@ -154,25 +158,11 @@ impl ShellWork for ShellMvBatchedTask {
         }
         // Moving one entry into a directory.
         if let Some(dir) = self.target_fd {
-            if let Err(e) = Self::move_in_dir(
-                self.cwd,
-                dir,
-                self.target.as_bytes(),
-                &self.sources[0],
-                self.no_clobber,
-            ) {
-                self.err = Some(e);
-            }
+            self.err = self.move_in_dir(dir, &self.sources[0]).err();
             return;
         }
         // Rename single entry to a new path (target was not a directory).
-        if let Err(e) = Self::do_rename(
-            self.cwd,
-            &self.sources[0],
-            self.cwd,
-            &self.target,
-            self.no_clobber,
-        ) {
+        if let Err(e) = self.do_rename(&self.sources[0], self.cwd, &self.target) {
             self.err = Some(if e.get_errno() == bun_sys::E::ENOTDIR {
                 e.with_path(self.target.as_bytes())
             } else {
@@ -194,7 +184,7 @@ impl ShellWork for ShellMvBatchedTask {
         }
         let is_last = mv.running == 0;
         let err = mv.err.take_if(|_| is_last);
-        self.note_moved(Builtin::shell(interp, cmd).cwd());
+        self.note_moved();
         if !is_last {
             return Yield::suspended();
         }
@@ -210,7 +200,8 @@ impl ShellMvBatchedTask {
     const BATCH_SIZE: usize = 5;
 
     /// A task that fails has moved those in front, and `-n` leaves some where they are.
-    fn note_moved(&self, cwd: &[u8]) {
+    fn note_moved(&self) {
+        let cwd = &self.cwd_path;
         let sources = self.sources.iter().zip(&self.was_on_disk);
         for (source, _) in sources.filter(|&(_, &was_on_disk)| was_on_disk) {
             let (source, target) = (source.as_bytes(), self.target.as_bytes());
@@ -224,21 +215,22 @@ impl ShellMvBatchedTask {
 
     /// `renameat()`, falling through to [`Self::move_across_devices`] on EXDEV.
     fn do_rename(
-        src_dir: bun_sys::Fd,
+        &self,
         src: &ZStr,
         dst_dir: bun_sys::Fd,
         dst: &ZStr,
-        no_clobber: bool,
     ) -> Result<(), bun_sys::Error> {
         use bun_sys::E;
 
-        if let Some(error) = refuse_move((src_dir, src.as_bytes()), (dst_dir, dst.as_bytes())) {
+        let src_dir = self.cwd;
+        let target = self.target_fd.map(|_| self.target.as_bytes());
+        if let Some(error) = refuse_move(&self.cwd_path, src, target, dst, &self.real_folders) {
             return Err(error);
         }
         if names_two_files(dst) {
             return Err(bun_sys::Error::from_code(E::EINVAL, bun_sys::Tag::rename).with_path(dst));
         }
-        if no_clobber {
+        if self.no_clobber {
             if shell_lstatat(dst_dir, dst).is_ok() {
                 // `dst` stays. A missing `src` is still an error.
                 return shell_lstatat(src_dir, src)
@@ -309,6 +301,7 @@ impl ShellMvBatchedTask {
             }
         }
 
+        #[cfg(unix)]
         if S::ISLNK(mode) {
             let mut buf = bun_paths::path_buffer_pool::get();
             let n = bun_sys::readlinkat(src_dir, src, &mut buf[..])?;
@@ -455,23 +448,15 @@ impl ShellMvBatchedTask {
         Ok((made_in.st_dev as u64, made_in.st_ino as u64))
     }
 
-    /// `renameat(cwd, src, target_fd, basename(src))`. A free fn over the
-    /// fields it touches so `src` can borrow `self.sources[_]` while `self.err`
-    /// is written by the caller.
-    fn move_in_dir(
-        cwd: bun_sys::Fd,
-        target_fd: bun_sys::Fd,
-        target: &[u8],
-        src: &ZStr,
-        no_clobber: bool,
-    ) -> Result<(), bun_sys::Error> {
+    /// `renameat(cwd, src, target_fd, basename(src))`.
+    fn move_in_dir(&self, target_fd: bun_sys::Fd, src: &ZStr) -> Result<(), bun_sys::Error> {
         let base = bun_paths::basename(src.as_bytes());
         let path_in_dir = match base {
             b"" | b"." | b".." => Path::new(),
             name => Path::join(&[name]),
         };
-        Self::do_rename(cwd, src, target_fd, &path_in_dir, no_clobber)
-            .map_err(|e| e.with_path(&Path::join(&[target, base])))
+        self.do_rename(src, target_fd, &path_in_dir)
+            .map_err(|e| e.with_path(&Path::join(&[self.target.as_bytes(), base])))
     }
 
     fn move_multiple_into_dir(&mut self) {
@@ -482,13 +467,7 @@ impl ShellMvBatchedTask {
             if self.error_signal.load(Ordering::SeqCst) {
                 return;
             }
-            if let Err(e) = Self::move_in_dir(
-                self.cwd,
-                dir,
-                self.target.as_bytes(),
-                &self.sources[i],
-                self.no_clobber,
-            ) {
+            if let Err(e) = self.move_in_dir(dir, &self.sources[i]) {
                 self.err = Some(e);
                 return;
             }

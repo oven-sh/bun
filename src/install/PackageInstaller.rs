@@ -114,6 +114,9 @@ use bun_core::UnwrapOrOom;
 pub struct NodeModulesFolder {
     pub(crate) tree_id: lockfile::tree::Id,
     pub(crate) path: Vec<u8>,
+    /// What `path` was when its real path was last needed, and that real path.
+    #[cfg(unix)]
+    pub(crate) real_path: core::cell::RefCell<(Vec<u8>, Path)>,
 }
 
 pub struct TreeDir {
@@ -214,6 +217,27 @@ impl NodeModulesFolder {
         path.extend_from_slice(from_root);
         self.path.clear();
         self.path.extend_from_slice(&path);
+    }
+
+    /// The text of a link to `real_target` from this folder, or from `scope` in it, which is created.
+    #[cfg(unix)]
+    pub(crate) fn relative_link(
+        &self,
+        scope: Option<&[u8]>,
+        real_target: &[u8],
+    ) -> bun_sys::Maybe<Path> {
+        use package_manager::directories::make_real_path;
+        let mut buf = bun_paths::path_buffer_pool::get();
+        if let Some(scope) = scope {
+            let real = make_real_path(&Path::from_parts(&[&self.path, scope]), &mut buf)?;
+            return Ok(Path::relative(real, real_target));
+        }
+        let mut last = self.real_path.borrow_mut();
+        if last.0 != self.path {
+            let real = make_real_path(&Path::from(&self.path), &mut buf)?;
+            *last = (self.path.clone(), Path::from(real.as_bytes()));
+        }
+        Ok(Path::relative(&last.1, real_target))
     }
 
     /// Returns the path of `file_path` in this folder, relative to the root `node_modules`, so a
@@ -1829,17 +1853,13 @@ impl<'a> PackageInstaller<'a> {
 
                 if matches!(folder, b"" | b".") {
                     installer.cache_dir_subpath = bun_core::zstr!(".");
-                    installer.cache_dir = Fd::cwd();
                 } else {
                     // A path is relative to the project. A name is relative to the global link
                     // directory.
-                    let (directory, global_link_dir): (Fd, &[u8]) = if is_path {
-                        (Fd::cwd(), b"".as_slice())
+                    let global_link_dir: &[u8] = if is_path {
+                        b""
                     } else {
-                        (
-                            package_manager::global_link_dir(self.manager_mut()),
-                            package_manager::global_link_dir_path(self.manager_mut()),
-                        )
+                        package_manager::global_link_dir_path(self.manager_mut())
                     };
                     let Ok(path) = package_manager::folder_in(
                         &mut self.folder_path_buf,
@@ -1857,8 +1877,8 @@ impl<'a> PackageInstaller<'a> {
                     };
                     let len = path.len();
                     installer.cache_dir_subpath = ZStr::from_buf(&self.folder_path_buf, len);
-                    installer.cache_dir = directory;
                 }
+                installer.cache_dir = Fd::cwd();
             }
             _ => {
                 if cfg!(debug_assertions) {

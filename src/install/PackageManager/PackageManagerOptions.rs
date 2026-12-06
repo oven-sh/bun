@@ -32,7 +32,6 @@ pub struct Options {
     pub log_level: LogLevel,
     pub global: bool,
 
-    pub(crate) global_bin_dir: bun_sys::Fd,
     pub(crate) explicit_global_directory: &'static [u8],
     /// destination directory to link bins into
     // must be a variable due to global installs and bunx
@@ -131,7 +130,6 @@ impl Default for Options {
         Self {
             log_level: LogLevel::Default,
             global: false,
-            global_bin_dir: bun_sys::Fd::INVALID,
             explicit_global_directory: b"",
             bin_path: bun_paths::path_literal!("node_modules/.bin"),
             did_override_default_scope: false,
@@ -609,17 +607,9 @@ pub use crate::config_version::ConfigVersion;
 pub use bun_install_types::DependencyGroup;
 pub use bun_install_types::NodeLinker::NodeLinker;
 
-// mkdir -p + open the dir. Callers store the raw `Fd` (`options.global_bin_dir: Fd`).
-fn make_open_dir(path: &[u8]) -> crate::Result<bun_sys::Fd> {
-    bun_sys::Dir::cwd()
-        .make_open_path(path, Default::default())
-        .map(|d| d.into_raw())
-        .map_err(Into::into)
-}
-
-/// Opens `<dir>/<subdir>`. `dir` comes from the environment and can have any length.
-fn make_open_dir_under(dir: &[u8], subdir: &[u8]) -> crate::Result<bun_sys::Fd> {
-    make_open_dir(&Path::resolve(&[dir, subdir]).check_len()?)
+/// `dir` comes from the environment and can have any length.
+fn subdirectory(dir: &[u8], subdir: &[u8]) -> crate::Result<Path> {
+    Ok(Path::resolve(&[dir, subdir]).check_len()?)
 }
 
 /// `None` for a relative value, which would let the working directory choose.
@@ -633,50 +623,54 @@ pub(crate) fn directory_from_env(dir: &[u8]) -> Box<[u8]> {
     expand_home(&bun_paths::portable::from_portable_rooted(dir))
 }
 
-pub fn open_global_dir(explicit_global_dir: &[u8]) -> crate::Result<bun_sys::Fd> {
+pub fn global_dir_path(explicit_global_dir: &[u8]) -> crate::Result<Path> {
     if let Some(home_dir) = env_var::BUN_INSTALL_GLOBAL_DIR.get() {
-        return make_open_dir(&expand_home(home_dir));
+        // Only Windows takes it for the working directory.
+        if cfg!(unix) && home_dir.is_empty() {
+            return Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT));
+        }
+        return Ok(Path::from(&*expand_home(home_dir)));
     }
 
     if !explicit_global_dir.is_empty() {
-        return make_open_dir(explicit_global_dir);
+        return Ok(Path::from(explicit_global_dir));
     }
 
     if let Some(home_dir) = env_var::BUN_INSTALL.get_not_empty() {
         let home_dir = usable(home_dir).ok_or(crate::Error::RelativeBunInstall)?;
-        return make_open_dir_under(&home_dir, b"install/global");
+        return subdirectory(&home_dir, b"install/global");
     }
 
     if let Some(home_dir) = (env_var::XDG_CACHE_HOME.get().and_then(usable))
         .or_else(|| env_var::HOME.get().and_then(usable))
     {
-        return make_open_dir_under(&home_dir, b".bun/install/global");
+        return subdirectory(&home_dir, b".bun/install/global");
     }
 
     Err(crate::Error::NoGlobalDirectoryFound)
 }
 
-pub(crate) fn open_global_bin_dir(opts_: Option<&Api::BunInstall>) -> crate::Result<bun_sys::Fd> {
+pub(crate) fn global_bin_dir_path(opts_: Option<&Api::BunInstall>) -> crate::Result<Path> {
     if let Some(home_dir) = env_var::BUN_INSTALL_BIN.get() {
-        return make_open_dir(&expand_home(home_dir));
+        return Ok(Path::from(&*expand_home(home_dir)));
     }
 
     if let Some(home_dir) = opts_
         .and_then(|opts| opts.global_bin_dir.as_deref())
         .filter(|home_dir| !home_dir.is_empty())
     {
-        return make_open_dir(home_dir);
+        return Ok(Path::from(home_dir));
     }
 
     if let Some(home_dir) = env_var::BUN_INSTALL.get_not_empty() {
         let home_dir = usable(home_dir).ok_or(crate::Error::RelativeBunInstall)?;
-        return make_open_dir_under(&home_dir, b"bin");
+        return subdirectory(&home_dir, b"bin");
     }
 
     if let Some(home_dir) = (env_var::XDG_CACHE_HOME.get().and_then(usable))
         .or_else(|| env_var::HOME.get().and_then(usable))
     {
-        return make_open_dir_under(&home_dir, b".bun/bin");
+        return subdirectory(&home_dir, b".bun/bin");
     }
 
     Err(crate::Error::MissingGlobalBinDirectoryTrySettingBUNINSTALL)

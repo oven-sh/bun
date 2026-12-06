@@ -49,8 +49,7 @@ fn name_too_long(path: &[u8]) -> SysError {
 
 #[cfg(windows)]
 pub(crate) fn statat_windows(fd: Syscall::Fd, path: &ZStr) -> Maybe<Stat> {
-    let dir = Syscall::get_fd_path_owned(fd)?;
-    Syscall::stat(&bun_paths::Path::join(&[&dir, path]))
+    Syscall::stat(&*Syscall::path_at(fd, path)?)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

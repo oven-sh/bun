@@ -230,9 +230,9 @@ pub use directories::{
     cached_github_folder_name_print_auto, cached_npm_package_folder_name,
     cached_npm_package_folder_print_basename, cached_tarball_folder_name,
     cached_tarball_folder_name_print, compute_cache_dir_and_subpath, fetch_cache_directory_path,
-    get_cache_directory, get_temporary_directory, global_link_dir, global_link_dir_path,
-    is_folder_in_cache, node_can_import_from, save_lockfile, setup_global_dir,
-    update_lockfile_if_needed, write_yarn_lock,
+    get_cache_directory, get_temporary_directory, global_link_dir_path, is_folder_in_cache,
+    node_can_import_from, save_lockfile, setup_global_dir, update_lockfile_if_needed,
+    write_yarn_lock,
 };
 
 pub use self::package_manager_enqueue as enqueue;
@@ -588,8 +588,6 @@ pub struct PackageManager {
     pub(crate) preinstall_state: Vec<PreinstallState>,
     pub(crate) postinstall_optimizer: crate::postinstall_optimizer::List,
 
-    pub(crate) global_link_dir: Option<bun_sys::Dir>,
-    pub global_dir: Option<bun_sys::Dir>,
     pub(crate) global_link_dir_path: &'static [u8],
 
     pub(crate) peer_dependencies: LinearFifo<DependencyID, DynamicBuffer<DependencyID>>,
@@ -1507,8 +1505,6 @@ fn allocate_package_manager(
         wr!(node_gyp_tempdir_name, Box::default());
         wr!(preinstall_state, Vec::new());
         wr!(postinstall_optimizer, Default::default());
-        wr!(global_link_dir, None);
-        wr!(global_dir, None);
         wr!(global_link_dir_path, b"");
         wr!(
             peer_dependencies,
@@ -2165,8 +2161,17 @@ pub fn init(
         if let Some(opts) = ctx.install.as_deref() {
             explicit_global_dir = opts.global_dir.as_deref().unwrap_or(explicit_global_dir);
         }
-        let global_dir = package_manager_options::open_global_dir(explicit_global_dir)?;
-        bun_sys::fchdir(global_dir)?;
+        let global_dir = package_manager_options::global_dir_path(explicit_global_dir)?;
+        #[cfg(unix)]
+        bun_sys::fchdir(
+            (bun_sys::Dir::cwd().make_open_path(&global_dir, Default::default())?).into_raw(),
+        )?;
+        // Windows keeps the name that it is given.
+        #[cfg(windows)]
+        bun_sys::chdir(directories::make_real_path(
+            &global_dir,
+            &mut bun_paths::path_buffer_pool::get(),
+        )?)?;
     }
 
     // Registers the resolver-tier singleton

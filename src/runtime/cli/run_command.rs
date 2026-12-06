@@ -2739,12 +2739,6 @@ impl RunCommand {
             return false;
         }
 
-        // We OPEN the file (rather than
-        // just stat()ing the path), fstat() the fd, then derive the canonical
-        // absolute path via `get_fd_path` before booting. The
-        // get_fd_path step matters: it resolves symlinks so module-relative
-        // resolution sees the real location.
-
         // Build a NUL-terminated path to open (branching for
         // absolute vs. simple-relative vs. `..`/`~`-prefixed).
         let to_open = if paths::is_absolute(target) {
@@ -2766,30 +2760,25 @@ impl RunCommand {
             path
         };
 
-        let absolute_script_path: Box<[u8]> = {
-            let Ok(file) =
-                bun_sys::open(&to_open, bun_sys::O::RDONLY, 0).map(sys::CloseOnDrop::new)
-            else {
-                return false;
-            };
+        #[cfg(not(windows))]
+        if !bun_sys::stat(&to_open).is_ok_and(|stat| !bun_sys::S::ISDIR(stat.st_mode as _)) {
+            return false;
+        }
 
-            match file.stat() {
-                Ok(stat) if !bun_sys::S::ISDIR(stat.st_mode as _) => {}
-                _ => return false,
-            }
-
-            Global::configure_allocator(core::Global::AllocatorConfiguration {
-                long_running: true,
-                ..Default::default()
-            });
-
-            // With symlinks resolved.
-            let mut script_name_buf = bun_paths::path_buffer_pool::get();
-            let Ok(resolved) = file.get_path(&mut script_name_buf) else {
-                return false;
-            };
-            resolved.into()
+        // With symlinks resolved, so imports are looked for from where the file is.
+        let absolute_script_path: Box<[u8]> = match bun_sys::get_full_path(
+            &to_open,
+            Some(bun_sys::O::RDONLY),
+            &mut bun_paths::path_buffer_pool::get(),
+        ) {
+            Ok(real) => real.as_bytes().into(),
+            Err(_) => return false,
         };
+
+        Global::configure_allocator(core::Global::AllocatorConfiguration {
+            long_running: true,
+            ..Default::default()
+        });
 
         Self::boot_and_handle_error(ctx, &absolute_script_path, None)
     }
@@ -3294,8 +3283,10 @@ impl RunCommand {
                             .entries_mutex
                             .lock_guard();
                         for &value in entries.data.values() {
-                            if value.kind(&bun_resolver::fs::FileSystem::get().fs, true)
-                                == bun_resolver::fs::EntryKind::File
+                            // On Linux `is_executable_file_path` refuses everything else.
+                            if cfg!(any(target_os = "linux", target_os = "android"))
+                                || value.kind(&bun_resolver::fs::FileSystem::get().fs)
+                                    == bun_resolver::fs::EntryKind::File
                             {
                                 let base = value.base();
                                 let path = paths::Path::from_parts(&[value.dir, base]);
@@ -3341,7 +3332,7 @@ impl RunCommand {
                             && !strings::contains(name, b".d.ts")
                             && !strings::contains(name, b".d.mts")
                             && !strings::contains(name, b".d.cts")
-                            && value.kind(&bun_resolver::fs::FileSystem::get().fs, true)
+                            && value.kind(&bun_resolver::fs::FileSystem::get().fs)
                                 == bun_resolver::fs::EntryKind::File
                         {
                             let Ok(appended) =

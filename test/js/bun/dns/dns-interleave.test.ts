@@ -88,16 +88,16 @@ const blackholeHelper = /* js */ `
     return b;
   }
   const fds = [];
-  // A port that is free on every address of both families. [::]:port is bound
-  // and does not listen, so sockets with SO_REUSEADDR can be bound beside it.
-  function reservePort() {
-    const fd = libc.symbols.socket(AF_INET6, SOCK_STREAM, 0);
-    libc.symbols.setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, new Int32Array([0]), 4);
+  // A port that is free on every IPv4 address, and with AF_INET6 on every IPv6 address too. The wildcard
+  // is bound and does not listen, so sockets with SO_REUSEADDR can be bound beside it.
+  function reservePort(family) {
+    const fd = libc.symbols.socket(family, SOCK_STREAM, 0);
+    if (family === AF_INET6) libc.symbols.setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, new Int32Array([0]), 4);
     libc.symbols.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, new Int32Array([1]), 4);
     const b = new Uint8Array(28);
-    new DataView(b.buffer).setUint16(0, AF_INET6, true);
+    new DataView(b.buffer).setUint16(0, family, true);
     if (libc.symbols.bind(fd, b, 28) !== 0 || libc.symbols.getsockname(fd, b, new Int32Array([28])) !== 0)
-      throw new Error("bind([::]:0) failed");
+      throw new Error("could not reserve a port");
     return new DataView(b.buffer).getUint16(2);
   }
   // listen(fd, 0) + fill the one-slot accept queue so further SYNs to
@@ -200,7 +200,7 @@ describe.concurrent.each([
       const { out, stderr, exitCode, signal } = await run(
         /* js */ `
         ${blackholeHelper}
-        using server = Bun.serve({ port: reservePort(), hostname: "::1", fetch: () => new Response("ok via ::1") });
+        using server = Bun.serve({ port: reservePort(AF_INET6), hostname: "::1", fetch: () => new Response("ok via ::1") });
         const port = server.port;
         const dead = ["127.0.0.2","127.0.0.3","127.0.0.4","127.0.0.5"];
         for (const ip of dead) blackhole(ip, port);
@@ -245,7 +245,7 @@ describe.concurrent.each([
         /* js */ `
         ${blackholeHelper}
 
-        using server = Bun.serve({ port: reservePort(), hostname: "127.0.0.6", fetch: () => new Response("ok via 127.0.0.6") });
+        using server = Bun.serve({ port: reservePort(AF_INET), hostname: "127.0.0.6", fetch: () => new Response("ok via 127.0.0.6") });
         const port = server.port;
         blackhole("127.0.0.2", port);
         blackhole("127.0.0.3", port);
@@ -304,7 +304,7 @@ describe.concurrent.each([
         ${blackholeHelper}
         const { sweepSocketTimers } = require("bun:internal-for-testing");
 
-        const port = reservePort();
+        const port = reservePort(AF_INET);
         blackhole("127.0.0.2", port);
         blackhole("127.0.0.3", port);
         const host = "he-timeout-" + port + ".test";

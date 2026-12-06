@@ -122,9 +122,7 @@ describe("node:vm importModuleDynamically lifetime", () => {
   };
 
   test.concurrent.each(Object.keys(expected))("%s", async scenario => {
-    // A compilation in flight holds the arguments of the call that started it.
-    const result = await bunRun([fixture, scenario], { BUN_JSC_useConcurrentJIT: "0" });
-    expect(result).toSpawn(JSON.stringify(expected[scenario]));
+    expect(await bunRun([fixture, scenario])).toSpawn(JSON.stringify(expected[scenario]));
   });
 
   // collectContinuously is very slow under Windows + ASAN in CI (see sourcetextmodule-link-gc.test.ts).

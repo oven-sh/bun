@@ -12,20 +12,23 @@ pub struct FallbackHandler {
     overridden: Vec<usize>,
 }
 
-/// For a property that no handler takes.
+/// For a property that no handler takes. `added`: whether the call before added fallbacks.
 pub(crate) fn push_with_color_fallbacks<'bump>(
     mut property: Property<'bump>,
     dest: &mut css::DeclarationList<'bump>,
     targets: &css::targets::Targets,
+    added: &mut bool,
 ) {
     let property_id = property.property_id();
-    let has_fallback = dest
-        .last()
-        .is_some_and(|last| last.property_id() == property_id);
-    if targets.browsers.is_none() || has_fallback {
+    let author_wrote_fallback = !*added
+        && dest
+            .last()
+            .is_some_and(|last| last.property_id() == property_id);
+    if targets.browsers.is_none() || author_wrote_fallback {
         return dest.push(property);
     }
 
+    let len = dest.len();
     let arena = dest.bump();
     match &mut property {
         Property::Outline(outline) => {
@@ -59,6 +62,7 @@ pub(crate) fn push_with_color_fallbacks<'bump>(
         }
         _ => {}
     }
+    *added = dest.len() > len;
     dest.push(property);
 }
 

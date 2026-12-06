@@ -812,7 +812,7 @@ Bun resolves each `url()` that points at a local file.
 
 Bun keeps comments that start with `/*!` and moves them ahead of the rules of their file. Bun removes all other comments.
 
-Bun writes non-ASCII characters as escapes, such as `\2192` for `→`. The output reads the same whatever encoding the page or the server declares.
+Bun writes non-ASCII characters as escapes, such as `\2192` for `→`. The output reads the same whatever encoding the page or the server declares. The values of custom properties are the exception: scripts read them as text, so Bun keeps them as written.
 
 ## CSS Modules
 

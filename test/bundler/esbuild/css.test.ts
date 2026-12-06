@@ -3452,6 +3452,7 @@ describe("bundler", () => {
       ["OldestVersionCounts", { cssTarget: ["chrome120", "chrome119", "esnext"] }, flat],
       ["MinorVersion", { cssTarget: "safari17.2" }, nested],
       ["MinorVersionBelow", { cssTarget: "Safari17.1, iOS17.2" }, flat],
+      ["PatchVersion", { cssTarget: "chrome119.0.6045" }, flat],
       ["AppliesToBun", { target: "bun", cssTarget: "chrome119" }, flat],
     ] as const) {
       itBundled(`css/${backend}/CSSTarget${name}`, {

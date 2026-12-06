@@ -9171,7 +9171,7 @@ describe("min(), max() and clamp() of numbers", () => {
   minify_test("a { opacity: calc(1 - min(.5, .2)) }", "a{opacity:.8}");
   minify_test("a { opacity: clamp(0, .5, .2) }", "a{opacity:.2}");
   minify_test("@media (aspect-ratio: min(1, 2) / 1) { a { b: c } }", "@media (aspect-ratio:1){a{b:c}}");
-  minify_test("a { line-height: max(1.2, 1.5, 1em, 2em) }", "a{line-height:max(1.5,2em)}");
+  minify_test("a { line-height: max(1.2, 1.5, 1em, 2em) }", "a{line-height:max(1.2,1.5,1em,2em)}");
   minify_test("a { opacity: min(.5, 20%) }", "a{opacity:min(.5,20%)}");
 });
 
@@ -10385,7 +10385,7 @@ describe("font shorthand", () => {
     '.a{font:12px serif;font-feature-settings:"tnum";line-height:2}',
     '.a{font:12px serif;font-feature-settings:"tnum";line-height:2}',
   );
-  // Without a `font` nothing is reset, and the longhands around it still merge.
+  // It resets `font-variant-caps`, so it keeps its place without a `font` too.
   minify_test(
     ".a{font-size:12px;font-variant:tabular-nums;font-size:14px}",
     ".a{font-size:12px;font-variant:tabular-nums;font-size:14px}",
@@ -11074,6 +11074,65 @@ describe("output that means what the source means", () => {
     ]);
   });
 
+  describe("a math function that mixes a number and a length overrides nothing", () => {
+    rows(undefined, [
+      ["a{width:1px;width:max(0,1em)}"],
+      ["a{margin:1px;margin:min(1,2px)}"],
+      ["a{width:1px;width:clamp(1,2px,3px)}"],
+      ["a{width:1px;width:round(1,2px)}"],
+      ["a{width:1px;width:sign(1em + 1vw)}"],
+      ["a{width:1px;width:calc(1px + min(1,2em))}"],
+      ["a{line-height:1;line-height:min(1,2px)}"],
+      ["a{box-shadow:0 0 red;box-shadow:0 0 min(1,2px) red}", "a{box-shadow:0 0 red;box-shadow:0 0 min(1,2px)red}"],
+      ["a{width:1px;width:max(0px,1em)}", "a{width:max(0px,1em)}"],
+    ]);
+  });
+
+  describe("shadows", () => {
+    rows(undefined, [
+      ["a{text-shadow:1px 2px 3px red}"],
+      ["a{box-shadow:1px 2px 3px 4px red}"],
+      ["a{text-shadow:0 0 1px red;text-shadow:0 0 1px 2px blue}"],
+      ["a{text-shadow:0 0 1px 0 blue}"],
+    ]);
+    rows(chrome(90), [
+      [
+        "a{-webkit-box-shadow:0 0 lab(50% 20 30)}",
+        "a{-webkit-box-shadow:0 0 #a16945;-webkit-box-shadow:0 0 lab(50% 20 30)}",
+      ],
+    ]);
+    rows({ safari: 15 << 16 }, [
+      ["a{-moz-box-shadow:0 0 oklch(60% .1 20)}", "a{-moz-box-shadow:0 0 lab(52.5688% 31.9202 14.0471)}"],
+    ]);
+  });
+
+  describe("a unit that a target lacks stays behind its fallback", () => {
+    rows({ safari: 17 << 16 }, [
+      ["a{width:1px;width:1rex}"],
+      ["a{width:1px;width:1rch}"],
+      ["a{width:1px;width:1rcap}"],
+      ["a{width:1px;width:1ric}"],
+    ]);
+  });
+
+  describe("a prefixed declaration does not change the unprefixed one", () => {
+    describe.each([
+      ["box-shadow", "moz", "0 0 red", "0 0 tan"],
+      ["transition", "moz", "top 1s", "top 2s"],
+      ["transform", "moz", "scale(1)", "scale(2)"],
+      ["border-radius", "moz", "1px", "2px"],
+      ["flex-direction", "ms", "row", "column"],
+    ])("%s", (name, prefix, first, second) => {
+      const prefixed = `-${prefix}-${name}`;
+      const source = `a{${name}:${first};${prefixed}:${first};${prefixed}:${second}}`;
+      rows(undefined, [[source, `a{${prefixed}:${first};${name}:${first};${prefixed}:${second}}`]]);
+      rows(chrome(111), [
+        [source, `a{${name}:${first};${prefixed}:${second}}`],
+        [`a{${prefixed}:${first};${name}:${first};${name}:${second}}`, `a{${name}:${second}}`],
+      ]);
+    });
+  });
+
   describe("alignment shorthands", () => {
     rows(undefined, [
       ["a{place-self:center auto}"],
@@ -11174,6 +11233,8 @@ describe("output that means what the source means", () => {
         "a{filter:drop-shadow(0 0 1px #a16945);filter:drop-shadow(0 0 1px lab(50% 20 30))}",
       ],
       ["a{fill:red;fill:lab(50% 20 30)}"],
+      ["a{fill:red;fill:color(display-p3 0 1 0);fill:lab(50% 20 30)}"],
+      ["a{fill:lab(50% 20 30);fill:lab(100% 0 0)}", "a{fill:#a16945;fill:lab(50% 20 30);fill:#fff;fill:lab(100% 0 0)}"],
       ["a{fill:var(--a,lab(50% 20 30))}"],
       ["a{--a:lab(50% 20 30)}"],
       ["a{fill:lab(50% 20 30)!important}", "a{fill:#a16945!important;fill:lab(50% 20 30)!important}"],
@@ -11273,7 +11334,7 @@ describe("output that means what the source means", () => {
       [".é{top:0}", ".\\e9 {top:0}"],
       [".é a{top:0}", ".\\e9  a{top:0}"],
       [".éa,#ü{top:0}", ".\\e9 a,#\\fc {top:0}"],
-      ["a{--é:é}", "a{--\\e9 :\\e9 }"],
+      ["a{--é:a;b:var(--é,é)}", "a{--\\e9 :a;b:var(--\\e9 ,\\e9 )}"],
       ['a{font-family:"メイリオ"}', 'a{font-family:"\\30e1\\30a4\\30ea\\30aa"}'],
       ["a{background:url(é.png)}", "a{background:url(\\e9.png)}"],
       ["@media (é:é){a{top:0}}", "@media (\\e9 :\\e9 ){a{top:0}}"],
@@ -11288,12 +11349,30 @@ describe("output that means what the source means", () => {
     ]);
   });
 
+  describe("but for custom properties, which scripts and style queries read as text", () => {
+    rows(undefined, [
+      ["a{--a:Café}"],
+      ['a{--a:"→"}'],
+      ["a{--a:'→'}"],
+      ['a{--a:"\\f101"}'],
+      ['a{--a:"→\\f101"}'],
+      ["a{--a:#é @é 1é --é}"],
+      ['a{--a:f(é,var(--b,"é"))}'],
+      ["a{--a:[a] é * é}"],
+      ["@container style(--a:é){a{top:0}}"],
+      ['@property --a{syntax:"*";inherits:false;initial-value:é}'],
+      // Their text does not end them.
+      ['a{--a:"é', 'a{--a:"\\e9"}'],
+      ["a{--a:é\\e9/**/a}", "a{--a:\\e9\\e9  a}"],
+    ]);
+  });
+
   test("a long unit after a number below 1", () => {
     for (const [unit, printed] of [
       ["あ".repeat(20), "\\3042".repeat(20) + " "],
       ["x".repeat(80), "x".repeat(80)],
     ]) {
-      expect(cssInternals.minifyTest(`a{--a:0.5${unit}}`, "")).toBe(`a{--a:.5${printed}}`);
+      expect(cssInternals.minifyTest(`a{b:0.5${unit}}`, "")).toBe(`a{b:.5${printed}}`);
     }
   });
 

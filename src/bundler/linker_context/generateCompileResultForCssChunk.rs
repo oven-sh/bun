@@ -41,7 +41,10 @@ pub(crate) fn generate_compile_result_for_css_chunk(
         source_map: None,
     };
 
-    let targets = c.css_targets(chunk);
+    let targets = c.css_targets(match css_import.kind {
+        CssImportOrderKind::SourceIndex(source_index) => source_index.get(),
+        _ => chunk.entry_point.source_index(),
+    });
     let shared = shared_anonymous_conditions(order, imports_in_chunk_index);
     let Ok(blocks) = shared_block_edges(c, &targets, css_import.conditions, shared, arena) else {
         return print_error(Index::INVALID.get());

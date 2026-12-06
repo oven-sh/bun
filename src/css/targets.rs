@@ -277,11 +277,12 @@ impl Browsers {
             if !part.iter().all(u8::is_ascii_digit) {
                 return None;
             }
-            let shift = shifts.next()?;
-            version |= match shift {
-                16 => u32::from(bun_core::parse_unsigned::<u16>(part, 10).ok()?),
-                _ => u32::from(bun_core::parse_unsigned::<u8>(part, 10).ok()?),
-            } << shift;
+            let part = bun_core::parse_unsigned::<u16>(part, 10).ok()?;
+            version |= match shifts.next()? {
+                16 => u32::from(part) << 16,
+                // No feature arrives this late in a release, as in `chrome120.0.6099`.
+                shift => u32::from(part.min(255)) << shift,
+            };
         }
         *slot = Some(slot.map_or(version, |oldest| oldest.min(version)));
         Some(())

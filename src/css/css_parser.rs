@@ -2909,6 +2909,8 @@ bitflags::bitflags! {
         const UNKNOWN_GRAMMAR = 0b10000000;
         const IN_GRADIENT = 0b100000000;
         const NO_COLOR_FUNCTION = 0b1000000000;
+        /// In the value of a custom property, which scripts and style queries read as text.
+        const READ_AS_TEXT = 0b10000000000;
     }
 }
 impl ParserOpts {
@@ -3480,6 +3482,25 @@ impl<'a, 'bump> Parser<'a, 'bump> {
         let integer_digits = digits.iter().take_while(|b| b.is_ascii_digit()).count();
         let is_long = integer_digits > 6 || (integer_digits == 6 && digits.get(6) == Some(&b'.'));
         (is_long || is_part_of_a_word).then_some(text)
+    }
+
+    /// The source text of the token `next*` returned last, if escaping it would change what scripts read.
+    pub(crate) fn non_ascii_text(&self) -> Option<&'bump [u8]> {
+        if !self.flags.contains(ParserOpts::READ_AS_TEXT) {
+            return None;
+        }
+        let cached = self.input.cached_token.as_ref()?;
+        let text = self.slice_from(cached.start_position);
+        let ends_by_itself = match cached.token {
+            Token::QuotedString(_) => !self.input.tokenizer.is_eof(),
+            Token::Ident(_)
+            | Token::AtKeyword(_)
+            | Token::IdHash(_)
+            | Token::UnrestrictedHash(_)
+            | Token::Dimension(_) => !strings::contains_char(text, b'\\'),
+            _ => false,
+        };
+        (ends_by_itself && !strings::is_all_ascii(text)).then_some(text)
     }
 
     /// Whether another spelling of the token `next*` returned last may join the one before it.

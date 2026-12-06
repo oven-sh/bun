@@ -376,15 +376,21 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
     dotenv::set_instance(std::ptr::from_mut::<dotenv::Loader>(loader));
 
     let unresolved_view = framework.as_bundler_view();
+    let css_target = crate::cli::arguments::css_target(&ctx.bundler_options);
     let init_transpiler = |renderer, bundler_options| {
-        framework.init_transpiler(
-            &options.arena,
-            vm.log,
-            bake::Mode::ProductionStatic,
-            renderer,
-            &unresolved_view,
-            bundler_options,
-        )
+        framework
+            .init_transpiler(
+                &options.arena,
+                vm.log,
+                bake::Mode::ProductionStatic,
+                renderer,
+                &unresolved_view,
+                bundler_options,
+            )
+            .map(|mut transpiler| {
+                transpiler.options.css_target = css_target;
+                transpiler
+            })
     };
     let mut server_transpiler =
         init_transpiler(bake::Graph::Server, &options.bundler_options.server)?;

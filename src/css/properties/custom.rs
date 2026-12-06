@@ -231,6 +231,7 @@ impl<'bump> TokenList<'bump> {
                 TokenOrValue::DashedIdent(v) => dest.write_dashed_ident(v)?,
                 TokenOrValue::AnimationName(v) => v.to_css(dest)?,
                 TokenOrValue::RawNumber(number) => number.to_css(dest)?,
+                TokenOrValue::NonAscii(text) => dest.write_bytes(text)?,
                 TokenOrValue::Token(token) => match token {
                     Token::Whitespace(_)
                         if dest.minify && self.can_omit_whitespace(i, dest.in_unknown_rule) => {}
@@ -287,7 +288,7 @@ impl<'bump> TokenList<'bump> {
                 token,
                 Token::Ident(_) | Token::UnrestrictedHash(_) | Token::OpenSquare | Token::Colon
             ),
-            _ => false,
+            item => matches!(item, Some(Item::NonAscii(_))),
         };
         let is_operand = |items: &[Item]| match items {
             [.., Item::Token(Token::Colon), Item::Function(_)] => false,
@@ -295,7 +296,7 @@ impl<'bump> TokenList<'bump> {
                 token,
                 Token::Number(_) | Token::Percentage { .. } | Token::CloseParen
             ),
-            [.., last] => !matches!(last, Item::Color(_)),
+            [.., last] => !matches!(last, Item::Color(_) | Item::NonAscii(_)),
             [] => false,
         };
         match (delim(prev), delim(next)) {
@@ -366,6 +367,15 @@ impl<'bump> TokenList<'bump> {
         options: &ParserOptions,
     ) -> Result<'bump, TokenList<'bump>> {
         input.parse_with_flags(input.flags | ParserOpts::UNKNOWN_GRAMMAR, |i| {
+            Self::parse(i, options, 0)
+        })
+    }
+
+    pub(crate) fn parse_custom_property_value(
+        input: &mut Parser<'_, 'bump>,
+        options: &ParserOptions,
+    ) -> Result<'bump, TokenList<'bump>> {
+        input.parse_with_flags(input.flags | ParserOpts::READ_AS_TEXT, |i| {
             Self::parse(i, options, 0)
         })
     }
@@ -494,6 +504,10 @@ impl<'bump> TokenList<'bump> {
             };
             // Clone the token so we can call &mut methods on `input` below.
             let tok = *tok;
+            if let Some(text) = input.non_ascii_text() {
+                tokens.push(TokenOrValue::NonAscii(text));
+                continue;
+            }
             match &tok {
                 Token::Whitespace(_) | Token::Comment(_) => {
                     // A run of whitespace and comments is one space, or nothing next to a comma.
@@ -1292,6 +1306,8 @@ pub enum TokenOrValue<'bump> {
     AnimationName(AnimationName<'bump>),
     /// A numeric token that prints as written. See `Parser::raw_number_text`.
     RawNumber(RawNumber<'bump>),
+    /// A token that prints as written. See `Parser::non_ascii_text`.
+    NonAscii(&'bump [u8]),
 }
 
 impl TokenOrValue<'_> {
@@ -1334,6 +1350,7 @@ impl Clone for TokenOrValue<'_> {
             TokenOrValue::DashedIdent(v) => TokenOrValue::DashedIdent(*v),
             TokenOrValue::AnimationName(v) => TokenOrValue::AnimationName(*v),
             TokenOrValue::RawNumber(v) => TokenOrValue::RawNumber(*v),
+            TokenOrValue::NonAscii(v) => TokenOrValue::NonAscii(v),
         }
     }
 }
@@ -1488,9 +1505,10 @@ impl<'bump> CustomProperty<'bump> {
         input: &mut Parser<'_, 'bump>,
         options: &ParserOptions,
     ) -> Result<'bump, CustomProperty<'bump>> {
-        let value = input
-            .parse_until_before(Delimiters::BANG | Delimiters::SEMICOLON, |input2| {
-                TokenListFns::parse(input2, options, 0)
+        let value =
+            input.parse_until_before(Delimiters::BANG | Delimiters::SEMICOLON, |i| match name {
+                CustomPropertyName::Custom(_) => TokenList::parse_custom_property_value(i, options),
+                CustomPropertyName::Unknown(_) => TokenList::parse(i, options, 0),
             })?;
 
         Ok(CustomProperty { name, value })

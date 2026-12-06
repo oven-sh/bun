@@ -705,7 +705,6 @@ describe("Bun.build", () => {
     ["chrome120,", 'Invalid cssTarget ""'],
     ["chrome120,node20", 'Invalid cssTarget "node20"'],
     ["safari16.", 'Invalid cssTarget "safari16."'],
-    ["safari16.256", 'Invalid cssTarget "safari16.256"'],
     ["safari16.4.0.1", 'Invalid cssTarget "safari16.4.0.1"'],
     ["chrome65536", 'Invalid cssTarget "chrome65536"'],
     ["chrome1_0", 'Invalid cssTarget "chrome1_0"'],

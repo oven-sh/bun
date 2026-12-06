@@ -148,10 +148,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
     }
 
-    /// The targets that the style sheets of `chunk` were minified for.
-    pub(crate) fn css_targets(&self, chunk: &Chunk) -> bun_css::Targets {
+    /// The targets that the file is minified for, if it is a style sheet.
+    pub(crate) fn css_targets(&self, source_index: u32) -> bun_css::Targets {
         bun_css::Targets::for_bundler(
-            self.graph.ast.items_target()[chunk.entry_point.source_index() as usize],
+            self.graph.ast.items_target()[source_index as usize],
             self.bundle.transpiler.options.css_target.as_ref(),
         )
     }

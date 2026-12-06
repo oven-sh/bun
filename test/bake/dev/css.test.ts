@@ -789,6 +789,20 @@ devTest("css import before create project relative", {
     expect(extractCssUrl(await c.style("body").backgroundImage)).toBe("/assets/bun.png");
     await dev.write("assets/bun.png", imageFixtures.bun);
     await dev.fetch(extractCssUrl(await c.style("body").backgroundImage)).expectFile(imageFixtures.bun);
+
+    await dev.write(
+      "style/styles.css",
+      `
+        body {
+          background-image: url(../assets/other.png);
+        }
+      `,
+      {
+        errors: ['style/styles.css:2:21: error: Could not resolve: "../assets/other.png"'],
+      },
+    );
+    await dev.write("assets/other.png", imageFixtures.bun2);
+    await dev.fetch(extractCssUrl(await c.style("body").backgroundImage)).expectFile(imageFixtures.bun2);
   },
 });
 

@@ -75,6 +75,7 @@ impl<'bump> DeclarationBlock<'bump> {
             hndlr: &mut DeclarationHandler<'bump>,
             important: bool,
         ) {
+            let mut added_fallbacks = false;
             for prop in decls.iter_mut() {
                 ctx.is_important = important;
 
@@ -95,7 +96,12 @@ impl<'bump> DeclarationBlock<'bump> {
                     // non-allocating placeholder so the source list's drop is a
                     // no-op.
                     let prop = core::mem::replace(prop, placeholder_property());
-                    push_with_color_fallbacks(prop, &mut hndlr.decls, &ctx.targets);
+                    push_with_color_fallbacks(
+                        prop,
+                        &mut hndlr.decls,
+                        &ctx.targets,
+                        &mut added_fallbacks,
+                    );
                 }
             }
         }

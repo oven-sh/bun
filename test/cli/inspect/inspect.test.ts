@@ -1,7 +1,7 @@
 import { Subprocess, spawn } from "bun";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, isPosix, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isPosix, isWindows, tempDir } from "harness";
 import { once } from "node:events";
 import net from "node:net";
 import { join } from "node:path";
@@ -416,18 +416,21 @@ describe("BUN_INSPECT=<host:port>?wait=1", () => {
   describe("in a compiled executable", () => {
     let dir = "";
     let exe = "";
-    beforeAll(async () => {
-      dir = String(tempDir("inspect-compiled", { "app.js": script }));
-      exe = join(dir, isWindows ? "app.exe" : "app");
-      await using build = spawn({
-        cmd: [bunExe(), "build", "--compile", join(dir, "app.js"), "--outfile", exe],
-        env: bunEnv,
-        stdout: "ignore",
-        stderr: "pipe",
-      });
-      const [stderr, exitCode] = await Promise.all([build.stderr.text(), build.exited]);
-      expect({ stderr: exitCode === 0 ? "" : stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-    }, 60_000);
+    beforeAll(
+      async () => {
+        dir = String(tempDir("inspect-compiled", { "app.js": script }));
+        exe = join(dir, isWindows ? "app.exe" : "app");
+        await using build = spawn({
+          cmd: [bunExe(), "build", "--compile", join(dir, "app.js"), "--outfile", exe],
+          env: bunEnv,
+          stdout: "ignore",
+          stderr: "pipe",
+        });
+        const [stderr, exitCode] = await Promise.all([build.stderr.text(), build.exited]);
+        expect({ stderr: exitCode === 0 ? "" : stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      },
+      isASAN ? 180_000 : 60_000,
+    );
     afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
 
     test("a client attaches at the path", async () => {

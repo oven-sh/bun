@@ -51,8 +51,15 @@ impl CompileFailure {
                 out.extend_from_slice(b" can't run code compiled by this Bun: ");
                 out.extend_from_slice(difference);
                 out.extend_from_slice(
-                    b"\nnote: use a Bun built from the same sources with the same configuration",
+                    b"\nnote: use a Bun built from the same sources with the same configuration. Pass it to ",
                 );
+                let option: &[u8] = match request_origin {
+                    RequestOrigin::CompileCommand | RequestOrigin::BuildFlag => {
+                        b"--compile-executable-path"
+                    }
+                    RequestOrigin::BuildApi => b"compile.executablePath",
+                };
+                out.extend_from_slice(option);
             }
             CompileFailure::Build { .. } => {}
             CompileFailure::Assets(error) => write_asset_error(error, out),

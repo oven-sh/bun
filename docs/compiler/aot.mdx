@@ -82,7 +82,7 @@ Pass `--target` to build for another operating system or processor. Every [suppo
 bun compile ./server.ts --target=bun-linux-arm64 --outfile server
 ```
 
-- **The version of Bun is the one that compiles.** Machine code is made for one build of the runtime, so a version in the target, like `bun-linux-arm64-v1.2.0`, is an error. An executable that you pass to `--compile-executable-path` has to be the same build, for the platform of the target.
+- **The version of Bun is the one that compiles.** Machine code is made for one build of the runtime, so a version in the target, like `bun-linux-arm64-v1.2.0`, is an error. An executable that you pass to `--compile-executable-path` has to be the same build, for the platform of the target. Bun downloads releases only: with a canary build, pass the executable of the same revision.
 - **Install the dependencies of the target.** Packages with native addons install a different binary on each platform: `bun install --os=linux --cpu=arm64`.
 - **`__dirname` and `__filename` are spelled for the target.** In an executable for Windows that you build on Linux, `/app/src` is `C:\app\src`. The other way around, `C:\app\src` is `/C/app/src`.
 - **The code is optimized as it is on the target, but for `Intl` and macOS.** macOS has its own locale data. An executable that you build on macOS for another system, or on another system for macOS, looks up date and number formats when it runs.

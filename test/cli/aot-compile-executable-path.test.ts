@@ -159,7 +159,32 @@ describe.concurrent("--compile-executable-path", () => {
     expect(stderr).toContain(
       `error: ./revision can't run code compiled by this Bun: it is revision ${changed} of Bun and this is ${revision}`,
     );
+    expect(stderr).toContain(
+      "note: use a Bun built from the same sources with the same configuration. Pass it to --compile-executable-path",
+    );
     expect(exitCode).toBe(1);
+    expect(existsSync(join(String(dir), "out"))).toBe(false);
+  });
+
+  test.skipIf(!revision)("Bun.build names its own option when it refuses another revision of Bun", async () => {
+    using dir = tempDir("aot-executable-path-revision-api", {
+      ...files,
+      "build.ts": `const { logs } = await Bun.build({
+  entrypoints: ["./entry.ts"],
+  compile: { aot: true, executablePath: "./revision", outfile: "./out" },
+  throw: false,
+});
+console.log(logs.map(log => log.message).join("\\n"));
+`,
+    });
+    const other = Buffer.from(thisBun);
+    other.write((revision[0] === "f" ? "e" : "f") + revision.slice(1), record + 16, "latin1");
+    writeOther(String(dir), "revision", other);
+    const { stdout, exitCode } = await runCommand([bunExe(), "build.ts"], String(dir));
+    expect(stdout).toContain(
+      "note: use a Bun built from the same sources with the same configuration. Pass it to compile.executablePath",
+    );
+    expect(exitCode).toBe(0);
     expect(existsSync(join(String(dir), "out"))).toBe(false);
   });
 

@@ -1,8 +1,7 @@
 #pragma once
 #include "Bindgen/JSBytesView.h"
 #include "Bindgen/JSStringUTF8View.h"
-// WebCore's. In quotes it would be this file.
-#include <IDLTypes.h>
+#include "IDLTypes.h"
 #include <JavaScriptCore/ArgList.h>
 #include <concepts>
 #include <cstddef>

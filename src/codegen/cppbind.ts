@@ -60,8 +60,6 @@ import { mkdir, readFile, writeFile } from "fs/promises";
 import { join } from "path";
 import { bannedTypes } from "./shared-types.ts";
 
-const start = Date.now();
-
 type Point = {
   line: number;
   column: number;
@@ -946,19 +944,6 @@ async function main() {
     "\n";
   if ((await readFileOrEmpty(rustFilePath)) !== rustContents) {
     await writeFile(rustFilePath, rustContents);
-  }
-
-  if (process.env.CI) {
-    const now = Date.now();
-    console.log(
-      (errors.length > 0 ? "✗" : "✓") +
-        " cppbind.ts generated bindings to " +
-        rustFilePath +
-        (errors.length > 0 ? " with errors" : "") +
-        " in " +
-        (now - start) +
-        "ms",
-    );
   }
 
   if (errors.length > 0) {

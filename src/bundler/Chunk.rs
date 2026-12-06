@@ -1,6 +1,7 @@
 use crate::mal_prelude::*;
 use core::fmt;
 use core::num::NonZeroU32;
+use core::sync::atomic::Ordering;
 use std::borrow::Cow;
 use std::io::Write as _;
 
@@ -80,8 +81,8 @@ pub struct Chunk<'a> {
     pub(crate) renamer: bun_renamer::ChunkRenamer<'a>,
     /// The nested scopes still to name after `rename_symbols_in_chunk`
     /// (number renamer only), `(source_index, module-scope child)` grouped by
-    /// file; each file becomes a `NestedRenamer` task.
-    pub(crate) nested_scopes_to_rename: Vec<(u32, *const bun_ast::Scope)>,
+    /// file, `None` for the module scope; each file becomes a `NestedRenamer` task.
+    pub(crate) nested_scopes_to_rename: Vec<(u32, Option<u32>)>,
 
     pub compile_results_for_chunk: Box<[CompileResult]>,
 
@@ -109,16 +110,6 @@ impl Default for Content<'_> {
         Content::Javascript(JavaScriptChunk::default())
     }
 }
-
-// SAFETY: `Chunk` is processed across the bundler thread pool (see
-// `computeCrossChunkDependencies`, `generateChunksInParallel`). Raw-pointer
-// fields (`CssAstRef`, `ChunkRenamer` arena)
-// point into the bundle's storage, which outlives the
-// pool join and is only mutated by the owning task; this mirrors
-// `InputFile`'s blanket impls (bundle_v2.rs).
-unsafe impl Send for Chunk<'_> {}
-// SAFETY: workers write only the atomic counters of `files_with_parts_in_chunk` through `&Chunk`.
-unsafe impl Sync for Chunk<'_> {}
 
 impl Default for Chunk<'_> {
     fn default() -> Self {
@@ -662,7 +653,9 @@ impl IntermediateOutput {
                                 }
                                 QueryKind::Chunk => &chunks[index].final_rel_path,
                                 QueryKind::Scb => {
-                                    &chunks[entry_point_chunks_for_scb[index] as usize]
+                                    &chunks[entry_point_chunks_for_scb[index]
+                                        .load(Ordering::Relaxed)
+                                        as usize]
                                         .final_rel_path
                                 }
 
@@ -807,8 +800,9 @@ impl IntermediateOutput {
                                     break 'brk &piece_chunk.final_rel_path;
                                 }
                                 QueryKind::Scb => 'brk: {
-                                    let piece_chunk =
-                                        &chunks[entry_point_chunks_for_scb[index] as usize];
+                                    let piece_chunk = &chunks[entry_point_chunks_for_scb[index]
+                                        .load(Ordering::Relaxed)
+                                        as usize];
 
                                     if ENABLE_SOURCE_MAP_SHIFTS {
                                         shift.before.advance(piece_chunk.unique_key);

@@ -18,7 +18,6 @@ function createHashTable(input: string, output: string): void {
 
   const input_preprocessed = to_preprocess.replace(to_remove, "");
 
-  console.log("Generating " + output + " from " + input);
   const proc = spawnSync("perl", [create_hash_table, "-"], {
     input: input_preprocessed,
     encoding: "utf8",

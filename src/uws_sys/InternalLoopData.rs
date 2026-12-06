@@ -16,7 +16,7 @@ type LoopDataMutex = *mut c_void;
 #[cfg(not(windows))]
 type LoopDataMutex = u32;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque C handle from `us_internal_create_async`.
     pub struct us_internal_async;
 }
@@ -28,12 +28,14 @@ bun_opaque::opaque_ffi! {
 pub struct InternalLoopData {
     sweep_next_tick_ns: Cell<i64>,
     sweep_timer_count: Cell<i32>,
+    sweep_tick: Cell<u32>,
+    sweep_time_ms: Cell<u64>,
+    accept_batches_ns: Cell<u64>,
     wakeup_async: Cell<*mut us_internal_async>,
     head: Cell<*mut SocketGroup>,
     quic_head: Cell<*mut c_void>,
+    quic_walk_depth: Cell<c_int>,
     quic_next_tick_us: Cell<i64>,
-    /// `us_nq_driver_s *` — node:quic's loop driver list.
-    pub(crate) nq_head: Cell<*mut c_void>,
     pub iterator: Cell<*mut SocketGroup>,
     recv_buf: Cell<*mut u8>,
     send_buf: Cell<*mut u8>,
@@ -60,11 +62,11 @@ pub struct InternalLoopData {
     // SAFETY: erased `Option<&'static jsc::VM>` — tier-0 crate cannot name jsc types.
     // Higher tier (`bun_runtime`) casts this back when reading.
     pub jsc_vm: Cell<*const c_void>,
-    tick_depth: Cell<c_int>,
     num_unresumable_sockets: Cell<c_int>,
     /// `us_internal_unresumable_socket_t *`. Only `loop.c` reads or frees this list.
     unresumable_sockets: Cell<*mut c_void>,
     accept_retry_ns: Cell<i64>,
+    num_lingering: Cell<usize>,
     connect_next_tick_ns: Cell<i64>,
 }
 
@@ -73,16 +75,6 @@ impl InternalLoopData {
     #[inline]
     pub fn head(&self) -> *mut SocketGroup {
         self.head.get()
-    }
-
-    /// When the QUIC engines next need a tick, if the loop has any.
-    #[inline]
-    pub fn quic_next_tick_us(&self) -> Option<i64> {
-        if self.quic_head.get().is_null() {
-            None
-        } else {
-            Some(self.quic_next_tick_us.get())
-        }
     }
 
     #[inline]
@@ -94,6 +86,21 @@ impl InternalLoopData {
         self.sweep_timer_count.get() > 0
     }
 
+    /// How many sockets the timeout sweep visits.
+    pub fn sweep_timer_count(&self) -> i32 {
+        self.sweep_timer_count.get()
+    }
+
+    /// When the next timeout sweep is due.
+    pub fn sweep_next_tick_ns(&self) -> i64 {
+        self.sweep_next_tick_ns.get()
+    }
+
+    /// Whether a pass over the loop's sockets is on the stack.
+    pub fn is_iterating(&self) -> bool {
+        !self.iterator.get().is_null() || !self.low_prio_iterator.get().is_null()
+    }
+
     /// Tag values for `parent_tag`: 1 = `jsc::EventLoop`, 2 = `jsc::MiniEventLoop`.
     /// Low tier stores tag+ptr only; the typed `EventLoopHandle` wrapper
     /// (`get_parent`) lives in the higher-tier crate that can name `bun_jsc`.
@@ -101,14 +108,6 @@ impl InternalLoopData {
     pub fn set_parent_raw(&self, tag: c_char, ptr: *mut c_void) {
         self.parent_tag.set(tag);
         self.parent_ptr.set(ptr);
-    }
-
-    /// For a handler that may run outside of a tick. It can close sockets, then tick the loop.
-    pub(crate) fn keeping_closed_sockets<R>(&self, f: impl FnOnce() -> R) -> R {
-        self.tick_depth.update(|depth| depth + 1);
-        let result = f();
-        self.tick_depth.update(|depth| depth - 1);
-        result
     }
 
     #[inline]

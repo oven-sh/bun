@@ -355,11 +355,10 @@ impl Default for SpawnOptions<'_> {
 /// the spawn-sys layer leaf. Re-exported up through `bun_spawn::process` →
 /// `bun_runtime::api::{bun_process, JscSubprocess}` → `shell::subproc`.
 ///
-/// `EnumSetType` is load-bearing for `closed: EnumSet<StdioKind>` on both
-/// `Subprocess` and `ShellSubprocess`; `IntoStaticStr` for close-IO logging.
+/// `EnumSetType` is load-bearing for `Subprocess::closed`.
 /// (`EnumSetType` auto-supplies `Copy + Clone + Eq + PartialEq`; do not add
 /// `#[repr(u8)]` — the derive forbids it, and no caller casts `as u8`.)
-#[derive(enumset::EnumSetType, Debug, strum::IntoStaticStr)]
+#[derive(enumset::EnumSetType, Debug)]
 #[enumset(repr = "u8")]
 pub enum StdioKind {
     Stdin,

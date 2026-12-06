@@ -558,13 +558,15 @@ Running this build with the JavaScript API results in the following files:
 
 The generated `chunk-dqmx6gc8.js` file contains the shared code. To avoid collisions, the file name includes a content hash by default. The `bun build` CLI names this chunk `entry-a-t268ez5g.js` instead of `chunk-<hash>.js`. Customize this with [`naming`](#naming).
 
-Each `import()` of a bundled JavaScript module also becomes its own chunk. Tree shaking applies to these chunks too: if every `import()` of a module lives in code that tree shaking removes — for example inside a function that is only called behind a [`define`](#define) or [`features`](#features) gate that evaluates to `false` — and nothing else in the live output imports the module, its chunk is not written and the module is absent from the [metafile](#metafile)'s `inputs` and `outputs`. Setting `treeShaking: false` keeps every `import()` chunk. This differs from esbuild, which emits a chunk for every reachable `import()` target.
+Each `import()` of a bundled JavaScript module also gets its own chunk. If tree shaking removes every `import()` of a module and nothing else imports it, Bun doesn't write the chunk. That happens, for example, to an `import()` in a function that is only called behind a [`define`](#define) or [`features`](#features) gate that is `false`. With `treeShaking: false`, Bun writes the chunk. esbuild, by contrast, writes a chunk for every `import()` it can reach.
 
-With `target: "bun"`, a `require()` of a bundled ES module becomes a chunk of its own as well. The call is emitted as `import.meta.require("./chunk-<hash>.js")` and stays synchronous — Bun evaluates the chunk when the call runs — so a `require()` inside a function that never runs keeps its module out of the startup working set entirely. Tree shaking treats these chunks like `import()` chunks. `require()` of a CommonJS module is unaffected and keeps returning `module.exports`. A `require()` cycle between such chunks follows Bun's runtime `require()` of an ES module: a module required again while its chunk is still being loaded sees the partially initialized CommonJS placeholder (`{}`) rather than the live bindings the in-chunk wrapper provides. For other targets — and with `splitRequire: false` (`--no-split-require`) — the required module is inlined into the calling chunk behind a lazy wrapper instead, because the call must return synchronously.
+With `target: "bun"`, a `require()` of a bundled ES module gets its own chunk too. The call stays synchronous: it becomes `import.meta.require("./chunk-<hash>.js")`, which runs the chunk when the call runs, so a `require()` in a function that never runs keeps its module out of startup. For other targets, or with `splitRequire: false` (`--no-split-require`), the module stays in the calling chunk behind a lazy wrapper. A `require()` of a CommonJS module isn't affected.
+
+In a `require()` cycle between such chunks, a module that is required again while its chunk is still loading gets a placeholder object that isn't filled in yet (`{}`), as with Bun's runtime `require()` of an ES module.
 
 #### Tree-shaking `import()` and `require()` results
 
-When the result of a string-literal `import()` or `require()` of an ES module is only ever used to read specific exports, the exports nobody reads are dropped from that module — and whatever only they depended on tree-shakes with them. This applies with and without `splitting`; the module is still loaded lazily, exactly where the call is written.
+When you only read specific exports from the result of a string-literal `import()` or `require()` of an ES module, the bundler drops the other exports, and the code that only they use. This works with and without `splitting`, and the module still loads lazily, where the call is written.
 
 ```ts title="entry.ts" icon="/icons/typescript.svg"
 const { render } = await import("./markdown"); // keeps `render`
@@ -573,9 +575,17 @@ const { parse } = require("./yaml"); // keeps `parse` (ES module targets only)
 await import("./polyfill"); // keeps only side effects
 ```
 
-Recognized uses: destructuring (`const { a, b: c, ...rest } = await import(x)`, also `let`/`var` and `export const { a } = …`), property access on the awaited value or on a local holding it (`(await import(x)).a`, `const ns = await import(x); ns.a; const { b } = ns`), `.then(({ a }) => …)` / `.then(ns => ns.a)` with an arrow function, per-element destructuring of `await Promise.all([import(x), import(y)])`, the same shapes for `require()`, and a bare `import(x);` / `await import(x);` / `require(x);` statement (nothing observed).
+Bun follows these uses of the result:
 
-The module keeps every export as soon as one use can't be followed: the namespace is passed, returned, stored, spread or iterated (`() => import(x)`, `fn(ns)`, `{ ...ns }`, `Object.keys(ns)`), accessed with a computed key (or `?.` directly on the `await import(x)` expression), handed to a non-arrow `.then` callback, reached via `import * as ns` elsewhere, or read under a direct `eval`. CommonJS targets always keep everything. The imported module itself is always evaluated; only with `"sideEffects": false` can a module it merely re-exports from be skipped when none of those re-exports are observed.
+- destructuring, as in `const { a, b: c, ...rest } = await import(x)`
+- property access on the result, or on a local that holds it: `(await import(x)).a`, `const ns = await import(x); ns.a`
+- `.then()` with an arrow function: `.then(({ a }) => …)`, `.then(ns => ns.a)`
+- destructuring of `await Promise.all([import(x), import(y)])`
+- a bare `import(x);` or `require(x);` statement, which keeps only the module's side effects
+
+As soon as one use can't be followed, the module keeps every export. That happens when the namespace is passed, returned, stored, spread or iterated (`fn(ns)`, `{ ...ns }`, `Object.keys(ns)`), read with a computed key or with `?.` (`ns?.a`), handed to a `.then()` callback that isn't an arrow function, imported with `import * as ns` elsewhere, or visible to a direct `eval`.
+
+CommonJS targets always keep every export. The imported module itself always runs.
 
 <Tabs>
   <Tab title="JavaScript">
@@ -618,19 +628,25 @@ With `splitting`, also fold small side-effect-free chunks into a chunk that more
   </Tab>
 </Tabs>
 
-Code splitting gives each distinct set of importers its own chunk, then folds chunks that are always loaded together: a module that `index.tsx` imports and that a lazily `import()`ed module also imports lives in the chunk of `index.tsx`, and the lazy chunk imports it from there, because the lazy module can only load after `index.tsx` has run. That fold never makes an entrypoint load more code, so it is always on.
+Code splitting gives each distinct set of importers its own chunk, then merges chunks that are always loaded together. A module that `index.tsx` and a lazily imported module both import goes in the chunk of `index.tsx`, because the lazy module can only load after it. That never makes an entrypoint load more code, so it's always on.
 
-Nothing folds into the chunk of an entrypoint whose name has no `[hash]` (the default `naming`). Whatever loads that file can add a query string to its URL (`index.js?v=123`), and an `import "./index.js"` in another chunk would then run the file a second time. The shared code goes into one hashed chunk next to the entrypoint. Entrypoints that an HTML file loads, and entrypoints with `[hash]` in `naming.entry`, still take the fold.
+An entrypoint whose file name has no `[hash]` (the default `naming`) takes no other chunk: whatever loads that file can add a query string to its URL (`index.js?v=123`), and an `import "./index.js"` in another chunk would then run it a second time. Its shared code goes into one hashed chunk next to it. Entrypoints that an HTML file loads still take the merge, and so do entrypoints with `[hash]` in `naming.entry`.
 
-`minChunkSize` goes further for chunks whose source files add up to fewer than this many bytes and whose modules run nothing at the top level: only declarations, `"sideEffects": false` in their `package.json`, a lazily initialized CommonJS/ESM wrapper, or an import of a CommonJS module (such as `react`) that is already initialized wherever the chunk's code ends up. Such a chunk folds into a chunk loaded by a superset of its importers. Everything it imports must already be loaded whenever that target is, or be side-effect free as well. The extra entrypoints then carry some unused definitions, capped at about 1.5% of what each entrypoint loaded to begin with. No side effect runs earlier than before and nothing lazy becomes eager. Because these rules bound what an entrypoint can end up loading, a large `minChunkSize` is reasonable.
+`minChunkSize` also merges a chunk whose source files add up to fewer than this many bytes into a chunk that is loaded wherever it is, and in more places. It does that only when the chunk's modules run nothing at the top level: only declarations, `"sideEffects": false`, or code behind a lazy wrapper.
 
-For `target: "browser"`, where every chunk is a request, 16 KiB is a good starting point.
+An import of a CommonJS module such as `react` initializes that module, so it counts as running something, unless a chunk that the target imports initializes it first. Everything else the chunk imports must be side-effect free too, or already loaded wherever the code ends up.
 
-A chunk that absorbs other chunks exports the symbols those chunks' importers need. An entrypoint that has exports of its own never absorbs one, so its module namespace stays as written; an entrypoint without exports can. With `--compile`, nothing folds into the entrypoint's own chunk.
+The other entrypoints then carry some definitions they don't use, at most about 1.5% more code each. No side effect runs earlier than before, and no lazily initialized CommonJS or ES module wrapper is initialized earlier, so a large `minChunkSize` is reasonable.
+
+For `target: "browser"`, where every chunk is a request, 16 KiB is a good start.
+
+An entrypoint with exports of its own never takes in another chunk, so its exports stay as written. With `--compile`, nothing merges into the entrypoint's chunk.
 
 ### modulePreload
 
-With `splitting` and `target: "browser"`, the browser would otherwise discover a chunk's own imports only after downloading and parsing it, one level per round trip. Bun writes a `<link rel="modulepreload">` into HTML entrypoints for every chunk the page's script statically imports, and every `import()` first inserts one for each chunk its target statically imports (transitively), so the whole dependency chain downloads in parallel. Outside a document (workers, server-side) the `import()` helper does nothing. Inserted links copy the nonce from a `<meta property="csp-nonce" nonce="...">` tag if the page has one. Enabled by default; set `modulePreload: false` (`--no-module-preload`) to emit plain `import()` calls and no links.
+With `splitting` and `target: "browser"`, a browser finds the imports of a chunk only after it downloads and parses the chunk, one round trip per level. So that the whole chain downloads in parallel, Bun adds a `<link rel="modulepreload">` to HTML entrypoints for each chunk the page's script statically imports, and each `import()` first adds links for the chunks its target statically imports, at every depth. Outside a document, as in a worker, `import()` adds no links.
+
+The links copy the nonce of a `<meta property="csp-nonce" nonce="...">` tag if the page has one. On by default. Set `modulePreload: false` (`--no-module-preload`) to emit plain `import()` calls and no links.
 
 ### plugins
 
@@ -1456,9 +1472,7 @@ The bundler always loads `export *` re-exports (it never defers them) to avoid c
 
 ### Re-exported namespaces
 
-Property reads on an import that turns out to be a module namespace are linked straight to the export they name, the same as a named import. This covers namespaces reached indirectly:
-
-Each of these shapes of `lib.ts` qualifies:
+Property reads on an import that turns out to be a module namespace are linked straight to the export they name, the same as a named import. This also works for a namespace that is reached indirectly. Each of these shapes of `lib.ts` qualifies:
 
 ```ts icon="/icons/typescript.svg"
 // import { z } from "./lib";  z.object()
@@ -1483,15 +1497,21 @@ export function object() {}
 export * as default from "./lib";
 ```
 
-In each case the member access compiles to a direct reference to `object`, the `exports` object for `./external` is not created unless something else uses the namespace as a value (`Object.keys(z)`, `{ ...z }`, passing `z` around), and the exports you don't touch are tree-shaken. One level is resolved (`ns.a.b` binds `a`). Calling a function this way passes `undefined` as `this`, as with `import * as ns; ns.fn()`.
+In each case, `z.object()` compiles to a direct reference to `object`, and the exports you don't use are tree-shaken. Bun only creates the namespace object for `./external` if something uses `z` as a value, as in `Object.keys(z)`, `{ ...z }` or passing `z` around. One level is resolved: `ns.a.b` binds `a`. A call through the namespace passes `undefined` as `this`, as with `import * as ns; ns.fn()`.
 
 Assignments (`z.x = 1`), optional chains, and non-literal computed keys (`z[key]`) are left as property accesses; `z["object"]` is treated like `z.object`. `export default someImport` is followed only when it ends at a namespace; a default that snapshots a `let` export keeps snapshot semantics.
 
-The same applies to the default import of a CommonJS module whose `exports.x = ...` assignments the bundler lifted to ES module exports, such as `react` and `scheduler`. The default import of a CommonJS module is its `module.exports`, which is that module's namespace, so `import React from "react"; React.useState()` compiles to a direct call of the lifted `useState` binding. This holds while every use of `React` reads, calls or assigns one of its properties: `React.useState`, `React[key]`, `const { useState } = React`. A write, `React.useLayoutEffect = React.useEffect`, goes through a namespace object whose setters assign the lifted binding, so every importer sees the new value, the same as a write to `module.exports`. Code that holds `React` itself as a value (`fn(React)`, `Object.keys(React)`, `const R = React`, a re-export) or deletes one of its properties can change the object in ways a namespace object cannot pass on to the lifted bindings (`Object.defineProperty`, `delete`, `Object.freeze`). The module then keeps its CommonJS wrapper and the default import is the real `module.exports` object. This rule looks at `import React from` only. `ns.default` on `import * as ns`, the `default` of an `import()` and the `this` of a call like `React.fn()` are still the namespace object of a module that stays lifted. `React.default`, and `ns.default` on `import * as ns`, is the lifted `default` export when the module has one, and otherwise the namespace itself, as `module.exports` is in Node. A module that sets both `exports.__esModule` and `exports.default` keeps its CommonJS wrapper when the importer is not an ES module by type (`.mjs`, `.mts`, or `"type": "module"`), because the default import then depends on that flag at run time. An `import()` of a module that does not set both resolves to that same namespace object as `default`, with or without code splitting.
+The same applies to the default import of a CommonJS module whose `exports.x = ...` assignments the bundler turned into ES module exports, such as `react` and `scheduler`. `import React from "react"; React.useState()` compiles to a direct call of `useState`, as long as every use of `React` reads, calls or assigns one of its properties: `React.useState`, `React[key]`, `const { useState } = React`.
+
+Unlike a call through an ES module namespace, `React.fn()` passes `React` as `this`, as a call on `module.exports` would. A write such as `React.useLayoutEffect = React.useEffect` reaches every importer, as a write to `module.exports` would.
+
+When code uses `React` itself as a value (`fn(React)`, `Object.keys(React)`, `const R = React`, a re-export) or deletes one of its properties, the module keeps its CommonJS wrapper, and the default import is the real `module.exports` object. So does a module that sets both `exports.__esModule` and `exports.default`, unless the importer is an ES module by type (`.mjs`, `.mts` or `"type": "module"`), because its default import then depends on that flag at run time.
 
 ### deprecatedNamespaceObjectSetters
 
-Default `true`. When a namespace object does have to be created, each property currently gets a getter and a setter; the setter accepts `ns.foo = value` without throwing (reads still return the module's binding). Set this to `false` to emit getter-only namespace objects, which is what a future Bun release will do unconditionally. The namespace of a lifted CommonJS module is not affected: it stands in for `module.exports`, so its setters assign the lifted bindings either way.
+Default `true`. When Bun has to create a namespace object, each property gets a getter and a setter. The setter accepts `ns.foo = value` without throwing, but reads still return the module's binding. Set this to `false` to emit namespace objects with getters only, which a future Bun release will always do.
+
+The namespace of a lifted CommonJS module isn't affected: it stands in for `module.exports`, so its setters assign the lifted bindings either way.
 
 <Tabs>
   <Tab title="JavaScript">

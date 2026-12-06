@@ -118,7 +118,7 @@ void auditEverything(JSGlobalObject* globalObject, JSValue value, JSValue thisVa
     }
 
     for (size_t i = 0; i < args.size(); i++) {
-        ASSERT_WITH_MESSAGE(!args.at(i).isEmpty(), "arguments[%lu] is JSValue.zero. This will cause a crash.", i);
+        ASSERT_WITH_MESSAGE(!args.at(i).isEmpty(), "arguments[%zu] is JSValue.zero. This will cause a crash.", i);
         if (args.at(i).isCell()) {
             JSC::Integrity::auditCellFully(vm, args.at(i).asCell());
         }
@@ -148,6 +148,12 @@ extern "C" JSC::EncodedJSValue AsyncContextFrame__callbackOf(JSC::EncodedJSValue
     if (auto* wrapper = dynamicDowncast<AsyncContextFrame>(value))
         return JSValue::encode(wrapper->callback.get());
     return stored;
+}
+
+extern "C" bool AsyncContextFrame__isOfStoppedGraph(JSGlobalObject* globalObject, JSC::EncodedJSValue stored)
+{
+    auto* wrapper = dynamicDowncast<AsyncContextFrame>(JSValue::decode(stored));
+    return wrapper && Bun::shouldDropCallbackOfStoppedModuleGraph(defaultGlobalObject(globalObject), wrapper->context.get());
 }
 
 #define ASYNCCONTEXTFRAME_CALL_IMPL(...)                                                                                   \

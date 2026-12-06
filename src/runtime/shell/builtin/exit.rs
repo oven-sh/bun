@@ -1,11 +1,11 @@
 use crate::shell::ExitCode;
-use crate::shell::builtin::Builtin;
+use crate::shell::builtin::{Arg, Builtin};
 use crate::shell::interpreter::{Interpreter, NodeId};
 use crate::shell::yield_::Yield;
 
 /// Unlike in bash, this completes only the current Cmd.
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
-    match Builtin::of(interp, cmd).args() {
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yield {
+    match args {
         [] => Builtin::done(interp, cmd, 0),
         [code] => match bun_core::fmt::parse_decimal::<u64>(code) {
             Some(n) => Builtin::done(interp, cmd, (n % 256) as ExitCode),

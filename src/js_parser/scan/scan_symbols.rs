@@ -1,10 +1,10 @@
 use crate::js_lexer;
 use crate::p::P;
-use crate::parser::FindSymbolResult;
+use crate::parser::{FindSymbolResult, LOC_MODULE_SCOPE};
 use bun_ast as js_ast;
 use bun_ast::{Ref, Scope};
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
     pub(crate) fn find_symbol(
         &mut self,
         loc: bun_ast::Loc,
@@ -29,9 +29,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let hash = Scope::get_member_hash(name);
 
         let ref_: Ref = 'brk: {
-            // `Scope.parent` is an arena-backref `Option<StoreRef<Scope>>`; walk via the
-            // safe `StoreRef` wrapper (Deref) instead of a raw-ptr loop.
-            let mut current: Option<js_ast::StoreRef<Scope>> = Some(self.current_scope);
+            let mut current = Some(&self.current_scope);
+            let mut outer_scopes = self.outer_scopes.iter().rev();
 
             let mut did_forbid_arguments = false;
 
@@ -57,7 +56,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     declare_loc = member.loc;
                     // Unbound globals live in the module scope.
                     scope_use = self.track_scope_uses
-                        && (scope.parent.is_some()
+                        && (scope.loc != LOC_MODULE_SCOPE
                             || self.symbols[member.ref_.inner_index() as usize].kind
                                 != js_ast::symbol::Kind::Unbound);
                     break 'brk member.ref_;
@@ -99,7 +98,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
                 }
 
-                current = scope.parent;
+                current = outer_scopes.next();
             }
 
             // Allocate an "unbound" symbol
@@ -112,32 +111,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 });
             }
 
-            // SAFETY: `name` is a slice of the source or the lexer's string table.
-            let gpe = unsafe {
-                self.module_scope_mut()
-                    .get_or_put_member_with_hash(name, hash)
-            };
-
-            // I don't think this happens?
-            if gpe.found_existing {
-                let existing = *gpe.value_ptr;
-                declare_loc = existing.loc;
-                break 'brk existing.ref_;
-            }
-
-            // gpe borrows self.module_scope while self.new_symbol needs &mut self.
-            // Drop gpe, allocate, then re-insert.
             let new_ref = self.new_symbol(js_ast::symbol::Kind::Unbound, name);
             if self.options.features.inject_jest_globals {
                 self.jest.did_declare_unbound(name, new_ref);
             }
 
-            // SAFETY: as above.
-            *unsafe {
-                self.module_scope_mut()
-                    .get_or_put_member_with_hash(name, hash)
-            }
-            .value_ptr = js_ast::scope::Member { ref_: new_ref, loc };
+            let members = &mut self.module_scope_mut().members;
+            *members.get_or_put_hashed(hash, name).value_ptr =
+                js_ast::scope::Member { ref_: new_ref, loc };
 
             declare_loc = loc;
             scope_use = false;

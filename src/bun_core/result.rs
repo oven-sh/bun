@@ -19,7 +19,7 @@ macro_rules! impl_tag_error {
 // The full typed EnumMap lives in `bun_sys::coreutils_error_map`; that crate
 // is tier-above `bun_core`, so for `output.rs`'s integer-errno hot path we
 // keep a parallel table here, keyed by `SystemErrno` *name* and resolved
-// through the per-OS `ErrnoNames` hook — the same
+// through the per-OS `system_errno_name` hook — the same
 // `errno → SystemErrno → message` composition, just without the
 // cross-crate enum.
 //
@@ -33,7 +33,7 @@ pub mod coreutils_error_map {
     /// Returns the GNU-coreutils-style short label for an errno, if known.
     #[inline]
     pub fn get(errno: i32) -> Option<&'static str> {
-        crate::ErrnoNames::SYS.name(errno).and_then(get_by_name)
+        crate::system_errno_name(errno).and_then(get_by_name)
     }
 
     /// Look up by `SystemErrno` variant name (e.g. `"ENOENT"`). Used by

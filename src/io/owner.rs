@@ -31,6 +31,8 @@ pub enum PollTag {
     ParentDeathWatchdog,
     #[cfg(not(windows))]
     MemoryPressure,
+    #[cfg(not(windows))]
+    FdPipe,
     SubprocessPipeReader,
     ShellPipeReader,
     ShellIoReader,
@@ -118,7 +120,7 @@ impl IoEvent {
     }
 }
 
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// SAFETY: `owner.ptr` points to a live value of the type `__bun_run_io` casts `owner.tag` to.
-    pub(crate) fn __bun_run_io(owner: Owner, event: IoEvent);
+    pub(crate) unsafe fn __bun_run_io(owner: Owner, event: IoEvent);
 }

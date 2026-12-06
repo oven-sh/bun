@@ -72,42 +72,6 @@ impl PathAddr {
     }
 }
 
-/// Mirrors `struct lsquic_out_spec` (lsquic.h).
-#[repr(C)]
-pub struct lsquic_out_spec<'a> {
-    iov: *const iovec,
-    iovlen: usize,
-    pub local_sa: &'a PathAddr,
-    pub dest_sa: &'a PathAddr,
-    peer_ctx: *mut c_void,
-    conn_ctx: *mut c_void,
-    ecn: c_int,
-}
-bun_core::assert_ffi_layout!(
-    lsquic_out_spec<'static>, 56, 8;
-    iovlen @ 8, local_sa @ 16, dest_sa @ 24,
-);
-
-impl lsquic_out_spec<'_> {
-    pub fn iov(&self) -> &[iovec] {
-        // SAFETY: only lsquic makes a spec, with `iovlen` entries at `iov` that outlive it.
-        unsafe { core::slice::from_raw_parts(self.iov, self.iovlen) }
-    }
-}
-
-#[repr(C)]
-pub struct iovec {
-    iov_base: *const u8,
-    iov_len: usize,
-}
-
-impl iovec {
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: only lsquic makes an entry, for a packet that it keeps until `packets_out` returns.
-        unsafe { core::slice::from_raw_parts(self.iov_base, self.iov_len) }
-    }
-}
-
 pub const LSQ_HSK_OK: c_int = 1;
 pub const LSQ_HSK_RESUMED_OK: c_int = 2;
 
@@ -117,13 +81,17 @@ pub const LSCONN_ST_RESET: c_int = 5;
 pub const LSCONN_ST_ERROR: c_int = 7;
 pub const LSCONN_ST_VERNEG_FAILURE: c_int = 10;
 
-pub const N_LSQVER: c_int = 8;
+/// `enum lsquic_dg_status`, the `status` of `NqVtable::on_datagram_status`.
+pub const LSQ_DG_ACKED: c_int = 0;
+pub const LSQ_DG_LOST: c_int = 1;
+pub const LSQ_DG_UNSENT: c_int = 2;
 
 /// **Layout must match `struct us_nq_vtable` in node_quic_shim.c exactly.**
 /// The first field of every conn-ctx and stream-ctx the Rust side returns
 /// must be a `*const NqVtable` so the thunks can recover it via
 /// `*(struct us_nq_vtable **) ctx`.
 /// `owner` is null or live. A ctx that is not null is live until it is cleared or its close callback returns.
+/// A promoted conn keeps the ctx of its mini conn.
 #[repr(C)]
 pub struct NqVtable<Owner = c_void, ConnCtx = c_void, StreamCtx = c_void> {
     pub owner: *mut Owner,
@@ -150,7 +118,7 @@ pub struct NqVtable<Owner = c_void, ConnCtx = c_void, StreamCtx = c_void> {
     pub on_dg_write:
         unsafe extern "C" fn(conn_ctx: &ConnCtx, buf: *mut c_void, buf_sz: usize) -> isize,
     pub on_datagram: unsafe extern "C" fn(conn_ctx: &ConnCtx, buf: *const c_void, sz: usize),
-    pub on_datagram_status: extern "C" fn(conn_ctx: &ConnCtx, count: c_uint, acked: c_int),
+    pub on_datagram_status: extern "C" fn(conn_ctx: &ConnCtx, id: u64, status: c_int),
     pub on_early_data_failed: extern "C" fn(conn_ctx: &ConnCtx),
     pub on_path_switch: extern "C" fn(
         conn_ctx: &ConnCtx,
@@ -163,25 +131,17 @@ pub struct NqVtable<Owner = c_void, ConnCtx = c_void, StreamCtx = c_void> {
     ),
     pub on_origin:
         unsafe extern "C" fn(conn_ctx: &ConnCtx, chunk: *const u8, len: usize, fin: c_int),
-    pub get_ssl_ctx: extern "C" fn(owner: Option<&Owner>, local: *const sockaddr) -> *mut SSL_CTX,
-    pub get_client_ssl_ctx:
-        extern "C" fn(owner: Option<&Owner>, local: *const sockaddr) -> *mut SSL_CTX,
     pub lookup_cert: extern "C" fn(
         owner: Option<&Owner>,
         local: *const sockaddr,
         sni: Option<bun_core::CStrRef<'_>>,
     ) -> *mut SSL_CTX,
-    pub packets_out: unsafe extern "C" fn(
-        owner: Option<&Owner>,
-        specs: *const lsquic_out_spec<'_>,
-        n: c_uint,
-    ) -> c_int,
-    pub on_mini_conn_failed:
-        extern "C" fn(owner: Option<&Owner>, peer_sa: &PathAddr, error_code: u64),
+    pub on_new_mini_conn:
+        unsafe extern "C" fn(owner: Option<&Owner>, c: &lsquic_conn) -> *mut ConnCtx,
+    pub on_mini_conn_failed: unsafe extern "C" fn(conn_ctx: &ConnCtx, error_code: u64),
 }
 
 unsafe extern "C" {
-    pub fn lsquic_engine_destroy(engine: Engine);
     safe fn lsquic_engine_conn_count(engine: &lsquic_engine) -> c_uint;
     fn lsquic_engine_cid_in_use(engine: &lsquic_engine, cid: *const u8, cid_len: usize) -> c_int;
     pub fn lsquic_engine_packet_in(
@@ -193,37 +153,16 @@ unsafe extern "C" {
         peer_ctx: *mut c_void,
         ecn: c_int,
     ) -> c_int;
-    pub fn lsquic_engine_process_conns(engine: *mut lsquic_engine);
-    pub fn lsquic_engine_set_idle_timeout_ms(engine: *mut lsquic_engine, ms: c_uint);
-    safe fn lsquic_engine_earliest_adv_tick(engine: &lsquic_engine, diff: &mut c_int) -> c_int;
-    pub fn lsquic_engine_has_unsent_packets(engine: *mut lsquic_engine) -> c_int;
-    pub fn lsquic_engine_send_unsent_packets(engine: *mut lsquic_engine);
-    pub fn lsquic_engine_connect<'a>(
-        engine: *mut lsquic_engine,
-        version: c_int,
-        local_sa: *const sockaddr,
-        peer_sa: *const sockaddr,
-        peer_ctx: *mut c_void,
-        conn_ctx: *mut c_void,
-        hostname: *const c_char,
-        base_plpmtu: u16,
-        sess_resume: *const u8,
-        sess_resume_len: usize,
-        token: *const u8,
-        token_sz: usize,
-    ) -> Option<&'a lsquic_conn>;
 
     pub safe fn lsquic_conn_get_ctx(c: &lsquic_conn) -> *mut c_void;
-    pub safe fn lsquic_conn_get_peer_ctx(
-        c: &lsquic_conn,
-        local_sa: Option<&PathAddr>,
-    ) -> *mut c_void;
     pub fn lsquic_conn_set_ctx(c: *mut lsquic_conn, ctx: *mut c_void);
     pub fn lsquic_conn_close(c: *mut lsquic_conn);
     fn lsquic_conn_going_away(c: *mut lsquic_conn);
-    pub fn lsquic_conn_status(c: *mut lsquic_conn, errbuf: *mut c_char, bufsz: usize) -> c_int;
+    fn lsquic_conn_status(c: *mut lsquic_conn, errbuf: *mut c_char, bufsz: usize) -> c_int;
     pub fn lsquic_conn_make_stream(c: *mut lsquic_conn);
     pub fn lsquic_conn_make_uni_stream(c: *mut lsquic_conn);
+    fn lsquic_conn_cancel_pending_streams(c: *mut lsquic_conn, n: c_uint) -> c_uint;
+    fn lsquic_conn_cancel_pending_uni_streams(c: *mut lsquic_conn, n: c_uint) -> c_uint;
     safe fn lsquic_conn_get_sockaddr(
         c: &lsquic_conn,
         local: &mut *const PathAddr,
@@ -241,7 +180,7 @@ unsafe extern "C" {
         reason: *const c_char,
     );
     pub fn lsquic_conn_get_info(c: *mut lsquic_conn, info: *mut ConnInfo) -> c_int;
-    pub fn us_nq_conn_transport_params(
+    pub fn lsquic_conn_transport_params(
         c: *const lsquic_conn,
         peer: c_int,
         out: *mut NqTransportParams,
@@ -258,18 +197,18 @@ unsafe extern "C" {
     pub fn lsquic_stream_wantread(s: *mut lsquic_stream, is_want: c_int) -> c_int;
     pub fn lsquic_stream_wantwrite(s: *mut lsquic_stream, is_want: c_int) -> c_int;
 
-    pub fn us_nq_enable_logging(level: *const c_char);
     pub safe fn us_nq_vtable_size() -> usize;
     pub safe fn us_nq_settings_size() -> usize;
     pub fn us_nq_settings_init(s: *mut lsquic_engine_settings, is_server: c_int, is_http: c_int);
+    /// `driver` is the `us_quic_driver_t` that owns the new engine.
     pub fn us_nq_engine_new(
+        driver: *mut c_void,
         is_server: c_int,
         is_http: c_int,
         vt: *mut NqVtable,
         settings: *const lsquic_engine_settings,
-        alpn: *const c_char,
-    ) -> Option<Engine>;
-    pub fn us_nq_stream_reset(s: *mut lsquic_stream, code: u64);
+    ) -> Option<NonNull<lsquic_engine>>;
+    pub fn lsquic_stream_force_reset_ext(s: *mut lsquic_stream, code: u64);
     pub fn us_nq_hset_pairs(hset: *mut c_void, len: *mut usize) -> *const c_char;
     pub fn us_nq_hset_free(hset: *mut c_void);
     pub fn us_nq_stream_send_headers(
@@ -323,6 +262,7 @@ unsafe extern "C" {
     fn us_nq_settings_set_cc_algo(s: *mut lsquic_engine_settings, v: c_uint);
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Settings {
     bytes: Vec<u8>,
 }
@@ -432,28 +372,24 @@ settings_setters! {
     cc_algo => us_nq_settings_set_cc_algo : c_uint,
 }
 
-/// Owns an `lsquic_engine_t`, which leaks unless it is given to `lsquic_engine_destroy`.
-#[repr(transparent)]
-pub struct Engine(NonNull<lsquic_engine>);
-
-/// An optional [`Engine`], with the queries that make no callback.
-#[derive(Default)]
+/// An engine until its driver destroys it, with the queries that make no callback.
 pub struct EngineCell(Cell<*mut lsquic_engine>);
 
 impl EngineCell {
-    pub fn set(&self, Engine(engine): Engine) {
-        self.0.set(engine.as_ptr());
+    /// # Safety
+    /// `engine` is live until `take` is called.
+    pub unsafe fn new(engine: NonNull<lsquic_engine>) -> Self {
+        Self(Cell::new(engine.as_ptr()))
     }
-    pub fn take(&self) -> Option<Engine> {
-        NonNull::new(self.0.take()).map(Engine)
+    pub fn take(&self) -> *mut lsquic_engine {
+        self.0.take()
     }
     /// Null if there is no engine.
     pub fn get(&self) -> *mut lsquic_engine {
         self.0.get()
     }
     fn engine(&self) -> Option<&lsquic_engine> {
-        // SAFETY: the cell owns the engine. It lends it only to the queries below, and nothing can
-        // take the engine while one of them runs.
+        // SAFETY: the contract of `new`. Nothing can take the engine while a query below runs.
         unsafe { self.0.get().as_ref() }
     }
     pub fn conn_count(&self) -> c_uint {
@@ -464,12 +400,6 @@ impl EngineCell {
             // SAFETY: lsquic only reads `cid`, during the call, and accepts any length.
             unsafe { lsquic_engine_cid_in_use(e, cid.as_ptr(), cid.len()) != 0 }
         })
-    }
-    /// Microseconds from now.
-    pub fn earliest_adv_tick(&self) -> Option<c_int> {
-        let engine = self.engine()?;
-        let mut diff = 0;
-        (lsquic_engine_earliest_adv_tick(engine, &mut diff) != 0).then_some(diff)
     }
     /// The stateless resets that were sent, and those that the rate limit held back.
     pub fn sreset_stats(&self) -> Option<(u64, u64)> {
@@ -482,11 +412,37 @@ impl EngineCell {
 
 impl lsquic_conn {
     /// The local and the peer address of the current path.
-    pub fn sockaddrs(&self) -> (PathAddr, PathAddr) {
+    fn sockaddrs(&self) -> (PathAddr, PathAddr) {
         let (mut local, mut peer) = (core::ptr::null(), core::ptr::null());
         lsquic_conn_get_sockaddr(self, &mut local, &mut peer);
         // SAFETY: lsquic always points both into the conn, and they are copied at once.
         unsafe { (*local, *peer) }
+    }
+}
+
+/// Borrowed mini conn (a server handshake). Most `Conn` methods would call through a NULL function pointer on it.
+#[derive(Copy, Clone)]
+pub struct MiniConn(core::ptr::NonNull<lsquic_conn>);
+
+impl MiniConn {
+    /// `conn` must be a mini conn, and live for the lifetime of the returned value.
+    pub unsafe fn from_ref(conn: &lsquic_conn) -> Self {
+        Self(conn.into())
+    }
+    /// Takes the application context off the conn.
+    pub fn clear_ctx(&self) {
+        // SAFETY: `self.0` is live (caller contract).
+        unsafe { lsquic_conn_set_ctx(self.0.as_ptr(), core::ptr::null_mut()) }
+    }
+    /// Makes the conn skip its TLS handshake and answer with a transport CONNECTION_CLOSE.
+    pub fn refuse(&self, code: c_uint) {
+        // SAFETY: as above.
+        unsafe { lsquic_conn_abort_error(self.0.as_ptr(), 0, code, core::ptr::null()) }
+    }
+    /// The `(local, peer)` sockaddrs of the conn's first packet.
+    pub fn sockaddrs(self) -> (PathAddr, PathAddr) {
+        // SAFETY: as above.
+        unsafe { self.0.as_ref() }.sockaddrs()
     }
 }
 
@@ -497,14 +453,17 @@ impl lsquic_conn {
 pub struct Conn(NonNull<lsquic_conn>);
 
 impl Conn {
-    /// # Safety
-    /// `conn` must be a full conn, and live for the lifetime of the returned
-    /// value (i.e. until `on_conn_closed` returns for it).
+    /// `conn` must be a full conn (not a `MiniConn`), and live until `on_conn_closed` returns for it.
     pub unsafe fn from_ref(conn: &lsquic_conn) -> Self {
         Self(conn.into())
     }
     pub fn raw(&self) -> *mut lsquic_conn {
         self.0.as_ptr()
+    }
+    /// The `(local, peer)` sockaddrs of the conn's current path.
+    pub fn sockaddrs(self) -> (PathAddr, PathAddr) {
+        // SAFETY: `self.0` is live (caller contract).
+        unsafe { self.0.as_ref() }.sockaddrs()
     }
     pub fn close(&self) {
         // SAFETY: `self.0` is live (caller contract).
@@ -544,6 +503,17 @@ impl Conn {
         // SAFETY: as above.
         unsafe { lsquic_conn_make_uni_stream(self.0.as_ptr()) }
     }
+    /// Takes back one `make_stream` or `make_uni_stream` request that lsquic hasn't created a stream for yet.
+    pub fn cancel_pending_stream(&self, uni: bool) {
+        // SAFETY: as above.
+        unsafe {
+            if uni {
+                lsquic_conn_cancel_pending_uni_streams(self.0.as_ptr(), 1);
+            } else {
+                lsquic_conn_cancel_pending_streams(self.0.as_ptr(), 1);
+            }
+        }
+    }
     pub fn want_datagram_write(&self, want: bool) -> c_int {
         // SAFETY: as above.
         unsafe { lsquic_conn_want_datagram_write(self.0.as_ptr(), want as c_int) }
@@ -559,13 +529,6 @@ impl Conn {
         // SAFETY: `self.0` is a live conn (constructor contract).
         unsafe { lsquic_conn_pings_received(self.0.as_ptr()) }
     }
-    pub fn set_ping_period_us(&self, usec: u64) {
-        unsafe extern "C" {
-            fn lsquic_conn_set_ping_period_us(c: *mut lsquic_conn, usec: u64);
-        }
-        // SAFETY: `self.0` is a live conn (constructor contract).
-        unsafe { lsquic_conn_set_ping_period_us(self.0.as_ptr(), usec) }
-    }
     pub fn ack_now(&self) {
         unsafe extern "C" {
             fn lsquic_conn_ack_now(c: *mut lsquic_conn);
@@ -579,6 +542,14 @@ impl Conn {
         }
         // SAFETY: `self.0` is a live conn (constructor contract).
         unsafe { lsquic_conn_use_preferred_address(self.0.as_ptr(), on as c_int) }
+    }
+    /// Only valid inside `on_dg_write`: the id `on_datagram_status` reports the frame under.
+    pub fn set_datagram_id(&self, id: u64) {
+        unsafe extern "C" {
+            fn lsquic_conn_set_datagram_id(c: *mut lsquic_conn, id: u64);
+        }
+        // SAFETY: `self.0` is a live conn (constructor contract).
+        unsafe { lsquic_conn_set_datagram_id(self.0.as_ptr(), id) }
     }
     pub fn datagram_early(&self) -> bool {
         unsafe extern "C" {
@@ -596,6 +567,24 @@ impl Conn {
     pub fn ssl(&self) -> *mut c_void {
         // SAFETY: as above.
         unsafe { lsquic_conn_get_ssl(self.0.as_ptr()) }
+    }
+    /// Returns `lsquic_conn_status()`, its message, and the transport error code recorded for this side's CONNECTION_CLOSE.
+    pub fn status(&self) -> (c_int, Vec<u8>, Option<u64>) {
+        unsafe extern "C" {
+            fn lsquic_conn_local_transport_error(c: *const lsquic_conn, code: *mut u64) -> c_int;
+        }
+        let mut buf = [0 as c_char; 256];
+        // SAFETY: as above.
+        let status = unsafe { lsquic_conn_status(self.0.as_ptr(), buf.as_mut_ptr(), buf.len()) };
+        // SAFETY: `buf` starts zeroed, and lsquic NUL-terminates what it writes.
+        let message = unsafe { core::ffi::CStr::from_ptr(buf.as_ptr()) }
+            .to_bytes()
+            .to_vec();
+        let mut code = 0u64;
+        // SAFETY: as above. `code` is a stack out-param.
+        let recorded =
+            unsafe { lsquic_conn_local_transport_error(self.0.as_ptr(), &raw mut code) } != 0;
+        (status, message, recorded.then_some(code))
     }
 }
 
@@ -662,9 +651,25 @@ impl Stream {
         // SAFETY: as above.
         unsafe { lsquic_stream_wantwrite(self.0.as_ptr(), want as c_int) }
     }
+    /// Receive backpressure, see `lsquic_stream_hold_window()` in lsquic.h.
+    pub fn hold_window(&self, hold: bool) {
+        unsafe extern "C" {
+            fn lsquic_stream_hold_window(s: *mut lsquic_stream, hold: c_int);
+        }
+        // SAFETY: as above.
+        unsafe { lsquic_stream_hold_window(self.0.as_ptr(), hold as c_int) }
+    }
+    /// The smaller of the stream's and the connection's flow-control credit. lsquic only calls `on_write` above 0.
+    pub fn write_avail(&self) -> usize {
+        unsafe extern "C" {
+            fn lsquic_stream_write_avail(s: *mut lsquic_stream) -> usize;
+        }
+        // SAFETY: as above.
+        unsafe { lsquic_stream_write_avail(self.0.as_ptr()) }
+    }
     pub fn reset(&self, code: u64) {
         // SAFETY: as above.
-        unsafe { us_nq_stream_reset(self.0.as_ptr(), code) }
+        unsafe { lsquic_stream_force_reset_ext(self.0.as_ptr(), code) }
     }
     pub fn error_code(&self) -> u64 {
         unsafe extern "C" {
@@ -737,6 +742,14 @@ impl Stream {
         }
         // SAFETY: `self.0` is a live stream (constructor contract).
         unsafe { lsquic_stream_has_unacked_data(self.0.as_ptr()) != 0 }
+    }
+    /// Returns true if both sides are closed and every frame is acknowledged.
+    pub fn is_finished(&self) -> bool {
+        unsafe extern "C" {
+            fn lsquic_stream_is_finished(s: *const lsquic_stream) -> c_int;
+        }
+        // SAFETY: `self.0` is a live stream (constructor contract).
+        unsafe { lsquic_stream_is_finished(self.0.as_ptr()) != 0 }
     }
     pub fn reset_received(&self) -> bool {
         unsafe extern "C" {
@@ -878,8 +891,9 @@ impl Conn {
     pub fn peer_transport_params(&self) -> Option<NqTransportParams> {
         let mut out = NqTransportParams::default();
         // SAFETY: `self.0` is live; `out` is a stack out-param.
-        if unsafe { us_nq_conn_transport_params(self.0.as_ptr(), 1, core::ptr::from_mut(&mut out)) }
-            == 1
+        if unsafe {
+            lsquic_conn_transport_params(self.0.as_ptr(), 1, core::ptr::from_mut(&mut out))
+        } == 1
         {
             Some(out)
         } else {

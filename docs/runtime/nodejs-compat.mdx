@@ -39,11 +39,11 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 - Bun does not publish the chunks of a redirect that it follows, or of a `Bun.file()` that it sends with `sendfile`.
 - Bun publishes nothing for a request that starts while no `undici:client:*` or `undici:request:*` channel has a subscriber.
 - Bun checks `undici:request:bodyChunkSent` and `undici:request:bodyChunkReceived` once, when you call `fetch()`. If a channel has no subscriber then, it gets no chunks of that request or of its redirects.
-- `undici:websocket:socket_error` reports a failed write only if the connection to the server, or to the proxy if there is one, uses TLS. The `code` can be `ECONNRESET` where Node has `EPIPE`.
+- `undici:websocket:socket_error` reports a failed write only if the connection to the server, or to the proxy if there is one, uses TLS.
 
 ### [`node:dns`](https://nodejs.org/api/dns.html)
 
-🟢 Fully implemented. `lookup()` still accepts an empty hostname, as in Node.js 24. `resolve*()` caches answers for their TTL, up to an hour.
+🟢 Fully implemented. `lookup()` still accepts an empty hostname, as in Node.js 24. `resolve*()` caches answers for their TTL, up to an hour. On the main thread, `setDefaultResultOrder()` also sets which address family `fetch()` and `Bun.connect()` dial first. That part applies to the whole process, including worker threads, because they share one DNS cache. In a worker thread, it only changes that thread's `dns.lookup()` default.
 
 ### [`node:events`](https://nodejs.org/api/events.html)
 
@@ -55,11 +55,11 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:http`](https://nodejs.org/api/http.html)
 
-🟢 Fully implemented. `http.Server` does not extend `net.Server`. Bun ignores `listen(handle)` and the `fd`, `ipv6Only` and `signal` options of `listen()`. `keepAlive`/`keepAliveInitialDelay` on the server are no-ops.
+🟢 Fully implemented. `http.Server` does not extend `net.Server`. `listen({ fd })` is not supported on Windows. Bun ignores `listen(handle)` and the `ipv6Only` option of `listen()`.
 
 ### [`node:https`](https://nodejs.org/api/https.html)
 
-🟡 `request`, `get`, `Agent` and `globalAgent` are implemented, including connection pooling. Client sockets are `tls.TLSSocket`s. `https.Server` is `http.Server` with TLS options rather than a `tls.Server`. Its request sockets (`req.socket`) are not `tls.TLSSocket`s: `encrypted`, `authorized` and `servername` work, but `getPeerCertificate()` and `getCipher()` are missing. `setSecureContext()`, `addContext()`, `SNICallback` and `handshakeTimeout` are not supported.
+🟡 `request`, `get`, `Agent` and `globalAgent` are implemented, including connection pooling. `https.Server` extends `tls.Server`, runs on Bun's HTTP server rather than on a `net.Server` handle, and has `setSecureContext()`, `addContext()`, `getTicketKeys()`, `setTicketKeys()` and `SNICallback`. Client sockets and request sockets (`req.socket`) are `tls.TLSSocket`s. The server negotiates ALPN (`ALPNProtocols`, `ALPNCallback`) and emits `'secureConnection'`, `'tlsClientError'` and `'keylog'` like a `tls.Server`. What `node:tls` is missing is missing here too.
 
 ### [`node:os`](https://nodejs.org/api/os.html)
 
@@ -103,7 +103,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:zlib`](https://nodejs.org/api/zlib.html)
 
-🟢 Fully implemented. 98% of Node.js's test suite passes.
+🟢 Fully implemented. 98% of Node.js's test suite passes. The experimental ZIP API (`ZipFile`, `ZipBuffer`, `ZipEntry`, `createZipArchive()` and `zipFiles()`) also reads Deflate64, and [what `Bun.Archive` reads](/runtime/archive#zip-archives) of archives whose headers do not quite follow the format, except for an entry that is longer than its headers can tell. It throws `ERR_ZIP_INVALID_ARCHIVE` for an entry whose two headers have different names, unless they look like two encodings of one name, for an entry with a second ASCII name in an extra field, and for an archive with more than one central directory to choose from, unless the last one was appended to the archive. It writes Zip64 fields only for large entries and archives, ends an archive like `Bun.Archive`, and throws for an archive comment that looks like the end of an archive. It does not see what is in front of `baseOffset`. `ZipEntry.createStream()` compresses 1 MiB at a time. If a chunk arrives a second or more after the last output and 64 KiB are waiting, it compresses those first, so the bytes of the archive depend on how fast the source is. As in Node.js, an entry that `ZipFile` deletes or replaces stays in the file until `compact()` writes a new one. Tools that read a zip file from the front, such as 7-Zip, can still find it, and LibreOffice does not open such a document.
 
 ### [`node:async_hooks`](https://nodejs.org/api/async_hooks.html)
 
@@ -115,7 +115,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:cluster`](https://nodejs.org/api/cluster.html)
 
-🟡 `net` and `dgram` servers in workers are shared through the primary as in Node.js (`SCHED_RR` and `SCHED_NONE`), and handles can be passed with `worker.send()`. `node:http`/`node:https` servers in workers each bind their own socket instead, so load-balancing HTTP requests across processes is only supported on Linux (through `SO_REUSEPORT`). Otherwise, implemented but not battle-tested.
+🟡 `net` and `dgram` servers in workers are shared through the primary as in Node.js (`SCHED_RR` and `SCHED_NONE`), and handles can be passed with `worker.send()`. `node:http`/`node:https` servers in workers that listen on a fixed port each bind their own socket instead, so load-balancing HTTP requests across processes is only supported on Linux (through `SO_REUSEPORT`). A Unix socket path, port `0` and `listen({ fd })` are shared through the primary (not on Windows): every worker accepts on the one socket, as under `SCHED_NONE`. Otherwise, implemented but not battle-tested.
 
 ### [`node:crypto`](https://nodejs.org/api/crypto.html)
 
@@ -151,7 +151,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:tls`](https://nodejs.org/api/tls.html)
 
-🟡 Missing `pskCallback`, OCSP stapling (`requestOCSP`), the server `'newSession'`/`'resumeSession'` events and session ticket keys (`ticketKeys` is ignored). As a result, session resumption does not work across processes. Bun uses BoringSSL, so `tlsSocket.renegotiate()` always fails and `getEphemeralKeyInfo()`/`getSharedSigalgs()` return no information.
+🟡 Missing `pskCallback`, OCSP stapling (`requestOCSP`) and the server `'newSession'`/`'resumeSession'` events. Bun uses BoringSSL, so `tlsSocket.renegotiate()` always fails and `getSharedSigalgs()` returns no information.
 
 ### [`node:util`](https://nodejs.org/api/util.html)
 

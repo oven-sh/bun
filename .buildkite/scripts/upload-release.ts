@@ -5,7 +5,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash, createSign } from "node:crypto";
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, createReadStream, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { type Command, getArch, request, requireCommand, run, which } from "../../scripts/agent.ts";
@@ -58,8 +58,20 @@ const installers = {
     await trace([join(directory, "aws", "install"), "-i", join(directory, "aws-cli"), "-b", join(directory, "bin")]);
   },
   async "sentry-cli"(directory: string) {
-    await trace(["curl", "-fsSL", "https://sentry.io/get-cli/", "-o", "install.sh"], { cwd: directory });
-    await trace(["env", `INSTALL_DIR=${join(directory, "bin")}`, "sh", "install.sh"], { cwd: directory });
+    // Not from sentry.io/get-cli, which installs v4: another binary name, other commands, and a login prompt.
+    const version = "3.8.2";
+    const [file, digest] =
+      getArch() === "x64"
+        ? ["sentry-cli-Linux-x86_64", "sha256:c958865f9d4000183509ea21b1f04925d5390de6d8d87386b9e69f2b305070c3"]
+        : ["sentry-cli-Linux-aarch64", "sha256:b6e49fca868a36d20da2ada1832a0ce2f9ac7012c128207518b09d6b6c991f4d"];
+    const path = join(directory, "bin", "sentry-cli");
+    const download = `https://github.com/getsentry/sentry-cli/releases/download/${version}/${file}`;
+    await trace(["curl", "-fsSL", download, "-o", path]);
+    const actual = await getDigest(path);
+    if (actual !== digest) {
+      throw new Error(`Expected ${file} to be ${digest}, got: ${actual}`);
+    }
+    chmodSync(path, 0o755);
   },
 };
 

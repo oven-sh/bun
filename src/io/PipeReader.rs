@@ -122,6 +122,11 @@ impl BufferedReader {
         self.limit.0.set(len);
     }
 
+    /// Returns true if `set_limit` asked for more bytes than the reader has read so far.
+    pub fn is_below_limit(&self) -> bool {
+        self.limit.0.get().is_some_and(|remaining| remaining > 0)
+    }
+
     pub fn start_file_offset(
         &self,
         ev: EventLoopHandle,
@@ -690,7 +695,7 @@ impl<'a> ReadLoop<'a> {
             file_type,
             streaming,
             received_hup,
-            scratch: ev.claim_pipe_read_scratch(),
+            scratch: ev.pipe_read_scratch().claim(),
             lent: None,
             stop: None,
         })

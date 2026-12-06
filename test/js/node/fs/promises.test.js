@@ -463,33 +463,35 @@ describe("the descriptor of a FileHandle", () => {
     return JSON.parse(stdout);
   }
 
-  it("is closed by the collection of a FileHandle that was left open, which the next turn of the loop reports", async () => {
+  // Node.js writes the iterable through a FileHandle too, and throws the same error when that is collected.
+  it("is closed, for the file that writeFile() writes an iterable to, when nothing has the call any more", async () => {
     const result = await run(`
+      // The descriptor of the FileHandle, and the one of the sink that writes through it.
+      const open = () => Array.from({ length: 256 }, (_, fd) => fd).filter(fd => names(fd, file));
       (async () => {
-        const count = 20;
-        const fds = await (async () => {
-          const fds = [];
-          for (let i = 0; i < count; i++) fds.push((await fsp.open(file)).fd);
-          return fds;
+        const started = Promise.withResolvers();
+        // The iterable never ends, and nobody keeps the promise of the call.
+        (() => {
+          fsp.writeFile(
+            file,
+            (async function* () {
+              yield "x";
+              started.resolve();
+              await new Promise(() => {});
+            })(),
+          );
         })();
-        const open = () => fds.filter(fd => names(fd, file)).length;
-        // The loop does not turn between these collections, so nothing that it runs can be what closes a descriptor.
-        const reportedBefore = reports.length;
-        for (let i = 0; i < 10 && open() !== 0; i++) Bun.gc(true);
-        const openAfterCollection = open();
-        const reportedByCollection = reports.length - reportedBefore;
-        for (let i = 0; i < 100 && reports.length < count; i++) await turn();
-        console.log(
-          JSON.stringify({ openAfterCollection, reportedByCollection, reports: [...new Set(reports)], count: reports.length }),
-        );
+        await started.promise;
+        const isOpenWhileWritten = open().length !== 0;
+        for (let i = 0; i < 200 && open().length !== 0; i++) {
+          Bun.gc(true);
+          await turn();
+        }
+        for (let i = 0; i < 100 && reports.length === 0; i++) await turn();
+        console.log(JSON.stringify({ isOpenWhileWritten, openAfterCollection: open(), reports }));
       })();
     `);
-    expect(result).toEqual({
-      openAfterCollection: 0,
-      reportedByCollection: 0,
-      reports: ["ERR_INVALID_STATE"],
-      count: 20,
-    });
+    expect(result).toEqual({ isOpenWhileWritten: true, openAfterCollection: [], reports: ["ERR_INVALID_STATE"] });
   });
 
   it("is not closed again by the collection of a FileHandle that was closed", async () => {

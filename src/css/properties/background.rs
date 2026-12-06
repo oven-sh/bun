@@ -562,7 +562,7 @@ impl BackgroundProperty {
             | Self::CLIP.bits(),
     );
 
-    fn try_from_property_id(property_id: PropertyId) -> Option<BackgroundProperty> {
+    pub(crate) fn try_from_property_id(property_id: PropertyId) -> Option<BackgroundProperty> {
         match property_id {
             PropertyId::BackgroundColor => Some(Self::BACKGROUND_COLOR),
             PropertyId::BackgroundImage => Some(Self::BACKGROUND_IMAGE),
@@ -786,7 +786,7 @@ impl<'bump> BackgroundHandler<'bump> {
                     self.flush(dest, context);
                     let arena = dest.bump();
                     let mut unparsed = val.deep_clone(arena);
-                    context.add_unparsed_fallbacks(arena, &mut unparsed);
+                    context.add_unparsed_fallbacks(arena, &mut unparsed, dest.len());
                     if let Some(prop) = BackgroundProperty::try_from_property_id(val.property_id) {
                         self.flushed_properties.insert(prop);
                     }

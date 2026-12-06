@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 94cad12ece056fa11038ff3e1a158852bdf2fa9999239723dbfb63c1c921bf08.
+// Written against that file with the SHA-256 b50baff202cf0ee23837eb654251965e91990fc749c8e1a14333b2112f8738ab.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -2485,6 +2485,9 @@ function emitUpgrade(socket: $Node.HttpServerSocket, req: $Node.IncomingMessage,
     // Node's socketOnEnd stays on the socket until the body has ended.
     socket.on("end", socket.end);
     stream = socket[kUpgradeStream] = new UpgradeStream(socket, req);
+    // A `for await` that is left early destroys the request. The rest of the body is dropped, not held back.
+    const handle = req[kHandle]!;
+    req.once("close", () => handle.resume());
   }
   try {
     if (!server.emit("upgrade", req, stream, head ?? kEmptyBuffer)) socket.destroy();

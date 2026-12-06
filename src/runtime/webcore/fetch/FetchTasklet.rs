@@ -799,6 +799,8 @@ impl FetchTasklet {
             let realm = match (*this).realm.as_ref().map(jsc::Weak::get) {
                 // A `ShadowRealm`, or a file's under `bun test --isolate`. All that could read the body went with it.
                 Some(None) => {
+                    // `FetchTrace::publish` is a function of the realm's and keeps it alive.
+                    debug_assert!((*this).trace.is_none());
                     (*this).abandon_response_body();
                     return Ok(());
                 }

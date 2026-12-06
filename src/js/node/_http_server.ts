@@ -1763,6 +1763,9 @@ function emitUpgrade(socket, req, head) {
     // Node's socketOnEnd stays on the socket until the body has ended.
     socket.on("end", socket.end);
     stream = socket[kUpgradeStream] = new UpgradeStream(socket, req);
+    // A `for await` that is left early destroys the request. The rest of the body is dropped, not held back.
+    const handle = req[kHandle];
+    req.once("close", () => handle.resume());
   }
   try {
     if (!server.emit("upgrade", req, stream, head ?? kEmptyBuffer)) socket.destroy();

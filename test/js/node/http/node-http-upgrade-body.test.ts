@@ -390,6 +390,20 @@ describe.each(["http", "https"])("%s: an Upgrade request with a body", scheme =>
     expect(stream.errored.code).toBe("HPE_INVALID_CHUNK_SIZE");
   });
 
+  test.concurrent("a listener that leaves `for await` while the body is held back gets what follows it", async () => {
+    using connection = await open();
+    const { server, client } = connection;
+    const body = Buffer.alloc(1024 * 1024, "x");
+    client.write(upgrade(`Content-Length: ${1 + body.length}`) + "x");
+    const [req, stream] = await once(server, "upgrade");
+    for await (const _ of req) {
+      client.end(Buffer.concat([body, Buffer.from("tunnel")]));
+      while (req.readableLength < req.readableHighWaterMark) await new Promise(setImmediate);
+      break;
+    }
+    expect((await stream.toArray()).join("")).toBe("tunnel");
+  });
+
   const wholeBodies = [
     ["Content-Length: 4", "BODY"],
     ["Transfer-Encoding: chunked", "4\r\nBODY\r\n0\r\n\r\n"],

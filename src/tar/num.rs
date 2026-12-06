@@ -68,7 +68,7 @@ pub(crate) fn parse_field(field: &[u8]) -> i64 {
     }
 }
 
-/// `seconds[.fraction]`. `None` for anything else, or for seconds outside `i64`.
+/// `seconds[.fraction]`, rounded down to whole seconds. `None` if invalid or out of `i64` range.
 pub(crate) fn parse_pax_time(value: &[u8]) -> Option<i64> {
     if value.is_empty() {
         return Some(0);
@@ -83,15 +83,49 @@ pub(crate) fn parse_pax_time(value: &[u8]) -> Option<i64> {
         .unwrap_or(digits.len());
     let (int, fraction) = digits.split_at(int_len);
     let mut seconds: i64 = 0;
-    for c in int {
+    for &c in int {
+        let digit = i64::from(c - b'0');
+        // Accumulate negative values directly so that i64::MIN is representable.
         seconds = seconds
             .checked_mul(10)?
-            .checked_add(i64::from(c.wrapping_sub(b'0')))?;
+            .checked_add(if negative { -digit } else { digit })?;
     }
     match fraction.split_first() {
-        None => {}
-        Some((b'.', rest)) if rest.iter().all(u8::is_ascii_digit) => {}
-        Some(_) => return None,
+        None => Some(seconds),
+        Some((b'.', rest)) if rest.iter().all(u8::is_ascii_digit) => {
+            if negative && rest.iter().any(|&c| c != b'0') {
+                seconds.checked_sub(1)
+            } else {
+                Some(seconds)
+            }
+        }
+        Some(_) => None,
     }
-    Some(if negative { -seconds } else { seconds })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_pax_time;
+
+    #[test]
+    fn pax_time_rounds_down() {
+        assert_eq!(parse_pax_time(b"-0.1"), Some(-1));
+        assert_eq!(parse_pax_time(b"-0.0001"), Some(-1));
+        assert_eq!(parse_pax_time(b"-1.5"), Some(-2));
+        assert_eq!(parse_pax_time(b"-1.0"), Some(-1));
+        assert_eq!(parse_pax_time(b"-0.000"), Some(0));
+        assert_eq!(parse_pax_time(b"1.5"), Some(1));
+        assert_eq!(parse_pax_time(b"-1.5x"), None);
+    }
+
+    #[test]
+    fn pax_time_signed_bounds() {
+        assert_eq!(parse_pax_time(b"-9223372036854775808"), Some(i64::MIN));
+        assert_eq!(parse_pax_time(b"-9223372036854775808.0"), Some(i64::MIN));
+        assert_eq!(parse_pax_time(b"-9223372036854775807.1"), Some(i64::MIN));
+        assert_eq!(parse_pax_time(b"-9223372036854775808.1"), None);
+        assert_eq!(parse_pax_time(b"-9223372036854775809"), None);
+        assert_eq!(parse_pax_time(b"9223372036854775807"), Some(i64::MAX));
+        assert_eq!(parse_pax_time(b"9223372036854775808"), None);
+    }
 }

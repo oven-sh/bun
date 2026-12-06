@@ -12,7 +12,7 @@ import { readRemovedFeatures } from "./trimmed-against-whole/removed-features";
 // What `bun build --compile --aot` cuts out of the executable leaves a hole in its address space, which later mappings may fill.
 const program = `import { CFunction, dlopen, read } from "bun:ffi";
 import { openSync, readFileSync } from "node:fs";
-const [how, hole, startOfFile] = process.argv.slice(2);
+const [how, hole, startOfFile, bytesToEndOfHole] = process.argv.slice(2);
 const isDarwin = process.platform === "darwin";
 const libc = dlopen(isDarwin ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
   mmap: { args: ["ptr", "usize", "i32", "i32", "i32", "i64"], returns: "ptr" },
@@ -22,12 +22,20 @@ const slideOfLinux = () => {
   const ofThisFile = readFileSync("/proc/self/maps", "latin1").split("\\n").find(line => line.endsWith("/main"));
   return parseInt(ofThisFile ?? "", 16) - Number(startOfFile);
 }; // @ts-expect-error
-const address = Number(hole) + Number(isDarwin ? libc.symbols._dyld_get_image_vmaddr_slide(0) : slideOfLinux()); // @ts-expect-error
+let address = Number(hole) + Number(isDarwin ? libc.symbols._dyld_get_image_vmaddr_slide(0) : slideOfLinux()); // @ts-expect-error
 const call = () => new CFunction({ ptr: address, args: [], returns: "void" })();
-const [read_write, read_execute, fixed_private, anonymous] = [3, 5, 0x12, isDarwin ? 0x1000 : 0x20];
-const map = () => console.log("mapped", libc.symbols.mmap(address, 16384, read_write, fixed_private | anonymous, -1, 0) === address);
-const mapFile = (file: string) =>
-  console.log("mapped", libc.symbols.mmap(address, 16384, read_execute, fixed_private, openSync(file, "r"), 0) === address);
+const [read_write, read_execute, is_private, anonymous] = [3, 5, 2, isDarwin ? 0x1000 : 0x20];
+// MAP_FIXED would replace what the process keeps there. macOS answers a hint with the first free pages from there on.
+const mapAt = (protection: number, flags: number, descriptor: number) => {
+  const mapped = Number(libc.symbols.mmap(address, 16384, protection, flags, descriptor, 0));
+  const isInHole = address <= mapped && mapped < address + Number(bytesToEndOfHole);
+  console.log("mapped", isInHole);
+  if (!isInHole) process.exit(0);
+  console.error("behind the hint by", mapped - address);
+  address = mapped;
+};
+const map = () => mapAt(read_write, is_private | anonymous, -1);
+const mapFile = (file: string) => mapAt(read_execute, is_private, openSync(file, "r"));
 // As the npm package signal-exit does, and for the signals of a fault too. A breakpoint stops nothing then.
 const signals = ["SIGTRAP", "SIGABRT", "SIGHUP", "SIGSEGV", "SIGBUS", "SIGILL"];
 if (how.endsWith("listening")) for (const signal of signals) process.on(signal, () => {});
@@ -244,11 +252,19 @@ describe.skipIf(!isLinux && !isMacOS)("a fault at an address inside a removed ra
     // Later mappings fill the hole from its start: on macOS its middle has held data by the time the program ran, and a call of data is
     // an ordinary fault. So "call" asks from the end of the hole on, and the others ask where it found nothing mapped.
     const places = [4, 3, 2, 1, 0, -1, -2, -3].map(steps => hole.address + steps * stride);
+    const firstPages = hole.address - Math.floor(hole.size / 2 / 0x4000 - 1) * 0x4000;
+    const end = hole.address + Math.floor(hole.size / 2);
     let free = places[0];
     expect(hole.filled).toBeNumber();
+    const addressesFor = (how: string) => {
+      if (how === "call") return places;
+      // Data has reached the first place too, and macOS calls a call of it removed.
+      if (how.includes(" mapped ")) return [free, firstPages];
+      return how.startsWith("call filled") ? [hole.filled!] : [free];
+    };
     for (const how of Object.keys(wanted)) {
-      for (const address of how === "call" ? places : how.startsWith("call filled") ? [hole.filled!] : [free]) {
-        const cmd = withoutCoreDump([executable, how, String(address), String(start)]);
+      for (const address of addressesFor(how)) {
+        const cmd = withoutCoreDump([executable, how, String(address), String(start), String(end - address)]);
         const { stdout, stderr, exitCode, signalCode } = await spawned(cmd);
         said.push(
           `${how}: exit ${exitCode}, signal ${signalCode}, at ${address} of ${hole.size}\n${stderr.slice(0, 1500)}`,
@@ -259,10 +275,12 @@ describe.skipIf(!isLinux && !isMacOS)("a fault at an address inside a removed ra
         if (saysRemoved) {
           // The sentence ends with where removed code was entered, counted from Bun__removableFeatureState.
           const place = /number: \d+([-+]0x[0-9a-f]+)/.exec(stderr)?.[1];
-          expect(states.map(state => offsetText(address - state.address))).toContain(place);
+          const entered = address + Number(/behind the hint by (\d+)/.exec(stderr)?.[1] ?? 0);
+          expect(states.map(state => offsetText(entered - state.address))).toContain(place);
           if (how === "call") free = address;
           break;
         }
+        if (stdout.includes("mapped true")) break;
       }
     }
     const [seen, expected] = [withoutKnownFailures(found), withoutKnownFailures(wanted)];

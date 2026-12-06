@@ -2,10 +2,11 @@
 // cross-compile-between-machines.test.ts takes the real ones.
 import { expect } from "bun:test";
 import { chmodSync, existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isArm64, isLinux, isWindows, tempDirWithBunTypes as tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isLinux, isMusl, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { join } from "path";
 import { skipOrFail, testaot, toolEnv, whyNoTestaot } from "../engine/testaot";
-import { isHardened } from "../hardened";
+import "../hardened";
+import { without } from "../harness/capabilities";
 import { built, spawned } from "../harness/commands";
 import "../harness/real-executables";
 import { describe, test, unsupported } from "../supported";
@@ -126,7 +127,7 @@ function readEntryPointsInOrder(path: string) {
   });
 }
 
-describe.skipIf(isHardened).concurrent("--target", () => {
+describe.skipIf(!without("hardened build")).concurrent("--target", () => {
   test.skipIf(!isLinux).each([
     ["android", `bun-linux-${process.arch}-android`],
     ["freebsd", `bun-freebsd-${process.arch}`],
@@ -144,7 +145,7 @@ describe.skipIf(isHardened).concurrent("--target", () => {
 
   test.each([
     `bun-freebsd-${process.arch}`,
-    `bun-${{ darwin: "darwin", win32: "windows" }[process.platform as string] ?? "linux"}-${otherArch}`,
+    `bun-${{ darwin: "darwin", win32: "windows" }[process.platform as string] ?? "linux"}-${otherArch}${isMusl ? "-musl" : ""}`,
   ])("%s does not take the Bun of this platform", async target => {
     using dir = tempDir("cross-compile-mismatch", { "main.ts": "console.log(1);\n" });
     const flags = [`--target=${target}`, `--compile-executable-path=${bunExe()}`, "--outfile=out.exe"];

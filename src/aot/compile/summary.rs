@@ -54,8 +54,12 @@ pub(super) fn collect_entry_point_paths(
 }
 
 fn folder_of(path: &[u8], is_for_windows: bool) -> &[u8] {
-    let is_sep = |&byte: &u8| bun_paths::is_sep(byte) || (is_for_windows && byte == b'\\');
-    let end = path.iter().rposition(is_sep);
+    let separators: &[u8] = if cfg!(windows) || is_for_windows {
+        b"/\\"
+    } else {
+        b"/"
+    };
+    let end = bun_core::strings::last_index_of_any(path, separators);
     &path[..end.unwrap_or(0)]
 }
 

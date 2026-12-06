@@ -113,29 +113,6 @@ describe(`on ${self}`, () => {
     600_000,
   );
 
-  test.skipIf(phase !== "check" || !hostsThatBuildLikeThisOne.length).each(targets)(
-    "the others build the same bytes for %s",
-    async target => {
-      const here = await compilePrograms(target);
-      const differences: string[] = [];
-      for (const host of hostsThatBuildLikeThisOne) {
-        const there = await new Bun.Archive(receive("programs", host, target)).files();
-        for (const program of programs) {
-          if ((await there.get(`${program}.sha256`)!.text()) === here[`${program}.sha256`]) continue;
-          const ours = here[`${program}.image`] as Uint8Array;
-          const theirs = await there.get(`${program}.image`)!.bytes();
-          const offsets = ours.keys().filter(at => ours[at] !== theirs[at]);
-          differences.push(
-            `${host}: ${program}: images of ${theirs.length} and ${ours.length} bytes differ at [${offsets.take(8).toArray()}]`,
-          );
-        }
-      }
-      if (differences.length) await sendPrograms(target, here);
-      expect(differences).toEqual([]);
-    },
-    600_000,
-  );
-
   async function runBuiltBy(host: string, what: string) {
     const path = join(folder, exe(`${what}-by-${host}`, self));
     writeFileSync(path, Bun.gunzipSync(receive(what, host, self)), { mode: 0o755 });
@@ -160,6 +137,29 @@ describe(`on ${self}`, () => {
     async host => {
       const { stdout } = await spawned([await bunOf(self), suite], folder, env);
       expect(await runBuiltBy(host, "suite")).toEqual({ stdout, stderr: "", exitCode: 0 });
+    },
+    600_000,
+  );
+
+  test.skipIf(phase !== "check" || !hostsThatBuildLikeThisOne.length).each(targets)(
+    "the others build the same bytes for %s",
+    async target => {
+      const here = await compilePrograms(target);
+      const differences: string[] = [];
+      for (const host of hostsThatBuildLikeThisOne) {
+        const there = await new Bun.Archive(receive("programs", host, target)).files();
+        for (const program of programs) {
+          if ((await there.get(`${program}.sha256`)!.text()) === here[`${program}.sha256`]) continue;
+          const ours = here[`${program}.image`] as Uint8Array;
+          const theirs = await there.get(`${program}.image`)!.bytes();
+          const offsets = ours.keys().filter(at => ours[at] !== theirs[at]);
+          differences.push(
+            `${host}: ${program}: images of ${theirs.length} and ${ours.length} bytes differ at [${offsets.take(8).toArray()}]`,
+          );
+        }
+      }
+      if (differences.length) await sendPrograms(target, here);
+      expect(differences).toEqual([]);
     },
     600_000,
   );

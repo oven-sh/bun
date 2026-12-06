@@ -226,8 +226,8 @@ impl FileLowering<'_, '_, '_, '_> {
 }
 
 fn without_extension(path: &[u8], is_windows: bool) -> &[u8] {
-    let is_separator = |&byte: &u8| byte == b'/' || (is_windows && byte == b'\\');
-    let name = path.iter().rposition(is_separator).map_or(0, |at| at + 1);
+    let separators: &[u8] = if is_windows { b"/\\" } else { b"/" };
+    let name = strings::last_index_of_any(path, separators).map_or(0, |at| at + 1);
     match strings::last_index_of_char(&path[name..], b'.') {
         Some(dot) if dot > 0 => &path[..name + dot],
         _ => path,

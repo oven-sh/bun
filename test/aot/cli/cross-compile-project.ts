@@ -72,12 +72,16 @@ const signs = [
   [numberOf("-Infinity") % 8, numberOf("-Infinity") % numberOf("8.5")],
   [numberOf("Infinity") % 1, numberOf("Infinity") % numberOf("1.5")],
   [numberOf("-Infinity") % 1, numberOf("-Infinity") % numberOf("1.5")],
+  [numberOf("Infinity") % -1, numberOf("Infinity") % numberOf("-1.5")],
+  [numberOf("-Infinity") % -1, numberOf("-Infinity") % numberOf("-1.5")],
   [(numberOf("3") | 0) % 0, numberOf("3.5") % numberOf("0")],
   [(numberOf("-3") | 0) % 0, numberOf("-3.5") % numberOf("0")],
+  [(numberOf("3") | 0) % (numberOf("0") | 0), numberOf("3.5") % numberOf("0")],
+  [(numberOf("-3") | 0) % (numberOf("0") | 0), numberOf("-3.5") % numberOf("0")],
   [numberOf("-1") ** 0.5, numberOf("-1") ** numberOf("0.5")],
   [numberOf("-1") ** -0.5, numberOf("-1") ** numberOf("-0.5")],
 ];
-console.log("NaN", signs.map(([compiled, called]) => signOf(compiled) === signOf(called)).join());
+console.log("NaN", signs.map(([compiled, called]) => signOf(compiled) - signOf(called)).join());
 
 let kept = 0;
 for (const length of [1, 100, 990, 1003, 1004, 1005, 4020, 4027, 4028, 4029, 9000]) {
@@ -150,7 +154,7 @@ export function outputOn(platform: string, arch: string) {
     "alias by a hidden name 42",
     "package data true node_modules,tool,lib index.cjs",
     "C 1,3,5,7,9 3 24",
-    `NaN ${Array(8).fill(true).join()}`,
+    `NaN ${Array(12).fill(0).join()}`,
     "heap 1473825",
     "stack RangeError",
     "null TypeError",

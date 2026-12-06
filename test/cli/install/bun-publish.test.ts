@@ -4807,7 +4807,9 @@ describe.concurrent("bun stage publish", () => {
       writeBinCommand(String(dir), "stage", "the executable ran");
 
       const executable = await bun(String(dir), "stage", "publish");
-      expect(executable).toEqual({ out: "the executable ran\n", err: fileNote, exitCode: 0 });
+      // On Windows the executable is a batch file, and `echo` ends its line with CRLF.
+      expect(executable.out.match(/^the executable .*$/gm)).toEqual(["the executable ran"]);
+      expect(executable).toMatchObject({ err: fileNote, exitCode: 0 });
       expect(registry.mock.requests).toEqual([]);
 
       const { out, err, exitCode } = await bun(String(dir), "stage", "publish", "--no-script");

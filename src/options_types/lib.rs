@@ -9,6 +9,7 @@ pub mod compile_target;
 pub mod context;
 pub mod error;
 pub mod global_cache;
+pub mod inspector_endpoint;
 pub mod jsx;
 pub mod offline_mode;
 pub mod schema;

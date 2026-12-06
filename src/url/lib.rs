@@ -506,7 +506,8 @@ impl<'a> URL<'a> {
     }
 
     /// The one definition of where an authority ends, for the userinfo, the host and the port.
-    fn ends_authority(byte: u8, backslash_ends_it: bool) -> bool {
+    #[inline]
+    pub fn ends_authority(byte: u8, backslash_ends_it: bool) -> bool {
         matches!(byte, b'/' | b'?' | b'#') || (backslash_ends_it && byte == b'\\')
     }
 

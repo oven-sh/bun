@@ -24,6 +24,31 @@ interface ConnectTarget {
   port?: number;
 }
 
+/**
+ * Where the inspector is. `InspectorEndpoint` in src/options_types/inspector_endpoint.rs reads the text of
+ * `--inspect`, `BUN_INSPECT` and `BUN_INSPECT_CONNECT_TO`, and the parts arrive here as they were typed.
+ */
+type InspectorEndpoint =
+  | ListenEndpoint
+  /** `ws://` or `ws+unix://`, as written. */
+  | { kind: "url"; href: string }
+  | SocketEndpoint
+  /** The text is no address. */
+  | { kind: "error"; message: string };
+/** `[host][:port][/path]`, or the arguments of `inspector.open()`. A part that is absent was not typed. */
+interface ListenEndpoint {
+  kind: "listen";
+  host?: string;
+  port?: number;
+  path?: string;
+}
+/** What Bun connects to. */
+type SocketEndpoint =
+  | { kind: "unix"; path: string; percentEncoded: boolean }
+  | { kind: "fd"; fd: number }
+  /** `tcp://host:port`, as written. */
+  | { kind: "tcp"; href: string };
+
 type InspectorCDPAdapter = InstanceType<$BunModules["internal/inspector/cdp"]["InspectorCDPAdapter"]>;
 
 const enum FramerState {
@@ -131,7 +156,7 @@ function cdpAdapterConstructor() {
 
 export default function (
   executionContextId: number,
-  url: string,
+  endpoint: InspectorEndpoint,
   createBackend: CreateBackendFn,
   send: (message: string | string[]) => void,
   close: () => void,
@@ -141,7 +166,7 @@ export default function (
   reportNodeInspectorServerStarted: (url: string, controlCallback?: (message: string) => void, error?: string) => void,
 ): void {
   if (urlIsServer) {
-    connectToUnixServer(executionContextId, url, createBackend, send, close);
+    connectToUnixServer(executionContextId, endpoint, createBackend, send, close);
     return;
   }
 
@@ -196,7 +221,8 @@ export default function (
           // start a new server on this already-running debugger thread and
           // report its URL back.
           try {
-            debug = new Debugger(executionContextId, parsed.url, createBackend, send, close, true);
+            const reopened: ListenEndpoint = { kind: "listen", host: parsed.host, port: parsed.port };
+            debug = new Debugger(executionContextId, reopened, createBackend, send, close, true);
             reportNodeInspectorServerStarted(debug.url!.href, control, undefined);
           } catch (error) {
             reportNodeInspectorServerStarted("", control, nodeInspectorListenErrorDetail(error));
@@ -232,7 +258,7 @@ export default function (
     };
 
     try {
-      debug = new Debugger(executionContextId, url, createBackend, send, close, true);
+      debug = new Debugger(executionContextId, endpoint, createBackend, send, close, true);
     } catch (error) {
       // Register the control callback even though the server failed to start
       // (e.g. the port is in use), so a later inspector.open() can retry with
@@ -247,7 +273,7 @@ export default function (
 
   let debug: Debugger | undefined;
   try {
-    debug = new Debugger(executionContextId, url, createBackend, send, close);
+    debug = new Debugger(executionContextId, endpoint, createBackend, send, close);
   } catch (error) {
     exit("Failed to start inspector:\n", error);
   }
@@ -268,7 +294,7 @@ export default function (
       }
     } else {
       Bun.write(Bun.stderr, dim("--------------------- Bun Inspector ---------------------") + reset() + "\n");
-      Bun.write(Bun.stderr, `Listening on ${dim(url)}\n`);
+      Bun.write(Bun.stderr, `Listening on ${dim(socketAddress(endpoint as SocketEndpoint))}\n`);
       Bun.write(Bun.stderr, dim("--------------------- Bun Inspector ---------------------") + reset() + "\n");
     }
   }
@@ -303,12 +329,19 @@ function nodeInspectorListenErrorDetail(error: unknown): string {
   return `${(error as Error)?.message ?? error}`;
 }
 
-function unescapeUnixSocketUrl(href: string) {
-  if (href.startsWith("unix://%2F")) {
-    return decodeURIComponent(href.substring("unix://".length));
-  }
+function unixSocketPath({ path, percentEncoded }: { path: string; percentEncoded: boolean }): string {
+  return percentEncoded ? decodeURIComponent(path) : path;
+}
 
-  return href;
+function socketAddress(endpoint: SocketEndpoint): string {
+  switch (endpoint.kind) {
+    case "unix":
+      return `unix://${endpoint.path}`;
+    case "fd":
+      return `fd:${endpoint.fd}`;
+    case "tcp":
+      return endpoint.href;
+  }
 }
 
 class Debugger {
@@ -321,7 +354,7 @@ class Debugger {
 
   constructor(
     executionContextId: number,
-    url: string,
+    endpoint: InspectorEndpoint,
     createBackend: CreateBackendFn,
     send: (message: string | string[]) => void,
     close: () => void,
@@ -339,37 +372,31 @@ class Debugger {
       };
     };
 
-    if (url.startsWith("unix://")) {
-      this.#connectOverSocket({
-        unix: unescapeUnixSocketUrl(url),
-      });
-      return;
-    } else if (url.startsWith("fd://")) {
-      this.#connectOverSocket({
-        fd: Number(url.substring("fd://".length)),
-      });
-      return;
-    } else if (url.startsWith("fd:")) {
-      this.#connectOverSocket({
-        fd: Number(url.substring("fd:".length)),
-      });
-      return;
-    } else if (url.startsWith("unix:")) {
-      this.#connectOverSocket({
-        unix: url.substring("unix:".length),
-      });
-      return;
-    } else if (url.startsWith("tcp://")) {
-      const { hostname, port } = new URL(url);
-      this.#connectOverSocket({
-        hostname,
-        port: port && port !== "0" ? Number(port) : undefined,
-      });
-      return;
+    switch (endpoint.kind) {
+      case "unix":
+        this.#connectOverSocket({ unix: unixSocketPath(endpoint) });
+        return;
+      case "fd":
+        this.#connectOverSocket({ fd: endpoint.fd });
+        return;
+      case "tcp": {
+        const { hostname, port } = new URL(endpoint.href);
+        this.#connectOverSocket({
+          hostname,
+          port: port && port !== "0" ? Number(port) : undefined,
+        });
+        return;
+      }
+      case "url":
+        this.#url = new URL(endpoint.href);
+        this.#listen();
+        return;
+      case "listen":
+        this.#listenAt(endpoint);
+        return;
+      case "error":
+        throw new TypeError(endpoint.message);
     }
-
-    this.#url = parseUrl(url);
-    this.#listen();
   }
 
   get url(): URL | undefined {
@@ -389,19 +416,36 @@ class Debugger {
     return this.#createBackend(true, receive);
   }
 
+  // The server resolves the host as it was typed, so nothing here reads it. The URL only shows where the server
+  // listens: at its numeric address, or at the typed host if a URL can hold that.
+  #listenAt(endpoint: ListenEndpoint): void {
+    const host = endpoint.host ?? defaultHostname;
+    const server = this.#serve(host, endpoint.port ?? defaultPort);
+    const { address, family } = server.address as $Node.SocketAddressInfo;
+    const url = new URL(`ws://${family === "IPv6" ? `[${address}]` : address}:${server.port}`);
+    // inspector.open() takes an IPv6 address without brackets.
+    url.hostname = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    url.pathname = endpoint.path ?? `/${randomId()}`;
+    this.#url = url;
+  }
+
+  #serve(hostname: string, port: string | number): $Node.NativeHTTPServer {
+    const server: $Node.NativeHTTPServer = Bun.serve({
+      hostname,
+      port,
+      fetch: this.#fetch.bind(this),
+      websocket: this.#websocket,
+    });
+    this.#server = server;
+    return server;
+  }
+
   #listen(): void {
     const { protocol, hostname, port, pathname } = this.#url!;
 
     if (protocol === "ws:" || protocol === "wss:" || protocol === "ws+tcp:") {
-      const server: $Node.NativeHTTPServer = Bun.serve({
-        hostname,
-        // empty port from new URL("ws://host/") -> let the OS pick a free port instead of falling back to Bun.serve's default 3000
-        port: port || 0,
-        fetch: this.#fetch.bind(this),
-        websocket: this.#websocket,
-      });
-
-      this.#server = server;
+      // empty port from new URL("ws://host/") -> let the OS pick a free port instead of falling back to Bun.serve's default 3000
+      const server = this.#serve(hostname, port || 0);
       this.#url!.hostname = server.hostname!;
       this.#url!.port = `${server.port}`;
       return;
@@ -641,7 +685,7 @@ class Debugger {
 
 async function connectToUnixServer(
   executionContextId: number,
-  unix: string,
+  endpoint: InspectorEndpoint,
   createBackend: CreateBackendFn,
   send: (message: string | string[]) => void,
   close: () => void,
@@ -655,30 +699,27 @@ async function connectToUnixServer(
   // with other tools or a port already being used + sometimes machines don't
   // allow binding to TCP ports.
   let connectionOptions: ConnectTarget;
-  if (unix.startsWith("unix:")) {
-    unix = unescapeUnixSocketUrl(unix);
-    if (unix.startsWith("unix://")) {
-      unix = unix.substring("unix://".length);
-    }
-    connectionOptions = { unix };
-  } else if (unix.startsWith("tcp:")) {
-    try {
-      const { hostname, port } = new URL(unix);
-      connectionOptions = {
-        hostname,
-        port: Number(port),
-      };
-    } catch {
-      exit("Invalid tcp: URL:" + unix);
+  switch (endpoint.kind) {
+    case "unix":
+      connectionOptions = { unix: unixSocketPath(endpoint) };
+      break;
+    case "tcp":
+      try {
+        const { hostname, port } = new URL(endpoint.href);
+        connectionOptions = {
+          hostname,
+          port: Number(port),
+        };
+      } catch {
+        exit("Invalid tcp: URL:" + endpoint.href);
+        return;
+      }
+      break;
+    case "fd":
+      connectionOptions = { fd: endpoint.fd };
+      break;
+    default:
       return;
-    }
-  } else if (unix.startsWith("/")) {
-    connectionOptions = { unix };
-  } else if (unix.startsWith("fd:")) {
-    connectionOptions = { fd: Number(unix.substring("fd:".length)) };
-  } else {
-    $debug("Invalid inspector URL:" + unix);
-    return;
   }
 
   const socket = await (
@@ -802,37 +843,6 @@ function bufferedWriter(writer: Writer): Writer {
 
 const defaultHostname = "localhost";
 const defaultPort = 6499;
-
-function parseUrl(input: string): URL {
-  if (input.startsWith("ws://") || input.startsWith("ws+unix://")) {
-    return new URL(input);
-  }
-  const url = new URL(`ws://${defaultHostname}:${defaultPort}/${randomId()}`);
-  for (const part of input.split(/(\[[a-z0-9:]+\])|:/).filter(Boolean)) {
-    if (/^\d+$/.test(part)) {
-      url.port = part;
-      continue;
-    }
-    if (part.startsWith("[")) {
-      url.hostname = part;
-      continue;
-    }
-    if (part.startsWith("/")) {
-      url.pathname = part;
-      continue;
-    }
-    const [hostname, ...pathnames] = part.split("/");
-    if (/^\d+$/.test(hostname)) {
-      url.port = hostname;
-    } else {
-      url.hostname = hostname;
-    }
-    if (pathnames.length) {
-      url.pathname = `/${pathnames.join("/")}`;
-    }
-  }
-  return url;
-}
 
 // Browsers always send an `Origin` header on WebSocket handshakes, so rejecting
 // unexpected web origins prevents a malicious website from connecting to the

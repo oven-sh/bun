@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isIPv6, isWindows, tempDir } from "harness";
 import inspector from "node:inspector";
 
 test("inspector.url()", () => {
@@ -356,6 +356,54 @@ test("inspector.open() can be retried after a failed start", async () => {
   expect(summary.url).toStartWith("ws://127.0.0.1:");
   expect(summary.protocolVersion).toBe("1.1");
   expect(summary.finalUrl).toBeNull();
+});
+
+// The host goes to the server as it is. Text after a host name does not become the path that a client asks for, and
+// an IPv6 address needs no brackets.
+test("inspector.open() takes the host as a host, not as part of a URL", async () => {
+  // No DNS label is longer than 63 bytes, so the resolver refuses these names without a query.
+  const label = Buffer.alloc(64, "a").toString();
+  const notHosts = [`127.0.0.1?${label}`, `127.0.0.1#${label}`, `127.0.0.1/${label}`];
+  const hosts = ["127.0.0.1", ...(isIPv6() ? ["::1", "[::1]"] : [])];
+  using dir = tempDir("inspector-open-host", {
+    "fixture.mjs": `
+      import inspector from "node:inspector";
+
+      const result = {};
+      for (const host of ${JSON.stringify(notHosts)}) {
+        inspector.open(0, host);
+        result[host] = inspector.url() ?? null;
+        inspector.close();
+      }
+      for (const host of ${JSON.stringify(hosts)}) {
+        inspector.open(0, host);
+        const url = new URL(inspector.url());
+        const answer = await fetch("http://" + url.host + url.pathname);
+        result[host] = { hostname: url.hostname, isToken: url.pathname.length === 37, status: answer.status };
+        inspector.close();
+      }
+      console.log(JSON.stringify(result));
+    `,
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "fixture.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  for (const host of notHosts) {
+    expect(stderr).toContain(`Starting inspector on ${host}:0 failed: `);
+  }
+  // 426: the server takes a client at this path, and the request was no WebSocket.
+  const listens = (hostname: string) => ({ hostname, isToken: true, status: 426 });
+  expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({
+    ...Object.fromEntries(notHosts.map(host => [host, null])),
+    "127.0.0.1": listens("127.0.0.1"),
+    ...(isIPv6() && { "::1": listens("[::1]"), "[::1]": listens("[::1]") }),
+  });
+  expect(exitCode).toBe(0);
 });
 
 const failedOpenWaitFixture = `

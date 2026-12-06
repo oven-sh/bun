@@ -774,7 +774,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReportNodeInspectorServerStarted, (JSGlobalOb
     return JSValue::encode(jsUndefined());
 }
 
-extern "C" bool Debugger__startNodeInspectorServer(BunString* url);
+extern "C" bool Debugger__startNodeInspectorServer(const BunString* host, uint16_t port);
 
 // Posts a control message to the node-inspector server's debugger thread
 // without checking whether the server is currently listening (the reopen path
@@ -833,7 +833,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
     if (Bun::isCodeGenerationFromStringsStrict()) [[unlikely]]
         return JSValue::encode(Bun::createCodeGenerationFromStringsError(globalObject));
 
-    String requestedUrl = callFrame->argument(0).toWTFString(globalObject);
+    // The host and the port stay apart up to Bun.serve(): no URL is made of them that something would read again.
+    String host = callFrame->argument(0).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    // node:inspector passes process.debugPort or a port that it checked.
+    auto port = static_cast<uint16_t>(callFrame->argument(1).toUInt32(globalObject));
     RETURN_IF_EXCEPTION(scope, {});
 
     auto& state = nodeInspectorState();
@@ -856,13 +860,14 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
     if (reopen) {
         auto controlMessage = JSON::Object::create();
         controlMessage->setString("type"_s, "open"_s);
-        controlMessage->setString("url"_s, requestedUrl);
+        controlMessage->setString("host"_s, host);
+        controlMessage->setInteger("port"_s, port);
         if (!postNodeInspectorControlMessage(controlMessage->toJSONString())) {
             return JSValue::encode(jsNull());
         }
     } else {
-        BunString urlString = Bun::toString(requestedUrl);
-        if (!Debugger__startNodeInspectorServer(&urlString)) {
+        BunString hostString = Bun::toString(host);
+        if (!Debugger__startNodeInspectorServer(&hostString, port)) {
             return JSValue::encode(jsNull());
         }
     }
@@ -968,7 +973,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_closeNodeInspector, (JSGlobalObject*, CallFr
     return JSValue::encode(jsUndefined());
 }
 
-extern "C" void Bun__startJSDebuggerThread(Zig::GlobalObject* debuggerGlobalObject, ScriptExecutionContextIdentifier scriptId, const BunString* portOrPathString, int isAutomatic, bool isUrlServer, bool isNodeInspector)
+// `endpoint` is where the inspector is, as an object of the parts that src/options_types/inspector_endpoint.rs read.
+extern "C" void Bun__startJSDebuggerThread(Zig::GlobalObject* debuggerGlobalObject, ScriptExecutionContextIdentifier scriptId, JSC::EncodedJSValue endpoint, int isAutomatic, bool isUrlServer, bool isNodeInspector)
 {
     if (!debuggerScriptExecutionContext)
         debuggerScriptExecutionContext = debuggerGlobalObject->scriptExecutionContext();
@@ -982,12 +988,7 @@ extern "C" void Bun__startJSDebuggerThread(Zig::GlobalObject* debuggerGlobalObje
     MarkedArgumentBuffer arguments;
 
     arguments.append(jsNumber(static_cast<unsigned int>(scriptId)));
-    auto* portOrPathJS = Bun::toJS(debuggerGlobalObject, *portOrPathString);
-    RETURN_IF_EXCEPTION(scope, );
-    if (!portOrPathJS) [[unlikely]] {
-        return;
-    }
-    arguments.append(portOrPathJS);
+    arguments.append(JSValue::decode(endpoint));
     arguments.append(JSFunction::create(vm, debuggerGlobalObject, 3, String(), jsFunctionCreateConnection, ImplementationVisibility::Public));
     arguments.append(JSFunction::create(vm, debuggerGlobalObject, 1, String("send"_s), jsFunctionSend, ImplementationVisibility::Public));
     arguments.append(JSFunction::create(vm, debuggerGlobalObject, 0, String("disconnect"_s), jsFunctionDisconnect, ImplementationVisibility::Public));

@@ -54,9 +54,6 @@ function open(port?: number, host?: string, wait?: boolean) {
   }
   const portNumber = port === undefined || port === null ? process.debugPort : port;
   const hostname = typeof host === "string" && host.length > 0 ? host : "127.0.0.1";
-  // Bracket bare IPv6 hosts so they survive URL parsing.
-  const hostPart = hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
-  const requestedUrl = `ws://${hostPart}:${portNumber}/${globalThis.crypto.randomUUID()}`;
 
   const disposable = {
     __proto__: null,
@@ -66,10 +63,10 @@ function open(port?: number, host?: string, wait?: boolean) {
   };
 
   // Created here, so that importing this module is not starting the debugger.
-  const openNodeInspector = $newCppFunction("BunDebugger.cpp", "jsFunction_openNodeInspector", 1);
+  const openNodeInspector = $newCppFunction("BunDebugger.cpp", "jsFunction_openNodeInspector", 2);
   let resolvedUrl: string | null | undefined | EvalError;
   try {
-    resolvedUrl = openNodeInspector(requestedUrl);
+    resolvedUrl = openNodeInspector(hostname, portNumber);
   } catch (e) {
     // Node prints one diagnostic line and returns instead of throwing when the
     // socket cannot be bound, so a caller can retry with a different port.

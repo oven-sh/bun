@@ -360,8 +360,9 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
 /// `ensure_debugger` (below) actually starts the inspector.
 fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context::Debugger) {
     use bun_core::env_var;
-    use bun_jsc::debugger::{Debugger, Mode, Wait};
+    use bun_jsc::debugger::{Address, Debugger, Mode, Wait};
     use bun_options_types::context::Debugger as CliDebugger;
+    use bun_options_types::inspector_endpoint::{InspectorEndpoint, StartSuffix};
 
     if env_var::HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET
         .get()
@@ -370,13 +371,20 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
         return;
     }
 
-    let unix: &'static [u8] = env_var::BUN_INSPECT.get().unwrap_or(b"");
     let connect_to: &'static [u8] = env_var::BUN_INSPECT_CONNECT_TO.get().unwrap_or(b"");
 
-    let set_breakpoint_on_first_line = !unix.is_empty() && unix.ends_with(b"?break=1");
-    let wait_for_debugger = !unix.is_empty() && unix.ends_with(b"?wait=1");
+    // The suffix says when the program starts, and the rest says where the inspector is. They are split
+    // here, so that what reads the address never sees the suffix.
+    let (unix, suffix): (Option<&'static [u8]>, _) = match env_var::BUN_INSPECT.get() {
+        Some(value) if !value.is_empty() => {
+            let (address, suffix) = InspectorEndpoint::split_start_suffix(value);
+            (Some(address), suffix)
+        }
+        _ => (None, None),
+    };
+    let set_breakpoint_on_first_line = suffix == Some(StartSuffix::Break);
 
-    let wait_for_connection = if set_breakpoint_on_first_line || wait_for_debugger {
+    let wait_for_connection = if suffix.is_some() {
         Wait::Forever
     } else {
         Wait::Off
@@ -384,7 +392,7 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
 
     let debugger = match cli_flag {
         CliDebugger::Unspecified => {
-            if !unix.is_empty() {
+            if unix.is_some() {
                 Some(Debugger {
                     path_or_port: None,
                     from_environment_variable: unix,
@@ -395,7 +403,7 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
             } else if !connect_to.is_empty() {
                 Some(Debugger {
                     path_or_port: None,
-                    from_environment_variable: connect_to,
+                    from_environment_variable: Some(connect_to),
                     wait_for_connection: Cell::new(Wait::Off),
                     set_breakpoint_on_first_line: false,
                     mode: Mode::Connect,
@@ -410,7 +418,7 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
             // process-lifetime CLI arena.
             let path_or_port: &'static [u8] = crate::cli::cli_dupe(&enable.path_or_port);
             Some(Debugger {
-                path_or_port: Some(path_or_port),
+                path_or_port: Some(Address::Text(path_or_port)),
                 from_environment_variable: unix,
                 wait_for_connection: Cell::new(if enable.wait_for_connection {
                     Wait::Forever

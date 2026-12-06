@@ -11,12 +11,13 @@ use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use bun_core::{String as BunString, StringView};
+use bun_core::String as BunString;
 use bun_io::KeepAlive;
 use bun_io::js_vm_ctx;
+use bun_options_types::inspector_endpoint::{InspectorEndpoint, InvalidInspectorEndpoint};
 
 use crate::virtual_machine::{VirtualMachine, runtime_hooks};
-use crate::{self as jsc, JSGlobalObject, ZigException};
+use crate::{self as jsc, JSGlobalObject, JSValue, JsResult, ZigException, bun_string_jsc};
 
 bun_core::declare_scope!(debugger, visible);
 bun_core::declare_scope!(TestReporterAgent, visible);
@@ -105,13 +106,22 @@ pub enum Protocol {
     NodeInspector,
 }
 
+/// Where a flag or `inspector.open()` puts the inspector.
+#[derive(Copy, Clone)]
+pub enum Address {
+    /// The value of `--inspect`, `--inspect-wait` or `--inspect-brk`, from `cli::cli_dupe` (jsc_hooks.rs).
+    /// [`InspectorEndpoint::parse`] reads it on the debugger's thread.
+    Text(&'static [u8]),
+    /// `inspector.open(port, host)`: there is no text to read.
+    Listen { host: &'static [u8], port: u16 },
+}
+
 pub struct Debugger {
-    // `'static` is genuine: set from `cli::cli_dupe` (process-lifetime CLI
-    // arena) — see jsc_hooks.rs. Never freed.
-    pub path_or_port: Option<&'static [u8]>,
-    // `'static` is genuine: borrowed from process-lifetime env-var storage;
-    // default `""`.
-    pub from_environment_variable: &'static [u8],
+    pub path_or_port: Option<Address>,
+    /// The address in `BUN_INSPECT`, which is the value without its `?wait=1` or `?break=1`, or the value of
+    /// `BUN_INSPECT_CONNECT_TO`. `None` when the variable is not set or is empty. Borrowed from the storage of
+    /// the environment, which lives as long as the process.
+    pub from_environment_variable: Option<&'static [u8]>,
     pub script_execution_context_id: Cell<u32>,
     pub next_debugger_id: Cell<u64>,
     pub poll_ref: KeepAlive,
@@ -132,7 +142,7 @@ impl Default for Debugger {
     fn default() -> Self {
         Self {
             path_or_port: None,
-            from_environment_variable: b"",
+            from_environment_variable: None,
             script_execution_context_id: Cell::new(0),
             next_debugger_id: Cell::new(1),
             poll_ref: KeepAlive::default(),
@@ -150,15 +160,15 @@ impl Default for Debugger {
 }
 
 // SAFETY (safe fn): `JSGlobalObject` is an opaque `UnsafeCell`-backed handle
-// (`&` is ABI-identical to non-null `*mut`); `BunString` is a `#[repr(C)]`
-// in-param C++ only reads. Remaining args are by-value scalars.
+// (`&` is ABI-identical to non-null `*mut`). Remaining args are by-value scalars.
 unsafe extern "C" {
     safe fn Bun__createJSDebugger(global: &JSGlobalObject) -> u32;
     safe fn Bun__ensureDebugger(ctx_id: u32, wait: bool);
+    /// `endpoint` is the object that [`endpoint_to_js`] makes.
     safe fn Bun__startJSDebuggerThread(
         global: &JSGlobalObject,
         ctx_id: u32,
-        url: &BunString,
+        endpoint: JSValue,
         from_env: c_int,
         is_connect: bool,
         is_node_inspector: bool,
@@ -175,8 +185,63 @@ struct DebuggerThreadInit {
     ctx_id: u32,
     is_connect: bool,
     is_node_inspector: bool,
-    from_env: &'static [u8],
-    path_or_port: Option<&'static [u8]>,
+    from_env: Option<&'static [u8]>,
+    path_or_port: Option<Address>,
+}
+
+/// What `internal/debugger.ts` takes for an address: `{ kind, ... }` with the parts as they were typed. Text
+/// that is no address becomes `{ kind: "error", message }`, which that module throws where it reports every
+/// other failure to start.
+fn endpoint_to_js(
+    global: &JSGlobalObject,
+    endpoint: Result<InspectorEndpoint<'_>, InvalidInspectorEndpoint<'_>>,
+) -> JsResult<JSValue> {
+    let object = JSValue::create_empty_object(global, 4);
+    let string = |bytes: &[u8]| bun_string_jsc::create_utf8_for_js(global, bytes);
+    let kind = match endpoint {
+        Ok(InspectorEndpoint::Listen { host, port, path }) => {
+            if let Some(host) = host {
+                object.put(global, b"host", string(host)?);
+            }
+            if let Some(port) = port {
+                object.put(global, b"port", JSValue::js_number_from_int32(port.into()));
+            }
+            if let Some(path) = path {
+                object.put(global, b"path", string(path)?);
+            }
+            "listen"
+        }
+        Ok(InspectorEndpoint::ListenUrl(href)) => {
+            object.put(global, b"href", string(href)?);
+            "url"
+        }
+        Ok(InspectorEndpoint::Unix {
+            path,
+            is_percent_encoded,
+        }) => {
+            object.put(global, b"path", string(path)?);
+            object.put(
+                global,
+                b"percentEncoded",
+                JSValue::js_boolean(is_percent_encoded),
+            );
+            "unix"
+        }
+        Ok(InspectorEndpoint::Fd(fd)) => {
+            object.put(global, b"fd", JSValue::js_number_from_int32(fd));
+            "fd"
+        }
+        Ok(InspectorEndpoint::Tcp(href)) => {
+            object.put(global, b"href", string(href)?);
+            "tcp"
+        }
+        Err(invalid) => {
+            object.put(global, b"message", string(invalid.to_string().as_bytes())?);
+            "error"
+        }
+    };
+    object.put(global, b"kind", string(kind.as_bytes())?);
+    Ok(object)
 }
 
 impl Debugger {
@@ -400,16 +465,40 @@ impl Debugger {
             path_or_port,
         } = init;
 
-        if !from_env.is_empty() {
-            let url = StringView::borrow_utf8(from_env);
+        // This is where the text of a flag or a variable is read, and it is read once.
+        let start_js = |endpoint, from_env: c_int, is_node_inspector: bool| {
             let _scope = this.enter_event_loop_scope();
-            Bun__startJSDebuggerThread(global, ctx_id, &url, 1, is_connect, false);
+            match endpoint_to_js(global, endpoint) {
+                Ok(endpoint) => Bun__startJSDebuggerThread(
+                    global,
+                    ctx_id,
+                    endpoint,
+                    from_env,
+                    is_connect,
+                    is_node_inspector,
+                ),
+                Err(error) => this.run_error_handler(global.take_exception(error), None),
+            }
+        };
+
+        if let Some(address) = from_env {
+            if !is_connect {
+                start_js(InspectorEndpoint::parse(address), 1, false);
+            } else if let Some(endpoint) = InspectorEndpoint::parse_connect(address) {
+                start_js(Ok(endpoint), 1, false);
+            }
         }
 
-        if let Some(path_or_port) = path_or_port {
-            let url = StringView::borrow_utf8(path_or_port);
-            let _scope = this.enter_event_loop_scope();
-            Bun__startJSDebuggerThread(global, ctx_id, &url, 0, is_connect, is_node_inspector);
+        if let Some(address) = path_or_port {
+            let endpoint = match address {
+                Address::Text(text) => InspectorEndpoint::parse(text),
+                Address::Listen { host, port } => Ok(InspectorEndpoint::Listen {
+                    host: Some(host),
+                    port: Some(port),
+                    path: None,
+                }),
+            };
+            start_js(endpoint, 0, is_node_inspector);
         }
 
         let _ = this.global().handle_rejected_promises();
@@ -446,7 +535,7 @@ impl Debugger {
 /// `BUN_INSPECT`, or a previous `inspector.open()`), when called off the main
 /// thread, or when the debugger thread could not be started.
 // HOST_EXPORT(Debugger__startNodeInspectorServer, c)
-pub fn start_node_inspector_server(url: &mut BunString) -> bool {
+pub fn start_node_inspector_server(host: &BunString, port: u16) -> bool {
     let this: &VirtualMachine = VirtualMachine::get();
     if !this.is_main_thread.get() {
         return false;
@@ -455,11 +544,11 @@ pub fn start_node_inspector_server(url: &mut BunString) -> bool {
         return false;
     }
 
-    // The URL outlives the process: the debugger struct stores `'static` slices
-    // (CLI-arena lifetimes), so leak the runtime-provided URL the same way.
-    let url_bytes: &'static [u8] = Box::leak(url.to_owned_slice().into_boxed_slice());
+    // The host outlives the process: the debugger struct stores `'static` slices
+    // (CLI-arena lifetimes), so leak the runtime-provided host the same way.
+    let host: &'static [u8] = Box::leak(host.to_owned_slice().into_boxed_slice());
     let dbg: &'static Debugger = Box::leak(Box::new(Debugger {
-        path_or_port: Some(url_bytes),
+        path_or_port: Some(Address::Listen { host, port }),
         protocol: Protocol::NodeInspector,
         ..Default::default()
     }));

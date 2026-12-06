@@ -1,7 +1,7 @@
 import { Subprocess, spawn } from "bun";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, isPosix, randomPort, tempDir } from "harness";
+import { bunEnv, bunExe, isIPv6, isPosix, randomPort, tempDir } from "harness";
 import { once } from "node:events";
 import net from "node:net";
 import { join } from "node:path";
@@ -219,6 +219,75 @@ describe("websocket", () => {
         pathname: "/foo/bar",
       },
     },
+    // A query or a fragment ends the address. It is not part of the host, the port or the path.
+    {
+      args: ["--inspect=127.0.0.1:0?wait=1"],
+      url: {
+        protocol: "ws:",
+        hostname: "127.0.0.1",
+        port: anyPort,
+        pathname: anyPathname,
+      },
+    },
+    ...(isIPv6()
+      ? [
+          {
+            args: ["--inspect=[::1]:0?break=1"],
+            url: {
+              protocol: "ws:",
+              hostname: "[::1]",
+              port: anyPort,
+              pathname: anyPathname,
+            },
+          },
+        ]
+      : []),
+    {
+      args: ["--inspect=:0#x"],
+      url: {
+        protocol: "ws:",
+        hostname: "localhost",
+        port: anyPort,
+        pathname: anyPathname,
+      },
+    },
+    {
+      args: ["--inspect=127.0.0.1:0/app?wait=1"],
+      url: {
+        protocol: "ws:",
+        hostname: "127.0.0.1",
+        port: anyPort,
+        pathname: "/app",
+      },
+    },
+    {
+      args: ["--inspect=localhost:0/?break=1"],
+      url: {
+        protocol: "ws:",
+        hostname: "localhost",
+        port: anyPort,
+        pathname: "/",
+      },
+    },
+    {
+      args: ["--inspect-brk=127.0.0.1:0/app?break=1"],
+      url: {
+        protocol: "ws:",
+        hostname: "127.0.0.1",
+        port: anyPort,
+        pathname: "/app",
+      },
+    },
+    // The host is what stands before the port, and a path can have a colon.
+    {
+      args: ["--inspect=127.0.0.1:0/a:b"],
+      url: {
+        protocol: "ws:",
+        hostname: "127.0.0.1",
+        port: anyPort,
+        pathname: "/a:b",
+      },
+    },
   ];
 
   for (const { args, url: expected } of tests) {
@@ -301,6 +370,96 @@ describe("websocket", () => {
   afterEach(async () => {
     inspectee?.kill();
     await inspectee?.exited;
+  });
+});
+
+// A value that is no address opens no inspector. The flag waits for a client, so only the error ends the process.
+test.concurrent.each([
+  ["127.0.0.1:0x0", String.raw`"0x0" is not an inspector port: expected a number from 0 to 65535`],
+  ["127.0.0.1:0\r", String.raw`"0\r" is not an inspector port: expected a number from 0 to 65535`],
+  ["wss://127.0.0.1:0/", String.raw`"wss://127.0.0.1:0/" is not an inspector URL`],
+])("bun --inspect-wait=%j exits with an error", async (value, message) => {
+  await using child = spawn({
+    cmd: [bunExe(), `--inspect-wait=${value}`, "-e", "console.log('ran')"],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let stderr = "";
+  const decoder = new TextDecoder();
+  for await (const chunk of child.stderr) {
+    stderr += decoder.decode(chunk);
+    // An inspector that listens would wait for its client forever.
+    if (stderr.includes("Listening:")) break;
+  }
+  child.kill();
+  const [stdout, exitCode] = await Promise.all([child.stdout.text(), child.exited]);
+  expect(stripAnsi(stderr)).toContain("Failed to start inspector:");
+  expect(stripAnsi(stderr)).toContain(`TypeError: ${message}`);
+  expect({ stdout, exitCode, signalCode: child.signalCode }).toEqual({ stdout: "", exitCode: 1, signalCode: null });
+});
+
+// BUN_INSPECT prints no URL, so these choose the port. `?wait=1` says when the program starts: it is not part of the
+// address.
+describe("BUN_INSPECT=<host:port>?wait=1", () => {
+  async function spawnWaiting(address: (port: number) => string, script: string) {
+    const { promise: isListening, resolve } = Promise.withResolvers<void>();
+    const notified = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: () => resolve(), data() {} } });
+    const reserved = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    const { port } = reserved;
+    reserved.stop(true);
+    const child = spawn({
+      cmd: [bunExe(), "-e", script],
+      env: {
+        ...bunEnv,
+        BUN_INSPECT: `${address(port)}?wait=1`,
+        BUN_INSPECT_NOTIFY: `tcp://127.0.0.1:${notified.port}`,
+      },
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    try {
+      await Promise.race([isListening, child.exited]);
+    } finally {
+      notified.stop(true);
+    }
+    return { child, port };
+  }
+
+  test("listens on the host and the port", async () => {
+    const { child, port } = await spawnWaiting(port => `127.0.0.1:${port}`, "console.log('ran')");
+    await using _ = child;
+    const response = await fetch(`http://127.0.0.1:${port}/json/version`);
+    expect(response.status).toBe(200);
+  });
+
+  test("takes a client at the path, and runs the program when the client is ready", async () => {
+    const { child, port } = await spawnWaiting(
+      port => `127.0.0.1:${port}/own`,
+      `console.log(globalThis.attached ? "ran after a client attached" : "ran with no client")`,
+    );
+    await using _ = child;
+
+    const client = new WebSocket(`ws://127.0.0.1:${port}/own`);
+    let isReady = false;
+    client.addEventListener("open", () => {
+      const params = { expression: "globalThis.attached = true" };
+      client.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params }));
+    });
+    client.addEventListener("message", ({ data }) => {
+      if (JSON.parse(data.toString()).id === 1) {
+        client.send(JSON.stringify({ id: 2, method: "Inspector.initialized" }));
+      } else {
+        isReady = true;
+        client.close();
+      }
+    });
+    // The server answers 404 for a path that it does not take. Without a client the program waits forever.
+    client.addEventListener("error", () => child.kill());
+    client.addEventListener("close", () => isReady || child.kill());
+
+    const [stdout, exitCode] = await Promise.all([child.stdout.text(), child.exited]);
+    expect({ stdout, exitCode }).toEqual({ stdout: "ran after a client attached\n", exitCode: 0 });
   });
 });
 
@@ -457,6 +616,22 @@ describe("unix domain socket without websocket", () => {
     test("BUN_INSPECT='unix:' bun --inspect", async () => {
       const path = randomSocketPath();
       await runTest(path, [], { ...bunEnv, BUN_INSPECT: "unix:" + path });
+    });
+
+    // `?wait=1` says when the program starts. It is not part of the name of the socket.
+    test.each(["unix:", "unix://"])("BUN_INSPECT='%s<path>?wait=1' connects to <path>", async prefix => {
+      const path = randomSocketPath();
+      const { promise: dialed, resolve } = Promise.withResolvers<string>();
+      const listen = (unix: string) => Bun.listen({ unix, socket: { open: () => resolve(unix), data() {} } });
+      using _typed = listen(path);
+      using _withSuffix = listen(path + "?wait=1");
+      await using inspectee = spawn({
+        cmd: [bunExe(), join(import.meta.dir, "inspectee.js")],
+        env: { ...bunEnv, BUN_INSPECT: `${prefix}${path}?wait=1` },
+        stdout: "ignore",
+        stderr: "inherit",
+      });
+      expect(await Promise.race([dialed, inspectee.exited])).toBe(path);
     });
 
     // The client reads nothing until the script has logged all messages, so the

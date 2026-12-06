@@ -27,7 +27,7 @@ use crate::bytecode_sidecar::EXTENSION as BYTECODE_EXTENSION;
 
 pub(crate) fn write_output_files_to_disk(
     c: &mut LinkerContext,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     root_path: &[u8],
     chunks: &mut [Chunk],
     output_files: &mut OutputFileList,
@@ -45,8 +45,7 @@ pub(crate) fn write_output_files_to_disk(
                         None,
                         Loc::EMPTY,
                         format_args!(
-                            "Failed to create output directory {} is a file. Please choose a different outdir or delete {}",
-                            quote(root_path),
+                            "Could not create the output directory {}: a file has that name. Choose another outdir, or delete the file",
                             quote(root_path),
                         ),
                     );
@@ -55,9 +54,9 @@ pub(crate) fn write_output_files_to_disk(
                     None,
                     Loc::EMPTY,
                     format_args!(
-                        "Failed to create output directory {} {}",
-                        bstr::BStr::new(e.name()),
+                        "Could not create the output directory {}: {}",
                         quote(root_path),
+                        bun_core::coreutils_error_map::Described(e.name()),
                     ),
                 );
             }
@@ -93,10 +92,10 @@ pub(crate) fn write_output_files_to_disk(
                             None,
                             Loc::EMPTY,
                             format_args!(
-                                "{} creating outdir {} while saving sourcemap {}",
-                                bstr::BStr::new(e.name()),
+                                "Could not create the directory {} for the source map {}: {}",
                                 quote(rel_parent),
                                 quote(&*source_map_final_rel_path),
+                                bun_core::coreutils_error_map::Described(e.name()),
                             ),
                         );
                         return Err(e.into());
@@ -187,10 +186,10 @@ pub(crate) fn write_output_files_to_disk(
                     None,
                     Loc::EMPTY,
                     format_args!(
-                        "{} creating outdir {} while saving chunk {}",
-                        bstr::BStr::new(e.name()),
+                        "Could not create the directory {} for the chunk {}: {}",
                         quote(rel_parent),
                         quote(&chunk.final_rel_path),
+                        bun_core::coreutils_error_map::Described(e.name()),
                     ),
                 );
                 return Err(e.into());
@@ -403,9 +402,9 @@ pub(crate) fn write_output_files_to_disk(
                                     None,
                                     Loc::EMPTY,
                                     format_args!(
-                                        "{} writing bytecode for chunk {}",
-                                        e,
+                                        "Could not write the bytecode of the chunk {}: {}",
                                         quote(&chunk.final_rel_path),
+                                        e,
                                     ),
                                 );
                                 return Err(crate::Error::WriteFailed);
@@ -585,10 +584,10 @@ pub(crate) fn write_output_files_to_disk(
                         None,
                         Loc::EMPTY,
                         format_args!(
-                            "{} creating outdir {} while saving file {}",
-                            bstr::BStr::new(e.name()),
+                            "Could not create the directory {} for the file {}: {}",
                             quote(rel_parent),
                             quote(&*src.dest_path),
+                            bun_core::coreutils_error_map::Described(e.name()),
                         ),
                     );
                     return Err(e.into());

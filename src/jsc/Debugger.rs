@@ -340,7 +340,10 @@ impl Debugger {
             std::thread::Builder::new()
                 .name("Debugger".to_string())
                 .stack_size(16 * 1024 * 1024)
-                .spawn(move || Debugger::start_js_debugger_thread(env_map, init))
+                .spawn(move || {
+                    bun_ast::Log::default()
+                        .with_static(|log| Debugger::start_js_debugger_thread(log, env_map, init))
+                })
                 .map_err(|_| crate::CrateError::ThreadSpawnFailed)?;
             // The `JoinHandle` is dropped here, detaching the thread.
         }
@@ -361,7 +364,11 @@ impl Debugger {
     /// its environment setup: `Transpiler::configure_defines` is not run here.
     /// It would reload the `.env` files and JSON-parse `NODE_ENV`, and its
     /// failure (say a stray `\r` in `NODE_ENV`) would abort the debuggee.
-    fn start_js_debugger_thread(env_map: bun_dotenv::Map, init: DebuggerThreadInit) {
+    fn start_js_debugger_thread(
+        log: &'static bun_ast::Log,
+        env_map: bun_dotenv::Map,
+        init: DebuggerThreadInit,
+    ) -> ! {
         // This thread serves the inspector up to (and during) `process.exit()`,
         // so it's never joined and its VM is never torn down.
         bun_core::asan::disable_leak_checks_on_current_thread();
@@ -369,14 +376,13 @@ impl Debugger {
         bun_core::scoped_log!(debugger, "startJSDebuggerThread");
         jsc::mark_binding();
 
-        let mut log = bun_ast::Log::default();
         let mut env_loader = bun_dotenv::Loader::init_with_map(env_map);
         let options = crate::virtual_machine::InitOptions {
             env_loader: Some(core::ptr::NonNull::from(&mut env_loader)),
             is_main_thread: false,
             ..Default::default()
         };
-        let vm = VirtualMachine::init(&raw mut log, options)
+        let vm = VirtualMachine::init(log, options)
             .unwrap_or_else(|_| panic!("Failed to create Debugger VM"));
         vm.event_loop().ensure_waker();
 
@@ -414,12 +420,10 @@ impl Debugger {
 
         let _ = this.global().handle_rejected_promises();
 
-        if let Some(log) = this.log_ref() {
-            if !log.msgs.is_empty() {
-                let _ = log.print(bun_core::Output::error_writer());
-                bun_core::pretty_errorln!("\n");
-                bun_core::Output::flush();
-            }
+        if !this.log.msgs.is_empty() {
+            let _ = this.log.print(bun_core::Output::error_writer());
+            bun_core::pretty_errorln!("\n");
+            bun_core::Output::flush();
         }
 
         bun_core::scoped_log!(debugger, "wake");
@@ -427,9 +431,6 @@ impl Debugger {
         bun_threading::Futex::wake(&FUTEX_ATOMIC, 1);
 
         debuggee.wake();
-        // `vm.event_loop` may have flipped between `regular_event_loop` and
-        // `macro_event_loop` inside the re-entrant JS above;
-        // `event_loop()` re-reads the slot.
         this.event_loop().tick();
         debuggee.wake();
 
@@ -449,7 +450,7 @@ impl Debugger {
 /// `BUN_INSPECT`, or a previous `inspector.open()`), when called off the main
 /// thread, or when the debugger thread could not be started.
 // HOST_EXPORT(Debugger__startNodeInspectorServer, c)
-pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: bool) -> bool {
+pub fn start_node_inspector_server(url: &mut BunString) -> bool {
     let this: &VirtualMachine = VirtualMachine::get();
     if !this.is_main_thread.get() {
         return false;
@@ -463,11 +464,6 @@ pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: boo
     let url_bytes: &'static [u8] = Box::leak(url.to_owned_slice().into_boxed_slice());
     let dbg: &'static Debugger = Box::leak(Box::new(Debugger {
         path_or_port: Some(url_bytes),
-        wait_for_connection: Cell::new(if wait_for_connection {
-            Wait::Forever
-        } else {
-            Wait::Off
-        }),
         protocol: Protocol::NodeInspector,
         ..Default::default()
     }));
@@ -493,49 +489,11 @@ pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: boo
     }
 
     // Install Bun's controller before any yield can let a client
-    // connectFrontend() to JSC's default one; the waiting path's later call
-    // from wait_for_debugger_if_necessary is then a bunControllerInstalled
-    // no-op that only handles the block.
+    // connectFrontend() to JSC's default one.
     Bun__ensureDebugger(dbg.script_execution_context_id.get(), false);
+    bun_analytics::features::debugger.fetch_add(1, Ordering::Relaxed);
 
     true
-}
-
-/// `inspector.open(port, host, true)` / `inspector.waitForDebugger()` — block,
-/// ticking the event loop, until a frontend connects to the inspector.
-// HOST_EXPORT(Debugger__waitForNodeInspectorConnection, c)
-pub fn wait_for_node_inspector_connection() {
-    // Node blocks on every waitForDebugger() call for a fresh
-    // Runtime.runIfWaitingForDebugger, even if a frontend already resolved a
-    // previous wait — see test-inspector-wait-for-connection.js.
-    let this = VirtualMachine::get();
-    {
-        let Some(dbg) = this.debugger.get() else {
-            return;
-        };
-        if dbg.wait_for_connection.get() == Wait::Off {
-            // Mirror `create()`: the ref pairs with the unref in `did_connect`.
-            dbg.wait_for_connection.set(Wait::Forever);
-            dbg.poll_ref.ref_(js_vm_ctx());
-        }
-        dbg.must_block_until_connected.set(true);
-    }
-    Debugger::wait_for_debugger_if_necessary(this);
-}
-
-/// The debugger thread reported that `Bun.serve` failed (e.g. EADDRINUSE) —
-/// undo `create()`'s `poll_ref.ref_()` so the process can exit. Without this
-/// the ref leaks and the event loop never drains.
-// HOST_EXPORT(Debugger__abandonNodeInspectorWait, c)
-pub fn abandon_node_inspector_wait() {
-    let Some(dbg) = VirtualMachine::get().debugger.get() else {
-        return;
-    };
-    if dbg.wait_for_connection.get() != Wait::Off {
-        dbg.wait_for_connection.set(Wait::Off);
-        dbg.must_block_until_connected.set(false);
-        dbg.poll_ref.unref(js_vm_ctx());
-    }
 }
 
 // HOST_EXPORT(Debugger__didConnect, c)

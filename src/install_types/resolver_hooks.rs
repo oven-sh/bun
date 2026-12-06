@@ -384,7 +384,6 @@ impl TarballInfo {
 #[derive(Default, Clone, bun_core::EnumTag)]
 #[enum_tag(existing = DependencyVersionTag)]
 #[repr(u8)]
-#[expect(clippy::large_enum_variant, reason = "`Npm` is the common case")]
 pub enum DependencyVersionValue {
     #[default]
     Uninitialized,
@@ -1321,7 +1320,7 @@ pub trait AutoInstaller {
         name_hash: Option<u64>,
         version: &[u8],
         sliced: &bun_semver::SlicedString,
-        log: Option<&mut bun_ast::Log>,
+        log: Option<&bun_ast::Log>,
     ) -> Option<DependencyVersion>;
     /// A package's own `version`: records nothing.
     fn parse_dependency_with_tag(
@@ -1331,7 +1330,7 @@ pub trait AutoInstaller {
         version: &[u8],
         tag: DependencyVersionTag,
         sliced: &bun_semver::SlicedString,
-        log: Option<&mut bun_ast::Log>,
+        log: Option<&bun_ast::Log>,
     ) -> Option<DependencyVersion>;
     /// Pure string
     /// classification, but the table lives in `bun_install`.

@@ -34,15 +34,6 @@ mod coverage {
         ByteRangeMapping, Fraction, Report as CodeCoverageReport, lcov, text,
     };
 
-    /// Less-than predicate adapted to the `Ordering` shape `sort_by` wants.
-    #[inline]
-    pub(super) fn is_less_than_cmp(
-        a: &&mut ByteRangeMapping,
-        b: &&mut ByteRangeMapping,
-    ) -> core::cmp::Ordering {
-        bun_core::order(a.source_url.slice(), b.source_url.slice())
-    }
-
     pub(super) fn is_ignored(
         ignore_patterns: &[bun_glob::Prepared<&[u8]>],
         relative_dir: &[u8],
@@ -388,14 +379,7 @@ fn find_all_that_is_reached_from(
     const EXTENSIONS: [&[u8]; 8] = [
         b".ts", b".tsx", b".js", b".jsx", b".mjs", b".cjs", b".mts", b".cts",
     ];
-    let mut unread_log = bun_ast::Log::init();
-    // SAFETY: the resolver and `unread_log` outlive the guard.
-    let _log_scope = unsafe {
-        bun_resolver::Resolver::scoped_log(
-            &raw mut (*vm.transpiler.as_ptr()).resolver,
-            core::ptr::NonNull::from(&mut unread_log),
-        )
-    };
+    let _unread_log = vm.log.set_for_scope(bun_ast::Log::init());
     let mut position_of = bun_collections::StringHashMap::<u32>::default();
     let mut paths = roots;
     for (position, path) in paths.iter().enumerate() {
@@ -579,14 +563,7 @@ fn select_shard_by_reach(
 
 // A preload is named as it was written: "./test/preload.ts", "dotenv/config". Whoever looks for what it imports needs its file.
 fn find_files_of_preloads(vm: &VirtualMachine, preloads: &[Box<[u8]>]) -> Vec<Box<[u8]>> {
-    let mut unread_log = bun_ast::Log::init();
-    // SAFETY: the resolver and `unread_log` outlive the guard.
-    let _log_scope = unsafe {
-        bun_resolver::Resolver::scoped_log(
-            &raw mut (*vm.transpiler.as_ptr()).resolver,
-            core::ptr::NonNull::from(&mut unread_log),
-        )
-    };
+    let _unread_log = vm.log.set_for_scope(bun_ast::Log::init());
     let top = FileSystem::get().top_level_dir();
     let file_of = |name: &[u8]| -> Box<[u8]> {
         let kind = bun_ast::ImportKind::Stmt;
@@ -2333,33 +2310,34 @@ impl CommandLineReporter {
         opts: &CodeCoverageOptions,
         mut each: impl FnMut(CodeCoverageReport<'_>),
     ) {
-        let Some(map) = ByteRangeMapping::map() else {
-            return;
-        };
-        // SAFETY: thread-local Box pinned for the thread; sole `&mut` for the
-        // collection loop below (single-threaded CLI report path).
-        let map = unsafe { &mut *map.as_ptr() };
-        let relative_dir = FileSystem::get().top_level_dir();
-        let ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = (opts
-            .ignore_patterns
-            .iter()
-            .map(|it| bun_glob::Prepared::new(&**it)))
-        .collect();
-        let mut byte_ranges: Vec<&mut ByteRangeMapping> = Vec::with_capacity(map.len());
-        for entry in map.values_mut() {
-            if !coverage::is_ignored(&ignore_patterns, relative_dir, entry.source_url.slice()) {
-                byte_ranges.push(entry);
+        ByteRangeMapping::with_map(|map| {
+            if map.is_empty() {
+                return;
             }
-        }
-        index_sort::sort_slice_by(&mut byte_ranges, coverage::is_less_than_cmp);
+            let relative_dir = FileSystem::get().top_level_dir();
+            let ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = (opts
+                .ignore_patterns
+                .iter()
+                .map(|it| bun_glob::Prepared::new(&**it)))
+            .collect();
+            let mut byte_ranges: Vec<&ByteRangeMapping> = Vec::with_capacity(map.len());
+            for entry in map.values() {
+                if !coverage::is_ignored(&ignore_patterns, relative_dir, entry.source_url.slice()) {
+                    byte_ranges.push(entry);
+                }
+            }
+            index_sort::sort_slice_by(&mut byte_ranges, |a, b| {
+                bun_core::order(a.source_url.slice(), b.source_url.slice())
+            });
 
-        for entry in byte_ranges {
-            if let Some(report) =
-                CodeCoverageReport::generate(vm.global(), entry, opts.ignore_sourcemap)
-            {
-                each(report);
+            for entry in byte_ranges {
+                if let Some(report) =
+                    CodeCoverageReport::generate(vm.global(), entry, opts.ignore_sourcemap)
+                {
+                    each(report);
+                }
             }
-        }
+        });
     }
 
     /// Returns false if `lcov.info` could not be written.
@@ -2370,10 +2348,7 @@ impl CommandLineReporter {
     ) -> bool {
         let _trace = bun::perf::trace("TestCommand.printCodeCoverage");
         Self::add_compiled_files_to_coverage(vm);
-        if ByteRangeMapping::map().is_none_or(|m| {
-            // SAFETY: see `for_each_coverage_report`.
-            unsafe { m.as_ref() }.is_empty()
-        }) {
+        if ByteRangeMapping::with_map(|map| map.is_empty()) {
             return true;
         }
         let mut reports: Vec<CodeCoverageReport<'static>> = Vec::new();
@@ -2715,11 +2690,7 @@ impl TestCommand {
                 environment: ctx.test_options.environment,
                 coverage_skips_test_files: ctx.test_options.coverage.skip_test_files,
                 reports_to_junit: ctx.test_options.reporters.junit,
-                // SAFETY: only `Arguments` stores it, from `RegularExpression::init`, and nothing frees it.
-                filter_regex: ctx
-                    .test_options
-                    .test_filter_regex()
-                    .map(|p| unsafe { p.cast::<jsc::RegularExpression>().as_ref() }),
+                filter_regex: ctx.test_options.test_filter_regex.take(),
                 snapshots: RefCell::new(Snapshots::init(ctx.test_options.update_snapshots)),
                 bun_test_root: bun_test::BunTestRoot::init(),
                 current_file: jest::CurrentFile::default(),
@@ -2788,6 +2759,7 @@ impl TestCommand {
             .set(Some(&reporter.jest));
         // Clone (not take): build_worker_argv reads ctx.preloads to forward --preload.
         vm.preload.set(ctx.preloads.clone());
+        vm.dns_result_order.set(bun_dns::Order::for_connect() as u8);
         if reporter.jest.reports_to_junit {
             vm.on_print_error_zig_exception
                 .set(Some(bun_test::BunTest::record_printed_error));
@@ -3003,13 +2975,13 @@ impl TestCommand {
                 Err(scanner::ScanError::DoesNotExist) => {
                     if Output::is_ai_agent() {
                         pretty_errorln!(
-                            "<red>Failed to scan non-existent root directory for tests:<r> {} in --cwd={}",
+                            "<red>error<r><d>:<r> the test root directory {} does not exist in --cwd={}",
                             bun_fmt::quote(dir_to_scan),
                             bun_fmt::quote(FileSystem::get().top_level_dir())
                         );
                     } else {
                         pretty_errorln!(
-                            "<red>Failed to scan non-existent root directory for tests:<r> {}",
+                            "<red>error<r><d>:<r> the test root directory {} does not exist",
                             bun_fmt::quote(dir_to_scan)
                         );
                     }
@@ -3208,7 +3180,7 @@ impl TestCommand {
         let has_type_errors = ctx.runtime_options.check && {
             use crate::cli::check_command::{EntryPoint, check_before, watching};
             let paths = test_files.iter().map(|path| EntryPoint::file(path));
-            !check_before(&paths.collect::<Vec<_>>(), watching(vm))
+            !check_before(&ctx.args, &paths.collect::<Vec<_>>(), watching(vm))
         };
         if has_type_errors {
             // No test is run.
@@ -3610,7 +3582,7 @@ impl TestCommand {
                 .partition(|refusal| refusal.starts_with(run_compiled::REFUSED_LOAD));
         if !refused_loads.is_empty() {
             pretty_error!(
-                "<yellow>{} load{} of code that wasn't compiled<r> failed during this run, caught or not. An executable refuses them too, unless the file is built into it. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
+                "<yellow>{} load{} of code that wasn't compiled<r> failed during this run, even where the error was caught. An executable refuses them too, unless the file is built into it. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
                 refused_loads.len(),
                 if refused_loads.len() == 1 { "" } else { "s" }
             );
@@ -3619,7 +3591,7 @@ impl TestCommand {
             }
             for (asker, importer) in run_compiled::find_why_askers_are_of_product(&refused_loads) {
                 pretty_error!(
-                    "  <d>{} is part of your program: {} imports it, and that's no file of your tests.<r>\n",
+                    "  <d>{} is part of your program, not your tests: {} imports it.<r>\n",
                     bstr::BStr::new(&asker),
                     bstr::BStr::new(&importer)
                 );
@@ -3629,7 +3601,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::UNREACHED_FILE));
         if !unreached.is_empty() {
             pretty_error!(
-                "<yellow>{} load{} of a compiled file by a computed path<r> failed during this run, caught or not. The build saw no import() or require() of a computed path that can reach the file, and it can't see code from a string, as in eval() or new Function(). An executable refuses them too, unless you build it with the file as another entry point. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
+                "<yellow>{} load{} of a compiled file by a computed path<r> failed during this run, even where the error was caught. The build found no import() or require() of a computed path that can reach the file, and it can't see code in a string, as in eval() or new Function(). An executable refuses them too, unless you build it with the file as another entry point. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
                 unreached.len(),
                 if unreached.len() == 1 { "" } else { "s" }
             );
@@ -3641,7 +3613,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::RAN_FROM_SOURCE));
         if !from_source.is_empty() {
             pretty_error!(
-                "<yellow>{} compiled file{} ran from source<r> in the interpreter during this run. Tests that used them didn't test the code your executable runs:\n",
+                "<yellow>{} compiled file{} ran from source<r> in the interpreter during this run, so the tests that used them didn't test the code your executable runs:\n",
                 from_source.len(),
                 if from_source.len() == 1 { "" } else { "s" }
             );
@@ -3656,7 +3628,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::KEPT_RUN));
         if !kept_runs.is_empty() {
             pretty_error!(
-                "<yellow>{} compiled file{} didn't run again<r> during this run where `bun test` runs a file again: a module mock below it was laid or has ended. What its top-level code computed stays as it was:\n",
+                "<yellow>{} compiled file{} didn't run again<r> during this run where `bun test` would run it again, because a module mock that it imports started or ended. The values its top-level code computed were kept:\n",
                 kept_runs.len(),
                 if kept_runs.len() == 1 { "" } else { "s" }
             );
@@ -3671,7 +3643,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::RAN_MORE_OFTEN));
         if !more_often.is_empty() {
             pretty_error!(
-                "<yellow>{} mocked file{} may have run more often, or shown other values,<r> during this run than under `bun test`:\n",
+                "<yellow>{} mocked file{} may have run more often, or had other values,<r> during this run than without --aot:\n",
                 more_often.len(),
                 if more_often.len() == 1 { "" } else { "s" }
             );
@@ -3686,7 +3658,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::LOADED_ADDON));
         if !addons.is_empty() {
             pretty_error!(
-                "<yellow>{} native addon{} that the build didn't find<r> loaded from disk during this run. An executable holds one only if it's given the file as an entry point:\n",
+                "<yellow>{} native addon{} that the build didn't find<r> loaded from disk during this run. An executable includes an addon only if the file is passed to the build as an entry point:\n",
                 addons.len(),
                 if addons.len() == 1 { "" } else { "s" }
             );
@@ -3698,7 +3670,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::MISSING_EXPORT));
         if !missing_exports.is_empty() {
             pretty_error!(
-                "<yellow>{} import{} of a name that the build left out<r> failed during this run, caught or not. Code that was loaded from disk asked a compiled module for it. Unless the name is misspelled, this is a bug in Bun:\n",
+                "<yellow>{} import{} of a name that the build left out<r> failed during this run, even where the error was caught. Code loaded from disk asked a compiled module for the name. Unless the name is misspelled, this is a bug in Bun:\n",
                 missing_exports.len(),
                 if missing_exports.len() == 1 { "" } else { "s" }
             );
@@ -3711,7 +3683,7 @@ impl TestCommand {
         }
         if !refused.is_empty() {
             pretty_error!(
-                "<yellow>{} write{} to read-only built-ins<r> failed during this run, caught or not. Code that continued after one may have left its work half done:\n",
+                "<yellow>{} write{} to read-only built-ins<r> failed during this run, even where the error was caught. Code that continued after one may have left its work half done:\n",
                 refused.len(),
                 if refused.len() == 1 { "" } else { "s" }
             );
@@ -3719,7 +3691,7 @@ impl TestCommand {
                 pretty_error!("  {}\n", bstr::BStr::new(refusal));
             }
             pretty_error!(
-                "<d>Only the files of your tests can replace a built-in: test files, preloads, and what nothing else imports. To make a helper that your program imports too one of them, import from \"bun:test\" in it or name it as a preload.<r>\n",
+                "<d>Only test code can replace a built-in: test files, preloads, and files that nothing else imports. To let a helper that your program also imports replace one, import from \"bun:test\" in it or load it as a preload.<r>\n",
             );
         }
         Output::flush();
@@ -3844,6 +3816,7 @@ impl TestCommand {
                                 .bun_test_root
                                 .reset_preload_for_test_isolation();
                             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
+                            crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
                         }
                     }
                 }
@@ -3981,7 +3954,7 @@ impl TestCommand {
         file_name: &[u8],
         first_last: bun_test::FirstLast,
     ) -> crate::Result<()> {
-        let _print_log = PrintLogAfterFile(vm.log.get());
+        let _print_log = PrintLogAfterFile(vm.log);
         let recording =
             jsc::test_input_recorder::will_run_file(vm, file_name, &reporter.input_record_counts());
 
@@ -4113,7 +4086,7 @@ impl TestCommand {
 
                 let mut prev_unhandled_count = vm.unhandled_error_counter.get();
                 while buntest.phase.get() != bun_test::Phase::Done {
-                    // `RunTestsTask` leaves results queued when it fires in an event loop nested under JS.
+                    // A step that throws ends `BunTest::run` with the other results still queued.
                     if buntest.has_queued_results() {
                         bun_test::BunTest::run_next_tick(
                             &std::rc::Rc::downgrade(&buntest),
@@ -4242,21 +4215,18 @@ impl TestCommand {
     }
 }
 
-struct PrintLogAfterFile(Option<core::ptr::NonNull<bun_ast::Log>>);
+struct PrintLogAfterFile<'a>(&'a bun_ast::Log);
 
-impl Drop for PrintLogAfterFile {
+impl Drop for PrintLogAfterFile<'_> {
     fn drop(&mut self) {
         bun_ast::Expr::data_store_reset();
         bun_ast::Stmt::data_store_reset();
 
-        if let Some(log) = self.0 {
-            // SAFETY: the VM owns the Log and outlives `TestCommand::run`.
-            let log = unsafe { &mut *log.as_ptr() };
-            if log.errors > 0 {
-                let _ = log.print(Output::error_writer());
-                log.msgs.clear();
-                log.errors = 0;
-            }
+        let log = self.0;
+        if log.has_errors() {
+            let _ = log.print(Output::error_writer());
+            log.msgs.clear();
+            log.errors.set(0);
         }
 
         Output::flush();

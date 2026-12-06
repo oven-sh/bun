@@ -1216,7 +1216,9 @@ hoistPattern = ["*"]
 
 ### `install.hoist`
 
-When using the `"isolated"` linker, Bun creates `node_modules/.bun/node_modules`. This fallback directory contains a symlink for every dependency name, or only for the names matching `install.hoistPattern` when one is set. The directory sits on the upward resolution path of every package in the store, so a package can still resolve dependencies it never declared ("phantom dependencies"). Set `hoist = false` to skip creating this directory entirely. An undeclared import from a store package then fails unless the imported package is linked at the project root `node_modules` (a direct dependency, a `publicHoistPattern` match, or a workspace package). The root `node_modules` stays on the resolution path because `.bun` lives inside it. The project's own `node_modules` symlinks are unchanged. Default `true`. Equivalent to pnpm's `hoist` setting, including this root-`node_modules` caveat; takes precedence over `install.hoistPattern`.
+When using the `"isolated"` linker, Bun creates `node_modules/.bun/node_modules`, a fallback folder with a symlink for every dependency, or only for the names that match `install.hoistPattern`. It sits above every package in the store, so a package can still import dependencies it never declared. Default `true`.
+
+Set `hoist = false` to leave it out. An undeclared import from a package in the store then fails, unless the imported package is linked in the root `node_modules`, which is above the store too: a direct dependency, a `publicHoistPattern` match or a workspace package. The same as pnpm's `hoist` setting. It takes precedence over `install.hoistPattern`.
 
 This setting only applies to the `"isolated"` linker. Hoisted installs are unaffected: there the flat `node_modules` tree is the layout itself, not something this switch controls.
 

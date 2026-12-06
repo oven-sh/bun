@@ -519,11 +519,3 @@ const externAudit =
   "\n";
 
 writeIfNotChanged(path.join(outBase, "generated_host_exports.rs"), header + imports + body + "\n" + externAudit);
-
-console.log(
-  `generated_host_exports.rs: ${exportsFound.length} exports ` +
-    `(lazy=${exportsFound.filter(e => e.shape === "lazy").length}, ` +
-    `generic=${exportsFound.filter(e => e.shape === "generic").length}, ` +
-    `rust=${exportsFound.filter(e => e.shape === "rust").length}); ` +
-    `${externTotal} extern-C blocks audited`,
-);

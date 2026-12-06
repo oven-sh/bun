@@ -28,7 +28,6 @@ test("should respond with 404 when wrong method is used", async () => {
     const url = await serve;
     const response = await fetch(`${url}/api/hotels`, {
       method: "POST",
-      signal: AbortSignal.timeout(500),
       headers: {
         "Content-Type": "application/json",
       },

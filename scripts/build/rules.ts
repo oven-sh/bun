@@ -1,8 +1,8 @@
 /**
- * Convenience wrapper to register all ninja rules in one call.
+ * Convenience wrapper to register all rules in one call.
  *
- * Ninja requires all rules to be defined before any `build` statement
- * references them. Each module that emits build statements has its own
+ * A rule has to be defined before an edge
+ * references it. Each module that emits edges has its own
  * `registerXxxRules()` function. The order of registration doesn't matter
  * (rules are named), but every register call must happen before the first
  * emit call.
@@ -20,32 +20,27 @@
  */
 
 import { registerCodegenRules } from "./codegen.ts";
-import { registerCompileRules, registerDirStamps } from "./compile.ts";
+import { registerCompileRules } from "./compile.ts";
 import type { Config } from "./config.ts";
-import type { Ninja } from "./ninja.ts";
+import type { Graph } from "./graph.ts";
 import { registerRustRules } from "./rust.ts";
 import { registerShimRules } from "./shims.ts";
 import { registerDepRules } from "./source.ts";
 
 /**
- * Register every ninja rule. Call once at the top of configure, before
+ * Register every rule. Call once at the top of configure, before
  * any `emitXxx()` or `resolveXxx()` calls.
  *
- * Safe to call even if some rules go unused for a given config — unused
- * rules in build.ninja are ignored by ninja.
+ * Safe to call even if some rules go unused for a given config.
  */
-export function registerAllRules(n: Ninja, cfg: Config): void {
-  // mkdir_stamp rule + obj/pch dir stamps. Must be first — codegen
-  // registers its own dir stamp using this rule.
-  registerDirStamps(n, cfg);
-
+export function registerAllRules(n: Graph, cfg: Config): void {
   // cxx, cc, pch, link, ar
   registerCompileRules(n, cfg);
 
-  // dep_fetch, dep_fetch_prebuilt, dep_gen, dep_cargo, ...
+  // dep_fetch, dep_fetch_prebuilt, dep_gen, ...
   registerDepRules(n, cfg);
 
-  // codegen, esbuild, bun_install + codegen/stamps dir stamps
+  // codegen, esbuild, bun_install
   registerCodegenRules(n, cfg);
 
   // rust_plan, rust_rustc, rust_build_script

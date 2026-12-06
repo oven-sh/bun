@@ -12,7 +12,7 @@ use crate::load::{
 };
 use crate::module_keys::path_without_form;
 use crate::modules::{ModuleGraph, ModuleRef, SiteAnswer};
-use crate::report::{FunctionSources, ModuleOrigin, ModuleSource, SourceTexts};
+use crate::report::{ModuleOrigin, ModuleSource, SourceTexts};
 use crate::statistics::{Stage, StepClock};
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::erasure::PackedTypeRanges;
@@ -23,7 +23,6 @@ use bun_sema::util::SharedSort;
 use bun_sema_driver::host::to_native;
 use rustc_hash::FxHashMap;
 use std::ops::Range;
-use std::sync::Arc;
 
 pub(super) fn collect_entry_point_paths(
     project: &LoadedProject<'_, '_>,
@@ -343,7 +342,7 @@ fn hold_function_sources(
     projects: &PerProject<ProgramView<'_, '_>>,
     slots: &mut [Slot],
     in_parallel: InParallel<'_>,
-) -> Arc<FunctionSources> {
+) -> Box<[u8]> {
     let mut parts: Vec<Range<usize>> = Vec::with_capacity(slots.len());
     let mut end = 0;
     for slot in &*slots {
@@ -367,14 +366,13 @@ fn hold_function_sources(
             source.remove_types_from(text_of(projects, file), place);
         }
     });
-    let sources = Arc::new(FunctionSources::new(bytes.into_boxed_slice()));
     for (slot, part) in slots.iter_mut().zip(parts) {
         if slot.holds_function_source {
             let source = slot.source.take();
-            slot.source = source.map(|source| source.with_function_source_in(&sources, part));
+            slot.source = source.map(|source| source.with_function_source_at(part));
         }
     }
-    sources
+    bytes.into_boxed_slice()
 }
 
 fn create_module_source(
@@ -421,13 +419,27 @@ pub(super) fn find_origin_and_package(
     file: ProgramFile,
 ) -> (ModuleOrigin, Option<Box<[u8]>>) {
     let origin = find_module_origin(view, file);
-    if origin != ModuleOrigin::Dependency {
+    if origin == ModuleOrigin::Runtime {
         return (origin, None);
     }
-    let path = view.files().module(file.file).file_name();
-    match packages.name_of_package_with(path) {
-        None if !is_loose_in_node_modules(path) => (ModuleOrigin::Program, None),
-        name => (origin, name),
+    let path_of = |file| view.files().module(file).file_name();
+    let path = path_of(file.file);
+    let name = packages.name_of_package_with(path);
+    let is_in_package = match origin {
+        ModuleOrigin::Dependency => name.is_some() || is_loose_in_node_modules(path),
+        // A relative path can lead into `node_modules` too.
+        _ => {
+            let (all, found) = (
+                view.files().entry_points(),
+                view.sources.found_entry_point_count(),
+            );
+            let written = all[..all.len().saturating_sub(found)].iter();
+            name.is_some() && packages.is_installed_apart_from(path, written.map(|&it| path_of(it)))
+        }
+    };
+    match is_in_package {
+        true => (ModuleOrigin::Dependency, name),
+        false => (ModuleOrigin::Program, None),
     }
 }
 

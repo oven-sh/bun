@@ -91,7 +91,7 @@ reference: an `EIdentifier`/`EImportIdentifier` carries a `Ref`, and
 `symbols[ref.inner_index()]` gives the `Symbol { original_name, kind, .. }`.
 So where upstream does `scope_info.get_binding(scope, name)`, the port does a
 direct `Ref` comparison or `symbols[ref]` lookup. The `Builder` carries
-`symbols: &[Symbol]`, `module_scope: &Scope`, and `import_records:
+`symbols: &[Symbol]`, `module_members: &Members`, and `import_records:
 &[ImportRecord]` instead of `scope_info: &ScopeInfo`.
 
 **SourceLocation.** Upstream's HIR `SourceLocation` is `{ start: Position,
@@ -153,8 +153,8 @@ of the source asks `Environment::has_stack()`, and the pipeline asks after each 
 
 The compiler runs **per-function, post-visit** at the `S::Function` /
 `S::Local` / `S::ExportDefault` arms of `visit_stmt.rs` (the same hook sites
-as React Fast Refresh). At that point the visit pass has already consumed all
-`scopes_in_order` entries for the function's interior, every `Ref` is a
+as React Fast Refresh). At that point the visit pass has already opened all
+scopes of the function's interior, every `Ref` is a
 resolved `RefTag::Symbol`, and JSX has been lowered to
 `E::Call { was_jsx_element: true }`. Lowering reads that call shape and
 codegen emits it, so the compiled body needs no further visiting.

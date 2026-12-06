@@ -26,9 +26,7 @@ use {
     bun_core::CStrList,
     bun_jsc::virtual_machine::VirtualMachine,
     bun_ptr::{AliasableBox, CellExt as _},
-    bun_spawn::{
-        EventLoopHandle, ProcessExit, ProcessExitKind, SpawnOptions, SpawnResultExt as _, Stdio,
-    },
+    bun_spawn::{EventLoopHandle, ProcessExit, SpawnOptions, SpawnResultExt as _, Stdio},
     bun_sys::{self, Fd},
 };
 
@@ -187,7 +185,7 @@ fn spawn(vm: &VirtualMachine, stdout_inherit: bool, stderr_inherit: bool) -> Res
     });
     let process = &host.process;
     // SAFETY: `host` owns `process`, whose `Drop` detaches the handler.
-    let handler = unsafe { ProcessExit::new(ProcessExitKind::HostProcess, host.as_ptr()) };
+    let handler = unsafe { ProcessExit::of(host.as_ptr()) };
     process.set_exit_handler(handler);
     match process.watch() {
         Ok(()) => {

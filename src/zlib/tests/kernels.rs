@@ -123,6 +123,7 @@ fn links_have_to_be_reserved_for_the_whole_batch() {
         expects_few_matches: false,
         were_tokens_few: false,
         is_hasty: false,
+        is_dense: false,
         max_distance: 1,
         stamp: 0,
     };

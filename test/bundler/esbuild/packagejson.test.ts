@@ -1335,7 +1335,7 @@ describe("bundler", () => {
     },
     entryPointsRaw: ["pkg"],
     bundleErrors: {
-      "<bun>": [`ModuleNotFound resolving "pkg" (entry point)`],
+      "<bun>": [`Could not find the entry point "pkg"`],
     },
   });
   itBundled("packagejson/ExportsEntryPointModuleOverMain", {

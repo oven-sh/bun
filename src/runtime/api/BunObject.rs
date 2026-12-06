@@ -70,7 +70,7 @@ use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
 use bun_paths::MAX_PATH_BYTES;
 use bun_shell_parser::braces as Braces;
 use bun_sys::{self as sys, Fd};
-use bun_zlib::{Inflater, deflate, inflate};
+use bun_zlib::{GZIP_ID, Inflater, deflate, inflate};
 
 use crate::node;
 use bun_collections::index_sort;
@@ -692,7 +692,7 @@ pub(crate) fn open_in_editor<'a>(
         }
 
         if let Err(err) = editor.open(&edit.path, path, options.line, options.column) {
-            return Err(heap.error(format_args!("Opening editor failed {}", err.name())));
+            return Err(heap.error(format_args!("Failed to open the editor: {}", err.name())));
         }
 
         Ok(())
@@ -1005,7 +1005,6 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
         crate::server::server_config::FromJSOptions {
             allow_bake_config: bun_core::FeatureFlags::bake(),
             may_start_development_server: true,
-            is_fetch_required: true,
             previous_fetch: false,
             previous_routes: false,
         },
@@ -1047,7 +1046,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
                     ($T:ty) => {{
                         // SAFETY: tag was matched; ptr was inserted as `*mut $T` below.
                         let server: &$T = unsafe { &*entry.ptr.cast::<$T>() };
-                        server.on_reload_from_zig(&mut config, global_object);
+                        server.apply_reload(&mut config, global_object)?;
                         // Its handlers are the calling script's now, and so is the server: it goes
                         // with that script's context, not with the one that first listened.
                         server.abort_handle.leave();
@@ -1169,10 +1168,10 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
         }};
     }
 
-    // Monomorphized over (has_ssl_config, development), expanded here.
-    let has_ssl_config = config.ssl_config.is_some();
+    // Monomorphized over (development, tls), expanded here.
+    let tls = config.tls.is_on();
     let development = config.is_development();
-    match (development, has_ssl_config) {
+    match (development, tls) {
         (true, true) => bun_removable_features::removable_body!(TlsSockets, Abort, {
             serve_with!(
                 crate::api::DebugHTTPSServer,
@@ -1678,7 +1677,18 @@ pub(crate) mod JSZlib {
         let status = inflate::reserve_for(compressed, is_gzip, &mut out.0, max_output)
             .and_then(|()| Inflater::from_zlib_window_bits(window_bits))
             .and_then(|mut inflater| {
-                inflater.inflate_to_vec(&mut { compressed }, &mut out.0, max_output)
+                let mut rest = compressed;
+                loop {
+                    let room = max_output - out.0.len();
+                    let status = inflater.inflate_to_vec(&mut rest, &mut out.0, room)?;
+                    if status != inflate::Status::StreamEnd
+                        || inflater.container() != inflate::Container::Gzip
+                        || !rest.starts_with(&GZIP_ID)
+                    {
+                        break Ok(status);
+                    }
+                    inflater.reset();
+                }
             })
             .map_err(|err| zlib_error(heap, err))?;
         match status {
@@ -1962,7 +1972,6 @@ pub(crate) mod JSZstd {
 // LazyProperty initializers for stdin/stderr/stdout
 mod stdio_stores {
     use super::*;
-    use crate::node::types::PathOrFileDescriptor;
     use crate::webcore::blob::store::{Data, File as FileStore};
     use crate::webcore::blob::{Blob, BlobExt as _, Store};
     use bun_ptr::RefPtr;
@@ -1980,12 +1989,7 @@ mod stdio_stores {
             Err(_) => 0,
         };
         RefPtr::new(Store::new(
-            Data::File(FileStore {
-                pathlike: PathOrFileDescriptor::Fd(fd),
-                is_atty: Some(is_atty),
-                mode,
-                ..Default::default()
-            }),
+            Data::File(FileStore::init_stdio(fd, is_atty, mode)),
             bun_http_types::MimeType::NONE,
         ))
     }

@@ -306,6 +306,8 @@ runProbe(async () => {
           connection.send(request);
           const response = await readOrGiveUp(connection);
           log("response:", formatResponse(response));
+          // Either end can be the first to close.
+          if (response.startsWith("closed")) await untilDestroyed(lastSocket());
           noteAfterResponse();
           if (response.startsWith("closed") || response === "no response") break;
         }

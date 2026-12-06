@@ -417,7 +417,7 @@ impl Image {
         let (width, height, opt) = (width.to_js(), height.to_js(), options.to_js());
         if !width.is_number() {
             return Err(
-                global.throw_invalid_arguments(format_args!("resize(width, height?, options?)"))
+                global.throw_invalid_arguments(format_args!("image.resize() expects a width in pixels as its first argument: resize(width, height?, options?)"))
             );
         }
         // 0x3FFF² is the max_pixels default; capping each side at 0x3FFFF (≈262k)

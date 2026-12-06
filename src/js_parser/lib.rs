@@ -10,6 +10,8 @@ pub mod function_identities;
 pub use error::Error;
 pub use error::Result as CrateResult;
 
+pub enum LinkedSignatures {}
+
 // ─── module layout (see docs/REFACTOR_BUN_AST.md) ───────────────────────────
 pub mod parser;
 // Re-export parser-helper types at crate root so p.rs can `use crate::{...}`.
@@ -35,8 +37,7 @@ pub use parse::parse_entry::{
 // The part of macros that needs no JSC. The rest is in `bun_js_parser_jsc::Macro`.
 #[allow(non_snake_case)]
 pub mod Macro {
-    use bun_collections::{ArrayHashMap, StringArrayHashMap};
-    use core::cell::RefCell;
+    use bun_collections::StringArrayHashMap;
 
     pub const NAMESPACE: &[u8] = b"macro";
     pub const NAMESPACE_WITH_COLON: &[u8] = b"macro:";
@@ -46,103 +47,44 @@ pub mod Macro {
         str_.starts_with(NAMESPACE_WITH_COLON)
     }
 
-    /// `JSValue` is `#[repr(transparent)] i64` (PORTING.md §JSC types). This
-    /// newtype carries the encoded bits at the lowest tier that needs them so
-    /// `Transpiler::ParseOptions.macro_js_ctx` and `MacroContext.javascript_object`
-    /// share one canonical type without `bun_js_parser` / `bun_bundler` taking a
-    /// `bun_jsc` dep. Higher tiers convert with `JSValue(ctx.0)` / `MacroJSCtx(v.0)`.
-    #[repr(transparent)]
-    #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-    pub struct MacroJSCtx(pub i64);
-    impl MacroJSCtx {
-        /// Spec `default_macro_js_value` = `JSValue.zero`.
-        pub const ZERO: Self = MacroJSCtx(0);
-    }
-    impl Default for MacroJSCtx {
-        #[inline]
-        fn default() -> Self {
-            Self::ZERO
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    pub enum MacroLoadState {
-        /// The load failed or has not finished.
-        Disabled,
-        Loaded,
-    }
-
-    /// Keyed by `MacroEntryPoint::generate_id`. A macro can start a nested parse that uses the same table.
-    #[derive(Default)]
-    pub struct MacroLoadStates(RefCell<ArrayHashMap<i32, MacroLoadState>>);
-    impl MacroLoadStates {
-        pub fn get(&self, id: i32) -> Option<MacroLoadState> {
-            self.0.borrow().get(&id).copied()
-        }
-
-        pub fn set(&self, id: i32, state: MacroLoadState) {
-            self.0.borrow_mut().insert(id, state);
-        }
-
-        pub fn clear(&self) {
-            self.0.borrow_mut().clear();
-        }
-
-        pub fn replace(&self, states: Self) -> Self {
-            self.0.swap(&states.0);
-            states
-        }
-    }
-
     #[derive(Clone, Copy)]
     pub struct MacroContext<'a> {
         /// A `bun_bundler::Transpiler`, which this crate cannot name.
         transpiler: *mut (),
-        pub macro_load_states: &'a MacroLoadStates,
-        /// Encoded `JSC.JSValue` (the caller-supplied macro JS context).
-        /// `bun_js_parser_jsc` reinterprets the bits as a `JSValue`.
-        pub javascript_object: MacroJSCtx,
+        /// Where the resolver of `transpiler` reports to while it looks for the macro.
+        pub resolver_log: &'a bun_ast::Log,
+        /// A structured clone, for every call.
+        pub last_argument: Option<&'a [u8]>,
     }
 
-    // Defined `#[no_mangle]` in `bun_js_parser_jsc::Macro`.
-    unsafe extern "Rust" {
-        safe fn __bun_macro_context_call(
+    // Defined in `bun_js_parser_jsc::Macro`.
+    bun_core::declare_linked! {
+        fn __bun_macro_context_call(
             ctx: MacroContext<'_>,
             arena: &bun_alloc::Arena,
             import_record_path: &[u8],
             source_dir: &[u8],
-            log: &mut bun_ast::Log,
+            log: &bun_ast::Log,
             source: &bun_ast::Source,
             import_range: bun_ast::Range,
             caller: bun_ast::Expr,
             function_name: &[u8],
         ) -> Result<bun_ast::Expr, crate::Error>;
-        // See [`collect_vm_garbage`] for the call-site contract.
-        safe fn __bun_macro_collect_vm_garbage();
     }
 
-    /// Sweep this thread's bundler-macro VM so JS-wrapper-owned native boxes
-    /// (e.g. a `new Bun.Transpiler()` constructed inside a macro body) are
-    /// finalized before the worker thread's TLS root vanishes. Only call from
-    /// `bun_bundler::ThreadPool::Worker::drop`, not inside JS execution or a
-    /// GC sweep, where re-entering `run_gc(true)` is unsound.
-    #[inline]
-    pub fn collect_vm_garbage() {
-        __bun_macro_collect_vm_garbage();
-    }
     impl<'a> MacroContext<'a> {
         /// # Safety
         /// `transpiler` is a `bun_bundler::Transpiler` that is live for `'a`, and nothing else
         /// uses its resolver, or writes to its options, at the time the parser calls a macro.
         pub unsafe fn new(
             transpiler: *mut (),
-            macro_load_states: &'a MacroLoadStates,
-            javascript_object: MacroJSCtx,
+            resolver_log: &'a bun_ast::Log,
+            last_argument: Option<&'a [u8]>,
         ) -> Self {
             Self {
                 transpiler,
-                macro_load_states,
-                javascript_object,
+                resolver_log,
+                last_argument,
             }
         }
 
@@ -154,10 +96,10 @@ pub mod Macro {
         #[inline]
         pub(crate) fn call(
             self,
-            arena: &'a bun_alloc::Arena,
+            arena: &bun_alloc::Arena,
             import_record_path: &[u8],
             source_dir: &[u8],
-            log: &mut bun_ast::Log,
+            log: &bun_ast::Log,
             source: &bun_ast::Source,
             import_range: bun_ast::Range,
             caller: bun_ast::Expr,
@@ -209,7 +151,7 @@ pub enum AlreadyBundled {
 
 /// `impl EqlParser for P` — moved out of `bun_ast::expr` (next to `P`).
 impl<'a, const IS_TS: bool, const SCAN: bool> bun_ast::expr::EqlParser
-    for crate::p::P<'a, IS_TS, SCAN>
+    for crate::p::P<'a, '_, IS_TS, SCAN>
 {
     #[inline]
     fn arena(&self) -> &bun_alloc::Arena {
@@ -700,8 +642,7 @@ pub mod renamer {
             symbols[ref_.inner_index() as usize].nested_scope_slot = VALID_SLOT;
         }
 
-        for child in module_scope.children.slice() {
-            // `StoreRef<Scope>: Deref<Target = Scope>` — safe arena-backed deref.
+        for child in module_scope.children() {
             slot_counts.union_max(assign_nested_scope_slots_helper(
                 &mut sorted_members,
                 child,
@@ -772,8 +713,7 @@ pub mod renamer {
 
         // Assign slots for the symbols of child scopes
         let mut slot_counts = slot;
-        for child in scope.children.slice() {
-            // `StoreRef<Scope>: Deref<Target = Scope>` — safe arena-backed deref.
+        for child in scope.children() {
             slot_counts.union_max(assign_nested_scope_slots_helper(
                 sorted_members,
                 child,

@@ -1,14 +1,13 @@
-use crate::shell::builtin::{Builtin, IoKind};
+use crate::shell::builtin::{Arg, Builtin, IoKind};
 use crate::shell::interpreter::{Interpreter, NodeId};
 use crate::shell::yield_::Yield;
 
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
-    let mut args = Builtin::of(interp, cmd).args();
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, mut args: &[Arg]) -> Yield {
     let mut newline = true;
     let mut escape_sequences = false;
     // An argument with any other character in it is text.
     while let [arg, rest @ ..] = args
-        && let [b'-', flags @ ..] = arg.get()
+        && let [b'-', flags @ ..] = &arg[..]
         && !flags.is_empty()
         && flags.iter().all(|c| matches!(c, b'n' | b'e' | b'E'))
     {

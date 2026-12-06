@@ -72,16 +72,13 @@ impl ShellErr {
         match self {
             ShellErr::Sys(err) => {
                 bun_core::pretty_errorln!(
-                    "<r><red>error<r>: Failed due to error: <b>bunsh: {}: {}<r>",
+                    "<r><red>error<r>: <b>bunsh: {}: {}<r>",
                     err.message,
                     err.path
                 );
             }
             ShellErr::Custom(custom) => {
-                bun_core::pretty_errorln!(
-                    "<r><red>error<r>: Failed due to error: <b>{}<r>",
-                    bstr::BStr::new(&*custom)
-                );
+                bun_core::pretty_errorln!("<r><red>error<r>: <b>{}<r>", bstr::BStr::new(&*custom));
             }
         }
         bun_core::Global::exit(1)
@@ -276,7 +273,9 @@ pub(crate) fn shell_cmd_from_js(
             let template_value = match template_args.next()? {
                 Some(v) => v,
                 None => {
-                    return Err(global.throw(format_args!("Shell script is missing JSValue arg")));
+                    return Err(global.throw(format_args!(
+                        "Shell script template has fewer values than placeholders"
+                    )));
                 }
             };
             // Note: builder holds &mut out_script/jsstrings; NLL releases the
@@ -703,13 +702,16 @@ pub(crate) mod testing_apis {
             if strings::is_all_ascii(&script[..]) {
                 let mut lexer = LexerAscii::new(&arena, &script[..], &jsstrings[..], jsobjs_len);
                 if let Err(err) = lexer.lex() {
-                    return Err(global.throw_error(crate::Error::from(err), "failed to lex shell"));
+                    return Err(global
+                        .throw_error(crate::Error::from(err), "Failed to parse the shell script"));
                 }
                 break 'brk lexer.get_result();
             }
             let mut lexer = LexerUnicode::new(&arena, &script[..], &jsstrings[..], jsobjs_len);
             if let Err(err) = lexer.lex() {
-                return Err(global.throw_error(crate::Error::from(err), "failed to lex shell"));
+                return Err(
+                    global.throw_error(crate::Error::from(err), "Failed to parse the shell script")
+                );
             }
             lexer.get_result()
         };
@@ -786,12 +788,10 @@ pub(crate) mod testing_apis {
                     return Err(global.throw(format_args!("{}", bstr::BStr::new(errstr))));
                 }
 
-                return Err(global.throw_error(err, "failed to lex/parse shell"));
+                return Err(global.throw_error(err, "Failed to parse the shell script"));
             }
         };
 
-        // `crate::shell::ast::Script` is a `'static`-erased alias of
-        // `bun_shell_parser::ast::Script`, so it formats directly.
         Ok(format!(
             "{}",
             bun_shell_parser::json_fmt::script_json_fmt(&script_ast)

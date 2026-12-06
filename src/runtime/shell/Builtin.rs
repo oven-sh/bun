@@ -1,9 +1,7 @@
 //! A builtin command runs inside a `Cmd` state node and is reached through that node's `NodeId`.
 
 use bstr::BStr;
-use bun_collections::VecExt;
 use bun_jsc::PinnedArrayBuffer;
-use bun_ptr::BackRef;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 use std::rc::Rc;
@@ -16,20 +14,21 @@ use crate::shell::builtins::{
     basename, cat, cd, cp, dirname, echo, exit, export, ls, mkdir, mv, pwd, rm, seq, touch, which,
     yes,
 };
-use crate::shell::interpreter::{Interpreter, NodeId, is_pollable_from_mode, shell_openat};
-use crate::shell::io::{InKind, OutFd, OutKind};
+use crate::shell::interpreter::{
+    EnvId, Interpreter, NodeId, ShellExecEnv, ShellInterpreter, is_pollable_from_mode, shell_openat,
+};
+use crate::shell::io::{InKind, OutKind};
 use crate::shell::io_reader::IOReader;
 use crate::shell::io_writer::{self, IOWriter};
-use crate::shell::states::cmd::{Cmd, CmdState, Exec};
+use crate::shell::states::cmd::{Cmd, CmdState, Exec, JsRedirect};
 use crate::shell::yield_::Yield;
 
-/// Points into the `args` of the Cmd, which outlive the builtin.
-pub(crate) type Arg = BackRef<[u8]>;
+pub(crate) type Arg = Vec<u8>;
+/// Arguments not yet processed.
+pub(crate) type Args = std::vec::IntoIter<Arg>;
 
 pub(crate) struct Builtin {
     kind: Kind,
-    /// argv[1..]
-    args: Vec<Arg>,
     pub(crate) stdin: BuiltinInput,
     stdout: BuiltinIO,
     stderr: BuiltinIO,
@@ -50,7 +49,7 @@ pub(crate) enum State {
     Cat(cat::Cat),
     Mv(mv::Mv),
     Which {
-        next: usize,
+        args: Args,
         missing: bool,
     },
     /// Stdout is an fd. The line, tiled out to ~BUFSIZ.
@@ -76,16 +75,21 @@ macro_rules! shell_builtins {
         }
 
         impl Builtin {
-            pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
-                match Self::of(interp, cmd).kind { $( Kind::$kind => $start(interp, cmd), )* }
+            pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId) -> Yield {
+                let args = &mut core::mem::take(&mut interp.as_cmd_mut(cmd).args);
+                args.remove(0);
+                for arg in args.iter_mut() {
+                    arg.truncate(bun_core::ffi::slice_to_nul(arg).len());
+                }
+                match Self::of(interp, cmd).kind { $( Kind::$kind => $start(interp, cmd, args), )* }
             }
         }
     };
 }
 
 shell_builtins! {
-    True     "true"     |interp, cmd| Builtin::done(interp, cmd, 0),
-    False    "false"    |interp, cmd| Builtin::done(interp, cmd, 1),
+    True     "true"     |interp, cmd, _| Builtin::done(interp, cmd, 0),
+    False    "false"    |interp, cmd, _| Builtin::done(interp, cmd, 1),
     Pwd      "pwd"      pwd::start,
     Exit     "exit"     exit::start,
     Basename "basename" basename::start,
@@ -169,15 +173,14 @@ pub(crate) enum IoKind {
 
 /// One output stream of a builtin (stdout or stderr).
 enum BuiltinIO {
-    Fd(OutFd),
+    Fd(Rc<IOWriter>),
     /// Which buffer of the shell env it appends to: `2>&1` aims stderr at stdout's.
-    Buf(IoKind),
+    Buf(EnvId, IoKind),
     ArrayBuf {
         buf: PinnedArrayBuffer,
         i: u32,
     },
     Blob(Rc<BuiltinBlob>),
-    Ignore,
 }
 
 /// Input stream of a builtin.
@@ -194,14 +197,13 @@ pub(crate) struct BuiltinBlob {
 }
 
 impl BuiltinIO {
-    /// From the Cmd's IO::OutKind. `Rc::clone` (via `OutFd: Clone`) bumps
+    /// From the Cmd's IO::OutKind. `Rc::clone` bumps
     /// the `IOWriter` refcount; `Drop` decrements it symmetrically. `target`
     /// is the shell-env bytelist this stream flushes to (Stdout or Stderr).
     fn from_out_kind(ok: &OutKind, target: IoKind) -> BuiltinIO {
         match ok {
-            OutKind::Fd(fd) => BuiltinIO::Fd(fd.clone()),
-            OutKind::Pipe => BuiltinIO::Buf(target),
-            OutKind::Ignore => BuiltinIO::Ignore,
+            OutKind::Fd(fd) => BuiltinIO::Fd(Rc::clone(fd)),
+            OutKind::Pipe(env) => BuiltinIO::Buf(*env, target),
         }
     }
 
@@ -212,9 +214,8 @@ impl BuiltinIO {
     /// buffer; that aliasing is the carried `IoKind`.
     fn dup_ref(&self) -> BuiltinIO {
         match self {
-            BuiltinIO::Fd(fd) => BuiltinIO::Fd(fd.clone()),
-            BuiltinIO::Buf(target) => BuiltinIO::Buf(*target),
-            BuiltinIO::Ignore => BuiltinIO::Ignore,
+            BuiltinIO::Fd(fd) => BuiltinIO::Fd(Rc::clone(fd)),
+            BuiltinIO::Buf(env, target) => BuiltinIO::Buf(*env, *target),
             BuiltinIO::Blob(b) => BuiltinIO::Blob(Rc::clone(b)),
             BuiltinIO::ArrayBuf { .. } => {
                 unreachable!("duplicate_out precedes jsbuf redirects")
@@ -229,16 +230,14 @@ pub(crate) enum Sink<'a> {
     Memory(MemorySink<'a>),
 }
 
-/// A write can complete, and free the builtin, before it returns: set the state first.
 pub(crate) struct FdSink<'a> {
-    writer: &'a IOWriter,
-    captured: Option<*mut Vec<u8>>,
+    writer: &'a Rc<IOWriter>,
     child: io_writer::ChildPtr,
 }
 
 impl FdSink<'_> {
     pub(crate) fn enqueue(self, buf: &[u8]) -> Yield {
-        self.writer.enqueue(self.child, self.captured, buf)
+        self.writer.enqueue(self.child, buf)
     }
 
     pub(crate) fn cancel_queued(self) {
@@ -249,7 +248,7 @@ impl FdSink<'_> {
 pub(crate) struct MemorySink<'a>(Memory<'a>);
 
 enum Memory<'a> {
-    Captured(*mut Vec<u8>),
+    Captured(&'a mut Vec<u8>),
     ArrayBuf {
         buf: &'a mut PinnedArrayBuffer,
         i: &'a mut u32,
@@ -261,8 +260,7 @@ impl MemorySink<'_> {
     /// `ENOSPC` once an ArrayBuffer is full.
     pub(crate) fn write(self, bytes: &[u8]) -> bun_sys::Result<()> {
         match self.0 {
-            // SAFETY: a buffer of the Cmd's env or of an ancestor, which outlive the builtin. Single-threaded.
-            Memory::Captured(captured) => unsafe { (*captured).append_slice(bytes) },
+            Memory::Captured(captured) => captured.extend_from_slice(bytes),
             Memory::ArrayBuf { buf, i } => {
                 // JS can resize the buffer between chunks.
                 let dst = buf.live_slice_mut().get_mut(*i as usize..);
@@ -285,22 +283,16 @@ impl BuiltinInput {
         match ik {
             // `Rc::clone` bumps the IOReader refcount.
             InKind::Fd(r) => BuiltinInput::Fd(Rc::clone(r)),
-            InKind::Ignore => BuiltinInput::Ignore,
         }
     }
 }
 
+/// The leading arguments that start with `-`, and the operands.
+pub(crate) fn split_flags(args: &[Arg]) -> (&[Arg], &[Arg]) {
+    args.split_at(args.iter().take_while(|arg| arg.starts_with(b"-")).count())
+}
+
 impl Builtin {
-    pub(crate) fn args(&self) -> &[Arg] {
-        &self.args
-    }
-
-    /// The leading arguments that start with `-`, and the operands.
-    pub(crate) fn split_flags(&self) -> (&[Arg], &[Arg]) {
-        let flags = self.args.iter().take_while(|arg| arg.starts_with(b"-"));
-        self.args.split_at(flags.count())
-    }
-
     /// `PinnedArrayBuffer::drop`'s unpin would write to a `JSC::ArrayBuffer`
     /// impl the heap sweep already deleted; see
     /// `ShellSubprocess::defuse_array_buffer_unpins`. VM-shutdown finalizer
@@ -320,15 +312,12 @@ impl Builtin {
     /// Construct a `Builtin` for `kind`, install it into the owning Cmd's
     /// `exec` slot, then wire up file/jsbuf/`2>&1` redirections. Returns
     /// `None` (meaning: caller should now call `Builtin::start`). A
-    /// `Some(yield)` return means setup wrote a failing error (or threw) and
+    /// `Some(yield)` return means setup wrote a failing error (or has a JS redirect to apply) and
     /// the caller should propagate that yield instead.
-    pub(crate) fn init(interp: &Interpreter, cmd: NodeId, kind: Kind) -> Option<Yield> {
+    pub(crate) fn init(interp: &mut Interpreter, cmd: NodeId, kind: Kind) -> Option<Yield> {
         let me = interp.as_cmd(cmd);
-        let args = me.args.iter().skip(1);
-        let args = args.map(|arg| BackRef::new(bun_core::ffi::slice_to_nul(arg)));
         let builtin = Box::new(Builtin {
             kind,
-            args: args.collect(),
             stdin: BuiltinInput::from_in_kind(&me.io.stdin),
             stdout: BuiltinIO::from_out_kind(&me.io.stdout, IoKind::Stdout),
             stderr: BuiltinIO::from_out_kind(&me.io.stderr, IoKind::Stderr),
@@ -341,11 +330,10 @@ impl Builtin {
         Self::init_redirections(interp, cmd, kind)
     }
 
-    /// Opens redirect files / wires ArrayBuffer & Blob targets / handles
+    /// Opens redirect files / handles
     /// `2>&1` (`duplicate_out`).
-    fn init_redirections(interp: &Interpreter, cmd: NodeId, kind: Kind) -> Option<Yield> {
-        // `node` points into the AST arena which outlives every state node (see Cmd::next).
-        let node: &ast::Cmd = &*interp.as_cmd(cmd).node;
+    fn init_redirections(interp: &mut Interpreter, cmd: NodeId, kind: Kind) -> Option<Yield> {
+        let node = interp.as_cmd(cmd).node;
         let redirect = node.redirect;
 
         match &node.redirect_file {
@@ -368,7 +356,6 @@ impl Builtin {
                 let path: &bun_core::ZStr = &bun_core::ZBox::from_bytes(&raw[..raw.len() - 1]);
                 let perm: bun_sys::Mode = 0o666;
                 let cwd_fd = Self::cwd(interp, cmd);
-                let evtloop = interp.event_loop;
 
                 let mut pollable = false;
                 let mut is_socket = false;
@@ -435,8 +422,7 @@ impl Builtin {
                 };
 
                 if redirect.stdin() {
-                    let r = IOReader::init_exclusive(redirfd, evtloop);
-                    r.set_interp(interp);
+                    let r = interp.init_exclusive_reader(redirfd);
                     Self::of_mut(interp, cmd).stdin = BuiltinInput::Fd(r);
                     return None;
                 }
@@ -446,7 +432,7 @@ impl Builtin {
                 // takes the pollable path.
                 #[cfg(windows)]
                 let pollable = !bun_sys::windows::is_disk_file(redirfd.fd());
-                let redirect_writer = IOWriter::init(
+                let redirect_writer = interp.init_writer(
                     redirfd,
                     io_writer::Flags {
                         pollable,
@@ -456,125 +442,17 @@ impl Builtin {
                         is_socket,
                         ..Default::default()
                     },
-                    evtloop,
                 );
-                redirect_writer.set_interp(interp);
 
                 if redirect.stdout() {
-                    let me = Self::of_mut(interp, cmd);
-                    me.stdout = BuiltinIO::Fd(OutFd {
-                        writer: Rc::clone(&redirect_writer),
-                        captured: None,
-                    });
+                    Self::of_mut(interp, cmd).stdout = BuiltinIO::Fd(Rc::clone(&redirect_writer));
                 }
                 if redirect.stderr() {
-                    let me = Self::of_mut(interp, cmd);
-                    me.stderr = BuiltinIO::Fd(OutFd {
-                        writer: redirect_writer,
-                        captured: None,
-                    });
+                    Self::of_mut(interp, cmd).stderr = BuiltinIO::Fd(redirect_writer);
                 }
             }
             Some(ast::Redirect::JsBuf(jsbuf)) => {
-                // ── JS object redirect (`> ${arraybuf}` / `> ${blob}`).
-                let Some(global) = interp.global_this_ref() else {
-                    interp.throw(crate::shell::ShellErr::Custom(
-                        b"Invalid JS object reference in shell"
-                            .to_vec()
-                            .into_boxed_slice(),
-                    ));
-                    return Some(Yield::Failed(cmd));
-                };
-                let Ok(jsval) = interp.jsobj(global, jsbuf.idx) else {
-                    return Some(Yield::Failed(cmd));
-                };
-
-                if jsval.js_type().is_array_buffer_like() {
-                    // Each slot gets its own pin + GC root; `None` has thrown OOM.
-                    let root = || {
-                        let buf = PinnedArrayBuffer::root(global, jsval);
-                        if buf.is_none() {
-                            let _ = global.throw_out_of_memory();
-                        }
-                        buf
-                    };
-                    let me = Self::of_mut(interp, cmd);
-                    if redirect.stdin() {
-                        let Some(buf) = root() else {
-                            return Some(Yield::Failed(cmd));
-                        };
-                        me.stdin = BuiltinInput::ArrayBuf { buf };
-                    }
-                    if redirect.stdout() {
-                        let Some(buf) = root() else {
-                            return Some(Yield::Failed(cmd));
-                        };
-                        me.stdout = BuiltinIO::ArrayBuf { buf, i: 0 };
-                    }
-                    if redirect.stderr() {
-                        let Some(buf) = root() else {
-                            return Some(Yield::Failed(cmd));
-                        };
-                        me.stderr = BuiltinIO::ArrayBuf { buf, i: 0 };
-                    }
-                } else if let Some(body) =
-                    crate::webcore::body::Value::from_request_or_response(jsval)
-                {
-                    // SAFETY: returned a live JSC-owned `*mut Value` borrowed
-                    // from a Response/Request wrapper.
-                    let body = unsafe { &mut *body };
-                    let is_file_blob = matches!(body, crate::webcore::body::Value::Blob(b)
-                        if !b.needs_to_read_file());
-                    if (redirect.stdout() || redirect.stderr()) && !is_file_blob {
-                        let _ = global.throw(format_args!(
-                            "Cannot redirect stdout/stderr to an immutable blob. Expected a file"
-                        ));
-                        return Some(Yield::Failed(cmd));
-                    }
-                    let original_blob = body.use_();
-                    if !redirect.stdin() && !redirect.stdout() && !redirect.stderr() {
-                        drop(original_blob);
-                        return None;
-                    }
-                    let blob = Rc::new(BuiltinBlob {
-                        blob: original_blob.dupe(),
-                    });
-                    drop(original_blob);
-                    let me = Self::of_mut(interp, cmd);
-                    if redirect.stdin() {
-                        me.stdin = BuiltinInput::Blob(Rc::clone(&blob));
-                    }
-                    if redirect.stdout() {
-                        me.stdout = BuiltinIO::Blob(Rc::clone(&blob));
-                    }
-                    if redirect.stderr() {
-                        me.stderr = BuiltinIO::Blob(blob);
-                    }
-                } else if let Some(blob_ref) = jsval.as_class_ref::<crate::webcore::Blob>() {
-                    if (redirect.stdout() || redirect.stderr()) && !blob_ref.needs_to_read_file() {
-                        let _ = global.throw(format_args!(
-                            "Cannot redirect stdout/stderr to an immutable blob. Expected a file"
-                        ));
-                        return Some(Yield::Failed(cmd));
-                    }
-                    let theblob = Rc::new(BuiltinBlob {
-                        blob: blob_ref.dupe(),
-                    });
-                    let me = Self::of_mut(interp, cmd);
-                    if redirect.stdin() {
-                        me.stdin = BuiltinInput::Blob(theblob);
-                    } else if redirect.stdout() {
-                        me.stdout = BuiltinIO::Blob(theblob);
-                    } else if redirect.stderr() {
-                        me.stderr = BuiltinIO::Blob(theblob);
-                    }
-                } else {
-                    let _ = global.throw(format_args!(
-                        "Unknown JS value used in shell: {}",
-                        jsval.fmt_string(global)
-                    ));
-                    return Some(Yield::Failed(cmd));
-                }
+                return Some(Yield::BuiltinJsRedirect(cmd, (redirect, *jsbuf)));
             }
             None if redirect.duplicate_out() => {
                 // `2>&1` (stderr=true,dup_out=true) → stderr := stdout
@@ -593,13 +471,91 @@ impl Builtin {
         None
     }
 
+    /// JS object redirect (`> ${arraybuf}` / `> ${blob}`).
+    pub(crate) fn init_js_redirect(
+        interp: &ShellInterpreter,
+        cmd: NodeId,
+        (redirect, jsbuf): JsRedirect,
+    ) -> crate::jsc::JsResult<()> {
+        let Some(global) = interp.global_this_ref() else {
+            let message = b"Invalid JS object reference in shell";
+            crate::shell::ShellErr::Custom(message[..].into()).throw_mini();
+        };
+        let jsval = interp.jsobj(global, jsbuf.idx)?;
+        let set_stdin = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stdin = it);
+        let set_stdout = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stdout = it);
+        let set_stderr = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stderr = it);
+
+        if jsval.js_type().is_array_buffer_like() {
+            // Each slot gets its own pin + GC root.
+            let root = || {
+                PinnedArrayBuffer::root(global, jsval).ok_or_else(|| global.throw_out_of_memory())
+            };
+            if redirect.stdin() {
+                set_stdin(BuiltinInput::ArrayBuf { buf: root()? });
+            }
+            if redirect.stdout() {
+                set_stdout(BuiltinIO::ArrayBuf { buf: root()?, i: 0 });
+            }
+            if redirect.stderr() {
+                set_stderr(BuiltinIO::ArrayBuf { buf: root()?, i: 0 });
+            }
+        } else if let Some(body) = crate::webcore::body::Value::from_request_or_response(jsval) {
+            // SAFETY: returned a live JSC-owned `*mut Value` borrowed
+            // from a Response/Request wrapper.
+            let body = unsafe { &mut *body };
+            let is_file_blob = matches!(body, crate::webcore::body::Value::Blob(b)
+                if !b.needs_to_read_file());
+            if (redirect.stdout() || redirect.stderr()) && !is_file_blob {
+                return Err(global.throw(format_args!(
+                    "Cannot redirect stdout/stderr to an immutable blob. Expected a file"
+                )));
+            }
+            let original_blob = body.use_();
+            let blob = Rc::new(BuiltinBlob {
+                blob: original_blob.dupe(),
+            });
+            drop(original_blob);
+            if redirect.stdin() {
+                set_stdin(BuiltinInput::Blob(Rc::clone(&blob)));
+            }
+            if redirect.stdout() {
+                set_stdout(BuiltinIO::Blob(Rc::clone(&blob)));
+            }
+            if redirect.stderr() {
+                set_stderr(BuiltinIO::Blob(blob));
+            }
+        } else if let Some(blob_ref) = jsval.as_class_ref::<crate::webcore::Blob>() {
+            if (redirect.stdout() || redirect.stderr()) && !blob_ref.needs_to_read_file() {
+                return Err(global.throw(format_args!(
+                    "Cannot redirect stdout/stderr to an immutable blob. Expected a file"
+                )));
+            }
+            let theblob = Rc::new(BuiltinBlob {
+                blob: blob_ref.dupe(),
+            });
+            if redirect.stdin() {
+                set_stdin(BuiltinInput::Blob(theblob));
+            } else if redirect.stdout() {
+                set_stdout(BuiltinIO::Blob(theblob));
+            } else if redirect.stderr() {
+                set_stderr(BuiltinIO::Blob(theblob));
+            }
+        } else {
+            return Err(global.throw(format_args!(
+                "Unknown JS value used in shell: {}",
+                jsval.fmt_string(global)
+            )));
+        }
+
+        Ok(())
+    }
+
     /// Sets the owning Cmd's state to
     /// `WaitingWriteErr` and writes to the *Cmd's* `io.stderr` (not the
-    /// builtin's, which may already have been redirected). Hoisted here
-    /// because `init_redirections` and `Cmd::transition_to_exec` (the
-    /// "command not found" / spawn-error paths) are the only callers.
+    /// builtin's, which may already have been redirected).
     pub(crate) fn cmd_write_failing_error(
-        interp: &Interpreter,
+        interp: &mut Interpreter,
         cmd: NodeId,
         args: core::fmt::Arguments<'_>,
     ) -> Yield {
@@ -610,21 +566,18 @@ impl Builtin {
         if let OutKind::Fd(fd) = &me.io.stderr {
             me.state = CmdState::WaitingWriteErr;
             let child = io_writer::ChildPtr::new(cmd, io_writer::WriterTag::Cmd);
-            return fd.writer.enqueue(child, fd.captured, &buf);
+            return fd.enqueue(child, &buf);
         }
         // No-IO path: append to the shell env's captured stderr and finish
         // synchronously with exit 1 (Cmd::on_io_writer_chunk's behaviour).
-        if let OutKind::Pipe = &interp.as_cmd(cmd).io.stderr {
-            // SAFETY: single trampoline frame; no other borrow of the env's
-            // (or its parent's) stderr buffer is live.
-            let stderr = unsafe { interp.as_cmd_mut(cmd).shell.buffered_stderr_mut() };
-            stderr.append_slice(&buf);
+        if let OutKind::Pipe(env) = interp.as_cmd(cmd).io.stderr {
+            interp.envs[env].buffered_stderr.extend_from_slice(&buf);
         }
         let parent = interp.as_cmd(cmd).base.parent;
         interp.child_done(parent, cmd, 1)
     }
 
-    pub(crate) fn done(interp: &Interpreter, cmd: NodeId, exit_code: ExitCode) -> Yield {
+    pub(crate) fn done(interp: &mut Interpreter, cmd: NodeId, exit_code: ExitCode) -> Yield {
         Cmd::on_exec_done(interp, cmd, exit_code)
     }
 
@@ -640,7 +593,7 @@ impl Builtin {
 
     #[inline]
     #[track_caller]
-    pub(crate) fn of_mut<'a>(interp: &'a Interpreter, cmd: NodeId) -> &'a mut Builtin {
+    pub(crate) fn of_mut<'a>(interp: &'a mut Interpreter, cmd: NodeId) -> &'a mut Builtin {
         match &mut interp.as_cmd_mut(cmd).exec {
             Exec::Builtin(b) => b,
             _ => panic!("Cmd {} is not running a builtin", cmd),
@@ -649,11 +602,17 @@ impl Builtin {
 
     /// Shell exec env of the owning Cmd.
     #[inline]
-    pub(crate) fn shell<'a>(
-        interp: &'a Interpreter,
+    pub(crate) fn shell<'s, 'a>(interp: &'s Interpreter<'a>, cmd: NodeId) -> &'s ShellExecEnv<'a> {
+        &interp.envs[interp.as_cmd(cmd).base.shell]
+    }
+
+    #[inline]
+    pub(crate) fn shell_mut<'s, 'a>(
+        interp: &'s mut Interpreter<'a>,
         cmd: NodeId,
-    ) -> &'a crate::shell::interpreter::ShellExecEnv {
-        &interp.as_cmd(cmd).shell
+    ) -> &'s mut ShellExecEnv<'a> {
+        let shell = interp.as_cmd(cmd).base.shell;
+        &mut interp.envs[shell]
     }
 
     /// Cwd fd of the owning Cmd's shell env.
@@ -662,42 +621,44 @@ impl Builtin {
         Self::shell(interp, cmd).cwd_fd.fd()
     }
 
-    pub(crate) fn sink(interp: &Interpreter, cmd: NodeId, to: IoKind) -> Sink<'_> {
-        let me = Self::of_mut(interp, cmd);
+    pub(crate) fn sink_and_state<'a>(
+        interp: &'a mut Interpreter,
+        cmd: NodeId,
+        to: IoKind,
+    ) -> (Sink<'a>, &'a mut State) {
+        let Exec::Builtin(me) = &mut interp.nodes[cmd.idx()].as_cmd_mut().exec else {
+            panic!("Cmd {} is not running a builtin", cmd);
+        };
         let out = match to {
             IoKind::Stdout => &mut me.stdout,
             IoKind::Stderr => &mut me.stderr,
         };
-        Sink::Memory(MemorySink(match out {
-            BuiltinIO::Fd(fd) => {
-                return Sink::Fd(FdSink {
-                    writer: &fd.writer,
-                    captured: fd.captured,
-                    child: io_writer::ChildPtr::new(cmd, io_writer::WriterTag::Builtin),
-                });
+        let memory = match out {
+            BuiltinIO::Fd(writer) => {
+                let child = io_writer::ChildPtr::new(cmd, io_writer::WriterTag::Builtin);
+                return (Sink::Fd(FdSink { writer, child }), &mut me.state);
             }
-            &mut BuiltinIO::Buf(target) => {
-                let shell = &mut interp.as_cmd_mut(cmd).shell;
-                Memory::Captured(match target {
-                    IoKind::Stdout => shell.buffered_stdout(),
-                    IoKind::Stderr => shell.buffered_stderr(),
-                })
-            }
+            &mut BuiltinIO::Buf(env, target) => Memory::Captured(match target {
+                IoKind::Stdout => &mut interp.envs[env].buffered_stdout,
+                IoKind::Stderr => &mut interp.envs[env].buffered_stderr,
+            }),
             BuiltinIO::ArrayBuf { buf, i } => Memory::ArrayBuf { buf, i },
-            BuiltinIO::Blob(_) | BuiltinIO::Ignore => Memory::Discard,
-        }))
+            BuiltinIO::Blob(_) => Memory::Discard,
+        };
+        (Sink::Memory(MemorySink(memory)), &mut me.state)
     }
 
-    /// The last write. It drops the state, which must not own `buf` or what a task still uses.
+    /// Performs the last write. Drops the state, which must not own data that a task still uses.
     pub(crate) fn finish(
-        interp: &Interpreter,
+        interp: &mut Interpreter,
         cmd: NodeId,
         to: IoKind,
         buf: &[u8],
         exit_code: ExitCode,
     ) -> Yield {
-        Self::of_mut(interp, cmd).state = State::Exiting(exit_code);
-        match Self::sink(interp, cmd, to) {
+        let (sink, state) = Self::sink_and_state(interp, cmd, to);
+        *state = State::Exiting(exit_code);
+        match sink {
             Sink::Fd(fd) => fd.enqueue(buf),
             Sink::Memory(memory) => {
                 let _ = memory.write(buf);
@@ -707,16 +668,16 @@ impl Builtin {
     }
 
     /// [`Self::finish`] with `"{kind}: {args}"` on stderr and exit code 1.
-    pub(crate) fn fail(interp: &Interpreter, cmd: NodeId, args: fmt::Arguments<'_>) -> Yield {
+    pub(crate) fn fail(interp: &mut Interpreter, cmd: NodeId, args: fmt::Arguments<'_>) -> Yield {
         let message = Self::of(interp, cmd).kind.message(args);
         Self::finish(interp, cmd, IoKind::Stderr, &message, 1)
     }
 
-    pub(crate) fn fail_usage(interp: &Interpreter, cmd: NodeId, usage: &[u8]) -> Yield {
+    pub(crate) fn fail_usage(interp: &mut Interpreter, cmd: NodeId, usage: &[u8]) -> Yield {
         Self::finish(interp, cmd, IoKind::Stderr, usage, 1)
     }
 
-    pub(crate) fn fail_flag(interp: &Interpreter, cmd: NodeId, flag: BadFlag<'_>) -> Yield {
+    pub(crate) fn fail_flag(interp: &mut Interpreter, cmd: NodeId, flag: BadFlag<'_>) -> Yield {
         let (problem, flag) = match flag {
             BadFlag::Illegal(flag) => ("illegal option", flag),
             BadFlag::Unsupported(flag) => ("unsupported option, please open a GitHub issue", flag),
@@ -726,18 +687,21 @@ impl Builtin {
     }
 
     pub(crate) fn on_io_writer_chunk(
-        interp: &Interpreter,
+        interp: &mut Interpreter,
         cmd: NodeId,
         err: Option<bun_sys::SystemError>,
     ) -> Yield {
-        let me = Self::of(interp, cmd);
+        let me = Self::of_mut(interp, cmd);
         let failed = err.map(|err| me.kind.exit_code_of_failed_write(&err));
-        match (&me.state, failed) {
+        match (&mut me.state, failed) {
             (State::Batch(_), _) => Batch::on_write(interp, cmd),
             (State::Cat(_), _) => cat::Cat::on_write(interp, cmd, failed),
             (State::Exiting(_) | State::Which { .. } | State::Yes(_), Some(code))
-            | (&State::Exiting(code), None) => Self::done(interp, cmd, code),
-            (&State::Which { next, missing }, None) => which::print(interp, cmd, next, missing),
+            | (&mut State::Exiting(code), None) => Self::done(interp, cmd, code),
+            (State::Which { args, missing }, None) => {
+                let (args, missing) = (core::mem::take(args), *missing);
+                which::print(interp, cmd, args, missing)
+            }
             (State::Yes(_), None) => yes::write(interp, cmd),
             (State::Idle | State::Mv(_), _) => Yield::suspended(),
         }

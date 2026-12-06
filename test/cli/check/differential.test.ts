@@ -50,7 +50,7 @@ test.concurrent.skipIf(!tsc)("matches `tsc --singleThreaded` on one thread for m
 // Which files share a task depends on their cost and on which thread is free. A task checks at least 1/128 of a program,
 // so in a small program no two files share one, and nothing shows what a file finds of an earlier file in the task's
 // checker. The runner forces the extremes: one task for all files, the last file first, every file checked twice.
-test.concurrent.skipIf(!tsc || !hasRunner)("reports the same whichever files share a task", async () => {
+test.skipIf(!tsc || !hasRunner)("reports the same whichever files share a task", async () => {
   using dir = tempDir("bun-check-task-groupings", {});
   const root = String(dir);
   const isSource = (path: string) => /\.[cm]?[jt]sx?$/.test(path) && !path.includes("node_modules/");
@@ -700,6 +700,8 @@ function* product<T extends unknown[][]>(...lists: T): Generator<{ [K in keyof T
 }
 
 const differential = test.concurrent.skipIf(!tsc);
+// For what keeps every core busy by itself. Beside the others it takes as long as the file.
+const alone = test.skipIf(!tsc);
 
 // `while (s) { const cur = INITIALIZER; s = ASSIGNED; }`: the type of `cur` needs the type of `s`, which needs what the
 // back edge of the loop assigns.
@@ -1954,7 +1956,7 @@ const everyProject = isDebug || isASAN ? 4 : 1;
 // The same for tsconfig files that each take two processes.
 const everyConfiguration = isDebug || isASAN ? 8 * everyProject : 1;
 
-differential("matches tsc on valid and invalid values of tsconfig.json options", async () => {
+alone("matches tsc on valid and invalid values of tsconfig.json options", async () => {
   // Valid, formerly valid, misspelled, empty and of the wrong type.
   const values: Record<string, unknown[]> = {
     target: ["es3", "ES3", "es5", "es6", "ES2015", "es2025", "es2026", "esnext", "latest", "foo", "", 5, true, null],
@@ -2048,7 +2050,7 @@ differential("matches tsc on valid and invalid values of tsconfig.json options",
 });
 
 // Every kind of value that isn't valid JSON, and arrays containing `null`, in every kind of position.
-differential("matches tsc on values that aren't valid JSON in tsconfig.json", async () => {
+alone("matches tsc on values that aren't valid JSON in tsconfig.json", async () => {
   const values = [
     "tru",
     "undefined",
@@ -2158,7 +2160,7 @@ differential("matches tsc on values that aren't valid JSON in tsconfig.json", as
 });
 
 // `tsc -b` reports project by project, in build order. A file that two projects include is reported for each.
-differential("reports a build's errors project by project like `tsc -b`", async () => {
+alone("reports a build's errors project by project like `tsc -b`", async () => {
   const orders = [
     ["a", "b", "c"],
     ["a", "c", "b"],

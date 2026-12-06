@@ -153,7 +153,7 @@ impl PackageManagerCommand {
     }
 
     #[cold]
-    pub(crate) fn print_hash(log: &mut bun_ast::Log, file: &File) -> crate::Result<()> {
+    pub(crate) fn print_hash(log: &bun_ast::Log, file: &File) -> crate::Result<()> {
         let bytes = match file.read_to_end() {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -175,7 +175,10 @@ impl PackageManagerCommand {
     }
 
     fn crash_getting_cache_directory(err: bun_sys::Error) -> ! {
-        bun_core::pretty_errorln!("{} getting cache directory", crate::Error::from(err).name(),);
+        bun_core::pretty_errorln!(
+            "<r><red>error<r><d>:<r> could not get the cache directory: {}",
+            crate::Error::from(err).name(),
+        );
         Global::crash();
     }
 
@@ -353,7 +356,9 @@ impl PackageManagerCommand {
                         }
                     });
                 if !in_path {
-                    bun_core::pretty_errorln!("\n<r><yellow>warn<r>: not in $PATH\n");
+                    bun_core::pretty_errorln!(
+                        "\n<r><yellow>warn<r>: this folder is not in $PATH\n"
+                    );
                 }
             }
 
@@ -798,13 +803,13 @@ impl PackageManagerCommand {
             // SAFETY: same split as `PackageManager::load_lockfile_from_cwd`, with the same FIXME.
             let load_lockfile = unsafe {
                 let lockfile: *mut Lockfile = &raw mut *(*pm_raw).lockfile;
-                let log: *mut bun_ast::Log = (*pm_raw).log;
+                let log = (*pm_raw).log;
                 migration::detect_and_load_other_lockfile(
                     &mut *lockfile,
                     Fd::cwd(),
                     bun_core::top_level_dir(),
                     &mut *pm_raw,
-                    &mut *log,
+                    log,
                 )
             };
             if matches!(load_lockfile, LoadResult::NotFound) {
@@ -851,7 +856,7 @@ impl PackageManagerCommand {
 
         if !subcommand.is_empty() {
             bun_core::pretty_errorln!(
-                "\n<red>error<r>: \"{}\" unknown command\n",
+                "\n<red>error<r>: unknown command \"{}\"\n",
                 bstr::BStr::new(subcommand),
             );
             Output::flush();

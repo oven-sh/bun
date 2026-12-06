@@ -15,6 +15,7 @@ use bun_core::io::WriterStorage;
 use bun_core::output::Destination;
 use bun_core::{EncodedSlice, String as BunString, strings};
 use bun_core::{Output, StackCheck};
+use bun_options_types::context::CONSOLE_DEPTH;
 
 /// Thin facade over `bun_js_parser::lexer` / `bun_js_printer` so the call
 /// sites below can use the `JSLexer.isLatin1Identifier` /
@@ -77,10 +78,6 @@ macro_rules! pfmt {
 // ───────────────────────────────────────────────────────────────────────────
 // ConsoleObject
 // ───────────────────────────────────────────────────────────────────────────
-
-/// Default depth for `console.log` object inspection.
-/// Only `--console-depth` CLI flag and `console.depth` bunfig option should modify this.
-const DEFAULT_CONSOLE_LOG_DEPTH: u16 = 2;
 
 type Counter = HashMap<u64, u32>;
 
@@ -522,9 +519,7 @@ fn print_message(
 
     let mut print_length = vals.len();
     // Get console depth from CLI options or bunfig, fallback to default.
-    let console_depth = bun_options_types::context::try_get()
-        .and_then(|ctx| ctx.runtime_options.console_depth)
-        .unwrap_or(DEFAULT_CONSOLE_LOG_DEPTH);
+    let console_depth = CONSOLE_DEPTH.load();
 
     let mut print_options = FormatOptions {
         enable_colors,
@@ -1510,7 +1505,6 @@ pub mod formatter {
         /// Pooled backing for `map`. `None` until the first cell that can have
         /// circular refs is formatted; `Drop` returns it to `visited::Pool`.
         pub(crate) map_node: ManuallyDrop<Option<Box<visited::PoolNode>>>,
-        pub(crate) hide_native: bool,
         pub(crate) indent: u32,
         pub depth: u16,
         pub(crate) max_depth: u16,
@@ -1546,7 +1540,6 @@ pub mod formatter {
                 remaining_values: bun_ptr::RawSlice::EMPTY,
                 map: visited::Map::default(),
                 map_node: ManuallyDrop::new(None),
-                hide_native: false,
                 indent: 0,
                 depth: 0,
                 max_depth: 8,
@@ -1584,7 +1577,6 @@ pub mod formatter {
                 remaining_values: self.remaining_values,
                 map: visited::Map::default(),
                 map_node: ManuallyDrop::new(None),
-                hide_native: self.hide_native,
                 indent: self.indent,
                 depth: self.depth,
                 max_depth: self.max_depth,
@@ -5790,9 +5782,7 @@ pub(crate) extern "C" fn Bun__ConsoleObject__timeLog(
     // `Formatter` has a `Drop` impl, so struct-update from a
     // temporary is rejected (E0509). Construct via `new()` then mutate.
     let mut fmt = Formatter::new(global);
-    fmt.max_depth = bun_options_types::context::try_get()
-        .and_then(|ctx| ctx.runtime_options.console_depth)
-        .unwrap_or(DEFAULT_CONSOLE_LOG_DEPTH);
+    fmt.max_depth = CONSOLE_DEPTH.load();
     fmt.can_throw_stack_overflow = true;
     let mut writer = vm_console(global).error_writer();
     for &arg in args {

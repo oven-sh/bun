@@ -1282,6 +1282,8 @@ pub struct Options<'a> {
     pub indent: Indentation,
     // allocator dropped — global mimalloc (this is an AST crate but Options.allocator is the global default)
     pub source_map_handler: Option<SourceMapHandler<'a>>,
+    /// `print_ast` hands `source_map_handler` an `InternalSourceMap` whatever the platform.
+    pub internal_source_map: bool,
     pub target: bun_ast::Target,
 
     pub module_info: Option<&'a mut analyze_transpiled_module::ModuleInfo>,
@@ -1363,6 +1365,7 @@ impl<'a> Default for Options<'a> {
             hmr_ref: Ref::NONE,
             indent: Indentation::default(),
             source_map_handler: None,
+            internal_source_map: false,
             target: bun_ast::Target::Browser,
             module_info: None,
             input_files_for_dev_server: None,
@@ -2552,15 +2555,14 @@ pub(crate) mod __gated_printer {
                     else {
                         return false;
                     };
-                    symbol.kind == js_ast::symbol::Kind::Unbound
-                        && symbol.original_name.slice() == b"eval"
+                    symbol.kind == js_ast::symbol::Kind::Unbound && symbol.original_name == b"eval"
                 }
                 _ => false,
             }
         }
 
         #[inline]
-        fn symbols(&self) -> &'a js_ast::symbol::Map {
+        fn symbols(&self) -> &'a js_ast::symbol::Map<'a> {
             self.renamer.symbols
         }
 
@@ -7491,9 +7493,6 @@ impl GenerateSourceMap {
 // `bun_crash_handler::current_action` / `bun_core::perf::trace` /
 // `bun_sourcemap::chunk::Builder: Default` blockers are all real now, so the
 // former `__gated_entry_points` wrapper has been flattened away).
-// `print_ast` is live (borrowck reshape: `opts` re-reads routed through
-// `printer.options`, `*mut Symbol` for `must_not_be_renamed`, raw-ptr
-// `Scope.parent` backref). `print_json` is live as well.
 // ───────────────────────────────────────────────────────────────────────────
 use self::__gated_printer::{Printer, slice_of};
 use SourceMap::chunk::LineOffsetTables;
@@ -7517,7 +7516,8 @@ pub(crate) fn get_source_map_builder<'a, const IS_BUN_PLATFORM: bool>(
     let mut builder = SourceMap::chunk::Builder {
         source_map: SourceMap::chunk::SourceMapFormat::init(
             // opts.source_map_allocator orelse opts.allocator — allocator dropped
-            IS_BUN_PLATFORM && generate_source_map == GenerateSourceMap::Lazy,
+            (IS_BUN_PLATFORM || opts.internal_source_map)
+                && generate_source_map == GenerateSourceMap::Lazy,
         ),
         cover_lines_without_mappings: true,
         line_offset_tables: match opts.line_offset_tables.take() {
@@ -7560,10 +7560,6 @@ pub fn print_ast<'a, const ASCII_ONLY: bool, const GENERATE_SOURCE_MAP: bool>(
 
     // Declared out here so that what `renamer` borrows outlives the branch that makes it.
     let mut minify_renamer;
-    // `Scope` isn't `Copy` here and the only
-    // consumer (`compute_reserved_names_for_scope`) walks `members`/`generated`/
-    // `children` — never `parent` — so we re-point at the in-place
-    // `tree.module_scope` instead (lives for `'a`).
     let module_scope = &tree.module_scope;
     let stable_source_indices = [source.index.0];
     let renamer = if opts.minify_identifiers {
@@ -7583,14 +7579,6 @@ pub fn print_ast<'a, const ASCII_ONLY: bool, const GENERATE_SOURCE_MAP: bool>(
         }
 
         let mut reserved_names = rename::compute_initial_reserved_names(opts.module_type)?;
-        for child in module_scope.children.slice() {
-            // `StoreRef<Scope>` has safe `DerefMut`; copy the handle to a mut
-            // local so the write goes through the encapsulated arena invariant
-            // rather than an open-coded `(*ptr).field = …`.
-            let mut child = *child;
-            child.parent = Some(NonNull::from(module_scope).into());
-        }
-
         rename::compute_reserved_names_for_scope(module_scope, &symbols, &mut reserved_names);
         minify_renamer =
             rename::MinifyRenamer::init(&tree.nested_scope_slot_counts, reserved_names)?;

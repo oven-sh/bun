@@ -309,7 +309,11 @@ pub(crate) fn fingerprint(ctx: &ContextData, vm: &VirtualMachine) -> Vec<u8> {
     let runtime = &ctx.runtime_options;
     let _ = writeln!(out, "smol={}", runtime.smol);
     let _ = writeln!(out, "exposeGc={}", runtime.expose_gc);
-    let _ = writeln!(out, "consoleDepth={:?}", runtime.console_depth);
+    let _ = writeln!(
+        out,
+        "consoleDepth={}",
+        bun_options_types::context::CONSOLE_DEPTH.load()
+    );
     let _ = writeln!(
         out,
         "preserveSymlinksMain={}",

@@ -400,18 +400,20 @@ extern "C" fn Bun__linux_trace_emit(
 }
 
 macro_rules! not_asked_by_the_front_end {
-    ($($name:ident)*) => {$(
-        #[unsafe(no_mangle)]
-        #[linkage = "weak"]
-        extern "C" fn $name() -> ! {
-            panic!("{}: this program has no JavaScript engine", stringify!($name))
-        }
+    ($($symbol:literal)*) => {$(
+        const _: () = {
+            #[unsafe(export_name = $symbol)]
+            #[linkage = "weak"]
+            extern "C" fn stub() -> ! {
+                panic!("{}: this program has no JavaScript engine", $symbol)
+            }
+        };
     )*};
 }
 
 not_asked_by_the_front_end! {
-    URL__getFileURLString
-    __bun_macro_context_call
+    "URL__getFileURLString"
+    "bun_js_parser.__bun_macro_context_call"
 }
 
 #[cfg(test)]

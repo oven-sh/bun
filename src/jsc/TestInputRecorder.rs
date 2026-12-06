@@ -439,9 +439,10 @@ pub fn did_read_source(
     loader: Loader,
     contents: &[u8],
     is_virtual: bool,
+    depends_on_more_than_source: bool,
 ) {
     if enabled() {
-        did_read_source_slow(vm, path, loader, contents, is_virtual);
+        did_read_source_slow(vm, path, loader, contents, is_virtual, depends_on_more_than_source);
     }
 }
 
@@ -452,9 +453,11 @@ fn did_read_source_slow(
     loader: Loader,
     contents: &[u8],
     is_virtual: bool,
+    depends_on_more_than_source: bool,
 ) {
     if let Some(token) = recording_token(vm) {
-        did_hash_source(vm, token, path, loader, source_hash(contents), is_virtual);
+        let sha256 = source_hash(contents);
+        did_hash_source(vm, token, path, loader, sha256, is_virtual, depends_on_more_than_source);
     }
 }
 
@@ -466,6 +469,7 @@ pub fn did_hash_source(
     loader: Loader,
     sha256: [u8; 32],
     is_virtual: bool,
+    depends_on_more_than_source: bool,
 ) {
     let Some(recorder) = recorder_of(vm) else {
         return;
@@ -491,6 +495,11 @@ pub fn did_hash_source(
     }
     if state.file.is_some() && token == state.file_number {
         state.note_module(path, false);
+        if depends_on_more_than_source {
+            // The code holds what a macro returned or what an `import.meta.glob` matched, and the macro ran on its own
+            // thread and VM: no record sees what either read.
+            state.file.as_mut().expect("checked above").mark(b"macro-or-glob");
+        }
     } else if let Some(file) = state.file.as_mut() {
         file.late_from_earlier_files += 1;
     } else {
@@ -1244,12 +1253,8 @@ pub fn check_again(vm: &VirtualMachine, asked: &Asked<'_>) -> Option<[u8; 32]> {
     let mut part = Vec::with_capacity(256);
     match asked.kind {
         b"entry" | b"preload" => {
-            let mut log = bun_ast::Log::default();
-            let prev_log = vm.transpiler.get().log;
-            vm.transpiler.with_mut(|t| t.set_log(&raw mut log));
-            scopeguard::defer! {
-                vm.transpiler.with_mut(|t| t.set_log(prev_log));
-            }
+            // What asking again logs is not the run's: an empty log stands in until the answer is in.
+            let _log_scope = vm.transpiler.get().log().set_for_scope(bun_ast::Log::default());
             let found = if asked.kind == b"entry" {
                 let dot_slash = OnceCell::new();
                 match vm

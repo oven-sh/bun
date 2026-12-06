@@ -137,20 +137,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_aotBuiltinMismatches, (JSC::JSGlobalObject *
 
 JSC_DEFINE_HOST_FUNCTION(jsFunction_aotBuiltinEntries, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-#if ENABLE(AOT)
     return JSValue::encode(JSC::AOT::BuiltinTable::singleton().describeForTesting(globalObject));
-#else
-    auto& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSObject* result = constructEmptyObject(globalObject);
-    Bun::putDirectNamed(vm, result, "hash"_s, jsEmptyString(vm));
-    for (auto name : { "entries"_s, "classes"_s, "layouts"_s }) {
-        JSArray* entries = constructEmptyArray(globalObject, nullptr);
-        RETURN_IF_EXCEPTION(scope, {});
-        result->putDirect(vm, Identifier::fromString(vm, name), entries);
-    }
-    return JSValue::encode(result);
-#endif
 }
 
 #if ENABLE(AOT)
@@ -200,7 +187,6 @@ static JSValue functionCallingDirectly(JSC::JSGlobalObject* globalObject, JSC::A
 
 JSC_DEFINE_HOST_FUNCTION(jsFunction_aotBuiltinValue, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-#if ENABLE(AOT)
     using namespace JSC::AOT;
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -237,14 +223,10 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_aotBuiltinValue, (JSC::JSGlobalObject * glob
                                                                                     : BuiltinCellKey::object(id);
     auto cell = findInRealm(globalObject, key);
     return JSValue::encode(cell ? JSValue(*cell) : jsUndefined());
-#else
-    return JSValue::encode(jsUndefined());
-#endif
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunction_builtinFeatureUses, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-#if ENABLE(AOT)
 #if OS(DARWIN)
     constexpr auto platform = JSC::AOT::BuiltinPlatform::Darwin;
 #elif OS(ANDROID)
@@ -259,18 +241,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_builtinFeatureUses, (JSC::JSGlobalObject * g
 #error "The built-ins table has no platform for this operating system"
 #endif
     return JSValue::encode(JSC::AOT::BuiltinTable::singleton().describeFeatureUsesForTesting(globalObject, platform));
-#else
-    return JSValue::encode(constructEmptyArray(globalObject, nullptr));
-#endif
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunction_aotRunEveryLibraryModule, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
 {
-#if ENABLE(AOT)
     return JSValue::encode(JSC::AOT::evaluateEveryBuiltinModuleForTesting(globalObject));
-#else
-    return JSValue::encode(JSC::constructEmptyArray(globalObject, nullptr));
-#endif
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunction_aotNameClass, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -279,13 +254,9 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_aotNameClass, (JSC::JSGlobalObject * globalO
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto text = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-#if ENABLE(AOT)
     auto utf8 = makeUTF8CString(text);
     auto nameClass = JSC::AOT::Typed::classifyName(byteCast<uint8_t>(utf8.span()));
     return JSValue::encode(jsNontrivialString(vm, String(JSC::AOT::Typed::nameOf(nameClass))));
-#else
-    return JSValue::encode(jsUndefined());
-#endif
 }
 
 // Net refcount change on the *original* StringImpl after a BunString owning

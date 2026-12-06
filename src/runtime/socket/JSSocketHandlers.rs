@@ -10,27 +10,25 @@
 use bun_jsc::{JSGlobalObject, JSValue, Strong};
 
 unsafe extern "C" {
-    /// Allocates the cell with the 13 callback fields populated barrier-free
+    /// Allocates the cell with the 14 callback fields populated barrier-free
     /// (the cell is not yet GC-visible); the promise field starts `undefined`.
     safe fn Bun__SocketHandlers__create(
         global: &JSGlobalObject,
-        callbacks: *const JSValue,
-    ) -> JSValue;
-    /// `cell` must come from [`Bun__SocketHandlers__create`]; `index` must be
-    /// < `numberOfInternalFields` (asserted in debug C++).
-    safe fn Bun__SocketHandlers__getField(cell: JSValue, index: u32) -> JSValue;
+        callbacks: &[JSValue; CALLBACK_COUNT],
+    ) -> JSSocketHandlers;
+    safe fn Bun__SocketHandlers__getField(cell: JSSocketHandlers, field: Field) -> JSValue;
     safe fn Bun__SocketHandlers__setField(
         global: &JSGlobalObject,
-        cell: JSValue,
-        index: u32,
+        cell: JSSocketHandlers,
+        field: Field,
         value: JSValue,
     );
-    /// Overwrites all 13 callback fields on a live cell with one trailing
+    /// Overwrites all 14 callback fields on a live cell with one trailing
     /// write barrier.
     safe fn Bun__SocketHandlers__setCallbacks(
         global: &JSGlobalObject,
-        cell: JSValue,
-        callbacks: *const JSValue,
+        cell: JSSocketHandlers,
+        callbacks: &[JSValue; CALLBACK_COUNT],
     );
 }
 
@@ -54,6 +52,7 @@ enum Field {
     Keylog,
     ServerName,
     AlpnCallback,
+    WriteComplete,
     /// Not a callback: the pending `Bun.connect` promise, cleared once settled.
     Promise,
 }
@@ -67,10 +66,11 @@ pub(crate) const CALLBACK_COUNT: usize = Field::Promise as usize;
 /// Unrooted: a `JSSocketHandlers` is only valid while some JS wrapper holds it
 /// in a visited slot, or while a [`root`](Self::root) handle is alive. It is
 /// `Copy` because it is just the cell's `JSValue`.
+#[repr(transparent)]
 #[derive(Clone, Copy)]
 pub(crate) struct JSSocketHandlers(JSValue);
 
-/// Defines a getter per callback field.
+/// Defines a getter per callback field. The list is in field order.
 macro_rules! callback_getters {
     ($($name:ident => $field:ident),* $(,)?) => {
         $(
@@ -80,6 +80,11 @@ macro_rules! callback_getters {
                 self.get(Field::$field)
             }
         )*
+
+        /// The inverse of [`set_callbacks`](Self::set_callbacks): unset fields read as `JSValue::ZERO`.
+        pub(crate) fn callbacks(self) -> [JSValue; CALLBACK_COUNT] {
+            [$(self.$name()),*]
+        }
     };
 }
 
@@ -87,7 +92,7 @@ impl JSSocketHandlers {
     /// Allocates the cell with `callbacks` stored via the barrier-free
     /// early-init path. `JSValue::ZERO` entries are stored as `undefined`.
     pub(crate) fn create(global: &JSGlobalObject, callbacks: &[JSValue; CALLBACK_COUNT]) -> Self {
-        Self(Bun__SocketHandlers__create(global, callbacks.as_ptr()))
+        Bun__SocketHandlers__create(global, callbacks)
     }
 
     /// The cell as a `JSValue`, to store in a wrapper's visited slot.
@@ -123,6 +128,7 @@ impl JSSocketHandlers {
         on_keylog => Keylog,
         on_server_name => ServerName,
         on_alpn_callback => AlpnCallback,
+        on_write_complete => WriteComplete,
     }
 
     /// Replaces every callback on a live cell. `JSValue::ZERO` entries clear
@@ -133,7 +139,7 @@ impl JSSocketHandlers {
         global: &JSGlobalObject,
         callbacks: &[JSValue; CALLBACK_COUNT],
     ) {
-        Bun__SocketHandlers__setCallbacks(global, self.0, callbacks.as_ptr());
+        Bun__SocketHandlers__setCallbacks(global, self, callbacks);
     }
 
     /// Drops the `open` callback: a client socket clears it after its first TLS
@@ -166,7 +172,7 @@ impl JSSocketHandlers {
     /// `JSValue::ZERO` so call sites keep their `is_empty()` checks.
     #[inline]
     fn get(self, field: Field) -> JSValue {
-        let value = Bun__SocketHandlers__getField(self.0, field as u32);
+        let value = Bun__SocketHandlers__getField(self, field);
         if value.is_undefined() {
             JSValue::ZERO
         } else {
@@ -182,6 +188,6 @@ impl JSSocketHandlers {
         } else {
             value
         };
-        Bun__SocketHandlers__setField(global, self.0, field as u32, value);
+        Bun__SocketHandlers__setField(global, self, field, value);
     }
 }

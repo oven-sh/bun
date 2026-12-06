@@ -2094,6 +2094,28 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
   );
 
   test(
+    "microtasks run after each immediate while a plugin loads",
+    async () => {
+      const { stdout, exitCode } = await lint(
+        {
+          ".oxlintrc.json": oxlintrc({ jsPlugins: ["./plugin.mjs"], rules: { "own/order": "error" } }),
+          "plugin.mjs": `
+          const ran = [];
+          setImmediate(() => queueMicrotask(() => ran.push("microtask")));
+          await new Promise(resolve => setImmediate(() => (ran.push("immediate"), resolve())));
+          const create = context => ({ Program: node => context.report({ node, message: ran.join() }) });
+          export default { meta: { name: "own" }, rules: { order: { create } } };`,
+          "a.js": "1;\n",
+        },
+        ["-f", "unix", "a.js"],
+      );
+      expect(stdout).toContain("a.js:1:1: microtask,immediate [Error/own(order)]");
+      expect(exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  test(
     "a plugin with a top-level await still loads after a rule leaves an unhandled rejection",
     async () => {
       const reports = (message: string, before = "") =>
@@ -2492,14 +2514,15 @@ export default {
             return "";
           }
         };
-        // They start when there is something to compile.
+        // They start when there is something to compile. A thread that compiles is a thread of JavaScriptCore's helper pool,
+        // and so is one that helps the collector mark: the runs have one marker, which is the collector itself.
         const twice = i => i * 2 + (i % 3);
         let counted;
         const helpers = () => {
           if (counted === undefined) {
             let sum = 0;
             for (let i = 0; i < 5e6; i++) sum += twice(i);
-            counted = Math.sign(readdirSync("/proc/self/task").filter(id => nameOf(id) === "JITWorker").length * sum);
+            counted = Math.sign(readdirSync("/proc/self/task").filter(id => nameOf(id) === "HelperThread").length * sum);
           }
           return counted;
         };
@@ -2515,6 +2538,7 @@ export default {
         // Behave as on a machine with 8 cores.
         const { raw } = await lint(files(count), ["--threads", "8", "-f", "json"], [], {
           GOMAXPROCS: "8",
+          BUN_JSC_numberOfGCMarkers: "1",
           ...variables,
         });
         const results = JSON.parse(raw) as { messages: { ruleId: string; message: string }[] }[];

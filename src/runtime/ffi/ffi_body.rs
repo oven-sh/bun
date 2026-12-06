@@ -262,7 +262,7 @@ impl Source {
 
     pub(crate) fn add(
         &self,
-        state: &mut TCC::State,
+        state: &TCC::State,
         current_file_for_errors: &mut ZBox,
     ) -> crate::Result<()> {
         match self {
@@ -334,7 +334,7 @@ mod stdarg {
             static FFI_STDERRP: AtomicPtr<c_void>;
         }
 
-        pub(super) fn inject(state: &mut TCC::State) {
+        pub(super) fn inject(state: &TCC::State) {
             // Taking addresses of process-global FILE* pointers; the statics
             // live for the process and we never form a Rust reference to them
             // (only a raw `*const c_void` for tcc_add_symbol).
@@ -356,7 +356,7 @@ mod stdarg {
     #[cfg(not(target_os = "macos"))]
     mod mac {
         use super::*;
-        pub(super) fn inject(_: &mut TCC::State) {}
+        pub(super) fn inject(_: &TCC::State) {}
     }
 
     /// Compiled C code allocates with the allocator of the libraries it calls, so either may release the other's
@@ -374,7 +374,7 @@ mod stdarg {
         linked
     }
 
-    pub(super) fn inject(state: &mut TCC::State) {
+    pub(super) fn inject(state: &TCC::State) {
         state
             .add_symbols(&[
                 // printf family
@@ -636,7 +636,7 @@ impl CompileC {
         };
 
         // TODO: correctly handle invalid user-provided options
-        let mut state = match TCC::OwnedState::init::<CompileC, true>(&TCC::Config {
+        let state = match TCC::OwnedState::init::<CompileC, true>(&TCC::Config {
             options: Some(compile_options),
             output_type: TCC::OutputFormat::Memory,
             err: TCC::ConfigErr {
@@ -793,7 +793,7 @@ impl CompileC {
         self.error_check()
             .map_err(|_| crate::Error::DeferredErrors)?;
 
-        CompilerRT::define(&mut state);
+        CompilerRT::define(&state);
 
         self.error_check()
             .map_err(|_| crate::Error::DeferredErrors)?;
@@ -819,7 +819,7 @@ impl CompileC {
 
         if self
             .source
-            .add(&mut state, &mut self.current_file_for_errors)
+            .add(&state, &mut self.current_file_for_errors)
             .is_err()
         {
             if !self.deferred_errors.is_empty() {
@@ -830,8 +830,8 @@ impl CompileC {
             }
         }
 
-        CompilerRT::inject(&mut state);
-        stdarg::inject(&mut state);
+        CompilerRT::inject(&state);
+        stdarg::inject(&state);
 
         self.error_check()
             .map_err(|_| crate::Error::DeferredErrors)?;
@@ -880,7 +880,7 @@ impl CompileC {
                 ));
                 return Err(crate::Error::JSError);
             };
-            entry.value_ptr.symbol_from_dynamic_library = Some(sym.as_ptr().cast::<c_void>());
+            entry.value_ptr.symbol_from_dynamic_library = Some(sym.as_ptr());
         }
 
         self.error_check()
@@ -1218,9 +1218,8 @@ impl FFI {
                     return Err(global_this.throw_value(res));
                 }
                 Step::Pending => {
-                    return Err(
-                        global_this.throw(format_args!("Failed to compile (nothing happend!)"))
-                    );
+                    return Err(global_this
+                        .throw(format_args!("Failed to compile: TinyCC produced no output")));
                 }
                 Step::Compiled(compiled) => {
                     let symbol_name = EncodedSlice::utf8(function_name.as_bytes());
@@ -1404,7 +1403,9 @@ impl FFI {
             let mut arraylist: Vec<u8> = Vec::new();
             if function.print_source_code(&mut arraylist).is_err() {
                 // an error while generating source code
-                return Ok(global.create_error_instance(format_args!("Error while printing code")));
+                return Ok(global.create_error_instance(format_args!(
+                    "Failed to generate the FFI wrapper code"
+                )));
             }
             strs.push(bun_core::String::clone_utf8(&arraylist));
         }
@@ -1481,7 +1482,9 @@ impl FFI {
     ) -> JsResult<JSValue> {
         let global = cx.global();
         let Some(name_slice) = name else {
-            return Err(global.throw_invalid_arguments(format_args!("Expected string")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "dlopen() expects a library path or name as its first argument"
+            )));
         };
         let object_value = symbols.to_js();
         jsc::mark_binding();
@@ -1784,9 +1787,9 @@ pub(super) fn generate_symbol_for_function(
                     abi_types.push(t);
                     continue;
                 } else {
-                    return Ok(Some(
-                        global.create_error_instance(format_args!("invalid ABI type")),
-                    ));
+                    return Ok(Some(global.create_error_instance(format_args!(
+                        "invalid FFI type: expected a type name or an FFIType value"
+                    ))));
                 }
             }
 
@@ -2016,7 +2019,7 @@ impl Function {
         } else {
             zstr!("-std=c11 -nostdlib -Wl,--export-all-symbols")
         };
-        let mut state = match TCC::OwnedState::init::<Function, false>(&TCC::Config {
+        let state = match TCC::OwnedState::init::<Function, false>(&TCC::Config {
             options: Some(tcc_options),
             output_type: TCC::OutputFormat::Memory,
             err: TCC::ConfigErr {
@@ -2039,7 +2042,7 @@ impl Function {
             }
         }
 
-        CompilerRT::define(&mut state);
+        CompilerRT::define(&state);
 
         if state
             .compile_string(ZStr::from_slice_with_nul(&source_code[..]))
@@ -2049,7 +2052,7 @@ impl Function {
             return Ok(());
         }
 
-        CompilerRT::inject(&mut state);
+        CompilerRT::inject(&state);
         // `symbol_from_dynamic_library` is a dlsym'd address; valid for the
         // loaded library's lifetime, which outlives the TCC state.
         if state
@@ -2072,7 +2075,7 @@ impl Function {
         };
 
         self.step = Step::Compiled(Compiled {
-            ptr: symbol.as_ptr().cast::<c_void>(),
+            ptr: symbol.as_ptr(),
             ..Default::default()
         });
         self.state = Some(state);
@@ -2515,7 +2518,7 @@ impl CompilerRT {
         }
     }
 
-    pub(crate) fn define(state: &mut TCC::State) {
+    pub(crate) fn define(state: &TCC::State) {
         #[cfg(target_arch = "x86_64")]
         {
             state.define_symbol(zstr!("NEEDS_COMPILER_RT_FUNCTIONS"), zstr!("1"));
@@ -2563,7 +2566,7 @@ impl CompilerRT {
         ]);
     }
 
-    pub(crate) fn inject(state: &mut TCC::State) {
+    pub(crate) fn inject(state: &TCC::State) {
         state
             .add_symbol(zstr!("memset"), Self::memset as *const c_void)
             .expect("unreachable");

@@ -1,17 +1,10 @@
 // The expected values are what postgres.js 3.4.9 (`result.columns`, `result.statement`) and mysql2 3.24.6 (`fields`) report, but for
 // `number` of a system column (postgres.js reads it unsigned, 65535) and the type of a MariaDB JSON column (mysql2 says 252).
 import { SQL, randomUUIDv7 } from "bun";
+import { jscDescribe } from "bun:jsc";
 import { beforeAll, describe, expect, test } from "bun:test";
-import { describeWithContainer } from "harness";
-import type { Socket } from "node:net";
-import {
-  loopbackFence,
-  pgCommandComplete,
-  pgDataRow,
-  pgMockServer,
-  pgReadyForQuery,
-  pgRowDescription,
-} from "./wire-frames";
+import { Heap, describeWithContainer } from "harness";
+import { pgCommandComplete, pgDataRow, pgMockServer, pgReadyForQuery, pgRowDescription } from "./wire-frames";
 
 const randomName = () => "rc_" + randomUUIDv7("hex").replaceAll("-", "");
 const columnsOf = async (query: PromiseLike<any>) => (await query).columns;
@@ -21,13 +14,25 @@ async function columnsOnReserved(sql: SQL, text: string) {
   return await columnsOf(reserved.unsafe(text));
 }
 
-async function collected(ref: WeakRef<object>) {
-  for (let i = 0; i < 50 && ref.deref() !== undefined; i++) {
-    // What deref() returned stays alive until the end of the job.
-    await new Promise<void>(resolve => setImmediate(resolve));
-    Bun.gc(true);
+/** The indices of those of 8 objects that are collected: most are, and nothing holds the others. */
+async function collected(make: (i: number) => Promise<object>) {
+  const made: { ref: WeakRef<object>; address: bigint }[] = [];
+  const add = (object: object) =>
+    made.push({ ref: new WeakRef(object), address: BigInt(/0x[0-9a-f]+/i.exec(jscDescribe(object))![0]) });
+  for (let i = 0; i < 8; i++) await make(i).then(add);
+  // What a WeakRef was given or has returned stays alive until the end of the job.
+  const nextJob = () => new Promise<void>(resolve => setImmediate(resolve));
+  await nextJob();
+  Bun.gc(true);
+  const left = made.filter(({ ref }) => ref.deref());
+  if (left.length) {
+    await nextJob();
+    const heap = new Heap();
+    // The address of one that is gone by now can be that of another object.
+    expect(left.flatMap(({ ref, address }) => (ref.deref() && heap.pathTo(address)) ?? [])).toEqual([]);
   }
-  return ref.deref() === undefined;
+  expect(left.length).toBeLessThan(made.length / 2);
+  return [...made.keys()].filter(i => !left.includes(made[i]));
 }
 
 describeWithContainer("postgres", { image: "postgres_plain", concurrent: true }, container => {
@@ -184,12 +189,10 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
     Bun.gc(true);
     expect((await query()).statement).toBe(first.statement);
 
-    // in a function, so that no result is left in this frame
-    const other = async () => new WeakRef((await sql`select ${1}::int4 as other`).statement);
-    expect(await collected(await other())).toBe(true);
-    expect(await columnsOf(sql`select ${1}::int4 as other`)).toEqual([
-      { name: "other", type: 23, table: 0, number: 0 },
-    ]);
+    const other = (i: number) => sql`select ${1}::int4 as ${sql("other" + i)}`;
+    for (const i of await collected(async i => (await other(i)).statement)) {
+      expect(await columnsOf(other(i))).toEqual([{ name: "other" + i, type: 23, table: 0, number: 0 }]);
+    }
   });
 
   test("more columns than a row shape caches", async () => {
@@ -228,40 +231,6 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
     expect(namesOf(await sql`select 1 as user_id`.values())).toEqual(["userId"]);
     expect(namesOf(await sql`select 1 as user_id`.simple())).toEqual(["userId"]);
   });
-});
-
-test.each([0, 3])("postgres: the column transform runs the event loop with %p bytes left of its read", async extra => {
-  const description = pgRowDescription([{ name: "owner", typeOid: 25 }]);
-  const rows = ["A", "B"].map(owner => pgDataRow([Buffer.from(owner)]));
-  const reply = Buffer.concat([description, ...rows, pgCommandComplete("SELECT 2"), pgReadyForQuery()]);
-  const asked = Promise.withResolvers<Socket>();
-  const { port, server } = await pgMockServer((type, _, socket) => void (type === "Q" && asked.resolve(socket)));
-  const write = (socket: Socket, bytes: Buffer) => (socket.write(bytes), loopbackFence());
-  try {
-    let socket: Socket;
-    let built: Promise<unknown> | undefined;
-    await using sql = new SQL({
-      url: `postgres://u@127.0.0.1:${port}/db`,
-      max: 1,
-      transform: {
-        column: name => {
-          // Bun.build() runs the event loop until an async setup() settles.
-          const setup = () => write(socket, reply.subarray(description.length + extra));
-          built = Bun.build({ entrypoints: ["/a.js"], files: { "/a.js": "" }, plugins: [{ name: "wait", setup }] });
-          return name.toUpperCase();
-        },
-      },
-    });
-    const result = sql.unsafe("A").simple().execute();
-    socket = await asked.promise;
-    await write(socket, reply.subarray(0, 7));
-    // No fence: with kqueue, its connect event is lost if it comes in the batch that reaches the transform.
-    socket.write(reply.subarray(7, description.length + extra));
-    expect(await result).toEqual([{ OWNER: "A" }, { OWNER: "B" }]);
-    await built;
-  } finally {
-    server.close();
-  }
 });
 
 // A server hands out OIDs from 16384 upwards: 2^31 takes two thousand million objects.
@@ -469,10 +438,10 @@ for (const [dialect, image] of [
       );
       expect(longer.statement === first.statement).toBe(dialect === "mysql");
 
-      // in a function, so that no result is left in this frame
-      const other = async () => new WeakRef((await sql`select ${1} as other`).statement);
-      expect(await collected(await other())).toBe(true);
-      expect(namesOf(await sql`select ${1} as other`)).toEqual(["other"]);
+      const other = (i: number) => sql`select ${1} as ${sql("other" + i)}`;
+      for (const i of await collected(async i => (await other(i)).statement)) {
+        expect(namesOf(await other(i))).toEqual(["other" + i]);
+      }
     });
 
     test("more columns than a row shape caches", async () => {

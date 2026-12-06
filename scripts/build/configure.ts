@@ -269,10 +269,8 @@ export async function configure(cfg: Config, toolchain: Toolchain): Promise<Conf
 
   checkWorkarounds(cfg);
 
-  // Windows cross-compile: make sure the MSVC CRT + Windows SDK splat is
-  // usable BEFORE the graph is emitted — emitBun() enumerates its include
-  // dirs (llvm-rc's /I flags) at configure time, so the sysroot must exist
-  // by then, not just before the build runs. CI fetches a missing sysroot into
+  // Windows cross-compile: every compile and link reads the MSVC CRT + Windows
+  // SDK splat, and no edge produces it. CI fetches a missing sysroot into
   // the per-build cache; local builds require a provisioned one (the fetch
   // would be a surprise multi-GB download) and only get the case-alias
   // fixup + completeness check.

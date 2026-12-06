@@ -120,10 +120,6 @@ bun-debug test "C:\bun\test\js\bun\resolve\import-meta.test.js"
 
 ## Troubleshooting
 
-### .rc file fails to build
-
-`llvm-rc.exe` is odd; don't use it. Use `rc.exe` instead: make sure you are in a Visual Studio dev terminal, and check `rc /?` to confirm it is `Microsoft Resource Compiler`.
-
 ### failed to write output 'bun-debug.exe': permission denied
 
 You cannot overwrite `bun-debug.exe` while it is open. You likely have a running instance, maybe in the VS Code debugger.

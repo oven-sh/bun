@@ -9,7 +9,7 @@
 #include "JSReadableStream.h"
 #include "JSReadableStreamDefaultController.h"
 #include "WebCoreJSBuiltins.h"
-#include "ZigGeneratedClasses.h"
+#include "GeneratedReadableStream.h"
 #include "ZigGlobalObject.h"
 
 #include <JavaScriptCore/CallData.h>
@@ -44,10 +44,16 @@ static JSReadableStream* toReadableStream(Zig::GlobalObject* globalObject, Throw
 using namespace JSC;
 using namespace WebCore;
 using namespace Bun::WebStreams;
+using Bun::Bindgen::Generated::JSBlobInternalReadableStreamSource;
+using Bun::Bindgen::Generated::JSBytesInternalReadableStreamSource;
+using Bun::Bindgen::Generated::JSFileInternalReadableStreamSource;
 
 // A JSReadableStream's tag and native source. Pure: no scope, no traps, no script.
 static int32_t tagOfStream(JSReadableStream* stream, void** ptr)
 {
+    // An errored stream reads as a JS stream: its readers get the stored error, which the native source does not have.
+    if (stream->m_state == ReadableStreamState::Errored)
+        return 0;
     // The RAW handle slot, not nativePtrForJS(): a transferred stream still tags.
     JSValue handle = stream->m_nativePtr.get();
     if (handle.isEmpty() || !handle.isCell())
@@ -73,6 +79,15 @@ extern "C" int32_t ReadableStreamTag__taggedStream(JSC::EncodedJSValue value, vo
 {
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(value));
     return stream ? tagOfStream(stream, ptr) : -1;
+}
+
+// The tag for a consumer that would read the native source itself. A stream that was started or locked reads as a JS stream.
+extern "C" int32_t ReadableStreamTag__unstarted(JSC::EncodedJSValue value, void** ptr)
+{
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(value));
+    if (!stream)
+        return -1;
+    return stream->hasPendingNativeSource() ? tagOfStream(stream, ptr) : 0;
 }
 
 extern "C" int32_t ReadableStreamTag__tagged(Zig::GlobalObject* globalObject, JSC::EncodedJSValue* possibleReadableStream, void** ptr)
@@ -111,10 +126,8 @@ extern "C" bool ReadableStream__tee(JSC::EncodedJSValue possibleReadableStream, 
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    // Body clone tees with cloneForBranch2 = false (share chunk refs) like Node/Chrome/Firefox;
-    // the spec's per-chunk StructuredClone makes an N-deep clone chain retain N copies of the body
-    // (whatwg/streams#1156).
-    auto branches = readableStreamTee(globalObject, stream);
+    // Both bodies share each chunk on purpose. The spec's copy (cloneForBranch2) costs the size of the body for each clone (whatwg/streams#1156).
+    auto branches = readableStreamTee(globalObject, stream, /* isBodyClone */ true);
     RETURN_IF_EXCEPTION(scope, false);
 
     *possibleReadableStream1 = JSValue::encode(branches.first);
@@ -182,25 +195,92 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void ReadableStream__error(JSC::EncodedJSV
     Bun::WebStreams::webStreamControllerError(globalObject, stream, JSValue::decode(reason));
 }
 
-extern "C" void ReadableStream__detach(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject)
+extern "C" uint8_t ReadableStream__bodyFacts(JSC::EncodedJSValue possibleReadableStream)
 {
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
-    if (!stream) [[unlikely]]
-        return;
-    stream->m_nativePtr.set(globalObject->vm(), stream, jsNumber(-1));
-    stream->m_disturbed = true;
+    return stream ? stream->m_bodyFacts : 0;
 }
 
-// A native sink (fetch body / S3 / FileSink) has attached directly without a reader.
-// Mark the stream disturbed+locked so .locked, .getReader(), and the body-mixin
-// disturbed checks behave as they do after readStreamIntoSink acquires a reader.
-extern "C" void ReadableStream__lockNative(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*)
+extern "C" void ReadableStream__setBodyFacts(JSC::EncodedJSValue possibleReadableStream, uint8_t facts)
+{
+    if (auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream)))
+        stream->m_bodyFacts = facts;
+}
+
+// Closed with nothing ever read or attached: the queue was empty at close, so no byte can come out.
+extern "C" bool ReadableStream__isClosedUnread(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*)
+{
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    return stream && stream->m_state == ReadableStreamState::Closed && !stream->m_disturbed && !isReadableStreamLocked(stream);
+}
+
+// A Body consumer took this stream's contents; its spec reader is never released.
+extern "C" void ReadableStream__markConsumedAsBody(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*)
 {
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
     if (!stream) [[unlikely]]
         return;
+    stream->markConsumedAsBody();
+}
+
+// markConsumedAsBody for Rust `to_any_blob`, which took the payload of a stream nothing started: no reader exists to close it.
+extern "C" void ReadableStream__closeConsumedAsBody(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject)
+{
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    if (!stream) [[unlikely]]
+        return;
+    stream->markConsumedAsBody();
+    ASSERT(!stream->m_reader);
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(JSC::getVM(globalObject));
+    readableStreamCloseIfPossible(globalObject, stream);
+    scope.assertNoExceptionExceptTermination();
+}
+
+// The `lockedStream` slot (ReadableStream.bind.ts): the only way from a natively locked stream's source back to the stream.
+static WriteBarrier<Unknown>* lockedStreamSlot(JSCell* handle)
+{
+    if (auto* bytesSource = dynamicDowncast<JSBytesInternalReadableStreamSource>(handle))
+        return &bytesSource->m_lockedStream;
+    if (auto* fileSource = dynamicDowncast<JSFileInternalReadableStreamSource>(handle))
+        return &fileSource->m_lockedStream;
+    return nullptr;
+}
+
+static void lockNative(JSC::VM& vm, JSReadableStream* stream)
+{
     stream->m_disturbed = true;
     stream->m_lockedWithoutReader = true;
+    JSValue handle = stream->m_nativePtr.get();
+    if (handle.isEmpty() || !handle.isCell())
+        return;
+    if (auto* slot = lockedStreamSlot(handle.asCell()))
+        slot->set(vm, handle.asCell(), stream);
+}
+
+// Locks the stream for a native sink about to attach to its source. Returns false, changing nothing, if it was started or locked: the caller reads it through a reader.
+extern "C" bool ReadableStream__tryLockNative(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject)
+{
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    if (!stream || !stream->hasPendingNativeSource())
+        return false;
+    lockNative(JSC::getVM(globalObject), stream);
+    return true;
+}
+
+// The source of a stream that ReadableStream__tryLockNative locked dropped its sink: error the stream with `reason`, or close it if `reason` is empty.
+extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__NativeStreamSource__endLockedStream(JSC::EncodedJSValue encodedHandle, Zig::GlobalObject* globalObject, JSC::EncodedJSValue reason)
+{
+    auto* slot = lockedStreamSlot(JSValue::decode(encodedHandle).asCell());
+    if (!slot || !slot->get())
+        return;
+    auto* stream = uncheckedDowncast<JSReadableStream>(slot->get());
+    slot->clear();
+
+    JSValue error = JSValue::decode(reason);
+    if (error.isEmpty())
+        readableStreamCloseIfPossible(globalObject, stream);
+    else
+        Bun::WebStreams::webStreamControllerError(globalObject, stream, error);
 }
 
 extern "C" JSC::EncodedJSValue ReadableStream__empty(Zig::GlobalObject* globalObject)
@@ -214,12 +294,18 @@ extern "C" JSC::EncodedJSValue ReadableStream__empty(Zig::GlobalObject* globalOb
     return JSValue::encode(stream);
 }
 
-extern "C" JSC::EncodedJSValue ReadableStream__used(Zig::GlobalObject* globalObject)
+// A locked stand-in for a body's stream. `consumed`: the body was read to its end (closed, disturbed), not still being read.
+extern "C" JSC::EncodedJSValue ReadableStream__used(Zig::GlobalObject* globalObject, bool consumed)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = createReadableStream(globalObject, SourceKind::Nothing, nullptr, jsUndefined());
     RETURN_IF_EXCEPTION(scope, {});
+    if (consumed) {
+        stream->m_disturbed = true;
+        readableStreamClose(globalObject, stream);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
     acquireReadableStreamDefaultReader(globalObject, stream);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(stream);
@@ -327,13 +413,13 @@ extern "C" JSC::EncodedJSValue ZigGlobalObject__readableStreamToJSON(Zig::Global
     RELEASE_AND_RETURN(scope, JSValue::encode(readableStreamToJSON(globalObject, stream)));
 }
 
-extern "C" JSC::EncodedJSValue ZigGlobalObject__readableStreamToBlob(Zig::GlobalObject* globalObject, JSC::EncodedJSValue streamValue)
+extern "C" JSC::EncodedJSValue ZigGlobalObject__readableStreamToBodyBlob(Zig::GlobalObject* globalObject, JSC::EncodedJSValue streamValue, JSC::EncodedJSValue contentType)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = toReadableStream(globalObject, scope, streamValue);
     RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, JSValue::encode(readableStreamToBlob(globalObject, stream)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(readableStreamToBodyBlob(globalObject, stream, JSValue::decode(contentType))));
 }
 
 extern "C" JSC::EncodedJSValue ZigGlobalObject__readableStreamToFormData(Zig::GlobalObject* globalObject, JSC::EncodedJSValue streamValue, JSC::EncodedJSValue contentType)

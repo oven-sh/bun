@@ -24,19 +24,19 @@
 #include "HttpContextData.h"
 #include "HttpResponseData.h"
 #include "AsyncSocket.h"
-#include "WebSocketData.h"
 #include "SocketKinds.h"
 
 #include <string>
 #include <string_view>
 #include "MoveOnlyFunction.h"
 #include "HttpParser.h"
+#include "Utilities.h"
 #include <span>
 #include <array>
 #include <mutex>
+#include <utility>
+#include <openssl/ssl.h>
 
-
-extern "C" void Bun__NodeHTTP__onReadsResumable(int ssl, struct us_socket_t *s);
 
 namespace uWS {
 
@@ -101,15 +101,10 @@ struct HttpContext {
     template<bool> friend struct TemplatedApp;
     template<bool> friend struct HttpResponse;
 private:
-    HttpContext() = default;
-
     /* Embedded list-head for accepted sockets. The vtable is `httpVTable` below;
      * SSL_CTX comes from the listener, not from here. */
     us_socket_group_t group{};
     HttpContextData<SSL> data;
-
-    /* Minimum allowed receive throughput per second (clients uploading less than 16kB/sec get dropped) */
-    static constexpr int HTTP_RECEIVE_THROUGHPUT_BYTES = 16 * 1024;
 
     /* Not constexpr — the ordinals are linked from `src/uws_sys/SocketKind.rs`
      * so a reorder there can't silently mis-route us. Only ever read
@@ -117,11 +112,12 @@ private:
     static unsigned char socketKind() { return SSL ? US_SOCKET_KIND_UWS_HTTP_TLS : US_SOCKET_KIND_UWS_HTTP; }
 
 public:
-    /* node:http flood prevention: re-feed parked request bytes through the same
-     * parse path fresh socket data takes. The caller guarantees the buffer has
-     * LIBUS_RECV_BUFFER_PADDING of writable slack past `length`. */
-    static us_socket_t *feedNodeHttpData(us_socket_t *s, char *data, int length) {
-        return onData<true>(s, data, length);
+    /* Seconds a node:http connection stays open after a parse error whose 'clientError' listener kept the socket. */
+    static constexpr uint8_t NODE_PARSE_ERROR_TIMEOUT_S = 10;
+
+    /* Such a socket no longer has an HttpResponseData. */
+    static bool isClosedOrUpgraded(us_socket_t *s) {
+        return us_socket_is_closed(s) || us_socket_kind(s) != socketKind();
     }
 
     us_socket_group_t *getSocketGroup() {
@@ -141,6 +137,9 @@ public:
     }
 
 private:
+    /* From accept until the TLS handshake has to be done. */
+    static constexpr unsigned int HANDSHAKE_TIMEOUT_SECONDS = 10;
+
     /* ── vtable handlers ─────────────────────────────────────────────────── */
 
     static void onHandshake(us_socket_t *s, int success, struct us_bun_verify_error_t verify_error, void * /*custom_data*/) {
@@ -149,36 +148,39 @@ private:
             HttpContextData<SSL> *httpContextData = getSocketContextDataS(s);
             // Set per-socket authorization status
             auto *httpResponseData = reinterpret_cast<HttpResponseData<SSL> *>(us_socket_ext(s));
-            /* The app-level flag reflects the default entry; a per-serverName
-             * entry adds its own client-certificate policy for its name. */
-            bool rejectUnauthorized = httpContextData->flags.rejectUnauthorized ||
-                us_socket_server_name_reject_unauthorized(s);
-            if(rejectUnauthorized) {
+            auto tellNodeHttp = [&]() {
+                if (httpResponseData->socketData) {
+                    httpContextData->nodeHttpHooks->onHandshake(httpResponseData->socketData, success, verify_error);
+                }
+            };
+            /* Opened already: this reports the failure of the established session, and usockets closes behind it. */
+            if (httpResponseData->filteredOpen) {
+                tellNodeHttp();
+                return;
+            }
+            if (us_socket_rejects_unauthorized(s)) {
                 if(!success || verify_error.error != 0) {
+                    tellNodeHttp();
                     // we failed to handshake, close the socket
-                    us_socket_close(s, 0, nullptr);
+                    if (!us_socket_is_closed(s)) {
+                        us_socket_close_now(s);
+                    }
                     return;
                 }
             }
-            /* This bit backs node's `socket._secureEstablished` (via
-             * JSNodeHTTPServerSocket::isAuthorized → handle.secureEstablished),
-             * i.e. "TLS handshake completed", not "peer cert verified". A
-             * server that doesn't requestCert will always see
-             * verify_error.error != 0 (no client cert), so do NOT fold the
-             * verify result in here — that would make every HTTPS request
-             * report _secureEstablished = false. Peer-cert authorization is
-             * surfaced separately (rejectUnauthorized above / tls.authorized). */
-            httpResponseData->isAuthorized = success;
-            httpResponseData->peerCertVerified = success && verify_error.error == 0;
-            httpResponseData->peerCertVerifyErrorCode = verify_error.code;
-
             /* Any connected socket should timeout until it has a request */
             ((HttpResponse<SSL> *) s)->resetTimeout();
 
             /* Call filter */
             httpResponseData->filteredOpen = true;
+            httpResponseData->isIdle = fromSocket(s)->isNodeHttp();
             for (auto &f : httpContextData->filterHandlers) {
                 f((HttpResponse<SSL> *) s, 1);
+            }
+
+            /* Last: a 'secureConnection' listener can close the server, which closes the connections that count as idle. */
+            if (!us_socket_is_closed(s)) {
+                tellNodeHttp();
             }
 
             if (httpContextData->onHttp2 && !us_socket_is_closed(s) && us_socket_alpn_is_h2(s)) {
@@ -198,10 +200,10 @@ private:
         } else {
             new (us_socket_ext(s)) HttpResponseData<SSL>;
         }
-          /* Any connected socket should timeout until it has a request */
-        ((HttpResponse<SSL> *) s)->resetTimeout();
-
         HttpContextData<SSL> *httpContextData = getSocketContextDataS(s);
+
+        /* Any connected socket should timeout until it has a request */
+        ((HttpResponse<SSL> *) s)->setTimeout(httpContextData->idleTimeout);
 
         /* node:http compat: the headers/request timeout window opens at accept
          * (mirrors the parser-initialize timestamp in Node's ConnectionsList),
@@ -210,16 +212,25 @@ private:
             ((HttpResponseData<SSL, true> *) us_socket_ext(s))->lastMessageStartMs = nodeCompatMonotonicMs();
         }
 
+        /* A pause for backed-up responses, parked requests or an unread body lifts when response bytes
+         * drain, and after a hangup they never do. Node.js destroys the socket on the failed write. */
+        s->hangup_closes_unsent = 1;
+
         /* A peer FIN must not tear the connection down at the loop level:
          * onEnd() below decides whether to close right away (idle, or a
          * response the application is still producing) or to keep writing
          * response bytes already handed to uWS. Without this flag the loop
-         * (and openssl.c us_internal_ssl_on_end for TLS) force-closes the
+         * (and openssl.cpp us_internal_ssl_on_end for TLS) force-closes the
          * socket right after dispatching onEnd, discarding those bytes.
          * onEnd's defer and onWritable's close gate use hasFullyDrained(),
          * which accounts for the TLS ciphertext spill, so they are accurate
          * for both transports. */
         s->flags.allow_half_open = 1;
+
+        /* onHandshake arms the idle timeout. node:https has the handshakeTimeout of its socket. */
+        if constexpr (SSL) {
+            us_socket_timeout(s, IsNodeHttp ? 0 : HANDSHAKE_TIMEOUT_SECONDS);
+        }
 
         /* Call filter: accepted (both transports)... */
         ((AsyncSocketData<SSL> *) us_socket_ext(s))->filteredAccept = true;
@@ -229,6 +240,8 @@ private:
         /* ...and open (TLS: once the handshake completes, in onHandshake) */
         if(!SSL) {
             ((AsyncSocketData<SSL> *) us_socket_ext(s))->filteredOpen = true;
+            /* node:http: a connection that has received nothing is idle (nodejs/node 417aacbc365). */
+            ((AsyncSocketData<SSL> *) us_socket_ext(s))->isIdle = IsNodeHttp;
             for (auto &f : httpContextData->filterHandlers) {
                 f((HttpResponse<SSL> *) s, 1);
             }
@@ -237,8 +250,30 @@ private:
         return s;
     }
 
+    /* The application still owes the response, or the rest of a body that it streams. */
+    static bool isResponseUndetermined(uint32_t state) {
+        return (state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING)
+            && !(state & (HttpResponseData<SSL>::HTTP_END_CALLED | HttpResponseData<SSL>::HTTP_FIXED_LENGTH_FILE_BODY));
+    }
+
+    /* No close_notify, which says that the stream is whole, over a response that isn't finished or isn't sent. The second close drops what TLS still holds. */
+    static us_socket_t *closeOverUnfinishedResponse(us_socket_t *s) {
+        if (((HttpResponse<SSL> *) s)->isCloseDelimitedAndUnfinished()) {
+            return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_CONNECTION_RESET, nullptr);
+        }
+        us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN, nullptr);
+        return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN, nullptr);
+    }
+
+    /* Closes a socket that JavaScript destroyed during its parse. The bit goes first: a TLS socket with spilled ciphertext defers its own close, and a second close would drop the spill. */
+    static void closeDestroyedNodeHttpSocket(us_socket_t *s, HttpResponseData<SSL> *httpResponseData) {
+        httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_NODE_CLOSE_AFTER_MESSAGE;
+        httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED;
+        us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN, nullptr);
+    }
+
     template <bool IsNodeHttp>
-    static us_socket_t *onClose(us_socket_t *s, int /*code*/, void * /*reason*/) {
+    static us_socket_t *onClose(us_socket_t *s, int code, void * /*reason*/) {
         ((AsyncSocket<SSL> *)s)->uncorkWithoutSending();
 
         /* Get socket ext */
@@ -248,38 +283,26 @@ private:
         /* Call filter */
         HttpContextData<SSL> *httpContextData = getSocketContextDataS(s);
 
-        bool nodeHttpTunnelAfterBody = false;
-        if constexpr (IsNodeHttp) nodeHttpTunnelAfterBody = (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_TUNNEL_AFTER_BODY) != 0;
-        if(httpResponseData->isConnectRequest || nodeHttpTunnelAfterBody) {
-            if (httpResponseData->socketData && httpContextData->onSocketData) {
-                httpContextData->onSocketData(httpResponseData->socketData, SSL, s, "", 0, true);
-            }
-            if(httpResponseData->inStream) {
-                httpResponseData->inStream(reinterpret_cast<HttpResponse<SSL> *>(s), "", 0, true, httpResponseData->userData);
-                httpResponseData->inStream = nullptr;
-            }
+        /* No end of its own is left for the body of a Bun.serve CONNECT, or of a node:http Upgrade request that waits to leave HTTP. */
+        /* Bun.serve ends it from onAborted, once that is set. */
+        bool endBody = httpResponseData->isConnectRequest && !httpResponseData->onAborted;
+        if constexpr (IsNodeHttp) endBody = (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_LEAVE_AFTER_BODY) != 0;
+        if (endBody && httpResponseData->inStream) {
+            httpResponseData->inStream(reinterpret_cast<HttpResponse<SSL> *>(s), "", 0, true, httpResponseData->userData);
+            httpResponseData->inStream = nullptr;
         }
 
+        ((HttpResponse<SSL> *) s)->reportGone();
 
-        if (httpResponseData->filteredOpen) {
-            for (auto &f : httpContextData->filterHandlers) {
-                f((HttpResponse<SSL> *) s, -1);
-            }
+        if (httpResponseData->socketData) {
+            /* Above FAST_SHUTDOWN the code is the error of the failed read (a peer RST). */
+            int readError = code > LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN ? code : 0;
+            httpContextData->nodeHttpHooks->onClosed(httpResponseData->socketData, readError, (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_PEER_ENDED) != 0);
         }
-        if (httpResponseData->filteredAccept) {
-            for (auto &f : httpContextData->filterHandlers) {
-                f((HttpResponse<SSL> *) s, -2);
-            }
-        }
+        ((HttpResponse<SSL> *) s)->abortRequest();
 
-        if (httpResponseData->socketData && httpContextData->onSocketClosed) {
-            httpContextData->onSocketClosed(httpResponseData->socketData, SSL, s);
-        }
-        /* Signal broken HTTP request only if we have a pending request */
-        if (httpResponseData->onAborted != nullptr && httpResponseData->userData != nullptr) {
-            httpResponseData->onAborted((HttpResponse<SSL> *)s, httpResponseData->userData);
-        }
-
+        /* A write from one of the callbacks corks again. */
+        ((AsyncSocket<SSL> *)s)->uncorkWithoutSending();
 
         /* Destruct the type onOpen<IsNodeHttp> constructed */
         if constexpr (IsNodeHttp) {
@@ -299,11 +322,26 @@ private:
         return us_socket_close(s, 0, nullptr);
     }
 
+    /* A TLS send that the kernel rejected ends the write side too, and the next writable event closes the socket.
+     * Like Node, node:https still dispatches the requests that came with this read. */
+    template <bool IsNodeHttp>
+    static bool isShutDownByOwner(us_socket_t *s) {
+        if constexpr (SSL && IsNodeHttp) {
+            if (us_socket_rejected_send_error(s) && !(SSL_get_shutdown((const ssl_st *) us_socket_get_native_handle(s)) & SSL_SENT_SHUTDOWN)) {
+                return false;
+            }
+        }
+        return us_socket_is_shut_down(s);
+    }
+
+    /* Not for the body of an accepted Upgrade request: a socket that is shut down can't leave HTTP behind it. */
+    static bool readsBodyBehindOwnFin(HttpResponseData<SSL> *httpResponseData) {
+        return (httpResponseData->state & (HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED | HttpResponseData<SSL>::HTTP_NODE_LEAVE_AFTER_BODY)) == HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED
+            && httpResponseData->inStream != nullptr;
+    }
+
     template <bool IsNodeHttp>
     static us_socket_t *onData(us_socket_t *s, char *data, int length) {
-        // ref the socket to make sure we process it entirely before it is closed
-        us_socket_ref(s);
-
         // total overhead is about 210k down to 180k
         // ~210k req/sec is the original perf with write in data
         // ~200k req/sec is with cork and formatting
@@ -311,16 +349,24 @@ private:
         // ~180k - 190k req/sec is with varying routing
 
         HttpContextData<SSL> *httpContextData = getSocketContextDataS(s);
+        HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(s);
 
-        /* Do not accept any data while in shutdown state */
-        if (us_socket_is_shut_down((us_socket_t *) s)) {
-            /* Balance the us_socket_ref above — every other return path
-             * reaches the unref via returnedData. */
-            us_socket_unref(s);
-            return s;
+        if constexpr (IsNodeHttp) {
+            ((HttpResponseData<SSL, true> *) httpResponseData)->bytesRead += (unsigned int) length;
+            /* The FIN waited for the response, so the kernel can still hold its end. A timeout that closes under these bytes resets it. */
+            constexpr uint32_t finFollowedDrain = HttpResponseData<SSL>::HTTP_NODE_SHUTDOWN_AFTER_DRAIN | HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED;
+            if ((httpResponseData->state & finFollowedDrain) == finFollowedDrain && httpResponseData->socketData) [[unlikely]] {
+                httpContextData->nodeHttpHooks->onUnheardRead(httpResponseData->socketData);
+                if (us_socket_is_closed(s)) {
+                    return s;
+                }
+            }
         }
 
-        HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(s);
+        /* Do not accept any data while in shutdown state. node:http is half-open: the socket of 'connect' or 'upgrade' and the body of the request in flight still read after socket.end(). */
+        if (us_socket_is_shut_down((us_socket_t *) s) && !(IsNodeHttp && httpResponseData->isParserDetached()) && !readsBodyBehindOwnFin(httpResponseData)) {
+            return s;
+        }
 
         /* HTTP/2: a cleartext connection that opens with the prior-knowledge
          * preface (RFC 9113 §3.3) moves to the Http2Context before the
@@ -335,27 +381,22 @@ private:
                 unsigned int n = (unsigned int) length < 24u - matched ? (unsigned int) length : 24u - matched;
                 bool isPrefix = memcmp(data, preface + matched, n) == 0;
                 if (isPrefix && matched + n >= 4) {
-                    us_socket_unref(s);
                     return httpContextData->onHttp2(httpContextData->http2Context, s, data, length, matched);
                 }
                 if (isPrefix) {
                     httpResponseData->h2PrefaceMatched = (unsigned char) (matched + n);
-                    us_socket_unref(s);
                     return s;
                 }
                 httpResponseData->h2PrefaceMatched = HttpResponseData<SSL>::PROTOCOL_DECIDED;
                 if (!httpContextData->allowHttp1) {
-                    us_socket_unref(s);
                     return rejectHttp1(s);
                 }
                 if (matched) {
                     /* Not HTTP/2 after all: give the HTTP/1 parser the bytes we held back. */
-                    replay.reserve(LIBUS_RECV_BUFFER_PADDING * 2 + matched + (size_t) length);
-                    replay.assign(LIBUS_RECV_BUFFER_PADDING, '\0');
+                    replay.reserve(matched + (size_t) length);
                     replay.append(preface, matched);
                     replay.append(data, (size_t) length);
-                    replay.append(LIBUS_RECV_BUFFER_PADDING, '\0');
-                    data = replay.data() + LIBUS_RECV_BUFFER_PADDING;
+                    data = replay.data();
                     length += matched;
                 }
             }
@@ -364,60 +405,87 @@ private:
             if (httpContextData->onHttp2 && httpResponseData->h2PrefaceMatched != HttpResponseData<SSL>::PROTOCOL_DECIDED) {
                 httpResponseData->h2PrefaceMatched = HttpResponseData<SSL>::PROTOCOL_DECIDED;
                 if (!httpContextData->allowHttp1) {
-                    us_socket_unref(s);
                     return rejectHttp1(s);
+                }
+            }
+        }
+
+        if constexpr (IsNodeHttp) {
+            if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_RAW_READS) && httpResponseData->socketData) [[unlikely]] {
+                httpContextData->nodeHttpHooks->onRawRead(httpResponseData->socketData, data, length);
+                /* That ran JavaScript: a closed or upgraded socket no longer has an HttpResponseData. */
+                if (isClosedOrUpgraded(s)) {
+                    return s;
                 }
             }
         }
 
         /* node:http compat: HTTP parsing stopped on this connection (a parse error
          * was already delivered to 'clientError', or the JS layer freed the
-         * parser); ignore further request bytes. CONNECT/Upgrade tunnels are not
-         * parsed as HTTP and keep flowing below. */
+         * parser); ignore further request bytes. */
         if constexpr (IsNodeHttp) {
-            if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED) && !httpResponseData->isConnectRequest) {
-                us_socket_unref(s);
+            if (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED) {
+                /* Like llhttp, a failed parser reports its error again for every read a 'clientError' listener lets through. */
+                HttpParserError parseError = ((HttpResponseData<SSL, true> *) httpResponseData)->parseError;
+                if (parseError != HTTP_PARSER_ERROR_NONE && httpContextData->onClientError && !httpResponseData->isParserDetached()) {
+                    httpContextData->onClientError(SSL, s, parseError, data, length);
+                }
                 return s;
             }
+        }
+        if constexpr (!IsNodeHttp) {
+            httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_PEER_SENT_ALL;
+        }
+        /* Nor is anything parsed behind a complete response that closes the connection, while that response drains (onWritable closes then). */
+        if (httpResponseData->isDrainingBeforeClose() && !httpResponseData->isConnectRequest) [[unlikely]] {
+            return s;
         }
 
         /* Cork this socket */
         ((AsyncSocket<SSL> *) s)->cork();
 
-        /* Mark that we are inside the parser now. Save/restore the parsed
-         * socket: node:http's read replay can nest a parse inside another
-         * socket's dispatch. */
-        httpContextData->flags.isParsingHttp = true;
-        struct us_socket_t *prevParsingSocket = httpContextData->parsingSocket;
-        httpContextData->parsingSocket = s;
+        /* Mark that we are inside the parser now */
+        typename HttpContextData<SSL>::Parse thisParse{s, data + length};
+        httpContextData->parsing = &thisParse;
+        const bool wasIdle = httpResponseData->isIdle;
         httpResponseData->isIdle = false;
 
-        /* node:http compat: maintain the headers/request timeout window (see
-         * the requestHandler/dataHandler hooks and the post-parse check). */
-        const bool trackNodeHttpTimings = IsNodeHttp && !httpResponseData->isConnectRequest;
-
-        // clients need to know the cursor after http parse, not servers!
-        // how far did we read then? we need to know to continue with websocket parsing data? or?
-
-        /* The return value is entirely up to us to interpret. The HttpParser cares only for whether the returned value is DIFFERENT from passed user */
-
-        /* node:http compat: the trailer capture lives in the IsNodeHttp=true ext
-         * block; the Bun.serve instantiation passes nullptr (and its parser
-         * instantiation contains no use of it). */
-        std::string *nodeHttpRequestTrailers = nullptr;
-        if constexpr (IsNodeHttp) {
-            auto *nodeHttpResponseData = (HttpResponseData<SSL, true> *) httpResponseData;
-            nodeHttpRequestTrailers = &nodeHttpResponseData->nodeHttpRequestTrailers;
+        /* Bun.serve: a connection has one response slot. While it's taken, the parser parks the next request instead of parsing it. */
+        if constexpr (!IsNodeHttp) {
+            httpResponseData->updateParkAtNextBoundary();
         }
 
-        auto result = httpResponseData->template consumePostPadded<IsNodeHttp>(httpContextData->maxHeaderSize, httpResponseData->isConnectRequest, httpContextData->flags.requireHostHeader,httpContextData->flags.useStrictMethodValidation, httpContextData->flags.useInsecureHTTPParser, httpContextData->flags.useLenientTransferEncoding, nodeHttpRequestTrailers, &httpResponseData->chunkedExtensionsByteCount, data, (unsigned int) length, s, [httpContextData](void *s, HttpRequest *httpRequest) -> void * {
+        /* node:http compat: maintain the headers/request timeout window (see
+         * the two handlers and the post-parse check). */
+        constexpr bool trackNodeHttpTimings = IsNodeHttp;
 
+        /* node:http answers a request without Host itself, in its turn, like Node's parserOnIncoming. */
+        const http1::Options options = {httpContextData->maxHeaderSize, httpContextData->maxHeadersCount, !IsNodeHttp,
+            httpContextData->flags.useInsecureHTTPParser, httpContextData->flags.useLenientTransferEncoding};
 
-            /* For every request we reset the timeout and hang until user makes action */
-            /* Warning: if we are in shutdown state, resetting the timer is a security issue! */
-            us_socket_timeout((us_socket_t *) s, 0);
+        http1::Socket socket = {httpResponseData, s, [](void *s, const http1::Request *parsed) -> void * {
 
+            HttpRequest request(parsed), *httpRequest = &request;
+            HttpContextData<SSL> *httpContextData = getSocketContextDataS((us_socket_t *) s);
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext((us_socket_t *) s);
+
+            /* node:http parses on behind a complete response that closes the connection, like llhttp, and stops at the next request. */
+            if constexpr (IsNodeHttp) {
+                if (httpResponseData->isDrainingBeforeClose()) [[unlikely]] {
+                    return stopBehindClosingResponse((us_socket_t *) s, httpResponseData);
+                }
+                /* TLS holds the FIN of socket.end() back behind unsent ciphertext. As behind the FIN, no request follows: no onWritable would end its pause. */
+                if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED) && !us_socket_is_shut_down((us_socket_t *) s)) [[unlikely]] {
+                    httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED;
+                    ((HttpResponseData<SSL, true> *) httpResponseData)->lastMessageStartMs = 0;
+                    httpResponseData->isIdle = !(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->nodeHttpQueuedPipelinedCount == 0;
+                    return stopBehindClosingResponse((us_socket_t *) s, httpResponseData);
+                }
+            }
+
+            /* Every request starts from the server's idle timeout. */
+            /* Warning: if we are in shutdown state, resetting the timer is a security issue! */
+            ((HttpResponse<SSL> *) s)->setTimeout(httpContextData->idleTimeout);
 
             /* node:http compat: the JS layer stopped HTTP processing on this
              * connection (the user emitted 'close' on the socket - Node frees
@@ -440,112 +508,88 @@ private:
                 nodeHttpResponseData->headersCompleted = true;
             }
 
-            /* Are we not ready for another request yet? Terminate the connection.
-             * Important for denying async pipelining until, if ever, we want to support it.
-             * Otherwise requests can get mixed up on the same connection. We still support sync pipelining. */
-            bool hasQueuedPipelinedResponses = false;
-            if constexpr (IsNodeHttp) hasQueuedPipelinedResponses = httpResponseData->nodeHttpQueuedPipelinedCount > 0;
-            if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) || hasQueuedPipelinedResponses) {
+            bool isResponseOwed = httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
+            if constexpr (IsNodeHttp) {
+                /* A response that has ended keeps the connection until onWritable has told it that its bytes are out. */
+                isResponseOwed = isResponseOwed || httpResponseData->nodeHttpQueuedPipelinedCount > 0 || httpResponseData->onWritable != nullptr;
+                /* Node's flood prevention. The rest of this read is still parsed: the pause holds from the next read until onWritable has sent these bytes, or the tail of a res.write(). */
+                if (((AsyncSocket<SSL> *) s)->getBufferedAmount() > 0 || httpResponseData->onWritable != nullptr) [[unlikely]] {
+                    ((HttpResponse<SSL> *) s)->pauseReads(HttpResponseData<SSL>::READ_PAUSE_FLOOD);
+                }
+            }
+            if (isResponseOwed) [[unlikely]] {
                 if constexpr (!IsNodeHttp) {
-                    us_socket_close((us_socket_t *) s, 0, nullptr);
+                    /* The parser parks a request that arrives while a response is pending, so this
+                     * only guards against interleaved responses. Responses that completed earlier in
+                     * this read can still sit in the cork buffer. close() sends them first. */
+                    ASSERT_NOT_REACHED();
+                    ((AsyncSocket<SSL> *) s)->close();
                     return nullptr;
                 } else {
-
-                /* node:http supports async pipelining: the request is dispatched
-                 * while the previous response is still in flight and the JS layer
-                 * queues its response (res.socket === null until it becomes the
-                 * connection's current response). The per-response state reset is
-                 * skipped here - it still belongs to the in-flight response - and
-                 * is applied by JSNodeHTTPServerSocket::startPipelinedResponse()
-                 * when the queued response is activated. Node keeps reading and
-                 * dispatching pipelined requests while responses are queued (its
-                 * parserOnIncoming only pauses the socket once the outgoing data
-                 * backs up), so reads are paused only when this connection already
-                 * has unsent outgoing backpressure; they resume once the pipeline
-                 * drains and the backpressure flushes (startPipelinedResponse /
-                 * onWritable). */
-                httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_PIPELINED_DISPATCH;
-                httpResponseData->nodeHttpQueuedPipelinedCount++;
-                if (((AsyncSocket<SSL> *) s)->getBufferedAmount() > 0) {
-                    httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_READS_PAUSED;
-                    /* Also stop the request loop over the buffer being parsed
-                     * right now — pausing the socket alone cannot bound it. */
-                    httpResponseData->nodeHttpParkAtNextBoundary = true;
-                    ((HttpResponse<SSL> *) s)->pause();
-                }
+                    /* Like Node, the request is dispatched now. The state stays with the response in flight, and this one holds what it writes until its turn. */
+                    httpResponseData->nodeHttpQueuedPipelinedCount++;
+                    httpResponseData->isIdle = false;
                 }
             } else {
-                /* Reset httpResponse */
-                httpResponseData->offset = 0;
+                [[maybe_unused]] const bool isFirstRequest = !(httpResponseData->state & HttpResponseData<SSL>::HTTP_STATUS_CALLED);
+                httpResponseData->beginResponse(httpResponseData->stateForRequest(httpRequest->isAncient()));
 
-                /* Mark pending request and emit it. This also clears the previous
-                 * response's per-request framing bits (204/304, close-delimited,
-                 * trailers), which writeHead only ever sets: a stale one would
-                 * strip the next response's body framing. */
-                httpResponseData->resetResponseState();
+                httpResponseData->requestBodyBudget = UINT64_MAX;
+                if (declaresBodyOverLimit(httpRequest->getContentLength(), httpContextData->maxRequestBodySize)) [[unlikely]] {
+                    httpResponseData->state |= HttpResponseData<SSL>::HTTP_REQUEST_BODY_TOO_LARGE;
+                }
 
-                /* An ancient (HTTP/1.0) request gets no keep-alive and no chunked
-                 * framing; so does an explicit `Connection: close`. */
-                const bool isAncient = httpRequest->isAncient();
-                if (isAncient) {
-                    httpResponseData->state |= HttpResponseData<SSL>::HTTP_ANCIENT_REQUEST | HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
-                } else if (httpRequest->getHeader("connection").length() == 5) {
-                    httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
+                /* The parser treats everything after a CONNECT as tunnel data, and Bun.serve has no tunnel to give it to. A stopped server takes no request behind this one. */
+                if constexpr (!IsNodeHttp) {
+                    if (httpResponseData->isConnectRequest || (httpResponseData->state & HttpResponseData<SSL>::HTTP_CLOSE_WHEN_IDLE)) [[unlikely]] {
+                        httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
+                    }
+                    if (isFirstRequest && httpResponseData->sawConnectionClose && !httpResponseData->isConnectRequest) [[unlikely]] {
+                        httpResponseData->state |= HttpResponseData<SSL>::HTTP_ONLY_REQUEST | (httpRequest->endsWithRead() ? HttpResponseData<SSL>::HTTP_PEER_SENT_ALL : 0);
+                    }
                 }
 
                 /* Per-response trailer fields must not leak into the next response
                  * on this keep-alive connection (the flag itself was cleared above). */
                 if constexpr (IsNodeHttp) {
                     ((HttpResponseData<SSL, true> *) httpResponseData)->nodeHttpResponseTrailers.clear();
-
-                    /* Node's flood prevention: sync write()+end() handlers bypass the pipelined
-                     * branch yet still back up the socket. On outgoing backpressure, pause reads
-                     * and park already-received requests. No already-paused guard (replay clears the park flag only). */
-                    if (((AsyncSocket<SSL> *) s)->getBufferedAmount() > 0) {
-                        httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_READS_PAUSED;
-                        httpResponseData->nodeHttpParkAtNextBoundary = true;
-                        ((HttpResponse<SSL> *) s)->pause();
-                    }
                 }
             }
 
-            /* Select the router based on SNI (only possible for SSL) */
-            auto *selectedRouter = &httpContextData->router;
-            if constexpr (SSL) {
-                void *domainRouter = us_socket_server_name_userdata((struct us_socket_t *) s);
-                if (domainRouter) {
-                    selectedRouter = (decltype(selectedRouter)) domainRouter;
-                }
+            /* Bun.serve: every request of this read is dispatched corked, not only
+             * the first. A response to an earlier request can release the cork
+             * taken above (a response that JavaScript produced, a body larger
+             * than the cork buffer, the sendfile path). The handler writes the
+             * status line, each header and the body as separate writes, and
+             * without the cork each of them is one send(). node:http corks in its
+             * own write calls. */
+            if constexpr (!IsNodeHttp) {
+                ((AsyncSocket<SSL> *) s)->cork();
             }
 
             /* Route the method and URL */
-            selectedRouter->getUserData() = {(HttpResponse<SSL> *) s, httpRequest};
-            if (!selectedRouter->route(httpRequest->getCaseSensitiveMethod(), httpRequest->getUrlForRouting())) {
-                /* We have to force close this socket as we have no handler for it */
-                us_socket_close((us_socket_t *) s, 0, nullptr);
-                return nullptr;
+            httpContextData->router.getUserData() = {(HttpResponse<SSL> *) s, httpRequest};
+            std::string_view path = httpRequest->getUrlForRouting();
+            if constexpr (IsNodeHttp) {
+                /* `CONNECT ?x`. The answer below would not wait for the responses ahead of it. */
+                if (path.empty()) {
+                    path = "/";
+                }
+            }
+            if (!httpContextData->router.route(httpRequest->getCaseSensitiveMethod(), path)) {
+                /* Same answers as HTTP/2 and HTTP/3. No handler reads this request's body, so the connection closes after the response. */
+                bool knownMethod = isKnownMethod(httpRequest->getCaseSensitiveMethod());
+                ((HttpResponse<SSL> *) s)->writeStatus(knownMethod ? "404 Not Found" : "501 Not Implemented")->end({}, true);
             }
 
-            /* First of all we need to check if this socket was deleted due to upgrade */
-            if (httpContextData->upgradedWebSocket) {
-                /* We differ between closed and upgraded below */
-                return nullptr;
-            }
-
-            /* Was the socket closed? */
-            if (us_socket_is_closed((us_socket_t *) s)) {
+            /* We differ between closed and upgraded below */
+            if (isClosedOrUpgraded((us_socket_t *) s)) {
                 return nullptr;
             }
 
             /* We absolutely have to terminate parsing if shutdown */
-            if (us_socket_is_shut_down((us_socket_t *) s)) {
+            if (isShutDownByOwner<IsNodeHttp>((us_socket_t *) s) && !readsBodyBehindOwnFin(httpResponseData)) {
                 return nullptr;
-            }
-
-            /* node:http compat: the pipelined-dispatch marker is only meaningful
-             * while this dispatch is on the stack. */
-            if constexpr (IsNodeHttp) {
-                httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_NODE_PIPELINED_DISPATCH;
             }
 
             /* Returning from a request handler without responding or attaching an onAborted handler is ill-use */
@@ -558,68 +602,93 @@ private:
                 ((HttpResponse<SSL> *) s)->resetTimeout();
             }
 
+            if constexpr (!IsNodeHttp) {
+                if (httpResponseData->isDrainingBeforeClose()) [[unlikely]] {
+                    return stopBehindClosingResponse((us_socket_t *) s, httpResponseData);
+                }
+            }
+
             /* Continue parsing */
             return s;
 
-        }, [httpResponseData, httpContextData](void *user, std::string_view data, bool fin) -> void * {
+        }, [](void *user, http1::Bytes data, bool fin) -> void * {
 
-            /* node:http compat: an accepted Upgrade request's body just completed -
-             * after this fin chunk has been delivered to the request body stream
-             * below, the connection switches into tunnel mode so every byte after
-             * the end of the message reaches the 'upgrade' listener's socket as
-             * opaque data. Deferred so the fin itself is not routed to the
-             * raw-socket data path. */
-            bool switchToTunnelAfterThisChunk = false;
+            HttpContextData<SSL> *httpContextData = getSocketContextDataS((us_socket_t *) user);
+            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext((us_socket_t *) user);
+
+            /* node:http: the body of an accepted Upgrade request is complete. Once the request has this chunk, the connection leaves HTTP. */
+            bool leaveAfterThisChunk = false;
             if constexpr (IsNodeHttp) {
-                switchToTunnelAfterThisChunk = fin && !httpResponseData->isConnectRequest && (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_TUNNEL_AFTER_BODY);
+                leaveAfterThisChunk = fin && (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_LEAVE_AFTER_BODY);
             }
 
             /* node:http compat: the request message (head + body) has been fully
              * received - the connection is idle for the headers/request timeout
              * sweeps until the next message starts. */
             if constexpr (IsNodeHttp) {
-                if (fin && !httpResponseData->isConnectRequest) {
+                if (fin) {
                     auto *nodeHttpResponseData = (HttpResponseData<SSL, true> *) httpResponseData;
                     nodeHttpResponseData->lastMessageStartMs = 0;
                     nodeHttpResponseData->headersCompleted = false;
+                    nodeHttpResponseData->requestTimeoutReported = false;
+                    /* The response ended before this body did: markDone() marked the connection idle, and the read of the rest of the body cleared that. */
+                    if (!leaveAfterThisChunk && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING)
+                        && httpResponseData->nodeHttpQueuedPipelinedCount == 0) {
+                        httpResponseData->isIdle = true;
+                    }
                 }
             }
 
-            if (httpResponseData->isConnectRequest && httpResponseData->socketData && httpContextData->onSocketData) {
-                httpContextData->onSocketData(httpResponseData->socketData, SSL, (struct us_socket_t *) user, data.data(), data.length(), fin);
+            if constexpr (!IsNodeHttp) {
+                if (fin && data.length && (httpResponseData->state & HttpResponseData<SSL>::HTTP_ONLY_REQUEST) && data.data + data.length == httpContextData->parsing->endOfRead) [[unlikely]] {
+                    httpResponseData->state |= HttpResponseData<SSL>::HTTP_PEER_SENT_ALL;
+                }
             }
 
-            if (switchToTunnelAfterThisChunk) {
-                httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_NODE_TUNNEL_AFTER_BODY;
-                httpResponseData->isConnectRequest = true;
+            if (leaveAfterThisChunk) {
+                httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_NODE_LEAVE_AFTER_BODY;
             }
             /* We always get an empty chunk even if there is no data */
             if (httpResponseData->inStream) {
+                if (data.length > httpResponseData->requestBodyBudget) [[unlikely]] {
+                    ((HttpResponse<SSL> *) user)->refuseRequestBody();
+                    return us_socket_is_closed((us_socket_t *) user) ? nullptr : stopBehindClosingResponse((us_socket_t *) user, httpResponseData);
+                }
+                httpResponseData->requestBodyBudget -= data.length;
 
                 /* Todo: can this handle timeout for non-post as well? */
                 if (fin) {
-                    /* If we just got the last chunk (or empty chunk), disable timeout */
-                    us_socket_timeout((struct us_socket_t *) user, 0);
+                    /* If we just got the last chunk (or empty chunk), disable timeout. Keep it while a Bun.serve response write is blocked. */
+                    if (!IsNodeHttp && ((struct us_socket_t *) user)->flags.last_write_failed) [[unlikely]] {
+                        ((HttpResponse<SSL> *) user)->resetTimeout();
+                    } else {
+                        us_socket_timeout((struct us_socket_t *) user, 0);
+                    }
                 } else {
                     /* We still have some more data coming in later, so reset timeout */
                     /* Only reset timeout if we got enough bytes (16kb/sec) since last time we reset here */
-                    httpResponseData->received_bytes_per_timeout += (unsigned int) data.length();
-                    if (httpResponseData->received_bytes_per_timeout >= HTTP_RECEIVE_THROUGHPUT_BYTES * httpResponseData->idleTimeout) {
+                    httpResponseData->received_bytes_per_timeout += (unsigned int) data.length;
+                    if (httpResponseData->received_bytes_per_timeout >= HTTP_MIN_THROUGHPUT_BYTES_PER_SECOND * httpResponseData->idleTimeout) {
                         ((HttpResponse<SSL> *) user)->resetTimeout();
                         httpResponseData->received_bytes_per_timeout = 0;
                     }
                 }
 
                 /* We might respond in the handler, so do not change timeout after this */
-                httpResponseData->inStream(static_cast<HttpResponse<SSL>*>(user), data.data(), data.length(), fin, httpResponseData->userData);
+                httpResponseData->inStream(static_cast<HttpResponse<SSL>*>(user), data.data, data.length, fin, httpResponseData->userData);
 
-                /* Was the socket closed? */
-                if (us_socket_is_closed((struct us_socket_t *) user)) {
+                /* The body handler can upgrade too (ws.handleUpgrade in req 'end'). */
+                if (isClosedOrUpgraded((struct us_socket_t *) user)) {
                     return nullptr;
                 }
 
                 /* We absolutely have to terminate parsing if shutdown */
-                if (us_socket_is_shut_down((us_socket_t *) user)) {
+                if (isShutDownByOwner<IsNodeHttp>((us_socket_t *) user) && (fin || !readsBodyBehindOwnFin(httpResponseData))) {
+                    if constexpr (IsNodeHttp) {
+                        if (fin) {
+                            httpResponseData->inStream = nullptr;
+                        }
+                    }
                     return nullptr;
                 }
 
@@ -629,16 +698,46 @@ private:
                     httpResponseData->inStream = nullptr;
                 }
             }
+            /* JavaScript destroyed this socket earlier in this read: its message is delivered, so close before the next request is parsed. */
+            if constexpr (IsNodeHttp) {
+                if (fin && !us_socket_is_closed((us_socket_t *) user)
+                    && (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_CLOSE_AFTER_MESSAGE)) {
+                    closeDestroyedNodeHttpSocket((us_socket_t *) user, httpResponseData);
+                    return nullptr;
+                }
+            }
+            if constexpr (IsNodeHttp) {
+                if (leaveAfterThisChunk && httpResponseData->socketData) {
+                    httpContextData->nodeHttpHooks->onUpgradeBodyEnded(httpResponseData->socketData);
+                    if (isClosedOrUpgraded((struct us_socket_t *) user)) {
+                        return nullptr;
+                    }
+                    /* A socket whose write side is shut down stays, with its parser detached. The rest of this read isn't HTTP either. */
+                    ((AsyncSocket<SSL> *) user)->uncork();
+                    return nullptr;
+                }
+            }
+            /* Every request gets a fin, with or without a body. The handler can complete the response from this callback. */
+            if constexpr (!IsNodeHttp) {
+                if (httpResponseData->isDrainingBeforeClose()) [[unlikely]] {
+                    return stopBehindClosingResponse((us_socket_t *) user, httpResponseData);
+                }
+                if (fin) {
+                    httpResponseData->updateParkAtNextBoundary();
+                }
+            }
             return user;
-        });
+        }};
 
-        auto httpErrorStatusCode = result.httpErrorStatusCode();
+        auto result = (IsNodeHttp ? http1::Bun__RequestParser__readForNode : http1::Bun__RequestParser__read)(&socket, data, (size_t) length, &options);
+
+        if (!IsNodeHttp && result.isParked) [[unlikely]] {
+            httpResponseData->parkRequestBytes(data + result.consumed, (unsigned int) ((size_t) length - result.consumed));
+        }
 
         /* Mark that we are no longer parsing Http */
-        httpContextData->flags.isParsingHttp = false;
-        httpContextData->parsingSocket = prevParsingSocket;
-        /* If we got fullptr that means the parser wants us to close the socket from error (same as calling the errorHandler) */
-        if (httpErrorStatusCode) {
+        httpContextData->parsing = nullptr;
+        if (result.error) {
             /* node:http compat: parse errors surface as the server's 'clientError'
              * event and the JS layer (the user's listener or the default handler)
              * decides whether to write an error response and when to tear the
@@ -646,34 +745,76 @@ private:
              * parsing further requests on this connection. */
             if (IsNodeHttp && httpContextData->onClientError) {
                 httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED;
-                httpContextData->onClientError(SSL, s, result.parserError, data, length);
-                if (!us_socket_is_closed(s)) {
-                    /* Balance the parsing ref taken at the top of onData (the
-                     * success path does this through returnedData). */
-                    us_socket_unref(s);
+                ((HttpResponseData<SSL, true> *) httpResponseData)->parseError = result.error;
+                httpContextData->onClientError(SSL, s, result.error, data, length);
+                if (!isClosedOrUpgraded(s) && httpResponseData->socketData) {
+                    httpContextData->nodeHttpHooks->onParseFailed(httpResponseData->socketData);
+                }
+                if (!isClosedOrUpgraded(s)) {
+                    /* JavaScript destroyed the socket earlier in this read: run the deferred close now. */
+                    if (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_CLOSE_AFTER_MESSAGE) {
+                        closeDestroyedNodeHttpSocket(s, httpResponseData);
+                        return s;
+                    }
+                    /* The listener kept the socket. No request can follow, so unless a response still owns the connection only this timer closes it. */
+                    if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->nodeHttpQueuedPipelinedCount == 0) {
+                        ((HttpResponse<SSL> *) s)->setTimeout(NODE_PARSE_ERROR_TIMEOUT_S);
+                    }
                 }
                 /* Flush anything the 'clientError' handler wrote (uncorking a
                  * closed socket is a no-op). */
                 ((AsyncSocket<SSL> *) s)->uncork();
+                /* A close that was deferred to the after-parse gate must still run when the parse ends in an error. */
+                if (!isClosedOrUpgraded(s) && !us_socket_is_shut_down(s)) {
+                    ((HttpResponse<SSL> *) s)->closeIfDoneAndMarked(httpResponseData);
+                }
                 return s;
             }
             if(httpContextData->onClientError) {
-                httpContextData->onClientError(SSL, s, result.parserError, data, length);
+                httpContextData->onClientError(SSL, s, result.error, data, length);
             }
+            /* The error response below bypasses the cork buffer. Responses to
+             * valid requests earlier in this read can still sit there, so send
+             * them first. */
+            ((AsyncSocket<SSL> *) s)->uncork();
             /* For errors, we only deliver them "at most once". We don't care if they get halfways delivered or not. */
-            us_socket_write(s, httpErrorResponses[httpErrorStatusCode].data(), (int) httpErrorResponses[httpErrorStatusCode].length());
-            us_socket_shutdown(s);
+            us_socket_write(s, result.errorResponse.data, (int) result.errorResponse.length);
             /* Close any socket on HTTP errors */
-            us_socket_close(s, 0, nullptr);
+            constexpr uint32_t halfSent = HttpResponseData<SSL>::HTTP_STATUS_CALLED | HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
+            if (SSL && !us_socket_is_closed(s) && ((httpResponseData->state & halfSent) == halfSent || ((AsyncSocket<SSL> *) s)->getBufferedAmount())) {
+                ((AsyncSocket<SSL> *) s)->close(true);
+            } else {
+                ((HttpResponse<SSL> *) s)->closeAfterLastByte();
+            }
         }
 
-        auto returnedData = result.returnedData;
+        /* The answer to the data of a tunnel does not stop the parser. */
+        void *returnedData = result.isStopped || isClosedOrUpgraded(s) ? nullptr : s;
+
+        /* JavaScript destroyed the socket and its message did not complete in this read: close now, unless the read made this socket a WebSocket. */
+        if constexpr (IsNodeHttp) {
+            if (!isClosedOrUpgraded(s)
+                && (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_CLOSE_AFTER_MESSAGE)) {
+                closeDestroyedNodeHttpSocket(s, httpResponseData);
+                returnedData = nullptr;
+            }
+        }
+
         /* We need to uncork in all cases, except for nullptr (closed socket, or upgraded socket) */
         if (returnedData != nullptr) {
-            /* We don't want open sockets to keep the event loop alive between HTTP requests */
-            us_socket_unref((us_socket_t *) returnedData);
+            if constexpr (IsNodeHttp) {
+                if (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_NOTIFY_READ_PARSED) {
+                    httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_NODE_NOTIFY_READ_PARSED;
+                    httpContextData->nodeHttpHooks->onReadParsed(httpResponseData->socketData);
+                    /* That ran JavaScript. */
+                    if (isClosedOrUpgraded((us_socket_t *) returnedData)) {
+                        ((AsyncSocket<SSL> *) returnedData)->uncork();
+                        return (us_socket_t *) returnedData;
+                    }
+                }
+            }
 
-            /* node:http compat: a partial request head was left in the fallback
+            /* node:http compat: a partial request head was left in the parser's
              * buffer by this read (either fresh bytes on an idle connection or a
              * pipelined request after the previous message completed) - its
              * headers timeout window opens now. */
@@ -684,6 +825,19 @@ private:
                     nodeHttpResponseData->lastMessageStartMs = nodeCompatMonotonicMs();
                     nodeHttpResponseData->headersCompleted = false;
                 }
+                if (httpResponseData->hasBufferedPartialRequestHeaders() && httpResponseData->socketData) [[unlikely]] {
+                    httpContextData->nodeHttpHooks->onUnheardRead(httpResponseData->socketData);
+                    if (isClosedOrUpgraded((us_socket_t *) returnedData)) {
+                        ((AsyncSocket<SSL> *) returnedData)->uncork();
+                        return (us_socket_t *) returnedData;
+                    }
+                }
+            }
+
+            /* A read that started no message (empty lines, RFC 9112 2.2) leaves an idle connection idle. */
+            if (wasIdle && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->nodeHttpQueuedPipelinedCount == 0
+                && !httpResponseData->hasIncompleteRequestBody() && !httpResponseData->hasBufferedPartialRequestHeaders()) {
+                httpResponseData->isIdle = true;
             }
 
             /* Timeout on uncork failure */
@@ -693,42 +847,44 @@ private:
                 ((HttpResponse<SSL> *) s)->resetTimeout();
             }
 
-            /* We need to check if we should close this socket here now */
-            if (httpResponseData->shouldCloseConnection()) {
-                if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
-                    if (((AsyncSocket<SSL> *) s)->hasFullyDrained()) {
-                        ((AsyncSocket<SSL> *) s)->shutdown();
-                        /* We need to force close after sending FIN since we want to hinder
-                         * clients from keeping to send their huge data */
-                        ((AsyncSocket<SSL> *) s)->close();
+            /* markDone() requests the replay, unless the response completed before the park. */
+            if constexpr (!IsNodeHttp) {
+                if (!httpResponseData->parkedRequestBytes.isEmpty()) [[unlikely]] {
+                    /* Keep reading until a read's worth is parked, so the peer's FIN still reaches onEnd and aborts the pending response. */
+                    if (httpResponseData->parkedRequestBytes.size() - httpResponseData->parkedRequestBytesStart >= LIBUS_RECV_BUFFER_LENGTH) {
+                        /* Nothing would end a pause behind a response that may never come. */
+                        if (isResponseUndetermined(httpResponseData->state)) {
+                            return closeOverUnfinishedResponse(s);
+                        }
+                        ((HttpResponse<SSL> *) s)->pauseReads(HttpResponseData<SSL>::READ_PAUSE_PARKED);
+                    }
+                    if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
+                        us_socket_request_writable(s);
                     }
                 }
             }
+
+            ((HttpResponse<SSL> *) s)->closeIfDoneAndMarked(httpResponseData);
             return (us_socket_t *) returnedData;
         }
 
         /* If we upgraded, check here (differ between nullptr close and nullptr upgrade) */
-        if (httpContextData->upgradedWebSocket) {
-            /* This path is only for upgraded websockets */
-            AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) httpContextData->upgradedWebSocket;
-
+        if (us_socket_kind(s) != socketKind()) {
             /* Uncork here as well (note: what if we failed to uncork and we then pub/sub before we even upgraded?) */
-            auto [written, failed] = asyncSocket->uncork();
+            ((AsyncSocket<SSL> *) s)->uncork();
 
-            /* If we succeeded in uncorking, check if we have sent WebSocket FIN */
-            if (!failed) {
-                WebSocketData *webSocketData = (WebSocketData *) asyncSocket->getAsyncSocketData();
-                if (webSocketData->isShuttingDown) {
-                    /* In that case, also send TCP FIN (this is similar to what we have in ws drain handler) */
-                    asyncSocket->shutdown();
-                }
+            /* Frames that a client sent without waiting for the 101 (RFC 6455 4.1) follow the
+             * request head in this read, and the HTTP parser stopped there. Give them to the
+             * WebSocket now, as the loop would have for a read of its own. If the request declared
+             * a body, the parser counts the whole read as consumed, so what this read holds of the
+             * body is not taken for frames. Nothing remembers the rest: a later read is all frames. */
+            unsigned int consumed = (unsigned int) result.consumed;
+            if (result.isStopped && consumed < (unsigned int) length && !thisParse.restOfReadTaken
+                && !us_socket_is_closed(s) && !us_socket_is_shut_down(s)) {
+                return us_dispatch_data(s, data + consumed, (int) ((unsigned int) length - consumed));
             }
 
-            /* Reset upgradedWebSocket before we return */
-            httpContextData->upgradedWebSocket = nullptr;
-
-            /* Return the new upgraded websocket */
-            return (us_socket_t *) asyncSocket;
+            return s;
         }
 
         /* It is okay to uncork a closed socket and we need to */
@@ -736,6 +892,13 @@ private:
 
         /* We cannot return nullptr to the underlying stack in any case */
         return s;
+    }
+
+    /* RFC 9112 9.6: nothing behind a complete response that closes the connection is a request. Ends the parse of this read and runs onData's tail. onData drops later reads. */
+    static void *stopBehindClosingResponse(us_socket_t *s, HttpResponseData<SSL> *httpResponseData) {
+        ((AsyncSocket<SSL> *) s)->uncork();
+        ((HttpResponse<SSL> *) s)->closeIfDoneAndMarked(httpResponseData);
+        return nullptr;
     }
 
     template <bool IsNodeHttp>
@@ -753,7 +916,7 @@ private:
                 /* onEnd deferred close for these bytes; a writable event that
                  * moves nothing (EPIPE) means the peer is gone and this would
                  * otherwise spin the writable dispatch until idle timeout.
-                 * Except on libuv, where a stale SEND completion can move
+                 * Except on Windows, where a stale SEND completion can move
                  * nothing on a healthy socket; there the kernel is asked. */
                 if (flushed == 0
                     && (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_RECEIVED_FIN)
@@ -775,9 +938,12 @@ private:
 
         auto *httpContextData = getSocketContextDataS(s);
 
-
-        if (httpResponseData->isConnectRequest && httpResponseData->socketData && httpContextData->onSocketDrain) {
-            httpContextData->onSocketDrain(httpResponseData->socketData, SSL, (struct us_socket_t *) s);
+        if (httpResponseData->socketData) {
+            /* A write callback can close the connection, or end the response that kept it in HTTP. */
+            httpContextData->nodeHttpHooks->onDrain(httpResponseData->socketData);
+            if (isClosedOrUpgraded(s)) {
+                return s;
+            }
         }
         /* Ask the developer to write data and return success (true) or failure (false), OR skip sending anything and return success (true). */
         if (httpResponseData->onWritable) {
@@ -790,14 +956,21 @@ private:
              * If write was never called, the developer should still return true so that we may drain. */
             bool success = httpResponseData->callOnWritable(reinterpret_cast<HttpResponse<SSL> *>(asyncSocket), httpResponseData->offset);
 
+            /* The callback runs application code, which may have closed or upgraded this socket. */
+            if (isClosedOrUpgraded(s)) {
+                return s;
+            }
+
             if constexpr (!IsNodeHttp) {
                 /* Bun.serve: onEnd deferred close for a tryEnd tail (offset < total,
                  * nothing in AsyncSocketData::buffer). A retry that moves zero bytes
                  * after the peer's FIN is EPIPE; close instead of spinning. Except
-                 * on libuv, where the retry can stall while the TLS layer's spill
-                 * is still blocked on a healthy socket; there the kernel is asked. */
+                 * on Windows, where the retry can stall while the TLS layer's spill
+                 * is still blocked on a healthy socket; there the kernel is asked.
+                 * A file body never moves offset. Its failed sendfile() or write() closes the socket. */
                 if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_RECEIVED_FIN)
                     && (httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING)
+                    && (httpResponseData->state & HttpResponseData<SSL>::HTTP_END_CALLED)
                     && httpResponseData->offset == offsetBefore
                     && asyncSocket->hasFullyDrained()
                     && us_socket_stalled_write_means_peer_gone((us_socket_t *) asyncSocket)) {
@@ -817,17 +990,8 @@ private:
         /* Drain any socket buffer, this might empty our backpressure and thus finish the request */
         asyncSocket->flush();
 
-        /* node:http compat: reads were paused while pipelined responses were
-         * queued and stayed paused because the socket still had outgoing
-         * backpressure when the queue drained; now that it has flushed, read
-         * new requests again. */
         if constexpr (IsNodeHttp) {
-            if (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_READS_PAUSED) {
-                /* Parked pipelined requests must replay before fresh reads or the stream
-                 * reorders; the hook holds under backpressure and resumes raw reads only once
-                 * the queue and spill drain (JSNodeHTTPServerSocket.cpp). */
-                Bun__NodeHTTP__onReadsResumable(SSL, s);
-            }
+            reinterpret_cast<HttpResponse<SSL> *>(s)->endFloodPauseIfDrained();
         }
 
         /* Should we close this connection after a response - and is this response really done? */
@@ -844,19 +1008,69 @@ private:
                     && httpResponseData->onWritable == nullptr) {
                     responseDone = true;
                 }
+                /* socket.destroySoon() issued while bytes were queued: Node's
+                 * destroy() on 'finish' closes once they are out, whether or
+                 * not the response in flight ever ends. */
+                if (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_CLOSE_AFTER_DRAIN) {
+                    responseDone = true;
+                }
+                /* socket.end() issued while bytes were queued: Node's FIN follows them and the socket stays open for the peer's.
+                 * A re-armed onWritable means a fresh pinned write, as above. */
+                if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_SHUTDOWN_AFTER_DRAIN)
+                    && httpResponseData->onWritable == nullptr
+                    && !us_socket_is_shut_down(s)
+                    && asyncSocket->hasFullyDrained()) {
+                    httpContextData->nodeHttpHooks->halfCloseAfterDrain(httpResponseData->socketData);
+                    return s;
+                }
             }
             if (responseDone && asyncSocket->hasFullyDrained()) {
-                asyncSocket->shutdown();
-                /* We need to force close after sending FIN since we want to hinder
-                 * clients from keeping to send their huge data */
-                asyncSocket->close();
+                reinterpret_cast<HttpResponse<SSL> *>(s)->closeAfterLastByte();
+                return s;
             }
         }
 
         /* Expect another writable event, or another request within the timeout */
         reinterpret_cast<HttpResponse<SSL> *>(s)->resetTimeout();
 
+        if constexpr (!IsNodeHttp) {
+            return replayParkedRequestBytes(s);
+        }
         return s;
+    }
+
+    /* Bun.serve: once the response ahead has completed and drained, parses the requests parked behind it.
+     * Runs at the end of onWritable, where nothing of that response is on the stack and the close gate has run. */
+    static us_socket_t *replayParkedRequestBytes(us_socket_t *s) {
+        if (us_socket_is_closed(s) || us_socket_is_shut_down(s)) {
+            return s;
+        }
+        auto *httpResponseData = reinterpret_cast<HttpResponseData<SSL> *>(us_socket_ext(s));
+        if (httpResponseData->parkedRequestBytes.isEmpty()
+            || (httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING)
+            || !reinterpret_cast<AsyncSocket<SSL> *>(s)->hasFullyDrained()) {
+            return s;
+        }
+        reinterpret_cast<HttpResponse<SSL> *>(s)->resumeReads(HttpResponseData<SSL>::READ_PAUSE_PARKED);
+        /* This frame owns the buffer during the parse, because a dispatch can close or upgrade the socket and destruct httpResponseData. */
+        WTF::Vector<char> replayed = std::exchange(httpResponseData->parkedRequestBytes, {});
+        size_t start = std::exchange(httpResponseData->parkedRequestBytesStart, 0);
+        size_t length = replayed.size() - start;
+        httpResponseData->replayedRequestBytes = &replayed;
+        const bool peerEnded = (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_RECEIVED_FIN) != 0;
+        us_socket_t *returned = onData<false>(s, replayed.mutableSpan().data() + start, (int) length);
+        if (!isClosedOrUpgraded(s)) {
+            httpResponseData->replayedRequestBytes = nullptr;
+            /* What was parked can be less than a head. */
+            if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CLOSE_WHEN_IDLE) {
+                reinterpret_cast<HttpResponse<SSL> *>(s)->closeWhenIdle();
+            }
+        }
+        /* The peer's FIN came during the response ahead. These requests, or the WebSocket that one of them became, get it now. */
+        if (peerEnded && !us_socket_is_closed(s)) {
+            return us_dispatch_end(s);
+        }
+        return returned;
     }
 
     template <bool IsNodeHttp>
@@ -871,27 +1085,50 @@ private:
             HttpContextData<SSL> *httpContextData = getSocketContextDataS(s);
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(s);
 
-            /* CONNECT/Upgrade tunnels allow half-open: the peer finishing its
-             * writable side ends the JS socket's readable side ('end' event) but
-             * the server can keep writing until it ends the socket itself, like
-             * Node's http server (allowHalfOpen: true). This includes an accepted
-             * Upgrade whose body never completed (HTTP_NODE_TUNNEL_AFTER_BODY): the
-             * EOF ends the upgrade socket, exactly like Node's UpgradeStream. */
-            if (httpResponseData->isConnectRequest || (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_TUNNEL_AFTER_BODY)) {
-                if (httpResponseData->socketData && httpContextData->onSocketData) {
-                    httpContextData->onSocketData(httpResponseData->socketData, SSL, s, "", 0, true);
+            /* The socket that 'connect' or 'upgrade' got is half-open, like Node's: the FIN ends its readable side, and its owner decides when to end it. */
+            const bool leaveAfterBody = (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_LEAVE_AFTER_BODY) != 0;
+            if (httpResponseData->isParserDetached() || leaveAfterBody) {
+                httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_PEER_ENDED;
+                if (httpResponseData->socketData) {
+                    httpContextData->nodeHttpHooks->onPeerEnded(httpResponseData->socketData);
+                }
+                /* No more of that body can come. A request that still waits for it holds the event loop, so end it like onClose does. */
+                if (leaveAfterBody && !isClosedOrUpgraded(s)) {
+                    httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_NODE_LEAVE_AFTER_BODY;
+                    if (httpResponseData->inStream) {
+                        httpResponseData->inStream((HttpResponse<SSL> *) s, "", 0, true, httpResponseData->userData);
+                        if (!isClosedOrUpgraded(s)) {
+                            httpResponseData->inStream = nullptr;
+                        }
+                    }
+                    if (!isClosedOrUpgraded(s) && httpResponseData->socketData) {
+                        httpContextData->nodeHttpHooks->onUpgradeBodyEnded(httpResponseData->socketData);
+                    }
                 }
                 return s;
             }
 
-            if (httpContextData->onClientError && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED)
-                && (httpResponseData->hasBufferedPartialRequestHeaders()
-                    || httpResponseData->hasIncompleteRequestBody())) {
-                httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED;
-                httpContextData->onClientError(SSL, s, HTTP_PARSER_ERROR_INVALID_EOF, nullptr, 0);
-                if (us_socket_is_closed(s)) {
-                    return s;
+            bool finishedInScript = false;
+            /* Before the body fin and onClientError below, whose listeners can destroy the socket. Not once this
+             * side shut down: TLS delivers the peer's answer to our close_notify here as an EOF. */
+            if (!us_socket_is_shut_down(s)) {
+                httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_PEER_ENDED;
+                if (httpResponseData->socketData) {
+                    finishedInScript = httpContextData->nodeHttpHooks->onPeerEnded(httpResponseData->socketData);
+                    if (isClosedOrUpgraded(s)) {
+                        return s;
+                    }
                 }
+            }
+
+            /* A request body with no framing (HttpParser::nodeHttpBodyUntilEof) ends
+             * here: the FIN completes the message, like Node's parser.finish() on
+             * socketOnEnd. Deliver the fin the data handler in onData would. */
+            if (!finishedInScript && ((HttpResponse<SSL> *) s)->finishParsing() && httpContextData->onClientError) {
+                httpContextData->onClientError(SSL, s, HTTP_PARSER_ERROR_INVALID_EOF, nullptr, 0);
+            }
+            if (isClosedOrUpgraded(s)) {
+                return s;
             }
 
             /* Node's socketOnEnd: with httpAllowHalfOpen, in-flight and queued
@@ -916,39 +1153,52 @@ private:
              * the connection shuts down (from the existing shouldCloseConnection()
              * gates), not be discarded by the close() below. Only a response that
              * is fully determined qualifies: a tryEnd tail (content-length path
-             * sets HTTP_END_CALLED while offset < total keeps HTTP_RESPONSE_PENDING)
-             * or a completed response that has not fully drained. A streaming body
-             * the application is still producing (HTTP_END_CALLED clear,
-             * HTTP_RESPONSE_PENDING set) closes here so onAborted / request.signal
-             * fires on client disconnect. */
+             * sets HTTP_END_CALLED while offset < total keeps HTTP_RESPONSE_PENDING),
+             * a file body (HTTP_FIXED_LENGTH_FILE_BODY), or a completed response
+             * that has not fully drained. A streaming body the application is still
+             * producing (neither bit, HTTP_RESPONSE_PENDING set) closes here so
+             * onAborted / request.signal fires on client disconnect. */
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(s);
             uint32_t state = httpResponseData->state;
-            bool tryEndTail = (state & HttpResponseData<SSL>::HTTP_END_CALLED)
-                && (state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING);
+            bool determinedTail = (state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && !isResponseUndetermined(state);
             bool doneButBuffered = !(state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING)
                 && !asyncSocket->hasFullyDrained();
-            if (tryEndTail || doneButBuffered) {
+            if (determinedTail || doneButBuffered) {
                 httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_RECEIVED_FIN;
                 return s;
+            }
+            /* The peer may have ended only its own side. */
+            if (((HttpResponse<SSL> *) s)->isCloseDelimitedAndUnfinished()) {
+                return closeOverUnfinishedResponse(s);
             }
         }
 
         asyncSocket->uncorkWithoutSending();
 
         /* We do not care for half closed sockets */
-        return asyncSocket->close();
+        return asyncSocket->close(!IsNodeHttp && (((HttpResponseData<SSL> *) us_socket_ext(s))->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING));
     }
 
     static us_socket_t *onTimeout(us_socket_t *s) {
         /* Force close rather than gracefully shutdown and risk confusing the client with a complete download */
         AsyncSocket<SSL> *asyncSocket = reinterpret_cast<AsyncSocket<SSL> *>(s);
+        if (HttpResponseData<SSL> *data = (HttpResponseData<SSL> *) asyncSocket->getAsyncSocketData(); data->idleTimer.rearmIfPeerStillReads(s, data->idleTimeout)) {
+            return s;
+        }
         // Node.js by default closes the connection but they emit the timeout event before that
         HttpResponseData<SSL> *httpResponseData = reinterpret_cast<HttpResponseData<SSL> *>(asyncSocket->getAsyncSocketData());
 
         if (httpResponseData->onTimeout) {
             httpResponseData->onTimeout((HttpResponse<SSL> *)s, httpResponseData->userData);
+            if (isClosedOrUpgraded(s)) {
+                return s;
+            }
         }
-        return asyncSocket->close();
+        asyncSocket->uncork();
+        if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) || !asyncSocket->hasFullyDrained()) {
+            return closeOverUnfinishedResponse(s);
+        }
+        return us_socket_close_now(s);
     }
 
     /* Static .rodata vtables — one per (SSL, IsNodeHttp), shared by every
@@ -963,7 +1213,6 @@ private:
         /* on_writable */     &onWritable<IsNodeHttp>,
         /* on_close */        &onClose<IsNodeHttp>,
         /* on_timeout */      &onTimeout,
-        /* on_long_timeout */ nullptr,
         /* on_end */          &onEnd<IsNodeHttp>,
         /* on_connect_error */nullptr,
         /* on_connecting_error */ nullptr,
@@ -973,19 +1222,12 @@ private:
 public:
     /* Construct a new HttpContext using specified loop. SSL_CTX is built and
      * owned by TemplatedApp; we only learn about it at listen() time. */
-    static HttpContext *create(Loop *loop, bool requestCert = false, bool rejectUnauthorized = false) {
-        HttpContext *httpContext = new HttpContext;
-        us_socket_group_init(&httpContext->group, (us_loop_t *) loop, &httpVTable<false>, httpContext);
-        if (requestCert && rejectUnauthorized) {
-            httpContext->data.flags.rejectUnauthorized = true;
-        }
-        return httpContext;
+    explicit HttpContext(Loop *loop) {
+        us_socket_group_init(&group, (us_loop_t *) loop, &httpVTable<false>, this);
     }
 
-    /* Destruct the HttpContext, it does not follow RAII */
-    void free() {
+    ~HttpContext() {
         us_socket_group_deinit(&group);
-        delete this;
     }
 
     void filter(MoveOnlyFunction<void(HttpResponse<SSL> *, int)> &&filterHandler) {
@@ -999,8 +1241,7 @@ public:
         std::span<const std::string_view> methods;
         std::string method_buffer;
         std::string_view method_sv_buffer;
-        // When it's NOT node:http, allow the uWS default precedence ordering.
-        if (method == "*" && !httpContextData->flags.useStrictMethodValidation) {
+        if (method == "*") {
             methods = detail::supportedHttpMethods;
         } else {
             method_buffer = std::string(method);
@@ -1008,25 +1249,27 @@ public:
             methods = {&method_sv_buffer, 1};
         }
 
-        uint32_t priority = method == "*" ? httpContextData->currentRouter->LOW_PRIORITY : (upgrade ? httpContextData->currentRouter->HIGH_PRIORITY : httpContextData->currentRouter->MEDIUM_PRIORITY);
+        uint32_t priority = method == "*" ? httpContextData->router.LOW_PRIORITY : (upgrade ? httpContextData->router.HIGH_PRIORITY : httpContextData->router.MEDIUM_PRIORITY);
 
         /* If we are passed nullptr then remove this */
         if (!handler) {
             for (const auto &method : methods) {
-                httpContextData->currentRouter->remove(method, pattern, priority);
+                httpContextData->router.remove(method, pattern, priority);
             }
             return;
         }
 
-        httpContextData->currentRouter->add(methods, pattern, [handler = std::move(handler), httpContextData](auto *r) mutable {
+        httpContextData->router.add(methods, pattern, [handler = std::move(handler), httpContextData](auto *r) mutable {
             auto user = r->getUserData();
             user.httpRequest->setYield(false);
             user.httpRequest->setParameters(r->getParameters());
 
-            if (!httpContextData->flags.usingCustomExpectHandler) {
-                /* Middleware? Automatically respond to expectations */
-                std::string_view expect = user.httpRequest->getHeader("expect");
-                if (expect.length() && expect == "100-continue") {
+            /* Middleware? Automatically respond to expectations. RFC 9110 10.1.1: not in HTTP/1.0, and with the final status alone when the head already decides it. */
+            if (!httpContextData->flags.usingCustomExpectHandler && isExpect100Continue(user.httpRequest->getHeader("expect")) && !user.httpRequest->isAncient()) {
+                if (user.httpResponse->getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_REQUEST_BODY_TOO_LARGE) {
+                    /* The client may send the body or skip it, so the next byte can't be framed. */
+                    user.httpResponse->markCloseConnection(true);
+                } else {
                     user.httpResponse->writeContinue();
                 }
             }
@@ -1045,7 +1288,7 @@ public:
      * vtable is the mode: enableNodeHttpCompat() swaps in the IsNodeHttp=true handler
      * set, so the choice of template instantiation is the single source of truth
      * and there is no separate flag to keep in sync with it. The few paths that
-     * are not templated on IsNodeHttp (socketExtSize, HttpResponse::upgrade - the
+     * are not templated on IsNodeHttp (socketExtSize, HttpResponse::leaveHttp - the
      * type the C API casts to from a runtime `int ssl`) read it back from here. */
     bool isNodeHttp() const {
         return group.vtable == &httpVTable<true>;
@@ -1064,7 +1307,8 @@ public:
      * sizes the ext block from the vtable that is in place. Called before listen(),
      * so no socket exists yet. There is no way back: a context whose sockets were
      * sized and constructed for one instantiation cannot be handed to the other. */
-    void enableNodeHttpCompat() {
+    void enableNodeHttpCompat(const NodeHttpSocketHooks *hooks) {
+        data.nodeHttpHooks = hooks;
         /* Idempotent: a reload of an existing node:http server (server.reload(),
          * `bun --hot`) re-runs set_routes and lands here again on a context that is
          * already listening - same layout, same vtable, nothing to do. The no-socket
@@ -1079,29 +1323,26 @@ public:
         group.vtable = &httpVTable<true>;
     }
 
+    /* HTTP clients always send first (the request, or ClientHello for TLS), so defer
+     * accept() until data arrives and dispatch the read immediately after accept. */
+    static int tcpListenOptions(int options) {
+        return options | LIBUS_LISTEN_DEFER_ACCEPT;
+    }
+
     /* Listen to port using this HttpContext. ssl_ctx may be nullptr for plain HTTP. */
-    us_listen_socket_t *listen(struct ssl_ctx_st *sslCtx, const char *host, int port, int options) {
-        int error = 0;
-        /* HTTP clients always send first (the request, or ClientHello for TLS), so defer
-         * accept() until data arrives and dispatch the read immediately after accept. */
-        auto socket = us_socket_group_listen(&group, socketKind(), sslCtx, host, port, options | LIBUS_LISTEN_DEFER_ACCEPT, socketExtSize(), &error);
-        // we dont depend on libuv ref for keeping it alive
-        if (socket) {
-          us_socket_unref(&socket->s);
-        }
-        return socket;
+    us_listen_socket_t *listen(struct ssl_ctx_st *sslCtx, const char *host, int port, int options, int *error, int *dnsError) {
+        return us_socket_group_listen(&group, socketKind(), sslCtx, host, port, tcpListenOptions(options), socketExtSize(), error, dnsError);
     }
 
     /* Listen to unix domain socket using this HttpContext */
-    us_listen_socket_t *listen_unix(struct ssl_ctx_st *sslCtx, const char *path, size_t pathlen, int options) {
-        int error = 0;
-        auto* socket = us_socket_group_listen_unix(&group, socketKind(), sslCtx, path, pathlen, options, socketExtSize(), &error);
-        // we dont depend on libuv ref for keeping it alive
-        if (socket) {
-            us_socket_unref(&socket->s);
-        }
+    us_listen_socket_t *listen_unix(struct ssl_ctx_st *sslCtx, const char *path, size_t pathlen, int options, int *error) {
+        return us_socket_group_listen_unix(&group, socketKind(), sslCtx, path, pathlen, options, socketExtSize(), error);
+    }
 
-        return socket;
+    /* Listen on a descriptor the caller already bound. On failure the caller keeps it and *error holds the errno. */
+    us_listen_socket_t *listen_fd(struct ssl_ctx_st *sslCtx, LIBUS_SOCKET_DESCRIPTOR fd, int options, int *error) {
+        /* 511 is Node's default backlog: node:http's listen({ fd }) is the one caller. */
+        return us_socket_group_listen_fd(&group, socketKind(), sslCtx, fd, 511, tcpListenOptions(options), socketExtSize(), error);
     }
 };
 

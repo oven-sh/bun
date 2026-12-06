@@ -15,14 +15,10 @@ const DataViewPrototypeSetUint8 = uncurryThis(DataView.prototype.setUint8);
 
 const kIsLittleEndian = require("node:os").endianness() === "LE";
 
-const { kFinishClose, kInspect, kPrivateConstructor } = require("internal/quic/symbols");
-
-function ERR_ILLEGAL_CONSTRUCTOR() {
-  return $ERR_ILLEGAL_CONSTRUCTOR();
-}
-function ERR_INVALID_ARG_TYPE(name, expected, actual) {
-  return $ERR_INVALID_ARG_TYPE(name, expected, actual);
-}
+const symbols = require("internal/quic/symbols");
+const kFinishClose: typeof symbols.kFinishClose = symbols.kFinishClose;
+const kInspect: typeof symbols.kInspect = symbols.kInspect;
+const kPrivateConstructor: typeof symbols.kPrivateConstructor = symbols.kPrivateConstructor;
 
 const {
   IDX_STATE_SESSION_LISTENER_FLAGS,
@@ -65,6 +61,7 @@ const {
   IDX_STATE_STREAM_WANTS_HEADERS,
   IDX_STATE_STREAM_WANTS_RESET,
   IDX_STATE_STREAM_WANTS_TRAILERS,
+  IDX_STATE_STREAM_WANTS_STOP_SENDING,
   IDX_STATE_STREAM_RECEIVED_EARLY_DATA,
   IDX_STATE_STREAM_WRITE_DESIRED_SIZE,
   IDX_STATE_STREAM_HIGH_WATER_MARK,
@@ -76,6 +73,7 @@ const kEmptyObject = { __proto__: null };
 class QuicEndpointState {
   /** @type {DataView} */
   #handle;
+  #hasMaxConnectionsPerHost = false;
 
   /**
    * @param {symbol} privateSymbol
@@ -83,10 +81,10 @@ class QuicEndpointState {
    */
   constructor(privateSymbol, buffer) {
     if (privateSymbol !== kPrivateConstructor) {
-      throw new ERR_ILLEGAL_CONSTRUCTOR();
+      throw $ERR_ILLEGAL_CONSTRUCTOR();
     }
     if (!isArrayBuffer(buffer)) {
-      throw new ERR_INVALID_ARG_TYPE("buffer", ["ArrayBuffer"], buffer);
+      throw $ERR_INVALID_ARG_TYPE("buffer", ["ArrayBuffer"], buffer);
     }
     this.#handle = new DataView(buffer);
   }
@@ -130,12 +128,15 @@ class QuicEndpointState {
   get maxConnectionsPerHost() {
     const handle = this.#handle;
     if (handle === undefined) return undefined;
+    // Node's default is reported and not enforced: the native side reads 0 until a limit is set.
+    if (!this.#hasMaxConnectionsPerHost) return 100;
     return DataViewPrototypeGetUint16(handle, IDX_STATE_ENDPOINT_MAX_CONNECTIONS_PER_HOST, kIsLittleEndian);
   }
 
   set maxConnectionsPerHost(val) {
     const handle = this.#handle;
     if (handle === undefined) return;
+    this.#hasMaxConnectionsPerHost = true;
     DataViewPrototypeSetUint16(handle, IDX_STATE_ENDPOINT_MAX_CONNECTIONS_PER_HOST, val, kIsLittleEndian);
   }
 
@@ -247,7 +248,7 @@ class QuicSessionState {
    */
   constructor(privateSymbol, view, byteOffset = 0) {
     if (privateSymbol !== kPrivateConstructor) {
-      throw new ERR_ILLEGAL_CONSTRUCTOR();
+      throw $ERR_ILLEGAL_CONSTRUCTOR();
     }
     if (isArrayBuffer(view)) {
       this.#handle = new DataView(view);
@@ -602,7 +603,7 @@ class QuicStreamState {
    */
   constructor(privateSymbol, view, byteOffset = 0) {
     if (privateSymbol !== kPrivateConstructor) {
-      throw new ERR_ILLEGAL_CONSTRUCTOR();
+      throw $ERR_ILLEGAL_CONSTRUCTOR();
     }
     if (isArrayBuffer(view)) {
       this.#handle = new DataView(view);
@@ -732,6 +733,20 @@ class QuicStreamState {
   }
 
   /** @type {boolean} */
+  get wantsStopSending() {
+    const handle = this.#handle;
+    if (handle === undefined) return undefined;
+    return DataViewPrototypeGetUint8(handle, this.#offset + IDX_STATE_STREAM_WANTS_STOP_SENDING) !== 0;
+  }
+
+  /** @type {boolean} */
+  set wantsStopSending(val) {
+    const handle = this.#handle;
+    if (handle === undefined) return;
+    DataViewPrototypeSetUint8(handle, this.#offset + IDX_STATE_STREAM_WANTS_STOP_SENDING, val ? 1 : 0);
+  }
+
+  /** @type {boolean} */
   get early() {
     const handle = this.#handle;
     if (handle === undefined) return undefined;
@@ -791,6 +806,7 @@ class QuicStreamState {
       wantsReset,
       wantsHeaders,
       wantsTrailers,
+      wantsStopSending,
       early,
       resetCode,
       writeDesiredSize,
@@ -811,6 +827,7 @@ class QuicStreamState {
       wantsReset,
       wantsHeaders,
       wantsTrailers,
+      wantsStopSending,
       early,
       resetCode: `${resetCode}`,
       writeDesiredSize,
@@ -847,6 +864,7 @@ class QuicStreamState {
       wantsReset,
       wantsHeaders,
       wantsTrailers,
+      wantsStopSending,
       early,
       resetCode,
       writeDesiredSize,
@@ -868,6 +886,7 @@ class QuicStreamState {
         wantsReset,
         wantsHeaders,
         wantsTrailers,
+        wantsStopSending,
         early,
         resetCode,
         writeDesiredSize,

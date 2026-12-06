@@ -5,7 +5,6 @@
 #include <JavaScriptCore/Structure.h>
 #include <bun-uws/src/App.h>
 #include <bun-uws/src/Http3Request.h>
-#include "ZigGeneratedClasses.h"
 #include "AsyncContextFrame.h"
 #include "ServerRouteList.h"
 #include "decodeURIComponentSIMD.h"
@@ -135,7 +134,9 @@ private:
                     break;
                 }
                 case ':': {
-                    startOfIdentifier = j + 1;
+                    // uWS::HttpRouter only captures a segment that starts with ':'.
+                    if (startOfIdentifier || (j && path[j - 1] == '/'))
+                        startOfIdentifier = j + 1;
                     break;
                 }
                 default: {
@@ -245,8 +246,8 @@ JSValue ServerRouteList::callRoute(Zig::GlobalObject* globalObject, uint32_t ind
     auto* params = paramsObjectForRoute(vm, globalObject, index, req);
 
     JSBunRequest* request = JSBunRequest::create(vm, structure, requestPtr, params);
-    RETURN_IF_EXCEPTION(scope, {});
     *requestObject = JSValue::encode(request);
+    RETURN_IF_EXCEPTION(scope, {});
 
     JSValue callback = m_routes.at(index).get();
     ASSERT(callback);

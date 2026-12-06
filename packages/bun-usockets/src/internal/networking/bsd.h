@@ -33,7 +33,6 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
-#define SETSOCKOPT_PTR_TYPE const char *
 #define LIBUS_SOCKET_ERROR INVALID_SOCKET
 #else /* POSIX */
 #ifndef _GNU_SOURCE
@@ -42,7 +41,6 @@
 /* For socklen_t */
 #include <sys/socket.h>
 #include <netdb.h>
-#define SETSOCKOPT_PTR_TYPE int *
 #define LIBUS_SOCKET_ERROR -1
 #endif
 
@@ -57,6 +55,10 @@ struct bsd_addr_t {
 };
 
 #define LIBUS_UDP_RECV_COUNT (LIBUS_RECV_BUFFER_LENGTH / LIBUS_UDP_MAX_SIZE)
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #ifdef __APPLE__
 /*
@@ -147,9 +149,7 @@ struct udp_recvbuf {
 
 struct udp_sendbuf {
 #ifdef _WIN32
-    void **payloads;
-    size_t *lengths;
-    void **addresses;
+    const struct us_udp_datagram_t *datagrams;
     int num;
 #else
     unsigned int has_empty : 1;
@@ -162,12 +162,11 @@ struct udp_sendbuf {
 int bsd_sendmmsg(LIBUS_SOCKET_DESCRIPTOR fd, struct udp_sendbuf* sendbuf, int flags);
 int bsd_recvmmsg(LIBUS_SOCKET_DESCRIPTOR fd, struct udp_recvbuf *recvbuf, int flags, int max_packets);
 void bsd_udp_setup_recvbuf(struct udp_recvbuf *recvbuf, void *databuf, size_t databuflen);
-int bsd_udp_setup_sendbuf(struct udp_sendbuf *buf, size_t bufsize, void** payloads, size_t* lengths, void** addresses, int num);
+int bsd_udp_setup_sendbuf(struct udp_sendbuf *buf, size_t bufsize, const struct us_udp_datagram_t *datagrams, int num);
 int bsd_udp_packet_buffer_payload_length(struct udp_recvbuf *msgvec, int index);
 char *bsd_udp_packet_buffer_payload(struct udp_recvbuf *msgvec, int index);
 char *bsd_udp_packet_buffer_peer(struct udp_recvbuf *msgvec, int index);
 int bsd_udp_packet_buffer_truncated(struct udp_recvbuf *msgvec, int index);
-// int bsd_udp_packet_buffer_ecn(struct udp_recvbuf *msgvec, int index);
 
 LIBUS_SOCKET_DESCRIPTOR apple_no_sigpipe(LIBUS_SOCKET_DESCRIPTOR fd);
 LIBUS_SOCKET_DESCRIPTOR bsd_set_nonblocking(LIBUS_SOCKET_DESCRIPTOR fd);
@@ -190,6 +189,10 @@ int bsd_socket_get_tos(LIBUS_SOCKET_DESCRIPTOR fd);
  * resulting value to *out; on failure returns the setsockopt/getsockopt result
  * with the error left in errno (WSAGetLastError on Windows). */
 int bsd_socket_buffer_size(LIBUS_SOCKET_DESCRIPTOR fd, int is_recv, int size, int *out);
+/* See us_socket_delivered_bytes. */
+int bsd_socket_delivered_bytes(LIBUS_SOCKET_DESCRIPTOR fd, uint64_t *bytes);
+/* Returns 0, or -1 with EINVAL for a socket that isn't of `type`. */
+int bsd_check_socket_type(LIBUS_SOCKET_DESCRIPTOR fd, int type);
 int bsd_prepare_adopted_udp_socket(LIBUS_SOCKET_DESCRIPTOR fd);
 int bsd_set_reuseaddr(LIBUS_SOCKET_DESCRIPTOR fd);
 int bsd_bind_udp_fd(LIBUS_SOCKET_DESCRIPTOR fd, const struct sockaddr *addr, int addrlen, int flags);
@@ -210,10 +213,17 @@ int bsd_addr_get_ip_length(struct bsd_addr_t *addr);
 
 int bsd_addr_get_port(struct bsd_addr_t *addr);
 
-// called by dispatch_ready_poll
-LIBUS_SOCKET_DESCRIPTOR bsd_accept_socket(LIBUS_SOCKET_DESCRIPTOR fd, struct bsd_addr_t *addr);
+// called by dispatch_ready_poll. shared: another process can accept on fd too.
+LIBUS_SOCKET_DESCRIPTOR bsd_accept_socket(LIBUS_SOCKET_DESCRIPTOR fd, struct bsd_addr_t *addr, int shared);
 
 ssize_t bsd_recv(LIBUS_SOCKET_DESCRIPTOR fd, void *buf, int length, int flags);
+/* One of the LIBUS_QUEUED_INPUT_* codes. Peeks, so it consumes nothing and the
+ * next readable event still reports whatever it found. */
+int bsd_queued_input(LIBUS_SOCKET_DESCRIPTOR fd);
+/* How many connections wait for accept(), or -1 where that is unknown. */
+int bsd_accept_queue_length(LIBUS_SOCKET_DESCRIPTOR fd);
+/* Whether the peer's FIN has arrived, also behind input that is still unread. */
+int bsd_peer_ended(LIBUS_SOCKET_DESCRIPTOR fd);
 #if !defined(_WIN32)
 ssize_t bsd_recvmsg(LIBUS_SOCKET_DESCRIPTOR fd, struct msghdr *msg, int flags);
 #endif
@@ -227,27 +237,74 @@ ssize_t bsd_write2(LIBUS_SOCKET_DESCRIPTOR fd, const char *header, int header_le
 int bsd_would_block();
 int bsd_send_is_transient_error();
 
-// return LIBUS_SOCKET_ERROR or the fd that represents listen socket
-// listen both on ipv6 and ipv4
-LIBUS_SOCKET_DESCRIPTOR bsd_create_listen_socket(const char *host, int port, int options, int* error);
+/* Binds without listening: node:cluster's primary binds the path its workers listen on. */
+LIBUS_SOCKET_DESCRIPTOR bsd_create_bound_socket_unix(const char *path, size_t pathlen, int* error);
 
-LIBUS_SOCKET_DESCRIPTOR bsd_create_listen_socket_unix(const char *path, size_t pathlen, int options, int* error);
-
-/* Creates an UDP socket bound to the hostname and port */
-LIBUS_SOCKET_DESCRIPTOR bsd_create_udp_socket(const char *host, int port, int options, int *err);
 int bsd_connect_udp_socket(LIBUS_SOCKET_DESCRIPTOR fd, const char *host, int port);
 int bsd_disconnect_udp_socket(LIBUS_SOCKET_DESCRIPTOR fd);
 
-LIBUS_SOCKET_DESCRIPTOR bsd_create_connect_socket(struct sockaddr_storage *addr, struct sockaddr_storage *local_addr, int options);
-
-LIBUS_SOCKET_DESCRIPTOR bsd_create_connect_socket_unix(const char *server_path, size_t pathlen, int options);
-
-int bsd_socket_export_size(void);
 int bsd_socket_export(LIBUS_SOCKET_DESCRIPTOR fd, unsigned int target_pid, void *info_out);
 LIBUS_SOCKET_DESCRIPTOR bsd_socket_import(void *info, int *err);
-int bsd_socket_listen_error_is_benign(LIBUS_SOCKET_DESCRIPTOR fd);
+int bsd_socket_is_listening(LIBUS_SOCKET_DESCRIPTOR fd);
 
 LIBUS_SOCKET_DESCRIPTOR bsd_create_bound_socket(const char *host, int port, int options, int *out_port, int *error);
+
+#ifdef __cplusplus
+}
+
+#include <errno.h>
+#include <utility>
+
+/* Cleaning up after a failure must not replace the error that the caller is about to read. */
+struct us_keep_last_error_t {
+    int saved_errno = errno;
+#ifdef _WIN32
+    int saved_wsa_error = WSAGetLastError();
+#endif
+    ~us_keep_last_error_t() {
+        errno = saved_errno;
+#ifdef _WIN32
+        WSASetLastError(saved_wsa_error);
+#endif
+    }
+};
+
+class [[clang::trivial_abi, nodiscard]] us_fd_t {
+    LIBUS_SOCKET_DESCRIPTOR fd = LIBUS_SOCKET_ERROR;
+
+public:
+    us_fd_t() = default;
+    explicit us_fd_t(LIBUS_SOCKET_DESCRIPTOR fd) : fd(fd) {}
+    us_fd_t(us_fd_t &&other) : fd(other.release()) {}
+    us_fd_t &operator=(us_fd_t other) {
+        std::swap(fd, other.fd);
+        return *this;
+    }
+    ~us_fd_t() {
+        if (*this) {
+            us_keep_last_error_t keep;
+            bsd_close_socket(fd);
+        }
+    }
+
+    explicit operator bool() const { return fd != LIBUS_SOCKET_ERROR; }
+    LIBUS_SOCKET_DESCRIPTOR get() const { return fd; }
+    LIBUS_SOCKET_DESCRIPTOR release() { return std::exchange(fd, LIBUS_SOCKET_ERROR); }
+};
+
+// listen both on ipv6 and ipv4
+us_fd_t bsd_create_listen_socket(const char *host, int port, int options, int* error, int* dns_error);
+
+us_fd_t bsd_create_listen_socket_unix(const char *path, size_t pathlen, int* error);
+
+/* Creates an UDP socket bound to the hostname and port */
+us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *err);
+
+us_fd_t bsd_create_connect_socket(struct sockaddr_storage *addr, struct sockaddr_storage *local_addr);
+
+/* Sets *connected to 1 if connect() itself returned 0, so the connection is already established. */
+us_fd_t bsd_create_connect_socket_unix(const char *server_path, size_t pathlen, int *connected);
+#endif
 
 #ifndef MSG_DONTWAIT
 #define MSG_DONTWAIT 0

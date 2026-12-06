@@ -1,18 +1,25 @@
 import { file, gc, Serve, serve, Server } from "bun";
 import { afterAll, afterEach, describe, expect, it, mock } from "bun:test";
-import { readFileSync, writeFileSync } from "fs";
+import { readFileSync, readSync, writeFileSync } from "fs";
 import {
   bunEnv,
   bunExe,
+  bunRun,
   dumpStats,
   emptyProcessMaxRSS,
+  isAndroid,
   isASAN,
   isBroken,
   isDebug,
   isIntelMacOS,
   isIPv4,
   isIPv6,
+  isLinux,
+  isMusl,
   isPosix,
+  isWindows,
+  libcPathForDlopen,
+  MAX_PATH_BYTES,
   runFixtureMaxRSS,
   tempDir,
   tls,
@@ -22,13 +29,18 @@ import { connect } from "net";
 import { join, resolve } from "path";
 // import { renderToReadableStream } from "react-dom/server";
 // import app_jsx from "./app.jsx";
+import { setSocketOptions, sweepSocketTimers } from "bun:internal-for-testing";
 import { heapStats } from "bun:jsc";
 import { spawn } from "child_process";
-import net from "node:net";
+import { on, once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
+import net, { type AddressInfo } from "node:net";
 import { networkInterfaces } from "node:os";
 import { Duplex } from "node:stream";
 import nodeTls from "node:tls";
+import { Worker } from "node:worker_threads";
 import { tmpdir } from "os";
+import { reservedPort } from "../../../_util/reserved-port";
 
 let renderToReadableStream: any = null;
 let app_jsx: any = null;
@@ -39,9 +51,12 @@ afterEach(() => {
 });
 
 const count = 200;
-let server: Server | undefined;
+let server: Server<any> | undefined;
 
-async function runTest({ port, ...serverOptions }: Serve<any>, test: (server: Server) => Promise<void> | void) {
+async function runTest(
+  { port, ...serverOptions }: Serve.Options<any> & { unix?: undefined },
+  test: (server: Server<any>) => Promise<void> | void,
+) {
   if (server) {
     server.reload({ ...serverOptions, port: 0 });
   } else {
@@ -80,10 +95,10 @@ it("should be able to abruptly stop the server many times", async () => {
         await Bun.sleep(50);
         server.stop(true);
         await Bun.sleep(50);
-        server = undefined;
+        server = undefined as any;
         if (stopped.resolve) {
           stopped.resolve();
-          stopped.resolve = undefined;
+          stopped.resolve = undefined as any;
         }
 
         return new Response("Hello, World!");
@@ -95,8 +110,8 @@ it("should be able to abruptly stop the server many times", async () => {
       try {
         await fetch(url, { keepalive: true }).then(res => res.text());
         expect.unreachable();
-      } catch (e) {
-        expect(["ECONNRESET", "ConnectionRefused"]).toContain(e.code);
+      } catch (e: any) {
+        expect(["ECONNRESET", "ECONNREFUSED"]).toContain(e.code);
       }
     }
 
@@ -178,12 +193,12 @@ it("should call cancel() on ReadableStream when the Request is aborted", async (
     async server => {
       const controller = new AbortController();
       const signal = controller.signal;
-      const request = fetch(server.url, { signal });
+      // The head arrives before the body has a chunk, so fetch() resolves and the abort fails the body read.
+      const response = await fetch(server.url, { signal });
       await onIncomingRequest.promise;
       controller.abort();
-      expect(async () => await request).toThrow();
-      // Delay for one run of the event loop.
-      await Bun.sleep(1);
+      await expect(response.text()).rejects.toMatchObject({ name: "AbortError" });
+      await waitForCancel.promise;
 
       expect(abortedFn).toHaveBeenCalled();
       expect(cancelledFn).toHaveBeenCalled();
@@ -254,6 +269,39 @@ describe("HEAD request with a ReadableStream body", () => {
     });
   }
 });
+
+describe("HEAD request answered with a fetch() Response whose body was never read", () => {
+  it.each([
+    ["fetch()", (url: URL) => fetch(url)],
+    ["HTMLRewriter.transform(await fetch())", async (url: URL) => new HTMLRewriter().transform(await fetch(url))],
+  ])("%s aborts the upstream request", async (_name, proxied) => {
+    const aborted = Promise.withResolvers<void>();
+    await using upstream = Bun.serve({
+      port: 0,
+      idleTimeout: 0,
+      fetch(req) {
+        req.signal.addEventListener("abort", () => aborted.resolve());
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("never ends"));
+            },
+          }),
+        );
+      },
+    });
+    await using proxy = Bun.serve({
+      port: 0,
+      fetch: () => proxied(upstream.url),
+    });
+
+    const res = await fetch(proxy.url, { method: "HEAD" });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("");
+    await aborted.promise;
+  });
+});
+
 for (let withDelay of [true, false]) {
   for (let connectionHeader of ["keepalive", "not keepalive"] as const) {
     it(`should NOT call cancel() on ReadableStream that finished normally for ${connectionHeader} request and ${withDelay ? "with" : "without"} delay`, async () => {
@@ -314,7 +362,7 @@ describe.todoIf(isBroken && isIntelMacOS)(
             {
               async fetch(req) {
                 var hasher = new Bun.SHA256();
-                for await (const chunk of req.body) {
+                for await (const chunk of req.body!) {
                   await Bun.sleep(0);
                   hasher.update(chunk);
                 }
@@ -341,6 +389,9 @@ describe.todoIf(isBroken && isIntelMacOS)(
             },
             async server => {
               const count = 1000;
+              const batchSize = 64;
+              let completed = 0;
+              const wrongDigests: string[] = [];
               async function callback() {
                 const response = await fetch(server.url, {
                   body: blob,
@@ -348,29 +399,26 @@ describe.todoIf(isBroken && isIntelMacOS)(
                 });
 
                 // We are testing for ReadableStream leaks, so we use the ReadableStream here.
-                const chunks = [];
-                for await (const chunk of response.body) {
+                const chunks: Uint8Array[] = [];
+                for await (const chunk of response.body!) {
                   chunks.push(chunk);
                 }
 
                 const digest = Buffer.from(Bun.concatArrayBuffers(chunks)).toString();
+                if (digest !== expected) wrongDigests.push(digest);
 
-                expect(digest).toBe(expected);
-                Bun.gc(false);
+                // Collect while the rest of the batch is in flight. CI sets BUN_GARBAGE_COLLECTOR_LEVEL,
+                // which makes every expect() collect too, so the digests are checked once at the end.
+                if (++completed % 4 === 0) Bun.gc(false);
               }
-              {
-                let remaining = count;
-
-                const batchSize = 64;
-                while (remaining > 0) {
-                  const promises = new Array(count);
-                  for (let i = 0; i < batchSize && remaining > 0; i++) {
-                    promises[i] = callback();
-                  }
-                  await Promise.all(promises);
-                  remaining -= batchSize;
+              for (let remaining = count; remaining > 0; remaining -= batchSize) {
+                const batch: Promise<void>[] = [];
+                for (let i = 0; i < Math.min(batchSize, remaining); i++) {
+                  batch.push(callback());
                 }
+                await Promise.all(batch);
               }
+              expect({ completed, wrongDigests }).toEqual({ completed: count, wrongDigests: [] });
 
               Bun.gc(true);
               dumpStats();
@@ -392,7 +440,7 @@ describe.todoIf(isBroken && isIntelMacOS)(
     await runTest(
       {
         fetch() {
-          return new Response("Foo Bar", { status: statusCode });
+          return new Response("Foo Bar", { status: statusCode as number });
         },
       },
       async server => {
@@ -410,7 +458,7 @@ describe.todoIf(isBroken && isIntelMacOS)(
       {
         fetch() {
           try {
-            return new Response("Foo Bar", { status: statusCode });
+            return new Response("Foo Bar", { status: statusCode as number });
           } catch (err) {
             expect(err).toBeInstanceOf(RangeError);
             return new Response("Error!", { status: 500 });
@@ -484,6 +532,61 @@ it("logs the invalid-response diagnostic when a synchronous fetch handler return
   expect(stderr).toContain("received '42'");
 });
 
+it("passes the error to error() when inspecting a non-Response return value throws", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      import { inspect } from "node:util";
+      const events = [];
+      const throwsOnInspect = message => ({ [inspect.custom]() { throw new Error(message); } });
+      process.on("uncaughtException", err => events.push("uncaughtException: " + err.message));
+      async function hit(label, firstResult) {
+        let calls = 0;
+        await using server = Bun.serve({
+          port: 0,
+          development: false,
+          routes: { "/:id": req => (calls++ === 0 ? firstResult(req) : new Response("ok")) },
+          error: err => new Response("error(): " + err.message, { status: 500 }),
+        });
+        for (let i = 0; i < 2; i++) {
+          const res = await fetch(new URL("/1", server.url));
+          events.push(label + ": " + res.status + " " + (await res.text()));
+        }
+      }
+      await hit("sync", () => throwsOnInspect("sync inspect"));
+      await hit("pending promise", async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        return throwsOnInspect("pending promise inspect");
+      });
+      await hit("request", req => {
+        req.params.nested = throwsOnInspect("request inspect");
+        return req;
+      });
+      console.log(JSON.stringify(events));
+    `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  expect(stderr.match(/^error: Expected a Response object.*$/gm) ?? stderr).toEqual(
+    new Array(3).fill("error: Expected a Response object"),
+  );
+  expect(stdout.trim()).toBe(
+    JSON.stringify(
+      ["sync", "pending promise", "request"].flatMap(label => [
+        `${label}: 500 error(): ${label} inspect`,
+        `${label}: 200 ok`,
+      ]),
+    ),
+  );
+  expect(exitCode).toBe(0);
+});
+
 it("request.signal works in trivial case", async () => {
   var aborty = new AbortController();
   var signaler = Promise.withResolvers();
@@ -552,6 +655,41 @@ it("should work for a file", async () => {
   );
 });
 
+it("keeps serving from a Worker after an error that no error() handles", async () => {
+  using dir = tempDir("serve-worker-unhandled-error", {
+    "a.txt": "hello",
+    "server.mjs": `
+      import { join } from "node:path";
+      import { parentPort } from "node:worker_threads";
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch(req) {
+          const { pathname } = new URL(req.url);
+          if (pathname === "/throws") throw new Error("thrown by the handler");
+          return new Response(Bun.file(join(import.meta.dirname, pathname)));
+        },
+      });
+      parentPort.postMessage(server.port);
+    `,
+  });
+  const worker = new Worker(join(String(dir), "server.mjs"));
+  const errors: unknown[] = [];
+  worker.on("error", error => errors.push(error.code));
+  try {
+    const [port] = await once(worker, "message");
+    const get = (path: string) => fetch(`http://127.0.0.1:${port}${path}`).then(res => res.status);
+    const statuses = [
+      await get("/missing.txt"),
+      await get("/throws").catch(error => error.code),
+      await get("/a.txt").catch(error => error.code),
+    ];
+    expect({ statuses, errors }).toEqual({ statuses: [404, 500, 200], errors: [] });
+  } finally {
+    await worker.terminate();
+  }
+});
+
 it("request.url should log successfully", async () => {
   const fixture = resolve(import.meta.dir, "./fetch.js.txt");
   const textToExpect = readFileSync(fixture, "utf-8");
@@ -607,17 +745,199 @@ it.each([
     },
   });
 
-  const socket = net.connect(server.port, "127.0.0.1");
+  const socket = net.connect(server.port!, "127.0.0.1");
   const response = await new Promise<string>((resolve, reject) => {
     const chunks: Buffer[] = [];
     socket.on("error", reject);
-    socket.on("data", chunk => chunks.push(chunk));
+    socket.on("data", chunk => chunks.push(chunk as Buffer));
     socket.on("close", () => resolve(Buffer.concat(chunks).toString()));
     socket.write(payload);
   });
   socket.destroy();
   expect(response).toStartWith("HTTP/1.1 200");
   expect(response.slice(response.indexOf("\r\n\r\n") + 4)).toBe("/helloooo");
+});
+
+// RFC 9112 9.6: a server that receives a "close" connection option MUST NOT
+// process any further requests on that connection. The parser must stop at the
+// close-flagged request even when a well-formed follow-up sits in the same TCP
+// segment; the response to /a is delivered and the socket is then closed.
+describe("does not dispatch a pipelined request after Connection: close", () => {
+  async function roundTrip(port: number, payload: string, expectedResponses: number) {
+    const chunks: Buffer[] = [];
+    // Settle once the server has either closed the socket or written the
+    // expected number of responses; an unfixed server writes one response too
+    // many and never closes, so the second condition keeps the failure fast.
+    const { promise: done, resolve } = Promise.withResolvers<void>();
+    const count = () =>
+      (
+        Buffer.concat(chunks)
+          .toString("latin1")
+          .match(/HTTP\/1\.[01] \d{3} /g) ?? []
+      ).length;
+    const socket = net.connect(port, "127.0.0.1");
+    socket.on("data", c => {
+      chunks.push(c as Buffer);
+      if (count() >= expectedResponses) resolve();
+    });
+    socket.on("error", () => {});
+    let closed = false;
+    socket.on("close", () => {
+      closed = true;
+      resolve();
+    });
+    await new Promise<void>((ok, fail) => {
+      socket.once("connect", ok);
+      socket.once("error", fail);
+    });
+    socket.write(payload);
+    await done;
+    // True only when the server closed the socket before `expectedResponses`
+    // responses arrived; read before destroy() so it is never our own close.
+    const closedByServer = closed;
+    socket.destroy();
+    const raw = Buffer.concat(chunks).toString("latin1");
+    return { raw, responses: count(), closedByServer };
+  }
+
+  const pipelinedB = "GET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+
+  it.each([
+    ["close", "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"],
+    ["Close (mixed case)", "GET /a HTTP/1.1\r\nHost: x\r\nConnection: Close\r\n\r\n"],
+    ["keep-alive, close", "GET /a HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, close\r\n\r\n"],
+    ["close, TE", "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close, TE\r\n\r\n"],
+    ["HTTP/1.0 (implicit)", "GET /a HTTP/1.0\r\nHost: x\r\n\r\n"],
+  ])("%s", async (_label, requestA) => {
+    const handled: string[] = [];
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        handled.push(p);
+        return new Response("body:" + p);
+      },
+    });
+
+    const { raw, responses, closedByServer } = await roundTrip(server.port!, requestA + pipelinedB, 2);
+
+    expect(raw).toContain("body:/a");
+    expect(raw).not.toContain("body:/b");
+    expect({ handled, responses, closedByServer }).toEqual({ handled: ["/a"], responses: 1, closedByServer: true });
+  });
+
+  // The close-flagged request is not the first of its read. The requests
+  // before it are answered, the requests behind it are not, and the server
+  // closes after the response to the close-flagged one.
+  it("stops at a close-flagged request in the middle of a read", async () => {
+    const handled: string[] = [];
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        handled.push(p);
+        return new Response("body:" + p);
+      },
+    });
+
+    const { raw, responses, closedByServer } = await roundTrip(
+      server.port!,
+      "GET /0 HTTP/1.1\r\nHost: x\r\n\r\n" +
+        "GET /1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" +
+        "GET /2 HTTP/1.1\r\nHost: x\r\n\r\n" +
+        "GET /3 HTTP/1.1\r\nHost: x\r\n\r\n",
+      4,
+    );
+
+    expect(raw).toEndWith("body:/1");
+    expect({ handled, responses, closedByServer }).toEqual({
+      handled: ["/0", "/1"],
+      responses: 2,
+      closedByServer: true,
+    });
+  });
+
+  // The response to /a is still pending when the parser reaches /b. Without
+  // the discard, /b hits the "request behind a pending response" close and the
+  // response to /a is never sent.
+  it("delivers the response of an async handler before it closes", async () => {
+    const handled: string[] = [];
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const p = new URL(req.url).pathname;
+        handled.push(p);
+        await new Promise<void>(r => setImmediate(r));
+        return new Response("body:" + p);
+      },
+    });
+
+    const { raw, responses, closedByServer } = await roundTrip(
+      server.port!,
+      "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" + pipelinedB,
+      2,
+    );
+
+    expect(raw).toEndWith("body:/a");
+    expect({ handled, responses, closedByServer }).toEqual({ handled: ["/a"], responses: 1, closedByServer: true });
+  });
+
+  it.each([
+    ["five-byte non-close token", "GET /a HTTP/1.1\r\nHost: x\r\nConnection: nope!\r\n\r\n"],
+    ["no Connection header (control)", "GET /a HTTP/1.1\r\nHost: x\r\n\r\n"],
+  ])("still serves both requests: %s", async (_label, requestA) => {
+    const handled: string[] = [];
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        handled.push(p);
+        return new Response("body:" + p);
+      },
+    });
+
+    // /a keeps the connection alive; /b carries the close so the server
+    // closes the socket and roundTrip's `done` settles via the close event.
+    const { raw, responses } = await roundTrip(
+      server.port!,
+      requestA + "GET /b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+      2,
+    );
+
+    expect(raw).toContain("body:/a");
+    expect(raw).toContain("body:/b");
+    expect({ handled, responses }).toEqual({ handled: ["/a", "/b"], responses: 2 });
+  });
+
+  it("discards malformed bytes after the close-flagged request without emitting an error response", async () => {
+    const handled: string[] = [];
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        handled.push(p);
+        return new Response("body:" + p);
+      },
+    });
+
+    const { raw, responses } = await roundTrip(
+      server.port!,
+      "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n@@@ not HTTP\r\n\r\n",
+      2,
+    );
+
+    expect(raw).toContain("body:/a");
+    expect({ handled, responses, has400: raw.includes(" 400 ") }).toEqual({
+      handled: ["/a"],
+      responses: 1,
+      has400: false,
+    });
+  });
 });
 
 describe("streaming", () => {
@@ -685,7 +1005,7 @@ describe("streaming", () => {
     });
 
     it("returning a Response whose body stream is already locked calls the error handler", async () => {
-      let captured: { code: unknown; name: string; message: string } | null = null;
+      let captured = null as { code: unknown; name: string; message: string } | null;
       await using server = serve({
         port: 0,
         fetch() {
@@ -1255,7 +1575,7 @@ describe("parallel", () => {
         },
       },
       async server => {
-        for (let i = 0; i < count; ) {
+        for (let i = 0; i < count;) {
           let responses = await Promise.all([
             fetch(server.url.origin),
             fetch(server.url.origin),
@@ -1281,7 +1601,7 @@ describe("parallel", () => {
         },
       },
       async server => {
-        for (let i = 0; i < count; ) {
+        for (let i = 0; i < count;) {
           let responses = await Promise.all([
             fetch(server.url.origin),
             fetch(server.url.origin),
@@ -1335,42 +1655,130 @@ it("reload() of a node:http-backed server is not treated as a mode switch", asyn
   expect(exitCode).toBe(0);
 });
 
+// reload() clears the uWS route table; the connection-open filter that backs
+// node:http's 'connection' event is not a route and must survive that. `bun --hot`
+// on a node:http app takes this reload path on every file change.
+it("reload() of a node:http-backed server keeps the 'connection' event firing", async () => {
+  let connections = 0;
+  const httpServer = createHttpServer((req, res) => res.end("ok"));
+  httpServer.on("connection", () => connections++);
+  httpServer.listen(0, "127.0.0.1");
+  await once(httpServer, "listening");
+  try {
+    const { port } = httpServer.address() as AddressInfo;
+    const hit = async () => {
+      const socket = net.connect(port, "127.0.0.1");
+      socket.on("error", () => {});
+      await once(socket, "connect");
+      socket.write("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+      // Drain the response so 'end' (and then 'close') is delivered.
+      socket.resume();
+      await once(socket, "close");
+    };
+
+    await hit();
+    expect(connections).toBe(1);
+
+    const native = (httpServer as any)[Symbol.for("::bunternal::")] as Server<undefined>;
+    native.reload({ fetch: () => new Response("x") });
+
+    await hit();
+    expect(connections).toBe(2);
+  } finally {
+    httpServer.closeAllConnections();
+    httpServer.close();
+  }
+});
+
+// Under --hot the module re-evaluates and listen() runs again against the same
+// native server from the hot map, setting its onConnection callback again. The JS
+// onServerConnection callback dedupes on socketHandle.duplex, so this asserts
+// the user-visible contract (exactly one 'connection' per accept) holds across
+// hot reloads, not the native filter-vector size.
+it("--hot reload of a node:http server fires 'connection' once per socket", async () => {
+  using dir = tempDir("hot-node-http-connection", {
+    "server.mjs": `
+      import { createServer } from "node:http";
+      import { once } from "node:events";
+      import { connect } from "node:net";
+      import { writeFileSync, readFileSync } from "node:fs";
+
+      globalThis.__reloads ??= 0;
+      const n = globalThis.__reloads++;
+
+      let fired = 0;
+      const server = createServer((req, res) => res.end("ok"));
+      server.on("connection", () => fired++);
+      await once(server.listen(0, "127.0.0.1"), "listening");
+
+      const s = connect(server.address().port, "127.0.0.1");
+      s.on("error", () => {});
+      await once(s, "connect");
+      s.write("GET / HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n");
+      s.resume();
+      await once(s, "close");
+
+      console.log("[reload " + n + "] " + fired);
+      if (n < 3) {
+        const self = new URL(import.meta.url);
+        writeFileSync(self, readFileSync(self, "utf8"));
+      } else {
+        process.exit(fired === 1 ? 0 : 1);
+      }
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--hot", "server.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr.replaceAll(/^DEBUG:.*\n/gm, "")).toBe("");
+  expect(stdout).toBe("[reload 0] 1\n[reload 1] 1\n[reload 2] 1\n[reload 3] 1\n");
+  expect(exitCode).toBe(0);
+});
+
 it("reload() cannot turn a Bun.serve server into a node:http server", async () => {
   // The server's kind is fixed when listen() sizes its connections' native
   // per-socket block; a reload that smuggles in the node:http handler used by
   // node's http.Server wrapper must be ignored, not flip the context into
   // node-compat mode under connections allocated with the smaller block.
-  const first: Handler = () => new Response("first");
-  const second: Handler = () => new Response("second");
-  await runTest(
-    {
-      fetch: first,
+  const clientPorts: number[] = [];
+  const respond = (body: string) => (req: Request, server: Server<any>) => {
+    clientPorts.push(server.requestIP(req)!.port);
+    return new Response(body);
+  };
+  // Uses its own server, so fetch's only pooled connection to it predates the reload.
+  using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: respond("first") });
+  expect(await (await fetch(server.url)).text()).toBe("first");
+  server.reload({
+    fetch: respond("second"),
+    // @ts-expect-error internal option used by node:http's Server
+    onNodeHTTPRequest: () => {
+      throw new Error("must never be routed");
     },
-    async server => {
-      expect(await (await fetch(server.url.origin)).text()).toBe("first");
-      server.reload({
-        fetch: second,
-        // @ts-expect-error internal option used by node:http's Server
-        onNodeHTTPRequest: () => {
-          throw new Error("must never be routed");
-        },
-      });
-      // Fresh connections after the reload (fetch pools per-origin, so mix in
-      // explicit no-keepalive requests to force new native sockets).
-      for (let i = 0; i < 8; i++) {
-        const res = await fetch(server.url.origin, { headers: { connection: "close" } });
-        expect(await res.text()).toBe("second");
-      }
-    },
-  );
+  });
+  expect(await (await fetch(server.url)).text()).toBe("second");
+  for (let i = 0; i < 8; i++) {
+    const res = await fetch(server.url, { keepalive: false });
+    expect(await res.text()).toBe("second");
+  }
+  // The client port identifies the connection.
+  const [beforeReload, reused, ...fresh] = clientPorts;
+  expect(reused).toBe(beforeReload);
+  expect(fresh).toHaveLength(8);
+  expect(fresh).not.toContain(beforeReload);
 });
 
 it("reload() that drops the node:http handler keeps the server's node:http stop() semantics", async () => {
   // The other direction of the kind invariant: a server created as a node:http
-  // one stays one. node's close() contract is that stop(false) neither sweeps
-  // idle keep-alive connections nor waits for them, and a reload() that routes
-  // requests to fetch instead of the node handler must not switch the server
-  // over to Bun.serve's drain (which closes the idle connection here).
+  // one stays one. stop(false) of a node:http server does not sweep idle
+  // keep-alive connections (http.Server's close() does that in JavaScript), and
+  // a reload() that routes requests to fetch instead of the node handler must
+  // not switch the server over to Bun.serve's drain (which closes the idle
+  // connection here).
   using server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -1386,7 +1794,7 @@ it("reload() that drops the node:http handler keeps the server's node:http stop(
   let waiter = Promise.withResolvers<void>();
   await using connection = await Bun.connect({
     hostname: "127.0.0.1",
-    port: server.port,
+    port: server.port!,
     socket: {
       data(_, data) {
         received += data.toString("latin1");
@@ -1429,8 +1837,11 @@ it("reload() that drops the node:http handler keeps the server's node:http stop(
   }
 
   expect(await request()).toBe("HTTP/1.1 200 OK ok");
-  await server.stop(false);
+  // Like Node.js's 'close', the promise settles once every connection is closed.
+  const stopped = server.stop(false);
   expect(await request()).toBe("HTTP/1.1 200 OK ok");
+  connection.end();
+  await stopped;
 });
 
 describe("status code text", () => {
@@ -1528,7 +1939,7 @@ it("does not write body bytes for null body statuses", async () => {
     const { resolve, reject, promise } = Promise.withResolvers<void>();
     await using connection = await Bun.connect({
       hostname: "127.0.0.1",
-      port: server.port,
+      port: server.port!,
       socket: {
         data(socket, data) {
           received.push(data);
@@ -1603,7 +2014,7 @@ describe("Response.error()", () => {
         },
       });
 
-      expect(await rawStatusLine(server.port, method)).toBe("HTTP/1.1 502 Bad Gateway");
+      expect(await rawStatusLine(server.port!, method)).toBe("HTTP/1.1 502 Bad Gateway");
       expect(errors.map(error => error.message)).toEqual([unsendable]);
     });
   });
@@ -1648,7 +2059,12 @@ describe("Response.error()", () => {
 });
 
 describe("response framing", () => {
-  type RawResponse = { statusLine: string; headerNames: string[]; headers: Record<string, string>; body: string };
+  type RawResponse = {
+    statusLine: string;
+    headerNames: string[];
+    headers: Record<string, string | undefined>;
+    body: string;
+  };
   // Read the raw response so that `Content-Length: 0` and an absent
   // Content-Length are distinguishable (fetch normalizes the two cases away),
   // and so body bytes smuggled after a no-body status's header block show up.
@@ -1703,7 +2119,7 @@ describe("response framing", () => {
         hostname: "127.0.0.1",
         fetch: () => new Response(null, { status }),
       });
-      const { statusLine, headerNames } = await rawRequest(server.port, method);
+      const { statusLine, headerNames } = await rawRequest(server.port!, method);
       expect(statusLine).toStartWith(`HTTP/1.1 ${status} `);
       expect(headerNames).not.toContain("content-length");
       expect(headerNames).not.toContain("transfer-encoding");
@@ -1717,7 +2133,7 @@ describe("response framing", () => {
         hostname: "127.0.0.1",
         fetch: () => new Response(null, { status: 205 }),
       });
-      const { statusLine, headers } = await rawRequest(server.port, method);
+      const { statusLine, headers } = await rawRequest(server.port!, method);
       expect(statusLine).toStartWith(`HTTP/1.1 205 `);
       expect(headers["content-length"]).toBe("0");
     });
@@ -1731,6 +2147,7 @@ describe("response framing", () => {
       ["1234", "1234"],
       ["0", "0"],
       ["abc", null],
+      ["+5", null],
     ])("a 304 response passes the handler's Content-Length through (%p -> %p)", async (appCL, expected) => {
       using server = Bun.serve({
         port: 0,
@@ -1741,7 +2158,7 @@ describe("response framing", () => {
             headers: appCL === undefined ? { etag: '"x"' } : { etag: '"x"', "content-length": appCL },
           }),
       });
-      const { statusLine, headers, body } = await rawRequest(server.port, method);
+      const { statusLine, headers, body } = await rawRequest(server.port!, method);
       expect({ statusLine: statusLine.slice(0, 12), contentLength: headers["content-length"] ?? null, body }).toEqual({
         statusLine: "HTTP/1.1 304",
         contentLength: expected,
@@ -1767,9 +2184,9 @@ describe("response framing", () => {
     const { resolve, reject, promise } = Promise.withResolvers<void>();
     await using c = await Bun.connect({
       hostname: "127.0.0.1",
-      port: server.port,
+      port: server.port!,
       socket: {
-        data: (_, d) => received.push(d),
+        data: (_, d) => received.push(d) as any,
         close: () => resolve(),
         end: () => resolve(),
         error: (_, e) => reject(e),
@@ -1814,7 +2231,7 @@ describe("response framing", () => {
             }
           : { port: 0, hostname: "127.0.0.1", fetch: makeResponse },
       );
-      const { statusLine, headers, body } = await rawRequest(server.port, method);
+      const { statusLine, headers, body } = await rawRequest(server.port!, method);
       expect({
         statusLine: statusLine.slice(0, 12),
         contentLength: headers["content-length"] ?? null,
@@ -1834,7 +2251,7 @@ describe("response framing", () => {
       routes: { "/": new Response(Bun.file(join(String(dir), "f.bin")), { status: 101 }) },
       fetch: () => new Response("unreachable", { status: 500 }),
     });
-    const { statusLine, headers, body } = await rawRequest(server.port, method);
+    const { statusLine, headers, body } = await rawRequest(server.port!, method);
     expect({ statusLine: statusLine.slice(0, 12), contentLength: headers["content-length"] ?? null, body }).toEqual({
       statusLine: "HTTP/1.1 101",
       contentLength: null,
@@ -1883,6 +2300,162 @@ describe("response framing", () => {
       expect(HEAD).toEqual({ status: 200, contentLength: "999", transferEncoding: null, body: "" });
     });
 
+    // RFC 9110 8.6: a HEAD response MUST NOT carry a Content-Length unless it
+    // equals what GET would send. A null body does not say what that is, so
+    // only the handler's header can: with none, HEAD sends none.
+    // https://github.com/oven-sh/bun/issues/49300
+    it("HEAD answered with a null-body copy of the GET response sends no Content-Length", async () => {
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch(req) {
+          const getResponse = new Response("<h1>Hello</h1>", { headers: { "Content-Type": "text/html" } });
+          return req.method === "HEAD" ? new Response(null, getResponse) : getResponse;
+        },
+      });
+      const [GET, HEAD] = [await rawRequest(server.port!, "GET"), await rawRequest(server.port!, "HEAD")];
+      expect({
+        GET: [GET.statusLine, GET.headers["content-type"], GET.headers["content-length"], GET.body],
+        HEAD: [HEAD.statusLine, HEAD.headers["content-type"], HEAD.headers["content-length"], HEAD.body],
+      }).toEqual({
+        GET: ["HTTP/1.1 200 OK", "text/html", "14", "<h1>Hello</h1>"],
+        HEAD: ["HTTP/1.1 200 OK", "text/html", undefined, ""],
+      });
+    });
+
+    describe("HEAD sends a Content-Length only when the GET length is known", () => {
+      let respond: () => Response;
+      it.each<[string, Partial<Serve.Options<any>>]>([
+        ["a sync fetch handler", { fetch: () => respond() }],
+        ["a resolved promise", { fetch: () => Promise.resolve(respond()) }],
+        [
+          "a pending promise",
+          { fetch: () => new Promise<Response>(resolve => setImmediate(() => resolve(respond()))) },
+        ],
+        // prettier-ignore
+        ["error()", { fetch: () => { throw new Error("boom"); }, error: () => respond() }],
+        ["a route function", { routes: { "/": () => respond() } }],
+        ["a GET route method", { routes: { "/": { GET: () => respond() } } }],
+      ])("from %s", async (_label, options) => {
+        const consumed = new Response("consumed");
+        await consumed.text();
+        using server = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          development: false,
+          ...options,
+        } as Serve.Options<any>);
+        const responses: Record<string, () => Response> = {
+          "new Response()": () => new Response(),
+          "new Response(null, { headers })": () => new Response(null, { headers: { "Content-Type": "text/html" } }),
+          "new Response(null, otherResponse)": () => new Response(null, new Response("<h1>Hello</h1>")),
+          "new Response(null, { status: 404 })": () => new Response(null, { status: 404 }),
+          "Response.redirect()": () => Response.redirect("http://example.com/"),
+          "a consumed body": () => consumed,
+          "Content-Length: abc on a null body": () => new Response(null, { headers: { "Content-Length": "abc" } }),
+          "Content-Length: 14 on a null body": () => new Response(null, { headers: { "Content-Length": "14" } }),
+          'new Response("")': () => new Response(""),
+          "new Response(new Uint8Array(0))": () => new Response(new Uint8Array(0)),
+          'new Response("hi")': () => new Response("hi"),
+        };
+        const seen: Record<string, unknown> = {};
+        for (const label in responses) {
+          respond = responses[label];
+          const { headers, body } = await rawRequest(server.port!, "HEAD");
+          seen[label] = {
+            contentLength: headers["content-length"],
+            transferEncoding: headers["transfer-encoding"],
+            body,
+          };
+        }
+        const framed = (contentLength?: string) => ({ contentLength, transferEncoding: undefined, body: "" });
+        expect(seen).toEqual({
+          "new Response()": framed(),
+          "new Response(null, { headers })": framed(),
+          "new Response(null, otherResponse)": framed(),
+          "new Response(null, { status: 404 })": framed(),
+          "Response.redirect()": framed(),
+          "a consumed body": framed(),
+          "Content-Length: abc on a null body": framed(),
+          "Content-Length: 14 on a null body": framed("14"),
+          // An empty body is a known length: GET sends 0 too.
+          'new Response("")': framed("0"),
+          "new Response(new Uint8Array(0))": framed("0"),
+          'new Response("hi")': framed("2"),
+        });
+      });
+    });
+
+    // The body of an aborted fetch() is errored: GET answers 500, so HEAD has no length to report.
+    it("HEAD of a Response whose body errored sends no Content-Length", async () => {
+      const upstreamSockets: net.Socket[] = [];
+      const upstream = net.createServer(socket => {
+        upstreamSockets.push(socket);
+        socket.on("error", () => {});
+        // No Content-Length and no end: the body stays open until the fetch is aborted.
+        socket.once("data", () => socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhello"));
+      });
+      upstream.listen(0, "127.0.0.1");
+      await once(upstream, "listening");
+      try {
+        using server = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          development: false,
+          async fetch() {
+            const controller = new AbortController();
+            const response = await fetch(`http://127.0.0.1:${(upstream.address() as AddressInfo).port}/`, {
+              signal: controller.signal,
+            });
+            controller.abort();
+            return response;
+          },
+          error: error => new Response(error.name, { status: 500 }),
+        });
+        const [HEAD, GET] = [await rawRequest(server.port!, "HEAD"), await rawRequest(server.port!, "GET")];
+        expect({
+          HEAD: [HEAD.statusLine, HEAD.headers["content-length"], HEAD.headers["transfer-encoding"], HEAD.body],
+          GET: [GET.statusLine, GET.body],
+        }).toEqual({
+          HEAD: ["HTTP/1.1 200 OK", undefined, undefined, ""],
+          GET: ["HTTP/1.1 500 Internal Server Error", "AbortError"],
+        });
+      } finally {
+        for (const socket of upstreamSockets) socket.destroy();
+        upstream.close();
+      }
+    });
+
+    // RFC 9112 6.3 rule 1: a HEAD response ends at its header section, with or without a Content-Length.
+    it("a HEAD response with no Content-Length leaves the connection open for the next request", async () => {
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: req => (req.method === "HEAD" ? new Response(null) : new Response("tail")),
+      });
+      const received: Buffer[] = [];
+      const { promise: closed, resolve } = Promise.withResolvers<void>();
+      await using connection = await Bun.connect({
+        hostname: "127.0.0.1",
+        port: server.port!,
+        socket: { data: (_socket, data) => void received.push(data), close: () => resolve() },
+      });
+      const head = "HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+      connection.write(head + head + "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+      connection.flush();
+      await closed;
+      const raw = Buffer.concat(received).toString();
+      expect({
+        statuses: raw.match(/^HTTP\/1\.1 \d+/gm),
+        contentLengths: raw.match(/^content-length: \d+/gim),
+        tail: raw.slice(raw.lastIndexOf("\r\n\r\n") + 4),
+      }).toEqual({
+        statuses: ["HTTP/1.1 200", "HTTP/1.1 200", "HTTP/1.1 200"],
+        contentLengths: ["Content-Length: 4"],
+        tail: "tail",
+      });
+    });
+
     it("a body on a no-body status is dropped from HEAD's framing, same as GET", async () => {
       const { GET, HEAD } = await framing(() => new Response("body", { status: 204 }));
       expect(GET).toEqual({ status: 204, contentLength: null, transferEncoding: null, body: "" });
@@ -1920,8 +2493,8 @@ describe("response framing", () => {
         fetch: boom,
         error: errorHandler,
       });
-      const head = await rawRequest(server.port, "HEAD");
-      const get = await rawRequest(server.port, "GET");
+      const head = await rawRequest(server.port!, "HEAD");
+      const get = await rawRequest(server.port!, "GET");
       expect({
         head: {
           statusLine: head.statusLine,
@@ -1943,14 +2516,44 @@ describe("response framing", () => {
 
     it("the dev missing-response page is not sent for HEAD", async () => {
       using server = Bun.serve({ port: 0, hostname: "127.0.0.1", development: true, fetch: () => undefined as any });
-      const head = await rawRequest(server.port, "HEAD");
-      const get = await rawRequest(server.port, "GET");
+      const head = await rawRequest(server.port!, "HEAD");
+      const get = await rawRequest(server.port!, "GET");
       expect({
         head: { statusLine: head.statusLine, body: head.body },
         get: { statusLine: get.statusLine, body: get.body },
       }).toEqual({
         head: { statusLine: "HTTP/1.1 200 OK", body: "" },
         get: { statusLine: "HTTP/1.1 200 OK", body: "Welcome to Bun! To get started, return a Response object." },
+      });
+    });
+
+    // node:http and undici reject a response with two Content-Length headers.
+    it("sends one Content-Length header on the dev missing-response page", async () => {
+      using server = Bun.serve({ port: 0, hostname: "127.0.0.1", development: true, fetch: () => undefined as any });
+      const contentLengthLines = (extraHeaders: string) =>
+        new Promise<string[]>((resolve, reject) => {
+          let raw = "";
+          const s = net.connect(server.port, "127.0.0.1", () => {
+            s.write(`GET / HTTP/1.1\r\nHost: x\r\n${extraHeaders}Connection: close\r\n\r\n`);
+          });
+          s.on("data", d => (raw += d.toString("latin1")));
+          s.on("error", reject);
+          s.on("close", () => {
+            const separator = raw.indexOf("\r\n\r\n");
+            if (separator < 0) {
+              reject(new Error("server closed before sending a complete HTTP header block"));
+              return;
+            }
+            const head = raw.slice(0, separator);
+            resolve(head.split("\r\n").filter(l => /^content-length:/i.test(l)));
+          });
+        });
+      expect({
+        text: await contentLengthLines(""),
+        browser: await contentLengthLines("Sec-Fetch-Dest: document\r\n"),
+      }).toEqual({
+        text: ["Content-Length: 57"],
+        browser: [expect.stringMatching(/^Content-Length: \d+$/)],
       });
     });
 
@@ -2113,6 +2716,42 @@ it.concurrent("dev error page embeds the thrown error, its stack, and build/reso
   expect(exitCode).toBe(0);
 });
 
+it.concurrent("dev error page caps each source line at 1024 bytes", async () => {
+  // The 3-byte "€" starts at byte 1023, so the cap lands inside it.
+  const head = `var keep=["${Buffer.alloc(1012, "a").toString()}`;
+  using dir = tempDir("serve-dev-error-page-long-line", {
+    "server.ts": `
+      import { boom } from "./minified.js";
+      using server = Bun.serve({ port: 0, hostname: "127.0.0.1", development: true, fetch: () => boom() });
+      const res = await fetch(server.url);
+      const html = await res.text();
+      const match = /<script id="__bunfallback" type="application\\/json">([^<]*)<\\/script>/.exec(html);
+      console.log(JSON.stringify({
+        status: res.status,
+        leaked: html.includes("past-the-cap"),
+        sourceLines: JSON.parse(match[1]).problems.exceptions[0].stack.source_lines,
+      }));
+      // The handler's error set the exit code to 1.
+      process.exit(0);
+    `,
+    "minified.js": `${head}€","past-the-cap"];export function boom(){keep.length;throw new Error("long-line boom")}\n`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "server.ts"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(JSON.parse(stdout), stderr).toEqual({
+    status: 500,
+    leaked: false,
+    sourceLines: [{ line: 1, text: `${head}…` }],
+  });
+  expect(exitCode).toBe(0);
+});
+
 it.concurrent("dev error page ships a bun-error bundle that evaluates and registers the renderer", async () => {
   using dir = tempDir("serve-dev-error-page-bundle", {
     "server.ts": `
@@ -2210,7 +2849,7 @@ it("should support multiple Set-Cookie headers", async () => {
       expect(response.headers.getAll("Set-Cookie")).toEqual(["foo=bar", "baz=qux"]);
       expect(response.headers.get("Set-Cookie")).toEqual("foo=bar, baz=qux");
 
-      const cloned = response.clone().headers;
+      const cloned = response.clone().headers as Headers;
       expect(response.headers.getAll("Set-Cookie")).toEqual(["foo=bar", "baz=qux"]);
 
       response.headers.delete("Set-Cookie");
@@ -2271,6 +2910,7 @@ describe("should support Content-Range with Bun.file()", () => {
     [full.byteLength - 10, full.byteLength - 1],
     [full.byteLength - 1, full.byteLength],
     [0, full.byteLength],
+    [10, full.byteLength + 10],
   ] as const;
 
   for (const [start, end] of good) {
@@ -2291,7 +2931,7 @@ describe("should support Content-Range with Bun.file()", () => {
         const response = await fetch(`${server.url.origin}/?start=${start}&end=${end}`, {
           verbose: true,
         });
-        expect(parseInt(response.headers.get("Content-Range")?.split("/")[1])).toEqual(full.byteLength);
+        expect(parseInt(response.headers.get("Content-Range")?.split("/")[1]!)).toEqual(full.byteLength);
         expect(await response.arrayBuffer()).toEqual(full.buffer.slice(start, end));
         expect(response.status).toBe(start > 0 || end < full.byteLength ? 206 : 200);
       });
@@ -2308,6 +2948,7 @@ describe("should support Content-Range with Bun.file()", () => {
     [(full.byteLength / 2) | 0, (full.byteLength / 2) | 0],
     [full.byteLength, full.byteLength],
     [full.byteLength - 1, full.byteLength - 1],
+    [full.byteLength, 2 * full.byteLength],
   ];
 
   for (const [start, end] of emptyRanges) {
@@ -2385,20 +3026,63 @@ it("request body and signal life cycle", async () => {
       },
     });
 
-    for (let j = 0; j < 10; j++) {
-      const batchSize = 64;
-      const requests = [];
+    const batches = 10;
+    const batchSize = 64;
+    let responses = 0;
+    const unexpectedStatuses: number[] = [];
+    for (let j = 0; j < batches; j++) {
+      const requests: Promise<Response>[] = [];
       for (let i = 0; i < batchSize; i++) {
         requests.push(fetch(server.url.origin));
       }
-      await Promise.all(requests);
+      // Never read the bodies. The responses get collected while the server is still streaming.
+      for (const response of await Promise.all(requests)) {
+        responses++;
+        if (response.status !== 200) unexpectedStatuses.push(response.status);
+      }
       Bun.gc(true);
     }
 
     await Bun.sleep(10);
-    expect().pass();
+    expect({ responses, unexpectedStatuses }).toEqual({ responses: batches * batchSize, unexpectedStatuses: [] });
   }
 }, 30_000);
+
+describe("content-type of a response without a body", () => {
+  it.each([
+    ["new Response()", () => new Response()],
+    ["Response.redirect()", () => Response.redirect("http://example.com/", 302)],
+    ["a 204", () => new Response(null, { status: 204 })],
+    ["a 304", () => new Response(null, { status: 304 })],
+    [
+      "an untyped ReadableStream",
+      () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("hi"));
+              controller.close();
+            },
+          }),
+        ),
+    ],
+  ])("is omitted for %s", async (_, fetch) => {
+    using server = Bun.serve({ port: 0, fetch });
+    const res = await globalThis.fetch(`http://127.0.0.1:${server.port}/`, { redirect: "manual" });
+    await res.arrayBuffer();
+    expect(res.headers.get("content-type")).toBeNull();
+  });
+
+  it.each([
+    ["an empty Blob's type", () => new Response(new Blob([], { type: "multipart/form-data" }))],
+    ["a header", () => new Response(null, { headers: { "content-type": "multipart/form-data" } })],
+  ])("is kept when it comes from %s", async (_, fetch) => {
+    using server = Bun.serve({ port: 0, fetch });
+    const res = await globalThis.fetch(`http://127.0.0.1:${server.port}/`);
+    await res.arrayBuffer();
+    expect(res.headers.get("content-type")).toBe("multipart/form-data");
+  });
+});
 
 it("propagates content-type from a Bun.file()'s file path in fetch()", async () => {
   const body = Bun.file(import.meta.dir + "/fetch.js.txt");
@@ -2448,6 +3132,121 @@ it("does propagate type for Blob", async () => {
   expect(res.headers.get("Content-Type")).toBe("text/plain;charset=utf-8");
 });
 
+describe("a reader gives the same result whether or not the request body has arrived", () => {
+  // Calls `read` before the body is sent, after all of it arrived, and with the body as a stream.
+  // "after the body" gets the head and the body in one write, so the body is there once the handler yields.
+  async function readEachWay(contentType: string, body: string, read: (req: Request) => Promise<unknown>) {
+    let called = Promise.withResolvers<void>();
+    const ways: Record<string, (req: Request) => Promise<unknown>> = {
+      "before the body": req => {
+        const result = read(req);
+        called.resolve();
+        return result;
+      },
+      "after the body": async req => {
+        await new Promise(resolve => setImmediate(resolve));
+        return read(req);
+      },
+      "a stream, before the body": req => {
+        req.body;
+        const result = read(req);
+        called.resolve();
+        return result;
+      },
+      "a clone, before the body": req => {
+        const result = read(req.clone());
+        called.resolve();
+        return result;
+      },
+    };
+    using server = Bun.serve({
+      port: 0,
+      fetch: async req =>
+        Response.json(await ways[decodeURIComponent(new URL(req.url).pathname.slice(1))](req).catch(describeError)),
+    });
+    const results: Record<string, unknown> = {};
+    for (const way of Object.keys(ways)) {
+      called = Promise.withResolvers();
+      const socket = connect(server.port!, "127.0.0.1");
+      const chunks: Buffer[] = [];
+      socket.on("data", chunk => chunks.push(chunk));
+      const head =
+        `POST /${encodeURIComponent(way)} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n` +
+        `Content-Type: ${contentType}\r\nContent-Length: ${body.length}\r\n\r\n`;
+      if (way === "after the body") {
+        socket.write(head + body);
+      } else {
+        socket.write(head);
+        await called.promise;
+        socket.write(body);
+      }
+      await once(socket, "close");
+      results[way] = JSON.parse(Buffer.concat(chunks).toString().split("\r\n\r\n")[1]);
+    }
+    return results;
+  }
+  const describeError = (e: any) => ({ name: e.name, code: e.code, message: e.message });
+  const eachWay = (result: unknown) => ({
+    "before the body": result,
+    "after the body": result,
+    "a stream, before the body": result,
+    "a clone, before the body": result,
+  });
+
+  it.each(["image/png", "application/octet-stream", "multipart/form-data; boundary=x"])(
+    "blob().type is %s",
+    async type => {
+      expect(await readEachWay(type, "0123456789", async req => (await req.blob()).type)).toEqual(eachWay(type));
+    },
+  );
+
+  it("blob().type is the Content-Type the handler set on the request", async () => {
+    const read = async (req: Request) => {
+      req.headers.set("Content-Type", "image/png");
+      return (await req.blob()).type;
+    };
+    expect(await readEachWay("text/x-sent", "0123456789", read)).toEqual(eachWay("image/png"));
+  });
+
+  it("formData() rejects with ERR_FORMDATA_PARSE_ERROR", async () => {
+    expect(await readEachWay("multipart/form-data; boundary=x", "not a form", req => req.formData())).toEqual(
+      eachWay({
+        name: "TypeError",
+        code: "ERR_FORMDATA_PARSE_ERROR",
+        message: "FormData parse error missing final boundary",
+      }),
+    );
+  });
+});
+
+it.each(["hello", "héllo"])("sends text/plain for the string body %j after .body was read", async body => {
+  const shapes: Record<string, (res: Response) => Response> = {
+    direct: res => res,
+    checked: res => (res.body, res),
+    rewrapped: res => new Response(res.body, res),
+    cloned: res => res.clone(),
+    "the original of a clone": res => (res.clone(), res),
+    "checked, then cloned": res => (res.body, res.clone()),
+    "a clone, rewrapped": res => new Response(res.clone().body, res),
+  };
+  using server = Bun.serve({
+    port: 0,
+    routes: { "/static": shapes.checked(new Response(body)) },
+    fetch: req => shapes[decodeURIComponent(new URL(req.url).pathname.slice(1))](new Response(body)),
+  });
+
+  const actual: Record<string, unknown> = {};
+  const expected: Record<string, unknown> = {};
+  for (const shape of [...Object.keys(shapes), "static"]) {
+    const res = await fetch(new URL(encodeURIComponent(shape), server.url));
+    actual[shape] = { type: res.headers.get("content-type"), text: await res.text() };
+    expected[shape] = { type: "text/plain;charset=utf-8", text: body };
+  }
+  expect(actual).toEqual(expected);
+  expect(shapes.checked(new Response(body)).headers.get("content-type")).toBeNull();
+  expect(shapes.rewrapped(new Response(body)).headers.get("content-type")).toBeNull();
+});
+
 it("unix socket connection in Bun.serve", async () => {
   const unix = join(tmpdir(), "bun." + Date.now() + ((Math.random() * 32) | 0).toString(16) + ".sock");
   using server = Bun.serve({
@@ -2482,7 +3281,7 @@ it("unix socket connection throws an error on a bad domain without crashing", as
   const unix = "/i/don/tevent/exist/because/the/directory/is/invalid/yes.sock";
   expect(() => {
     using server = Bun.serve({
-      port: 0,
+      port: 0 as any,
       unix,
 
       async fetch(req) {
@@ -2517,7 +3316,7 @@ it("#5859 json", async () => {
       try {
         const json = await req.json();
         console.log({ json });
-      } catch (e) {
+      } catch (e: any) {
         return new Response(e?.message!, { status: 500 });
       }
 
@@ -2632,6 +3431,64 @@ it("should response with HTTP 413 when request body is larger than maxRequestBod
   }
 });
 
+// A 100 Continue would start an upload that the 413 behind it resets.
+it("answers 413 without 100 Continue when Content-Length exceeds maxRequestBodySize", async () => {
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    maxRequestBodySize: 100,
+    fetch: async req => new Response("length:" + (await req.text()).length),
+  });
+  function statusLines(body: string) {
+    const { promise, resolve, reject } = Promise.withResolvers<string[]>();
+    let received = "";
+    const socket = net.connect(server.port!, "127.0.0.1", () => {
+      socket.write(
+        `POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: ${body.length}\r\n\r\n`,
+      );
+    });
+    socket.on("data", chunk => {
+      received += chunk.toString("latin1");
+      if (received === "HTTP/1.1 100 Continue\r\n\r\n") socket.write(body);
+    });
+    socket.on("error", reject);
+    socket.on("close", () => resolve(received.match(/^HTTP\/1\.1 .*$/gm) ?? []));
+    return promise;
+  }
+  expect({
+    overLimit: await statusLines(Buffer.alloc(101, "x").toString()),
+    atLimit: await statusLines(Buffer.alloc(100, "x").toString()),
+  }).toEqual({
+    overLimit: ["HTTP/1.1 413 Request Entity Too Large"],
+    atLimit: ["HTTP/1.1 100 Continue", "HTTP/1.1 200 OK"],
+  });
+});
+
+// With no 100 Continue the client may skip the body, and its next request would be taken for it.
+it.each(["/fetch", "/static", "/file"])(
+  "closes the connection after %s answers a GET that got no 100 Continue",
+  async path => {
+    using server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      maxRequestBodySize: 100,
+      routes: { "/static": new Response("ok"), "/file": new Response(file(import.meta.path)) },
+      fetch: () => new Response("ok"),
+    });
+    const socket = net.connect(server.port!, "127.0.0.1");
+    try {
+      socket.write(`GET ${path} HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 101\r\n\r\n`);
+      const ended = once(socket, "end");
+      let reply = "";
+      for await (const [chunk] of on(socket, "data")) if ((reply += chunk).includes("\r\n\r\n")) break;
+      expect(reply.match(/^(HTTP\/1\.1|Connection:) .*$/gm)).toEqual(["HTTP/1.1 200 OK", "Connection: close"]);
+      await ended;
+    } finally {
+      socket.destroy();
+    }
+  },
+);
+
 it("should support promise returned from error", async () => {
   const { promise, resolve } = Promise.withResolvers<string>();
 
@@ -2651,7 +3508,7 @@ it("should support promise returned from error", async () => {
   {
     const resp = await fetch(new URL("async-fulfilled", url));
     expect(resp.status).toBe(200);
-    expect(resp.text()).resolves.toBe("Async fulfilled");
+    await expect(resp.text()).resolves.toBe("Async fulfilled");
   }
 
   {
@@ -2662,7 +3519,7 @@ it("should support promise returned from error", async () => {
   {
     const resp = await fetch(new URL("async-pending", url));
     expect(resp.status).toBe(200);
-    expect(resp.text()).resolves.toBe("Async pending");
+    await expect(resp.text()).resolves.toBe("Async pending");
   }
 
   {
@@ -2671,6 +3528,37 @@ it("should support promise returned from error", async () => {
   }
 
   subprocess.kill();
+});
+
+describe.each([false, true])("error() without a Response (development: %p)", development => {
+  it.concurrent.each([
+    ["returns nothing", `() => {}`],
+    ["resolves to nothing", `async () => {}`],
+    ["resolves to nothing later", `() => new Promise(resolve => setImmediate(resolve))`],
+    ["resolves to Response.error() later", `() => new Promise(resolve => setImmediate(resolve, Response.error()))`],
+  ])("responds 500 and reports the error when it %s", async (_, error) => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        using server = Bun.serve({ port: 0, development: ${development}, fetch() { throw new Error("bo" + "om"); }, error: ${error} });
+        const res = await fetch(server.url);
+        const body = await res.text();
+        console.log(res.status, ${development} ? res.headers.get("content-type") : body);
+      `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, reported: stderr.match(/^error: .*$/gm), exitCode }).toEqual({
+      stdout: development ? "500 text/html;charset=utf-8\n" : "500 Something went wrong!\n",
+      reported: ["error: boom"],
+      exitCode: 1,
+    });
+  });
 });
 
 if (process.platform === "linux")
@@ -2694,7 +3582,7 @@ describe.concurrent("should error with invalid options", async () => {
           return new Response("hi");
         },
         tls: {
-          requestCert: "invalid",
+          requestCert: "invalid" as any,
         },
       });
     }).toThrow("TLSOptions.requestCert must be a boolean");
@@ -2707,7 +3595,7 @@ describe.concurrent("should error with invalid options", async () => {
           return new Response("hi");
         },
         tls: {
-          rejectUnauthorized: "invalid",
+          rejectUnauthorized: "invalid" as any,
         },
       });
     }).toThrow("TLSOptions.rejectUnauthorized must be a boolean");
@@ -2721,7 +3609,7 @@ describe.concurrent("should error with invalid options", async () => {
         },
         tls: {
           rejectUnauthorized: true,
-          lowMemoryMode: "invalid",
+          lowMemoryMode: "invalid" as any,
         },
       });
     }).toThrow("TLSOptions.lowMemoryMode must be a boolean");
@@ -2777,10 +3665,11 @@ it.concurrent("should resolve pending promise if requested ended with pending re
 });
 
 it.concurrent("should work with dispose keyword", async () => {
-  let url: string;
+  let url: URL;
   {
     using server = Bun.serve({
-      port: 0,
+      port: await reservedPort(),
+      hostname: "127.0.0.1",
       fetch() {
         return new Response("OK");
       },
@@ -2788,7 +3677,7 @@ it.concurrent("should work with dispose keyword", async () => {
     url = server.url;
     expect((await fetch(url)).status).toBe(200);
   }
-  expect(fetch(url)).rejects.toThrow();
+  await expect(fetch(url)).rejects.toThrow();
 });
 
 // Fixture serves a >1 MB file (the sendfile threshold). Each iteration reads
@@ -2811,7 +3700,7 @@ it("should be able to stop in the middle of a file response", async () => {
     for (let j = 0; j < 16; j++) {
       const res = await fetch(url);
       expect(res.status).toBe(200);
-      readers.push((res.body as ReadableStream).getReader());
+      readers.push((res.body as ReadableStream).getReader() as ReadableStreamDefaultReader);
     }
     await Promise.all(readers.map(r => r.read()));
     expect(proc.exitCode).toBe(null);
@@ -2839,7 +3728,7 @@ it("should be able to abrupt stop the server", async () => {
     try {
       await fetch(server.url).then(res => res.text());
       expect.unreachable();
-    } catch (e) {
+    } catch (e: any) {
       expect(e.code).toBe("ECONNRESET");
     }
   }
@@ -2895,7 +3784,7 @@ it("should be able to abort a sendfile response and streams", async () => {
     } catch {}
   }
   const batchSize = 20;
-  const batch = [];
+  const batch: Promise<void>[] = [];
 
   for (let i = 0; i < 500; i++) {
     batch.push(doRequest());
@@ -2931,7 +3820,7 @@ it.concurrent("should not send extra bytes when using sendfile", async () => {
 
   // manually fetch the file using sockets, and get the whole content
   const { promise, resolve, reject } = Promise.withResolvers();
-  const socket = net.connect(serve.port, "localhost", () => {
+  const socket = net.connect(serve.port!, "localhost", () => {
     socket.write("GET /file HTTP/1.1\r\nHost: localhost\r\n\r\n");
     setTimeout(() => {
       socket.end(); // wait a bit before closing the connection so we get the whole content
@@ -2942,7 +3831,7 @@ it.concurrent("should not send extra bytes when using sendfile", async () => {
   let content_length = 0;
   let headers = "";
 
-  socket.on("data", data => {
+  socket.on("data", (data: Buffer) => {
     if (body) {
       body = Buffer.concat([body as Buffer, data]);
 
@@ -2972,6 +3861,50 @@ it.concurrent("should not send extra bytes when using sendfile", async () => {
 
   expect(await promise).toEqual(Buffer.from(payload));
   expect(content_length).toBe(payload.byteLength);
+});
+
+// Apache HttpClient 4.x sends "100-Continue" and holds the body back until the interim response arrives.
+it.concurrent.each(["100-Continue", "100-CONTINUE"])("sends 100 Continue for Expect: %s", async expectation => {
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async req => new Response("echo:" + (await req.text())),
+  });
+  const { promise, resolve, reject } = Promise.withResolvers<string>();
+  let received = "";
+  let sentBody = false;
+  const socket = net.connect(server.port!, "127.0.0.1", () => {
+    socket.write(
+      `POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 5\r\nExpect: ${expectation}\r\n\r\n`,
+    );
+  });
+  socket.on("data", chunk => {
+    received += chunk.toString("latin1");
+    if (!sentBody && received.includes("\r\n\r\n")) {
+      sentBody = true;
+      socket.write("hello");
+    }
+  });
+  socket.on("error", reject);
+  socket.on("close", () => resolve(received));
+  const reply = await promise;
+  expect(reply).toStartWith("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n");
+  expect(reply).toEndWith("echo:hello");
+});
+
+// RFC 9110 10.1.1
+it.concurrent.each(["100-continue", "100-Continue"])("ignores Expect: %s in HTTP/1.0", async expectation => {
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async req => new Response("echo:" + (await req.text())),
+  });
+  const socket = net.connect(server.port!, "127.0.0.1");
+  socket.write(`POST / HTTP/1.0\r\nHost: x\r\nContent-Length: 5\r\nExpect: ${expectation}\r\n\r\nhello`);
+  let reply = "";
+  for await (const chunk of socket) reply += chunk;
+  expect(reply).toStartWith("HTTP/1.1 200 OK\r\n");
+  expect(reply).toEndWith("echo:hello");
 });
 
 it.concurrent("we should always send date", async () => {
@@ -3027,101 +3960,109 @@ it.concurrent("we should always send date", async () => {
   }
 });
 
-it.concurrent(
-  "should allow use of custom timeout",
-  async () => {
-    using server = Bun.serve({
-      port: 0,
-      idleTimeout: 8, // uws precision is in seconds, and lower than 4 seconds is not reliable its timer is not that accurate
-      async fetch(req) {
-        const url = new URL(req.url);
-        return new Response(
-          new ReadableStream({
-            async pull(controller) {
-              controller.enqueue("Hello,");
-              if (url.pathname === "/timeout") {
-                await Bun.sleep(10000);
-              } else {
-                await Bun.sleep(10);
-              }
-              controller.enqueue(" World!");
+// uSockets sweeps for timed-out sockets every 4 seconds (LIBUS_TIMEOUT_GRANULARITY), and a timeout is never
+// early. So idleTimeout 4 outlives the first sweep after a connection's last byte and ends at the second.
+// The tests that call this aren't concurrent: a forced sweep moves every socket in this process 4 seconds closer
+// to its timeout.
+async function sweep() {
+  // A promise resolved in a request handler continues before uWS has armed that request's timer.
+  await new Promise(setImmediate);
+  sweepSocketTimers(1);
+}
 
-              controller.close();
-            },
-          }),
-          { headers: { "Content-Type": "text/plain" } },
-        );
-      },
-    });
-    async function testTimeout(pathname: string, success: boolean) {
-      const res = await fetch(new URL(pathname, server.url.origin));
-      expect(res.status).toBe(200);
-      if (success) {
-        expect(res.text()).resolves.toBe("Hello, World!");
-      } else {
-        expect(res.text()).rejects.toThrow(/The socket connection was closed unexpectedly./);
-      }
-    }
-    await Promise.all([testTimeout("/ok", true), testTimeout("/timeout", false)]);
-  },
-  15_000,
-);
-
-it.concurrent(
-  "should reset timeout after writes",
-  async () => {
-    // the default is 10s so we send 15
-    // this test should take 15s at most
-    const CHUNKS = 15;
-    const payload = Buffer.from(`data: ${Date.now()}\n\n`);
-    using server = Bun.serve({
-      idleTimeout: 5,
-      port: 0,
-      fetch(request, server) {
-        let controller!: ReadableStreamDefaultController;
-        let count = CHUNKS;
-        let interval = setInterval(() => {
-          controller.enqueue(payload);
-          count--;
-          if (count == 0) {
-            clearInterval(interval);
-            interval = null;
+it("should allow use of custom timeout", async () => {
+  let stalledRequestAborted = false;
+  using server = Bun.serve({
+    port: 0,
+    idleTimeout: 4,
+    fetch(req) {
+      const stall = new URL(req.url).pathname === "/timeout";
+      const aborted = Promise.withResolvers<void>();
+      req.signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+      if (stall) aborted.promise.then(() => (stalledRequestAborted = true));
+      return new Response(
+        new ReadableStream({
+          async pull(controller) {
+            controller.enqueue("Hello,");
+            // Never writes again, so only the idle timeout can close it.
+            if (stall) return aborted.promise;
+            await Bun.sleep(10);
+            controller.enqueue(" World!");
             controller.close();
-            return;
-          }
-        }, 1000);
-        return new Response(
-          new ReadableStream({
-            start(_controller) {
-              controller = _controller;
-            },
-            cancel(controller) {
-              if (interval) clearInterval(interval);
-            },
-          }),
-          {
-            headers: {
-              "Content-Type": "text/event-stream",
-              "Cache-Control": "no-cache",
-            },
           },
-        );
-      },
-    });
-    let received = 0;
-    const response = await fetch(server.url);
-    const stream = response.body.getReader();
-    const decoder = new TextDecoder();
-    while (true) {
-      const { done, value } = await stream.read();
-      received += value?.length || 0;
-      if (done) break;
-    }
+        }),
+        { headers: { "Content-Type": "text/plain" } },
+      );
+    },
+  });
 
-    expect(received).toBe(CHUNKS * payload.byteLength);
-  },
-  20_000,
-);
+  const stalled = await fetch(new URL("/timeout", server.url));
+  expect(stalled.status).toBe(200);
+  while (!stalledRequestAborted) await sweep();
+  await expect(stalled.text()).rejects.toMatchObject({ code: "ECONNRESET" });
+
+  const ok = await fetch(new URL("/ok", server.url));
+  expect({ status: ok.status, body: await ok.text() }).toEqual({ status: 200, body: "Hello, World!" });
+});
+
+it("should reset timeout after writes", async () => {
+  const payload = Buffer.from("data: tick\n\n");
+  let streamAborted = false;
+  let canaryAborted = false;
+  const canaryArrived = Promise.withResolvers<void>();
+  const streamStarted = Promise.withResolvers<ReadableStreamDefaultController>();
+  using server = Bun.serve({
+    idleTimeout: 4,
+    port: 0,
+    fetch(req) {
+      if (new URL(req.url).pathname === "/canary") {
+        req.signal.addEventListener("abort", () => (canaryAborted = true), { once: true });
+        canaryArrived.resolve();
+        // Never answered, so the idle timeout closes it.
+        return new Promise<Response>(() => {});
+      }
+      req.signal.addEventListener("abort", () => (streamAborted = true), { once: true });
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(payload);
+            streamStarted.resolve(controller);
+          },
+        }),
+        {
+          headers: {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+          },
+        },
+      );
+    },
+  });
+
+  const response = await fetch(server.url);
+  const reader = response.body!.getReader();
+  const controller = await streamStarted.promise;
+  let chunksWritten = 1;
+  let received = 0;
+  const canary = fetch(new URL("/canary", server.url)).catch(e => e);
+  await canaryArrived.promise;
+  // The canary's timeout starts after the stream's. The stream writes ahead of every sweep, and the client has the
+  // bytes before the sweep runs. Without the resets the stream would be closed no later than the canary.
+  while (!canaryAborted) {
+    controller.enqueue(payload);
+    chunksWritten++;
+    while (received < chunksWritten * payload.byteLength) received += (await reader.read()).value!.byteLength;
+    await sweep();
+  }
+  expect(await canary).toMatchObject({ code: "ECONNRESET" });
+  expect(streamAborted).toBe(false);
+
+  controller.close();
+  expect({ status: response.status, end: await reader.read() }).toEqual({
+    status: 200,
+    end: { done: true, value: undefined },
+  });
+});
 
 it.concurrent("allow requestIP after async operation", async () => {
   using server = Bun.serve({
@@ -3132,36 +4073,758 @@ it.concurrent("allow requestIP after async operation", async () => {
     },
   });
 
-  const ip = await fetch(server.url).then(res => res.json());
+  const ip: any = await fetch(server.url).then(res => res.json());
   expect(ip).not.toBeNull();
   expect(ip.port).toBeInteger();
   expect(ip.address).toBeString();
   expect(ip.family).toBeString();
 });
 
-it.concurrent(
-  "allow custom timeout per request",
-  async () => {
-    using server = Bun.serve({
-      idleTimeout: 1,
-      port: 0,
-      async fetch(req, server) {
-        server.timeout(req, 60);
-        await Bun.sleep(10000); //uWS precision is not great
+it("allow custom timeout per request", async () => {
+  const longRequestArmed = Promise.withResolvers<void>();
+  const canaryArrived = Promise.withResolvers<void>();
+  const releaseLongRequest = Promise.withResolvers<void>();
+  let longRequestAborted = false;
+  let canaryAborted = false;
+  using server = Bun.serve({
+    idleTimeout: 4,
+    port: 0,
+    async fetch(req, server) {
+      if (new URL(req.url).pathname === "/canary") {
+        req.signal.addEventListener("abort", () => (canaryAborted = true), { once: true });
+        canaryArrived.resolve();
+        // Never answered, so the server-wide idleTimeout closes it.
+        return new Promise<Response>(() => {});
+      }
+      server.timeout(req, 60);
+      req.signal.addEventListener("abort", () => (longRequestAborted = true), { once: true });
+      longRequestArmed.resolve();
+      await releaseLongRequest.promise;
+      return new Response("Hello, World!");
+    },
+  });
+  expect(server.timeout).toBeFunction();
 
-        return new Response("Hello, World!");
+  const longRequest = fetch(new URL("/long-timeout", server.url));
+  await longRequestArmed.promise;
+  // The canary's timeout starts after the long request raised its own. Once the canary is closed,
+  // the long request has outlived a sweep that the server-wide idleTimeout would have closed it at.
+  const canary = fetch(new URL("/canary", server.url)).catch(e => e);
+  await canaryArrived.promise;
+  while (!canaryAborted) await sweep();
+  releaseLongRequest.resolve();
+  expect(await canary).toMatchObject({ code: "ECONNRESET" });
+  expect(longRequestAborted).toBe(false);
+
+  const res = await longRequest;
+  expect({ status: res.status, body: await res.text() }).toEqual({ status: 200, body: "Hello, World!" });
+});
+
+// Not concurrent: a forced sweep moves every socket in this process one tick closer to its timeout.
+describe("idle timeout with a forced sweep", () => {
+  function rawClient(port: number, secure: boolean, maxVersion?: nodeTls.SecureVersion) {
+    const client = secure
+      ? nodeTls.connect({ port, host: "127.0.0.1", ca: tls.cert, maxVersion })
+      : net.connect(port, "127.0.0.1");
+    client.on("error", () => {});
+    return client;
+  }
+
+  it.each([
+    ["never answers the close_notify", 1],
+    ["stopped reading the response", 64 * 1024 * 1024],
+  ])("idle timeout closes a tls connection whose client %s", async (_name, size) => {
+    const received = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<void>();
+    using server = Bun.serve({
+      port: 0,
+      tls,
+      idleTimeout: 4,
+      async fetch(req) {
+        req.signal.addEventListener("abort", () => aborted.resolve());
+        received.resolve();
+        if (size > 1) return new Response(Buffer.alloc(size, "x"));
+        await aborted.promise;
+        return new Response();
       },
     });
-    expect(server.timeout).toBeFunction();
-    const res = await fetch(new URL("/long-timeout", server.url.origin));
-    expect(res.status).toBe(200);
-    expect(res.text()).resolves.toBe("Hello, World!");
-  },
-  20_000,
-);
+    const client = nodeTls.connect({
+      port: server.port,
+      host: "127.0.0.1",
+      ca: tls.cert,
+      allowHalfOpen: true,
+    } as nodeTls.ConnectionOptions);
+    client.on("error", aborted.reject);
+    try {
+      await once(client, "secureConnect");
+      client.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+      await received.promise;
+      let closed = false;
+      aborted.promise.finally(() => (closed = true)).catch(() => {});
+      // A client that still takes bytes is slow, not idle, so this lasts until the kernel's buffers are full.
+      while (!closed) await sweep();
+      await aborted.promise;
+    } finally {
+      client.destroy();
+    }
+  });
+
+  it("closes a connection whose client never answers the FIN behind a closing response", async () => {
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      idleTimeout: 0,
+      fetch: () => new Response("bye", { headers: { Connection: "close" } }),
+    });
+    const client = net.connect({ port: server.port!, host: "127.0.0.1", allowHalfOpen: true });
+    client.on("error", () => {});
+    try {
+      client.resume();
+      client.write("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+      await once(client, "end");
+      // A server that still lingers drops this byte. One that has closed resets the connection for it.
+      let closed = false;
+      client.on("close", () => (closed = true));
+      while (!closed) {
+        await sweep();
+        if (client.writable) client.write("x");
+      }
+      expect(closed).toBe(true);
+    } finally {
+      client.destroy();
+    }
+  });
+
+  function halfOpenClient(port: number, secure: boolean) {
+    const options = { port, host: "127.0.0.1", allowHalfOpen: true };
+    const client = secure ? nodeTls.connect({ ...options, ca: tls.cert }) : net.connect(options);
+    client.on("error", () => {});
+    return client;
+  }
+
+  /** Resolves with `data` in the peer's kernel buffer and no turn of the event loop since. XNU delivers loopback packets from one queue on a thread of its own. */
+  async function writeBehindTheLoopsBack(client: net.Socket, data: string) {
+    if (isWindows) return void client.write(data);
+    const { promise, resolve: open } = Promise.withResolvers<Bun.Socket>();
+    using listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open, data() {} } });
+    using sender = await Bun.connect({ hostname: "127.0.0.1", port: listener.port, socket: { data() {} } });
+    using receiver = await promise;
+    client.write(data);
+    sender.write("x");
+    for (;;) {
+      try {
+        return void readSync((receiver as any).fd, Buffer.alloc(1));
+      } catch (error: any) {
+        if (error.code !== "EAGAIN") throw error;
+      }
+    }
+  }
+
+  /** Returns true if the server stopped reading before it had `limit` bytes. */
+  async function writeUntilBlocked(client: net.Socket, limit: number) {
+    const chunk = Buffer.alloc(256 * 1024, "u");
+    for (let sent = 0; sent < limit; sent += chunk.length) {
+      if (client.write(chunk)) continue;
+      let drained = false;
+      client.once("drain", () => (drained = true));
+      // The server shares this event loop, so a turn is all it needs to read.
+      for (let turn = 0; turn < 200 && !drained; turn++) await new Promise(setImmediate);
+      if (!drained) return true;
+    }
+    return false;
+  }
+
+  async function sweepUntilClosed(client: net.Socket) {
+    for (const deadline = Date.now() + 2_000; !client.destroyed && Date.now() < deadline;) {
+      await sweep();
+      // A server that has closed resets the connection for this byte.
+      client.write("x");
+    }
+    return client.destroyed;
+  }
+
+  describe.each([
+    ["http", false],
+    ["https", true],
+  ] as const)("behind a closing response over %s", (_protocol, secure) => {
+    const upload = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100000000\r\n\r\n";
+
+    it("closes a connection whose upload was paused and whose client never answers the FIN", async () => {
+      const respond = Promise.withResolvers<void>();
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: secure ? tls : undefined,
+        idleTimeout: 0,
+        fetch: () => respond.promise.then(() => new Response("bye", { headers: { Connection: "close" } })),
+      });
+      const client = halfOpenClient(server.port!, secure);
+      try {
+        client.resume();
+        client.write(upload);
+        const paused = await writeUntilBlocked(client, 64 * 1024 * 1024);
+        respond.resolve();
+        await once(client, "end");
+        expect({ paused, closed: await sweepUntilClosed(client) }).toEqual({ paused: true, closed: true });
+      } finally {
+        client.destroy();
+      }
+    });
+
+    it("stops reading an upload that it refused", async () => {
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: secure ? tls : undefined,
+        maxRequestBodySize: 1000,
+        fetch: () => new Response(),
+      });
+      const client = halfOpenClient(server.port!, secure);
+      try {
+        let reply = "";
+        client.on("data", data => (reply += data));
+        client.write(upload);
+        await once(client, "end");
+        // 8 MiB, and what the kernel buffers on both sides.
+        const blocked = await writeUntilBlocked(client, 64 * 1024 * 1024);
+        expect({ status: reply.slice(0, 12), blocked, reset: client.destroyed }).toEqual({
+          status: "HTTP/1.1 413",
+          blocked: true,
+          reset: false,
+        });
+        expect(await sweepUntilClosed(client)).toBe(true);
+      } finally {
+        client.destroy();
+      }
+    });
+
+    // macOS drops the connection that accept() has no descriptor for. On musl Bun raises its own hard limit when it may.
+    it.skipIf(!isLinux || isMusl).each([1, 2])(
+      "gives up on the oldest idle clients when it runs out of descriptors, %d requests in a write",
+      async requests => {
+        const long = 1024 * 1024;
+        const script = `
+          const tls = ${JSON.stringify(secure ? tls : undefined)};
+          async function fetch(request) {
+            await new Promise(setImmediate);
+            const body = request.url.endsWith("/long") ? Buffer.alloc(${long}) : "bye";
+            return new Response(body, { headers: { Connection: "close" } });
+          }
+          console.log(Bun.serve({ port: 0, hostname: "127.0.0.1", tls, fetch }).port);`;
+        await using proc = Bun.spawn({
+          cmd: ["/bin/sh", "-c", `ulimit -n 64 && exec "$@"`, "sh", bunExe(), "-e", script],
+          env: bunEnv,
+          stderr: "inherit",
+        });
+        const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+        const clients: net.Socket[] = [];
+        async function request() {
+          const client = halfOpenClient(port, secure).setNoDelay(true);
+          clients.push(client);
+          let reply = "";
+          const head = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+          client.on("data", data => (reply += data)).write(Buffer.alloc(head.length * requests, head));
+          await once(client, "end");
+          expect(reply).toEndWith("bye");
+          return client;
+        }
+        const write = (client: net.Socket, data: string | Buffer) =>
+          new Promise(resolve => client.write(data, resolve));
+        try {
+          const readsLate = halfOpenClient(port, secure).setNoDelay(true).pause();
+          clients.push(readsLate);
+          await once(readsLate, secure ? "secureConnect" : "connect");
+          setSocketOptions(readsLate, 2 /* SO_RCVBUF */, 64 * 1024);
+          await write(readsLate, "GET /long HTTP/1.1\r\nHost: x\r\n\r\n");
+          const [uploads, strays, silent] = [await request(), await request(), await request()];
+          await Promise.all([write(uploads, Buffer.alloc(4096)), write(strays, "\r\n")]);
+          // More than there are descriptors for.
+          while (clients.length < 64) await request();
+          const newest = clients.at(-1)!;
+          // A server that has closed resets the connection for these bytes.
+          const poke = () =>
+            Promise.all([readsLate, uploads, strays, silent, newest].map(client => write(client, "x"))).then(request);
+          while (!strays.destroyed || !silent.destroyed) (await poke()).destroy();
+          for (let i = 0; i < 2; i++) (await poke()).destroy();
+          expect({ uploads: uploads.destroyed, newest: newest.destroyed }).toEqual({ uploads: false, newest: false });
+          let received = 0;
+          for await (const chunk of readsLate) received += chunk.length;
+          expect(received).toBeGreaterThan(long);
+        } finally {
+          for (const client of clients) client.destroy();
+        }
+      },
+    );
+
+    const last = (framing = "") => `POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n${framing}\r\n`;
+    const twoBytes = last("Content-Length: 2\r\n");
+    describe.each(["right away", "later"])("that is sent %s", when => {
+      // The second write follows once the handler has the request.
+      it.each([
+        ["closes", "a last request", last(), ""],
+        ["closes", "an HTTP/1.0 request", "GET / HTTP/1.0\r\n\r\n", ""],
+        ["closes", "a last request with its body", twoBytes + "ab", ""],
+        ["waits", "a last request behind another one", "GET /first HTTP/1.1\r\nHost: x\r\n\r\n" + last(), ""],
+        ["waits", "a request that may not be the last", "GET / HTTP/1.1\r\nHost: x\r\n\r\n", ""],
+        ["waits", "a last request for a long body", last().replace("/", "/long"), ""],
+        ["waits", "a last request for a long header", last().replace("/", "/header"), ""],
+        ["waits", "a last request for a stream", last().replace("/", "/stream"), ""],
+        ["waits", "half of a body", twoBytes + "a", ""],
+        ["waits", "a chunked body that has not started", last("Transfer-Encoding: chunked\r\n"), ""],
+        ["waits", "bytes behind a last request", last() + "GET", ""],
+        ["waits", "bytes behind the body of a last request", twoBytes + "abGET", ""],
+        ...(when === "later"
+          ? [
+              ["closes", "a last request whose body follows", twoBytes, "ab"],
+              ["waits", "bytes that follow a last request", last(), "GET"],
+              ["waits", "bytes that follow a last request and are not read yet", last(), "GET"],
+              ["waits", "bytes behind a body that follows", twoBytes, "abGET"],
+            ]
+          : []),
+      ])("%s after %s", async (expected, name, first, second) => {
+        const arrived = Promise.withResolvers<void>();
+        const respond = Promise.withResolvers<void>();
+        const body = first.includes("/long") ? Buffer.alloc(100_000, "x") + "bye" : "bye";
+        async function* chunks() {
+          yield "x";
+          await new Promise(setImmediate);
+          yield "bye";
+        }
+        const headers = {
+          Connection: "close",
+          Pad: Buffer.alloc(first.includes("/header") ? 20_000 : 1, "x").toString(),
+        };
+        const bye = () => new Response(first.includes("/stream") ? chunks() : body, { headers });
+        using server = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          tls: secure ? tls : undefined,
+          routes: { "/first": new Response(), "/fence": new Response() },
+          fetch: () => (arrived.resolve(), when === "later" ? respond.promise.then(bye) : bye()),
+        });
+        // The server has read what was sent before, and the client has seen what came of it.
+        const fence = () => fetch(new URL("/fence", server.url), { tls: { ca: tls.cert } }).then(res => res.text());
+        const client = halfOpenClient(server.port!, secure).setNoDelay(true);
+        try {
+          let reply = "";
+          client.on("data", data => (reply += data));
+          const ended = once(client, "end");
+          client.write(first);
+          await arrived.promise;
+          // The first fence can be accepted in the same batch as the client, ahead of the next read.
+          if (name.endsWith("not read yet")) await fence().then(() => writeBehindTheLoopsBack(client, second));
+          else if (second) await new Promise(resolve => client.write(second, resolve)).then(fence).then(fence);
+          respond.resolve();
+          await ended;
+          // A server that has closed resets the connection for these bytes.
+          for (let i = 0; i < (expected === "closes" ? 200 : 4) && !client.destroyed; i++) {
+            await new Promise(resolve => client.write("x", resolve)).then(fence);
+          }
+          expect({ reply: reply.includes("bye"), server: client.destroyed ? "closes" : "waits" }).toEqual({
+            reply: true,
+            server: expected,
+          });
+        } finally {
+          client.destroy();
+        }
+      });
+    });
+  });
+
+  // Linux only: elsewhere a connection is not read as it is accepted.
+  describe.skipIf(!isLinux)("an accept queue of connections that wait for the client's FIN", () => {
+    function serveClosing(work: () => void) {
+      const batches = { most: 0, current: 0 };
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch() {
+          if (++batches.current === 1) setImmediate(() => (batches.current = 0));
+          batches.most = Math.max(batches.most, batches.current);
+          work();
+          return new Response("bye", { headers: { Connection: "close" } });
+        },
+      });
+      return Object.assign(batches, { port: server.port!, [Symbol.dispose]: () => void server.stop(true) });
+    }
+    // `clients` at a time, each connects again once it has its answer.
+    const requests = (port: number, clients: number, each: number) => `
+      const open = socket => void socket.write("GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n");
+      await Promise.all(Array.from({ length: ${clients} }, async () => {
+        for (let i = 0; i < ${each}; i++) {
+          const { promise, resolve: close } = Promise.withResolvers();
+          await Bun.connect({ hostname: "127.0.0.1", port: ${port}, socket: { open, close, data() {} } });
+          await promise;
+        }
+      }));`;
+
+    it("is not followed for as long as the clients fill it again", async () => {
+      using batches = serveClosing(() => {
+        // Slower than the clients, so that the queue is never empty.
+        for (const until = Bun.nanoseconds() + 200_000; Bun.nanoseconds() < until;);
+      });
+      expect(await bunRun(["-e", requests(batches.port, 16, 20)])).toSpawn("");
+      expect(batches.most).toBeLessThanOrEqual(32 + 16);
+    });
+
+    it("is not held to the smallest batch", async () => {
+      // The clients fill the queue meanwhile.
+      using batches = serveClosing(() => void (batches.most === 1 && Bun.sleepSync(20)));
+      // A process that loses the CPU in the middle of a batch gets the smallest one.
+      for (let attempt = 0; attempt < 20 && batches.most <= 32; attempt++) {
+        batches.most = 0;
+        expect(await bunRun(["-e", requests(batches.port, 100, 1)])).toSpawn("");
+      }
+      expect(batches.most).toBeGreaterThan(32);
+    });
+  });
+
+  describe.each([0, 255])("a graceful stop() with idleTimeout: %d", idleTimeout => {
+    const head = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+    type Step = (client: net.Socket) => unknown;
+    const write = (data: string) => (client: net.Socket) => void client.write(data, "latin1");
+    const exchange = (data: string) => (client: net.Socket) => (client.write(data, "latin1"), once(client, "data"));
+
+    const nothing = () => {};
+
+    async function stopBetween(secure: boolean, before: Step, after: Step) {
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: secure ? tls : undefined,
+        http2: true,
+        idleTimeout,
+        fetch: () => new Response(),
+      });
+      const client = rawClient(server.port!, secure, "TLSv1.2");
+      try {
+        let reply = "";
+        client.on("data", data => (reply += data.toString("latin1")));
+        await once(client, secure ? "secureConnect" : "connect");
+        await before(client);
+        // A round trip on another connection. The server has read what the client wrote before it.
+        await (await fetch(server.url, { tls: { ca: tls.cert } })).text();
+        let stopped = false;
+        server.stop().then(() => (stopped = true));
+        await after(client);
+        // 10 seconds end at the fourth sweep at the latest, and stop() settles before the fifth.
+        for (let i = 0; i < 5 && !stopped; i++) await sweep();
+        return { stopped, reply };
+      } finally {
+        client.destroy();
+      }
+    }
+
+    it.each<[string, boolean, Step, Step]>([
+      ["sent nothing after the TLS handshake", true, nothing, nothing],
+      ["sent a part of its first head", false, write(head.slice(0, 10)), nothing],
+      [
+        "sent a part of its second head",
+        false,
+        async client => (await exchange(head)(client), client.write(head.slice(0, 10))),
+        nothing,
+      ],
+      [
+        "sent a part of a body that was answered",
+        false,
+        async client => (await exchange(head.slice(0, -2) + "Content-Length: 9\r\n\r\n")(client), client.write("x")),
+        nothing,
+      ],
+      ["becomes HTTP/2 and opens no stream", false, write(preface.slice(0, 3)), exchange(preface.slice(3))],
+    ])("ends for a client that %s", async (_name, secure, before, after) => {
+      expect((await stopBetween(secure, before, after)).stopped).toBe(true);
+    });
+
+    it("answers a head that the client completes in time", async () => {
+      const { stopped, reply } = await stopBetween(false, write(head.slice(0, 10)), async client => {
+        await sweep();
+        await sweep();
+        await exchange(head.slice(10))(client);
+      });
+      expect(stopped).toBe(true);
+      expect(reply).toMatch(/^HTTP\/1\.1 200 OK\r\n.*^Connection: close\r\n/ms);
+    });
+  });
+
+  it.each([
+    ["http", false],
+    ["https", true],
+  ] as const)("idleTimeout applies before the first request over %s", async (_protocol, secure) => {
+    const serve = (idleTimeout: number) =>
+      Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: secure ? tls : undefined,
+        idleTimeout,
+        fetch: () => new Response("ok"),
+      });
+    using disabled = serve(0);
+    using short = serve(1);
+    const closed: string[] = [];
+    const connect = (name: string, port: number) => {
+      // In TLS 1.2 the server sends the last message of the handshake, so at 'secureConnect' the server is through it too.
+      const client = rawClient(port, secure, "TLSv1.2");
+      client.on("close", () => closed.push(name));
+      // An unfinished head, because the kernel only hands a connection to accept() once it has sent something.
+      client.write("GET / HTTP/1.1\r\n");
+      return client;
+    };
+    const clients = [connect("disabled", disabled.port!), connect("short", short.port!)];
+    try {
+      // The handshake has a deadline of its own, whatever idleTimeout is, and sweeps during it would run that out.
+      if (secure) await Promise.all(clients.map(client => once(client, "secureConnect")));
+      // However many turns of the loop the accept takes.
+      while (closed.length === 0) await sweep();
+      // 20 seconds' worth of sweeps for a connection that both servers have accepted by now.
+      for (let i = 0; i < 5; i++) await sweep();
+      expect(closed).toEqual(["short"]);
+      clients[0].write("Host: localhost\r\n\r\n");
+      const [head] = await once(clients[0], "data");
+      expect(head.toString()).toStartWith("HTTP/1.1 200 OK\r\n");
+    } finally {
+      for (const client of clients) client.destroy();
+    }
+  });
+
+  // Winsock takes a first send of any size whole, so these responses don't block there.
+  it.skipIf(isWindows)("idleTimeout applies to static, file and directory routes", async () => {
+    const size = 32 * 1024 * 1024;
+    using dir = tempDir("serve-timeout-routes", { "big.bin": Buffer.alloc(size) });
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      idleTimeout: 1,
+      routes: {
+        "/static": new Response(new Uint8Array(size)),
+        "/file": new Response(Bun.file(join(String(dir), "big.bin"))),
+        "/directory/*": { dir: String(dir) },
+      },
+      fetch: () => new Response("fallback"),
+    });
+    // Each client reads the start of the response and then stops, so the body can't finish.
+    const clients = await Promise.all(
+      ["/static", "/file", "/directory/big.bin"].map(async path => {
+        const client = rawClient(server.port!, false);
+        const outcome = Promise.withResolvers<string>();
+        let received = 0;
+        client.on("data", chunk => {
+          received += chunk.length;
+          if (received >= size) outcome.resolve(`${path} completed`);
+        });
+        client.on("close", () => outcome.resolve(`${path} cut off`));
+        client.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\n\r\n`);
+        await once(client, "data");
+        client.pause();
+        return { client, outcome: outcome.promise };
+      }),
+    );
+    try {
+      // The kernel can still be filling a client's receive buffer at the first sweeps, which counts as progress.
+      while (server.pendingRequests > 0) await sweep();
+      // A paused client only notices the close once it reads again.
+      for (const { client } of clients) client.resume();
+      expect(await Promise.all(clients.map(({ outcome }) => outcome))).toEqual([
+        "/static cut off",
+        "/file cut off",
+        "/directory/big.bin cut off",
+      ]);
+    } finally {
+      for (const { client } of clients) client.destroy();
+    }
+  });
+
+  it("server.timeout() applies on a unix socket", async () => {
+    using dir = tempDir("serve-timeout-unix", {});
+    const unix = join(String(dir), "serve.sock");
+    const aborted: string[] = [];
+    const pending = Promise.withResolvers<void>();
+    let requests = 0;
+    using server = Bun.serve({
+      unix,
+      idleTimeout: 1,
+      fetch(req, server) {
+        const { pathname } = new URL(req.url);
+        if (pathname === "/long") server.timeout(req, 60);
+        req.signal.addEventListener("abort", () => aborted.push(pathname));
+        if (++requests === 2) pending.resolve();
+        return new Promise<Response>(() => {});
+      },
+    });
+    const controller = new AbortController();
+    try {
+      for (const path of ["/long", "/default"]) {
+        fetch("http://localhost" + path, { unix, signal: controller.signal }).catch(pending.reject);
+      }
+      await pending.promise;
+      await sweep();
+      await sweep();
+      expect(aborted).toEqual(["/default"]);
+    } finally {
+      controller.abort();
+    }
+  });
+
+  // Winsock takes a first send of any size whole, so these responses don't block there.
+  it.skipIf(isWindows).each([
+    ["http", false],
+    ["https", true],
+  ] as const)("server.timeout() applies to a Bun.file() body over %s", async (_protocol, secure) => {
+    using dir = tempDir("serve-timeout-file", { "big.bin": Buffer.alloc(32 * 1024 * 1024) });
+    const aborted: string[] = [];
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: secure ? tls : undefined,
+      idleTimeout: 1,
+      fetch(req, server) {
+        const { pathname } = new URL(req.url);
+        if (pathname === "/long") server.timeout(req, 60);
+        req.signal.addEventListener("abort", () => aborted.push(pathname));
+        return new Response(Bun.file(join(String(dir), "big.bin")));
+      },
+    });
+    // Each client reads the start of the response and then stops, so the body can't finish.
+    const clients = await Promise.all(
+      ["/long", "/default"].map(async path => {
+        const client = rawClient(server.port!, secure);
+        client.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\n\r\n`);
+        await once(client, "data");
+        client.pause();
+        return client;
+      }),
+    );
+    try {
+      // The kernel can still be filling the client's receive buffer at the first sweeps, which counts as progress.
+      for (let i = 0; i < 8 && aborted.length === 0; i++) await sweep();
+      expect(aborted).toEqual(["/default"]);
+    } finally {
+      for (const client of clients) client.destroy();
+    }
+  });
+
+  it.skipIf(isWindows)("idleTimeout applies while a response write is blocked", async () => {
+    const big = new Uint8Array(32 * 1024 * 1024);
+    const aborted: string[] = [];
+    const pending = Promise.withResolvers<void>();
+    let requests = 0;
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      idleTimeout: 1,
+      fetch(req) {
+        const { pathname } = new URL(req.url);
+        req.signal.addEventListener("abort", () => aborted.push(pathname));
+        if (++requests === 2) pending.resolve();
+        return new Response(big);
+      },
+    });
+    // The server stops reading a body that the handler doesn't consume at 1 MiB.
+    const clients = Object.entries({ "/complete": 10, "/paused": 4 * 1024 * 1024 }).map(([path, length]) => {
+      const client = rawClient(server.port!, false);
+      client.on("close", () => pending.reject(new Error("closed before the request reached the handler")));
+      client.pause();
+      const head = `POST ${path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${length}\r\n\r\n`;
+      client.write(Buffer.concat([Buffer.from(head), Buffer.alloc(length, "x")]));
+      return client;
+    });
+    try {
+      await pending.promise;
+      for (let i = 0; i < 8 && aborted.length < 2; i++) await sweep();
+      expect(aborted.sort()).toEqual(["/complete", "/paused"]);
+    } finally {
+      for (const client of clients) client.destroy();
+    }
+  });
+
+  // Linux only: macOS sends to a reader that freed less than a segment of its window only at the next persist probe, seconds later.
+  describe.skipIf(!isLinux)("a slow reader", () => {
+    const size = 16 * 1024 * 1024;
+    const bodies = {
+      bytes: () => new Uint8Array(size),
+      file: (dir: string) => Bun.file(join(dir, "big.bin")),
+      stream: () => {
+        const chunk = new Uint8Array(64 * 1024);
+        let pulls = 0;
+        return new ReadableStream({
+          pull(controller) {
+            controller.enqueue(chunk);
+            if (++pulls === size / chunk.length) controller.close();
+          },
+        });
+      },
+    };
+
+    it.each([
+      ["bytes", "http"],
+      ["file", "http"],
+      ["stream", "http"],
+      ["bytes", "https"],
+    ] as const)("of a %s body over %s stays connected until it stalls", async (kind, protocol) => {
+      using dir = tempDir("serve-slow-reader", kind === "file" ? { "big.bin": Buffer.alloc(size) } : {});
+      const onAbort = mock();
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: protocol === "https" ? tls : undefined,
+        // Two sweeps, so each timeout comes a whole read after the timer was armed.
+        idleTimeout: 4,
+        fetch(req) {
+          req.signal.addEventListener("abort", onAbort);
+          return new Response(bodies[kind](String(dir)));
+        },
+      });
+      const client = rawClient(server.port!, protocol === "https");
+      let received = 0;
+      let wake = Promise.withResolvers<void>();
+      client.on("close", () => wake.resolve());
+      client.on("data", chunk => {
+        received += chunk.length;
+        wake.resolve();
+      });
+      try {
+        await once(client, protocol === "https" ? "secureConnect" : "connect");
+        // A small receive buffer makes every read open the window. The reads stay too small for a writable event on the server.
+        setSocketOptions(client, 2 /* SO_RCVBUF */, 128 * 1024);
+        client.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        for (let i = 0; i < 6; i++) {
+          const target = received + 256 * 1024;
+          client.resume();
+          while (received < target && !client.closed) {
+            wake = Promise.withResolvers<void>();
+            await wake.promise;
+          }
+          client.pause();
+          await sweep();
+        }
+        expect(onAbort).not.toHaveBeenCalled();
+
+        for (let i = 0; i < 8 && onAbort.mock.calls.length === 0; i++) await sweep();
+        expect(onAbort).toHaveBeenCalledTimes(1);
+      } finally {
+        client.destroy();
+      }
+    });
+  });
+});
+
+it.concurrent("TLS: reaps every zero-byte pre-handshake connection in a burst", async () => {
+  const result = await bunRun(join(import.meta.dirname, "serve-tls-prehandshake-reap-fixture.ts"), {
+    TLS_CERT: tls.cert,
+    TLS_KEY: tls.key,
+    N: "300",
+    DEADLINE_MS: "22000",
+  });
+  expect(result).toSpawn();
+  const { opened, held } = JSON.parse(result.stdout);
+  // Windows' accept backlog may drop part of the burst; the invariant is
+  // that every connection that did complete is reaped.
+  expect(opened).toBeGreaterThanOrEqual(100);
+  expect(held).toBe(0);
+});
 
 it.concurrent("#6462", async () => {
-  let headers: string[] = [];
+  let headers: [string, string | null][] = [];
   using server = Bun.serve({
     port: 0,
     async fetch(request) {
@@ -3180,8 +4843,8 @@ it.concurrent("#6462", async () => {
   const bytes = Buffer.from(`GET / HTTP/1.1\r\nConnection: close\r\nHost: ${server.hostname}\r\nTest!: test\r\n\r\n`);
   const { promise, resolve } = Promise.withResolvers();
   await Bun.connect({
-    port: server.port,
-    hostname: server.hostname,
+    port: server.port!,
+    hostname: server.hostname!,
     socket: {
       open(socket) {
         const wrote = socket.write(bytes);
@@ -3225,8 +4888,8 @@ it.concurrent("combines duplicate request headers per the Fetch spec", async () 
 
   const { promise, resolve } = Promise.withResolvers<void>();
   await Bun.connect({
-    port: server.port,
-    hostname: server.hostname,
+    port: server.port!,
+    hostname: server.hostname!,
     socket: {
       open(socket) {
         socket.write(
@@ -3274,8 +4937,8 @@ it.concurrent("#6583", async () => {
   });
   const { promise, resolve } = Promise.withResolvers();
   await Bun.connect({
-    port: server.port,
-    hostname: server.hostname,
+    port: server.port!,
+    hostname: server.hostname!,
     tls: true,
     socket: {
       open(socket) {
@@ -3339,7 +5002,7 @@ it.concurrent("#20283", async () => {
 // copies the raw bytes and the underlying C socket layer truncates at the first NUL, so
 // `"127.0.0.1\0ignored"` behaves like `"127.0.0.1"` (or at worst surfaces as a catchable JS error).
 // A port that uses CString::new(...).expect(...) would panic and crash the process instead.
-it("Bun.serve hostname with interior NUL byte does not crash the process", async () => {
+it.concurrent("Bun.serve hostname with interior NUL byte does not crash the process", async () => {
   const script = `
     try {
       const server = Bun.serve({
@@ -3377,7 +5040,7 @@ it("Bun.serve hostname with interior NUL byte does not crash the process", async
 // A "[...]" hostname has its brackets stripped before it is handed to the socket layer.
 // That copy used to live in a fixed 1024-byte buffer, so a longer bracketed hostname
 // aborted the process instead of failing to listen like any other bogus hostname.
-it("Bun.serve with a bracketed hostname longer than 1024 bytes throws instead of crashing", async () => {
+it.concurrent("Bun.serve with a bracketed hostname longer than 1024 bytes throws instead of crashing", async () => {
   const script = `
     const hostname = "[" + Buffer.alloc(1100, "a").toString() + "]";
     let server;
@@ -3408,7 +5071,7 @@ it("Bun.serve with a bracketed hostname longer than 1024 bytes throws instead of
   });
 });
 
-it("development error log prints the request pathname verbatim", async () => {
+it.concurrent("development error log prints the request pathname verbatim", async () => {
   const script = `
     const net = require("node:net");
     const server = Bun.serve({
@@ -3441,12 +5104,14 @@ it("development error log prints the request pathname verbatim", async () => {
   expect(exitCode).toBe(0);
 });
 
-// The HTTP parser shares HttpParser.h between Bun.serve and node:http. When a request
+// Bun.serve and node:http share the HTTP parser. When a request
 // handler tears the connection down from inside the request-body data callback, the
 // parser must stop consuming the rest of the TCP segment instead of routing a request
 // that was pipelined behind the body onto the already-closed socket.
-it("does not dispatch a pipelined request after the connection is destroyed inside the body data callback", async () => {
-  const script = `
+it.concurrent(
+  "does not dispatch a pipelined request after the connection is destroyed inside the body data callback",
+  async () => {
+    const script = `
 const http = require("node:http");
 const net = require("node:net");
 
@@ -3488,21 +5153,22 @@ server.listen(0, "127.0.0.1", () => {
 });
 `;
 
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "-e", script],
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
 
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-  expect(stderr).toBe("");
-  // "/second" arrived in the same TCP segment as the POST body, after the handler had
-  // already torn the connection down. It must never reach the request listener.
-  expect(stdout.trim()).toBe('{"seen":["/first","/after"],"after":200}');
-  expect(exitCode).toBe(0);
-});
+    expect(stderr).toBe("");
+    // "/second" arrived in the same TCP segment as the POST body, after the handler had
+    // already torn the connection down. It must never reach the request listener.
+    expect(stdout.trim()).toBe('{"seen":["/first","/after"],"after":200}');
+    expect(exitCode).toBe(0);
+  },
+);
 
 it("only serves /bun:info to loopback clients in development mode", async () => {
   using server = Bun.serve({
@@ -3610,7 +5276,7 @@ it("applies backpressure to a Response(ReadableStream) body when the client stal
 
   // Raw client: send the request, read the head of the response, then stop
   // reading so TCP backpressure propagates back to the server.
-  const socket = net.connect(server.port, "127.0.0.1");
+  const socket = net.connect(server.port!, "127.0.0.1");
   const { promise: stalled, resolve: onStalled, reject: onSocketError } = Promise.withResolvers<void>();
   socket.on("error", onSocketError);
   socket.on("connect", () => socket.write("GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
@@ -3673,7 +5339,7 @@ it("resumes a backpressured Response(ReadableStream) once the client drains and 
     },
   });
 
-  const socket = net.connect(server.port, "127.0.0.1");
+  const socket = net.connect(server.port!, "127.0.0.1");
   const { promise: stalled, resolve: onStalled, reject: onSocketError } = Promise.withResolvers<void>();
   const { promise: bodyDone, resolve: onBodyDone } = Promise.withResolvers<void>();
   socket.on("error", onSocketError);
@@ -3718,7 +5384,7 @@ it("resumes a backpressured Response(ReadableStream) once the client drains and 
   }
 });
 
-describe("request body backpressure", () => {
+describe.concurrent("request body backpressure", () => {
   // Raw-socket PUT client: connect, send the request head, then pump `total`
   // bytes of `fill`, pausing on `drain`. Resolves once the client's `sent`
   // counter has plateaued for 12×25 ms (backpressure engaged) or it finished
@@ -3804,7 +5470,7 @@ describe("request body backpressure", () => {
       },
     });
 
-    const { sock, sentBeforeGate, drainWaiters } = await pumpUploadUntilPlateau(server.port, TOTAL, 7);
+    const { sock, sentBeforeGate, drainWaiters } = await pumpUploadUntilPlateau(server.port!, TOTAL, 7);
     try {
       gate.resolve();
       await serverDone.promise;
@@ -3854,7 +5520,7 @@ describe("request body backpressure", () => {
       },
     });
 
-    const { sock, sentBeforeGate } = await pumpUploadUntilPlateau(server.port, TOTAL, 9);
+    const { sock, sentBeforeGate } = await pumpUploadUntilPlateau(server.port!, TOTAL, 9);
     try {
       gate.resolve();
       await serverDone.promise;
@@ -3894,7 +5560,7 @@ describe("request body backpressure", () => {
       },
     });
 
-    const { sock, sentBeforeGate } = await pumpUploadUntilPlateau(server.port, TOTAL, 3);
+    const { sock, sentBeforeGate } = await pumpUploadUntilPlateau(server.port!, TOTAL, 3);
     try {
       expect(sentBeforeGate).toBeLessThan(TOTAL);
 
@@ -3935,7 +5601,7 @@ describe("request body backpressure", () => {
         },
       });
 
-      const { sock, sentBeforeGate } = await pumpUploadUntilPlateau(server.port, TOTAL, 5);
+      const { sock, sentBeforeGate } = await pumpUploadUntilPlateau(server.port!, TOTAL, 5);
       try {
         expect(sentBeforeGate).toBeLessThan(TOTAL);
 
@@ -3974,7 +5640,7 @@ describe("request body backpressure", () => {
       },
     });
 
-    const { sock, sentBeforeGate, getSent } = await pumpUploadUntilPlateau(server.port, TOTAL, 2, "keep-alive");
+    const { sock, sentBeforeGate, getSent } = await pumpUploadUntilPlateau(server.port!, TOTAL, 2, "keep-alive");
     try {
       expect(sentBeforeGate).toBeGreaterThan(0);
       expect(sentBeforeGate).toBeLessThan(TOTAL);
@@ -4004,6 +5670,37 @@ describe("request body backpressure", () => {
       sock.destroy();
     }
   });
+
+  // The failed send takes the socket's error, so epoll reports a hangup alone.
+  it.skipIf(!isLinux).each(["bytes", "stream"])(
+    "aborts a request with a paused body whose %s response finds the connection reset",
+    async kind => {
+      const gate = Promise.withResolvers<void>();
+      const aborted = Promise.withResolvers<string>();
+      const server = serve({
+        port: 0,
+        idleTimeout: 0,
+        async fetch(req) {
+          req.signal.addEventListener("abort", () => aborted.resolve(req.signal.reason.name));
+          await gate.promise;
+          return new Response(
+            kind === "bytes"
+              ? Buffer.alloc(1024 * 1024)
+              : new ReadableStream({ start: controller => controller.enqueue("first") }),
+          );
+        },
+      });
+      try {
+        const { sock } = await pumpUploadUntilPlateau(server.port!, 32 * 1024 * 1024, 7);
+        sock.resetAndDestroy();
+        gate.resolve();
+        expect(await aborted.promise).toBe("AbortError");
+        await server.stop();
+      } finally {
+        server.stop(true);
+      }
+    },
+  );
 });
 
 // https://github.com/oven-sh/bun/issues/32469
@@ -4037,7 +5734,7 @@ it("type: direct stream awaiting flush(true) under backpressure does not re-ente
     },
   });
 
-  const socket = net.connect(server.port, "127.0.0.1");
+  const socket = net.connect(server.port!, "127.0.0.1");
   const { promise: stalled, resolve: onStalled, reject: onSocketError } = Promise.withResolvers<void>();
   const { promise: bodyDone, resolve: onBodyDone } = Promise.withResolvers<void>();
   socket.on("error", onSocketError);
@@ -4111,7 +5808,7 @@ it("type: direct controller.write() Promise resolves on drain and resumes pull",
     },
   });
 
-  const socket = net.connect(server.port, "127.0.0.1");
+  const socket = net.connect(server.port!, "127.0.0.1");
   const { promise: closed, resolve: onClosed, reject: onSocketError } = Promise.withResolvers<void>();
   socket.on("error", onSocketError);
   socket.on("close", () => onClosed());
@@ -4143,7 +5840,7 @@ it("type: direct controller.write() Promise resolves on drain and resumes pull",
 // A handler that proxies an upstream response body to a slow client must
 // pause the upstream socket instead of buffering the rate difference:
 // ByteStream (fetch response) → HttpResponse sink with backpressure.
-it.each(["chunked", "content-length"] as const)(
+it.concurrent.each(["chunked", "content-length"] as const)(
   "bounds memory when proxying a %s fetch response body to a stalled client",
   async encoding => {
     const fixture = `
@@ -4197,7 +5894,7 @@ it.each(["chunked", "content-length"] as const)(
     // client stalls; with it, in-flight bytes are bounded by the socket buffers.
     expect((fixtureMaxRSS - baselineMaxRSS) / 1024 / 1024).toBeLessThan(isASAN || isDebug ? 256 : 96);
   },
-  10_000,
+  15_000,
 );
 
 // Same as the test above but the pull does *not* await flush(true) — it keeps
@@ -4233,7 +5930,7 @@ it("type: direct stream that ignores backpressure is not re-entered on drain", a
     },
   });
 
-  const socket = net.connect(server.port, "127.0.0.1");
+  const socket = net.connect(server.port!, "127.0.0.1");
   const { promise: bodyDone, resolve: onBodyDone, reject: onSocketError } = Promise.withResolvers<void>();
   socket.on("error", onSocketError);
   socket.on("close", () => onBodyDone());
@@ -4295,7 +5992,7 @@ it("applies backpressure to a Response(async generator) body when the client sta
     },
   });
 
-  const socket = net.connect(server.port, "127.0.0.1");
+  const socket = net.connect(server.port!, "127.0.0.1");
   const { promise: stalled, resolve: onStalled, reject: onSocketError } = Promise.withResolvers<void>();
   socket.on("error", onSocketError);
   socket.on("connect", () => socket.write("GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
@@ -4355,13 +6052,13 @@ it("type: direct stream — small write queued under backpressure is delivered i
     },
   });
 
-  const socket = net.connect(server.port, "127.0.0.1");
+  const socket = net.connect(server.port!, "127.0.0.1");
   const { promise: stalled, resolve: onStalled, reject: onSocketError } = Promise.withResolvers<void>();
   const { promise: bodyDone, resolve: onBodyDone } = Promise.withResolvers<void>();
   socket.on("error", onSocketError);
   socket.on("connect", () => socket.write("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
   const chunks: Buffer[] = [];
-  socket.on("data", c => chunks.push(c));
+  socket.on("data", c => chunks.push(c as Buffer));
   socket.on("close", () => onBodyDone());
   socket.once("data", () => {
     socket.pause();
@@ -4475,11 +6172,11 @@ describe("a client half-close after the request does not truncate a large respon
     return out;
   }
 
-  async function halfCloseRequest(port: number): Promise<{ body: number; ended: boolean }> {
-    const socket = connect(port, "127.0.0.1");
+  async function halfCloseRequest(port: number, secure = false): Promise<{ body: number; ended: boolean }> {
+    const socket = secure ? nodeTls.connect({ port, host: "127.0.0.1", ca: tls.cert }) : connect(port, "127.0.0.1");
     const out = countBody(socket);
     const closed = new Promise<void>(r => socket.once("close", () => r()));
-    await new Promise<void>(r => socket.once("connect", () => r()));
+    await new Promise<void>(r => socket.once(secure ? "secureConnect" : "connect", () => r()));
     socket.end("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
     await closed;
     return out;
@@ -4490,7 +6187,7 @@ describe("a client half-close after the request does not truncate a large respon
       port: 0,
       fetch: () => new Response(Buffer.alloc(BODY, "a"), { headers: { "content-length": String(BODY) } }),
     });
-    expect(await halfCloseRequest(server.port)).toEqual({ body: BODY, ended: true });
+    expect(await halfCloseRequest(server.port!)).toEqual({ body: BODY, ended: true });
   });
 
   it("static route (tryEnd tail)", async () => {
@@ -4501,7 +6198,7 @@ describe("a client half-close after the request does not truncate a large respon
       },
       fetch: () => new Response("miss", { status: 404 }),
     });
-    expect(await halfCloseRequest(server.port)).toEqual({ body: BODY, ended: true });
+    expect(await halfCloseRequest(server.port!)).toEqual({ body: BODY, ended: true });
   });
 
   it("https fetch handler (tryEnd tail)", async () => {
@@ -4517,6 +6214,40 @@ describe("a client half-close after the request does not truncate a large respon
     socket.end("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
     await closed;
     expect(out).toEqual({ body: BODY, ended: true });
+  });
+
+  // Bun sends a file body itself: sendfile() on Linux over plain TCP, read() and write() elsewhere.
+  it.each([
+    ["fetch handler", false, (path: string) => ({ fetch: () => new Response(file(path)) })],
+    ["route", false, (path: string) => ({ routes: { "/": file(path) } })],
+    ["https fetch handler", true, (path: string) => ({ tls, fetch: () => new Response(file(path)) })],
+  ] as const)("%s (Bun.file() body)", async (_, secure, options) => {
+    using dir = tempDir("half-close-file", { "big.bin": Buffer.alloc(BODY, "a") });
+    using server = serve({ port: 0, ...options(join(String(dir), "big.bin")) });
+    expect(await halfCloseRequest(server.port!, secure)).toEqual({ body: BODY, ended: true });
+  });
+
+  it("aborts a Bun.file() body when the peer goes away after its half-close", async () => {
+    using dir = tempDir("half-close-file-gone", { "big.bin": Buffer.alloc(BODY, "a") });
+    const dispatched = Promise.withResolvers<void>();
+    using server = serve({
+      port: 0,
+      // The idle timeout must not be what ends the request.
+      idleTimeout: 60,
+      fetch() {
+        dispatched.resolve();
+        return new Response(file(join(String(dir), "big.bin")));
+      },
+    });
+    const socket = connect(server.port!, "127.0.0.1");
+    socket.on("error", () => {});
+    await new Promise<void>(r => socket.once("connect", () => r()));
+    socket.end("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    socket.once("data", () => socket.destroy());
+    await dispatched.promise;
+    const deadline = Date.now() + 4000;
+    while (server.pendingRequests > 0 && Date.now() < deadline) await Bun.sleep(5);
+    expect(server.pendingRequests).toBe(0);
   });
 
   // The deferred connection must close promptly, not spin the writable
@@ -4537,7 +6268,7 @@ describe("a client half-close after the request does not truncate a large respon
         return new Response(Buffer.alloc(BODY, "a"), { headers: { "content-length": String(BODY) } });
       },
     });
-    const socket = connect(server.port, "127.0.0.1");
+    const socket = connect(server.port!, "127.0.0.1");
     socket.on("error", () => {});
     await new Promise<void>(r => socket.once("connect", () => r()));
     socket.end("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -4549,7 +6280,7 @@ describe("a client half-close after the request does not truncate a large respon
   });
 
   // The defer in onEnd is gated on the response being fully determined
-  // (HTTP_END_CALLED). A streaming body the handler is still producing must
+  // (HTTP_END_CALLED or a file body). A streaming body the handler is still producing must
   // close on client FIN so onAborted / request.signal fires.
   it("request.signal still fires on client FIN for a streaming body", async () => {
     const aborted = Promise.withResolvers<void>();
@@ -4568,7 +6299,7 @@ describe("a client half-close after the request does not truncate a large respon
         );
       },
     });
-    const socket = connect(server.port, "127.0.0.1");
+    const socket = connect(server.port!, "127.0.0.1");
     const gotData = Promise.withResolvers<void>();
     socket.once("data", () => gotData.resolve());
     socket.on("error", () => {});
@@ -4593,7 +6324,7 @@ it.each([
   using server = serve({ port: 0, fetch: () => new Response("ok") });
 
   const { promise, resolve, reject } = Promise.withResolvers<string>();
-  const socket = connect(server.port, "127.0.0.1", () => {
+  const socket = connect(server.port!, "127.0.0.1", () => {
     socket.write(`${prefix}GET / HTTP/1.1\r\nHost: localhost\r\n\r\n`);
   });
   let received = "";
@@ -4655,14 +6386,176 @@ it("applies backpressure to a ReadableStream response while the client drains", 
   expect(sentAtPartialDrain).toBeLessThan(chunkCount);
 });
 
+describe("the response head doesn't wait for the first body chunk", () => {
+  const later = () => new Promise<void>(resolve => setImmediate(resolve));
+  type Respond = (req: Request) => Response | Promise<Response>;
+  const handlers: Record<string, (respond: Respond) => Respond> = {
+    "fetch()": respond => respond,
+    "async fetch()": respond => async req => (await later(), respond(req)),
+  };
+  const x = new TextEncoder().encode("x");
+  const kinds: Record<string, (gate: Promise<void>) => Response | Promise<Response>> = {
+    "ReadableStream with start()": gate =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            gate.then(() => (c.enqueue(x), c.close()));
+          },
+        }),
+        { headers: { "Content-Type": "text/event-stream" } },
+      ),
+    "ReadableStream with async pull()": gate =>
+      new Response(
+        new ReadableStream({
+          async pull(c) {
+            await gate;
+            c.enqueue(x);
+            c.close();
+          },
+        }),
+      ),
+    'ReadableStream with type: "direct"': gate =>
+      new Response(
+        new ReadableStream({
+          type: "direct",
+          async pull(c: any) {
+            await gate;
+            c.write("x");
+            c.close();
+          },
+        } as any),
+      ),
+    "async generator": gate =>
+      new Response(async function* () {
+        await gate;
+        yield "x";
+      } as any),
+  };
+
+  describe.each(Object.keys(handlers))("%s", handler => {
+    it.concurrent.each(Object.keys(kinds))("%s", async kind => {
+      const gate = Promise.withResolvers<void>();
+      await using server = Bun.serve({
+        port: 0,
+        idleTimeout: 0,
+        fetch: handlers[handler](() => kinds[kind](gate.promise)),
+      });
+      const res = await fetch(server.url);
+      expect(res.headers.get("transfer-encoding")).toBe("chunked");
+      gate.resolve();
+      expect(await res.text()).toBe("x");
+    });
+
+    it.concurrent("a proxied fetch() whose upstream has only sent its head", async () => {
+      const gate = Promise.withResolvers<void>();
+      await using upstream = Bun.serve({
+        port: 0,
+        idleTimeout: 0,
+        fetch: () => kinds["ReadableStream with start()"](gate.promise),
+      });
+      await using server = Bun.serve({
+        port: 0,
+        idleTimeout: 0,
+        fetch: handlers[handler](() => fetch(upstream.url)),
+      });
+      const res = await fetch(server.url);
+      expect(res.headers.get("content-type")).toBe("text/event-stream");
+      gate.resolve();
+      expect(await res.text()).toBe("x");
+    });
+
+    it.concurrent("a body that ends in its first microtask keeps Content-Length", async () => {
+      await using server = Bun.serve({
+        port: 0,
+        fetch: handlers[handler](
+          () =>
+            new Response(
+              new ReadableStream({
+                type: "direct",
+                async pull(c: any) {
+                  await Promise.resolve();
+                  c.write("hello");
+                  c.close();
+                },
+              } as any),
+            ),
+        ),
+      });
+      const res = await fetch(server.url);
+      expect({
+        contentLength: res.headers.get("content-length"),
+        transferEncoding: res.headers.get("transfer-encoding"),
+        body: await res.text(),
+      }).toEqual({ contentLength: "5", transferEncoding: null, body: "hello" });
+    });
+
+    // An S3 body holds its head until the first byte, so a missing or denied key still reaches error().
+    it.concurrent("an S3 download that fails reaches error()", async () => {
+      await using bucket = Bun.serve({
+        port: 0,
+        fetch(req) {
+          if (req.url.endsWith("/found")) return new Response("object bytes");
+          return new Response(
+            `<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>NoSuchKey</Code><Message>NoSuchKey</Message></Error>`,
+            { status: 404, headers: { "Content-Type": "application/xml" } },
+          );
+        },
+      });
+      const client = new Bun.S3Client({
+        endpoint: `http://127.0.0.1:${bucket.port}`,
+        accessKeyId: "id",
+        secretAccessKey: "secret",
+        bucket: "bucket",
+      });
+      await using server = Bun.serve({
+        port: 0,
+        error: (error: Error & { code?: string }) => new Response(`error() got ${error.code}`, { status: 500 }),
+        fetch: handlers[handler](req => new Response(client.file(new URL(req.url).pathname.slice(1)).stream())),
+      });
+      const answers: string[] = [];
+      for (const key of ["found", "missing"]) {
+        const res = await fetch(new URL(key, server.url));
+        answers.push(`${res.status} ${await res.text()}`);
+      }
+      expect(answers).toEqual(["200 object bytes", "500 error() got NoSuchKey"]);
+    });
+  });
+
+  it("a graceful stop() right after the body ended still delivers the whole body", async () => {
+    const payload = Buffer.alloc(8 * 1024 * 1024, "a");
+    const server = Bun.serve({
+      port: 0,
+      idleTimeout: 0,
+      fetch: () =>
+        new Response(
+          new ReadableStream({
+            type: "direct",
+            async pull(controller: any) {
+              await later();
+              controller.write(payload);
+              controller.end();
+              server.stop();
+            },
+          } as any),
+        ),
+    });
+    try {
+      const res = await fetch(server.url);
+      expect((await res.arrayBuffer()).byteLength).toBe(payload.length);
+    } finally {
+      server.stop(true);
+    }
+  });
+});
+
 // A TLS connection the server accepted before stop() but whose handshake completes afterwards must still
 // be served like any connection accepted before a graceful stop — and through a wrapper the server still
 // holds strongly. Connections were counted from the end of the handshake, so such a socket was invisible:
 // stop() saw the server drained, released the wrapper (and its handlers) to the GC, and the request that
 // then arrived dispatched through whatever the GC had left of them.
 it("serves a TLS connection whose handshake completes after a graceful stop()", async () => {
-  let server: Server | null = Bun.serve({ port: 0, tls, fetch: () => new Response("served") });
-  const raw = net.connect(server.port, "127.0.0.1");
+  let server: Server<undefined> | null = Bun.serve({ port: 0, tls, fetch: () => new Response("served") });
+  const raw = net.connect(server.port!, "127.0.0.1");
   let client: nodeTls.TLSSocket | undefined;
   try {
     await new Promise((res, rej) => (raw.on("connect", res), raw.on("error", rej)));
@@ -4676,11 +6569,11 @@ it("serves a TLS connection whose handshake completes after a graceful stop()", 
         raw.write(chunk, cb);
       },
     });
-    raw.on("data", d => (hold ? held.push(d) : wire.push(d)));
+    raw.on("data", d => (hold ? held.push(d as Buffer) : wire.push(d)));
     raw.on("close", () => wire.push(null));
     const c = (client = nodeTls.connect({ socket: wire, rejectUnauthorized: false }));
     c.on("error", () => {});
-    for (const t = Date.now(); held.length === 0 && Date.now() - t < 10_000; ) await Bun.sleep(5);
+    for (const t = Date.now(); held.length === 0 && Date.now() - t < 10_000;) await Bun.sleep(5);
     expect(held.length).toBeGreaterThan(0);
 
     const stopped = server.stop();
@@ -4700,5 +6593,1625 @@ it("serves a TLS connection whose handshake completes after a graceful stop()", 
     server?.stop(true);
     client?.destroy();
     raw.destroy();
+  }
+});
+
+// HTTP/1.1 requests that arrive in one read are dispatched from one onData()
+// call. The socket is corked for the whole call. Responses that need no
+// JavaScript share one send(), and they leave before the handler of a later
+// request runs JavaScript. A response that JavaScript produced leaves when it
+// completes.
+// RFC 9112 9.3.2: a client can send its next request before the response to the last one. The server
+// has one response slot per connection, so it parses that request once the response ahead is out.
+describe("requests pipelined behind a pending response", () => {
+  const get = (path: string, extraHeaders = "") => `GET ${path} HTTP/1.1\r\nHost: x\r\n${extraHeaders}\r\n`;
+  const ok = (body: string) => ({ status: "HTTP/1.1 200 OK", body });
+  const echoPath = (req: Request) => new Response(new URL(req.url).pathname);
+
+  // Splits a reply into responses framed by Content-Length.
+  function parseResponses(reply: string) {
+    const responses: { status: string; body: string }[] = [];
+    for (let headEnd: number; (headEnd = reply.indexOf("\r\n\r\n")) !== -1;) {
+      const head = reply.slice(0, headEnd);
+      const length = Number(/^content-length: (\d+)$/im.exec(head)?.[1] ?? 0);
+      if (reply.length < headEnd + 4 + length) break;
+      responses.push({
+        status: head.slice(0, head.indexOf("\r\n")),
+        body: reply.slice(headEnd + 4, headEnd + 4 + length),
+      });
+      reply = reply.slice(headEnd + 4 + length);
+    }
+    return responses;
+  }
+
+  async function connectRaw(server: Server<undefined>, secure = false) {
+    const socket = secure
+      ? nodeTls.connect({ port: server.port, host: "127.0.0.1", ca: tls.cert })
+      : net.connect(server.port!, "127.0.0.1");
+    const client = {
+      reply: "",
+      closed: false,
+      write: (data: string | Uint8Array) => void socket.write(data),
+      end: () => void socket.end(),
+      // Resolves once `done()` returns true, or when the server closes the connection.
+      async until(done: () => boolean) {
+        while (!client.closed && !done()) await once(socket, "progress");
+      },
+      untilClosed: () => client.until(() => false),
+      async responses(count: number) {
+        await client.until(() => parseResponses(client.reply).length >= count);
+        return parseResponses(client.reply);
+      },
+      [Symbol.dispose]: () => void socket.destroy(),
+    };
+    socket.on("data", chunk => {
+      client.reply += chunk.toString("latin1");
+      socket.emit("progress");
+    });
+    socket.on("close", () => {
+      client.closed = true;
+      socket.emit("progress");
+    });
+    await once(socket, secure ? "secureConnect" : "connect");
+    return client;
+  }
+
+  // Answers with the path. A "/hold*" request waits for release(path) first.
+  function holdingHandler() {
+    const hits: string[] = [];
+    const gates = new Map<string, PromiseWithResolvers<void>>();
+    const gate = (name: string) => {
+      if (!gates.has(name)) gates.set(name, Promise.withResolvers<void>());
+      return gates.get(name)!;
+    };
+    return {
+      hits,
+      entered: (path: string) => gate("entered " + path).promise,
+      release: (path: string) => gate("released " + path).resolve(),
+      async fetch(req: Request) {
+        const path = new URL(req.url).pathname;
+        hits.push(path);
+        if (path.startsWith("/hold")) {
+          gate("entered " + path).resolve();
+          await gate("released " + path).promise;
+        }
+        return new Response(path);
+      },
+    };
+  }
+
+  // A round trip on another connection. The server has read everything the client wrote before it.
+  async function probe(server: Server<undefined>) {
+    expect(await (await fetch(new URL("/probe", server.url), { tls: { ca: tls.cert } })).text()).toBe("/probe");
+  }
+
+  it.each([
+    ["http", false],
+    ["https", true],
+  ] as const)("dispatches one request at a time, in order (%s)", async (_, secure) => {
+    const handler = holdingHandler();
+    using server = serve({ port: 0, hostname: "127.0.0.1", tls: secure ? tls : undefined, fetch: handler.fetch });
+    using client = await connectRaw(server, secure);
+    client.write(get("/hold/1") + get("/hold/2") + get("/last"));
+    await Promise.race([handler.entered("/hold/1"), client.untilClosed()]);
+    await probe(server);
+    expect(handler.hits).toEqual(["/hold/1", "/probe"]);
+
+    handler.release("/hold/1");
+    await Promise.race([handler.entered("/hold/2"), client.untilClosed()]);
+    await probe(server);
+    expect(handler.hits).toEqual(["/hold/1", "/probe", "/hold/2", "/probe"]);
+
+    handler.release("/hold/2");
+    expect(await client.responses(3)).toEqual([ok("/hold/1"), ok("/hold/2"), ok("/last")]);
+    expect(client.closed).toBe(false);
+  });
+
+  it("holds a request that arrives in a later read", async () => {
+    const handler = holdingHandler();
+    using server = serve({ port: 0, hostname: "127.0.0.1", fetch: handler.fetch });
+    using client = await connectRaw(server);
+    client.write(get("/hold"));
+    await handler.entered("/hold");
+    client.write(get("/after"));
+    await probe(server);
+    expect(handler.hits).toEqual(["/hold", "/probe"]);
+
+    handler.release("/hold");
+    expect(await client.responses(2)).toEqual([ok("/hold"), ok("/after")]);
+    // The connection reads again.
+    client.write(get("/again"));
+    expect(await client.responses(3)).toEqual([ok("/hold"), ok("/after"), ok("/again")]);
+  });
+
+  // The handler returned, but the body doesn't fit in the socket buffer and is still draining.
+  describe.each([
+    ["http", false],
+    ["https", true],
+  ] as const)("delivers a large body whole, then answers the request behind it (%s)", (_, secure) => {
+    const big = Buffer.alloc(8 * 1024 * 1024, "x");
+    it.each([
+      ["Buffer", () => new Response(big)],
+      ["Bun.file()", (path: string) => new Response(file(path))],
+    ] as const)("%s", async (_, respond) => {
+      using dir = tempDir("serve-pipelining", { "big.bin": big });
+      using server = serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: secure ? tls : undefined,
+        fetch: req => (req.url.endsWith("/big") ? respond(join(String(dir), "big.bin")) : echoPath(req)),
+      });
+      using client = await connectRaw(server, secure);
+      client.write(get("/big") + get("/small"));
+      const responses = await client.responses(2);
+      expect(responses.map(({ status, body }) => ({ status, length: body.length }))).toEqual([
+        { status: "HTTP/1.1 200 OK", length: big.length },
+        { status: "HTTP/1.1 200 OK", length: "/small".length },
+      ]);
+      expect(client.closed).toBe(false);
+    });
+  });
+
+  it("answers the request behind a streaming response once the stream ends", async () => {
+    const streaming = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const hits: string[] = [];
+    using server = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        hits.push(new URL(req.url).pathname);
+        if (!req.url.endsWith("/stream")) return echoPath(req);
+        let pulls = 0;
+        return new Response(
+          new ReadableStream({
+            async pull(controller) {
+              if (pulls++ === 0) {
+                controller.enqueue("first,");
+                streaming.resolve();
+                return;
+              }
+              await finish.promise;
+              controller.enqueue("second");
+              controller.close();
+            },
+          }),
+        );
+      },
+    });
+    using client = await connectRaw(server);
+    client.write(get("/stream") + get("/after", "Connection: close\r\n"));
+    await Promise.race([streaming.promise, client.untilClosed()]);
+    await probe(server);
+    expect(hits).toEqual(["/stream", "/probe"]);
+
+    finish.resolve();
+    await client.untilClosed();
+    expect(hits).toEqual(["/stream", "/probe", "/after"]);
+    expect(client.reply).toContain("\r\n\r\n6\r\nfirst,\r\n6\r\nsecond\r\n0\r\n\r\nHTTP/1.1 200 OK\r\n");
+    expect(client.reply).toEndWith("\r\n\r\n/after");
+  });
+
+  it("gives the body to the handler that is reading it and holds the request behind it", async () => {
+    const release = Promise.withResolvers<void>();
+    const bodyRead = Promise.withResolvers<void>();
+    using server = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        if (req.method !== "POST") return echoPath(req);
+        const body = await req.text();
+        bodyRead.resolve();
+        await release.promise;
+        return new Response("uploaded " + body);
+      },
+    });
+    using client = await connectRaw(server);
+    client.write("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n");
+    await probe(server);
+    client.write("hello" + get("/after"));
+    await Promise.race([bodyRead.promise, client.untilClosed()]);
+    await probe(server);
+    release.resolve();
+    expect(await client.responses(2)).toEqual([ok("uploaded hello"), ok("/after")]);
+  });
+
+  it("dispatches a held request with its body, then the request behind that one", async () => {
+    const handler = holdingHandler();
+    using server = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        if (req.method !== "POST") return handler.fetch(req);
+        // One event loop turn, so "/last" is held a second time.
+        await new Promise(resolve => setImmediate(resolve));
+        return new Response("uploaded " + (await req.text()));
+      },
+    });
+    using client = await connectRaw(server);
+    client.write(get("/hold") + "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello" + get("/last"));
+    await Promise.race([handler.entered("/hold"), client.untilClosed()]);
+    await probe(server);
+    handler.release("/hold");
+    expect(await client.responses(3)).toEqual([ok("/hold"), ok("uploaded hello"), ok("/last")]);
+  });
+
+  // The parser reports no end of message for this head, so the decision to hold can't depend on that report.
+  it("holds a request behind a Content-Length: 0 head that was split across reads", async () => {
+    const handler = holdingHandler();
+    using server = serve({ port: 0, hostname: "127.0.0.1", fetch: handler.fetch });
+    using client = await connectRaw(server);
+    client.write("POST /hold HTTP/1.1\r\nHost: x\r\nContent-Le");
+    await probe(server);
+    client.write("ngth: 0\r\n\r\n" + get("/after"));
+    await Promise.race([handler.entered("/hold"), client.untilClosed()]);
+    await probe(server);
+    expect(handler.hits).toEqual(["/probe", "/hold", "/probe"]);
+    handler.release("/hold");
+    expect(await client.responses(2)).toEqual([ok("/hold"), ok("/after")]);
+  });
+
+  it("sends the error response for a malformed held request after the response ahead of it", async () => {
+    const handler = holdingHandler();
+    using server = serve({ port: 0, hostname: "127.0.0.1", fetch: handler.fetch });
+    using client = await connectRaw(server);
+    client.write(get("/hold") + "GET /bad HTTP/9.9\r\nHost: x\r\n\r\n");
+    await Promise.race([handler.entered("/hold"), client.untilClosed()]);
+    await probe(server);
+    handler.release("/hold");
+    await client.untilClosed();
+    expect(parseResponses(client.reply)).toEqual([
+      ok("/hold"),
+      { status: "HTTP/1.1 505 HTTP Version Not Supported", body: "" },
+    ]);
+  });
+
+  it("drops a held request when the response ahead of it closes the connection", async () => {
+    const handler = holdingHandler();
+    using server = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const response = await handler.fetch(req);
+        response.headers.set("Connection", "close");
+        return response;
+      },
+    });
+    using client = await connectRaw(server);
+    client.write(get("/hold") + get("/never"));
+    await Promise.race([handler.entered("/hold"), client.untilClosed()]);
+    await probe(server);
+    handler.release("/hold");
+    await client.untilClosed();
+    expect({ hits: handler.hits, responses: parseResponses(client.reply) }).toEqual({
+      hits: ["/hold", "/probe"],
+      responses: [ok("/hold")],
+    });
+  });
+
+  it("answers a held request before a graceful stop() closes the connection", async () => {
+    const handler = holdingHandler();
+    using server = serve({ port: 0, hostname: "127.0.0.1", fetch: handler.fetch });
+    using client = await connectRaw(server);
+    client.write(get("/hold") + get("/after"));
+    await Promise.race([handler.entered("/hold"), client.untilClosed()]);
+    await probe(server);
+    const stopped = server.stop();
+    handler.release("/hold");
+    await client.untilClosed();
+    await stopped;
+    expect(parseResponses(client.reply)).toEqual([ok("/hold"), ok("/after")]);
+  });
+
+  it("answers only the first of the held requests after a graceful stop()", async () => {
+    const handler = holdingHandler();
+    using server = serve({ port: 0, hostname: "127.0.0.1", fetch: handler.fetch });
+    using client = await connectRaw(server);
+    client.write(get("/hold/1") + get("/hold/2") + get("/hold/3"));
+    await Promise.race([handler.entered("/hold/1"), client.untilClosed()]);
+    await probe(server);
+    const stopped = server.stop();
+    for (const path of ["/hold/1", "/hold/2", "/hold/3"]) {
+      await Promise.race([handler.entered(path), client.untilClosed()]);
+      // One event loop turn, so the handler's promise is pending when it returns.
+      await new Promise(resolve => setImmediate(resolve));
+      handler.release(path);
+    }
+    await client.untilClosed();
+    await stopped;
+    expect({
+      hits: handler.hits,
+      closes: client.reply.split("HTTP/1.1 ").map(r => r.includes("Connection: close")),
+    }).toEqual({
+      hits: ["/hold/1", "/probe", "/hold/2"],
+      closes: [false, false, true],
+    });
+  });
+
+  it.each([
+    ["request", ""],
+    [
+      "WebSocket upgrade",
+      "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+    ],
+  ])("drops a %s that arrives after a graceful stop()", async (_, headers) => {
+    const handler = holdingHandler();
+    using server = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (req, server) => (server.upgrade(req) ? undefined : handler.fetch(req)),
+      websocket: { message() {} },
+    });
+    using client = await connectRaw(server);
+    using lastProbe = await connectRaw(server);
+    client.write(get("/hold"));
+    lastProbe.write(get("/probe").slice(0, -2));
+    await Promise.race([handler.entered("/hold"), client.untilClosed()]);
+    await probe(server);
+    const stopped = server.stop();
+    client.write(get("/late", headers));
+    lastProbe.write("\r\n");
+    expect(await lastProbe.responses(1)).toEqual([ok("/probe")]);
+    handler.release("/hold");
+    await client.until(() => client.reply.split("HTTP/1.1 ").length > 2);
+    expect(client.reply.match(/HTTP\/1\.1 [^\r]*|Connection: [^\r]*/g)).toEqual([
+      "HTTP/1.1 200 OK",
+      "Connection: close",
+    ]);
+    await stopped;
+  });
+
+  describe("holds less than 512 KiB", () => {
+    const post = (size: number) => {
+      const head = (length: number) => `POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: ${length}\r\n\r\n`;
+      const length = size - head(size).length;
+      return head(length) + Buffer.alloc(length, "u").toString();
+    };
+
+    it.each([
+      [512 * 1024 - 1, [ok("/hold"), ok("/upload")]],
+      [512 * 1024, []],
+    ])("behind a handler that hasn't answered (%d bytes)", async (size, expected) => {
+      const handler = holdingHandler();
+      using server = serve({ port: 0, hostname: "127.0.0.1", fetch: handler.fetch });
+      using client = await connectRaw(server);
+      client.write(get("/hold"));
+      await handler.entered("/hold");
+      client.write(post(size));
+      if (expected.length) for (let i = 0; i < 10; i++) await probe(server);
+      else await client.untilClosed();
+      handler.release("/hold");
+      expect(await client.responses(2)).toEqual(expected);
+    });
+
+    it("and waits with the rest behind a body that is draining", async () => {
+      const big = Buffer.alloc(8 * 1024 * 1024, "x");
+      using server = serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: async req => new Response(req.method === "GET" ? big : String((await req.bytes()).length)),
+      });
+      using client = await connectRaw(server);
+      client.write(get("/first"));
+      await client.until(() => client.reply.length > 0);
+      const upload = post(900_000);
+      client.write(upload);
+      const [first, second] = await client.responses(2);
+      expect([first.body.length, second.body]).toEqual([
+        big.length,
+        String(upload.length - upload.indexOf("\r\n\r\n") - 4),
+      ]);
+    });
+  });
+
+  it("ends a graceful stop() for a client that sent a part of a head behind the pending response", async () => {
+    const handler = holdingHandler();
+    using server = serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch: handler.fetch });
+    using client = await connectRaw(server);
+    client.write(get("/hold") + "GET / HTT");
+    await Promise.race([handler.entered("/hold"), client.untilClosed()]);
+    await probe(server);
+    let stopped = false;
+    server.stop().then(() => (stopped = true));
+    handler.release("/hold");
+    expect(await client.responses(1)).toEqual([ok("/hold")]);
+    for (let i = 0; i < 5 && !stopped; i++) await sweep();
+    expect(stopped).toBe(true);
+  });
+
+  it("closes a connection the client reset before the response ahead was sent", async () => {
+    let socket!: net.Socket;
+    using server = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      idleTimeout: 0,
+      async fetch() {
+        // "/after" is held by now. The reset lands before the loop polls again, so the response's send() is what fails.
+        await new Promise(resolve => setImmediate(resolve));
+        socket.resetAndDestroy();
+        return new Response("late");
+      },
+    });
+    socket = net.connect(server.port!, "127.0.0.1");
+    await once(socket, "connect");
+    socket.write(get("/first") + get("/after"));
+    await once(socket, "close");
+    // A graceful stop() waits for every connection to close.
+    await server.stop();
+  });
+
+  it("aborts the pending request when the client leaves with a request held behind it", async () => {
+    const hits: string[] = [];
+    const entered = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<void>();
+    using server = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      idleTimeout: 0,
+      async fetch(req) {
+        hits.push(new URL(req.url).pathname);
+        req.signal.addEventListener("abort", () => aborted.resolve());
+        entered.resolve();
+        await aborted.promise;
+        return new Response("late");
+      },
+    });
+    const socket = net.connect(server.port!, "127.0.0.1");
+    await once(socket, "connect");
+    socket.write(get("/first") + get("/after"));
+    await entered.promise;
+    socket.end();
+    await Promise.all([aborted.promise, once(socket, "close")]);
+    expect(hits).toEqual(["/first"]);
+  });
+
+  it("upgrades a held WebSocket request and gives it the frame behind the handshake", async () => {
+    const handler = holdingHandler();
+    using server = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (req, server) => (req.url.endsWith("/ws") && server.upgrade(req) ? undefined : handler.fetch(req)),
+      websocket: { message: (ws, message) => void ws.send(message) },
+    });
+    using client = await connectRaw(server);
+    // A masked text frame: "hi".
+    const frame = Buffer.from([0x81, 0x82, 1, 2, 3, 4, 0x68 ^ 1, 0x69 ^ 2]).toString("latin1");
+    client.write(
+      Buffer.from(
+        get("/hold") +
+          get(
+            "/ws",
+            "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+          ) +
+          frame,
+        "latin1",
+      ),
+    );
+    await Promise.race([handler.entered("/hold"), client.untilClosed()]);
+    await probe(server);
+    handler.release("/hold");
+    await client.until(() => client.reply.endsWith("\x81\x02hi"));
+    expect(client.reply.match(/HTTP\/1\.1 [^\r]*/g)).toEqual(["HTTP/1.1 200 OK", "HTTP/1.1 101 Switching Protocols"]);
+    expect(client.reply).toEndWith("\r\n\r\n\x81\x02hi");
+  });
+});
+
+describe("requests pipelined in one read", () => {
+  const get = (path: string, extraHeaders = "") => `GET ${path} HTTP/1.1\r\nHost: x\r\n${extraHeaders}\r\n`;
+
+  // Writes `payload` in one write. Collects the reply until `complete(reply)` or the peer closes.
+  function exchange(
+    connect: (onConnect: () => void) => net.Socket,
+    payload: string,
+    complete: (reply: string) => boolean = () => false,
+  ) {
+    const { promise, resolve, reject } = Promise.withResolvers<string>();
+    let reply = "";
+    const socket = connect(() => socket.write(payload));
+    socket.on("data", chunk => {
+      reply += chunk.toString("latin1");
+      if (complete(reply)) socket.destroy();
+    });
+    socket.on("error", reject);
+    socket.on("close", () => resolve(reply));
+    return promise;
+  }
+  const plain = (port: number) => (onConnect: () => void) => net.connect(port, "127.0.0.1", onConnect);
+
+  function parseResponses(reply: string) {
+    const responses: { status: string; body: string }[] = [];
+    while (reply.length) {
+      const headEnd = reply.indexOf("\r\n\r\n");
+      if (headEnd === -1) {
+        responses.push({ status: "incomplete head", body: reply });
+        break;
+      }
+      const head = reply.slice(0, headEnd);
+      const length = Number(/^content-length: (\d+)$/im.exec(head)?.[1] ?? 0);
+      responses.push({
+        status: head.slice(0, head.indexOf("\r\n")),
+        body: reply.slice(headEnd + 4, headEnd + 4 + length),
+      });
+      reply = reply.slice(headEnd + 4 + length);
+    }
+    return responses;
+  }
+
+  const echoPath = (req: Request) => new Response(new URL(req.url).pathname);
+
+  // Each send() is one TCP segment on loopback (TCP_NODELAY). The client counts
+  // the segments with TCP_INFO. A handler that runs JavaScript first sends the
+  // responses completed before it, and its own response leaves when it
+  // completes. Responses that need no JavaScript (static routes) collect until
+  // a handler runs JavaScript, or until the read is consumed.
+  it.skipIf(!isLinux && !isAndroid)("share one send() until a handler runs JavaScript", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          import { dlopen, ptr } from "bun:ffi";
+          const libc = dlopen(${JSON.stringify(libcPathForDlopen())}, {
+            getsockopt: { args: ["int", "int", "int", "ptr", "ptr"], returns: "int" },
+          });
+          // struct tcp_info: tcpi_data_segs_in is a u32 at byte 152 (linux/tcp.h, since 4.6).
+          function dataSegmentsIn(fd) {
+            const info = new Uint8Array(280);
+            const len = new Uint32Array([info.length]);
+            if (libc.symbols.getsockopt(fd, 6 /* IPPROTO_TCP */, 11 /* TCP_INFO */, ptr(info), ptr(len)) !== 0) {
+              throw new Error("getsockopt(TCP_INFO) failed");
+            }
+            if (len[0] < 156) throw new Error("tcp_info has no tcpi_data_segs_in: " + len[0] + " bytes");
+            return new DataView(info.buffer).getUint32(152, true);
+          }
+          const request = path => "GET " + path + " HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n";
+          async function run(options, paths = ["/", "/", "/", "/", "/", "/", "/", "/"]) {
+            const server = Bun.serve({ port: 0, hostname: "127.0.0.1", ...options });
+            const done = Promise.withResolvers();
+            let reply = "";
+            const responses = () => reply.split("HTTP/1.1 200 OK").length - 1;
+            const socket = await Bun.connect({
+              hostname: "127.0.0.1",
+              port: server.port,
+              socket: {
+                open(socket) {
+                  socket.write(paths.map(request).join(""));
+                },
+                data(socket, chunk) {
+                  reply += chunk.toString("latin1");
+                  if (responses() === paths.length && reply.endsWith("hello")) done.resolve();
+                },
+                error(socket, error) {
+                  done.reject(error);
+                },
+                close() {
+                  done.resolve();
+                },
+              },
+            });
+            await done.promise;
+            const result = { responses: responses(), segments: dataSegmentsIn(socket.fd) };
+            socket.end();
+            server.stop(true);
+            return result;
+          }
+          // The 413 for a body over maxRequestBodySize runs no JavaScript.
+          async function runTooLarge() {
+            const server = Bun.serve({
+              port: 0,
+              hostname: "127.0.0.1",
+              maxRequestBodySize: 1024,
+              fetch: () => new Response("hello"),
+            });
+            const done = Promise.withResolvers();
+            let reply = "";
+            let segments = 0;
+            await Bun.connect({
+              hostname: "127.0.0.1",
+              port: server.port,
+              socket: {
+                open(socket) {
+                  socket.write(
+                    "POST / HTTP/1.1\\r\\nHost: x\\r\\nExpect: 100-continue\\r\\nContent-Length: 2000000\\r\\n\\r\\n",
+                  );
+                },
+                data(socket, chunk) {
+                  reply += chunk.toString("latin1");
+                  segments = dataSegmentsIn(socket.fd);
+                },
+                error(socket, error) {
+                  done.reject(error);
+                },
+                close() {
+                  done.resolve();
+                },
+              },
+            });
+            await done.promise;
+            server.stop(true);
+            return { statuses: reply.split("\\r\\n").filter(line => line.startsWith("HTTP/1.1 ")), segments };
+          }
+          console.log(JSON.stringify({
+            fetch: await run({ fetch: () => new Response("hello", { headers: { "X-Custom": "1" } }) }),
+            route: await run({ routes: { "/": () => new Response("hello") } }),
+            static: await run({ routes: { "/": new Response("hello") } }),
+            // One send() before each "/js" handler, one for its response, and one when the read is consumed:
+            // [static static static] [js] [static static] [js] [static]
+            mixed: await run(
+              { routes: { "/static": new Response("hello"), "/js": () => new Response("hello") } },
+              ["/static", "/static", "/static", "/js", "/static", "/static", "/js", "/static"],
+            ),
+            tooLarge: await runTooLarge(),
+          }));
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ result: stdout.trim() ? JSON.parse(stdout) : stdout, exitCode }).toEqual({
+      result: {
+        fetch: { responses: 8, segments: 8 },
+        route: { responses: 8, segments: 8 },
+        static: { responses: 8, segments: 1 },
+        mixed: { responses: 8, segments: 5 },
+        tooLarge: { statuses: ["HTTP/1.1 413 Request Entity Too Large"], segments: 1 },
+      },
+      exitCode: 0,
+    });
+  });
+
+  // On Windows the exit resets the connection (the client reads ECONNRESET), and
+  // the reset can discard what the client has not read yet.
+  it.skipIf(isWindows)("delivers the completed responses when a later handler ends the process", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const server = Bun.serve({
+            port: 0,
+            hostname: "127.0.0.1",
+            routes: { "/static": new Response("/static") },
+            fetch(req) {
+              const { pathname } = new URL(req.url);
+              if (pathname === "/exit") process.exit(0);
+              return new Response(pathname);
+            },
+          });
+          console.log(server.port);
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    let stdout = "";
+    for await (const chunk of proc.stdout) {
+      stdout += Buffer.from(chunk).toString();
+      if (stdout.includes("\n")) break;
+    }
+    // The static response needs no JavaScript. It is still in the cork buffer when "/exit" is dispatched.
+    const reply = await exchange(plain(Number(stdout)), get("/a") + get("/static") + get("/exit"));
+    expect(parseResponses(reply)).toEqual([
+      { status: "HTTP/1.1 200 OK", body: "/a" },
+      { status: "HTTP/1.1 200 OK", body: "/static" },
+    ]);
+    expect(await proc.exited).toBe(0);
+  });
+
+  it("sends the completed responses before a later handler blocks", async () => {
+    // The "/wait" handler blocks the server's thread until the client has the
+    // responses before it, so the server runs in a worker.
+    using dir = tempDir("serve-pipelined-blocked-handler", {
+      "server.mjs": `
+        import { parentPort, workerData as released } from "node:worker_threads";
+        const server = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          routes: { "/static": new Response("/static") },
+          fetch(req) {
+            const { pathname } = new URL(req.url);
+            if (pathname !== "/wait") return new Response(pathname);
+            return new Response(Atomics.wait(released, 0, 0, 2000) === "timed-out" ? "timed-out" : "released");
+          },
+        });
+        parentPort.postMessage(server.port);
+      `,
+    });
+    const released = new Int32Array(new SharedArrayBuffer(4));
+    const worker = new Worker(join(String(dir), "server.mjs"), { workerData: released });
+    try {
+      const [port] = await once(worker, "message");
+      // The static response needs no JavaScript. It is still in the cork buffer when "/wait" is dispatched.
+      const reply = await exchange(
+        plain(port),
+        get("/a") + get("/static") + get("/wait", "Connection: close\r\n"),
+        reply => {
+          if (parseResponses(reply).length >= 2 && reply.includes("\r\n\r\n/static")) {
+            Atomics.store(released, 0, 1);
+            Atomics.notify(released, 0);
+          }
+          return false;
+        },
+      );
+      expect(parseResponses(reply)).toEqual([
+        { status: "HTTP/1.1 200 OK", body: "/a" },
+        { status: "HTTP/1.1 200 OK", body: "/static" },
+        { status: "HTTP/1.1 200 OK", body: "released" },
+      ]);
+    } finally {
+      await worker.terminate();
+    }
+  });
+
+  // One request, no pipelining. Its body arrives with it, so the handler resumes from the
+  // body callback and the response completes inside onData(). The work that the handler
+  // leaves behind runs after that, before onData() returns.
+  const postJson = `POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{"a":1}`;
+  // More awaits than the handler's promise needs to reach the server, so that the
+  // response is complete when the last one resumes.
+  const trailingWork = (work: string) => `
+    async function trailing() {
+      for (let i = 0; i < 4; i++) await null;
+      ${work}
+    }
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        await req.json();
+        trailing();
+        return new Response("accepted", { status: 202 });
+      },
+    });
+  `;
+
+  it("sends a response before the JavaScript that runs after it", async () => {
+    // The trailing work blocks the server's thread until the client has the
+    // response, so the server runs in a worker.
+    using dir = tempDir("serve-response-before-trailing-js", {
+      "server.mjs": `
+        import { parentPort, workerData as received } from "node:worker_threads";
+        ${trailingWork(`parentPort.postMessage(Atomics.wait(received, 0, 0, 2000) === "timed-out" ? "timed-out" : "released");`)}
+        parentPort.postMessage(server.port);
+      `,
+    });
+    const received = new Int32Array(new SharedArrayBuffer(4));
+    const worker = new Worker(join(String(dir), "server.mjs"), { workerData: received });
+    try {
+      const messages = on(worker, "message");
+      const [port] = (await messages.next()).value!;
+      const reply = await exchange(plain(port), postJson, reply => {
+        if (!reply.endsWith("accepted")) return false;
+        Atomics.store(received, 0, 1);
+        Atomics.notify(received, 0);
+        return true;
+      });
+      const [outcome] = (await messages.next()).value!;
+      expect({ responses: parseResponses(reply), outcome }).toEqual({
+        responses: [{ status: "HTTP/1.1 202 Accepted", body: "accepted" }],
+        outcome: "released",
+      });
+    } finally {
+      await worker.terminate();
+    }
+  });
+
+  // Skipped on Windows for the same reason as the test above that ends the process.
+  it.skipIf(isWindows)("delivers a response when the JavaScript that runs after it ends the process", async () => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `${trailingWork("process.exit(0);")} console.log(server.port);`],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    let stdout = "";
+    for await (const chunk of proc.stdout) {
+      stdout += Buffer.from(chunk).toString();
+      if (stdout.includes("\n")) break;
+    }
+    const reply = await exchange(plain(Number(stdout)), postJson);
+    expect(parseResponses(reply)).toEqual([{ status: "HTTP/1.1 202 Accepted", body: "accepted" }]);
+    expect(await proc.exited).toBe(0);
+  });
+
+  // The tests below pass without the batching too. They cover the paths that
+  // have to send the cork buffer before they close or hand over the socket.
+
+  it("keeps the order when a response is larger than the cork buffer", async () => {
+    // Twice the 16 KB cork buffer.
+    const big = Buffer.alloc(32 * 1024, "b").toString();
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: req => (req.url.endsWith("/big") ? new Response(big) : echoPath(req)),
+    });
+    const reply = await exchange(
+      plain(server.port!),
+      get("/a") + get("/b") + get("/big") + get("/c") + get("/d", "Connection: close\r\n"),
+    );
+    const ok = "HTTP/1.1 200 OK";
+    expect(parseResponses(reply)).toEqual([
+      { status: ok, body: "/a" },
+      { status: ok, body: "/b" },
+      { status: ok, body: big },
+      { status: ok, body: "/c" },
+      { status: ok, body: "/d" },
+    ]);
+  });
+
+  it("keeps the order over TLS", async () => {
+    using server = Bun.serve({ port: 0, hostname: "127.0.0.1", tls, fetch: echoPath });
+    const reply = await exchange(
+      onConnect => nodeTls.connect({ port: server.port, host: "127.0.0.1", rejectUnauthorized: false }, onConnect),
+      get("/a") + get("/b") + get("/c", "Connection: close\r\n"),
+    );
+    const ok = "HTTP/1.1 200 OK";
+    expect(parseResponses(reply)).toEqual([
+      { status: ok, body: "/a" },
+      { status: ok, body: "/b" },
+      { status: ok, body: "/c" },
+    ]);
+  });
+
+  it("sends the completed responses before the response to a malformed request", async () => {
+    using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: echoPath });
+    // The third request has no Host header.
+    const reply = await exchange(plain(server.port!), get("/a") + get("/b") + "GET /c HTTP/1.1\r\n\r\n");
+    expect(parseResponses(reply)).toEqual([
+      { status: "HTTP/1.1 200 OK", body: "/a" },
+      { status: "HTTP/1.1 200 OK", body: "/b" },
+      { status: "HTTP/1.1 400 Bad Request", body: "" },
+    ]);
+  });
+
+  it("sends the completed responses while a request waits behind a pending response", async () => {
+    const pending = Promise.withResolvers<Response>();
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: req => (req.url.endsWith("/pending") ? pending.promise : echoPath(req)),
+    });
+    try {
+      const reply = await exchange(
+        plain(server.port!),
+        get("/a") + get("/b") + get("/pending") + get("/c"),
+        reply => parseResponses(reply).length >= 2 && reply.endsWith("/b"),
+      );
+      expect(parseResponses(reply)).toEqual([
+        { status: "HTTP/1.1 200 OK", body: "/a" },
+        { status: "HTTP/1.1 200 OK", body: "/b" },
+      ]);
+    } finally {
+      pending.resolve(new Response("late"));
+    }
+  });
+
+  it("sends the completed responses before the 101 of a WebSocket upgrade", async () => {
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, server) {
+        if (req.url.endsWith("/ws")) {
+          if (server.upgrade(req)) return;
+          return new Response("upgrade failed", { status: 500 });
+        }
+        return echoPath(req);
+      },
+      websocket: {
+        open(ws) {
+          ws.send("hello");
+        },
+        message() {},
+      },
+    });
+    const frame = "\x81\x05hello";
+    const reply = await exchange(
+      plain(server.port!),
+      get("/a") +
+        get(
+          "/ws",
+          "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        ),
+      reply => reply.endsWith(frame),
+    );
+    const [first, ...rest] = reply.split("HTTP/1.1 ");
+    expect(first).toBe("");
+    expect(rest.map(part => part.slice(0, part.indexOf("\r\n")))).toEqual(["200 OK", "101 Switching Protocols"]);
+    expect(rest[0]).toEndWith("\r\n\r\n/a");
+    expect(rest[1]).toEndWith("\r\n\r\n" + frame);
+  });
+
+  it("sends the completed responses before an upgrade that open() terminates", async () => {
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, server) {
+        if (req.url.endsWith("/ws")) {
+          if (server.upgrade(req)) return;
+          return new Response("upgrade failed", { status: 500 });
+        }
+        return echoPath(req);
+      },
+      websocket: {
+        open(ws) {
+          ws.terminate();
+        },
+        message() {},
+      },
+    });
+    const reply = await exchange(
+      plain(server.port!),
+      get("/a") +
+        get("/b") +
+        get(
+          "/ws",
+          "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        ),
+    );
+    expect(parseResponses(reply).slice(0, 2)).toEqual([
+      { status: "HTTP/1.1 200 OK", body: "/a" },
+      { status: "HTTP/1.1 200 OK", body: "/b" },
+    ]);
+  });
+
+  it("sends the completed response before a graceful stop() closes the idle connection", async () => {
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, server) {
+        // The response completes before the body arrives. That rejects this
+        // read, and its handler runs before onData uncorks.
+        req.text().catch(() => server.stop());
+        return new Response("done");
+      },
+    });
+    const reply = await exchange(plain(server.port!), "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n");
+    expect(parseResponses(reply)).toEqual([{ status: "HTTP/1.1 200 OK", body: "done" }]);
+  });
+
+  // RFC 9112 9.6: a response that carries Connection: close is the last one on its connection.
+  // The request head does not show that, so the parser latch for a Connection: close request
+  // ("does not dispatch a pipelined request after Connection: close") does not cover it.
+  describe("does not run the requests behind a response that closes the connection", () => {
+    const secure = (port: number) => (onConnect: () => void) =>
+      nodeTls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false }, onConnect);
+    const close = { headers: { Connection: "close" } };
+    const post = (path: string) => `POST ${path} HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello`;
+    const lastChunk = "0\r\n\r\n";
+    // Larger than a socket buffer, so the first write can't finish the response.
+    const big = Buffer.alloc(8 * 1024 * 1024, "x");
+    big.write("END!", big.length - 4);
+
+    // `payload` ends with the request whose response closes. Two more requests follow it.
+    // `end` is the tail of that response. The client must receive all of it.
+    it.each([
+      { name: "at the start of the read", payload: get("/close"), ran: ["/close"], end: "/close" },
+      { name: "in the middle of the read", payload: get("/a") + get("/close"), ran: ["/a", "/close"], end: "/close" },
+      {
+        name: "in the middle of the read, over TLS",
+        payload: get("/a") + get("/close"),
+        ran: ["/a", "/close"],
+        end: "/close",
+        options: { tls },
+        connect: secure,
+      },
+      // The paths below complete the response outside the request handler call.
+      { name: "completed by the request body", payload: get("/a") + post("/body"), ran: ["/a", "/body"], end: "/body" },
+      { name: "with a stream body", payload: get("/a") + get("/stream"), ran: ["/a", "/stream"], end: "/stream" },
+      { name: "without a body", payload: get("/a") + get("/204"), ran: ["/a", "/204"], end: "\r\n\r\n" },
+      // The responses below are still in flight when the server reaches the next request in the read.
+      {
+        name: "with a stream that is still open",
+        payload: get("/a") + get("/open"),
+        ran: ["/a", "/open"],
+        end: lastChunk,
+      },
+      { name: "larger than the socket buffer", payload: get("/a") + get("/big"), ran: ["/a", "/big"], end: "END!" },
+      {
+        name: "with a file larger than the socket buffer",
+        payload: get("/a") + get("/file"),
+        ran: ["/a", "/file"],
+        end: "END!",
+        file: true,
+      },
+    ])("$name", async ({ payload, ran: expected, end, file = false, options = {}, connect = plain }) => {
+      using dir = file ? tempDir("serve-closing-file", { "big.bin": big }) : undefined;
+      const ran: string[] = [];
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        ...options,
+        fetch(req) {
+          const { pathname } = new URL(req.url);
+          ran.push(pathname);
+          switch (pathname) {
+            case "/close":
+              return new Response(pathname, close);
+            case "/body":
+              return req.text().then(() => new Response(pathname, close));
+            case "/stream":
+              return new Response(
+                new ReadableStream({
+                  start(controller) {
+                    controller.enqueue(pathname);
+                    controller.close();
+                  },
+                }),
+                close,
+              );
+            case "/204":
+              return new Response(null, { status: 204, ...close });
+            case "/open":
+              return new Response(
+                new ReadableStream({
+                  async start(controller) {
+                    controller.enqueue(pathname);
+                    await new Promise(resolve => setImmediate(resolve));
+                    controller.close();
+                  },
+                }),
+                close,
+              );
+            case "/big":
+              return new Response(big, close);
+            case "/file":
+              return new Response(Bun.file(join(String(dir), "big.bin")), close);
+            default:
+              return new Response(pathname);
+          }
+        },
+      });
+      const responses = (reply: string) => reply.split("HTTP/1.1 ").length - 1;
+      // Resolves when the server closes. One response too many ends a small reply early.
+      const reply = await exchange(
+        connect(server.port!),
+        payload + get("/b") + get("/c"),
+        reply => reply.length < 4096 && responses(reply) > expected.length,
+      );
+      expect({ ran, responses: responses(reply), end: reply.slice(-end.length) }).toEqual({
+        ran: expected as any,
+        responses: expected.length,
+        end,
+      });
+    });
+
+    // Nothing behind that response is parsed, so what isn't a request gets no error response either.
+    it.each([
+      ["a request line with a bad version", "GET /b http/1.1\r\nHost: x\r\n\r\n"],
+      ["bytes that are no request", "JUNK\r\n\r\n"],
+      ["a request with no Host", "GET /b HTTP/1.1\r\n\r\n"],
+    ])("sends nothing for %s", async (_name, behind) => {
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: req => new Response(new URL(req.url).pathname, close),
+      });
+      const reply = await exchange(plain(server.port!), get("/close") + behind);
+      expect(reply.match(/HTTP\/1\.1 [^\r]*/g)).toEqual(["HTTP/1.1 200 OK"]);
+      expect(reply).toEndWith("\r\n\r\n/close");
+    });
+
+    // close(2) over unread input resets the connection, and the client then loses the response or fails its next write.
+    it("lets the client finish an upload that the closing response didn't wait for", async () => {
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: () => new Response("refused", { status: 400, ...close }),
+      });
+      const chunk = Buffer.alloc(64 * 1024, "u");
+      const chunks = 64;
+      const client = net.connect(server.port!, "127.0.0.1");
+      const errors: string[] = [];
+      client.on("error", error => errors.push((error as NodeJS.ErrnoException).code!));
+      const closed = once(client, "close");
+      let reply = "";
+      const replied = Promise.withResolvers<void>();
+      client.on("data", data => {
+        reply += data.toString("latin1");
+        if (reply.endsWith("refused")) replied.resolve();
+      });
+      closed.then(() => replied.resolve());
+      client.write(`POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${chunk.length * chunks}\r\n\r\n`);
+      await replied.promise;
+      // The server has sent its FIN by now. It still takes the rest of the body.
+      for (let i = 0; i < chunks && !client.destroyed; i++) {
+        if (!client.write(chunk)) await Promise.race([once(client, "drain"), closed]);
+      }
+      client.end();
+      const [hadError] = await closed;
+      expect({ status: reply.slice(0, 12), errors, hadError }).toEqual({
+        status: "HTTP/1.1 400",
+        errors: [],
+        hadError: false,
+      });
+    });
+  });
+});
+
+// The server keeps a refused connection open until the client has closed its side. The request doesn't wait for that.
+describe("a body read fails as soon as the request is refused", () => {
+  const readers = {
+    "text()": (req: Request) => req.text(),
+    "json()": (req: Request) => req.json(),
+    "arrayBuffer()": (req: Request) => req.arrayBuffer(),
+    "a reader": async (req: Request) => {
+      const reader = req.body!.getReader();
+      while (!(await reader.read()).done);
+    },
+    "for await": async (req: Request) => {
+      for await (const _ of req.body!);
+    },
+    "no read, only req.signal": (req: Request) =>
+      new Promise((_, reject) => req.signal.addEventListener("abort", () => reject(req.signal.reason))),
+  };
+  const long = Buffer.alloc(40_000, "a").toString();
+  const refusals = {
+    "400": "zz\r\n",
+    "400 behind a chunk": "5\r\nhelloXX",
+    "400 at the end of the body": "0\r\nno colon\r\n\r\n",
+    "431": `0\r\nx-a: ${long}\r\n\r\n`,
+    "413": `5;${long}\r\nhello\r\n`,
+  };
+
+  async function refuse(read: (req: Request) => Promise<unknown>, rest: string, secure: boolean) {
+    const reading = Promise.withResolvers<void>();
+    let outcome: string | undefined;
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: secure ? tls : undefined,
+      idleTimeout: 0,
+      async fetch(req) {
+        const pending = read(req);
+        reading.resolve();
+        outcome = await pending.then(
+          () => "resolved",
+          error => error.name,
+        );
+        return new Response();
+      },
+    });
+    const options = { port: server.port!, host: "127.0.0.1", allowHalfOpen: true };
+    const client = secure ? nodeTls.connect({ ...options, ca: tls.cert }) : net.connect(options);
+    let closed = false;
+    let reply = "";
+    client.on("error", () => {});
+    client.on("close", () => (closed = true));
+    client.on("data", data => (reply += data.toString("latin1")));
+    try {
+      client.write("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
+      await reading.promise;
+      client.write(rest);
+      // The client has the server's answer and its FIN, and hasn't closed its own side.
+      await once(client, "end");
+      const settledAtTheRefusal = outcome;
+      while (server.pendingRequests > 0) await new Promise(setImmediate);
+      return { status: reply.slice(9, 12), outcome: settledAtTheRefusal, closed };
+    } finally {
+      client.destroy();
+    }
+  }
+
+  describe.each(["http", "https"])("over %s", protocol => {
+    it.concurrent.each(Object.keys(readers) as (keyof typeof readers)[])("%s", async reader => {
+      expect(await refuse(readers[reader], refusals["400"], protocol === "https")).toEqual({
+        status: "400",
+        outcome: "AbortError",
+        closed: false,
+      });
+    });
+  });
+
+  it.concurrent.each(Object.keys(refusals) as (keyof typeof refusals)[])("with %s", async refusal => {
+    expect(await refuse(readers["text()"], refusals[refusal], false)).toEqual({
+      status: refusal.slice(0, 3),
+      outcome: "AbortError",
+      closed: false,
+    });
+  });
+});
+
+it("survives a handler that import()s a request path longer than the path buffer", async () => {
+  // Joined to the routes directory, this is longer than the path buffer but shorter than the specifier length that
+  // import() rejects up front. A request line is too short to overflow a Windows path buffer.
+  const pathLength = isWindows ? 4090 : MAX_PATH_BYTES - 6;
+  using dir = tempDir("serve-import-request-path", {
+    "routes/hello.js": `export default "hello";`,
+    "server.js": `
+      import { join } from "node:path";
+      const ROOT = join(import.meta.dir, "routes");
+      using server = Bun.serve({
+        port: 0,
+        async fetch(req) {
+          try {
+            const route = await import(join(ROOT, new URL(req.url).pathname));
+            return new Response(route.default);
+          } catch {
+            return new Response("no such route", { status: 404 });
+          }
+        },
+      });
+      const long = await fetch(new URL("/" + Buffer.alloc(${pathLength}, "a").toString(), server.url));
+      const good = await fetch(new URL("/hello.js", server.url));
+      console.log(JSON.stringify({ long: long.status, good: [good.status, await good.text()] }));
+    `,
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "server.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+    stdout: JSON.stringify({ long: 404, good: [200, "hello"] }),
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+// node:http reads "close" from Proxy-Connection too, like llhttp. That is not a Bun.serve default.
+it("Proxy-Connection: close does not end a Bun.serve connection", async () => {
+  using server = serve({ port: 0, fetch: req => new Response(new URL(req.url).pathname) });
+  const socket = connect(server.port!, "127.0.0.1");
+  try {
+    let received = "";
+    socket.write(
+      "GET /a HTTP/1.1\r\nHost: x\r\nProxy-Connection: close\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    socket.on("data", chunk => (received += chunk));
+    await once(socket, "close");
+    expect(received.match(/\r\n\r\n\/[ab]/g)).toEqual(["\r\n\r\n/a", "\r\n\r\n/b"]);
+  } finally {
+    socket.destroy();
+  }
+});
+
+// The default error path prints the thrown value with the native formatter, and the client controls its shape.
+it("keeps serving after a handler throws a deeply nested request body", async () => {
+  using dir = tempDir("serve-throw-deep-array", {});
+  // A file, not a pipe. Without the formatter's depth cap this request prints hundreds of MB.
+  const errPath = join(String(dir), "stderr.log");
+  const script = `
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      development: false,
+      async fetch(req) {
+        if (req.method === "GET") return new Response("pong");
+        throw await req.json();
+      },
+    });
+    const body = Buffer.alloc(50_000, "[").toString() + Buffer.alloc(50_000, "]").toString();
+    const res = await fetch(server.url, { method: "POST", body });
+    const ping = await fetch(server.url);
+    console.log(JSON.stringify({ status: res.status, ping: await ping.text() }));
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", script],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: Bun.file(errPath),
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+
+  expect(stdout.trim()).toBe(JSON.stringify({ status: 500, ping: "pong" }));
+  const printed = readFileSync(errPath, "utf8");
+  expect(printed.length).toBeLessThan(64 * 1024);
+  expect(printed).toContain("[Array ...]");
+  // An error that reached the default handler sets the exit code.
+  expect(exitCode).toBe(1);
+});
+
+it("answers a client that always has a few requests waiting behind a response, however much it sends", async () => {
+  using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      await new Promise(resolve => setImmediate(resolve));
+      return new Response(new URL(req.url).pathname.slice(1));
+    },
+  });
+  // Together they are more than Bun.serve lets wait at a time.
+  const requests = 100;
+  const padding = Buffer.alloc(8 * 1024, "p").toString();
+  const client = net.connect({ port: server.port!, host: "127.0.0.1" });
+  try {
+    const answers: string[] = [];
+    let sent = 0;
+    let received = "";
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const sendMore = () => {
+      while (sent < requests && sent - answers.length < 4) {
+        client.write(`GET /${sent++} HTTP/1.1\r\nHost: localhost\r\nX-Padding: ${padding}\r\n\r\n`);
+      }
+    };
+    client.on("connect", sendMore);
+    client.on("error", reject);
+    client.on("close", resolve);
+    client.on("data", chunk => {
+      received += chunk;
+      for (let headEnd; (headEnd = received.indexOf("\r\n\r\n")) >= 0;) {
+        const length = /^content-length: (\d+)$/im.exec(received.slice(0, headEnd))?.[1];
+        if (length === undefined) return reject(new Error(`no Content-Length in ${received.slice(0, headEnd)}`));
+        const bodyEnd = headEnd + 4 + Number(length);
+        if (received.length < bodyEnd) break;
+        answers.push(received.slice(headEnd + 4, bodyEnd));
+        received = received.slice(bodyEnd);
+      }
+      if (answers.length === requests) resolve();
+      else sendMore();
+    });
+    await promise;
+    expect(answers).toEqual(Array.from({ length: requests }, (_, index) => String(index)));
+  } finally {
+    client.destroy();
+  }
+});
+
+// Requests that arrive behind a response wait for it. A client that goes away meanwhile must not leave anything behind.
+describe.each([
+  ["http", false],
+  ["https", true],
+] as const)("a client that goes away with requests behind a response (%s)", (_protocol, secure) => {
+  const turns = async (count: number) => {
+    for (let turn = 0; turn < count; turn++) await new Promise(resolve => setImmediate(resolve));
+  };
+  const connectTo = async (server: Server) => {
+    const options = { port: server.port!, host: "127.0.0.1", allowHalfOpen: true };
+    const client = secure ? nodeTls.connect({ ...options, ca: tls.cert }) : net.connect(options);
+    client.on("error", () => {});
+    await once(client, secure ? "secureConnect" : "connect");
+    return client;
+  };
+  // Resolves once the kernel has all of it and the server has had the time to read it.
+  const send = async (client: net.Socket, ...parts: (string | Buffer)[]) => {
+    await new Promise<void>(resolve =>
+      client.write(Buffer.concat(parts.map(part => Buffer.from(part))), () => resolve()),
+    );
+    await turns(200);
+  };
+  const released = async (server: Server) => {
+    for (let turn = 0; turn < 10_000 && server.pendingRequests > 0; turn++) await turns(1);
+    return server.pendingRequests;
+  };
+  // The server has read all but a few bytes of it when it stops reading, whatever the size of the kernel's buffers.
+  const behind = Buffer.alloc(512 * 1024, "b");
+  const pipelined = `POST /behind HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${behind.length}\r\n\r\n`;
+
+  // The larger one is more than the kernel's buffers take.
+  it.each([behind.length, 16 * 1024 * 1024])(
+    "releases a request that isn't answered yet with %d bytes behind it, and runs none of them",
+    async size => {
+      const held = Promise.withResolvers<(response: Response) => void>();
+      const aborted = Promise.withResolvers<void>();
+      let ranBehind = 0;
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: secure ? tls : undefined,
+        fetch(req, server) {
+          if (new URL(req.url).pathname === "/behind") return (ranBehind++, new Response("behind"));
+          server.timeout(req, 0);
+          req.signal.addEventListener("abort", () => aborted.resolve());
+          return new Promise<Response>(held.resolve);
+        },
+      });
+      const client = await connectTo(server);
+      try {
+        client.write("GET /held HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        client.write(`POST /behind HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${size}\r\n\r\n`);
+        client.write(Buffer.alloc(size, "b"));
+        const answer = await held.promise;
+        await turns(200);
+        client.destroy();
+        await aborted.promise;
+        answer(new Response("late"));
+        expect({ pendingRequests: await released(server), ranBehind }).toEqual({ pendingRequests: 0, ranBehind: 0 });
+      } finally {
+        client.destroy();
+      }
+    },
+  );
+
+  it.each([
+    ["never answers", "GET /behind HTTP/1.1\r\nHost: localhost\r\n\r\n"],
+    [
+      "waits for the rest of its body",
+      `POST /behind HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\n${Buffer.alloc(500, "b")}`,
+    ],
+  ])("releases a request that %s and starts after its client ended its side", async (_label, second) => {
+    const payload = Buffer.alloc(8 * 1024 * 1024, "r");
+    const aborted = Promise.withResolvers<void>();
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: secure ? tls : undefined,
+      async fetch(req, server) {
+        server.timeout(req, 0);
+        if (new URL(req.url).pathname !== "/behind") return new Response(payload);
+        req.signal.addEventListener("abort", () => aborted.resolve());
+        await req.text().catch(() => {});
+        return new Promise<Response>(() => {});
+      },
+    });
+    const client = await connectTo(server);
+    try {
+      // Not read yet, so the first response is still on its way when the client's FIN arrives.
+      client.pause();
+      await send(client, "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n", second);
+      client.end();
+      await turns(50);
+      let received = 0;
+      client.on("data", chunk => void (received += chunk.length));
+      await once(client.resume(), "close");
+      await aborted.promise;
+      expect({ wholeFirstResponse: received >= payload.length, pendingRequests: await released(server) }).toEqual({
+        wholeFirstResponse: true,
+        pendingRequests: 0,
+      });
+    } finally {
+      client.destroy();
+    }
+  });
+
+  it("closes a WebSocket that starts after its client ended its side", async () => {
+    const payload = Buffer.alloc(8 * 1024 * 1024, "r");
+    const closed = Promise.withResolvers<number>();
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: secure ? tls : undefined,
+      websocket: { idleTimeout: 0, sendPings: false, message() {}, close: (_ws, code) => closed.resolve(code) },
+      fetch(req, server) {
+        server.timeout(req, 0);
+        if (new URL(req.url).pathname !== "/behind") return new Response(payload);
+        return server.upgrade(req) ? undefined : new Response("no upgrade", { status: 400 });
+      },
+    });
+    const client = await connectTo(server);
+    try {
+      client.pause();
+      await send(
+        client,
+        "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /behind HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+      );
+      client.end();
+      await turns(50);
+      client.resume();
+      const code = await closed.promise;
+      for (let turn = 0; turn < 10_000 && server.pendingWebSockets > 0; turn++) await turns(1);
+      expect({ code, pendingWebSockets: server.pendingWebSockets }).toEqual({ code: 1006, pendingWebSockets: 0 });
+    } finally {
+      client.destroy();
+    }
+  });
+
+  // Bun.serve stops reading while a request body is unread, so the end of the stream waits behind the body.
+  it("answers a client that sent its whole body and ended its side, when the handler reads it late", async () => {
+    const body = Buffer.alloc(2 * 1024 * 1024, "b");
+    const sent = Promise.withResolvers<void>();
+    let aborted = false;
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: secure ? tls : undefined,
+      async fetch(req, server) {
+        server.timeout(req, 0);
+        req.signal.addEventListener("abort", () => void (aborted = true));
+        // The kernel's buffers may be too small for what the server doesn't read, hence the deadline.
+        await Promise.race([sent.promise, Bun.sleep(1000)]);
+        await turns(200);
+        return new Response(`read ${(await req.arrayBuffer()).byteLength}`);
+      },
+    });
+    const client = await connectTo(server);
+    try {
+      let answer = "";
+      client.on("data", chunk => void (answer += chunk));
+      client.end(
+        Buffer.concat([
+          Buffer.from(`POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.length}\r\n\r\n`),
+          body,
+        ]),
+        () => sent.resolve(),
+      );
+      await once(client, "close");
+      expect({ answer: answer.split("\r\n").at(-1), aborted }).toEqual({
+        answer: `read ${body.length}`,
+        aborted: false,
+      });
+    } finally {
+      client.destroy();
+    }
+  });
+
+  it("finishes a response whose length is known for a client that ended its side and reads on", async () => {
+    const payload = Buffer.alloc(8 * 1024 * 1024, "r");
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: secure ? tls : undefined,
+      fetch(req, server) {
+        server.timeout(req, 0);
+        return new Response(payload);
+      },
+    });
+    const client = await connectTo(server);
+    try {
+      // Not read yet, so the response is still on its way when the requests behind it arrive.
+      client.pause();
+      await send(client, "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n", pipelined, behind);
+      client.end();
+      await turns(50);
+      let received = 0;
+      const events: string[] = [];
+      client.on("data", chunk => void (received += chunk.length));
+      client.on("error", (error: NodeJS.ErrnoException) => events.push(`error ${error.code}`));
+      client.on("end", () => events.push("end"));
+      await once(client.resume(), "close");
+      expect({ wholeFirstResponse: received >= payload.length, events }).toEqual({
+        wholeFirstResponse: true,
+        events: ["end"],
+      });
+    } finally {
+      client.destroy();
+    }
+  });
+
+  it("leaves the event loop idle while such a response waits for its client", async () => {
+    const payload = Buffer.alloc(32 * 1024 * 1024, "r");
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: secure ? tls : undefined,
+      fetch(req, server) {
+        server.timeout(req, 0);
+        return new Response(payload);
+      },
+    });
+    const client = await connectTo(server);
+    try {
+      client.pause();
+      await send(client, "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n", pipelined, behind);
+      client.end();
+      // A loop that spins burns every window. A garbage collection burns one.
+      let leastShare = Infinity;
+      for (let window = 0; window < 5 && leastShare >= 0.5; window++) {
+        const before = process.cpuUsage();
+        const started = performance.now();
+        await Bun.sleep(200);
+        const { user, system } = process.cpuUsage(before);
+        leastShare = Math.min(leastShare, (user + system) / 1000 / (performance.now() - started));
+      }
+      expect(leastShare).toBeLessThan(0.5);
+    } finally {
+      client.destroy();
+    }
+  });
+});
+
+it.each([
+  ["in mixed case reaches no handler", "Post", /^HTTP\/1\.1 501 Not Implemented\r\n/],
+  ["with a byte above 0x7f is a bad request", "P\u00d6ST", /^HTTP\/1\.1 400 Bad Request\r\n/],
+])("a method %s", async (_, method, expected) => {
+  const handler = (req: Request) => new Response(req.method);
+  // With two names for one parameter, the last tree of the router is not the one for any method.
+  using server = serve({ port: 0, fetch: handler, routes: { "/u/:id": handler, "/u/:name": handler } });
+  const socket = connect(server.port!, "127.0.0.1");
+  try {
+    let received = "";
+    socket.on("data", chunk => (received += chunk));
+    socket.write(`${method} / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`);
+    await once(socket, "close");
+    expect(received).toMatch(expected);
+  } finally {
+    socket.destroy();
   }
 });

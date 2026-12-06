@@ -1,6 +1,6 @@
 import { dlopen, FFIType } from "bun:ffi";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMusl, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isMusl, isRoot, isWindows, tempDir, type DirectoryTree } from "harness";
 import { chmodSync, readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -80,7 +80,7 @@ const fixture = tempDir("no-orphans", {
 });
 
 async function spawnTree(noOrphans: string | undefined, childScript = "child.js") {
-  const env: Record<string, string> = { ...bunEnv };
+  const env: NodeJS.Dict<string> = { ...bunEnv };
   // bunEnv spreads process.env; make sure an ambient BUN_FEATURE_FLAG_NO_ORPHANS
   // from the test runner doesn't leak into the "unset" case.
   delete env.BUN_FEATURE_FLAG_NO_ORPHANS;
@@ -90,7 +90,7 @@ async function spawnTree(noOrphans: string | undefined, childScript = "child.js"
     // POSIX: trailing `wait` defeats sh's implicit-exec-of-last-command so sh
     // stays a distinct pid we can SIGKILL independently of bun.
     // Windows: cmd.exe always forks a child and waits; no trick needed. bun
-    // escapes the test's libuv job via SILENT_BREAKAWAY, so only the Windows
+    // escapes the test's spawn job via SILENT_BREAKAWAY, so only the Windows
     // parent-watch (RegisterWaitForSingleObject) ties it to cmd.exe.
     cmd: isWindows
       ? ["cmd.exe", "/d", "/c", `${fixture}\\supervisor.bat`, childScript]
@@ -219,7 +219,7 @@ test.concurrent.skipIf(!isPosix)(
 // Same as above but the grandchild is spawned with uid/gid. The credential
 // change clears the pdeathsig the spawn armed (prctl(2)), so this proves it
 // gets re-armed after setgid/setuid. Needs root to setuid.
-test.concurrent.skipIf(!isPosix || process.getuid?.() !== 0)(
+test.concurrent.skipIf(!isPosix || !isRoot)(
   "BUN_FEATURE_FLAG_NO_ORPHANS=1: a non-Bun grandchild spawned with uid/gid is reaped",
   async () => {
     const { sh, bunPid, grandchildPid } = await spawnTree("1", "child-nonbun-uid.js");
@@ -282,7 +282,7 @@ describe.concurrent.each([
         process.exit(0);
       `,
     });
-    const env: Record<string, string> = { ...bunEnv, ...extraEnv };
+    const env: NodeJS.Dict<string> = { ...bunEnv, ...extraEnv };
     if (!("BUN_FEATURE_FLAG_NO_ORPHANS" in extraEnv)) delete env.BUN_FEATURE_FLAG_NO_ORPHANS;
     const proc = Bun.spawn({
       cmd: [bunExe(), ...argv, "clean-exit.js"],
@@ -332,8 +332,8 @@ describe.concurrent.each([
   },
 ])("bun run --no-orphans $label: supervisor SIGKILLed", ({ runArgs, files }) => {
   test.concurrent.skipIf(!isPosix)("bun run and the script exit", async () => {
-    using dir = tempDir("no-orphans-run", files);
-    const env: Record<string, string> = { ...bunEnv };
+    using dir = tempDir("no-orphans-run", files as DirectoryTree);
+    const env: NodeJS.Dict<string> = { ...bunEnv };
     delete env.BUN_FEATURE_FLAG_NO_ORPHANS;
     const sh = Bun.spawn({
       cmd: ["/bin/sh", "-c", `"${bunExe()}" run --no-orphans ${runArgs} & wait`],
@@ -599,7 +599,7 @@ test.concurrent.skipIf(!isPosix)("bun run --no-orphans <script>: clean exit reap
       process.exit(0);
     `,
   });
-  const env: Record<string, string> = { ...bunEnv };
+  const env: NodeJS.Dict<string> = { ...bunEnv };
   delete env.BUN_FEATURE_FLAG_NO_ORPHANS;
   const proc = Bun.spawn({
     cmd: [bunExe(), "run", "--no-orphans", "--silent", "go"],
@@ -725,9 +725,11 @@ test.concurrent.skipIf(!isLinux)(
       // the PTY's foreground pgroup (bun's stat field 8 = tpgid = scriptPid),
       // proving `JobControl.give()` ran with `isatty(0) && tcgetpgrp(0)>0`.
       expect(readFileSync(`/proc/${scriptPid}/stat`, "utf8")).toMatch(new RegExp(`\\) . ${runPid} ${scriptPid} `));
-      expect(readFileSync(`/proc/${runPid}/stat`, "utf8")).toMatch(
-        new RegExp(`\\) . \\d+ ${runPid} ${runPid} \\d+ ${scriptPid} `),
-      );
+      // The script can write its ids before the spawn returns, and `give()` runs behind it.
+      const inForeground = new RegExp(`\\) . \\d+ ${runPid} ${runPid} \\d+ ${scriptPid} `);
+      const deadline = Date.now() + 4000;
+      while (!inForeground.test(readFileSync(`/proc/${runPid}/stat`, "utf8")) && Date.now() < deadline) await sleep(10);
+      expect(readFileSync(`/proc/${runPid}/stat`, "utf8")).toMatch(inForeground);
 
       // Ctrl-Z: SIGTSTP to the script's pgroup (what the line discipline would
       // send to the foreground pgroup on ^Z). bun's WUNTRACED wait observes the
@@ -748,6 +750,8 @@ test.concurrent.skipIf(!isLinux)(
         // only ever observe 'S'. The post-condition is what matters.
         await waitState(scriptPid, st => st === "T" || st === "t", 200);
         const resumed = await waitState(scriptPid, st => st === "S" || st === "R", 3000);
+        // bun still runs for a moment behind the SIGCONT.
+        await waitState(runPid, st => st === "S", 3000);
         expect({
           round: i,
           resumed,
@@ -762,9 +766,7 @@ test.concurrent.skipIf(!isLinux)(
       }
 
       // Foreground pgroup is back on the script after each dance round.
-      expect(readFileSync(`/proc/${runPid}/stat`, "utf8")).toMatch(
-        new RegExp(`\\) . \\d+ ${runPid} ${runPid} \\d+ ${scriptPid} `),
-      );
+      expect(readFileSync(`/proc/${runPid}/stat`, "utf8")).toMatch(inForeground);
     } finally {
       if (runPid > 0) reap(runPid);
       if (scriptPid > 0) reap(-scriptPid, scriptPid);
@@ -802,25 +804,25 @@ test.concurrent.skipIf(!isPosix || !hasPerl)(
       `perl -MPOSIX -e '` +
       `$|=1; ` +
       `$SIG{CONT}=sub{ print "RESUMED\\n" }; ` +
+      // `give()` runs behind the spawn, and until then ^Z goes to `bun run`.
+      `select(undef, undef, undef, 0.001) until tcgetpgrp(0) == getpgrp(); ` +
       `printf "READY %d\\n", getpgrp(); ` +
       `sleep 1 while 1'`;
 
     // Minimal interactive-shell stand-in. SIGTTOU ignored so `tcsetpgrp` from
     // the background succeeds instead of EIO (session-leader pgroup is
-    // orphaned). BUN_PGID is printed *before* handing off the foreground so
-    // ordering vs. READY is deterministic. `${^CHILD_ERROR_NATIVE}` — not
+    // orphaned). `${^CHILD_ERROR_NATIVE}` — not
     // `$?` — carries the raw WIFSTOPPED bits on a WUNTRACED return.
     const shellSim =
       `use POSIX qw(:sys_wait_h setpgid tcsetpgrp WIFSTOPPED);` +
       `$|=1; $SIG{TTOU}="IGNORE"; ` +
       `my $bun = fork(); ` +
       // Child sets its own pgroup AND makes itself foreground *before* exec
-      // so `JobControl.give()`'s `tcgetpgrp(0)==getpgrp()` gate is satisfied
-      // regardless of whether the parent's tcsetpgrp won the fork race.
+      // so `JobControl.give()`'s `tcgetpgrp(0)==getpgrp()` gate is satisfied. A
+      // tcsetpgrp in the parent could come late and take it from the script.
       `if ($bun == 0) { setpgid(0,0); tcsetpgrp(0,$$); ` +
       `  exec($ENV{BUN_EXE}, "run", "--no-orphans", "--silent", "dev") or die $!; } ` +
       `setpgid($bun, $bun); ` +
-      `tcsetpgrp(0, $bun); ` +
       `print "BUN_PGID $bun\\n"; ` +
       `while (1) { ` +
       `  my $w = waitpid($bun, WUNTRACED); last if $w <= 0; ` +
@@ -992,18 +994,18 @@ test.concurrent.skipIf(!isPosix || !hasPerl)(
 // TerminateProcess'd the kernel closes the Job handle and terminates every
 // descendant.
 //
-// libuv's uv_spawn already maintains its own kill-on-close job, but with
-// JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK so only processes libuv explicitly
+// Bun.spawn already maintains its own kill-on-close job, but with
+// JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK so only processes it explicitly
 // assigns are covered — anything spawned *by* those children (cmd.exe →
 // tool, npm script → compiler, etc.) breaks away silently and survives. The
 // --no-orphans job omits SILENT_BREAKAWAY so membership is inherited
 // recursively.
 //
-// Tree under test: test → bun → cmd.exe → leaf bun. cmd.exe is the non-libuv
+// Tree under test: test → bun → cmd.exe → leaf bun. cmd.exe is the non-Bun
 // link: it spawns the leaf via plain CreateProcess, so the leaf escapes
-// libuv's job but not the --no-orphans job. The leaf writes its pid to a file
+// the spawn job but not the --no-orphans job. The leaf writes its pid to a file
 // so the test can observe it after cmd.exe's stdout pipe is torn down.
-async function spawnTreeWindows(argv: string[], extraEnv: Record<string, string>, bunfig = false) {
+async function spawnTreeWindows(argv: readonly string[], extraEnv: NodeJS.Dict<string>, bunfig = false) {
   // No `cwd` anywhere in the chain: the leaf must not hold an open handle on
   // the tempDir (CWD lock) or the negative test's cleanup races the rm.
   const dir = tempDir("no-orphans-win", {
@@ -1104,7 +1106,7 @@ describe.concurrent.each([
 // suppressed there) so the flag check is the proof for that half.
 //
 // Spawn via a cmd.exe supervisor so the bun under test is not explicitly
-// assigned to the test runner's libuv global job (libuv's job has
+// assigned to the test runner's spawn job (that job has
 // SILENT_BREAKAWAY so cmd.exe's child doesn't inherit it); this guarantees
 // the --no-orphans job is the immediate job regardless of parent timing.
 test.concurrent.skipIf(!isWindows)(
@@ -1159,7 +1161,7 @@ test.concurrent.skipIf(!isWindows)(
       `,
       "sup.bat": `@"${bunExe()}" --no-orphans "%~dp0probe.js"\r\n`,
     });
-    const env: Record<string, string> = { ...bunEnv };
+    const env: NodeJS.Dict<string> = { ...bunEnv };
     delete env.BUN_FEATURE_FLAG_NO_ORPHANS;
     await using proc = Bun.spawn({
       cmd: ["cmd.exe", "/d", "/c", `${dir}\\sup.bat`],

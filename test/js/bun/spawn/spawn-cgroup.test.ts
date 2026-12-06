@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isRoot, tempDir } from "harness";
 import { spawn as cpSpawn, spawnSync as cpSpawnSync, execFile, fork } from "node:child_process";
 import { closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 // controller). v2: a sibling of our own cgroup (children of a populated cgroup
 // can't get controllers). v1: directly under the memory hierarchy root.
 function setupCgroup(): { dir: string; version: 1 | 2; relative: string; canOOM: boolean } | null {
-  if (!isLinux || process.getuid?.() !== 0) return null;
+  if (!isLinux || !isRoot) return null;
   const name = `bun-spawn-test-${process.pid}`;
   const candidates: { dir: string; version: 1 | 2; relative: string }[] = [];
 
@@ -178,7 +178,7 @@ describe.skipIf(!cg)("spawn({ cgroup })", () => {
 
 // These exercise the option's plumbing without root or a writable cgroupfs: a
 // plain directory is not a cgroup2 dir, so CLONE_INTO_CGROUP is refused and the
-// child falls back to writing "0" into <dir>/cgroup.procs before exec.
+// child falls back to writing "0" into <dir>/tasks, or <dir>/cgroup.procs, before exec.
 describe.concurrent.skipIf(!isLinux)("spawn({ cgroup }) without cgroupfs", () => {
   test("child writes itself into <dir>/cgroup.procs before exec", async () => {
     using dir = tempDir("spawn-cgroup", { "cgroup.procs": "" });
@@ -192,6 +192,20 @@ describe.concurrent.skipIf(!isLinux)("spawn({ cgroup }) without cgroupfs", () =>
     // The write happened before exec, so the exec'd `cat` already sees it.
     expect(stdout).toBe("0");
     expect(readFileSync(join(String(dir), "cgroup.procs"), "utf8")).toBe("0");
+    expect(exitCode).toBe(0);
+  });
+
+  test("child joins through the cgroup v1 tasks file when there is one", async () => {
+    using dir = tempDir("spawn-cgroup", { "tasks": "", "cgroup.procs": "" });
+    await using proc = Bun.spawn({
+      cmd: ["cat", join(String(dir), "tasks")],
+      cgroup: String(dir),
+      stdout: "pipe",
+      env: bunEnv,
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("0");
+    expect(readFileSync(join(String(dir), "cgroup.procs"), "utf8")).toBe("");
     expect(exitCode).toBe(0);
   });
 
@@ -219,7 +233,7 @@ describe.concurrent.skipIf(!isLinux)("spawn({ cgroup }) without cgroupfs", () =>
   });
 
   test("a directory without cgroup.procs fails the spawn and names the cgroup, not argv[0]", () => {
-    using dir = tempDir("spawn-cgroup", {});
+    using dir = tempDir("spawn-cgroup", { "tasks": "not a cgroup" });
     let error: any;
     try {
       Bun.spawnSync({ cmd: ["true"], cgroup: String(dir) });
@@ -229,6 +243,7 @@ describe.concurrent.skipIf(!isLinux)("spawn({ cgroup }) without cgroupfs", () =>
     expect(error?.code).toBe("ENOENT");
     expect(error?.path).toBe(String(dir));
     expect(error?.syscall).not.toBe("posix_spawn");
+    expect(readFileSync(join(String(dir), "tasks"), "utf8")).toBe("not a cgroup");
   });
 
   test("a frozen cgroup is refused up front instead of hanging the parent", () => {

@@ -3,24 +3,54 @@
 // https://github.com/nodejs/node/blob/v26.3.0/lib/https.js
 const http = require("node:http");
 const { isIP } = require("internal/net/isIP");
-const { urlToHttpOptions } = require("internal/url");
+const { isURL, urlToHttpOptions } = require("internal/url");
 const { kEmptyObject, once } = require("internal/shared");
 const { validateObject } = require("internal/validators");
-const { kProxyConfig, checkShouldUseProxy, kWaitForProxyTunnel } = require("internal/http");
+const {
+  kProxyConfig,
+  checkShouldUseProxy,
+  kWaitForProxyTunnel,
+  kPerRequestCheckServerIdentity,
+  getMaxHTTPHeaderSize,
+  isTlsSymbol,
+  httpServerParts,
+  serverSymbol,
+  tlsSymbol,
+} = require("internal/http");
+const { kSNIContexts } = require("internal/net/symbols");
+const buntls = Symbol.for("::buntls::");
+const setListenerSecureContext = $bindgen("Listener.bind.ts", "setSecureContext");
+const addServerName = $bindgen("Listener.bind.ts", "addServerName");
 const { validateHeaderValue } = require("node:_http_common");
+const { isAnyArrayBuffer, isDataView } = require("node:util/types");
 
 const ArrayPrototypeShift = Array.prototype.shift;
+const ArrayPrototypeJoin = Array.prototype.join;
+const ArrayPrototypeMap = Array.prototype.map;
 const ObjectAssign = Object.assign;
+const ObjectDefineProperties = Object.defineProperties;
+const ObjectSetPrototypeOf = Object.setPrototypeOf;
+const ReflectDefineProperty = Reflect.defineProperty;
 const ArrayPrototypeUnshift = Array.prototype.unshift;
 const JSONStringify = JSON.stringify;
+const WeakMapPrototypeGet = WeakMap.prototype.get;
+const WeakMapPrototypeSet = WeakMap.prototype.set;
 
-function request(...args) {
-  let options = {};
+type HttpsRequestOptions = import("node:https").RequestOptions & { _defaultAgent?: import("node:https").Agent };
+
+interface ProxyTunnelError extends Error {
+  code: "ERR_PROXY_TUNNEL";
+  statusCode?: number;
+  proxyTunnelTimeout?: number;
+}
+
+function request(...args: [input?: unknown, options?: unknown, cb?: unknown]) {
+  let options: HttpsRequestOptions = {};
 
   if (typeof args[0] === "string") {
     const urlStr = ArrayPrototypeShift.$call(args);
     options = urlToHttpOptions(new URL(urlStr));
-  } else if (args[0] instanceof URL) {
+  } else if (isURL(args[0])) {
     options = urlToHttpOptions(ArrayPrototypeShift.$call(args));
   }
 
@@ -87,6 +117,7 @@ function getTunnelConfigForProxiedHttps(agent, reqOptions) {
   const result = {
     __proto__: null,
     proxyTunnelPayload: payload,
+    maxHeaderSize: reqOptions.maxHeaderSize || getMaxHTTPHeaderSize(),
     requestOptions: {
       // Options used for the request sent after the tunnel is established.
       __proto__: null,
@@ -101,8 +132,8 @@ function getTunnelConfigForProxiedHttps(agent, reqOptions) {
   return result;
 }
 
-function establishTunnel(agent, socket, options, tunnelConfig, afterSocket) {
-  const { proxyTunnelPayload } = tunnelConfig;
+function establishTunnel(agent, socket, tunnelConfig, afterSocket) {
+  const { proxyTunnelPayload, maxHeaderSize } = tunnelConfig;
   // Once the tunnel outcome is decided the raw socket belongs to the TLS
   // wrap; stop reading from it and never re-register the readable listener.
   let tunnelDone = false;
@@ -139,21 +170,27 @@ function establishTunnel(agent, socket, options, tunnelConfig, afterSocket) {
 
   // Read the headers from the chunks and check for the status code. If it fails we
   // clean up the socket and return an error. Otherwise we establish the tunnel.
-  let buffer = "";
+  let buffer;
   function onProxyData(chunk) {
-    const str = chunk.toString();
-    $debug("onProxyData", str);
-    buffer += str;
+    $debug("onProxyData", chunk.length);
+    buffer = buffer === undefined ? chunk : Buffer.concat([buffer, chunk], buffer.length + chunk.length);
     const headerEndIndex = buffer.indexOf("\r\n\r\n");
+    const headerLength = headerEndIndex === -1 ? buffer.length : headerEndIndex + 4;
+    if (headerLength > maxHeaderSize) {
+      $debug(`Proxy response headers exceed ${maxHeaderSize} bytes, cleaning up`);
+      cleanup();
+      afterSocket($ERR_PROXY_TUNNEL(`Proxy response headers exceeded ${maxHeaderSize} bytes`), socket);
+      return headerLength;
+    }
     if (headerEndIndex === -1) return headerEndIndex;
-    const statusLine = buffer.substring(0, buffer.indexOf("\r\n"));
+    const statusLine = buffer.subarray(0, buffer.indexOf("\r\n")).toString();
     const statusCode = statusLine.split(" ")[1];
     if (statusCode !== "200") {
       $debug(`onProxyData receives ${statusCode}, cleaning up`);
       cleanup();
       const targetHost = proxyTunnelPayload.split("\r")[0].split(" ")[1];
       const message = `Failed to establish tunnel to ${targetHost} via ${agent[kProxyConfig].href}: ${statusLine}`;
-      const err = $ERR_PROXY_TUNNEL(message);
+      const err: ProxyTunnelError = $ERR_PROXY_TUNNEL(message);
       err.statusCode = parseInt(statusCode);
       afterSocket(err, socket);
     } else {
@@ -184,11 +221,19 @@ function establishTunnel(agent, socket, options, tunnelConfig, afterSocket) {
         $debug("Propagate free event from tunneled socket to tunnel socket");
         socket.emit("free");
       }
-      tunneledSocket = require("node:tls").connect(requestOptions, onTLSHandshakeSuccess);
+      // https://github.com/nodejs/node/blob/ada8c5c9f82f620885820a2268e19dbf8a2228d5/lib/https.js#L295-L308
+      try {
+        tunneledSocket = require("node:tls").connect(requestOptions, onTLSHandshakeSuccess);
+      } catch (err) {
+        $debug("tls.connect() over tunnel threw", err);
+        socket.destroy();
+        afterSocket(err, socket);
+        return headerEndIndex;
+      }
       tunneledSocket.on("free", onTunneledSocketFree);
       tunneledSocket.on("error", onTLSHandshakeError);
       const agentKey = requestOptions._agentKey;
-      if (agentKey) {
+      if (agentKey && !requestOptions[kPerRequestCheckServerIdentity]) {
         // The tunneled socket carries the TLS session with the target; cache
         // it (and evict on close) under the target's agent key.
         tunneledSocket.on("session", onSocketSession.bind(agent, agentKey));
@@ -211,7 +256,9 @@ function establishTunnel(agent, socket, options, tunnelConfig, afterSocket) {
   function onProxyTimeout() {
     $debug("onProxyTimeout", proxyTunnelTimeout);
     cleanup();
-    const err = $ERR_PROXY_TUNNEL(`Connection to establish proxy tunnel timed out after ${proxyTunnelTimeout}ms`);
+    const err: ProxyTunnelError = $ERR_PROXY_TUNNEL(
+      `Connection to establish proxy tunnel timed out after ${proxyTunnelTimeout}ms`,
+    );
     err.proxyTunnelTimeout = proxyTunnelTimeout;
     afterSocket(err, socket);
   }
@@ -257,7 +304,8 @@ function createConnection(...args) {
   $debug("https createConnection", options);
 
   const agentKey = options._agentKey;
-  if (agentKey) {
+  const reuseSession = agentKey && !options[kPerRequestCheckServerIdentity];
+  if (reuseSession) {
     const session = this._getSession(agentKey);
     if (session) {
       $debug("reuse session for %j", agentKey);
@@ -284,7 +332,9 @@ function createConnection(...args) {
     }
     const proxyTunnelTimeout = tunnelConfig.requestOptions.timeout;
     function onTimeout() {
-      const err = $ERR_PROXY_TUNNEL(`Connection to establish proxy tunnel timed out after ${proxyTunnelTimeout}ms`);
+      const err: ProxyTunnelError = $ERR_PROXY_TUNNEL(
+        `Connection to establish proxy tunnel timed out after ${proxyTunnelTimeout}ms`,
+      );
       err.proxyTunnelTimeout = proxyTunnelTimeout;
       cleanupAndPropagate(err, socket);
     }
@@ -295,9 +345,8 @@ function createConnection(...args) {
       // An error occurred during tunnel establishment, in that case just destroy the socket
       // and propagate the error to the callback.
 
-      // When the error comes from unexpected status code, the stream is still in good shape,
-      // in that case let req.onSocket handle the destruction instead.
-      if (err && err.code === "ERR_PROXY_TUNNEL" && err.statusCode === undefined) {
+      // Node does not destroy after a status code, and nothing else closes that connection: https://github.com/nodejs/node/blob/v26.3.0/lib/https.js#L389-L393
+      if (err && err.code === "ERR_PROXY_TUNNEL") {
         socket.destroy();
       }
       // This error should go to:
@@ -309,7 +358,7 @@ function createConnection(...args) {
     });
     function onProxyConnection() {
       socket.removeListener("error", onError);
-      establishTunnel(agent, socket, options, tunnelConfig, cleanupAndPropagate);
+      establishTunnel(agent, socket, tunnelConfig, cleanupAndPropagate);
     }
     if (this[kProxyConfig].protocol === "http:") {
       socket = require("node:net").connect(connectOptions, onProxyConnection);
@@ -324,7 +373,7 @@ function createConnection(...args) {
     socket[kWaitForProxyTunnel] = true;
   }
 
-  if (agentKey && tunnelConfig === null) {
+  if (reuseSession && tunnelConfig === null) {
     // Cache new session for reuse. On the proxy-tunnel path `socket` is the
     // connection to the proxy, not the target - establishTunnel attaches
     // these listeners to the tunneled target socket instead, so the proxy's
@@ -346,7 +395,7 @@ function onSocketClose(agentKey, err) {
   if (err) this._evictSession(agentKey);
 }
 
-function Agent(options) {
+function Agent(options): void {
   if (!(this instanceof Agent)) return new Agent(options);
 
   options = { __proto__: null, ...options };
@@ -365,6 +414,45 @@ function Agent(options) {
 $toClass(Agent, "Agent", http.Agent);
 Agent.prototype.createConnection = createConnection;
 
+// `"" + value` is "[object ...]" for every value but a string, a Buffer, a TypedArray or an array of those.
+const poolKeyObjectIds = new WeakMap<object, number>();
+let poolKeyObjectCount = 0;
+function poolKeyPart(value: unknown): unknown {
+  if (typeof value !== "object" || value === null || $isTypedArrayView(value)) return value;
+  if ($isArray(value)) return ArrayPrototypeJoin.$call(ArrayPrototypeMap.$call(value, poolKeyPart), ",");
+  if (isAnyArrayBuffer(value)) return Buffer.from(value as ArrayBufferLike);
+  if (isDataView(value)) {
+    const { buffer, byteOffset, byteLength } = value as DataView;
+    return Buffer.from(buffer, byteOffset, byteLength);
+  }
+  // A key entry. Its passphrase only decrypts the pem, so it stays out of the name.
+  const { pem } = value as { pem?: unknown };
+  if (pem != null) return poolKeyPart(pem);
+  // Any other object (a Blob, a BunFile) has no contents to read here: key it by identity.
+  let id = WeakMapPrototypeGet.$call(poolKeyObjectIds, value);
+  if (id === undefined) WeakMapPrototypeSet.$call(poolKeyObjectIds, value, (id = ++poolKeyObjectCount));
+  return `[object #${id}]`;
+}
+
+// getPfxAgentKey() of https://github.com/nodejs/node/commit/9f03017f38 (CVE-2026-56850)
+type PfxEntry = { buf?: unknown; passphrase?: unknown } | null | undefined;
+function pfxPoolKey(pfx: unknown, passphrase: unknown) {
+  let entries: unknown[];
+  if ($isArray(pfx)) entries = pfx;
+  // Bun also takes one { buf, passphrase } entry outside an array.
+  else if ($isObject(pfx) && !$isTypedArrayView(pfx) && (pfx as PfxEntry)!.buf !== undefined) entries = [pfx];
+  else return poolKeyPart(pfx);
+
+  let key = "";
+  for (let i = 0; i < entries.length; i++) {
+    const value = entries[i] as PfxEntry;
+    const raw = value?.buf || value;
+    const pass = value?.passphrase || passphrase;
+    key += `:${poolKeyPart(raw)}:${pass}`;
+  }
+  return key;
+}
+
 /**
  * Gets a unique name for a set of options.
  */
@@ -378,6 +466,7 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
     ciphers,
     key,
     pfx,
+    passphrase,
     rejectUnauthorized,
     servername,
     host,
@@ -393,13 +482,20 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
     sigalgs,
     privateKeyIdentifier,
     privateKeyEngine,
+    certFile,
+    keyFile,
+    caFile,
+    allowPartialTrustChain,
+    secureContext,
   } = options;
 
   name += ":";
-  if (ca) name += ca;
+  const caStart = name.length;
+  if (ca) name += poolKeyPart(ca);
+  const caIsEmpty = ca && name.length === caStart;
 
   name += ":";
-  if (cert) name += cert;
+  if (cert) name += poolKeyPart(cert);
 
   name += ":";
   if (clientCertEngine) name += clientCertEngine;
@@ -408,10 +504,10 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
   if (ciphers) name += ciphers;
 
   name += ":";
-  if (key) name += key;
+  if (key) name += poolKeyPart(key);
 
   name += ":";
-  if (pfx) name += pfx;
+  if (pfx) name += pfxPoolKey(pfx, passphrase);
 
   name += ":";
   if (rejectUnauthorized !== undefined) name += rejectUnauthorized;
@@ -429,7 +525,7 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
   if (secureProtocol) name += secureProtocol;
 
   name += ":";
-  if (crl) name += crl;
+  if (crl) name += poolKeyPart(crl);
 
   name += ":";
   if (honorCipherOrder !== undefined) name += honorCipherOrder;
@@ -438,7 +534,7 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
   if (ecdhCurve) name += ecdhCurve;
 
   name += ":";
-  if (dhparam) name += dhparam;
+  if (dhparam) name += poolKeyPart(dhparam);
 
   name += ":";
   if (secureOptions !== undefined) name += secureOptions;
@@ -454,6 +550,18 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
 
   name += ":";
   if (privateKeyEngine) name += privateKeyEngine;
+
+  // Node's name has no part for these, so a name without them stays Node's name.
+  if (certFile) name += `:certFile=${JSONStringify(certFile)}`;
+  if (keyFile) name += `:keyFile=${JSONStringify(keyFile)}`;
+  if (caFile) name += `:caFile=${JSONStringify(caFile)}`;
+  if (allowPartialTrustChain) name += ":allowPartialTrustChain";
+  if (secureContext) name += `:secureContext=${poolKeyPart(secureContext)}`;
+  // It trusts nothing, so it can't take what the default roots verified.
+  if (caIsEmpty) name += ":ca=empty";
+
+  const perRequestCheckServerIdentity = options[kPerRequestCheckServerIdentity];
+  if (perRequestCheckServerIdentity) name += `:${perRequestCheckServerIdentity}`;
 
   return name;
 };
@@ -494,12 +602,10 @@ Agent.prototype._evictSession = function _evictSession(key) {
 
 const { shouldUseEnvProxy } = require("node:_http_agent");
 
-// Like Node's https.Server constructor: default ALPNProtocols to ['http/1.1']
-// when neither ALPNProtocols nor ALPNCallback was given, and store the
-// normalized protocol list / callback on the server instance the way
-// tls.Server does (test-https-argument-of-creating.js).
 // https://github.com/nodejs/node/blob/v26.3.0/lib/https.js#L82-L97
-function createServer(options, requestListener) {
+function Server(options, requestListener): void {
+  if (!(this instanceof Server)) return new Server(options, requestListener);
+  if (!serverClassLinked) linkServerClass();
   if (typeof options === "function") {
     requestListener = options;
     options = {};
@@ -507,20 +613,75 @@ function createServer(options, requestListener) {
     options = {};
   } else {
     validateObject(options, "options");
-    options = { ...options };
+    // tls.Server gets the caller's own enumerable options, as in Node. What Node reads by name is still found on the caller's object.
+    options = { __proto__: options, ...options };
   }
   if (!options.ALPNProtocols && !options.ALPNCallback) {
     // http/1.0 is not defined as a Protocol ID in the IANA registry, so
     // ALPN requests are always answered with http/1.1.
     options.ALPNProtocols = ["http/1.1"];
   }
-  const server = http.createServer(options, requestListener);
+  httpServerParts.initHttpServer!.$call(this, options, requestListener);
   const optionsALPNProtocols = options.ALPNProtocols;
   if (optionsALPNProtocols) {
-    require("node:tls").convertALPNProtocols(optionsALPNProtocols, server);
+    require("node:tls").convertALPNProtocols(optionsALPNProtocols, this);
   }
-  server.ALPNCallback = options.ALPNCallback;
-  return server;
+  this.ALPNCallback = options.ALPNCallback;
+  const blockList = options.blockList;
+  if (blockList) {
+    if (!$bindgen("BlockList.bind.ts", "BlockList").isBlockList(blockList)) {
+      throw $ERR_INVALID_ARG_TYPE("options.blockList", "net.BlockList", blockList);
+    }
+    this.blockList = blockList;
+  }
+  return this;
+}
+// https://github.com/nodejs/node/blob/v26.3.0/lib/https.js#L115-L122, with the tls.Server link deferred to first use.
+$toClass(Server, "Server", require("node:events"));
+ObjectDefineProperties(Server.prototype, httpServerParts.serverPrototypeDescriptors!);
+// A listener of this class speaks TLS whatever its options hold.
+Server.prototype[isTlsSymbol] = true;
+
+let serverClassLinked = false;
+function linkServerClass() {
+  const TLSServer = require("node:tls").Server;
+  ObjectSetPrototypeOf(Server.prototype, TLSServer.prototype);
+  ObjectSetPrototypeOf(Server, TLSServer);
+  serverClassLinked = true;
+}
+
+// Replaces the accessor with a data property. On a frozen `exports` defineProperty returns false and the accessor stays.
+function materializeServerExport(value) {
+  ReflectDefineProperty(https, "Server", { value, writable: true, configurable: true });
+  return value;
+}
+
+Server.prototype.addContext = function addContext(hostname, context) {
+  const tlsServer = this[tlsSymbol];
+  tlsServer.addContext(hostname, context);
+  const handle = this[serverSymbol];
+  if (handle) addServerName(handle, hostname, tlsServer[kSNIContexts].$get(hostname).context);
+};
+
+Server.prototype.setSecureContext = function setSecureContext(options) {
+  validateObject(options, "options");
+  const tlsServer = this[tlsSymbol];
+  // Inherits, because tls.Server reads each option by name: one that is inherited, a getter or non-enumerable counts, as in Node.
+  tlsServer.setSecureContext({ __proto__: options, ...require("internal/tls").ignoredByHttpsServer });
+  const handle = this[serverSymbol];
+  if (handle) setListenerSecureContext(handle, tlsServer[buntls](null)[0].secureContext);
+};
+
+Server.prototype.getTicketKeys = function getTicketKeys() {
+  return this[tlsSymbol].getTicketKeys();
+};
+
+Server.prototype.setTicketKeys = function setTicketKeys(keys) {
+  this[tlsSymbol].setTicketKeys(keys);
+};
+
+function createServer(options, requestListener) {
+  return new Server(options, requestListener);
 }
 
 var https = {
@@ -531,7 +692,13 @@ var https = {
     timeout: 5000,
     proxyEnv: shouldUseEnvProxy() ? process.env : undefined,
   }),
-  Server: http.Server,
+  get Server() {
+    if (!serverClassLinked) linkServerClass();
+    return materializeServerExport(Server);
+  },
+  set Server(value) {
+    materializeServerExport(value);
+  },
   createServer,
   get,
   request,

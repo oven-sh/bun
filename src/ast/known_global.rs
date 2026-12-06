@@ -66,7 +66,10 @@ fn lookup(name: &[u8]) -> Option<KnownGlobal> {
 
 impl KnownGlobal {
     #[inline(always)]
-    fn call_from_new(e: &mut E::New, loc: crate::Loc) -> js_ast::Expr {
+    fn call_from_new(e: &mut E::New, loc: crate::Loc) -> Option<js_ast::Expr> {
+        if e.is_in_tail_position {
+            return None;
+        }
         let call = E::Call {
             target: e.target,
             args: bun_alloc::AstAlloc::take(&mut e.args),
@@ -74,7 +77,7 @@ impl KnownGlobal {
             can_be_unwrapped_if_unused: e.can_be_unwrapped_if_unused,
             ..Default::default()
         };
-        js_ast::Expr::init(call, loc)
+        Some(js_ast::Expr::init(call, loc))
     }
 
     // `_bump` is unused; the `Vec` uses the global arena.
@@ -103,7 +106,7 @@ impl KnownGlobal {
         let constructor = lookup(original_name)?;
 
         match constructor {
-            // Error constructors can be called without 'new' with identical behavior
+            // Error constructors can be called without 'new' with identical behavior, except in tail position
             KnownGlobal::Error
             | KnownGlobal::TypeError
             | KnownGlobal::SyntaxError
@@ -113,7 +116,7 @@ impl KnownGlobal {
             | KnownGlobal::URIError
             | KnownGlobal::AggregateError => {
                 // Convert `new Error(...)` to `Error(...)` to save bytes
-                Some(Self::call_from_new(e, loc))
+                Self::call_from_new(e, loc)
             }
 
             KnownGlobal::Object => {
@@ -142,7 +145,7 @@ impl KnownGlobal {
                 }
 
                 // For other cases, just remove 'new'
-                Some(Self::call_from_new(e, loc))
+                Self::call_from_new(e, loc)
             }
 
             KnownGlobal::Array => {
@@ -195,7 +198,7 @@ impl KnownGlobal {
                             js_ast::expr::PrimitiveType::Number => {
                                 let val = match arg.data {
                                     js_ast::ExprData::ENumber(num) => num.value(),
-                                    _ => return Some(Self::call_from_new(e, loc)),
+                                    _ => return Self::call_from_new(e, loc),
                                 };
                                 if
                                 // only want this with whitespace minification
@@ -213,7 +216,7 @@ impl KnownGlobal {
                                         || val == 10.0)
                                 {
                                     let arg_loc = arg.loc;
-                                    let mut list = e.args.move_to_list_managed();
+                                    let mut list = bun_alloc::AstAlloc::take(&mut e.args);
                                     list.clear();
                                     // Vec::resize aborts on OOM
                                     list.resize(
@@ -225,25 +228,33 @@ impl KnownGlobal {
                                     );
                                     return Some(js_ast::Expr::init(
                                         E::Array {
-                                            items: Vec::move_from_list(list),
+                                            items: list,
                                             ..Default::default()
                                         },
                                         loc,
                                     ));
                                 }
-                                Some(Self::call_from_new(e, loc))
+                                Self::call_from_new(e, loc)
                             }
                             js_ast::expr::PrimitiveType::Unknown
                             | js_ast::expr::PrimitiveType::Mixed => {
                                 // Could be a number, preserve Array() call
-                                Some(Self::call_from_new(e, loc))
+                                Self::call_from_new(e, loc)
                             }
                         }
                     }
                     // > 1
                     _ => {
                         // new Array(1, 2, 3) -> [1, 2, 3]
-                        // But NOT new Array(3) which creates an array with 3 empty slots
+                        // But NOT new Array(3) which creates an array with 3 empty slots,
+                        // and `new Array(5, ...rest)` is `new Array(5)` when `rest` is empty.
+                        if e.args
+                            .slice()
+                            .iter()
+                            .any(|arg| matches!(arg.data, js_ast::ExprData::ESpread(_)))
+                        {
+                            return Self::call_from_new(e, loc);
+                        }
                         Some(js_ast::Expr::init(
                             E::Array {
                                 items: bun_alloc::AstAlloc::take(&mut e.args),
@@ -257,7 +268,7 @@ impl KnownGlobal {
 
             KnownGlobal::Function => {
                 // Just remove 'new' for Function
-                Some(Self::call_from_new(e, loc))
+                Self::call_from_new(e, loc)
             }
             KnownGlobal::RegExp => {
                 // Don't optimize RegExp - the semantics are too complex:

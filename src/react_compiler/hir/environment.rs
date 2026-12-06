@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::collections::HashSet;
+use crate::collections::FxHashMap as HashMap;
+use crate::collections::FxHashSet as HashSet;
 
 use crate::diagnostics::CompilerDiagnostic;
 use crate::diagnostics::CompilerError;
@@ -46,13 +46,19 @@ pub struct Environment {
     next_mutable_range_id_counter: u32,
 
     // Arenas (use direct field access for sliced borrows)
-    pub identifiers: HirVec<Identifier>,
-    pub types: HirVec<Type>,
+    pub identifiers: Vec<Identifier>,
+    pub types: Vec<Type>,
     pub scopes: HirVec<ReactiveScope>,
     pub functions: HirVec<HirFunction>,
 
     // Error accumulation
     pub errors: CompilerError,
+
+    /// For what calls itself along the nesting of the source: [`Environment::has_stack`].
+    /// It keeps to a thread's usual stack: a thread that has more has it for what cannot ask,
+    /// `Drop`, `Clone` and `==` of what was built.
+    stack: bun_core::StackCheck,
+    is_out_of_stack: std::cell::Cell<bool>,
 
     // Function type classification (Component, Hook, Other)
     pub fn_type: ReactFunctionType,
@@ -76,11 +82,17 @@ pub struct Environment {
     // keyed by binding declaration position, for applying back to the Babel AST.
     pub renames: HirVec<BindingRename>,
 
+    // Binding name -> next `_N` to try. Valid because an error in a nested function ends all lowering.
+    pub(crate) binding_names: HashMap<StoreStr, u32>,
+
     // Node IDs of identifiers that are actual references to bindings.
     // Used by codegen to filter type annotation renames — only rename identifiers
     // whose node_id is in this set (type labels like ObjectTypeIndexer params
     // are NOT in this set and should keep their original names).
     pub reference_node_ids: HashSet<u32>,
+
+    /// The temporaries holding `X` of an `X.name` in the source. Not an alias of `X`, which is `this` in what it calls.
+    pub(crate) import_property_targets: HashSet<DeclarationId>,
 
     // Hoisted identifiers: tracks which bindings have already been hoisted
     // via DeclareContext to avoid duplicate hoisting.
@@ -164,7 +176,7 @@ impl Environment {
         }
 
         // Register reanimated module type when enabled
-        let mut module_types: HashMap<StoreStr, Option<Global>> = HashMap::new();
+        let mut module_types: HashMap<StoreStr, Option<Global>> = HashMap::default();
         if config.enable_custom_type_definition_for_reanimated {
             let reanimated_module_type = globals::get_reanimated_module_type(&mut shapes);
             module_types.insert(
@@ -177,11 +189,14 @@ impl Environment {
             next_block_id_counter: 0,
             next_scope_id_counter: 0,
             next_mutable_range_id_counter: 0,
-            identifiers: AstAlloc::vec(),
-            types: AstAlloc::vec(),
+            identifiers: Vec::new(),
+            types: Vec::new(),
             scopes: AstAlloc::vec(),
             functions: AstAlloc::vec(),
             errors: CompilerError::new(),
+            stack: bun_core::StackCheck::init()
+                .with_at_most(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize),
+            is_out_of_stack: std::cell::Cell::new(false),
             fn_type: ReactFunctionType::Other,
             output_mode: OutputMode::Client,
             code: None,
@@ -190,8 +205,10 @@ impl Environment {
             instrument_gating_name: None,
             hook_guard_name: None,
             renames: AstAlloc::vec(),
-            reference_node_ids: HashSet::new(),
-            hoisted_identifiers: HashSet::new(),
+            binding_names: HashMap::default(),
+            reference_node_ids: HashSet::default(),
+            import_property_targets: HashSet::default(),
+            hoisted_identifiers: HashSet::default(),
             validate_preserve_existing_memoization_guarantees: config
                 .validate_preserve_existing_memoization_guarantees,
             validate_no_set_state_in_render: config.validate_no_set_state_in_render,
@@ -200,12 +217,39 @@ impl Environment {
             globals: global_registry,
             shapes,
             module_types,
-            module_type_errors: HashMap::new(),
+            module_type_errors: HashMap::default(),
             default_nonmutating_hook: None,
             default_mutating_hook: None,
             outlined_functions: AstAlloc::vec(),
             uid_known_names: None,
             config,
+        }
+    }
+
+    /// Whether the thread has the stack for one more level of the source. Once it had not, the
+    /// answer stays no: something was left out, and `lower` fails.
+    pub(crate) fn has_stack(&self) -> bool {
+        if !self.stack.is_safe_to_recurse() {
+            self.is_out_of_stack.set(true);
+        }
+        !self.is_out_of_stack.get()
+    }
+
+    /// For a pass that asks the stack by itself.
+    pub(crate) fn stack(&self) -> bun_core::StackCheck {
+        self.stack
+    }
+
+    /// From such a pass.
+    pub(crate) fn ran_out_of_stack(&self) {
+        self.is_out_of_stack.set(true);
+    }
+
+    /// Fails if a pass had not the stack to go on, and left something out.
+    pub(crate) fn stack_held(&self) -> Result<(), CompilerError> {
+        match self.is_out_of_stack.get() {
+            true => Err(crate::lowering::nested_too_deeply().into()),
+            false => Ok(()),
         }
     }
 
@@ -244,6 +288,11 @@ impl Environment {
             loc: None,
         });
         id
+    }
+
+    pub(crate) fn note_import_property_target(&mut self, target: &Place) {
+        let id = self.identifiers[target.identifier.0 as usize].declaration_id;
+        self.import_property_targets.insert(id);
     }
 
     /// Name the temporary `#t<declaration id>` so it survives as a variable.
@@ -322,10 +371,6 @@ impl Environment {
     /// which aborts the current operation.
     pub fn has_invariant_errors(&self) -> bool {
         self.errors.has_invariant_errors()
-    }
-
-    pub fn errors(&self) -> &CompilerError {
-        &self.errors
     }
 
     pub fn take_errors(&mut self) -> CompilerError {
@@ -695,11 +740,6 @@ impl Environment {
         Some(self.get_custom_hook_type())
     }
 
-    /// Get a reference to the shapes registry.
-    pub fn shapes(&self) -> &ShapeRegistry {
-        &self.shapes
-    }
-
     /// Get a reference to the globals registry.
     pub fn globals(&self) -> &GlobalRegistry {
         &self.globals
@@ -765,7 +805,7 @@ impl Environment {
         // Lazily build the set of known names from existing identifiers.
         // This approximates Babel's hasBinding/hasGlobal/hasReference checks.
         if self.uid_known_names.is_none() {
-            let mut known = HashSet::new();
+            let mut known = HashSet::default();
             for id in &self.identifiers {
                 if let Some(name) = &id.name {
                     known.insert(StoreStr::new(name.value()));

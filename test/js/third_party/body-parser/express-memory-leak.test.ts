@@ -15,7 +15,7 @@ async function spawnServer(): Promise<{ child: ChildProcess; serverInfo: ServerI
   return new Promise((resolve, reject) => {
     const child = spawn(bunExe(), [join(import.meta.dir, "express-memory-leak-fixture.mjs")], {
       stdio: ["inherit", "inherit", "inherit", "ipc"],
-      env: bunEnv,
+      env: { ...bunEnv, MIMALLOC_PURGE_DELAY: "0" },
 
       serialization: "json",
     });
@@ -103,7 +103,7 @@ async function runRequestBatch(
   const url = `http://${serverInfo.host}:${serverInfo.port}${endpoint}`;
 
   for (let i = 0; i < total; i += batchSize) {
-    const batch = [];
+    const batch: Promise<void | Blob>[] = [];
     for (let j = 0; j < batchSize && i + j < total; j++) {
       batch.push(
         fetch(url, options)
@@ -129,7 +129,7 @@ async function runRequestBatch(
 async function getMemoryUsage(serverInfo: ServerInfo): Promise<{ rss: number; objects: Record<string, number> }> {
   const url = `http://${serverInfo.host}:${serverInfo.port}/rss`;
   const response = await fetch(url);
-  const data = await response.json();
+  const data: any = await response.json();
   return data;
 }
 
@@ -231,7 +231,7 @@ test.skipIf(isBroken && isMacOS)(
 
       // Check memory after second batch
       const rss2 = await getMemoryUsage(serverInfo);
-      console.log(rss1.objects);
+      console.log(rss2.objects);
       console.log(`After ${REQUESTS_COUNT * 2} aborted requests: RSS = ${formatBytes(rss2.rss)}`);
 
       // Analyze memory growth

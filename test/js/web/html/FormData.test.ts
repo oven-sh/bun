@@ -44,6 +44,47 @@ describe("FormData", () => {
     expect(formData.get("foo2").name).toBe("foo.txt");
   });
 
+  // Same as Node and browsers.
+  describe("reading a file entry", () => {
+    it("returns the same File that was appended or set", () => {
+      const file = new File(["a"], "a.txt");
+      const form = new FormData();
+      form.append("appended", file);
+      form.set("set", file);
+      expect(form.get("appended")).toBe(file);
+      expect(form.get("set")).toBe(file);
+      expect(form.getAll("appended")).toEqual([file]);
+      expect(form.getAll("appended")[0]).toBe(file);
+      expect([...form.values()].every(value => value === file)).toBe(true);
+      expect([...form.entries()].every(([, value]) => value === file)).toBe(true);
+      const seen: unknown[] = [];
+      form.forEach(value => seen.push(value));
+      expect(seen.every(value => value === file)).toBe(true);
+    });
+
+    it("returns the same new File every time for a Blob", () => {
+      const blob = new Blob(["a"]);
+      const form = new FormData();
+      form.append("blob", blob);
+      const entry = form.get("blob");
+      expect(entry).toBeInstanceOf(File);
+      expect(entry).not.toBe(blob);
+      expect(form.get("blob")).toBe(entry);
+      expect(form.getAll("blob")[0]).toBe(entry);
+    });
+
+    it("returns the same new File every time when a filename is given", async () => {
+      const file = new File(["a"], "a.txt", { type: "text/plain" });
+      const form = new FormData();
+      form.append("renamed", file, "other.txt");
+      const entry = form.get("renamed") as File;
+      expect(entry).not.toBe(file);
+      expect(form.get("renamed")).toBe(entry);
+      expect([entry.name, entry.type, await entry.text()]).toEqual(["other.txt", "text/plain", "a"]);
+      expect(file.name).toBe("a.txt");
+    });
+  });
+
   it("should use the correct filenames", async () => {
     const blob = new Blob(["bar"]) as any;
     const form = new FormData();
@@ -196,7 +237,7 @@ describe("FormData", () => {
         const formData = await response.formData();
         expect(formData instanceof FormData).toBe(true);
 
-        const request = await new Response(formData).formData();
+        const request = await new Response(formData as FormData).formData();
         expect(request instanceof FormData).toBe(true);
 
         const aKeys = Array.from(formData.keys());
@@ -233,7 +274,7 @@ describe("FormData", () => {
               expect(b instanceof Blob).toBe(true);
               expect(await c.text()).toBe(await (b as Blob).text());
             } else {
-              expect(c).toBe(b);
+              expect(c).toBe(b as string);
             }
           }
         }
@@ -427,6 +468,65 @@ describe("FormData", () => {
     }
   });
 
+  it("rejects a URL-encoded name that is too long to decode", async () => {
+    const { setSyntheticAllocationLimitForTesting } = require("bun:internal-for-testing");
+    const body = Buffer.alloc(600_000, "é");
+    const headers = { "content-type": "application/x-www-form-urlencoded" };
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(body);
+        controller.close();
+      },
+    });
+    // With a 1 MiB limit the decoder is capped at 524288 UTF-8 bytes.
+    const originalLimit = setSyntheticAllocationLimitForTesting(1024 * 1024);
+    try {
+      // @ts-expect-error - FormData.from is a Bun extension
+      expect(() => FormData.from(body)).toThrow("Out of memory");
+      await expect(new Response(body, { headers }).formData()).rejects.toThrow("Out of memory");
+      await expect(new Response(stream, { headers }).formData()).rejects.toThrow("Out of memory");
+      await expect(new Blob([body], { type: headers["content-type"] }).formData()).rejects.toThrow("Out of memory");
+    } finally {
+      setSyntheticAllocationLimitForTesting(originalLimit);
+    }
+  });
+
+  it("throws when the entry list can't grow", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          // With a 64 KiB limit the list is capped at 2730 entries.
+          const form = FormData.from(Buffer.alloc(5460, "a&").toString());
+          const part = '--b\\r\\nContent-Disposition: form-data; name="a"\\r\\n\\r\\n\\r\\n';
+          const multipart = Buffer.from(part.repeat(2731) + "--b--\\r\\n");
+          for (const grow of [
+            () => form.append("a", ""),
+            () => form.set("b", new Blob([])),
+            () => FormData.from(multipart, "b"),
+          ]) {
+            try {
+              grow();
+              console.log("no error");
+            } catch (e) {
+              console.log(e.name, e.message);
+            }
+          }
+        `,
+      ],
+      env: { ...bunEnv, BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: String(64 * 1024) },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "RangeError Out of memory\n".repeat(3),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   it("should throw on bad boundary", async () => {
     const response = new Response('foo\r\nContent-Disposition: form-data; name="foo"\r\n\r\nbar\r\n', {
       headers: {
@@ -465,7 +565,7 @@ describe("FormData", () => {
       },
     });
 
-    const reqBody = new Request(server.url, {
+    const reqBody = new Request(server.url as any, {
       body: '--foo\r\nContent-Disposition: form-data; name="foo"; filename="bar"\r\n\r\nbaz\r\n--foo--\r\n\r\n',
       headers: {
         "Content-Type": "multipart/form-data; boundary=foo",
@@ -484,11 +584,11 @@ describe("FormData", () => {
       development: false,
       async fetch(req) {
         const formData = await req.formData();
-        return new Response(formData);
+        return new Response(formData as FormData);
       },
     });
 
-    const reqBody = new Request(server.url, {
+    const reqBody = new Request(server.url as any, {
       body: '--foo\r\nContent-Disposition: form-data; name="foo"; filename="bar"\r\n\r\nbaz\r\n--foo--\r\n\r\n',
       headers: {
         "Content-Type": "multipart/form-data; boundary=foo",
@@ -529,7 +629,7 @@ describe("FormData", () => {
               async fetch(req) {
                 const formData = await req.formData();
                 contentType = req.headers.get("Content-Type")!;
-                return new Response(formData);
+                return new Response(formData as FormData);
               },
             });
 
@@ -560,7 +660,7 @@ describe("FormData", () => {
               async fetch(req) {
                 const formData = await req.formData();
                 contentType = req.headers.get("Content-Type")!;
-                return new Response(formData);
+                return new Response(formData as FormData);
               },
             });
 
@@ -595,7 +695,7 @@ describe("FormData", () => {
               async fetch(req) {
                 const formData = await req.formData();
                 contentType = req.headers.get("Content-Type")!;
-                return new Response(formData);
+                return new Response(formData as FormData);
               },
             });
 
@@ -792,8 +892,8 @@ describe("FormData", () => {
       let formData = new FormData();
       formData.append("foo", file);
       formData.get("foo");
-      formData.get("foo")!.name;
-      formData.get("foo")!.type;
+      (formData.get("foo") as File).name;
+      (formData.get("foo") as File).type;
       return formData;
     }
     // Release needs 100k iterations so the freed name string's memory is actually
@@ -846,7 +946,7 @@ describe("Content-Type header propagation", () => {
           return new Response("Missing multipart/form-data content-type", { status: 400 });
         }
         const body = await req.formData();
-        expect(body.get("foo")!.size).toBe(3);
+        expect((body.get("foo") as File).size).toBe(3);
         return new Response("Success", { status: 200 });
       },
     });
@@ -855,7 +955,7 @@ describe("Content-Type header propagation", () => {
   // Custom Request subclass for testing inheritance
   class CustomRequest extends Request {
     constructor(input: string | URL | Request, init?: RequestInit) {
-      super(input, init);
+      super(input as any, init);
     }
   }
 
@@ -919,6 +1019,118 @@ describe("Content-Type header propagation", () => {
       const res = await testFn(server);
       expect(res.status).toBe(200);
     });
+  });
+});
+
+describe.each(["after", "before"])("a multipart file part with Content-Type %s Content-Disposition", order => {
+  it.each([
+    // https://github.com/oven-sh/bun/issues/33012
+    ["banner", "image/webp", "content", "image/webp"],
+    ["a.txt", "text/plain", "content", "text/plain"],
+    ["a.json", "text/plain; charset=iso-8859-1", "content", "text/plain; charset=iso-8859-1"],
+    ["a.bin", "image/png", "content", "image/png"],
+    ["a.png", "text/html", "content", "text/html"],
+    ["a.webm", "audio/webm", "content", "audio/webm"],
+    ["a.ts", "video/mp2t", "content", "video/mp2t"],
+    ["a.js", "text/javascript", "content", "text/javascript"],
+    ["notes", "text/plain", "BM: milk", "text/plain"],
+    ["a.html", "Text/HTML; Charset=X", "content", "text/html; charset=x"],
+    ["a.xml", "text/xml", "content", "text/xml"],
+    ["a.xml", "application/atom+xml; a=b", "content", "application/atom+xml; a=b"],
+    ["a.rs", "text/plain", "content", "text/plain"],
+    ["a.html.png", "image/png", "content", "image/png"],
+    ["a.html5", "text/plain", "content", "text/plain"],
+    ["a.js_old", "text/plain", "content", "text/plain"],
+    ["a.webm", "video/webm;codecs=vp8,opus", "content", "video/webm;codecs=vp8,opus"],
+    ["a.png", "application/octet-streamx", "content", "application/octet-streamx"],
+
+    ["a.png", "application/octet-stream", "content", "image/png"],
+    ["a.png", "Application/Octet-Stream ; x=y", "content", "image/png"],
+    ["10:30.png", "application/octet-stream", "content", "image/png"],
+    ["blob", "application/octet-stream", "GIF89a", "image/gif"],
+    ["blob", "application/octet-stream", "content", "application/octet-stream"],
+    ["a.png", "", "content", "image/png"],
+    ["blob", "", "content", ""],
+    ["a.png", "image/png;, text/html", "content", "image/png"],
+
+    ["a.html", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.HTML", "text/plain", "content", "text/html;charset=utf-8"],
+    [".html", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html. .", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html::$DATA", "image/png", "content", "text/html;charset=utf-8"],
+    ["C:\\b.png\\a.html", "image/png", "content", "text/html;charset=utf-8"],
+    ["b:a.html", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html/", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html", "image/png; x=text/html", "content", "text/html;charset=utf-8"],
+    ["a.html", "video/x+xml", "content", "text/html;charset=utf-8"],
+    ["a.html", "text/xml", "content", "text/html;charset=utf-8"],
+    ["a.html?", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html/x/..", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html.", "application/octet-stream", "GIF89a", "text/html;charset=utf-8"],
+    ["a.js", "image/png", "content", "text/javascript;charset=utf-8"],
+    ["a.js", "image/javascript", "content", "text/javascript;charset=utf-8"],
+    ["a.js", "application/javascript; charset=shift_jis", "content", "text/javascript;charset=utf-8"],
+    ["a.js", "application/javascript; charset=shift_jis; charset=utf-8", "content", "text/javascript;charset=utf-8"],
+    ["a.html", "application/javascript", "content", "text/html;charset=utf-8"],
+    ["a.xml", "video/x+xml", "content", "application/xml"],
+    ["a.svg", "image/png", "content", "image/svg+xml"],
+    ["a.xhtml", "image/png", "content", "application/xhtml+xml"],
+    ["a.xml", "image/png", "content", "application/xml"],
+  ])("named %s and sent as %s (%s) has the type %j", async (filename, declared, text, type) => {
+    const lines = [
+      `Content-Disposition: form-data; name="file"; filename="${filename}"`,
+      "X-Other: 1",
+      `Content-Type: ${declared}`,
+    ];
+    if (order === "before") lines.reverse();
+    const formData = await new Response(`--b\r\n${lines.join("\r\n")}\r\n\r\n${text}\r\n--b--\r\n`, {
+      headers: { "Content-Type": "multipart/form-data; boundary=b" },
+    }).formData();
+    const file = formData.get("file") as File;
+    using server = Bun.serve({ port: 0, fetch: req => Response.json(req.headers.get("content-type")) });
+    expect({
+      name: file.name,
+      type: file.type,
+      forwarded: await (await fetch(server.url, { method: "PUT", body: file })).json(),
+      text: await file.text(),
+    }).toEqual({
+      name: filename,
+      type,
+      // fetch() doesn't send a guess.
+      forwarded: type && type === declared.toLowerCase() ? type : null,
+      text,
+    });
+  });
+
+  it.each([
+    ["a.js", "application/javascript"],
+    ["a.js", "Application/JavaScript; Charset=UTF-8"],
+    ["a.js", 'application/javascript;charset="utf-8"'],
+    ["a.mjs", "application/x-javascript"],
+    ["a.cjs", "application/ecmascript"],
+    ["a.js", "application/x-ecmascript"],
+    ["a.js", "text/x-javascript"],
+    ["a.js", "text/ecmascript"],
+    ["a.js", "text/x-ecmascript"],
+  ])("named %s and sent as %s is JavaScript, and that's no guess", async (filename, declared) => {
+    const lines = [`Content-Disposition: form-data; name="file"; filename="${filename}"`, `Content-Type: ${declared}`];
+    if (order === "before") lines.reverse();
+    const formData = await new Response(`--b\r\n${lines.join("\r\n")}\r\n\r\n1\r\n--b--\r\n`, {
+      headers: { "Content-Type": "multipart/form-data; boundary=b" },
+    }).formData();
+    const file = formData.get("file") as File;
+    using server = Bun.serve({
+      port: 0,
+      fetch: req => new Response(file, { headers: { forwarded: String(req.headers.get("content-type")) } }),
+    });
+    const { headers } = await fetch(server.url, { method: "PUT", body: file });
+    const type = "text/javascript;charset=utf-8";
+    expect({
+      type: file.type,
+      forwarded: headers.get("forwarded"),
+      served: headers.get("content-type"),
+      disposition: headers.get("content-disposition"),
+    }).toEqual({ type, forwarded: type, served: type, disposition: null });
   });
 });
 

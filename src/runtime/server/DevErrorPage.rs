@@ -11,7 +11,7 @@ use bun_jsc::exception_list::{JsException, StackTrace};
 
 const HTML_TEMPLATE: &[u8] = include_bytes!("dev-error-page.html");
 
-pub struct DevErrorPage<'a> {
+pub(crate) struct DevErrorPage<'a> {
     /// One-line summary, e.g. `GET /foo failed`.
     pub message: &'a [u8],
     pub cwd: &'a [u8],
@@ -21,7 +21,7 @@ pub struct DevErrorPage<'a> {
 }
 
 impl DevErrorPage<'_> {
-    pub fn render(&self) -> Vec<u8> {
+    pub(crate) fn render(&self) -> Vec<u8> {
         let mut json = Vec::new();
         self.write_json(&mut json);
         substitute_named(
@@ -120,7 +120,7 @@ fn write_stack_trace(w: &mut Vec<u8>, stack: &StackTrace) {
             w.push(b',');
         }
         write!(w, "{{\"line\":{},\"text\":", source_line.line + 1).unwrap();
-        write_string(w, &source_line.text);
+        write_source_line(w, &source_line.text);
         w.push(b'}');
     }
     w.extend_from_slice(b"]}");
@@ -156,7 +156,7 @@ fn write_message(w: &mut Vec<u8>, msg: &Msg) {
     w.extend_from_slice(b"],\"on\":{\"resolve\":");
     let specifier: &[u8] = match &msg.metadata {
         Metadata::Resolve(resolve) => resolve.specifier.slice(&msg.data.text),
-        Metadata::Build => b"",
+        Metadata::Build | Metadata::TypeScript { .. } => b"",
     };
     write_string(w, specifier);
     write!(w, ",\"build\":{}}}}}", specifier.is_empty()).unwrap();
@@ -171,7 +171,7 @@ fn write_message_data(w: &mut Vec<u8>, text: &[u8], location: Option<&Location>)
         w.extend_from_slice(b",\"namespace\":");
         write_string(w, &location.namespace);
         w.extend_from_slice(b",\"line_text\":");
-        write_string(w, location.line_text.as_deref().unwrap_or(b""));
+        write_source_line(w, location.line_text.as_deref().unwrap_or(b""));
         write!(
             w,
             ",\"line\":{},\"column\":{},\"offset\":{}}}",
@@ -180,6 +180,20 @@ fn write_message_data(w: &mut Vec<u8>, text: &[u8], location: Option<&Location>)
         .unwrap();
     }
     w.push(b'}');
+}
+
+/// Same cap as `MAX_LINE_LENGTH` in the terminal error printer, so the page doesn't carry a whole minified bundle.
+const MAX_SOURCE_LINE_LENGTH: usize = 1024;
+
+fn write_source_line(w: &mut Vec<u8>, text: &[u8]) {
+    if text.len() <= MAX_SOURCE_LINE_LENGTH {
+        return write_string(w, text);
+    }
+    let mut end = MAX_SOURCE_LINE_LENGTH;
+    while end > 0 && !strings::is_utf8_char_boundary(text[end]) {
+        end -= 1;
+    }
+    write_string(w, &[&text[..end], "…".as_bytes()].concat());
 }
 
 fn write_string(w: &mut Vec<u8>, bytes: &[u8]) {

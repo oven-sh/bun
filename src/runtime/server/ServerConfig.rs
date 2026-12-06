@@ -4,25 +4,46 @@ use bun_core::ZBox;
 
 use bun_collections::StringHashMap;
 use bun_core::strings;
-use bun_ptr::ThisPtr;
+use bun_ptr::{AnyRefCounted, RefPtr};
 use bun_uws_sys as uws;
 use bun_wyhash::Wyhash;
 
 use bun_http_types::Method as http_method;
+use bun_removable_features::{Feature, is_removed};
 use bun_url::URL;
-pub use http_method::{Method, Optional as MethodOptional};
+pub(crate) use http_method::{Method, Optional as MethodOptional};
 
 use super::server_body::ServerInitContext;
 use super::web_socket_server_context::WebSocketServerContext;
 use super::{AnyRoute, AnyServer};
+use crate::generated_bindgen::server::{NodeHTTPServeOptions, ServeSwitches};
 use crate::server::jsc::{JSGlobalObject, JSPropertyIterator, JSValue, JsResult, Strong};
 use bun_core::fmt as bun_fmt;
 
-pub use crate::socket::ssl_config::SSLConfig;
-use crate::socket::ssl_config::SSLConfigFromJs;
+use crate::api::bun_secure_context::SecureContext;
+use crate::socket::ssl_config::ParsedTls;
+pub(crate) use crate::socket::ssl_config::SSLConfig;
 use bun_collections::index_sort;
 
-pub struct ServerConfig {
+/// Where a server's `SSL_CTX`s come from.
+pub(crate) enum ServerTls {
+    Off,
+    /// The `tls` option. `server_names` are the entries of a `tls` array after the first, each with a `serverName`.
+    Options {
+        default: Box<SSLConfig>,
+        server_names: Vec<SSLConfig>,
+    },
+    /// The context a node:http server built in its constructor.
+    Context(bun_boringssl_sys::OwnedSslCtx),
+}
+
+impl ServerTls {
+    pub(crate) fn is_on(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+pub(crate) struct ServerConfig {
     pub(crate) address: Address,
     pub(crate) idle_timeout: u8, // TODO: should we match websocket default idleTimeout of 120?
     pub(crate) has_idle_timeout: bool,
@@ -32,10 +53,7 @@ pub struct ServerConfig {
     // `&self` instead of erased to `'static`.
     pub(crate) base_uri: Box<[u8]>,
 
-    pub(crate) ssl_config: Option<SSLConfig>,
-    // Vec drop runs each element's `Drop`, and `SSLConfig: Drop` calls
-    // `deinit()` (frees the owned C strings).
-    pub(crate) sni: Option<Vec<SSLConfig>>,
+    pub(crate) tls: ServerTls,
     pub(crate) max_request_body_size: usize,
     pub(crate) development: DevelopmentOption,
     pub(crate) broadcast_console_log_from_browser_to_server_for_bake: bool,
@@ -59,6 +77,8 @@ pub struct ServerConfig {
     pub(crate) websocket: Option<WebSocketServerContext>,
 
     pub(crate) reuse_port: bool,
+    /// node:http only. Listen on this already-bound descriptor instead of binding `address`.
+    pub(crate) listen_fd: Option<i32>,
     pub(crate) id: Box<[u8]>,
     pub(crate) allow_hot: bool,
     pub(crate) ipv6_only: bool,
@@ -82,8 +102,7 @@ impl Default for ServerConfig {
             idle_timeout: 10,
             has_idle_timeout: false,
             base_uri: Box::default(),
-            ssl_config: None,
-            sni: None,
+            tls: ServerTls::Off,
             max_request_body_size: 1024 * 1024 * 128,
             development: DevelopmentOption::Development,
             broadcast_console_log_from_browser_to_server_for_bake: false,
@@ -94,6 +113,7 @@ impl Default for ServerConfig {
             is_node_http_server: false,
             websocket: None,
             reuse_port: false,
+            listen_fd: None,
             id: Box::default(),
             allow_hot: true,
             ipv6_only: false,
@@ -109,7 +129,7 @@ impl Default for ServerConfig {
     }
 }
 
-pub enum Address {
+pub(crate) enum Address {
     Tcp {
         port: u16,
         hostname: Option<ZBox>,
@@ -127,17 +147,27 @@ impl Default for Address {
     }
 }
 
+impl Address {
+    #[inline]
+    pub(crate) fn is_unix(&self) -> bool {
+        match self {
+            Address::Unix(_) => true,
+            Address::Tcp { .. } => false,
+        }
+    }
+}
+
 // ZBox frees on Drop; resetting is `*self = Address::default()`.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum DevelopmentOption {
+pub(crate) enum DevelopmentOption {
     Development,
     Production,
     DevelopmentWithoutHmr,
 }
 
 impl DevelopmentOption {
-    fn is_hmr_enabled(self) -> bool {
+    pub(crate) fn is_hmr_enabled(self) -> bool {
         self == DevelopmentOption::Development
     }
 
@@ -165,15 +195,33 @@ impl ServerConfig {
 
         cost
     }
+
+    /// `base_uri` is formatted before the listener binds, so `bound_port` replaces a port of `0`.
+    pub(crate) fn base_url_string_for_joining(&self, bound_port: Option<u16>) -> Box<[u8]> {
+        let base = bun_core::trim(&self.base_uri, b"/");
+        let port = URL::parse(base).port;
+        if let Some(bound_port) = bound_port
+            && port == b"0"
+            && let Some([start, len]) = bun_alloc::range_of_slice_in_buffer(port, base)
+        {
+            let (start, len) = (start as usize, len as usize);
+            let mut buf: Vec<u8> = Vec::with_capacity(base.len() + 4);
+            buf.extend_from_slice(&base[..start]);
+            let _ = write!(&mut buf, "{bound_port}");
+            buf.extend_from_slice(&base[start + len..]);
+            return buf.into_boxed_slice();
+        }
+        Box::from(base)
+    }
 }
 
 // We need to be able to apply the route to multiple Apps even when there is only one RouteList.
-pub struct RouteDeclaration {
+pub(crate) struct RouteDeclaration {
     pub path: ZBox,
     pub method: RouteMethod,
 }
 
-pub enum RouteMethod {
+pub(crate) enum RouteMethod {
     Any,
     Specific(Method),
 }
@@ -199,7 +247,7 @@ impl Default for RouteDeclaration {
 }
 
 // TODO: rename to StaticRoute.Entry
-pub struct StaticRouteEntry {
+pub(crate) struct StaticRouteEntry {
     pub path: Box<[u8]>,
     pub(crate) route: AnyRoute,
     pub method: MethodOptional,
@@ -212,7 +260,8 @@ impl StaticRouteEntry {
 }
 
 impl ServerConfig {
-    fn normalize_static_routes_list(&mut self) -> Result<(), crate::Error> {
+    /// Keeps the last route of each method and path, in a deterministic order.
+    pub(crate) fn normalize_static_routes_list(&mut self) {
         fn hash(route: &StaticRouteEntry) -> u64 {
             let mut hasher = Wyhash::init(0);
             match &route.method {
@@ -254,54 +303,6 @@ impl ServerConfig {
         // sort the cloned static routes by name for determinism
         // (descending by path: `order(b, a)`).
         index_sort::sort_slice_by(list, |a, b| strings::order(&b.path, &a.path));
-
-        Ok(())
-    }
-
-    pub(crate) fn clone_for_reloading_static_routes(
-        &mut self,
-    ) -> Result<ServerConfig, crate::Error> {
-        // The sole caller is
-        // `self.config = self.config.clone_for_reloading_static_routes()?;`.
-        // Move every owning field into `that` and leave the Copy scalars in
-        // place on `self` (idle_timeout, development, reuse_port, http1/http3,
-        // etc. retained; resources gone), ensuring the assignment-drop of the
-        // residual `self` is a no-op.
-        let mut that = ServerConfig {
-            address: core::mem::take(&mut self.address),
-            idle_timeout: self.idle_timeout,
-            has_idle_timeout: self.has_idle_timeout,
-            base_uri: core::mem::take(&mut self.base_uri),
-            ssl_config: self.ssl_config.take(),
-            sni: self.sni.take(),
-            max_request_body_size: self.max_request_body_size,
-            development: self.development,
-            broadcast_console_log_from_browser_to_server_for_bake: self
-                .broadcast_console_log_from_browser_to_server_for_bake,
-            enable_chrome_devtools_automatic_workspace_folders: self
-                .enable_chrome_devtools_automatic_workspace_folders,
-            on_error: self.on_error,
-            on_request: self.on_request,
-            on_node_http_request: self.on_node_http_request,
-            is_node_http_server: self.is_node_http_server,
-            websocket: self.websocket.take(),
-            reuse_port: self.reuse_port,
-            id: core::mem::take(&mut self.id),
-            allow_hot: self.allow_hot,
-            ipv6_only: self.ipv6_only,
-            http3: self.http3,
-            http2: self.http2,
-            http1: self.http1,
-            had_routes_object: self.had_routes_object,
-            static_routes: core::mem::take(&mut self.static_routes),
-            negative_routes: core::mem::take(&mut self.negative_routes),
-            user_routes_to_build: core::mem::take(&mut self.user_routes_to_build),
-            bake: self.bake.take(),
-        };
-
-        that.normalize_static_routes_list()?;
-
-        Ok(that)
     }
 
     pub(crate) fn append_static_route(
@@ -309,20 +310,19 @@ impl ServerConfig {
         path: &[u8],
         route: AnyRoute,
         method: MethodOptional,
-    ) -> Result<(), crate::Error> {
+    ) {
         self.static_routes.push(StaticRouteEntry {
             path: Box::<[u8]>::from(path),
             route,
             method,
         });
-        Ok(())
     }
 }
 
-pub(crate) fn apply_static_route<const SSL: bool, T: StaticRouteLike>(
+pub(crate) fn apply_static_route<T: StaticRouteLike, A: StaticRouteApp>(
     server: AnyServer,
-    app: &mut uws::NewApp<SSL>,
-    entry: ThisPtr<T>,
+    app: &mut A,
+    entry: &RefPtr<T>,
     path: &[u8],
     method: http_method::Optional,
     path_has_user_head_route: bool,
@@ -333,16 +333,16 @@ pub(crate) fn apply_static_route<const SSL: bool, T: StaticRouteLike>(
     // RFC 9110 section 9.3.2) or HEAD itself, and never displace an explicit HEAD
     // handler route: uWS keeps the last registration for the same method and path.
     if !path_has_user_head_route && serves_head(&method) {
-        app.method_this(Method::HEAD, path, T::on_head_request, entry);
+        app.method_ref(Method::HEAD, path, T::on_head_request, entry);
     }
     match method {
         http_method::Optional::Any => {
-            app.any_this(path, T::on_request, entry);
+            app.any_ref(path, T::on_request, entry);
         }
         http_method::Optional::Method(m) => {
             let mut iter = m.iter();
             while let Some(method_) = iter.next() {
-                app.method_this(method_, path, T::on_request, entry);
+                app.method_ref(method_, path, T::on_request, entry);
             }
         }
     }
@@ -358,83 +358,63 @@ fn serves_head(method: &http_method::Optional) -> bool {
     }
 }
 
-/// The route-registration surface shared by `uws::h2::App` and
-/// `uws::h3::App`; both hand the handler type-erased `AnyRequest`/`AnyResponse`.
-pub(crate) trait MuxApp {
-    fn method_this<U: 'static, H>(&mut self, m: Method, p: &[u8], h: H, this: ThisPtr<U>)
+/// The route registration the HTTP/1, HTTP/2 and HTTP/3 apps share. Each hands the handler an `AnyRequest` and an `AnyResponse`.
+pub(crate) trait StaticRouteApp {
+    fn method_ref<U, H>(&mut self, m: Method, p: &[u8], h: H, owner: &RefPtr<U>)
     where
-        H: Fn(ThisPtr<U>, uws::AnyRequest, uws::AnyResponse) + Copy + 'static;
-    fn any_this<U: 'static, H>(&mut self, p: &[u8], h: H, this: ThisPtr<U>)
+        U: AnyRefCounted + 'static,
+        H: Fn(RefPtr<U>, uws::AnyRequest, uws::AnyResponse) + Copy + 'static;
+    fn any_ref<U, H>(&mut self, p: &[u8], h: H, owner: &RefPtr<U>)
     where
-        H: Fn(ThisPtr<U>, uws::AnyRequest, uws::AnyResponse) + Copy + 'static;
+        U: AnyRefCounted + 'static,
+        H: Fn(RefPtr<U>, uws::AnyRequest, uws::AnyResponse) + Copy + 'static;
 }
 
-macro_rules! impl_mux_app {
-    ($app:ty) => {
-        impl MuxApp for $app {
+macro_rules! impl_static_route_app {
+    ([$($generics:tt)*] $app:ty) => {
+        impl<$($generics)*> StaticRouteApp for $app {
             #[inline]
-            fn method_this<U: 'static, H>(&mut self, m: Method, p: &[u8], h: H, this: ThisPtr<U>)
+            fn method_ref<U, H>(&mut self, m: Method, p: &[u8], h: H, owner: &RefPtr<U>)
             where
-                H: Fn(ThisPtr<U>, uws::AnyRequest, uws::AnyResponse) + Copy + 'static,
+                U: AnyRefCounted + 'static,
+                H: Fn(RefPtr<U>, uws::AnyRequest, uws::AnyResponse) + Copy + 'static,
             {
-                <$app>::method_this(self, m, p, h, this)
+                <$app>::method_ref(self, m, p, h, owner)
             }
             #[inline]
-            fn any_this<U: 'static, H>(&mut self, p: &[u8], h: H, this: ThisPtr<U>)
+            fn any_ref<U, H>(&mut self, p: &[u8], h: H, owner: &RefPtr<U>)
             where
-                H: Fn(ThisPtr<U>, uws::AnyRequest, uws::AnyResponse) + Copy + 'static,
+                U: AnyRefCounted + 'static,
+                H: Fn(RefPtr<U>, uws::AnyRequest, uws::AnyResponse) + Copy + 'static,
             {
-                <$app>::any_this(self, p, h, this)
+                <$app>::any_ref(self, p, h, owner)
             }
         }
     };
 }
-impl_mux_app!(uws::h2::App);
-impl_mux_app!(uws::h3::App);
+impl_static_route_app!([const SSL: bool] uws::NewApp<SSL>);
+impl_static_route_app!([] uws::h2::App);
+impl_static_route_app!([] uws::h3::App);
 
-pub(crate) fn apply_static_route_mux<T: StaticRouteLike, A: MuxApp>(
-    server: AnyServer,
-    app: &mut A,
-    entry: ThisPtr<T>,
-    path: &[u8],
-    method: http_method::Optional,
-    path_has_user_head_route: bool,
-) {
-    entry.set_server(server);
-
-    if !path_has_user_head_route && serves_head(&method) {
-        app.method_this(Method::HEAD, path, T::on_head_request, entry);
-    }
-    match method {
-        http_method::Optional::Any => app.any_this(path, T::on_request, entry),
-        http_method::Optional::Method(m) => {
-            let mut iter = m.iter();
-            while let Some(method_) = iter.next() {
-                app.method_this(method_, path, T::on_request, entry);
-            }
-        }
-    }
-}
-
-/// Per-route trait that `apply_static_route{,_mux}` monomorphizes over
+/// Per-route trait that `apply_static_route` monomorphizes over
 /// (`StaticRoute`/`FileRoute`/`DirectoryRoute`/`HTMLBundle.Route`). The route
 /// is the uWS route userdata; the route table holds a ref on it for as long as
 /// it is registered.
-pub(crate) trait StaticRouteLike: Sized + 'static {
+pub(crate) trait StaticRouteLike: AnyRefCounted + 'static {
     fn set_server(&self, server: AnyServer);
-    fn on_request(this: ThisPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse);
-    fn on_head_request(this: ThisPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse);
+    fn on_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse);
+    fn on_head_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse);
 }
 
 impl StaticRouteLike for super::StaticRoute {
     fn set_server(&self, server: AnyServer) {
         self.server.set(Some(server));
     }
-    fn on_request(this: ThisPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
-        Self::on_request(this, req, resp)
+    fn on_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_request(self, req, resp)
     }
-    fn on_head_request(this: ThisPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
-        Self::on_head_request(this, req, resp)
+    fn on_head_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_head_request(self, req, resp)
     }
 }
 
@@ -442,11 +422,11 @@ impl StaticRouteLike for super::FileRoute {
     fn set_server(&self, server: AnyServer) {
         self.set_server(Some(server));
     }
-    fn on_request(this: ThisPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
-        Self::on_request(this, req, resp)
+    fn on_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_request(self, req, resp)
     }
-    fn on_head_request(this: ThisPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
-        Self::on_head_request(this, req, resp)
+    fn on_head_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_head_request(self, req, resp)
     }
 }
 
@@ -454,11 +434,11 @@ impl StaticRouteLike for super::DirectoryRoute {
     fn set_server(&self, server: AnyServer) {
         self.set_server(Some(server));
     }
-    fn on_request(this: ThisPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
-        Self::on_request(this, req, resp)
+    fn on_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_request(self, req, resp)
     }
-    fn on_head_request(this: ThisPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
-        Self::on_head_request(this, req, resp)
+    fn on_head_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_head_request(self, req, resp)
     }
 }
 
@@ -466,11 +446,11 @@ impl StaticRouteLike for super::html_bundle::Route {
     fn set_server(&self, server: AnyServer) {
         self.server.set(Some(server));
     }
-    fn on_request(this: ThisPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
-        Self::on_request(this, req, resp)
+    fn on_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_request(self, req, resp)
     }
-    fn on_head_request(this: ThisPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
-        Self::on_head_request(this, req, resp)
+    fn on_head_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_head_request(self, req, resp)
     }
 }
 
@@ -479,6 +459,10 @@ impl ServerConfig {
         let mut arraylist: Vec<u8> = Vec::new();
 
         let _ = arraylist.write_all(b"[http]-");
+        if let Some(fd) = self.listen_fd {
+            let _ = write!(&mut arraylist, "fd:{fd}");
+            return arraylist;
+        }
         match &self.address {
             Address::Tcp { port, hostname } => {
                 if let Some(host) = hostname {
@@ -524,14 +508,12 @@ fn validate_route_name(global: &JSGlobalObject, path: &[u8]) -> JsResult<()> {
 
     // For now, we don't support params that start with a number.
     // Mostly because it makes the params object more complicated to implement and it's easier to cut scope this way for now.
-    let mut remaining = path;
     let mut duped_route_names: StringHashMap<()> = StringHashMap::new();
-    while let Some(index) = strings::index_of_char(remaining, b':') {
-        remaining = &remaining[(index + 1) as usize..];
-        let end = strings::index_of_char(remaining, b'/')
-            .map(|i| i as usize)
-            .unwrap_or(remaining.len());
-        let route_name = &remaining[..end];
+    for segment in strings::split(&path[1..], b"/") {
+        // uWS::HttpRouter only captures a segment that starts with ':'.
+        let Some(route_name) = segment.strip_prefix(b":") else {
+            continue;
+        };
         if !route_name.is_empty() && route_name[0].is_ascii_digit() {
             return Err(global.throw_todo(
                 b"Route parameter names cannot start with a number.\n\n\
@@ -546,10 +528,24 @@ fn validate_route_name(global: &JSGlobalObject, path: &[u8]) -> JsResult<()> {
                   If you run into this, please file an issue and we will add support for it.",
             ));
         }
-
-        remaining = &remaining[end..];
     }
     Ok(())
+}
+
+/// Returns true if JavaScript set `process.env.NODE_ENV` or `BUN_ENV` to "production". `env_loader()` only has the values from startup.
+fn process_env_is_production(global: &JSGlobalObject) -> JsResult<bool> {
+    let Some(process_env) = global.process_env_if_created() else {
+        return Ok(false);
+    };
+    for key in ["NODE_ENV", "BUN_ENV"] {
+        if let Some(value) = process_env.get(global, key)?
+            && value.is_string()
+            && value.to_js_string_view(global)?.eq_ascii(b"production")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn get_routes_object(global: &JSGlobalObject, arg: JSValue) -> JsResult<Option<JSValue>> {
@@ -565,61 +561,118 @@ fn get_routes_object(global: &JSGlobalObject, arg: JSValue) -> JsResult<Option<J
     Ok(None)
 }
 
-/// Bridge `crate::bake::FileSystemRouterType` (Cow-backed, populated by
-/// `server_body::AnyRoute::from_js`) into `bake_body::FileSystemRouterType`
-/// (`&'static [u8]`-backed, consumed by `Framework::auto`). The duplication is a
-/// layering wart and this conversion stands in for an arena-dupe until the two
-/// structs unify. All bytes are duped into `arena` so the resulting `&'static`
-/// slices live as long as `UserOptions.arena`.
-fn convert_file_system_router_type(
-    arena: &bun_alloc::Arena,
-    src: crate::bake::FileSystemRouterType,
-) -> crate::bake::bake_body::FileSystemRouterType {
-    use crate::bake::bake_body as bb;
-    // NOTE: `bb::arena_erase` is the single sanctioned `'bump → 'static`
-    // erasure for the `UserOptions.arena` self-referential pattern; bake_body's
-    // own `Framework::from_js` / `resolve` use it identically.
-    // TODO(refactor): thread a real `'bump` through `bb::Framework`/
-    // `bb::FileSystemRouterType` and remove this together with `arena_erase`.
-    fn dupe(arena: &bun_alloc::Arena, bytes: &[u8]) -> &'static [u8] {
-        bb::arena_erase(arena.alloc_slice_copy(bytes))
+/// `protocol://hostname[:port]/pathname`, without the protocol's default port.
+fn format_base_uri(tls: bool, hostname: &[u8], port: u16, pathname: &[u8]) -> Box<[u8]> {
+    let (protocol, default_port) = if tls { ("https", 443) } else { ("http", 80) };
+    let (open, close) = if bun_core::ip_address::is_ipv6_address(hostname) && hostname[0] != b'[' {
+        ("[", "]")
+    } else {
+        ("", "")
+    };
+    let mut buf: Vec<u8> = Vec::new();
+    let _ = write!(
+        &mut buf,
+        "{protocol}://{open}{}{close}",
+        bstr::BStr::new(hostname)
+    );
+    if port != default_port {
+        let _ = write!(&mut buf, ":{port}");
     }
-    fn dupe_slice_of(
-        arena: &bun_alloc::Arena,
-        v: &[std::borrow::Cow<'static, [u8]>],
-    ) -> &'static [&'static [u8]] {
-        let inner: Vec<&'static [u8]> = v.iter().map(|c| dupe(arena, c.as_ref())).collect();
-        bb::arena_erase(arena.alloc_slice_copy(&inner))
-    }
-
-    bb::FileSystemRouterType {
-        root: dupe(arena, src.root.as_ref()),
-        prefix: dupe(arena, src.prefix.as_ref()),
-        entry_server: dupe(arena, src.entry_server.as_ref()),
-        entry_client: src.entry_client.as_deref().map(|b| dupe(arena, b)),
-        ignore_underscores: src.ignore_underscores,
-        ignore_dirs: dupe_slice_of(arena, &src.ignore_dirs),
-        extensions: dupe_slice_of(arena, &src.extensions),
-        style: src.style,
-        allow_layouts: src.allow_layouts,
-    }
+    let _ = write!(&mut buf, "/{}", bstr::BStr::new(pathname));
+    buf.into_boxed_slice()
 }
 
 impl ServerConfig {
-    pub fn from_js(
+    /// Returns the DevServer options for HTML and framework router routes.
+    fn dev_server_options(
+        vm: &bun_jsc::virtual_machine::VirtualMachine,
+        framework: crate::bake::Framework,
+        bundler_options: crate::bake::SplitBundlerOptions,
+    ) -> crate::bake::UserOptions {
+        use bun_options_types::schema::api::DotEnvBehavior;
+
+        let mut user_options = crate::bake::UserOptions {
+            arena: bun_alloc::Arena::new(),
+            root: bun_core::ZBox::from_bytes(bun_paths::fs::FileSystem::instance().top_level_dir()),
+            framework,
+            bundler_options,
+        };
+
+        let o = &vm.transpiler.get().options.transform_options;
+
+        match o.serve_env_behavior {
+            DotEnvBehavior::prefix => {
+                user_options
+                    .bundler_options
+                    .client
+                    .env_prefix
+                    .clone_from(&o.serve_env_prefix);
+                user_options.bundler_options.client.env = DotEnvBehavior::prefix;
+            }
+            DotEnvBehavior::load_all => {
+                user_options.bundler_options.client.env = DotEnvBehavior::load_all;
+            }
+            DotEnvBehavior::disable => {
+                user_options.bundler_options.client.env = DotEnvBehavior::disable;
+            }
+            _ => {}
+        }
+
+        if let Some(define) = &o.serve_define {
+            user_options.bundler_options.client.define = define.clone();
+            user_options.bundler_options.server.define = define.clone();
+            user_options.bundler_options.ssr.define = define.clone();
+        }
+
+        user_options
+    }
+
+    /// A reload can't change the server's mode, so an HTML route gets DevServer options even if `new_config` has `development: false`.
+    pub(crate) fn take_dev_server_options_from(
+        &mut self,
+        new_config: &mut ServerConfig,
         global: &JSGlobalObject,
-        arguments: &mut bun_jsc::call_frame::ArgumentsSlice,
+    ) -> bool {
+        let has_html_route = new_config
+            .static_routes
+            .iter()
+            .any(|entry| matches!(entry.route, AnyRoute::Html(_)));
+        if !has_html_route {
+            return false;
+        }
+        self.bake = new_config.bake.take();
+        if self.bake.is_none() {
+            let framework = global
+                .bun_vm()
+                .transpiler
+                .with_mut(|t| crate::bake::Framework::auto(&mut t.resolver, Vec::new()));
+            self.bake = Some(Self::dev_server_options(
+                global.bun_vm(),
+                framework,
+                crate::bake::SplitBundlerOptions::default(),
+            ));
+        }
+        true
+    }
+
+    pub(crate) fn drop_dev_server_options(&mut self) {
+        self.bake = None;
+    }
+
+    pub(crate) fn from_js(
+        global: &JSGlobalObject,
+        arg: JSValue,
         opts: FromJSOptions,
     ) -> JsResult<ServerConfig> {
-        let vm = arguments.vm;
+        let vm = global.bun_vm();
         let env = vm.env_loader();
+        // `bun bake` sets this for its own `Bun.serve()`, with a framework or for the `.tsx` pages
+        // of the default one. Taken first: it is for this one call, even when an option throws.
+        let bake_pages = vm.bake_pages.take();
 
         let mut args = ServerConfig {
-            address: Address::Tcp {
-                port: 3000,
-                hostname: None,
-            },
-            development: if let Some(hmr) = vm.transpiler.options.transform_options.serve_hmr {
+            development: if let Some(hmr) = vm.transpiler.get().options.transform_options.serve_hmr
+            {
                 if !hmr {
                     DevelopmentOption::DevelopmentWithoutHmr
                 } else {
@@ -634,56 +687,41 @@ impl ServerConfig {
             reuse_port: env.get(b"NODE_UNIQUE_ID").is_some(),
             ..ServerConfig::default()
         };
-        let mut has_hostname = false;
+        let mut hostname: Option<ZBox> = None;
+        let mut unix: Option<ZBox> = None;
 
         if env.get(b"NODE_ENV").unwrap_or(b"") == b"production" {
             args.development = DevelopmentOption::Production;
         }
 
-        if arguments.vm.transpiler.options.production {
+        if vm.transpiler.get().options.production || process_env_is_production(global)? {
             args.development = DevelopmentOption::Production;
         }
 
         // Set tcp port from env / options
-        {
-            let port = 'brk: {
-                const PORT_ENV: [&[u8]; 3] = [b"BUN_PORT", b"PORT", b"NODE_PORT"];
+        let mut port: u16 = 'brk: {
+            const PORT_ENV: [&[u8]; 3] = [b"BUN_PORT", b"PORT", b"NODE_PORT"];
 
-                for port_env in PORT_ENV {
-                    if let Some(port) = env.get(port_env) {
-                        if let Ok(_port) = bun_core::strings::parse_int::<u16>(port, 10) {
-                            break 'brk _port;
-                        }
+            for port_env in PORT_ENV {
+                if let Some(port) = env.get(port_env) {
+                    if let Ok(_port) = bun_core::strings::parse_int::<u16>(port, 10) {
+                        break 'brk _port;
                     }
                 }
-
-                if let Some(port) = arguments.vm.transpiler.options.transform_options.port {
-                    break 'brk port;
-                }
-
-                match &args.address {
-                    Address::Tcp { port, .. } => *port,
-                    _ => unreachable!(),
-                }
-            };
-            if let Address::Tcp { port: p, .. } = &mut args.address {
-                *p = port;
             }
-        }
-        let mut port = match &args.address {
-            Address::Tcp { port, .. } => *port,
-            _ => unreachable!(),
+
+            if let Some(port) = vm.transpiler.get().options.transform_options.port {
+                break 'brk port;
+            }
+
+            3000
         };
 
-        if let Some(origin) = &arguments.vm.transpiler.options.transform_options.origin {
+        if let Some(origin) = &vm.transpiler.get().options.transform_options.origin {
             args.base_uri = Box::<[u8]>::from(origin.as_ref());
         }
 
         // NOTE: SSLConfig drops automatically when `args` drops on error path.
-
-        let Some(arg) = arguments.next() else {
-            return Err(global.throw_invalid_arguments(format_args!("Bun.serve expects an object")));
-        };
 
         if !arg.is_object() {
             return Err(global.throw_invalid_arguments(format_args!("Bun.serve expects an object")));
@@ -738,8 +776,6 @@ impl ServerConfig {
             };
             args.had_routes_object = true;
 
-            // SAFETY: `get_object()` returned Some, so the pointer is a live JSObject.
-            let static_obj: &bun_jsc::JSObject = unsafe { &*static_obj };
             let iter = JSPropertyIterator::init(
                 global,
                 static_obj,
@@ -752,18 +788,13 @@ impl ServerConfig {
             // iter drops at scope end
 
             let mut init_ctx_ = ServerInitContext {
-                // NOTE: bake owns the arena (created below and moved into
-                // `UserOptions`).
                 dedupe_html_bundle_map: Default::default(),
                 framework_router_list: Vec::new(),
-                js_string_allocations: crate::bake::StringRefList::EMPTY,
                 user_routes: &mut args.static_routes,
                 global,
+                may_start_development_server: opts.may_start_development_server,
             };
             let init_ctx = &mut init_ctx_;
-            // arena/Vec are owned locals; drop on `?` automatically. Ownership
-            // transfers to args.bake on the success path via mem::take below.
-            // (dedupe_html_bundle_map is unused on the success path; drops at scope end.)
 
             // Vec<StaticRouteEntry> drops elements (which deref route)
             // automatically on error.
@@ -931,81 +962,38 @@ impl ServerConfig {
                 });
             }
 
+            if bake_pages && !init_ctx.framework_router_list.is_empty() {
+                return Err(global.throw_invalid_arguments(format_args!(
+                    "\"bun bake\" does not support a route with \"dir\" and \"style\". Add a framework to bake.config.ts instead."
+                )));
+            }
+
             // When HTML bundles are provided, ensure DevServer options are ready
             // The presence of these options causes Bun.serve to initialize things.
-            if !init_ctx.dedupe_html_bundle_map.is_empty()
+            if (!init_ctx.dedupe_html_bundle_map.is_empty()
                 || !init_ctx.framework_router_list.is_empty()
+                || bake_pages)
+                && (!is_removed(Feature::Bundler) || !args.development.is_hmr_enabled())
             {
                 if args.development.is_hmr_enabled() {
-                    use crate::bake::bake_body as bb;
-                    use bun_options_types::schema::api::DotEnvBehavior;
-
-                    // NOTE: the arena is created here and moved into
-                    // `UserOptions` (lives until `args.bake` is dropped).
-                    let arena = bun_alloc::Arena::new();
-
-                    let root = bb::arena_dupe_z(
-                        &arena,
-                        bun_paths::fs::FileSystem::instance().top_level_dir(),
-                    );
-
-                    // Convert `crate::bake::FileSystemRouterType` (Cow-backed)
-                    // into `bake_body::FileSystemRouterType` (`&'static` slices)
-                    // by duping every string into the arena. Type
-                    // duplication; remove once the two structs unify.
-                    let router_types: Vec<bb::FileSystemRouterType> =
-                        core::mem::take(&mut init_ctx.framework_router_list)
-                            .into_iter()
-                            .map(|t| convert_file_system_router_type(&arena, t))
-                            .collect();
-
-                    // SAFETY: `bun_vm()` returns the live VM for this global;
-                    // we need `&mut Resolver` for `Framework::auto`.
-                    let resolver = &mut global.bun_vm().as_mut().transpiler.resolver;
-                    let framework = bb::Framework::auto(&arena, resolver, router_types)
-                        .map_err(|e| global.throw_error(e, "Framework::auto"))?;
-
-                    let mut user_options = crate::bake::UserOptions {
-                        arena,
-                        allocations: core::mem::replace(
-                            &mut init_ctx.js_string_allocations,
-                            crate::bake::StringRefList::EMPTY,
-                        ),
-                        root,
-                        framework,
-                        bundler_options: bb::SplitBundlerOptions::default(),
+                    let mut bundler_options = crate::bake::SplitBundlerOptions::default();
+                    let bake_framework = vm.bake_framework.get().get();
+                    let transpiler = &vm.transpiler;
+                    let framework = match bake_framework {
+                        Some(object) if bake_pages => {
+                            crate::bake::Framework::from_js(object, global, &mut bundler_options)?
+                        }
+                        _ if bake_pages => transpiler
+                            .with_mut(|t| crate::bake::Framework::bake_pages(&mut t.resolver)),
+                        _ => transpiler.with_mut(|t| {
+                            crate::bake::Framework::auto(
+                                &mut t.resolver,
+                                core::mem::take(&mut init_ctx.framework_router_list),
+                            )
+                        }),
                     };
 
-                    let o = &vm.transpiler.options.transform_options;
-
-                    match o.serve_env_behavior {
-                        DotEnvBehavior::prefix => {
-                            // NOTE: `serve_env_prefix` is `Option<Box<[u8]>>`
-                            // owned by the long-lived `transform_options`; dupe
-                            // into the arena so the `&'static [u8]` field is
-                            // backed by `UserOptions.arena`.
-                            user_options.bundler_options.client.env_prefix = o
-                                .serve_env_prefix
-                                .as_deref()
-                                .map(|p| bb::arena_dupe_z(&user_options.arena, p).as_bytes());
-                            user_options.bundler_options.client.env = DotEnvBehavior::prefix;
-                        }
-                        DotEnvBehavior::load_all => {
-                            user_options.bundler_options.client.env = DotEnvBehavior::load_all;
-                        }
-                        DotEnvBehavior::disable => {
-                            user_options.bundler_options.client.env = DotEnvBehavior::disable;
-                        }
-                        _ => {}
-                    }
-
-                    if let Some(define) = &o.serve_define {
-                        user_options.bundler_options.client.define = define.clone();
-                        user_options.bundler_options.server.define = define.clone();
-                        user_options.bundler_options.ssr.define = define.clone();
-                    }
-
-                    args.bake = Some(user_options);
+                    args.bake = Some(Self::dev_server_options(vm, framework, bundler_options));
                 } else {
                     if !init_ctx.framework_router_list.is_empty() {
                         return Err(global.throw_invalid_arguments(format_args!(
@@ -1043,12 +1031,10 @@ impl ServerConfig {
         };
         if let Some(websocket_object) = websocket_object {
             if !websocket_object.is_object() {
-                // ssl_config drops with args
                 return Err(global
                     .throw_invalid_arguments(format_args!("Expected websocket to be an object")));
             }
 
-            // `ssl_config` drops with args on error.
             args.websocket = Some(super::web_socket_server_context::on_create(
                 global,
                 websocket_object,
@@ -1078,11 +1064,7 @@ impl ServerConfig {
                     },
                 ));
             }
-            let p = number as u16;
-            if let Address::Tcp { port: tp, .. } = &mut args.address {
-                *tp = p;
-            }
-            port = p;
+            port = number as u16;
         }
 
         if let Some(base_uri) = arg.get_truthy(global, "baseURI")? {
@@ -1104,24 +1086,20 @@ impl ServerConfig {
             if !host_str.slice().is_empty() {
                 // Does not reject interior
                 // NUL; the C `bind()` consumer will simply truncate at it.
-                let hostname = ZBox::from_bytes(host_str.slice());
-                if let Address::Tcp { hostname: h, .. } = &mut args.address {
-                    *h = Some(hostname);
-                }
-                has_hostname = true;
+                hostname = Some(ZBox::from_bytes(host_str.slice()));
             }
         }
 
-        if let Some(unix) = arg.get_stringish(global, "unix")? {
-            let unix_str = unix.to_utf8();
+        if let Some(unix_value) = arg.get_stringish(global, "unix")? {
+            let unix_str = unix_value.to_utf8();
             if !unix_str.slice().is_empty() {
-                if has_hostname {
+                if hostname.is_some() {
                     return Err(global.throw_invalid_arguments(format_args!(
                         "Cannot specify both hostname and unix",
                     )));
                 }
 
-                args.address = Address::Unix(bun_core::ZBox::from_bytes(unix_str.slice()));
+                unix = Some(ZBox::from_bytes(unix_str.slice()));
             }
         }
 
@@ -1144,6 +1122,19 @@ impl ServerConfig {
                     if !bun_core::FeatureFlags::bake() {
                         break 'brk;
                     }
+                    if is_removed(Feature::Bundler) {
+                        return Err(global.throw_invalid_arguments(format_args!(
+                            "app: the bundler and the dev server were removed by --trim because your code never calls Bun.build or imports an HTML file"
+                        )));
+                    }
+                    // The compiler counts on this option only where the object that is passed was written with it.
+                    if bun_jsc::compiled_program::compiled_program().is_some_and(|program| {
+                        !bun_jsc::compiled_program::admits_unknown_javascript(program)
+                    }) {
+                        return Err(global.throw_invalid_arguments(format_args!(
+                            "app: this executable only runs code that was compiled into it, and the build didn't see your code pass this option. Write it in the object that Bun.serve() is called with"
+                        )));
+                    }
                     if args.bake.is_some() {
                         // "app" is likely to be removed in favor of the HTML loader.
                         return Err(global.throw_invalid_arguments(format_args!(
@@ -1162,25 +1153,12 @@ impl ServerConfig {
             }
         }
 
-        if let Some(dev) = arg.get(global, "reusePort")? {
-            args.reuse_port = dev.to_boolean();
-        }
-
-        if let Some(dev) = arg.get(global, "ipv6Only")? {
-            args.ipv6_only = dev.to_boolean();
-        }
-
-        if let Some(v) = arg.get(global, "http3")? {
-            args.http3 = v.to_boolean();
-        }
-
-        if let Some(v) = arg.get(global, "http2")? {
-            args.http2 = v.to_boolean();
-        }
-
-        if let Some(v) = arg.get(global, "http1")? {
-            args.http1 = v.to_boolean();
-        }
+        let switches = ServeSwitches::from_js(global, arg)?;
+        args.reuse_port = switches.reuse_port.unwrap_or(args.reuse_port);
+        args.ipv6_only = switches.ipv6_only;
+        args.http3 = switches.http3;
+        args.http2 = switches.http2;
+        args.http1 = switches.http1;
 
         if let Some(max_request_body_size) = arg.get_truthy(global, "maxRequestBodySize")? {
             if max_request_body_size.is_number() {
@@ -1196,7 +1174,7 @@ impl ServerConfig {
                 );
             }
             // Raw value — async-context wrapping is deferred to the slot-write
-            // site (`serve_with!` / `on_reload_from_zig`) so the wrapped fn is
+            // site (`serve_with!` / `apply_reload`) so the wrapped fn is
             // rooted by the wrapper's WriteBarrier slot the moment it exists.
             args.on_error = on_error;
         }
@@ -1209,6 +1187,8 @@ impl ServerConfig {
             }
             args.on_node_http_request = on_request_;
             args.is_node_http_server = true;
+
+            args.listen_fd = NodeHTTPServeOptions::from_js(global, arg)?.fd;
         }
 
         if let Some(on_request_) = arg.get_truthy(global, "fetch")? {
@@ -1222,7 +1202,6 @@ impl ServerConfig {
             && (args.static_routes.len() + args.user_routes_to_build.len()) == 0
             && !opts.previous_fetch
             && !(opts.previous_routes && !args.had_routes_object)
-            && opts.is_fetch_required
         {
             return Err(global.throw_invalid_arguments(format_args!(
                 "Bun.serve() needs either:\n\n\
@@ -1240,53 +1219,53 @@ impl ServerConfig {
             )));
         }
 
-        if let Some(tls) = arg.get_truthy(global, "tls")? {
-            if tls.is_falsey() {
-                args.ssl_config = None;
-            } else if tls.js_type().is_array() {
+        let from_options = |default: SSLConfig| ServerTls::Options {
+            default: Box::new(default),
+            server_names: Vec::new(),
+        };
+        if let Some(tls) = arg
+            .get_truthy(global, "tls")?
+            .filter(|tls| !tls.is_falsey())
+        {
+            if tls.js_type().is_array() {
                 let mut value_iter = tls.array_iterator(global)?;
-                if value_iter.len == 0 {
-                    // Empty TLS array means no TLS - this is valid
-                } else {
-                    while let Some(item) = value_iter.next()? {
-                        let Some(ssl_config) = SSLConfig::from_js(vm, global, item)? else {
-                            // Backwards-compatibility; we ignored empty tls objects.
-                            continue;
-                        };
-
-                        if args.ssl_config.is_none() {
-                            args.ssl_config = Some(ssl_config);
-                        } else {
-                            if ssl_config.server_name_bytes().unwrap_or(b"").is_empty() {
-                                drop(ssl_config);
-                                return Err(global.throw_invalid_arguments(format_args!(
-                                    "SNI tls object must have a serverName",
-                                )));
-                            }
-                            if args.sni.is_none() {
-                                args.sni = Some(Vec::with_capacity((value_iter.len - 1) as usize));
-                            }
-
-                            args.sni.as_mut().unwrap().push(ssl_config);
-                        }
+                while let Some(item) = value_iter.next()? {
+                    let Some(ssl_config) = ParsedTls::from_js(vm, global, item, true)?.or_none()
+                    else {
+                        // Backwards-compatibility; we ignored empty tls objects.
+                        continue;
+                    };
+                    let ServerTls::Options { server_names, .. } = &mut args.tls else {
+                        args.tls = from_options(ssl_config);
+                        continue;
+                    };
+                    if ssl_config.server_name_bytes().unwrap_or(b"").is_empty() {
+                        return Err(global.throw_invalid_arguments(format_args!(
+                            "SNI tls object must have a serverName",
+                        )));
                     }
+                    server_names.push(ssl_config);
                 }
-            } else {
-                if let Some(ssl_config) = SSLConfig::from_js(vm, global, tls)? {
-                    args.ssl_config = Some(ssl_config);
-                }
+            } else if args.is_node_http_server
+                && let Some(ctx) = SecureContext::ctx_from_options(global, tls)?
+            {
+                // Only node:http passes a `secureContext`, so no other server reads the key.
+                args.tls = ServerTls::Context(ctx);
+            } else if let Some(ssl_config) = ParsedTls::from_js(vm, global, tls, true)?.or_none() {
+                args.tls = from_options(ssl_config);
             }
         }
 
         // @compatibility Bun v0.x - v0.2.1
         // this used to be top-level, now it's "tls" object
-        if args.ssl_config.is_none() {
-            if let Some(ssl_config) = SSLConfig::from_js(vm, global, arg)? {
-                args.ssl_config = Some(ssl_config);
+        if !args.tls.is_on() {
+            if let Some(ssl_config) = ParsedTls::from_js(vm, global, arg, true)?.or_none() {
+                args.tls = from_options(ssl_config);
             }
         }
 
-        if args.http3 && args.ssl_config.is_none() {
+        // QUIC builds its own contexts from the options.
+        if args.http3 && !matches!(args.tls, ServerTls::Options { .. }) {
             return Err(
                 global.throw_invalid_arguments(format_args!("HTTP/3 requires 'tls' to be set"))
             );
@@ -1296,7 +1275,12 @@ impl ServerConfig {
                 "Cannot disable http1 without enabling http2 or http3"
             )));
         }
-        if !args.http1 && !args.http2 && matches!(args.address, Address::Unix(_)) {
+        args.address = match unix {
+            Some(path) => Address::Unix(path),
+            None => Address::Tcp { port, hostname },
+        };
+
+        if !args.http1 && !args.http2 && args.address.is_unix() {
             return Err(global.throw_invalid_arguments(format_args!(
                 "Cannot disable http1 with a unix socket — HTTP/3 over AF_UNIX is not supported",
             )));
@@ -1315,128 +1299,24 @@ impl ServerConfig {
             if !strings::is_all_ascii(&args.base_uri) {
                 args.base_uri = Box::default();
                 return Err(global.throw_invalid_arguments(format_args!(
-                    "Unicode baseURI must already be encoded for now.\nnew URL(baseuRI).toString() should do the trick.",
+                    "Unicode baseURI must already be encoded for now.\nnew URL(baseURI).toString() should do the trick.",
                 )));
             }
 
             if base_url.protocol.is_empty() {
-                let protocol: &[u8] = if args.ssl_config.is_some() {
-                    b"https"
-                } else {
-                    b"http"
-                };
-                let hostname = base_url.hostname;
-                let needs_brackets: bool =
-                    bun_core::ip_address::is_ipv6_address(hostname) && hostname[0] != b'[';
                 let pathname = strings::trim_leading_char(base_url.pathname, b'/');
-                let mut buf: Vec<u8> = Vec::new();
-                if needs_brackets {
-                    if (port == 80 && args.ssl_config.is_none())
-                        || (port == 443 && args.ssl_config.is_some())
-                    {
-                        let _ = write!(
-                            &mut buf,
-                            "{}://[{}]/{}",
-                            bstr::BStr::new(protocol),
-                            bstr::BStr::new(hostname),
-                            bstr::BStr::new(pathname)
-                        );
-                    } else {
-                        let _ = write!(
-                            &mut buf,
-                            "{}://[{}]:{}/{}",
-                            bstr::BStr::new(protocol),
-                            bstr::BStr::new(hostname),
-                            port,
-                            bstr::BStr::new(pathname)
-                        );
-                    }
-                } else {
-                    if (port == 80 && args.ssl_config.is_none())
-                        || (port == 443 && args.ssl_config.is_some())
-                    {
-                        let _ = write!(
-                            &mut buf,
-                            "{}://{}/{}",
-                            bstr::BStr::new(protocol),
-                            bstr::BStr::new(hostname),
-                            bstr::BStr::new(pathname)
-                        );
-                    } else {
-                        let _ = write!(
-                            &mut buf,
-                            "{}://{}:{}/{}",
-                            bstr::BStr::new(protocol),
-                            bstr::BStr::new(hostname),
-                            port,
-                            bstr::BStr::new(pathname)
-                        );
-                    }
-                }
-                // `base_url` (and so `hostname`/`pathname`) borrow into the
-                // original allocation; drop the borrow before reassigning.
-                drop(base_url);
-                args.base_uri = buf.into_boxed_slice();
+                args.base_uri =
+                    format_base_uri(args.tls.is_on(), base_url.hostname, port, pathname);
             }
         } else {
-            let hostname: &[u8] = if has_hostname {
-                match &args.address {
-                    Address::Tcp { hostname, .. } => hostname.as_ref().unwrap().as_bytes(),
-                    _ => unreachable!(),
-                }
-            } else {
-                b"0.0.0.0"
+            let hostname: &[u8] = match &args.address {
+                Address::Tcp {
+                    hostname: Some(hostname),
+                    ..
+                } => hostname.as_bytes(),
+                Address::Tcp { hostname: None, .. } | Address::Unix(_) => b"0.0.0.0",
             };
-
-            let needs_brackets: bool =
-                bun_core::ip_address::is_ipv6_address(hostname) && hostname[0] != b'[';
-
-            let protocol: &[u8] = if args.ssl_config.is_some() {
-                b"https"
-            } else {
-                b"http"
-            };
-            let mut buf: Vec<u8> = Vec::new();
-            if needs_brackets {
-                if (port == 80 && args.ssl_config.is_none())
-                    || (port == 443 && args.ssl_config.is_some())
-                {
-                    let _ = write!(
-                        &mut buf,
-                        "{}://[{}]/",
-                        bstr::BStr::new(protocol),
-                        bstr::BStr::new(hostname)
-                    );
-                } else {
-                    let _ = write!(
-                        &mut buf,
-                        "{}://[{}]:{}/",
-                        bstr::BStr::new(protocol),
-                        bstr::BStr::new(hostname),
-                        port
-                    );
-                }
-            } else {
-                if (port == 80 && args.ssl_config.is_none())
-                    || (port == 443 && args.ssl_config.is_some())
-                {
-                    let _ = write!(
-                        &mut buf,
-                        "{}://{}/",
-                        bstr::BStr::new(protocol),
-                        bstr::BStr::new(hostname)
-                    );
-                } else {
-                    let _ = write!(
-                        &mut buf,
-                        "{}://{}:{}/",
-                        bstr::BStr::new(protocol),
-                        bstr::BStr::new(hostname),
-                        port
-                    );
-                }
-            }
-            args.base_uri = buf.into_boxed_slice();
+            args.base_uri = format_base_uri(args.tls.is_on(), hostname, port, b"");
 
             if !strings::is_all_ascii(hostname) {
                 args.base_uri = Box::default();
@@ -1473,11 +1353,11 @@ impl ServerConfig {
 }
 
 #[derive(Clone, Copy)]
-pub struct FromJSOptions {
+pub(crate) struct FromJSOptions {
     pub(crate) allow_bake_config: bool,
-    pub(crate) is_fetch_required: bool,
+    pub(crate) may_start_development_server: bool,
     /// What the running server keeps answering with when a `reload()` config
-    /// names no handler, as `on_reload_from_zig` applies it: `fetch` stays
+    /// names no handler, as `apply_reload` applies it: `fetch` stays
     /// unless the new config replaces it, and callback routes stay as long as
     /// the new config has no `routes` object at all (`routes: {}` replaces
     /// them). Static routes and the node:http handler are replaced on every
@@ -1486,7 +1366,7 @@ pub struct FromJSOptions {
     pub(crate) previous_routes: bool,
 }
 
-pub struct UserRouteBuilder {
+pub(crate) struct UserRouteBuilder {
     pub(crate) route: RouteDeclaration,
     pub callback: Strong, // jsc.Strong.Optional
 }

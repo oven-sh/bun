@@ -1,6 +1,6 @@
 //! The process entry point. `bun_runtime` is built as a staticlib
 //! (`cargo build -p bun_runtime`, emitted from `scripts/build/rust.ts`) and
-//! linked into the final `bun-debug` executable by ninja's link step.
+//! linked into the final `bun-debug` executable by the build's link step.
 //! The clang++ driver supplies the
 //! C runtime startup (`_start` → `main`); `main` below is the process entry.
 //!
@@ -30,7 +30,7 @@
 //! their translation unit's `.text` instead of interleaving with the
 //! startup chain.
 
-use core::ffi::{c_char, c_int};
+use core::ffi::c_int;
 
 mod c_abi_exports;
 
@@ -38,19 +38,15 @@ mod c_abi_exports;
 // (`sys_epoll_pwait2`, …) reach the linker.
 use bun_platform as _;
 
+// Likewise, for the allocator, for ICU and for what its hook calls.
+use bun_global_allocator as _;
+use bun_icu as _;
+use bun_icu_data as _;
+
+use bun_core::CStrRef;
 use bun_core::Global;
 use bun_core::StackCheck;
 use bun_core::output;
-
-/// mimalloc as the process allocator.
-#[cfg(not(bun_asan))]
-#[global_allocator]
-static ALLOC: bun_alloc::Mimalloc = bun_alloc::Mimalloc;
-
-/// Under ASAN, use the system allocator so the interceptor sees every allocation.
-#[cfg(bun_asan)]
-#[global_allocator]
-static ALLOC: std::alloc::System = std::alloc::System;
 
 /// ASAN runtime options override. Lives in the binary crate so it is a direct
 /// link input — the ASAN runtime weak-defines this symbol, and an rlib/archive
@@ -121,11 +117,6 @@ pub(crate) extern "C" fn __lsan_default_suppressions() -> *const core::ffi::c_ch
         "leak:bun_runtime::node::fs_events::init_core_foundation\n",
         "leak:bun_runtime::node::fs_events::init_core_services\n",
         "leak:bun_runtime::node::fs_events::FSEventsLoop\n",
-        // Process-lifetime inspector thread. The debugger handles SIGINT and
-        // serves the WebSocket protocol up to (and during) `process.exit()`;
-        // joining it from `global_exit` would deadlock when the user is
-        // mid-breakpoint. The thread's stack/Arc are reclaimed by the OS.
-        "leak:bun_jsc::debugger::Debugger>::start_js_debugger_thread\n",
         "\0",
     )
     .as_ptr()
@@ -147,17 +138,38 @@ pub(crate) extern "C" fn __lsan_default_suppressions() -> *const core::ffi::c_ch
 /// `argv` must point to `argc` valid NUL-terminated C strings that live for
 /// the entire process — guaranteed by the C runtime that calls this symbol.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
+pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>) -> c_int {
+    // Before the first allocation. With glibc that one comes before `main`, and so does this call.
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", not(target_env = "gnu"))
+    ))]
+    {
+        unsafe extern "C" {
+            safe fn Bun__askForAddressSpaceToStart();
+        }
+        Bun__askForAddressSpaceToStart();
+    }
+
+    #[cfg(windows)]
+    bun_sys::windows::configure_error_handling();
+
     // 0. Capture argv FIRST — before the crash handler, whose panic path
     //    dumps the command line via `bun_core::argv()`.
     //    SAFETY: `argc`/`argv` come from the C runtime; the argv block lives
     //    for the entire process.
     unsafe { bun_core::init_argv(argc, argv) };
 
+    // Everything below calls into simdutf, including the crash handler.
+    if !bun_simdutf_sys::simdutf::has_any_implementation() {
+        unsafe extern "C" {
+            safe fn bun_abort_missing_simd() -> !;
+        }
+        bun_abort_missing_simd();
+    }
+
     // 1. Crash handler first so anything below gets a usable trace.
     bun_crash_handler::init();
-
-    use_mimalloc_in_dependencies();
 
     // SIGPIPE/SIGXFSZ → SIG_IGN.
     // SAFETY: `SIGPIPE`/`SIGXFSZ` are valid signal numbers and `SIG_IGN` is a
@@ -176,17 +188,21 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) ->
         // `bun.handleOom(convertEnvToWTF8())` — converts the OS UTF-16 env
         // block to WTF-8 and publishes it via `bun_core::os::set_environ()`.
         // Without this, `Bun.env`/`process.env` see only `.env`-file vars.
-        bun_core::handle_oom(bun_sys::windows::env::convert_env_to_wtf8());
+        // SAFETY: no thread has been spawned yet.
+        bun_core::handle_oom(unsafe { bun_sys::windows::env::convert_env_to_wtf8() });
     }
 
     // 2/3. Allocator is static above; argv was captured at step 0; start_time
     //      is lazy in `bun_core::start_time()`.
 
-    // 4. Stdio + Output sink. `bun_core::OutputSink[Sys]` is link-time provided
+    // 4. Stdio. `bun_core::__bun_sys_*` is link-time provided
     //    by `bun_sys`; `stdio::init()` calls C's `bun_initialize_process()` and
     //    wires stdout/stderr `Source`s.
     output::stdio::init();
     let _flush = output::flush_guard();
+    // After stdio::init, which opens any missing standard handle.
+    #[cfg(windows)]
+    bun_sys::windows::disable_stdio_inheritance();
     // After stdio::init (fd 0 is open even if we were exec'd with it closed), before any thread.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pregrow_fd_table();
@@ -207,43 +223,5 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) ->
 /// so grow it to 1024 now. Fails with EINVAL (and does nothing) past RLIMIT_NOFILE.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn pregrow_fd_table() {
-    if let Ok(fd) = bun_sys::dup_at_least(bun_sys::Fd::stdin(), 1023) {
-        let _ = bun_sys::close(fd);
-    }
-}
-
-/// Point the bundled C/C++ dependencies that have an allocator hook at
-/// mimalloc, so the whole process shares one allocator (and, on Windows, one
-/// policy for transient commit-limit failures instead of the UCRT heap's
-/// immediate NULL). Runs first thing in `main()`: these hooks only swap
-/// function pointers, so nothing may have allocated through the library yet.
-///
-/// The two dependencies not switched here:
-/// - c-ares: `ares_library_init_mem(.., mi_malloc, mi_free, mi_realloc)` in
-///   `bun_cares_sys`, because it is part of the (lazy) library init.
-/// - BoringSSL: link-time `OPENSSL_memory_alloc/free/get_size` and
-///   `OPENSSL_system_malloc/realloc/free` definitions in `bun_boringssl`
-///   (`BORINGSSL_REQUIRE_MEMORY_HOOKS`, off under ASAN).
-fn use_mimalloc_in_dependencies() {
-    // ICU: `u_setMemoryFunctions` (bun_icu_malloc.cpp; no-op under ASAN and
-    // on macOS, where ICU is the system libicucore).
-    unsafe extern "C" {
-        safe fn Bun__useMimallocForICU();
-    }
-    Bun__useMimallocForICU();
-
-    // libuv (only linked on Windows). Must precede the first uv call. Left on
-    // the CRT heap under ASAN like ICU and BoringSSL, so the sanitizer sees
-    // its allocations too (the global allocator is `System` there as well).
-    // SAFETY: mimalloc fns match the libuv allocator signatures; called
-    // exactly once before any uv handle is created.
-    #[cfg(all(windows, not(bun_asan)))]
-    unsafe {
-        let _ = bun_sys::windows::libuv::uv_replace_allocator(
-            Some(bun_alloc::mimalloc::mi_malloc),
-            Some(bun_alloc::mimalloc::mi_realloc),
-            Some(bun_alloc::mimalloc::mi_calloc),
-            Some(bun_alloc::mimalloc::mi_free),
-        );
-    }
+    let _ = bun_sys::dup_at_least(bun_sys::Fd::stdin(), 1023).map(bun_sys::CloseOnDrop::new);
 }

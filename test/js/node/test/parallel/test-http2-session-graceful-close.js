@@ -31,13 +31,12 @@ server.listen(0, common.mustCall(function() {
     request.on('response', common.mustCall(function(headers) {
       assert.strictEqual(headers[':status'], 200);
     }, 1));
-    request.on('end', common.mustCall(function() {
-      client.close();
-    }));
+    request.on('end', common.mustCall());
     request.end();
     request.resume();
   }));
-  client.on('goaway', common.mustCallAtLeast(1));
+  // Bun: upstream closes on 'end', which can be before the GOAWAY frame has arrived.
+  client.on('goaway', common.mustCallAtLeast(() => client.close(), 1));
 }));
 
 server.once('request', common.mustCall(function(request, response) {

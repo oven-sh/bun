@@ -57,9 +57,23 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/JSBuffer.cpp",
   "src/jsc/bindings/napi.cpp",
   "src/jsc/bindings/webcore/SerializedScriptValue.cpp",
+  "packages/bun-usockets/src/crypto/openssl.cpp",
+
+  // Defines malloc and operator new; nothing else belongs in that translation unit.
+  "src/jsc/bindings/MimallocOverrideDarwin.cpp",
 
   // No longer heavy; kept standalone so webcore bundle composition stays put.
   "src/jsc/bindings/webcore/HTTPParsers.cpp",
+  "src/jsc/bindings/webcore/JSWasmStreamingCompiler.cpp",
+
+  // The ahead-of-time compiler's files: standalone, so that they move no other file into another bundle.
+  "src/jsc/bindings/BunAOTCompile.cpp",
+  "src/jsc/bindings/BunAOTRuntime.cpp",
+  "src/jsc/bindings/BunCompiledEntryPoint.cpp",
+  "src/jsc/bindings/BunCompiledModules.cpp",
+  "src/jsc/bindings/BunCompilers.cpp",
+  "src/jsc/bindings/BunSignalActions.cpp",
+  "src/jsc/bindings/RemovedFeature.cpp",
 
   // Duplicates static MIME-parsing helpers from JSMIMEParams.cpp verbatim;
   // both end up in the same bundle. TODO: extract helpers to a shared header.
@@ -70,7 +84,6 @@ const noUnify: readonly string[] = [
   // on ordinary lookup at template definition time. That fails if an earlier
   // file in the bundle already parsed JSDOMConvertInterface.h /
   // JSDOMWrapperCache.h before the overload was visible.
-  "src/jsc/bindings/webcore/JSWasmStreamingCompiler.cpp",
   "src/jsc/bindings/webcore/JSDOMPromiseDeferred.cpp",
   "src/jsc/bindings/webcore/JSMessageEventCustom.cpp",
   "src/jsc/bindings/sqlite/JSSQLStatement.cpp",
@@ -109,11 +122,8 @@ const noUnify: readonly string[] = [
   // `fs.constants`, breaking Node.js parity and test/js/node/fs/fs.test.ts.
   "src/jsc/bindings/ProcessBindingConstants.cpp",
 
-  // Defines extern "C" replacements for platform symbols (strncasecmp,
-  // fstat64, environ, ...). On Windows an earlier sibling can leak
-  // `#define strncasecmp _strnicmp`, turning the definition here into a
-  // duplicate of the CRT's _strnicmp. Independent of the flags-override
-  // exclusion, which is linux-lto-only.
+  // Defines extern "C" replacements for platform symbols (environ, the glibc
+  // __wrap_* set) and #undefs CRT macros, which would leak into siblings.
   "src/jsc/bindings/workaround-missing-symbols.cpp",
 
   // Platform cert loaders include OS crypto headers (<wincrypt.h>,
@@ -141,6 +151,30 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/highway_json.cpp",
   // Sixth highway TU (XML structural indexer) — same reason.
   "src/jsc/bindings/highway_xml.cpp",
+  // Seventh highway TU (PNG scanline filters) — same reason.
+  "src/jsc/bindings/highway_png.cpp",
+  // Eighth highway TU (byte sets) — same reason.
+  "src/jsc/bindings/highway_byte_set.cpp",
+  // Ninth highway TU (JPEG transforms and color conversion) — same reason.
+  "src/jsc/bindings/highway_jpeg.cpp",
+  // The highway TUs of the WebP codec — same reason.
+  "src/jsc/bindings/highway_webp_decoder.cpp",
+  "src/jsc/bindings/highway_webp_encoder.cpp",
+  // The highway TU for the checksums of gzip and zlib — same reason.
+  "src/jsc/bindings/highway_checksums.cpp",
+  // The highway TUs of the Brotli encoder — same reason.
+  "src/jsc/bindings/highway_brotli.cpp",
+  // The highway TU of the DEFLATE compressor — same reason.
+  "src/jsc/bindings/highway_deflate.cpp",
+  "src/jsc/bindings/highway_brotli_quick.cpp",
+  // The highway TU of src/zlib — same reason.
+  "src/jsc/bindings/highway_zlib.cpp",
+  // The highway TUs of the zstd encoder — same reason.
+  "src/jsc/bindings/highway_zstd.cpp",
+  "src/jsc/bindings/highway_zstd_ladder.cpp",
+  "src/jsc/bindings/highway_zstd_stages.cpp",
+  // The highway TU of the DEFLATE decoders — same reason.
+  "src/jsc/bindings/highway_inflate.cpp",
   // Declares its own minimal CGRect/kCFStringEncodingUTF8/kCFNumberDoubleType
   // so it doesn't pull a CoreGraphics load command; bundled with files that
   // include the real CF headers those names become ambiguous.
@@ -161,13 +195,15 @@ const noUnifyDirs: readonly string[] = [
   // One WHATWG spec algorithm group per TU, each with file-local static
   // helpers written assuming TU isolation; a unified bundle collides them.
   "src/jsc/bindings/webcore/streams",
+  // Compiled without the PCH.
+  "packages/bun-usockets/src",
 ];
 
 /**
  * How many .cpp files per bundle. WebKit defaults to 8.
  *
  * Release (incl. release-asan): 32. Measured 701s vs 866s @ 16 vs 1532s @ 8
- * release cpp-only — frontend parsing dominates, so more dedup wins. ~70 TUs
+ * release, C/C++ objects only — frontend parsing dominates, so more dedup wins. ~70 TUs
  * still keeps CI's 16–32 cores saturated.
  *
  * Debug: 8. Local iteration cares about incremental blast radius — editing
@@ -200,8 +236,7 @@ export interface UnifiedSplit {
  *
  * `cxxSources` must be absolute paths (the glob output). Generated codegen
  * .cpp files should NOT be passed here — those are already large single TUs
- * (ZigGeneratedClasses.cpp etc.) and are added to the compile list separately
- * in bun.ts.
+ * and are added to the compile list separately in bun.ts.
  */
 export function generateUnifiedSources(cfg: Config, cxxSources: readonly string[]): UnifiedSplit {
   const outDir = resolve(cfg.buildDir, "unified");
@@ -282,7 +317,7 @@ export function generateUnifiedSources(cfg: Config, cxxSources: readonly string[
   }
 
   // Prune stale bundles from previous configures (e.g. a directory shrank
-  // from 3 bundles to 1). They're not in the ninja graph so they wouldn't be
+  // from 3 bundles to 1). They're not in the graph so they wouldn't be
   // built, but leaving them confuses grep/clangd indexing.
   const live = new Set(unified.map(p => basename(p)));
   for (const f of readdirSync(outDir)) {

@@ -1,20 +1,24 @@
 import assert from "assert";
-import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import {
   bunEnv,
   bunExe,
   bunRun,
+  expectRssDeltaBelow,
   isASAN,
   isDebug,
-  isMacOS,
+  isLinux,
   isWindows,
+  MAX_PATH_BYTES,
+  substDrive,
   tempDir,
   tempDirWithFiles,
   tempDirWithFilesAnon,
 } from "harness";
 import path, { join } from "path";
 import { SourceMapConsumer } from "source-map";
+import { unsupported } from "../aot/harness/commands";
 import { buildNoThrow } from "./buildNoThrow";
 
 describe("Bun.build", () => {
@@ -44,6 +48,100 @@ describe("Bun.build", () => {
     expect(await build.outputs[0].text()).toEqualIgnoringWhitespace(".hello{color:#00f}.hi{color:red}\n");
   });
 
+  test.skipIf(isWindows)("outputs[].path keeps a backslash in outdir and naming", async () => {
+    using dir = tempDir("bun-build-api-backslash", { "entry.js": `console.log(1);` });
+
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "entry.js")],
+      outdir: join(String(dir), "a\\b"),
+      naming: "c\\..\\[name].[ext]",
+    });
+
+    expect(outputs.map(output => output.path)).toEqual([join(String(dir), "a\\b", "c\\..\\entry.js")]);
+    expect(await outputs[0].text()).toContain("console.log(1);");
+  });
+
+  test.skipIf(isWindows)("a backslash in the name of a source does not lead a browser to another host", async () => {
+    using dir = tempDir("bun-build-api-backslash-source", {
+      "entry.js": `
+        import image from "./image.png";
+        console.log(image, import("./lazy.js"), import("./dir/a.js"), import("./root/host.js"), import("./second.js"));`,
+      "\\host\\image.png": "image",
+      "\\host\\lazy.js": "export default 1;",
+      "\\host/a.js": "export default 2;",
+      "\\/host.js": "export default 3;",
+      "\\host\\second.js": "export default 4;",
+    });
+    symlinkSync("\\host\\image.png", join(String(dir), "image.png"));
+    symlinkSync("\\host\\lazy.js", join(String(dir), "lazy.js"));
+    symlinkSync("\\host", join(String(dir), "dir"));
+    symlinkSync("\\", join(String(dir), "root"));
+    symlinkSync("\\host\\second.js", join(String(dir), "second.js"));
+
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "entry.js"), join(String(dir), "second.js")],
+      splitting: true,
+      publicPath: "/",
+      naming: { chunk: "[dir]/[name].[ext]", asset: "[name].[ext]" },
+    });
+
+    const text = await outputs.find(output => output.path.endsWith("entry.js"))!.text();
+    expect([...text.matchAll(/(?:=|import\()\s*"(\/.*?)"/g)].map(match => match[1]).sort()).toEqual([
+      "/%5Chost%5Csecond.js",
+      "/_/host.js",
+      "/_host/a.js",
+      "/_host_image.png",
+      "/_host_lazy.js",
+    ]);
+  });
+
+  test("process.chdir() during a build does not change the paths between outputs", async () => {
+    const files: Record<string, string> = { "a/.keep": "", "b/c/d/.keep": "" };
+    for (let i = 0; i < 100; i++) files[`src/lazy${i}.js`] = `export default ${i};`;
+    for (let page = 0; page < 20; page++) {
+      files[`src/pages/p${page}.js`] = Array.from({ length: 100 }, (_, i) => `import("../lazy${i}.js");`).join("\n");
+    }
+    files["build.js"] = `
+      const root = import.meta.dir;
+      const entrypoints = Array.from({ length: 20 }, (_, page) => root + "/src/pages/p" + page + ".js");
+      const specifiers = new Set();
+      for (let round = 0; round < ${isDebug ? 2 : 20}; round++) {
+        let done = false;
+        const build = Bun.build({ entrypoints, root: root + "/src", splitting: true, naming: { chunk: "chunks/[name].js" } });
+        build.finally(() => (done = true));
+        while (!done) {
+          for (let i = 0; i < 50; i++) process.chdir(root + (i % 2 ? "/a" : "/b/c/d"));
+          await new Promise(setImmediate);
+        }
+        for (const output of (await build).outputs)
+          for (const [, directory] of (await output.text()).matchAll(/import\\("(.*\\/)/g)) specifiers.add(directory);
+      }
+      console.log(...specifiers);
+    `;
+    using dir = tempDir("bun-build-api-chdir", files);
+    expect(await bunRun(join(String(dir), "build.js"))).toSpawn("../chunks/");
+  });
+
+  test("a file imported by its default type and with { type: 'file' } is one output", async () => {
+    using dir = tempDir("bun-build-api-file-twice", {
+      "entry.ts": `
+        import a from "./data.wasm";
+        import b from "./data.wasm" with { type: "file" };
+        console.log(a, b);
+      `,
+      "data.wasm": "wasm",
+    });
+
+    const build = await Bun.build({ entrypoints: [join(String(dir), "entry.ts")], target: "bun" });
+
+    expect(build.outputs.map(output => output.kind)).toEqual(["entry-point", "asset"]);
+    const [, asset] = build.outputs;
+    const name = path.basename(asset.path);
+    expect(await asset.text()).toBe("wasm");
+    // Both imports name it.
+    expect((await build.outputs[0].text()).split(name)).toHaveLength(2 + 1);
+  });
+
   test("bytecode works", async () => {
     const dir = tempDirWithFiles("bun-build-api-bytecode", {
       "package.json": `{}`,
@@ -70,6 +168,70 @@ describe("Bun.build", () => {
     expect(build.outputs[0].kind).toBe("entry-point");
     expect(build.outputs[1].kind).toBe("bytecode");
     expect(await bunRun(build.outputs[0].path)).toSpawn("world");
+  });
+
+  // Bytecode is counted among the outputs before it is generated. JSC rejects this regular expression, which the
+  // bundler passes through, so the chunk ends up without bytecode: every other output must still be there.
+  describe.each(["in memory", "outdir"])("a chunk whose bytecode cannot be generated (%s)", form => {
+    const files = {
+      "package.json": `{}`,
+      "logo.png": "PNGDATA",
+      "data.bin": "BINDATA",
+    };
+    const unparseable = String.raw`/\p{NotAProperty}/u`;
+
+    test("keeps the other outputs", async () => {
+      using dir = tempDir("bun-build-api-bytecode-failed", {
+        ...files,
+        "index.js": `
+          const logo = require("./logo.png");
+          const data = require("./data.bin");
+          console.log(typeof logo, typeof data);
+          exports.bad = s => ${unparseable}.test(s);
+        `,
+      });
+      const build = await Bun.build({
+        entrypoints: [join(String(dir), "index.js")],
+        ...(form === "outdir" ? { outdir: join(String(dir), "out") } : {}),
+        target: "bun",
+        format: "cjs",
+        bytecode: true,
+        loader: { ".bin": "file" },
+      });
+      const outputs = await Promise.all(
+        build.outputs.map(async output => ({
+          kind: output?.kind,
+          text: output?.kind === "asset" ? await output.text() : "",
+        })),
+      );
+      expect(outputs.sort((a, b) => (a.kind + a.text).localeCompare(b.kind + b.text))).toEqual([
+        { kind: "asset", text: "BINDATA" },
+        { kind: "asset", text: "PNGDATA" },
+        { kind: "entry-point", text: "" },
+      ]);
+    });
+  });
+
+  // Bytecode is for JavaScript chunks: the CSS chunk of a JavaScript entry point is not one, and is not counted as one.
+  test("bytecode is not generated for the CSS chunk of an entry point", async () => {
+    using dir = tempDir("bun-build-api-bytecode-css", {
+      "logo.png": "PNGDATA",
+      "empty.css": "/* nothing */\n",
+      "index.js": `
+        import "./empty.css";
+        const logo = require("./logo.png");
+        console.log(typeof logo);
+      `,
+    });
+    const build = await Bun.build({
+      entrypoints: [join(String(dir), "index.js")],
+      outdir: join(String(dir), "out"),
+      target: "bun",
+      format: "cjs",
+      bytecode: true,
+    });
+    expect(build.outputs.map(output => output?.kind).sort()).toEqual(["asset", "asset", "bytecode", "entry-point"]);
+    expect(readdirSync(join(String(dir), "out")).filter(file => file.endsWith(".jsc"))).toEqual(["index.js.jsc"]);
   });
 
   const nestedSource = `
@@ -241,11 +403,11 @@ describe("Bun.build", () => {
         console.log(JSON.stringify({ base, after }));
       `,
     });
-    // Linux/Windows release, 20k functions: ~+65 MB without freeing the VM, about level with the baseline with it.
+    // Release, 20k functions: ~+65 MB without freeing the VM, about level with the baseline with it.
     // Debug/ASAN parse far slower and hold freed pages in quarantine, so they get a smaller module and only guard against
-    // gross retention. macOS reports +230-280 MB here even with the VM freed (the pages leave RSS lazily), so same there.
+    // gross retention.
     const slow = isASAN || isDebug;
-    const [functions, limit] = slow ? [3000, 400] : [20000, isMacOS ? 400 : 40];
+    const [functions, limit] = slow ? [3000, 400] : [20000, 40];
     await using proc = Bun.spawn({
       cmd: [bunExe(), "retained-fixture.ts", String(functions), String(limit)],
       env: bunEnv,
@@ -258,6 +420,137 @@ describe("Bun.build", () => {
     expect(exitCode).toBe(0);
     const { base, after } = JSON.parse(stdout);
     expect(after - base).toBeLessThanOrEqual(limit);
+  });
+
+  // A pool thread holds a build's ASTs until it tears its worker down; macOS and Windows read files on a second pool.
+  // The 250ms load outlasts an idle pool thread's first park (100ms, timed), so they are all parked for good at the end.
+  // With `aot` the compiler's own front end loads the files. It parses each file that may hold components on a worker of the bundler,
+  // which runs the React Compiler as a bundle does.
+  test.concurrent.each([
+    { env: {}, options: {} },
+    { env: { BUN_FEATURE_FLAG_FORCE_IO_POOL: "1" }, options: {} },
+    ...(unsupported ? [] : [{ env: {}, options: { compile: { aot: true, outfile: "./out" }, reactCompiler: true } }]),
+  ])(
+    "every pool thread a build ran on tears its worker down once the build is done %j",
+    async ({ env, options }) => {
+      const files: Record<string, string> = { "entry.js": `export * from "slow";\n` };
+      for (let i = 0; i < 32; i++) {
+        files[`m${i}.js`] =
+          `const useNumber = n => n;\nexport function f${i}(a, b) { for (let j = 0; j < b; j++) a += useNumber(j) ^ ${i}; return { a, b }; }\n`;
+        files["entry.js"] += `export * from "./m${i}.js";\n`;
+      }
+      files["worker-teardown-fixture.ts"] = /* ts */ `
+        import { bundlerWorkerLiveCount } from "bun:internal-for-testing";
+        let hadWorkers = false;
+        const slow = {
+          name: "slow",
+          setup(build) {
+            build.onResolve({ filter: /^slow$/ }, () => ({ path: "slow", namespace: "slow" }));
+            build.onLoad({ filter: /.*/, namespace: "slow" }, async () => {
+              await Bun.sleep(250);
+              hadWorkers = bundlerWorkerLiveCount() > 0;
+              return { contents: "export const slow = 1;", loader: "js" };
+            });
+          },
+        };
+        const options = JSON.parse(process.argv[2]);
+        if (!(await Bun.build({ entrypoints: ["./entry.js"], target: "bun", plugins: [slow], ...options })).success) throw new Error("build failed");
+        const deadline = Date.now() + 5000;
+        while (bundlerWorkerLiveCount() > 0 && Date.now() < deadline) await Bun.sleep(5);
+        console.log(hadWorkers, bundlerWorkerLiveCount());
+      `;
+      using dir = tempDir("bun-build-api-worker-teardown", files);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "worker-teardown-fixture.ts", JSON.stringify(options)],
+        env: { ...bunEnv, ...env },
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("true 0\n");
+      expect(exitCode).toBe(0);
+    },
+    60_000,
+  );
+
+  test("ignores a corrupted or truncated .jsc sidecar", async () => {
+    using dir = tempDir("bun-build-api-bytecode-corrupt", {
+      "app.ts": `
+        const K: number = 83;
+        function f(x: number) { let s = 0; for (let j = 0; j < x; j++) s += (j * K) % 7; return s; }
+        class C { v = K; m() { return this.v * 3 + "-72"; } }
+        console.log("PROG", K, f(20), new C().m(), [1, 2, 3].map(n => n + K).join(","));
+      `,
+    });
+    const build = await Bun.build({
+      entrypoints: [join(dir, "app.ts")],
+      outdir: join(dir, "out"),
+      target: "bun",
+      bytecode: true,
+    });
+    expect(build.success).toBe(true);
+    const js = join(dir, "out", "app.js");
+    const jsc = js + ".jsc";
+    const pristine = readFileSync(jsc);
+    expect(pristine.length).toBeGreaterThan(256);
+
+    const run = async () => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), js],
+        env: { ...bunEnv, BUN_JSC_verboseDiskCache: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    };
+    const expected = "PROG 83 62 249-72 84,85,86\n";
+
+    // Sanity check: the intact sidecar is used.
+    let result = await run();
+    expect(result.stdout).toBe(expected);
+    expect(result.stderr).toContain("[Disk Cache] Cache hit");
+    expect(result.exitCode).toBe(0);
+
+    const variants: Array<[string, Buffer]> = [
+      ["truncated to 32 bytes", pristine.subarray(0, 32)],
+      ["truncated by one byte", pristine.subarray(0, pristine.length - 1)],
+      [
+        "one flipped byte",
+        (() => {
+          const b = Buffer.from(pristine);
+          b[pristine.length >> 1] ^= 0xff;
+          return b;
+        })(),
+      ],
+      [
+        "header smashed",
+        (() => {
+          const b = Buffer.from(pristine);
+          b.fill(0xff, 48, 160);
+          return b;
+        })(),
+      ],
+      ["trailing garbage", Buffer.concat([pristine, Buffer.from("garbage")])],
+    ];
+    for (const [name, bytes] of variants) {
+      writeFileSync(jsc, bytes);
+      result = await run();
+      expect({ name, stdout: result.stdout }).toEqual({ name, stdout: expected });
+      expect(result.stderr).not.toContain("[Disk Cache] Cache hit");
+      expect(result.exitCode).toBe(0);
+    }
+  });
+
+  test.skipIf(isWindows)("`sources` of a source map counts an outdir with a backslash as one directory", async () => {
+    using dir = tempDir("build-backslash-sources", { "entry.js": "console.log(1);" });
+    await Bun.build({
+      entrypoints: [join(String(dir), "entry.js")],
+      outdir: join(String(dir), "o\\p"),
+      sourcemap: "external",
+    });
+    expect((await Bun.file(join(String(dir), "o\\p", "entry.js.map")).json()).sources).toEqual(["../entry.js"]);
   });
 
   test("passing undefined doesnt segfault", () => {
@@ -342,6 +635,39 @@ describe("Bun.build", () => {
     });
   });
 
+  test.skipIf(isWindows)("fails the build when the bundler thread can't start", async () => {
+    const script = `
+      const fs = require("fs");
+      const fds = [];
+      const options = { entrypoints: ["/entry.js"], files: { "/entry.js": "console.log(1)" }, throw: false };
+      const failed = await Bun.build({
+        ...options,
+        // Bun.build reads this option after it opens the root directory, so run out of fds here.
+        get throw() {
+          try {
+            while (true) fds.push(fs.openSync("/dev/null", "r"));
+          } catch (e) {
+            if (e.code !== "EMFILE") throw e;
+          }
+          return false;
+        },
+      });
+      for (const fd of fds) fs.closeSync(fd);
+      const retried = await Bun.build(options);
+      console.log(JSON.stringify([failed.success, failed.logs.map(log => log.message), retried.success]));
+    `;
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", 'ulimit -n 256 && exec "$0" -e "$1"', bunExe(), script],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual([false, ["Failed to start the bundler thread: EMFILE"], true]);
+    expect(exitCode).toBe(0);
+  });
+
   test("invalid options throws", async () => {
     expect(() => Bun.build({} as any)).toThrow();
     expect(() =>
@@ -377,7 +703,7 @@ describe("Bun.build", () => {
     expect(build.outputs).toHaveLength(0);
     expect(build.logs).toHaveLength(1);
     expect(build.logs[0]).toBeInstanceOf(BuildMessage);
-    expect(build.logs[0].message).toMatch(/ModuleNotFound/);
+    expect(build.logs[0].message).toMatch(/^Could not find the entry point ".*does-not-exist\.ts"$/);
     expect(build.logs[0].name).toBe("BuildMessage");
     expect(build.logs[0].position).toEqual(null);
     expect(build.logs[0].level).toEqual("error");
@@ -395,7 +721,7 @@ describe("Bun.build", () => {
       assert(e instanceof AggregateError);
       expect(e.errors).toHaveLength(1);
       expect(e.errors[0]).toBeInstanceOf(BuildMessage);
-      expect(e.errors[0].message).toMatch(/ModuleNotFound/);
+      expect(e.errors[0].message).toMatch(/^Could not find the entry point ".*does-not-exist\.ts"$/);
       expect(e.errors[0].name).toBe("BuildMessage");
       expect(e.errors[0].position).toEqual(null);
       expect(e.errors[0].level).toEqual("error");
@@ -445,7 +771,7 @@ describe("Bun.build", () => {
       name: "BuildMessage",
       level: "error",
       position: null,
-      message: '"./entry.js" is disabled due to "browser" field in package.json (entry point)',
+      message: 'Cannot use "./entry.js" as an entry point: the "browser" field in package.json disables it',
     };
     expect(stderr).toBe("");
     expect(JSON.parse(stdout)).toEqual({
@@ -485,7 +811,7 @@ describe("Bun.build", () => {
     const notFound = {
       success: false,
       outputs: 0,
-      logs: [["BuildMessage", `ModuleNotFound resolving "${Buffer.alloc(100_000, "a").toString()}" (entry point)`]],
+      logs: [["BuildMessage", `Could not find the entry point "${Buffer.alloc(100_000, "a").toString()}"`]],
     };
     expect(JSON.parse(stdout)).toEqual({ alone: notFound, withValidEntryPoint: notFound });
     expect(exitCode).toBe(0);
@@ -522,7 +848,7 @@ describe("Bun.build", () => {
     expect(JSON.parse(stdout)).toEqual([
       failedWith('Cannot use "bun:wrap" as an entry point: it resolves to a builtin module'),
       failedWith('Cannot use "node:fs" as an entry point: it resolves to a builtin module'),
-      failedWith(`ModuleNotFound resolving "${image}" (entry point)`),
+      failedWith(`Could not find the entry point "${image}"`),
     ]);
     expect(exitCode).toBe(0);
   });
@@ -898,7 +1224,7 @@ describe("Bun.build", () => {
     });
     expect(x.success).toBe(false);
     expect(x.logs).toHaveLength(1);
-    expect(x.logs[0].message).toMatch(/ModuleNotFound/);
+    expect(x.logs[0].message).toMatch(/^Could not find the entry point ".*does-not-exist\.ts"$/);
     expect(x.logs[0].name).toBe("BuildMessage");
     expect(x.logs[0].position).toEqual(null);
   });
@@ -938,6 +1264,90 @@ describe("Bun.build", () => {
     expect(x.logs).toHaveLength(1);
     expect(x.logs[0].message).toContain("Maximum call stack size exceeded while generating code for this file");
   });
+
+  // The linker walks the graph on the bundler thread, which has a 2 MiB stack.
+  // Run Bun.build() in a child process so a stack overflow shows up as a signal exit.
+  const deepGraphTimeout = 60_000;
+  async function buildDeepGraphInChild(files: Record<string, string>, entrypoint: string) {
+    using dir = tempDir("build-api-deep-graph", {
+      ...files,
+      "build-deep-graph.ts": `
+        const result = await Bun.build({
+          entrypoints: [import.meta.dir + "/" + process.argv[2]],
+          outdir: import.meta.dir + "/out",
+          throw: false,
+        });
+        console.log(
+          JSON.stringify({
+            success: result.success,
+            logs: result.logs.map(log => log.message),
+            entryText: result.success ? await result.outputs[0].text() : undefined,
+          }),
+        );
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build-deep-graph.ts", entrypoint],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+    return JSON.parse(stdout) as { success: boolean; logs: string[]; entryText: string | undefined };
+  }
+
+  test.concurrent(
+    "bundles a chain of 3000 CSS @imports or fails with a build error",
+    async () => {
+      // The depth limit depends on the build, so accept either result.
+      const length = 3000;
+      const files: Record<string, string> = {};
+      for (let i = 0; i < length; i++) {
+        files[`c${i}.css`] = (i + 1 < length ? `@import "./c${i + 1}.css";\n` : "") + `.c${i} { color: red; }\n`;
+      }
+      const result = await buildDeepGraphInChild(files, "c0.css");
+      if (result.success) {
+        expect(result.logs).toEqual([]);
+        const order = Array.from(result.entryText!.matchAll(/\.c(\d+) \{/g), match => Number(match[1]));
+        expect(order).toEqual(Array.from({ length }, (_, i) => length - 1 - i));
+      } else {
+        expect(result.logs).toEqual(['Maximum call stack size exceeded while following this "@import" chain']);
+      }
+    },
+    deepGraphTimeout,
+  );
+
+  test.concurrent("bundles a `composes` cycle that doesn't include the exported class", async () => {
+    const result = await buildDeepGraphInChild(
+      {
+        "styles.module.css": `.x { composes: b; }\n.b { composes: c; }\n.c { composes: b; }\n`,
+        "entry.js": `import styles from "./styles.module.css";\nconsole.log(styles.x);\n`,
+      },
+      "entry.js",
+    );
+    expect(result.logs).toEqual([]);
+    expect(result.entryText).toMatch(/x: "c_[\w-]+ b_[\w-]+ x_[\w-]+"/);
+    expect(result.entryText).toMatch(/b: "c_[\w-]+ b_[\w-]+"/);
+    expect(result.entryText).toMatch(/c: "b_[\w-]+ c_[\w-]+"/);
+  });
+
+  test.concurrent(
+    "bundles a chain of 2500 `export *` re-exports that ends in a CommonJS module",
+    async () => {
+      const length = 2500;
+      const files: Record<string, string> = { "entry.js": `import { v } from "./m0.js";\nconsole.log(v);\n` };
+      for (let i = 0; i < length; i++) {
+        files[`m${i}.js`] = i + 1 < length ? `export * from "./m${i + 1}.js";\n` : `module.exports = { v: "tail" };\n`;
+      }
+      const result = await buildDeepGraphInChild(files, "entry.js");
+      expect(result.logs).toEqual([]);
+      expect(result.success).toBe(true);
+    },
+    deepGraphTimeout,
+  );
 
   test.concurrent("warnings do not fail a build", async () => {
     const x = await Bun.build({
@@ -988,6 +1398,147 @@ describe("Bun.build", () => {
         });
       }).toThrow("Expected plugin to be an object");
     }
+  });
+
+  describe("a plugin setup() that is still pending", () => {
+    const input = { entrypoints: ["/a.js"], files: { "/a.js": "console.log(VALUE);" } };
+
+    test("returns at once and runs the remaining setups in order", async () => {
+      const events: string[] = [];
+      const step = async (name: string) => {
+        events.push(name);
+        await new Promise(setImmediate);
+        events.push(name + " done");
+      };
+      const build = Bun.build({
+        ...input,
+        plugins: [
+          {
+            name: "first",
+            async setup(build) {
+              build.onStart(() => step("onStart"));
+              await step("first");
+              build.config.define = { VALUE: "1" };
+            },
+          },
+          {
+            name: "second",
+            async setup(build) {
+              await step("second sees " + build.config.define!.VALUE);
+              build.config.define!.VALUE = "2";
+            },
+          },
+        ],
+      });
+      events.push("returned");
+      Bun.gc(true);
+      expect(await (await build).outputs[0].text()).toContain("console.log(2)");
+      expect(events).toEqual([
+        "onStart",
+        "first",
+        "returned",
+        "onStart done",
+        "first done",
+        "second sees 1",
+        "second sees 1 done",
+      ]);
+    });
+
+    test.each<[string, Bun.BunPlugin["setup"], string]>([
+      ["rejects", () => Promise.reject(new Error("from setup")), "from setup"],
+      ["waits for an onStart() that rejects", b => void b.onStart(() => Promise.reject(new Error("start"))), "start"],
+      ["makes the config invalid", async b => void (await 0, (b.config.format = "x" as any)), "format must be one of"],
+    ])("rejects the promise if it %s", async (_, setup, message) => {
+      const build = Bun.build({ ...input, plugins: [{ name: "p", setup }] });
+      await expect(build).rejects.toThrow(message);
+    });
+
+    test("skips the plugins after one that rejects", async () => {
+      let ran = false;
+      const build = Bun.build({
+        ...input,
+        plugins: [
+          { name: "first", setup: () => Promise.reject(new Error("from setup")) },
+          { name: "second", setup: () => void (ran = true) },
+        ],
+      });
+      await expect(build).rejects.toThrow("from setup");
+      expect(ran).toBe(false);
+    });
+
+    test("reads the plugin after it once it has finished", async () => {
+      const plugins: Bun.BunPlugin[] = [
+        { name: "first", setup: async build => void (await 0, (build.config.plugins[1] = { name: "" } as any)) },
+        { name: "second", setup() {} },
+      ];
+      await expect(Bun.build({ ...input, plugins })).rejects.toThrow("Expected plugin to have a non-empty name");
+    });
+
+    test.concurrent("does not call Promise.prototype.then", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `delete Promise.prototype.then;
+           const plugins = [{ name: "p", setup: () => new Promise(setImmediate) }];
+           console.log((await Bun.build({ ...${JSON.stringify(input)}, plugins })).success);`,
+        ],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("true\n");
+      expect(exitCode).toBe(0);
+    });
+
+    test.concurrent("does not keep the process alive or leak the plugin if it never settles", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `Bun.build({ entrypoints: ["/a.js"], plugins: [{ name: "p", setup: () => new Promise(() => {}) }] });
+           console.log(require("bun:jsc").heapStats().protectedObjectTypeCounts.BundlerPlugin ?? 0);`,
+        ],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("0\n");
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  test.concurrent.each(["g", "y", "u", "s", "d"])("a /%s plugin filter matches every module", async flags => {
+    using dir = tempDir("plugin-filter-flags", {
+      "entry.ts": `import a from "virt:one"; import b from "virt:two"; import c from "virt:three"; console.log(a, b, c);`,
+    });
+    let resolves = 0;
+    let loads = 0;
+    const result = await Bun.build({
+      entrypoints: [join(String(dir), "entry.ts")],
+      throw: false,
+      plugins: [
+        {
+          name: "filter-flags",
+          setup(b) {
+            b.onResolve({ filter: new RegExp("^virt:", flags) }, args => {
+              resolves++;
+              return { path: args.path, namespace: "virt" };
+            });
+            b.onLoad({ filter: new RegExp("^virt:", flags), namespace: "virt" }, args => {
+              loads++;
+              return { contents: `export default ${JSON.stringify(args.path)};`, loader: "js" };
+            });
+          },
+        },
+      ],
+    });
+    expect({ success: result.success, resolves, loads, errors: result.logs.map(l => l.message) }).toEqual({
+      success: true,
+      resolves: 3,
+      loads: 3,
+      errors: [],
+    });
   });
 
   test.concurrent("hash considers cross chunk imports", async () => {
@@ -1521,6 +2072,19 @@ export { greeting };`,
     }
   });
 
+  test("a backslash separates, as in --tsconfig-override", async () => {
+    using dir = tempDir("tsconfig-api-backslash", {
+      "cfg/ts.json": JSON.stringify({ compilerOptions: { strict: false, paths: { which: ["../real.ts"] } } }),
+      "real.ts": `export default "real";`,
+      "index.ts": `export { default } from "which"; export let loose: number = null;`,
+    });
+    process.chdir(String(dir));
+    const { outputs } = await Bun.build({ entrypoints: ["./index.ts"], tsconfig: "./cfg\\ts.json", dts: true });
+    process.chdir(originalCwd);
+    expect(outputs.map(output => path.basename(output.path))).toContain("index.aot.ts");
+    expect(await outputs[0].text()).toContain(`"real"`);
+  });
+
   test("should work from nested directories", async () => {
     const dir = tempDirWithFiles("tsconfig-api-nested", {
       "tsconfig.json": `{
@@ -1584,6 +2148,107 @@ export { greeting };`,
     } finally {
       process.chdir(originalCwd);
     }
+  });
+
+  // The file has a name that is not looked for, and says something else than those that are.
+  test("is read in place of every tsconfig.json, by that build only", async () => {
+    const paths = (to: string) => JSON.stringify({ compilerOptions: { paths: { which: [to] } } });
+    const entry = `import { which } from "which";\nexport { which };\n`;
+    using dir = tempDir("tsconfig-api-in-place", {
+      "tsconfig.json": paths("./default.ts"),
+      "custom.json": paths("./custom.ts"),
+      "configs/extending.json": JSON.stringify({ extends: "../custom.json" }),
+      "default.ts": `export const which = "default";\n`,
+      "custom.ts": `export const which = "custom";\n`,
+      "a.ts": entry,
+      "pkg/tsconfig.json": paths("./own.ts"),
+      "pkg/own.ts": `export const which = "own";\n`,
+      "pkg/b.ts": entry,
+      "build.ts": `
+        const build = async (entry: string, tsconfig?: string) => {
+          const { success, outputs, logs } = await Bun.build({ entrypoints: [entry], tsconfig, throw: false });
+          if (!success) return logs.map(log => log.message.replace(/".*[\\\\/]/, '"'));
+          return /which = "(\\w+)"/.exec(await outputs[0].text())?.[1];
+        };
+        console.log(
+          JSON.stringify({
+            // The first to see "pkg".
+            first: await build("./pkg/b.ts", "./custom.json"),
+            without: [await build("./pkg/b.ts"), await build("./a.ts")],
+            with: [await build("./a.ts", "./custom.json"), await build("./a.ts", "pkg/tsconfig.json")],
+            extending: await build("./a.ts", "./configs/extending.json"),
+            // The "tsconfig.json" in it, as for "tsc -p".
+            directory: [await build("./a.ts", "pkg"), await build("./a.ts", "./pkg/"), await build("./a.ts", "configs")],
+            atOnce: await Promise.all([
+              build("./a.ts", "./custom.json"),
+              build("./a.ts"),
+              build("./pkg/b.ts", "./custom.json"),
+              build("./pkg/b.ts"),
+            ]),
+            imported: [(await import("./pkg/b.ts")).which, (await import("./a.ts")).which],
+            missing: await build("./a.ts", "./nowhere.json"),
+          }),
+        );
+      `,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "build.ts"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout && JSON.parse(stdout), stderr }).toEqual({
+      stdout: {
+        first: "custom",
+        without: ["own", "default"],
+        with: ["custom", "own"],
+        extending: "custom",
+        directory: ["own", "own", [`Cannot find tsconfig file "tsconfig.json"`]],
+        atOnce: ["custom", "default", "custom", "own"],
+        imported: ["own", "default"],
+        missing: [`Cannot find tsconfig file "nowhere.json"`],
+      },
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  // What is wrong with a file that is not read is not an error. Only the build sees "project".
+  test.each(["Bun.build", "bun build"])("%s: a tsconfig.json that is not read has no errors", async command => {
+    using dir = tempDir("tsconfig-api-broken", {
+      "project/tsconfig.json": `{ "compilerOptions": { "paths": `,
+      "project/custom.json": JSON.stringify({ compilerOptions: { paths: { which: ["./custom.ts"] } } }),
+      "project/custom.ts": `export const which = "custom";\n`,
+      "project/a.ts": `import { which } from "which";\nconsole.log(which);\n`,
+      "build.ts": `
+        const { outputs } = await Bun.build({ entrypoints: ["./project/a.ts"], tsconfig: "project/custom.json" });
+        console.log(await outputs[0].text());
+      `,
+    });
+    const cmd =
+      command === "Bun.build" ? ["build.ts"] : ["build", "--tsconfig-override=project/custom.json", "project/a.ts"];
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...cmd], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ bundled: /which = "(\w+)"/.exec(stdout)?.[1], stderr }).toEqual({ bundled: "custom", stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.each(["5", '"text"', "[]"])("onEnd is not affected by Object.prototype.onEndCallbacks = %s", async value => {
+    using dir = tempDir("onend-object-prototype", {
+      "index.ts": `console.log("hello");`,
+      "build.ts": `
+        Object.prototype.onEndCallbacks = ${value};
+        const inherited = Object.prototype.onEndCallbacks;
+        const calls = [];
+        const plugin = name => ({ name, setup(builder) { builder.onEnd(result => { calls.push(name + ":" + result.success); }); } });
+        const withOnEnd = await Bun.build({ entrypoints: ["./index.ts"], plugins: [plugin("a"), plugin("b")] });
+        const withoutOnEnd = await Bun.build({ entrypoints: ["./index.ts"], plugins: [{ name: "c", setup() {} }] });
+        console.log(JSON.stringify({ calls, success: [withOnEnd.success, withoutOnEnd.success], inherited: inherited.length ?? null }));
+      `,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "build.ts"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ out: JSON.parse(stdout.trim() || "null"), stderr: exitCode === 0 ? "" : stderr, exitCode }).toEqual({
+      out: { calls: ["a:true", "b:true"], success: [true, true], inherited: JSON.parse(value).length ?? null },
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   test("onEnd fires before promise resolves with throw: true", async () => {
@@ -1788,7 +2453,7 @@ test.skipIf(!isDebug && !isASAN)(
     const dir = tempDirWithFiles("bun-build-inline-sourcemap-leak", {
       "entry.ts": "export const a = 1;\n/* " + Buffer.alloc(30 * 1024 * 1024, "x").toString() + " */\n",
       "run.ts": `
-        const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+        const rss = process.memoryUsage.rss;
         const entry = process.argv[2];
         async function build() {
           const res = await Bun.build({ entrypoints: [entry], sourcemap: "inline" });
@@ -1823,6 +2488,24 @@ test.skipIf(!isDebug && !isASAN)(
   },
   120_000,
 );
+
+test("Bun.build does not leak its options when define is invalid", async () => {
+  const code = `
+    const banner = Buffer.alloc(8 * 1024 * 1024, "/").toString();
+    const options = { entrypoints: ["/a.js"], files: { "/a.js": "" }, banner, define: { a: "{{{" }, throw: false };
+    async function build(count) {
+      for (let i = 0; i < count; i++) {
+        if ((await Bun.build(options)).success) throw new Error("the define is not valid");
+      }
+      Bun.gc(true);
+      return process.memoryUsage.rss();
+    }
+    const before = await build(5);
+    console.log(JSON.stringify({ deltaMiB: ((await build(25)) - before) / 1024 / 1024 }));
+  `;
+  // One banner per build is 200 MiB.
+  await expectRssDeltaBelow(["-e", code], { release: 80, debug: 100 });
+});
 
 // Regression: src/js_printer/renamer.zig:592 `assignNamesRecursiveWithNumberScope`
 // walks a linear single-child scope chain in a `while(true)` loop, allocating a
@@ -1867,7 +2550,7 @@ test.skip("Bun.build NumberRenamer does not leak intermediate NumberScope.name_c
   const dir = tempDirWithFiles("bun-build-number-renamer-leak", {
     "entry.js": entry,
     "run.ts": `
-        const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+        const rss = process.memoryUsage.rss;
         const entry = process.argv[2];
         async function build() {
           // No identifier minification → NumberRenamer path (not MinifyRenamer).
@@ -2112,6 +2795,40 @@ test("sourcemap sourcesContent is valid JSON when source contains C0 control cha
   expect(parsed.sourcesContent[0]).toBe(source);
 });
 
+test("Bun.build sees a file that was written after an earlier build listed the folder", async () => {
+  using dir = tempDir("build-sees-a-new-file", {
+    "first.js": `import "./held.js";`,
+    "held.js": ``,
+    "second.js": `import value from "./late.js"; console.log(value);`,
+  });
+  const listed = Promise.withResolvers<void>();
+  const written = Promise.withResolvers<void>();
+  const first = Bun.build({
+    entrypoints: [join(String(dir), "first.js")],
+    plugins: [
+      {
+        name: "hold",
+        setup(build) {
+          build.onLoad({ filter: /held\.js$/ }, async () => {
+            listed.resolve();
+            await written.promise;
+            return { contents: "", loader: "js" };
+          });
+        },
+      },
+    ],
+  });
+  await listed.promise;
+  writeFileSync(join(String(dir), "late.js"), "export default 1;");
+  // Queued while the first build still runs.
+  const second = Bun.build({ entrypoints: [join(String(dir), "second.js")], throw: false });
+  written.resolve();
+  expect((await first).success).toBe(true);
+  const { logs, success } = await second;
+  expect(logs.map(String)).toEqual([]);
+  expect(success).toBe(true);
+});
+
 // Bun.build's link step waited for the shared thread pool to go *idle* rather than for its
 // own tasks, so any unrelated pool work extended the build by its full duration — a
 // node:fs read parked on a FIFO nobody writes made every later build hang forever.
@@ -2173,4 +2890,621 @@ test.skipIf(isWindows)(
     expect(exitCode).toBe(0);
   },
   30_000,
+);
+
+describe.concurrent("Bun.build with a path longer than the path buffer", () => {
+  const components = Math.ceil((MAX_PATH_BYTES * 1.25) / 201);
+
+  async function run(script: string) {
+    using dir = tempDir("bun-build-long-path", {});
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const long = Array(${components}).fill(Buffer.alloc(200, "a").toString()).join("/");\n${script}`,
+      ],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  test("fails the build when an in-memory entry point's directory is too long", async () => {
+    const message = "ENAMETOOLONG: Failed to get full path for directory";
+    expect(
+      await run(`
+        const entry = "/" + long + "/entry.js";
+        const build = await Bun.build({ entrypoints: [entry], files: { [entry]: "console.log(123)" }, throw: false });
+        console.log(build.success, build.logs.map(log => log.message.slice(0, ${message.length})));
+      `),
+    ).toEqual({
+      stdout: `false [ "${message}" ]\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("builds in memory when a naming template expands to a path that is too long to open", async () => {
+    expect(
+      await run(`
+        const build = await Bun.build({
+          entrypoints: ["/entry.js"],
+          files: { "/entry.js": "import('/dynamic.js')", "/dynamic.js": "console.log(123)" },
+          naming: { entry: long + "/[name].[ext]", chunk: long + "/[name]-[hash].[ext]" },
+          splitting: true,
+          throw: false,
+        });
+        console.log(build.success, build.outputs.map(output => output.path.length > long.length));
+      `),
+    ).toEqual({ stdout: "true [ true, true ]\n", stderr: "", exitCode: 0 });
+  });
+
+  test("fails the build when a naming template expands to a path that is too long to write", async () => {
+    expect(
+      await run(`
+        const build = await Bun.build({
+          entrypoints: ["/entry.js"],
+          files: { "/entry.js": "console.log(123)" },
+          naming: long + "/[name].[ext]",
+          outdir: "out",
+          throw: false,
+        });
+        console.log(build.success, build.logs.map(log => /^Output path for .* is too long/.test(log.message)));
+      `),
+    ).toEqual({ stdout: "false [ true ]\n", stderr: "", exitCode: 0 });
+  });
+
+  // A build with assertions stops at the NUL.
+  test.skipIf(isWindows || isDebug || isASAN)("an outdir that is too long is refused behind a NUL too", async () => {
+    using dir = tempDir("bun-build-api-outdir-nul", { "entry.js": "" });
+    const outdir = join(String(dir), "x/y") + "\0" + Buffer.alloc(MAX_PATH_BYTES, "/a").toString();
+
+    const { success } = await Bun.build({ entrypoints: [join(String(dir), "entry.js")], outdir, throw: false });
+
+    expect(success).toBe(false);
+    expect(readdirSync(String(dir))).toEqual(["entry.js"]);
+  });
+
+  test("fails the build when compile.outfile is too long", async () => {
+    const { stdout, stderr, exitCode } = await run(`
+      const build = await Bun.build({
+        entrypoints: ["/entry.js"],
+        files: { "/entry.js": "console.log(123)" },
+        compile: { outfile: long },
+        throw: false,
+      });
+      console.log(build.success);
+    `);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "false\n", stderr: "", exitCode: 0 });
+  });
+});
+
+test("the hash in a chunk's name follows everything that the chunk reaches, through a chain and round a cycle", async () => {
+  const count = 24;
+  const files: Record<string, string> = { "apart.js": `export const value = "apart";` };
+  // The chain runs from the last file to the first, and the first closes the cycle.
+  const text = (i: number, value: number) =>
+    `export const value = ${value}; export const next = () => import("./m${i === 0 ? count - 1 : i - 1}.js");`;
+  for (let i = 0; i < count; i++) files[`m${i}.js`] = text(i, i);
+  using dir = tempDir("chunk-names-follow-what-is-reached", files);
+  const names = async () => {
+    const build = await Bun.build({
+      entrypoints: [`${dir}/m${count - 1}.js`, `${dir}/apart.js`],
+      splitting: true,
+      naming: "[name]-[hash].[ext]",
+    });
+    return build.outputs.map(output => output.path.replaceAll("\\", "/").split("/").pop()!).sort();
+  };
+  const first = await names();
+  const again = await names();
+  writeFileSync(`${dir}/m0.js`, text(0, -1));
+  const changed = await names();
+  // Besides the files in the cycle there are apart.js and a chunk of shared helpers; neither imports anything from the cycle.
+  expect(first).toHaveLength(count + 2);
+  expect(again).toEqual(first);
+  expect(first.filter(name => !changed.includes(name))).toHaveLength(count);
+  expect(changed).toContain(first.find(name => name.startsWith("apart-"))!);
+});
+
+// In subprocesses: a build that is stuck for good holds up the other tests of this file.
+describe.concurrent("Bun.build while another build waits for its plugins", () => {
+  const running = new Set<Bun.Subprocess>();
+  afterAll(() => running.forEach(proc => proc.kill("SIGKILL")));
+  async function spawn(cmd: string[], cwd?: string) {
+    await using proc = Bun.spawn({
+      cmd,
+      // As on macOS and Windows.
+      env: { ...bunEnv, BUN_FEATURE_FLAG_FORCE_IO_POOL: "1" },
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 60_000,
+      killSignal: "SIGKILL",
+    });
+    running.add(proc);
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    running.delete(proc);
+    // Debug builds also print "[macro] call <name>" to stdout.
+    return { stdout: isDebug ? stdout.replace(/^\[macro\] call .*\n/gm, "") : stdout, stderr, exitCode };
+  }
+  async function run(script: string, files: Record<string, string> = {}) {
+    using dir = tempDir("bun-build-while-waiting", {
+      "entry.ts": `import text from "./embedded.ts"; console.log(text);`,
+      "embedded.ts": `export default "on disk";`,
+      "inner.ts": `console.log("inner code");`,
+      ...files,
+      "run.ts": /* ts */ `
+        import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+        const build = (entry, setup?, more?) =>
+          Bun.build({ entrypoints: ["./" + entry], plugins: setup ? [{ name: "p", setup }] : [], ...more });
+        const text = async result => (await result).outputs[0].text();
+        const embed = async result => ({ contents: "export default " + JSON.stringify(await text(result)), loader: "js" });
+        const hasInner = async result => console.log((await text(result)).includes("inner code"));
+        ${script}
+      `,
+    });
+    return await spawn([bunExe(), "run.ts"], String(dir));
+  }
+  const printed = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
+
+  test.each([
+    ["onResolve of an entry point", `b.onResolve({ filter: /entry/ }, async () => void (await inner()))`],
+    ["onResolve of an import", `b.onResolve({ filter: /embedded/ }, async () => void (await inner()))`],
+    ["onLoad of an entry point", `b.onLoad({ filter: /entry/ }, async () => void (await inner()))`],
+    ["onLoad of an import", `b.onLoad({ filter: /embedded/ }, async () => void (await inner()))`],
+    [
+      "onLoad after onResolve passed",
+      `b.onResolve({ filter: /embedded/ }, () => {}), b.onLoad({ filter: /embedded/ }, async () => void (await inner()))`,
+    ],
+    [
+      "onLoad in a namespace",
+      `b.onResolve({ filter: /embedded/ }, () => ({ path: "x", namespace: "n" })),
+       b.onLoad({ filter: /x/, namespace: "n" }, () => embed(inner()))`,
+    ],
+    ["onLoad before defer()", `b.onLoad({ filter: /embedded/ }, async a => void (await inner(), await a.defer()))`],
+    ["onLoad after defer()", `b.onLoad({ filter: /embedded/ }, async a => void (await a.defer(), await inner()))`],
+    ["onLoad beside defer()", `b.onLoad({ filter: /embedded/ }, async a => void (a.defer(), await inner()))`],
+    ["setup()", `inner()`],
+    ["onStart()", `b.onStart(async () => void (await null, await inner()))`],
+    ["onEnd()", `b.onEnd(async () => void (await inner()))`],
+  ])("%s can wait for a build that it starts", async (_, hook) => {
+    const script = `
+      let builds = 0;
+      const inner = () => (builds++, build("inner.ts"));
+      console.log((await build("entry.ts", b => (${hook}))).success, builds);`;
+    expect(await run(script)).toEqual(printed("true 1\n"));
+  });
+
+  const waitsForInner = (order: string) => `
+    const asked = Promise.withResolvers();
+    const onLoad = b => b.onLoad({ filter: /embedded/ }, () => (asked.resolve(), embed(inner)));
+    const start = () => build("entry.ts", onLoad);
+    ${order}
+    await hasInner(outer);
+    process.exit(0);`;
+  test("a plugin can wait for a build that was asked for after its own", async () => {
+    expect(await run(waitsForInner(`const outer = start(), inner = build("inner.ts");`))).toEqual(printed("true\n"));
+  });
+
+  describe.each([
+    ["nothing else", ""],
+    ["a timer", "setInterval(() => {}, 1000);"],
+  ])(
+    "while %s keeps the process alive, a plugin can wait for a build that was asked for before its own",
+    (_, alive) => {
+      test.each([
+        ["without plugins", `const inner = build("inner.ts"), outer = start();`],
+        ["whose setup() is still to end", `const inner = build("inner.ts", () => asked.promise), outer = start();`],
+        [
+          "whose setup() is still to start a build",
+          `const inner = build("inner.ts", () => asked.promise.then(() => build("embedded.ts"))), outer = start();`,
+        ],
+        [
+          "by its setup()",
+          `let inner;
+         const outer = build("entry.ts", b => ((inner = build("inner.ts", () => asked.promise)), onLoad(b)));`,
+        ],
+        [
+          "by its setup(), after an await",
+          `let inner;
+         const outer = build("entry.ts", async b => {
+           await null;
+           inner = build("inner.ts", () => asked.promise);
+           onLoad(b);
+         });`,
+        ],
+        [
+          "although it started first on a wrong guess",
+          `const never = new Promise(() => {});
+         const graph = new Bun.ModuleGraph({ globals: { never } });
+         await graph.import(import.meta.dir + "/parks.js");
+         build("embedded.ts", b => b.onLoad({ filter: /embedded/ }, () => asked.promise));
+         graph.dispose();
+         const inner = build("inner.ts"), outer = start();`,
+        ],
+        [
+          "ahead of later ones",
+          `const inner = build("inner.ts", () => asked.promise), outer = start();
+         build("embedded.ts", () => asked.promise).then(() => console.log("later"));`,
+        ],
+      ])("%s", async (_, order) => {
+        const files = {
+          "parks.js": `Bun.build({ entrypoints: ["./inner.ts"], plugins: [{ name: "p", setup: () => never }] });`,
+        };
+        expect(await run(alive + waitsForInner(order), files)).toEqual(printed("true\n"));
+      });
+    },
+  );
+
+  test("a plugin can wait for a build that it starts while a setup() waits for its own", async () => {
+    const script = `
+      const outer = build("entry.ts", b => b.onLoad({ filter: /embedded/ }, () => embed(build("inner.ts"))));
+      await build("embedded.ts", () => outer);
+      await hasInner(outer);`;
+    expect(await run(script)).toEqual(printed("true\n"));
+  });
+
+  test("a plugin can wait for the build whose second setup() started its own, while a timer is active", async () => {
+    const script = `
+      setInterval(() => {}, 1000);
+      let outer;
+      const start = () => void (outer = build("entry.ts", b => b.onLoad({ filter: /embedded/ }, () => embed(inner))));
+      const plugins = [{ name: "a", setup: async () => void (await null) }, { name: "b", setup: start }];
+      const inner = build("inner.ts", undefined, { plugins });
+      await inner;
+      await hasInner(outer);
+      process.exit(0);`;
+    expect(await run(script)).toEqual(printed("true\n"));
+  });
+
+  test("a plugin can wait for the build that made way for it", async () => {
+    const script = `
+      const asked = Promise.withResolvers();
+      const inner = build("inner.ts", b => b.onLoad({ filter: /inner/ }, () => asked.promise));
+      await hasInner(build("entry.ts", b => b.onLoad({ filter: /embedded/ }, () => (asked.resolve(), embed(inner)))));`;
+    expect(await run(script)).toEqual(printed("true\n"));
+  });
+
+  test("builds nest, ahead of the ones that only queue", async () => {
+    const script = `
+      let open = 0, most = 0;
+      const nest = depth => depth === 0 ? build("inner.ts") : build("entry.ts", b =>
+        b.onLoad({ filter: /embedded/ }, async () => {
+          most = Math.max(most, ++open);
+          const answer = await embed(nest(depth - 1));
+          open--;
+          return answer;
+        }));
+      const outputs = await Promise.all(Array.from({ length: 6 }, () => text(nest(3))));
+      console.log(outputs.every(output => output.includes("inner code")), most);`;
+    expect(await run(script)).toEqual(printed("true 3\n"));
+  });
+
+  test("a plugin that never answers does not hold up later builds", async () => {
+    const script = `
+      build("entry.ts", b => b.onLoad({ filter: /embedded/ }, () => new Promise(() => {})));
+      for (let i = 0; i < 3; i++) await hasInner(build("inner.ts"));
+      process.exit(0);`;
+    expect(await run(script)).toEqual(printed("true\ntrue\ntrue\n"));
+  });
+
+  test("a nested build finds the file that the plugin has just written", async () => {
+    const script = `
+      await hasInner(build("entry.ts", b => b.onLoad({ filter: /embedded/ }, () => {
+        writeFileSync("lib/written.ts", "console.log('inner code')");
+        return embed(build("imports.ts"));
+      })));`;
+    const files = {
+      "entry.ts": `import "./lib/listed"; export { default } from "./embedded.ts";`,
+      "imports.ts": `import "./lib/written";`,
+      "lib/listed.ts": ``,
+    };
+    expect(await run(script, files)).toEqual(printed("true\n"));
+  });
+
+  test("a macro still answers after a nested build has called it", async () => {
+    const script = `
+      const outer = build("entry.ts", b => b.onLoad({ filter: /embedded/ }, async () => void (await hasInner(build("inner.ts")))));
+      console.log((await text(outer)).split("inner code").length - 1);`;
+    const calls = `import { code } from "./macro.ts" with { type: "macro" }; console.log(code());`;
+    const files = {
+      "entry.ts": `${calls} import "./embedded.ts";`,
+      "embedded.ts": calls,
+      "inner.ts": calls,
+      "macro.ts": `export const code = () => "inner code";`,
+    };
+    expect(await run(script, files)).toEqual(printed("true\n2\n"));
+  });
+
+  test.each([
+    ["keep the thread busy", ``, `Bun.sleepSync(30)`],
+    ["wait for a timer", ``, `Bun.sleep(150)`],
+    ["wait for an unref'd timer", ``, `new Promise(resolve => setTimeout(resolve, 30).unref())`],
+    ["wait for a process", ``, `Bun.spawn([process.execPath, "--version"]).exited`],
+    ["wait for a timer, after a setup() that did", `await Bun.sleep(1);`, `Bun.sleep(150)`],
+    [
+      "keep the thread busy, ahead of a setup() that never ends",
+      ``,
+      `Bun.sleepSync(150)`,
+      `build("inner.ts", () => never);`,
+    ],
+    [
+      "are slow, after a call whose setup() never settles was collected",
+      "",
+      "Bun.sleep(300)",
+      `let collected = false;
+       const registry = new FinalizationRegistry(() => (collected = true));
+       (() => void registry.register(build("inner.ts", () => new Promise(() => {})), 0))();
+       for (let i = 0; i < 100 && !collected; i++) Bun.gc(true), await new Promise(setImmediate);
+       if (!collected) console.log("not collected");`,
+    ],
+    [
+      "are slow, after the Bun.ModuleGraph of a call whose setup() never settles was disposed",
+      "",
+      "Bun.sleep(300)",
+      `writeFileSync("waits.js", "Bun.build({ entrypoints: ['inner.ts'], plugins: [{ name: 'p', setup: () => never }] })");
+       const graph = new Bun.ModuleGraph({ globals: { never } });
+       await graph.import(import.meta.dir + "/waits.js");
+       graph.dispose();`,
+    ],
+  ])("builds take turns in order while plugins %s", async (_, setup, wait, before = "") => {
+    const script = `
+      let order = "";
+      const never = new Promise(() => {});
+      ${before}
+      await Promise.all(["a", "b", "c"].map(name => build("entry.ts", ${setup && "async"} b => {
+        ${setup}
+        b.onLoad({ filter: /entry/ }, async () => void (await ${wait}, (order += name)));
+        b.onLoad({ filter: /embedded/ }, () => void (order += name));
+      })));
+      console.log(order);
+      process.exit(0);`;
+    expect(await run(script)).toEqual(printed("aabbcc\n"));
+  });
+
+  test("a plugin in a worker can wait for a build that the main thread asked for before", async () => {
+    const script = `
+      import { once } from "node:events";
+      import { isMainThread, parentPort, Worker } from "node:worker_threads";
+      if (isMainThread) {
+        const worker = new Worker(import.meta.path);
+        const asked = once(worker, "message");
+        const inner = build("inner.ts", () => asked);
+        worker.postMessage("go");
+        worker.postMessage(await text(inner));
+        console.log((await once(worker, "message"))[0]);
+        process.exit(0);
+      }
+      await once(parentPort, "message");
+      const outer = build("entry.ts", b => b.onLoad({ filter: /embedded/ }, async () => {
+        parentPort.postMessage("asked");
+        return { contents: "export default " + JSON.stringify(await once(parentPort, "message")), loader: "js" };
+      }));
+      parentPort.postMessage((await text(outer)).includes("inner code"));`;
+    expect(await run(script)).toEqual(printed("true\n"));
+  });
+
+  test("the plugin of a page can wait for a build that was asked for before", async () => {
+    const script = `
+      import page from "./page.html";
+      const server = Bun.serve({ port: 0, development: false, routes: { "/": page } });
+      console.log((await fetch(server.url)).status);
+      process.exit(0);`;
+    const files = {
+      "page.html": `<script type="module" src="./entry.ts"></script>`,
+      "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]`,
+      "plugin.ts": `const asked = Promise.withResolvers();
+        const inner = Bun.build({ entrypoints: ["./inner.ts"], plugins: [{ name: "q", setup: () => asked.promise }] });
+        export default { name: "p", setup(b) {
+          b.onLoad({ filter: /embedded/ }, async () => void (asked.resolve(), await inner));
+        } };`,
+    };
+    const { stdout, exitCode } = await run(script, files);
+    expect({ stdout, exitCode }).toEqual({ stdout: "200\n", exitCode: 0 });
+  });
+
+  test.skipIf(!isLinux)("builds without plugins share one thread", async () => {
+    const script = `
+      await Promise.all(Array.from({ length: 12 }, () => build("entry.ts")));
+      const names = readdirSync("/proc/self/task").map(id => readFileSync("/proc/self/task/" + id + "/comm", "utf8"));
+      console.log(names.filter(name => name === "Bundler\\n").length);`;
+    expect(await run(script)).toEqual(printed("1\n"));
+  });
+
+  test("one build works at a time", async () => {
+    const script = `
+      const asked = Promise.withResolvers();
+      let waiting = 0;
+      await Promise.all(["a.ts", "b.ts", "c.ts"].map(entry => build(entry, b =>
+        b.onLoad({ filter: /[abc][.]ts$/ }, () => (++waiting === 3 && asked.resolve(), asked.promise)))));
+      console.log(readFileSync("log", "utf8"));`;
+    const uses = `import { work } from "./macro.ts" with { type: "macro" }; work();`;
+    const files = {
+      "a.ts": uses,
+      "b.ts": uses,
+      "c.ts": uses,
+      "macro.ts": `import { appendFileSync } from "node:fs";
+        export async function work() {
+          appendFileSync(import.meta.dir + "/log", "(");
+          await Bun.sleep(30);
+          appendFileSync(import.meta.dir + "/log", ")");
+        }`,
+    };
+    expect(await run(script, files)).toEqual(printed("()()()\n"));
+  });
+
+  test("a worker whose build waits terminates while another build works", async () => {
+    const script = `
+      import { once } from "node:events";
+      import { Worker } from "node:worker_threads";
+      const worker = new Worker("./worker.ts");
+      await once(worker, "message");
+      const working = build("works.ts");
+      while (!existsSync("began")) await new Promise(setImmediate);
+      await worker.terminate();
+      writeFileSync("go", "");
+      console.log((await working).success);`;
+    const files = {
+      "worker.ts": `import { parentPort } from "node:worker_threads";
+        const setup = b => b.onLoad({ filter: /embedded/ }, () => (parentPort.postMessage(0), new Promise(() => {})));
+        Bun.build({ entrypoints: ["./inner.ts"], plugins: [{ name: "q", setup: () => new Promise(() => {}) }] });
+        Bun.build({ entrypoints: ["./entry.ts"], plugins: [{ name: "p", setup }] });`,
+      "works.ts": `import { work } from "./macro.ts" with { type: "macro" }; work();`,
+      "macro.ts": `import { existsSync, writeFileSync } from "node:fs";
+        export function work() {
+          writeFileSync(import.meta.dir + "/began", "");
+          while (!existsSync(import.meta.dir + "/go")) Bun.sleepSync(1);
+        }`,
+    };
+    expect(await run(script, files)).toEqual(printed("true\n"));
+  });
+
+  test("each build gets its own declarations", async () => {
+    const script = `
+      const declared = ({ outputs }) => outputs.map(it => it.path.replaceAll("\\\\", "/")).filter(it => it.endsWith(".d.ts")).sort();
+      let inner;
+      const outer = await build("entry.ts", b => b.onLoad({ filter: /embedded/ }, async () =>
+        void (inner = await build("typed.ts", undefined, { dts: true, outdir: "inner" }))), { dts: true, outdir: "outer" });
+      console.log(declared(inner).map(it => it.split("/").slice(-2).join("/")).join());
+      console.log(declared(outer).map(it => it.split("/").slice(-2).join("/")).join());`;
+    const files = {
+      "entry.ts": `export { default } from "./embedded.ts";`,
+      "typed.ts": `export const typed: number = 1;`,
+      "tsconfig.json": `{ "compilerOptions": { "module": "preserve", "allowImportingTsExtensions": true, "types": [] } }`,
+    };
+    expect(await run(script, files)).toEqual(printed("inner/typed.d.ts\nouter/embedded.d.ts,outer/entry.d.ts\n"));
+  });
+
+  test.skipIf(isWindows).each([
+    ["fails if it is waited for", ``, `await inner`, "Failed to start the bundler thread: EMFILE"],
+    [
+      "stays in the queue if it may not be",
+      `Bun.build({ entrypoints: ["/b.js"], files, plugins: [{ name: "q", setup: () => new Promise(() => {}) }] });`,
+      `await Bun.sleep(250)`,
+      "built",
+    ],
+  ])("a build that finds no descriptor for another thread %s", async (_, before, wait, outcome) => {
+    const script = `
+      import { closeSync, openSync } from "node:fs";
+      const files = { "/a.js": "import '/b.js'", "/b.js": "" };
+      let inner;
+      const setup = b => b.onLoad({ filter: /b.js/ }, async () => {
+        const fds = [];
+        inner = Bun.build({
+          entrypoints: ["/b.js"],
+          files,
+          get throw() {
+            try { while (true) fds.push(openSync("/dev/null", "r")); } catch {}
+            return false;
+          },
+        });
+        ${wait};
+        for (const fd of fds) closeSync(fd);
+      });
+      ${before}
+      await Bun.build({ entrypoints: ["/a.js"], files, plugins: [{ name: "p", setup }] });
+      console.log((await inner).logs[0]?.message ?? "built");
+      process.exit(0);`;
+    const result = await spawn(["sh", "-c", 'ulimit -n 256 && exec "$0" -e "$1"', bunExe(), script]);
+    expect(result).toEqual(printed(outcome + "\n"));
+  });
+
+  test("the pages of a server, which share its plugins, are built one after the other", async () => {
+    const script = `
+      import a from "./a.html";
+      import b from "./b.html";
+      const never = new Promise(() => {});
+      build("inner.ts", () => never);
+      build("entry.ts", b => b.onLoad({ filter: /embedded/ }, () => never));
+      const server = Bun.serve({ port: 0, development: false, routes: { "/a": a, "/b": b } });
+      await Promise.all([fetch(server.url + "a"), fetch(server.url + "b")]);
+      console.log(globalThis.log);
+      process.exit(0);`;
+    const files = {
+      "a.html": `<script type="module" src="./inner.ts"></script>`,
+      "b.html": `<script type="module" src="./inner.ts"></script>`,
+      "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]`,
+      // Long enough for another build to start.
+      "plugin.ts": `globalThis.log = "";
+        export default { name: "p", setup(b) {
+          b.onLoad({ filter: /inner/ }, async () => {
+            globalThis.log += "(";
+            await Bun.sleep(300);
+            globalThis.log += ")";
+          });
+        } };`,
+    };
+    const { stdout, exitCode } = await run(script, files);
+    expect({ stdout, exitCode }).toEqual({ stdout: "()()\n", exitCode: 0 });
+  });
+
+  test.skipIf(unsupported).each([
+    ["onLoad", `b.onLoad({ filter: /embedded/ }, () => (asked.resolve(), embed(inner)))`],
+    ["onResolve", `b.onResolve({ filter: /embedded/ }, async () => void (asked.resolve(), await inner))`],
+    [
+      "onLoad after defer()",
+      `b.onLoad({ filter: /embedded/ }, async a => (await a.defer(), asked.resolve(), embed(inner)))`,
+    ],
+  ])("compile.aot: %s can wait for another build", async (_, hook) => {
+    const script = `
+      const asked = Promise.withResolvers();
+      const inner = build("inner.ts", () => asked.promise);
+      console.log((await build("entry.ts", b => ${hook}, { compile: { aot: true, outfile: "out" } })).success);`;
+    expect(await run(script)).toEqual(printed("true\n"));
+  });
+
+  test.skipIf(unsupported)("compile.aot: no other build uses the checker meanwhile", async () => {
+    const script = `
+      let order = "";
+      const checked = Promise.withResolvers();
+      await build("entry.ts", b => b.onLoad({ filter: /embedded/ }, async () => {
+        const inner = build("inner.ts");
+        checked.resolve(build("embedded.ts", undefined, { check: true }).then(() => (order += "checked ")));
+        await inner;
+        order += "answered ";
+      }), { compile: { aot: true, outfile: "out" } });
+      await checked.promise;
+      console.log(order);`;
+    expect(await run(script)).toEqual(printed("answered checked \n"));
+  });
+});
+
+test.concurrent.skipIf(!isWindows).each(["api", "cli", "--no-bundle"])(
+  "does not overwrite an entry point in the root of a drive that stands for a directory (%s)",
+  async how => {
+    const source = "console.log(1); // source\n";
+    using dir = tempDir("build-subst-drive", {
+      "top.js": source,
+      "build.js": `await Bun.build({ entrypoints: [process.argv[2]], outdir: "out" });`,
+    });
+    using drive = substDrive(String(dir));
+    const entry = join(drive.root, "top.js");
+    const args =
+      how === "api" ? ["build.js", entry] : ["build", entry, "--outdir=out", ...(how === "cli" ? [] : [how])];
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd: drive.root, env: bunEnv, stderr: "pipe" });
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(readFileSync(join(String(dir), "top.js"), "utf8")).toBe(source);
+    expect(readdirSync(join(String(dir), "out"))).toEqual(["top.js"]);
+    expect(exitCode).toBe(0);
+  },
+);
+
+test.skipIf(!isWindows)(
+  "[dir] of an asset on a drive that stands for a directory is relative to the root",
+  async () => {
+    using dir = tempDir("build-subst-drive-asset", {
+      "src/index.js": `import logo from "./img/logo.png"; console.log(logo);`,
+      "src/img/logo.png": "png",
+    });
+    using drive = substDrive(String(dir));
+    const { outputs } = await Bun.build({
+      entrypoints: [join(drive.root, "src", "index.js")],
+      naming: { asset: "[dir]/[name].[ext]" },
+    });
+    expect(outputs.map(output => path.normalize(output.path)).sort()).toEqual(["img\\logo.png", "index.js"]);
+  },
 );

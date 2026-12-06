@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tls as COMMON_CERT, gc, isASAN, isCI, isDebug } from "harness";
+import { bunEnv, bunExe, tls as COMMON_CERT, expectRssDeltaBelow, gc, isASAN, isCI, isDebug, tempDir } from "harness";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import net from "node:net";
 import { join } from "node:path";
 
-describe("fetch doesn't leak", () => {
+// Each test measures its own child process, so they can run concurrently.
+describe.concurrent("fetch doesn't leak", () => {
   test("fixture #1", async () => {
     const body = new Blob(["some body in here!".repeat(100)]);
     var count = 0;
@@ -48,7 +49,7 @@ describe("fetch doesn't leak", () => {
       headers["Content-Encoding"] = "deflate";
     }
 
-    const serveOptions = {
+    const serveOptions: Bun.Serve.Options<undefined> = {
       port: 0,
       idleTimeout: 0,
       fetch(req) {
@@ -62,7 +63,7 @@ describe("fetch doesn't leak", () => {
 
     using server = Bun.serve(serveOptions);
 
-    const env = {
+    const env: Record<string, string | undefined> = {
       ...bunEnv,
       SERVER: server.url.href,
       BUN_JSC_forceRAMSize: (1024 * 1024 * 64).toString(10),
@@ -112,62 +113,64 @@ describe("fetch doesn't leak", () => {
   }
 });
 
-describe.each(["FormData", "Blob", "Buffer", "String", "URLSearchParams", "stream", "iterator"])("Sending %s", type => {
-  test(
-    "does not leak",
-    async () => {
-      using server = Bun.serve({
-        port: 0,
-        idleTimeout: 0,
-        fetch(req) {
-          return new Response();
-        },
-      });
+describe.concurrent.each(["FormData", "Blob", "Buffer", "String", "URLSearchParams", "stream", "iterator"])(
+  "Sending %s",
+  type => {
+    test(
+      "does not leak",
+      async () => {
+        using server = Bun.serve({
+          port: 0,
+          idleTimeout: 0,
+          fetch(req) {
+            return new Response();
+          },
+        });
 
-      const rss = [];
+        const rss: number[] = [];
 
-      await using process = Bun.spawn({
-        cmd: [
-          bunExe(),
-          "--smol",
-          join(import.meta.dir, "fetch-leak-test-fixture-5.js"),
-          server.url.href,
-          1024 * 1024 * 2 + "",
-          type,
-        ],
-        stdin: "ignore",
-        stdout: "inherit",
-        stderr: "inherit",
-        env: {
-          ...bunEnv,
-        },
-        ipc(message) {
-          rss.push(message.rss);
-        },
-      });
+        await using process = Bun.spawn({
+          cmd: [
+            bunExe(),
+            "--smol",
+            join(import.meta.dir, "fetch-leak-test-fixture-5.js"),
+            server.url.href,
+            1024 * 1024 * 2 + "",
+            type,
+            // A debug build needs 0.25s to URL-encode one 2MB body, so 50 batches of 10 can't finish in time.
+            isDebug ? "15" : "50",
+          ],
+          stdin: "ignore",
+          stdout: "inherit",
+          stderr: "inherit",
+          env: {
+            ...bunEnv,
+          },
+          ipc(message) {
+            rss.push(message.rss);
+          },
+        });
 
-      await process.exited;
+        await process.exited;
 
-      const first = rss[0];
-      const last = rss[rss.length - 1];
-      if (!isCI || !(last < first * 10)) {
-        console.log({ rss, delta: (((last - first) / 1024 / 1024) | 0) + " MB" });
-      }
-      expect(last).toBeLessThan(first * 10);
-    },
-    // The URLSearchParams variant URL-encodes the 2MB body on each of the 500
-    // requests - pure throughput that a debug build cannot fit in 20s, and
-    // ASAN instrumentation overruns the 20s release deadline the same way
-    // (observed 20000.61ms on the x64-asan lane).
-    isDebug || isASAN ? 120 * 1000 : 20 * 1000,
-  );
-});
+        const first = rss[0];
+        const last = rss[rss.length - 1];
+        if (!isCI || !(last < first * 10)) {
+          console.log({ rss, delta: (((last - first) / 1024 / 1024) | 0) + " MB" });
+        }
+        expect(last).toBeLessThan(first * 10);
+      },
+      // The URLSearchParams variant URL-encodes the 2MB body on every request, which takes a
+      // release build 15 to 20s and a debug or ASAN build much longer.
+      isDebug || isASAN ? 120 * 1000 : 60 * 1000,
+    );
+  },
+);
 
 test("do not leak", async () => {
   await using server = createServer((req, res) => {
     res.end();
-  }).listen(0);
-  await once(server, "listening");
+  });
 
   let url;
   let isDone = false;
@@ -175,7 +178,7 @@ test("do not leak", async () => {
     if (isDone) {
       return;
     }
-    url ??= new URL(`http://127.0.0.1:${server.address().port}`);
+    url ??= new URL(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}`);
     const controller = new AbortController();
     fetch(url, { signal: controller.signal })
       .then(res => res.arrayBuffer())
@@ -206,7 +209,7 @@ test("fetch(data:) with percent-encoding does not leak", async () => {
   // base64 output buffer on decode error). Each fetch of a percent-encoded
   // data: URL leaked ~len(url.data) bytes from bun.default_allocator.
   const script = `
-    const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+    const rss = process.memoryUsage.rss;
     // ~240KB of percent-encoded payload; the intermediate percent-decoded
     // buffer is allocated at url.data.len bytes and was previously leaked.
     const plain = "data:text/plain," + Buffer.alloc(240000, "%41").toString();
@@ -252,14 +255,42 @@ test("fetch(data:) with percent-encoding does not leak", async () => {
   expect(exitCode).toBe(0);
 }, 60000);
 
+test.concurrent("an unread chunked response does not hold memory for its framing", async () => {
+  const code = `
+    const { estimateShallowMemoryUsageOf } = require("bun:jsc");
+    const head = "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n";
+    const reply = head + Buffer.alloc(1024 * 6, "1\\r\\nx\\r\\n") + "0\\r\\n\\r\\n";
+    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: socket => void socket.write(reply) } });
+    const batch = () => Promise.all(Array.from({ length: 20 }, () => fetch("http://127.0.0.1:" + server.port)));
+
+    for (let i = 0; i < 10; i++) for (const res of await batch()) await res.bytes();
+    Bun.gc(true);
+    const baseline = process.memoryUsage.rss();
+
+    const held = [];
+    while (held.length < ${isASAN || isDebug ? 1500 : 10_000}) {
+      for (const res of await batch()) {
+        // Only a body that arrived with its head is in the allocation that it was decoded into.
+        if (estimateShallowMemoryUsageOf(res) > 1024) held.push(res);
+        else await res.bytes();
+      }
+    }
+    Bun.gc(true);
+    console.log(JSON.stringify({ deltaMiB: (process.memoryUsage.rss() - baseline) / 1024 / 1024 }));
+  `;
+
+  // Without the framing: 21 MiB in release, 4 MiB in debug. With it: 59 MiB and 12 MiB.
+  await expectRssDeltaBelow(["--smol", "-e", code], { release: 40, debug: 8.5 });
+});
+
 test("fetch() compress option does not leak bodies or compressor state", async () => {
   // Exercises:
   //  - all four encodings
-  //  - the custom-level path (allocates a temporary libdeflate compressor that
+  //  - the custom-level path (allocates a temporary compressor that
   //    must be freed each call)
-  //  - a small body (HTTP-thread LibdeflateState shared_buffer fast path)
-  //  - a ~700 KiB body (zlib-streaming slow path → per-request Vec, freed in
-  //    on_async_http_callback_raw)
+  //  - a small body (HTTP-thread CompressorState shared_buffer fast path)
+  //  - a ~700 KiB body (zlib-streaming slow path → per-request Vec, freed
+  //    with the request)
   using server = Bun.serve({
     port: 0,
     idleTimeout: 0,
@@ -277,13 +308,13 @@ test("fetch() compress option does not leak bodies or compressor state", async (
     // > 512 KiB shared buffer → slow path; large enough that the compressed
     // output also spans multiple socket writes.
     const big = Buffer.alloc(700 * 1024, "abcdefghij");
-    const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+    const rss = process.memoryUsage.rss;
     const opts = [
       { compress: "gzip" },
       { compress: "deflate" },
       { compress: "br" },
       { compress: "zstd" },
-      // custom level → temp libdeflate compressor alloc/free each call
+      // custom level → temp compressor alloc/free each call
       { compress: { encoding: "gzip", level: 1 } },
     ];
 
@@ -296,7 +327,7 @@ test("fetch() compress option does not leak bodies or compressor state", async (
       await Promise.all(promises);
     }
 
-    // Warm up: HTTP-thread LibdeflateState (lazy compressor + 512 KiB
+    // Warm up: HTTP-thread CompressorState (lazy compressor + 512 KiB
     // shared_buffer) is allocated once here and stays for the process.
     for (let i = 0; i < 10; i++) await round();
     Bun.gc(true);
@@ -326,18 +357,15 @@ test("fetch() compress option does not leak bodies or compressor state", async (
   expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
 }, 60000);
 
-// Response-side: a compressed body that arrives across many packets bypasses
-// the libdeflate one-shot fast path (InternalState.rs:256) and allocates a
-// boxed streaming Decompressor (zlib/brotli/zstd FFI handle) per request,
-// freed via Drop on InternalState::reset(). Dripping the body over chunked
-// transfer encoding forces handle_response_body_chunked_encoding_from_multiple_packets.
+// Response-side: a compressed body allocates a boxed streaming Decompressor (zlib/brotli/zstd) per request,
+// freed via Drop on InternalState::reset(). Dripping the body makes it allocate its window too.
 // Paired with compress: on the request side so the same loop covers the
 // multi-write send of a large compressed request body too.
 test("fetch() does not leak streaming decompressor state across fragmented compressed responses", async () => {
   const script = /* js */ `
     import { createServer } from "node:net";
     import { gzipSync, brotliCompressSync, zstdCompressSync } from "node:zlib";
-    const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+    const rss = process.memoryUsage.rss;
 
     const plain = Buffer.alloc(64 * 1024, "abcdefghij");
     const bodies = {
@@ -455,7 +483,7 @@ describe.each(["string", "object"])("fetch({proxy}) %s form does not leak the pr
         // JS string would make href_from_js return the same StringImpl every
         // call (only the refcount grows, RSS stays flat) and hide the leak.
         const pad = Buffer.alloc(256 * 1024, "a").toString();
-        const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+        const rss = process.memoryUsage.rss;
 
         async function hit(i) {
           const proxyUrl = "http://127.0.0.1:1/" + i + "/" + pad;
@@ -526,31 +554,42 @@ test.concurrent(
   async () => {
     // The leaked impl is "file://<resolved abs path>", and fetch_impl decodes
     // url.path into a stack PathBuffer that is 1024 bytes on macOS/BSD, 4096 on
-    // Linux, ~98 KiB on Windows. Use a ~900-byte path so decode_into succeeds on
-    // every platform and url_string is actually assigned, with enough iterations
-    // for the small per-call leak to show in RSS.
+    // Linux, ~98 KiB on Windows. Use a ~850-byte path so decode_into succeeds on
+    // every platform, with enough iterations for the small per-call leak to
+    // show in RSS. The file has to exist, or fetch() rejects without a Response.
+    using dir = tempDir("fetch-file-url-leak", {});
     const script = /* js */ `
-    const pad = Buffer.alloc(900, "a").toString();
-    // Windows strips the leading "/" then asserts is_absolute_windows() in
-    // PosixToWinNormalizer under debug_assertions, which needs a drive letter.
-    const prefix = process.platform === "win32" ? "file:///C:/" : "file:///";
-    const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
-    async function hit(i) {
-      // Fresh path per iteration so each leaked ref pins a distinct impl.
-      // The file does not exist; the Response is created (with url_string set)
-      // and the lazy Blob body is never read, so no fs I/O happens.
-      await fetch(prefix + i + pad);
+    import { mkdirSync, writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    import { pathToFileURL } from "node:url";
+
+    const component = Buffer.alloc(200, "a").toString();
+    const parent = join(process.cwd(), component, component, component, component);
+    mkdirSync(parent, { recursive: true });
+    const file = join(parent, "file.txt");
+    writeFileSync(file, "hello");
+    const url = pathToFileURL(file).href;
+
+    const rss = process.memoryUsage.rss;
+    async function hit() {
+      // Every call builds a fresh url_string impl for the Response. The lazy
+      // Blob body is never read, so the Response is the only thing created.
+      await fetch(url);
     }
-    for (let i = 0; i < 200; i++) { try { await hit(-i); } catch {} }
-    Bun.gc(true);
+    async function hits(count) {
+      for (let i = 0; i < count; i++) {
+        await hit();
+        if ((i & 255) === 0) Bun.gc(true);
+      }
+      Bun.gc(true);
+    }
+    // Warm up until the heap and allocator have reached their steady state, so
+    // the baseline is not taken while they are still growing.
+    await hits(10000);
     const baseline = rss();
 
     const ITERS = 20000;
-    for (let i = 0; i < ITERS; i++) {
-      try { await hit(i); } catch {}
-      if ((i & 1023) === 0) Bun.gc(true);
-    }
-    Bun.gc(true);
+    await hits(ITERS);
     const final = rss();
 
     const deltaMB = (final - baseline) / 1024 / 1024;
@@ -559,17 +598,18 @@ test.concurrent(
       finalMB: (final / 1024 / 1024) | 0,
       deltaMB: Math.round(deltaMB * 10) / 10,
     }));
-    // ~0.9 KiB × 20000 ≈ 18 MiB raw leak (measured ~32 MiB on debug+ASAN)
-    // when the extra ref is dropped on the floor; ~12 MiB noise with the fix.
-    if (deltaMB > 20) {
+    // Each leaked impl is ~0.9 KiB, so 20000 of them are ~17 MiB.
+    if (deltaMB > 10) {
       throw new Error("fetch(file://) leaked " + deltaMB.toFixed(1) + " MB over " + ITERS + " iterations");
     }
   `;
 
     await using proc = Bun.spawn({
       cmd: [bunExe(), "--smol", "-e", script],
+      cwd: String(dir),
       env: {
         ...bunEnv,
+        WebKitMallocForceEnabled: "1",
         ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "quarantine_size_mb=0"].filter(Boolean).join(":"),
       },
       stdout: "pipe",
@@ -673,10 +713,12 @@ describe("Request body HiveRef pool returns slot via Body.Value.deinit (does not
       kind,
       async () => {
         const script = `
-        const payload = Buffer.alloc(128 * 1024, 0x61); // 128 KiB of 'a'
+        // cycle() keeps 512 bodies alive, and gc() may not have returned them to the OS when rss() is
+        // sampled. That's 8 MiB of noise with 16 KiB bodies, far below the threshold.
+        const payload = Buffer.alloc(16 * 1024, 0x61); // 16 KiB of 'a'
         const str = payload.toString("latin1");
         const sharedBlob = new Blob([payload]);
-        const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+        const rss = process.memoryUsage.rss;
 
         function makeBody() {
           ${
@@ -705,18 +747,21 @@ describe("Request body HiveRef pool returns slot via Body.Value.deinit (does not
 
         const deltaMB = (final - baseline) / 1024 / 1024;
         console.log(JSON.stringify({ kind: "${kind}", baselineMB: (baseline / 1024 / 1024) | 0, finalMB: (final / 1024 / 1024) | 0, deltaMB: Math.round(deltaMB) }));
-        // 32 cycles * 512 Requests * 128 KiB = 2 GiB through the pool. If deinit() is
-        // skipped for any heap-backed variant, RSS climbs by ~2 GiB; with the
+        // 32 cycles * 512 Requests * 16 KiB = 256 MiB through the pool. If deinit() is
+        // skipped for any heap-backed variant, RSS climbs by ~256 MiB; with the
         // Zig semantics it stays flat. 64 MiB is well above GC/allocator noise.
-        // ASAN's quarantine retains freed allocations so widen the threshold there.
-        if (deltaMB > ${isASAN ? 320 : 64}) {
+        // The ASAN bound also has to stay below 256 MiB, so the child's quarantine is capped.
+        if (deltaMB > ${isASAN ? 128 : 64}) {
           throw new Error("Request body (${kind}) leaked " + Math.round(deltaMB) + " MB over 32 cycles of 512 Requests");
         }
       `;
 
         await using proc = Bun.spawn({
           cmd: [bunExe(), "--smol", "-e", script],
-          env: bunEnv,
+          env: {
+            ...bunEnv,
+            ...(isASAN && { ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS ?? ""}:quarantine_size_mb=32`.replace(/^:/, "") }),
+          },
           stdout: "pipe",
           stderr: "pipe",
         });
@@ -742,13 +787,13 @@ test("should not leak using readable stream", async () => {
     env: {
       ...bunEnv,
       SERVER_URL: server.url.href,
-      // ASAN's quarantine retains freed allocations so RSS stays elevated
-      // under bun-asan; the fixture only allows MAX_MEMORY_INCREASE MiB.
-      MAX_MEMORY_INCREASE: isASAN ? "64" : "5", // in MB
+      // Retaining the 128 KiB body per request adds ~32 MiB over the 250 sampled
+      // iterations, so the allowance has to stay below that under ASAN too.
+      MAX_MEMORY_INCREASE: isASAN ? "24" : "5", // in MB
       // The fixture asserts RSS stabilizes after iteration 250, but with the
       // default 256 MB quarantine the freed 128 KB bodies are never reused and
       // RSS keeps climbing through all 500 iterations (~97 MB past the sample
-      // point, over the 64 MB allowance). Cap the quarantine so freed churn
+      // point, far over the allowance). Cap the quarantine so freed churn
       // recycles and the stabilization the test asserts can actually happen.
       ...(isASAN && { ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS ?? ""}:quarantine_size_mb=32`.replace(/^:/, "") }),
     },
@@ -825,8 +870,41 @@ test(
   isASAN ? 30_000 : 5_000,
 );
 
-// The Response's abort listener takes a +1 on the AbortSignal; Response::destroy
-// must release it. Run in a subprocess so heapStats is not polluted by the
+test.concurrent("a body taken from under a pending text() unroots its promise", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const { heapStats } = require("bun:jsc");
+      const server = Bun.serve({
+        port: 0,
+        fetch: () => new Response(new ReadableStream({ start: c => c.enqueue(new Uint8Array(1)) })),
+      });
+      const rooted = () => heapStats().protectedObjectTypeCounts.Promise ?? 0;
+      async function once() {
+        const response = await fetch(server.url);
+        response.text();
+        await Bun.$\`\${process.execPath} --version < \${response}\`.quiet();
+      }
+      await once();
+      const before = rooted();
+      for (let i = 0; i < 4; i++) await once();
+      console.log(rooted() - before);
+      process.exit(0);
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("0\n");
+  expect(exitCode).toBe(0);
+});
+
+// The Response's abort listener takes a +1 on the AbortSignal; dropping the
+// Response must release it. Run in a subprocess so heapStats is not polluted by the
 // suite's other concurrent tests, and so the destruct-on-exit teardown of a
 // timeout signal with the listener still attached is exercised.
 // https://github.com/oven-sh/bun/issues/32659
@@ -836,8 +914,6 @@ test.concurrent(
     const script = `
     const { heapStats } = require("bun:jsc");
     const server = Bun.serve({ port: 0, fetch: () => new Response(new Uint8Array(8)) });
-    // Response::destroy releases the signal ref from its finalizer, so the
-    // signal becomes collectable only on the *next* GC.
     const count = async () => {
       Bun.gc(true);
       await new Promise(r => setImmediate(r));
@@ -874,6 +950,82 @@ test.concurrent(
   },
   isASAN ? 30_000 : 5_000,
 );
+
+test.concurrent("a fetch Response held only by its signal's abort listener is collected", async () => {
+  // A body past the receive high-water mark that is never read keeps the fetch in flight until the Response is finalized.
+  const script = `
+    const { heapStats } = require("bun:jsc");
+    const large = new Uint8Array(1024 * 1024);
+    const server = Bun.serve({ port: 0, fetch: request => new Response(request.url.endsWith("/large") ? large : new Uint8Array(8)) });
+    const statuses = [];
+    async function once(path, readBody) {
+      const controller = new AbortController();
+      const response = await fetch(new URL(path, server.url), { signal: controller.signal });
+      controller.signal.addEventListener("abort", () => statuses.push(response.status));
+      if (readBody) await response.arrayBuffer();
+    }
+    for (let i = 0; i < 16; i++) {
+      await once("/small", true);
+      await once("/small", false);
+      await once("/large", false);
+    }
+    let counts;
+    for (let i = 0; i < 10; i++) {
+      Bun.gc(true);
+      await new Promise(resolve => setImmediate(resolve));
+      counts = heapStats().objectTypeCounts;
+      if ((counts.Response ?? 0) <= 2 && (counts.AbortSignal ?? 0) <= 2) break;
+    }
+    server.stop(true);
+    console.log(JSON.stringify({ Response: counts.Response ?? 0, AbortSignal: counts.AbortSignal ?? 0 }));
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", script],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  const counts = JSON.parse(stdout.trim());
+  // The AbortSignal count includes the prototype object. Leaked: 48 and 49.
+  expect(counts.Response).toBeLessThanOrEqual(2);
+  expect(counts.AbortSignal).toBeLessThanOrEqual(2);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent("a fetch Response outlives the wrapper of the signal it was fetched with", async () => {
+  const script = `
+    const { heapStats } = require("bun:jsc");
+    const server = Bun.serve({ port: 0, fetch: () => new Response("hello") });
+    const responses = [];
+    for (let i = 0; i < 20; i++) responses.push(await fetch(server.url, { signal: new AbortController().signal }));
+    let counts;
+    for (let i = 0; i < 10; i++) {
+      Bun.gc(true);
+      await new Promise(resolve => setImmediate(resolve));
+      counts = heapStats().objectTypeCounts;
+      if ((counts.AbortSignal ?? 0) <= 2) break;
+    }
+    const clones = responses.map(response => response.clone());
+    const texts = await Promise.all([...responses, ...clones].map(response => response.text()));
+    server.stop(true);
+    console.log(JSON.stringify({ AbortSignal: counts.AbortSignal ?? 0, bodies: texts.filter(text => text === "hello").length }));
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", script],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  // The count includes the class's prototype object. Rooted by the Responses: 21.
+  const result = JSON.parse(stdout.trim());
+  expect(result.AbortSignal).toBeLessThanOrEqual(2);
+  expect(result.bodies).toBe(40);
+  expect(exitCode).toBe(0);
+});
 
 // https://github.com/oven-sh/bun/issues/32659
 test("aborting an in-flight streaming fetch() discards the buffered body and errors the reader", async () => {
@@ -949,7 +1101,7 @@ test("aborting in-flight streaming fetch() responses does not retain the buffere
       ITERATIONS: "60",
       // Unfixed, every held iteration retains its multi-MB buffered body
       // (>100MB total); 55 absorbs allocator noise (Windows release measured
-      // 32.8MB of it) while staying far below the leak.
+      // 37MB of it) while staying far below the leak.
       MAX_GROWTH_MB: "55",
       ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "quarantine_size_mb=0", "thread_local_quarantine_size_kb=0"]
         .filter(Boolean)
@@ -997,7 +1149,7 @@ test("fetch().arrayBuffer() of a large Content-Length body peaks at ~1x the payl
     socket.on("error", () => {});
   });
   await once(server.listen(0, "127.0.0.1"), "listening");
-  const { port } = server.address();
+  const { port } = server.address() as net.AddressInfo;
 
   try {
     await using proc = Bun.spawn({
@@ -1026,3 +1178,42 @@ test("fetch().arrayBuffer() of a large Content-Length body peaks at ~1x the payl
     server.close();
   }
 }, 60000);
+
+test.concurrent("a read that replaces a pending read unroots its promise", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const { heapStats } = require("bun:jsc");
+      const { Readable } = require("node:stream");
+      const server = Bun.serve({
+        port: 0,
+        fetch: () => new Response(new ReadableStream({ start: c => c.enqueue(new Uint8Array(1)) })),
+      });
+      const rooted = () => heapStats().protectedObjectTypeCounts.Promise ?? 0;
+      async function once() {
+        const { body } = await fetch(server.url);
+        const reader = body.getReader();
+        await reader.read();
+        reader.read().catch(() => {});
+        reader.releaseLock();
+        const readable = Readable.fromWeb(body).on("error", () => {}).resume();
+        await new Promise(setImmediate);
+        await new Promise(resolve => readable.on("close", resolve).destroy());
+      }
+      await once();
+      const before = rooted();
+      for (let i = 0; i < 4; i++) await once();
+      console.log(rooted() - before);
+      process.exit(0);
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("0\n");
+  expect(exitCode).toBe(0);
+});

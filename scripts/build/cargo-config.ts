@@ -9,11 +9,11 @@
  * real toolchain (`cfg.hostCxx`), so we write the per-target `linker = `
  * lines from that discovered path rather than hardcoding one.
  *
- * For the `bun bd` / ninja build this file is purely advisory: `rust.ts`
- * passes `CARGO_TARGET_<TRIPLE>_LINKER = cfg.cxx` (plus `CC`/`CXX`/`AR`) and
- * `-Clink-arg=-fuse-ld=lld` directly on the cargo invocation's environment,
- * which override anything here. The file matters for a contributor running
- * `cargo build` / `cargo check` directly, and for rust-analyzer.
+ * For the `bun bd` build this file is purely advisory: `rust.ts`
+ * passes `-C linker=` (plus `CC`/`CXX`/`AR` in the environment) and
+ * `-Clink-arg=-fuse-ld=lld` on every rustc edge itself, which overrides
+ * anything here. The file matters for a contributor running `cargo build` /
+ * `cargo check` directly, and for rust-analyzer.
  *
  * `writeIfChanged` semantics (precedent: `depVersionsHeader.ts`) so a
  * reconfigure with an unchanged toolchain doesn't bump the file's mtime and
@@ -39,7 +39,7 @@ function tripleOs(triple: string): "linux" | "darwin" | "windows" | "freebsd" {
  * discovered host clang++ can drive the link (a linux clang++ links every
  * linux arch's staticlib; macOS clang is multi-arch) — use the absolute path
  * so a versioned/non-PATH toolchain still works. For a foreign OS we don't
- * have a verified cross-linker path; `cargo check` never links and the ninja
+ * have a verified cross-linker path; `cargo check` never links and our
  * build sets the linker via env anyway, so fall back to the conventional
  * driver name and let PATH resolve it if someone actually cross-links.
  */
@@ -47,11 +47,11 @@ function linkerFor(triple: string, cfg: Config): string {
   // android needs the NDK sysroot/runtimes; musl needs a different libc/sysroot.
   // The host's gnu clang++ isn't a valid driver for either even on a linux
   // host, so fall back to the conventional driver name (PATH-resolved) —
-  // matches the foreign-OS case below. `cargo check` never links, and the ninja
-  // build sets the linker via `CARGO_TARGET_<T>_LINKER` env anyway.
+  // matches the foreign-OS case below. `cargo check` never links, and our
+  // build passes `-C linker=` on its rustc edges anyway.
   if (triple.includes("android") || triple.includes("musl")) return "clang++";
   // cfg.hostCxx, not cfg.cxx: this entry covers HOST artifacts (build
-  // scripts, proc-macros) even during ninja builds, and when cross-compiling
+  // scripts, proc-macros) even during our builds, and when cross-compiling
   // for windows cfg.cxx is clang-cl — not a valid posix link driver.
   return tripleOs(triple) === cfg.host.os ? cfg.hostCxx : "clang++";
 }
@@ -61,8 +61,8 @@ function linkerFor(triple: string, cfg: Config): string {
  * Returns the absolute path written.
  *
  * Windows-msvc targets are omitted: the MSVC linker isn't a clang driver and
- * doesn't take `-fuse-ld=lld`; that path is handled entirely via env in
- * `rust.ts` (`CARGO_TARGET_..._LINKER = cfg.msvcLinker`).
+ * doesn't take `-fuse-ld=lld`; that path is handled entirely in `rust.ts`
+ * (`-C linker=<cfg.msvcLinker>` on the rustc edges).
  */
 export function generateCargoConfig(cfg: Config): string {
   const outPath = resolve(cfg.cwd, ".cargo", "config.toml");
@@ -94,8 +94,10 @@ export function generateCargoConfig(cfg: Config): string {
     // CARGO_ENCODED_RUSTFLAGS themselves (the lolhtml dep edge, plain
     // `cargo build`/`cargo check`, rust-analyzer); real linker errors still
     // fail the link.
+    // force-frame-pointers: `bun_core::return_address()` reads the frame pointer, and an optimized `cargo test` without
+    // it ends in a segfault at the first file descriptor that is closed.
     lines.push(
-      `rustflags = ["-C", "link-arg=-fuse-ld=lld", "-C", "link-arg=-Qunused-arguments", "-A", "linker_messages"]`,
+      `rustflags = ["-C", "force-frame-pointers=yes", "-C", "link-arg=-fuse-ld=lld", "-C", "link-arg=-Qunused-arguments", "-A", "linker_messages"]`,
     );
   }
   lines.push("");

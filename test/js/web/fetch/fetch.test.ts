@@ -1,3 +1,4 @@
+// @ts-expect-error no such export
 import { AnyFunction, serve, ServeOptions, Server, sleep, TCPSocketListener } from "bun";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { chmodSync, closeSync, ftruncateSync, openSync, rmSync, writeFileSync } from "fs";
@@ -13,13 +14,13 @@ import {
   isDebug,
   isFlaky,
   isMacOS,
+  isRoot,
   isWindows,
   rss,
   runFixtureMaxRSS,
   tempDir,
   tls,
   tmpdirSync,
-  withoutAggressiveGC,
 } from "harness";
 
 import { once } from "events";
@@ -29,18 +30,19 @@ import net from "net";
 import { join } from "path";
 import { Readable } from "stream";
 import { gzipSync } from "zlib";
+import { deadPort } from "../../bun/http/proxy-stress-helpers";
 
 const tmp_dir = tmpdirSync();
 const fetchFixture3 = join(import.meta.dir, "fetch-leak-test-fixture-3.js");
 const fetchFixture4 = join(import.meta.dir, "fetch-leak-test-fixture-4.js");
-let server: Server;
+let server: Server<undefined>;
 function startServer({ fetch, ...options }: ServeOptions) {
   server = serve({
     idleTimeout: 0,
     ...options,
     fetch,
     port: 0,
-  });
+  } as ServeOptions);
   return server;
 }
 
@@ -90,7 +92,7 @@ describe("fetch data urls", () => {
 
     var blob = await res.blob();
     expect(blob.size).toBe(13);
-    expect(blob.type).toBe("text/plain;charset=utf-8");
+    expect(blob.type).toBe("text/plain");
     expect(blob.text()).resolves.toBe("Hello, World!");
   });
   it("percent encoded (invalid)", async () => {
@@ -108,7 +110,7 @@ describe("fetch data urls", () => {
 
     var blob = await res.blob();
     expect(blob.size).toBe(13);
-    expect(blob.type).toBe("text/plain;charset=utf-8");
+    expect(blob.type).toBe("text/plain;charset=us-ascii");
     expect(blob.text()).resolves.toBe("Hello, World!");
 
     url = "data:,helloworld!";
@@ -119,7 +121,7 @@ describe("fetch data urls", () => {
 
     blob = await res.blob();
     expect(blob.size).toBe(11);
-    expect(blob.type).toBe("text/plain;charset=utf-8");
+    expect(blob.type).toBe("text/plain;charset=us-ascii");
     expect(blob.text()).resolves.toBe("helloworld!");
   });
   it("unstrict parsing of invalid URL characters", async () => {
@@ -131,7 +133,7 @@ describe("fetch data urls", () => {
 
     var blob = await res.blob();
     expect(blob.size).toBe(4);
-    expect(blob.type).toBe("application/json;charset=utf-8");
+    expect(blob.type).toBe("application/json");
     expect(blob.text()).resolves.toBe("{{}}");
   });
   it("unstrict parsing of double percent characters", async () => {
@@ -143,7 +145,7 @@ describe("fetch data urls", () => {
 
     var blob = await res.blob();
     expect(blob.size).toBe(9);
-    expect(blob.type).toBe("application/json;charset=utf-8");
+    expect(blob.type).toBe("application/json");
     expect(blob.text()).resolves.toBe("{%{}%%}%%");
   });
   it("data url (invalid)", async () => {
@@ -151,6 +153,17 @@ describe("fetch data urls", () => {
     expect(async () => {
       await fetch(url);
     }).toThrow("failed to fetch the data URL");
+  });
+  it("a media type with many parameters is serialized in linear time", async () => {
+    // ";aaaa=1;aaab=1;aaac=1" and so on. A Buffer, because a debug build concatenates strings slowly.
+    const count = 100_000;
+    const bytes = Buffer.alloc(count * 7, ";aaaa=1");
+    for (let i = 0; i < count; i++) {
+      for (let digit = 4, rest = i; rest > 0; digit--, rest = Math.floor(rest / 26)) bytes[i * 7 + digit] += rest % 26;
+    }
+    const parameters = bytes.latin1Slice();
+    const res = await fetch(`data:text/plain${parameters};AAAB=2,x`);
+    expect(res.headers.get("content-type") === "text/plain" + parameters).toBe(true);
   });
   it("emoji", async () => {
     var url = "data:,😀";
@@ -162,7 +175,7 @@ describe("fetch data urls", () => {
 
     var blob = await res.blob();
     expect(blob.size).toBe(4);
-    expect(blob.type).toBe("text/plain;charset=utf-8");
+    expect(blob.type).toBe("text/plain;charset=us-ascii");
     expect(blob.text()).resolves.toBe("😀");
   });
   it("should work with Request", async () => {
@@ -174,7 +187,7 @@ describe("fetch data urls", () => {
 
     var blob = await res.blob();
     expect(blob.size).toBe(13);
-    expect(blob.type).toBe("text/plain;charset=utf-8");
+    expect(blob.type).toBe("text/plain;charset=us-ascii");
     expect(blob.text()).resolves.toBe("Hello, World!");
 
     req = new Request("data:,😀");
@@ -185,7 +198,7 @@ describe("fetch data urls", () => {
 
     blob = await res.blob();
     expect(blob.size).toBe(4);
-    expect(blob.type).toBe("text/plain;charset=utf-8");
+    expect(blob.type).toBe("text/plain;charset=us-ascii");
     expect(blob.text()).resolves.toBe("😀");
   });
   it("should work with Request (invalid)", async () => {
@@ -277,7 +290,7 @@ describe("AbortSignal", () => {
     const controller = new AbortController();
     const signal = controller.signal;
     signal.addEventListener("abort", ev => {
-      const target = ev.currentTarget!;
+      const target = ev.currentTarget! as AbortSignal;
       expect(target).toBeDefined();
       expect(target.aborted).toBe(true);
       expect(target.reason).toBeDefined();
@@ -292,7 +305,7 @@ describe("AbortSignal", () => {
     try {
       await Promise.all([fetch(server.url, { signal: signal }).then(res => res.text()), manualAbort()]);
       expect.unreachable();
-    } catch (e) {
+    } catch (e: any) {
       expect(e?.message).toEqual("The operation was aborted.");
       expect(e?.name).toEqual("AbortError");
       expect(e?.constructor.name).toEqual("DOMException");
@@ -386,7 +399,7 @@ describe("AbortSignal", () => {
     }
 
     try {
-      const request = new Request(server.url, { signal });
+      const request = new Request(server.url as any, { signal });
       await Promise.all([fetch(request).then(res => res.text()), manualAbort()]);
       expect(() => {}).toThrow();
     } catch (ex: any) {
@@ -404,7 +417,7 @@ describe("AbortSignal", () => {
       controller.abort(reason);
       const p = fetch("http://127.0.0.1:1/", { signal: controller.signal });
       expect(Bun.peek.status(p)).toBe("rejected");
-      expect(Bun.peek(p)).toBe(reason);
+      expect<unknown>(Bun.peek(p)).toBe(reason);
       await p.catch(() => {});
     }
     {
@@ -413,7 +426,7 @@ describe("AbortSignal", () => {
       controller.abort();
       const p = fetch("http://127.0.0.1:1/", { signal: controller.signal });
       expect(Bun.peek.status(p)).toBe("rejected");
-      const err = Bun.peek(p);
+      const err: unknown = Bun.peek(p);
       expect(err).toBeInstanceOf(DOMException);
       expect((err as DOMException).name).toBe("AbortError");
       expect(err).toBe(controller.signal.reason);
@@ -427,7 +440,7 @@ describe("AbortSignal", () => {
       const req = new Request("http://127.0.0.1:1/", { signal: controller.signal });
       const p = fetch(req);
       expect(Bun.peek.status(p)).toBe("rejected");
-      expect(Bun.peek(p)).toBe(reason);
+      expect<unknown>(Bun.peek(p)).toBe(reason);
       await p.catch(() => {});
     }
     {
@@ -435,7 +448,7 @@ describe("AbortSignal", () => {
       const reason = new Error("pre-aborted-static");
       const p = fetch("http://127.0.0.1:1/", { signal: AbortSignal.abort(reason) });
       expect(Bun.peek.status(p)).toBe("rejected");
-      expect(Bun.peek(p)).toBe(reason);
+      expect<unknown>(Bun.peek(p)).toBe(reason);
       await p.catch(() => {});
     }
     {
@@ -445,7 +458,7 @@ describe("AbortSignal", () => {
       controller.abort(reason);
       const p = fetch({ url: "http://127.0.0.1:1/", signal: controller.signal } as any);
       expect(Bun.peek.status(p)).toBe("rejected");
-      expect(Bun.peek(p)).toBe(reason);
+      expect<unknown>(Bun.peek(p)).toBe(reason);
       await p.catch(() => {});
     }
     {
@@ -474,7 +487,7 @@ describe("AbortSignal", () => {
       });
       const p = fetch(req);
       expect(Bun.peek.status(p)).toBe("rejected");
-      expect(Bun.peek(p)).toBe(reason);
+      expect<unknown>(Bun.peek(p)).toBe(reason);
       expect(req.bodyUsed).toBe(true);
       await p.catch(() => {});
     }
@@ -494,7 +507,7 @@ describe("AbortSignal", () => {
         signal: AbortSignal.abort(reason),
       });
       expect(Bun.peek.status(p)).toBe("rejected");
-      expect(Bun.peek(p)).toBe(reason);
+      expect<unknown>(Bun.peek(p)).toBe(reason);
       await p.catch(() => {});
       expect(cancelReason).toBe(reason);
       expect(stream.locked).toBe(false);
@@ -542,7 +555,7 @@ describe("Headers", () => {
     });
     const result = await fetch(`http://${server.hostname}:${server.port}/`);
     const value = result.headers.get("content-encoding");
-    const body = await result.json();
+    const body: any = await result.json();
     expect(value).toBe("gzip");
     expect(body).toBeDefined();
     expect(body.message).toBe("Hello world");
@@ -584,7 +597,7 @@ describe("Headers", () => {
       ["X-bun", "abc"],
       ["X-bun", "def"],
     ]).toJSON();
-    expect(headers).toEqual({
+    expect<unknown>(headers).toEqual({
       "x-bun": "abc, def",
       "set-cookie": ["foo=bar", "bar=baz"],
     });
@@ -782,7 +795,7 @@ describe("fetch", () => {
       fetch(req) {
         return new Response(req.body);
       },
-      hostname: "localhost",
+      hostname: "127.0.0.1",
     });
 
     // POST with body
@@ -800,6 +813,19 @@ describe("fetch", () => {
       }).toThrow("fetch() request with GET/HEAD method cannot have body.");
     }),
   );
+
+  // https://github.com/oven-sh/bun/issues/19615
+  it.concurrent("reads the body of a TRACE response", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: req => new Response(`${req.method} x-foo: ${req.headers.get("x-foo")}`),
+    });
+    // The second request reuses the socket, so it fails if the first body was left unread.
+    for (let i = 0; i < 2; i++) {
+      const res = await fetch(server.url, { method: "TRACE", headers: { "X-Foo": "bar" } });
+      expect({ status: res.status, body: await res.text() }).toEqual({ status: 200, body: "TRACE x-foo: bar" });
+    }
+  });
 
   // WHATWG Fetch only forbids a body for GET and HEAD. OPTIONS with content is
   // legal HTTP (RFC 9110 §9.3.7) and must be sent, not rejected.
@@ -829,7 +855,7 @@ describe("fetch", () => {
       fetch(req) {
         return new Response(req.headers.get("content-length"));
       },
-      hostname: "localhost",
+      hostname: "127.0.0.1",
     });
 
     // POST with body
@@ -967,14 +993,7 @@ function testBlobInterface(blobbyConstructor: { (..._: any[]): any }, hasBlobFn?
         const compare = new Uint8Array(await response.arrayBuffer());
         if (withGC) gc();
 
-        withoutAggressiveGC(() => {
-          for (let i = 0; i < compare.length; i++) {
-            if (withGC) gc();
-
-            expect(compare[i]).toBe(bytes[i]);
-            if (withGC) gc();
-          }
-        });
+        expect(compare).toEqual(bytes);
         if (withGC) gc();
       });
 
@@ -990,14 +1009,8 @@ function testBlobInterface(blobbyConstructor: { (..._: any[]): any }, hasBlobFn?
         const compare = await response.bytes();
         if (withGC) gc();
 
-        withoutAggressiveGC(() => {
-          for (let i = 0; i < compare.length; i++) {
-            if (withGC) gc();
-
-            expect(compare[i]).toBe(bytes[i]);
-            if (withGC) gc();
-          }
-        });
+        expect(compare).toBeInstanceOf(Uint8Array);
+        expect(compare).toEqual(bytes);
         if (withGC) gc();
       });
 
@@ -1015,14 +1028,7 @@ function testBlobInterface(blobbyConstructor: { (..._: any[]): any }, hasBlobFn?
         const compare = new Uint8Array(await response.arrayBuffer());
         if (withGC) gc();
 
-        withoutAggressiveGC(() => {
-          for (let i = 0; i < compare.length; i++) {
-            if (withGC) gc();
-
-            expect(compare[i]).toBe(bytes[i]);
-            if (withGC) gc();
-          }
-        });
+        expect(compare).toEqual(bytes);
         if (withGC) gc();
       });
 
@@ -1040,14 +1046,8 @@ function testBlobInterface(blobbyConstructor: { (..._: any[]): any }, hasBlobFn?
         const compare = await response.bytes();
         if (withGC) gc();
 
-        withoutAggressiveGC(() => {
-          for (let i = 0; i < compare.length; i++) {
-            if (withGC) gc();
-
-            expect(compare[i]).toBe(bytes[i]);
-            if (withGC) gc();
-          }
-        });
+        expect(compare).toBeInstanceOf(Uint8Array);
+        expect(compare).toEqual(bytes);
         if (withGC) gc();
       });
 
@@ -1072,10 +1072,10 @@ function testBlobInterface(blobbyConstructor: { (..._: any[]): any }, hasBlobFn?
           await new Promise(resolve => setTimeout(resolve, 1));
           if (withGC) gc();
           expect(out).toBe(text);
-          const first = await blobed.arrayBuffer();
+          const first = new Uint8Array(await blobed.arrayBuffer());
           const initial = first[0];
           first[0] = 254;
-          const second = await blobed.arrayBuffer();
+          const second = new Uint8Array(await blobed.arrayBuffer());
           expect(second[0]).toBe(initial);
           expect(first[0]).toBe(254);
         });
@@ -1089,7 +1089,7 @@ describe.concurrent("Bun.file", () => {
     const blob = new Blob([data]);
     const buffer = Bun.peek(blob.arrayBuffer()) as ArrayBuffer;
     const path = join(tmp_dir, `tmp-${count++}.bytes`);
-    writeFileSync(path, buffer);
+    writeFileSync(path, buffer as any);
     const file = Bun.file(path);
     expect(blob.size).toBe(file.size);
     expect(file.lastModified).toBeGreaterThan(0);
@@ -1111,8 +1111,9 @@ describe.concurrent("Bun.file", () => {
     }
   }
 
-  // on Windows the creator of the file will be able to read from it so this test is disabled on it
-  describe.skipIf(isWindows)("bad permissions throws", () => {
+  // on Windows the creator of the file will be able to read from it so this test is disabled on it;
+  // root can read it anywhere, so it is disabled there as well
+  describe.skipIf(isWindows || isRoot)("bad permissions throws", () => {
     const path = join(tmp_dir, "my-new-file");
     beforeAll(async () => {
       await Bun.write(path, "hey");
@@ -1293,7 +1294,7 @@ describe("Response", () => {
         const output = JSON.stringify(input);
         expect(await Response.json(input).text()).toBe(output);
       }
-      // JSON.stringify() returns undefined
+      // No argument gives an empty body. An explicit undefined throws.
       expect(await Response.json().text()).toBe("");
       // JSON.stringify("") returns '""'
       expect(await Response.json("").text()).toBe('""');
@@ -1580,13 +1581,13 @@ describe("Response", () => {
   });
 
   it("should work with bigint", () => {
-    var r = new Response("hello status", { status: 200n });
+    var r = new Response("hello status", { status: 200n as any });
     expect(r.status).toBe(200);
-    r = new Response("hello status", { status: 599n });
+    r = new Response("hello status", { status: 599n as any });
     expect(r.status).toBe(599);
-    r = new Response("hello status", { status: BigInt(200) });
+    r = new Response("hello status", { status: BigInt(200) as any });
     expect(r.status).toBe(200);
-    r = new Response("hello status", { status: BigInt(599) });
+    r = new Response("hello status", { status: BigInt(599) as any });
     expect(r.status).toBe(599);
   });
   testBlobInterface(data => new Response(data), true);
@@ -1719,12 +1720,11 @@ it("Request({}) throws", async () => {
 it("Request({toString() { throw 'wat'; } }) throws", async () => {
   expect(
     () =>
-      // @ts-expect-error
       new Request({
         toString() {
           throw "wat";
         },
-      }),
+      } as any),
   ).toThrow("wat");
 });
 
@@ -1744,18 +1744,29 @@ it("#2794", () => {
   expect(typeof Bun.fetch.bind).toBe("function");
 });
 
-it("#3545", () => {
-  expect(() => fetch("http://example.com?a=b")).not.toThrow();
+it("#3545", async () => {
+  // A query directly after the host, with no path, used to fail to open the socket.
+  using server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const { pathname, search } = new URL(req.url);
+      return Response.json({ pathname, search });
+    },
+  });
+  const response = await fetch(`${server.url.origin}?a=b`);
+  expect(await response.json()).toEqual({ pathname: "/", search: "?a=b" });
+  expect(response.url).toBe(`${server.url.origin}/?a=b`);
+  expect(response.status).toBe(200);
 });
 
-it("invalid header doesnt crash", () => {
-  expect(() =>
-    fetch("http://example.com", {
-      headers: {
-        ["lol!!!!!" + "emoji" + "😀"]: "hello",
-      },
-    }),
-  ).toThrow();
+it("invalid header doesnt crash", async () => {
+  const promise = fetch("http://127.0.0.1:1/", {
+    headers: {
+      ["lol!!!!!" + "emoji" + "😀"]: "hello",
+    },
+  });
+  await expect(promise).rejects.toBeInstanceOf(TypeError);
+  await expect(promise).rejects.toThrow("Invalid header name: 'lol!!!!!emoji😀'");
 });
 
 it("new Request(https://example.com, otherRequest) uses url from left instead of right", () => {
@@ -1790,6 +1801,240 @@ it("fetch() file:// works", async () => {
   expect(fileResponseText).toEqual(bunFileText);
   gc(true);
 });
+describe("fetch() file:// rejects a path that cannot be read", () => {
+  // The reported path keeps the URL's forward slashes.
+  const reportedPath = (path: string) => (isWindows ? path.replaceAll("\\", "/") : path);
+
+  it("ENOENT for a missing file", async () => {
+    using dir = tempDir("fetch-file-url", { "exists.txt": "exists" });
+    const missing = join(String(dir), "missing.txt");
+    const url = Bun.pathToFileURL(missing);
+    for (const input of [url.href, url, new Request(url.href)]) {
+      await expect(fetch(input)).rejects.toMatchObject({
+        name: "TypeError",
+        code: "ENOENT",
+        syscall: "stat",
+        path: reportedPath(missing),
+      });
+    }
+    const response = await fetch(Bun.pathToFileURL(join(String(dir), "exists.txt")));
+    expect([response.status, await response.text()]).toEqual([200, "exists"]);
+  });
+
+  it("EISDIR for a directory", async () => {
+    using dir = tempDir("fetch-file-url", {});
+    await expect(fetch(Bun.pathToFileURL(String(dir)))).rejects.toMatchObject({
+      name: "TypeError",
+      code: "EISDIR",
+      syscall: "read",
+      path: reportedPath(String(dir)),
+    });
+  });
+
+  it.skipIf(isWindows)("but resolves for a FIFO without opening it", async () => {
+    using dir = tempDir("fetch-file-url", {});
+    const fifo = join(String(dir), "pipe");
+    mkfifo(fifo);
+    // The pipe never gets a writer, so opening it would block.
+    expect((await fetch(Bun.pathToFileURL(fifo))).status).toBe(200);
+  });
+
+  it.skipIf(isWindows)("but resolves for a character device", async () => {
+    const response = await fetch("file:///dev/null");
+    expect([response.status, await response.text()]).toEqual([200, ""]);
+  });
+});
+it("fetch() file:// rejects a host that is not this machine", async () => {
+  const path = Bun.fileURLToPath(new URL("fixture.html", import.meta.url));
+  const expected = await Bun.file(path).text();
+  const pathname = new URL(import.meta.url).pathname.replace(/[^/]*$/, "fixture.html");
+  const outcome = (url: string) =>
+    fetch(url).then(
+      r => r.text(),
+      e => `${e.name} ${e.code}: ${e.message}`,
+    );
+  expect(await outcome(`file://${pathname}`)).toBe(expected);
+  expect(await outcome(`file://localhost${pathname}`)).toBe(expected);
+  expect(await outcome(`file://LOCALHOST${pathname}`)).toBe(expected);
+  const rejected =
+    `TypeError ERR_INVALID_FILE_URL_HOST: File URL host must be "localhost" or empty` +
+    (isWindows ? ": fetch() does not read UNC paths" : ` on ${process.platform}`);
+  expect(await outcome(`file://any.host${pathname}`)).toBe(rejected);
+  expect(await outcome(`file://127.0.0.1${pathname}`)).toBe(rejected);
+  // fileURLToPath's other rule: an encoded separator would become a real one.
+  const encoded =
+    "TypeError ERR_INVALID_FILE_URL_PATH: File URL path must not include encoded " +
+    (isWindows ? "\\ or / characters" : "/ characters");
+  expect(await outcome(`file://${pathname.replace(/\/([^/]*)$/, "%2F$1")}`)).toBe(encoded);
+  expect(await outcome(`file://${pathname.replace(/\/([^/]*)$/, "/sub/..%2f$1")}`)).toBe(encoded);
+});
+
+it("fetch() file:// rejects a path with an encoded NUL", async () => {
+  using dir = tempDir("fetch-file-nul", { "note.txt": "NOTE-TXT" });
+  const url = Bun.pathToFileURL(join(String(dir), "note.txt")).href;
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `for (const url of process.argv.slice(1)) {
+        const outcome = fetch(url).then(
+          async r => r.status + " " + (await r.text()),
+          e => e.name + " " + e.code + ": " + e.message,
+        );
+        console.log(await outcome);
+      }`,
+      url,
+      url + "%00.png",
+      url + "%00",
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  // Bun.file(url) and node:fs report the same error for this URL.
+  const rejected = (suffix: string) =>
+    "TypeError ERR_INVALID_ARG_VALUE: The argument 'path' must be a string, Uint8Array, or URL without null bytes. " +
+    `Received ${JSON.stringify(decodeURIComponent(new URL(url).pathname) + suffix)}`;
+  expect(stdout.split("\n")).toEqual(["200 NOTE-TXT", rejected("\0.png"), rejected("\0"), ""]);
+  expect(exitCode).toBe(0);
+});
+
+it("proxy: true is rejected, since it names no proxy", async () => {
+  expect(await fetch("http://example.invalid/", { proxy: true } as any).catch(e => e.code)).toBe(
+    "ERR_INVALID_ARG_TYPE",
+  );
+  expect(() => new Bun.FetchSession({ proxy: true } as any)).toThrow(
+    'The "proxy" argument must be a string, a URL, an object with a "url", or false. Received type boolean (true)',
+  );
+});
+
+it("URL userinfo is sent as Basic credentials unless an Authorization header is given", async () => {
+  const seen: Record<string, string | null> = {};
+  using server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      seen[new URL(req.url).pathname] = req.headers.get("authorization");
+      return new Response(req.url);
+    },
+  });
+  const base = `localhost:${server.port}`;
+  const urls = await Promise.all(
+    [
+      fetch(`http://user:p%40ss@${base}/a`),
+      fetch(`http://user@${base}/b`),
+      fetch(new Request(`http://user:pass@${base}/c`)),
+      fetch(`http://user:pass@${base}/d`, { headers: { authorization: "Bearer explicit" } }),
+      fetch(`http://${base}/e`),
+    ].map(p => p.then(r => r.text())),
+  );
+  // The request line and Host never carry the userinfo.
+  expect(urls).toEqual(["a", "b", "c", "d", "e"].map(p => `http://${base}/${p}`));
+  expect(seen).toEqual({
+    "/a": `Basic ${btoa("user:p@ss")}`,
+    "/b": `Basic ${btoa("user:")}`,
+    "/c": `Basic ${btoa("user:pass")}`,
+    "/d": "Bearer explicit",
+    "/e": null,
+  });
+});
+
+it("URL userinfo does not displace the Content-Type a body brings", async () => {
+  using server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const form = await req.formData();
+      return Response.json({ authorization: req.headers.get("authorization"), field: form.get("field") });
+    },
+  });
+  const body = new FormData();
+  body.set("field", "value");
+  const response = await fetch(`http://user:pass@localhost:${server.port}/`, { method: "POST", body });
+  expect(await response.json()).toEqual({ authorization: `Basic ${btoa("user:pass")}`, field: "value" });
+});
+
+it("URL credentials are not forwarded on a cross-origin redirect", async () => {
+  const seen: (string | null)[] = [];
+  using target = Bun.serve({
+    port: 0,
+    fetch(req) {
+      seen.push(req.headers.get("authorization"));
+      return new Response("target");
+    },
+  });
+  using origin = Bun.serve({
+    port: 0,
+    fetch(req) {
+      seen.push(req.headers.get("authorization"));
+      return Response.redirect(`http://localhost:${target.port}/`, 302);
+    },
+  });
+  expect(await (await fetch(`http://user:pass@localhost:${origin.port}/`)).text()).toBe("target");
+  expect(seen).toEqual([`Basic ${btoa("user:pass")}`, null]);
+});
+
+it("URL credentials survive a same-origin redirect whose Location leaves them out", async () => {
+  const seen: [string, string | null][] = [];
+  using server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const { pathname } = new URL(req.url);
+      seen.push([pathname, req.headers.get("authorization")]);
+      return pathname === "/a" ? Response.redirect(`http://localhost:${server.port}/b`, 302) : new Response("b");
+    },
+  });
+  expect(await (await fetch(`http://user:pass@localhost:${server.port}/a`)).text()).toBe("b");
+  const basic = `Basic ${btoa("user:pass")}`;
+  expect(seen).toEqual([
+    ["/a", basic],
+    ["/b", basic],
+  ]);
+});
+
+it("connection failures reject with an errno-style code that the message starts with", async () => {
+  using dead = await deadPort();
+  const refused = await fetch(`http://127.0.0.1:${dead.port}/`).catch(e => e);
+  expect({ name: refused.name, code: refused.code, syscall: refused.syscall, message: refused.message }).toEqual({
+    name: "TypeError",
+    code: "ECONNREFUSED",
+    syscall: "connect",
+    message: "ECONNREFUSED: Unable to connect. Is the computer able to access the url?",
+  });
+
+  // A name with several addresses, none of which accepts: the path Windows reports differently.
+  const viaName = await fetch(`http://localhost:${dead.port}/`).catch(e => e);
+  expect(viaName.code).toBe("ECONNREFUSED");
+  // The URL an error names does not carry the URL's credentials.
+  const withUserinfo = await fetch(`http://user:secret@127.0.0.1:${dead.port}/x`).catch(e => e);
+  expect(withUserinfo.path).toBe(`http://127.0.0.1:${dead.port}/x`);
+
+  const resetter = net.createServer(socket => socket.once("data", () => socket.destroy()));
+  resetter.listen(0, "127.0.0.1");
+  await once(resetter, "listening");
+  try {
+    const reset = await fetch(`http://127.0.0.1:${(resetter.address() as net.AddressInfo).port}/`, {
+      method: "POST",
+      body: "not retried",
+    }).catch(e => e);
+    expect({ name: reset.name, code: reset.code, message: reset.message }).toEqual({
+      name: "TypeError",
+      code: "ECONNRESET",
+      message:
+        "ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()",
+    });
+  } finally {
+    resetter.close();
+  }
+
+  using looping = Bun.serve({ port: 0, fetch: req => Response.redirect(req.url, 302) });
+  const tooMany = await fetch(looping.url, { maxRedirects: 2 }).catch(e => e);
+  expect({ code: tooMany.code, message: tooMany.message }).toEqual({
+    code: "TooManyRedirects",
+    message:
+      "TooManyRedirects: The response redirected too many times. For more information, pass `verbose: true` in the second argument to fetch()",
+  });
+});
+
 it("cloned response headers are independent before accessing", () => {
   const response = new Response("hello", {
     headers: {
@@ -1833,12 +2078,12 @@ it("should work with http 100 continue", async () => {
     });
 
     const { promise: start, resolve } = Promise.withResolvers();
-    server.listen(8080, resolve);
+    server.listen(0, "127.0.0.1", resolve);
 
     await start;
 
     const address = server.address() as net.AddressInfo;
-    const result = await fetch(`http://localhost:${address.port}`).then(r => r.text());
+    const result = await fetch(`http://127.0.0.1:${address.port}`).then(r => r.text());
     expect(result).toBe("Hello, World!");
   } finally {
     server?.close();
@@ -1863,12 +2108,12 @@ it("should work with http 100 continue on the same buffer", async () => {
     });
 
     const { promise: start, resolve } = Promise.withResolvers();
-    server.listen(8080, resolve);
+    server.listen(0, "127.0.0.1", resolve);
 
     await start;
 
     const address = server.address() as net.AddressInfo;
-    const result = await fetch(`http://localhost:${address.port}`).then(r => r.text());
+    const result = await fetch(`http://127.0.0.1:${address.port}`).then(r => r.text());
     expect(result).toBe("Hello, World!");
   } finally {
     server?.close();
@@ -2002,7 +2247,7 @@ it("same-origin status code 302 should not strip headers", async () => {
 });
 
 describe("should handle relative location in the redirect, issue#5635", () => {
-  let server: Server;
+  let server: Server<undefined>;
   beforeAll(async () => {
     server = Bun.serve({
       port: 0,
@@ -2062,7 +2307,7 @@ describe("should handle relative location in the redirect, issue#5635", () => {
 });
 
 describe("maxRedirects", () => {
-  let server: Server;
+  let server: Server<undefined>;
   beforeAll(() => {
     server = Bun.serve({
       port: 0,
@@ -2121,11 +2366,13 @@ it.concurrent("should allow very long redirect URLS", async () => {
       });
     },
   });
-  // run it more times to check Malformed_HTTP_Response errors
-  for (let i = 0; i < 100; i++) {
-    const { url, status } = await fetch(`${server.url.origin}/redirect`);
-    expect(url).toBe(`${server.url.origin}${Location}`);
-    expect(status).toBe(404);
+  // The second round's /redirect reuses the connection pooled after the first round's final response.
+  for (let i = 0; i < 2; i++) {
+    const response = await fetch(`${server.url.origin}/redirect`);
+    expect(response.url).toBe(`${server.url.origin}${Location}`);
+    expect(response.redirected).toBe(true);
+    expect(await response.text()).toBe("Not Found");
+    expect(response.status).toBe(404);
   }
 });
 
@@ -2143,7 +2390,7 @@ it.concurrent("304 not modified with missing content-length does not cause a req
       close() {},
     },
     port: 0,
-    hostname: "localhost",
+    hostname: "127.0.0.1",
   });
 
   const response = await fetch(`http://${server.hostname}:${server.port}/`);
@@ -2166,7 +2413,7 @@ it("304 not modified with missing content-length and connection close does not c
       close() {},
     },
     port: 0,
-    hostname: "localhost",
+    hostname: "127.0.0.1",
   });
 
   const response = await fetch(`http://${server.hostname}:${server.port}/`);
@@ -2189,7 +2436,7 @@ it("304 not modified with content-length 0 and connection close does not cause a
       close() {},
     },
     port: 0,
-    hostname: "localhost",
+    hostname: "127.0.0.1",
   });
 
   const response = await fetch(`http://${server.hostname}:${server.port}/`);
@@ -2212,7 +2459,7 @@ it("304 not modified with 0 content-length does not cause a request timeout", as
       close() {},
     },
     port: 0,
-    hostname: "localhost",
+    hostname: "127.0.0.1",
   });
 
   const response = await fetch(`http://${server.hostname}:${server.port}/`);
@@ -2259,7 +2506,7 @@ describe("http/1.1 response body length", () => {
         close() {},
       },
       port: 0,
-      hostname: "localhost",
+      hostname: "127.0.0.1",
     });
   });
   afterAll(() => {
@@ -2278,7 +2525,7 @@ describe("http/1.1 response body length", () => {
     it("should read json until socket closed", async () => {
       const response = await fetch(`http://${getHost()}/json`);
       expect(response.status).toBe(200);
-      expect(response.json<unknown>()).resolves.toEqual({ "hello": "World" });
+      expect(response.json()).resolves.toEqual({ "hello": "World" });
     });
 
     it("should disable keep-alive", async () => {
@@ -2344,9 +2591,8 @@ describe("fetch Response life cycle", () => {
 
     await using serverProcess = Bun.spawn({
       cmd: [bunExe(), "--smol", fetchFixture3],
-      stderr: "inherit",
-      stdout: "inherit",
-      stdin: "inherit",
+      stderr: "pipe",
+      stdout: "pipe",
       env: bunEnv,
       ipc(message) {
         deferred.resolve(message);
@@ -2356,12 +2602,23 @@ describe("fetch Response life cycle", () => {
     const serverUrl = await deferred.promise;
     await using clientProcess = Bun.spawn({
       cmd: [bunExe(), "--smol", fetchFixture4, serverUrl],
-      stderr: "inherit",
-      stdout: "inherit",
-      stdin: "inherit",
+      stderr: "pipe",
+      stdout: "pipe",
       env: bunEnv,
     });
-    expect(await clientProcess.exited).toBe(0);
+    const [stdout, stderr, exitCode] = await Promise.all([
+      clientProcess.stdout.text(),
+      clientProcess.stderr.text(),
+      clientProcess.exited,
+    ]);
+    // The fixture checks the post-GC Response and Promise counts itself and logs one summary per iteration.
+    expect(stderr).toBe("");
+    expect(stdout.match(/Response: \d+/g)).toHaveLength(10);
+    expect(exitCode).toBe(0);
+
+    serverProcess.kill();
+    const [serverStdout, serverStderr] = await Promise.all([serverProcess.stdout.text(), serverProcess.stderr.text()]);
+    expect({ serverStdout, serverStderr }).toEqual({ serverStdout: "", serverStderr: "" });
   });
   it("should allow to get promise result after response is GC'd", async () => {
     using server = Bun.serve({
@@ -2423,7 +2680,7 @@ describe("fetch should allow duplex", () => {
       duplex: "half",
     });
 
-    const reader = resp.body.pipeThrough(new TextDecoderStream()).getReader();
+    const reader = resp.body!.pipeThrough(new TextDecoderStream()).getReader();
     var result = "";
     while (true) {
       const { value, done } = await reader.read();
@@ -2435,7 +2692,9 @@ describe("fetch should allow duplex", () => {
 
   it("should allow duplex extending Readable (sync)", async () => {
     class HelloWorldStream extends Readable {
-      constructor(options) {
+      declare chunks: string[];
+      declare index: number;
+      constructor(options?) {
         super(options);
         this.chunks = ["Hello", " ", "World!"];
         this.index = 0;
@@ -2467,7 +2726,9 @@ describe("fetch should allow duplex", () => {
   });
   it("should allow duplex extending Readable (async)", async () => {
     class HelloWorldStream extends Readable {
-      constructor(options) {
+      declare chunks: string[];
+      declare index: number;
+      constructor(options?) {
         super(options);
         this.chunks = ["Hello", " ", "World!"];
         this.index = 0;
@@ -2575,7 +2836,7 @@ describe("fetch should allow duplex", () => {
       },
     });
 
-    expect(async () => {
+    await expect(async () => {
       const response = await fetch(server.url, {
         body: async function* iter() {
           yield "Hello";
@@ -2604,7 +2865,7 @@ describe("fetch should allow duplex", () => {
       },
     });
 
-    expect(async () => {
+    await expect(async () => {
       const response = await fetch(server.url, {
         body: async function* iter() {
           yield "Hello";
@@ -2627,7 +2888,7 @@ describe("fetch should allow duplex", () => {
   // rate difference in-process. Before the fix, a chunk arriving before the
   // upload sink attached flipped the source to BufferAll and RSS grew at the
   // line rate (several GB in seconds on localhost).
-  it("bounds memory when the upload target is slower than the download source", async () => {
+  it.concurrent("bounds memory when the upload target is slower than the download source", async () => {
     const fixture = `
       const net = require("node:net");
       const chunk = Buffer.alloc(64 * 1024, 0x47);
@@ -2678,7 +2939,7 @@ describe("fetch should allow duplex", () => {
   // A type:"direct" stream body where pull does `await controller.write(chunk)`
   // in a loop must suspend when the sink is backpressured: write() returns a
   // pending Promise once the stream buffer is over the high-water mark.
-  it("suspends a type:'direct' body's controller.write() when the upload target is backpressured", async () => {
+  it.concurrent("suspends a type:'direct' body's controller.write() when the upload target is stalled", async () => {
     const fixture = `
       const net = require("node:net");
       const sink = net.createServer(sock => sock.pause());
@@ -2729,7 +2990,7 @@ describe("fetch should allow duplex", () => {
   // Passing a response body as a request body attaches it to a native sink;
   // the source stream must be marked locked + disturbed so a second consumer
   // errors instead of hanging on data that will never be delivered to it.
-  it("locks the response body when it is used as a request body", async () => {
+  it.concurrent("locks the response body when it is used as a request body", async () => {
     await using source = Bun.serve({
       port: 0,
       fetch: () => new Response(new ReadableStream({ pull: c => c.enqueue(new Uint8Array(64 * 1024)) })),
@@ -2771,7 +3032,7 @@ describe("fetch should allow duplex", () => {
   // back-pressure the uploading client rather than buffering the difference:
   // the request-body ByteStream stops reading from the inbound socket while
   // the outbound sink is over its high-water mark.
-  it("bounds memory when a handler forwards req.body to a stalled target", async () => {
+  it.concurrent("bounds memory when a handler forwards req.body to a stalled target", async () => {
     const fixture = `
       const net = require("node:net");
       const CHUNK = Buffer.alloc(64 * 1024, 0x47), COUNT = 2048; // 128 MB
@@ -2818,68 +3079,66 @@ describe("fetch should allow duplex", () => {
   });
 });
 
-it("should allow to follow redirect if connection is closed, abort should work even if the socket was closed before the redirect", async () => {
-  for (const type of ["normal", "delay"]) {
-    await using server = net.createServer(socket => {
+describe("redirect whose response closes the connection", () => {
+  // The 308 carries "Connection: close" and the server ends the socket, so following the redirect
+  // needs a new connection, and an abort has to reach that connection.
+  async function listen(onRedirectedRequest: (socket: net.Socket) => void) {
+    const server = net.createServer(socket => {
       // Raw test server: tolerate client aborts, surface anything unexpected.
       socket.on("error", (err: NodeJS.ErrnoException) => {
         if (err.code !== "ECONNRESET" && err.code !== "EPIPE" && err.code !== "ECONNABORTED") throw err;
       });
-      let body = "";
-      socket.on("data", data => {
-        body += data.toString("utf8");
-
-        const headerEndIndex = body.indexOf("\r\n\r\n");
-        if (headerEndIndex !== -1) {
-          // headers received
-          const headers = body.split("\r\n\r\n")[0];
-          const path = headers.split("\r\n")[0].split(" ")[1];
-          if (path === "/redirect") {
-            socket.end(
-              "HTTP/1.1 308 Permanent Redirect\r\nCache-Control: public, max-age=0, must-revalidate\r\nContent-Type: text/plain\r\nLocation: /\r\nConnection: close\r\n\r\n",
-            );
-          } else {
-            if (type === "delay") {
-              setTimeout(() => {
-                if (!socket.destroyed)
-                  socket.end(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nHello Bun",
-                  );
-              }, 200);
-            } else {
-              socket.end(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nHello Bun",
-              );
-            }
-          }
+      let request = "";
+      socket.on("data", function onData(data) {
+        request += data.toString("utf8");
+        if (!request.includes("\r\n\r\n")) return;
+        socket.off("data", onData);
+        const path = request.split(" ")[1];
+        if (path === "/redirect") {
+          socket.end("HTTP/1.1 308 Permanent Redirect\r\nLocation: /\r\nConnection: close\r\n\r\n");
+        } else {
+          onRedirectedRequest(socket);
         }
       });
     });
-    await once(server.listen(0), "listening");
-
-    try {
-      let { address, port } = server.address() as AddressInfo;
-      if (address === "::") {
-        address = "[::]";
-      }
-      const response = await fetch(`http://${address}:${port}/redirect`, {
-        signal: AbortSignal.timeout(150),
-      });
-      if (type === "delay") {
-        console.error(response, type);
-        expect.unreachable();
-      } else {
-        expect(response.status).toBe(200);
-        expect(await response.text()).toBe("Hello Bun");
-      }
-    } catch (err) {
-      if (type === "delay") {
-        expect((err as Error).name).toBe("TimeoutError");
-      } else {
-        expect.unreachable();
-      }
-    }
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    return server;
   }
+
+  it("follows the redirect on a new connection", async () => {
+    const controller = new AbortController();
+    await using server = await listen(socket => {
+      socket.end("HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nHello Bun");
+    });
+    const { port } = server.address() as AddressInfo;
+
+    const response = await fetch(`http://127.0.0.1:${port}/redirect`, { signal: controller.signal });
+    expect(response.status).toBe(200);
+    expect(response.redirected).toBe(true);
+    expect(await response.text()).toBe("Hello Bun");
+  });
+
+  it("can still be aborted once the redirected request is in flight", async () => {
+    const controller = new AbortController();
+    // The server never answers the redirected request, so only the abort can end it.
+    const redirected = Promise.withResolvers<net.Socket>();
+    await using server = await listen(redirected.resolve);
+    const { port } = server.address() as AddressInfo;
+
+    const pending = fetch(`http://127.0.0.1:${port}/redirect`, { signal: controller.signal });
+    const socket = await redirected.promise;
+    // events.once() would reject on the ECONNRESET "error" that can come before "close".
+    const closed = new Promise<void>(resolve => socket.once("close", resolve));
+    controller.abort();
+
+    const error = await pending.then(
+      () => expect.unreachable(),
+      (err: unknown) => err,
+    );
+    expect(error).toBeInstanceOf(DOMException);
+    expect((error as DOMException).name).toBe("AbortError");
+    await closed;
+  });
 });
 
 it("rejects a response with an unparseable Content-Length instead of treating it as empty", async () => {
@@ -2907,11 +3166,11 @@ it("rejects a response with an unparseable Content-Length instead of treating it
       }
     });
   });
-  await once(server.listen(0, "localhost"), "listening");
+  await once(server.listen(0, "127.0.0.1"), "listening");
   const { port } = server.address() as AddressInfo;
 
   for (const path of ["invalid", "conflicting"]) {
-    const result = await fetch(`http://localhost:${port}/${path}`)
+    const result = await fetch(`http://127.0.0.1:${port}/${path}`)
       .then(res => res.text())
       .catch(e => e);
     expect(result).toBeInstanceOf(Error);
@@ -2919,8 +3178,40 @@ it("rejects a response with an unparseable Content-Length instead of treating it
   }
 
   // A well-formed Content-Length is still delivered normally.
-  const ok = await fetch(`http://localhost:${port}/valid`);
+  const ok = await fetch(`http://127.0.0.1:${port}/valid`);
   expect(await ok.text()).toBe("hello");
+});
+
+it("never sends the URL fragment in the request-target", async () => {
+  // The request-target is `new URL(s).pathname + search`. A fragment is never
+  // sent, even one that contains a `?`.
+  const targets: string[] = [];
+  await using server = net.createServer(socket => {
+    socket.once("data", data => {
+      targets.push(data.toString("utf8").split("\r\n")[0]);
+      socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    });
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as AddressInfo;
+
+  const tails = [
+    "/p#frag?x=1",
+    "/p#/route?id=7",
+    "/#?",
+    "/cb#access_token=abc&scope=x?y",
+    "/p?q=1#frag?x=2",
+    "/p#plain",
+    "/a//b?q=1#/c?d",
+  ];
+  const expected: string[] = [];
+  for (const tail of tails) {
+    const href = `http://127.0.0.1:${port}${tail}`;
+    const url = new URL(href);
+    expected.push(`GET ${url.pathname}${url.search} HTTP/1.1`);
+    await (await fetch(href)).text();
+  }
+  expect(targets).toEqual(expected);
 });
 
 it("combines duplicate response headers per the Fetch spec", async () => {
@@ -3027,7 +3318,7 @@ it("fetch() with a fixed-size body drops a caller-supplied Transfer-Encoding hea
       socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
     });
   });
-  await once(server.listen(0, "localhost"), "listening");
+  await once(server.listen(0, "127.0.0.1"), "listening");
   const { port } = server.address() as AddressInfo;
 
   // A body whose raw bytes look like a terminal chunk followed by a second request.
@@ -3035,7 +3326,7 @@ it("fetch() with a fixed-size body drops a caller-supplied Transfer-Encoding hea
   const bodyLength = Buffer.byteLength(body);
 
   // Caller-supplied Transfer-Encoding header alongside a buffered (string) body.
-  const withTE = await fetch(`http://localhost:${port}/`, {
+  const withTE = await fetch(`http://127.0.0.1:${port}/`, {
     method: "POST",
     headers: { "Transfer-Encoding": "chunked", "Content-Type": "text/plain" },
     body,
@@ -3043,7 +3334,7 @@ it("fetch() with a fixed-size body drops a caller-supplied Transfer-Encoding hea
   expect(await withTE.text()).toBe("OK");
 
   // The same request without the header still works the same way.
-  const plain = await fetch(`http://localhost:${port}/`, {
+  const plain = await fetch(`http://127.0.0.1:${port}/`, {
     method: "POST",
     headers: { "Content-Type": "text/plain" },
     body,
@@ -3090,18 +3381,18 @@ it("fetch() does not forward a caller-supplied Content-Length on a request witho
       socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
     });
   });
-  await once(server.listen(0, "localhost"), "listening");
+  await once(server.listen(0, "127.0.0.1"), "listening");
   const { port } = server.address() as AddressInfo;
 
   // GET request with no body: a caller-supplied Content-Length must not reach the wire.
-  const bodyless = await fetch(`http://localhost:${port}/`, {
+  const bodyless = await fetch(`http://127.0.0.1:${port}/`, {
     headers: { "Content-Length": "52", "X-Custom": "still-forwarded" },
   });
   expect(await bodyless.text()).toBe("OK");
 
   // POST request with a real body: the emitted Content-Length is computed from the
   // body, not taken from the caller-supplied header.
-  const withBody = await fetch(`http://localhost:${port}/`, {
+  const withBody = await fetch(`http://127.0.0.1:${port}/`, {
     method: "POST",
     headers: { "Content-Length": "999" },
     body: "hi",
@@ -3124,6 +3415,372 @@ it("fetch() does not forward a caller-supplied Content-Length on a request witho
 
   const withBodyHeaders = headerLinesOf(requests[1]);
   expect(withBodyHeaders.filter(line => line.startsWith("content-length:"))).toEqual(["content-length: 2"]);
+});
+
+describe("fetch() with a streaming request body and caller framing headers", () => {
+  // fetch() cannot measure a ReadableStream, an async generator or a node
+  // stream.Readable body. It sends such a body in one of two ways: raw bytes
+  // behind a Content-Length the caller declared, or chunk-encoded bytes behind a
+  // Transfer-Encoding that ends in "chunked". A caller header that asks for
+  // anything else describes framing fetch() does not produce, so the fetch
+  // rejects before a byte is written. A declared Content-Length must match the
+  // body: a surplus byte would land on the connection after the declared end,
+  // where a keep-alive peer reads it as the start of the next request, and a
+  // missing byte leaves the peer waiting for a body that never completes.
+  type RawRequest = { framing: string[]; body: string };
+
+  // A raw origin that records, per connection, the framing header lines exactly
+  // as written and the body bytes exactly as received.
+  async function rawOrigin() {
+    const queue: RawRequest[] = [];
+    const waiting: ((request: RawRequest) => void)[] = [];
+    let connections = 0;
+    const record = (raw: string) => {
+      const headerEnd = raw.indexOf("\r\n\r\n");
+      const request: RawRequest = {
+        framing: raw
+          .slice(0, headerEnd === -1 ? raw.length : headerEnd)
+          .split("\r\n")
+          .filter(line => /^(content-length|transfer-encoding):/i.test(line)),
+        body: headerEnd === -1 ? "" : raw.slice(headerEnd + 4),
+      };
+      const resolve = waiting.shift();
+      if (resolve) resolve(request);
+      else queue.push(request);
+    };
+    const server = net.createServer(socket => {
+      connections++;
+      let raw = "";
+      let replied = false;
+      socket.on("error", () => {});
+      // The client resets a connection whose body does not match its
+      // Content-Length, so the close is the only signal that the request is
+      // over. Record whatever arrived.
+      socket.on("close", () => {
+        if (!replied) record(raw);
+      });
+      socket.on("data", data => {
+        raw += data.toString("latin1");
+        const headerEnd = raw.indexOf("\r\n\r\n");
+        if (headerEnd === -1 || replied) return;
+        const head = raw.slice(0, headerEnd);
+        const received = raw.slice(headerEnd + 4);
+        if (/^transfer-encoding:.*chunked\s*$/im.test(head)) {
+          if (!received.endsWith("0\r\n\r\n")) return;
+        } else {
+          const declared = Number(/^content-length:\s*(\d+)\s*$/im.exec(head)?.[1] ?? 0);
+          if (received.length < declared) return;
+        }
+        replied = true;
+        record(raw);
+        socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+      });
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    return {
+      url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`,
+      nextRequest: () =>
+        queue.length > 0 ? Promise.resolve(queue.shift()!) : new Promise<RawRequest>(resolve => waiting.push(resolve)),
+      get connections() {
+        return connections;
+      },
+      [Symbol.asyncDispose]: () => server[Symbol.asyncDispose](),
+    };
+  }
+
+  const body = "nr1-nr2"; // 7 bytes
+  const chunked = `${body.length.toString(16)}\r\n${body}\r\n0\r\n\r\n`;
+  const bodyKinds: [string, () => unknown][] = [
+    [
+      "ReadableStream",
+      () =>
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(body));
+            controller.close();
+          },
+        }),
+    ],
+    [
+      "async generator",
+      async function* () {
+        yield body;
+      },
+    ],
+    ["stream.Readable", () => Readable.from([body])],
+  ];
+  const post = (url: string, headers: Bun.HeadersInit, makeBody: () => unknown) =>
+    fetch(url, { method: "POST", headers, body: makeBody(), duplex: "half" } as RequestInit);
+  // The response text, or what the fetch rejected with.
+  const outcome = (response: Promise<Response>) =>
+    response.then(
+      r => r.text(),
+      e => ({ name: e?.name, code: e?.code }),
+    );
+  const invalidHeader = { name: "TypeError", code: "ERR_HTTP_INVALID_HEADER_VALUE" };
+  const mismatch = { name: "Error", code: "ERR_HTTP_CONTENT_LENGTH_MISMATCH" };
+
+  describe.each(bodyKinds)("%s body", (_, makeBody) => {
+    it("sends the raw bytes behind a Content-Length that matches them", async () => {
+      await using origin = await rawOrigin();
+      expect(await outcome(post(origin.url, { "Content-Length": String(body.length) }, makeBody))).toBe("OK");
+      expect(await origin.nextRequest()).toEqual({ framing: ["Content-Length: 7"], body });
+    });
+
+    it("fails the request when the body does not match its Content-Length", async () => {
+      await using origin = await rawOrigin();
+      // Longer than declared: no byte of the surplus chunk is written, so
+      // nothing can be read as the start of the next request.
+      expect(await outcome(post(origin.url, { "Content-Length": "2" }, makeBody))).toEqual(mismatch);
+      expect((await origin.nextRequest()).body).toBe("");
+      // Shorter than declared: the request fails instead of leaving the peer
+      // waiting for 43 bytes that never come. The peer sees the connection reset
+      // mid-message. How much it read before the reset is up to its TCP stack.
+      expect(await outcome(post(origin.url, { "Content-Length": "50" }, makeBody))).toEqual(mismatch);
+      expect((await origin.nextRequest()).body.length).toBeLessThanOrEqual(body.length);
+      // The next request gets a connection of its own.
+      expect(await outcome(post(origin.url, {}, makeBody))).toBe("OK");
+      expect(await origin.nextRequest()).toEqual({ framing: ["Transfer-Encoding: chunked"], body: chunked });
+    });
+
+    it("forwards a Transfer-Encoding whose final coding is chunked, as written", async () => {
+      await using origin = await rawOrigin();
+      for (const value of ["chunked", "Chunked", "gzip, chunked"]) {
+        expect(await outcome(post(origin.url, { "Transfer-Encoding": value }, makeBody))).toBe("OK");
+        expect(await origin.nextRequest()).toEqual({ framing: [`Transfer-Encoding: ${value}`], body: chunked });
+      }
+      // Two caller rows reach the client joined, like any list header.
+      const joined = new Headers();
+      joined.append("Transfer-Encoding", "gzip");
+      joined.append("Transfer-Encoding", "chunked");
+      expect(await outcome(post(origin.url, joined, makeBody))).toBe("OK");
+      expect(await origin.nextRequest()).toEqual({ framing: ["Transfer-Encoding: gzip, chunked"], body: chunked });
+      // A Content-Length next to it is neither sent nor counted.
+      for (const contentLength of [String(body.length), "2"]) {
+        const headers = { "Transfer-Encoding": "chunked", "Content-Length": contentLength };
+        expect(await outcome(post(origin.url, headers, makeBody))).toBe("OK");
+        expect(await origin.nextRequest()).toEqual({ framing: ["Transfer-Encoding: chunked"], body: chunked });
+      }
+    });
+
+    it("rejects a Content-Length that is not a count of bytes, before anything is sent", async () => {
+      await using origin = await rawOrigin();
+      const twoRows = new Headers();
+      twoRows.append("Content-Length", "5");
+      twoRows.append("Content-Length", "7");
+      const rows: Bun.HeadersInit[] = [
+        ...["abc", "+5", "0x5", "5.0", "-1", "", "99999999999999999999"].map(value => ({ "Content-Length": value })),
+        // FetchHeaders joins two caller rows into "5, 7".
+        twoRows,
+        { "content-length": "7", "Content-Length": "7" },
+        // Not a count even when a usable Transfer-Encoding makes it moot.
+        { "Content-Length": "abc", "Transfer-Encoding": "chunked" },
+      ];
+      for (const headers of rows) {
+        expect(await outcome(post(origin.url, headers, makeBody))).toEqual(invalidHeader);
+        // The next fetch to the origin works, and is the only request it sees.
+        expect(await outcome(post(origin.url, {}, makeBody))).toBe("OK");
+        expect(await origin.nextRequest()).toEqual({ framing: ["Transfer-Encoding: chunked"], body: chunked });
+      }
+      expect(origin.connections).toBe(rows.length);
+    });
+
+    it("rejects a Transfer-Encoding that is not a list of known codings ending in chunked, before anything is sent", async () => {
+      await using origin = await rawOrigin();
+      const rows: Bun.HeadersInit[] = [
+        ...["identity", "gzip", "chunked, gzip", "chunked, chunked", "gzip; q=1, chunked", "br2, chunked", ""].map(
+          value => ({ "Transfer-Encoding": value }),
+        ),
+        // A usable Content-Length does not rescue it.
+        { "Transfer-Encoding": "gzip", "Content-Length": String(body.length) },
+      ];
+      for (const headers of rows) {
+        expect(await outcome(post(origin.url, headers, makeBody))).toEqual(invalidHeader);
+        expect(await outcome(post(origin.url, {}, makeBody))).toBe("OK");
+        expect(await origin.nextRequest()).toEqual({ framing: ["Transfer-Encoding: chunked"], body: chunked });
+      }
+      expect(origin.connections).toBe(rows.length);
+    });
+  });
+
+  it("treats fetch(new Request(url, init)) and fetch(request, { headers }) like fetch(url, init)", async () => {
+    await using origin = await rawOrigin();
+    const [, makeBody] = bodyKinds[0];
+    const init = (headers: Bun.HeadersInit) =>
+      ({ method: "POST", headers, body: makeBody(), duplex: "half" }) as RequestInit;
+    expect(await outcome(fetch(new Request(origin.url, init({ "Content-Length": "abc" }))))).toEqual(invalidHeader);
+    expect(
+      await outcome(fetch(new Request(origin.url, init({})), { headers: { "Transfer-Encoding": "gzip" } })),
+    ).toEqual(invalidHeader);
+    expect(await outcome(fetch(new Request(origin.url, init({ "Content-Length": "2" }))))).toEqual(mismatch);
+    expect((await origin.nextRequest()).body).toBe("");
+    expect(origin.connections).toBe(1);
+  });
+
+  it("keeps the computed Content-Length for a body it can measure", async () => {
+    await using origin = await rawOrigin();
+    // A blob-backed stream has a known size. The caller's framing headers are
+    // dropped and the computed Content-Length wins, as for a string or a Blob.
+    for (const headers of [{ "Content-Length": "2" }, { "Content-Length": "abc" }, { "Transfer-Encoding": "gzip" }]) {
+      expect(await outcome(post(origin.url, headers as any, () => new Response(body).body))).toBe("OK");
+      expect(await origin.nextRequest()).toEqual({ framing: [`Content-Length: ${body.length}`], body });
+    }
+  });
+
+  describe("across a redirect", () => {
+    // A 303 (or a 301/302 on POST) drops the stream body and follows with a GET.
+    // The caller's framing headers describe that dropped body, so the follow-up
+    // must carry neither of them: a bodyless GET that announces Content-Length: 7
+    // makes the target read the next request on the connection as its body.
+    type Seen = { connection: number; request: string; framing: string[]; body: string };
+
+    // A keep-alive origin: it parses every request on a connection by its own
+    // framing, records it, and answers by path. "/early-303" answers before it
+    // reads the body. "/303" and "/307" answer once the body is complete.
+    async function redirectOrigin() {
+      const queue: Seen[] = [];
+      const waiting: ((seen: Seen) => void)[] = [];
+      const seenPaths = new Map<string, PromiseWithResolvers<void>>();
+      const whenSeen = (request: string) => {
+        if (!seenPaths.has(request)) seenPaths.set(request, Promise.withResolvers<void>());
+        return seenPaths.get(request)!.promise;
+      };
+      let connections = 0;
+      let requests = 0;
+      const record = (seen: Seen) => {
+        requests++;
+        whenSeen(seen.request);
+        seenPaths.get(seen.request)!.resolve();
+        const resolve = waiting.shift();
+        if (resolve) resolve(seen);
+        else queue.push(seen);
+      };
+      const reply = (status: string, extra = "", text = "") =>
+        `HTTP/1.1 ${status}\r\n${extra}Content-Length: ${text.length}\r\n\r\n${text}`;
+      const sockets = new Set<net.Socket>();
+      const server = net.createServer(socket => {
+        const connection = ++connections;
+        let raw = "";
+        let abandoned = false;
+        sockets.add(socket);
+        socket.on("close", () => sockets.delete(socket));
+        socket.on("error", () => {});
+        socket.on("data", data => {
+          if (abandoned) return;
+          raw += data.toString("latin1");
+          for (;;) {
+            const headerEnd = raw.indexOf("\r\n\r\n");
+            if (headerEnd === -1) return;
+            const lines = raw.slice(0, headerEnd).split("\r\n");
+            const request = lines[0].replace(/ HTTP\/1\.1$/, "");
+            const framing = lines.slice(1).filter(line => /^(content-length|transfer-encoding):/i.test(line));
+            const rest = raw.slice(headerEnd + 4);
+            if (request === "POST /early-303") {
+              // The rest of this connection is the body the client gives up on.
+              abandoned = true;
+              record({ connection, request, framing, body: "" });
+              socket.write(reply("303 See Other", "Location: /next\r\n"));
+              return;
+            }
+            let bodyLength = 0;
+            if (framing.some(line => /^transfer-encoding:.*chunked\s*$/i.test(line))) {
+              const end = rest.indexOf("0\r\n\r\n");
+              if (end === -1) return;
+              bodyLength = end + 5;
+            } else {
+              bodyLength = Number(/^content-length:\s*(\d+)\s*$/i.exec(framing[0] ?? "")?.[1] ?? 0);
+              if (rest.length < bodyLength) return;
+            }
+            record({ connection, request, framing, body: rest.slice(0, bodyLength) });
+            raw = rest.slice(bodyLength);
+            if (request === "POST /303") socket.write(reply("303 See Other", "Location: /next\r\n"));
+            else if (request === "POST /307") socket.write(reply("307 Temporary Redirect", "Location: /next\r\n"));
+            else socket.write(reply("200 OK", "", "OK"));
+          }
+        });
+      });
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      return {
+        url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`,
+        take: () =>
+          queue.length > 0 ? Promise.resolve(queue.shift()!) : new Promise<Seen>(resolve => waiting.push(resolve)),
+        whenSeen,
+        get requests() {
+          return requests;
+        },
+        // The client keeps these connections alive in its pool; close() would wait for them.
+        [Symbol.asyncDispose]: () => {
+          for (const socket of sockets) socket.destroy();
+          return server[Symbol.asyncDispose]();
+        },
+      };
+    }
+
+    const [, makeBody] = bodyKinds[0];
+    const framings: [string, Bun.HeadersInit, Pick<Seen, "framing" | "body">][] = [
+      ["Content-Length: 7", { "Content-Length": "7" }, { framing: ["Content-Length: 7"], body }],
+      [
+        "Transfer-Encoding: gzip, chunked",
+        { "Transfer-Encoding": "gzip, chunked" },
+        { framing: ["Transfer-Encoding: gzip, chunked"], body: chunked },
+      ],
+      ["no framing header", {}, { framing: ["Transfer-Encoding: chunked"], body: chunked }],
+    ];
+
+    it.each(framings)("a 303 follow-up carries no framing header (%s)", async (_, headers, hop1) => {
+      await using origin = await redirectOrigin();
+      const response = await post(origin.url + "303", headers, makeBody);
+      expect([response.status, response.redirected, await response.text()]).toEqual([200, true, "OK"]);
+      expect(await origin.take()).toMatchObject({ request: "POST /303", ...hop1 });
+      const followUp = await origin.take();
+      expect(followUp).toEqual({ connection: followUp.connection, request: "GET /next", framing: [], body: "" });
+      // Nothing is left over on the follow-up's connection: the next fetch reuses
+      // it and the origin parses that request as its own.
+      expect(await outcome(fetch(origin.url + "after", { method: "POST", body: "hello" }))).toBe("OK");
+      expect(await origin.take()).toEqual({
+        connection: followUp.connection,
+        request: "POST /after",
+        framing: ["Content-Length: 5"],
+        body: "hello",
+      });
+    });
+
+    it("a 303 that arrives before the body resolves with the final response and drops hop 1's connection", async () => {
+      await using origin = await redirectOrigin();
+      // The stream says nothing until the follow-up has reached the origin, then
+      // ends 7 bytes short of its declared length. That body was already dropped,
+      // so the count does not fail the fetch.
+      const followedUp = origin.whenSeen("GET /next");
+      const late = new ReadableStream({
+        async pull(controller) {
+          await followedUp;
+          controller.close();
+        },
+      });
+      const response = await post(origin.url + "early-303", { "Content-Length": "7" }, () => late);
+      expect([response.status, response.redirected, await response.text()]).toEqual([200, true, "OK"]);
+      const hop1 = await origin.take();
+      expect(hop1).toMatchObject({ request: "POST /early-303", framing: ["Content-Length: 7"] });
+      const followUp = await origin.take();
+      expect(followUp).toMatchObject({ request: "GET /next", framing: [], body: "" });
+      // Hop 1 still owed 7 body bytes, so its connection was closed, not pooled.
+      expect(followUp.connection).not.toBe(hop1.connection);
+    });
+
+    it.each(framings)("a 307 rejects as not replayable (%s)", async (_, headers, hop1) => {
+      await using origin = await redirectOrigin();
+      const rejection = await post(origin.url + "307", headers, makeBody).then(
+        response => response.status,
+        e => ({ name: e?.name, message: e?.message }),
+      );
+      expect(rejection).toEqual({
+        name: "TypeError",
+        message: "Request body is a ReadableStream and cannot be replayed for this redirect",
+      });
+      expect(await origin.take()).toMatchObject({ request: "POST /307", ...hop1 });
+      expect(origin.requests).toBe(1);
+    });
+  });
 });
 
 it("releases interim 1xx response bytes as they are parsed while waiting for the final response", async () => {
@@ -3161,13 +3818,13 @@ it("releases interim 1xx response bytes as they are parsed while waiting for the
       writeMore();
     });
   });
-  await once(server.listen(0, "localhost"), "listening");
+  await once(server.listen(0, "127.0.0.1"), "listening");
   const { port } = server.address() as AddressInfo;
 
   try {
     Bun.gc(true);
     const rssBefore = rss();
-    const responsePromise = fetch(`http://localhost:${port}/`);
+    const responsePromise = fetch(`http://127.0.0.1:${port}/`);
     await floodDone;
     Bun.gc(true);
     const rssDuringFlood = rss();
@@ -3201,9 +3858,16 @@ it("does not reuse a keep-alive connection when bytes follow a response that end
   // redirect path, which pools the socket itself), so trailing bytes must cost the
   // connection while the same responses without them must still be pooled.
   const injected = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\ninjected";
+  const chunkedBody = "5\r\nhello\r\n0\r\n\r\n";
   const responses: Record<string, { head: string; junk: string }> = {
     "/204": { head: "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n", junk: injected },
     "/304": { head: 'HTTP/1.1 304 Not Modified\r\nETag: "x"\r\nConnection: keep-alive\r\n\r\n', junk: injected },
+    // RFC 9112 §6.3: a 204 or 304 ends at its header block whatever framing headers it carries.
+    "/204-chunked": { head: "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", junk: chunkedBody },
+    "/304-chunked": {
+      head: 'HTTP/1.1 304 Not Modified\r\nETag: "x"\r\nTransfer-Encoding: chunked\r\n\r\n',
+      junk: chunkedBody,
+    },
     "/empty": { head: "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n", junk: injected },
     // Answered with HEAD: Content-Length describes the GET body, nothing may follow.
     // The junk variant sends that body anyway.
@@ -3262,6 +3926,8 @@ it("does not reuse a keep-alive connection when bytes follow a response that end
   const cases: { path: string; init?: () => RequestInit }[] = [
     { path: "/204" },
     { path: "/304" },
+    { path: "/204-chunked" },
+    { path: "/304-chunked" },
     { path: "/empty" },
     { path: "/head", init: () => ({ method: "HEAD" }) },
     // The redirect path only pools the socket once the upload is known to be
@@ -3310,6 +3976,11 @@ it("does not reuse a keep-alive connection when bytes follow a response that end
       { request: "/204", status: 204, body: "", newConnections: 0 },
       { request: "/304 + trailing bytes", status: 304, body: "", newConnections: 1 },
       { request: "/304", status: 304, body: "", newConnections: 0 },
+      // The origin may still send the chunked body that it announced.
+      { request: "/204-chunked + trailing bytes", status: 204, body: "", newConnections: 1 },
+      { request: "/204-chunked", status: 204, body: "", newConnections: 1 },
+      { request: "/304-chunked + trailing bytes", status: 304, body: "", newConnections: 1 },
+      { request: "/304-chunked", status: 304, body: "", newConnections: 1 },
       { request: "/empty + trailing bytes", status: 200, body: "", newConnections: 1 },
       { request: "/empty", status: 200, body: "", newConnections: 0 },
       { request: "/head + trailing bytes", status: 200, body: "", newConnections: 1 },
@@ -3359,22 +4030,22 @@ it("does not reuse a keep-alive connection whose response carried more bytes tha
       }
     });
   });
-  await once(server.listen(0, "localhost"), "listening");
+  await once(server.listen(0, "127.0.0.1"), "listening");
   const { port } = server.address() as AddressInfo;
 
   try {
     // The mis-framed response is still delivered, truncated to its declared length.
-    const first = await fetch(`http://localhost:${port}/overshoot`);
+    const first = await fetch(`http://127.0.0.1:${port}/overshoot`);
     expect(await first.text()).toBe("hello");
 
     // The follow-up request must go out on a fresh connection, so it can never be
     // answered by the leftover "injected" bytes on the desynchronized socket.
-    const second = await fetch(`http://localhost:${port}/after`);
+    const second = await fetch(`http://127.0.0.1:${port}/after`);
     expect(await second.text()).toBe("legit!");
     expect(connections).toBe(2);
 
     // A correctly framed keep-alive response is still pooled and reused.
-    const third = await fetch(`http://localhost:${port}/again`);
+    const third = await fetch(`http://127.0.0.1:${port}/again`);
     expect(await third.text()).toBe("legit!");
     expect(connections).toBe(2);
   } finally {
@@ -3383,135 +4054,241 @@ it("does not reuse a keep-alive connection whose response carried more bytes tha
   }
 });
 
+it("does not reuse a keep-alive connection whose chunked response carried bytes past the terminating chunk", async () => {
+  // Chunked counterpart of the Content-Length overshoot test above.
+  const injected = Buffer.from(
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\ninjected",
+    "latin1",
+  );
+  const chunkedResponse = (payload: Buffer, headers: string = "") =>
+    Buffer.concat([
+      Buffer.from(
+        `HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n${headers}Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n` +
+          `${payload.length.toString(16)}\r\n`,
+        "latin1",
+      ),
+      payload,
+      Buffer.from("\r\n0\r\n\r\n", "latin1"),
+    ]);
+  // More than one read.
+  const largeBody = Buffer.alloc(64 * 1024, "x").toString();
+  const responses: Record<string, Buffer> = {
+    "/legit": chunkedResponse(Buffer.from("legit!")),
+    "/overshoot": Buffer.concat([chunkedResponse(Buffer.from("hello")), injected]),
+    "/overshoot-large": Buffer.concat([chunkedResponse(Buffer.from(largeBody)), injected]),
+    "/overshoot-gzip": Buffer.concat([
+      chunkedResponse(gzipSync(Buffer.from("hello")), "Content-Encoding: gzip\r\n"),
+      injected,
+    ]),
+    "/repeated-terminator": Buffer.concat([chunkedResponse(Buffer.from("hello")), Buffer.from("0\r\n\r\n")]),
+    "/one-crlf": Buffer.concat([chunkedResponse(Buffer.from("hello")), Buffer.from("\r\n")]),
+    "/one-crlf-large": Buffer.concat([chunkedResponse(Buffer.from(largeBody)), Buffer.from("\r\n")]),
+    "/two-crlf": Buffer.concat([chunkedResponse(Buffer.from("hello")), Buffer.from("\r\n\r\n")]),
+    "/crlf-overshoot": Buffer.concat([chunkedResponse(Buffer.from("hello")), Buffer.from("\r\n"), injected]),
+  };
+
+  let connections = 0;
+  const sockets: net.Socket[] = [];
+  const server = net.createServer(socket => {
+    connections++;
+    sockets.push(socket);
+    socket.on("error", () => {});
+    let buffered = "";
+    socket.on("data", data => {
+      buffered += data.toString("latin1");
+      while (true) {
+        const headerEnd = buffered.indexOf("\r\n\r\n");
+        if (headerEnd === -1) break;
+        const head = buffered.slice(0, headerEnd);
+        buffered = buffered.slice(headerEnd + 4);
+        const path = head.split("\r\n")[0].split(" ")[1];
+        socket.write(responses[path]);
+      }
+    });
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as AddressInfo;
+
+  try {
+    const results: Array<[path: string, body: string, connections: number]> = [];
+    for (const path of [
+      "/overshoot",
+      "/legit",
+      "/overshoot-large",
+      "/legit",
+      "/overshoot-gzip",
+      "/repeated-terminator",
+      "/legit",
+      "/one-crlf",
+      "/one-crlf-large",
+      "/two-crlf",
+      "/crlf-overshoot",
+      "/legit",
+    ]) {
+      const response = await fetch(`http://127.0.0.1:${port}${path}`);
+      const body = await response.text();
+      results.push([path, body === largeBody ? "<large body>" : body, connections]);
+    }
+    // Each body still arrives in full. Only the request after an overshoot dials a new connection. A repeated
+    // terminator isn't an overshoot.
+    expect(results).toEqual([
+      ["/overshoot", "hello", 1],
+      ["/legit", "legit!", 2],
+      ["/overshoot-large", "<large body>", 2],
+      ["/legit", "legit!", 3],
+      ["/overshoot-gzip", "hello", 3],
+      ["/repeated-terminator", "hello", 4],
+      ["/legit", "legit!", 4],
+      ["/one-crlf", "hello", 4],
+      ["/one-crlf-large", "<large body>", 5],
+      ["/two-crlf", "hello", 6],
+      ["/crlf-overshoot", "hello", 7],
+      ["/legit", "legit!", 8],
+    ]);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    server.close();
+  }
+});
+
 // https://github.com/oven-sh/bun/issues/16682
-it("an explicit numeric `timeout` extends the socket idle deadline past the default", async () => {
-  // The child runs with a 1s idle default (BUN_CONFIG_HTTP_IDLE_TIMEOUT=1) and
-  // talks to an in-process server whose handler holds every request idle for
-  // 10s (longer than the worst-case firing window of the 1s idle timer, which
-  // is swept on uSockets' 4s tick) before responding.
-  //
-  //   - `timeout: 60_000` must override the 1s idle default and resolve.
-  //   - `timeout: 0` must keep meaning "no timeout" and resolve.
-  //   - no `timeout` at all must still hit the 1s idle default (control that
-  //     proves the env override and the stall are both real).
-  const script = /* js */ `
-    const HOLD_MS = 10_000;
+it.concurrent(
+  "an explicit numeric `timeout` extends the socket idle deadline past the default",
+  async () => {
+    // The child runs with a 1s idle default (BUN_CONFIG_HTTP_IDLE_TIMEOUT=1). Its server holds
+    // every request idle until a control request with no `timeout` hits that default.
+    //
+    //   - `timeout: 60_000` must override the 1s idle default and resolve.
+    //   - `timeout: 0` and `timeout: Infinity` must still mean "no timeout" and resolve.
+    //   - The control must time out, which proves the env override and the stall are real.
+    //
+    // The control is sent after the server has the three explicit requests, so their idle timers
+    // were armed first. If fetch() ignored the explicit `timeout`, they would time out no later
+    // than the control, before the server releases them.
+    const script = /* js */ `
+    const explicitArrived = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let arrived = 0;
     using server = Bun.serve({
       port: 0,
       // Disable Bun.serve's own request idle timeout; only the client-side
       // idle timer under test may abort anything here.
       idleTimeout: 0,
       async fetch(req) {
-        const arrived = Date.now();
-        // Hold the connection idle (no bytes in either direction) until the
-        // hold window has really elapsed on the server's clock.
-        while (Date.now() - arrived < HOLD_MS) {
-          await Bun.sleep(HOLD_MS - (Date.now() - arrived));
-        }
+        if (++arrived === 3) explicitArrived.resolve();
+        await release.promise;
         return new Response("hello");
       },
     });
-    const get = init => fetch(server.url, init).then(r => r.text(), e => "ERR:" + (e?.code ?? e?.name ?? e));
-    const [withTimeout, withZero, withInfinity, withDefault] = await Promise.all([
-      get({ timeout: 60_000 }),
-      get({ timeout: 0 }),
-      get({ timeout: Infinity }),
-      get(undefined),
-    ]);
+    const get = init => fetch(server.url, init).then(r => r.text(), e => e?.name + ": " + e?.message);
+    const explicit = Promise.all([get({ timeout: 60_000 }), get({ timeout: 0 }), get({ timeout: Infinity })]);
+    await explicitArrived.promise;
+    const withDefault = await get(undefined);
+    release.resolve();
+    const [withTimeout, withZero, withInfinity] = await explicit;
     console.log(JSON.stringify({ withTimeout, withZero, withInfinity, withDefault }));
   `;
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "-e", script],
-    env: { ...bunEnv, BUN_CONFIG_HTTP_IDLE_TIMEOUT: "1" },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  const out = JSON.parse(stdout.trim().split("\n").pop()!) as Record<string, string>;
-  expect({ withTimeout: out.withTimeout, withZero: out.withZero, withInfinity: out.withInfinity }).toEqual({
-    withTimeout: "hello",
-    withZero: "hello",
-    withInfinity: "hello",
-  });
-  // Control: without an explicit `timeout`, the 1s idle default still aborts
-  // the stalled request.
-  expect(out.withDefault).toStartWith("ERR:");
-  expect(exitCode).toBe(0);
-}, 60_000);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, BUN_CONFIG_HTTP_IDLE_TIMEOUT: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({
+      withTimeout: "hello",
+      withZero: "hello",
+      withInfinity: "hello",
+      withDefault: "TimeoutError: The operation timed out.",
+    });
+    expect(exitCode).toBe(0);
+  },
+  60_000,
+);
 
-it("the idle timer is an absolute deadline for the response header block (not re-armed by a byte drip)", async () => {
-  // A server that trickles one response-header byte at a time, each interval
-  // shorter than the request's idle timeout, must not be able to keep the
-  // request alive indefinitely. The idle timer is armed when the request is
-  // written and is not re-armed on partial header reads, so it bounds how long
-  // the header block may take to arrive in total (undici `headersTimeout`
-  // semantics). Once the header block completes the body path re-arms per
-  // chunk, so a slow-but-steady body is still accepted.
-  const BODY = "abc";
-  const HEAD = `HTTP/1.1 200 OK\r\nContent-Length: ${BODY.length}\r\n\r\n`;
-  const DRIP_MS = 2_000;
-  const DRIP_N = 10; // header drip sends this many single bytes, then the rest at once
-  const IDLE_MS = 5_000;
+it.concurrent(
+  "the idle timer is an absolute deadline for the response header block (not re-armed by a byte drip)",
+  async () => {
+    // A server that trickles one response-header byte at a time, each interval
+    // shorter than the request's idle timeout, must not be able to keep the
+    // request alive indefinitely. The idle timer is armed when the request is
+    // written and is not re-armed on partial header reads, so it bounds how long
+    // the header block may take to arrive in total (undici `headersTimeout`
+    // semantics). Once the header block completes the body path re-arms per
+    // chunk, so a slow-but-steady body is still accepted.
+    //
+    // uSockets sweeps timeouts on a 4s tick, so the 5s timeout fires 8-12s after it was armed.
+    const BODY = "body bytes that trickle in one at a time";
+    const HEAD = `HTTP/1.1 200 OK\r\nContent-Length: ${BODY.length}\r\n\r\n`;
+    const DRIP_MS = 1_000;
+    const DRIP_N = 20; // header drip sends this many single bytes, then the rest at once
+    const IDLE_MS = 5_000;
 
-  const sockets = new Set<net.Socket>();
-  const intervals = new Set<ReturnType<typeof setInterval>>();
-  const server = net.createServer(sock => {
-    sockets.add(sock);
-    sock.on("close", () => sockets.delete(sock));
-    sock.on("error", () => {});
-    sock.once("data", chunk => {
-      // /h drips DRIP_N header bytes then bursts the rest + body.
-      // /b bursts the header block then drips the body byte-by-byte.
-      const headerDrip = chunk.includes("/h ");
-      if (!headerDrip) sock.write(HEAD);
-      const dripped = headerDrip ? HEAD.slice(0, DRIP_N) : BODY;
-      const tail = headerDrip ? HEAD.slice(DRIP_N) + BODY : "";
-      let i = 0;
-      const iv = setInterval(() => {
-        if (sock.destroyed) {
+    const sockets = new Set<net.Socket>();
+    const intervals = new Set<ReturnType<typeof setInterval>>();
+    // Resolves once /b is requested, with a function that sends the rest of /b's body.
+    const bodyDrip = Promise.withResolvers<() => void>();
+    const server = net.createServer(sock => {
+      sockets.add(sock);
+      sock.on("close", () => sockets.delete(sock));
+      sock.on("error", () => {});
+      sock.once("data", chunk => {
+        // /h drips DRIP_N header bytes, then sends the rest of the head and the body at once.
+        // /b sends the head at once, then drips body bytes until the test ends its body.
+        const headerDrip = chunk.includes("/h ");
+        if (!headerDrip) sock.write(HEAD);
+        const dripped = headerDrip ? HEAD.slice(0, DRIP_N) : BODY.slice(0, -1);
+        let i = 0;
+        const iv = setInterval(() => {
+          if (!sock.destroyed && i < dripped.length) {
+            sock.write(dripped[i++]);
+            return;
+          }
           clearInterval(iv);
           intervals.delete(iv);
-          return;
+          if (headerDrip && !sock.destroyed) sock.end(HEAD.slice(DRIP_N) + BODY);
+        }, DRIP_MS);
+        intervals.add(iv);
+        if (!headerDrip) {
+          bodyDrip.resolve(() => {
+            clearInterval(iv);
+            intervals.delete(iv);
+            if (!sock.destroyed) sock.end(BODY.slice(i));
+          });
         }
-        if (i < dripped.length) {
-          sock.write(dripped[i++]);
-        } else {
-          clearInterval(iv);
-          intervals.delete(iv);
-          sock.end(tail);
-        }
-      }, DRIP_MS);
-      intervals.add(iv);
+      });
     });
-  });
-  await new Promise<void>(r => server.listen(0, "127.0.0.1", () => r()));
-  const port = (server.address() as AddressInfo).port;
+    await new Promise<void>(r => server.listen(0, "127.0.0.1", () => r()));
+    const port = (server.address() as AddressInfo).port;
 
-  try {
-    const settle = (path: string) =>
-      fetch(`http://127.0.0.1:${port}${path}`, { timeout: IDLE_MS }).then(
-        async r => ({ ok: true as const, status: r.status, body: await r.text() }),
-        e => ({ ok: false as const, name: e?.name as string, message: String(e?.message ?? e) }),
-      );
+    try {
+      // fetch() resolves on the head, so a /b timeout rejects text(). catch() covers both.
+      const settle = (path: string) =>
+        fetch(`http://127.0.0.1:${port}${path}`, { timeout: IDLE_MS })
+          .then(async r => ({ ok: true as const, status: r.status, body: await r.text() }))
+          .catch(e => ({ ok: false as const, name: e?.name as string, message: String(e?.message ?? e) }));
 
-    // /h: DRIP_N bytes * DRIP_MS = ~20s of drip before the response would
-    // complete; the 5s idle deadline (armed padded on uSockets' 4s-tick
-    // sweep, so it fires at ~8-12s) must fire first. A build that re-arms on
-    // every partial header read resolves 200 after the full drip instead.
-    // /b: headers arrive in one write, then the 3-byte body trickles at
-    // DRIP_MS/byte (~8s). Each body chunk re-arms the idle timer, so this
-    // resolves despite taking longer than IDLE_MS overall.
-    const [hdr, bod] = await Promise.all([settle("/h"), settle("/b")]);
-    expect({ hdr, bod }).toEqual({
-      hdr: { ok: false, name: "TimeoutError", message: "The operation timed out." },
-      bod: { ok: true, status: 200, body: BODY },
-    });
-  } finally {
-    for (const iv of intervals) clearInterval(iv);
-    for (const s of sockets) s.destroy();
-    await new Promise<void>(r => server.close(() => r()));
-  }
-}, 60_000);
+      // /h's header drip (DRIP_N * DRIP_MS = 20s) outlasts the deadline, so /h must time out.
+      // If partial header reads re-armed the timer, /h would get a 200 after the full drip.
+      // /b is sent first, so its timer was armed before /h's. If body bytes didn't re-arm it,
+      // /b would time out no later than /h and never receive the rest of its body.
+      const bod = settle("/b");
+      const finishBody = await bodyDrip.promise;
+      const hdr = await settle("/h");
+      finishBody();
+      expect({ hdr, bod: await bod }).toEqual({
+        hdr: { ok: false, name: "TimeoutError", message: "The operation timed out." },
+        bod: { ok: true, status: 200, body: BODY },
+      });
+    } finally {
+      for (const iv of intervals) clearInterval(iv);
+      for (const s of sockets) s.destroy();
+      await new Promise<void>(r => server.close(() => r()));
+    }
+  },
+  60_000,
+);
 
 // https://github.com/oven-sh/bun/issues/39952
 it("a numeric `timeout` does not abort in-flight requests on the 4s sweep tick", async () => {
@@ -3520,7 +4297,7 @@ it("a numeric `timeout` does not abort in-flight requests on the 4s sweep tick",
   // next sweep aborted whichever request was in flight, no matter how long it
   // had been running. Keep at least one request in flight for longer than one
   // full sweep period: none may abort, because each request idles only
-  // ~SLEEP_MS against a 1000ms budget.
+  // ~SLEEP_MS against a 4000ms budget.
   const SLEEP_MS = 600;
   const WINDOW_MS = 5_500; // one full 4s sweep period at any phase, plus slop
   await using server = Bun.serve({
@@ -3541,7 +4318,7 @@ it("a numeric `timeout` does not abort in-flight requests on the 4s sweep tick",
     while (Date.now() - start < WINDOW_MS && errors.length === 0) {
       const t0 = Date.now();
       try {
-        const res = await fetch(server.url, { timeout: 1000 });
+        const res = await fetch(server.url, { timeout: 4000 });
         await res.text();
       } catch (e) {
         errors.push(`${(e as Error).name} after ${Date.now() - t0}ms on the request started at t=${t0 - start}ms`);
@@ -3632,10 +4409,257 @@ it("verbose fetch logging prints [redacted] in place of Authorization credential
 
   expect(stdout).toBe("Bearer sekret-token\n");
   const authorizationLines = stderr.split(/\r?\n/).flatMap(line => {
-    const match = /^(?:\[fetch\])?\s*>?\s*authorization:(.*)$/i.exec(line);
+    const match = /^> authorization:(.*)$/i.exec(line);
     return match ? [match[1].trim()] : [];
   });
   expect(authorizationLines).toEqual(["Bearer [redacted]"]);
   expect(stderr).not.toContain("sekret-token");
   expect(exitCode).toBe(0);
+});
+
+it.concurrent.each([
+  ["without colors", { NO_COLOR: "1" }, ""],
+  ["with colors", { NO_COLOR: undefined, FORCE_COLOR: "1" }, "[fetch] "],
+])("verbose fetch logging starts request lines with > and response lines with < (%s)", async (_, env, tag) => {
+  using server = Bun.serve({
+    port: 0,
+    fetch: () => new Response("ok", { headers: { "x-response-header": "yes" } }),
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const headers = { Authorization: "Bearer sekret-token", "x-request-header": "yes" };
+       const res = await fetch(process.env.SERVER_URL, { verbose: true, headers });
+       console.log(await res.text());`,
+    ],
+    env: { ...bunEnv, ...env, SERVER_URL: server.url.href },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  const lines = Bun.stripANSI(stderr)
+    .split(/\r?\n/)
+    .filter(line => line.length > 0);
+  expect(lines.filter(line => !line.startsWith(`${tag}> `) && !line.startsWith(`${tag}< `))).toEqual([]);
+  expect(lines[0]).toBe(`${tag}> HTTP/1.1 GET ${server.url.href}`);
+  expect(lines).toContain(`${tag}> Authorization: Bearer [redacted]`);
+  expect(lines).toContain(`${tag}> x-request-header: yes`);
+  expect(lines).toContain(`${tag}< 200 OK`);
+  expect(lines).toContain(`${tag}< x-response-header: yes`);
+  expect(stdout).toBe("ok\n");
+  expect(exitCode).toBe(0);
+});
+
+it("verbose fetch logging keeps the quotes of a header value in the curl command", async () => {
+  using server = Bun.serve({ port: 0, fetch: () => new Response() });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `await fetch(process.env.SERVER_URL, { verbose: "curl", headers: { "If-Match": '"a"' } });`],
+    env: { ...bunEnv, SERVER_URL: server.url.href },
+    stdout: "inherit",
+    stderr: "pipe",
+  });
+
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+  expect(stderr).toContain(String.raw`-H "If-Match: \"a\""`);
+  expect(exitCode).toBe(0);
+});
+
+it("verbose fetch logging escapes control characters coming from the peer", async () => {
+  // U+009B is the one-byte form of ESC [ (CSI), so "\u009b31m" written to a terminal as-is turns
+  // the rest of the line red. HTTP/1.1 lets a server put any byte >= 0x80 in a reason phrase or
+  // header value, which includes the UTF-8 encoding of U+009B.
+  let request = "";
+  using listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      data(socket, chunk) {
+        request += chunk.toString("latin1");
+        if (!request.includes("\r\n\r\n")) return;
+        socket.end(
+          Buffer.from(
+            "HTTP/1.1 500 Server \u009bError\r\n" +
+              "x-evil: a\u009b31mb\r\n" +
+              "content-length: 0\r\n" +
+              "connection: close\r\n" +
+              "\r\n",
+          ),
+        );
+      },
+    },
+  });
+
+  // Header values are byte strings, so the two Latin-1 characters "\u00c2\u009b" are sent as the
+  // bytes C2 9B, i.e. the same UTF-8 encoded U+009B the server sends back.
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const res = await fetch(process.env.SERVER_URL, {
+         verbose: "curl",
+         headers: { "x-req": "v\\u00c2\\u009b31mq", authorization: "Bea\\u00c2\\u009brer sekret-token" },
+       });
+       console.log(res.status);`,
+    ],
+    env: { ...bunEnv, SERVER_URL: `http://127.0.0.1:${listener.port}/` },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  expect(stdout).toBe("500\n");
+  // The request line and the response status line are printed on their own lines; header lines
+  // are printed once per header in the "name: value" trace and once more in the curl command.
+  expect(stderr).toMatch(/^.*x-req: v\\u009b31mq$/im);
+  expect(stderr).toMatch(/^.*authorization: Bea\\u009brer \[redacted\]$/im);
+  expect(stderr).toMatch(/^< 500 Server \\u009bError$/m);
+  expect(stderr).toMatch(/^< x-evil: a\\u009b31mb$/m);
+  expect(stderr).toContain(`-H "x-req: v\\u009b31mq"`);
+  expect(stderr).not.toMatch(/[\x80-\x9f]/);
+  expect(exitCode).toBe(0);
+});
+
+it.skipIf(isWindows)(
+  "verbose curl line reaches curl with the request's URL, headers and body when pasted",
+  async () => {
+    using server = Bun.serve({ port: 0, fetch: () => new Response("ok") });
+    // Stands in for curl and prints its arguments.
+    using dir = tempDir("verbose-curl-line", { "curl": `#!/bin/sh\nprintf '%s\\n' "$@"\n` });
+    chmodSync(join(String(dir), "curl"), 0o755);
+
+    const url = new URL(`${server.url.href}a?filter[x]=$(echo)`).href;
+    const header = "\"q\" 'q' $HOME $(echo pwned) `echo pwned` \\ !x";
+    const body = JSON.stringify({ query: "query($id: ID!) { a }", s: 'it\'s "q" `x` \\' });
+
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `await fetch(process.env.URL, {
+         verbose: "curl",
+         method: "POST",
+         headers: { "x-req": process.env.HEADER, "content-type": "application/json" },
+         body: process.env.BODY,
+       });`,
+      ],
+      env: { ...bunEnv, NO_COLOR: "1", URL: url, HEADER: header, BODY: body },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const line = stderr.split("\n").find(line => line.startsWith("curl "))!;
+    expect(line).toBeDefined();
+
+    await using shell = Bun.spawn({
+      cmd: ["sh", "-c", line],
+      env: { ...bunEnv, PATH: `${dir}:${process.env.PATH}` },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [args, shellStderr, shellExitCode] = await Promise.all([
+      shell.stdout.text(),
+      shell.stderr.text(),
+      shell.exited,
+    ]);
+    const argv = args.split("\n");
+    expect(shellStderr).toBe("");
+    expect(argv.slice(0, 5)).toEqual(["--http1.1", url.replace("$", "%24"), "--globoff", "-X", "POST"]);
+    expect(argv).toContain(`x-req: ${header}`);
+    expect(argv.slice(-3)).toEqual(["--data-raw", body, ""]);
+    expect(shellExitCode).toBe(0);
+    expect(exitCode).toBe(0);
+  },
+);
+
+describe("a string body in pieces", () => {
+  // Long enough that `+` and `slice` share their operands and do not copy them, and that two are sent piece by piece.
+  const ascii = Buffer.alloc(9000, "a").toString();
+  const latin1 = Buffer.alloc(9000, 0xe9).toString("latin1");
+  const wide = Buffer.alloc(27000, "日").toString();
+  const pieces = { ascii, latin1, wide, lead: ascii + "\ud83d", trail: "\ude00" + ascii, pair: ascii + "\u{1f600}" };
+  for (const piece of Object.values(pieces)) piece.charCodeAt(0);
+
+  it("a string in pieces is sent as the string in one piece", async () => {
+    using server = Bun.serve({ port: 0, fetch: async request => new Response(await request.bytes()) });
+    const builders: Record<string, () => string> = {};
+    for (const [a, first] of Object.entries(pieces)) {
+      builders[`part of ${a}`] = () => first.slice(1, -1);
+      for (const [b, second] of Object.entries(pieces)) {
+        builders[`${a} ${b}`] = () => first + second;
+        builders[`${a} part of ${b} ${a}`] = () => `${first}${second.slice(0, 200)}${first}`;
+        for (const count of [8, 9]) {
+          builders[`${count} of ${a} and ${b}`] = () => {
+            let text = first;
+            for (let i = 1; i < count; i++) text = i % 2 ? text + second : first + text;
+            return text;
+          };
+        }
+      }
+    }
+    const different: string[] = [];
+    for (const [name, build] of Object.entries(builders)) {
+      const body = build();
+      const response = await fetch(server.url, { method: "POST", body });
+      const expected = Buffer.from(build().toWellFormed());
+      if (!expected.equals(await response.bytes()) || body !== build()) different.push(name);
+    }
+    expect(different).toEqual([]);
+  });
+
+  // In a process of its own, as the collector makes it forget what was sent.
+  it("a body of a few pieces is made one string only when that can be shared", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { jscDescribe } from "bun:jsc";
+        using server = Bun.serve({ port: 0, fetch: async request => new Response(await request.bytes()) });
+        const piece = (length, character) => Buffer.alloc(length * 2, character, "utf16le").toString("utf16le");
+        const bodies = [];
+        const send = async (first, last) => {
+          first.charCodeAt(0);
+          last.charCodeAt(0);
+          const body = first + last;
+          bodies.push(body);
+          const expected = Buffer.concat([Buffer.from(first), Buffer.from(last)]);
+          const forms = [];
+          for (let i = 0; i < 20; i++) {
+            const bytes = await (await fetch(server.url, { method: "POST", body })).bytes();
+            const form = jscDescribe(body).includes("(rope)") ? "rope" : "resolved";
+            forms.push(expected.equals(bytes) ? form : "wrong");
+          }
+          console.log(forms[0], forms.at(-1), forms.includes("wrong"));
+        };
+        const ascii = Buffer.alloc(9000, "a").toString();
+        const latin1 = Buffer.alloc(9000, 0xe9).toString("latin1");
+        await send(ascii, ascii);
+        await send(latin1, ascii);
+        await send(piece(9000, "日"), ascii);
+        await send(ascii, ascii.slice(0, 16384 - 9000));
+        await send(ascii, ascii.slice(0, 16383 - 9000));
+        `,
+      ],
+      env: { ...bunEnv, BUN_GARBAGE_COLLECTOR_LEVEL: "0" },
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.split("\n")).toEqual([
+      "rope resolved false",
+      "rope rope false",
+      "rope rope false",
+      "rope resolved false",
+      "resolved resolved false",
+      "",
+    ]);
+    expect(exitCode).toBe(0);
+  });
 });

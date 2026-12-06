@@ -20,8 +20,9 @@
 //! - WebSocket Handshake: https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API/Writing_WebSocket_servers#the_websocket_handshake
 
 use core::cell::Cell;
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::ptr;
+use std::borrow::Cow;
 use std::io::Write as _;
 
 use bun_boringssl as boringssl;
@@ -30,56 +31,49 @@ use bun_core::ZBox;
 use bun_core::fmt::HostFormatter;
 use bun_core::strings;
 use bun_core::{String as BunString, Utf8Bytes};
+use bun_http::header_has_token;
 use bun_http::{HeaderValueIterator, Headers};
+use bun_http_types::ETag::Header;
+use bun_http1::{ChunkedDecoder, HeadOptions, Response, ResponseParser};
 use bun_io::KeepAlive;
 use bun_jsc::{JSGlobalObject, VirtualMachineRef};
-use bun_picohttp as picohttp;
-use bun_ptr::{BackRef, JsCell, RefPtr, ThisPtr};
+use bun_ptr::{BackRef, JsCell, RefPtr};
 
 use super::websocket_proxy_tunnel::IntoUpgradeClientRef;
-use bun_uws::{self as uws, SocketHandler, SocketKind};
+use bun_uws::{self as uws, SocketCell, SocketHandler, SocketKind, SocketOwner, UnownedSocket};
+use bun_websocket::handshake::{compute_accept_value, parse_window_bits};
 
-use super::cpp_websocket::CppWebSocket;
+use super::cpp_websocket::{CppWebSocket, HandshakeVerdict, TlsHandshake, TlsPeer};
 use super::websocket_deflate as WebSocketDeflate;
 use super::websocket_proxy::WebSocketProxy;
 use super::websocket_proxy_tunnel::WebSocketProxyTunnel;
-use crate::websocket_client::ErrorCode;
+use crate::websocket_client::{ErrorCode, WebSocketClient};
 
-// LAYERING: SSLConfig was MOVE_DOWN'd from bun_runtime::api::server_config →
-// bun_http::ssl_config (data + as_usockets/for_client_verification). The
-// JSC-dependent `from_js` constructor stays in bun_runtime; the C-ABI
-// `Bun__WebSocket__parseSSLConfig` export therefore lives in
-// bun_runtime::socket::SSLConfig and bridges to this lower-tier type via
-// `into_http()`.
 use bun_http::ssl_config::SSLConfig;
 
 bun_core::define_scoped_log!(log, WebSocketUpgradeClient, visible);
 bun_core::declare_scope!(alloc, hidden);
 
-/// Opening-handshake timeout in seconds, normalised for uSockets' timer
-/// wheel (short-timeout counter wraps at 240 ticks; `set_timeout` routes
-/// larger values onto the minute-granularity long timer). 0 disables.
+/// Opening-handshake timeout in seconds. 0 disables.
 #[inline]
 fn handshake_timeout_seconds() -> core::ffi::c_uint {
-    bun_http::normalize_idle_timeout_seconds(
-        bun_core::env_var::BUN_CONFIG_WS_HANDSHAKE_TIMEOUT
-            .get()
-            .unwrap_or(120),
-    )
+    bun_core::env_var::BUN_CONFIG_WS_HANDSHAKE_TIMEOUT
+        .get()
+        .map_or(120, |seconds| u32::try_from(seconds).unwrap_or(u32::MAX))
+}
+
+/// Max raw size of a response head. `--max-http-header-size` only counts header names, values and
+/// the status text (like llhttp), so allow 1 KiB extra for separators and line endings.
+#[inline]
+fn max_response_head_len() -> usize {
+    bun_http::max_http_header_size().saturating_add(1024)
 }
 
 /// `uws.NewSocketHandler(ssl)`
-type Socket<const SSL: bool> = SocketHandler<SSL>;
-
-#[derive(Default, Clone, Copy)]
-pub(crate) struct DeflateNegotiationResult {
-    pub enabled: bool,
-    pub params: WebSocketDeflate::Params,
-}
+type Socket<'a, const SSL: bool> = SocketHandler<'a, SSL>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
-    Initializing,
     Reading,
     Failed,
     /// Sent CONNECT, waiting for 200
@@ -88,14 +82,80 @@ enum State {
     Done,
 }
 
-enum HeadParse {
-    Done {
-        full: Vec<u8>,
-        status_code: u32,
-        head_len: usize,
-    },
-    Invalid,
-    NeedMore,
+/// Matches node:http's (and so `ws`'s) definition of an upgrade response: status 101, a non-empty
+/// `Upgrade` header, and `upgrade` listed in `Connection`. The result is passed to ws.ts.
+fn is_upgrade(response: &Response) -> bool {
+    let (mut has_upgrade, mut connection_has_upgrade) = (false, false);
+    for header in response.headers.iter() {
+        if strings::eql_case_insensitive_ascii(header.name(), b"upgrade", true) {
+            has_upgrade |= !header.value().is_empty();
+        } else if strings::eql_case_insensitive_ascii(header.name(), b"connection", true) {
+            connection_has_upgrade |= header_has_token(header.value(), b"upgrade");
+        }
+    }
+    response.status_code == 101 && has_upgrade && connection_has_upgrade
+}
+
+/// Remaining body of a non-upgrade response, framed per RFC 9112 §6.3.
+#[derive(Clone, Copy)]
+enum ResponseBody {
+    Length(u64),
+    Chunked(ChunkedDecoder),
+    UntilClose,
+}
+
+impl ResponseBody {
+    fn from_response(response: &Response) -> Self {
+        if matches!(response.status_code, 101 | 204 | 304) {
+            return Self::Length(0);
+        }
+        let mut transfer_encoding: Option<bun_http::Encoding> = None;
+        let mut content_length: Option<u64> = None;
+        for header in response.headers.iter() {
+            if strings::eql_case_insensitive_ascii(header.name(), b"transfer-encoding", true) {
+                let coding = transfer_encoding.get_or_insert(bun_http::Encoding::Identity);
+                if bun_http::fold_transfer_encoding(header.value(), coding).is_err() {
+                    return Self::UntilClose;
+                }
+            } else if strings::eql_case_insensitive_ascii(header.name(), b"content-length", true) {
+                content_length = bun_http_types::parse_content_length_strict(header.value());
+            }
+        }
+        match transfer_encoding {
+            Some(bun_http::Encoding::Chunked) => Self::Chunked(ChunkedDecoder::default()),
+            Some(_) => Self::UntilClose,
+            None => content_length.map_or(Self::UntilClose, Self::Length),
+        }
+    }
+
+    /// Strips `data` down to body bytes. Returns true once the body has ended.
+    fn decode(&mut self, data: &mut Vec<u8>) -> bool {
+        match self {
+            Self::Length(remaining) => {
+                data.truncate(usize::try_from(*remaining).unwrap_or(usize::MAX));
+                *remaining -= data.len() as u64;
+                *remaining == 0
+            }
+            Self::Chunked(decoder) => {
+                let encoded = core::mem::take(data);
+                match decoder.decode(&encoded, data) {
+                    Ok(None) => false,
+                    Ok(Some(_)) => {
+                        *self = Self::Length(0);
+                        true
+                    }
+                    // Stop here and leave the body incomplete.
+                    Err(_) => true,
+                }
+            }
+            Self::UntilClose => false,
+        }
+    }
+
+    /// Whether the body counts as fully received if the peer closes the connection now.
+    fn is_complete(&self) -> bool {
+        matches!(self, Self::Length(0) | Self::UntilClose)
+    }
 }
 
 use boringssl::c::OwnedSslCtx;
@@ -105,25 +165,27 @@ use boringssl::c::OwnedSslCtx;
 #[derive(bun_ptr::CellRefCounted)]
 pub struct HTTPClient<const SSL: bool> {
     ref_count: Cell<u32>,
-    tcp: Cell<Socket<SSL>>,
-    /// The ref held on behalf of the TCP socket's userdata pointer; released
-    /// in `handle_close` / `handle_connect_error` / `cancel`, or when the
-    /// socket is handed to the connected `WebSocket`.
-    socket_ref: Cell<Option<RefPtr<Self>>>,
+    tcp: SocketCell<SSL>,
     /// C++ `WebSocket::m_upgradeClient` and the ref held on its behalf;
     /// released together when C++ lets go (`cancel`, `didConnect*`,
-    /// `didAbruptClose`).
+    /// `didFail`).
     outgoing_websocket: JsCell<Option<(BackRef<CppWebSocket>, RefPtr<Self>)>>,
     /// Owned request bytes. Freed via `clear_input`.
     input_body_buf: JsCell<Vec<u8>>,
     // The unsent bytes are always a suffix of `input_body_buf`; stored here as
     // the suffix length so we don't hold a self-referential slice.
     to_send_len: Cell<usize>,
-    headers_buf: JsCell<[picohttp::Header; 128]>,
-    body: JsCell<Vec<u8>>,
-    /// Owned NUL-terminated hostname for SNI; empty when unset.
+    response_parser: JsCell<ResponseParser>,
+    /// Created by the `ws` module, which runs its own handshake timer, validates the 101 itself and
+    /// reads the body of a non-upgrade response.
+    ws_mode: bool,
+    /// `Some` while reading that body.
+    response_body: Cell<Option<ResponseBody>>,
+    /// Hostname used for SNI and certificate verification: `tls.serverName`, or the URL's host. Empty when unset.
     hostname: JsCell<ZBox>,
-    poll_ref: JsCell<KeepAlive>,
+    /// The context of the script that made the WebSocket. `checkServerIdentity` runs in it.
+    context: bun_jsc::ContextId,
+    poll_ref: KeepAlive,
     state: Cell<State>,
     subprotocols: JsCell<StringSet>,
 
@@ -143,25 +205,12 @@ pub struct HTTPClient<const SSL: bool> {
     /// This is base64(SHA-1(Sec-WebSocket-Key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")).
     expected_accept: [u8; 28],
 
-    /// Whether the upgrade request offered `permessage-deflate`. When this is
-    /// false (opt-out via `perMessageDeflate: false`) and the server responds
-    /// with a `Sec-WebSocket-Extensions` header anyway, `processResponse`
-    /// fails the handshake per RFC 6455 §9.1 — matching upstream `ws`.
-    offered_permessage_deflate: bool,
+    /// False when opted out via `perMessageDeflate: false`. If the server sends
+    /// a `Sec-WebSocket-Extensions` header anyway, the handshake fails per
+    /// RFC 6455 §9.1.
+    offered_deflate: bool,
 }
 
-// Handler set referenced by the dispatch table (kind = `.ws_client_upgrade[_tls]`).
-// The `register()` C++ round-trip that previously installed these on a
-// shared `us_socket_context_t` is gone — sockets are stamped with the
-// kind at connect time and routed via the `RawSocketEvents<SSL>` impl in
-// `bun_runtime::socket::uws_handlers`, which forwards to the `pub
-// handle_*` methods below.
-// The handlers take `ThisPtr<Self>` (not `&mut Self`) because uSockets
-// dispatches them from the raw userdata pointer and several can free `Self`
-// (`deref` reaching zero) or be re-entered synchronously by `tcp.close()` /
-// C++ callbacks; a `&mut Self` argument across either is UB under Stacked
-// Borrows (argument protectors / aliased `&mut`). Mutable state lives in
-// `Cell`/`JsCell` fields so every access is a short shared borrow.
 impl<const SSL: bool> HTTPClient<SSL>
 where
     Self: IntoUpgradeClientRef,
@@ -187,61 +236,69 @@ where
         proxy_header_values: &[BunString],
         // TLS options (full SSLConfig for complete TLS customization)
         ssl_config: Option<Box<SSLConfig>>,
+        // `proxy.tls`. With `has_proxy_tls`, the connection to the proxy uses only this config (`None`
+        // means the defaults) and the target uses only `ssl_config`. Otherwise both use `ssl_config`.
+        proxy_ssl_config: Option<&SSLConfig>,
+        has_proxy_tls: bool,
         // Whether the target URL is wss:// (separate from ssl template parameter)
         target_is_secure: bool,
         // Target URL authorization (Basic auth from ws://user:pass@host)
         target_authorization: Option<&BunString>,
         // Unix domain socket path for ws+unix:// / wss+unix:// (None for TCP)
         unix_socket_path: Option<&BunString>,
-        // Whether to advertise `permessage-deflate` in the upgrade request
-        // (ws.WebSocket's `perMessageDeflate` option; true by default).
-        offer_permessage_deflate: bool,
+        // `Sec-WebSocket-Extensions` request header value (a `permessage-deflate` offer), if any.
+        extensions: Option<&BunString>,
+        // Out param, only set when returning `None`: the errno name for `error.code`, if known.
+        connect_error_code: &mut BunString,
     ) -> Option<*mut Self> {
-        let vm = global.bun_vm().as_mut();
+        let vm = global.bun_vm();
 
-        debug_assert!(vm.event_loop_handle.is_some());
+        debug_assert!(vm.event_loop_handle.get().is_some());
 
-        // Decode all BunString inputs into UTF-8 slices. The underlying
-        // JavaScript strings may be Latin1 or UTF-16; `String.to_utf8()` either
-        // borrows the 8-bit ASCII backing (no allocation) or allocates a
-        // UTF-8 copy. All slices live until end of scope (Drop).
+        let server_name_of = |config: Option<&SSLConfig>| -> Option<Box<[u8]>> {
+            config
+                .and_then(SSLConfig::server_name_bytes)
+                .map(bun_http::strip_ipv6_brackets)
+                .filter(|name| !name.is_empty())
+                .map(Box::from)
+        };
+        let server_name = server_name_of(ssl_config.as_deref());
+        let proxy_server_name = server_name_of(proxy_ssl_config);
+
+        // These BunString inputs are always ASCII (URL parts, tokens, base64),
+        // so `String.to_utf8()` borrows the 8-bit backing without allocating.
+        // All slices live until end of scope (Drop).
 
         let host_slice = host.to_utf8();
         let pathname_slice = pathname.to_utf8();
         let client_protocol_slice = client_protocol.to_utf8();
 
-        let extra_headers = Headers8Bit::init(header_names, header_values);
+        let extra_headers = encode_headers(header_names, header_values);
 
         let proxy_host_slice: Option<Utf8Bytes> = proxy_host.map(|ph| ph.to_utf8());
         let target_authorization_slice: Option<Utf8Bytes> =
             target_authorization.map(|ta| ta.to_utf8());
         let unix_socket_path_slice: Option<Utf8Bytes> = unix_socket_path.map(|usp| usp.to_utf8());
+        let extensions_slice: Option<Cow<[u8]>> = extensions.map(isomorphic_encode);
 
         let using_proxy = proxy_host.is_some();
 
-        // Check if user provided a custom protocol for subprotocols validation
-        let mut protocol_for_subprotocols: &[u8] = client_protocol_slice.slice();
-        for (name, value) in extra_headers.iter() {
-            if strings::eql_case_insensitive_ascii(name, b"sec-websocket-protocol", true) {
-                protocol_for_subprotocols = value;
-                break;
-            }
-        }
+        // A user-supplied `Sec-WebSocket-Protocol` header overrides the `protocols` argument.
+        let protocols: &[u8] = extra_headers
+            .get(b"sec-websocket-protocol")
+            .unwrap_or(&client_protocol_slice);
 
-        let request_result = match build_request_body(
+        let request_result = build_request_body(
             vm,
             pathname_slice.slice(),
             target_is_secure,
             host_slice.slice(),
             port,
-            client_protocol_slice.slice(),
+            protocols,
             &extra_headers,
             target_authorization_slice.as_ref().map(|s| s.slice()),
-            offer_permessage_deflate,
-        ) {
-            Ok(r) => r,
-            Err(_) => return None,
-        };
+            extensions_slice.as_deref(),
+        );
         let body = request_result.body;
 
         // Build proxy state if using proxy.
@@ -250,31 +307,21 @@ where
         // Ownership of `body` moves into the proxy; the CONNECT
         // request becomes the initial input_body_buf instead.
         let (proxy_state, input_body_buf): (Option<WebSocketProxy>, Vec<u8>) = if using_proxy {
-            // Parse proxy authorization (temporary, freed after building CONNECT request)
-            let proxy_auth_decoded: Option<Utf8Bytes> =
-                proxy_authorization.map(|auth| auth.to_utf8());
-            let proxy_auth_slice: Option<&[u8]> = proxy_auth_decoded.as_ref().map(|s| s.slice());
-
-            // Parse proxy headers (temporary, freed after building CONNECT request)
-            let proxy_extra_headers = Headers8Bit::init(proxy_header_names, proxy_header_values);
-
-            let proxy_hdrs: Option<Headers> = if !proxy_header_names.is_empty() {
-                Some(proxy_extra_headers.to_headers())
-            } else {
-                None
-            };
-
-            // Build CONNECT request (proxy_auth and proxy_hdrs are dropped after this).
-            // build_connect_request only returns AllocError; crash on OOM.
-            let connect_request = build_connect_request(
+            let proxy_auth: Option<Utf8Bytes> = proxy_authorization.map(|auth| auth.to_utf8());
+            let mut connect_request: Vec<u8> = Vec::new();
+            bun_http::write_connect_request(
+                &mut connect_request,
                 host_slice.slice(),
-                port,
-                proxy_auth_slice,
-                proxy_hdrs.as_ref(),
+                port.to_string().as_bytes(),
+                proxy_auth.as_ref().map(|s| s.slice()),
+                Some(&encode_headers(proxy_header_names, proxy_header_values)),
             );
 
             // Duplicate target_host (needed for SNI during TLS handshake).
-            let target_host_dup: Box<[u8]> = Box::from(host_slice.slice());
+            let target_host_dup: Box<[u8]> = match &server_name {
+                Some(name) => name.clone(),
+                None => Box::from(host_slice.slice()),
+            };
 
             let proxy = WebSocketProxy::init(
                 target_host_dup,
@@ -290,7 +337,7 @@ where
 
         let subprotocols = {
             let mut subprotocols = StringSet::new();
-            let mut it = HeaderValueIterator::init(protocol_for_subprotocols);
+            let mut it = HeaderValueIterator::init(protocols);
             while let Some(protocol) = it.next() {
                 let _ = subprotocols.insert(protocol); // OOM-only Result
             }
@@ -304,9 +351,6 @@ where
         };
         let connect_port = if using_proxy { proxy_port } else { port };
 
-        let mut poll_ref = KeepAlive::init();
-        poll_ref.r#ref(vm.loop_ctx());
-
         log!(
             "connect: ssl={}, has_ssl_config={}, using_proxy={}",
             SSL,
@@ -315,16 +359,11 @@ where
         );
 
         let loop_ = global.bun_vm().uws_loop();
+        let context = websocket.context();
         let group = global
             .bun_vm()
-            .as_mut()
-            .rare_data()
+            .client_socket_groups_in(context)
             .ws_upgrade_group::<SSL>(loop_);
-        let kind: SocketKind = if SSL {
-            SocketKind::WsClientUpgradeTls
-        } else {
-            SocketKind::WsClientUpgrade
-        };
         // Default-TLS shares the VM-wide client SSL_CTX; a custom CA
         // builds a per-connection one that the connected WebSocket
         // inherits so it isn't rebuilt on adopt.
@@ -337,7 +376,13 @@ where
         let mut secure: Option<OwnedSslCtx> = None;
         let secure_ptr: Option<*mut uws::SslCtx> = if SSL {
             'brk: {
-                if let Some(config) = &ssl_config {
+                // Through a proxy this socket's peer is the proxy.
+                let socket_config = if has_proxy_tls {
+                    proxy_ssl_config
+                } else {
+                    ssl_config.as_deref()
+                };
+                if let Some(config) = socket_config {
                     if config.requires_custom_request_ctx {
                         let mut err = uws::create_bun_socket_error_t::none;
                         // Per-VM weak cache: every `new WebSocket(wss://, {tls:{ca}})`
@@ -354,7 +399,6 @@ where
                             // connection succeed against a host the user didn't
                             // trust. The C++ caller emits an `error` event on null.
                             log!("createSSLContext failed for WebSocket: {:?}", err);
-                            poll_ref.unref(vm.loop_ctx());
                             return None;
                         };
                         let raw = ctx.as_ptr();
@@ -368,103 +412,80 @@ where
             None
         };
 
-        let client = RefPtr::new(HTTPClient::<SSL> {
+        let poll_ref = KeepAlive::init();
+        poll_ref.r#ref(vm.loop_ctx());
+
+        let this = RefPtr::new(HTTPClient::<SSL> {
             ref_count: Cell::new(1),
-            tcp: Cell::new(Socket::<SSL>::detached()),
-            socket_ref: Cell::new(None),
+            tcp: SocketCell::default(),
             outgoing_websocket: JsCell::new(None),
             input_body_buf: JsCell::new(input_body_buf),
             to_send_len: Cell::new(0),
-            headers_buf: JsCell::new([picohttp::Header::ZERO; 128]),
-            body: JsCell::new(Vec::new()),
+            response_parser: JsCell::new(ResponseParser::default()),
+            ws_mode: websocket.is_ws_mode(),
+            response_body: Cell::new(None),
             hostname: JsCell::new(ZBox::default()),
-            poll_ref: JsCell::new(poll_ref),
-            state: Cell::new(State::Initializing),
+            context: context.id(),
+            poll_ref,
+            state: Cell::new(State::Reading),
             proxy: JsCell::new(proxy_state),
             ssl_config: JsCell::new(ssl_config),
             secure: JsCell::new(secure),
             expected_accept: request_result.expected_accept,
-            offered_permessage_deflate: offer_permessage_deflate,
+            offered_deflate: extensions_slice.is_some(),
             subprotocols: JsCell::new(subprotocols),
         });
-        bun_core::scoped_log!(alloc, "new({}) = {:p}", Self::TYPE_NAME, client.as_ptr());
-        let this = client.this_ptr();
+        bun_core::scoped_log!(alloc, "new({}) = {:p}", Self::TYPE_NAME, this.as_ptr());
 
-        // Unix domain socket path (ws+unix:// / wss+unix://)
-        if let Some(usp) = &unix_socket_path_slice {
-            let socket = Socket::<SSL>::connect_unix_group(
-                group,
-                kind,
-                secure_ptr,
-                usp.slice(),
-                client.as_ptr(),
-                false,
-            )
+        let target = match &unix_socket_path_slice {
+            // ws+unix:// / wss+unix://. C++ never passes a proxy with these.
+            Some(path) => uws::ConnectTarget::Unix(path.slice()),
+            None => uws::ConnectTarget::Host(display_host, c_int::from(connect_port), None),
+        };
+        // SAFETY: `this.secure` or the VM holds it, and no script has run since.
+        let ssl_ctx = secure_ptr.map(|ctx| unsafe { &*ctx });
+        group
+            .connect(ssl_ctx, target, 0, this.clone())
+            .inspect_err(|_| *connect_error_code = last_connect_error_code())
             .ok()?;
-            this.tcp.set(socket);
-            if this.state.get() == State::Failed {
-                socket.take_ext_owner::<Self>();
-                return None;
-            }
-            bun_analytics::features::web_socket.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-
-            if SSL {
-                // SNI uses the URL host (defaulted to "localhost" in
-                // C++ when absent), mirroring the TCP path below. A
-                // user-supplied Host header does NOT affect SNI; use
-                // `tls: { checkServerIdentity }` or put the hostname
-                // in the URL (wss+unix://name/path) to verify against
-                // a specific certificate name.
-                if !host_slice.slice().is_empty() {
-                    this.hostname.set(ZBox::from_bytes(host_slice.slice()));
-                }
-            }
-
-            socket.set_timeout(handshake_timeout_seconds());
-            this.state.set(State::Reading);
-            return Some(Self::connected(client, websocket));
-        }
-
-        let sock = Socket::<SSL>::connect_group(
-            group,
-            kind,
-            secure_ptr,
-            display_host,
-            c_int::from(connect_port),
-            client.as_ptr(),
-            false,
-        )
-        .ok()?;
-        this.tcp.set(sock);
-        // I don't think this case gets reached.
-        if this.state.get() == State::Failed {
-            sock.take_ext_owner::<Self>();
-            return None;
-        }
         bun_analytics::features::web_socket.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 
         if SSL {
-            // SNI for the outer TLS socket must use the host we actually
-            // dialed. For HTTPS proxy connections, that's the proxy host,
-            // not the wss:// target.
-            if !display_host.is_empty() {
-                this.hostname.set(ZBox::from_bytes(display_host));
+            // A user-supplied Host header does NOT affect SNI.
+            // Through a proxy this socket's peer is the proxy; `server_name` names the target.
+            let peer_name = if using_proxy {
+                &proxy_server_name
+            } else {
+                &server_name
+            };
+            let sni: &[u8] = match peer_name {
+                Some(name) => name,
+                None => bun_http::strip_ipv6_brackets(display_host),
+            };
+            if !sni.is_empty() {
+                this.hostname.set(ZBox::from_bytes(sni));
             }
         }
 
-        sock.set_timeout(handshake_timeout_seconds());
-        this.state.set(State::Reading);
-        Some(Self::connected(client, websocket))
+        this.tcp.get().set_timeout(this.handshake_timeout());
+        Some(this.connected(websocket))
     }
 
-    /// The socket now holds `client` as its userdata; record that ref and take
-    /// one more on behalf of C++'s `m_upgradeClient`, returning its pointer.
-    fn connected(client: RefPtr<Self>, websocket: &CppWebSocket) -> *mut Self {
-        let this = client.this_ptr();
-        this.outgoing_websocket
-            .set(Some((BackRef::new(websocket), client.clone())));
-        this.socket_ref.set(Some(client));
-        this.as_ptr()
+    /// Takes a ref on behalf of C++'s `m_upgradeClient`, returning its pointer.
+    fn connected(self: &RefPtr<Self>, websocket: &CppWebSocket) -> *mut Self {
+        self.outgoing_websocket
+            .set(Some((BackRef::new(websocket), self.clone())));
+        self.as_ptr()
+    }
+
+    /// Disabled for `ws`, which implements `handshakeTimeout` with its own timer and has no
+    /// handshake timeout by default.
+    fn handshake_timeout(&self) -> core::ffi::c_uint {
+        if self.ws_mode {
+            0
+        } else {
+            handshake_timeout_seconds()
+        }
     }
 
     /// C++'s back-reference, while it still holds one.
@@ -473,30 +494,25 @@ where
     }
 
     /// C++ let go of `m_upgradeClient`: forget the back-reference and release
-    /// the ref held on its behalf. May free `self`.
+    /// the ref held on its behalf.
     fn release_cpp_ref(&self) {
         self.outgoing_websocket.set(None);
-    }
-
-    /// Release the ref held for the socket's userdata pointer. May free `self`.
-    fn release_socket_ref(&self) {
-        self.socket_ref.set(None);
     }
 
     /// Write the unsent suffix of `input_body_buf` via `write` (which returns
     /// bytes written, or `None` on failure) without a cell borrow spanning the
     /// possibly re-entrant write. On failure the client is terminated — which
     /// clears the buffer anyway — and `false` is returned.
-    fn write_pending(this: ThisPtr<Self>, write: impl FnOnce(&[u8]) -> Option<usize>) -> bool {
-        let buf = this.input_body_buf.replace(Vec::new());
-        let pending = this.to_send_len.get().min(buf.len());
+    fn write_pending(&self, write: impl FnOnce(&[u8]) -> Option<usize>) -> bool {
+        let buf = self.input_body_buf.replace(Vec::new());
+        let pending = self.to_send_len.get().min(buf.len());
         let Some(wrote) = write(&buf[buf.len() - pending..]) else {
             drop(buf);
-            Self::terminate(this, ErrorCode::FailedToWrite);
+            self.terminate(ErrorCode::FailedToWrite);
             return false;
         };
-        this.to_send_len.set(pending - wrote.min(pending));
-        this.input_body_buf.set(buf);
+        self.to_send_len.set(pending - wrote.min(pending));
+        self.input_body_buf.set(buf);
         true
     }
 
@@ -504,51 +520,29 @@ where
         usize::try_from(socket.write(buf)).ok()
     }
 
-    /// Takes `ThisPtr<Self>` because `tcp.close()` synchronously dispatches
-    /// `handle_close` from the socket userdata pointer, and the trailing
-    /// `deref` may free `this`.
-    pub(crate) fn cancel(this: ThisPtr<Self>) {
-        this.clear_data();
-
-        // Either of the below two operations - closing the TCP socket or clearing the C++ reference could trigger a deref
-        // Therefore, we need to make sure the `this` pointer is valid until the end of the function.
-        // Bumps the intrusive refcount and derefs on Drop (after `tcp.close`
-        // below), which may free `this` — no `&`/`&mut Self` is live at that
-        // point.
-        let _guard = RefPtr::from_this(this);
-
-        // The C++ end of the socket is no longer holding a reference to this, so we must clear it.
-        this.release_cpp_ref();
-
-        // Copy `tcp` out so no borrow of `*this` spans the close.
-        let tcp = this.tcp.get();
-        // Clear the socket's ext slot before closing. `us_socket_close` on a
-        // SEMI_SOCKET (TCP connect still in flight — the common case when
-        // `ws.close()` is called synchronously after `new WebSocket()`) skips
-        // dispatch entirely, so we cannot rely on `handle_close` /
-        // `handle_connect_error` to release the socket-userdata ref taken in
-        // `connect()`. Take it back here and deref it ourselves; any callback
-        // that does fire sees `ext == None` and no-ops via the
-        // `RawPtrHandler` guard.
-        let had_socket_ref = tcp.take_ext_owner::<Self>();
-        tcp.close(uws::CloseCode::Failure);
-        if had_socket_ref {
-            this.tcp.set(Socket::<SSL>::detached());
-            this.release_socket_ref();
-        }
-        // `_guard` drops here, balancing the ref above. May free `this`.
+    fn tunnel(&self) -> Option<RefPtr<WebSocketProxyTunnel>> {
+        self.proxy.get().as_ref()?.get_tunnel().cloned()
     }
 
-    /// Takes `ThisPtr<Self>` because `did_abrupt_close` may run JS that
-    /// re-enters via `cancel()`, and `tcp.close()` synchronously dispatches
-    /// `handle_close`.
-    pub(crate) fn fail(this: ThisPtr<Self>, code: ErrorCode) {
+    fn tunneled_websocket(&self) -> Option<RefPtr<WebSocketClient>> {
+        self.tunnel()?.connected_websocket()
+    }
+
+    pub(crate) fn cancel(self: RefPtr<Self>) {
+        self.clear_data();
+
+        // The C++ end of the socket is no longer holding a reference to this, so we must clear it.
+        self.release_cpp_ref();
+
+        self.tcp.get().close(uws::CloseCode::Normal);
+    }
+
+    /// `system_code` becomes `error.code`; `detail` is appended to `error.message`.
+    fn fail(&self, code: ErrorCode, system_code: BunString, detail: BunString) {
         log!("onFail: {}", <&'static str>::from(code));
         bun_jsc::mark_binding!();
-        // Copy `tcp` out before dispatch so nothing touches `*this` after the
-        // FFI call (which may reenter and pop our tag).
-        let tcp = this.tcp.get();
-        Self::dispatch_abrupt_close(this, code);
+        let tcp = self.tcp.get();
+        self.report_failure(code, system_code, detail);
 
         // A failed upgrade (bad status line, mismatched subprotocol, invalid
         // headers, ...) is an application-level rejection of a healthy TCP
@@ -558,36 +552,63 @@ where
         tcp.close(uws::CloseCode::Normal);
     }
 
-    /// Takes `ThisPtr<Self>` because `did_abrupt_close` runs JS error
-    /// handlers and may re-enter via C++ `cancel()`, and the trailing `deref`
-    /// may free `this`.
-    fn dispatch_abrupt_close(this: ThisPtr<Self>, code: ErrorCode) {
-        if let Some((ws, _cpp_ref)) = this.outgoing_websocket.replace(None) {
-            ws.did_abrupt_close(code);
+    /// Notifies C++ at most once. If we're reading a non-upgrade response's body, that response was
+    /// already reported as the outcome, so this only ends the body instead of reporting a failure.
+    fn report_failure(&self, code: ErrorCode, system_code: BunString, detail: BunString) {
+        if let Some((ws, _cpp_ref)) = self.outgoing_websocket.replace(None) {
+            match self.response_body.take() {
+                Some(body) => ws.did_end_response_body(
+                    // Our own timeout always aborts, since the peer never ended the body.
+                    code == ErrorCode::Timeout || !body.is_complete(),
+                    !system_code.is_empty(),
+                ),
+                None => ws.did_fail(code, 0, system_code, detail),
+            }
         }
     }
 
-    /// Takes `ThisPtr<Self>` because the trailing `deref` releases the socket
-    /// ref and on the normal path frees `this`; a `&mut self` argument would
-    /// carry a Stacked Borrows protector that makes deallocating it UB.
-    pub fn handle_close(this: ThisPtr<Self>, _: Socket<SSL>, _: c_int, _: *mut c_void) {
+    fn handle_close(self: RefPtr<Self>, socket: Socket<SSL>, code: c_int) {
         log!("onClose");
         bun_jsc::mark_binding!();
-        this.clear_data();
-        this.tcp.set(Socket::<SSL>::detached());
-        Self::dispatch_abrupt_close(this, ErrorCode::Ended);
-        this.release_socket_ref();
+        if let Some(ws) = self.tunneled_websocket() {
+            ws.report_close_error(socket, code);
+        }
+        self.clear_data();
+        // Values above the `CloseCode` range are the errno of a failed read. A FIN goes through
+        // `handle_end` instead.
+        let (system_code, detail) = match socket_errno_name(code).filter(|_| code > 2) {
+            Some(name) => (
+                BunString::static_(name),
+                BunString::create_format(format_args!("read {name}")),
+            ),
+            None => (BunString::EMPTY, BunString::EMPTY),
+        };
+        self.report_failure(ErrorCode::Ended, system_code, detail);
     }
 
     /// See `fail`.
-    pub(crate) fn terminate(this: ThisPtr<Self>, code: ErrorCode) {
-        Self::fail(this, code);
-        // We cannot access the pointer after fail is called.
+    pub(crate) fn terminate(&self, code: ErrorCode) {
+        self.fail(code, BunString::EMPTY, BunString::EMPTY);
     }
 
-    /// Takes `ThisPtr<Self>` because `fail` may free `this` / be re-entered.
-    pub fn handle_handshake(
-        this: ThisPtr<Self>,
+    /// `completed`: the TLS handshake succeeded but `accepts_tls_peer` rejected the peer.
+    pub(crate) fn fail_tls(&self, ssl_error: uws::us_bun_verify_error_t, completed: bool) {
+        let (code, reason) = if completed && ssl_error.error_no == 0 {
+            (
+                BunString::static_("ERR_TLS_CERT_ALTNAME_INVALID"),
+                BunString::static_("Hostname/IP does not match certificate's altnames"),
+            )
+        } else {
+            (
+                BunString::clone_utf8(ssl_error.code_bytes()),
+                BunString::clone_utf8(ssl_error.reason_bytes()),
+            )
+        };
+        self.fail(ErrorCode::TlsHandshakeFailed, code, reason);
+    }
+
+    fn handle_handshake(
+        self: RefPtr<Self>,
         socket: Socket<SSL>,
         success: i32,
         ssl_error: uws::us_bun_verify_error_t,
@@ -599,86 +620,141 @@ where
         );
 
         let handshake_success = success == 1;
-        let reject_unauthorized = this
-            .cpp_websocket()
-            .is_some_and(|ws| ws.reject_unauthorized());
 
         if handshake_success {
-            // handshake completed but we may have ssl errors
-            if reject_unauthorized {
-                // only reject the connection if reject_unauthorized == true
-                if ssl_error.error_no != 0 {
-                    log!(
-                        "TLS handshake failed: ssl_error={}, has_custom_ctx={}",
-                        ssl_error.error_no,
-                        this.secure.get().is_some()
-                    );
-                    Self::fail(this, ErrorCode::TlsHandshakeFailed);
-                    return;
-                }
-                let Some(ssl) = socket.ssl_mut() else {
-                    // No SSL object to verify against — treat as handshake failure.
-                    Self::fail(this, ErrorCode::TlsHandshakeFailed);
-                    return;
-                };
-                let identity_ok = {
-                    let own_hostname = this.hostname.get();
-                    let sni: Vec<u8>;
-                    let hostname: &[u8] = if !own_hostname.is_empty() {
-                        own_hostname.as_bytes()
-                    } else {
-                        sni = ssl.servername().map(<[u8]>::to_vec).unwrap_or_default();
-                        &sni
-                    };
-                    !hostname.is_empty() && boringssl::check_server_identity(ssl, hostname)
-                };
-                if !identity_ok {
-                    Self::fail(this, ErrorCode::TlsHandshakeFailed);
-                }
+            let Some(ws) = self.cpp_websocket() else {
+                return;
+            };
+            // `tls.checkServerIdentity` may close the WebSocket.
+            // That close clears `hostname`, so the name is moved out while the verdict borrows it.
+            let hostname = self.hostname.take();
+            // SAFETY: the socket that reports its handshake is open, and `ssl` is done with before that callback runs.
+            let mut ssl = unsafe { socket.ssl_mut() };
+            let name = identity_name(hostname.as_bytes(), ssl.as_deref_mut());
+            let handshake = TlsHandshake::First {
+                context: self.context,
+                peer: self.tls_peer(),
+            };
+            let accepted = ws.accepts_tls_peer(handshake, ssl, ssl_error.error_no == 0, &name);
+            if self.cpp_websocket().is_none() {
+                return;
+            }
+            self.hostname.set(hostname);
+            if !accepted {
+                log!(
+                    "TLS handshake failed: ssl_error={}, has_custom_ctx={}",
+                    ssl_error.error_no,
+                    self.secure.get().is_some()
+                );
+                self.fail_tls(ssl_error, true);
+            } else if self.proxy.get().is_none() {
+                self.report_request();
             }
         } else {
+            if let Some(ws) = self.tunneled_websocket() {
+                ws.report_tls_error(&ssl_error);
+            }
             // if we are here is because server rejected us, and the error_no is the cause of this
             // if we set reject_unauthorized == false this means the server requires custom CA aka NODE_EXTRA_CA_CERTS
-            Self::fail(this, ErrorCode::TlsHandshakeFailed);
+            self.fail_tls(ssl_error, false);
         }
     }
 
-    /// Takes `ThisPtr<Self>` because `terminate` may free `this`; see `fail`.
-    pub fn handle_open(this: ThisPtr<Self>, socket: Socket<SSL>) {
+    /// The name check inside the handshake. See `CppWebSocket::server_identity`.
+    pub fn server_identity(&self, ssl: &mut boringssl::c::SSL) -> boringssl::ServerIdentity {
+        let Some(ws) = self.cpp_websocket() else {
+            return boringssl::ServerIdentity::Unchecked;
+        };
+        let hostname = identity_name(self.hostname.get().as_bytes(), Some(ssl));
+        ws.server_identity(self.tls_peer(), ssl, &hostname)
+    }
+
+    /// Through a proxy this socket's peer is the proxy. The tunnel handshakes with the target.
+    fn tls_peer(&self) -> TlsPeer {
+        if self.proxy.get().is_some() {
+            TlsPeer::Proxy
+        } else {
+            TlsPeer::Target
+        }
+    }
+
+    /// `server_identity` for the tunnel, whose peer is the target.
+    pub(crate) fn tunnel_server_identity(
+        &self,
+        ssl: &mut boringssl::c::SSL,
+        hostname: &[u8],
+    ) -> boringssl::ServerIdentity {
+        self.cpp_websocket()
+            .map_or(boringssl::ServerIdentity::Unchecked, |ws| {
+                ws.server_identity(TlsPeer::Target, ssl, hostname)
+            })
+    }
+
+    /// `accepts_tls_peer` for the tunnel, whose peer is the target.
+    pub(crate) fn accepts_tunnel_peer(
+        &self,
+        ssl: Option<&mut boringssl::c::SSL>,
+        chain_verified: bool,
+        hostname: &[u8],
+    ) -> bool {
+        let handshake = TlsHandshake::First {
+            context: self.context,
+            peer: TlsPeer::Target,
+        };
+        self.cpp_websocket()
+            .is_some_and(|ws| ws.accepts_tls_peer(handshake, ssl, chain_verified, hostname))
+    }
+
+    fn handle_open(self: RefPtr<Self>, socket: Socket<SSL>) {
         log!("onOpen");
-        this.tcp.set(socket);
         // `us_internal_socket_after_open` zeroes the socket timeout when the
         // SEMI_SOCKET opens, so the value `connect()` armed only covered the
         // TCP connect. Re-arm so an accept-but-never-answer peer times out.
-        socket.set_timeout(handshake_timeout_seconds());
+        socket.set_timeout(self.handshake_timeout());
 
-        debug_assert!(!this.input_body_buf.get().is_empty());
-        debug_assert!(this.to_send_len.get() == 0);
+        debug_assert!(!self.input_body_buf.get().is_empty());
+        debug_assert!(self.to_send_len.get() == 0);
 
         if SSL {
-            let hostname = this.hostname.get();
+            let hostname = self.hostname.get();
             if !hostname.is_empty() {
-                if let Some(ssl) = socket.ssl_mut() {
+                // SAFETY: the socket has just opened, and `ssl` is used for this one call.
+                if let Some(ssl) = unsafe { socket.ssl_mut() } {
                     bun_http::configure_http_client_with_alpn(
                         ssl,
-                        if bun_core::ip_address::is_ip_address(hostname.as_bytes()) {
-                            core::ptr::null()
+                        if bun_core::ip_address::is_ip_host(hostname.as_bytes()) {
+                            None
                         } else {
-                            hostname.as_ptr()
+                            Some(hostname.as_zstr().into())
                         },
                         bun_http::AlpnOffer::H1,
                     );
                 }
             }
+            if self
+                .cpp_websocket()
+                .is_some_and(|ws| ws.reject_unauthorized(self.tls_peer()))
+            {
+                socket.set_inline_reject();
+            }
         }
 
         // If using proxy, set state to proxy_handshake
-        if this.proxy.get().is_some() {
-            this.state.set(State::ProxyHandshake);
+        if self.proxy.get().is_some() {
+            self.state.set(State::ProxyHandshake);
+        } else if !SSL {
+            self.report_request();
         }
 
-        this.to_send_len.set(this.input_body_buf.get().len());
-        Self::write_pending(this, |buf| Self::socket_write(socket, buf));
+        self.to_send_len.set(self.input_body_buf.get().len());
+        self.write_pending(|buf| Self::socket_write(socket, buf));
+    }
+
+    /// `input_body_buf` is the upgrade request, and the way to the server is open.
+    fn report_request(&self) {
+        if let Some(ws) = self.cpp_websocket() {
+            ws.will_send_request(self.input_body_buf.get(), self.tcp.get().socket.get());
+        }
     }
 
     pub(crate) fn is_same_socket(&self, socket: Socket<SSL>) -> bool {
@@ -686,273 +762,282 @@ where
         socket.get_native_handle() == self.tcp.get().get_native_handle()
     }
 
-    fn buffer_and_parse_head(&self, data: &[u8]) -> HeadParse {
-        let buffered = !self.body.get().is_empty();
-        if buffered {
-            self.body.with_mut(|b| b.extend_from_slice(data));
-        }
-
-        let parsed = {
-            let body: &[u8] = if buffered { self.body.get() } else { data };
-            self.headers_buf.with_mut(|headers_buf| {
-                picohttp::Response::parse(body, headers_buf).map(|response| HeadParse::Done {
-                    status_code: response.status_code,
-                    head_len: response.bytes_read,
-                    full: body.to_vec(),
-                })
-            })
+    /// Once the bytes received start with a complete response head, calls `on_head`
+    /// with the parsed response and the bytes after it. Skips interim 1xx responses, and fails the
+    /// connection if the head is malformed or too large. All interim responses together may be as
+    /// large as one head, or a server could keep the client parsing them forever. The result
+    /// depends only on the bytes received so far, not on how they were split across reads.
+    fn with_response_head(&self, data: &[u8], on_head: impl FnOnce(&Response, &[u8])) {
+        let cap = max_response_head_len();
+        let options = HeadOptions {
+            max_len: u32::try_from(cap).unwrap_or(u32::MAX),
+            max_headers: usize::MAX,
+            max_interim_len: cap,
+            spare_capacity: 0,
         };
-
-        match parsed {
-            Ok(done) => done,
-            Err(picohttp::ParseResponseError::MalformedHttpResponse) => HeadParse::Invalid,
-            Err(picohttp::ParseResponseError::ShortRead) => {
-                if !buffered {
-                    self.body.with_mut(|b| b.extend_from_slice(data));
-                }
-                // ShortRead means no \r\n\r\n was found, so every byte in
-                // `body` is part of an incomplete header — cap that, not
-                // total bytes received (which may include pipelined
-                // WebSocket frames once the header does complete).
-                if self.body.get().len() > bun_http::max_http_header_size() {
-                    HeadParse::Invalid
-                } else {
-                    HeadParse::NeedMore
-                }
+        match self.response_parser.with_mut(|p| p.feed(data, options)) {
+            Ok(Some((response, rest))) => on_head(&response, rest),
+            Ok(None) => {}
+            Err(bun_http1::Error::HeadTooLong) => {
+                self.terminate(ErrorCode::ResponseHeadersTooLarge);
             }
+            Err(_) => self.terminate(ErrorCode::InvalidResponse),
         }
     }
 
-    /// Takes `ThisPtr<Self>` because `socket.close()` synchronously dispatches
-    /// `handle_close`, and `terminate`/`process_response`/the trailing guard
-    /// drop may free `this`.
-    pub fn handle_data(this: ThisPtr<Self>, socket: Socket<SSL>, data: &[u8]) {
+    fn handle_data(self: RefPtr<Self>, socket: Socket<SSL>, data: &[u8]) {
         log!("onData");
 
         // For tunnel mode after successful upgrade, forward all data to the tunnel
         // The tunnel will decrypt and pass to the WebSocket client
-        if this.state.get() == State::Done {
-            let tunnel = this.proxy.get().as_ref().and_then(|p| p.get_tunnel());
-            if let Some(tunnel) = tunnel {
-                WebSocketProxyTunnel::receive(tunnel, data);
+        if self.state.get() == State::Done {
+            if let Some(tunnel) = self.tunnel() {
+                tunnel.receive(data);
             }
             return;
         }
 
-        if this.cpp_websocket().is_none() {
-            this.state.set(State::Failed);
-            this.clear_data();
-            // No borrow of `*this` is live across this call (handle_close reenters).
+        if self.cpp_websocket().is_none() {
+            self.state.set(State::Failed);
+            self.clear_data();
             socket.close(uws::CloseCode::Failure);
             return;
         }
-        // Bumps the intrusive refcount and derefs on Drop at every return path
-        // below. No `&`/`&mut Self` is live when the guard drops.
-        let _guard = RefPtr::from_this(this);
-
-        debug_assert!(this.is_same_socket(socket));
-
-        debug_assert!(!socket.is_shutdown());
+        debug_assert!(self.is_same_socket(socket));
 
         // Handle proxy handshake response
-        if this.state.get() == State::ProxyHandshake {
-            Self::handle_proxy_response(this, socket, data);
+        if self.state.get() == State::ProxyHandshake {
+            self.handle_proxy_response(socket, data);
             return;
         }
 
         // Route through proxy tunnel if TLS handshake is in progress or complete
-        {
-            let tunnel = this.proxy.get().as_ref().and_then(|p| p.get_tunnel());
-            if let Some(tunnel) = tunnel {
-                WebSocketProxyTunnel::receive(tunnel, data);
-                return;
-            }
+        if let Some(tunnel) = self.tunnel() {
+            tunnel.receive(data);
+            return;
         }
 
-        let full = match this.buffer_and_parse_head(data) {
-            HeadParse::Done { full, .. } => full,
-            HeadParse::Invalid => {
-                Self::terminate(this, ErrorCode::InvalidResponse);
-                return;
-            }
-            HeadParse::NeedMore => return,
-        };
-        Self::process_websocket_upgrade_response(this, &full);
-        // `_guard` drops here, balancing the ref above. May free `this`.
+        self.handle_upgrade_response_data(data);
     }
 
-    /// Forward the handshake response to C++ as a `'handshake'` event.
-    fn dispatch_handshake(ws: BackRef<CppWebSocket>, response: &picohttp::Response, body: &[u8]) {
-        let raw_headers: Vec<super::cpp_websocket::RawHeader> = response
-            .headers
-            .list
-            .iter()
-            .map(|h| super::cpp_websocket::RawHeader {
-                name: h.name().into(),
-                value: h.value().into(),
-            })
-            .collect();
-        ws.did_receive_handshake_response(
-            u16::try_from(response.status_code).unwrap_or(0),
-            response.status,
-            &raw_headers,
-            body,
-        );
+    fn handle_upgrade_response_data(&self, data: &[u8]) {
+        if self.response_body.get().is_some() {
+            return self.handle_response_body(data);
+        }
+        self.with_response_head(data, |response, rest| {
+            self.process_websocket_upgrade_response(response, rest);
+        });
     }
 
-    /// Caller holds a `RefPtr` guard and owns `full` (must not borrow `self`).
-    fn process_websocket_upgrade_response(this: ThisPtr<Self>, full: &[u8]) {
-        let mut scratch = [picohttp::Header::ZERO; 128];
-        let Ok(response) = picohttp::Response::parse(full, &mut scratch) else {
-            return Self::terminate(this, ErrorCode::InvalidResponse);
+    /// `response` and `rest` must not borrow `self`.
+    fn process_websocket_upgrade_response(&self, response: &Response, rest: &[u8]) {
+        let Some(ws) = self.cpp_websocket() else {
+            return self.terminate(ErrorCode::Cancel);
         };
-        let head_len = response.bytes_read;
+        let vm = bun_jsc::virtual_machine::VirtualMachine::get();
         let is_101 = response.status_code == 101;
-
-        // 101: one scope across 'upgrade'+'open' so microtasks drain after open.
-        let _scope = is_101
-            .then(|| bun_jsc::virtual_machine::VirtualMachine::get().enter_event_loop_scope());
-
-        if let Some(ws) = this.cpp_websocket() {
-            Self::dispatch_handshake(ws, &response, if is_101 { &[] } else { &full[head_len..] });
-            if this.cpp_websocket().is_none() {
-                return;
-            }
+        let should_read_body = self.ws_mode && !is_upgrade(response);
+        if should_read_body {
+            self.response_body
+                .set(Some(ResponseBody::from_response(response)));
+            // Emit 'unexpected-response' and any body bytes that arrived with the head before
+            // draining microtasks, like node:http, whose parser finishes its current chunk.
+            let _scope = vm.enter_event_loop_scope();
+            ws.did_receive_handshake_response(response, false, &[]);
+            return self.handle_response_body(rest);
         }
-        Self::process_response(this, response, &full[head_len..]);
+        let verdict = {
+            // Don't drain microtasks between 'upgrade' and 'open'. `did_connect` drains them
+            // after 'open'.
+            let _scope = is_101.then(|| vm.enter_event_loop_scope_without_checkpoint());
+            let body: &[u8] = if is_101 { &[] } else { rest };
+            ws.did_receive_handshake_response(response, true, body)
+        };
+        if self.cpp_websocket().is_none() {
+            // The listener closed the WebSocket, so `did_connect` won't run. Drain microtasks
+            // here instead.
+            drop(vm.enter_event_loop_scope());
+            return;
+        }
+        let deflate_params = if self.ws_mode {
+            let HandshakeVerdict::Accepted { deflate } = verdict else {
+                // An 'upgrade' listener threw, so nothing validated the response. Like npm ws, stay
+                // CONNECTING until the user closes the WebSocket, and drop whatever else arrives.
+                self.response_body.set(Some(ResponseBody::UntilClose));
+                drop(vm.enter_event_loop_scope());
+                return;
+            };
+            deflate
+        } else if !is_101 {
+            let status = BunString::create_format(format_args!("{}", response.status_code));
+            return self.fail(ErrorCode::Expected101StatusCode, BunString::EMPTY, status);
+        } else {
+            match self.validate_upgrade(response) {
+                Ok(deflate) => deflate,
+                Err(code) => return self.terminate(code),
+            }
+        };
+        self.complete_upgrade(deflate_params, rest);
     }
 
-    /// Takes `ThisPtr<Self>` because `terminate`/`handle_data` may free `this`.
-    fn handle_proxy_response(this: ThisPtr<Self>, socket: Socket<SSL>, data: &[u8]) {
-        log!("handleProxyResponse");
+    fn handle_response_body(&self, data: &[u8]) {
+        let (Some(mut body), Some(ws)) = (self.response_body.get(), self.cpp_websocket()) else {
+            return;
+        };
+        let mut chunk = data.to_vec();
+        let ended = body.decode(&mut chunk);
+        self.response_body.set(Some(body));
+        // `ws` has no timeout for the body, so use ours as an idle timeout between chunks.
+        if !ws.is_paused() {
+            self.tcp.get().set_timeout(handshake_timeout_seconds());
+        }
+        if !chunk.is_empty() {
+            ws.did_receive_response_body(&chunk);
+        }
+        if ended {
+            self.terminate(ErrorCode::Ended);
+        }
+    }
 
-        const HTTP_200: &[u8] = b"HTTP/1.1 200 ";
-        const HTTP_200_ALT: &[u8] = b"HTTP/1.0 200 ";
-        if this.body.get().is_empty()
-            && data.len() > HTTP_200.len()
-            && !data.starts_with(HTTP_200)
-            && !data.starts_with(HTTP_200_ALT)
-        {
-            // Proxy connection failed
-            Self::terminate(this, ErrorCode::ProxyConnectFailed);
+    /// `pause()` / `resume()` while CONNECTING only apply to a non-upgrade response's body, never to
+    /// the handshake. Data that was already read is still delivered. While paused, the idle timeout
+    /// is off and the socket doesn't keep the process alive, like node:http.
+    pub(crate) fn set_paused(self: RefPtr<Self>, paused: bool) {
+        if self.response_body.get().is_none() {
             return;
         }
+        let tcp = self.tcp.get();
+        if paused {
+            tcp.set_timeout(0);
+            self.poll_ref.unref(VirtualMachineRef::get().loop_ctx());
+            tcp.pause_stream();
+        } else {
+            tcp.set_timeout(handshake_timeout_seconds());
+            self.poll_ref.r#ref(VirtualMachineRef::get().loop_ctx());
+            tcp.resume_stream();
+        }
+    }
 
-        let (full, status_code, head_len) = match this.buffer_and_parse_head(data) {
-            HeadParse::Done {
-                full,
-                status_code,
-                head_len,
-            } => (full, status_code, head_len),
-            HeadParse::Invalid => {
-                Self::terminate(this, ErrorCode::InvalidResponse);
-                return;
-            }
-            HeadParse::NeedMore => return,
-        };
+    fn handle_proxy_response(self: &RefPtr<Self>, socket: Socket<SSL>, data: &[u8]) {
+        log!("handleProxyResponse");
+        self.with_response_head(data, |response, remain_buf| {
+            self.process_proxy_response(socket, response, remain_buf);
+        });
+    }
 
-        // Proxy returned non-200 status
-        if status_code != 200 {
-            if status_code == 407 {
-                Self::terminate(this, ErrorCode::ProxyAuthenticationRequired);
+    /// `response` and `remain_buf` must not borrow `self`.
+    fn process_proxy_response(
+        self: &RefPtr<Self>,
+        socket: Socket<SSL>,
+        response: &Response,
+        remain_buf: &[u8],
+    ) {
+        if !bun_http::is_successful_connect_status(response.status_code) {
+            let code = if response.status_code == 407 {
+                ErrorCode::ProxyAuthenticationRequired
             } else {
-                Self::terminate(this, ErrorCode::ProxyConnectFailed);
+                ErrorCode::ProxyConnectFailed
+            };
+            let mut status_line = response.status_code.to_string().into_bytes();
+            if !response.status_text().is_empty() {
+                status_line.push(b' ');
+                status_line.extend_from_slice(response.status_text());
             }
-            return;
+            let detail = BunString::clone_latin1(&status_line);
+            return self.fail(code, BunString::EMPTY, detail);
         }
 
         // Proxy tunnel established
         log!("Proxy tunnel established");
 
-        let remain_buf: Vec<u8> = full[head_len..].to_vec();
-
-        // Clear the body buffer for WebSocket handshake
-        this.body.with_mut(|b| b.clear());
-
         // Proxy state must exist if we're in proxy_handshake state.
-        let Some(target_https) = this.proxy.get().as_ref().map(|p| p.is_target_https()) else {
-            Self::terminate(this, ErrorCode::ProxyTunnelFailed);
+        let Some(target_https) = self.proxy.get().as_ref().map(|p| p.is_target_https()) else {
+            self.terminate(ErrorCode::ProxyTunnelFailed);
             return;
         };
 
         // For wss:// through proxy, we need to do TLS handshake inside the tunnel
         if target_https {
-            Self::start_proxy_tls_handshake(this, socket, &remain_buf);
+            self.start_proxy_tls_handshake(socket, remain_buf);
             return;
         }
 
         // For ws:// through proxy, send the WebSocket upgrade request (replaces
         // CONNECT request buffer; old Vec is dropped here).
-        let request_buf = this
+        let request_buf = self
             .proxy
             .with_mut(|p| {
                 p.as_mut()
                     .map(|p| p.take_websocket_request_buf().into_vec())
             })
             .unwrap_or_default();
-        this.state.set(State::Reading);
-        this.to_send_len.set(request_buf.len());
-        this.input_body_buf.set(request_buf);
+        self.state.set(State::Reading);
+        self.to_send_len.set(request_buf.len());
+        self.input_body_buf.set(request_buf);
+        self.report_request();
 
         // Send the WebSocket upgrade request
-        if !Self::write_pending(this, |buf| Self::socket_write(socket, buf)) {
+        if !self.write_pending(|buf| Self::socket_write(socket, buf)) {
             return;
         }
 
         // If there's remaining data after the proxy response, process it
         if !remain_buf.is_empty() {
-            Self::handle_data(this, socket, &remain_buf);
+            self.clone().handle_data(socket, remain_buf);
         }
     }
 
     /// Start TLS handshake inside the proxy tunnel for wss:// connections
-    ///
-    /// Takes `ThisPtr<Self>` because `terminate` may free `this`; see `fail`.
-    fn start_proxy_tls_handshake(this: ThisPtr<Self>, socket: Socket<SSL>, initial_data: &[u8]) {
+    fn start_proxy_tls_handshake(self: &RefPtr<Self>, socket: Socket<SSL>, initial_data: &[u8]) {
         log!("startProxyTLSHandshake");
 
         // Get certificate verification setting
-        let reject_unauthorized = this
+        let reject_unauthorized = self
             .cpp_websocket()
-            .is_none_or(|ws| ws.reject_unauthorized());
+            .is_none_or(|ws| ws.reject_unauthorized(TlsPeer::Target));
 
         // Create proxy tunnel with all parameters.
         // Safely unwrap proxy state - it must exist if we're called from handle_proxy_response.
         // The shared borrow of `proxy` spans only `init`, which allocates.
-        let tunnel = this.proxy.get().as_ref().map(|p| {
-            WebSocketProxyTunnel::init::<SSL>(
-                Self::upgrade_client_ref(this),
-                socket,
+        let tunnel = self.proxy.get().as_ref().map(|p| {
+            WebSocketProxyTunnel::init(
+                self.clone().upgrade_client_ref(),
+                // SAFETY: the tunnel drops below, or goes to `proxy`, which detaches it when `handle_close` drops it.
+                unsafe { SocketCell::new(uws::SocketTCP::from_any(socket.socket)) },
                 p.get_target_host(),
-                reject_unauthorized,
             )
         });
         let Some(tunnel) = tunnel else {
-            Self::terminate(this, ErrorCode::ProxyTunnelFailed);
+            self.terminate(ErrorCode::ProxyTunnelFailed);
             return;
         };
 
-        // Use ssl_config if available, otherwise use defaults
-        let ssl_options: SSLConfig = match this.ssl_config.get().as_deref() {
-            Some(config) => config.clone(),
-            None => {
-                let mut c = SSLConfig::default();
-                c.reject_unauthorized = 0; // We verify manually
-                c.request_cert = 1;
-                c
-            }
+        // The handshake completes whatever the chain is: `CppWebSocket::accepts_tls_peer` judges it.
+        let vm = bun_jsc::virtual_machine::VirtualMachine::get();
+        let mut err = uws::create_bun_socket_error_t::none;
+        let ctx = match self.ssl_config.get().as_deref() {
+            Some(config) => vm.ssl_ctx_cache_get_or_create(
+                &config.as_usockets_for_client_verification(),
+                &mut err,
+            ),
+            None => vm.ssl_ctx_cache_get_or_create(
+                &vm.tls_config(Default::default(), false)
+                    .as_usockets_for_client_verification(),
+                &mut err,
+            ),
         };
 
         // Start TLS handshake
-        if WebSocketProxyTunnel::start(tunnel.this_ptr(), &ssl_options, initial_data).is_err() {
+        let Some(ctx) = ctx else {
             drop(tunnel);
-            Self::terminate(this, ErrorCode::ProxyTunnelFailed);
+            self.terminate(ErrorCode::ProxyTunnelFailed);
             return;
-        }
+        };
+        tunnel.start(ctx, reject_unauthorized, initial_data);
 
         // Re-check proxy state: `start` dispatches SSLWrapper callbacks that
         // can fail the client and take `proxy`.
-        let unattached = this.proxy.with_mut(|proxy| match proxy.as_mut() {
+        let unattached = self.proxy.with_mut(|proxy| match proxy.as_mut() {
             Some(p) => {
                 p.set_tunnel(tunnel);
                 None
@@ -962,100 +1047,78 @@ where
         if let Some(tunnel) = unattached {
             // Nothing else holds the tunnel.
             drop(tunnel);
-            Self::terminate(this, ErrorCode::ProxyTunnelFailed);
+            self.terminate(ErrorCode::ProxyTunnelFailed);
             return;
         }
-        this.state.set(State::Reading);
+        self.state.set(State::Reading);
     }
 
     /// Called by WebSocketProxyTunnel when TLS handshake completes successfully
-    ///
-    /// Takes `ThisPtr<Self>` because `terminate` may free `this`; see `fail`.
-    pub(crate) fn on_proxy_tls_handshake_complete(this: ThisPtr<Self>) {
+    pub(crate) fn on_proxy_tls_handshake_complete(&self) {
         log!("onProxyTLSHandshakeComplete");
-
-        // TLS handshake done - free the CONNECT request buffer and send the
-        // WebSocket upgrade request through the tunnel.
-        this.state.set(State::Reading);
-        this.clear_input();
 
         // Take the WebSocket upgrade request from proxy state (transfers
         // ownership) along with the tunnel to send it through.
-        let step = this.proxy.with_mut(|proxy| {
-            proxy
-                .as_mut()
-                .map(|p| (p.take_websocket_request_buf().into_vec(), p.get_tunnel()))
+        let step = self.proxy.with_mut(|proxy| {
+            let p = proxy.as_mut()?;
+            Some((
+                p.take_websocket_request_buf().into_vec(),
+                p.get_tunnel().cloned(),
+            ))
         });
         let Some((request_buf, tunnel)) = step else {
-            Self::terminate(this, ErrorCode::ProxyTunnelFailed);
+            self.terminate(ErrorCode::ProxyTunnelFailed);
             return;
         };
+        // This is a TLS renegotiation. The request was already sent after the first handshake.
         if request_buf.is_empty() {
-            Self::terminate(this, ErrorCode::FailedToWrite);
             return;
         }
+        // TLS handshake done - free the CONNECT request buffer and send the
+        // WebSocket upgrade request through the tunnel.
+        self.state.set(State::Reading);
+        self.clear_input();
         // Store it in input_body_buf so handle_writable can retry on drain.
-        this.to_send_len.set(request_buf.len());
-        this.input_body_buf.set(request_buf);
+        self.to_send_len.set(request_buf.len());
+        self.input_body_buf.set(request_buf);
 
         // Send through the tunnel (will be encrypted). Buffer any unwritten
         // portion in to_send so handle_writable retries when the socket drains.
         let Some(tunnel) = tunnel else {
-            Self::terminate(this, ErrorCode::ProxyTunnelFailed);
+            self.terminate(ErrorCode::ProxyTunnelFailed);
             return;
         };
-        Self::write_pending(this, |buf| WebSocketProxyTunnel::write(tunnel, buf).ok());
+        self.report_request();
+        self.write_pending(|buf| tunnel.write(buf).ok());
     }
 
     /// Called by WebSocketProxyTunnel with decrypted data from the TLS tunnel
-    ///
-    /// Takes `ThisPtr<Self>` because `terminate`/`process_response`/the guard
-    /// drop may free `this`; see `fail`.
-    pub(crate) fn handle_decrypted_data(this: ThisPtr<Self>, data: &[u8]) {
+    pub(crate) fn handle_decrypted_data(&self, data: &[u8]) {
         log!("handleDecryptedData: {} bytes", data.len());
-        let _guard = RefPtr::from_this(this);
-
         // Process as if it came directly from the socket.
-        let full = match this.buffer_and_parse_head(data) {
-            HeadParse::Done { full, .. } => full,
-            HeadParse::Invalid => {
-                Self::terminate(this, ErrorCode::InvalidResponse);
-                return;
-            }
-            HeadParse::NeedMore => return,
-        };
-        Self::process_websocket_upgrade_response(this, &full);
+        self.handle_upgrade_response_data(data);
     }
 
-    /// Takes `ThisPtr<Self>` because `terminate` may free `this`; see `fail`.
-    pub fn handle_end(this: ThisPtr<Self>, _: Socket<SSL>) {
+    fn handle_end(self: RefPtr<Self>, _: Socket<SSL>) {
         log!("onEnd");
-        Self::terminate(this, ErrorCode::Ended);
+        self.terminate(ErrorCode::Ended);
     }
 
-    /// Takes `ThisPtr<Self>` because `terminate`/`tcp.close()` may
-    /// synchronously dispatch `handle_close`, and the success path's double
-    /// `deref` may free `this`.
-    pub(crate) fn process_response(
-        this: ThisPtr<Self>,
-        response: picohttp::Response,
-        remain_buf: &[u8],
-    ) {
-        let mut upgrade_header = picohttp::Header::ZERO;
+    /// The global `WebSocket`'s checks on a 101 (RFC 6455 §4.1). Returns the negotiated
+    /// `permessage-deflate` params, if any. `ws` validates in JS instead: see `HandshakeVerdict`.
+    fn validate_upgrade(
+        &self,
+        response: &Response,
+    ) -> Result<Option<WebSocketDeflate::Params>, ErrorCode> {
+        let mut upgrade_header = Header::new(b"", b"");
         let mut connection_header_seen = false;
         let mut connection_has_upgrade = false;
-        let mut websocket_accept_header = picohttp::Header::ZERO;
+        let mut websocket_accept_header = Header::new(b"", b"");
         let mut protocol_header_seen = false;
 
-        // var visited_version = false;
-        let mut deflate_result = DeflateNegotiationResult::default();
+        let mut deflate_params: Option<WebSocketDeflate::Params> = None;
 
-        if response.status_code != 101 {
-            Self::terminate(this, ErrorCode::Expected101StatusCode);
-            return;
-        }
-
-        for header in response.headers.list {
+        for header in response.headers.iter() {
             match header.name().len() {
                 len if len == b"Connection".len() => {
                     if strings::eql_case_insensitive_ascii_ignore_length(
@@ -1063,10 +1126,7 @@ where
                         b"Connection",
                     ) {
                         connection_header_seen = true;
-                        connection_has_upgrade |=
-                            HeaderValueIterator::init(header.value()).any(|t| {
-                                strings::eql_case_insensitive_ascii_check_length(t, b"upgrade")
-                            });
+                        connection_has_upgrade |= header_has_token(header.value(), b"upgrade");
                     }
                 }
                 len if len == b"Upgrade".len() => {
@@ -1076,7 +1136,7 @@ where
                             b"Upgrade",
                         )
                     {
-                        upgrade_header = *header;
+                        upgrade_header = header;
                     }
                 }
                 len if len == b"Sec-WebSocket-Version".len() => {
@@ -1085,8 +1145,7 @@ where
                         b"Sec-WebSocket-Version",
                     ) {
                         if !strings::eql_comptime(header.value(), b"13") {
-                            Self::terminate(this, ErrorCode::InvalidWebsocketVersion);
-                            return;
+                            return Err(ErrorCode::InvalidWebsocketVersion);
                         }
                     }
                 }
@@ -1097,7 +1156,7 @@ where
                             b"Sec-WebSocket-Accept",
                         )
                     {
-                        websocket_accept_header = *header;
+                        websocket_accept_header = header;
                     }
                 }
                 len if len == b"Sec-WebSocket-Protocol".len() => {
@@ -1126,19 +1185,18 @@ where
                             }
 
                             // Protocol must be in the list of allowed protocols.
-                            if !this.subprotocols.get().contains(protocol) {
+                            if !self.subprotocols.get().contains(protocol) {
                                 break 'brk false;
                             }
 
-                            if let Some(ws) = this.cpp_websocket() {
+                            if let Some(ws) = self.cpp_websocket() {
                                 ws.set_protocol(BunString::clone_latin1(protocol));
                             }
                             true
                         };
 
                         if !valid {
-                            Self::terminate(this, ErrorCode::MismatchClientProtocol);
-                            return;
+                            return Err(ErrorCode::MismatchClientProtocol);
                         }
                     }
                 }
@@ -1147,87 +1205,13 @@ where
                         header.name(),
                         b"Sec-WebSocket-Extensions",
                     ) {
-                        // Per RFC 6455 §9.1, the server MUST NOT respond with an
-                        // extension the client did not offer. Match upstream `ws`
-                        // (lib/websocket.js: "Server sent a Sec-WebSocket-Extensions
-                        // header but no extension was requested") and fail the
-                        // handshake instead of silently accepting it.
-                        if !this.offered_permessage_deflate {
-                            Self::terminate(this, ErrorCode::InvalidResponse);
-                            return;
+                        // RFC 6455 §9.1: only extensions we offered are allowed, each at most once.
+                        if !self.offered_deflate || deflate_params.is_some() {
+                            return Err(ErrorCode::UnsupportedExtension);
                         }
-                        // This is a simplified parser. A full parser would handle multiple extensions and quoted values.
-                        for ext_str in strings::split(header.value(), b",") {
-                            let mut ext_it = strings::split(strings::trim(ext_str, b" \t"), b";");
-                            let ext_name = strings::trim(ext_it.next().unwrap_or(b""), b" \t");
-                            if ext_name == b"permessage-deflate" {
-                                deflate_result.enabled = true;
-                                for param_str in ext_it {
-                                    let mut param_it =
-                                        strings::split(strings::trim(param_str, b" \t"), b"=");
-                                    let key = strings::trim(param_it.next().unwrap_or(b""), b" \t");
-                                    let value =
-                                        strings::trim(param_it.next().unwrap_or(b""), b" \t");
-
-                                    if key == b"server_no_context_takeover" {
-                                        deflate_result.params.server_no_context_takeover = 1;
-                                    } else if key == b"client_no_context_takeover" {
-                                        deflate_result.params.client_no_context_takeover = 1;
-                                    } else if key == b"server_max_window_bits" {
-                                        if !value.is_empty() {
-                                            // Remove quotes if present
-                                            let trimmed_value = if value.len() >= 2
-                                                && value[0] == b'"'
-                                                && value[value.len() - 1] == b'"'
-                                            {
-                                                &value[1..value.len() - 1]
-                                            } else {
-                                                value
-                                            };
-
-                                            if let Ok(bits) =
-                                                strings::parse_int::<u8>(trimmed_value, 10)
-                                            {
-                                                if bits >= WebSocketDeflate::Params::MIN_WINDOW_BITS
-                                                    && bits
-                                                        <= WebSocketDeflate::Params::MAX_WINDOW_BITS
-                                                {
-                                                    deflate_result.params.server_max_window_bits =
-                                                        bits;
-                                                }
-                                            }
-                                        }
-                                    } else if key == b"client_max_window_bits" {
-                                        if !value.is_empty() {
-                                            // Remove quotes if present
-                                            let trimmed_value = if value.len() >= 2
-                                                && value[0] == b'"'
-                                                && value[value.len() - 1] == b'"'
-                                            {
-                                                &value[1..value.len() - 1]
-                                            } else {
-                                                value
-                                            };
-
-                                            if let Ok(bits) =
-                                                strings::parse_int::<u8>(trimmed_value, 10)
-                                            {
-                                                if bits >= WebSocketDeflate::Params::MIN_WINDOW_BITS
-                                                    && bits
-                                                        <= WebSocketDeflate::Params::MAX_WINDOW_BITS
-                                                {
-                                                    deflate_result.params.client_max_window_bits =
-                                                        bits;
-                                                }
-                                            }
-                                        } else {
-                                            // client_max_window_bits without value means use default (15)
-                                            deflate_result.params.client_max_window_bits = 15;
-                                        }
-                                    }
-                                }
-                                break; // Found and parsed permessage-deflate, stop.
-                            }
+                        deflate_params = parse_deflate_response(header.value());
+                        if deflate_params.is_none() {
+                            return Err(ErrorCode::UnsupportedExtension);
                         }
                     }
                 }
@@ -1241,13 +1225,11 @@ where
             .min(upgrade_header.value().len())
             == 0
         {
-            Self::terminate(this, ErrorCode::MissingUpgradeHeader);
-            return;
+            return Err(ErrorCode::MissingUpgradeHeader);
         }
 
         if !connection_header_seen {
-            Self::terminate(this, ErrorCode::MissingConnectionHeader);
-            return;
+            return Err(ErrorCode::MissingConnectionHeader);
         }
 
         if websocket_accept_header
@@ -1256,46 +1238,50 @@ where
             .min(websocket_accept_header.value().len())
             == 0
         {
-            Self::terminate(this, ErrorCode::MissingWebsocketAcceptHeader);
-            return;
+            return Err(ErrorCode::MissingWebsocketAcceptHeader);
         }
 
-        if !protocol_header_seen && !this.subprotocols.get().is_empty() {
-            Self::terminate(this, ErrorCode::MissingClientProtocol);
-            return;
+        if !protocol_header_seen && !self.subprotocols.get().is_empty() {
+            return Err(ErrorCode::MissingClientProtocol);
         }
 
         if !connection_has_upgrade {
-            Self::terminate(this, ErrorCode::InvalidConnectionHeader);
-            return;
+            return Err(ErrorCode::InvalidConnectionHeader);
         }
 
         if !strings::eql_case_insensitive_ascii(upgrade_header.value(), b"websocket", true) {
-            Self::terminate(this, ErrorCode::InvalidUpgradeHeader);
-            return;
+            return Err(ErrorCode::InvalidUpgradeHeader);
         }
 
-        if websocket_accept_header.value() != &this.expected_accept[..] {
-            Self::terminate(this, ErrorCode::MismatchWebsocketAcceptHeader);
-            return;
+        if websocket_accept_header.value() != &self.expected_accept[..] {
+            return Err(ErrorCode::MismatchWebsocketAcceptHeader);
         }
 
+        Ok(deflate_params)
+    }
+
+    /// The 101 passed validation: hand the socket to the connected client. `remain_buf` holds the
+    /// bytes received after the response head.
+    fn complete_upgrade(
+        &self,
+        deflate_params: Option<WebSocketDeflate::Params>,
+        remain_buf: &[u8],
+    ) {
         // Ownership transfer: `overflow` is handed through C++
         // (`WebSocket__didConnect` → `Bun__WebSocketClient__init`/`_initWithTunnel`)
-        // as an opaque box to the connected client's `InitialDataHandler`.
+        // as an opaque box to the connected client.
         let overflow =
             || (!remain_buf.is_empty()).then(|| Box::new(super::InitialData(remain_buf.to_vec())));
 
         // Check if we're using a proxy tunnel (wss:// through HTTP proxy)
-        let tunnel = this.proxy.get().as_ref().and_then(|p| p.get_tunnel());
-        if let Some(tunnel) = tunnel {
+        if let Some(tunnel) = self.tunnel() {
             // wss:// through HTTP proxy: use tunnel mode
             // For tunnel mode, the upgrade client STAYS ALIVE to forward socket data to the tunnel.
             // The socket continues to call handle_data on the upgrade client, which forwards to tunnel.
             // The tunnel forwards decrypted data to the WebSocket client.
             bun_jsc::mark_binding!();
-            let tcp = this.tcp.get();
-            let has_ws = this.cpp_websocket().is_some();
+            let tcp = self.tcp.get();
+            let has_ws = self.cpp_websocket().is_some();
             if !tcp.is_closed() && has_ws {
                 tcp.set_timeout(0);
                 log!("onDidConnect (tunnel mode)");
@@ -1305,35 +1291,17 @@ where
                 // never call cancel() to drop it. The TCP socket's ref (released
                 // in handle_close) is what keeps this struct alive to forward
                 // socket data to the tunnel after we switch to .done.
-                let (ws, _cpp_ref) = this.outgoing_websocket.replace(None).unwrap();
+                let (ws, _cpp_ref) = self.outgoing_websocket.replace(None).unwrap();
 
-                // Switch to forwarding before entering C++. did_connect_with_tunnel
-                // dispatches `open`, and an open handler that spins the event loop
-                // (expect().resolves, a debugger pause) delivers socket data to
-                // handle_data while this frame is on the stack; with the state
-                // still `Reading` and `outgoing_websocket` taken, handle_data
-                // would fail the client and close the socket. In `Done` it hands
-                // the bytes to the tunnel, whose SSL engine is still inside the
-                // pass that decrypted the 101 and so queues them until that pass
-                // resumes, by which point C++ has attached the connected WebSocket.
-                // Same order as the non-tunnel arm below, which detaches the socket
-                // before did_connect.
-                this.state.set(State::Done);
+                self.state.set(State::Done);
+                // The connected client holds its own.
+                self.poll_ref.unref(VirtualMachineRef::get().loop_ctx());
 
                 // Create the WebSocket client with the tunnel
-                ws.did_connect_with_tunnel(
-                    tunnel,
-                    overflow(),
-                    if deflate_result.enabled {
-                        Some(&deflate_result.params)
-                    } else {
-                        None
-                    },
-                );
+                ws.did_connect_with_tunnel(&tunnel, overflow(), deflate_params.as_ref());
             } else if tcp.is_closed() {
-                Self::terminate(this, ErrorCode::Cancel);
+                self.terminate(ErrorCode::Cancel);
             } else if !has_ws {
-                // No borrow of `*this` spans this call (handle_close reenters).
                 tcp.close(uws::CloseCode::Failure);
             }
             return;
@@ -1343,46 +1311,38 @@ where
         // custom `OwnedSslCtx` to the connected WebSocket (it must outlive
         // the upgrade client because the socket's SSL* still references the
         // SSL_CTX inside it).
-        let mut saved_secure = this.secure.replace(None); // prevent clear_data from freeing it
+        let mut saved_secure = self.secure.replace(None); // prevent clear_data from freeing it
         // Any arm below that doesn't hand `saved_secure` to did_connect must
         // release the ref it took out of `self` (SSL_CTX_free at fn end).
-        this.clear_data();
+        // The connected client checks a TLS renegotiation against this name.
+        let verified_hostname = self.hostname.take();
+        self.clear_data();
         bun_jsc::mark_binding!();
-        let tcp = this.tcp.get();
-        let has_ws = this.cpp_websocket().is_some();
+        let tcp = self.tcp.get();
+        let has_ws = self.cpp_websocket().is_some();
         if !tcp.is_closed() && has_ws {
             tcp.set_timeout(0);
             log!("onDidConnect");
 
-            let (ws, cpp_ref) = this.outgoing_websocket.replace(None).unwrap();
-            let socket = tcp;
+            let (ws, cpp_ref) = self.outgoing_websocket.replace(None).unwrap();
 
             // Normal mode: pass socket directly to WebSocket client
-            this.tcp.set(Socket::<SSL>::detached());
-            if let uws::InternalSocket::Connected(native_socket) = socket.socket {
-                ws.did_connect(
-                    bun_opaque::opaque_deref_mut(native_socket),
+            if let Some((socket, _socket_ref)) = UnownedSocket::take_from(self) {
+                ws.did_connect::<SSL>(
+                    socket,
                     overflow(),
-                    if deflate_result.enabled {
-                        Some(&deflate_result.params)
-                    } else {
-                        None
-                    },
+                    deflate_params.as_ref(),
                     // Ownership transferred to the connected client.
                     saved_secure.take(),
+                    verified_hostname.as_bytes(),
                 );
             } else {
-                Self::terminate(this, ErrorCode::FailedToConnect);
+                self.terminate(ErrorCode::FailedToConnect);
             }
-            // Two refs are released here (C++'s, then the TCP socket's — the
-            // socket now belongs to the connected WebSocket). The second may
-            // free `this`.
             drop(cpp_ref);
-            this.release_socket_ref();
         } else if tcp.is_closed() {
-            Self::terminate(this, ErrorCode::Cancel);
+            self.terminate(ErrorCode::Cancel);
         } else if !has_ws {
-            // No borrow of `*this` spans this call (handle_close reenters).
             tcp.close(uws::CloseCode::Failure);
         }
         // Any arm above that didn't transfer ownership to `did_connect` left
@@ -1392,67 +1352,98 @@ where
 
     pub(crate) fn memory_cost(&self) -> usize {
         let mut cost: usize = core::mem::size_of::<Self>();
-        cost += self.body.get().capacity();
+        cost += self.response_parser.get().memory_cost();
         cost += self.to_send_len.get();
         cost
     }
 
-    /// Takes `ThisPtr<Self>` because `terminate` and the trailing guard drop
-    /// may free `this`; see `fail`.
-    pub fn handle_writable(this: ThisPtr<Self>, socket: Socket<SSL>) {
-        debug_assert!(this.is_same_socket(socket));
-
-        // `on_writable`/`write` flush the tunnel and can reach `terminate` →
-        // `handle_close`, dropping the socket's ref while this frame still
-        // reads `*this`.
-        let _guard = RefPtr::from_this(this);
+    fn handle_writable(self: RefPtr<Self>, socket: Socket<SSL>) {
+        debug_assert!(self.is_same_socket(socket));
 
         // Forward to proxy tunnel if active
-        let tunnel = this.proxy.get().as_ref().and_then(|p| p.get_tunnel());
-        if let Some(tunnel) = tunnel {
-            WebSocketProxyTunnel::on_writable(tunnel);
+        if let Some(tunnel) = self.tunnel() {
+            tunnel.on_writable();
             // In .done state (after WebSocket upgrade), just handle tunnel writes
-            if this.state.get() == State::Done {
+            if self.state.get() == State::Done {
                 return;
             }
 
             // Flush any unwritten upgrade request bytes through the tunnel
-            if this.to_send_len.get() == 0 {
+            if self.to_send_len.get() == 0 {
                 return;
             }
-            Self::write_pending(this, |buf| WebSocketProxyTunnel::write(tunnel, buf).ok());
+            self.write_pending(|buf| self.tunnel()?.write(buf).ok());
             return;
         }
 
-        if this.to_send_len.get() == 0 {
+        if self.to_send_len.get() == 0 {
             return;
         }
 
-        Self::write_pending(this, |buf| Self::socket_write(socket, buf));
+        self.write_pending(|buf| Self::socket_write(socket, buf));
     }
 
-    /// Takes `ThisPtr<Self>` because `terminate` may free `this`; see `fail`.
-    pub fn handle_timeout(this: ThisPtr<Self>, _: Socket<SSL>) {
-        Self::terminate(this, ErrorCode::Timeout);
+    fn handle_timeout(self: RefPtr<Self>) {
+        if self.state.get() == State::Done {
+            self.tcp.get().close_now();
+            return;
+        }
+        self.terminate(ErrorCode::Timeout);
     }
 
-    /// In theory, this could be called immediately.
-    /// In that case, we set `state` to `failed` and return, expecting the parent to call `destroy`.
-    ///
-    /// Takes `ThisPtr<Self>` because the trailing `deref` releases the socket
-    /// ref and may free `this`; a `&mut self` argument would carry a Stacked
-    /// Borrows protector that makes deallocating its referent UB.
-    pub fn handle_connect_error(this: ThisPtr<Self>, _: Socket<SSL>, _: c_int) {
-        this.tcp.set(Socket::<SSL>::detached());
-
-        // For the TCP socket.
-        if this.state.get() == State::Reading {
-            Self::terminate(this, ErrorCode::FailedToConnect);
+    fn handle_connect_error(self: RefPtr<Self>, socket: Socket<SSL>, errno: c_int) {
+        let code: &'static str = if socket.dns_error() != 0 {
+            "ENOTFOUND"
         } else {
-            this.state.set(State::Failed);
-        }
+            socket_errno_name(errno).unwrap_or("ECONNREFUSED")
+        };
+        self.fail(
+            ErrorCode::FailedToConnect,
+            BunString::static_(code),
+            BunString::EMPTY,
+        );
+    }
+}
 
-        this.release_socket_ref();
+// SAFETY: the kinds of an upgrade client, one field, and no `dispatch_*`.
+unsafe impl<const SSL: bool> SocketOwner<SSL> for HTTPClient<SSL>
+where
+    Self: IntoUpgradeClientRef,
+{
+    const KIND: SocketKind = if SSL {
+        SocketKind::WsClientUpgradeTls
+    } else {
+        SocketKind::WsClientUpgrade
+    };
+
+    type Handle = Socket<'static, SSL>;
+    fn socket(&self) -> &SocketCell<SSL> {
+        &self.tcp
+    }
+
+    fn on_open(self: RefPtr<Self>, s: Socket<SSL>) {
+        self.handle_open(s);
+    }
+    fn on_data(self: RefPtr<Self>, s: Socket<SSL>, data: &[u8]) {
+        self.handle_data(s, data);
+    }
+    fn on_writable(self: RefPtr<Self>, s: Socket<SSL>) {
+        self.handle_writable(s);
+    }
+    fn on_close(self: RefPtr<Self>, s: Socket<SSL>, code: i32) {
+        self.handle_close(s, code);
+    }
+    fn on_timeout(self: RefPtr<Self>) {
+        self.handle_timeout();
+    }
+    fn on_end(self: RefPtr<Self>, s: Socket<SSL>) {
+        self.handle_end(s);
+    }
+    fn on_connect_error(self: RefPtr<Self>, s: Socket<SSL>, code: i32) {
+        self.handle_connect_error(s, code);
+    }
+    fn on_handshake(self: RefPtr<Self>, s: Socket<SSL>, ok: i32, err: uws::us_bun_verify_error_t) {
+        self.handle_handshake(s, ok, err);
     }
 }
 
@@ -1469,27 +1460,17 @@ impl<const SSL: bool> HTTPClient<SSL> {
     }
 
     pub(crate) fn clear_data(&self) {
-        self.poll_ref
-            .with_mut(|p| p.unref(VirtualMachineRef::get().loop_ctx()));
+        self.poll_ref.unref(VirtualMachineRef::get().loop_ctx());
 
         self.subprotocols.with_mut(|s| s.clear_and_free());
         self.clear_input();
-        self.body.set(Vec::new());
+        self.response_parser.set(ResponseParser::default());
 
         if !self.hostname.get().is_empty() {
             self.hostname.set(ZBox::default());
         }
 
-        // Clean up proxy state. Null the field and detach the tunnel's
-        // back-reference before deinit so that SSLWrapper shutdown callbacks
-        // cannot re-enter clear_data() while the proxy is still reachable.
-        if let Some(proxy) = self.proxy.replace(None) {
-            if let Some(tunnel) = proxy.get_tunnel() {
-                tunnel.detach_upgrade_client();
-            }
-            drop(proxy);
-        }
-        // ssl_config: Option<Box<SSLConfig>> — Drop runs SSLConfig::deinit + frees the box.
+        self.proxy.set(None);
         self.ssl_config.set(None);
         // secure: Option<OwnedSslCtx> — Drop releases the ref taken in `connect`.
         self.secure.set(None);
@@ -1504,112 +1485,45 @@ impl<const SSL: bool> Drop for HTTPClient<SSL> {
     }
 }
 
-/// Header name/value pairs decoded to UTF-8 up front (borrowed when 8-bit
-/// ASCII, else transcoded — never raw Latin-1/UTF-16 code units), stored flat
-/// (names at even indices, values at odd) and yielded as pairs via `iter()`.
-struct Headers8Bit<'a> {
-    slices: Vec<Utf8Bytes<'a>>,
+fn socket_errno_name(errno: c_int) -> Option<&'static str> {
+    uws::SocketGroup::errno(errno).map(Into::into)
 }
 
-impl<'a> Headers8Bit<'a> {
-    fn init(names_in: &'a [BunString], values_in: &'a [BunString]) -> Self {
-        debug_assert_eq!(names_in.len(), values_in.len());
-        let mut slices: Vec<Utf8Bytes<'a>> = Vec::with_capacity(names_in.len() * 2);
-        for (name, value) in names_in.iter().zip(values_in) {
-            slices.push(name.to_utf8());
-            slices.push(value.to_utf8());
-        }
-
-        Self { slices }
+/// Errno name after `socket(2)` / `connect(2)` failed synchronously. Winsock doesn't set `errno`.
+fn last_connect_error_code() -> BunString {
+    if cfg!(windows) {
+        return BunString::EMPTY;
     }
-
-    fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> + '_ {
-        self.slices
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| (pair[0].slice(), pair[1].slice()))
-    }
-
-    /// Convert to `bun_http::Headers`.
-    fn to_headers(&self) -> Headers {
-        let mut headers = Headers::default();
-        for (name, value) in self.iter() {
-            headers.append(name, value);
-        }
-        headers
-    }
+    socket_errno_name(bun_core::ffi::errno()).map_or(BunString::EMPTY, BunString::static_)
 }
 
-/// Build HTTP CONNECT request for proxy tunneling.
-fn build_connect_request(
-    target_host: &[u8],
-    target_port: u16,
-    proxy_authorization: Option<&[u8]>,
-    proxy_headers: Option<&Headers>,
-) -> Vec<u8> {
-    let mut buf: Vec<u8> = Vec::new();
-
-    // CONNECT host:port HTTP/1.1\r\n
-    write!(
-        &mut buf,
-        "CONNECT {}:{} HTTP/1.1\r\n",
-        bstr::BStr::new(target_host),
-        target_port
-    )
-    .unwrap();
-
-    // Host: host:port\r\n
-    write!(
-        &mut buf,
-        "Host: {}:{}\r\n",
-        bstr::BStr::new(target_host),
-        target_port
-    )
-    .unwrap();
-
-    // Proxy-Connection: Keep-Alive\r\n
-    buf.extend_from_slice(b"Proxy-Connection: Keep-Alive\r\n");
-
-    // Proxy-Authorization if provided
-    if let Some(auth) = proxy_authorization {
-        write!(
-            &mut buf,
-            "Proxy-Authorization: {}\r\n",
-            bstr::BStr::new(auth)
-        )
-        .expect("infallible: in-memory write");
+/// Encodes a header name or value the way `fetch` does: one byte per code unit
+/// (<https://fetch.spec.whatwg.org/#concept-header-value>). C++ has already rejected
+/// anything above U+00FF.
+fn isomorphic_encode(s: &BunString) -> Cow<'_, [u8]> {
+    if !s.is_utf16() {
+        return Cow::Borrowed(s.latin1());
     }
+    s.utf16()
+        .iter()
+        .map(|&unit| u8::try_from(unit).unwrap_or(b'?'))
+        .collect()
+}
 
-    // Custom proxy headers
-    if let Some(hdrs) = proxy_headers {
-        use bun_http_types::ETag::HeaderEntryColumns;
-        let slice = hdrs.entries.slice();
-        let names = slice.items_name();
-        let values = slice.items_value();
-        debug_assert_eq!(names.len(), values.len());
-        for (idx, name_ptr) in names.iter().enumerate() {
-            // Skip Proxy-Authorization if user provided one (we already added it)
-            let name = hdrs.as_str(*name_ptr);
-            if proxy_authorization.is_some()
-                && strings::eql_case_insensitive_ascii(name, b"proxy-authorization", true)
-            {
-                continue;
-            }
-            write!(
-                &mut buf,
-                "{}: {}\r\n",
-                bstr::BStr::new(name),
-                bstr::BStr::new(hdrs.as_str(values[idx]))
-            )
-            .unwrap();
-        }
+fn encode_headers(names: &[BunString], values: &[BunString]) -> Headers {
+    debug_assert_eq!(names.len(), values.len());
+    let mut headers = Headers::default();
+    for (name, value) in names.iter().zip(values) {
+        headers.append(&isomorphic_encode(name), &isomorphic_encode(value));
     }
+    headers
+}
 
-    // End of headers
+fn write_header_line(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    buf.extend_from_slice(name);
+    buf.extend_from_slice(b": ");
+    buf.extend_from_slice(value);
     buf.extend_from_slice(b"\r\n");
-
-    buf
 }
 
 struct BuildRequestResult {
@@ -1619,48 +1533,21 @@ struct BuildRequestResult {
 
 #[allow(clippy::too_many_arguments)]
 fn build_request_body(
-    vm: &mut VirtualMachineRef,
+    vm: &VirtualMachineRef,
     pathname: &[u8],
     is_https: bool,
     host: &[u8],
     port: u16,
-    client_protocol: &[u8],
-    extra_headers: &Headers8Bit<'_>,
+    protocols: &[u8],
+    extra_headers: &Headers,
     target_authorization: Option<&[u8]>,
-    // When false, don't advertise `permessage-deflate` (matches `ws` with
-    // `perMessageDeflate: false`). When true, send the default extension
-    // offer `permessage-deflate; client_max_window_bits`.
-    offer_permessage_deflate: bool,
-) -> Result<BuildRequestResult, bun_alloc::AllocError> {
-    // Check for user overrides
-    let mut user_host: Option<&[u8]> = None;
-    let mut user_key: Option<&[u8]> = None;
-    let mut user_protocol: Option<&[u8]> = None;
-    let mut user_authorization = false;
-
-    for (name_slice, value) in extra_headers.iter() {
-        if user_host.is_none() && strings::eql_case_insensitive_ascii(name_slice, b"host", true) {
-            user_host = Some(value);
-        } else if user_key.is_none()
-            && strings::eql_case_insensitive_ascii(name_slice, b"sec-websocket-key", true)
-        {
-            user_key = Some(value);
-        } else if user_protocol.is_none()
-            && strings::eql_case_insensitive_ascii(name_slice, b"sec-websocket-protocol", true)
-        {
-            user_protocol = Some(value);
-        } else if !user_authorization
-            && strings::eql_case_insensitive_ascii(name_slice, b"authorization", true)
-        {
-            user_authorization = true;
-        }
-    }
-
+    extensions: Option<&[u8]>,
+) -> BuildRequestResult {
     // Validate and use user key, or generate a new one
     use bun_base64::zig_base64::STANDARD as B64_STD;
     let mut encoded_buf = [0u8; 24];
     let key: &[u8] = 'blk: {
-        if let Some(k_slice) = user_key {
+        if let Some(k_slice) = extra_headers.get(b"sec-websocket-key") {
             let mut decoded_buf = [0u8; 24];
             if B64_STD.decoder.calc_size_for_slice(k_slice) == Ok(16)
                 && B64_STD.decoder.decode(&mut decoded_buf, k_slice).is_ok()
@@ -1671,47 +1558,56 @@ fn build_request_body(
         // RFC 6455 §4.1: base64 of a randomly selected 16-byte value.
         B64_STD
             .encoder
-            .encode(&mut encoded_buf, vm.rare_data().entropy_slice(16))
+            .encode(&mut encoded_buf, &vm.rare_data().entropy::<16>())
     };
 
     // Compute the expected Sec-WebSocket-Accept value per RFC 6455 §4.2.2:
     // base64(SHA-1(Sec-WebSocket-Key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
     let expected_accept = compute_accept_value(key);
 
-    let protocol = user_protocol.unwrap_or(client_protocol);
-
-    let host_fmt = HostFormatter {
-        is_https,
-        host,
-        port: Some(port),
-    };
-
-    let static_headers = [
-        picohttp::Header::new(b"Sec-WebSocket-Key", key),
-        picohttp::Header::new(b"Sec-WebSocket-Protocol", protocol),
-    ];
-
-    let headers_ = &static_headers[0..1 + (!protocol.is_empty()) as usize];
-    let pico_headers = picohttp::Headers { headers: headers_ };
-
-    // Build extra headers string, skipping the ones we handle
-    let mut extra_headers_buf: Vec<u8> = Vec::new();
+    // Append raw bytes. Formatting header bytes with `Display` would replace invalid UTF-8.
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(b"GET ");
+    body.extend_from_slice(pathname);
+    body.extend_from_slice(b" HTTP/1.1\r\n");
+    match extra_headers.get(b"host") {
+        Some(user_host) => write_header_line(&mut body, b"Host", user_host),
+        None => {
+            let host_fmt = HostFormatter {
+                is_https,
+                host,
+                port: Some(port),
+            };
+            write!(&mut body, "Host: {host_fmt}\r\n").expect("infallible: in-memory write");
+        }
+    }
+    body.extend_from_slice(
+        b"Connection: Upgrade\r\n\
+          Upgrade: websocket\r\n\
+          Sec-WebSocket-Version: 13\r\n",
+    );
+    if let Some(extensions) = extensions {
+        write_header_line(&mut body, b"Sec-WebSocket-Extensions", extensions);
+    }
+    write_header_line(&mut body, b"Sec-WebSocket-Key", key);
+    if !protocols.is_empty() {
+        write_header_line(&mut body, b"Sec-WebSocket-Protocol", protocols);
+    }
 
     // Add Authorization header from URL credentials if user didn't provide one
-    if !user_authorization {
-        if let Some(auth) = target_authorization {
-            write!(
-                &mut extra_headers_buf,
-                "Authorization: {}\r\n",
-                bstr::BStr::new(auth)
-            )
-            .expect("infallible: in-memory write");
+    if let Some(auth) = target_authorization {
+        if extra_headers.get(b"authorization").is_none() {
+            write_header_line(&mut body, b"Authorization", auth);
         }
     }
 
-    for (name_slice, value) in extra_headers.iter() {
+    use bun_http_types::ETag::HeaderEntryColumns;
+    let names = extra_headers.entries.items_name();
+    let values = extra_headers.entries.items_value();
+    for (name, value) in names.iter().zip(values) {
+        let name = extra_headers.as_str(*name);
         if strings::eql_any_case_insensitive_ascii(
-            name_slice,
+            name,
             &[
                 b"host",
                 b"connection",
@@ -1724,90 +1620,67 @@ fn build_request_body(
         ) {
             continue;
         }
-        write!(
-            &mut extra_headers_buf,
-            "{}: {}\r\n",
-            bstr::BStr::new(name_slice),
-            bstr::BStr::new(value)
-        )
-        .unwrap();
+        write_header_line(&mut body, name, extra_headers.as_str(*value));
     }
+    body.extend_from_slice(b"\r\n");
 
-    let extensions_line: &[u8] = if offer_permessage_deflate {
-        b"Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n"
-    } else {
-        b""
-    };
-
-    // Build request with user overrides
-    let mut body: Vec<u8> = Vec::new();
-    if let Some(h) = user_host {
-        write!(
-            &mut body,
-            "GET {} HTTP/1.1\r\n\
-             Host: {}\r\n\
-             Connection: Upgrade\r\n\
-             Upgrade: websocket\r\n\
-             Sec-WebSocket-Version: 13\r\n\
-             {}\
-             {}\
-             {}\
-             \r\n",
-            bstr::BStr::new(pathname),
-            bstr::BStr::new(h),
-            bstr::BStr::new(extensions_line),
-            pico_headers,
-            bstr::BStr::new(&extra_headers_buf),
-        )
-        .unwrap();
-        return Ok(BuildRequestResult {
-            body,
-            expected_accept,
-        });
-    }
-
-    write!(
-        &mut body,
-        "GET {} HTTP/1.1\r\n\
-         Host: {}\r\n\
-         Connection: Upgrade\r\n\
-         Upgrade: websocket\r\n\
-         Sec-WebSocket-Version: 13\r\n\
-         {}\
-         {}\
-         {}\
-         \r\n",
-        bstr::BStr::new(pathname),
-        host_fmt,
-        bstr::BStr::new(extensions_line),
-        pico_headers,
-        bstr::BStr::new(&extra_headers_buf),
-    )
-    .unwrap();
-    Ok(BuildRequestResult {
+    BuildRequestResult {
         body,
         expected_accept,
-    })
+    }
 }
 
-/// Compute the expected Sec-WebSocket-Accept value per RFC 6455 §4.2.2:
-/// base64(SHA-1(key ++ "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-fn compute_accept_value(key: &[u8]) -> [u8; 28] {
-    use bun_sha_hmac::sha::hashers::SHA1;
-    const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    let mut hasher = SHA1::init();
-    hasher.update(key);
-    hasher.update(WEBSOCKET_GUID);
-    let mut hash = [0u8; SHA1::DIGEST];
-    hasher.r#final(&mut hash);
-    let mut result = [0u8; 28];
-    let _ = bun_base64::encode(&mut result, &hash);
-    result
+/// Validates the server's response to the global `WebSocket`'s offer, which is always
+/// `permessage-deflate; client_max_window_bits` (`WebSocketOptions::extensions` in WebSocket.h), and
+/// returns the negotiated params (RFC 7692 §7.1). `None` for a different extension, an unknown or
+/// repeated parameter, or a missing or out-of-range value.
+fn parse_deflate_response(response: &[u8]) -> Option<WebSocketDeflate::Params> {
+    let mut parts = strings::split(response, b";").map(|part| strings::trim(part, b" \t"));
+    if parts.next()? != b"permessage-deflate" {
+        return None;
+    }
+    let mut params = WebSocketDeflate::Params::default();
+    let (mut server_bits, mut client_bits) = (None, None);
+    for part in parts {
+        let (key, bits) = match strings::split_once_char(part, b'=') {
+            Some((key, value)) => (key, Some(parse_window_bits(value)?)),
+            None => (part, None),
+        };
+        match (key, bits) {
+            (b"server_no_context_takeover", None) if params.server_no_context_takeover == 0 => {
+                params.server_no_context_takeover = 1;
+            }
+            (b"client_no_context_takeover", None) if params.client_no_context_takeover == 0 => {
+                params.client_no_context_takeover = 1;
+            }
+            (b"server_max_window_bits", Some(_)) if server_bits.is_none() => server_bits = bits,
+            (b"client_max_window_bits", Some(_)) if client_bits.is_none() => client_bits = bits,
+            _ => return None,
+        }
+    }
+    params.server_max_window_bits = server_bits.unwrap_or(params.server_max_window_bits);
+    params.client_max_window_bits = client_bits.unwrap_or(params.client_max_window_bits);
+    Some(params)
+}
+
+/// Returns the name the certificate must match: `hostname` (`tls.serverName` or the URL's host), falling back to the SNI.
+fn identity_name<'a>(
+    hostname: &'a [u8],
+    ssl: Option<&mut boringssl::c::SSL>,
+) -> std::borrow::Cow<'a, [u8]> {
+    if !hostname.is_empty() {
+        hostname.into()
+    } else {
+        ssl.and_then(|ssl| ssl.servername())
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default()
+            .into()
+    }
 }
 
 // LAYERING: `Bun__WebSocket__parseSSLConfig` / `Bun__WebSocket__freeSSLConfig`
 // live in `bun_runtime::socket::ssl_config` (src/runtime/socket/SSLConfig.rs).
-// `SSLConfig::from_js` walks Blob/JSCArrayBuffer/node_fs values (tier-6) and
+// `ParsedTls::from_js` walks Blob/JSCArrayBuffer/node_fs values (tier-6) and
 // `bun_runtime → bun_http_jsc`, so the C-ABI export is hosted upstream where
 // `from_js` is defined. The result is bridged to `bun_http::ssl_config::SSLConfig`
 // (the type `connect()` consumes) via `into_http()` before boxing. C++ links by
@@ -1822,13 +1695,16 @@ fn compute_accept_value(key: &[u8]) -> [u8; 28] {
 // src/jsc/bindings/headers.h and the call sites in WebSocket.cpp):
 //   - non-null `const BunString*` params (host/path/protocols) → `&BunString`;
 //   - nullable `const BunString*` params (proxyHost/proxyAuthorization/
-//     targetAuthorization/unixSocketPath, passed as `nullptr` or `&local`)
+//     targetAuthorization/unixSocketPath/extensions, passed as `nullptr` or `&local`)
 //     → `Option<&BunString>` (guaranteed null-pointer niche);
 //   - `const BunString*` array + `size_t` count → `&[BunString]`
 //     (count may be 0 with a dangling/null begin());
 //   - `void* sslConfig` (ownership transferred, boxed by
 //     `Bun__WebSocket__parseSSLConfig`) → `Option<Box<SSLConfig>>`
-//     (null-pointer niche; Box matches the transferred ownership).
+//     (null-pointer niche; Box matches the transferred ownership);
+//   - `const void* proxySSLConfig` (borrowed for the call, C++ frees it) → `Option<&SSLConfig>`;
+//   - `BunString* connectErrorCode` (out param: the caller passes an empty
+//     string, written only when returning null) → `&mut BunString`.
 // Keep these signatures in sync with headers.h if either side changes.
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -1849,10 +1725,13 @@ pub fn bun__websockethttpclient__connect(
     proxy_header_names: &[BunString],
     proxy_header_values: &[BunString],
     ssl_config: Option<Box<bun_http::ssl_config::SSLConfig>>,
+    proxy_ssl_config: Option<&bun_http::ssl_config::SSLConfig>,
+    has_proxy_tls: bool,
     target_is_secure: bool,
     target_authorization: Option<&BunString>,
     unix_socket_path: Option<&BunString>,
-    offer_permessage_deflate: bool,
+    extensions: Option<&BunString>,
+    connect_error_code: &mut BunString,
 ) -> *mut crate::websocket_client::websocket_upgrade_client::HttpUpgradeClient {
     HttpUpgradeClient::connect(
         global,
@@ -1869,19 +1748,30 @@ pub fn bun__websockethttpclient__connect(
         proxy_header_names,
         proxy_header_values,
         ssl_config,
+        proxy_ssl_config,
+        has_proxy_tls,
         target_is_secure,
         target_authorization,
         unix_socket_path,
-        offer_permessage_deflate,
+        extensions,
+        connect_error_code,
     )
     .unwrap_or(ptr::null_mut())
 }
 
 // HOST_EXPORT(Bun__WebSocketHTTPClient__cancel, c)
 pub fn bun__websockethttpclient__cancel(
-    this: ThisPtr<crate::websocket_client::websocket_upgrade_client::HttpUpgradeClient>,
+    this: RefPtr<crate::websocket_client::websocket_upgrade_client::HttpUpgradeClient>,
 ) {
-    HttpUpgradeClient::cancel(this);
+    this.cancel();
+}
+
+// HOST_EXPORT(Bun__WebSocketHTTPClient__setPaused, c)
+pub fn bun__websockethttpclient__set_paused(
+    this: RefPtr<crate::websocket_client::websocket_upgrade_client::HttpUpgradeClient>,
+    paused: bool,
+) {
+    this.set_paused(paused);
 }
 
 // HOST_EXPORT(Bun__WebSocketHTTPClient__memoryCost, c)
@@ -1908,10 +1798,13 @@ pub fn bun__websockethttpsclient__connect(
     proxy_header_names: &[BunString],
     proxy_header_values: &[BunString],
     ssl_config: Option<Box<bun_http::ssl_config::SSLConfig>>,
+    proxy_ssl_config: Option<&bun_http::ssl_config::SSLConfig>,
+    has_proxy_tls: bool,
     target_is_secure: bool,
     target_authorization: Option<&BunString>,
     unix_socket_path: Option<&BunString>,
-    offer_permessage_deflate: bool,
+    extensions: Option<&BunString>,
+    connect_error_code: &mut BunString,
 ) -> *mut crate::websocket_client::websocket_upgrade_client::HttpsUpgradeClient {
     HttpsUpgradeClient::connect(
         global,
@@ -1928,19 +1821,30 @@ pub fn bun__websockethttpsclient__connect(
         proxy_header_names,
         proxy_header_values,
         ssl_config,
+        proxy_ssl_config,
+        has_proxy_tls,
         target_is_secure,
         target_authorization,
         unix_socket_path,
-        offer_permessage_deflate,
+        extensions,
+        connect_error_code,
     )
     .unwrap_or(ptr::null_mut())
 }
 
 // HOST_EXPORT(Bun__WebSocketHTTPSClient__cancel, c)
 pub fn bun__websockethttpsclient__cancel(
-    this: ThisPtr<crate::websocket_client::websocket_upgrade_client::HttpsUpgradeClient>,
+    this: RefPtr<crate::websocket_client::websocket_upgrade_client::HttpsUpgradeClient>,
 ) {
-    HttpsUpgradeClient::cancel(this);
+    this.cancel();
+}
+
+// HOST_EXPORT(Bun__WebSocketHTTPSClient__setPaused, c)
+pub fn bun__websockethttpsclient__set_paused(
+    this: RefPtr<crate::websocket_client::websocket_upgrade_client::HttpsUpgradeClient>,
+    paused: bool,
+) {
+    this.set_paused(paused);
 }
 
 // HOST_EXPORT(Bun__WebSocketHTTPSClient__memoryCost, c)

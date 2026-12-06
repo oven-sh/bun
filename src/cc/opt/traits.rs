@@ -4,7 +4,7 @@ use super::cfg::Cfg;
 use super::func::*;
 use super::{Input, World};
 use crate::ir::*;
-use crate::target::Target;
+use crate::target::{Convention, Target};
 
 /// Beside the bits for the arguments in general registers: all that can be reached without them.
 pub(super) const ELSEWHERE: u8 = 128;
@@ -334,6 +334,10 @@ impl Summary {
         // What it finds out may depend on the place of the call.
         it.own.fl |= (f.flags & FN_FRAME != 0) as u16 * ACTS;
         it.own.keeps |= ELSEWHERE;
+        // It finds all its arguments on the stack.
+        if f.flags & FN_VARARG != 0 && f.target.convention() == Convention::WindowsArm64 {
+            it.own.keeps = !0;
+        }
         it.own.fl |=
             (!returns as u16 * NEVER_RETURNS) | ((returns && returns_first) as u16 * RETURNS_FIRST);
         it.own.result = result.filter(|it| it.1 <= I64);

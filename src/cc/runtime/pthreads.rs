@@ -1,5 +1,5 @@
 //! Where the copies of thread-local variables are kept, and the count of the threads that C code has started.
-use crate::os::is_main_thread;
+use crate::os::{is_main_thread, take_no_signals};
 use crate::thread_local::{Copies, free};
 use core::ffi::{CStr, c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering::SeqCst};
@@ -178,6 +178,7 @@ unsafe extern "C" fn pthread_exit(result: usize) -> ! {
                 PTHREAD_EXIT.load(SeqCst),
             )(result);
         }
+        take_no_signals();
         WAITS_FOR_THE_LAST.store(Box::leak(Box::new(std::thread::current())), SeqCst);
         while RUNNING.load(SeqCst) != 0 {
             std::thread::park();

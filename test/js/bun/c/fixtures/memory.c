@@ -1,4 +1,5 @@
 // Accesses that overlap, or seem to.
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,6 +154,21 @@ APART static int by_way_of_text(int k) {
   write_to_what_is_named(text);
   return x;
 }
+static int *from_the_list;
+APART static void keep_both(int *named, ...) {
+  va_list more;
+  va_start(more, named);
+  escaped = named, from_the_list = va_arg(more, int *);
+  va_end(more);
+}
+APART static void bump_both(void) { *escaped += 1, *from_the_list += 20; }
+APART static int by_way_of_a_list(int k) {
+  int x, y;
+  keep_both(&x, &y);
+  x = y = k;
+  bump_both();
+  return x + y;
+}
 typedef float four __attribute__((vector_size(16)));
 typedef float four_anywhere __attribute__((vector_size(16), aligned(1)));
 APART static int aligned_or_not(const float *p, four k) {
@@ -182,7 +198,7 @@ int main(void) {
       written_on_some_ways(NULL, 9), read_on_some_ways(NULL, 9), read_on_some_ways(&never_written, 3), divides_on_some_ways(7, 0, 5),
       divides_on_some_ways(7, 2, 5), overwritten(&p, 0), overwritten(&p, 1), p.b, neighbours(a, 0), neighbours(a, 1), neighbours(a, 2),
       pieces(2), pieces(3), shares_the_stack(5), fresh(4), of_the_last_turn(zero + 5, zero + 1), by_way_of_numbers(zero + 1, zero), moves(text), reads_a_line(), distance(), shifts_itself(a, 37),
-      swaps_blocks(zero), swaps_blocks(zero + 1), by_way_of_text(zero + 2), aligned_or_not(floats, (four){ 1, 1 }),
+      swaps_blocks(zero), swaps_blocks(zero + 1), by_way_of_text(zero + 2), by_way_of_a_list(zero + 2), aligned_or_not(floats, (four){ 1, 1 }),
       aligned_or_not(floats + 1, (four){ 1, 1 }), aligned_on_some_ways(zero, 3, (four){ 0 }), aligned_on_some_ways(zero + 1, 3, (four){ 0 }),
     };
     if (turn % 29) continue;

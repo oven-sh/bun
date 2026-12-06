@@ -1027,16 +1027,37 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(result).toMatchObject({ stderr: "", exitCode: 5 });
   });
 
-  test.skipIf(!isLinux)("the thread that optimizes takes no signals", async () => {
-    const source = `#include <pthread.h>
+  test.skipIf(!isLinux)("no thread takes signals that the program has not started", async () => {
+    const source = `#include <dirent.h>
+      #include <pthread.h>
       #include <signal.h>
+      #include <stdio.h>
+      #include <stdlib.h>
       #include <unistd.h>
       static const int numbers[] = { SIGABRT, SIGTRAP, SIGSEGV, SIGBUS, SIGILL, SIGFPE };
       static pthread_t main_thread;
       static volatile int here;
       static void note(int number) { here += pthread_equal(pthread_self(), main_thread) != 0; }
+      static void look_at_other_threads(void) {
+        DIR *threads = opendir("/proc/self/task");
+        if (!threads) exit(1);
+        for (struct dirent *it; (it = readdir(threads));) {
+          char line[300];
+          unsigned long long blocked;
+          int zero_if_it_has_ended = 0;
+          snprintf(line, sizeof line, "/proc/self/task/%s/status", it->d_name);
+          FILE *status = atoi(it->d_name) > 0 && atoi(it->d_name) != getpid() ? fopen(line, "r") : 0;
+          while (status && fgets(line, sizeof line, status))
+            if (sscanf(line, "Threads: %d", &zero_if_it_has_ended) != 1 && sscanf(line, "SigBlk: %llx", &blocked) == 1 && zero_if_it_has_ended)
+              for (int i = 1; i < 32; i++)
+                if (!(blocked >> (i - 1) & 1) && i != SIGKILL && i != SIGSTOP) fprintf(stderr, "another thread takes signal %d\\n", i);
+          if (status) fclose(status);
+        }
+        closedir(threads);
+      }
       static void send_signals(void) {
         sigset_t all, former;
+        look_at_other_threads();
         sigfillset(&all);
         pthread_sigmask(SIG_BLOCK, &all, &former);
         for (int i = 0; i < 6; i++) kill(getpid(), numbers[i]);
@@ -1053,6 +1074,42 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
         return here;
       }`;
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 30 });
+  });
+
+  test.skipIf(!isLinux)("the main thread takes no signals after its end", async () => {
+    const source = `#include <pthread.h>
+      #include <signal.h>
+      #include <stdio.h>
+      #include <stdlib.h>
+      #include <string.h>
+      #include <unistd.h>
+      static _Atomic int is_leaving;
+      static int main_thread_sleeps(void) {
+        char line[300];
+        snprintf(line, sizeof line, "/proc/self/task/%d/stat", getpid());
+        FILE *stat = fopen(line, "r");
+        int sleeps = strrchr(fgets(line, sizeof line, stat), ')')[2] == 'S';
+        fclose(stat);
+        return sleeps;
+      }
+      static void *wait_for_signal(void *unused) {
+        sigset_t set;
+        int number;
+        sigemptyset(&set);
+        sigaddset(&set, SIGTERM);
+        pthread_sigmask(SIG_BLOCK, &set, 0);
+        while (!is_leaving || !main_thread_sleeps()) sched_yield();
+        kill(getpid(), SIGTERM);
+        sigwait(&set, &number);
+        _exit(number == SIGTERM ? 5 : 6);
+      }
+      int main(void) {
+        pthread_t thread;
+        pthread_create(&thread, 0, wait_for_signal, 0);
+        is_leaving = 1;
+        pthread_exit(0);
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
   });
 
   test.skipIf(isWindows)("the child of a fork optimizes what is hot in it", async () => {

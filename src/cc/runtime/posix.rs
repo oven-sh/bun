@@ -381,7 +381,7 @@ pub(crate) fn is_main_thread() -> bool {
     }
 }
 
-/// Until `Undisturbed` ends. Threads that are started meanwhile never do.
+/// Until `Undisturbed` ends, if it has begun. Threads that are started meanwhile never do.
 pub(crate) fn take_no_signals() {
     let mut all = core::mem::MaybeUninit::uninit();
     // SAFETY: `sigfillset` initializes `all`.

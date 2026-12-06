@@ -138,7 +138,7 @@ JSC::JSString* streamingUTF8Decode(JSGlobalObject* globalObject, std::span<const
         return nullptr;
     }
     // Bun's simdutf-backed Buffer.toString('utf8') path: SIMD ASCII check,
-    // external UTF-16 for non-ASCII, replacement chars for invalid sequences.
+    // external Latin-1 or UTF-16 for non-ASCII, replacement chars for invalid sequences.
     JSValue decoded = JSValue::decode(Bun__encoding__toStringUTF8(toDecode.data(), toDecode.size(), globalObject));
     RETURN_IF_EXCEPTION(scope, nullptr);
     return asString(decoded);
@@ -418,17 +418,6 @@ JSPromise* invokeCallbackReturningPromiseFast(JSGlobalObject* globalObject, JSOb
         RETURN_IF_EXCEPTION(scope, nullptr);
         RELEASE_AND_RETURN(scope, promiseResolvedWithFast(globalObject, result));
     });
-}
-
-// Shared [bound-convention] wrapper: target(contextCell, ...callArgs).
-JSC::JSBoundFunction* createStreamsBoundHandler(JSGlobalObject* globalObject, JSFunction* target, JSCell* context)
-{
-    auto& vm = getVM(globalObject);
-    MarkedArgumentBuffer boundArgs;
-    boundArgs.append(context);
-    ASSERT(!boundArgs.hasOverflowed());
-    return JSBoundFunction::create(vm, globalObject, target, jsUndefined(), ArgList(boundArgs), 1, nullptr,
-        makeSource("streamsBoundHandler"_s, SourceOrigin(), SourceTaintedOrigin::Untainted));
 }
 
 JSPromise* promiseFulfilledWith(JSGlobalObject* globalObject, JSValue value)

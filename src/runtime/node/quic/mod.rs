@@ -1,7 +1,6 @@
 //! Native implementation of `node:quic` (reference: node/src/quic/*, v26.3.0).
 
 pub(crate) mod endpoint;
-pub(crate) mod ffi;
 pub(crate) mod session;
 pub(crate) mod stream;
 pub(crate) mod tls;
@@ -10,8 +9,7 @@ pub(crate) use endpoint::QuicEndpoint;
 pub(crate) use session::QuicSession;
 pub(crate) use stream::QuicStream;
 
-/// Monotonic nanoseconds, mirroring Node's use of `uv_hrtime()` for the
-/// `*_AT` stats slots.
+/// Monotonic nanoseconds for the `*_AT` stats slots.
 pub(crate) fn now_ns() -> u64 {
     bun_core::util::Timespec::now_allow_mocked_time().ns()
 }
@@ -23,22 +21,25 @@ pub(crate) mod callbacks {
     pub(crate) fn set(global: &JSGlobalObject, holder: JSValue) {
         global
             .bun_vm()
-            .as_mut()
             .rare_data()
             .node_quic_callbacks
-            .set(global, holder);
+            .with_mut(|callbacks| callbacks.set(global, holder));
     }
 
-    pub(crate) fn get(global: &JSGlobalObject, name: &str) -> Option<JSValue> {
-        let holder = global
-            .bun_vm()
-            .as_mut()
-            .rare_data()
-            .node_quic_callbacks
-            .get()?;
-        match holder.get(global, name) {
-            Ok(Some(value)) if value.is_callable() => Some(value),
-            _ => None,
+    /// Calls the callback that `setCallbacks()` got under `name`, and reports what it throws as uncaught.
+    pub(crate) fn call(global: &JSGlobalObject, name: &str, this: JSValue, args: &[JSValue]) {
+        let vm = global.bun_vm();
+        let Some(holder) = vm.rare_data().node_quic_callbacks.get().get() else {
+            return;
+        };
+        if let Ok(Some(callback)) = holder.get(global, name) {
+            vm.event_loop().run_callback(
+                bun_event_loop::ContextId::NONE,
+                callback,
+                global,
+                this,
+                args,
+            );
         }
     }
 }

@@ -89,4 +89,15 @@ for (let fileIndex = 0; fileIndex < allFiles.length; fileIndex++) {
   );
 }
 
-await Promise.all(commands);
+await Promise.all([
+  ...commands,
+  Bun.build({
+    entrypoints: ["node_modules/react-refresh/cjs/react-refresh-runtime.development.js"],
+    outdir,
+    naming: "react-refresh.js",
+    target: "browser",
+    format: "cjs",
+    minify: true,
+    define: { "process.env.NODE_ENV": '"development"' },
+  }),
+]);

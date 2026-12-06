@@ -52,6 +52,32 @@ async function runTerminateScenario(
 // binary, so the failure mode needs far more than the default timeout.
 const LEAK_TEST_TIMEOUT = 90_000;
 
+// LSan does not see an fd, so look for it.
+const defineIsOpen = (path: string) => `
+  const { fstatSync, statSync } = require("node:fs");
+  const { ino, dev } = statSync(${JSON.stringify(path)});
+  const isOpen = () => {
+    for (let fd = 3; fd < 256; fd++) {
+      try {
+        const stat = fstatSync(fd);
+        if (stat.ino === ino && stat.dev === dev) return true;
+      } catch {}
+    }
+    return false;
+  };
+`;
+const expectClosedByTerminate = (path: string) => ({
+  beforeTerminate: `
+    ${defineIsOpen(path)}
+    if (!isOpen()) throw new Error("not open while the command runs");
+  `,
+  afterTerminate: `
+    const deadline = Date.now() + 20_000;
+    while (isOpen() && Date.now() < deadline) await Bun.sleep(5);
+    if (isOpen()) throw new Error("still open after terminate()");
+  `,
+});
+
 test.skipIf(!isASAN || isWindows)(
   "worker.terminate() with a live Bun.$ subprocess does not leak its pipe readers",
   async () => {
@@ -112,7 +138,6 @@ test.skipIf(!isASAN || isWindows)(
 test.skipIf(!isASAN || isWindows)(
   "worker.terminate() with a live Bun.$ file redirect does not leak the redirection fd",
   async () => {
-    // `> out.txt` opens an fd on the Cmd that only Cmd::deinit closes. LSan does not see an fd, so look for it.
     await runTerminateScenario(
       `
       const running = Bun.$\`sh -c "echo ok > flag.txt && exec sleep 100" > out.txt\`.nothrow();
@@ -126,26 +151,56 @@ test.skipIf(!isASAN || isWindows)(
     `,
       {},
       {
+        // The child has its own copy, so there is nothing left for terminate() to close.
         beforeTerminate: `
-      const { fstatSync, statSync } = require("node:fs");
-      const { ino, dev } = statSync("out.txt");
-      const isOpen = () => {
-        for (let fd = 3; fd < 256; fd++) {
-          try {
-            const stat = fstatSync(fd);
-            if (stat.ino === ino && stat.dev === dev) return true;
-          } catch {}
-        }
-        return false;
-      };
-      if (!isOpen()) throw new Error("out.txt is not open while the command runs");
-    `,
-        afterTerminate: `
-      const deadline = Date.now() + 20_000;
-      while (isOpen() && Date.now() < deadline) await Bun.sleep(5);
-      if (isOpen()) throw new Error("out.txt is still open after terminate()");
-    `,
+          ${defineIsOpen("out.txt")}
+          if (isOpen()) throw new Error("still open after the spawn");
+        `,
       },
+    );
+  },
+  LEAK_TEST_TIMEOUT,
+);
+
+test.skipIf(isWindows)(
+  "worker.terminate() before mv has seen its target directory opened does not leak the fd",
+  async () => {
+    // The thread pool opens the directory. The worker never returns to its event loop to hear of it.
+    await runTerminateScenario(
+      `
+      require("node:fs").mkdirSync("target");
+      ${defineIsOpen("target")}
+      Bun.$\`mv a target\`.nothrow().run();
+      while (!isOpen()) Bun.sleepSync(1);
+      postMessage("ok");
+      while (true);
+    `,
+      {},
+      expectClosedByTerminate("target"),
+    );
+  },
+  LEAK_TEST_TIMEOUT,
+);
+
+test.skipIf(!isASAN || isWindows)(
+  "worker.terminate() before cp has heard that its copy finished does not leak the task",
+  async () => {
+    // From a callback: leaksan.supp hides what a module allocates while it is evaluated.
+    // Several, one at a time: a stale pointer in the pool's queues can hide a task from LSan.
+    await runTerminateScenario(
+      `
+      const { existsSync, writeFileSync } = require("node:fs");
+      writeFileSync("source", "");
+      setImmediate(() => {
+        for (const target of "abcdefgh") {
+          Bun.$\`cp source \${target}\`.nothrow().run();
+          while (!existsSync(target)) Bun.sleepSync(1);
+        }
+        postMessage("ok");
+        while (true);
+      });
+    `,
+      { BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1" },
     );
   },
   LEAK_TEST_TIMEOUT,
@@ -287,4 +342,37 @@ test.skipIf(!isLinux)(
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "killed\n", stderr: "", exitCode: 0 });
   },
   60_000,
+);
+
+test.concurrent.skipIf(!isWindows).each(["cat > part && echo > marker", "cat | (cat > part && echo > marker)"])(
+  "terminating a worker is not the end of the input of %s",
+  async line => {
+    using dir = tempDir("shell-worker-terminate-input", {
+      "main.js": `
+        const { Worker, isMainThread } = require("worker_threads");
+        const fs = require("fs");
+        if (isMainThread) {
+          const worker = new Worker(__filename);
+          (async () => {
+            while (!fs.statSync("part", { throwIfNoEntry: false })?.size) await Bun.sleep(1);
+            await worker.terminate();
+            console.log(fs.existsSync("marker"));
+          })();
+        } else {
+          Bun.$\`${line}\`.quiet().then(() => {});
+        }
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdin: "pipe",
+      stderr: "inherit",
+    });
+    proc.stdin.write("first half\n");
+    proc.stdin.flush();
+    expect(await proc.stdout.text()).toBe("false\n");
+    expect(await proc.exited).toBe(0);
+  },
 );

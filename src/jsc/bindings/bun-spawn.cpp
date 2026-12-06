@@ -112,6 +112,12 @@ typedef struct bun_spawn_request_t {
     int cgroup_fd; // -1 = unset; Linux: directory fd of the cgroup the child starts in
 } bun_spawn_request_t;
 
+typedef struct bun_pending_fork_t {
+    const int* fds;
+    size_t fd_count;
+    std::atomic<bool> has_closed_fds;
+} bun_pending_fork_t;
+
 // Raw exit syscall that doesn't go through libc.
 // This avoids potential deadlocks when forking from a multi-threaded process,
 // as _exit() may try to acquire locks held by threads that don't exist in the child.
@@ -227,6 +233,7 @@ extern "C" ssize_t posix_spawn_bun(
     int* pid,
     const char* path,
     const bun_spawn_request_t* request,
+    bun_pending_fork_t* pending_fork,
     char* const argv[],
     char* const envp[])
 {
@@ -307,6 +314,13 @@ extern "C" ssize_t posix_spawn_bun(
 #endif
 
     const auto startChild = [&]() -> ssize_t {
+        if (pending_fork) {
+            for (size_t i = 0; i < pending_fork->fd_count; i++) {
+                close(pending_fork->fds[i]);
+            }
+            pending_fork->has_closed_fds.store(true, std::memory_order_release);
+        }
+
         sigset_t childmask = oldmask;
 
         // Reset signals
@@ -325,12 +339,21 @@ extern "C" ssize_t posix_spawn_bun(
         // cgroup v1 / pre-5.7 fallback. First, so every page the exec'd image
         // touches is charged to the cgroup. Writing "0" moves the writer.
         if (join_cgroup_in_child) {
-            int procs = openat(request->cgroup_fd, "cgroup.procs", O_WRONLY | O_CLOEXEC);
-            if (procs < 0 || write(procs, "0", 1) != 1) {
+            int members = openat(request->cgroup_fd, "cgroup.procs", O_WRONLY | O_CLOEXEC);
+            if (members >= 0) {
+                // v1's "tasks" moves only the calling thread, which is all this child
+                // has. Newer kernels then skip the lock that writing cgroup.procs takes.
+                int tasks = openat(request->cgroup_fd, "tasks", O_WRONLY | O_CLOEXEC);
+                if (tasks >= 0) {
+                    close(members);
+                    members = tasks;
+                }
+            }
+            if (members < 0 || write(members, "0", 1) != 1) {
                 cgroup_failed = true;
                 return childFailed();
             }
-            close(procs);
+            close(members);
         }
 #endif
 

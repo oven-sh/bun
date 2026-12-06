@@ -10,6 +10,8 @@ export const emitProcessErrorEvent = b.fn({
   capability: "js",
 });
 
+export const emitProcessDisconnectEvent = b.fn({ export: "Bun__IPC__emitProcessDisconnectEvent", capability: "js" });
+
 /** Only `null` is this process. */
 export const MessageTarget = b.union({
   subprocess: Subprocess,
@@ -28,9 +30,9 @@ export const emitHandleIPCMessage = b.fn({
   capability: "js",
   throws: true,
   uses: {
-    target: table.handedOver,
-    message: [...table.handedOver, table.runs(table.named("cmd")), table.membersOnlyInspected],
-    handle: table.handedOver,
+    target: table.retainedByNativeCode,
+    message: [...table.retainedByNativeCode, table.runs(table.named("cmd")), table.membersOnlyInspected],
+    handle: table.retainedByNativeCode,
   },
 });
 

@@ -1,34 +1,33 @@
-use bun_collections::VecExt;
-use core::cell::Cell;
-use core::ffi::c_void;
-use core::ptr::NonNull;
-use std::sync::Arc;
+//! Every macro runs on one thread, in a VM of its own. The thread that parses sleeps until it answers.
 
-use bun_ast::DisableStoreReset;
-use bun_ast::{E, Expr, ExprData, ExprNodeList, G, ToJSError};
+use core::ptr::NonNull;
+use std::sync::OnceLock;
+use std::sync::mpsc::{SyncSender, sync_channel};
+
+use bun_ast::{E, Expr, ExprData, ExprNodeList, G, Loc, ToJSError};
 use bun_ast::{Log, Range, Source};
-use bun_bundler::options::TransformOptions;
 use bun_bundler::{Transpiler, entry_points::MacroEntryPoint};
-use bun_collections::{ArrayHashMap, HashMap};
+use bun_collections::{HashMap, VecExt};
 use bun_core::Output;
 use bun_core::strings;
 use bun_dotenv::Loader as DotEnvLoader;
+use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
 
 use crate::Error;
-use bun_js_parser as js_parser;
-use bun_resolver::Resolver;
-use bun_resolver::package_json::{
-    MacroImportReplacementMap as MacroRemapEntry, MacroMap as MacroRemap,
-};
+use bun_js_parser::Macro::MacroContext;
 
 use crate::expr_jsc::ExprJsc;
+use crate::generated_bindgen::macros::Bun__Macro__onSettled;
+use bun_jsc::ConsoleObject::formatter::Tag;
+use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::js_promise::Status;
 use bun_jsc::js_property_iterator::JSPropertyIteratorOptions;
 use bun_jsc::virtual_machine::{
-    InitOptions as VirtualMachineInitOptions, MacroModeGuard, VirtualMachine, runtime_hooks,
+    InitOptions as VirtualMachineInitOptions, VirtualMachine, runtime_hooks,
 };
 use bun_jsc::{
-    self as jsc, ConsoleObject, JSArrayIterator, JSGlobalObject, JSPropertyIterator, JSValue,
-    JsError, MarkedArgumentBuffer, ModuleLoader, WebCore,
+    self as jsc, JSArrayIterator, JSPropertyIterator, JSValue, JsError, ModuleLoader, Strong,
+    VmHandle, WebCore,
 };
 use bun_jsc::{BuildMessage, ResolveMessage};
 
@@ -38,276 +37,147 @@ fn is_macro_path(str: &[u8]) -> bool {
     strings::has_prefix(str, NAMESPACE_WITH_COLON)
 }
 
-// ══════════════════════════════════════════════════════════════════════════
-// MacroContext
-// ══════════════════════════════════════════════════════════════════════════
-
-// All three are modelled as raw pointers because the referents live
-// inside the owning `Transpiler` and are also reachable through other aliases
-// (`Transpiler.resolver`, `Transpiler.env`, `Transpiler.options`); a `&'a mut`
-// here would forbid that aliasing under stacked-borrows. The `'static`
-// erasure on `Resolver`/`DotEnvLoader` matches the `Transpiler<'static>`
-// stored in `VirtualMachine` (the only producer of `MacroContext`).
-pub(crate) struct MacroContext {
-    pub(crate) resolver: *mut Resolver<'static>,
-    pub(crate) env: *mut DotEnvLoader,
-    pub(crate) transform_options: Arc<TransformOptions>,
-    pub(crate) macros: MacroMap,
-    pub(crate) remap: bun_ptr::BackRef<MacroRemap>,
-    pub(crate) javascript_object: JSValue,
-    /// The AST takes lifetime-erased `&[u8]` arena slices (property keys /
-    /// UTF-16 string data / `from_blob` JSON sub-parse), so we own the backing arena here
-    /// — `MacroContext` is stored in the long-lived `Transpiler` and outlives
-    /// every `Expr` it produces (the parser splices the result into the AST and
-    /// prints it before the context is freed).
-    ///
-    /// Lazy: `Arena::new()` calls `mi_heap_new()`, and `MacroContext::init`
-    /// runs once per `RuntimeTranspilerStore::TranspilerJob::run` iteration
-    /// (the worker bytewise-copies `vm.transpiler`, sets `macro_context =
-    /// None`, and `parse_maybe` re-creates it). `call()` is only reached when
-    /// a file actually invokes a macro, so deferring the heap until then
-    /// avoids one `mi_heap_new`/`mi_heap_destroy` pair on every dynamic
-    /// `import()` (require-cache.test.ts T040 — on macOS arm64 the per-iter
-    /// heap churn fragments mimalloc's segment cache).
-    pub(crate) bump: Option<bun_alloc::Arena>,
-}
-
-pub(crate) type MacroMap = ArrayHashMap<i32, Macro>;
-
-impl MacroContext {
-    pub(crate) fn get_remap(&self, path: &[u8]) -> Option<&MacroRemapEntry> {
-        // `remap` is a `BackRef` into `Transpiler.options`, which outlives
-        // every `MacroContext` (see struct comment).
-        let remap = self.remap.get();
-        if remap.is_empty() {
-            return None;
-        }
-        remap.get(path)
-    }
-}
-
-impl MacroContext {
-    pub(crate) fn init(transpiler: &mut Transpiler<'static>) -> MacroContext {
-        MacroContext {
-            macros: MacroMap::new(),
-            resolver: &raw mut transpiler.resolver,
-            env: transpiler.env,
-            transform_options: Arc::clone(&transpiler.options.transform_options),
-            remap: bun_ptr::BackRef::new(&transpiler.options.macro_remap),
-            javascript_object: JSValue::ZERO,
-            // Deferred until `call()` — see field doc.
-            bump: None,
-        }
-    }
-
-    pub(crate) fn call(
-        &mut self,
-        import_record_path: &[u8],
-        source_dir: &[u8],
-        log: &mut Log,
-        source: &Source,
-        import_range: Range,
-        caller: Expr,
-        function_name: &[u8],
-    ) -> crate::Result<Expr> {
-        if bun_jsc::compiled_program::compiled_program()
-            .is_some_and(|program| !bun_jsc::compiled_program::admits_unknown_javascript(program))
-        {
-            log.add_range_error(
-                Some(source),
-                import_range,
-                b"Macros cannot be used in this executable, which only runs code that was compiled into it",
-            );
-            return Err(crate::Error::MacroFailed);
-        }
-        // A macro's entry point is text made here, with names in it from the source that imports the macro, which may be a
-        // string. The engine would refuse it, but nothing catches that rejection.
-        if bun_core::code_generation_from_strings() == bun_core::CodeGenerationFromStrings::Strict {
-            log.add_range_error(
-                Some(source),
-                import_range,
-                b"Macros cannot be used with --disallow-code-generation-from-strings=strict",
-            );
-            return Err(crate::Error::MacroFailed);
-        }
-        let _store_guard = DisableStoreReset::new();
-        // const is_package_path = isPackagePath(specifier);
-        let import_record_path_without_macro_prefix = if is_macro_path(import_record_path) {
-            &import_record_path[NAMESPACE_WITH_COLON.len()..]
-        } else {
-            import_record_path
-        };
-
-        debug_assert!(!is_macro_path(import_record_path_without_macro_prefix));
-
-        // SAFETY: `resolver` outlives `self` (see struct comment); uniquely
-        // accessed for the duration of this resolve call.
-        let resolver = unsafe { &mut *self.resolver };
-
-        let input_specifier: &[u8] = 'brk: {
-            if let Some(replacement) = ModuleLoader::HardcodedModule::Alias::get(
-                import_record_path,
-                bun_ast::Target::Bun,
-                Default::default(),
-            ) {
-                break 'brk replacement.path.as_bytes();
-            }
-
-            let resolve_result = match resolver.resolve(
-                source_dir,
-                import_record_path_without_macro_prefix,
-                bun_ast::ImportKind::Stmt,
-            ) {
-                Ok(r) => r,
-                Err(bun_resolver::Error::ModuleNotFound) => {
-                    log.add_resolve_error(
-                        Some(source),
-                        import_range,
-                        format_args!(
-                            "Macro \"{}\" not found",
-                            bstr::BStr::new(import_record_path)
-                        ),
-                        import_record_path,
-                        bun_ast::ImportKind::Stmt,
-                        bun_ast::Error::ModuleNotFound,
-                    );
-                    return Err(crate::Error::MacroNotFound);
-                }
-                Err(e) => {
-                    log.add_range_error_fmt(
-                        Some(source),
-                        import_range,
-                        format_args!(
-                            "{} resolving macro \"{}\"",
-                            e.name(),
-                            bstr::BStr::new(import_record_path)
-                        ),
-                    );
-                    return Err(e.into());
-                }
-            };
-            break 'brk resolve_result.path_pair.primary.text;
-        };
-
-        let mut specifier_buf = [0u8; 64];
-        let mut specifier_buf_len: u32 = 0;
-        let hash = MacroEntryPoint::generate_id(
-            input_specifier,
-            function_name,
-            &mut specifier_buf,
-            &mut specifier_buf_len,
+fn call_macro(
+    ctx: MacroContext<'_>,
+    bump: &bun_alloc::Arena,
+    import_record_path: &[u8],
+    source_dir: &[u8],
+    log: &mut Log,
+    source: &Source,
+    import_range: Range,
+    caller: Expr,
+    function_name: &[u8],
+) -> crate::Result<Expr> {
+    if bun_jsc::compiled_program::compiled_program()
+        .is_some_and(|program| !bun_jsc::compiled_program::admits_unknown_javascript(program))
+    {
+        log.add_range_error(
+            Some(source),
+            import_range,
+            b"Macros cannot be used in this executable, which only runs code that was compiled into it",
         );
+        return Err(crate::Error::MacroFailed);
+    }
+    // A macro's entry point is text made here, with names in it from the source that imports the macro, which may be a
+    // string. The engine would refuse it, but nothing catches that rejection.
+    if bun_core::code_generation_from_strings() == bun_core::CodeGenerationFromStrings::Strict {
+        log.add_range_error(
+            Some(source),
+            import_range,
+            b"Macros cannot be used with --disallow-code-generation-from-strings=strict",
+        );
+        return Err(crate::Error::MacroFailed);
+    }
+    if VirtualMachine::get_or_null().is_some_and(VirtualMachine::runs_macros) {
+        log.add_error(
+            Some(source),
+            caller.loc,
+            b"A macro cannot synchronously transpile code that calls a macro: use \"await transpiler.transform()\"",
+        );
+        return Err(crate::Error::MacroFailed);
+    }
+    let import_record_path_without_macro_prefix = if is_macro_path(import_record_path) {
+        &import_record_path[NAMESPACE_WITH_COLON.len()..]
+    } else {
+        import_record_path
+    };
 
-        let macro_entry = self.macros.get_or_put(hash).expect("unreachable");
-        if !macro_entry.found_existing {
-            *macro_entry.value_ptr = match Macro::init(
-                input_specifier,
-                log,
-                self.env,
-                &self.transform_options,
-                function_name,
-                &specifier_buf[0..specifier_buf_len as usize],
-                hash,
-            ) {
-                Ok(m) => m,
-                Err(e) => {
-                    *macro_entry.value_ptr = Macro::disabled_sentinel();
-                    return Err(e);
-                }
-            };
-            Output::flush();
+    debug_assert!(!is_macro_path(import_record_path_without_macro_prefix));
+
+    let transpiler = ctx.transpiler().cast::<Transpiler<'_>>();
+
+    let input_specifier: &[u8] = 'brk: {
+        if let Some(replacement) = ModuleLoader::HardcodedModule::Alias::get(
+            import_record_path,
+            bun_ast::Target::Bun,
+            Default::default(),
+        ) {
+            break 'brk replacement.path.as_bytes();
         }
-        let _flush_guard = Output::flush_guard();
 
-        let macro_: &Macro = macro_entry.value_ptr;
-        if macro_.disabled {
-            return Ok(caller);
+        // SAFETY: the contract of `MacroContext::new`. Resolving runs no script.
+        let resolver = unsafe { &mut (*transpiler).resolver };
+        let resolve_result = match resolver.resolve(
+            source_dir,
+            import_record_path_without_macro_prefix,
+            bun_ast::ImportKind::Stmt,
+        ) {
+            Ok(r) => r,
+            Err(bun_resolver::Error::ModuleNotFound) => {
+                log.add_resolve_error(
+                    Some(source),
+                    import_range,
+                    format_args!(
+                        "Macro \"{}\" not found",
+                        bstr::BStr::new(import_record_path)
+                    ),
+                    import_record_path,
+                    bun_ast::ImportKind::Stmt,
+                    bun_ast::Error::ModuleNotFound,
+                );
+                return Err(crate::Error::MacroNotFound);
+            }
+            Err(e) => {
+                log.add_range_error_fmt(
+                    Some(source),
+                    import_range,
+                    format_args!(
+                        "Could not resolve the macro \"{}\": {}",
+                        bstr::BStr::new(import_record_path),
+                        e.name(),
+                    ),
+                );
+                return Err(e.into());
+            }
+        };
+        break 'brk resolve_result.path_pair.primary.text;
+    };
+
+    let args: &[Expr] = match &caller.data {
+        ExprData::ECall(call) => call.args.slice(),
+        ExprData::ETemplate(_) => {
+            log.add_error_fmt(
+                Some(source),
+                caller.loc,
+                format_args!("template literal macro invocations are not supported"),
+            );
+            return Err(crate::Error::MacroFailed);
         }
-        let vm = macro_.vm();
-        // `vm` is the per-thread VM (BackRef invariant: outlives this guard).
-        // Enables macro mode now; disables on scope exit.
-        let _mode_guard = MacroModeGuard::new(vm);
-        // SAFETY: `event_loop()` returns a self-pointer into `*vm`.
-        unsafe { (*(*vm).event_loop()).ensure_waker() };
+        _ => {
+            panic!("Unexpected caller type");
+        }
+    };
 
-        let javascript_object = self.javascript_object;
-        // Lazy-init the backing arena now that a macro is actually being
-        // invoked (see field doc — avoids per-`import()` `mi_heap_new`).
-        let bump: &bun_alloc::Arena = self.bump.get_or_insert_with(bun_alloc::Arena::new);
-        let ret = VirtualMachine::get().run_with_api_lock(|| {
-            Runner::run(
-                macro_,
-                log,
-                bump,
-                function_name,
-                caller,
-                source,
-                hash,
-                javascript_object,
-            )
-        });
-        Ok(ret?)
-        // this.macros.getOrPut(key: K)
+    Output::flush();
+
+    static THREAD: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        // SAFETY: the contract of `MacroContext::new`.
+        start_thread(unsafe { &*transpiler }.env().clone_loaded()?)
+    });
+    let thread = thread.as_ref().map_err(|err| *err)?;
+
+    match Invocation::post_and_wait(
+        thread,
+        input_specifier,
+        function_name,
+        args,
+        ctx.last_argument,
+    ) {
+        Ok(nodes) => expr_from_nodes(&nodes, bump, log, caller),
+        Err(Failure::Error(err)) => Err(err),
+        Err(Failure::Message(text)) => {
+            log.add_error(Some(source), caller.loc, text.into_bytes());
+            Err(crate::Error::MacroFailed)
+        }
     }
 }
 
-// ══════════════════════════════════════════════════════════════════════════
-// Lower-tier bridge (`bun_ast::Macro::MacroContext` ⇆ this crate)
-//
-// `bun_js_parser` / `bun_bundler` cannot name `Resolver`/`DotEnv`/JSC types,
-// so the parser-visible `MacroContext` carries an opaque `data` pointer to a
-// boxed instance of this crate's `MacroContext` and dispatches `init`/`call`/
-// `get_remap` through `extern "Rust"` fns resolved at link time. All type
-// erasure is confined to these three bodies.
-// ══════════════════════════════════════════════════════════════════════════
-
-#[unsafe(no_mangle)]
-fn __bun_macro_context_init(transpiler: *mut core::ffi::c_void) -> js_parser::Macro::MacroContext {
-    // SAFETY: every caller of `js_parser::Macro::MacroContext::init<T>` passes a
-    // `&mut bun_bundler::Transpiler<'_>`; the lifetime parameter is erased at
-    // runtime so reading it as `'static` is layout-identical. The boxed state
-    // stays with the long-lived `vm.transpiler` instance — but callers that run on a
-    // short-lived bytewise-cloned `Transpiler` (e.g.
-    // `RuntimeTranspilerStore::TranspilerJob::run`) MUST pair this with
-    // `__bun_macro_context_deinit` or the `Box<MacroContext>` (and, if a macro
-    // was actually invoked, its lazily-created `bump` arena) leaks per
-    // iteration. `bump` is `None` on init, so this fn itself never calls
-    // `mi_heap_new()`.
-    let transpiler = unsafe { &mut *transpiler.cast::<Transpiler<'static>>() };
-    let data = bun_core::heap::into_raw(Box::new(MacroContext::init(transpiler)));
-    js_parser::Macro::MacroContext {
-        javascript_object: js_parser::Macro::MacroJSCtx::ZERO,
-        data: data.cast::<core::ffi::c_void>(),
-        known_answers: None,
-    }
-}
-
-#[unsafe(no_mangle)]
-fn __bun_macro_context_deinit(data: *mut core::ffi::c_void) {
-    if data.is_null() {
-        return;
-    }
-    // SAFETY: `data` is exactly the `Box<MacroContext>` allocated in
-    // `__bun_macro_context_init` above; sole owner. Dropping the Box frees the
-    // `MacroMap` and, if a macro was invoked, runs `MimallocArena::drop`
-    // (→ `mi_heap_destroy`) on the lazily-created `bump`.
-    drop(unsafe { Box::<MacroContext>::from_raw(data.cast::<MacroContext>()) });
-    bun_jsc::virtual_machine::drop_source_code_printer_if_macro_owned();
-}
-
-/// Exposed for `bun_bundler::ThreadPool::Worker::deinit` (which has no
-/// `bun_jsc` dependency) to sweep the per-worker macro VM after the worker's
-/// `MacroContext` boxes are freed. See [`collect_macro_vm_garbage`].
-///
-/// [`collect_macro_vm_garbage`]: bun_jsc::virtual_machine::collect_macro_vm_garbage
-#[unsafe(no_mangle)]
-fn __bun_macro_collect_vm_garbage() {
-    bun_jsc::virtual_machine::collect_macro_vm_garbage();
-}
-
-#[unsafe(no_mangle)]
+// `bun_js_parser` cannot name `Transpiler` or JSC types, so it calls this, which is resolved at link time.
+#[bun_core::define_linked(bun_js_parser)]
 fn __bun_macro_context_call(
-    ctx: &mut js_parser::Macro::MacroContext,
+    ctx: MacroContext<'_>,
+    bump: &bun_alloc::Arena,
     import_record_path: &[u8],
     source_dir: &[u8],
     log: &mut Log,
@@ -316,812 +186,563 @@ fn __bun_macro_context_call(
     caller: Expr,
     function_name: &[u8],
 ) -> Result<Expr, bun_js_parser::Error> {
-    // ABI: the `extern "Rust"` declaration in bun_js_parser names
-    // `bun_js_parser::Error`; keep both sides byte-identical.
-    debug_assert!(
-        !ctx.data.is_null(),
-        "MacroContext.call reached without init"
-    );
-    // SAFETY: `data` is the `Box<MacroContext>` allocated in `init` above; the
-    // lower-tier handle is uniquely borrowed for this call so no alias exists.
-    let inner = unsafe { &mut *ctx.data.cast::<MacroContext>() };
-    inner.javascript_object = JSValue::from_encoded(ctx.javascript_object.0 as usize);
     let caller_loc = caller.loc;
-    inner
-        .call(
-            import_record_path,
-            source_dir,
-            log,
-            source,
-            import_range,
-            caller,
-            function_name,
-        )
-        .map_err(|e| {
-            // visit_expr only prints a fallback "macro threw exception" when
-            // nothing was added to the log; record the specific cause here so
-            // errors like ToJSError's "Cannot convert argument type to JS"
-            // reach the user (03830.test.ts snapshot asserts on this).
-            if e.name() != "MacroFailed" {
-                log.add_error_fmt(
-                    Some(source),
-                    caller_loc,
-                    format_args!("\"{}\" error in macro", e.name()),
+    call_macro(
+        ctx,
+        bump,
+        import_record_path,
+        source_dir,
+        log,
+        source,
+        import_range,
+        caller,
+        function_name,
+    )
+    .map_err(|e| {
+        // visit_expr only prints a fallback "This macro threw an exception" when
+        // nothing was added to the log; record the specific cause here so
+        // errors like ToJSError's "Cannot convert argument type to JS"
+        // reach the user (03830.test.ts snapshot asserts on this).
+        if e.name() != "MacroFailed" {
+            log.add_error_fmt(
+                Some(source),
+                caller_loc,
+                format_args!("The macro failed: {}", e.name()),
+            );
+        }
+        bun_js_parser::Error::MacroFailed
+    })
+}
+
+/// A part of the value that a macro returned. The first is the value itself, and a `usize` is the index of another.
+enum Node {
+    /// The call stays in the code.
+    Caller,
+    Undefined,
+    Null,
+    Boolean(bool),
+    Number(f64),
+    String(Vec<u16>),
+    Array(Vec<usize>),
+    Object(Vec<(Vec<u8>, usize)>),
+    Blob {
+        bytes: Vec<u8>,
+        content_type: Vec<u8>,
+    },
+}
+
+enum Failure {
+    Error(Error),
+    Message(String),
+}
+
+fn start_thread(mut env: DotEnvLoader) -> crate::Result<VmHandle> {
+    let (started, has_started) = sync_channel(1);
+    let thread = std::thread::Builder::new()
+        .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
+        .spawn(move || {
+            // LSan does not scan the JS heap, and this VM is alive when the program exits.
+            bun_core::asan::disable_leak_checks_on_current_thread();
+            Output::Source::configure_named_thread(bun_core::zstr!("Bun Macros"));
+            let mut log = Log::init();
+            match init_vm(&mut log, &mut env) {
+                Ok(vm) => {
+                    let _ = started.send(Ok(vm.handle()));
+                    vm.run_with_api_lock(|| {
+                        loop {
+                            vm.tick();
+                            vm.event_loop().auto_tick_asleep();
+                        }
+                    })
+                }
+                Err(err) => {
+                    let _ = log.print(Output::error_writer());
+                    Output::flush();
+                    let _ = started.send(Err(err));
+                    // A VM that failed to configure still points to `log` and `env`.
+                    loop {
+                        std::thread::park();
+                    }
+                }
+            }
+        });
+    drop(thread.map_err(|_| Error::MacroLoadError)?);
+    has_started.recv().expect("sent above")
+}
+
+fn init_vm(log: &mut Log, env: &mut DotEnvLoader) -> crate::Result<&'static VirtualMachine> {
+    let cli = bun_options_types::context::try_get().expect("the CLI has started");
+    let mut transform_options = cli.args.clone();
+    // Build-only flags about the output bundle. The macro module's own
+    // imports must still resolve.
+    transform_options.external = Vec::new();
+    transform_options.packages = None;
+    // A program has loaded the ones that it may load into `env`.
+    transform_options.disable_default_env_files |= VirtualMachine::get_main_thread_vm().is_some();
+
+    // JSC needs to be initialized if building from CLI
+    jsc::initialize(jsc::InitializeOptions::default());
+
+    let options = VirtualMachineInitOptions {
+        transform_options,
+        env_loader: Some(NonNull::from(env)),
+        is_main_thread: false,
+        ..Default::default()
+    };
+    let vm = VirtualMachine::init(log, options)?;
+    vm.become_macro_vm();
+    vm.transpiler.with_mut(|t| t.configure_defines())?;
+    vm.load_extra_env();
+    Ok(vm)
+}
+
+/// Why [`Invocation::advance`] has no value.
+enum Interruption {
+    Pending(JSValue),
+    Threw(JsError),
+    Failed(Failure),
+}
+
+impl From<JsError> for Interruption {
+    fn from(err: JsError) -> Self {
+        Interruption::Threw(err)
+    }
+}
+
+impl From<Error> for Interruption {
+    fn from(err: Error) -> Self {
+        Interruption::Failed(Failure::Error(err))
+    }
+}
+
+impl From<String> for Interruption {
+    fn from(message: String) -> Self {
+        Interruption::Failed(Failure::Message(message))
+    }
+}
+
+pub struct Invocation {
+    path: &'static [u8],
+    function_name: &'static [u8],
+    args: &'static [Expr],
+    last_argument: Option<&'static [u8]>,
+    answer: SyncSender<Result<Vec<Node>, Failure>>,
+    /// `None` until the macro has been called.
+    conversion: Option<Conversion>,
+    /// The promise of the last [`Interruption::Pending`].
+    awaited: Option<Strong>,
+}
+
+impl BoxedTask for Invocation {
+    const TAG: TaskTag = task_tag::MacroInvocation;
+    fn release_unrun(self: Box<Self>) {}
+    fn context(&self) -> ContextId {
+        ContextId::NONE
+    }
+}
+
+pub(crate) fn on_settled(js: &mut JsScope<'_>, _: JsLocal<'_>, invocation: *mut Invocation) {
+    // SAFETY: from `Invocation::run`, and a promise settles once.
+    let invocation = unsafe { bun_core::heap::take(invocation) };
+    js.global()
+        .bun_vm()
+        .enqueue_task(Task::from_boxed(invocation));
+}
+
+impl Invocation {
+    fn post_and_wait(
+        vm: &VmHandle,
+        path: &[u8],
+        function_name: &[u8],
+        args: &[Expr],
+        last_argument: Option<&[u8]>,
+    ) -> Result<Vec<Node>, Failure> {
+        let (answer, answered) = sync_channel(1);
+        // SAFETY: the macro thread reads them only before it answers, and this thread sleeps until then.
+        let invocation = unsafe {
+            Invocation {
+                path: bun_ptr::detach_lifetime(path),
+                function_name: bun_ptr::detach_lifetime(function_name),
+                args: bun_ptr::detach_lifetime(args),
+                last_argument: last_argument.map(|bytes| bun_ptr::detach_lifetime(bytes)),
+                answer,
+                conversion: None,
+                awaited: None,
+            }
+        };
+        drop(vm.post::<Invocation>(Box::new(invocation)));
+        answered.recv().unwrap_or_else(|_| {
+            // A macro has called `process.exit()`.
+            loop {
+                std::thread::park();
+            }
+        })
+    }
+
+    pub fn run(mut self: Box<Self>, vm: &'static VirtualMachine) {
+        let answer = match self.advance(vm) {
+            Ok(nodes) => Ok(nodes),
+            Err(Interruption::Failed(failure)) => Err(failure),
+            Err(Interruption::Threw(err)) => {
+                let _ = jsc::task::report_error_or_terminate(vm.global(), err);
+                Err(Failure::Error(Error::MacroFailed))
+            }
+            Err(Interruption::Pending(promise)) => {
+                self.awaited = Some(Strong::create(promise, vm.global()));
+                return promise.then(
+                    vm.global(),
+                    bun_core::heap::into_raw(self),
+                    Bun__Macro__onSettled,
+                    Bun__Macro__onSettled,
                 );
             }
-            bun_js_parser::Error::MacroFailed
-        })
-}
-
-#[unsafe(no_mangle)]
-fn __bun_macro_context_get_remap(
-    data: *mut core::ffi::c_void,
-    path: &[u8],
-) -> Option<&'static js_parser::Macro::MacroRemapEntry> {
-    // SAFETY: `data` is the `Box<MacroContext>` allocated in `init` above; the
-    // remap table lives in `Transpiler.options` which outlives every parse, so
-    // the `'static` borrow is sound for callers that drop it before the
-    // `Transpiler` does.
-    let inner = unsafe { &*data.cast::<MacroContext>() };
-    inner.get_remap(path)
-}
-
-// ══════════════════════════════════════════════════════════════════════════
-// MacroResult
-// ══════════════════════════════════════════════════════════════════════════
-
-// ══════════════════════════════════════════════════════════════════════════
-// Macro
-// ══════════════════════════════════════════════════════════════════════════
-
-// Both are carried as `Option<NonNull<_>>`;
-// they are `Some` for every live macro and `None` only when `disabled == true`, which
-// is checked before any access (see `MacroContext::call`).
-pub struct Macro {
-    pub(crate) vm: Option<NonNull<VirtualMachine>>,
-
-    pub(crate) disabled: bool,
-}
-
-impl Default for Macro {
-    fn default() -> Self {
-        Self::disabled_sentinel()
-    }
-}
-
-impl Macro {
-    /// Sentinel stored in the `MacroMap` when `Macro::init` fails, so subsequent
-    /// calls with the same hash short-circuit instead of retrying the load.
-    fn disabled_sentinel() -> Self {
-        Macro {
-            vm: None,
-            disabled: true,
-        }
-    }
-
-    /// Unwrap the VM handle. Only valid when `!self.disabled` — `MacroContext::call`
-    /// returns early on `disabled` before any `vm()` access.
-    #[inline]
-    pub(crate) fn vm(&self) -> *mut VirtualMachine {
-        debug_assert!(!self.disabled);
-        // SAFETY-adjacent: `Some` for every non-disabled Macro; see struct comment.
-        self.vm
-            .expect("Macro.vm accessed on disabled sentinel")
-            .as_ptr()
-    }
-
-    pub(crate) fn init(
-        input_specifier: &[u8],
-        log: &mut Log,
-        env: *mut DotEnvLoader,
-        transform_options: &TransformOptions,
-        function_name: &[u8],
-        specifier: &[u8],
-        hash: i32,
-    ) -> crate::Result<Macro> {
-        let (vm, is_new_vm): (*mut VirtualMachine, bool) = if VirtualMachine::is_loaded() {
-            (VirtualMachine::get_mut_ptr(), false)
-        } else {
-            let mut transform_options = transform_options.clone();
-            // Build-only flags about the output bundle. The macro module's own
-            // imports must still resolve.
-            transform_options.external = Vec::new();
-            transform_options.packages = None;
-
-            // JSC needs to be initialized if building from CLI
-            jsc::initialize(jsc::InitializeOptions::default());
-
-            // `env` is shared by every parse thread, and this VM's transpiler loads `.env` files
-            // into its loader, so give the VM its own copy.
-            // SAFETY: `env` is the build's loader. It outlives the build and nothing writes to
-            // it while parse tasks run.
-            let owned_env_loader = match unsafe { env.as_ref() } {
-                Some(env) => Some(Box::new(env.clone_loaded()?)),
-                None => None,
-            };
-
-            let _vm = VirtualMachine::init(VirtualMachineInitOptions {
-                transform_options,
-                log: Some(NonNull::from(&mut *log)),
-                owned_env_loader,
-                is_main_thread: false,
-                ..Default::default()
-            })?;
-            (_vm, true)
         };
+        // The caller may exit as soon as it has the answer.
+        vm.drain_microtasks();
+        Output::flush();
+        let _ = self.answer.send(answer);
+    }
 
-        // Covers `configure_defines` (new-VM path) and `load_macro_entry_point`
-        // (which runs the macro module's top-level JS via `wait_for_promise`) so
-        // a top-level `Bun.Transpiler#transformSync` doesn't see
-        // `macro_guard_depth == 0` and free the printer mid-init. Drops on every
-        // exit (success, `?`, Rejected) so depth/state can't leak; the caller's
-        // own `MacroModeGuard` re-enables for the actual macro call.
-        let _init_guard = MacroModeGuard::new(vm);
-        // SAFETY: `vm` is the per-thread VM; uniquely accessed here.
-        unsafe { (*(*vm).event_loop()).ensure_waker() };
-        if is_new_vm {
-            // SAFETY: `vm` is the freshly-allocated per-thread VM.
-            unsafe { (*vm).transpiler.configure_defines()? };
+    fn advance(&mut self, vm: &'static VirtualMachine) -> Result<Vec<Node>, Interruption> {
+        let settled = self.awaited.as_ref().map(Strong::get);
+        if let Some(conversion) = &mut self.conversion {
+            return conversion.run(vm, settled.expect("it waited"));
         }
-
-        // SAFETY: `vm` is the per-thread VM; uniquely accessed here.
-        let loaded_result = unsafe {
-            (*vm).load_macro_entry_point(input_specifier, function_name, specifier, hash)
-        }?;
-
-        // SAFETY: `loaded_result` is a live heap-allocated `JSInternalPromise`
-        // returned by `loadAndEvaluateModule`; `jsc_vm` is the live JSC VM.
-        let unwrapped = unsafe {
-            (*loaded_result).unwrap(&*(*vm).jsc_vm, jsc::PromiseUnwrapMode::LeaveUnhandled)
+        let Some(function) = self.load(vm, settled)? else {
+            return Ok(vec![Node::Caller]);
         };
-        if let jsc::PromiseResult::Rejected(result) = unwrapped {
-            // SAFETY: `vm.global` is the live per-thread global; `loaded_result`
-            // is a live promise cell.
-            unsafe {
-                (*vm).run_with_api_lock(|| {
-                    (*vm).unhandled_rejection(&*(*vm).global, result, (*loaded_result).to_js());
-                });
-            }
-            return Err(crate::Error::MacroLoadError);
+        if bun_core::env::IS_DEBUG {
+            bun_core::prettyln!(
+                "<r><d>[macro]<r> call <d><b>{}<r>",
+                bstr::BStr::new(self.function_name)
+            );
         }
-
-        Ok(Macro {
-            vm: NonNull::new(vm),
-            disabled: false,
-        })
-    }
-}
-
-// ══════════════════════════════════════════════════════════════════════════
-// Runner / Run
-// ══════════════════════════════════════════════════════════════════════════
-
-struct Runner;
-
-mod visit_map {
-    use super::*;
-    use bun_collections::hash_map::GetOrPutResult;
-
-    /// Keyed by cell address. `roots` keeps every key alive so the GC can't reuse an address.
-    pub(crate) struct VisitMap<'a> {
-        exprs: HashMap<JSValue, Expr>,
-        roots: &'a mut MarkedArgumentBuffer,
-    }
-
-    impl<'a> VisitMap<'a> {
-        pub(crate) fn new(roots: &'a mut MarkedArgumentBuffer) -> Self {
-            Self {
-                exprs: HashMap::default(),
-                roots,
-            }
-        }
-
-        pub(crate) fn get(&self, value: JSValue) -> Option<&Expr> {
-            self.exprs.get(&value)
-        }
-
-        pub(crate) fn get_or_put(
-            &mut self,
-            value: JSValue,
-        ) -> Result<GetOrPutResult<'_, Expr>, bun_alloc::AllocError> {
-            let entry = self.exprs.get_or_put(value)?;
-            if !entry.found_existing {
-                self.roots.append(value);
-            }
-            Ok(entry)
-        }
-
-        pub(crate) fn insert(&mut self, value: JSValue, expr: Expr) {
-            if self.exprs.insert(value, expr).is_none() {
-                self.roots.append(value);
-            }
-        }
-    }
-}
-use visit_map::VisitMap;
-
-thread_local! {
-    static EXCEPTION_HOLDER: Cell<bool> = const { Cell::new(false) };
-}
-
-#[derive(thiserror::Error, Debug, strum::IntoStaticStr)]
-pub enum MacroError {
-    #[error("MacroFailed")]
-    MacroFailed,
-    #[error("OutOfMemory")]
-    OutOfMemory,
-    #[error(transparent)]
-    ToJs(#[from] ToJSError),
-    // `JsError` does not impl `std::error::Error` in the stub surface,
-    // so `#[error(transparent)]` / `#[from]` (which generates a `source()` requiring
-    // `Error`) are unavailable; format via Debug + manual `From` instead.
-    #[error("{0:?}")]
-    Js(JsError),
-}
-
-impl From<JsError> for MacroError {
-    fn from(e: JsError) -> Self {
-        MacroError::Js(e)
-    }
-}
-
-bun_core::oom_from_alloc!(MacroError);
-
-impl From<MacroError> for Error {
-    fn from(e: MacroError) -> Self {
-        match e {
-            MacroError::MacroFailed => crate::Error::MacroFailed,
-            MacroError::OutOfMemory => crate::Error::Alloc(bun_alloc::AllocError),
-            MacroError::ToJs(e) => e.into(),
-            MacroError::Js(JsError::OutOfMemory) => crate::Error::Alloc(bun_alloc::AllocError),
-            MacroError::Js(JsError::Thrown | JsError::Terminated) => crate::Error::JSError,
-        }
-    }
-}
-
-pub(crate) struct Run<'a> {
-    pub(crate) caller: Expr,
-    pub(crate) macro_: &'a Macro,
-    pub(crate) global: &'a JSGlobalObject,
-    // The AST uses arena-owned slices (`EString::init` lifetime-erases its borrow), so
-    // `coerce` needs a bump arena to back property keys / UTF-16 string data /
-    // `from_blob` JSON sub-parsing. The arena is *borrowed* from
-    // `MacroContext` (stored long-term in the `Transpiler`) so the slices
-    // outlive `run_async` — the returned `Expr` is spliced into the AST and
-    // printed long after this frame returns.
-    pub(crate) bump: &'a bun_alloc::Arena,
-    pub(crate) log: &'a mut Log,
-    pub(crate) source: &'a Source<'a>,
-    pub(crate) visited: VisitMap<'a>,
-    pub(crate) is_top_level: bool,
-    pub(crate) stack_check: bun_core::StackCheck,
-}
-
-impl<'a> Run<'a> {
-    pub(crate) fn run_async(
-        macro_: &Macro,
-        log: &mut Log,
-        bump: &bun_alloc::Arena,
-        caller: Expr,
-        args: &[JSValue],
-        source: &Source,
-        id: i32,
-    ) -> Result<Expr, MacroError> {
-        let _ = macro_.vm();
-        let vm = VirtualMachine::get();
-        let Some(&macro_callback) = vm.macros.get(&id) else {
-            return Ok(caller);
-        };
 
         let global = vm.global();
-        let result = vm.run_with_api_lock(|| {
-            macro_callback
-                .call(global, JSValue::ZERO, args)
-                .unwrap_or_else(|_| global.try_take_exception().unwrap_or_default())
-        });
-
-        MarkedArgumentBuffer::new(|roots| {
-            let mut runner = Run {
-                caller,
-                macro_,
-                global: VirtualMachine::get().global(),
-                bump,
-                log,
-                source,
-                visited: VisitMap::new(roots),
-                is_top_level: false,
-                stack_check: bun_core::StackCheck::init(),
-            };
-
-            runner.run(result)
-        })
+        let mut args = Vec::with_capacity(self.args.len() + 1);
+        for arg in self.args {
+            let value = arg.to_js(global).map_err(|err| match err {
+                ToJSError::JSError => Interruption::Threw(JsError::Thrown),
+                err => Error::from(err).into(),
+            })?;
+            args.push(Strong::create(value, global));
+        }
+        if let Some(bytes) = self.last_argument {
+            let value = bun_removable_features::removable_body_behind_value!(StructuredClone, {
+                JSValue::deserialize(bytes, global)
+            })?;
+            args.push(Strong::create(value, global));
+        }
+        let args_values: Vec<JSValue> = args.iter().map(Strong::get).collect();
+        let result = function.call(global, JSValue::ZERO, &args_values)?;
+        self.conversion.get_or_insert_default().run(vm, result)
     }
 
-    pub(crate) fn run(&mut self, value: JSValue) -> Result<Expr, MacroError> {
-        use ConsoleObject::formatter::Tag as T;
-        if !self.stack_check.is_safe_to_recurse() {
-            self.log.add_error(
-                Some(self.source),
-                self.caller.loc,
-                b"The value returned by this macro is nested too deeply",
-            );
-            return Err(MacroError::MacroFailed);
-        }
-        // `Tag::get` returns `TagResult { tag: TagPayload, .. }`;
-        // collapse the payload to its discriminant via `.tag()`.
-        match T::get(value, self.global)?.tag.tag() {
-            T::Error => self.coerce(T::Error, value),
-            T::Undefined => self.coerce(T::Undefined, value),
-            T::Null => self.coerce(T::Null, value),
-            T::Private => self.coerce(T::Private, value),
-            T::Boolean => self.coerce(T::Boolean, value),
-            T::Array => self.coerce(T::Array, value),
-            T::Object => self.coerce(T::Object, value),
-            T::ToJSON | T::JSON => self.coerce(T::JSON, value),
-            T::Integer => self.coerce(T::Integer, value),
-            T::Double => self.coerce(T::Double, value),
-            T::String => self.coerce(T::String, value),
-            T::Promise => self.coerce(T::Promise, value),
-            _ => {
-                let name = value.get_class_info_name().unwrap_or(b"unknown");
+    fn load(
+        &self,
+        vm: &VirtualMachine,
+        settled: Option<JSValue>,
+    ) -> Result<Option<JSValue>, Interruption> {
+        let mut specifier = [0u8; 64];
+        let mut specifier_len: u32 = 0;
+        let (path, name) = (self.path, self.function_name);
+        let id = MacroEntryPoint::generate_id(path, name, &mut specifier, &mut specifier_len);
+        let registered = || vm.macros.get().get(&id).map(Strong::get);
 
-                self.log.add_error_fmt(
-                    Some(self.source),
-                    self.caller.loc,
-                    // `JSType` derives `Debug` (not `IntoStaticStr`).
-                    format_args!(
-                        "cannot coerce {} ({:?}) to Bun's AST. Please return a simpler type",
-                        bstr::BStr::new(name),
-                        value.js_type(),
-                    ),
-                );
-                Err(MacroError::MacroFailed)
+        let Some(settled) = settled else {
+            if let Some(function) = registered() {
+                return Ok(Some(function));
             }
+            let specifier = &specifier[..specifier_len as usize];
+            return Err(match vm.load_macro_entry_point(path, name, specifier, id) {
+                Ok(promise) => Interruption::Pending(promise.to_js()),
+                Err(jsc::CrateError::JSError) => Interruption::Threw(JsError::Thrown),
+                Err(err) => Error::from(err).into(),
+            });
+        };
+        let promise = settled.as_any_promise().expect("a promise");
+        if promise.status() == Status::Rejected {
+            vm.unhandled_rejection(vm.global(), promise.result(vm.jsc_vm()), settled);
+            return Err(Error::MacroLoadError.into());
         }
+        Ok(registered())
     }
+}
 
-    // Runtime `tag` param — every call site in `run` already matches once.
-    pub(crate) fn coerce(
+/// `JSValue` to [`Node`]s. It stops at a pending promise and goes on from there.
+#[derive(Default)]
+struct Conversion {
+    nodes: Vec<Node>,
+    /// Keyed by cell address. `roots` keeps every key alive so the GC can't reuse an address.
+    visited: HashMap<JSValue, usize>,
+    roots: Vec<Strong>,
+    /// The cells that the next node stands for.
+    next_cells: Vec<Strong>,
+    open: Vec<Container>,
+}
+
+enum Container {
+    Array {
+        node: usize,
+        items: JSArrayIterator<'static>,
+    },
+    Object {
+        node: usize,
+        properties: JSPropertyIterator<'static>,
+        key: Vec<u8>,
+    },
+}
+
+impl Conversion {
+    const MAX_DEPTH: usize = 1 << 13;
+
+    fn run(
         &mut self,
-        tag: ConsoleObject::formatter::Tag,
-        value: JSValue,
-    ) -> Result<Expr, MacroError> {
-        use ConsoleObject::formatter::Tag as T;
-        match tag {
-            T::Error => {
-                // SAFETY: `vm()` is the per-thread VM; uniquely accessed here.
-                let _ =
-                    unsafe { (*self.macro_.vm()).uncaught_exception(self.global, value, false) };
-                return Ok(self.caller);
+        vm: &'static VirtualMachine,
+        mut value: JSValue,
+    ) -> Result<Vec<Node>, Interruption> {
+        loop {
+            if let Some(inner) = self.visit(vm, value)? {
+                value = inner;
+                continue;
             }
-            T::Undefined => {
-                if self.is_top_level {
-                    return Ok(self.caller);
-                } else {
-                    return Ok(Expr::init(E::Undefined {}, self.caller.loc));
-                }
-            }
-            T::Null => return Ok(Expr::init(E::Null {}, self.caller.loc)),
-            T::Private => {
-                self.is_top_level = false;
-
-                let mut blob_: Option<*const WebCore::Blob> = None;
-
-                if value.js_type() == jsc::JSType::DOMWrapper {
-                    // LAYERING: `Response`/`Request` (and their `BodyMixin::
-                    // get_blob_without_call_frame`) live in `bun_runtime::
-                    // webcore`, which depends on this crate. The downcast +
-                    // body-extract is dispatched through `RuntimeHooks` (the
-                    // established §Dispatch cycle-break) so the data shapes
-                    // stay in the high tier.
-                    let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-                    if let Some(body_blob) = (hooks.body_mixin_get_blob)(value, self.global)? {
-                        return self.run(body_blob);
-                    } else if let Some(resp) = value.as_::<WebCore::Blob>() {
-                        blob_ = Some(resp);
-                    } else if value.as_::<ResolveMessage>().is_some()
-                        || value.as_::<BuildMessage>().is_some()
-                    {
-                        // SAFETY: `vm()` is the per-thread VM; uniquely accessed here.
-                        let _ = unsafe {
-                            (*self.macro_.vm()).uncaught_exception(self.global, value, false)
-                        };
-                        return Err(MacroError::MacroFailed);
-                    }
-                }
-
-                if let Some(blob) = blob_ {
-                    // SAFETY: `blob` (a JS cell) is pinned for the call; the
-                    // shared-view/content-type slices borrow its store.
-                    let (bytes, ct) =
-                        unsafe { ((*blob).shared_view(), (*blob).content_type_slice()) };
-                    return expr_from_blob(bytes, self.bump, ct, self.log, self.caller.loc)
-                        .map_err(|_| MacroError::MacroFailed);
-                }
-
-                return Ok(Expr::init(E::EString::EMPTY, self.caller.loc));
-            }
-
-            T::Boolean => {
-                return Ok(Expr {
-                    data: ExprData::EBoolean(E::Boolean {
-                        value: value.to_boolean(),
+            value = loop {
+                let next = match self.open.last_mut() {
+                    None => return Ok(core::mem::take(&mut self.nodes)),
+                    Some(Container::Array { items, .. }) => items.next()?,
+                    Some(Container::Object {
+                        properties, key, ..
+                    }) => properties.next()?.map(|(name, value)| {
+                        *key = name.to_owned_slice();
+                        value
                     }),
-                    loc: self.caller.loc,
-                });
-            }
-            T::Array => {
-                self.is_top_level = false;
-
-                let _entry = self.visited.get_or_put(value).expect("unreachable");
-                if _entry.found_existing {
-                    return Ok(*_entry.value_ptr);
+                };
+                match next {
+                    Some(value) => break value,
+                    None => drop(self.open.pop()),
                 }
+            };
+        }
+    }
 
-                let mut iter = JSArrayIterator::init(value, self.global)?;
+    /// Returns the value to visit in place of `value`, if it wraps one.
+    fn visit(
+        &mut self,
+        vm: &'static VirtualMachine,
+        value: JSValue,
+    ) -> Result<Option<JSValue>, Interruption> {
+        let global = vm.global();
+        if self.open.len() + self.next_cells.len() > Self::MAX_DEPTH {
+            return Err(
+                String::from("The value returned by this macro is nested too deeply").into(),
+            );
+        }
+        if let Some(&node) = self.visited.get(&value) {
+            self.attach(node);
+            return Ok(None);
+        }
 
-                // Process all array items
-                let mut array = ExprNodeList::init_capacity(iter.len as usize);
-                // (errdefer free deleted — drops on `?`)
-                let expr = Expr::init(
-                    E::Array {
-                        items: bun_alloc::AstAlloc::vec(),
-                        was_originally_macro: true,
-                        ..Default::default()
-                    },
-                    self.caller.loc,
-                );
-                *_entry.value_ptr = expr;
-                let mut i: usize = 0;
-                while let Some(item) = iter.next()? {
-                    let elem = self.run(item)?;
-                    if elem.is_missing() {
-                        continue;
+        let node = match Tag::get(value, global)?.tag.tag() {
+            Tag::Error => {
+                let _ = vm.uncaught_exception(global, value, false);
+                return Err(Error::MacroFailed.into());
+            }
+            Tag::Undefined => Node::Undefined,
+            Tag::Null => Node::Null,
+            Tag::Boolean => Node::Boolean(value.to_boolean()),
+            Tag::Integer | Tag::Double => Node::Number(value.as_number()),
+            Tag::String => {
+                let string = value.to_bun_string(global)?;
+                // JS-sourced WTF strings are never UTF-8-tagged.
+                Node::String(if string.is_utf16() {
+                    string.utf16().to_vec()
+                } else {
+                    string.latin1().iter().map(|&b| u16::from(b)).collect()
+                })
+            }
+            Tag::Private if value.js_type() == jsc::JSType::DOMWrapper => {
+                let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+                if let Some(body_blob) = (hooks.body_mixin_get_blob)(value, global)? {
+                    return Ok(Some(body_blob));
+                } else if let Some(blob) = value.as_class_ref::<WebCore::Blob>() {
+                    Node::Blob {
+                        bytes: blob.shared_view().to_vec(),
+                        content_type: blob.content_type_slice().to_vec(),
                     }
-                    VecExt::append(&mut array, elem);
-                    i += 1;
+                } else if value.is::<ResolveMessage>() || value.is::<BuildMessage>() {
+                    let _ = vm.uncaught_exception(global, value, false);
+                    return Err(Error::MacroFailed.into());
+                } else {
+                    Node::String(Vec::new())
                 }
-
-                // reshaped for borrowck — `Expr.data.e_array` is a
-                // `StoreRef` (raw arena ptr) so re-borrow it after the `run`
-                // recursion releases `self`.
-                if let ExprData::EArray(mut e_array) = expr.data {
-                    e_array.items = array;
-                    e_array.items.truncate(i);
-                }
-                return Ok(expr);
             }
-            // TODO: optimize this
-            T::Object => {
-                self.is_top_level = false;
-                let _entry = self.visited.get_or_put(value).expect("unreachable");
-                if _entry.found_existing {
-                    return Ok(*_entry.value_ptr);
+            Tag::Private => Node::String(Vec::new()),
+            Tag::Array => {
+                let items = JSArrayIterator::init(value, global)?;
+                self.next_cells.push(Strong::create(value, global));
+                let node = self.add(Node::Array(Vec::new()));
+                self.open.push(Container::Array { node, items });
+                return Ok(None);
+            }
+            Tag::Object => {
+                let object = value.get_object().expect("unreachable");
+                // SAFETY: `roots` keeps it for as long as `self`, which owns the iterator.
+                let object = unsafe { bun_ptr::detach_lifetime_ref(object) };
+                let options = JSPropertyIteratorOptions::new(false, true);
+                let properties = JSPropertyIterator::init(global, object, options)?;
+                self.next_cells.push(Strong::create(value, global));
+                let node = self.add(Node::Object(Vec::new()));
+                self.open.push(Container::Object {
+                    node,
+                    properties,
+                    key: Vec::new(),
+                });
+                return Ok(None);
+            }
+            Tag::Promise => {
+                let promise = value.as_any_promise().expect("Unexpected promise type");
+                if promise.status() == Status::Pending {
+                    return Err(Interruption::Pending(value));
                 }
+                let result = promise.result(vm.jsc_vm());
+                if promise.status() == Status::Rejected
+                    || result.is_error()
+                    || result.is_aggregate_error(global)
+                    || result.is_exception(global.vm())
+                {
+                    promise.set_handled(vm.jsc_vm());
+                    vm.unhandled_rejection(global, result, value);
+                    return Err(Error::MacroFailed.into());
+                }
+                self.next_cells.push(Strong::create(value, global));
+                return Ok(Some(result));
+            }
+            Tag::ToJSON | Tag::JSON => {
+                return Err(format!(
+                    "A macro cannot return a {:?}: return a simpler value, such as a string, number, array or plain object",
+                    value.js_type(),
+                )
+                .into());
+            }
+            _ => {
+                return Err(format!(
+                    "A macro cannot return a {} ({:?}): return a simpler value, such as a string, number, array or plain object",
+                    bstr::BStr::new(value.get_class_info_name().unwrap_or(b"unknown")),
+                    value.js_type(),
+                )
+                .into());
+            }
+        };
+        self.add(node);
+        Ok(None)
+    }
 
-                // Reserve a placeholder to break cycles.
-                let expr = Expr::init(
-                    E::Object {
-                        properties: bun_alloc::AstAlloc::vec(),
-                        was_originally_macro: true,
-                        ..Default::default()
-                    },
-                    self.caller.loc,
-                );
-                *_entry.value_ptr = expr;
+    fn add(&mut self, node: Node) -> usize {
+        self.nodes.push(node);
+        self.attach(self.nodes.len() - 1);
+        self.nodes.len() - 1
+    }
 
-                // SAFETY: tag ensures `value` is an object.
-                let obj = value.get_object().expect("unreachable");
-                // SAFETY: `obj` is a live JSC heap cell; `'a` is bounded by the
-                // surrounding stack frame.
-                let obj_ref = unsafe { &*obj };
-                let object_iter = JSPropertyIterator::init(
-                    self.global,
-                    obj_ref,
-                    JSPropertyIteratorOptions::new(false, true),
-                )?;
-                // `object_iter` dropped at scope exit (was `defer object_iter.deinit()`)
+    fn attach(&mut self, node: usize) {
+        for cell in self.next_cells.drain(..) {
+            self.visited.insert(cell.get(), node);
+            self.roots.push(cell);
+        }
+        let (parent, key) = match self.open.last_mut() {
+            None => return,
+            Some(Container::Array { node, .. }) => (*node, Vec::new()),
+            Some(Container::Object { node, key, .. }) => (*node, core::mem::take(key)),
+        };
+        match &mut self.nodes[parent] {
+            Node::Array(items) => items.push(node),
+            Node::Object(properties) => properties.push((key, node)),
+            _ => unreachable!(),
+        }
+    }
+}
 
-                // Build properties list
-                let mut properties = G::PropertyList::init_capacity(object_iter.len);
-                // (errdefer clearAndFree deleted — drops on `?`)
+/// Containers are filled once every node has its `Expr`, because they can form cycles.
+fn expr_from_nodes(
+    nodes: &[Node],
+    bump: &bun_alloc::Arena,
+    log: &mut Log,
+    caller: Expr,
+) -> crate::Result<Expr> {
+    let loc = caller.loc;
+    let mut exprs = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        exprs.push(match node {
+            Node::Caller => caller,
+            Node::Undefined => Expr::init(E::Undefined {}, loc),
+            Node::Null => Expr::init(E::Null {}, loc),
+            &Node::Boolean(value) => Expr::init(E::Boolean { value }, loc),
+            &Node::Number(value) => Expr::init(E::Number::new(value), loc),
+            // As UTF-16, the printer escapes it correctly.
+            Node::String(text) => {
+                Expr::init(E::EString::init_utf16(bump.alloc_slice_copy(text)), loc)
+            }
+            Node::Array(_) => Expr::init(
+                E::Array {
+                    items: bun_alloc::AstAlloc::vec(),
+                    was_originally_macro: true,
+                    ..Default::default()
+                },
+                loc,
+            ),
+            Node::Object(_) => Expr::init(
+                E::Object {
+                    properties: bun_alloc::AstAlloc::vec(),
+                    was_originally_macro: true,
+                    ..Default::default()
+                },
+                loc,
+            ),
+            Node::Blob {
+                bytes,
+                content_type,
+            } => expr_from_blob(bytes, bump, content_type, log, loc)
+                .map_err(|_| Error::MacroFailed)?,
+        });
+    }
 
-                while let Some((prop, prop_value)) = object_iter.next()? {
-                    let object_value = self.run(prop_value)?;
-
-                    // `EString::init` lifetime-erases its borrow
-                    // (arena-owned per the parser's `Str` convention). Copy the
-                    // key into the `MacroContext` bump arena so it outlives the
-                    // temporary `to_owned_slice()` Vec and the returned `Expr`.
-                    let key_bytes: &[u8] = self.bump.alloc_slice_copy(&prop.to_owned_slice());
-                    let key = Expr::init(E::EString::init(key_bytes), self.caller.loc);
+    for (node, expr) in nodes.iter().zip(&exprs) {
+        match (node, expr.data) {
+            (Node::Array(items), ExprData::EArray(mut array)) => {
+                array.items = ExprNodeList::init_capacity(items.len());
+                for &item in items {
+                    VecExt::append(&mut array.items, exprs[item]);
+                }
+            }
+            (Node::Object(properties), ExprData::EObject(mut object)) => {
+                object.properties = G::PropertyList::init_capacity(properties.len());
+                for (key, value) in properties {
+                    let key = Expr::init(E::EString::init(bump.alloc_slice_copy(key)), loc);
                     VecExt::append(
-                        &mut properties,
+                        &mut object.properties,
                         G::Property {
                             flags: E::own_key_property_flags(&key),
                             key: Some(key),
-                            value: Some(object_value),
+                            value: Some(exprs[*value]),
                             ..Default::default()
                         },
                     );
                 }
-
-                if let ExprData::EObject(mut e_object) = expr.data {
-                    e_object.properties = properties;
-                }
-
-                return Ok(expr);
-            }
-
-            T::JSON => {
-                self.is_top_level = false;
-            }
-
-            T::Integer => {
-                return Ok(Expr::init(
-                    E::Number::new(value.to_int32() as f64),
-                    self.caller.loc,
-                ));
-            }
-            T::Double => {
-                return Ok(Expr::init(
-                    E::Number::new(value.as_number()),
-                    self.caller.loc,
-                ));
-            }
-            T::String => {
-                let bun_str = value.to_bun_string(self.global)?;
-
-                // encode into utf16 so the printer escapes the string correctly
-                // UTF-16 → memcpy, Latin-1 → byte-widen. JS-sourced WTF
-                // strings are never UTF-8-tagged, so two arms suffice.
-                let utf16_bytes: Vec<u16> = if bun_str.is_utf16() {
-                    bun_str.utf16().to_vec()
-                } else {
-                    bun_str.latin1().iter().map(|&b| b as u16).collect()
-                };
-                // `E::EString::init_utf16` lifetime-erases the slice
-                // (arena-owned per the parser's `Str` convention). Copy into
-                // the `MacroContext` bump arena.
-                let arena_slice: &[u16] = self.bump.alloc_slice_copy(&utf16_bytes);
-                return Ok(Expr::init(
-                    E::EString::init_utf16(arena_slice),
-                    self.caller.loc,
-                ));
-            }
-            T::Promise => {
-                if let Some(cached) = self.visited.get(value) {
-                    return Ok(*cached);
-                }
-
-                let promise = value.as_any_promise().expect("Unexpected promise type");
-
-                let _ = self.macro_.vm();
-                let vm = VirtualMachine::get();
-                // The VM stopped before the macro's promise settled: throw its termination and unwind.
-                vm.as_mut()
-                    .wait_for_promise(promise)
-                    .map_err(|stopped| MacroError::Js(stopped.throw(self.global)))?;
-
-                let promise_result = promise.result(vm.jsc_vm());
-                let rejected = promise.status() == jsc::js_promise::Status::Rejected;
-
-                if promise_result.is_undefined() && self.is_top_level {
-                    self.is_top_level = false;
-                    return Ok(self.caller);
-                }
-
-                if rejected
-                    || promise_result.is_error()
-                    || promise_result.is_aggregate_error(self.global)
-                    // `JSGlobalObject::vm()` returns `&VM`;
-                    // `is_exception` takes `*mut VM` (FFI passthrough). The
-                    // C++ side never writes through it.
-                    || promise_result
-                        .is_exception(std::ptr::from_ref::<jsc::VM>(self.global.vm()).cast_mut())
-                {
-                    vm.as_mut().unhandled_rejection(
-                        self.global,
-                        promise_result,
-                        promise.as_value(),
-                    );
-                    return Err(MacroError::MacroFailed);
-                }
-                self.is_top_level = false;
-                let result = self.run(promise_result)?;
-
-                self.visited.insert(value, result);
-                return Ok(result);
             }
             _ => {}
         }
-
-        self.log.add_error_fmt(
-            Some(self.source),
-            self.caller.loc,
-            // `JSType` derives `Debug` (not `IntoStaticStr`).
-            format_args!(
-                "cannot coerce {:?} to Bun's AST. Please return a simpler type",
-                value.js_type(),
-            ),
-        );
-        Err(MacroError::MacroFailed)
     }
-}
-
-impl Runner {
-    fn run(
-        macro_: &Macro,
-        log: &mut Log,
-        bump: &bun_alloc::Arena,
-        function_name: &[u8],
-        caller: Expr,
-        source: &Source,
-        id: i32,
-        javascript_object: JSValue,
-    ) -> Result<Expr, MacroError> {
-        if bun_core::env::IS_DEBUG {
-            bun_core::prettyln!(
-                "<r><d>[macro]<r> call <d><b>{}<r>",
-                bstr::BStr::new(function_name)
-            );
-        }
-
-        // The exception holder is never read in this body (legacy from an earlier
-        // exception-reporting path); a thread-local sentinel suffices.
-        EXCEPTION_HOLDER.with(|h| h.set(true));
-
-        // An RAII guard *owns* the
-        // `Vec<JSValue>` + processed count. All mutation goes through the
-        // guard's fields so there is no aliasing of a raw pointer with later
-        // direct writes (the previous `*mut Vec` capture popped its
-        // Stacked-Borrows tag on reassignment).
-        struct JsArgs {
-            args: Vec<JSValue>,
-            processed_len: usize,
-            has_js_object: bool,
-        }
-        impl Drop for JsArgs {
-            fn drop(&mut self) {
-                let n = self
-                    .processed_len
-                    .saturating_sub(usize::from(self.has_js_object));
-                for arg in &self.args[0..n] {
-                    arg.unprotect();
-                }
-                // `allocator.free(js_args)` — Vec drops with `self`.
-            }
-        }
-        let mut js_args = JsArgs {
-            args: Vec::new(),
-            processed_len: 0,
-            has_js_object: javascript_object != JSValue::ZERO,
-        };
-
-        // SAFETY: `Runner::run` is only reached via `MacroContext::call` after
-        // `VirtualMachine::is_loaded()` / `Macro::init` guarantee a live VM.
-        let global_object = VirtualMachine::get().global();
-
-        match &caller.data {
-            ExprData::ECall(call) => {
-                let call_args: &[Expr] = call.args.slice();
-                js_args.args = vec![
-                    JSValue::ZERO;
-                    call_args.len()
-                        + usize::from(javascript_object != JSValue::ZERO)
-                ];
-                js_args.processed_len = js_args.args.len();
-
-                for (i, in_) in call_args.iter().enumerate() {
-                    let value = match in_.to_js(global_object) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            // Keeping a separate variable instead of modifying js_args.len
-                            // due to allocator.free call in defer
-                            js_args.processed_len = i;
-                            return Err(e.into());
-                        }
-                    };
-                    value.protect();
-                    js_args.args[i] = value;
-                }
-            }
-            ExprData::ETemplate(_) => {
-                log.add_error_fmt(
-                    Some(source),
-                    caller.loc,
-                    format_args!("template literal macro invocations are not supported"),
-                );
-                return Err(MacroError::MacroFailed);
-            }
-            _ => {
-                panic!("Unexpected caller type");
-            }
-        }
-
-        if javascript_object != JSValue::ZERO {
-            if js_args.args.is_empty() {
-                js_args.args = vec![JSValue::ZERO; 1];
-            }
-            let last = js_args.args.len() - 1;
-            js_args.args[last] = javascript_object;
-        }
-
-        // The `extern "C" fn()` trampoline (no userdata) reaches the call args +
-        // result through a threadlocal `*mut c_void` pointing at a stack `CallData`
-        // — `CallArgs` is a tuple of borrowed refs that cannot live in a `thread_local!`.
-        thread_local! {
-            static CALL_STATE: Cell<*mut c_void> = const { Cell::new(core::ptr::null_mut()) };
-        }
-
-        struct CallData<'c> {
-            macro_: &'c Macro,
-            log: &'c mut Log,
-            bump: &'c bun_alloc::Arena,
-            caller: Expr,
-            js_args: &'c [JSValue],
-            source: &'c Source<'c>,
-            id: i32,
-            result: Result<Expr, MacroError>,
-        }
-
-        extern "C" fn call() {
-            CALL_STATE.with(|s| {
-                // SAFETY: set immediately before Bun__startMacro below; cleared after.
-                let state = unsafe { &mut *s.get().cast::<CallData<'_>>() };
-                state.result = Run::run_async(
-                    state.macro_,
-                    state.log,
-                    state.bump,
-                    state.caller,
-                    state.js_args,
-                    state.source,
-                    state.id,
-                );
-            });
-        }
-
-        let mut data = CallData {
-            macro_,
-            log,
-            bump,
-            caller,
-            js_args: &js_args.args,
-            source,
-            id,
-            result: Err(MacroError::MacroFailed),
-        };
-
-        jsc::mark_binding();
-        CALL_STATE.with(|s| s.set((&raw mut data).cast::<c_void>()));
-        // SAFETY: `call` only reads CALL_STATE which we just set. The raw
-        // `vm.global: *JSGlobalObject` field is read via raw-ptr field access
-        // (NOT the `&`-returning `.global()` accessor) so the `*mut` provenance
-        // is preserved across FFI.
-        unsafe {
-            Bun__startMacro(
-                call as *const c_void,
-                VirtualMachine::get().as_mut().global.cast::<c_void>(),
-            );
-        }
-        CALL_STATE.with(|s| s.set(core::ptr::null_mut()));
-        data.result
-    }
-}
-
-unsafe extern "C" {
-    fn Bun__startMacro(function: *const c_void, global: *mut c_void);
+    Ok(exprs[0])
 }
 
 /// Lives here, not on `bun_ast::Expr`, because it parses JSON via `bun_parsers`
 /// — `bun_ast` is a
-/// leaf below both. Only call site is the macro `Response`/`Blob` arm above.
+/// leaf below both.
 fn expr_from_blob(
     bytes: &[u8],
     bump: &bun_alloc::Arena,
     content_type: &[u8],
     log: &mut Log,
-    loc: bun_ast::Loc,
+    loc: Loc,
 ) -> crate::Result<Expr> {
     use bun_ast::{E, ExprData, StoreStr as Str};
 
@@ -1136,8 +757,7 @@ fn expr_from_blob(
     let is_json = essence.ends_with(b"/json") || essence.ends_with(b"+json");
 
     if is_json {
-        let source = &Source::init_path_string(b"fetch.json", bytes);
-        let mut out_expr: Expr = match bun_parsers::json::parse_for_macro(source, log, bump) {
+        let mut out_expr: Expr = match bun_parsers::json::parse_for_macro(bytes, log, bump) {
             Ok(e) => e,
             Err(_) => return Err(crate::Error::MacroFailed),
         };

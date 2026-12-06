@@ -15,7 +15,7 @@ pub struct WorkPool;
 /// contract so call sites need only assert "scheduled via this field".
 pub trait IntrusiveWorkTask: bun_core::IntrusiveField<Task> {
     /// Safe accessor for the intrusive `task: Task` field
-    /// (`&mut self.task`); [`WorkPool::schedule_owned`] uses this to install
+    /// (`&mut self.task`); [`Batch::from_owned`] uses this to install
     /// the callback without raw byte-offset arithmetic.
     #[inline]
     fn task_mut(&mut self) -> &mut Task {
@@ -37,8 +37,7 @@ pub trait IntrusiveWorkTask: bun_core::IntrusiveField<Task> {
 // The only impl: `OwnedTask::__callback` trusts `from_task_ptr`, so no type may override it.
 impl<T: bun_core::IntrusiveField<Task>> IntrusiveWorkTask for T {}
 
-/// An [`IntrusiveWorkTask`] that the [`WorkPool`] takes ownership of by value
-/// (`Box<Self>`). [`WorkPool::schedule_owned`] performs the `Box` →
+/// An [`IntrusiveWorkTask`] that a [`ThreadPool`] owns. [`Batch::from_owned`] performs the `Box` →
 /// raw-pointer hand-off and [`__callback`](OwnedTask::__callback) recovers
 /// `Box<Self>` via [`IntrusiveWorkTask::from_task_ptr`], so call sites never
 /// touch `Box::into_raw`/`from_raw` directly.
@@ -57,7 +56,7 @@ pub trait OwnedTask: IntrusiveWorkTask + Send + 'static {
     #[doc(hidden)]
     unsafe fn __callback(task: *mut Task) {
         // SAFETY: `task` points to the `Task` field inside a `Box<Self>` that
-        // `WorkPool::schedule_owned` leaked. The thread pool guarantees this
+        // `Batch::from_owned` leaked. The thread pool guarantees this
         // callback fires exactly once per scheduled task, so reclaiming the
         // `Box` here is sound.
         let this = unsafe { Box::from_raw(Self::from_task_ptr(task)) };
@@ -69,9 +68,8 @@ pub trait OwnedTask: IntrusiveWorkTask + Send + 'static {
 /// `task: Task` field. Expands to [`bun_core::intrusive_field!`].
 ///
 /// ```ignore
-/// intrusive_work_task!(ReadFile, task);
+/// intrusive_work_task!(UninstallTask, task);
 /// intrusive_work_task!([Ctx] CryptoJob<Ctx>, task);
-/// intrusive_work_task!(['a] AsyncHTTP<'a>, task);
 /// ```
 #[macro_export]
 macro_rules! intrusive_work_task {
@@ -120,6 +118,17 @@ macro_rules! owned_task {
     };
 }
 
+impl Batch {
+    /// [`OwnedTask::run`] gets the `Box` back on a thread of the pool that schedules the batch.
+    pub fn from_owned<T: OwnedTask>(mut task: Box<T>) -> Batch {
+        task.task_mut().callback = T::__callback;
+        let raw = Box::into_raw(task);
+        // SAFETY: `raw` is a live heap allocation, which the batch now owns. The `Task` is
+        // projected from the raw pointer, so that it covers the whole allocation.
+        unsafe { Batch::from(T::field_of(raw)) }
+    }
+}
+
 static POOL: OnceLock<ThreadPool> = OnceLock::new();
 
 #[cold]
@@ -136,26 +145,18 @@ impl WorkPool {
         POOL.get_or_init(create)
     }
 
-    pub fn schedule(task: *mut Task) {
-        Self::get().schedule(Batch::from(task));
+    /// SAFETY: as [`Batch::from`].
+    pub unsafe fn schedule(task: *mut Task) {
+        // SAFETY: fn contract.
+        Self::get().schedule(unsafe { Batch::from(task) });
     }
 
     /// Schedule a heap-allocated task by value. The pool takes ownership of
     /// the `Box`; [`OwnedTask::run`] receives it back on a worker thread.
     /// Replaces the open-coded `Box::into_raw` + `&raw mut (*p).task` +
     /// `container_of`-in-callback pattern.
-    pub fn schedule_owned<T: OwnedTask>(mut task: Box<T>) {
-        // Install the monomorphized shim via the safe accessor — no raw
-        // byte-offset write. `node` is left as the caller initialized it
-        // (always `Node::default()`).
-        task.task_mut().callback = T::__callback;
-        // The single into_raw for every OwnedTask scheduler call. Derive the
-        // intrusive `*mut Task` *after* into_raw so provenance covers the full
-        // allocation and there is exactly one raw-pointer derivation.
-        let raw = Box::into_raw(task);
-        // SAFETY: `raw` is a live heap allocation now owned by the pool;
-        // `IntrusiveField::field_of` projects to the embedded `Task`.
-        Self::schedule(unsafe { T::field_of(raw) });
+    pub fn schedule_owned<T: OwnedTask>(task: Box<T>) {
+        Self::get().schedule(Batch::from_owned(task));
     }
 
     /// `Box::new` + [`schedule_owned`](Self::schedule_owned). Convenience for
@@ -166,6 +167,11 @@ impl WorkPool {
     }
 
     pub fn go<C: Send + 'static>(context: C, function: fn(C)) -> Result<(), bun_alloc::AllocError> {
+        Self::go_in(Self::get(), context, function);
+        Ok(())
+    }
+
+    pub fn go_in<C: Send + 'static>(pool: &'static ThreadPool, context: C, function: fn(C)) {
         // PERF: `function` is stored as a runtime field rather than
         // monomorphized into the callback — profile if it shows up on a hot path.
         #[repr(C)]
@@ -175,26 +181,17 @@ impl WorkPool {
             function: fn(C),
         }
 
-        unsafe fn callback<C>(task: *mut Task) {
-            // SAFETY: `task` points to the `task` field of a `TaskType<C>` allocated below
-            // via Box::into_raw; recover the parent pointer, run the user fn, then free.
-            unsafe {
-                let this_task = bun_core::from_field_ptr!(TaskType<C>, task, task);
-                let this_task = Box::from_raw(this_task);
-                (this_task.function)(this_task.context);
+        intrusive_work_task!([C] TaskType<C>, task);
+        impl<C: Send + 'static> OwnedTask for TaskType<C> {
+            fn run(self: Box<Self>) {
+                (self.function)(self.context);
             }
         }
 
-        let task_ = Box::into_raw(Box::new(TaskType::<C> {
-            task: Task {
-                node: crate::thread_pool::Node::default(),
-                callback: callback::<C>,
-            },
+        pool.schedule(Batch::from_owned(Box::new(TaskType {
+            task: Task::default(),
             context,
             function,
-        }));
-        // SAFETY: task_ is a valid Box-allocated TaskType<C>; .task is its first field.
-        Self::schedule(unsafe { &raw mut (*task_).task });
-        Ok(())
+        })));
     }
 }

@@ -546,6 +546,76 @@ unsafe extern "C" fn highway_line_starts(p: *const u8, len: usize, out: *mut u32
 }
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
+unsafe extern "C" fn highway_pack_words(
+    words: *const u32,
+    groups: usize,
+    controls: *mut u8,
+    data: *mut u8,
+) -> usize {
+    let mut used = 0;
+    for group in 0..groups {
+        let mut control = 0;
+        for place in 0..4 {
+            // SAFETY: the caller passes four words for each group.
+            let word = unsafe { words.add(4 * group + place).read() };
+            let folded = (word << 1) ^ (word >> 31).wrapping_neg();
+            let code = u8::from(folded != 0) + u8::from(folded > 0xFF) + u8::from(folded > 0xFFFF);
+            control |= code << (2 * place);
+            for &byte in &folded.to_le_bytes()[..(1 << code) >> 1] {
+                // SAFETY: the caller passes room for 16 bytes for each group.
+                unsafe { data.add(used).write(byte) };
+                used += 1;
+            }
+        }
+        // SAFETY: the caller passes room for a control byte for each group.
+        unsafe { controls.add(group).write(control) };
+    }
+    used
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+unsafe extern "C" fn highway_unpack_words(
+    controls: *const u8,
+    groups: usize,
+    data: *const u8,
+    data_len: usize,
+    words: *mut u32,
+    used: *mut usize,
+) -> usize {
+    // SAFETY: the caller passes slices, as pointers and lengths.
+    let (controls, data) = unsafe { (bytes(controls, groups), bytes(data, data_len)) };
+    let (mut at, mut group) = (0, 0);
+    while group < groups && data_len - at >= 16 {
+        for place in 0..4 {
+            let size = (1 << (controls[group] >> (2 * place) & 3)) >> 1;
+            let mut word = [0; 4];
+            word[..size].copy_from_slice(&data[at..at + size]);
+            let folded = u32::from_le_bytes(word);
+            let word = (folded >> 1) ^ (folded & 1).wrapping_neg();
+            // SAFETY: the caller passes room for four words for each group.
+            unsafe { words.add(4 * group + place).write(word) };
+            at += size;
+        }
+        group += 1;
+    }
+    // SAFETY: the caller passes a place for it.
+    unsafe { used.write(at) };
+    group
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+unsafe extern "C" fn highway_byte_bits(p: *const u8, len: usize, byte: u8, out: *mut u64) {
+    // SAFETY: the caller passes a slice, as a pointer and a length.
+    let text = unsafe { bytes(p, len) };
+    for (word, block) in text.chunks(64).enumerate() {
+        let bits =
+            (block.iter().enumerate()).fold(0, |bits, (i, &c)| bits | u64::from(c == byte) << i);
+        // SAFETY: `out` has a word for every block of 64 bytes, whole or not.
+        unsafe { out.add(word).write(bits) };
+    }
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
 unsafe extern "C" fn highway_odd_blocks(p: *const u8, len: usize, out: *mut u64) {
     // SAFETY: the caller passes a slice, as a pointer and a length.
     let text = unsafe { bytes(p, len) };
@@ -674,6 +744,18 @@ unsafe extern "C" fn highway_index_of_untidy_slash(p: *const u8, len: usize) -> 
     (1..len)
         .find(|&at| path[at - 1] == b'/' && is_untidy(&path[at..]))
         .map_or(len, |at| at - 1)
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+unsafe extern "C" fn highway_last_index_of_slash(p: *const u8, len: usize) -> usize {
+    // SAFETY: the caller passes a slice, as a pointer and a length.
+    unsafe { highway_last_index_of_char(p, len, b'/') }
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+unsafe extern "C" fn highway_count_slashes(p: *const u8, len: usize) -> usize {
+    // SAFETY: the caller passes a slice, as a pointer and a length.
+    unsafe { highway_count_char(p, len, b'/') }
 }
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
@@ -1276,21 +1358,89 @@ extern "C" fn is_executable_file(_path: *const c_char) -> bool {
     false
 }
 #[unsafe(no_mangle)]
-extern "C" fn compress2(
-    _d: *mut u8,
-    _dl: *mut usize,
-    _s: *const u8,
-    _sl: usize,
-    _level: c_int,
-) -> c_int {
-    -2
+#[linkage = "weak"]
+unsafe extern "C" fn highway_crc32(state: u32, p: *const u8, len: usize) -> u64 {
+    // SAFETY: the caller passes a slice, as a pointer and a length.
+    let state = unsafe { bytes(p, len) }.iter().fold(state, |state, &byte| {
+        (0..8).fold(state ^ u32::from(byte), |state, _| {
+            (state >> 1) ^ (0xEDB8_8320 * (state & 1))
+        })
+    });
+    state.into()
 }
 #[unsafe(no_mangle)]
-fn __bun_macro_context_get_remap(
-    _data: *mut c_void,
-    _path: &[u8],
-) -> Option<&'static bun_js_parser::Macro::MacroRemapEntry> {
-    None
+#[linkage = "weak"]
+unsafe extern "C" fn highway_adler32(adler: u32, p: *const u8, len: usize) -> u32 {
+    // SAFETY: the caller passes a slice, as a pointer and a length.
+    unsafe { bytes(p, len) }.iter().fold(adler, |adler, &byte| {
+        let low = ((adler & 0xffff) + u32::from(byte)) % 65521;
+        (((adler >> 16) + low) % 65521) << 16 | low
+    })
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+unsafe extern "C" fn highway_copy_and_crc32(
+    state: u32,
+    p: *const u8,
+    copy: *mut u8,
+    len: usize,
+) -> u64 {
+    // SAFETY: the caller passes a slice, and room for it.
+    unsafe {
+        copy.copy_from_nonoverlapping(p, len);
+        highway_crc32(state, copy, len)
+    }
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+unsafe extern "C" fn highway_copy_and_adler32(
+    adler: u32,
+    p: *const u8,
+    copy: *mut u8,
+    len: usize,
+) -> u32 {
+    // SAFETY: the caller passes a slice, and room for it.
+    unsafe {
+        copy.copy_from_nonoverlapping(p, len);
+        highway_adler32(adler, copy, len)
+    }
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+unsafe extern "C" fn highway_common_prefix_length(a: *const u8, b: *const u8, len: usize) -> usize {
+    // SAFETY: the caller passes two slices of that length.
+    let (a, b) = unsafe { (bytes(a, len), bytes(b, len)) };
+    a.iter().zip(b).take_while(|(a, b)| a == b).count()
+}
+/// Compressing is an error then.
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn highway_deflate_parse() {}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn highway_deflate_count() {}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn highway_deflate_make_codes() -> u32 {
+    0
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn highway_deflate_start_block() -> usize {
+    0
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn highway_deflate_sum() {}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn highway_deflate_end_of_run(_: *const u8, at: usize) -> usize {
+    at
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn highway_deflate_write() -> usize {
+    usize::MAX
 }
 
 /// Returns the mantissa digits of `text`, starting at the first nonzero digit.

@@ -1,5 +1,21 @@
 // Direct `extern "C"` re-exports of the Google Highway SIMD C++ helpers.
 // Per crate map: `bun.highway.*` → `bun_highway::*` (same C++ backing).
+#![feature(allocator_ext, core_io_borrowed_buf, fn_align, hint_prefetch)]
+
+pub mod brotli;
+pub mod brotli_decoder;
+pub mod brotli_quick;
+pub mod checksums;
+pub mod deflate;
+pub mod inflate;
+pub mod unzstd;
+pub mod webp;
+pub mod zlib;
+pub mod zstd;
+pub mod zstd_ladder;
+pub mod zstd_stages;
+
+use std::io::BorrowedCursor;
 
 unsafe extern "C" {
     fn highway_index_of_char(haystack: *const u8, haystack_len: usize, needle: u8) -> usize;
@@ -11,6 +27,22 @@ unsafe extern "C" {
     fn highway_count_char(haystack: *const u8, haystack_len: usize, needle: u8) -> usize;
 
     fn highway_line_starts(text: *const u8, text_len: usize, out: *mut u32) -> usize;
+
+    fn highway_pack_words(
+        words: *const u32,
+        groups: usize,
+        controls: *mut u8,
+        data: *mut u8,
+    ) -> usize;
+
+    fn highway_unpack_words(
+        controls: *const u8,
+        groups: usize,
+        data: *const u8,
+        data_len: usize,
+        words: *mut u32,
+        used: *mut usize,
+    ) -> usize;
 
     #[cfg(not(miri))]
     fn highway_memmem(
@@ -58,6 +90,8 @@ unsafe extern "C" {
     ) -> usize;
 
     fn highway_scanner_run_stops(text: *const u8, text_len: usize, out: *mut u8, plane_len: usize);
+
+    fn highway_byte_bits(text: *const u8, text_len: usize, byte: u8, out: *mut u64);
 
     fn highway_odd_blocks(text: *const u8, text_len: usize, out: *mut u64);
 
@@ -132,9 +166,9 @@ unsafe extern "C" {
 
     fn highway_xxhash64(input: *const u8, len: usize, seed: u64) -> u64;
 
-    fn highway_xxhash64_reset(state: *mut u8, seed: u64);
-    fn highway_xxhash64_update(state: *mut u8, input: *const u8, len: usize);
-    fn highway_xxhash64_digest(state: *const u8) -> u64;
+    safe fn highway_xxhash64_reset(state: &mut XxHash64State, seed: u64);
+    fn highway_xxhash64_update(state: &mut XxHash64State, input: *const u8, len: usize);
+    safe fn highway_xxhash64_digest(state: &XxHash64State) -> u64;
 
     fn highway_parse_mappings(
         bytes: *const u8,
@@ -177,6 +211,8 @@ unsafe extern "C" {
         inout_state: *mut u64,
     ) -> usize;
 
+    fn highway_byte_set_prefix_length(text: *const u8, len: usize, set: &ByteSet) -> usize;
+
     fn highway_png_unfilter(
         filter_type: u8,
         bpp: usize,
@@ -194,6 +230,62 @@ unsafe extern "C" {
         average: *mut u8,
         paeth: *mut u8,
         sums: *mut u64,
+    );
+
+    fn highway_jpeg_inverse_transform(
+        blocks: *const JpegBlock,
+        count: usize,
+        quant: *const JpegBlock,
+        size: usize,
+        out: *mut u8,
+        stride: usize,
+    );
+
+    fn highway_jpeg_ycc_to_rgba(
+        y: *const u8,
+        cb: *const u8,
+        cr: *const u8,
+        width: usize,
+        out: *mut u8,
+    );
+
+    fn highway_jpeg_ycc422_to_rgba(
+        y: *const u8,
+        cb: *const u8,
+        cr: *const u8,
+        width: usize,
+        out: *mut u8,
+    );
+
+    fn highway_jpeg_ycc420_to_rgba(
+        y: *const u8,
+        cb_near: *const u8,
+        cb_far: *const u8,
+        cr_near: *const u8,
+        cr_far: *const u8,
+        width: usize,
+        out: *mut u8,
+    );
+
+    fn highway_jpeg_rgba_to_ycc420(
+        rgba: *const u8,
+        rgba_stride: usize,
+        width: usize,
+        row_pairs: usize,
+        y: *mut u8,
+        cb: *mut u8,
+        cr: *mut u8,
+        chroma_stride: usize,
+    );
+
+    fn highway_jpeg_forward_transform(
+        samples: *const u8,
+        stride: usize,
+        count: usize,
+        divisors: *const JpegBlock,
+        blocks: *mut JpegBlock,
+        masks: *mut u64,
+        bit_planes: bool,
     );
 }
 
@@ -265,21 +357,17 @@ pub fn index_of_char(haystack: &[u8], needle: u8) -> Option<usize> {
     if scalar_only(haystack.len()) {
         return haystack.iter().position(|&b| b == needle);
     }
-    // SAFETY: haystack.ptr/len are a valid readable range.
-    let result = unsafe { highway_index_of_char(haystack.as_ptr(), haystack.len(), needle) };
-    let found = found_at(result, haystack.len());
+    let found = index_of_char_shared(haystack, needle);
     debug_assert!(found.is_none_or(|i| haystack[i] == needle));
     found
 }
 
 /// [`index_of_char`] of bytes that another thread may be writing. The byte found can have changed by the time this returns.
-///
-/// # Safety
-/// `len` bytes at `haystack` are readable.
 #[inline(always)]
-pub unsafe fn index_of_char_raw(haystack: *const u8, len: usize, needle: u8) -> Option<usize> {
-    // SAFETY: the caller's.
-    found_at(unsafe { highway_index_of_char(haystack, len, needle) }, len)
+pub fn index_of_char_shared(haystack: &[u8], needle: u8) -> Option<usize> {
+    // SAFETY: haystack.ptr/len are a valid readable range.
+    let result = unsafe { highway_index_of_char(haystack.as_ptr(), haystack.len(), needle) };
+    found_at(result, haystack.len())
 }
 
 #[inline(always)]
@@ -337,6 +425,46 @@ pub fn line_starts(text: &[u8]) -> Vec<u32> {
     // SAFETY: the kernel has written that many after the first.
     unsafe { starts.set_len(1 + written) };
     starts
+}
+
+/// Packs groups of four words. The sign of each is folded into its lowest bit, then it's written in 0, 1, 2 or 4 bytes
+/// to `data`. The control byte of a group has two bits for each of its words. Returns the number of bytes used in `data`.
+#[inline(always)]
+pub fn pack_words(words: &[[u32; 4]], controls: &mut [u8], data: &mut [u8]) -> usize {
+    assert!(controls.len() == words.len() && data.len() >= 16 * words.len());
+    // SAFETY: the kernel writes a control byte and at most 16 bytes for each group.
+    unsafe {
+        highway_pack_words(
+            words.as_ptr().cast(),
+            words.len(),
+            controls.as_mut_ptr(),
+            data.as_mut_ptr(),
+        )
+    }
+}
+
+/// Unpacks groups that `pack_words` packed, from the first on, as long as `data` has 16 more bytes. Returns how many it
+/// wrote to `words`, and the number of their bytes.
+#[inline(always)]
+pub fn unpack_words(
+    controls: &[u8],
+    data: &[u8],
+    words: &mut [[core::mem::MaybeUninit<u32>; 4]],
+) -> (usize, usize) {
+    assert!(words.len() == controls.len());
+    let mut used = 0;
+    // SAFETY: the kernel reads no byte past the end of `data`, and writes at most one group for each control byte.
+    let groups = unsafe {
+        highway_unpack_words(
+            controls.as_ptr(),
+            controls.len(),
+            data.as_ptr(),
+            data.len(),
+            words.as_mut_ptr().cast(),
+            &raw mut used,
+        )
+    };
+    (groups, used)
 }
 
 #[inline(always)]
@@ -522,6 +650,89 @@ pub fn index_of_interesting_character_in_multiline_comment(slice: &[u8]) -> Opti
     Some(result)
 }
 
+/// A set of bytes, to be built at compile time.
+#[repr(C)]
+pub struct ByteSet {
+    /// For the kernel: byte `b` is a member if `rows[b >> 4] & columns[b & 15]` isn't zero.
+    rows: [u8; 16],
+    columns: [u8; 16],
+    /// For texts that are too short for the kernel: one load instead of two.
+    is_member: [bool; 256],
+}
+
+impl ByteSet {
+    /// Panics if the 16 rows of 16 bytes have more than 8 patterns of members.
+    pub const fn new(ranges: &[core::ops::RangeInclusive<u8>]) -> Self {
+        let (mut members, mut is_member) = ([0u16; 16], [false; 256]);
+        let mut rest = ranges;
+        while let [range, tail @ ..] = rest {
+            let mut byte = *range.start() as usize;
+            while byte <= *range.end() as usize {
+                members[byte >> 4] |= 1 << (byte & 15);
+                is_member[byte] = true;
+                byte += 1;
+            }
+            rest = tail;
+        }
+
+        let (mut rows, mut columns) = ([0; 16], [0; 16]);
+        let (mut row, mut bits) = (0, 0);
+        while row < 16 {
+            let mut same = 0;
+            while members[same] != members[row] {
+                same += 1;
+            }
+            if same < row {
+                rows[row] = rows[same];
+            } else if members[row] != 0 {
+                assert!(bits < 8);
+                rows[row] = 1 << bits;
+                let mut column = 0;
+                while column < 16 {
+                    columns[column] |= (((members[row] >> column) & 1) as u8) << bits;
+                    column += 1;
+                }
+                bits += 1;
+            }
+            row += 1;
+        }
+        Self {
+            rows,
+            columns,
+            is_member,
+        }
+    }
+
+    #[inline(always)]
+    pub fn contains(&self, byte: u8) -> bool {
+        self.is_member[usize::from(byte)]
+    }
+
+    /// How many members `text` starts with.
+    #[inline(always)]
+    pub fn prefix_len(&self, text: &[u8]) -> usize {
+        let scalar = || text.iter().take_while(|&&byte| self.contains(byte)).count();
+        if scalar_only(text.len()) {
+            return scalar();
+        }
+        const { assert!(SCALAR_CUTOFF >= 16) };
+        // SAFETY: text.ptr/len are a valid readable range of at least 16 bytes.
+        let len = unsafe { highway_byte_set_prefix_length(text.as_ptr(), text.len(), self) };
+        debug_assert_eq!(len, scalar());
+        len
+    }
+
+    /// [`Self::prefix_len`] for a loop over many short runs, each of which would pay for a call.
+    #[inline]
+    pub fn short_prefix_len(&self, text: &[u8]) -> usize {
+        let (head, rest) = text.split_at(text.len().min(SCALAR_CUTOFF - 1));
+        match self.prefix_len(head) {
+            len if len < head.len() => len,
+            len => len + self.prefix_len(rest),
+        }
+    }
+}
+
 /// Buffer for [`ScannerStops`]. Keep one per thread so the allocation is reused from file to file.
 #[derive(Default)]
 pub struct ScannerStopsBuffer {
@@ -571,6 +782,13 @@ impl ScannerStopsBuffer {
             assert!(found == self.planes, "the text has changed");
         }
         self.filled(text)
+    }
+
+    /// The memory that the stops of `text` take more than those of any text so far.
+    pub fn reserve(&mut self, text: &[u8]) -> &mut [core::mem::MaybeUninit<u8>] {
+        let more = (3 * Self::plane_len(text)).saturating_sub(self.planes.len());
+        self.planes.reserve(more);
+        &mut self.planes.spare_capacity_mut()[..more]
     }
 
     /// The text of the last call is no longer held on to.
@@ -625,6 +843,15 @@ impl Stops<'_> {
         }
     }
 
+    /// The bits of the 64 bytes from `64 * index` on.
+    #[inline(always)]
+    pub fn block(self, index: usize) -> u64 {
+        match self.0.get(index * 8..index * 8 + 8) {
+            Some(bits) => u64::from_le_bytes(bits.try_into().unwrap_or_default()),
+            None => u64::MAX,
+        }
+    }
+
     /// How many bytes there are from `pos` to the next stop. Exact below 57; anything higher only
     /// says that there are at least 57.
     #[inline(always)]
@@ -643,6 +870,15 @@ impl Stops<'_> {
             pos += 56;
         }
     }
+}
+
+/// Fills `out` with one bit for every byte of `text`, the lowest bit of the first word first: whether
+/// it is `byte`. The bits past the end of the text are clear.
+pub fn byte_bits(text: &[u8], byte: u8, out: &mut Vec<u64>) {
+    out.clear();
+    out.resize(text.len().div_ceil(64), 0);
+    // SAFETY: `text` is readable, and the kernel writes a word for every block of 64 bytes, whole or not.
+    unsafe { highway_byte_bits(text.as_ptr(), text.len(), byte, out.as_mut_ptr()) };
 }
 
 /// Fills `out` with one bit for every 64 bytes of `text`, the lowest bit of the first word first:
@@ -778,12 +1014,13 @@ pub fn last_index_of_any_char(haystack: &[u8], chars: &[u8]) -> Option<usize> {
     if chars.is_empty() {
         return None;
     }
-    debug_assert!(chars.len() >= 2 && chars.len() <= 16);
+    assert!(chars.len() >= 2 && chars.len() <= 16);
     if scalar_only(haystack.len()) {
         return haystack.iter().rposition(|b| chars.contains(b));
     }
 
-    // SAFETY: haystack and chars ptr/len are valid readable ranges.
+    // SAFETY: haystack and chars ptr/len are valid readable ranges, and `chars` has the two bytes
+    // that the kernel always reads.
     let result = unsafe {
         highway_last_index_of_any_char(
             haystack.as_ptr(),
@@ -897,10 +1134,14 @@ pub fn count_slashes(path: &[u8]) -> usize {
 // `&[u16]` requires
 // 2-byte alignment. Callers with unaligned data must go through the raw extern.
 #[inline(always)]
-pub fn copy_u16_to_u8(input: &[u16], output: &mut [u8]) {
-    // SAFETY: input.ptr/len readable, output.ptr writable for at least input.len() bytes
-    // (caller contract: output.len() >= input.len()).
-    unsafe { highway_copy_u16_to_u8(input.as_ptr(), input.len(), output.as_mut_ptr()) }
+pub fn copy_u16_to_u8(input: &[u16], mut output: BorrowedCursor<'_, u8>) {
+    assert!(input.len() <= output.capacity());
+    // SAFETY: input.ptr/len readable; the kernel writes all of input.len() bytes, which have room.
+    unsafe {
+        let to = output.as_mut().as_mut_ptr().cast();
+        highway_copy_u16_to_u8(input.as_ptr(), input.len(), to);
+        output.advance(input.len());
+    }
 }
 
 #[inline(always)]
@@ -985,6 +1226,7 @@ pub fn fill_with_skip_mask(mask: [u8; 4], output: &mut [u8], input: &[u8], skip_
     if input.is_empty() {
         return;
     }
+    let output = &mut output[..input.len()];
 
     // SAFETY: mask is 4 bytes; input.ptr/len readable; output.ptr writable for input.len() bytes.
     unsafe {
@@ -1119,29 +1361,19 @@ impl XxHash64State {
     #[inline(always)]
     pub fn new(seed: u64) -> Self {
         let mut state = Self { _storage: [0; 10] };
-        // SAFETY: `state` is exactly `sizeof(XXH64State)` bytes of writable,
-        // 8-aligned storage; the kernel only writes within it.
-        unsafe { highway_xxhash64_reset(state._storage.as_mut_ptr().cast(), seed) };
+        highway_xxhash64_reset(&mut state, seed);
         state
     }
 
     #[inline(always)]
     pub fn update(&mut self, bytes: &[u8]) {
-        // SAFETY: `self._storage` is a valid XXH64State; `bytes.ptr/len` are a
-        // valid readable range (never dereferenced when empty).
-        unsafe {
-            highway_xxhash64_update(
-                self._storage.as_mut_ptr().cast(),
-                bytes.as_ptr(),
-                bytes.len(),
-            )
-        };
+        // SAFETY: `bytes.ptr/len` are a valid readable range (never dereferenced when empty).
+        unsafe { highway_xxhash64_update(self, bytes.as_ptr(), bytes.len()) };
     }
 
     #[inline(always)]
     pub fn digest(&self) -> u64 {
-        // SAFETY: `self._storage` is a valid XXH64State; digest only reads it.
-        unsafe { highway_xxhash64_digest(self._storage.as_ptr().cast()) }
+        highway_xxhash64_digest(self)
     }
 }
 
@@ -1181,32 +1413,34 @@ pub fn count_mapping_delims(bytes: &[u8]) -> usize {
     unsafe { highway_count_mapping_delims(bytes.as_ptr(), bytes.len()) }
 }
 
-/// JSON structural index (simdjson-style stage 1) for one chunk of a document.
+/// JSON structural index (simdjson-style stage 1) for one chunk of a document. Returns the flags; an oddity appends nothing.
 #[inline(always)]
 pub fn json_structural_index_chunk(
     chunk: &[u8],
     base_offset: usize,
-    out: &mut [core::mem::MaybeUninit<u32>],
+    mut out: BorrowedCursor<'_, u32>,
     dirty: &mut [u64],
     state: &mut [u64; 3],
-) -> (usize, u32) {
-    assert!(out.len() >= chunk.len() + 66);
+) -> u32 {
+    assert!(out.capacity() >= chunk.len() + 66);
     assert!(dirty.len() >= (chunk.len().div_ceil(64)).div_ceil(64));
     assert!(base_offset.is_multiple_of(4096));
     let mut flags: u32 = 0;
     // SAFETY: the slices satisfy the kernel's size requirements (asserted above).
-    let n = unsafe {
-        highway_json_index_chunk(
+    // It returns how many indices it wrote to the start of `out`.
+    unsafe {
+        let n = highway_json_index_chunk(
             chunk.as_ptr(),
             chunk.len(),
             base_offset,
-            out.as_mut_ptr().cast::<u32>(),
+            out.as_mut().as_mut_ptr().cast::<u32>(),
             dirty.as_mut_ptr(),
             state.as_mut_ptr(),
             &raw mut flags,
-        )
-    };
-    (n, flags)
+        );
+        out.advance(n);
+    }
+    flags
 }
 
 /// XML structural index (stage 1) for one chunk of a document.
@@ -1214,19 +1448,21 @@ pub fn json_structural_index_chunk(
 pub fn xml_structural_index_chunk(
     chunk: &[u8],
     base_offset: usize,
-    out: &mut [core::mem::MaybeUninit<u32>],
+    mut out: BorrowedCursor<'_, u32>,
     state: &mut [u64; 3],
-) -> usize {
-    assert!(out.len() >= chunk.len() + 64);
+) {
+    assert!(out.capacity() >= chunk.len() + 64);
     // SAFETY: `out` has room for one index per byte plus a full trailing block (asserted above).
+    // The kernel returns how many it wrote to the start.
     unsafe {
-        highway_xml_index_chunk(
+        let n = highway_xml_index_chunk(
             chunk.as_ptr(),
             chunk.len(),
             base_offset,
-            out.as_mut_ptr().cast::<u32>(),
+            out.as_mut().as_mut_ptr().cast::<u32>(),
             state.as_mut_ptr(),
-        )
+        );
+        out.advance(n);
     }
 }
 
@@ -1235,19 +1471,21 @@ pub fn xml_structural_index_chunk(
 pub fn xml_structural_index16_chunk(
     chunk: &[u16],
     base_offset: usize,
-    out: &mut [core::mem::MaybeUninit<u32>],
+    mut out: BorrowedCursor<'_, u32>,
     state: &mut [u64; 3],
-) -> usize {
-    assert!(out.len() >= chunk.len() + 64);
+) {
+    assert!(out.capacity() >= chunk.len() + 64);
     // SAFETY: `out` has room for one index per unit plus a full trailing block (asserted above).
+    // The kernel returns how many it wrote to the start.
     unsafe {
-        highway_xml_index16_chunk(
+        let n = highway_xml_index16_chunk(
             chunk.as_ptr(),
             chunk.len(),
             base_offset,
-            out.as_mut_ptr().cast::<u32>(),
+            out.as_mut().as_mut_ptr().cast::<u32>(),
             state.as_mut_ptr(),
-        )
+        );
+        out.advance(n);
     }
 }
 
@@ -1292,6 +1530,178 @@ pub fn png_filter_rgba(row: &[u8], above: &[u8], filtered: [&mut [u8]; 4]) -> [u
         );
     }
     sums
+}
+
+/// 8 by 8 coefficients: rows 0 and 4 interleaved, then 2 and 6, 1 and 3, 5 and 7. Columns go 0 2 4 6 1 3 5 7.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+pub struct JpegBlock(pub [i16; 64]);
+
+/// The color kernels read and write whole groups of this many pixels: `kPixelGroup` in highway_jpeg.cpp.
+pub const JPEG_PIXEL_GROUP: usize = 32;
+/// The bytes that a kernel may touch past what it needs of a row.
+pub const JPEG_ROW_SLACK: usize = 16;
+
+/// What a JPEG wrapper returns, having done nothing, if its slices do not cover what the kernel touches.
+#[derive(Debug)]
+pub struct JpegMisfit;
+
+#[inline(always)]
+fn jpeg_require(condition: bool) -> Result<(), JpegMisfit> {
+    if condition { Ok(()) } else { Err(JpegMisfit) }
+}
+
+/// Whether `rows` rows of `row_len`, `stride` apart, are within `len`.
+#[inline(always)]
+fn rows_fit(len: usize, rows: usize, stride: usize, row_len: usize) -> bool {
+    rows.saturating_sub(1)
+        .checked_mul(stride)
+        .and_then(|last| last.checked_add(row_len))
+        .is_some_and(|end| end <= len)
+}
+
+/// Writes `size` by `size` samples for each of `blocks`, side by side. `size` is 2 to 8, 10, 12 or 14.
+#[inline(always)]
+pub fn jpeg_inverse_transform(
+    blocks: &[JpegBlock],
+    quant: &JpegBlock,
+    size: usize,
+    out: &mut [u8],
+    stride: usize,
+) -> Result<(), JpegMisfit> {
+    jpeg_require(matches!(size, 2..=8 | 10 | 12 | 14))?;
+    let row_len = blocks.len() * size + JPEG_ROW_SLACK;
+    jpeg_require(rows_fit(out.len(), size, stride, row_len))?;
+    // SAFETY: the kernel reads the blocks, and writes less than `row_len` bytes to each row (checked above).
+    unsafe {
+        highway_jpeg_inverse_transform(
+            blocks.as_ptr(),
+            blocks.len(),
+            quant,
+            size,
+            out.as_mut_ptr(),
+            stride,
+        );
+    }
+    Ok(())
+}
+
+/// The Cb and Cr of a row of pixels.
+#[derive(Clone, Copy)]
+pub enum JpegChroma<'a> {
+    Full {
+        cb: &'a [u8],
+        cr: &'a [u8],
+    },
+    /// One sample for two pixels. The rows start one sample early, with the left neighbor of the first.
+    HalfWidth {
+        cb: &'a [u8],
+        cr: &'a [u8],
+    },
+    /// One sample for 2 by 2 pixels: the nearest row of samples, then the next nearest. They start early too.
+    HalfSize {
+        cb: [&'a [u8]; 2],
+        cr: [&'a [u8]; 2],
+    },
+}
+
+/// Appends `width` pixels to `out`. Its spare capacity and all rows have to cover whole groups.
+#[inline(always)]
+pub fn jpeg_ycc_to_rgba(
+    y: &[u8],
+    chroma: JpegChroma<'_>,
+    width: usize,
+    out: &mut Vec<[u8; 4]>,
+) -> Result<(), JpegMisfit> {
+    jpeg_require(width <= y.len())?;
+    let padded = width.next_multiple_of(JPEG_PIXEL_GROUP);
+    let half = padded / 2 + JPEG_ROW_SLACK;
+    let spare = out.spare_capacity_mut();
+    jpeg_require(padded <= y.len() && padded <= spare.len())?;
+    let (y, to) = (y.as_ptr(), spare.as_mut_ptr().cast::<u8>());
+    match chroma {
+        JpegChroma::Full { cb, cr } => {
+            jpeg_require(padded <= cb.len().min(cr.len()))?;
+            // SAFETY: the kernel reads `padded` bytes of each row and writes as many pixels (checked above).
+            unsafe { highway_jpeg_ycc_to_rgba(y, cb.as_ptr(), cr.as_ptr(), padded, to) };
+        }
+        JpegChroma::HalfWidth { cb, cr } => {
+            jpeg_require(half <= cb.len().min(cr.len()))?;
+            // SAFETY: as above, but it reads less than `half` bytes of `cb` and `cr`.
+            unsafe { highway_jpeg_ycc422_to_rgba(y, cb.as_ptr(), cr.as_ptr(), padded, to) };
+        }
+        JpegChroma::HalfSize { cb, cr } => {
+            jpeg_require(cb.iter().chain(&cr).all(|row| half <= row.len()))?;
+            let ([cb_near, cb_far], [cr_near, cr_far]) =
+                (cb.map(<[u8]>::as_ptr), cr.map(<[u8]>::as_ptr));
+            // SAFETY: as above, for all four.
+            unsafe { highway_jpeg_ycc420_to_rgba(y, cb_near, cb_far, cr_near, cr_far, padded, to) };
+        }
+    }
+    // SAFETY: the kernel has written `padded` pixels.
+    unsafe { out.set_len(out.len() + width) };
+    Ok(())
+}
+
+/// A sample of `cb` and `cr` is the average of 2 by 2 pixels. The rows of `y` are twice `chroma_stride` apart.
+#[inline(always)]
+pub fn jpeg_rgba_to_ycc420(
+    rgba: &[[u8; 4]],
+    rgba_stride: usize,
+    width: usize,
+    row_pairs: usize,
+    [y, cb, cr]: [&mut [u8]; 3],
+    chroma_stride: usize,
+) -> Result<(), JpegMisfit> {
+    jpeg_require(width.is_multiple_of(JPEG_PIXEL_GROUP))?;
+    jpeg_require(row_pairs.max(chroma_stride).max(rgba_stride) <= usize::MAX / 4)?;
+    jpeg_require(rows_fit(rgba.len(), 2 * row_pairs, rgba_stride, width))?;
+    jpeg_require(rows_fit(y.len(), 2 * row_pairs, 2 * chroma_stride, width))?;
+    let chroma_len = cb.len().min(cr.len());
+    jpeg_require(rows_fit(chroma_len, row_pairs, chroma_stride, width / 2))?;
+    // SAFETY: the kernel touches the rows checked above.
+    unsafe {
+        highway_jpeg_rgba_to_ycc420(
+            rgba.as_ptr().cast(),
+            4 * rgba_stride,
+            width,
+            row_pairs,
+            y.as_mut_ptr(),
+            cb.as_mut_ptr(),
+            cr.as_mut_ptr(),
+            chroma_stride,
+        );
+    }
+    Ok(())
+}
+
+/// Fills `blocks` from 8 rows of samples, `stride` bytes apart.
+#[inline(always)]
+pub fn jpeg_forward_transform<const MASKS: usize>(
+    samples: &[u8],
+    stride: usize,
+    // A coefficient `c` becomes `(2 * c - (c < 0)) * divisors[0] / 2^15 * divisors[1] / 2^15`, rounded after each division.
+    divisors: &[JpegBlock; 2],
+    blocks: &mut [JpegBlock],
+    // A bit for each coefficient, in zigzag order: nonzero or, in four masks, magnitude bit 0, bit 1, higher bits, and `c < 0`.
+    masks: &mut [[u64; MASKS]],
+) -> Result<(), JpegMisfit> {
+    const { assert!(MASKS == 1 || MASKS == 4) };
+    jpeg_require(blocks.len() == masks.len())?;
+    jpeg_require(rows_fit(samples.len(), 8, stride, 8 * blocks.len()))?;
+    // SAFETY: the kernel reads 8 bytes of each row for each block, and writes the block and its masks (checked above).
+    unsafe {
+        highway_jpeg_forward_transform(
+            samples.as_ptr(),
+            stride,
+            blocks.len(),
+            divisors.as_ptr(),
+            blocks.as_mut_ptr(),
+            masks.as_mut_ptr().cast(),
+            MASKS == 4,
+        );
+    }
+    Ok(())
 }
 
 /// Raw output column pointers for [`parse_mappings`]. Each points to `cap`
@@ -1355,5 +1765,236 @@ pub unsafe fn parse_mappings(
             core::ptr::from_mut::<ParseMappingsState>(state).cast::<i32>(),
             err_at,
         )
+    }
+}
+
+pub use checksums::crc32;
+
+/// zlib's Adler-32 of `bytes`.
+#[inline(always)]
+pub fn adler32(bytes: &[u8]) -> u32 {
+    if bytes.len() < SCALAR_CUTOFF {
+        // Neither sum reaches the modulus.
+        const { assert!(128 * SCALAR_CUTOFF * SCALAR_CUTOFF < 65521) };
+        let (mut low, mut high) = (1, 0);
+        for &byte in bytes {
+            low += u32::from(byte);
+            high += low;
+        }
+        return (high << 16) | low;
+    }
+    checksums::adler32(1, bytes)
+}
+
+/// Compiles a function, and what is inlined into it, a second time for CPUs that have BMI2.
+///
+/// `|has_bmi2|` before the body names a `bool` that is constant in each of the two.
+#[macro_export]
+macro_rules! with_bmi2 {
+    (
+        $(#[$meta:meta])*
+        fn $name:ident$(<$lifetime:lifetime>)?($($arg:ident: $type:ty),* $(,)?) $(-> $result:ty)? $body:block
+    ) => {
+        $crate::with_bmi2! {
+            $(#[$meta])*
+            fn $name$(<$lifetime>)?($($arg: $type),*) $(-> $result)? |_has_bmi2| $body
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        fn $name:ident$(<$lifetime:lifetime>)?($($arg:ident: $type:ty),* $(,)?) $(-> $result:ty)?
+        |$has_bmi2:ident| $body:block
+    ) => {
+        $(#[$meta])*
+        #[inline(always)]
+        fn $name$(<$lifetime>)?($($arg: $type),*) $(-> $result)? {
+            #[inline(always)]
+            fn body$(<$lifetime>)?($has_bmi2: bool, $($arg: $type),*) $(-> $result)? $body
+
+            #[inline(never)]
+            fn baseline$(<$lifetime>)?($($arg: $type),*) $(-> $result)? {
+                body(false, $($arg),*)
+            }
+
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            if ::std::is_x86_feature_detected!("bmi2") {
+                #[target_feature(enable = "bmi2")]
+                #[inline(never)]
+                fn bmi2$(<$lifetime>)?($($arg: $type),*) $(-> $result)? {
+                    body(true, $($arg),*)
+                }
+                // SAFETY: the CPU has BMI2.
+                return unsafe { bmi2($($arg),*) };
+            }
+            baseline($($arg),*)
+        }
+    };
+}
+
+/// The same for generic code, with BMI1 and LZCNT too. `run` and what it calls have to be `#[inline(always)]`.
+#[inline(always)]
+pub fn with_bmi2<R>(run: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if is_x86_feature_detected!("bmi1")
+        && is_x86_feature_detected!("bmi2")
+        && is_x86_feature_detected!("lzcnt")
+    {
+        #[target_feature(enable = "bmi1,bmi2,lzcnt")]
+        #[rustc_align(64)]
+        fn bmi2<R>(run: impl FnOnce() -> R) -> R {
+            run()
+        }
+        // SAFETY: the CPU has the three features.
+        return unsafe { bmi2(run) };
+    }
+    out_of_line(run)
+}
+
+/// The same with AVX2 too, for the kernels in [`brotli`] that get inlined, and for wider stores to tables.
+#[inline(always)]
+pub fn with_avx2<R>(run: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("bmi1")
+        && is_x86_feature_detected!("bmi2")
+        && is_x86_feature_detected!("lzcnt")
+    {
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+        #[rustc_align(64)]
+        fn avx2<R>(run: impl FnOnce() -> R) -> R {
+            run()
+        }
+        // SAFETY: the CPU has the four features.
+        return unsafe { avx2(run) };
+    }
+    out_of_line(run)
+}
+
+/// In a function of its own, which is aligned: the speed of its loops does not depend on what is linked before it.
+#[inline(never)]
+#[rustc_align(64)]
+pub fn out_of_line<R>(run: impl FnOnce() -> R) -> R {
+    run()
+}
+
+#[cfg(test)]
+mod jpeg_tests {
+    use super::*;
+
+    /// The kernels are only linked into the full binary.
+    macro_rules! stubs {
+        ($($kernel:ident($($parameter:ty),*);)*) => {$(
+            #[unsafe(no_mangle)]
+            extern "C" fn $kernel($(_: $parameter),*) {}
+        )*};
+    }
+    type In = *const u8;
+    type Out = *mut u8;
+    stubs! {
+        highway_jpeg_inverse_transform(In, usize, In, usize, Out, usize);
+        highway_jpeg_ycc_to_rgba(In, In, In, usize, Out);
+        highway_jpeg_ycc422_to_rgba(In, In, In, usize, Out);
+        highway_jpeg_ycc420_to_rgba(In, In, In, In, In, usize, Out);
+        highway_jpeg_rgba_to_ycc420(In, usize, usize, usize, Out, Out, Out, usize);
+        highway_jpeg_forward_transform(In, usize, usize, In, Out, Out, bool);
+    }
+
+    const ZERO: JpegBlock = JpegBlock([0; 64]);
+    const GROUP: usize = JPEG_PIXEL_GROUP;
+    /// Twice this is 0.
+    const HUGE: usize = 1 << (usize::BITS - 1);
+
+    #[test]
+    fn inverse_transform() {
+        let fits = |size, len, stride| {
+            jpeg_inverse_transform(&[ZERO; 2], &ZERO, size, &mut vec![0; len], stride).is_ok()
+        };
+        for size in [0, 1, 9, 11, 13, 15, 16] {
+            assert!(!fits(size, 4096, 64));
+        }
+        for size in [2, 3, 4, 5, 6, 7, 8, 10, 12, 14] {
+            let len = (size - 1) * 64 + 2 * size + JPEG_ROW_SLACK;
+            assert!(fits(size, len, 64));
+            assert!(!fits(size, len - 1, 64));
+        }
+        assert!(!fits(3, 4096, HUGE));
+        assert!(!fits(2, 4096, usize::MAX));
+    }
+
+    #[test]
+    fn ycc_to_rgba() {
+        let fits = |y, chroma, width, room| {
+            // The stubs write nothing, so the spare capacity has to be initialized.
+            let mut out = vec![[0; 4]; 1 + room];
+            out.truncate(1);
+            let fits = jpeg_ycc_to_rgba(y, chroma, width, &mut out).is_ok();
+            assert_eq!(out, vec![[0; 4]; if fits { 1 + width } else { 1 }]);
+            fits
+        };
+        let (width, padded) = (GROUP + 1, 2 * GROUP);
+        let full = &[0; 2 * GROUP][..];
+        let half = &full[..GROUP + JPEG_ROW_SLACK];
+        let with_short_row = |nth| {
+            let rows = |row: &'static [u8]| [0, 1, 2, 3].map(|i| &row[usize::from(i == nth)..]);
+            let ([cb, cr, ..], [a, b, c, d]) = (rows(full), rows(half));
+            [
+                JpegChroma::HalfSize {
+                    cb: [a, b],
+                    cr: [c, d],
+                },
+                JpegChroma::HalfWidth { cb: a, cr: b },
+                JpegChroma::Full { cb, cr },
+            ]
+        };
+        for chroma in with_short_row(usize::MAX) {
+            assert!(fits(full, chroma, width, padded));
+            assert!(fits(&full[..GROUP], chroma, GROUP, GROUP));
+            assert!(!fits(&full[1..], chroma, width, padded));
+            assert!(!fits(full, chroma, width, padded - 1));
+            assert!(!fits(full, chroma, usize::MAX, padded));
+        }
+        for (nth, kinds) in [(0, 3), (1, 3), (2, 1), (3, 1)] {
+            for chroma in with_short_row(nth).into_iter().take(kinds) {
+                assert!(!fits(full, chroma, width, padded));
+            }
+        }
+    }
+
+    #[test]
+    fn rgba_to_ycc420() {
+        let fits = |lens: [usize; 4], rgba_stride, width, row_pairs, chroma_stride| {
+            let rgba = vec![[0; 4]; lens[0]];
+            let [_, mut y, mut cb, mut cr] = lens.map(|len| vec![0; len]);
+            let ycc = [&mut *y, &mut *cb, &mut *cr];
+            jpeg_rgba_to_ycc420(&rgba, rgba_stride, width, row_pairs, ycc, chroma_stride).is_ok()
+        };
+        let chroma = 2 * 20 + GROUP / 2;
+        let lens = [5 * 50 + GROUP, 5 * 40 + GROUP, chroma, chroma];
+        assert!(fits(lens, 50, GROUP, 3, 20));
+        for nth in 0..4 {
+            let mut lens = lens;
+            lens[nth] -= 1;
+            assert!(!fits(lens, 50, GROUP, 3, 20));
+        }
+        assert!(fits(lens, 0, 2 * GROUP, 1, 0));
+        for width in [GROUP / 2, GROUP - 2, GROUP + GROUP / 2] {
+            assert!(!fits(lens, 0, width, 1, 0));
+        }
+        assert!(!fits(lens, usize::MAX / 4 + 1, GROUP, 0, 20));
+        assert!(!fits(lens, 0, GROUP, HUGE, 0));
+        assert!(!fits(lens, 50, GROUP, 1, HUGE));
+    }
+
+    #[test]
+    fn forward_transform() {
+        let fits = |len, stride, masks| {
+            let (samples, mut masks) = (vec![0; len], vec![[0; 4]; masks]);
+            jpeg_forward_transform(&samples, stride, &[ZERO; 2], &mut [ZERO; 2], &mut masks).is_ok()
+        };
+        assert!(fits(7 * 20 + 16, 20, 2));
+        assert!(!fits(7 * 20 + 15, 20, 2));
+        assert!(!fits(7 * 20 + 16, 20, 1));
+        assert!(!fits(7 * 20 + 16, 20, 3));
+        assert!(!fits(4096, usize::MAX / 7 + 1, 2));
     }
 }

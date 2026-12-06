@@ -2,8 +2,7 @@ use bun_aot::load::source_provider::{
     Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
 };
 use bun_ast::{Kind, Loader, Log, Msg, Range};
-use bun_core::strings;
-use bun_ptr::{ParentRef, detach_lifetime};
+use bun_ptr::detach_lifetime;
 use bun_sema::util::{FxHashMap, ShardedMap, SharedSort};
 use bun_threading::{Condvar, Guarded};
 use core::ptr::NonNull;
@@ -11,11 +10,12 @@ use std::borrow::Cow;
 
 use super::options::in_memory_files_by_path;
 use crate::BundleV2;
-use crate::ParseTask;
+use crate::DeferredBatchTask::DeferredBatch;
 use crate::bun_fs as Fs;
 use crate::bundle_v2::api::JSBundler::{
-    Load, LoadValue, MiniImportRecord, Plugin, RequestOwner, Resolve, ResolveValue,
+    Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, Resolve, ResolveOwner, ResolveValue,
 };
+use crate::bundle_v2::dispatch::CompletionHandle;
 use crate::options::Target;
 
 const FILE_NAMESPACE: &[u8] = b"file";
@@ -23,6 +23,8 @@ const FILE_NAMESPACE: &[u8] = b"file";
 #[derive(Default)]
 struct WaiterState {
     has_deferred: bool,
+    /// Of the thread that has lent the turn until it is woken.
+    sleeper: Option<CompletionHandle<'static>>,
     answer: Option<Answer>,
 }
 
@@ -49,7 +51,7 @@ impl PluginWaiter {
     pub fn defer(&self) {
         let mut state = self.state.lock();
         state.has_deferred = true;
-        self.changed.broadcast();
+        self.wake(&mut state);
     }
 
     pub(crate) fn answer_load(&self, value: LoadValue) {
@@ -69,7 +71,27 @@ impl PluginWaiter {
         debug_assert!(state.answer.is_none());
         state.answer = Some(answer);
         // Still locked: once the sleeper has the answer, `shut_down` may free the waiter.
+        self.wake(&mut state);
+    }
+
+    fn wake(&self, state: &mut WaiterState) {
+        if let Some(sleeper) = state.sleeper.take() {
+            sleeper.turn.answer_sent();
+        }
         self.changed.broadcast();
+    }
+
+    fn lend_turn<R>(&self, completion: CompletionHandle<'static>, wait: fn(&Self) -> R) -> R {
+        let mut state = self.state.lock();
+        if state.answer.is_some() || state.has_deferred {
+            drop(state);
+            return wait(self);
+        }
+        state.sleeper = Some(completion);
+        drop(state);
+        let result = completion.wait_for_plugins(|| wait(self));
+        completion.turn.answer_taken();
+        result
     }
 
     fn wait(&self) -> WakeReason {
@@ -78,7 +100,7 @@ impl PluginWaiter {
             if let Some(answer) = state.answer.take() {
                 return WakeReason::Answered(answer);
             }
-            if state.has_deferred {
+            if core::mem::take(&mut state.has_deferred) {
                 return WakeReason::Deferred;
             }
             self.changed.wait_guarded(&mut state);
@@ -126,10 +148,7 @@ impl WaiterPool {
 }
 
 struct PendingLoad {
-    load: Box<Load>,
-    task: Box<ParseTask<'static>>,
     path: Box<[u8]>,
-    told_path: Box<[u8]>,
     namespace: Box<[u8]>,
     waiter: NonNull<PluginWaiter>,
 }
@@ -163,6 +182,7 @@ unsafe impl Send for Carrier {}
 
 pub(crate) struct PluginRequests {
     plugins: SharedPlugins,
+    completion: CompletionHandle<'static>,
     post: Guarded<Carrier>,
     waiters: Guarded<WaiterPool>,
     deferred: Guarded<Vec<PendingDeferredLoad>>,
@@ -177,13 +197,13 @@ impl PluginRequests {
     pub(crate) fn new(bundle: NonNull<BundleV2<'static>>) -> PluginRequests {
         // SAFETY: the caller owns the carrier, and no other thread has it yet.
         let carrier = unsafe { bundle.as_ref() };
-        debug_assert!(carrier.completion.is_some());
         let working_directory = Fs::FileSystem::get().top_level_dir();
         let in_memory_files = carrier.file_map.into_iter();
         let in_memory_files =
             in_memory_files.flat_map(|files| in_memory_files_by_path(files, working_directory));
         PluginRequests {
             plugins: SharedPlugins(carrier.plugins.expect("plugin requests need plugins")),
+            completion: carrier.completion.expect("plugins come with one"),
             post: Guarded::new(Carrier(bundle)),
             waiters: Guarded::default(),
             deferred: Guarded::default(),
@@ -204,11 +224,19 @@ impl PluginRequests {
             return Ok(Resolution::NotHandled);
         }
 
+        let told_path = self.told_path(request.importer);
+        // SAFETY: this thread waits below for the answer, after which nothing reads the record.
+        let (source_file, specifier) = unsafe {
+            (
+                detach_lifetime(&told_path),
+                detach_lifetime(request.specifier),
+            )
+        };
         let record = MiniImportRecord {
             kind: request.kind,
-            source_file: (&*self.told_path(request.importer)).into(),
-            namespace: FILE_NAMESPACE.into(),
-            specifier: request.specifier.into(),
+            source_file,
+            namespace: FILE_NAMESPACE,
+            specifier,
             importer_source_index: u32::MAX,
             import_record_index: 0,
             range: Range::NONE,
@@ -216,15 +244,13 @@ impl PluginRequests {
             loader: None,
         };
         let waiter = self.waiters.lock().acquire();
-        let resolve = self.with_bundle(|bundle| {
+        self.with_bundle(|bundle| {
             let mut resolve = Box::new(Resolve::init(bundle, record));
-            resolve.owner = RequestOwner::Waiter(waiter);
-            resolve.dispatch();
-            resolve
+            resolve.owner = ResolveOwner::Waiter(waiter);
+            resolve.dispatch(bundle);
         });
         // SAFETY: the pool owns every waiter until `self` drops.
-        let answer = unsafe { waiter.as_ref() }.wait_for_answer();
-        drop(resolve);
+        let answer = self.wait_for_answer(unsafe { waiter.as_ref() });
         self.waiters.lock().release(waiter);
 
         match answer {
@@ -253,7 +279,8 @@ impl PluginRequests {
         }
         match self.written_keys.get(module.path) {
             Some(key) => Cow::Borrowed(&**key),
-            None => with_separators_of_host(module.path, cfg!(windows)),
+            // The compiler writes `C:/a/b.ts`. A filter may be written for `C:\a\b.ts`.
+            None => bun_paths::to_native(module.path),
         }
     }
 
@@ -282,7 +309,8 @@ impl PluginRequests {
 
         let pending = self.post_load(request);
         // SAFETY: the pool owns every waiter until `self` drops.
-        match unsafe { pending.waiter.as_ref() }.wait() {
+        let waiter = unsafe { pending.waiter.as_ref() };
+        match waiter.lend_turn(self.completion, PluginWaiter::wait) {
             WakeReason::Answered(answer) => {
                 self.release_load(pending);
                 loaded_from_value(
@@ -340,61 +368,38 @@ impl PluginRequests {
         work(unsafe { bundle.0.as_mut() })
     }
 
+    fn wait_for_answer(&self, waiter: &PluginWaiter) -> Answer {
+        waiter.lend_turn(self.completion, PluginWaiter::wait_for_answer)
+    }
+
     fn post_load(&self, request: &LoadRequest<'_>) -> PendingLoad {
-        let path: Box<[u8]> = request.module.path.into();
-        let told_path: Box<[u8]> = (&*self.told_path(request.module)).into();
-        let namespace: Box<[u8]> = request.module.namespace.into();
-        // SAFETY: both boxes go into the `PendingLoad` that owns the task and are freed after it.
-        // Moving a box does not move its bytes.
-        let task_path = unsafe {
-            Fs::Path::init_with_namespace(detach_lifetime(&told_path), detach_lifetime(&namespace))
-        };
         let waiter = self.waiters.lock().acquire();
-        self.with_bundle(|bundle| {
-            let mut task = Box::new(ParseTask {
-                path: task_path,
-                ctx: Some(ParentRef::from_ref_mut(bundle)),
-                known_target: Target::Bun,
-                loader: Some(request.default_loader),
-                ..Default::default()
-            });
-            let mut load = Box::new(Load::init(bundle, &mut task));
-            load.owner = RequestOwner::Waiter(waiter);
-            load.dispatch();
-            PendingLoad {
-                load,
-                task,
-                path,
-                told_path,
-                namespace,
-                waiter,
-            }
-        })
+        let owner = LoadOwner::Waiter {
+            waiter,
+            path: self.told_path(request.module).into(),
+            namespace: request.module.namespace.into(),
+        };
+        self.with_bundle(|bundle| Box::new(Load::init(bundle, owner)).dispatch(bundle));
+        PendingLoad {
+            path: request.module.path.into(),
+            namespace: request.module.namespace.into(),
+            waiter,
+        }
     }
 
     fn release_load(&self, pending: PendingLoad) -> (Vec<u8>, Vec<u8>) {
-        let PendingLoad {
-            load,
-            task,
-            path,
-            told_path,
-            namespace,
-            waiter,
-        } = pending;
-        drop(load);
-        drop(task);
-        drop(told_path);
-        self.waiters.lock().release(waiter);
-        (namespace.into_vec(), path.into_vec())
+        self.waiters.lock().release(pending.waiter);
+        (pending.namespace.into_vec(), pending.path.into_vec())
     }
 
     fn drain_defer_promises(&self) {
         debug_assert!(self.drain_waiter.state.lock().answer.is_none());
         let drain_waiter = NonNull::from_ref(self.drain_waiter.as_ref());
         self.with_bundle(|bundle| {
-            debug_assert!(bundle.drain_defer_task.waiter.is_none());
-            bundle.drain_defer_task.waiter = Some(drain_waiter);
-            bundle.drain_defer_task.schedule();
+            debug_assert!(bundle.drain_defer_task.waiter.get().is_none());
+            bundle.drain_defer_task.waiter.set(Some(drain_waiter));
+            // SAFETY: waited for below, by the only caller at a time.
+            unsafe { DeferredBatch::schedule(bundle) };
         });
         match self.drain_waiter.wait_for_answer() {
             Answer::Drained => {}
@@ -415,20 +420,11 @@ impl PluginRequests {
             file,
         } = entry;
         // SAFETY: the pool owns every waiter until `self` drops.
-        let value = load_value(unsafe { pending.waiter.as_ref() }.wait_for_answer());
+        let value = load_value(self.wait_for_answer(unsafe { pending.waiter.as_ref() }));
         let (namespace, path) = self.release_load(pending);
         let loaded = loaded_from_value(value, || file, default_loader, log);
         (namespace, path, loaded)
     }
-}
-
-// The compiler writes `C:/a/b.ts`. The bundler tells a plugin `C:\a\b.ts`, and a filter may be written for that.
-pub(super) fn with_separators_of_host(path: &[u8], is_windows: bool) -> Cow<'_, [u8]> {
-    if !is_windows || !strings::contains_char(path, b'/') {
-        return Cow::Borrowed(path);
-    }
-    let to_backslash = |&byte: &u8| if byte == b'/' { b'\\' } else { byte };
-    Cow::Owned(path.iter().map(to_backslash).collect())
 }
 
 fn load_value(answer: Answer) -> LoadValue {
@@ -456,7 +452,7 @@ fn resolution_from_value(value: ResolveValue, log: &mut Log) -> Result<Resolutio
             record_message(message, log)?;
             Ok(Resolution::NotHandled)
         }
-        ResolveValue::Pending | ResolveValue::Consumed => {
+        ResolveValue::Pending => {
             unreachable!("a resolve request is answered with a value")
         }
     }
@@ -479,7 +475,7 @@ fn loaded_from_value(
             record_message(message, log)?;
             Ok(Loaded::from_file(read_file(), default_loader))
         }
-        LoadValue::Pending | LoadValue::Consumed => {
+        LoadValue::Pending => {
             unreachable!("a load request is answered with a value")
         }
     }
@@ -538,15 +534,6 @@ mod tests {
             Ok(Loaded::Source { contents, loader: Loader::Ts, is_from_plugin: false })
                 if &**contents == b"from file"
         )
-    }
-
-    #[test]
-    fn told_paths_have_the_separators_of_the_host() {
-        assert_eq!(
-            &*with_separators_of_host(b"C:/a/b.ts", true),
-            b"C:\\a\\b.ts"
-        );
-        assert_eq!(&*with_separators_of_host(b"/a/b.ts", false), b"/a/b.ts");
     }
 
     #[test]

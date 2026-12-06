@@ -6,7 +6,7 @@ libraries/headers it provides.
 
 ## Adding a dependency
 
-1. Copy `libdeflate.ts` (the simplest direct dep) to `<name>.ts`
+1. Copy `brotli.ts` (the simplest direct dep) to `<name>.ts`
 2. Fill in `name`, `repo`, `commit`, `sources`, `includes`, `provides.includes`
 3. Add `import { <name> } from "./<name>.ts"` + entry in `allDeps` array in `index.ts`
 4. Add the name to `DepName` in `../source.ts`
@@ -37,6 +37,10 @@ Change the `commit` field. That's it. The build system computes a source
 identity hash from `sha256(commit + patch_contents)` — changing the commit
 invalidates `.ref`, triggers re-fetch, and everything downstream rebuilds.
 
+WebKit takes a second step: after changing `WEBKIT_VERSION`, run
+`bun run pin-webkit` to write the sha256 of the release's tarballs to
+`webkit.sha256`. A tarball that is not in there is not fetched.
+
 The `.github/workflows/update-<name>.yml` jobs do this automatically by
 sed'ing the `const <NAME>_COMMIT = "..."` line. If you rename that
 constant, update the workflow too.
@@ -49,7 +53,7 @@ which is the cue to diff the upstream `CMakeLists.txt`.
 
 ## Iterating on a dep from a local checkout
 
-To hack on a vendored dep (e.g. chase a bug in the mimalloc or libuv fork)
+To hack on a vendored dep (e.g. chase a bug in the mimalloc fork)
 without cutting a commit and bumping the pin each round, point the build at
 a git clone:
 
@@ -96,13 +100,12 @@ export const mydep: Dependency = {
   // Omit if this dep shouldn't appear there.
   versionMacro: "MYDEP",
 
-  // Optional: .patch files applied after extraction, or overlay files
-  // copied into source root (e.g. inject a CMakeLists.txt).
+  // Optional: .patch files applied after extraction.
   patches: ["patches/mydep/fix-something.patch"],
 
   // Optional: deps whose SOURCE must be ready before this one builds
   // (for -I cross-dep headers). See lsquic for an example.
-  fetchDeps: ["zlib"],
+  fetchDeps: ["boringssl"],
 
   // How to build. `direct` lists sources explicitly; emitDirect compiles
   // each as a first-class cc/cxx edge and the resulting .o's go straight
@@ -133,24 +136,19 @@ export const mydep: Dependency = {
 
 ## Build types
 
-- **`direct`**: Sources compiled as first-class `cc` edges in our ninja
+- **`direct`**: Sources compiled as first-class `cc` edges in our
   graph — no sub-process, no cmake configure, one job pool for everything, and
   LTO sees across the dep boundary into bun's call sites. See `DirectBuild` in
   `../source.ts`.
-- **`cargo`**: Rust deps (currently lolhtml and rust-argon2). See `CargoBuild` in `../source.ts`.
-- **`none`**: Header-only or prebuilt. No build step; `.ref` stamp is the output.
+- **`none`**: Header-only, prebuilt, or a Rust crate that the workspace names by path (lolhtml, rust-argon2). No build step; `.ref` stamp is the output.
 
 ## Worked examples
 
-- **libdeflate.ts** — simplest direct dep
+- **brotli.ts** — simplest direct dep
 - **mimalloc.ts** — direct build, single unity TU compiled as C++
-- **tinycc.ts** — direct build with a build-time codegen tool
-- **zlib.ts** — direct build with per-source SIMD `-m` flags + `.h.in` substitution
-- **cares.ts** — direct build with hand-written per-target config.h
-- **boringssl.ts** — direct build with NASM assembly (win-x64) and a large gen/ manifest; `forbidUndefined` (with libuv.ts) keeps a dep that bun points at mimalloc from calling libc's allocator behind its back
+- **tinycc.ts** — direct build with a build-time codegen tool; `enabled` for a dep that only some targets build
+- **boringssl.ts** — direct build with NASM assembly (win-x64) and a large gen/ manifest; `forbidUndefined` keeps a dep that bun points at mimalloc from calling libc's allocator behind its back
 - **sqlite.ts** — direct build, in-tree source (lives in `src/`, not `vendor/`)
-- **libuv.ts** — `enabled: cfg => cfg.windows` for a platform-only dep
-- **lolhtml.ts** — cargo build with rustflags
 - **webkit.ts** — `prebuilt`, and for a local checkout a direct build with
   source `groups` (bmalloc, WTF, JavaScriptCore), generator and executable
   `steps`, a per-group PCH, and file lists read from the checkout's own CMake
@@ -158,10 +156,10 @@ export const mydep: Dependency = {
 
 ## How a dep builds
 
-1. **fetch** → `vendor/<name>/.ref` stamp (`restat = 1`)
+1. **fetch** → `vendor/<name>/.ref` stamp
    - Downloads tarball, extracts, applies patches
    - `.ref` contains `sha256(commit + patches)[:16]`
-   - restat: if identity unchanged, no write, downstream pruned
+   - if identity unchanged, no write, nothing downstream reruns
 2. **compile** → one `cc`/`cxx`/`nasm` edge per source, after the fetch
    (order-only) and the dep's generated headers; the objects are inputs of
    bun's link

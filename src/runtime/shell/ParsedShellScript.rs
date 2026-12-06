@@ -76,7 +76,8 @@ impl ParsedShellScript {
 
     pub(crate) fn set_env(&self, cx: &mut JsScope<'_>, env: JsLocal<'_>) -> JsResult<()> {
         let global = cx.global();
-        let Some(value1) = env.to_js().get_object() else {
+        let env = env.to_js();
+        let Some(value1) = env.get_object() else {
             return Err(global.throw_invalid_arguments(format_args!("env must be an object")));
         };
 
@@ -106,12 +107,10 @@ impl ParsedShellScript {
             let keyslice = env_bytes(global, "env key", &key)?;
             // errdefer free(keyslice) — Drop on early-return handles this.
             let slice = env_bytes(global, "env value", &value.to_bun_string(global)?)?;
-            let keyref = EnvStr::init_ref_counted(keyslice);
-            let valueref = EnvStr::init_ref_counted(slice);
-
-            env.insert(keyref, valueref);
-            keyref.deref();
-            valueref.deref();
+            env.insert(
+                EnvStr::init_ref_counted(keyslice),
+                EnvStr::init_ref_counted(slice),
+            );
         }
         // Dropping the previous Option<EnvMap> deinits it.
         self.export_env.set(Some(env));
@@ -225,7 +224,7 @@ fn create_parsed_shell_script_impl(
                     return Err(global.throw(format_args!("{}", bstr::BStr::new(errstr))));
                 }
 
-                return Err(global.throw_error(err, "failed to lex/parse shell"));
+                return Err(global.throw_error(err, "Failed to parse the shell script"));
             }
         }
     };

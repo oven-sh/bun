@@ -31,7 +31,8 @@
 //!   old one conflicted with, so it finds those variances.
 //! - **A task that gives up at a limit isn't trusted** (`Checker::note_gave_up`). How far from a limit a computation
 //!   starts depends on what was computed before, which for a task includes the entries it found. It's discarded like an
-//!   invalid one, but its file waits for the last round.
+//!   invalid one, but its file waits for the last round. At a limit that every evaluation reaches, a task is trusted if
+//!   every earlier file is checked for good (`Checker::note_limit_for_every_caller`).
 //! - **A cycle is entered from the first file that leads to it.** What a query gets when it comes back around to
 //!   itself, or to a partial result it already has in place, depends on where the checker entered the cycle
 //!   (`Checker::close_ring_from`). `tsc --singleThreaded` enters from the first file in program order that leads there.
@@ -66,6 +67,9 @@
 //!   gets there. So a task ignores what a task of a later file has stored under a file, if the later task found an error
 //!   there and this task would still report it (`View::hides`). A task only moves forward in program order, so it
 //!   never finds such entries of its own. This covers the entries under nodes, not those under records.
+//! - **A task that finds an error while it prints a message is only trusted if it's first**
+//!   (`Checker::discard_task_unless_first`). tsc drops what it finds two messages deep. The check of an earlier file may
+//!   get there in more messages or in fewer, but not if it finds what the later task has stored.
 //! - **What a task stores about an expression of the file it visits never leaves the task**
 //!   (`crate::table::Location::KEEPS_VISITED_FILE_LOCAL`). That's most of what a check stores, and other tasks rarely
 //!   look it up. It's neither logged nor counted as a `Task::hold_back`.
@@ -81,17 +85,18 @@
 //!   comparisons that follow from either (`Checker::constraints_of_this_task`, `relations_of_this_task`). In a shared
 //!   table the first such result would stick for every task. They stay for the rest of the task, because its other
 //!   tables keep what was derived from them for that long.
-//! - Variances don't wait for a commit either. See `Claims`.
+//! - Variances don't wait for a commit either, unless a query closed a cycle through their measurement. See `Claims`.
 
 use super::task::{Task, tables_of, tables_written_immediately};
 use super::{Checker, Program, Query, Spare};
 use crate::local::{Log, node_word};
-use crate::program::{FileId, Files, ReadingNoTrees, Sym};
+use crate::program::{FileId, Files, Sym};
 use crate::session::Arena;
 use crate::table::{Prepared, Publish};
-use crate::util::{FxHashMap, SharedSort};
+use crate::util::{FxBuild, FxHashMap, SharedSort};
 use bun_threading::{Condvar, Guarded};
 use std::cell::{Cell, RefCell};
+use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -105,19 +110,24 @@ pub(super) struct Commits<'s> {
     cycle_commits: Guarded<Vec<CycleCommit>>,
     /// `Files::rank_of_file`, indexed by file.
     ranks_of_files: &'s [u32],
-    /// One bit per file. Set once a task that was checking another file has found an error while evaluating something
-    /// about this file, and has committed. See `View::hides`.
+    /// One bit per file. Set once a task has found an error while evaluating something about this file, and has committed.
+    /// See `View::hides`.
     with_errors: &'s [AtomicU32],
+    /// One bit per file. Set until the file's type errors have been collected. See `Checker::needs_argument_check`.
+    pending_checks: &'s [AtomicU32],
     /// `tables_written_immediately`
     immediate_tables: u128,
     /// `Program::commit_totals`
-    totals: [AtomicU64; 7],
+    totals: [AtomicU64; 10],
     /// `Program::count_entries_found`
     counts_entries_found: AtomicBool,
 }
 
 /// A commit that has waited for the mutex for longer than this has slept. `Mutex::lock` spins for a few microseconds.
 const LONGEST_WAIT_AWAKE: Duration = Duration::from_micros(50);
+
+/// A commit that has held the mutex for longer than this counts as a long hold in `Program::commit_totals`.
+const LONGEST_SHORT_HOLD: Duration = Duration::from_millis(1);
 
 /// What `Commits::prepare` has made of a task's `Log`.
 pub(super) struct PreparedLog {
@@ -152,10 +162,82 @@ pub(super) struct CycleCommit {
     number: u32,
     /// The keys from `Task::take_logged_at_cycles`, sorted. They cover the queries in the cycles and whatever else was
     /// stored while those queries were on the stack. A record key is its table's slot and `Publish::identity_of_logged`.
-    record_keys: Vec<(u32, u64)>,
-    node_keys: Vec<[u32; 3]>,
+    record_keys: SortedKeys<(u32, u64)>,
+    node_keys: SortedKeys<[u32; 3]>,
+    /// The files of `node_keys`, sorted.
+    files: Vec<u32>,
     /// Hashes of the queries in the cycles this commit resolves, sorted. See `Task::take_cycle_members`.
     members: Vec<u64>,
+}
+
+/// Nearly every lookup misses, because every task looks up what it has logged in every `CycleCommit`.
+struct SortedKeys<K> {
+    sorted: Vec<K>,
+    filter: KeyFilter,
+}
+
+impl<K: Copy + Ord + Hash> SortedKeys<K> {
+    fn new(mut keys: Vec<K>) -> SortedKeys<K> {
+        keys.shared_sort_unstable();
+        let filter = KeyFilter::new(keys.len(), keys.iter().map(KeyFilter::hash));
+        SortedKeys {
+            sorted: keys,
+            filter,
+        }
+    }
+
+    /// True if one of `keys` is in the list. Each comes with its `KeyFilter::hash`.
+    fn contain_any(&self, keys: &[(u64, K)]) -> bool {
+        (keys.iter()).any(|(hash, key)| {
+            self.filter.may_hold(*hash) && self.sorted.binary_search(key).is_ok()
+        })
+    }
+}
+
+fn with_hashes<K: Hash>(keys: Vec<K>) -> Vec<(u64, K)> {
+    let with_hash = |key| (KeyFilter::hash(&key), key);
+    keys.into_iter().map(with_hash).collect()
+}
+
+/// A Bloom filter with two bits for each key, both in one word.
+struct KeyFilter {
+    /// A power of two of them.
+    words: Box<[u64]>,
+}
+
+impl KeyFilter {
+    const KEYS_PER_WORD: usize = 4;
+
+    fn hash<K: Hash>(key: &K) -> u64 {
+        FxBuild.hash_one(key)
+    }
+
+    fn new(count: usize, hashes: impl Iterator<Item = u64>) -> KeyFilter {
+        let words = count.div_ceil(Self::KEYS_PER_WORD).next_power_of_two();
+        let mut filter = KeyFilter {
+            words: vec![0; words].into_boxed_slice(),
+        };
+        for hash in hashes {
+            filter.words[filter.word_of(hash)] |= Self::bits(hash);
+        }
+        filter
+    }
+
+    #[inline]
+    fn word_of(&self, hash: u64) -> usize {
+        (hash >> 12) as usize & (self.words.len() - 1)
+    }
+
+    #[inline]
+    fn bits(hash: u64) -> u64 {
+        1 << (hash & 63) | 1 << (hash >> 6 & 63)
+    }
+
+    #[inline]
+    fn may_hold(&self, hash: u64) -> bool {
+        let bits = Self::bits(hash);
+        self.words[self.word_of(hash)] & bits == bits
+    }
 }
 
 impl Drop for Commits<'_> {
@@ -181,6 +263,7 @@ impl<'s> Commits<'s> {
             cycle_commits: Guarded::default(),
             ranks_of_files: &[],
             with_errors: &[],
+            pending_checks: &[],
             immediate_tables: tables_written_immediately(),
             totals: Default::default(),
             counts_entries_found: AtomicBool::new(false),
@@ -192,6 +275,12 @@ impl<'s> Commits<'s> {
         if waited > LONGEST_WAIT_AWAKE {
             self.totals[6].fetch_add(1, Ordering::Relaxed);
         }
+        if held > LONGEST_SHORT_HOLD {
+            let more = [1, held.as_nanos() as u64, stored[0] + stored[1]];
+            for (total, more) in self.totals[7..].iter().zip(more) {
+                total.fetch_add(more, Ordering::Relaxed);
+            }
+        }
         let (waited, held) = (waited.as_nanos() as u64, held.as_nanos() as u64);
         let more = [1, stored[0] + stored[1], held, waited, stored[1]];
         for (total, more) in self.totals.iter().zip(more) {
@@ -200,7 +289,7 @@ impl<'s> Commits<'s> {
     }
 
     /// `Program::commit_totals`
-    pub(super) fn totals(&self) -> [u64; 7] {
+    pub(super) fn totals(&self) -> [u64; 10] {
         (self.totals.each_ref()).map(|total| total.load(Ordering::Relaxed))
     }
 
@@ -226,8 +315,10 @@ impl<'s> Commits<'s> {
 
     /// `ranks` is `Files::rank_of_file`, indexed by file. Without this call, no task hides anything. See `View::hides`.
     pub(super) fn for_files(mut self, ranks: &'s [u32], arena: &'s Arena) -> Commits<'s> {
-        let words = (0..ranks.len().div_ceil(32)).map(|_| AtomicU32::new(0));
-        (self.ranks_of_files, self.with_errors) = (ranks, arena.alloc_slice_fill_iter(words));
+        let words = || (0..ranks.len().div_ceil(32)).map(|_| AtomicU32::new(0));
+        self.ranks_of_files = ranks;
+        self.with_errors = arena.alloc_slice_fill_iter(words());
+        self.pending_checks = arena.alloc_slice_fill_iter(words());
         self
     }
 
@@ -280,6 +371,22 @@ impl<'s> Commits<'s> {
         PreparedLog { entries, records }
     }
 
+    /// This comes before the first variances and the first entry, so a task that finds one of them also sees this.
+    fn announce_cycles(
+        &self,
+        ring: Option<CycleCommit>,
+        number: u32,
+        register_variances: impl FnOnce(),
+    ) {
+        if let Some(ring) = ring {
+            self.cycle_commits
+                .lock()
+                .push(CycleCommit { number, ..ring });
+            self.numbers.with_a_cycle.store(number, Ordering::Release);
+        }
+        register_variances();
+    }
+
     /// Stores the entries of commit `number`, in the order described at the top of this file. The caller holds the mutex.
     /// `tables` is indexed by slot. Returns how many entries it stored under records, and how many under nodes and
     /// symbols.
@@ -288,17 +395,9 @@ impl<'s> Commits<'s> {
         tables: &[&dyn Publish<'s>],
         prepared: &PreparedLog,
         number: u32,
-        ring: Option<CycleCommit>,
     ) -> [u64; 2] {
         let mut stored = [0; 2];
         self.numbers.begun.store(number, Ordering::Release);
-        // This comes before the first entry, so a task that finds an entry also sees this.
-        if let Some(ring) = ring {
-            self.cycle_commits
-                .lock()
-                .push(CycleCommit { number, ..ring });
-            self.numbers.with_a_cycle.store(number, Ordering::Release);
-        }
         let (under_records, under_nodes) = prepared.entries.split_at(prepared.records);
         for (entries, stored) in [under_records, under_nodes].into_iter().zip(&mut stored) {
             for &entry in entries {
@@ -376,6 +475,15 @@ impl View<'_> {
         }
     }
 
+    /// `snapshot_of`, or `None` if the task may ignore some of the commits that it sees in `file` (`hides`).
+    #[inline]
+    pub(super) fn snapshot_without_hidden_commits(&self, file: FileId) -> Option<u32> {
+        match self.may_hide_commits(file) {
+            true => None,
+            false => Some(self.snapshot_of(file)),
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn touch(&self, file: FileId) -> u32 {
@@ -437,9 +545,13 @@ impl View<'_> {
     /// without errors lose nothing.
     #[inline]
     pub(crate) fn hides(&self, file: FileId, commit: u32) -> bool {
+        self.may_hide_commits(file) && self.hides_a_later_commit(file, commit)
+    }
+
+    #[inline]
+    fn may_hide_commits(&self, file: FileId) -> bool {
         let word = self.with_errors.get(file.idx() / 32);
         word.is_some_and(|it| it.load(Ordering::Relaxed) >> (file.0 % 32) & 1 != 0)
-            && self.hides_a_later_commit(file, commit)
     }
 
     #[cold]
@@ -559,9 +671,10 @@ pub(super) enum NotShared {
 impl<'s> Program<'s> {
     /// So far: commits, the entries that they stored, the nanoseconds that all tasks together held the mutex of
     /// `Checker::commit` and waited for it, how many of the entries are under nodes and symbols, and how many of those a
-    /// task other than the one that stored them has found (`count_entries_found`), and how many of the commits slept
-    /// in front of the mutex.
-    pub fn commit_totals(&self) -> [u64; 7] {
+    /// task other than the one that stored them has found (`count_entries_found`), how many of the commits slept
+    /// in front of the mutex, and of the commits that held it for longer than a millisecond their number, their
+    /// nanoseconds and the entries that they stored.
+    pub fn commit_totals(&self) -> [u64; 10] {
         self.commits.totals()
     }
 
@@ -643,6 +756,25 @@ impl<'s> Program<'s> {
         drop(table);
         claims.has_changed.notify_all();
         not_registered
+    }
+
+    /// A task is going to check `file` and report its type errors. Call before any task begins.
+    pub fn set_check_pending(&self, file: FileId) {
+        if let Some(word) = self.commits.pending_checks.get(file.idx() / 32) {
+            word.fetch_or(1 << (file.0 % 32), Ordering::Relaxed);
+        }
+    }
+
+    /// `file` is checked for good.
+    fn clear_check_pending(&self, file: FileId) {
+        if let Some(word) = self.commits.pending_checks.get(file.idx() / 32) {
+            word.fetch_and(!(1 << (file.0 % 32)), Ordering::Release);
+        }
+    }
+
+    pub(super) fn is_check_pending(&self, file: FileId) -> bool {
+        let word = self.commits.pending_checks.get(file.idx() / 32);
+        word.is_some_and(|it| it.load(Ordering::Acquire) >> (file.0 % 32) & 1 != 0)
     }
 
     /// Returns the number of the last commit that has finished storing.
@@ -752,7 +884,11 @@ impl<'s> Checker<'_, 's> {
     fn on_idle(&mut self) {
         self.discard_if_missed_cycle_member();
         // A commit here would store the members of a cycle that are in other files, and withhold those in this one.
-        if self.is_commit_due() && !self.task.was_discarded() && !self.task.has_resolved_a_cycle() {
+        if self.is_commit_due()
+            && !self.task.was_discarded()
+            && !self.task.has_resolved_a_cycle()
+            && !self.task.commits_only_between_files()
+        {
             let is_between_files = false;
             self.commit(is_between_files);
         } else if let Some(view) = self.task.view() {
@@ -789,7 +925,11 @@ impl<'s> Checker<'_, 's> {
         // Copied because `identities_of` borrows the task's buffer again.
         let (record_keys, node_keys) = self.task.logged_since_idle();
         let (record_keys, node_keys) = (record_keys.to_vec(), node_keys.to_vec());
-        let record_keys = identities_of(&tables_of(self.p), &self.task, &record_keys);
+        let record_keys = match record_keys.is_empty() {
+            true => Vec::new(),
+            false => identities_of(&tables_of(self.p), &self.task, &record_keys),
+        };
+        let (record_keys, node_keys) = (with_hashes(record_keys), with_hashes(node_keys));
         let cycle_commits = self.p.commits.cycle_commits.lock();
         let from =
             cycle_commits.partition_point(|ring| ring.number <= last_idle_commit.min(compared));
@@ -799,15 +939,11 @@ impl<'s> Checker<'_, 's> {
         };
         let has_missed = cycle_commits[from..].iter().any(|ring| {
             ring.number > compared
-                && ring.node_keys.iter().any(|key| key[1] == view.pinned.get())
+                && ring.files.binary_search(&view.pinned.get()).is_ok()
                 && !is_of_later_file(ring.number)
                 || ring.number > last_idle_commit
-                    && (record_keys
-                        .iter()
-                        .any(|key| ring.record_keys.binary_search(key).is_ok())
-                        || node_keys
-                            .iter()
-                            .any(|key| ring.node_keys.binary_search(key).is_ok()))
+                    && (ring.record_keys.contain_any(&record_keys)
+                        || ring.node_keys.contain_any(&node_keys))
         });
         view.compared_with_pinned.set(compared.max(newest));
         if has_missed && !self.task.was_discarded() {
@@ -877,6 +1013,7 @@ impl<'s> Checker<'_, 's> {
                     continue;
                 };
                 self.instantiations_up_to_a_limit.clear();
+                self.mapped_constraints_up_to_a_limit.clear();
                 let hits = self.instantiation_limit_hits;
                 self.instantiate(ty, mapper);
                 self.instantiations_spent_on_refused += u64::from(self.instantiation_count);
@@ -901,6 +1038,7 @@ impl<'s> Checker<'_, 's> {
         self.refused_instantiations_tried
             .extend(chains.into_iter().flatten());
         self.instantiations_up_to_a_limit.clear();
+        self.mapped_constraints_up_to_a_limit.clear();
         match has_computed {
             true => RefusedInstantiations::Computed,
             false => RefusedInstantiations::StillRefused,
@@ -936,8 +1074,10 @@ impl<'s> Checker<'_, 's> {
         debug_assert!(self.stack.is_empty());
         for &entry in &cycles.0 {
             let has_tree = |file: FileId| {
-                let module = self.files().module(file);
-                !module.is_leaf || module.bound.symbols.len() > 0 || !module.hir.stmts.is_empty()
+                let files = self.files();
+                !files.module(file).is_leaf
+                    || files.bound(file).symbols.len() > 0
+                    || !files.hir(file).stmts.is_empty()
             };
             if !entry.file_that_names_it().is_some_and(has_tree) {
                 continue;
@@ -976,6 +1116,9 @@ impl<'s> Checker<'_, 's> {
                 Query::BaseConstructor(class) => {
                     self.base_constructor_type_of_class(class);
                 }
+                Query::Variances(sym) => {
+                    self.variances_of(sym);
+                }
                 Query::AliasTarget(_)
                 | Query::InitializerIsUndefined(..)
                 | Query::ReturnOfSignature(_)
@@ -1005,10 +1148,12 @@ impl<'s> Checker<'_, 's> {
     pub fn commit_after_file(&mut self, is_last: bool) -> bool {
         self.discard_if_missed_cycle_member();
         // The last round's task commits once, when it ends. See `is_commit_due`. It's never discarded.
-        if self.task.is_trusted() && !is_last && !self.task.was_discarded() {
-            return true;
+        let commits_later = self.task.is_trusted() && !is_last && !self.task.was_discarded();
+        let is_kept = commits_later || self.commit(true);
+        if is_kept && let Some(file) = self.task.file {
+            self.p.clear_check_pending(file);
         }
-        self.commit(true)
+        is_kept
     }
 
     /// See the top of this file. Nothing may be in progress in the task.
@@ -1048,12 +1193,14 @@ impl<'s> Checker<'_, 's> {
                 record_keys.extend(identities_of(&tables, &self.task, logged));
                 node_keys.extend_from_slice(log.node_keys.get(from[1]..to[1]).unwrap_or(&[]));
             }
-            record_keys.shared_sort_unstable();
-            node_keys.shared_sort_unstable();
+            let mut files: Vec<u32> = node_keys.iter().map(|key| key[1]).collect();
+            files.shared_sort_unstable();
+            files.dedup();
             CycleCommit {
                 number: 0,
-                record_keys,
-                node_keys,
+                record_keys: SortedKeys::new(record_keys),
+                node_keys: SortedKeys::new(node_keys),
+                files,
                 members: self.task.take_cycle_members(),
             }
         });
@@ -1075,13 +1222,15 @@ impl<'s> Checker<'_, 's> {
         let number = *committing + 1;
         *committing = number;
         // Set before the commit stores, so a task that finds one of its entries also sees these.
+        self.work_at_last_error = 0;
         for file in self.files_with_errors.drain() {
             if let Some(word) = p.commits.with_errors.get(file.idx() / 32) {
                 word.fetch_or(1 << (file.0 % 32), Ordering::Relaxed);
             }
         }
         p.commits.numbers.ranks.lock().push(rank);
-        p.register_notes(&self.task);
+        p.commits
+            .announce_cycles(ring, number, || p.register_notes(&self.task));
         let task = &self.task;
         // Which of two tasks reports under a query is decided by the order of their commits.
         if !reported.is_empty() {
@@ -1090,7 +1239,7 @@ impl<'s> Checker<'_, 's> {
             });
             p.publish_reported(task.number(), reported);
         }
-        let stored = (p.commits).store(&tables, &prepared, number, ring);
+        let stored = (p.commits).store(&tables, &prepared, number);
         let held = entered.elapsed();
         drop(committing);
         p.commits.note_commit(stored, waited, held);
@@ -1100,6 +1249,8 @@ impl<'s> Checker<'_, 's> {
         task.resume_writing_immediately();
         task.buffer().recycle_log(log);
         task.buffer().recycle_prepared(prepared.entries);
+        self.has_uncommitted_measurement_cycle = false;
+        self.variances_awaiting_commit.get_mut().clear();
         true
     }
 
@@ -1178,7 +1329,6 @@ impl CyclesEntered {
     }
 
     pub fn retain_within_reach_of(&mut self, files: &Files<'_>, visited: &[FileId]) {
-        let _reading = ReadingNoTrees::begin();
         let is_reached = files.reached_from(visited.to_vec());
         self.0.retain(|entry| {
             let file = entry.file_that_names_it();
@@ -1193,4 +1343,58 @@ pub enum RefusedInstantiations {
     None,
     Computed,
     StillRefused,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Commits, CycleCommit, KeyFilter, SortedKeys, with_hashes};
+    use crate::session::Session;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn cycles_are_announced_before_variances_are_registered() {
+        let session = Session::new();
+        let commits = Commits::new_in(session.arena());
+        let view = commits.view(1);
+        assert!(!view.overlaps_a_cycle_commit());
+        let ring = CycleCommit {
+            number: 0,
+            record_keys: SortedKeys::new(Vec::new()),
+            node_keys: SortedKeys::new(Vec::new()),
+            files: Vec::new(),
+            members: Vec::new(),
+        };
+        let mut are_registered = false;
+        commits.announce_cycles(Some(ring), 1, || {
+            assert!(view.overlaps_a_cycle_commit());
+            are_registered = true;
+        });
+        assert!(are_registered);
+        assert_eq!(commits.numbers.begun.load(Ordering::Acquire), 0);
+        assert_eq!(commits.cycle_commits.lock()[0].number, 1);
+    }
+
+    #[test]
+    fn sorted_keys_find_members() {
+        let held: Vec<(u32, u64)> = (0..1000).map(|at| (at % 7, u64::from(at) * 3)).collect();
+        let keys = SortedKeys::new(held.clone());
+        for key in with_hashes(held) {
+            assert!(keys.contain_any(&[key]));
+        }
+        let absent: Vec<(u32, u64)> = (0..1000)
+            .map(|at| (at % 7, u64::from(at) * 3 + 1))
+            .collect();
+        assert!(!keys.contain_any(&with_hashes(absent)));
+        let none: SortedKeys<[u32; 3]> = SortedKeys::new(Vec::new());
+        assert!(!none.contain_any(&with_hashes(vec![[0, 1, 2]])));
+    }
+
+    #[test]
+    fn filter_rejects_absent_keys() {
+        let hashes = |from: u32| (from..from + 4096).map(|at| KeyFilter::hash(&[at % 9, at, 1]));
+        let filter = KeyFilter::new(4096, hashes(0));
+        assert!(hashes(0).all(|hash| filter.may_hold(hash)));
+        let accepted = hashes(100_000).filter(|&hash| filter.may_hold(hash));
+        assert!(accepted.count() < 4096 / 16);
+    }
 }

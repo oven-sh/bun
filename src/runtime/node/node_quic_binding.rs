@@ -10,6 +10,7 @@ use super::quic::{callbacks, endpoint, session, stream};
 /// prefix (Node: `QUIC_JS_CALLBACKS` in node/src/quic/bindingdata.h).
 const QUIC_CALLBACK_NAMES: &[&str] = &[
     "EndpointClose",
+    "SessionApplication",
     "SessionClose",
     "SessionEarlyDataRejected",
     "SessionGoaway",
@@ -24,12 +25,14 @@ const QUIC_CALLBACK_NAMES: &[&str] = &[
     "SessionPathValidation",
     "SessionTicket",
     "SessionVersionNegotiation",
+    "StreamAvailable",
     "StreamBlocked",
     "StreamClose",
     "StreamCreated",
     "StreamDrain",
     "StreamHeaders",
     "StreamReset",
+    "StreamStopSending",
     "StreamTrailers",
 ];
 
@@ -40,14 +43,7 @@ pub(crate) fn set_callbacks<'a>(
     let global = cx.global();
     // Only the first call takes effect; subsequent calls are ignored
     // (node/src/quic/bindingdata.cc `BindingData::SetCallbacks`).
-    if global
-        .bun_vm()
-        .as_mut()
-        .rare_data()
-        .node_quic_callbacks
-        .get()
-        .is_some()
-    {
+    if global.bun_vm().rare_data().node_quic_callbacks.get().has() {
         return Ok(());
     }
     let callbacks_obj = callbacks.to_js();
@@ -267,6 +263,7 @@ pub(crate) fn binding(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         "WANTS_HEADERS" => wants_headers,
         "WANTS_RESET" => wants_reset,
         "WANTS_TRAILERS" => wants_trailers,
+        "WANTS_STOP_SENDING" => wants_stop_sending,
         "RECEIVED_EARLY_DATA" => received_early_data,
         "WRITE_DESIRED_SIZE" => write_desired_size,
         "HIGH_WATER_MARK" => high_water_mark,

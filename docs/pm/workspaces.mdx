@@ -56,6 +56,8 @@ The `"workspaces"` key in the root `package.json` lists the subdirectories to tr
 
 A negative pattern removes what the globs match, wherever it is in the list. `!dir/**` removes `dir` and everything below it. A negative pattern does not remove a directory that is listed by its path. `bun run --filter` and `--workspaces` skip the excluded packages too.
 
+An entry without a `/` can separate directories with backslashes, so `"packages\\*"` is the same as `"packages/*"`. On macOS and Linux, a backslash before a bracket, or in a glob that has a `/`, escapes the next character, as in `"apps/\\[id\\]/*"`.
+
 Each workspace has its own `package.json`. To reference another package in the monorepo, use a semver range or the workspace protocol (for example `workspace:*`) as the version in your `package.json`.
 
 ```json packages/pkg-a/package.json icon="file-json"
@@ -147,13 +149,9 @@ or from the root `package.json`, next to the workspace globs:
 
 (entries are workspace paths or package names)
 
-For that workspace `bun install` then behaves as a hoisting barrier — nothing it depends on,
-directly or transitively (including through other workspaces it depends on), is placed above
-`apps/desktop/node_modules`, so that directory is a complete tree — and materializes those
-packages as real copies instead of hardlinks / clones from the cache, so tools that rewrite them
-cannot affect the cache or other projects. All other workspaces keep hoisting to the root as usual. The lockfile does not record the setting. Bun reads it from `package.json` on every install, `--frozen-lockfile` included, so the lockfile is the same with and without it.
-This setting has no effect with the isolated linker, where every package already resolves only its
-own dependencies.
+Bun then puts every package that workspace needs, directly, transitively or through other workspaces, in its own `node_modules`, so that folder is a complete tree. Those packages are real copies, not hardlinks to the cache, so a tool that rewrites them can't change the cache or other projects. The other workspaces still hoist to the root.
+
+The lockfile doesn't record the setting. Bun reads it from `package.json` on every install, `--frozen-lockfile` included. It has no effect with the isolated linker, where every package already gets a folder of its own dependencies.
 
 ## Share versions with Catalogs
 

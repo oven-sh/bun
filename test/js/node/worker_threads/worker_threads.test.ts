@@ -1,5 +1,5 @@
 import { describe, expect, it, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, tempDir, tls, tmpdirSync } from "harness";
+import { bunEnv, bunExe, isDebug, isLinux, isWindows, tempDir, tls, tmpdirSync } from "harness";
 import { once } from "node:events";
 import fs from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -244,8 +244,9 @@ test("receiveMessageOnPort works across threads", async () => {
   let sharedBuffer = new SharedArrayBuffer(8);
   let sharedBufferView = new Int32Array(sharedBuffer);
   let msg = { sharedBuffer };
+  const woken = Atomics.waitAsync(sharedBufferView, 0, 0).value;
   worker.postMessage(msg);
-  expect(await Atomics.waitAsync(sharedBufferView, 0, 0).value).toBe("ok");
+  expect(await woken).toBe("ok");
   const message = receiveMessageOnPort(port1);
   expect(message).toBeDefined();
   expect(message!.message).toBe("done!");
@@ -370,6 +371,51 @@ describe("execArgv option", async () => {
     await run('["--no-warnings"]', '["--no-warnings"]\n');
   });
   // TODO(@190n) get our handling of non-string array elements in line with Node's
+});
+
+test("node:net autoSelectFamily defaults are per thread", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const net = require("node:net");
+      const { once } = require("node:events");
+      const { Worker } = require("node:worker_threads");
+      const read = "[net.getDefaultAutoSelectFamily(), net.getDefaultAutoSelectFamilyAttemptTimeout()]";
+      const set = "net.setDefaultAutoSelectFamily(false); net.setDefaultAutoSelectFamilyAttemptTimeout(1234);";
+      async function inWorker(code, options) {
+        const worker = new Worker(
+          'const net = require("node:net");' + code + 'require("node:worker_threads").parentPort.postMessage(' + read + ")",
+          { eval: true, ...options },
+        );
+        return (await once(worker, "message"))[0];
+      }
+      (async () => {
+        const workerThatSets = await inWorker(set);
+        const mainAfterWorkerSet = eval(read);
+        const workerWithFlag = await inWorker("", { execArgv: ["--no-network-family-autoselection"] });
+        const mainAfterWorkerFlag = eval(read);
+        eval(set);
+        const workerAfterMainSet = await inWorker("");
+        console.log(JSON.stringify({ workerThatSets, mainAfterWorkerSet, workerWithFlag, mainAfterWorkerFlag, workerAfterMainSet }));
+      })();
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual({
+    workerThatSets: [false, 1234],
+    mainAfterWorkerSet: [true, 500],
+    workerWithFlag: [false, 500],
+    mainAfterWorkerFlag: [true, 500],
+    workerAfterMainSet: [true, 500],
+  });
+  expect(exitCode).toBe(0);
 });
 
 test("eval does not leak source code", async () => {
@@ -790,6 +836,118 @@ test.concurrent.each([
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ lines: stdout.trim().split("\n").sort(), stderr }).toEqual({ lines, stderr: "" });
   expect(exitCode).toBe(0);
+});
+
+describe.skipIf(isWindows)("no file descriptor is left for the worker's event loop", () => {
+  const start = {
+    node: /* js */ `() => new Promise(resolve => {
+      const events = [];
+      new (require("node:worker_threads").Worker)("", { eval: true })
+        .on("online", () => events.push("online"))
+        .on("error", e => events.push(e.code + " " + e.message))
+        .on("exit", code => resolve([...events, code]));
+    })`,
+    web: /* js */ `() => new Promise(resolve => {
+      const events = [];
+      const worker = new Worker("data:text/javascript,");
+      worker.addEventListener("open", () => events.push("online"));
+      worker.addEventListener("error", e => events.push(e.message));
+      worker.addEventListener("close", e => resolve([...events, e.code]));
+    })`,
+  };
+  const failure = {
+    node: ["ERR_WORKER_INIT_FAILED Worker initialization failure: EMFILE", 0],
+    web: ["Error: Worker initialization failure: EMFILE", 1],
+  };
+
+  // epoll takes a second descriptor for its eventfd.
+  describe.each(isLinux ? [0, 1] : [0])("%d free", free => {
+    test.concurrent.each(["node", "web"] as const)("a %s worker gets 'error' and the next one starts", async kind => {
+      const fixture = /* js */ `
+        const fs = require("node:fs");
+        const start = ${start[kind]};
+        (async () => {
+          const before = await start();
+          const held = [];
+          for (;;) { try { held.push(fs.openSync("/dev/null", "r")); } catch { break; } }
+          for (const fd of held.splice(0, ${free})) fs.closeSync(fd);
+          const failed = await start();
+          let reopened = 0;
+          for (;;) { try { held.push(fs.openSync("/dev/null", "r")); reopened++; } catch { break; } }
+          for (const fd of held) fs.closeSync(fd);
+          console.log(JSON.stringify({ before, failed, reopened, after: await start() }));
+        })();
+      `;
+      await using proc = Bun.spawn({
+        cmd: ["/bin/sh", "-c", `ulimit -n 256 && exec "$1" --no-install -e "$2"`, "sh", bunExe(), fixture],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout.trim(), stderr }).toEqual({
+        stdout: JSON.stringify({
+          before: ["online", 0],
+          failed: failure[kind],
+          reopened: free,
+          after: ["online", 0],
+        }),
+        stderr: "",
+      });
+      expect(exitCode).toBe(0);
+    });
+  });
+});
+
+describe("a port sent to a worker that never received it is closed", () => {
+  const send = {
+    workerData: `worker = new Worker(entry, { workerData: port2, transferList: [port2] });`,
+    postMessage: `worker = new Worker(entry); worker.postMessage(port2, [port2]);`,
+    "postMessage of a Web Worker": `worker = new globalThis.Worker(entry); worker.postMessage(port2, [port2]);`,
+  };
+  // A debug build opens a file for each built-in module that it loads.
+  const why = ["the entry point is missing", ...(isWindows || isDebug ? [] : ["no file descriptor is left"])];
+
+  describe.each(why)("%s", why => {
+    test.concurrent.each(Object.entries(send))("%s", async (_, send) => {
+      using dir = tempDir("worker-undelivered-port", {});
+      const fixture = /* js */ `
+        const fs = require("node:fs");
+        const { Worker, MessageChannel } = require("node:worker_threads");
+        const entry = require("node:path").resolve("missing.js");
+        console.log("start");
+        const held = [];
+        if (${why === "no file descriptor is left"}) for (;;) { try { held.push(fs.openSync("/dev/null", "r")); } catch { break; } }
+        const { port1, port2 } = new MessageChannel();
+        port1.on("message", () => {});
+        port1.on("close", () => {
+          console.log("close");
+          // LeakSanitizer needs one at exit.
+          for (const fd of held) fs.closeSync(fd);
+        });
+        ${send}
+        let isOutOfFiles = false;
+        const onError = e => void (isOutOfFiles = e.message.includes("EMFILE"));
+        if (worker.on) worker.on("error", onError);
+        else worker.addEventListener("error", onError);
+        process.on("exit", () => console.log(isOutOfFiles));
+      `;
+      const cmd = [bunExe(), "--no-install", "-e", fixture];
+      await using proc = Bun.spawn({
+        cmd: isWindows ? cmd : ["/bin/sh", "-c", `ulimit -n 256 && exec "$@"`, "sh", ...cmd],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr }).toEqual({
+        stdout: `start\nclose\n${why === "no file descriptor is left"}\n`,
+        stderr: "",
+      });
+      expect(exitCode).toBe(0);
+    });
+  });
 });
 
 describe("getHeapSnapshot", () => {
@@ -2565,13 +2723,14 @@ describe("'online' precedes the worker's first message", () => {
 // Each of these terminates a worker (or exits the process) while some off-thread
 // or cross-thread work of that worker is still pending. They exercise the
 // refusal / wait paths of VM teardown; a broken build crashes or trips ASAN
-// rather than failing an assertion.
+// rather than failing an assertion. A listener on `parentPort` keeps a worker
+// that is done early from ending by itself.
 describe("terminate with work in flight", () => {
   test("a transpile queued on the thread pool that starts after terminate()", async () => {
     using dir = tempDir("worker-terminate-transpile", {
       // large enough that the pool job is still queued/running at terminate
       "big.ts": Array.from({ length: 4000 }, (_, i) => `export const v${i}: number = ${i};`).join("\n"),
-      "w.js": `require("worker_threads").parentPort.postMessage("go"); import("./big.ts").then(() => {});`,
+      "w.js": `require("worker_threads").parentPort.on("message", () => {}).postMessage("go"); import("./big.ts").then(() => {});`,
     });
     for (let i = 0; i < 8; i++) {
       const w = new Worker(join(String(dir), "w.js"));
@@ -2585,7 +2744,7 @@ describe("terminate with work in flight", () => {
       const w = new Worker(
         `const { parentPort } = require("worker_threads");
          crypto.subtle.digest("SHA-256", new Uint8Array(64 << 20)).then(() => {});
-         parentPort.postMessage("go");`,
+         parentPort.on("message", () => {}).postMessage("go");`,
         { eval: true },
       );
       await new Promise(r => w.once("message", r));
@@ -2601,7 +2760,7 @@ describe("terminate with work in flight", () => {
          const buf = Buffer.alloc(32 << 20, "a");
          zlib.deflate(buf, () => {});
          zlib.brotliCompress(buf.subarray(0, 4 << 20), () => {});
-         parentPort.postMessage("go");`,
+         parentPort.on("message", () => {}).postMessage("go");`,
         { eval: true },
       );
       await new Promise(r => w.once("message", r));
@@ -3025,7 +3184,7 @@ describe("VM teardown ordering", () => {
          const w = new Worker(
            'const { workerData, parentPort } = require("worker_threads");' +
            'const s3 = new Bun.S3Client({ accessKeyId: "k", secretAccessKey: "s", bucket: "b", endpoint: workerData.url, retry: 3 });' +
-           // writer(): a MultiPartUpload, whose single-send failure path retries.
+           // writer(): its single PUT retries on failure.
            'const wr = s3.file("key").writer({ retry: 3 }); wr.write(Buffer.alloc(1024 * 1024)); wr.end().catch(() => {});' +
            'parentPort.postMessage("uploading");',
            { eval: true, workerData: { url: "${server.url.href}" } });
@@ -3088,7 +3247,6 @@ describe("worker stop ordering as seen by the worker's own handlers", () => {
     socketError: 4,
     udpClose: 5,
     watcherClose: 6,
-    intervalTick: 7,
     streamCancel: 8,
     portClose: 9,
     beforeExit: 10,
@@ -3106,7 +3264,7 @@ describe("worker stop ordering as seen by the worker's own handlers", () => {
     server.on("close", () => put(${TAG.serverClose}));
     const udp = dgram.createSocket("udp4"); udp.bind(0, "127.0.0.1"); udp.on("close", () => put(${TAG.udpClose}));
     const watcher = fs.watch(os.tmpdir(), () => {}); watcher.on("close", () => put(${TAG.watcherClose}));
-    setInterval(() => put(${TAG.intervalTick}), 1).unref();
+    let ticks = 0; setInterval(() => ticks++, 1).unref();
     const { port1, port2 } = new MessageChannel(); port1.on("message", () => {}); port1.on("close", () => put(${TAG.portClose})); globalThis.keepPeer = port2;
     Bun.serve({ port: 0, development: false, fetch: () => new Response("x") });
     new ReadableStream({ pull() {}, cancel() { put(${TAG.streamCancel}); } }).getReader().read();
@@ -3140,7 +3298,7 @@ describe("worker stop ordering as seen by the worker's own handlers", () => {
       code = await exited;
     }
     const n = Math.min(Atomics.load(log, 0), log.length - 1);
-    const tags = Array.from(log.slice(1, 1 + n)).filter(t => t !== TAG.intervalTick);
+    const tags = Array.from(log.slice(1, 1 + n));
     return { code, tags, errors };
   }
 

@@ -199,6 +199,28 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
+    // `C.#m(...)` is printed as a read of `call`, which fails ahead of the arguments.
+    pub(in crate::lower) fn emit_test_of_decorated_method(
+        &mut self,
+        access: ExprId,
+        method: ValueId,
+    ) -> ValueId {
+        let Some(name) = self.file.bound.private_name_of_reference(access) else {
+            return method;
+        };
+        let binding = self.file.resolve_private_name(name);
+        if !binding.is_decorated || !matches!(binding.members, PrivateMembers::Method(_)) {
+            return method;
+        }
+        let split = self.split_on_type(method, TypeTable::NULLISH);
+        self.builder.switch_to(split.taken);
+        let key = self.file.name_key(known::call);
+        self.builder.prop_get(split.taken_value, key, false, false);
+        self.builder.unreachable();
+        self.builder.switch_to(split.not_taken);
+        split.not_taken_value
+    }
+
     pub(in crate::lower) fn emit_name_set(
         &mut self,
         object: ValueId,
@@ -270,7 +292,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     self.emit_static_field_test(name, binding.class, member, object)
                 }
                 _ => {
-                    let error = RuntimeErrorKind::PrivateStaticTestOfNonObject;
+                    let error = RuntimeErrorKind::StaticPrivateInNotObject;
                     let checked = self.builder.require_object(object, error);
                     self.emit_class_object_comparison(binding.class, checked)
                 }

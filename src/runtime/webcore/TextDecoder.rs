@@ -271,10 +271,7 @@ impl TextDecoder {
                 units
                     .try_reserve_exact(out_length)
                     .map_err(|_| heap.memory_allocation_failed())?;
-                // SAFETY: `units` has `out_length` spare units; `buf` is only ever written.
-                let buf =
-                    unsafe { core::slice::from_raw_parts_mut(units.as_mut_ptr(), out_length) };
-                let out = strings::copy_cp1252_into_utf16(buf, buffer_slice);
+                let out = strings::copy_cp1252_into_utf16(units.spare_capacity_mut(), buffer_slice);
                 // SAFETY: the copy above initialized `out.written` (≤ `out_length`) units.
                 unsafe { units.set_len(out.written) };
                 heap.create_utf16_string_from_vec(units)
@@ -308,12 +305,12 @@ impl TextDecoder {
 
                 // Dispatch the runtime `fatal` bool to a const-generic parameter.
                 let maybe_decode_result = if self.fatal {
-                    strings::to_utf16_alloc_maybe_buffered::<true, FLUSH>(input)
+                    strings::decode_utf8_alloc_maybe_buffered::<true, FLUSH>(input)
                 } else {
-                    strings::to_utf16_alloc_maybe_buffered::<false, FLUSH>(input)
+                    strings::decode_utf8_alloc_maybe_buffered::<false, FLUSH>(input)
                 };
 
-                let maybe_decode_result = match maybe_decode_result {
+                let (decoded, buf, len) = match maybe_decode_result {
                     Ok(v) => v,
                     Err(err) => {
                         if self.fatal && matches!(err, strings::ToUTF16Error::InvalidByteSequence) {
@@ -330,13 +327,15 @@ impl TextDecoder {
                     }
                 };
 
-                let (string, pending) = match maybe_decode_result {
-                    Some((decoded, buf, len)) => (
-                        heap.create_utf16_string_from_vec(decoded)?,
-                        Buffered { buf, len },
-                    ),
-                    // All ASCII: copied as it is, so `input` may borrow. Experiment: using mimalloc directly is slightly slower
-                    None => (heap.try_create_latin1_string(input)?, Buffered::default()),
+                let string = match decoded {
+                    // Copied as it is, so `input` may borrow. Experiment: using mimalloc directly is slightly slower
+                    strings::DecodedUtf8::Ascii => heap.try_create_latin1_string(input)?,
+                    strings::DecodedUtf8::Latin1(latin1) => {
+                        heap.create_latin1_string_from_vec(latin1)?
+                    }
+                    strings::DecodedUtf8::Utf16(utf16) => {
+                        heap.create_utf16_string_from_vec(utf16)?
+                    }
                 };
 
                 // "BOM seen" is only written by "serialize I/O queue", which a
@@ -345,7 +344,7 @@ impl TextDecoder {
                 if set_bom_seen {
                     self.bom_seen = true;
                 }
-                self.buffered = pending;
+                self.buffered = Buffered { buf, len };
                 Ok(string)
             }
 
@@ -483,6 +482,19 @@ impl TextDecoder {
 // `TextDecoder` wrapper cell, no `decode` prototype lookup, no per-chunk
 // `{stream: true}` options object) and drives it through these.
 
+/// Whether the next `decode()` without `{stream: true}` decodes its bytes as UTF-8 from the start of a new
+/// stream, so that it keeps no state for later calls.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn TextDecoder__startsUTF8(
+    decoder: &TextDecoder,
+    removes_byte_order_mark: &mut MaybeUninit<bool>,
+    replaces_invalid_bytes: &mut MaybeUninit<bool>,
+) -> bool {
+    removes_byte_order_mark.write(!decoder.ignore_bom);
+    replaces_invalid_bytes.write(!decoder.fatal);
+    matches!(decoder.encoding, EncodingLabel::Utf8) && !decoder.do_not_flush
+}
+
 /// Validates `label` (WebIDL DOMString coercion — may run user JS) and
 /// returns a fresh decoder configured for the matching encoding. Returns null
 /// with an exception pending on `global` on a bad label.
@@ -499,14 +511,14 @@ pub(crate) extern "C" fn TextDecoder__createForStream(
     ignore_bom: bool,
     out_utf8_fast_path: &mut MaybeUninit<bool>,
     out_encoding: &mut MaybeUninit<EncodingLabel>,
-) -> *mut TextDecoder {
+) -> Option<Box<TextDecoder>> {
     out_utf8_fast_path.write(false);
     let encoding = if label.is_undefined() {
         EncodingLabel::Utf8
     } else {
         let converted = match bun_core::String::from_js(label, global) {
             Ok(s) => s,
-            Err(_) => return core::ptr::null_mut(),
+            Err(_) => return None,
         };
         let str = converted.to_utf8();
         match EncodingLabel::which(str.slice()) {
@@ -521,16 +533,16 @@ pub(crate) extern "C" fn TextDecoder__createForStream(
                         ),
                     )
                     .throw();
-                return core::ptr::null_mut();
+                return None;
             }
         }
     };
     out_encoding.write(encoding);
     if matches!(encoding, EncodingLabel::Utf8) && !fatal {
         out_utf8_fast_path.write(true);
-        return core::ptr::null_mut();
+        return None;
     }
-    bun_core::heap::into_raw(Box::new(TextDecoder {
+    Some(Box::new(TextDecoder {
         fatal,
         ignore_bom,
         encoding,
@@ -541,11 +553,10 @@ pub(crate) extern "C" fn TextDecoder__createForStream(
 /// `TextDecoderStream.prototype.encoding`.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn TextDecoder__encodingToJS(
-    global: &JSGlobalObject,
+    heap: &JsHeap<'_>,
     encoding: EncodingLabel,
 ) -> JSValue {
-    // SAFETY: a host function of a stream called this with no `JsScope` borrowed.
-    unsafe { JsScope::with(global.as_mut_ptr(), |cx| encoding.to_js(&cx.heap).to_js()) }
+    encoding.to_js(heap).to_js()
 }
 
 #[unsafe(no_mangle)]

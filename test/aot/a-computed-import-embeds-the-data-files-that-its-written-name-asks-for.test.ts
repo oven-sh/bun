@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { readFileSync, symlinkSync } from "node:fs";
+import { readFileSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, test } from "./harness/default-timeout";
 import { run } from "./harness/run";
@@ -33,6 +33,7 @@ const programs = {
   "nothing-but-an-end": programOf(`require("./" + name + ".json")`),
   "nothing-but-a-type": programOf(`import("./" + name, { with: { type: "json" } })`),
   "nothing-but-the-type-of-text": programOf(`import("./" + name, { with: { type: "text" } })`),
+  "nothing-but-the-type-of-a-file": programOf(`import("./" + name, { with: { type: "file" } })`),
   "nothing-beside-a-path-with-a-type": programOf(`require("./typed.cjs").load(name)`),
   "a-folder-given-to-create-require": programOf(
     `require("node:module").createRequire(__dirname + "/locales/")("./" + name)`,
@@ -155,7 +156,8 @@ const builds = new Map<string, Promise<{ executable: string; said: string }>>();
 function build(program: Program, form: Form = "closed") {
   const executable = join(directory, program, "bin", form + (isWindows ? ".exe" : ""));
   const start = async () => {
-    const command = [bunExe(), "build", "--compile", "--aot", ...forms[form], "./main.cjs", "--outfile", executable];
+    const flags = ["--compile", "--aot", "--explain", ...forms[form]];
+    const command = [bunExe(), "build", ...flags, "./main.cjs", "--outfile", executable];
     const { stderr, exitCode } = await run(command, join(directory, program, "tool"));
     expect({ stderr: exitCode === 0 ? "" : stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
     return { executable, said: stderr.replaceAll("\\", "/") };
@@ -173,20 +175,6 @@ async function answersIn(program: Program, folder: string, command: string[]) {
 }
 const plainAnswer = (program: Program, name: string) =>
   answersIn(program, "tool", [bunExe(), join(directory, program, "tool/main.cjs"), name]);
-
-// Where code may come from disk, a require() made for a folder without code of the program is taken for one of a file from disk, which finds no file of the executable.
-const formsThatAnswer = (program: Program) =>
-  program === "a-folder-given-to-create-require" ? (["closed"] as const) : (["closed", "withCodeFromDisk"] as const);
-test.failing(
-  "a start that names a-folder-given-to-create-require, where code may come from disk: what is in the executable is found",
-  async () => {
-    const { executable } = await build("a-folder-given-to-create-require", "withCodeFromDisk");
-    expect(await answersIn("a-folder-given-to-create-require", "empty", [executable, "en"])).toBe(
-      "made-up mark of tool: locales/en.json",
-    );
-  },
-  600_000,
-);
 
 test.each([
   [
@@ -220,11 +208,11 @@ test.each([
 ] as const)(
   "a start that names %s: what the path may name is in the executable, and the build says so",
   async (program, names, held) => {
-    for (const form of formsThatAnswer(program)) {
+    for (const form of ["closed", "withCodeFromDisk"] as const) {
       const { executable, said } = await build(program, form);
       expect({ form, held: dataHeldBy(executable) }).toEqual({ form, held: [...held] });
       expect(said).toContain(`TS100088: `);
-      expect(said).toContain(`These aren't code: ${held.join(", ")}\n`);
+      expect(said).toContain(`These files aren't code: ${held.join(", ")}\n`);
       for (const name of names) {
         const plain = await plainAnswer(program, name);
         expect(plain).toStartWith("made-up mark of tool: ");
@@ -238,6 +226,52 @@ test.each([
   },
   600_000,
 );
+
+test.each([
+  [
+    "nothing-but-the-type-of-text",
+    "text",
+    ["id.pem", "locales/notes.txt", "notes.txt", "query.sql", "run.log", "src/notes.txt"],
+    "id.pem, locales/notes.txt, main.cjs, notes.txt, part.cjs and 5 more",
+  ],
+  [
+    "nothing-but-the-type-of-a-file",
+    "file",
+    ["id.pem", "query.sql", "run.log"],
+    "id.pem, main.cjs, part.cjs, query.sql, run.log and 2 more",
+  ],
+] as const)(
+  "a start that names %s: the build warns of the files that the type brings, by number, size and name",
+  async (program, type, held, names) => {
+    const { executable, said } = await build(program);
+    expect(dataHeldBy(executable)).toEqual([...held]);
+    // The code of the folder is brought as text too, with the file that has the load.
+    const brought = [...held, "main.cjs", "part.cjs", "src/above.cjs", "src/part.cjs"];
+    const sizes = brought.map(file => statSync(join(directory, program, "tool", file)).size);
+    const warning = said.split("\n").find(line => line.includes("TS100179: "));
+    expect(warning).toContain(`\`type: "${type}"\` accepts files of any kind: ${names}. Include the folder`);
+    expect(warning).toContain(`The executable embeds ${brought.length} files (`);
+    const [, size, unit] = /files \(([\d.]+) (bytes|KB)\) for this path\./.exec(warning!)!;
+    const total = Number(size) * (unit === "KB" ? 1000 : 1);
+    expect(Math.abs(total - sizes.reduce((sum, it) => sum + it, 0))).toBeLessThan(100);
+  },
+  600_000,
+);
+
+test.each(["a-folder", "nothing", "nothing-but-an-end", "nothing-but-a-type"] as const)(
+  "a start that names %s: no such warning",
+  async program => expect((await build(program)).said).not.toContain("TS100179"),
+  600_000,
+);
+
+test("without --explain the build doesn't list the data files", async () => {
+  const executable = join(directory, "a-folder", "bin", "unexplained" + (isWindows ? ".exe" : ""));
+  const command = [bunExe(), "build", "--compile", "--aot", "./main.cjs", "--outfile", executable];
+  const { stderr, exitCode } = await run(command, join(directory, "a-folder", "tool"));
+  expect(stderr).not.toContain("TS100088");
+  expect(exitCode).toBe(0);
+  expect(dataHeldBy(executable)).toEqual(dataHeldBy((await build("a-folder")).executable));
+}, 600_000);
 
 test.each(["nothing", "nothing-imported", "the-folder-above", "an-alias-of-the-own-folder"] as const)(
   "a start that names %s: the code is in the executable and no data file",
@@ -289,7 +323,7 @@ test("a start that names nothing, written in an installed package: the code and 
     const { executable, said } = await build(program, form);
     const held = ["node_modules/installed/rows/table.json", "node_modules/installed/table.json"];
     expect({ form, held: dataHeldBy(executable) }).toEqual({ form, held });
-    expect(said).toContain(`These aren't code: node_modules/installed/package.json, ${held.join(", ")}\n`);
+    expect(said).toContain(`These files aren't code: node_modules/installed/package.json, ${held.join(", ")}\n`);
     expect(said).not.toContain("TS100089");
     for (const name of ["table", "rows/table.json"]) {
       const plain = await plainAnswer(program, name);

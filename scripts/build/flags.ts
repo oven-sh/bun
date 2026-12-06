@@ -15,21 +15,10 @@ import { join } from "node:path";
 import { bunExeName, linksWithLld, type Config } from "./config.ts";
 import { overridesDarwinAllocator, replacedOperatorNewSymbols } from "./deps/mimalloc.ts";
 import { quote, slash } from "./shell.ts";
-import type { DepName } from "./source.ts";
 import { loadFeatures } from "./trim/features.ts";
 import { ucrtServicingLibDir } from "./winsysroot.ts";
 
-export const safeStackDependencies: readonly DepName[] = [
-  "brotli",
-  "libdeflate",
-  "libjpeg-turbo",
-  "libwebp",
-  "lshpack",
-  "zlib",
-  "zstd",
-];
-
-export function usesSafeStack(c: Pick<Config, "hardened" | "x64" | "abi" | "asan">): boolean {
+function usesSafeStack(c: Pick<Config, "hardened" | "x64" | "abi" | "asan">): boolean {
   return c.hardened && c.x64 && c.abi === "gnu" && !c.asan;
 }
 
@@ -43,11 +32,12 @@ export function fuzzilliCoverageFlags(cfg: Pick<Config, "cwd" | "fuzzilli" | "fu
   ];
 }
 
-export function safeStackFlags(c: Pick<Config, "hardened" | "x64" | "abi" | "asan">, dependency: DepName): string[] {
-  return usesSafeStack(c) && safeStackDependencies.includes(dependency) ? ["-fsanitize=safe-stack"] : [];
-}
-
 export type FlagValue = string | string[] | ((cfg: Config) => string | string[]);
+
+const keepTrimmedFunctions = (c: Config): string[] =>
+  [...new Set(loadFeatures(c.cwd).features.flatMap(feature => feature.cFunctions ?? []))]
+    .sort()
+    .flatMap(name => ["-mllvm", `-force-attribute=${name}:noinline`]);
 
 /**
  * Main-thread stack size for darwin executables (18 MB — JSC's interpreter
@@ -82,6 +72,10 @@ export interface Flag {
 //   -march/-mcpu/-mtune. Split out for computeCpuTargetFlags().
 // ═══════════════════════════════════════════════════════════════════════════
 
+/**
+ * The same as `MARCH_FLAG` in oven-sh/WebKit's .github/scripts/lanes.mjs. They change together: on arm64 LLVM inlines
+ * no function into one with another tune CPU, so LTO would inline nothing between bun and the prebuilt.
+ */
 export const cpuTargetFlags: Flag[] = [
   {
     flag: "-mcpu=apple-m1",
@@ -89,14 +83,9 @@ export const cpuTargetFlags: Flag[] = [
     desc: "Target Apple M1 (works on all Apple Silicon)",
   },
   {
-    flag: ["-march=armv8-a+crc", "-mtune=ampere1"],
-    when: c => (c.linux || c.freebsd) && c.arm64 && c.abi !== "android" && !c.hardened,
-    desc: "ARM64 Linux/FreeBSD: ARMv8-A base + CRC, tuned for Ampere (Graviton-like)",
-  },
-  {
     flag: "-march=armv8-a+crc",
-    when: c => c.linux && c.arm64 && c.abi !== "android" && c.hardened,
-    desc: "ARM64 Linux, hardened: ARMv8-A base + CRC. No -mtune: it keeps the fortified wrappers out of line",
+    when: c => (c.linux || c.freebsd) && c.arm64 && c.abi !== "android",
+    desc: "ARM64 Linux/FreeBSD: ARMv8-A base + CRC. No -mtune: it keeps the fortified wrappers out of line",
   },
   {
     flag: ["-march=armv8-a+crc", "-mtune=cortex-a78"],
@@ -105,8 +94,7 @@ export const cpuTargetFlags: Flag[] = [
   },
   {
     // No -mtune: Windows-on-ARM hardware is Snapdragon (Oryon / Cortex-X), and
-    // generic tuning is what MSVC, Chromium and Rust ship there. (ampere1's
-    // tuning pads every function and loop to 64 bytes.)
+    // generic tuning is what MSVC, Chromium and Rust ship there.
     flag: "/clang:-march=armv8-a+crc",
     when: c => c.windows && c.arm64,
     desc: "ARM64 Windows: ARMv8-A base + CRC, generic tuning (clang-cl prefix required)",
@@ -272,6 +260,12 @@ export const globalFlags: Flag[] = [
   // ─── CPU target ───
   ...cpuTargetFlags,
   {
+    // rustc's default for the target, so without it LTO inlines no Rust into C++. Also in WebKit's `MARCH_FLAG`.
+    flag: "/clang:-moutline-atomics",
+    when: c => c.windows && c.arm64,
+    desc: "ARM64 Windows: LSE atomics where the CPU has them, as clang does by itself for the other ARM64 targets",
+  },
+  {
     // CMake auto-added these via CMAKE_OSX_DEPLOYMENT_TARGET/CMAKE_OSX_SYSROOT;
     // we must add explicitly. Without this, clang/ld64 default to the host SDK
     // version — CI builds get minos=15.0, breaking macOS 13/14 users at launch.
@@ -301,7 +295,7 @@ export const globalFlags: Flag[] = [
   {
     // cmake's Release/RelWithDebInfo build types append this to
     // CMAKE_<LANG>_FLAGS_<TYPE> automatically. Deps only see globalFlags, so
-    // it must be here — otherwise every assert() in zstd/boringssl/mimalloc/etc.
+    // it must be here — otherwise every assert() in boringssl/mimalloc/etc.
     // stays live in release. (bun's own NDEBUG in `defines` below is
     // redundant after this, but harmless.)
     flag: "-DNDEBUG",
@@ -372,7 +366,7 @@ export const globalFlags: Flag[] = [
   {
     flag: ["-g", "-gz=zstd"],
     when: c => c.unix && c.release && c.debugInfo === "full",
-    desc: "Full debug info (types and variables) where no LTO link has to carry it: local release, asan, the non-LTO CI lanes",
+    desc: "Full debug info (types and variables) where no LTO link has to carry it: asan, assertions, --lto=off",
   },
   {
     // -glldb implies -fstandalone-debug: every TU emits the definition of
@@ -475,11 +469,6 @@ export const globalFlags: Flag[] = [
     desc: "No stack protector (pin the toolchain-independent default)",
   },
   {
-    flag: "-DENABLE_AOT=0",
-    when: c => !c.aot,
-    desc: "No ahead-of-time compiler and no run time for its programs (wtf/PlatformEnable.h turns it on wherever the FTL is on)",
-  },
-  {
     flag: "-DENABLE_AOT_GUARDED_PAGES=1",
     when: c => c.guardedPages,
     desc: "What a compiled program maps for good lies between two pages without access, each mapping at a random address of its own",
@@ -532,12 +521,6 @@ export const globalFlags: Flag[] = [
     flag: ["-fno-unwind-tables", "-fno-asynchronous-unwind-tables"],
     when: c => c.unix,
     desc: "Skip unwind tables (we don't use C++ exceptions)",
-  },
-  {
-    // libuv stubs use C23 anonymous parameters
-    flag: "-Wno-c23-extensions",
-    when: c => c.unix,
-    desc: "Allow C23 extensions (libuv stubs use anonymous parameters)",
   },
 
   // ─── Sections (enables dead-code stripping at link) ───
@@ -631,7 +614,7 @@ export const globalFlags: Flag[] = [
   },
   {
     // Windows (cross) uses ThinLTO like darwin: clang-cl accepts -flto=thin
-    // directly (core option), the WebKit windows-amd64-lto prebuilt is
+    // directly (core option), the WebKit windows -lto prebuilts are
     // ThinLTO-summaried bitcode, and rustc's -Clinker-plugin-lto bitcode is
     // too, so lld-link runs one uniform ThinLTO graph with cross-language
     // importing. lld-link does LTO automatically when it sees bitcode
@@ -644,10 +627,7 @@ export const globalFlags: Flag[] = [
     // A `c-function` of src/trim/features is cut where it is defined. ThinLTO inlines a small one into its callers in
     // other files, also into Rust: then no function is left to cut, and all that it calls stays with the callers.
     // The attribute has to be in the bitcode: the pipeline that the link runs does not read the option.
-    flag: c =>
-      [...new Set(loadFeatures(c.cwd).features.flatMap(feature => feature.cFunctions ?? []))]
-        .sort()
-        .flatMap(name => ["-mllvm", `-force-attribute=${name}:noinline`]),
+    flag: keepTrimmedFunctions,
     when: c => c.trimmable && c.lto,
     lang: "c",
     desc: "Keep the C functions that trimming cuts as functions",
@@ -656,7 +636,7 @@ export const globalFlags: Flag[] = [
     // Unix only (not windows): on COFF, whole-program vtable opt drops
     // vtable symbols that associative COMDAT sections still name as their
     // parent and the LTO codegen aborts ("Associative COMDAT symbol
-    // '??_7...' does not exist"). The WebKit windows-amd64-lto prebuilt is
+    // '??_7...' does not exist"). The WebKit windows -lto prebuilts are
     // built without it for the same reason.
     flag: ["-fforce-emit-vtables", "-fwhole-program-vtables"],
     when: c => c.unix && c.lto,
@@ -667,8 +647,8 @@ export const globalFlags: Flag[] = [
     // Every summaried bitcode module in the link must agree on the
     // EnableSplitLTOUnit flag or lld dies with "inconsistent LTO Unit
     // splitting". -fwhole-program-vtables (above) defaults the split ON for
-    // C++ on ELF targets but it's a cxx-only flag, so the C modules (zlib,
-    // c-ares, mimalloc, boringssl's .c files, ...) would disagree. Force it
+    // C++ on ELF targets but it's a cxx-only flag, so the C modules
+    // (lsquic, mimalloc, boringssl's .c files, ...) would disagree. Force it
     // OFF everywhere instead of on: split LTO units shunt every module's
     // vtables + type metadata into a merged regular-LTO half — a serial
     // merged module, which is exactly what ThinLTO is supposed to avoid.
@@ -726,7 +706,7 @@ export const bunOnlyFlags: Flag[] = [
   {
     flag: "-DBUN_SAFE_STACK=1",
     when: c => usesSafeStack(c),
-    desc: "Hardened: every thread gets the second stack that the libraries compiled with SafeStack keep their arrays on",
+    desc: "Hardened: every thread gets the second stack that what is compiled with SafeStack keeps its arrays on",
   },
 
   // ─── Build profiling ───
@@ -761,7 +741,7 @@ export const bunOnlyFlags: Flag[] = [
   },
   // C standard: gnu17 on unix (cmake: C_STANDARD 17 with C_EXTENSIONS
   // default ON → -std=gnu17). Can't go to C23 — MSVC doesn't support it.
-  // Most .c files are usockets/llhttp which would compile fine without,
+  // Most .c files are usockets, which would compile fine without,
   // but explicit is better than compiler-default drift.
   {
     flag: "-std=gnu17",
@@ -877,7 +857,6 @@ export const defines: Flag[] = [
   {
     flag: [
       "_HAS_EXCEPTIONS=0",
-      "LIBUS_USE_OPENSSL=1",
       "STATICALLY_LINKED_WITH_JavaScriptCore=1",
       "BUILDING_WITH_CMAKE=1",
       "JSC_OBJC_API_ENABLED=0",
@@ -978,6 +957,11 @@ export const defines: Flag[] = [
     flag: "U_DISABLE_RENAMING=1",
     when: c => c.darwin,
     desc: "Disable ICU symbol renaming (using system ICU)",
+  },
+  {
+    flag: "BUN_SYSTEM_ICU=1",
+    when: usesIcuOfLinuxSystem,
+    desc: "src/icu is empty, so ICU's version is not checked against it",
   },
 
   // ─── Feature toggles ───
@@ -1125,7 +1109,7 @@ export const linkerFlags: Flag[] = [
     // (no source inputs, /link separator), so on arm64 lld-link would
     // autodetect x64 and reject every arm64 input. CMake's Windows-MSVC
     // platform module always set /machine: from CMAKE_SYSTEM_PROCESSOR,
-    // which is why the pre-ninja build never needed this in BuildBun.cmake.
+    // which is why the CMake build never needed this in BuildBun.cmake.
     flag: c => `/machine:${c.arm64 ? "arm64" : "x64"}`,
     when: c => c.windows,
     desc: "Target machine type for lld-link (required on arm64; x64 hosts default correctly but explicit is harmless)",
@@ -1179,20 +1163,17 @@ export const linkerFlags: Flag[] = [
       // equivalent). Helps .rdata the same way --icf handles .rodata.cst on ELF.
       "/OPT:lldtailmerge",
       // 512-byte section file alignment (default is 4 KB). Was present in
-      // the pre-ninja CMake config; harmless to page-in cost since sections
+      // the old CMake config; harmless to page-in cost since sections
       // are few and large.
       "/FILEALIGN:0x200",
       "/DEBUG:FULL",
       "/delayload:ole32.dll",
-      "/delayload:WINMM.dll",
-      "/delayload:dbghelp.dll",
       "/delayload:WS2_32.dll",
       "/delayload:WSOCK32.dll",
       "/delayload:ADVAPI32.dll",
       "/delayload:IPHLPAPI.dll",
       "/delayload:CRYPT32.dll",
       "/delayload:USER32.dll",
-      "/delayload:SHELL32.dll",
       "/delayload:OLEAUT32.dll",
       "/delayload:USERENV.dll",
     ],
@@ -1429,6 +1410,13 @@ export const linkerFlags: Flag[] = [
     desc: "Retry pthread_create EAGAIN caused by an in-flight execve",
   },
   {
+    // BunSignalActions.cpp: __wrap_abort puts the crash handler back, so that a
+    // failed assertion is reported under a listener for SIGABRT.
+    flag: "-Wl,--wrap=abort",
+    when: c => (c.linux || c.freebsd) && !c.asan,
+    desc: "Report abort() in a compiled program whatever handles SIGABRT",
+  },
+  {
     flag: ["-static-libstdc++", "-static-libgcc"],
     when: c => c.linux && c.abi === "gnu",
     desc: "Static C++ runtime (don't depend on host libstdc++)",
@@ -1600,7 +1588,7 @@ export const linkerFlags: Flag[] = [
 
   // ─── Symbols / exports ───
   // These reference files on disk — linkDepends() lists the same paths
-  // so ninja relinks when they change (cmake's LINK_DEPENDS equivalent).
+  // so a change to one relinks (cmake's LINK_DEPENDS equivalent).
   {
     flag: c => `/DEF:${slash(join(c.cwd, "src/symbols.def"))}`,
     when: c => c.windows,
@@ -1698,6 +1686,16 @@ export function rustLtoInLink(c: Config): boolean {
   return c.release && !c.asan && c.rustLto;
 }
 
+/** The static ICU of a local WebKit (deps/webkit.ts). */
+export function linuxIcuRoot(c: Config): string | undefined {
+  return c.linux && c.abi !== "android" ? process.env.BUN_ICU_ROOT || undefined : undefined;
+}
+
+/** The system's ICU can have any version, so bun links its code too, in place of src/icu. */
+export function usesIcuOfLinuxSystem(c: Config): boolean {
+  return c.linux && c.abi !== "android" && c.webkit === "local" && linuxIcuRoot(c) === undefined;
+}
+
 /** The link optimises bitcode: the C/C++'s (`lto`), the Rust crates', or both. */
 function linkRunsLto(c: Config): boolean {
   return c.lto || rustLtoInLink(c);
@@ -1767,7 +1765,7 @@ export function orderFilePath(cfg: Pick<Config, "buildDir">): string {
 /**
  * Whether the link writes its map(s); mirrors the map flags above (linux and
  * freebsd: the `-Map` entry, darwin: `-dead_strip`, windows: `/lldmap` + `/map`).
- * `linkerMapOutputs()` names them: bun.ts declares those to ninja as the link's
+ * `linkerMapOutputs()` names them: bun.ts declares those as the link's
  * outputs, and ci.ts ships them in the profile zip — on windows the trace-order
  * step cannot work without them (see the `/lldmap` entry).
  */
@@ -1807,12 +1805,9 @@ export function versionScriptPath(cfg: Pick<Config, "cwd" | "freebsd">): string 
   return join(cfg.cwd, "src", cfg.freebsd ? "linker-freebsd.lds" : "linker.lds");
 }
 
-/**
- * Whether BunSignalActions.cpp defines functions of libc: with the ahead-of-time compiler's run time, on glibc and musl.
- * A sanitizer's run time defines them itself.
- */
-export function definesLibcFunctions(cfg: Pick<Config, "aot" | "linux" | "abi" | "asan">): boolean {
-  return cfg.aot && cfg.linux && cfg.abi !== "android" && !cfg.asan;
+/** Whether BunSignalActions.cpp defines functions of libc: on glibc and musl. A sanitizer's run time defines them itself. */
+export function definesLibcFunctions(cfg: Pick<Config, "linux" | "abi" | "asan">): boolean {
+  return cfg.linux && cfg.abi !== "android" && !cfg.asan;
 }
 
 /** A second, anonymous version script: the names in it are exported without a version. */
@@ -1831,8 +1826,8 @@ export function exportListPath(cfg: Pick<Config, "buildDir">): string {
 }
 
 /**
- * Files the linker reads via flags above. Return as implicit inputs so
- * ninja relinks when exported symbols / version script change.
+ * Files the linker reads via flags above. Return as implicit inputs, to
+ * relink when exported symbols / version script change.
  * CMake tracks these via set_target_properties LINK_DEPENDS.
  *
  * The release symbol ordering file is one of them on every target that uses
@@ -1932,24 +1927,15 @@ export function bunIncludes(cfg: Config): string[] {
     join(cwd, "src/js/builtins"),
     join(cwd, "src/runtime/napi"),
     join(cwd, "src/uws_sys"),
+    // The uv_* ABI that native addons are compiled against.
+    join(cwd, "src/jsc/bindings/libuv"),
     codegenDir,
     vendorDir,
-    join(vendorDir, "picohttpparser"),
-    join(vendorDir, "zlib"),
     // NODEJS_HEADERS_PATH comes from the nodejs dep; added separately
   ];
 
   if (cfg.windows) {
     includes.push(join(cwd, "src/jsc/bindings/windows"));
-  } else {
-    // libuv stubs for unix (real libuv used on windows)
-    includes.push(join(cwd, "src/jsc/bindings/libuv"));
-  }
-
-  // musl doesn't ship sys/queue.h (glibc-only BSDism). lshpack bundles
-  // a compat copy for this case.
-  if (cfg.linux && cfg.abi === "musl") {
-    includes.push(join(vendorDir, "lshpack/compat/queue"));
   }
 
   return includes;
@@ -1979,10 +1965,83 @@ export const fileOverrides: FileOverride[] = [
     desc: "Disable LTO: LLD (first seen with 21; not re-checked on 23) emits glibc versioned symbols (exp@GLIBC_2.17) into .lto_discard which fails to parse '@'",
   },
   {
+    file: "packages/bun-usockets/src/crypto/openssl.cpp",
+    extraFlags: keepTrimmedFunctions,
+    when: c => c.trimmable && c.lto,
+    desc: "Defines the C functions that trimming cuts to remove TLS",
+  },
+  {
+    file: "packages/bun-usockets/src/quic.cpp",
+    extraFlags: keepTrimmedFunctions,
+    when: c => c.trimmable && c.lto,
+    desc: "Defines the C functions that trimming cuts to remove HTTP/3",
+  },
+  {
     file: "src/jsc/bindings/windows/rescle.cpp",
     extraFlags: "/EHsc",
     when: c => c.windows,
     desc: "Vendored electron/rcedit; VersionInfo ctor throws std::system_error caught in OnEnumResourceLanguage. Self-contained throw/catch — already excluded from PCH",
+  },
+  {
+    file: "src/jsc/bindings/highway_brotli.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernels run for every byte that Brotli compresses.",
+  },
+  {
+    file: "src/jsc/bindings/highway_brotli.cpp",
+    // For -mcpu=apple-m1, clang lists `ccidx` on each function, and rustc does not. For all C++ at once, it would be
+    // -Wl,-mllvm,-mattr=+ccidx in the link, which makes the executable 2 MB larger.
+    extraFlags: ["-Xclang", "-target-feature", "-Xclang", "-ccidx"],
+    when: c => c.darwin && c.arm64 && c.lto && rustLtoInLink(c),
+    desc: "LTO inlines a function only into one that has all of its CPU features, and these are called from Rust loops.",
+  },
+  {
+    file: "src/jsc/bindings/highway_brotli.cpp",
+    extraFlags: ["-fstack-clash-protection"],
+    when: c => c.x64 && (c.linux || c.freebsd),
+    desc: "A frame of several pages gets probed, like those of the Rust code that calls it.",
+  },
+  {
+    file: "src/jsc/bindings/highway_brotli_quick.cpp",
+    extraFlags: ["-O2"],
+    desc: "Same as highway_json.cpp below in debug builds. Otherwise as fast as -O3, and smaller.",
+  },
+  {
+    file: "src/jsc/bindings/highway_brotli_quick.cpp",
+    extraFlags: ["-fsanitize=safe-stack"],
+    when: usesSafeStack,
+    desc: "It has arrays on the stack that depend on the input, and never calls back into JavaScript.",
+  },
+  {
+    file: "src/jsc/bindings/highway_brotli_quick.cpp",
+    extraFlags: ["-fstack-clash-protection"],
+    when: c => c.x64 && (c.linux || c.freebsd),
+    desc: "A frame of several pages gets probed, like those of the Rust code that calls it.",
+  },
+  {
+    file: "src/jsc/bindings/highway_byte_set.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernel runs over every line of an HTTP response head.",
+  },
+  {
+    file: "src/jsc/bindings/highway_checksums.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernels run over every byte of what is in a gzip or zlib stream.",
+  },
+  {
+    file: "src/jsc/bindings/highway_inflate.cpp",
+    extraFlags: ["-fno-lto", "-fno-whole-program-vtables", "-mbranches-within-32B-boundaries"],
+    when: c => c.x64 && !c.windows,
+    desc: "Skylake to Cascade Lake decode a jump across 32 bytes each time anew (JCC erratum): 3-10%. LTO would drop the option.",
+  },
+  {
+    file: "src/jsc/bindings/highway_jpeg.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernels run over every sample of a JPEG image.",
   },
   {
     file: "src/jsc/bindings/highway_png.cpp",
@@ -1991,10 +2050,139 @@ export const fileOverrides: FileOverride[] = [
     desc: "Same as highway_json.cpp below: the kernels run over every byte of a PNG image.",
   },
   {
+    file: "src/jsc/bindings/highway_webp_decoder.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernels run over every pixel of a WebP image.",
+  },
+  {
+    file: "src/jsc/bindings/highway_webp_encoder.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernels run over every pixel of a WebP image.",
+  },
+  {
+    file: "src/jsc/bindings/highway_deflate.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernels run over every byte that is deflated.",
+  },
+  {
+    file: "src/jsc/bindings/highway_deflate.cpp",
+    extraFlags: ["-fsanitize=safe-stack"],
+    when: usesSafeStack,
+    desc: "Same as highway_zstd.cpp.",
+  },
+  {
+    file: "src/jsc/bindings/highway_deflate.cpp",
+    extraFlags: ["-fstack-clash-protection"],
+    when: c => c.x64 && (c.linux || c.freebsd),
+    desc: "Same as highway_zstd.cpp.",
+  },
+  {
+    file: "src/jsc/bindings/highway_deflate.cpp",
+    extraFlags: ["-fno-lto", "-fno-whole-program-vtables", "-mbranches-within-32B-boundaries"],
+    when: c => c.x64 && !c.windows,
+    desc: "Same as highway_inflate.cpp: 1-4%.",
+  },
+  {
+    file: "src/jsc/bindings/highway_zlib.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernels run in the loops of a DEFLATE stream.",
+  },
+  {
     file: "src/jsc/bindings/highway_xml.cpp",
     extraFlags: ["-O2"],
     when: c => c.debug,
     desc: "Same as highway_json.cpp below: the XML structural-index kernel must be optimized even in debug builds.",
+  },
+  {
+    file: "src/jsc/bindings/highway_zstd_stages.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernels run over every byte that the lower levels of zstd compress.",
+  },
+  {
+    file: "src/jsc/bindings/highway_zstd_stages.cpp",
+    extraFlags: ["-fsanitize=safe-stack"],
+    when: usesSafeStack,
+    desc: "Same as highway_zstd.cpp.",
+  },
+  {
+    file: "src/jsc/bindings/highway_zstd_stages.cpp",
+    extraFlags: ["-fstack-clash-protection"],
+    when: c => c.x64 && (c.linux || c.freebsd),
+    desc: "A frame of several pages gets probed, like those of the Rust code that calls it.",
+  },
+  {
+    file: "src/jsc/bindings/highway_zstd.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernels run over every literal that zstd compresses.",
+  },
+  {
+    file: "src/jsc/bindings/highway_zstd.cpp",
+    extraFlags: ["-fsanitize=safe-stack"],
+    when: usesSafeStack,
+    desc: "It sorts input into arrays on the stack, and never calls back into JavaScript.",
+  },
+  {
+    file: "src/jsc/bindings/highway_zstd.cpp",
+    extraFlags: ["-fstack-clash-protection"],
+    when: c => c.x64 && (c.linux || c.freebsd),
+    desc: "A frame of several pages gets probed, like those of the Rust code that calls it.",
+  },
+  {
+    file: "src/jsc/bindings/highway_zstd_ladder.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernels run over every byte that the higher levels of zstd compress.",
+  },
+  {
+    file: "src/jsc/bindings/highway_zstd_ladder.cpp",
+    extraFlags: ["-fsanitize=safe-stack"],
+    when: usesSafeStack,
+    desc: "Same as highway_zstd.cpp.",
+  },
+  {
+    file: "src/jsc/bindings/highway_zstd_ladder.cpp",
+    extraFlags: ["-fstack-clash-protection"],
+    when: c => c.x64 && (c.linux || c.freebsd),
+    desc: "Same as highway_zstd.cpp.",
+  },
+  ...["brotli_quick", "deflate", "inflate", "zstd", "zstd_ladder", "zstd_stages"].map(name => ({
+    file: `src/jsc/bindings/highway_${name}.cpp`,
+    extraFlags: ["-fwrapv-pointer"],
+    desc: "Positions are counted from addresses in front of or behind the buffers.",
+  })),
+  {
+    file: "src/jsc/bindings/highway_brotli_quick.cpp",
+    extraFlags: ["-fwrapv"],
+    desc: "Estimates of costs may overflow if another thread changes the input.",
+  },
+  {
+    file: "src/jsc/bindings/highway_zstd_ladder.cpp",
+    extraFlags: ["-fwrapv"],
+    desc: "Nothing limits sums of prices if the counts are odd.",
+  },
+  {
+    file: "src/jsc/bindings/highway_inflate.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernels run over every byte that is inflated.",
+  },
+  {
+    file: "src/jsc/bindings/highway_inflate.cpp",
+    extraFlags: ["-fsanitize=safe-stack"],
+    when: usesSafeStack,
+    desc: "Same as highway_zstd.cpp.",
+  },
+  {
+    file: "src/jsc/bindings/highway_inflate.cpp",
+    extraFlags: ["-fstack-clash-protection"],
+    when: c => c.x64 && (c.linux || c.freebsd),
+    desc: "Same as highway_zstd.cpp.",
   },
   {
     file: "src/jsc/bindings/highway_json.cpp",
@@ -2132,10 +2320,7 @@ export function computeCpuTargetFlags(cfg: Config): string[] {
  */
 export function extraFlagsFor(cfg: Config, srcRelPath: string): string[] {
   const key = srcRelPath.replaceAll("\\", "/");
-  for (const o of fileOverrides) {
-    if (o.file !== key) continue;
-    if (o.when && !o.when(cfg)) continue;
-    return resolveFlagValue(o.extraFlags, cfg);
-  }
-  return [];
+  return fileOverrides
+    .filter(o => o.file === key && (!o.when || o.when(cfg)))
+    .flatMap(o => resolveFlagValue(o.extraFlags, cfg));
 }

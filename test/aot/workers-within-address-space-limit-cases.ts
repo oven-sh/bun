@@ -1,8 +1,9 @@
-import { afterAll, describe as describeAnywhere, expect, test } from "bun:test";
+import { describe as describeAnywhere, expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
 import { hasGuardedPages, locksEnvironment } from "./hardened";
 import { without } from "./harness/capabilities";
 import { unsupported } from "./harness/compiler";
+import { afterAll, test } from "./harness/default-timeout";
 import { run } from "./harness/run";
 import { inTurn } from "./harness/shared-builds";
 
@@ -586,8 +587,9 @@ const symbols: symbol[] = new Array(last);
 let count = 0;
 while (count < first) symbols[count++] = Symbol();
 // No piece as large as a table of that many Symbols stays free, and there is room for whatever is small.
+// Letting go of the buffers of 256 MB makes room for the table. The allocator keeps its arenas of 128 MB, where the smaller ones are, and none of those holds it.
 const held: ArrayBuffer[] = [];
-for (const megabytes of [64, 32, 16, 8]) {
+for (const megabytes of [256, 64, 32, 16, 8]) {
   try {
     for (;;) held.push(new ArrayBuffer(megabytes * 1024 * 1024));
   } catch {}
@@ -858,7 +860,7 @@ export function workersWithinAddressSpaceLimit(part: number, parts: number) {
       240_000,
     );
 
-    inPart(test.skipIf(!isLinux || isASAN || !without("a locked environment")))(
+    inPart(test.skipIf(!isLinux || isASAN || !without("locked environment")))(
       "a Worker starts in the room of Workers that were just terminated at 8 of the 128 places where the cells begin",
       async () => {
         const places = Array.from({ length: 8 }, (_, i) => String(16 * i + 1));
@@ -998,7 +1000,7 @@ export function workersWithinAddressSpaceLimit(part: number, parts: number) {
       240_000,
     );
 
-    inPart(test.skipIf(!isLinux || isASAN || !without("a locked environment")))(
+    inPart(test.skipIf(!isLinux || isASAN || !without("locked environment")))(
       "the main thread exits while a Worker of its own waits for room, and that one never starts, where the exit waits for every thread",
       async () => {
         const [result] = await runEach(

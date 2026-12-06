@@ -1,30 +1,33 @@
-#[cfg(any(windows, target_os = "macos"))]
+use core::cell::{Cell, OnceCell};
+use core::ffi::c_int;
+#[cfg(target_os = "macos")]
 use core::ffi::c_void;
-use core::ffi::{c_char, c_int};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use core::sync::atomic::AtomicI32;
 #[cfg(unix)]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering;
-// (std::sync::Arc removed — Process is intrusively ref-counted via
-// bun_ptr::ThreadSafeRefCount; see SyncWindowsProcess below.)
+#[cfg(windows)]
+use std::os::windows::io::{AsHandle as _, AsRawHandle as _, OwnedHandle};
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 use bun_core::Global;
+#[cfg(unix)]
 use bun_core::Output;
+use bun_core::{CStrList, CStrRef, CStringList};
 use bun_event_loop::EventLoopHandle;
 #[cfg(unix)]
 use bun_io::ParentDeathWatchdog;
 #[cfg(unix)]
-use bun_io::{FilePoll, KeepAlive};
-use bun_ptr::RefPtr;
+use bun_io::{FilePoll, KeepAlive, OwnedFilePoll};
 #[cfg(windows)]
-use bun_sys::ReturnCodeExt as _;
+use bun_iocp::{LoopRef, Request};
+use bun_ptr::{JsCell, RefPtr};
 #[cfg(windows)]
-use bun_sys::windows::libuv as uv;
+use bun_sys::windows as w;
+#[cfg(windows)]
+use bun_sys::windows::process::{self as windows_process, InheritedHandles};
 use bun_sys::{self, Fd, Maybe};
-#[cfg(windows)]
-use uv::{UvHandle as _, UvStream as _};
 
 // posix_spawn(2) wrappers — owned by the `bun_spawn_sys` leaf crate.
 #[cfg(unix)]
@@ -43,7 +46,7 @@ pub mod spawn_sys {
     #[cfg(unix)]
     pub use bun_sys::set_close_on_exec;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub use bun_sys::{MemfdFlags, MemfdFlags as MemfdFlag, can_use_memfd, memfd_create};
+    pub use bun_sys::{MemfdFlags as MemfdFlag, can_use_memfd, memfd_create};
 }
 
 bun_core::declare_scope!(PROCESS, visible);
@@ -52,14 +55,11 @@ bun_core::declare_scope!(PROCESS, visible);
 // The raw OS spawn layer (option/result structs, `Rusage`, `spawn_process_posix`)
 // moved into the leaf `bun_spawn_sys` crate so it has no event-loop dependency.
 // Re-export here so existing `bun_spawn::process::*` paths keep resolving.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub use bun_spawn_sys::PidFdType;
-pub use bun_spawn_sys::spawn_process::rusage_zeroed;
 #[cfg(windows)]
-pub use bun_spawn_sys::uv_getrusage;
+use bun_spawn_sys::process_rusage;
+pub use bun_spawn_sys::spawn_process::rusage_zeroed;
 pub use bun_spawn_sys::{
-    Argv, CStrPtr, Dup2, Envp, ExtraPipe, PidT, PosixSpawnOptions, PosixSpawnResult, PosixStdio,
-    Rusage, StdioKind,
+    Dup2, ExtraPipe, PidT, Rusage, SpawnOptions, SpawnResult, Stdio, StdioKind,
 };
 
 /// Whether the process-exit poll should be registered one-shot.
@@ -68,19 +68,7 @@ pub use bun_spawn_sys::{
 /// tracked process exits and stays readable until the fd is closed, so a
 /// plain level-triggered watch is sufficient: when the event fires we
 /// `wait4(WNOHANG)`, and on success we close the pidfd (which removes it
-/// from epoll).
-///
-/// `EPOLLONESHOT` is actively harmful here: the kernel disarms the fd the
-/// instant `epoll_wait` returns it — before user-space has dispatched it.
-/// If a poll callback then re-enters `us_loop_run_bun_tick` (e.g.
-/// `expect(p).resolves` → `waitForPromise` → `autoTick`, or any other
-/// `waitForPromise` path), the inner tick overwrites the shared
-/// `loop->ready_polls`/`num_ready_polls`/`current_ready_poll` and the outer
-/// dispatch silently skips its remaining events. A dropped one-shot pidfd
-/// event is unrecoverable: the fd is disarmed with no re-arm path, so the
-/// process's `'exit'` arrives only when the next unrelated timer wakes the
-/// loop. Level-triggered makes a dropped slot harmless — the next
-/// `epoll_wait` just returns it again. `rewatch_posix` still re-registers
+/// from epoll). `rewatch_posix` still re-registers
 /// defensively if `wait4` returns 0, which is a harmless `CTL_MOD`.
 ///
 /// macOS/FreeBSD watch the pid via `EVFILT_PROC` + `NOTE_EXIT`, which is
@@ -89,58 +77,65 @@ pub use bun_spawn_sys::{
 #[cfg(unix)]
 const PROCESS_POLL_ONE_SHOT: bool = !cfg!(any(target_os = "linux", target_os = "android"));
 
-pub use crate::{ProcessExit, ProcessExitHandler, ProcessExitKind};
+pub use crate::{ProcessExit, ProcessExitHandler};
 
-// `opaque_ffi!` emits an inherent `impl` that doesn't carry inner `#[cfg]`
-// attrs, so gate the whole macro invocation rather than the struct alone.
-#[cfg(not(windows))]
-bun_opaque::opaque_ffi! {
-    pub struct SyncProcessPosix;
-}
-
-#[inline]
-fn call_exit_handler(
-    h: &ProcessExitHandler,
-    process: &mut Process,
+/// An exit that is left to report. It does not borrow the process, which the handler may free.
+#[must_use]
+pub struct PendingExit {
+    handler: ProcessExitHandler,
     status: Status,
-    rusage: &Rusage,
-) {
-    let Some(h) = h else { return };
-    if h.owner.is_null() {
-        return;
-    }
-    h.on_process_exit(process, status, rusage);
+    /// Keeps the process handle open until the handler returns.
+    #[cfg(windows)]
+    _handle: Option<OwnedHandle>,
 }
 
-// bun.ptr.ThreadSafeRefCount → intrusive (FFI-crossing: *mut Process recovered
-// via `container_of` in on_exit_uv / on_close_uv). Per PORTING.md §Pointers,
-// keep the embedded count; the derive emits `ThreadSafeRefCounted` +
-// `AnyRefCounted`. Default `destructor` (`heap::take`) applies — `Drop` below
-// handles `poller.deinit()`.
+impl PendingExit {
+    pub fn dispatch(self, rusage: &Rusage) {
+        let Some(h) = self.handler else { return };
+        if h.owner().is_null() {
+            return;
+        }
+        h.on_process_exit(self.status, rusage);
+    }
+}
+
+/// Shared borrows only. What hands out its address takes a `&RefPtr`.
 #[derive(bun_ptr::ThreadSafeRefCounted)]
 pub struct Process {
     pub pid: PidT,
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(crate) pidfd: PidFdType,
-    pub status: Status,
-    pub poller: Poller,
+    pidfd: JsCell<Option<bun_sys::File>>,
+    /// Empty while it runs.
+    status: OnceCell<Status>,
+    #[cfg(unix)]
+    poller: JsCell<Poller>,
+    /// `None` once the exit is reported.
+    #[cfg(windows)]
+    handle: JsCell<Option<OwnedHandle>>,
+    #[cfg(windows)]
+    exit_wait: JsCell<Option<ExitWait>>,
+    /// The signal that `kill` terminated the process with, or 0.
+    #[cfg(windows)]
+    exit_signal: Cell<u8>,
     pub(crate) ref_count: bun_ptr::ThreadSafeRefCount<Process>,
-    pub exit_handler: ProcessExitHandler,
-    pub(crate) event_loop: EventLoopHandle,
+    exit_handler: Cell<ProcessExitHandler>,
+    event_loop: EventLoopHandle,
     /// How the waiter thread delivers this process's exit to a JS VM
     /// (`None` when owned by a mini event loop, which it posts to directly).
     #[cfg(unix)]
     pub(crate) js_poster: Option<bun_event_loop::JsPoster>,
 }
 
+#[cfg(windows)]
+struct ExitWait {
+    _request: Request,
+    loop_ref: LoopRef,
+}
+
+#[cfg(unix)]
 impl Drop for Process {
-    /// The allocation itself is freed by the `heap::take` in `destructor`
-    /// above; this `Drop` body covers the `poller.deinit()` call.
     fn drop(&mut self) {
-        #[cfg(unix)]
-        self.poller.deinit(self.event_loop);
-        #[cfg(windows)]
-        self.poller.deinit();
+        self.detach_poller();
     }
 }
 
@@ -149,63 +144,32 @@ impl Drop for Process {
 /// stay live until the handle is dropped or the exit has been dispatched —
 /// keeping the handle in one of the owner's fields satisfies that.
 ///
-/// Borrows of the `Process` (its own heap allocation, event-loop thread only)
-/// are call-scoped. Dropping the handle from inside the exit handler re-enters
-/// the `Process` whose `on_exit` is dispatching.
+/// The exit handler may drop the handle.
 pub struct ProcessHandle(RefPtr<Process>);
 
 impl core::ops::Deref for ProcessHandle {
-    type Target = Process;
+    type Target = RefPtr<Process>;
     #[inline]
-    fn deref(&self) -> &Process {
+    fn deref(&self) -> &RefPtr<Process> {
         &self.0
     }
 }
 
 impl ProcessHandle {
-    /// Call-scoped `&mut` to the process (event-loop thread only).
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub fn process_mut(&self) -> &mut Process {
-        // SAFETY: we hold a ref, so the pointee is live; callers keep the
-        // borrow call-scoped.
-        unsafe { &mut *self.0.as_ptr() }
-    }
-
     /// Dispatch this process's exit to `owner` (see the type-level contract).
-    pub fn set_exit_handler<T: crate::ProcessExitOwner>(&self, owner: bun_ptr::ThisPtr<T>) {
-        // SAFETY: `owner` is live now (`ThisPtr` invariant) and, per the
-        // type-level contract, for every dispatch.
+    pub fn set_exit_owner<T>(&self, owner: &RefPtr<T>)
+    where
+        T: crate::ProcessExitOwner + bun_ptr::AnyRefCounted,
+    {
+        // SAFETY: `owner` is live now and, per the type-level contract, for every dispatch.
         let h = unsafe { ProcessExit::of(owner.as_ptr()) };
-        self.process_mut().set_exit_handler(h);
-    }
-
-    /// See [`Process::watch_or_reap`]; may synchronously run the exit handler,
-    /// so call this on a handle the handler does not re-borrow (a local, not
-    /// the owner's slot).
-    pub fn watch_or_reap(&self) -> bun_sys::Result<bool> {
-        self.process_mut().watch_or_reap()
-    }
-
-    /// See [`Process::on_exit`]; runs the exit handler (same rule as
-    /// [`watch_or_reap`](Self::watch_or_reap)).
-    pub fn on_exit(&self, status: Status, rusage: &Rusage) {
-        self.process_mut().on_exit(status, rusage)
-    }
-
-    pub fn kill(&self, signal: u8) -> Maybe<()> {
-        self.process_mut().kill(signal)
-    }
-
-    /// The process's address, for identity checks in exit callbacks.
-    pub fn as_ptr(&self) -> *mut Process {
-        self.0.as_ptr()
+        self.0.set_exit_handler(h);
     }
 }
 
 impl Drop for ProcessHandle {
     fn drop(&mut self) {
-        self.process_mut().detach();
+        self.detach();
     }
 }
 
@@ -214,50 +178,30 @@ impl Process {
         core::mem::size_of::<Self>()
     }
 
-    pub fn set_exit_handler(&mut self, h: ProcessExit) {
-        self.exit_handler = Some(h);
+    pub fn set_exit_handler(&self, h: ProcessExit) {
+        self.exit_handler.set(Some(h));
     }
 
-    pub fn set_exit_handler_default(&mut self) {
-        self.exit_handler = None;
+    pub fn set_exit_handler_default(&self) {
+        self.exit_handler.set(None);
+    }
+
+    /// `None` while it runs.
+    pub fn status(&self) -> Option<&Status> {
+        self.status.get()
     }
 
     pub fn has_exited(&self) -> bool {
-        matches!(
-            self.status,
-            Status::Exited(_) | Status::Signaled(_) | Status::Err(_)
-        )
+        self.status.get().is_some()
     }
 
     pub fn has_killed(&self) -> bool {
-        matches!(self.status, Status::Exited(_) | Status::Signaled(_))
-    }
-
-    /// Intrusive ref-count helpers. Kept on
-    /// `&mut self` to match call-site shape; the actual op is atomic on the
-    /// embedded `ThreadSafeRefCount` so the mutable borrow is conservative.
-    #[inline]
-    pub fn ref_(&mut self) {
-        // SAFETY: `self` is a live Process.
-        unsafe { bun_ptr::ThreadSafeRefCount::<Process>::ref_(std::ptr::from_mut(self)) };
-    }
-
-    /// Drop one ref. Takes `*mut Self`, **not** `&mut self`: on the last ref
-    /// the destructor `Box::from_raw`-drops the allocation, and a `&mut self`
-    /// argument carries a Stacked-Borrows protector for the call's full
-    /// duration — freeing while it's live is UB even though we never touch
-    /// `self` afterwards. Same rationale as [`Process::has_exited`] (:215).
-    ///
-    /// # Safety
-    /// `this` must point at a live `Process` with refcount ≥ 1.
-    #[inline]
-    pub unsafe fn deref(this: *mut Self) {
-        // SAFETY: caller contract — `this` is a live `Process` with refcount ≥ 1.
-        unsafe { bun_ptr::ThreadSafeRefCount::<Process>::deref(this) };
+        matches!(self.status(), Some(Status::Exited(_) | Status::Signaled(_)))
     }
 
     /// Bridge `self.event_loop` (`EventLoopHandle`) to `bun_io::EventLoopCtx`
     /// for FilePoll/KeepAlive calls; reconstitutes the aio-level ctx here.
+    #[cfg(unix)]
     #[inline]
     fn event_loop_ctx(&self) -> bun_io::EventLoopCtx {
         event_loop_handle_to_ctx(self.event_loop)
@@ -269,136 +213,76 @@ pub fn event_loop_handle_to_ctx(handle: EventLoopHandle) -> bun_io::EventLoopCtx
     handle.as_event_loop_ctx()
 }
 
-// ─── posix_spawn / FilePoll / uv-backed Process methods ──────────────────────
+// ─── Watching, killing and closing ───────────────────────────────────────────
 impl Process {
-    #[cfg(unix)]
-    pub(crate) fn init_posix(
-        posix: &PosixSpawnResult,
-        event_loop: EventLoopHandle,
-    ) -> RefPtr<Process> {
-        let status = 'brk: {
-            if posix.has_exited {
-                let mut rusage = rusage_zeroed();
-                let waitpid_result = posix_spawn::wait4(posix.pid, 0, Some(&mut rusage));
-                break 'brk Status::from(posix.pid, &waitpid_result).unwrap_or(Status::Running);
-            }
-            Status::Running
-        };
-        RefPtr::new(Process {
-            ref_count: bun_ptr::ThreadSafeRefCount::init(),
-            pid: posix.pid,
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            pidfd: posix.pidfd.unwrap_or(0),
-            js_poster: event_loop.js_poster(),
-            event_loop,
-            poller: Poller::Detached,
-            status,
-            exit_handler: ProcessExitHandler::default(),
-        })
-    }
-
     // has_exited / has_killed live in the always-on impl above.
 
-    pub fn on_exit(&mut self, status: Status, rusage: &Rusage) {
-        // ProcessExitHandler is Copy (owner ptr + &'static vtable), so mirror
-        let exit_handler = self.exit_handler;
-        self.status = status.clone();
-        if self.has_exited() {
-            self.detach();
-        }
-        call_exit_handler(&exit_handler, self, status, rusage);
+    pub fn on_exit(&self, status: Status) -> PendingExit {
+        debug_assert!(!matches!(status, Status::Running));
+        let _ = self.status.set(status.clone());
+        let exit = PendingExit {
+            handler: self.exit_handler.get(),
+            status,
+            #[cfg(windows)]
+            _handle: self.handle.take(),
+        };
+        self.detach();
+        exit
     }
 
+    /// After a `None`, call [`Self::rewatch_or_reap`].
     #[cfg(unix)]
-    pub(crate) fn wait_posix(&mut self, sync_: bool) {
-        let mut rusage = rusage_zeroed();
+    #[must_use]
+    pub fn wait_posix(&self, sync_: bool, rusage: &mut Rusage) -> Option<PendingExit> {
         let waitpid_result = posix_spawn::wait4(
             self.pid,
             if sync_ { 0 } else { libc::WNOHANG as u32 },
-            Some(&mut rusage),
+            Some(rusage),
         );
-        self.on_wait_pid(&waitpid_result, &rusage);
+        self.on_wait_pid(&waitpid_result)
     }
 
-    pub fn wait(&mut self, sync_: bool) {
+    #[must_use]
+    pub fn wait(self: &RefPtr<Self>, sync_: bool, rusage: &mut Rusage) -> Option<PendingExit> {
         #[cfg(unix)]
-        self.wait_posix(sync_);
+        return self
+            .wait_posix(sync_, rusage)
+            .or_else(|| self.rewatch_or_reap(rusage));
         #[cfg(windows)]
-        let _ = sync_;
-    }
-
-    /// # Safety
-    /// `this` carries the +1 ref taken when the waiter-thread task was queued.
-    /// `RefPtr::from_raw` releases it on return — which may free `this` — so
-    /// this takes `*mut Self`, not `&mut self` (a `&mut` argument's
-    /// Stacked-Borrows protector outliving the allocation is UB; see :215).
-    #[cfg(unix)]
-    pub(crate) unsafe fn on_wait_pid_from_waiter_thread(
-        this: *mut Self,
-        waitpid_result: &bun_sys::Result<WaitPidResult>,
-        rusage: &Rusage,
-    ) {
-        // SAFETY: caller contract — adopts the queued +1 ref.
-        let _guard = unsafe { RefPtr::from_raw(this) };
-        // SAFETY: `_guard` keeps `this` live; `&mut` scoped to the poller unref.
-        unsafe {
-            if let Poller::WaiterThread(waiter) = &mut (*this).poller {
-                let ctx = event_loop_handle_to_ctx((*this).event_loop);
-                waiter.unref(ctx);
-                (*this).poller = Poller::Detached;
-            }
-        }
-        // SAFETY: `_guard` keeps `this` live; `&mut` scoped to this call (which
-        // can fire the JS exit handler).
-        unsafe { (*this).on_wait_pid(waitpid_result, rusage) };
-    }
-
-    /// # Safety
-    /// See [`Process::on_wait_pid_from_waiter_thread`].
-    #[cfg(unix)]
-    pub unsafe fn on_wait_pid_from_event_loop_task(this: *mut Self) {
-        // SAFETY: caller contract — adopts the queued +1 ref.
-        let _guard = unsafe { RefPtr::from_raw(this) };
-        // SAFETY: `_guard` keeps `this` live.
-        unsafe { (*this).wait(false) };
+        return self.wait_windows(sync_, rusage);
     }
 
     #[cfg(unix)]
-    fn on_wait_pid(&mut self, waitpid_result: &bun_sys::Result<WaitPidResult>, rusage: &Rusage) {
+    #[must_use]
+    fn on_wait_pid(&self, waitpid_result: &bun_sys::Result<WaitPidResult>) -> Option<PendingExit> {
         // `kill_and_reap` leaves the reaping to a thread on macOS, and its caller has reported the exit by now.
         if self.has_exited() {
-            return;
+            return None;
         }
-        let pid = self.pid;
-        let mut rusage_result = *rusage;
+        Status::from(self.pid, waitpid_result).map(|status| self.on_exit(status))
+    }
 
-        let status: Option<Status> = Status::from(pid, waitpid_result).or_else(|| 'brk: {
-            match self.rewatch_posix() {
-                Ok(()) => {}
-                Err(err_) => {
-                    #[cfg(target_os = "macos")]
-                    if err_.get_errno() == bun_sys::E::ESRCH {
-                        // ESRCH with nothing to reap: the child has started to exit (`proc_find` fails from then on)
-                        // but isn't a zombie yet. That can last: see `reap_on_thread`.
-                        if self.reap_on_thread().is_ok() {
-                            break 'brk None;
-                        }
-                        // No thread could start. Try once more, then report the error rather than block the loop.
-                        let retry =
-                            posix_spawn::wait4(pid, libc::WNOHANG as u32, Some(&mut rusage_result));
-                        break 'brk Status::from(pid, &retry).or(Some(Status::Err(err_)));
-                    }
-                    break 'brk Some(
-                        self.kill_and_reap(&mut rusage_result)
-                            .unwrap_or(Status::Err(err_)),
-                    );
-                }
+    #[cfg(unix)]
+    #[must_use]
+    pub fn rewatch_or_reap(self: &RefPtr<Self>, rusage: &mut Rusage) -> Option<PendingExit> {
+        if self.has_exited() {
+            return None;
+        }
+        let err_ = self.rewatch_posix().err()?;
+        #[cfg(target_os = "macos")]
+        if err_.get_errno() == bun_sys::E::ESRCH {
+            // ESRCH with nothing to reap: the child has started to exit (`proc_find` fails from then on)
+            // but isn't a zombie yet. That can last: see `reap_on_thread`.
+            if self.reap_on_thread().is_ok() {
+                return None;
             }
-            None
-        });
-
-        let Some(status) = status else { return };
-        self.on_exit(status, &rusage_result);
+            // No thread could start. Try once more, then report the error rather than block the loop.
+            let retry = posix_spawn::wait4(self.pid, libc::WNOHANG as u32, Some(rusage));
+            let status = Status::from(self.pid, &retry).unwrap_or(Status::Err(err_));
+            return Some(self.on_exit(status));
+        }
+        let status = self.kill_and_reap(rusage).unwrap_or(Status::Err(err_));
+        Some(self.on_exit(status))
     }
 
     /// Waits for a child that is exiting on a thread of its own, and delivers the result to this loop.
@@ -406,318 +290,154 @@ impl Process {
     /// A blocking `wait4` here can deadlock. The session leader of a pty drains its controlling terminal while it
     /// exits (`ttywait` in xnu's `proc_exit`), before it can be reaped, and this loop is what reads the pty's master.
     #[cfg(target_os = "macos")]
-    fn reap_on_thread(&mut self) -> Result<(), std::io::Error> {
-        if matches!(self.poller, Poller::WaiterThread(_)) {
+    fn reap_on_thread(self: &RefPtr<Self>) -> Result<(), std::io::Error> {
+        if self.is_on_waiter_thread() {
             return Ok(());
         }
-        let ctx = self.event_loop_ctx();
-        if let Some(poll) = self.poller.fd_poll_mut() {
-            poll.deinit();
-        }
-        self.poller = Poller::WaiterThread(KeepAlive::default());
-        self.poller.enable_keeping_event_loop_alive(ctx);
-        self.ref_();
-        // SAFETY: `self` is live and now carries the ref that the delivery releases.
-        if let Err(err) = unsafe { waiter_thread_posix::reap_on_thread(self) } {
-            self.poller.disable_keeping_event_loop_alive(ctx);
-            self.poller = Poller::Detached;
-            // SAFETY: the caller holds its own ref; this drops the one taken above.
-            unsafe { Self::deref(std::ptr::from_mut(self)) };
-            return Err(err);
-        }
-        Ok(())
+        self.leave_to_waiter_thread();
+        waiter_thread_posix::reap_on_thread(self.clone()).inspect_err(|_| self.detach_poller())
     }
 
-    pub fn watch_or_reap(&mut self) -> bun_sys::Result<bool> {
-        if self.has_exited() {
-            let zeroed = rusage_zeroed();
-            self.on_exit(self.status.clone(), &zeroed);
-            return Ok(true);
+    /// As [`Self::watch_or_reap`], with its error as the exit.
+    #[must_use]
+    pub fn watch_or_exit(self: &RefPtr<Self>, rusage: &mut Rusage) -> Option<PendingExit> {
+        self.watch_or_reap(rusage)
+            .unwrap_or_else(|err| Some(self.on_exit(Status::Err(err))))
+    }
+
+    pub fn watch_or_reap(
+        self: &RefPtr<Self>,
+        rusage: &mut Rusage,
+    ) -> bun_sys::Result<Option<PendingExit>> {
+        if let Some(status) = self.status() {
+            return Ok(Some(self.on_exit(status.clone())));
         }
 
         match self.watch() {
             Err(err) => {
                 #[cfg(unix)]
-                {
-                    if err.get_errno() == bun_sys::E::ESRCH {
-                        // Not blocking on macOS, so a child that is still exiting goes to `reap_on_thread`.
-                        self.wait(cfg!(not(target_os = "macos")));
-                        return Ok(self.has_exited());
-                    }
-                    let mut rusage = rusage_zeroed();
-                    if let Some(status) = self.kill_and_reap(&mut rusage) {
-                        self.on_exit(status, &rusage);
-                        return Ok(true);
-                    }
-                    // The pid may be another process's from here on, and `kill` leaves alone what is not watched.
-                    self.close();
+                if err.get_errno() == bun_sys::E::ESRCH {
+                    // Not blocking on macOS, so a child that is still exiting goes to `reap_on_thread`.
+                    return Ok(self.wait(cfg!(not(target_os = "macos")), rusage));
                 }
+                if let Some(status) = self.kill_and_reap(rusage) {
+                    return Ok(Some(self.on_exit(status)));
+                }
+                // The pid may be another process's from here on, and `kill` leaves alone what is not watched.
+                #[cfg(unix)]
+                self.close();
                 Err(err)
             }
-            Ok(()) => Ok(self.has_exited()),
+            Ok(()) => Ok(None),
         }
     }
 
-    pub fn watch(&mut self) -> bun_sys::Result<()> {
+    /// On `Err` the process is left running.
+    pub fn watch(self: &RefPtr<Self>) -> bun_sys::Result<()> {
         #[cfg(windows)]
-        {
-            if let Poller::Uv(p) = &mut self.poller {
-                p.ref_();
-            }
-            return Ok(());
-        }
+        return self.watch_windows();
 
         #[cfg(unix)]
         {
-            let ctx = self.event_loop_ctx();
             if WaiterThread::should_use_waiter_thread() {
                 WaiterThread::start()?;
-                self.poller = Poller::WaiterThread(KeepAlive::default());
-                if let Poller::WaiterThread(w) = &mut self.poller {
-                    w.ref_(ctx);
-                }
-                self.ref_();
-                WaiterThread::append(self);
+                self.leave_to_waiter_thread();
+                WaiterThread::append(self.clone());
                 return Ok(());
             }
 
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            let watchfd = self.pidfd;
+            let Some(watchfd) = self.pidfd.get().as_ref().map(|file| file.fd().native()) else {
+                debug_assert!(self.has_exited());
+                return Err(bun_sys::Error::from_code(
+                    bun_sys::E::ESRCH,
+                    bun_sys::Tag::pidfd_open,
+                ));
+            };
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let watchfd = self.pid;
 
-            let poll: *mut FilePoll = if matches!(self.poller, Poller::Fd(_)) {
-                // already have a poll; take the existing pointer out
-                core::mem::replace(&mut self.poller, Poller::Detached)
-                    .into_fd()
-                    .unwrap()
-                    .as_ptr()
-            } else {
-                FilePoll::init(
-                    ctx,
-                    Fd::from_native(watchfd),
-                    bun_io::file_poll::FlagsSet::default(),
-                    bun_io::Owner::new(
-                        bun_io::posix_event_loop::poll_tag::PROCESS,
-                        std::ptr::from_mut::<Process>(self).cast(),
-                    ),
-                )
+            let poll = match self.poller.replace(Poller::Detached) {
+                Poller::Fd(poll) => poll,
+                Poller::WaiterThread(_) | Poller::Detached => {
+                    let owner = bun_io::Owner::new(bun_io::PollTag::Process, self.as_ptr().cast());
+                    let ctx = self.event_loop_ctx();
+                    // SAFETY: the poll becomes a field of its owner.
+                    unsafe { OwnedFilePoll::new(ctx, Fd::from_native(watchfd), owner) }
+                }
             };
 
-            self.poller = Poller::Fd(
-                core::ptr::NonNull::new(poll).expect("FilePoll::init returns a live hive slot"),
-            );
-            // SAFETY: poll is live; exclusive on this thread (event loop).
-            // Borrow scoped to the call.
-            unsafe { (*poll).enable_keeping_process_alive(ctx) };
-
-            // SAFETY: poll is live and `platform_event_loop` returns the live
-            // uws loop; both borrows are scoped to the `register` call.
-            match unsafe {
-                (*poll).register(
-                    &*self.event_loop.platform_event_loop(),
-                    bun_io::PollKind::Process,
-                    PROCESS_POLL_ONE_SHOT,
-                )
-            } {
-                Ok(()) => {
-                    self.ref_();
-                    Ok(())
-                }
-                Err(err) => {
-                    // SAFETY: poll is live; borrow scoped to the call.
-                    unsafe { (*poll).disable_keeping_process_alive(ctx) };
-                    Err(err)
-                }
-            }
+            poll.enable_keeping_process_alive();
+            let registered = poll
+                .register(bun_io::PollKind::Process, PROCESS_POLL_ONE_SHOT)
+                .inspect_err(|_| poll.disable_keeping_process_alive());
+            self.poller.set(Poller::Fd(poll));
+            registered
         }
     }
 
     #[cfg(unix)]
-    pub(crate) fn rewatch_posix(&mut self) -> bun_sys::Result<()> {
-        let ctx = self.event_loop_ctx();
+    fn rewatch_posix(self: &RefPtr<Self>) -> bun_sys::Result<()> {
         if WaiterThread::should_use_waiter_thread() {
             WaiterThread::start()?;
-            if !matches!(self.poller, Poller::WaiterThread(_)) {
-                self.poller = Poller::WaiterThread(KeepAlive::default());
-            }
-            if let Poller::WaiterThread(w) = &mut self.poller {
-                w.ref_(ctx);
-            }
-            self.ref_();
-            WaiterThread::append(self);
+            self.leave_to_waiter_thread();
+            WaiterThread::append(self.clone());
             return Ok(());
         }
         // A `reap_on_thread` thread is waiting for this pid already, and its result will arrive.
         #[cfg(target_os = "macos")]
-        if matches!(self.poller, Poller::WaiterThread(_)) {
+        if self.is_on_waiter_thread() {
             return Ok(());
         }
 
-        if let Some(fd) = self.poller.fd_poll_mut() {
-            // SAFETY: `platform_event_loop` returns the live uws loop; borrow
-            // scoped to the `register` call.
-            let maybe = fd.register(
-                unsafe { &*self.event_loop.platform_event_loop() },
-                bun_io::PollKind::Process,
-                PROCESS_POLL_ONE_SHOT,
-            );
-            if maybe.is_ok() {
-                self.ref_();
-            }
-            maybe
-        } else {
-            panic!(
-                "Internal Bun error: poll_ref in Subprocess is null unexpectedly. Please file a bug report."
-            );
-        }
+        self.with_poll(|fd| fd.register(bun_io::PollKind::Process, PROCESS_POLL_ONE_SHOT))
+        .expect(
+            "Internal Bun error: poll_ref in Subprocess is null unexpectedly. Please file a bug report.",
+        )
     }
 
-    #[cfg(windows)]
-    extern "C" fn on_exit_uv(process: *mut uv::uv_process_t, exit_status: i64, term_signal: c_int) {
-        // A Rust default-repr `enum` has no
-        // stable variant-payload offset, so the back-pointer is stored in
-        // `uv_process_t.data` (set in `spawn_process_windows` immediately
-        // after the handle is zeroed).
-        //
-        // Read everything needed from `*process` BEFORE creating
-        // `this: &mut Process`. The handle is the inline `Poller::Uv` field,
-        // so once `this` exclusively borrows the whole `Process`, any later
-        // `&mut *process` (or raw read via `process`) overlaps that borrow
-        // and pops `this`'s Unique tag under Stacked Borrows — the
-        // subsequent `this.close()` (which touches `self.poller`) would then
-        // use an invalidated tag.
-        // SAFETY: libuv passes the live handle; only reads its POD fields.
-        let rusage = uv_getrusage(unsafe { &mut *process });
-        // SAFETY: raw read of POD `pid` field on the live handle.
-        let _pid = unsafe { (*process).pid };
-        // SAFETY: `data` was set to the owning `*mut Process` before
-        // `uv_spawn`; libuv never overwrites it. `process` is not
-        // dereferenced again after this point.
-        let this: &mut Process = unsafe { bun_ptr::callback_ctx::<Process>((*process).data) };
-        let exit_code: u8 = if exit_status >= 0 {
-            (exit_status as u64) as u8
-        } else {
-            0
-        };
-        let signal_code: Option<u8> = u8::try_from(term_signal).ok().filter(|&signal| signal != 0);
+    pub fn close(&self) {
+        #[cfg(unix)]
+        self.detach_poller();
+        #[cfg(windows)]
+        self.exit_wait.set(None);
 
-        bun_sys::windows::libuv::log!(
-            "Process.onExit({}) code: {}, signal: {:?}",
-            _pid,
-            exit_code,
-            signal_code
-        );
-
-        if let Some(sig) = signal_code {
-            this.close();
-            this.on_exit(Status::Signaled(sig), &rusage);
-        } else if exit_status >= 0 {
-            // The check is on the signed libuv `exit_status`, so a negative
-            // `-UV_E*` reaches the Err arm.
-            this.close();
-            this.on_exit(
-                Status::Exited(Exited {
-                    code: exit_code,
-                    signal: 0,
-                    raw: exit_status as u32,
-                }),
-                &rusage,
-            );
-        } else {
-            this.on_exit(
-                Status::Err(bun_sys::Error::from_code(
-                    bun_sys::windows::translate_uv_error_to_e(exit_status as c_int),
-                    bun_sys::Tag::waitpid,
-                )),
-                &rusage,
-            );
-        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.pidfd.set(None);
     }
 
-    #[cfg(windows)]
-    extern "C" fn on_close_uv(uv_handle: *mut uv::uv_process_t) {
-        // SAFETY: read POD `pid` first — `uv_handle` points at the inline
-        // `Poller::Uv` payload inside `*this` (see `on_exit_uv`).
-        let _pid = unsafe { (*uv_handle).pid };
-        // SAFETY: `*mut Process` back-pointer stashed in `data` at spawn. Stay
-        // raw — `RefPtr::drop` may free the allocation, so never bind a
-        // `&mut Process` whose tag would have to outlive that.
-        let this: *mut Process = unsafe { (*uv_handle).data.cast() };
-        // SAFETY: adopts the +1 ref taken at `uv_spawn`.
-        let _guard = unsafe { RefPtr::from_raw(this) };
-        bun_sys::windows::libuv::log!("Process.onClose({})", _pid);
-        // SAFETY: `_guard` keeps `this` live for this block.
-        unsafe {
-            if matches!((*this).poller, Poller::Uv(_)) {
-                (*this).poller = Poller::Detached;
-            }
-        }
-    }
-
-    pub fn close(&mut self) {
+    pub fn disable_keeping_event_loop_alive(&self) {
         #[cfg(unix)]
         {
-            let mut stranded_watch_ref = false;
-            // Route the `Fd` arm through the centralized `fd_poll_mut()`
-            // accessor instead of open-coding `(*poll.as_ptr()).deinit()`.
-            if let Some(poll) = self.poller.fd_poll_mut() {
-                stranded_watch_ref = poll.is_registered();
-                poll.deinit();
-            } else if let Poller::WaiterThread(waiter) = &mut self.poller {
-                waiter.unref(event_loop_handle_to_ctx(self.event_loop));
-            }
-            self.poller = Poller::Detached;
-            if stranded_watch_ref && !self.has_exited() {
-                // SAFETY: callers hold their own +1, so this never drops to zero.
-                unsafe { Self::deref(std::ptr::from_mut(self)) };
+            match self.poller.get() {
+                Poller::Fd(poll) => poll.disable_keeping_process_alive(),
+                Poller::WaiterThread(keep_alive) => keep_alive.unref(self.event_loop_ctx()),
+                Poller::Detached => {}
             }
         }
         #[cfg(windows)]
-        {
-            // Hoist the libuv handle state into locals so the `&self.poller`
-            // borrow ends before we need `&mut self` for `ref_()` /
-            // `self.poller = …`. No raw-pointer round-trip needed.
-            let (closed, closing) = match &self.poller {
-                Poller::Uv(process) => (process.is_closed(), process.is_closing()),
-                _ => return,
-            };
-            if closed {
-                self.poller = Poller::Detached;
-            } else if !closing {
-                self.ref_();
-                if let Poller::Uv(process) = &mut self.poller {
-                    process.close(Self::on_close_uv);
-                }
-            }
-        }
-
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            use bun_sys::FdExt as _;
-            if self.pidfd != Fd::INVALID.native() && self.pidfd > 0 {
-                Fd::from_native(self.pidfd).close();
-                self.pidfd = Fd::INVALID.native();
-            }
-        }
+        self.update_ref(false);
     }
 
-    pub fn disable_keeping_event_loop_alive(&mut self) {
-        let ctx = self.event_loop_ctx();
-        self.poller.disable_keeping_event_loop_alive(ctx);
-    }
-
-    pub fn enable_keeping_event_loop_alive(&mut self) {
+    pub fn enable_keeping_event_loop_alive(&self) {
         if self.has_exited() {
             return;
         }
-        let ctx = self.event_loop_ctx();
-        self.poller.enable_keeping_event_loop_alive(ctx);
+        #[cfg(unix)]
+        {
+            match self.poller.get() {
+                Poller::Fd(poll) => poll.enable_keeping_process_alive(),
+                Poller::WaiterThread(keep_alive) => keep_alive.ref_(self.event_loop_ctx()),
+                Poller::Detached => {}
+            }
+        }
+        #[cfg(windows)]
+        self.update_ref(true);
     }
 
-    pub fn detach(&mut self) {
+    fn detach(&self) {
         self.close();
-        self.exit_handler = ProcessExitHandler::default();
+        self.exit_handler.set(None);
     }
 
     #[cfg(unix)]
@@ -742,7 +462,7 @@ impl Process {
     #[cfg(unix)]
     #[cold]
     #[inline(never)]
-    pub fn kill_and_reap(&mut self, rusage: &mut Rusage) -> Option<Status> {
+    pub fn kill_and_reap(self: &RefPtr<Self>, rusage: &mut Rusage) -> Option<Status> {
         // Reaped already, so the pid may be another process's by now.
         if self.has_exited() {
             return None;
@@ -766,38 +486,21 @@ impl Process {
         }
     }
 
-    pub fn kill(&mut self, signal: u8) -> Maybe<()> {
+    pub fn kill(&self, signal: u8) -> Maybe<()> {
         #[cfg(unix)]
         {
-            // Detached is a deliberate no-op: spawnSync's `read_all()` runs
-            // before `watch_or_reap()` installs the poller; the first
-            // `recv_non_block` returns EAGAIN (yes hasn't written yet) so the
-            // maxBuffer overflow fires from the event-loop poll
-            // tick *after* the Fd poller is armed. Do not widen this match to
-            // mask spawn-maxbuf.test.ts — the async-path hang there has a
-            // different root cause (poller is already Fd when `on_max_buffer`
-            // fires, so this arm is unreachable on that path).
-            match &self.poller {
-                Poller::WaiterThread(_) | Poller::Fd(_) => return self.send_signal(signal),
-                _ => {}
+            // The pid of a child that is not watched may be another process's by now.
+            if !matches!(self.poller.get(), Poller::Detached) {
+                return self.send_signal(signal);
             }
         }
         #[cfg(windows)]
-        {
-            match &mut self.poller {
-                Poller::Uv(handle) => {
-                    if let Some(err) = handle
-                        .kill(c_int::from(signal))
-                        .to_error(bun_sys::Tag::kill)
-                    {
-                        // if the process was already killed don't throw
-                        if err.errno != bun_sys::E::ESRCH as u16 {
-                            return Err(err);
-                        }
-                    }
-                    return Ok(());
-                }
-                _ => {}
+        if let Some(handle) = self.os_handle() {
+            match windows_process::kill(handle, c_int::from(signal)) {
+                Ok(()) if self.exit_signal.get() == 0 => self.exit_signal.set(signal),
+                // if the process was already killed don't throw
+                Ok(()) | Err(bun_sys::E::ESRCH) => {}
+                Err(errno) => return Err(bun_sys::Error::from_code(errno, bun_sys::Tag::kill)),
             }
         }
 
@@ -822,7 +525,7 @@ pub struct Exited {
     pub code: u8,
     /// The platform's signal number, or `0` for none; see `Status::signal`.
     pub signal: u8,
-    /// Untruncated `GetExitCodeProcess` DWORD; `code` is its low byte.
+    /// Untruncated `GetExitCodeProcess` DWORD.
     /// NTSTATUS crash codes only survive here (0xC0000409 → `code` 9).
     #[cfg(windows)]
     pub raw: u32,
@@ -913,116 +616,152 @@ impl core::fmt::Display for Status {
 }
 
 #[cfg(unix)]
-pub enum PollerPosix {
-    /// Hive-allocated `bun_io::FilePoll` slot. Pointer (not `Box`) because the
-    /// poll lives in `Store`; freed via `FilePoll::deinit`,
-    /// never via Rust `drop`.
-    Fd(core::ptr::NonNull<FilePoll>),
+enum Poller {
+    Fd(OwnedFilePoll),
     /// Waited for off the loop: by the shared waiter thread (Linux without pidfd) or by a `reap_on_thread` thread (macOS).
     WaiterThread(KeepAlive),
     Detached,
 }
 
 #[cfg(unix)]
-impl PollerPosix {
-    /// NOT `impl Drop`: this enum is reassigned freely (`self.poller =
-    /// Poller::Detached`, `Poller::WaiterThread(..)`, etc.) and `close()`
-    /// already performs the same teardown explicitly before reassigning. A
-    /// `Drop` impl would double-free the hive slot on those reassignments.
-    /// Called only from `Process` drop.
-    pub(crate) fn deinit(&mut self, event_loop: EventLoopHandle) {
-        // Route the `Fd` arm through the centralized `fd_poll_mut()` accessor
-        // instead of open-coding the `NonNull` deref here.
-        if let Some(poll) = self.fd_poll_mut() {
-            poll.deinit();
-        } else if let PollerPosix::WaiterThread(w) = self {
+impl Process {
+    fn detach_poller(&self) {
+        if let Poller::WaiterThread(keep_alive) = self.poller.replace(Poller::Detached) {
             // Only here: a `Process` dropped on another thread is detached, and must not reach for its loop.
-            w.unref(event_loop_handle_to_ctx(event_loop));
+            keep_alive.unref(self.event_loop_ctx());
         }
     }
 
-    fn into_fd(self) -> Option<core::ptr::NonNull<FilePoll>> {
-        match self {
-            PollerPosix::Fd(f) => Some(f),
-            _ => None,
-        }
+    fn leave_to_waiter_thread(&self) {
+        self.detach_poller();
+        let keep_alive = KeepAlive::default();
+        keep_alive.ref_(self.event_loop_ctx());
+        self.poller.set(Poller::WaiterThread(keep_alive));
     }
 
-    /// Mutably borrow the hive-allocated `FilePoll` slot if this poller is `Fd`.
-    ///
-    /// Single `unsafe` deref site for the `NonNull<FilePoll>` payload. The slot
-    /// lives in the hive `Store` until `deinit` returns it; the only Rust handle
-    /// is the `NonNull` inside this enum, so `&mut self` ⇒ the returned
-    /// `&mut FilePoll` is the only live reference to the slot
-    /// (event-loop-thread exclusive).
+    fn is_on_waiter_thread(&self) -> bool {
+        matches!(self.poller.get(), Poller::WaiterThread(_))
+    }
+
+    /// Runs `f` on the poll, if there is one.
     #[inline]
-    fn fd_poll_mut(&mut self) -> Option<&mut FilePoll> {
-        match self {
-            // SAFETY: `Fd` holds the unique handle to a live hive slot, freed
-            // only via `deinit` (which consumes the variant). `&mut self` ⇒
-            // exclusive access to the unique handle ⇒ exclusive access to
-            // the hive slot.
-            PollerPosix::Fd(poll) => Some(unsafe { poll.as_mut() }),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn enable_keeping_event_loop_alive(&mut self, ctx: bun_io::EventLoopCtx) {
-        if let Some(poll) = self.fd_poll_mut() {
-            poll.enable_keeping_process_alive(ctx);
-        } else if let PollerPosix::WaiterThread(waiter) = self {
-            waiter.ref_(ctx);
-        }
-    }
-
-    pub(crate) fn disable_keeping_event_loop_alive(&mut self, ctx: bun_io::EventLoopCtx) {
-        if let Some(poll) = self.fd_poll_mut() {
-            poll.disable_keeping_process_alive(ctx);
-        } else if let PollerPosix::WaiterThread(waiter) = self {
-            waiter.unref(ctx);
+    fn with_poll<R>(&self, f: impl FnOnce(&FilePoll) -> R) -> Option<R> {
+        match self.poller.get() {
+            Poller::Fd(poll) => Some(f(poll)),
+            Poller::WaiterThread(_) | Poller::Detached => None,
         }
     }
 }
 
-#[cfg(unix)]
-pub type Poller = PollerPosix;
 #[cfg(windows)]
-pub type Poller = PollerWindows;
+const SIGKILL: c_int = bun_core::SignalCode::SIGKILL as c_int;
 
 #[cfg(windows)]
-pub enum PollerWindows {
-    Uv(uv::uv_process_t),
-    Detached,
+impl Process {
+    fn watch_windows(self: &RefPtr<Self>) -> bun_sys::Result<()> {
+        let Some(handle) = self.handle.get() else {
+            return Ok(());
+        };
+        if self.exit_wait.get().is_none() {
+            // Port shutdown drops `on_exit` without calling it, and not every owner is dropped at thread exit.
+            let process = scopeguard::guard(self.clone(), |process| {
+                if process.exit_wait.take().is_some() {
+                    process.handle.set(None);
+                }
+            });
+            let on_exit = move || {
+                let mut rusage = rusage_zeroed();
+                if let Some(exit) = process.collect_exit(&mut rusage) {
+                    exit.dispatch(&rusage);
+                }
+            };
+            let port = self.event_loop.loop_().port();
+            let request = Request::wait(port, handle.as_handle(), on_exit);
+            let Ok(request) = request.map(Request::mark_hangup) else {
+                return Err(bun_sys::Error::from_code(
+                    bun_sys::E::ENOMEM,
+                    bun_sys::Tag::uv_spawn,
+                ));
+            };
+            let loop_ref = LoopRef::new(port);
+            self.exit_wait.set(Some(ExitWait {
+                _request: request,
+                loop_ref,
+            }));
+        }
+        self.update_ref(true);
+        Ok(())
+    }
+
+    fn wait_windows(self: &RefPtr<Self>, sync_: bool, rusage: &mut Rusage) -> Option<PendingExit> {
+        let timeout_ms = if sync_ { w::INFINITE } else { 0 };
+        if w::kernel32::WaitForSingleObject(self.os_handle()?, timeout_ms) == w::WAIT_OBJECT_0 {
+            return self.collect_exit(rusage);
+        }
+        let err = self.watch_windows().err()?;
+        let status = self.kill_and_reap(rusage).unwrap_or(Status::Err(err));
+        Some(self.on_exit(status))
+    }
+
+    /// The process must have exited.
+    fn collect_exit(&self, rusage: &mut Rusage) -> Option<PendingExit> {
+        let handle = self.os_handle()?;
+        *rusage = process_rusage(handle);
+        Some(self.on_exit(self.resolve_exit_status(handle)))
+    }
+
+    fn resolve_exit_status(&self, handle: w::HANDLE) -> Status {
+        match self.exit_signal.get() {
+            0 => query_exit_status(handle),
+            signal => Status::Signaled(signal),
+        }
+    }
+
+    /// Same contract as on POSIX. Windows has nothing to reap.
+    pub fn kill_and_reap(&self, rusage: &mut Rusage) -> Option<Status> {
+        let handle = self.os_handle()?;
+        // No status if this call terminates the process, or if it is still running.
+        if self.exit_signal.get() == 0
+            && (windows_process::kill(handle, SIGKILL).is_ok()
+                || windows_process::kill(handle, 0).is_ok())
+        {
+            return None;
+        }
+        *rusage = process_rusage(handle);
+        match self.resolve_exit_status(handle) {
+            Status::Err(_) => None,
+            status => Some(status),
+        }
+    }
+
+    fn update_ref(&self, value: bool) {
+        if let Some(exit_wait) = self.exit_wait.get() {
+            exit_wait.loop_ref.set(value);
+        }
+    }
+
+    /// `None` once the exit is reported.
+    pub fn rusage(&self) -> Option<Rusage> {
+        self.os_handle().map(process_rusage)
+    }
+
+    fn os_handle(&self) -> Option<w::HANDLE> {
+        Some(self.handle.get().as_ref()?.as_raw_handle())
+    }
 }
 
 #[cfg(windows)]
-impl PollerWindows {
-    /// Not `Drop` — see `PollerPosix::deinit`.
-    pub(crate) fn deinit(&mut self) {
-        if let PollerWindows::Uv(p) = self {
-            debug_assert!(p.is_closed());
-        }
-    }
-
-    pub(crate) fn enable_keeping_event_loop_alive(&mut self, _event_loop: bun_io::EventLoopCtx) {
-        match self {
-            PollerWindows::Uv(process) => {
-                process.ref_();
-            }
-            _ => {}
-        }
-    }
-
-    pub(crate) fn disable_keeping_event_loop_alive(&mut self, _event_loop: bun_io::EventLoopCtx) {
-        // uv_unref() drops this handle from loop->active_handles. us_loop_pump
-        // forces a non-blocking uv_run iteration regardless, so the
-        // wait-thread's IOCP exit packet is still dequeued and on_exit_uv fires.
-        match self {
-            PollerWindows::Uv(p) => {
-                p.unref();
-            }
-            _ => {}
-        }
+fn query_exit_status(process: w::HANDLE) -> Status {
+    match windows_process::exit_code(process) {
+        Ok(raw) => Status::Exited(Exited {
+            code: match raw as u8 {
+                0 if raw != 0 => 1,
+                low_byte => low_byte,
+            },
+            signal: 0,
+            raw,
+        }),
+        Err(err) => Status::Err(bun_sys::Error::from_win32(err, bun_sys::Tag::waitpid)),
     }
 }
 
@@ -1035,8 +774,8 @@ pub use waiter_thread_posix::WaiterThreadPosix as WaiterThread;
 #[cfg(unix)]
 pub mod waiter_thread_posix {
     use super::*;
-    use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, New as AnyTaskNew};
-    use bun_event_loop::ConcurrentTask::{ConcurrentTask, Task, TaskTag};
+    use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
+    use bun_event_loop::ConcurrentTask::TaskTag;
     use bun_event_loop::task_tag;
     use bun_threading::UnboundedQueue;
 
@@ -1049,13 +788,13 @@ pub mod waiter_thread_posix {
 
     type ProcessQueue = NewQueue<Process>;
 
-    pub struct NewQueue<T: 'static> {
+    pub struct NewQueue<T: ProcessLike> {
         pub(crate) queue: ConcurrentQueue<T>,
         /// Entries in `queue` plus the waiter thread's `active`. Decremented only after the entry's exit is posted.
         pub(crate) watched: AtomicU32,
     }
 
-    impl<T: 'static> NewQueue<T> {
+    impl<T: ProcessLike> NewQueue<T> {
         pub(crate) const fn new() -> Self {
             Self {
                 queue: ConcurrentQueue::new(),
@@ -1066,121 +805,72 @@ pub mod waiter_thread_posix {
 
     /// Intrusive node pushed onto `ConcurrentQueue` from the JS thread and
     /// drained on the waiter thread.
-    pub struct TaskQueueEntry<T: 'static> {
-        pub(crate) process: *mut T,
+    pub struct TaskQueueEntry<T: ProcessLike> {
+        process: SendPtr<T>,
         pub(crate) next: bun_threading::Link<TaskQueueEntry<T>>,
     }
 
-    // SAFETY: `next` is the sole intrusive link for `UnboundedQueue<TaskQueueEntry<T>>`.
-    unsafe impl<T: 'static> bun_threading::Linked for TaskQueueEntry<T> {
-        #[inline]
-        unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-            // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-            unsafe { core::ptr::addr_of!((*item).next) }
-        }
-    }
+    bun_core::intrusive_field!([T: ProcessLike] TaskQueueEntry<T>, next: bun_threading::Link<Self>);
 
-    pub type ConcurrentQueue<T> = UnboundedQueue<TaskQueueEntry<T>>;
+    pub type ConcurrentQueue<T> = UnboundedQueue<Box<TaskQueueEntry<T>>>;
 
     /// Posted to the JS event loop from the waiter thread when a `wait4()`
     /// resolves. Maps to `task_tag::ProcessWaiterThreadTask` in `jsc::Task`.
-    pub struct ResultTask<T: 'static> {
+    pub struct ResultTask<T: ProcessLike> {
         pub(crate) result: bun_sys::Result<WaitPidResult>,
-        pub(crate) subprocess: *mut T,
+        pub(crate) subprocess: RefPtr<T>,
         pub(crate) rusage: Rusage,
     }
 
-    impl<T: ProcessLike> bun_event_loop::Taskable for ResultTask<T> {
+    impl<T: ProcessLike> bun_event_loop::BoxedTask for ResultTask<T> {
         const TAG: TaskTag = T::TASK_TAG;
         /// An exit status the waiter thread posted whose delivery will not run:
         /// drop it and the strong ref it carried for the JS thread.
-        unsafe fn release_unrun(this: *mut Self) {
-            // SAFETY: fn contract — the box `ResultTask::new` made; `subprocess`
-            // holds the ref taken before `append()`.
-            unsafe {
-                let t = bun_core::heap::take(this);
-                T::release_ref_from_waiter_thread(t.subprocess);
-            }
-        }
+        fn release_unrun(self: Box<Self>) {}
         /// A child's exit is delivered to its `Process` whatever became of the script that spawned it
         /// (the child is reaped); what reaches script is the exit handler's to decide.
-        unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
+        fn context(&self) -> bun_event_loop::ContextId {
             bun_event_loop::ContextId::NONE
         }
     }
 
     impl<T: ProcessLike> ResultTask<T> {
-        #[inline]
-        pub(crate) fn new(v: ResultTask<T>) -> *mut ResultTask<T> {
-            bun_core::heap::into_raw(Box::new(v))
-        }
-
         pub fn run_from_js_thread(self) {
             self.run_from_main_thread();
         }
 
-        pub(crate) fn run_from_main_thread(self) {
-            // SAFETY: subprocess strong-ref'd before append(); released by
-            // on_wait_pid_from_waiter_thread → deref().
-            unsafe {
-                T::on_wait_pid_from_waiter_thread(self.subprocess, &self.result, &self.rusage)
-            };
+        pub(crate) fn run_from_main_thread(mut self) {
+            T::on_wait_pid_from_waiter_thread(self.subprocess, &self.result, &mut self.rusage);
         }
     }
 
-    /// Posted to `MiniEventLoop` from the waiter thread. Self-referential via
-    /// the embedded intrusive `task: AnyTaskWithExtraContext` (`.ctx == self`).
-    #[repr(C)]
-    pub(crate) struct ResultTaskMini<T: 'static> {
+    /// Posted to `MiniEventLoop` from the waiter thread.
+    pub(crate) struct ResultTaskMini<T: ProcessLike> {
         pub(crate) result: bun_sys::Result<WaitPidResult>,
-        pub(crate) subprocess: *mut T,
+        pub(crate) subprocess: RefPtr<T>,
         pub(crate) task: AnyTaskWithExtraContext,
     }
 
-    impl<T: ProcessLike> ResultTaskMini<T> {
-        #[inline]
-        pub(crate) fn new(v: ResultTaskMini<T>) -> *mut ResultTaskMini<T> {
-            bun_core::heap::into_raw(Box::new(v))
-        }
-
-        pub(crate) fn run_from_main_thread(self) {
-            let result = self.result;
-            let subprocess = self.subprocess;
-            // SAFETY: see ResultTask::run_from_main_thread.
-            unsafe { T::on_wait_pid_from_waiter_thread(subprocess, &result, &rusage_zeroed()) };
-        }
-
-        /// Stored thunk for `AnyTaskWithExtraContext` (`fn(*mut T, *mut C)`
-        /// shape — `C = ()`). Default Rust ABI.
-        fn run_from_main_thread_mini(this: *mut Self, _: *mut ()) {
-            // SAFETY: `this` was heap-allocated in `loop_()` below; the mini
-            // event loop hands ownership back here exactly once.
-            unsafe { bun_core::heap::take(this) }.run_from_main_thread();
+    impl<T: ProcessLike> MiniTask for ResultTaskMini<T> {
+        fn run_from_main_thread(self: Box<Self>) {
+            T::on_wait_pid_from_waiter_thread(self.subprocess, &self.result, &mut rusage_zeroed());
         }
     }
 
     /// Trait abstracting `process.pid` / `process.event_loop` /
     /// `process.onWaitPidFromWaiterThread` for generic `T` (only `Process`
     /// today).
-    pub trait ProcessLike: 'static {
+    pub trait ProcessLike: bun_ptr::AnyRefCounted + 'static {
         /// `jsc::Task` tag for this `T`'s `ResultTask`; callers supply it.
         const TASK_TAG: TaskTag;
         fn pid(&self) -> PidT;
         fn event_loop(&self) -> EventLoopHandle;
         /// The poster for a JS-owned process (see `Process::js_poster`).
         fn js_poster(&self) -> Option<&bun_event_loop::JsPoster>;
-        /// Waiter thread, VM gone: release the strong ref the result would have
-        /// consumed on the JS thread.
-        ///
-        /// # Safety
-        /// `this` is a live, strong-ref'd pointer; callee releases one ref.
-        unsafe fn release_ref_from_waiter_thread(this: *mut Self);
-        /// # Safety
-        /// `this` must be a live, strong-ref'd pointer; callee releases one ref.
-        unsafe fn on_wait_pid_from_waiter_thread(
-            this: *mut Self,
+        fn on_wait_pid_from_waiter_thread(
+            self: RefPtr<Self>,
             result: &bun_sys::Result<WaitPidResult>,
-            rusage: &Rusage,
+            rusage: &mut Rusage,
         );
     }
 
@@ -1198,175 +888,107 @@ pub mod waiter_thread_posix {
         fn js_poster(&self) -> Option<&bun_event_loop::JsPoster> {
             self.js_poster.as_ref()
         }
-        #[inline]
-        unsafe fn release_ref_from_waiter_thread(this: *mut Self) {
-            // SAFETY: fn contract.
-            unsafe { Process::deref(this) };
-        }
-        #[inline]
-        unsafe fn on_wait_pid_from_waiter_thread(
-            this: *mut Self,
+        fn on_wait_pid_from_waiter_thread(
+            self: RefPtr<Self>,
             result: &bun_sys::Result<WaitPidResult>,
-            rusage: &Rusage,
+            rusage: &mut Rusage,
         ) {
-            // SAFETY: caller contract.
-            unsafe { Process::on_wait_pid_from_waiter_thread(this, result, rusage) };
+            if self.is_on_waiter_thread() {
+                self.detach_poller();
+            }
+            let exit = self.on_wait_pid(result);
+            if let Some(exit) = exit.or_else(|| self.rewatch_or_reap(rusage)) {
+                exit.dispatch(rusage);
+            }
         }
     }
 
     impl<T: ProcessLike> NewQueue<T> {
-        pub(crate) fn append(&self, process: *mut T) {
+        pub(crate) fn append(&self, process: RefPtr<T>) {
             self.watched.fetch_add(1, Ordering::SeqCst);
-            self.queue.push(bun_core::heap::alloc_nn(TaskQueueEntry {
-                process,
+            self.queue.push(Box::new(TaskQueueEntry {
+                process: SendPtr(process),
                 next: bun_threading::Link::new(),
             }));
         }
 
         /// `active` is the waiter thread's list of the processes it has taken off the queue and not reaped yet.
-        fn loop_(&self, active: &mut Vec<*mut T>) {
-            {
-                let batch = self.queue.pop_batch();
-                active.reserve(batch.count);
-                let mut iter = batch.iterator();
-                loop {
-                    let task = iter.next();
-                    if task.is_null() {
-                        break;
-                    }
-                    // SAFETY: task was heap-allocated in append().
-                    let task = unsafe { bun_core::heap::take(task) };
-                    active.push(task.process);
-                }
-            }
+        fn loop_(&self, active: &mut Vec<RefPtr<T>>) {
+            active.extend(self.queue.pop_batch().map(|task| task.process.get()));
 
             let mut i: usize = 0;
             while i < active.len() {
-                let mut remove = false;
-
-                let process = active[i];
-                // SAFETY: each `*mut T` in `active` was strong-ref'd by the
-                // producer (`Process::watch` → `ref_()`) before `append()`;
-                // the matching `deref()` is in `on_wait_pid_from_waiter_thread`,
-                // so the pointee outlives this shared borrow. Single deref
-                // serves both `pid()` and `event_loop()` accessor reads.
-                let process_ref = unsafe { &*process };
-                let pid = T::pid(process_ref);
+                let pid = active[i].pid();
                 // this case shouldn't really happen
                 if pid == 0 {
-                    remove = true;
+                    // Leaked: the process may be attached to a loop that this thread cannot touch.
+                    let _ = active.remove(i).into_raw();
                 } else {
                     let mut rusage = rusage_zeroed();
                     let result = posix_spawn::wait4(pid, libc::WNOHANG as u32, Some(&mut rusage));
-                    let matched = match &result {
-                        Err(_) => true,
-                        Ok(r) => r.pid == pid,
-                    };
-                    if matched {
-                        remove = true;
-                        // SAFETY: see `process_ref` above.
-                        unsafe { post_wait_result(process, result, &rusage) };
+                    if matches!(&result, Ok(r) if r.pid != pid) {
+                        i += 1;
+                        continue;
                     }
+                    post_wait_result(active.remove(i), result, &rusage);
                 }
-
-                if remove {
-                    let _ = active.remove(i);
-                    self.watched.fetch_sub(1, Ordering::SeqCst);
-                } else {
-                    i += 1;
-                }
+                self.watched.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
 
     /// Posts a `wait4` result to the loop that owns `process`, which runs `T::on_wait_pid_from_waiter_thread` there.
-    ///
-    /// # Safety
-    /// `process` is live and carries a +1 ref, which the delivery releases (or this function, if the loop refuses).
-    pub(crate) unsafe fn post_wait_result<T: ProcessLike>(
-        process: *mut T,
+    fn post_wait_result<T: ProcessLike>(
+        process: RefPtr<T>,
         result: bun_sys::Result<WaitPidResult>,
         rusage: &Rusage,
     ) {
-        // SAFETY: caller contract — the +1 ref keeps the pointee live.
-        let process_ref = unsafe { &*process };
-        match T::event_loop(process_ref) {
+        match process.event_loop() {
             EventLoopHandle::Js { .. } => {
-                let rt = ResultTask::<T>::new(ResultTask {
+                // Its own: the JS thread may free the process before `post` has returned.
+                let poster = (process.js_poster().cloned()).expect("JS-owned process has a poster");
+                poster.post_boxed(Box::new(ResultTask {
                     result,
                     subprocess: process,
                     rusage: *rusage,
-                });
-                let ct = ConcurrentTask::create(Task::init(rt));
-                let poster = T::js_poster(process_ref).expect("JS-owned process has a poster");
-                if let bun_event_loop::Posted::Refused(ct) = poster.post(ct) {
-                    // VM torn down: nobody will observe this exit. Free the
-                    // task and drop the ref its delivery would have released.
-                    // SAFETY: refused ⇒ we own both boxes; `process` is strong-ref'd.
-                    unsafe {
-                        drop(bun_core::heap::take(ct.as_ptr()));
-                        drop(bun_core::heap::take(rt));
-                        T::release_ref_from_waiter_thread(process);
-                    }
-                }
+                }));
             }
             EventLoopHandle::Mini(mini) => {
-                let out = ResultTaskMini::<T>::new(ResultTaskMini {
+                let task = Box::new(ResultTaskMini {
                     result,
                     subprocess: process,
                     task: AnyTaskWithExtraContext::default(),
                 });
-                // SAFETY: `out` just produced by heap::alloc — non-null.
-                unsafe {
-                    (*out).task = AnyTaskNew::<ResultTaskMini<T>, ()>::init(
-                        out,
-                        ResultTaskMini::<T>::run_from_main_thread_mini,
-                    );
-                    mini.enqueue_task_concurrent(core::ptr::NonNull::new_unchecked(
-                        core::ptr::addr_of_mut!((*out).task),
-                    ));
-                }
-                // `out` is now owned by the mini queue; freed in `run_from_main_thread_mini`.
+                mini.inbox.post_intrusive(task, |task| &mut task.task);
             }
         }
     }
 
-    /// The one `*mut Process` that [`reap_on_thread`] moves to its thread.
-    #[cfg(target_os = "macos")]
-    struct SendPtr(*mut Process);
-    // SAFETY: the pointee is refcounted (`ThreadSafeRefCount`) and the thread touches it only through
-    // `post_wait_result`, as the shared waiter thread does with the pointers in its queue.
-    #[cfg(target_os = "macos")]
-    unsafe impl Send for SendPtr {}
+    /// The ref that moves to a thread that waits for the process.
+    struct SendPtr<T: ProcessLike>(RefPtr<T>);
+    // SAFETY: the pointee is refcounted (`ThreadSafeRefCount`). The thread reads what never changes, and
+    // drops the ref only if there is no loop to post to.
+    unsafe impl Send for SendPtr<Process> {}
 
-    #[cfg(target_os = "macos")]
-    impl SendPtr {
-        /// By value, so that a closure captures the `Send` wrapper and not its `*mut` field.
-        fn get(self) -> *mut Process {
+    impl<T: ProcessLike> SendPtr<T> {
+        /// By value, so that a closure captures the `Send` wrapper and not its field.
+        fn get(self) -> RefPtr<T> {
             self.0
         }
     }
 
     /// Blocks in `wait4(pid, 0)` on a detached thread and posts the result to the owning loop.
-    ///
-    /// # Safety
-    /// `process` is live and carries the +1 ref that the delivery releases. On `Err` no thread started and the
-    /// caller keeps that ref.
     #[cfg(target_os = "macos")]
-    pub(crate) unsafe fn reap_on_thread(process: *mut Process) -> Result<(), std::io::Error> {
-        // SAFETY: caller contract — `process` is live; raw read of a POD field.
-        let pid = unsafe { (*process).pid };
+    pub(crate) fn reap_on_thread(process: RefPtr<Process>) -> Result<(), std::io::Error> {
+        let pid = process.pid;
         let process = SendPtr(process);
         let thread = std::thread::Builder::new()
             .stack_size(STACK_SIZE)
             .spawn(move || {
-                Output::Source::configure_named_thread_no_js(bun_core::ZStr::from_static(
-                    b"Waitpid\0",
-                ));
+                Output::Source::configure_named_thread_no_js(bun_core::zstr!("Waitpid"));
                 let mut rusage = rusage_zeroed();
                 let result = posix_spawn::wait4(pid, 0, Some(&mut rusage));
-                // SAFETY: the +1 ref taken before the spawn keeps the pointee live.
-                unsafe { post_wait_result(process.get(), result, &rusage) };
+                post_wait_result(process.get(), result, &rusage);
             })?;
         drop(thread); // detach
         Ok(())
@@ -1435,16 +1057,14 @@ pub mod waiter_thread_posix {
         }
 
         /// Only call this after `start()` returns `Ok`.
-        pub(crate) fn append(process: *mut Process) {
+        pub(crate) fn append(process: RefPtr<Process>) {
             // `js_process.queue` is an MPSC lock-free queue; `append` is the producer half.
             INSTANCE.js_process.append(process);
 
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 let one: [u8; 8] = (1usize).to_ne_bytes();
-                // SAFETY: write(2) is async-signal-safe; eventfd valid after start().
-                let n = unsafe { libc::write(INSTANCE.eventfd().native(), one.as_ptr().cast(), 8) };
-                if n < 0 {
+                if bun_sys::write(INSTANCE.eventfd(), &one).is_err() {
                     panic!("Failed to write to eventfd");
                 }
             }
@@ -1485,13 +1105,11 @@ pub mod waiter_thread_posix {
     }
 
     fn loop_() {
-        // SAFETY: NUL-terminated literal.
-        Output::Source::configure_named_thread(bun_core::ZStr::from_static(b"Waitpid\0"));
+        Output::Source::configure_named_thread(bun_core::zstr!("Waitpid"));
         WaiterThreadPosix::reload_handlers();
         let mut active = Vec::new();
 
-        #[allow(unused_labels)]
-        'outer: loop {
+        loop {
             INSTANCE.js_process.loop_(&mut active);
 
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1508,11 +1126,10 @@ pub mod waiter_thread_posix {
                 // Consume the pending eventfd
                 let mut buf = [0u8; 8];
                 if bun_sys::read(efd, &mut buf).unwrap_or(0) > 0 {
-                    continue 'outer;
+                    continue;
                 }
 
-                // SAFETY: valid pollfd array.
-                let _ = unsafe { libc::poll(polls.as_mut_ptr(), 1, i32::MAX) };
+                let _ = bun_core::poll_once(&mut polls, i32::MAX);
             }
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             {
@@ -1528,864 +1145,273 @@ pub mod waiter_thread_posix {
     }
 }
 
-// (PosixSpawnOptions / StdioKind / Dup2 / PosixStdio moved to bun_spawn_sys —
-// re-exported above. Windows option/result types stay here: they embed
-// `*mut Process` / `EventLoopHandle` and so cannot live in the leaf -sys crate.)
-
-#[cfg(windows)]
-pub struct WindowsSpawnResult {
-    // Raw intrusive pointer. `Process` is intrusively
-    // ref-counted via `bun_ptr::ThreadSafeRefCount` and recovered via
-    // `uv_process_t.data` in the libuv callbacks; allocation is `heap::alloc`
-    // and destruction is `heap::take` (see `ThreadSafeRefCounted::destructor`).
-    pub(crate) process: Option<*mut Process>,
-    pub stdin: WindowsStdioResult,
-    pub stdout: WindowsStdioResult,
-    pub stderr: WindowsStdioResult,
-    pub extra_pipes: Vec<WindowsStdioResult>,
-}
-
-#[cfg(windows)]
-impl Default for WindowsSpawnResult {
-    fn default() -> Self {
-        Self {
-            process: None,
-            stdin: WindowsStdioResult::Unavailable,
-            stdout: WindowsStdioResult::Unavailable,
-            stderr: WindowsStdioResult::Unavailable,
-            extra_pipes: Vec::new(),
-        }
-    }
-}
-
-#[cfg(windows)]
-pub enum WindowsStdioResult {
-    /// inherit, ignore, path, pipe
-    Unavailable,
-    Buffer(Box<uv::Pipe>),
-    BufferFd(Fd),
-    /// A stdio slot at index >= 3 whose value `Subprocess.stdio` has exposed:
-    /// a duplicate of the pipe's HANDLE that the caller owns and closes
-    /// (`net.connect({ fd })` adopts it). The `Buffer` it came from is closed
-    /// when the slot is downgraded, so nothing here closes this handle. The
-    /// counterpart of the POSIX `ExtraPipe::UnownedFd`.
-    UnownedFd(Fd),
-}
-
-#[cfg(windows)]
-impl Default for WindowsStdioResult {
-    fn default() -> Self {
-        Self::Unavailable
-    }
-}
-
-#[cfg(windows)]
-impl WindowsStdioResult {
-    /// Mirrors `Option::<Fd>::take()` on the POSIX `SpawnedStdio` so callers
-    /// (`shell::subproc`, `bun_spawn` JS bindings) can pull the handle out by
-    /// value without per-platform `mem::replace` at every call site.
-    #[inline]
-    pub fn take(&mut self) -> Self {
-        core::mem::take(self)
-    }
-}
-
-#[cfg(windows)]
-impl Drop for WindowsSpawnResult {
-    fn drop(&mut self) {
-        // Any `Buffer(Box<uv::Pipe>)` still held here was `uv_pipe_init`'d in
-        // `spawn_process_windows` and is linked into the loop's handle queue;
-        // auto-dropping the Box would deallocate a live handle and the next
-        // `uv_run` would walk freed memory. Route un-consumed pipes through
-        // `uv_close` (free in the close callback). Slots already consumed via
-        // `.take()` are `Unavailable` and skip this.
-        //
-        // `WindowsStdioResult` itself deliberately has no `Drop` so callers
-        // can keep destructuring `Buffer(pipe)` by value; the container is
-        // the ownership boundary.
-        for slot in [&mut self.stdin, &mut self.stdout, &mut self.stderr] {
-            if let WindowsStdioResult::Buffer(pipe) = core::mem::take(slot) {
-                // SAFETY: `pipe` is the Box-allocated `uv::Pipe` from
-                // `create_zeroed_pipe`; `close_and_destroy` reclaims it via
-                // `Box::from_raw` in the close callback (or immediately if
-                // never init'd / `loop_ == null`).
-                unsafe { uv::Pipe::close_and_destroy(Box::into_raw(pipe)) };
-            }
-        }
-        for slot in self.extra_pipes.drain(..) {
-            if let WindowsStdioResult::Buffer(pipe) = slot {
-                // SAFETY: see above.
-                unsafe { uv::Pipe::close_and_destroy(Box::into_raw(pipe)) };
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-impl WindowsSpawnResult {
-    pub fn to_process(&mut self, _event_loop: impl Sized) -> RefPtr<Process> {
-        // SAFETY: the live heap `Process` allocated by `spawn_process_windows`
-        // with its initial ref.
-        unsafe { RefPtr::from_raw(self.process.take().unwrap()) }
-    }
-
-    /// [`to_process`](Self::to_process) as the exit-handler owner's handle.
-    pub fn to_process_handle(&mut self, event_loop: impl Sized) -> ProcessHandle {
-        ProcessHandle(self.to_process(event_loop))
-    }
-}
-
-#[cfg(windows)]
-pub struct WindowsSpawnOptions {
-    pub stdin: WindowsStdio,
-    pub stdout: WindowsStdio,
-    pub stderr: WindowsStdio,
-    pub ipc: Option<Fd>,
-    pub extra_fds: Box<[WindowsStdio]>,
-    pub cwd: Box<[u8]>,
-    pub detached: bool,
-    /// `uv_process_options_t.uid` + `UV_PROCESS_SETUID`; libuv returns
-    /// `UV_ENOTSUP` on Windows, exactly like Node.
-    pub uid: Option<u32>,
-    /// `uv_process_options_t.gid` + `UV_PROCESS_SETGID`; libuv returns
-    /// `UV_ENOTSUP` on Windows, exactly like Node.
-    pub gid: Option<u32>,
-    pub windows: WindowsOptions,
-    pub argv0: Option<*const c_char>,
-    pub stream: bool,
-    pub use_execve_on_macos: bool,
-    pub can_block_entire_thread_to_reduce_cpu_usage_in_fast_path: bool,
-    /// Linux-only; placeholder for struct compatibility.
-    pub linux_pdeathsig: Option<u8>,
-    /// POSIX-only; placeholder for struct compatibility.
-    pub new_process_group: bool,
-    /// POSIX-only PTY slave fd; void placeholder on Windows.
-    pub pty_slave_fd: (),
-    /// Windows ConPTY handle. When set, the child is attached to the
-    /// pseudoconsole and stdin/stdout/stderr are provided by ConPTY.
-    pub pseudoconsole: Option<bun_sys::windows::HPCON>,
-}
-
-#[cfg(windows)]
-impl Default for WindowsSpawnOptions {
-    fn default() -> Self {
-        Self {
-            stdin: WindowsStdio::Inherit,
-            stdout: WindowsStdio::Inherit,
-            stderr: WindowsStdio::Inherit,
-            ipc: None,
-            extra_fds: Box::new([]),
-            cwd: Box::new([]),
-            detached: false,
-            uid: None,
-            gid: None,
-            windows: WindowsOptions::default(),
-            argv0: None,
-            stream: true,
-            use_execve_on_macos: false,
-            can_block_entire_thread_to_reduce_cpu_usage_in_fast_path: false,
-            linux_pdeathsig: None,
-            new_process_group: false,
-            pty_slave_fd: (),
-            pseudoconsole: None,
-        }
-    }
-}
-
-#[cfg(windows)]
-#[derive(Clone, Copy)]
-pub struct WindowsOptions {
-    pub verbatim_arguments: bool,
-    pub hide_window: bool,
-    pub loop_: EventLoopHandle,
-}
-
-#[cfg(windows)]
-impl Default for WindowsOptions {
-    fn default() -> Self {
-        Self {
-            verbatim_arguments: false,
-            hide_window: true,
-            // Every `bun.spawnSync` call site sets `loop_` explicitly. A
-            // null handle here keeps `..Default::default()` usable
-            // for the other fields. `spawn_process_windows` (the sole consumer)
-            // asserts non-null at the read site so a forgotten `loop_` panics
-            // with a pointed message instead of segfaulting at the `.uv_loop`
-            // field offset.
-            loop_: EventLoopHandle::init(core::ptr::null_mut()),
-        }
-    }
-}
-
-#[cfg(windows)]
-pub enum WindowsStdio {
-    Path(Box<[u8]>),
-    Inherit,
-    Ignore,
-    /// FFI-owned `uv::Pipe` (allocated via `heap::alloc` in
-    /// `create_zeroed_pipe`). Stored as a raw pointer so `spawn_process_windows`
-    /// can transfer sole ownership into `WindowsStdioResult::Buffer` via
-    /// `heap::take` without double-freeing when `WindowsSpawnOptions` drops.
-    Buffer(*mut uv::Pipe),
-    /// See `Buffer` — same FFI ownership model.
-    Ipc(*mut uv::Pipe),
-    Pipe(Fd),
-    Dup2(Dup2),
-}
-
-#[cfg(windows)]
-impl WindowsStdio {
-    /// Explicit destructor.
-    ///
-    /// **Not** `Drop`: `spawn_process_windows` takes `&WindowsSpawnOptions`
-    /// (immutable borrow) and transfers sole ownership of the `Buffer`/`Ipc`
-    /// pipe into `WindowsStdioResult::Buffer` via `heap::take`. An auto-Drop
-    /// here would then double-free the same `*mut uv::Pipe` when the borrowed
-    /// `WindowsSpawnOptions` (or the `to_spawn_options` temporary) goes out of
-    /// scope. Callers invoke
-    /// `deinit()` only on the *error* path where ownership was never taken.
-    pub fn deinit(&mut self) {
-        match self {
-            WindowsStdio::Buffer(pipe) | WindowsStdio::Ipc(pipe) => {
-                if !pipe.is_null() {
-                    // SAFETY: non-null heap allocation from create_zeroed_pipe.
-                    unsafe { uv::Pipe::close_and_destroy(*pipe) };
-                    *pipe = core::ptr::null_mut();
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-// WindowsSpawnOptions: no Drop. `WindowsStdio` holds FFI-owned `*mut uv::Pipe`
-// whose ownership is transferred to `WindowsStdioResult` on success; callers
-// must invoke `WindowsSpawnOptions::deinit` explicitly on the error path.
-#[cfg(windows)]
-impl WindowsSpawnOptions {
-    /// Explicit destructor. Closes and frees the heap-allocated `uv::Pipe`
-    /// handles for `Buffer`/`Ipc` stdio.
-    ///
-    /// **Not** `Drop`: on the *success* path `spawn_process_windows` transfers
-    /// sole ownership of each pipe into `WindowsStdioResult::Buffer` via
-    /// `heap::take`, leaving the raw pointers in `self` stale. An auto-Drop
-    /// would then double-free. Callers invoke this only on the *error* path
-    /// where ownership was never taken — failing to do so leaks `uv_pipe_t`
-    /// handles on the spawn-sync loop, which makes `uv_loop_close` return
-    /// `EBUSY` and trips `assert(err == 0)` in `uv_loop_delete` (uv-common.c).
-    pub fn deinit(&mut self) {
-        self.stdin.deinit();
-        self.stdout.deinit();
-        self.stderr.deinit();
-        for stdio in self.extra_fds.iter_mut() {
-            stdio.deinit();
-        }
-    }
-}
-
-/// Event-loop-aware extension on the raw [`PosixSpawnResult`] from
+/// Event-loop-aware extension on the raw [`SpawnResult`] from
 /// `bun_spawn_sys`. The result type itself lives in the leaf `-sys` crate (no
-/// `Process`/`EventLoopHandle` dependency); `to_process` is added here as a
-/// trait method so callers keep the `.to_process(loop_, sync)` spelling.
+/// `Process`/`EventLoopHandle` dependency).
 pub trait SpawnResultExt: Sized {
-    fn to_process(self, event_loop: EventLoopHandle) -> RefPtr<Process>;
+    fn to_process_handle(self, event_loop: EventLoopHandle) -> ProcessHandle;
+}
 
-    /// [`to_process`](Self::to_process) as the exit-handler owner's handle.
+impl SpawnResultExt for SpawnResult {
     fn to_process_handle(self, event_loop: EventLoopHandle) -> ProcessHandle {
-        ProcessHandle(self.to_process(event_loop))
+        #[cfg(unix)]
+        let reaped = self
+            .has_exited
+            .then(|| posix_spawn::wait4(self.pid, 0, Some(&mut rusage_zeroed())))
+            .and_then(|result| Status::from(self.pid, &result));
+        #[cfg(windows)]
+        let reaped: Option<Status> = None;
+        ProcessHandle(RefPtr::new(Process {
+            ref_count: bun_ptr::ThreadSafeRefCount::init(),
+            pid: self.pid,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            pidfd: JsCell::new(self.pidfd),
+            #[cfg(unix)]
+            js_poster: event_loop.js_poster(),
+            event_loop,
+            #[cfg(unix)]
+            poller: JsCell::new(Poller::Detached),
+            #[cfg(windows)]
+            handle: JsCell::new(self.handle),
+            #[cfg(windows)]
+            exit_wait: JsCell::new(None),
+            #[cfg(windows)]
+            exit_signal: Cell::new(0),
+            status: reaped.map_or_default(OnceCell::from),
+            exit_handler: Cell::default(),
+        }))
     }
 }
-
-#[cfg(unix)]
-impl SpawnResultExt for PosixSpawnResult {
-    fn to_process(self, event_loop: EventLoopHandle) -> RefPtr<Process> {
-        Process::init_posix(&self, event_loop)
-    }
-}
-
-#[cfg(unix)]
-pub type SpawnOptions = PosixSpawnOptions;
-#[cfg(windows)]
-pub type SpawnOptions = WindowsSpawnOptions;
-
-#[cfg(unix)]
-pub type Stdio = PosixStdio;
-#[cfg(windows)]
-pub type Stdio = WindowsStdio;
-
-#[cfg(unix)]
-pub type SpawnProcessResult = PosixSpawnResult;
-#[cfg(windows)]
-pub type SpawnProcessResult = WindowsSpawnResult;
 
 // ─── spawn_process bodies + sync runner ──────────────────────────────────────
 
 mod spawn_process_body {
     use super::*;
-    use bun_sys::FdExt as _;
+    use bun_sys::File;
 
     #[cfg(unix)]
-    pub use bun_spawn_sys::spawn_process_posix;
+    use bun_spawn_sys::spawn_process_posix;
 
-    /// RAII fd owner — closes the wrapped [`Fd`] on drop iff it is valid.
-    /// Used by `sync::spawn_posix` (no-orphans kqueue, ppid pidfd).
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    struct AutoCloseFd(Fd);
-
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    impl AutoCloseFd {
-        #[inline]
-        const fn new(fd: Fd) -> Self {
-            Self(fd)
-        }
-        #[inline]
-        const fn invalid() -> Self {
-            Self(Fd::INVALID)
-        }
-        #[inline]
-        fn fd(&self) -> Fd {
-            self.0
-        }
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    impl Drop for AutoCloseFd {
-        fn drop(&mut self) {
-            if self.0 != Fd::INVALID {
-                self.0.close();
-            }
-        }
-    }
-
-    /// # Safety
-    /// `argv` must point to a null-terminated array of NUL-terminated C
-    /// strings with at least one non-null element; `envp` must point to a
-    /// null-terminated array of NUL-terminated C strings, or be null on
-    /// Windows (libuv then inherits the parent environment). Both must remain
-    /// valid for the duration of the call.
-    pub unsafe fn spawn_process(
-        options: &SpawnOptions,
-        argv: Argv, // [*:null]?[*:0]const u8
-        envp: Envp,
-    ) -> Result<bun_sys::Result<SpawnProcessResult>, crate::Error> {
+    /// Without `envp`, the child inherits ours. Panics if neither `argv0` nor `argv[0]` is there.
+    pub fn spawn_process(
+        options: &SpawnOptions<'_>,
+        argv: CStrList<'_>,
+        envp: Option<CStrList<'_>>,
+    ) -> Result<bun_sys::Result<SpawnResult>, crate::Error> {
         #[cfg(unix)]
         {
-            // SAFETY: forwarded from this function's safety contract.
-            unsafe { spawn_process_posix(options, argv, envp) }.map_err(Into::into)
+            spawn_process_posix(options, argv, envp).map_err(Into::into)
         }
         #[cfg(not(unix))]
         {
-            spawn_process_windows(options, argv, envp)
+            Ok(spawn_process_windows(options, argv, envp))
         }
     }
 
-    /// The environment block handed to the child by [`spawn_process_cstr`].
-    #[derive(Clone, Copy)]
-    pub enum SpawnEnv<'a> {
-        /// This process's own `environ`.
-        Inherit,
-        /// `KEY=VALUE` strings; the null-terminated pointer block is built here.
-        Strings(&'a [&'a core::ffi::CStr]),
-    }
-
-    /// [`spawn_process`] for callers holding borrowed C strings: builds the
-    /// null-terminated `argv`/`envp` pointer blocks for the duration of the call.
-    pub fn spawn_process_cstr(
-        options: &SpawnOptions,
-        argv: &[&core::ffi::CStr],
-        env: SpawnEnv<'_>,
-    ) -> Result<bun_sys::Result<SpawnProcessResult>, crate::Error> {
-        assert!(!argv.is_empty(), "spawn_process_cstr: argv[0] is required");
-        let argv: Vec<CStrPtr> = argv
-            .iter()
-            .map(|s| s.as_ptr())
-            .chain(core::iter::once(core::ptr::null()))
-            .collect();
-        let env_block: Vec<CStrPtr>;
-        let envp: Envp = match env {
-            // libuv: a null `env` inherits the parent's environment.
-            #[cfg(windows)]
-            SpawnEnv::Inherit => core::ptr::null(),
-            #[cfg(unix)]
-            SpawnEnv::Inherit => bun_core::c_environ(),
-            SpawnEnv::Strings(strings) => {
-                env_block = strings
-                    .iter()
-                    .map(|s| s.as_ptr())
-                    .chain(core::iter::once(core::ptr::null()))
-                    .collect();
-                env_block.as_ptr()
-            }
-        };
-        // SAFETY: `argv` is a null-terminated array of NUL-terminated strings
-        // with argv[0] non-null (asserted); `envp` is likewise, or null on
-        // Windows for `Inherit`. Both are borrowed for the call.
-        unsafe { spawn_process(options, argv.as_ptr(), envp) }
+    /// [`spawn_process`] for callers holding borrowed strings: builds the `argv` pointer block.
+    pub fn spawn_process_z(
+        options: &SpawnOptions<'_>,
+        argv: &[&bun_core::ZStr],
+        envp: Option<CStrList<'_>>,
+    ) -> Result<bun_sys::Result<SpawnResult>, crate::Error> {
+        let argv = argv.iter().map(|&arg| Some(arg.into()));
+        let argv: Vec<_> = argv.chain([None]).collect();
+        spawn_process(options, CStrList::new(&argv), envp)
     }
 
     #[cfg(windows)]
-    pub(crate) fn spawn_process_windows(
-        options: &WindowsSpawnOptions,
-        argv: *const *const c_char,
-        envp: *const *const c_char,
-    ) -> Result<bun_sys::Result<WindowsSpawnResult>, crate::Error> {
+    fn spawn_process_windows(
+        options: &SpawnOptions<'_>,
+        argv: CStrList<'_>,
+        envp: Option<CStrList<'_>>,
+    ) -> bun_sys::Result<SpawnResult> {
+        let (child, pipes) = create_process(options, argv, envp)?;
+        let mut pipes = pipes.into_iter().map(|pipe| pipe.map(File::from));
+        Ok(SpawnResult {
+            pid: child.pid as PidT,
+            handle: Some(child.handle),
+            stdin: pipes.next().flatten(),
+            stdout: pipes.next().flatten(),
+            stderr: pipes.next().flatten(),
+            extra_pipes: pipes
+                .map(|pipe| pipe.map_or(ExtraPipe::Unavailable, ExtraPipe::OwnedFd))
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    /// Also returns, for each fd of the child, the parent's end of the pipe created for it.
+    #[cfg(windows)]
+    fn create_process(
+        options: &SpawnOptions<'_>,
+        argv: CStrList<'_>,
+        envp: Option<CStrList<'_>>,
+    ) -> bun_sys::Result<(windows_process::Child, Vec<Option<OwnedHandle>>)> {
+        use bun_sys::windows_format::{crt_descriptors, wtf16};
+        use bun_sys::{E, Error, O, Tag};
+        use w::{PipeDirection, PipeMode, PipePair};
+        use windows_process::{Command, Console, Descriptor, Invocation};
+
         bun_analytics::features::spawn.fetch_add(1, Ordering::Relaxed);
 
-        // SAFETY: all-zero is a valid uv_process_options_t
-        let mut uv_process_options: uv::uv_process_options_t =
-            unsafe { bun_core::ffi::zeroed_unchecked() };
+        let stdio_options = [&options.stdin, &options.stdout, &options.stderr];
+        let fd_count = stdio_options.len() + options.extra_fds.len();
+        let map_errno = |errno| Error::from_code(errno, Tag::uv_spawn);
+        if options.uid.is_some() || options.gid.is_some() || fd_count > crt_descriptors::MAX_COUNT {
+            return Err(map_errno(E::ENOTSUP));
+        }
 
-        uv_process_options.args = argv;
-        uv_process_options.env = envp;
-        // SAFETY: argv is null-terminated, argv[0] is non-null
-        uv_process_options.file = options.argv0.unwrap_or_else(|| unsafe { *argv });
-        uv_process_options.exit_cb = Some(Process::on_exit_uv);
-        // `WindowsOptions::default()` leaves `loop_` zeroed (every
-        // `bun.spawnSync` call site sets it explicitly). A zeroed
-        // `EventLoopHandle` is discriminant 0 (`Js`) with a null inner pointer,
-        // so `platform_event_loop()` returns null and the deref below segfaults
-        // at the `.uv_loop` field offset. Catch that with a clear panic instead
-        // of an opaque exit-code-3. Release-build assert: this is the contract
-        // boundary, not a debug aid.
-        assert!(
-            !options.windows.loop_.platform_event_loop().is_null(),
-            "spawn_process_windows: WindowsSpawnOptions.windows.loop_ was not set. \
-         WindowsOptions::default() leaves it zeroed (Zig spec: `= undefined`); \
-         every caller must populate it — see src/CLAUDE.md §Spawning Subprocesses \
-         (`.loop = jsc.EventLoopHandle.init(jsc.MiniEventLoop.initGlobal(...))`)."
-        );
-        // Non-null verified above; `EventLoopHandle::uv_loop` is the centralized
-        // accessor for the set-once `.uv_loop` field of the `uws::WindowsLoop`.
-        let loop_ = options.windows.loop_.uv_loop();
+        let encode_path = |path: &[u8]| {
+            let mut buf = vec![0; path.len() + 1];
+            let path = wtf16::encode(path, &mut buf).map_err(|_| map_errno(E::ENOENT))?;
+            Ok::<_, Error>(path.to_vec())
+        };
+        let encode_list = |list: CStrList<'_>| {
+            let strings = list.unterminated().iter().map_while(|string| *string);
+            let to_utf16 = |text: &[u8]| {
+                let mut buf = vec![0; text.len()];
+                let len = bun_core::strings::convert_utf8_to_utf16_in_buffer(&mut buf, text).len();
+                buf.truncate(len);
+                buf
+            };
+            strings
+                .map(|string| to_utf16(string.to_cstr().to_bytes()))
+                .collect()
+        };
+        let file = options.argv0.or_else(|| argv.first());
+        let command = Command::resolve(Invocation {
+            file: encode_path(file.expect("argv[0] is required").to_cstr().to_bytes())?,
+            arguments: encode_list(argv),
+            has_verbatim_arguments: options.verbatim_arguments,
+            environment: encode_list(envp.unwrap_or_else(|| bun_core::os::environ())),
+            cwd: (!options.cwd.is_empty())
+                .then(|| encode_path(&options.cwd))
+                .transpose()?,
+        })
+        .map_err(map_errno)?;
 
-        let cwd = match bun_sys::to_posix_path(&options.cwd) {
-            Ok(p) => p,
-            Err(e) => return Err(crate::Error::Sys(e)),
+        let map_win32_error = |err| Error::from_win32(err, Tag::uv_spawn);
+        let duplicate_fd = |fd: Fd| {
+            let tag = fd.stdio_tag();
+            if let None | Some(bun_core::Stdio::StdIn) = tag {
+                w::mark_concurrent_reader(fd);
+            }
+            match Descriptor::duplicate(fd.native()) {
+                Err(w::Win32Error::INVALID_HANDLE) if !fd.is_valid() || tag.is_some() => Ok(None),
+                result => result.map(Some).map_err(map_win32_error),
+            }
+        };
+        let mut descriptors = Vec::with_capacity(fd_count);
+        let mut pipes = Vec::with_capacity(fd_count);
+        let mut has_inherited_fd = false;
+        // stdout and stderr share one pipe. The parent's end goes in the slot of the `Dup2` target.
+        let merge_target = match stdio_options {
+            [_, Stdio::Dup2(_), Stdio::Buffer] => Some(2),
+            [_, Stdio::Buffer, Stdio::Dup2(_)] => Some(1),
+            _ => None,
+        };
+        let create_pipe = |child_mode| {
+            w::create_pipe_pair(PipeMode::Overlapped, child_mode, PipeDirection::Duplex)
+                .map_err(map_win32_error)
+        };
+        let mut merged_pipe = match merge_target {
+            Some(target) => {
+                let PipePair { ours, theirs } = create_pipe(PipeMode::Synchronous)?;
+                Some((target, Some(ours), theirs))
+            }
+            None => None,
         };
 
-        // `git_diff_internal` reaches here
-        // with `Options::default()` → `cwd = ""`. libuv treats a
-        // non-NULL `cwd` as explicit and hands `L""` to `CreateProcessW`, which
-        // fails with `ERROR_DIRECTORY` → `UV_ENOENT`. Map empty to NULL so libuv
-        // inherits the parent cwd.
-        uv_process_options.cwd = if options.cwd.is_empty() {
-            core::ptr::null()
-        } else {
-            cwd.as_ptr().cast::<c_char>()
-        };
-
-        let mut uv_files_to_close: Vec<uv::uv_file> = Vec::new();
-
-        if let Some(hpcon) = options.pseudoconsole {
-            uv_process_options.pseudoconsole = hpcon;
-        }
-
-        if options.windows.hide_window {
-            uv_process_options.flags |= uv::UV_PROCESS_WINDOWS_HIDE;
-        }
-
-        if options.windows.verbatim_arguments {
-            uv_process_options.flags |= uv::UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS;
-        }
-
-        if options.detached {
-            uv_process_options.flags |= uv::UV_PROCESS_DETACHED;
-        }
-
-        // libuv's uv_spawn rejects UV_PROCESS_SETUID/SETGID with UV_ENOTSUP on
-        // Windows — the same error Node reports for uid/gid there.
-        if let Some(uid) = options.uid {
-            uv_process_options.uid = uid as uv::uv_uid_t;
-            uv_process_options.flags |= uv::UV_PROCESS_SETUID;
-        }
-        if let Some(gid) = options.gid {
-            uv_process_options.gid = gid as uv::uv_gid_t;
-            uv_process_options.flags |= uv::UV_PROCESS_SETGID;
-        }
-
-        let mut stdio_containers = vec![
-            uv::uv_stdio_container_t {
-                flags: uv::UV_IGNORE,
-                data: uv::uv_stdio_container_data {
-                    stream: core::ptr::null_mut(),
+        for (index, stdio) in stdio_options
+            .into_iter()
+            .chain(&*options.extra_fds)
+            .enumerate()
+        {
+            let is_stdio = index < stdio_options.len();
+            let (source_index, stdio) = match (index, stdio) {
+                (1 | 2, Stdio::Dup2(_)) => match stdio_options[3 - index] {
+                    Stdio::Dup2(_) => (index, &Stdio::Inherit),
+                    other => (3 - index, other),
                 },
+                _ => (index, stdio),
             };
-            3 + options.extra_fds.len()
-        ];
-
-        let stdio_options: [&WindowsStdio; 3] = [&options.stdin, &options.stdout, &options.stderr];
-
-        // On Windows it seems don't have a dup2 equivalent with pipes
-        // So we need to use file descriptors.
-        // We can create a pipe with `uv_pipe(fds, 0, 0)` and get a read fd and write fd.
-        // We give the write fd to stdout/stderr
-        // And use the read fd to read from the output.
-        let mut dup_fds: [uv::uv_file; 2] = [-1, -1];
-        let mut dup_src: Option<u32> = None;
-        let mut dup_tgt: Option<u32> = None;
-
-        for fd_i in 0..3usize {
-            let pipe_flags = uv::UV_CREATE_PIPE | uv::UV_READABLE_PIPE | uv::UV_WRITABLE_PIPE;
-            let stdio: &mut uv::uv_stdio_container_t = &mut stdio_containers[fd_i];
-            let flag: c_int = if fd_i == 0 {
-                uv::O::RDONLY
-            } else {
-                uv::O::WRONLY
-            };
-
-            let mut treat_as_dup: bool = false;
-
-            if fd_i == 1 && matches!(stdio_options[2], WindowsStdio::Dup2(_)) {
-                treat_as_dup = true;
-                dup_tgt = Some(u32::try_from(fd_i).expect("int cast"));
-            } else if fd_i == 2 && matches!(stdio_options[1], WindowsStdio::Dup2(_)) {
-                treat_as_dup = true;
-                dup_tgt = Some(u32::try_from(fd_i).expect("int cast"));
-            } else {
-                match stdio_options[fd_i] {
-                    WindowsStdio::Dup2(_) => {
-                        treat_as_dup = true;
-                        dup_src = Some(u32::try_from(fd_i).expect("int cast"));
-                    }
-                    WindowsStdio::Inherit => {
-                        stdio.flags = uv::UV_INHERIT_FD;
-                        stdio.data.fd = uv::uv_file::try_from(fd_i).expect("int cast");
-                    }
-                    WindowsStdio::Ipc(_) => {
-                        // ipc option inside stdin, stderr or stdout is not supported.
-                        // Don't free the pipe here — the caller owns it and will
-                        // clean it up via WindowsSpawnOptions Drop.
-                        stdio.flags = uv::UV_IGNORE;
-                    }
-                    WindowsStdio::Ignore => {
-                        stdio.flags = uv::UV_IGNORE;
-                    }
-                    WindowsStdio::Path(path) => {
-                        let mut req = uv::fs_t::uninitialized();
-                        // Cleanup is via manual calls at each exit path, so `?` here
-                        // would leak any fds opened by earlier loop iterations.
-                        let path_z = match bun_sys::to_posix_path(path) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                cleanup_uv_files(&uv_files_to_close, loop_);
-                                return Err(crate::Error::Sys(e));
-                            }
-                        };
-                        // SAFETY: `req` is a fresh `fs_t`, `loop_` is the live uv
-                        // loop, `path_z` is NUL-terminated and outlives the call
-                        // (sync — no callback).
-                        let rc = unsafe {
-                            uv::uv_fs_open(
-                                loop_,
-                                &mut req,
-                                path_z.as_ptr(),
-                                flag | uv::O::CREAT,
-                                0o644,
-                                None,
-                            )
-                        };
-                        req.deinit();
-                        if let Some(err) = rc.to_error(bun_sys::Tag::open) {
-                            cleanup_uv_files(&uv_files_to_close, loop_);
-                            return Ok(Err(err));
+            let mut pipe = None;
+            let descriptor = match (stdio, &mut merged_pipe) {
+                (_, Some((target, ours, theirs))) if matches!(index, 1 | 2) => {
+                    has_inherited_fd = true;
+                    pipe = ours.take_if(|_| index == *target);
+                    Some(Descriptor::duplicate(theirs.as_raw_handle()).map_err(map_win32_error)?)
+                }
+                (Stdio::Dup2(_), _) => panic!("TODO dup2 extra fd"),
+                (Stdio::Ignore, _) if options.pseudoconsole.is_some() => None,
+                // ipc option inside stdin, stderr or stdout is not supported.
+                (Stdio::Ignore | Stdio::Ipc, _) if is_stdio => {
+                    let null_device = match Descriptor::open_null_device(index == 0) {
+                        // Opening `NUL` can fail in an AppContainer. A pipe without a writer also reads as EOF.
+                        Err(_) if index == 0 => {
+                            Descriptor::from_pipe(create_pipe(PipeMode::Synchronous)?.theirs)
                         }
-                        stdio.flags = uv::UV_INHERIT_FD;
-                        let fd = rc.int();
-                        uv_files_to_close.push(fd);
-                        stdio.data.fd = fd;
-                    }
-                    WindowsStdio::Buffer(my_pipe) => {
-                        // SAFETY: `my_pipe` is a non-null heap allocation from
-                        // create_zeroed_pipe (heap::alloc).
-                        if let Some(err) = unsafe { (&mut **my_pipe).init(loop_, false) }
-                            .to_error(bun_sys::Tag::uv_pipe)
-                        {
-                            cleanup_uv_files(&uv_files_to_close, loop_);
-                            return Ok(Err(err));
-                        }
-                        stdio.flags = pipe_flags;
-                        stdio.data.stream = (*my_pipe).cast::<uv::uv_stream_t>();
-                    }
-                    WindowsStdio::Pipe(fd) => {
-                        stdio.flags = uv::UV_INHERIT_FD;
-                        stdio.data.fd = fd.uv();
-                    }
-                }
-            }
-
-            if treat_as_dup {
-                if fd_i == 1 {
-                    // SAFETY: `dup_fds` is a 2-element out-array; libuv writes both.
-                    if let Some(err) =
-                        unsafe { uv::uv_pipe(&mut dup_fds, 0, 0) }.to_error(bun_sys::Tag::pipe)
-                    {
-                        cleanup_uv_files(&uv_files_to_close, loop_);
-                        return Ok(Err(err));
-                    }
-                }
-                stdio.flags = uv::UV_INHERIT_FD;
-                stdio.data.fd = dup_fds[1];
-            }
-        }
-
-        for (i, ipc) in options.extra_fds.iter().enumerate() {
-            let stdio: &mut uv::uv_stdio_container_t = &mut stdio_containers[3 + i];
-            let flag: c_int = uv::O::RDWR;
-
-            match ipc {
-                WindowsStdio::Dup2(_) => panic!("TODO dup2 extra fd"),
-                WindowsStdio::Inherit => {
-                    stdio.flags = uv::UV_INHERIT_FD;
-                    stdio.data.fd = uv::uv_file::try_from(3 + i).expect("int cast");
-                }
-                WindowsStdio::Ignore => {
-                    stdio.flags = uv::UV_IGNORE;
-                }
-                WindowsStdio::Path(path) => {
-                    let mut req = uv::fs_t::uninitialized();
-                    // See stdio loop above: manual cleanup on every exit path.
-                    let path_z = match bun_sys::to_posix_path(path) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            cleanup_uv_files(&uv_files_to_close, loop_);
-                            return Err(crate::Error::Sys(e));
-                        }
+                        result => result,
                     };
-                    // SAFETY: `req` is a fresh `fs_t`, `loop_` is the live uv loop,
-                    // `path_z` is NUL-terminated and outlives the call (sync).
-                    let rc = unsafe {
-                        uv::uv_fs_open(
-                            loop_,
-                            &mut req,
-                            path_z.as_ptr(),
-                            flag | uv::O::CREAT,
-                            0o644,
-                            None,
-                        )
+                    Some(null_device.map_err(map_win32_error)?)
+                }
+                (Stdio::Ignore, _) => None,
+                (Stdio::Buffer | Stdio::SocketFd | Stdio::Ipc, _) => {
+                    let child_mode = if is_stdio {
+                        PipeMode::Synchronous
+                    } else {
+                        PipeMode::Overlapped
                     };
-                    req.deinit();
-                    if let Some(err) = rc.to_error(bun_sys::Tag::open) {
-                        cleanup_uv_files(&uv_files_to_close, loop_);
-                        return Ok(Err(err));
-                    }
-                    stdio.flags = uv::UV_INHERIT_FD;
-                    let fd = rc.int();
-                    uv_files_to_close.push(fd);
-                    stdio.data.fd = fd;
+                    let PipePair { ours, theirs } = create_pipe(child_mode)?;
+                    pipe = Some(ours);
+                    Some(Descriptor::from_pipe(theirs).map_err(map_win32_error)?)
                 }
-                WindowsStdio::Ipc(my_pipe) => {
-                    // SAFETY: non-null heap allocation from create_zeroed_pipe.
-                    if let Some(err) = unsafe { (&mut **my_pipe).init(loop_, true) }
-                        .to_error(bun_sys::Tag::uv_pipe)
-                    {
-                        cleanup_uv_files(&uv_files_to_close, loop_);
-                        return Ok(Err(err));
-                    }
-                    stdio.flags = uv::UV_CREATE_PIPE
-                        | uv::UV_WRITABLE_PIPE
-                        | uv::UV_READABLE_PIPE
-                        | uv::UV_OVERLAPPED_PIPE;
-                    stdio.data.stream = (*my_pipe).cast::<uv::uv_stream_t>();
+                (Stdio::Inherit, _) => {
+                    has_inherited_fd = true;
+                    duplicate_fd(Fd::from_crt(source_index as i32))?
                 }
-                WindowsStdio::Buffer(my_pipe) => {
-                    // SAFETY: non-null heap allocation from create_zeroed_pipe.
-                    if let Some(err) = unsafe { (&mut **my_pipe).init(loop_, false) }
-                        .to_error(bun_sys::Tag::uv_pipe)
-                    {
-                        cleanup_uv_files(&uv_files_to_close, loop_);
-                        return Ok(Err(err));
-                    }
-                    stdio.flags = uv::UV_CREATE_PIPE
-                        | uv::UV_WRITABLE_PIPE
-                        | uv::UV_READABLE_PIPE
-                        | uv::UV_OVERLAPPED_PIPE;
-                    stdio.data.stream = (*my_pipe).cast::<uv::uv_stream_t>();
+                (Stdio::Pipe(fd), _) => {
+                    has_inherited_fd = true;
+                    duplicate_fd(*fd)?
                 }
-                WindowsStdio::Pipe(fd) => {
-                    stdio.flags = uv::UV_INHERIT_FD;
-                    stdio.data.fd = fd.uv();
+                (Stdio::Path(path), _) => {
+                    has_inherited_fd = true;
+                    let access = match index {
+                        0 => O::RDONLY,
+                        1 | 2 => O::WRONLY,
+                        _ => O::RDWR,
+                    };
+                    let path = bun_core::ZBox::from_bytes(path);
+                    duplicate_fd(bun_sys::File::open(&path, access | O::CREAT, 0o644)?.fd())?
                 }
-            }
-        }
-
-        uv_process_options.stdio = stdio_containers.as_mut_ptr();
-        uv_process_options.stdio_count = c_int::try_from(stdio_containers.len()).expect("int cast");
-        uv_process_options.exit_cb = Some(Process::on_exit_uv);
-
-        let process = bun_core::heap::into_raw(Box::new(Process {
-            ref_count: bun_ptr::ThreadSafeRefCount::init(),
-            event_loop: options.windows.loop_,
-            pid: 0,
-            status: Status::Running,
-            poller: Poller::Detached,
-            exit_handler: ProcessExitHandler::default(),
-        }));
-
-        // SAFETY: process is freshly allocated
-        unsafe {
-            // SAFETY: all-zero is valid uv::Process
-            (*process).poller = Poller::Uv(bun_core::ffi::zeroed_unchecked());
-            // Back-pointer for `on_exit_uv` / `on_close_uv`.
-            // Every libuv handle starts with `data: *mut c_void`.
-            let Poller::Uv(ref mut uv_proc) = (*process).poller else {
-                unreachable!()
             };
-            uv_proc.data = process.cast::<c_void>();
+            descriptors.push(descriptor);
+            pipes.push(pipe);
         }
 
-        let cleanup_dup = |failed: bool| {
-            if dup_src.is_some() {
-                debug_assert!(dup_src.is_some() && dup_tgt.is_some());
-            }
-            if failed && dup_fds[0] != -1 {
-                Fd::from_uv(dup_fds[0]).close();
-            }
-            if dup_fds[1] != -1 {
-                Fd::from_uv(dup_fds[1]).close();
-            }
+        let options = windows_process::Options {
+            descriptors: &descriptors,
+            inherited_handles: match options.inherits_all_handles {
+                true => InheritedHandles::All,
+                false => InheritedHandles::Explicit(options.inherited_handle),
+            },
+            console: match options.pseudoconsole {
+                Some(console) => Console::Pseudo(console),
+                None if options.hide_window && !has_inherited_fd => Console::Hidden,
+                None => Console::Shared,
+            },
+            hide_window: options.hide_window,
+            is_detached: options.detached,
+            job: options.job,
         };
-
-        // SAFETY: process.poller was just set to Uv variant
-        let spawn_err = unsafe {
-            let Poller::Uv(ref mut uv_proc) = (*process).poller else {
-                unreachable!()
-            };
-            uv_proc
-                .spawn(loop_, &mut uv_process_options)
-                .to_error(bun_sys::Tag::uv_spawn)
-        };
-        if let Some(err) = spawn_err {
-            cleanup_dup(true);
-            cleanup_uv_files(&uv_files_to_close, loop_);
-            // SAFETY: process is valid
-            unsafe {
-                (*process).close();
-                Process::deref(process);
-            }
-            return Ok(Err(err));
-        }
-        // The process handle is open on this thread's loop until `close()`; a
-        // thread teardown closes it through us (the child keeps running, as with
-        // Node's ProcessWrap), so no exit callback can fire after the VM is gone.
-        unsafe fn stop_for_vm_teardown(p: *mut c_void) {
-            // SAFETY: recorded for this live Process; the handle leaves the list
-            // when `close()` issues its uv_close.
-            unsafe { (*p.cast::<Process>()).close() };
-        }
-        // SAFETY: `process` is live; poller was just set to the spawned Uv handle.
-        unsafe {
-            let Poller::Uv(ref mut uv_proc) = (*process).poller else {
-                unreachable!()
-            };
-            uv::open_handles::set_owner(
-                core::ptr::from_mut(uv_proc).cast(),
-                process.cast(),
-                Some(stop_for_vm_teardown),
-            );
-        }
-
-        // SAFETY: process is valid, poller is Uv
-        unsafe {
-            let Poller::Uv(ref uv_proc) = (*process).poller else {
-                unreachable!()
-            };
-            (*process).pid = uv_proc.pid;
-            // Function pointers compared by address (`as usize`): direct
-            // `fn == fn` is unreliable across codegen units and triggers
-            // `unpredictable_function_pointer_comparisons`.
-            debug_assert_eq!(
-                uv_proc.exit_cb.map(|cb| cb as usize),
-                Some(
-                    Process::on_exit_uv as unsafe extern "C" fn(*mut uv::uv_process_t, i64, c_int)
-                        as usize,
-                ),
-            );
-        }
-
-        // No FRU `..Default::default()` here: `WindowsSpawnResult` impls `Drop`,
-        // so functional-record-update would have to move fields out of the
-        // temporary default — E0509. Spell the defaults out instead.
-        let mut result = WindowsSpawnResult {
-            // Intrusive raw pointer; refcount lives inside `Process` (see field comment).
-            process: Some(process),
-            stdin: WindowsStdioResult::Unavailable,
-            stdout: WindowsStdioResult::Unavailable,
-            stderr: WindowsStdioResult::Unavailable,
-            extra_pipes: Vec::with_capacity(options.extra_fds.len()),
-        };
-
-        for i in 0..3usize {
-            let stdio = &stdio_containers[i];
-            let result_stdio: &mut WindowsStdioResult = match i {
-                0 => &mut result.stdin,
-                1 => &mut result.stdout,
-                2 => &mut result.stderr,
-                _ => unreachable!(),
-            };
-
-            if dup_src == Some(u32::try_from(i).expect("int cast")) {
-                *result_stdio = WindowsStdioResult::Unavailable;
-            } else if dup_tgt == Some(u32::try_from(i).expect("int cast")) {
-                *result_stdio = WindowsStdioResult::BufferFd(Fd::from_uv(dup_fds[0]));
-            } else {
-                match stdio_options[i] {
-                    WindowsStdio::Buffer(_) => {
-                        // SAFETY: stdio.data.stream is the same `*mut uv::Pipe`
-                        // produced by `heap::alloc` in create_zeroed_pipe and
-                        // stored in `options.{stdin,stdout,stderr}`. `WindowsStdio`
-                        // has no `Drop` (deinit is explicit), so
-                        // reconstructing the Box here is the *sole* ownership
-                        // transfer — the borrowed `options` dropping later is a
-                        // no-op on the raw pointer.
-                        *result_stdio = WindowsStdioResult::Buffer(unsafe {
-                            bun_core::heap::take(stdio.data.stream.cast::<uv::Pipe>())
-                        });
-                    }
-                    _ => {
-                        *result_stdio = WindowsStdioResult::Unavailable;
-                    }
-                }
-            }
-        }
-
-        for (i, input) in options.extra_fds.iter().enumerate() {
-            match input {
-                WindowsStdio::Ipc(_) | WindowsStdio::Buffer(_) => {
-                    // SAFETY: sole ownership transfer of the heap-allocated
-                    // uv::Pipe; `WindowsStdio` has no Drop (explicit `deinit`).
-                    result.extra_pipes.push(WindowsStdioResult::Buffer(unsafe {
-                        bun_core::heap::take(stdio_containers[3 + i].data.stream.cast::<uv::Pipe>())
-                    }));
-                }
-                _ => {
-                    result.extra_pipes.push(WindowsStdioResult::Unavailable);
-                }
-            }
-        }
-
-        cleanup_dup(false);
-        cleanup_uv_files(&uv_files_to_close, loop_);
-        Ok(Ok(result))
-    }
-
-    #[cfg(windows)]
-    fn cleanup_uv_files(files: &[uv::uv_file], loop_: *mut uv::uv_loop_t) {
-        for &fd in files {
-            bun_io::Closer::close(Fd::from_uv(fd), loop_);
-        }
+        let child = windows_process::spawn(command, &options).map_err(map_errno)?;
+        Ok((child, pipes))
     }
 
     pub mod sync {
         use super::*;
-        // `Options.windows` is `WindowsOptions` on Windows; surface it under the
-        // `…::process::sync` path. A `pub use super::…`
-        // re-export trips E0365 here because the `use super::*` glob has already
-        // bound the name privately and rustc treats the explicit re-export as
-        // re-exporting that private binding; a type alias sidesteps the conflict.
-        #[cfg(windows)]
-        pub type WindowsOptions = super::WindowsOptions;
 
-        pub struct Options {
+        pub struct Options<'a> {
             pub stdin: SyncStdio,
             pub stdout: SyncStdio,
             pub stderr: SyncStdio,
@@ -2394,17 +1420,18 @@ mod spawn_process_body {
             pub detached: bool,
 
             pub argv: Vec<Box<[u8]>>,
-            /// null = inherit parent env
-            pub envp: Option<*const *const c_char>,
+            /// `None` = inherit parent env
+            pub envp: Option<CStrList<'a>>,
 
             pub use_execve_on_macos: bool,
-            pub argv0: Option<*const c_char>,
+            pub argv0: Option<CStrRef<'a>>,
 
-            #[cfg(windows)]
-            pub windows: WindowsOptions,
             /// Whether the child gets this process's descriptor `3 + index`, under the same number.
             #[cfg(windows)]
             pub inherited_extra_fds: Box<[bool]>,
+            /// Ignored if there is a `SyncStdio::Buffer`.
+            #[cfg(windows)]
+            pub inherits_all_handles: bool,
         }
 
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2417,48 +1444,17 @@ mod spawn_process_body {
         }
 
         impl SyncStdio {
-            pub(crate) fn to_stdio(self) -> SpawnOptionsStdio {
+            pub(crate) fn to_stdio(self) -> Stdio {
                 match self {
-                    SyncStdio::Inherit => SpawnOptionsStdio::inherit(),
-                    SyncStdio::Ignore => SpawnOptionsStdio::ignore(),
-                    SyncStdio::Pipe(fd) => SpawnOptionsStdio::Pipe(fd),
-                    SyncStdio::Buffer => {
-                        #[cfg(windows)]
-                        {
-                            SpawnOptionsStdio::buffer(bun_core::heap::into_raw(Box::new(
-                                bun_core::ffi::zeroed::<uv::Pipe>(),
-                            )))
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            SpawnOptionsStdio::buffer()
-                        }
-                    }
+                    SyncStdio::Inherit => Stdio::Inherit,
+                    SyncStdio::Ignore => Stdio::Ignore,
+                    SyncStdio::Pipe(fd) => Stdio::Pipe(fd),
+                    SyncStdio::Buffer => Stdio::Buffer,
                 }
             }
         }
 
-        // Helper alias: SpawnOptions::Stdio differs by platform
-        #[cfg(unix)]
-        pub(crate) type SpawnOptionsStdio = PosixStdio;
-        #[cfg(windows)]
-        pub(crate) type SpawnOptionsStdio = WindowsStdio;
-
-        // PosixStdio constructor helpers live in `bun_spawn_sys` (inherent impl).
-        #[cfg(windows)]
-        impl WindowsStdio {
-            fn inherit() -> Self {
-                WindowsStdio::Inherit
-            }
-            fn ignore() -> Self {
-                WindowsStdio::Ignore
-            }
-            fn buffer(p: *mut uv::Pipe) -> Self {
-                WindowsStdio::Buffer(p)
-            }
-        }
-
-        impl Default for Options {
+        impl Default for Options<'_> {
             fn default() -> Self {
                 Self {
                     stdin: SyncStdio::Ignore,
@@ -2472,15 +1468,15 @@ mod spawn_process_body {
                     use_execve_on_macos: false,
                     argv0: None,
                     #[cfg(windows)]
-                    windows: Default::default(),
-                    #[cfg(windows)]
                     inherited_extra_fds: Box::default(),
+                    #[cfg(windows)]
+                    inherits_all_handles: true,
                 }
             }
         }
 
-        impl Options {
-            pub(crate) fn to_spawn_options(&self, new_process_group: bool) -> SpawnOptions {
+        impl<'a> Options<'a> {
+            pub(crate) fn to_spawn_options(&self, new_process_group: bool) -> SpawnOptions<'a> {
                 SpawnOptions {
                     stdin: self.stdin.to_stdio(),
                     stdout: self.stdout.to_stdio(),
@@ -2493,14 +1489,12 @@ mod spawn_process_body {
                     argv0: self.argv0,
                     new_process_group,
                     #[cfg(windows)]
-                    windows: self.windows.clone(),
-                    #[cfg(windows)]
                     extra_fds: self
                         .inherited_extra_fds
                         .iter()
                         .map(|&is_inherited| match is_inherited {
-                            true => WindowsStdio::Inherit,
-                            false => WindowsStdio::Ignore,
+                            true => Stdio::Inherit,
+                            false => Stdio::Ignore,
                         })
                         .collect(),
                     ..Default::default()
@@ -2521,472 +1515,37 @@ mod spawn_process_body {
         }
 
         #[cfg(windows)]
-        pub(crate) struct SyncWindowsPipeReader {
-            pub(crate) chunks: Vec<Box<[u8]>>,
-            /// Buffer handed to libuv by `on_alloc`; reclaimed (truncated) by
-            /// `on_read`. Prevents the per-read leak that copying `data` into a
-            /// fresh Box would cause.
-            pending_alloc: Option<Box<[u8]>>,
-            pub(crate) pipe: Box<uv::Pipe>,
-            pub(crate) err: bun_sys::E,
-            pub(crate) context: *mut SyncWindowsProcess,
-            pub(crate) on_done_callback:
-                fn(&mut SyncWindowsProcess, OutFd, Vec<Box<[u8]>>, bun_sys::E),
-            pub(crate) tag: OutFd,
+        fn spawn_windows(options: &Options<'_>, argv: CStrList<'_>) -> Maybe<Result> {
+            let has_pipes =
+                [options.stdin, options.stdout, options.stderr].contains(&SyncStdio::Buffer);
+            // Without pipes, the child is the foreground program on our console.
+            let _child = (!has_pipes).then(crate::ctrl_c::Child::enter);
+            let mut spawn_options = options.to_spawn_options(false);
+            spawn_options.inherits_all_handles = options.inherits_all_handles && !has_pipes;
+            let (child, mut pipes) = create_process(&spawn_options, argv, options.envp)?;
+            let process = child.handle.as_raw_handle();
+            let [stdout, stderr] = bun_iocp::read_to_end([pipes[1].take(), pipes[2].take()])
+                .map_err(|err| {
+                    let _ = windows_process::kill(process, SIGKILL);
+                    bun_sys::Error::from_win32(err, bun_sys::Tag::read)
+                })?;
+            w::kernel32::WaitForSingleObject(process, w::INFINITE);
+            Ok(Result {
+                status: query_exit_status(process),
+                stdout,
+                stderr,
+            })
         }
 
-        #[cfg(windows)]
-        impl SyncWindowsPipeReader {
-            pub(crate) fn new(v: SyncWindowsPipeReader) -> Box<Self> {
-                Box::new(v)
-            }
+        pub fn spawn(options: &Options<'_>) -> core::result::Result<Maybe<Result>, crate::Error> {
+            let argv = CStringList::from_parts(options.argv.iter().map(|arg| [&**arg]));
+            let argv = argv.as_list();
 
-            fn on_alloc(this: &mut SyncWindowsPipeReader, suggested_size: usize) -> &mut [u8] {
-                // Stash the allocation so `on_read` can reclaim it without copying.
-                // If a previous alloc was never consumed (nread == 0 / EAGAIN),
-                // dropping the old Box here frees it — no leak.
-                let buf = this
-                    .pending_alloc
-                    .insert(vec![0u8; suggested_size].into_boxed_slice());
-                &mut buf[..]
-            }
-
-            fn on_read(this: &mut SyncWindowsPipeReader, data: &[u8]) {
-                // `data` *is* the buffer
-                // `on_alloc` returned, sliced to `nread`. Reclaim that allocation
-                // (debug-assert it's the same pointer), truncate to the read
-                // length, and push — no copy, no leak.
-                let buf = this
-                    .pending_alloc
-                    .take()
-                    .expect("on_read without preceding on_alloc");
-                debug_assert_eq!(buf.as_ptr(), data.as_ptr());
-                debug_assert!(data.len() <= buf.len());
-                let mut v = Vec::from(buf);
-                v.truncate(data.len());
-                this.chunks.push(v.into_boxed_slice());
-            }
-
-            fn on_error(this: &mut SyncWindowsPipeReader, err: bun_sys::E) {
-                this.err = err;
-                this.pipe.close(Self::on_close);
-            }
-
-            // ── libuv C trampolines ──────────────────────────────────────────
-            // There is exactly
-            // one call site, so we hand-write the wrapper pair against
-            // `SyncWindowsPipeReader` and call `on_alloc` / `on_read` / `on_error`
-            // *directly* — no runtime fn-ptr stash.
-            unsafe extern "C" fn uv_alloc_cb(
-                req: *mut uv::uv_handle_t,
-                suggested_size: usize,
-                buffer: *mut uv::uv_buf_t,
-            ) {
-                // SAFETY: `req.data` was set to `*mut Self` in `start()`.
-                let this: &mut SyncWindowsPipeReader =
-                    unsafe { &mut *((*req).data as *mut SyncWindowsPipeReader) };
-                let buf = Self::on_alloc(this, suggested_size);
-                // SAFETY: `buffer` is a libuv-owned out-parameter. Do NOT route
-                // through `uv_buf_t::init(&[u8])` — that reborrows the `&mut [u8]`
-                // as shared, so `as_ptr().cast_mut()` yields a SharedReadOnly tag
-                // and libuv's subsequent write into `base[..nread]` is
-                // Stacked-Borrows UB. Construct from `as_mut_ptr()` directly so the
-                // raw pointer carries write provenance.
-                unsafe {
-                    *buffer = uv::uv_buf_t {
-                        len: buf.len() as uv::ULONG,
-                        base: buf.as_mut_ptr(),
-                    };
-                }
-            }
-            unsafe extern "C" fn uv_read_cb(
-                req: *mut uv::uv_stream_t,
-                nreads: uv::ReturnCodeI64,
-                buffer: *const uv::uv_buf_t,
-            ) {
-                // SAFETY: `req.data` was set to `*mut Self` in `start()`.
-                let this: &mut SyncWindowsPipeReader =
-                    unsafe { &mut *((*req).data as *mut SyncWindowsPipeReader) };
-                let nreads = nreads.int();
-                if nreads == 0 {
-                    return;
-                } // EAGAIN / EWOULDBLOCK
-                if nreads < 0 {
-                    this.pipe.read_stop();
-                    let e = bun_sys::windows::translate_uv_error_to_e(nreads as core::ffi::c_int);
-                    Self::on_error(this, e);
-                } else {
-                    // SAFETY: libuv guarantees `base[..nreads]` is the slice we
-                    // returned from `uv_alloc_cb`, filled to `nreads` bytes.
-                    let data = unsafe {
-                        core::slice::from_raw_parts((*buffer).base.cast::<u8>(), nreads as usize)
-                    };
-                    Self::on_read(this, data);
-                }
-            }
-
-            extern "C" fn on_close(pipe: *mut uv::Pipe) {
-                // SAFETY: pipe.data was set to *mut Self in start()
-                let this: *mut SyncWindowsPipeReader =
-                    unsafe { (*pipe).get_data::<SyncWindowsPipeReader>() };
-                assert!(
-                    !this.is_null(),
-                    "Expected SyncWindowsPipeReader to have data"
-                );
-                // SAFETY: this was heap-allocated in start(); libuv is done
-                // with the handle once the close callback fires, so reclaim
-                // ownership here.
-                let mut this = unsafe { bun_core::heap::take(this) };
-                let context = this.context;
-                // Move ownership of the chunk allocations out *before* dropping
-                // `this`, otherwise the callback would observe freed buffers.
-                // The chunk allocations survive to be freed later by
-                // `flatten_owned_chunks`.
-                let chunks: Vec<Box<[u8]>> = core::mem::take(&mut this.chunks);
-                let err = if this.err == bun_sys::E::CANCELED {
-                    bun_sys::E::SUCCESS
-                } else {
-                    this.err
-                };
-                let tag = this.tag;
-                let on_done_callback = this.on_done_callback;
-                drop(this);
-                // SAFETY: `context` is the live `SyncWindowsProcess` that owns
-                // this reader (set in `spawn_windows_with_pipes`); the callback
-                // is non-reentrant field writes only.
-                on_done_callback(unsafe { &mut *context }, tag, chunks, err);
-            }
-
-            pub(crate) fn start(self: Box<Self>) -> Maybe<()> {
-                // Single-pointer ownership: `heap::alloc` is the *only* root for
-                // this allocation. Every subsequent access (including the libuv
-                // callbacks and the `heap::take` in `on_close`) goes through
-                // this pointer, so no Stacked Borrows tag is invalidated by an
-                // interleaved Box deref.
-                let this: *mut SyncWindowsPipeReader = bun_core::heap::into_raw(self);
-                // SAFETY: just allocated; sole owner.
-                unsafe {
-                    (*this).pipe.set_data(this.cast());
-                    (*this).pipe.ref_();
-                    if let Some(err) = (*this)
-                        .pipe
-                        .read_start(Some(Self::uv_alloc_cb), Some(Self::uv_read_cb))
-                        .to_error(bun_sys::Tag::listen)
-                    {
-                        // Intentionally leak `this`. The boxed `uv::Pipe` was already
-                        // `uv_pipe_init`'d by the spawn path and is linked into the
-                        // loop's handle queue; freeing it here without `uv_close()`
-                        // would leave a dangling `uv_handle_t`. The sole caller
-                        // `Output::panic`s on error, so the leak is bounded.
-                        return Err(err);
-                    }
-                }
-                Ok(())
-            }
-        }
-
-        #[cfg(windows)]
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        pub enum OutFd {
-            Stdout,
-            Stderr,
-        }
-
-        #[cfg(windows)]
-        impl OutFd {
-            #[inline]
-            pub(crate) fn as_str(self) -> &'static str {
-                match self {
-                    OutFd::Stdout => "stdout",
-                    OutFd::Stderr => "stderr",
-                }
-            }
-        }
-
-        #[cfg(windows)]
-        pub struct SyncWindowsProcess {
-            pub(crate) stderr: Vec<Box<[u8]>>,
-            pub(crate) stdout: Vec<Box<[u8]>>,
-            pub(crate) err: bun_sys::E,
-            pub(crate) waiting_count: u8,
-            /// Intrusive-refcounted. Allocated via
-            /// `heap::alloc` in `to_process`; freed when the embedded
-            /// `ThreadSafeRefCount` hits zero. Stored raw — `Arc<Process>` would
-            /// give only `*const` provenance and make `&mut *` writes UB.
-            pub(crate) process: *mut Process,
-            pub(crate) status: Option<Status>,
-        }
-
-        #[cfg(windows)]
-        impl SyncWindowsProcess {
-            pub(crate) fn new(v: SyncWindowsProcess) -> Box<Self> {
-                Box::new(v)
-            }
-
-            /// `process` is the *same* `*mut Process` that was threaded through
-            /// `Process::on_exit_uv` → `Process::on_exit` → `ProcessExitHandler::call`
-            /// (which holds a protector-guarded `&mut Process` in its frame).
-            /// Re-deriving a `&mut Process` from the independent `self.process`
-            /// root would pop that protected tag under Stacked Borrows, so we
-            /// take the already-live pointer instead.
-            pub fn on_process_exit(
-                this: *mut SyncWindowsProcess,
-                process: *mut Process,
-                status: Status,
-                _: &Rusage,
-            ) {
-                // SAFETY: `this` is the heap::alloc root from spawn_windows_with_pipes;
-                // single-threaded uv loop, no overlapping borrow of SyncWindowsProcess.
-                unsafe {
-                    (*this).status = Some(status);
-                    (*this).waiting_count -= 1;
-                }
-                // SAFETY: `process` carries the provenance of the `&mut Process`
-                // already live in `ProcessExitHandler::call`; mutating through it
-                // re-uses that tag instead of conflicting with it.
-                unsafe {
-                    (*process).detach();
-                    Process::deref(process);
-                }
-            }
-
-            pub(crate) fn on_reader_done(
-                &mut self,
-                tag: OutFd,
-                chunks: Vec<Box<[u8]>>,
-                err: bun_sys::E,
-            ) {
-                match tag {
-                    OutFd::Stderr => self.stderr = chunks,
-                    OutFd::Stdout => self.stdout = chunks,
-                }
-                if err != bun_sys::E::SUCCESS {
-                    self.err = err;
-                }
-                self.waiting_count -= 1;
-            }
-        }
-
-        #[cfg(windows)]
-        fn flatten_owned_chunks(chunks: Vec<Box<[u8]>>) -> Vec<u8> {
-            let mut total_size: usize = 0;
-            for chunk in &chunks {
-                total_size += chunk.len();
-            }
-            let mut result = Vec::with_capacity(total_size);
-            for chunk in chunks {
-                result.extend_from_slice(&chunk);
-            }
-            result
-        }
-
-        #[cfg(windows)]
-        fn spawn_windows_without_pipes(
-            options: &Options,
-            argv: *const *const c_char,
-            envp: *const *const c_char,
-        ) -> core::result::Result<Maybe<Result>, crate::Error> {
-            let loop_ = options.windows.loop_.platform_event_loop();
-            // All stdio inherited: the child is the foreground program on our console.
-            let _child = crate::ctrl_c::Child::enter();
-            let mut spawned =
-                match spawn_process_windows(&options.to_spawn_options(false), argv, envp)? {
-                    Err(err) => return Ok(Err(err)),
-                    Ok(proces) => proces,
-                };
-
-            // Sole owner during sync spawn; detached and released on return,
-            // by which time the loop has drained and no uv callback holds a
-            // competing `&mut Process`.
-            let process_handle = spawned.to_process_handle(());
-            let process: *mut Process = process_handle.as_ptr();
-            // SAFETY: just allocated; no other borrow live yet.
-            unsafe {
-                (*process).enable_keeping_event_loop_alive();
-            }
-
-            // SAFETY: read-only field access between uv ticks; the uv exit
-            // callback's `&mut Process` does not overlap this `&Process`.
-            while !unsafe { (*process).has_exited() } {
-                // SAFETY: `loop_` is the live `uws::WindowsLoop*` from
-                // `EventLoopHandle::platform_event_loop`.
-                unsafe { (*loop_).run() };
-            }
-
-            Ok(Ok(Result {
-                // SAFETY: process has exited; no further mutation.
-                status: unsafe { (*process).status.clone() },
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            }))
-        }
-
-        #[cfg(windows)]
-        fn spawn_windows_with_pipes(
-            options: &Options,
-            argv: *const *const c_char,
-            envp: *const *const c_char,
-        ) -> core::result::Result<Maybe<Result>, crate::Error> {
-            let loop_: EventLoopHandle = options.windows.loop_;
-            let mut spawned =
-                match spawn_process_windows(&options.to_spawn_options(false), argv, envp)? {
-                    Err(err) => return Ok(Err(err)),
-                    Ok(process) => process,
-                };
-            // Single-pointer ownership: the
-            // `heap::alloc` result is the *only* root for this allocation. Every
-            // field access below — including those inside uv callbacks fired from
-            // `tick()` — goes through `this_ptr`, so no Box auto-deref ever
-            // reasserts a Unique tag and pops the callbacks' tags under Stacked
-            // Borrows.
-            let this_ptr: *mut SyncWindowsProcess =
-                bun_core::heap::into_raw(SyncWindowsProcess::new(SyncWindowsProcess {
-                    process: spawned.to_process(()).into_raw(),
-                    stderr: Vec::new(),
-                    stdout: Vec::new(),
-                    err: bun_sys::E::SUCCESS,
-                    waiting_count: 1,
-                    status: None,
-                }));
-            // SAFETY: `(*this_ptr).process` was just produced by `to_process` (sole
-            // owner, mutable provenance from heap::alloc).
-            let _frame_ref = unsafe { RefPtr::init_ref((*this_ptr).process) };
-            unsafe {
-                let p = &mut *(*this_ptr).process;
-                // SAFETY: `this_ptr` is the live `SyncWindowsProcess` on the
-                // caller's stack; `p` is owned by it and dropped before return.
-                p.set_exit_handler(ProcessExit::new(ProcessExitKind::SyncWindows, this_ptr));
-                p.enable_keeping_event_loop_alive();
-            }
-
-            for (tag, stdio) in [
-                (OutFd::Stdout, &mut spawned.stdout),
-                (OutFd::Stderr, &mut spawned.stderr),
-            ] {
-                // Move ownership of the `Box<uv::Pipe>` out of `spawned` by
-                // resetting the slot to `Unavailable`; otherwise `spawned`'s
-                // auto-Drop at scope end would double-free the pipe already freed
-                // via `SyncWindowsPipeReader::on_close`.
-                let taken = core::mem::replace(stdio, WindowsStdioResult::Unavailable);
-                if let WindowsStdioResult::Buffer(pipe) = taken {
-                    let reader = SyncWindowsPipeReader::new(SyncWindowsPipeReader {
-                        context: this_ptr,
-                        tag,
-                        pipe,
-                        chunks: Vec::new(),
-                        pending_alloc: None,
-                        err: bun_sys::E::SUCCESS,
-                        on_done_callback: SyncWindowsProcess::on_reader_done,
-                    });
-                    // SAFETY: sole owner via `this_ptr`; no uv callback has fired yet.
-                    unsafe {
-                        (*this_ptr).waiting_count += 1;
-                    }
-                    // `start` consumes the Box and transfers ownership to libuv
-                    // via pipe.data (heap::alloc inside).
-                    match reader.start() {
-                        Err(err) => {
-                            // SAFETY: sync spawn — `(*this_ptr).process` is the only
-                            // handle and no uv callback has fired yet.
-                            unsafe {
-                                let _ = (*(*this_ptr).process).kill(1);
-                            }
-                            Output::panic(format_args!(
-                                "Unexpected error starting {} pipe reader\n{}",
-                                tag.as_str(),
-                                err
-                            ));
-                        }
-                        Ok(()) => {}
-                    }
-                }
-            }
-
-            // SAFETY: read-only field access between uv ticks; callbacks fired
-            // inside `tick()` write through the same `this_ptr` root.
-            while unsafe { (*this_ptr).waiting_count } > 0 {
-                // SAFETY: `loop_` wraps a live `uws::WindowsLoop*`.
-                unsafe { (*loop_.platform_event_loop()).tick() };
-            }
-
-            // SAFETY: loop drained (waiting_count == 0); no further uv callback
-            // will touch `this_ptr`.
-            let result = unsafe {
-                Result {
-                    status: (*this_ptr)
-                        .status
-                        .take()
-                        .expect("Expected Process to have exited when waiting_count == 0"),
-                    stdout: flatten_owned_chunks(core::mem::take(&mut (*this_ptr).stdout)),
-                    stderr: flatten_owned_chunks(core::mem::take(&mut (*this_ptr).stderr)),
-                }
-            };
-            // SAFETY: reclaim the SyncWindowsProcess allocation; `_frame_ref`
-            // releases the process after.
-            drop(unsafe { bun_core::heap::take(this_ptr) });
-            Ok(Ok(result))
-        }
-
-        pub fn spawn_with_argv(
-            options: &Options,
-            argv: *const *const c_char,
-            envp: *const *const c_char,
-        ) -> core::result::Result<Maybe<Result>, crate::Error> {
             #[cfg(windows)]
-            {
-                if options.stdin != SyncStdio::Buffer
-                    && options.stderr != SyncStdio::Buffer
-                    && options.stdout != SyncStdio::Buffer
-                {
-                    return spawn_windows_without_pipes(options, argv, envp);
-                }
-                return spawn_windows_with_pipes(options, argv, envp);
-            }
+            return Ok(spawn_windows(options, argv));
 
             #[cfg(unix)]
-            spawn_posix(options, argv, envp)
-        }
-
-        pub fn spawn(options: &Options) -> core::result::Result<Maybe<Result>, crate::Error> {
-            // SAFETY: `bun_sys::environ_ptr` returns the live, NULL-terminated C
-            // `environ` array when no envp override is provided.
-            let envp: *const *const c_char = options.envp.unwrap_or_else(bun_sys::environ_ptr);
-            let argv = &options.argv;
-            let mut string_builder = bun_core::StringBuilder::default();
-            for arg in argv {
-                string_builder.count_z(arg);
-            }
-            string_builder.allocate()?;
-
-            // Stacked Borrows: `append_z` returns a borrow derived from a fresh
-            // `&mut` over the whole buffer, so each call would invalidate the raw
-            // pointer saved from the previous one. Instead, copy all strings first
-            // (recording offsets), then derive every argv pointer in one pass from
-            // the builder's base `NonNull` — those raw pointers share the
-            // allocation's original provenance and stay valid until `string_builder`
-            // drops after `spawn_with_argv` returns.
-            for arg in argv {
-                string_builder.append_count_z(arg);
-            }
-            let base = string_builder
-                .ptr
-                .expect("allocate() succeeded")
-                .as_ptr()
-                .cast_const()
-                .cast::<c_char>();
-            let mut args: Vec<*const c_char> = Vec::with_capacity(argv.len() + 1);
-            let mut off = 0usize;
-            for arg in argv {
-                // SAFETY: `append_count_z` wrote `arg` + NUL at `[off, off+arg.len()+1)`
-                // contiguously in append order; `base` has provenance for the whole
-                // `cap`-byte buffer.
-                args.push(unsafe { base.add(off) });
-                off += arg.len() + 1;
-            }
-            debug_assert_eq!(off, string_builder.len);
-            args.push(core::ptr::null());
-
-            spawn_with_argv(options, args.as_ptr(), envp)
+            spawn_posix(options, argv, options.envp)
         }
 
         // Forward signals from parent to the child process.
@@ -3001,6 +1560,8 @@ mod spawn_process_body {
             Bun__noOrphans_begin, Bun__noOrphans_onExit, Bun__noOrphans_onFork,
             Bun__noOrphans_releaseKq,
         };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        use bun_sys::linux::{PrctlOp, prctl};
 
         /// RAII guard around `Bun__registerSignalsForForwarding`: registers on
         /// construction, unregisters on drop.
@@ -3041,7 +1602,7 @@ mod spawn_process_body {
 
         #[cfg(unix)]
         unsafe extern "C" {
-            // All by-value c_int/pid_t args; the kernel validates fd/pid/signal —
+            // All by-value c_int/pid_t args; the kernel validates fd/pid —
             // no memory-safety preconditions, so `safe fn` (Rust 2024) discharges
             // the link-time proof here and callers need no unsafe block.
             safe fn tcgetpgrp(fd: c_int) -> libc::pid_t;
@@ -3050,8 +1611,6 @@ mod spawn_process_body {
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
             safe fn getppid() -> libc::pid_t;
             safe fn isatty(fd: c_int) -> c_int;
-            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-            safe fn raise(sig: c_int) -> c_int;
             /// No args; returns -1/errno on failure. macOS-only caller below.
             #[cfg(target_os = "macos")]
             safe fn kqueue() -> c_int;
@@ -3105,7 +1664,7 @@ mod spawn_process_body {
                 Self::ttou_blocked(self.prev);
                 // SIGTSTP is not in `Bun__registerSignalsForForwarding`'s set, so
                 // default disposition (stop) applies and we suspend right here.
-                let _ = raise(libc::SIGTSTP);
+                bun_core::signal::raise(libc::SIGTSTP);
                 // — resumed by the shell's SIGCONT —
                 if tcgetpgrp(0) == getpgrp() {
                     Self::ttou_blocked(self.script_pgid);
@@ -3132,9 +1691,9 @@ mod spawn_process_body {
 
         #[cfg(unix)]
         fn spawn_posix(
-            options: &Options,
-            argv: *const *const c_char,
-            envp: *const *const c_char,
+            options: &Options<'_>,
+            argv: CStrList<'_>,
+            envp: Option<CStrList<'_>>,
         ) -> core::result::Result<Maybe<Result>, crate::Error> {
             // --no-orphans: put the script in its own process group so we can
             // `kill(-pgid, SIGKILL)` on every exit path. Pgroup membership is
@@ -3184,8 +1743,7 @@ mod spawn_process_body {
                 // the defer immediately below — registered here (not in the
                 // post-spawn `defer if (no_orphans)` block) so spawn-failure
                 // early returns don't leave subreaper armed process-wide.
-                // SAFETY: prctl
-                let _ = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
+                let _ = prctl(PrctlOp::SET_CHILD_SUBREAPER, 1);
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             scopeguard::defer! {
@@ -3196,8 +1754,7 @@ mod spawn_process_body {
                     // between disarm and `onProcessExit`→`killDescendants()` escapes
                     // to init.
                     ParentDeathWatchdog::kill_subreaper_adoptees(siblings);
-                    // SAFETY: prctl
-                    let _ = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 0) };
+                    let _ = prctl(PrctlOp::SET_CHILD_SUBREAPER, 0);
                 }
             }
 
@@ -3215,19 +1772,19 @@ mod spawn_process_body {
             // LIFO: `no_orphans_kq` drops (closes) LAST — after killSyncScriptTree()
             // (which scans via m_kq) and the releaseKq() defer below.
             #[cfg(target_os = "macos")]
-            let mut no_orphans_kq = AutoCloseFd::invalid();
+            let mut no_orphans_kq: Option<File> = None;
             #[cfg(target_os = "macos")]
             if no_orphans {
                 let kq = kqueue();
                 if kq >= 0 {
-                    no_orphans_kq = AutoCloseFd::new(Fd::from_native(kq));
+                    no_orphans_kq = Some(File::from_fd(Fd::from_native(kq)));
                 }
             }
             // LIFO: runs after killSyncScriptTree() (which needs m_kq live for
             // its NOTE_FORK-drain rescan), before `no_orphans_kq` drops/closes.
             #[cfg(target_os = "macos")]
             scopeguard::defer! {
-                if no_orphans_kq.fd() != Fd::INVALID {
+                if no_orphans_kq.is_some() {
                     Bun__noOrphans_releaseKq();
                 }
             }
@@ -3235,14 +1792,11 @@ mod spawn_process_body {
             Bun__currentSyncPID.store(0, core::sync::atomic::Ordering::SeqCst);
             let _signals = SignalForwarding::register();
 
-            // SAFETY: caller-built argv/envp are null-terminated C-string
-            // arrays with argv[0] non-null; valid for this call.
-            let process = match unsafe {
-                spawn_process_posix(&options.to_spawn_options(no_orphans), argv, envp)
-            }? {
-                Err(err) => return Ok(Err(err)),
-                Ok(proces) => proces,
-            };
+            let process =
+                match spawn_process_posix(&options.to_spawn_options(no_orphans), argv, envp)? {
+                    Err(err) => return Ok(Err(err)),
+                    Ok(proces) => proces,
+                };
             // Negative → kill() in the C++ signal forwarder targets the pgroup, so
             // a SIGTERM/SIGINT delivered to `bun run` reaches every descendant
             // that hasn't `setsid()`-escaped.
@@ -3272,8 +1826,8 @@ mod spawn_process_body {
                 // each discovered descendant. waitMacKqueue registers the
                 // script's own knote.
                 #[cfg(target_os = "macos")]
-                if no_orphans_kq.fd() != Fd::INVALID {
-                    Bun__noOrphans_begin(no_orphans_kq.fd().native(), process.pid);
+                if let Some(kq) = &no_orphans_kq {
+                    Bun__noOrphans_begin(kq.fd().native(), process.pid);
                 }
             }
             // Move `jc` into the guard so the defer closure owns it (avoids holding
@@ -3313,16 +1867,15 @@ mod spawn_process_body {
             Bun__sendPendingSignalIfNecessary();
 
             let mut out: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
-            let mut out_fds: [Fd; 2] = [
-                process.stdout.unwrap_or(Fd::INVALID),
-                process.stderr.unwrap_or(Fd::INVALID),
-            ];
-            let mut success = false;
+            let mut out_files = [process.stdout, process.stderr];
+            let kill_and_fail = |err| {
+                let _ = kill(process.pid, 1);
+                Ok(Err(err))
+            };
 
-            let mut out_fds_to_wait_for: [Fd; 2] = [
-                process.stdout.unwrap_or(Fd::INVALID),
-                process.stderr.unwrap_or(Fd::INVALID),
-            ];
+            let mut out_fds_to_wait_for = out_files
+                .each_ref()
+                .map(|file| file.as_ref().map_or(Fd::INVALID, File::fd));
 
             if process.memfds[1] {
                 out_fds_to_wait_for[0] = Fd::INVALID;
@@ -3352,10 +1905,10 @@ mod spawn_process_body {
                         process.pid,
                         ppid,
                         &*_jc,
-                        no_orphans_kq.fd(),
+                        no_orphans_kq.as_ref(),
                         &mut out,
                         &mut out_fds_to_wait_for,
-                        &mut out_fds,
+                        &mut out_files,
                     );
                     #[cfg(any(target_os = "linux", target_os = "android"))]
                     let r: Option<Maybe<Status>> = wait_linux_signalfd(
@@ -3365,7 +1918,7 @@ mod spawn_process_body {
                         &*_jc,
                         &mut out,
                         &mut out_fds_to_wait_for,
-                        &mut out_fds,
+                        &mut out_files,
                     );
                     #[cfg(not(any(
                         target_os = "linux",
@@ -3378,10 +1931,7 @@ mod spawn_process_body {
                     };
                     if let Some(maybe) = r {
                         match maybe {
-                            Err(err) => {
-                                cleanup_spawn_posix(&mut out, out_fds, &process, success);
-                                return Ok(Err(err));
-                            }
+                            Err(err) => return kill_and_fail(err),
                             Ok(st) => break 'blk st,
                         }
                     }
@@ -3393,10 +1943,9 @@ mod spawn_process_body {
                 {
                     for i in 0..2 {
                         if let Some(err) =
-                            drain_fd(&mut out_fds_to_wait_for[i], &mut out_fds[i], &mut out[i])
+                            drain_fd(&mut out_fds_to_wait_for[i], &mut out_files[i], &mut out[i])
                         {
-                            cleanup_spawn_posix(&mut out, out_fds, &process, success);
-                            return Ok(Err(err));
+                            return kill_and_fail(err);
                         }
                     }
 
@@ -3417,14 +1966,15 @@ mod spawn_process_body {
                         break;
                     }
 
-                    // SAFETY: valid pollfd array
-                    let rc = unsafe { libc::poll(poll_fds_buf.as_mut_ptr(), poll_len as _, -1) };
+                    let rc = bun_core::poll_once(&mut poll_fds_buf[..poll_len], -1);
                     match bun_sys::get_errno(rc as isize) {
                         bun_sys::E::SUCCESS => {}
                         bun_sys::E::EAGAIN | bun_sys::E::EINTR => continue,
                         err => {
-                            cleanup_spawn_posix(&mut out, out_fds, &process, success);
-                            return Ok(Err(bun_sys::Error::from_code(err, bun_sys::Tag::poll)));
+                            return kill_and_fail(bun_sys::Error::from_code(
+                                err,
+                                bun_sys::Tag::poll,
+                            ));
                         }
                     }
                 }
@@ -3434,56 +1984,18 @@ mod spawn_process_body {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 for (idx, &memfd) in process.memfds[1..].iter().enumerate() {
-                    if memfd {
-                        // `out_fds[idx]` is closed by `cleanup_spawn_posix` below;
-                        // borrow a non-owning `File` view so the temporary doesn't
-                        // close it on drop (which would double-close).
-                        out[idx] = bun_sys::File::borrow(&out_fds[idx])
-                            .read_to_end()
-                            .unwrap_or_default();
+                    if memfd && let Some(file) = &out_files[idx] {
+                        out[idx] = file.read_to_end().unwrap_or_default();
                     }
                 }
             }
 
-            success = true;
-            let stdout = core::mem::take(&mut out[0]);
-            let stderr = core::mem::take(&mut out[1]);
-            cleanup_spawn_posix(&mut out, out_fds, &process, success);
+            let [stdout, stderr] = out;
             Ok(Ok(Result {
                 status,
                 stdout,
                 stderr,
             }))
-        }
-
-        #[cfg(unix)]
-        fn cleanup_spawn_posix(
-            out: &mut [Vec<u8>; 2],
-            out_fds: [Fd; 2],
-            process: &PosixSpawnResult,
-            success: bool,
-        ) {
-            // If we're going to return an error,
-            // let's make sure to clean up the output buffers
-            // and kill the process
-            if !success {
-                for array_list in out.iter_mut() {
-                    array_list.clear();
-                    array_list.shrink_to_fit();
-                }
-                let _ = kill(process.pid, 1);
-            }
-
-            for fd in out_fds {
-                if fd != Fd::INVALID {
-                    fd.close();
-                }
-            }
-
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            if let Some(pidfd) = process.pidfd {
-                Fd::from_native(pidfd).close();
-            }
         }
 
         /// no-orphans wait loop for `spawnSync`. Replaces the blind `poll()` +
@@ -3512,17 +2024,15 @@ mod spawn_process_body {
             child: libc::pid_t,
             ppid: libc::pid_t,
             jc: &JobControl,
-            kq_fd: Fd,
+            kq: Option<&File>,
             out: &mut [Vec<u8>; 2],
             out_fds_to_wait_for: &mut [Fd; 2],
-            out_fds: &mut [Fd; 2],
+            out_files: &mut [Option<File>; 2],
         ) -> Option<Maybe<Status>> {
             // kqueue() failed in spawnPosix (EMFILE/ENOMEM): let the caller's
             // plain `poll()` loop drain `.buffer` stdio and reap. The spawnPosix
             // defers (pgroup-kill, killTracked() — empty set) still run.
-            if kq_fd == Fd::INVALID {
-                return None;
-            }
+            let kq_fd = kq?.fd();
 
             // udata tag for the ppid PROC filter. Descendant PROC knotes
             // (`child` here, plus any `scan()` adds) use udata=0; EVFILT_READ
@@ -3657,8 +2167,7 @@ mod spawn_process_body {
             let mut child_exited = false;
             let mut child_status: Option<Status> = None;
             loop {
-                // SAFETY: an empty changelist registers nothing.
-                let got = match unsafe { bun_sys::kevent(kq_fd, &[], &mut events[..], None) } {
+                let got = match bun_sys::kevent_wait(kq_fd, &mut events[..], None) {
                     Err(err) => return Some(Err(err)),
                     Ok(c) => c,
                 };
@@ -3717,7 +2226,7 @@ mod spawn_process_body {
                     } else if ev.filter == libc::EVFILT_READ {
                         let i: usize = ev.udata as usize;
                         if let Some(err) =
-                            drain_fd(&mut out_fds_to_wait_for[i], &mut out_fds[i], &mut out[i])
+                            drain_fd(&mut out_fds_to_wait_for[i], &mut out_files[i], &mut out[i])
                         {
                             return Some(Err(err));
                         }
@@ -3743,7 +2252,8 @@ mod spawn_process_body {
                     // defers can't run until we return. drainFd() loops to EAGAIN,
                     // so everything the script itself wrote is captured.
                     for i in 0..2 {
-                        let _ = drain_fd(&mut out_fds_to_wait_for[i], &mut out_fds[i], &mut out[i]);
+                        let _ =
+                            drain_fd(&mut out_fds_to_wait_for[i], &mut out_files[i], &mut out[i]);
                     }
                     return Some(Ok(child_status.unwrap_or_else(|| reap_child(child))));
                 }
@@ -3758,7 +2268,7 @@ mod spawn_process_body {
             jc: &JobControl,
             out: &mut [Vec<u8>; 2],
             out_fds_to_wait_for: &mut [Fd; 2],
-            out_fds: &mut [Fd; 2],
+            out_files: &mut [Option<File>; 2],
         ) -> Option<Maybe<Status>> {
             // Child-exit: signalfd(SIGCHLD). Works everywhere pidfd doesn't
             // (gVisor, ancient kernels). Subreaper means orphaned grandchildren
@@ -3768,7 +2278,7 @@ mod spawn_process_body {
             // one (16 words) — block via libc, build a separate kernel mask for
             // signalfd.
             // SAFETY: signal mask manipulation
-            let (chld_fd, _restore_mask): (Fd, scopeguard::ScopeGuard<libc::sigset_t, _>) = unsafe {
+            let (_restore_mask, chld_fd) = unsafe {
                 let mut libc_mask: libc::sigset_t = bun_core::ffi::zeroed();
                 let mut old_mask: libc::sigset_t = bun_core::ffi::zeroed();
                 libc::sigemptyset(&raw mut libc_mask);
@@ -3787,17 +2297,11 @@ mod spawn_process_body {
                         &raw const kmask,
                         libc::SFD_CLOEXEC | libc::SFD_NONBLOCK,
                     );
-                    if rc >= 0 {
-                        Fd::from_native(rc)
-                    } else {
-                        Fd::INVALID
-                    }
+                    (rc >= 0).then(|| File::from_fd(Fd::from_native(rc)))
                 };
-                (fd, restore)
+                // Bound in this order: the signalfd closes, then the signal mask is restored.
+                (restore, fd)
             };
-            // Shadow as RAII owner *after* `_restore_mask` so LIFO drop order is
-            // preserved (close signalfd, then restore the signal mask).
-            let chld_fd = AutoCloseFd::new(chld_fd);
 
             // Child-exit, take 2: pidfd. signalfd only fires if SIGCHLD stays
             // pending — i.e. is blocked on *every* thread. PackageManager / HTTP
@@ -3807,18 +2311,15 @@ mod spawn_process_body {
             // masking, so poll it too. Keep the signalfd for the subreaper-adopted
             // orphans (whose pidfds we don't have) and as the gVisor / pre-5.3
             // fallback when pidfd_open is unavailable.
-            let child_pidfd = match bun_sys::pidfd_open(child, 0) {
-                Ok(fd) => AutoCloseFd::new(fd),
-                Err(_) => AutoCloseFd::invalid(),
-            };
+            let child_pidfd = bun_sys::pidfd_open(child, 0).ok().map(File::from_fd);
 
             // Parent-death: pidfd when available (instant wake). When not
             // (gVisor, sandboxes, pre-5.3): bound the poll at 100ms and recheck
             // `getppid()`.
-            let mut ppid_fd = AutoCloseFd::invalid();
+            let mut ppid_fd: Option<File> = None;
             if ppid > 1 {
                 match bun_sys::pidfd_open(ppid, 0) {
-                    Ok(fd) => ppid_fd = AutoCloseFd::new(fd),
+                    Ok(fd) => ppid_fd = Some(File::from_fd(fd)),
                     Err(e) => {
                         if e.get_errno() == bun_sys::E::ESRCH {
                             Global::exit(ParentDeathWatchdog::EXIT_CODE as u32);
@@ -3835,24 +2336,22 @@ mod spawn_process_body {
             // restore on return so the next caller — or `bun run`'s own
             // post-script lifetime — keeps the backstop.
             if ppid > 1 {
-                // SAFETY: prctl
-                let _ = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, 0) };
+                let _ = prctl(PrctlOp::SET_PDEATHSIG, 0);
             }
             scopeguard::defer! {
                 if ppid > 1 {
-                    // SAFETY: prctl
-                    let _ = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+                    let _ = prctl(PrctlOp::SET_PDEATHSIG, libc::SIGKILL as _);
                 }
             }
             if ppid > 1 && getppid() != ppid {
                 Global::exit(ParentDeathWatchdog::EXIT_CODE as u32);
             }
 
-            let need_ppid_fallback = ppid > 1 && ppid_fd.fd() == Fd::INVALID;
+            let need_ppid_fallback = ppid > 1 && ppid_fd.is_none();
             // Only block forever when we have a wake source for *both* events we
             // care about. signalfd alone is not a reliable child-exit wake (see
             // the `child_pidfd` comment above), so require the pidfd for `-1`.
-            let timeout_ms: i32 = if need_ppid_fallback || child_pidfd.fd() == Fd::INVALID {
+            let timeout_ms: i32 = if need_ppid_fallback || child_pidfd.is_none() {
                 100
             } else {
                 -1
@@ -3905,7 +2404,7 @@ mod spawn_process_body {
 
                 for i in 0..2 {
                     if let Some(err) =
-                        drain_fd(&mut out_fds_to_wait_for[i], &mut out_fds[i], &mut out[i])
+                        drain_fd(&mut out_fds_to_wait_for[i], &mut out_files[i], &mut out[i])
                     {
                         return Some(Err(err));
                     }
@@ -3927,26 +2426,25 @@ mod spawn_process_body {
                     }
                 }
                 let ppid_idx = pfds_len;
-                if ppid_fd.fd() != Fd::INVALID {
-                    push(&mut buf, &mut pfds_len, ppid_fd.fd());
+                if let Some(file) = &ppid_fd {
+                    push(&mut buf, &mut pfds_len, file.fd());
                 }
                 let chld_idx = pfds_len;
-                if chld_fd.fd() != Fd::INVALID {
-                    push(&mut buf, &mut pfds_len, chld_fd.fd());
+                if let Some(file) = &chld_fd {
+                    push(&mut buf, &mut pfds_len, file.fd());
                 }
-                if child_pidfd.fd() != Fd::INVALID {
-                    push(&mut buf, &mut pfds_len, child_pidfd.fd());
+                if let Some(file) = &child_pidfd {
+                    push(&mut buf, &mut pfds_len, file.fd());
                 }
 
-                // SAFETY: valid pollfd array
-                let rc = unsafe { libc::poll(buf.as_mut_ptr(), pfds_len as _, timeout_ms) };
+                let rc = bun_core::poll_once(&mut buf[..pfds_len], timeout_ms);
                 match bun_sys::get_errno(rc as isize) {
                     bun_sys::E::SUCCESS => {}
                     bun_sys::E::EAGAIN | bun_sys::E::EINTR => {}
                     err => return Some(Err(bun_sys::Error::from_code(err, bun_sys::Tag::poll))),
                 }
 
-                if (ppid_fd.fd() != Fd::INVALID && buf[ppid_idx].revents != 0)
+                if (ppid_fd.is_some() && buf[ppid_idx].revents != 0)
                     || (need_ppid_fallback && getppid() != ppid)
                 {
                     Global::exit(ParentDeathWatchdog::EXIT_CODE as u32);
@@ -3954,28 +2452,32 @@ mod spawn_process_body {
 
                 // Drain the signalfd so the next poll blocks; the actual reap
                 // happens at the top of the next iteration.
-                if chld_fd.fd() != Fd::INVALID && buf[chld_idx].revents != 0 {
+                if let Some(chld_fd) = &chld_fd
+                    && buf[chld_idx].revents != 0
+                {
                     // The siginfo payload is discarded — we only need a buffer of
                     // the right size to drain the fd, so a plain byte array avoids
                     // the unsafe struct-as-bytes reinterpret entirely.
                     let mut si_bytes = [0u8; core::mem::size_of::<libc::signalfd_siginfo>()];
-                    while bun_sys::read(chld_fd.fd(), &mut si_bytes).unwrap_or(0) == si_bytes.len()
-                    {
-                    }
+                    while chld_fd.read(&mut si_bytes).unwrap_or(0) == si_bytes.len() {}
                 }
             }
             for i in 0..2 {
-                let _ = drain_fd(&mut out_fds_to_wait_for[i], &mut out_fds[i], &mut out[i]);
+                let _ = drain_fd(&mut out_fds_to_wait_for[i], &mut out_files[i], &mut out[i]);
             }
             Some(Ok(child_status.unwrap()))
         }
 
         /// Non-blocking drain of `fd` into `bytes`. Closes and invalidates both
-        /// slots on EOF so the caller's deferred cleanup skips them; returns null
+        /// slots on EOF, which takes `fd` out of the next poll; returns null
         /// on EOF/retry/EPIPE (caller keeps polling) or the recv/OOM error
         /// otherwise. Shared by the `poll()` path and the no-orphans wait loops.
         #[cfg(unix)]
-        fn drain_fd(fd: &mut Fd, out_fd: &mut Fd, bytes: &mut Vec<u8>) -> Option<bun_sys::Error> {
+        fn drain_fd(
+            fd: &mut Fd,
+            file: &mut Option<File>,
+            bytes: &mut Vec<u8>,
+        ) -> Option<bun_sys::Error> {
             if *fd == Fd::INVALID {
                 return None;
             }
@@ -3986,10 +2488,9 @@ mod spawn_process_body {
                         bun_sys::Tag::recv,
                     ));
                 }
-                // SAFETY: recvNonBlock writes into uninit bytes; we extend len by bytes_read.
-                // Keep the fallible `try_reserve` above — do NOT use fill_spare here.
-                let spare_slice = unsafe { bun_core::vec::spare_bytes_mut(bytes) };
-                match bun_sys::recv_non_block(*fd, spare_slice) {
+                match bun_core::vec::append_with(bytes, usize::MAX, |spare| {
+                    bun_sys::recv_non_block_buf(*fd, spare)
+                }) {
                     Err(err) => {
                         if err.is_retry() || err.get_errno() == bun_sys::E::EPIPE {
                             return None;
@@ -3997,12 +2498,9 @@ mod spawn_process_body {
                         return Some(err);
                     }
                     Ok(bytes_read) => {
-                        // SAFETY: recv wrote `bytes_read` bytes into spare capacity
-                        unsafe { bun_core::vec::commit_spare(bytes, bytes_read) };
                         if bytes_read == 0 {
-                            fd.close();
                             *fd = Fd::INVALID;
-                            *out_fd = Fd::INVALID;
+                            *file = None;
                             return None;
                         }
                     }
@@ -4024,8 +2522,6 @@ mod spawn_process_body {
 } // mod spawn_process_body
 
 pub use spawn_process_body::spawn_process;
-#[cfg(unix)]
-pub use spawn_process_body::spawn_process_posix;
-pub use spawn_process_body::{SpawnEnv, spawn_process_cstr};
+pub use spawn_process_body::spawn_process_z;
 
 pub use spawn_process_body::sync;

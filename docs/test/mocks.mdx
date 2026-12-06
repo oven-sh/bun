@@ -65,32 +65,32 @@ random.mock.results;
 
 Mock functions implement the following properties and methods:
 
-| Property/Method                           | Description                                    |
-| ----------------------------------------- | ---------------------------------------------- |
-| `mockFn.getMockName()`                    | Returns the mock name                          |
-| `mockFn.getMockImplementation()`          | Returns the implementation as a function       |
-| `mockFn.mock.calls`                       | Array of call arguments for each invocation    |
-| `mockFn.mock.results`                     | Array of return values for each invocation     |
-| `mockFn.mock.settledResults`              | Resolved or rejected value for each invocation |
-| `mockFn.mock.instances`                   | `this` for each call (the instance for `new`)  |
-| `mockFn.mock.contexts`                    | Array of `this` contexts for each invocation   |
-| `mockFn.mock.lastCall`                    | Arguments of the most recent call              |
-| `mockFn.mockClear()`                      | Clears call history                            |
-| `mockFn.mockReset()`                      | Clears call history and removes implementation |
-| `mockFn.mockRestore()`                    | Restores original implementation               |
-| `mockFn.mockImplementation(fn)`           | Sets a new implementation                      |
-| `mockFn.mockImplementationOnce(fn)`       | Sets implementation for next call only         |
-| `mockFn.mockName(name)`                   | Sets the mock name                             |
-| `mockFn.mockReturnThis()`                 | Sets the return value to `this`                |
-| `mockFn.mockReturnValue(value)`           | Sets a return value                            |
-| `mockFn.mockReturnValueOnce(value)`       | Sets return value for next call only           |
-| `mockFn.mockResolvedValue(value)`         | Sets a resolved Promise value                  |
-| `mockFn.mockResolvedValueOnce(value)`     | Sets resolved Promise for next call only       |
-| `mockFn.mockRejectedValue(value)`         | Sets a rejected Promise value                  |
-| `mockFn.mockRejectedValueOnce(value)`     | Sets rejected Promise for next call only       |
-| `mockFn.mockThrow(value)`                 | Throws `value` on every call                   |
-| `mockFn.mockThrowOnce(value)`             | Throws `value` on the next call only           |
-| `mockFn.withImplementation(fn, callback)` | Temporarily changes implementation             |
+| Property/Method                           | Description                                                                                                 |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `mockFn.getMockName()`                    | Returns the mock name                                                                                       |
+| `mockFn.getMockImplementation()`          | Returns the implementation as a function                                                                    |
+| `mockFn.mock.calls`                       | Array of call arguments for each invocation                                                                 |
+| `mockFn.mock.results`                     | Array of return values for each invocation                                                                  |
+| `mockFn.mock.settledResults`              | Resolved or rejected value for each invocation                                                              |
+| `mockFn.mock.instances`                   | `this` for each call (the instance for `new`)                                                               |
+| `mockFn.mock.contexts`                    | Array of `this` contexts for each invocation                                                                |
+| `mockFn.mock.lastCall`                    | Arguments of the most recent call                                                                           |
+| `mockFn.mockClear()`                      | Clears call history                                                                                         |
+| `mockFn.mockReset()`                      | Clears call history and removes implementation. After `vi.fn()` and `vi.spyOn()`, goes back to the original |
+| `mockFn.mockRestore()`                    | Restores original implementation                                                                            |
+| `mockFn.mockImplementation(fn)`           | Sets a new implementation                                                                                   |
+| `mockFn.mockImplementationOnce(fn)`       | Sets implementation for next call only                                                                      |
+| `mockFn.mockName(name)`                   | Sets the mock name                                                                                          |
+| `mockFn.mockReturnThis()`                 | Sets the return value to `this`                                                                             |
+| `mockFn.mockReturnValue(value)`           | Sets a return value                                                                                         |
+| `mockFn.mockReturnValueOnce(value)`       | Sets return value for next call only                                                                        |
+| `mockFn.mockResolvedValue(value)`         | Sets a resolved Promise value                                                                               |
+| `mockFn.mockResolvedValueOnce(value)`     | Sets resolved Promise for next call only                                                                    |
+| `mockFn.mockRejectedValue(value)`         | Sets a rejected Promise value                                                                               |
+| `mockFn.mockRejectedValueOnce(value)`     | Sets rejected Promise for next call only                                                                    |
+| `mockFn.mockThrow(value)`                 | Throws `value` on every call                                                                                |
+| `mockFn.mockThrowOnce(value)`             | Throws `value` on the next call only                                                                        |
+| `mockFn.withImplementation(fn, callback)` | Temporarily changes implementation                                                                          |
 
 ### Practical Examples
 
@@ -339,7 +339,7 @@ test("mock.module", async () => {
 });
 ```
 
-Like the rest of Bun, module mocks support both `import` and `require`.
+Like the rest of Bun, module mocks support both `import` and `require`. `require()` can't wait for an async factory. If the factory hasn't been called yet, `require()` of the mocked module returns the original, and `require()` of a module that imports it throws.
 
 ### Overriding Already Imported Modules
 
@@ -420,7 +420,7 @@ When one import leads to several mocked modules, Bun calls their factories one a
 
 ### Getters and Missing Exports
 
-Bun reads an export from the object the factory returned every time it's used, so getters stay live.
+Bun reads an export from the object the factory returned every time it's used, so getters stay live. When a mock updates a loaded module in place, each getter is read once, at that moment.
 
 ```ts title="test.ts" icon="/icons/typescript.svg"
 import { test, expect, vi } from "bun:test";
@@ -450,7 +450,14 @@ flags.enabled = true;
 
 A mock made by a `--preload` script is shared by every test file, so a write to it is still there in the next file. With `--isolate`, each file gets a fresh one.
 
-If a module imports a name the factory didn't return, the module still loads. With `vi.mock()` and `vi.doMock()`, using that name throws an error that says which export is missing from which mock, as in Vitest. With `mock.module()`, `jest.mock()` and `jest.doMock()`, the name is `undefined`. As in Jest, a default import of a `jest.mock()` or `jest.doMock()` factory's object is the object itself, unless it has `__esModule: true`. A name that reaches the module through another module's `export * from` or `export { name } from` is `undefined` instead, as in Vitest.
+If a module imports a name that the factory didn't return, the module still loads. Using the name then depends on the API:
+
+| Mock                                            | Using a name the factory didn't return                                   |
+| ----------------------------------------------- | ------------------------------------------------------------------------ |
+| `vi.mock()`, `vi.doMock()`                      | Throws an error that names the missing export and the mock, as in Vitest |
+| `mock.module()`, `jest.mock()`, `jest.doMock()` | `undefined`                                                              |
+
+A name that reaches the module through another module's `export * from` or `export { name } from` is `undefined` even with `vi.mock()`, as in Vitest. As in Jest, the default import of a `jest.mock()` or `jest.doMock()` factory's object is the object itself, unless it has `__esModule: true`.
 
 ### Mocking a Package
 
@@ -465,7 +472,9 @@ jest.mock("dep", () => fake); // the library gets the fake too
 
 If the package is already loaded, what imported it keeps the real one, and the next `import()` or `require()` from your own code calls the factory. Modules that an earlier test file loaded are loaded again and get the mock, because in Vitest each file starts with nothing loaded. The real package is never loaded a second time: `vi.importActual()` returns the loaded one, and `vi.doUnmock()` brings it back.
 
-The exception is a `vi.mock()` call in a module that is imported with a static import (see "Hoisting & Preloading" below). By the time that module runs, its importer's other imports are already linked to the real package. Bun updates the loaded package in place, so the test file and the modules it imports get the mock. A module inside `node_modules` that imports the package gets the mock too. So it does when a `--preload` script mocks a package that an earlier preload has loaded.
+The exception is a `vi.mock()` call in a module that is imported with a static import (see "Hoisting & Preloading" below). By the time that module runs, the other imports of its importer are already linked to the real package, so Bun updates the loaded package in place.
+
+The test file, the modules it imports and the modules inside `node_modules` that import the package all get the mock. The same happens when a `--preload` script mocks a package that an earlier preload loaded.
 
 A mocked builtin such as `node:fs` is mocked for every importer with all of them.
 
@@ -578,7 +587,7 @@ preload = ["./my-preload"]
 
 Mocking a module that's already been imported updates the module cache, so anything that imports it gets the mocked version. Bun has already evaluated the original module, though, so its side effects have already happened.
 
-To prevent the original module from being evaluated at all, mock it before it's imported. Use `vi.mock()` or `jest.mock()`, which are hoisted, or mock it in a `--preload` script.
+To prevent the original module from being evaluated at all, mock it before it's imported, with a factory that doesn't declare `importOriginal` (see [Import Timing Effects](#import-timing-effects)). Use `vi.mock()` or `jest.mock()`, which are hoisted, or mock it in a `--preload` script.
 
 #### Practical Module Mock Examples
 
@@ -798,10 +807,10 @@ test("lazy import", async () => {
 - To update a module in place, Bun calls the factory when you mock the module, not at the next import. If the factory returns a promise, an `import()` of the module doesn't wait for it. Await what `vi.mock()` returns instead. `vi.doMock()` does the same for a builtin module such as `node:fs`.
 - After `vi.doUnmock()`, a module that imported the mock is evaluated again at its next import, and gets the real module. After a second `vi.doMock()` of the same module, it gets the new mock. In Vitest it stays cached with the first mock until `vi.resetModules()`.
 - Without `--isolate`, test files share the modules they load. For `vi.doMock()`, a module that an earlier file loaded counts as not loaded, even if this file imports it too. `vi.importActual()` and `importOriginal` evaluate it again.
-- Only test files and `--preload` scripts run their imports one at a time. Any other module's imports are all linked before the first one runs, as are those of a test file that uses `bun:test` and has no hoisted call. If one of them calls `vi.mock()` for a module that another one imports, that module is updated in place.
+- Only test files and `--preload` scripts run their imports one at a time. Other modules link all their imports before the first one runs, and so does a test file that uses `bun:test` and has no hoisted call. If one of those imports calls `vi.mock()` for a module that another one imports, that module is updated in place.
 - If a module that is imported with a static import calls `vi.mock()` with an async factory, a module that is imported after it can run before the factory settles. What that module reads from the mocked module while it loads is the original. What it reads later is the mock.
 - Where a loaded package is updated in place (see [Mocking a Package](#mocking-a-package)), a module inside `node_modules` that imports it gets the mock. In Vitest it gets the real package.
-- If a module that is imported with a static import calls `vi.mock()` for a module that is waiting for an import with an async factory, the original still runs, and assigns its `const`, `let` and `class` exports. A module that reads one of those while it loads gets the original. What it reads later is the mock, and so are the `function` exports all along.
+- If a statically imported module calls `vi.mock()` for a module that waits on an import with an async factory, the original still runs and assigns its `const`, `let` and `class` exports. A module that reads one of those while it loads gets the original, and the mock after that. The mocked module's `function` exports are the mock all along.
 - Every module outside `node_modules` that imports the mocked module gets the mock. In Vitest, a module that's first loaded while the factory runs gets the original and keeps it.
 - If two factories import each other's modules, the one that asks last gets the original. Vitest calls one of the two factories a second time instead.
 - A factory that uses `importOriginal` is called after the original module is evaluated, not before, so after the factories that don't use it. A factory that declares the parameter counts as using it, so the original is evaluated even if the factory never calls it.
@@ -816,7 +825,7 @@ Module mocks interact with both ESM and CommonJS module caches.
 
 ### Lazy Evaluation
 
-Bun evaluates the mock factory callback only when the module is imported or required.
+Bun calls the factory at the next `import` or `require()` that gets the mock. If the mock updates a loaded module in place, Bun calls it when you mock the module instead. `mock.module()`, `jest.mock()` and `jest.doMock()` do that with a loaded module, and so do some `vi.mock()` and `vi.doMock()` calls (see [Differences from Vitest](#differences-from-vitest)).
 
 ### Path Resolution
 
@@ -828,14 +837,14 @@ Bun resolves the module specifier the same way it resolves an `import`, supporti
 
 ### Import Timing Effects
 
-- **When mocking before first import**: No side effects from the original module occur
+- **When mocking before first import**: The original module isn't evaluated, unless something still needs it, such as a factory that declares `importOriginal`, `vi.importActual()`, a mock that has neither a factory nor a `__mocks__` file, or a module in `node_modules` that imports a package you mock with `vi.mock()`
 - **When mocking after import**: The original module's side effects have already happened
 
 For this reason, use `vi.mock()`, `jest.mock()` or `--preload` for mocks that need to prevent side effects.
 
 ### Live Bindings
 
-Mocked ESM modules maintain live bindings, so changing the mock updates all existing imports.
+Mocked ESM modules keep live bindings, so `mock.module()`, `jest.mock()` and `jest.doMock()` update what the existing imports see. For `vi.mock()` and `vi.doMock()` it depends on the module and on who loaded it: see [Mocking a Package](#mocking-a-package) and [Differences from Vitest](#differences-from-vitest).
 
 ## Advanced Patterns
 

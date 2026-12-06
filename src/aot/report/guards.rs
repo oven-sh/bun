@@ -1,48 +1,28 @@
 use bun_options_types::aot_options::ExplainSet;
 use bun_sema::util::SharedSort;
 
-use super::format::{write_count, write_counted};
+use super::format::{write_counted, write_parts};
 use super::json::JsonWriter;
 use super::names::Names;
 use super::positions::{
     PathStyle, Positions, is_listed_site, resolve_ascending, write_position_members,
 };
-use super::wording::{
-    GuardClass, GuardWording, failure_code, failure_sentence, guard_cause_code, guard_class,
-    guard_wording, ill_typed_cause_wording,
-};
-use super::{EntryNote, ReportEntry, ReportInput, SourceTexts};
+use super::wording::failure_code;
+use super::{ReportEntry, ReportInput};
 use crate::diagnostics::SourcePosition;
 use crate::engine::{Position, TypeTestRecord, position_of};
-use crate::ir::generated::IllTypedCause;
+use crate::ir::generated::TypeTestFailure;
 
-const MAX_SHOWN_PER_CLASS: usize = 200;
+const MAX_SHOWN: usize = 200;
 
 pub(super) fn collect_text(input: &ReportInput<'_>, out: &mut Vec<ReportEntry>) {
     let names = Names::new(input);
     let guards = listed_guards(input.engine.type_tests(), names);
-    add_headings(&count_by_class(&guards), out);
-
-    let mut shown_per_class = [0; GuardClass::COUNT];
-    let mut number = 0;
-    for record in &guards {
-        let shown = &mut shown_per_class[class_of(record) as usize];
-        if *shown == MAX_SHOWN_PER_CLASS {
-            continue;
-        }
-        *shown += 1;
-        number += 1;
-        out.push(text_entry(number, record, names, input.texts));
-    }
-
-    let hidden = guards.len() - number;
-    if hidden > 0 {
-        let mut note = Vec::new();
-        write_counted(&mut note, hidden as u64, "more guard", "more guards");
-        note.extend_from_slice(
-            b" not shown. Use --explain=guards-json to print all of them, one JSON object per line.",
-        );
-        out.push(line_entry(note));
+    out.push(heading(guards.len()));
+    let shown = guards.iter().take(MAX_SHOWN);
+    out.extend(shown.map(|record| text_entry(record, names)));
+    if !guards.is_empty() {
+        out.push(closing(guards.len().saturating_sub(MAX_SHOWN)));
     }
 }
 
@@ -51,13 +31,12 @@ pub(super) fn collect_json(input: &ReportInput<'_>, out: &mut Vec<ReportEntry>) 
     let guards = listed_guards(input.engine.type_tests(), names);
     let wanted: Vec<Option<Position>> = guards
         .iter()
-        .flat_map(|record| [record.location, record.witness.location].map(position_of))
+        .map(|record| position_of(record.location))
         .collect();
     let mut positions = Positions::new(input, PathStyle::Posix);
     let resolved = resolve_ascending(&wanted, |position| positions.resolve(position));
-    for (record, shown) in guards.iter().zip(resolved.as_chunks::<2>().0) {
-        let (location, source) = (shown[0].as_ref(), shown[1].as_ref());
-        out.push(json_entry(record, location, source, names));
+    for (record, location) in guards.iter().zip(&resolved) {
+        out.push(json_entry(record, location.as_ref(), names));
     }
 }
 
@@ -73,51 +52,29 @@ fn listed_guards<'r>(records: &'r [TypeTestRecord], names: Names<'_>) -> Vec<&'r
     guards
 }
 
-fn class_of(record: &TypeTestRecord) -> GuardClass {
-    if record.ill_typed_cause == IllTypedCause::ReadBeforeInitialized {
-        GuardClass::ReadBeforeInitialized
-    } else {
-        guard_class(record.cause)
+fn heading(count: usize) -> ReportEntry {
+    if count == 0 {
+        return line_entry(b"No type guard can fail at run time. Nothing to fix.".to_vec());
     }
-}
-
-fn count_by_class(guards: &[&TypeTestRecord]) -> [u64; GuardClass::COUNT] {
-    let mut counts = [0; GuardClass::COUNT];
-    for guard in guards {
-        counts[class_of(guard) as usize] += 1;
-    }
-    counts
-}
-
-fn add_headings(counts: &[u64; GuardClass::COUNT], out: &mut Vec<ReportEntry>) {
-    let total: u64 = counts.iter().sum();
-    if total == 0 {
-        out.push(line_entry(b"No type guard can fail at run time.".to_vec()));
-        return;
-    }
-
     let mut heading = Vec::new();
-    write_counted(&mut heading, total, "type guard", "type guards");
+    write_counted(&mut heading, count as u64, "type guard", "type guards");
     heading.extend_from_slice(
-        b" can fail at run time. When one fails, the result is the same and at most the rest of that call runs slower.",
+        b" can fail at run time. A guard checks the type of a value. If it fails, the result is the same, only slower.",
     );
-    out.push(line_entry(heading));
+    line_entry(heading)
+}
 
-    let mut classes = b"By cause: ".to_vec();
-    let mut separator: &[u8] = b"";
-    for class in GuardClass::ALL {
-        let count = counts[class as usize];
-        if count == 0 {
-            continue;
-        }
-        classes.extend_from_slice(separator);
-        write_count(&mut classes, count);
-        classes.push(b' ');
-        classes.extend_from_slice(guard_wording(class).counted_as.as_bytes());
-        separator = b", ";
+fn closing(hidden: usize) -> ReportEntry {
+    let mut closing = Vec::new();
+    if hidden > 0 {
+        closing.extend_from_slice(b"Not shown: ");
+        write_counted(&mut closing, hidden as u64, "more guard", "more guards");
+        closing.extend_from_slice(b". --explain=guards-json lists all of them.\n");
     }
-    classes.push(b'.');
-    out.push(line_entry(classes));
+    closing.extend_from_slice(
+        b"Only a guard that fails in code that runs a lot is worth a fix. --explain shows where a value loses its type, and what to change.",
+    );
+    line_entry(closing)
 }
 
 fn line_entry(text: Vec<u8>) -> ReportEntry {
@@ -134,68 +91,42 @@ fn type_name<'a>(record: &TypeTestRecord, names: Names<'a>) -> &'a [u8] {
     layout.map_or(&[][..], |layout| names.layout_name(layout))
 }
 
-fn add_name_note(entry: &mut ReportEntry, label: &[u8], name: &[u8]) {
-    if !name.is_empty() {
-        entry.add_note([label, b"'", name, b"'"].concat());
+/// Only a guard that leaves records the type that it asks for. Any other records the type of what it gets.
+fn text_entry(record: &TypeTestRecord, names: Names<'_>) -> ReportEntry {
+    let mut text = Vec::new();
+    match (record.failure, type_name(record, names)) {
+        (TypeTestFailure::ExitsToSlowVersion, name @ [_, ..]) => {
+            write_parts(&mut text, &[b"If this isn't of type '", name, b"', "]);
+        }
+        _ => text.extend_from_slice(b"If this isn't of the expected type, "),
     }
-}
-
-fn add_why_note(entry: &mut ReportEntry, record: &TypeTestRecord) {
-    let headline_code = guard_cause_code(class_of(record));
-    let why = ill_typed_cause_wording(record.ill_typed_cause);
-    if let Some(why) = why.filter(|why| why.code != headline_code) {
-        entry.add_note(format!("why ({}): {}", why.code, why.message).into_bytes());
+    match record.failure {
+        TypeTestFailure::TakesGenericPath => {
+            text.extend_from_slice(b"only this one operation runs slower");
+        }
+        TypeTestFailure::Throws => {
+            text.extend_from_slice(b"it throws, as in plain JavaScript. Nothing runs slower");
+        }
+        TypeTestFailure::ExitsToSlowVersion => match function_name(record, names) {
+            b"" => text.extend_from_slice(b"the rest of this function runs slower"),
+            name => write_parts(&mut text, &[b"the rest of ", name, b"() runs slower"]),
+        },
     }
-}
-
-fn text_entry(
-    number: usize,
-    record: &TypeTestRecord,
-    names: Names<'_>,
-    texts: &SourceTexts,
-) -> ReportEntry {
-    let GuardWording { headline, fix, .. } = guard_wording(class_of(record));
-    let position = position_of(record.location);
-
-    let text = format!("{number}. {headline}").into_bytes();
-    let mut entry = ReportEntry::at(ExplainSet::CHECKS, text, position);
-
-    let source = position_of(record.witness.location)
-        .filter(|&source| Some(source) != position && texts.get(source.module).is_some());
-    if source.is_some() {
-        entry.notes.push(EntryNote {
-            text: b"The value comes from here.".to_vec(),
-            position: source,
-        });
-    }
-    add_name_note(&mut entry, b"in function ", function_name(record, names));
-    add_name_note(&mut entry, b"type ", type_name(record, names));
-    add_why_note(&mut entry, record);
-    entry.add_note(failure_sentence(record.failure).as_bytes().to_vec());
-    entry.add_note([&b"fix: "[..], fix.as_bytes()].concat());
-    entry
+    ReportEntry::at(ExplainSet::CHECKS, text, position_of(record.location))
 }
 
 fn json_entry(
     record: &TypeTestRecord,
     location: Option<&SourcePosition>,
-    source: Option<&SourcePosition>,
     names: Names<'_>,
 ) -> ReportEntry {
     let mut json = JsonWriter::object();
     json.string("aot", b"type-check");
-    let cause = guard_cause_code(class_of(record));
-    json.string("cause", cause.as_bytes());
     write_position_members(&mut json, location, "col");
     json.string("function", function_name(record, names));
     json.string("failure", failure_code(record.failure).as_bytes());
     json.number("copies", u64::from(record.copies));
     json.string("type", type_name(record, names));
-    if source.is_some() {
-        json.begin_object("from");
-        write_position_members(&mut json, source, "col");
-        json.end_object();
-    }
     let position = position_of(record.location);
     ReportEntry::at(ExplainSet::CHECKS_JSON, json.finish(), position)
 }

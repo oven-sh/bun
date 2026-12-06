@@ -1,10 +1,12 @@
 //! Writes "restricted pax": ustar, plus a pax header where that falls short. Regular files only.
+//! A name that npm would not find in a pax header gets a GNU one.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::header::{
     BLOCK_SIZE, Block, CHECKSUM, DEVMAJOR, DEVMINOR, GID, MAGIC, MODE, MTIME, NAME, PREFIX, SIZE,
     TYPEFLAG, UID, USTAR_MAGIC, padding_for,
 };
+use crate::npm;
 use crate::output::Output;
 use bun_core::{slice_to_nul, strings};
 use core::ops::Range;
@@ -50,13 +52,13 @@ const MAX_OCTAL_DIGITS: usize = (i64::BITS / 3) as usize;
 const CHECKSUM_DIGITS: Range<usize> = CHECKSUM.start..CHECKSUM.start + 6;
 static ZEROS: [u8; 1024] = [0; 1024];
 
-pub struct Writer<O: Output> {
-    out: O,
+pub struct Writer<O: Output + ?Sized> {
     names: Names,
     written: u64,
     /// Of the current entry: the data still owed, and the zeros behind it.
     remaining: u64,
     padding: u64,
+    out: O,
 }
 
 impl<O: Output> Writer<O> {
@@ -70,6 +72,34 @@ impl<O: Output> Writer<O> {
         }
     }
 
+    fn any(&mut self) -> &mut Writer<dyn Output + '_> {
+        self
+    }
+
+    /// Starts an entry, after finishing the one before it.
+    pub fn header(&mut self, file: &File<'_>) -> Result<()> {
+        self.any().put_header(file)
+    }
+
+    /// How much has gone to the output.
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// Returns how much was taken. What goes past the size in the header is dropped.
+    pub fn data(&mut self, bytes: &[u8]) -> Result<usize> {
+        self.any().put_data(bytes)
+    }
+
+    /// `pad_to_record` fills the last 10 KiB record up, the way tar writes to a tape.
+    pub fn finish(mut self, pad_to_record: bool) -> Result<O> {
+        self.any().put_end(pad_to_record)?;
+        Ok(self.out)
+    }
+}
+
+/// Compiled once for all outputs.
+impl Writer<dyn Output + '_> {
     fn put(&mut self, bytes: &[u8]) -> Result<()> {
         self.written = self.written.saturating_add(bytes.len() as u64);
         self.out.write(bytes)
@@ -84,8 +114,20 @@ impl<O: Output> Writer<O> {
         Ok(())
     }
 
-    /// Starts an entry, after finishing the one before it.
-    pub fn header(&mut self, file: &File<'_>) -> Result<()> {
+    fn put_pax(&mut self, typeflag: u8, name: &[u8], pax: &[u8], file: &File<'_>) -> Result<()> {
+        self.put(&format_header(&Fields {
+            name,
+            perm: file.perm & 0o777,
+            size: pax.len() as u64,
+            mtime: file.mtime.clamp(0, USTAR_MTIME_MAX),
+            typeflag,
+            strict: true,
+        }))?;
+        self.put(pax)?;
+        self.put_zeros(padding_for(pax.len() as u64))
+    }
+
+    fn put_header(&mut self, file: &File<'_>) -> Result<()> {
         self.finish_entry()?;
 
         let given = slice_to_nul(file.path);
@@ -101,16 +143,66 @@ impl<O: Output> Writer<O> {
             },
         };
 
+        let is_directory = path.last() == Some(&b'/');
+        // Readers would take the contents for more entries.
+        if file.size != 0 && (is_directory || path.is_empty()) {
+            return Err(Error::DirectoryWithContents);
+        }
+
         let mut pax: Vec<u8> = Vec::new();
         if binary {
             add_record(&mut pax, b"hdrcharset", b"BINARY")?;
         }
-        let shortened;
+        let mut shortened;
         let mut name = path;
         if !path.is_ascii() || !fits_in_ustar(path) {
+            let (position, before) = (self.written.saturating_add(BLOCK_SIZE as u64), pax.len());
             add_record(&mut pax, b"path", path)?;
+            // A character starts at one of four bytes in a row.
+            for filler in [&b"."[..], b"..", b"...", b"...."] {
+                if !npm::is_cut(&pax, position) {
+                    break;
+                }
+                pax.truncate(before);
+                add_record(&mut pax, b"comment", filler)?;
+                add_record(&mut pax, b"path", path)?;
+            }
             shortened = ustar_entry_name(path, None);
+            if !is_directory && shortened.pop_if(|last| *last == b'/').is_some() {
+                shortened.push(b'.');
+            }
             name = &shortened;
+
+            let npm_reads_it = !strings::contains_char(path, b'\n')
+                && npm::read_pax(&pax, position)
+                    .is_some_and(|read| read.path.unwrap_or(name) == path);
+            if !npm_reads_it {
+                pax.clear();
+                // A global header moves the name: an entry has one `x` header, which it may need below.
+                let (mut moved, mut filler) = (position, b".".to_vec());
+                while npm::is_cut(path, moved) && filler.len() < npm::INFLATED_AT_ONCE {
+                    pax.clear();
+                    add_record(&mut pax, b"comment", &filler)?;
+                    let by = BLOCK_SIZE + pax.len().next_multiple_of(BLOCK_SIZE);
+                    moved = position.saturating_add(by as u64);
+                    filler.write(&[b'.'; BLOCK_SIZE])?;
+                }
+                if !pax.is_empty() && !npm::is_cut(path, moved) {
+                    self.put_pax(b'g', b"pax_global_header", &pax, file)?;
+                }
+                pax.clear();
+                let with_nul = (path.len() as u64).saturating_add(1);
+                self.put(&format_header(&Fields {
+                    name: b"././@LongLink",
+                    perm: 0o644,
+                    size: with_nul,
+                    mtime: 0,
+                    typeflag: b'L',
+                    strict: true,
+                }))?;
+                self.put(path)?;
+                self.put_zeros(padding_for(with_nul).saturating_add(1))?;
+            }
         }
         let mtime_fits = (0..USTAR_MTIME_MAX).contains(&file.mtime);
         if !mtime_fits {
@@ -130,17 +222,7 @@ impl<O: Output> Writer<O> {
         }
 
         if !pax.is_empty() {
-            let block = format_header(&Fields {
-                name: &pax_attribute_name(name),
-                perm: file.perm & 0o777,
-                size: pax.len() as u64,
-                mtime: file.mtime.clamp(0, USTAR_MTIME_MAX),
-                typeflag: b'x',
-                strict: true,
-            });
-            self.put(&block)?;
-            self.put(&pax)?;
-            self.put_zeros(padding_for(pax.len() as u64))?;
+            self.put_pax(b'x', &pax_attribute_name(name), &pax, file)?;
         }
 
         let block = format_header(&Fields {
@@ -157,8 +239,7 @@ impl<O: Output> Writer<O> {
         Ok(())
     }
 
-    /// Returns how much was taken. What goes past the size in the header is dropped.
-    pub fn data(&mut self, bytes: &[u8]) -> Result<usize> {
+    fn put_data(&mut self, bytes: &[u8]) -> Result<usize> {
         let take = usize::try_from(self.remaining)
             .unwrap_or(usize::MAX)
             .min(bytes.len());
@@ -177,8 +258,7 @@ impl<O: Output> Writer<O> {
         self.put_zeros(zeros)
     }
 
-    /// `pad_to_record` fills the last 10 KiB record up, the way tar writes to a tape.
-    pub fn finish(mut self, pad_to_record: bool) -> Result<O> {
+    fn put_end(&mut self, pad_to_record: bool) -> Result<()> {
         self.finish_entry()?;
         self.put_zeros(2 * BLOCK_SIZE as u64)?;
         if pad_to_record {
@@ -187,7 +267,7 @@ impl<O: Output> Writer<O> {
                 self.put_zeros(RECORD_SIZE.saturating_sub(over))?;
             }
         }
-        Ok(self.out)
+        Ok(())
     }
 }
 

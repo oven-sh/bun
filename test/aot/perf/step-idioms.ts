@@ -1,5 +1,5 @@
 // The instructions that a turn of an idiom of ./idioms or ./everyday takes, built the way a user builds it, without a counter of the processor: ./count-steps.ts.
-// Those in the code that the compiler made are the same on every run, but for what goes by an address, by chance or by what else the executable holds: 31 of 4,210 rows (./stepped-idioms.ts).
+// Those in the code that the compiler made are the same on every run, but for what goes by an address, by chance or by what else the executable holds: 31 of 4,210 rows.
 // Those in native code waver by some tens, with where the lists of free cells stand: they are printed and not judged.
 //
 //   bun test/aot/perf/step-idioms.ts <the Bun that builds> <where the numbers go, as JSON> [a pattern for the names] [called-once | in-a-very-large-program]
@@ -21,14 +21,14 @@ export const mostStepsOfTurn = 300_000;
 
 /** A container may forbid one process to watch another. */
 export function whyNoSteps(bun: string) {
-  if (process.platform !== "linux") return "./count-steps.ts watches a process the way Linux lets it";
+  if (process.platform !== "linux") return "./count-steps.ts single-steps a process with ptrace, which needs Linux";
   const { stderr, exitCode, signalCode } = Bun.spawnSync({ cmd: [bun, join(import.meta.dir, "count-steps.ts"), "/bin/true"], stdout: "ignore", stderr: "pipe", timeout: 60_000 });
   const said = stderr.toString();
   if (/^steps 0 compiled 0 marks 0$/m.test(said)) return undefined;
   const reason = /^error: (.*)$/m.exec(said)?.[1] ?? said.trim().split("\n").at(-1);
-  return `./count-steps.ts watches no process here: ${reason || `it said nothing and ended with ${signalCode ?? `exit code ${exitCode}`}`}`;
+  return `./count-steps.ts could not single-step a process: ${reason || `it printed nothing and exited with ${signalCode ?? `exit code ${exitCode}`}`}`;
 }
-declare("one process watches another", () => whyNoSteps(bunExe()));
+declare("ptrace single-stepping", () => whyNoSteps(bunExe()));
 
 export function steppedIdioms(bun: string, folder: string, chosen: (names: string[]) => string[], surroundings: Surroundings = "ordinary") {
   const { names, run, executableOf, start, remove } = idiomsInExecutables(bun, folder, chosen, [], true, surroundings);

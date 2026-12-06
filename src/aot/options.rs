@@ -138,9 +138,25 @@ fn default_thread_count(processors: usize, memory: usize) -> usize {
     processors.min(fit_into_memory)
 }
 
+pub fn thread_count_of(options: &AotOptions) -> NonZeroUsize {
+    let count = match options.thread_count {
+        Some(count) => count.get() as usize,
+        None => default_thread_count(
+            usize::from(bun_core::get_thread_count()),
+            bun_core::get_total_memory_size(),
+        ),
+    };
+    NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN)
+}
+
 impl Options<'_> {
     pub fn can_load_code_at_run_time(&self) -> bool {
         self.aot.admits_inspector || !self.load.externals.is_empty()
+    }
+
+    pub fn reads_back_what_it_writes(&self) -> bool {
+        let mut words = self.aot.option_words.iter();
+        cfg!(test) || words.any(|word| &**word == b"check=Validate")
     }
 
     pub fn code_from_disk_names_files(&self) -> bool {
@@ -148,14 +164,7 @@ impl Options<'_> {
     }
 
     pub fn thread_count(&self) -> NonZeroUsize {
-        let count = match self.aot.thread_count {
-            Some(count) => count.get() as usize,
-            None => default_thread_count(
-                usize::from(bun_core::get_thread_count()),
-                bun_core::get_total_memory_size(),
-            ),
-        };
-        NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN)
+        thread_count_of(self.aot)
     }
 
     pub fn debug_assert_valid(&self) {

@@ -2240,7 +2240,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             let at = (self.lx.start + 1, self.lx.end.saturating_sub(closer));
             return oxc::bad_escape_in_template(&mut self.f.diagnostics, at);
         }
-        match self.recovers() {
+        match self.recovers() || self.lx.takes_legacy_escapes_in_templates() {
             true => self.lx.rescan_template_without_tag(),
             false => self.report(),
         }
@@ -2454,7 +2454,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     #[inline(never)]
     fn new_target(&mut self, start: u32) -> ExprId {
         // `checkGrammarMetaProperty`
-        if self.lx.text() != b"target" && !self.lx.has_escape {
+        if self.lx.text() != b"target" {
             let at = (self.lx.start, self.lx.end);
             let args = [self.lx.text(), b"new", b"target"];
             self.flag_early_error(17012, at, &args);

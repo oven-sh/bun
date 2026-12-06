@@ -144,14 +144,14 @@ function once<This, Arguments extends any[], Result>(
   };
 }
 
-const kEmptyObject = ObjectFreeze(Object.create(null));
+const kEmptyObject = ObjectFreeze({ __proto__: null } as any);
 
 // process.send() options marking cluster-internal traffic; the flag is a private name so user code cannot set it.
-const kInternalSendOptions: any = Object.create(null);
+const kInternalSendOptions: any = { __proto__: null };
 $putByIdDirectPrivate(kInternalSendOptions, "internal", true);
 ObjectFreeze(kInternalSendOptions);
 
-// Node invokes fs/dns callbacks via InternalMakeCallback, so a throw becomes uncaughtException
+// Node invokes fs callbacks via InternalMakeCallback, so a throw becomes uncaughtException
 // (not unhandledRejection); Bun runs them from a promise reaction so we reroute the throw.
 // https://github.com/nodejs/node/blob/main/src/api/callback.cc
 const reportUncaughtException: (error: unknown) => void = $newCppFunction(
@@ -162,7 +162,7 @@ const reportUncaughtException: (error: unknown) => void = $newCppFunction(
 
 // Wrap a node-style callback so a throw inside it takes the uncaught path. The
 // callback keeps its place in the event loop; only the throw is rerouted. The
-// arity switch avoids materializing `arguments` for the shapes fs and dns use.
+// arity switch avoids materializing `arguments` for the shapes fs uses.
 function guardCallback(callback: (...args: any[]) => unknown) {
   return function guarded(a?: unknown, b?: unknown, c?: unknown) {
     try {
@@ -231,6 +231,24 @@ function isInsideNodeModules(frameLimit: number): boolean {
 function resistStopPropagation<T extends object>(options: T): T & AddEventListenerOptions {
   (options as AddEventListenerOptions).$kResistStopPropagation = true;
   return options;
+}
+
+// `options` with some members replaced. A spread would drop its inherited and non-enumerable members.
+function withMembers<T extends object, M extends object>(options: T, members: M): Omit<T, keyof M> & M {
+  const result = { __proto__: options, ...members };
+  // The getters of a Request, or of a class with private fields, throw for any receiver but `options`.
+  for (let object = options; object && object !== $Object.prototype; object = $Object.$getPrototypeOf(object)) {
+    const keys = $Object.$getOwnPropertyNames(object);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if ($Object.$getOwnPropertyDescriptor(result, key)) continue;
+      const descriptor = $Object.$getOwnPropertyDescriptor(object, key);
+      if (descriptor && $getByIdDirect(descriptor, "get")) {
+        $Object.$defineProperty(result, key, { __proto__: null, get: () => options[key] } as PropertyDescriptor);
+      }
+    }
+  }
+  return result as unknown as Omit<T, keyof M> & M;
 }
 
 function getLazy<T>(initializer: () => T) {
@@ -430,6 +448,30 @@ function makeNodeEntryList(entries: PerformanceNodeEntry[]) {
   };
 }
 
+/** What a built-in module publishes to. node:diagnostics_channel keeps it up to date, so the module does not have to load it. */
+class BuiltinChannel {
+  hasSubscribers = false;
+  channel: { publish(message: unknown): void; withStoreScope(message: unknown): Disposable } | undefined = undefined;
+
+  publish(message: unknown) {
+    this.channel?.publish(message);
+  }
+}
+
+const builtinChannels: {
+  byName: Map<string | symbol, BuiltinChannel>;
+  link: ((name: string) => void) | undefined;
+} = { byName: new $Map(), link: undefined };
+
+function builtinChannel(name: string) {
+  let channel = builtinChannels.byName.$get(name);
+  if (channel === undefined) {
+    builtinChannels.byName.$set(name, (channel = new BuiltinChannel()));
+    builtinChannels.link?.(name);
+  }
+  return channel;
+}
+
 // Node's ERR_INTERNAL_ASSERTION constructor appends this automatically; bun's
 // $ERR_INTERNAL_ASSERTION takes the full message, so call sites share it here.
 const kInternalAssertionSuffix =
@@ -440,18 +482,8 @@ const kHandle = Symbol("kHandle");
 const kClusterOwner = Symbol("kClusterOwner");
 const kCapture = Symbol("kCapture");
 const kShapeMode = Symbol("shapeMode");
-const kAutoDestroyed = Symbol("kAutoDestroyed");
 const kWeakHandler = Symbol("kWeak");
 const kCustomPromisifyArgsSymbol = Symbol("customPromisifyArgs");
-
-declare global {
-  namespace $Node {
-    interface Readable {
-      /** Set when the stream destroyed itself after its end, as `autoDestroy` asks. */
-      [kAutoDestroyed]?: boolean;
-    }
-  }
-}
 
 // Filled by the module that writes the functions. What lies in a public prototype object when another module loads may be a program's patch.
 const originals: {
@@ -475,7 +507,9 @@ export default {
   ErrnoException,
   once,
   getLazy,
+  withMembers,
   guardCallback,
+  reportUncaughtException,
   isInsideNodeModules,
   resistStopPropagation,
 
@@ -487,11 +521,13 @@ export default {
   NodeEntryObserver,
   PerformanceNodeEntry,
 
+  builtinChannel,
+  builtinChannels,
+
   kHandle,
   kClusterOwner,
   kCapture,
   kShapeMode,
-  kAutoDestroyed,
   kWeakHandler,
   kCustomPromisifyArgsSymbol,
   kEmptyObject,

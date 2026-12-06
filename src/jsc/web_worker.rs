@@ -413,6 +413,7 @@ impl WebWorker {
     ) -> Option<bun_ptr::RefPtr<WebWorker>> {
         jsc::mark_binding();
         log!("[{}] create", this_context_id);
+        crate::test_input_recorder::mark(parent, b"worker");
 
         let spec_slice = specifier_str.to_utf8();
         let temp_log = parent.log.set_for_scope(bun_ast::Log::default());

@@ -76,6 +76,9 @@ fn call_macro(
         );
         return Err(crate::Error::MacroFailed);
     }
+    // A test file whose code calls a macro here (`Bun.Transpiler`, a module transpiled on this thread) cannot be
+    // reused: the macro reads on its own VM. A module transpiled on the pool marks its file when the job completes.
+    bun_jsc::test_input_recorder::mark_current(b"macro");
     let import_record_path_without_macro_prefix = if is_macro_path(import_record_path) {
         &import_record_path[NAMESPACE_WITH_COLON.len()..]
     } else {

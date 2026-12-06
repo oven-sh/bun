@@ -170,6 +170,7 @@ using namespace JSC;
     macro(read) \
     macro(readable) \
     macro(readableType) \
+    macro(recordEnv) \
     macro(redirect) \
     macro(relative) \
     macro(removeAbortAlgorithmFromSignal) \

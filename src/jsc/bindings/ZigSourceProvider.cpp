@@ -4,6 +4,7 @@
 
 #include "ZigSourceProvider.h"
 #include "MimallocWTFMalloc.h"
+#include "TestInputRecorder.h"
 
 #include "ZigGlobalObject.h"
 #include "wtf/Assertions.h"
@@ -90,6 +91,9 @@ Ref<SourceProvider> SourceProvider::create(
         sourceType = JSC::SourceProviderSourceType::BunTranspiledModule;
     }
 
+    // What a macro or `import.meta.glob` put into the output is not in the source.
+    if (Bun::TestInputRecorder::enabled() && resolvedSource.depends_on_more_than_source) [[unlikely]]
+        Bun__TestInputRecorder__mark(globalObject->bunVM(), "macro-or-import-meta-glob");
     auto string = resolvedSource.source_code.transferToWTFString();
     auto sourceURLString = resolvedSource.source_url.transferToWTFString();
 

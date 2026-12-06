@@ -1,5 +1,5 @@
 use crate as css;
-use crate::css_properties::custom::UnparsedProperty;
+use crate::css_properties::custom::{CustomProperty, CustomPropertyName, UnparsedProperty};
 use crate::css_properties::{Property, PropertyIdTag};
 use crate::generics::{DeepClone as _, IsCompatible as _};
 use bun_alloc::ArenaVecExt as _;
@@ -10,13 +10,56 @@ pub struct FallbackHandler {
     color: Written,
     text_shadow: Written,
     overridden: Vec<usize>,
-    // The remaining fallback fields are not implemented yet.
-    // filter: Option<usize>,
-    // backdrop_filter: Option<usize>,
-    // fill: Option<usize>,
-    // stroke: Option<usize>,
-    // caret_color: Option<usize>,
-    // caret: Option<usize>,
+}
+
+/// For a property that no handler takes.
+pub(crate) fn push_with_color_fallbacks<'bump>(
+    mut property: Property<'bump>,
+    dest: &mut css::DeclarationList<'bump>,
+    targets: &css::targets::Targets,
+) {
+    let property_id = property.property_id();
+    let has_fallback = dest
+        .last()
+        .is_some_and(|last| last.property_id() == property_id);
+    if targets.browsers.is_none() || has_fallback {
+        return dest.push(property);
+    }
+
+    let arena = dest.bump();
+    match &mut property {
+        Property::Outline(outline) => {
+            let fallbacks = outline.get_fallbacks(arena, targets);
+            dest.extend(fallbacks.into_iter().map(Property::Outline));
+        }
+        Property::OutlineColor(color) => {
+            let fallbacks = color.get_fallbacks(arena, targets);
+            dest.extend(fallbacks.into_iter().map(Property::OutlineColor));
+        }
+        Property::TextDecorationColor((color, prefix)) => {
+            for fallback in color.get_fallbacks(arena, targets) {
+                dest.push(Property::TextDecorationColor((fallback, *prefix)));
+            }
+        }
+        Property::TextEmphasisColor((color, prefix)) => {
+            for fallback in color.get_fallbacks(arena, targets) {
+                dest.push(Property::TextEmphasisColor((fallback, *prefix)));
+            }
+        }
+        // A browser keeps a value with `var()` whatever its colors are, so it reads only the last one.
+        Property::Custom(CustomProperty {
+            name: name @ CustomPropertyName::Unknown(_),
+            value,
+        }) if !value.has_var_or_env() => {
+            let name = *name;
+            for next in value.get_fallbacks(arena, targets).into_iter().flatten() {
+                let value = core::mem::replace(value, next);
+                dest.push(Property::Custom(CustomProperty { name, value }));
+            }
+        }
+        _ => {}
+    }
+    dest.push(property);
 }
 
 /// The indices of the declarations of one property.
@@ -141,8 +184,6 @@ impl FallbackHandler {
 
                 match_unparsed_unprefixed!(color, Color);
                 match_unparsed_unprefixed!(text_shadow, TextShadow);
-                // (no prefixed properties active yet — `match_unparsed_prefixed!` kept for
-                // when filter/backdrop_filter/etc. are re-enabled in this handler.)
 
                 return false;
             };

@@ -194,6 +194,13 @@ Bun's CSS bundler converts these color formats to backwards-compatible alternati
 }
 ```
 
+Bun adds no color fallbacks in these places:
+
+- Custom properties
+- `@keyframes`
+- `mask` and its longhands
+- A value with `var()` or `env()`, except in `color`, `background`, `border`, `box-shadow` and `text-shadow`
+
 ### Color function
 
 The `color()` function specifies colors in predefined color spaces beyond traditional RGB, giving you access to wider color gamuts.

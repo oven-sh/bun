@@ -2413,7 +2413,7 @@ describe("bundler", () => {
       api
         .expectFile("/out/entry.css")
         .toBe(
-          `.a{background:var(--c,#00f942);${image}}` +
+          `.a{background:var(--c,#00fb29);${image}}` +
             `@supports (color:color(display-p3 0 0 0)){.a{background:var(--c,color(display-p3 0 1 0));${image}}}\n`,
         );
     },

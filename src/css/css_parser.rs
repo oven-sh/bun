@@ -2543,29 +2543,9 @@ mod stylesheet_impl {
             let mut parser = Parser::new(
                 &mut input,
                 import_records,
-                if options.css_modules.is_some() {
-                    ParserOpts::CSS_MODULES
-                } else {
-                    ParserOpts::empty()
-                },
+                ParserOpts::from_options(&options),
                 Some(&mut parser_extra),
             );
-
-            let mut license_comments: Vec<&'bump [u8]> = Vec::new();
-            let mut state = parser.state();
-            while let Ok(token) = parser.next_including_whitespace_and_comments() {
-                match *token {
-                    Token::Whitespace(_) => {}
-                    Token::Comment(comment) => {
-                        if comment.first() == Some(&b'!') {
-                            license_comments.push(comment);
-                        }
-                    }
-                    _ => break,
-                }
-                state = parser.state();
-            }
-            parser.reset(&state);
 
             let mut rules = CssRuleList::<AtRule>::default();
             let mut rule_parser = TopLevelRuleParser::new(
@@ -2641,11 +2621,7 @@ mod stylesheet_impl {
             let mut parser = Parser::new(
                 &mut input,
                 Some(import_records),
-                if options.css_modules.is_some() {
-                    ParserOpts::CSS_MODULES
-                } else {
-                    ParserOpts::empty()
-                },
+                ParserOpts::from_options(options),
                 Some(&mut parser_extra),
             );
             Ok(StyleAttribute {
@@ -2913,6 +2889,8 @@ bitflags::bitflags! {
         const CUSTOM_MEDIA = 0b010;
         /// Whether to enable the non-standard >>> and /deep/ selector combinators used by Vue and Angular.
         const DEEP_SELECTOR_COMBINATOR = 0b100;
+        /// A target has no `color()`.
+        const NO_COLOR_FUNCTION = 0b1000;
     }
 }
 

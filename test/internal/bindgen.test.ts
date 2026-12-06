@@ -336,6 +336,7 @@ itAlways("mistakes in a schema are errors when it loads", () => {
     'passStructure: creating the object takes capability: "heap" or "js"',
   );
   expect(() => b.class({ rustPath: "T", overridesToJS: true })).toThrow("overridesToJS is only for a refCounted class");
+  expect(() => b.class({ rustPath: "T", rustTarget: "U" })).toThrow("rustTarget is only for a refCounted class");
   expect(() => b.class({})).toThrow("a class has a rustPath");
   const base = b.class({ rustPath: "T", final: false });
   expect(() => b.class({ extends: b.class({ rustPath: "T" }) })).toThrow("extends: the base has final: false");

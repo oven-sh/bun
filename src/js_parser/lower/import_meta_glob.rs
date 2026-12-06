@@ -7,7 +7,7 @@ use std::ptr::NonNull;
 use bun_alloc::Arena;
 use bun_ast::expr::Data as ExprData;
 use bun_ast::fold_string_addition::{FoldStringAdditionKind, fold_string_addition};
-use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, S, Stmt};
+use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, Log, S, Stmt};
 use bun_collections::VecExt;
 use bun_core::strings;
 use bun_glob::BunGlobWalker;
@@ -18,33 +18,41 @@ use crate::p::P;
 use crate::parser::TransposeState;
 
 type ResolveAlias =
-    unsafe fn(*mut (), importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>;
+    unsafe fn(*mut (), &Log, importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>;
 
 /// Not a `link_interface!`: some test binaries link the parser without the resolver.
 #[derive(Clone, Copy)]
-pub struct ImportMetaGlobHost {
+pub struct ImportMetaGlobHost<'a> {
     resolver: *mut (),
+    resolver_log: Option<&'a Log>,
     resolve_alias: ResolveAlias,
 }
 
-impl ImportMetaGlobHost {
+impl<'a> ImportMetaGlobHost<'a> {
     pub const WITHOUT_ALIASES: Self = Self {
         resolver: std::ptr::null_mut(),
-        resolve_alias: |_, _, _| None,
+        resolver_log: None,
+        resolve_alias: |_, _, _, _| None,
     };
 
     /// # Safety
     /// `resolve_alias` must be safe to call with `resolver` for as long as the parse runs.
-    pub unsafe fn new(resolver: *mut (), resolve_alias: ResolveAlias) -> Self {
+    pub unsafe fn new(
+        resolver: *mut (),
+        resolver_log: &'a Log,
+        resolve_alias: ResolveAlias,
+    ) -> Self {
         Self {
             resolver,
+            resolver_log: Some(resolver_log),
             resolve_alias,
         }
     }
 
     fn resolve_alias(self, importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-        // SAFETY: the contract of `new`. The function of `WITHOUT_ALIASES` is safe.
-        unsafe { (self.resolve_alias)(self.resolver, importer_dir, glob) }
+        let log = self.resolver_log?;
+        // SAFETY: the contract of `new`.
+        unsafe { (self.resolve_alias)(self.resolver, log, importer_dir, glob) }
     }
 }
 
@@ -448,7 +456,7 @@ fn find_files(
 
 /// Kept out of `P` so this code isn't monomorphized for every parser configuration.
 struct Arguments<'a, 'log> {
-    log: &'log mut bun_ast::Log,
+    log: &'log bun_ast::Log,
     source: &'a bun_ast::Source<'a>,
     arena: &'a Arena,
 }
@@ -530,7 +538,7 @@ impl<'a> Arguments<'a, '_> {
         &mut self,
         &Literals { globs, options }: &Literals<'a>,
         loc: Loc,
-        host: ImportMetaGlobHost,
+        host: ImportMetaGlobHost<'_>,
         is_bundling: bool,
     ) -> Result<Expansion<'a>, Invalid<'a>> {
         // Vite's `?raw` and `?url` map to loaders, and the bundler can't resolve a path with a query.
@@ -956,7 +964,7 @@ pub(crate) fn is_object_keys_call(symbols: &[js_ast::Symbol], call: &E::Call) ->
     let object = &symbols[object.ref_.inner_index() as usize];
     dot.name == b"keys"
         && object.kind == js_ast::symbol::Kind::Unbound
-        && object.original_name.slice() == b"Object"
+        && object.original_name == b"Object"
 }
 
 fn dot(target: Expr, name: &[u8]) -> Expr {
@@ -984,7 +992,7 @@ fn then_export(arena: &Arena, import: Expr, parameter: js_ast::Ref, name: &[u8])
     )
 }
 
-impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
+impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
     pub(crate) fn depends_on_more_than_source(&self) -> bool {
         self.macro_call_count != 0
             || matches!(

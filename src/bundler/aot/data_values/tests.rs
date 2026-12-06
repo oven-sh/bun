@@ -166,9 +166,9 @@ fn big_int_expr(digits: &'static [u8]) -> Expr {
 fn reported_text(error: NotData) -> Vec<u8> {
     let mut log = Log::default();
     report_not_data(&mut log, b"/project/value.toml", "the value", error);
-    assert_eq!(log.errors, 1);
+    assert_eq!(log.errors.get(), 1);
     assert_eq!(log.msgs.len(), 1);
-    log.msgs[0].data.text.to_vec()
+    log.msgs.get_mut()[0].data.text.to_vec()
 }
 
 fn nesting_depth(mut value: &DataValue<'_>) -> usize {

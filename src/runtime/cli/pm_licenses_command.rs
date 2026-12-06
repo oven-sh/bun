@@ -202,7 +202,7 @@ impl PmLicensesCommand {
         let pkg_resolution = packages.items_resolution();
         let buf = lockfile.buffers.string_bytes.as_slice();
 
-        let mut log = Log::init();
+        let log = Log::init();
         let mut store = BunStore::init();
         let mut disk = DiskIndex { entries: None };
         let mut entries: Vec<Entry> = Vec::new();
@@ -230,7 +230,7 @@ impl PmLicensesCommand {
             let is_npm = resolution.tag == ResolutionTag::Npm;
 
             let mut info = if isolated {
-                store.read_info(top_level_dir, pkg_names[pkg_id], resolution, buf, &mut log)
+                store.read_info(top_level_dir, pkg_names[pkg_id], resolution, buf, &log)
             } else {
                 None
             };
@@ -238,8 +238,7 @@ impl PmLicensesCommand {
             let mut other_version: Option<PackageInfo> = None;
             if info.is_none() {
                 if let Some(location) = &locations[pkg_id] {
-                    info =
-                        read_package_info(&Path::from_parts(&[top_level_dir, location]), &mut log);
+                    info = read_package_info(&Path::from_parts(&[top_level_dir, location]), &log);
                 }
                 if is_npm {
                     other_version = info.take_if(|info| match &info.version {
@@ -250,16 +249,11 @@ impl PmLicensesCommand {
             }
 
             if info.is_none() && !isolated {
-                info = store.read_info(top_level_dir, pkg_names[pkg_id], resolution, buf, &mut log);
+                info = store.read_info(top_level_dir, pkg_names[pkg_id], resolution, buf, &log);
             }
 
             if info.is_none() && is_npm {
-                info = disk.take(
-                    top_level_dir,
-                    &mut log,
-                    pkg_names[pkg_id].slice(buf),
-                    &version,
-                );
+                info = disk.take(top_level_dir, &log, pkg_names[pkg_id].slice(buf), &version);
             }
 
             let (info, list) = match (info, other_version) {
@@ -378,7 +372,7 @@ fn tree_locations(lockfile: &Lockfile) -> Vec<Option<Box<[u8]>>> {
     out
 }
 
-fn read_package_info(dir: &[u8], log: &mut Log) -> Option<PackageInfo> {
+fn read_package_info(dir: &[u8], log: &Log) -> Option<PackageInfo> {
     let path = Path::from_parts(&[dir, b"package.json"]);
     let contents = File::read_from(Fd::cwd(), &path).ok()?;
     bun_ast::initialize_store_or_reset();
@@ -504,7 +498,7 @@ impl BunStore {
         pkg_name: bun_semver::String,
         resolution: &Resolution,
         buf: &[u8],
-        log: &mut Log,
+        log: &Log,
     ) -> Option<PackageInfo> {
         let entry = self.lookup(top_level_dir, pkg_name, resolution, buf)?;
         let dir = Path::from_parts(&[
@@ -566,7 +560,7 @@ impl DiskIndex {
     fn take(
         &mut self,
         top_level_dir: &[u8],
-        log: &mut Log,
+        log: &Log,
         name: &[u8],
         version: &[u8],
     ) -> Option<PackageInfo> {
@@ -582,7 +576,7 @@ impl DiskIndex {
     fn scan_node_modules(
         path: &mut Path,
         depth: usize,
-        log: &mut Log,
+        log: &Log,
         out: &mut StringHashMap<PackageInfo>,
     ) {
         for (name, kind) in list_dir(path) {
@@ -608,7 +602,7 @@ impl DiskIndex {
     fn scan_package(
         path: &mut Path,
         depth: usize,
-        log: &mut Log,
+        log: &Log,
         out: &mut StringHashMap<PackageInfo>,
     ) {
         if let Some(info) = read_package_info(path, log) {

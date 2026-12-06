@@ -1336,11 +1336,8 @@ unsafe extern "C" {
         x: &X509,
     ) -> c_int;
 
-    pub safe fn SSL_get_certificate(ssl: &mut SSL) -> Option<&X509>;
     /// `None` when the peer sent no certificate.
     safe fn SSL_get_peer_certificate(ssl: &SSL) -> Option<OwnedX509>;
-    /// Returns a BORROWED reference to the context's leaf certificate, or null.
-    pub fn SSL_CTX_get0_certificate(ctx: *const SSL_CTX) -> *mut X509;
 
     /// `abort()`s once the handshake has begun.
     pub safe fn SSL_set_session(ssl: &SSL, session: &SSL_SESSION) -> c_int;

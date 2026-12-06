@@ -11,8 +11,8 @@ use bun_paths::{MAX_PATH_BYTES, OSPath, OSPathChar, Path};
 use bun_sys::{E, Mode, S, Stat, Tag};
 use bun_threading::{Guarded, Mutex};
 use bun_zip::{
-    Archive, Checksum, Contents, Decode, Encryption, Entry, EntryKind, Kind, Limit, Modified,
-    Problem, Progress, Reader, Source, decode_name,
+    Archive, Checksum, Contents, Decode, Encryption, Entry, EntryKind, Modified, Problem, Progress,
+    Reader, Source, decode_name, method,
 };
 
 use crate::Failure;
@@ -30,23 +30,10 @@ pub struct ReadOptions<'a> {
     pub password: Option<SharedBytes>,
     /// For the names that the archive does not have in Unicode
     pub encoding: Option<Decode<'a>>,
-    /// Of the contents of all entries that are read
-    pub max_size: Option<u64>,
 }
 
-/// What it takes to get at the contents, on any thread
-struct Access {
-    password: Option<SharedBytes>,
-    limit: Limit,
-}
-
-impl Access {
-    fn reader(&self) -> Reader<'_> {
-        Reader::new(
-            self.password.as_ref().map(|it| (**it).as_ref()),
-            &self.limit,
-        )
-    }
+fn reader_with(password: Option<&SharedBytes>) -> Reader<'_> {
+    Reader::new(password.map(|it| (**it).as_ref()))
 }
 
 fn gathered<T>(items: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>> {
@@ -425,12 +412,12 @@ fn try_password(
     archive: &Archive,
     input: View<'_>,
     chosen: &[Chosen],
-    access: &Access,
+    password: Option<&SharedBytes>,
 ) -> Result<()> {
     let encrypted = chosen.iter().filter(|it| it.contents.encryption.is_some());
     // The traditional kind checks one byte.
     for entry in encrypted.take(3) {
-        let checked = access.reader().check_password(&input, &entry.contents);
+        let checked = reader_with(password).check_password(&input, &entry.contents);
         checked.map_err(|error| with_name(error, archive, entry.index))?;
         if let Some(Encryption::Aes { .. }) = entry.contents.encryption {
             break;
@@ -446,23 +433,13 @@ fn choose(
     archive: &mut Archive,
     input: View<'_>,
     filter: Option<Filter<'_>>,
-    options: ReadOptions<'_>,
+    options: &ReadOptions<'_>,
     pick: &mut dyn FnMut(&Entry<'_>, Vec<u8>) -> Result<Option<Target>>,
-) -> Result<(Vec<Chosen>, Vec<Target>, Access)> {
+) -> Result<(Vec<Chosen>, Vec<Target>)> {
     let encoding = options.encoding;
     if let Some(decode) = encoding {
         archive.decode_names(decode)?;
     }
-    let (limit, directory_len) = match options.max_size {
-        Some(max) => (Limit::new(max, Problem::ContentsOverLimit(max)), 0),
-        None => {
-            let max = most_contents_of(input.size());
-            (
-                Limit::new(max, Problem::ContentsTooLarge(max)),
-                DIRECTORY_LEN,
-            )
-        }
-    };
     let (mut picked, mut claims, mut total) = (Vec::new(), ByHash::default(), 0u64);
     let mut passed_over = Vec::new();
     let mut is_picked = DynamicBitSet::init_empty(archive.entry_count())?;
@@ -480,7 +457,7 @@ fn choose(
         }
         let directories = strings::count_char(&destination, b'/') as u64;
         if let Some(with) = pick(&entry, destination)? {
-            total += directories * directory_len;
+            total += directories * DIRECTORY_LEN;
             picked.try_reserve(1)?;
             picked.push((index, with));
             is_picked.set(index);
@@ -490,6 +467,7 @@ fn choose(
     claim_for_local_names(archive, encoding, &mut claims)?;
     settle_shared_paths(archive, claims, &mut is_picked, encoding)?;
 
+    let limit = most_contents_of(input.size());
     let mut chosen = Vec::new();
     chosen.try_reserve_exact(picked.len())?;
     for (index, with) in picked {
@@ -507,26 +485,28 @@ fn choose(
             with,
         });
     }
-    limit.take(total)?;
-    let password = options.password;
-    let access = Access { password, limit };
-    try_password(archive, input, &chosen, &access)?;
-    Ok((chosen, passed_over, access))
+    // DEFLATE keeps to the limit by itself, but leaves nothing of it for others then.
+    if !(chosen.iter()).all(|it| matches!(it.contents.method, method::STORE | method::DEFLATE)) {
+        chosen.iter_mut().for_each(|it| it.contents.size_step = 0);
+    }
+    if total > limit {
+        return Err(Problem::ContentsTooLarge(limit).into());
+    }
+    try_password(archive, input, &chosen, options.password.as_ref())?;
+    Ok((chosen, passed_over))
 }
 
 #[optimize(size)]
 fn with_name(error: Failure, archive: &Archive, index: usize) -> Failure {
     match (error, archive.entry(index)) {
-        (Failure::Zip(error), Some(entry)) if error.problem.kind() != Kind::ArchiveTooLarge => {
-            entry.error(error.problem).into()
-        }
+        (Failure::Zip(error), Some(entry)) => entry.error(error.problem).into(),
         (error, _) => error,
     }
 }
 
 struct Queue {
     input: Input,
-    access: Access,
+    password: Option<SharedBytes>,
     files: Vec<Chosen>,
     /// Of `files`. One thread takes all of it, in order.
     batches: Vec<Range<usize>>,
@@ -538,13 +518,13 @@ struct Queue {
 
 impl Queue {
     #[optimize(size)]
-    fn new(input: Input, access: Access, files: Vec<Chosen>) -> Result<Self> {
+    fn new(input: Input, password: Option<SharedBytes>, files: Vec<Chosen>) -> Result<Self> {
         const FULL_BATCH: u64 = 256 * 1024;
         /// What any file weighs, in bytes.
         const OVERHEAD: u64 = FULL_BATCH / 16;
         let (mut weighed, mut start, mut weight) = (Vec::new(), 0, 0);
         for (at, file) in files.iter().enumerate() {
-            weight = (OVERHEAD + file.contents.size).saturating_add(weight);
+            weight += OVERHEAD + file.contents.size;
             if (files.get(at + 1)).is_none_or(|next| {
                 weight >= FULL_BATCH && file.with.first_alike != next.with.first_alike
             }) {
@@ -559,13 +539,17 @@ impl Queue {
         })?;
         Ok(Self {
             input,
-            access,
+            password,
             files,
             batches: gathered(weighed.into_iter().map(|(_, batch)| batch))?,
             next_batch: AtomicUsize::new(0),
             first_failure: AtomicUsize::new(usize::MAX),
             failure: Guarded::init(None),
         })
+    }
+
+    fn reader(&self) -> Reader<'_> {
+        reader_with(self.password.as_ref())
     }
 
     fn helpers(&self) -> usize {
@@ -656,7 +640,7 @@ impl Extraction {
 impl Work for Extraction {
     #[optimize(size)]
     fn run(&self, shift: &Shift<'_>) {
-        let (mut reader, mut buffer) = (self.queue.access.reader(), Vec::new());
+        let (mut reader, mut buffer) = (self.queue.reader(), Vec::new());
         let mut path = OSPath::new();
         self.queue.work_off(shift, &mut |at| {
             let file = &self.queue.files[at];
@@ -869,7 +853,7 @@ pub fn extract(
     to_ms: Option<&dyn Fn(Modified) -> i64>,
     options: ReadOptions<'_>,
 ) -> Result<u32> {
-    let (mut archive, encoding) = (Archive::open(&input.view())?, options.encoding);
+    let mut archive = Archive::open(&input.view())?;
     let mut paths: Vec<OSPathChar> = Vec::new();
     let mut pick = |entry: &Entry<'_>, destination: Vec<u8>| {
         if destination.is_empty() {
@@ -890,8 +874,7 @@ pub fn extract(
         paths.extend_from_slice(&path);
         Ok(Some(Target::new(start..paths.len(), perm)))
     };
-    let (mut chosen, mut others, access) =
-        choose(&mut archive, input.view(), filter, options, &mut pick)?;
+    let (mut chosen, mut others) = choose(&mut archive, input.view(), filter, &options, &mut pick)?;
     if let Some(to_ms) = to_ms {
         for Chosen { index, with, .. } in &mut chosen {
             with.modified = archive.entry(*index).map(|it| to_ms(it.modified()));
@@ -915,8 +898,8 @@ pub fn extract(
     let file_count = chosen.partition_point(|it| it.kind == EntryKind::File);
     let mut path = OSPath::new();
 
-    let (mut symlinks, mut reader, mut target) =
-        (DeferredSymlinks::default(), access.reader(), Vec::new());
+    let (mut symlinks, mut target) = (DeferredSymlinks::default(), Vec::new());
+    let mut reader = reader_with(options.password.as_ref());
     let spellings = match cfg!(unix) && has_links {
         true => spellings_in(&archive)?,
         false => Vec::new(),
@@ -937,7 +920,7 @@ pub fn extract(
         let mut target = Cow::Borrowed(in_header.unwrap_or(&target));
         if entry.is_some_and(|it| it.header.lacks_encoding_of(&target)) {
             let may_be_utf8 = !archive.has_decoded_names();
-            match decode_target(&target, &spellings, encoding, may_be_utf8)? {
+            match decode_target(&target, &spellings, options.encoding, may_be_utf8)? {
                 Some(decoded) => target = decoded.into(),
                 None => continue,
             }
@@ -988,7 +971,7 @@ pub fn extract(
     }
     sort_by_key(&mut files, |file| (file.with.first_alike, file.index))?;
 
-    let queue = Queue::new(input, access, files)?;
+    let queue = Queue::new(input, options.password, files)?;
     let helpers = queue.helpers();
     let extraction = Extraction {
         queue,
@@ -1031,7 +1014,7 @@ struct Reading {
 impl Work for Reading {
     #[optimize(size)]
     fn run(&self, shift: &Shift<'_>) {
-        let (mut reader, input) = (self.queue.access.reader(), self.queue.input.view());
+        let (mut reader, input) = (self.queue.reader(), self.queue.input.view());
         self.queue.work_off(shift, &mut |at| {
             let (contents, mut data) = (self.queue.files[at].contents, Vec::new());
             reader.read_all(&input, contents, Checksum::Verify, &mut data)?;
@@ -1058,10 +1041,10 @@ pub fn read_files(
         names.push(destination);
         Ok(Some(Target::new(names.len() - 1..names.len(), None)))
     };
-    let (mut files, _, access) = choose(&mut archive, input.view(), filter, options, &mut pick)?;
+    let (mut files, _) = choose(&mut archive, input.view(), filter, &options, &mut pick)?;
     files.retain(|it| it.kind == EntryKind::File);
     let data = gathered(files.iter().map(|_| OnceLock::new()))?;
-    let queue = Queue::new(input, access, files)?;
+    let queue = Queue::new(input, options.password, files)?;
     let helpers = queue.helpers();
     let Reading { queue, data } = work_together(Reading { queue, data }, helpers);
     let (files, mut read) = (queue.finish(&archive)?, Vec::new());

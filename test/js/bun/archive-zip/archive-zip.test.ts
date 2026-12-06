@@ -198,35 +198,14 @@ describe.concurrent("an archive whose numbers are cut to 32 bits, as by macOS", 
   const compressed = Buffer.concat([...Array(257).fill(part), deflateRawSync("")]);
   const sum = 0x44af3ba2;
 
-  const cut = { name: "a", method: 8, size: zeros.length, crc32: sum, compressed };
-
-  test("keeps to the limit next to what compresses better than Deflate", async () => {
-    const nextTo = (size: number) => build([cut, ...["b", "c"].map(name => ({ name, method: 93, data: "x", size }))]);
-    const bytes = nextTo((nextTo(1).length * 1032 - 20 * MiB) / 2);
-    expect(await failure(new Bun.Archive(bytes).files())).toEqual({
-      code: "ERR_ZIP_ARCHIVE_TOO_LARGE",
-      message: `ZIP archive structure exceeds the allowed size: the entries add up to more than ${bytes.length * 1032} bytes, the most that is read from an archive of this size without the maxSize option`,
-    });
-  });
-
-  test("keeps to maxSize", async () => {
-    using dir = tempDir("zip-wrapped", {});
-    const maxSize = 20 * MiB;
-    expect(await failure(new Bun.Archive(build([cut]), { maxSize }).extract(String(dir)))).toEqual({
-      code: "ERR_ZIP_ARCHIVE_TOO_LARGE",
-      message: `ZIP archive structure exceeds the allowed size: the entries add up to more than the limit of ${maxSize} bytes`,
-    });
-    expect(listing(String(dir))).toEqual([]);
-  });
-
-  test("is not what has a size that is just wrong", async () => {
-    const size = 5 * MiB - 1;
-    const bytes = build([
-      { name: "a", method: 8, size, compressed: deflateRawSync(Buffer.alloc(size + 1), { level: 0 }) },
-    ]);
-    expect(await failure(new Bun.Archive(bytes, { maxSize: size + 1 }).files())).toEqual({
+  test("is taken at its word next to what compresses better than Deflate", async () => {
+    const entries = [
+      { name: "a", method: 8, size: zeros.length, crc32: sum, compressed },
+      { name: "b", method: 93 },
+    ];
+    expect(await failure(new Bun.Archive(build(entries)).files())).toEqual({
       code: "ERR_ZIP_ENTRY_CORRUPT",
-      message: `ZIP entry is corrupt: entry "a" inflates beyond its declared size of ${size} bytes`,
+      message: `ZIP entry is corrupt: entry "a" inflates beyond its declared size of ${zeros.length} bytes`,
     });
   });
 
@@ -2406,7 +2385,7 @@ describe.concurrent("an archive that cannot be read", () => {
     using dir = tempDir("zip-limit", {});
     const expected = {
       code: "ERR_ZIP_ARCHIVE_TOO_LARGE",
-      message: `ZIP archive structure exceeds the allowed size: the entries add up to more than ${limit} bytes, the most that is read from an archive of this size without the maxSize option`,
+      message: `ZIP archive structure exceeds the allowed size: the entries add up to more than ${limit} bytes, the most that is read from an archive of this size`,
     };
     expect(await failure(announcing(limit, 1).files())).toEqual(expected);
     expect(await failure(announcing(limit + 1).extract(String(dir)))).toEqual(expected);
@@ -3752,61 +3731,7 @@ describe.concurrent("the encoding option", () => {
 
   test("along with a password", async () => {
     const bytes = build([zipCrypto("a", { name: hex("93fa"), flags: 0, data: "a" })]);
-    expect(await texts(new Bun.Archive(bytes, { password: "a", encoding: "sjis", maxSize: 1 }))).toEqual({ "日": "a" });
-  });
-});
-
-describe.concurrent("the maxSize option", () => {
-  const tooLarge = (limit: number) => ({
-    code: "ERR_ZIP_ARCHIVE_TOO_LARGE",
-    message: `ZIP archive structure exceeds the allowed size: the entries add up to more than the limit of ${limit} bytes`,
-  });
-
-  test("raises the limit", async () => {
-    const size = 64 * MiB + 1;
-    const bytes = build([{ name: "zeros", method: 93, data: Buffer.alloc(size) }]);
-    for (const maxSize of [undefined, null]) {
-      const archive = new Bun.Archive(bytes, { maxSize } as Bun.ZipArchiveReadOptions);
-      expect(await failure(archive.files())).toMatchObject({ code: "ERR_ZIP_ARCHIVE_TOO_LARGE" });
-    }
-    expect(await failure(new Bun.Archive(bytes, { maxSize: size - 1 }).files())).toEqual(tooLarge(size - 1));
-    for (const maxSize of [size, 1e30, Infinity]) {
-      expect((await new Bun.Archive(bytes, { maxSize }).files()).get("zeros")!.size).toBe(size);
-    }
-    using dir = tempDir("zip-max-size", {});
-    expect(await new Bun.Archive(bytes, { maxSize: Infinity }).extract(String(dir))).toBe(1);
-    expect(lstatSync(join(String(dir), "zeros")).size).toBe(size);
-  });
-
-  test("lowers it, for the contents of what is selected", async () => {
-    using dir = tempDir("zip-max-size", {});
-    const out = join(String(dir), "out");
-    const bytes = build([
-      { name: "a/b/c", data: "123" },
-      { name: "d/" },
-      { name: "e", data: "45", method: 8 },
-      { name: "f" },
-    ]);
-    const archive = new Bun.Archive(bytes, { maxSize: 4 });
-    expect(await failure(archive.files())).toEqual(tooLarge(4));
-    expect(await failure(archive.extract(out))).toEqual(tooLarge(4));
-    expect(existsSync(out)).toBe(false);
-    for (const glob of ["a/**", "a/**", "e"]) expect((await archive.files(glob)).size).toBe(1);
-    expect(await new Bun.Archive(bytes, { maxSize: 5 }).extract(out)).toBe(4);
-    expect(await failure(new Bun.Archive(bytes, { maxSize: 0 }).files())).toEqual(tooLarge(0));
-    expect(await texts(new Bun.Archive(bytes, { maxSize: -0 }), "f")).toEqual({ f: "" });
-  });
-
-  test("sizes that add up to more than 64 bits have", async () => {
-    const extra = field(1, u64(Number.MAX_SAFE_INTEGER));
-    const bytes = build(Array(2049).fill({ name: "a", method: 93, data: "x", size: 0xffffffff, extra }));
-    const maxSize = Number.MAX_SAFE_INTEGER;
-    expect(await failure(new Bun.Archive(bytes, { maxSize }).files())).toEqual(tooLarge(maxSize));
-    using dir = tempDir("zip-max-size", {});
-    const archive = new Bun.Archive(bytes, { maxSize: Infinity });
-    for (const reading of [archive.files(), archive.extract(String(dir))].map(failure)) {
-      expect(await reading).toMatchObject({ code: "ERR_ZIP_ENTRY_CORRUPT" });
-    }
+    expect(await texts(new Bun.Archive(bytes, { password: "a", encoding: "sjis" }))).toEqual({ "日": "a" });
   });
 });
 
@@ -3846,11 +3771,7 @@ describe.concurrent("the options for reading", () => {
     });
   });
 
-  test.each([-1, 0.5, NaN, -Infinity, "1", 1n, true, {}])("maxSize: %p", maxSize => {
-    expect(construct({ maxSize })).toEqual(refused("maxSize option must be an integer of at least 0, or Infinity"));
-  });
-
-  describe.each([{ password: "" }, { encoding: "utf-8" }, { maxSize: 0 }] as const)("%p", option => {
+  describe.each([{ password: "" }, { encoding: "utf-8" }] as const)("%p", option => {
     const [name] = Object.keys(option);
     const expected = refused(`${name} option is only for reading an existing zip archive`);
 

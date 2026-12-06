@@ -1,7 +1,5 @@
 //! Decompresses an entry, to no more than its headers announce.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use bun_zlib::{Inflater, inflate};
 
 use crate::cipher::{CODE_LEN, Cipher};
@@ -25,28 +23,6 @@ pub struct Contents {
     pub offset: u64,
     /// What it adds to the compressed bytes is around them.
     pub encryption: Option<Encryption>,
-}
-
-/// How much the entries that are read can come to, all together.
-pub struct Limit {
-    left: AtomicU64,
-    otherwise: Problem,
-}
-
-impl Limit {
-    pub fn new(len: u64, otherwise: Problem) -> Self {
-        Self {
-            left: AtomicU64::new(len),
-            otherwise,
-        }
-    }
-
-    pub fn take(&self, len: u64) -> Result<(), Problem> {
-        // It says nothing about other memory.
-        let order = Ordering::Relaxed;
-        let taken = (self.left).try_update(order, order, |left| left.checked_sub(len));
-        taken.map(drop).map_err(|_| self.otherwise)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,7 +214,6 @@ pub struct Reader<'a> {
     ahead: ReadAhead,
     position: Option<Position>,
     password: Option<&'a [u8]>,
-    limit: Option<&'a Limit>,
 }
 
 impl Default for Reader<'_> {
@@ -252,17 +227,14 @@ impl Default for Reader<'_> {
             ahead: ReadAhead::default(),
             position: None,
             password: None,
-            limit: None,
         }
     }
 }
 
 impl<'a> Reader<'a> {
-    /// It takes from `limit` what is more than [`Contents::size`].
-    pub fn new(password: Option<&'a [u8]>, limit: &'a Limit) -> Self {
+    pub fn new(password: Option<&'a [u8]>) -> Self {
         Self {
             password,
-            limit: Some(limit),
             ..Self::default()
         }
     }
@@ -329,7 +301,6 @@ impl<'a> Reader<'a> {
         out: &mut Vec<u8>,
         max: usize,
     ) -> Result<Progress, S::Error> {
-        const MAX_OVER_LIMIT: usize = 1 << 20;
         let Some(mut position) = self.position.take() else {
             return Ok(Progress::Done);
         };
@@ -356,12 +327,9 @@ impl<'a> Reader<'a> {
                 }
                 room = room.min(out.capacity() - start - inflate::SPARE_CAPACITY + 1);
             }
-            if position.produced > position.contents.size {
-                room = room.min(MAX_OVER_LIMIT);
-            }
             let (used, has_ended) =
                 position.decode(&mut self.decoders, source, &mut self.ahead, out, room)?;
-            let progress = position.advance(used, out.split_at(start).1, has_ended, self.limit);
+            let progress = position.advance(used, out.split_at(start).1, has_ended);
             if progress.map_err(|it| position.error(it))? == Progress::Done {
                 self.ahead.authenticate(source, &position)?;
                 return Ok(Progress::Done);
@@ -460,19 +428,12 @@ impl Position {
         Ok((used, has_ended.map_err(|it| self.error(it))?))
     }
 
-    fn advance(
-        &mut self,
-        used: usize,
-        new: &[u8],
-        has_ended: bool,
-        limit: Option<&Limit>,
-    ) -> Result<Progress, Problem> {
+    fn advance(&mut self, used: usize, new: &[u8], has_ended: bool) -> Result<Progress, Problem> {
         let size = self.contents.size;
         let too_long = match self.codec {
             Codec::Zstd => Problem::DecompressesBeyond(size),
             _ => Problem::InflatesBeyond(size),
         };
-        let counted = self.produced.max(size);
         self.consumed += used as u64;
         self.produced += new.len() as u64;
         if self.produced > self.expected {
@@ -480,9 +441,6 @@ impl Position {
         }
         if self.produced > self.expected {
             return Err(too_long);
-        }
-        if let Some(limit) = limit.filter(|_| self.produced > counted) {
-            limit.take(self.produced - counted)?;
         }
         if self.checksum == Checksum::Verify {
             self.crc32 = bun_highway::crc32(self.crc32, new);

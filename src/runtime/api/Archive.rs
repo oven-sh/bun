@@ -427,7 +427,6 @@ impl Drop for Password {
 struct Reading {
     password: Option<SharedBytes>,
     encoding: Option<NameEncoding>,
-    max_size: Option<u64>,
 }
 
 impl Reading {
@@ -455,13 +454,6 @@ impl Reading {
                 (global.err(code, format_args!("Unsupported encoding label {label}"))).throw()
             })?);
         }
-        if let Some(max) = get("maxSize")? {
-            let is_valid = |&max: &f64| max >= 0.0 && max.floor() == max;
-            let max = (max.get_number().filter(is_valid)).ok_or_else(|| {
-                refuse("maxSize option must be an integer of at least 0, or Infinity")
-            })?;
-            reading.max_size = Some(max as u64);
-        }
         Ok(reading)
     }
 
@@ -470,7 +462,6 @@ impl Reading {
         let all = [
             ("password", self.password.is_some()),
             ("encoding", self.encoding.is_some()),
-            ("maxSize", self.max_size.is_some()),
         ];
         all.into_iter().find(|it| it.1).map(|it| it.0)
     }
@@ -490,7 +481,6 @@ impl Reading {
         run(zip::ReadOptions {
             password: self.password,
             encoding: decode.as_ref().map(|it| it as _),
-            max_size: self.max_size,
         })
     }
 }

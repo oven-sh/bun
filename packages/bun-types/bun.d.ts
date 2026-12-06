@@ -11085,15 +11085,14 @@ declare module "bun" {
   /**
    * Options for reading an existing zip archive with {@link Archive.files} and {@link Archive.extract}.
    *
-   * Both methods reject with `"ERR_INVALID_ARG_VALUE"` if you set `password`, `encoding` or `maxSize`
-   * and the data is a tarball.
+   * Both methods reject with `"ERR_INVALID_ARG_VALUE"` if you set `password` or `encoding` and the data
+   * is a tarball.
    *
    * @example
    * ```ts
    * const archive = new Bun.Archive(Bun.file("report.zip"), {
    *   password: process.env.ZIP_PASSWORD,
    *   encoding: "shift_jis",
-   *   maxSize: 1024 ** 3,
    * });
    * ```
    */
@@ -11124,15 +11123,6 @@ declare module "bun" {
      * By default, Bun takes each name in a path for UTF-8 if it is valid UTF-8, and for CP437 otherwise.
      */
     encoding?: ZipArchiveEncoding | undefined;
-    /**
-     * The most bytes that one call of `files()` or `extract()` decompresses. It counts the contents of the entries
-     * that the call selects. `Infinity` means no limit.
-     *
-     * The `code` of the error is `"ERR_ZIP_ARCHIVE_TOO_LARGE"`.
-     *
-     * By default, the limit is 1,032 times the size of the archive, and at least 64 MiB.
-     */
-    maxSize?: number | undefined;
   }
 
   /**
@@ -11269,7 +11259,7 @@ declare module "bun" {
      * Wrap an existing zip archive, with what it takes to read it.
      *
      * @param data - The zip archive
-     * @param options - The password, the encoding of paths, and the limit on what is decompressed
+     * @param options - The password and the encoding of paths
      *
      * @example
      * ```ts
@@ -11290,7 +11280,6 @@ declare module "bun" {
      *   - **Blob/TypedArray/ArrayBuffer**: Wraps existing archive data (tar, tar.gz or zip). `files()` and `extract()`
      *     reject when the entries they select from a zip archive, or the inner layers of a tarball that was gzipped
      *     more than once, decompress to more than 1,032 times its size. Up to 64 MiB are always read.
-     *     For a zip archive, {@link ZipArchiveReadOptions.maxSize} sets another limit.
      * @param options - Archive options, including format and compression settings
      *
      * @example

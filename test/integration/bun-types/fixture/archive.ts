@@ -34,15 +34,15 @@ new Bun.Archive({ "run.sh": { mode: 0o755 } });
 new Bun.Archive({ "run.sh": { data: "", mode: "755" } });
 
 new Bun.Archive(Bun.file("in.zip"), { password: "secret" });
-new Bun.Archive(new Uint8Array(), { format: "zip", password: new Uint8Array(), encoding: "shift_jis", maxSize: Infinity });
+new Bun.Archive(new Uint8Array(), { format: "zip", password: new Uint8Array(), encoding: "shift_jis" });
 new Bun.Archive(new ArrayBuffer(0), { password: new DataView(new ArrayBuffer(1)), encoding: "cp850" });
-new Bun.Archive(new Blob([]), { password: process.env.PASSWORD, encoding: undefined, maxSize: undefined });
+new Bun.Archive(new Blob([]), { password: process.env.PASSWORD, encoding: undefined });
 new Bun.Archive(new Blob([]), { encoding: "ibm437" } satisfies Bun.ZipArchiveReadOptions);
 new Bun.Archive(new Blob([]), process.env.PASSWORD ? { password: process.env.PASSWORD } : undefined);
 // @ts-expect-error
 new Bun.Archive(files, { format: "zip", password: "secret" });
 // @ts-expect-error
-new Bun.Archive(Bun.file("in.tar"), { format: "tar", maxSize: 1 });
+new Bun.Archive(Bun.file("in.tar"), { format: "tar", password: "secret" });
 // @ts-expect-error
 new Bun.Archive(Bun.file("in.tar"), { compress: "gzip", encoding: "gbk" });
 // @ts-expect-error
@@ -51,8 +51,6 @@ new Bun.Archive(Bun.file("in.zip"), { encoding: "utf-16le" });
 new Bun.Archive(Bun.file("in.zip"), { encoding: "cp1" });
 // @ts-expect-error
 new Bun.Archive(Bun.file("in.zip"), { password: 1234 });
-// @ts-expect-error
-new Bun.Archive(Bun.file("in.zip"), { maxSize: "1" });
 // @ts-expect-error
 Bun.Archive.write("out.zip", files, { password: "secret" });
 

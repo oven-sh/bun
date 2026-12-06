@@ -5,7 +5,7 @@ const bytes = Buffer.from(
 );
 for (const encoding of ["shift_jis", "cp850", "windows-1252", "utf-8"] as const) {
   try {
-    const files = await new Bun.Archive(bytes, { password: "password", encoding, maxSize: 6 }).files();
+    const files = await new Bun.Archive(bytes, { password: "password", encoding }).files();
     for (const [name, file] of files) console.log(encoding, name, await file.text());
   } catch (error: any) {
     console.log(encoding, error.code);

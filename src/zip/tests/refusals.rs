@@ -11,7 +11,7 @@ use bun_zlib::one_shot::Level;
 
 use crate::build::*;
 use crate::contents::{contents, each_method, on_any_cpu};
-use crate::encryption::{each_encrypted, no_limit, with_password};
+use crate::encryption::{each_encrypted, with_password};
 use crate::writer::{member, new_entry};
 
 thread_local! {
@@ -127,10 +127,10 @@ fn decompressing() {
 
 #[test]
 fn decrypting() {
-    let (text, limit) = (Random(1).text(20_000), no_limit());
+    let text = Random(1).text(20_000);
     for (bytes, contents) in each_encrypted(&text) {
         refuse_each_allocation(|| {
-            let mut reader = with_password(&limit);
+            let mut reader = with_password();
             let read = reader.read_all(&bytes[..], contents, Checksum::Verify, &mut Vec::new());
             read.map_err(|it| it.problem)
         });

@@ -32,7 +32,7 @@ pub use archive::{Archive, Entry};
 pub use cipher::Encryption;
 pub use code_page::CodePage;
 pub use compress::{Compression, Compressor, PART_LEN, Sum, ZstdStream, size_limit};
-pub use contents::{Checksum, Contents, Limit, Progress, Reader};
+pub use contents::{Checksum, Contents, Progress, Reader};
 pub use error::{Error, Kind, Problem, Result};
 pub use format::method;
 pub use header::{EntryKind, Header};

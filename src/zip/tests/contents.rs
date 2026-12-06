@@ -1,4 +1,4 @@
-use bun_zip::{Checksum, Contents, Limit, Problem, Progress, Reader, Source, ZstdStream, method};
+use bun_zip::{Checksum, Contents, Problem, Progress, Reader, Source, ZstdStream, method};
 use bun_zlib::Damage;
 use bun_zlib::deflate::Container;
 use bun_zlib::inflate::free_spare_memory;
@@ -366,57 +366,6 @@ fn size_that_has_lost_its_high_bits() {
             assert_eq!(read(expected, 1000, max), Err(truncated));
         });
     }
-}
-
-#[test]
-fn more_than_the_size_is_taken_from_what_all_share() {
-    let text = Random(1).text(2500);
-    let compressed = deflated(&text);
-    let cut = Contents {
-        size: 500,
-        size_step: 1000,
-        ..contents(method::DEFLATE, &compressed, &text)
-    };
-    let over = Problem::ContentsOverLimit(0);
-    for (left, expected) in [
-        (4000, [Ok(()), Ok(())]),
-        (3999, [Ok(()), Err(over)]),
-        (1999, [Err(over), Err(over)]),
-    ] {
-        let limit = Limit::new(left, over);
-        let results = [(); 2].map(|()| {
-            let mut reader = Reader::new(None, &limit);
-            let read = reader.read_all(&compressed[..], cut, Checksum::Verify, &mut Vec::new());
-            read.map_err(|it| it.problem)
-        });
-        assert_eq!(results, expected);
-    }
-
-    let (wrong, limit) = (Contents { size: 2499, ..cut }, Limit::new(1, over));
-    let mut reader = Reader::new(None, &limit);
-    let read = reader.read_all(&compressed[..], wrong, Checksum::Verify, &mut Vec::new());
-    assert_eq!(
-        read.map_err(|it| it.problem),
-        Err(Problem::InflatesBeyond(2499))
-    );
-}
-
-#[test]
-fn limit_is_not_passed_by_far() {
-    let text = Random(1).text(4 << 20);
-    let compressed = deflated(&text);
-    let cut = Contents {
-        size: 0,
-        size_step: text.len() as u64,
-        ..contents(method::DEFLATE, &compressed, &text)
-    };
-    let over = Problem::ContentsOverLimit(0);
-    let limit = Limit::new(1, over);
-    let (mut reader, mut out) = (Reader::new(None, &limit), Vec::new());
-    reader.start(cut, Checksum::Verify).unwrap();
-    let read = reader.read(&compressed[..], &mut out, usize::MAX);
-    assert_eq!(read.map_err(|it| it.problem), Err(over));
-    assert!(out.len() <= (1 << 20) + 1);
 }
 
 #[test]

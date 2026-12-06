@@ -112,11 +112,9 @@ pub enum Problem {
     #[error("the archive comment must not exceed 65535 bytes when encoded as UTF-8")]
     CommentTooLong,
     #[error(
-        "the entries add up to more than {0} bytes, the most that is read from an archive of this size without the maxSize option"
+        "the entries add up to more than {0} bytes, the most that is read from an archive of this size"
     )]
     ContentsTooLarge(u64),
-    #[error("the entries add up to more than the limit of {0} bytes")]
-    ContentsOverLimit(u64),
     #[error("the archive comment must not contain an end of central directory record or locator")]
     EndInComment,
 
@@ -194,9 +192,7 @@ impl Problem {
             Self::NameTooLong | Self::EntryCommentTooLong | Self::ExtraTooLong => {
                 Kind::EntryTooLarge
             }
-            Self::CommentTooLong | Self::ContentsTooLarge(_) | Self::ContentsOverLimit(_) => {
-                Kind::ArchiveTooLarge
-            }
+            Self::CommentTooLong | Self::ContentsTooLarge(_) => Kind::ArchiveTooLarge,
             Self::Alloc(_) => Kind::OutOfMemory,
         }
     }

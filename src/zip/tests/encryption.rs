@@ -2,7 +2,7 @@
 
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
-use bun_zip::{Checksum, Contents, Encryption, Kind, Limit, Problem, Reader, method};
+use bun_zip::{Checksum, Contents, Encryption, Kind, Problem, Reader, method};
 
 use crate::build::*;
 use crate::contents::{each_method, in_pieces};
@@ -210,18 +210,14 @@ pub(crate) fn each_encrypted(data: &[u8]) -> impl Iterator<Item = (Vec<u8>, Cont
         })
 }
 
-pub(crate) fn with_password(limit: &Limit) -> Reader<'_> {
-    Reader::new(Some(PASSWORD), limit)
-}
-
-pub(crate) fn no_limit() -> Limit {
-    Limit::new(u64::MAX, Problem::ContentsOverLimit(u64::MAX))
+pub(crate) fn with_password() -> Reader<'static> {
+    Reader::new(Some(PASSWORD))
 }
 
 #[test]
 fn in_pieces_of_any_length() {
-    let (text, limit) = (Random(1).text(9000), no_limit());
-    let mut reader = with_password(&limit);
+    let text = Random(1).text(9000);
+    let mut reader = with_password();
     for len in [0, 1, 15, 16, 17, 32, 511, 512, 513, 601, text.len()] {
         for (bytes, contents) in each_encrypted(&text[..len]) {
             let file = Sparse::<601>::of(&bytes);
@@ -241,7 +237,7 @@ fn key_of_another_length() {
         encryption: Some(Encryption::Aes { key_len, has_crc32 }),
         ..contents
     };
-    let checked = with_password(&no_limit()).check_password(&bytes[..], &other);
+    let checked = with_password().check_password(&bytes[..], &other);
     assert_eq!(
         checked.map_err(|it| it.problem),
         Err(Problem::UnknownEncryption)
@@ -250,8 +246,7 @@ fn key_of_another_length() {
 
 #[test]
 fn what_is_behind_the_stream_is_authenticated() {
-    let limit = no_limit();
-    let mut reader = with_password(&limit);
+    let mut reader = with_password();
     // Somewhere here, the stream ends where a read does.
     for len in 580..620 {
         let data = Random(1).text(len);
@@ -271,8 +266,8 @@ fn what_is_behind_the_stream_is_authenticated() {
 
 #[test]
 fn any_change_shows() {
-    let (text, limit) = (Random(1).text(100), no_limit());
-    let mut reader = with_password(&limit);
+    let text = Random(1).text(100);
+    let mut reader = with_password();
     for (bytes, contents) in each_encrypted(&text) {
         let start = 30 + 1 + usize::from(bytes[28]);
         let end = bytes.len() - 22 - 46 - 1 - usize::from(bytes[28]);
@@ -298,8 +293,8 @@ fn any_change_shows() {
 
 #[test]
 fn next_to_what_is_not_encrypted() {
-    let (text, limit) = (Random(1).text(2000), no_limit());
-    let mut reader = with_password(&limit);
+    let text = Random(1).text(2000);
+    let mut reader = with_password();
     for (method, compressed) in each_method(&text) {
         for encrypt in EACH_KIND {
             let (bytes, contents) = opened(encrypt(plain(method, &compressed, &text)));
@@ -315,10 +310,9 @@ fn next_to_what_is_not_encrypted() {
 
 #[test]
 fn another_password_or_none() {
-    let limit = no_limit();
     for (bytes, contents) in each_encrypted(b"data") {
         let with = |password| {
-            let mut reader = Reader::new(password, &limit);
+            let mut reader = Reader::new(password);
             let checked = reader.check_password(&bytes[..], &contents);
             let read = in_pieces(&mut reader, &bytes[..], contents, 10);
             [checked, read.map(drop)].map(|it| it.map_err(|it| it.problem))
@@ -331,14 +325,14 @@ fn another_password_or_none() {
 
 #[test]
 fn failure_to_read() {
-    let (text, limit) = (Random(1).text(2000), no_limit());
+    let text = Random(1).text(2000);
     for (bytes, contents) in each_encrypted(&text) {
         for lasts_for in 0.. {
             let file = Sparse::<601> {
                 lasts_for,
                 ..Sparse::of(&bytes)
             };
-            match in_pieces(&mut with_password(&limit), &file, contents, 700) {
+            match in_pieces(&mut with_password(), &file, contents, 700) {
                 Ok(read) => {
                     assert!(read == text && lasts_for >= 2);
                     break;

@@ -7664,8 +7664,10 @@ describe("css tests", () => {
     minify_test(".foo { color-scheme: only light; }", ".foo{color-scheme:light only}");
     minify_test(".foo { color-scheme: only dark; }", ".foo{color-scheme:dark only}");
     minify_test(".foo { color-scheme: dark light only; }", ".foo{color-scheme:dark light only}");
-    minify_test(".foo { color-scheme: foo bar light; }", ".foo{color-scheme:light}");
-    minify_test(".foo { color-scheme: only foo dark bar; }", ".foo{color-scheme:dark only}");
+    minify_test(".foo { color-scheme: foo bar light; }", ".foo{color-scheme:foo bar light}");
+    minify_test(".foo { color-scheme: only foo dark bar; }", ".foo{color-scheme:only foo dark bar}");
+    minify_test(".foo { color-scheme: dark foo; }", ".foo{color-scheme:dark foo}");
+    minify_test(".foo { color-scheme: normal dark; }", ".foo{color-scheme:normal dark}");
     prefix_test(
       ".foo { color-scheme: dark; }",
       `.foo {
@@ -8830,10 +8832,12 @@ describe("color-mix()", () => {
       mix_test("", "none", "none", "none");
     });
 
-    describe("specified hue mixes the angles as written", () => {
+    // Only Gecko still takes `specified hue`. It constrains a hue when it parses it.
+    describe("specified hue makes no fixup", () => {
       mix_test("specified hue", "160", "350", "255");
-      mix_test("specified hue", "-200", "350", "75");
-      mix_test("specified hue", "380", "10", "195");
+      mix_test("specified hue", "-200", "350", "255");
+      mix_test("specified hue", "380", "10", "15");
+      mix_test("specified hue", ".123456", ".123456", ".123456");
     });
   });
 
@@ -10487,11 +10491,24 @@ describe("color-scheme keywords in any letter case", () => {
   );
 });
 
-// `only` on its own is invalid, so a browser would drop the declaration.
-describe("color-scheme: only without a scheme we know is kept as written", () => {
-  describe.each(["only foo", "foo only", "ONLY foo", "foo ONLY", "only"])("%s", value => {
+describe("color-scheme with a scheme we do not know is kept as written", () => {
+  describe.each([
+    "foo light",
+    "foo Light",
+    "light foo",
+    "DARK foo",
+    "light foo dark",
+    "light foo only",
+    "only light foo",
+    "only foo",
+    "foo only",
+    "ONLY foo",
+    "foo ONLY",
+    "only",
+  ])("%s", value => {
     minify_test(`a{color-scheme:${value}}`, `a{color-scheme:${value}}`);
   });
+  prefix_test("a{color-scheme:foo dark}", "a{color-scheme:foo dark;}", { chrome: 90 << 16 });
 });
 
 describe("scrollbar pseudo-classes", () => {

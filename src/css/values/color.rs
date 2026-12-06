@@ -2398,12 +2398,7 @@ fn constrain_hue(hue: &mut f32) -> f32 {
 impl HueInterpolationMethod {
     fn interpolate(self, a: &mut f32, b: &mut f32) {
         // https://drafts.csswg.org/css-color/#hue-interpolation
-        let error = if self == HueInterpolationMethod::Specified {
-            0.0
-        } else {
-            constrain_hue(a).max(constrain_hue(b))
-        };
-
+        let error = constrain_hue(a).max(constrain_hue(b));
         let mut delta = *b - *a;
         // Each fixup changes direction at a multiple of 180, and 10.1 and 370.1 are one hue.
         let nearest_half_turn = (delta / 180.0).round() * 180.0;

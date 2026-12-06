@@ -688,7 +688,9 @@ impl Emitter<'_> {
             WORD => {
                 let word = Self::fill(d.imm as u32, d.x, &mut all.iter());
                 self.put(word);
-                if d.imm >> 32 != 0 {
+                if matches!(word & 0x3f00_0000 ^ SETS_FLAGS, ADD_REG | ADD_IMM) {
+                    self.flags = Flags::default();
+                } else if d.imm >> 32 != 0 {
                     self.put(Self::fill(
                         (d.imm >> 32) as u32,
                         d.of,

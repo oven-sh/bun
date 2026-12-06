@@ -22,7 +22,7 @@ static inline u8 in_byte(int x) { if ((unsigned)x > 255) { if (x < 0) return 0; 
 static inline i16 clip16(int x) { return (x + 0x8000u) & ~0xffff ? (x >> 31) ^ 0x7fff : x; }
 static const u16 table[256] = { 3, 1, 4, 1, 5, 9, 2, 6, [100] = 53589, [200] = 7932, [255] = 65535 };
 static const u8 zigzag[16] = { 0, 1, 5, 6, 2, 4, 7, 12, 3, 8, 11, 13, 9, 10, 14, 15 };
-typedef struct { f64 a, b; } halves; typedef u64 two __attribute__((vector_size(16)));
+typedef unsigned __int128 u128; typedef struct { f64 a, b; } halves; typedef u64 two __attribute__((vector_size(16)));
 NOINLINE static halves halves_of(f64 x) { return (halves){ x / 2, x / 4 }; }
 NOINLINE static void scale_three(f32 *to, const f32 *v) { f32 x = v[0] * .5f, y = v[1] * .25f, z = v[2] * 3, w = v[3]; to[0] = x; to[1] = y; to[2] = z; to[3] = w; }
 NOINLINE static void add_three(f32 *to, const f32 *v, const f32 *u) { f32 x = v[0] + u[0], y = v[1] + u[1], z = v[2] + u[2], w = v[3]; to[0] = x; to[1] = y; to[2] = z; to[3] = w; }
@@ -113,6 +113,13 @@ NOINLINE static f64 keep_halves(f64 x, f64 y, f64 w, f64 by) { by += 3; kept[0] 
   X(sign_of_least, u8, i64, u8, 0, EACH { i64 v = a[i], t = v >> 63; d[i] = (u64)t > 255 ? ~v >> 62 : t; } return 0;) \
   X(until_told, u8, u8, u8, 0, if (n < 2) return 0; u32 s = 0; int i = 0; limit = n - 1; do { s += a[i] * a[i + 1]; i++; } while (is_below(i)); return s;) \
   ROW(bytes_are_address, u8, 4, u8 at[4] = { 5, a[1] & 1 }; return put_at_bytes(at);) \
+  ROW(carry_products, u64, 4, u128 s = (u128)a[0] * b[0] + (u128)a[1] * b[1] + (u128)a[2] * b[2] - (u128)a[3] * b[3]; s += s >> 44; d[0] = s; d[1] = s >> 64; return 0;) \
+  ROW(carry_numbers, u64, 4, u64 top = k & 1 ? ~0xffull : 0, p = (a[0] | top) + 128, q = (a[1] | top | 0xfe) + 1, r = a[2] - 1; d[0] = b[0] + (p < 128); d[1] = b[1] + b[2] + (q == 0); d[2] = b[3] - (r < a[2]); return p ^ q ^ r;) \
+  ROW(carry_borrows, u32, 4, u32 p = a[0] - b[0], q = a[1] - b[1] - (a[0] < b[0]), r = a[2] - b[2], s = a[3] + b[3] + (a[2] < b[2]); d[0] = p; d[1] = q; d[2] = r; return s;) \
+  ROW(carry_three_words, u64, 4, u64 x = b[3] - (a[1] < b[1]), y = a[1] - b[1] - (a[0] < b[0]), z = a[0] - b[0], w = 0 - (u64)(a[2] < b[2]) + (a[2] - b[2]); d[0] = x; d[1] = y; d[2] = z; return w;) \
+  ROW(carry_crossed, u64, 4, u64 p = a[0] + b[0], q = a[1] + b[1]; d[0] = q + b[2] + (p < b[0]); d[1] = p + b[3] + (q < b[1]); return 0;) \
+  ROW(carry_behind_store, u64, 4, u64 p = a[0] + b[0], c = p < b[0]; d[1] = p; return a[1] + b[1] + c;) \
+  X(carry_limbs, u64, u64, u64, 1, u64 c = 0; EACH { u128 s = (u128)a[i] + b[i] + c; d[i] = s; c = s >> 64; } return c;) \
   ROW(bytes_little, u8, 4, return a[0] | a[1] << 8 | a[2] << 16 | (u32)a[3] << 24;) ROW(bytes_big, u8, 4, return (u32)a[0] << 24 | a[1] << 16 | a[2] << 8 | a[3];) \
   ROW(bytes_three, u8, 3, return a[0] | a[1] << 8 | a[2] << 16;) ROW(bytes_signed, u8, 2, return (i16)(a[0] << 8 | a[1]);) ROW(bytes_shifted, u8, 2, return (u64)a[0] << 20 | (u64)a[1] << 28 | b[0];) \
   ROW(bytes_big64, u8, 8, u64 x = 0; for (int i = 0; i < 8; i++) x = x << 8 | a[i]; return x;) ROW(bytes_little64, u8, 8, u64 x = 0; for (int i = 0; i < 8; i++) x += (u64)a[i] << 8 * i; return x;) \

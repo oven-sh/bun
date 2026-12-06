@@ -339,11 +339,7 @@ fn test_of_floats(s: &S<'_>, d: &Inst, b: B) -> Test {
 /// A comparison that leaves its result, or the opposite, in the carry.
 fn carry(s: &S<'_>, v: V, b: B) -> Option<Test> {
     let f = s.f;
-    let c = if f.at(v).op == ZEXT && f.uses[v] == 1 {
-        f.at(v).a
-    } else {
-        v
-    };
+    let c = f.without_widening(v);
     let d = f.at(c);
     if d.op != CMP
         || f.uses[c] != 1
@@ -371,6 +367,39 @@ fn carry(s: &S<'_>, v: V, b: B) -> Option<Test> {
         (C_EQ | C_NE, Some(0)) if f.at(d.a).op != AND => test(BELOW + d.x, d.a, Last::Number(1)),
         _ => None,
     }
+}
+
+fn operands_of_carried(s: &S<'_>, it: Carried) -> [(V, Last); 2] {
+    let of = |v: V| match alu(s, s.f.at(v), s.at) {
+        Form::Alu(_, a, last) => (a, last),
+        _ => unreachable!(),
+    };
+    let high = match it.includes_rest {
+        true => of(it.rest),
+        false => (it.rest, Last::Number(0)),
+    };
+    [of(it.low), high]
+}
+fn with_carry(s: &mut S<'_>, it: Carried) {
+    let operands = operands_of_carried(s, it);
+    for ((a, last), v) in operands.into_iter().zip([it.low, it.high]) {
+        let (ty, adds) = (s.f.ty(v), s.f.at(v).op == ADD);
+        let code = match (v == it.low, adds) {
+            (true, true) => 0,
+            (true, false) => 5,
+            (false, true) => 2,
+            (false, false) => 3,
+        };
+        let commutes = (adds && matches!(last, Last::Register(_))) as u8 * COMMUTES;
+        let in_place = !matches!(last, Last::Memory(_)) as u8 * IN_PLACE;
+        let (r, apart) = (s.result(v), !adds as u8 * APART);
+        let mut draft = Draft::new(ALU, ty, code, 0);
+        draft.d.form = (v == it.low) as u8 * SETS_CARRY;
+        let draft = draft.with(operand(r, DEF | TIED | commutes | in_place, ty));
+        let draft = draft.reads(s, a, OR_MEMORY);
+        draft.last(s, last, OR_MEMORY | apart).add_with(s, apart);
+    }
+    s.note_carried(it);
 }
 
 fn form_of(s: &S<'_>, v: V, b: B) -> Form {
@@ -1566,6 +1595,12 @@ impl Select for X64 {
         let (f, d) = (s.f, *s.f.at(v));
         if s.is_fused(v) {
             return;
+        } else if let Some(it) = s.carried_now(v) {
+            for (a, last) in operands_of_carried(s, it) {
+                out.push(a);
+                needs_last(s, last, b, out);
+            }
+            return;
         }
         match form_of(s, v, b) {
             Form::SameAs(a) => out.push(a),
@@ -1752,7 +1787,44 @@ impl Select for X64 {
         draft.add(s);
     }
 
+    fn as_carried(s: &S<'_>, high: V) -> Option<Carried> {
+        let f = s.f;
+        if !matches!(f.at(high).op, ADD | SUB) {
+            return None;
+        }
+        let Form::Carry(code, rest @ 1.., 0, test) = form_of(s, high, s.at) else {
+            return None;
+        };
+        let Last::Register(first) = test.first else {
+            return None;
+        };
+        let d = f.at(first);
+        let low = match test.last {
+            Last::Register(it) if d.op == ADD && (it == d.a || it == d.b) => first,
+            Last::Number(c) if d.op == ADD && small(s, d.b) == Some(c) => first,
+            Last::Register(it) => [0, EXACT]
+                .into_iter()
+                .find_map(|fl| f.interned(&Inst::new(SUB, d.ty, 0, first, it, 0).with(fl)))?,
+            _ => return None,
+        };
+        let op = if code == 2 { ADD } else { SUB };
+        let carry = f.at(high).a + f.at(high).b - rest;
+        (s.is_due(low) && !s.is_fused(low) && !s.is_fused(rest)).then_some(Carried {
+            low,
+            high,
+            rest,
+            includes_rest: f.at(rest).op == op
+                && f.uses[rest] == 1
+                && s.is_due(rest)
+                && matches!(form_of(s, rest, s.at), Form::Alu(..)),
+            carry: [carry, f.without_widening(carry)],
+        })
+    }
+
     fn emit(s: &mut S<'_>, v: V) {
+        if let Some(it) = s.carried_now(v) {
+            return with_carry(s, it);
+        }
         let d = *s.f.at(v);
         let ty = d.ty;
         let form = form_of(s, v, s.at);

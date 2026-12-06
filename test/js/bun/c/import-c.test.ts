@@ -1420,6 +1420,21 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
         }
         return found;
       }`,
+    "carry.c": `
+      __attribute__((noinline)) unsigned __int128 add(unsigned __int128 a, unsigned __int128 b) { return a + b; }
+      __attribute__((noinline)) unsigned __int128 subtract(unsigned __int128 a, unsigned __int128 b) { return a - b; }
+      static int has(const void *function, int subtracts) {
+        for (int i = 0; i < 20; i++) {
+      #ifdef __aarch64__
+          if ((((const unsigned *)function)[i / 8] & 0xffe0fc00) == (subtracts ? 0xda000000 : 0x9a000000)) return 1; // sbc x, adc x
+      #else
+          const unsigned char *at = (const unsigned char *)function + i;
+          if ((at[0] & 0xf8) == 0x48 && (at[1] | 2) == (subtracts ? 0x1b : 0x13)) return 1; // sbb r64, adc r64
+      #endif
+        }
+        return 0;
+      }
+      int main(void) { return has(add, 0) + 2 * has(subtract, 1); }`,
     "as-left.c": asLeftByParent,
     "address-in-code.c": `void f(void) {}\n__asm__(".text\\n.quad ${isMacOS ? "_" : ""}f");`,
     "unused.c": `void nowhere(void);\nstatic void unused(void) { nowhere(); }\nint main(void) {}`,
@@ -1620,6 +1635,13 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
 
   test("operations on neighbours are done at once", async () => {
     expect(await build([bunExe(), "out/rows.js"], "--target=bun", "rows.c", "--outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 3,
+    });
+  });
+
+  test("additions and subtractions hand on their carry", async () => {
+    expect(await build([bunExe(), "out/carry.js"], "--target=bun", "carry.c", "--outdir=out")).toMatchObject({
       stderr: "",
       exitCode: 3,
     });

@@ -589,6 +589,42 @@ fn is_product(s: &S<'_>, v: V) -> bool {
             .constant(d.b)
             .is_none_or(|c| times(d.ty, d.a, c).is_none())
 }
+/// The other operand, and two numbers without sign of which it matters whether the first is less.
+fn as_sum_with_carry(s: &S<'_>, d: &Inst) -> Option<(V, [V; 2])> {
+    let f = s.f;
+    let ways = [(d.a, d.b), (d.b, d.a)].into_iter();
+    let mut ways = ways.take((d.op == ADD) as usize * 2 + (d.op == SUB) as usize);
+    ways.find_map(|(rest, carry)| {
+        let test = f.without_widening(carry);
+        let d = f.at(test);
+        match d.x {
+            _ if d.op != CMP || f.uses[test] != 1 || f.ty(d.a) > I64 => None,
+            C_B => Some((rest, [d.a, d.b])),
+            C_A => Some((rest, [d.b, d.a])),
+            _ => None,
+        }
+    })
+}
+fn words_of_carried(s: &S<'_>, it: Carried) -> [Word; 2] {
+    let (low, high, rest) = (s.f.at(it.low), s.f.at(it.high), s.f.at(it.rest));
+    let [first, second] = match low.op {
+        ADD => [ADD_REG, ADC],
+        _ => [SUB_REG, SBC],
+    };
+    let second = match it.includes_rest {
+        true => word(wide(high.ty) | second, rest.a, rest.b),
+        false => word(wide(high.ty) | second | 31 << 16, it.rest, 0),
+    };
+    let first = match s.f.constant(low.b) {
+        Some(c @ 1..0x1000) if low.op == ADD => word(
+            wide(low.ty) | ADD_IMM | SETS_FLAGS | (c as u32) << 10,
+            low.a,
+            0,
+        ),
+        _ => word(wide(low.ty) | first | SETS_FLAGS, low.a, low.b),
+    };
+    [first, second].map(|it| with_zeros(s, it))
+}
 fn sum(s: &S<'_>, v: V, d: &Inst) -> Form {
     let (f, ty, subtracts) = (s.f, d.ty, d.op == SUB);
     if let (Some(c), ADD) = (f.constant(d.b), d.op) {
@@ -1433,6 +1469,9 @@ impl Select for Arm64 {
         let (f, d) = (s.f, *s.f.at(v));
         match form_of(s, v) {
             _ if s.is_fused(v) => {}
+            _ if let Some(it) = s.carried_now(v) => {
+                (words_of_carried(s, it).iter()).for_each(|it| needs_word(it, out));
+            }
             Form::SameAs(a) => out.push(a),
             Form::Word(it) | Form::Twice(it, ..) => needs_word(&it, out),
             Form::Change(first, it) => {
@@ -1502,7 +1541,42 @@ impl Select for Arm64 {
         draft.add(s);
     }
 
+    fn as_carried(s: &S<'_>, high: V) -> Option<Carried> {
+        let (f, d) = (s.f, s.f.at(high));
+        if !matches!(d.op, ADD | SUB) || d.ty > I64 {
+            return None;
+        }
+        let (rest, [less, more]) = as_sum_with_carry(s, d)?;
+        let (it, carry) = (f.at(less), d.a + d.b - rest);
+        let low = match d.op {
+            ADD => (it.op == ADD && (more == it.a || more == it.b)).then_some(less)?,
+            _ => [0, EXACT]
+                .into_iter()
+                .find_map(|fl| f.interned(&Inst::new(SUB, it.ty, 0, less, more, 0).with(fl)))?,
+        };
+        let is_plain = |it: Word| it.bits & !WIDE == if d.op == ADD { ADD_REG } else { SUB_REG };
+        (s.is_due(low) && !s.is_fused(low) && !s.is_fused(rest)).then(|| Carried {
+            low,
+            high,
+            rest,
+            includes_rest: f.at(rest).op == d.op
+                && f.uses[rest] == 1
+                && s.is_due(rest)
+                && as_sum_with_carry(s, f.at(rest)).is_none()
+                && matches!(form_of(s, rest), Form::Word(it) if is_plain(it)),
+            carry: [carry, f.without_widening(carry)],
+        })
+    }
+
     fn emit(s: &mut S<'_>, v: V) {
+        if let Some(it) = s.carried_now(v) {
+            for (word, v) in words_of_carried(s, it).iter().zip([it.low, it.high]) {
+                let (ty, r) = (s.f.ty(v), s.result(v));
+                let draft = Draft::new(WORD, ty, D, 0).with(operand(r, DEF, ty));
+                draft.word(s, word, 0).add(s);
+            }
+            return s.note_carried(it);
+        }
         let d = *s.f.at(v);
         let (ty, form) = (d.ty, form_of(s, v));
         let start = |s: &mut S<'_>, op: u8, how: u8| {

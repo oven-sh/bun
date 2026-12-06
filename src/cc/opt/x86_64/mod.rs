@@ -40,6 +40,8 @@ const FIRST_IS_MEMORY: u8 = 4;
 /// Of a call.
 const THROUGH_WORD_WITH_CODE: u8 = 8;
 const CLEARS_UPPER_HALVES: u8 = 16;
+/// Of an addition or subtraction: the next one takes the carry.
+const SETS_CARRY: u8 = 8;
 /// Of a branch: if the first register that it looks at has the number, it has it in all 64 bits.
 const TELLS_ALL: u8 = 32;
 /// Of a division: both numbers may well be small.

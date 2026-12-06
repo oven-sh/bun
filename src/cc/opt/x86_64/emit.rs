@@ -67,6 +67,8 @@ struct Emitter<'a> {
     /// The last instruction that may become one with a jump.
     may_be_joined: [u32; 2],
     flags: Flags,
+    /// The next addition or subtraction takes it.
+    has_carry: bool,
     known: Option<Holds>,
     /// The registers of the x87 that may hold something.
     occupied: u64,
@@ -190,7 +192,9 @@ impl Emitter<'_> {
             I16 | U16 if !fits_byte(v as i16 as i64) => self.rm_number(P66 | 0x81, code, to, v, 2),
             I16 | U16 => self.rm_number(P66 | 0x83, code, to, v, 1),
             _ if fits_byte(v) => self.rm_number(wide(mt) | 0x83, code, to, v, 1),
-            _ if code == 0 && v == 128 => self.rm_number(wide(mt) | 0x83, 5, to, -128, 1),
+            _ if code == 0 && v == 128 && !self.has_carry => {
+                self.rm_number(wide(mt) | 0x83, 5, to, -128, 1)
+            }
             _ if to == Rm::Register(RAX) => {
                 self.bytes(&[0x48][..(mt == I64) as usize]);
                 self.out.push(code << 3 | 5);
@@ -296,7 +300,7 @@ impl Emitter<'_> {
 
     fn set_number(&mut self, ty: u8, r: u8, v: i64, keeps_flags: bool) {
         let v = if ty == I32 { v as u32 as i64 } else { v };
-        if v == 0 && !keeps_flags {
+        if v == 0 && !keeps_flags && !self.has_carry {
             self.flags = Flags::Unknown;
             self.rm(0x31, r, Rm::Register(r));
         } else if v as u32 as i64 == v {
@@ -689,7 +693,9 @@ impl Emitter<'_> {
         let all = self.code.operands_of(d);
         let (to, a, last, ty) = (self.place(all[0].r), all[1].r, self.last(d, 2), d.ty);
         let r = all[0].r as u8;
-        let is_elsewhere = a < IN_SLOT && a != all[0].r;
+        let sets_carry = d.form & SETS_CARRY != 0;
+        self.has_carry |= sets_carry;
+        let is_elsewhere = a < IN_SLOT && a != all[0].r && !sets_carry;
         match last {
             Err(c) if d.x == 0 && is_elsewhere => {
                 self.writes(to);
@@ -710,7 +716,7 @@ impl Emitter<'_> {
                 }
                 let is_narrow = d.x == 4 && c >= 0 && matches!(to, Rm::Register(_));
                 match (d.x, c) {
-                    (0, 1 | -1) => {
+                    (0, 1 | -1) if !sets_carry => {
                         let start = self.here();
                         self.rm(wide(ty) | 0xff, (c < 0) as u8, to);
                         self.may_be_joined = [start, self.here()];
@@ -723,11 +729,12 @@ impl Emitter<'_> {
                 self.alu(0, ty, to, self.place(a));
             }
             Ok(last) => {
-                let last = self.tie(d, last, d.x != 5);
+                let last = self.tie(d, last, !matches!(d.x, 3 | 5));
                 self.alu(d.x, ty, to, last);
             }
         }
         self.flags = Flags::Result(to, ty, matches!(d.x, 1 | 4 | 6));
+        self.has_carry = sets_carry;
     }
     fn set_if(&mut self, d: &MInst) {
         let r = self.code.operands_of(d)[0].r as u8;
@@ -1687,6 +1694,7 @@ pub(in crate::opt) fn emit(
         transfers: Vec::new(),
         may_be_joined: [0; 2],
         flags: Flags::Unknown,
+        has_carry: false,
         known: None,
         occupied: 0,
         popped: [NONE; 2],

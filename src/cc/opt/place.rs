@@ -13,10 +13,53 @@ pub(super) trait Select {
     /// Of a load that floats and is used once.
     fn can_be_fused(s: &Selector<'_>, load: V) -> bool;
     fn emit(s: &mut Selector<'_>, v: V);
+    /// Of a value that is due.
+    fn as_carried(s: &Selector<'_>, v: V) -> Option<Carried>;
     /// Takes the arguments from their registers.
     fn enter(s: &mut Selector<'_>);
     /// It is as cheap to compute as to copy.
     fn is_trivial(s: &Selector<'_>, v: V) -> bool;
+}
+
+/// An addition or subtraction, and what takes its carry right behind it.
+#[derive(Copy, Clone)]
+pub(super) struct Carried {
+    pub(super) low: V,
+    pub(super) high: V,
+    /// To which the carry is added.
+    pub(super) rest: V,
+    /// That is computed in the same step.
+    pub(super) includes_rest: bool,
+    /// The carry as a number, and the comparison that gives it.
+    pub(super) carry: [V; 2],
+}
+
+impl Func {
+    /// If it is of no use to anything else.
+    pub(super) fn without_widening(&self, v: V) -> V {
+        match self.at(v).op == ZEXT && self.uses[v] == 1 {
+            true => self.at(v).a,
+            false => v,
+        }
+    }
+}
+
+impl Carried {
+    fn members(self) -> impl Iterator<Item = V> {
+        let rest = self.includes_rest.then_some(self.rest);
+        [self.low, self.high]
+            .into_iter()
+            .chain(self.carry)
+            .chain(rest)
+    }
+    /// The first two are those of `low`.
+    fn operands(self, f: &Func) -> [V; 4] {
+        let (low, rest) = (f.at(self.low), f.at(self.rest));
+        match self.includes_rest {
+            true => [low.a, low.b, rest.a, rest.b],
+            false => [low.a, low.b, self.rest, self.rest],
+        }
+    }
 }
 
 // In `marks`.
@@ -49,6 +92,12 @@ pub(super) struct Selector<'a> {
     pub(super) position: Vec<u32>,
     register_of: Vec<R>,
     planned_in: Vec<B>,
+    /// In this block.
+    carried: Vec<Carried>,
+    /// By value: one more than its place there.
+    place_in_carried: Vec<u32>,
+    /// The position of the last instruction of the block that is done.
+    reached: u32,
     /// With the register that it has had.
     placed: Vec<(V, R)>,
     pub(super) at: B,
@@ -79,6 +128,92 @@ impl Selector<'_> {
     /// It is going to be computed in this block.
     pub(super) fn is_due(&self, v: V) -> bool {
         self.planned_in[v as usize] == self.at && self.register_of[v as usize] == 0
+    }
+    fn carried_with(&self, v: V) -> Option<Carried> {
+        let at = self.place_in_carried.get(v as usize)?.checked_sub(1)?;
+        Some(self.carried[at as usize])
+    }
+    /// If both can be computed now.
+    pub(super) fn carried_now(&self, v: V) -> Option<Carried> {
+        let it = self.carried_with(v)?;
+        let high = it.high as usize;
+        let is_ready = self.earliest[high] != self.at || self.position[high] <= self.reached;
+        (is_ready && self.is_due(it.low) && self.is_due(it.high)).then_some(Carried {
+            includes_rest: it.includes_rest && self.is_due(it.rest),
+            ..it
+        })
+    }
+    /// What `high` makes superfluous counts as done.
+    pub(super) fn note_carried(&mut self, it: Carried) {
+        let r = self.register_of[it.high as usize];
+        for v in it.members().skip(2) {
+            self.bind(v, r);
+        }
+    }
+    fn set_place_in_carried(&mut self, it: Carried, place: u32) {
+        (it.members()).for_each(|v| self.place_in_carried[v as usize] = place);
+    }
+    /// Those go that would have to wait for themselves.
+    fn sort_out_carries(&mut self) {
+        const OPEN: u8 = 1;
+        const DONE: u8 = 2;
+        let (f, mut states) = (self.f, vec![0; self.f.insts.len()]);
+        let stands_for = |s: &Self, v: V| s.carried_with(v).map_or(v, |it| it.high) as usize;
+        for i in 0..self.carried.len() {
+            let mut stack = vec![(self.carried[i].high, 0)];
+            while let Some((v, count)) = stack.last_mut() {
+                let (v, at) = (*v, *count);
+                *count += 1;
+                if at == 0 && states[stands_for(self, v)] == DONE {
+                    stack.pop();
+                    continue;
+                }
+                states[stands_for(self, v)] = OPEN;
+                let next = match self.carried_with(v) {
+                    Some(it) => it.operands(f).get(at).copied(),
+                    None => f.operands(v).nth(at),
+                };
+                let Some(next) = next else {
+                    states[stands_for(self, v)] = DONE;
+                    stack.pop();
+                    continue;
+                };
+                if !f.at(next).floats() || self.register_of[next as usize] != 0 {
+                    continue;
+                } else if states[stands_for(self, next)] != OPEN {
+                    stack.push((next, 0));
+                    continue;
+                }
+                while let Some((v, count)) = stack.pop() {
+                    states[stands_for(self, v)] = 0;
+                    let is_first = stands_for(self, v) == stands_for(self, next);
+                    let asked_for = if is_first { next } else { v };
+                    if let Some(it) = self.carried_with(v)
+                        && (is_first || (it.low == asked_for && count > 2))
+                    {
+                        self.set_place_in_carried(it, 0);
+                        stack.push((v, 0));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    fn find_carries<T: Select>(&mut self, planned: &[V]) {
+        for &v in planned {
+            let Some(mut it) = T::as_carried(self, v) else {
+                continue;
+            };
+            it.includes_rest &= self.carried_with(it.rest).is_none();
+            if it.low != it.rest && it.members().all(|v| self.carried_with(v).is_none()) {
+                self.place_in_carried.resize(self.f.insts.len(), 0);
+                self.carried.push(it);
+                self.set_place_in_carried(it, self.carried.len() as u32);
+            }
+        }
+        if !self.carried.is_empty() {
+            self.sort_out_carries();
+        }
     }
     pub(super) fn number_of_table(&mut self, switch: V) -> u32 {
         let (f, tables) = (self.f, &mut self.code.tables);
@@ -450,7 +585,10 @@ impl Selector<'_> {
     }
     fn block<T: Select>(&mut self, b: B, planned: &[V]) {
         let f = self.f;
-        self.at = b;
+        (self.at, self.reached) = (b, 0);
+        for it in core::mem::take(&mut self.carried) {
+            self.set_place_in_carried(it, 0);
+        }
         let insts = &f.block(b).insts;
         // What ends the life of an operand comes as soon as possible, all else when it is needed.
         let (mut early, mut needed) = (Vec::new(), Vec::new());
@@ -468,6 +606,18 @@ impl Selector<'_> {
             {
                 self.marks[v as usize] |= EARLY;
                 early.push((self.position[v as usize], v));
+            }
+        }
+        self.find_carries::<T>(planned);
+        for (position, v) in &mut early {
+            let Some(it) = self.carried_with(*v) else {
+                continue;
+            };
+            let later = self.position[it.high as usize];
+            let reads = (f.operands(*v)).any(|it| self.is_fused(it) && !f.at(it).floats());
+            let between = &insts[*position as usize..later.max(*position) as usize];
+            if !reads || between.iter().all(|&it| f.is_removable(it)) {
+                *position = later;
             }
         }
         early.sort_by_key(|it| it.0);
@@ -488,6 +638,7 @@ impl Selector<'_> {
                 self.compute_all(&needed);
                 T::emit(self, v);
             }
+            self.reached = i;
             while let Some((_, v)) = early.next_if(|it| it.0 <= i) {
                 self.marks[v as usize] &= !EARLY;
                 self.register(v);
@@ -534,6 +685,9 @@ impl<'a> Selector<'a> {
             position: vec![0; count],
             register_of: vec![0; count],
             planned_in: vec![NONE; count],
+            carried: Vec::new(),
+            place_in_carried: Vec::new(),
+            reached: 0,
             placed: Vec::new(),
             at: 0,
             is_supported: true,

@@ -1,7 +1,7 @@
 import { Subprocess, spawn } from "bun";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, isPosix, tempDir } from "harness";
+import { bunEnv, bunExe, isPosix, isWindows, tempDir } from "harness";
 import { once } from "node:events";
 import net from "node:net";
 import { join } from "node:path";
@@ -310,6 +310,110 @@ describe("websocket", () => {
   });
 });
 
+// `?wait=1` and `?break=1` at the end of BUN_INSPECT say when the program starts. They are not part of the address.
+// BUN_INSPECT prints no URL, so these choose the port.
+describe("BUN_INSPECT=<host:port>?wait=1", () => {
+  const script = `console.log(globalThis.attached ? "ran after a client attached" : "ran with no client")`;
+
+  /** The child is back when its inspector listens, or when it ended with none. */
+  async function spawnWaiting(inspect: (port: number) => string, cmd = [bunExe(), "-e", script]) {
+    const { promise: isListening, resolve } = Promise.withResolvers<void>();
+    using notified = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: () => resolve(), data() {} } });
+    const port = await reservedPort();
+    const child = spawn({
+      cmd,
+      env: { ...bunEnv, BUN_INSPECT: inspect(port), BUN_INSPECT_NOTIFY: `tcp://127.0.0.1:${notified.port}` },
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    await Promise.race([isListening, child.exited]);
+    return { child, port };
+  }
+
+  /** Attaches at `/own`, lets the program start, and resumes it if it pauses. */
+  async function attachAndRun({ child, port }: Awaited<ReturnType<typeof spawnWaiting>>) {
+    const client = new WebSocket(`ws://127.0.0.1:${port}/own`);
+    let id = 0;
+    const send = (method: string, params: object = {}) => client.send(JSON.stringify({ id: ++id, method, params }));
+    let paused = false;
+    let hasRun = false;
+    client.addEventListener("open", () => {
+      send("Inspector.enable");
+      send("Runtime.enable");
+      send("Debugger.enable");
+      send("Debugger.setBreakpointsActive", { active: true });
+      send("Debugger.setPauseOnDebuggerStatements", { enabled: true });
+      send("Runtime.evaluate", { expression: "globalThis.attached = true" });
+      send("Inspector.initialized");
+    });
+    client.addEventListener("message", ({ data }) => {
+      if (JSON.parse(data.toString()).method !== "Debugger.paused") return;
+      paused = true;
+      send("Debugger.resume");
+    });
+    // The server answers 404 for a path that it does not take. Without a client the program waits forever.
+    client.addEventListener("error", () => child.kill());
+    client.addEventListener("close", () => hasRun || child.kill());
+
+    let stdout = "";
+    const decoder = new TextDecoder();
+    for await (const chunk of child.stdout) {
+      stdout += decoder.decode(chunk);
+      if (stdout.includes("\n")) break;
+    }
+    hasRun = true;
+    // The program does not end while a client is connected.
+    client.close();
+    return { paused, stdout, exitCode: await child.exited };
+  }
+
+  test("the inspector listens on the host and the port", async () => {
+    const { child, port } = await spawnWaiting(port => `127.0.0.1:${port}?wait=1`);
+    await using _ = child;
+    // Nothing reports the random path of this inspector, so no client can attach. Only its address can be checked.
+    const response = await fetch(`http://127.0.0.1:${port}/json/version`);
+    expect(response.status).toBe(200);
+  });
+
+  test.each(["wait", "break"])(
+    "?%s=1 after a path: a client attaches at the path, then the program runs",
+    async suffix => {
+      const waiting = await spawnWaiting(port => `127.0.0.1:${port}/own?${suffix}=1`);
+      await using _ = waiting.child;
+      expect(await attachAndRun(waiting)).toEqual({
+        paused: suffix === "break",
+        stdout: "ran after a client attached\n",
+        exitCode: 0,
+      });
+    },
+  );
+
+  // https://github.com/oven-sh/bun/issues/20253
+  test("a compiled executable takes a client at the path too", async () => {
+    using dir = tempDir("inspect-compiled", { "app.js": script });
+    const exe = join(String(dir), isWindows ? "app.exe" : "app");
+    await using build = spawn({
+      cmd: [bunExe(), "build", "--compile", join(String(dir), "app.js"), "--outfile", exe],
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [buildStderr, buildExitCode] = await Promise.all([build.stderr.text(), build.exited]);
+    expect({ stderr: buildExitCode === 0 ? "" : buildStderr, exitCode: buildExitCode }).toEqual({
+      stderr: "",
+      exitCode: 0,
+    });
+
+    const waiting = await spawnWaiting(port => `127.0.0.1:${port}/own?wait=1`, [exe]);
+    await using _ = waiting.child;
+    expect(await attachAndRun(waiting)).toEqual({
+      paused: false,
+      stdout: "ran after a client attached\n",
+      exitCode: 0,
+    });
+  });
+});
+
 describe("http metadata endpoint", () => {
   let metadataInspectee: Subprocess | undefined;
 
@@ -463,6 +567,22 @@ describe("unix domain socket without websocket", () => {
     test("BUN_INSPECT='unix:' bun --inspect", async () => {
       const path = randomSocketPath();
       await runTest(path, [], { ...bunEnv, BUN_INSPECT: "unix:" + path });
+    });
+
+    // `?wait=1` says when the program starts. It is not part of the name of the socket.
+    test.each(["unix:", "unix://"])("BUN_INSPECT='%s<path>?wait=1' connects to <path>", async prefix => {
+      const path = randomSocketPath();
+      const { promise: dialed, resolve } = Promise.withResolvers<string>();
+      const listen = (unix: string) => Bun.listen({ unix, socket: { open: () => resolve(unix), data() {} } });
+      using _typed = listen(path);
+      using _withSuffix = listen(path + "?wait=1");
+      await using inspectee = spawn({
+        cmd: [bunExe(), join(import.meta.dir, "inspectee.js")],
+        env: { ...bunEnv, BUN_INSPECT: `${prefix}${path}?wait=1` },
+        stdout: "ignore",
+        stderr: "inherit",
+      });
+      expect(await Promise.race([dialed, inspectee.exited])).toBe(path);
     });
 
     // The client reads nothing until the script has logged all messages, so the

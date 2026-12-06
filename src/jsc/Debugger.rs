@@ -109,9 +109,10 @@ pub struct Debugger {
     // `'static` is genuine: set from `cli::cli_dupe` (process-lifetime CLI
     // arena) — see jsc_hooks.rs. Never freed.
     pub path_or_port: Option<&'static [u8]>,
-    // `'static` is genuine: borrowed from process-lifetime env-var storage;
-    // default `""`.
-    pub from_environment_variable: &'static [u8],
+    // `'static` is genuine: borrowed from process-lifetime env-var storage.
+    // The address in `BUN_INSPECT`, without its `?wait=1` or `?break=1`, or the
+    // value of `BUN_INSPECT_CONNECT_TO`. `Some(b"")` is the default address.
+    pub from_environment_variable: Option<&'static [u8]>,
     pub script_execution_context_id: Cell<u32>,
     pub next_debugger_id: Cell<u64>,
     pub poll_ref: KeepAlive,
@@ -132,7 +133,7 @@ impl Default for Debugger {
     fn default() -> Self {
         Self {
             path_or_port: None,
-            from_environment_variable: b"",
+            from_environment_variable: None,
             script_execution_context_id: Cell::new(0),
             next_debugger_id: Cell::new(1),
             poll_ref: KeepAlive::default(),
@@ -175,7 +176,7 @@ struct DebuggerThreadInit {
     ctx_id: u32,
     is_connect: bool,
     is_node_inspector: bool,
-    from_env: &'static [u8],
+    from_env: Option<&'static [u8]>,
     path_or_port: Option<&'static [u8]>,
 }
 
@@ -406,7 +407,7 @@ impl Debugger {
             path_or_port,
         } = init;
 
-        if !from_env.is_empty() {
+        if let Some(from_env) = from_env {
             let url = StringView::borrow_utf8(from_env);
             let _scope = this.enter_event_loop_scope();
             Bun__startJSDebuggerThread(global, ctx_id, &url, 1, is_connect, false);

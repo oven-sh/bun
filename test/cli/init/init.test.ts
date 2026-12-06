@@ -7,13 +7,20 @@ import { installEnv, TestRegistry } from "registry";
 // Whether `bun init` emits CLAUDE.md depends on a `claude` binary being on
 // PATH, which varies by CI machine — disable the detection so the directory
 // snapshots are stable everywhere.
-const realInstallEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
+const env = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
 
 // Every `bun init` runs `bun install`, and goes on if that fails. For the tests of what `bun init` itself writes, the
 // registry has empty packages for the blank template and nothing for the others.
 const storage = tempDir("bun-init-registry", {});
 const registry = new TestRegistry({ storage: String(storage) }).start();
-const initEnv = { ...installEnv(String(storage), realInstallEnv), BUN_CONFIG_REGISTRY: registry.url };
+const initEnv = { ...installEnv(String(storage), env), BUN_CONFIG_REGISTRY: registry.url };
+
+// The tests that typecheck and build install the real packages, from npm as it was at one moment. A family of packages
+// is published over minutes, the dependents first, so the newest versions are at times incomplete. A template that
+// needs a newer version needs a later moment.
+const age = Math.floor((Date.now() - Date.parse("2026-11-25T03:30:00Z")) / 1000);
+const config = tempDir("bun-init-config", { ".bunfig.toml": `[install]\nminimumReleaseAge = ${age}\n` });
+const realInstallEnv = { ...env, XDG_CONFIG_HOME: String(config) };
 
 beforeAll(async () => {
   for (const [name, version] of [
@@ -41,6 +48,7 @@ beforeAll(async () => {
 afterAll(() => {
   registry.stop();
   storage[Symbol.dispose]();
+  config[Symbol.dispose]();
 });
 
 (isWindows ? describe : describe.concurrent)("bun init", () => {
@@ -480,7 +488,11 @@ afterAll(() => {
         init.stderr.text(),
         init.exited,
       ]);
-      expect({ initStdout, initStderr, initExited }).toMatchObject({ initExited: 0 });
+      // `bun init` exits with 0 when its install fails. The install says why on stderr.
+      expect({ initStdout, initStderr, initExited }).toMatchObject({
+        initStderr: expect.not.stringContaining("error:"),
+        initExited: 0,
+      });
 
       const tsPkg = JSON.parse(fs.readFileSync(path.join(temp, "node_modules/typescript/package.json"), "utf8"));
       expect(tsPkg.version).toStartWith("7.");

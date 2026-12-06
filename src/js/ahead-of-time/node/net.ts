@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4a2de99998c2df895586100a702f64b508d65fd5a28a6398b88bc487b35f7206.
+// Written against that file with the SHA-256 f0652a422090d04e9b8fea3387c001f252a9b200a8b391792327846dd0cbfef4.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -205,6 +205,7 @@ declare global {
       typeOfService?: number;
       blockList?: BlockList;
       secureContext?: SecureContext;
+      pskCallback?: undefined;
     }
 
     interface SocketConstructor {
@@ -347,11 +348,6 @@ declare global {
       [bunTlsSymbol]: (host: string | null | undefined) => TLSConnectOptions;
       [kNativeSecureContextCtor]: NativeSecureContextConstructor;
       [kUpgradeServerTLS](connection: Socket, tls: TLSConnectOptions): void;
-    }
-
-    interface PskOptions {
-      callback: Function;
-      identityHint: string;
     }
 
     interface NetServerOptions {
@@ -1791,6 +1787,8 @@ function onconnection(this: ListenerHandle, err: number, clientHandle: $Node.Soc
     allowHalfOpen: self.allowHalfOpen,
     highWaterMark: self.highWaterMark,
     secureContext: SClass === Socket ? undefined : (self as $Node.TLSServer)._sharedCreds,
+    // Own, so that the constructor finds none on Object.prototype. The listener's is set below.
+    pskCallback: undefined,
   });
   _socket.isServer = true;
   // Use the server's normalized fields so the per-socket flag agrees with the

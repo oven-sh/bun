@@ -546,6 +546,15 @@ function hasStreamMethods(stream) {
   );
 }
 
+declare global {
+  namespace $Node {
+    interface PskOptions {
+      callback: (...args: unknown[]) => any;
+      identityHint: string;
+    }
+  }
+}
+
 // BoringSSL's PSK_MAX_PSK_LEN and PSK_MAX_IDENTITY_LEN.
 const kMaxPskBytes = 256;
 const kMaxPskIdentityBytes = 128;
@@ -572,17 +581,21 @@ function validatePsk(psk: ArrayBufferView) {
   }
 }
 
-function readPskOptions(options: Record<string, any>, isTLSServer: boolean) {
+function readPskOptions(options: Record<string, any>, isTLSServer: boolean): $Node.PskOptions | undefined {
   const callback = options.pskCallback;
   if (callback) validateFunction(callback, isTLSServer ? "options.pskCallback" : "pskCallback");
   else if (!isTLSServer) return;
   const identityHint = options.pskIdentityHint || "";
   validatePskIdentity(identityHint, "options.pskIdentityHint");
-  if (callback) return { callback: callback as Function, identityHint: identityHint as string };
+  if (callback) return { callback, identityHint };
 }
 
 // `peerName` is the client's identity on a server and the server's hint on a client. Returns undefined to refuse the peer.
-function askPskCallback(socket: { isServer?: boolean }, callback: Function, peerName: string | null) {
+function askPskCallback(
+  socket: { isServer?: boolean },
+  callback: $Node.PskOptions["callback"],
+  peerName: string | null,
+) {
   if (socket.isServer) {
     const ret = callback.$call(socket, socket, peerName);
     if (ret == null) return;

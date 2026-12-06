@@ -7354,6 +7354,22 @@ describe("pskCallback", () => {
     });
   });
 
+  it.concurrent.each(["tls", "https"])("%s.createServer() accepts with one on Object.prototype", async module => {
+    const script = `
+      const server = ${module}.createServer(${JSON.stringify({ key: cert1.key, cert: cert1.cert })});
+      server.listen(0, "127.0.0.1", () => {
+        const client = tls.connect({ host: "127.0.0.1", port: server.address().port, rejectUnauthorized: false });
+        Object.prototype.pskCallback = "polluted";
+        client.on("secureConnect", () => (console.log("secure"), client.destroy()));
+        client.on("error", error => console.log(error.code));
+        client.on("close", () => server.close());
+      });
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "secure\n", stderr: "", exitCode: 0 });
+  });
+
   it.concurrent.skipIf(!nodeExe()).each([
     ["TLSv1.2", "PSK-AES128-CBC-SHA", ["alice"], "hint\necho ping\n"],
     ["TLSv1.2", "ECDHE-PSK-CHACHA20-POLY1305", ["alice"], "hint\necho ping\n"],

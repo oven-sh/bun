@@ -1411,16 +1411,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         let ref_ = p.new_symbol(js_ast::symbol::Kind::Label, name);
         data.name.ref_ = ref_;
         p.current_scope.label_ref = ref_;
-        match data.stmt.data {
-            StmtData::SFor(_)
-            | StmtData::SForIn(_)
-            | StmtData::SForOf(_)
-            | StmtData::SWhile(_)
-            | StmtData::SDoWhile(_) => {
-                p.current_scope.label_stmt_is_loop = true;
-            }
-            _ => {}
-        }
 
         data.stmt = p.visit_single_stmt(data.stmt, StmtsKind::None);
         p.pop_scope();

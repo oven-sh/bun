@@ -1710,6 +1710,24 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             _ => {}
         }
         let stmt_result = p.parse_stmt(&mut nested_opts);
+        if let Ok(stmt) = &stmt_result {
+            // Every label of a chain on a loop (`a: b: for (;;)`) is a `continue` target.
+            let is_loop = match stmt.data {
+                js_ast::StmtData::SFor(_)
+                | js_ast::StmtData::SForIn(_)
+                | js_ast::StmtData::SForOf(_)
+                | js_ast::StmtData::SWhile(_)
+                | js_ast::StmtData::SDoWhile(_) => true,
+                // The scope of the inner label joined this scope when it was popped.
+                js_ast::StmtData::SLabel(_) => {
+                    let inner = p.current_scope.children().next_back();
+                    debug_assert!(inner.is_some_and(|s| s.kind == js_ast::scope::Kind::Label));
+                    inner.is_some_and(|s| s.label_stmt_is_loop)
+                }
+                _ => false,
+            };
+            p.current_scope.label_stmt_is_loop = is_loop;
+        }
         p.pop_scope();
         let stmt = stmt_result?;
         Ok(p.s(S::Label { name: _name, stmt }, loc))

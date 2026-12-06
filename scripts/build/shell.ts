@@ -62,11 +62,9 @@ export function quote(arg: string, windows: boolean): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
-/** The inverse of quote(). */
+/** The inverse of `quote(arg, true)`, which is what a response file has. */
 export function unquote(arg: string): string {
-  if (arg.startsWith('"')) return arg.slice(1, -1).replaceAll('""', '"');
-  if (arg.startsWith("'")) return arg.slice(1, -1).replaceAll(`'\\''`, "'");
-  return arg;
+  return arg.startsWith('"') ? arg.slice(1, -1).replaceAll('""', '"') : arg;
 }
 
 /**

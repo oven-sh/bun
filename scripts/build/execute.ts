@@ -659,7 +659,8 @@ export async function build(
   const onSignal = (signal: NodeJS.Signals) => {
     interrupt ??= signal;
     if (asked === undefined) {
-      killTrees(running.keys(), signal, signalled);
+      // Not SIGINT: bash goes on after it if what it was waiting for has exited by itself.
+      killTrees(running.keys(), "SIGTERM", signalled);
       asked = log.now();
     } else if (log.now() - asked > ECHO_MS) {
       killTrees(running.keys(), "SIGKILL", signalled);
@@ -757,13 +758,16 @@ function spawnCommand(command: string, nice: number, onePipe: boolean, options: 
   return child;
 }
 
-function processes(): { pid: number; parent: number; group: number }[] {
+function processes(): { pid: number; parent: number; group: number; state: string }[] {
   if (process.platform !== "linux") {
-    const ps = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="], { encoding: "utf8" });
-    return [...(ps.stdout ?? "").matchAll(/(\d+)\s+(\d+)\s+(\d+)/g)].map(([, pid, parent, group]) => ({
+    const ps = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "state="], {
+      encoding: "utf8",
+    });
+    return [...(ps.stdout ?? "").matchAll(/(\d+) +(\d+) +(\d+) +(\S)/g)].map(([, pid, parent, group, state]) => ({
       pid: Number(pid),
       parent: Number(parent),
       group: Number(group),
+      state: state!,
     }));
   }
   // A slim container has no ps.
@@ -771,14 +775,16 @@ function processes(): { pid: number; parent: number; group: number }[] {
     if (!/^\d+$/.test(pid)) return [];
     try {
       // pid (name) state parent group …, where the name can be anything.
-      const [, parent, group] = /^.*\) \S (\d+) (\d+)/s.exec(readFileSync(`/proc/${pid}/stat`, "utf8"))!;
-      return { pid: Number(pid), parent: Number(parent), group: Number(group) };
+      const [, state, parent, group] = /^.*\) (\S) (\d+) (\d+)/s.exec(readFileSync(`/proc/${pid}/stat`, "utf8"))!;
+      return { pid: Number(pid), parent: Number(parent), group: Number(group), state: state! };
     } catch {
       // It has exited.
       return [];
     }
   });
 }
+
+const MAX_SEARCHES = 50;
 
 /**
  * Signal the commands and what they started: a shell's compiler, ccache's clang, run.ts's rustc. `signalled` has the
@@ -802,15 +808,19 @@ function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, sig
     }
   };
   try {
-    // Stopped, they start nothing behind the back of the search.
-    for (let known = -1; known < pids.size;) {
-      known = pids.size;
+    // Stopped, they start nothing behind the back of the search. One that is in fork() finishes that first, so the
+    // last search begins after all were seen stopped. The parent of a stopped vfork() child never is.
+    for (let stopped = false, search = 0; search < MAX_SEARCHES; search++) {
+      const [known, wereStopped] = [pids.size, stopped];
       send("SIGSTOP");
-      for (const { pid, parent, group } of processes()) {
+      stopped = true;
+      for (const { pid, parent, group, state } of processes()) {
         if (!pids.has(pid) && !pids.has(parent) && signalled.get(pid) !== group) continue;
         pids.add(pid);
         signalled.set(pid, group);
+        stopped &&= "TtZ".includes(state);
       }
+      if (wereStopped && pids.size === known) break;
     }
   } finally {
     send(signal);

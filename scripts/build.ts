@@ -98,19 +98,20 @@ async function main(): Promise<void> {
   }
 
   const input: ConfigureInput = { profile: args.profile, overrides: args.overrides };
-  const lock = async ({ buildDir }: { buildDir: string }) => {
-    const file = join(buildDir, ".options");
-    const options = optionsOf(input);
-    // With the same options configure writes what is there, unless sources changed: a question need not wait.
-    if (inspect !== undefined && existsSync(file)) {
-      const last = readFileSync(file, "utf8");
-      if (last === options) return () => {};
-      throw new BuildError(`${buildDir} was configured with other options: ${last}`, {
-        hint: "Give the same ones, in front of -t, or configure it with these: --configure-only",
-      });
-    }
-    const unlock = await lockBuildDir(buildDir, status);
-    writeIfChanged(file, options);
+  const optionsFile = (cfg: { buildDir: string }) => join(cfg.buildDir, ".options");
+  // To answer, it would be configured with these, and the next build would have that to undo.
+  const refuseOtherOptions = (cfg: { buildDir: string }) => {
+    if (inspect === undefined || !existsSync(optionsFile(cfg))) return;
+    const last = readFileSync(optionsFile(cfg), "utf8");
+    if (last === optionsOf(input)) return;
+    throw new BuildError(`${cfg.buildDir} was configured with other options: ${last}`, {
+      hint: "Give the same ones, in front of -t, or configure it with these: --configure-only",
+    });
+  };
+  const lock = async (cfg: { buildDir: string }) => {
+    refuseOtherOptions(cfg);
+    const unlock = await lockBuildDir(cfg.buildDir, status);
+    refuseOtherOptions(cfg);
     return unlock;
   };
 
@@ -157,6 +158,7 @@ async function main(): Promise<void> {
     const cfg = codegenConfigOf(input);
     const unlock = await lock(cfg);
     const graph = configureCodegen(cfg);
+    writeIfChanged(optionsFile(cfg), optionsOf(input));
     if (inspect !== undefined) {
       unlock();
       return void process.stdout.write(inspect(graph));
@@ -175,6 +177,7 @@ async function main(): Promise<void> {
     validateBunConfig(cfg);
     const unlock = await lock(cfg);
     const result = await configure(cfg, toolchain);
+    writeIfChanged(optionsFile(cfg), optionsOf(input));
     return { ...result, cfg, unlock, env: commandEnv(result.env, cfg.windows && cfg.host.os !== "windows") };
   };
 

@@ -728,7 +728,7 @@ describe.concurrent("how commands run", () => {
     const graph = (inputs: string[]) => p.graph(step => step(["fail-unless=ok"], { outputs: ["checked"], inputs }));
     expect((await p.run(graph(["a", "b c"]), ["checked"])).exitCode).toBe(3);
     expect(existsSync(p.at("checked"))).toBe(false);
-    expect(p.read("checked.rsp")).toBe(isWindows ? `a\n"b c"` : `a\n'b c'`);
+    expect(p.read("checked.rsp")).toBe(`a\n"b c"`);
 
     writeFileSync(p.at("ok"), "");
     expect((await p.run(graph(["a", "b c"]), ["checked"])).exitCode).toBe(0);
@@ -1005,6 +1005,23 @@ describe.concurrent("how commands run", () => {
     });
   });
 
+  test.skipIf(isWindows || !Bun.which("perl"))("a signal reaches the child of a fork() under way", async () => {
+    // With this much to share, fork() takes milliseconds.
+    const slow = `$$a = "a" x 1e8; syswrite STDOUT, "started\\n"; fork; sleep 1 while -f "ran"`;
+    expect(await signalled(`exec perl -e '${slow}'`, `if (text.includes("started")) signal("SIGTERM");`)).toEqual({
+      said: "[ar] started\nbuild stopped: interrupted by SIGTERM.\nlistening: 0\n",
+      exitCode: 143,
+    });
+  });
+
+  test.skipIf(isWindows)("SIGINT to the build alone stops a command that ignores it", async () => {
+    const heard = `if (text.includes("started")) signal("SIGINT");`;
+    expect(await signalled(`(echo started; ${forever}) & wait`, heard)).toEqual({
+      said: "[ar] started\nbuild stopped: interrupted by SIGINT.\nlistening: 0\n",
+      exitCode: 130,
+    });
+  });
+
   test.skipIf(isWindows)("insisting kills what outlived its parent", async () => {
     const child = `sh -c 'trap "echo asked $$$$" TERM; echo started; ${forever}' & wait`;
     const heard = `
@@ -1118,11 +1135,15 @@ describe.concurrent("a graph that follows from a file it writes", () => {
   });
 
   test("is not made for ever", async () => {
-    using p = project();
+    using p = project({ plan: "" });
     let graphs = 0;
     const again = () =>
-      p.graph((step, n) => {
-        step([`write=plan=${"x".repeat(++graphs)}`, "write-later-than=plan=ran"], { outputs: ["plan"] });
+      p.graph((_, n) => {
+        // However soon it is written again, its time is another.
+        utimesSync(p.at("plan"), 1, 1);
+        const echo = `echo ${++graphs} > plan`;
+        const vars = { name: "make", cwd: p.dir, desc: "plan", cmd: isWindows ? `cmd /c "${echo}"` : echo };
+        n.build({ outputs: ["plan"], inputs: [], rule: "dep_gen", vars });
         n.followsFrom("plan");
       });
     await expect(p.run(again(), ["plan"], { again })).rejects.toThrow("plan change with every configure");
@@ -1544,9 +1565,9 @@ describe("Graph", () => {
     expect(edge.depfile).toBe(join(String(dir), "a b.o.d"));
   });
 
-  test.each([false, true])("unquote() undoes quote(), windows: %p", windows => {
+  test("unquote() undoes the quoting of a response file", () => {
     for (const path of ["plain/a.o", "a b", "M\u00fcller/RUNNER~1", `it's "so"`]) {
-      expect(unquote(quote(path, windows))).toBe(path);
+      expect(unquote(quote(path, true))).toBe(path);
     }
   });
 

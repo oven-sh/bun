@@ -101,7 +101,7 @@ bun run build --timings                     # where the build's time went (see "
 bun run build --configure-only --timings    # the same report for the directory as it is, without building
 ```
 
-`-t` takes paths from the build directory, and everything after it is the tool's. It does not wait for a running build, and refuses options other than those the directory was last configured with. Until the first build has planned them, the graph has no Rust edges.
+`-t` takes paths from the build directory, and everything after it is the tool's. It configures, so it waits for a running build, and refuses options other than those the directory was last configured with. Until the first build has planned them, the graph has no Rust edges.
 
 ## CLI arg parsing
 

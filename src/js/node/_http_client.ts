@@ -245,6 +245,12 @@ function ClientRequest(input?, options?, cb?): void {
     options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
   }
 
+  // The same mark keeps what this request's key established out of the Agent's pools and sessions.
+  const pskCallback = options.pskCallback;
+  if (pskCallback && protocol === "https:" && pskCallback !== this.agent?.options?.pskCallback) {
+    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+  }
+
   const defaultPort = options.defaultPort || this.agent?.defaultPort;
 
   const optsWithoutSignal = { __proto__: null, ...options };

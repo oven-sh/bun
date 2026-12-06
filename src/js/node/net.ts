@@ -53,6 +53,7 @@ const {
   kForeignListener,
   kHandleClosed,
   kPreHandshakeWrite,
+  kPsk,
   kReadStop,
   kSecureConnectDone,
   kSNIError,
@@ -181,6 +182,7 @@ interface InternalSocketHandler<Data> extends SocketHandler<Data> {
     servername: string | undefined,
     protocolsWire: Uint8Array,
   ): string | false | undefined;
+  pskCallback?(socket: Socket<Data>, peerName: string | null): object | undefined;
   serverName?(
     server: ServerInstance | TLSSocketInstance,
     servername: string,
@@ -291,6 +293,7 @@ const upgradeTLSDeferred = $bindgen("socket_body.bind.ts", "upgradeTLSDeferred")
 const checkServerIdentityInHandshake = $bindgen("socket_body.bind.ts", "checkServerIdentityInHandshake");
 // destroy() in the handshake callback: drops the handshake flight that the native layer holds.
 const releaseHeldFlight = $bindgen("socket_body.bind.ts", "releaseHeldFlight");
+const usePsk = $bindgen("socket_body.bind.ts", "usePsk");
 const isNamedPipeSocket = $bindgen("socket_body.bind.ts", "isNamedPipeSocket");
 const httpConnectionOf = $bindgen("node_http_binding.bind.ts", "httpConnectionOf");
 const getBytesRead = $bindgen("socket_body.bind.ts", "getBytesRead");
@@ -1047,6 +1050,14 @@ const SocketHandlers = {
     }
     return result;
   },
+  // What it throws goes to `error`.
+  pskCallback(socket: Socket<TLSSocketInstance>, peerName) {
+    const self = socket.data;
+    if (self.destroyed) return;
+    const answer = require("internal/tls").askPskCallback(self, self[kPsk].callback, peerName);
+    // destroy() has no handle to close while upgradeTLS() is feeding `initialData`.
+    return self.destroyed ? undefined : answer;
+  },
   serverName(server, servername, socketHandle, socket = socketHandle?.data) {
     // Returns what the SNICallback selects for this handshake:
     //   - the native SecureContext (synchronous selection)
@@ -1112,6 +1123,8 @@ const SocketHandlers = {
     const session = self[bunTLSConnectOptions]?.session;
     // On the native socket: an fd upgrade assigns `_handle` after `open`.
     if (session) socket.setSession(typeof session === "string" ? Buffer.from(session, "latin1") : session);
+    const psk = self[kPsk];
+    if (psk) usePsk(socket, psk.identityHint);
     startNameCheckInHandshake(self, socket);
     const req = socket[kConnectReq];
     socket[kConnectReq] = undefined;
@@ -1454,6 +1467,8 @@ function onconnection(err, clientHandle) {
   if (isTLS) {
     initAcceptedTLSSocket(self, _socket);
     _socket[kAcceptedTLS] = self;
+    const psk = (_socket[kPsk] = options[kPsk]);
+    if (psk) usePsk(clientHandle, psk.identityHint);
   } else if (pauseOnConnect) pauseOnCreate(_socket, clientHandle);
   else _socket.read(0);
 
@@ -3342,8 +3357,13 @@ Object.defineProperty(Server.prototype, "listening", {
 
 // node:http's listener is uWS's. Returns the handler table for the handles it accepts and their first `data`, where open() looks for the listener.
 // The two functions get (server, socket) ahead of 'connection' and of 'secureConnection'.
-Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure) {
-  this[bunSocketServerOptions] = { [kSocketClass]: SocketClass, [kOnAccepted]: onAccepted, [kOnSecure]: onSecure };
+Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure, psk) {
+  this[bunSocketServerOptions] = {
+    [kSocketClass]: SocketClass,
+    [kOnAccepted]: onAccepted,
+    [kOnSecure]: onSecure,
+    [kPsk]: psk,
+  };
   return [serverHandlersFor(this), { _handle: { [owner_symbol]: this, onconnection } }];
 };
 
@@ -3584,6 +3604,7 @@ function listenWithOptions(server, options, backlog, onListen) {
       [tls, TLSSocketClass] = bunTLS.$call(server, hostname);
       serverOptions.servername = tls.serverName;
       serverOptions[kSocketClass] = TLSSocketClass;
+      serverOptions[kPsk] = tls[kPsk];
       contexts = tls.contexts;
     } else {
       serverOptions[kSocketClass] = Socket;

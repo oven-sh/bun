@@ -1429,6 +1429,19 @@ int us_ssl_ctx_set_verify_signature_algorithms(SSL_CTX *ctx) {
   return SSL_CTX_set_verify_algorithm_prefs(ctx, algorithms, sizeof(algorithms) / sizeof(algorithms[0]));
 }
 
+/* BoringSSL's `PSK` leaves out the ECDHE-PSK suites, its `aPSK` has them. No other name it knows ends in a lone "PSK". */
+static int us_ssl_ctx_set_cipher_list(SSL_CTX *ctx, const char *ciphers) {
+  std::string list;
+  for (const char *c = ciphers; *c; c++) {
+    if (!strncmp(c, "PSK", 3) && (c == ciphers || !OPENSSL_isalnum(c[-1])) &&
+        !OPENSSL_isalnum(c[3]) && c[3] != '-' && c[3] != '.' && c[3] != '_') {
+      list += 'a';
+    }
+    list += *c;
+  }
+  return SSL_CTX_set_cipher_list(ctx, list.c_str());
+}
+
 static_assert(sizeof(us_bun_socket_context_options_t) == 176 &&
                   offsetof(us_bun_socket_context_options_t, allow_partial_trust_chain) == 52 &&
                   offsetof(us_bun_socket_context_options_t, secure_options) == 104 &&
@@ -1573,14 +1586,11 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
     if (SSL_CTX_set_tmp_dh(ssl_context.get(), dh_2048.get()) != 1) {
       return NULL;
     }
-    if (!SSL_CTX_set_cipher_list(ssl_context.get(), DEFAULT_CIPHER_LIST)) {
-      return NULL;
-    }
   }
 
   if (options.ssl_ciphers) {
     if (!SSL_CTX_set_ex_data(ssl_context.get(), us_ctx_user_ciphers_ex_idx, (void *)1)) Bun__outOfMemory();
-    if (!SSL_CTX_set_cipher_list(ssl_context.get(), options.ssl_ciphers)) {
+    if (!us_ssl_ctx_set_cipher_list(ssl_context.get(), options.ssl_ciphers)) {
       /* Peek, don't consume: the caller decomposes the queued reason
        * (NO_CIPHER_MATCH, INVALID_COMMAND) into the JS error. */
       unsigned long ssl_err = ERR_peek_error();
@@ -1590,6 +1600,8 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
       }
       ERR_clear_error();
     }
+  } else if (!us_ssl_ctx_set_cipher_list(ssl_context.get(), options.dh_params_file_name ? DEFAULT_CIPHER_LIST : SSL_DEFAULT_CIPHER_LIST ":!PSK")) {
+    return NULL;
   }
 
   if (options.secure_options) {
@@ -1961,7 +1973,8 @@ static long us_internal_verify_peer_certificate(const SSL *ssl, long def) {
   long err = def;
   if (us_x509_ptr{SSL_get_peer_certificate(ssl)}) {
     err = SSL_get_verify_result(ssl);
-  } else {
+  } else if (!SSL_is_server(ssl)) {
+    /* The key stands in for a server's certificate, not for the one a server asks of its clients. */
     const SSL_CIPHER *curr_cipher = SSL_get_current_cipher(ssl);
     if (curr_cipher && SSL_CIPHER_get_auth_nid(curr_cipher) == NID_auth_psk) {
       return X509_V_OK;
@@ -2164,6 +2177,8 @@ int us_ssl_renegotiate(SSL *ssl) {
   /* Over the limit BoringSSL refuses, so every refusal queues the same SSL_R_NO_RENEGOTIATION. */
   if (st->reneg_count >= limit) SSL_set_renegotiate_mode(ssl, ssl_renegotiate_never);
   st->reneg_count++;
+  /* Without it the PSK suites aren't offered, so no JS runs inside a handshake on an established session. */
+  SSL_set_psk_client_callback(ssl, NULL);
   return SSL_renegotiate(ssl);
 }
 
@@ -3614,6 +3629,38 @@ void us_ssl_on_alpn_offer(SSL *ssl) {
   us_ssl_rare_ensure(ssl)->alpn_offer_wanted = 1;
   /* Permanent on a possibly shared SSL_CTX, like us_ssl_on_server_name. */
   SSL_CTX_set_select_certificate_cb(SSL_get_SSL_CTX(ssl), us_select_cert_cb);
+}
+
+static_assert(PSK_MAX_IDENTITY_LEN == 128 && PSK_MAX_PSK_LEN == 256, "Mismatching limits in src/js/internal/tls.ts");
+
+static unsigned int us_psk_cb(SSL *ssl, const char *peer_name, char *identity, unsigned int identity_size,
+                              uint8_t *psk, unsigned int psk_size) {
+  if (SSL_version(ssl) != TLS1_2_VERSION) {
+    OPENSSL_PUT_ERROR(SSL, SSL_R_UNSUPPORTED_PROTOCOL);
+    return 0;
+  }
+  void *saved_loop_state[US_SSL_LOOP_STATE_SLOTS];
+  us_internal_ssl_loop_state_save(ssl, saved_loop_state);
+  unsigned int length = us_dispatch_psk(ssl, peer_name, identity, identity_size, psk, psk_size);
+  us_internal_ssl_loop_state_restore(saved_loop_state);
+  return length;
+}
+
+static unsigned int us_psk_server_cb(SSL *ssl, const char *peer_name, uint8_t *psk, unsigned int psk_size) {
+  return us_psk_cb(ssl, peer_name, NULL, 0, psk, psk_size);
+}
+
+int us_ssl_on_psk(SSL *ssl, const char *identity_hint) {
+  if (!SSL_is_server(ssl)) {
+    SSL_set_psk_client_callback(ssl, us_psk_cb);
+    return 1;
+  }
+  if (!SSL_use_psk_identity_hint(ssl, identity_hint)) {
+    ERR_clear_error();
+    return 0;
+  }
+  SSL_set_psk_server_callback(ssl, us_psk_server_cb);
+  return 1;
 }
 
 /* https://github.com/nodejs/node/blob/v26.3.0/src/crypto/crypto_tls.cc#L1674-L1699. The SSL_CTX stays, and with it the

@@ -159,6 +159,9 @@ impl Handlers {
     pub(crate) fn on_alpn_callback(&self) -> JSValue {
         self.cell.on_alpn_callback()
     }
+    pub(crate) fn on_psk_callback(&self) -> JSValue {
+        self.cell.on_psk_callback()
+    }
     pub(crate) fn on_write_complete(&self) -> JSValue {
         self.cell.on_write_complete()
     }
@@ -405,6 +408,7 @@ impl Handlers {
         let on_keylog = validated_callback!(on_keylog, "onKeylog");
         let on_server_name = validated_callback!(on_server_name, "onServerName");
         let on_alpn_callback = validated_callback!(on_alpn_callback, "onALPNCallback");
+        let on_psk_callback = validated_callback!(on_psk_callback, "onPSKCallback");
         let on_write_complete = validated_callback!(on_write_complete, "onWriteComplete");
 
         if on_data.is_empty() && on_writable.is_empty() {
@@ -427,6 +431,7 @@ impl Handlers {
             on_keylog,
             on_server_name,
             on_alpn_callback,
+            on_psk_callback,
             on_write_complete,
         ])
     }

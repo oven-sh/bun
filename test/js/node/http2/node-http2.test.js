@@ -11376,3 +11376,43 @@ describe.concurrent("RST_STREAM from the peer while the readable side is open", 
     await withRawClient(onStream, run, NGHTTP2_CANCEL);
   });
 });
+
+describe("pskCallback", () => {
+  const psk = Buffer.alloc(16, 1);
+  const suites = { ciphers: "PSK", maxVersion: "TLSv1.2" };
+
+  async function request(key) {
+    const names = [];
+    const server = http2.createSecureServer(
+      { ...suites, pskIdentityHint: "hint", pskCallback: (socket, identity) => (names.push(identity), psk) },
+      (req, res) => res.end(`${req.httpVersion} ${req.socket.getCipher().name}`),
+    );
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const session = http2.connect(`https://127.0.0.1:${server.address().port}`, {
+      ...suites,
+      checkServerIdentity() {},
+      pskCallback: hint => (names.push(hint), { psk: key, identity: "alice" }),
+    });
+    try {
+      await once(session, "connect");
+      const body = await session.request().setEncoding("utf8").toArray();
+      return { names, outcome: body.join("") };
+    } catch (error) {
+      return { names, outcome: error.code };
+    } finally {
+      session.destroy();
+      server.close();
+    }
+  }
+
+  it("serves a request", async () => {
+    expect(await request(psk)).toEqual({ names: ["hint", "alice"], outcome: "2.0 ECDHE-PSK-CHACHA20-POLY1305" });
+  });
+
+  it("fails with the wrong key", async () => {
+    expect(await request(Buffer.alloc(16, 2))).toEqual({
+      names: ["hint", "alice"],
+      outcome: "ERR_SSL_SSLV3_ALERT_BAD_RECORD_MAC",
+    });
+  });
+});

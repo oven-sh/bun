@@ -97,6 +97,7 @@ const socketHandlerArguments: Readonly<Record<string, readonly b.PlaceLike[]>> =
   session: [socket, b.instance("Buffer").fresh],
   keylog: [socket, b.instance("Buffer").fresh],
   alpnCallback: [socket, b.union(b.string, b.undefined), b.instance("Buffer").fresh],
+  pskCallback: [socket, b.union(b.string, b.strictNull)],
   // The status of the write: 0, or a negative error number.
   writeComplete: [socket, b.f64],
 };

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 46f9db3b8cdb8ba82d5d9fc1ce323afec6ffa6472b75a3ec8cff44fe13e98d3a.
+// Written against that file with the SHA-256 985bd680cebfeaec16719a2453917c3e8f67c800a4ed60844ca190da625301ab.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -361,6 +361,12 @@ function ClientRequest(
     checkServerIdentity !== require("node:tls").checkServerIdentity &&
     this.agent?.options?.checkServerIdentity === undefined
   ) {
+    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+  }
+
+  // The same mark keeps what this request's key established out of the Agent's pools and sessions.
+  const pskCallback = options.pskCallback;
+  if (pskCallback && protocol === "https:" && pskCallback !== this.agent?.options?.pskCallback) {
     options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
   }
 

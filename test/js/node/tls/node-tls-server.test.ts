@@ -1,7 +1,7 @@
 import cluster from "cluster";
 import crypto from "crypto";
 import { readFileSync, realpathSync } from "fs";
-import { bunEnv, bunExe, tls as cert1, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, tls as cert1, isASAN, isDebug, isLinux, isWindows, nodeExe, tempDir } from "harness";
 import http from "http";
 import http2 from "http2";
 import https from "https";
@@ -6773,3 +6773,624 @@ it.concurrent.each(["tls.createServer", "https.createServer", "http2.createSecur
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "from 'drop'\n", stderr: "", exitCode: 0 });
   },
 );
+
+describe("pskCallback", () => {
+  type Options = Record<string, unknown>;
+  type Seen = { server: string[]; client: string[] };
+  type Connected = { client: TLSSocket; serverSideClosed: Promise<unknown>; close?: () => void };
+
+  const psk = Buffer.from("d731ef57be09e5204f0b205b60627028", "hex");
+  const serverDefaults = { ciphers: "PSK", maxVersion: "TLSv1.2", pskCallback: () => psk };
+  const clientDefaults = {
+    ciphers: "PSK",
+    maxVersion: "TLSv1.2",
+    checkServerIdentity: () => undefined,
+    pskCallback: () => ({ psk, identity: "alice" }),
+  };
+  const completed = { server: ["secure"], client: ["secure", "echo ping"] };
+  const serverRefused = {
+    server: ["ERR_SSL_PSK_IDENTITY_NOT_FOUND"],
+    client: ["ERR_SSL_TLSV1_ALERT_UNKNOWN_PSK_IDENTITY"],
+  };
+  const clientRefused = {
+    server: ["ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE"],
+    client: ["ERR_SSL_PSK_IDENTITY_NOT_FOUND"],
+  };
+  const noSharedCipher = { server: ["ERR_SSL_NO_SHARED_CIPHER"], client: ["ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE"] };
+  const text = (bytes: number, fill = "a") => Buffer.alloc(bytes, fill).toString();
+  const closeOf = (socket: Duplex) => new Promise(resolve => socket.once("close", resolve));
+
+  function echo(socket: TLSSocket, seen: string[]) {
+    seen.push("secure");
+    socket.once("data", chunk => socket.end(`echo ${chunk}`));
+  }
+  function watchServer(server: Server, seen: string[]) {
+    const { promise, resolve } = Promise.withResolvers<unknown>();
+    server.once("secureConnection", socket => {
+      echo(socket, seen);
+      socket.on("error", (error: NodeJS.ErrnoException) => seen.push(error.code!));
+      resolve(closeOf(socket));
+    });
+    server.once("tlsClientError", (error: NodeJS.ErrnoException, socket) => {
+      seen.push(error.code!);
+      resolve(socket.closed || closeOf(socket));
+    });
+    return promise;
+  }
+  function wrapAsServer(transport: Duplex, options: Options, seen: string[]) {
+    const socket = new TLSSocket(transport, { ...options, isServer: true });
+    socket.on("secure", () => echo(socket, seen));
+    socket.on("error", (error: NodeJS.ErrnoException) => seen.push(error.code!));
+    return closeOf(socket);
+  }
+  async function listen(server: net.Server) {
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    return { host: "127.0.0.1", port: (server.address() as AddressInfo).port };
+  }
+  async function tcpPair() {
+    const listener = net.createServer();
+    const clientSide = net.connect(await listen(listener));
+    const [[serverSide]] = await Promise.all([once(listener, "connection"), once(clientSide, "connect")]);
+    listener.close();
+    return { clientSide, serverSide: serverSide as net.Socket };
+  }
+
+  const transports: Record<string, (server: Options, client: Options, seen: string[]) => Promise<Connected>> = {
+    async "tls.createServer() and tls.connect()"(serverOptions, clientOptions, seen) {
+      const server = createServer(serverOptions);
+      const serverSideClosed = watchServer(server, seen);
+      const client = connect({ ...clientOptions, ...(await listen(server)) });
+      return { client, serverSideClosed, close: () => server.close() };
+    },
+    async "emit('connection') and tls.connect({ socket })"(serverOptions, clientOptions, seen) {
+      const { clientSide, serverSide } = await tcpPair();
+      const server = createServer(serverOptions);
+      const serverSideClosed = watchServer(server, seen);
+      server.emit("connection", serverSide);
+      return { client: connect({ ...clientOptions, socket: clientSide }), serverSideClosed };
+    },
+    async "new TLSSocket() over a net.Socket"(serverOptions, clientOptions, seen) {
+      const { clientSide, serverSide } = await tcpPair();
+      const serverSideClosed = wrapAsServer(serverSide, serverOptions, seen);
+      return { client: new TLSSocket(clientSide, clientOptions), serverSideClosed };
+    },
+    async "a Duplex"(serverOptions, clientOptions, seen) {
+      const [clientSide, serverSide] = duplexPair();
+      clientSide.on("close", () => serverSide.destroy());
+      serverSide.on("close", () => clientSide.destroy());
+      const serverSideClosed = wrapAsServer(serverSide, serverOptions, seen);
+      return { client: connect({ ...clientOptions, socket: clientSide }), serverSideClosed };
+    },
+  };
+  const [listening] = Object.keys(transports);
+
+  async function finish({ client, serverSideClosed, close }: Connected, seen: Seen, onSecure?: Function) {
+    client.on("secure", () => {
+      if (client.destroyed) return;
+      seen.client.push("secure");
+      onSecure?.(client);
+      client.write("ping");
+    });
+    client.on("data", chunk => seen.client.push(String(chunk)));
+    client.on("error", (error: NodeJS.ErrnoException) => seen.client.push(error.code!));
+    try {
+      await Promise.all([closeOf(client), serverSideClosed]);
+    } finally {
+      close?.();
+    }
+    return seen;
+  }
+  /** Resolves with what each side saw once both sockets have closed. */
+  async function handshake(transport: string, server: Options = {}, client: Options = {}, onSecure?: Function) {
+    const seen: Seen = { server: [], client: [] };
+    const connected = await transports[transport](
+      { ...serverDefaults, ...server },
+      { ...clientDefaults, ...client },
+      seen.server,
+    );
+    return finish(connected, seen, onSecure);
+  }
+
+  describe.each(Object.keys(transports))("%s", transport => {
+    it("completes the handshake", async () => {
+      const calls: unknown[] = [];
+      let session;
+      const seen = await handshake(
+        transport,
+        {
+          pskIdentityHint: "hint",
+          pskCallback(this: TLSSocket, socket: TLSSocket, identity: string) {
+            calls.push(["server", this === socket, socket instanceof TLSSocket, identity, arguments.length]);
+            return psk;
+          },
+        },
+        {
+          pskCallback(this: TLSSocket, hint: string) {
+            calls.push(["client", this instanceof TLSSocket, hint, arguments.length]);
+            return { psk, identity: "alice" };
+          },
+        },
+        (client: TLSSocket) => (session = [client.getProtocol(), client.getCipher().name, client.getPeerCertificate()]),
+      );
+      expect({ seen, calls, session }).toEqual({
+        seen: completed,
+        calls: [
+          ["client", true, "hint", 1],
+          ["server", true, true, "alice", 2],
+        ],
+        session: ["TLSv1.2", "ECDHE-PSK-CHACHA20-POLY1305", {}],
+      });
+    });
+
+    it("fails with the wrong key", async () => {
+      expect(await handshake(transport, { pskCallback: () => Buffer.alloc(psk.length, 1) })).toEqual({
+        server: ["ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC"],
+        client: ["ERR_SSL_SSLV3_ALERT_BAD_RECORD_MAC"],
+      });
+    });
+
+    it.each([null, undefined])("fails if the callback returns %p", async answer => {
+      expect(await handshake(transport, { pskCallback: () => answer })).toEqual(serverRefused);
+      expect(await handshake(transport, {}, { pskCallback: () => answer })).toEqual(clientRefused);
+    });
+
+    it.each(["server", "client"] as const)("a throw on the %s destroys the socket with the error", async side => {
+      let socket: TLSSocket | undefined;
+      const throws = {
+        pskCallback(this: TLSSocket) {
+          socket = this;
+          throw Object.assign(new Error("no key"), { code: "NO_KEY" });
+        },
+      };
+      const seen = await handshake(transport, side === "server" ? throws : {}, side === "client" ? throws : {});
+      expect(seen[side]).toEqual(["NO_KEY"]);
+      expect([...seen.server, ...seen.client]).not.toContain("secure");
+      expect(socket!.destroyed).toBe(true);
+    });
+
+    it.each(["server", "client"] as const)("destroy() on the %s ends the handshake", async side => {
+      const calls: string[] = [];
+      const seen = await handshake(
+        transport,
+        {
+          pskCallback(socket: TLSSocket) {
+            calls.push("server");
+            if (side === "server") socket.destroy();
+            return psk;
+          },
+        },
+        {
+          pskCallback(this: TLSSocket) {
+            calls.push("client");
+            if (side === "client") this.destroy();
+            return { psk, identity: "alice" };
+          },
+        },
+      );
+      expect(calls).toEqual(side === "server" ? ["client", "server"] : ["client"]);
+      expect([...seen.server, ...seen.client]).not.toContain("secure");
+    });
+
+    it("doesn't satisfy requestCert", async () => {
+      const rejected = await handshake(transport, { requestCert: true, rejectUnauthorized: true });
+      expect(rejected.server).toEqual(["UNABLE_TO_GET_ISSUER_CERT"]);
+      expect(rejected.client).not.toContain("echo ping");
+
+      let socket: TLSSocket | undefined;
+      const kept = await handshake(transport, {
+        requestCert: true,
+        rejectUnauthorized: false,
+        pskCallback: (serverSide: TLSSocket) => ((socket = serverSide), psk),
+      });
+      expect([kept, socket!.authorized, socket!.authorizationError]).toEqual([
+        completed,
+        false,
+        "UNABLE_TO_GET_ISSUER_CERT",
+      ]);
+    });
+
+    it.each([undefined, "ALL:!PSK", "ALL:-PSK", "HIGH:ALL,!PSK", tls.DEFAULT_CIPHERS])(
+      "no PSK suite is on with ciphers %p",
+      async ciphers => {
+        expect(await handshake(transport, { ciphers }, { ciphers: "ALL" })).toEqual(noSharedCipher);
+        expect(await handshake(transport, { ciphers: "ALL" }, { ciphers })).toEqual(noSharedCipher);
+      },
+    );
+
+    it("takes the key before the callback's microtasks run", async () => {
+      function wipedAfterReturn() {
+        const copy = Buffer.from(psk);
+        queueMicrotask(() => copy.fill(0));
+        return copy;
+      }
+      expect(await handshake(transport, { pskCallback: wipedAfterReturn })).toEqual(completed);
+      expect(
+        await handshake(transport, {}, { pskCallback: () => ({ psk: wipedAfterReturn(), identity: "alice" }) }),
+      ).toEqual(completed);
+    });
+
+    it("refuses a key whose byteLength property is not its length", async () => {
+      const oversized = () => Object.defineProperty(Buffer.alloc(257, 1), "byteLength", { value: 256 });
+      function detached() {
+        const key = new Uint8Array(psk);
+        return Object.defineProperty(key, "byteLength", { get: () => key.buffer.transfer().byteLength });
+      }
+      function shrunk() {
+        const buffer = new ArrayBuffer(32, { maxByteLength: 32 });
+        return Object.defineProperty(new Uint8Array(buffer, 16, 16), "byteLength", { get: () => buffer.resize(0) });
+      }
+      for (const key of [oversized, detached, shrunk]) {
+        expect(await handshake(transport, { pskCallback: key })).toEqual(serverRefused);
+        expect(await handshake(transport, {}, { pskCallback: () => ({ psk: key(), identity: "alice" }) })).toEqual(
+          clientRefused,
+        );
+      }
+    });
+  });
+
+  it.each([
+    "PSK-AES128-CBC-SHA",
+    "PSK-AES256-CBC-SHA",
+    "ECDHE-PSK-AES128-CBC-SHA",
+    "ECDHE-PSK-AES256-CBC-SHA",
+    "ECDHE-PSK-CHACHA20-POLY1305",
+  ])("PSK selects %s", async suite => {
+    for (const [server, client] of [
+      [suite, "PSK"],
+      ["PSK+HIGH", suite],
+    ]) {
+      let negotiated;
+      const seen = await handshake(
+        listening,
+        { ciphers: server },
+        { ciphers: client },
+        (socket: TLSSocket) => (negotiated = socket.getCipher().name),
+      );
+      expect([seen, negotiated]).toEqual([completed, suite]);
+    }
+  });
+
+  it("kPSK leaves out the ECDHE-PSK suites", async () => {
+    expect(await handshake(listening, { ciphers: "kPSK" }, { ciphers: "ECDHE-PSK-AES128-CBC-SHA" })).toEqual(
+      noSharedCipher,
+    );
+  });
+
+  it("needs a callback on both sides", async () => {
+    expect(await handshake(listening, { pskCallback: undefined })).toEqual(noSharedCipher);
+    expect((await handshake(listening, {}, { pskCallback: undefined })).client).toEqual([
+      "ERR_SSL_NO_CIPHERS_AVAILABLE",
+    ]);
+  });
+
+  it("is not called when TLS 1.3 is negotiated", async () => {
+    let calls = 0;
+    let protocol;
+    const options = { maxVersion: "TLSv1.3", pskCallback: () => void calls++ };
+    const seen = await handshake(
+      listening,
+      { ...options, ...COMMON_CERT },
+      { ...options, ca: COMMON_CERT.cert },
+      (socket: TLSSocket) => (protocol = socket.getProtocol()),
+    );
+    expect({ seen, protocol, calls }).toEqual({ seen: completed, protocol: "TLSv1.3", calls: 0 });
+  });
+
+  it.each(["TLSv1.1", "TLSv1"])("is not called when %s is negotiated", async version => {
+    let calls = 0;
+    const options = { minVersion: version, maxVersion: version, pskCallback: () => void calls++ };
+    expect({ seen: await handshake(listening, options, options), calls }).toEqual({
+      seen: { server: ["ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE"], client: ["ERR_SSL_UNSUPPORTED_PROTOCOL"] },
+      calls: 0,
+    });
+  });
+
+  it("the client gets null if the server sends no hint", async () => {
+    const hints: unknown[] = [];
+    const pskCallback = (hint: unknown) => (hints.push(hint), { psk, identity: "alice" });
+    for (const ciphers of ["PSK-AES128-CBC-SHA", "ECDHE-PSK-AES128-CBC-SHA"]) {
+      expect(await handshake(listening, { ciphers }, { pskCallback })).toEqual(completed);
+    }
+    expect(hints).toEqual([null, null]);
+  });
+
+  it("the default checkServerIdentity finds no certificate to match", async () => {
+    const seen = await handshake(
+      listening,
+      {},
+      { checkServerIdentity: tls.checkServerIdentity, servername: "localhost" },
+    );
+    expect(seen.client).toEqual(["ERR_TLS_CERT_ALTNAME_INVALID"]);
+  });
+
+  it.each([
+    ["a Uint16Array", () => new Uint16Array(new Uint8Array(psk).buffer)],
+    ["a DataView at an offset", () => new DataView(new Uint8Array([0, ...psk, 0]).buffer, 1, psk.length)],
+  ])("the key can be %s", async (_, key) => {
+    expect(await handshake(listening, { pskCallback: key })).toEqual(completed);
+    expect(await handshake(listening, { pskCallback: () => ({ psk: key() }) })).toEqual(completed);
+    expect(await handshake(listening, {}, { pskCallback: () => ({ psk: key(), identity: "alice" }) })).toEqual(
+      completed,
+    );
+  });
+
+  it.each([
+    ["empty", ""],
+    ["128 bytes", text(128)],
+    ["128 bytes in 64 characters", text(128, "é")],
+    ["astral", "🔑"],
+    ["led by a byte order mark", "﻿alice"],
+  ])("an identity and a hint that are %s arrive as they were sent", async (_, name) => {
+    const key = Buffer.alloc(256, 7);
+    const names: unknown[] = [];
+    const seen = await handshake(
+      listening,
+      { pskIdentityHint: name, pskCallback: (_: TLSSocket, identity: string) => (names.push(identity), key) },
+      { pskCallback: (hint: string) => (names.push(hint), { psk: key, identity: name }) },
+    );
+    expect({ seen, names }).toEqual({ seen: completed, names: [name || null, name] });
+  });
+
+  it.each([
+    ["server", "a key of 257 bytes", Buffer.alloc(257), "ERR_INVALID_ARG_VALUE"],
+    ["server", "a key of 129 16-bit elements", { psk: new Uint16Array(129) }, "ERR_INVALID_ARG_VALUE"],
+    ["server", "a string", "key", "ERR_INVALID_ARG_TYPE"],
+    ["server", "an ArrayBuffer", new ArrayBuffer(16), "ERR_INVALID_ARG_TYPE"],
+    ["server", "a promise", Promise.resolve(psk), "ERR_INVALID_ARG_TYPE"],
+    ["client", "a key of 257 bytes", { psk: Buffer.alloc(257), identity: "alice" }, "ERR_INVALID_ARG_VALUE"],
+    ["client", "a key of 129 16-bit elements", { psk: new Uint16Array(129), identity: "a" }, "ERR_INVALID_ARG_VALUE"],
+    ["client", "an identity of 129 bytes", { psk, identity: text(129) }, "ERR_INVALID_ARG_VALUE"],
+    ["client", "an identity of 130 bytes in 65 characters", { psk, identity: text(130, "é") }, "ERR_INVALID_ARG_VALUE"],
+    ["client", "no identity", { psk }, "ERR_INVALID_ARG_TYPE"],
+    ["client", "no key", { identity: "alice" }, "ERR_INVALID_ARG_TYPE"],
+    ["client", "a string", "key", "ERR_INVALID_ARG_TYPE"],
+  ] as const)("the %s fails if the callback returns %s", async (side, _, answer, code) => {
+    const options = { pskCallback: () => answer };
+    const seen = await handshake(listening, side === "server" ? options : {}, side === "client" ? options : {});
+    expect(seen[side]).toEqual([code]);
+    expect([...seen.server, ...seen.client]).not.toContain("secure");
+  });
+
+  it.each([
+    ["server", "secret"],
+    ["server", { psk: "secret" }],
+    ["client", "secret"],
+    ["client", { psk: "secret", identity: "alice" }],
+    ["client", { psk: Buffer.alloc(257, "secret"), identity: "alice" }],
+  ] as const)("the error on the %s doesn't print the key (%#)", async (side, answer) => {
+    let message;
+    const options = {
+      pskCallback(this: TLSSocket) {
+        this.on("error", error => (message = error.message));
+        return answer;
+      },
+    };
+    await handshake(listening, side === "server" ? options : {}, side === "client" ? options : {});
+    expect(message).toMatch(/Received (type string \('\.\.\.'\)|257)$/);
+  });
+
+  it("validates the options", () => {
+    const wrap = (options: Options) => new TLSSocket(duplexPair()[0], { isServer: true, ...options });
+    const pskCallback = () => psk;
+    for (const create of [createServer, https.createServer, http2.createSecureServer, wrap] as Function[]) {
+      for (const [options, code] of [
+        [{ pskCallback: "callback" }, "ERR_INVALID_ARG_TYPE"],
+        [{ pskCallback, pskIdentityHint: 1 }, "ERR_INVALID_ARG_TYPE"],
+        [{ pskCallback, pskIdentityHint: text(129) }, "ERR_INVALID_ARG_VALUE"],
+        [{ pskCallback, pskIdentityHint: text(130, "é") }, "ERR_INVALID_ARG_VALUE"],
+      ]) {
+        expect(() => create(options)).toThrow(expect.objectContaining({ code }));
+      }
+    }
+    expect(() => connect({ socket: duplexPair()[0], pskCallback: "callback" as never })).toThrow(
+      'The "pskCallback" argument must be of type function',
+    );
+    expect(() => createServer({ pskCallback: "callback" as never })).toThrow(
+      'The "options.pskCallback" property must be of type function',
+    );
+  });
+
+  // The identity travels in the clear, so a relay can put any bytes in its place.
+  it.each([
+    ["626f6221", ["bob!"]],
+    ["efbfbd21", ["�!"]],
+    ["ff212121", []],
+    ["c0af2121", []],
+    ["eda08021", []],
+    ["212121e2", []],
+  ])("the server asks about the identity bytes %s only if they are UTF-8", async (hex, asked) => {
+    const identities: string[] = [];
+    const seen: Seen = { server: [], client: [] };
+    const server = createServer({
+      ...serverDefaults,
+      pskCallback: (_: TLSSocket, identity: string) => void identities.push(identity),
+    } as Options);
+    const serverSideClosed = watchServer(server, seen.server);
+    const upstream = net.connect(await listen(server));
+    const [socket, relay] = duplexPair();
+    relay.on("data", (chunk: Buffer) => {
+      const at = chunk.indexOf("00043f3f3f3f", "hex");
+      if (at !== -1) chunk.write(hex, at + 2, "hex");
+      upstream.write(chunk);
+    });
+    upstream.pipe(relay);
+    socket.on("close", () => upstream.destroy());
+    const client = connect({ ...clientDefaults, socket, pskCallback: () => ({ psk, identity: "????" }) } as Options);
+    await finish({ client, serverSideClosed, close: () => server.close() }, seen);
+    expect({ seen, identities }).toEqual({ seen: serverRefused, identities: asked });
+  });
+
+  it("the limits hold if Buffer.byteLength() is replaced", async () => {
+    const { byteLength } = Buffer;
+    const tooLong = text(129);
+    Buffer.byteLength = (value: any, encoding?: any) => (value === tooLong ? 0 : byteLength(value, encoding));
+    try {
+      expect(await handshake(listening, {}, { pskCallback: () => ({ psk, identity: tooLong }) })).toEqual(
+        clientRefused,
+      );
+      expect((await handshake(listening, { pskIdentityHint: tooLong })).server).toEqual(["ERR_INVALID_ARG_TYPE"]);
+    } finally {
+      Buffer.byteLength = byteLength;
+    }
+  });
+
+  // A plain PSK ClientKeyExchange holds only the identity, so a client can send it along with the ClientHello.
+  it.each([
+    ["pskCallback", ["ALPNCallback", "pskCallback"]],
+    ["ALPNCallback", ["ALPNCallback"]],
+  ])("destroy() in %s closes a connection whose first flights were read before the wrap", async (destroyer, called) => {
+    const ciphers = "PSK-AES128-CBC-SHA";
+    const [socket, wire] = duplexPair();
+    const client = connect({ ...clientDefaults, ciphers, socket, ALPNProtocols: ["a"] } as Options);
+    const [clientHello] = await once(wire, "data");
+    client.destroy();
+    const flights = Buffer.concat([clientHello, Buffer.from("160303000b100000070005", "hex"), Buffer.from("alice")]);
+
+    const { clientSide, serverSide } = await tcpPair();
+    try {
+      clientSide.write(flights);
+      while (serverSide.readableLength < flights.length) await once(serverSide, "readable");
+      const calls: string[] = [];
+      const callback = (name: string, answer: unknown) =>
+        function (this: TLSSocket) {
+          calls.push(name);
+          if (name === destroyer) this.destroy();
+          return answer;
+        };
+      const options = {
+        ...serverDefaults,
+        ciphers,
+        ALPNCallback: callback("ALPNCallback", "a"),
+        pskCallback: callback("pskCallback", psk),
+      };
+      await Promise.all([wrapAsServer(serverSide, options, calls), closeOf(clientSide.resume())]);
+      expect(calls).toEqual(called);
+    } finally {
+      clientSide.destroy();
+    }
+  });
+
+  it.each(["server", "client"] as const)("the %s's callback can write to another TLS socket", async side => {
+    const other = createServer(COMMON_CERT);
+    const writer = connect({ ...(await listen(other)), ca: COMMON_CERT.cert });
+    const [[reader]] = await Promise.all([once(other, "secureConnection"), once(writer, "secureConnect")]);
+    try {
+      const options = {
+        pskCallback() {
+          writer.write("from the callback");
+          return { psk, identity: "alice" };
+        },
+      };
+      const seen = await handshake(listening, side === "server" ? options : {}, side === "client" ? options : {});
+      writer.end();
+      const received = (await (reader as TLSSocket).setEncoding("utf8").toArray()).join("");
+      expect({ seen, received }).toEqual({ seen: completed, received: "from the callback" });
+    } finally {
+      writer.destroy();
+      other.close();
+    }
+  });
+
+  it("works with a context that SNI selects", async () => {
+    let asked;
+    const context = tls.createSecureContext(COMMON_CERT);
+    const seen = await handshake(
+      listening,
+      { SNICallback: (name: string, done: Function) => done(null, ((asked = name), context)) },
+      { servername: "psk.example" },
+    );
+    expect([seen, asked]).toEqual([completed, "psk.example"]);
+  });
+
+  describe("sessions", () => {
+    async function sessionFrom(transport: string, serverOptions: Options = {}) {
+      let session: Buffer | undefined;
+      const keep = (client: TLSSocket) => (session = Buffer.from(client.getSession()!));
+      expect(await handshake(transport, serverOptions, {}, keep)).toEqual(completed);
+      return session!;
+    }
+
+    it("the server that issued a session resumes it", async () => {
+      let calls = 0;
+      const server = createServer({ ...serverDefaults, pskCallback: () => (calls++, psk) } as Options);
+      const address = await listen(server);
+      const reused: boolean[] = [];
+      let session: Buffer | undefined;
+      try {
+        for (let i = 0; i < 2; i++) {
+          const seen: Seen = { server: [], client: [] };
+          const serverSideClosed = watchServer(server, seen.server);
+          const client = connect({ ...clientDefaults, ...address, session } as Options);
+          await finish({ client, serverSideClosed }, seen, () => {
+            reused.push(client.isSessionReused());
+            session = Buffer.from(client.getSession()!);
+          });
+          expect([seen, client.authorized]).toEqual([completed, true]);
+          server.removeAllListeners("tlsClientError");
+        }
+        expect({ reused, calls }).toEqual({ reused: [false, true], calls: 1 });
+      } finally {
+        server.close();
+      }
+    });
+
+    it.each(Object.keys(transports))("another server with the same options doesn't: %s", async transport => {
+      const session = await sessionFrom(transport);
+      expect(await handshake(transport, { pskCallback: () => null }, { session })).toEqual(serverRefused);
+    });
+
+    it("a tls.Server doesn't share the SecureContext that setSecureContext() is given", async () => {
+      const secureContext = tls.createSecureContext(serverDefaults as Options);
+      const session = await sessionFrom("a Duplex", { secureContext });
+
+      const seen: Seen = { server: [], client: [] };
+      const server = createServer({ pskCallback: () => null });
+      server.setSecureContext(secureContext as never);
+      const serverSideClosed = watchServer(server, seen.server);
+      const { clientSide, serverSide } = await tcpPair();
+      server.emit("connection", serverSide);
+      const client = connect({ ...clientDefaults, socket: clientSide, session } as Options);
+      expect(await finish({ client, serverSideClosed }, seen)).toEqual(noSharedCipher);
+    });
+  });
+
+  it.concurrent.skipIf(!nodeExe()).each([
+    ["TLSv1.2", "PSK-AES128-CBC-SHA", ["alice"], "hint\necho ping\n"],
+    ["TLSv1.2", "ECDHE-PSK-CHACHA20-POLY1305", ["alice"], "hint\necho ping\n"],
+    ["TLSv1.1", "PSK-AES128-CBC-SHA:@SECLEVEL=0", [], "hint\nERR_SSL_TLSV1_ALERT_UNKNOWN_PSK_IDENTITY\n"],
+  ])("an OpenSSL client that offers %s and %s", async (version, ciphers, asked, output) => {
+    const identities: string[] = [];
+    const server = createServer({
+      ...serverDefaults,
+      minVersion: "TLSv1",
+      pskIdentityHint: "hint",
+      pskCallback: (_: TLSSocket, identity: string) => (identities.push(identity), psk),
+    } as Options);
+    watchServer(server, []);
+    const options = { ...(await listen(server)), ciphers, minVersion: version, maxVersion: version };
+    const script = `
+      const client = tls.connect({
+        ...${JSON.stringify(options)},
+        checkServerIdentity() {},
+        pskCallback(hint) {
+          console.log(hint);
+          return { psk: Buffer.from("${psk.toString("hex")}", "hex"), identity: "alice" };
+        },
+      }, () => client.write("ping"));
+      client.on("data", chunk => console.log(String(chunk)));
+      client.on("error", error => console.log(error.code));
+    `;
+    try {
+      await using proc = Bun.spawn({ cmd: [nodeExe()!, "-e", script], env: bunEnv, stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, identities, exitCode }).toEqual({
+        stdout: output,
+        stderr: "",
+        identities: asked,
+        exitCode: 0,
+      });
+    } finally {
+      server.close();
+    }
+  });
+});

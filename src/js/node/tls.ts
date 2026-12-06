@@ -13,6 +13,7 @@ const {
   nativeCiphersAndVersions,
   normalizePemKeyOption,
   processPfxOptions,
+  readPskOptions,
   readSecureContextOptions,
   stripTls13CipherNames,
   validateSecureContextOptions,
@@ -33,6 +34,7 @@ const {
   kAcceptedTLS,
   kArmHandshakeTimeout,
   kPreHandshakeWrite,
+  kPsk,
   kSecureConnectDone,
   kSNIContexts,
   kStandaloneWrap,
@@ -622,6 +624,8 @@ function TLSSocket(socket?, options?) {
   // They mean nothing to a client, so Node doesn't look at a client's.
   if (isServer) takeServerCallbacks(this, options);
 
+  const psk = (this[kPsk] = readPskOptions(options, false));
+
   const { ALPNProtocols, secureContext } = options;
   if (ALPNProtocols) {
     convertALPNProtocols(ALPNProtocols, this);
@@ -641,8 +645,8 @@ function TLSSocket(socket?, options?) {
       checkCipherMatch(ciphers);
     }
   }
-  // Cached by digest. createSecureContext() and new tls.SecureContext() own theirs.
-  this[ksecureContext] = secureContext || newSecureContext(options, true, true);
+  // Cached by digest. createSecureContext() and new tls.SecureContext() own theirs. So does a PSK server: the digest names no callback, and a resumed session asks none.
+  this[ksecureContext] = secureContext || newSecureContext(options, !(isServer && psk), true);
   if (!secureContext) this[kservername] = options.servername;
   this.secureConnecting = true;
   const checkServerIdentityOption = options.checkServerIdentity;
@@ -984,6 +988,7 @@ function Server(options, secureConnectionListener): void {
     throw $ERR_INVALID_ARG_TYPE("options", "object", options);
   }
   if (options != null) takeServerCallbacks(this, options);
+  const psk = options != null ? readPskOptions(options, true) : undefined;
 
   // The listener belongs on "secureConnection", not "connection": do not let
   // the net.Server constructor register it.
@@ -1123,7 +1128,7 @@ function Server(options, secureConnectionListener): void {
       contextOptions = staged;
       ObjectAssign(this, staged);
     }
-    this._sharedCreds = isContext ? options : own;
+    this._sharedCreds = isContext && !psk ? options : own;
   };
 
   this[buntls] = function (host) {
@@ -1135,6 +1140,7 @@ function Server(options, secureConnectionListener): void {
         requestCert: this._requestCert,
         ALPNProtocols: this.ALPNProtocols,
         contexts,
+        [kPsk]: psk,
       },
       TLSSocket,
     ];
@@ -1163,6 +1169,8 @@ function Server(options, secureConnectionListener): void {
       SNICallback: this._SNICallback ?? (contexts.size ? SNICallback : undefined),
       ALPNProtocols: this.ALPNProtocols,
       ALPNCallback: this._ALPNCallback,
+      pskCallback: psk?.callback,
+      pskIdentityHint: psk?.identityHint,
     });
     wrapped.server = this;
     wrapped._requestCert = this._requestCert;

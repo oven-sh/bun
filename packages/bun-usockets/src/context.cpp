@@ -496,6 +496,12 @@ struct us_listen_socket_t *us_listen_socket_next(struct us_listen_socket_t *ls) 
 
 void us_listen_socket_set_shared(struct us_listen_socket_t *ls) {
     ls->shared = 1;
+    /* The option is the socket's, not the descriptor's: the other process would see a client that
+     * sends nothing only once the deferral has timed out, or never. */
+    if (ls->deferred_accept) {
+        bsd_clear_defer_accept(us_poll_fd(&ls->s.p));
+        ls->deferred_accept = 0;
+    }
 }
 
 /* ── Connect ────────────────────────────────────────────────────────────── */

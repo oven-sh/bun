@@ -11,6 +11,8 @@ export default {
   kForeignListener: Symbol("kForeignListener"),
   // A function that node:http puts on a socket it handed to 'connect' or 'upgrade'. net.Socket calls it when the connection has closed.
   kHandleClosed: Symbol("kHandleClosed"),
+  // http.Server.prototype method: it listens through Bun.serve. Only a server whose `_handle` is what Bun.serve returned has it.
+  kHttpRealListen: Symbol("kRealListen"),
   kPreHandshakeWrite: Symbol("kPreHandshakeWrite"),
   // net.Socket.prototype method for child_process: Node's handle.readStop().
   kReadStop: Symbol("kReadStop"),

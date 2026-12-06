@@ -644,14 +644,21 @@ struct ExportedSocket {
 
 #[cfg(windows)]
 impl ExportedSocket {
-    fn new(fd: Fd, peer_pid: u32) -> Option<Self> {
+    fn new(fd: Fd, peer_pid: u32) -> Result<Self, bun_sys::Error> {
         let mut info = Box::new(ProtocolInfo([0; ipc_frame::SOCKET_INFO_LEN]));
         let socket = fd.native() as bun_uws::LIBUS_SOCKET_DESCRIPTOR;
         // SAFETY: `info` has the size and alignment of the `WSAPROTOCOL_INFOW` that the call writes.
         let rc = unsafe {
             bun_uws::socket_transfer::bsd_socket_export(socket, peer_pid, (&raw mut *info).cast())
         };
-        (rc == 0).then(|| Self {
+        if rc != 0 {
+            // `rc` is the `WSAGetLastError()` of `WSADuplicateSocketW`.
+            return Err(bun_sys::Error::from_win32(
+                bun_sys::windows::Win32Error::from_raw(rc as u16),
+                bun_sys::Tag::write,
+            ));
+        }
+        Ok(Self {
             fd,
             peer_pid,
             info,
@@ -713,8 +720,8 @@ impl Handle {
         peer_pid: u32,
         js: JSValue,
         close_on_complete: bool,
-    ) -> Option<Self> {
-        Some(Self {
+    ) -> Result<Self, bun_sys::Error> {
+        Ok(Self {
             socket: ExportedSocket::new(fd, peer_pid)?,
             js: js.protected(),
             close_on_complete,
@@ -1428,8 +1435,7 @@ impl SendQueue {
                         if let Some(Handle { socket, .. }) = &mut item.handle
                             && !self.pending_close.get()
                             && !self.windows.try_close_after_write.get()
-                            && let Some(reexported) =
-                                ExportedSocket::new(socket.fd, socket.peer_pid)
+                            && let Ok(reexported) = ExportedSocket::new(socket.fd, socket.peer_pid)
                         {
                             *socket = reexported;
                         }

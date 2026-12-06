@@ -6,6 +6,11 @@ interface UDPSocket {
 interface IpcSendOptions {
   keepOpen?: boolean;
 }
+/** What this file reads of an `http.Server` (node/_http_server.ts). `_handle` is what `Bun.serve` returned, while it listens. */
+interface HttpServer {
+  [kHttpRealListen: symbol]: unknown;
+  _handle: object | null;
+}
 /**
  * @typedef {Object} Serialized
  * @property {"NODE_HANDLE"} cmd
@@ -23,8 +28,6 @@ interface IpcSendOptions {
 export function serialize(message: unknown, handle: unknown, options: unknown) {
   const net = require("node:net");
   if (handle instanceof net.Server) {
-    // The handle of an https.Server is none that a net.Server can adopt.
-    if (handle[require("internal/http").kRealListen]) throw $ERR_INVALID_HANDLE_TYPE();
     const native = handle._handle;
     if (!native) return null;
     return [native, { cmd: "NODE_HANDLE", msg: message, type: "net.Server" }];
@@ -55,6 +58,12 @@ export function serialize(message: unknown, handle: unknown, options: unknown) {
     const native = handle[kStateSymbol]?.handle?.socket;
     if (!native) return null;
     return [native, { cmd: "NODE_HANDLE", msg: message, type: "dgram.Socket", dgramType: (handle as UDPSocket).type }];
+  }
+  // An http.Server is no net.Server here. The receiver gets a net.Server on its listening socket, as from Node.
+  if ((handle as HttpServer)[require("internal/net/symbols").kHttpRealListen]) {
+    const native = (handle as HttpServer)._handle;
+    if (!native) return null;
+    return [native, { cmd: "NODE_HANDLE", msg: message, type: "net.Server" }];
   }
   throw $ERR_INVALID_HANDLE_TYPE();
 }

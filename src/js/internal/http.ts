@@ -1,4 +1,5 @@
 const { isIPv4 } = require("internal/net/isIP");
+const { kHttpRealListen: kRealListen } = require("internal/net/symbols");
 
 const { drainMicrotasks } = $cpp("NodeHTTP.cpp", "createNodeHTTPInternalBinding") as { drainMicrotasks: () => void };
 
@@ -11,7 +12,6 @@ const kHandle = Symbol("handle");
 const kLeaveHttp = Symbol("kLeaveHttp");
 // On a server socket: the stream that 'upgrade' got in its place, while the body of the request is incomplete.
 const kUpgradeStream = Symbol("kUpgradeStream");
-const kRealListen = Symbol("kRealListen");
 const noBodySymbol = Symbol("noBody");
 const tlsSymbol = Symbol("tls");
 const kAbortController = Symbol.for("kAbortController");

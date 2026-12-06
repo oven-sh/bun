@@ -1363,6 +1363,17 @@ int bsd_set_defer_accept(LIBUS_SOCKET_DESCRIPTOR listenFd) {
 #endif
 }
 
+void bsd_clear_defer_accept(LIBUS_SOCKET_DESCRIPTOR listenFd) {
+#if defined(TCP_DEFER_ACCEPT)
+    int timeout = 0;
+    setsockopt(listenFd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &timeout, sizeof(timeout));
+#elif defined(SO_ACCEPTFILTER)
+    setsockopt(listenFd, SOL_SOCKET, SO_ACCEPTFILTER, NULL, 0);
+#else
+    (void) listenFd;
+#endif
+}
+
 // return LIBUS_SOCKET_ERROR or the fd that represents listen socket
 // listen both on ipv6 and ipv4
 int bsd_socket_export(LIBUS_SOCKET_DESCRIPTOR fd, unsigned int target_pid, void *info_out) {

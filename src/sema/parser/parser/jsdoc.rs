@@ -453,17 +453,15 @@ impl<const GENERAL: bool, const COMMENTS: bool> Syntax for Parser<'_, GENERAL, C
             let import = syntax::Import {
                 has_clause: false,
                 entry: at,
-                end: at.start as u32,
             };
             return (import, at);
         }
         let first = self.begin_first_parse();
-        let (_, end, has_clause) = self.jsdoc_import(at);
+        let (_, has_clause) = self.jsdoc_import(at);
         let after = self.end_first_parse(&first);
         let import = syntax::Import {
             has_clause,
             entry: at,
-            end,
         };
         (import, after)
     }
@@ -709,8 +707,8 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
     }
 
     /// `parseImportTag`, from `afterImportTagPos` to `tryParseImportAttributes`, at the token `at`. Returns the
-    /// declaration (not yet added to the file), the start of the token after it, and `importClause != nil`.
-    fn jsdoc_import(&mut self, at: JSDocScannerState) -> (Import, u32, bool) {
+    /// declaration (not yet added to the file) and `importClause != nil`.
+    fn jsdoc_import(&mut self, at: JSDocScannerState) -> (Import, bool) {
         let clause_start = at.start as u32;
         let imports = self.f.imports.len();
         self.resume(at);
@@ -790,7 +788,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             attributes,
             loaded_as: Atom::NONE,
         };
-        (declaration, self.pos(), has_clause)
+        (declaration, has_clause)
     }
 
     /// `parseNamedImports`: pushes the specifiers on their stack. They belong to the next declaration that's added.

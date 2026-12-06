@@ -743,6 +743,10 @@ pub struct Options {
     pub no_unused_parameters: bool,
     pub resolve_json_module: bool,
     pub no_unchecked_side_effect_imports: bool,
+    /// Not an option of TypeScript. See `errors_holes`.
+    pub no_unchecked_spreads: bool,
+    /// Not an option of TypeScript. See `errors_holes`.
+    pub no_any_from_conditional_types: bool,
     /// `deduplicatePackages: false`: two installed copies of a package are distinct packages.
     pub retains_duplicate_packages: bool,
     /// `forceConsistentCasingInFileNames`
@@ -1099,6 +1103,8 @@ impl Options {
         options.lib_replacement = specified(b"libReplacement").unwrap_or(before_6);
         options.trace_resolution = flag(b"traceResolution");
         options.no_unchecked_indexed_access = flag(b"noUncheckedIndexedAccess");
+        options.no_unchecked_spreads = flag(b"noUncheckedSpreads");
+        options.no_any_from_conditional_types = flag(b"noAnyFromConditionalTypes");
         options.no_property_access_from_index_signature =
             flag(b"noPropertyAccessFromIndexSignature");
         options.exact_optional_property_types = flag(b"exactOptionalPropertyTypes");

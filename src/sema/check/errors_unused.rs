@@ -1372,6 +1372,22 @@ impl Unused<'_, '_> {
                 self.note_name(scope, first, meaning, bit);
             }
         }
+        // `T when feature()`, `{ x | isValid(x) }`
+        for it in hir.qualifiers.iter() {
+            if !matches!(
+                it.kind,
+                QualifierKind::When | QualifierKind::That | QualifierKind::Refines
+            ) {
+                continue;
+            }
+            let text = &hir.text[it.operand.0 as usize..it.operand.1 as usize];
+            for name in names_in(text) {
+                if let Some(name) = self.atoms.lookup(name) {
+                    let scope = bound.type_scope[it.ty.idx()];
+                    self.note_name(scope, name, SymFlags::VALUE, ALL);
+                }
+            }
+        }
         for (i, s) in hir.stmts.iter().enumerate() {
             if matches!(bound.parent_of_stmt(StmtId(i as u32)), Parent::None) {
                 continue;
@@ -2495,4 +2511,39 @@ impl Checker<'_, '_> {
             }
         }
     }
+}
+
+/// The words of an expression that aren't in a string or a comment.
+fn names_in(text: &[u8]) -> Vec<&[u8]> {
+    let is_part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | 0x80..);
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some(&first) = rest.first() {
+        let length = match rest {
+            [b'"' | b'\'', ..] => {
+                let mut at = 1;
+                while at < rest.len() && rest[at] != first {
+                    at += if rest[at] == b'\\' { 2 } else { 1 };
+                }
+                at + 1
+            }
+            [b'/', b'/', ..] => {
+                let end = bun_core::strings::index_of_char_usize(rest, b'\n');
+                end.unwrap_or(rest.len())
+            }
+            [b'/', b'*', ..] => {
+                let end = bun_core::strings::index_of(&rest[2..], b"*/");
+                end.map_or(rest.len(), |it| it + 4)
+            }
+            _ => match rest.iter().take_while(|it| is_part(it)).count() {
+                0 => 1,
+                length => {
+                    names.push(&rest[..length]);
+                    length
+                }
+            },
+        };
+        rest = rest.get(length..).unwrap_or_default();
+    }
+    names
 }

@@ -42,6 +42,9 @@ pub trait FdExt: Copy + Sized {
     /// Use fd API to implement `node:fs` close: EBADF must surface to the caller.
     /// Consider fd the raw close method.
     fn close_allowing_standard_io(self, return_address: Option<usize>) -> Option<sys::Error>;
+    /// `close_allowing_standard_io` without the debug report of EBADF, for a number that script was given
+    /// and may have closed: there EBADF is an answer and not a use after close.
+    fn close_without_ebadf_report(self) -> Option<sys::Error>;
     fn make_path_u8(self, subpath: &[u8]) -> sys::Maybe<()>;
     fn delete_tree(self, subpath: &[u8]) -> sys::Maybe<()>;
 }
@@ -80,87 +83,7 @@ impl FdExt for Fd {
             &fd_fmt_buf[..len]
         };
 
-        let result: Option<sys::Error> = {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            {
-                debug_assert!(self.native() >= 0);
-                // Raw `SYS_close` via rustix — no glibc wrapper (which is a
-                // pthread cancellation point). Never retry on EINTR.
-                match sys::linux_syscall::close(self.native()) {
-                    Err(e) if e == libc::EBADF => Some(sys::Error {
-                        errno: sys::E::EBADF as _,
-                        syscall: sys::Tag::close,
-                        fd: self,
-                        ..Default::default()
-                    }),
-                    _ => None,
-                }
-            }
-            #[cfg(target_os = "freebsd")]
-            {
-                debug_assert!(self.native() >= 0);
-                match sys::get_errno(sys::safe_libc::close(self.native())) {
-                    sys::E::EBADF => Some(sys::Error {
-                        errno: sys::E::EBADF as _,
-                        syscall: sys::Tag::close,
-                        fd: self,
-                        ..Default::default()
-                    }),
-                    _ => None,
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                debug_assert!(self.native() >= 0);
-                match sys::get_errno(close_nocancel(self.native())) {
-                    sys::E::EBADF => Some(sys::Error {
-                        errno: sys::E::EBADF as _,
-                        syscall: sys::Tag::close,
-                        fd: self,
-                        ..Default::default()
-                    }),
-                    _ => None,
-                }
-            }
-            #[cfg(windows)]
-            {
-                use sys::windows::NTSTATUS;
-                match self.decode_windows() {
-                    // It decodes to ntdll's handle; `close(AT_FDCWD)` is EBADF too.
-                    _ if self == Fd::cwd() => Some(sys::Error {
-                        errno: sys::E::EBADF as _,
-                        syscall: sys::Tag::CloseHandle,
-                        fd: self,
-                        ..Default::default()
-                    }),
-                    // Node.js does not close the standard descriptors either.
-                    DecodeWindows::Crt(0..=2) => None,
-                    DecodeWindows::Crt(file_number) => {
-                        unsafe extern "C" {
-                            safe fn _close(fd: c_int) -> c_int;
-                        }
-                        if _close(file_number) == 0 {
-                            None
-                        } else {
-                            Some(sys::Error::new(sys::E::EBADF, sys::Tag::close).with_fd(self))
-                        }
-                    }
-                    DecodeWindows::Windows(handle) => {
-                        unsafe extern "system" {
-                            // safe: by-value `HANDLE` only; bad/stale handle →
-                            // `STATUS_INVALID_HANDLE`, never UB (mirrors POSIX
-                            // `close(fd)` → `EBADF`, which is `safe fn` in
-                            // `safe_libc`).
-                            safe fn NtClose(Handle: bun_windows_sys::HANDLE) -> NTSTATUS;
-                        }
-                        match NtClose(handle) {
-                            NTSTATUS::SUCCESS => None,
-                            rc => Some(sys::Error::new(rc, sys::Tag::CloseHandle).with_fd(self)),
-                        }
-                    }
-                }
-            }
-        };
+        let result = self.close_without_ebadf_report();
 
         #[cfg(debug_assertions)]
         {
@@ -190,6 +113,88 @@ impl FdExt for Fd {
             let _ = return_address;
         }
         result
+    }
+
+    fn close_without_ebadf_report(self) -> Option<sys::Error> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            debug_assert!(self.native() >= 0);
+            // Raw `SYS_close` via rustix — no glibc wrapper (which is a
+            // pthread cancellation point). Never retry on EINTR.
+            match sys::linux_syscall::close(self.native()) {
+                Err(e) if e == libc::EBADF => Some(sys::Error {
+                    errno: sys::E::EBADF as _,
+                    syscall: sys::Tag::close,
+                    fd: self,
+                    ..Default::default()
+                }),
+                _ => None,
+            }
+        }
+        #[cfg(target_os = "freebsd")]
+        {
+            debug_assert!(self.native() >= 0);
+            match sys::get_errno(sys::safe_libc::close(self.native())) {
+                sys::E::EBADF => Some(sys::Error {
+                    errno: sys::E::EBADF as _,
+                    syscall: sys::Tag::close,
+                    fd: self,
+                    ..Default::default()
+                }),
+                _ => None,
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            debug_assert!(self.native() >= 0);
+            match sys::get_errno(close_nocancel(self.native())) {
+                sys::E::EBADF => Some(sys::Error {
+                    errno: sys::E::EBADF as _,
+                    syscall: sys::Tag::close,
+                    fd: self,
+                    ..Default::default()
+                }),
+                _ => None,
+            }
+        }
+        #[cfg(windows)]
+        {
+            use sys::windows::NTSTATUS;
+            match self.decode_windows() {
+                // It decodes to ntdll's handle; `close(AT_FDCWD)` is EBADF too.
+                _ if self == Fd::cwd() => Some(sys::Error {
+                    errno: sys::E::EBADF as _,
+                    syscall: sys::Tag::CloseHandle,
+                    fd: self,
+                    ..Default::default()
+                }),
+                // Node.js does not close the standard descriptors either.
+                DecodeWindows::Crt(0..=2) => None,
+                DecodeWindows::Crt(file_number) => {
+                    unsafe extern "C" {
+                        safe fn _close(fd: c_int) -> c_int;
+                    }
+                    if _close(file_number) == 0 {
+                        None
+                    } else {
+                        Some(sys::Error::new(sys::E::EBADF, sys::Tag::close).with_fd(self))
+                    }
+                }
+                DecodeWindows::Windows(handle) => {
+                    unsafe extern "system" {
+                        // safe: by-value `HANDLE` only; bad/stale handle →
+                        // `STATUS_INVALID_HANDLE`, never UB (mirrors POSIX
+                        // `close(fd)` → `EBADF`, which is `safe fn` in
+                        // `safe_libc`).
+                        safe fn NtClose(Handle: bun_windows_sys::HANDLE) -> NTSTATUS;
+                    }
+                    match NtClose(handle) {
+                        NTSTATUS::SUCCESS => None,
+                        rc => Some(sys::Error::new(rc, sys::Tag::CloseHandle).with_fd(self)),
+                    }
+                }
+            }
+        }
     }
 
     fn make_path_u8(self, subpath: &[u8]) -> sys::Maybe<()> {

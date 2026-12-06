@@ -713,9 +713,16 @@ declare module "bun" {
     credentials?: import("undici-types").RequestCredentials | undefined;
 
     /**
-     * @default true
+     * When `true`, the worker tracks the file descriptors that it opens with `fs.open()` and
+     * `fs.openSync()`. When the worker exits, Bun closes the ones that the worker did not close
+     * with `fs.close()` or `fs.closeSync()`.
+     *
+     * The `Worker` of `node:worker_threads` has the same option. There the default is `true`,
+     * and a worker that a tracking worker creates always tracks.
+     *
+     * @default false
      */
-    // trackUnmanagedFds?: boolean;
+    trackUnmanagedFds?: boolean | undefined;
     // resourceLimits?: import("worker_threads").ResourceLimits;
 
     /**

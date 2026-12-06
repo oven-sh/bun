@@ -841,6 +841,7 @@ class Worker extends EventEmitter {
     // The `= {}` default only covers undefined; normalize null too so the
     // option accesses below don't throw on `new Worker(file, null)`.
     options ??= {};
+    const givenOptions = options;
 
     this.#name = normalizeWorkerName(options.name);
 
@@ -930,6 +931,9 @@ class Worker extends EventEmitter {
           ? [...options.transferList, portToWorker, parentPortForWorker, ...stdioTransfer]
           : [portToWorker, parentPortForWorker, ...stdioTransfer],
       };
+      // node reads `options.trackUnmanagedFds` once, and an inherited or non-enumerable one counts. The spread was that
+      // read if it copied the key.
+      if (!("trackUnmanagedFds" in options)) options.trackUnmanagedFds = givenOptions.trackUnmanagedFds;
 
       // env: SHARE_ENV becomes a native boolean flag so it passes native option
       // validation and the native side skips the env snapshot and shares the store.

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 63e54d9471f76ebf36398bcca65446692bb7c7ac6fe099d9afdd652ca26ca4ee.
+// Written against that file with the SHA-256 443ec2fd3d43a71b97ac2a90a8ade48befd1768812f0d35c6c387422f778651b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -878,6 +878,7 @@ class Worker extends EventEmitter {
     // The `= {}` default only covers undefined; normalize null too so the
     // option accesses below don't throw on `new Worker(file, null)`.
     options ??= {};
+    const givenOptions = options;
 
     this.#name = normalizeWorkerName(options.name);
 
@@ -967,6 +968,9 @@ class Worker extends EventEmitter {
           ? [...options.transferList, portToWorker, parentPortForWorker, ...stdioTransfer]
           : [portToWorker, parentPortForWorker, ...stdioTransfer],
       };
+      // node reads `options.trackUnmanagedFds` once, and an inherited or non-enumerable one counts. The spread was that
+      // read if it copied the key.
+      if (!("trackUnmanagedFds" in options)) options.trackUnmanagedFds = givenOptions.trackUnmanagedFds;
 
       // env: SHARE_ENV becomes a native boolean flag so it passes native option
       // validation and the native side skips the env snapshot and shares the store.

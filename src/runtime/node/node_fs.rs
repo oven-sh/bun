@@ -1332,9 +1332,17 @@ mod _async_tasks {
         }
     }
     impl FsReturn for sys::File {
+        /// Where every form of `fs.open()` gives script its number.
         #[inline]
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
-            Ok(crate::node::types::FdJsc::to_js(self.into_raw(), global))
+            let number = crate::node::types::FdJsc::to_js(self.into_raw(), global);
+            let unmanaged_fds = &global.bun_vm().unmanaged_fds;
+            if unmanaged_fds.is_tracking()
+                && let Some(fd) = <FD as crate::node::types::FdJsc>::from_js(number)
+            {
+                unmanaged_fds.add(fd);
+            }
+            Ok(number)
         }
     }
     impl FsReturn for StringOrBuffer<'_> {
@@ -3425,6 +3433,7 @@ pub(crate) mod args {
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<Close> {
             let fd = FD::from_js_required(ctx, arguments)?;
+            arguments.vm.unmanaged_fds.remove(fd);
             Ok(Close { fd })
         }
     }

@@ -13,7 +13,7 @@ describe("Worker destruction", () => {
     });
   });
 
-  test.failing("trackUnmanagedFds: what fs.open() returned is closed when the Worker exits", async () => {
+  test("trackUnmanagedFds: what fs.open() returned is closed when the Worker exits", async () => {
     const worker = new Worker(
       `require("worker_threads").parentPort.postMessage(require("fs").openSync(process.execPath))`,
       {
@@ -132,6 +132,260 @@ describe("Worker destruction", () => {
   });
 });
 
+// What a Worker of node:worker_threads closes when it exits, and what it leaves open. Node.js v26.3.0 gives the same answers.
+describe.concurrent("trackUnmanagedFds", () => {
+  // Runs in a process of its own, in which nothing else opens a descriptor. A number that was closed can name another file
+  // by now, so each Worker opens a file of its own, and isOpen() asks whether the number still names that file.
+  const fixture = (body: string) => `
+    const { Worker } = require("node:worker_threads");
+    const fs = require("node:fs");
+    const path = require("node:path");
+    let files = 0;
+    function newFile() {
+      const file = path.join(__dirname, "file" + files);
+      fs.writeFileSync(file, Buffer.alloc(++files, "x"));
+      return file;
+    }
+    function isOpen(fd, file) {
+      try {
+        const opened = fs.fstatSync(fd, { bigint: true });
+        const named = fs.statSync(file, { bigint: true });
+        return opened.ino === named.ino && opened.dev === named.dev && opened.size === named.size;
+      } catch {
+        return false;
+      }
+    }
+    function stateOf(fd, file) {
+      if (fd < 0) throw new Error("the Worker opened nothing");
+      if (!isOpen(fd, file)) return "closed";
+      fs.closeSync(fd);
+      return "open";
+    }
+    // Runs source in a Worker, which gives report() the descriptor that it opened. Answers with the state of that descriptor
+    // after the "exit" event of the Worker, and with the exit code.
+    async function run(source, options = {}, terminate = false) {
+      const file = newFile();
+      const shared = new Int32Array(new SharedArrayBuffer(4)).fill(-1);
+      const worker = new Worker(
+        'const { parentPort, workerData: { file, shared } } = require("node:worker_threads"); const fs = require("node:fs");' +
+          "const report = fd => { Atomics.store(shared, 0, fd); parentPort.postMessage(fd); };" +
+          source,
+        Object.assign(options, { eval: true, workerData: { file, shared } }),
+      );
+      worker.on("error", error => error.message === "expected" || console.error(error));
+      if (terminate) worker.once("message", () => worker.terminate());
+      const exitCode = await new Promise(resolve => worker.on("exit", resolve));
+      return [stateOf(Atomics.load(shared, 0), file), exitCode];
+    }
+    (async () => {
+      ${body}
+    })();
+  `;
+
+  async function runFixture(body: string, files: Record<string, string> = {}) {
+    using dir = tempDir("track-unmanaged-fds", { ...files, "main.js": fixture(body) });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return JSON.parse(stdout);
+  }
+
+  test("the option is read as Node.js reads it: !!(options.trackUnmanagedFds ?? true), once", async () => {
+    const result = await runFixture(`
+      let getterCalls = 0;
+      const options = {
+        "omitted": {},
+        "undefined": { trackUnmanagedFds: undefined },
+        "null": { trackUnmanagedFds: null },
+        "true": { trackUnmanagedFds: true },
+        "1": { trackUnmanagedFds: 1 },
+        "'false'": { trackUnmanagedFds: "false" },
+        "{}": { trackUnmanagedFds: {} },
+        "false": { trackUnmanagedFds: false },
+        "0": { trackUnmanagedFds: 0 },
+        "''": { trackUnmanagedFds: "" },
+        "NaN": { trackUnmanagedFds: NaN },
+        "inherited false": Object.create({ trackUnmanagedFds: false }),
+        "false that is not enumerable": Object.defineProperty({}, "trackUnmanagedFds", { value: false }),
+        "getter of false": { get trackUnmanagedFds() { getterCalls++; return false; } },
+      };
+      const result = {};
+      await Promise.all(
+        Object.entries(options).map(async ([name, value]) => {
+          result[name] = (await run("report(fs.openSync(file));", value))[0];
+        }),
+      );
+      console.log(JSON.stringify({ ...result, getterCalls }));
+    `);
+    expect(result).toEqual({
+      "omitted": "closed",
+      "undefined": "closed",
+      "null": "closed",
+      "true": "closed",
+      "1": "closed",
+      "'false'": "closed",
+      "{}": "closed",
+      "false": "open",
+      "0": "open",
+      "''": "open",
+      "NaN": "open",
+      "inherited false": "open",
+      "false that is not enumerable": "open",
+      "getter of false": "open",
+      getterCalls: 1,
+    });
+  });
+
+  test("what every form of fs.open() gave is closed however the Worker exits, and left open with `false`", async () => {
+    const result = await runFixture(`
+      const open = "report(fs.openSync(file));";
+      const idle = "setInterval(() => {}, 1000);";
+      const scenarios = {
+        "openSync, the loop drains": [open],
+        "openSync, process.exit()": [open + "process.exit(3);"],
+        "openSync, an uncaught exception": [open + "setImmediate(() => { throw new Error('expected'); });"],
+        "openSync, terminate()": [open + idle, true],
+        "open": ["fs.open(file, (error, fd) => report(fd));"],
+        "promisified open": ["require('node:util').promisify(fs.open)(file).then(report);"],
+        "read stream, terminate()": [
+          "const stream = fs.createReadStream(file, { highWaterMark: 1 }).on('open', fd => { stream.pause(); report(fd); });" + idle,
+          true,
+        ],
+        "write stream, terminate()": ["fs.createWriteStream(file).on('open', report);" + idle, true],
+        "openSync in an 'exit' listener": ["process.on('exit', () => Atomics.store(shared, 0, fs.openSync(file)));"],
+      };
+      const result = {};
+      await Promise.all(
+        Object.entries(scenarios).map(async ([name, [source, terminate]]) => {
+          result[name] = {
+            default: await run(source, {}, terminate),
+            false: await run(source, { trackUnmanagedFds: false }, terminate),
+          };
+        }),
+      );
+      console.log(JSON.stringify(result));
+    `);
+    const exitsWith = (exitCode: number) => ({ default: ["closed", exitCode], false: ["open", exitCode] });
+    expect(result).toEqual({
+      "openSync, the loop drains": exitsWith(0),
+      "openSync, process.exit()": exitsWith(3),
+      "openSync, an uncaught exception": exitsWith(1),
+      "openSync, terminate()": exitsWith(1),
+      "open": exitsWith(0),
+      "promisified open": exitsWith(0),
+      "read stream, terminate()": exitsWith(1),
+      "write stream, terminate()": exitsWith(1),
+      "openSync in an 'exit' listener": exitsWith(0),
+    });
+  });
+
+  test("fs.close() takes the number back: the exit of the Worker leaves the next file of that number open", async () => {
+    const result = await runFixture(`
+      const result = { "never closed": (await run("report(fs.openSync(file));"))[0] };
+      const closes = {
+        closeSync: "fs.closeSync(fd); parentPort.postMessage(fd);",
+        close: "fs.close(fd, () => parentPort.postMessage(fd));",
+      };
+      for (const [name, close] of Object.entries(closes)) {
+        const file = newFile();
+        const worker = new Worker(
+          'const { parentPort, workerData } = require("node:worker_threads"); const fs = require("node:fs");' +
+            "const fd = fs.openSync(workerData);" + close + 'parentPort.once("message", () => {});',
+          { eval: true, workerData: file },
+        );
+        const fd = await new Promise(resolve => worker.once("message", resolve));
+        // The lowest free number, which is the one the Worker has just closed.
+        const reopened = fs.openSync(file);
+        worker.postMessage("exit");
+        await new Promise(resolve => worker.on("exit", resolve));
+        result[name] = { sameNumber: reopened === fd, state: stateOf(reopened, file) };
+      }
+      console.log(JSON.stringify(result));
+    `);
+    expect(result).toEqual({
+      "never closed": "closed",
+      closeSync: { sameNumber: true, state: "open" },
+      close: { sameNumber: true, state: "open" },
+    });
+  });
+
+  test("a Worker that a tracking Worker makes tracks, whatever its own option says", async () => {
+    const result = await runFixture(`
+      // The outer Worker stores the state of the descriptor of the inner one at the "exit" event of the inner one.
+      async function nested(outerOptions, innerOptions) {
+        const file = newFile();
+        const shared = new Int32Array(new SharedArrayBuffer(8)).fill(-1);
+        const inner =
+          'const { file, shared } = require("node:worker_threads").workerData; Atomics.store(shared, 0, require("node:fs").openSync(file));';
+        const outer = new Worker(
+          'const { Worker, workerData } = require("node:worker_threads"); const fs = require("node:fs");' +
+            isOpen +
+            "const inner = new Worker(" + JSON.stringify(inner) + ", { eval: true, workerData, ..." + JSON.stringify(innerOptions) + " });" +
+            'inner.on("exit", () => Atomics.store(workerData.shared, 1, +isOpen(Atomics.load(workerData.shared, 0), workerData.file)));',
+          { eval: true, workerData: { file, shared }, ...outerOptions },
+        );
+        outer.on("error", console.error);
+        await new Promise(resolve => outer.on("exit", resolve));
+        return { atExitOfInner: ["closed", "open"][Atomics.load(shared, 1)], atExitOfOuter: stateOf(Atomics.load(shared, 0), file) };
+      }
+      const [defaultInDefault, falseInDefault, defaultInFalse, falseInFalse] = await Promise.all([
+        nested({}, {}),
+        nested({}, { trackUnmanagedFds: false }),
+        nested({ trackUnmanagedFds: false }, {}),
+        nested({ trackUnmanagedFds: false }, { trackUnmanagedFds: false }),
+      ]);
+      console.log(JSON.stringify({ defaultInDefault, falseInDefault, defaultInFalse, falseInFalse }));
+    `);
+    const closed = { atExitOfInner: "closed", atExitOfOuter: "closed" };
+    expect(result).toEqual({
+      defaultInDefault: closed,
+      falseInDefault: closed,
+      defaultInFalse: closed,
+      falseInFalse: { atExitOfInner: "open", atExitOfOuter: "open" },
+    });
+  });
+
+  // Node.js has no global Worker. Bun's tracks only when `trackUnmanagedFds` is set.
+  test("the global Worker closes what fs.open() gave only with `trackUnmanagedFds: true`", async () => {
+    const result = await runFixture(
+      `
+      const result = {};
+      await Promise.all(
+        [["default", {}], ["true", { trackUnmanagedFds: true }], ["false", { trackUnmanagedFds: false }]].map(async ([name, options]) => {
+          const file = newFile();
+          const shared = new Int32Array(new SharedArrayBuffer(4)).fill(-1);
+          const worker = new globalThis.Worker(path.join(__dirname, "worker.js"), options);
+          worker.addEventListener("error", console.error);
+          const opened = new Promise(resolve => worker.addEventListener("message", resolve, { once: true }));
+          worker.postMessage({ file, shared });
+          await opened;
+          const closed = new Promise(resolve => worker.addEventListener("close", resolve, { once: true }));
+          worker.terminate();
+          await closed;
+          result[name] = stateOf(Atomics.load(shared, 0), file);
+        }),
+      );
+      console.log(JSON.stringify(result));
+    `,
+      {
+        "worker.js": `
+          self.onmessage = ({ data: { file, shared } }) => {
+            Atomics.store(shared, 0, require("node:fs").openSync(file));
+            postMessage("opened");
+          };
+        `,
+      },
+    );
+    expect(result).toEqual({ default: "open", true: "closed", false: "open" });
+  });
+});
+
 describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open resources", () => {
   const prelude = `
     const fs = require("fs");
@@ -141,8 +395,6 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
     const pipeName = suffix => "\\\\\\\\.\\\\pipe\\\\" + workerData + suffix;
     const idleCmd = [process.execPath, "-e", "setTimeout(() => {}, 30_000)"];
     const childPids = [];
-    // Workers ignore trackUnmanagedFds, so what fs.open() returned is closed by main.js.
-    const unmanagedFds = [];
     const strongRefs = [];
     const payload = Buffer.alloc(4 << 20);
     const spawn = (cmd, options) => {
@@ -221,7 +473,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
     ],
     [
       "file streams",
-      `fs.writeFileSync("payload", payload); const fd = fs.openSync("payload"); unmanagedFds.push(fd); strongRefs.push(Bun.file("payload").stream().getReader().read(), fs.createReadStream("", { fd, autoClose: false }).resume()); const sink = Bun.file("sink").writer(); sink.write(payload); sink.flush()`,
+      `fs.writeFileSync("payload", payload); strongRefs.push(Bun.file("payload").stream().getReader().read(), fs.createReadStream("payload").resume()); const sink = Bun.file("sink").writer(); sink.write(payload); sink.flush()`,
     ],
     ["pending stdin read", `Bun.stdin.stream().getReader().read()`],
     [
@@ -241,7 +493,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
           ${prelude}
           (async () => {
             ${openScript};
-            parentPort.postMessage({ childPids, unmanagedFds });
+            parentPort.postMessage(childPids);
             setImmediate(() => { ${exitScript} });
             parentPort.on("message", () => {});
           })();
@@ -287,11 +539,10 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
               const worker = new Worker(__dirname + "/worker.js", { workerData: "bun-test-" + process.pid });
               worker.on("error", error => error.message === "expected" || console.error(error));
               const exited = new Promise(resolve => worker.once("exit", resolve));
-              const [{ childPids, unmanagedFds }] = await once(worker, "message");
+              const [childPids] = await once(worker, "message");
               if (${!exitScript}) worker.terminate();
               exitCodes.push(await exited);
               for (const pid of childPids) try { process.kill(pid, "SIGKILL"); } catch {}
-              for (const fd of unmanagedFds) require("fs").closeSync(fd);
             };
             await round();
             await round();

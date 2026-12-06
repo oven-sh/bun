@@ -86,6 +86,8 @@ pub struct WebWorker {
     /// Created by `node:worker_threads`' `Worker` (as opposed to the Web `Worker`
     /// constructor): loads `node:worker_threads` before preloads and the entry point.
     is_node_worker: bool,
+    /// Whether the thread closes, when it exits, what `fs.open()` gave its script.
+    track_unmanaged_fds: bool,
     /// Borrowed from the proxy's `WorkerOptions` (alive as long as the proxy).
     argv_ptr: *const WTFStringImpl,
     argv_len: usize,
@@ -403,6 +405,7 @@ impl WebWorker {
         default_unref: bool,
         eval_mode: bool,
         is_node_worker: bool,
+        track_unmanaged_fds: bool,
         argv_ptr: *const WTFStringImpl,
         argv_len: usize,
         inherit_exec_argv: bool,
@@ -538,6 +541,9 @@ impl WebWorker {
             mini,
             eval_mode,
             is_node_worker,
+            // Node: `args[4]->IsTrue() || env->tracks_unmanaged_fds()` (node_worker.cc).
+            track_unmanaged_fds: track_unmanaged_fds
+                || (is_node_worker && parent.unmanaged_fds.is_tracking()),
             argv_ptr,
             argv_len,
             exec_argv_ptr,
@@ -888,6 +894,11 @@ impl WebWorker {
     #[inline]
     pub(crate) fn mini(&self) -> bool {
         self.mini
+    }
+
+    #[inline]
+    pub(crate) fn tracks_unmanaged_fds(&self) -> bool {
+        self.track_unmanaged_fds
     }
 
     // =========================================================================

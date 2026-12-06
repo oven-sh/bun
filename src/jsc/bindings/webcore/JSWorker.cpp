@@ -131,6 +131,8 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
     if (callFrame->argumentCount() == 3) {
         nodeWorkerObject = callFrame->argument(2);
         options.kind = WorkerOptions::Kind::Node;
+        // Node: `!!(options.trackUnmanagedFds ?? true)` (lib/internal/worker.js). The global Worker tracks when it is asked to.
+        options.trackUnmanagedFds = true;
     }
     JSValue workerData = jsUndefined();
     Vector<JSC::Strong<JSC::JSObject>> transferList;
@@ -164,6 +166,12 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
         RETURN_IF_EXCEPTION(throwScope, {});
         if (eval) {
             options.evalMode = eval.toBoolean(lexicalGlobalObject);
+        }
+
+        auto trackUnmanagedFds = optionsObject->getIfPropertyExists(lexicalGlobalObject, Identifier::fromString(vm, "trackUnmanagedFds"_s));
+        RETURN_IF_EXCEPTION(throwScope, {});
+        if (trackUnmanagedFds && !trackUnmanagedFds.isUndefinedOrNull()) {
+            options.trackUnmanagedFds = trackUnmanagedFds.toBoolean(lexicalGlobalObject);
         }
 
         auto preloadModulesValue = optionsObject->getIfPropertyExists(lexicalGlobalObject, Identifier::fromString(vm, "preload"_s));

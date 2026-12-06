@@ -350,6 +350,8 @@ pub struct VirtualMachine {
     /// The `WebWorker` whose thread this VM runs on (`None` on the main thread).
     /// The thread holds a ref on it for its whole life.
     pub worker: Cell<Option<*const c_void>>,
+    /// What `fs.open()` gave the script of a Worker with `trackUnmanagedFds`.
+    pub unmanaged_fds: crate::UnmanagedFds,
     /// Workers created on this thread and not yet released by it. Parent-thread
     /// only: `WebWorker::create` pushes, `release_parent_poll_ref` removes,
     /// `teardown` takes the rest for `join_child_workers`.
@@ -2146,8 +2148,9 @@ impl VirtualMachine {
     ///     user and GC-controller timers cancelled; child
     ///     workers joined; this VM's sqlite connections closed; **the wait**:
     ///     every ticket held off-thread comes back while queued work is
-    ///     released without running; the handle closes; main: HTTP thread
-    ///     parked; RareData's JS handles released.
+    ///     released without running; the handle closes; a Worker with
+    ///     `trackUnmanagedFds`: what `fs.open()` gave its script closed; main:
+    ///     HTTP thread parked; RareData's JS handles released.
     ///  C. JSC VM destroyed (finalizers close what only they own; JSC's RunLoop
     ///     timers ride the timer heap until ~VM returns); sockets they closed
     ///     drained.
@@ -2230,6 +2233,7 @@ impl VirtualMachine {
             rare.cleanup_hooks.with_mut(|hooks| hooks.extend(held_back));
         }
         self.run_cleanup_hooks();
+        self.unmanaged_fds.close_all();
         self.stop_watcher();
         // The exiting main thread now parks the process-wide HTTP thread —
         // after the children it also served are joined and this VM's own
@@ -2894,6 +2898,7 @@ impl VirtualMachine {
             text_format_arena: Cell::new(None),
             gc_controller: Default::default(),
             worker: Cell::new(None),
+            unmanaged_fds: Default::default(),
             child_workers: JsCell::default(),
             jobs: JsCell::default(),
             handle: crate::VmHandle::new(this.as_ptr()),
@@ -4305,6 +4310,9 @@ impl VirtualMachine {
             vm.handle.arm_test_gate();
         }
         vm.hot_reload.set(worker.hot_reload());
+        if worker.tracks_unmanaged_fds() {
+            vm.unmanaged_fds.start_tracking();
+        }
         vm.transpiler.with_mut(|t| {
             // Without it `/$bunfs/...` specifiers resolve against the real filesystem.
             t.resolver.standalone_module_graph = opts.graph.map(|graph| graph as _);

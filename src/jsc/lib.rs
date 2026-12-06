@@ -1182,9 +1182,11 @@ pub use self::saved_source_map as SavedSourceMap;
 pub mod virtual_machine;
 #[path = "VmHandle.rs"]
 pub mod vm_handle;
+mod unmanaged_fds;
 pub use self::virtual_machine as VirtualMachine;
 pub use self::virtual_machine::InitOptions as VirtualMachineInitOptions;
 pub use self::vm_handle::{ConcurrentPoster, Posted, Ticket, VmBound, VmHandle};
+pub use self::unmanaged_fds::UnmanagedFds;
 
 #[path = "ModuleLoader.rs"]
 pub mod module_loader;

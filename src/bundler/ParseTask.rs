@@ -1248,8 +1248,10 @@ pub mod parse_worker {
                 let enable_css_modules = source.path.pretty.len() > CSS_MODULE_SUFFIX.len()
                     && &source.path.pretty[source.path.pretty.len() - CSS_MODULE_SUFFIX.len()..]
                         == CSS_MODULE_SUFFIX;
+                let targets = topts.css_targets();
                 let parser_options = {
                     let mut parseropts = bun_css::ParserOptions::default(Some(&temp_log));
+                    parseropts.flags |= targets.parser_flags();
                     if enable_css_modules {
                         parseropts.filename = source.path.pretty;
                         parseropts.css_modules = Some(bun_css::CssModuleConfig::default());
@@ -1282,7 +1284,7 @@ pub mod parse_worker {
                 if let Err(e) = css_ast.minify(
                     bump,
                     &bun_css::MinifyOptions {
-                        targets: bun_css::Targets::for_bundler_target(topts.target),
+                        targets,
                         unused_symbols: Default::default(),
                     },
                     &extra,

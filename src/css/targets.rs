@@ -16,12 +16,12 @@ pub struct Targets {
 }
 
 impl Targets {
-    /// Set a sane default for bundler
-    pub(crate) fn browser_default() -> Targets {
+    fn for_browsers(browsers: &Browsers) -> Targets {
         Targets {
-            browsers: Some(*BROWSER_DEFAULT),
-            // The light-dark() polyfill is invalid where no compiled `color-scheme` covers the element.
-            exclude: Features::LIGHT_DARK,
+            browsers: Some(*browsers),
+            // Their polyfills break a page in a browser that has the feature. That of `light-dark()`
+            // needs a compiled `color-scheme` on the element, and `:lang()` ignores `dir`.
+            exclude: Features::LIGHT_DARK | Features::DIR_SELECTOR,
             ..Default::default()
         }
     }
@@ -74,7 +74,14 @@ impl Targets {
         Some(lhs << rhs)
     }
 
-    pub fn for_bundler_target(target: bun_ast::Target) -> Targets {
+    /// `css_target` is the option of that name.
+    pub fn for_bundler(target: bun_ast::Target, css_target: Option<&Browsers>) -> Targets {
+        if let Some(browsers) = css_target {
+            if *browsers == Browsers::default() {
+                return Self::runtime_default();
+            }
+            return Self::for_browsers(browsers);
+        }
         #[cfg(debug_assertions)]
         {
             let mut browsers = Browsers::default();
@@ -106,7 +113,9 @@ impl Targets {
         use bun_ast::Target as T;
         match target {
             T::Node | T::Bun => Self::runtime_default(),
-            T::Browser | T::BunMacro | T::ServerComponentsSsr => Self::browser_default(),
+            T::Browser | T::BunMacro | T::ServerComponentsSsr => {
+                Self::for_browsers(&BROWSER_DEFAULT)
+            }
         }
     }
 
@@ -147,9 +156,17 @@ impl Targets {
         self.should_compile(compat_feature, target_feature)
     }
 
+    pub fn parser_flags(&self) -> css::ParserFlags {
+        if self.is_compatible(css::compat::Feature::ColorFunction) {
+            css::ParserFlags::empty()
+        } else {
+            css::ParserFlags::NO_COLOR_FUNCTION
+        }
+    }
+
     pub(crate) fn should_compile_selectors(&self) -> bool {
         self.include.intersects(Features::SELECTORS)
-            || (!self.exclude.intersects(Features::SELECTORS) && self.browsers.is_some())
+            || (!self.exclude.contains(Features::SELECTORS) && self.browsers.is_some())
     }
 
     pub(crate) fn is_compatible(&self, feature: css::compat::Feature) -> bool {
@@ -188,227 +205,86 @@ pub struct Browsers {
     pub samsung: Option<u32>,
 }
 
-// convert_from_string is not const-evaluable; compute once lazily.
-static BROWSER_DEFAULT: std::sync::LazyLock<Browsers> = std::sync::LazyLock::new(|| {
-    Browsers::convert_from_string(&[
-        b"es2020", // support import.meta.url
-        b"edge88",
-        b"firefox78",
-        b"chrome87",
-        b"safari14",
-    ])
-    .expect("unreachable")
-});
+const fn version(major: u32, minor: u32) -> Option<u32> {
+    Some((major << 16) | (minor << 8))
+}
+
+/// Vite 8's default target, "baseline-widely-available".
+const BROWSER_DEFAULT: Browsers = Browsers {
+    android: None,
+    chrome: version(111, 0),
+    edge: version(111, 0),
+    firefox: version(114, 0),
+    ie: None,
+    ios_saf: version(16, 4),
+    opera: None,
+    safari: version(16, 4),
+    samsung: None,
+};
+
+/// The browsers of `es2015` and the years after it.
+/// https://github.com/vitejs/vite/blob/ac329685bba229e1ff43e3d96324f817d48abe48/packages/vite/src/node/plugins/css.ts#L3335
+const ES_YEARS: [&[u8]; 9] = [
+    b"chrome49,edge13,safari10,firefox44,opera36",
+    b"chrome50,edge13,safari10,firefox43,opera37",
+    b"chrome58,edge15,safari11,firefox52,opera45",
+    b"chrome63,edge79,safari12,firefox58,opera50",
+    b"chrome73,edge79,safari12.1,firefox64,opera60",
+    b"chrome80,edge80,safari14.1,firefox80,opera67",
+    b"chrome85,edge85,safari14.1,firefox80,opera71",
+    b"chrome94,edge94,safari16.4,firefox93,opera80",
+    b"chrome110,edge110,safari16.4,opera96",
+];
+
+/// What follows the rejected target in an error message.
+pub const EXPECTED_TARGET: &str = "Expected a browser and version like \"chrome120\" or \"safari16.4\", \"es2015\" to \"es2023\", or \"esnext\"";
 
 impl Browsers {
-    /// Ported from here:
-    /// https://github.com/vitejs/vite/blob/ac329685bba229e1ff43e3d96324f817d48abe48/packages/vite/src/node/plugins/css.ts#L3335
-    pub(crate) fn convert_from_string(esbuild_target: &[&[u8]]) -> crate::CrateResult<Browsers> {
-        let mut browsers = Browsers::default();
-
-        for &str in esbuild_target {
-            let mut entries_buf: [&[u8]; 5] = [b""; 5];
-            let entries_without_es: &[&[u8]] = 'entries_without_es: {
-                if str.len() <= 2 || !(str[0] == b'e' && str[1] == b's') {
-                    entries_buf[0] = str;
-                    break 'entries_without_es &entries_buf[0..1];
-                }
-
-                let number_part = &str[2..];
-                // Propagates InvalidCharacter / Overflow. Preserve the tag for
-                // error-name snapshot compat (do NOT collapse to UnsupportedCSSTarget).
-                let year = strings::parse_int::<u16>(number_part, 10).map_err(|e| match e {
-                    strings::ParseIntError::Overflow => crate::CrateError::Overflow,
-                    strings::ParseIntError::InvalidCharacter => crate::CrateError::InvalidCharacter,
-                })?;
-                match year {
-                    // https://caniuse.com/?search=es2015
-                    2015 => {
-                        entries_buf = [
-                            b"chrome49",
-                            b"edge13",
-                            b"safari10",
-                            b"firefox44",
-                            b"opera36",
-                        ];
-                        break 'entries_without_es &entries_buf[0..5];
-                    }
-                    // https://caniuse.com/?search=es2016
-                    2016 => {
-                        entries_buf = [
-                            b"chrome50",
-                            b"edge13",
-                            b"safari10",
-                            b"firefox43",
-                            b"opera37",
-                        ];
-                        break 'entries_without_es &entries_buf[0..5];
-                    }
-                    // https://caniuse.com/?search=es2017
-                    2017 => {
-                        entries_buf = [
-                            b"chrome58",
-                            b"edge15",
-                            b"safari11",
-                            b"firefox52",
-                            b"opera45",
-                        ];
-                        break 'entries_without_es &entries_buf[0..5];
-                    }
-                    // https://caniuse.com/?search=es2018
-                    2018 => {
-                        entries_buf = [
-                            b"chrome63",
-                            b"edge79",
-                            b"safari12",
-                            b"firefox58",
-                            b"opera50",
-                        ];
-                        break 'entries_without_es &entries_buf[0..5];
-                    }
-                    // https://caniuse.com/?search=es2019
-                    2019 => {
-                        entries_buf = [
-                            b"chrome73",
-                            b"edge79",
-                            b"safari12.1",
-                            b"firefox64",
-                            b"opera60",
-                        ];
-                        break 'entries_without_es &entries_buf[0..5];
-                    }
-                    // https://caniuse.com/?search=es2020
-                    2020 => {
-                        entries_buf = [
-                            b"chrome80",
-                            b"edge80",
-                            b"safari14.1",
-                            b"firefox80",
-                            b"opera67",
-                        ];
-                        break 'entries_without_es &entries_buf[0..5];
-                    }
-                    // https://caniuse.com/?search=es2021
-                    2021 => {
-                        entries_buf = [
-                            b"chrome85",
-                            b"edge85",
-                            b"safari14.1",
-                            b"firefox80",
-                            b"opera71",
-                        ];
-                        break 'entries_without_es &entries_buf[0..5];
-                    }
-                    // https://caniuse.com/?search=es2022
-                    2022 => {
-                        entries_buf = [
-                            b"chrome94",
-                            b"edge94",
-                            b"safari16.4",
-                            b"firefox93",
-                            b"opera80",
-                        ];
-                        break 'entries_without_es &entries_buf[0..5];
-                    }
-                    // https://caniuse.com/?search=es2023
-                    2023 => {
-                        entries_buf[0..4].copy_from_slice(&[
-                            b"chrome110",
-                            b"edge110",
-                            b"safari16.4",
-                            b"opera96",
-                        ]);
-                        break 'entries_without_es &entries_buf[0..4];
-                    }
-                    _ => {
-                        return Err(crate::CrateError::UnsupportedCSSTarget);
-                    }
-                }
-            };
-
-            'for_loop: for &entry in entries_without_es {
-                if entry == b"esnext" {
-                    continue;
-                }
-                let maybe_idx: Option<usize> = 'maybe_idx: {
-                    for (i, &c) in entry.iter().enumerate() {
-                        if c.is_ascii_digit() {
-                            break 'maybe_idx Some(i);
-                        }
-                    }
-                    break 'maybe_idx None;
-                };
-
-                if let Some(idx) = maybe_idx {
-                    #[derive(Clone, Copy, PartialEq, Eq)]
-                    enum Browser {
-                        Chrome,
-                        Edge,
-                        Firefox,
-                        Ie,
-                        IosSaf,
-                        Opera,
-                        Safari,
-                        NoMapping,
-                    }
-                    bun_core::comptime_string_map! {
-                        static MAP: Browser = {
-                            b"chrome" => Browser::Chrome,
-                            b"edge" => Browser::Edge,
-                            b"firefox" => Browser::Firefox,
-                            b"hermes" => Browser::NoMapping,
-                            b"ie" => Browser::Ie,
-                            b"ios" => Browser::IosSaf,
-                            b"node" => Browser::NoMapping,
-                            b"opera" => Browser::Opera,
-                            b"rhino" => Browser::NoMapping,
-                            b"safari" => Browser::Safari,
-                        };
-                    }
-                    let browser = MAP.get(&entry[0..idx]).copied();
-                    let Some(browser) = browser else { continue };
-                    if browser == Browser::NoMapping {
-                        continue; // No mapping available
-                    }
-
-                    let (major, minor) = 'major_minor: {
-                        let version_str = &entry[idx..];
-                        let dot_index = strings::index_of_char_usize(version_str, b'.')
-                            .unwrap_or(version_str.len());
-                        let Some(major) =
-                            strings::parse_int::<u16>(&version_str[0..dot_index], 10).ok()
-                        else {
-                            continue 'for_loop;
-                        };
-                        let minor = if dot_index < version_str.len() {
-                            strings::parse_int::<u16>(&version_str[dot_index + 1..], 10)
-                                .unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        break 'major_minor (major, minor);
-                    };
-
-                    let version: u32 = ((major as u32) << 16) | ((minor as u32) << 8);
-                    let slot: &mut Option<u32> = match browser {
-                        Browser::Chrome => &mut browsers.chrome,
-                        Browser::Edge => &mut browsers.edge,
-                        Browser::Firefox => &mut browsers.firefox,
-                        Browser::Ie => &mut browsers.ie,
-                        Browser::IosSaf => &mut browsers.ios_saf,
-                        Browser::Opera => &mut browsers.opera,
-                        Browser::Safari => &mut browsers.safari,
-                        Browser::NoMapping => continue 'for_loop,
-                    };
-                    if slot.is_none() || version < slot.unwrap() {
-                        *slot = Some(version);
-                    }
-                    continue 'for_loop;
-                }
-            }
+    /// Adds comma-separated esbuild targets, keeping the oldest version of each browser.
+    /// The error is the target that is not valid.
+    pub fn add_targets<'a>(&mut self, targets: &'a [u8]) -> Result<(), &'a [u8]> {
+        for target in strings::split(targets, b",") {
+            let target = target.trim_ascii();
+            self.add_target(target).ok_or(target)?;
         }
+        Ok(())
+    }
 
-        Ok(browsers)
+    fn add_target(&mut self, target: &[u8]) -> Option<()> {
+        let digit = target.iter().position(u8::is_ascii_digit);
+        let (name, number) = target.split_at(digit.unwrap_or(target.len()));
+        let slot = match &*name.to_ascii_lowercase() {
+            b"esnext" => return number.is_empty().then_some(()),
+            b"es" => {
+                let year = bun_core::parse_unsigned::<usize>(number, 10).ok()?;
+                return self
+                    .add_targets(ES_YEARS.get(year.checked_sub(2015)?)?)
+                    .ok();
+            }
+            b"chrome" => &mut self.chrome,
+            b"edge" => &mut self.edge,
+            b"firefox" => &mut self.firefox,
+            b"ie" => &mut self.ie,
+            b"ios" => &mut self.ios_saf,
+            b"opera" => &mut self.opera,
+            b"safari" => &mut self.safari,
+            _ => return None,
+        };
+
+        let mut version = 0;
+        let mut shifts = [16, 8, 0].into_iter();
+        for part in strings::split(number, b".") {
+            if !part.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let shift = shifts.next()?;
+            version |= match shift {
+                16 => u32::from(bun_core::parse_unsigned::<u16>(part, 10).ok()?),
+                _ => u32::from(bun_core::parse_unsigned::<u8>(part, 10).ok()?),
+            } << shift;
+        }
+        *slot = Some(slot.map_or(version, |oldest| oldest.min(version)));
+        Some(())
     }
 }
 

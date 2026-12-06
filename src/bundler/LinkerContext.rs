@@ -148,6 +148,14 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
     }
 
+    /// The targets that the style sheets of `chunk` were minified for.
+    pub(crate) fn css_targets(&self, chunk: &Chunk) -> bun_css::Targets {
+        bun_css::Targets::for_bundler(
+            self.graph.ast.items_target()[chunk.entry_point.source_index() as usize],
+            self.bundle.transpiler.options.css_target.as_ref(),
+        )
+    }
+
     #[inline]
     pub(crate) fn worker_pool(&self) -> &'l bun_threading::ThreadPool {
         self.parse_graph().pool().worker_pool()

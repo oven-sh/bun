@@ -1295,7 +1295,7 @@ b {
     outdir: "/out",
     onAfterBundle(api) {
       api.expectFile("/out/entry.css").toBe(`/* b.css */
-@media (min-width: env(foo, url(sub/g.css))) {
+@media (width >= env(foo, url(sub/g.css))) {
   .b1 {
     color: green;
   }
@@ -1413,6 +1413,7 @@ c {
   });
 
   itBundled("css/CSSAtImportConditionsBundleLOL", {
+    cssTarget: "chrome80",
     outfile: "/out.css",
     files: {
       "/entry.css": /* css */ `
@@ -2403,6 +2404,7 @@ describe("bundler", () => {
       "/entry.css": `.a { background: var(--c, color(display-p3 0 1 0)); background-image: url("./a.png") }`,
       "/a.png": "x",
     },
+    cssTarget: "chrome80,safari14",
     minifyWhitespace: true,
     minifySyntax: true,
     outdir: "/out",
@@ -3403,8 +3405,8 @@ describe("bundler", () => {
 });
 
 describe("bundler", () => {
-  // The default browser targets start at Chrome 80 and Safari 14.
-  itBundled("css/DefaultTargetsKeepWhatBrowsersRead", {
+  itBundled("css/OldTargetsKeepWhatBrowsersRead", {
+    cssTarget: ["chrome80", "edge80", "firefox78", "safari14", "opera67"],
     files: {
       "/entry.css": /* css */ `
         .overlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0 }

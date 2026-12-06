@@ -4609,6 +4609,14 @@
           "multiple": true
         },
         {
+          "name": "css-target",
+          "description": "The oldest browsers to compile CSS for, like \"chrome120,safari17\". \"esnext\" compiles nothing away",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "conditions",
           "description": "Pass custom conditions to resolve",
           "hasValue": true,

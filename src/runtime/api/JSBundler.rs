@@ -140,6 +140,7 @@ pub(crate) mod js_bundler {
         /// Path to write markdown metafile (if specified via metafile object) - TEST: moved here
         pub(crate) metafile_markdown_path: OwnedString,
         pub(crate) css_chunking: bool,
+        pub(crate) css_target: Option<bun_css::Browsers>,
         /// `minChunkSize`: see `BundleOptions::min_chunk_size`.
         pub(crate) min_chunk_size: Option<u64>,
         /// `foldChunksForTesting`, read only where `bun:internal-for-testing` resolves: see `BundleOptions::fold_chunks`.
@@ -213,6 +214,7 @@ pub(crate) mod js_bundler {
                 metafile_json_path: OwnedString::default(),
                 metafile_markdown_path: OwnedString::default(),
                 css_chunking: false,
+                css_target: None,
                 min_chunk_size: None,
                 fold_chunks: true,
                 module_preload: true,
@@ -1339,6 +1341,39 @@ pub(crate) mod js_bundler {
                         "Expected conditions to be an array of strings"
                     )));
                 }
+            }
+
+            if let Some(css_target) = config.get(global_this, "cssTarget")? {
+                let mut browsers = bun_css::Browsers::default();
+                let mut add = |value: JSValue| -> JsResult<()> {
+                    if !value.is_string() {
+                        return Err(global_this.throw_invalid_arguments(format_args!(
+                            "Expected cssTarget to be a string or an array of strings"
+                        )));
+                    }
+                    let value = value.to_utf8(global_this)?;
+                    browsers.add_targets(value.slice()).map_err(|target| {
+                        global_this.throw_invalid_arguments(format_args!(
+                            "Invalid cssTarget {}. {}",
+                            bun_core::fmt::quote(target),
+                            bun_css::targets::EXPECTED_TARGET
+                        ))
+                    })
+                };
+                if css_target.js_type().is_array() {
+                    let mut iter = css_target.array_iterator(global_this)?;
+                    if iter.len == 0 {
+                        return Err(global_this.throw_invalid_arguments(format_args!(
+                            "Expected cssTarget to have at least one target"
+                        )));
+                    }
+                    while let Some(value) = iter.next()? {
+                        add(value)?;
+                    }
+                } else {
+                    add(css_target)?;
+                }
+                this.css_target = Some(browsers);
             }
 
             // `compile.aot`, which is read further down, derives the root from the expanded entry points.

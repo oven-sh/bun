@@ -200,7 +200,7 @@ const RTL_LANGS: &[&[u8]] = &[
     b"nqo", b"pnb", b"ps", b"sd", b"ug", b"ur", b"yi",
 ];
 
-fn downlevel_dir<'bump>(dir: parser::Direction, targets: &Targets) -> Component<'bump> {
+pub(crate) fn downlevel_dir<'bump>(dir: parser::Direction, targets: &Targets) -> Component<'bump> {
     // Convert :dir to :lang. If supported, use a list of languages in a single :lang,
     // otherwise, use :is/:not, which may be further downleveled to e.g. :-webkit-any.
     if !targets.should_compile_same(Feature::LangSelectorList) {

@@ -1,7 +1,7 @@
 /**
  * The per-crate Rust build (scripts/build/rust/) re-implements the parts of cargo that sit between a unit graph
  * and a rustc process: reading manifests (toml.ts), turning a unit into an argv/env (units.ts), and, at build time,
- * parsing build-script directives and rewriting rustc's dep-info into a ninja depfile (run.ts). These are the pure
+ * parsing build-script directives and rewriting rustc's dep-info into a depfile (run.ts). These are the pure
  * pieces; each is checked against fixed input with the exact output expected.
  */
 import { describe, expect, test } from "bun:test";
@@ -159,11 +159,10 @@ function manifestIn(dir: string, over: Partial<RustcUnitManifest>): RustcUnitMan
     env: {},
     output: join(dir, "deps", "libdemo-0123.rlib"),
     rmeta: join(dir, "deps", "libdemo-0123.rmeta"),
-    rmetaNinjaName: join("deps", "libdemo-0123.rmeta"),
     binDestination: undefined,
     linkArgSelectors: ["all"],
     depInfo: join(dir, "deps", "demo-0123.d"),
-    depfile: join(dir, "deps", "demo-0123.d.ninja"),
+    depfile: join(dir, "deps", "demo-0123.d.edge"),
     buildScriptOutput: undefined,
     depBuildScriptOutputs: [],
     phases: undefined,
@@ -196,16 +195,11 @@ describe("writeDepfile", () => {
     writeDepfile(unit);
     const abs = (p: string) => join(root, p).replace(/ /g, "\\ ");
     expect(readFileSync(unit.depfile, "utf8")).toBe(
-      [
-        `${unit.output}: ${abs("src/lib.rs")} ${abs("src/with space.rs")} ${join(root, "deps", "libdep-9.rmeta")}`,
-        `${abs("src/lib.rs")}:`,
-        `${abs("src/with space.rs")}:`,
-        ``,
-      ].join("\n"),
+      `${unit.output}: ${abs("src/lib.rs")} ${abs("src/with space.rs")} ${join(root, "deps", "libdep-9.rmeta")}\n`,
     );
   });
 
-  test("refuses dep-info with no rule for the output: ninja would never rebuild the crate", () => {
+  test("refuses dep-info with no rule for the output: the crate would never be rebuilt", () => {
     using dir = tempDir("rust-depfile-norule", {});
     const root = String(dir);
     mkdirSync(join(root, "deps"));
@@ -269,7 +263,6 @@ describe("rustcInvocation", () => {
       manifestIn(String(dir), {
         kind: "bin",
         rmeta: undefined,
-        rmetaNinjaName: undefined,
         linkArgSelectors: ["all", "bins", "bin=my-bin"],
         buildScriptOutput: join(String(dir), "own.json"),
       }),
@@ -446,7 +439,7 @@ describe("buildRustGraph + unitManifest", () => {
     const m = unitManifest(context(graph), bin) as RustcUnitManifest;
     expect(m.kind).toBe("bin");
     expect(m.binDestination).toBe("/build/codegen/my-bin.exe");
-    expect(m.rmetaNinjaName).toBeUndefined();
+    expect(m.rmeta).toBeUndefined();
     expect(m.linkArgSelectors).toEqual(["all", "bins", "bin=my-bin"]);
     expect(m.env.CARGO_BIN_NAME).toBe("my-bin");
     expect(m.env.CARGO_PRIMARY_PACKAGE).toBe("1");
@@ -454,7 +447,7 @@ describe("buildRustGraph + unitManifest", () => {
 
     const depManifest = unitManifest(context(graph), dep) as RustcUnitManifest;
     expect(depManifest.binDestination).toBeUndefined();
-    expect(depManifest.rmetaNinjaName).toBe(join("rust-target/shim", triple, "deps", `libdep_a-${dep.hash}.rmeta`));
+    expect(depManifest.rmeta).toBe(join("/build/rust-target/shim", triple, "deps", `libdep_a-${dep.hash}.rmeta`));
     expect(depManifest.linkArgSelectors).toEqual(["all"]);
     expect(depManifest.args).toEqual(DEP_ARGS(dep));
   });

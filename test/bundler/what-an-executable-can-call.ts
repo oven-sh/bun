@@ -30,6 +30,7 @@ const jumpSlot = { x64: 7, arm64: 1026 };
 const globalData = { x64: 6, arm64: 1025 };
 const absolute = { x64: 1, arm64: 257 };
 const operandOpcodes = [0x8d, 0x8b, 0xff, 0x3b, 0x39, 0x89];
+const prefixes = [0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3];
 
 function signed(value: number, bits: number): number {
   return value >= 2 ** (bits - 1) ? value - 2 ** bits : value;
@@ -235,7 +236,7 @@ function placesIn(elf: Image, wanted: (name: string) => boolean): Place[] {
       if (!isBranch && !isOperand) continue;
       const name = nameAt(base + at + 4 + word);
       const isShortBranch = before === 0xe8 || before === 0xe9;
-      if (name !== undefined && (!isShortBranch || beginsAnInstruction(elf, at - 1, offset, base))) found(name, base + at);
+      if (name !== undefined && isAnOpcode(elf, at - (isShortBranch ? 1 : 2), offset, base)) found(name, base + at);
     }
   }
   return places;
@@ -261,7 +262,7 @@ function instructionLength(file: Uint8Array, at: number): number {
   let next = at;
   let hasSmallOperands = false;
   let hasSmallAddresses = false;
-  for (; [0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3].includes(file[next]!); next++) {
+  for (; prefixes.includes(file[next]!); next++) {
     hasSmallOperands ||= file[next] === 0x66;
     hasSmallAddresses ||= file[next] === 0x67;
   }
@@ -333,6 +334,14 @@ function beginsAnInstruction({ file, functionStarts }: Image, at: number, start:
     heads++;
   }
   return heads === 0;
+}
+
+// `83 7d ff 05` is `cmpl $5, -1(%rbp)`, and has no `incl` in it.
+function isAnOpcode(image: Image, at: number, start: number, base: number): boolean {
+  if (beginsAnInstruction(image, at, start, base)) return true;
+  if ((image.file[at - 1]! & 0xf0) === 0x40 && beginsAnInstruction(image, --at, start, base)) return true;
+  while (prefixes.includes(image.file[at - 1]!)) if (beginsAnInstruction(image, --at, start, base)) return true;
+  return false;
 }
 
 function numberLoadedAhead(elf: Image, at: number, start: number, isFirstArgument: boolean): number | undefined {

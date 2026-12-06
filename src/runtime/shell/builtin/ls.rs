@@ -7,15 +7,15 @@ use bun_ptr::BackRef;
 use bun_sys::{E, O, S, dir_iterator};
 use bun_threading::work_pool::{Target, Work};
 
-use crate::shell::builtin::{BadFlag, Builtin, Kind};
+use crate::shell::builtin::{Arg, BadFlag, Builtin, Kind, split_flags};
 use crate::shell::builtins::batch::Batch;
 use crate::shell::interpreter::{
     Interpreter, NodeId, PoolTask, ShellTask, ShellWork, shell_lstatat, shell_openat, shell_statat,
 };
 use crate::shell::yield_::Yield;
 
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
-    let (flags, paths) = Builtin::of(interp, cmd).split_flags();
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yield {
+    let (flags, paths) = split_flags(args);
     let mut opts = Opts::default();
     if let Err(flag) = flags.iter().try_for_each(|flag| opts.parse(flag)) {
         return Builtin::fail_flag(interp, cmd, flag);
@@ -351,7 +351,7 @@ impl ShellWork for ShellLsTask {
     fn run_from_thread_pool(&mut self, task: &ShellTask) {
         Self::list(self, task)
     }
-    fn run_from_main_thread(&mut self, interp: &Interpreter) -> Yield {
+    fn run_from_main_thread(&mut self, interp: &mut Interpreter) -> Yield {
         let err = self.err.as_ref().map(|e| Kind::Ls.task_error(e));
         Batch::report(interp, self.cmd, err, core::mem::take(&mut self.output))
     }

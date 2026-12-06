@@ -384,7 +384,7 @@ async function main(): Promise<void> {
   if (options.prebuiltGenerated !== null) checkFilesAreCurrent(options.prebuiltGenerated, engine, remedyForPrebuilt);
   else if (engineOut !== null && !isCheck) writeFiles(engineOut, engine);
   if (!isCheck) writeFiles(codegenPath, codegen);
-  console.error(`builtins table: ${undescribedResultsSummary}`);
+  if (isCheck || process.env.VERBOSE) console.error(`builtins table: ${undescribedResultsSummary}`);
 }
 
 function exitWithError(error: unknown): never {

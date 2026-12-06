@@ -3,7 +3,7 @@
  *
  * Order matters for two reasons:
  *   1. `fetchDeps` relationships — a dep with fetchDeps must come AFTER the
- *      deps it references, so the referenced .ref stamp node exists in ninja
+ *      deps it references, so the referenced .ref stamp node exists
  *      when we add order-only edges to it. (lsqpack before lsquic.)
  *   2. Link order — when these libs hit the final link line, static linking
  *      resolves left-to-right. Deps that PROVIDE symbols should come after

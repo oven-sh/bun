@@ -1,19 +1,21 @@
+use core::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bun_core::{ZBox, ZStr, strings};
 use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
 use bun_paths::Path;
-use bun_ptr::BackRef;
+use bun_ptr::{AliasableBox, BackRef, RefPtr, VecCellExt as _};
 use bun_sys::{E, File, Maybe, dir_iterator};
 use bun_threading::work_pool::{Target, Work, WorkPool};
 
 use crate::node::fs::{
     find_embedded_shell_folder, forget_shell_operand, is_on_disk_at, note_found_on_disk,
 };
-use crate::shell::builtin::{BadFlag, Builtin, Kind};
+use crate::shell::builtin::{Arg, BadFlag, Builtin, Kind, split_flags};
 use crate::shell::builtins::batch::Batch;
 use crate::shell::interpreter::{
-    Interpreter, NodeId, ShellTask, WorkPoolTask, names_two_files, shell_openat,
+    Interpreter, NodeId, ShellInterpreterPtr, ShellTask, WorkPoolTask, names_two_files,
+    shell_openat,
 };
 use crate::shell::yield_::Yield;
 
@@ -61,9 +63,9 @@ impl Opts {
     }
 }
 
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yield {
     note_found_on_disk();
-    let (flags, paths) = Builtin::of(interp, cmd).split_flags();
+    let (flags, paths) = split_flags(args);
     let mut opts = Opts::default();
     if let Err(flag) = flags.iter().try_for_each(|flag| opts.parse(flag)) {
         return Builtin::fail_flag(interp, cmd, flag);
@@ -104,7 +106,7 @@ pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
     Yield::suspended()
 }
 
-fn on_shell_rm_task_done(interp: &Interpreter, mut task: Box<ShellRmTask>) {
+fn on_shell_rm_task_done(interp: &mut Interpreter, mut task: Box<ShellRmTask>) -> Yield {
     let cmd = task.cmd;
     let task_err = task.err.get_mut().take();
     let operand = task.operand.as_bytes();
@@ -117,7 +119,7 @@ fn on_shell_rm_task_done(interp: &Interpreter, mut task: Box<ShellRmTask>) {
     }
     drop(task);
     let err = task_err.map(|e| Kind::Rm.task_error(&e));
-    Batch::report(interp, cmd, err, Vec::new()).run(interp);
+    Batch::report(interp, cmd, err, Vec::new())
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -157,11 +159,33 @@ enum Unlinked {
     NotEmpty,
 }
 
-/// Who finishes a [`DirTask`], but for the TODO in `remove_entry_dir_after_children`.
-enum Owner {
-    ThisThread,
-    /// It, and the [`ShellRmTask`], may be freed already.
-    LastChild,
+enum DirTaskKind {
+    Root(AliasableBox<ShellRmTask>),
+    Child {
+        parent: ParentTask,
+        task_manager: *const ShellRmTask,
+        path: ZBox,
+    },
+}
+
+/// Shared across threads: only the refcount may be accessed until this is the last ref.
+struct ParentTask(RefPtr<DirTask>);
+
+impl DirTaskKind {
+    fn task_manager(&self) -> &ShellRmTask {
+        match self {
+            DirTaskKind::Root(task_manager) => task_manager,
+            // SAFETY: the `Root` owns the task and outlives its descendants, each of which owns a ref to its parent.
+            DirTaskKind::Child { task_manager, .. } => unsafe { &**task_manager },
+        }
+    }
+
+    fn path(&self) -> &ZStr {
+        match self {
+            DirTaskKind::Root(task_manager) => &task_manager.operand,
+            DirTaskKind::Child { path, .. } => path,
+        }
+    }
 }
 
 /// One per filepath argument; tracks the cross-thread error state.
@@ -183,17 +207,15 @@ pub(crate) struct ShellRmTask {
 }
 
 /// One per directory in the recursive walk.
+#[derive(bun_ptr::ThreadSafeRefCounted)]
 pub(crate) struct DirTask {
-    /// A box: the root takes it back in [`DirTask::post_run`].
-    pub(crate) task_manager: *mut ShellRmTask,
-    pub(crate) parent_task: *mut DirTask,
-    /// `None` for the root, which removes [`ShellRmTask::operand`].
-    path: Option<ZBox>,
-    /// One for itself and one per child. Whoever takes it to 0 is the [`Owner`].
-    pub(crate) subtask_count: AtomicUsize,
-    pub(crate) deleted_entries: Vec<u8>,
-    /// As `ShellTask::interp`, for the verbose write: it can outlive the [`ShellRmTask`].
-    interp: *mut Interpreter,
+    /// One ref for itself and one per child. The thread that releases the last one finishes the task.
+    ref_count: bun_ptr::ThreadSafeRefCount<Self>,
+    /// Taken by `post_run`.
+    kind: Option<DirTaskKind>,
+    deleted_entries: Cell<Vec<u8>>,
+    /// A copy of `ShellTask::interp` for the verbose write, which can run after the [`ShellRmTask`] is freed.
+    interp: ShellInterpreterPtr,
     cmd: NodeId,
     /// Intrusive node for the verbose-write bounce-back to the main thread.
     pub(crate) concurrent_task: bun_event_loop::EventLoopTask,
@@ -212,7 +234,7 @@ impl ShellRmTask {
         error_signal: BackRef<AtomicBool>,
         running: BackRef<AtomicUsize>,
     ) {
-        let this = bun_core::heap::alloc(ShellRmTask {
+        let this = AliasableBox::new(ShellRmTask {
             cmd,
             opts,
             cwd,
@@ -224,7 +246,7 @@ impl ShellRmTask {
             was_on_disk: !root_path.is_empty() && is_on_disk_at(cwd, root_path),
             task: ShellTask::new(interp),
         });
-        DirTask::schedule(this, core::ptr::null_mut(), None, interp.as_ctx_ptr(), cmd);
+        DirTask::schedule(DirTaskKind::Root(this), interp.owner(), cmd);
     }
 
     fn is_stopped(&self) -> bool {
@@ -232,49 +254,32 @@ impl ShellRmTask {
     }
 
     /// Spawns a child DirTask for the directory at `path`.
-    fn enqueue(&self, parent: *mut DirTask, path: ZBox) {
+    fn enqueue(&self, parent: &RefPtr<DirTask>, path: ZBox) {
         if self.is_stopped() {
             return;
         }
-        // SAFETY: `parent` is live until its `subtask_count` drains to 0. Its `task_manager` can be
-        // written through, which a pointer made from `&self` could not.
-        let task_manager = unsafe {
-            let count = (*parent).subtask_count.fetch_add(1, Ordering::Relaxed);
-            debug_assert!(count > 0);
-            (*parent).task_manager
+        let kind = DirTaskKind::Child {
+            parent: ParentTask(parent.clone()),
+            task_manager: self,
+            path,
         };
-        DirTask::schedule(task_manager, parent, Some(path), self.task.interp, self.cmd);
+        DirTask::schedule(kind, self.task.interp, self.cmd);
     }
 
-    /// Takes `dir_task` as a raw pointer (not `&mut DirTask`) so callers in
-    /// `remove_entry*` — which already hold `&self: &ShellRmTask` and a
-    /// `&ZStr` borrowed from `dir_task.path` — never materialise an aliasing
-    /// `&mut DirTask`. Only the disjoint `deleted_entries` field is reborrowed
-    /// mutably here.
-    fn verbose_deleted(&self, dir_task: *mut DirTask, path: &[u8]) {
+    fn verbose_deleted(&self, dir_task: &DirTask, path: &[u8]) {
         if !self.opts.verbose {
             return;
         }
-        // SAFETY: a DirTask's non-atomic fields are single-owner-at-a-time.
-        // Ownership starts on the worker that runs `remove_entry*` and is
-        // handed off via `subtask_count`: the parent's final append here is
-        // sequenced-before its `subtask_count.fetch_sub(SeqCst)` in
-        // `remove_entry`, and the child taking the counter to 0 in
-        // `post_run` acquire-reads from that release sequence before
-        // re-entering via `delete_after_waiting_for_children`. That pair
-        // makes prior `deleted_entries` writes visible to the new owner, so
-        // this `&mut` is exclusive and race-free. The reborrow is also
-        // disjoint from every other live borrow (`&self`, `path`).
-        let entries = unsafe { &mut (*dir_task).deleted_entries };
-        if entries.is_empty() {
+        let entries = &dir_task.deleted_entries;
+        if entries.len() == 0 {
             self.running.fetch_add(1, Ordering::SeqCst);
         }
         entries.extend_from_slice(path);
-        entries.push(b'\n');
+        entries.extend_from_slice(b"\n");
     }
 
     /// `-f` passes over what is not there.
-    fn forgive(&self, dir_task: *mut DirTask, path: &ZStr, e: &bun_sys::Error) -> Maybe<()> {
+    fn forgive(&self, dir_task: &DirTask, path: &ZStr, e: &bun_sys::Error) -> Maybe<()> {
         if e.get_errno() != E::ENOENT || !self.opts.force {
             return Err(e.with_path(path));
         }
@@ -301,9 +306,8 @@ impl ShellRmTask {
     }
 
     /// Removes what takes no walk. `Some` is the directory to walk.
-    fn remove_or_open(&self, dir_task: *mut DirTask, path: &ZStr) -> Maybe<Option<File>> {
-        // SAFETY: `dir_task` is live; this thread owns it.
-        let is_operand = unsafe { (*dir_task).parent_task.is_null() };
+    fn remove_or_open(&self, dir_task: &DirTask, path: &ZStr) -> Maybe<Option<File>> {
+        let is_operand = matches!(dir_task.kind(), DirTaskKind::Root(_));
         // NT opens the working directory for an empty name.
         if cfg!(windows) && path.is_empty() {
             let missing = bun_sys::Error::from_code(E::ENOENT, bun_sys::Tag::unlink);
@@ -348,18 +352,18 @@ impl ShellRmTask {
         }
     }
 
-    fn remove_entry(&self, dir_task: *mut DirTask) -> Maybe<Owner> {
-        // SAFETY: `dir_task` is live; this thread owns it. `path` is read-only after construction.
-        let path: &ZStr = unsafe { (*dir_task).path.as_ref() }.unwrap_or(&self.operand);
+    /// Returns the directory to remove after its children.
+    fn remove_entry(&self, dir_task: &RefPtr<DirTask>) -> Maybe<Option<File>> {
+        let path = dir_task.kind().path();
         let Some(dir) = self.remove_or_open(dir_task, path)? else {
-            return Ok(Owner::ThisThread);
+            return Ok(None);
         };
+
         if self.is_stopped() {
-            return Ok(Owner::ThisThread);
+            return Ok(None);
         }
 
         let mut iterator = dir_iterator::iterate(dir.fd());
-        // No return from inside the loop: children may be out, and only the hand-off below accounts for them.
         let mut i: usize = 0;
         let loop_result: Maybe<()> = loop {
             let current = match iterator.next() {
@@ -385,62 +389,51 @@ impl ShellRmTask {
             }
         };
 
-        // Before the hand-off, after which `self` may be freed.
         if let Err(e) = loop_result {
             self.handle_err(e);
         }
+        Ok(Some(dir))
+    }
 
-        // SAFETY: `dir_task` is live until `subtask_count` drains to 0, and this thread holds a count.
-        unsafe {
-            if (*dir_task).subtask_count.fetch_sub(1, Ordering::SeqCst) != 1 {
-                return Ok(Owner::LastChild);
-            }
-            // No child is left. Restore the count that `post_run` releases.
-            (*dir_task).subtask_count.store(1, Ordering::SeqCst);
-        }
-
+    fn remove_entry_dir(&self, dir_task: &DirTask, dir: File) -> Maybe<()> {
         if self.is_stopped() {
-            return Ok(Owner::ThisThread);
+            return Ok(());
         }
 
         // Close BEFORE deleting on Windows.
-        #[cfg(windows)]
-        drop(dir);
+        if cfg!(windows) {
+            drop(dir);
+        }
 
+        let path = dir_task.kind().path();
         match bun_sys::rmdirat(self.cwd, path) {
             Ok(()) => self.verbose_deleted(dir_task, path),
             Err(e) if e.get_errno() == E::ENOENT => self.forgive(dir_task, path, &e)?,
             Err(e) => return Err(e),
         }
-        Ok(Owner::ThisThread)
+        Ok(())
     }
 
-    fn remove_entry_dir_after_children(&self, dir_task: *mut DirTask) -> Maybe<Owner> {
-        // SAFETY: `dir_task` is live; this thread owns it.
-        let path: &ZStr = unsafe { (*dir_task).path.as_ref() }.unwrap_or(&self.operand);
+    /// Never returns `IsDir`.
+    fn remove_entry_dir_after_children(&self, dir_task: &DirTask) -> Maybe<Unlinked> {
+        let path = dir_task.kind().path();
         loop {
             match bun_sys::rmdirat(self.cwd, path) {
                 Ok(()) => {
                     self.verbose_deleted(dir_task, path);
-                    return Ok(Owner::ThisThread);
+                    return Ok(Unlinked::Done);
                 }
                 Err(e) if e.get_errno() == E::ENOTDIR => {}
-                Err(e) => return self.forgive(dir_task, path, &e).map(|()| Owner::ThisThread),
+                Err(e) => return self.forgive(dir_task, path, &e).map(|()| Unlinked::Done),
             }
             match self.remove_entry_file(dir_task, path)? {
-                Unlinked::Done => return Ok(Owner::ThisThread),
                 Unlinked::IsDir => {}
-                // TODO: this task's own count is never released: no child is the last, and `rm` hangs.
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                Unlinked::NotEmpty => {
-                    self.enqueue(dir_task, path.to_zbox());
-                    return Ok(Owner::LastChild);
-                }
+                unlinked => return Ok(unlinked),
             }
         }
     }
 
-    fn remove_entry_file(&self, dir_task: *mut DirTask, path: &ZStr) -> Maybe<Unlinked> {
+    fn remove_entry_file(&self, dir_task: &DirTask, path: &ZStr) -> Maybe<Unlinked> {
         let Err(e) = bun_sys::unlinkat(self.cwd, path) else {
             self.verbose_deleted(dir_task, path);
             return Ok(Unlinked::Done);
@@ -479,19 +472,11 @@ impl ShellRmTask {
 // ── DirTask ────────────────────────────────────────────────────────────────
 
 impl DirTask {
-    fn schedule(
-        task_manager: *mut ShellRmTask,
-        parent_task: *mut DirTask,
-        path: Option<ZBox>,
-        interp: *mut Interpreter,
-        cmd: NodeId,
-    ) {
-        let this = bun_core::heap::alloc(DirTask {
-            task_manager,
-            parent_task,
-            path,
-            subtask_count: AtomicUsize::new(1),
-            deleted_entries: Vec::new(),
+    fn schedule(kind: DirTaskKind, interp: ShellInterpreterPtr, cmd: NodeId) {
+        let this = RefPtr::new(DirTask {
+            ref_count: bun_ptr::ThreadSafeRefCount::init(),
+            kind: Some(kind),
+            deleted_entries: Cell::default(),
             interp,
             cmd,
             concurrent_task: Default::default(),
@@ -500,86 +485,87 @@ impl DirTask {
                 callback: DirTask::work_pool_callback,
             },
         });
-        // SAFETY: freshly allocated. `task_manager` is live until the root finishes.
+        // SAFETY: the callback reclaims the ref with `from_raw`. See `ParentTask` for the shared parent.
         unsafe {
-            WorkPool::schedule(&raw mut (*this).work_task, |task| {
-                let this = bun_core::from_field_ptr!(DirTask, work_task, task);
-                let manager = &*(*this).task_manager;
-                let path = (*this).path.as_ref().unwrap_or(&manager.operand);
-                Work::File(Target::PathAt(manager.cwd, path.as_bytes()))
+            WorkPool::schedule(&raw mut (*this.into_raw()).work_task, |task| {
+                let kind = (*bun_core::from_field_ptr!(DirTask, work_task, task)).kind();
+                Work::File(Target::PathAt(
+                    kind.task_manager().cwd,
+                    kind.path().as_bytes(),
+                ))
             });
         }
     }
 
-    /// Recover `*mut DirTask` from the intrusive `*WorkPoolTask`.
-    unsafe fn work_pool_callback(task: *mut WorkPoolTask) {
-        // SAFETY: `work_task` is at a fixed offset within DirTask; `this` is a live DirTask owned by
-        // this worker thread. `task_manager` is another allocation, live until the root finishes.
-        unsafe {
-            let this = bun_core::from_field_ptr!(DirTask, work_task, task);
-            Self::post_run(this, (*(*this).task_manager).remove_entry(this));
-        }
+    fn kind(&self) -> &DirTaskKind {
+        self.kind.as_ref().expect("set until post_run")
     }
 
-    /// # Safety
-    /// `this` is a live DirTask; called from a worker thread that just
-    /// finished its body.
-    unsafe fn post_run(this: *mut DirTask, result: Maybe<Owner>) {
-        match result {
-            Ok(Owner::LastChild) => return,
-            Ok(Owner::ThisThread) => {}
-            // SAFETY: an error is never returned after the hand-off.
-            Err(e) => unsafe { (*(*this).task_manager).handle_err(e) },
+    unsafe fn work_pool_callback(task: *mut WorkPoolTask) {
+        // SAFETY: from `into_raw` in `schedule`.
+        let this = unsafe { RefPtr::from_raw(bun_core::from_field_ptr!(DirTask, work_task, task)) };
+        let dir = this.kind().task_manager().remove_entry(&this);
+        let Some(this) = Self::into_inner(this) else {
+            return;
+        };
+        let result = match dir {
+            Ok(Some(dir)) => this.kind().task_manager().remove_entry_dir(&this, dir),
+            removed => removed.map(drop),
+        };
+        this.post_run(result);
+    }
+
+    /// `Some` for the last ref, like `Arc::into_inner`.
+    fn into_inner(this: RefPtr<Self>) -> Option<Box<Self>> {
+        // SAFETY: `RefPtr::new` allocated the task as a `Box`, and this is the last ref.
+        Some(unsafe { bun_core::heap::take(this.drop_unless_last()?.into_raw()) })
+    }
+
+    fn post_run(mut self: Box<Self>, result: Maybe<()>) {
+        let kind = self.kind.take().expect("set until post_run");
+        let tm = kind.task_manager();
+        if let Err(e) = result {
+            tm.handle_err(e);
         }
-        // SAFETY: caller contract. Nothing else uses a DirTask whose count is 0, or the
-        // `task_manager` of a root that is done. Until then both it and `parent_task` are live.
-        unsafe {
-            // We have executed all the children of this task.
-            if (*this).subtask_count.fetch_sub(1, Ordering::SeqCst) == 1 {
-                let me = bun_core::heap::take(this);
-                let (parent_task, task_manager) = (me.parent_task, me.task_manager);
-                let tm = &*task_manager;
+        // Post first: releasing the parent can finish the root, which drops the poster.
+        if !self.deleted_entries.get_mut().is_empty() {
+            let poster = tm.task.poster.as_ref().expect("held on the pool");
+            poster.post_intrusive(self, |me| &mut me.concurrent_task);
+        } else {
+            drop(self);
+        }
 
-                // Before the parent's decrement, which can finish the root and with it the poster.
-                if tm.opts.verbose && !me.deleted_entries.is_empty() {
-                    let poster = tm.task.poster.as_ref().expect("held on the pool");
-                    poster.post_intrusive(me, |me| &mut me.concurrent_task);
-                } else {
-                    drop(me);
+        match kind {
+            // The last child to finish deletes the parent directory.
+            DirTaskKind::Child { parent, path, .. } => {
+                drop(path);
+                if let Some(parent) = Self::into_inner(parent.0) {
+                    parent.delete_after_waiting_for_children();
                 }
-
-                // If we have a parent and we are the last child, now we can delete the parent.
-                if !parent_task.is_null() {
-                    // Reading 1 synchronizes with the parent's own release, which follows its last write.
-                    if (*parent_task).subtask_count.fetch_sub(1, Ordering::SeqCst) == 1 {
-                        Self::delete_after_waiting_for_children(parent_task);
-                    }
-                    return;
-                }
-
-                let mut tm = bun_core::heap::take(task_manager);
+            }
+            DirTaskKind::Root(tm) => {
+                let mut tm = tm.into_box();
                 let poster = tm.task.take_poster();
                 poster.post_intrusive(tm, |tm| &mut tm.task.concurrent_task);
             }
         }
-        // Otherwise need to wait.
     }
 
-    /// # Safety
-    /// `this` is a live DirTask; called from a worker thread.
-    unsafe fn delete_after_waiting_for_children(this: *mut DirTask) {
-        // SAFETY: caller contract. `task_manager` is another allocation, live until the root finishes.
-        unsafe {
-            // The caller took it to 0. Restore the count that `post_run` releases.
-            (*this).subtask_count.store(1, Ordering::SeqCst);
-            let tm = &*(*this).task_manager;
-            let result = if tm.is_stopped() {
-                Ok(Owner::ThisThread)
-            } else {
-                tm.remove_entry_dir_after_children(this)
-            };
-            Self::post_run(this, result);
+    fn delete_after_waiting_for_children(self: Box<Self>) {
+        let tm = self.kind().task_manager();
+        let result = if tm.is_stopped() {
+            Ok(Unlinked::Done)
+        } else {
+            tm.remove_entry_dir_after_children(&self)
+        };
+        // TODO: this task's own count is never released: no child is the last, and `rm` hangs.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        if let Ok(Unlinked::NotEmpty) = result {
+            let this = core::mem::ManuallyDrop::new(RefPtr::from(self));
+            let kind = this.kind();
+            return kind.task_manager().enqueue(&this, kind.path().to_zbox());
         }
+        self.post_run(result.map(drop));
     }
 }
 
@@ -594,8 +580,9 @@ impl bun_event_loop::BoxedTask for ShellRmTask {
 
 impl MiniTask for ShellRmTask {
     fn run_from_main_thread(self: Box<Self>) {
-        // SAFETY: see the field; this is its thread.
-        on_shell_rm_task_done(unsafe { &*self.task.interp }, self);
+        // SAFETY: the interpreter is live (see `ShellTask::interp`), and this runs on its thread.
+        let interp = unsafe { self.task.interp.get() };
+        interp.resume(|interp| on_shell_rm_task_done(interp, self));
     }
 }
 
@@ -611,8 +598,8 @@ impl bun_event_loop::BoxedTask for DirTask {
 impl MiniTask for DirTask {
     /// Flush verbose output.
     fn run_from_main_thread(self: Box<Self>) {
-        // SAFETY: see the field; this is its thread.
-        let interp = unsafe { &*self.interp };
-        Batch::report(interp, self.cmd, None, self.deleted_entries).run(interp);
+        // SAFETY: the interpreter is live (see `DirTask::interp`), and this runs on its thread.
+        let interp = unsafe { self.interp.get() };
+        interp.resume(|interp| Batch::report(interp, self.cmd, None, self.deleted_entries.take()));
     }
 }

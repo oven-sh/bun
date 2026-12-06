@@ -1,14 +1,14 @@
 use bun_threading::work_pool::{Target, Work};
 
-use crate::shell::builtin::{BadFlag, Builtin, Kind};
+use crate::shell::builtin::{Arg, BadFlag, Builtin, Kind, split_flags};
 use crate::shell::builtins::batch::Batch;
 use crate::shell::interpreter::{Interpreter, NodeId, PoolTask, ShellTask, ShellWork};
 use crate::shell::yield_::Yield;
 
 const USAGE: &[u8] = b"usage: touch [-A [-][[hh]mm]SS] [-achm] [-r file] [-t [[CC]YY]MMDDhhmm[.SS]]\n       [-d YYYY-MM-DDThh:mm:SS[.frac][tz]] file ...\n";
 
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
-    let (flags, files) = Builtin::of(interp, cmd).split_flags();
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yield {
+    let (flags, files) = split_flags(args);
     if let [flag, ..] = flags {
         return Builtin::fail_flag(interp, cmd, reject(flag));
     }
@@ -19,7 +19,7 @@ pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
     for file in files {
         let task = ShellTouchTask {
             cmd,
-            filepath: file.to_vec(),
+            filepath: file.clone(),
             cwd_path: Builtin::shell(interp, cmd).cwd().to_vec(),
             err: None,
         };
@@ -95,7 +95,7 @@ impl ShellWork for ShellTouchTask {
         }
     }
 
-    fn run_from_main_thread(&mut self, interp: &Interpreter) -> Yield {
+    fn run_from_main_thread(&mut self, interp: &mut Interpreter) -> Yield {
         let err = self.err.as_ref().map(|e| Kind::Touch.task_error(e));
         Batch::report(interp, self.cmd, err, Vec::new())
     }

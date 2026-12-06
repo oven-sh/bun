@@ -885,7 +885,7 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
         }
         PollTag::ShellPipeReader => {
             io_arm!([Shell], clone_rc, ShellPipeReader, |this, _, event| {
-                this.read(Some(event))
+                this.on_io(event)
             })
         }
         #[cfg(not(windows))]

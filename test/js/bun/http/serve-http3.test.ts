@@ -3,7 +3,7 @@ import { socketFaultInjection } from "bun:internal-for-testing";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, createPrivateKey, randomBytes, X509Certificate } from "crypto";
 import { readFileSync } from "fs";
-import { bunEnv, bunExe, isASAN, isLinux, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isMacOS, tempDir, tls } from "harness";
 import { once } from "node:events";
 import type { SocketAddress } from "node:net";
 import { connect, QuicEndpoint, type SessionOptions } from "node:quic";
@@ -84,7 +84,7 @@ function serveFixture(dir: string, { http1 = true } = {}) {
       }),
       "/file-hop": new Response(Bun.file(bigFile), { headers: { connection: "close", upgrade: "x", "x-kept": "1" } }),
     },
-    async fetch(req, server) {
+    async fetch(req) {
       const url = new URL(req.url);
       if (url.pathname === "/hop-headers") {
         return new Response("hi", {
@@ -213,9 +213,6 @@ function serveFixture(dir: string, { http1 = true } = {}) {
       if (url.pathname === "/huge-file") {
         return new Response(Bun.file(hugeFile));
       }
-      if (url.pathname === "/remote") {
-        return Response.json(server.requestIP(req));
-      }
       return new Response("not found: " + url.pathname, { status: 404 });
     },
   });
@@ -232,7 +229,7 @@ test.skipIf(!canUnshare)("port 0 finds the port that is free for TCP and UDP", a
       for (let port = 40000; port < 40100; port++) {
         if (port !== 40042) taken.push(await Bun.udpSocket({ port, hostname: "::" }));
       }
-      const server = Bun.serve({ port: 0, hostname: "127.0.0.1", tls: ${JSON.stringify(tls)}, http3: true, fetch: () => new Response() });
+      const server = Bun.serve({ port: 0, tls: ${JSON.stringify(tls)}, http3: true, fetch: () => new Response() });
       console.log(server.port);
       process.exit(0);
     `,
@@ -1012,17 +1009,19 @@ describe("Bun.serve HTTP/3 adversarial", () => {
 
   // bughunt #5: getRemoteSocketInfo must return a slice with a valid length.
   test("server.requestIP(req) returns the peer address", async () => {
-    await withServer(async port => {
-      const ip = (await fetchH3(port, "/remote").then(r => r.json())) as {
-        address: string;
-        family: string;
-        port: number;
-      };
-      // The native client binds a shared dual-stack `::` socket, so the peer
-      // is loopback in whichever family the kernel picked.
-      expect(["127.0.0.1", "::1"]).toContain(ip.address);
-      expect(["IPv4", "IPv6"]).toContain(ip.family);
-      expect(typeof ip.port).toBe("number");
+    using server = Bun.serve({
+      port: 0,
+      // Without one the socket is dual-stack, and the kernel reports ::ffff:127.0.0.1. macOS can give such a socket a
+      // port that is taken on IPv4.
+      hostname: isMacOS ? "127.0.0.1" : undefined,
+      tls,
+      http3: true,
+      fetch: (req, server) => Response.json(server.requestIP(req)),
+    });
+    expect(await fetchH3(server.port!, "/").then(r => r.json())).toEqual({
+      address: "127.0.0.1",
+      family: "IPv4",
+      port: expect.any(Number),
     });
   });
 

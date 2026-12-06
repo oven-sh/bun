@@ -634,6 +634,14 @@ function writeAfterFIN(chunk, encoding, cb) {
 
   return false;
 }
+// For `open`, whose throw goes to `error`.
+function startPsk(self, socket) {
+  const identityHint = self[kPsk]?.identityHint;
+  if (identityHint === undefined) return;
+  if (!require("internal/tls").isValidPskIdentityHint(identityHint) || !usePsk(socket, identityHint)) {
+    throw $ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED();
+  }
+}
 // The built-in name check also runs natively inside the handshake: a refusal there keeps the client certificate off the wire.
 function startNameCheckInHandshake(self, socket) {
   const options = self[bunTLSConnectOptions];
@@ -1123,8 +1131,7 @@ const SocketHandlers = {
     const session = self[bunTLSConnectOptions]?.session;
     // On the native socket: an fd upgrade assigns `_handle` after `open`.
     if (session) socket.setSession(typeof session === "string" ? Buffer.from(session, "latin1") : session);
-    const psk = self[kPsk];
-    if (psk) usePsk(socket, psk.identityHint);
+    startPsk(self, socket);
     startNameCheckInHandshake(self, socket);
     const req = socket[kConnectReq];
     socket[kConnectReq] = undefined;
@@ -1469,8 +1476,7 @@ function onconnection(err, clientHandle) {
   if (isTLS) {
     initAcceptedTLSSocket(self, _socket);
     _socket[kAcceptedTLS] = self;
-    const psk = (_socket[kPsk] = options[kPsk]);
-    if (psk) usePsk(clientHandle, psk.identityHint);
+    _socket[kPsk] = options[kPsk];
   } else if (pauseOnConnect) pauseOnCreate(_socket, clientHandle);
   else _socket.read(0);
 
@@ -1482,6 +1488,7 @@ function onconnection(err, clientHandle) {
     reportError(e);
   }
   if (serverSocketChannel.hasSubscribers) serverSocketChannel.publish({ socket: _socket });
+  startPsk(_socket, clientHandle);
 }
 
 // Native code asks JS from inside every handshake for each of these members a table has, so a listener gets only what its server uses.

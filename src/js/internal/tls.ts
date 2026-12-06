@@ -559,11 +559,15 @@ declare global {
 const kMaxPskBytes = 256;
 const kMaxPskIdentityBytes = 128;
 
-function validatePskIdentity(value: unknown, name: string) {
-  validateStringWithoutNullBytes(value, name);
-  if (Buffer.byteLength(value as string) > kMaxPskIdentityBytes) {
-    throw $ERR_INVALID_ARG_VALUE(name, value, `PSK identity exceeds ${kMaxPskIdentityBytes} bytes`);
+function validatePskIdentity(identity: string) {
+  validateStringWithoutNullBytes(identity, "identity");
+  if (Buffer.byteLength(identity) > kMaxPskIdentityBytes) {
+    throw $ERR_INVALID_ARG_VALUE("identity", identity, `PSK identity exceeds ${kMaxPskIdentityBytes} bytes`);
   }
+}
+
+function isValidPskIdentityHint(hint: string) {
+  return !StringPrototypeIncludes.$call(hint, "\0") && Buffer.byteLength(hint) <= kMaxPskIdentityBytes;
 }
 
 // A type error prints the strings it is given, and this one can be a key.
@@ -586,7 +590,7 @@ function readPskOptions(options: Record<string, any>, isTLSServer: boolean): $No
   if (callback) validateFunction(callback, isTLSServer ? "options.pskCallback" : "pskCallback");
   else if (!isTLSServer) return;
   const identityHint = options.pskIdentityHint || "";
-  validatePskIdentity(identityHint, "options.pskIdentityHint");
+  validateString(identityHint, "options.pskIdentityHint");
   if (callback) return { callback, identityHint };
 }
 
@@ -611,7 +615,7 @@ function askPskCallback(
   validateObject(maskPsk(ret), "ret");
   const { psk, identity } = ret;
   validatePsk(psk);
-  validatePskIdentity(identity, "identity");
+  validatePskIdentity(identity);
   return { psk, identity };
 }
 
@@ -620,6 +624,7 @@ export {
   askPskCallback,
   hasStreamMethods,
   ignoredByHttpsServer,
+  isValidPskIdentityHint,
   nativeCiphersAndVersions,
   nodeClientTlsKeys,
   nodeClientTlsToNative,

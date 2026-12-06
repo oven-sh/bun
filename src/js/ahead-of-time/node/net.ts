@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f0652a422090d04e9b8fea3387c001f252a9b200a8b391792327846dd0cbfef4.
+// Written against that file with the SHA-256 24fc934a418de04393a9eebdd5ba10f665266438dea240d3e3114e9633812d4a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -641,7 +641,7 @@ const checkServerIdentityInHandshake: (socket: SocketHandle, inHandshake: boolea
 );
 // destroy() in the handshake callback: drops the handshake flight that the native layer holds.
 const releaseHeldFlight: (socket: SocketHandle) => void = $bindgen("socket_body.bind.ts", "releaseHeldFlight");
-const usePsk: (socket: SocketHandle, identityHint: string) => void = $bindgen("socket_body.bind.ts", "usePsk");
+const usePsk: (socket: SocketHandle, identityHint: string) => boolean = $bindgen("socket_body.bind.ts", "usePsk");
 const isNamedPipeSocket: (socket: SocketHandle | null) => boolean = $bindgen(
   "socket_body.bind.ts",
   "isNamedPipeSocket",
@@ -1012,6 +1012,14 @@ function writeAfterFIN(
   this.destroy(err);
 
   return false;
+}
+// For `open`, whose throw goes to `error`.
+function startPsk(self: $Node.Socket, socket: SocketHandle) {
+  const identityHint = self[kPsk]?.identityHint;
+  if (identityHint === undefined) return;
+  if (!require("internal/tls").isValidPskIdentityHint(identityHint) || !usePsk(socket, identityHint)) {
+    throw $ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED();
+  }
 }
 // The built-in name check also runs natively inside the handshake: a refusal there keeps the client certificate off the wire.
 function startNameCheckInHandshake(self: $Node.Socket, socket: SocketHandle) {
@@ -1507,8 +1515,7 @@ const SocketHandlers = {
     const session = self[bunTLSConnectOptions]?.session;
     // On the native socket: an fd upgrade assigns `_handle` after `open`.
     if (session) socket.setSession(typeof session === "string" ? Buffer.from(session, "latin1") : session);
-    const psk = self[kPsk];
-    if (psk) usePsk(socket, psk.identityHint);
+    startPsk(self, socket);
     startNameCheckInHandshake(self, socket);
     const req = socket[kConnectReq];
     socket[kConnectReq] = undefined;
@@ -1853,8 +1860,7 @@ function onconnection(this: ListenerHandle, err: number, clientHandle: $Node.Soc
   if (isTLS) {
     initAcceptedTLSSocket(self, _socket as $Node.TLSSocket);
     _socket[kAcceptedTLS] = self;
-    const psk = (_socket[kPsk] = options[kPsk]);
-    if (psk) usePsk(clientHandle, psk.identityHint);
+    _socket[kPsk] = options[kPsk];
   } else if (pauseOnConnect) pauseOnCreate(_socket, clientHandle);
   else _socket.read(0);
 
@@ -1866,6 +1872,7 @@ function onconnection(this: ListenerHandle, err: number, clientHandle: $Node.Soc
     reportError(e);
   }
   if (serverSocketChannel.hasSubscribers) serverSocketChannel.publish({ socket: _socket });
+  startPsk(_socket, clientHandle);
 }
 
 // Native code asks JS from inside every handshake for each of these members a table has, so a listener gets only what its server uses.

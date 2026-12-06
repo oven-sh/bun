@@ -174,7 +174,7 @@ export const upgradeDuplexToTLS = b.fn({
 export const releaseHeldFlight = b.fn({ args: { socket: SocketHandle } });
 export const checkServerIdentityInHandshake = b.fn({ args: { socket: SocketHandle, inHandshake: b.bool } });
 export const firstFlightBeforeFin = b.fn({ args: { socket: SocketHandle } });
-export const usePsk = b.fn({ ...js, args: { socket: SocketHandle, identityHint: b.string.utf8 } });
+export const usePsk = b.fn({ args: { socket: SocketHandle, identityHint: b.string.utf8 }, returns: b.bool });
 export const isNamedPipeSocket = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
 /** Node's `handle.hasPendingRead()`: data, a FIN or an error that the loop has not polled for yet. */
 export const hasPendingRead = b.fn({ args: { socket: SocketHandle }, returns: b.bool });

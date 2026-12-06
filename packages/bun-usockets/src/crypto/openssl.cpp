@@ -221,6 +221,13 @@ static us_server_names_ptr us_server_names_ref(struct us_listen_socket_t *ls);
 
 using us_session_sink_ptr = std::unique_ptr<void, void (*)(void *sink)>;
 
+struct us_ssl_psk_t : us_allocated_t {
+  char identity[PSK_MAX_IDENTITY_LEN + 1];
+  uint8_t key[PSK_MAX_PSK_LEN];
+  unsigned int length;
+  ~us_ssl_psk_t() { OPENSSL_cleanse(key, sizeof(key)); }
+};
+
 /* What BoringSSL's callbacks read and write, for an SSL of either engine (a us_socket_t here, an SSLWrapper in src/uws/lib.rs).
  * Allocated for an accepted socket, a Bun socket, a verify step, a client's first renegotiation, fetch's session sink, a first spill,
  * and a handshake that selects among several certificates. */
@@ -245,6 +252,8 @@ struct us_ssl_rare_t : us_allocated_t {
   us_unique_ptr<SSL_SESSION, SSL_SESSION_free> latest_session;
   /* The certificate the last handshake selected among several. */
   us_x509_ptr selected_leaf;
+  /* What us_dispatch_psk answered a client. A renegotiation uses it again. */
+  std::unique_ptr<struct us_ssl_psk_t> psk;
   us_session_sink_ptr session_sink{nullptr, nullptr};
   void (*session_sink_on_session)(void *sink, SSL_SESSION *session);
   uint64_t reneg_window_start_ms;
@@ -1429,19 +1438,6 @@ int us_ssl_ctx_set_verify_signature_algorithms(SSL_CTX *ctx) {
   return SSL_CTX_set_verify_algorithm_prefs(ctx, algorithms, sizeof(algorithms) / sizeof(algorithms[0]));
 }
 
-/* BoringSSL's `PSK` leaves out the ECDHE-PSK suites, its `aPSK` has them. No other name it knows ends in a lone "PSK". */
-static int us_ssl_ctx_set_cipher_list(SSL_CTX *ctx, const char *ciphers) {
-  std::string list;
-  for (const char *c = ciphers; *c; c++) {
-    if (!strncmp(c, "PSK", 3) && (c == ciphers || !OPENSSL_isalnum(c[-1])) &&
-        !OPENSSL_isalnum(c[3]) && c[3] != '-' && c[3] != '.' && c[3] != '_') {
-      list += 'a';
-    }
-    list += *c;
-  }
-  return SSL_CTX_set_cipher_list(ctx, list.c_str());
-}
-
 static_assert(sizeof(us_bun_socket_context_options_t) == 176 &&
                   offsetof(us_bun_socket_context_options_t, allow_partial_trust_chain) == 52 &&
                   offsetof(us_bun_socket_context_options_t, secure_options) == 104 &&
@@ -1590,7 +1586,7 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
 
   if (options.ssl_ciphers) {
     if (!SSL_CTX_set_ex_data(ssl_context.get(), us_ctx_user_ciphers_ex_idx, (void *)1)) Bun__outOfMemory();
-    if (!us_ssl_ctx_set_cipher_list(ssl_context.get(), options.ssl_ciphers)) {
+    if (!SSL_CTX_set_cipher_list(ssl_context.get(), options.ssl_ciphers)) {
       /* Peek, don't consume: the caller decomposes the queued reason
        * (NO_CIPHER_MATCH, INVALID_COMMAND) into the JS error. */
       unsigned long ssl_err = ERR_peek_error();
@@ -1600,7 +1596,7 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
       }
       ERR_clear_error();
     }
-  } else if (!us_ssl_ctx_set_cipher_list(ssl_context.get(), options.dh_params_file_name ? DEFAULT_CIPHER_LIST : SSL_DEFAULT_CIPHER_LIST ":!PSK")) {
+  } else if (!SSL_CTX_set_cipher_list(ssl_context.get(), options.dh_params_file_name ? DEFAULT_CIPHER_LIST : SSL_DEFAULT_CIPHER_LIST ":!PSK")) {
     return NULL;
   }
 
@@ -2177,8 +2173,8 @@ int us_ssl_renegotiate(SSL *ssl) {
   /* Over the limit BoringSSL refuses, so every refusal queues the same SSL_R_NO_RENEGOTIATION. */
   if (st->reneg_count >= limit) SSL_set_renegotiate_mode(ssl, ssl_renegotiate_never);
   st->reneg_count++;
-  /* Without it the PSK suites aren't offered, so no JS runs inside a handshake on an established session. */
-  SSL_set_psk_client_callback(ssl, NULL);
+  /* No JS runs inside a handshake on an established session: with no key to use again, the PSK suites aren't offered. */
+  if (!st->psk) SSL_set_psk_client_callback(ssl, NULL);
   return SSL_renegotiate(ssl);
 }
 
@@ -3633,12 +3629,8 @@ void us_ssl_on_alpn_offer(SSL *ssl) {
 
 static_assert(PSK_MAX_IDENTITY_LEN == 128 && PSK_MAX_PSK_LEN == 256, "Mismatching limits in src/js/internal/tls.ts");
 
-static unsigned int us_psk_cb(SSL *ssl, const char *peer_name, char *identity, unsigned int identity_size,
-                              uint8_t *psk, unsigned int psk_size) {
-  if (SSL_version(ssl) != TLS1_2_VERSION) {
-    OPENSSL_PUT_ERROR(SSL, SSL_R_UNSUPPORTED_PROTOCOL);
-    return 0;
-  }
+static unsigned int us_psk_ask(SSL *ssl, const char *peer_name, char *identity, unsigned int identity_size,
+                               uint8_t *psk, unsigned int psk_size) {
   void *saved_loop_state[US_SSL_LOOP_STATE_SLOTS];
   us_internal_ssl_loop_state_save(ssl, saved_loop_state);
   unsigned int length = us_dispatch_psk(ssl, peer_name, identity, identity_size, psk, psk_size);
@@ -3646,13 +3638,27 @@ static unsigned int us_psk_cb(SSL *ssl, const char *peer_name, char *identity, u
   return length;
 }
 
-static unsigned int us_psk_server_cb(SSL *ssl, const char *peer_name, uint8_t *psk, unsigned int psk_size) {
-  return us_psk_cb(ssl, peer_name, NULL, 0, psk, psk_size);
+static unsigned int us_psk_client_cb(SSL *ssl, const char *hint, char *identity, unsigned int identity_size,
+                                     uint8_t *psk, unsigned int psk_size) {
+  struct us_ssl_rare_t *rare = us_ssl_rare_ensure(ssl);
+  if (!rare->psk) {
+    auto answer = std::make_unique<struct us_ssl_psk_t>();
+    answer->length = us_psk_ask(ssl, hint, answer->identity, sizeof(answer->identity), answer->key, sizeof(answer->key));
+    rare->psk = std::move(answer);
+  }
+  const struct us_ssl_psk_t *answer = rare->psk.get();
+  if (answer->length > psk_size || OPENSSL_strlcpy(identity, answer->identity, identity_size) >= identity_size) return 0;
+  memcpy(psk, answer->key, answer->length);
+  return answer->length;
+}
+
+static unsigned int us_psk_server_cb(SSL *ssl, const char *identity, uint8_t *psk, unsigned int psk_size) {
+  return us_psk_ask(ssl, identity, NULL, 0, psk, psk_size);
 }
 
 int us_ssl_on_psk(SSL *ssl, const char *identity_hint) {
   if (!SSL_is_server(ssl)) {
-    SSL_set_psk_client_callback(ssl, us_psk_cb);
+    SSL_set_psk_client_callback(ssl, us_psk_client_cb);
     return 1;
   }
   if (!SSL_use_psk_identity_hint(ssl, identity_hint)) {

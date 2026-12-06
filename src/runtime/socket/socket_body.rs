@@ -3769,28 +3769,18 @@ pub(crate) fn first_flight_before_fin(socket: SocketHandle<'_>) {
     }
 }
 
-/// node:tls with a `pskCallback`, from the `open` handler. A client has no hint to send.
-pub(crate) fn use_psk(
-    cx: &mut JsScope<'_>,
-    socket: SocketHandle<'_>,
-    identity_hint: &[u8],
-) -> JsResult<()> {
+/// node:tls with a `pskCallback`, from the `open` handler. False if the hint is refused.
+pub(crate) fn use_psk(socket: SocketHandle<'_>, identity_hint: &[u8]) -> bool {
     let SocketHandle::Tls(this) = socket else {
-        return Ok(());
+        return true;
     };
     // SAFETY: an attached socket is open, and nothing here runs JS.
     let Some(ssl) = (unsafe { this.socket.get().ssl_mut() }) else {
-        return Ok(());
+        return true;
     };
     let hint = bun_core::ZBox::from_bytes(identity_hint);
-    if bun_core::strings::contains_char(identity_hint, 0)
-        || tls_socket_functions::ffi::us_ssl_on_psk(ssl, hint.as_zstr().into()) == 0
-    {
-        return Err(cx
-            .global()
-            .throw_invalid_arguments(format_args!("Failed to set the PSK identity hint")));
-    }
-    Ok(())
+    !bun_core::strings::contains_char(identity_hint, 0)
+        && tls_socket_functions::ffi::us_ssl_on_psk(ssl, hint.as_zstr().into()) != 0
 }
 
 /// node:tls over a stream that has no descriptor to adopt. Returns the TLS socket and the listeners for the stream's 'data', 'end' and 'close'.

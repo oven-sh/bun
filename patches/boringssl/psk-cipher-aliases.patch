@@ -1,0 +1,38 @@
+Count the ECDHE-PSK suites among the PSK suites, as OpenSSL's aliases do.
+
+They share SSL_kECDHE with the certificate suites, so "!PSK" left them on and
+"ECDHE" turned them on. "PSK" now matches what "aPSK" matches, the ECDHE
+aliases match certificate suites only, and "kECDHEPSK" names the ECDHE-PSK ones.
+
+--- a/ssl/ssl_cipher.cc
++++ b/ssl/ssl_cipher.cc
+@@ -413,11 +413,12 @@
+     // multiple key exchange algs according to the RFCs.
+     {"kRSA", SSL_kRSA, ~0u, ~0u, ~0u, 0},
+ 
+-    {"kECDHE", SSL_kECDHE, ~0u, ~0u, ~0u, 0},
+-    {"kEECDH", SSL_kECDHE, ~0u, ~0u, ~0u, 0},
+-    {"ECDH", SSL_kECDHE, ~0u, ~0u, ~0u, 0},
++    {"kECDHE", SSL_kECDHE, SSL_aCERT, ~0u, ~0u, 0},
++    {"kEECDH", SSL_kECDHE, SSL_aCERT, ~0u, ~0u, 0},
++    {"ECDH", SSL_kECDHE, SSL_aCERT, ~0u, ~0u, 0},
+ 
+     {"kPSK", SSL_kPSK, ~0u, ~0u, ~0u, 0},
++    {"kECDHEPSK", SSL_kECDHE, SSL_aPSK, ~0u, ~0u, 0},
+ 
+     // server authentication aliases
+     {"aRSA", ~0u, SSL_aRSA_SIGN | SSL_aRSA_DECRYPT, ~0u, ~0u, 0},
+@@ -426,10 +427,10 @@
+     {"aPSK", ~0u, SSL_aPSK, ~0u, ~0u, 0},
+ 
+     // aliases combining key exchange and server authentication
+-    {"ECDHE", SSL_kECDHE, ~0u, ~0u, ~0u, 0},
+-    {"EECDH", SSL_kECDHE, ~0u, ~0u, ~0u, 0},
++    {"ECDHE", SSL_kECDHE, SSL_aCERT, ~0u, ~0u, 0},
++    {"EECDH", SSL_kECDHE, SSL_aCERT, ~0u, ~0u, 0},
+     {"RSA", SSL_kRSA, SSL_aRSA_SIGN | SSL_aRSA_DECRYPT, ~0u, ~0u, 0},
+-    {"PSK", SSL_kPSK, SSL_aPSK, ~0u, ~0u, 0},
++    {"PSK", ~0u, SSL_aPSK, ~0u, ~0u, 0},
+ 
+     // symmetric encryption aliases
+     {"3DES", ~0u, ~0u, SSL_3DES, ~0u, 0, /*include_deprecated=*/true},

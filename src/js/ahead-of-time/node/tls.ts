@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f35ac499dae645053a208c1eff4ca4edabccc5b0b209822c75c7495c9b7c32c3.
+// Written against that file with the SHA-256 dcd997616120ef71343c7924813d66b38fc40eab5a69a03a77cf55c8d2eddc41.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -256,6 +256,7 @@ function getCipherListSelectors() {
       "aDSS",
       "DSS",
       "kPSK",
+      "kECDHEPSK",
       "aPSK",
       "AES",
       "AES128",
@@ -1447,6 +1448,8 @@ function connect(...args: unknown[]) {
     // Node's spread would drop an inherited one, which 1.4.4 took.
     ALPNProtocols: options.ALPNProtocols,
     rejectUnauthorized,
+    isServer: false,
+    pskIdentityHint: undefined,
   };
   if (!ObjectPrototypeHasOwnProperty.$call(options, "ciphers") || connectOptions.ciphers == null) {
     connectOptions.ciphers = getDefaultCiphers();

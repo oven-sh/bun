@@ -2253,6 +2253,12 @@ describe.concurrent("pskCallback", () => {
     ["destroy()", { pskCallback: socket => (socket.destroy(), keys.alice) }, "ECONNRESET", "ECONNRESET"],
     ["requestCert", { requestCert: true }, "UNABLE_TO_GET_ISSUER_CERT", "ECONNRESET"],
     [
+      "a hint that is too long",
+      { pskIdentityHint: Buffer.alloc(129, "a").toString() },
+      "ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED",
+      "ECONNRESET",
+    ],
+    [
       "the default ciphers",
       { ciphers: undefined },
       "ERR_SSL_NO_SHARED_CIPHER",

@@ -36,7 +36,16 @@ pub struct ModuleFragment {
     pub data: Option<DataId>,
     pub positions: SourcePositions,
     pub erased_type_ranges: Option<PackedTypeRanges>,
+    /// In the order of their starts.
+    pub appended_texts: Vec<AppendedText>,
     pub throws_at_load: bool,
+}
+
+/// An evaluated string, which the loader has put behind the text of a file.
+#[derive(Copy, Clone)]
+pub struct AppendedText {
+    pub start: u32,
+    pub call_at: u32,
 }
 
 /// A name that the code of a class uses off its instances, which the class it extends may have.

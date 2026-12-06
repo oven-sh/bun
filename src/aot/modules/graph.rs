@@ -740,10 +740,11 @@ impl ModuleGraph {
     }
 
     pub fn holds_mock_in_variable(&self, file: FileId) -> bool {
-        let is_file_of_program = matches!(
-            self.kind(file),
-            ModuleKind::SourceText | ModuleKind::CommonJs | ModuleKind::Data
-        );
+        let is_file_of_program = match self.kind(file) {
+            ModuleKind::SourceText => self.is_code_of_program(ModuleRef::File(file)),
+            ModuleKind::CommonJs | ModuleKind::Data => true,
+            _ => false,
+        };
         is_file_of_program && !self.is_library(file) && self.is_named_by_mock(ModuleRef::File(file))
     }
 

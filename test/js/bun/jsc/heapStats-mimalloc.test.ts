@@ -157,11 +157,14 @@ describe("heapStats() mimalloc integration", () => {
           "-e",
           `
           import { heapStats } from "bun:jsc";
+          import { readdirSync, readFileSync } from "node:fs";
           const rss = () => process.memoryUsage.rss() / 1048576;
           // the bytes the allocator handed back to the OS so far
           const purged = () => heapStats().mimalloc.purged / 1048576;
-          // The allocator starts its purge thread the first time a thread blocks.
-          await Bun.sleep(1);
+          // The allocator starts its purge thread the first time a thread blocks, which a timer that is due doesn't make it do.
+          const threads = () => readdirSync("/proc/self/task").map(id => readFileSync("/proc/self/task/" + id + "/comm", "utf8"));
+          for (const end = performance.now() + 30_000; !threads().includes("mi-scavenger\\n"); await Bun.sleep(1))
+            if (performance.now() > end) throw new Error("the purge thread did not start");
           const first = [], second = [];
           for (let i = 0; i < 32; i++) first.push(new Uint8Array(8 * 1024 * 1024).fill(1));
           for (let i = 0; i < 16; i++) second.push(new Uint8Array(8 * 1024 * 1024).fill(1));

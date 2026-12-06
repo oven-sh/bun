@@ -98,6 +98,7 @@ impl ModuleGraph {
     pub fn has_instances(&self, file: FileId) -> bool {
         self.is_reloadable(file)
             && self.kind(file) == ModuleKind::SourceText
+            && self.is_code_of_program(ModuleRef::File(file))
             && !self.is_left_out(ModuleRef::File(file))
     }
 

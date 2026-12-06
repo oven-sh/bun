@@ -948,8 +948,8 @@ fn use_image_on_this_thread(program: &'static CompiledProgram) {
         descriptor: file.descriptor,
         offset: file.offset,
     });
-    // SAFETY: the image is part of the `'static` graph, which is never unmapped. `file` and
-    // `identity` outlive the call.
+    // SAFETY: the image is part of the `'static` graph, which stays mapped (its code may move and
+    // leave zeros behind). `file` and `identity` outlive the call.
     let raw_verdict = unsafe {
         Bun__AOT__useImage(
             image_of(program),
@@ -1045,7 +1045,7 @@ pub(crate) fn use_no_image_on_this_thread(specifier: &[u8]) {
     }
 }
 
-pub(crate) fn use_image(graph: &'static dyn StandaloneModuleGraph) {
+pub(crate) fn use_image(graph: &'static bun_standalone_graph::Graph) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let Some(program) = graph.compiled_program() else {
         return;
@@ -1193,7 +1193,7 @@ fn sentence_of(verdict: ImageVerdict) -> Option<&'static str> {
         ImageVerdict::StampMismatch => "the compiler that built it doesn't match the runtime in this executable. Rebuild it",
         ImageVerdict::IdentityMismatch => "it was built for a different build of Bun than the one in this executable. Rebuild it",
         #[cfg(not(bun_refuses_execute_only_start))]
-        ImageVerdict::CodeAtFixedAddress => "its code can't be placed at a random address here, and it doesn't run at a fixed one. The system refuses to map the file as executable memory and to move the loaded code with mremap (Linux 5.13 or later)",
+        ImageVerdict::CodeAtFixedAddress => "its code can't be placed at a random address here, and it doesn't run at a fixed one. The system refuses to map the file as executable memory and to move the loaded code with mremap",
         #[cfg(bun_refuses_execute_only_start)]
         ImageVerdict::CodeAtFixedAddress => "its code can't be placed at a random address here, and it doesn't run at a fixed one. The system refuses to map the file as executable memory",
         ImageVerdict::OutsideItsSegments => "its header names code or data outside the segments the executable loads them in. Something modified the executable after it was built",
@@ -1248,9 +1248,6 @@ mod tests {
             None
         }
         fn base_public_path_with_default_suffix(&self) -> &'static [u8] {
-            b""
-        }
-        fn compile_exec_argv(&self) -> &[u8] {
             b""
         }
         fn compiled_program(&self) -> Option<&CompiledProgram> {

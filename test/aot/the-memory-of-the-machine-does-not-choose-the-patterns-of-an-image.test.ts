@@ -4,6 +4,7 @@ import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import "./harness/real-executables";
 import { test } from "./supported";
 
 // A build runs the start of a program ahead of time to learn which patterns it makes, and that run ends at a count of what

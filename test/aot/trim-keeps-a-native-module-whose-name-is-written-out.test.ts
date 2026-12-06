@@ -71,7 +71,7 @@ describe.concurrent("a native module whose name is written out for a require tha
   });
 });
 
-describe.skipIf(!!without("a Bun that trims"))("in a trimmed executable", () => {
+describe.skipIf(!!without("--trim support"))("in a trimmed executable", () => {
   async function shownBy(text: string, flags: string[], ...operands: string[]) {
     using dir = tempDirForAotBuilds("aot-trim-native-module", { "main.cjs": text });
     const folder = String(dir);

@@ -1,8 +1,8 @@
 use super::numbering::TableIds;
-use crate::ir::InParallel;
-use crate::ir::generated::Function;
+use crate::ir::generated::{Function, FunctionKind, FunctionSyntax};
 use crate::ir::parallel::map_each;
 use crate::ir::references::IdMap;
+use crate::ir::{FunctionId, Id, InParallel};
 use core::mem::take;
 use std::sync::Arc;
 
@@ -52,6 +52,18 @@ impl LinkedFunctions {
         self.lists.iter().map(|list| list.functions.len()).sum()
     }
 
+    /// The functions that hold the top-level code of a file, or of a module inside a bundle, in ascending order.
+    pub fn module_bodies(&self) -> Vec<FunctionId> {
+        let functions = self.lists.iter().flat_map(|list| &list.functions);
+        let bodies = functions.enumerate().filter(|(_, function)| {
+            matches!(
+                function.kind,
+                FunctionKind::Module | FunctionKind::CommonJsModule
+            ) || (function.syntax).contains(FunctionSyntax::IS_WRAPPED_MODULE_BODY)
+        });
+        bodies.map(|(index, _)| FunctionId::new(index)).collect()
+    }
+
     pub fn tables(&self) -> &[TableIds] {
         &self.tables
     }
@@ -86,7 +98,7 @@ mod tests {
     use super::*;
     use crate::builtins::id::BuiltinId;
     use crate::ir::testing::build_function;
-    use crate::ir::{FunctionId, Id, ModuleId, Reference, StringId, TypeId, TypeTable, VariableId};
+    use crate::ir::{ModuleId, Reference, StringId, TypeId, TypeTable, VariableId};
 
     fn function_at(position: u32) -> Function {
         Function {
@@ -120,6 +132,30 @@ mod tests {
             list_at(1, &[13]),
         ];
         LinkedFunctions::new(tables, lists)
+    }
+
+    #[test]
+    fn module_bodies_have_the_ids_of_the_program() {
+        let of_kind = |kind| Function {
+            kind,
+            ..Function::default()
+        };
+        let wrapped = Function {
+            syntax: FunctionSyntax::IS_WRAPPED_MODULE_BODY,
+            ..of_kind(FunctionKind::Plain)
+        };
+        let lists = [
+            vec![of_kind(FunctionKind::Module), of_kind(FunctionKind::Plain)],
+            vec![],
+            vec![of_kind(FunctionKind::Arrow), wrapped],
+            vec![of_kind(FunctionKind::CommonJsModule)],
+        ];
+        let lists = lists.map(|functions| FunctionsOfUnit {
+            tables: 0,
+            functions: functions.into_iter().map(Arc::new).collect(),
+        });
+        let linked = LinkedFunctions::new(vec![ids_with_module(0)], lists.into());
+        assert_eq!(linked.module_bodies(), [0, 3, 4].map(FunctionId::new));
     }
 
     #[test]

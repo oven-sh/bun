@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { slot, unsupported } from "./harness/commands";
 import { test } from "./harness/default-timeout";
+import "./harness/real-executables";
 import { run } from "./harness/run";
 
 const numbers = (count: number) => Array.from({ length: count }, (_, i) => i);

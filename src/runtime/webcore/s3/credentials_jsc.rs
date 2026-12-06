@@ -263,6 +263,43 @@ pub(crate) fn get_credentials_with_options(
     Ok(new_credentials)
 }
 
+/// What [`get_credentials_with_options`] would read now, for a write that begins later.
+pub(crate) fn copy_options(options: JSValue, global: &JSGlobalObject) -> JsResult<JSValue> {
+    const NAMES: [&str; 17] = [
+        "accessKeyId",
+        "secretAccessKey",
+        "region",
+        "endpoint",
+        "bucket",
+        "virtualHostedStyle",
+        "sessionToken",
+        "pageSize",
+        "partSize",
+        "queueSize",
+        "retry",
+        "acl",
+        "storageClass",
+        "contentDisposition",
+        "type",
+        "contentEncoding",
+        "requestPayer",
+    ];
+    if !options.is_object() {
+        return Ok(options);
+    }
+    let copy = JSValue::create_empty_object(global, NAMES.len());
+    for name in NAMES {
+        if let Some(value) = options.get(global, name)? {
+            let value = match value.is_string() {
+                true => value.to_js_string(global)?.to_js(),
+                false => value,
+            };
+            copy.put(global, name.as_bytes(), value);
+        }
+    }
+    Ok(copy)
+}
+
 fn contains_newline_or_nul(value: &[u8]) -> bool {
     strings::index_of_any(value, b"\r\n\0").is_some()
 }

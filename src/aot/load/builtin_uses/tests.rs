@@ -274,6 +274,7 @@ fn only_runtime_modules_are_import_targets() {
     let module_source = CodeFile {
         path: b"/$bun/js/node/fs.ts",
         host_module: Some(host_module_id(module)),
+        required: None,
     };
     assert_eq!(target_module(host_module(module)), Some(module));
     let module_file = SiteResolution::Constant(CodeResolution::File(module_source));

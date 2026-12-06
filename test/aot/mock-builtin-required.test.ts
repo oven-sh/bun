@@ -1,6 +1,6 @@
 // `bun test`'s loader holds no built-in module that only require() has asked for, so a mock of one waits: its factory runs at the next import or require(). A compiled
 // run took the library's module for loaded and ran the factory at once: a factory that nobody asked for was called, and one that awaits importOriginal() failed with
-// `ENOENT reading "node:path"`, after which the real module answered.
+// `Could not read "node:path"`, after which the real module answered.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { test } from "./supported";

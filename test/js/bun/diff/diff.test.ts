@@ -772,6 +772,32 @@ describe("large inputs, on which diff is quadratic", () => {
     expect(diff.lines(a, b, { maxEditLength: expectedEdits - 1 })).toBeUndefined();
   });
 
+  const some = (next: Next, length: number, kinds: number) => Array.from({ length }, () => next(100_000) % kinds);
+  const edited = (next: Next, tokens: number[], kinds: number) =>
+    tokens.flatMap(it => [[], [it, next(100_000) % kinds]][next(1000) % 10] ?? [it]);
+  // Too many edits for the search. With the exact number as the limit, the most of each row is left out.
+  // prettier-ignore
+  test.skipIf(isDebug).each([
+    ["edits all over", (next: Next, a = some(next, 40_000, 30)) => [a, edited(next, a, 30)], 8014, 1501907608],
+    ["a long insertion", (next: Next, a = some(next, 9000, 30)) => [a, edited(next, a.toSpliced(3000, 0, ...some(next, 900, 30)), 30)], 2700, 2737541175],
+    ["a long deletion", (next: Next, a = some(next, 9000, 30)) => [a, edited(next, a.toSpliced(3000, 900), 30)], 2559, 2353722699],
+    ["all deletions first", (next: Next, a = some(next, 9000, 30)) => [[...some(next, 2000, 30), ...a], [...a, ...some(next, 2000, 30)]], 4000, 1023632962],
+    ["all insertions first", (next: Next, a = some(next, 9000, 30)) => [[...a, ...some(next, 2000, 30)], [...some(next, 2000, 30), ...a]], 4000, 1747810845],
+    ["rare tokens, all deletions first", (_: Next, a = Array.from({ length: 60_000 }, (_, i) => i)) => [a, [...a.slice(20_033), ...a.slice(0, 20_033)]], 40066, 1592689860],
+    ["rare tokens, all insertions first", (_: Next, a = Array.from({ length: 60_000 }, (_, i) => i)) => [[...a.slice(20_033), ...a.slice(0, 20_033)], a], 40066, 2261506908],
+    ["three tokens, unrelated", (next: Next) => [some(next, 9000, 3), some(next, 8000, 3)], 4900, 843645016],
+    ["long and short", (next: Next) => [some(next, 30_000, 30), some(next, 7000, 30)], 28658, 2845761805],
+    ["short and long", (next: Next) => [some(next, 7000, 30), some(next, 30_000, 30)], 28698, 255685050],
+    ["frequent and rare tokens", (next: Next) => [0, 1].map(() => some(next, 12_000, 3001).map(it => (it % 3 ? it % 7 : it))), 15338, 592167388],
+  ])("many edits: %s", (_, make, expectedEdits, checksum) => {
+    const [a, b] = make(random(4));
+    const changes = diff.arrays(a, b);
+    const script = short(changes)!.map(([operation, , count]) => `${operation}${count}`);
+    expect([edits(changes), Bun.hash.crc32(script.join(""))]).toEqual([expectedEdits, checksum]);
+    expect(diff.arrays(a, b, { maxEditLength: expectedEdits })).toEqual(changes);
+    expect(diff.arrays(a, b, { maxEditLength: expectedEdits - 1 })).toBeUndefined();
+  });
+
   test("of two copies, the second matches by one token more", () => {
     const next = random(8);
     const text = (letters: string, length: number) => Array.from({ length }, () => letters[next(1000) % 5]).join("");

@@ -226,7 +226,8 @@ enum class CommonStringsForRust : uint8_t {
     fetchOptionTls = 30,
     fetchOptionUnix = 31,
     fetchOptionVerbose = 32,
-    none = 33,
+    fetchBasic = 33,
+    none = 34,
 };
 
 static JSC::JSValue toJS(Zig::GlobalObject* globalObject, CommonStringsForRust commonString)
@@ -299,6 +300,8 @@ static JSC::JSValue toJS(Zig::GlobalObject* globalObject, CommonStringsForRust c
         return commonStrings.fetchOptionUnixString();
     case CommonStringsForRust::fetchOptionVerbose:
         return commonStrings.fetchOptionVerboseString();
+    case CommonStringsForRust::fetchBasic:
+        return commonStrings.fetchBasicString();
     case CommonStringsForRust::none:
         return commonStrings.noneString();
     default: {

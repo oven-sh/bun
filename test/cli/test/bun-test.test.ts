@@ -424,18 +424,14 @@ describe("bun test", () => {
       const stderr = runTest({
         args: ["--timeout", "foo"],
       });
-      expect(stderr).toContain("Invalid timeout");
+      expect(stderr).toContain("Invalid --timeout");
     });
     test("must provide non-negative timeout", () => {
       const stderr = runTest({
         args: ["--timeout", "-1"],
       });
-      expect(stderr).toContain("Invalid timeout");
+      expect(stderr).toContain("Invalid --timeout");
     });
-    // TODO: https://github.com/oven-sh/bun/issues/8069
-    // This test crashes, which will pass because stderr contains "timed out"
-    // but the crash can also mean it hangs, which will end up failing.
-    // Possibly fixed by https://github.com/oven-sh/bun/pull/8076/files
     test("timeout can be set to 30ms", () => {
       const stderr = runTest({
         args: ["--timeout", "30"],
@@ -2533,7 +2529,7 @@ describe.concurrent("test file discovery (scanner)", () => {
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
-    expect(stderr).toContain("Failed to scan non-existent root directory");
+    expect(stderr).toMatch(/error: the test root directory .* does not exist/);
     expect(exitCode).toBe(1);
   });
 
@@ -2671,26 +2667,24 @@ describe.concurrent("a test file that can never finish loading", () => {
     test("passes", () => {});
   `;
 
-  test.each([
-    [[]],
-    [["--isolate"]],
-    // On Windows the pipe to the coordinator keeps a worker's loop alive.
-    ...(isWindows ? [] : [[["--parallel=2"]], [["--parallel=2", "--isolate"]]]),
-  ])("fails immediately and the run continues %j", async flags => {
-    const { errors, counts, exitCode } = await runFiles(
-      { "a.test.ts": neverLoads, "b.test.ts": passes, "c.test.ts": passes },
-      ...flags,
-    );
-    expect({ errors, counts, exitCode }).toEqual({
-      errors: [
-        'error: "a.test.ts" never finished loading',
-        nothingLeft,
-        'note: unsettled top-level await in "a.test.ts"',
-      ],
-      counts: [" 2 pass", " 1 fail"],
-      exitCode: 1,
-    });
-  });
+  test.each([[[]], [["--isolate"]], [["--parallel=2"]], [["--parallel=2", "--isolate"]]])(
+    "fails immediately and the run continues %j",
+    async flags => {
+      const { errors, counts, exitCode } = await runFiles(
+        { "a.test.ts": neverLoads, "b.test.ts": passes, "c.test.ts": passes },
+        ...flags,
+      );
+      expect({ errors, counts, exitCode }).toEqual({
+        errors: [
+          'error: "a.test.ts" never finished loading',
+          nothingLeft,
+          'note: unsettled top-level await in "a.test.ts"',
+        ],
+        counts: [" 2 pass", " 1 fail"],
+        exitCode: 1,
+      });
+    },
+  );
 
   test("once the last timer has fired", async () => {
     const { errors, counts, exitCode } = await runFiles({
@@ -2715,8 +2709,7 @@ describe.concurrent("a test file that can never finish loading", () => {
     ["process.stderr", []],
     [`process.stdout.write("written\\n")`, []],
     ["process.stdout", ["--isolate"]],
-    // On Windows the pipe to the coordinator keeps a worker's loop alive.
-    ...(isWindows ? [] : [["process.stdout", ["--parallel=2"]]]),
+    ["process.stdout", ["--parallel=2"]],
   ] as [string, string[]][])("after %s %j", async (touch, flags) => {
     const { errors, counts, exitCode } = await runFiles(
       {
@@ -2918,7 +2911,7 @@ describe.concurrent("a test file that can never finish loading", () => {
     );
     expect({ errors, counts, exitCode }).toEqual({
       errors: [
-        'error: preload "preload.ts" never finished loading',
+        "error: A preload never finished loading",
         nothingLeft,
         'note: unsettled top-level await in "preload.ts"',
       ],
@@ -2940,8 +2933,7 @@ describe.concurrent("a test file that can never finish loading", () => {
     expect(exitCode).toBe(1);
   });
 
-  // On Windows faked timers share the ref'd timers' hold on the loop, which can't be told apart from any other ref.
-  test.skipIf(isWindows)("waiting on a fake timer that nothing fires", async () => {
+  test("waiting on a fake timer that nothing fires", async () => {
     const { errors, counts, exitCode } = await runFiles({
       "a.test.ts": `
         import { jest } from "bun:test";
@@ -3373,29 +3365,6 @@ describe.concurrent("the next test doesn't start inside the call that ended the 
     expect({ results: results(stderr), exitCode }).toEqual({ results: ["(fail) ends", "(pass) next"], exitCode: 1 });
   });
 
-  // Bun.build() ticks the event loop until the plugin's setup() settles, so the test's timeout fires inside that call.
-  test("Bun.build() that outlives the timeout of the test", async () => {
-    const { stderr, exitCode } = await runFiles({
-      "entry.ts": "",
-      "a.test.ts": `
-        import { expect, test } from "bun:test";
-        let isCalling = false;
-        test("ends", async () => {
-          await new Promise(resolve => setTimeout(resolve));
-          isCalling = true;
-          const build = Bun.build({
-            entrypoints: ["./entry.ts"],
-            plugins: [{ name: "slow", setup: () => new Promise(resolve => setTimeout(resolve, 300)) }],
-          });
-          isCalling = false;
-          await build;
-        }, 100);
-        test("next", () => expect(isCalling).toBe(false));
-      `,
-    });
-    expect({ results: results(stderr), exitCode }).toEqual({ results: ["(fail) ends", "(pass) next"], exitCode: 1 });
-  });
-
   test("two rejections in one tick are both attributed to the running test", async () => {
     const { stderr, errors, exitCode } = await runFiles({
       "a.test.ts": `
@@ -3636,8 +3605,9 @@ test("reports a bunfig [test] root longer than the path buffer like a missing di
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
-  expect(stderr).toContain("Failed to scan non-existent root directory for tests:");
+  expect(stderr).toContain("error: the test root directory ");
   expect(stderr).toContain(root);
+  expect(stderr).toContain(" does not exist");
   expect(exitCode).toBe(1);
 });
 

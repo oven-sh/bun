@@ -139,6 +139,7 @@ pub(crate) fn freeze_sources(
         modules_named_at_run_time: input.modules_named_at_run_time.to_vec(),
         web_assembly_files: all.web_assembly_files,
         entry_points_found_by_computed_names: find_entry_points_found_by_computed_names(input),
+        found_entry_point_count: input.found_entry_points.len(),
         manifest: input.manifest,
         holds_source_paths: Default::default(),
     };

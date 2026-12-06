@@ -555,7 +555,7 @@ describe.concurrent("scripted server", () => {
       { tls: certificates.ed25519, mechanisms: [PLUS, PLAIN] },
       "prefer",
       "ERR_POSTGRES_CHANNEL_BINDING_FAILED",
-      `could not get the hash of the server's certificate for channel binding: its signature algorithm names no digest. channelBinding: "disable" connects without channel binding`,
+      `could not get the hash of the server's certificate for channel binding: its signature algorithm doesn't specify a digest. Pass channelBinding: "disable" to connect without channel binding`,
     ],
     [
       "disable, only -PLUS offered",

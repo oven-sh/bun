@@ -575,7 +575,7 @@ say("CommonJS", path.join(__dirname, "..", "..", "far", "a.txt"));
       others: 0,
     });
     expect(output).toContain(
-      `This reads "../../far/a.txt", which is in the executable, but this path doesn't lead there`,
+      `This reads "../../far/a.txt", which is in the executable, but this path doesn't reach it`,
     );
     expect(warned.length === 0 || warned.every(it => /main\.mjs|below\.mjs|own-dirname\.mjs/.test(it))).toBe(true);
   }, 120_000);

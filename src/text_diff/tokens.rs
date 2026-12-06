@@ -1084,7 +1084,7 @@ fn mark(
     match (search(a, b, max_edits, work), rows) {
         (Search::Found(script), _) => script.mark(a, b, changed_a, changed_b),
         (Search::OutOfWork, Some((matches, cost))) if !is_too_far => {
-            matches.mark(a, cost, changed_a, changed_b);
+            matches.mark(a, cost, max_edits, changed_a, changed_b);
         }
         (Search::OutOfWork, None) if !is_too_far && a.len().max(b.len()) < MAX_LEN => {
             search_bounded(a, b, changed_a, changed_b);

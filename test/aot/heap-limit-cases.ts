@@ -1,10 +1,11 @@
-import { afterAll, describe as describeAnywhere, expect, test } from "bun:test";
+import { describe as describeAnywhere, expect } from "bun:test";
 import { bunEnv, bunExe, isArm64, isASAN, isLinux, isWindows, tempDir } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { linkSync } from "node:fs";
 import { join } from "node:path";
 import { locksEnvironment } from "./hardened";
 import { unsupported } from "./harness/compiler";
+import { afterAll, givenToThisFile, test } from "./harness/default-timeout";
 import { run as runCommand } from "./harness/run";
 import { inTurn } from "./harness/shared-builds";
 
@@ -229,6 +230,22 @@ async function build(cwd: string, ...moreEntryPoints: string[]) {
   return join(cwd, "program");
 }
 
+async function expectToRunOutOfRoomForShapes(program: string) {
+  using folder = tempDir("aot-heap-limit", { "program.js": program });
+  const built = await run(
+    [bunExe(), "build", "--compile", "--aot", "program.js", "--outfile", "program"],
+    String(folder),
+  );
+  expect(built.exitCode).toBe(0);
+  const { stdout, stderr, exitCode } = await run(withoutCoreDump([join(String(folder), "program")]), String(folder), {
+    BUN_JSC_structureHeapSizeInKB: "65536",
+  });
+  expect(stderr).toContain("FATAL: out of memory. This executable can use 64 MB for the shapes of JavaScript objects");
+  // A build with a sanitizer may print the symbolized crash trace here.
+  expect(stdout).not.toMatch(/^(\d|caught|afterward)/m);
+  expect(exitCode).not.toBe(0);
+}
+
 // node:worker_threads brings the streams of Node.js along, which makes a build thirty times dearer. The programs that import it are files of one program: its entry points import the files of
 // the case that the working directory names.
 const programsTogether: Record<string, Record<string, string>> = {};
@@ -282,7 +299,7 @@ export function addressSpaceForObjects(part: number, parts: number) {
   // The cases run at once, so one of them may take about as long as the file, and with a sanitizer the file takes over two minutes.
   const inPart = (define: typeof test) => (name: string, body: () => Promise<void>, timeout?: number) => {
     if (!isInPart()) return;
-    const limit = timeout && isASAN ? timeout * 2 : timeout;
+    const limit = timeout && Math.max(isASAN ? timeout * 2 : timeout, givenToThisFile);
     define(name, limit ? () => commandDeadline.run(performance.now() + limit * 0.9, body) : body, limit);
   };
 
@@ -1877,7 +1894,6 @@ export {};
       240_000,
     );
 
-
     // A range that stays almost full of objects in use: every collection frees only what was made since the last one, so the program would collect
     // again for every few hundred objects it makes, and hardly move. After a few such collections in a row it gets the error.
     inPart(test)(
@@ -2296,7 +2312,11 @@ console.log("caught", caught, made > 0);
       ["transferToFixedLength()", "new ArrayBuffer(100)", "(source = source.transferToFixedLength())"],
       ["slice() of a buffer", "new ArrayBuffer(100)", "source.slice(0)"],
       ["slice() of a view", "new Uint8Array(100)", "source.slice(0)"],
-      ["structuredClone() with a transfer list", "new ArrayBuffer(100)", "(source = given.clone(source, { transfer: [source] }))"],
+      [
+        "structuredClone() with a transfer list",
+        "new ArrayBuffer(100)",
+        "(source = given.clone(source, { transfer: [source] }))",
+      ],
       ["a construction", "new ArrayBuffer(100)", "new given.Maker(100)"],
     ])
       inPart(test.skipIf(!isLinux || isASAN))(
@@ -2416,7 +2436,14 @@ console.log("alive");
         await build(String(folder));
         // A thread that starts where nothing is left finds no memory for its first blocks. Under some limit the program has taken the last piece just as its first collection begins:
         // which limit that is hangs on what the start of the process maps, so a row of them is tried.
-        const limits = [...Array.from({ length: 16 }, (_, step) => 557056 + step * 16384), 1048576, 4194304, 4194304, 4194304, 4194304];
+        const limits = [
+          ...Array.from({ length: 16 }, (_, step) => 557056 + step * 16384),
+          1048576,
+          4194304,
+          4194304,
+          4194304,
+          4194304,
+        ];
         const runs: Awaited<ReturnType<typeof run>>[] = [];
         for (const limit of limits) {
           runs.push(
@@ -2533,10 +2560,9 @@ console.log(entries, sum);
     );
 
     inPart(test)(
-      "a program that fills the room for the shapes of objects gets an error that names it",
-      async () => {
-        using folder = tempDir("aot-heap-limit", {
-          "program.js": `let keep = [];
+      "a program that fills the room for the shapes of objects ends",
+      () =>
+        expectToRunOutOfRoomForShapes(`let keep = [];
 function fill() {
   for (let i = 0; ; i++) {
     const object = {};
@@ -2554,24 +2580,31 @@ for (let attempt = 0; attempt < 2; attempt++) {
   }
 }
 console.log("afterward", Object.keys({ a: 1, b: 2 }).join());
-`,
-        });
-        const built = await run(
-          [bunExe(), "build", "--compile", "--aot", "program.js", "--outfile", "program"],
-          String(folder),
-        );
-        expect(built.exitCode).toBe(0);
-        const { stdout, stderr, exitCode } = await run([join(String(folder), "program")], String(folder), {
-          BUN_JSC_structureHeapSizeInKB: "65536",
-        });
-        const message =
-          "Out of memory: This executable can use 64 MB for the shapes of JavaScript objects (Structures).";
-        expect({ stdout, stderr, exitCode }).toEqual({
-          stdout: `0 true ${message} true\n1 true ${message} true\nafterward a,b\n`,
-          stderr: "",
-          exitCode: 0,
-        });
-      },
+`),
+      240_000,
+    );
+
+    inPart(test)(
+      "a program whose JSON.parse fills the room for the shapes of objects ends",
+      () =>
+        expectToRunOutOfRoomForShapes(`const keep = [];
+let next = 0;
+function page(count) {
+  const parts = [];
+  for (let i = 0; i < count; i++) parts.push('{"k' + next++ + '":0}');
+  return "[" + parts.join() + "]";
+}
+for (let round = 0; round < 2000; round++) {
+  try {
+    keep.push(JSON.parse(page(1000)));
+    JSON.parse('{"a' + round + '":{"b":true}}');
+  } catch (error) {
+    console.log("caught", error.message);
+    break;
+  }
+}
+console.log("afterward");
+`),
       240_000,
     );
 

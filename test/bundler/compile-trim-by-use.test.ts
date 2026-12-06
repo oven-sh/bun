@@ -71,7 +71,7 @@ const textsOfLibraries: Record<string, string[]> = {
   ],
   "the compiler of regular expressions": ["back reference of subpattern #", "<unicode non-word ignore case>"],
   SQLite: ["malformed database schema", "unable to open database file", "SQLite format 3"],
-  TinyCC: ["cannot use local functions", "invalid operand types for binary operation"],
+  "the C compiler": ["too many levels of pointers in one declarator", "called object is not a function"],
   "lol-html": ["The selector is empty", "Unexpected token in selector"],
 };
 const linkedLibraries = Object.keys(textsOfLibraries).filter(library => !(isMacOS && library === "SQLite"));

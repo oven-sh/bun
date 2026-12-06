@@ -320,6 +320,13 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
         uv_loop: crate::napi::uv::UvLoop::new(vm.handle()),
     }));
     RUNTIME_STATE.set(state);
+    if opts.is_main_thread
+        && let Some(graph) = bun_standalone_graph::Graph::get_ref()
+        && graph.has_c_files
+        && graph.native_code.is_null()
+    {
+        crate::ffi::c_module::copy_code_of(graph);
+    }
 
     vm.transpiler.with_mut(|t| {
         // With a module graph, `apply_standalone_runtime_flags` has yet to apply `compile.autoloadTsconfig: false`.
@@ -2523,6 +2530,27 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
             ))
             .into()),
 
+        L::C => {
+            use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
+            if jsc_vm.main() == Some(path.text) {
+                jsc_vm.has_loaded.set(true);
+            }
+            let evaluate = crate::ffi::c_module::load(
+                global_object,
+                path.text,
+                args.virtual_source.map(|source| &*source.contents),
+                is_input_static(jsc_vm, args),
+                &mut |file| auto_watch_file(jsc_vm, file),
+                args.log,
+            )?;
+            Ok(ResolvedSource {
+                jsvalue_for_export: evaluate,
+                source_url: input_specifier.create_if_different(path.text),
+                tag: ResolvedSourceTag::NativeCommonJs,
+                ..Default::default()
+            })
+        }
+
         // ────────────────────────────────────────────────────────────────────
         // .wasm
         // ────────────────────────────────────────────────────────────────────
@@ -3006,6 +3034,7 @@ fn __bun_fetch_builtin_module(
             .files
             .get(spec)
             .filter(|file| !graph.is_asset_of_compiled_program(spec, file))
+            .filter(|file| file.loader != Loader::C)
             .filter(|_| !bun_jsc::compiled_program::is_compiled_module(spec))
             .filter(|_| !bun_jsc::compiled_program::is_entry_point_beside_thread(spec))
     }) {
@@ -3120,6 +3149,7 @@ fn force_loader_from_api_u8(api_loader: u8) -> Option<Loader> {
         20 => Some(L::Json5),
         21 => Some(L::Md),
         22 => Some(L::Xml),
+        23 => Some(L::C),
         // 254 = `_none`; everything else is open-tail.
         _ => None,
     }
@@ -3270,6 +3300,17 @@ fn get_loader_and_virtual_source<'a>(
             }
             None => return Err(crate::Error::BlobNotFound),
         }
+    } else if let Some(file) = bun_standalone_graph::Graph::get_ref()
+        .and_then(|graph| graph.find_ref(path.text))
+        .filter(|file| file.loader == Loader::C)
+    {
+        loader = Some(Loader::C);
+        virtual_source = Some(
+            virtual_source_to_use.insert(bun_ast::Source::init_path_string(
+                path.text,
+                file.contents.as_bytes(),
+            )),
+        );
     } else if let Some(module) = suffix.and_then(|suffix| suffix.module(path.text, specifier)) {
         *virtual_source_to_use = Some(module);
         virtual_source = virtual_source_to_use.as_ref();
@@ -3454,6 +3495,7 @@ fn what_loading_gives(loader: Loader) -> Loaded {
         | Loader::Tsx
         | Loader::Wasm
         | Loader::Napi
+        | Loader::C
         | Loader::Bunsh
         | Loader::Md => Loaded::Code,
         Loader::Sqlite | Loader::SqliteEmbedded | Loader::Html => Loaded::HostObject,

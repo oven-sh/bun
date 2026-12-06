@@ -208,7 +208,6 @@ export default b.declarations(
     ...nativeBindings(
       "Bindgen",
       "ffi.bind.ts",
-      "cc",
       "closeCallback",
       "linkLibrary",
       "makeCallback",
@@ -217,6 +216,7 @@ export default b.declarations(
       "printSource",
     ),
   ),
+  extendAll(["Ffi", "CCompiler", ...nativeAddonFeatures], ...nativeBindings("Bindgen", "ffi.bind.ts", "cc")),
   extendAll(["Ffi"], "bun:ffi", "%FFI%", "%FFICallback%"),
 
   extendAll(["Plugin", ...runtimeTranspilerFeatures], "Bun.plugin"),
@@ -329,6 +329,7 @@ export default b.declarations(
   extendAll(
     [
       ...bundlerFeatures,
+      "CCompiler",
       ...usesWhenOptionsHave(["check", "dts"], "Check"),
       ...usesWhenOptionsHave(["compile", "plugins"], ...writersOfExecutables),
       ...writersOfExecutables.map(feature => ({

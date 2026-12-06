@@ -90,7 +90,7 @@ Edge dependency types:
 ```sh
 bun scripts/build.ts --configure-only       # make the graph, don't run it
 bunx tsc --noEmit -p scripts/build/tsconfig.json   # typecheck
-bun run build --target=<target>             # build a specific target (e.g. tinycc, bun-rust)
+bun run build --target=<target>             # build a specific target (e.g. lsquic, bun-rust)
 bun run build -n -d explain                 # what would rebuild, and why (dry run)
 bun run build -t targets                    # the names --target takes (`-t targets all`: every file)
 bun run build -t query <path>               # what <path> is made from, and what is made from it
@@ -308,7 +308,7 @@ Why not auto-register in emit functions? Some rules are shared (`cxx` used by bo
 
 **cmd.exe quoting is partial.** `shell.ts` quote() handles spaces/special chars but NOT `%VAR%` expansion, `^` escape, `&|>` redirection. If an arg contains those, switch to powershell.
 
-**A tool is named by path, so the build cannot see it replaced.** An LLVM upgrade behind a stable path (scoop's `current`, a Homebrew `opt/` symlink) leaves every command line unchanged. Configure writes `<buildDir>/toolchain-identity/<tool>.txt` (`tools.ts` `writeToolIdentities`) with what `cc`, `cxx`, `hostCc`, `nasm` and `ld` report for `--version` (for an llvm.org build: the release and the exact commit, the same on every machine), and an edge takes the file of each tool it runs as an implicit input (`toolIdentityFile(cfg, tool)`): a replaced compiler recompiles, a replaced linker only relinks. The Rust units get the same from the rustc version and commit in their hash. A new edge that runs one of those tools should name its file too. Not covered: a toolchain rebuilt in place at the same version and commit (`bun run clean`).
+**A tool is named by path, so the build cannot see it replaced.** An LLVM upgrade behind a stable path (scoop's `current`, a Homebrew `opt/` symlink) leaves every command line unchanged. Configure writes `<buildDir>/toolchain-identity/<tool>.txt` (`tools.ts` `writeToolIdentities`) with what `cc`, `cxx`, `nasm` and `ld` report for `--version` (for an llvm.org build: the release and the exact commit, the same on every machine), and an edge takes the file of each tool it runs as an implicit input (`toolIdentityFile(cfg, tool)`): a replaced compiler recompiles, a replaced linker only relinks. The Rust units get the same from the rustc version and commit in their hash. A new edge that runs one of those tools should name its file too. Not covered: a toolchain rebuilt in place at the same version and commit (`bun run clean`).
 
 **`rm -rf build/` doesn't clear the cache locally.** `cfg.cacheDir` is machine-shared at `$BUN_INSTALL/build-cache` for non-CI builds (ccache, tarballs, prebuilt WebKit); `$BUN_BUILD_CACHE_DIR` puts it somewhere else, in CI too (`--cacheDir` still wins for one build). Everything there is content-addressed or version-stamped, so a stale entry can't be hit — don't reach for `bun run clean cache` as a debugging step. If a build misbehaves, the bug is in the inputs or the graph, not the cache; nuking it just costs you a cold rebuild. CI keeps `<buildDir>/cache` so `rm -rf build/` is still a full reset there.
 

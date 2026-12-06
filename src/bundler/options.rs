@@ -545,6 +545,7 @@ const DEFAULT_LOADERS_POSIX: &[(&[u8], Loader)] = &[
     (b".xml", Loader::Xml),
     (b".md", Loader::Md),
     (b".markdown", Loader::Md),
+    (b".c", Loader::C),
 ];
 
 #[cfg(all(windows, test))]
@@ -554,8 +555,8 @@ const DEFAULT_LOADERS_WIN32_EXTRA: &[(&[u8], Loader)] = &[(b".sh", Loader::Bunsh
 ///
 /// PERF: deliberately not a hashed map (the old `phf::Map` SipHash-ed the full
 /// key, probed a displacement table, and finished with a memcmp on every
-/// lookup). With only 23 keys bucketing into 5 distinct lengths
-/// (3/4/5/6/9, all `.`-prefixed), a length-gated `match` is cheaper: one
+/// lookup). With only 24 keys bucketing into 6 distinct lengths
+/// (2/3/4/5/6/9, all `.`-prefixed), a length-gated `match` is cheaper: one
 /// `usize` compare rejects every wrong-length probe, and within each bucket
 /// rustc lowers the fixed-width byte-slice arms to single u32/u64 compares (no
 /// memcmp loop). This sits on the resolver hot path (`loaderFromPath` per
@@ -577,6 +578,7 @@ impl DefaultLoaders {
         // compare. Within each arm, keys are fixed-width so `==` is a single
         // word compare (no memcmp loop).
         match ext.len() {
+            2 if ext == b".c" => Some(&Loader::C),
             3 => match ext {
                 b".js" => Some(&Loader::Jsx),
                 b".ts" => Some(&Loader::Ts),
@@ -1304,6 +1306,8 @@ pub struct BundleOptions<'a> {
     pub debugger: bool,
 
     pub compile_mode: CompileMode,
+    /// The platform on which compiled C is going to run.
+    pub target_of_c: bun_options_types::compile_target::CompileTarget,
     /// `--compile`: the name of the entry point's chunk, `/$bunfs/root/<name>` in the executable.
     pub compile_entry_point_name: Box<[u8]>,
     pub metafile: bool,
@@ -1510,6 +1514,7 @@ impl<'a> BundleOptions<'a> {
             defers_requires: self.defers_requires,
             debugger: self.debugger,
             compile_mode: self.compile_mode,
+            target_of_c: self.target_of_c,
             compile_entry_point_name: self.compile_entry_point_name.clone(),
             metafile: self.metafile,
             metafile_json_path: self.metafile_json_path.clone(),
@@ -1731,6 +1736,7 @@ impl<'a> BundleOptions<'a> {
             defers_requires: false,
             debugger: false,
             compile_mode: CompileMode::None,
+            target_of_c: Default::default(),
             compile_entry_point_name: Box::default(),
             metafile: false,
             metafile_json_path: Box::default(),

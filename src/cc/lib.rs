@@ -1,0 +1,60 @@
+//! A C compiler. See README.md.
+#![forbid(unsafe_code)]
+#![allow(
+    improper_ctypes_definitions,
+    reason = "the C ABI returns 16 bytes in registers"
+)]
+
+mod a64;
+mod abi;
+mod arm64;
+mod asm;
+mod builtin;
+mod complex;
+mod decl;
+mod entries;
+mod expr;
+mod features;
+mod flags;
+mod float;
+mod frame;
+mod half;
+mod init;
+mod inline;
+mod intrinsic;
+mod ir;
+mod lex;
+mod library;
+mod link;
+mod object;
+mod opt;
+mod pp;
+mod program;
+pub mod relocatable;
+pub mod segments;
+mod sroa;
+mod stmt;
+mod target;
+mod tier;
+mod types;
+mod unit;
+mod util;
+mod vector;
+mod wide;
+mod x64;
+
+pub use entries::Engine;
+pub use features::{this_machine_has, this_machine_has_avx2};
+pub use float::{float_from_half, half_from_double, half_from_long_double};
+pub use link::{BYTES_OF_PROGRAM, EXECUTABLE};
+#[cfg(debug_assertions)]
+pub use opt::debug::debug_optimizer;
+pub use program::{
+    Compiler, Diagnostic, Export, Host, Interface, Library, Machine, Memory, Options, Signature,
+    Sink, Source, ValueType,
+};
+pub use target::{Arch, Installed, System, Target};
+pub use tier::{Interrupted, Work};
+
+use program::Res;
+use unit::*;

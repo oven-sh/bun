@@ -1,0 +1,35 @@
+folded 12 -9
+longest 1.1 0.2
+from_integer 3 0
+pair 1 2
+whole 3 -2
+record.s 2 3
+record.d[1] 0 5
+real_only 6 0
+40 4 2 8 1
+cf cd cl ci cs cu f cf
+floats(1, 2 + 3.0fi, 4, 5 - 6.0fi) 33 3
+doubles(1 + 1.0i, 2, 3.0i, 4 - 1.0i, 5 + 5.0i) 26 6
+longs(4 + 2.0Li, 1, 1 - 1.0Li) 0 3
+integers(1 + 2i, 3 + 4i, 5 + 6i, 7 + 8i) -7 8
+halves(1 + 2i, 0.5f16 - 3i) 7.5 -4
+sum(5, 1.0fi, 2.0i, 3.0Li, 1 + 1.0fi, 2 + 2.0i, 3 + 3.0Li, 1.0fi, 2.0i, 3.0Li, 1.0fi, 2.0i, 3.0Li, 1.0fi, 2.0i, 3.0Li) 6 30
+51012
+float 5bd1d6ed
+double 278f4e93
+longer 278f4e93
+(huge + huge * 1.0i) / (huge + huge * 1.0i) 1 0
+(tiny + tiny * 1.0i) / (tiny - tiny * 1.0i) 0 1
+(1 + 1.0i) / (1 + huge * 1.0i) * huge 1 -1
+z 2 6
+old 1 2
+record.d[0] 9 8
+-z -2 -6
+~z 2 -6
+turns ? z : 5 2 6
+turns ? 5 : z 5 0
+({ z * 2; }) 4 12
+25 5 1 1
+old = shared -1 2
+1 2 -2
+f d d l 2.5

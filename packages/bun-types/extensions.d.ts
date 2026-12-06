@@ -33,6 +33,8 @@ declare module "*.xml" {
   export = contents;
 }
 
+declare module "*.c";
+
 declare module "*/bun.lock" {
   var contents: import("bun").BunLockFile;
   export = contents;

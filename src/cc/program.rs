@@ -1,0 +1,804 @@
+use crate::asm::is_assembly;
+use crate::entries::Engine;
+use crate::features::{self, Features};
+use crate::ir::{AGG, F64, FN_ASM, FnIr, I8, I32, Ir, labels_of_asm};
+use crate::lex::{Text, tidy};
+use crate::link::{BYTES_OF_PROGRAM, G_FUNC, G_OF_OBJECT, G_POINTED_TO, Link, hash};
+use crate::object::{Place, Surroundings};
+use crate::pp::{File, OWN_HEADERS};
+use crate::target::{Arch, System, Target};
+use crate::tier::Interrupted;
+use crate::tier::Work;
+use crate::types::*;
+use crate::unit::{MOST_BYTES_OF_TEXT, Tu};
+use crate::util::{UVec, lossy};
+use crate::{arm64, inline, stmt, tier, x64};
+use std::sync::Arc;
+
+/// Where the text of a file is appended.
+pub struct Sink<'a>(pub(crate) &'a mut Vec<u8>);
+
+impl<'a> Sink<'a> {
+    /// None if the file is too large. Leaves room for what follows it, for whose sake the text is not to move.
+    pub fn with_room(self, bytes: usize) -> Option<&'a mut Vec<u8>> {
+        if bytes > MOST_BYTES_OF_TEXT {
+            return None;
+        }
+        if self.0.capacity() - self.0.len() < bytes + 4096 {
+            self.0.try_reserve(bytes + bytes / 4 + (1 << 20)).ok()?;
+        }
+        Some(self.0)
+    }
+
+    /// For a file that does not tell its size. `read` returns zero at the end. False if it fails, or does not come to an end.
+    pub fn fill(self, mut read: impl FnMut(&mut [u8]) -> Option<usize>) -> bool {
+        let (mut piece, most) = ([0; 1 << 14], self.0.len() + MOST_BYTES_OF_TEXT);
+        while self.0.len() <= most
+            && let Some(n) = read(&mut piece)
+        {
+            if n == 0 {
+                return true;
+            }
+            self.0.extend_from_slice(&piece[..n]);
+        }
+        false
+    }
+}
+
+/// A translation unit.
+#[derive(Copy, Clone)]
+pub struct Source<'a> {
+    pub path: &'a [u8],
+    /// None: the host has them.
+    pub contents: Option<&'a [u8]>,
+}
+
+pub trait Host: Send + Sync {
+    /// False if there is no such file.
+    fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool;
+    fn is_same_file(&self, path: &[u8], other: &[u8]) -> bool;
+    fn names_in(&self, directory: &[u8]) -> Vec<Vec<u8>>;
+    /// The address, or zero.
+    fn symbol(&self, name: &[u8]) -> u64;
+    /// From now on `symbol` looks there first. False if there is no such library, be it in `directories` or where the system has them.
+    fn link_with(&self, library: &[u8], directories: &[&[u8]]) -> bool;
+}
+
+/// `BYTES_OF_PROGRAM` bytes in which the program runs. They are zero at first.
+pub trait Memory: Send + Sync {
+    fn base(&self) -> u64;
+    /// All that lies in there is about to be used. False if there is not enough.
+    fn provide(&mut self, part: core::ops::Range<u32>) -> bool;
+    fn read(&self, at: u32, into: &mut [u8]);
+    fn write(&mut self, at: u32, bytes: &[u8]);
+    /// All at once, and after all that has been written.
+    fn store(&mut self, at: u32, word: u64);
+    /// The words of `RUNTIME_FUNCTION`s, for code that lies behind all so far. False if there is not enough memory.
+    fn add_functions(&mut self, functions: &[u32]) -> bool;
+    /// The same memory, for another thread.
+    fn share(&self) -> Box<dyn Memory>;
+}
+
+/// What a program needs that runs where it is compiled.
+pub struct Machine {
+    pub memory: Box<dyn Memory>,
+    /// The address of code that calls `Compiler::first_call`.
+    pub first_call: u64,
+    /// The address of code that calls `Compiler::counter_ran_out`.
+    pub counter_ran_out: u64,
+    /// What both are given.
+    pub context: u64,
+    /// The program does not wait for `Work` to be done.
+    pub optimizes_meanwhile: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Diagnostic {
+    pub message: String,
+    /// Empty for an error that belongs to no place.
+    pub path: Vec<u8>,
+    pub line: u32,
+    pub column: u32,
+    pub line_text: Vec<u8>,
+}
+
+impl Diagnostic {
+    pub fn is_about_undefined_symbol(&self) -> bool {
+        self.message.starts_with("undefined ")
+    }
+}
+
+#[derive(Copy, Clone, Default)]
+pub(crate) struct Tuning {
+    /// The largest function that is inlined, in nodes and statements.
+    pub(crate) inline: u32,
+    /// The same for `__attribute__((always_inline))`.
+    pub(crate) inline_always: u32,
+    pub(crate) counts: bool,
+    optimizes_after: Option<u32>,
+    turns_per_node: u32,
+}
+
+impl Tuning {
+    /// What a turn of a loop takes from the counter, whose lowest bits count nothing but calls.
+    pub(crate) const COST_OF_TURN: i32 = 16;
+    pub(crate) const COST_OF_CALL: i32 = 15 * Tuning::COST_OF_TURN + 1;
+    pub(crate) const WHEN_OPTIMIZING: Tuning = Tuning::inlining(0, 100_000);
+    const WHEN_IT_RUNS_ELSEWHERE: Tuning = Tuning::inlining(40, 400);
+
+    const fn inlining(inline: u32, inline_always: u32) -> Tuning {
+        Tuning {
+            inline,
+            inline_always,
+            counts: false,
+            optimizes_after: None,
+            turns_per_node: 0,
+        }
+    }
+
+    pub(crate) fn start_of_counter(&self, f: &FnIr) -> u64 {
+        let by_size = || match f.flags & crate::ir::FN_PUTS_OFF {
+            0 => (f.node1 + f.stmt1).saturating_mul(self.turns_per_node),
+            _ => 20,
+        };
+        self.optimizes_after.unwrap_or_else(by_size).min(1 << 26) as u64
+            * Tuning::COST_OF_TURN as u64
+    }
+}
+
+/// A larger program is compiled function by function, each at its first call.
+const MOST_BYTES_COMPILED_AT_ONCE: u64 = 1 << 20;
+
+#[derive(Clone, Default)]
+pub struct Options {
+    pub target: Target,
+    pub include_dirs: Vec<Vec<u8>>,
+    pub(crate) first_system_include_dirs: Vec<Vec<u8>>,
+    /// Searched after the compiler's own headers.
+    pub system_include_dirs: Vec<Vec<u8>>,
+    pub(crate) last_include_dirs: Vec<Vec<u8>>,
+    pub(crate) framework_dirs: Vec<Vec<u8>>,
+    pub system_framework_dirs: Vec<Vec<u8>>,
+    pub library_dirs: Vec<Vec<u8>>,
+    pub system_library_dirs: Vec<Vec<u8>>,
+    pub libraries: Vec<Library>,
+    /// Read ahead of every file: what `-D`, `-U` and `-include` stand for.
+    pub(crate) prelude: Vec<u8>,
+    pub(crate) char_is_unsigned: Option<bool>,
+    /// Of the processor.
+    pub(crate) features: Features,
+    pub(crate) common: bool,
+    pub(crate) gnu89_inline: bool,
+    pub(crate) is_c23: bool,
+    pub(crate) ms_bitfields: bool,
+    pub(crate) ms_extensions: bool,
+    pub(crate) no_builtin: bool,
+    pub(crate) no_math_errno: bool,
+    pub(crate) no_system_headers: bool,
+    pub(crate) pack: u8,
+    pub(crate) prefers_archives: bool,
+    pub(crate) short_enums: bool,
+    pub(crate) short_wchar: bool,
+    pub(crate) never_optimizes: bool,
+    /// In place of the system's root, or of the SDK of macOS.
+    pub sysroot: Option<Vec<u8>>,
+    /// For `address_of`. The caller is told of every error, so nothing is left for later.
+    pub asked_for: Vec<Vec<u8>>,
+    /// Where the counter of every function starts, whatever its size.
+    pub optimizes_after: Option<u32>,
+    pub waits_for_optimizer: bool,
+    /// Among the `static` functions. That takes longer.
+    pub leaves_out_what_is_unused: bool,
+    /// For `Export::entry`.
+    pub entries_for: Option<Engine>,
+}
+
+#[derive(Clone)]
+pub struct Library {
+    pub name: Vec<u8>,
+    pub is_required: bool,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum ValueType {
+    Void,
+    Bool,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    F32,
+    F64,
+    Pointer,
+    /// `const char *`
+    String,
+    NapiEnv,
+    NapiValue,
+    NapiCallbackInfo,
+    /// A structure, a union, `long double` or `__int128`.
+    Other,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Signature {
+    pub result: ValueType,
+    pub parameters: Vec<ValueType>,
+    pub is_variadic: bool,
+}
+
+/// A function with external linkage that the program defines.
+#[derive(Clone, Debug)]
+pub struct Export {
+    pub name: Vec<u8>,
+    pub address: usize,
+    /// A host function of the engine that calls it.
+    pub entry: Option<usize>,
+    pub signature: Signature,
+}
+
+/// What the host may call.
+#[derive(Default)]
+pub struct Interface {
+    pub exports: Vec<Export>,
+    /// `__attribute__((constructor))`, in the order in which they are to run.
+    pub constructors: Vec<usize>,
+    /// `__attribute__((destructor))`, the last to run first.
+    pub destructors: Vec<usize>,
+    /// Each is a `PIMAGE_TLS_CALLBACK`.
+    pub callbacks_for_threads: Vec<usize>,
+}
+
+impl Signature {
+    pub fn uses_napi(&self) -> bool {
+        let mut all = self.parameters.iter().chain([&self.result]);
+        all.any(|it| matches!(it, ValueType::NapiEnv | ValueType::NapiValue))
+    }
+}
+
+impl Interface {
+    pub fn export(&self, name: &[u8]) -> Option<&Export> {
+        self.exports.iter().find(|it| it.name == name)
+    }
+
+    pub fn entry_point(&self, target: Target) -> Option<&Export> {
+        let names: &[&[u8]] = match target.system {
+            System::Windows => &[b"main", b"wmain", b"WinMain", b"wWinMain"],
+            _ => &[b"main"],
+        };
+        names.iter().find_map(|name| self.export(name))
+    }
+}
+
+/// What all translation units share.
+#[derive(Default)]
+pub(crate) struct Global {
+    pub(crate) options: Options,
+    pub(crate) tuning: Tuning,
+    pub(crate) lazy: bool,
+    /// Keeps the tokens of a skipped body instead of pairing up braces in the text.
+    pub(crate) captures_bodies: bool,
+    /// Bodies that have been skipped.
+    pub(crate) to_check: Vec<u32>,
+    pub(crate) stack_limit: usize,
+    pub(crate) text: Text,
+    pub(crate) known_names: u32,
+    pub(crate) prelude: u32,
+    pub(crate) files: Vec<File>,
+    /// By the hash of the path.
+    pub(crate) file_index: Vec<(u32, u32, Vec<u8>)>,
+    pub(crate) include_dirs: Vec<Vec<u8>>,
+    pub(crate) first_system_dir: i32,
+    pub(crate) framework_dirs: Vec<Vec<u8>>,
+    /// All but the one that is being read.
+    pub(crate) tus: Vec<Option<Box<Tu>>>,
+    pub(crate) link: Link,
+    pub(crate) bodies: UVec<stmt::Body>,
+    pub(crate) heads: Vec<stmt::Head>,
+    pub(crate) templates: Vec<Arc<inline::Template>>,
+    pub(crate) templates_being_read: u32,
+    pub(crate) has_wide_vectors: bool,
+    /// A packed structure may have some.
+    pub(crate) misplaces_vectors: bool,
+    pub(crate) intrinsics: Option<crate::intrinsic::Index>,
+    pub(crate) generics: Option<crate::intrinsic::Index>,
+    /// Zero if there is none.
+    pub(crate) features_of_machine: Features,
+    pub(crate) has_always_inline: bool,
+    /// Some function may have to be inlined for the sake of its assembly, going by so much of the text.
+    pub(crate) may_need_constants: bool,
+    pub(crate) bytes_searched: usize,
+    pub(crate) may_define_labels: Vec<u32>,
+    pub(crate) statements_read: u32,
+    pub(crate) spare: Vec<Ir>,
+    pub(crate) statics: UVec<[u32; 3]>,
+    /// The symbol, the translation unit, the type.
+    pub(crate) exported: UVec<[u32; 3]>,
+    pub(crate) generators: Generators,
+    pub(crate) tier: tier::State,
+    pub(crate) bytes_read: u64,
+    pub(crate) error: Diagnostic,
+}
+
+/// The error is in `Global::error`.
+pub(crate) struct Failed;
+pub(crate) type Res<T = ()> = Result<T, Failed>;
+
+impl From<String> for Diagnostic {
+    fn from(message: String) -> Diagnostic {
+        Diagnostic {
+            message,
+            ..Diagnostic::default()
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Generators {
+    x64: x64::Generator,
+    arm64: arm64::Generator,
+}
+
+impl Global {
+    pub(crate) fn optimizes_ahead(&self) -> bool {
+        !self.options.never_optimizes && !self.link.runs_here()
+    }
+    pub(crate) fn generate(&mut self, ir: &mut Ir, f: &FnIr) {
+        if self.optimizes_ahead() {
+            for g in ir.symbols_named() {
+                let g = self.link.aliased(g);
+                self.link.syms[g].fl |= G_POINTED_TO;
+            }
+        }
+        let (link, tuning) = (&mut self.link, &self.tuning);
+        match self.options.target.arch {
+            Arch::X64 => self.generators.x64.generate(ir, f, link, tuning),
+            Arch::Arm64 => self.generators.arm64.generate(ir, f, link, tuning),
+        }
+        if f.flags & FN_ASM != 0 {
+            self.complete_assembly(ir);
+        }
+        self.link.note_code_of(f.func);
+    }
+    #[cold]
+    fn complete_assembly(&mut self, ir: &Ir) {
+        for [n, at] in core::mem::take(&mut self.link.statements_placed) {
+            let d = &ir.nodes[n];
+            let labels = labels_of_asm(&ir.extra, d).iter();
+            let labels: Vec<u32> = labels.map(|&l| self.place_of(ir, l)).collect();
+            let given = &|place| match place {
+                Place::OfLabel(i) => Place::InProgram(0, labels[i as usize]),
+                Place::OfOperand(i) => {
+                    let address = &ir.nodes[ir.extra[d.b + 1 + i]];
+                    Place::Absolute((ir.vars[address.a].off + address.b as i32) as u64)
+                }
+                place => place,
+            };
+            (self.link).complete_statement(d.a, Surroundings { at, given });
+        }
+    }
+    /// Where a label of the function that has just been compiled lies. Zero stands for its end.
+    pub(crate) fn place_of(&self, ir: &Ir, l: u32) -> u32 {
+        match self.options.target.arch {
+            Arch::X64 => self.generators.x64.place_of(ir, l),
+            Arch::Arm64 => self.generators.arm64.place_of(ir, l),
+        }
+    }
+}
+
+impl Tu {
+    fn value_type(&self, ty: Ty) -> ValueType {
+        let t = self.t(ty);
+        match t.kind {
+            KVOID => ValueType::Void,
+            KBOOL => ValueType::Bool,
+            KCHAR..=KUCHAR if t.mt == I8 => ValueType::I8,
+            KCHAR..=KUCHAR => ValueType::U8,
+            KSHORT => ValueType::I16,
+            KUSHORT => ValueType::U16,
+            KINT => ValueType::I32,
+            KUINT => ValueType::U32,
+            KLONG if t.mt == I32 => ValueType::I32,
+            KULONG if t.mt == I32 => ValueType::U32,
+            KLONG | KLLONG => ValueType::I64,
+            KULONG | KULLONG => ValueType::U64,
+            KFLOAT => ValueType::F32,
+            KDOUBLE | KLDOUBLE if t.mt == F64 => ValueType::F64,
+            KPTR if self.kind(t.base) == KCHAR && t.base & Q_CONST != 0 => ValueType::String,
+            KPTR if self.kind(t.base) == KSTRUCT => match self.name(self.t(t.base).len as u32) {
+                b"NapiEnv" | b"napi_env__" => ValueType::NapiEnv,
+                b"napi_value__" => ValueType::NapiValue,
+                b"napi_callback_info__" => ValueType::NapiCallbackInfo,
+                _ => ValueType::Pointer,
+            },
+            KPTR => ValueType::Pointer,
+            _ => ValueType::Other,
+        }
+    }
+    pub(crate) fn signature_for_export(&self, ty: Ty) -> Signature {
+        let t = self.t(ty);
+        // Without a prototype the caller promotes.
+        let promote = |v| match v {
+            _ if t.fl & TF_OLD == 0 => v,
+            ValueType::F32 => ValueType::F64,
+            ValueType::Bool | ValueType::I8 | ValueType::U8 | ValueType::I16 | ValueType::U16 => {
+                ValueType::I32
+            }
+            _ => v,
+        };
+        Signature {
+            result: self.value_type(t.base),
+            parameters: self
+                .params
+                .slice(t.first, t.first + t.nall)
+                .iter()
+                .map(|p| promote(self.value_type(p.ty)))
+                .collect(),
+            is_variadic: t.fl & TF_VARIADIC != 0,
+        }
+    }
+}
+
+/// A program, and what it takes to go on compiling it while it runs.
+///
+/// `stack_limit` is the address below which the stack is not to grow while C is parsed. Three times as much has to lie below it as above.
+pub struct Compiler {
+    tu: Box<Tu>,
+    interface: Interface,
+}
+
+impl Compiler {
+    /// Without a machine to run on, the program is for `into_relocatable`.
+    pub fn compile(
+        host: Box<dyn Host>,
+        options: Options,
+        machine: Option<Machine>,
+        sources: &[Source<'_>],
+        stack_limit: usize,
+    ) -> Result<Compiler, Diagnostic> {
+        let (mut memory, mut ways) = (None, None);
+        if let Some(it) = machine {
+            memory = Some(it.memory);
+            ways = Some((
+                it.context,
+                it.first_call,
+                it.counter_ran_out,
+                it.optimizes_meanwhile,
+            ));
+        }
+        let mut g = Global {
+            features_of_machine: ways.map_or(0, |_| features::of_this_machine()),
+            link: Link::new(host, options.target, memory),
+            options,
+            stack_limit,
+            text: Text::new(),
+            bodies: UVec::with_first(1, stmt::Body::NONE),
+            statics: UVec::with_first(64, [0; 3]),
+            ..Global::default()
+        };
+        let o = &g.options;
+        let inline: &[u8] = if o.gnu89_inline {
+            b"#define __GNUC_GNU_INLINE__ 1\n"
+        } else {
+            b"#define __GNUC_STDC_INLINE__ 1\n"
+        };
+        let ([arch, system], rest) = (o.target.macros(), include_bytes!("predefined.h"));
+        let features = o.definitions_for_features();
+        g.prelude = (g.text).add(&[b"\n", arch, system, rest, inline, &features, &o.prelude]);
+        g.first_system_dir = o.include_dirs.len() as i32;
+        let mut own = vec![OWN_HEADERS.to_vec()];
+        if o.target.follows_microsoft() {
+            own.push([OWN_HEADERS, b"windows/"].concat());
+        } else if o.target.system == System::MacOs {
+            own.push([OWN_HEADERS, b"macos/"].concat());
+        }
+        let of_system = |dirs| if o.no_system_headers { &[][..] } else { dirs };
+        let with_slashes = |lists: &[&[Vec<u8>]]| -> Vec<Vec<u8>> {
+            let slash = |dir: &[u8]| if dir.ends_with(b"/") { &b""[..] } else { b"/" };
+            let dirs = lists.iter().copied().flatten();
+            dirs.map(|dir| [dir, slash(dir)].concat()).collect()
+        };
+        g.include_dirs = with_slashes(&[
+            &o.include_dirs,
+            &o.first_system_include_dirs,
+            &own,
+            of_system(&o.system_include_dirs),
+            &o.last_include_dirs,
+        ]);
+        g.framework_dirs = with_slashes(&[&o.framework_dirs, of_system(&o.system_framework_dirs)]);
+        let search = &mut g.link.search;
+        search.first.clone_from(&o.library_dirs);
+        search.of_frameworks.clone_from(&o.framework_dirs);
+        search.of_system.clone_from(&o.system_library_dirs);
+        search.prefers_archives = o.prefers_archives;
+        if o.target.arch == Arch::X64 {
+            g.generators.x64.place_constants(&mut g.link);
+        }
+
+        let mut files = Vec::with_capacity(sources.len());
+        for &(mut source) in sources {
+            let text;
+            let (path, before) = (source.path, g.bytes_read);
+            let could_not_read = || format!("could not read \"{}\"", lossy(path));
+            if !path.ends_with(b".c") && !is_assembly(path) {
+                let bytes = source.contents.map(<[u8]>::to_vec);
+                let bytes = bytes.or_else(|| g.link.read_file(path));
+                match g.link.add_file(path, bytes.ok_or_else(could_not_read)?) {
+                    Ok(()) => continue,
+                    Err(bytes) => text = bytes,
+                }
+                source.contents = Some(&text);
+            }
+            let file = g.open_source(source).ok_or_else(could_not_read)?;
+            g.open_parts_of(file);
+            g.link.objects.units_ahead += 1;
+            files.push((file, (g.bytes_read - before) as u32));
+        }
+        for Library { name, is_required } in &g.options.libraries {
+            if !g.link.link_with(name, None) && *is_required {
+                return Err(format!("could not load the library \"{}\"", lossy(name)).into());
+            }
+        }
+        if let Some((context, first_call, counter_ran_out, optimizes_meanwhile)) = ways {
+            g.lazy = g.bytes_read > MOST_BYTES_COMPILED_AT_ONCE && g.options.asked_for.is_empty();
+            g.tuning.counts = !g.options.never_optimizes;
+            g.tuning.optimizes_after = g.options.optimizes_after;
+            g.tuning.turns_per_node = if optimizes_meanwhile { 100 } else { 400 };
+            if g.lazy || g.tuning.counts {
+                g.link.indirect = true;
+                g.link.first_call = g.link.way_into_compiler(context, first_call);
+                g.link.counter_ran_out = g.link.way_into_compiler(context, counter_ran_out);
+            }
+        } else {
+            g.tuning = Tuning::WHEN_IT_RUNS_ELSEWHERE;
+            g.lazy = g.optimizes_ahead();
+            g.options.leaves_out_what_is_unused = true;
+        }
+
+        let bytes = files.first().map_or(0, |it| it.1);
+        let mut compiler = Compiler {
+            tu: Tu::new(g, Ir::with_room(), bytes),
+            interface: Interface::default(),
+        };
+        for i in 0.. {
+            let tu = &mut compiler.tu;
+            for path in core::mem::take(&mut tu.g.link.objects.to_assemble) {
+                files.extend(tu.g.open_file(&path).map(|file| (file, 0)));
+            }
+            let Some(&(file, bytes)) = files.get(i) else {
+                break;
+            };
+            if i != 0 {
+                let (g, ir) = (core::mem::take(&mut tu.g), core::mem::take(&mut tu.ir));
+                let before = core::mem::replace(tu, Tu::new(g, ir, bytes));
+                tu.g.tus[i - 1] = Some(before);
+            }
+            tu.start_main(file);
+            let result = match is_assembly(&tu.g.files[file as usize].path) {
+                true => tu.file_of_assembly(),
+                false => tu.translation_unit(),
+            };
+            tu.report(result)?;
+        }
+        let result = compiler.tu.link_program();
+        compiler.interface = compiler.tu.report(result)?;
+        Ok(compiler)
+    }
+
+    /// Returns the address of the function.
+    pub fn first_call(&mut self, function: u32, stack_limit: usize) -> Result<u64, Diagnostic> {
+        self.tu.g.stack_limit = stack_limit;
+        let result = self.tu.settle(function);
+        self.tu.report(result)
+    }
+
+    /// Returns the address of the code that runs the rest of the call, or zero.
+    pub fn counter_ran_out(&mut self, at: &mut Interrupted<'_>) -> u64 {
+        self.tu.heat(at)
+    }
+
+    pub fn has_work(&self) -> bool {
+        self.tu.g.tier.has_work()
+    }
+
+    /// It has to be handed in before there is more.
+    pub fn take_work(&mut self, stack_limit: usize) -> Result<Option<Work>, Diagnostic> {
+        self.tu.g.stack_limit = stack_limit;
+        let result = self.tu.take_work();
+        self.tu.report(result)
+    }
+
+    pub fn hand_in(&mut self, work: Work, stack_limit: usize) -> Result<(), Diagnostic> {
+        self.tu.g.stack_limit = stack_limit;
+        let result = self.tu.hand_in(work);
+        self.tu.report(result)
+    }
+
+    /// Of what the program defines.
+    pub fn address_of(&mut self, name: &[u8]) -> Option<usize> {
+        let l = &mut self.tu.g.link;
+        let g = l.global(name, false);
+        let is_object = l.syms[l.aliased(g)].fl & (G_FUNC | G_OF_OBJECT) != G_FUNC;
+        let mut exports = self.tu.g.exported.all().iter();
+        (l.defines(g) && (is_object || exports.any(|it| it[0] == g)))
+            .then(|| l.final_address(g) as usize)
+    }
+
+    pub fn take_interface(&mut self) -> Interface {
+        core::mem::take(&mut self.interface)
+    }
+
+    /// The paths of all that has been read from the host.
+    pub fn files(&self) -> Vec<Vec<u8>> {
+        let files = self.tu.g.files.iter();
+        files
+            .filter(|file| !file.path.starts_with(OWN_HEADERS))
+            .map(|file| file.path.clone())
+            .chain(self.tu.g.link.objects.files.iter().map(|it| it.0.clone()))
+            .collect()
+    }
+
+    /// Whether the files are the same, and the same are missing.
+    pub fn has_been_made_of(&self, source: Source<'_>) -> bool {
+        let (g, mut now) = (&self.tu.g, Vec::new());
+        let is_same = |(path, known): &(Vec<u8>, u32)| {
+            (g.link.read_file(path)).is_some_and(|bytes| hash(&bytes) == *known)
+        };
+        if !g.link.objects.files.iter().all(is_same) {
+            return false;
+        }
+        g.file_index
+            .iter()
+            .filter(|known| !known.2.starts_with(OWN_HEADERS))
+            .all(|(_, file, path)| {
+                now.clear();
+                let exists = match source.contents {
+                    Some(contents) if source.path == path => {
+                        now.extend_from_slice(contents);
+                        true
+                    }
+                    _ => g.link.host.read_file(path, Sink(&mut now)),
+                };
+                tidy(&mut now, 0);
+                g.files.get(*file as usize).map(|file| file.text(&g.text))
+                    == exists.then_some(&now[..])
+            })
+    }
+
+    /// Of a program that has been compiled without a machine.
+    pub fn into_relocatable(self, role: crate::relocatable::Role) -> Vec<u8> {
+        crate::relocatable::write(self.tu.g.link, role, &self.interface)
+    }
+}
+
+impl Tu {
+    fn report<T>(&mut self, result: Res<T>) -> Result<T, Diagnostic> {
+        result.map_err(|Failed| core::mem::take(&mut self.g.error))
+    }
+    fn choose_among_weak_definitions(&mut self) {
+        for it in core::mem::take(&mut self.g.link.provisional) {
+            if self.g.link.defines(it.of) {
+                continue;
+            }
+            self.g.link.alias(it.of, it.stand_in);
+            if self.g.link.syms[it.of].fl & G_FUNC != 0 {
+                let ty = self.unit(it.tu).syms[it.sym].ty;
+                self.g.exported.push([it.of, it.tu, ty]);
+            }
+        }
+    }
+    fn export_main_of_object(&mut self) {
+        let main = self.g.link.global(b"main", true);
+        if self.g.link.syms[main].fl & G_OF_OBJECT != 0 {
+            let ty = self.new_type(KFUNC, AGG, 1, 1, T_INT);
+            self.export_once(main, ty);
+        }
+    }
+    pub(crate) fn export_once(&mut self, g: u32, ty: Ty) {
+        if !self.g.exported.all().iter().any(|it| it[0] == g) {
+            self.g.exported.push([g, self.index, ty]);
+        }
+    }
+    fn link_program(self: &mut Box<Tu>) -> Res<Interface> {
+        self.g.link.add_given_objects();
+        self.g.link.place_common();
+        self.choose_among_weak_definitions();
+        self.export_main_of_object();
+        let mut entries = Vec::new();
+        if let Some(engine) = self.g.options.entries_for {
+            entries = self.define_entries(engine)?;
+            self.g.link.add_given_objects();
+        }
+        for f in core::mem::take(&mut self.g.may_define_labels) {
+            match self.g.optimizes_ahead() {
+                true => self.g.link.want(f),
+                false => self.compile_if_skipped(f)?,
+            }
+        }
+        let asked_for: Vec<u32> = (self.g.options.asked_for.iter())
+            .map(|name| self.g.link.global(name, false))
+            .collect();
+        for &g in &asked_for {
+            self.g.link.define_ahead_of_host(g);
+        }
+        let is_complete =
+            !self.g.lazy || !self.g.link.runs_here() || self.g.link.objects.may_add_constructors();
+        if is_complete {
+            let l = &mut self.g.link;
+            let listed = [&l.ctors, &l.dtors].into_iter().flatten().map(|it| it.1);
+            let exported = self.g.exported.all().iter().map(|it| it[0]);
+            let mut roots: Vec<u32> = listed.chain(exported).chain(asked_for).collect();
+            roots.extend(entries.iter().filter(|&&it| it != 0));
+            roots.retain(|&f| l.defines(f));
+            for f in roots {
+                l.want(f);
+                if l.indirect {
+                    l.final_address(f);
+                }
+            }
+            self.compile_what_is_used()?;
+            self.check_what_is_unused()?;
+            self.compile_what_is_used()?;
+            self.finish_linking()?;
+        }
+        let l = &mut self.g.link;
+        l.register_frames_of_objects();
+        let lists = [&l.ctors, &l.dtors, &l.callbacks_for_threads].map(|noted| {
+            let mut noted = noted.clone();
+            noted.sort_by_key(|&(priority, _)| priority);
+            let functions = noted.into_iter().map(|(_, f)| f);
+            functions.filter(|&f| l.defines(f)).collect::<Vec<_>>()
+        });
+        lists.iter().flatten().for_each(|&f| l.want(f));
+        if is_complete {
+            self.compile_what_is_used()?;
+        }
+        self.finish_linking()?;
+        let [constructors, destructors, callbacks_for_threads] = lists.map(|functions| {
+            let (l, mut all) = (&mut self.g.link, Vec::new());
+            for f in functions {
+                let address = l.final_address(f);
+                if l.syms[f].fl & G_FUNC != 0 {
+                    all.push(address as usize);
+                    continue;
+                }
+                for at in (0..l.syms[f].size & !7).step_by(8) {
+                    let listed = u64::from_le_bytes(l.read_array((address - l.base) as u32 + at));
+                    if listed.wrapping_sub(l.base) < BYTES_OF_PROGRAM as u64 {
+                        all.push(listed as usize);
+                    }
+                }
+            }
+            all
+        });
+        let mut interface = Interface {
+            constructors,
+            destructors,
+            callbacks_for_threads,
+            exports: Vec::with_capacity(self.g.exported.len()),
+        };
+        for i in 0..self.g.exported.n() {
+            let [f, tu, ty] = self.g.exported[i];
+            let signature = self.unit(tu).signature_for_export(ty);
+            let l = &mut self.g.link;
+            if !l.defines(f) {
+                l.fail(format!("\"{}\" is defined, and an alias", lossy(l.name(f))));
+            }
+            interface.exports.push(Export {
+                name: l.name(f).to_vec(),
+                address: l.final_address(f) as usize,
+                entry: (entries.get(i as usize).filter(|&&it| it != 0))
+                    .map(|&it| l.final_address(it) as usize),
+                signature,
+            });
+        }
+        self.finish_linking()?;
+        self.g.link.refuse_addresses_in_code();
+        self.check_linking()?;
+        Ok(interface)
+    }
+}

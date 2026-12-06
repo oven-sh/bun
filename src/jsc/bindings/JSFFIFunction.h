@@ -35,7 +35,7 @@ using CFFIFunction = FFIFunction;
  * return a JSC::EncodedJSValue. To do that, the argumentOffset is inlined at compile-time
  * into Bun's binary and again inlined into the C function.
  *
- * This is used by functions compiled with TinyCC
+ * This is used by the functions that cc() of bun:ffi compiles
  *
  * It was about 20% faster than using the JavaScriptCore C API for functions with 1 argument
  *

@@ -29,8 +29,8 @@ const PROGRAM_HEADER_SIZE: usize = size_of::<Elf64_Phdr>();
 const PROGRAM_HEADER_ALIGNMENT: u64 = 8;
 const ROOM_NOTE_NAME: &[u8] = b"Bun\0";
 
-/// `PT_BUN_PAYLOAD`, data before the compiled code, the code, data after it.
-pub const PAYLOAD_SEGMENT_COUNT: usize = 4;
+/// `PT_BUN_PAYLOAD`, data before the compiled code, the code, data after it, and the code and the data of `NativeCode`.
+pub const PAYLOAD_SEGMENT_COUNT: usize = 6;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ReservedSegment {

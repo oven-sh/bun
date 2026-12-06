@@ -936,6 +936,22 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             Global::exit(exit_code as u32);
         }
 
+        // Nor does C.
+        use crate::ffi::c_module::{run, run_embedded};
+        if let BootMain::File {
+            path: entry_path,
+            loader,
+        } = &main
+            && loader.or_else(|| Self::default_loader_for(entry_path)) == Some(Loader::C)
+            && !crate::cli::run_compiled::is_requested(ctx)
+        {
+            match bun_standalone_graph::Graph::get_ref() {
+                Some(graph) => Self::run_c(ctx, |log| run_embedded(graph, &ctx.passthrough, log)),
+                None if ctx.args.allow_ffi_cc == Some(false) => {}
+                None => Self::run_c(ctx, |log| run(entry_path, None, &ctx.passthrough, log)),
+            }
+        }
+
         // The code of the REPL is not the user's.
         let is_checked =
             ctx.runtime_options.check && ctx.runtime_options.eval.interactive_script.is_none();
@@ -1122,6 +1138,21 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         .start()
     }
 
+    /// Returns if there is a watcher to start, a script to run first or an error to throw.
+    fn run_c(ctx: &ContextData, run: impl FnOnce(&bun_ast::Log) -> crate::Result<()>) {
+        if ctx.debug.hot_reload == cli::command::HotReload::None
+            && ctx.preloads.is_empty()
+            && ctx.args.allow_addons != Some(false)
+            && !crate::ffi::c_module::Bun__FFI__isDisabled()
+        {
+            let log = bun_ast::Log::init();
+            if run(&log).is_err() {
+                let _ = log.print(Output::error_writer());
+                Global::exit(1);
+            }
+        }
+    }
+
     /// Allow setting a custom timezone. Without `$TZ`, JSC/ICU lazily
     /// auto-detects the host zone the first time a `Date` is constructed —
     /// matching upstream Bun. `.env` files are loaded by
@@ -1150,6 +1181,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         crate::cli::startup_options::refuse_code_the_compiler_did_not_see();
         let program = bun_resolver::StandaloneModuleGraph::compiled_program(graph);
         let runs_compiled_code = program.is_some();
+        if graph.has_c_files {
+            use crate::ffi::c_module::run_embedded;
+            Self::run_c(ctx, |log| run_embedded(graph, &ctx.passthrough, log));
+        }
         // argv belongs to the compiled program, so a `-e` or `-p` in it is not ours.
         bun_jsc::initialize(bun_jsc::InitializeOptions {
             runs_compiled_code,

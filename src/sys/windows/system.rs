@@ -47,6 +47,19 @@ unsafe extern "system" {
     fn RtlGetVersion(lpVersionInformation: &mut OSVERSIONINFOW) -> NTSTATUS;
 }
 
+/// `System32`, as WTF-8.
+pub fn directory() -> Option<Vec<u8>> {
+    let mut path = [0; 260];
+    let len = super::GetSystemDirectoryW(&mut path).ok()?;
+    Some(wtf16::decode_until_nul(path.get(..len)?.iter().copied()))
+}
+
+/// Where the versions of the Windows SDK are installed, as WTF-8.
+pub fn root_of_sdks() -> Option<Vec<u8>> {
+    let roots = wstr!("SOFTWARE\\WOW6432Node\\Microsoft\\Windows Kits\\Installed Roots");
+    Key::open(roots)?.query_string(wstr!("KitsRoot10"))
+}
+
 /// In bytes.
 pub struct PhysicalMemory {
     pub total: u64,

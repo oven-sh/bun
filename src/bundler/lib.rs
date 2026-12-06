@@ -148,6 +148,7 @@ pub mod HTMLImportManifest;
 
 pub mod HTMLScanner;
 pub mod aot;
+pub mod c;
 pub mod cache;
 pub mod css_module_graph;
 pub mod entry_points;

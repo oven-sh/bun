@@ -71,6 +71,7 @@ define_host_numbers! {
     Json5 = 20,
     Md = 21,
     Xml = 22,
+    C = 23,
 }
 
 pub(crate) fn to_host_loader(loader: Loader, path: &[u8]) -> HostLoader {
@@ -103,7 +104,13 @@ pub(crate) fn script_kind_of(loader: Loader) -> Option<ScriptKind> {
 
 pub(crate) fn gives_data(loader: Loader) -> bool {
     match loader {
-        Loader::Jsx | Loader::Js | Loader::Ts | Loader::Tsx | Loader::Wasm | Loader::Napi => false,
+        Loader::Jsx
+        | Loader::Js
+        | Loader::Ts
+        | Loader::Tsx
+        | Loader::Wasm
+        | Loader::Napi
+        | Loader::C => false,
         Loader::Bunsh
         | Loader::Md
         | Loader::Html
@@ -139,6 +146,7 @@ pub(crate) fn reads_raw_bytes(loader: Loader) -> bool {
         Loader::File
             | Loader::Wasm
             | Loader::Napi
+            | Loader::C
             | Loader::Base64
             | Loader::Dataurl
             | Loader::Sqlite
@@ -219,10 +227,10 @@ mod tests {
 
     #[test]
     fn host_loader_kind_rejects_unassigned_numbers() {
-        let xml = HostLoaderKind::Loader(Loader::Xml);
+        let c = HostLoaderKind::Loader(Loader::C);
         assert_eq!(host_loader_kind(BY_NAME), Some(HostLoaderKind::ByName));
-        assert_eq!(host_loader_kind(HostLoader(22)), Some(xml));
-        for number in 23..=u8::MAX {
+        assert_eq!(host_loader_kind(HostLoader(23)), Some(c));
+        for number in 24..=u8::MAX {
             assert_eq!(host_loader_kind(HostLoader(number)), None);
         }
     }

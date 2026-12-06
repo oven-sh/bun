@@ -274,6 +274,7 @@ const testPlatforms: Platform[] = [
       "aot/hardened",
       "aot/a-hardened-build",
       "aot/an-executable-that-cannot-read-its-own-file",
+      "aot/c-files",
       "aot/compiled-code-mapping",
       "aot/executable-memory-filter",
       "aot/texts-that-tell-builds-apart",

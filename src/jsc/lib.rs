@@ -758,6 +758,8 @@ pub mod resolved_source_tag {
         /// Signal upwards that the matching value in `require.extensions` should be used.
         pub const CommonJsCustomExtension: Self = Self(10);
         pub const ExportDefaultOnly: Self = Self(11);
+        /// The input JSValue evaluates the module: it takes `module.exports` and returns its new value.
+        pub const NativeCommonJs: Self = Self(12);
 
         /// Map a canonical builtin-module specifier (e.g. `b"node:fs"`) to its
         /// InternalModuleRegistry tag (`(1 << 9) | id`).

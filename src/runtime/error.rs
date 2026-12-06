@@ -120,12 +120,6 @@ pub enum Error {
     InvalidCharacter,
     #[error("FailedToSpawnFSEventsThread")]
     FailedToSpawnFSEventsThread,
-    #[error("CompilationError")]
-    CompilationError,
-    #[error("DeferredErrors")]
-    DeferredErrors,
-    #[error("TCCMissing")]
-    TCCMissing,
     #[error("ChromeNotFound")]
     ChromeNotFound,
     #[error("WatchFailed")]
@@ -355,9 +349,6 @@ impl Error {
             Self::fmt => "fmt",
             Self::InvalidCharacter => "InvalidCharacter",
             Self::FailedToSpawnFSEventsThread => "FailedToSpawnFSEventsThread",
-            Self::CompilationError => "CompilationError",
-            Self::DeferredErrors => "DeferredErrors",
-            Self::TCCMissing => "TCCMissing",
             Self::ChromeNotFound => "ChromeNotFound",
             Self::WatchFailed => "WatchFailed",
             Self::UnsupportedAlgorithm => "UnsupportedAlgorithm",

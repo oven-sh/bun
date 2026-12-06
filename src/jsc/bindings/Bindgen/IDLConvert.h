@@ -186,6 +186,15 @@ public:
     size_t size() const { return m_size; }
     JSC::JSValue at(size_t index) const { return JSC::JSValue::decode(m_values[index]); }
 
+    ALWAYS_INLINE bool areStrings() const
+    {
+        for (size_t index = 0; index < m_size; ++index) {
+            if (!at(index).isString()) [[unlikely]]
+                return false;
+        }
+        return true;
+    }
+
     // As stringOfStringObject, in order.
     ALWAYS_INLINE void convertStringObjects(JSC::JSGlobalObject& globalObject)
     {
@@ -200,6 +209,11 @@ private:
     {
         auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&globalObject));
         auto& converted = m_converted.emplace();
+        converted.ensureCapacity(m_size);
+        if (converted.hasOverflowed()) [[unlikely]] {
+            JSC::throwOutOfMemoryError(&globalObject, scope);
+            return;
+        }
         for (size_t index = 0; index < m_size; ++index) {
             converted.append(stringOfStringObject(globalObject, at(index)));
             RETURN_IF_EXCEPTION(scope, void());

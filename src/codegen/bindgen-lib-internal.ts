@@ -2907,14 +2907,10 @@ export interface SignatureOptions extends SignatureColumns, EntryColumns {
   length?: number;
   /** Node's `ERR_INVALID_ARG_TYPE` for a wrong type: a list is its `(name, expected, actual)`, a string the whole message. */
   expected?: Record<string, readonly string[] | string>;
-  /** An argument named here throws what src/runtime/node/util/validators.rs does for a value of the wrong type: `The "name" property must be of type string, got number`. */
-  validatorExpects?: Record<string, string>;
   /** These arguments are converted before the others, in this order. */
   convertedFirst?: readonly string[];
   /** The JS function's `name`. Defaults to what it is exported as. */
   name?: string;
-  /** Its own `name` property says `bound join` where it prints and is traced as `join`, as a bound function does. */
-  namedAsBound?: boolean;
   replacesBoundFunction?: boolean;
 }
 
@@ -2938,12 +2934,10 @@ export class Signature {
     name: string;
     type: Type;
     expected?: readonly string[] | string;
-    validatorExpects?: string;
   }[];
   /** Indices into `args`. */
   readonly conversionOrder: readonly number[];
   readonly givenName: string | undefined;
-  readonly namedAsBound: boolean;
   readonly replacesBoundFunction: boolean;
   readonly returns: Type;
   readonly capability: Capability;
@@ -2972,10 +2966,8 @@ export class Signature {
       "cppInlineBody",
       "length",
       "expected",
-      "validatorExpects",
       "convertedFirst",
       "name",
-      "namedAsBound",
       "replacesBoundFunction",
       "mutates",
       "passThis",
@@ -2989,26 +2981,21 @@ export class Signature {
     ]);
     this.length = options.length;
     this.givenName = options.name;
-    this.namedAsBound = options.namedAsBound ?? false;
     this.replacesBoundFunction = options.replacesBoundFunction ?? false;
     this.rejects = options.rejects ?? false;
     this.requiredArguments = options.requiredArguments ?? 0;
-    const { args = {}, expected = {}, validatorExpects = {}, convertedFirst = [] } = options;
+    const { args = {}, expected = {}, convertedFirst = [] } = options;
     this.args = Object.entries(args).map(([name, type]) => ({
       name,
       type,
       expected: Object.hasOwn(expected, name) ? expected[name] : undefined,
-      validatorExpects: Object.hasOwn(validatorExpects, name) ? validatorExpects[name] : undefined,
     }));
     for (const [name, types] of Object.entries(expected)) {
       assert(name in args, `expected: ${name} is not an argument`);
       refuseExpectedOfRange(name, args[name]);
       assert(types.length > 0, `expected: ${name} expects nothing`);
-      assert(!(name in validatorExpects), `${name}: expected or validatorExpects, not both`);
     }
-    for (const name of [...Object.keys(validatorExpects), ...convertedFirst]) {
-      assert(name in args, `${name} is not an argument`);
-    }
+    for (const name of convertedFirst) assert(name in args, `${name} is not an argument`);
     assertDistinct(convertedFirst, "of convertedFirst");
     const positions = this.args.map((_, index) => index);
     const isFirst = (index: number) => convertedFirst.includes(this.args[index].name);
@@ -3272,9 +3259,6 @@ export class FunctionDefinition {
   /** The `name` of the JS function. */
   get jsName(): string {
     return this.signatures.find(signature => signature.givenName !== undefined)?.givenName ?? this.name;
-  }
-  get namedAsBound(): boolean {
-    return this.signatures.some(signature => signature.namedAsBound);
   }
   get replacesBoundFunction(): boolean {
     return this.signatures.some(signature => signature.replacesBoundFunction);

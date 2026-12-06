@@ -279,7 +279,8 @@ pub(crate) fn take_messages(messages: &LoadMessages) -> Vec<Vec<u8>> {
     diagnostics.add_load_messages(messages);
     let mut log = Log::init();
     diagnostics.write_to(&mut log);
-    let messages = log.msgs.iter();
+    let msgs = log.msgs.take();
+    let messages = msgs.iter();
     messages.map(|message| message.data.text.to_vec()).collect()
 }
 

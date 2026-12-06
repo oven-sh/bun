@@ -625,7 +625,7 @@ impl Drop for TemporaryDirectory {
 
 pub(crate) fn describe_messages(log: &Log) -> String {
     let mut text = String::new();
-    for message in &log.msgs {
+    for message in &log.msgs.with_taken(|it| it.clone()) {
         if let Some(location) = &message.data.location {
             let file = BStr::new(&location.file);
             let _ = write!(text, "{file}:{}:{}: ", location.line, location.column);

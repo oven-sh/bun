@@ -670,10 +670,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     if p.lexer.token == T::TQuestion {
                         // "class X { foo?: number }"
                         // "class X { foo!: number }"
-                        let q_lo = p.lexer.start as u32;
-                        let q_hi = p.lexer.end as u32;
-                        p.lexer.next()?;
-                        p.ts_strip_record_span(crate::ts_strip::EntryKind::Blank, q_lo, q_hi);
+                        p.ts_strip_blank_token()?;
                     } else if p.lexer.token == T::TExclamation
                         && !p.lexer.has_newline_before
                         && (kind == PropertyKind::Normal || kind == PropertyKind::AutoAccessor)
@@ -681,10 +678,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         && !opts.is_generator
                     {
                         // "class X { foo!: number }"
-                        let bang_lo = p.lexer.start as u32;
-                        let bang_hi = p.lexer.end as u32;
-                        p.lexer.next()?;
-                        p.ts_strip_record_span(crate::ts_strip::EntryKind::Blank, bang_lo, bang_hi);
+                        p.ts_strip_blank_token()?;
                         has_definite_assignment_assertion_operator = true;
                     }
                 }

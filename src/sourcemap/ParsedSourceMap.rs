@@ -217,17 +217,6 @@ impl ParsedSourceMap {
         }
     }
 
-    pub fn memory_cost(&self) -> usize {
-        let mappings_cost = if let Some(blob) = &self.internal {
-            blob.len()
-        } else {
-            self.mappings.memory_cost()
-        };
-        core::mem::size_of::<ParsedSourceMap>()
-            + mappings_cost
-            + self.external_source_names.len() * core::mem::size_of::<Box<[u8]>>()
-    }
-
     pub(crate) fn write_vlqs<W: bun_io::Write + ?Sized>(
         &self,
         writer: &mut W,

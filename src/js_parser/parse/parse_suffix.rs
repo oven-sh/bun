@@ -516,10 +516,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             return Err(crate::Error::SyntaxError);
         }
 
-        let bang_lo = p.lexer.start as u32;
-        let bang_hi = p.lexer.end as u32;
-        p.lexer.next()?;
-        p.ts_strip_record_span(crate::ts_strip::EntryKind::Blank, bang_lo, bang_hi);
+        p.ts_strip_blank_token()?;
         *optional_chain = old_optional_chain;
 
         Ok(Continuation::Next)

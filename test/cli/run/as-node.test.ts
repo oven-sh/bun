@@ -1383,6 +1383,29 @@ throw error;`,
       });
     });
 
+    // Windows does not remove the working directory of a process.
+    test.skipIf(isWindows).each([
+      ["a URL", `[url("a.mjs")]`, "ran\n"],
+      ["a path from the root", `["." + new URL(url("a.mjs")).pathname]`, "ran\n"],
+      ["a link", `[url("link/m.mjs")]`, "real\n"],
+      ["a link that is preserved", `["--preserve-symlinks-main", url("link/m.mjs")]`, "link\n"],
+    ])("--entry-url in a folder that is gone: %s", async (_, args, stdout) => {
+      const files = {
+        "gone/.keep": "",
+        "a.mjs": `console.log("ran")`,
+        "real/m.mjs": `import "./dep.mjs"`,
+        "real/dep.mjs": `console.log("real")`,
+        "link/dep.mjs": `console.log("link")`,
+        "start.js": `const url = name => require("url").pathToFileURL(name).href;
+          require("fs").symlinkSync("../real/m.mjs", "link/m.mjs");
+          const args = ["--no-warnings", "--entry-url", ...${args}];
+          process.chdir("gone");
+          require("fs").rmSync("../gone", { recursive: true });
+          process.exitCode = require("child_process").spawnSync(process.execPath, args, { stdio: "inherit" }).status ?? 1;`,
+      };
+      expect(await node(files, ["start.js"])).toEqual({ stdout, stderr: "", exitCode: 0 });
+    });
+
     test.skipIf(isWindows).each([
       ["--preserve-symlinks", "real.js true\n"],
       ["--preserve-symlinks-main", "index.js true\n"],

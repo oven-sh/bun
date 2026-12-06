@@ -66,6 +66,18 @@ pub enum SourceContentHandling {
     SourceContents,
 }
 
+impl SourceContentHandling {
+    pub fn hint_for(self, line: Ordinal, column: Ordinal) -> ParseUrlResultHint {
+        match self {
+            Self::NoSourceContents => ParseUrlResultHint::MappingsOnly,
+            Self::SourceContents => ParseUrlResultHint::All {
+                line: line.zero_based().max(0),
+                column: column.zero_based().max(0),
+            },
+        }
+    }
+}
+
 /// For some sourcemap loading code, this enum is used as a hint if we already
 /// know if the sourcemap is located on disk or inline in the source code.
 #[repr(u8)]

@@ -37,7 +37,7 @@ impl ImmediateObject {
         callback: JSValue,
         arguments: JSValue,
         clock: Clock,
-        enqueue: impl FnOnce(&EventLoop, QueuedImmediate),
+        enqueue: fn(&EventLoop, QueuedImmediate),
     ) -> JSValue {
         let (vm, global) = (cx.vm(), cx.global());
         let tag = EventLoopTimerTag::ImmediateObject;

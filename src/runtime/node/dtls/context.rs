@@ -511,7 +511,7 @@ unsafe extern "C" fn on_alpn(
     if supported.is_empty() {
         return ssl::SSL_TLSEXT_ERR_NOACK;
     }
-    let Ok(supported_len) = c_uint::try_from(supported.len()) else {
+    let Ok(own_len) = c_uint::try_from(supported.len()) else {
         return ssl::SSL_TLSEXT_ERR_ALERT_FATAL;
     };
     // SAFETY: both lists are as long as is said. The result points into the first, ours, whose order decides,
@@ -521,7 +521,7 @@ unsafe extern "C" fn on_alpn(
             out.cast(),
             out_len,
             supported.as_ptr(),
-            supported_len,
+            own_len,
             offered,
             offered_len,
         )

@@ -278,10 +278,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
                 // "function foo(a?) {}"
                 if p.lexer.token == T::TQuestion {
-                    let q_lo = p.lexer.start as u32;
-                    let q_hi = p.lexer.end as u32;
-                    p.lexer.next()?;
-                    p.ts_strip_record_span(crate::ts_strip::EntryKind::Blank, q_lo, q_hi);
+                    p.ts_strip_blank_token()?;
                 }
 
                 // "function foo(a: any) {}"

@@ -193,17 +193,7 @@ impl OwnSourceMap {
         let parsed = self
             .parsed
             .get_or_init(|| {
-                let parse = self.parse(match source_handling {
-                    SourceMap::SourceContentHandling::NoSourceContents => {
-                        SourceMap::ParseUrlResultHint::MappingsOnly
-                    }
-                    SourceMap::SourceContentHandling::SourceContents => {
-                        SourceMap::ParseUrlResultHint::All {
-                            line: line.zero_based().max(0),
-                            column: column.zero_based().max(0),
-                        }
-                    }
-                })?;
+                let parse = self.parse(source_handling.hint_for(line, column))?;
                 if let Some(mapping) = &parse.mapping {
                     text_of_first_parse = Some((mapping.source_index, parse.source_contents));
                 }
@@ -635,20 +625,7 @@ impl SavedSourceMap {
             return chained.resolve(line, column, source_handling);
         }
 
-        let parse = self.get_with_content(
-            path,
-            match source_handling {
-                SourceMap::SourceContentHandling::NoSourceContents => {
-                    SourceMap::ParseUrlResultHint::MappingsOnly
-                }
-                SourceMap::SourceContentHandling::SourceContents => {
-                    SourceMap::ParseUrlResultHint::All {
-                        line: line.zero_based().max(0),
-                        column: column.zero_based().max(0),
-                    }
-                }
-            },
-        );
+        let parse = self.get_with_content(path, source_handling.hint_for(line, column));
         let map = parse.map?;
 
         let mapping = match parse.mapping {

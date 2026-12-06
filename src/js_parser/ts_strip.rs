@@ -111,6 +111,16 @@ impl Recorder {
     pub fn record(&mut self, kind: EntryKind, lo: u32, hi: u32) {
         self.entries.push(Entry { kind, lo, hi });
     }
+
+    fn forward_export(&mut self, export_lo: u32, stmt: &bun_ast::Stmt) {
+        if matches!(stmt.data, bun_ast::StmtData::STypeScript(_))
+            && let Some(last) = self.entries.last_mut()
+            && matches!(last.kind, EntryKind::BlankStmt)
+            && last.lo == stmt.loc.start as u32
+        {
+            last.lo = export_lo;
+        }
+    }
 }
 
 pub struct StripError {
@@ -522,7 +532,7 @@ pub(crate) fn tokens_of(
     while scanned.is_ok() {
         let mut token = CapturedToken {
             start: lexer.start as u32,
-            end: lexer.end as u32,
+            end: u32::try_from(lexer.end).expect("int cast"),
             token: lexer.token,
             has_newline_before: lexer.has_newline_before,
         };
@@ -539,7 +549,7 @@ pub(crate) fn tokens_of(
                     if lexer.scan_reg_exp().is_err() {
                         break;
                     }
-                    token.end = lexer.end as u32;
+                    token.end = u32::try_from(lexer.end).expect("int cast");
                 }
                 _ => {
                     token.end = token.start + 1;
@@ -598,6 +608,18 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         }
     }
 
+    /// Consumes the current token, which is blanked.
+    #[inline]
+    pub(crate) fn ts_strip_blank_token(&mut self) -> Result<(), crate::Error> {
+        let (lo, hi) = (self.lexer.start, self.lexer.end);
+        self.lexer.next()?;
+        if let Some(r) = &mut self.ts_strip {
+            let offset = |it| u32::try_from(it).expect("int cast");
+            r.record(EntryKind::Blank, offset(lo), offset(hi));
+        }
+        Ok(())
+    }
+
     /// The current token is the one behind `asserted as T`.
     #[cold]
     pub(crate) fn ts_strip_check_grouping(&mut self, asserted: &bun_ast::Expr) {
@@ -632,14 +654,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
     /// at the inner keyword; extend it to cover `export` (swc blanks the whole span).
     #[inline]
     pub fn ts_strip_forward_export(&mut self, export_lo: u32, stmt: &bun_ast::Stmt) {
-        let Some(r) = &mut self.ts_strip else { return };
-        if !matches!(stmt.data, bun_ast::StmtData::STypeScript(_)) {
-            return;
-        }
-        if let Some(last) = r.entries.last_mut() {
-            if matches!(last.kind, EntryKind::BlankStmt) && last.lo == stmt.loc.start as u32 {
-                last.lo = export_lo;
-            }
+        if let Some(r) = &mut self.ts_strip {
+            r.forward_export(export_lo, stmt);
         }
     }
 }

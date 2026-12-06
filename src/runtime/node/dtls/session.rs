@@ -339,7 +339,10 @@ impl Session {
         debug_assert!(!self.in_ssl.get());
         ssl::ERR_clear_error();
         self.in_ssl.set(true);
-        let status = call(ssl);
+        self.did_drive(ssl, call(ssl))
+    }
+
+    fn did_drive(&self, ssl: &SSL, status: c_int) -> Result<c_int, c_int> {
         self.in_ssl.set(false);
         let result = if status > 0 {
             Ok(status)

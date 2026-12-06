@@ -96,10 +96,6 @@ macro_rules! both_lists {
 }
 
 impl ListValue {
-    fn memory_cost(&self) -> usize {
-        both_lists!(self, |list| list.memory_cost())
-    }
-
     fn ensure_total_capacity(&mut self, count: usize) -> Result<(), bun_alloc::AllocError> {
         both_lists!(self, |list| list.ensure_total_capacity(count))
     }
@@ -255,12 +251,6 @@ impl List {
         }
 
         None
-    }
-
-    pub(crate) fn memory_cost(&self) -> usize {
-        self.r#impl.memory_cost()
-            + self.names_buffer.memory_cost()
-            + (self.names.len() * size_of::<SemverString>())
     }
 
     pub(crate) fn ensure_total_capacity(

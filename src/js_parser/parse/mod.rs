@@ -1322,10 +1322,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 let is_definite_assignment_assertion =
                     p.lexer.token == T::TExclamation && !p.lexer.has_newline_before;
                 if is_definite_assignment_assertion {
-                    let bang_lo = p.lexer.start as u32;
-                    let bang_hi = p.lexer.end as u32;
-                    p.lexer.next()?;
-                    p.ts_strip_record_span(crate::ts_strip::EntryKind::Blank, bang_lo, bang_hi);
+                    p.ts_strip_blank_token()?;
                 }
 
                 // "let foo: number"

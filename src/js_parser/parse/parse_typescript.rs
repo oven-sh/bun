@@ -223,14 +223,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         // (in `declare` contexts too) before doing anything else.
         if p.ts_strip_active()
             && p.lexer.token == T::TIdentifier
-            && p.source.contents[loc.start as usize..].starts_with(b"module")
+            && p.source.contents[loc.to_usize()..].starts_with(b"module")
         {
             p.ts_strip_record_span(
                 crate::ts_strip::EntryKind::Unsupported(
                     crate::ts_strip::UnsupportedKind::ModuleKeyword,
                 ),
                 loc.start as u32,
-                p.lexer.end as u32,
+                u32::try_from(p.lexer.end).expect("int cast"),
             );
         }
         p.lexer.next()?;

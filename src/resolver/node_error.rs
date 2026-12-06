@@ -67,9 +67,9 @@ impl NodeError {
         )
     }
 
-    pub fn encoded_separator(path: &[u8], importer: &[u8]) -> NodeError {
+    pub fn encoded_separator(file: &[u8], importer: &[u8]) -> NodeError {
         let reason = "must not include encoded \"/\" or \"\\\" characters";
-        NodeError::invalid_specifier(path, reason, importer)
+        NodeError::invalid_specifier(file, reason, importer)
     }
 
     pub fn missing_file(file: &[u8], importer: &[u8]) -> NodeError {

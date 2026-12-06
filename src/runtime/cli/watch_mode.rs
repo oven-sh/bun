@@ -10,7 +10,7 @@ use bun_collections::StringArrayHashMap;
 use bun_core::{CStrList, Global, Output, SignalCode, ZBox, env_var, strings};
 use bun_paths::{ParentEqual, Path};
 use bun_spawn::{SpawnOptions, SpawnResult, Stdio};
-use bun_sys::File;
+use bun_sys::{File, SystemErrno};
 use bun_watcher::dependencies::{self, Notice, Report, Stamp};
 use bun_watcher::{Kind, Op, OwnedWatcher, WatchItemColumns as _, Watcher};
 
@@ -536,7 +536,9 @@ impl Supervisor {
                 Output::err(error.with_path(&path), "Failed to watch", ());
                 Global::exit(1);
             }
-            self.watch_tree(&path);
+            if !self.watch_tree(&path) {
+                Global::exit(1);
+            }
         }
         loop {
             self.start();
@@ -753,7 +755,7 @@ impl Supervisor {
     /// A file that is replaced or yet to be made shows in its directory, or in what there is of the path to it.
     fn watch_file(&self, path: &[u8]) {
         for directory in bun_paths::ancestors(path).skip(1) {
-            if self.watch_directory(directory) {
+            if self.watch_directory(directory).is_ok() {
                 break;
             }
         }
@@ -769,7 +771,7 @@ impl Supervisor {
         }
     }
 
-    fn watch_directory(&self, directory: &[u8]) -> bool {
+    fn watch_directory(&self, directory: &[u8]) -> Result<(), bun_watcher::Error> {
         let mut directory = Path::from(directory);
         directory.push_trailing_sep();
         let mut watchers = self.watchers.borrow_mut();
@@ -778,19 +780,19 @@ impl Supervisor {
         if seen_by.is_none() {
             let is_volume = bun_paths::ancestors(&directory).nth(1).is_none();
             if is_volume || !bun_sys::exists(&directory) {
-                return false;
+                return Err(SystemErrno::ENOENT.into());
             }
-            match start_watcher(&self.sender, Box::leak(directory.as_bytes().into())) {
-                Ok(watcher) => watchers.push(watcher),
-                Err(_) => return false,
-            }
+            let root = Box::leak(directory.as_bytes().into());
+            watchers.push(start_watcher(&self.sender, root)?);
         }
         watchers[seen_by.unwrap_or(watchers.len() - 1)]
             .add_directory(&directory, Watcher::get_hash(&directory))
-            .is_ok()
+            .map_err(|error| error.to_zig_err())?;
+        Ok(())
     }
 
-    fn watch_tree(&mut self, root: &[u8]) {
+    /// False if the system has no watches left, which is reported.
+    fn watch_tree(&mut self, root: &[u8]) -> bool {
         let mut directories = vec![Path::from(root)];
         while let Some(directory) = directories.pop() {
             let Ok(entries) = bun_sys::Dir::open(&directory) else {
@@ -801,7 +803,16 @@ impl Supervisor {
                 }
                 continue;
             };
-            self.watch_directory(&directory);
+            if let Err(bun_watcher::Error::Sys(SystemErrno::ENOSPC)) =
+                self.watch_directory(&directory)
+            {
+                Output::err_generic(
+                    "ENOSPC: System limit for number of file watchers reached, watch '{}'",
+                    (BStr::new(directory.as_bytes()),),
+                );
+                Output::flush();
+                return false;
+            }
             let mut entries = bun_sys::dir_iterator::iterate_owned(entries);
             while let Ok(Some(entry)) = entries.next() {
                 let name = entry.name.slice_u8();
@@ -817,6 +828,7 @@ impl Supervisor {
                 }
             }
         }
+        true
     }
 
     fn stop(&mut self) {

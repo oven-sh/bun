@@ -2844,22 +2844,12 @@ impl RunCommand {
         Ok(false)
     }
 
-    /// Fast-path file probe: if `target` resolves to an existing regular file,
-    /// duplicate its absolute path and boot the VM. Returns `false` if the
-    /// path does not exist / is a directory, so the caller can fall through to
-    /// script lookup.
-    ///
-    /// `Arguments::parse` does not populate `entry_points` yet, so we
-    /// take the target slice explicitly.
     #[cold]
     fn boot_entry_url(ctx: &mut ContextData, target: &[u8]) -> bool {
         let mut cwd_buf = bun_paths::path_buffer_pool::get();
-        let Ok(cwd) = bun_core::getcwd(&mut cwd_buf) else {
-            return false;
-        };
+        let cwd = bun_core::getcwd(&mut cwd_buf).map_or(&b"/"[..], |cwd| cwd.as_bytes());
         let base = bun_url::file_url_from_string(&core::String::clone_utf8(&Path::resolve(&[
-            cwd.as_bytes(),
-            b"[entry]",
+            cwd, b"[entry]",
         ])));
         let href = bun_url::join(&base, &core::String::clone_utf8(target));
         let url = href.to_utf8();
@@ -2873,6 +2863,13 @@ impl RunCommand {
         }
     }
 
+    /// Fast-path file probe: if `target` resolves to an existing regular file,
+    /// duplicate its absolute path and boot the VM. Returns `false` if the
+    /// path does not exist / is a directory, so the caller can fall through to
+    /// script lookup.
+    ///
+    /// `Arguments::parse` does not populate `entry_points` yet, so we
+    /// take the target slice explicitly.
     fn maybe_open_with_bun_js(ctx: &mut ContextData, target: &[u8]) -> bool {
         if target.is_empty() {
             return false;
@@ -2924,10 +2921,8 @@ impl RunCommand {
 
             if node_module_flags::PRESERVE_SYMLINKS_MAIN.load(Ordering::Relaxed) {
                 let mut cwd_buf = bun_paths::path_buffer_pool::get();
-                let Ok(cwd) = bun_core::getcwd(&mut cwd_buf) else {
-                    return false;
-                };
-                let path = Path::resolve(&[cwd.as_bytes(), &to_open]);
+                let cwd = crate::cli::getcwd_or_exe_dir(&mut cwd_buf);
+                let path = Path::resolve(&[cwd, &to_open]);
                 return Self::boot_and_handle_error(ctx, &path, None);
             }
 

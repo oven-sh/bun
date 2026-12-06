@@ -42,6 +42,12 @@ impl MannWhitneyTest {
     };
 }
 
+/// How many pairs have the greater value in the first histogram, and how many have equal values.
+struct Pairs {
+    concordant: f64,
+    tied: f64,
+}
+
 impl Histogram {
     /// The share of the values in the slot of `value` and below.
     pub fn cdf(&self, value: i64) -> f64 {
@@ -173,22 +179,21 @@ impl Histogram {
         }
     }
 
-    /// How many pairs have the greater value in `self`, and how many have equal values.
-    fn concordant_and_tied(&self, other: &Self) -> (f64, f64) {
+    fn pairs_with(&self, other: &Self) -> Pairs {
         let (mut other_seen, mut concordant, mut tied) = (0, 0.0, 0.0);
         for (n, other_n) in self.counts_with(other) {
             concordant += n as f64 * other_seen as f64;
             tied += n as f64 * other_n as f64;
             other_seen += other_n;
         }
-        (concordant, tied)
+        Pairs { concordant, tied }
     }
 
     pub fn mann_whitney_test(&self, other: &Self) -> MannWhitneyTest {
         if self.count == 0 || other.count == 0 {
             return MannWhitneyTest::NO_DIFFERENCE;
         }
-        let (concordant, tied) = self.concordant_and_tied(other);
+        let Pairs { concordant, tied } = self.pairs_with(other);
         let u_statistic = concordant + 0.5 * tied;
         let (n1, n2) = (self.count as f64, other.count as f64);
         let total = n1 + n2;
@@ -228,7 +233,7 @@ impl Histogram {
         if self.count == 0 || other.count == 0 {
             return 0.0;
         }
-        let (concordant, tied) = self.concordant_and_tied(other);
+        let Pairs { concordant, tied } = self.pairs_with(other);
         let pairs = self.count as f64 * other.count as f64;
         let discordant = pairs - concordant - tied;
         (concordant - discordant) / pairs

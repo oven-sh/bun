@@ -1750,3 +1750,138 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
 
     Some(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::serialize_mime_type;
+    use bun_core::strings;
+
+    // What the rest of Bun gives this crate, and its test program does not link.
+    #[bun_core::define_linked(bun_alloc)]
+    fn __bun_crash_handler_out_of_memory() -> ! {
+        panic!("out of memory");
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn highway_index_of_char(
+        haystack: *const u8,
+        len: usize,
+        needle: u8,
+    ) -> usize {
+        // SAFETY: the caller passes the pointer and the length of a slice.
+        let haystack = unsafe { core::slice::from_raw_parts(haystack, len) };
+        haystack
+            .iter()
+            .position(|&byte| byte == needle)
+            .unwrap_or(len)
+    }
+
+    /// The next JSON string of `text`, which moves past it.
+    fn json_string(text: &mut &'static str) -> Option<String> {
+        let start = strings::index_of_char_usize(text.as_bytes(), b'"')?;
+        let mut chars = text[start + 1..].chars();
+        let mut string = String::new();
+        loop {
+            match chars.next().expect("the string ends") {
+                '"' => break,
+                '\\' => match chars.next().expect("the escape ends") {
+                    'u' => {
+                        let (hex, rest) = chars.as_str().split_at(4);
+                        chars = rest.chars();
+                        let unit = u32::from_str_radix(hex, 16).expect("four hex digits");
+                        // Half of a surrogate pair: the row is left out either way.
+                        string.push(char::from_u32(unit).unwrap_or(char::REPLACEMENT_CHARACTER));
+                    }
+                    'b' => string.push('\u{8}'),
+                    'f' => string.push('\u{c}'),
+                    'n' => string.push('\n'),
+                    'r' => string.push('\r'),
+                    't' => string.push('\t'),
+                    other => string.push(other),
+                },
+                other => string.push(other),
+            }
+        }
+        *text = chars.as_str();
+        Some(string)
+    }
+
+    /// `(input, output)` of each row of a vendored WPT table, with `None` for its `null`: the input is no MIME type.
+    /// A header is bytes, so a row with a code point above U+00FF is left out.
+    fn wpt_rows(mut file: &'static str) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        let bytes = |string: String| {
+            string
+                .chars()
+                .map(|c| u8::try_from(c).ok())
+                .collect::<Option<Vec<u8>>>()
+        };
+        let mut rows = Vec::new();
+        while let Some(key) = json_string(&mut file) {
+            if key != "input" {
+                continue;
+            }
+            let input = json_string(&mut file).expect("an input");
+            assert_eq!(json_string(&mut file).as_deref(), Some("output"));
+            let output = match file.trim_start_matches([':', ' ']).strip_prefix("null") {
+                Some(_) => None,
+                None => json_string(&mut file),
+            };
+            let Some(input) = bytes(input) else { continue };
+            rows.push((
+                input,
+                output.map(|output| bytes(output).expect("bytes, as its input is")),
+            ));
+        }
+        rows
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "takes a minute there, and the tests below run the same code"
+    )]
+    fn serialize_mime_type_gives_what_wpt_expects() {
+        let rows: Vec<_> = [
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../test/js/node/test/fixtures/mime-whatwg.js"
+            )),
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../test/js/node/test/fixtures/mime-whatwg-generated.js"
+            )),
+        ]
+        .into_iter()
+        .flat_map(wpt_rows)
+        .collect();
+        assert_eq!(rows.len(), 950);
+        for (input, output) in rows {
+            assert_eq!(
+                serialize_mime_type(&input),
+                output,
+                "{}",
+                input.escape_ascii()
+            );
+        }
+    }
+
+    #[test]
+    fn serialize_mime_type_reads_a_quoted_value_to_its_closing_quote() {
+        let rows: [(&[u8], &[u8]); 6] = [
+            (br#"a/b;c="d\e""#, b"a/b;c=de"),
+            (br#"a/b;c="d\"e""#, br#"a/b;c="d\"e""#),
+            (br#"a/b;c="de"#, b"a/b;c=de"),
+            (br#"a/b;c="d\"#, br#"a/b;c="d\\""#),
+            (br#"a/b;c="de" f=1;g=h"#, b"a/b;c=de;g=h"),
+            (br#"a/b;c="";c=d"#, br#"a/b;c="""#),
+        ];
+        for (input, output) in rows {
+            assert_eq!(
+                serialize_mime_type(input).as_deref(),
+                Some(output),
+                "{}",
+                input.escape_ascii()
+            );
+        }
+    }
+}

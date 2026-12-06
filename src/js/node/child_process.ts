@@ -1609,6 +1609,9 @@ class ChildProcess extends EventEmitter {
           this.#stdioOptions[0] = "undefined";
           this.#stdioOptions[1] = "undefined";
           this.#stdioOptions[2] = "undefined";
+        } else if ($isJSArray(stdio)) {
+          // Node goes on to its stdio loop after these: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L403-L420
+          stopReadingSharedStdio(stdio);
         }
         if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
         process.nextTick(() => {

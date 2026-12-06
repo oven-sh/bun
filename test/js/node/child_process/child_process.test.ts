@@ -1466,6 +1466,34 @@ describe("spawn()", () => {
             expect(result).toEqual(printed({ resumed: false, secondGot: "from-first" }));
           });
 
+          // Node stops the parent's reads of a stream that it hands to a spawn, also when that spawn fails with
+          // ENOENT. The pipe stays paused and open, with its bytes, until the parent resumes it.
+          it.skipIf(isWindows)("a pipe that is handed to a spawn that fails is left for the parent", async () => {
+            const result = await run(
+              /* js */ `
+                const { spawn } = require("node:child_process");
+                const first = spawn("/bin/sh", ["-c", "(read line <&4; printf from-first >&3) & exit 0"], {
+                  stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"],
+                });
+                const pipe = first.stdio[3];
+                const second = spawn("this-command-does-not-exist-50112", [], { stdio: [pipe, "ignore", "inherit"] });
+                second.on("error", () => {});
+                first.on("exit", () => {
+                  setImmediate(() => {
+                    const state = { flowing: pipe.readableFlowing, closed: pipe.destroyed };
+                    let got = "";
+                    pipe.on("data", chunk => (got += chunk));
+                    pipe.on("end", () => console.log(JSON.stringify({ ...state, got })));
+                    pipe.resume();
+                    first.stdio[4].write("go\\n");
+                  });
+                });
+              `,
+              env,
+            );
+            expect(result).toEqual(printed({ flowing: false, closed: false, got: "from-first" }));
+          });
+
           // More than the socket buffers before it stops its handle: the resume after 'exit' has to start the
           // handle again. 80 KB fits the pipe on Linux, so the child does not block.
           it.skipIf(!isLinux)("'close' comes for a pipe that holds more than the socket buffers", async () => {
@@ -1657,9 +1685,9 @@ describe("spawn()", () => {
             child.on("error", err => order.push("error " + err.code));
             child.on("exit", () => order.push("exit"));
             child.on("close", () => order.push("close"));
-            process.on("exit", () => console.log(JSON.stringify(order.sort())));
+            process.on("exit", () => console.log(JSON.stringify(order)));
           `);
-          expect(result).toEqual(printed(["close", "error ENOENT", "pipe close"]));
+          expect(result).toEqual(printed(["error ENOENT", "close", "pipe close"]));
         });
 
         // Two children: one with a pipe that nobody reads, one with a 'data' listener on it. The line is printed
@@ -1724,9 +1752,10 @@ describe("spawn()", () => {
             return handle;
           };
           const { spawn } = require("node:child_process");
+          // One write(): the parent does not read while it waits, and many small writes would fill the pipe.
           const spawnWriter = bytes => {
             exitsInSpawn = true;
-            return spawn("/bin/sh", ["-c", "head -c " + bytes + " /dev/zero >&3; : > '" + ${JSON.stringify(marker)} + "'"], {
+            return spawn("/bin/sh", ["-c", "dd if=/dev/zero bs=" + bytes + " count=1 2>/dev/null >&3; : > '" + ${JSON.stringify(marker)} + "'"], {
               stdio: ["ignore", "ignore", "inherit", "pipe"],
             });
           };
@@ -1753,8 +1782,7 @@ describe("spawn()", () => {
         });
 
         // The read of the pipe before 'exit' then runs while the server still parses what it received: the second
-        // request is in the loop's receive buffer, which the read of the pipe must leave alone. 100 KB fits the
-        // pipe on Linux, so the child does not block.
+        // request is in the loop's receive buffer, which the read of the pipe must leave alone.
         it.skipIf(!isLinux)(
           "a spawn() in a request handler leaves the rest of the received requests intact",
           async () => {
@@ -1766,7 +1794,7 @@ describe("spawn()", () => {
               fetch(req) {
                 const { pathname } = new URL(req.url);
                 if (pathname !== "/spawn") return new Response(pathname + " " + req.headers.get("x-pad").length);
-                const child = spawnWriter(100000);
+                const child = spawnWriter(16384);
                 let bytes = 0;
                 child.stdio[3].on("data", chunk => (bytes += chunk.length));
                 return new Promise(resolve => child.on("close", () => resolve(new Response("fd 3: " + bytes))));
@@ -1790,7 +1818,7 @@ describe("spawn()", () => {
               server.stop(true);
             });
           `);
-            expect(result).toEqual(printed(["fd 3: 100000", "/second 2000"]));
+            expect(result).toEqual(printed(["fd 3: 16384", "/second 2000"]));
           },
         );
       });

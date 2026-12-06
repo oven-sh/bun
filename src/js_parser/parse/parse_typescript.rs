@@ -4,7 +4,7 @@ use bun_collections::VecExt;
 use crate::Error;
 use crate::lexer::{self as js_lexer, T};
 use crate::p::P;
-use crate::parser::{FnOrArrowDataParse, ParseStatementOptions, Ref, ScopeOrder, StatementScope};
+use crate::parser::{FnOrArrowDataParse, ParseStatementOptions, Ref, StatementScope};
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast::expr::EFlags;
 use bun_ast::flags;
@@ -229,8 +229,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             loc: name_loc,
             ref_: Ref::NONE,
         };
-        let scope_index = p.push_scope_for_parse_pass(ScopeKind::Entry, loc)?;
-        p.current_scope_mut().ts_namespace = Some(ts_namespace);
+        p.push_scope_for_parse_pass(ScopeKind::Entry, loc)?;
+        p.current_scope.ts_namespace = Some(ts_namespace);
 
         let old_has_non_local_export_declare_inside_namespace =
             p.has_non_local_export_declare_inside_namespace;
@@ -290,9 +290,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     if func.func.flags.contains(flags::Function::IsExport) {
                         let locref = func.func.name.unwrap();
                         let ref_ = locref.ref_;
-                        // SAFETY: original_name is an arena-owned slice valid for 'a.
-                        let fn_name: &[u8] =
-                            p.symbols[ref_.inner_index() as usize].original_name.slice();
+                        let fn_name = p.symbols[ref_.inner_index() as usize].original_name;
                         exported_members.put(
                             fn_name,
                             TSNamespaceMember {
@@ -308,9 +306,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     if class.is_export {
                         let locref = class.class.class_name.unwrap();
                         let ref_ = locref.ref_;
-                        // SAFETY: original_name is an arena-owned slice valid for 'a.
-                        let class_name: &[u8] =
-                            p.symbols[ref_.inner_index() as usize].original_name.slice();
+                        let class_name = p.symbols[ref_.inner_index() as usize].original_name;
                         exported_members.put(
                             class_name,
                             TSNamespaceMember {
@@ -327,9 +323,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         let ref_ = ns.name.ref_;
                         if let Some(member_data) = p.ref_to_ts_namespace_member.get(&ref_) {
                             let member_data = clone_ts_member_data(member_data);
-                            // SAFETY: original_name is arena-owned, valid for 'a.
-                            let ns_name: &[u8] =
-                                p.symbols[ref_.inner_index() as usize].original_name.slice();
+                            let ns_name = p.symbols[ref_.inner_index() as usize].original_name;
                             exported_members.put(
                                 ns_name,
                                 TSNamespaceMember {
@@ -346,9 +340,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         let ref_ = ns.name.ref_;
                         if let Some(member_data) = p.ref_to_ts_namespace_member.get(&ref_) {
                             let member_data = clone_ts_member_data(member_data);
-                            // SAFETY: original_name is arena-owned, valid for 'a.
-                            let enum_name: &[u8] =
-                                p.symbols[ref_.inner_index() as usize].original_name.slice();
+                            let enum_name = p.symbols[ref_.inner_index() as usize].original_name;
                             exported_members.put(
                                 enum_name,
                                 TSNamespaceMember {
@@ -403,7 +395,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if (stmts.len() == import_equal_count && !has_non_local_export_declare_inside_namespace)
             || opts.is_typescript_declare
         {
-            p.pop_and_discard_scope(scope_index);
+            p.pop_and_discard_scope();
             if opts.scope.is_module() {
                 p.local_type_names.put(name_text, true)?;
             }
@@ -428,8 +420,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             //     console.log(foo_1.foo);
             //   })(foo || (foo = {}));
             //
-            // SAFETY: current_scope is an arena-owned Scope pointer valid for 'a.
-            if p.current_scope().members.contains_key(name_text) {
+            if p.current_scope.members.contains_key(name_text) {
                 // Add a "_" to make tests easier to read, since non-bundler tests don't
                 // run the renamer. Keep adding "_" until the argument does not collide
                 // with a symbol declared in the namespace body: paths that skip the
@@ -448,7 +439,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         .arena
                         .alloc_slice_fill_copy(underscores + name_text.len(), b'_');
                     candidate[underscores..].copy_from_slice(name_text);
-                    if !p.current_scope().members.contains_key(candidate) {
+                    if !p.current_scope.members.contains_key(candidate) {
                         break candidate;
                     }
                     underscores += 1;
@@ -460,7 +451,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 arg_ref = p.new_symbol(SymbolKind::Hoisted, name_text);
             }
             // Named in this scope so that no binding inside shadows it.
-            VecExt::append(&mut p.current_scope_mut().generated, arg_ref);
+            VecExt::append(&mut p.current_scope.generated, arg_ref);
             ts_namespace.arg_ref = arg_ref;
         }
         p.pop_scope();
@@ -602,11 +593,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             ts_namespace.exported_members;
 
         // Declare the enum and create the scope
-        let scope_index = p.scopes_in_order.len();
         if !opts.is_typescript_declare {
             name.ref_ = p.declare_symbol(SymbolKind::TsEnum, name_loc, name_text)?;
-            let _ = p.push_scope_for_parse_pass(ScopeKind::Entry, loc)?;
-            p.current_scope_mut().ts_namespace = Some(ts_namespace);
+            p.push_scope_for_parse_pass(ScopeKind::Entry, loc)?;
+            p.current_scope.ts_namespace = Some(ts_namespace);
             // Overwrite allowed: on a forbidden redeclaration `declare_symbol` returns
             // the existing ref for every colliding enum, so the key repeats; the value
             // is the same map `get_or_create_exported_namespace_members` already reused.
@@ -630,33 +620,28 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // Parse the body
         let mut values: BumpVec<'_, EnumValue> = BumpVec::new_in(p.arena);
         while p.lexer.token != T::TCloseBrace {
-            let mut value = EnumValue {
-                loc: p.lexer.loc(),
-                ref_: Ref::NONE,
-                name: js_ast::StoreStr::new(b"" as &[u8]),
-                value: None,
-            };
             // Parse the name
-            let needs_symbol: bool = if p.lexer.token == T::TStringLiteral {
-                // `slice8()` is currently duplicated in E.rs (two impl blocks);
-                // read `.data` directly — `to_utf8_e_string` guarantees `is_utf16 == false`.
-                let estr = p.lexer.to_utf8_e_string()?;
-                debug_assert!(!estr.is_utf16);
-                value.name = estr.data;
-                js_lexer::is_identifier(value.name.slice())
+            let (name, needs_symbol) = if p.lexer.token == T::TStringLiteral {
+                let name = p.lexer.utf8_string_value()?;
+                (name, js_lexer::is_identifier(name))
             } else if p.lexer.is_identifier_or_keyword() {
-                value.name = js_ast::StoreStr::new(p.lexer.identifier);
-                true
+                (p.lexer.identifier, true)
             } else {
                 p.lexer.expect(T::TIdentifier)?;
                 // error early, name is still `undefined`
                 return Err(crate::Error::SyntaxError);
             };
+            let mut value = EnumValue {
+                loc: p.lexer.loc(),
+                ref_: Ref::NONE,
+                name: js_ast::StoreStr::new(name),
+                value: None,
+            };
             p.lexer.next()?;
 
             // Identifiers can be referenced by other values
             if !opts.is_typescript_declare && needs_symbol {
-                value.ref_ = p.declare_symbol(SymbolKind::Other, value.loc, value.name.slice())?;
+                value.ref_ = p.declare_symbol(SymbolKind::Other, value.loc, name)?;
             }
 
             // Parse the initializer
@@ -665,12 +650,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 value.value = Some(p.parse_expr(Level::Comma)?);
             }
 
-            let value_name = value.name;
             let value_loc = value.loc;
             values.push(value);
 
             exported_members.put(
-                value_name.slice(),
+                name,
                 TSNamespaceMember {
                     loc: value_loc,
                     data: TSNamespaceMemberData::EnumProperty,
@@ -715,8 +699,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             //   (function (foo) {
             //     foo[foo["bar"] = foo] = "bar";
             //   })(foo || (foo = {}));
-            // SAFETY: current_scope is an arena-owned Scope pointer valid for 'a.
-            if p.current_scope().members.contains_key(name_text) {
+            if p.current_scope.members.contains_key(name_text) {
                 // Add a "_" to make tests easier to read, since non-bundler tests don't
                 // run the renamer. For external-facing things the renamer will avoid
                 // collisions automatically so this isn't important for correctness.
@@ -724,8 +707,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let prefixed = strings::cat(b"_", name_text).expect("unreachable");
                 let prefixed: &'a [u8] = p.arena.alloc_slice_copy(&prefixed);
                 arg_ref = p.new_symbol(SymbolKind::Hoisted, prefixed);
-                // SAFETY: see above.
-                VecExt::append(&mut p.current_scope_mut().generated, arg_ref);
+                VecExt::append(&mut p.current_scope.generated, arg_ref);
             } else {
                 arg_ref = p
                     .declare_symbol(SymbolKind::Hoisted, name_loc, name_text)
@@ -748,31 +730,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             return Ok(p.s(S::TypeScript {}, loc));
         }
 
-        // Save these for when we do out-of-order enum visiting
-        //
-        // Make a copy of "scopesInOrder" instead of a slice or index since
-        // the original array may be flattened in the future by
-        // "popAndFlattenScope"
-        let scope_order_clone = 'scope_order_clone: {
-            let mut count: usize = 0;
-            for i in &p.scopes_in_order[scope_index..] {
-                if i.is_some() {
-                    count += 1;
-                }
-            }
-
-            let mut items: BumpVec<'_, ScopeOrder> = BumpVec::with_capacity_in(count, p.arena);
-            for item in &p.scopes_in_order[scope_index..] {
-                let Some(item) = item else { continue };
-                items.push(*item);
-            }
-            break 'scope_order_clone items.into_bump_slice();
-        };
-        // debug-assert no prior entry.
-        // Stored as `&'a [ScopeOrder]`; the visit pass only reads these, so
-        // `scope_order_to_visit` may alias the same arena slice freely.
-        let prev = p.scopes_in_order_for_enum.insert(loc, scope_order_clone);
-        debug_assert!(prev.is_none());
+        p.has_enum_stmts = true;
 
         Ok(p.s(
             S::Enum {

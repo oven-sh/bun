@@ -97,6 +97,11 @@ pub enum StringLiteralRaw<'a> {
     NeedsDecode(&'a [u8]),
 }
 
+enum StringValue<'a> {
+    Utf8(&'a [u8]),
+    Utf16(&'a [u16]),
+}
+
 /// `packed struct(u8) { suffix_len: u2, needs_decode: bool, _padding: u5 = 0 }`
 #[repr(transparent)]
 #[derive(Clone, Copy, Default)]
@@ -2287,9 +2292,16 @@ impl<'a> Lexer<'a> {
     }
 
     pub(crate) fn to_e_string(&mut self) -> Result<js_ast::E::String, Error> {
+        Ok(match self.string_value()? {
+            StringValue::Utf8(utf8) => js_ast::E::String::init(utf8),
+            StringValue::Utf16(utf16) => js_ast::E::String::init_utf16(utf16),
+        })
+    }
+
+    fn string_value(&mut self) -> Result<StringValue<'a>, Error> {
         match self.string_literal_raw {
-            StringLiteralRaw::Ascii(raw) => Ok(js_ast::E::String::init(raw)),
-            StringLiteralRaw::Utf16(utf16) => Ok(js_ast::E::String::init_utf16(utf16)),
+            StringLiteralRaw::Ascii(raw) => Ok(StringValue::Utf8(raw)),
+            StringLiteralRaw::Utf16(utf16) => Ok(StringValue::Utf16(utf16)),
             StringLiteralRaw::NeedsDecode(raw) => {
                 // escape parsing may cause a syntax error.
                 debug_assert!(self.temp_buffer_u16.is_empty());
@@ -2309,12 +2321,11 @@ impl<'a> Lexer<'a> {
                 let first_non_ascii = strings::first_non_ascii16(&tmp);
                 // prefer to store an ascii e.string rather than a utf-16 one. ascii takes less memory, and `+` folding is not yet supported on utf-16.
                 let out = if first_non_ascii.is_some() {
-                    let dup = self.arena.alloc_slice_copy(&tmp);
-                    js_ast::E::String::init_utf16(dup)
+                    StringValue::Utf16(self.arena.alloc_slice_copy(&tmp))
                 } else {
                     let result = self.arena.alloc_slice_fill_default::<u8>(tmp.len());
                     strings::copy_utf16_into_utf8(result, &tmp);
-                    js_ast::E::String::init(result)
+                    StringValue::Utf8(result)
                 };
                 tmp.clear();
                 self.temp_buffer_u16 = tmp;
@@ -2323,10 +2334,13 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub(crate) fn to_utf8_e_string(&mut self) -> Result<js_ast::E::String, Error> {
-        let mut res = self.to_e_string()?;
-        res.to_utf8(self.arena)?;
-        Ok(res)
+    pub(crate) fn utf8_string_value(&mut self) -> Result<&'a [u8], Error> {
+        Ok(match self.string_value()? {
+            StringValue::Utf8(utf8) => utf8,
+            StringValue::Utf16(utf16) => {
+                self.arena.alloc_slice_copy(&strings::to_utf8_alloc(utf16))
+            }
+        })
     }
 
     pub(crate) fn scan_reg_exp(&mut self) -> Result<(), Error> {

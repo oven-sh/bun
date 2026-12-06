@@ -1646,15 +1646,12 @@ pub fn new_lazy_export_ast_impl<'bump>(
     let temp_log = bun_ast::Log::init();
     let lexer = js_lexer::Lexer::init_without_reading(&temp_log, source, bump);
     let range = lexer.range();
-    let parser = Parser {
-        options: opts,
-        bump,
-        lexer,
-        define,
-        source,
-        orig_error_count: 0,
-    };
-    let result = match parser.into_lazy_export_ast(expr, runtime_api_call, symbols) {
+    let result = JavaScriptParser::init(bump, source, define, lexer, opts).lazy_export_ast(
+        expr,
+        runtime_api_call,
+        symbols,
+    );
+    let result = match result {
         Ok(r) => r,
         Err(err) => {
             if temp_log.errors.get() == 0 {
@@ -1671,8 +1668,8 @@ pub fn new_lazy_export_ast_impl<'bump>(
             ast.has_lazy_export = true;
             Ok(Some(*ast))
         }
-        // `into_lazy_export_ast` always returns `Result::Ast` (no parse pass runs).
-        _ => unreachable!("into_lazy_export_ast returns Result::Ast"),
+        // `lazy_export_ast` always returns `Result::Ast` (no parse pass runs).
+        _ => unreachable!("lazy_export_ast returns Result::Ast"),
     }
 }
 

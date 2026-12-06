@@ -187,7 +187,7 @@ impl<'a> Options<'a> {
     /// the struct-literal below has no `..Default::default()` tail. Callers
     /// take this snapshot *before* moving `opts` into `parse()`.
     ///
-    /// Intentionally NOT carried over (lazy-export / `into_lazy_export_ast` does
+    /// Intentionally NOT carried over (lazy-export / `lazy_export_ast` does
     /// not consult them):
     /// - `macro_context`, `macro_remap` — macro evaluation runs only on the full
     ///   parse path.
@@ -629,20 +629,16 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         Ok(())
     }
+}
 
-    pub(crate) fn into_lazy_export_ast(
-        self,
+impl<'a> JavaScriptParser<'a, '_> {
+    pub(crate) fn lazy_export_ast(
+        &mut self,
         expr: Expr,
         runtime_api_call: &'static [u8],
         symbols: js_ast::symbol::List<'a>,
     ) -> Result<crate::Result<'a>, Error> {
-        let p = &mut JavaScriptParser::init(
-            self.bump,
-            self.source,
-            self.define,
-            self.lexer,
-            self.options,
-        );
+        let p = self;
 
         // Instead of doing "should_fold_typescript_constant_expressions or features.minify_syntax"
         // Let's enable this flag file-wide
@@ -696,7 +692,7 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         let exports_kind: js_ast::ExportsKind = 'brk: {
             if matches!(expr.data, js_ast::ExprData::EUndefined(_)) {
-                let ext = self.source.path.name().ext;
+                let ext = p.source.path.name().ext;
                 if ext == b".cjs" {
                     break 'brk js_ast::ExportsKind::Cjs;
                 }

@@ -137,11 +137,9 @@ struct State {
 }
 
 struct Template(Box<Transpiler<'static>>);
-// SAFETY: only read, by `Transpiler::for_worker`, as the bundler's threads read the one they are made from. It has
-// nothing of the VM that it's a copy of: see `new`. `resolver.log` is not accessed once the template is shared.
+// SAFETY: only read, by `Transpiler::for_worker`. It has nothing of the VM that it's a copy of (see `new`), and
+// nothing else refers to its log.
 unsafe impl Send for Template {}
-// SAFETY: as above.
-unsafe impl Sync for Template {}
 
 impl Template {
     fn new(vm: &VirtualMachine) -> Option<Template> {
@@ -156,7 +154,7 @@ impl Template {
 }
 
 struct ReadAhead {
-    template: Template,
+    template: Guarded<Template>,
     state: Guarded<State>,
     has_jobs: Condition,
     is_made: Condition,
@@ -239,7 +237,7 @@ fn start(vm: &VirtualMachine, reads_configuration: bool) {
         };
         let cores = usize::from(bun_core::get_thread_count());
         let _ = READ_AHEAD.set(ReadAhead {
-            template,
+            template: Guarded::new(template),
             state: Guarded::default(),
             has_jobs: Condition::default(),
             is_made: Condition::default(),
@@ -383,7 +381,7 @@ impl ReadAhead {
     fn with_tools<R>(&self, then: impl FnOnce(&mut Tools) -> R) -> R {
         TOOLS.with_borrow_mut(|tools| {
             then(tools.get_or_insert_with(|| Tools {
-                transpiler: copy_of(&self.template.0),
+                transpiler: copy_of(&self.template.lock().0),
                 printer: BufferPrinter::init(BufferWriter::init()),
             }))
         })

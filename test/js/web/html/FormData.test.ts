@@ -341,48 +341,9 @@ describe("FormData", () => {
     }
   });
 
-  // RFC 2183 §2: the disposition type is a case-insensitive token.
-  // RFC 9112 §5.6.3: OWS = *( SP / HTAB ), so HTAB is valid after the colon.
-  describe("Content-Disposition: form-data token + OWS", () => {
-    const boundary = "BX7";
-    const mk = (hdr: string) => `--${boundary}\r\n${hdr}\r\n\r\nv\r\n--${boundary}--\r\n`;
-    const headers = { "Content-Type": `multipart/form-data; boundary=${boundary}` };
-
-    for (const C of [Response, Request] as const) {
-      const make = (body: string) =>
-        C === Response ? new Response(body, { headers }) : new Request("http://x/", { method: "POST", body, headers });
-
-      it.each([
-        ["lowercase", `Content-Disposition: form-data; name="k"`],
-        ["Form-Data", `Content-Disposition: Form-Data; name="k"`],
-        ["FORM-DATA", `Content-Disposition: FORM-DATA; name="k"`],
-        ["mixed case header + token", `CONTENT-DISPOSITION: Form-Data; NAME="k"`],
-        ["HTAB after colon", `Content-Disposition:\tform-data; name="k"`],
-        ["SP + HTAB after colon", `Content-Disposition: \t form-data; name="k"`],
-        ["HTAB after semicolon", `Content-Disposition: form-data;\tname="k"`],
-      ])(`${C.name}: %s`, async (_label, hdr) => {
-        const fd = await make(mk(hdr)).formData();
-        expect([...fd.entries()]).toEqual([["k", "v"]]);
-      });
-
-      it(`${C.name}: file part with Form-Data + HTAB OWS`, async () => {
-        const body =
-          `--${boundary}\r\n` +
-          `Content-Disposition:\tForm-Data; name="f"; filename="a.txt"\r\n` +
-          `Content-Type: text/plain\r\n\r\n` +
-          `hello\r\n--${boundary}--\r\n`;
-        const fd = await make(body).formData();
-        const file = fd.get("f") as File;
-        expect(file).toBeInstanceOf(File);
-        expect(file.name).toBe("a.txt");
-        expect(await file.text()).toBe("hello");
-      });
-    }
-  });
-
-  // A quoted name= or filename= ends at its first `"`. A `\` is data: the multipart
-  // serializer writes `\` as is and writes `"` as %22.
-  describe("Content-Disposition: a quoted value ends at its first double quote", () => {
+  // A name= or filename= value ends at its first `"`, so a `\` before it is data.
+  // The HTML multipart encoding writes `\` as is and `"` as %22.
+  describe("Content-Disposition: a value ends at its first double quote", () => {
     const boundary = "bx8";
     const contentType = `multipart/form-data; boundary=${boundary}`;
     const headers = { "Content-Type": contentType };
@@ -453,7 +414,7 @@ describe("FormData", () => {
     }
 
     const rows: { disposition: string; content?: Buffer; type?: string; entries: object[] }[] = [
-      // A run of `\` before the closing quote is data.
+      // A run of `\` before the closing quote is data. Node reads these rows the same way.
       {
         disposition: String.raw`name="dir\"; filename="a.bin"`,
         content: jpeg,
@@ -470,19 +431,25 @@ describe("FormData", () => {
       { disposition: String.raw`name="a\\"; filename="x"`, entries: [file("a\\\\", "x")] },
       { disposition: String.raw`name="f2"; filename="C:\tmp\"`, entries: [file("f2", "C:\\tmp\\")] },
       { disposition: String.raw`filename="C:\tmp\"; name="f2"`, entries: [file("f2", "C:\\tmp\\")] },
+      { disposition: String.raw`filename="dir\\"; name="file"`, entries: [file("file", "dir\\\\")] },
 
-      // A `\` in the middle of a value, an unquoted value and a missing closing quote read as before.
+      // These read as before: a `\` in the middle of a value, an unquoted value, a missing closing quote.
       {
         disposition: String.raw`name="f"; filename="C:\Users\me\a.txt"`,
         entries: [file("f", "C:\\Users\\me\\a.txt")],
       },
       { disposition: `name=plain`, entries: [text("plain")] },
+      { disposition: `name=a"b`, entries: [text("a")] },
       { disposition: `name="open`, entries: [text("open")] },
+      { disposition: `name="open; filename=x`, entries: [text("open; filename=x")] },
 
-      // `\"` inside a value is not an escaped quote: the value ends at the `\`. Node rejects these bodies.
+      // `\"` inside a value is not an escaped quote. The value ends at the `\` and the text after
+      // the quote is read as parameters. Node rejects these bodies.
       { disposition: String.raw`name="a\"b"`, entries: [text("a\\")] },
+      { disposition: String.raw`name=a\"b`, entries: [text("a\\")] },
       { disposition: String.raw`name="f"; filename="a\"b.txt"`, entries: [file("f", "a\\")] },
       { disposition: String.raw`name="q\";filename=evil.html"`, entries: [file("q\\", "evil.html")] },
+      { disposition: String.raw`filename="x\"; name=role"; name="file"`, entries: [file("role", "x\\")] },
     ];
 
     for (const { disposition, content = v, type, entries } of rows) {
@@ -504,6 +471,45 @@ describe("FormData", () => {
         file("f2", "C:\\tmp\\"),
       ]);
     });
+  });
+
+  // RFC 2183 §2: the disposition type is a case-insensitive token.
+  // RFC 9112 §5.6.3: OWS = *( SP / HTAB ), so HTAB is valid after the colon.
+  describe("Content-Disposition: form-data token + OWS", () => {
+    const boundary = "BX7";
+    const mk = (hdr: string) => `--${boundary}\r\n${hdr}\r\n\r\nv\r\n--${boundary}--\r\n`;
+    const headers = { "Content-Type": `multipart/form-data; boundary=${boundary}` };
+
+    for (const C of [Response, Request] as const) {
+      const make = (body: string) =>
+        C === Response ? new Response(body, { headers }) : new Request("http://x/", { method: "POST", body, headers });
+
+      it.each([
+        ["lowercase", `Content-Disposition: form-data; name="k"`],
+        ["Form-Data", `Content-Disposition: Form-Data; name="k"`],
+        ["FORM-DATA", `Content-Disposition: FORM-DATA; name="k"`],
+        ["mixed case header + token", `CONTENT-DISPOSITION: Form-Data; NAME="k"`],
+        ["HTAB after colon", `Content-Disposition:\tform-data; name="k"`],
+        ["SP + HTAB after colon", `Content-Disposition: \t form-data; name="k"`],
+        ["HTAB after semicolon", `Content-Disposition: form-data;\tname="k"`],
+      ])(`${C.name}: %s`, async (_label, hdr) => {
+        const fd = await make(mk(hdr)).formData();
+        expect([...fd.entries()]).toEqual([["k", "v"]]);
+      });
+
+      it(`${C.name}: file part with Form-Data + HTAB OWS`, async () => {
+        const body =
+          `--${boundary}\r\n` +
+          `Content-Disposition:\tForm-Data; name="f"; filename="a.txt"\r\n` +
+          `Content-Type: text/plain\r\n\r\n` +
+          `hello\r\n--${boundary}--\r\n`;
+        const fd = await make(body).formData();
+        const file = fd.get("f") as File;
+        expect(file).toBeInstanceOf(File);
+        expect(file.name).toBe("a.txt");
+        expect(await file.text()).toBe("hello");
+      });
+    }
   });
 
   test("FormData.from (URLSearchParams)", () => {

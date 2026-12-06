@@ -11032,7 +11032,7 @@ declare module "bun" {
      * Compression algorithm to apply to the archive as a whole.
      * If not specified, no compression is applied.
      *
-     * With `"zstd"`, the archive is one Zstandard frame without a checksum.
+     * With `"zstd"`, the archive is one Zstandard frame with a checksum.
      */
     compress?: ArchiveCompression;
     /**
@@ -11283,8 +11283,9 @@ declare module "bun" {
      *   - **Blob/TypedArray/ArrayBuffer**: Wraps existing archive data (tar, tar.gz, tar.zst or zip). `files()` and `extract()`
      *     reject when the entries they select from a zip archive, or the inner layers of a tarball that was gzipped
      *     more than once, decompress to more than 1,032 times its size. Up to 64 MiB are always read.
-     *     For inner layers that are Zstandard, the limit is 32,768 times the size. A Zstandard frame that needs a
-     *     window of more than 128 MiB (`zstd --long=28` and above) is rejected.
+     *     If one of the layers is Zstandard, the limit is 32,768 times the size. A Zstandard frame that needs a
+     *     window of more than 128 MiB (`zstd --long=28` and above) is rejected, as by `Bun.zstdDecompressSync()`.
+     *     `zstdDecompressSync()` of `node:zlib` reads it with a higher `ZSTD_d_windowLogMax`.
      * @param options - Archive options, including format and compression settings
      *
      * @example

@@ -200,7 +200,7 @@ impl Gzip {
     }
 }
 
-/// One frame however long the tarball is.
+/// One frame however long the tarball is, with a checksum as gzip has one.
 struct Zstd {
     stream: Box<ZstdStream>,
     compressed: Vec<u8>,
@@ -209,7 +209,7 @@ struct Zstd {
 impl Zstd {
     fn start(level: u8, len: Option<u64>) -> Self {
         Self {
-            stream: Box::new(ZstdStream::new(level.into(), len)),
+            stream: Box::new(ZstdStream::new(level.into(), len).with_checksum()),
             compressed: Vec::new(),
         }
     }

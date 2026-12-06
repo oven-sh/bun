@@ -44,7 +44,7 @@ pub(crate) fn ends_at_nul(text: &[u8]) -> bool {
 
 /// By what npm tells that a package is compressed.
 pub(crate) fn looks_compressed(first: &Block) -> bool {
-    gzip::starts_with_id(first) || zstd::starts_like_frame(first)
+    gzip::starts_with_id(first) || first.starts_with(&zstd::MAGIC)
 }
 
 /// npm may skip a file that an extension header gives such a link target.

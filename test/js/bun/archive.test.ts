@@ -12,6 +12,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "path";
@@ -3469,7 +3470,7 @@ describe("Bun.Archive", () => {
           isPlain: inside.subarray(257, 262).toString(),
           readBack: await texts(new Bun.Archive(written)),
         }).toEqual({
-          frames: [{ contentSize, hasChecksum: false }],
+          frames: [{ contentSize, hasChecksum: true }],
           inside: contents,
           isPlain: "ustar",
           readBack: contents,
@@ -3590,15 +3591,42 @@ describe("Bun.Archive", () => {
       test("as one stream, when frames follow each other", async () => {
         const tar = Buffer.from(await new Bun.Archive(contents).bytes());
         const [first, second] = [zstd(tar.subarray(0, 700)), zstd(tar.subarray(700))];
+        // `pzstd` puts a skippable frame with the length of the next frame in front of each.
+        const pzstd = [first, second].flatMap(frame => {
+          const length = skippableFrame(4);
+          length.writeUInt32LE(frame.length, 8);
+          return [length, frame];
+        });
         for (const parts of [
           [first, second],
           [first, skippableFrame(20), second],
           [first, second, skippableFrame(0)],
           [first, storedFrame(tar.subarray(700, 701)), storedFrame(tar.subarray(701))],
-          [zstd(tar), Buffer.from("what follows is not a frame")],
-          [zstd(tar), Buffer.from([0x28, 0xb5])],
+          [skippableFrame(4), zstd(tar)],
+          [skippableFrame(0), skippableFrame(400), zstd(tar)],
+          pzstd,
         ]) {
-          expect(await texts(new Bun.Archive(Buffer.concat(parts)))).toEqual(contents);
+          const archive = new Bun.Archive(Buffer.concat(parts));
+          expect(await texts(archive)).toEqual(contents);
+          expect(await texts(new Bun.Archive(gzip(Buffer.concat(parts))))).toEqual(contents);
+          expect(Bun.inspect(archive)).toContain("files: 2");
+        }
+      });
+
+      // The first frame ends `before` bytes ahead of where the layer around it hands over a block of 64 KiB.
+      test.each([0, 1, 2, 3, 5, 9])("when a frame starts %d bytes before the end of a block", async before => {
+        const noise = randomBytes(100_000);
+        const tar = Buffer.from(await new Bun.Archive({ noise }).bytes());
+        const cut = 65536 - before - storedFrame(Buffer.alloc(1)).length + 1;
+        const first = storedFrame(tar.subarray(0, cut));
+        expect(first.length).toBe(65536 - before);
+        for (const between of [[], [skippableFrame(20)]]) {
+          const frames = Buffer.concat([first, ...between, storedFrame(tar.subarray(cut))]);
+          for (const bytes of [gzip(frames), storedFrame(frames)]) {
+            const files = await new Bun.Archive(bytes).files();
+            expect([...files.keys()]).toEqual(["noise"]);
+            expect(noise.equals(await files.get("noise")!.bytes())).toBe(true);
+          }
         }
       });
 
@@ -3617,21 +3645,26 @@ describe("Bun.Archive", () => {
 
       test("what Bun writes with both kinds of compression", async () => {
         const once = await new Bun.Archive(contents, zst).bytes();
+        const smallest = await new Bun.Archive(contents, { ...zst, level: 22 }).bytes();
         for (const bytes of [
           await new Bun.Archive(once, { compress: "gzip" }).bytes(),
           await new Bun.Archive(once, zst).bytes(),
+          await new Bun.Archive(smallest, { ...zst, level: 22 }).bytes(),
           await new Bun.Archive(await new Bun.Archive(contents, { compress: "gzip" }).bytes(), zst).bytes(),
         ]) {
           expect(await texts(new Bun.Archive(bytes))).toEqual(contents);
         }
       });
 
-      test("not behind a skippable frame, and not what only starts like a frame", async () => {
+      test("not what only starts like a frame", async () => {
         const compressed = zstd(tarball());
         for (const bytes of [
-          Buffer.concat([skippableFrame(4), compressed]),
           compressed.subarray(1),
           zstd(Buffer.from("not a tarball")),
+          Buffer.concat([skippableFrame(4), tarball()]),
+          Buffer.concat([skippableFrame(4).subarray(0, 7), compressed]),
+          // Past the 512 bytes in which the first frame is looked for.
+          Buffer.concat([skippableFrame(501), compressed]),
         ]) {
           expect(await keys(bytes)).toBe("Unrecognized archive format");
         }
@@ -3648,17 +3681,72 @@ describe("Bun.Archive", () => {
         expect(await message(new Bun.Archive(reservedBlock).extract(String(dir)))).toBe("ReadError");
       });
 
+      // Unlike gzip, as `zstd -d`, GNU tar and libarchive have it.
+      test("what follows the last frame is an error, and so is a later frame that does not start like one", async () => {
+        using dir = tempDir("archive-zstd-trailing", {});
+        const tar = Buffer.concat([ustarEntry("a", Buffer.from("a")), ustarEntry("b", Buffer.from("b"))]);
+        const [a, b] = [zstd(tar.subarray(0, 1024)), zstd(Buffer.concat([tar.subarray(1024), Buffer.alloc(1024)]))];
+        expect(await keys(Buffer.concat([a, b]))).toEqual(["a", "b"]);
+        const failed = "zstd decompression failed";
+        for (const [bytes, expected] of [
+          [Buffer.concat([a, b.with(0, 0x29)]), failed],
+          [Buffer.concat([a, b, Buffer.from("what follows is not a frame")]), failed],
+          [Buffer.concat([a, b, Buffer.alloc(512)]), failed],
+          [Buffer.concat([a, b, Buffer.from("x")]), failed],
+          [Buffer.concat([a, b, Buffer.from([0x28, 0xb5])]), "truncated zstd input"],
+          [Buffer.concat([a, b, skippableFrame(20).subarray(0, 10)]), "truncated zstd input"],
+        ] as const) {
+          expect(await keys(bytes)).toBe(expected);
+          expect(await keys(gzip(bytes))).toBe(expected);
+          expect(await message(new Bun.Archive(bytes).extract(String(dir)))).toBe("ReadError");
+        }
+      });
+
+      test("a layer that is cut short or damaged is an error, whatever is inside it", async () => {
+        const inner = gzip(Buffer.from(await new Bun.Archive({ noise: randomBytes(200_000) }).bytes()));
+        const outer = storedFrame(inner);
+        expect(await keys(outer)).toEqual(["noise"]);
+        expect(await keys(outer.subarray(0, outer.length - 10))).toBe("truncated zstd input");
+        expect(await keys(gzip(outer.subarray(0, outer.length - 10)))).toBe("truncated zstd input");
+        expect(await keys(storedFrame(inner, 17, 3))).toBe("zstd decompression failed");
+      });
+
+      test("the checksum that Bun writes is checked", async () => {
+        const noise = randomBytes(300_000);
+        using dir = tempDir("archive-zstd-checksum", { noise });
+        for (const files of [{ noise }, { noise: Bun.file(join(String(dir), "noise")) }]) {
+          const written = Buffer.from(await new Bun.Archive(files, zst).bytes());
+          expect(await keys(written)).toEqual(["noise"]);
+          for (const at of [1000, 150_000, written.length - 1]) {
+            const damaged = written.with(at, written[at] ^ 1);
+            expect(await keys(damaged)).toBe("zstd frame mismatch: bad checksum");
+            expect(await keys(gzip(damaged))).toBe("zstd frame mismatch: bad checksum");
+            expect(await message(new Bun.Archive(damaged).extract(join(String(dir), "out")))).toBe("ReadError");
+          }
+        }
+      });
+
       test("a frame that needs a window of more than 128 MiB is refused by name", async () => {
         using dir = tempDir("archive-zstd-window", {});
         const tooLarge =
           "zstd frame needs a window of more than 128 MiB, the most that is decompressed (zstd --long above 27)";
         expect(await keys(storedFrame(tarball(), 27))).toEqual(["file"]);
-        for (const bytes of [
-          storedFrame(tarball(), 28),
-          storedFrame(tarball(), 31),
-          gzip(storedFrame(tarball(), 30)),
-        ]) {
+        for (const bytes of [storedFrame(tarball(), 28), storedFrame(tarball(), 31)]) {
           const archive = new Bun.Archive(bytes);
+          expect(await message(archive.files())).toBe(tooLarge);
+          expect(await message(archive.extract(String(dir)))).toBe(tooLarge);
+        }
+        expect(readdirSync(String(dir))).toEqual([]);
+      });
+
+      // Each layer holds a window of its own, and Bun writes none that is longer.
+      test("inside another layer, the most is a window of 8 MiB", async () => {
+        using dir = tempDir("archive-zstd-inner-window", {});
+        const tooLarge =
+          "zstd frame inside another layer needs a window of more than 8 MiB, the most that is decompressed there";
+        for (const wrap of [gzip, zstd, (bytes: Buffer) => storedFrame(gzip(bytes), 27)]) {
+          expect(await keys(wrap(storedFrame(tarball(), 23)))).toEqual(["file"]);
+          const archive = new Bun.Archive(wrap(storedFrame(tarball(), 24)));
           expect(await message(archive.files())).toBe(tooLarge);
           expect(await message(archive.extract(String(dir)))).toBe(tooLarge);
         }
@@ -3666,42 +3754,59 @@ describe("Bun.Archive", () => {
       });
     });
 
-    // 128 MiB of zeros, of which a part of 1 MiB, a window of 2 MiB and a block of 64 KiB are held at a time.
     // VmHWM, because maxRSS starts at the peak of the parent.
-    test.skipIf(!isLinux).each([
-      ["written from a file", `await Bun.Archive.write("out", { zeros: Bun.file("zeros") }, zst);`],
-      ["written around a tarball in a file", `await Bun.Archive.write("out", Bun.file("tar"), zst);`],
-      ["extracted", `await new Bun.Archive(Bun.file("tar.zst")).extract("out");`],
-    ])("the tarball is not held in memory when it is %s", async (_, call) => {
-      const script = `
-        const fs = require("fs");
-        const peak = () => /VmHWM:\\s*(\\d+)/.exec(fs.readFileSync("/proc/self/status", "utf8"))[1] / 1024;
-        const zst = { compress: "zstd" };
-        fs.truncateSync("zeros", 128 * 1024 * 1024);
-        await Bun.Archive.write("tar", { zeros: Bun.file("zeros") });
-        await Bun.Archive.write("tar.zst", { zeros: Bun.file("zeros") }, zst);
-        const before = peak();
-        ${call}
-        console.log(peak() - before);
-      `;
-      using dir = tempDir("archive-zstd-memory", { zeros: "" });
-      await using child = Bun.spawn({
-        cmd: [bunExe(), "-e", script],
-        env: bunEnv,
-        cwd: String(dir),
-        stdout: "pipe",
-        stderr: "inherit",
+    describe.skipIf(!isLinux)("memory", () => {
+      async function peakOf(dir: string, call: string) {
+        const script = `
+          const fs = require("fs");
+          const peak = () => /VmHWM:\\s*(\\d+)/.exec(fs.readFileSync("/proc/self/status", "utf8"))[1] / 1024;
+          const zst = { compress: "zstd" };
+          const before = peak();
+          ${call}
+          console.log(peak() - before);
+        `;
+        await using child = Bun.spawn({
+          cmd: [bunExe(), "-e", script],
+          env: bunEnv,
+          cwd: dir,
+          stdout: "pipe",
+          stderr: "inherit",
+        });
+        const [megabytes, exitCode] = await Promise.all([child.stdout.text(), child.exited]);
+        expect(exitCode).toBe(0);
+        return parseFloat(megabytes);
+      }
+
+      // 32 MiB that do not compress: to hold the tarball or the archive is to hold 32 MiB more.
+      // What is held is a part of 1 MiB, a window of 2 MiB and what is on its way to the file: 21 MiB in a debug build.
+      test.each([
+        ["from a file", `await Bun.Archive.write("out", { noise: Bun.file("noise") }, zst);`],
+        ["around a tarball in a file", `await Bun.Archive.write("out", Bun.file("tar"), zst);`],
+      ])("neither the tarball nor the archive is held when it is written %s", async (_, call) => {
+        using dir = tempDir("archive-zstd-memory", { noise: randomBytes(32 * MiB) });
+        await Bun.Archive.write(join(String(dir), "tar"), { noise: Bun.file(join(String(dir), "noise")) });
+        expect(await peakOf(String(dir), call)).toBeLessThan(40);
+        expect(statSync(join(String(dir), "out")).size).toBeGreaterThan(32 * MiB);
       });
-      const [megabytes, exitCode] = await Promise.all([child.stdout.text(), child.exited]);
-      expect(parseFloat(megabytes)).toBeLessThan(64);
-      expect(exitCode).toBe(0);
+
+      // 128 MiB of zeros in an archive of a few KiB, which is held, with a window of 2 MiB and a block of 64 KiB.
+      test("the tarball inside is not held when the archive is extracted", async () => {
+        using dir = tempDir("archive-zstd-memory", { zeros: "" });
+        truncateSync(join(String(dir), "zeros"), 128 * MiB);
+        await Bun.Archive.write(join(String(dir), "tar.zst"), { zeros: Bun.file(join(String(dir), "zeros")) }, zst);
+        expect(statSync(join(String(dir), "tar.zst")).size).toBeLessThan(MiB);
+        expect(await peakOf(String(dir), `await new Bun.Archive(Bun.file("tar.zst")).extract("out");`)).toBeLessThan(
+          32,
+        );
+        expect(statSync(join(String(dir), "out", "zeros")).size).toBe(128 * MiB);
+      });
     });
 
     // 32,768 times the size of the archive, which is as far as one layer goes, but not less than 64 MiB.
     describe("inside another layer", () => {
       const floor = 64 * MiB;
-      const tooLarge = (limit: number, layers = "zstd") =>
-        `The ${layers} layers inside the first one decompress to more than ${limit} bytes, the most that is read from an archive of this size`;
+      const tooLarge = (limit: number) =>
+        `The gzip and zstd layers inside the first one decompress to more than ${limit} bytes, the most that is read from an archive of this size`;
       // A file, then zeros up to `length`. One frame to a MiB, as compressing them all takes long.
       function layered(length: number, compress: (bytes: Uint8Array) => Buffer) {
         const file = ustarEntry("file", Buffer.from("x"));
@@ -3717,10 +3822,11 @@ describe("Bun.Archive", () => {
         ]);
       });
 
+      // A skippable frame behind the outer layer holds no data, but it is part of the archive.
+      const size = 4096;
+      const padded = (bytes: Buffer) => Buffer.concat([bytes, skippableFrame(size - bytes.length - 8)]);
+
       test("is read further in a longer archive", async () => {
-        const size = 4096;
-        // What follows the outer layer is not read, but it is part of the archive.
-        const padded = (bytes: Buffer) => Buffer.concat([bytes, Buffer.alloc(size - bytes.length, "-")]);
         const lengths = [size * 32768, size * 32768 + 1];
         expect(await Promise.all(lengths.map(length => keys(padded(zstd(layered(length, zstd))))))).toEqual([
           ["file"],
@@ -3728,14 +3834,19 @@ describe("Bun.Archive", () => {
         ]);
       });
 
-      test("has the limit of its own kind of layer", async () => {
-        expect(
-          await Promise.all([
-            keys(gzip(layered(floor + 1, zstd))),
-            keys(zstd(layered(floor + 1, gzip))),
-            keys(zstd(layered(floor, gzip))),
-          ]),
-        ).toEqual([tooLarge(floor), tooLarge(floor, "gzip"), ["file"]]);
+      // An archive has one limit for all of its layers, which is that of zstd if one of them is zstd.
+      test.each([
+        ["zstd around gzip", (length: number) => zstd(layered(length, gzip))],
+        ["gzip around zstd", (length: number) => gzip(layered(length, zstd))],
+        ["zstd around gzip around zstd", (length: number) => zstd(gzip(layered(length, zstd)))],
+        ["gzip around gzip around zstd", (length: number) => gzip(gzip(layered(length, zstd)))],
+      ])("gzip layers count like zstd layers next to one: %s", async (_, wrap) => {
+        const [short, long] = [wrap(floor + MiB), wrap(size * 32768 + MiB)];
+        expect(await Promise.all([keys(short), keys(padded(short)), keys(padded(long))])).toEqual([
+          tooLarge(floor),
+          ["file"],
+          tooLarge(size * 32768),
+        ]);
       });
 
       test("extract() stops there too", async () => {

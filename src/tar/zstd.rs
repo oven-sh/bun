@@ -2,14 +2,44 @@
 
 use crate::error::{Error, Result};
 use crate::gzip::Progress;
+use bun_zstd_decoder::Status;
 use bun_zstd_decoder::format::FRAME_MAGIC;
-use bun_zstd_decoder::{Status, may_start_frame};
 
 pub(crate) const MAGIC: [u8; 4] = FRAME_MAGIC.to_le_bytes();
+/// Of a frame that holds no data, as `pzstd` puts in front of each of its frames. The low 4 bits are free.
+const SKIPPABLE_MAGIC: u32 = 0x184D_2A50;
+const SKIPPABLE_HEADER_LEN: usize = 8;
+/// How far the first frame with data is looked for: as much as the format of an archive is told by.
+const LOOKAHEAD: usize = 512;
+/// What a frame inside another layer may ask for, 8 MiB. Bun writes no more, and each layer holds its own.
+const INNER_WINDOW_LOG_MAX: i32 = 23;
+/// `ZSTD_d_windowLogMax`
+const WINDOW_LOG_MAX_KEY: u32 = 100;
 
-/// Whether `data` starts with a zstd frame. A skippable frame in front is not one, as to GNU tar.
+/// Whether `data` starts with a zstd frame, behind skippable frames or not.
 pub fn starts_like_frame(data: &[u8]) -> bool {
-    data.starts_with(&MAGIC)
+    let mut rest = data.get(..LOOKAHEAD).unwrap_or(data);
+    loop {
+        let Some((&magic, behind)) = rest.split_first_chunk::<4>() else {
+            return false;
+        };
+        if magic == MAGIC {
+            return true;
+        }
+        let Some((&len, behind)) = behind.split_first_chunk::<4>() else {
+            return false;
+        };
+        if u32::from_le_bytes(magic) & !0xf != SKIPPABLE_MAGIC {
+            return false;
+        }
+        debug_assert_eq!(
+            rest.len(),
+            behind.len().saturating_add(SKIPPABLE_HEADER_LEN)
+        );
+        rest = behind
+            .get(u32::from_le_bytes(len) as usize..)
+            .unwrap_or_default();
+    }
 }
 
 /// What one layer can make of an archive of `len` bytes, a block of 128 KiB of 4 bytes, but not less than 64 MiB.
@@ -17,42 +47,46 @@ pub fn most_output_of(len: usize) -> usize {
     len.saturating_mul(32768).max(64 * 1024 * 1024)
 }
 
-fn of_codec(error: bun_zstd_decoder::Error) -> Error {
-    match error {
-        bun_zstd_decoder::Error::MemoryAllocation => Error::Alloc(bun_alloc::AllocError),
-        bun_zstd_decoder::Error::WindowTooLarge => Error::ZstdWindowTooLarge,
-        _ => Error::ZstdDecompressionFailed,
-    }
-}
-
 #[derive(Clone, Copy)]
 enum State {
-    /// With the start of a magic number that the input ended in.
-    BetweenFrames {
-        magic: [u8; MAGIC.len()],
-        len: usize,
-    },
+    BetweenFrames,
     InFrame,
     Done,
     Failed(Error),
 }
 
-const NO_MAGIC: State = State::BetweenFrames {
-    magic: [0; MAGIC.len()],
-    len: 0,
-};
-
 /// Decompresses a sequence of zstd frames, skippable ones among them, with the same contract as [`crate::gzip::Decoder`].
+/// Unlike gzip, what follows the last frame is an error, as it is to `zstd` and to libarchive.
 pub struct Decoder {
     codec: bun_zstd_decoder::Decoder,
     state: State,
+    is_inner: bool,
 }
 
 impl Decoder {
-    pub fn new() -> Self {
+    /// `is_inner`: it reads what another layer puts out.
+    pub fn new(is_inner: bool) -> Self {
+        let mut codec = bun_zstd_decoder::Decoder::new();
+        if is_inner {
+            // It only refuses this in the middle of a frame.
+            let _ = codec.set_parameter(WINDOW_LOG_MAX_KEY, INNER_WINDOW_LOG_MAX);
+        }
         Self {
-            codec: bun_zstd_decoder::Decoder::new(),
-            state: NO_MAGIC,
+            codec,
+            state: State::BetweenFrames,
+            is_inner,
+        }
+    }
+
+    fn of_codec(&self, error: bun_zstd_decoder::Error) -> Error {
+        match error {
+            bun_zstd_decoder::Error::MemoryAllocation => Error::Alloc(bun_alloc::AllocError),
+            bun_zstd_decoder::Error::WindowTooLarge if self.is_inner => {
+                Error::InnerZstdWindowTooLarge
+            }
+            bun_zstd_decoder::Error::WindowTooLarge => Error::ZstdWindowTooLarge,
+            bun_zstd_decoder::Error::ChecksumWrong => Error::ZstdChecksumMismatch,
+            _ => Error::ZstdDecompressionFailed,
         }
     }
 
@@ -95,41 +129,15 @@ impl Decoder {
             State::Failed(error) => Err(error),
             State::Done => Ok(Some(Progress::Done)),
 
-            // What does not start a frame is not zstd, and is left alone.
-            State::BetweenFrames { len: 0, .. } if input.len() >= MAGIC.len() => {
-                self.state = if may_start_frame(input) {
-                    State::InFrame
-                } else {
-                    State::Done
-                };
-                Ok(None)
-            }
-            State::BetweenFrames { mut magic, len } => {
-                let take = MAGIC.len().saturating_sub(len).min(input.len());
-                let end = len.saturating_add(take);
-                if let (Some(dest), Some(src)) = (magic.get_mut(len..end), input.get(..take)) {
-                    dest.copy_from_slice(src);
-                }
-                *used = take;
-                if end < MAGIC.len() {
-                    // A magic number that the input ends in the middle of is not one.
-                    let (state, progress) = match eof {
-                        true => (State::Done, Progress::Done),
-                        false => (
-                            State::BetweenFrames { magic, len: end },
-                            Progress::NeedInput,
-                        ),
-                    };
-                    self.state = state;
-                    return Ok(Some(progress));
-                }
-                if !may_start_frame(&magic) {
+            State::BetweenFrames if input.is_empty() => {
+                if eof {
                     self.state = State::Done;
-                    return Ok(None);
+                    return Ok(Some(Progress::Done));
                 }
-                // The codec keeps the start of a header until the rest is there.
-                let (_, status) = self.codec.step_growing(&magic, out, 0);
-                status.map_err(of_codec)?;
+                Ok(Some(Progress::NeedInput))
+            }
+            // The codec tells what does not start a frame, and keeps the start of a header until the rest is there.
+            State::BetweenFrames => {
                 self.state = State::InFrame;
                 Ok(None)
             }
@@ -142,8 +150,8 @@ impl Decoder {
                 let start = out.len();
                 let (consumed, status) = self.codec.step_growing(input, out, room);
                 *used = consumed;
-                if status.map_err(of_codec)? == Status::Complete {
-                    self.state = NO_MAGIC;
+                if status.map_err(|error| self.of_codec(error))? == Status::Complete {
+                    self.state = State::BetweenFrames;
                     return Ok(None);
                 }
                 if out.len() >= limit {

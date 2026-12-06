@@ -1439,9 +1439,11 @@ impl Opened {
             }
         });
         match extracted {
-            Err(Failure::Tar(error)) if error != tar::Error::ZstdWindowTooLarge => {
-                Ok(Outcome::NotExtracted)
-            }
+            // Nothing is wrong with these, and there is something to do about them.
+            Err(Failure::Tar(
+                tar::Error::ZstdWindowTooLarge | tar::Error::InnerZstdWindowTooLarge,
+            )) => extracted.map(Outcome::Extracted),
+            Err(Failure::Tar(_)) => Ok(Outcome::NotExtracted),
             extracted => extracted.map(Outcome::Extracted),
         }
     }

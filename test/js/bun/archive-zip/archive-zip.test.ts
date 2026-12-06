@@ -1583,9 +1583,13 @@ describe.concurrent("the format of existing data", () => {
 
   test("is tar for what starts with a gzip or zstd layer, whatever follows", async () => {
     const inTar = await new Bun.Archive({ inTar: "" }).bytes();
-    for (const compress of [Bun.gzipSync, Bun.zstdCompressSync]) {
+    // gzip ends at its last member, and zstd has to be frames to the end.
+    for (const [compress, inside] of [
+      [Bun.gzipSync, { resolved: ["inTar"] }],
+      [Bun.zstdCompressSync, { code: undefined, message: "zstd decompression failed" }],
+    ] as const) {
       const bytes = Buffer.concat([compress(inTar), zipped]);
-      expect([...(await new Bun.Archive(bytes).files()).keys()]).toEqual(["inTar"]);
+      expect(await failure(new Bun.Archive(bytes).files().then(files => [...files.keys()]))).toEqual(inside);
       expect(await texts(new Bun.Archive(bytes, zip))).toEqual({ a: "a" });
       expect(await failure(new Bun.Archive(compress(zipped)).files())).toMatchObject({
         message: "Unrecognized archive format",

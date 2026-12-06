@@ -443,14 +443,27 @@ Bun also reads an archive that was gzipped more than once. `files()` and `extrac
 
 ### Zstandard
 
-A `.tar.zst` that Bun writes is one Zstandard frame around the tarball, without a checksum. `zstd -d`, `tar --zstd` and other Zstandard tools read it.
+A `.tar.zst` that Bun writes is one Zstandard frame around the tarball, with a checksum of the tarball at its end. `zstd -d`, `tar --zstd` and other Zstandard tools read it.
 
 - Bun compresses on one thread and looks back at most 8 MiB, at any level. Levels 20 to 22 therefore gain little over level 19.
-- Bun detects a Zstandard layer by the first four bytes of a frame (`28 B5 2F FD`). It does not detect an archive that starts with a skippable frame.
-- Bun reads frames that follow each other as one stream, and stops at the first bytes that do not start a frame.
-- Bun reads Zstandard and gzip layers inside each other, in any order. For inner Zstandard layers, the limit is 32,768 times the size of the archive as it was given, and 64 MiB at least.
-- Bun rejects a frame that needs a window of more than 128 MiB, which `zstd --long=28` and above can create. `files()` and `extract()` reject with a message that names the window.
+- Bun detects a Zstandard layer by the first four bytes of a frame (`28 B5 2F FD`). Skippable frames in the first 512 bytes can come before it, as `pzstd` writes them.
+- Bun reads frames that follow each other as one stream. `files()` rejects when a checksum does not match, and when something other than a frame follows the last frame.
+- Bun reads Zstandard and gzip layers inside each other, in any order. If one of the layers is Zstandard, the limit for the inner layers is 32,768 times the size of the archive as it was given, and 64 MiB at least.
 - If you set `compress` for existing archive data, Bun compresses the data as it is. It does not decompress a `.tar.gz` to make a `.tar.zst`.
+
+Bun rejects a frame that needs a window of more than 128 MiB, which `zstd --long=28` and above can create. `files()` and `extract()` reject with a message that names the window. `Bun.zstdDecompressSync()` has the same limit. To read such an archive, decompress it with `node:zlib` and a higher limit first:
+
+```ts
+import { createReadStream, createWriteStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
+import { constants, createZstdDecompress } from "node:zlib";
+
+const params = { [constants.ZSTD_d_windowLogMax]: 31 };
+await pipeline(createReadStream("cache.tzst"), createZstdDecompress({ params }), createWriteStream("cache.tar"));
+const archive = new Bun.Archive(Bun.file("cache.tar"));
+```
+
+A Zstandard layer inside another layer can ask for a window of 8 MiB at most.
 
 ## Zip Archives
 

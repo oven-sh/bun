@@ -741,9 +741,10 @@ impl Subprocess<'_> {
         if !this_jsvalue.is_empty() {
             for get_cached in [js::stdout_get_cached, js::stderr_get_cached] {
                 let _entered = event_loop.enter_scope_without_checkpoint();
-                if let Some(reader) = get_cached(this_jsvalue)
+                if let Some(stream) = get_cached(this_jsvalue)
                     .and_then(crate::webcore::ReadableStream::from_js_direct)
-                    .and_then(|stream| stream.ptr.file())
+                    && let crate::webcore::readable_stream::Source::File(reader) =
+                        stream.source().get()
                     && reader.read_before_exit()
                 {
                     did_read = true;

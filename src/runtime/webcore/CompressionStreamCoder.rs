@@ -683,15 +683,13 @@ pub(crate) unsafe extern "C" fn CompressionStreamCoder__transformInto(
     let result = match step {
         Ok(has_more) => {
             *more = has_more;
-            'write: {
+            if out.is_empty() {
+                JSValue::UNDEFINED
+            } else {
                 // The sink copies what it needs before returning.
-                let handle = controller.sink_handle();
-                if out.is_empty() || handle.is_none() {
-                    break 'write JSValue::UNDEFINED;
-                }
-                handle
-                    .write(&crate::webcore::streams::Result::Temporary(&out))
-                    .to_js(&global.js_thread_of_caller())
+                controller
+                    .write_transformed(global, &out)
+                    .unwrap_or(JSValue::UNDEFINED)
             }
         }
         Err(e) => {

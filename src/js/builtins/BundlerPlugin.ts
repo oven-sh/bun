@@ -434,9 +434,12 @@ export function runOnResolvePlugins(
       return null;
     }
 
-    for (let i = 0; i < onResolve.length; i++) {
-      const { 0: filter, 1: callback, 2: namespace } = onResolve[i];
+    for (let i = 0, count = onResolve.length; i < count; i++) {
+      const registered = onResolve[i];
+      const namespace = registered[2];
       if (namespace !== undefined && namespace !== inputNamespace) continue;
+      const filter = registered[0];
+      const callback = registered[1];
       // test() on a /g or /y filter starts at lastIndex, which the previous path's match may have advanced.
       if (filter.global || filter.sticky) filter.lastIndex = 0;
       if (filter.test(inputPath)) {

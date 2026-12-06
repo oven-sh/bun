@@ -1204,7 +1204,7 @@ describe("spawn()", () => {
     // Node emits 'close' after the exit and after every stdio stream above stdin has closed, and 'exit' after the
     // pipes got what the child wrote. Each script is a process of its own: the order of the exit and of the pipe
     // reads in one turn of the loop is under test, and the test runner's own sockets would change it.
-    describe.concurrent("'close' and extra pipes (stdio[3+])", () => {
+    describe("'close' and extra pipes (stdio[3+])", () => {
       async function run(script: string, env: Record<string, string | undefined> = bunEnv) {
         await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env, stdout: "pipe", stderr: "pipe" });
         const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -1223,317 +1223,497 @@ describe("spawn()", () => {
       `;
       const printed = (value: unknown) => ({ stdout: JSON.stringify(value) + "\n", stderr: "", exitCode: 0 });
 
-      it("'close' comes after the 'data' and the 'end' of the pipe", async () => {
-        const result = await run(/* js */ `
-          ${writer("hello-fd3")}
-          let got = "";
-          const order = [];
-          pipe.on("data", chunk => { got += chunk; order.push("data"); });
-          pipe.on("end", () => order.push("end"));
-          child.on("exit", () => order.push("exit"));
-          child.on("close", code => {
-            order.push("close");
-            console.log(JSON.stringify({ got, order, code }));
+      // Linux learns of a child's exit from a pidfd in the poll, or without one (seccomp, Linux before 5.3) from
+      // a thread that waits for the child and reports the exit as a task, ahead of the poll that reads the pipe.
+      const exitSources: [string, Record<string, string>][] = isLinux
+        ? [
+            ["a pidfd", {}],
+            ["a waiter thread", { BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1" }],
+          ]
+        : [["the event loop", {}]];
+
+      // A few of these pass without the count too: they say what the count must not change.
+      describe.each(exitSources)("with the exit reported by %s", (_, exitSourceEnv) => {
+        const env = { ...bunEnv, ...exitSourceEnv };
+
+        describe.concurrent("", () => {
+          it("'close' comes after the 'data' and the 'end' of the pipe", async () => {
+            const result = await run(
+              /* js */ `
+                ${writer("hello-fd3")}
+                let got = "", atExit, ended = false;
+                const codesAtData = [];
+                pipe.on("data", chunk => {
+                  got += chunk;
+                  codesAtData.push(child.exitCode, child.signalCode);
+                });
+                pipe.on("end", () => (ended = true));
+                child.on("exit", () => (atExit = got));
+                child.on("close", code => console.log(JSON.stringify({ got, atExit, ended, codesAtData, code })));
+              `,
+              env,
+            );
+            expect(result).toEqual(
+              printed({ got: "hello-fd3", atExit: "hello-fd3", ended: true, codesAtData: [null, null], code: 0 }),
+            );
           });
-        `);
-        expect(result).toEqual(printed({ got: "hello-fd3", order: ["data", "exit", "end", "close"], code: 0 }));
-      });
 
-      it.skipIf(isWindows)("'close' comes after every pipe has delivered", async () => {
-        const result = await run(/* js */ `
-          const { spawn } = require("node:child_process");
-          const child = spawn("/bin/sh", ["-c", "printf A; printf B >&2; printf CCC >&3; printf DDD >&4"], {
-            stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"],
+          it.skipIf(isWindows)("'close' comes after every pipe has delivered", async () => {
+            const result = await run(
+              /* js */ `
+                const { spawn } = require("node:child_process");
+                const child = spawn("/bin/sh", ["-c", "printf A; printf B >&2; printf CCC >&3; printf DDD >&4"], {
+                  stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"],
+                });
+                const got = ["", "", "", "", ""];
+                for (const i of [1, 2, 3, 4]) child.stdio[i].on("data", chunk => (got[i] += chunk));
+                child.on("close", () => console.log(JSON.stringify(got)));
+              `,
+              env,
+            );
+            expect(result).toEqual(printed(["", "A", "B", "CCC", "DDD"]));
           });
-          const got = ["", "", "", "", ""];
-          for (const i of [1, 2, 3, 4]) child.stdio[i].on("data", chunk => (got[i] += chunk));
-          child.on("close", () => console.log(JSON.stringify(got)));
-        `);
-        expect(result).toEqual(printed(["", "A", "B", "CCC", "DDD"]));
-      });
 
-      // The shell exits at once. Its background job keeps fd 3 and fd 4, waits for a line on fd 4 and only then
-      // writes to fd 3. The parent sends that line from its 'exit' listener.
-      it.skipIf(isWindows)("'close' waits for bytes that arrive after 'exit'", async () => {
-        const result = await run(/* js */ `
-          const { spawn } = require("node:child_process");
-          const child = spawn("/bin/sh", ["-c", '(read line <&4; printf "late:%s" "$line" >&3) & exit 0'], {
-            stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"],
+          // The shell exits at once. Its background job keeps fd 3 and fd 4, waits for a line on fd 4 and only
+          // then writes to fd 3. The parent sends that line from its 'exit' listener.
+          it.skipIf(isWindows)("'close' waits for bytes that arrive after 'exit'", async () => {
+            const result = await run(
+              /* js */ `
+                const { spawn } = require("node:child_process");
+                const child = spawn("/bin/sh", ["-c", '(read line <&4; printf "late:%s" "$line" >&3) & exit 0'], {
+                  stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"],
+                });
+                let got = "";
+                const order = [];
+                child.stdio[3].on("data", chunk => (got += chunk));
+                child.stdio[3].on("end", () => order.push("end"));
+                child.on("exit", () => {
+                  order.push("exit");
+                  child.stdio[4].write("go\\n");
+                });
+                child.on("close", () => {
+                  order.push("close");
+                  console.log(JSON.stringify({ got, order }));
+                });
+              `,
+              env,
+            );
+            expect(result).toEqual(printed({ got: "late:go", order: ["exit", "end", "close"] }));
           });
-          let got = "";
-          const order = [];
-          child.stdio[3].on("data", chunk => (got += chunk));
-          child.stdio[3].on("end", () => order.push("end"));
-          child.on("exit", () => {
-            order.push("exit");
-            child.stdio[4].write("go\\n");
+
+          // Nothing reads the pipe, so something has to resume it after 'exit', or it never ends and never closes.
+          it("'close' comes when nobody reads the pipe, after the pipe has closed", async () => {
+            const result = await run(
+              /* js */ `
+                ${writer("unread")}
+                const order = [];
+                child.on("exit", () => order.push("exit"));
+                child.on("close", () => {
+                  order.push("close");
+                  console.log(JSON.stringify({ order, pipeClosed: pipe.destroyed }));
+                });
+              `,
+              env,
+            );
+            expect(result).toEqual(printed({ order: ["exit", "close"], pipeClosed: true }));
           });
-          child.on("close", () => {
-            order.push("close");
-            console.log(JSON.stringify({ got, order }));
+
+          it("the pipe holds what the child wrote when 'exit' comes", async () => {
+            const result = await run(
+              /* js */ `
+                ${writer("result")}
+                let atExit;
+                child.on("exit", () => (atExit = String(pipe.read())));
+                child.on("close", () => console.log(JSON.stringify({ atExit, pipeClosed: pipe.destroyed })));
+              `,
+              env,
+            );
+            expect(result).toEqual(printed({ atExit: "result", pipeClosed: true }));
           });
-        `);
-        expect(result).toEqual(printed({ got: "late:go", order: ["exit", "end", "close"] }));
-      });
 
-      // Nothing reads the pipe, so something has to resume it after 'exit', or it never ends and never closes.
-      it("'close' comes when nobody reads the pipe, after the pipe has closed", async () => {
-        const result = await run(/* js */ `
-          ${writer("unread")}
-          const order = [];
-          child.on("exit", () => order.push("exit"));
-          child.on("close", () => {
-            order.push("close");
-            console.log(JSON.stringify({ order, pipeClosed: pipe.destroyed }));
+          it("'close' waits for a pipe that the parent starts to read in 'exit'", async () => {
+            const result = await run(
+              /* js */ `
+                ${writer("late")}
+                let got = "";
+                child.on("exit", () => pipe.on("data", chunk => (got += chunk)));
+                child.on("close", () => console.log(JSON.stringify({ got })));
+              `,
+              env,
+            );
+            expect(result).toEqual(printed({ got: "late" }));
           });
-        `);
-        expect(result).toEqual(printed({ order: ["exit", "close"], pipeClosed: true }));
-      });
 
-      it("the pipe holds what the child wrote when 'exit' comes", async () => {
-        const result = await run(/* js */ `
-          ${writer("result")}
-          let atExit;
-          child.on("exit", () => (atExit = String(pipe.read())));
-          child.on("close", () => console.log(JSON.stringify({ atExit, pipeClosed: pipe.destroyed })));
-        `);
-        expect(result).toEqual(printed({ atExit: "result", pipeClosed: true }));
-      });
-
-      it("'close' waits for a pipe that the parent starts to read in 'exit'", async () => {
-        const result = await run(/* js */ `
-          ${writer("late")}
-          let got = "";
-          child.on("exit", () => pipe.on("data", chunk => (got += chunk)));
-          child.on("close", () => console.log(JSON.stringify({ got })));
-        `);
-        expect(result).toEqual(printed({ got: "late" }));
-      });
-
-      // The resume comes on the tick after 'exit', so a pause() in an 'exit' listener does not hold 'close'.
-      it("'close' comes when an 'exit' listener pauses the pipe", async () => {
-        const result = await run(/* js */ `
-          ${writer("unread")}
-          child.on("exit", () => pipe.pause());
-          child.on("close", () => console.log(JSON.stringify({ pipeClosed: pipe.destroyed })));
-        `);
-        expect(result).toEqual(printed({ pipeClosed: true }));
-      });
-
-      // The pause comes after the resume of the tick after 'exit'. The bytes have to be out of the pipe before
-      // 'exit', or they stay in the paused socket and it never ends.
-      it("'close' comes when the parent pauses the pipe after it awaited 'exit'", async () => {
-        const result = await run(/* js */ `
-          ${writer("result")}
-          let got = "";
-          pipe.on("data", chunk => (got += chunk));
-          child.on("close", () => console.log(JSON.stringify({ got, pipeClosed: pipe.destroyed })));
-          once(child, "exit").then(() => pipe.pause());
-        `);
-        expect(result).toEqual(printed({ got: "result", pipeClosed: true }));
-      });
-
-      // readline pauses its input on close().
-      it("'close' comes when the parent closes its readline on the pipe after 'exit'", async () => {
-        const result = await run(/* js */ `
-          ${writer("one\ntwo\n")}
-          const lines = [];
-          const rl = require("node:readline").createInterface({ input: pipe });
-          rl.on("line", line => lines.push(line));
-          child.on("close", () => console.log(JSON.stringify({ lines, pipeClosed: pipe.destroyed })));
-          once(child, "exit").then(() => rl.close());
-        `);
-        expect(result).toEqual(printed({ lines: ["one", "two"], pipeClosed: true }));
-      });
-
-      // The child writes "two" only after the parent has paused the pipe, so "two" stays in the paused socket
-      // until something resumes it.
-      it.skipIf(isWindows)("'close' comes for a pipe the parent paused, after its remaining bytes", async () => {
-        const result = await run(/* js */ `
-          const { spawn } = require("node:child_process");
-          const child = spawn("/bin/sh", ["-c", "printf one >&3; read line <&4; printf two >&3"], {
-            stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"],
+          // The resume after 'exit' must not take the bytes from a reader that waits for 'readable'.
+          it.each([
+            ["reads once after it awaited 'readable'", `await once(pipe, "readable"); got = String(pipe.read());`],
+            [
+              "reads in a loop that awaits 'readable'",
+              `for (;;) {
+                 const chunk = pipe.read();
+                 if (chunk !== null) got += chunk;
+                 else if (pipe.readableEnded) break;
+                 else await Promise.race([once(pipe, "readable"), once(pipe, "end")]);
+               }`,
+            ],
+            ["iterates the pipe", `for await (const chunk of pipe) got += chunk;`],
+          ])("the parent gets the bytes when it %s", async (_, read) => {
+            const result = await run(
+              /* js */ `
+                ${writer("result")}
+                let got = "";
+                (async () => { ${read} })();
+                child.on("close", () => setImmediate(() => console.log(JSON.stringify({ got, pipeClosed: pipe.destroyed }))));
+              `,
+              env,
+            );
+            expect(result).toEqual(printed({ got: "result", pipeClosed: true }));
           });
-          let got = "";
-          child.stdio[3].on("data", chunk => {
-            got += chunk;
-            if (got === "one") {
-              child.stdio[3].pause();
-              child.stdio[4].write("go\\n");
-            }
-          });
-          child.on("close", () => console.log(JSON.stringify({ got })));
-        `);
-        expect(result).toEqual(printed({ got: "onetwo" }));
-      });
 
-      // The second child reads the pipe now: a read or a resume in the parent would take its bytes. The first
-      // child's background job holds fd 3 open until it gets a line on fd 4, so the pipe has not ended when the
-      // first child's 'exit' comes.
-      it.skipIf(isWindows)("a pipe that is the stdin of a second child is left to that child", async () => {
-        const result = await run(/* js */ `
-          const { spawn } = require("node:child_process");
-          const first = spawn("/bin/sh", ["-c", "(read line <&4; printf from-first >&3) & exit 0"], {
-            stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"],
+          // The resume comes on the tick after 'exit', so a pause() in an 'exit' listener does not hold 'close'.
+          it("'close' comes when an 'exit' listener pauses the pipe", async () => {
+            const result = await run(
+              /* js */ `
+                ${writer("unread")}
+                child.on("exit", () => pipe.pause());
+                child.on("close", () => console.log(JSON.stringify({ pipeClosed: pipe.destroyed })));
+              `,
+              env,
+            );
+            expect(result).toEqual(printed({ pipeClosed: true }));
           });
-          const second = spawn("/bin/sh", ["-c", "cat"], { stdio: [first.stdio[3], "pipe", "inherit"] });
-          let secondGot = "";
-          second.stdout.on("data", chunk => (secondGot += chunk));
-          first.on("exit", () => {
-            setImmediate(() => {
-              const resumed = first.stdio[3].readableFlowing === true;
-              second.on("close", () => console.log(JSON.stringify({ resumed, secondGot })));
-              first.stdio[4].write("go\\n");
-              first.stdio[3].destroy();
+
+          // The pause comes after the resume of the tick after 'exit'. The bytes have to be out of the pipe before
+          // 'exit', or they stay in the paused socket and it never ends.
+          it("'close' comes when the parent pauses the pipe after it awaited 'exit'", async () => {
+            const result = await run(
+              /* js */ `
+                ${writer("result")}
+                let got = "";
+                pipe.on("data", chunk => (got += chunk));
+                child.on("close", () => console.log(JSON.stringify({ got, pipeClosed: pipe.destroyed })));
+                once(child, "exit").then(() => pipe.pause());
+              `,
+              env,
+            );
+            expect(result).toEqual(printed({ got: "result", pipeClosed: true }));
+          });
+
+          // readline pauses its input on close().
+          it("'close' comes when the parent closes its readline on the pipe after 'exit'", async () => {
+            const result = await run(
+              /* js */ `
+                ${writer("one\ntwo\n")}
+                const lines = [];
+                const rl = require("node:readline").createInterface({ input: pipe });
+                rl.on("line", line => lines.push(line));
+                child.on("close", () => console.log(JSON.stringify({ lines, pipeClosed: pipe.destroyed })));
+                once(child, "exit").then(() => rl.close());
+              `,
+              env,
+            );
+            expect(result).toEqual(printed({ lines: ["one", "two"], pipeClosed: true }));
+          });
+
+          // The child writes "two" only after the parent has paused the pipe, so "two" stays in the paused socket
+          // until something resumes it.
+          it.skipIf(isWindows)("'close' comes for a pipe the parent paused, after its remaining bytes", async () => {
+            const result = await run(
+              /* js */ `
+                const { spawn } = require("node:child_process");
+                const child = spawn("/bin/sh", ["-c", "printf one >&3; read line <&4; printf two >&3"], {
+                  stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"],
+                });
+                let got = "";
+                child.stdio[3].on("data", chunk => {
+                  got += chunk;
+                  if (got === "one") {
+                    child.stdio[3].pause();
+                    child.stdio[4].write("go\\n");
+                  }
+                });
+                child.on("close", () => console.log(JSON.stringify({ got })));
+              `,
+              env,
+            );
+            expect(result).toEqual(printed({ got: "onetwo" }));
+          });
+
+          // The second child reads the pipe now: a read or a resume in the parent would take its bytes. The first
+          // child's background job holds fd 3 open until it gets a line on fd 4, so the pipe has not ended when
+          // the first child's 'exit' comes.
+          it.skipIf(isWindows)("a pipe that is the stdin of a second child is left to that child", async () => {
+            const result = await run(
+              /* js */ `
+                const { spawn } = require("node:child_process");
+                const first = spawn("/bin/sh", ["-c", "(read line <&4; printf from-first >&3) & exit 0"], {
+                  stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"],
+                });
+                const second = spawn("/bin/sh", ["-c", "cat"], { stdio: [first.stdio[3], "pipe", "inherit"] });
+                let secondGot = "";
+                second.stdout.on("data", chunk => (secondGot += chunk));
+                first.on("exit", () => {
+                  setImmediate(() => {
+                    const resumed = first.stdio[3].readableFlowing === true;
+                    second.on("close", () => console.log(JSON.stringify({ resumed, secondGot })));
+                    first.stdio[4].write("go\\n");
+                    first.stdio[3].destroy();
+                  });
+                });
+              `,
+              env,
+            );
+            expect(result).toEqual(printed({ resumed: false, secondGot: "from-first" }));
+          });
+
+          // More than the socket buffers before it stops its handle: the resume after 'exit' has to start the
+          // handle again. 80 KB fits the pipe on Linux, so the child does not block.
+          it.skipIf(!isLinux)("'close' comes for a pipe that holds more than the socket buffers", async () => {
+            const result = await run(
+              /* js */ `
+                const { spawn } = require("node:child_process");
+                const watch = readsInExit => {
+                  const child = spawn("/bin/sh", ["-c", "head -c 80000 /dev/zero >&3"], {
+                    stdio: ["ignore", "ignore", "inherit", "pipe"],
+                  });
+                  const seen = [];
+                  let bytes = 0;
+                  child.stdio[3].on("end", () => seen.push("end"));
+                  child.on("exit", code => {
+                    seen.push("exit " + code);
+                    if (readsInExit) child.stdio[3].on("data", chunk => (bytes += chunk.length));
+                  });
+                  child.on("close", code => seen.push("close " + code, bytes + " bytes"));
+                  return seen;
+                };
+                const unread = watch(false);
+                const readInExit = watch(true);
+                process.on("exit", () => console.log(JSON.stringify({ unread, readInExit })));
+              `,
+              env,
+            );
+            expect(result).toEqual(
+              printed({
+                unread: ["exit 0", "end", "close 0", "0 bytes"],
+                readInExit: ["exit 0", "end", "close 0", "80000 bytes"],
+              }),
+            );
+          });
+
+          // More than one read of the pipe: a parent that reads gets all of it before 'exit'.
+          it.skipIf(!isLinux)("a reader has all of a large write when 'exit' comes", async () => {
+            const result = await run(
+              /* js */ `
+                const { spawn } = require("node:child_process");
+                const child = spawn("/bin/sh", ["-c", "head -c 150000 /dev/zero >&3"], {
+                  stdio: ["ignore", "ignore", "inherit", "pipe"],
+                });
+                let bytes = 0, atExit;
+                child.stdio[3].on("data", chunk => (bytes += chunk.length));
+                child.on("exit", () => (atExit = bytes));
+                child.on("close", () => console.log(JSON.stringify({ atExit, bytes })));
+              `,
+              env,
+            );
+            expect(result).toEqual(printed({ atExit: 150000, bytes: 150000 }));
+          });
+
+          // The shell exits at once and \`yes\` writes to fd 3 for as long as the parent holds it. 'exit' must not
+          // wait for a pipe that never runs dry.
+          it.skipIf(isWindows)("'exit' comes while a grandchild floods the pipe", async () => {
+            const result = await run(
+              /* js */ `
+                const { spawn } = require("node:child_process");
+                const child = spawn("/bin/sh", ["-c", "yes >&3 & exit 0"], {
+                  stdio: ["ignore", "ignore", "ignore", "pipe"],
+                });
+                const seen = [];
+                child.stdio[3].on("data", () => {});
+                child.on("exit", code => {
+                  seen.push("exit " + code);
+                  child.stdio[3].destroy();
+                });
+                child.on("close", code => console.log(JSON.stringify([...seen, "close " + code])));
+              `,
+              env,
+            );
+            expect(result).toEqual(printed(["exit 0", "close 0"]));
+          });
+
+          // The child exits with the parent's bytes unread, so the parent's read of the pipe fails.
+          it.skipIf(isWindows)("'close' comes once when the read of the pipe fails", async () => {
+            const result = await run(
+              /* js */ `
+                const { spawn } = require("node:child_process");
+                const child = spawn("/bin/sh", ["-c", "exit 0"], { stdio: ["ignore", "ignore", "inherit", "pipe"] });
+                const pipe = child.stdio[3];
+                const seen = [];
+                pipe.on("error", () => {});
+                pipe.write("unread");
+                child.on("exit", code => seen.push("exit " + code));
+                child.on("close", code => seen.push("close " + code));
+                process.on("exit", () => console.log(JSON.stringify({ seen, pipeClosed: pipe.destroyed })));
+              `,
+              env,
+            );
+            expect(result).toEqual(printed({ seen: ["exit 0", "close 0"], pipeClosed: true }));
+          });
+
+          it("a 'data' listener that throws or destroys the pipe holds neither 'exit' nor 'close'", async () => {
+            const result = await run(
+              /* js */ `
+                const { spawn } = require("node:child_process");
+                const [file, args] =
+                  process.platform === "win32"
+                    ? [process.execPath, ["-e", "require('fs').writeSync(3, 'result')"]]
+                    : ["/bin/sh", ["-c", "printf result >&3"]];
+                const uncaught = [];
+                process.on("uncaughtException", err => uncaught.push(err.message));
+                const watch = onData => {
+                  const child = spawn(file, args, { stdio: ["ignore", "ignore", "inherit", "pipe"] });
+                  const seen = [];
+                  child.stdio[3].on("data", () => onData(child.stdio[3]));
+                  child.on("exit", code => seen.push("exit " + code));
+                  child.on("close", code => seen.push("close " + code, "pipe closed " + child.stdio[3].destroyed));
+                  return seen;
+                };
+                const throws = watch(() => {
+                  throw new Error("from 'data'");
+                });
+                const destroys = watch(pipe => pipe.destroy());
+                process.on("exit", () => console.log(JSON.stringify({ throws, destroys, uncaught })));
+              `,
+              env,
+            );
+            const seen = ["exit 0", "close 0", "pipe closed true"];
+            expect(result).toEqual(printed({ throws: seen, destroys: seen, uncaught: ["from 'data'"] }));
+          });
+
+          // The shape of a pipe transport: the parent writes to fd 3, reads fd 4 and ends the child.
+          it.skipIf(isWindows)("'close' comes after kill() for a child with a pipe in each direction", async () => {
+            const result = await run(
+              /* js */ `
+                const { spawn } = require("node:child_process");
+                const child = spawn("/bin/sh", ["-c", "exec cat <&3 >&4"], {
+                  stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"],
+                });
+                const [, , , toChild, fromChild] = child.stdio;
+                const seen = [];
+                fromChild.on("data", chunk => {
+                  seen.push("data " + chunk);
+                  child.kill();
+                });
+                child.on("exit", (code, signal) => seen.push("exit " + code + " " + signal));
+                child.on("close", (code, signal) => {
+                  seen.push("close " + code + " " + signal, "pipes closed " + toChild.destroyed + " " + fromChild.destroyed);
+                });
+                toChild.write("ping");
+                process.on("exit", () => console.log(JSON.stringify(seen)));
+              `,
+              env,
+            );
+            expect(result).toEqual(
+              printed(["data ping", "exit null SIGTERM", "close null SIGTERM", "pipes closed true true"]),
+            );
+          });
+
+          // The order of 'message', 'disconnect' and 'exit' is not under test: it differs between the two sources.
+          it("'close' of a fork() child comes last, after the pipe beside its channel has delivered", async () => {
+            using dir = tempDir("child-process-fork-extra-pipe", {
+              "child.js": `require("fs").writeSync(4, "result"); process.send("hi", () => process.disconnect());`,
             });
+            const result = await run(
+              /* js */ `
+                const { fork } = require("node:child_process");
+                const child = fork(${JSON.stringify(path.join(String(dir), "child.js"))}, [], {
+                  stdio: ["ignore", "ignore", "inherit", "ipc", "pipe"],
+                });
+                let got = "";
+                const before = [];
+                child.stdio[4].on("data", chunk => (got += chunk));
+                for (const event of ["message", "disconnect", "exit"]) child.on(event, () => before.push(event));
+                child.on("close", code => {
+                  console.log(JSON.stringify({ got, before: before.sort(), code, pipeClosed: child.stdio[4].destroyed }));
+                });
+              `,
+              env,
+            );
+            expect(result).toEqual(
+              printed({ got: "result", before: ["disconnect", "exit", "message"], code: 0, pipeClosed: true }),
+            );
           });
-        `);
-        expect(result).toEqual(printed({ resumed: false, secondGot: "from-first" }));
+        });
       });
 
-      // More than the socket buffers before it stops its handle: the read before 'exit' and the resume after it
-      // have to start the handle again. 80 KB fits the pipe on Linux, so the child does not block.
-      it.skipIf(!isLinux)("'close' comes for a pipe that holds more than the socket buffers", async () => {
-        const result = await run(/* js */ `
+      describe.concurrent("", () => {
+        // Node has a socket at the index of a pipe after a failed spawn too.
+        it("a spawn that fails emits 'close' once, after 'error', and has a closed socket for the pipe", async () => {
+          const result = await run(/* js */ `
+            const { spawn } = require("node:child_process");
+            const child = spawn("this-command-does-not-exist-50112", [], { stdio: ["ignore", "ignore", "inherit", "pipe"] });
+            const order = [];
+            child.stdio[3].on("data", () => order.push("data"));
+            child.stdio[3].on("close", () => order.push("pipe close"));
+            child.on("error", err => order.push("error " + err.code));
+            child.on("exit", () => order.push("exit"));
+            child.on("close", () => order.push("close"));
+            process.on("exit", () => console.log(JSON.stringify(order.sort())));
+          `);
+          expect(result).toEqual(printed(["close", "error ENOENT", "pipe close"]));
+        });
+
+        // Two children: one with a pipe that nobody reads, one with a 'data' listener on it. The line is printed
+        // when the process exits, so a lost event is a wrong line and not a timeout.
+        const bothReaders = (beforeLoad: string, afterLoad: string) => /* js */ `
+          let calls = 0;
+          const fake = () => void calls++;
+          ${beforeLoad}
           const { spawn } = require("node:child_process");
-          const watch = readsInExit => {
-            const child = spawn("/bin/sh", ["-c", "head -c 80000 /dev/zero >&3"], {
-              stdio: ["ignore", "ignore", "inherit", "pipe"],
-            });
+          ${afterLoad}
+          const [file, args] =
+            process.platform === "win32"
+              ? [process.execPath, ["-e", "require('fs').writeSync(3, 'result')"]]
+              : ["/bin/sh", ["-c", "printf result >&3"]];
+          const watch = reads => {
+            const child = spawn(file, args, { stdio: ["ignore", "ignore", "inherit", "pipe"] });
             const seen = [];
-            let bytes = 0;
-            child.stdio[3].on("end", () => seen.push("end"));
-            child.on("exit", code => {
-              seen.push("exit " + code);
-              if (readsInExit) child.stdio[3].on("data", chunk => (bytes += chunk.length));
-            });
-            child.on("close", code => seen.push("close " + code, bytes + " bytes"));
+            if (reads) child.stdio[3].on("data", chunk => seen.push("data " + chunk));
+            child.on("exit", code => seen.push("exit " + code));
+            child.on("close", code => seen.push("close " + code, "pipe closed " + child.stdio[3].destroyed));
             return seen;
           };
           const unread = watch(false);
-          const readInExit = watch(true);
-          process.on("exit", () => console.log(JSON.stringify({ unread, readInExit })));
-        `);
-        expect(result).toEqual(
-          printed({
-            unread: ["exit 0", "end", "close 0", "0 bytes"],
-            readInExit: ["exit 0", "end", "close 0", "80000 bytes"],
-          }),
-        );
-      });
+          const read = watch(true);
+          process.on("exit", () => console.log(JSON.stringify({ unread, read, calls })));
+        `;
 
-      // The shape of a pipe transport: the parent writes to fd 3, reads fd 4 and ends the child.
-      it.skipIf(isWindows)("'close' comes after kill() for a child with a pipe in each direction", async () => {
-        const result = await run(/* js */ `
-          const { spawn } = require("node:child_process");
-          const child = spawn("/bin/sh", ["-c", "exec cat <&3 >&4"], {
-            stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"],
-          });
-          const [, , , toChild, fromChild] = child.stdio;
-          const seen = [];
-          fromChild.on("data", chunk => {
-            seen.push("data " + chunk);
-            child.kill();
-          });
-          child.on("exit", (code, signal) => seen.push("exit " + code + " " + signal));
-          child.on("close", (code, signal) => {
-            seen.push("close " + code + " " + signal, "pipes closed " + toChild.destroyed + " " + fromChild.destroyed);
-          });
-          toChild.write("ping");
-          process.on("exit", () => console.log(JSON.stringify(seen)));
-        `);
-        expect(result).toEqual(
-          printed(["data ping", "exit null SIGTERM", "close null SIGTERM", "pipes closed true true"]),
-        );
-      });
-
-      it("'close' of a fork() child comes after the pipe beside its channel has delivered", async () => {
-        using dir = tempDir("child-process-fork-extra-pipe", {
-          "child.js": `require("fs").writeSync(4, "result"); process.send("hi", () => process.disconnect());`,
+        // A fake clock replaces setImmediate and queueMicrotask (mock.timers of node:test, sinon), and a program
+        // can delete them. 'exit', and the 'close' of the pipe's socket that the child's 'close' waits for, do
+        // not pass through them.
+        it.each([
+          ["setImmediate replaced before node:child_process loads", "globalThis.setImmediate = fake;", ""],
+          ["setImmediate replaced after node:child_process loads", "", "globalThis.setImmediate = fake;"],
+          ["setImmediate deleted", "delete globalThis.setImmediate;", ""],
+          ["queueMicrotask replaced", "globalThis.queueMicrotask = fake;", ""],
+        ])("'exit' and 'close' come with %s", async (_, beforeLoad, afterLoad) => {
+          expect(await run(bothReaders(beforeLoad, afterLoad))).toEqual(
+            printed({
+              unread: ["exit 0", "close 0", "pipe closed true"],
+              read: ["data result", "exit 0", "close 0", "pipe closed true"],
+              calls: 0,
+            }),
+          );
         });
-        const result = await run(/* js */ `
-          const { fork } = require("node:child_process");
-          const child = fork(${JSON.stringify(path.join(String(dir), "child.js"))}, [], {
-            stdio: ["ignore", "ignore", "inherit", "ipc", "pipe"],
-          });
-          let got = "";
-          const order = [];
-          child.stdio[4].on("data", chunk => (got += chunk));
-          for (const event of ["message", "disconnect", "exit"]) child.on(event, () => order.push(event));
-          child.on("close", code => console.log(JSON.stringify({ got, order, code })));
-        `);
-        expect(result).toEqual(printed({ got: "result", order: ["message", "disconnect", "exit"], code: 0 }));
-      });
 
-      it("a spawn that fails emits 'close' once, after 'error'", async () => {
-        const result = await run(/* js */ `
-          const { spawn } = require("node:child_process");
-          const child = spawn("this-command-does-not-exist-50112", [], { stdio: ["ignore", "ignore", "inherit", "pipe"] });
-          const order = [];
-          child.on("error", err => order.push("error " + err.code));
-          child.on("exit", () => order.push("exit"));
-          child.on("close", () => order.push("close"));
-          process.on("exit", () => console.log(JSON.stringify(order)));
-        `);
-        expect(result).toEqual(printed(["error ENOENT", "close"]));
-      });
-
-      // Two children: one with a pipe that nobody reads, one with a 'data' listener on it. The line is printed
-      // when the process exits, so a lost event is a wrong line and not a timeout.
-      const bothReaders = (beforeLoad: string, afterLoad: string) => /* js */ `
-        let calls = 0;
-        const fake = () => void calls++;
-        ${beforeLoad}
-        const { spawn } = require("node:child_process");
-        ${afterLoad}
-        const [file, args] =
-          process.platform === "win32"
-            ? [process.execPath, ["-e", "require('fs').writeSync(3, 'result')"]]
-            : ["/bin/sh", ["-c", "printf result >&3"]];
-        const watch = reads => {
-          const child = spawn(file, args, { stdio: ["ignore", "ignore", "inherit", "pipe"] });
-          const seen = [];
-          if (reads) child.stdio[3].on("data", chunk => seen.push("data " + chunk));
-          child.on("exit", code => seen.push("exit " + code));
-          child.on("close", code => seen.push("close " + code, "pipe closed " + child.stdio[3].destroyed));
-          return seen;
-        };
-        const unread = watch(false);
-        const read = watch(true);
-        process.on("exit", () => console.log(JSON.stringify({ unread, read, calls })));
-      `;
-      const bothReadersResult = printed({
-        unread: ["exit 0", "close 0", "pipe closed true"],
-        read: ["data result", "exit 0", "close 0", "pipe closed true"],
-        calls: 0,
-      });
-
-      // A fake clock replaces setImmediate (mock.timers of node:test, sinon), and a program can delete it. The
-      // 'close' of the pipe's socket, which the child's 'close' waits for, does not pass through it.
-      it.each([
-        ["replaced before node:child_process loads", "globalThis.setImmediate = fake;", ""],
-        ["replaced after node:child_process loads", "", "globalThis.setImmediate = fake;"],
-        ["deleted", "delete globalThis.setImmediate;", ""],
-      ])("'exit' and 'close' come with setImmediate %s", async (_, beforeLoad, afterLoad) => {
-        expect(await run(bothReaders(beforeLoad, afterLoad))).toEqual(bothReadersResult);
-      });
-
-      // Without a pidfd (seccomp, Linux before 5.3) a thread waits for the child and reports its exit as a task,
-      // ahead of the poll that reads the pipe.
-      it.skipIf(!isLinux)("'exit' comes after the bytes of the pipe when a waiter thread reports it", async () => {
-        const env = { ...bunEnv, BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1" };
-        expect(await run(bothReaders("", ""), env)).toEqual(bothReadersResult);
-      });
-
-      // Bun.spawn calls onExit before it returns when it cannot watch the child (on macOS: a child that is gone
-      // already). The wrapper does the same once the child has written to fd 3.
-      it.skipIf(isWindows)("the pipe holds what the child wrote when Bun.spawn reports the exit", async () => {
-        using dir = tempDir("child-process-exit-in-spawn", {});
-        const marker = path.join(String(dir), "written");
-        const result = await run(/* js */ `
+        // Bun.spawn calls onExit before it returns when it cannot watch the child (on macOS: a child that is gone
+        // already). The wrapper does the same for the next spawn() once that child has written to fd 3.
+        const exitInSpawn = (marker: string) => /* js */ `
           const fs = require("node:fs");
           const realSpawn = Bun.spawn;
+          let exitsInSpawn = false;
           Bun.spawn = options => {
+            if (!exitsInSpawn) return realSpawn(options);
+            exitsInSpawn = false;
             const { onExit } = options;
             const handle = realSpawn({ ...options, onExit() {} });
             const deadline = Date.now() + 30_000;
@@ -1544,14 +1724,75 @@ describe("spawn()", () => {
             return handle;
           };
           const { spawn } = require("node:child_process");
-          const child = spawn("/bin/sh", ["-c", ${JSON.stringify(`printf result >&3; : > '${marker}'`)}], {
-            stdio: ["ignore", "ignore", "inherit", "pipe"],
-          });
-          let atExit;
-          child.on("exit", () => (atExit = String(child.stdio[3].read())));
-          child.on("close", () => console.log(JSON.stringify({ atExit, pipeClosed: child.stdio[3].destroyed })));
-        `);
-        expect(result).toEqual(printed({ atExit: "result", pipeClosed: true }));
+          const spawnWriter = bytes => {
+            exitsInSpawn = true;
+            return spawn("/bin/sh", ["-c", "head -c " + bytes + " /dev/zero >&3; : > '" + ${JSON.stringify(marker)} + "'"], {
+              stdio: ["ignore", "ignore", "inherit", "pipe"],
+            });
+          };
+        `;
+
+        it.skipIf(isWindows).each([
+          ["holds what the child wrote", `child.on("exit", () => (atExit = child.stdio[3].read()?.length));`],
+          [
+            "has given a reader what the child wrote",
+            `let bytes = 0;
+             child.stdio[3].on("data", chunk => (bytes += chunk.length));
+             child.on("exit", () => (atExit = bytes));`,
+          ],
+        ])("the pipe %s when Bun.spawn reports the exit", async (_, listen) => {
+          using dir = tempDir("child-process-exit-in-spawn", {});
+          const result = await run(/* js */ `
+            ${exitInSpawn(path.join(String(dir), "written"))}
+            const child = spawnWriter(6);
+            let atExit;
+            ${listen}
+            child.on("close", () => console.log(JSON.stringify({ atExit, pipeClosed: child.stdio[3].destroyed })));
+          `);
+          expect(result).toEqual(printed({ atExit: 6, pipeClosed: true }));
+        });
+
+        // The read of the pipe before 'exit' then runs while the server still parses what it received: the second
+        // request is in the loop's receive buffer, which the read of the pipe must leave alone. 100 KB fits the
+        // pipe on Linux, so the child does not block.
+        it.skipIf(!isLinux)(
+          "a spawn() in a request handler leaves the rest of the received requests intact",
+          async () => {
+            using dir = tempDir("child-process-exit-in-handler", {});
+            const result = await run(/* js */ `
+            ${exitInSpawn(path.join(String(dir), "written"))}
+            const server = Bun.serve({
+              port: 0,
+              fetch(req) {
+                const { pathname } = new URL(req.url);
+                if (pathname !== "/spawn") return new Response(pathname + " " + req.headers.get("x-pad").length);
+                const child = spawnWriter(100000);
+                let bytes = 0;
+                child.stdio[3].on("data", chunk => (bytes += chunk.length));
+                return new Promise(resolve => child.on("close", () => resolve(new Response("fd 3: " + bytes))));
+              },
+            });
+            const pad = Buffer.alloc(2000, "p").toString();
+            const socket = require("node:net").connect(server.port, "127.0.0.1", () => {
+              socket.write(
+                "GET /spawn HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n" +
+                  "GET /second HTTP/1.1\\r\\nHost: x\\r\\nX-Pad: " + pad + "\\r\\nConnection: close\\r\\n\\r\\n",
+              );
+            });
+            let response = "";
+            socket.on("data", chunk => (response += chunk));
+            socket.on("close", () => {
+              const bodies = response
+                .split("HTTP/1.1 ")
+                .filter(Boolean)
+                .map(one => one.slice(one.indexOf("\\r\\n\\r\\n") + 4));
+              console.log(JSON.stringify(bodies));
+              server.stop(true);
+            });
+          `);
+            expect(result).toEqual(printed(["fd 3: 100000", "/second 2000"]));
+          },
+        );
       });
     });
 

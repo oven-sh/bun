@@ -85,8 +85,6 @@ pub trait Transport {
     fn close(&self);
     fn pause_stream(&self) -> bool;
     fn resume_stream(&self) -> bool;
-    /// See [`NewSocketHandler::read_queued_data`].
-    fn read_queued_data(&self) {}
     fn shutdown_read(&self) {}
     fn flush(&self) {}
     fn set_timeout(&self, _seconds: c_uint) {}
@@ -368,12 +366,11 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
     }
 
     /// Hands the owner the data that is already queued for a socket that reads, before the event loop polls it. The end of the stream stays for the event loop.
+    /// Nothing on Windows, where the port completes a child's exit after the reads it has deferred.
     pub fn read_queued_data(&self) {
-        match self.socket {
-            #[cfg(not(windows))]
-            InternalSocket::Connected(s) => s.read_queued_data(),
-            InternalSocket::Transport(t) => t.get().read_queued_data(),
-            _ => {}
+        #[cfg(not(windows))]
+        if let InternalSocket::Connected(s) = self.socket {
+            s.read_queued_data();
         }
     }
 

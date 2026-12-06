@@ -371,8 +371,9 @@ void us_socket_read_now(struct us_socket_t *s) {
     us_internal_dispatch_ready_poll(&s->p, 0, hangup ? LIBUS_POLL_HANGUP : 0, LIBUS_SOCKET_READABLE);
 }
 
-/* A JS callback of another socket can call this while that socket's dispatch still reads the loop's
- * receive buffer, so the bytes go through a buffer of this call. */
+/* Runs outside the loop's dispatch, and can run under the dispatch of another socket (a callback of that
+ * socket spawns a child whose exit is known at once). So it does not poll, and the bytes go through a buffer
+ * of its own: that dispatch may still read the loop's receive buffer. */
 void us_socket_read_queued_data(struct us_socket_t *s) {
     enum { CHUNK_LENGTH = 65536 };
     char *buf = NULL;

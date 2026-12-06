@@ -3738,7 +3738,7 @@ pub(crate) fn has_pending_read(socket: SocketHandle<'_>) -> bool {
     }
 }
 
-/// node:child_process, before a child's 'exit': what the child wrote to a stdio pipe above stderr reaches the parent's stream first, as in Node.
+/// node:child_process, before a child's 'exit': what the child wrote to a stdio pipe above stderr reaches the parent's stream first.
 pub(crate) fn read_queued_data(_: &mut JsScope<'_>, socket: SocketHandle<'_>) {
     if let SocketHandle::Tcp(this) = socket
         && !this.flags.get().contains(Flags::IS_PAUSED)

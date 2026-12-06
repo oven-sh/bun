@@ -1188,7 +1188,25 @@ class ChildProcess extends EventEmitter {
     }
   }
 
-  #handleOnExit(exitCode, signalCode, err) {
+  // Node's loop runs a child's exit callback after the read callbacks of the same poll, and the ticks and
+  // microtasks of a read callback run before the next callback: https://github.com/libuv/libuv/blob/v1.51.0/src/unix/linux.c#L1557-L1566
+  // Without the read, 'exit' can come first. A parent that then pauses the pipe never sees it end, and 'close' never comes.
+  #readExtraPipesThenExit(exitCode, signalCode, err) {
+    const stdio = this.#stdioObject;
+    if (stdio) {
+      for (let i = 3; i < stdio.length; i++) {
+        const stream = stdio[i];
+        if (!isUnreadExtraPipe(stream)) continue;
+        const handle = stream._handle;
+        if (handle) (readQueuedData ??= $bindgen("socket_body.bind.ts", "readQueuedData"))(handle);
+      }
+    }
+    Promise.$resolve().$then(() => {
+      process.nextTick(() => this.#handleOnExit(exitCode, signalCode, err, stdio));
+    });
+  }
+
+  #handleOnExit(exitCode, signalCode, err, extraPipes?: (StdioStream | null | undefined)[]) {
     if (typeof signalCode === "string") {
       this.signalCode = signalCode;
     } else {
@@ -1247,11 +1265,6 @@ class ChildProcess extends EventEmitter {
       err.spawnargs = ArrayPrototypeSlice.$call(this.spawnargs, 1);
       this.emit("error", err);
     }
-
-    // Node's loop reports a child's exit after the reads of the same turn: https://github.com/libuv/libuv/blob/v1.51.0/src/unix/linux.c#L1557-L1566
-    const stdioOptions = this.#stdioOptions;
-    const extraPipes = stdioOptions.length > 3 && stdioOptions.includes("socket-fd", 3) ? this.#stdioObject : undefined;
-    if (extraPipes) readExtraPipes(extraPipes);
 
     this.emit("exit", this.exitCode, this.signalCode);
 
@@ -1359,8 +1372,14 @@ class ChildProcess extends EventEmitter {
             // fd in handle.stdio[i] is UnownedFd: we own it and
             // net.connect({fd}) -> usockets will close it on socket close.
             const fd = handle && handle.stdio[i];
-            if (fd == null) return null;
-            const socket = require("node:net").connect({ fd });
+            const net = require("node:net");
+            if (fd == null) {
+              // The spawn failed. Node has a socket here too, which closes.
+              const socket = new net.Socket();
+              socket.destroy();
+              return socket;
+            }
+            const socket = net.connect({ fd });
             // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L473-L483
             this.#closesNeeded++;
             socket.once("close", () => this.#maybeClose());
@@ -1447,8 +1466,12 @@ class ChildProcess extends EventEmitter {
     // double-closes it. Async path only: spawnSync never wraps extra fds in
     // net.Socket (no .stdio on Bun.spawnSync's result yet) and must keep
     // them OwnedFd so finalize_streams still closes them.
+    let hasExtraPipe = false;
     for (let i = 3; i < bunStdio.length; i++) {
-      if (bunStdio[i] === "pipe") bunStdio[i] = "socket-fd";
+      if (bunStdio[i] === "pipe") {
+        bunStdio[i] = "socket-fd";
+        hasExtraPipe = true;
+      }
     }
 
     const has_ipc = $isJSArray(stdio) && stdio.includes("ipc");
@@ -1517,7 +1540,9 @@ class ChildProcess extends EventEmitter {
           }
 
           process.nextTick(
-            (exitCode, signalCode, err) => this.#handleOnExit(exitCode, signalCode, err),
+            hasExtraPipe
+              ? (exitCode, signalCode, err) => this.#readExtraPipesThenExit(exitCode, signalCode, err)
+              : (exitCode, signalCode, err) => this.#handleOnExit(exitCode, signalCode, err),
             exitCode,
             signalCode,
             err,
@@ -1843,15 +1868,6 @@ function stopReadingSharedStdio(stdio) {
 
 function isUnreadExtraPipe(stream: StdioStream | null | undefined): stream is $Node.Socket {
   return !!stream && (stream as $Node.Socket).readable && !stream[kIsUsedAsStdio];
-}
-
-function readExtraPipes(stdio: (StdioStream | null | undefined)[]) {
-  for (let i = 3; i < stdio.length; i++) {
-    const stream = stdio[i];
-    if (!isUnreadExtraPipe(stream)) continue;
-    const handle = (stream as any)._handle;
-    if (handle) (readQueuedData ??= $bindgen("socket_body.bind.ts", "readQueuedData"))(handle);
-  }
 }
 
 // A pipe that nobody reads gets to its end, so that it closes: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L317-L332

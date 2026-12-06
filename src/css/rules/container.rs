@@ -254,7 +254,7 @@ impl<'bump> QueryCondition<'bump> for ContainerCondition<'bump> {
                 query.to_css(dest)?;
                 dest.write_char(b')')
             }
-            Self::Unknown(raw) => dest.write_bytes(raw),
+            Self::Unknown(raw) => css::serializer::serialize_source(raw, dest),
             _ => unreachable!(),
         }
     }

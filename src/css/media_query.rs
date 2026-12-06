@@ -793,7 +793,7 @@ impl<'bump> QueryCondition<'bump> for MediaCondition<'bump> {
         let Self::Unknown(raw) = self else {
             unreachable!()
         };
-        dest.write_bytes(raw)
+        css::serializer::serialize_source(raw, dest)
     }
 
     fn parse_feature(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {

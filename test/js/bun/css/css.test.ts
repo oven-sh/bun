@@ -102,15 +102,15 @@ describe("css tests", () => {
     // Adjacent `/` and `*` delim tokens must not be printed as `/*` or `*/`
     // when minifying, which would open/close a comment and swallow the rest of
     // the stylesheet.
-    minify_test(":root { --a: x / * y }\n.k { color: red }", ":root{--a:x/ *y}.k{color:red}");
-    minify_test(":root { --a: x * / y }\n.k { color: red }", ":root{--a:x* /y}.k{color:red}");
-    minify_test(":root { --a: x / * / * y }", ":root{--a:x/ * / *y}");
-    minify_test(".foo { unknown-prop: a / * b }", ".foo{unknown-prop:a/ *b}");
-    minify_test(":root { --a: f(x / * y) }", ":root{--a:f(x/ *y)}");
+    minify_test(":root { --a: x / * y }\n.k { color: red }", ":root{--a:x/ * y}.k{color:red}");
+    minify_test(":root { --a: x * / y }\n.k { color: red }", ":root{--a:x * /y}.k{color:red}");
+    minify_test(":root { --a: x / * / * y }", ":root{--a:x/ * / * y}");
+    minify_test(".foo { unknown-prop: a / * b }", ".foo{unknown-prop:a/ * b}");
+    minify_test(":root { --a: f(x / * y) }", ":root{--a:f(x/ * y)}");
     minify_test(":root { --a: x / *= y }", ":root{--a:x/ *= y}");
     // A lone `/` or `*` delim must still minify without extra whitespace.
     minify_test(":root { --a: 16 / 9 }", ":root{--a:16/9}");
-    minify_test(":root { --a: x * y }", ":root{--a:x*y}");
+    minify_test(":root { --a: x * y }", ":root{--a:x * y}");
     minify_test(":root { --a: x / / y }", ":root{--a:x//y}");
     // Non-minified output is unchanged.
     cssTest(":root { --a: x / * y }", ":root {\n  --a: x / * y;\n}\n");
@@ -8311,7 +8311,7 @@ describe("css tests", () => {
   }
 }`,
       `
-      @keyframes 👨‍👩‍👧‍👦 {
+      @keyframes \\1f468\\200d\\1f469\\200d\\1f467\\200d\\1f466  {
   0% {
     color: red;
   }
@@ -8446,12 +8446,12 @@ describe("whitespace in values kept as tokens", () => {
     [
       "@function --f(--x <length>) returns <length> { result: var(--x); }",
       "@function --f(--x <length>) returns <length> {\n  result: var(--x);\n}\n",
-      "@function --f(--x <length>)returns <length>{result: var(--x);}",
+      "@function --f(--x <length>) returns <length>{result: var(--x);}",
     ],
     [
       "@custom-variant dark (&:is(.dark *));",
       "@custom-variant dark (&:is(.dark *));\n",
-      "@custom-variant dark (&:is(.dark*));",
+      "@custom-variant dark (&:is(.dark *));",
     ],
     ["@apply outline-ring/50 a b;", "@apply outline-ring/50 a b;\n", "@apply outline-ring/50 a b;"],
   ])("%s", (source, normal, minified) => {
@@ -8527,6 +8527,42 @@ describe("numeric tokens that print as written", () => {
     minify_test(css, css);
   });
   minify_test("a{--v:5.0 .10}", "a{--v:5 .1}");
+});
+
+// https://github.com/parcel-bundler/lightningcss/issues/1286
+describe("a resolution kept as tokens prints the unit it was written with", () => {
+  // Chrome 80 to 112 read only `x` in -webkit-image-set().
+  const targets = { chrome: 80 << 16, edge: 80 << 16, firefox: 78 << 16, safari: 14 << 16, opera: 67 << 16 };
+  const as_written = (css: string, expected = css) =>
+    test(css, () => {
+      expect({
+        no_targets: cssInternals.minifyTest(css, ""),
+        old_targets: cssInternals.minifyTest(css, "", targets),
+      }).toEqual({ no_targets: expected, old_targets: expected });
+    });
+
+  as_written(
+    "a{cursor:-webkit-image-set(url(a.png) 1x,url(b.png) 2x) 5 8,text}",
+    "a{cursor:-webkit-image-set(url(a.png) 1x,url(b.png) 2x)5 8,text}",
+  );
+  as_written("a{content:-webkit-image-set(url(a.png) 1x,url(b.png) 2x)}");
+  as_written("a{list-style-image:image-set(url(a.png) 1x,url(b.png) 2x)}");
+  as_written("a{background:image-set(url(a.png) 1x,url(b.png) 2x),var(--c)}");
+  as_written(
+    "a{background-image:-webkit-image-set(var(--lo) 1x,var(--hi) 2x)}",
+    "a{background-image:-webkit-image-set(var(--lo)1x,var(--hi)2x)}",
+  );
+  as_written("a{--bg:image-set(url(a.png) 1x,url(b.png) 2x)}");
+  as_written("a{--r:2x;--k:2dppx;--u:2X;--p:96dpi;--q:1dpcm}");
+  as_written("@container style(--r:2x){a{color:red}}");
+  as_written('@property --x{syntax:"*";inherits:false;initial-value:2dppx}');
+  // Not one rule: it would print one unit for both.
+  as_written(".a{--r:2x}.b{--r:2dppx}");
+
+  test("a media query is read as a resolution and takes the unit the targets have", () => {
+    const css = "@media (min-resolution:2x){a{color:red}}";
+    expect(cssInternals.minifyTest(css, "", targets)).toBe("@media (min-resolution:2dppx){a{color:red}}");
+  });
 });
 
 describe("number serialization", () => {
@@ -9118,7 +9154,7 @@ describe("named colors in any letter case", () => {
     '@property --accent{syntax:"<color>";inherits:false;initial-value:White}',
     '@property --accent{syntax:"<color>";inherits:false;initial-value:#fff}',
   );
-  minify_test(".a{color:blac\u212A}", ".a{color:blac\u212A}");
+  minify_test(".a{color:blac\u212A}", ".a{color:blac\\212a }");
 });
 
 describe("rotate: 0deg is not none", () => {
@@ -10548,8 +10584,8 @@ describe("blanks that --minify drops from values kept as tokens", () => {
     ["width: calc(var(--x, 24px) / 2)", "width: calc(var(--x, 24px) / 2)", "width:calc(var(--x,24px)/2)"],
     ["--x: 2 * -1 / a", "--x: 2 * -1 / a", "--x:2*-1/a"],
     // `/*` would start a comment and `*=` is one token.
-    ["--x: x //**/* y", "--x: x / * y", "--x:x/ *y"],
-    ["--x: a * = b", "--x: a * = b", "--x:a* = b"],
+    ["--x: x //**/* y", "--x: x / * y", "--x:x/ * y"],
+    ["--x: a * = b", "--x: a * = b", "--x:a * = b"],
     // calc() needs the blanks around `+` and `-`.
     [
       "width: calc(var(--a) - var(--b) + (1px) * - 1)",
@@ -10815,7 +10851,7 @@ describe("color-scheme keywords in any letter case", () => {
     minify_test(`a{color-scheme:${value}}`, `a{color-scheme:${value}}`);
   });
   // U+212A KELVIN SIGN lowercases to "k" in Unicode. Only ASCII letters fold.
-  minify_test("a{color-scheme:dar\u212A}", "a{color-scheme:dar\u212A}");
+  minify_test("a{color-scheme:dar\u212A}", "a{color-scheme:dar\\212a }");
 
   prefix_test("a{color-scheme:DARK}", "a{--buncss-light: ;--buncss-dark:initial;color-scheme:dark;}", {
     chrome: 90 << 16,

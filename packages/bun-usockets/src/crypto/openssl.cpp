@@ -1168,7 +1168,8 @@ static void us_ssl_info_cb(const SSL *ssl, int type, int value) {
   (void)value;
   if (type != SSL_CB_HANDSHAKE_DONE) return;
   const SSL_CREDENTIAL *selected = SSL_get0_selected_credential(ssl);
-  X509 *leaf = selected ? us_ssl_credential_leaf(selected) : NULL;
+  if (!selected) return;
+  X509 *leaf = us_ssl_credential_leaf(selected);
   struct us_ssl_rare_t *rare = leaf ? us_ssl_rare_ensure((SSL *)ssl) : us_ssl_rare(ssl);
   if (!rare) return;
   if (leaf) X509_up_ref(leaf);

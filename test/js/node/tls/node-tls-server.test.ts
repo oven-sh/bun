@@ -4463,20 +4463,35 @@ describe("key/cert arrays", () => {
     });
 
     it("setKeyCert() refuses a context in which no certificate has a key", async () => {
-      let threw = false;
+      let thrown: string | undefined;
       function ALPNCallback(this: TLSSocket) {
         try {
           this.setKeyCert({ key: [mlDsa65.key], cert: [rsa.cert, ec.cert] });
-        } catch {
-          threw = true;
+        } catch (error) {
+          thrown = (error as Error).message;
         }
         return "a";
       }
       using server = await listen(createServer({ ...thirdRsa, ALPNCallback }, socket => socket.on("error", () => {})));
-      expect({ served: await served(server.port, { ALPNProtocols: ["a"] }), threw }).toEqual({
+      expect({ served: await served(server.port, { ALPNProtocols: ["a"] }), thrown }).toEqual({
         served: "agent3/1",
-        threw: true,
+        thrown: "SetKeyCert",
       });
+    });
+
+    it.skipIf(!process.versions.bun).each([
+      ["one identity", thirdRsa],
+      ["arrays", { key: [thirdRsa.key], cert: [thirdRsa.cert, ec.cert] }],
+    ])("a second setKeyCert() replaces every identity of the first: %s", async (_, second) => {
+      function ALPNCallback(this: TLSSocket) {
+        this.setKeyCert(arrays(rsa, ec, mlDsa65));
+        this.setKeyCert(second);
+        return "a";
+      }
+      using server = await listen(createServer({ ...both, ALPNCallback }, socket => socket.on("error", () => {})));
+      expect(await servedToEachKindOfClient(server.port, { ALPNProtocols: ["a"] })).toEqual(
+        each(refused, "agent3/1", "agent3/1"),
+      );
     });
 
     describe("getCertificate()", () => {

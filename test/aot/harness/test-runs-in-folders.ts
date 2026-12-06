@@ -1,5 +1,6 @@
 // For test-runs-in-folders-*.test.ts. Each folder two levels below parallel-test-runs/ is a project with test files: parallel-test-runs/<area>/<what it shows>/. It is copied out of the tree and run twice, by
-// `bun test` and by `bun test --aot`. What `bun test` prints is the specification: the lines that the tests print, how each test ends and the exit code must be equal.
+// `bun test` and by `bun test --aot`. What `bun test` prints is the specification: the lines that the tests print, each test file with how its tests end, the errors that the run names, what it counts at its end
+// and the exit code must be equal.
 // A project needs no expectation of its own. It prints what a wrong answer would change, or expects it in a test, which then fails in one run alone. A preload is named by a bunfig.toml in the folder.
 // The test files of a project end in _test, which `bun test` finds: scripts/runner.node.ts takes every name that holds ".test" for a test of the repository.
 // The packages of a project lie in a folder `installed`, which the copy has as `node_modules`: git ignores a folder of that name, and so does whatever carries this tree to another machine.
@@ -12,11 +13,12 @@
 // when they have ended. A compiled run has one answer, the one that `bun test` gives most often: it alone is run, and held to what the file says.
 // A file one-thread.txt in the folder says why plain Bun reads the files of the project on one thread: with threads, files complete in the order in which the threads finish.
 import { expect } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { existsSync, readFileSync, readdirSync, renameSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { test } from "../supported";
 import { slots } from "./commands";
+import { atLeastWhatTheRunnerGave, givenToThisFile } from "./default-timeout";
 import { run } from "./run";
 import { sharedSlot } from "./shared-slots";
 
@@ -38,6 +40,8 @@ const testFilesIn = (folder: string) =>
     .filter(path => /_test\.[cm]?[jt]sx?$/.test(path) && !path.split("/").includes("node_modules"))
     .sort()
     .map(path => "./" + path);
+
+const endsATest = (line: string) => /^\((pass|fail|skip|todo)\) /.test(line);
 
 const flagsOf = (folder: string) =>
   existsSync(join(folder, "flags.txt"))
@@ -68,7 +72,7 @@ function markOf(folder: string) {
 function saidOf(folder: string) {
   if (!existsSync(join(folder, "says.json"))) return undefined;
   const { printed, tests, exitCode } = JSON.parse(readFileSync(join(folder, "says.json"), "utf8"));
-  return { printed, tests, exitCode, lastWords: [] };
+  return { printed, tests, exitCode, lastWords: [], reported: [] };
 }
 
 function layPackages(folder: string) {
@@ -88,7 +92,39 @@ const wordsOfAll = process.env.AOT_TEST_RUN_WORDS ?? "";
 // CI runs three of these files at once, and each of their tests starts two runs, so that six runs stand beside one another for each processor. The files count their runs together.
 const runsUnderWay = join(dirname(bunExe()), "test-runs-under-way");
 
-async function outcomeOf(dir: string, words: string, ...flags: string[]) {
+// What a case asks for, and what it gets: ../supported raises the limit where Bun has assertions. Where the flag of the runner says the limit, the runner hands it on in TEST_CASE_TIMEOUT.
+const limitOfACase = 180_000;
+const limitThatACaseGets =
+  atLeastWhatTheRunnerGave(limitOfACase, isASAN || isDebug) ?? (givenToThisFile || undefined);
+// A run that has not ended half a minute before its case does is killed, and the case fails with what the run wrote up to there: a case that passes its own limit shows nothing of its runs, and
+// `bun test` ends no child of a case that ran beside others, so that the run would hold its slot until the file ends. The time counts from where the case began: a run waits for its slot, and the
+// run under under.txt starts when the other two have ended. `run` takes 0 for no limit, so a run that starts too late has a millisecond.
+const beforeTheCaseEnds = 30_000;
+const leftForARun = (caseBegan: number) =>
+  limitThatACaseGets === undefined
+    ? undefined
+    : Math.max(1, Math.round(limitThatACaseGets - beforeTheCaseEnds - (performance.now() - caseBegan)));
+// What `run` answers for a child that a signal ended: this much above the number of the signal. The limit ends a run with SIGKILL, which is 9.
+const endedBySignal = 128;
+
+// What each run wrote to stderr, for the message of a failure: the lines that differ do not say why a build stopped, where an error was thrown or what a sanitizer found.
+// Each line is set in, so that none of them reads as a line of the run that shows them.
+const stderrOf = new WeakMap<object, string>();
+function saidBy(runs: Record<string, object>) {
+  const kept = 8192;
+  return Object.entries(runs)
+    .map(([command, outcome]) => {
+      const stderr = (stderrOf.get(outcome) ?? "").trim();
+      const shown =
+        stderr.length <= 4 * kept
+          ? stderr
+          : `${stderr.slice(0, kept)}\n[${stderr.length - 2 * kept} characters are left out here]\n${stderr.slice(-kept)}`;
+      return `\`${command}\` wrote to stderr:\n${shown.replace(/^(?=.)/gm, "    ")}`;
+    })
+    .join("\n");
+}
+
+async function outcomeOf(dir: string, words: string, caseBegan: number, ...flags: string[]) {
   layPackages(dir);
   // As users run it: whoever runs this file may have switched the thread off that reads the texts.
   const oneThread = !flags.includes("--aot") && existsSync(join(dir, "one-thread.txt")) ? "1" : "0";
@@ -98,20 +134,44 @@ async function outcomeOf(dir: string, words: string, ...flags: string[]) {
     BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: oneThread,
     BUN_DEBUG_TEST_AOT_WORDS: words,
   };
-  const { stdout, stderr, exitCode } = await sharedSlot(runsUnderWay, slots, () =>
-    run([bunExe(), "test", ...flags, ...testFilesIn(dir)], dir, env),
-  );
-  return {
+  const files = testFilesIn(dir);
+  const { stdout, stderr, exitCode, limit, lasted } = await sharedSlot(runsUnderWay, slots, async () => {
+    const limit = leftForARun(caseBegan);
+    const started = performance.now();
+    const ended = await run([bunExe(), "test", ...flags, ...files], dir, env, limit);
+    return { ...ended, limit, lasted: performance.now() - started };
+  });
+  const lines = stderr.split("\n").filter(Boolean);
+  // The times differ from run to run, and each run has a folder of its own.
+  const steady = lines.map(line => line.replace(/ \[[\d.]+m?s\]$/, "").replaceAll(dir, "."));
+  // `bun test` names a test file above its tests, and with --rerun-each the run too: `a_test.mjs: (run #2)`.
+  const names = new Set(files.map(file => file.slice("./".length)));
+  const namesATestFile = (line: string) =>
+    names.has(/^(.+?):(?: \(run #\d+\))?$/.exec(line)?.[1].replaceAll("\\", "/") ?? "");
+  const outcome = {
     printed: stdout.split("\n").filter(line => line && !line.startsWith("bun test v")),
-    // The times differ from run to run.
-    tests: stderr
-      .split("\n")
-      .filter(line => /^\((pass|fail|skip|todo)\) /.test(line))
-      .map(line => line.replace(/ \[[\d.]+m?s\]$/, "")),
+    // Each test under the file that it is of: the tests of two files may have one title.
+    tests: steady.filter(line => endsATest(line) || namesATestFile(line)),
+    // The lines that name an error, as told() of ./commands reads the one of a program: a test may fail in both runs, and for another reason in each.
+    // A compiled run finds a mistake of syntax when it builds, and says where behind the message: ` (2:28)`.
+    errors: steady
+      .filter(line => /^(error|[A-Za-z]*Error)\b/.test(line))
+      .map(line => line.replace(/ \(\d+:\d+\)$/, "")),
+    // What a run counts at its end: the tests by how they ended, the errors between them, the calls of expect() and the test files.
+    counts: steady.filter(line =>
+      /^ \d+ (pass|fail|skip|todo|errors?|expect\(\) calls)$|^Ran \d+ tests? across \d+ files?\.$/.test(line),
+    ),
     exitCode,
-    // A run that dies says why here, and nowhere else.
-    lastWords: exitCode > 1 ? stderr.split("\n").filter(Boolean).slice(-12) : [],
+    // A run that dies says why here.
+    lastWords: exitCode > 1 ? lines.slice(-12) : [],
+    // The lines on which a sanitizer names a fault. Its report ends a run with 1, as a failed test does, unless it is told to abort.
+    reported: lines.filter(line => /^(==\d+==ERROR|SUMMARY): /.test(line)),
   };
+  const isKilledAtItsLimit = limit !== undefined && exitCode === endedBySignal + 9 && lasted >= limit;
+  const seconds = [lasted, beforeTheCaseEnds].map(milliseconds => Math.round(milliseconds / 1000));
+  const killed = `KILLED after ${seconds[0]} s, ${seconds[1]} s before the time limit of its case`;
+  stderrOf.set(outcome, isKilledAtItsLimit ? `${stderr}\n${killed}` : stderr);
+  return outcome;
 }
 
 /**
@@ -122,6 +182,7 @@ export function testRunsInFolders(part: number, parts: number) {
   const stretch = Math.ceil(projects.length / parts);
   for (const [area, project] of projects.slice((part - 1) * stretch, part * stretch)) {
     test(`${area}/${project}`, async () => {
+      const began = performance.now();
       // See the head of this file: such a folder stays behind where the tree is carried, and the project then runs without its packages.
       expect(literalPackagesIn(join(root, area, project)).slice(0, 3)).toEqual([]);
       // See the head of this file: the runner would run such a file where it lies, by itself and without the packages of its project, and here it would be no test file that is named in its order.
@@ -129,7 +190,14 @@ export function testRunsInFolders(part: number, parts: number) {
       const said = saidOf(join(root, area, project));
       if (said) {
         using dir = tempDir("aot-test-run-in-folder", join(root, area, project));
-        expect(await outcomeOf(String(dir), wordsOfAll, "--aot", ...flagsOf(join(root, area, project)))).toEqual(said);
+        const flags = flagsOf(join(root, area, project));
+        const compiled = await outcomeOf(String(dir), wordsOfAll, began, "--aot", ...flags);
+        // The file has the lines of the tests without the names of their files, and neither the errors nor the counts.
+        const { printed, tests, exitCode, lastWords, reported } = compiled;
+        expect(
+          { printed, tests: tests.filter(endsATest), exitCode, lastWords, reported },
+          saidBy({ "bun test --aot": compiled }),
+        ).toEqual(said);
         return;
       }
       // A folder for each run: a build leaves files beside what it reads.
@@ -137,24 +205,31 @@ export function testRunsInFolders(part: number, parts: number) {
       using compiledDir = tempDir("aot-test-run-in-folder", join(root, area, project));
       const flags = flagsOf(join(root, area, project));
       const [plain, compiled] = await Promise.all([
-        outcomeOf(String(plainDir), "", ...flags),
-        outcomeOf(String(compiledDir), wordsOfAll, "--aot", ...flags),
+        outcomeOf(String(plainDir), "", began, ...flags),
+        outcomeOf(String(compiledDir), wordsOfAll, began, "--aot", ...flags),
       ]);
+      const bothSaid = saidBy({ "bun test --aot": compiled, "bun test": plain });
+      // Two runs that a signal ends alike, or that hang alike up to their limit, would agree. So would two that end with the report of a sanitizer.
+      expect(plain.exitCode, bothSaid).toBeLessThan(endedBySignal);
+      expect({ plain: plain.reported, compiled: compiled.reported }, bothSaid).toEqual({ plain: [], compiled: [] });
       // Neither run is made again: where plain Bun has more than one answer the project fails, and what it races for is fixed in the project.
       const butForItsMark = markOf(join(root, area, project));
       // A run in which plain says nothing would pass for the wrong reason: it prints, or a test of it passes by what it expects.
-      expect(plain.printed.length + plain.tests.filter(line => line.startsWith("(pass) ")).length).toBeGreaterThan(0);
-      expect(plain.tests.length).toBeGreaterThan(0);
+      const ended = plain.tests.filter(endsATest);
+      const saysOfPlain = plain.printed.length + ended.filter(line => line.startsWith("(pass) ")).length;
+      expect(saysOfPlain, bothSaid).toBeGreaterThan(0);
+      expect(ended.length, bothSaid).toBeGreaterThan(0);
       if (butForItsMark) {
-        expect(butForItsMark(compiled)).toEqual(butForItsMark(plain));
+        expect(butForItsMark(compiled), bothSaid).toEqual(butForItsMark(plain));
         expect(compiled, "the two runs agree: todo.txt goes out").not.toEqual(plain);
         return;
       }
-      expect(compiled).toEqual(plain);
+      expect(compiled, bothSaid).toEqual(plain);
       if (!existsSync(join(root, area, project, "under.txt"))) return;
       using checkedDir = tempDir("aot-test-run-in-folder", join(root, area, project));
       const words = readFileSync(join(root, area, project, "under.txt"), "utf8").trim();
-      expect(await outcomeOf(String(checkedDir), words, "--aot", ...flags)).toEqual(plain);
-    }, 180_000);
+      const checked = await outcomeOf(String(checkedDir), words, began, "--aot", ...flags);
+      expect(checked, saidBy({ [`bun test --aot, under ${words}`]: checked, "bun test": plain })).toEqual(plain);
+    }, limitOfACase);
   }
 }

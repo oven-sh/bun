@@ -57,6 +57,7 @@ const _worker3 = new Worker(new URL("worker.ts", "/path/to/").href, {
   env: {
     envValue: "hello",
   },
+  trackUnmanagedFds: true,
 });
 
 export { _worker2, _worker3, nodeWorker as worker };

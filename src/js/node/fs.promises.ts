@@ -1597,7 +1597,10 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         // in flight).
         const fd = this[kFd];
         this[kFd] = -1;
-        (fd !== -1 ? close(this[kOwner]!.release()) : Promise.$resolve()).$then(this[kCloseResolve], this[kCloseReject]);
+        (fd !== -1 ? close(this[kOwner]!.release()) : Promise.$resolve()).$then(
+          this[kCloseResolve],
+          this[kCloseReject],
+        );
       }
     }
   }

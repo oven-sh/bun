@@ -538,7 +538,9 @@ impl FileHandleCollected {
         let code = bun_jsc::ErrorCode::ERR_INVALID_STATE;
         let path = bstr::BStr::new(&self.path);
         Err(if self.path.is_empty() {
-            global.err(code, format_args!("{MESSAGE}{}", self.fd)).throw()
+            global
+                .err(code, format_args!("{MESSAGE}{}", self.fd))
+                .throw()
         } else {
             global
                 .err(code, format_args!("{MESSAGE}{} ({path})", self.fd))

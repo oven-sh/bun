@@ -1,5 +1,5 @@
 // Instances of the host's classes that have no public constructor: what a server, a connection, a child process or a handler is given.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { SourceMap } from "node:module";
 import { join } from "node:path";
 import { createHistogram, monitorEventLoopDelay } from "node:perf_hooks";
@@ -204,6 +204,18 @@ const openImmediate: Open = () => {
 
 const openFileSystem: Open = realm => ({ value: bindingOf(realm, "native:Bindgen:node_fs_binding.bind.ts:binding"), close: noop });
 
+// It owns a descriptor of the scratch file, which close() takes back: collected with the descriptor, it throws where nothing catches it.
+const openFileHandleFd: Open = realm => {
+  const owner = bindingOf(realm, "native:Bindgen:node_fs_binding.bind.ts:adoptFileHandle")(openSync("native-contract-scratch.txt", "r"));
+  return {
+    value: owner,
+    close() {
+      const fd = owner.release();
+      if (fd !== -1) closeSync(fd);
+    },
+  };
+};
+
 function openWatcher(method: "watch" | "watchFile"): Open {
   return realm => {
     const binding = bindingOf(realm, "native:Bindgen:node_fs_binding.bind.ts:binding");
@@ -317,6 +329,7 @@ const openers: (Open & { className?: string })[] = [
   openTimeout,
   openImmediate,
   openFileSystem,
+  openFileHandleFd,
   openWatcher("watch"),
   openWatcher("watchFile"),
   openCompressor("native:Bindgen:node_zlib_binding.bind.ts:NativeZlib", 1, handle => handle.init(15, 6, 8, 0, new Uint32Array(2), noop, undefined)),

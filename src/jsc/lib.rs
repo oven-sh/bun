@@ -1178,15 +1178,15 @@ pub use self::saved_source_map as SavedSourceMap;
 // (`VirtualMachine`, `ModuleLoader`, `EventLoop`, `VirtualMachineInitOptions`)
 // are preserved.
 // ──────────────────────────────────────────────────────────────────────────
+mod unmanaged_fds;
 #[path = "VirtualMachine.rs"]
 pub mod virtual_machine;
 #[path = "VmHandle.rs"]
 pub mod vm_handle;
-mod unmanaged_fds;
+pub use self::unmanaged_fds::{UnmanagedFds, close_fd_of_script};
 pub use self::virtual_machine as VirtualMachine;
 pub use self::virtual_machine::InitOptions as VirtualMachineInitOptions;
 pub use self::vm_handle::{ConcurrentPoster, Posted, Ticket, VmBound, VmHandle};
-pub use self::unmanaged_fds::{UnmanagedFds, close_fd_of_script};
 
 #[path = "ModuleLoader.rs"]
 pub mod module_loader;

@@ -484,7 +484,12 @@ describe("the descriptor of a FileHandle", () => {
         );
       })();
     `);
-    expect(result).toEqual({ openAfterCollection: 0, reportedByCollection: 0, reports: ["ERR_INVALID_STATE"], count: 20 });
+    expect(result).toEqual({
+      openAfterCollection: 0,
+      reportedByCollection: 0,
+      reports: ["ERR_INVALID_STATE"],
+      count: 20,
+    });
   });
 
   it("is not closed again by the collection of a FileHandle that was closed", async () => {

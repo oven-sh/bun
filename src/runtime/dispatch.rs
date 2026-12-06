@@ -134,8 +134,8 @@ use crate::bake::dev_server::PendingReloadEvent as BakePendingReloadEvent;
 use crate::bake::dev_server::source_map_store::SourceMapStore;
 
 use crate::node::memory_pressure::MemoryPressureTask;
-use crate::node::node_fs_stat_watcher::StatWatcherScheduler;
 use crate::node::node_fs_binding::FileHandleCollected;
+use crate::node::node_fs_stat_watcher::StatWatcherScheduler;
 use crate::node::node_fs_watcher::FSWatchTask;
 
 use crate::dns_jsc::Resolver as DNSResolver;

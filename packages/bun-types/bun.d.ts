@@ -720,6 +720,9 @@ declare module "bun" {
      * The `Worker` of `node:worker_threads` has the same option. There the default is `true`,
      * and a worker that a tracking worker creates always tracks.
      *
+     * This option does not change what happens to a `FileHandle` from `fs.promises.open()`.
+     * Bun always closes it when the worker exits.
+     *
      * @default false
      */
     trackUnmanagedFds?: boolean | undefined;

@@ -1331,22 +1331,28 @@ impl Chunk<'_> {
         }
     }
 
-    /// `path` is printed as a JavaScript or JSON string, or as a URL, which is what a browser makes of a string too.
+    /// `path` is printed as a JavaScript, JSON or CSS string, or as a URL, which is what a browser makes of a string too.
     fn escape_reference(
         &self,
         path: Path,
         style: ReferencePathStyle,
         graph: &LinkerGraph<'_>,
     ) -> Path {
-        if !strings::contains_char(&path, b'\\') {
-            return path;
+        let mut path = path;
+        if strings::contains_char(&path, b'\\') {
+            let is_url = style != ReferencePathStyle::Metafile
+                && (!self.content.is_javascript()
+                    || graph.ast.items_target()[self.entry_point.source_index() as usize]
+                        == bun_ast::Target::Browser);
+            let backslash: &[u8] = if is_url { b"%5C" } else { b"\\u005C" };
+            path = Path::from(&strings::replace_owned(&path, b"\\", backslash));
         }
-        let is_url = style != ReferencePathStyle::Metafile
-            && (!self.content.is_javascript()
-                || graph.ast.items_target()[self.entry_point.source_index() as usize]
-                    == bun_ast::Target::Browser);
-        let backslash: &[u8] = if is_url { b"%5C" } else { b"\\u005C" };
-        Path::from(&strings::replace_owned(&path, b"\\", backslash))
+        if style != ReferencePathStyle::Metafile && matches!(self.content, Content::Css(_)) {
+            let mut escaped = Vec::with_capacity(path.len());
+            let _ = bun_css::serializer::serialize_string_contents(&path, &mut escaped);
+            path = Path::from(&escaped);
+        }
+        path
     }
 
     /// Fills `order` with the indices of `imports_from_other_chunks`, in the order to import them.

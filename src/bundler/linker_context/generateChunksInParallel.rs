@@ -110,7 +110,8 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
 
     for chunk in chunks.iter_mut() {
         if let crate::chunk::Content::Css(css) = &mut chunk.content {
-            nest_external_imports(c, log, &mut css.imports_in_chunk_in_order);
+            let targets = c.css_targets(chunk.entry_point.source_index());
+            nest_external_imports(c, &targets, log, &mut css.imports_in_chunk_in_order);
         }
     }
 

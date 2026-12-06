@@ -2612,7 +2612,9 @@ impl<'a> Transpiler<'a> {
             }
         };
 
+        let targets = self.options.css_targets();
         let mut opts = bun_css::ParserOptions::default(Some(self.log()));
+        opts.flags |= targets.parser_flags();
         const CSS_MODULE_SUFFIX: &[u8] = b".module.css";
         let enable_css_modules = file_path_text.len() > CSS_MODULE_SUFFIX.len()
             && strings::eql_comptime(
@@ -2626,11 +2628,13 @@ impl<'a> Transpiler<'a> {
 
         let alloc = self.arena;
 
+        // Nothing resolves these, so each URL prints as written.
+        let mut import_records = Vec::new();
         let (mut sheet, extra) = match bun_css::StyleSheet::<bun_css::DefaultAtRule>::parse(
             alloc,
             &contents,
             opts,
-            None,
+            Some(&mut import_records),
             bun_ast::Index::source(0u32),
         ) {
             Ok(v) => v,
@@ -2647,7 +2651,11 @@ impl<'a> Transpiler<'a> {
                 return None;
             }
         };
-        if let Err(e) = sheet.minify(alloc, &bun_css::MinifyOptions::default(), &extra) {
+        let minify_options = bun_css::MinifyOptions {
+            targets,
+            ..Default::default()
+        };
+        if let Err(e) = sheet.minify(alloc, &minify_options, &extra) {
             self.log().add_error_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
@@ -2663,11 +2671,13 @@ impl<'a> Transpiler<'a> {
         let result = match sheet.to_css(
             alloc,
             &bun_css::PrinterOptions {
-                targets: bun_css::Targets::for_bundler_target(self.options.target),
+                targets,
                 minify: self.options.minify_whitespace,
                 ..bun_css::PrinterOptions::default()
             },
-            None,
+            Some(bun_css::ImportInfo::init_outside_of_bundler(
+                &import_records,
+            )),
             None,
             &symbols,
         ) {

@@ -54,6 +54,20 @@ pub struct Conditions {
     pub style: crate::package_json::ConditionsMap,
 }
 
+impl Conditions {
+    pub(crate) fn for_kind(
+        &self,
+        kind: bun_ast::ImportKind,
+    ) -> &crate::package_json::ConditionsMap {
+        use bun_ast::ImportKind;
+        match kind {
+            ImportKind::Require | ImportKind::RequireResolve => &self.require,
+            ImportKind::At | ImportKind::AtConditional | ImportKind::Composes => &self.style,
+            _ => &self.import,
+        }
+    }
+}
+
 /// `Copy` tag selecting one of the extension-order lists owned by
 /// [`BundleOptions`]. Replaces the previous `*const [Box<[u8]>]`
 /// self-reference (`Resolver.extension_order` pointing into

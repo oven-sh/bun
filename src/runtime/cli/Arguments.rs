@@ -18,8 +18,8 @@ use bun_jsc::RegularExpression;
 use bun_jsc::regular_expression::Flags as RegexFlags;
 use bun_options_types::code_coverage_options::Reporters as CoverageReporters;
 use bun_options_types::context::{
-    CONSOLE_DEPTH, Debugger, DebuggerEnable, HotReload, MacroOptions, SILENT, Shard,
-    TestEnvironment, TestGlobals,
+    BundlerOptions, CONSOLE_DEPTH, Debugger, DebuggerEnable, HotReload, MacroOptions, SILENT,
+    Shard, TestEnvironment, TestGlobals,
 };
 use bun_options_types::schema::api;
 use bun_paths::portable::from_portable_rooted;
@@ -871,6 +871,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         ),
         parse_param!(
             "--css-chunking                   Chunk CSS files together to reduce duplicated CSS loaded in a browser. Only has an effect when multiple entrypoints import CSS"
+        ),
+        parse_param!(
+            "--css-target <STR>...            The oldest browsers to compile CSS for, like \"chrome120,safari17\". \"esnext\" compiles nothing away"
         ),
         parse_param!("--conditions <STR>...            Pass custom conditions to resolve"),
         parse_param!(
@@ -2479,6 +2482,23 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     }
 }
 
+/// Exits when a value of `--css-target` is not valid.
+pub(crate) fn css_target(options: &BundlerOptions) -> Option<bun_css::Browsers> {
+    let mut browsers = None;
+    for value in &options.css_target {
+        let browsers: &mut bun_css::Browsers = browsers.get_or_insert_default();
+        if let Err(target) = browsers.add_targets(value) {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: Invalid --css-target {}. {}",
+                bun_core::fmt::quote(target),
+                bun_css::targets::EXPECTED_TARGET
+            );
+            Global::exit(1);
+        }
+    }
+    browsers
+}
+
 /// Cold path: `bun build` option-group parsing — bundler flags, `--app` (Bake),
 /// `--compile` / `CompileTarget`, sourcemap / format / minify, Windows executable
 /// metadata, etc. Split out of [`parse`] for the same reason as
@@ -2619,6 +2639,7 @@ fn parse_build_command_options(
     ctx.bundler_options.keep_names = args.flag(b"--keep-names");
 
     ctx.bundler_options.css_chunking = args.flag(b"--css-chunking");
+    ctx.bundler_options.css_target = slice_to_owned(args.options(b"--css-target"));
 
     ctx.bundler_options.emit_dce_annotations =
         args.flag(b"--emit-dce-annotations") || !ctx.bundler_options.minify_whitespace;

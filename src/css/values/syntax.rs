@@ -216,11 +216,8 @@ impl<'bump> SyntaxString<'bump> {
             }
         }
 
-        Ok(ParsedComponent::TokenList(TokenList::parse(
-            input,
-            &ParserOptions::default(None),
-            0,
-        )?))
+        TokenList::parse_custom_property_value(input, &ParserOptions::default(None))
+            .map(ParsedComponent::TokenList)
     }
 }
 

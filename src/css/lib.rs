@@ -40,9 +40,6 @@ pub mod prefixes;
 #[path = "targets.rs"]
 pub mod targets;
 
-#[path = "crate_error.rs"]
-pub mod crate_error;
-pub use crate_error::{Error as CrateError, Result as CrateResult};
 #[path = "css_modules.rs"]
 pub mod css_modules;
 #[path = "error.rs"]
@@ -347,6 +344,20 @@ pub enum Token<'bump> {
 
 impl core::fmt::Display for Token<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // A message shows `é`, which a style sheet gets as `\e9 `.
+        let (before, text, after) = match *self {
+            Token::Ident(text) => ("", text, ""),
+            Token::AtKeyword(text) => ("@", text, ""),
+            Token::UnrestrictedHash(text) | Token::IdHash(text) => ("#", text, ""),
+            Token::Function(text) => ("", text, "("),
+            Token::QuotedString(text) => ("\"", text, "\""),
+            Token::BadString(text) => ("\"", text, ""),
+            Token::UnquotedUrl(text) => ("url(", text, ")"),
+            _ => ("", &b""[..], ""),
+        };
+        if !text.is_ascii() && !text.iter().any(u8::is_ascii_control) {
+            return write!(f, "{before}{}{after}", bstr::BStr::new(text));
+        }
         self.to_css_generic(&mut bun_io::FmtAdapter::new(f))
             .map_err(|_| core::fmt::Error)
     }

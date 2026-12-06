@@ -1,13 +1,13 @@
 .surrogate-test {
-  content: "𝌆";
+  content: "\1d306";
   content: "uD800";
   content: "au0301u0302u0303";
   content: "Hellou202Eu0301World";
 }
-.ሴ {
+.\1234  {
   color: red;
 }
-.test​test {
+.test\200btest {
   color: #00f;
 }
 .rtl-test {
@@ -18,22 +18,22 @@
   content: "U00110000";
 }
 .control-chars {
-  content: "�";
-  content: "\1 ";
+  content: "\fffd";
+  content: "\1";
   content: "1";
-  font-family: "\f ont";
+  font-family: \font;
 }
 .whitespace-test {
-  margin: 1px　2px　3px　4px;
-  padding: 1px␣2px␣3px␣4px;
+  margin: 1px\3000 2px\3000 3px\3000 4px;
+  padding: 1px\2423 2px\2423 3px\2423 4px;
 }
 :root {
   --combining-mark: "nu0303";
   --rtl-value: "u202Evalueu202C";
 }
 .variation-test {
-  content: "⌘︎";
-  content: "☺︎";
+  content: "\2318\fe0e";
+  content: "\263a\fe0e";
 }
 .bidi-test {
   content: "Hello u202B Arabic text u202C World";

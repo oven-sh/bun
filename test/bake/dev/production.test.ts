@@ -460,6 +460,34 @@ export default function () {
     expect(exitCode).toBe(1);
   });
 
+  test.concurrent("--css-target applies", async () => {
+    using dir = tempDir("bake-production-css-target", {
+      "server.ts": `
+        export function render() { return new Response("ok"); }
+        export function prerender() { return { files: { "/index.html": "ok" } }; }
+      `,
+      "routes/index.ts": `import "../a.css"; export default () => new Response("ok");`,
+      "a.css": `.a { .b { color: lab(50% 20 30) } }`,
+      "app.ts": `
+        const fsr = { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" };
+        export default { app: { framework: { fileSystemRouterTypes: [fsr] } } };
+      `,
+    });
+    const build = (target: string) =>
+      Bun.$`${bunExe()} build --app ./app.ts --css-target=${target}`.cwd(String(dir)).env(bunEnv).quiet().throws(false);
+
+    const invalid = await build("netscape4");
+    expect(invalid.stderr.toString()).toContain('Invalid --css-target "netscape4"');
+    expect(invalid.exitCode).toBe(1);
+
+    const { exitCode } = await build("chrome90");
+    const sheets = [...new Bun.Glob("dist/**/*.css").scanSync({ cwd: String(dir), absolute: true })];
+    expect(await Promise.all(sheets.map(sheet => Bun.file(sheet).text()))).toEqual([
+      ".a .b{color:#a16945;color:lab(50% 20 30)}\n",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
   test('a framework entry point that a "browser" map disables is reported', async () => {
     using dir = tempDir("bake-production-disabled-entry", {
       "package.json": JSON.stringify({ name: "app", browser: { "./client.ts": false } }),

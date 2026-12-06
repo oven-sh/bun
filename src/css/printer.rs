@@ -138,10 +138,9 @@ pub struct Printer<'a> {
     pub(crate) nesting_expansions: u32,
     /// In the `<scope-end>` or the block of an `@scope` rule.
     pub(crate) in_scope_rule: bool,
+    pub(crate) in_unknown_rule: bool,
     /// Running total of bytes emitted by duplicate vendor-prefix passes. A rule
-    /// whose selector list carries more than one vendor prefix (e.g. a list
-    /// mixing `:-webkit-autofill` with an unprefixed pseudo-class, or a single
-    /// pseudo downleveled to several prefixes) is serialized once per prefix,
+    /// whose selectors need a vendor prefix is serialized once per prefix,
     /// and every pass after the first re-serializes the rule's whole body —
     /// declarations, nested rules, and everything under them. Nesting such
     /// rules repeats that body once per prefix at every level, so the output
@@ -253,6 +252,7 @@ impl<'a> Printer<'a> {
             css_module: None,
             nesting_expansions: 0,
             in_scope_rule: false,
+            in_unknown_rule: false,
             prefix_expansion_bytes: 0,
             error_kind: None,
         }

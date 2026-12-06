@@ -127,6 +127,12 @@ impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
             && self.dark.is_empty())
     }
 
+    /// Whether a value with the prefixes `new` can stand for another one with the prefixes `held`.
+    pub(crate) fn overrides(&self, new: css::VendorPrefix, held: css::VendorPrefix) -> bool {
+        new.contains(held)
+            || ((new & held).contains(css::VendorPrefix::NONE) && self.targets.browsers.is_some())
+    }
+
     pub(crate) fn should_compile_logical(&self, feature: css::compat::Feature) -> bool {
         // Don't convert logical properties in style attributes because
         // our fallbacks rely on extra rules to define --ltr and --rtl.
@@ -293,9 +299,16 @@ impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
     ) {
         let mut selectors = selectors.deep_clone();
         for selector in selectors.v.slice_mut() {
-            selector.append(css::Component::NonTsPseudoClass(css::PseudoClass::Dir {
-                direction: dir,
-            }));
+            selector.append(
+                if self
+                    .targets
+                    .is_compatible(css::compat::Feature::DirSelector)
+                {
+                    css::Component::NonTsPseudoClass(css::PseudoClass::Dir { direction: dir })
+                } else {
+                    css::selector::downlevel_dir(dir, &self.targets)
+                },
+            );
         }
 
         dest.push(self.staged_rule(Some(selectors), decls, loc));

@@ -177,9 +177,6 @@
     "thread spawn": 1,
     "unsafe impl Send": [
       "Template"
-    ],
-    "unsafe impl Sync": [
-      "Template"
     ]
   },
   "src/runtime/shell/builtin/cp.rs": {

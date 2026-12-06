@@ -63,12 +63,21 @@ pub enum Problem {
     MultiDisk,
     #[error("is encrypted")]
     Encrypted,
+    #[error("uses another encryption method than ZipCrypto or that of WinZip")]
+    UnknownEncryption,
     #[error("is patch data")]
     PatchData,
     #[error("has a size that was cut to 32 bits")]
     CutSize,
     #[error("uses compression method {0}")]
     UnknownMethod(u16),
+
+    #[error("is encrypted")]
+    MissingPassword,
+    #[error("has another password")]
+    WrongPassword,
+    #[error("has a path in another encoding")]
+    OtherEncoding,
 
     #[error("inflates beyond its declared size of {0} bytes")]
     InflatesBeyond(u64),
@@ -80,6 +89,10 @@ pub enum Problem {
     Truncated { produced: u64, expected: u64 },
     #[error("failed CRC-32 verification")]
     WrongCrc32,
+    #[error("failed authentication")]
+    WrongAuthenticationCode,
+    #[error("is damaged, or has another password")]
+    DamagedOrWrongPassword,
     #[error("failed to inflate: {0}")]
     Inflate(bun_zlib::Error),
     #[error("failed to decompress: {0}")]
@@ -111,11 +124,14 @@ pub enum Problem {
     Alloc(#[from] AllocError),
 }
 
-/// One for each `ERR_ZIP_*` code that the format itself can cause.
+/// One for each error code that the format itself can cause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     InvalidArchive,
     UnsupportedFeature,
+    MissingPassword,
+    InvalidPassword,
+    InvalidEncodedData,
     CorruptEntry,
     EntryTooLarge,
     ArchiveTooLarge,
@@ -154,14 +170,20 @@ impl Problem {
             | Self::EndInComment => Kind::InvalidArchive,
             Self::MultiDisk
             | Self::Encrypted
+            | Self::UnknownEncryption
             | Self::PatchData
             | Self::CutSize
             | Self::UnknownMethod(_) => Kind::UnsupportedFeature,
+            Self::MissingPassword => Kind::MissingPassword,
+            Self::WrongPassword => Kind::InvalidPassword,
+            Self::OtherEncoding => Kind::InvalidEncodedData,
             Self::InflatesBeyond(_)
             | Self::DecompressesBeyond(_)
             | Self::WrongSize { .. }
             | Self::Truncated { .. }
             | Self::WrongCrc32
+            | Self::WrongAuthenticationCode
+            | Self::DamagedOrWrongPassword
             | Self::Inflate(_)
             | Self::Decompress(_)
             | Self::IncompleteStream
@@ -191,7 +213,10 @@ impl Problem {
                     | Self::SharedPath
             ),
             Kind::UnsupportedFeature => self != Self::MultiDisk,
-            Kind::CorruptEntry => true,
+            Kind::MissingPassword
+            | Kind::InvalidPassword
+            | Kind::InvalidEncodedData
+            | Kind::CorruptEntry => true,
             Kind::EntryTooLarge | Kind::ArchiveTooLarge | Kind::OutOfMemory => false,
         }
     }

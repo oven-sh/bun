@@ -6,10 +6,10 @@ use bun_core::S;
 
 use crate::format::{
     CentralRecord, DOS_DIRECTORY, DOS_READ_ONLY, DOS_VOLUME_LABEL, EMPTY_STREAM_LEN, Field,
-    LocalRecord, host, take_bytes,
+    LocalRecord, flag, host, method, take_bytes,
 };
 use crate::time::{self, DosTime, Modified};
-use crate::{Problem, extra, text};
+use crate::{Encryption, Problem, extra, text};
 
 /// What to make of an entry in a file system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,8 @@ pub struct Header<'a> {
     pub(crate) name: &'a [u8],
     pub(crate) extra: &'a [u8],
     pub(crate) comment: &'a [u8],
+    /// See [`Archive::decode_names`](crate::Archive::decode_names).
+    pub(crate) decoded_name: Option<&'a [u8]>,
 }
 
 impl<'a> Header<'a> {
@@ -44,6 +46,7 @@ impl<'a> Header<'a> {
             name: take(record.name_len)?,
             extra: take(record.extra_len)?,
             comment: take(record.comment_len)?,
+            decoded_name: None,
         })
     }
 
@@ -76,9 +79,18 @@ impl<'a> Header<'a> {
         extra::unicode_paths(self.extra, self.name).next()
     }
 
+    fn unicode_name(&self) -> Option<&'a [u8]> {
+        self.decoded_name.or_else(|| self.unicode_path())
+    }
+
+    /// Whether `path`, which is its name or its target, is one for a [`Decode`](crate::Decode)
+    pub fn lacks_encoding_of(&self, path: &[u8]) -> bool {
+        text::lacks_encoding(path, self.record.flags)
+    }
+
     /// UTF-8, and otherwise whatever the archive says: it need not be a path, let alone a harmless one.
     pub fn name(&self) -> Result<Cow<'a, [u8]>, Problem> {
-        match self.unicode_path() {
+        match self.unicode_name() {
             Some(path) => Ok(path.into()),
             None => text::decode_name(self.name),
         }
@@ -164,16 +176,27 @@ impl<'a> Header<'a> {
     }
 
     fn names_file(&self) -> bool {
-        let last = text::last_part(self.unicode_path().unwrap_or(self.name));
+        let last = text::last_part(self.unicode_name().unwrap_or(self.name));
         !matches!(last, b"" | b"." | b"..")
+    }
+
+    fn added_by_encryption(&self) -> u64 {
+        let encryption = match (self.flags() & flag::ANY_ENCRYPTION, self.method()) {
+            (flag::ENCRYPTED, method::AES) => extra::aes(self.extra).map(|it| it.0),
+            (flag::ENCRYPTED, _) => Some(Encryption::Traditional { check: [0; 2] }),
+            _ => None,
+        };
+        encryption.map_or(0, |it| (it.header_len() + it.code_len()) as u64)
     }
 
     pub(crate) fn has_contents_without_file(&self, size: u64, compressed_size: u64) -> bool {
         let has_slash = self.name.last() == Some(&b'/');
-        let nothing = match has_slash {
-            // It would take another entry to be seen.
-            true => LocalRecord::LEN as u64,
-            false => EMPTY_STREAM_LEN,
+        let is_nothing = || match (has_slash, self.added_by_encryption()) {
+            // It would take another entry to be seen. yeka/zip encrypts what DEFLATE makes of nothing.
+            (true, added) => {
+                compressed_size <= (added + EMPTY_STREAM_LEN).max(LocalRecord::LEN as u64)
+            }
+            (false, added) => compressed_size <= EMPTY_STREAM_LEN || compressed_size == added,
         };
         let is_marked = self.is_marked_as_directory(
             DOS_DIRECTORY | DOS_VOLUME_LABEL,
@@ -181,7 +204,7 @@ impl<'a> Header<'a> {
         );
         let has_contents = match compressed_size {
             0 => size != 0 && !has_slash,
-            _ => size != 0 || self.record.crc32 != 0 || compressed_size > nothing,
+            _ => size != 0 || self.record.crc32 != 0 || !is_nothing(),
         };
         has_contents && (has_slash || !self.names_file() || is_marked || self.is_file_to_some(size))
     }
@@ -196,7 +219,7 @@ impl<'a> Header<'a> {
     }
 
     pub(crate) fn kind(&self, size: u64) -> EntryKind {
-        let name = self.unicode_path().unwrap_or(self.name);
+        let name = self.unicode_name().unwrap_or(self.name);
         let is_marked = self.is_marked_as_directory(DOS_DIRECTORY, self.has_misplaced_mode());
         let has_backslash =
             || name.ends_with(b"\\") && text::parts(name).last() == Some((b"", None));

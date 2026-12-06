@@ -89,7 +89,7 @@ mod gated_shims {
     // Re-export the prelude payload types `AtRulePrelude` carries so the
     // rule-parser impl bodies type-check against the same structs `CssRule`
     // stores.
-    pub use crate::rules::container::{ContainerCondition, ContainerName};
+    pub use crate::rules::container::ContainerQuery;
     pub use crate::rules::keyframes::KeyframesName;
     pub use crate::rules::page::PageSelector;
 
@@ -841,8 +841,8 @@ impl<'bump> CustomAtRuleParser<'bump> for BundlerAtRuleParser<'bump> {
 
 // ───────────────────────────── AtRulePrelude ─────────────────────────────
 //
-// The leaf-module payload types (KeyframesName, PageSelector, ContainerName,
-// ContainerCondition) are re-exported from `rules/` via `gated_shims` above.
+// The leaf-module payload types (KeyframesName, PageSelector, ContainerQuery)
+// are re-exported from `rules/` via `gated_shims` above.
 
 pub enum AtRulePrelude<'bump, T> {
     FontFace,
@@ -877,10 +877,7 @@ pub enum AtRulePrelude<'bump, T> {
     Page(Vec<PageSelector<'bump>>),
     MozDocument,
     Layer(SmallList<LayerName<'bump>, 1>),
-    Container {
-        name: Option<ContainerName<'bump>>,
-        condition: Option<ContainerCondition<'bump>>,
-    },
+    Container(Vec<ContainerQuery<'bump>>),
     StartingStyle,
     Nest(SelectorList<'bump>),
     Scope {
@@ -901,7 +898,7 @@ impl<T> AtRulePrelude<'_, T> {
             self,
             AtRulePrelude::Media(_)
                 | AtRulePrelude::Supports(_)
-                | AtRulePrelude::Container { .. }
+                | AtRulePrelude::Container(_)
                 | AtRulePrelude::MozDocument
                 | AtRulePrelude::Layer(_)
                 | AtRulePrelude::StartingStyle
@@ -1533,11 +1530,11 @@ mod rule_parsers {
                         let keyframes_name =
                             input.try_parse(css_rules::keyframes::KeyframesName::parse)?;
                         if input.flags.css_modules()
-                            && let KeyframesName::Ident(ident) = &keyframes_name
+                            && let Some(local_name) = keyframes_name.as_ident()
                         {
                             // The symbol exports the name. The printer hashes it as the linker does.
                             input.add_symbol_for_name(
-                                ident.v,
+                                local_name,
                                 CssRefTag::empty(),
                                 bun_ast::Loc {
                                     start: i32::try_from(position).expect("int cast"),
@@ -1592,16 +1589,7 @@ mod rule_parsers {
                         break 'brk AtRulePrelude::Layer(names);
                     },
                     b"container" => {
-                        let container_name: Option<ContainerName> =
-                            input.try_parse(css_rules::container::ContainerName::parse).ok();
-                        // `@container sidebar {}`: the query is optional after a name.
-                        let condition: Option<ContainerCondition> =
-                            if container_name.is_some() && input.is_exhausted() {
-                                None
-                            } else {
-                                Some(css_rules::container::ContainerCondition::parse(input)?)
-                            };
-                        break 'brk AtRulePrelude::Container { name: container_name, condition };
+                        break 'brk AtRulePrelude::Container(input.parse_comma_separated(ContainerQuery::parse)?);
                     },
                     b"starting-style" => break 'brk AtRulePrelude::StartingStyle,
                     b"scope" => {
@@ -1728,13 +1716,12 @@ mod rule_parsers {
                         }));
                     Ok(())
                 }
-                AtRulePrelude::Container { name, condition } => {
+                AtRulePrelude::Container(queries) => {
                     let rules = this.parse_style_block(input)?;
                     this.rules
                         .v
                         .push(CssRule::Container(css_rules::container::ContainerRule {
-                            name,
-                            condition,
+                            queries,
                             rules,
                             loc,
                         }));

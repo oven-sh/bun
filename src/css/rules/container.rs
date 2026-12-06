@@ -326,12 +326,54 @@ impl<'bump> ContainerCondition<'bump> {
     }
 }
 
-/// A [@container](https://drafts.csswg.org/css-contain-3/#container-rule) rule.
+/// One of the alternatives in the prelude of a `@container` rule.
+pub struct ContainerQuery<'bump> {
+    name: Option<ContainerName<'bump>>,
+    /// `None` when there is only a name.
+    condition: Option<ContainerCondition<'bump>>,
+}
+
+impl<'bump> ContainerQuery<'bump> {
+    pub(crate) fn parse(input: &mut css::Parser<'_, 'bump>) -> css::Result<'bump, Self> {
+        let name = input.try_parse(ContainerName::parse).ok();
+        let condition = if name.is_some() && input.is_exhausted() {
+            None
+        } else {
+            Some(ContainerCondition::parse(input)?)
+        };
+        Ok(ContainerQuery { name, condition })
+    }
+
+    fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
+        if let Some(name) = &self.name {
+            name.to_css(dest)?;
+            if self.condition.is_some() {
+                dest.write_char(b' ')?;
+            }
+        }
+
+        if let Some(condition) = &self.condition {
+            // Don't downlevel range syntax in container queries.
+            let exclude = dest.targets.exclude;
+            dest.targets.exclude.insert(css::Features::MEDIA_QUERIES);
+            condition.to_css(dest)?;
+            dest.targets.exclude = exclude;
+        }
+        Ok(())
+    }
+
+    fn deep_clone(&self, bump: &'bump bun_alloc::Arena) -> Self {
+        Self {
+            name: self.name.as_ref().map(|n| n.deep_clone(bump)),
+            condition: self.condition.as_ref().map(|c| c.deep_clone(bump)),
+        }
+    }
+}
+
+/// A [@container](https://drafts.csswg.org/css-conditional-5/#container-rule) rule.
 pub struct ContainerRule<'bump, R> {
-    /// The name of the container.
-    pub name: Option<ContainerName<'bump>>,
-    /// The container condition. `None` when the rule has only a name.
-    pub(crate) condition: Option<ContainerCondition<'bump>>,
+    /// The rules apply if any of these is true.
+    pub(crate) queries: Vec<ContainerQuery<'bump>>,
     /// The rules within the `@container` rule.
     pub(crate) rules: CssRuleList<'bump, R>,
     /// The location of the rule in the source file.
@@ -348,21 +390,7 @@ impl<'bump, R> ContainerRule<'bump, R> {
         // dest.add_mapping(self.loc);
 
         dest.write_str("@container ")?;
-        if let Some(name) = &self.name {
-            name.to_css(dest)?;
-            if self.condition.is_some() {
-                dest.write_char(b' ')?;
-            }
-        }
-
-        if let Some(condition) = &self.condition {
-            // Don't downlevel range syntax in container queries.
-            let exclude = dest.targets.exclude;
-            dest.targets.exclude.insert(css::Features::MEDIA_QUERIES);
-            condition.to_css(dest)?;
-            dest.targets.exclude = exclude;
-        }
-
+        dest.write_comma_separated(&self.queries, |d, query| query.to_css(d))?;
         dest.block(|d| {
             d.newline()?;
             self.rules.to_css(d, ctx)
@@ -376,8 +404,7 @@ impl<'bump, R> ContainerRule<'bump, R> {
         R: css::generics::DeepClone<'bump>,
     {
         Self {
-            name: self.name.as_ref().map(|n| n.deep_clone(bump)),
-            condition: self.condition.as_ref().map(|c| c.deep_clone(bump)),
+            queries: self.queries.iter().map(|q| q.deep_clone(bump)).collect(),
             rules: self.rules.deep_clone(bump),
             loc: self.loc,
         }

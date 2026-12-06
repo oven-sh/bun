@@ -812,6 +812,18 @@ describe("css modules", () => {
       styles: { a: "a_H" },
     },
     {
+      name: "a quoted @keyframes name is exported",
+      css: `@keyframes "spin" { to { opacity: 0 } } .a { animation: "spin" var(--t) }`,
+      out: `${keyframesOut} .a_H { animation: spin_H var(--t); }`,
+      styles: { spin: "spin_H", a: "a_H" },
+    },
+    {
+      name: "a @keyframes name in the fallback of a var() is local",
+      css: `${keyframes} .a { animation: var(--a, spin 1s); animation-name: var(--b, var(--c, spin), none) }`,
+      out: `${keyframesOut} .a_H { animation: var(--a, spin_H 1s); animation-name: var(--b, var(--c, spin_H), none); }`,
+      styles: { spin: "spin_H", a: "a_H" },
+    },
+    {
       name: "a @keyframes name is exported",
       css: `${keyframes} .a { animation: spin 1s }`,
       out: `${keyframesOut} .a_H { animation: 1s spin_H; }`,

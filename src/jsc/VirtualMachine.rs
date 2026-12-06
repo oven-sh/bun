@@ -2004,7 +2004,14 @@ impl VirtualMachine {
         // process.exit() never reaches drain_microtasks; flush AutoFlusher sinks here.
         if !self.is_inside_deferred_task_queue.get() {
             let _inside = self.is_inside_deferred_task_queue.raise_for_scope();
-            self.event_loop().deferred_tasks.run();
+            let deferred_tasks = &self.event_loop().deferred_tasks;
+            // The flush of an HTTP/2 response posts the task that sends it, so a pass may only get through half of them.
+            for _ in 0..u32::BITS {
+                deferred_tasks.run();
+                if !deferred_tasks.may_have_unrun_tasks() {
+                    break;
+                }
+            }
         }
 
         // The loop won't tick again, so flush now.

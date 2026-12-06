@@ -4485,7 +4485,7 @@ it("flushHeaders() after the listener threw doesn't throw", async () => {
 
 it("flushHeaders on a 204 response carries no chunked framing", async () => {
   // noBodyStatus must suppress the Transfer-Encoding header in flushHeaders()
-  // and the terminating chunk in internalEnd(), like the one-shot end() path.
+  // and the terminating chunk in finish(), like the one-shot end() path.
   // The /second GET is chunked, not Content-Length: writeHead() freezes the
   // framing while _contentLength is still null, exactly as Node does.
   const server = createServer((req, res) => {

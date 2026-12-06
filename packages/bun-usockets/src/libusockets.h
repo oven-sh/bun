@@ -328,9 +328,6 @@ int us_loop_close_all_groups(us_loop_r loop) nonnull_fn_decl;
 /* Whether `fd` is the descriptor of a listen socket of this loop. */
 int us_loop_listens_on(us_loop_r loop, LIBUS_SOCKET_DESCRIPTOR fd) nonnull_fn_decl;
 
-struct us_loop_t *us_socket_group_loop(us_socket_group_r group) nonnull_fn_decl __attribute((returns_nonnull));
-void *us_socket_group_ext(us_socket_group_r group) nonnull_fn_decl;
-
 /* Move an open socket between groups / kinds, optionally resizing its ext.
  * Replaces us_socket_context_adopt_socket + us_create_child_socket_context.
  * Returns the (possibly relocated) socket, or NULL if s is closed or shut down.
@@ -537,7 +534,7 @@ struct ssl_ctx_st *us_ssl_ctx_from_options(
     struct us_bun_socket_context_options_t options,
     enum create_bun_socket_error_t *err);
 /* SSL_CTX_up_ref / SSL_CTX_free without an OpenSSL include — for C++ callers
- * (uWS App.h) that don't pull in BoringSSL headers. */
+ * that don't pull in BoringSSL headers. */
 void us_internal_ssl_ctx_up_ref(struct ssl_ctx_st *ssl_ctx);
 void us_internal_ssl_ctx_unref(struct ssl_ctx_st *ssl_ctx);
 /* ALPN for the connections `ls` accepts. `protocols` is entries of (u8 length, bytes) in the server's order of preference, copied.
@@ -713,11 +710,6 @@ int us_socket_ipc_write_fd(us_socket_r s, const char *data, int length, int fd) 
 void us_socket_request_writable(us_socket_r s) nonnull_fn_decl;
 /* Call before another process gets a duplicate of the listening socket. */
 void us_listen_socket_set_shared(struct us_listen_socket_t *ls) nonnull_fn_decl;
-/* Walk a group's live listeners. The list is the source of truth — anything
- * that caches us_listen_socket_t* across event-loop ticks (e.g. a std::vector
- * in C++) is a UAF once a listener is closed and freed in loop_post. */
-struct us_listen_socket_t *us_socket_group_head_listen_socket(us_socket_group_r group) nonnull_fn_decl;
-struct us_listen_socket_t *us_listen_socket_next(struct us_listen_socket_t *ls) nonnull_fn_decl;
 LIBUS_SOCKET_DESCRIPTOR us_socket_get_fd(us_socket_r s) nonnull_fn_decl;
 /* SO_RCVBUF / SO_SNDBUF, like us_udp_socket_buffer_size. */
 int us_socket_buffer_size(us_socket_r s, int is_recv, int size, int *out) nonnull_fn_decl;

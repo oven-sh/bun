@@ -11,9 +11,10 @@
 #include <JavaScriptCore/JSFunction.h>
 #include "JSFetchHeaders.h"
 #include "HTTPLatin1String.h"
-#include <bun-uws/src/App.h>
+#include <bun-uws/src/HttpRequest.h>
+#include <bun-uws/src/HttpResponse.h>
 #include <bun-uws/src/Http3Response.h>
-#include <bun-uws/src/Http2Context.h>
+#include <bun-uws/src/Http2Response.h>
 #include "ScriptExecutionContext.h"
 #include "AsyncContextFrame.h"
 #include <JavaScriptCore/LazyPropertyInlines.h>
@@ -23,6 +24,7 @@
 #include "node/JSNodeHTTPServerSocketPrototype.h"
 #include "GeneratedHwExports.h"
 #include "wtf/SIMDUTF.h"
+#include <ctime>
 namespace Bun {
 
 using namespace JSC;
@@ -214,60 +216,29 @@ extern "C" EncodedJSValue Bun__NodeHTTP__buildRawHeadersArray(JSC::JSGlobalObjec
     RELEASE_AND_RETURN(scope, JSValue::encode(array));
 }
 
-static constexpr uWS::NodeHttpSocketHooks nodeHttpSocketHooks = {
-    .onClosed = [](void* socketData, int readError, bool peerEnded) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onClose(readError, peerEnded); },
-    .onDrain = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onDrain(); },
-    .onRawRead = [](void* socketData, const char* data, int length) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onRawRead(data, length); },
-    .onReadParsed = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onReadParsed(); },
-    .onParseFailed = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->detachParserIfDue(); },
-    .onUnheardRead = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onUnheardRead(); },
-    .onUpgradeBodyEnded = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onUpgradeBodyEnded(); },
-    .onHandshake = [](void* socketData, int success, us_bun_verify_error_t verifyError) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onHandshake(success, verifyError); },
-    .onPeerEnded = [](void* socketData) { return reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onPeerEnded(); },
-    .halfCloseAfterDrain = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->halfCloseAfterDrain(); },
-};
-
-extern "C" void NodeHTTP_assignOnNodeJSCompat(bool is_ssl, void* uws_app)
-{
-    if (is_ssl) {
-        reinterpret_cast<uWS::TemplatedApp<true>*>(uws_app)->enableNodeHttpCompat(&nodeHttpSocketHooks);
-    } else {
-        reinterpret_cast<uWS::TemplatedApp<false>*>(uws_app)->enableNodeHttpCompat(&nodeHttpSocketHooks);
-    }
-}
-
-extern "C" void NodeHTTP_setUsingCustomExpectHandler(bool is_ssl, void* uws_app, bool value)
-{
-    if (is_ssl) {
-        reinterpret_cast<uWS::TemplatedApp<true>*>(uws_app)->setUsingCustomExpectHandler(value);
-    } else {
-        reinterpret_cast<uWS::TemplatedApp<false>*>(uws_app)->setUsingCustomExpectHandler(value);
-    }
-}
-
 extern "C" EncodedJSValue NodeHTTPResponse__createForJS(size_t any_server, JSC::JSGlobalObject* globalObject, bool* hasBody, bool* handsOffHead, uint32_t* dispatchBits, uWS::HttpRequest* request, int isSSL, void* response_ptr, bool isCurrent, void** nodeHttpResponsePtr);
 
-template<bool isSSL>
-static EncodedJSValue NodeHTTPServer__onRequest(
+extern "C" EncodedJSValue NodeHTTPServer__onRequest(
     size_t any_server,
     Zig::GlobalObject* globalObject,
-    JSValue callback,
-    JSValue methodString,
+    EncodedJSValue callback,
+    EncodedJSValue methodString,
     uWS::HttpRequest* request,
-    uWS::HttpResponse<isSSL>* response,
+    bool isSSL,
+    uWS::HttpResponse* response,
     void** nodeHttpResponsePtr)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSObject* callbackObject = uncheckedDowncast<JSObject>(callback);
+    JSObject* callbackObject = uncheckedDowncast<JSObject>(JSValue::decode(callback));
     RequestArguments args;
     args.append(jsStringFromUTF8(vm, request->getFullUrl()));
-    args.append(methodString.isUndefinedOrNull() ? jsStringFromUTF8(vm, request->getCaseSensitiveMethod()) : methodString);
+    args.append(JSValue::decode(methodString));
 
     auto* httpResponseData = response->getHttpResponseData();
     // uWS has counted this request if it has to wait, and every request waits while one does.
-    const bool isPipelinedDispatch = httpResponseData->nodeHttpQueuedPipelinedCount > 0;
+    const bool isPipelinedDispatch = httpResponseData->queuedResponses > 0;
 
     bool hasBody = false, handsOffHead = false;
     uint32_t dispatchBits = 0;
@@ -282,7 +253,7 @@ static EncodedJSValue NodeHTTPServer__onRequest(
     if (currentSocketDataPtr) {
         auto* thisSocket = uncheckedDowncast<JSNodeHTTPServerSocket>(currentSocketDataPtr);
         if (isPipelinedDispatch) {
-            thisSocket->appendPipelinedResponse(vm, nodeHTTPResponseObject, httpResponseData->stateForRequest(request->isAncient()));
+            thisSocket->appendPipelinedResponse(vm, nodeHTTPResponseObject, response->stateForRequest(request->isAncient()));
         } else {
             thisSocket->setCurrentResponse(vm, nodeHTTPResponseObject);
         }
@@ -332,7 +303,7 @@ static void writeResponseHeader(Response* res, const WTF::StringView& name, cons
     res->writeHeader(nameBytes.view(), valueBytes.view());
 }
 
-// Headers that user code can't set on a 101 response. Response::upgrade (WebSocket.rs) writes the handshake headers (RFC 6455 4.2.2).
+// Headers that user code can't set on a 101 response. uws_res::upgrade (WebSocket.rs) writes the handshake headers (RFC 6455 4.2.2).
 static bool isReservedWebSocketUpgradeHeader(WebCore::HTTPHeaderName name)
 {
     switch (name) {
@@ -440,7 +411,7 @@ static std::string_view autoConnectionHeaders(uint32_t autoHeaderBits, uint32_t 
 // The status line and the header lines, without the empty line: uWS ends the section once it knows how the body is sent.
 class ResponseHead {
 public:
-    using Data = uWS::HttpResponseData<false>;
+    using Data = uWS::HttpResponseData;
 
     ALWAYS_INLINE ResponseHead(std::string_view status, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs)
         : m_status(status)
@@ -450,7 +421,7 @@ public:
         static_assert(Data::HTTP_BODY_UNTIL_CLOSE == 2 * Data::HTTP_BODY_CHUNKED && Data::HTTP_BODY_NONE == 3 * Data::HTTP_BODY_CHUNKED);
         // What JS decided replaces what the status says. 0 is undecided.
         uint32_t framing = ((autoHeaderBits >> kAutoHeaderBodyShift) & 3) * Data::HTTP_BODY_CHUNKED;
-        if (!framing && uWS::HttpResponse<false>::isStatusWithoutBody(status))
+        if (!framing && uWS::HttpResponse::isStatusWithoutBody(status))
             framing = Data::HTTP_BODY_NONE;
         if (framing)
             m_state |= framing | Data::HTTP_FRAMING_DECIDED;
@@ -564,10 +535,9 @@ private:
     WTF::Vector<String> m_converted;
 };
 
-template<bool isSSL>
-static bool tryWriteWholeResponse(uWS::HttpResponse<isSSL>* response, std::string_view status, JSC::JSArray* pairs, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, std::string_view body)
+static bool tryWriteWholeResponse(uWS::HttpResponse* response, std::string_view status, JSC::JSArray* pairs, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, std::string_view body)
 {
-    using Data = uWS::HttpResponseData<isSSL>;
+    using Data = uWS::HttpResponseData;
     ResponseHead head(status, autoHeaderBits, keepAliveTimeoutSecs);
     if (!head.tryAddInPlace(pairs))
         return false;
@@ -577,7 +547,7 @@ static bool tryWriteWholeResponse(uWS::HttpResponse<isSSL>* response, std::strin
     uint32_t state = httpResponseData->state | head.state();
     constexpr uint32_t framedOtherwise = Data::HTTP_WRITE_CALLED | Data::HTTP_END_CALLED | Data::HTTP_CONNECTION_CLOSE | Data::HTTP_WROTE_TRANSFER_ENCODING_HEADER | Data::HTTP_ANCIENT_REQUEST
         | Data::HTTP_FRAMING_DECIDED | Data::HTTP_NODE_HAS_RESPONSE_TRAILERS;
-    if ((state & framedOtherwise) || httpResponseData->offset)
+    if (state & framedOtherwise)
         return false;
 
     char digits[uWS::utils::U64_MAX_DIGITS];
@@ -587,11 +557,10 @@ static bool tryWriteWholeResponse(uWS::HttpResponse<isSSL>* response, std::strin
         size += "Content-Length: \r\n"sv.length() + contentLength.length();
     }
 
-    char* at = response->uWS::template AsyncSocket<isSSL>::reserveInCorkBuffer(size);
+    char* at = response->reserveInCorkBuffer(size);
     if (!at)
         return false;
-    httpResponseData->state = state | Data::HTTP_WROTE_CONTENT_LENGTH_HEADER;
-    response->setFraming(Data::HTTP_BODY_LENGTH);
+    httpResponseData->state = state | Data::HTTP_WROTE_CONTENT_LENGTH_HEADER | Data::HTTP_FRAMING_DECIDED;
 
     at = head.render(at);
     if (!contentLength.empty()) {
@@ -627,48 +596,30 @@ extern "C" bool NodeHTTPServer__bytesOfChunk(EncodedJSValue encodedChunk, const 
     return true;
 }
 
-extern "C" bool NodeHTTPServer__writeWholeResponse(bool isSSL, void* response, const char* status, size_t statusLength, EncodedJSValue headers, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, const char* body, size_t bodyLength)
+extern "C" bool NodeHTTPServer__writeWholeResponse(uWS::HttpResponse* response, const char* status, size_t statusLength, EncodedJSValue headers, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, const char* body, size_t bodyLength)
 {
     auto* pairs = dynamicDowncast<JSC::JSArray>(JSValue::decode(headers));
     if (!pairs)
         return false;
     std::string_view statusText(status, statusLength);
     std::string_view bodyText = bodyLength ? std::string_view(body, bodyLength) : std::string_view();
-    if (isSSL)
-        return tryWriteWholeResponse<true>(reinterpret_cast<uWS::HttpResponse<true>*>(response), statusText, pairs, autoHeaderBits, keepAliveTimeoutSecs, bodyText);
-    return tryWriteWholeResponse<false>(reinterpret_cast<uWS::HttpResponse<false>*>(response), statusText, pairs, autoHeaderBits, keepAliveTimeoutSecs, bodyText);
+    return tryWriteWholeResponse(response, statusText, pairs, autoHeaderBits, keepAliveTimeoutSecs, bodyText);
 }
 
-template<bool isSSL>
-static bool finishWholeResponse(uWS::HttpResponse<isSSL>* response, size_t bodyLength)
-{
-    response->finishResponseInCorkBuffer(bodyLength);
-    return !us_socket_is_closed(reinterpret_cast<us_socket_t*>(response)) && !response->hasFullyDrained();
-}
-
-extern "C" bool NodeHTTPServer__finishWholeResponse(bool isSSL, void* response, size_t bodyLength)
-{
-    if (isSSL)
-        return finishWholeResponse<true>(reinterpret_cast<uWS::HttpResponse<true>*>(response), bodyLength);
-    return finishWholeResponse<false>(reinterpret_cast<uWS::HttpResponse<false>*>(response), bodyLength);
-}
-
-template<bool isSSL>
-static void sendHead(uWS::HttpResponse<isSSL>* response, std::span<const char> head, uint32_t state)
+extern "C" void NodeHTTPServer__sendHead(uWS::HttpResponse* response, const char* head, size_t length, uint32_t state)
 {
     response->getHttpResponseData()->state |= state;
-    response->uWS::template AsyncSocket<isSSL>::write(head.data(), head.size());
+    response->writeRaw({ head, length });
 }
 
-template<bool isSSL>
-static void NodeHTTPServer__writeHead(
+extern "C" void NodeHTTPServer__writeHead(
     JSC::JSGlobalObject* globalObject,
     const char* statusMessage,
     size_t statusMessageLength,
     JSValue headersObjectValue,
     uint32_t autoHeaderBits,
     uint32_t keepAliveTimeoutSecs,
-    uWS::HttpResponse<isSSL>* response)
+    uWS::HttpResponse* response)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     ResponseHead head({ statusMessage, statusMessageLength }, autoHeaderBits, keepAliveTimeoutSecs);
@@ -678,17 +629,15 @@ static void NodeHTTPServer__writeHead(
         return;
     size_t size = head.measure();
 
-    if (!response->uWS::template AsyncSocket<isSSL>::isCorked() && response->getBufferedAmount() == 0) {
-        response->uWS::template AsyncSocket<isSSL>::cork();
-    }
-    if (char* at = response->uWS::template AsyncSocket<isSSL>::reserveInCorkBuffer(size)) [[likely]] {
+    response->corkUnlessBuffered();
+    if (char* at = response->reserveInCorkBuffer(size)) [[likely]] {
         response->getHttpResponseData()->state |= head.state();
         head.render(at);
         return;
     }
     WTF::Vector<char, 1024> rendered(size);
     head.render(rendered.mutableSpan().data());
-    sendHead(response, rendered.span(), head.state());
+    NodeHTTPServer__sendHead(response, rendered.span().data(), size, head.state());
 }
 
 // For a response that waits for the connection. Returns the `state` for NodeHTTPServer__sendHead().
@@ -700,76 +649,6 @@ extern "C" uint32_t NodeHTTPServer__renderHead(JSC::JSGlobalObject* globalObject
     RETURN_IF_EXCEPTION(scope, 0);
     head.render(reserve(bytes, head.measure()));
     return head.state();
-}
-
-extern "C" void NodeHTTPServer__sendHead(bool isSSL, void* response, const char* head, size_t length, uint32_t state)
-{
-    if (isSSL)
-        sendHead(reinterpret_cast<uWS::HttpResponse<true>*>(response), { head, length }, state);
-    else
-        sendHead(reinterpret_cast<uWS::HttpResponse<false>*>(response), { head, length }, state);
-}
-
-extern "C" void NodeHTTPServer__writeHead_http(
-    JSC::JSGlobalObject* globalObject,
-    const char* statusMessage,
-    size_t statusMessageLength,
-    JSValue headersObjectValue,
-    uint32_t autoHeaderBits,
-    uint32_t keepAliveTimeoutSecs,
-    uWS::HttpResponse<false>* response)
-{
-    NodeHTTPServer__writeHead<false>(globalObject, statusMessage, statusMessageLength, headersObjectValue, autoHeaderBits, keepAliveTimeoutSecs, response);
-}
-
-extern "C" void NodeHTTPServer__writeHead_https(
-    JSC::JSGlobalObject* globalObject,
-    const char* statusMessage,
-    size_t statusMessageLength,
-    JSValue headersObjectValue,
-    uint32_t autoHeaderBits,
-    uint32_t keepAliveTimeoutSecs,
-    uWS::HttpResponse<true>* response)
-{
-    NodeHTTPServer__writeHead<true>(globalObject, statusMessage, statusMessageLength, headersObjectValue, autoHeaderBits, keepAliveTimeoutSecs, response);
-}
-
-extern "C" EncodedJSValue NodeHTTPServer__onRequest_http(
-    size_t any_server,
-    Zig::GlobalObject* globalObject,
-    EncodedJSValue callback,
-    EncodedJSValue methodString,
-    uWS::HttpRequest* request,
-    uWS::HttpResponse<false>* response,
-    void** nodeHttpResponsePtr)
-{
-    return NodeHTTPServer__onRequest<false>(
-        any_server,
-        globalObject,
-        JSValue::decode(callback),
-        JSValue::decode(methodString),
-        request,
-        response,
-        nodeHttpResponsePtr);
-}
-
-extern "C" EncodedJSValue NodeHTTPServer__onRequest_https(
-    size_t any_server,
-    Zig::GlobalObject* globalObject,
-    EncodedJSValue callback,
-    EncodedJSValue methodString,
-    uWS::HttpRequest* request,
-    uWS::HttpResponse<true>* response,
-    void** nodeHttpResponsePtr)
-{
-    return NodeHTTPServer__onRequest<true>(
-        any_server,
-        globalObject,
-        JSValue::decode(callback),
-        JSValue::decode(methodString),
-        request,
-        response,
-        nodeHttpResponsePtr);
 }
 
 JSValue createNodeHTTPInternalBinding(Zig::GlobalObject* globalObject)
@@ -787,10 +666,8 @@ extern "C" void WebCore__FetchHeaders__toUWSResponse(WebCore::FetchHeaders* arg0
 {
     switch (kind) {
     case UWSResponseKind::TCP:
-        writeFetchHeadersToUWSResponse(*arg0, reinterpret_cast<uWS::HttpResponse<false>*>(arg2));
-        break;
     case UWSResponseKind::SSL:
-        writeFetchHeadersToUWSResponse(*arg0, reinterpret_cast<uWS::HttpResponse<true>*>(arg2));
+        writeFetchHeadersToUWSResponse(*arg0, reinterpret_cast<uWS::HttpResponse*>(arg2));
         break;
     case UWSResponseKind::H2:
         writeFetchHeadersToUWSResponse(*arg0, reinterpret_cast<uWS::Http2Response*>(arg2));
@@ -801,13 +678,9 @@ extern "C" void WebCore__FetchHeaders__toUWSResponse(WebCore::FetchHeaders* arg0
     }
 }
 
-extern "C" void WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(WebCore::FetchHeaders* arg0, bool isSSL, void* arg1)
+extern "C" void WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(WebCore::FetchHeaders* arg0, void* arg1)
 {
-    if (isSSL) {
-        writeFetchHeadersToUWSResponse<true>(*arg0, reinterpret_cast<uWS::HttpResponse<true>*>(arg1));
-    } else {
-        writeFetchHeadersToUWSResponse<true>(*arg0, reinterpret_cast<uWS::HttpResponse<false>*>(arg1));
-    }
+    writeFetchHeadersToUWSResponse<true>(*arg0, reinterpret_cast<uWS::HttpResponse*>(arg1));
 }
 
 } // namespace Bun

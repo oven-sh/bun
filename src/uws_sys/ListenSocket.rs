@@ -1,4 +1,4 @@
-use core::ffi::c_int;
+use core::ffi::{c_int, c_uint};
 
 use bun_core::{CStrRef, Fd, ZStr};
 
@@ -41,6 +41,18 @@ impl ListenSocket {
         us_listen_socket_add_server_name(self, hostname.into(), ssl_ctx, 0)
     }
 
+    /// A connection that names `hostname` adds the verify mode of `ssl_ctx` to the listener's.
+    pub(crate) fn add_server_name_with_client_auth(&self, hostname: &ZStr, ssl_ctx: &SslCtx) {
+        us_listen_socket_add_server_name(self, hostname.into(), ssl_ctx, 1)
+    }
+
+    /// `protocols` is in wire format. See `us_listen_socket_set_alpn`.
+    pub(crate) fn set_alpn(&self, protocols: &[u8], is_required: bool) {
+        let (len, is_required) = (protocols.len() as c_uint, is_required.into());
+        // SAFETY: it copies them.
+        unsafe { us_listen_socket_set_alpn(self, protocols.as_ptr(), len, is_required) }
+    }
+
     /// Makes `ctx` the default `SSL_CTX` for sockets accepted from now on.
     pub fn set_default_ssl_ctx(&self, ctx: &SslCtx) {
         us_listen_socket_set_default_ssl_ctx(self, ctx)
@@ -55,6 +67,12 @@ unsafe extern "C" {
         hostname: CStrRef<'_>,
         ssl_ctx: &SslCtx,
         own_client_auth: c_int,
+    );
+    fn us_listen_socket_set_alpn(
+        ls: &ListenSocket,
+        protocols: *const u8,
+        len: c_uint,
+        required: c_int,
     );
     safe fn us_listen_socket_set_default_ssl_ctx(ls: &ListenSocket, ctx: &SslCtx);
 }

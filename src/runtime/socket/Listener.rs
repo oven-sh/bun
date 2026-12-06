@@ -456,7 +456,7 @@ impl Listener {
         let target = match &connection {
             UnixOrHost::Host { host, port } => {
                 hostz = bun_core::ZBox::from_bytes(&host[..]);
-                uws::ListenTarget::Host(&hostz, *port as c_int)
+                uws::ListenTarget::Host(Some(&hostz), *port as c_int)
             }
             UnixOrHost::Unix(u) => uws::ListenTarget::Unix(u),
             UnixOrHost::Fd(fd) => uws::ListenTarget::Fd {

@@ -10,7 +10,10 @@ pub mod URLPath;
 pub mod h2;
 pub mod mime_type_list_enum;
 mod mime_type_list_sorted;
+mod response_field;
+pub mod router;
 pub use ETag::wtf;
+pub use response_field::ResponseField;
 
 // `mime_type_list_enum::MimeTypeList` is a hand-generated `&'static str`
 // newtype (PERF: stand-in for a packed-u14 table), so

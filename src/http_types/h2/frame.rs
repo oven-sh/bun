@@ -54,7 +54,7 @@ pub mod flags {
     pub const END_STREAM: u8 = 0x01;
     pub const END_HEADERS: u8 = 0x04;
     pub const PADDED: u8 = 0x08;
-    pub(super) const PRIORITY: u8 = 0x20;
+    pub const PRIORITY: u8 = 0x20;
 }
 
 /// RFC 9113 §7. A newtype, so a code outside the registry survives the trip from the wire.

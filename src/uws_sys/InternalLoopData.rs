@@ -110,6 +110,10 @@ impl InternalLoopData {
         self.parent_ptr.set(ptr);
     }
 
+    pub(crate) fn low_prio_head(&self) -> *mut us_socket_t {
+        self.low_prio_head.get()
+    }
+
     #[inline]
     pub fn get_parent_raw(&self) -> (c_char, *mut c_void) {
         let (tag, ptr) = (self.parent_tag.get(), self.parent_ptr.get());

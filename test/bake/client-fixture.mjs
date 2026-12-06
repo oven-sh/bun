@@ -434,12 +434,14 @@ async function loadPage() {
   window.document.write(html);
   // A browser holds the scripts back until these are there. happy-dom does not.
   styleSheetsLoaded = Promise.all(
-    Array.from(window.document.querySelectorAll("link[rel=stylesheet][href]"), link => {
-      const { promise, resolve } = Promise.withResolvers();
-      link.addEventListener("load", resolve);
-      link.addEventListener("error", resolve);
-      return promise;
-    }),
+    Array.from(
+      window.document.querySelectorAll("link[rel=stylesheet][href]"),
+      link =>
+        new Promise(resolve => {
+          link.addEventListener("load", resolve);
+          link.addEventListener("error", resolve);
+        }),
+    ),
   );
 }
 

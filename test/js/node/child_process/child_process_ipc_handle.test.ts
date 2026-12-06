@@ -937,26 +937,32 @@ const net = require('node:net');
 const child = fork('child.js');
 const server = net.createServer(sock => {
   child.send('sock', sock);
-  child.once('message', m => { console.log(JSON.stringify(m)); sock.destroy(); server.close(); child.disconnect(); });
+  child.once('message', m => {
+    sock.destroy();
+    if (m === 'another') return connect();
+    console.log(JSON.stringify(m)); server.close(); child.disconnect();
+  });
 });
-server.listen(0, '127.0.0.1', () => {
+function connect() {
   const client = net.connect(server.address().port, '127.0.0.1');
   client.on('data', d => { client.end(); });
   client.on('error', () => {});
-});
+}
+server.listen(0, '127.0.0.1', connect);
 `,
       "child.js": `
 require('node:fs').closeSync(0); // the next descriptor this process receives is fd 0
 process.on('message', (m, sock) => {
   const fd = sock && sock._handle && sock._handle.fd;
+  // Another thread had a file open on fd 0 just then.
+  if (fd > 0) return sock.destroy(), process.send('another');
   sock.end('hi', () => process.send({ message: m, receivedFd: fd, writable: true }));
 });
 `,
     });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "parent.js"],
-      // glibc opens a file on one of the marking threads as it starts, and that would be fd 0.
-      env: { ...bunEnv, BUN_JSC_numberOfGCMarkers: "1" },
+      env: bunEnv,
       cwd: String(dir),
       stdout: "pipe",
       stderr: "pipe",

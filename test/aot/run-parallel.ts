@@ -1012,8 +1012,6 @@ const withoutCollections = {
   BUN_JSC_percentCPUPerMBForFullTimer: "0",
   BUN_JSC_smallHeapSize: "2000000000",
   BUN_JSC_largeHeapSize: "2000000000",
-  // One that the program asks for does not mark beside it: stubs leave their work to the run time meanwhile.
-  BUN_JSC_useConcurrentGC: "0",
 };
 
 function unmetBounds(file: string, counted: Map<string, number>, bounds: Bound[], who: "build" | "executable") {

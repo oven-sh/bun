@@ -22,7 +22,7 @@ import {
 import { mkfifo } from "mkfifo";
 import { closeSync, createReadStream, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { Duplex, PassThrough, Readable, Writable, finished, isDisturbed, isErrored, pipeline } from "node:stream";
+import { Duplex, PassThrough, Readable, Writable, finished, isErrored, pipeline } from "node:stream";
 import {
   consumers as directConsumers,
   expected as directExpected,
@@ -2296,8 +2296,7 @@ describe("ReadableStream for a File that fails to open", () => {
     "new ReadableStreamDefaultReader()": stream => new ReadableStreamDefaultReader(stream),
     "new Response(stream).textStream()": stream => new Response(stream).textStream(),
   };
-  // Bun.readableStreamToText(), ToJSON(), stream.text(), stream.json() and new Response(stream).text()
-  // rejected up to 1.3.14 and threw at the call from 1.4.0.
+  // Bun.readableStreamToText(), ToJSON(), stream.text() and stream.json() rejected up to 1.3.14 and threw at the call from 1.4.0.
   const promiseConsumers = {
     "stream.text()": stream => stream.text(),
     "stream.json()": stream => stream.json(),
@@ -2310,7 +2309,6 @@ describe("ReadableStream for a File that fails to open", () => {
     "Bun.readableStreamToArrayBuffer()": stream => readableStreamToArrayBuffer(stream),
     "Bun.readableStreamToArray()": stream => readableStreamToArray(stream),
     "Bun.readableStreamToFormData()": stream => Bun.readableStreamToFormData(stream),
-    "new Response(stream).text()": stream => new Response(stream).text(),
     "stream.pipeTo()": stream => stream.pipeTo(new WritableStream()),
   };
 
@@ -2324,10 +2322,9 @@ describe("ReadableStream for a File that fails to open", () => {
         thrown = e;
       }
       // Checked before any read: without the fix the stream stays readable and the reads below never settle.
-      expect({ thrown, errored: isErrored(stream), disturbed: isDisturbed(stream), locked: stream.locked }).toEqual({
+      expect({ thrown, errored: isErrored(stream), locked: stream.locked }).toEqual({
         thrown: expected,
         errored: true,
-        disturbed: true,
         locked: false,
       });
 

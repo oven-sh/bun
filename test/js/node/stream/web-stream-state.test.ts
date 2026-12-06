@@ -379,7 +379,7 @@ describe.concurrent("a stream that a native consumer takes", () => {
     expect(await finished(stream).catch(error => error)).toBe(error);
   });
 
-  // An S3 upload reads the stream through a reader. The reader is not acquired when the open fails, so the stream is not locked.
+  // An S3 upload reads the stream through a reader. The open fails before the reader is acquired: not locked, not disturbed.
   test("errors a Bun.file() stream whose file does not open when an S3 upload reads it", async () => {
     using dir = tempDir("web-stream-state", {});
     // Never reached: the upload fails before its first request. It keeps a regression away from the real S3 host.
@@ -396,7 +396,7 @@ describe.concurrent("a stream that a native consumer takes", () => {
       .write(stream)
       .catch(error => error);
     expect(error.code).toBe("ENOENT");
-    expect(state(stream)).toEqual({ ...errored, locked: false });
+    expect(state(stream)).toEqual({ ...errored, disturbed: false, locked: false });
     expect(await finished(stream).catch(error => error)).toBe(error);
   });
 });

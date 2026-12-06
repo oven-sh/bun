@@ -3,15 +3,17 @@
  * gives it. Driven through the script itself; no case builds anything.
  */
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, tempDir } from "harness";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 
 const buildScript = join(import.meta.dirname, "..", "..", "scripts", "build.ts");
+// A debug build takes seconds to glob the sources.
+const runtime = (isDebug && Bun.which("bun")) || bunExe();
 
 async function build(...args: string[]): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), buildScript, ...args],
+    cmd: [runtime, buildScript, ...args],
     env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
@@ -74,16 +76,11 @@ test.concurrent("-t refuses a tool it does not have", async () => {
 test.concurrent.skipIf(!Bun.which("perl")).each([
   [["-t", "targets"], "codegen: phony\n"],
   [["-n"], "] gen ErrorCode+*.h\n"],
-])(
-  "%p answers while a build has the directory, and writes nothing",
-  async (question, answer) => {
-    using dir = tempDir("build-cli", { ".build-lock/1": String(process.pid) });
-    const { stdout, stderr, exitCode } = await build("--mode=codegen", `--build-dir=${dir}`, ...question);
-    expect(stderr).not.toContain("waiting for");
-    expect(stdout).toContain(answer);
-    expect(readdirSync(String(dir), { recursive: true }).sort()).toEqual([".build-lock", join(".build-lock", "1")]);
-    expect(exitCode).toBe(0);
-  },
-  // A debug build globs the sources for seconds.
-  30_000,
-);
+])("%p answers while a build has the directory, and writes nothing", async (question, answer) => {
+  using dir = tempDir("build-cli", { ".build-lock/1": String(process.pid) });
+  const { stdout, stderr, exitCode } = await build("--mode=codegen", `--build-dir=${dir}`, ...question);
+  expect(stderr).not.toContain("waiting for");
+  expect(stdout).toContain(answer);
+  expect(readdirSync(String(dir), { recursive: true }).sort()).toEqual([".build-lock", join(".build-lock", "1")]);
+  expect(exitCode).toBe(0);
+});

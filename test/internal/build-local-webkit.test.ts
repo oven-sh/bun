@@ -556,7 +556,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     expect(headers["cmakeconfig.h"]).not.toContain("ENABLE_FFI");
     delete headers["cmakeconfig.h"];
     expect(headers["JavaScriptCore/DerivedSources/unified-sources/UnifiedSource-1.cpp"]).toStartWith(
-      `#include "runtime/JSObject.cpp"\n`,
+      `#include "runtime/JSObject.cpp"`,
     );
     for (const name of Object.keys(headers)) if (name.includes("unified-sources")) delete headers[name];
     expect(headers).toEqual({

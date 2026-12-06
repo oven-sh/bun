@@ -358,6 +358,24 @@ describe("macOS SDK resolution", () => {
       expect([relative(String(dir), cfg.osxSysroot!), cfg.osxDeploymentTarget]).toEqual([sdk, target]);
     });
 
+    test.skipIf(isWindows).each([
+      ["installed", "12.3", undefined],
+      ["asked for", MACOS_SDK_VERSION, "12.3"],
+    ])("an SDK older than Bun supports is refused: %s", (_, installed, requested) => {
+      using dir = tempDir("macos-sdk-old", {});
+      const sdk = (parent: string, version: string) => {
+        const path = makeFakeSdk(join(String(dir), parent), `MacOSX${version}.sdk`);
+        writeFileSync(join(path, "SDKSettings.json"), JSON.stringify({ Version: version }));
+        return path;
+      };
+      symlinkSync(sdk("SDKs", installed), join(String(dir), "SDKs", "MacOSX.sdk"));
+      using host = spyOn(os, "platform").mockReturnValue("darwin");
+      process.env.DEVELOPER_DIR = String(dir);
+      expect(() => resolveDarwin({ macosSdk: requested && sdk("old", requested) })).toThrow(
+        "macOS SDK 12 is older than minimum supported 13.0",
+      );
+    });
+
     test("an SDK that cannot be fetched stops a cross build only", async () => {
       using dir = tempDir("macos-sdk-unfetchable", {});
       const cacheDir = String(dir);

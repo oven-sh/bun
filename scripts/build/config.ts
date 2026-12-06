@@ -1418,6 +1418,12 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
       const newest = (macosSdkVersion(osxSysroot) ?? MACOS_SDK_VERSION).split(".")[0]!;
       if (compareVersionStrings(newest, osxDeploymentTarget) < 0) osxDeploymentTarget = newest;
     }
+    if (compareVersionStrings(osxDeploymentTarget, MIN_OSX_DEPLOYMENT_TARGET) < 0) {
+      throw new BuildError(
+        `macOS SDK ${osxDeploymentTarget} is older than minimum supported ${MIN_OSX_DEPLOYMENT_TARGET}`,
+        { hint: "Update Xcode or Xcode Command Line Tools, or check --macos-sdk / MACOS_SDK_PATH" },
+      );
+    }
     if (partial.osxDeploymentTarget !== undefined) osxDeploymentTarget = partial.osxDeploymentTarget;
   }
 
@@ -1690,14 +1696,6 @@ function detectMacosSdk(ci: boolean): { osxDeploymentTarget: string; osxSysroot:
     const major = sdkVersion.match(/^(\d+)/)?.[1];
     assert(major !== undefined, `Could not parse macOS SDK version: ${sdkVersion}`);
     osxDeploymentTarget = major;
-  }
-
-  // Floor at minimum
-  if (compareVersionStrings(osxDeploymentTarget, MIN_OSX_DEPLOYMENT_TARGET) < 0) {
-    throw new BuildError(
-      `macOS SDK ${osxDeploymentTarget} is older than minimum supported ${MIN_OSX_DEPLOYMENT_TARGET}`,
-      { hint: "Update Xcode or Xcode Command Line Tools" },
-    );
   }
 
   return { osxDeploymentTarget, osxSysroot };

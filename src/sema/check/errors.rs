@@ -313,7 +313,9 @@ impl Checker<'_, '_> {
             let mut declaration = Vec::new();
             if matches!(self.expected, Requested::Declaration | Requested::All) {
                 self.emit_resolver_links = Default::default();
-                declaration = self.get_declaration_diagnostics(file);
+                if !self.files().is_earlier_output(file) {
+                    declaration = self.get_declaration_diagnostics(file);
+                }
             }
             self.is_type_checked = true;
             let mut checked = self.checked(syntactic, declaration);

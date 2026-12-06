@@ -980,6 +980,7 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) minify_whitespace: bool,
     pub(crate) minify_syntax: bool,
     pub(crate) minify_identifiers: bool,
+    pub(crate) is_library: bool,
     pub(crate) banner: &'l [u8],
     pub(crate) footer: &'l [u8],
     pub(crate) css_chunking: bool,
@@ -1021,6 +1022,7 @@ impl<'l> LinkerOptions<'l> {
             minify_whitespace: options.minify_whitespace,
             minify_syntax: options.minify_syntax,
             minify_identifiers: options.minify_identifiers,
+            is_library: options.is_library,
             banner: &options.banner,
             footer: &options.footer,
             css_chunking: options.css_chunking,
@@ -1739,6 +1741,8 @@ impl<'a> LinkerContext<'_, 'a> {
             minify_syntax: self.options.minify_syntax,
             input_module_type: ast.module_type,
             module_type: self.options.output_format,
+            import_meta_is_empty: self.options.is_library
+                && self.options.output_format == Format::Cjs,
             print_dce_annotations: self.options.emit_dce_annotations,
             has_run_symbol_renamer: true,
 

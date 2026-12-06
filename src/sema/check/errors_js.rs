@@ -53,6 +53,7 @@ impl Checker<'_, '_> {
         if options.no_check
             || options.skip_lib_check && module.facts.kind == FileKind::Declaration
             || options.skip_default_lib_check && module.is_lib
+            || self.files().is_earlier_output(file)
         {
             return false;
         }

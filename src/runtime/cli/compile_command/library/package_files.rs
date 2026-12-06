@@ -4,19 +4,20 @@ use bstr::BStr;
 use bun_alloc::Arena;
 use bun_ast::{E, Expr, Loc, Log};
 use bun_bundler::options::{OutputFile, OutputKind};
+use bun_core::strings::index_of_any;
 use bun_core::{Global, Output, UnwrapOrOom};
 use bun_options_types::Format;
 use bun_options_types::context::ContextData;
-use bun_paths::{from_portable, to_portable_in_place};
+use bun_paths::{from_portable, to_portable, to_portable_in_place};
 use bun_sema::json::Json;
 use bun_sema::resolve::AOT_CONDITION;
 use bun_sema::util::SharedSort;
 use bun_sema_driver::typed_files::typed_path_beside;
 
-use super::declarations::{declaration_path, is_declaration_file};
+use super::declarations::{declaration_path_beside, is_declaration_file};
 use super::typed_files::is_typed_file;
-use super::{Project, absolute_path};
-use crate::cli::check_command::CompilerOptions;
+use super::{LibraryError, Project, absolute_path};
+use crate::cli::check_command::{CompilerOptions, declaration_file_beside};
 use crate::cli::compile_command::build::asset_output_file;
 
 const FIELDS_COPIED_FIRST: [&[u8]; 11] = [
@@ -42,6 +43,11 @@ const FIELDS_COPIED_LAST: [&[u8]; 8] = [
     b"optionalDependencies",
     b"publishConfig",
 ];
+const NODE_IMPORT: [&[u8]; 3] = [b"node", b"import", b"default"];
+const NODE_REQUIRE: [&[u8]; 3] = [b"node", b"require", b"default"];
+/// What TypeScript assumes of a bundler without `customConditions`.
+const BUNDLER: [&[u8]; 2] = [b"import", b"default"];
+const BROWSER: [&[u8]; 3] = [b"browser", b"import", b"default"];
 const DOCUMENT_NAMES: [&[u8]; 3] = [b"README", b"LICENSE", b"LICENCE"];
 const MAX_PACKAGE_NAME_LENGTH: usize = 214;
 
@@ -50,9 +56,9 @@ pub(super) struct PackageRequest<'a> {
     pub(super) outdir: &'a [u8],
     pub(super) outdir_as_written: &'a [u8],
     pub(super) root_directory: &'a [u8],
-    pub(super) entry_point_kind: OutputKind,
     pub(super) is_commonjs: bool,
     pub(super) compiler_options: &'a CompilerOptions,
+    pub(super) already_in_outdir: &'a [Vec<u8>],
 }
 
 #[cold]
@@ -60,6 +66,7 @@ pub(crate) fn add_package_files(
     ctx: &ContextData,
     root_directory: &[u8],
     compiler_options: &CompilerOptions,
+    already_in_outdir: &[Vec<u8>],
     log: &Log,
     output_files: &mut Vec<OutputFile>,
 ) {
@@ -72,12 +79,9 @@ pub(crate) fn add_package_files(
         outdir: &outdir,
         outdir_as_written: &ctx.bundler_options.outdir,
         root_directory,
-        entry_point_kind: match ctx.bundler_options.transform_only {
-            true => OutputKind::Chunk,
-            false => OutputKind::EntryPoint,
-        },
         is_commonjs: ctx.bundler_options.output_format == Format::Cjs,
         compiler_options,
+        already_in_outdir,
     };
     match write_package_json(&request, output_files, log) {
         Ok(text) => output_files.push(asset_output_file(b"package.json".to_vec(), text)),
@@ -150,15 +154,17 @@ fn find_exported_files(
     let typed_files = output_files.iter().filter(|file| is_typed_file(file));
     let typed_files: Vec<Vec<u8>> = typed_files.map(posix_dest_path).collect();
     let entry_points = output_files.iter().filter(|file| {
-        file.output_kind == request.entry_point_kind && file.loader.is_javascript_like()
+        file.output_kind == OutputKind::EntryPoint && file.loader.is_javascript_like()
     });
     let mut exported: Vec<ExportedFile> = entry_points
         .map(|file| {
             let (javascript, source) = (posix_dest_path(file), &*file.src_path);
+            // `--entry-naming` can add a folder or a hash.
+            let in_root = bun_paths::strip_prefix(source, request.root_directory).map(to_portable);
             ExportedFile {
-                subpath: subpath_of(&javascript),
+                subpath: subpath_of(in_root.as_deref().unwrap_or(&javascript)),
                 source: source.to_vec(),
-                declarations: declaration_path(request.root_directory, source)
+                declarations: Some(declaration_path_beside(&javascript))
                     .filter(|path| declarations.contains(path)),
                 typed: typed_path_beside(&javascript).filter(|path| typed_files.contains(path)),
                 javascript,
@@ -194,16 +200,15 @@ impl JsonBuilder<'_> {
     fn compiler_option(self, value: &Json) -> Expr {
         match value {
             Json::Bool(value) => Expr::init(E::Boolean { value: *value }, Loc::EMPTY),
-            Json::Array(items) => {
-                let mut array = E::Array::default();
-                for item in items {
-                    let item = self.compiler_option(item);
-                    array.push(self.arena, item).unwrap_or_oom();
-                }
-                Expr::init(array, Loc::EMPTY)
-            }
+            Json::Array(items) => self.array(&mut items.iter().map(|it| self.compiler_option(it))),
             _ => self.string(value.as_str().unwrap_or_default()),
         }
+    }
+
+    fn array(self, items: &mut dyn Iterator<Item = Expr>) -> Expr {
+        let mut array = E::Array::default();
+        items.for_each(|it| array.push(self.arena, it).unwrap_or_oom());
+        Expr::init(array, Loc::EMPTY)
     }
 
     fn put(self, object: &mut E::Object, key: &[u8], value: Expr) {
@@ -268,10 +273,67 @@ impl Warnings<'_> {
     }
 }
 
-struct KeptExport {
-    files: Vec<usize>,
-    // `None`: the conditions of its one file.
-    conditions: Option<Expr>,
+#[derive(Clone)]
+enum KeptExport {
+    File(usize),
+    DeclarationsOf(usize),
+    Conditions(Vec<(Vec<u8>, KeptExport)>),
+}
+
+impl KeptExport {
+    fn files(&self) -> Vec<usize> {
+        match self {
+            Self::File(file) | Self::DeclarationsOf(file) => vec![*file],
+            Self::Conditions(members) => members.iter().flat_map(|it| it.1.files()).collect(),
+        }
+    }
+
+    fn resolve(&self, conditions: &[&[u8]]) -> Option<usize> {
+        let Self::Conditions(members) = self else {
+            return self.files().first().copied();
+        };
+        (members.iter().filter(|it| conditions.contains(&&it.0[..])))
+            .find_map(|it| it.1.resolve(conditions))
+    }
+
+    /// What the tools get that none of the conditions is for.
+    fn fallback(&self) -> Option<(Vec<u8>, KeptExport)> {
+        match (self.resolve(&NODE_IMPORT), self.resolve(&NODE_REQUIRE)) {
+            (Some(_), Some(_)) if self.resolve(&BUNDLER).is_some() => None,
+            (Some(imported), Some(_)) => {
+                let file = self.resolve(&BROWSER).unwrap_or(imported);
+                Some((b"types".to_vec(), Self::DeclarationsOf(file)))
+            }
+            (imported, required) => (imported.or(required))
+                .or_else(|| self.files().last().copied())
+                .map(|file| (b"default".to_vec(), Self::File(file))),
+        }
+    }
+
+    /// `rest` is where the search goes on if no condition matches. TypeScript also goes on if a file is missing,
+    /// which is a bug that nothing should look like it depends on.
+    fn followed_by(self, rest: &[(Vec<u8>, KeptExport)]) -> KeptExport {
+        let Self::Conditions(members) = self else {
+            return self;
+        };
+        let mut all = rest.to_vec();
+        for (condition, inner) in members.into_iter().rev() {
+            let after = all.iter().filter_map(|(next, target)| {
+                let next = match (&condition[..], &next[..]) {
+                    (b"import", b"require") | (b"require", b"import") => return None,
+                    (holds, next) if holds == next => b"default",
+                    (_, next) => next,
+                };
+                Some((next.to_vec(), target.clone()))
+            });
+            let inner = inner.followed_by(&after.collect::<Vec<_>>());
+            all.retain(|it| it.0 != condition);
+            all.insert(0, (condition, inner));
+        }
+        let default = all.iter().position(|it| it.0 == b"default");
+        all.truncate(default.map_or(all.len(), |at| at + 1));
+        Self::Conditions(all)
+    }
 }
 
 struct OmittedTarget {
@@ -281,7 +343,8 @@ struct OmittedTarget {
 
 struct WrittenExports {
     exports: E::Object,
-    main: Option<usize>,
+    /// The file for the tools that don't read `exports`.
+    subpaths: Vec<(Vec<u8>, usize)>,
 }
 
 struct WrittenFiles<'a> {
@@ -289,6 +352,9 @@ struct WrittenFiles<'a> {
     exported: &'a [ExportedFile],
     project_directory: &'a [u8],
     outdir: &'a [u8],
+    is_commonjs: bool,
+    /// Of all files, in `outdir`.
+    paths: &'a [Vec<u8>],
 }
 
 impl WrittenFiles<'_> {
@@ -298,6 +364,20 @@ impl WrittenFiles<'_> {
         self.exported.iter().position(|file| {
             file.source == path || absolute_path(self.outdir, &file.javascript) == path
         })
+    }
+
+    /// Another tool wrote the JavaScript that `authored` names, from the entry point beside its types.
+    fn find_by_types(&self, authored: &Expr) -> Option<usize> {
+        if let Some(written) = authored.as_utf8_string_literal() {
+            let path = absolute_path(self.project_directory, &from_portable(written));
+            return (self.exported.iter())
+                .position(|it| declaration_file_beside(&it.source).is_some_and(|it| it == path));
+        }
+        let mut found = None;
+        authored.for_each_property(|_, _, inner| {
+            found = found.or_else(|| self.find_by_types(&inner));
+        });
+        found
     }
 
     fn conditions_of(&self, file: usize) -> Expr {
@@ -317,8 +397,20 @@ impl WrittenFiles<'_> {
     }
 
     fn written_as(&self, kept: &KeptExport) -> Expr {
-        kept.conditions
-            .unwrap_or_else(|| self.conditions_of(kept.files[0]))
+        match kept {
+            KeptExport::File(file) => self.conditions_of(*file),
+            KeptExport::DeclarationsOf(file) => {
+                let javascript = &self.exported[*file].javascript;
+                (self.json).relative_path(&declaration_path_beside(javascript))
+            }
+            KeptExport::Conditions(members) => {
+                let mut conditions = E::Object::default();
+                for (condition, inner) in members {
+                    (self.json).put(&mut conditions, condition, self.written_as(inner));
+                }
+                self.json.object(conditions)
+            }
+        }
     }
 
     fn keep(
@@ -335,10 +427,7 @@ impl WrittenFiles<'_> {
                 });
                 return None;
             };
-            return Some(KeptExport {
-                files: vec![file],
-                conditions: None,
-            });
+            return Some(KeptExport::File(file));
         }
         if let Some(mut fallbacks) = authored.as_array() {
             while let Some(fallback) = fallbacks.next() {
@@ -350,7 +439,7 @@ impl WrittenFiles<'_> {
         }
         let mut kept: Vec<(Vec<u8>, KeptExport)> = Vec::new();
         authored.for_each_property(|condition, _, inner| {
-            if condition == b"types" && inner.is_string() {
+            if condition == b"types" || condition.starts_with(b"types@") {
                 return;
             }
             under.push(condition.to_vec());
@@ -359,60 +448,56 @@ impl WrittenFiles<'_> {
             }
             under.pop();
         });
-        let files = kept.iter().flat_map(|(_, inner)| &inner.files);
-        let files: Vec<usize> = files.copied().collect();
-        let &first = files.first()?;
-        if files.iter().all(|&file| file == first) {
-            return Some(KeptExport {
-                files: vec![first],
-                conditions: None,
-            });
+        let kept = KeptExport::Conditions(kept);
+        match &kept.files()[..] {
+            [] => None,
+            [first, rest @ ..] if rest.iter().all(|it| it == first) => {
+                Some(KeptExport::File(*first))
+            }
+            _ => Some(kept),
         }
-        let mut conditions = E::Object::default();
-        for (condition, inner) in &kept {
-            self.json
-                .put(&mut conditions, condition, self.written_as(inner));
-        }
-        Some(KeptExport {
-            files,
-            conditions: Some(self.json.object(conditions)),
-        })
     }
 
     fn write_exports(&self, authored: Option<Expr>, warnings: &mut Warnings<'_>) -> WrittenExports {
         let mut exports = E::Object::default();
         let mut is_in_exports = vec![false; self.exported.len()];
-        let mut main = None;
+        let mut subpaths = Vec::new();
         let mut omitted_subpaths: Vec<Vec<u8>> = Vec::new();
         for (subpath, authored) in authored_subpaths(authored) {
             if subpath == b"./package.json" {
                 continue;
             }
             let mut omitted = Vec::new();
-            let Some(kept) = self.keep(&authored, &mut Vec::new(), &mut omitted) else {
+            let kept = self.keep(&authored, &mut Vec::new(), &mut omitted);
+            let Some(kept) = kept.or_else(|| {
+                omitted.clear();
+                self.find_by_types(&authored).map(KeptExport::File)
+            }) else {
                 omitted_subpaths.push(subpath);
                 continue;
             };
             omitted.retain(|target| !target.conditions.is_empty());
             warnings.add_omitted_conditions(&subpath, &omitted);
-            for &file in &kept.files {
+            for file in kept.files() {
                 is_in_exports[file] = true;
             }
-            if subpath == b"." {
-                main = kept.files.last().copied();
-            }
+            let fallback = kept.fallback();
+            let kept = kept.followed_by(fallback.as_slice());
             self.json
                 .put(&mut exports, &subpath, self.written_as(&kept));
+            let in_node = match self.is_commonjs {
+                true => kept.resolve(&NODE_REQUIRE),
+                false => kept.resolve(&NODE_IMPORT),
+            };
+            subpaths.extend(in_node.map(|file| (subpath, file)));
         }
         for (index, file) in self.exported.iter().enumerate() {
             if is_in_exports[index] || exports.has_property(&file.subpath) {
                 continue;
             }
-            if file.subpath == b"." {
-                main = Some(index);
-            }
             self.json
                 .put(&mut exports, &file.subpath, self.conditions_of(index));
+            subpaths.push((file.subpath.clone(), index));
         }
         for subpath in &omitted_subpaths {
             if !exports.has_property(subpath) {
@@ -421,7 +506,32 @@ impl WrittenFiles<'_> {
         }
         let package_json = self.json.string(b"./package.json");
         self.json.put(&mut exports, b"./package.json", package_json);
-        WrittenExports { exports, main }
+        WrittenExports { exports, subpaths }
+    }
+
+    /// With `"moduleResolution": "node10"` a subpath is the path of a file, unless this says otherwise.
+    fn write_types_versions(&self, subpaths: &[(Vec<u8>, usize)], package: &mut E::Object) {
+        let mut paths = E::Object::default();
+        for (subpath, file) in subpaths {
+            let declarations = self.exported[*file].declarations.as_ref();
+            let (Some(name), Some(declarations)) = (subpath.strip_prefix(b"./"), declarations)
+            else {
+                continue;
+            };
+            let stem = name.strip_suffix(b".js").unwrap_or(name);
+            let found = [[stem, b".d.ts"].concat(), [name, b"/index.d.ts"].concat()];
+            if found.iter().find(|it| self.paths.contains(it)) != Some(declarations) {
+                let target = self.json.relative_path(declarations);
+                let targets = self.json.array(&mut std::iter::once(target));
+                self.json.put(&mut paths, name, targets);
+            }
+        }
+        let paths = self.json.object(paths);
+        if paths.property_count() > 0 {
+            let mut versions = E::Object::default();
+            self.json.put(&mut versions, b"*", paths);
+            (self.json).put(package, b"typesVersions", self.json.object(versions));
+        }
     }
 
     fn write_executables(
@@ -464,6 +574,16 @@ impl WrittenFiles<'_> {
             self.json.put(package, b"bin", executables);
         }
     }
+}
+
+/// An entry of `files` is a glob. `?` is the escape that all package managers read.
+fn pattern_for(path: &[u8]) -> Vec<u8> {
+    let escape = |(at, &byte): (usize, &u8)| match byte {
+        b'[' | b']' | b'{' | b'}' | b'(' | b')' | b'\\' => b'?',
+        b'!' | b'#' if at == 0 => b'?',
+        _ => byte,
+    };
+    path.iter().enumerate().map(escape).collect()
 }
 
 // `"exports"` is a map of subpaths, or else what `"."` stands for.
@@ -513,11 +633,20 @@ pub(super) fn write_package_json(
     let json = JsonBuilder { arena: &arena };
     let existing = request.project.parse_package_json(&arena).ok().flatten();
     let exported = find_exported_files(request, output_files);
+    let mut paths = exported.iter().flat_map(|it| [&it.javascript, &it.subpath]);
+    if let Some(path) = paths.find(|it| index_of_any(it, b"#?%*").is_some()) {
+        LibraryError::UrlSyntaxInExport { path: path.clone() }.exit();
+    }
+    let mut paths: Vec<Vec<u8>> = output_files.iter().map(posix_dest_path).collect();
+    paths.extend_from_slice(request.already_in_outdir);
+    paths.shared_sort();
     let written = WrittenFiles {
         json,
         exported: &exported,
         project_directory: &request.project.directory,
         outdir: request.outdir,
+        is_commonjs: request.is_commonjs,
+        paths: &paths,
     };
     let mut warnings = Warnings {
         log,
@@ -543,12 +672,21 @@ pub(super) fn write_package_json(
         false => b"module",
     };
     json.put(&mut package, b"type", json.string(module_type));
-    let authored_exports = existing.as_ref().and_then(|it| it.get(b"exports"));
-    let WrittenExports { exports, main } = written.write_exports(authored_exports, &mut warnings);
-    if let Some(main) = main
-        .map(|main| &exported[main])
-        .or_else(|| exported.first())
-    {
+    let field = |name: &[u8]| existing.as_ref().and_then(|it| it.get(name));
+    let is_built =
+        |it: &Expr| (it.as_utf8_string_literal()).is_some_and(|it| written.find(it).is_some());
+    let main = || {
+        [&b"module"[..], b"main"]
+            .into_iter()
+            .filter_map(field)
+            .find(is_built)
+    };
+    let authored_exports = field(b"exports")
+        .or_else(|| main().filter(|_| exported.iter().all(|it| it.subpath != b".")));
+    let WrittenExports { exports, subpaths } =
+        written.write_exports(authored_exports, &mut warnings);
+    let main = subpaths.iter().find(|it| it.0 == b".");
+    if let Some(main) = main.map(|it| &exported[it.1]).or_else(|| exported.first()) {
         let javascript = json.relative_path(&main.javascript);
         json.put(&mut package, b"main", javascript);
         if !request.is_commonjs {
@@ -558,6 +696,7 @@ pub(super) fn write_package_json(
             json.put(&mut package, b"types", json.relative_path(declarations));
         }
     }
+    written.write_types_versions(&subpaths, &mut package);
     json.put(&mut package, b"exports", json.object(exports));
     if !request.compiler_options.is_empty() {
         let mut compiler_options = E::Object::default();
@@ -571,13 +710,8 @@ pub(super) fn write_package_json(
         written.write_executables(existing, &mut package, &mut warnings);
     }
 
-    let mut paths: Vec<Vec<u8>> = output_files.iter().map(posix_dest_path).collect();
-    paths.shared_sort();
-    let mut files = E::Array::default();
-    for path in &paths {
-        files.push(&arena, json.string(path)).unwrap_or_oom();
-    }
-    json.put(&mut package, b"files", Expr::init(files, Loc::EMPTY));
+    let files = json.array(&mut paths.iter().map(|it| json.string(&pattern_for(it))));
+    json.put(&mut package, b"files", files);
     let side_effects = existing.as_ref().and_then(|it| it.get(b"sideEffects"));
     if let Some(side_effects) = side_effects.filter(|value| value.as_bool().is_some()) {
         json.put(&mut package, b"sideEffects", side_effects);

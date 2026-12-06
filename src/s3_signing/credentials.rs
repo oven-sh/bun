@@ -1,5 +1,6 @@
 use core::mem::size_of;
 use std::io::Write as _;
+use std::sync::Arc;
 
 use bstr::BStr;
 
@@ -270,6 +271,10 @@ impl S3Credentials {
 
         let search_params = sign_options.search_params;
 
+        let mut cache_control = sign_options.cache_control;
+        if matches!(cache_control, Some(s) if s.is_empty()) {
+            cache_control = None;
+        }
         let mut content_disposition = sign_options.content_disposition;
         if matches!(content_disposition, Some(s) if s.is_empty()) {
             content_disposition = None;
@@ -434,6 +439,7 @@ impl S3Credentials {
         let amz_day = &amz_date[0..8];
         let request_payer = sign_options.request_payer;
         let header_key = SignedHeadersKey {
+            cache_control: cache_control.is_some(),
             content_disposition: content_disposition.is_some(),
             content_encoding: content_encoding.is_some(),
             content_md5: content_md5.is_some(),
@@ -717,6 +723,7 @@ impl S3Credentials {
                     method_name.as_bytes(),
                     normalized_path,
                     search_params.map(|p| &p[1..]).unwrap_or(b""),
+                    cache_control,
                     content_disposition,
                     content_encoding,
                     content_md5.as_deref(),
@@ -779,6 +786,7 @@ impl S3Credentials {
             || acl.is_some_and(contains_newline_or_nul)
             || storage_class.is_some_and(contains_newline_or_nul)
             || content_md5.as_deref().is_some_and(contains_newline_or_nul)
+            || cache_control.is_some_and(contains_newline_or_nul)
             || content_disposition.is_some_and(contains_newline_or_nul)
             || content_encoding.is_some_and(contains_newline_or_nul)
             || session_token.is_some_and(contains_newline_or_nul)
@@ -806,6 +814,7 @@ impl S3Credentials {
             acl.map(|value| Header::new(b"x-amz-acl", value)),
             session_token.map(|value| Header::new(b"x-amz-security-token", value)),
             storage_class.map(|value| Header::new(b"x-amz-storage-class", value)),
+            cache_control.map(|value| Header::new(b"cache-control", value)),
             content_disposition.map(|value| Header::new(b"content-disposition", value)),
             content_encoding.map(|value| Header::new(b"content-encoding", value)),
             content_md5
@@ -930,6 +939,8 @@ pub struct SignOptions<'a> {
     pub content_hash: Option<&'a [u8]>,
     pub content_md5: Option<&'a [u8]>,
     pub search_params: Option<&'a [u8]>,
+    /// Signed and sent as `cache-control`. A presigned URL does not carry it.
+    pub cache_control: Option<&'a [u8]>,
     pub content_disposition: Option<&'a [u8]>,
     pub content_type: Option<&'a [u8]>,
     pub content_encoding: Option<&'a [u8]>,
@@ -1087,6 +1098,7 @@ impl<'a> Default for SignOptions<'a> {
             content_hash: None,
             content_md5: None,
             search_params: None,
+            cache_control: None,
             content_disposition: None,
             content_type: None,
             content_encoding: None,
@@ -1107,9 +1119,12 @@ pub struct S3CredentialsWithOptions {
     pub options: MultiPartUploadOptions,
     pub acl: Option<ACL>,
     pub storage_class: Option<StorageClass>,
+    pub cache_control: Option<bun_core::Utf8Bytes<'static>>,
     pub content_disposition: Option<bun_core::Utf8Bytes<'static>>,
     pub content_type: Option<bun_core::Utf8Bytes<'static>>,
     pub content_encoding: Option<bun_core::Utf8Bytes<'static>>,
+    /// What the file or the client gives an upload for a header that `options` does not set.
+    pub inherited: Option<Arc<PutHeaderDefaults>>,
     /// indicates if requester pays for the request (for requester pays buckets)
     pub request_payer: bool,
     /// indicates if the credentials have changed
@@ -1119,8 +1134,13 @@ pub struct S3CredentialsWithOptions {
 impl S3CredentialsWithOptions {
     /// The object metadata of an upload with these options. `content_type` is the destination's.
     pub fn put_headers<'a>(&'a self, content_type: Option<&'a [u8]>) -> PutHeaders<'a> {
+        let inherited = self.inherited.as_deref();
         PutHeaders {
             content_type,
+            cache_control: self
+                .cache_control
+                .as_deref()
+                .or_else(|| inherited.and_then(|defaults| defaults.cache_control.as_deref())),
             content_disposition: self.content_disposition.as_deref(),
             content_encoding: self.content_encoding.as_deref(),
             acl: self.acl,
@@ -1138,6 +1158,7 @@ impl S3CredentialsWithOptions {
 #[derive(Clone, Copy, Default)]
 pub struct PutHeaders<'a> {
     pub content_type: Option<&'a [u8]>,
+    pub cache_control: Option<&'a [u8]>,
     pub content_disposition: Option<&'a [u8]>,
     pub content_encoding: Option<&'a [u8]>,
     pub acl: Option<ACL>,
@@ -1147,6 +1168,7 @@ pub struct PutHeaders<'a> {
 /// [`PutHeaders`] for an upload that outlives the call that started it.
 pub struct PutHeadersOwned {
     content_type: Option<Box<[u8]>>,
+    cache_control: Option<Box<[u8]>>,
     content_disposition: Option<Box<[u8]>>,
     content_encoding: Option<Box<[u8]>>,
     acl: Option<ACL>,
@@ -1157,6 +1179,7 @@ impl PutHeadersOwned {
     pub fn new(headers: &PutHeaders<'_>) -> Self {
         Self {
             content_type: headers.content_type.map(Box::from),
+            cache_control: headers.cache_control.map(Box::from),
             content_disposition: headers.content_disposition.map(Box::from),
             content_encoding: headers.content_encoding.map(Box::from),
             acl: headers.acl,
@@ -1167,11 +1190,34 @@ impl PutHeadersOwned {
     pub fn borrow(&self) -> PutHeaders<'_> {
         PutHeaders {
             content_type: self.content_type.as_deref(),
+            cache_control: self.cache_control.as_deref(),
             content_disposition: self.content_disposition.as_deref(),
             content_encoding: self.content_encoding.as_deref(),
             acl: self.acl,
             storage_class: self.storage_class,
         }
+    }
+}
+
+/// The headers that a client or a file stores for its uploads. A struct behind one pointer, so
+/// that a file without a default costs a null pointer and a file of a client shares the client's.
+pub struct PutHeaderDefaults {
+    pub cache_control: Option<Box<[u8]>>,
+}
+
+impl PutHeaderDefaults {
+    /// What a client or a file stores: the values of its options, else what it inherits.
+    pub fn merged(parsed: &S3CredentialsWithOptions) -> Option<Arc<Self>> {
+        match parsed.cache_control.as_deref() {
+            Some(cache_control) => Some(Arc::new(Self {
+                cache_control: Some(Box::from(cache_control)),
+            })),
+            None => parsed.inherited.clone(),
+        }
+    }
+
+    pub fn estimated_size(&self) -> usize {
+        size_of::<Self>() + self.cache_control.as_deref().map_or(0, <[u8]>::len)
     }
 }
 
@@ -1182,6 +1228,7 @@ impl PutHeadersOwned {
 /// Headers must be in alphabetical order per AWS Signature V4 spec.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SignedHeadersKey {
+    pub cache_control: bool,
     pub content_disposition: bool,
     pub content_encoding: bool,
     pub content_md5: bool,
@@ -1204,6 +1251,9 @@ impl SignedHeaders {
                 buf[n..n + s.len()].copy_from_slice(s);
                 n += s.len();
             }};
+        }
+        if key.cache_control {
+            push!(b"cache-control;");
         }
         if key.content_disposition {
             push!(b"content-disposition;");
@@ -1246,6 +1296,7 @@ impl CanonicalRequest {
         method: &[u8],
         path: &[u8],
         query: &[u8],
+        cache_control: Option<&[u8]>,
         content_disposition: Option<&[u8]>,
         content_encoding: Option<&[u8]>,
         content_md5: Option<&[u8]>,
@@ -1268,6 +1319,9 @@ impl CanonicalRequest {
             BStr::new(path),
             BStr::new(query)
         );
+        if key.cache_control {
+            w!("cache-control:{}\n", BStr::new(cache_control.unwrap()));
+        }
         if key.content_disposition {
             w!(
                 "content-disposition:{}\n",

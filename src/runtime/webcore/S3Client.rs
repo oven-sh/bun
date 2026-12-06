@@ -8,8 +8,10 @@ use crate::webcore::s3::MultiPartUploadOptions;
 use crate::webcore::s3::client::{ACL, S3Credentials, StorageClass};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{ConsoleFormatter, ErrorCode, JSGlobalObject, JSValue, JsResult};
+use bun_s3_signing::PutHeaderDefaults;
+use std::sync::Arc;
 
-use super::s3_file as S3File;
+use super::s3_file::{self as S3File, StoredHeaders};
 
 bun_core::declare_scope!(S3Client, visible);
 
@@ -263,9 +265,22 @@ pub(crate) struct S3Client {
     pub(crate) acl: Option<ACL>,
     pub(crate) storage_class: Option<StorageClass>,
     pub(crate) request_payer: bool,
+    /// The headers that the client gives each upload of its files.
+    pub(crate) header_defaults: Option<Arc<PutHeaderDefaults>>,
 }
 
 impl S3Client {
+    pub(crate) fn from_options(aws_options: &bun_s3_signing::S3CredentialsWithOptions) -> Self {
+        S3Client {
+            header_defaults: PutHeaderDefaults::merged(aws_options),
+            credentials: aws_options.credentials.dupe(),
+            options: aws_options.options,
+            acl: aws_options.acl,
+            storage_class: aws_options.storage_class,
+            request_payer: aws_options.request_payer,
+        }
+    }
+
     pub(crate) fn constructor(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<Self> {
         let global = cx.global();
         // `Transpiler::env_mut` is the safe accessor for the process-singleton
@@ -288,13 +303,7 @@ impl S3Client {
             false,
             global,
         )?;
-        Ok(S3Client {
-            credentials: aws_options.credentials.dupe(),
-            options: aws_options.options,
-            acl: aws_options.acl,
-            storage_class: aws_options.storage_class,
-            request_payer: aws_options.request_payer,
-        })
+        Ok(Self::from_options(&aws_options))
     }
 
     pub(crate) fn write_format<F, W, const ENABLE_ANSI_COLORS: bool>(
@@ -348,6 +357,7 @@ impl S3Client {
         global: &JSGlobalObject,
         path: PathLike<'static>,
         options: Option<JSValue>,
+        stored_headers: StoredHeaders,
     ) -> JsResult<crate::webcore::blob::Blob> {
         S3File::construct_s3_file_with_s3_credentials_and_options(
             global,
@@ -358,6 +368,8 @@ impl S3Client {
             self.acl,
             self.storage_class,
             self.request_payer,
+            self.header_defaults.as_ref(),
+            stored_headers,
         )
     }
 
@@ -383,7 +395,7 @@ impl S3Client {
                     .throw(),
             });
         };
-        self.construct_blob(global, path, options)
+        self.construct_blob(global, path, options, StoredHeaders::Inherited)
     }
 
     pub(crate) fn file(
@@ -405,7 +417,9 @@ impl S3Client {
             }
         };
         let options = opt_js(options.to_js());
-        Ok(self.construct_blob(global, path, options)?.into_js(global))
+        Ok(self
+            .construct_blob(global, path, options, StoredHeaders::Merged)?
+            .into_js(global))
     }
 
     pub(crate) fn presign(&self, cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
@@ -503,7 +517,7 @@ impl S3Client {
         }
 
         let options = opt_js(options.to_js());
-        let blob = self.construct_blob(global, path, options)?;
+        let blob = self.construct_blob(global, path, options, StoredHeaders::Inherited)?;
         // Move into `PathOrBlob` directly; cleanup of the moved-out value is
         // handled by `Drop`.
         let mut blob_internal = crate::webcore::node_types::PathOrBlob::Blob(Box::new(blob));
@@ -537,6 +551,8 @@ impl S3Client {
             None,
             None,
             self.request_payer,
+            None,
+            StoredHeaders::Inherited,
         )?;
 
         let store = blob.store.get().as_ref().unwrap().clone();
@@ -717,6 +733,7 @@ impl S3Client {
             PathLike::default(),
             options,
             &existing_credentials,
+            StoredHeaders::Inherited,
         )?;
 
         let store = blob.store.get().as_ref().unwrap().clone();

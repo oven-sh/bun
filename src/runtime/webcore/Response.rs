@@ -864,6 +864,7 @@ impl Response {
                             content_hash: None,
                             content_md5: None,
                             search_params: None,
+                            cache_control: None,
                             content_disposition: None,
                             content_type: None,
                             content_encoding: None,

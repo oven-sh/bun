@@ -1236,6 +1236,7 @@ impl BlobExt for Blob {
                 );
             }
 
+            // Without options, a writer takes the header defaults of the file and no other stored option.
             return crate::webcore::s3::client::writable_stream(
                 s3.get_credentials().clone(),
                 path,
@@ -1243,6 +1244,10 @@ impl BlobExt for Blob {
                 Default::default(),
                 &bun_s3_signing::PutHeaders {
                     content_type: self.content_type_or_mime_type(),
+                    cache_control: s3
+                        .header_defaults
+                        .as_deref()
+                        .and_then(|defaults| defaults.cache_control.as_deref()),
                     ..Default::default()
                 },
                 s3.request_payer,

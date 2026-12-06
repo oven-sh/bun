@@ -352,6 +352,38 @@ declare module "bun" {
     contentEncoding?: string | undefined;
 
     /**
+     * The Cache-Control header value to store with the object.
+     * S3 returns it when the object is downloaded, so browsers and CDNs
+     * use it to decide how long to cache the object.
+     *
+     * Set it on the client or the file to apply it to each upload,
+     * or on a single write. The value of the write wins, then the file,
+     * then the client. An empty string or `undefined` keeps the default.
+     *
+     * Only uploads use it. It has no effect on reads, `delete`, `list`
+     * or presigned URLs.
+     *
+     * @example
+     * ```ts
+     * // Setting the cache lifetime of one upload
+     * await s3.write("app.3f9a1c.js", bundle, {
+     *   cacheControl: "public, max-age=31536000, immutable"
+     * });
+     * ```
+     *
+     * @example
+     * ```ts
+     * // Setting a default for each upload of a client
+     * const assets = new S3Client({
+     *   bucket: "assets",
+     *   cacheControl: "public, max-age=3600"
+     * });
+     * await assets.write("logo.png", logo);
+     * ```
+     */
+    cacheControl?: string | undefined;
+
+    /**
      * The storage class for the object. By default, Amazon S3 stores newly
      * created objects in the `STANDARD` storage class.
      *

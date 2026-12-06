@@ -29,3 +29,12 @@ doFileOps(
     type: "application/octet-stream",
   }),
 );
+
+doFileOps(
+  new Bun.S3Client({
+    cacheControl: "public, max-age=3600",
+  }).file("stream.bin", { cacheControl: "no-store" }),
+);
+
+s3.write("stream.bin", "data", { cacheControl: "public, max-age=31536000, immutable" });
+s3.file("stream.bin").writer({ cacheControl: "no-cache" });

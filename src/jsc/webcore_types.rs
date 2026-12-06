@@ -787,6 +787,8 @@ pub mod store {
         pub acl: Option<bun_s3_signing::ACL>,
         pub storage_class: Option<bun_s3_signing::StorageClass>,
         pub request_payer: bool,
+        /// The headers that the file gives each upload. A file that sets none shares its client's.
+        pub header_defaults: Option<std::sync::Arc<bun_s3_signing::PutHeaderDefaults>>,
     }
 
     impl S3 {
@@ -802,6 +804,10 @@ pub mod store {
                     .as_ref()
                     .map(|c| c.estimated_size())
                     .unwrap_or(0)
+                + self
+                    .header_defaults
+                    .as_deref()
+                    .map_or(0, bun_s3_signing::PutHeaderDefaults::estimated_size)
         }
 
         pub fn path(&self) -> &[u8] {
@@ -833,12 +839,16 @@ pub mod store {
                 acl: None,
                 storage_class: None,
                 request_payer: false,
+                header_defaults: None,
             }
         }
     }
 
     // No explicit `Drop`: the owned fields (`pathlike`, `credentials`) are
     // all released by `PathLike::drop` / `Option<Arc<_>>::drop`.
+
+    // Every blob allocates a `Store`: what an S3 file keeps must not make it larger than a local file's.
+    const _: () = assert!(size_of::<Data>() <= size_of::<File>() + size_of::<usize>());
 
     // ────────────────────────────────────────────────────────────────────
     // Store impl

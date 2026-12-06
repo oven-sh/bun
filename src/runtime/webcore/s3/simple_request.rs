@@ -525,6 +525,7 @@ pub(crate) fn execute_simple_s3_request(
             path: options.path,
             method: options.method,
             search_params: options.search_params,
+            cache_control: options.headers.cache_control,
             content_disposition: options.headers.content_disposition,
             content_encoding: options.headers.content_encoding,
             acl: options.headers.acl,

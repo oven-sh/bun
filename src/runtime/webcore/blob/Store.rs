@@ -212,7 +212,7 @@ impl S3Ext for S3 {
         // private intrusive ref-count and cannot be struct-copied; the impl deep-copies
         // internally.
         use crate::webcore::s3_client::S3CredentialsExt as _;
-        S3Credentials::get_credentials_with_options(
+        let mut parsed = S3Credentials::get_credentials_with_options(
             self.get_credentials(),
             self.options,
             options,
@@ -220,7 +220,9 @@ impl S3Ext for S3 {
             self.storage_class,
             self.request_payer,
             global_object,
-        )
+        )?;
+        parsed.inherited.clone_from(&self.header_defaults);
+        Ok(parsed)
     }
 
     fn unlink(

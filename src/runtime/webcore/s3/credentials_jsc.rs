@@ -224,6 +224,22 @@ pub(crate) fn get_credentials_with_options(
                 new_credentials.storage_class = Some(storage_class);
             }
 
+            if let Some(utf8) = get_truthy_string_utf8(opts, global_object, b"cacheControl", true)?
+            {
+                if contains_newline_or_nul(utf8.slice()) {
+                    return Err(global_object.throw_invalid_arguments(format_args!(
+                        "cacheControl must not contain newline characters (CR/LF) or null bytes"
+                    )));
+                }
+                // A field value has no whitespace at its ends, and the store signs it without.
+                let value = strings::trim(utf8.slice(), b" \t");
+                new_credentials.cache_control = match value.len() {
+                    0 => None,
+                    len if len == utf8.slice().len() => Some(utf8),
+                    _ => Some(bun_core::Utf8Bytes::Owned(value.to_vec())),
+                };
+            }
+
             if let Some(utf8) =
                 get_truthy_string_utf8(opts, global_object, b"contentDisposition", true)?
             {
@@ -265,7 +281,7 @@ pub(crate) fn get_credentials_with_options(
 
 /// What [`get_credentials_with_options`] would read now, for a write that begins later.
 pub(crate) fn copy_options(options: JSValue, global: &JSGlobalObject) -> JsResult<JSValue> {
-    const NAMES: [&str; 17] = [
+    const NAMES: [&str; 18] = [
         "accessKeyId",
         "secretAccessKey",
         "region",
@@ -279,6 +295,7 @@ pub(crate) fn copy_options(options: JSValue, global: &JSGlobalObject) -> JsResul
         "retry",
         "acl",
         "storageClass",
+        "cacheControl",
         "contentDisposition",
         "type",
         "contentEncoding",

@@ -30,6 +30,7 @@ use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr;
 use std::collections::BTreeMap;
 
+use bun_core::ffi::wstr_units;
 use bun_core::strings::{ToUTF16Error, to_utf16_alloc_for_real};
 use bun_core::vec::try_zeroed;
 use bun_core::{WStr, WStrRef, bytes_of_mut, slice_as_bytes_mut, w};
@@ -86,11 +87,33 @@ const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 const RT_VERSION: u16 = 16;
 const VS_VERSION_INFO: u16 = 1;
-const DEFAULT_ICON_GROUP: u16 = 0;
+const DEFAULT_ICON_GROUP: u16 = 1;
 
 /// `MAKEINTRESOURCEW`
 fn int_resource(id: u16) -> LPCWSTR {
     ptr::without_provenance(id.into())
+}
+
+enum Name {
+    Id(u16),
+    /// Ends with a NUL.
+    String(Vec<u16>),
+}
+
+impl Name {
+    fn as_ptr(&self) -> LPCWSTR {
+        match self {
+            Self::Id(id) => int_resource(*id),
+            Self::String(string) => string.as_ptr(),
+        }
+    }
+
+    fn id(&self) -> Option<u16> {
+        match self {
+            Self::Id(id) => Some(*id),
+            Self::String(_) => None,
+        }
+    }
 }
 
 /// An executable that is mapped for reading its resources.
@@ -114,25 +137,34 @@ impl Module {
         Ok(Self(module))
     }
 
-    /// Leaves out the resources whose name is a string.
-    fn ids(&self, kind: u16) -> Vec<u16> {
+    /// In the order of the file: strings, then numbers.
+    fn names(&self, kind: u16) -> Vec<Name> {
         unsafe extern "system" fn push(
             _: HMODULE,
             _: LPCWSTR,
             name: LPCWSTR,
-            ids: *mut c_void,
+            names: *mut c_void,
         ) -> BOOL {
+            let name = match u16::try_from(name.addr()) {
+                Ok(id) => Name::Id(id),
+                // SAFETY: what is not an id is a NUL-terminated string, valid during the call.
+                Err(_) => Name::String([unsafe { wstr_units(name) }, &[0]].concat()),
+            };
             // SAFETY: the pointer passed to `EnumResourceNamesW` below, which has not returned.
-            unsafe { &mut *ids.cast::<Vec<u16>>() }.extend(u16::try_from(name.addr()));
+            unsafe { &mut *names.cast::<Vec<Name>>() }.push(name);
             TRUE
         }
-        let mut ids = Vec::<u16>::new();
-        // SAFETY: the module is loaded, and `ids` outlives the call.
-        unsafe { EnumResourceNamesW(self.0, int_resource(kind), push, (&raw mut ids).cast()) };
-        ids
+        let mut names = Vec::<Name>::new();
+        // SAFETY: the module is loaded, and `names` outlives the call.
+        unsafe { EnumResourceNamesW(self.0, int_resource(kind), push, (&raw mut names).cast()) };
+        names
     }
 
-    fn languages(&self, kind: u16, id: u16) -> Vec<u16> {
+    fn ids(&self, kind: u16) -> Vec<u16> {
+        self.names(kind).iter().filter_map(Name::id).collect()
+    }
+
+    fn languages(&self, kind: u16, name: &Name) -> Vec<u16> {
         unsafe extern "system" fn push(
             _: HMODULE,
             _: LPCWSTR,
@@ -144,10 +176,10 @@ impl Module {
             unsafe { &mut *languages.cast::<Vec<u16>>() }.push(language);
             TRUE
         }
-        let (kind, id) = (int_resource(kind), int_resource(id));
+        let (kind, name) = (int_resource(kind), name.as_ptr());
         let mut languages = Vec::<u16>::new();
-        // SAFETY: the module is loaded, and `languages` outlives the call.
-        unsafe { EnumResourceLanguagesW(self.0, kind, id, push, (&raw mut languages).cast()) };
+        // SAFETY: the module is loaded, and `name` and `languages` outlive the call.
+        unsafe { EnumResourceLanguagesW(self.0, kind, name, push, (&raw mut languages).cast()) };
         languages
     }
 
@@ -182,7 +214,7 @@ impl Module {
     fn versions(&self) -> Result<BTreeMap<u16, VersionInfo>, RescleError> {
         let mut versions = BTreeMap::new();
         for id in self.ids(RT_VERSION) {
-            for language in self.languages(RT_VERSION, id) {
+            for language in self.languages(RT_VERSION, &Name::Id(id)) {
                 let Some(data) = self.data(RT_VERSION, VS_VERSION_INFO, language) else {
                     break;
                 };
@@ -193,11 +225,11 @@ impl Module {
         Ok(versions)
     }
 
-    fn icon_group(&self) -> IconGroup {
+    fn icon_groups(&self) -> IconGroups {
         let list = |kind| {
             let ids = self.ids(kind).into_iter();
             ids.flat_map(move |id| {
-                let languages = self.languages(kind, id).into_iter();
+                let languages = self.languages(kind, &Name::Id(id)).into_iter();
                 languages.map(move |language| (language, id))
             })
         };
@@ -205,8 +237,12 @@ impl Module {
         let language = list(RT_ICON).chain(group).min();
         let language = language.map_or(LANG_EN_US, |(language, _)| language);
         let group = group.filter(|group| group.0 == language);
-        IconGroup {
+        let first = self.names(RT_GROUP_ICON).into_iter().next();
+        IconGroups {
             id: group.map_or(DEFAULT_ICON_GROUP, |(_, id)| id),
+            named: first.filter(|name| {
+                name.id().is_none() && self.languages(RT_GROUP_ICON, name).contains(&language)
+            }),
             language,
         }
     }
@@ -232,11 +268,11 @@ impl Update {
     }
 
     /// Empty `data` deletes the resource.
-    fn set(&self, kind: u16, id: u16, language: u16, data: &[u8]) -> Result<(), Win32Error> {
-        let (kind, id, len) = (int_resource(kind), int_resource(id), data.len() as DWORD);
+    fn set(&self, kind: u16, name: &Name, language: u16, data: &[u8]) -> Result<(), Win32Error> {
+        let (kind, name, len) = (int_resource(kind), name.as_ptr(), data.len() as DWORD);
         let data = data.first().map_or(ptr::null(), |_| data.as_ptr().cast());
-        // SAFETY: the update has not ended, and `data` is readable for `len` bytes.
-        check(unsafe { UpdateResourceW(self.0, kind, id, language, data, len) })
+        // SAFETY: the update has not ended, `name` is live, and `data` is readable for `len` bytes.
+        check(unsafe { UpdateResourceW(self.0, kind, name, language, data, len) })
     }
 
     fn commit(self) -> Result<(), Win32Error> {
@@ -252,9 +288,11 @@ impl Drop for Update {
     }
 }
 
-/// The group to replace or add.
-struct IconGroup {
+/// The groups to replace or add.
+struct IconGroups {
     id: u16,
+    /// It comes before the numbers, so Windows shows it as the icon of the file.
+    named: Option<Name>,
     language: u16,
 }
 
@@ -328,16 +366,20 @@ fn until_nul(text: &[u16]) -> &[u16] {
 fn commit(
     exe_path: &WStr,
     versions: &[(u16, Vec<u8>)],
-    icon: Option<(IconGroup, Icon)>,
+    icon: Option<(IconGroups, Icon)>,
 ) -> Result<(), Win32Error> {
     let update = Update::begin(exe_path)?;
     for (language, version) in versions {
-        update.set(RT_VERSION, VS_VERSION_INFO, *language, version)?;
+        update.set(RT_VERSION, &Name::Id(VS_VERSION_INFO), *language, version)?;
     }
-    if let Some((IconGroup { id, language }, icon)) = icon {
-        update.set(RT_GROUP_ICON, id, language, &icon.group)?;
+    if let Some((groups, icon)) = icon {
+        let language = groups.language;
+        update.set(RT_GROUP_ICON, &Name::Id(groups.id), language, &icon.group)?;
+        if let Some(name) = groups.named.filter(|_| !icon.images.is_empty()) {
+            update.set(RT_GROUP_ICON, &name, language, &icon.group)?;
+        }
         for (image, id) in icon.images.iter().zip(icon::image_ids()) {
-            update.set(RT_ICON, id, language, image)?;
+            update.set(RT_ICON, &Name::Id(id), language, image)?;
         }
     }
     update.commit()
@@ -366,7 +408,7 @@ pub fn set_windows_metadata(
 
     let icon = match icon_path.filter(|path| !until_nul(path).is_empty()) {
         Some(path) => match Icon::read(&path) {
-            Ok(icon) => Some((module.icon_group(), icon)),
+            Ok(icon) => Some((module.icon_groups(), icon)),
             Err(message) => {
                 let path = bun_core::fmt::utf16(until_nul(&path));
                 bun_core::pretty_errorln!("{} '{}'", message, path);

@@ -672,6 +672,14 @@ describe.skipIf(!isWindows).concurrent("Windows compile metadata", () => {
         ProductName: "App with Icon",
         ProductVersion: "2.0.0.0",
       });
+
+      const group = Buffer.concat([icoHeader.subarray(0, 18), u16(1)]);
+      const resources = readResources(await fs.readFile(outfile));
+      expect(resources.filter(([type]) => type === RT_ICON || type === RT_GROUP_ICON)).toEqual([
+        [RT_ICON, 1, 1033, Buffer.alloc(0x168)], // The file ends before the image.
+        [RT_GROUP_ICON, "IDI_MYICON", 1033, group],
+        [RT_GROUP_ICON, 1, 1033, group],
+      ]);
     });
   });
 });
@@ -910,6 +918,75 @@ describe.skipIf(!isWindows).concurrent("resources of the template", () => {
         titled,
       ],
     });
+  });
+
+  // https://github.com/oven-sh/bun/issues/32428
+  // https://github.com/oven-sh/bun/issues/49683
+  test.each([
+    { before: ["IDI_MYICON"], after: { IDI_MYICON: "new", 1: "new" } },
+    { before: ["IDI_MYICON", 0], after: { IDI_MYICON: "new", 0: "new" } },
+    { before: ["A", "B", 2, 3], after: { A: "new", B: "old", 2: "new", 3: "old" } },
+    { before: [], after: { 1: "new" } },
+  ])("--windows-icon with the groups $before", async ({ before, after }) => {
+    const old = icon(Buffer.from("old")).group;
+    const { file, group } = icon(Buffer.from("small"), Buffer.from("large"));
+    const template = before.map((name): Resource => [RT_GROUP_ICON, name, 1033, old]);
+    const { resources, ...rest } = await compile(
+      [[RT_ICON, 1, 1033, Buffer.from("old")], ...template, plain],
+      ["--windows-icon=a.ico"],
+      { "a.ico": file },
+    );
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
+    const groups = resources.filter(([type]) => type === RT_GROUP_ICON);
+    const which = (data: Buffer) => (data.equals(group) ? "new" : data.equals(old) ? "old" : data);
+    expect(Object.fromEntries(groups.map(([, name, , data]) => [name, which(data)]))).toEqual(after);
+  });
+
+  test.each([
+    { image: 1031, name: 5, language: 1033, written: [1, 1031] },
+    { image: 1031, name: "A", language: 1033, written: [1, 1031] },
+    { image: 1033, name: 5, language: 1031, written: [5, 1031] },
+  ])("--windows-icon with an image in $image and the group $name in $language", async row => {
+    const old: Resource = [RT_GROUP_ICON, row.name, row.language, icon(Buffer.from("old")).group];
+    const { file, group } = icon(Buffer.from("small"), Buffer.from("large"));
+    const { resources, ...rest } = await compile(
+      [[RT_ICON, 1, row.image, Buffer.from("old")], old, plain],
+      ["--windows-icon=a.ico"],
+      { "a.ico": file },
+    );
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
+    const written = resources.filter(([type, , , data]) => type === RT_GROUP_ICON && data.equals(group));
+    expect(written.map(([, name, language]) => [name, language])).toEqual([row.written]);
+  });
+
+  test.each([
+    { images: [Buffer.from("small"), Buffer.from("large")], shown: "new" },
+    { images: [], shown: "old" },
+  ])("Bun.build() with an icon leaves the $shown group first", async ({ images, shown }) => {
+    const old = icon(Buffer.from("old")).group;
+    const { file, group } = icon(...images);
+    using dir = tempDir("windows-resources-api-icon", {
+      "app.js": "",
+      "a.ico": file,
+      "template.exe": templateWith([
+        [RT_ICON, 1, 1033, Buffer.from("old")],
+        [RT_GROUP_ICON, "IDI_MYICON", 1033, old],
+        plain,
+      ]),
+    });
+    const outfile = join(String(dir), "app.exe");
+    await Bun.build({
+      entrypoints: [join(String(dir), "app.js")],
+      compile: {
+        executablePath: join(String(dir), "template.exe"),
+        outfile,
+        windows: { icon: join(String(dir), "a.ico") },
+      },
+    });
+    expect(readResources(await fs.readFile(outfile)).filter(([type]) => type === RT_GROUP_ICON)).toEqual([
+      [RT_GROUP_ICON, "IDI_MYICON", 1033, shown === "new" ? group : old],
+      [RT_GROUP_ICON, 1, 1033, group],
+    ]);
   });
 
   test.each([

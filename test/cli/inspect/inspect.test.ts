@@ -414,14 +414,14 @@ describe("BUN_INSPECT=<host:port>?wait=1", () => {
 
   // https://github.com/oven-sh/bun/issues/20253
   describe("in a compiled executable", () => {
-    let dir = "";
+    let dir: ReturnType<typeof tempDir> | undefined;
     let exe = "";
     beforeAll(
       async () => {
-        dir = String(tempDir("inspect-compiled", { "app.js": script }));
-        exe = join(dir, isWindows ? "app.exe" : "app");
+        dir = tempDir("inspect-compiled", { "app.js": script });
+        exe = join(String(dir), isWindows ? "app.exe" : "app");
         await using build = spawn({
-          cmd: [bunExe(), "build", "--compile", join(dir, "app.js"), "--outfile", exe],
+          cmd: [bunExe(), "build", "--compile", join(String(dir), "app.js"), "--outfile", exe],
           env: bunEnv,
           stdout: "ignore",
           stderr: "pipe",
@@ -431,7 +431,7 @@ describe("BUN_INSPECT=<host:port>?wait=1", () => {
       },
       isASAN ? 180_000 : 60_000,
     );
-    afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+    afterAll(() => dir?.[Symbol.dispose]());
 
     test("a client attaches at the path", async () => {
       const waiting = await spawnWaiting(port => `127.0.0.1:${port}/own?wait=1`, [exe]);

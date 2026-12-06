@@ -314,6 +314,7 @@ const aotTestsThatAskTheSystem = [
   "aot/code-from-disk",
   "aot/carrier-executable",
   "aot/cli/carrier-identity",
+  "aot/cli/cross-compile",
   "aot/cli/executable-record",
   "aot/cli/image-rejection",
   "aot/every-image-of-an-executable-has-its-map",
@@ -2777,6 +2778,8 @@ async function spawnBunTest(
 }
 
 function getTestTimeout(testPath: string): number {
+  // It builds for every platform that we release.
+  if (testPath.includes("cross-compile-between-machines")) return 30 * 60_000;
   if (
     /integration|3rd_party|docker|bun-install-registry|bun-security-scanner-matrix|v8|bundler_compile|tonic|test[\\/]napi/i.test(
       testPath,

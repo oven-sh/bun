@@ -53,7 +53,9 @@ fn run(ctx: Context<'_>, origin: RequestOrigin) -> Result<(), crate::Error> {
     compile_options::check_build_conflicts(&ctx, origin);
     compile_options::note_options_without_effect(&ctx);
     ctx.bundler_options.output_format = Format::Esm;
-    ctx.bundler_options.compile_target = CompileTarget::default();
+    if ctx.bundler_options.compile_target.is_this_bun() {
+        ctx.bundler_options.compile_target = CompileTarget::default();
+    }
 
     if !has_compiler() {
         exit_with_failure(

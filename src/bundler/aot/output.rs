@@ -6,7 +6,7 @@ use bun_aot::Compilation;
 use bun_aot::compile::{EntryPointPaths, ProgramSummary};
 use bun_ast::Loader;
 use bun_paths::portable;
-use bun_resolver::compiled_program::name_in_plain_executable;
+use bun_resolver::compiled_program::{name_in_plain_executable, public_path_with_slashes};
 use bun_sema::util::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 
@@ -150,9 +150,7 @@ fn collect_output_files(
     }
     // The files of an executable are named with forward slashes on every host.
     let graph_paths = entry_paths.iter().map(|entry| {
-        let mut graph_path = entry.public_path.clone();
-        bun_paths::to_portable_in_place::<u8>(&mut graph_path);
-        graph_path
+        public_path_with_slashes(names.module_prefix, &entry.public_path).into_owned()
     });
     let graph_paths: Vec<Vec<u8>> = graph_paths.collect();
     let file_names = names.file_names(&graph_paths);

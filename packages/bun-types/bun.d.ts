@@ -4137,7 +4137,7 @@ declare module "bun" {
      * Built-in objects such as `Object.prototype`, `Array.prototype` and `Promise` are read-only in
      * the executable. Assigning to one throws a `TypeError`. Breakpoints aren't available.
      *
-     * Requires a `target` that matches the platform and Bun version running the build. `format` has
+     * `target` can name any platform, but only the version of Bun that runs the build. `format` has
      * no effect: each file keeps the module format it is written in.
      *
      * Equivalent CLI flag: `--aot`

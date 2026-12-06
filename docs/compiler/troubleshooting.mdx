@@ -44,7 +44,8 @@ An `error` stops the build. After a `warn`, you still get an executable, but the
 | `TS100064: this import path isn't a constant`   | The build may not find the file. [Pass it as another entry point](/compiler/compatibility#a-file-that-isnt-in-the-executable), then [silence the warning](#silence-a-warning) |
 | `TS100064: this call loads a module`            | Import the `node:` or `bun:` module by name somewhere in your program                                                                                                         |
 | `TS100080`, `TS100091`, `TS100092`, `TS100093`  | [Loader hooks and `require.cache`](/compiler/compatibility#loader-hooks-and-the-module-cache) don't reach compiled modules                                                    |
-| `bun compile can't cross-compile`               | Build on that platform, or pass `--no-aot`                                                                                                                                    |
+| `can't build for another version of Bun`        | Remove the version from `--target`, build with that version, or pass `--no-aot`                                                                                               |
+| `can't run code compiled by this Bun`           | The executable of the target has to be the [same build of Bun](/compiler/aot#cross-compile) as the one that compiles                                                          |
 | `--aot does not apply to a package.json script` | Put `--aot` on the `bun` command inside the script                                                                                                                            |
 | `this build of Bun doesn't support --trim`      | Use a release of Bun, not one you built                                                                                                                                       |
 

@@ -13,7 +13,7 @@ use bun_paths::{Path, path_buffer_pool, to_portable};
 use bun_resolver::compiled_program::{
     CompiledEntryPoint, CompiledFurtherPackageName, CompiledPackageName, CompiledPathAlias,
     CompiledProgram, FoundForFileSystemAlone, ImageFile, NamesReadLater, RefusedData,
-    compare_source_paths, name_in_plain_executable,
+    compare_source_paths_on, name_in_plain_executable,
 };
 use bun_resolver::package_names::FurtherPackageName;
 use bun_sys::{Fd, Stat};
@@ -256,6 +256,7 @@ pub(crate) fn append_record(
     image: StringPointer,
     paths: &[EntryPointPathPointers],
     file_indices: &[Option<u32>],
+    is_for_windows: bool,
 ) -> crate::Result<()> {
     let entry_points = input.entry_points;
     let entry_point_count = u32::try_from(entry_points.len()).map_err(|_| CORRUPTED)?;
@@ -282,7 +283,8 @@ pub(crate) fn append_record(
     }
     let mut source_path_order: Vec<u32> = (0..entry_point_count).collect();
     index_sort::sort_slice_unstable_by(&mut source_path_order, |&a, &b| {
-        compare_source_paths(entries[a as usize].1, entries[b as usize].1).then(a.cmp(&b))
+        compare_source_paths_on(is_for_windows, entries[a as usize].1, entries[b as usize].1)
+            .then(a.cmp(&b))
     });
     let records: Vec<CompiledEntryPointRecord> = entries.iter().map(|entry| entry.0).collect();
     let module_paths = entries
@@ -2666,7 +2668,14 @@ pub(crate) mod tests {
         let image = append_image(&mut builder, input, ImagePlace::InGraph)?;
         let paths = append_entry_point_paths(&mut builder, input);
         let record_at = builder.len;
-        append_record(&mut builder, input, image, &paths, file_indices)?;
+        append_record(
+            &mut builder,
+            input,
+            image,
+            &paths,
+            file_indices,
+            cfg!(windows),
+        )?;
         Ok((builder.written_slice().to_vec(), record_at, image))
     }
 

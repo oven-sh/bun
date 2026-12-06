@@ -1,7 +1,7 @@
 use bun_aot_interface as interface;
 use bun_aot_interface::Opaque;
 use bun_ast::Log;
-use bun_options_types::aot_options::{AotOptions, ExplainSet};
+use bun_options_types::aot_options::{AotOptions, ExplainSet, TargetArchitecture};
 use bun_sema::atom::Interner;
 use bun_sema::check::aot::NamedValues;
 use bun_sema::hir_from_data::DataValue;
@@ -86,8 +86,8 @@ interface::define_linked_functions! {
         parse_json(text, arena, atoms)
     }
 
-    fn bun_aot_check_option_word(earlier_words: &[Box<[u8]>], word: &[u8]) -> Result<(), RejectedOptionWord> {
-        engine::check_option_word(earlier_words, word)
+    fn bun_aot_check_option_word(earlier_words: &[Box<[u8]>], word: &[u8], architecture: Option<TargetArchitecture>) -> Result<(), RejectedOptionWord> {
+        engine::check_option_word(earlier_words, word, architecture)
     }
 
     fn bun_aot_used_features(result: &interface::engine::EngineResult) -> UsedFeatures {

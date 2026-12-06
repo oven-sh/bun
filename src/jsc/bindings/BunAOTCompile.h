@@ -23,6 +23,12 @@ struct BunAOTImageFile {
     int64_t offset;
 };
 
+struct BunAOTTarget {
+    size_t imageAlignment;
+    const char* platform;
+    const char* architecture;
+};
+
 struct BunAOTResult;
 
 // Rust names these functions in `extern "C"` blocks of its own, and no compiler compares the two. src/aot/engine.rs, src/aot/engine/shared.rs,
@@ -30,7 +36,7 @@ struct BunAOTResult;
 
 #if ENABLE(AOT)
 // BunAOTCompile.cpp
-extern "C" void Bun__AOT__initializeOptions(JSC::AOT::Wire::CompileOptions*);
+extern "C" void Bun__AOT__initializeOptions(JSC::AOT::Wire::CompileOptions*, BunAOTBytes targetRuntime);
 extern "C" size_t Bun__AOT__applyOptionWord(JSC::AOT::Wire::CompileOptions*, BunAOTBytes word, uint8_t* message, size_t capacity);
 extern "C" BunAOTResult* Bun__AOT__compile(
     BunAOTBytes program,
@@ -44,10 +50,11 @@ extern "C" BunAOTResult* Bun__AOT__compile(
     void (*copyFunctionSource)(void* owner, uint32_t module, uint8_t* destination),
     const uint8_t* (*viewFunctionSource)(void* owner, uint32_t module),
     void (*releaseFunctionSources)(void* owner),
-    BunAOTBytes orderFile);
+    BunAOTBytes orderFile,
+    BunAOTBytes targetRuntime);
 extern "C" BunAOTBytes Bun__AOT__resultSection(const BunAOTResult*, JSC::AOT::Wire::ResultSection);
 extern "C" void Bun__AOT__freeResult(BunAOTResult*);
-extern "C" size_t Bun__AOT__imageAlignment();
+extern "C" BunAOTTarget Bun__AOT__readTarget(const uint8_t* description, size_t size);
 extern "C" void Bun__AOT__relocateImage(uint8_t* image, size_t size, uint64_t address);
 #endif
 extern "C" size_t Bun__AOT__describeDifferenceOfRuntime(const uint8_t* description, size_t size, uint8_t* message, size_t capacity);

@@ -100,6 +100,7 @@ const bunRepoRoot = path.join(CMAKE_BUILD_ROOT, "..", "..");
 
 // Preprocess builtins
 const bundledEntryPoints: string[] = [];
+const textsToBundle: string[] = [];
 for (let i = 0; i < nativeStartIndex; i++) {
   try {
     const file = path.join(BASE, moduleList[i]);
@@ -203,6 +204,7 @@ ${processed.result.slice(1).trim()}
     }
 
     fileToTranspile = "// @ts-nocheck\n" + fileToTranspile;
+    textsToBundle.push(fileToTranspile.replaceAll("\r\n", "\n"));
 
     try {
       await writeFile(outputPath, fileToTranspile);
@@ -439,7 +441,7 @@ writeIfNotChanged(
 //
 // Layout (little-endian u32 unless noted; offsets in the index are relative to `data`):
 //   header:  magic[8] "BUNBLTNS", version, sourceStamp, moduleCount, modulesOffset,
-//            depOffsetsOffset, depsOffset, dataOffset, dataLength, engineStamp, 0
+//            depOffsetsOffset, depsOffset, dataOffset, dataLength, engineStamp, portableSourceStamp
 //   modules: moduleCount × { nameOffset, nameLength, urlOffset, urlLength, codeOffset, codeLength }
 //   depOffsets: u16[moduleCount + 1], deps: u16[]  (see internalModuleDependencyTable)
 //   data:    [builtin functions combined source][\0][module 0][\0][module 1][\0]...[name\0url\0]...
@@ -456,6 +458,12 @@ const BUILTINS_HEADER_SIZE = 48;
 const internalModulesStamp = sourceStamp(
   moduleList.slice(0, nativeStartIndex).map(id => outputs.get(id.slice(0, -3).replaceAll("/", path.sep)) ?? ""),
 );
+
+// The same for every platform, so that `bun compile --target` can tell that an executable has the modules it compiles.
+const portableInternalModulesStamp = sourceStamp([
+  JSON.stringify({ ...define, "process.platform": null, "process.arch": null }),
+  ...textsToBundle,
+]);
 
 // require() edges between JS internal modules (ids are enum order), as offsets into one flat list. `bun build --compile
 // --bytecode` embeds bytecode for the builtins an app imports plus everything reachable through this table.
@@ -532,7 +540,7 @@ let blobDataOffset: number;
     blobDataOffset,
     data.length,
     engineStamp(WEBKIT_VERSION, privateNames),
-    0,
+    portableInternalModulesStamp,
   ].forEach((v, i) => blob.writeUInt32LE(v >>> 0, 8 + i * 4));
   records.forEach((v, i) => blob.writeUInt32LE(v, modulesOffset + i * 4));
   internalModuleDependencyTable.offsets.forEach((v, i) => blob.writeUInt16LE(v, depOffsetsOffset + i * 2));
@@ -605,7 +613,7 @@ struct Header {
   uint32_t dataOffset;
   uint32_t dataLength;
   uint32_t engineStamp;
-  uint32_t reserved;
+  uint32_t portableSourceStamp;
 };
 static_assert(sizeof(Header) == ${BUILTINS_HEADER_SIZE});
 

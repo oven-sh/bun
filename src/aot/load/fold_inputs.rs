@@ -113,15 +113,33 @@ pub(crate) fn create_application_fold_inputs<'s>(
     }
 }
 
+/// `None`: what the manifest says, which is what this Bun was built for.
+#[derive(Copy, Clone, Default)]
+pub(crate) struct NamesOfTarget {
+    pub(crate) platform: Option<&'static str>,
+    pub(crate) architecture: Option<&'static str>,
+}
+
 pub(crate) fn create_runtime_fold_inputs<'s>(
     manifest: &Manifest,
     arena: &'s Arena,
     atoms: &Interner<'s>,
     messages: &LoadMessages,
     platform: Platforms,
+    names_of_target: NamesOfTarget,
     facts: ProgramFacts,
 ) -> FoldInputs<'s> {
     let mut defines = runtime_defines(manifest, arena, atoms, messages);
+    for (name, value) in [
+        (&b"process.platform"[..], names_of_target.platform),
+        (b"process.arch", names_of_target.architecture),
+    ] {
+        let path = define_path(name, arena, atoms);
+        let define = defines.iter_mut().find(|define| define.path == path);
+        if let (Some(define), Some(value)) = (define, value) {
+            define.value = DefineValue::Constant(Constant::String(atoms.intern(value.as_bytes())));
+        }
+    }
     let define_fact = |name: &[u8], holds: bool| Define {
         path: define_path(name, arena, atoms),
         value: DefineValue::Constant(Constant::Boolean(holds)),
@@ -328,6 +346,7 @@ mod tests {
                 atoms,
                 &messages,
                 Platforms::LINUX,
+                NamesOfTarget::default(),
                 facts,
             ),
         };
@@ -404,6 +423,41 @@ mod tests {
             defines[4].value,
             DefineValue::Data(&DataValue::Array(&labels))
         );
+    }
+
+    #[test]
+    fn runtime_sources_are_told_the_platform_and_the_architecture_of_the_target() {
+        let manifest = Manifest::parse(
+            b"bun-builtins-manifest\t6\n\
+              define\tprocess.platform\t\"linux\"\n\
+              define\tprocess.arch\t\"x64\"\n",
+        )
+        .unwrap();
+        for (platform, architecture, holds) in [
+            (None, None, false),
+            (Some("darwin"), None, false),
+            (None, Some("arm64"), false),
+            (Some("darwin"), Some("arm64"), true),
+        ] {
+            let session = Session::new();
+            let (arena, atoms) = (session.arena(), Interner::new_in(&session));
+            let fold = create_runtime_fold_inputs(
+                &manifest,
+                arena,
+                &atoms,
+                &LoadMessages::default(),
+                Platforms::DARWIN,
+                NamesOfTarget {
+                    platform,
+                    architecture,
+                },
+                NO_FACTS,
+            );
+            let source =
+                "if (process.platform === 'darwin' && process.arch === 'arm64') import('./addon');";
+            let sites = analyze(source, &fold, arena, &atoms).import_sites;
+            assert_eq!(sites.len(), usize::from(holds));
+        }
     }
 
     #[test]

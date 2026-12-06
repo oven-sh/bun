@@ -16,6 +16,18 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-hardened-build-compiles-for-its-own-platform-alone.test.ts": {
+    "default": 100,
+    "asan": 400
+  },
+  "aot/cli/cross-compile-between-machines.test.ts": {
+    "default": 200,
+    "asan": 800
+  },
+  "aot/cli/cross-compile.test.ts": {
+    "default": 4700,
+    "asan": 18800
+  },
   "aot/two-captured-variables-that-hold-one-value-end-the-build-of-their-loop.test.ts": {
     "default": 1200,
     "asan": 4800

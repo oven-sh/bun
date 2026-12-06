@@ -19,6 +19,7 @@ builtins/differential.test.ts
 builtins/ways.test.ts
 cell-cage-messages.test.ts
 cli/carrier-identity.test.ts
+cli/cross-compile-between-machines.test.ts
 cli/option-words.test.ts
 code-from-disk.test.ts
 compiled-code-mapping.test.ts

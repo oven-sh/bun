@@ -15,7 +15,7 @@ use crate::load::contents::{
     collect_program_contents, find_named_workers,
 };
 use crate::load::fold_inputs::{
-    ProgramFacts, create_application_fold_inputs, create_runtime_fold_inputs,
+    NamesOfTarget, ProgramFacts, create_application_fold_inputs, create_runtime_fold_inputs,
 };
 use crate::load::host::{LoadHost, LoadHostInput, create_disk};
 use crate::load::module_paths::{count_folders, spell_with_other_levels};
@@ -36,6 +36,7 @@ use crate::statistics::{Stage, StepClock};
 use bun_builtin_sources::{Archive, Manifest, VIRTUAL_ROOT};
 use bun_options_types::aot_options::DependencyTypeErrors;
 use bun_options_types::aot_options::ExplainSet;
+use bun_options_types::aot_options::{TargetArchitecture, TargetPlatform};
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, CommonJsVariable};
 use bun_sema::check::aot::FileOrigin;
@@ -1144,6 +1145,10 @@ impl<'a> Build<'a> {
                 &shared.atoms,
                 shared.messages,
                 self.platform,
+                NamesOfTarget {
+                    platform: options.aot.platform.map(TargetPlatform::name),
+                    architecture: options.aot.architecture.map(TargetArchitecture::name),
+                },
                 ProgramFacts {
                     can_load_code_at_run_time,
                     can_load_addons_at_run_time: can_load_code_at_run_time

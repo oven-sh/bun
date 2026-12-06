@@ -398,8 +398,9 @@ impl FileLowering<'_, '_, '_, '_> {
             return None;
         }
         let path = self.inputs.sources.source_path(self.file)?;
+        let is_windows = self.inputs.options.platform.contains(Platforms::WINDOWS);
         Some(match is_folder {
-            true => directory_of_source(&path).to_vec(),
+            true => directory_of_source(&path, is_windows).to_vec(),
             false => {
                 let source = parsed_source(self.queries.files(), self.file);
                 let with_query = source.and_then(|source| source.file_with_query.as_ref());
@@ -546,8 +547,8 @@ pub(in crate::lower) fn find_wrapper_path(
     }
 }
 
-pub(super) fn directory_of_source(path: &[u8]) -> &[u8] {
-    let separator = if cfg!(windows) { b'\\' } else { b'/' };
+pub(super) fn directory_of_source(path: &[u8], is_windows: bool) -> &[u8] {
+    let separator = if is_windows { b'\\' } else { b'/' };
     let first = bun_core::strings::index_of_char_usize(path, separator);
     match bun_core::strings::last_index_of_char(path, separator) {
         Some(last) if Some(last) == first => &path[..=last],

@@ -170,7 +170,8 @@ export function runSetupFunction(
   type OnResolveCallback = $Node.BundlerPlugin.OnResolveCallback;
   this.promises = promises;
   var onLoadPlugins = new Map<string, [filter: RegExp, callback: OnLoadCallback][]>();
-  var onResolvePlugins = new Map<string, [filter: RegExp, OnResolveCallback][]>();
+  // In registration order. No namespace: the callback runs for an importer in any namespace.
+  var onResolvePlugins: [filter: RegExp, OnResolveCallback, namespace: string | undefined][] = [];
   var onBeforeParsePlugins = new Map<
     string,
     [RegExp, napiModule: unknown, symbol: string, external?: undefined | unknown][]
@@ -179,7 +180,7 @@ export function runSetupFunction(
   function validate(
     filterObject: PluginConstraints,
     callback: (AnyFunction | object) & NapiModule,
-    map: Map<string, unknown[][]>,
+    map: Map<string, unknown[][]> | typeof onResolvePlugins,
     symbol: string | undefined,
     external: unknown,
   ) {
@@ -208,7 +209,8 @@ export function runSetupFunction(
       }
     }
 
-    var { filter, namespace = "file" } = filterObject;
+    const isOnResolve = map === onResolvePlugins;
+    var { filter, namespace = isOnResolve ? undefined : "file" } = filterObject;
 
     if (!filter) {
       throw new TypeError('Expected an object with "filter" RegExp');
@@ -223,11 +225,16 @@ export function runSetupFunction(
     }
 
     if ((namespace?.length ?? 0) === 0) {
-      namespace = "file";
+      namespace = isOnResolve ? undefined : "file";
     }
 
-    if (!/^([/$a-zA-Z0-9_\\-]+)$/.test(namespace)) {
+    if (namespace !== undefined && !/^([/$a-zA-Z0-9_\\-]+)$/.test(namespace)) {
       throw new TypeError('namespace can only contain letters, digits, "/", "$", "_" and "-"');
+    }
+
+    if (isOnResolve) {
+      $arrayPush(onResolvePlugins, [filter, callback, namespace]);
+      return;
     }
 
     var callbacks = map.$get(namespace);
@@ -307,11 +314,9 @@ export function runSetupFunction(
       }
     }
 
-    for (let [namespace, callbacks] of onResolvePlugins.entries()) {
-      for (var [filter] of callbacks) {
-        this.addFilter(filter, namespace, 0);
-        anyOnResolve = true;
-      }
+    for (let i = 0; i < onResolvePlugins.length; i++) {
+      this.addFilter(onResolvePlugins[i][0], onResolvePlugins[i][2], 0);
+      anyOnResolve = true;
     }
 
     for (let [namespace, callbacks] of onBeforeParsePlugins.entries()) {
@@ -321,20 +326,8 @@ export function runSetupFunction(
     }
 
     if (anyOnResolve) {
-      var onResolveObject = this.onResolve;
-      if (!onResolveObject) {
-        this.onResolve = onResolvePlugins;
-      } else {
-        for (let [namespace, callbacks] of onResolvePlugins.entries()) {
-          var existing = onResolveObject.$get(namespace) as [RegExp, AnyFunction][];
-
-          if (!existing) {
-            onResolveObject.$set(namespace, callbacks);
-          } else {
-            onResolveObject.$set(namespace, existing.concat(callbacks));
-          }
-        }
-      }
+      var onResolveList = this.onResolve;
+      this.onResolve = onResolveList ? onResolveList.concat(onResolvePlugins) : onResolvePlugins;
     }
 
     if (anyOnLoad) {
@@ -439,13 +432,14 @@ export function runOnResolvePlugins(
     kind: string,
   ) => {
     var { onResolve, onLoad } = this;
-    var results = onResolve!.$get(inputNamespace);
-    if (!results) {
+    if (!onResolve) {
       this.onResolveAsync(internalID, null, null, null);
       return null;
     }
 
-    for (let [filter, callback] of results) {
+    for (let i = 0; i < onResolve.length; i++) {
+      const { 0: filter, 1: callback, 2: namespace } = onResolve[i];
+      if (namespace !== undefined && namespace !== inputNamespace) continue;
       // test() on a /g or /y filter starts at lastIndex, which the previous path's match may have advanced.
       if (filter.global || filter.sticky) filter.lastIndex = 0;
       if (filter.test(inputPath)) {
@@ -453,7 +447,7 @@ export function runOnResolvePlugins(
           path: inputPath,
           importer,
           namespace: inputNamespace,
-          resolveDir: inputNamespace === "file" ? require("node:path").dirname(importer) : undefined,
+          resolveDir: require("node:path").dirname(importer),
           kind,
           // pluginData
         });
@@ -470,7 +464,7 @@ export function runOnResolvePlugins(
           continue;
         }
 
-        var { path, namespace: userNamespace = inputNamespace, external } = result;
+        var { path, namespace: userNamespace = "file", external } = result;
         if (path !== undefined && typeof path !== "string") {
           throw new TypeError("onResolve plugins 'path' field must be a string if provided");
         }
@@ -484,7 +478,7 @@ export function runOnResolvePlugins(
         }
 
         if (!userNamespace) {
-          userNamespace = inputNamespace;
+          userNamespace = "file";
         }
         if (typeof external !== "boolean" && !$isUndefinedOrNull(external)) {
           throw new TypeError('onResolve plugins "external" field must be boolean or unspecified');

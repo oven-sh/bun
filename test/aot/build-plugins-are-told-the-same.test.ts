@@ -124,6 +124,30 @@ build.onLoad({ filter: /.*/ }, (args: any) => void tell("onLoad", args));`,
     ],
     prints: "outer inner real\n",
   },
+  "an onResolve with a namespace is asked for the imports of the modules in that namespace": {
+    files: {
+      "main.ts": `// @ts-ignore\nimport { outer } from "virtual:outer"; console.log(outer);`,
+      "real.ts": `export const real = "real";`,
+    },
+    plugins: [
+      `build.onResolve({ filter: /.*/, namespace: "file" }, (args: any) => {
+  tell("onResolve in file", args);
+  if (args.path.startsWith("virtual:")) return { path: args.path.slice(8), namespace: "virtual" };
+});
+build.onResolve({ filter: /.*/, namespace: "elsewhere" }, (args: any) => void tell("onResolve elsewhere", args));
+build.onResolve({ filter: /.*/, namespace: "virtual" }, (args: any) => {
+  tell("onResolve in virtual", args);
+  return args.path === "inner" ? { path: "inner", namespace: "virtual" } : { path: join(folder, "real.ts") };
+});
+build.onResolve({ filter: /.*/ }, (args: any) => void tell("onResolve", args));
+build.onLoad({ filter: /.*/, namespace: "virtual" }, (args: any) => {
+  tell("onLoad in virtual", args);
+  if (args.path === "outer") return { contents: 'import { inner } from "inner"; export const outer = "outer " + inner;', loader: "js" };
+  return { contents: 'import { real } from "./real"; export const inner = "inner " + real;', loader: "js" };
+});`,
+    ],
+    prints: "outer inner real\n",
+  },
   "imports that are erased, and files of the project that nothing imports": {
     alone: true,
     files: {

@@ -87,6 +87,8 @@ Other common namespaces are:
 - `"bun"`: for Bun-specific modules (`"bun:test"`, `"bun:sqlite"`)
 - `"node"`: for Node.js modules (`"node:fs"`, `"node:path"`)
 
+In `Bun.build`, the `namespace` of an `onResolve` is compared with the namespace of the module that has the import, which the callback receives as `args.namespace`. An `onResolve` with `namespace: "virtual"` runs for the imports of the modules that a plugin put in the `"virtual"` namespace. An `onResolve` without a `namespace` runs for the imports of every module.
+
 ### onStart
 
 ```ts

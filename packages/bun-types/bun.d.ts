@@ -7079,6 +7079,10 @@ declare module "bun" {
      *
      * The default namespace is `"file"` and it can be omitted from import
      * specifiers.
+     *
+     * In `Bun.build`, `onResolve` compares this string with the namespace of
+     * the module that has the import. Without a `namespace`, the callback runs
+     * for an import from a module in any namespace.
      */
     namespace?: string;
   }

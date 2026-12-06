@@ -74,37 +74,53 @@ void BundlerPlugin::NamespaceList::append(JSC::VM& vm, JSC::RegExp* filter, Stri
     nsGroup->append(WTF::move(filter_regexp));
 }
 
-static bool anyMatchesForNamespace(JSC::VM& vm, BundlerPlugin::NamespaceList& list, Bun::OwnedString* namespaceStr, Bun::OwnedString* path)
+void BundlerPlugin::NamespaceList::appendAnyNamespace(JSC::RegExp* filter)
 {
-    auto namespaceString = namespaceStr ? namespaceStr->transferToWTFString() : String();
-    auto pathString = path->transferToWTFString();
+    anyNamespace.append(FilterRegExp(filter->pattern(), filter->flags()));
+}
 
-    if (list.fileNamespace.isEmpty() && list.namespaces.isEmpty())
-        return false;
-
-    unsigned index = 0;
-    auto* group = list.group(namespaceString, index);
-    if (group == nullptr) {
-        return false;
-    }
-
-    auto& filters = *group;
-
+static bool anyFilterMatches(JSC::VM& vm, Vector<BundlerPlugin::FilterRegExp>& filters, const String& path)
+{
     for (auto& filter : filters) {
-        if (filter.match(vm, pathString)) {
+        if (filter.match(vm, path)) {
             return true;
         }
     }
 
     return false;
 }
-bool BundlerPlugin::anyMatchesCrossThread(JSC::VM& vm, Bun::OwnedString* namespaceStr, Bun::OwnedString* path, bool isOnLoad)
+
+bool BundlerPlugin::anyLoadMatchesCrossThread(JSC::VM& vm, Bun::OwnedString* namespaceStr, Bun::OwnedString* path)
 {
-    if (isOnLoad) {
-        return anyMatchesForNamespace(vm, this->onLoad, namespaceStr, path);
+    auto namespaceString = namespaceStr ? namespaceStr->transferToWTFString() : String();
+    auto pathString = path->transferToWTFString();
+
+    unsigned index = 0;
+    auto* group = this->onLoad.group(namespaceString, index);
+    return group != nullptr && anyFilterMatches(vm, *group, pathString);
+}
+
+bool BundlerPlugin::anyResolveMatchesCrossThread(JSC::VM& vm, std::span<const Latin1Character> importerNamespace, Bun::OwnedString* path)
+{
+    auto pathString = path->transferToWTFString();
+    auto& list = this->onResolve;
+
+    Vector<FilterRegExp>* group = nullptr;
+    if (importerNamespace.empty()) {
+        group = &list.fileNamespace;
     } else {
-        return anyMatchesForNamespace(vm, this->onResolve, namespaceStr, path);
+        // A registered namespace is ASCII (BundlerPlugin.ts checks it), so the UTF-8 bytes compare as Latin-1.
+        for (size_t i = 0, length = list.namespaces.size(); i < length; i++) {
+            if (WTF::equal(list.namespaces[i].impl(), importerNamespace)) {
+                group = &list.groups[i];
+                break;
+            }
+        }
     }
+
+    if (group != nullptr && anyFilterMatches(vm, *group, pathString))
+        return true;
+    return anyFilterMatches(vm, list.anyNamespace, pathString);
 }
 
 static const HashTableValue JSBundlerPluginHashTable[] = {
@@ -228,7 +244,8 @@ static BundlerPlugin::RequestID pluginRequestID(JSC::CallFrame* callFrame)
     return id.isAnyInt() ? id.asAnyInt() : 0;
 }
 
-/// `BundlerPlugin.prototype.addFilter(filter: RegExp, namespace: string, isOnLoad: 0 | 1): void`
+/// `BundlerPlugin.prototype.addFilter(filter: RegExp, namespace: string | undefined, isOnLoad: 0 | 1): void`
+/// An onResolve filter with the namespace `undefined` matches an importer in any namespace.
 JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_addFilter, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     JSBundlerPlugin* thisObject = pluginReceiver(globalObject, callFrame);
@@ -247,7 +264,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_addFilter, (JSC::JSGlobalObject
         Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "Expected filter (1st argument) to be a RegExp"_s);
         return {};
     }
-    WTF::String namespaceStr = callFrame->argument(1).toWTFString(globalObject);
+    JSC::JSValue namespaceValue = callFrame->argument(1);
+    WTF::String namespaceStr = namespaceValue.isUndefined() ? String() : namespaceValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     if (namespaceStr == "file"_s) {
         namespaceStr = String();
@@ -263,6 +281,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_addFilter, (JSC::JSGlobalObject
     unsigned index = 0;
     if (isOnLoad) {
         thisObject->plugin.onLoad.append(vm, regExp->regExp(), namespaceStr, index);
+    } else if (namespaceValue.isUndefined()) {
+        thisObject->plugin.onResolve.appendAnyNamespace(regExp->regExp());
     } else {
         thisObject->plugin.onResolve.append(vm, regExp->regExp(), namespaceStr, index);
     }
@@ -564,9 +584,14 @@ void JSBundlerPlugin::finishCreation(JSC::VM& vm)
     Bun::reifyStaticPropertyTable(vm, JSBundlerPlugin::info(), JSBundlerPluginHashTable, *this);
 }
 
-extern "C" bool JSBundlerPlugin__anyMatches(Bun::JSBundlerPlugin* pluginObject, Bun::OwnedString* namespaceString, Bun::OwnedString* path, bool isOnLoad)
+extern "C" bool JSBundlerPlugin__anyLoadMatches(Bun::JSBundlerPlugin* pluginObject, Bun::OwnedString* namespaceString, Bun::OwnedString* path)
 {
-    return pluginObject->plugin.anyMatchesCrossThread(pluginObject->vm(), namespaceString, path, isOnLoad);
+    return pluginObject->plugin.anyLoadMatchesCrossThread(pluginObject->vm(), namespaceString, path);
+}
+
+extern "C" bool JSBundlerPlugin__anyResolveMatches(Bun::JSBundlerPlugin* pluginObject, const uint8_t* importerNamespace, size_t importerNamespaceLength, Bun::OwnedString* path)
+{
+    return pluginObject->plugin.anyResolveMatchesCrossThread(pluginObject->vm(), { byteCast<Latin1Character>(importerNamespace), importerNamespaceLength }, path);
 }
 
 extern "C" void JSBundlerPlugin__answerCancelled(uint8_t kind, void* context);

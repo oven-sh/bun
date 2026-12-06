@@ -2238,7 +2238,7 @@ pub(crate) mod js_bundler {
     }
 
     /// Opaque FFI handle for the C++ `JSBundlerPlugin`. The opaque type and
-    /// `has_any_matches` (the one method `bun_bundler` needs) live in the
+    /// filter matchers (`has_load_matches`, `has_resolve_matches`) that `bun_bundler` needs live in the
     /// lower-tier crate; JSC-aware methods are added here via `PluginJscExt`.
     pub(crate) use bun_bundler::bundle_v2::api::JSBundler::Plugin;
 

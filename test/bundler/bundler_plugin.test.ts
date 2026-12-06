@@ -553,7 +553,6 @@ describe("bundler", () => {
     let counter1 = 0;
     let counter2 = 0;
     return {
-      todo: true,
       files: {
         "index.ts": /* ts */ `
           import * as foo from "magic:some_string";
@@ -622,6 +621,162 @@ describe("bundler", () => {
       onAfterBundle(api) {
         expect(counter1).toBe(3);
         expect(counter2).toBe(1);
+      },
+    };
+  });
+  // https://github.com/oven-sh/bun/issues/50146
+  itBundled("plugin/ResolveNamespaceFilterIsForTheImporter", () => {
+    const calls: unknown[] = [];
+    return {
+      files: {
+        "index.ts": /* ts */ `
+          import { dep } from "virtual:entry";
+          console.log(dep);
+        `,
+      },
+      plugins(builder) {
+        builder.onResolve({ filter: /^virtual:entry$/ }, () => ({ path: "entry", namespace: "virtual" }));
+        builder.onLoad({ filter: /.*/, namespace: "virtual" }, args => ({
+          contents: args.path === "entry" ? `export { dep } from "virtual:dep";` : `export const dep = "dep";`,
+          loader: "js",
+        }));
+        builder.onResolve({ filter: /^virtual:dep$/, namespace: "file" }, () => {
+          calls.push("file");
+        });
+        builder.onResolve({ filter: /^virtual:dep$/, namespace: "other" }, () => {
+          calls.push("other");
+        });
+        builder.onResolve({ filter: /^virtual:dep$/, namespace: "virtual" }, args => {
+          calls.push({ ...args });
+          return { path: "dep", namespace: "virtual" };
+        });
+        builder.onResolve({ filter: /^virtual:dep$/ }, () => {
+          calls.push("after the answer");
+        });
+      },
+      run: {
+        stdout: "dep",
+      },
+      onAfterBundle() {
+        expect(calls).toEqual([
+          { path: "virtual:dep", importer: "entry", namespace: "virtual", resolveDir: ".", kind: "import-statement" },
+        ]);
+      },
+    };
+  });
+  itBundled("plugin/ResolveCallbacksRunInRegistrationOrderAcrossNamespaces", ({ root }) => {
+    const calls: string[] = [];
+    return {
+      files: {
+        "index.ts": /* ts */ `
+          import { a } from "ns:module";
+          console.log(a);
+        `,
+        "dep.ts": /* ts */ `
+          export const a = "a";
+        `,
+      },
+      plugins: [
+        {
+          name: "first",
+          setup(builder) {
+            builder.onResolve({ filter: /^ns:module$/ }, () => ({ path: "module", namespace: "ns" }));
+            builder.onLoad({ filter: /.*/, namespace: "ns" }, () => ({
+              contents: `export { a } from "dep";`,
+              loader: "js",
+            }));
+            builder.onResolve({ filter: /^dep$/ }, args => {
+              calls.push(`1: no namespace, told ${args.namespace}`);
+            });
+            builder.onResolve({ filter: /^dep$/, namespace: "ns" }, args => {
+              calls.push(`2: ns, told ${args.namespace}`);
+            });
+          },
+        },
+        {
+          name: "second",
+          setup(builder) {
+            builder.onResolve({ filter: /^dep$/, namespace: "file" }, args => {
+              calls.push(`file, told ${args.namespace}`);
+            });
+            // No namespace in the answer: the module is a file.
+            builder.onResolve({ filter: /^dep$/ }, args => {
+              calls.push(`3: no namespace, told ${args.namespace}`);
+              return { path: path.join(root, "dep.ts") };
+            });
+            builder.onResolve({ filter: /^dep$/, namespace: "ns" }, args => {
+              calls.push(`4: ns, told ${args.namespace}`);
+            });
+          },
+        },
+      ],
+      run: {
+        stdout: "a",
+      },
+      onAfterBundle() {
+        expect(calls).toEqual(["1: no namespace, told ns", "2: ns, told ns", "3: no namespace, told ns"]);
+      },
+    };
+  });
+  itBundled("plugin/ResolveFromNamespaceThatPluginsLeaveGoesToTheResolver", ({ root }) => {
+    let declined = 0;
+    return {
+      files: {
+        "index.ts": /* ts */ `
+          import { a, b } from "ns:module";
+          console.log(a, b);
+        `,
+        "a.ts": /* ts */ `
+          export const a = "a";
+        `,
+        "b.ts": /* ts */ `
+          export const b = "b";
+        `,
+      },
+      plugins(builder) {
+        builder.onResolve({ filter: /^ns:module$/ }, () => ({ path: "module", namespace: "ns" }));
+        builder.onLoad({ filter: /.*/, namespace: "ns" }, () => ({
+          contents: `
+            export { a } from ${JSON.stringify(path.join(root, "a.ts"))};
+            export { b } from ${JSON.stringify(path.join(root, "b.ts"))};
+          `,
+          loader: "js",
+        }));
+        // The callback declines a.ts. No filter matches b.ts.
+        builder.onResolve({ filter: /a\.ts$/, namespace: "ns" }, () => {
+          declined++;
+        });
+      },
+      run: {
+        stdout: "a b",
+      },
+      onAfterBundle() {
+        expect(declined).toBe(1);
+      },
+    };
+  });
+  itBundled("plugin/ResolveFromNodeFallbackIsToldFileNamespace", ({ root }) => {
+    const namespaces = new Set<string>();
+    return {
+      target: "browser",
+      files: {
+        "index.ts": /* ts */ `
+          import { Readable } from "stream";
+          console.log(typeof Readable);
+        `,
+      },
+      plugins(builder) {
+        // The fallback for "stream" is a module that bun writes. It requires "events".
+        builder.onResolve({ filter: /^events$/, namespace: "file" }, args => {
+          expect(args.importer.startsWith(root)).toBe(false);
+          namespaces.add(args.namespace);
+        });
+      },
+      run: {
+        stdout: "function",
+      },
+      onAfterBundle() {
+        expect([...namespaces]).toEqual(["file"]);
       },
     };
   });
@@ -1964,7 +2119,7 @@ describe("bundler", () => {
 
   for (const [name, call, tuple] of [
     ["addFilter", 1, `[123, () => {}]`],
-    ["onBeforeParse", 3, `[123, {}, "symbol", undefined]`],
+    ["onBeforeParse", 2, `[123, {}, "symbol", undefined]`],
   ] as const) {
     test.concurrent(`plugin/${name} throws a TypeError when the filter is not a RegExp`, async () => {
       using dir = tempDir("plugin-filter-not-regexp", {

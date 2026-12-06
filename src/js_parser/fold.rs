@@ -585,7 +585,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                             }
                             _ => "undefined",
                         };
-                        let note = b"Use --format=esm to keep \"import.meta\"";
+                        let note = b"Use the \"esm\" output format to keep \"import.meta\"";
                         p.log().add_range_warning_fmt_with_notes(
                             Some(p.source),
                             js_ast::Range {
@@ -594,7 +594,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                             },
                             Box::new([js_ast::range_data(None, js_ast::Range::NONE, note)]),
                             format_args!(
-                                "--format=cjs replaces \"import.meta.{}\" with {value}",
+                                "The \"cjs\" output format replaces \"import.meta.{}\" with {value}",
                                 bstr::BStr::new(name)
                             ),
                         );

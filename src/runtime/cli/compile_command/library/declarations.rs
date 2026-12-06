@@ -170,7 +170,7 @@ fn place_beside_bundles(
             let warning =
                 format_args!("{output} does not export {first}{more}, which its types declare");
             let note = format_args!(
-                "The entry point is CommonJS, so the bundle only has a default export. Use --format=cjs to keep the names"
+                "The entry point is CommonJS, so the bundle only has a default export. Use the \"cjs\" output format to keep the names"
             );
             match bundle.exports.is_commonjs {
                 true => log.add_range_warning_fmt_with_note(

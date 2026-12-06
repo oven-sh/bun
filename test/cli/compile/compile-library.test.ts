@@ -1259,7 +1259,7 @@ export = twice;
       "esm",
       `module.exports = { a: 1, b: 2 };\n`,
       `warn: "index.js" does not export "a" and 1 more, which its types declare`,
-      "note: The entry point is CommonJS, so the bundle only has a default export. Use --format=cjs to keep the names",
+      `note: The entry point is CommonJS, so the bundle only has a default export. Use the "cjs" output format to keep the names`,
     ],
     [
       "cjs",
@@ -1269,14 +1269,14 @@ export = twice;
     [
       "cjs",
       `export const here = import.meta.resolve;\n`,
-      `warn: --format=cjs replaces "import.meta.resolve" with undefined`,
-      `note: Use --format=esm to keep "import.meta"`,
+      `warn: The "cjs" output format replaces "import.meta.resolve" with undefined`,
+      `note: Use the "esm" output format to keep "import.meta"`,
     ],
     [
       "cjs",
       `export const here = import.meta.url;\n`,
-      `warn: --format=cjs replaces "import.meta.url" with its value on this machine`,
-      `note: Use --format=esm to keep "import.meta"`,
+      `warn: The "cjs" output format replaces "import.meta.url" with its value on this machine`,
+      `note: Use the "esm" output format to keep "import.meta"`,
     ],
   ])("--format=%s: a warning for what the format doesn't have", async (format, source, ...warning) => {
     using dir = tempDir("library-format-warning", {

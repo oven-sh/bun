@@ -78,7 +78,9 @@ private:
     virtual const URL& fullURLIgnoringSearchParams() const = 0;
     // nullptr if the URL does not fit in a String with the query of the searchParams.
     virtual const URL* fullURL() const = 0;
-    virtual ExceptionOr<void> setFullURL(const URL&) = 0;
+    virtual void setFullURL(const URL&) = 0;
+    // For the search setter, which alone changes the query. A DOMURL takes the pairs of its searchParams from the new one.
+    virtual ExceptionOr<void> setFullURLWithNewQuery(const URL&) = 0;
 };
 
 } // namespace WebCore

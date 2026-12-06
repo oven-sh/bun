@@ -1,7 +1,8 @@
 import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing";
 import { describe, expect, it, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug } from "harness";
-import os from "node:os";
+import { bunEnv, bunExe } from "harness";
+import util from "node:util";
+import { cannotReachRealLimit, MiB, outcome, outOfMemory, repeated, withStringLimit } from "../url/string-limit";
 
 describe("URLSearchParams", () => {
   it("does not crash when calling .toJSON() on a URLSearchParams object with a large number of properties", () => {
@@ -366,31 +367,8 @@ it("throws when the pair list can't grow", async () => {
 // toString() percent-encodes, so its result can be longer than a string can be (2 ** 31 - 1 characters) when every name and
 // value fits. That used to abort the process. It throws the RangeError that JSC throws for a string that is too long.
 describe("pairs that are too long for a string when serialized", () => {
-  const MiB = 1024 * 1024;
-  const outOfMemory = { name: "RangeError", message: "Out of memory" };
-  // A string of one Latin-1 character. The default is U+00E9, which is six characters ("%C3%A9") when serialized.
-  const repeated = (count: number, character = "\u00e9") => Buffer.alloc(count, character, "latin1").toString("latin1");
   // A little over 1 Mi characters when serialized.
   const tooLong = repeated(176_000);
-
-  // 1 MiB stands in for 2 ** 31 - 1. The limit is process-wide, so each test puts it back.
-  function withStringLimit(limit: number, fn: () => void) {
-    const previous = setSyntheticAllocationLimitForTesting(limit);
-    try {
-      fn();
-    } finally {
-      setSyntheticAllocationLimitForTesting(previous);
-    }
-  }
-
-  // The error, or the length of what was returned. Never the value: under the limit the test runner cannot print it.
-  function outcome(fn: () => { length: number } | undefined | void) {
-    try {
-      return fn()?.length;
-    } catch (e: any) {
-      return { name: e.name, message: e.message };
-    }
-  }
 
   it("toString() throws a RangeError", () => {
     withStringLimit(MiB, () => {
@@ -456,6 +434,32 @@ describe("pairs that are too long for a string when serialized", () => {
     });
   });
 
+  // util.inspect() prints "name => value" for each pair. A string is cut to 10,000 characters unless maxStringLength says
+  // otherwise, so only then can a line, or all the lines together, be too long.
+  it("util.inspect() throws a RangeError", () => {
+    withStringLimit(MiB, () => {
+      const inspect = (params: URLSearchParams) => util.inspect(params, { maxStringLength: Infinity });
+      const withValues = (...values: string[]) => new URLSearchParams(values.map((value, i) => ["k" + i, value]));
+      const half = repeated(600_000, "x");
+      const third = repeated(400_000, "x");
+      class LongName extends URLSearchParams {}
+      Object.defineProperty(LongName, "name", { value: repeated(MiB, "N") });
+      expect({
+        line: outcome(() => inspect(new URLSearchParams([[half, half]]))),
+        lines: outcome(() => inspect(withValues(third, third, third))),
+        name: outcome(() => inspect(new LongName())),
+        fits: outcome(() => inspect(withValues(third, third))),
+        cut: outcome(() => util.inspect(new URLSearchParams([[half, half]]))),
+      }).toEqual({
+        line: outOfMemory,
+        lines: outOfMemory,
+        name: outOfMemory,
+        fits: "URLSearchParams {\n  'k0' => '',\n  'k1' => '' }".length + 2 * third.length,
+        cut: expect.any(Number),
+      });
+    });
+  });
+
   it("serializes each byte of the UTF-8 form as the URL Standard says", async () => {
     // https://url.spec.whatwg.org/#concept-urlencoded-byte-serializer
     const reference = (string: string) =>
@@ -480,17 +484,13 @@ describe("pairs that are too long for a string when serialized", () => {
     expect(new URLSearchParams([["", ""]]).toString()).toBe("=");
   });
 
-  // A string of 2 ** 30 Latin-1 characters used to abort even when all of them are ASCII and the result fits. The child
-  // commits about 3 GB, and a debug or ASAN build needs minutes for it.
-  const memory = Math.min(os.totalmem(), process.constrainedMemory() || Infinity);
-  test.skipIf(isDebug || isASAN || memory < 8 * 1024 ** 3)(
-    "at the real limit",
-    async () => {
-      await using proc = Bun.spawn({
-        cmd: [
-          bunExe(),
-          "-e",
-          `
+  // A string of 2 ** 30 Latin-1 characters used to abort even when all of them are ASCII and the result fits.
+  test.skipIf(cannotReachRealLimit)("at the real limit", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
           const outcome = fn => { try { return fn()?.length; } catch (e) { return e.name + ": " + e.message; } };
           const params = new URLSearchParams();
           params.set("a", Buffer.alloc(2 ** 29, 0xe9).toString("latin1"));
@@ -500,24 +500,22 @@ describe("pairs that are too long for a string when serialized", () => {
           const ascii = outcome(() => params.toString());
           console.log(JSON.stringify({ encoded, response, ascii }));
           `,
-        ],
-        env: bunEnv,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stdout, stderr, exitCode, signalCode: proc.signalCode }).toEqual({
-        stdout:
-          JSON.stringify({
-            encoded: "RangeError: Out of memory",
-            response: "RangeError: Out of memory",
-            ascii: 2 + 2 ** 30,
-          }) + "\n",
-        stderr: "",
-        exitCode: 0,
-        signalCode: null,
-      });
-    },
-    60_000,
-  );
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+      stdout:
+        JSON.stringify({
+          encoded: "RangeError: Out of memory",
+          response: "RangeError: Out of memory",
+          ascii: 2 + 2 ** 30,
+        }) + "\n",
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
 });

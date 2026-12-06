@@ -43,6 +43,7 @@
 
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/PropertyNameArray.h>
+#include "StringSizeLimit.h"
 #include "ZigGlobalObject.h"
 #include "streams/WebStreamsInspectCustom.h"
 #include <wtf/Vector.h>
@@ -233,7 +234,7 @@ JSC_DEFINE_HOST_FUNCTION(jsURLSearchParamsPrototypeFunction_inspectCustom, (JSGl
         RETURN_IF_EXCEPTION(scope, {});
 
         auto line = tryMakeString(keyStr, " => "_s, valueStr);
-        if (line.isNull()) [[unlikely]] {
+        if (line.isNull() || Bun::exceedsStringLimit(line.length())) [[unlikely]] {
             throwOutOfMemoryError(lexicalGlobalObject, scope);
             return {};
         }
@@ -255,7 +256,7 @@ JSC_DEFINE_HOST_FUNCTION(jsURLSearchParamsPrototypeFunction_inspectCustom, (JSGl
     RETURN_IF_EXCEPTION(scope, {});
     if (output.isEmpty()) {
         auto empty = tryMakeString(name, " {}"_s);
-        if (empty.isNull()) [[unlikely]] {
+        if (empty.isNull() || Bun::exceedsStringLimit(empty.length())) [[unlikely]] {
             throwOutOfMemoryError(lexicalGlobalObject, scope);
             return {};
         }
@@ -273,7 +274,7 @@ JSC_DEFINE_HOST_FUNCTION(jsURLSearchParamsPrototypeFunction_inspectCustom, (JSGl
         builder.append(output[i]);
     }
     builder.append(" }"_s);
-    if (builder.hasOverflowed()) [[unlikely]] {
+    if (builder.hasOverflowed() || Bun::exceedsStringLimit(builder.length())) [[unlikely]] {
         throwOutOfMemoryError(lexicalGlobalObject, scope);
         return {};
     }

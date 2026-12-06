@@ -1,9 +1,8 @@
-import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing";
 import { describe, expect, it, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug } from "harness";
+import { bunEnv, bunExe, isWindows } from "harness";
 import { resolveObjectURL } from "node:buffer";
-import os from "node:os";
 import util from "node:util";
+import { cannotReachRealLimit, MiB, outcome, outOfMemory, repeated, withStringLimit } from "./string-limit";
 
 describe("url", () => {
   it("URL throws", () => {
@@ -534,6 +533,14 @@ describe("url.searchParams lazy href sync", () => {
       entries: [["only", "1"]],
     });
 
+    // Also when the new search is the one the URL still has.
+    sp.append("dropped", "w");
+    u.search = "?only=1";
+    expect({ href: u.href, entries: [...sp] }).toEqual({
+      href: "http://user:pw@host:81/p2?only=1#h2",
+      entries: [["only", "1"]],
+    });
+
     // Setting href discards any pending searchParams mutation and rebuilds
     // searchParams from the new href.
     sp.append("dropped", "z");
@@ -594,31 +601,8 @@ describe("url.searchParams lazy href sync", () => {
 // A URL takes the pairs of its searchParams at the next read of its query. The serialized pairs can make the URL longer
 // than a string can be (2 ** 31 - 1 characters), which used to abort the process at that read.
 describe("url.searchParams that do not fit in the URL", () => {
-  const MiB = 1024 * 1024;
-  const outOfMemory = { name: "RangeError", message: "Out of memory" };
-  // A string of one Latin-1 character. The default is U+00E9, which is six characters ("%C3%A9") when serialized.
-  const repeated = (count: number, character = "\u00e9") => Buffer.alloc(count, character, "latin1").toString("latin1");
   // A little over 1 Mi characters when serialized.
   const tooLong = repeated(176_000);
-
-  // 1 MiB stands in for 2 ** 31 - 1. The limit is process-wide, so each test puts it back.
-  function withStringLimit(limit: number, fn: () => void) {
-    const previous = setSyntheticAllocationLimitForTesting(limit);
-    try {
-      fn();
-    } finally {
-      setSyntheticAllocationLimitForTesting(previous);
-    }
-  }
-
-  // The error, or the length of what was returned. Never the value: under the limit the test runner cannot print it.
-  function outcome(fn: () => { length: number } | undefined | void) {
-    try {
-      return fn()?.length;
-    } catch (e: any) {
-      return { name: e.name, message: e.message };
-    }
-  }
 
   it("the change does not throw, each read of the query does, and the other getters return", () => {
     withStringLimit(MiB, () => {
@@ -717,6 +701,32 @@ describe("url.searchParams that do not fit in the URL", () => {
     },
   );
 
+  // Only search= and href= give the URL other pairs. Under this limit the decoder of the pairs takes a value with an
+  // escape in it up to 512 Ki characters, so this one fits in the URL and cannot be decoded from it again.
+  it.each([
+    ["protocol", "https", "https://u:p@h:8/p", "#f"],
+    ["username", "v", "http://v:p@h:8/p", "#f"],
+    ["password", "q", "http://u:q@h:8/p", "#f"],
+    ["host", "g:9", "http://u:p@g:9/p", "#f"],
+    ["hostname", "g", "http://u:p@g:8/p", "#f"],
+    ["port", "9", "http://u:p@h:9/p", "#f"],
+    ["pathname", "/r", "http://u:p@h:8/r", "#f"],
+    ["hash", "#s", "http://u:p@h:8/p", "#s"],
+  ] as const)("the %s setter leaves the pairs as they are", (setter, part, start, end) => {
+    withStringLimit(MiB, () => {
+      const value = "&" + repeated(600_000, "x");
+      const url = new URL("http://u:p@h:8/p?x=1#f");
+      const params = url.searchParams;
+      params.set("a", value);
+      expect({
+        error: outcome(() => void (url[setter] = part)),
+        href: url.href === start + "?x=1&a=%26" + value.slice(1) + end,
+        size: params.size,
+        value: params.get("a") === value,
+      }).toEqual({ error: undefined, href: true, size: 2, value: true });
+    });
+  });
+
   it("search= throws a RangeError for a value that is too long once each '#' is escaped", () => {
     withStringLimit(MiB, () => {
       const url = new URL("http://h/p?x=1#f");
@@ -767,28 +777,25 @@ describe("url.searchParams that do not fit in the URL", () => {
         request: outcome(() => void new Request(pending())),
         deepEquals: outcome(() => void Bun.deepEquals(pending(), pending())),
         isDeepStrictEqual: outcome(() => void util.isDeepStrictEqual(pending(), pending())),
-        fileURLToPath: Bun.fileURLToPath(pending("file:///tmp/x")),
+        // A file URL needs a drive letter on Windows.
+        fileURLToPath: Bun.fileURLToPath(pending(isWindows ? "file:///C:/tmp/x" : "file:///tmp/x")),
       }).toEqual({
         worker: outOfMemory,
         webSocketProxy: outOfMemory,
         request: outOfMemory,
         deepEquals: outOfMemory,
         isDeepStrictEqual: outOfMemory,
-        fileURLToPath: "/tmp/x",
+        fileURLToPath: isWindows ? "C:\\tmp\\x" : "/tmp/x",
       });
     });
   });
 
-  // The child commits about 2 GB, and a debug or ASAN build needs minutes for it.
-  const memory = Math.min(os.totalmem(), process.constrainedMemory() || Infinity);
-  test.skipIf(isDebug || isASAN || memory < 8 * 1024 ** 3)(
-    "at the real limit",
-    async () => {
-      await using proc = Bun.spawn({
-        cmd: [
-          bunExe(),
-          "-e",
-          `
+  test.skipIf(cannotReachRealLimit)("at the real limit", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
           const outcome = fn => { try { return fn()?.length; } catch (e) { return e.name + ": " + e.message; } };
           const url = new URL("http://h/p?x=1#f");
           url.searchParams.append("a", Buffer.alloc(2 ** 29, 0xe9).toString("latin1"));
@@ -796,31 +803,29 @@ describe("url.searchParams that do not fit in the URL", () => {
           const search = outcome(() => url.search);
           const pathname = url.pathname;
           url.searchParams.delete("a");
-          const numberSigns = outcome(() => void (url.search = "#".repeat(2 ** 30)));
+          const numberSigns = outcome(() => void (url.search = Buffer.alloc(2 ** 30, "#").toString("latin1")));
           console.log(JSON.stringify({ href, search, pathname, numberSigns, after: url.href }));
           `,
-        ],
-        env: bunEnv,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stdout, stderr, exitCode, signalCode: proc.signalCode }).toEqual({
-        stdout:
-          JSON.stringify({
-            href: "RangeError: Out of memory",
-            search: "RangeError: Out of memory",
-            pathname: "/p",
-            numberSigns: "RangeError: Out of memory",
-            after: "http://h/p?x=1#f",
-          }) + "\n",
-        stderr: "",
-        exitCode: 0,
-        signalCode: null,
-      });
-    },
-    60_000,
-  );
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+      stdout:
+        JSON.stringify({
+          href: "RangeError: Out of memory",
+          search: "RangeError: Out of memory",
+          pathname: "/p",
+          numberSigns: "RangeError: Out of memory",
+          after: "http://h/p?x=1#f",
+        }) + "\n",
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
 });
 
 describe("object URL prefix check", () => {

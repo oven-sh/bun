@@ -13,6 +13,12 @@ inline bool exceedsStringLimit(size_t length)
     return length > Bun__stringSyntheticAllocationLimit || length > WTF::StringImpl::MaxLength;
 }
 
+// The same for a string of 16-bit characters, which holds a few characters less.
+inline bool exceeds16BitStringLimit(size_t length)
+{
+    return length > Bun__stringSyntheticAllocationLimit || !WTF::StringImpl::isValidLength<char16_t>(length);
+}
+
 // A StringBuilder doubles its reserved capacity at the first 16-bit character, so cap it at half the max 16-bit string length.
 inline unsigned cappedStringBuilderReserve(size_t length)
 {

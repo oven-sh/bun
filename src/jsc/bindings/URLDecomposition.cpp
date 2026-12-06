@@ -71,7 +71,8 @@ ExceptionOr<void> URLDecomposition::setProtocol(StringView value)
         return Exception { OutOfMemoryError };
     URL copy = *currentURL;
     copy.setProtocol(value);
-    return setFullURL(copy);
+    setFullURL(copy);
+    return {};
 }
 
 String URLDecomposition::username() const
@@ -88,7 +89,8 @@ ExceptionOr<void> URLDecomposition::setUsername(StringView user)
     if (fullURL.host().isEmpty() || fullURL.protocolIsFile())
         return {};
     fullURL.setUser(user);
-    return setFullURL(fullURL);
+    setFullURL(fullURL);
+    return {};
 }
 
 String URLDecomposition::password() const
@@ -105,7 +107,8 @@ ExceptionOr<void> URLDecomposition::setPassword(StringView password)
     if (fullURL.host().isEmpty() || fullURL.protocolIsFile())
         return {};
     fullURL.setPassword(password);
-    return setFullURL(fullURL);
+    setFullURL(fullURL);
+    return {};
 }
 
 String URLDecomposition::host() const
@@ -159,7 +162,7 @@ ExceptionOr<void> URLDecomposition::setHost(StringView value)
         }
     }
     if (fullURL.isValid() && hasAcceptableHost(fullURL))
-        return setFullURL(fullURL);
+        setFullURL(fullURL);
     return {};
 }
 
@@ -180,7 +183,7 @@ ExceptionOr<void> URLDecomposition::setHostname(StringView host)
         return {};
     fullURL.setHost(host);
     if (fullURL.isValid() && hasAcceptableHost(fullURL))
-        return setFullURL(fullURL);
+        setFullURL(fullURL);
     return {};
 }
 
@@ -231,7 +234,8 @@ ExceptionOr<void> URLDecomposition::setPort(StringView value)
     if (!port)
         return {};
     fullURL.setPort(*port);
-    return setFullURL(fullURL);
+    setFullURL(fullURL);
+    return {};
 }
 
 String URLDecomposition::pathname() const
@@ -248,7 +252,8 @@ ExceptionOr<void> URLDecomposition::setPathname(StringView value)
     if (fullURL.hasOpaquePath())
         return {};
     fullURL.setPath(value);
-    return setFullURL(fullURL);
+    setFullURL(fullURL);
+    return {};
 }
 
 String URLDecomposition::search() const
@@ -259,10 +264,10 @@ String URLDecomposition::search() const
     return fullURL->query().isEmpty() ? emptyString() : fullURL->queryWithLeadingQuestionMark().toString();
 }
 
-// makeStringByReplacingAll() aborts if its result is too long for a String.
+// makeStringByReplacingAll() aborts if its result is too long for a String of the characters of the value.
 static bool fitsInStringWithNumberSignsEscaped(const String& value)
 {
-    if (!Bun::exceedsStringLimit(static_cast<size_t>(value.length()) * 3)) [[likely]]
+    if (!Bun::exceeds16BitStringLimit(static_cast<size_t>(value.length()) * 3)) [[likely]]
         return true;
     auto countNumberSigns = [](auto characters) {
         size_t count = 0;
@@ -270,8 +275,8 @@ static bool fitsInStringWithNumberSignsEscaped(const String& value)
             count += character == '#';
         return count;
     };
-    size_t numberSigns = value.is8Bit() ? countNumberSigns(value.span8()) : countNumberSigns(value.span16());
-    return !Bun::exceedsStringLimit(value.length() + 2 * numberSigns);
+    size_t length = value.length() + 2 * (value.is8Bit() ? countNumberSigns(value.span8()) : countNumberSigns(value.span16()));
+    return !(value.is8Bit() ? Bun::exceedsStringLimit(length) : Bun::exceeds16BitStringLimit(length));
 }
 
 // The new query replaces the one the searchParams have, so this does not serialize them first.
@@ -287,7 +292,7 @@ ExceptionOr<void> URLDecomposition::setSearch(const String& value)
             return Exception { OutOfMemoryError };
         fullURL.setQuery(makeStringByReplacingAll(value, '#', "%23"_s));
     }
-    return setFullURL(fullURL);
+    return setFullURLWithNewQuery(fullURL);
 }
 
 String URLDecomposition::hash() const
@@ -306,7 +311,8 @@ ExceptionOr<void> URLDecomposition::setHash(StringView value)
         fullURL.removeFragmentIdentifier();
     else
         fullURL.setFragmentIdentifier(value.startsWith('#') ? value.substring(1) : value);
-    return setFullURL(fullURL);
+    setFullURL(fullURL);
+    return {};
 }
 
 }

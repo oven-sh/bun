@@ -170,15 +170,31 @@ ExceptionOr<void> DOMURL::setHref(const String& url)
     return {};
 }
 
-// A component setter ignores a value that does not give a valid URL, per the URL spec.
-ExceptionOr<void> DOMURL::setFullURL(const URL& fullURL)
+// A component setter ignores a value that does not give a valid URL, per the URL spec. This returns a URL that is not valid for it.
+static ALWAYS_INLINE URL parseForSetter(const URL& fullURL)
 {
     const String& url = fullURL.string();
     URL completeURL { URL {}, url };
-    if (!completeURL.isValid() || !hasValidParsedHost(completeURL, url))
+    if (completeURL.isValid() && !hasValidParsedHost(completeURL, url)) [[unlikely]]
+        completeURL = {};
+    return completeURL;
+}
+
+void DOMURL::setFullURL(const URL& fullURL)
+{
+    ASSERT(!m_searchParamsDirty);
+    URL completeURL = parseForSetter(fullURL);
+    if (completeURL.isValid())
+        m_url = WTF::move(completeURL);
+}
+
+ExceptionOr<void> DOMURL::setFullURLWithNewQuery(const URL& fullURL)
+{
+    URL completeURL = parseForSetter(fullURL);
+    if (!completeURL.isValid())
         return {};
     if (m_searchParams) {
-        // Only the search setter changes the query. Its pairs are decoded first, so a setter that throws changes nothing.
+        // The pairs are decoded first, so a setter that throws changes nothing.
         auto pairs = URLSearchParams::parseURLEncodedForm(completeURL.query());
         if (pairs.hasException())
             return pairs.releaseException();
@@ -189,8 +205,12 @@ ExceptionOr<void> DOMURL::setFullURL(const URL& fullURL)
     return {};
 }
 
-// WTF::URLParser reserves its input plus 8 when it has to rewrite a URL, and aborts if that is too big.
-static constexpr size_t urlParserReserve = 8;
+// WTF::URL::setQuery() aborts on a URL that is too long for its String, or for the 8 characters more that URLParser reserves to rewrite it.
+static bool fitsInURL(const URL& url, size_t length)
+{
+    static constexpr size_t urlParserReserve = 8;
+    return !Bun::exceedsStringLimit(length + urlParserReserve) && (url.string().is8Bit() || !Bun::exceeds16BitStringLimit(length));
+}
 
 // The update steps invoked on URLSearchParams::{append,set,delete,sort} set
 // m_searchParamsDirty instead of eagerly re-serializing m_url on every call so
@@ -208,7 +228,7 @@ bool DOMURL::flushPendingSearchParamsUpdate() const
         String query = serialized.releaseReturnValue();
         // The serialized pairs have no character that the URL parser escapes, so this is the length of the new URL.
         size_t length = m_url.pathEnd() + (query.isEmpty() ? 0 : 1 + static_cast<size_t>(query.length())) + m_url.fragmentIdentifierWithLeadingNumberSign().length();
-        if (Bun::exceedsStringLimit(length + urlParserReserve)) [[unlikely]]
+        if (!fitsInURL(m_url, length)) [[unlikely]]
             return false;
         self->m_url.setQuery(query.isEmpty() ? StringView() : StringView(query));
     }

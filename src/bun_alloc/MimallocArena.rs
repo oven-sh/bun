@@ -17,7 +17,7 @@
 //! with the previous `Arena = bumpalo::Bump` alias.
 
 use core::alloc::{AllocError, Allocator, Layout};
-use core::cell::Cell;
+use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
@@ -74,7 +74,7 @@ pub struct MimallocArena {
     #[cfg(debug_assertions)]
     owning_thread: AtomicU64,
     /// For `alloc_block`. A field, so it moves with the arena, `reset` forgets it, and no other arena can find it.
-    filling: Cell<Filling>,
+    filling: OwnerCell,
 }
 
 /// The head of a chunk that `MimallocArena::alloc_block` fills.
@@ -334,6 +334,31 @@ impl Filling {
     };
 }
 
+/// What `alloc_block` fills. The thread that allocates in the arena reads and writes it, and no other.
+struct OwnerCell(UnsafeCell<Filling>);
+
+// SAFETY: only `alloc_block` and `reset` touch the cell. `alloc_block` is an allocation, which by the arena's contract only the owning
+// thread makes (`assert_owning_thread()` in debug builds), and `reset` takes `&mut self`.
+unsafe impl Sync for OwnerCell {}
+
+impl OwnerCell {
+    fn new(filling: Filling) -> OwnerCell {
+        OwnerCell(UnsafeCell::new(filling))
+    }
+
+    #[inline]
+    fn get(&self) -> Filling {
+        // SAFETY: no other thread is at the cell: see `Sync`.
+        unsafe { *self.0.get() }
+    }
+
+    #[inline]
+    fn set(&self, filling: Filling) {
+        // SAFETY: as in `get`.
+        unsafe { *self.0.get() = filling };
+    }
+}
+
 // SAFETY: mimalloc heaps are not generally thread-safe for allocation from
 // multiple threads, but `mi_free` may be called from any thread, and
 // same-thread allocation is enforced by `assert_owning_thread()` in debug
@@ -347,7 +372,6 @@ unsafe impl Send for MimallocArena {}
 // concurrent `&self`. The contract — enforced by `assert_owning_thread()` in
 // debug builds — is that only the
 // thread that constructed (or last `reset()`) the arena may allocate from it.
-// That covers `filling`: `alloc_block` is the only `&self` method that accesses it.
 // Cross-thread `deallocate` is permitted (mimalloc `mi_free` is thread-safe).
 unsafe impl Sync for MimallocArena {}
 
@@ -368,7 +392,7 @@ impl MimallocArena {
             owns: true,
             #[cfg(debug_assertions)]
             owning_thread: AtomicU64::new(debug_thread_stamp()),
-            filling: Cell::new(Filling::NOTHING),
+            filling: OwnerCell::new(Filling::NOTHING),
         }
     }
 
@@ -394,7 +418,7 @@ impl MimallocArena {
             // owning-thread assert is disabled by stamping 0 — see
             // `assert_owning_thread`.
             owning_thread: AtomicU64::new(0),
-            filling: Cell::new(Filling::NOTHING),
+            filling: OwnerCell::new(Filling::NOTHING),
         }
     }
 

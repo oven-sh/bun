@@ -59,6 +59,7 @@ mod hardcoded_module {
             target,
             bun_resolve_builtins::Cfg {
                 rewrite_jest_for_tests: opts.rewrite_jest_for_tests,
+                is_for_runtime: true,
             },
         )
         .map(|a| Alias {

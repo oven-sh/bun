@@ -364,7 +364,7 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     parse_param!("--allow-fs-vfs"),
     parse_param!("--allow-addons                    With --permission, allow native addons"),
     parse_param!("--allow-child-process             With --permission, allow child processes"),
-    parse_param!("--allow-ffi                       With --permission, allow bun:ffi"),
+    parse_param!("--allow-ffi                       With --permission, allow bun:ffi and node:ffi"),
     parse_param!("--allow-inspector                 With --permission, allow the inspector"),
     parse_param!("--allow-net                       With --permission, allow network access"),
     parse_param!("--allow-openssl-store"),
@@ -1755,13 +1755,19 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         if has_node_flag("--experimental-bench") {
             bun_resolve_builtins::Gate::Bench.set_open(true);
         }
+        if node_options::is_node() {
+            bun_resolve_builtins::resolve_bare_ffi_as_package();
+        }
         if node_options::is_node() && !has_node_flag("--experimental-quic") {
             bun_resolve_builtins::Gate::Quic.set_open(false);
         }
-        if !(unknown_long_flags.is_empty() && preset_args.is_empty())
-            && node_options::flag_of_process("--experimental-sqlite") == Some(false)
-        {
-            bun_resolve_builtins::Gate::Sqlite.set_open(false);
+        if !(unknown_long_flags.is_empty() && preset_args.is_empty()) {
+            use bun_resolve_builtins::Gate;
+            for gate in [Gate::Ffi, Gate::Sqlite] {
+                if node_options::flag_of_process(gate.option()) == Some(false) {
+                    gate.set_open(false);
+                }
+            }
         }
         {
             use bun_options_types::node_module_flags::{HAS_LOCAL_STORAGE_FILE, WEB_STORAGE};

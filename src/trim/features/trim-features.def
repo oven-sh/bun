@@ -60,7 +60,7 @@ trim-feature ipc : Ipc ProcessIpc
   saves 0.0 0.0
 
 trim-feature native-code : Ffi NativeAddons SqliteExtensions
-  about "Everything that loads native code: `bun:ffi`, `process.dlopen()`, `.node` addons, and `Database.loadExtension()` in `bun:sqlite`. Includes `\"ffi\"` and `\"native-addons\"`. Without it, `loadExtension()` throws an `SQLiteError`. On macOS, `\"sqlite\"` loads native code too: the system's SQLite library."
+  about "Everything that loads native code: `bun:ffi`, `node:ffi`, `process.dlopen()`, `.node` addons, and `Database.loadExtension()` in `bun:sqlite`. Includes `\"ffi\"` and `\"native-addons\"`. Without it, `loadExtension()` throws an `SQLiteError`. On macOS, `\"sqlite\"` loads native code too: the system's SQLite library."
   saves 0.7 0.5
 
 trim-feature jit : JIT
@@ -126,7 +126,7 @@ trim-feature html-rewriter : HtmlRewriter
   saves 0.0 0.0
 
 trim-feature ffi : Ffi
-  about "`bun:ffi` and its C compiler. Included in `\"native-code\"`."
+  about "`bun:ffi`, its C compiler and `node:ffi`. Included in `\"native-code\"`."
   saves 0.7 0.5
 
 trim-feature native-addons : NativeAddons

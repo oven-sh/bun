@@ -219,8 +219,9 @@ export default b.declarations(
       "openLibrary",
       "printSource",
     ),
+    ...nativeBindings("Cpp", "NodeFFI.cpp", "Bun::createNodeFFIBinding"),
   ),
-  extendAll(["Ffi"], "bun:ffi", "%FFI%", "%FFICallback%"),
+  extendAll(["Ffi"], "bun:ffi", "node:ffi", "%FFI%", "%FFICallback%"),
 
   extendAll(["Plugin", ...runtimeTranspilerFeatures], "Bun.plugin"),
 

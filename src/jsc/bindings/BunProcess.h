@@ -65,6 +65,15 @@ struct ProcessReportRequest {
 };
 
 String diagnosticFilename(Zig::GlobalObject*, ASCIILiteral prefix, ASCIILiteral extension);
+// Without a `globalObject`, as on a thread that owns none, it prints nothing.
+[[noreturn]] void abortWithBacktraces(JSC::JSGlobalObject*);
+
+// Replaces the name of a library that is embedded in the executable by that of a file the loader can open, and tells whether it did.
+bool resolveEmbeddedLibrary(String& filename);
+#if OS(LINUX)
+// Null if the library may be loaded.
+String glibcOnMuslError(const String& filename, const UTF8CString&);
+#endif
 [[noreturn]] void abortForHeapSizeLimit(Zig::GlobalObject*);
 void putReportHeaderStart(VM&, Zig::GlobalObject*, JSObject* header, const ProcessReportRequest&);
 void putReportCpuUsage(VM&, Zig::GlobalObject*, JSObject* usage, double userSeconds, double kernelSeconds);

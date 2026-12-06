@@ -3,7 +3,7 @@ use bun_ast::import_record;
 use bun_core::ZStr;
 use bun_core::zstr;
 use core::cell::Cell;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, strum::IntoStaticStr)]
 pub enum HardcodedModule {
@@ -161,6 +161,8 @@ pub enum HardcodedModule {
     NodeQuic,
     #[strum(serialize = "node:vfs")]
     NodeVfs,
+    #[strum(serialize = "node:ffi")]
+    NodeFfi,
     #[strum(serialize = "node:diagnostics_channel")]
     NodeDiagnosticsChannel,
     #[strum(serialize = "node:dgram")]
@@ -261,6 +263,7 @@ bun_core::comptime_string_map! {
         b"node:dtls" => HardcodedModule::NodeDtls,
         b"node:quic" => HardcodedModule::NodeQuic,
         b"node:vfs" => HardcodedModule::NodeVfs,
+        b"node:ffi" => HardcodedModule::NodeFfi,
         b"node:https" => HardcodedModule::NodeHttps,
         b"node:inspector" => HardcodedModule::NodeInspector,
         b"node:inspector/promises" => HardcodedModule::NodeInspectorPromises,
@@ -479,6 +482,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
     node_entry!("node:worker_threads"),
     node_entry!("node:zlib"),
     // New Node.js builtins only resolve from the prefixed one.
+    node_entry_only_prefix!("node:ffi"),
     node_entry_only_prefix!("node:sea"),
     node_entry_only_prefix!("node:sqlite"),
     node_entry_only_prefix!("node:test"),
@@ -891,12 +895,20 @@ pub fn set_expose_internals_enabled(enabled: bool) {
     EXPOSE_INTERNALS.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
+static IS_BARE_FFI_A_PACKAGE: AtomicBool = AtomicBool::new(false);
+
+/// As `node`, "ffi" does not mean `bun:ffi`.
+pub fn resolve_bare_ffi_as_package() {
+    IS_BARE_FFI_A_PACKAGE.store(true, Ordering::Relaxed);
+}
+
 /// An option of Node.js that a builtin module needs.
 #[repr(u8)]
 #[derive(Clone, Copy)]
 pub enum Gate {
     Bench,
     Dtls,
+    Ffi,
     Quic,
     Sqlite,
     StreamIter,
@@ -904,10 +916,11 @@ pub enum Gate {
 }
 
 /// `builtinModulePolicies` in `lib/internal/bootstrap/realm.js`: the id, whether it needs `node:`, its option.
-pub const POLICIES: [(&str, bool, Option<Gate>); 11] = [
+pub const POLICIES: [(&str, bool, Option<Gate>); 12] = [
     ("bench", true, Some(Gate::Bench)),
     ("bench/reporters", true, Some(Gate::Bench)),
     ("dtls", true, Some(Gate::Dtls)),
+    ("ffi", true, Some(Gate::Ffi)),
     ("sea", true, None),
     ("sqlite", true, Some(Gate::Sqlite)),
     ("quic", true, Some(Gate::Quic)),
@@ -918,7 +931,8 @@ pub const POLICIES: [(&str, bool, Option<Gate>); 11] = [
     ("zlib/iter", false, Some(Gate::StreamIter)),
 ];
 
-static OPEN_GATES: AtomicU8 = AtomicU8::new(Gate::Quic.bit() | Gate::Sqlite.bit());
+static OPEN_GATES: AtomicU8 =
+    AtomicU8::new(Gate::Ffi.bit() | Gate::Quic.bit() | Gate::Sqlite.bit());
 
 thread_local! {
     static OPEN_GATES_OF_WORKER: Cell<Option<u8>> = const { Cell::new(None) };
@@ -933,6 +947,7 @@ impl Gate {
         match self {
             Self::Bench => "--experimental-bench",
             Self::Dtls => "--experimental-dtls",
+            Self::Ffi => "--experimental-ffi",
             Self::Quic => "--experimental-quic",
             Self::Sqlite => "--experimental-sqlite",
             Self::StreamIter => "--experimental-stream-iter",
@@ -941,6 +956,9 @@ impl Gate {
     }
 
     pub fn is_open(self) -> bool {
+        if !bun_core::Environment::ENABLE_FFI && matches!(self, Self::Ffi) {
+            return false;
+        }
         let open = OPEN_GATES_OF_WORKER.get();
         open.unwrap_or_else(|| OPEN_GATES.load(Ordering::Relaxed)) & self.bit() != 0
     }
@@ -1010,6 +1028,8 @@ fn lookup(
 #[derive(Copy, Clone, Default)]
 pub struct Cfg {
     pub rewrite_jest_for_tests: bool,
+    /// For a module that this process runs, not for one that it builds.
+    pub is_for_runtime: bool,
 }
 
 impl Alias {
@@ -1028,7 +1048,13 @@ impl Alias {
         } else {
             &BUN_ALIAS_MAP
         };
-        lookup(map, name).filter(|_| Gate::of(name).is_none_or(Gate::is_open))
+        lookup(map, name)
+            .filter(|_| Gate::of(name).is_none_or(Gate::is_open))
+            .filter(|_| {
+                !cfg.is_for_runtime
+                    || name != b"ffi"
+                    || !IS_BARE_FFI_A_PACKAGE.load(Ordering::Relaxed)
+            })
     }
 
     /// Programs import `bun:fs` (#16883), so `bun:` + a bare Node builtin name means that builtin.

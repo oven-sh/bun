@@ -1394,9 +1394,9 @@ describe.each([[[]], [["--bun", "node"]]])("the entry point throws: bun %j", pre
 });
 
 describe("the entry point throws", () => {
-  async function run(files, args) {
+  async function run(files, args, env = bunEnv) {
     using dir = tempDir("top-level-throw", files);
-    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env, cwd: String(dir), stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     return { stdout, errors: Array.from(stderr.matchAll(/^error: (\w+)/gim), match => match[1]), exitCode };
   }
@@ -1431,7 +1431,9 @@ describe("the entry point throws", () => {
           .stdin.end("x");
         throw new Error("first");`,
     };
-    expect(await run(files, ["a.cjs"])).toEqual({ stdout: "x", errors: ["first"], exitCode: 1 });
+    // The child outlives its parent.
+    const env = { ...bunEnv, BUN_FEATURE_FLAG_NO_ORPHANS: undefined };
+    expect(await run(files, ["a.cjs"], env)).toEqual({ stdout: "x", errors: ["first"], exitCode: 1 });
   });
 
   it.concurrent.each([

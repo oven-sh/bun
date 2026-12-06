@@ -20,6 +20,10 @@
     "default": 3000,
     "asan": 12000
   },
+  "aot/node-ffi.test.ts": {
+    "default": 8000,
+    "asan": 32000
+  },
   "aot/an-executable-has-no-permission-model-and-lists-no-active-resources.test.ts": {
     "default": 3000,
     "asan": 12000

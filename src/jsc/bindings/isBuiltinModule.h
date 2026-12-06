@@ -5,6 +5,7 @@ namespace Bun {
 enum class BuiltinGate : uint8_t {
     Bench,
     Dtls,
+    Ffi,
     Quic,
     Sqlite,
     StreamIter,

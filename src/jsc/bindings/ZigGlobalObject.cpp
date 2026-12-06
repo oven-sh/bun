@@ -45,6 +45,7 @@
 #include "JavaScriptCore/JSPromise.h"
 #include "JavaScriptCore/JSLock.h"
 #include "JavaScriptCore/JSMap.h"
+#include "JavaScriptCore/JSSetInlines.h"
 #include "JavaScriptCore/JSMicrotask.h"
 #include "JavaScriptCore/MicrotaskQueue.h"
 #include "JavaScriptCore/JSModuleLoader.h"
@@ -234,6 +235,7 @@
 #include "JSS3File.h"
 #include "S3Error.h"
 #include "ProcessBindingBuffer.h"
+#include "NodeFFI.h"
 #include "NodeValidator.h"
 #include "ProcessBindingFs.h"
 #include "ProcessBindingHTTPParser.h"
@@ -2959,12 +2961,26 @@ void GlobalObject::finishCreation(VM& vm)
              init.setConstructor(constructor);
              BUN_END_REMOVABLE_ENTRY_POINT
          } },
+#if !defined(BUN_DISABLE_FFI)
+        { OBJECT_OFFSETOF(GlobalObject, m_JSDynamicLibraryClassStructure), [](LazyClassStructure::Initializer& init) {
+             BUN_BEGIN_REMOVABLE_ENTRY_POINT(Ffi, Abort, void)
+             Bun::setupJSDynamicLibraryClassStructure(init);
+             BUN_END_REMOVABLE_ENTRY_POINT
+         } },
+#endif
         { OBJECT_OFFSETOF(GlobalObject, m_JSFFIFunctionStructure), [](LazyClassStructure::Initializer& init) {
              init.setStructure(Zig::JSFFIFunction::createStructure(init.vm, init.global, init.global->functionPrototype()));
          } },
     };
 
     static const LazyPropertyInit<Structure> lazyStructureInits[] = {
+#if !defined(BUN_DISABLE_FFI)
+        { OBJECT_OFFSETOF(GlobalObject, m_nodeFFIFunctionStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
+             BUN_BEGIN_REMOVABLE_ENTRY_POINT(Ffi, Abort, void)
+             init.set(Bun::createNodeFFIFunctionStructure(init.vm, init.owner));
+             BUN_END_REMOVABLE_ENTRY_POINT
+         } },
+#endif
         { OBJECT_OFFSETOF(GlobalObject, m_JSNodeHTTPServerSocketStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
              BUN_BEGIN_REMOVABLE_ENTRY_POINT(NodeHttp, Abort, void)
              init.set(Bun::createNodeHTTPServerSocketStructure(init.vm, init.owner));
@@ -3135,6 +3151,9 @@ void GlobalObject::finishCreation(VM& vm)
     };
 
     static const LazyPropertyInit<JSObject> lazyObjectInits[] = {
+        { OBJECT_OFFSETOF(GlobalObject, m_nodeFFILibrariesWithCallbacks), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
+             init.set(JSC::JSSet::create(init.vm, init.owner->setStructure()));
+         } },
         { OBJECT_OFFSETOF(GlobalObject, m_JSAsymmetricKeyObjectPrototype), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              BUN_BEGIN_REMOVABLE_ENTRY_POINT(X509, Abort, void)
              setupAsymmetricKeyObjectPrototype(init);

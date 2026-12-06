@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { readdirSync } from "node:fs";
 import { GCProfiler, isStringOneByteRepresentation, promiseHooks } from "node:v8";
 
 describe("v8.isStringOneByteRepresentation", () => {
@@ -313,6 +314,54 @@ describe.concurrent("heap limit", () => {
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
     expect(stdout).toBe("ERR_WORKER_OUT_OF_MEMORY\n1\n");
     expect(exitCode).toBe(0);
+  });
+
+  test("the contents of buffers do not count after long strings from buffers have died", async () => {
+    const source = `
+      let strings = Array.from({ length: 40 }, () => Buffer.alloc(2 ** 23, "a").toString("latin1"));
+      const buffers = Array.from({ length: 10 }, () => new Uint8Array(2 ** 23));
+      strings = undefined;
+      Bun.gc(true);
+      setImmediate(() => console.log(buffers.length, v8.getHeapStatistics().used_heap_size < 2 ** 24));`;
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `new (require("worker_threads").Worker)(${JSON.stringify(`const v8 = require("v8");` + source)}, { eval: true, resourceLimits: { maxOldGenerationSizeMb: 64 } })
+          .on("error", error => console.log(error.code));`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("10 true\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["(func)", [4, 1, 2, 0, 11]],
+    ["(func (loop))", [7, 1, 5, 0, 3, 64, 11, 11]],
+  ])("--heapsnapshot-near-heap-limit with calls of %s in the loop", async (_, code) => {
+    using dir = tempDir("heap-limit-wasm", {});
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "--max-old-space-size=32",
+        "--heapsnapshot-near-heap-limit=1",
+        "-e",
+        `const bytes = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 7, 5, 1, 1, 102, 0, 0, 10, ${code}];
+         const { f } = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes))).exports;
+         const all = []; for (;;) { all.push(new Array(1024).fill(all)); f(); }`,
+      ],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_JSC_useWasmIPInt: "0" },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("JavaScript heap out of memory");
+    expect(readdirSync(String(dir)).filter(name => name.endsWith(".heapsnapshot"))).toHaveLength(1);
   });
 });
 

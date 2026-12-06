@@ -73,6 +73,7 @@ import default69, * as namespace69 from "undici";
 import default70, * as namespace70 from "utf-8-validate";
 import default71, * as namespace71 from "ws";
 import default72, * as namespace72 from "node:sea";
+import default73, * as namespace73 from "node:ffi";
 
 function describeValue(value, required) {
   const matches = [];
@@ -165,3 +166,4 @@ describe("undici", default69, namespace69, namespace69.default, require("undici"
 describe("utf-8-validate", default70, namespace70, namespace70.default, require("utf-8-validate"), await import("utf-8-validate"));
 describe("ws", default71, namespace71, namespace71.default, require("ws"), await import("ws"));
 describe("node:sea", default72, namespace72, namespace72.default, require("node:sea"), await import("node:sea"));
+describe("node:ffi", default73, namespace73, namespace73.default, require("node:ffi"), await import("node:ffi"));

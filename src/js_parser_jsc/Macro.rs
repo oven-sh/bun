@@ -90,20 +90,26 @@ fn call_macro(
         if let Some(replacement) = ModuleLoader::HardcodedModule::Alias::get(
             import_record_path,
             bun_ast::Target::Bun,
-            Default::default(),
+            ModuleLoader::HardcodedModule::Cfg {
+                rewrite_jest_for_tests: false,
+                is_for_runtime: true,
+            },
         ) {
             break 'brk replacement.path.as_bytes();
         }
 
         // SAFETY: the contract of `MacroContext::new`. Resolving runs no script.
         let resolver = unsafe { &mut (*transpiler).resolver };
-        let resolve_result = match resolver.log.redirect_to(ctx.resolver_log, || {
+        let was_for_runtime = core::mem::replace(&mut resolver.is_for_runtime, true);
+        let resolved = resolver.log.redirect_to(ctx.resolver_log, || {
             resolver.resolve(
                 source_dir,
                 import_record_path_without_macro_prefix,
                 bun_ast::ImportKind::Stmt,
             )
-        }) {
+        });
+        resolver.is_for_runtime = was_for_runtime;
+        let resolve_result = match resolved {
             Ok(r) => r,
             Err(bun_resolver::Error::ModuleNotFound) => {
                 log.add_resolve_error(

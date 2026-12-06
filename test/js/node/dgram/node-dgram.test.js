@@ -239,8 +239,8 @@ test("connectSync() to an address of the other family says why it fails", async 
 
 // The others ask for SO_BROADCAST when something is sent.
 test.skipIf(!isLinux)("a connect that fails says why", async () => {
-  const expected = { code: "EACCES", syscall: "connect", address: "255.255.255.255", port: 9 };
+  const expected = { code: "EACCES", syscall: "connect", address: "127.255.255.255", port: 9 };
   await using socket = dgram.createSocket("udp4");
-  expect(() => socket.connectSync(9, "255.255.255.255")).toThrow(expect.objectContaining(expected));
-  expect(await new Promise(resolve => socket.connect(9, "255.255.255.255", resolve))).toMatchObject(expected);
+  expect(() => socket.connectSync(9, "127.255.255.255")).toThrow(expect.objectContaining(expected));
+  expect(await new Promise(resolve => socket.connect(9, "127.255.255.255", resolve))).toMatchObject(expected);
 });

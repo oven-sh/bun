@@ -534,6 +534,46 @@ struct CloseLibrary {
 // Released, so never closed, once an init function of the library is going to run.
 using Library = std::unique_ptr<std::remove_pointer_t<Bun::DLHandleMap::DLHandle>, CloseLibrary>;
 
+bool resolveEmbeddedLibrary(String& filename)
+{
+    // See src/standalone_graph/StandaloneModuleGraph.rs for what this "$bunfs" thing is
+#if OS(WINDOWS)
+#define StandaloneModuleGraph__base_path "B:/~BUN/"_s
+#else
+#define StandaloneModuleGraph__base_path "/$bunfs/"_s
+#endif
+    if (!filename.startsWith(StandaloneModuleGraph__base_path) && !Bun::hasCompiledModules())
+        return false;
+
+    BunString bunStr = Bun::toString(filename);
+    auto resolved = Bun::OwnedString::adopt(Bun__resolveEmbeddedNodeFile(&bunStr));
+    bool isEmbedded = !resolved.isDead();
+    // The extracted file is content-hashed and shared across dlopens
+    // and restarts (#29587), so it is never deleted here.
+    if (isEmbedded)
+        filename = resolved.transferToWTFString();
+#if OS(WINDOWS)
+    // The libraries beside an addon are found only if its path has backslashes, and a file of an executable may be named with forward slashes.
+    if (Bun::hasCompiledModules())
+        filename = makeStringByReplacingAll(filename, '/', '\\');
+#endif
+    return isEmbedded;
+}
+
+#if OS(LINUX)
+// A glibc-linked addon loaded into a musl process segfaults inside the
+// loader (gcompat provides the soname but not the ABI). Inspect the ELF
+// DT_NEEDED list first so the user sees a catchable error instead of a
+// crash report. See https://github.com/oven-sh/bun/issues/15753.
+String glibcOnMuslError(const String& filename, const UTF8CString& utf8)
+{
+    char soname[64] = { 0 };
+    if (!Bun__addonNeedsGlibcOnMusl(utf8.legacyCStringPointer(), utf8.length(), soname, sizeof(soname))) [[likely]]
+        return {};
+    return makeString(filename, " is linked against glibc (DT_NEEDED "_s, WTF::StringView::fromLatin1(soname), "), but this Bun build uses musl. glibc-targeted native addons cannot be loaded on Alpine/musl even with gcompat. Use a glibc-based image (e.g. oven/bun:debian) or install a musl build of this addon."_s);
+}
+#endif
+
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((minsize)), (JSC::JSGlobalObject * globalObject_, JSC::CallFrame* callFrame))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(NativeAddons, Process_functionDlopen);
@@ -596,29 +636,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
 
     UTF8CString utf8;
 
-    // Support embedded .node files
-    // See src/standalone_graph/StandaloneModuleGraph.rs for what this "$bunfs" thing is
-#if OS(WINDOWS)
-#define StandaloneModuleGraph__base_path "B:/~BUN/"_s
-#else
-#define StandaloneModuleGraph__base_path "/$bunfs/"_s
-#endif
-    [[maybe_unused]] bool fromEmbedded = false;
-    if (filename.startsWith(StandaloneModuleGraph__base_path) || Bun::hasCompiledModules()) {
-        BunString bunStr = Bun::toString(filename);
-        auto resolved = Bun::OwnedString::adopt(Bun__resolveEmbeddedNodeFile(&bunStr));
-        if (!resolved.isDead()) {
-            filename = resolved.transferToWTFString();
-            // The extracted file is content-hashed and shared across dlopens
-            // and restarts (#29587), so it is never deleted here.
-            fromEmbedded = true;
-        }
-#if OS(WINDOWS)
-        // The libraries beside an addon are found only if its path has backslashes, and a file of an executable may be named with forward slashes.
-        if (Bun::hasCompiledModules())
-            filename = makeStringByReplacingAll(filename, '/', '\\');
-#endif
-    }
+    [[maybe_unused]] bool fromEmbedded = resolveEmbeddedLibrary(filename);
 
     RETURN_IF_EXCEPTION(scope, {});
 
@@ -666,22 +684,9 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     Library library { Bun__LoadLibraryBunString(&filename_str) };
 #else
 #if OS(LINUX)
-    // A glibc-linked addon loaded into a musl process segfaults inside the
-    // loader (gcompat provides the soname but not the ABI). Inspect the ELF
-    // DT_NEEDED list first so the user sees a catchable error instead of a
-    // crash report. Skipped for addons embedded via `bun build --compile`.
-    // See https://github.com/oven-sh/bun/issues/15753.
-    if (!fromEmbedded) {
-        char soname[64] = { 0 };
-        if (Bun__addonNeedsGlibcOnMusl(utf8.legacyCStringPointer(), utf8.length(), soname, sizeof(soname))) [[unlikely]] {
-            WTF::StringBuilder msg;
-            msg.append(filename);
-            msg.append(" is linked against glibc (DT_NEEDED "_s);
-            msg.append(WTF::StringView::fromLatin1(soname));
-            msg.append("), but this Bun build uses musl. glibc-targeted native addons cannot be loaded on Alpine/musl even with gcompat. Use a glibc-based image (e.g. oven/bun:debian) or install a musl build of this addon."_s);
-            return throwError(globalObject, scope, ErrorCode::ERR_DLOPEN_FAILED, msg.toString());
-        }
-    }
+    // Skipped for addons embedded via `bun build --compile`.
+    if (String error = fromEmbedded ? String() : glibcOnMuslError(filename, utf8); !error.isNull()) [[unlikely]]
+        return throwError(globalObject, scope, ErrorCode::ERR_DLOPEN_FAILED, error);
 #endif
     // Keep the addon's name in crash reports until this call returns, because its init functions run after dlopen().
     std::unique_ptr<DlOpenAction> dlOpenAction { CrashHandler__beginDlOpenAction(utf8.legacyCStringPointer()) };
@@ -2540,12 +2545,17 @@ __attribute__((minsize)) static NEVER_INLINE void printBacktracesBeforeAbort(JSG
 #endif
 }
 
-JSC_DEFINE_HOST_FUNCTION(Process_functionAbort, (JSGlobalObject * globalObject, CallFrame*))
+void abortWithBacktraces(JSGlobalObject* globalObject)
 {
-    if (Bun__pretendsToBeNode)
+    if (globalObject && !JSC::isFeatureRemoved(Bun::Feature::Tools))
         printBacktracesBeforeAbort(globalObject);
     fflush(stderr);
     abortWithoutCrashReport();
+}
+
+JSC_DEFINE_HOST_FUNCTION(Process_functionAbort, (JSGlobalObject * globalObject, CallFrame*))
+{
+    abortWithBacktraces(Bun__pretendsToBeNode ? globalObject : nullptr);
 }
 
 #if !OS(WINDOWS)
@@ -3994,6 +4004,11 @@ __attribute__((minsize)) static JSValue constructProcessConfigObject(VM& vm, JSO
     putDirectNamed(vm, variables, "node_builtin_shareable_builtins"_s, shareableBuiltins);
     putDirectNamed(vm, variables, "node_byteorder"_s, JSC::jsString(vm, String("little"_s)));
     putDirectNamed(vm, variables, "node_use_amaro"_s, JSC::jsBoolean(true));
+#if defined(BUN_DISABLE_FFI)
+    putDirectNamed(vm, variables, "node_use_ffi"_s, JSC::jsBoolean(false));
+#else
+    putDirectNamed(vm, variables, "node_use_ffi"_s, JSC::jsBoolean(true));
+#endif
     putDirectNamed(vm, variables, "node_without_node_options"_s, JSC::jsBoolean(false));
     putDirectNamed(vm, variables, "clang"_s, JSC::jsNumber(0));
 

@@ -171,6 +171,7 @@ export default b.declarations(
     "Bun.FFI.cfunction",
     "Bun.FFI.dlopen",
     "Bun.FFI.linkSymbols",
+    "native:Cpp:NodeFFI.cpp:Bun::createNodeFFIBinding",
   ]),
   marked("MayTerminateProcess", [
     "process._kill",
@@ -211,4 +212,5 @@ export default b.declarations(
   b.extend("native:Bindgen:ffi.bind.ts:openLibrary", { loadsMachineCodeAs: "bun:ffi.dlopen" }),
   b.extend("native:Bindgen:ffi.bind.ts:linkLibrary", { loadsMachineCodeAs: "bun:ffi.linkSymbols" }),
   b.extend("native:Bindgen:ffi.bind.ts:makeFunction", { loadsMachineCodeAs: "bun:ffi.CFunction" }),
+  b.extend("native:Cpp:NodeFFI.cpp:Bun::createNodeFFIBinding", { loadsMachineCodeAs: "node:ffi.DynamicLibrary" }),
 );

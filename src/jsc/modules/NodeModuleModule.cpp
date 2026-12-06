@@ -107,6 +107,7 @@ static constexpr ASCIILiteral builtinModuleNames[] = {
     "inspector/promises"_s,
     "module"_s,
     "net"_s,
+    "node:ffi"_s,
     "node:sea"_s,
     "node:sqlite"_s,
     "node:test"_s,
@@ -675,6 +676,8 @@ static JSValue getBuiltinModulesObject(VM& vm, JSObject* moduleObject)
     args.ensureCapacity(countof(builtinModuleNames) + 7);
 
     for (unsigned i = 0; i < countof(builtinModuleNames); ++i) {
+        if (builtinModuleNames[i] == "node:ffi"_s && !Bun__isBuiltinGateOpen(BuiltinGate::Ffi))
+            continue;
         if (builtinModuleNames[i] == "node:sqlite"_s && !Bun__isBuiltinGateOpen(BuiltinGate::Sqlite))
             continue;
         args.append(JSC::jsOwnedString(vm, String(builtinModuleNames[i])));

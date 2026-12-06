@@ -227,6 +227,7 @@ pub fn alias_cfg() -> bun_resolve_builtins::Cfg {
     bun_resolve_builtins::Cfg {
         rewrite_jest_for_tests: crate::virtual_machine::isBunTest
             .load(core::sync::atomic::Ordering::Relaxed),
+        is_for_runtime: true,
     }
 }
 
@@ -265,8 +266,11 @@ pub fn exposed_internal_tag(spec: &[u8]) -> Option<(Vec<u8>, crate::ResolvedSour
 unsafe extern "C" fn ModuleLoader__isBuiltin(data: *const u8, len: usize) -> bool {
     // SAFETY: C++ guarantees `data[..len]` is a valid UTF-8 specifier slice.
     let str = unsafe { bun_core::ffi::slice(data, len) };
-    (str != b"bun:test/vitest"
-        && HardcodedModule::Alias::has(str, bun_ast::Target::Bun, Default::default()))
+    let cfg = bun_resolve_builtins::Cfg {
+        rewrite_jest_for_tests: false,
+        is_for_runtime: true,
+    };
+    (str != b"bun:test/vitest" && HardcodedModule::Alias::has(str, bun_ast::Target::Bun, cfg))
         || exposed_internal_tag(str).is_some()
 }
 

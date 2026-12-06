@@ -92,6 +92,8 @@ bool isBuiltinModule(const String& namePossiblyWithNodePrefix)
         return Bun__isBuiltinGateOpen(BuiltinGate::Bench);
     if (namePossiblyWithNodePrefix == "node:dtls"_s)
         return Bun__isBuiltinGateOpen(BuiltinGate::Dtls);
+    if (namePossiblyWithNodePrefix == "node:ffi"_s)
+        return Bun__isBuiltinGateOpen(BuiltinGate::Ffi);
     if (namePossiblyWithNodePrefix == "node:vfs"_s)
         return Bun__isBuiltinGateOpen(BuiltinGate::Vfs);
     if (namePossiblyWithNodePrefix == "node:sqlite"_s)

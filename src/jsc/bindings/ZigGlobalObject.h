@@ -527,6 +527,9 @@ public:
     V(public, LazyClassStructure, m_JSNodeSqliteSessionClassStructure)                                       \
     V(public, LazyClassStructure, m_JSNodeSqliteLimitsClassStructure)                                        \
     V(public, LazyClassStructure, m_JSNodeSqliteTagStoreClassStructure)                                      \
+    V(public, LazyClassStructure, m_JSDynamicLibraryClassStructure)                                          \
+    V(public, LazyPropertyOfGlobalObject<Structure>, m_nodeFFIFunctionStructure)                             \
+    V(public, LazyPropertyOfGlobalObject<JSObject>, m_nodeFFILibrariesWithCallbacks)                         \
     V(private, LazyClassStructure, m_NapiClassStructure)                                                     \
     V(private, LazyClassStructure, m_callSiteStructure)                                                      \
     V(public, LazyClassStructure, m_JSBufferClassStructure)                                                  \

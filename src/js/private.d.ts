@@ -1450,6 +1450,8 @@ interface $BunModules {
   "internal/dtls/stats": $ModuleValue<typeof import("./internal/dtls/stats")>;
   "internal/dtls/symbols": $ModuleValue<typeof import("./internal/dtls/symbols")>;
   "internal/errors": $ModuleValue<typeof import("./internal/errors")>;
+  "internal/ffi/binding": $ModuleValue<typeof import("./internal/ffi/binding")>;
+  "internal/ffi/vfs": $ModuleValue<typeof import("./internal/ffi/vfs")>;
   "internal/fifo": $ModuleValue<typeof import("./internal/fifo")>;
   "internal/fixed_queue": $ModuleValue<typeof import("./internal/fixed_queue")>;
   "internal/freelist": $ModuleValue<typeof import("./internal/freelist")>;
@@ -1635,6 +1637,7 @@ interface $BunModules {
   "node:domain": $ModuleValue<typeof import("./node/domain")>;
   "node:dtls": $ModuleValue<typeof import("./node/dtls")>;
   "node:events": $ModuleValue<typeof import("./node/events")>;
+  "node:ffi": $ModuleValue<typeof import("./node/ffi")>;
   "node:fs": $ModuleValue<typeof import("./node/fs")>;
   "node:fs/promises": $ModuleValue<typeof import("./node/fs.promises")>;
   "node:http": $ModuleValue<typeof import("./node/http")>;

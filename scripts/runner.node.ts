@@ -632,6 +632,8 @@ const runsAsNode = new Set([
   "es-module/test-require-module-tla-unresolved.js",
   "es-module/test-typescript-eval.mjs",
   "es-module/test-wasm-memory-out-of-bound.js",
+  "ffi/test-ffi-module.js",
+  "ffi/test-ffi-permission-audit.js",
   "module-hooks/test-async-loader-hooks-called-with-register.mjs",
   "module-hooks/test-async-loader-hooks-initialize-in-sequence.mjs",
   "module-hooks/test-async-loader-hooks-initialize-never-settling.mjs",
@@ -1763,6 +1765,15 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
     );
   }
 
+  if (tests.some(t => /js[\\/]node[\\/]test[\\/]ffi[\\/]/.test(t))) {
+    beforeFirstTest.push(
+      spawnBun(execPath, { args: [join(testsPath, "js/node/ffi/build-fixture-library.ts")], cwd }).then(
+        ({ ok, error, stdout }) =>
+          ok || console.warn("Failed to build the library of node:ffi's tests:", error, stdout),
+      ),
+    );
+  }
+
   if (!failedResults.length) {
     await Promise.all(beforeFirstTest);
 
@@ -1842,6 +1853,8 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
           // Empty counts as unset, and test/preload.ts leaves it so.
           env.NO_COLOR = "";
         }
+        const faultsOnPurpose = title.endsWith("/ffi/test-ffi-readonly-write.js");
+        if (faultsOnPurpose) env.BUN_CRASH_REPORT_URL = "";
         if (!isWindows && pathInNodeSuite(title).includes("/sequential/")) {
           // Sequential node tests share common.PORT (12346); a cluster worker
           // or child_process subprocess that outlives its test can keep that
@@ -1890,7 +1903,8 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
                 timeout: getNodeParallelTestTimeout(title),
                 // These abort a child on purpose.
                 disableCoreFiles:
-                  !isWindows && /js\/node\/test\/(?:abort\/|report\/test-report-fatalerror-)/.test(title),
+                  !isWindows &&
+                  (faultsOnPurpose || /js\/node\/test\/(?:abort\/|report\/test-report-fatalerror-)/.test(title)),
                 env: {
                   ...env,
                   // test/common/tmpdir.js derives `.tmp.${TEST_SERIAL_ID}` from this;
@@ -3518,7 +3532,7 @@ function isJavaScriptTest(path: string): boolean {
 }
 
 const nodeSuites =
-  /js\/node\/test\/(?:abort|async-hooks|client-proxy|es-module|module-hooks|report|test-runner|trace_events|wasi)\/test-[^/]+$/;
+  /js\/node\/test\/(?:abort|async-hooks|client-proxy|es-module|ffi|module-hooks|report|test-runner|trace_events|wasi)\/test-[^/]+$/;
 
 function isNodeTest(path: string): boolean {
   // Do not run node tests on macOS x64 in CI, those machines are slow and expensive.

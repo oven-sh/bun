@@ -753,6 +753,7 @@ impl TranspilerJob {
                 transpiler.options.target,
                 HardcodedAliasCfg {
                     rewrite_jest_for_tests: transpiler.options.rewrite_jest_for_tests,
+                    is_for_runtime: true,
                 },
             ) {
                 // The `module.import` tracing channel publishes it as it is written.

@@ -3485,6 +3485,7 @@ impl VirtualMachine {
             t.resolver.package_manager_log = opts.is_main_thread.then_some(log);
             t.resolver.opts.preserve_symlinks = preserve_symlinks;
             t.resolver.prefer_module_field = false;
+            t.resolver.is_for_runtime = true;
             if bun_options_types::node_module_flags::RequireModule::LikeNode.is_set() {
                 t.resolver.opts.require_adds_extensions_like_node();
             }

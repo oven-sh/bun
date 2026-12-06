@@ -730,7 +730,7 @@ function createVfsHandlers() {
 
 let originalDlopen;
 
-function dlopenBinary(module, flags, bytes) {
+function loadFromCopy(bytes, load) {
   const fs = require("node:fs");
   const directory = fs.mkdtempSync(join(require("node:os").tmpdir(), "bun-vfs-"));
   const remove = () => {
@@ -741,7 +741,7 @@ function dlopenBinary(module, flags, bytes) {
   try {
     const image = join(directory, "addon.node");
     fs.writeFileSync(image, bytes, { mode: 0o500, flag: "wx" });
-    return flags === undefined ? originalDlopen(module, image) : originalDlopen(module, image, flags);
+    return load(image);
   } finally {
     remove();
   }
@@ -753,7 +753,9 @@ function installAddonLoader() {
     // dlopen(2) cannot open a native addon that lives in a VFS by path (it has
     // no real inode), so it is loaded from a private temporary copy.
     if (StringPrototypeStartsWith(filename, normalizedVfsRootPrefix)) {
-      return dlopenBinary(module, flags, require("node:fs").readFileSync(filename));
+      return loadFromCopy(require("node:fs").readFileSync(filename), image =>
+        flags === undefined ? originalDlopen(module, image) : originalDlopen(module, image, flags),
+      );
     }
     // Do not forward a missing flags argument as `undefined`:
     // process.dlopen() coerces it to 0, which is not a valid dlopen(2)
@@ -761,6 +763,20 @@ function installAddonLoader() {
     if (flags === undefined) return originalDlopen(module, filename);
     return originalDlopen(module, filename, flags);
   };
+}
+
+function loadVirtualLibrary(pathStr, load) {
+  const normalized = normalizeMountedPath(pathStr);
+  if (!StringPrototypeStartsWith(normalized, normalizedVfsRootPrefix)) {
+    return load();
+  }
+  require("internal/process/permission").check("ffi");
+  const layerId = getLayerIdFromPath(normalized);
+  const vfs = layerId === -1 ? undefined : activeVFSLayers.get(layerId);
+  if (vfs === undefined || !vfs.shouldHandleNormalized(normalized)) {
+    throw createENOENT("open", pathStr);
+  }
+  return loadFromCopy(vfs.readFileSync(normalized), load);
 }
 
 /**
@@ -778,6 +794,7 @@ function installHooks() {
   });
   loader.install(findVFSOrRoot);
   installAddonLoader();
+  require("internal/ffi/vfs").loader = loadVirtualLibrary;
   vfsHandlerObj = createVfsHandlers();
   setVfsHandlers(vfsHandlerObj);
   hooksInstalled = true;
@@ -794,6 +811,7 @@ function uninstallHooks() {
   loader.uninstall();
   setVfsHandlers(null);
   vfsHandlerObj = undefined;
+  require("internal/ffi/vfs").loader = null;
   process.dlopen = originalDlopen;
   hooksInstalled = false;
 }

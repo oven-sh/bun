@@ -275,8 +275,8 @@ pub(crate) fn allowed_environment_flags() -> Vec<BunString> {
     for option in node_options::all() {
         if let Some(name) = option.name.strip_prefix("--")
             && option.is_allowed_in_environment()
-            // As in a Node built with BoringSSL and without `node:ffi`.
-            && !name.ends_with("-ffi")
+            && (bun_core::Environment::ENABLE_FFI || !name.ends_with("-ffi"))
+            // As in a Node built with BoringSSL.
             && !matches!(name, "openssl-legacy-provider" | "openssl-shared-config")
         {
             flags.push(BunString::static_(option.name));

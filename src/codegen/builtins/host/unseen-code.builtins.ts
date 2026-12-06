@@ -13,6 +13,9 @@ const machineCodeLoaders = [
   "native:Bindgen:ffi.bind.ts:makeCallback",
   "native:Bindgen:ffi.bind.ts:makeFunction",
   "native:Bindgen:ffi.bind.ts:openLibrary",
+  "native:Cpp:NodeFFI.cpp:Bun::createNodeFFIBinding",
+  "node:ffi.DynamicLibrary",
+  "node:ffi.dlopen",
   "process.dlopen",
 ];
 
@@ -255,6 +258,7 @@ const moduleNamespaces = [
   "node:dns/promises",
   "node:domain",
   "node:events",
+  "node:ffi",
   "node:fs",
   "node:fs/promises",
   "node:http",

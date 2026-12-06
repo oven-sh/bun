@@ -215,7 +215,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:ffi`](https://nodejs.org/api/ffi.html)
 
-🔴 Not implemented. Use [`bun:ffi`](/runtime/ffi) instead.
+🟢 Implemented. `--no-experimental-ffi` disables it, as in Node.js. A function or callback can have at most 32 arguments. `registerCallback()` throws with `--jitless`. Only `close()` unloads a library. Called from a callback, it does so once native code has returned, and not at all if the process or the `Worker` ends first. As in Node.js, do not close a library from under one of its own calls in any other way, such as through Node-API. A library in a `node:vfs` mount is loaded from a copy in the temporary directory, which stays there on Windows. An executable built with `--aot` that can't read its own file can register 256 callbacks in all, and shares them with the `JSCallback` of `bun:ffi`. A view outside its resizable buffer is refused like a detached one. A callback that was unregistered, or whose `Worker` has ended, returns zero to native code. Every integer type accepts `-0`.
 
 ## Node.js globals
 
@@ -561,7 +561,7 @@ bun --permission --allow-fs-read=./data --allow-net index.ts
 | `--allow-child-process`   | Child processes, including `Bun.spawn()` and the Bun shell |
 | `--allow-worker`          | Worker threads                                             |
 | `--allow-addons`          | Native addons                                              |
-| `--allow-ffi`             | `bun:ffi`                                                  |
+| `--allow-ffi`             | `bun:ffi`, `node:ffi`                                      |
 | `--allow-inspector`       | The inspector                                              |
 | `--allow-wasi`            | WASI                                                       |
 

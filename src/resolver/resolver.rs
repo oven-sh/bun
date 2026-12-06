@@ -459,6 +459,8 @@ pub struct Resolver<'a> {
     /// This is set to false for the runtime. The runtime should choose "main"
     /// over "module" in package.json
     pub prefer_module_field: bool,
+    /// Resolves what this process runs, not what it builds.
+    pub is_for_runtime: bool,
 
     /// This is an array of paths to resolve against. Used for passing an
     /// object '{ paths: string[] }' to `require` and `resolve`; This field
@@ -528,6 +530,7 @@ impl<'a> Resolver<'a> {
             mutex: from.mutex,
             dir_cache: from.dir_cache,
             prefer_module_field: from.prefer_module_field,
+            is_for_runtime: from.is_for_runtime,
             // Transient per-resolve scratch (only set for `require(..., {paths})`);
             // never carried across worker init.
             custom_dir_paths: None,
@@ -817,6 +820,7 @@ impl<'a> Resolver<'a> {
             standalone_module_graph: None,
             outfile_of_build: None,
             prefer_module_field: true,
+            is_for_runtime: false,
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
@@ -1304,6 +1308,7 @@ impl<'a> Resolver<'a> {
                     this.opts.target,
                     HardcodedAliasCfg {
                         rewrite_jest_for_tests: this.opts.rewrite_jest_for_tests,
+                        is_for_runtime: this.is_for_runtime,
                     },
                 )
                 // Node's `--expose-internals`.
@@ -5000,7 +5005,10 @@ impl<'a> Resolver<'a> {
                 if let Some(alias) = HardcodedAlias::get(
                     &esm_resolution.path,
                     this.opts.target,
-                    HardcodedAliasCfg::default(),
+                    HardcodedAliasCfg {
+                        rewrite_jest_for_tests: false,
+                        is_for_runtime: this.is_for_runtime,
+                    },
                 ) {
                     *out = MatchResult {
                         path_pair: PathPair {

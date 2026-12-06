@@ -428,5 +428,9 @@ const errors: ErrorCodeMapping = [
   ["ERR_CHILD_CLOSED_BEFORE_REPLY", Error],
   ["ERR_SOURCE_PHASE_NOT_DEFINED", SyntaxError],
   ["ERR_WEBASSEMBLY_NOT_SUPPORTED", Error],
+  ["ERR_FFI_CALL_FAILED", Error],
+  ["ERR_FFI_INVALID_POINTER", Error],
+  ["ERR_FFI_LIBRARY_CLOSED", Error],
+  ["ERR_RX_MEMORY_NOT_SUPPORTED", Error],
 ];
 export default errors;

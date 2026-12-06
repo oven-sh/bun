@@ -32,17 +32,9 @@ function convertRustEnum(rust: string, names: string[]) {
   return output;
 }
 
-function css(file: string, is_development: boolean): string {
-  const { success, stdout, stderr } = Bun.spawnSync({
-    cmd: [process.execPath, "build", file, "--minify"],
-    cwd: import.meta.dir,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  if (!success) throw new Error(stderr.toString("utf-8"));
-  return stdout.toString("utf-8");
-}
-
 async function run() {
+  const overlay = await Bun.build({ entrypoints: [join(base_dir, "client/overlay.css")], minify: true });
+  const overlayCss = await overlay.outputs[0].text();
   const devServerRust = readFileSync(join(base_dir, "dev_server/protocol.rs"), "utf-8");
   writeIfNotChanged(join(base_dir, "generated.ts"), convertRustEnum(devServerRust, ["IncomingMessageId", "MessageId"]));
 
@@ -55,7 +47,7 @@ async function run() {
           side: JSON.stringify(side),
           IS_ERROR_RUNTIME: String(file === "error"),
           IS_BUN_DEVELOPMENT: String(!!debug),
-          OVERLAY_CSS: css("../runtime/bake/client/overlay.css", !!debug),
+          OVERLAY_CSS: overlayCss,
         },
         minify: {
           syntax: !debug,

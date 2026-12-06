@@ -35,12 +35,12 @@
  * fine-grained incremental during heavy single-file iteration.
  */
 
-import { mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { basename, dirname, relative, resolve } from "node:path";
 import type { Config } from "./config.ts";
 import { assert } from "./error.ts";
 import { fileOverrides } from "./flags.ts";
-import { writeIfChanged } from "./fs.ts";
+import type { Graph } from "./graph.ts";
 import { slash } from "./shell.ts";
 
 /**
@@ -238,9 +238,8 @@ export interface UnifiedSplit {
  * .cpp files should NOT be passed here — those are already large single TUs
  * and are added to the compile list separately in bun.ts.
  */
-export function generateUnifiedSources(cfg: Config, cxxSources: readonly string[]): UnifiedSplit {
+export function generateUnifiedSources(graph: Graph, cfg: Config, cxxSources: readonly string[]): UnifiedSplit {
   const outDir = resolve(cfg.buildDir, "unified");
-  mkdirSync(outDir, { recursive: true });
   const bundleSize = bundleSizeFor(cfg);
 
   // Files with active per-file flag overrides (flags.ts) can't share a TU
@@ -310,8 +309,7 @@ export function generateUnifiedSources(cfg: Config, cxxSources: readonly string[
       // across worktrees. slash(): clang accepts forward slashes everywhere;
       // native backslashes in `#include "C:\..."` are escape sequences.
       const body = chunk.map(f => `#include "${slash(relative(outDir, f))}"`).join("\n") + "\n";
-      writeIfChanged(out, body);
-      unified.push(out);
+      unified.push(graph.file(out, body));
       bundled.push(...chunk);
     }
   }
@@ -320,8 +318,8 @@ export function generateUnifiedSources(cfg: Config, cxxSources: readonly string[
   // from 3 bundles to 1). They're not in the graph so they wouldn't be
   // built, but leaving them confuses grep/clangd indexing.
   const live = new Set(unified.map(p => basename(p)));
-  for (const f of readdirSync(outDir)) {
-    if (f.endsWith(".cpp") && !live.has(f)) rmSync(resolve(outDir, f));
+  for (const f of existsSync(outDir) ? readdirSync(outDir) : []) {
+    if (f.endsWith(".cpp") && !live.has(f)) graph.remove(resolve(outDir, f));
   }
 
   return { unified, standalone, bundled };

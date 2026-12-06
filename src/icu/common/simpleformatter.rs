@@ -20,6 +20,15 @@ const DIGIT_NINE: u16 = 0x39;
 const OPEN_BRACE: u16 = 0x7b;
 const CLOSE_BRACE: u16 = 0x7d;
 
+/// Returns the offset of "{0}", or the length if there is none, provided that all the rest stands for itself.
+pub(crate) fn find_only_argument(pattern: &[u16]) -> Option<usize> {
+    let is_plain = |c: &&u16| !matches!(**c, APOS | OPEN_BRACE);
+    let at = pattern.iter().take_while(is_plain).count();
+    let rest = pattern.slice(at..);
+    let rest = rest.strip_prefix(&ARG0).unwrap_or(rest);
+    (pattern.len() <= MAX_SEGMENT_LENGTH && rest.iter().all(|c| is_plain(&c))).then_some(at)
+}
+
 pub(crate) struct SimpleFormatter {
     /// The highest argument number + 1, then argument numbers and length-prefixed text segments. Empty means `[0]`.
     compiled_pattern: Vec<u16>,

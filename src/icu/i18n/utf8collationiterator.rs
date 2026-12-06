@@ -12,40 +12,7 @@ use crate::i18n::collationfcd::{
     may_have_lccc, maybe_tibetan_composite_vowel,
 };
 use crate::i18n::collationiterator::{BufferId, INPUT_BUFFER, Text};
-
-/// Returns the code point at `*pos` and its CE32, and advances `*pos`.
-#[inline(always)]
-fn next_ce32(data: &CollationData, u8: &[u8], pos: &mut usize) -> Option<(u32, u32)> {
-    let &b = u8.get(*pos)?;
-    if utf8::is_single(b) {
-        *pos += 1;
-        return Some((u32::from(b), data.trie.get32_from_ascii(b)));
-    }
-    if (0xe0..0xf0).contains(&b)
-        && let (Some(&t1), Some(&t2)) = (u8.get(*pos + 1), u8.get(*pos + 2))
-        && utf8::is_valid_lead3_and_t1(b, t1)
-        && t2.wrapping_sub(0x80) <= 0x3f
-    {
-        // U+0800..U+FFFF except surrogates
-        let c = (u16::from(b & 0xf) << 12) | (u16::from(t1 & 0x3f) << 6) | u16::from(t2 - 0x80);
-        *pos += 3;
-        Some((u32::from(c), data.trie.get32_from_u16_single_lead(c)))
-    } else if (0xc2..0xe0).contains(&b)
-        && let Some(&t1) = u8.get(*pos + 1)
-        && t1.wrapping_sub(0x80) <= 0x3f
-    {
-        // U+0080..U+07FF
-        let t1 = t1 - 0x80;
-        *pos += 2;
-        Some((
-            (u32::from(b & 0x1f) << 6) | u32::from(t1),
-            data.trie.get32_from_utf8_2b(b, t1),
-        ))
-    } else {
-        let c = utf8::next_or_fffd(u8, pos);
-        Some((c, data.ce32(c)))
-    }
-}
+use crate::i18n::collationtrie::Mapping;
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -87,7 +54,12 @@ impl<'a> FcdUtf8Text<'a> {
     /// Returns whether there may be no FCD boundary after `c`, which ends at `pos`.
     #[inline(always)]
     fn may_fail_fcd_after(&self, c: u32) -> bool {
-        has_tccc(lead_or_bmp(c)) && (maybe_tibetan_composite_vowel(c) || self.next_has_lccc())
+        has_tccc(lead_or_bmp(c)) && self.needs_check_after_tccc(c)
+    }
+
+    #[inline(always)]
+    fn needs_check_after_tccc(&self, c: u32) -> bool {
+        maybe_tibetan_composite_vowel(c) || self.next_has_lccc()
     }
 
     fn next_has_lccc(&self) -> bool {
@@ -229,36 +201,71 @@ impl<'a> FcdUtf8Text<'a> {
     }
 }
 
-impl Text for FcdUtf8Text<'_> {
-    /// Returns lead surrogates inside a normalized segment.
-    fn next_ce32(&mut self, data: &CollationData) -> Result<Option<(u32, u32)>, UErrorCode> {
+impl FcdUtf8Text<'_> {
+    /// Called in `CheckFwd` before the end. Perf: the frame is small as long as the check is out of line.
+    #[inline(never)]
+    fn next_unit_to_check(&mut self) -> Result<Option<u32>, UErrorCode> {
+        let mut after = self.pos;
+        let c = utf8::next_or_fffd(self.u8, &mut after);
+        let before = std::mem::replace(&mut self.pos, after);
+        if has_tccc(lead_or_bmp(c)) {
+            return self.check_after_tccc(c, before);
+        }
+        Ok(Some(c))
+    }
+
+    #[inline(never)]
+    fn check_after_tccc(&mut self, c: u32, before: usize) -> Result<Option<u32>, UErrorCode> {
+        if !self.needs_check_after_tccc(c) {
+            return Ok(Some(c));
+        }
+        self.pos = before;
+        self.enter_segment(false)?;
+        self.next_unit()
+    }
+
+    /// Returns a code point, or a code unit of a normalized segment.
+    #[inline(never)]
+    fn next_unit(&mut self) -> Result<Option<u32>, UErrorCode> {
         loop {
             match self.state {
-                State::CheckFwd => {
-                    let before = self.pos;
-                    let Some((c, ce32)) = next_ce32(data, self.u8, &mut self.pos) else {
-                        return Ok(None);
-                    };
-                    if !self.may_fail_fcd_after(c) {
-                        return Ok(Some((c, ce32)));
-                    }
-                    self.pos = before;
-                    self.enter_segment(false)?;
-                }
+                State::CheckFwd if self.pos == self.u8.len() => return Ok(None),
+                State::CheckFwd => return self.next_unit_to_check(),
                 State::InFcdSegment if self.pos != self.limit => {
-                    return Ok(next_ce32(data, self.u8, &mut self.pos));
+                    return Ok(Some(utf8::next_or_fffd(self.u8, &mut self.pos)));
                 }
                 State::InNormalized if self.pos != self.normalized.len() => {
-                    let c = self.normalized.at(self.pos);
                     self.pos += 1;
-                    return Ok(Some((
-                        u32::from(c),
-                        data.trie.get32_from_u16_single_lead(c),
-                    )));
+                    return Ok(Some(self.normalized.at(self.pos - 1).into()));
                 }
                 _ => self.switch_to_forward(),
             }
         }
+    }
+}
+
+/// Perf: if it is inlined, comparisons of ASCII load the fields of the trie, too.
+#[inline(never)]
+fn mapping(data: &CollationData, c: u32) -> Mapping {
+    match u16::try_from(c) {
+        Ok(unit) => data.trie.mapping_of_u16_single_lead(unit),
+        Err(_) => Mapping::Ce32(data.trie.get_from_supp(c)),
+    }
+}
+
+impl Text for FcdUtf8Text<'_> {
+    /// Returns lead surrogates inside a normalized segment.
+    #[inline(always)]
+    fn next_ce32(&mut self, data: &CollationData) -> Result<Option<(u32, Mapping)>, UErrorCode> {
+        let unit = match (self.state, self.u8.get(self.pos)) {
+            (State::CheckFwd, Some(&b)) if utf8::is_single(b) => {
+                self.pos += 1;
+                return Ok(Some((b.into(), Mapping::Ce32(data.trie.get_from_ascii(b)))));
+            }
+            (State::CheckFwd, Some(_)) => self.next_unit_to_check(),
+            _ => self.next_unit(),
+        };
+        Ok(unit?.map(|c| (c, mapping(data, c))))
     }
 
     fn next_trail_surrogate(&mut self) -> Option<u32> {

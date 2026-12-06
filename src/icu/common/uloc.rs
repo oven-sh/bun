@@ -772,8 +772,56 @@ pub(crate) fn check_not_default(locale_id: &[u8]) -> Result<(), UErrorCode> {
     }
 }
 
+/// Returns what follows a start like `de`, `es_419` or `sr-Latn-RS`, of which `append_subtags` changes only the hyphens.
+#[inline(always)]
+fn after_canonical_subtags(id: &[u8]) -> Option<&[u8]> {
+    let rest = match id {
+        [b'u', b'n', b'd', ..] => None,
+        [b'a'..=b'z', b'a'..=b'z', b'a'..=b'z', rest @ ..] => {
+            (find_row::<3, _>(LANGUAGES, id.slice(..3)).is_none()).then_some(rest)
+        }
+        [b'a'..=b'z', b'a'..=b'z', rest @ ..] => Some(rest),
+        _ => None,
+    }?;
+    let rest = match rest {
+        [
+            b'_' | b'-',
+            b'A'..=b'Z',
+            b'a'..=b'z',
+            b'a'..=b'z',
+            b'a'..=b'z',
+            rest @ ..,
+        ]
+        | rest => rest,
+    };
+    Some(match rest {
+        [b'_' | b'-', b'A'..=b'Z', b'A'..=b'Z', rest @ ..]
+        | [
+            b'_' | b'-',
+            b'0'..=b'9',
+            b'0'..=b'9',
+            b'0'..=b'9',
+            rest @ ..,
+        ]
+        | rest => rest,
+    })
+}
+
 // ICU4C: uloc.cpp, _canonicalize
 fn canonicalize(locale_id: &[u8], form: Form, sink: &mut ByteSink) -> Result<(), UErrorCode> {
+    let is_dropped = |rest: &[u8]| match rest {
+        [b'@', keywords @ ..] => form == Form::BaseName && find_byte(keywords, b'=').is_some(),
+        _ => rest.is_empty(),
+    };
+    if let Some(rest) = after_canonical_subtags(locale_id).filter(|rest| is_dropped(rest)) {
+        let mut name = [b'_'; 12];
+        let name = name.slice_mut(..locale_id.len() - rest.len());
+        let letters = name.iter_mut().zip(locale_id).filter(|it| *it.1 != b'-');
+        letters.for_each(|(to, &c)| *to = c);
+        debug_assert!(CANONICALIZE_MAP.iter().all(|it| it.0 != name));
+        sink.add_all(name);
+        return Ok(());
+    }
     let locale_id = to_locale_id_leniently(locale_id)?;
     let (subtags, variant, rest) = Subtags::parse_with_variant(&locale_id)?;
     let (before_at, after_at) = split_once(rest, b'@');

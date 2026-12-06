@@ -7,8 +7,8 @@ use crate::common::cstring::{find_last_byte, split_once, until_nul};
 use crate::common::localefallback_data::*;
 use crate::common::maps::Map;
 use crate::common::memory::{
-    self, Appendable, best_effort, fail_on_oom, oom_checked, try_box, try_map_insert, try_push,
-    try_to_vec,
+    self, Appendable, best_effort, defer_oom, fail_on_oom, oom_checked, try_box, try_map_insert,
+    try_push, try_to_vec,
 };
 use crate::common::resource::{ResourceSink, ResourceValue};
 use crate::common::slice_ext::{SliceExt, SoftUnwrap};
@@ -18,10 +18,11 @@ use crate::common::uloc::{
     Language, Script, Subtag, Subtags, UKeywordsContext, find_row, uloc_get_default,
     uloc_get_parent, uloc_get_script, ulocimp_get_base_name_to, ulocimp_get_keyword_value,
 };
-use crate::common::umutex::StaticMap;
+use crate::common::umutex::{Mutex, StaticMap, StaticSet, hash_of};
 use crate::common::unicode::uloc::{ULOC_FULLNAME_CAPACITY, ULOC_KEYWORD_AND_VALUES_CAPACITY};
 use crate::common::unicode::ures::*;
 use crate::common::uresdata::*;
+use crate::common::uresimp::{U_ICUDATA_BRKITR, U_ICUDATA_COLL};
 use crate::common::utypes::*;
 use bun_core::strings;
 use std::ffi::{CStr, CString};
@@ -47,14 +48,13 @@ pub(crate) type Tree = Option<&'static [u8]>;
 pub(crate) struct UResourceDataEntry {
     name: CString,
     tree: Tree,
-    /// Set under the lock of the cache, after the links of the ancestors and only if it closes no cycle.
+    /// Set under a lock, after the links of the ancestors and only if it closes no cycle.
     parent: OnceLock<Entry>,
     /// The final target of `%%ALIAS`.
     alias: Option<Entry>,
     pub(crate) data: ResourceData,
     /// `U_MISSING_RESOURCE_ERROR` for a placeholder, another error if the pool bundle or the alias is unusable.
     bogus: UErrorCode,
-    /// Whether the root table can have a key like "%%Parent", which sorts before digits and letters.
     may_have_links: bool,
 }
 
@@ -142,7 +142,7 @@ impl Hash for CacheKey<'_> {
     }
 }
 
-static CACHE: StaticMap<CacheKey<'static>, Entry> = StaticMap::new();
+static CACHE: StaticSet<Entry> = StaticSet::new();
 
 /// Set before a bundle that may come from a file enters the cache.
 static MAY_HAVE_FILES: AtomicBool = AtomicBool::new(false);
@@ -155,13 +155,11 @@ fn keeps_places() -> bool {
 
 /// Inserts `entry` unless the cache has its key by now, and returns the cached entry, resolved.
 fn insert_entry(entry: Box<UResourceDataEntry>) -> Result<Entry, UErrorCode> {
-    let entry = CACHE.get_or_insert_by(
+    let entry = CACHE.find_or_insert(
+        hash_of(entry.cache_key()),
         entry,
-        |cache, new| cache.get(&new.cache_key()).copied(),
-        |new| {
-            let entry: Entry = Box::leak(new);
-            (entry.cache_key(), entry)
-        },
+        |cached, new| cached.cache_key() == new.cache_key(),
+        |new| Box::leak(new),
     )?;
     Ok(entry.resolved())
 }
@@ -190,10 +188,11 @@ enum Found {
 }
 
 fn look_up(name: &[u8], tree: Tree) -> Result<Found, UErrorCode> {
-    if let Some(entry) = CACHE.with_lock(|cache| cache.get(&CacheKey { name, tree }).copied()) {
+    let key = CacheKey { name, tree };
+    if let Some(entry) = CACHE.find(hash_of(&key), |entry| entry.cache_key() == key) {
         return Ok(Found::Cached(entry.resolved()));
     }
-    match res_load(tree, name) {
+    match res_load(tree, name, 0) {
         Ok(data) => UResourceDataEntry::new(name, tree, data).map(Found::New),
         Err(U_MEMORY_ALLOCATION_ERROR) => Err(U_MEMORY_ALLOCATION_ERROR),
         Err(_) => Ok(Found::Missing),
@@ -221,19 +220,20 @@ fn find_entry(name: &[u8], tree: Tree) -> Result<Option<Entry>, UErrorCode> {
     match look_up(name, tree)? {
         Found::Cached(entry) => Ok(Some(entry)),
         Found::New(entry) => finish_entry(entry, false).map(Some),
-        Found::Missing if searches_files()? => remember_missing(name, tree),
-        Found::Missing => Ok(None),
+        Found::Missing => Ok(remember_missing(name, tree)),
     }
 }
 
-/// Saves later searches of the file system. JavaScript chooses the names, so their number is limited.
+/// Saves later searches. JavaScript chooses the names, so their number is limited.
 #[cold]
-fn remember_missing(name: &[u8], tree: Tree) -> Result<Option<Entry>, UErrorCode> {
+fn remember_missing(name: &[u8], tree: Tree) -> Option<Entry> {
     static ROOM: AtomicU32 = AtomicU32::new(1024);
-    match ROOM.try_update(Relaxed, Relaxed, |room| room.checked_sub(1)) {
-        Ok(_) => missing_entry(name, tree).map(Some),
-        Err(_) => Ok(None),
+    // Most locales are missing there, and are looked up once for an object.
+    if matches!(tree, Some(U_ICUDATA_BRKITR | U_ICUDATA_COLL)) && !defer_oom(searches_files())? {
+        return None;
     }
+    (ROOM.try_update(Relaxed, Relaxed, |room| room.checked_sub(1))).ok()?;
+    best_effort(|| missing_entry(name, tree))
 }
 
 /// Caches `entry` and returns it, resolved. ICU4C: uresbund.cpp, init_entry
@@ -261,16 +261,33 @@ fn prepare_entry(
         let attached = if is_for_pool || entry.name() == POOL {
             Err(U_TOO_MANY_ALIASES_ERROR)
         } else {
-            init_entry(POOL, entry.tree, true).and_then(|pool| entry.data.use_pool(&pool.data))
+            attach_pool(entry)
         };
         if let Err(code) = attached {
             entry.bogus = code;
             return oom_checked(None);
         }
     }
-    let first_key = entry.data.key_by_index(entry.data.root_res, 0);
-    entry.may_have_links = first_key.is_some_and(|key| key.first_byte() <= b'%');
+    entry.may_have_links = entry.data.may_have_links();
     Ok(entry.link(b"%%ALIAS").filter(|alias| !alias.is_empty()))
+}
+
+/// The linked data have no pools, so a file that comes without its pool is passed over.
+#[cold]
+fn attach_pool(entry: &mut UResourceDataEntry) -> Result<(), UErrorCode> {
+    let pool = init_entry(POOL, entry.tree, true)?;
+    let mut rejected = 0;
+    while !pool.data.is_pool_of(&entry.data) {
+        rejected += 1;
+        entry.data = ResourceData::empty();
+        let next = res_load(entry.tree, entry.name(), rejected);
+        entry.data = next.or(Err(U_MISSING_RESOURCE_ERROR))?;
+        if !entry.data.uses_pool_bundle {
+            return Ok(());
+        }
+    }
+    entry.data.use_pool(&pool.data);
+    Ok(())
 }
 
 #[inline(never)]
@@ -349,14 +366,14 @@ fn load_parents_from(entry: Entry, name: Option<&[u8]>) -> Result<(), UErrorCode
     memory::check_oom()?;
     // From the root end, because readers do not take the lock.
     let links = parents.chain().array_windows().rev();
-    CACHE.with_lock(|_| {
-        for &[child, parent] in links {
-            // Another thread may have entered the same cycle at another entry.
-            if !parent.chain().any(|ancestor| std::ptr::eq(ancestor, child)) {
-                child.parent.get_or_init(|| parent);
-            }
+    static LINKING: Mutex<()> = Mutex::new(());
+    let _linking = LINKING.lock();
+    for &[child, parent] in links {
+        // Another thread may have entered the same cycle at another entry.
+        if !parent.chain().any(|ancestor| std::ptr::eq(ancestor, child)) {
+            child.parent.get_or_init(|| parent);
         }
-    });
+    }
     result
 }
 
@@ -682,6 +699,7 @@ pub(crate) struct UResourceBundle {
     has_fallback: bool,
     /// The index of the next item of the iteration.
     next: usize,
+    /// See `get_size`.
     size: usize,
 }
 
@@ -1019,12 +1037,12 @@ impl UResourceBundle {
         self.key.map(DataKey::as_bytes)
     }
 
-    pub(crate) fn get_data_key(&self) -> Option<DataKey> {
-        self.key
-    }
-
+    #[inline]
     pub(crate) fn get_size(&self) -> usize {
-        self.size
+        match self.size {
+            UNCOUNTED => self.data().count_present(self.resource.res),
+            size => size,
+        }
     }
 
     /// The name of the bundle file that contains the resource.
@@ -1110,10 +1128,10 @@ impl UResourceBundle {
     /// Returns `None` if this resource is neither a table nor an array: it is its own only item.
     #[inline]
     fn find_by_index(&self, i: usize) -> Result<Option<ResourceValue>, UErrorCode> {
-        if i >= self.size {
+        let res = self.data().item_by_index(self.resource.res, i);
+        if res.is_none() && i >= self.get_size() {
             return Err(U_MISSING_RESOURCE_ERROR);
         }
-        let res = self.data().item_by_index(self.resource.res, i);
         Ok(res.map(|res| ResourceValue {
             res,
             ..self.resource
@@ -1158,14 +1176,17 @@ impl UResourceBundle {
     }
 
     /// Yields the key of `get_by_index(i)` for each `i`.
+    #[inline(always)]
     pub(crate) fn keys_of_items(
         &self,
     ) -> impl Iterator<Item = Result<Option<DataKey>, UErrorCode>> {
         let table = self.resource.get_table().ok();
-        (0..self.size).map(
-            move |i| match table.and_then(|table| table.key_unless_alias(i)) {
-                None => self.key_of_item(i),
-                key => Ok(key),
+        let mut items = table.map(|table| table.iter_data_keys());
+        (0..self.get_size()).map(
+            #[inline(always)]
+            move |i| match items.as_mut().and_then(Iterator::next) {
+                Some((key, value)) if !value.is_alias() => Ok(Some(key)),
+                _ => self.key_of_item(i),
             },
         )
     }
@@ -1173,6 +1194,18 @@ impl UResourceBundle {
     #[cold]
     fn key_of_item(&self, i: usize) -> Result<Option<DataKey>, UErrorCode> {
         Ok(self.get_by_index(i)?.key)
+    }
+
+    /// Yields the key and the value of `get_by_index(i)` for each `i`. Perf: for tables of strings.
+    pub(crate) fn entries(
+        &self,
+    ) -> impl Iterator<Item = Result<(Option<DataKey>, ResourceValue), UErrorCode>> {
+        let table = self.resource.get_table().ok();
+        let mut items = table.map(|table| table.iter_data_keys());
+        (0..self.get_size()).map(move |i| match items.as_mut().and_then(Iterator::next) {
+            Some((key, value)) if value.get_type() == URES_STRING => Ok((Some(key), value)),
+            _ => self.get_by_index(i).map(|item| (item.key, item.resource)),
+        })
     }
 
     /// Returns `None` if the item of a table or an array is not a string. Fails if the target of an alias is not.
@@ -1191,7 +1224,7 @@ impl UResourceBundle {
     }
 
     pub(crate) fn has_next(&self) -> bool {
-        self.next < self.size
+        self.next < self.get_size()
     }
 
     /// Returns the index of the next item and increments it. The increment stays if reading the item fails.
@@ -1350,15 +1383,16 @@ impl UResourceBundle {
         let mut entry = self.resource.entry;
         let mut helper: Option<Self> = None;
         let mut aliases = 0;
-        let mut did_root_once = false;
+        let mut path = create_path(self.path(), self.path(), keys);
+        let (mut did_root_once, mut lacks_path) = (false, false);
         loop {
             match entry.parent() {
                 Some(parent) => entry = parent,
-                None if did_root_once => return Err(U_MISSING_RESOURCE_ERROR),
+                None if did_root_once || lacks_path => return Err(U_MISSING_RESOURCE_ERROR),
                 // The last bundle is searched once more, to follow the aliases on the path.
                 None => did_root_once = true,
             }
-            let path = create_path(self.path(), helper.as_ref().unwrap_or(self).path(), keys);
+            let aliases_before = aliases;
             let (mut rest, mut container) = (&*path, entry.data.root_res);
             let mut step = rest;
             while let Some(res) = res_find_resource(&entry.data, container, &mut rest) {
@@ -1378,6 +1412,10 @@ impl UResourceBundle {
                     let target = helper.insert(resolve_alias(item, Some(self), Place::Unnamed)?);
                     (entry, container) = (target.resource.entry, target.resource.res);
                 }
+            }
+            lacks_path = aliases == aliases_before;
+            if let Some(helper) = helper.as_ref().filter(|_| !lacks_path) {
+                path = create_path(self.path(), helper.path(), keys);
             }
         }
     }

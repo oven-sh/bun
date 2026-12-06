@@ -44,7 +44,8 @@ console.log(when.toLocaleDateString("de", { timeZone: "UTC" }));
 console.log(when.toLocaleString("de", { timeZone: "UTC", dateStyle: "full", timeStyle: "long" }));
 console.log(new Intl.DateTimeFormat("de", { timeZone: "Europe/Berlin", weekday: "long", month: "long", timeZoneName: "long" }).format(when));
 console.log(new Intl.NumberFormat("de").format(1234.5), new Intl.PluralRules("de").select(1), ["z", "ä"].sort(new Intl.Collator("de").compare).join());
-console.log(new Intl.RelativeTimeFormat("de").format(-1, "day"), new Intl.ListFormat("de").format(["a", "b"]));`,
+console.log(new Intl.RelativeTimeFormat("de").format(-1, "day"), new Intl.ListFormat("de").format(["a", "b"]));
+console.log(when.toLocaleString("sv", { timeZone: "Europe/Berlin", dateStyle: "full", timeStyle: "full" }), new Intl.DisplayNames("sv", { type: "region" }).of("DE"));`,
   // The locale comes with the command line: of a locale that the build can read, --aot makes the pattern itself, and the program asks for no data.
   "removed.ts": `console.log(new Date(0).toLocaleDateString(process.argv[2], { timeZone: "UTC" }));`,
 };
@@ -67,7 +68,8 @@ console.log(new Intl.RelativeTimeFormat("de").format(-1, "day"), new Intl.ListFo
               ...flags,
               ...withoutDebugInformation,
               "--trim",
-              "--trim-locales=de",
+              // Swedish text is stored as its differences from Norwegian, which is removed.
+              "--trim-locales=de,sv",
               "kept.ts",
               "--outfile",
               "kept",

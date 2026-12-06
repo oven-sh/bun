@@ -903,14 +903,18 @@ describe.concurrent("stdio in a terminal", () => {
     });
 
     it.each([
-      ["fs.readFileSync(0)", `fs.readFileSync(0, "utf8")`],
-      ["Bun.stdin.text()", `await Bun.stdin.text()`],
-    ])("the EOF key ends %s", async (_, readExpression) => {
-      await using child = await spawnChild(
-        `await new Promise(resolve => send("ready", resolve)); send(${readExpression});`,
-      );
+      // A read that blocks the thread hangs on keys that arrive while the console sets it up, in Node too.
+      ["fs.readFileSync(0)", `fs.readFileSync(0, "utf8")`, isWindows],
+      ["Bun.stdin.text()", `await Bun.stdin.text()`, false],
+    ])("the EOF key ends %s", async (_, readExpression, queuesKeysFirst) => {
+      const keys = "one\rtwo\r" + (isWindows ? "\x1a\r" : "\x04");
+      await using child = await spawnChild(`
+        if (${queuesKeysFirst}) writeKeyEvents([...${JSON.stringify(keys)}].map(char => [1, 0x41, char.charCodeAt(0)]));
+        await new Promise(resolve => send("ready", resolve));
+        send(${readExpression});
+      `);
       expect(await child.receive()).toBe("ready");
-      child.type("one\rtwo\r" + (isWindows ? "\x1a\r" : "\x04"));
+      if (!queuesKeysFirst) child.type(keys);
       expect(await child.receive()).toBe(`one${eol}two${eol}`);
     });
   });

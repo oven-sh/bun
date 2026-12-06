@@ -21,8 +21,8 @@ use crate::response::Response;
 use crate::socket_group::VTable;
 use crate::us_socket::c::us_socket_adopt;
 use crate::{
-    CloseCode, Loop, Opcode, Request, SendStatus, SocketGroup, SocketKind, UsIoVec, us_socket_t,
-    uws_res,
+    CloseCode, Loop, Opcode, Request, SendStatus, SocketGroup, SocketKind, UsIoVec,
+    sockaddr_storage, us_socket_t, uws_res,
 };
 
 pub const SHARED_COMPRESSOR: i32 = 1;
@@ -625,8 +625,9 @@ impl AnyWebSocket {
         c::uws_socket_buffered_amount(self.socket())
     }
 
-    pub fn get_remote_address(self, buf: &mut [u8]) -> Option<&[u8]> {
-        self.socket().remote_address(buf).ok()
+    /// `getpeername()` of the connection. `None` for a unix socket, and when the call fails.
+    pub fn remote_sockaddr(self) -> Option<sockaddr_storage> {
+        self.socket().remote_sockaddr()
     }
 
     /// Run `f` while the socket is corked.

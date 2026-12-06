@@ -728,12 +728,7 @@ void WebSocket::setRef(bool ref)
 
 std::optional<WebSocket::RemoteAddress> WebSocket::remoteAddress() const
 {
-    Bun::OwnedString address;
-    uint16_t port = 0;
-    bool isIPv6 = false;
-    if (callClient<Bun__WebSocketClient__remoteAddress, Bun__WebSocketClientTLS__remoteAddress>(&address, &port, &isIPv6))
-        return RemoteAddress { address.transferToWTFString(), port, isIPv6 };
-    return std::nullopt;
+    return addressOfSocket(usSocket(), false);
 }
 
 void WebSocket::feed(std::span<const uint8_t> bytes)

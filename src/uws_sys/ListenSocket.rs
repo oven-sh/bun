@@ -13,8 +13,9 @@ bun_opaque::owned_handle! {
 }
 
 impl ListenSocket {
-    pub fn get_local_address<'a>(&self, buf: &'a mut [u8]) -> Result<&'a [u8], crate::Error> {
-        self.0.local_address(buf)
+    /// `getsockname()`. `None` when the call fails, and for a listener on a path.
+    pub fn local_sockaddr(&self) -> Option<crate::sockaddr_storage> {
+        self.0.local_sockaddr()
     }
 
     pub fn get_local_port(&self) -> Option<u16> {
@@ -23,10 +24,6 @@ impl ListenSocket {
 
     pub fn fd(&self) -> Fd {
         self.0.get_fd()
-    }
-
-    pub fn remote_address<'a>(&self, buf: &'a mut [u8]) -> Option<&'a [u8]> {
-        self.0.remote_address(buf).ok()
     }
 
     /// Call before another process gets a duplicate of this socket (see `bsd_accept_socket`).

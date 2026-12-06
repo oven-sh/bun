@@ -10,6 +10,7 @@ import {
   isDebug,
   isLinux,
   isWindows,
+  linkLocalIPv6,
   tempDir,
   tls as tlsCert,
 } from "harness";
@@ -3735,6 +3736,72 @@ describe.concurrent("ServerWebSocket argument validation", () => {
     expect(() => publish(null, "x")).toThrow("server.publish() expects a topic string as its first argument");
     expect(() => publish("t")).toThrow("server.publish() expects a message as its second argument");
   });
+});
+
+// `remoteAddress` prints a link-local peer without its zone. `req.socket.remoteAddress` of node:http prints the zone,
+// as Node.js does: node-address-zone.test.ts.
+it.skipIf(!linkLocalIPv6())("ws.remoteAddress has no zone for a link-local peer", async () => {
+  const { address: peer, scoped } = linkLocalIPv6()!;
+  const address = Promise.withResolvers<string>();
+  using server = serve({
+    port: 0,
+    hostname: scoped,
+    fetch(req, server) {
+      if (server.upgrade(req)) return;
+      return new Response("no", { status: 400 });
+    },
+    websocket: {
+      open(ws) {
+        address.resolve(ws.remoteAddress);
+        ws.close();
+      },
+      message() {},
+    },
+  });
+  // A URL cannot hold a zone, so the handshake goes over a socket. A reject after open() resolved does nothing.
+  using client = await Bun.connect({
+    hostname: scoped,
+    port: server.port!,
+    socket: {
+      data(_socket, data) {
+        if (!data.toString().startsWith("HTTP/1.1 101")) address.reject(new Error(`no upgrade: ${data}`));
+      },
+      close: () => address.reject(new Error("the connection closed before the upgrade")),
+      error: (_socket, error) => address.reject(error),
+    },
+  });
+  client.write(
+    "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+  );
+  expect(await address.promise).toBe(peer);
+});
+
+// Where both ends of a connection have one address, nothing shows which of them the getter read. A connection to
+// 127.0.0.2 leaves from 127.0.0.1 on Linux.
+it.skipIf(!isLinux)("ws.remoteAddress is the address of the client", async () => {
+  const address = Promise.withResolvers<string>();
+  using server = serve({
+    port: 0,
+    hostname: "0.0.0.0",
+    fetch(req, server) {
+      if (server.upgrade(req)) return;
+      return new Response("no", { status: 400 });
+    },
+    websocket: {
+      open(ws) {
+        address.resolve(ws.remoteAddress);
+        ws.close();
+      },
+      message() {},
+    },
+  });
+  const closed = Promise.withResolvers<void>();
+  const ws = new WebSocket(`ws://127.0.0.2:${server.port}/`);
+  ws.onerror = () => address.reject(new Error("the WebSocket did not connect"));
+  ws.onclose = () => closed.resolve();
+  expect(await address.promise).toBe("127.0.0.1");
+  await closed.promise;
 });
 
 // The fd is closed before close() runs, so the address has to be read while the socket is still open.

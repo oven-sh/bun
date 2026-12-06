@@ -1,7 +1,7 @@
 // Regression fixture: UDPSocket.sendMany() must snapshot the connected/
 // disconnected state before iterating the payload array. Array index getters,
 // port `valueOf()`, and address `toString()` can all re-enter JS and call
-// connect()/disconnect() on the socket. If sendMany re-reads `connect_info` on
+// connect()/disconnect() on the socket. If sendMany re-reads `connected` on
 // every iteration, a mid-loop flip changes how slice indices are computed and
 // either writes past the end of the payload/addr arena buffers (unconnected ->
 // connected) or leaves slots uninitialized (connected -> disconnected).
@@ -34,7 +34,7 @@ function getBunSocket(socket: dgram.Socket): any {
   throw new Error("could not find Bun UDPSocket on dgram socket");
 }
 
-// Synchronous lookup: makes dgram.Socket#connect() set `connect_info` before
+// Synchronous lookup: makes dgram.Socket#connect() set `connected` before
 // it returns, so it can run to completion inside a valueOf()/getter callback.
 const syncLookup: dgram.SocketOptions["lookup"] = (_host, opts: any, cb: any) => {
   if (typeof opts === "function") cb = opts;

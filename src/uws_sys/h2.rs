@@ -29,8 +29,11 @@ impl Response {
         // SAFETY: self is a live FFI handle; data ptr/len valid for read
         unsafe { c::uws_h2_res_try_end(self, data.as_ptr(), data.len(), total, close_connection) }
     }
-    pub fn end_without_body(&mut self, close_connection: bool) {
-        c::uws_h2_res_end_without_body(self, close_connection)
+    pub(crate) fn accept_request_body(&mut self) -> bool {
+        c::uws_h2_res_accept_request_body(self)
+    }
+    pub fn end_without_body(&mut self, _close_connection: bool) {
+        c::uws_h2_res_end_without_body(self)
     }
     pub(crate) fn end_stream(&mut self, close_connection: bool) {
         c::uws_h2_res_end_stream(self, close_connection)
@@ -72,18 +75,6 @@ impl Response {
         // SAFETY: self is a live FFI handle; key ptr/len valid for read
         unsafe { c::uws_h2_res_write_header_int(self, key.as_ptr(), key.len(), value) }
     }
-    pub(crate) fn write_mark(&mut self) {
-        c::uws_h2_res_write_mark(self)
-    }
-    pub(crate) fn mark_wrote_content_length_header(&mut self) {
-        c::uws_h2_res_mark_wrote_content_length_header(self)
-    }
-    pub(crate) fn mark_wrote_date_header(&mut self) {
-        c::uws_h2_res_mark_wrote_date_header(self)
-    }
-    pub(crate) fn write_continue(&mut self) {
-        c::uws_h2_res_write_continue(self)
-    }
     pub(crate) fn write_informational(&mut self, _data: &[u8]) {
         // node:http (the only caller) never reaches HTTP/2; kept for AnyResponse dispatch parity.
     }
@@ -101,7 +92,7 @@ impl Response {
     pub(crate) fn resume(&mut self) {
         c::uws_h2_res_resume(self)
     }
-    pub fn timeout(&mut self, seconds: u8) {
+    pub(crate) fn timeout(&mut self, seconds: u8) {
         c::uws_h2_res_timeout(self, seconds)
     }
     pub(crate) fn reset_timeout(&mut self) {
@@ -137,7 +128,6 @@ impl Response {
         false
     }
     pub(crate) fn prepare_for_sendfile(&mut self) {}
-    pub(crate) fn mark_needs_more(&mut self) {}
     pub(crate) fn get_remote_socket_info(&mut self) -> Option<SocketAddress> {
         let mut port: i32 = 0;
         let mut is_ipv6: bool = false;
@@ -157,19 +147,16 @@ impl Response {
 
     pub(crate) fn on_writable<UD, H>(&mut self, _handler: H, ud: *mut UD)
     where
-        H: Fn(*mut UD, u64, &mut Response) -> bool + Copy + 'static,
+        H: Fn(*mut UD, u64, AnyResponse) -> bool + Copy + 'static,
     {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD, H>(r: *mut Response, off: u64, p: *mut c_void) -> bool
+        extern "C" fn cb<UD, H>(r: &mut Response, off: u64, p: *mut c_void) -> bool
         where
-            H: Fn(*mut UD, u64, &mut Response) -> bool + Copy + 'static,
+            H: Fn(*mut UD, u64, AnyResponse) -> bool + Copy + 'static,
         {
             if p.is_null() {
                 return true;
             }
-            // SAFETY: uWS callback contract — `r` is live for the call.
-            unsafe { thunk::zst::<H>()(p.cast::<UD>(), off, thunk::handle_mut(r)) }
+            thunk::zst::<H>()(p.cast::<UD>(), off, AnyResponse::H2(r))
         }
         c::uws_h2_res_on_writable(self, Some(cb::<UD, H>), ud.cast())
     }
@@ -178,19 +165,16 @@ impl Response {
     }
     pub(crate) fn on_aborted<UD, H>(&mut self, _handler: H, ud: *mut UD)
     where
-        H: Fn(*mut UD, &mut Response) + Copy + 'static,
+        H: Fn(*mut UD, AnyResponse) + Copy + 'static,
     {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD, H>(r: *mut Response, p: *mut c_void)
+        extern "C" fn cb<UD, H>(r: &mut Response, p: *mut c_void)
         where
-            H: Fn(*mut UD, &mut Response) + Copy + 'static,
+            H: Fn(*mut UD, AnyResponse) + Copy + 'static,
         {
             if p.is_null() {
                 return;
             }
-            // SAFETY: uWS callback contract — `r` is live for the call.
-            unsafe { thunk::zst::<H>()(p.cast::<UD>(), thunk::handle_mut(r)) }
+            thunk::zst::<H>()(p.cast::<UD>(), AnyResponse::H2(r))
         }
         c::uws_h2_res_on_aborted(self, Some(cb::<UD, H>), ud.cast())
     }
@@ -199,19 +183,16 @@ impl Response {
     }
     pub fn on_timeout<UD, H>(&mut self, _handler: H, ud: *mut UD)
     where
-        H: Fn(*mut UD, &mut Response) + Copy + 'static,
+        H: Fn(*mut UD, AnyResponse) + Copy + 'static,
     {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD, H>(r: *mut Response, p: *mut c_void)
+        extern "C" fn cb<UD, H>(r: &mut Response, p: *mut c_void)
         where
-            H: Fn(*mut UD, &mut Response) + Copy + 'static,
+            H: Fn(*mut UD, AnyResponse) + Copy + 'static,
         {
             if p.is_null() {
                 return;
             }
-            // SAFETY: uWS callback contract — `r` is live for the call.
-            unsafe { thunk::zst::<H>()(p.cast::<UD>(), thunk::handle_mut(r)) }
+            thunk::zst::<H>()(p.cast::<UD>(), AnyResponse::H2(r))
         }
         c::uws_h2_res_on_timeout(self, Some(cb::<UD, H>), ud.cast())
     }
@@ -220,31 +201,25 @@ impl Response {
     }
     pub(crate) fn on_data<UD, H>(&mut self, _handler: H, ud: *mut UD)
     where
-        H: Fn(*mut UD, &mut Response, &[u8], bool) + Copy + 'static,
+        H: Fn(*mut UD, AnyResponse, &[u8], bool) + Copy + 'static,
     {
         // Safe fn item: nested local thunk, only coerced to the C-ABI
         // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
         extern "C" fn cb<UD, H>(
-            r: *mut Response,
+            r: &mut Response,
             chunk_ptr: *const u8,
             len: usize,
             last: bool,
             p: *mut c_void,
         ) where
-            H: Fn(*mut UD, &mut Response, &[u8], bool) + Copy + 'static,
+            H: Fn(*mut UD, AnyResponse, &[u8], bool) + Copy + 'static,
         {
             if p.is_null() {
                 return;
             }
-            // SAFETY: uWS callback contract — `r` live and `chunk_ptr[..len]` valid for the call.
-            unsafe {
-                thunk::zst::<H>()(
-                    p.cast::<UD>(),
-                    thunk::handle_mut(r),
-                    thunk::c_slice(chunk_ptr, len),
-                    last,
-                );
-            }
+            // SAFETY: uWS callback contract — `chunk_ptr[..len]` is valid for the call.
+            let chunk = unsafe { thunk::c_slice(chunk_ptr, len) };
+            thunk::zst::<H>()(p.cast::<UD>(), AnyResponse::H2(r), chunk, last);
         }
         c::uws_h2_res_on_data(self, Some(cb::<UD, H>), ud.cast())
     }
@@ -343,6 +318,7 @@ impl OwnedApp {
         parent: &mut crate::app::App<SSL>,
         allow_http1: bool,
         idle_timeout_s: u32,
+        max_request_body_size: u64,
     ) -> Option<Self> {
         // SAFETY: parent is a live TemplatedApp<SSL>
         let p = unsafe {
@@ -351,6 +327,7 @@ impl OwnedApp {
                 std::ptr::from_mut(parent).cast::<crate::app::uws_app_t>(),
                 allow_http1,
                 idle_timeout_s,
+                max_request_body_size,
             )
         };
         core::ptr::NonNull::new(p).map(Self)
@@ -393,18 +370,16 @@ impl App {
     {
         // Safe fn item: nested local thunk, only coerced to the C-ABI
         // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD, H>(res: *mut Response, req: *mut Request, p: *mut c_void)
+        extern "C" fn cb<UD, H>(res: &mut Response, req: &mut Request, p: *mut c_void)
         where
             H: Fn(&UD, &mut Request, &mut Response) + Copy + 'static,
         {
-            // SAFETY: uWS callback contract — `res`/`req` live disjoint handles,
-            // `p` is the registered `*mut UD` (non-null by route registration).
-            unsafe {
-                let Some(ud) = p.cast::<UD>().as_ref() else {
-                    return;
-                };
-                thunk::zst::<H>()(ud, thunk::handle_mut(req), thunk::handle_mut(res));
-            }
+            // SAFETY: uWS callback contract — `p` is the registered `*mut UD`
+            // (non-null by route registration).
+            let Some(ud) = (unsafe { p.cast::<UD>().as_ref() }) else {
+                return;
+            };
+            thunk::zst::<H>()(ud, req, res);
         }
         Self::route_raw(which, this, pattern, Some(cb::<UD, H>), ud.cast());
     }
@@ -420,8 +395,8 @@ impl App {
         H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
     {
         extern "C" fn cb<U: AnyRefCounted + 'static, H>(
-            res: *mut Response,
-            req: *mut Request,
+            res: &mut Response,
+            req: &mut Request,
             p: *mut c_void,
         ) where
             H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
@@ -516,7 +491,7 @@ mod c {
     use super::*;
 
     pub(super) type Handler =
-        Option<unsafe extern "C" fn(*mut Response, *mut Request, *mut c_void)>;
+        Option<unsafe extern "C" fn(&mut Response, &mut Request, *mut c_void)>;
 
     // Opaque handles in this module are `#[repr(C)]` with `UnsafeCell<[u8; 0]>`,
     // so `&T`/`&mut T` are ABI-identical to a non-null pointer. Shims whose
@@ -528,6 +503,7 @@ mod c {
             parent: *mut crate::app::uws_app_t,
             allow_http1: bool,
             idle_timeout_s: u32,
+            max_request_body_size: u64,
         ) -> *mut App;
         pub(super) fn uws_h2_app_destroy(app: *mut App);
         pub(super) fn uws_h2_app_on_schedule_drain(
@@ -537,7 +513,6 @@ mod c {
         );
         pub(super) safe fn uws_h2_app_drain(app: &mut App) -> bool;
         pub(super) safe fn uws_h2_app_clear_routes(app: &mut App);
-        pub(super) safe fn uws_h2_res_write_continue(res: &mut Response);
         pub(super) fn uws_h2_app_get(
             app: *mut App,
             p: *const u8,
@@ -621,7 +596,8 @@ mod c {
             total: usize,
             close: bool,
         ) -> bool;
-        pub(super) safe fn uws_h2_res_end_without_body(res: &mut Response, close: bool);
+        pub(super) safe fn uws_h2_res_accept_request_body(res: &mut Response) -> bool;
+        pub(super) safe fn uws_h2_res_end_without_body(res: &mut Response);
         pub(super) safe fn uws_h2_res_grow_request_window(res: &mut Response);
         pub(super) safe fn uws_h2_res_pause(res: &mut Response);
         pub(super) safe fn uws_h2_res_resume(res: &mut Response);
@@ -639,9 +615,6 @@ mod c {
             kn: usize,
             v: u64,
         );
-        pub(super) safe fn uws_h2_res_mark_wrote_content_length_header(res: &mut Response);
-        pub(super) safe fn uws_h2_res_mark_wrote_date_header(res: &mut Response);
-        pub(super) safe fn uws_h2_res_write_mark(res: &mut Response);
         pub(super) safe fn uws_h2_res_flush_headers(res: &mut Response, immediate: bool);
         pub(super) fn uws_h2_res_write(res: *mut Response, p: *const u8, len: *mut usize) -> bool;
         pub(super) safe fn uws_h2_res_has_responded(res: &mut Response) -> bool;
@@ -654,23 +627,23 @@ mod c {
         // itself) — no preconditions on this call. Mirrors `uws_res_on_*`.
         pub(super) safe fn uws_h2_res_on_writable(
             res: &mut Response,
-            cb: Option<unsafe extern "C" fn(*mut Response, u64, *mut c_void) -> bool>,
+            cb: Option<extern "C" fn(&mut Response, u64, *mut c_void) -> bool>,
             ud: *mut c_void,
         );
         pub(super) safe fn uws_h2_res_clear_on_writable(res: &mut Response);
         pub(super) safe fn uws_h2_res_on_aborted(
             res: &mut Response,
-            cb: Option<unsafe extern "C" fn(*mut Response, *mut c_void)>,
+            cb: Option<extern "C" fn(&mut Response, *mut c_void)>,
             ud: *mut c_void,
         );
         pub(super) safe fn uws_h2_res_on_timeout(
             res: &mut Response,
-            cb: Option<unsafe extern "C" fn(*mut Response, *mut c_void)>,
+            cb: Option<extern "C" fn(&mut Response, *mut c_void)>,
             ud: *mut c_void,
         );
         pub(super) safe fn uws_h2_res_on_data(
             res: &mut Response,
-            cb: Option<unsafe extern "C" fn(*mut Response, *const u8, usize, bool, *mut c_void)>,
+            cb: Option<unsafe extern "C" fn(&mut Response, *const u8, usize, bool, *mut c_void)>,
             ud: *mut c_void,
         );
         // safe: cork is synchronous — `ud` is passed straight back to `cb`

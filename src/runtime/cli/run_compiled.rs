@@ -167,9 +167,8 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
         })));
     }
 
-    let mut said_before_the_build = bun_ast::Log::init();
-    // SAFETY: nothing else borrows the log in front of the build.
-    unsafe { ctx.log_mut() }.append_to(&mut said_before_the_build);
+    let said_before_the_build = bun_ast::Log::init();
+    ctx.log.append_to(&said_before_the_build);
 
     let mut entry_points = entry_points;
     if has_globals_of_vitest {
@@ -192,30 +191,27 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
     let outcome = match compile_from_context(&mut *ctx, product) {
         Err(error) => {
             print_log(&said_before_the_build);
-            print_log(ctx.log_ref());
+            print_log(ctx.log);
             Output::err_generic("{}", (BStr::new(error.name()),));
             exit_or_wait_for_change(watched)
         }
         Ok(Err(failure)) => {
-            // SAFETY: nothing else borrows the log behind a build.
-            let log = unsafe { ctx.log_mut() };
-            if !log.has_errors() {
-                log.add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("the build failed"));
+            if !ctx.log.has_errors() {
+                ctx.log
+                    .add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("the build failed"));
             }
             let target = &ctx.bundler_options.compile_target;
             print_log(&said_before_the_build);
-            print_failure(ctx.log_ref(), RequestOrigin::BuildFlag, target, &failure);
+            print_failure(ctx.log, RequestOrigin::BuildFlag, target, &failure);
             exit_or_wait_for_change(watched)
         }
         Ok(Ok(outcome)) => outcome,
     };
     // A program forked this process, and what goes to its stderr is the program's to read. One that reads nothing would leave it waiting in write().
     if env_var::NODE_CHANNEL_FD.get().is_some() {
-        // SAFETY: nothing else borrows the log behind a build.
-        let messages = &mut unsafe { ctx.log_mut() }.msgs;
-        messages.retain(|message| message.kind == bun_ast::Kind::Err);
+        (ctx.log.msgs).with_taken(|msgs| msgs.retain(|message| message.kind == bun_ast::Kind::Err));
     }
-    print_log(ctx.log_ref());
+    print_log(ctx.log);
     // A run from the sources has no image to say which names the files add to built-in objects.
     #[cfg(unix)]
     let program = outcome.unnamed_file.map(Program::Written);
@@ -350,20 +346,16 @@ pub(crate) fn log_account_of_process(who: core::fmt::Arguments<'_>) {
     #[cfg(unix)]
     if env_var::BUN_JSC_logAOTPhaseTimes.get() == Some(true) {
         let usage_of = |who: libc::c_int| {
-            let mut usage = core::mem::MaybeUninit::<libc::rusage>::zeroed();
-            // SAFETY: all zeroes is a valid `rusage`, and the kernel writes one.
-            unsafe {
-                libc::getrusage(who, usage.as_mut_ptr());
-                usage.assume_init()
-            }
+            let mut usage: libc::rusage = bun_core::ffi::zeroed();
+            bun_sys::c::getrusage(who, &mut usage);
+            usage
         };
         let (own, children) = (usage_of(libc::RUSAGE_SELF), usage_of(libc::RUSAGE_CHILDREN));
         let mut main_thread = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        // SAFETY: the kernel writes the time into it.
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut main_thread) };
+        bun_core::ffi::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut main_thread);
         let ms = |time: libc::timeval| time.tv_sec as i64 * 1000 + time.tv_usec as i64 / 1000;
         bun_core::print_errorln!(
             "AOT account | {} | wall {} ms | user {} ms | system {} ms | main thread {} ms | waited for: user {} ms | system {} ms | minor faults {} | major faults {} | switches of its own will {} | against it {} | peak {} MB",
@@ -435,10 +427,7 @@ impl WatcherContext for RestartOnChange {
     }
 
     fn on_error(&mut self, error: bun_sys::Error) {
-        Output::err_generic(
-            "--watch could not watch the files of the program: {}",
-            (&error,),
-        );
+        Output::err_generic("--watch could not watch the program's files: {}", (&error,));
         Global::exit(1)
     }
 }
@@ -583,7 +572,7 @@ const NO_DESCRIPTOR: &[u8] = b"-";
 #[inline(never)]
 pub(crate) fn print_failure_and_exit(ctx: &ContextData, failure: &CompileFailure) -> ! {
     exit_with_failure(
-        ctx.log_ref(),
+        ctx.log,
         RequestOrigin::BuildFlag,
         &ctx.bundler_options.compile_target,
         failure,
@@ -857,31 +846,15 @@ fn start_second_process(
     Global::exit(1)
 }
 
-/// `block` is what a parent process hands to the C runtime of its child: a count, then a byte of flags for each
-/// descriptor, then a handle for each. The answer starts at descriptor 3.
-#[cfg(any(windows, test))]
-fn list_open_extra_descriptors(block: &[u8]) -> Vec<bool> {
-    const IS_OPEN: u8 = 1;
-    const MOST_THAT_LIBUV_HANDS_ON: usize = 255;
-    let Some((count, rest)) = block.split_first_chunk::<4>() else {
-        return Vec::new();
-    };
-    let count = (u32::from_ne_bytes(*count) as usize)
-        .min(rest.len() / (1 + size_of::<usize>()))
-        .min(MOST_THAT_LIBUV_HANDS_ON);
-    let flags_from_3_up = rest[..count].iter().skip(3);
-    flags_from_3_up
-        .map(|flags| (flags & IS_OPEN) != 0)
-        .collect()
-}
-
+/// Whether each inherited descriptor is open, starting at descriptor 3.
 #[cfg(windows)]
 fn list_inherited_extra_descriptors() -> Box<[bool]> {
-    let is_still_open = |index: usize| Fd::from_uv(3 + index as i32).native() as isize > 0;
-    list_open_extra_descriptors(bun_sys::windows::inherited_descriptors())
-        .into_iter()
-        .enumerate()
-        .map(|(index, was_open)| was_open && is_still_open(index))
+    use bun_sys::windows_format::crt_descriptors::{MAX_COUNT, open_states};
+    let initial_states = open_states(bun_sys::windows::inherited_descriptors()).take(MAX_COUNT);
+    (0..)
+        .zip(initial_states)
+        .skip(3)
+        .map(|(fd, was_open)| was_open && Fd::from_crt(fd).native() as isize > 0)
         .collect()
 }
 
@@ -926,12 +899,6 @@ fn run_second_process(arguments: Vec<Vec<u8>>, original_cwd: Option<&[u8]>) -> u
         stderr: sync::SyncStdio::Inherit,
         stdout: sync::SyncStdio::Inherit,
         stdin: sync::SyncStdio::Inherit,
-        windows: crate::api::bun_process::WindowsOptions {
-            loop_: bun_jsc::EventLoopHandle::init_mini(bun_event_loop::MiniEventLoop::init_global(
-                None,
-            )),
-            ..Default::default()
-        },
         inherited_extra_fds: list_inherited_extra_descriptors(),
         ..Default::default()
     });
@@ -1006,7 +973,7 @@ fn parse_descriptor(text: &[u8]) -> Option<Fd> {
 #[cold]
 #[inline(never)]
 pub(crate) fn use_graph_descriptor(text: &[u8]) {
-    if Graph::get().is_some() {
+    if Graph::get_ref().is_some() {
         return;
     }
     let Some(descriptor) = parse_descriptor(text) else {
@@ -1095,7 +1062,7 @@ pub(crate) const PROGRAM_FILE_FLAG: &[u8] = b"--aot-program-file=";
 #[cfg(not(bun_locked_environment))]
 #[cold]
 #[inline(never)]
-pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<*mut Graph>> {
+pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<&'static Graph>> {
     use bun_resolver::compiled_program::{FILE_IN_PLACE_OF_EXECUTABLE, FileInPlaceOfExecutable};
 
     if bun_core::getenv_z(bun_core::zstr!("BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING")).is_none() {
@@ -1171,11 +1138,11 @@ pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<*mut Gr
     Ok(graph)
 }
 
-pub(crate) fn graph() -> Option<&'static dyn bun_resolver::StandaloneModuleGraph> {
+pub(crate) fn graph() -> Option<&'static Graph> {
     if !runs_compiled_code() {
         return None;
     }
-    Some(Graph::get_ref()?)
+    Graph::get_ref()
 }
 
 /// The compiled program, to pass on to the workers of `bun test --parallel`.
@@ -1329,10 +1296,7 @@ pub(crate) extern "C" fn Bun__AOT__isBetweenLoadOfTestFileAndItsCallbacks(
         && global
             .bun_vm()
             .pending_internal_promise()
-            .is_some_and(|load| {
-                bun_jsc::JSInternalPromise::opaque_mut(load).status()
-                    != bun_jsc::js_promise::Status::Pending
-            })
+            .is_some_and(|load| load.status() != bun_jsc::js_promise::Status::Pending)
 }
 
 /// BunCompiledModules.cpp. Immediates that were set have yet to run.
@@ -1641,7 +1605,7 @@ fn add_to_environment(map: &bun_dotenv::Map) {
 pub(crate) fn print_build_id_and_exit() -> ! {
     let Some(id) = bun_crash_handler::build_id::build_id() else {
         Output::err_generic(
-            "--aot-build-id: this executable holds no compiled program",
+            "--aot-build-id: this executable contains no compiled program",
             (),
         );
         Global::exit(1)
@@ -1673,21 +1637,21 @@ fn exit_with_decoded_report(report: &[u8]) -> ! {
             Global::exit(0)
         }
         DecodedReport::NoCompiledFrames => Output::err_generic(
-            "--aot-decode-crash-report: that report has no frames from this executable's compiled code",
+            "--aot-decode-crash-report: the report has no stack frames from this executable's compiled code",
             (),
         ),
         DecodedReport::OtherBuild {
             of_report: Some(of_report),
             of_executable,
         } => Output::err_generic(
-            "--aot-decode-crash-report: that report is from the build whose ID starts with {}. The ID of this executable starts with {}. Only the build that crashed can read its report",
+            "--aot-decode-crash-report: the report is from the build whose ID starts with {}, but this executable's build ID starts with {}. Only the build that crashed can decode its report",
             (BStr::new(&of_report), BStr::new(&of_executable)),
         ),
         DecodedReport::OtherBuild {
             of_report: None,
             of_executable,
         } => Output::err_generic(
-            "--aot-decode-crash-report: that report names no build, so it is not from this executable, whose build ID starts with {}",
+            "--aot-decode-crash-report: the report has no build ID, so it isn't from this executable, whose build ID starts with {}",
             (BStr::new(&of_executable),),
         ),
     }

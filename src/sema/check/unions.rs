@@ -2278,7 +2278,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn checked_cross_product_union_size(&mut self, types: &[TypeId]) -> Option<usize> {
         let size = self.get_cross_product_union_size(types);
         if size >= 100_000 {
-            self.error_at_current_node(2590);
+            self.refuse_cross_product();
             return None;
         }
         Some(size)
@@ -2299,7 +2299,7 @@ impl<'p, 's> Checker<'p, 's> {
             set.len() == 2 && !set.iter().any(|&t| has_primitive_types_alone(t));
         match is_refused_to_everybody {
             true => self.refuse_cross_product_of_two_unions(),
-            false => self.error_at_current_node(2590),
+            false => self.refuse_cross_product(),
         }
         None
     }

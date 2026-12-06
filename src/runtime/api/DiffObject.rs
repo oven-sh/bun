@@ -326,10 +326,9 @@ impl ValueIds {
         array: JSValue,
         copy: &mut MarkedArgumentBuffer,
     ) -> JsResult<Vec<u32>> {
-        let Some(map) = JSMap::from_js(self.map) else {
+        let Some(map) = JSMap::from_js(&self.map) else {
             return Err(global.throw_out_of_memory());
         };
-        let map = JSMap::opaque_mut(map.as_ptr());
         let mut elements = JSArrayIterator::init(array, global)?;
         if elements.len > MAX_COPY_LENGTH {
             return Err(global.throw_out_of_memory());

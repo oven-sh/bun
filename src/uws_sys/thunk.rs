@@ -12,11 +12,7 @@
 //!
 //! * `zst::<H>()`         — conjure a ZST handler value (handlers are
 //!   monomorphised zero-sized types, so no runtime data is needed).
-//! * `handle_mut`         — `*mut Opaque → &mut Opaque` for uWS handles.
 //! * `c_slice`            — `(ptr,len) → &[u8]` (empty when len==0 / null).
-//!
-//! All functions are `unsafe fn` (callers uphold the uWS callback contract)
-//! and `#[inline(always)]` so codegen is identical to the hand-rolled thunks.
 
 use core::ptr::NonNull;
 
@@ -80,22 +76,8 @@ pub unsafe trait OpaqueHandle: Sized {
 /// Thin re-export of [`bun_core::ffi::conjure_zst`] kept for the shorter
 /// `thunk::zst::<H>()` spelling at the ~20 uWS trampoline call sites.
 #[inline(always)]
-pub(crate) fn zst<H>() -> H {
+pub(crate) fn zst<H: Copy>() -> H {
     bun_core::ffi::conjure_zst::<H>()
-}
-
-/// Re-type a raw uWS handle (`uws_res`, `H3Response`, …) as a
-/// mutable Rust reference. These are zero-sized opaque markers, so the borrow
-/// covers no Rust-owned bytes — it exists purely to hang methods off.
-///
-/// # Safety
-/// `p` must be non-null and live for the duration of the callback (guaranteed
-/// by uWS for every handle it passes into a callback).
-#[inline(always)]
-pub(crate) unsafe fn handle_mut<'a, T>(p: *mut T) -> &'a mut T {
-    debug_assert!(!p.is_null());
-    // SAFETY: per caller contract above.
-    unsafe { &mut *p }
 }
 
 /// Lift a C `(ptr,len)` pair into a borrowed slice, mapping `len == 0` (and
@@ -116,39 +98,25 @@ pub(crate) unsafe fn c_slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 
 // ───────────────────────── safe-surface trampoline ──────────────────────────
 
-/// Typed-safe wrapper for the `Option<NonNull<T>>` word stored in a uWS socket
-/// ext slot.
-///
-/// Because the inner field is private and there is no public safe constructor,
-/// safe Rust cannot fabricate an `ExtSlot<T>` containing a dangling pointer;
-/// every `&mut ExtSlot<T>` reachable from safe code was materialised by the
-/// `vtable::Trampolines` layer from C-allocated socket ext memory (via
-/// `(*s).ext::<ExtSlot<T>>()`), and `calloc`-zero is `None`. That makes
-/// its accessors sound as *safe* fns — the `unsafe`
-/// inside discharges the invariant for every call site.
+/// The ext of a socket that only borrows its owner.
 #[repr(transparent)]
-pub struct ExtSlot<T>(Option<NonNull<T>>);
+pub struct ExtSlot<T>(NonNull<T>);
+
+impl<T> From<&'static T> for ExtSlot<T> {
+    fn from(owner: &'static T) -> Self {
+        Self(owner.into())
+    }
+}
 
 impl<T> ExtSlot<T> {
-    /// Recover `&T` from the slot, or `None` for the calloc'd-but-not-yet-
-    /// stamped window during connect/accept. Safe: see type-level docs for the
-    /// invariant that discharges the `unsafe` inside.
-    #[inline(always)]
-    pub fn owner_ref(&self) -> Option<&T> {
-        match self.0 {
-            // SAFETY: the slot of a live socket holds its live owner; only `&T` is
-            // formed, so re-entrant dispatch cannot alias an exclusive borrow.
-            Some(p) => Some(unsafe { &*p.as_ptr() }),
-            None => None,
-        }
+    /// SAFETY: `owner` stays in place until this drops or, once in an ext, until the last event has returned.
+    pub unsafe fn new(owner: &T) -> Self {
+        Self(owner.into())
     }
 
-    /// A ref of the caller's own, for an event that can release the one that the slot stands for.
-    pub fn owner(&self) -> Option<bun_ptr::RefPtr<T>>
-    where
-        T: bun_ptr::AnyRefCounted,
-    {
-        // SAFETY: as in `owner_ref`.
-        Some(unsafe { bun_ptr::RefPtr::init_ref(self.0?.as_ptr()) })
+    #[inline(always)]
+    pub fn owner_ref(&self) -> &T {
+        // SAFETY: the contract of `new`.
+        unsafe { self.0.as_ref() }
     }
 }

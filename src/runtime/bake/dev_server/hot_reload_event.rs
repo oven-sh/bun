@@ -28,12 +28,12 @@ pub(super) struct PendingState {
     pub(super) scheduled: bool,
 }
 
-impl bun_event_loop::RefTask for PendingReloadEvent {
+impl bun_event_loop::Taskable for PendingReloadEvent {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::BakePendingReloadEvent;
-    type Ref = Arc<Self>;
-    fn release_unrun(_: Self::Ref) {}
+    type Payload = Arc<Self>;
+    fn release_unrun(_: Self::Payload) {}
     /// The dev server is the realm's.
-    fn context(_: &Self::Ref) -> bun_event_loop::ContextId {
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }
@@ -245,9 +245,13 @@ impl PendingReloadEvent {
             bun_core::scoped_log!(DevServer, "HMR Task end");
         }
 
-        if let Some(bundle) = &dev.current_bundle {
+        if dev.current_bundle.is_some() || dev.plugin_state == PluginState::Pending {
             dev.next_bundle.has_reload_event = true;
-            if matches!(bundle.state, BundleState::Preparing { .. }) {
+            if dev
+                .current_bundle
+                .as_ref()
+                .is_some_and(|bundle| matches!(bundle.state, BundleState::Preparing { .. }))
+            {
                 // Acknowledge queued changes while onStart holds the preparation barrier.
                 dev.publish(
                     HmrTopic::TestingWatchSynchronization,

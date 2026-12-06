@@ -16,7 +16,15 @@ bun_alloc.workspace = true
 bun_core.workspace = true
 bun_deflate.workspace = true
 bun_highway.workspace = true
+bun_removable_features.workspace = true
+
+[dev-dependencies]
+bun_highway = { workspace = true, features = ["test_support"] }
 
 [[test]]
 name = "zlib"
 path = "tests/main.rs"
+
+[[test]]
+name = "one_shot"
+path = "tests/one_shot/main.rs"

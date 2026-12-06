@@ -1280,7 +1280,7 @@ describe.concurrent("a step that fails leaves node_modules as it was", () => {
         stderr: "pipe",
       });
       const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect(stderr).toContain("error overwriting folder in node_modules: EFBIG");
+      expect(stderr).toContain("could not overwrite the package folder in node_modules: EFBIG");
       expect(state()).toEqual(before);
       expect(exitCode).toBe(1);
     },
@@ -1358,7 +1358,7 @@ describe.concurrent("a step that fails leaves node_modules as it was", () => {
   ])("bun patch --commit when git diff %s", async (_name, script, message) => {
     using fakeGit = tempDir("bun-patch-fake-git", { "git": `#!/bin/sh\n${script}` });
     chmodSync(join(String(fakeGit), "git"), 0o755);
-    expect(await commitWithPath(String(fakeGit))).toContain(`error: failed to make diff ${message}`);
+    expect(await commitWithPath(String(fakeGit))).toContain(`error: failed to create the diff: ${message}`);
   });
 });
 
@@ -1520,7 +1520,7 @@ long syscall(long number, ...) {
 
       const shimmed = await withShim(env, String(shimDir));
       const { stdout, stderr, exitCode } = await runBun(dir, shimmed, "patch", "bundled-transitive");
-      expect(stderr).toContain("error overwriting folder in node_modules: EBUSY");
+      expect(stderr).toContain("could not overwrite the package folder in node_modules: EBUSY");
       expect(stdout).not.toContain("To patch");
       expect(state(dir)).toEqual(before);
       expect(exitCode).toBe(1);
@@ -1619,7 +1619,7 @@ describe.concurrent("a commit whose patch bun install cannot apply changes nothi
     const before = await state();
 
     const { stderr, exitCode } = await runBun(dir, env, "patch", "--commit", name);
-    expect(stderr).toContain("error: failed applying patch file: ");
+    expect(stderr).toContain("error: failed to apply the patch file: ");
     expect(stderr).toContain("no changes made");
     expect(await state()).toEqual(before);
     expect(exitCode).toBe(1);

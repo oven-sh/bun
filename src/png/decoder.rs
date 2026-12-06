@@ -184,6 +184,7 @@ fn inflate_icc_profile(mut input: &[u8]) -> Result<Option<Vec<u8>>> {
 fn new_inflater() -> Inflater {
     let mut inflater = Inflater::new(Container::Zlib);
     inflater.ignore_adler32();
+    inflater.keep_to_window();
     inflater
 }
 

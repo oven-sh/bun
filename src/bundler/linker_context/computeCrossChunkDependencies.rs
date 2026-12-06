@@ -1,6 +1,7 @@
 use crate::mal_prelude::*;
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::{ArrayHashMap, AutoBitSet, VecExt, index_sort};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::LinkerContext;
 use crate::js_meta;
@@ -70,7 +71,7 @@ struct CrossChunkDependencies<'a, 'bump> {
     import_records: &'a mut [bun_ast::import_record::List<'bump>],
     flags: &'a [js_meta::Flags],
     ast_flags: &'a [crate::bundled_ast::Flags],
-    entry_point_chunk_indices: &'a [IndexInt],
+    entry_point_chunk_indices: &'a [AtomicU32],
     imports_to_bind: &'a [RefImportData],
     wrapper_refs: &'a [Ref],
     exports_refs: &'a [Ref],
@@ -80,7 +81,7 @@ struct CrossChunkDependencies<'a, 'bump> {
     parts_live: &'a [AutoBitSet],
     preload_entries: Option<&'a AutoBitSet>,
     chunks_runtime_ref: Ref,
-    symbols: &'a bun_ast::symbol::Map,
+    symbols: &'a bun_ast::symbol::Map<'a>,
 }
 
 impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
@@ -133,8 +134,9 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                             source_index,
                         )
                     {
-                        let other_chunk_index =
-                            entry_point_chunk_indices[import_record.source_index.get() as usize];
+                        let other_chunk_index = entry_point_chunk_indices
+                            [import_record.source_index.get() as usize]
+                            .load(Ordering::Relaxed);
                         import_record.path.text = chunks[other_chunk_index as usize].unique_key;
                         import_record.path.pretty = chunks[other_chunk_index as usize].id_key;
                         import_record.source_index = Index::INVALID;
@@ -205,8 +207,7 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                     };
 
                     if cfg!(debug_assertions) {
-                        // SAFETY: `original_name` is an arena slice valid for the link pass.
-                        let name = symbols.get_const(ref_to_use).unwrap().original_name.slice();
+                        let name = symbols.get_const(ref_to_use).unwrap().original_name;
                         debug!(
                             "Cross-chunk import: {} {:?}",
                             bstr::BStr::new(name),
@@ -264,8 +265,7 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                         }
 
                         if cfg!(debug_assertions) {
-                            // SAFETY: arena slice valid for the link pass.
-                            let name = symbols.get_const(target_ref).unwrap().original_name.slice();
+                            let name = symbols.get_const(target_ref).unwrap().original_name;
                             debug!("Cross-chunk export: {}", bstr::BStr::new(name),);
                         }
 
@@ -411,8 +411,7 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
             if let Some(other_chunk_index) = symbol.chunk_index() {
                 if other_chunk_index as usize != chunk_index {
                     if cfg!(debug_assertions) {
-                        // SAFETY: arena slices valid for the link pass.
-                        let name = symbol.original_name.slice();
+                        let name = symbol.original_name;
                         let path = {
                             &c.parse_graph().input_files.items_source()
                                 [import_ref.source_index() as usize]
@@ -440,8 +439,7 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                         .exports
                         .get_or_put(import_ref);
                 } else {
-                    // SAFETY: arena slice valid for the link pass.
-                    let name = symbol.original_name.slice();
+                    let name = symbol.original_name;
                     debug!(
                         "{} imports from itself (chunk {})",
                         bstr::BStr::new(name),

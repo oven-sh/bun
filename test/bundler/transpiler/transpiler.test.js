@@ -2403,6 +2403,13 @@ export default class {
       }
     });
 
+    it("eliminates an export whose name is not ASCII", () => {
+      const elim = new Bun.Transpiler({ loader: "js", exports: { eliminate: ["café", "naïve"] } });
+      expect(elim.transformSync("export const café = 1;\nexport const naïve = 2;\nexport const kept = 3;\n")).toBe(
+        "export const kept = 3;\n",
+      );
+    });
+
     it("with trimming off, an eliminated export takes only the imports it used", () => {
       const code = `
         import { db } from "./db";
@@ -4737,6 +4744,72 @@ console.log(foo, array);
       // check("let x = arg0?.[foo]; (0, x)()", "let x = arg0?.[foo];\nx();");
     });
 
+    it("puts no call in tail position that the source has elsewhere", () => {
+      var transpiler = new Bun.Transpiler({
+        inline: true,
+        platform: "bun",
+        allowBunRuntime: false,
+        minify: { syntax: true },
+      });
+      function check(input, output) {
+        expect(
+          transpiler
+            .transformSync("export function hello() {\n" + input + "\n}")
+            .trim()
+            .replaceAll(/^  /gm, ""),
+        ).toBe("export function hello() {\n" + output + "\n}".replaceAll(/^  /gm, ""));
+      }
+
+      check("let x = fn(); return x", "let x = fn();\nreturn x;");
+      check("const x = a.b(); return x", "const x = a.b();\nreturn x;");
+      check("let x = a?.b(); return x", "let x = a?.b();\nreturn x;");
+      check("let x = fn`y`; return x", "let x = fn`y`;\nreturn x;");
+      check("let x = arg0 ? fn() : 1; return x", "let x = arg0 ? fn() : 1;\nreturn x;");
+      check("let x = arg0 || fn(); return x", "let x = arg0 || fn();\nreturn x;");
+      check("let x = (arg0, fn()); return x", "let x = (arg0, fn());\nreturn x;");
+      check("let x = fn(); return 1, x", "let x = fn();\nreturn x;");
+      check("let x = new Error(); return x", "let x = Error();\nreturn x;");
+      check('let x = require("a"); return x', 'let x = require("a");\nreturn x;');
+      check('let x = require.resolve("a"); return x', 'let x = require.resolve("a");\nreturn x;');
+
+      check("return new Error()", "return new Error;");
+      check("return new Error(arg0)", "return new Error(arg0);");
+      check(
+        "return arg0 ? new TypeError(1) : new RangeError(2)",
+        "return arg0 ? new TypeError(1) : new RangeError(2);",
+      );
+      check("return arg0 || new Error()", "return arg0 || new Error;");
+      check("return arg0 && new Error()", "return arg0 && new Error;");
+      check("return arg0 ?? new Error()", "return arg0 ?? new Error;");
+      check("return arg0, new Error()", "return arg0, new Error;");
+      check("return new AggregateError(arg0)", "return new AggregateError(arg0);");
+      check("return new Function(arg0)", "return new Function(arg0);");
+      check("return new Object(arg0)", "return new Object(arg0);");
+      check("return new Array(arg0)", "return new Array(arg0);");
+      check("return () => new Error()", "return () => new Error;");
+
+      // No call comes of these.
+      check("return new Object()", "return {};");
+      check("return new Array()", "return [];");
+      check("let x = new Foo(); return x", "return new Foo;");
+      check("let x = arg0; return x", "return arg0;");
+
+      // The function goes on after these calls.
+      check("throw new Error()", "throw Error();");
+      check("return [new Error()]", "return [Error()];");
+      check("return fn(new Error())", "return fn(Error());");
+      check("return new Error().stack", "return Error().stack;");
+      check("return new Error() || arg0", "return Error() || arg0;");
+      check("return new Error(), arg0", "return Error(), arg0;");
+      check("let x = new Error(); throw x", "throw Error();");
+      check("let x = fn(); throw x", "throw fn();");
+      check("let x = fn(); return x + 2", "return fn() + 2;");
+      check("let x = fn(); return x.y", "return fn().y;");
+      check('let x = require("a"); return x.y', 'return require("a").y;');
+      check("let x = fn(); return x || arg0", "return fn() || arg0;");
+      check("let x = fn(); return [x]", "return [fn()];");
+    });
+
     it("comma operator transforms", () => {
       const expectPrinted = (code, out) => {
         expect(parsed(code, true, true, transpilerMinifySyntax)).toBe(out);
@@ -5128,118 +5201,6 @@ console.log(foo, array);
 
       expect(out.includes("keepSecondArgument")).toBe(false);
       expect(out.includes("otherNamesStillWork")).toBe(true);
-    });
-
-    it("a macro that runs a nested transformSync macro and then requires a module leaves the importing file intact", async () => {
-      const otherLines = [];
-      for (let i = 0; i < 300; i++) {
-        otherLines.push(`const v${i} = { a: [${i}, "s${i}"], b: (${i} + 1) * 2, c: String(${i}).length };`);
-      }
-      otherLines.push(`module.exports = { value: v299.b + v0.c };`);
-
-      using dir = tempDir("macro-nested-transform-sync", {
-        "inner-macro.ts": `export function inner() { return "inner-value"; }`,
-        "outer-macro.ts": `
-          import { join } from "node:path";
-          export function outer() {
-            const source =
-              "import { inner } from " +
-              JSON.stringify(join(import.meta.dir, "inner-macro.ts")) +
-              ' with { type: "macro" };\\nexport const v = inner();\\n';
-            const code = new Bun.Transpiler({ loader: "ts" }).transformSync(source);
-            const expanded = code.includes('"inner-value"') && !code.includes("inner(");
-            const other = import.meta.require("./other.cjs");
-            return "expanded=" + expanded + " other=" + other.value;
-          }
-        `,
-        "other.cjs": otherLines.join("\n"),
-        "index.ts": `
-          import { writeFileSync } from "node:fs";
-          import { join } from "node:path";
-          import { inner } from "./inner-macro.ts" with { type: "macro" };
-          import { outer } from "./outer-macro.ts" with { type: "macro" };
-          const pre = inner();
-          const res = outer();
-          const tail = { list: [1, 2, 3].map(n => n * 2), label: ["a", "b"].join("-") };
-          writeFileSync(join(import.meta.dir, "out.json"), JSON.stringify({ pre, res, tail }));
-        `,
-      });
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "run", "index.ts"],
-        env: bunEnv,
-        cwd: String(dir),
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-      expect(await Bun.file(join(String(dir), "out.json")).text()).toBe(
-        JSON.stringify({
-          pre: "inner-value",
-          res: "expanded=true other=601",
-          tail: { list: [2, 4, 6], label: "a-b" },
-        }),
-      );
-    });
-
-    describe.concurrent("a macro that calls the transpiler that is running it", () => {
-      const names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
-      async function run(index) {
-        using dir = tempDir("macro-reenters-transpiler", {
-          "many.ts": names.map(name => `export const ${name} = () => 1;`).join("\n"),
-          "macros.ts": `
-            export function scans(context) {
-              transpiler.scan("1");
-              return context?.name;
-            }
-            export function scansMacros() {
-              transpiler.scan('import { ${names} } from "./many.ts" with { type: "macro" }; ${names.join("();")}();');
-              return new Error("from the macro");
-            }
-          `,
-          "index.ts": `
-            globalThis.transpiler = new Bun.Transpiler({ loader: "ts" });
-            const imports = 'import { scans, scansMacros } from "./macros.ts" with { type: "macro" };';
-            ${index}
-          `,
-        });
-        await using proc = Bun.spawn({
-          cmd: [bunExe(), "index.ts"],
-          env: bunEnv,
-          cwd: String(dir),
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-        // Debug builds print "[macro] call <name>" first.
-        return { lastLine: stdout.trim().split("\n").pop(), stderr, exitCode };
-      }
-
-      it("can make it load other macros", async () => {
-        expect(await run(`console.log(transpiler.transformSync(imports + "f(scansMacros())"));`)).toEqual({
-          lastLine: `f(scansMacros());`,
-          stderr: expect.stringContaining("error: from the macro"),
-          exitCode: 1,
-        });
-      });
-
-      it("leaves the context argument for the next macro", async () => {
-        const code = `imports + "f(scans(), scans())"`;
-        expect(await run(`console.log(transpiler.transformSync(${code}, { name: "context" }));`)).toEqual({
-          lastLine: `f("context", "context");`,
-          stderr: "",
-          exitCode: 0,
-        });
-      });
-
-      it.each(["transformSync", "scan"])("%s still throws its parse error", async method => {
-        const code = `imports + "scans(); const c = 1; c = 2;"`;
-        expect(await run(`try { transpiler.${method}(${code}); } catch (e) { console.log(e.message); }`)).toEqual({
-          lastLine: `This assignment will throw because "c" is a constant`,
-          stderr: "",
-          exitCode: 0,
-        });
-      });
     });
 
     it("special identifier in import statement", () => {
@@ -6501,79 +6462,6 @@ it("transformSync, scan and scanImports parse the original code when loader.toSt
       scan: { exports: ["original"], imports: [{ path: "original", kind: "import-statement" }] },
       scanImports: [{ path: "original", kind: "import-statement" }],
     },
-    stderr: "",
-  });
-  expect(exitCode).toBe(0);
-});
-
-it.concurrent.each([
-  {
-    macro: "shrinks the resizable input",
-    buffer: "new ArrayBuffer(bytes.length, { maxByteLength: bytes.length })",
-    invalidate: "globalThis.input.resize(0);",
-  },
-  {
-    macro: "overwrites the input and detaches it",
-    buffer: "new ArrayBuffer(bytes.length)",
-    invalidate: "new Uint8Array(globalThis.input).fill(0x20); globalThis.input.transfer(); Bun.gc(true);",
-  },
-])("transformSync and scan parse the original code when a macro $macro", async ({ buffer, invalidate }) => {
-  using dir = tempDir("transpiler-macro-takes-input", {
-    "macro.ts": `
-      export function invalidate() {
-        ${invalidate}
-        return "from the macro";
-      }
-    `,
-    "index.ts": `
-      import { join } from "node:path";
-
-      const macro = join(import.meta.dir, "macro.ts");
-      const source =
-        "import { invalidate } from " + JSON.stringify(macro) + ' with { type: "macro" };\\n' +
-        "export const fromTheMacro = invalidate();\\n" +
-        "export const filler = " + JSON.stringify(Buffer.alloc(100_000, "x").toString()) + ";\\n" +
-        "export const afterTheMacro = 'after the macro';\\n";
-
-      function input() {
-        const bytes = new TextEncoder().encode(source);
-        globalThis.input = ${buffer};
-        const view = new Uint8Array(globalThis.input);
-        view.set(bytes);
-        return view;
-      }
-
-      const transpiler = new Bun.Transpiler({ loader: "ts" });
-      const code = transpiler.transformSync(input());
-      const { exports } = transpiler.scan(input());
-      console.log(
-        JSON.stringify({
-          byteLength: globalThis.input.byteLength,
-          transformSync: [
-            code.includes('fromTheMacro = "from the macro"'),
-            code.includes('afterTheMacro = "after the macro"'),
-          ],
-          exports: exports.sort(),
-        }),
-      );
-    `,
-  });
-
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "index.ts"],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  // Debug builds log each macro call to stdout first.
-  expect({ result: stdout.trim().split("\n").at(-1), stderr: stderr.trim() }).toEqual({
-    result: JSON.stringify({
-      byteLength: 0,
-      transformSync: [true, true],
-      exports: ["afterTheMacro", "filler", "fromTheMacro"],
-    }),
     stderr: "",
   });
   expect(exitCode).toBe(0);

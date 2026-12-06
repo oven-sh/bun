@@ -53,7 +53,7 @@ which is the cue to diff the upstream `CMakeLists.txt`.
 
 ## Iterating on a dep from a local checkout
 
-To hack on a vendored dep (e.g. chase a bug in the mimalloc or libuv fork)
+To hack on a vendored dep (e.g. chase a bug in the mimalloc fork)
 without cutting a commit and bumping the pin each round, point the build at
 a git clone:
 
@@ -136,22 +136,19 @@ export const mydep: Dependency = {
 
 ## Build types
 
-- **`direct`**: Sources compiled as first-class `cc` edges in our ninja
+- **`direct`**: Sources compiled as first-class `cc` edges in our
   graph — no sub-process, no cmake configure, one job pool for everything, and
   LTO sees across the dep boundary into bun's call sites. See `DirectBuild` in
   `../source.ts`.
-- **`cargo`**: Rust deps (currently lolhtml and rust-argon2). See `CargoBuild` in `../source.ts`.
-- **`none`**: Header-only or prebuilt. No build step; `.ref` stamp is the output.
+- **`none`**: Header-only, prebuilt, or a Rust crate that the workspace names by path (lolhtml, rust-argon2). No build step; `.ref` stamp is the output.
 
 ## Worked examples
 
 - **brotli.ts** — simplest direct dep
 - **mimalloc.ts** — direct build, single unity TU compiled as C++
-- **tinycc.ts** — direct build with a build-time codegen tool
-- **boringssl.ts** — direct build with NASM assembly (win-x64) and a large gen/ manifest; `forbidUndefined` (with libuv.ts) keeps a dep that bun points at mimalloc from calling libc's allocator behind its back
+- **tinycc.ts** — direct build with a build-time codegen tool; `enabled` for a dep that only some targets build
+- **boringssl.ts** — direct build with NASM assembly (win-x64) and a large gen/ manifest; `forbidUndefined` keeps a dep that bun points at mimalloc from calling libc's allocator behind its back
 - **sqlite.ts** — direct build, in-tree source (lives in `src/`, not `vendor/`)
-- **libuv.ts** — `enabled: cfg => cfg.windows` for a platform-only dep
-- **lolhtml.ts** — cargo build with rustflags
 - **webkit.ts** — `prebuilt`, and for a local checkout a direct build with
   source `groups` (bmalloc, WTF, JavaScriptCore), generator and executable
   `steps`, a per-group PCH, and file lists read from the checkout's own CMake
@@ -159,10 +156,10 @@ export const mydep: Dependency = {
 
 ## How a dep builds
 
-1. **fetch** → `vendor/<name>/.ref` stamp (`restat = 1`)
+1. **fetch** → `vendor/<name>/.ref` stamp
    - Downloads tarball, extracts, applies patches
    - `.ref` contains `sha256(commit + patches)[:16]`
-   - restat: if identity unchanged, no write, downstream pruned
+   - if identity unchanged, no write, nothing downstream reruns
 2. **compile** → one `cc`/`cxx`/`nasm` edge per source, after the fetch
    (order-only) and the dep's generated headers; the objects are inputs of
    bun's link

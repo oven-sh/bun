@@ -271,7 +271,7 @@ test.skipIf(isWindows)("a dev server that fails to start leaves no descriptor op
   });
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
 
-  expect(stdout).toBe("ParserError while initializing development server\nclosed\n");
+  expect(stdout).toBe("Failed to start the development server: ParserError\nclosed\n");
   expect(exitCode).toBe(0);
 });
 

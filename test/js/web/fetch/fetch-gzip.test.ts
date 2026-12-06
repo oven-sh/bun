@@ -1,6 +1,6 @@
 import { Socket } from "bun";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, gcTick, isWindows, tempDir, tls } from "harness";
+import { bunEnv, bunExe, gcTick, isASAN, isWindows, tempDir, tls } from "harness";
 import { once } from "node:events";
 import { truncateSync } from "node:fs";
 import { createServer } from "node:http";
@@ -100,7 +100,7 @@ it("fetch() with a protocol-relative redirect that returns a buffered gzip respo
         });
 
       const { host } = server.url;
-      return Response.redirect(`://${host}/redirect`);
+      return Response.redirect(`//${host}/redirect`);
     },
   });
 
@@ -206,7 +206,7 @@ describe("fetch() decodes Content-Encoding case-insensitively", () => {
   describe.each(["gzip", "deflate", "br", "zstd"] as const)(
     "streaming %s decompression over multiple chunks",
     encoding => {
-      it.concurrent.each(["0", "1"])("BUN_FEATURE_FLAG_NO_LIBDEFLATE=%s", async noLibdeflate => {
+      it.concurrent("res.body", async () => {
         // Body large enough that the compressed form spans many 17-byte writes.
         const expected = JSON.stringify({
           data: Array.from({ length: 64 }, (_, i) => ({ i, s: `item-${i}` })),
@@ -247,7 +247,7 @@ describe("fetch() decodes Content-Encoding case-insensitively", () => {
                process.stdout.write(Buffer.concat(chunks).toString("utf8"));`,
               `http://127.0.0.1:${port}/`,
             ],
-            env: { ...bunEnv, BUN_FEATURE_FLAG_NO_LIBDEFLATE: noLibdeflate },
+            env: bunEnv,
             stderr: "pipe",
           });
           const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -726,7 +726,7 @@ describe("fetch() decodes multi-member Content-Encoding: gzip", () => {
     ["content-length, trailing CRLF garbage", [Buffer.concat([BODY, Buffer.from("\r\n")])], false],
   ];
 
-  describe.each(["0", "1"])("BUN_FEATURE_FLAG_NO_LIBDEFLATE=%s", noLibdeflate => {
+  describe("res.arrayBuffer()", () => {
     it.concurrent.each(cases)("%s", async (_label, pieces, chunked) => {
       const total = pieces.reduce((n, p) => n + p.length, 0);
       const server = createNetServer(socket => {
@@ -762,7 +762,7 @@ describe("fetch() decodes multi-member Content-Encoding: gzip", () => {
              process.stdout.write(buf);`,
             `http://127.0.0.1:${port}/`,
           ],
-          env: { ...bunEnv, BUN_FEATURE_FLAG_NO_LIBDEFLATE: noLibdeflate },
+          env: bunEnv,
           stderr: "pipe",
         });
         const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -782,7 +782,7 @@ describe("fetch() decodes multi-member Content-Encoding: gzip", () => {
   // must still decode successfully (prior Bun behavior, and what browsers /
   // curl / Go do). The multi-member loop only resumes on 0x1f so stray
   // CRLF/footer junk from misconfigured origins does not fail the fetch.
-  it.concurrent.each(["0", "1"])("single member with trailing garbage (NO_LIBDEFLATE=%s)", async noLibdeflate => {
+  it.concurrent("single member with trailing garbage", async () => {
     const body = Buffer.concat([M1, Buffer.from("\r\ngarbage")]);
     const server = createNetServer(socket => {
       socket.on("error", () => {});
@@ -806,7 +806,7 @@ describe("fetch() decodes multi-member Content-Encoding: gzip", () => {
            process.stdout.write(Buffer.from(await res.arrayBuffer()));`,
           `http://127.0.0.1:${port}/`,
         ],
-        env: { ...bunEnv, BUN_FEATURE_FLAG_NO_LIBDEFLATE: noLibdeflate },
+        env: bunEnv,
         stderr: "pipe",
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -821,9 +821,57 @@ describe("fetch() decodes multi-member Content-Encoding: gzip", () => {
     }
   });
 
-  // Last member's ISIZE trailer > 512 KiB (LibdeflateState::shared_buffer) so
-  // the libdeflate fast path takes the exact-size branch, which must
-  // also detect unconsumed input and fall through.
+  // In one read these bodies decode to P1. The result can't depend on where the reads split.
+  it.concurrent.each([
+    ["a gzip member", M2],
+    ["0x1f and no gzip header", Buffer.from([0x1f, 0x00, 0x41])],
+  ])("trailing garbage still ends the body when a later read starts with %s", async (_name, later) => {
+    const first = Buffer.concat([M1, Buffer.from("\r\n")]);
+    const { promise: firstRead, resolve: onFirstRead } = Promise.withResolvers<void>();
+    const server = createNetServer(socket => {
+      socket.on("error", () => {});
+      socket.once("data", async () => {
+        socket.write(
+          Buffer.concat([
+            Buffer.from(
+              `HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${first.length + later.length}\r\nConnection: close\r\n\r\n`,
+            ),
+            first,
+          ]),
+        );
+        await firstRead;
+        socket.end(later);
+      });
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    try {
+      const { port } = server.address() as import("node:net").AddressInfo;
+      const res = await fetch(`http://127.0.0.1:${port}/`);
+      onFirstRead();
+      expect(await res.text()).toBe(P1.toString());
+    } finally {
+      server.close();
+    }
+  });
+
+  // ASAN builds do not allocate with mimalloc.
+  it.skipIf(isASAN)("does not keep the memory that stray bytes in the place of ISIZE ask for", async () => {
+    const script = /* js */ `
+      const { heapStats } = require("bun:jsc");
+      const plain = require("node:crypto").randomBytes(3000);
+      const body = Buffer.concat([Bun.gzipSync(plain), Buffer.from([0, 0, 0, 0, 1])]);
+      using server = Bun.serve({ port: 0, fetch: () => new Response(body, { headers: { "Content-Encoding": "gzip" } }) });
+      const [kept, before] = [[], heapStats().mimalloc.allocated.current];
+      for (let i = 0; i < 20; i++) kept.push(await (await fetch(server.url)).bytes());
+      console.log(kept.every(it => plain.equals(it)), heapStats().mimalloc.allocated.current - before < 16 << 20);
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("true true\n");
+    expect(exitCode).toBe(0);
+  });
+
+  // What is reserved on the word of the last member's ISIZE is too little for all members.
   it.concurrent("content-length, last member > 512 KiB (exact-size branch)", async () => {
     const big = Buffer.alloc(600 * 1024, "BIG-LAST-MEMBER-");
     const body = Buffer.concat([M1, gzipSync(big)]);
@@ -1025,8 +1073,11 @@ describe("a compressed stream that is unfinished when the body ends", () => {
     // `response` can only settle first by rejecting.
     const connection = await Promise.race([accepted, response as Promise<never>]);
     expect(connection.wire).toBeDefined();
+    // The client can hang up before `response` settles: it needs no connection to hold a whole message.
+    const { promise: wireClosed, resolve } = Promise.withResolvers<boolean>();
+    connection.wire.once("close", resolve);
     connection.origin.write(head);
-    return { ...connection, response: await response };
+    return { ...connection, wireClosed, response: await response };
   }
   const outcome = (bytes: Promise<Uint8Array>, expected: Buffer) =>
     bytes.then(
@@ -1044,9 +1095,9 @@ describe("a compressed stream that is unfinished when the body ends", () => {
     "close": (body: Buffer) => ["", body, ""],
   } satisfies Record<string, (body: Buffer) => [field: string, framed: Buffer, terminator: string]>;
   type Framing = keyof typeof framings;
-  const frame = (coding: string, framing: Framing, body: Buffer) => {
+  const frame = (coding: string, framing: Framing, body: Buffer, connection = "close") => {
     const [field, framed, terminator] = framings[framing](body);
-    const head = `HTTP/1.1 200 OK\r\nContent-Encoding: ${coding.replace("raw ", "")}\r\nConnection: close\r\n${field}\r\n`;
+    const head = `HTTP/1.1 200 OK\r\nContent-Encoding: ${coding.replace("raw ", "")}\r\nConnection: ${connection}\r\n${field}\r\n`;
     return { head: Buffer.from(head), framed, terminator };
   };
 
@@ -1189,11 +1240,18 @@ describe("a compressed stream that is unfinished when the body ends", () => {
       });
     });
 
-    it.each(["Content-Length", "chunked"] as const)("%s: a reset after the message changes nothing", async framing => {
-      const { head, framed, terminator } = frame(coding, framing, flushed(zeros));
-      const { response, wire } = await request("http", Buffer.concat([head, framed, Buffer.from(terminator)]));
+    it.each([
+      ["Content-Length", "close"],
+      ["Content-Length", "keep-alive"],
+      ["chunked", "close"],
+      ["chunked", "keep-alive"],
+    ] as const)("%s, %s: a reset after the message changes nothing", async (framing, connection) => {
+      const { head, framed, terminator } = frame(coding, framing, flushed(zeros), connection);
+      const message = Buffer.concat([head, framed, Buffer.from(terminator)]);
+      const { response, wire, wireClosed } = await request("http", message);
+      if (connection === "keep-alive") expect(wire.readyState).toBe("open");
       wire.resetAndDestroy();
-      await once(wire, "close");
+      await wireClosed;
       const chunks = Array.fromAsync(response.body!).then(chunks => Buffer.concat(chunks));
       expect(await outcome(chunks, zeros)).toBe("ok");
     });
@@ -1284,6 +1342,31 @@ describe("a compressed stream that is unfinished when the body ends", () => {
     expect(await outcome(response.bytes(), small)).toBe(isWindows ? "ok" : "ECONNRESET");
   });
 
+  // Winsock takes a send() of any size whole, so there the request is sent.
+  it.skipIf(isWindows).each(["close_notify", "FIN"])(
+    "rejects if a %s comes before a CONNECT tunnel has sent the request body",
+    async kind => {
+      const { head, framed } = frame("gzip", "close", codings.gzip.flushed(small));
+      const key = `/${requests++}`;
+      const accepted = new Promise<Connection>(resolve => waiting.set(key, resolve));
+      const { url, proxy } = targets["CONNECT tunnel"];
+      const body = new Uint8Array(64 * 1024 * 1024);
+      const pending = fetch(url + key, { method: "POST", body, proxy, tls: { ca: tls.cert } });
+      const { origin, wire } = await accepted;
+      wire.unpipe().pause();
+      origin.write(Buffer.concat([head, framed]));
+      const reader = (await pending).body!.getReader();
+      for (let missing = small.length; missing > 0;) missing -= (await reader.read()).value!.length;
+      (kind === "FIN" ? wire : origin).end();
+      expect(
+        await reader.read().then(
+          () => "ok",
+          error => error.code,
+        ),
+      ).toBe("ECONNRESET");
+    },
+  );
+
   it("rejects if a reset comes right behind more than the reader takes at once", async () => {
     const more = codings.gzip.flushed(zeros);
     // The second member starts early, so the stream is unfinished even where a reset discards unread bytes.
@@ -1345,8 +1428,8 @@ describe("Content-Encoding: deflate, zlib-wrapped or raw", () => {
   };
   const rawStartingWith = (first: number, len: number) =>
     Buffer.concat([stored(first, plain.subarray(0, len)), stored(0x01, plain.subarray(len))]);
-  // A 32K-window zlib stream whose header declares a 512-byte window. Its matches reach back 4096 bytes.
-  const noise = Buffer.from(Array.from({ length: 4096 }, (_, i) => (i * 2654435761) >>> 24));
+  // A 32K-window zlib stream whose header declares a 512-byte window. Its matches reach back 600 bytes.
+  const noise = Buffer.from(Array.from({ length: 600 }, (_, i) => Number(Bun.hash.crc32(`${i}`)) & 255));
   const lyingWindow = deflateSync(Buffer.concat([noise, noise]));
   lyingWindow.set([0x18, 0x19]);
   // One body that is valid as a zlib stream and as raw deflate, with different content. As zlib: the header
@@ -1361,20 +1444,34 @@ describe("Content-Encoding: deflate, zlib-wrapped or raw", () => {
     Buffer.from(Bun.hash.adler32(zlibReading).toString(16).padStart(8, "0"), "hex"),
   ]);
 
+  // zlib never writes a 256-byte window header, so wrap this stream by hand: 08 1d, the data, the Adler-32.
+  // A deflater with a 512-byte window keeps every distance at 250 or less.
+  const wb8 = Buffer.concat([
+    Buffer.from([0x08, 0x1d]),
+    deflateRawSync(plain, { windowBits: 9 }),
+    deflateSync(plain).subarray(-4),
+  ]);
+
+  // syncFlushFirst, raw88 and raw78 each fail exactly one part of the zlib header check.
   const decodes: Record<string, Buffer> = {
     raw: deflateRawSync(plain),
-    raw78: rawStartingWith(0x78, 1000), // 78 e8: the first byte of a zlib stream, but not a zlib header
+    // 00 00: the empty stored block a flush writes before any data. A multiple of 31, but the method is 0.
+    syncFlushFirst: Buffer.concat([stored(0x00, Buffer.alloc(0)), deflateRawSync(plain)]),
+    raw88: rawStartingWith(0x88, 796), // 88 1c: method 8 and a multiple of 31, but the window size is not valid
+    raw78: rawStartingWith(0x78, 1000), // 78 e8: method 8 and a 32K window, but not a multiple of 31
+    wb8,
     wb9: deflateSync(plain, { windowBits: 9 }),
     wb15: deflateSync(plain),
+    lyingWindow,
     twoReadings, // fetch() must return the zlib reading
     // Only gzip has members. Behind the others, one is stray bytes like any.
     rawThenMember: Buffer.concat([deflateRawSync(plain), gzipSync("more")]),
     wb15ThenMember: Buffer.concat([deflateSync(plain), gzipSync("more")]),
     oneByte: Buffer.from([0x78]), // the body ends while the decoder waits for the second header byte
   };
+  // Node or curl accept each of these bodies: https://github.com/oven-sh/bun/issues/44428
   const fails: Record<string, Buffer> = {
     rawPassing1950: rawStartingWith(0x78, 769), // 78 01: raw deflate that starts with a valid zlib header
-    lyingWindow,
     oneInvalidByte: Buffer.from([0x07]), // the reserved block type
   };
 
@@ -1439,7 +1536,7 @@ describe("Content-Encoding: deflate, zlib-wrapped or raw", () => {
     plain: plain.toString("base64"),
     bodies: base64({ ...decodes, ...fails }),
     // The content that fetch() must return, for a body that does not hold `plain`.
-    decoded: base64({ twoReadings: zlibReading, oneByte: Buffer.alloc(0) }),
+    decoded: base64({ lyingWindow: Buffer.concat([noise, noise]), twoReadings: zlibReading, oneByte: Buffer.alloc(0) }),
   });
   // One word per split (0, 1, 2) in each framing.
   const everyCell = (result: string) => {
@@ -1447,36 +1544,53 @@ describe("Content-Encoding: deflate, zlib-wrapped or raw", () => {
     return { length: row, chunked: row, close: row };
   };
 
-  it.concurrent.each(["0", "1"])(
-    "the read boundary and the framing do not change the result (BUN_FEATURE_FLAG_NO_LIBDEFLATE=%s)",
-    async noLibdeflate => {
-      // node:zlib reads `twoReadings` both ways.
-      expect(inflateSync(twoReadings)).toEqual(zlibReading);
-      expect(inflateRawSync(twoReadings)).not.toEqual(zlibReading);
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "-e", fixture, input],
-        env: { ...bunEnv, BUN_FEATURE_FLAG_NO_LIBDEFLATE: noLibdeflate },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      let results: unknown = stdout;
-      try {
-        results = JSON.parse(stdout);
-      } catch {}
-      expect({
-        results,
-        errorLines: stderr.split("\n").filter(line => line.includes("Decompression error")).length,
-        exitCode,
-      }).toEqual({
-        results: {
-          ...Object.fromEntries(Object.keys(decodes).map(body => [body, everyCell("ok")])),
-          ...Object.fromEntries(Object.keys(fails).map(body => [body, everyCell("ZlibError")])),
-        },
-        // Only a body that fails prints an error: one line for each of its nine cells.
-        errorLines: Object.keys(fails).length * 9,
-        exitCode: 0,
-      });
-    },
-  );
+  it.concurrent("the read boundary and the framing do not change the result", async () => {
+    // node:zlib reads `twoReadings` both ways.
+    expect(inflateSync(twoReadings)).toEqual(zlibReading);
+    expect(inflateRawSync(twoReadings)).not.toEqual(zlibReading);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", fixture, input],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    let results: unknown = stdout;
+    try {
+      results = JSON.parse(stdout);
+    } catch {}
+    expect({
+      results,
+      errorLines: stderr.split("\n").filter(line => line.includes("Decompression error")).length,
+      exitCode,
+    }).toEqual({
+      results: {
+        ...Object.fromEntries(Object.keys(decodes).map(body => [body, everyCell("ok")])),
+        ...Object.fromEntries(Object.keys(fails).map(body => [body, everyCell("ZlibError")])),
+      },
+      // Only a body that fails prints an error: one line for each of its nine cells.
+      errorLines: Object.keys(fails).length * 9,
+      exitCode: 0,
+    });
+  });
+});
+
+it.each([
+  ["gzip", gzipSync],
+  ["br", (it: Buffer) => brotliCompressSync(it, { params: { 1: 2 } })],
+  ["zstd", zstdCompressSync],
+] as const)("a long %s body whose start is unlike the rest", async (coding, compress) => {
+  const [noise, zeros] = [crypto.getRandomValues(Buffer.alloc(1 << 20)), Buffer.alloc(4 << 20)];
+  for (const parts of [
+    [noise, zeros],
+    [zeros, noise],
+  ]) {
+    const body = Buffer.concat(parts);
+    const compressed = compress(body);
+    using server = Bun.serve({
+      port: 0,
+      fetch: () => new Response(compressed, { headers: { "Content-Encoding": coding } }),
+    });
+    expect(body.equals(await (await fetch(server.url)).bytes())).toBe(true);
+  }
 });

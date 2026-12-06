@@ -522,9 +522,9 @@ impl DevServer {
         let _graph_lock = self.graph_safety_lock.guard();
         for (path, flags) in entry_points.set.iter() {
             let message = bun_ast_jsc::msg_from_js(self.global(), path.to_vec(), error)?;
-            let mut log = Log::init();
-            log.errors = 1;
-            log.msgs.push(message);
+            let log = Log::init();
+            log.errors.set(1);
+            log.add_msg(message);
             if flags.contains(entry_point_list::Flags::CLIENT) {
                 self.graphs.insert_failure::<{ bake::Side::Client }>(
                     incremental_graph::InsertFailureKey::AbsPath(path, bake::Graph::Client),

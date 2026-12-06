@@ -1,0 +1,34 @@
+--- a/tccdbg.c
++++ b/tccdbg.c
+@@ -1132,7 +1132,8 @@
+         n_debug_forw_hash_global = 0;
+         n_debug_forw_hash_local = 0;
+ 
+-        getcwd(buf, sizeof(buf));
++        if (!getcwd(buf, sizeof(buf)))
++            strcpy(buf, ".");
+ #ifdef _WIN32
+         normalize_slashes(buf);
+ #endif
+@@ -2538,7 +2539,8 @@
+ 	    cstr_printf (&cstr, "%s", file->true_filename);
+ 	}
+ 	else {
+-	    getcwd (wd, sizeof(wd));
++	    if (!getcwd(wd, sizeof(wd)))
++	        strcpy(wd, ".");
+ 	    tcov_data.last_file_name = tcov_section->data_offset + strlen(wd) + 1;
+ 	    cstr_printf (&cstr, "%s/%s", wd, file->true_filename);
+ 	}
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -1742,7 +1742,8 @@
+     if (filename[0] == '/')
+         cstr_printf (&cstr, "%s.tcov", filename);
+     else {
+-        getcwd (wd, sizeof(wd));
++        if (!getcwd(wd, sizeof(wd)))
++            strcpy(wd, ".");
+         cstr_printf (&cstr, "%s/%s.tcov", wd, filename);
+     }
+     ptr = section_ptr_add(tcov_section, cstr.size + 1);

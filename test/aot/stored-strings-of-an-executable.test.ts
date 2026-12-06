@@ -3,6 +3,7 @@ import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { findImage, imageHeader } from "./cli/compiled-image";
+import "./harness/real-executables";
 import { run } from "./harness/run";
 import { test } from "./supported";
 

@@ -389,24 +389,6 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
         }
     }
 
-    pub(crate) fn count<B>(&self, buf: &[u8], builder: &mut B)
-    where
-        B: StringBuilderLike,
-    {
-        match self.tag {
-            Tag::Npm => self.npm().count(buf, builder),
-            Tag::LocalTarball => builder.count(self.local_tarball().slice(buf)),
-            Tag::Folder => builder.count(self.folder().slice(buf)),
-            Tag::RemoteTarball => builder.count(self.remote_tarball().slice(buf)),
-            Tag::Workspace => builder.count(self.workspace().slice(buf)),
-            Tag::Symlink => builder.count(self.symlink().slice(buf)),
-            Tag::SingleFileModule => builder.count(self.single_file_module().slice(buf)),
-            Tag::Git => self.git().count(buf, builder),
-            Tag::Github => self.github().count(buf, builder),
-            _ => {}
-        }
-    }
-
     /// Named `clone_into` (not `clone`) to avoid shadowing `Clone::clone` now
     /// that `ResolutionType: Clone + Copy`.
     pub(crate) fn clone_into<B>(&self, buf: &[u8], builder: &mut B) -> Self
@@ -541,7 +523,7 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
     }
 }
 
-// Local alias for the `bun_semver::StringBuilder` trait (`count` + `append<T>`),
+// Local alias for the `bun_semver::StringBuilder` trait (`append<T>`),
 // kept so dependents that named `resolution::StringBuilderLike` still resolve.
 pub use bun_semver::StringBuilder as StringBuilderLike;
 

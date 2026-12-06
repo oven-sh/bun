@@ -28,7 +28,7 @@ impl Default for ObjectURLRegistry {
     }
 }
 
-/// Holds no VM-affine state: `blob.global_this` is null and `blob.name` is a
+/// Holds no VM-affine state: `blob.global_this` is `None` and `blob.name` is a
 /// shared impl (pre-hashed, never atomized in place), so dupes may clone it
 /// into any VM.
 pub(crate) struct Entry {
@@ -42,8 +42,8 @@ const _: fn() = || {
 
 impl Entry {
     pub(crate) fn init(blob: &Blob) -> Box<Entry> {
-        let blob = blob.dupe_with_content_type(true);
-        blob.global_this.set(core::ptr::null());
+        let blob = blob.dupe();
+        blob.global_this.set(None);
         blob.name.with_mut(|name| name.make_thread_shareable());
         Box::new(Entry { blob })
     }
@@ -71,8 +71,8 @@ impl ObjectURLRegistry {
         let uuid = uuid_from_pathname(pathname)?;
         let map = self.map.lock();
         let entry = map.get(&uuid.bytes)?;
-        let blob = entry.blob.dupe_with_content_type(true);
-        blob.global_this.set(global_object);
+        let blob = entry.blob.dupe();
+        blob.set_global_this(global_object);
         Some(blob)
     }
 

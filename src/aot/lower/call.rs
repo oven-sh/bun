@@ -199,6 +199,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             false => self.file.find_callee_by_signature(call),
         };
         let mut callee = self.lower_callee(site.callee, exit, expected);
+        if let Some((_, MemberKey::PrivateName(_))) = hir.member_key(inner) {
+            callee.function = self.emit_test_of_decorated_method(inner, callee.function);
+        }
         callee.function = self.leave_chain_if_nullish(site, callee.function, exit);
         let arguments = self.lower_arguments(site.args);
         self.emit_call_of_named(call, site, named, callee, arguments, evaluation.tail)
@@ -236,6 +239,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         {
             return None;
         }
+        let fixed = self.file.inputs.fixed_builtins;
+        fixed.note(BuiltinId::FunctionPrototypeCall);
         let function = self.lower_expression(obj);
         let mut values: SmallVec<[ValueId; 4]> = arguments
             .iter()
@@ -306,9 +311,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.claim_call_result(call, value)
             }
             Tail::Yes { casts } => {
-                let position = self.file.find_position_of_returned_call(call);
                 let cast = TailCast {
-                    positions: std::slice::from_ref(&position),
+                    position: self.file.find_position_of_returned_call(call),
                     outer: casts,
                     breaks_no_int32_promise: self.enters_int32_promise_behind_return(casts)
                         && self.file.breaks_no_int32_promise(call),
@@ -491,7 +495,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let mut cast_positions: SmallVec<[DeclaredType; 4]> = SmallVec::new();
                 let mut next = casts;
                 while let Some(cast) = next {
-                    cast_positions.extend_from_slice(cast.positions);
+                    cast_positions.push(cast.position);
                     next = cast.outer;
                 }
                 let owes_no_proof = casts.is_some_and(|cast| cast.breaks_no_int32_promise);
@@ -506,7 +510,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             |position: &DeclaredType| position.flags.contains(PositionFlags::IS_INT32_PROMISE);
         let mut next = casts;
         while let Some(cast) = next {
-            if cast.positions.iter().any(is_promise) {
+            if is_promise(&cast.position) {
                 return true;
             }
             next = cast.outer;
@@ -564,9 +568,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.claim_call_result(call, value)
             }
             Tail::Yes { casts } => {
-                let position = self.file.find_position_of_returned_call(call);
                 let cast = TailCast {
-                    positions: std::slice::from_ref(&position),
+                    position: self.file.find_position_of_returned_call(call),
                     outer: casts,
                     breaks_no_int32_promise: self.enters_int32_promise_behind_return(casts)
                         && self.file.breaks_no_int32_promise(call),

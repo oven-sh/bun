@@ -1,6 +1,6 @@
 use crate::{JSArrayIterator, JSGlobalObject, JSValue, JsResult};
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque FFI handle for `JSC::JSArray`. Always used behind a reference/pointer.
     pub struct JSArray;
 }

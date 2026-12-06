@@ -3,6 +3,7 @@ use crate::string::immutable::{
 };
 use crate::vec::BorrowedBuf;
 use bun_alloc::AllocError;
+use core::mem::MaybeUninit;
 
 use crate::string::immutable::CodePoint; // i32
 use bun_simdutf_sys::simdutf::{self, WithUtf8Len, WithUtf16Len};
@@ -424,21 +425,23 @@ pub fn utf8_codepoint_with_fffd(bytes: &[u8]) -> UTF16Replacement {
 // `immutable.rs` keeps resolving.
 pub use crate::strings_impl::copy_latin1_into_utf8_stop_on_non_ascii;
 
-pub fn copy_cp1252_into_utf16(buf_: &mut [u16], latin1_: &[u8]) -> EncodeIntoResult {
+pub fn copy_cp1252_into_utf16(buf_: &mut [MaybeUninit<u16>], latin1_: &[u8]) -> EncodeIntoResult {
     let buf_total = buf_.len();
     let latin1_total = latin1_.len();
-    let mut buf: &mut [u16] = buf_;
+    let mut buf = buf_;
     let mut latin1: &[u8] = latin1_;
     while !buf.is_empty() && !latin1.is_empty() {
         let to_write = first_non_ascii(latin1)
             .map(|v| v as usize)
             .unwrap_or_else(|| latin1.len().min(buf.len()));
-        copy_u8_into_u16(buf, &latin1[..to_write]);
+        write_u8_as_u16(buf, &latin1[..to_write]);
 
         latin1 = &latin1[to_write..];
         buf = &mut buf[to_write..];
         if !latin1.is_empty() && buf.len() >= 1 {
-            buf[0] = cp1252_to_codepoint_bytes_assume_not_ascii16(u32::from(latin1[0]));
+            buf[0].write(cp1252_to_codepoint_bytes_assume_not_ascii16(u32::from(
+                latin1[0],
+            )));
             latin1 = &latin1[1..];
             buf = &mut buf[1..];
         }
@@ -479,12 +482,20 @@ pub fn copy_u8_into_u16(output_: &mut [u16], input_: &[u8]) {
     }
 }
 
+/// [`copy_u8_into_u16`] for memory that can be uninitialized.
+fn write_u8_as_u16(output: &mut [MaybeUninit<u16>], input: &[u8]) {
+    debug_assert!(input.len() <= output.len());
+    for i in 0..input.len().min(output.len()) {
+        output[i].write(u16::from(input[i]));
+    }
+}
+
 #[inline]
 pub fn copy_u16_into_u8(output: &mut [u8], input: &[u16]) {
     debug_assert!(input.len() <= output.len());
     let count = input.len().min(output.len());
 
-    bun_highway::copy_u16_to_u8(&input[..count], output);
+    bun_highway::copy_u16_to_u8(&input[..count], BorrowedBuf::from(output).unfilled());
 }
 
 pub fn copy_latin1_into_ascii(dest: &mut [u8], src: &[u8]) {
@@ -607,33 +618,6 @@ impl BOM {
             }
         }
     }
-
-    /// This is required for the fs `use_shared_buffer` flag. we cannot free that pointer.
-    /// The returned slice will always point to the base of the input.
-    ///
-    /// Requires an arraylist in case it must be grown.
-    pub fn remove_and_convert_to_utf8_without_dealloc<'a>(self, list: &'a mut Vec<u8>) -> &'a [u8] {
-        match self {
-            BOM::Utf8 => {
-                let n = Self::UTF8_BYTES.len();
-                let len = list.len();
-                list.copy_within(n.., 0);
-                &list[..len - n]
-            }
-            BOM::Utf16Le => {
-                // See `remove_and_convert_to_utf8_and_free` — `&list[2..]` has no
-                // u16-alignment guarantee, so use the byte-level transcode helper.
-                let out = crate::strings_impl::to_utf8_alloc_from_le_bytes(
-                    &list[Self::UTF16_LE_BYTES.len()..],
-                );
-                list.clear();
-                list.extend_from_slice(&out);
-                // Return the list slice (not `out`, the new alloc) to honor the
-                // "always points to the base of the input" doc comment.
-                &list[..]
-            }
-        }
-    }
 }
 
 // https://github.com/WebKit/WebKit/blob/443e796d1538654c34f2690e39600c70c8052b63/Source/WebCore/PAL/pal/text/TextCodecUTF8.cpp#L69
@@ -657,13 +641,93 @@ pub enum ToUTF16Error {
 
 crate::oom_from_alloc!(ToUTF16Error);
 
-pub fn to_utf16_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH: bool>(
+/// UTF-8 text in the narrowest form a JS string can hold it in.
+pub enum DecodedUtf8 {
+    /// The input is its own Latin-1 form.
+    Ascii,
+    Latin1(Vec<u8>),
+    Utf16(Vec<u16>),
+}
+
+/// `None` unless `bytes` is valid UTF-8 without a code point above U+00FF, and there is memory for the result.
+#[inline(always)]
+pub(super) fn utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<Vec<u8>> {
+    debug_assert!(bytes[..first_non_ascii_idx].is_ascii());
+    match bytes.get(first_non_ascii_idx) {
+        // `None` if the caller has cut the lead byte off.
+        None | Some(0xC2 | 0xC3) => non_ascii_utf8_to_latin1(bytes, first_non_ascii_idx),
+        Some(_) => None,
+    }
+}
+
+#[inline(never)]
+fn non_ascii_utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<Vec<u8>> {
+    const FIRST_LEAD_BYTE_ABOVE_LATIN1: u8 = 0xC4;
+    /// Up to here a loop is faster than the calls of simdutf.
+    const MAX_SHORT: usize = 64;
+    let fits =
+        |chunk: &[u8]| chunk.iter().fold(0u8, |a, &b| a.max(b)) < FIRST_LEAD_BYTE_ABOVE_LATIN1;
+    let (ascii, rest) = bytes.split_at(first_non_ascii_idx);
+    if !rest.chunks(256).all(fits) {
+        return None;
+    }
+    let mut out = Vec::new();
+    if rest.len() <= MAX_SHORT {
+        let mut decoded = [0u8; MAX_SHORT];
+        let mut len = 0;
+        let mut at = 0;
+        while at < rest.len() {
+            if let Some(word) = rest[at..].first_chunk::<8>()
+                && u64::from_ne_bytes(*word) & 0x8080_8080_8080_8080 == 0
+            {
+                decoded[len..len + 8].copy_from_slice(word);
+                at += 8;
+                len += 8;
+                continue;
+            }
+            let byte = rest[at];
+            at += 1;
+            decoded[len] = if byte < 0x80 {
+                byte
+            } else {
+                let next = rest.get(at).copied().unwrap_or(0);
+                if byte < 0xC2 || next & 0xC0 != 0x80 {
+                    return None;
+                }
+                at += 1;
+                (byte << 6) | (next & 0x3F)
+            };
+            len += 1;
+        }
+        out.try_reserve_exact(ascii.len() + len).ok()?;
+        out.extend_from_slice(ascii);
+        out.extend_from_slice(&decoded[..len]);
+        return Some(out);
+    }
+    let input = WithUtf16Len::utf8(rest);
+    out.try_reserve_exact(ascii.len() + input.utf16_len())
+        .ok()?;
+    out.extend_from_slice(ascii);
+    crate::vec::append_with(&mut out, usize::MAX, |out| {
+        simdutf::convert::utf8::to::latin1_with_errors(input, out)
+    })
+    .is_successful()
+    .then_some(out)
+}
+
+pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH: bool>(
     bytes: &[u8],
-) -> Result<Option<(Vec<u16>, [u8; 3], u8)>, ToUTF16Error> {
-    let Some(first_non_ascii_idx) = first_non_ascii(bytes) else {
-        return Ok(None);
+) -> Result<(DecodedUtf8, [u8; 3], u8), ToUTF16Error> {
+    let Some(first_non_ascii_idx) = super::first_non_ascii_usize(bytes) else {
+        return Ok((DecodedUtf8::Ascii, [0; 3], 0));
     };
-    let first_non_ascii_idx = first_non_ascii_idx as usize;
+    let (whole, buffered, buffered_len) = match bytes {
+        [whole @ .., lead @ (0xC2 | 0xC3)] if !FLUSH => (whole, [*lead, 0, 0], 1),
+        _ => (bytes, [0; 3], 0),
+    };
+    if let Some(latin1) = utf8_to_latin1(whole, first_non_ascii_idx) {
+        return Ok((DecodedUtf8::Latin1(latin1), buffered, buffered_len));
+    }
 
     let mut output: Vec<u16> = if crate::FeatureFlags::USE_SIMDUTF {
         'output: {
@@ -687,7 +751,7 @@ pub fn to_utf16_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH: b
                     bytes.len(),
                     out_length
                 );
-                return Ok(Some((out, [0; 3], 0)));
+                return Ok((DecodedUtf8::Utf16(out), [0; 3], 0));
             }
 
             // SAFETY: simdutf converts sequentially and the first error is at or
@@ -747,11 +811,11 @@ pub fn to_utf16_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH: b
                     3 => [remaining[0], remaining[1], remaining[2]],
                     _ => unreachable!(),
                 };
-                return Ok(Some((
-                    output,
+                return Ok((
+                    DecodedUtf8::Utf16(output),
                     buffered,
                     u8::try_from(remaining.len()).expect("int cast"),
-                )));
+                ));
             }
         }
 
@@ -780,7 +844,7 @@ pub fn to_utf16_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH: b
         bytes.len(),
         output.len()
     );
-    Ok(Some((output, [0; 3], 0)))
+    Ok((DecodedUtf8::Utf16(output), [0; 3], 0))
 }
 
 #[inline]

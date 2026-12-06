@@ -315,10 +315,26 @@ retry = 3
   expect(exitCode).toBe(0);
 });
 
+// The time limit that ends the first attempt is the one of the last attempt too, which a busy machine can run past.
+async function runWithTimeLimit(cwd: string, args: string[]) {
+  for (let limit = 250; ; limit *= 4) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", ...args],
+      env: { ...bunEnv, LIMIT: String(limit) },
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    if (!stderr.includes("timed out") || limit === 4000) return { stdout, stderr, exitCode };
+  }
+}
+
 test("leftover work from an earlier attempt doesn't end or fail the retry", async () => {
   using dir = tempDir("retry-stale", {
     "stale.test.ts": `
       import { test, expect } from "bun:test";
+      const timeout = Number(process.env.LIMIT);
       const turn = () => new Promise(resolve => setImmediate(resolve));
       const turns = async () => { for (let i = 0; i < 5; i++) await turn(); };
       const attempts = {};
@@ -337,7 +353,7 @@ test("leftover work from an earlier attempt doesn't end or fail the retry", asyn
         if (!secondAttempt("fulfilled late")) return fulfilledLate.promise;
         fulfilledLate.resolve();
         await failAtTheEnd("fulfilled late");
-      }, { retry: 1, timeout: 500 });
+      }, { retry: 1, timeout });
 
       const rejectedLate = Promise.withResolvers();
       test("times out, then its promise is rejected", async () => {
@@ -345,7 +361,7 @@ test("leftover work from an earlier attempt doesn't end or fail the retry", asyn
         rejectedLate.reject(new Error("rejected late: the first attempt"));
         await turns();
         console.log("rejected late: the second attempt ran to its end");
-      }, { retry: 1, timeout: 500 });
+      }, { retry: 1, timeout });
 
       test("done(error), then throws", async done => {
         if (!secondAttempt("done")) {
@@ -361,7 +377,7 @@ test("leftover work from an earlier attempt doesn't end or fail the retry", asyn
         if (!secondAttempt("late done")) return void (lateDone = done);
         lateDone();
         failAtTheEnd("late done").catch(done);
-      }, { retry: 1, timeout: 500 });
+      }, { retry: 1, timeout });
 
       test("a rejection nobody handles, and the end of the test", async () => {
         if (!secondAttempt("floating")) return void Promise.reject(new Error("floating: the first attempt"));
@@ -372,15 +388,7 @@ test("leftover work from an earlier attempt doesn't end or fail the retry", asyn
     `,
   });
 
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", "stale.test.ts"],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const { stdout, stderr, exitCode } = await runWithTimeLimit(String(dir), ["stale.test.ts"]);
 
   expect(stdout.split("\n").filter(line => line.includes("ran to its end"))).toEqual([
     "fulfilled late: the second attempt ran to its end",
@@ -410,31 +418,30 @@ test("a first attempt that throws after its time limit doesn't fail the run", as
   using dir = tempDir("retry-throws-after-timeout", {
     "late.test.ts": `
       import { afterEach, beforeEach, test } from "bun:test";
+      const timeout = Number(process.env.LIMIT);
       const turn = () => new Promise(resolve => setImmediate(resolve));
       const late = { test: Promise.withResolvers(), hook: Promise.withResolvers() };
       let attempt = 0;
+      let calls = 0;
 
       beforeEach(async () => {
         if (++attempt === 1) await late.hook.promise;
-      }, 250);
+      }, timeout);
 
       test("retried", async () => {
-        if (attempt === 2) await late.test.promise;
+        if (++calls === 1) await late.test.promise;
         late.hook.reject(new Error("thrown late by the hook"));
         late.test.reject(new Error("thrown late by the test"));
         for (let i = 0; i < 5; i++) await turn();
         console.log("attempt", attempt, "ran to its end");
-      }, { retry: 2, timeout: 250 });
+      }, { retry: 2, timeout });
     `,
   });
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", "late.test.ts", "--reporter=junit", "--reporter-outfile=junit.xml"],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const { stdout, stderr, exitCode } = await runWithTimeLimit(String(dir), [
+    "late.test.ts",
+    "--reporter=junit",
+    "--reporter-outfile=junit.xml",
+  ]);
   expect(stderr).not.toContain("thrown late");
   expect(stderr).toContain("(pass) retried (attempt 3)");
   expect(stdout).toContain("attempt 3 ran to its end\n");

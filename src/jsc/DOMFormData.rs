@@ -3,7 +3,7 @@ use core::ffi::c_void;
 use crate::{JSGlobalObject, JSValue, JsResult, WrapperGuard};
 use bun_core::EncodedSlice;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque FFI handle to WebCore::DOMFormData (C++ side).
     pub struct DOMFormData;
 }

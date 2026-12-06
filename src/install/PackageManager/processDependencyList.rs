@@ -66,11 +66,6 @@ impl<'a> ResolverContext for GitResolver<'a> {
         true
     }
 
-    fn count(&mut self, builder: &mut StringBuilder<'_>, _json: &Expr) {
-        builder.count(self.resolved);
-        builder.count(self.locked_repo.as_deref().unwrap_or_default());
-    }
-
     fn resolve(
         &mut self,
         builder: &mut StringBuilder<'_>,
@@ -111,10 +106,6 @@ struct TarballResolver<'a> {
 impl<'a> ResolverContext for TarballResolver<'a> {
     fn check_bundled_dependencies(&self) -> bool {
         true
-    }
-
-    fn count(&mut self, builder: &mut StringBuilder<'_>, _json: &Expr) {
-        builder.count(self.url);
     }
 
     fn resolve(
@@ -184,7 +175,7 @@ impl PackageManager {
             }
             if existing.resolution.tag.is_tarball() && existing.meta.integrity.tag.is_supported() {
                 let name = self.lockfile.str(&existing.name).to_vec();
-                self.log_mut().add_warning_fmt(
+                self.log.add_warning_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
@@ -293,7 +284,7 @@ impl PackageManager {
                 Ok(json) => json,
                 Err(err) => {
                     if row.behavior.is_required() {
-                        self.log_mut().add_error_fmt(
+                        self.log.add_error_fmt(
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
@@ -385,7 +376,7 @@ impl PackageManager {
             sliced.slice,
             VersionTag::infer(sliced.slice),
             &sliced,
-            Some(self.log_mut()),
+            Some(self.log),
             None,
         )
         .unwrap_or_default();
@@ -438,11 +429,6 @@ impl PackageManager {
                     // package.json doesn't exist, no dependencies to worry about but we need to decide on a name for the dependency
                     {
                         let mut builder = self.lockfile.string_builder();
-
-                        builder.count(&fallback_name);
-                        resolver.count(&mut builder, &Expr::default());
-
-                        bun_core::handle_oom(builder.allocate());
 
                         let name = builder.append::<ExternalString>(&fallback_name);
                         pkg.name = name.value;
@@ -519,7 +505,7 @@ impl PackageManager {
             let parsed = listed.package.parse(
                 &mut listed.lockfile,
                 self,
-                &mut bun_ast::Log::init(),
+                &bun_ast::Log::init(),
                 &source,
                 &mut OnlyDependencies,
                 Features::NPM,
@@ -674,7 +660,7 @@ impl PackageManager {
     pub(crate) fn is_ready_for_peers(&self) -> bool {
         self.has_peers_to_process()
             // An error ends the install, so the peers are not worth their requests.
-            && !self.log_mut().has_errors()
+            && !self.log.has_errors()
     }
 
     /// Queues the deferred peers for `drain_dependency_list`, in `peer_batch_order`. The first

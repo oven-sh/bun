@@ -100,6 +100,7 @@ export function loadAndResolvePluginsForServe(
         i === plugins.length - 1,
         false,
         isDevServer,
+        runSetupFn,
       ] satisfies Parameters<typeof runSetupFunction>);
     }
     if (onstart_promises_array !== undefined) {
@@ -186,16 +187,23 @@ export function runOnEndCallbacks(
  * Dev server `onStart()` callbacks are retained for the native bundle preparation barrier.
  * Other `onStart()` callbacks are invoked here and their promises appended to the `promises` array parameter.
  * The `promises` parameter remains undefined if no `onStart()` callbacks are defined.
+ * It is a promise if the plugin before has not finished: then `setup` runs once it has.
  */
 export function runSetupFunction(
   this: $Node.BundlerPlugin,
   setup: $Node.BundlerPlugin.Setup,
   config: $Node.BundlerPlugin.Config,
-  promises: Promise<unknown>[] | undefined,
+  promises: Promise<Promise<unknown>[] | undefined> | Promise<unknown>[] | undefined,
   is_last: boolean,
   isBake: boolean,
-  isDevServer: boolean = false,
+  isDevServer: boolean,
+  runSetupFn: AnyFunction,
 ): Promise<Promise<unknown>[] | undefined> | Promise<unknown>[] | undefined {
+  if ($isPromise<Promise<unknown>[] | undefined>(promises)) {
+    return promises.$then(promises =>
+      runSetupFn.$call(this, setup, config, promises, is_last, isBake, isDevServer, runSetupFn),
+    );
+  }
   type OnLoadCallback = $Node.BundlerPlugin.OnLoadCallback;
   type OnResolveCallback = $Node.BundlerPlugin.OnResolveCallback;
   this.promises = promises;
@@ -232,7 +240,9 @@ export function runSetupFunction(
       }
     } else {
       if (!callback || !$isCallable(callback)) {
-        throw new TypeError("lmao callback must be a function");
+        throw new TypeError(
+          `${map === onLoadPlugins ? "onLoad" : "onResolve"}() expects a callback function as its second argument`,
+        );
       }
     }
 
@@ -255,7 +265,7 @@ export function runSetupFunction(
     }
 
     if (!/^([/$a-zA-Z0-9_\\-]+)$/.test(namespace)) {
-      throw new TypeError("namespace can only contain $a-zA-Z0-9_\\-");
+      throw new TypeError('namespace can only contain letters, digits, "/", "$", "_" and "-"');
     }
 
     var callbacks = map.$get(namespace);
@@ -543,7 +553,9 @@ export function runOnResolvePlugins(
           }
 
           if (userNamespace && userNamespace !== "file" && (!onLoad || !onLoad.$has(userNamespace))) {
-            throw new TypeError(`Expected onLoad plugin for namespace ${userNamespace} to exist`);
+            throw new TypeError(
+              `onResolve() returned the namespace "${userNamespace}", but no onLoad() callback handles that namespace`,
+            );
           }
         }
         this.onResolveAsync(internalID, path, userNamespace, external);
@@ -643,7 +655,7 @@ export function runOnLoadPlugins(
 
         const chosenLoader = LOADERS_MAP[loader];
         if (chosenLoader === undefined) {
-          throw new TypeError(`Loader ${loader} is not supported.`);
+          throw new TypeError(`onLoad() returned the loader "${loader}", which is not supported`);
         }
 
         const { watchFiles, watchDirs } = result;

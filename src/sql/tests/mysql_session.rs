@@ -9,8 +9,8 @@ use bun_sql::mysql::session::{
 };
 use bun_sql::shared::SSLMode;
 
-#[unsafe(no_mangle)]
-extern "Rust" fn __bun_crash_handler_out_of_memory() -> ! {
+#[bun_core::define_linked(bun_alloc)]
+fn __bun_crash_handler_out_of_memory() -> ! {
     panic!("out of memory");
 }
 
@@ -27,8 +27,10 @@ macro_rules! returns {
 returns! {
     0: ERR_clear_error ERR_load_BIO_strings SSL_load_error_strings CRYPTO_library_init
         OpenSSL_add_all_algorithms RSA_free;
-    1: SSL_library_init EVP_sha1 EVP_sha256 EVP_Digest EVP_DigestInit EVP_DigestUpdate EVP_DigestFinal
+    1: SSL_library_init EVP_Digest EVP_DigestInit EVP_DigestUpdate EVP_DigestFinal
         EVP_MD_CTX_cleanup BIO_new_mem_buf BIO_free PEM_read_bio_RSA_PUBKEY;
+    // An `&EVP_MD` is pointer-aligned.
+    8: EVP_sha1 EVP_sha256;
     256: RSA_size;
     0xffff_ffff: JSC__parseIndex;
 }
@@ -43,7 +45,7 @@ macro_rules! not_called_by_tests {
 }
 
 not_called_by_tests! {
-    ERR_get_error ERR_error_string ERR_load_ERR_strings ERR_load_crypto_strings
+    ERR_get_error ERR_error_string_n ERR_load_ERR_strings ERR_load_crypto_strings
     mi_malloc mi_realloc mi_free mi_usable_size
 }
 
@@ -262,7 +264,6 @@ impl Peer {
 enum Before {
     Greeting,
     TlsHandshake,
-    IdentityCheck,
     NativeVerdict,
     CachingVerdict,
     VerdictAfterSwitchToNative,
@@ -285,10 +286,9 @@ impl Before {
         Self::PublicKey,
         Self::PublicKeyAfterTwoSwitches,
     ];
-    const OTHERS: [Self; 6] = [
+    const OTHERS: [Self; 5] = [
         Self::Greeting,
         Self::TlsHandshake,
-        Self::IdentityCheck,
         Self::SessionSetup,
         Self::Ready,
         Self::Failed,
@@ -299,7 +299,7 @@ impl Before {
         let to = |plugin| packet(2, &switch(plugin));
         let script = match self {
             Self::Greeting | Self::Failed => vec![],
-            Self::TlsHandshake | Self::IdentityCheck => vec![greeting(MODERN | SSL, CACHING)],
+            Self::TlsHandshake => vec![greeting(MODERN | SSL, CACHING)],
             Self::NativeVerdict => vec![greets(NATIVE)],
             Self::CachingVerdict => vec![greets(CACHING)],
             Self::VerdictAfterSwitchToNative => vec![greets(NATIVE), to(NATIVE)],
@@ -316,10 +316,8 @@ impl Before {
         };
         let mut peer = Peer::new("pw", SSLMode::Prefer);
         peer.feed(&script.concat(), None);
-        match self {
-            Self::IdentityCheck => peer.session.on_tls_handshake(),
-            Self::Failed => peer.session.fail(),
-            _ => {}
+        if self == Self::Failed {
+            peer.session.fail();
         }
         peer
     }
@@ -401,7 +399,6 @@ fn login_state_by_packet() {
     let mut listed = vec![
         (Greeting, Err, SERVER_ERROR),
         (Greeting, EmptyPacket, MALFORMED),
-        (IdentityCheck, Err, SERVER_ERROR),
         (NativeVerdict, SwitchToNative, After::Verdict),
         (CachingVerdict, SwitchToNative, After::Verdict),
         (VerdictAfterSwitchFromPublicKey, SwitchToNative, After::Verdict),
@@ -473,9 +470,6 @@ fn the_login_follows_the_identity_check() {
     peer.feed(&greeting(MODERN | SSL, SHA256), None);
     let ssl_request = core::mem::take(&mut peer.out);
     assert_eq!(ssl_request[..4], [32, 0, 0, 1]);
-    peer.session.on_identity_accepted(&mut peer.out).unwrap();
-    peer.session.on_tls_handshake();
-    assert_eq!(peer.out, b"");
     peer.session.on_identity_accepted(&mut peer.out).unwrap();
     assert_eq!(peer.out[3], 2);
     assert_eq!(peer.out[4..36], ssl_request[4..]);

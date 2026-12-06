@@ -12,10 +12,11 @@ use bun_sys::{self, Fd, File};
 use bun_uws::{AnyRequest, AnyResponse};
 
 use crate::server::file_response_stream::{StartOptions as FileResponseStreamOptions, StreamOwner};
-use crate::server::file_route::{status_for_preconditions, write_any_status, write_content_range};
+use crate::server::file_route::{status_for_preconditions, write_alt_svc, write_content_range};
 use crate::server::jsc::{JSGlobalObject, JsResult};
 use crate::server::{
     AnyServer, FileResponseStream, HTTPStatusText, PendingRequest, RangeRequest, Served,
+    write_status,
 };
 
 bun_output::declare_scope!(DirectoryRoute, hidden);
@@ -109,9 +110,6 @@ impl DirectoryRoute {
     fn on(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse, method: Method) {
         debug_assert!(self.server.get().is_some());
         let route = PendingRequest::new(self);
-        if let Some(server) = route.server.get() {
-            resp.timeout(server.config().idle_timeout);
-        }
 
         let mut path_buf = bun_paths::path_buffer_pool::get();
         let Some((rel_len, had_trailing_slash)) =
@@ -133,8 +131,7 @@ impl DirectoryRoute {
                     return;
                 }
                 req.set_yield(false);
-                write_any_status(resp, 301);
-                resp.write_mark();
+                write_status(resp, 301);
                 resp.write_header(b"location", &loc.0[..n]);
                 resp.end(b"", resp.should_close_connection());
                 return;
@@ -162,11 +159,10 @@ impl DirectoryRoute {
         };
 
         let status_code =
-            status_for_preconditions(&req, method, 200, Some(etag), last_modified_ms, range);
+            status_for_preconditions(&req, method, 200, Some(etag), || last_modified_ms, range);
 
         req.set_yield(false);
-        write_any_status(resp, status_code);
-        resp.write_mark();
+        write_status(resp, status_code);
 
         let ext: &[u8] = if is_index {
             b"html"
@@ -181,13 +177,7 @@ impl DirectoryRoute {
             resp.write_header(b"last-modified", lm);
         }
         resp.write_header(b"etag", etag);
-        if !matches!(resp, AnyResponse::H3(_)) {
-            if let Some(srv) = route.server.get() {
-                if let Some(alt) = srv.h3_alt_svc() {
-                    resp.write_header(b"alt-svc", alt);
-                }
-            }
-        }
+        write_alt_svc(route.server.get(), resp);
 
         if HTTPStatusText::is_null_body(status_code) {
             resp.end_without_body(resp.should_close_connection());
@@ -213,10 +203,7 @@ impl DirectoryRoute {
             }
         };
 
-        if !resp.state().has_written_content_length_header() {
-            resp.write_header_int(b"content-length", body_len);
-            resp.mark_wrote_content_length_header();
-        }
+        resp.write_header_int(b"content-length", body_len);
 
         if method == Method::HEAD {
             resp.end_without_body(resp.should_close_connection());
@@ -239,7 +226,6 @@ impl DirectoryRoute {
             pollable: false,
             offset: body_offset,
             length: Some(body_len),
-            idle_timeout: server.config().idle_timeout,
             owner: StreamOwner::DirectoryRoute(route),
         });
     }
@@ -278,14 +264,8 @@ impl DirectoryRoute {
     /// Symlinks resolve as with `openat2(RESOLVE_IN_ROOT)`, whether or not the kernel has it. Windows follows them anywhere.
     fn open_beneath(&self, rel: &[u8]) -> Option<File> {
         let zrel: &bun_core::ZStr = &bun_paths::Path::from(rel);
-        // NONBLOCK so opening a FIFO without a writer cannot block the event
-        // loop on POSIX. Not on Windows: there `openat` maps it to omitting
-        // FILE_SYNCHRONOUS_IO_NONALERT, which breaks the synchronous reads
-        // FileResponseStream issues.
-        #[cfg(not(windows))]
+        // NONBLOCK so opening a FIFO without a writer cannot block the event loop.
         let flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC | bun_sys::O::NONBLOCK;
-        #[cfg(windows)]
-        let flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC;
         #[cfg(not(windows))]
         let fd = {
             use bun_sys::beneath::{Symlinks, openat};
@@ -293,9 +273,7 @@ impl DirectoryRoute {
         };
         #[cfg(windows)]
         let fd = bun_sys::openat(self.root.fd(), zrel, flags, 0).ok()?;
-        // Windows `openat` returns a HANDLE; `FileResponseStream` needs a
-        // libuv fd. `make_lib_uv_owned` is a no-op on POSIX.
-        File::from_fd(fd).make_lib_uv_owned().ok()
+        Some(File::from_fd(fd))
     }
 
     fn stat_cache_lookup(&self, rel: &[u8], stat: &bun_sys::Stat) -> (u64, [u8; 32], usize) {
@@ -349,8 +327,7 @@ enum Subpath {
 
 fn write_miss(req: &mut AnyRequest, resp: AnyResponse) {
     req.set_yield(false);
-    write_any_status(resp, 404);
-    resp.write_mark();
+    write_status(resp, 404);
     resp.end(b"", resp.should_close_connection());
 }
 

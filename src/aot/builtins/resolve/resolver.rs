@@ -1,5 +1,5 @@
 use super::aliases::declared_names;
-use super::mentions::expose_in;
+use super::mentions::{WhoseThis, expose_in};
 use super::unnamed_uses::SyntaxOutsideExpressions;
 use super::written_members::find_what_opens_where_handed_on;
 use super::{
@@ -21,7 +21,7 @@ use bun_sema::bind::{
     Binding, BindingInitializer, CommonJsVariable, Decl, InitialState, Parent, SymbolId,
 };
 use bun_sema::fold::{Constant, Decision, KnownSets};
-use bun_sema::hir::{BinOp, Chain, ExprId, ExprKind, Flags, FnId, MemberKey, UnOp};
+use bun_sema::hir::{self, BinOp, Chain, ExprId, ExprKind, Flags, FnId, MemberKey, UnOp};
 use bun_sema::import_sites::find_module_printed_as_require;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use core::cell::{Cell, OnceCell, RefCell};
@@ -181,6 +181,7 @@ pub struct FileFacts {
     symbols_exported_by_name: FxHashSet<SymbolId>,
     symbols_exported_where_declared: FxHashSet<SymbolId>,
     syntax_outside_expressions: OnceLock<SyntaxOutsideExpressions>,
+    names_by_text: OnceLock<Vec<(u32, u32)>>,
 }
 
 /// Each place of the file that names a variable, as (the variable, the expression), in ascending order.
@@ -196,6 +197,19 @@ fn list_names_by_variable(input: &ResolveInput<'_, '_>) -> Vec<(u32, u32)> {
         .collect();
     names_by_variable.sort_unstable();
     names_by_variable
+}
+
+/// Each expression of the file that is a name, as (the name, the expression), in ascending order.
+fn list_names_by_text(hir: &hir::File<'_>) -> Vec<(u32, u32)> {
+    let exprs = (0u32..).zip(hir.exprs.iter());
+    let mut names: Vec<(u32, u32)> = exprs
+        .filter_map(|(expr, written)| match written.kind {
+            ExprKind::Ident(name) => Some((name.0, expr)),
+            _ => None,
+        })
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 fn entries_within(entries: &[(u32, u32)], keys: Range<u32>) -> &[(u32, u32)] {
@@ -219,6 +233,7 @@ impl FileFacts {
             symbols_exported_by_name: core::mem::take(&mut resolver.exported_symbols),
             symbols_exported_where_declared: FxHashSet::default(),
             syntax_outside_expressions: OnceLock::new(),
+            names_by_text: OnceLock::new(),
         };
         for (name, symbol) in declared_names(input) {
             let flags = input.bound.modifier_flags(hir, Decl::Var(name));
@@ -346,15 +361,23 @@ pub(super) struct Resolver<'a, 's> {
     pub(super) may_hold_made_require: bool,
     pub(super) hooks_of_instanceof_supposed: Cell<HooksOfInstanceof>,
     pub(super) functions_reading_this: OnceCell<FunctionsReadingThis>,
+    pub(super) places_of_this: OnceCell<Vec<u32>>,
+    pub(super) ends_of_rows: RefCell<FxHashMap<ExprId, ExprId>>,
+    pub(super) whose_this_is_below: RefCell<FxHashMap<ExprId, WhoseThis>>,
     pub(super) exposes_spy_receivers: OnceCell<bool>,
+    pub(super) uses_of_variables: OnceCell<FxHashMap<SymbolId, Vec<ExprId>>>,
+    pub(super) values_of_functions: OnceCell<FxHashMap<FnId, ExprId>>,
     pub(super) imported_spy_implementations: OnceCell<Vec<ExprId>>,
     pub(super) output: ResolverOutput,
     within: Option<&'a [Range<u32>]>,
     named_outside: OnceCell<FxHashSet<SymbolId>>,
     names_by_variable: OnceCell<Vec<(u32, u32)>>,
+    names_by_text: OnceCell<Vec<(u32, u32)>>,
     pub(super) kept_variables: RefCell<FxHashMap<(SymbolId, BuiltinId), bool>>,
     pub(super) variables_asked_for_numbers: RefCell<FxHashMap<(SymbolId, u32), bool>>,
     pub(super) variables_that_may_be_undefined: RefCell<FxHashMap<SymbolId, bool>>,
+    /// By variable, and by whether the key is the variable itself: what `symbol_that_key_is` found behind it.
+    variables_followed_to_symbols: RefCell<FxHashMap<(SymbolId, bool), bool>>,
     pub(super) variables_let_out_of_sight: OnceCell<FxHashSet<SymbolId>>,
     known_sets: RefCell<KnownSets<'a, 's>>,
     evaluated: Range<u32>,
@@ -494,9 +517,11 @@ impl<'a, 's> Resolver<'a, 's> {
             has_seen_declarations: false,
             named_outside: OnceCell::new(),
             names_by_variable: OnceCell::new(),
+            names_by_text: OnceCell::new(),
             kept_variables: RefCell::default(),
             variables_asked_for_numbers: RefCell::default(),
             variables_that_may_be_undefined: RefCell::default(),
+            variables_followed_to_symbols: RefCell::default(),
             variables_let_out_of_sight: OnceCell::new(),
             known_sets: RefCell::new(KnownSets::new(
                 input.hir,
@@ -519,7 +544,12 @@ impl<'a, 's> Resolver<'a, 's> {
                     .any(|it| it.1 == RuntimeModule::NodeModule),
             hooks_of_instanceof_supposed: Cell::new(HooksOfInstanceof::OnWhatIsNoBuiltin),
             functions_reading_this: OnceCell::new(),
+            places_of_this: OnceCell::new(),
+            ends_of_rows: RefCell::default(),
+            whose_this_is_below: RefCell::default(),
             exposes_spy_receivers: OnceCell::new(),
+            uses_of_variables: OnceCell::new(),
+            values_of_functions: OnceCell::new(),
             imported_spy_implementations: OnceCell::new(),
             output: ResolverOutput::default(),
             computed: Vec::new(),
@@ -595,10 +625,22 @@ impl<'a, 's> Resolver<'a, 's> {
     ) -> Option<(ResolvedValue, WellKnownSymbol)> {
         let value = self.value_of(key)?;
         let symbol = table::well_known_symbol(value.path.id)?;
+        let mut followed: SmallVec<[(SymbolId, bool); 4]> = SmallVec::new();
+        let is_found = self.leads_to_symbol(key, &mut followed);
+        if followed.len() > 1 {
+            let mut answers = self.variables_followed_to_symbols.borrow_mut();
+            answers.extend(followed.into_iter().map(|variable| (variable, is_found)));
+        }
+        is_found.then_some((value, symbol))
+    }
+
+    fn leads_to_symbol(&self, key: ExprId, followed: &mut SmallVec<[(SymbolId, bool); 4]>) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
-        let mut followed: SmallVec<[SymbolId; 4]> = SmallVec::new();
         let mut is_key_itself = true;
         let mut current = key;
+        // Twice as far each time, the step at which the walk looks whether it came back to where it was.
+        let mut marked = None;
+        let mut next_mark = 8;
         loop {
             current = hir.skip_type_assertions(current);
             current = match hir[current].kind {
@@ -610,11 +652,14 @@ impl<'a, 's> Resolver<'a, 's> {
                     match chain {
                         Chain::No => is_key_itself = false,
                         Chain::Start | Chain::Continue if is_key_itself && !is_constant() => {
-                            return None;
+                            return false;
                         }
                         Chain::Start | Chain::Continue => {}
                     }
-                    hir.member_key(current)?.0
+                    match hir.member_key(current) {
+                        Some((object, _)) => object,
+                        None => return false,
+                    }
                 }
                 ExprKind::Binary {
                     op: BinOp::Comma,
@@ -626,22 +671,35 @@ impl<'a, 's> Resolver<'a, 's> {
                         let is_filled_once =
                             bound.initial_state(variable) == InitialState::Uninitialized;
                         let may_be_replaced = self.input.runs_tests && self.is_exported(variable);
-                        if !is_filled_once || may_be_replaced || followed.contains(&variable) {
-                            return None;
+                        let place = (variable, is_key_itself);
+                        if !is_filled_once || may_be_replaced || marked == Some(place) {
+                            return false;
                         }
-                        followed.push(variable);
+                        let known = self
+                            .variables_followed_to_symbols
+                            .borrow()
+                            .get(&place)
+                            .copied();
+                        if let Some(is_found) = known {
+                            return is_found;
+                        }
+                        followed.push(place);
+                        if followed.len() == next_mark {
+                            marked = Some(place);
+                            next_mark *= 2;
+                        }
                         match bound.binding_initializer(hir, variable) {
                             BindingInitializer::Expression(initializer) => initializer,
                             BindingInitializer::PatternProperty { source, .. } => {
                                 is_key_itself = false;
                                 source
                             }
-                            _ => return None,
+                            _ => return false,
                         }
                     }
-                    _ => return Some((value, symbol)),
+                    _ => return true,
                 },
-                _ => return Some((value, symbol)),
+                _ => return true,
             };
         }
     }
@@ -688,6 +746,20 @@ impl<'a, 's> Resolver<'a, 's> {
             .get_or_init(|| list_names_by_variable(self.input));
         let names = entries_within(names_by_variable, variable.0..variable.0 + 1);
         names.iter().map(|name| ExprId(name.1))
+    }
+
+    /// Every expression of the file that is this name, whatever the name is bound to, in ascending order.
+    pub(super) fn places_that_write(&self, name: Atom) -> Vec<ExprId> {
+        let names = match self.facts {
+            Some(facts) => facts
+                .names_by_text
+                .get_or_init(|| list_names_by_text(self.input.hir)),
+            None => self
+                .names_by_text
+                .get_or_init(|| list_names_by_text(self.input.hir)),
+        };
+        let places = entries_within(names, name.0..name.0 + 1).iter();
+        places.map(|place| ExprId(place.1)).collect()
     }
 
     pub(super) fn is_named_outside(&self, symbol: SymbolId) -> bool {

@@ -5,8 +5,6 @@
 //! this module re-exports them and layers the `bun_runtime`-tier behaviour
 //! (S3 I/O, async file ops, structured-clone serialize) via extension traits.
 
-use core::ptr::NonNull;
-
 use crate::node::fs as node_fs;
 use crate::node::types::PathOrFileDescriptorSerializeTag;
 use crate::webcore::jsc::{JSGlobalObject, JSPromise, JSValue, JsResult};
@@ -30,17 +28,17 @@ pub(crate) use bun_jsc::webcore_types::store::{
 
 // ──────────────────────────────────────────────────────────────────────────
 // Extension traits — `bun_runtime`-tier behaviour layered on the `bun_jsc`
-// data types. Inherent data-only methods (`size`/`shared_view`/`ref_`/`deref`/
+// data types. Inherent data-only methods (`size`/`shared_view`/
 // `init`/…) live on the `bun_jsc` types directly.
 // ──────────────────────────────────────────────────────────────────────────
 
 pub(crate) trait StoreExt {
-    fn to_any_blob(&mut self) -> Option<super::Any>;
+    fn to_any_blob(this: &mut RefPtr<Store>) -> Option<super::Any>;
     fn init_s3(
         pathlike: PathLike<'static>,
         mime_type: Option<MimeType>,
         credentials: S3Credentials,
-    ) -> Result<RefPtr<Store>, crate::Error>
+    ) -> Result<Box<Store>, crate::Error>
     where
         Self: Sized;
     fn init_file(
@@ -93,29 +91,25 @@ fn mime_from_path_ext(sliced: &[u8]) -> Option<MimeType> {
 }
 
 impl StoreExt for Store {
-    /// Caller is responsible for derefing the Store.
-    fn to_any_blob(&mut self) -> Option<super::Any> {
-        if self.has_one_ref() {
-            if let Data::Bytes(bytes) = &mut self.data {
-                return Some(super::Any::from_owned_slice(bytes.take_vec()));
-            }
-        }
-
-        None
+    fn to_any_blob(this: &mut RefPtr<Store>) -> Option<super::Any> {
+        let Data::Bytes(bytes) = Store::get_mut(this)? else {
+            return None;
+        };
+        Some(super::Any::from_owned_slice(bytes.take_vec()))
     }
 
     fn init_s3(
         pathlike: PathLike<'static>,
         mime_type: Option<MimeType>,
         credentials: S3Credentials,
-    ) -> Result<RefPtr<Store>, crate::Error> {
+    ) -> Result<Box<Store>, crate::Error> {
         let path = pathlike.thread_isolated_copy();
 
         // Compute the extension-derived fallback before moving `path` into the
         // Store so we don't need to clone the owned PathLike.
         let mime_type = mime_type.or_else(|| mime_from_path_ext(path.slice()));
 
-        Ok(RefPtr::new(Store::new(
+        Ok(Box::new(Store::new(
             Data::S3(S3::init(path, mime_type, credentials)),
             bun_http_types::MimeType::NONE,
         )))
@@ -267,7 +261,7 @@ impl S3Ext for S3 {
     ) -> JsResult<JSValue> {
         if !list_options.is_empty_or_undefined_or_null() && !list_options.is_object() {
             return Err(cx.global().throw_invalid_arguments(format_args!(
-                "S3Client.listObjects() needs a S3ListObjectsOption as it's first argument"
+                "S3Client.list() expects an options object as its first argument"
             )));
         }
 
@@ -302,18 +296,4 @@ impl S3Ext for S3 {
 
         Ok(value)
     }
-}
-
-/// JSC `ArrayBuffer` external
-/// deallocator callback for buffers backed by a `Blob.Store`. C++ stashes a
-/// `*mut Store` as the deallocator context; this releases that ref.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn BlobArrayBuffer_deallocator(
-    _bytes: *mut core::ffi::c_void,
-    blob: *mut core::ffi::c_void,
-) {
-    // SAFETY: `blob` is the non-null `*mut Store` C++ stashed as deallocator
-    // context (originating from `heap::alloc` / `RefPtr<Store>::into_raw`); it
-    // owns one outstanding reference being released here.
-    unsafe { Store::deref(NonNull::new_unchecked(blob.cast::<Store>())) };
 }

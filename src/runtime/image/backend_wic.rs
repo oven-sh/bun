@@ -34,9 +34,14 @@
 #![cfg(windows)]
 #![allow(non_snake_case, non_upper_case_globals)]
 
+use bun_core::{CStrRef, WStrRef};
+use bun_sys::windows::kernel32::Null;
 use core::cell::Cell;
 use core::ffi::{CStr, c_int, c_uint, c_void};
+use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
 use core::ptr;
+use core::sync::atomic::AtomicPtr;
 use std::sync::Once;
 
 use crate::image::codecs;
@@ -81,30 +86,25 @@ bun_core::oom_from_alloc!(BackendError);
 
 pub(crate) fn decode(bytes: &[u8], max_pixels: u64) -> Result<codecs::Decoded, BackendError> {
     let f = factory()?;
-    // IWICStream::InitializeFromMemory takes a DWORD count; the checked cast
-    // below is a process abort, not silent truncation.
+    // IWICStream::InitializeFromMemory takes a DWORD count, and the method truncates.
     // Drop to BackendUnavailable so codecs.decode() falls
     // through to the static decoder (bmp/gif) or surfaces UnsupportedOn
-    // Platform (tiff/heic/avif) instead of crashing on a >4 GiB input.
+    // Platform (tiff/heic/avif) on a >4 GiB input.
     if bytes.len() as u64 > u32::MAX as u64 {
         return Err(BackendUnavailable);
     }
 
-    let stream = f.create_stream().ok_or(BackendUnavailable)?;
-    if stream.initialize_from_memory(
-        bytes.as_ptr(),
-        u32::try_from(bytes.len()).expect("int cast"),
-    ) < 0
-    {
+    let stream = create(|out| f.create_stream(out)).ok_or(BackendUnavailable)?;
+    if stream.initialize_from_memory(bytes) < 0 {
         return Err(DecodeFailed);
     }
 
-    // WICDecodeMetadataCacheOnDemand = 0. vendor GUID null = let WIC pick.
-    let dec = f
-        .create_decoder_from_stream(stream.as_ptr().cast(), 0)
-        .ok_or(DecodeFailed)?;
+    // vendor GUID null = let WIC pick.
+    let opts = WICDecodeOptions::MetadataCacheOnDemand;
+    let dec =
+        create(|out| f.create_decoder_from_stream(&stream, None, opts, out)).ok_or(DecodeFailed)?;
 
-    let frame = dec.get_frame(0).ok_or(DecodeFailed)?;
+    let frame = create(|out| dec.get_frame(Frame::First, out)).ok_or(DecodeFailed)?;
 
     let mut w: u32 = 0;
     let mut h: u32 = 0;
@@ -121,12 +121,8 @@ pub(crate) fn decode(bytes: &[u8], max_pixels: u64) -> Result<codecs::Decoded, B
         .get()
         .copied()
         .ok_or(BackendUnavailable)?;
-    let mut conv: *mut IWICBitmapSource = ptr::null_mut();
-    // SAFETY: convert_fn resolved from windowscodecs.dll; frame is non-null.
-    if unsafe { convert_fn(&GUID_WICPixelFormat32bppRGBA, frame.as_ptr(), &mut conv) } < 0 {
-        return Err(DecodeFailed);
-    }
-    let conv = ComPtr::new(conv).ok_or(DecodeFailed)?;
+    let conv =
+        create(|out| convert_fn(&GUID_WICPixelFormat32bppRGBA, &frame, out)).ok_or(DecodeFailed)?;
 
     // Compute stride/size in u64 first: with `maxPixels` raised past ~1.07B,
     // `w * 4` can wrap u32 (0x4000_0001×4 → 4); the checked cast below is a
@@ -138,13 +134,8 @@ pub(crate) fn decode(bytes: &[u8], max_pixels: u64) -> Result<codecs::Decoded, B
         return Err(TooManyPixels);
     }
     let mut out = vec![0u8; usize::try_from(out_len).expect("int cast")];
-    if conv.copy_pixels(
-        ptr::null(),
-        u32::try_from(stride).expect("int cast"),
-        u32::try_from(out_len).expect("int cast"),
-        out.as_mut_ptr(),
-    ) < 0
-    {
+    // SAFETY: `conv` has the `w` by `h` pixels of `frame`, 4 bytes each.
+    if unsafe { conv.copy_pixels(u32::try_from(stride).expect("int cast"), &mut out) } < 0 {
         return Err(DecodeFailed);
     }
 
@@ -177,28 +168,26 @@ pub(crate) fn encode(
     if rgba.len() as u64 > u32::MAX as u64 {
         return Err(BackendUnavailable);
     }
+    if u64::from(width) * u64::from(height) > rgba.len() as u64 / 4 {
+        return Err(EncodeFailed);
+    }
 
     let f = factory()?;
 
-    let mut stream: *mut IUnknown = ptr::null_mut();
-    // SAFETY: out-param is valid; null hglobal = let COM allocate.
-    if unsafe { CreateStreamOnHGlobal(ptr::null_mut(), 1, &mut stream) } < 0 {
-        return Err(BackendUnavailable);
-    }
-    let stream = ComPtr::new(stream.cast::<IStream>()).ok_or(BackendUnavailable)?;
+    // null hglobal = let COM allocate.
+    let stream = create(|out| CreateStreamOnHGlobal(None, 1, out)).ok_or(BackendUnavailable)?;
 
     // WINCODEC_ERR_COMPONENTNOTFOUND when the HEIF/AV1 store extension isn't
     // installed → BackendUnavailable so codecs.encode() falls through to
     // UnsupportedOnPlatform instead of a generic "encode failed".
     let guid = container_guid(opts.format).ok_or(BackendUnavailable)?;
-    let enc = f.create_encoder(guid).ok_or(BackendUnavailable)?;
-    // WICBitmapEncoderNoCache = 2.
-    if enc.initialize(stream.as_ptr().cast(), 2) < 0 {
+    let enc = create(|out| f.create_encoder(guid, None, out)).ok_or(BackendUnavailable)?;
+    if enc.initialize(&stream, WICBitmapEncoderCacheOption::NoCache) < 0 {
         return Err(EncodeFailed);
     }
 
     let (frame, bag) = enc.create_new_frame().ok_or(EncodeFailed)?;
-    let props = bag.as_ref().map_or(ptr::null_mut(), ComPtr::as_ptr);
+    let props = bag.as_deref();
 
     // Thread `quality` and the HEIF sub-codec through the IPropertyBag2 the
     // encoder hands back. Both go via the C++ shim so the SDK's own VARIANT/
@@ -208,28 +197,18 @@ pub(crate) fn encode(
     // the option (pre-21H2 encoder, or AV1 extension missing) and we surface
     // BackendUnavailable → UnsupportedOnPlatform instead of risking the
     // wrong container.
-    // SAFETY: props may be null (shim must tolerate); name is static NUL-terminated UTF-16.
-    let _ = unsafe {
-        bun_wic_propbag_write_f32(
-            props as *mut c_void,
-            bun_core::wstr!("ImageQuality").as_ptr(),
-            (opts.quality as f32) / 100.0,
-        )
-    };
+    let _ = bun_wic_propbag_write_f32(
+        props,
+        bun_core::wstr!("ImageQuality").into(),
+        (opts.quality as f32) / 100.0,
+    );
     let method: u8 = if opts.format == codecs::Format::Avif {
         WICHeifCompressionAV1
     } else {
         WICHeifCompressionHEVC
     };
-    // SAFETY: same as above.
-    if unsafe {
-        bun_wic_propbag_write_u8(
-            props as *mut c_void,
-            bun_core::wstr!("HeifCompressionMethod").as_ptr(),
-            method,
-        )
-    } == 0
-    {
+    let name = bun_core::wstr!("HeifCompressionMethod");
+    if bun_wic_propbag_write_u8(props, name.into(), method) == 0 {
         return Err(BackendUnavailable);
     }
     if frame.initialize(props) < 0 {
@@ -250,37 +229,22 @@ pub(crate) fn encode(
     }
     let stride: u32 = width * 4;
     if pf == GUID_WICPixelFormat32bppRGBA {
-        if frame.write_pixels(
-            height,
-            stride,
-            u32::try_from(rgba.len()).expect("int cast"),
-            rgba.as_ptr(),
-        ) < 0
-        {
+        // SAFETY: tested at the top, for the size and the format that `frame` was given.
+        if unsafe { frame.write_pixels(height, stride, rgba) } < 0 {
             return Err(EncodeFailed);
         }
     } else {
-        let src = f
-            .create_bitmap_from_memory(
-                width,
-                height,
-                &GUID_WICPixelFormat32bppRGBA,
-                stride,
-                u32::try_from(rgba.len()).expect("int cast"),
-                rgba.as_ptr(),
-            )
-            .ok_or(EncodeFailed)?;
+        // SAFETY: tested at the top.
+        let src = unsafe {
+            f.create_bitmap_from_memory(width, height, &GUID_WICPixelFormat32bppRGBA, stride, rgba)
+        }
+        .ok_or(EncodeFailed)?;
         let convert_fn = wicConvertBitmapSource
             .get()
             .copied()
             .ok_or(BackendUnavailable)?;
-        let mut conv: *mut IWICBitmapSource = ptr::null_mut();
-        // SAFETY: convert_fn resolved; src is non-null; pf is the codec's chosen format.
-        if unsafe { convert_fn(&pf, src.as_ptr(), &mut conv) } < 0 {
-            return Err(EncodeFailed);
-        }
-        let conv = ComPtr::new(conv).ok_or(EncodeFailed)?;
-        if frame.write_source(&conv, ptr::null()) < 0 {
+        let conv = create(|out| convert_fn(&pf, &src, out)).ok_or(EncodeFailed)?;
+        if frame.write_source(&conv, None) < 0 {
             return Err(EncodeFailed);
         }
     }
@@ -303,8 +267,7 @@ pub(crate) fn encode(
     }
 
     let mut hg: *mut c_void = ptr::null_mut();
-    // SAFETY: stream is non-null.
-    if unsafe { GetHGlobalFromStream(stream.as_ptr().cast(), &mut hg) } < 0 || hg.is_null() {
+    if GetHGlobalFromStream(&stream, &mut hg) < 0 || hg.is_null() {
         return Err(EncodeFailed);
     }
     // SAFETY: the stream's memory, which outlives the lock.
@@ -335,23 +298,59 @@ struct GUID {
 
 #[repr(C)]
 struct IUnknownVTable {
-    QueryInterface:
-        unsafe extern "system" fn(*mut IUnknown, *const GUID, *mut *mut c_void) -> HRESULT,
-    AddRef: unsafe extern "system" fn(*mut IUnknown) -> u32,
-    Release: unsafe extern "system" fn(*mut IUnknown) -> u32,
+    QueryInterface: *const c_void,
+    AddRef: *const c_void,
+    Release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
 
-#[repr(C)]
-struct IUnknown {
-    vt: *const IUnknownVTable,
+/// `Slot` is not called, `Slot as method(..)` gets a method, and `Slot(..)` has one written by hand.
+macro_rules! interface {
+    (unsafe $name:ident$(<$a:lifetime>)?, $vtable:ident {$(
+        $slot:ident $(($($raw:ty),*))?
+        $(as $method:ident$(<$b:lifetime>)?($($arg:ident: $ty:ty),*))?,
+    )*}) => {
+        // `'a`: the bytes that the object may keep.
+        #[repr(C)]
+        struct $name$(<$a>)? {
+            vt: VTablePtr<$vtable<$($a,)? Self>>,
+        }
+        #[repr(C)]
+        struct $vtable<$($a,)? This> {
+            unk: IUnknownVTable,
+            $($slot: interface!(@slot $(() ($($raw),*))? $(($(for<$b>)?) ($($ty),*))?),)*
+            _m: PhantomData<($(&$a (),)? This,)>,
+        }
+        impl$(<$a>)? $name$(<$a>)? {$($(
+            #[inline]
+            fn $method$(<$b>)?(&self, $($arg: $ty),*) -> HRESULT {
+                // SAFETY: only COM makes a `Self`, and this is its own vtable. The invocation vouches, like an
+                // `unsafe extern` block, for slots and signatures. `decode` and `encode` call in WIC's order.
+                unsafe { ((*self.vt.get()).$slot)(self, $($arg),*) }
+            }
+        )?)*}
+    };
+    (@slot) => { *const c_void };
+    (@slot ($($for:tt)*) ($($ty:ty),*)) => {
+        $($for)* unsafe extern "system" fn(&This, $($ty),*) -> HRESULT
+    };
 }
+
+interface!(unsafe IPropertyBag2, IPropertyBag2VTable {});
 
 // VARIANT/PROPBAG2 layout is fiddly enough (union padding, BRECORD/DECIMAL
 // arms) that hand-rolling it as `extern struct` is asking for an ABI drift.
 // The C++ shim uses the SDK's own headers; we just hand it the bag pointer.
 unsafe extern "C" {
-    fn bun_wic_propbag_write_f32(props: *mut c_void, name: *const u16, value: f32) -> i32;
-    fn bun_wic_propbag_write_u8(props: *mut c_void, name: *const u16, value: u8) -> i32;
+    safe fn bun_wic_propbag_write_f32(
+        props: Option<&IPropertyBag2>,
+        name: WStrRef<'static>,
+        value: f32,
+    ) -> i32;
+    safe fn bun_wic_propbag_write_u8(
+        props: Option<&IPropertyBag2>,
+        name: WStrRef<'static>,
+        value: u8,
+    ) -> i32;
 }
 
 /// WICHeifCompressionOption — the encoder defaults to `DontCare` (= picks
@@ -360,369 +359,243 @@ unsafe extern "C" {
 const WICHeifCompressionHEVC: u8 = 2;
 const WICHeifCompressionAV1: u8 = 3;
 
-/// Only `Seek` is typed — used to read the encoder stream's logical write
-/// position (== bytes emitted) instead of the rounded-up `GlobalSize()`.
-#[repr(C)]
-struct IStream {
-    vt: *const IStreamVTable,
-}
 // IStream : ISequentialStream(Read,Write) : IUnknown.
-#[repr(C)]
-struct IStreamVTable {
-    unk: IUnknownVTable,
-    Read: *const c_void,
-    Write: *const c_void,
-    Seek: unsafe extern "system" fn(
-        *mut IStream,
-        dlibMove: i64,
-        dwOrigin: u32,
-        plibNewPosition: *mut u64,
-    ) -> HRESULT,
+interface!(unsafe IStream, IStreamVTable {
+    Read,
+    Write,
+    Seek as seek(dlib_move: i64, origin: u32, new_pos: &mut u64),
     // SetSize..Clone unused.
-}
+});
 const STREAM_SEEK_CUR: u32 = 1;
 
-/// Owns one reference to a COM interface.
-struct ComPtr<T>(ptr::NonNull<T>);
+/// What the rest of the file cannot make up.
+mod com {
+    use super::*;
 
-impl<T> ComPtr<T> {
-    /// Takes the reference that a creation call returned.
-    #[inline]
-    fn new(p: *mut T) -> Option<Self> {
-        ptr::NonNull::new(p).map(Self)
+    /// A `Cell`, so that a reference does not call COM's object frozen.
+    #[repr(transparent)]
+    pub(super) struct VTablePtr<V>(Cell<*const V>);
+
+    impl<V> VTablePtr<V> {
+        pub(super) fn get(&self) -> *const V {
+            self.0.get()
+        }
     }
-    #[inline]
-    fn as_ptr(&self) -> *mut T {
-        self.0.as_ptr()
+
+    /// Owns one reference to a COM interface.
+    #[repr(transparent)]
+    pub(super) struct ComPtr<T>(ptr::NonNull<T>);
+
+    impl<T> core::ops::Deref for ComPtr<T> {
+        type Target = T;
+        #[inline]
+        fn deref(&self) -> &T {
+            // SAFETY: `self` owns a reference.
+            unsafe { self.0.as_ref() }
+        }
+    }
+
+    impl<T> Drop for ComPtr<T> {
+        fn drop(&mut self) {
+            let unk = self.0.as_ptr().cast::<*const IUnknownVTable>();
+            // SAFETY: every COM vtable begins with IUnknownVTable, and `self` owns a reference.
+            unsafe { ((**unk).Release)(unk.cast()) };
+        }
     }
 }
+use com::{ComPtr, VTablePtr};
 
-impl<T> Drop for ComPtr<T> {
-    fn drop(&mut self) {
-        let unk = self.as_ptr().cast::<IUnknown>();
-        // SAFETY: every COM vtable begins with IUnknownVTable, and `self` owns a reference.
-        unsafe { ((*(*unk).vt).Release)(unk) };
+/// What a creation call fills in. A call that fails leaves nothing to release.
+type Out<T> = ManuallyDrop<Option<ComPtr<T>>>;
+
+#[inline]
+fn create<T>(call: impl FnOnce(&mut Out<T>) -> HRESULT) -> Option<ComPtr<T>> {
+    let mut out = ManuallyDrop::new(None);
+    if call(&mut out) < 0 {
+        return None;
     }
+    ManuallyDrop::into_inner(out)
 }
 
-/// The process's factory, which is never released.
-struct Factory(ptr::NonNull<IWICImagingFactory>);
+#[repr(u32)]
+enum WICDecodeOptions {
+    MetadataCacheOnDemand = 0,
+}
 
-// SAFETY for every `Factory` and `ComPtr<I*>` method body below: `self.0` is a non-null
-// live COM interface pointer (enforced at construction by `ComPtr::new`
-// immediately after a successful creation call + HRESULT check), and each
-// vtable slot is typed to match the Windows SDK signature. Out-params are
-// stack locals. The single `unsafe` per method is the raw vtable dispatch;
-// no `&`/`&mut` to the COM object is ever materialised — only raw-pointer
-// reads of the (immutable) `vt` field — so there is no aliasing assertion.
+interface!(unsafe IWICImagingFactory, IWICImagingFactoryVTable {
+    CreateDecoderFromFilename,
+    CreateDecoderFromStream as create_decoder_from_stream<'a>(
+        stream: &IWICStream<'a>,
+        vendor: Null,
+        opts: WICDecodeOptions,
+        out: &mut Out<IWICBitmapDecoder<'a>>
+    ),
+    CreateDecoderFromFileHandle,
+    CreateComponentInfo,
+    CreateDecoder,
+    CreateEncoder as create_encoder(
+        container: &GUID,
+        vendor: Null,
+        out: &mut Out<IWICBitmapEncoder<'_>>
+    ),
+    CreatePalette,
+    CreateFormatConverter,
+    CreateBitmapScaler,
+    CreateBitmapClipper,
+    CreateBitmapFlipRotator,
+    CreateStream as create_stream(out: &mut Out<IWICStream<'_>>),
+    CreateColorContext,
+    CreateColorTransformer,
+    CreateBitmap,
+    CreateBitmapFromSource,
+    CreateBitmapFromSourceRect,
+    CreateBitmapFromMemory(u32, u32, &GUID, u32, u32, *const u8, &mut Out<IWICBitmapSource<'_>>),
+    // …remaining slots unused.
+});
 
-impl Factory {
-    fn as_ptr(&self) -> *mut IWICImagingFactory {
-        self.0.as_ptr()
-    }
+impl IWICImagingFactory {
+    /// SAFETY: a row has at most `stride` bytes, and `buf` has `stride` bytes for each row.
     #[inline]
-    fn create_stream(&self) -> Option<ComPtr<IWICStream>> {
-        let mut out = ptr::null_mut();
-        let hr = unsafe { ((*(*self.as_ptr()).vt).CreateStream)(self.as_ptr(), &mut out) };
-        if hr < 0 { None } else { ComPtr::new(out) }
-    }
-    #[inline]
-    fn create_decoder_from_stream(
-        &self,
-        stream: *mut IUnknown,
-        opts: u32,
-    ) -> Option<ComPtr<IWICBitmapDecoder>> {
-        let mut out = ptr::null_mut();
-        let hr = unsafe {
-            ((*(*self.as_ptr()).vt).CreateDecoderFromStream)(
-                self.as_ptr(),
-                stream,
-                ptr::null(),
-                opts,
-                &mut out,
-            )
-        };
-        if hr < 0 { None } else { ComPtr::new(out) }
-    }
-    #[inline]
-    fn create_encoder(&self, container: *const GUID) -> Option<ComPtr<IWICBitmapEncoder>> {
-        let mut out = ptr::null_mut();
-        let hr = unsafe {
-            ((*(*self.as_ptr()).vt).CreateEncoder)(self.as_ptr(), container, ptr::null(), &mut out)
-        };
-        if hr < 0 { None } else { ComPtr::new(out) }
-    }
-    #[inline]
-    fn create_bitmap_from_memory(
+    unsafe fn create_bitmap_from_memory<'a>(
         &self,
         width: u32,
         height: u32,
-        fmt: *const GUID,
+        fmt: &GUID,
         stride: u32,
-        size: u32,
-        buf: *const u8,
-    ) -> Option<ComPtr<IWICBitmapSource>> {
-        let mut out = ptr::null_mut();
-        let hr = unsafe {
-            ((*(*self.as_ptr()).vt).CreateBitmapFromMemory)(
-                self.as_ptr(),
-                width,
-                height,
-                fmt,
-                stride,
-                size,
-                buf,
-                &mut out,
-            )
-        };
-        if hr < 0 { None } else { ComPtr::new(out) }
+        buf: &'a [u8],
+    ) -> Option<ComPtr<IWICBitmapSource<'a>>> {
+        let (size, buf) = (buf.len() as u32, buf.as_ptr());
+        create(|out| {
+            // SAFETY: as in `interface!`, and the caller's.
+            unsafe {
+                ((*self.vt.get()).CreateBitmapFromMemory)(
+                    self, width, height, fmt, stride, size, buf, out,
+                )
+            }
+        })
     }
 }
 
-impl ComPtr<IWICStream> {
+// IWICStream : IStream(9) : ISequentialStream(2) : IUnknown(3).
+interface!(unsafe IWICStream<'a>, IWICStreamVTable {
+    Read, Write,
+    Seek, SetSize, CopyTo, Commit, Revert, LockRegion, UnlockRegion, Stat, Clone,
+    InitializeFromIStream,
+    InitializeFromFilename,
+    InitializeFromMemory(*const u8, u32),
+    InitializeFromIStreamRegion,
+});
+
+impl<'a> IWICStream<'a> {
+    /// The stream keeps `buf`, and what is made from the stream reads it.
     #[inline]
-    fn initialize_from_memory(&self, buf: *const u8, len: u32) -> HRESULT {
-        unsafe { ((*(*self.as_ptr()).vt).InitializeFromMemory)(self.as_ptr(), buf, len) }
+    fn initialize_from_memory(&self, buf: &'a [u8]) -> HRESULT {
+        // SAFETY: as in `interface!`. Only a decoder gets the stream, so nothing writes to it.
+        unsafe { ((*self.vt.get()).InitializeFromMemory)(self, buf.as_ptr(), buf.len() as u32) }
     }
 }
 
-impl ComPtr<IWICBitmapDecoder> {
+#[repr(u32)]
+enum Frame {
+    First = 0,
+}
+
+interface!(unsafe IWICBitmapDecoder<'a>, IWICBitmapDecoderVTable {
+    QueryCapability,
+    Initialize,
+    GetContainerFormat,
+    GetDecoderInfo,
+    CopyPalette,
+    GetMetadataQueryReader,
+    GetPreview,
+    GetColorContexts,
+    GetThumbnail,
+    GetFrameCount,
+    GetFrame as get_frame(index: Frame, out: &mut Out<IWICBitmapSource<'a>>),
+});
+
+// The prefix of IWICBitmapFrameDecode, IWICBitmap and IWICFormatConverter.
+interface!(unsafe IWICBitmapSource<'a>, IWICBitmapSourceVTable {
+    GetSize as get_size(w: &mut u32, h: &mut u32),
+    GetPixelFormat,
+    GetResolution,
+    CopyPalette,
+    CopyPixels(Null, u32, u32, *mut u8),
+});
+
+impl IWICBitmapSource<'_> {
+    /// SAFETY: a row has at most `stride` bytes, and `out` has `stride` bytes for each row.
     #[inline]
-    fn get_frame(&self, index: u32) -> Option<ComPtr<IWICBitmapSource>> {
-        let mut out = ptr::null_mut();
-        let hr = unsafe { ((*(*self.as_ptr()).vt).GetFrame)(self.as_ptr(), index, &mut out) };
-        if hr < 0 { None } else { ComPtr::new(out) }
+    unsafe fn copy_pixels(&self, stride: u32, out: &mut [u8]) -> HRESULT {
+        // SAFETY: as in `interface!`, and the caller's.
+        unsafe {
+            ((*self.vt.get()).CopyPixels)(self, None, stride, out.len() as u32, out.as_mut_ptr())
+        }
     }
 }
 
-impl ComPtr<IWICBitmapSource> {
-    #[inline]
-    fn get_size(&self, w: &mut u32, h: &mut u32) -> HRESULT {
-        unsafe { ((*(*self.as_ptr()).vt).GetSize)(self.as_ptr(), w, h) }
-    }
-    #[inline]
-    fn copy_pixels(&self, rc: *const c_void, stride: u32, size: u32, out: *mut u8) -> HRESULT {
-        unsafe { ((*(*self.as_ptr()).vt).CopyPixels)(self.as_ptr(), rc, stride, size, out) }
-    }
+#[repr(u32)]
+enum WICBitmapEncoderCacheOption {
+    NoCache = 2,
 }
 
-impl ComPtr<IWICBitmapEncoder> {
-    #[inline]
-    fn initialize(&self, stream: *mut IUnknown, cache: u32) -> HRESULT {
-        unsafe { ((*(*self.as_ptr()).vt).Initialize)(self.as_ptr(), stream, cache) }
-    }
+interface!(unsafe IWICBitmapEncoder<'a>, IWICBitmapEncoderVTable {
+    Initialize as initialize(stream: &IStream, cache: WICBitmapEncoderCacheOption),
+    GetContainerFormat,
+    GetEncoderInfo,
+    SetColorContexts,
+    SetPalette,
+    SetThumbnail,
+    SetPreview,
+    CreateNewFrame as create_new_frame_into(
+        frame: &mut Out<IWICBitmapFrameEncode<'a>>,
+        props: &mut Out<IPropertyBag2>
+    ),
+    Commit as commit(),
+    // GetMetadataQueryWriter unused.
+});
+
+impl<'a> IWICBitmapEncoder<'a> {
     #[inline]
     fn create_new_frame(
         &self,
-    ) -> Option<(ComPtr<IWICBitmapFrameEncode>, Option<ComPtr<IUnknown>>)> {
-        let mut frame = ptr::null_mut();
-        let mut props = ptr::null_mut();
-        let hr = unsafe {
-            ((*(*self.as_ptr()).vt).CreateNewFrame)(self.as_ptr(), &mut frame, &mut props)
-        };
-        if hr < 0 {
+    ) -> Option<(
+        ComPtr<IWICBitmapFrameEncode<'a>>,
+        Option<ComPtr<IPropertyBag2>>,
+    )> {
+        let mut frame = ManuallyDrop::new(None);
+        let mut props = ManuallyDrop::new(None);
+        if self.create_new_frame_into(&mut frame, &mut props) < 0 {
             return None;
         }
-        let props = ComPtr::new(props);
-        ComPtr::new(frame).map(|f| (f, props))
-    }
-    #[inline]
-    fn commit(&self) -> HRESULT {
-        unsafe { ((*(*self.as_ptr()).vt).Commit)(self.as_ptr()) }
+        let props = ManuallyDrop::into_inner(props);
+        ManuallyDrop::into_inner(frame).map(|f| (f, props))
     }
 }
 
-impl ComPtr<IWICBitmapFrameEncode> {
-    #[inline]
-    fn initialize(&self, props: *mut IUnknown) -> HRESULT {
-        unsafe { ((*(*self.as_ptr()).vt).Initialize)(self.as_ptr(), props) }
-    }
-    #[inline]
-    fn set_size(&self, w: u32, h: u32) -> HRESULT {
-        unsafe { ((*(*self.as_ptr()).vt).SetSize)(self.as_ptr(), w, h) }
-    }
-    #[inline]
-    fn set_pixel_format(&self, pf: &mut GUID) -> HRESULT {
-        unsafe { ((*(*self.as_ptr()).vt).SetPixelFormat)(self.as_ptr(), pf) }
-    }
-    #[inline]
-    fn write_pixels(&self, lines: u32, stride: u32, size: u32, buf: *const u8) -> HRESULT {
-        unsafe { ((*(*self.as_ptr()).vt).WritePixels)(self.as_ptr(), lines, stride, size, buf) }
-    }
-    #[inline]
-    fn write_source(&self, src: &ComPtr<IWICBitmapSource>, rc: *const c_void) -> HRESULT {
-        unsafe { ((*(*self.as_ptr()).vt).WriteSource)(self.as_ptr(), src.as_ptr(), rc) }
-    }
-    #[inline]
-    fn commit(&self) -> HRESULT {
-        unsafe { ((*(*self.as_ptr()).vt).Commit)(self.as_ptr()) }
-    }
-}
-
-impl ComPtr<IStream> {
-    #[inline]
-    fn seek(&self, dlib_move: i64, origin: u32, new_pos: &mut u64) -> HRESULT {
-        unsafe { ((*(*self.as_ptr()).vt).Seek)(self.as_ptr(), dlib_move, origin, new_pos) }
-    }
-}
-
-#[repr(C)]
-struct IWICImagingFactory {
-    vt: *const IWICImagingFactoryVTable,
-}
-#[repr(C)]
-struct IWICImagingFactoryVTable {
-    unk: IUnknownVTable,
-    CreateDecoderFromFilename: *const c_void,
-    CreateDecoderFromStream: unsafe extern "system" fn(
-        *mut IWICImagingFactory,
-        *mut IUnknown,
-        *const GUID,
-        u32,
-        *mut *mut IWICBitmapDecoder,
-    ) -> HRESULT,
-    CreateDecoderFromFileHandle: *const c_void,
-    CreateComponentInfo: *const c_void,
-    CreateDecoder: *const c_void,
-    CreateEncoder: unsafe extern "system" fn(
-        *mut IWICImagingFactory,
-        *const GUID,
-        *const GUID,
-        *mut *mut IWICBitmapEncoder,
-    ) -> HRESULT,
-    CreatePalette: *const c_void,
-    CreateFormatConverter: *const c_void,
-    CreateBitmapScaler: *const c_void,
-    CreateBitmapClipper: *const c_void,
-    CreateBitmapFlipRotator: *const c_void,
-    CreateStream:
-        unsafe extern "system" fn(*mut IWICImagingFactory, *mut *mut IWICStream) -> HRESULT,
-    CreateColorContext: *const c_void,
-    CreateColorTransformer: *const c_void,
-    CreateBitmap: *const c_void,
-    CreateBitmapFromSource: *const c_void,
-    CreateBitmapFromSourceRect: *const c_void,
-    CreateBitmapFromMemory: unsafe extern "system" fn(
-        *mut IWICImagingFactory,
-        u32,
-        u32,
-        *const GUID,
-        u32,
-        u32,
-        *const u8,
-        *mut *mut IWICBitmapSource,
-    ) -> HRESULT,
-    // …remaining slots unused.
-}
-
-#[repr(C)]
-struct IWICStream {
-    vt: *const IWICStreamVTable,
-}
-// IWICStream : IStream(9) : ISequentialStream(2) : IUnknown(3).
-#[repr(C)]
-struct IWICStreamVTable {
-    unk: IUnknownVTable,
-    seq: [*const c_void; 2],     // Read, Write
-    istream: [*const c_void; 9], // Seek..Clone
-    InitializeFromIStream: *const c_void,
-    InitializeFromFilename: *const c_void,
-    InitializeFromMemory: unsafe extern "system" fn(*mut IWICStream, *const u8, u32) -> HRESULT,
-    InitializeFromIStreamRegion: *const c_void,
-}
-
-#[repr(C)]
-struct IWICBitmapDecoder {
-    vt: *const IWICBitmapDecoderVTable,
-}
-#[repr(C)]
-struct IWICBitmapDecoderVTable {
-    unk: IUnknownVTable,
-    QueryCapability: *const c_void,
-    Initialize: *const c_void,
-    GetContainerFormat: *const c_void,
-    GetDecoderInfo: *const c_void,
-    CopyPalette: *const c_void,
-    GetMetadataQueryReader: *const c_void,
-    GetPreview: *const c_void,
-    GetColorContexts: *const c_void,
-    GetThumbnail: *const c_void,
-    GetFrameCount: *const c_void,
-    GetFrame: unsafe extern "system" fn(
-        *mut IWICBitmapDecoder,
-        u32,
-        *mut *mut IWICBitmapSource,
-    ) -> HRESULT,
-}
-
-/// IWICBitmapSource is the lowest common decode interface — both
-/// IWICBitmapFrameDecode and IWICFormatConverter expose it as a prefix.
-#[repr(C)]
-struct IWICBitmapSource {
-    vt: *const IWICBitmapSourceVTable,
-}
-#[repr(C)]
-struct IWICBitmapSourceVTable {
-    unk: IUnknownVTable,
-    GetSize: unsafe extern "system" fn(*mut IWICBitmapSource, *mut u32, *mut u32) -> HRESULT,
-    GetPixelFormat: *const c_void,
-    GetResolution: *const c_void,
-    CopyPalette: *const c_void,
-    CopyPixels: unsafe extern "system" fn(
-        *mut IWICBitmapSource,
-        *const c_void,
-        u32,
-        u32,
-        *mut u8,
-    ) -> HRESULT,
-}
-
-#[repr(C)]
-struct IWICBitmapEncoder {
-    vt: *const IWICBitmapEncoderVTable,
-}
-#[repr(C)]
-struct IWICBitmapEncoderVTable {
-    unk: IUnknownVTable,
-    Initialize: unsafe extern "system" fn(*mut IWICBitmapEncoder, *mut IUnknown, u32) -> HRESULT,
-    GetContainerFormat: *const c_void,
-    GetEncoderInfo: *const c_void,
-    SetColorContexts: *const c_void,
-    SetPalette: *const c_void,
-    SetThumbnail: *const c_void,
-    SetPreview: *const c_void,
-    CreateNewFrame: unsafe extern "system" fn(
-        *mut IWICBitmapEncoder,
-        *mut *mut IWICBitmapFrameEncode,
-        *mut *mut IUnknown,
-    ) -> HRESULT,
-    Commit: unsafe extern "system" fn(*mut IWICBitmapEncoder) -> HRESULT,
+interface!(unsafe IWICBitmapFrameEncode<'a>, IWICBitmapFrameEncodeVTable {
+    Initialize as initialize(props: Option<&IPropertyBag2>),
+    SetSize as set_size(w: u32, h: u32),
+    SetResolution,
+    SetPixelFormat as set_pixel_format(pf: &mut GUID),
+    SetColorContexts,
+    SetPalette,
+    SetThumbnail,
+    WritePixels(u32, u32, u32, *const u8),
+    WriteSource as write_source(src: &IWICBitmapSource<'a>, rc: Null),
+    Commit as commit(),
     // GetMetadataQueryWriter unused.
-}
+});
 
-#[repr(C)]
-struct IWICBitmapFrameEncode {
-    vt: *const IWICBitmapFrameEncodeVTable,
-}
-#[repr(C)]
-struct IWICBitmapFrameEncodeVTable {
-    unk: IUnknownVTable,
-    Initialize: unsafe extern "system" fn(*mut IWICBitmapFrameEncode, *mut IUnknown) -> HRESULT,
-    SetSize: unsafe extern "system" fn(*mut IWICBitmapFrameEncode, u32, u32) -> HRESULT,
-    SetResolution: *const c_void,
-    SetPixelFormat: unsafe extern "system" fn(*mut IWICBitmapFrameEncode, *mut GUID) -> HRESULT,
-    SetColorContexts: *const c_void,
-    SetPalette: *const c_void,
-    SetThumbnail: *const c_void,
-    WritePixels:
-        unsafe extern "system" fn(*mut IWICBitmapFrameEncode, u32, u32, u32, *const u8) -> HRESULT,
-    WriteSource: unsafe extern "system" fn(
-        *mut IWICBitmapFrameEncode,
-        *mut IWICBitmapSource,
-        *const c_void,
-    ) -> HRESULT,
-    Commit: unsafe extern "system" fn(*mut IWICBitmapFrameEncode) -> HRESULT,
-    // GetMetadataQueryWriter unused.
+impl<'a> IWICBitmapFrameEncode<'a> {
+    /// SAFETY: a row has at most `stride` bytes, and `buf` has `stride` bytes for each line.
+    #[inline]
+    unsafe fn write_pixels(&self, lines: u32, stride: u32, buf: &'a [u8]) -> HRESULT {
+        // SAFETY: as in `interface!`, and the caller's.
+        unsafe {
+            ((*self.vt.get()).WritePixels)(self, lines, stride, buf.len() as u32, buf.as_ptr())
+        }
+    }
 }
 
 // ───────────────────────────── GUIDs ────────────────────────────────────────
@@ -770,7 +643,7 @@ const GUID_ContainerFormatHeif: GUID = GUID {
     d4: [0xa3, 0x39, 0x50, 0x07, 0x15, 0xb5, 0x76, 0x3f],
 };
 
-fn container_guid(f: codecs::Format) -> Option<*const GUID> {
+fn container_guid(f: codecs::Format) -> Option<&'static GUID> {
     use codecs::Format::*;
     match f {
         Jpeg => Some(&GUID_ContainerFormatJpeg),
@@ -791,7 +664,7 @@ fn container_guid(f: codecs::Format) -> Option<*const GUID> {
 
 #[link(name = "ole32")]
 unsafe extern "system" {
-    fn CoInitializeEx(reserved: *mut c_void, flags: u32) -> HRESULT;
+    safe fn CoInitializeEx(reserved: Null, flags: u32) -> HRESULT;
     fn CoCreateInstance(
         clsid: *const GUID,
         outer: *mut c_void,
@@ -799,12 +672,12 @@ unsafe extern "system" {
         iid: *const GUID,
         out: *mut *mut c_void,
     ) -> HRESULT;
-    fn CreateStreamOnHGlobal(
-        hglobal: *mut c_void,
+    safe fn CreateStreamOnHGlobal(
+        hglobal: Null,
         delete_on_release: c_int,
-        out: *mut *mut IUnknown,
+        out: &mut Out<IStream>,
     ) -> HRESULT;
-    fn GetHGlobalFromStream(stream: *mut IUnknown, out: *mut *mut c_void) -> HRESULT;
+    safe fn GetHGlobalFromStream(stream: &IStream, out: &mut *mut c_void) -> HRESULT;
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -837,10 +710,10 @@ impl Drop for LockedGlobal {
 /// need. Loaded lazily (`DynLib::open` inside `load_factory`) so the binary
 /// carries no import-table dependency on windowscodecs — nano-server / stripped
 /// containers without the WIC feature still launch and just fall back.
-type WICConvertBitmapSourceFn = unsafe extern "system" fn(
-    dst_fmt: *const GUID,
-    src: *mut IWICBitmapSource,
-    out: *mut *mut IWICBitmapSource,
+type WICConvertBitmapSourceFn = for<'a> extern "system" fn(
+    dst_fmt: &GUID,
+    src: &IWICBitmapSource<'a>,
+    out: &mut Out<IWICBitmapSource<'a>>,
 ) -> HRESULT;
 // PORTING.md §Global mutable state: written once under `FACTORY_ONCE`,
 // read-only thereafter. Fn pointers are `Send + Sync + Copy`, so a plain
@@ -852,37 +725,35 @@ static wicConvertBitmapSource: std::sync::OnceLock<WICConvertBitmapSourceFn> =
 const COINIT_MULTITHREADED: u32 = 0;
 const CLSCTX_INPROC_SERVER: u32 = 1;
 
-thread_local! {
-    static COM_INITIALISED: Cell<bool> = const { Cell::new(false) };
-}
-// PORTING.md §Global mutable state: written once under `FACTORY_ONCE`,
-// read-only thereafter → AtomicPtr (Once provides the happens-before).
-static FACTORY_PTR: core::sync::atomic::AtomicPtr<IWICImagingFactory> =
-    core::sync::atomic::AtomicPtr::new(ptr::null_mut());
-static FACTORY_ONCE: Once = Once::new();
+fn factory() -> Result<&'static IWICImagingFactory, BackendError> {
+    thread_local! {
+        static COM_INITIALISED: Cell<bool> = const { Cell::new(false) };
+    }
+    static FACTORY_PTR: AtomicPtr<IWICImagingFactory> = AtomicPtr::new(ptr::null_mut());
+    static FACTORY_ONCE: Once = Once::new();
 
-fn factory() -> Result<Factory, BackendError> {
     // COM apartment must be entered on the *calling* thread; the factory
     // itself is created once and shared (valid in the MTA).
     if !COM_INITIALISED.get() {
         // S_OK or S_FALSE (already initialised) are both fine.
-        // SAFETY: COINIT_MULTITHREADED with null reserved is the documented form.
-        if unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) } < 0 {
+        if CoInitializeEx(None, COINIT_MULTITHREADED) < 0 {
             return Err(BackendUnavailable);
         }
         COM_INITIALISED.set(true);
     }
-    FACTORY_ONCE.call_once(load_factory);
+    FACTORY_ONCE.call_once(|| load_factory(&FACTORY_PTR));
     // FACTORY_PTR is only written inside FACTORY_ONCE; happens-before via call_once.
-    ptr::NonNull::new(FACTORY_PTR.load(core::sync::atomic::Ordering::Relaxed))
-        .map(Factory)
-        .ok_or(BackendUnavailable)
+    let factory = FACTORY_PTR.load(core::sync::atomic::Ordering::Relaxed);
+    // SAFETY: null, or the process's factory: never released, its library stays loaded, and it is
+    // free-threaded in the MTA, which this thread has entered.
+    unsafe { factory.as_ref() }.ok_or(BackendUnavailable)
 }
 
-fn load_factory() {
+fn load_factory(factory: &AtomicPtr<IWICImagingFactory>) {
     // Resolve the one flat C export first; if windowscodecs.dll isn't present
     // we never attempt CoCreateInstance and the whole backend stays disabled.
-    // SAFETY: a library of the system, which stays loaded, and the type of its export.
+    // SAFETY: a library of the system, which stays loaded, and the type of its export, for every
+    // value of its arguments.
     let convert = unsafe {
         bun_sys::DynLib::open(b"windowscodecs.dll")
             .ok()
@@ -910,7 +781,7 @@ fn load_factory() {
     {
         return;
     }
-    FACTORY_PTR.store(
+    factory.store(
         out as *mut IWICImagingFactory,
         core::sync::atomic::Ordering::Relaxed,
     );
@@ -932,7 +803,7 @@ unsafe extern "system" {
     fn CloseClipboard() -> c_int;
     safe fn IsClipboardFormatAvailable(format: c_uint) -> c_int;
     fn GetClipboardData(format: c_uint) -> *mut c_void;
-    fn RegisterClipboardFormatA(name: *const core::ffi::c_char) -> c_uint;
+    safe fn RegisterClipboardFormatA(name: CStrRef<'_>) -> c_uint;
     safe fn GetClipboardSequenceNumber() -> u32;
 }
 #[link(name = "kernel32")]
@@ -958,8 +829,7 @@ pub(crate) fn has_clipboard_image() -> bool {
         return true;
     }
     for name in NAMED_FORMATS {
-        // SAFETY: name is a static NUL-terminated C string.
-        let id = unsafe { RegisterClipboardFormatA(name.as_ptr()) };
+        let id = RegisterClipboardFormatA(name.into());
         if id != 0 && IsClipboardFormatAvailable(id) != 0 {
             return true;
         }
@@ -995,8 +865,7 @@ pub(crate) fn clipboard() -> Result<Option<Vec<u8>>, BackendError> {
 
     // 1. Registered file-format chunks — copy verbatim.
     for name in NAMED_FORMATS {
-        // SAFETY: name is a static NUL-terminated C string.
-        let id = unsafe { RegisterClipboardFormatA(name.as_ptr()) };
+        let id = RegisterClipboardFormatA(name.into());
         if id != 0 {
             let h = clipboard.data(id);
             if !h.is_null() {

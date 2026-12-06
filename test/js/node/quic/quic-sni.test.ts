@@ -102,7 +102,7 @@ test("an identity with several cert/key pairs installs a matching pair", async (
     alpn: ["quic-test"],
   });
   try {
-    // BoringSSL's legacy API keeps one credential per SSL_CTX: the last pair.
+    // One identity per key type: the last pair.
     expect(await servedCommonName(server.address, "anything.example")).toBe("agent2");
   } finally {
     await server.close();
@@ -622,6 +622,32 @@ test.each([
   } finally {
     await session.close();
   }
+});
+
+test("session.certificate is the one that was served, of several", async () => {
+  const read = (name: string) => readFileSync(join(import.meta.dir, "..", name));
+  const reported = Promise.withResolvers<string | undefined>();
+  await using server = await listen(
+    session => {
+      ignoreErrors(session);
+      session.closed.then(() => reported.reject(new Error("closed before the handshake")), reported.reject);
+      session.onhandshake = () => reported.resolve((session.certificate as X509Certificate | undefined)?.subject);
+    },
+    {
+      sni: {
+        "*": {
+          keys: [createPrivateKey(read("test/fixtures/keys/ml_dsa_65_private_seed_only.pem")), key1],
+          certs: [read("tls/fixtures/ml-dsa-65-cert.pem"), cert1],
+        },
+      },
+      alpn: ["quic-test"],
+    },
+  );
+  const served = await servedCommonName(server.address!, "localhost");
+  expect({ served, reported: await reported.promise }).toEqual({
+    served: "ml-dsa-65-localhost",
+    reported: "CN=ml-dsa-65-localhost",
+  });
 });
 
 test("connect() refuses a servername with a NUL byte", async () => {

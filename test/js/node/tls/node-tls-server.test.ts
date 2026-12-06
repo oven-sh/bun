@@ -4193,6 +4193,16 @@ describe("key/cert arrays", () => {
   });
   const refused = "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE";
 
+  function settingKeyCert(options: tls.SecureContextOptions): tls.TlsOptions {
+    const context = tls.createSecureContext(options);
+    return {
+      ALPNCallback(this: TLSSocket) {
+        this.setKeyCert(context);
+        return "a";
+      },
+    };
+  }
+
   it.each([
     ["RSA, then ECDSA", both, each("agent10.example.com/2", "agent1/1")],
     [
@@ -4235,10 +4245,11 @@ describe("key/cert arrays", () => {
   it.each([
     ["the server's", both],
     ["those of an SNICallback's context", { ...rsa, SNICallback: (_, cb) => cb(null, tls.createSecureContext(both)) }],
+    ["those of setKeyCert()", settingKeyCert(both)],
   ] as [string, tls.TlsOptions][])("sigalgs covers every identity: %s", async (_, identities) => {
     async function servedWith(sigalgs: string) {
       using server = await listen(createServer({ ...identities, sigalgs }, socket => socket.on("error", () => {})));
-      return await servedToEachKindOfClient(server.port, { servername: "agent1" });
+      return await servedToEachKindOfClient(server.port, { servername: "agent1", ALPNProtocols: ["a"] });
     }
     expect({
       "RSA": await servedWith("rsa_pss_rsae_sha256"),
@@ -4426,34 +4437,181 @@ describe("key/cert arrays", () => {
       );
     });
 
-    // setKeyCert() copies one identity. Node takes the one of the last key listed.
-    it.each([
-      ["RSA next to ML-DSA", arrays(mlDsa65, rsa), { "TLS 1.3": servedRsa, "no ML-DSA": servedRsa }],
-      ["ECDSA next to ML-DSA", arrays(mlDsa65, ec), { "TLS 1.3": servedEc, "no ML-DSA": servedEc }],
+    // Node copies the identity of the last key, and refuses the clients of the others.
+    it.skipIf(!process.versions.bun).each([
+      ["RSA, then ML-DSA", arrays(rsa, mlDsa65), each(refused, servedRsa, served65)],
+      ["ML-DSA, then RSA", arrays(mlDsa65, rsa), each(refused, servedRsa, served65)],
+      ["ECDSA, then RSA", arrays(ec, rsa), each(servedEc, servedRsa)],
+      ["all three", arrays(ec, mlDsa65, rsa), each(servedEc, servedRsa, served65)],
       [
-        "ML-DSA when the others have no key",
+        "only ML-DSA has a key",
         { key: [mlDsa65.key], cert: [rsa.cert, ec.cert, mlDsa65.cert] },
-        { "TLS 1.3": served65, "no ML-DSA": refused },
+        each(refused, refused, served65),
       ],
       [
-        "RSA when the others have no key",
+        "only RSA has a key",
         { key: [rsa.key], cert: [rsa.cert, ec.cert, mlDsa65.cert] },
-        { "TLS 1.3": servedRsa, "no ML-DSA": servedRsa },
+        each(refused, servedRsa, servedRsa),
       ],
-    ])("setKeyCert() serves %s", async (_, options, expected) => {
-      const context = tls.createSecureContext(options);
+    ] as const)("setKeyCert() serves every identity of its context, and no other: %s", async (_, options, expected) => {
+      using server = await listen(
+        createServer({ ...thirdRsa, ...settingKeyCert(options as tls.SecureContextOptions) }, socket =>
+          socket.on("error", () => {}),
+        ),
+      );
+      expect(await servedToEachKindOfClient(server.port, { ALPNProtocols: ["a"] })).toEqual(expected);
+    });
+
+    it("setKeyCert() refuses a context in which no certificate has a key", async () => {
+      let threw = false;
       function ALPNCallback(this: TLSSocket) {
-        this.setKeyCert(context);
+        try {
+          this.setKeyCert({ key: [mlDsa65.key], cert: [rsa.cert, ec.cert] });
+        } catch {
+          threw = true;
+        }
         return "a";
       }
-      using server = await listen(createServer({ ALPNCallback }, socket => socket.on("error", () => {})));
-      expect({
-        "TLS 1.3": await served(server.port, { ALPNProtocols: ["a"] }),
-        "no ML-DSA": await served(server.port, {
-          ALPNProtocols: ["a"],
-          sigalgs: "rsa_pss_rsae_sha256:ecdsa_secp256r1_sha256",
-        }),
-      }).toEqual(expected);
+      using server = await listen(createServer({ ...thirdRsa, ALPNCallback }, socket => socket.on("error", () => {})));
+      expect({ served: await served(server.port, { ALPNProtocols: ["a"] }), threw }).toEqual({
+        served: "agent3/1",
+        threw: true,
+      });
+    });
+
+    describe("getCertificate()", () => {
+      const all = arrays(mlDsa65, rsa, ec);
+      const names = (socket: TLSSocket) => [
+        (socket.getCertificate() as PeerCertificate).subject.CN,
+        socket.getX509Certificate()!.toLegacyObject().subject.CN,
+      ];
+      const clients = {
+        "ml-dsa-65-localhost": {},
+        "agent10.example.com": { sigalgs: "ecdsa_secp256r1_sha256" },
+        "agent1": { maxVersion: "TLSv1.2", ciphers: "ECDHE-RSA-AES128-GCM-SHA256" },
+      } as Record<string, tls.ConnectionOptions>;
+
+      /** What each side of one connection says its own certificate is, and what the other side received. */
+      async function exchange(
+        serverOptions: tls.TlsOptions,
+        clientOptions: tls.ConnectionOptions,
+        read: (socket: TLSSocket) => unknown = names,
+      ) {
+        const accepted = Promise.withResolvers<{ reports: unknown; received: unknown }>();
+        const tlsServer = createServer(serverOptions, socket =>
+          accepted.resolve({ reports: read(socket), received: socket.getPeerCertificate().subject?.CN }),
+        );
+        tlsServer.on("tlsClientError", accepted.reject);
+        using server = await listen(tlsServer);
+        const client = connect({ port: server.port, host: "127.0.0.1", rejectUnauthorized: false, ...clientOptions });
+        try {
+          await once(client, "secureConnect");
+          const reports = clientOptions.cert ? names(client) : undefined;
+          return {
+            client: { reports, received: client.getPeerCertificate().subject.CN },
+            server: await accepted.promise,
+          };
+        } finally {
+          client.destroy();
+        }
+      }
+
+      it.each([
+        ["the server's identities", all, {}],
+        [
+          "those of an SNICallback's context",
+          { ...thirdRsa, SNICallback: (_, cb) => cb(null, tls.createSecureContext(all)) },
+          { servername: "a.example" },
+        ],
+        ["those of setKeyCert()", { ...thirdRsa, ...settingKeyCert(all) }, { ALPNProtocols: ["a"] }],
+      ] as [string, tls.TlsOptions, tls.ConnectionOptions][])(
+        "is the one that was served: %s",
+        async (_, serverOptions, clientOptions) => {
+          for (const [name, options] of Object.entries(clients)) {
+            const { client, server } = await exchange(serverOptions, { ...clientOptions, ...options });
+            expect({ received: client.received, reports: server.reports }).toEqual({
+              received: name,
+              reports: [name, name],
+            });
+          }
+        },
+      );
+
+      it("is the one that was served over a Duplex", async () => {
+        const secureContext = tls.createSecureContext(all);
+        for (const [name, options] of Object.entries(clients)) {
+          const [serverSide, clientSide] = duplexPair();
+          const server = new TLSSocket(serverSide, { isServer: true, secureContext });
+          const client = connect({ socket: clientSide, rejectUnauthorized: false, ...options });
+          try {
+            await Promise.all([once(server, "secure"), once(client, "secureConnect")]);
+            expect(names(server)).toEqual([name, name]);
+          } finally {
+            client.destroy();
+            server.destroy();
+          }
+        }
+      });
+
+      it.each([
+        ["ml-dsa-65-localhost", {}],
+        ["agent1", { sigalgs: "rsa_pss_rsae_sha256" }],
+      ])("is the one a client sent: %s", async (name, options) => {
+        const asks = { ...thirdRsa, requestCert: true, rejectUnauthorized: false, ...options };
+        const { client, server } = await exchange(asks, all);
+        expect({ received: server.received, reports: client.reports }).toEqual({
+          received: name,
+          reports: [name, name],
+        });
+      });
+
+      it.each([
+        ["agent10.example.com", all],
+        ["agent1", { key: [ec.key, mlDsa65.key, rsa.key], cert: all.cert }],
+        ["ml-dsa-65-localhost", { key: [ec.key, rsa.key, mlDsa65.key], cert: all.cert }],
+        ["agent1", { key: [rsa.key], cert: all.cert }],
+      ])("is the one of the last key when a client sent none: %s", async (name, identities) => {
+        expect((await exchange(thirdRsa, identities)).client.reports).toEqual([name, name]);
+      });
+
+      // Node reports the one of the last key, whichever the session began with.
+      it.skipIf(!process.versions.bun)("is the one that fits the client on a resumed session", async () => {
+        let accepted = Promise.withResolvers<unknown>();
+        const tlsServer = createServer(all, socket => {
+          accepted.resolve([socket.isSessionReused(), ...names(socket)]);
+          socket.end("x");
+        });
+        tlsServer.on("tlsClientError", error => accepted.reject(error));
+        using server = await listen(tlsServer);
+        const reports: unknown[] = [];
+        let session: Buffer | undefined;
+        for (let i = 0; i < 2; i++) {
+          const client = connect({ port: server.port, host: "127.0.0.1", rejectUnauthorized: false, session });
+          client.on("session", ticket => (session = ticket));
+          await once(client.resume(), "end");
+          client.destroy();
+          reports.push(await accepted.promise);
+          accepted = Promise.withResolvers();
+        }
+        expect(reports).toEqual([
+          [false, "ml-dsa-65-localhost", "ml-dsa-65-localhost"],
+          [true, "ml-dsa-65-localhost", "ml-dsa-65-localhost"],
+        ]);
+      });
+
+      it("follows a setKeyCert() after the handshake", async () => {
+        const { server } = await exchange(all, {}, socket => {
+          socket.setKeyCert(thirdRsa);
+          return names(socket);
+        });
+        expect(server.reports).toEqual(["agent3", "agent3"]);
+      });
+
+      it.skipIf(!process.versions.bun)("outlives the connection and the context", async () => {
+        const { server } = await exchange(arrays(rsa, mlDsa87), {}, socket => socket.getX509Certificate());
+        Bun.gc(true);
+        expect((server.reports as crypto.X509Certificate).publicKey.asymmetricKeyType).toBe("ml-dsa-87");
+      });
     });
 
     it.each([
@@ -4513,7 +4671,7 @@ describe("key/cert arrays", () => {
       for (const ca of [undefined, roots]) {
         const { promise, resolve } = Promise.withResolvers<string>();
         const checkServerIdentity = () => undefined;
-        const base = { port, host: "127.0.0.1", rejectUnauthorized: false, checkServerIdentity };
+        const base = { port, host: "127.0.0.1", rejectUnauthorized: false, checkServerIdentity, ALPNProtocols: ["a"] };
         const socket = connect({ ...base, ...options, ca }, () => {
           let c = socket.getPeerCertificate(true);
           const names = [c.subject.CN];
@@ -4559,6 +4717,18 @@ describe("key/cert arrays", () => {
       [
         "in the pfx array of a secureContext",
         { secureContext: tls.createSecureContext({ pfx }) },
+        "ca6: authorized",
+        "ca4: authorized",
+      ],
+      [
+        "in the server's `ca`, for setKeyCert()",
+        { ...thirdRsa, ca: [ca4, ca6], ...settingKeyCert({ key, cert: [rsaLeaf, ecLeaf] }) },
+        "ca6: authorized",
+        "ca4: authorized",
+      ],
+      [
+        "in the `ca` of the context given to setKeyCert()",
+        { ...thirdRsa, ...settingKeyCert({ key, cert: [rsaLeaf, ecLeaf], ca: [ca4, ca6] }) },
         "ca6: authorized",
         "ca4: authorized",
       ],

@@ -1,7 +1,7 @@
 #pragma once
 #include "Bindgen/IDLConvertBase.h"
 #include "Bindgen/IDLConvertNumbers.h"
-#include "Bindgen/IDLTypes.h"
+#include "Bindgen/BindgenIDLTypes.h"
 #include "Bindgen/JSBytesView.h"
 #include "JSDOMConvert.h"
 #include <JavaScriptCore/ArgList.h>

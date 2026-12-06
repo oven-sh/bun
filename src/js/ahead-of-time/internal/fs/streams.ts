@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 8ead2f7879c53cf345339a0e3d03a96b3bf6579c9a795f9004acddcda7386bbe.
+// Written against that file with the SHA-256 f18653e9db39660ab851b06323a001525a0fc8244acaa52b59bc362cf64a5364.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -277,6 +277,8 @@ function ReadStream(
   }
 
   options = copyObject(getStreamOptions(options));
+
+  if (options.highWaterMark === undefined) options.highWaterMark = 64 * 1024;
 
   // Only buffers are supported.
   options.decodeStrings = true;

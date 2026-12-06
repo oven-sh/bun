@@ -471,14 +471,6 @@ private:
 
             /* node:http parses on behind a complete response that closes the connection, like llhttp, and stops at the next request. */
             if constexpr (IsNodeHttp) {
-                /* The HTTP part of this read ends with the body of an Upgrade request, so what waits for that end runs ahead of it. */
-                if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->socketData && httpRequest->isUpgradeWithBody()) [[unlikely]] {
-                    httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_NODE_NOTIFY_READ_PARSED;
-                    httpContextData->nodeHttpHooks->onReadParsed(httpResponseData->socketData);
-                    if (isClosedOrUpgraded((us_socket_t *) s) || isShutDownByOwner<IsNodeHttp>((us_socket_t *) s)) {
-                        return nullptr;
-                    }
-                }
                 if (httpResponseData->isDrainingBeforeClose()) [[unlikely]] {
                     return stopBehindClosingResponse((us_socket_t *) s, httpResponseData);
                 }

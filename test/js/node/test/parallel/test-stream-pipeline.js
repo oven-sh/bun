@@ -270,11 +270,7 @@ tmpdir.refresh();
 
 {
   const server = http.createServer(common.mustCallAtLeast((req, res) => {
-    pipeline(req, res, common.mustCall((err) => {
-      // The client destroys the request body source before EOF below, so the
-      // echoed response cannot finish successfully either.
-      assert.strictEqual(err?.code, 'ERR_STREAM_PREMATURE_CLOSE');
-    }));
+    pipeline(req, res, common.mustSucceed());
   }));
 
   server.listen(0, common.mustCall(() => {

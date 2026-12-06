@@ -34,6 +34,7 @@ const {
   packageTypeOf,
   resolveWithPlugins,
   stringify,
+  throwIfWithoutDrive,
   throwUnknownModuleFormat,
   urlOfResolved,
   urlToKey,
@@ -281,6 +282,7 @@ function javaScriptCode(key: string, source, isTypeScript: boolean, moduleType: 
 // A hook that gives no source leaves the file to the loader of require(), which tells for itself what is in it.
 function codeOfRequiredFile(key: string, url: string) {
   if (mayBeLoadedByPlugin(key) && key === urlToKey(url)) return undefined;
+  throwIfWithoutDrive(url);
   const source = readFileSync(new URL(url));
   const path = withoutQuery(key);
   let loader = defaultLoaderOfPath(path, false);
@@ -295,7 +297,7 @@ function translate(key: string, url: string, { format, source, isDefault }: Load
     if (!isExistingBuiltinURL(url)) throw $ERR_UNKNOWN_BUILTIN_MODULE(`No such built-in module: ${url}`);
     return undefined;
   }
-  if (isDefault) return undefined;
+  if (isDefault) return format === "bun" ? undefined : void throwIfWithoutDrive(url);
   switch (format) {
     case "module":
       return javaScriptCode(key, source, false, ModuleType.ESM);
@@ -579,6 +581,7 @@ function loadRequiredWithHooks(url: string, format, defaultFormat): Loaded {
           source = stringify(getSource(new URL(urlFromHook)));
           break;
         }
+        throwIfWithoutDrive(urlFromHook);
         const path = withoutQuery(urlToKey(urlFromHook));
         source = virtualFiles?.readSource(path) ?? readFileSync(path, "utf8");
         break;
@@ -614,6 +617,7 @@ function resolveRequireOfCustomized(args: unknown[]) {
     if (URL.canParse(specifier) && isOfPlugin(specifier)) return urlToKey(specifier);
     const resolution =
       hooksThread!.resolve(specifier, parentURL, importAttributes) ?? defaultResolve(specifier, { parentURL });
+    throwIfWithoutDrive(resolution.url);
     return urlToKey(resolution.url);
   }
 
@@ -686,6 +690,7 @@ function resolveRequireWithSyncHooks(args: unknown[]): string {
   let { url } = resolution;
   if (isBuiltin(url) || isBuiltinOfBun(url)) url = keyToURL(url);
   if (!isExistingBuiltinURL(url)) {
+    throwIfWithoutDrive(url);
     return isRequireResolve ? urlToKey(url) : remember(resolution);
   }
 

@@ -433,6 +433,19 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     ],
     ["if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel) {", permitsProcess],
   ],
+  "internal/fs/cp-sync.ts": [
+    [
+      'const hasPermissionModel: boolean = !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();',
+      permitsProcess,
+    ],
+    ["if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel) {", permitsProcess],
+  ],
+  "node/fs.promises.ts": [
+    [
+      'process.platform === "win32" && !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();',
+      permitsProcess,
+    ],
+  ],
   "node/fs.ts": [
     ['if (!IS_COMPILED_AHEAD_OF_TIME && error?.code === "ERR_ACCESS_DENIED") throw error;', permitsProcess],
     ['if (!IS_COMPILED_AHEAD_OF_TIME && require("internal/process/permission").isEnabled()) {', permitsProcess],

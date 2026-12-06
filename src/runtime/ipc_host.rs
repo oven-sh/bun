@@ -201,6 +201,7 @@ pub(crate) fn do_send(
                 }
                 #[cfg(windows)]
                 {
+                    bun_uws::socket_transfer::bsd_socket_listen_before_export(fd.native() as _);
                     zig_handle = Handle::init_export(fd, peer_pid, handle, gives_bound_fd_away);
                 }
             }

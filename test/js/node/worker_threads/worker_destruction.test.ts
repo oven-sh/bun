@@ -141,8 +141,6 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
     const pipeName = suffix => "\\\\\\\\.\\\\pipe\\\\" + workerData + suffix;
     const idleCmd = [process.execPath, "-e", "setTimeout(() => {}, 30_000)"];
     const childPids = [];
-    // Workers ignore trackUnmanagedFds, so what fs.open() returned is closed by main.js.
-    const unmanagedFds = [];
     const strongRefs = [];
     const payload = Buffer.alloc(4 << 20);
     const spawn = (cmd, options) => {
@@ -221,7 +219,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
     ],
     [
       "file streams",
-      `fs.writeFileSync("payload", payload); const fd = fs.openSync("payload"); unmanagedFds.push(fd); strongRefs.push(Bun.file("payload").stream().getReader().read(), fs.createReadStream("", { fd, autoClose: false }).resume()); const sink = Bun.file("sink").writer(); sink.write(payload); sink.flush()`,
+      `fs.writeFileSync("payload", payload); const fd = fs.openSync("payload"); strongRefs.push(Bun.file("payload").stream().getReader().read(), fs.createReadStream("", { fd, autoClose: false }).resume()); const sink = Bun.file("sink").writer(); sink.write(payload); sink.flush()`,
     ],
     ["pending stdin read", `Bun.stdin.stream().getReader().read()`],
     [
@@ -241,7 +239,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
           ${prelude}
           (async () => {
             ${openScript};
-            parentPort.postMessage({ childPids, unmanagedFds });
+            parentPort.postMessage({ childPids });
             setImmediate(() => { ${exitScript} });
             parentPort.on("message", () => {});
           })();
@@ -287,11 +285,10 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
               const worker = new Worker(__dirname + "/worker.js", { workerData: "bun-test-" + process.pid });
               worker.on("error", error => error.message === "expected" || console.error(error));
               const exited = new Promise(resolve => worker.once("exit", resolve));
-              const [{ childPids, unmanagedFds }] = await once(worker, "message");
+              const [{ childPids }] = await once(worker, "message");
               if (${!exitScript}) worker.terminate();
               exitCodes.push(await exited);
               for (const pid of childPids) try { process.kill(pid, "SIGKILL"); } catch {}
-              for (const fd of unmanagedFds) require("fs").closeSync(fd);
             };
             await round();
             await round();

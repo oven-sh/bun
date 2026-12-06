@@ -801,8 +801,7 @@ describe("backpressure", () => {
         const ended = Promise.withResolvers<any>();
         const handled = Promise.withResolvers<http.ServerResponse>();
         await using server = createServer(false, (req, res) => {
-          res.write(Buffer.alloc(16 * 1024 * 1024), written.resolve);
-          res.end(ended.resolve);
+          writeBodyInChunks(res, false, ended.resolve, written.resolve);
           handled.resolve(res);
         });
         await once(server.listen(0, "127.0.0.1"), "listening");
@@ -877,10 +876,11 @@ describe("backpressure", () => {
         client.send("GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n");
         await Promise.race([handled.second.promise, client.done]);
         // The client has not read anything yet.
+        if (process.platform !== "win32") expect(backlog).toBe(true);
         if (backlog) expect(events).toEqual([]);
         client.destroy();
         await closed.promise;
-        expect(events).toEqual(["request aborted", "close"]);
+        expect(events).toEqual([backlog ? "request aborted" : "finish, request destroyed: false", "close"]);
       },
     );
 
@@ -1271,11 +1271,26 @@ describe("backpressure", () => {
         await Promise.race([handled.promise, client.done]);
         await ping(server.port, tls);
         // The client has not read anything yet.
-        if (socket.writableLength > 0) expect(events).toEqual([]);
+        const backlog = socket.writableLength > 0;
+        if (process.platform !== "win32") expect(backlog).toBe(true);
+        if (backlog) expect(events).toEqual([]);
         client.destroy();
         await closed.promise;
-        expect(events).toEqual(["end callback", "close"]);
-        expect(state).toEqual({ writableFinishedAtClose: false, streamFinished: "ERR_STREAM_PREMATURE_CLOSE" });
+        expect({ events, ...state }).toEqual(
+          backlog
+            ? {
+                events: ["end callback", "close"],
+                writableFinishedAtClose: false,
+                streamFinished: "ERR_STREAM_PREMATURE_CLOSE",
+              }
+            : {
+                events: ["end callback", "finish", "close"],
+                writableFinishedAtFinish: true,
+                tornDownAtFinish: false,
+                writableFinishedAtClose: true,
+                streamFinished: "ok",
+              },
+        );
       });
 
       // The server side drops the connection (a timeout handler does this). The

@@ -336,6 +336,7 @@ fn process_inotify_event_batch(
         thread,
         last_event_index + 1,
         &changed_filepaths[..name_off as usize],
+        true,
     );
 }
 

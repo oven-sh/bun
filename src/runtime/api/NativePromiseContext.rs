@@ -260,8 +260,6 @@ impl Taskable for DeferredDerefTask {
     const TAG: TaskTag = task_tag::NativePromiseContextDeferredDerefTask;
     type Payload = Self;
     /// The deref it defers is script-free, so do it.
-    // Out of line, the linker folds it with the entry point that has the same body, which `--trim` then keeps.
-    #[inline(always)]
     fn release_unrun(task: Self) {
         task.run_from_js_thread();
     }

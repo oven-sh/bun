@@ -37,7 +37,7 @@ class UDP {
   #fd = -1;
 
   get fd() {
-    return process.platform === "win32" ? UV_EBADF : this.#fd;
+    return process.platform === "win32" && this.#fd >= 0 ? UV_EBADF : this.#fd;
   }
 
   bind(address: string | null | undefined, port: number | null | undefined, flags: number | null | undefined) {

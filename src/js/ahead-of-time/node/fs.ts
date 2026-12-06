@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9f7ffb18252ca8ffe6e9c54a9e6fc06818574fa62243cce914e782495cc0f20e.
+// Written against that file with the SHA-256 50115d2e5c8b30cf568d46cd72399e0723d81574a9f65627eafd94172c31c194.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
@@ -1381,15 +1381,22 @@ class Dir {
     return p;
   }
 
+  #readdirOptions() {
+    const options = {
+      withFileTypes: true as const,
+      encoding: this.#options?.encoding,
+      recursive: this.#options?.recursive,
+    };
+    // Does not follow links.
+    $putByIdDirectPrivate(options as any, "internal", true);
+    return options;
+  }
+
   readSync() {
     if (this.#handle < 0) throw $ERR_DIR_CLOSED();
     if (this.#pendingCount > 0) throw this.#dirConcurrentError();
 
-    let entries = (this.#entries ??= fs.readdirSync(this.#path, {
-      withFileTypes: true,
-      encoding: this.#options?.encoding,
-      recursive: this.#options?.recursive,
-    }));
+    let entries = (this.#entries ??= fs.readdirSync(this.#path, this.#readdirOptions()));
     return this.#entriesIdx < entries.length ? entries[this.#entriesIdx++] : null;
   }
 
@@ -1413,13 +1420,7 @@ class Dir {
     if (this.#handle < 0) throw $ERR_DIR_CLOSED();
     const entries = this.#entries;
     if (entries) return this.#entriesIdx < entries.length ? entries[this.#entriesIdx++] : null;
-    return fs
-      .readdir(this.#path, {
-        withFileTypes: true,
-        encoding: this.#options?.encoding,
-        recursive: this.#options?.recursive,
-      })
-      .then(this.#onReaddir.bind(this));
+    return fs.readdir(this.#path, this.#readdirOptions()).then(this.#onReaddir.bind(this));
   }
 
   #onReaddir(entries: DirentType[]) {

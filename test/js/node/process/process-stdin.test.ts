@@ -2576,3 +2576,21 @@ test.skipIf(!isWindows).each([
   // As in Node.js, the order is not certain. On a busy machine, it is one in two.
   expect(receivedCount).toBe(3);
 });
+
+test("a piped stdin and a tty.ReadStream have the default highWaterMark of streams", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `require("stream").setDefaultHighWaterMark(false, 1234);
+       console.log(process.stdin.readableHighWaterMark, new (require("tty").ReadStream)(0).readableHighWaterMark);
+       process.exit(0);`,
+    ],
+    env: bunEnv,
+    stdin: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("1234 1234\n");
+  expect(exitCode).toBe(0);
+});

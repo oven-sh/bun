@@ -4127,7 +4127,7 @@ extern "C" JSC::EncodedJSValue Bun__JSValue__call(JSC::JSGlobalObject* globalObj
     for (size_t i = 0; i < argumentCount; i++) {
 
 #if ASSERT_ENABLED
-        ASSERT_WITH_MESSAGE(!JSValue::decode(arguments[i]).isEmpty(), "arguments[%lu] is JSValue.zero. This will cause a crash.", i);
+        ASSERT_WITH_MESSAGE(!JSValue::decode(arguments[i]).isEmpty(), "arguments[%zu] is JSValue.zero. This will cause a crash.", i);
         if (JSC::JSValue::decode(arguments[i]).isCell()) {
             JSC::Integrity::auditCellFully(vm, JSC::JSValue::decode(arguments[i]).asCell());
         }
@@ -5134,24 +5134,14 @@ extern "C" bool JSC__JSValue__deleteProperty(JSC::EncodedJSValue target, JSC::JS
 
 extern "C" bool JSC__JSValue__isCompiledGenerator(JSC::EncodedJSValue encodedValue)
 {
-#if ENABLE(AOT)
     JSValue value = JSValue::decode(encodedValue);
     return value.isCell() && value.asCell()->vm().hasCompiledCode() && JSC::AOT::isGeneratorObject(value.asCell());
-#else
-    UNUSED_PARAM(encodedValue);
-    return false;
-#endif
 }
 
 extern "C" bool JSC__JSValue__isPlaceholderForOmittedBuiltin(JSC::EncodedJSValue encodedValue)
 {
-#if ENABLE(AOT)
     JSValue value = JSValue::decode(encodedValue);
     return value.isCell() && value.asCell()->vm().hasCompiledCode() && JSC::AOT::isPlaceholderForOmittedBuiltin(value.asCell());
-#else
-    UNUSED_PARAM(encodedValue);
-    return false;
-#endif
 }
 
 bool JSC__JSValue__isClass(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1)
@@ -6208,7 +6198,6 @@ static void JSC__JSValue__forEachPropertyImpl(JSC::EncodedJSValue JSValue0, JSC:
         Identifier key;
         unsigned attributes;
     };
-#if ENABLE(AOT)
     // A compiled object stands in the place of an ordinary one, whose properties the quick walk below takes from its Structure: in the order of their creation, enumerable or not.
     WTF::Vector<SnapshottedProperty, 16> propertiesOfCompiledObject;
     MarkedArgumentBuffer valuesOfCompiledObject;
@@ -6239,13 +6228,6 @@ static void JSC__JSValue__forEachPropertyImpl(JSC::EncodedJSValue JSValue0, JSC:
     };
     bool fast = !nonIndexedOnly && canWalkQuickly(object);
     bool hasNoOwnProperty = listsCompiledObject ? propertiesOfCompiledObject.isEmpty() : structure->outOfLineSize() == 0 && structure->inlineSize() == 0;
-#else
-    auto canWalkQuickly = [&](JSC::JSObject* walkedObject) {
-        return canPerformFastPropertyEnumerationForIterationBun(walkedObject->structure());
-    };
-    bool fast = !nonIndexedOnly && canWalkQuickly(object);
-    bool hasNoOwnProperty = structure->outOfLineSize() == 0 && structure->inlineSize() == 0;
-#endif
 
     if (fast) {
         if (hasNoOwnProperty) {

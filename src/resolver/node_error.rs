@@ -4,6 +4,7 @@
 use bstr::BStr;
 use bun_core::strings;
 use bun_paths::Path;
+use bun_sys::permission::namespaced;
 
 use crate::dir_info::DirInfoRef;
 use crate::package_json::{ExportsMap, PackageJSON, Resolution, Status};
@@ -99,7 +100,8 @@ impl NodeError {
         specifier: &[u8],
         importer: Importer<'_>,
     ) -> NodeError {
-        let mut message = format!("Invalid package config {}", BStr::new(path));
+        let path = namespaced(path);
+        let mut message = format!("Invalid package config {}", BStr::new(&path));
         if importer.is_esm {
             let (specifier, importer) = (BStr::new(specifier), BStr::new(importer.path));
             message += &format!(" while importing \"{specifier}\" from {importer}");
@@ -260,7 +262,8 @@ impl crate::Resolver<'_> {
         if let Some(folder) = self.findings.folder_with_unreadable_package_json {
             let path = Path::from_parts(&[folder, b"package.json"]);
             let error = bun_sys::File::read_from(bun_sys::Fd::cwd(), &path).err()?;
-            let (path, reason) = (BStr::new(path.as_bytes()), error.uv_code_label()?.1);
+            let path = namespaced(&path);
+            let (path, reason) = (BStr::new(&path), error.uv_code_label()?.1);
             let message = format!("Cannot read package config {path}: {reason}.");
             return Some(NodeError::new("ERR_INVALID_PACKAGE_CONFIG", message));
         }

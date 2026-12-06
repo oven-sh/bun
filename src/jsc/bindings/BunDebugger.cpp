@@ -1774,6 +1774,13 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
     // once the new IO actually started. https://github.com/nodejs/node/blob/main/src/inspector_agent.cc
     Debugger__clearDebugEnd();
     acceptConnectionsAgain(globalObject);
+
+    // Not through process.stderr: nothing queued there is written while the thread waits for a client.
+    if (callFrame->argument(1).isTrue()) {
+        auto lines = makeUTF8CString(makeString("Debugger listening on "_s, resolvedUrl, "\nFor help, see: https://nodejs.org/learn/getting-started/debugging\n"_s));
+        fwrite(lines.span().data(), 1, lines.length(), stderr);
+    }
+
     return JSValue::encode(jsString(vm, resolvedUrl));
 }
 

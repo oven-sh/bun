@@ -1,7 +1,13 @@
 // Hardcoded module "node:child_process"
 const EventEmitter = require("node:events");
 const { asyncWrap, kHandle, builtinChannel, ErrnoException, reportUncaughtException } = require("internal/shared");
-const { kBunEnv, asOfChildProcess, parseEnvPairs, spawnSync: spawnOfBinding } = require("internal/spawn");
+const {
+  kBunEnv,
+  asOfChildProcess,
+  parseEnvPairs,
+  spawnSync: spawnOfBinding,
+  toSignalOfPlatform,
+} = require("internal/spawn");
 const activeResources = IS_COMPILED_AHEAD_OF_TIME ? undefined : require("internal/process/active_resources");
 const {
   validateBoolean,
@@ -1696,10 +1702,11 @@ class ChildProcess extends EventEmitter {
       }
 
       try {
-        handle.kill(signal);
+        handle.kill(signal === getSignals().SIGWINCH ? signal : toSignalOfPlatform(signal));
         this.killed = true;
         return true;
-      } catch (e) {
+      } catch (e: any) {
+        if (e?.code === "EINVAL" || e?.code === "ENOSYS") throw e;
         this.emit("error", e);
       }
     }

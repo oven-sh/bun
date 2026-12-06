@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tty.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1f7f8420e009a11db19306a7c6b89d868105eb7f82ecfb029936a007ff09c4fb.
+// Written against that file with the SHA-256 8fca720da6f72aa365f8968ca24b7ebebd5f373cc59be365c6c0ade22fee8172.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 // Hardcoded module "node:tty"
 
@@ -84,7 +84,7 @@ function ReadStream(this: $Node.TTYReadStream, fd: number | null): void {
   }
   // process.stdin
   if (fd !== null) validateFd(fd);
-  require("internal/fs/streams").ReadStream.$apply(this, ["", { fd }]);
+  require("internal/fs/streams").ReadStream.$apply(this, ["", { fd, highWaterMark: null }]);
   this.isRaw = false;
   this.rawMode = false;
   // Only set isTTY to true if the fd is actually a TTY

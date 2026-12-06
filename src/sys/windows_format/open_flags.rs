@@ -3,12 +3,18 @@
 use crate::{Mode, O};
 
 // Only `from_uv` sets these.
-const WRITE_THROUGH: i32 = 0o10000;
-const EXCLUSIVE_LOCK: i32 = 0o20000;
+const DSYNC: i32 = 0o10000;
+pub(crate) const EXCLUSIVE_LOCK: i32 = 0o20000;
 const DIRECT: i32 = 0o40000;
+
+pub(crate) const SYNC: i32 = 0o4000000;
 
 /// Cache hint for sequential access.
 pub const SEQUENTIAL: i32 = 0o100000;
+
+/// `_O_TEMPORARY`. Opening ignores it, the permission model counts it as a write.
+pub const TEMPORARY: i32 = 0o400;
+pub const UV_TEMPORARY: i32 = 0x0040;
 
 /// The values of `fs.constants` and the flags they map to.
 const UV_FLAGS: [(i32, i32); 10] = [
@@ -19,8 +25,8 @@ const UV_FLAGS: [(i32, i32); 10] = [
     (0x0200, O::TRUNC),
     (0x0400, O::EXCL),
     (0x0200_0000, DIRECT),
-    (0x0400_0000, WRITE_THROUGH),
-    (0x0800_0000, WRITE_THROUGH),
+    (0x0400_0000, DSYNC),
+    (0x0800_0000, SYNC),
     (0x1000_0000, EXCLUSIVE_LOCK),
 ];
 
@@ -68,6 +74,15 @@ pub(crate) struct CreateParams {
     pub(crate) should_truncate: bool,
 }
 
+/// `None` for an invalid combination of flags.
+pub(crate) fn caching_options(flags: i32) -> Option<u32> {
+    let option = |flag, option| if flags & flag != 0 { option } else { 0 };
+    let is_valid = flags & DIRECT == 0 || flags & O::APPEND == 0;
+    is_valid.then(|| {
+        option(DIRECT, FILE_NO_INTERMEDIATE_BUFFERING) | option(DSYNC | SYNC, FILE_WRITE_THROUGH)
+    })
+}
+
 /// `mode` already has the umask applied. `None` for an invalid combination of flags.
 pub(crate) fn translate(flags: i32, mode: Mode) -> Option<CreateParams> {
     let has = |flag| flags & flag != 0;
@@ -99,18 +114,12 @@ pub(crate) fn translate(flags: i32, mode: Mode) -> Option<CreateParams> {
         options |= FILE_NON_DIRECTORY_FILE;
     }
 
+    options |= caching_options(flags)?;
     if has(DIRECT) {
-        if has(O::APPEND) {
-            return None;
-        }
         access &= !FILE_APPEND_DATA;
-        options |= FILE_NO_INTERMEDIATE_BUFFERING;
     }
     if has(SEQUENTIAL) {
         options |= FILE_SEQUENTIAL_ONLY;
-    }
-    if has(WRITE_THROUGH) {
-        options |= FILE_WRITE_THROUGH;
     }
 
     let mut attributes = FILE_ATTRIBUTE_NORMAL;
@@ -137,6 +146,7 @@ mod tests {
         assert_eq!(from_uv(0x70A), flags);
         assert_eq!(to_uv(flags), 0x70A);
         assert_eq!(from_uv(0x2000_1070 | 1), O::WRONLY);
+        assert_eq!(to_uv(SYNC), 0x0800_0000);
     }
 
     #[test]
@@ -153,6 +163,7 @@ mod tests {
             (0x108, 0x12_008D, 3, 0x4020),
             (0x0200_0001, 0x12_0192, 1, 0x4028),
             (0x0400_0001, 0x12_0196, 1, 0x4022),
+            (0x0800_0001, 0x12_0196, 1, 0x4022),
             (0x0C00_0001, 0x12_0196, 1, 0x4022),
         ] {
             let expected = CreateParams {

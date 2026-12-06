@@ -62,6 +62,7 @@ import fs, {
 } from "node:fs";
 import * as os from "node:os";
 import path, { dirname, relative, resolve } from "node:path";
+import { getDefaultHighWaterMark, setDefaultHighWaterMark } from "node:stream";
 import { inspect, promisify } from "node:util";
 
 import _promises, { type FileHandle } from "node:fs/promises";
@@ -1114,6 +1115,10 @@ it.concurrent("copyFile to an empty destination path fails with ENOENT in the pr
 });
 
 describe("mkdirSync", () => {
+  it.each([".", "./", ".."])("accepts %j, which exists, when recursive", path => {
+    expect(mkdirSync(path, { recursive: true })).toBeUndefined();
+  });
+
   it("should create a directory", () => {
     const now = Date.now().toString();
     const base = join(now, ".mkdirSync", "1234", "hi");
@@ -1878,6 +1883,97 @@ it("readdir with { encoding: 'buffer' } returns Buffer entries", async () => {
   expect(
     summarize((await promisify(fs.readdir)(String(dir), { encoding: "buffer" } as const)) as unknown as Buffer[]),
   ).toEqual(expected);
+});
+
+it("readdir({ recursive: true }) follows links to directories, also the one that it is given", async () => {
+  using dir = tempDir("readdir-recursive-links", { "target/inner/file": "", "root/gone": {} });
+  const at = (...names: string[]) => join(String(dir), ...names);
+  symlinkSync(at("target"), at("root", "link"), "junction");
+  symlinkSync(at("root", "gone"), at("root", "dangling"), "junction");
+  rmdirSync(at("root", "gone"));
+  symlinkSync(at("root"), at("link-to-root"), "junction");
+  const expected = ["dangling", "link", join("link", "inner"), join("link", "inner", "file")];
+  for (const root of [at("root"), at("link-to-root")]) {
+    expect(readdirSync(root, { recursive: true })).toEqual(expected);
+    expect(await promises.readdir(root, { recursive: true })).toEqual(expected);
+  }
+});
+
+describe("a recursive listing ends at a link to a directory that it is inside of", () => {
+  const paths = (root: string, entries: Dirent[]) => entries.map(it => relative(root, join(it.parentPath, it.name)));
+  const recursive = true;
+  const followers = {
+    readdirSync: (root: string) => readdirSync(root, { recursive }),
+    "readdirSync withFileTypes": (root: string) => paths(root, readdirSync(root, { recursive, withFileTypes: true })),
+    readdir: (root: string) => promisify(fs.readdir)(root, { recursive } as any),
+    "promises.readdir": (root: string) => promises.readdir(root, { recursive }),
+    "promises.readdir withFileTypes": async (root: string) =>
+      paths(root, await promises.readdir(root, { recursive, withFileTypes: true })),
+  };
+  function cycles() {
+    const dir = tempDir("readdir-recursive-cycles", { "a/b": {}, "c": {} });
+    const link = (from: string, to: string) => symlinkSync(join(String(dir), to), join(String(dir), from), "junction");
+    link("a/b/root", "");
+    link("a/b/up", "a");
+    link("a/to-c", "c");
+    link("c/to-a", "a");
+    return dir;
+  }
+  const withoutFollowing = ["a", "c", "a/b", "a/to-c", "c/to-a", "a/b/root", "a/b/up"];
+  const sorted = (entries: unknown) => (entries as string[]).map(it => it.replaceAll("\\", "/")).sort();
+
+  it.each(Object.entries(followers))("%s", async (_, list) => {
+    using dir = cycles();
+    expect(sorted(await list(String(dir)))).toEqual(
+      sorted([...withoutFollowing, ...["a/to-c/to-a", "c/to-a/b", "c/to-a/to-c", "c/to-a/b/root", "c/to-a/b/up"]]),
+    );
+  });
+
+  it("opendir does not follow links", async () => {
+    using dir = cycles();
+    const root = String(dir);
+    const entries = await Array.fromAsync(await promises.opendir(root, { recursive }));
+    expect(sorted(paths(root, entries))).toEqual(sorted(withoutFollowing));
+    const handle = fs.opendirSync(root, { recursive });
+    entries.length = 0;
+    for (let entry; (entry = handle.readSync());) entries.push(entry);
+    handle.closeSync();
+    expect(sorted(paths(root, entries))).toEqual(sorted(withoutFollowing));
+  });
+
+  it.if(isWindows).each(Object.entries(followers))("%s lists a link to itself", async (_, list) => {
+    using dir = tempDir("readdir-recursive-self", {});
+    symlinkSync(join(String(dir), "self"), join(String(dir), "self"), "junction");
+    expect(await list(String(dir))).toEqual(["self"]);
+  });
+});
+
+it.if(isWindows).each(["aux.log", "td."])("writeFile opens the same %j with the flag as", async name => {
+  using dir = tempDir("write-file-sync-name", {});
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `for (const flag of ["a", "as"]) fs.writeFileSync("${name}", flag, { flag });`],
+    cwd: String(dir),
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  expect(await proc.exited).toBe(0);
+  expect(readdirSync(String(dir))).toEqual([name]);
+  expect(readFileSync(join(String(dir), name), "utf8")).toBe("aas");
+});
+
+it.if(isWindows)("writeFile opens the file as open does when the flags ask for more", async () => {
+  using dir = tempDir("write-file-flags", {});
+  const file = join(String(dir), "file");
+  const { O_APPEND, O_CREAT, O_DIRECT, O_DSYNC, O_SYNC, O_TRUNC, O_WRONLY } = constants;
+  const refused = O_WRONLY | O_CREAT | O_APPEND | O_DIRECT;
+  const EINVAL = expect.objectContaining({ code: "EINVAL", syscall: "open" });
+  expect(() => openSync(file, refused)).toThrow(EINVAL);
+  expect(() => writeFileSync(file, "x", { flag: refused as any })).toThrow(EINVAL);
+  expect(await promises.writeFile(file, "x", { flag: refused }).catch(error => error)).toEqual(EINVAL);
+  writeFileSync(file, "longer");
+  for (const sync of [O_SYNC, O_DSYNC]) writeFileSync(file, "a", { flag: (O_WRONLY | O_TRUNC | sync) as any });
+  writeFileSync(file, "b", { flag: "as" });
+  expect(readFileSync(file, "utf8")).toBe("ab");
 });
 
 // The error cleanup path previously called MarkedArrayBuffer.destroy() on
@@ -2929,7 +3025,7 @@ it("readFile with a `buffer` function: err.path is the path that was passed", as
     cmd: [
       bunExe(),
       "-e",
-      `const text = Buffer.alloc(900, "./").toString() + "folder";
+      `const text = process.cwd() + Buffer.alloc((900 - process.cwd().length) & ~1, "/.").toString() + "/folder";
        const path = new TextEncoder().encode(text);
        const others = [];
        try {
@@ -3566,6 +3662,13 @@ describe("open/mkdir mode string validation matches node", () => {
 });
 
 describe("writeFileSync", () => {
+  it.each(["", "a"])("fails to open a directory for %j", data => {
+    using dir = tempDir("write-file-to-directory", {});
+    expect(() => writeFileSync(String(dir), data)).toThrow(
+      expect.objectContaining({ code: "EISDIR", syscall: "open", path: String(dir) }),
+    );
+  });
+
   it("works", () => {
     const path = `${tmpdirSync()}/writeFileSync.txt`;
     writeFileSync(path, "File written successfully", "utf8");
@@ -4653,6 +4756,20 @@ it("streams and cp do not take a URL of another implementation whose pathname is
 });
 
 describe("createReadStream", () => {
+  it("reads 64 KiB at a time, whatever the default of streams is", async () => {
+    using dir = tempDir("read-stream-chunk-size", { file: Buffer.alloc(100_000) });
+    const before = getDefaultHighWaterMark(false);
+    setDefaultHighWaterMark(false, 16 * 1024);
+    try {
+      const lengths: number[] = [];
+      const stream = createReadStream(join(String(dir), "file")).on("data", chunk => lengths.push(chunk.length));
+      await once(stream, "close");
+      expect(lengths).toEqual([65536, 100_000 - 65536]);
+    } finally {
+      setDefaultHighWaterMark(false, before);
+    }
+  });
+
   it("works (1 chunk)", async () => {
     return await new Promise((resolve, reject) => {
       var stream = createReadStream(import.meta.dir + "/readFileSync.txt", {});
@@ -5992,6 +6109,9 @@ it("fs.constants", () => {
       UV_FS_O_FILEMAP: 536870912,
       O_TRUNC: 512,
       O_APPEND: 8,
+      O_SYNC: 0x08000000,
+      O_DSYNC: 0x04000000,
+      O_DIRECT: 0x02000000,
       S_IRUSR: 256,
       S_IWUSR: 128,
       F_OK: 0,

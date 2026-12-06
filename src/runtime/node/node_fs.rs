@@ -581,7 +581,7 @@ pub(crate) fn error_for_caller(
         for shown in [&mut err.path, &mut err.dest] {
             // Some calls on Windows hand the system the path behind `\\?\`.
             let joined = paths::without_nt_prefix(shown);
-            if let Some(below) = joined.strip_prefix(path.joined.as_slice())
+            if let Some(below) = joined.strip_prefix(paths::without_nt_prefix(&path.joined))
                 && (below.is_empty() || bun_paths::is_sep(below[0]) || is_prefix)
             {
                 *shown = [path.written.as_slice(), below].concat().into_boxed_slice();
@@ -915,18 +915,19 @@ fn mkdir_os_path(path: &OSPathSliceZ, mode: Mode) -> Maybe<()> {
     sys::mkdir_w(path)
 }
 
-/// Check whether a directory exists at `(fd, path)` — dispatches on path element width. On
-/// Windows `OSPathSliceZ` is already `&WStr`, so forward to the wide overload
-/// instead of narrowing to UTF-8 and re-widening. POSIX is a forwarder.
 #[inline]
-fn directory_exists_at_os_path(dir: FD, path: &OSPathSliceZ) -> Maybe<bool> {
+fn directory_exists_at_os_path(path: &OSPathSliceZ) -> Maybe<bool> {
     #[cfg(not(windows))]
     {
-        sys::directory_exists_at(dir, path)
+        sys::directory_exists_at(FD::INVALID, path)
     }
     #[cfg(windows)]
     {
-        sys::directory_exists_at_w(dir, path.as_slice())
+        // NT names have no `.`, `..` or `C:` alone.
+        match windows::GetFileAttributesW(path) {
+            Ok(attributes) => Ok(attributes & windows::FILE_ATTRIBUTE_DIRECTORY != 0),
+            Err(_) => sys::directory_exists_at_w(FD::INVALID, path.as_slice()),
+        }
     }
 }
 
@@ -2315,6 +2316,7 @@ mod _async_tasks {
         pub(crate) tag: ret::ReaddirTag,
         pub(crate) encoding: Encoding,
         dirent_buffers: Option<ret::DirentBuffers>,
+        follows_links: bool,
         pub(crate) subtask_count: AtomicUsize,
 
         /// Set once `pending_err` is. From then on `enqueue` schedules nothing
@@ -2374,7 +2376,7 @@ mod _async_tasks {
             let state = this.state.get_mut();
             state.done = Some(done);
             state.root_dir = Some(sys::File::from_fd(this.root_fd));
-            this.perform_work(&this.root_path, Box::default(), true);
+            this.perform_work(&this.root_path, Box::default(), ReaddirTarget::Root);
             (this.subtask_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| this.finish_scan())
         }
 
@@ -2428,11 +2430,19 @@ mod _async_tasks {
 
     bun_core::intrusive_field!(ResultListEntry, next: bun_threading::Link<Self>);
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ReaddirTarget {
+        Root,
+        Directory,
+        Link,
+    }
+
     pub(super) struct ReaddirSubtask {
         pub readdir_task: bun_ptr::ParentRef<AsyncReaddirRecursiveTask>,
         pub basename: ZBox,
         /// The index of each component of `basename` in its parent.
         order: Box<[u32]>,
+        kind: ReaddirTarget,
         pub task: WorkPoolTask,
     }
 
@@ -2444,7 +2454,7 @@ mod _async_tasks {
         #[allow(clippy::boxed_local)]
         fn run_owned(mut self: Box<Self>) {
             let scan = self.readdir_task;
-            scan.perform_work(&self.basename, core::mem::take(&mut self.order), false);
+            scan.perform_work(&self.basename, core::mem::take(&mut self.order), self.kind);
             // No `&self` here: another thread can free `scan` after this. `AcqRel` publishes every subtask's results to the last.
             if scan.subtask_count.fetch_sub(1, Ordering::AcqRel) == 1 {
                 scan.finish_scan().finish();
@@ -2453,8 +2463,16 @@ mod _async_tasks {
     }
 
     impl AsyncReaddirRecursiveTask {
-        pub(crate) fn enqueue(&self, basename: &ZStr, parent_order: &[u32], index: usize) {
-            if self.has_error.load(Ordering::Relaxed) {
+        pub(crate) fn enqueue(
+            &self,
+            basename: &ZStr,
+            parent_order: &[u32],
+            index: usize,
+            kind: sys::FileKind,
+        ) {
+            if self.has_error.load(Ordering::Relaxed)
+                || (kind == sys::FileKind::SymLink && !self.follows_links)
+            {
                 return;
             }
             // The fetch_add is load-bearing (refcounts the in-flight subtask). It
@@ -2466,6 +2484,10 @@ mod _async_tasks {
                 readdir_task: bun_ptr::ParentRef::new(self),
                 basename: basename.to_zbox(),
                 order: parent_order.iter().copied().chain([index as u32]).collect(),
+                kind: match kind {
+                    sys::FileKind::SymLink => ReaddirTarget::Link,
+                    _ => ReaddirTarget::Directory,
+                },
                 task: WorkPoolTask::default(),
             });
         }
@@ -2495,6 +2517,7 @@ mod _async_tasks {
                     tag,
                     encoding,
                     dirent_buffers: args.dirent_buffers(),
+                    follows_links: args.follows_links,
                     subtask_count: AtomicUsize::new(1),
                     has_error: AtomicBool::new(false),
                     shown_root: super::root_to_show(&args.path, root_path.as_bytes()).into(),
@@ -2517,7 +2540,7 @@ mod _async_tasks {
             value
         }
 
-        fn perform_work(&self, basename: &ZStr, order: Box<[u32]>, is_root: bool) {
+        fn perform_work(&self, basename: &ZStr, order: Box<[u32]>, target: ReaddirTarget) {
             if self.has_error.load(Ordering::Relaxed) {
                 return;
             }
@@ -2537,7 +2560,7 @@ mod _async_tasks {
                         basename,
                         &order,
                         &mut entries,
-                        is_root,
+                        target,
                     );
                     match res {
                         Err(err) => {
@@ -2653,8 +2676,8 @@ mod _async_tasks {
     }
 } // mod _async_tasks
 pub(crate) use _async_tasks::{
-    AsyncCpTask, AsyncReaddirRecursiveTask, FsArgument, FsCompletion, FsReturn, ShellAsyncCpTask,
-    async_,
+    AsyncCpTask, AsyncReaddirRecursiveTask, FsArgument, FsCompletion, FsReturn, ReaddirTarget,
+    ShellAsyncCpTask, async_,
 };
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -3494,7 +3517,8 @@ pub(crate) mod args {
                 && bun_core::working_directory_in_executable().is_none()
             {
                 // What gets appended is part of the last name.
-                path.joined = crate::permission::resolve(&[&path.written[..], b"X"].concat());
+                path.joined = sys::permission::resolve(&[&path.written[..], b"X"].concat());
+                path.joined = sys::permission::namespaced(&path.joined);
                 path.joined.pop();
             }
             let encoding = parse_encoding_arg(ctx, arguments, Encoding::Utf8)?;
@@ -3507,6 +3531,8 @@ pub(crate) mod args {
         pub(crate) encoding: Encoding,
         pub(crate) with_file_types: bool,
         pub(crate) recursive: bool,
+        /// False for `fs.Dir`, which sets the private `$internal`.
+        pub(crate) follows_links: bool,
     }
     impl Readdir<'_> {
         pub(crate) fn tag(&self) -> ret::ReaddirTag {
@@ -3541,6 +3567,7 @@ pub(crate) mod args {
             let mut encoding = Encoding::Utf8;
             let mut with_file_types = false;
             let mut recursive = false;
+            let mut follows_links = true;
             if let Some(val) = arguments.next() {
                 arguments.eat();
                 match val.js_type() {
@@ -3560,6 +3587,10 @@ pub(crate) mod args {
                             if let Some(w) = val.get_boolean_strict(ctx, "withFileTypes")? {
                                 with_file_types = w;
                             }
+                            if recursive && with_file_types {
+                                follows_links =
+                                    (val.fast_get(ctx, bun_jsc::BuiltinName::internal)?).is_none();
+                            }
                         }
                     }
                 }
@@ -3569,6 +3600,7 @@ pub(crate) mod args {
                 encoding,
                 with_file_types,
                 recursive,
+                follows_links,
             })
         }
     }
@@ -5984,7 +6016,7 @@ impl NodeFS {
 
     fn mkdir_found_existing(&mut self, path: &OSPathSliceZ, err: &sys::Error) -> Maybe<ret::Mkdir> {
         // if is a directory, OK. otherwise failure
-        if matches!(directory_exists_at_os_path(FD::INVALID, path), Ok(true)) {
+        if matches!(directory_exists_at_os_path(path), Ok(true)) {
             return Ok(StringOrUndefined::None);
         }
         Err(sys::Error {
@@ -6045,10 +6077,7 @@ impl NodeFS {
                     // On Windows, this may happen if trying to mkdir replacing a file
                     E::EEXIST
                         if cfg!(windows)
-                            && matches!(
-                                directory_exists_at_os_path(FD::INVALID, &parent),
-                                Ok(false)
-                            ) =>
+                            && matches!(directory_exists_at_os_path(&parent), Ok(false)) =>
                     {
                         let err = sys::Error::from_code(E::ENOTDIR, sys::Tag::mkdir);
                         return Err(err.with_path(&path_to_show(path)));
@@ -6508,19 +6537,49 @@ impl NodeFS {
     }
 
     fn readdir_open(atfd: FD, path: &ZStr) -> Maybe<FD> {
-        #[cfg(not(windows))]
-        return sys::openat(atfd, path, sys::O::DIRECTORY | sys::O::RDONLY, 0);
-        // the plain Windows open wrapper does not pass iterable=true
-        #[cfg(windows)]
-        sys::open_dir_at_windows_a(
-            atfd,
-            path.as_bytes(),
-            sys::WindowsOpenDirOptions {
-                no_follow: true,
-                iterable: true,
-                ..Default::default()
-            },
-        )
+        sys::openat(atfd, path, sys::O::DIRECTORY | sys::O::RDONLY, 0)
+    }
+
+    /// `None` for an entry that has nothing to list.
+    fn readdir_open_subdir(root: FD, path: &ZStr, is_link: bool) -> Maybe<Option<sys::File>> {
+        let mut result = Self::readdir_open(root, path);
+        // A socket, the alias of an app and a link to a drive that is offline are reparse points that can't be followed.
+        if cfg!(windows)
+            && let Err(err) = &result
+            && !Self::readdir_skips_subdir(err.get_errno())
+            && err.get_errno() != E::ELOOP
+        {
+            let flags = sys::O::DIRECTORY | sys::O::RDONLY | sys::O::NOFOLLOW;
+            result = sys::openat(root, path, flags, 0);
+        }
+        match result.map(sys::File::from_fd) {
+            Ok(dir) if is_link && Self::readdir_is_inside_of(&dir, root, path) => Ok(None),
+            Ok(dir) => Ok(Some(dir)),
+            Err(err) if Self::readdir_skips_subdir(err.get_errno()) => Ok(None),
+            Err(err) if cfg!(windows) && err.get_errno() == E::ELOOP => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Whether the walk from `root` to `path` went through `dir`.
+    fn readdir_is_inside_of(dir: &sys::File, root: FD, path: &ZStr) -> bool {
+        let Ok(dir) = sys::fstat(dir.fd()) else {
+            return false;
+        };
+        let is_dir = |stat: Maybe<sys::Stat>| {
+            stat.is_ok_and(|stat| (stat.st_dev, stat.st_ino) == (dir.st_dev, dir.st_ino))
+        };
+        let path = path.as_bytes();
+        let mut ancestor = Path::new();
+        // Some file systems number nothing.
+        !matches!(dir.st_ino as u64, 0 | u64::MAX)
+            && (is_dir(sys::fstat(root))
+                || (0..path.len())
+                    .filter(|&end| path[end] == paths::SEP)
+                    .any(|end| {
+                        ancestor.set(&path[..end]);
+                        is_dir(sys::fstatat(root, &ancestor))
+                    }))
     }
 
     pub(crate) fn readdir_with_entries_recursive_async<T: ReaddirEntry>(
@@ -6528,20 +6587,22 @@ impl NodeFS {
         basename: &ZStr,
         order: &[u32],
         entries: &mut Vec<T>,
-        is_root: bool,
+        target: ReaddirTarget,
     ) -> Maybe<()> {
+        let is_root = target == ReaddirTarget::Root;
+        let is_link = target == ReaddirTarget::Link;
         let root_basename = &*async_task.shown_root;
         let subdir;
         let dir: &sys::File = if is_root {
             sys::File::borrow(&async_task.root_fd)
         } else {
-            match Self::readdir_open(async_task.root_fd, basename) {
-                Err(err) if Self::readdir_skips_subdir(err.get_errno()) => return Ok(()),
+            match Self::readdir_open_subdir(async_task.root_fd, basename, is_link) {
+                Ok(None) => return Ok(()),
                 Err(err) => {
                     return Err(Self::readdir_error(root_basename, basename, false, &err));
                 }
-                Ok(fd) => {
-                    subdir = sys::File::from_fd(fd);
+                Ok(Some(opened)) => {
+                    subdir = opened;
                     &subdir
                 }
             }
@@ -6583,7 +6644,7 @@ impl NodeFS {
                         // usage of openat, but then we risk leaving too many
                         // file descriptors open.
                         if utf8_name.len() + 1 + name_to_copy.len() > paths::MAX_PATH_BYTES { break 'enqueue; }
-                        async_task.enqueue(name_to_copy_z, order, entries.len());
+                        async_task.enqueue(name_to_copy_z, order, entries.len(), current.kind);
                     }
                     // Some filesystems (e.g., Docker bind mounts, FUSE, NFS) return
                     // DT_UNKNOWN for d_type. Use lstatat to determine the actual type.
@@ -6595,7 +6656,7 @@ impl NodeFS {
                                 let real_kind = sys::kind_from_mode(st.st_mode as Mode);
                                 effective_kind = real_kind;
                                 if matches!(real_kind, sys::FileKind::Directory | sys::FileKind::SymLink) {
-                                    async_task.enqueue(name_to_copy_z, order, entries.len());
+                                    async_task.enqueue(name_to_copy_z, order, entries.len(), real_kind);
                                 }
                             }
                             Err(_) => {} // Skip entries we can't stat
@@ -6635,23 +6696,26 @@ impl NodeFS {
         use std::collections::VecDeque;
         // PERF: VecDeque<Vec<u8>> heap-allocates from the
         // first push. Revisit with `smallvec`/arena once profiled.
-        let mut stack: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut stack: VecDeque<(Vec<u8>, sys::FileKind)> = VecDeque::new();
         // Sentinel: an empty item means "root" (handled below).
-        stack.push_back(Vec::new()); // empty == root marker (handled below)
+        stack.push_back((Vec::new(), sys::FileKind::Directory)); // empty == root marker (handled below)
         let mut first_is_root = true;
 
-        let flags = sys::O::DIRECTORY | sys::O::RDONLY;
         // all other paths are relative to the root directory, so it stays open until the end
-        let root = sys::openat(FD::cwd(), root_basename, flags, 0)
+        let root = Self::readdir_open(FD::cwd(), root_basename)
             .map(sys::File::from_fd)
             .map_err(|err| err.with_path(args.path.slice()))?;
 
         let mut entry_path = Path::new();
         let encoding = args.entry_encoding();
 
-        while let Some(item) = stack.pop_front() {
+        while let Some((item, kind)) = stack.pop_front() {
             let is_root = first_is_root && item.is_empty();
             first_is_root = false;
+            let is_link = kind == sys::FileKind::SymLink;
+            if is_link && !args.follows_links {
+                continue;
+            }
             // Without the NUL appended at the push site.
             entry_path.set(&item[..item.len().saturating_sub(1)]);
 
@@ -6659,9 +6723,10 @@ impl NodeFS {
                 None
             } else {
                 // item was stored with trailing NUL (see push site).
-                match sys::openat(root.fd(), ZStr::from_slice_with_nul(&item), flags, 0) {
-                    Ok(fd) => Some(sys::File::from_fd(fd)),
-                    Err(err) if Self::readdir_skips_subdir(err.get_errno()) => continue,
+                let path = ZStr::from_slice_with_nul(&item);
+                match Self::readdir_open_subdir(root.fd(), path, is_link) {
+                    Ok(None) => continue,
+                    Ok(opened) => opened,
                     Err(err) => {
                         return Err(err.with_path(&Path::join(&[args.path.slice(), &entry_path])));
                     }
@@ -6701,7 +6766,7 @@ impl NodeFS {
                             let mut owned = Vec::with_capacity(name_to_copy.len() + 1);
                             owned.extend_from_slice(name_to_copy);
                             owned.push(0);
-                            stack.push_back(owned);
+                            stack.push_back((owned, current.kind));
                         }
                         // Some filesystems (e.g., Docker bind mounts, FUSE, NFS) return
                         // DT_UNKNOWN for d_type. Use lstatat to determine the actual type.
@@ -6715,7 +6780,7 @@ impl NodeFS {
                                         let mut owned = Vec::with_capacity(name_to_copy.len() + 1);
                                         owned.extend_from_slice(name_to_copy);
                                         owned.push(0);
-                                        stack.push_back(owned);
+                                        stack.push_back((owned, real_kind));
                                     }
                                 }
                                 Err(_) => {} // Skip entries we can't stat
@@ -7505,11 +7570,19 @@ impl NodeFS {
         // O_TRUNC): `r+` & co. overwrite in place, and Node never resizes a
         // descriptor it was handed.
         if (args.flag.as_int() & sys::O::TRUNC) != 0
-            && matches!(args.file, PathOrFileDescriptor::Path(_))
+            && let PathOrFileDescriptor::Path(path) = &args.file
         {
             // If this errors, we silently ignore it.
             // Not all files are seekable (and thus, not all files can be truncated).
-            let _ = sys::ftruncate(file.fd(), (written as u64 & ((1u64 << 63) - 1)) as i64);
+            let resized = sys::ftruncate(file.fd(), (written as u64 & ((1u64 << 63) - 1)) as i64);
+            // Without O_TRUNC, Windows opens a directory for writing.
+            if cfg!(windows)
+                && resized.is_err()
+                && sys::fstat(file.fd()).is_ok_and(|stat| sys::S::ISDIR(stat.st_mode as _))
+            {
+                let error = sys::Error::from_code(E::EISDIR, sys::Tag::open);
+                return Err(error.with_path(path.slice()));
+            }
         }
 
         if let Some(err) = write_err {

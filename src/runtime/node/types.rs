@@ -830,6 +830,10 @@ impl PathLikeExt for PathLike<'_> {
     fn os_path(&self) -> Result<OSPath, NameTooLong> {
         let mut path = OSPath::from(self.slice());
         bun_paths::to_native_in_place(path.as_mut_slice());
+        // The names that get appended are those of files.
+        if crate::permission::is_enabled() {
+            path.make_long_path();
+        }
         path.check_len()
     }
 
@@ -1490,9 +1494,10 @@ impl FileSystemFlags {
             // code that operates on bun.O flags works correctly.
             #[cfg(windows)]
             {
-                return Ok(Some(FileSystemFlags(
-                    bun_sys::windows_format::open_flags::from_uv(flags),
-                )));
+                use bun_sys::windows_format::open_flags::{TEMPORARY, UV_TEMPORARY, from_uv};
+                let is_temporary = flags & UV_TEMPORARY != 0 && crate::permission::is_enabled();
+                let temporary = if is_temporary { TEMPORARY } else { 0 };
+                return Ok(Some(FileSystemFlags(from_uv(flags) | temporary)));
             }
             #[cfg(not(windows))]
             {

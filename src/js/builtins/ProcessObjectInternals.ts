@@ -198,7 +198,7 @@ export function getStdinStream(
 
   const socketLike = isTTY || fdType !== BunProcessStdinFdType.file;
   const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
-  const stream = new ReadStream(null, socketLike ? { fd } : { fd, autoClose: false });
+  const stream = new ReadStream(null, socketLike ? { fd, highWaterMark: null } : { fd, autoClose: false });
   if (socketLike) {
     // Node builds these kinds as a net.Socket, which is constructed from the start. The first read and a first-tick destroy() then wait on no listener that removeAllListeners() can drop.
     stream._readableState.constructed = true;
@@ -655,6 +655,7 @@ export function windowsEnv(
       if (typeof p === "symbol") {
         throw new TypeError("Cannot convert a Symbol value to a string");
       }
+      attributes = { __proto__: null, ...attributes } as PropertyDescriptor;
       // Same validation as JSEnvironmentVariableMap::defineOwnProperty on
       // POSIX: only plain, fully-permissive data descriptors are accepted.
       if ("get" in attributes || "set" in attributes) {
@@ -688,12 +689,12 @@ export function windowsEnv(
       return true;
     },
     getOwnPropertyDescriptor(target, p) {
-      if (typeof p === "string") {
-        const desc = Reflect.getOwnPropertyDescriptor(target, p.toUpperCase());
-        if (desc) return desc;
-      }
-      // Own as-is properties (toJSON, Bun.inspect.custom symbol).
-      return Reflect.getOwnPropertyDescriptor(target, p);
+      const desc =
+        (typeof p === "string" && Reflect.getOwnPropertyDescriptor(target, p.toUpperCase())) ||
+        // Own as-is properties (toJSON, Bun.inspect.custom symbol).
+        Reflect.getOwnPropertyDescriptor(target, p);
+      // The engine reads the fields that it lacks from its prototype.
+      return desc && ({ __proto__: null, ...desc } as PropertyDescriptor);
     },
     ownKeys() {
       // .slice() because paranoia that there is a way to call this without the engine cloning it for us
@@ -736,7 +737,8 @@ export function rawDebug() {
   // Node's _rawDebug is a never-throw last resort (fwrite return ignored):
   // an EBADF on a closed fd 2 must not surface.
   try {
-    writeSync(2, formatWithOptions({}, ...arguments) + EOL);
+    const text = formatWithOptions({}, ...arguments) + "\n";
+    writeSync(2, EOL === "\n" ? text : text.replaceAll("\n", EOL));
   } catch {}
 }
 

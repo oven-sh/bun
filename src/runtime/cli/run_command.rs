@@ -26,6 +26,7 @@ use bun_resolver::package_json::PackageJSON;
 use bun_sys::{self as sys, Fd};
 use bun_which::which;
 
+use crate::api::bun_process::sync;
 use crate::cli;
 use crate::cli::arguments;
 use crate::cli::cli_arena;
@@ -372,8 +373,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             return Ok(());
         }
 
-        use crate::api::bun_process::{Status as SpawnStatus, sync};
-
         let argv: Vec<Box<[u8]>> = vec![
             shell_bin.as_bytes().to_vec().into_boxed_slice(),
             if cfg!(windows) {
@@ -383,8 +382,25 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             }
             .to_vec()
             .into_boxed_slice(),
-            copy_script.clone().into_boxed_slice(),
+            copy_script.into_boxed_slice(),
         ];
+        let shell = sync::Options {
+            argv,
+            argv0: Some(shell_bin.into()),
+            ..Default::default()
+        };
+        Self::run_shell_foreground(shell, name, cwd, env, silent)
+    }
+
+    fn run_shell_foreground(
+        shell: sync::Options<'_>,
+        name: &[u8],
+        cwd: &[u8],
+        env: &mut DotEnv::Loader,
+        silent: bool,
+    ) -> crate::Result<()> {
+        use crate::api::bun_process::Status as SpawnStatus;
+        let is_node = cli::node_options::is_node();
 
         #[cfg(not(windows))]
         let ipc_fd: Option<bun_sys::Fd> = bun_core::env_var::NODE_CHANNEL_FD.get().and_then(|s| {
@@ -416,18 +432,16 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         #[cfg(windows)]
         bun_spawn::ctrl_c::install();
         let spawn_result = match sync::spawn(&sync::Options {
-            argv,
-            argv0: Some(shell_bin.into()),
             envp: Some(envp.as_list()),
             cwd: cwd.to_vec().into_boxed_slice(),
             stderr: sync::SyncStdio::Inherit,
             stdout: sync::SyncStdio::Inherit,
             stdin: sync::SyncStdio::Inherit,
             ipc: ipc_fd,
-            ..Default::default()
+            ..shell
         }) {
             Err(err) => {
-                if !silent {
+                if !silent || is_node {
                     pretty_errorln!(
                         "<r><red>error<r>: Failed to run script <b>{}<r>: <b>{}<r>",
                         bstr::BStr::new(name),
@@ -435,10 +449,13 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                     );
                 }
                 Output::flush();
+                if is_node {
+                    Global::exit(1);
+                }
                 return Ok(());
             }
             Ok(Err(err)) => {
-                if !silent {
+                if !silent || is_node {
                     pretty_errorln!(
                         "<r><red>error<r>: Failed to run script <b>{}<r>:\n{}",
                         bstr::BStr::new(name),
@@ -446,7 +463,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                     );
                 }
                 Output::flush();
-                if crate::permission::is_enabled() {
+                if is_node || crate::permission::is_enabled() {
                     Global::exit(1);
                 }
                 return Ok(());
@@ -2154,7 +2171,7 @@ impl RunCommand {
         passthrough: &[Box<[u8]>],
         original_script_for_bun_run: Option<&[u8]>,
     ) -> crate::Result<::core::convert::Infallible> {
-        use crate::api::bun_process::{Status as SpawnStatus, sync};
+        use crate::api::bun_process::Status as SpawnStatus;
 
         if cfg!(windows)
             && bun_which::is_batch_file(executable)
@@ -2791,7 +2808,7 @@ impl RunCommand {
             #[cfg(windows)]
             {
                 if !bun_sys::windows::is_watcher_child() {
-                    bun_sys::windows::become_watcher_manager();
+                    cli::become_watcher_manager(ctx);
                 } else if ctx.debug.hot_reload == cli::command::HotReload::Watch {
                     bun_core::set_auto_reload_on_crash(true);
                 }
@@ -3230,6 +3247,36 @@ impl RunCommand {
         let argv = bun_core::argv();
         let arguments = argv.iter().skip_while(|word| *word != b"--").skip(1);
         let arguments: Vec<Box<[u8]>> = arguments.map(Box::from).collect();
+        #[cfg(windows)]
+        let shell: Box<[u8]> = env.get(b"ComSpec").unwrap_or(b"cmd.exe").into();
+        #[cfg(windows)]
+        if [&b"cmd.exe"[..], b"cmd"]
+            .iter()
+            .any(|cmd| paths::basename(&shell).eq_ignore_ascii_case(cmd))
+        {
+            let mut command = Vec::new();
+            Self::replace_package_manager_run(&mut command, script)?;
+            for argument in &arguments {
+                let Some(quoted) = sys::windows_format::command_line::quote_for_cmd(argument)
+                else {
+                    let argument = bun_core::fmt::quote(&argument[..]);
+                    fail(1, format_args!("Can't pass {argument} to cmd.exe\n"));
+                };
+                command.push(b' ');
+                command.extend(quoted);
+            }
+            env.map.put(b"npm_lifecycle_event", name)?;
+            env.map.put(b"npm_lifecycle_script", script)?;
+            cli::script_or_command::note_package_script(env, name, dir);
+            let command = [b"\"", &command[..], b"\""].concat();
+            let argv: [&[u8]; 3] = [&shell, b"/d /e:ON /v:OFF /s /c", &command];
+            let shell = sync::Options {
+                argv: argv.iter().map(|&word| word.into()).collect(),
+                verbatim_arguments: true,
+                ..Default::default()
+            };
+            return Self::run_shell_foreground(shell, name, dir, env, true);
+        }
         Self::run_package_script_foreground_with_shell_path(
             ctx,
             script,

@@ -1447,6 +1447,8 @@ mod spawn_process_body {
             /// Ignored if there is a `SyncStdio::Buffer`.
             #[cfg(windows)]
             pub inherits_all_handles: bool,
+            #[cfg(windows)]
+            pub verbatim_arguments: bool,
         }
 
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1486,6 +1488,8 @@ mod spawn_process_body {
                     inherited_extra_fds: Box::default(),
                     #[cfg(windows)]
                     inherits_all_handles: true,
+                    #[cfg(windows)]
+                    verbatim_arguments: false,
                 }
             }
         }
@@ -1512,6 +1516,8 @@ mod spawn_process_body {
                             false => Stdio::Ignore,
                         })
                         .collect(),
+                    #[cfg(windows)]
+                    verbatim_arguments: self.verbatim_arguments,
                     ..Default::default()
                 }
             }

@@ -231,6 +231,7 @@ pub mod socket_transfer {
     use core::ffi::{c_char, c_int, c_uint, c_void};
     unsafe extern "C" {
         pub safe fn bsd_socket_is_listening(fd: LIBUS_SOCKET_DESCRIPTOR) -> c_int;
+        pub safe fn bsd_socket_listen_before_export(fd: LIBUS_SOCKET_DESCRIPTOR);
         pub fn bsd_socket_export(
             fd: LIBUS_SOCKET_DESCRIPTOR,
             target_pid: c_uint,
@@ -242,6 +243,7 @@ pub mod socket_transfer {
             host: bun_core::CStrRef<'_>,
             port: c_int,
             options: c_int,
+            is_shared: c_int,
             out_port: &mut c_int,
             error: &mut c_int,
         ) -> LIBUS_SOCKET_DESCRIPTOR;

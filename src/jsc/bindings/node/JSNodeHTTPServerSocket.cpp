@@ -15,7 +15,6 @@
 
 extern "C" void Bun__NodeHTTPResponse_setClosed(void* zigResponse);
 extern "C" void Bun__NodeHTTPResponse_onReadParsed(void* zigResponse);
-extern "C" void Bun__NodeHTTP__drainMicrotasks();
 extern "C" void Bun__NodeHTTPResponse_spillPendingWrite(void* zigResponse);
 extern "C" uint64_t Bun__NodeHTTPResponse_bufferedAmount(void* zigResponse);
 extern "C" void Bun__NodeHTTPResponse_updateParked(void* zigResponse);
@@ -864,7 +863,6 @@ void JSNodeHTTPServerSocket::onReadParsed()
     if (auto* res = currentResponse()) {
         Bun__NodeHTTPResponse_onReadParsed(res->wrapped());
     }
-    Bun__NodeHTTP__drainMicrotasks();
 }
 
 // Every read restarts the socket's inactivity timer, and no listener hears of this one.

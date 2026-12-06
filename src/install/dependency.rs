@@ -236,8 +236,7 @@ impl DependencyExt for Dependency {
     ///
     /// `alias_hash`, `log`, and `manager` accept either bare values or
     /// `Option<_>`.
-    // Out of line, the linker folds it with the entry point that has the same body, which `--trim` then keeps.
-    #[inline(always)]
+    #[inline]
     fn parse<'a, 'b>(
         alias: String,
         alias_hash: impl Into<Option<PackageNameHash>>,
@@ -1122,8 +1121,7 @@ pub fn trim_literal(literal: &[u8]) -> &[u8] {
     strings::trim_left(literal, b" \t\n\r")
 }
 
-// Out of line, the linker folds it with the entry point that has the same body, which `--trim` then keeps.
-#[inline(always)]
+#[inline]
 pub fn parse<'a, 'b>(
     alias: String,
     alias_hash: impl Into<Option<PackageNameHash>>,

@@ -15,6 +15,26 @@ unsafe extern "C" fn highway_index_of_char(haystack: *const u8, len: usize, need
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn highway_index_of_any_char(
+    text: *const u8,
+    len: usize,
+    chars: *const u8,
+    chars_len: usize,
+) -> usize {
+    // SAFETY: the caller passes two slices, each as a pointer and a length.
+    let (text, chars) = unsafe {
+        (
+            core::slice::from_raw_parts(text, len),
+            core::slice::from_raw_parts(chars, chars_len),
+        )
+    };
+    (text
+        .iter()
+        .position(|byte| chars.iter().any(|it| it == byte)))
+    .unwrap_or(len)
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn highway_last_index_of_char(
     haystack: *const u8,
     len: usize,

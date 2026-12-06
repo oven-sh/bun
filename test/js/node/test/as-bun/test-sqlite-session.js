@@ -741,6 +741,9 @@ test('session[Symbol.dispose]() - after closing database is a no-op', () => {
 // still walking the connection's session list. Deleting a session from a
 // callback that PRAGMA triggers frees memory the walk is still using, so the
 // close has to be rejected instead.
+// BUN: macOS has the system's SQLite, whose sessions run table_info before 3.49
+const tableInfoPragma = /\btable_x?info\b/;
+
 suite('session.close() - from a callback', () => {
   const expectedError =
     'ERR_INVALID_STATE: session cannot be closed while in a callback';
@@ -761,7 +764,7 @@ suite('session.close() - from a callback', () => {
       let outcome = 'callback did not run';
 
       database.setAuthorizer((actionCode, param1) => {
-        if (actionCode === constants.SQLITE_PRAGMA && param1 === 'table_xinfo') {
+        if (actionCode === constants.SQLITE_PRAGMA && tableInfoPragma.test(param1)) {
           try {
             closeSession(session);
             outcome = 'did not throw';
@@ -788,7 +791,7 @@ suite('session.close() - from a callback', () => {
       let outcome = 'callback did not run';
 
       const handler = ({ sql }) => {
-        if (sql.includes('table_xinfo')) {
+        if (tableInfoPragma.test(sql)) {
           try {
             closeSession(session);
             outcome = 'did not throw';
@@ -929,7 +932,7 @@ test('session - survives GC during an authorizer callback', (t) => {
 
   let ran = false;
   database.setAuthorizer((actionCode, param1) => {
-    if (actionCode === constants.SQLITE_PRAGMA && param1 === 'table_xinfo') {
+    if (actionCode === constants.SQLITE_PRAGMA && tableInfoPragma.test(param1)) {
       ran = true;
       globalThis.gc();
       globalThis.gc();
@@ -949,7 +952,7 @@ test("session - survives GC during a 'sqlite.db.query' subscriber", (t) => {
 
   let ran = false;
   const handler = ({ sql }) => {
-    if (sql.includes('table_xinfo')) {
+    if (tableInfoPragma.test(sql)) {
       ran = true;
       globalThis.gc();
       globalThis.gc();

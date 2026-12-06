@@ -889,6 +889,7 @@ function getNodeParallelTestTimeout(testPath: string): number {
   if (options.step?.includes("-asan-") && startsManyProcesses.test(testPath)) return 180_000;
   if (testPath.endsWith("test-watch-mode.mjs")) return 60_000; // waits for some thirty restarts, one at a time
   if (testPath.endsWith("test-runner-cli.js")) return 60_000; // runs the test runner dozens of times, one at a time
+  if (isWindows && testPath.includes("test-inspector-exit-worker-in-wait-for-connection")) return 60_000; // the text itself sleeps 30 seconds on Windows
   if (testPath.includes("test-dns")) return 60_000;
   if (testPath.includes("test-cluster-")) return 60_000; // cluster IPC + socket-handle passing is process-heavy under runner concurrency
   if (testPath.includes("-docker-")) return 60_000;

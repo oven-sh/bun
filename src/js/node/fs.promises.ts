@@ -313,6 +313,17 @@ function statWrap<F extends (target: any, options?: any) => Promise<unknown>>(fn
   );
 }
 
+const namesResourceOfLstat =
+  process.platform === "win32" && !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();
+const lstatNamingResource = async function (path, options?) {
+  try {
+    return await fs.lstat(path, options);
+  } catch (error: any) {
+    if (error?.code === "ERR_ACCESS_DENIED") error.resource = require("node:path").toNamespacedPath(error.resource);
+    throw error;
+  }
+} as typeof fs.lstat;
+
 const exports = {
   access: asyncWrap(fs.access, "access"),
   appendFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _appendFile>) {
@@ -350,7 +361,7 @@ const exports = {
         },
   lchown: asyncWrap(fs.lchown, "lchown"),
   link: asyncWrap(fs.link, "link"),
-  lstat: statWrap(fs.lstat, "lstat"),
+  lstat: statWrap(namesResourceOfLstat ? lstatNamingResource : fs.lstat, "lstat"),
   mkdir: asyncWrap(fs.mkdir, "mkdir"),
   mkdtemp: async function mkdtemp(prefix, options?) {
     warnOnNonPortableTemplate(prefix);

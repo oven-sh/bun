@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { chmodSync, copyFileSync, linkSync, symlinkSync } from "fs";
-import { join } from "path";
+import { join, sep } from "path";
 import { bunEnv, bunExe, fakeNodeRun, isWindows, tempDir } from "../../harness";
 
 describe("fake node cli", () => {
@@ -243,7 +243,7 @@ describe.concurrent("NODE_OPTIONS", () => {
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    return { stdout, stderr: stderr.replaceAll(bunExe(), "bun"), exitCode };
+    return { stdout, stderr: stderr.replaceAll(bunExe(), "bun").replaceAll("\r\n", "\n"), exitCode };
   }
 
   test("is applied and stays out of process.execArgv", async () => {
@@ -443,6 +443,9 @@ describe.concurrent("NODE_OPTIONS", () => {
       // They would run scripts and macros without the restrictions.
       const isRefused = (command: string) =>
         options === "--permission" && /^(exec|install|build|pm) /.test(command + " ");
+      // The shell of these is `bun exec` on Windows.
+      const isShellRefused = (command: string) =>
+        isWindows && options === "--permission" && /--filter|--parallel/.test(command);
       test.each([
         "run show",
         "show",
@@ -454,10 +457,16 @@ describe.concurrent("NODE_OPTIONS", () => {
         "show.sh",
         "run ./show.sh",
         "exec ./show.sh",
+        "exec --no-env-file ./show.sh",
         ...(isWindows ? [] : ["tool", "run tool", "x tool"]),
       ])("bun %s", async command => {
-        const args = command === "exec ./show.sh" ? ["exec", "echo $NODE_OPTIONS"] : command.split(" ");
-        const { stdout, exitCode } = await run(options, ...args);
+        const args = command.split(" ");
+        if (args[0] === "exec") args[args.length - 1] = "echo $NODE_OPTIONS";
+        const { stdout, stderr, exitCode } = await run(options, ...args);
+        if (isShellRefused(command)) {
+          expect(stdout + stderr).toContain("--permission can't be used with this command");
+          return expect(exitCode).toBe(1);
+        }
         if (isRefused(command)) return expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
         expect(stdout).toContain(options);
         expect(exitCode).toBe(0);
@@ -534,7 +543,12 @@ describe.concurrent("started as node", () => {
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     const clean = (text: string) =>
-      text.replaceAll(link, "<node>").replaceAll(String(dir), "<dir>").replaceAll("\\", "/").replaceAll("\r\n", "\n");
+      text
+        .replaceAll(link, "<node>")
+        .replaceAll(String(dir), "<dir>")
+        .replaceAll(JSON.stringify(dir + sep).slice(1, -1), "<dir>/")
+        .replaceAll("\\", "/")
+        .replaceAll("\r\n", "\n");
     return { stdout: clean(stdout), stderr: clean(stderr), exitCode };
   }
 
@@ -602,6 +616,54 @@ describe.concurrent("started as node", () => {
       stderr: `Missing script: "c" for <dir>/package.json\n\nAvailable scripts are:\n  a: echo a\n  pre: exit 3\n`,
       exitCode: 1,
     });
+  });
+
+  test.each(["a^b", "^", "%H:%M", "%A%", "%A:a=b%", "!A!", `a"b`, `a\\"b`, "a\\", "a&b", "a,b", "(a)", ""])(
+    "--run passes %j on",
+    async argument => {
+      const files = {
+        "package.json": JSON.stringify({ scripts: { a: `"${bunExe()}" print.js` } }),
+        "print.js": `console.log(escape(process.argv[2]), process.argv.length)`,
+      };
+      // Node.js puts a caret there, which only a batch file drops.
+      const received = isWindows ? argument.replaceAll("%", "^%") : argument;
+      expect(await node(files, ["--run", "a", "--", argument], undefined, { A: "a" })).toEqual({
+        stdout: `${escape(received)} 3\n`,
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
+  test.skipIf(!isWindows)("--run fails when the shell does not start", async () => {
+    const files = { "package.json": JSON.stringify({ scripts: { a: "echo a" } }) };
+    const script = `process.env.ComSpec = "Q:/none/cmd.exe"; process.exitCode = child_process.spawnSync(process.execPath, ["--run", "a"], { stdio: "inherit" }).status`;
+    const { stdout, stderr, exitCode } = await node(files, ["-e", script]);
+    expect(stderr).toContain("Failed to run script a");
+    expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
+  });
+
+  test.skipIf(!isWindows).each([
+    ["cmd", "Windows_NT a\n"],
+    ["Q:/none/sh.exe", "%OS% a\n"],
+    ["Q:/none/mycmd.exe", "%OS% a\n"],
+  ])("--run with %j in ComSpec", async (ComSpec, stdout) => {
+    const files = { "package.json": JSON.stringify({ scripts: { a: "echo %OS%" } }) };
+    const script = `process.env.ComSpec = "${ComSpec}"; process.exitCode = child_process.spawnSync(process.execPath, ["--run", "a", "--", "a"], { stdio: "inherit" }).status`;
+    expect(await node(files, ["-e", script])).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test("Module.runMain() of a missing file", async () => {
+    const script = `try { require("module").runMain(path.resolve("none.js")) } catch (error) { console.log(error.code) }`;
+    expect((await node({ "a.js": `const path = require("path"); ${script}` }, ["a.js"])).stdout).toMatch(
+      /^(ERR_)?MODULE_NOT_FOUND\n$/,
+    );
+  });
+
+  test("--import reads a file URL as a URL", async () => {
+    const files = { "a b/a.mjs": `console.log("decoded")`, "a%20b/a.mjs": `console.log("as written")` };
+    const script = `child_process.spawnSync(process.execPath, ["--import", url.pathToFileURL("a b/a.mjs").href, "-e", ""], { stdio: "inherit" })`;
+    expect((await node(files, ["-e", script])).stdout).toBe("decoded\n");
   });
 
   test.each([

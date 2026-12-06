@@ -73,3 +73,4 @@
 [ DARWIN ] test/js/node/test/parallel/test-sqlite-authz.js [ FAIL ] # Apple's libsqlite3 cannot load extensions
 [ DARWIN ] test/js/node/test/parallel/test-sqlite-config.js [ FAIL ] # Apple's libsqlite3 cannot load extensions
 [ DARWIN ] test/js/node/test/parallel/test-sqlite-serialize.js [ FAIL ] # Apple's libsqlite3 serializes an unwritten database to no bytes
+[ DARWIN ] test/js/node/test/parallel/test-sqlite-session.js [ FAIL ] # waits for `PRAGMA table_xinfo`, which is `table_info` where Apple's libsqlite3 is older than 3.49

@@ -1019,10 +1019,8 @@ pub mod O {
     pub const NOFOLLOW: i32 = 0o400000;
     #[cfg(unix)]
     pub const SYNC: i32 = libc::O_SYNC;
-    // Windows has no O_SYNC; node's stringToFlags() ORs in `undefined`
-    // (→ 0) there, so the 's' flag-string modifier is a no-op. Match that.
     #[cfg(windows)]
-    pub const SYNC: i32 = 0;
+    pub const SYNC: i32 = crate::windows_format::open_flags::SYNC;
     #[cfg(unix)]
     pub const NOCTTY: i32 = libc::O_NOCTTY;
     #[cfg(windows)]
@@ -5718,6 +5716,7 @@ pub fn open_file_at_windows(dir_fd: Fd, path: &[u16], opts: NtCreateFileOptions)
 #[cfg(windows)]
 fn openat_windows_impl(dir: Fd, norm: &bun_core::WStr, flags: i32, perm: Mode) -> Maybe<Fd> {
     use bun_windows_sys::externs as w;
+    use windows_format::open_flags;
     if (flags & O::DIRECTORY) != 0 {
         // We interpret `O_PATH` as meaning "no iteration".
         return open_dir_at_windows_nt_path(
@@ -5761,10 +5760,14 @@ fn openat_windows_impl(dir: Fd, norm: &bun_core::WStr, flags: i32, perm: Mode) -
         (false, _, false) => w::FILE_OPEN,
     };
 
-    let mut opts: u32 = w::FILE_SYNCHRONOUS_IO_NONALERT;
+    let Some(caching) = open_flags::caching_options(flags) else {
+        return Err(Error::from_code(E::EINVAL, Tag::open));
+    };
+    let mut opts: u32 = w::FILE_SYNCHRONOUS_IO_NONALERT | caching;
     if (flags & O::NOFOLLOW) != 0 {
         opts |= w::FILE_OPEN_REPARSE_POINT;
     }
+    let is_shared = flags & open_flags::EXCLUSIVE_LOCK == 0;
 
     let mut attributes: u32 = w::FILE_ATTRIBUTE_NORMAL;
     if (flags & O::CREAT) != 0 && (perm & 0x80) == 0 && perm != 0 {
@@ -5779,7 +5782,7 @@ fn openat_windows_impl(dir: Fd, norm: &bun_core::WStr, flags: i32, perm: Mode) -
             disposition,
             options: opts,
             attributes,
-            ..Default::default()
+            sharing_mode: if is_shared { FILE_SHARE } else { 0 },
         },
     )
 }

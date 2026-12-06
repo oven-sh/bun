@@ -220,7 +220,7 @@ async function ensureUcrtServicingOverlay(cfg: Config): Promise<void> {
   console.log(`fetching serviced UCRT libs (${pkg} ${UCRT_SERVICING_VERSION})`);
   rmSync(stagingDir, { recursive: true, force: true });
   mkdirSync(stagingDir, { recursive: true });
-  await downloadWithRetry(url, nupkg, "ucrt-servicing");
+  await downloadWithRetry(url, nupkg);
   await extractZip(nupkg, stagingDir);
 
   const extractedUcrt = join(stagingDir, "c", "ucrt", arch);
@@ -253,7 +253,7 @@ async function fetchWindowsSysroot(cfg: Config, dest: string): Promise<void> {
     try {
       mkdirSync(scratch, { recursive: true });
       console.log(`downloading ${url}`);
-      await downloadWithRetry(url, tarball, "xwin");
+      await downloadWithRetry(url, tarball);
       checkSha256(tarball, sha256);
       // Keep the release's top-level dir (strip=0) so the exe path is stable.
       await extractTarGz(tarball, scratch, 0);

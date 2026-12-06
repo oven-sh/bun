@@ -14,7 +14,7 @@ function throwIfJavaScript(filename: string, parentPath: string) {
     const name = parentPath && basename(filename) === basename(parentPath) ? filename : basename(filename);
     message += compilesAsCommonJS(require("node:fs").readFileSync(filename, "utf8"))
       ? `\n${name} is treated as an ES module file as it is a .js file whose nearest parent package.json contains "type": "module" which declares all .js files in that package scope as ES modules.` +
-        `\nInstead either rename ${name} to end in .cjs, change the requiring code to use dynamic import() which is available in all CommonJS modules, or change "type": "module" to "type": "commonjs" in ${packageJsonPath} to treat all .js files as CommonJS (using .mjs for all ES modules instead).\n`
+        `\nInstead either rename ${name} to end in .cjs, change the requiring code to use dynamic import() which is available in all CommonJS modules, or change "type": "module" to "type": "commonjs" in ${toNamespacedPath(packageJsonPath)} to treat all .js files as CommonJS (using .mjs for all ES modules instead).\n`
       : `\nInstead change the require of ${name} in ${parentPath} to a dynamic import() which is available in all CommonJS modules.`;
   }
   throw $ERR_REQUIRE_ESM(message);

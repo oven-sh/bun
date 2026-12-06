@@ -46,16 +46,16 @@ describe("parseCMake", () => {
 });
 
 describe("evaluateCMake", () => {
-  /** Evaluates the `CMakeLists.txt` among `files`: the variable `L` as a list, and the files read. */
+  /** Evaluates the `CMakeLists.txt` among `files`: the variable `L` as a list. */
   function evaluate(files: Record<string, string>, variables: Record<string, string> = {}) {
     using dir = tempDir("build-cmake-lists", files);
     const result = evaluateCMake(join(String(dir), "CMakeLists.txt"), {
       variables,
       includeMacros: { project_include_platform_file: "Platform.cmake" },
     });
-    return { L: result.list("L"), files: result.files.map(f => f.slice(String(dir).length + 1).replaceAll("\\", "/")) };
+    return result.list("L");
   }
-  const listOf = (src: string, variables?: Record<string, string>) => evaluate({ "CMakeLists.txt": src }, variables).L;
+  const listOf = (src: string, variables?: Record<string, string>) => evaluate({ "CMakeLists.txt": src }, variables);
 
   test("set, list(APPEND), list(REMOVE_ITEM), unset", () => {
     expect(listOf(`set(L a.cpp b.cpp)\nlist(APPEND L c.cpp d.cpp)\nlist(REMOVE_ITEM L b.cpp)`)).toEqual([
@@ -152,14 +152,13 @@ describe("evaluateCMake", () => {
     ).toEqual(["kept"]);
   });
 
-  test("follows include() of a file beside it and the project's include macros, and reports every file read", () => {
+  test("follows include() of a file beside it and the project's include macros", () => {
     const run = evaluate({
       "CMakeLists.txt": `set(L a)\ninclude(sub/More.cmake)\ninclude(SomeCMakeModule)\nPROJECT_INCLUDE_PLATFORM_FILE()\nlist(APPEND L z)`,
       "sub/More.cmake": `list(APPEND L more)`,
       "Platform.cmake": `list(APPEND L platform)`,
     });
-    expect(run.L).toEqual(["a", "more", "platform", "z"]);
-    expect(run.files).toEqual(["CMakeLists.txt", "sub/More.cmake", "Platform.cmake"]);
+    expect(run).toEqual(["a", "more", "platform", "z"]);
   });
 
   test("unbalanced blocks are errors", () => {

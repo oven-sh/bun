@@ -233,7 +233,7 @@ pub(super) static OPTIONS: &[NodeOption] = &[
     option("--test-update-snapshots", Boolean, TEST, "", "regenerate test snapshots"),
     option("--throw-deprecation", Boolean, ENV, "", "throw an exception on deprecations"),
     option("--title", String, ENV | PROCESS, "", "the process title to use on startup"),
-    option("--tls-cipher-list", String, ENV | PROCESS, "", "use an alternative default TLS cipher list"),
+    option("--tls-cipher-list", String, ENV, "", "use an alternative default TLS cipher list"),
     option("--tls-keylog", String, ENV, "", "log TLS decryption keys to named file for traffic analysis"),
     option("--tls-max-v1.2", Boolean, ENV, "", "set default TLS maximum to TLSv1.2 (default: TLSv1.3)"),
     option("--tls-max-v1.3", Boolean, ENV, "", "set default TLS maximum to TLSv1.3 (default: TLSv1.3)"),

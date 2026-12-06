@@ -162,11 +162,6 @@ extern "C" fn Bun__Http1Request__isHttp10(request: &Request<'_>) -> bool {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn Bun__Http1Request__isUpgradeWithBody(request: &Request<'_>) -> bool {
-    request.is_upgrade_with_body()
-}
-
-#[unsafe(no_mangle)]
 extern "C" fn Bun__Http1Request__endsWithRead(request: &Request<'_>) -> bool {
     !request.has_transfer_encoding()
         && request.after_head().len() as u64 == request.content_length().unwrap_or(0)

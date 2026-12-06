@@ -173,13 +173,16 @@ impl Watcher {
         thread: &mut WatcherThread,
         event_count: usize,
         changed_files: &[&[u8]],
+        is_traced: bool,
     ) {
         let state = &mut *self.state.lock();
         if !self.running.load() {
             return;
         }
         let events = &thread.watch_events[..event_count];
-        WatcherTrace::write_events(&state.watchlist, events, changed_files);
+        if is_traced {
+            WatcherTrace::write_events(&state.watchlist, events, changed_files);
+        }
         thread.ctx.on_file_update(
             events,
             changed_files,

@@ -800,17 +800,10 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 // One `status()` read; only re-read after `drain_microtasks`
                 // (which can settle a pending promise) actually runs.
                 let mut status = promise.status();
-                let mut has_drained = true;
                 if status == jsc::js_promise::Status::Pending {
                     strong_promise.set(global, result);
                     needs_to_drain = false;
-                    // Like Node.js, ticks and jobs wait until the rest of this read is parsed.
-                    if nhr.defer_drain_until_read_parsed(req) {
-                        vm.event_loop().leave_async_context_of_callback();
-                        has_drained = false;
-                    } else {
-                        vm.drain_microtasks();
-                    }
+                    vm.drain_microtasks();
                     // The drain ran script: an exception it left (a termination
                     // request landing in it) ends this dispatch like a throw
                     // from the handler; nothing below may enter script over it.
@@ -832,10 +825,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                         break 'brk HttpResult::Rejection(promise.result(global.vm()));
                     }
                     jsc::js_promise::Status::Pending => {
-                        // A job that has yet to run can handle them.
-                        if has_drained {
-                            let _ = global.handle_rejected_promises();
-                        }
+                        let _ = global.handle_rejected_promises();
                         let over = NhrFlags::REQUEST_HAS_COMPLETED | NhrFlags::SOCKET_CLOSED;
                         if nhr.flags.get().intersects(over) {
                             break 'brk HttpResult::Success;

@@ -1905,6 +1905,22 @@ describe.concurrent("errors and flags of Node's loader", () => {
     expect(result).toEqual({ stdout: "ERR_MODULE_NOT_FOUND", stderr: "", exitCode: 0 });
   });
 
+  test("what findPackageJSON() finds can be loaded", async () => {
+    const result = await run(
+      {
+        "package.json": `{ "name": "pkg" }`,
+        "a.cjs": `module.exports = {};`,
+        "main.cjs": `
+          const { findPackageJSON, createRequire } = require("module");
+          const found = findPackageJSON(".", __filename);
+          console.log(require(found).name, createRequire(found)("./a.cjs") === require("./a.cjs"));
+          import(found, { with: { type: "json" } }).then(it => console.log(it.default.name));`,
+      },
+      "main.cjs",
+    );
+    expect(result).toEqual({ stdout: "pkg true\npkg", stderr: "", exitCode: 0 });
+  });
+
   test("a failed resolution is a ResolveMessage with the code, the message and the require stack of Node.js", async () => {
     const result = await run(
       {

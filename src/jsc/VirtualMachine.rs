@@ -4352,6 +4352,18 @@ fn normalize_specifier_for_resolution<'a>(
     }
 }
 
+/// `C:\a` for `\\?\C:\a`, whose `?` starts no query.
+#[cfg(windows)]
+#[cold]
+fn without_namespace(text: &[u8]) -> Option<bun_core::String> {
+    if !text.starts_with(br"\\?\") {
+        return None;
+    }
+    let mut path: bun_paths::Path = bun_paths::Path::from(text);
+    path.strip_nt_prefix();
+    (path.len() < text.len()).then(|| bun_core::String::clone_utf8(&path))
+}
+
 fn normalize_source(source: &[u8]) -> &[u8] {
     if let Some(rest) = source.strip_prefix(b"file://") {
         return rest;
@@ -5630,6 +5642,22 @@ impl VirtualMachine {
 
         let specifier_utf8 = specifier.to_utf8();
         let source_utf8 = source.to_utf8();
+
+        #[cfg(windows)]
+        if specifier_utf8.starts_with(br"\\?\") || source_utf8.starts_with(br"\\?\") {
+            let plain_specifier = without_namespace(&specifier_utf8);
+            let plain_source = without_namespace(&source_utf8);
+            if plain_specifier.is_some() || plain_source.is_some() {
+                return Self::resolve_without_on_resolve::<IS_A_FILE_PATH>(
+                    global,
+                    plain_specifier.as_ref().unwrap_or(specifier),
+                    plain_source.as_ref().unwrap_or(source),
+                    query_string,
+                    mode,
+                    global_cache,
+                );
+            }
+        }
 
         if let Some(hardcoded) = ModuleLoader::HardcodedModule::Alias::get(
             specifier_utf8.slice(),

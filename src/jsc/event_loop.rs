@@ -565,11 +565,6 @@ impl EventLoop {
         self.drain_microtasks_with_global(global, jsc_vm)
     }
 
-    /// For a callback whose checkpoint comes later.
-    pub fn leave_async_context_of_callback(&self) {
-        Bun__leaveAsyncContextOfCallback(self.global_ref());
-    }
-
     // should be called after exit()
     pub fn maybe_drain_microtasks(&self) -> Result<(), Stopped> {
         if self.entered_event_loop_count.get() == 0

@@ -1165,8 +1165,10 @@ function listenInCluster(server, tls, port, host, socketPath, ipv6Only, fd) {
 
 const namedPipeRe = /^[\\/]{2}[.?][\\/]pipe[\\/][^\\/]/;
 
+let hasListenedOnNamedPipe = false;
+
 function pipeListenerOf(server) {
-  return process.platform === "win32" ? server[kPipeListener] : undefined;
+  return hasListenedOnNamedPipe ? server[kPipeListener] : undefined;
 }
 
 function isListening(server) {
@@ -1179,6 +1181,7 @@ function listenOnNamedPipe(server, path) {
   const options: any = { unix: path, allowHalfOpen: true, socket, data };
   $putByIdDirectPrivate(options, "defaultTimeout", false);
   const listener: any = Object.assign(Bun.listen(options), data._handle);
+  hasListenedOnNamedPipe = true;
   server[kPipeListener] = server._handle = data._handle = listener;
   asyncWrap.hooks?.initServer(server, listener, true);
   activeResources?.track(server, "PipeWrap", server => server._handle != null && !server._unref);

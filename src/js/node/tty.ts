@@ -81,7 +81,7 @@ function ReadStream(this: $Node.TTYReadStream, fd: number | null): void {
   }
   // process.stdin
   if (fd !== null) validateFd(fd);
-  require("internal/fs/streams").ReadStream.$apply(this as any, ["", { fd }]);
+  require("internal/fs/streams").ReadStream.$apply(this as any, ["", { fd, highWaterMark: null }]);
   this.isRaw = false;
   this.rawMode = false;
   // Only set isTTY to true if the fd is actually a TTY

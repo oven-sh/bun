@@ -448,6 +448,7 @@ describe.concurrent("grants", () => {
       "allowed undefined",
     ],
     [`require("bun:jsc").startSamplingProfiler(rw + "/made")`, "allowed undefined"],
+    [`fs.mkdtempSync(rw + "/made-").length`, "allowed 22"],
     [`Bun.which("sub/program", { cwd: process.cwd() + "/" + rw })`, "allowed null"],
     [`Bun.listen({ unix: rw + "/made", socket: { data() {} } }).unref()`, "EACCES"],
     [
@@ -473,6 +474,27 @@ describe.concurrent("grants", () => {
     ]);
     expect(stdout).toBe(expected);
     expect(readdirSync(join(String(dir), "no"))).toEqual(["sub"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("fs.mkdtemp() stays in the directory of the call", async () => {
+    using dir = tempDir("permission", { "rw/other": "", "ro/other": "" });
+    const { stdout, exitCode } = await run(String(dir), [
+      "--permission",
+      "--allow-fs-read=.",
+      "--allow-fs-write=./rw",
+      "-e",
+      `const pending = [];
+       for (let i = 0; i < 50; i++) {
+         process.chdir("rw");
+         pending.push(fs.promises.mkdtemp("tmp-"));
+         process.chdir("../ro");
+         await pending[i];
+         process.chdir("..");
+       }`,
+    ]);
+    expect(stdout).toBe("");
+    expect(readdirSync(join(String(dir), "rw"))).toHaveLength(51);
     expect(exitCode).toBe(0);
   });
 
@@ -638,4 +660,64 @@ test("--permission leaves the certificates that the environment names readable",
   const NODE_EXTRA_CA_CERTS = join(import.meta.dir, "../test/fixtures/keys/ca1-cert.pem");
   const args = ["--permission", "-p", `require("tls").getCACertificates("extra").length`];
   expect(await run(String(dir), args, { NODE_EXTRA_CA_CERTS })).toEqual({ stdout: "1", stderr: "", exitCode: 0 });
+});
+
+test.skipIf(!isWindows)("a grant follows the spellings of a Windows path", async () => {
+  using dir = tempDir("permission", files);
+  const granted = join(String(dir), "dir");
+  const spellings = {
+    plain: granted + "\\file.txt",
+    slashes: granted.replaceAll("\\", "/") + "/file.txt",
+    namespaced: "\\\\?\\" + granted + "\\file.txt",
+    rooted: granted.slice(2) + "\\file.txt",
+    relativeToDrive: granted.slice(0, 2) + "dir\\file.txt",
+    parent: "\\\\?\\" + granted + "\\..\\secret.txt",
+    dots: granted + "\\.. ",
+    device: granted + "\\nul",
+  };
+  const script = `
+    const read = path => { try { return fs.statSync(path).size; } catch (error) { return error.permission; } };
+    console.log(JSON.stringify(Object.values(${JSON.stringify(spellings)}).map(read)));`;
+  const { stdout, exitCode } = await run(String(dir), ["--permission", `--allow-fs-read=${granted}`, "-e", script]);
+  expect(JSON.parse(stdout)).toEqual([4, 4, 4, 4, 4, "FileSystemRead", "FileSystemRead", "FileSystemRead"]);
+  expect(exitCode).toBe(0);
+});
+
+test.skipIf(!isWindows)("a pattern covers the names that Windows opens", async () => {
+  using dir = tempDir("permission", { ...files, "secret": "secret", "dir.a/file.txt": "file" });
+  const root = "//?/" + String(dir).replaceAll("\\", "/");
+  const names = ["secret.txt", "dir.a/file.txt", "secret.", "secret. ", "dir./file.txt"];
+  const script = `
+    const read = name => { try { return fs.readFileSync(${JSON.stringify(root)} + "/" + name, "utf8"); } catch (error) { return error.permission; } };
+    console.log(JSON.stringify(${JSON.stringify(names)}.map(read)));`;
+  const grants = ["secret.*", "dir.*"].map(pattern => `--allow-fs-read=${join(String(dir), pattern)}`);
+  const { stdout, exitCode } = await run(String(dir), ["--permission", ...grants, "-e", script]);
+  expect(JSON.parse(stdout)).toEqual(["secret", "file", "FileSystemRead", "FileSystemRead", "FileSystemRead"]);
+  expect(exitCode).toBe(0);
+});
+
+test.each(["aux.js", "con.json", "com1.txt"])("%s is a file in a granted directory", async name => {
+  using dir = tempDir("permission", files);
+  const script = `
+    fs.mkdirSync("dir/from");
+    fs.writeFileSync("dir/from/${name}", "1");
+    fs.cpSync("dir/from", "dir/to", { recursive: true });
+    try { fs.readFileSync("dir/${name}"); } catch (error) { console.log(error.code, error.path); }
+    console.log(fs.readFileSync("dir/to/${name}", "utf8"), process.permission.has("fs.read", "dir/to/${name}"));`;
+  const grants = ["--allow-fs-read=dir", "--allow-fs-write=dir"];
+  const { stdout, exitCode } = await run(String(dir), ["--permission", ...grants, "-e", script]);
+  expect(stdout).toBe(`ENOENT dir/${name}\n1 true`);
+  expect(exitCode).toBe(0);
+});
+
+test.each([
+  ["dir", "dir/Vol. 1 etc./v1./x "],
+  ["dir/f*", "dir/file.txt~"],
+  ["dir/f*", "dir/file~tmp.log"],
+  ["dir/~*", "dir/~$file.docx"],
+])("%s covers %j", async (grant, path) => {
+  using dir = tempDir("permission", files);
+  const script = `console.log(process.permission.has("fs.read", ${JSON.stringify(path)}))`;
+  const { stdout, exitCode } = await run(String(dir), ["--permission", `--allow-fs-read=${grant}`, "-e", script]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "true", exitCode: 0 });
 });

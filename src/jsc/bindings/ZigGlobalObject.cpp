@@ -900,27 +900,17 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(int32_t executionConte
                     strings.append(jsString(vm, value));
                 }
 
-#if OS(WINDOWS)
-                JSC::JSObject* env = size
-                    ? JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), size >= JSFinalObject::maxInlineCapacity ? JSFinalObject::maxInlineCapacity : size)
-                    : JSC::constructEmptyObject(globalObject);
-#else
-                // Same exotic object as the main thread so writes inside the
-                // worker coerce to string, reject symbol keys, and validate
-                // defineProperty like Node's EnvSetter/EnvDefiner.
+                // Writes inside the worker coerce to string, reject symbol keys, and validate
+                // defineProperty like Node's EnvSetter/EnvDefiner. As in Node, the names of a
+                // copy are case-sensitive on Windows too.
                 auto* envStructure = Bun::JSEnvironmentVariableMap::createStructure(vm, globalObject, globalObject->objectPrototype());
                 auto* env = Bun::JSEnvironmentVariableMap::create(vm, envStructure);
-#endif
                 size_t i = 0;
                 for (auto k : map) {
                     // Numeric env keys hit putDirectIndex → defineOwnProperty (declares a
                     // ThrowScope). Seeded values are JSStrings, so this throws only on OOM
                     // or under a termination already requested for this starting worker.
-#if OS(WINDOWS)
-                    env->putDirectMayBeIndex(globalObject, JSC::Identifier::fromString(vm, WTF::move(k.key)), strings.at(i++));
-#else
                     env->putInitialValue(globalObject, JSC::Identifier::fromString(vm, WTF::move(k.key)), strings.at(i++));
-#endif
                     if (scope.exception()) [[unlikely]]
                         break;
                 }
@@ -4429,11 +4419,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         if (resolved)
             RELEASE_AND_RETURN(scope, resolved.toPropertyKey(globalObject));
     }
-#if ENABLE(AOT)
     const bool isImportCall = std::exchange(globalObject->onLoadPlugins.isResolvingImportCall, false) || (vm.hasCompiledCode() && globalObject->onLoadPlugins.hasVirtualModules() && JSC::AOT::isResolvingImportCall(vm));
-#else
-    const bool isImportCall = std::exchange(globalObject->onLoadPlugins.isResolvingImportCall, false);
-#endif
 
     bool isImportStatement = !std::exchange(globalObject->onResolvePlugins.isResolvingImportCall, false);
 #if ENABLE(AOT)
@@ -4446,6 +4432,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         RELEASE_AND_RETURN(scope, key.toPropertyKey(globalObject));
 
     WTF::String keyString;
+    [[maybe_unused]] bool isPathOfURL = false;
     if (key.isString()) {
         auto moduleName = uncheckedDowncast<JSString>(key)->value(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
@@ -4476,9 +4463,16 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
 #endif
             if (namesPath) {
                 keyString = fileURLToModuleKey(url);
+                isPathOfURL = true;
             } else {
                 keyString = moduleName;
             }
+#if OS(WINDOWS)
+        } else if (moduleName->length() > 3 && moduleName.data[0] == '/' && moduleName.data[2] == ':' && isASCIIAlpha(moduleName.data[1]) && moduleName.data[3] == '/') {
+            // The pathname of a file: URL.
+            keyString = fileURLToModuleKey(WTF::URL(makeString("file://"_s, moduleName.data)));
+            isPathOfURL = true;
+#endif
         } else {
             keyString = moduleName;
         }
@@ -4517,6 +4511,13 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         Zig__GlobalObject__resolve(&res, globalObject, &keyZ, &referrerZ, &queryZ);
         RETURN_IF_EXCEPTION(scope, {});
         if (!res.success) {
+#if OS(WINDOWS)
+            // Node.js reads the drive as the scheme of a URL.
+            if (Bun__pretendsToBeNode && !isPathOfURL && !referrerString.isEmpty() && referrerString != "bun:main"_s && keyString.length() > 2 && keyString[1] == ':' && isAbsolutePath(keyString) && isASCIIAlpha(keyString[0])) {
+                throwError(globalObject, scope, Bun::ErrorCode::ERR_UNSUPPORTED_ESM_URL_SCHEME, makeString("Only URLs with a scheme in: file, data, and node are supported by the default ESM loader. On Windows, absolute paths must be valid file:// URLs. Received protocol '"_s, toASCIILower(keyString[0]), ":'"_s));
+                return {};
+            }
+#endif
             throwException(scope, res.result.err, globalObject);
             return {};
         }

@@ -16,7 +16,8 @@ const {
   unlinkSync,
   utimesSync,
 } = require("node:fs");
-const { dirname, isAbsolute, parse, sep } = require("node:path");
+const { dirname, isAbsolute, parse, sep, toNamespacedPath } = require("node:path");
+const hasPermissionModel: boolean = !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();
 const join = $bindgen("node_path.bind.ts", "joinWithOriginalNormalize");
 const resolve = $bindgen("node_path.bind.ts", "resolveWithRealCwd");
 
@@ -189,6 +190,11 @@ function checkPathsSync(src: string, dest: string, opts: CpOptions): CheckedPath
       throw $ERR_INVALID_RETURN_VALUE("boolean", "filter", shouldCopy);
     }
     if (!shouldCopy) return { __proto__: null, skipped: true };
+  }
+  if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel) {
+    const { check } = require("internal/process/permission");
+    check("fs.read", toNamespacedPath(Buffer.from(src).toString()));
+    check("fs.write", toNamespacedPath(Buffer.from(dest).toString()));
   }
   const { srcStat, destStat } = getStatsSync(src, dest, opts);
 

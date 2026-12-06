@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 668a492a58b0423c25651928fc2472b28c2b2febf93a4af5a2e6e01c280e7895.
+// Written against that file with the SHA-256 14fc400c1010caf991e3aca8d4aa4f03f66fe4d2c9d5c1ec5d193ea19f443ba0.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1628,8 +1628,10 @@ function listenInCluster(
 
 const namedPipeRe = /^[\\/]{2}[.?][\\/]pipe[\\/][^\\/]/;
 
+let hasListenedOnNamedPipe = false;
+
 function pipeListenerOf(server: $Node.HttpServer) {
-  return process.platform === "win32" ? server[kPipeListener] : undefined;
+  return hasListenedOnNamedPipe ? server[kPipeListener] : undefined;
 }
 
 function isListening(server: $Node.HttpServer) {
@@ -1642,6 +1644,7 @@ function listenOnNamedPipe(server: $Node.HttpServer, path: string) {
   const options: any = { unix: path, allowHalfOpen: true, socket, data };
   $putByIdDirectPrivate(options, "defaultTimeout", false);
   const listener: any = Object.assign(Bun.listen(options), data._handle);
+  hasListenedOnNamedPipe = true;
   server[kPipeListener] = server._handle = data._handle = listener;
   asyncWrap.hooks?.initServer(server, listener, true);
   if (server._unref) listener.unref();

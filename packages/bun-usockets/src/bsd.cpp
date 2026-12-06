@@ -1445,7 +1445,14 @@ int bsd_socket_is_listening(LIBUS_SOCKET_DESCRIPTOR fd) {
 #endif
 }
 
-LIBUS_SOCKET_DESCRIPTOR bsd_create_bound_socket(const char *host, int port, int options, int *out_port, int *error) {
+/* As uv__tcp_xfer_export. Fails, and changes nothing, on a socket that is connected. */
+void bsd_socket_listen_before_export(LIBUS_SOCKET_DESCRIPTOR fd) {
+    if (!bsd_socket_is_listening(fd)) {
+        listen(fd, SOMAXCONN);
+    }
+}
+
+LIBUS_SOCKET_DESCRIPTOR bsd_create_bound_socket(const char *host, int port, int options, int is_shared, int *out_port, int *error) {
     bsd_winsock_ensure();
     struct addrinfo hints;
     bsd_addrinfo_ptr result;
@@ -1511,10 +1518,12 @@ LIBUS_SOCKET_DESCRIPTOR bsd_create_bound_socket(const char *host, int port, int 
      * fails). libuv's approach (UV_HANDLE_SHARED_TCP_SOCKET, win/tcp.c) is to
      * listen in the primary before WSADuplicateSocket; every worker's
      * duplicate is then already listening and SO_ACCEPTCONN is reliably set. */
-    if (listen(fd.get(), 511) != 0) {
+    if (is_shared && listen(fd.get(), 511) != 0) {
         *error = LIBUS_ERR;
         return LIBUS_SOCKET_ERROR;
     }
+#else
+    (void) is_shared;
 #endif
     struct bsd_addr_t tmp;
     if (bsd_local_addr(fd.get(), &tmp) == 0) {

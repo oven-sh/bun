@@ -1590,6 +1590,26 @@ describe.skipIf(!isPosix)("exit signals are named with the OS's own numbering", 
   });
 });
 
+describe.skipIf(!isWindows)("a signal that Windows can't send", () => {
+  const idle = ["-e", "setTimeout(() => {}, 30_000)"];
+
+  it("spawnSync({ killSignal }) ends the process", () => {
+    const options = { env: bunEnv, stdio: "ignore", timeout: 1, killSignal: "SIGHUP" } as const;
+    expect(spawnSync(bunExe(), idle, options)).toMatchObject({
+      status: null,
+      signal: "SIGKILL",
+      error: { code: "ETIMEDOUT" },
+    });
+  });
+
+  it("child.kill('SIGWINCH') throws", async () => {
+    const child = spawn(bunExe(), idle, { env: bunEnv, stdio: "ignore" }).on("error", () => {});
+    expect(() => child.kill("SIGWINCH")).toThrow(expect.objectContaining({ code: "ENOSYS", syscall: "kill" }));
+    child.kill("SIGBREAK");
+    expect(await once(child, "exit")).toEqual([null, "SIGKILL"]);
+  });
+});
+
 // A Linux real-time signal has no name. Bun.spawn reports it as its number, but
 // node:child_process has only names, and it reports this death exactly as node
 // does (v26.3.0): 'exit' and 'close' get (0, null) because libuv's exit status

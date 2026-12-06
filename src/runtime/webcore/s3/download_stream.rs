@@ -55,8 +55,6 @@ impl Taskable for S3HttpDownloadStreamingTask {
     const TAG: TaskTag = task_tag::S3HttpDownloadStreamingTask;
     type Payload = AliasableBox<Self>;
     /// The completion frees the task; run it.
-    // Out of line, the linker folds it with the entry point that has the same body, which `--trim` then keeps.
-    #[inline(always)]
     fn release_unrun(this: Self::Payload) {
         this.on_response();
     }

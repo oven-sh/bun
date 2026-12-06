@@ -18,8 +18,9 @@ export const BindAddress = b.union({ text: b.string.utf8, ignored: b.any });
 export const BoundHandle = b.dictionary({ fd: b.u64, port: b.i32 });
 /** A negative errno when nothing was bound. */
 export const BindResult = b.union({ errno: b.i32, handle: BoundHandle });
+/** `isShared`: several processes are going to listen on it. */
 export const clusterRawBind = b.fn({
-  args: { addressType: BindAddressType, address: BindAddress, port: b.f64, flags: b.i32 },
+  args: { addressType: BindAddressType, address: BindAddress, port: b.f64, flags: b.i32, isShared: b.bool },
   returns: BindResult,
   capability: "js",
   throws: true,

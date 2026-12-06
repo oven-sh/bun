@@ -1296,15 +1296,22 @@ class Dir {
     return p;
   }
 
+  #readdirOptions() {
+    const options = {
+      withFileTypes: true as const,
+      encoding: this.#options?.encoding,
+      recursive: this.#options?.recursive,
+    };
+    // Does not follow links.
+    $putByIdDirectPrivate(options as any, "internal", true);
+    return options;
+  }
+
   readSync() {
     if (this.#handle < 0) throw $ERR_DIR_CLOSED();
     if (this.#pendingCount > 0) throw this.#dirConcurrentError();
 
-    let entries = (this.#entries ??= fs.readdirSync(this.#path, {
-      withFileTypes: true,
-      encoding: this.#options?.encoding,
-      recursive: this.#options?.recursive,
-    }));
+    let entries = (this.#entries ??= fs.readdirSync(this.#path, this.#readdirOptions()));
     return this.#entriesIdx < entries.length ? entries[this.#entriesIdx++] : null;
   }
 
@@ -1328,13 +1335,7 @@ class Dir {
     if (this.#handle < 0) throw $ERR_DIR_CLOSED();
     const entries = this.#entries;
     if (entries) return this.#entriesIdx < entries.length ? entries[this.#entriesIdx++] : null;
-    return fs
-      .readdir(this.#path, {
-        withFileTypes: true,
-        encoding: this.#options?.encoding,
-        recursive: this.#options?.recursive,
-      })
-      .then(this.#onReaddir.bind(this));
+    return fs.readdir(this.#path, this.#readdirOptions()).then(this.#onReaddir.bind(this));
   }
 
   #onReaddir(entries) {

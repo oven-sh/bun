@@ -107,10 +107,11 @@ function open(port?: number, host?: string, wait?: boolean) {
   };
 
   // Created here, so that importing this module is not starting the debugger.
-  const openNodeInspector = $newCppFunction("BunDebugger.cpp", "jsFunction_openNodeInspector", 1);
+  const openNodeInspector = $newCppFunction("BunDebugger.cpp", "jsFunction_openNodeInspector", 2);
+  const destinations = require("internal/options").getOptionValue("--inspect-publish-uid").split(",");
   let resolvedUrl: string | null | undefined | EvalError;
   try {
-    resolvedUrl = openNodeInspector(requestedUrl);
+    resolvedUrl = openNodeInspector(requestedUrl, destinations.includes("stderr"));
   } catch (e) {
     // Node prints a diagnostic and returns (no throw) on bind failure: https://github.com/nodejs/node/blob/main/src/inspector_agent.cc
     const raw = (e as Error)?.message ?? String(e);
@@ -140,11 +141,6 @@ function open(port?: number, host?: string, wait?: boolean) {
   try {
     process.debugPort = Number(new URL(resolvedUrl).port);
   } catch {}
-  if (require("internal/options").getOptionValue("--inspect-publish-uid").split(",").includes("stderr")) {
-    process.stderr.write(
-      `Debugger listening on ${resolvedUrl}\nFor help, see: https://nodejs.org/learn/getting-started/debugging\n`,
-    );
-  }
 
   const { makeCallback } = require("internal/shared").domainHooks;
   const message = { cmd: "NODE_DEBUG_ENABLED" };

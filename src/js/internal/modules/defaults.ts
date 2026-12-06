@@ -1,7 +1,7 @@
 // The last step of a chain of module hooks for `import`: what Bun's loader does, in the terms of Node's hooks.
 // https://github.com/nodejs/node/tree/v26.12.1/lib/internal/modules/esm
 const { fileURLToPath, pathToFileURL } = require("node:url");
-const { dirname, extname, isAbsolute, join, sep } = require("node:path");
+const { dirname, extname, isAbsolute, join, sep, toNamespacedPath } = require("node:path");
 const { existsSync, readFileSync, realpathSync } = require("node:fs");
 const { validateString } = require("internal/validators");
 const { startedAsNode } = require("internal/options");
@@ -121,6 +121,26 @@ function conditionsForResolver(conditions: unknown, defaults: readonly string[])
 const keysThatAreURLs = new Set<string>();
 const prefixOfPluginModules = "bun:plugin/";
 
+// On Windows, file:///a.js names no file, but hooks can load it. Its key is the one that POSIX has.
+const pathsWithoutDrive = new Set<string>();
+const startsWithDriveOrShare = new RegExp("^/([a-z]:|[/\\\\])", "i");
+function pathWithoutDrive(url: string | URL) {
+  if (process.platform !== "win32") return undefined;
+  if (typeof url === "string") url = new URL(url);
+  if (url.protocol !== "file:" || url.host !== "") return undefined;
+  const path = fileURLToPath(url, { windows: false });
+  if (startsWithDriveOrShare.test(path)) return undefined;
+  pathsWithoutDrive.add(path);
+  return path;
+}
+function throwIfWithoutDrive(url: string) {
+  if (process.platform !== "win32") return;
+  if (url.startsWith("file:") && pathWithoutDrive(url) !== undefined) fileURLToPath(url);
+}
+function pathToURL(path: string) {
+  return (pathsWithoutDrive.has(path) ? pathToFileURL(path, { windows: false }) : pathToFileURL(path)).href;
+}
+
 function isBuiltinOfBun(specifier: string) {
   const key = keyOfBuiltinModule(specifier);
   return key !== undefined && !key.startsWith("node:") && !(key.startsWith("internal/") && isBuiltin(key));
@@ -136,9 +156,8 @@ function keyToURL(key: string): string {
       return pathToFileURL(dirname(key) + sep).href + key.slice(key.lastIndexOf("["));
     }
     const query = key.indexOf("?");
-    if (query === -1) return pathToFileURL(key).href;
-    return new URL(pathToFileURL(key.slice(0, query)).href + key.slice(key[query + 1] === "#" ? query + 1 : query))
-      .href;
+    if (query === -1) return pathToURL(key);
+    return new URL(pathToURL(key.slice(0, query)) + key.slice(key[query + 1] === "#" ? query + 1 : query)).href;
   }
   if (URL.canParse(key)) return key;
   if (isBuiltinOfBun(key)) return `bun:${key}`;
@@ -149,7 +168,7 @@ function keyToURL(key: string): string {
 function urlToKey(url: string): string {
   if (url.startsWith("file:")) {
     const { search, hash } = new URL(url);
-    return fileURLToPath(url) + (search || (hash && "?")) + hash;
+    return (pathWithoutDrive(url) ?? fileURLToPath(url)) + (search || (hash && "?")) + hash;
   }
   if (url.startsWith("node:")) return keyOfBuiltinModule(url) ?? url;
   if (url.startsWith("bun:")) {
@@ -203,6 +222,7 @@ function mayBeLoadedByPlugin(key: string) {
 // A file that only a plugin can make sense of.
 function isLeftToPlugins(url: string) {
   if (!url.startsWith("file:") || !URL.canParse(url) || !mayBeLoadedByPlugin(urlToKey(url))) return false;
+  if (pathWithoutDrive(url) !== undefined) return true;
   const path = fileURLToPath(url);
   return defaultLoaderOfPath(path, false) === Loader.None || !existsSync(path);
 }
@@ -282,7 +302,7 @@ function isAsset(path: string) {
 }
 
 function getFileFormat(url: URL, source, type, ignoreErrors: boolean) {
-  const path = fileURLToPath(url);
+  const path = pathWithoutDrive(url) ?? fileURLToPath(url);
   const extension = extname(path);
   switch (extension) {
     case ".mjs":
@@ -380,7 +400,9 @@ function defaultResolve(specifier: string, context: any = {}, isImportCall = fal
   let referrer = specifier.startsWith("file:") ? "bun:main" : join(process.cwd(), "[import]");
   if (
     parentURL !== undefined &&
-    (parentURL.startsWith("file:") || parentURL.startsWith("data:") || isOfPlugin(parentURL))
+    (parentURL.startsWith("file:")
+      ? pathWithoutDrive(parentURL) === undefined
+      : parentURL.startsWith("data:") || isOfPlugin(parentURL))
   ) {
     referrer = referrerOf(parentURL);
   } else if (parentURL !== undefined) {
@@ -402,6 +424,8 @@ function defaultResolve(specifier: string, context: any = {}, isImportCall = fal
     return resolveWithPlugins(specifier, context, isImportCall) ?? { __proto__: null, url: specifier };
   }
 
+  if (parsed) throwIfWithoutDrive(parsed.href);
+
   let url: string;
   try {
     url = urlOfResolved(specifier, resolveImportWithoutHooks(specifier, referrer, conditions, isImportCall === true));
@@ -417,7 +441,7 @@ function defaultResolve(specifier: string, context: any = {}, isImportCall = fal
 
 function referrerOf(parentURL: string) {
   return parentURL.startsWith("file:") && parentURL.endsWith("/")
-    ? join(fileURLToPath(parentURL), "[import]")
+    ? join(pathWithoutDrive(parentURL) ?? fileURLToPath(parentURL), "[import]")
     : urlToKey(parentURL);
 }
 
@@ -436,7 +460,8 @@ function resolveWithPlugins(specifier: string, context, isImportCall: boolean): 
   const key = resolveImportWithOnResolve(specifier, referrer, isImportCall === true);
   if (key === undefined) {
     const url = isRelativeOrAbsolutePath(specifier) ? URL.parse(specifier, parentURL)?.href : specifier;
-    if (url === undefined || !isLeftToPlugins(url) || !existsSync(fileURLToPath(url))) return undefined;
+    if (url === undefined || !isLeftToPlugins(url) || pathWithoutDrive(url) !== undefined) return undefined;
+    if (!existsSync(fileURLToPath(url))) return undefined;
     return defaultResolve(specifier, context, isImportCall);
   }
   const url = keyToURL(key);
@@ -459,9 +484,9 @@ function findPackageJSON(specifier, base: string | URL = "data:") {
     return packageJSONPath(specifier, fileURLToPath(new URL("[import]", parentURL)));
   }
   const path = fileURLToPath(new URL(specifier, parentURL));
-  if (path.endsWith(sep)) return packageScope(join(path, "[import]"))?.[0];
+  if (path.endsWith(sep)) return toNamespacedPath(packageScope(join(path, "[import]"))?.[0]);
   if (!existsSync(path)) defaultResolve(specifier, { parentURL });
-  return packageScope(realpathSync(path))?.[0];
+  return toNamespacedPath(packageScope(realpathSync(path))?.[0]);
 }
 
 function unsupportedScheme(url: URL, schemes: string) {
@@ -475,6 +500,7 @@ function unsupportedScheme(url: URL, schemes: string) {
 const bodyOfDataURL = $bindgen("node_util_binding.bind.ts", "bodyOfDataURL");
 
 function getSource(url: URL) {
+  throwIfWithoutDrive(url.href);
   if (url.protocol === "file:") return readFileSync(url);
   if (url.protocol !== "data:") throw unsupportedScheme(url, "file and data");
   const body = bodyOfDataURL(url.href);
@@ -573,6 +599,7 @@ export default {
   setVirtualFiles,
   stringify,
   throwIfInvalidParentURL,
+  throwIfWithoutDrive,
   throwUnknownModuleFormat,
   urlOfResolved,
   urlToKey,

@@ -757,8 +757,15 @@ impl Supervisor {
                 break;
             }
         }
+        let watchers = self.watchers.borrow();
         if bun_watcher::REQUIRES_FILE_DESCRIPTORS {
-            self.watchers.borrow()[0].add_file_by_path_slow(path);
+            watchers[0].add_file_by_path_slow(path);
+        } else if bun_watcher::WATCHES_BY_PATH
+            && self.watched_paths.is_empty()
+            && let Some(watcher) = (watchers.iter()).find(|it| holds(it.top_level_dir(), path))
+        {
+            // The event of a directory does not name the file, so BUN_WATCHER_TRACE could not either.
+            watcher.add_file_by_path_slow(path);
         }
     }
 

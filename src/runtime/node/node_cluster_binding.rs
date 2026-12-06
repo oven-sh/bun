@@ -339,6 +339,7 @@ pub(crate) fn cluster_raw_bind<'a>(
     address: BindAddress<'a>,
     port: f64,
     flags: i32,
+    #[cfg_attr(not(windows), expect(unused_variables))] is_shared: bool,
 ) -> JsResult<BindResult> {
     crate::permission::check(cx.global(), crate::permission::Scope::Net, b"")?;
     let port = port as i32;
@@ -370,6 +371,7 @@ pub(crate) fn cluster_raw_bind<'a>(
             host_owned.as_zstr().into(),
             if port >= 0 { port } else { 0 },
             options,
+            is_shared.into(),
             &mut out_port,
             &mut err,
         );
@@ -381,6 +383,7 @@ pub(crate) fn cluster_raw_bind<'a>(
                     v4.into(),
                     if port >= 0 { port } else { 0 },
                     options,
+                    is_shared.into(),
                     &mut out_port,
                     &mut err2,
                 );

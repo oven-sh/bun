@@ -4,10 +4,12 @@ const rawBind: (
   address: string,
   port: number,
   flags: number,
+  isShared: boolean,
 ) => { fd: number; port: number } | number = $bindgen("node_cluster_binding.bind.ts", "clusterRawBind");
 const closeFd: (fd: number) => void = $bindgen("node_cluster_binding.bind.ts", "clusterCloseHandle");
 const isUnconnected: (fd: number) => boolean = $bindgen("node_cluster_binding.bind.ts", "isUnconnectedStream");
-const { UV_EACCES, UV_EBADF, UV_EINVAL, UV_ENAMETOOLONG, UV_ENOENT } = process.binding("uv");
+const { UV_EACCES, UV_EBADF, UV_EINVAL, UV_ENAMETOOLONG, UV_ENOENT, UV_ENOTSUP } = process.binding("uv");
+const UV_TCP_REUSEPORT = 2;
 const { owner_symbol } = require("internal/async_hooks_tick").symbols;
 
 // libuv removes the file of a path that it bound when it closes the handle.
@@ -106,7 +108,8 @@ class BoundHandle {
 
 function bindTCP(handle: BoundHandle, addressType: number, address: string, port: number, flags: number): number {
   if (handle.fd !== -1) return UV_EINVAL;
-  const bound = rawBind(addressType, address, port, flags);
+  if (process.platform === "win32" && flags & UV_TCP_REUSEPORT) return UV_ENOTSUP;
+  const bound = rawBind(addressType, address, port, flags, false);
   if (typeof bound === "number") return bound;
   handle.fd = bound.fd;
   handle.port = bound.port;
@@ -144,7 +147,7 @@ class Pipe extends BoundHandle {
       this.path = path;
       return 0;
     }
-    const bound = rawBind(-1, path, -1, 0);
+    const bound = rawBind(-1, path, -1, 0, false);
     // As uv_pipe_bind2(UV_PIPE_NO_TRUNCATE) reports them.
     if (typeof bound === "number")
       return bound === UV_ENOENT ? UV_EACCES : bound === UV_ENAMETOOLONG ? UV_EINVAL : bound;

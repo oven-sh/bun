@@ -673,15 +673,21 @@ DEFINE_NATIVE_MODULE(NodeConstants)
 #endif
 #ifdef O_SYNC
         { "O_SYNC", static_cast<double>(O_SYNC) },
+#elif OS(WINDOWS)
+        { "O_SYNC", static_cast<double>(0x08000000) },
 #endif
 #ifdef O_DSYNC
         { "O_DSYNC", static_cast<double>(O_DSYNC) },
+#elif OS(WINDOWS)
+        { "O_DSYNC", static_cast<double>(0x04000000) },
 #endif
 #ifdef O_SYMLINK
         { "O_SYMLINK", static_cast<double>(O_SYMLINK) },
 #endif
 #ifdef O_DIRECT
         { "O_DIRECT", static_cast<double>(O_DIRECT) },
+#elif OS(WINDOWS)
+        { "O_DIRECT", static_cast<double>(0x02000000) },
 #endif
 #ifdef O_NONBLOCK
         { "O_NONBLOCK", static_cast<double>(O_NONBLOCK) },

@@ -175,6 +175,28 @@ test("BUN_WATCHER_TRACE has no line about the trace file alone", async () => {
   expect(changed.filter(names => names.every(name => name === "trace.log"))).toEqual([]);
 });
 
+test("BUN_WATCHER_TRACE does not hide a file that has the name of the trace", async () => {
+  using dir = tempDir("watcher-trace-name", {
+    "script.js": `console.log(require("./data/trace.json"));`,
+    "data/trace.json": `"ready"`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--hot", "script.js"],
+    env: { ...bunEnv, BUN_WATCHER_TRACE: join(String(dir), "trace.json") },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+    stdin: "ignore",
+  });
+  let output = "";
+  for await (const chunk of proc.stdout) {
+    if (!output) await Bun.write(join(String(dir), "data/trace.json"), `"modified"`);
+    output += Buffer.from(chunk);
+    if (output.includes("modified")) break;
+  }
+  expect(output).toContain("modified");
+});
+
 test("BUN_WATCHER_TRACE with empty path does not create trace", async () => {
   using dir = tempDir("watcher-trace-empty", {
     "test.js": `console.log("ready");`,

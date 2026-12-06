@@ -717,6 +717,7 @@ class InspectorCDPAdapter {
   #contextsEnabled = false;
   #vmContexts = new Set<number>();
   #reportedScriptIds = new Set<string>();
+  #environmentIds = new Set<string>();
   #workerWatcher: unknown;
   #workerSessions: Map<string, ThreadSession> = new SafeMap();
   #lastWorkerSessionId = 0;
@@ -1043,6 +1044,17 @@ class InspectorCDPAdapter {
       });
       return;
     }
+    if (process.platform === "win32" && remote?.subtype === "proxy") {
+      this.#copyIfEnvironment(remote.objectId, !!remote.preview, copy => {
+        const result = copy ? { ...copy, objectId: remote.objectId } : remote;
+        if (copy) {
+          this.#environmentIds.$add(remote.objectId);
+          this.#sendToBackend("Runtime.releaseObject", { objectId: copy.objectId });
+        }
+        this.#replyToClient(clientId, this.#translateResult(method, { ...jscResult, result }));
+      });
+      return;
+    }
     // An error VALUE with a preview: JSC caps preview properties at five, and
     // an error's five JSC location properties crowd `stack` out entirely, so
     // recover it from the object itself (V8 lists it first).
@@ -1072,6 +1084,45 @@ class InspectorCDPAdapter {
       return;
     }
     this.#replyToClient(clientId, this.#translateResult(method, jscResult));
+  }
+
+  #getProperties(id: number | string, { objectId, ownProperties, generatePreview }: AnyObject): void {
+    this.#sendToBackend(
+      "Runtime.getProperties",
+      { objectId, ownProperties, generatePreview },
+      null,
+      "Runtime.getProperties",
+      (result, error) => this.#onProperties(id, objectId, result, error),
+    );
+  }
+
+  #getPropertiesOnWindows(id: number | string, params: AnyObject): void {
+    const { objectId } = params;
+    if (!this.#environmentIds.$has(objectId)) return this.#getProperties(id, params);
+    this.#copyIfEnvironment(objectId, false, copy => {
+      if (!copy) return this.#getProperties(id, params);
+      this.#getProperties(id, { ...params, objectId: copy.objectId });
+      this.#sendToBackend("Runtime.releaseObject", { objectId: copy.objectId });
+    });
+  }
+
+  // On Windows, process.env is a Proxy, for which BunInjectedScriptHost makes a copy.
+  #copyIfEnvironment(objectId: string, generatePreview: boolean, callback: (copy?: AnyObject) => void): void {
+    this.#sendToBackend(
+      "Runtime.getProperties",
+      { objectId, ownProperties: true, generatePreview },
+      null,
+      undefined,
+      (reply, error) => {
+        const properties: AnyObject[] = (!error && reply.internalProperties) || [];
+        if (properties[0]?.name === "environment") return callback(properties[0].value);
+        for (const { value } of properties) {
+          const unused = value?.objectId;
+          if (unused) this.#sendToBackend("Runtime.releaseObject", { objectId: unused });
+        }
+        callback();
+      },
+    );
   }
 
   #translateThrownResult(method: string, jscResult: AnyObject, properties: AnyObject[]): AnyObject {
@@ -1633,17 +1684,8 @@ class InspectorCDPAdapter {
           this.#replyToClient(id, { result: [] });
           return;
         }
-        this.#sendToBackend(
-          "Runtime.getProperties",
-          {
-            objectId: params.objectId,
-            ownProperties: params.ownProperties,
-            generatePreview: params.generatePreview,
-          },
-          null,
-          method,
-          (result, error) => this.#onProperties(id, params.objectId, result, error),
-        );
+        if (process.platform === "win32") this.#getPropertiesOnWindows(id, params);
+        else this.#getProperties(id, params);
         return;
 
       case "Runtime.callFunctionOn": {

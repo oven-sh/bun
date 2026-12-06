@@ -159,8 +159,6 @@ bitflags! {
         const PARKED                              = 1 << 7;
         /// The dispatch of a queued response threw. It's sent if it has ended by its turn.
         const DISPATCH_THREW                      = 1 << 8;
-        /// `Request::is_last_and_may_be_followed`: ticks and jobs run at the end of the request, wherever the read ends.
-        const DRAINS_AT_END_OF_REQUEST            = 1 << 9;
     }
 }
 
@@ -1455,16 +1453,6 @@ impl NodeHTTPResponse {
         self.on_data_or_aborted(&[], false, AbortEvent::ReadParsed, callback);
     }
 
-    /// Whether the read goes on behind a request without a body. `onReadParsed` then drains the microtasks.
-    pub(crate) fn defer_drain_until_read_parsed(&self, request: &uws_sys::Request) -> bool {
-        self.body_read_state.get() == BodyReadState::None
-            && !request.parsed().after_head().is_empty()
-            && !self.flags.get().contains(Flags::DRAINS_AT_END_OF_REQUEST)
-            && request.method() != b"connect"
-            && request.header(b"upgrade").is_none()
-            && self.notify_when_read_parsed()
-    }
-
     pub(crate) fn notify_when_read_parsed(&self) -> bool {
         let flags = self.flags.get();
         let Some(raw) = self.reader() else {
@@ -1929,9 +1917,6 @@ impl NodeHTTPResponse {
             self.on_data_or_aborted(chunk, false, AbortEvent::None, callback);
         }
         self.on_data_or_aborted(b"", true, AbortEvent::None, callback);
-        if self.flags.get().contains(Flags::DRAINS_AT_END_OF_REQUEST) {
-            VirtualMachine::get().drain_microtasks();
-        }
     }
 
     /// Release the pin + GC root + byte owner taken by a zero-copy write.
@@ -2792,11 +2777,6 @@ fn capture_headers(request: &bun_http1::request::Request<'_>) -> (Vec<u8>, Dispa
     (captured, bits)
 }
 
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__NodeHTTP__drainMicrotasks() {
-    VirtualMachine::get().drain_microtasks();
-}
-
 /// # Safety
 /// The pointers are valid for the call, and `*node_response_ptr` is null.
 #[unsafe(no_mangle)]
@@ -2835,16 +2815,6 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
         uws::AnyResponse::TCP(response_ptr.cast())
     };
 
-    let mut flags = if is_current {
-        Flags::IN_LISTENER | Flags::CURRENT
-    } else {
-        Flags::IN_LISTENER | Flags::HOLDS
-    };
-    flags.set(
-        Flags::DRAINS_AT_END_OF_REQUEST,
-        request_ref.parsed().is_last_and_may_be_followed(),
-    );
-
     let response = RefPtr::new(NodeHTTPResponse {
         ref_count: bun_ptr::RefCount::init(),
         server: any_server_from_packed(any_server_tag),
@@ -2854,7 +2824,11 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
         } else {
             BodyReadState::None
         }),
-        flags: Cell::new(flags),
+        flags: Cell::new(if is_current {
+            Flags::IN_LISTENER | Flags::CURRENT
+        } else {
+            Flags::IN_LISTENER | Flags::HOLDS
+        }),
         poll_ref: jsc::Ref::default(),
         body_read_ref: jsc::Ref::default(),
         pending_ref: Cell::new(None),

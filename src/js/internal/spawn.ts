@@ -27,6 +27,13 @@ function parseEnvPairs(envPairs: string[] | undefined): Record<string, string> |
   return resEnv;
 }
 
+// Windows can only end a process. https://github.com/nodejs/node/blob/v26.12.1/src/process_wrap.cc#L366-L371
+function toSignalOfPlatform(signal: number | undefined) {
+  if (process.platform !== "win32" || !signal) return signal;
+  const { SIGINT, SIGKILL, SIGQUIT, SIGTERM } = $processBindingConstants.os.signals;
+  return signal === SIGTERM || signal === SIGINT || signal === SIGQUIT ? signal : SIGKILL;
+}
+
 function toBunStdio({ type, fd, input }, index: number) {
   if (input != null) return input.byteLength === 0 ? "pipe" : input;
   switch (type) {
@@ -74,7 +81,7 @@ function spawnSync(options) {
         windowsHide: options.windowsHide,
         argv0: options.args[0],
         timeout: options.timeout,
-        killSignal: options.killSignal,
+        killSignal: toSignalOfPlatform(options.killSignal),
         maxBuffer: options.maxBuffer,
       }),
     );
@@ -112,4 +119,4 @@ function spawnSync(options) {
   return result;
 }
 
-export default { kBunEnv, asOfChildProcess, parseEnvPairs, spawnSync };
+export default { kBunEnv, asOfChildProcess, parseEnvPairs, spawnSync, toSignalOfPlatform };

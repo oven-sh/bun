@@ -540,6 +540,8 @@ describe.skipIf(isWindows)("default store and OpenSSL's default paths", () => {
       [["main.js"], inEnv, { env: notInEnv }, ""],
       [["main.js"], inEnv, [{}, { execArgv: [] }], all],
       [["main.js"], {}, { env: notInEnv }, all],
+      [["main.js"], {}, { execArgv: ["--tls-cipher-list=AES256-SHA"] }, all],
+      [["main.js"], {}, { execArgv: ["--tls-cipher-list", "AES256-SHA", off] }, ""],
       [["test", "--tls-cipher-list", "AES256-SHA"], {}, undefined, all],
       [["test", "--parallel=2", "--tls_min_v1.3=1"], { NODE_OPTIONS: "--tls-min-v1.2" }, undefined, "fetch,connect,WebSocket"], // prettier-ignore
       [[off + "=1", "main.js"], {}, undefined, ""],

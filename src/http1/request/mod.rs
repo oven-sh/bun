@@ -297,11 +297,6 @@ impl<'a, const IS_NODE: bool> Read<'a, IS_NODE> {
                 true => request.has_in_connection_or_proxy_connection(b"close"),
                 false => request.has_in_connection(b"close"),
             };
-        request.is_last_and_may_be_followed = IS_NODE
-            && parser.is_closing
-            && (self.options.has_lenient_transfer_encoding
-                || (request.is_http_1_0()
-                    && request.has_in_connection_or_proxy_connection(b"keep-alive")));
 
         let content_length = request.content_length_field()?;
         let framing = request.decide_framing::<IS_NODE>(content_length.is_some(), self.options)?;

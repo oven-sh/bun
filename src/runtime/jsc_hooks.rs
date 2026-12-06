@@ -652,6 +652,30 @@ pub(crate) fn on_reject_preload(
     load.reject(vm.global(), Ok(error.to_js()))
 }
 
+/// The query is spelled as in the key of a module. `None` for `file://./a.js`, which is no URL of a local file.
+fn path_and_query_of_file_url(text: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if !text.starts_with(b"file://") {
+        return None;
+    }
+    let url = bun_url::whatwg::Parsed::from_utf8(text)?;
+    let path = bun_url::path_from_file_url(&url.href()).to_utf8().to_vec();
+    let is_local = match cfg!(windows) {
+        true => {
+            bun_paths::is_fully_qualified(&path)
+                && bun_paths::dirname(&path[..]).is_some()
+                && !text.starts_with(b"file://.")
+        }
+        false => url.host().to_utf8().is_empty(),
+    };
+    let (query, fragment) = (url.query().to_utf8(), url.fragment_identifier().to_utf8());
+    let query = match (&*query, &*fragment) {
+        ([], []) => Vec::new(),
+        (query, []) => [b"?", query].concat(),
+        (query, fragment) => [b"?", query, b"#", fragment].concat(),
+    };
+    is_local.then_some((path, query))
+}
+
 /// Error mapping: resolver `Failure` returns the resolver error,
 /// `NotFound` returns `error.ModuleNotFound`,
 /// `JSModuleLoader.import` throwing returns a rejected promise.
@@ -662,34 +686,55 @@ fn import_preload<'a>(
 ) -> bun_jsc::CrateResult<&'a JSInternalPromise> {
     let global = vm.global();
     let transpiler = vm.transpiler.as_ptr();
-    let global_cache = if vm.standalone_module_graph.is_none() {
-        GlobalCache::read_only
-    } else {
-        GlobalCache::disable
-    };
+    let global_cache =
+        if vm.standalone_module_graph.is_none() && !preload_slice.starts_with(b"file://") {
+            GlobalCache::read_only
+        } else {
+            GlobalCache::disable
+        };
 
     // Strip "file://".
-    let normalized: &[u8] = preload_slice
+    let stripped: &[u8] = preload_slice
         .strip_prefix(b"file://".as_slice())
         .unwrap_or(preload_slice);
+    let url = path_and_query_of_file_url(preload_slice);
+    let key;
 
     // node: builtin specifiers bypass the file resolver — JSModuleLoader
     // resolves them internally, so `bun --import node:*` works like Node's.
-    let module_name = if normalized.starts_with(b"node:") {
-        bun_core::StringView::from_bytes(normalized)
+    let module_name = if stripped.starts_with(b"node:") {
+        bun_core::StringView::from_bytes(stripped)
     } else if vm.has_module_hooks.get() {
         bun_core::StringView::from_bytes(preload_slice)
     } else {
         // ── resolve ─────────────────────────────────────────────────────
         // SAFETY: nothing up the stack borrows the resolver.
-        let mut result = match unsafe {
+        let resolve = |path| unsafe {
             (*transpiler).resolver.resolve_and_auto_install(
                 top_level_dir,
-                normalized,
+                path,
                 ImportKind::Stmt,
                 global_cache,
             )
-        } {
+        };
+        let (resolved, query) = match &url {
+            None => (resolve(stripped), &b""[..]),
+            Some((path, query)) => {
+                // SAFETY: as above.
+                let log = || unsafe { (*transpiler).resolver.log_mut() };
+                let logged = (log().msgs.len(), log().errors, log().warnings);
+                let is_path = !bun_paths::is_package_path(stripped);
+                match (is_path && !crate::cli::node_options::is_node()).then(|| resolve(stripped)) {
+                    Some(found @ ResolveResultUnion::Success(_)) => (found, &b""[..]),
+                    _ => {
+                        log().msgs.truncate(logged.0);
+                        (log().errors, log().warnings) = (logged.1, logged.2);
+                        (resolve(&path[..]), &query[..])
+                    }
+                }
+            }
+        };
+        let mut result = match resolved {
             ResolveResultUnion::Success(r) => r,
             ResolveResultUnion::Failure(e) => {
                 if let Some(log) = vm.log.get() {
@@ -736,7 +781,8 @@ fn import_preload<'a>(
             crate::test_runner::jest::compiled_entry_point_imports_vitest(path_text);
         // SAFETY: nothing up the stack borrows the options.
         unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
-        bun_core::StringView::from_bytes(path_text)
+        key = [path_text, query].concat();
+        bun_core::StringView::from_bytes(&key)
     };
     // Report a preload that fails to resolve the same way as one that fails to load.
     Ok(JSModuleLoader::import(global, &module_name)

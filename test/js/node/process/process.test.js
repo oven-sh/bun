@@ -344,7 +344,7 @@ it("process.env.TZ writes inside a worker do not change the main thread's timezo
   });
 });
 
-it.skipIf(isWindows)("process.env keeps Node's EnvSetter semantics inside a snapshot-env worker", async () => {
+it("process.env keeps Node's EnvSetter semantics inside a snapshot-env worker", async () => {
   // new Worker(file, { env: {...} }) seeds process.env from a snapshot dict;
   // writes inside the worker must still coerce to string, reject symbol keys,
   // and reject accessor descriptors like Node's EnvSetter/EnvDefiner (Node

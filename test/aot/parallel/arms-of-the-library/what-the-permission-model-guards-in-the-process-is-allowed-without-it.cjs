@@ -19,11 +19,15 @@ const folder = fs.mkdtempSync(path.join(os.tmpdir(), "permission-arms-"));
 process.chdir(folder);
 console.log("existsSync", fs.existsSync("\0"), fs.existsSync(Symbol()));
 console.log("realpathSync", fs.realpathSync(".") === fs.realpathSync(folder));
+fs.writeFileSync("from", "text");
+console.log("cpSync", fs.cpSync("from", "to"), fs.readFileSync("to", "utf8"));
+const lstat = fs.promises.lstat("to");
 console.log("writeHeapSnapshot", fs.statSync(v8.writeHeapSnapshot()).size > 0);
 console.log("setHeapSnapshotNearHeapLimit", codeOf(() => v8.setHeapSnapshotNearHeapLimit(1)));
 console.log("WASI", codeOf(() => new WASI({ version: "preview1" })));
-spawn(path.join(folder, "not-there")).on("error", error => {
+spawn(path.join(folder, "not-there")).on("error", async error => {
   console.log("spawn", error.code);
+  console.log("lstat", (await lstat).size);
   process.chdir(os.tmpdir());
   fs.rmSync(folder, { recursive: true });
 });

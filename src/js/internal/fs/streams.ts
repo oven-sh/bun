@@ -167,6 +167,8 @@ function ReadStream(this: FSStream, path, options): void {
 
   options = copyObject(getStreamOptions(options));
 
+  if (options.highWaterMark === undefined) options.highWaterMark = 64 * 1024;
+
   // Only buffers are supported.
   options.decodeStrings = true;
 

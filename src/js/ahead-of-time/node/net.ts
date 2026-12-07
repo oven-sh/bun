@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 24fc934a418de04393a9eebdd5ba10f665266438dea240d3e3114e9633812d4a.
+// Written against that file with the SHA-256 a2da64cd214c3af94c6d63eff8fb78d2695e0dd29063fd07c64806dffa3e9d80.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -296,6 +296,7 @@ declare global {
       [kALPNError]?: unknown;
       [khandshakeTimer]?: Timer;
       [kerrorEmitted]?: boolean;
+      [kTLSServer]?: NetServer;
 
       [kTimeout]: Timer | null;
       [kDestroyOnRead]: boolean;
@@ -709,6 +710,8 @@ const kALPNError = Symbol("kALPNError");
 const kPerfHooksNetConnectContext = Symbol("kPerfHooksNetConnectContext");
 const khandshakeTimer = Symbol("khandshakeTimer");
 const kerrorEmitted = Symbol("kerrorEmitted");
+// Node's _tlsOptions.server. `server` doesn't tell: node:http sets it on every socket it's given.
+const kTLSServer = Symbol("kTLSServer");
 const kUserUnrefed = Symbol("kUserUnrefed");
 // Set when readStop() dropped the handle's hold on the loop, so the read paths
 // only restore a hold they actually removed - re-refing a handle that never
@@ -1403,8 +1406,8 @@ const SocketHandlers = {
     const self = socket.data;
     const isHeard = self.emit("keylog", line) !== false || tlsKeylogPath !== undefined;
     if (tlsKeylogPath !== undefined) appendTlsKeylog(tlsKeylogPath, line);
-    const server = self.server;
-    return (server && server.emit?.("keylog", line, self) !== false) || isHeard ? undefined : null;
+    const server = self[kTLSServer];
+    return (server && server.emit("keylog", line, self) !== false) || isHeard ? undefined : null;
   },
   alpnCallback(socket: $Node.SocketHandle<$Node.TLSSocket>, servername, protocolsWire) {
     // Returns false when this server has no ALPNCallback (the native side
@@ -1545,9 +1548,8 @@ const SocketHandlers = {
     const self = socket.data;
     if (isOfEarlierConnection(self, socket)) return;
     if (!self.isServer) return onClientHandshake(self, socket, success, verifyError);
-    // `server` is null for a standalone `new tls.TLSSocket(socket, { isServer: true })`
-    // (no listening server owns it) — guard every server.emit / server option read.
-    const server = self.server;
+    // There is none for a standalone `new tls.TLSSocket(socket, { isServer: true })`.
+    const server = self[kTLSServer];
     if (self[khandshakeTimer]) {
       clearTimeout(self[khandshakeTimer]);
       self[khandshakeTimer] = undefined;
@@ -1683,7 +1685,9 @@ const SocketHandlers = {
     if (!self || self._hadError || isOfEarlierConnection(self, socket)) return;
     self._hadError = true;
     if (typeof self[bunTlsSymbol] !== "function") {
-      self.destroy(error);
+      // A named pipe reports a refused write from inside write(). Writable fails the stream for one a tick later.
+      if ((error as NodeJS.ErrnoException)?.syscall === "write") process.nextTick(destroyNT, self, error);
+      else self.destroy(error);
       return;
     }
     const tlsError = establishedTLSError(self, error);
@@ -1699,7 +1703,8 @@ const SocketHandlers = {
       // Ignore server's authorization errors
       self.destroy();
     } else if (tlsError && !self[kWriteReq]) {
-      self._emitTLSError(error);
+      // The handle outlives destroy() while records wait for the kernel, and goes on reading.
+      if (!self.destroyed) self._emitTLSError(error);
     } else if (self.isServer) {
       // Node leaves the socket alive. Destroy it, and pass the error on only if something listens for 'error'.
       self.emit("_tlsError", error);
@@ -1727,7 +1732,7 @@ function applyRejectUnauthorized(self: $Node.Socket, tls: TLSConnectOptions, rej
 function onSocketTLSError(this: $Node.TLSSocket, err: Error) {
   if (!this._controlReleased && !this[kerrorEmitted]) {
     this[kerrorEmitted] = true;
-    this.server?.emit("tlsClientError", err, this);
+    this[kTLSServer]!.emit("tlsClientError", err, this);
   }
 }
 
@@ -1740,7 +1745,7 @@ function onSocketTLSClose(this: $Node.TLSSocket, hadError: boolean) {
   if (hadError) return;
   if (!this._controlReleased && !this[kerrorEmitted]) {
     this[kerrorEmitted] = true;
-    this.server?.emit("tlsClientError", new ConnResetException("socket hang up"), this);
+    this[kTLSServer]!.emit("tlsClientError", new ConnResetException("socket hang up"), this);
   }
 }
 
@@ -1754,6 +1759,7 @@ function onHandshakeDeadline(socket: $Node.TLSSocket) {
 
 // 'close' listener: `this` is the socket.
 function initAcceptedTLSSocket(server: $Node.NetServer, socket: $Node.TLSSocket) {
+  socket[kTLSServer] = server;
   socket[kerrorEmitted] = false;
   socket.on("_tlsError", onSocketTLSError);
   socket.on("error", onSocketTLSError);
@@ -2443,6 +2449,7 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
     var tls: TLSConnectOptions | undefined = undefined;
     if (isTLS) {
       if (checkServerIdentity !== undefined) validateFunction(checkServerIdentity, "options.checkServerIdentity");
+      this.isServer = false;
       // Client always request Cert
       this._requestCert = true;
       tls = clientTLSOptions(this, { rejectUnauthorized, checkServerIdentity, session }, host);
@@ -3105,6 +3112,8 @@ Socket.prototype._write = function _write(
   const status = socket.$write(chunk, encoding);
   if (status === false) {
     this[kWriteReq] = { writeHandle: socket, writeCallback: callback, writeFrame: AsyncContextFrame.current() };
+    // Like in Node, a write that waits for the handshake puts the timeout off once.
+    if (this.secureConnecting) this[kLastBytesSent] = -1;
     // A pending write holds the loop even on a handle whose FIN/pause/unref() dropped
     // its hold (libuv: the uv_write_t is active); unrefAfterDrain lets go again.
     if (this[kUserUnrefed] ? waitsForKernel(this) : this[kended] || this[kPausedUnref]) socket.ref?.();

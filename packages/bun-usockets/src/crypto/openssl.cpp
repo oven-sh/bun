@@ -72,6 +72,7 @@ struct loop_ssl_data : us_allocated_t {
   us_unique_ptr<char, us_free> ssl_read_output;
   unsigned int ssl_read_input_length;
   unsigned int ssl_read_input_offset;
+  struct us_loop_t *loop;
 
   struct us_socket_t *ssl_socket;
   us_unique_ptr<BIO_METHOD, BIO_meth_free> shared_biom;
@@ -725,6 +726,7 @@ static int ssl_flush_write_batch(struct loop_ssl_data *loop_ssl_data, struct us_
   }
   loop_ssl_data->ssl_write_batch_len = 0;
   loop_ssl_data->ssl_write_batch_owner = NULL;
+  if (len > LIBUS_SCRATCH_KEPT_LENGTH) us_internal_loop_scratch_did_grow(loop_ssl_data->loop);
   ssl_emit(loop_ssl_data, s, loop_ssl_data->ssl_write_batch.get(), len, 1);
   return !s->ssl_spilled && us_internal_socket_can_raw_write(s);
 }
@@ -834,8 +836,18 @@ void us_internal_init_loop_ssl_data(struct us_loop_t *loop) {
     BIO_set_data(loop_ssl_data->shared_rbio.get(), loop_ssl_data);
     BIO_set_data(loop_ssl_data->shared_wbio.get(), loop_ssl_data);
 
+    loop_ssl_data->loop = loop;
     loop->data.ssl_data = loop_ssl_data;
   }
+}
+
+int us_internal_ssl_trim_scratch(struct us_loop_t *loop) {
+  struct loop_ssl_data *loop_ssl_data = (struct loop_ssl_data *)loop->data.ssl_data;
+  if (loop_ssl_data->ssl_write_batch_len || loop_ssl_data->ssl_write_batching) return 0;
+  us_internal_discard_grown_scratch(loop_ssl_data->ssl_read_output.get());
+  loop_ssl_data->ssl_write_batch.reset();
+  loop_ssl_data->ssl_write_batch_cap = 0;
+  return 1;
 }
 
 void us_internal_free_loop_ssl_data(struct us_loop_t *loop) {
@@ -2214,7 +2226,14 @@ int us_internal_ssl_sealed_close_notify(struct us_socket_t *s) {
 /* A graceful close has sealed its close_notify and waits for the peer's. Its owner let go. */
 static int ssl_close_waits_for_peer(struct us_socket_t *s) {
   return (SSL_get_shutdown(s_ssl(s)) & (SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN)) == SSL_SENT_SHUTDOWN &&
-         us_internal_socket_can_raw_write(s) && !s->ssl_shutdown_after_spill && !s->ssl_fatal_error;
+         (us_internal_socket_can_raw_write(s) || s->ssl_close_sent_fin) && !s->ssl_shutdown_after_spill && !s->ssl_fatal_error;
+}
+
+/* Nothing waits for a lingering close, and Windows resets the sockets of a process that exits unless they were shut down. */
+static void ssl_send_lingering_fin(struct us_socket_t *s) {
+  if (!s->lingering || s->ssl_spilled || !us_internal_socket_can_raw_write(s)) return;
+  s->ssl_close_sent_fin = 1;
+  us_internal_socket_raw_shutdown(s);
 }
 
 static void ssl_received_close_notify(struct us_socket_t *s) {
@@ -2257,8 +2276,13 @@ struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void 
     return s;
   }
   /* A second graceful close leaves the first one waiting, for the kernel or for the peer, with its deadline. */
-  if (code == LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN && !reason && !ssl_gone(s) &&
-      ((s->ssl_close_after_spill && !s->ssl_fatal_error) || ssl_close_waits_for_peer(s))) return s;
+  if (code == LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN && !reason && !ssl_gone(s)) {
+    if (s->ssl_close_after_spill && !s->ssl_fatal_error) return s;
+    if (ssl_close_waits_for_peer(s)) {
+      ssl_send_lingering_fin(s);
+      return s;
+    }
+  }
   {
     /* Ciphertext batched in this dispatch and still held (the handshake's
      * final flight, a fatal alert sealed by a failing SSL_read) goes to the
@@ -2332,6 +2356,7 @@ struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void 
   if (s->ssl_spilled) ssl_defer_close(s, code);
   /* For a peer that does not answer, whatever else it sends (us_internal_ssl_on_timeout). */
   else ssl_bound_close(s);
+  ssl_send_lingering_fin(s);
   return s;
 }
 #define ssl_close us_internal_ssl_close
@@ -3202,6 +3227,7 @@ void us_socket_sni_resolve(struct us_socket_t *s, struct ssl_ctx_st *owned_ctx, 
  * same decrypt path as bytes arriving from the kernel. */
 struct us_socket_t *us_socket_tls_feed(struct us_socket_t *s, const char *data, int length) {
   if (us_socket_is_closed(s) || !s->ssl || length <= 0) return s;
+  if (length > LIBUS_SCRATCH_KEPT_LENGTH) us_internal_loop_scratch_did_grow(s->group->loop);
   return us_internal_ssl_on_data(s, (char *)data, length);
 }
 

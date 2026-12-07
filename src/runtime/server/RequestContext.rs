@@ -1061,13 +1061,15 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             return;
         }
 
-        let bb = DevErrorPage {
-            message,
-            cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
-            exceptions,
-            log: Some(log),
-        }
-        .render();
+        let bb = log.msgs.with_taken(|msgs| {
+            DevErrorPage {
+                message,
+                cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
+                exceptions,
+                msgs,
+            }
+            .render()
+        });
         if resp.try_end(&bb, bb.len(), self.should_close_connection()) {
             drop(bb);
             let _base_ref = self.detach_response();
@@ -2771,7 +2773,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             message: b"Stream error during server-side rendering",
             cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
             exceptions: &exception_list,
-            log: None,
+            msgs: &[],
         }
         .render();
 
@@ -3348,7 +3350,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
                 vm.run_error_handler(value, None);
             }
             self.render_production_error(status);
-            vm.log_mut().unwrap().reset();
+            vm.log.reset();
             return;
         }
         if DEBUG_MODE {
@@ -3360,7 +3362,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             vm.on_unhandled_rejection_exception_list
                 .set(prev_exception_list);
 
-            let log = vm.log_mut().unwrap();
+            let log = vm.log;
             bun_core::pretty_errorln!(
                 "<r><red>{:?}<r> - <b>{}<r> failed",
                 self.method,
@@ -3373,7 +3375,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         }
         report_unhandled_error(vm, global_this, value);
         self.render_production_error(status);
-        vm.log_mut().unwrap().reset();
+        vm.log.reset();
     }
 
     #[optimize(size)]

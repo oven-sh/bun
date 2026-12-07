@@ -10,6 +10,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// - the type of a variable inferred from what a `for` statement iterates (`checkRightHandSideOfForOf`)
     /// - the type of a property inferred from assignments to it (`getWidenedTypeForAssignmentDeclaration`)
     /// - the type of an expression, whose operands `checkExpression` checks
+    /// - the type of an alias, which is its target's
     /// - a function's return type
     /// - a call that's being resolved
     ///
@@ -28,7 +29,11 @@ impl<'p, 's> Checker<'p, 's> {
             | Query::InitializerIsUndefined(..) => true,
             Query::Symbol(sym) => {
                 let flags = self.files().flags(sym);
-                flags.intersects(SymFlags::VARIABLE)
+                // `getTypeOfAlias`
+                let is_alias =
+                    flags.contains(SymFlags::ALIAS) && !flags.intersects(SymFlags::VALUE);
+                is_alias
+                    || flags.intersects(SymFlags::VARIABLE)
                     || flags.intersects(SymFlags::ACCESSOR) && self.is_typed_by_getter_body(sym)
                     || match self.files().value_declaration(sym) {
                         // Without an initializer, the type comes from the assignments in the constructor.

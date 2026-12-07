@@ -9,6 +9,7 @@ use super::errors_operators::{
     check_grammar_rest_element, check_instance_of_expression, check_satisfies,
     check_tagged_template, check_template_spans, check_yield_result,
 };
+use super::errors_type_nodes::rest_element_type_node;
 use super::sink::MAX_SERIALIZATION_LEVEL;
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent, PatParent};
@@ -1473,8 +1474,16 @@ impl<'s> Checker<'_, 's> {
             // `checkTupleType`, `checkNamedTupleMember`
             TypeNodeKind::Tuple(elems) => {
                 self.check_tuple_type(file, elems);
-                for elem in elems.iter() {
-                    self.check_type_node(file, hir[elem].ty);
+                for elem in elems.iter().map(|elem| &hir[elem]) {
+                    self.check_type_node(file, elem.ty);
+                    // `getTypeFromNamedTupleTypeNode`
+                    if !elem.name.is_none() {
+                        let element = match elem.has_dots {
+                            true => rest_element_type_node(hir, elem),
+                            false => None,
+                        };
+                        self.type_from_node(file, element.unwrap_or(elem.ty));
+                    }
                 }
                 self.type_from_node(file, node);
             }

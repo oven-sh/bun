@@ -51803,6 +51803,10 @@
     "windows": 100,
     "windows-aarch64": 100
   },
+  "cli/check/labeled-tuple-members-in-cycles.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/late-bound-properties-with-accessors.test.ts": {
     "default": 1500,
     "asan": 6000

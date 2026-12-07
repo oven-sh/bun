@@ -50,7 +50,7 @@ public:
     ReadableStreamState m_state { ReadableStreamState::Readable };
     // The Bun lazy-start mode; tells materializeIfNeeded() what to do.
     BunStreamMode m_bunMode { BunStreamMode::Default };
-    // Bun: that lazy start failed and its consumer got the error, so cancel() reports the error as already handled.
+    // Bun: that lazy start failed and was thrown to its consumer. cancel() then fulfills, where the Streams standard rejects with the stored error.
     bool m_lazyStartFailed { false };
     // The tag for the ERASED m_controller below. Every switch over it is TOTAL.
     ControllerKind m_controllerKind { ControllerKind::None };

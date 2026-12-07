@@ -16,6 +16,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { connect as netConnect } from "node:net";
 import { join } from "node:path";
 import { connect as tlsConnect } from "node:tls";
@@ -1388,8 +1389,8 @@ describe("a handler that consumes a Bun.file() stream that fails to open", () =>
     return { statuses, errors };
   }
 
-  // cancel() on the errored stream rejects with the open error, and that promise is already handled.
-  it("cancel() in the handler's catch: a dropped promise is ignored, an awaited one rejects", async () => {
+  // The throw already gave the handler the open error, so cancel() on the errored stream fulfills, as on every release.
+  it("cancel() in the handler's catch fulfills: the handler answers with or without an await", async () => {
     const dropped = await ask(() => {
       const stream = missing();
       try {
@@ -1410,7 +1411,7 @@ describe("a handler that consumes a Bun.file() stream that fails to open", () =>
     });
     expect({ dropped, awaited }).toEqual({
       dropped: { statuses: [404, 404], errors: [] },
-      awaited: { statuses: [500, 500], errors: ["ENOENT", "ENOENT"] },
+      awaited: { statuses: [404, 404], errors: [] },
     });
   });
 
@@ -1469,6 +1470,32 @@ describe("a handler that consumes a Bun.file() stream that fails to open", () =>
       default: await pipeWithFallback(),
       preventAbort: await pipeWithFallback({ preventAbort: true }),
     }).toEqual({ default: "no response", preventAbort: "fallback" });
+  });
+
+  // node:http has no error(): nothing answers for a rejection that the handler does not catch. The reader's rejection reaches the handler's own arm.
+  it("node:http: the rejection of stream.bytes() reaches the handler", async () => {
+    const server = createServer((_request, response) => {
+      try {
+        missing()
+          .bytes()
+          .then(
+            bytes => response.end(bytes),
+            () => response.writeHead(404).end("not found"),
+          );
+      } catch {
+        response.writeHead(500).end("threw at the call");
+      }
+    });
+    const { promise: listening, resolve } = Promise.withResolvers<void>();
+    server.listen(0, "127.0.0.1", resolve);
+    await listening;
+    try {
+      const address = server.address() as { port: number };
+      const response = await fetch(`http://127.0.0.1:${address.port}/`);
+      expect({ status: response.status, body: await response.text() }).toEqual({ status: 404, body: "not found" });
+    } finally {
+      server.close();
+    }
   });
 });
 

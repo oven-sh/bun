@@ -417,9 +417,9 @@ JSPromise* readableStreamCancel(JSGlobalObject* globalObject, JSReadableStream* 
     if (state == ReadableStreamState::Closed)
         RELEASE_AND_RETURN(scope, promiseFulfilledWith(globalObject, JSC::jsUndefined()));
     if (state == ReadableStreamState::Errored) {
-        // The consumer that started the stream already got this error, so a cancel() it drops in its cleanup is not an unhandled rejection.
+        // Not the Streams standard, which rejects here. The consumer whose first use failed to start the stream already got this error as a throw, and the cancel() in its cleanup fulfilled on every release.
         if (stream->m_lazyStartFailed)
-            RELEASE_AND_RETURN(scope, promiseRejectedWithAsHandled(globalObject, stream->m_storedError.get()));
+            RELEASE_AND_RETURN(scope, promiseFulfilledWith(globalObject, JSC::jsUndefined()));
         RELEASE_AND_RETURN(scope, promiseRejectedWith(globalObject, stream->m_storedError.get()));
     }
 

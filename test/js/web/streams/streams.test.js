@@ -2337,7 +2337,11 @@ describe("ReadableStream for a File that fails to open", () => {
       expect({
         read: read === thrown,
         closed: closed === thrown,
-        cancel: (await stream.cancel().catch(e => e)) === thrown,
+        // Not the Streams standard: the consumer already got the error as a throw, so cancel() fulfills, as on every release.
+        cancel: await stream.cancel().then(
+          value => (value === undefined ? "fulfilled" : value),
+          error => error,
+        ),
         finished: (await new Promise(done => finished(stream, done))) === thrown,
         "Readable.fromWeb": (await fromWeb) === thrown,
         "tee()":
@@ -2346,7 +2350,14 @@ describe("ReadableStream for a File that fails to open", () => {
             .getReader()
             .read()
             .catch(e => e)) === thrown,
-      }).toEqual({ read: true, closed: true, cancel: true, finished: true, "Readable.fromWeb": true, "tee()": true });
+      }).toEqual({
+        read: true,
+        closed: true,
+        cancel: "fulfilled",
+        finished: true,
+        "Readable.fromWeb": true,
+        "tee()": true,
+      });
     });
 
     it("promise-returning consumers reject instead of throwing", async () => {
@@ -2403,26 +2414,135 @@ describe("ReadableStream for a File that fails to open", () => {
         preventAbort: { error: expected, aborted: false, later: "written", written: ["footer"], read: true },
       });
     });
+
+    it("pipeTo() waits for the destination's abort(), and errors the readable side of a TransformStream", async () => {
+      // The Streams standard: the pipe settles after abort(), with the reason of an abort() that fails.
+      const rollback = new Error("rollback failed");
+      const aborts = [];
+      const failed = await makeStream()
+        .pipeTo(
+          new WritableStream({
+            abort(reason) {
+              aborts.push(reason);
+              throw rollback;
+            },
+          }),
+        )
+        .catch(e => e);
+      // A consumer of the readable side learns of the failure. Without the abort it waits for a chunk that never comes.
+      const { readable, writable } = new TransformStream();
+      const error = await makeStream()
+        .pipeTo(writable)
+        .catch(e => e);
+      const read = isErrored(readable)
+        ? await readable
+            .getReader()
+            .read()
+            .catch(e => e)
+        : "not errored";
+      expect({ failed: failed === rollback, aborts, error, read: read === error }).toEqual({
+        failed: true,
+        aborts: [expected],
+        error: expected,
+        read: true,
+      });
+    });
+
+    it("pipeTo() with an aborted signal rejects with its reason and leaves the stream errored", async () => {
+      async function pipe(options) {
+        const stream = makeStream();
+        const reason = new Error("aborted before the pipe");
+        const aborts = [];
+        const destination = new WritableStream({
+          abort(r) {
+            aborts.push(r);
+          },
+        });
+        const error = await stream.pipeTo(destination, { ...options, signal: AbortSignal.abort(reason) }).catch(e => e);
+        // Read only from an errored stream: a stream that the failed open left readable never settles this read.
+        const read = isErrored(stream)
+          ? await stream
+              .getReader()
+              .read()
+              .catch(e => e)
+          : "not errored";
+        return { reason: error === reason, aborts: aborts.map(r => r === reason), read };
+      }
+      expect({ default: await pipe(), preventAbort: await pipe({ preventAbort: true }) }).toEqual({
+        default: { reason: true, aborts: [true], read: expected },
+        preventAbort: { reason: true, aborts: [], read: expected },
+      });
+    });
   });
 
-  // The first consumer already got the error. A cleanup that drops the promise of cancel() must not end the process.
-  it("a dropped cancel() after the failed start is not an unhandled rejection", async () => {
+  // clone() and the Request copy tee a body whose file is not a regular file, and tee() starts the stream.
+  // POSIX only, as the directory source above.
+  it.skipIf(isWindows)("a clone of a Response or a Request over a directory stream throws and errors it", () => {
+    const request = stream => new Request("http://example.com/", { method: "POST", body: stream });
+    const copies = {
+      "Response.clone()": stream => new Response(stream).clone(),
+      "Request.clone()": stream => request(stream).clone(),
+      "new Request(request)": stream => new Request(request(stream)),
+    };
+    const outcomes = {};
+    for (const [name, copy] of Object.entries(copies)) {
+      const stream = file(import.meta.dir).stream();
+      let thrown;
+      try {
+        copy(stream);
+      } catch (e) {
+        thrown = e;
+      }
+      outcomes[name] = { thrown, errored: isErrored(stream), locked: stream.locked };
+    }
+    const eisdir = expect.objectContaining({ code: "EISDIR", syscall: "fstat" });
+    expect(outcomes).toEqual(
+      Object.fromEntries(Object.keys(copies).map(name => [name, { thrown: eisdir, errored: true, locked: false }])),
+    );
+  });
+
+  // The first consumer already got the error as a throw, so the cancel() in its cleanup fulfills.
+  // A stream that failed in another way still rejects: cancel() fulfills only after a failed start.
+  it("cancel() fulfills after the failed start, and only then", async () => {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
         "-e",
         `
-          const stream = Bun.file(${JSON.stringify(missing)}).stream();
+          const { addAbortSignal } = require("node:stream");
+          const unhandled = [];
+          process.on("unhandledRejection", error => unhandled.push(error.code ?? error.message));
+          const missing = () => Bun.file(${JSON.stringify(missing)}).stream();
+
+          const stream = missing();
           try {
             stream.getReader();
           } catch {
             stream.cancel();
           }
-          const text = Bun.file(${JSON.stringify(missing)}).stream();
+          const chained = missing();
+          try {
+            chained.tee();
+          } catch {
+            chained.cancel().then(() => {});
+          }
+          const text = missing();
           await text.text().catch(() => {});
           text.cancel();
+
+          new ReadableStream({
+            start(controller) {
+              controller.error(new Error("own source"));
+            },
+          }).cancel();
+          // Errored before its first use: the file never opens, so this is not a failed start.
+          const aborted = missing();
+          addAbortSignal(AbortSignal.abort(), aborted);
+          aborted.getReader().releaseLock();
+          aborted.cancel();
+
           await new Promise(resolve => setImmediate(resolve));
-          console.log("alive");
+          console.log(JSON.stringify(unhandled));
         `,
       ],
       env: bunEnv,
@@ -2430,7 +2550,11 @@ describe("ReadableStream for a File that fails to open", () => {
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "alive\n", stderr: "", exitCode: 0 });
+    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+      stdout: JSON.stringify(["own source", "ABORT_ERR"]),
+      stderr: "",
+      exitCode: 0,
+    });
   });
 });
 

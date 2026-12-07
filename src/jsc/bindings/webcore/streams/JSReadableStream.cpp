@@ -484,7 +484,7 @@ NEVER_INLINE void JSReadableStream::materializeSlow(JSGlobalObject* globalObject
         TRY_CLEAR_EXCEPTION(scope, );
         webStreamControllerError(globalObject, this, exception->value());
         RETURN_IF_EXCEPTION(scope, );
-        m_lazyStartFailed = m_state == ReadableStreamState::Errored && m_storedError.get() == exception->value();
+        m_lazyStartFailed = true;
         // Still thrown: getReader(), tee() and pipeThrough() always threw it, and that throw is how a Bun.serve handler reaches error().
         throwException(globalObject, scope, exception);
     }
@@ -492,8 +492,9 @@ NEVER_INLINE void JSReadableStream::materializeSlow(JSGlobalObject* globalObject
 
 void JSReadableStream::materializeOrError(JSGlobalObject* globalObject)
 {
+    // The gate already errored the stream with what it throws.
     atStreamsBoundary(
-        globalObject, [&] { materializeIfNeeded(globalObject); }, [&](JSValue error) { webStreamControllerError(globalObject, this, error); });
+        globalObject, [&] { materializeIfNeeded(globalObject); }, [](JSValue) {});
 }
 
 // Prototype host functions

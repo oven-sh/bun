@@ -1062,6 +1062,7 @@ impl<'s> Program<'s> {
             pulls_contextual_types_at: usize::MAX,
             rechecks_at: usize::MAX,
             mode_of_recheck: CheckMode::empty(),
+            signature_requests_for_inference: Vec::new(),
             type_only_node: None,
             rechecked_exprs: Default::default(),
             rechecked_members: Default::default(),
@@ -3126,6 +3127,8 @@ pub struct Checker<'p, 's> {
     syntax_errors: Option<(FileId, Vec<u32>)>,
     /// `checkMode` of the non-memoized check. See `check_mode`.
     mode_of_recheck: CheckMode,
+    /// The heights of `stack` where `instantiateTypeWithSingleGenericCallSignature` is requesting the signatures of a type.
+    signature_requests_for_inference: Vec<usize>,
     /// The flags that the comparisons in progress have set about the reliability of the variance being computed.
     reliability: u8,
     reverse_expanding: u8,
@@ -4945,6 +4948,7 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.ends_at_circular_type_arguments(i)
                 || self.ends_at_identical_base_type_in_progress(i)
                 || self.ends_at_function_in_context_check(i)
+                || self.ends_at_signature_request_for_inference(i)
                 || self.ends_at_resolved_call(q, i)
                 || self.ends_at_predicate_in_progress(i)
                 || self.is_below_stale_resolution(i)
@@ -5221,6 +5225,21 @@ impl<'p, 's> Checker<'p, 's> {
         let resolution = self.first_resolution_from(i);
         let mut before_first_resolution = self.stack[i..resolution].iter();
         before_first_resolution.any(|&q| self.is_function_in_context_check(q))
+    }
+
+    /// True if repeating the path from `stack[i]` ends before it reaches a resolution, because it goes through
+    /// `instantiateTypeWithSingleGenericCallSignature`, and `checkExpressionEx` doesn't call that in `CheckModeNormal`. False
+    /// for a request that tsgo might not make (`eager`).
+    fn ends_at_signature_request_for_inference(&self, i: usize) -> bool {
+        if self.signature_requests_for_inference.is_empty()
+            || self.eager.iter().any(|&from| from > i)
+            || !self.check_mode().is_empty()
+        {
+            return false;
+        }
+        let is_under_mode = |q: &Query| matches!(q, Query::Expr(..) | Query::LiteralProp(..));
+        (self.signature_requests_for_inference.iter())
+            .any(|&height| height > i && self.stack[i..height].iter().all(is_under_mode))
     }
 
     /// True if repeating the path from `stack[i]` ends before it reaches a resolution, at members

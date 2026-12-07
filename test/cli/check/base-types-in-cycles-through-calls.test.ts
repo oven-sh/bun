@@ -63,6 +63,45 @@ export interface Ctx extends PluginCtx<typeof plugins> {}
     },
     ["app.ts(4,7) TS7022", "app.ts(5,18) TS2310", "orders.ts(3,14) TS7022", "orders.ts(4,24) TS18046"],
   ],
+  [
+    "a function that returns the interface",
+    {
+      "a.ts": `export interface Plugin<R> { setup: () => R }
+export type Out<P> = P extends { setup: () => infer R } ? R : never;
+export declare function definePlugin<R>(p: { setup: () => R }): Plugin<R>;
+declare const ctx: Ctx;
+export const plugin = definePlugin({ setup: () => ({ ctx }) });
+export interface Ctx extends Out<typeof plugin> { a: number }
+export const n: number = ctx.ctx.ctx.a;
+`,
+    },
+    [],
+  ],
+  [
+    "a function that returns the interface, declared after it",
+    {
+      "a.ts": `export interface Ctx extends Out<typeof plugin> { a: number }
+export type Out<P> = P extends { setup: () => infer R } ? R : never;
+export declare function definePlugin<R>(p: { setup: () => R }): { setup: () => R };
+declare function getCtx(): Ctx;
+export const plugin = definePlugin({ setup: () => ({ parent: getCtx(), root: null! as Ctx }) });
+export const n: string = getCtx().root.parent.a;
+`,
+    },
+    ["a.ts(6,14) TS2322"],
+  ],
+  [
+    "a class that extends the result of a call that returns it",
+    {
+      "a.ts": `class Base { b = 1 }
+declare function mixin<R>(f: () => R): new () => Base & R;
+declare const derived: Derived;
+export class Derived extends mixin(() => ({ derived })) { d = 1 }
+export const n: number = derived.derived.b;
+`,
+    },
+    [],
+  ],
 ])("%s", async (_, files, errors) => {
   using dir = tempDir("check-base-types", { ...files, "tsconfig.json": JSON.stringify({ compilerOptions }) });
   for (const threads of [1, 8]) {
@@ -71,7 +110,7 @@ export interface Ctx extends PluginCtx<typeof plugins> {}
     const told = (stdout + stderr).matchAll(/^(\S+\(\d+,\d+\)): error (TS\d+)/gm);
     expect({ told: [...told].map(([, at, code]) => `${at} ${code}`).sort(), exitCode }).toEqual({
       told: errors,
-      exitCode: 1,
+      exitCode: errors.length ? 1 : 0,
     });
   }
 });

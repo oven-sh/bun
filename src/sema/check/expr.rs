@@ -212,11 +212,13 @@ impl<'p, 's> Checker<'p, 's> {
         ty: TypeId,
         check_mode: CheckMode,
     ) -> TypeId {
+        self.signature_requests_for_inference.push(self.stack.len());
         let call_signature = self.single_signature(ty, SignatureKind::Call, AllowMembers::Yes);
         let construct = call_signature.is_none();
-        let Some(signature) = call_signature
-            .or_else(|| self.single_signature(ty, SignatureKind::Construct, AllowMembers::Yes))
-        else {
+        let signature = call_signature
+            .or_else(|| self.single_signature(ty, SignatureKind::Construct, AllowMembers::Yes));
+        self.signature_requests_for_inference.pop();
+        let Some(signature) = signature else {
             return ty;
         };
         let type_params = self.sig_type_params(signature);

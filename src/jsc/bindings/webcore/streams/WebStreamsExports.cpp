@@ -195,7 +195,7 @@ static JSValue nodeStreamDestroyer(Zig::GlobalObject* globalObject)
 }
 
 // The `sinkOwner` slot of the source of a transferred stream holds the node:stream Readable that took it. A File source takes none.
-static WriteBarrier<Unknown>* consumerSlot(JSCell* handle)
+WriteBarrier<Unknown>* Bun::WebStreams::nativeSourceConsumerSlot(JSCell* handle)
 {
     if (auto* bytesSource = dynamicDowncast<JSBytesInternalReadableStreamSource>(handle))
         return &bytesSource->m_sinkOwner;
@@ -214,7 +214,7 @@ extern "C" [[ZIG_EXPORT(check_slow)]] bool ReadableStream__error(JSC::EncodedJSV
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue error = JSValue::decode(reason);
-    // Erroring the stream clears its async context. For a transferred stream it is the one of the Readable.fromWeb() call, and the job below runs in it.
+    // Erroring the stream clears its async context. For a transferred stream whose handle takes a consumer it is the one of the Readable.fromWeb() call, and the job below runs in it.
     JSValue asyncContext = stream->m_asyncContext.get();
     Bun::WebStreams::webStreamControllerError(globalObject, stream, error);
     RETURN_IF_EXCEPTION(scope, false);
@@ -222,7 +222,7 @@ extern "C" [[ZIG_EXPORT(check_slow)]] bool ReadableStream__error(JSC::EncodedJSV
     if (!stream->m_transferred)
         return true;
 
-    auto* slot = consumerSlot(stream->m_nativePtr.get().asCell());
+    auto* slot = nativeSourceConsumerSlot(stream->m_nativePtr.get().asCell());
     JSValue consumer = slot ? slot->get() : JSValue();
     if (!consumer || !consumer.isObject())
         return true;
@@ -321,7 +321,7 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__NativeStreamSource__endLockedStr
         return;
     auto* stream = uncheckedDowncast<JSReadableStream>(slot->get());
     slot->clear();
-    // A close leaves the async context of a stream that has no controller. After a transfer that is the one of the Readable.fromWeb() call, which a held stream would pin.
+    // A close leaves the async context of a stream that has no controller. After the transfer of a Blob or Bytes source that is the one of the Readable.fromWeb() call, which a held stream would pin.
     readableStreamClearSourceBarriers(stream);
 
     JSValue error = JSValue::decode(reason);

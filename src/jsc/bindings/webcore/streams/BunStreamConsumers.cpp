@@ -1461,8 +1461,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionTransferToNativeReadableStream, (JSGlobalObje
         return JSValue::encode(jsUndefined());
     stream->m_transferred = true;
     stream->m_disturbed = true;
-    // ReadableStream__error fails the Readable that takes the handle in the async context of this call. A transferred stream runs no source callback that needs the one of its construction.
-    stream->m_asyncContext.set(getVM(globalObject), stream, globalObject->m_asyncContextData.get()->getInternalField(0));
+    // Only a Blob or Bytes handle registers the Readable that takes it (`setConsumer`), which ReadableStream__error fails in the async context of this call. A transferred stream runs no source callback, so the context of its construction goes.
+    if (Bun::WebStreams::nativeSourceConsumerSlot(handle.asCell()))
+        stream->m_asyncContext.set(getVM(globalObject), stream, globalObject->m_asyncContextData.get()->getInternalField(0));
+    else
+        stream->m_asyncContext.clear();
     // A transferred stream has no reader or controller: this slot is how its source reaches it to end it.
     if (auto* slot = Bun::WebStreams::nativeSourceLockedStreamSlot(handle.asCell()))
         slot->set(getVM(globalObject), handle.asCell(), stream);

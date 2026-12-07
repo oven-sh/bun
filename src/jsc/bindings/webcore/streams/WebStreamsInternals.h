@@ -687,6 +687,8 @@ bool isNonHostAsyncGeneratorFunction(JSC::JSObject*);
 JSReadableStream* readableStreamFromAsyncIterator(JSC::JSGlobalObject*, JSC::JSValue asyncIterableOrGeneratorFn); // userJS: yes — WebStreamsExports.cpp
 // The `lockedStream` slot of a native source's handle, which ReadableStream__tryLockNative and jsFunctionTransferToNativeReadableStream fill. nullptr for any other cell.
 JSC::WriteBarrier<JSC::Unknown>* nativeSourceLockedStreamSlot(JSC::JSCell* handle); // userJS: no (pure) — WebStreamsExports.cpp
+// The `sinkOwner` slot of the handle of a Blob or Bytes source, where `setConsumer` puts the node:stream Readable that took its stream. nullptr for the handle of a File source, which has no `setConsumer`, and for any other cell.
+JSC::WriteBarrier<JSC::Unknown>* nativeSourceConsumerSlot(JSC::JSCell* handle); // userJS: no (pure) — WebStreamsExports.cpp
 
 } // namespace WebStreams
 } // namespace Bun

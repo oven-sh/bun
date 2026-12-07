@@ -12,6 +12,7 @@ import { generateBuildOptionsRs } from "../../scripts/build/buildOptionsRs.ts";
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
 import { webkit } from "../../scripts/build/deps/webkit.ts";
 import { computeFlags } from "../../scripts/build/flags.ts";
+import type { Graph } from "../../scripts/build/graph.ts";
 import { findImage, imageFlag, imageHeader } from "../aot/cli/compiled-image";
 import { unsupported } from "../aot/harness/compiler";
 
@@ -95,7 +96,8 @@ test("--ffi=off defines BUN_DISABLE_FFI, and nothing else does", () => {
 
 test.each([true, false])("the Rust side learns of ffi: %p", ffi => {
   using dir = tempDir("build-left-out-features", {});
-  const options = readFileSync(generateBuildOptionsRs(config({ ffi }, String(dir))), "utf8");
+  const graph = { file: (_path: string, text: string) => text } as Graph;
+  const options = generateBuildOptionsRs(graph, config({ ffi }, String(dir)));
   expect(options).toContain(`pub const ENABLE_FFI: bool = ${ffi};`);
 });
 

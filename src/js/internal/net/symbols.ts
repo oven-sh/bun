@@ -30,7 +30,7 @@ export default {
   // tls.Server's addContext() map of hostname to SecureContext. https.Server adds the entries to its own listener.
   kSNIContexts: Symbol("kSNIContexts"),
   // http.Server.prototype method: the tls.Server that holds its TLS options, if any.
-  kTLSServer: Symbol("kTLSServer"),
+  kInnerTLSServer: Symbol("kInnerTLSServer"),
   kVerifyError: Symbol("kVerifyError"),
   // net.Socket.prototype method behind the client-side `new tls.TLSSocket(socket)`.
   kUpgradeClientTLS: Symbol("kUpgradeClientTLS"),

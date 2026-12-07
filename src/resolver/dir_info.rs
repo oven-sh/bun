@@ -197,7 +197,7 @@ impl DirInfo {
 
     /// Generation-checked lookup of one basename in this directory's cached
     /// listing, performed in a single `entries_mutex` critical section. A
-    /// concurrent resolver with a newer generation rewrites the `DirEntry` in
+    /// concurrent resolver with another generation rewrites the `DirEntry` in
     /// place under that lock ([`RealFS::entries_at_locked`](fs::RealFS::entries_at_locked)
     /// drops the old `data` map's buckets), so probing the map after the lock
     /// is released can walk freed buckets.

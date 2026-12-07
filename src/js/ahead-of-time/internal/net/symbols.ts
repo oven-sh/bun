@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/net/symbols.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 fd0b392b627c5a2e2a37f2392598eb7da3e464ebfebd5629f7c51aea56181395.
+// Written against that file with the SHA-256 9dfef12efd4a3f9437fe4f57e51e87ff0d4e0ad9d41aa596743c243155bb677f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 export default {
@@ -34,7 +34,7 @@ export default {
   // tls.Server's addContext() map of hostname to SecureContext. https.Server adds the entries to its own listener.
   kSNIContexts: Symbol("kSNIContexts"),
   // http.Server.prototype method: the tls.Server that holds its TLS options, if any.
-  kTLSServer: Symbol("kTLSServer"),
+  kInnerTLSServer: Symbol("kInnerTLSServer"),
   kVerifyError: Symbol("kVerifyError"),
   // net.Socket.prototype method behind the client-side `new tls.TLSSocket(socket)`.
   kUpgradeClientTLS: Symbol("kUpgradeClientTLS"),
@@ -74,7 +74,7 @@ export default {
   readonly kSecureConnectDone: unique symbol;
   readonly kSNIError: unique symbol;
   readonly kSNIContexts: unique symbol;
-  readonly kTLSServer: unique symbol;
+  readonly kInnerTLSServer: unique symbol;
   readonly kVerifyError: unique symbol;
   readonly kUpgradeClientTLS: unique symbol;
   readonly kStandaloneWrap: unique symbol;

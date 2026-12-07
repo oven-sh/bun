@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c6c8925f2c487b3b9fcc977c5001f3b490a46f6508a7a2a6f5a54ed21929dedd.
+// Written against that file with the SHA-256 a1437353b8af9bbb9661c0387af16e3fc0322a2c82c604715f7ffa8e0bcf1b72.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -392,9 +392,9 @@ const kSessionDestroyError = Symbol("sessionDestroyError");
 const kOwnsFd = Symbol("ownsFd");
 const kRequestHeaders = Symbol("requestHeaders");
 // True only for the synchronous extent of the native call in respond() and sendTrailers(). node
-// sends the frame on a later turn, so the streamEnd(closed) dispatch waits when this is set: for
-// the end of respond(), and for a tick after sendTrailers(), so that a second one in the same tick
-// reports ERR_HTTP2_TRAILERS_ALREADY_SENT, not ERR_HTTP2_INVALID_STREAM.
+// sends the frame on a later turn, so the streamEnd(closed) dispatch waits a tick when this is set:
+// pipeline() refuses a closed stream, and a second sendTrailers() in the same tick reports
+// ERR_HTTP2_TRAILERS_ALREADY_SENT, not ERR_HTTP2_INVALID_STREAM.
 const kSendingHeaders = Symbol("sendingHeaders");
 const kSettingsAckGraceTimer = Symbol("settingsAckGraceTimer");
 // node: a socket can be bound to at most one Http2Session (ERR_HTTP2_SOCKET_BOUND).
@@ -420,7 +420,6 @@ const kGoawayCode = Symbol("goawayCode");
 // The Last-Stream-ID carried by a received GOAWAY (Node's state.goawayLastStreamID).
 const kGoawayLastStreamID = Symbol("goawayLastStreamID");
 const kReleaseUnannouncedStream = Symbol("releaseUnannouncedStream");
-const kCloseAfterRespond = Symbol("closeAfterRespond");
 const kGoawaySent = Symbol("goawaySent");
 // Set by destroySessionInternally().
 const kInternalDestroy = Symbol("internalDestroy");
@@ -2265,8 +2264,6 @@ enum StreamState {
   EndedBeforeHeaders = 1 << 11,
   // One 'close' listener is not the program's: it lets go of the request's AbortSignal.
   HasSignal = 1 << 12,
-  // The HEADERS frame of respond() closed the stream.
-  ClosedByRespond = 1 << 13,
 }
 // native.writeStream() return-value flag (mirrors WRITE_FLUSHED_WITHOUT_CALLBACK in
 // h2_frame_parser.rs): the chunk was handed to the socket without queueing and the engine did
@@ -2866,11 +2863,12 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       }
       // An 'aborted' listener such as pipeline()'s can destroy the stream, and _destroy() resets it with this code.
       this.rstCode = code;
+      // Before the readable ends, or that listener takes a body that was cut short for whole.
+      const endWritable = abortIfWritableOpen(this);
       if (this.pending || code === NGHTTP2_NO_ERROR || code === NGHTTP2_CANCEL) {
         // For other rstCodes _destroy ends the readable so 'end' is suppressed.
         this.push(null);
       }
-      const endWritable = abortIfWritableOpen(this);
       if (endWritable) {
         // Set first: with nothing left to write, end() calls _final() before it returns.
         if (!this.pending) this[bunHTTP2StreamStatus] |= StreamState.RstPending;
@@ -4077,9 +4075,6 @@ class ServerHttp2Stream extends Http2Stream {
       }
     } finally {
       this[kSendingHeaders] = false;
-      if ((this[bunHTTP2StreamStatus] & StreamState.ClosedByRespond) !== 0) {
-        (session as ServerHttp2Session)[kCloseAfterRespond](this);
-      }
     }
 
     return;
@@ -4461,6 +4456,8 @@ class ServerHttp2Session extends Http2Session {
   #remoteSettings: Settings | null = null;
   #pingCallbacks: Array<[PingCallback, number]> | null = null;
   #strictFieldWhitespaceValidation: boolean = true;
+  // The streams whose close waits a tick. The native table has reported it, so forEachStream() skips them.
+  #closingStreams: Set<ServerHttp2Stream> = new SafeSet();
   static #Handlers = {
     streamStart(self: ServerHttp2Session, stream_id: number) {
       if (!self) return;
@@ -4491,12 +4488,9 @@ class ServerHttp2Session extends Http2Session {
     streamEnd(self: ServerHttp2Session, stream: ServerHttp2Stream, state: number) {
       if (!self || typeof stream !== "object") return;
       if (state === 7 && stream[kSendingHeaders]) {
-        if (stream.headersSent) {
-          process.nextTick(ServerHttp2Session.#Handlers.streamEnd, self, stream, state);
-        } else {
-          stream[bunHTTP2StreamStatus] |=
-            StreamState.ClosedByRespond | StreamState.EndStreamSent | StreamState.WritableClosed;
-        }
+        if (!stream.headersSent) stream[bunHTTP2StreamStatus] |= StreamState.EndStreamSent | StreamState.WritableClosed;
+        self.#closingStreams.add(stream);
+        process.nextTick(ServerHttp2Session.#finishClose, self, stream);
         return;
       }
       if (state == 6) {
@@ -4735,6 +4729,7 @@ class ServerHttp2Session extends Http2Session {
   #onClose() {
     this[kTransportClosed] = true;
     this.#parser?.readHeldInput();
+    this.#finishClosingStreams();
     const parser = this.#parser;
     // Read before the sweep and close() below, which make a lost transport look like a graceful close.
     const closedAndIdle = this.#isClosedAndIdle();
@@ -4855,8 +4850,14 @@ class ServerHttp2Session extends Http2Session {
     return this.#closed && !this.#parser?.hasOpenStreams();
   }
 
-  [kCloseAfterRespond](stream: ServerHttp2Stream) {
-    ServerHttp2Session.#Handlers.streamEnd(this, stream, 7);
+  static #finishClose(self: ServerHttp2Session, stream: ServerHttp2Stream) {
+    if (self.#closingStreams.delete(stream)) ServerHttp2Session.#Handlers.streamEnd(self, stream, 7);
+  }
+
+  #finishClosingStreams() {
+    for (const stream of this.#closingStreams) {
+      if (!stream[kSendingHeaders]) ServerHttp2Session.#finishClose(this, stream);
+    }
   }
 
   [kReleaseUnannouncedStream](streamId: number) {
@@ -5103,6 +5104,7 @@ class ServerHttp2Session extends Http2Session {
   }
 
   destroy(error: Error | number | undefined = NGHTTP2_NO_ERROR, code?: number) {
+    this.#finishClosingStreams();
     // Idempotent like Node's. `destroyed` reads this latch.
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js (Http2Session#destroy)
     if (this.#destroying) {

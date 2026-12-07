@@ -1,6 +1,6 @@
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, tempDir, tls } from "harness";
 
 describe("heapStats() mimalloc integration", () => {
   test("mimalloc aggregate stats are present", () => {
@@ -356,4 +356,146 @@ describe("heapStats() mimalloc integration", () => {
       expect(exitCode).toBe(0);
     },
   );
+
+  const overSocket = (options: string, connect: string) => `
+    let chunks, left, done;
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      ${options}
+      socket: { data: (_, chunk) => void (chunks.push(Buffer.from(chunk)), (left -= chunk.length) || done(chunks)) },
+    });
+    const client = ${connect};
+    const transfer = () => {
+      chunks = [];
+      left = payload.length * 8;
+      for (let i = 0; i < 8; i++) client.write(payload);
+      return new Promise(resolve => (done = resolve));
+    };`;
+
+  // Linux only and not ASAN, as above.
+  test.concurrent.skipIf(!isLinux || isASAN).each([
+    ["fs.readFileSync", `const transfer = async () => [fs.readFileSync("large")];`],
+    [
+      "a pipe",
+      `const transfer = () => Array.fromAsync(Bun.spawn({ cmd: ["cat", ...Array(8).fill("large")], stdout: "pipe" }).stdout);`,
+    ],
+    ["a socket", overSocket("", `require("net").connect(server.port, "127.0.0.1")`)],
+    [
+      "a TLS socket",
+      overSocket(
+        `tls: ${JSON.stringify(tls)},`,
+        `require("tls").connect({ port: server.port, host: "127.0.0.1", rejectUnauthorized: false })`,
+      ),
+    ],
+  ])(
+    "a sleeping loop gives back the pages that a large read from %s left in its scratch",
+    async (_, setup) => {
+      using dir = tempDir("loop-scratch", { large: Buffer.alloc(240 * 1024, "a").toString() });
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+        const fs = require("fs");
+        const payload = fs.readFileSync("large");
+        ${setup}
+        // What was read stays alive, so that only the scratch can leave.
+        const kept = (globalThis.kept = []);
+        for await (const line of console) {
+          if (line === "exit") process.exit(0);
+          const chunks = await transfer();
+          kept.push(chunks);
+          console.log(
+            JSON.stringify({
+              largest: Math.max(...chunks.map(chunk => chunk.length)) >> 10,
+              intact: chunks.every(chunk => chunk.every(byte => byte === 97)),
+            }),
+          );
+        }
+        `,
+        ],
+        cwd: String(dir),
+        env: { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", BUN_JSC_useGC: "0" },
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const reader = proc.stdout.getReader();
+      const transfer = async () => {
+        proc.stdin.write("transfer\n");
+        await proc.stdin.flush();
+        let line = "";
+        while (!line.endsWith("\n")) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error("the child exited");
+          line += new TextDecoder().decode(value);
+        }
+        return JSON.parse(line);
+      };
+      const anonymous = async () =>
+        Number(/^Anonymous:\s+(\d+) kB/m.exec(await Bun.file(`/proc/${proc.pid}/smaps_rollup`).text())![1]);
+
+      const pageSize = Number(
+        /^KernelPageSize:\s+(\d+) kB/m.exec(await Bun.file(`/proc/${proc.pid}/smaps`).text())![1],
+      );
+
+      // A reading that comes more than a second after the transfer finds nothing left to give back: the next one may.
+      let released = 0;
+      let expected = 1;
+      for (let attempt = 0; attempt < 3 && released < expected; attempt++) {
+        const { largest, intact } = await transfer();
+        let before = await anonymous();
+        expect(intact).toBe(true);
+        // The first 32 KiB stay, only whole pages leave, and the kernel decides how much one read returns.
+        expected = largest - 32 - 2 * pageSize;
+        const started = performance.now();
+        // The allocator gives back what the transfer freed in the meantime.
+        while (performance.now() - started < 700) {
+          before = Math.min(before, await anonymous());
+          await Bun.sleep(50);
+        }
+        while ((released = before - (await anonymous())) < expected && performance.now() - started < 2000) {
+          await Bun.sleep(50);
+        }
+      }
+      expect(released).toBeGreaterThanOrEqual(expected);
+      expect((await transfer()).intact).toBe(true);
+      proc.stdin.write("exit\n");
+      await proc.stdin.flush();
+      expect(await proc.exited).toBe(0);
+    },
+    15_000,
+  );
 });
+
+// A pool thread that has slept for 100 ms hands its heap to the scavenger, which frees the pages that hold no block.
+// A debug build pads every block.
+test.concurrent.skipIf(isASAN || isDebug || !(isLinux || isMacOS))(
+  "node:fs calls that are far apart do not take a page each",
+  async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+      const { access } = require("node:fs/promises");
+      const pages = () => require("bun:jsc").heapStats().mimalloc.page_bins.find(bin => bin.block_size === 256).total;
+      const before = pages();
+      for (let i = 0; i < 10; i++) {
+        await access("/");
+        await Bun.sleep(150);
+      }
+      console.log(pages() - before);
+      `,
+      ],
+      env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(Number(stdout)).toBeLessThan(8);
+    expect(exitCode).toBe(0);
+  },
+);

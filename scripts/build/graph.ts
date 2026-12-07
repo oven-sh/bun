@@ -5,8 +5,9 @@
  * configure makes it on every run and execute.ts runs it.
  */
 
-import { statSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { hash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { BuildError, assert } from "./error.ts";
 import { writeIfChanged } from "./fs.ts";
 import { quote } from "./shell.ts";
@@ -64,6 +65,7 @@ const ruleVars = {
   dep_fetch: ["name", "repo", "commit", "dest", "cache", "patches"],
   dep_fetch_prebuilt: ["name", "url", "dest", "identity", "sha256sums", "rm_paths"],
   dep_gen: ["name", "cwd", "desc", "cmd"],
+  dep_gen_bun: ["name", "cwd", "desc", "cmd"],
   dep_host_cc: ["flags"],
 } as const satisfies Record<string, readonly string[]>;
 
@@ -87,6 +89,8 @@ export interface Rule {
   depfile?: string;
   /** The command prints the files it read, as clang-cl's `/showIncludes` does. */
   showIncludes?: boolean;
+  /** The command is a generator with report-reads.ts loaded in front. */
+  reportsReads?: boolean;
   pool?: PoolName;
   /** `$out.rsp` lists `$in`, one a line: for a list too long for a command line. */
   responseFile?: boolean;
@@ -191,10 +195,13 @@ export class Graph {
   readonly defaults: string[] = [];
   /** See `followsFrom()`. With the mtime each had then, or -1. */
   readonly decidedBy = new Map<string, number>();
+  /** See `file()` and `remove()`. */
+  readonly files = new Map<string, string | undefined>();
 
   private readonly niceOfPool = new Map<PoolName | undefined, number>();
   private readonly rules = new Map<RuleName, Rule>();
   private readonly producers = new Map<string, Edge>();
+  private readonly outputDirectories = new Set<string>();
   private readonly compileCommands: CompileCommand[] = [];
   private readonly absolute = new Map<string, string>();
 
@@ -283,12 +290,18 @@ export class Graph {
     if (rule?.cwd !== undefined) edge.cwd = this.expand(edge, rule.cwd);
     if (edge.depfile === undefined && rule?.depfile !== undefined) edge.depfile = this.expand(edge, rule.depfile);
     if (edge.depfile !== undefined) edge.depfile = resolve(this.buildDir, edge.depfile);
+    if (rule?.reportsReads === true) {
+      // Not beside the output, which can be in the checkout.
+      edge.depfile = resolve(this.buildDir, `.read-${hash("sha1", edge.outputs[0]!).slice(0, 16)}.d`);
+      edge.env.BUN_BUILD_DEPFILE = edge.depfile;
+    }
 
     for (const out of [...edge.outputs, ...edge.implicitOutputs]) {
       if (this.producers.has(out)) {
         throw new BuildError(`Duplicate build output: ${out}`, { hint: "Another edge already produces this file" });
       }
       this.producers.set(out, edge);
+      this.outputDirectories.add(dirname(out));
     }
     for (const early of edge.earlyOutputs) {
       assert(this.producers.get(early) === edge, `${early} is an early output of an edge that does not write it`);
@@ -319,6 +332,11 @@ export class Graph {
 
   producer(path: string): Edge | undefined {
     return this.producers.get(this.abs(path));
+  }
+
+  /** Whether the build puts it there: an output, or the directory that it makes for one. Absolute. */
+  makes(path: string): boolean {
+    return this.producers.has(path) || this.outputDirectories.has(path);
   }
 
   /** The edge that makes a target named on the command line. */
@@ -379,9 +397,51 @@ export class Graph {
     this.compileCommands.push(cmd);
   }
 
-  /** Returns whether the file changed. Editors watch its mtime. */
-  writeCompileCommands(): boolean {
-    const path = resolve(this.buildDir, "compile_commands.json");
-    return writeIfChanged(path, JSON.stringify(this.compileCommands, null, 2) + "\n");
+  compileCommandsJson(): string {
+    return JSON.stringify(this.compileCommands, null, 2) + "\n";
+  }
+
+  /** A file whose content configure knows. Making the graph writes nothing: `writeFiles()` does. Returns its path. */
+  file(path: string, content: string): string {
+    const abs = this.abs(path);
+    assert((this.files.get(abs) ?? content) === content, `Configure has two contents for ${abs}`);
+    this.files.set(abs, content);
+    return abs;
+  }
+
+  /** A file that an earlier configuration left, and that is in the way of this one. */
+  remove(path: string): void {
+    this.files.set(this.abs(path), undefined);
+  }
+
+  /** The paths of `files` that `writeFiles()` would change. */
+  unwritten(): Set<string> {
+    const differs = (path: string, content: string | undefined) => {
+      if (content === undefined) return existsSync(path);
+      try {
+        return readFileSync(path, "utf8") !== content;
+      } catch {
+        return true;
+      }
+    };
+    return new Set([...this.files].filter(file => differs(...file)).map(([path]) => path));
+  }
+
+  /** For whoever has locked the build directory. Returns the paths that changed. */
+  writeFiles(): Set<string> {
+    const changed = new Set<string>();
+    // First: where case makes no difference, what goes can have the name of what comes.
+    for (const [path, content] of this.files) {
+      if (content !== undefined || !existsSync(path)) continue;
+      rmSync(path);
+      changed.add(path);
+    }
+    for (const [path, content] of this.files) {
+      if (content !== undefined && writeIfChanged(path, content)) changed.add(path);
+    }
+    // The build makes an output's directory as it runs the edge. Tools that read compile_commands.json come earlier.
+    const outputs = this.compileCommands.flatMap(({ directory, output }) => (output ? resolve(directory, output) : []));
+    for (const directory of new Set(outputs.map(dirname))) mkdirSync(directory, { recursive: true });
+    return changed;
   }
 }

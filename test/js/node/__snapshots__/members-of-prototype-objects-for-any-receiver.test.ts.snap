@@ -2544,11 +2544,11 @@ node:http.Server.prototype setTimeout("a", 1)
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
-node:http.Server.prototype [kTLSServer]()
+node:http.Server.prototype [kInnerTLSServer]()
   undefined <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
-node:http.Server.prototype [kTLSServer]("a", 1)
+node:http.Server.prototype [kInnerTLSServer]("a", 1)
   undefined <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
@@ -3717,11 +3717,11 @@ node:https.Server.prototype setTicketKeys()
 node:https.Server.prototype setTicketKeys("a", 1)
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
-node:https.Server.prototype [kTLSServer]()
+node:https.Server.prototype [kInnerTLSServer]()
   undefined <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
-node:https.Server.prototype [kTLSServer]("a", 1)
+node:https.Server.prototype [kInnerTLSServer]("a", 1)
   undefined <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null

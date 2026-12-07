@@ -333,7 +333,7 @@ static void writeResponseHeader(Response* res, const WTF::StringView& name, cons
     res->writeHeader(nameBytes.view(), valueBytes.view());
 }
 
-// Headers that user code can't set on a 101 response. Response::upgrade (WebSocket.rs) writes the handshake headers (RFC 6455 4.2.2).
+// Headers that user code can't set on the response that accepts a WebSocket. `upgrade` (WebSocket.rs, h2.rs) writes the handshake headers (RFC 6455 4.2.2, RFC 8441 5).
 static bool isReservedWebSocketUpgradeHeader(WebCore::HTTPHeaderName name)
 {
     switch (name) {
@@ -826,10 +826,19 @@ extern "C" void WebCore__FetchHeaders__toUWSResponse(WebCore::FetchHeaders* arg0
 
 extern "C" void WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(WebCore::FetchHeaders* arg0, UWSResponseKind kind, void* arg1)
 {
-    if (kind == UWSResponseKind::SSL) {
-        writeFetchHeadersToUWSResponse<true>(*arg0, reinterpret_cast<uWS::HttpResponse<true>*>(arg1));
-    } else if (kind == UWSResponseKind::TCP) {
+    switch (kind) {
+    case UWSResponseKind::TCP:
         writeFetchHeadersToUWSResponse<true>(*arg0, reinterpret_cast<uWS::HttpResponse<false>*>(arg1));
+        break;
+    case UWSResponseKind::SSL:
+        writeFetchHeadersToUWSResponse<true>(*arg0, reinterpret_cast<uWS::HttpResponse<true>*>(arg1));
+        break;
+    case UWSResponseKind::H2:
+        writeFetchHeadersToUWSResponse<true>(*arg0, reinterpret_cast<uWS::Http2Response*>(arg1));
+        break;
+    case UWSResponseKind::H3:
+        writeFetchHeadersToUWSResponse<true>(*arg0, reinterpret_cast<uWS::Http3Response*>(arg1));
+        break;
     }
 }
 

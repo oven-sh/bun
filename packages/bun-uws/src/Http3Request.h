@@ -32,7 +32,7 @@ struct Http3Request {
             if ((field == Field::Other && !validFieldName(name)) || !validFieldValue(value)) return;
             if (name[0] == ':') {
                 /* Pseudo-headers come first, each at most once and never empty. */
-                if (field > Field::Authority || sawRegular || (seen & bit(field)) || value.empty()) return;
+                if (field > Field::Protocol || sawRegular || (seen & bit(field)) || value.empty()) return;
                 seen |= bit(field);
             } else {
                 sawRegular = true;
@@ -46,6 +46,7 @@ struct Http3Request {
                 break;
             }
             case Field::Authority: authority = value; break;
+            case Field::Protocol: protocol = value; break;
             case Field::Host:
                 if (!host.empty()) return;
                 host = value;
@@ -63,9 +64,13 @@ struct Http3Request {
             }
         }
 
-        /* CONNECT has :method and :authority alone. Every other request has :method, :scheme and :path. */
+        /* CONNECT has :method and :authority alone, unless :protocol makes it an Extended CONNECT, which has every pseudo-header (RFC 8441 §4). Every other request has :method, :scheme and :path, and no :protocol. */
         const unsigned int required = bit(Field::Method) | bit(Field::Scheme) | bit(Field::Path);
-        if (method == "CONNECT" ? seen != (bit(Field::Method) | bit(Field::Authority)) : (seen & required) != required) return;
+        if (seen & bit(Field::Protocol)) {
+            if (method != "CONNECT" || seen != (required | bit(Field::Authority) | bit(Field::Protocol)) || !isToken(protocol)) return;
+        } else if (method == "CONNECT" ? seen != (bit(Field::Method) | bit(Field::Authority)) : (seen & required) != required) {
+            return;
+        }
         if (!isToken(method)) return;
         /* :path is origin-form, or "*" for OPTIONS, with no byte an HTTP/1 request line couldn't carry. HttpRouter skips its first byte unseen. */
         if (seen & bit(Field::Path)) {
@@ -99,6 +104,10 @@ struct Http3Request {
     bool isMalformed() { return malformed; }
     bool getExpectsContinue() { return expectsContinue; }
     uint64_t getContentLength() { return contentLength; }
+    /* Of an Extended CONNECT, and empty for every other request. */
+    std::string_view getProtocol() { return protocol; }
+    /* The handshake of a WebSocket (RFC 8441 §4, RFC 9220 §3). */
+    bool isWebSocketConnect() { return protocol == "websocket"; }
 
     bool getYield() { return yield; }
     void setYield(bool y) { yield = y; }
@@ -142,8 +151,8 @@ struct Http3Request {
     }
 
 private:
-    /* The fields the checks care about. The four request pseudo-headers come first. */
-    enum class Field : uint8_t { Method, Scheme, Path, Authority, Host, ContentLength, Te, Expect, ConnectionSpecific, Other };
+    /* The fields the checks care about. The request pseudo-headers come first. */
+    enum class Field : uint8_t { Method, Scheme, Path, Authority, Protocol, Host, ContentLength, Te, Expect, ConnectionSpecific, Other };
     static constexpr unsigned int bit(Field field) { return 1u << (unsigned int) field; }
 
     /* The decoder reports the HPACK static-table index (RFC 7541 Appendix A) when the peer used one for the name, which is nearly always. HTTP/3 passes -1. */
@@ -166,6 +175,7 @@ private:
         case 5: if (name == ":path") return Field::Path; break;
         case 6: if (name == "expect") return Field::Expect; break;
         case 7: if (name == ":method") return Field::Method; if (name == ":scheme") return Field::Scheme; if (name == "upgrade") return Field::ConnectionSpecific; break;
+        case 9: if (name == ":protocol") return Field::Protocol; break;
         case 10: if (name == ":authority") return Field::Authority; if (name == "connection") return Field::ConnectionSpecific; if (name == "keep-alive") return Field::ConnectionSpecific; break;
         case 14: if (name == "content-length") return Field::ContentLength; break;
         case 16: if (name == "proxy-connection") return Field::ConnectionSpecific; break;
@@ -194,7 +204,7 @@ private:
 
     const us_quic_header_t *headers;
     unsigned int headerCount;
-    std::string_view method, url, fullUrl, authority;
+    std::string_view method, url, fullUrl, authority, protocol;
     uint64_t contentLength = NO_CONTENT_LENGTH;
     std::pair<int, std::string_view *> params{-1, nullptr};
     char methodLower[32];

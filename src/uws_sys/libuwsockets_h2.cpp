@@ -162,6 +162,27 @@ void uws_h2_res_cork(uws_h2_res_t* res, void* ctx, void (*corker)(void*))
 
 us_socket_t* uws_h2_res_socket(uws_h2_res_t* res) { return ((Http2Response*)res)->conn->s; }
 
+/* ───── tunnel (RFC 8441) ───── */
+
+bool uws_h2_res_is_websocket_connect(uws_h2_res_t* res) { return ((Http2Response*)res)->websocketConnect; }
+bool uws_h2_res_can_accept_tunnel(uws_h2_res_t* res) { return ((Http2Response*)res)->canAcceptTunnel(); }
+void uws_h2_res_accept_tunnel(uws_h2_res_t* res) { ((Http2Response*)res)->acceptTunnel(); }
+void uws_h2_res_set_tunnel_deadline(uws_h2_res_t* res, uint16_t seconds) { ((Http2Response*)res)->setTunnelDeadline(seconds); }
+void uws_h2_res_cancel(uws_h2_res_t* res) { ((Http2Response*)res)->close(uWS::http2::ERR_CANCEL); }
+void uws_h2_res_request_read(uws_h2_res_t* res) { ((Http2Response*)res)->requestRead(); }
+
+bool uws_h2_res_write_tunnel_frame(uws_h2_res_t* res, const us_iovec_t* head, const us_iovec_t* payload)
+{
+    return ((Http2Response*)res)->writeTunnelFrame(h2sv(head), h2sv(payload));
+}
+
+/* The handler unmasks the bytes where they are: in the read buffer of the socket or in Http2Connection::in, neither of
+ * which is read again once a frame has been handled. */
+void uws_h2_res_on_tunnel_data(uws_h2_res_t* res, void (*h)(uws_h2_res_t*, char*, size_t, bool, void*), void* opt)
+{
+    ((Http2Response*)res)->onData(opt, (Http2ResponseData::OnDataCallback)h);
+}
+
 #pragma clang attribute pop
 
 /* Not always_inline, so that the switch in uws_add_route is not duplicated in every caller. */

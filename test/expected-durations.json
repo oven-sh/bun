@@ -52924,6 +52924,10 @@
     "windows": 1200,
     "windows-aarch64": 980
   },
+  "cli/check/no-infer-around-arguments.test.ts": {
+    "default": 1300,
+    "asan": 5500
+  },
   "cli/check/parentheses-in-a-file-that-runs-out-of-stack.test.ts": {
     "default": 600,
     "asan": 3000

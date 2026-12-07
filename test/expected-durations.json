@@ -53054,6 +53054,10 @@
     "windows": 90,
     "windows-aarch64": 100
   },
+  "cli/check/properties-of-classes-in-a-cycle.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/property-of-a-union-that-grows.test.ts": {
     "default": 580,
     "asan": 980,

@@ -1,9 +1,20 @@
 import { exposedInternals } from "bun:internal-for-testing";
 import { describe, expect, it, jest } from "bun:test";
 import { bunEnv, bunExe, bunRun, isGlibcVersionAtLeast, isMacOS, tempDir, tmpdirSync } from "harness";
+import { getEventListeners } from "node:events";
 import { createReadStream, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { Duplex, duplexPair, finished, PassThrough, Readable, Stream, Transform, Writable } from "node:stream";
+import {
+  addAbortSignal,
+  Duplex,
+  duplexPair,
+  finished,
+  PassThrough,
+  Readable,
+  Stream,
+  Transform,
+  Writable,
+} from "node:stream";
 import { text } from "node:stream/consumers";
 import { finished as finishedP } from "node:stream/promises";
 import { join } from "path";
@@ -852,6 +863,70 @@ it("Readable.fromWeb() with an already aborted signal fails with an AbortError a
     name: "AbortError",
     code: "ABORT_ERR",
     cancelledWithIt: true,
+  });
+});
+
+// addAbortSignal() errors the web stream and leaves its source alone. Only a fetch abort, which errors the stream too,
+// fails the Readable that took the source, so this one reads on to the end, as in Node, where such an abort does
+// nothing to a byte stream. Without an abort, the listener leaves the signal when the source closes the stream at its
+// end. It used to stay for good, since nothing ended a stream that Readable.fromWeb() took.
+describe("addAbortSignal(signal, stream) on a native stream that Readable.fromWeb() takes", () => {
+  // More than a source hands over at once on any platform, so the abort below finds bytes left in it.
+  const payload = Buffer.alloc(1024 * 1024, "x");
+  const sources = {
+    "new Blob().stream()": () => new Blob([payload]).stream(),
+    "new Response(bytes).body": () => new Response(payload).body,
+    "Bun.file().stream()": ({ path }) => Bun.file(path).stream(),
+    "a fetch() body": async ({ url }) => (await fetch(url)).body,
+  };
+
+  it.each(Object.keys(sources))("%s is read to the end, aborted or not, and lets go of the signal", async name => {
+    using dir = tempDir("fromweb-add-abort-signal", { "payload.bin": payload });
+    // The rest of the body leaves after the first chunk was read, so the abort finds the body still in flight.
+    let sendRest;
+    await using server = Bun.serve({
+      port: 0,
+      fetch: () =>
+        new Response(
+          new ReadableStream({
+            async pull(controller) {
+              const { promise, resolve } = Promise.withResolvers();
+              sendRest = resolve;
+              controller.enqueue(payload.subarray(0, 1024));
+              await promise;
+              controller.enqueue(payload.subarray(1024));
+              controller.close();
+            },
+          }),
+        ),
+    });
+    const rows = [];
+    for (const abort of [false, true]) {
+      const web = await sources[name]({ path: join(String(dir), "payload.bin"), url: server.url });
+      const controller = new AbortController();
+      const listeners = () => getEventListeners(controller.signal, "abort").length;
+      const readable = Readable.fromWeb(addAbortSignal(controller.signal, web));
+      const atTheCall = listeners();
+      let received = 0;
+      for await (const chunk of readable) {
+        if (received === 0) {
+          expect(chunk.length + readable.readableLength).toBeLessThan(payload.length);
+          if (abort) controller.abort();
+          sendRest?.();
+        }
+        received += chunk.length;
+      }
+      // The listener leaves a tick after the stream ends.
+      for (let turns = 0; turns < 10 && listeners() > 0; turns++) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      const { readableEnded: ended, errored } = readable;
+      rows.push({ abort, received, ended, errored, listeners: { atTheCall, afterEnd: listeners() } });
+    }
+    expect(rows).toEqual([
+      { abort: false, received: payload.length, ended: true, errored: null, listeners: { atTheCall: 1, afterEnd: 0 } },
+      { abort: true, received: payload.length, ended: true, errored: null, listeners: { atTheCall: 1, afterEnd: 0 } },
+    ]);
   });
 });
 

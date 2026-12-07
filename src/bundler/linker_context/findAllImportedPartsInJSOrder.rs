@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mal_prelude::*;
-use bun_ast::{ImportKind, ImportRecord, StmtData, StmtOrExpr};
+use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags, StmtData, StmtOrExpr};
 use bun_collections::{AutoBitSet, HashMap, StringHashMap, VecExt};
 use bun_sema::components::strongly_connected_components;
 use bun_threading::Guarded;
@@ -367,6 +367,13 @@ fn find_safe_walks<'a>(
         if !owned.has_cycle || entry_bits.count() < 2 {
             continue;
         }
+        // Such a chunk loads only with its owner, so no other order ever runs.
+        if c.moved_out_of_entry_chunk.as_ref().is_some_and(|moved| {
+            let mut files = owned.runs.iter().map(|run| run.source_index as usize);
+            files.any(|file| moved.is_set(file))
+        }) {
+            continue;
+        }
         let (reads, scratch) = reads.get_or_insert_with(|| {
             let reads = LoadTimeReads::new(c);
             let scratch = ReadsScratch::new(&reads);
@@ -481,7 +488,7 @@ impl ReadOrder {
                         && first < edge.part_index
                         && edge.part_index <= last
                 }
-                Edge::LoadLater(_) => false,
+                Edge::LoadLater(_) | Edge::External => false,
             };
             if file_edges.edges_of(file).iter().any(splits) {
                 continue;
@@ -804,13 +811,15 @@ impl LoadEffect {
 }
 
 #[derive(Clone, Copy)]
-enum Edge {
+pub(crate) enum Edge {
     /// `file` runs here, under the same load.
     Import(IndexInt),
     /// A split `require()` in a part that runs at load: the chunk of `file` runs here.
     LoadNow(IndexInt),
     /// An `import()`, or a split `require()` in a part that only declares.
     LoadLater(IndexInt),
+    /// An `import` statement of a module that is not bundled and can have side effects. No walk of this file follows it.
+    External,
 }
 
 #[derive(Clone, Copy)]
@@ -844,11 +853,13 @@ impl FileEdges {
                 file as IndexInt,
                 true,
                 |part_index, requires_run, edge| {
-                    edges.push(FileEdge {
-                        part_index,
-                        requires_run,
-                        edge,
-                    });
+                    if !matches!(edge, Edge::External) {
+                        edges.push(FileEdge {
+                            part_index,
+                            requires_run,
+                            edge,
+                        });
+                    }
                 },
             );
             all.imports_start.push(all.imports.len() as u32);
@@ -902,7 +913,7 @@ impl FileEdges {
 }
 
 /// A file runs where it is imported, not where its bindings are used: `part.dependencies` does not order what runs.
-fn for_each_edge(
+pub(crate) fn for_each_edge(
     c: &LinkerContext,
     source_index: IndexInt,
     runs: bool,
@@ -931,7 +942,19 @@ fn for_each_edge(
         for &record_id in part.import_record_indices.slice() {
             let record: &ImportRecord = &records[record_id as usize];
             let is_statement = record.kind == ImportKind::Stmt;
-            if !record.source_index.is_valid() || !(is_statement || is_live) {
+            if !record.source_index.is_valid() {
+                if is_live
+                    && is_statement
+                    && !record.path.is_disabled
+                    && !record
+                        .flags
+                        .contains(ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS)
+                {
+                    each(part_index, true, Edge::External);
+                }
+                continue;
+            }
+            if !(is_statement || is_live) {
                 continue;
             }
             each(
@@ -1092,6 +1115,7 @@ fn load_rank(c: &LinkerContext, edges: &FileEdges, entry_id_of_file: &[u32]) -> 
                     },
                     Edge::LoadNow(other) => LoadFrame::Load(entry_id_of_file[other as usize]),
                     Edge::LoadLater(other) => LoadFrame::Later(entry_id_of_file[other as usize]),
+                    Edge::External => return,
                 });
             });
             stack[mark..].reverse();
@@ -1360,7 +1384,7 @@ impl EntryWalk {
                 Edge::LoadNow(other) => {
                     import(part_index, other, plan.entry_id_of_file[other as usize])
                 }
-                Edge::LoadLater(_) => {}
+                Edge::LoadLater(_) | Edge::External => {}
             };
             match &plan.edges {
                 Some(edges) => edges.for_each(source_index, runs, lead),

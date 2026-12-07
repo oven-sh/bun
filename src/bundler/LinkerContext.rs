@@ -117,6 +117,8 @@ pub(crate) struct LinkerContext<'l, 'a> {
     /// `merge_small_chunks` proved to be no-ops where it moved them: a chunk
     /// their chunk imports makes the same calls first.
     pub(crate) inits_already_done: Option<AutoBitSet>,
+    /// Files that `merge_small_chunks` moved out of their entry point's chunk, into one that loads only with that entry point.
+    pub(crate) moved_out_of_entry_chunk: Option<AutoBitSet>,
     /// The part `scan_imports_and_exports` adds to each entry point file (`u32::MAX` elsewhere).
     pub(crate) entry_point_part_indices: Vec<u32>,
 }
@@ -348,6 +350,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             renamer_rows: None,
             preload_entries: AutoBitSet::init_empty(0).expect("static AutoBitSet"),
             inits_already_done: None,
+            moved_out_of_entry_chunk: None,
             entry_point_part_indices: Vec::new(),
         };
 

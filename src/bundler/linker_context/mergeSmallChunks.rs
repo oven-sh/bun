@@ -3,6 +3,7 @@ use bun_alloc::Arena;
 use bun_ast::{ImportKind, ImportRecordFlags};
 use bun_collections::{ArrayHashMap, AutoBitSet, MapEntry};
 
+use crate::linker_context::find_all_imported_parts_in_js_order::{Edge, for_each_edge};
 use crate::linker_context_mod::debug;
 use crate::options::{Loader, Target};
 use crate::{EntryPoint, Index, LinkerContext, WrapKind};
@@ -704,6 +705,272 @@ fn entries_loaded_mid_evaluation(
     Ok(loads)
 }
 
+/// Finds the files of an entry point's own chunk that go into the parent chunk of its class. What this allocates serves
+/// every entry point of the build.
+struct EntryFilesAheadOfParent {
+    /// `__require` resolves from the chunk of the runtime.
+    runtime_stays: bool,
+    /// The files of the entry point's chunk in evaluation order. A prefix moves.
+    own: Vec<u32>,
+    /// Per file: where it is in `own`.
+    position: Vec<u32>,
+    /// `(at, file)`: `own[at]` moves only if `file` does. In the order of `at`.
+    needs: Vec<(u32, u32)>,
+    /// The files of `own` that ran something, in order.
+    ran: Vec<u32>,
+    /// Files that do not move: see `find`.
+    stays: AutoBitSet,
+    entered: AutoBitSet,
+    stack: Vec<EntryFileFrame>,
+}
+
+enum EntryFileFrame {
+    Enter(u32),
+    Leave(u32),
+    /// The file calls `require_x()` or `init_x()` here.
+    Start(u32),
+    /// The file loads an external module here.
+    External(u32),
+}
+
+impl EntryFilesAheadOfParent {
+    const NOWHERE: u32 = u32::MAX;
+    const NO_FILE: u32 = Index::INVALID.value();
+
+    fn new(this: &LinkerContext) -> Result<Self, bun_alloc::AllocError> {
+        let files_len = this.graph.files.len();
+        let runtime = Index::RUNTIME.value();
+        Ok(EntryFilesAheadOfParent {
+            runtime_stays: Self::can_tell_its_chunk(this, runtime)
+                && this
+                    .top_level_symbols_to_parts_for_runtime(this.runtime_function(b"__require"))
+                    .iter()
+                    .any(|&part| this.graph.parts_live[runtime as usize].is_set(part as usize)),
+            own: Vec::new(),
+            position: vec![Self::NOWHERE; files_len],
+            needs: Vec::new(),
+            ran: Vec::new(),
+            stays: AutoBitSet::init_empty(files_len)?,
+            entered: AutoBitSet::init_empty(files_len)?,
+            stack: Vec::new(),
+        })
+    }
+
+    /// The chunk that holds the file decides what it evaluates to.
+    fn can_tell_its_chunk(this: &LinkerContext, file: u32) -> bool {
+        use crate::bundled_ast::Flags;
+        this.graph.ast.items_flags()[file as usize]
+            .intersects(Flags::HAS_IMPORT_META | Flags::HAS_RUNTIME_SPECIFIER)
+            || this.graph.ast.items_module_scope()[file as usize].contains_direct_eval
+            || this.graph.ast.items_import_records()[file as usize]
+                .iter()
+                .any(|record| {
+                    // An `import()` that did not resolve is printed as written. A `require()` throws.
+                    !record.source_index.is_valid()
+                        && !record.flags.contains(ImportRecordFlags::IS_UNUSED)
+                        && (!record.path.is_disabled || record.kind == ImportKind::Dynamic)
+                        && !bun_paths::is_package_path(record.path.text)
+                })
+    }
+
+    /// No chunk may import the chunk of this entry point, so what its `import()` targets share with it is in the parent
+    /// chunk, which runs first. Returns the files that only the entry point loads (`is_own`) and that go into the parent
+    /// chunk too, so that they still run ahead of the files of the parent (`is_in_parent`) that follow them.
+    /// A file moves only when all that ran ahead of it still does, when it cannot tell which chunk holds it, and when
+    /// no top-level await is in it or in a file that it imports: the chunk of an `import()` target imports the parent.
+    fn find(
+        &mut self,
+        this: &LinkerContext,
+        entry_id: usize,
+        is_own: impl Fn(u32) -> bool,
+        is_in_parent: impl Fn(u32) -> bool,
+    ) -> &[u32] {
+        self.own.clear();
+        self.needs.clear();
+        self.ran.clear();
+        self.stack.clear();
+        self.stays.set_all(false);
+        self.entered.set_all(false);
+        let moves = self.walk(this, entry_id, is_own, is_in_parent);
+        for &file in &self.own {
+            self.position[file as usize] = Self::NOWHERE;
+        }
+        let (len, with_runtime) = moves.unwrap_or((0, false));
+        self.own.truncate(len);
+        if with_runtime {
+            self.own.push(Index::RUNTIME.value());
+        }
+        &self.own
+    }
+
+    /// How many files of `own` move, and whether the runtime goes with them. `None`: nothing can.
+    fn walk(
+        &mut self,
+        this: &LinkerContext,
+        entry_id: usize,
+        is_own: impl Fn(u32) -> bool,
+        is_in_parent: impl Fn(u32) -> bool,
+    ) -> Option<(usize, bool)> {
+        use EntryFileFrame as Frame;
+        let runtime = Index::RUNTIME.value();
+        let runtime_stays = self.runtime_stays;
+        let Self {
+            own,
+            position,
+            needs,
+            ran,
+            stays,
+            entered,
+            stack,
+            ..
+        } = self;
+        let flags = this.graph.meta.items_flags();
+        let parts = this.graph.ast.items_parts();
+        let entry_bits = this.graph.files.items_entry_bits();
+        let css = &this.parse_graph().css_asts;
+        // Of a file that holds the path of an asset, which is printed from the directory of its chunk. It runs nothing.
+        let asset_keys = this
+            .parse_graph()
+            .input_files
+            .items_unique_key_for_additional_file();
+        // An `import()` that runs while the parent chunk loads gets no `modulepreload` links: `__chunks()` is in the entry point's chunk.
+        let module_preload = this.module_preload();
+        let is_live = |file: u32| this.graph.files_live.is_set(file as usize);
+        let is_wrapped = |file: u32| flags[file as usize].wrap != WrapKind::None;
+
+        // `ran[..ahead_of_parent]` ran ahead of a file of the parent.
+        let mut ahead_of_parent = 0;
+        // `own[uses_runtime_at]` is the first that uses the runtime.
+        let mut uses_runtime_at = usize::MAX;
+        // An external `import` loads ahead of its whole chunk. `stays` has the files with one that follows a file that
+        // the parent chunk runs, or can run: a file of the parent can start the same wrapped file.
+        let mut parent_can_have_run = false;
+        stack.push(Frame::Enter(
+            this.graph.entry_points.items_source_index()[entry_id],
+        ));
+        while let Some(frame) = stack.pop() {
+            let file = match frame {
+                Frame::Enter(file) => {
+                    if entered.is_set(file as usize) {
+                        continue;
+                    }
+                    entered.set(file as usize);
+                    stack.push(Frame::Leave(file));
+                    let mark = stack.len();
+                    let is_own_file = is_own(file);
+                    for_each_edge(this, file, is_live(file), |part_index, _, edge| match edge {
+                        Edge::Import(other) => {
+                            stack.push(Frame::Enter(other));
+                            if is_own_file && !is_wrapped(file) && is_wrapped(other) {
+                                stack.push(Frame::Start(file));
+                            }
+                        }
+                        Edge::External if is_own_file => stack.push(Frame::External(file)),
+                        Edge::LoadLater(_)
+                            if module_preload
+                                && is_own_file
+                                && !part_has_no_side_effects(
+                                    &parts[file as usize].as_slice()[part_index as usize],
+                                ) =>
+                        {
+                            stays.set(file as usize);
+                        }
+                        _ => {}
+                    });
+                    stack[mark..].reverse();
+                    continue;
+                }
+                Frame::Start(file) | Frame::External(file) => {
+                    needs.push((own.len() as u32, file));
+                    ran.push(file);
+                    if matches!(frame, Frame::Start(_)) {
+                        parent_can_have_run = true;
+                    } else if parent_can_have_run {
+                        stays.set(file as usize);
+                    }
+                    continue;
+                }
+                Frame::Leave(file) => file,
+            };
+            if file == runtime
+                || !is_live(file)
+                || css[file as usize].is_some()
+                || !asset_keys[file as usize].is_empty()
+            {
+                continue;
+            }
+            if !is_own(file) {
+                // An unwrapped file that tree shaking may drop can still read what another file wrote: `typeof X`.
+                if is_wrapped(file) && this.loading_file_has_no_side_effects(file) {
+                    continue;
+                }
+                if is_in_parent(file) {
+                    parent_can_have_run = true;
+                    ahead_of_parent = ran.len();
+                } else if entry_bits[file as usize].is_set(entry_id) {
+                    // A third chunk has one place among the imports of the entry point, which depends on what the parent chunk holds.
+                    return None;
+                }
+                continue;
+            }
+            if stays.is_set(file as usize)
+                || flags[file as usize].is_async_or_has_async_dependency
+                || Self::can_tell_its_chunk(this, file)
+            {
+                needs.push((own.len() as u32, Self::NO_FILE));
+            }
+            // The parent chunk cannot import the entry point's chunk.
+            this.for_each_file_loaded_by(file, |other| {
+                if !is_own(other) {
+                    return;
+                }
+                if other == runtime && !runtime_stays {
+                    uses_runtime_at = uses_runtime_at.min(own.len());
+                } else {
+                    needs.push((own.len() as u32, other));
+                }
+            });
+            position[file as usize] = own.len() as u32;
+            own.push(file);
+            if !is_wrapped(file) && !this.loading_file_has_no_side_effects(file) {
+                ran.push(file);
+            }
+        }
+
+        let position = |file: u32| match position.get(file as usize) {
+            Some(&at) if at != Self::NOWHERE => at as usize,
+            _ => usize::MAX,
+        };
+        let wanted = ran[..ahead_of_parent]
+            .iter()
+            .map(|&file| position(file).saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        // More files move if that lets all of `wanted` move. Otherwise fewer do.
+        let mut len = wanted;
+        for &(at, file) in needs.iter() {
+            if (at as usize) < len && position(file) >= len {
+                len = position(file).saturating_add(1);
+            }
+        }
+        if len > own.len() {
+            len = wanted;
+            for &(at, file) in needs.iter().rev() {
+                if (at as usize) < len && position(file) >= len {
+                    len = at as usize;
+                }
+            }
+            if !ran[..ahead_of_parent]
+                .iter()
+                .any(|&file| position(file) < len)
+            {
+                len = 0;
+            }
+        }
+        Some((len, len > uses_runtime_at))
+    }
+}
+
 /// Folds code-splitting chunks into other chunks where that is unobservable,
 /// so fewer modules are loaded at runtime.
 ///
@@ -846,16 +1113,53 @@ pub(crate) fn merge_small_chunks(
         importers.unset(entry_id);
     }
 
+    // An entry point's own chunk neither folds nor absorbs a fold when the
+    // entry point has exports: absorbing one adds the bindings other chunks
+    // need to its module namespace (Rollup's `preserveEntrySignatures:
+    // "exports-only"`). Chunks loaded together with it still fold into each
+    // other. `--compile` leaves the chunks of user entry points alone too.
+    let export_aliases = this.graph.meta.items_sorted_and_filtered_export_aliases();
+    let loaders = this.parse_graph().input_files.items_loader();
+    // The host can load such a file as `entry.js?v=1`; an `import "./entry.js"` in a chunk would then run it a second time.
+    let host_names_url = |source_index: usize| {
+        !this.options.entry_naming_has_hash && loaders[source_index] != Loader::Html
+    };
+    let keeps_its_files = |entry_id: usize| {
+        let source_index = entry_source_indices[entry_id] as usize;
+        (!is_dynamic_entry(entry_id) && this.options.compile_mode.is_executable())
+            || flags[source_index].wrap == WrapKind::Cjs
+            || flags[source_index].needs_synthetic_default_export
+            || !export_aliases[source_index].is_empty()
+    };
+    // A user entry point with a top-level await is still evaluating when an `import()` that it awaits links: a chunk
+    // that imported its chunk would wait on it forever.
+    let pin_entry_chunk = |entry_id: usize| {
+        let source_index = entry_source_indices[entry_id] as usize;
+        keeps_its_files(entry_id)
+            || (!is_dynamic_entry(entry_id)
+                && (host_names_url(source_index)
+                    || flags[source_index].is_async_or_has_async_dependency))
+    };
+
     // An entry whose chunk (or a chunk it imports) uses top-level await can
     // still be mid-evaluation when an `import()` it started links, so it
     // guarantees nothing: a chunk that `import()` target then imported from
-    // it would wait on it forever.
+    // it would wait on it forever. No chunk imports the pinned chunk of a
+    // user entry point, so the files of one do not count: every other chunk
+    // that the entry point loads has finished by then.
     let mut awaits = AutoBitSet::init_empty(entry_points_len)?;
     for source_index in this.graph.reachable_files.iter() {
         let source_index = source_index.get();
         if is_live_js(source_index) && flags[source_index as usize].is_async_or_has_async_dependency
         {
-            awaits.set_union(&file_entry_bits[source_index as usize]);
+            let bits = &file_entry_bits[source_index as usize];
+            if bits.count() == 1 {
+                let entry_id = bits.find_first_set().expect("one bit set");
+                if !is_dynamic_entry(entry_id) && pin_entry_chunk(entry_id) {
+                    continue;
+                }
+            }
+            awaits.set_union(bits);
         }
     }
 
@@ -986,26 +1290,6 @@ pub(crate) fn merge_small_chunks(
 
     // Group the live JS files by their chunk key, and the groups by their
     // load-condition class (the key with redundant dynamic entries removed).
-    //
-    // An entry point's own chunk neither folds nor absorbs a fold when the
-    // entry point has exports: absorbing one adds the bindings other chunks
-    // need to its module namespace (Rollup's `preserveEntrySignatures:
-    // "exports-only"`). Chunks loaded together with it still fold into each
-    // other. `--compile` leaves the chunks of user entry points alone too.
-    let export_aliases = this.graph.meta.items_sorted_and_filtered_export_aliases();
-    let loaders = this.parse_graph().input_files.items_loader();
-    // The host can load such a file as `entry.js?v=1`; an `import "./entry.js"` in a chunk would then run it a second time.
-    let host_names_url = |source_index: usize| {
-        !this.options.entry_naming_has_hash && loaders[source_index] != Loader::Html
-    };
-    let pin_entry_chunk = |entry_id: usize| {
-        let source_index = entry_source_indices[entry_id] as usize;
-        (!is_dynamic_entry(entry_id)
-            && (this.options.compile_mode.is_executable() || host_names_url(source_index)))
-            || flags[source_index].wrap == WrapKind::Cjs
-            || flags[source_index].needs_synthetic_default_export
-            || !export_aliases[source_index].is_empty()
-    };
     let group_of_file: &mut [usize] = temp.alloc_slice_fill_copy(files_len, usize::MAX);
     let mut inits: Vec<u32> = Vec::new();
     let mut files_with_inits = AutoBitSet::init_empty(files_len)?;
@@ -1170,6 +1454,8 @@ pub(crate) fn merge_small_chunks(
     // A member that can be evaluating when an entry of the class loads stays
     // out (rule 1 in the doc comment above).
     let mut folded_same = 0usize;
+    let mut moved_out_of_entry_chunk: Vec<u32> = Vec::new();
+    let mut ahead_of_parent: Option<EntryFilesAheadOfParent> = None;
     for (class_key, (class, members)) in classes.keys().iter().zip(classes.values()) {
         let unpinned = || {
             members.iter().copied().filter(|&i| {
@@ -1188,6 +1474,41 @@ pub(crate) fn merge_small_chunks(
         let Some(target_platform) = groups.values()[target_index].target else {
             continue;
         };
+        if let Some(&own) = members.iter().find(|&&i| groups.values()[i].pinned) {
+            let entry_id = groups.values()[own]
+                .bits
+                .find_first_set()
+                .expect("one bit set");
+            if !keeps_its_files(entry_id) && groups.values()[own].target == Some(target_platform) {
+                let mut joins_parent = AutoBitSet::init_empty(groups.count())?;
+                for member in unpinned() {
+                    if groups.values()[member].target == Some(target_platform) {
+                        joins_parent.set(member);
+                    }
+                }
+                let ahead_of_parent = match &mut ahead_of_parent {
+                    Some(ahead_of_parent) => ahead_of_parent,
+                    None => ahead_of_parent.insert(EntryFilesAheadOfParent::new(this)?),
+                };
+                let moved = ahead_of_parent.find(
+                    this,
+                    entry_id,
+                    |file| group_of_file[file as usize] == own,
+                    |file| joins_parent.is_set(group_of_file[file as usize]),
+                );
+                if !moved.is_empty() {
+                    let deps = groups.values()[own].deps.clone();
+                    let parent = &mut groups.values_mut()[target_index];
+                    parent.pure = false;
+                    merge_sorted(&mut parent.deps, &deps);
+                    parent.deps.retain(|&dep| dep != target_index);
+                }
+                for &file in moved {
+                    group_of_file[file as usize] = target_index;
+                }
+                moved_out_of_entry_chunk.extend_from_slice(moved);
+            }
+        }
         for &member in members {
             let group = &groups.values()[member];
             if member == target_index || group.pinned || group.target != Some(target_platform) {
@@ -1205,7 +1526,12 @@ pub(crate) fn merge_small_chunks(
         }
     }
     if !fold_pure {
-        rekey_files(this, group_of_file, groups.values())?;
+        rekey_files(
+            this,
+            group_of_file,
+            groups.values(),
+            &moved_out_of_entry_chunk,
+        )?;
         debug!(
             "mergeSmallChunks: {} chunks folded into chunks with the same load conditions",
             folded_same
@@ -1600,7 +1926,7 @@ pub(crate) fn merge_small_chunks(
         this.inits_already_done = Some(done);
     }
 
-    rekey_files(this, group_of_file, groups)?;
+    rekey_files(this, group_of_file, groups, &moved_out_of_entry_chunk)?;
     debug!(
         "mergeSmallChunks: {} chunks folded into chunks with the same load conditions, {} side-effect-free chunks folded into a superset in {} passes (min size {} bytes)",
         folded_same, folded_pure, passes, min_chunk_size
@@ -1612,7 +1938,15 @@ fn rekey_files(
     this: &mut LinkerContext,
     group_of_file: &[usize],
     groups: &[Group],
+    moved_out_of_entry_chunk: &[u32],
 ) -> crate::Result<()> {
+    if !moved_out_of_entry_chunk.is_empty() {
+        let mut moved = AutoBitSet::init_empty(this.graph.files.len())?;
+        for &file in moved_out_of_entry_chunk {
+            moved.set(file as usize);
+        }
+        this.moved_out_of_entry_chunk = Some(moved);
+    }
     let file_entry_bits = this.graph.files.items_entry_bits_mut();
     for (source_index, &group_index) in group_of_file.iter().enumerate() {
         if group_index == usize::MAX {

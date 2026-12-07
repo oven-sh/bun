@@ -19,6 +19,7 @@ pub(super) const NO_FUNCTION: FnInfo = FnInfo {
     contains_this: false,
     is_in_conditional_type: false,
     is_context_sensitive: None,
+    may_infer_parameter_types: true,
 };
 
 /// The lists to fill in. Each is as long as the file's matching list and starts out with empty

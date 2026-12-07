@@ -1501,6 +1501,8 @@ pub struct FnInfo {
     /// It's a signature or a function type inside a conditional type.
     pub is_in_conditional_type: bool,
     pub is_context_sensitive: Option<bool>,
+    /// A parameter without a type annotation has a default or a pattern for a name, or the function has a rest parameter and a body.
+    pub may_infer_parameter_types: bool,
 }
 
 /// The syntactic position of an `infer T`, for the positions `getInferredTypeParameterConstraint`

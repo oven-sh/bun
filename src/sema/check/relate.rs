@@ -8214,6 +8214,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// True if the type of the last of `params` is the error of a cycle for a request after the one that found its type in
+    /// `params`.
+    #[inline(never)]
+    fn is_rest_parameter_circular(&self, params: &[SigParam]) -> bool {
+        (params.last().and_then(|rest| rest.declaration))
+            .is_some_and(|(file, p)| self.is_circular_parameter(file, self.hir(file)[p].pat))
+    }
+
     /// `TupleType.minLength`
     pub(super) fn min_length(flags: &[ElemFlags]) -> usize {
         let is_required = |f: &&ElemFlags| f.intersects(ElemFlags::REQUIRED | ElemFlags::VARIADIC);
@@ -8242,9 +8250,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// `hasEffectiveRestParameter`
     pub(super) fn has_effective_rest_parameter(&self, params: &[SigParam]) -> bool {
         match params.last() {
-            Some(last) if last.rest => self
-                .rest_tuple(params)
-                .is_none_or(|flags| Self::fixed_length(flags) != flags.len()),
+            Some(last) if last.rest => self.rest_tuple(params).is_none_or(|flags| {
+                Self::fixed_length(flags) != flags.len() || self.is_rest_parameter_circular(params)
+            }),
             _ => false,
         }
     }
@@ -8273,7 +8281,10 @@ impl<'p, 's> Checker<'p, 's> {
         sig: SigId,
         params: &mut List<'p, SigParam>,
     ) -> usize {
-        let mut least = self.min_argument_count(params);
+        if let Some(known) = self.known_min_argument_count(sig) {
+            return known;
+        }
+        let mut least = self.min_argument_count_for(Some(sig), params);
         if matches!(params, List::Own(_)) {
             let mut required = Self::min_args(params);
             while required > 0 && least <= required {
@@ -8294,11 +8305,20 @@ impl<'p, 's> Checker<'p, 's> {
         sig: Option<SigId>,
         params: &[SigParam],
     ) -> usize {
+        if let Some(known) = sig.and_then(|sig| self.known_min_argument_count(sig)) {
+            return known;
+        }
         let mut count = None;
+        let mut is_requested = false;
         if let Some(rest) = params.last().filter(|p| p.rest) {
             self.get_type_of_parameter(rest);
         }
-        if let Some(flags) = self.rest_tuple(params) {
+        let mut rest_tuple = self.rest_tuple(params);
+        if rest_tuple.is_some() && self.is_rest_parameter_circular(params) {
+            rest_tuple = None;
+            is_requested = true;
+        }
+        if let Some(flags) = rest_tuple {
             let required = flags
                 .iter()
                 .position(|f| !f.contains(ElemFlags::REQUIRED))
@@ -8308,19 +8328,43 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let mut count = count.unwrap_or_else(|| Self::min_args(params));
+        let is_open = |param: &&SigParam| param.ty == TypeId::UNRESOLVED && !param.rest;
         // Trailing parameters that accept `void` are optional.
         while count > 0 {
-            let ty = match sig {
-                Some(sig) => self.param_type_asked_at(sig, params, count - 1),
-                None => self.param_type_at(params, count - 1),
-            };
+            let mut ty = self.param_type_at(params, count - 1);
+            if ty == Some(TypeId::UNRESOLVED)
+                && let Some(sig) = sig
+                && let Some(param) = params.get(count - 1).filter(is_open)
+            {
+                cold_path();
+                is_requested |=
+                    (param.declaration).is_some_and(|(file, p)| self.hir(file)[p].ty.is_none());
+                ty = self.param_type_asked_at(sig, params, count - 1);
+            }
             let ty = ty.unwrap_or(TypeId::ANY);
             if !self.is_some_type_of_kind(ty, tf::VOID) {
                 break;
             }
             count -= 1;
         }
+        if is_requested
+            && let Some(sig) = sig
+            && let Some(outermost) = self.frames.first()
+        {
+            (self.min_argument_counts).insert(sig, (outermost.serial, count));
+        }
         count
+    }
+
+    /// `signature.resolvedMinArgumentCount`, if a query in progress has assigned it.
+    #[inline]
+    pub(super) fn known_min_argument_count(&self, sig: SigId) -> Option<usize> {
+        if self.min_argument_counts.is_empty() {
+            return None;
+        }
+        let &(serial, count) = self.min_argument_counts.get(&sig)?;
+        let outermost = self.frames.first()?;
+        (outermost.serial == serial).then_some(count)
     }
 
     /// `getEffectiveRestType`

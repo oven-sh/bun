@@ -858,6 +858,22 @@ impl Checker<'_, '_> {
         self.settle_iteration_requests(since_entered, frame.marks.drops_reported());
     }
 
+    /// Call where the result of `q`, which `leave` has just returned `Err` for, is stored with the permission of
+    /// `stored_in_cycle`. Nothing computes it again, so `reported_in_cycle` belongs to it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn log_reported_in_cycle(&mut self, q: Query) {
+        let (serial, reported) = std::mem::take(&mut self.reported_in_cycle);
+        let Some(frame) = &self.left_frame else {
+            return;
+        };
+        let is_of_frame = frame.serial == serial;
+        self.reported.truncate(frame.reported_from as usize);
+        for diagnostic in reported.into_iter().filter(|_| is_of_frame) {
+            self.log_diagnostic(Some(q), diagnostic);
+        }
+    }
+
     /// `settle_reported` for an innermost frame that stores nothing under its query, like an
     /// evaluation repeated only to report, or an uncached check. Call it before `leave`. Every task
     /// that gets there evaluates the query, so only the file's own `check_file` reports. The

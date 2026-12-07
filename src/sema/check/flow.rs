@@ -3407,6 +3407,16 @@ impl<'p, 's> Checker<'p, 's> {
                 == self.enclosing_fn(file, bound.parent_of_stmt(statement))
     }
 
+    /// True if no function contains the declaration of `variable`.
+    pub(super) fn is_outside_of_functions(&self, file: FileId, variable: VarDeclId) -> bool {
+        let bound = self.bound(file);
+        let statement = bound.var_stmt[variable.idx()];
+        statement.is_some()
+            && self
+                .enclosing_fn(file, bound.parent_of_stmt(statement))
+                .is_none()
+    }
+
     /// `checkIdentifier`'s `declarationContainer`, for a variable or parameter in `file`.
     fn declaration_container(&self, file: FileId, symbol: SymbolId) -> Option<Container> {
         let bound = self.bound(file);

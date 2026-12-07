@@ -3965,9 +3965,15 @@ impl<'f, 's> Binder<'f, 's> {
         if this_ty.is_some() {
             self.ty(this_ty);
         }
+        let mut may_infer_parameter_types = false;
         for p in f.params.iter() {
             self.b.param_fn[p.idx()] = id;
             let param = &self.f[p];
+            may_infer_parameter_types |= param.flags.contains(Flags::REST)
+                && !matches!(f.body, FnBody::None)
+                || param.ty.is_none()
+                    && (param.default.is_some()
+                        || !matches!(self.f[param.pat].kind, PatKind::Ident(_) | PatKind::Missing));
             // `bindParameterFlow`: the modifiers come first.
             let modifiers = self.f.param_modifiers(p);
             if self.has_decorators(modifiers) {
@@ -4076,6 +4082,7 @@ impl<'f, 's> Binder<'f, 's> {
                 IdList::new(rs, rl),
                 IdList::new(ys, yl),
             )),
+            may_infer_parameter_types,
         };
         // `ContainerFlagsPropagatesThisKeyword`. An index signature isn't a control flow container
         // at all.

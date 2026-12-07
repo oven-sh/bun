@@ -137,6 +137,7 @@ fn describe_fn(info: &FnInfo, bound: &Bound<'_>, numbering: &Numbering) -> Strin
         contains_this,
         is_in_conditional_type,
         is_context_sensitive,
+        may_infer_parameter_types,
     } = *info;
     let scope = numbering.scope(scope);
     let returns: Vec<StmtId> = bound.ids(returns).collect();
@@ -153,7 +154,8 @@ fn describe_fn(info: &FnInfo, bound: &Bound<'_>, numbering: &Numbering) -> Strin
             exit,
             contains_this,
             is_in_conditional_type,
-            is_context_sensitive
+            is_context_sensitive,
+            may_infer_parameter_types
         )
     )
 }

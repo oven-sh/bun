@@ -1300,6 +1300,8 @@ impl<'s> Program<'s> {
             untyped_call_resolved_again: None,
             syntax_errors: None,
             assigned_parameters: Vec::new(),
+            assigned_from_declarations: Vec::new(),
+            reported_in_cycle: Default::default(),
             assigned_unknown: Vec::new(),
             context_checking: ContextChecks::default(),
             context_checked_here: Default::default(),
@@ -1310,6 +1312,9 @@ impl<'s> Program<'s> {
             resolutions_marked_circular: Default::default(),
             frames_with_result: Default::default(),
             signatures_resolved_within: Default::default(),
+            signatures_assigned_within: Default::default(),
+            min_argument_counts: Default::default(),
+            return_types_assigned_within: Default::default(),
             errors_of_nested_resolutions: Vec::new(),
             restrictive_instantiations: Default::default(),
             unresolved_renamed_params: Default::default(),
@@ -2963,6 +2968,10 @@ pub struct Checker<'p, 's> {
     /// The indices in `stack` of the parameters whose type `assignParameterType` is computing. It doesn't
     /// push a type resolution, so a cycle through such a parameter's initializer isn't the parameter's cycle.
     assigned_parameters: Vec<usize>,
+    /// Those that have no contextual type.
+    assigned_from_declarations: Vec<usize>,
+    /// What the frame with this `serial` had reported before `leave` dropped it. See `log_reported_in_cycle`.
+    reported_in_cycle: (u64, Vec<Reported>),
     /// The patterns of the parameters whose `links.resolvedType` is `unknown` while
     /// `assignParameterType` computes the type of the pattern to replace it.
     assigned_unknown: Vec<(FileId, PatId)>,
@@ -2998,6 +3007,13 @@ pub struct Checker<'p, 's> {
     /// nested in the outermost one that returns, if `Program::calls` doesn't accept that result.
     /// `getResolvedSignature` returns it instead of the result of each enclosing resolution.
     signatures_resolved_within: FxHashMap<(FileId, ExprId), call::ResolvedCall>,
+    /// Those that aren't from a resolution that tsgo doesn't make there.
+    signatures_assigned_within: FxHashMap<(FileId, ExprId), call::ResolvedCall>,
+    /// `signature.resolvedMinArgumentCount` of the signatures whose parameters aren't stored yet, and the `serial` of the
+    /// outermost frame at that time.
+    min_argument_counts: FxHashMap<SigId, (u64, usize)>,
+    /// `sig.resolvedReturnType` of the functions in progress, as a nested resolution has assigned it.
+    return_types_assigned_within: FxHashMap<(FileId, FnId), TypeId>,
     /// The file, start and end of the expressions in which a query was rejected for lack of native
     /// stack. See `reject_for_lack_of_stack`.
     rejected_expressions: OutermostRanges,
@@ -3569,6 +3585,16 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return false;
         }
+        if from != 0
+            && self.in_progress[class as usize] != 0
+            && self.task.commits()
+            && !self.task.is_trusted_about_every_cycle()
+            && self.is_resolution(q)
+            && let Some(at) = self.position_in_progress(q, 0)
+            && at < from
+        {
+            self.note_hidden_cycle(q, at);
+        }
         if may_start_over
             && !self.lacks_stack_of_rings
             && !self.unwound.is_empty()
@@ -3644,17 +3670,15 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// True if the innermost query is about the type of a variable that isn't declared in any of
-    /// the expressions being checked as arguments, and a visible loop in its own function asks for
-    /// it. Nothing about those calls is a context for its initializer, and tsgo stores its type.
-    /// Without the loop, the next check of the arguments finds the same.
+    /// the expressions being checked as arguments. If a loop is visible, it's in the variable's own function. If one is in
+    /// progress that isn't, the variable isn't in a function.
+    /// Nothing about those calls is a context for its initializer, and tsgo stores its type.
     #[cold]
     #[inline(never)]
     fn is_declared_outside_of_inference(&self) -> bool {
         // The query has no frame yet.
         let is_visible = |loop_at| self.is_flow_loop_visible_below(self.frames.len(), loop_at);
-        if !(self.flow_loops.last()).is_some_and(|pushed| is_visible(pushed.5)) {
-            return false;
-        }
+        let is_in_loop = (self.flow_loops.last()).is_some_and(|pushed| is_visible(pushed.5));
         let declared = match self.stack.last() {
             Some(&Query::Symbol(sym)) => match self.files().value_declaration(sym) {
                 Some((file, crate::bind::Decl::Var(pat))) => Some((file, pat)),
@@ -3666,11 +3690,24 @@ impl<'p, 's> Checker<'p, 's> {
         let Some((file, pat)) = declared else {
             return false;
         };
-        let at = self.hir(file)[pat].pos;
-        let crate::bind::PatParent::Var(variable) = root_declaration(self.bound(file), pat) else {
-            return false;
+        let hir = self.hir(file);
+        let at = hir[pat].pos;
+        let is_declared_outside = match root_declaration(self.bound(file), pat) {
+            crate::bind::PatParent::Var(variable) => match is_in_loop {
+                true => self.is_in_function_of_innermost_loop(file, variable),
+                false => self.flow_loops.is_empty() || self.is_outside_of_functions(file, variable),
+            },
+            crate::bind::PatParent::Param(p) => {
+                let function = self.bound(file).param_fn[p.idx()];
+                let is_pattern = !matches!(hir[hir[p].pat].kind, crate::hir::PatKind::Ident(_));
+                self.flow_loops.is_empty()
+                    && function.is_some()
+                    && hir[p].ty.is_none()
+                    && (hir[p].default.is_some() || pat != hir[p].pat || is_pattern)
+            }
+            _ => false,
         };
-        self.is_in_function_of_innermost_loop(file, variable)
+        is_declared_outside
             && self.inference_contexts.iter().all(|it| {
                 let is_inside = || {
                     (self.start_of(file, it.node)..self.end_of_expr(file, it.node)).contains(&at)
@@ -3722,6 +3759,29 @@ impl<'p, 's> Checker<'p, 's> {
             }
             None
         })
+    }
+
+    /// Call before `q` is resolved again in a task that isn't the first in order, where `resolutionStart` hides `stack[at]`,
+    /// which is `q` too. What is found from here on may depend on where the cycle was entered. So nothing is written before
+    /// the task commits. The arguments of a call are checked with the types that were assigned to the parameters first, so
+    /// the task is discarded if the type of a variable or a property leads to itself through a parameter.
+    #[cold]
+    #[inline(never)]
+    fn note_hidden_cycle(&self, q: Query, at: usize) {
+        self.task.stop_writing_immediately();
+        let is_parameter = |q: &Query| match *q {
+            Query::ParameterSymbol(..) => true,
+            Query::Pat(file, pat) => matches!(
+                root_declaration(self.bound(file), pat),
+                crate::bind::PatParent::Param(_)
+            ),
+            _ => false,
+        };
+        if matches!(q, Query::Symbol(_) | Query::Return(..))
+            && self.stack[at..].iter().any(is_parameter)
+        {
+            self.task.discard();
+        }
     }
 
     /// Nothing is rejected any longer because something was rejected before.
@@ -4851,6 +4911,7 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.ends_at_resolved_call(q, i)
                 || self.ends_at_predicate_in_progress(i)
                 || self.is_below_stale_resolution(i)
+                || self.ends_behind_result(i)
                 || matches!(q, Query::TypeNode(..)) && self.is_below_parameter_with_result(i)
                 || self.ends_at_reported_name(i))
         {
@@ -4957,6 +5018,13 @@ impl<'p, 's> Checker<'p, 's> {
     fn ends_at_reported_name(&self, i: usize) -> bool {
         (self.resolving_aliases_in_reach.iter())
             .any(|&depth| depth > i && !self.stack[i..depth].iter().any(|&q| self.is_resolution(q)))
+    }
+
+    /// True if a resolution that has its result is above the first one on the path from `stack[i]`.
+    /// `findResolutionCycleStartIndex` doesn't search below it, so that one is restarted as well.
+    fn ends_behind_result(&self, i: usize) -> bool {
+        self.highest_frame_with_result()
+            .is_some_and(|at| at >= i && at >= self.first_resolution_from(i))
     }
 
     /// True if the first resolution on the path from `stack[i]` is a return type that
@@ -5457,6 +5525,14 @@ impl<'p, 's> Checker<'p, 's> {
                 .is_some_and(|i| !self.is_resolved_since(from + i))
     }
 
+    /// True if `assignParameterType`, without a contextual type, has requested `q` further down the stack. Until it assigns
+    /// `links.resolvedType`, nothing does.
+    #[cold]
+    #[inline(never)]
+    fn is_parameter_being_assigned(&self, q: Query) -> bool {
+        (self.assigned_from_declarations.iter()).any(|&at| self.stack.get(at) == Some(&q))
+    }
+
     /// Call when this checker has cached a result for `q`. Marks the frames of `q` that are still on the stack.
     #[cold]
     #[inline(never)]
@@ -5514,26 +5590,45 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getTypeOfVariableOrParameterOrProperty` has returned a type that isn't `links.resolvedType`, which a request in between
-    /// has assigned. The caller gets the one type, and the next check of the expressions in progress gets the other. So while
-    /// a loop is being analyzed, they are stored only where tsgo stores them.
+    /// has assigned. The caller gets the one type, and the next check of the expressions in progress gets the other. So they
+    /// are stored only where tsgo stores them.
     #[cold]
     #[inline(never)]
     fn note_unassigned_type(&mut self) {
-        if !self.is_in_flow_loop() {
-            return;
-        }
+        let is_in_loop = self.is_in_flow_loop();
+        let is_quick = |at: usize| {
+            self.frames[at].is_quick_type
+                || self.quick_initializers.iter().any(|quick| quick.1 == at)
+        };
         let is_stored = |at: usize| match self.stack[at] {
             Query::Expr(file, e) => {
-                !self.frames[at].is_quick_type
-                    && self.is_checked_by_check_expression_cached(file, e)
+                !is_quick(at)
+                    && (self.is_checked_by_check_expression_cached(file, e)
+                        || !is_in_loop
+                            && matches!(
+                                self.hir(file)[e].kind,
+                                ExprKind::Call(_) | ExprKind::New(_)
+                            ))
             }
             // `getResolvedSignature` doesn't store it then.
-            Query::Call(..) | Query::LiteralProp(..) => false,
+            Query::Call(..) => !is_in_loop,
+            Query::LiteralProp(..) => false,
             _ => true,
         };
         let innermost = (0..self.stack.len()).rposition(is_stored);
         let from = innermost.map_or(0, |at| at + 1);
         if from == self.stack.len() {
+            return;
+        }
+        // Nothing checks the expression of a statement again.
+        if !is_in_loop && innermost.is_none() {
+            return;
+        }
+        // The rest of the call sees the type that its callee got.
+        if !is_in_loop
+            && let Some(at) = innermost
+            && matches!(self.stack[at], Query::Call(..) | Query::Expr(..))
+        {
             return;
         }
         self.taints += 1;
@@ -5990,7 +6085,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.in_progress[frame.class as usize] = frame.next_of_class;
         if frame.next_of_class != 0 {
             cold_path();
-            if !frame.marks.tainted() || frame.circular {
+            if (!frame.marks.tainted() || frame.circular) && !self.is_parameter_being_assigned(q) {
                 self.note_result(q);
             }
         }
@@ -6404,7 +6499,13 @@ impl<'p, 's> Checker<'p, 's> {
         // An event from the frame's own index up hasn't tainted a caller.
         let from = self.lowest_taint_since(frame.serial);
         let from = (from < self.frames.len()).then_some(from);
-        let is_behind_barrier = !flow && from.is_some_and(|from| self.is_behind_barrier(from));
+        let is_behind_barrier = match flow {
+            true => {
+                self.cycle_at >= frame.serial
+                    && scope.is_some_and(|depth| self.is_behind_barrier(depth))
+            }
+            false => from.is_some_and(|from| self.is_behind_barrier(from)),
+        };
         let scope = scope.map(|depth| match from {
             Some(from) if !flow => depth.max(from.saturating_sub(1)),
             _ => depth,
@@ -6446,6 +6547,27 @@ impl<'p, 's> Checker<'p, 's> {
                 },
             );
         }
+    }
+
+    /// Returns permission to store the result of the query that `leave` has just returned `Err` for, because it depends on
+    /// resolutions in progress. It's for a result that tsgo assigns anyway. `None` if a limit, a rejected query, a barrier or a
+    /// loop has changed the result.
+    #[cold]
+    #[inline(never)]
+    fn stored_in_cycle(&self) -> Option<Stored> {
+        let frame = self.left_frame.as_ref()?;
+        let since = |at: u64| at >= frame.serial;
+        if since(self.limit_at)
+            || since(self.rejected_at)
+            || since(self.any_signature_read_at)
+            || self.eager.len() > self.loop_values.len()
+            || frame.incomplete_flow
+            || self.is_in_flow_loop()
+        {
+            return None;
+        }
+        self.task.stop_writing_immediately();
+        Some(Stored::new())
     }
 
     /// Stores `raw`, the result of `q`, which was an early read of the type of a pattern that is a parameter
@@ -6561,6 +6683,28 @@ impl<'p, 's> Checker<'p, 's> {
         if entry.event_bits & 8 != 0 && self.stack.len() < entry.height as usize {
             return None;
         }
+        // `getResolvedSignature` has reset `resolutionStart` since, so the cycle isn't visible, and only the signature of a call
+        // and what `checkExpressionCached` returned are kept.
+        if entry.event_bits & 1 != 0
+            && entry.from != 0
+            && entry.from as usize <= self.resolution_start
+            && self.early_parameters.is_empty()
+            && matches!(q, Query::Expr(file, e)
+                if !matches!(self.hir(file)[e].kind, ExprKind::Call(_) | ExprKind::New(_))
+                    && !self.is_checked_by_check_expression_cached(file, e))
+        {
+            return None;
+        }
+        // `findResolutionCycleStartIndex` doesn't search below a resolution that has its result, and the rest is checked again.
+        if entry.event_bits & 1 != 0
+            && entry.from != 0
+            && matches!(q, Query::Expr(file, e) if !self.is_checked_by_check_expression_cached(file, e))
+            && self
+                .highest_frame_with_result()
+                .is_some_and(|at| at >= entry.from as usize)
+        {
+            return None;
+        }
         // What it reported may have been dropped with an argument that was checked as one candidate expects it.
         if entry.event_bits & 128 != 0
             && self.is_checking_in_flow_loop
@@ -6617,6 +6761,18 @@ impl<'p, 's> Checker<'p, 's> {
             self.note_any_signature();
         }
         Some(entry.raw)
+    }
+
+    /// True if `provisional` has a result for `q` that depends on a cycle through a query below a resolution that has its result.
+    /// `findResolutionCycleStartIndex` doesn't find that cycle.
+    #[cold]
+    #[inline(never)]
+    fn is_cycle_behind_result(&self, q: Query) -> bool {
+        self.provisional.get(&q).is_some_and(|entry| {
+            entry.event_bits & 1 != 0
+                && entry.from != 0
+                && (self.highest_frame_with_result()).is_some_and(|at| at >= entry.from as usize)
+        })
     }
 
     /// `provisional` for a caller that reads what tsgo assigned when the computation returned.

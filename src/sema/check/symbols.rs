@@ -392,6 +392,12 @@ impl<'p, 's> Checker<'p, 's> {
                     if self.is_deferred_to_assign_parameter_type(file, pat, ty));
             let stored_type = if is_unassigned {
                 ty
+            } else if table_flags.contains(SymFlags::ALIAS) {
+                // `getTypeOfAlias` assigns it regardless of what a nested call assigned.
+                let stored = self.cycle_result();
+                self.p.symbol_types.rewrite(&self.task, sym, ty, stored);
+                self.recent_symbol_types.forget(sym);
+                ty
             } else {
                 let stored = self.cycle_result();
                 self.p.symbol_types.insert(&self.task, sym, ty, stored)
@@ -412,7 +418,21 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 _ => {}
             }
-            return stored_type;
+            // The caller gets the same as below.
+            if flags.intersects(SymFlags::ACCESSOR) {
+                return stored_type;
+            }
+            if stored_type != ty {
+                self.note_unassigned_type();
+            }
+            // Its next request reports the cycle.
+            if is_unassigned
+                && self.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL
+                && let Some(&floor) = self.printing_floors.last()
+            {
+                self.mark_tainted_from(floor);
+            }
+            return ty;
         }
         // `getTypeOfAccessors`: `links.resolvedType` is assigned only if it's nil, and the caller
         // gets that value. `getTypeOfVariableOrParameterOrProperty` returns its own.
@@ -433,10 +453,22 @@ impl<'p, 's> Checker<'p, 's> {
             }
             Ok(stored) => {
                 if self.p.symbol_types.insert(&self.task, sym, ty, stored) != ty {
-                    self.note_unassigned_type();
+                    // So does `getTypeOfAlias`.
+                    if table_flags.contains(SymFlags::ALIAS) {
+                        self.p.symbol_types.rewrite(&self.task, sym, ty, stored);
+                        self.recent_symbol_types.forget(sym);
+                    } else {
+                        self.note_unassigned_type();
+                    }
                 }
             }
             Err(open) => {
+                if self.is_assigned_in_cycle(value_declaration, ty)
+                    && let Some(stored) = self.stored_in_cycle()
+                {
+                    self.p.symbol_types.insert(&self.task, sym, ty, stored);
+                    return ty;
+                }
                 self.cache_provisionally(Query::Symbol(sym), u64::from(ty.0), open);
                 let assigned = self.p.symbol_types.get(&self.task, &sym);
                 if assigned.is_some_and(|assigned| assigned != ty) {
@@ -2725,6 +2757,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let is_unassigned = self.is_unassigned_parameter_request(file, pat);
         let ty = self.type_of_pat_uncached(file, pat);
+        if !self.assigned_parameters.is_empty()
+            && let Some(frame) = self.frames.last()
+            && frame.marks.tainted()
+        {
+            cold_path();
+            let from = (frame.reported_from as usize).min(self.reported.len());
+            self.reported_in_cycle = (frame.serial, self.reported[from..].to_vec());
+        }
         let left = self.leave(query);
         if self.left_a_cycle {
             let ty = circularity_error_type(self.type_annotation_of_pat(file, pat));
@@ -2738,17 +2778,17 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 self.note_circular_before_parameter_symbol(file, pat);
                 let stored = self.cycle_result();
-                // Overwrites the value of an inner evaluation above a `resolution_start` barrier,
-                // if one was stored.
                 self.p
                     .pat_types
-                    .rewrite(&self.task, (file, pat), (ty, true), stored);
+                    .insert(&self.task, (file, pat), (ty, true), stored);
             }
             if self.is_resolution(query) {
                 self.report_circularity_error_of_pat(query, file, pat);
             }
             return ty;
         }
+        let is_unassigned = is_unassigned
+            || !self.assigned_parameters.is_empty() && self.is_parameter_being_assigned(query);
         // `getTypeOfVariableOrParameterOrProperty`: `links.resolvedType` is assigned only if it's nil, and the caller
         // gets `t`.
         match left {
@@ -2763,9 +2803,39 @@ impl<'p, 's> Checker<'p, 's> {
                     .pat_types
                     .insert(&self.task, (file, pat), (ty, false), stored);
             }
-            Err(open) => self.cache_provisionally(query, u64::from(ty.0), open),
+            Err(open) => {
+                if self.assigned_parameters.is_empty()
+                    || !self.assign_parameter_type_in_cycle(file, pat, query, ty)
+                {
+                    self.cache_provisionally(query, u64::from(ty.0), open);
+                }
+            }
         }
         ty
+    }
+
+    /// `assignParameterType` assigns `ty` whatever is in progress. Returns false if that isn't the caller, or the type can't be
+    /// stored.
+    #[cold]
+    #[inline(never)]
+    fn assign_parameter_type_in_cycle(
+        &mut self,
+        file: FileId,
+        pat: PatId,
+        query: Query,
+        ty: TypeId,
+    ) -> bool {
+        if self.assigned_parameters.last() != Some(&self.stack.len()) || ty == TypeId::UNRESOLVED {
+            return false;
+        }
+        let Some(stored) = self.stored_in_cycle() else {
+            return false;
+        };
+        self.log_reported_in_cycle(query);
+        self.p
+            .pat_types
+            .insert(&self.task, (file, pat), (ty, false), stored);
+        true
     }
 
     /// The function whose `this` parameter has the name `pat`.
@@ -3292,8 +3362,9 @@ impl<'p, 's> Checker<'p, 's> {
                     && hir[p].default.is_some()
                     && hir[bound.param_fn[p.idx()]].kind != FnKind::Setter
                     && (is_rest
-                        || self.is_in_flight(Query::Pat(file, parent))
-                        || self.is_in_flight(Query::ParameterSymbol(file, parent)))
+                        || (self.is_in_flight(Query::Pat(file, parent))
+                            || self.is_in_flight(Query::ParameterSymbol(file, parent)))
+                            && !self.is_circular_parameter(file, parent))
                     && {
                         let func = bound.param_fn[p.idx()];
                         let index = (p.0 - hir[func].params.start) as usize;
@@ -3994,8 +4065,14 @@ impl<'p, 's> Checker<'p, 's> {
             && !matches!(self.hir(file)[func].kind, FnKind::Getter | FnKind::Setter)
     }
 
+    /// True if `reportCircularityError` has assigned the type of the parameter whose name is `pat`.
+    pub(super) fn is_circular_parameter(&self, file: FileId, pat: PatId) -> bool {
+        let known = (self.p.pat_types).get(&self.task, &(file, pat));
+        known.is_some_and(|(_, is_circular)| is_circular)
+    }
+
     /// `links.resolvedType != nil` for the symbol of `p`, which `is_resolved_on_request`.
-    fn is_parameter_symbol_resolved(&self, file: FileId, p: ParamId) -> bool {
+    pub(super) fn is_parameter_symbol_resolved(&self, file: FileId, p: ParamId) -> bool {
         if self.parameter_symbol_taken_as_unresolved == Some((file, p)) {
             return false;
         }
@@ -4668,8 +4745,7 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = self.return_type_of_fn_uncached(file, func, CheckMode::empty());
         let left = self.leave(Query::Return(file, func));
         if self.left_a_cycle {
-            self.store_circular_return_type(file, func);
-            return TypeId::ANY;
+            return self.store_circular_return_type(file, func);
         }
         // `getReturnTypeOfSignature`: `sig.resolvedReturnType` is assigned only if it's nil, and
         // the caller gets that value.
@@ -4682,20 +4758,55 @@ impl<'p, 's> Checker<'p, 's> {
                     .fn_return_types
                     .insert(&self.task, (file, func), (ty, false), stored);
             }
-            Err(open) => self.cache_provisionally(Query::Return(file, func), u64::from(ty.0), open),
+            Err(open) => {
+                self.note_return_type_assigned_within(file, func, ty);
+                self.cache_provisionally(Query::Return(file, func), u64::from(ty.0), open);
+            }
         }
         ty
     }
 
+    /// True if `links.resolvedType` of the element of a pattern is assigned `ty`, which depends on queries in progress.
     #[cold]
-    pub(super) fn store_circular_return_type(&mut self, file: FileId, func: FnId) {
+    #[inline(never)]
+    fn is_assigned_in_cycle(&self, declaration: Option<(FileId, Decl)>, ty: TypeId) -> bool {
+        let Some((file, Decl::Var(pat) | Decl::Param(pat))) = declaration else {
+            return false;
+        };
+        ty != TypeId::UNRESOLVED
+            && matches!(
+                self.bound(file).pat_parent[pat.idx()],
+                PatParent::Prop(..) | PatParent::Elem(..)
+            )
+    }
+
+    /// Call when a resolution of the return type of `func` ends that depends on queries in progress. If another one encloses it,
+    /// the type that it has assigned is the one that stays.
+    #[cold]
+    #[inline(never)]
+    fn note_return_type_assigned_within(&mut self, file: FileId, func: FnId, ty: TypeId) {
+        if ty != TypeId::UNRESOLVED
+            && self.is_in_flight(Query::Return(file, func))
+            && self.stored_in_cycle().is_some()
+        {
+            (self.return_types_assigned_within)
+                .entry((file, func))
+                .or_insert(ty);
+        }
+    }
+
+    #[cold]
+    pub(super) fn store_circular_return_type(&mut self, file: FileId, func: FnId) -> TypeId {
         let stored = self.cycle_result();
+        // `sig.resolvedReturnType` is assigned only if it's nil.
+        let assigned = self.return_types_assigned_within.remove(&(file, func));
+        let ty = assigned.unwrap_or(TypeId::ANY);
         // Overwrites the value of an inner evaluation above a `resolution_start` barrier, if one was stored.
-        let any = (TypeId::ANY, true);
         self.p
             .fn_return_types
-            .rewrite(&self.task, (file, func), any, stored);
+            .rewrite(&self.task, (file, func), (ty, true), stored);
         self.report_circular_return_type(Some(Query::Return(file, func)), file, func);
+        ty
     }
 
     /// True if running `checkExpression` on `node` again would have a different result or effect

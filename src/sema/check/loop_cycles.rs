@@ -18,7 +18,10 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn is_cycle_of_initializers(&self, i: usize) -> bool {
         // An annotation is resolved where it's requested, while the loop is in progress, and `typeof x` checks
         // `x` uncached. So a cycle through an annotation that closes at a type resolution also occurs in tsgo.
-        let closes_at_resolution = self.is_resolution(self.stack[i]);
+        // It checks an expression in progress again, up to the first resolution. No loop may be in progress before that one.
+        let first_resolution = self.first_resolution_from(i);
+        let closes_at_resolution =
+            !(self.loop_values.iter()).any(|&from| i < from && from <= first_resolution);
         self.stack[i..].iter().all(|&q| match q {
             Query::Expr(..)
             | Query::LiteralProp(..)
@@ -56,7 +59,13 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     PatParent::Param(p) => match hir[p].ty.is_some() {
                         true => closes_at_resolution,
-                        false => hir[p].default.is_some(),
+                        false => {
+                            hir[p].default.is_some()
+                                || !matches!(
+                                    hir[hir[p].pat].kind,
+                                    crate::hir::PatKind::Ident(_) | crate::hir::PatKind::Missing
+                                )
+                        }
                     },
                     _ => false,
                 }
@@ -73,6 +82,8 @@ impl<'p, 's> Checker<'p, 's> {
                             | TypeNodeKind::Union(_)
                     )
             }
+            // `getConditionalTypeInstantiation`
+            Query::Cond(..) => closes_at_resolution,
             // `getDeclaredTypeOfTypeAlias`
             Query::Declared(sym) => {
                 closes_at_resolution && self.files().flags(sym).contains(SymFlags::TYPE_ALIAS)

@@ -413,6 +413,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `links.resolvedSignature = result`. The first value wins, and is returned: "it's possible
     /// that this inner resolution sets the resolvedSignature first. In such a case we ignore the
     /// local result and reuse the correct one that was cached."
+    #[inline(always)]
     fn cache_call(
         &mut self,
         file: FileId,
@@ -517,7 +518,30 @@ impl<'p, 's> Checker<'p, 's> {
     fn forget_signature_resolved_within(&mut self, file: FileId, call: ExprId) {
         if !self.signatures_resolved_within.is_empty() {
             self.signatures_resolved_within.remove(&(file, call));
+            self.signatures_assigned_within.remove(&(file, call));
         }
+    }
+
+    /// `links.resolvedSignature` of a call in progress that a nested resolution of it has assigned. Every request from then on
+    /// gets that. `None` if there's none.
+    #[cold]
+    #[inline(never)]
+    fn signature_resolved_within(&mut self, file: FileId, call: ExprId) -> Option<ResolvedCall> {
+        let known = *self.signatures_assigned_within.get(&(file, call))?;
+        let is_assigned = match known.sig {
+            Some(_) => known.ret != TypeId::SILENT_NEVER,
+            None => !matches!(known.ret, TypeId::SILENT_NEVER | TypeId::UNRESOLVED),
+        };
+        if !is_assigned {
+            return None;
+        }
+        self.position_in_progress(Query::Call(file, call), 0)?;
+        self.task.stop_writing_immediately();
+        if known.sig.is_none() {
+            return Some(known);
+        }
+        let ret = TypeId::UNRESOLVED;
+        Some(self.with_return_type(ResolvedCall { ret, ..known }))
     }
 
     pub fn resolved_signature(&mut self, file: FileId, call: ExprId) -> ResolvedCall {
@@ -529,14 +553,31 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return resolved;
         }
-        if let Some(known) = self.cached_resolved_signature(file, call) {
-            return known;
+        if let Some(sig) = self.p.calls.get(&self.task, &(file, call)) {
+            let key = (file, call);
+            let Some(ret) = self.p.call_return_types.get(&self.task, &key) else {
+                cold_path();
+                // The signature was assigned in a cycle.
+                let ret = TypeId::UNRESOLVED;
+                return self.with_return_type(ResolvedCall { sig, ret });
+            };
+            return ResolvedCall { sig, ret };
         }
         if let Some(at) = self.find_resolved_meanwhile(file, call) {
             return self.resolved_meanwhile[at].resolved;
         }
+        if !self.signatures_resolved_within.is_empty()
+            && let Some(known) = self.signature_resolved_within(file, call)
+        {
+            return known;
+        }
         if let Some(raw) = self.provisional(Query::Call(file, call)) {
-            return crate::table::Packed::unpack(raw);
+            let known: ResolvedCall = crate::table::Packed::unpack(raw);
+            if known.sig.is_some() && self.is_cycle_behind_result(Query::Call(file, call)) {
+                let ret = TypeId::UNRESOLVED;
+                return self.with_return_type(ResolvedCall { ret, ..known });
+            }
+            return known;
         }
         if self.prepare_query_for_expr(file, call)
             && let Some(known) = self.cached_resolved_signature(file, call)
@@ -586,48 +627,35 @@ impl<'p, 's> Checker<'p, 's> {
         if let Err(open) = left
             && !is_in_progress
         {
+            let is_first =
+                assigned_within.is_none() || reported.as_ref().is_some_and(|it| !it.is_empty());
+            let assigned = self.assign_call_in_cycle(file, call, resolved, is_first, &reported);
             let raw = crate::table::Packed::pack(resolved);
             self.cache_provisionally(Query::Call(file, call), raw, open);
+            if let Some(assigned) = assigned {
+                return assigned;
+            }
         }
         let is_tainted_by_patterns_only = !self.contextual_binding_patterns.is_empty()
             && self.taints == self.taints_before_patterns;
         let stored = (left.ok()).or_else(|| is_tainted_by_patterns_only.then(Stored::new));
-        // A call that's requested while it's being resolved is resolved again, and `resolveCall`
-        // reports its errors in the state at that time.
+        if stored.is_none()
+            && !is_in_progress
+            && self.rejected_at < serial
+            && let Some(reported) = &reported
+        {
+            self.store_errors_of_call_in_loop(file, call, reported);
+        }
         if is_in_progress {
-            if let Some(reported) = reported
-                && self.rejected_at < serial
-            {
-                let all = &mut self.errors_of_nested_resolutions;
-                match all.iter_mut().find(|r| r.0 == file && r.1 == call) {
-                    Some((.., known)) => {
-                        for diagnostic in reported {
-                            if !known.contains(&diagnostic) {
-                                known.push(diagnostic);
-                            }
-                        }
-                    }
-                    None => all.push((file, call, reported)),
-                }
-            }
-            // The enclosing resolution takes the result from `Program::calls` or, if it depends on
-            // a frame in progress, from `signatures_resolved_within`. It doesn't take a result that
-            // was cut short by a rejected query.
-            if let Ok(stored) = left
-                && !self.is_in_flow_loop()
-            {
-                return self.cache_call(file, call, resolved, stored);
-            }
-            if left.is_err()
-                && assigned_within.is_none()
-                && self.rejected_at < serial
-                && !self.is_in_flow_loop()
-            {
-                (self.signatures_resolved_within)
-                    .entry((file, call))
-                    .or_insert(resolved);
-            }
-        } else if let Some(stored) = stored
+            return self.keep_nested_resolution(
+                file,
+                call,
+                resolved,
+                (left, assigned_within, serial),
+                reported,
+            );
+        }
+        if let Some(stored) = stored
             && !self.is_in_flow_loop()
         {
             // A task that sees the call resolved also sees this, because one commit publishes both.
@@ -646,6 +674,152 @@ impl<'p, 's> Checker<'p, 's> {
             self.reported.extend(reported);
         }
         resolved
+    }
+
+    /// Call where a resolution of `call` ends that another one encloses. A call that's requested while it's being resolved is
+    /// resolved again, and `resolveCall` reports its errors in the state at that time.
+    #[cold]
+    #[inline(never)]
+    fn keep_nested_resolution(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        resolved: ResolvedCall,
+        (left, assigned_within, serial): (Result<Stored, Open>, Option<ResolvedCall>, u64),
+        reported: Option<Vec<super::sink::Reported>>,
+    ) -> ResolvedCall {
+        if let Some(reported) = reported
+            && self.rejected_at < serial
+        {
+            let all = &mut self.errors_of_nested_resolutions;
+            match all.iter_mut().find(|r| r.0 == file && r.1 == call) {
+                Some((.., known)) => {
+                    for diagnostic in reported {
+                        if !known.contains(&diagnostic) {
+                            known.push(diagnostic);
+                        }
+                    }
+                }
+                None => all.push((file, call, reported)),
+            }
+        }
+        // The enclosing resolution takes the result from `Program::calls` or, if it depends on
+        // a frame in progress, from `signatures_resolved_within`. It doesn't take a result that
+        // was cut short by a rejected query.
+        if let Ok(stored) = left
+            && !self.is_in_flow_loop()
+        {
+            return self.cache_call(file, call, resolved, stored);
+        }
+        if left.is_err()
+            && self.rejected_at < serial
+            && !self.is_in_flow_loop()
+            && self.eager.len() <= self.loop_values.len()
+        {
+            (self.signatures_assigned_within)
+                .entry((file, call))
+                .or_insert(resolved);
+        }
+        let is_cut = resolved.sig.is_none()
+            && resolved.ret == TypeId::UNRESOLVED
+            && self.eager.len() > self.loop_values.len();
+        if left.is_err()
+            && !is_cut
+            && assigned_within.is_none()
+            && self.rejected_at < serial
+            && !self.is_in_flow_loop()
+        {
+            (self.signatures_resolved_within)
+                .entry((file, call))
+                .or_insert(resolved);
+        }
+        resolved
+    }
+
+    /// In a loop the signature of a call isn't stored, but the errors of one in a cycle are reported.
+    #[cold]
+    #[inline(never)]
+    fn store_errors_of_call_in_loop(
+        &self,
+        file: FileId,
+        call: ExprId,
+        reported: &[super::sink::Reported],
+    ) {
+        let key = (file, call);
+        let all = &self.p.diagnostics_of_re_resolved_calls;
+        if !reported.is_empty()
+            && self.eager.len() <= self.loop_values.len()
+            && self.is_in_flow_loop()
+            && all.get_ref(&self.task, &key).is_none()
+        {
+            all.insert_ref(&self.task, key, reported.to_vec(), Stored::new());
+        }
+    }
+
+    /// `cache_call`, for a call that `leave` has returned `Err` for. `links.resolvedSignature` is assigned in a cycle as well. The
+    /// return type isn't part of it.
+    #[cold]
+    #[inline(never)]
+    fn assign_call_in_cycle(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        resolved: ResolvedCall,
+        is_first: bool,
+        reported: &Option<Vec<super::sink::Reported>>,
+    ) -> Option<ResolvedCall> {
+        if self.is_in_flow_loop() {
+            return None;
+        }
+        let has_failed = reported.as_ref().is_some_and(|it| !it.is_empty());
+        let is_assigned = match resolved.sig {
+            Some(_) => {
+                resolved.ret != TypeId::SILENT_NEVER
+                    && (is_first || !self.has_context_sensitive_argument_within(file, call))
+                    && (has_failed || !self.has_context_sensitive_argument(file, call))
+            }
+            None => !matches!(resolved.ret, TypeId::SILENT_NEVER | TypeId::UNRESOLVED),
+        };
+        if !is_assigned {
+            return None;
+        }
+        let stored = self.stored_in_cycle()?;
+        let key = (file, call);
+        if let Some(reported) = reported {
+            (self.p.call_diagnostics).insert_ref(&self.task, key, reported.clone(), stored);
+        }
+        let sig = (self.p.calls).insert(&self.task, key, resolved.sig, stored);
+        if sig.is_none() {
+            (self.p.call_return_types).insert(&self.task, key, resolved.ret, stored);
+        }
+        Some(ResolvedCall { sig, ..resolved })
+    }
+
+    /// What `assignContextualParameterTypes` assigns in a cycle isn't stored, so the next resolution of such a call assigns it
+    /// again, unless it has failed.
+    #[cold]
+    fn has_context_sensitive_argument(&self, file: FileId, call: ExprId) -> bool {
+        let hir = self.hir(file);
+        match hir[call].kind {
+            ExprKind::Call(c) | ExprKind::New(c) => hir
+                .ids(hir[c].args)
+                .any(|a| self.is_context_sensitive(file, a)),
+            _ => true,
+        }
+    }
+
+    /// The same for the calls among the arguments.
+    #[cold]
+    fn has_context_sensitive_argument_within(&self, file: FileId, call: ExprId) -> bool {
+        let hir = self.hir(file);
+        match hir[call].kind {
+            ExprKind::Call(c) | ExprKind::New(c) => hir.ids(hir[c].args).any(|a| {
+                self.is_context_sensitive(file, a)
+                    || matches!(hir[a].kind, ExprKind::Call(_) | ExprKind::New(_))
+                        && self.has_context_sensitive_argument_within(file, a)
+            }),
+            _ => true,
+        }
     }
 
     fn store_errors_of_nested_resolutions(&mut self, file: FileId, call: ExprId) {
@@ -901,7 +1075,8 @@ impl<'p, 's> Checker<'p, 's> {
         if !is_open
             && spread.is_none()
             && !rest.is_some_and(|p| self.is_tuple(p.ty))
-            && !(params.iter()).any(|p| p.is_named_by_pattern() || p.ty == TypeId::UNRESOLVED)
+            && !(params.iter())
+                .any(|p| p.is_named_by_pattern() || p.ty == TypeId::UNRESOLVED && !p.optional)
         {
             if actual > params.len() {
                 return rest.is_some();
@@ -912,8 +1087,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let count = self.parameter_count(params);
+        let is_known = self.known_min_argument_count(sig).is_some();
         let least = self.min_argument_count_for(Some(sig), params);
-        if is_open {
+        if is_open && !is_known {
             // `getParameterCount`, then `getMinArgumentCount`: from the last required parameter
             // down to one that doesn't accept `void`.
             let required = &params[..Self::min_args(params)];
@@ -3029,6 +3205,9 @@ impl<'p, 's> Checker<'p, 's> {
         let defers = self.is_call_of_generic_function_returning_function(file, e);
         self.resolution_start = resolution_start;
         self.settle_reported_without_entry();
+        if !is_in_progress {
+            self.store_errors_of_nested_resolutions(file, e);
+        }
         let _ = self.leave(Query::Call(file, e));
         defers
     }
@@ -3597,7 +3776,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             // `getTypeAtPosition`: where there's no parameter the contextual type is `any`.
             _ => self
-                .param_type_asked_at(sig, &params, index)
+                .contextual_param_type_at(sig, &params, index)
                 .unwrap_or(TypeId::ANY),
         };
         Some(param)

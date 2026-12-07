@@ -4664,8 +4664,14 @@ impl<'p, 's> Checker<'p, 's> {
             }
             for (i, p) in f.params.iter().enumerate() {
                 self.assigned_parameters.push(self.stack.len());
+                if contextual_signature.is_none() {
+                    self.assigned_from_declarations.push(self.stack.len());
+                }
                 self.type_of_param(file, p);
                 self.assigned_parameters.pop();
+                if contextual_signature.is_none() {
+                    self.assigned_from_declarations.pop();
+                }
                 self.context_checking.checks[checking].assigned_parameter_count = i + 1;
                 // `assignContextualParameterTypes` skips an annotated parameter.
                 if contextual_signature.is_none() || hir[p].ty.is_none() {

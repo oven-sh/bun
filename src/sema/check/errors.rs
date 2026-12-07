@@ -3112,9 +3112,10 @@ impl Checker<'_, '_> {
             let pos = at.1;
             self.note_look_for_suggestion(file, pos, scope, name, meaning);
         }
-        let Some((suggestion, leads_to_export)) =
-            spelling_suggestion_in_scope(self, location, name, meaning)
-        else {
+        self.resolving_aliases_in_reach.push(self.stack.len());
+        let suggested = spelling_suggestion_in_scope(self, location, name, meaning);
+        self.resolving_aliases_in_reach.pop();
+        let Some((suggestion, leads_to_export)) = suggested else {
             return self.new_diagnostic(at, name_not_found_message, &[declaration_name]);
         };
         let (suggestion, declared) = match suggestion {

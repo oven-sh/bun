@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isMacOS, tempDir } from "harness";
 import { once } from "node:events";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
@@ -31,7 +31,7 @@ const fixtureTimeout = slow ? 60_000 : 20_000;
 
 // The fixture reproduces #18485 two ways. Ten rounds read the body, close the
 // client, wait for the server to see the close, then write. Then the report's
-// load pattern: REQUESTS POSTs, 100 in flight, each aborted after 1 to 6 ms.
+// load pattern: REQUESTS POSTs, 100 at a time, each aborted after 1 to 6 ms.
 // bun 1.2.6 (8ebd5d53d, before the fix) crashes on the first round every time,
 // and the load alone crashes it around request 300 at both counts below.
 // Every request is a new connection, so a much bigger burst can exhaust the
@@ -53,7 +53,7 @@ test.concurrent(
           responded: expect.any(Number),
           aborted: expect.any(Number),
           // Errors other than AbortError, counted by name.
-          failed: isWindows ? expect.any(Object) : {},
+          failed: {},
         },
       },
       stderr: "",
@@ -61,13 +61,10 @@ test.concurrent(
     });
     // `handled` isn't asserted: on a slow machine every abort can land before
     // the server accepts the connection.
-    // Windows refuses a connection while the accept backlog is full, which a loaded machine reaches.
-    const { tally } = result as { tally: { responded: number; aborted: number; failed: Record<string, number> } };
-    const { ECONNREFUSED: refused = 0, ...failed } = tally.failed;
-    expect({ settled: tally.responded + tally.aborted + refused, aborted: tally.aborted > 0, failed }).toEqual({
+    const { tally } = result as { tally: { responded: number; aborted: number } };
+    expect({ settled: tally.responded + tally.aborted, aborted: tally.aborted > 0 }).toEqual({
       settled: requests,
       aborted: true,
-      failed: {},
     });
   },
   fixtureTimeout,

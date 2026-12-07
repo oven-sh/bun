@@ -205,32 +205,6 @@ export function parseAnnotations(content: string): AnnotationResult {
       continue;
     }
 
-    // CMake error format
-    // e.g. CMake Error at /path/to/thing.cmake:123 (message): ...
-    const cmakeMessage = line.match(/CMake (Error|Warning|Deprecation Warning) at (.*):(\d+)/i);
-    if (cmakeMessage) {
-      let [, level, filename, line] = cmakeMessage;
-
-      const { match: callStackMatch } = readUntil(/Call Stack \(most recent call first\)/i);
-      if (callStackMatch) {
-        const { match: callFrameMatch } = readUntil(/(CMakeLists\.txt|[^\s]+\.cmake):(\d+)/i, 5);
-        if (callFrameMatch) {
-          const [, frame, location] = callFrameMatch;
-          filename = frame;
-          line = location;
-        }
-      }
-
-      const annotation = parseAnnotation({
-        source: "cmake",
-        level,
-        filename,
-        line,
-        content: bufferedLines,
-      });
-      annotations.push(annotation);
-    }
-
     // rustc / cargo error
     // e.g. error[E0308]: mismatched types
     //        --> src/http/lib.rs:553:5

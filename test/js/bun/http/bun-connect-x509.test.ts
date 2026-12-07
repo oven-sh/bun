@@ -5,7 +5,7 @@ describe("bun.connect", () => {
   test("should have peer x509 certificate", async () => {
     const defer = Promise.withResolvers();
     using listener = Bun.listen({
-      hostname: "localhost",
+      hostname: "127.0.0.1",
       port: 0,
       tls: harness.tls,
       socket: { data() {} },
@@ -33,7 +33,7 @@ describe("bun.connect", () => {
   test("should have peer x509 certificate on an unauthorized connection kept via rejectUnauthorized: false", async () => {
     const defer = Promise.withResolvers<Socket>();
     using listener = await Bun.listen({
-      hostname: "localhost",
+      hostname: "127.0.0.1",
       port: 0,
       tls: harness.tls,
       socket: {
@@ -69,7 +69,7 @@ describe("bun.connect", () => {
   test("should have x509 certificate", async () => {
     const defer = Promise.withResolvers<Socket>();
     const listener = await Bun.listen({
-      hostname: "localhost",
+      hostname: "127.0.0.1",
       port: 0,
       tls: harness.tls,
       socket: {

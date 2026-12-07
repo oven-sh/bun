@@ -6,6 +6,7 @@ const {
   validateInteger,
   validateBoolean,
   validateObject,
+  validateOneOf,
   validateAbortSignal,
   validateEncoding,
 } = require("internal/validators");
@@ -38,7 +39,10 @@ const kIterDefaultChunkSize = 131072;
 
 let Interface: $BunModules["node:readline"]["Interface"] | undefined; // lazy value for require("node:readline").Interface.
 
-function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { ignore?: unknown } = {}) {
+function watch(
+  filename: string | Buffer | URL,
+  options: $Node.WatchOptions & { ignore?: unknown; maxQueue?: number; overflow?: "ignore" | "error" } = {},
+) {
   type Event = {
     __proto__?: null;
     eventType: string;
@@ -58,7 +62,11 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
   if (typeof options === "string") {
     options = { encoding: options };
   }
-  const queue = $createFIFO() as InstanceType<typeof import("internal/fifo").default<Event>>;
+  let queue = $createFIFO() as InstanceType<typeof import("internal/fifo").default<Event>>;
+  // The defaults and the checks of Node.js: lib/internal/fs/watchers.js, `watch`.
+  const { maxQueue = 2048, overflow = "ignore" } = options || {};
+  validateInteger(maxQueue, "options.maxQueue");
+  validateOneOf(overflow, "options.overflow", ["ignore", "error"]);
   const ignoreMatcher = require("internal/fs/watch").createIgnoreMatcher(options?.ignore);
   const signal = options?.signal;
   validateAbortSignal(signal, "options.signal");
@@ -90,8 +98,17 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
   }
 
   const watcher = fs.watch(filename, options || {}, (eventType, filename) => {
-    if (eventType !== "close" && eventType !== "error" && filename != null && ignoreMatcher?.(filename)) {
-      return;
+    if (eventType !== "close" && eventType !== "error") {
+      if (filename != null && ignoreMatcher?.(filename)) return;
+      if (queue.size() >= maxQueue) {
+        if (overflow !== "error") {
+          process.emitWarning("fs.watch maxQueue exceeded");
+          return;
+        }
+        queue = $createFIFO();
+        eventType = "error";
+        filename = $ERR_FS_WATCH_QUEUE_OVERFLOW(maxQueue);
+      }
     }
     queue.push({ __proto__: null, eventType, filename });
     if (nextEventResolve) {

@@ -2019,6 +2019,104 @@ describe("fs.promises.watch", () => {
     expect(() => String(event)).toThrow(TypeError);
     expect(Object.keys(event!).sort()).toEqual(["eventType", "filename"]);
   });
+
+  // The expected values are what Node.js v26.3.0 gives.
+  describe("maxQueue and overflow", () => {
+    test.each([
+      [{ maxQueue: "silly" }, "ERR_INVALID_ARG_TYPE"],
+      [{ maxQueue: 1.5 }, "ERR_OUT_OF_RANGE"],
+      [{ maxQueue: null }, "ERR_INVALID_ARG_TYPE"],
+      [{ overflow: null }, "ERR_INVALID_ARG_VALUE"],
+      [{ overflow: "barf" }, "ERR_INVALID_ARG_VALUE"],
+    ])("rejects %p", async (options, code) => {
+      using dir = tempDir("fs-promises-watch-options", {});
+      const iterate = async () => {
+        for await (const _ of fs.promises.watch(String(dir), options as any)) break;
+      };
+      await expect(iterate()).rejects.toMatchObject({ code });
+    });
+
+    // The `ignore` function sees every event, also one that the queue has no room for.
+    const untilSeen = `
+      let seen = 0;
+      const ignore = () => (seen++, false);
+      async function untilSeen(count) {
+        while (seen < count) await new Promise(resolve => setImmediate(resolve));
+      }
+    `;
+
+    test("overflow: 'error' rejects next() with ERR_FS_WATCH_QUEUE_OVERFLOW and ends the iterator", async () => {
+      using dir = tempDir("fs-promises-watch-overflow-error", {});
+      const p = (name: string) => path.join(String(dir), name);
+      let seen = 0;
+      const ignore = () => (seen++, false);
+      const iterator = fs.promises
+        .watch(p(""), { maxQueue: 16, overflow: "error", ignore } as any)
+        [Symbol.asyncIterator]();
+      try {
+        // Takes the first event. After it nothing reads: the queue has room for 16, and one more is too many.
+        const first = iterator.next();
+        let made = 0;
+        const interval = repeat(() => {
+          for (let i = 0; i < 8; i++) fs.mkdirSync(p(`d${made++}`));
+        });
+        expect((await first).done).toBe(false);
+        while (seen < 1 + 16 + 1) await new Promise(resolve => setImmediate(resolve));
+        clearInterval(interval);
+
+        await expect(iterator.next()).rejects.toMatchObject({
+          name: "Error",
+          code: "ERR_FS_WATCH_QUEUE_OVERFLOW",
+          message: "fs.watch() queued more than 16 events",
+        });
+        expect(await iterator.next()).toEqual({ value: undefined, done: true });
+      } finally {
+        await iterator.return?.();
+      }
+    });
+
+    // Linux only: it needs exactly one event for each mkdir.
+    test.skipIf(!isLinux)("by default the queue keeps 2048 unread events and warns for each later one", async () => {
+      using dir = tempDir("fs-promises-watch-max-queue", {
+        "watched": {},
+        "fixture.mjs": /* js */ `
+          import { watch } from "node:fs/promises";
+          import { mkdirSync } from "node:fs";
+          ${untilSeen}
+          let warnings = 0;
+          process.on("warning", warning => warning.message === "fs.watch maxQueue exceeded" && warnings++);
+
+          const iterator = watch("watched", { ignore })[Symbol.asyncIterator]();
+          // The first next() takes d0. After it nothing reads: the queue keeps d1 to d2048.
+          const names = [];
+          const first = iterator.next().then(result => names.push(result.value.filename));
+          const made = 1 + 2048 + 50;
+          for (let i = 0; i < made; i++) mkdirSync("watched/d" + i);
+          await untilSeen(made);
+          await first;
+          for (let i = 0; i < 2048; i++) names.push((await iterator.next()).value.filename);
+
+          // The queue has room again.
+          mkdirSync("watched/last");
+          names.push((await iterator.next()).value.filename);
+          const inOrder = names.slice(0, 2049).every((name, i) => name === "d" + i);
+          console.log(JSON.stringify({ read: names.length, inOrder, last: names.at(-1), warnings }));
+          process.exit(0);
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "fixture.mjs"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain("fs.watch maxQueue exceeded");
+      expect(JSON.parse(stdout)).toEqual({ read: 2050, inOrder: true, last: "last", warnings: 50 });
+      expect(exitCode).toBe(0);
+    });
+  });
 });
 
 describe("immediately closing", () => {

@@ -372,5 +372,6 @@ const errors: ErrorCodeMapping = [
   ["ERR_ZIP_UNSUPPORTED_FEATURE", Error],
   ["ERR_ZIP_INVALID_PASSWORD", Error],
   ["ERR_ZIP_MISSING_PASSWORD", Error],
+  ["ERR_FS_WATCH_QUEUE_OVERFLOW", Error],
 ];
 export default errors;

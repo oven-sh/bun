@@ -1643,6 +1643,24 @@ impl<'p, 's> Checker<'p, 's> {
         Some(result)
     }
 
+    /// `with_inference_context`, where `f` may resolve types that ask for the contextual type of a node under this context.
+    /// They see what it has inferred before `f`.
+    pub(super) fn with_visible_inference_context<R>(
+        &mut self,
+        level: usize,
+        f: impl FnOnce(&mut Self, &mut Inference) -> R,
+    ) -> Option<R> {
+        let mut context = self.take_inference_context(level)?;
+        if let Some(visible) = &mut self.inference_contexts[level].context {
+            let return_context = visible.return_context.take();
+            **visible = (*context).clone();
+            visible.return_context = return_context;
+        }
+        let result = f(self, &mut context);
+        self.put_back_inference_context(level, context);
+        Some(result)
+    }
+
     fn take_inference_context(&mut self, level: usize) -> Option<Box<Inference>> {
         self.inference_contexts[level].context.as_ref()?;
         let mut placeholder = self.spare_inference();

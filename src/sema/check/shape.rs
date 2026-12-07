@@ -5549,6 +5549,35 @@ impl<'p, 's> Checker<'p, 's> {
         (part, union, queried_type, members)
     }
 
+    /// The constituents of the intersection `whole`, each with the type that's `this` in its members. A type variable
+    /// whose constraint is an intersection with a tuple is replaced by the constituents of that intersection. `this` in
+    /// their members is the type variable, which the members of the constraint itself can't express, because a tuple has
+    /// no slot for it.
+    fn constituents_with_this(
+        &mut self,
+        whole: TypeId,
+        parts: &[TypeId],
+    ) -> SmallVec<[(TypeId, TypeId); 8]> {
+        let mut constituents = SmallVec::new();
+        for &part in parts {
+            if self.is_deferred(part) {
+                let apparent = self.apparent_type(part);
+                if let TypeData::Intersection(members) = self.data(apparent)
+                    && self.has_tuple(members)
+                {
+                    constituents.extend(members.iter().map(|&member| (part, member)));
+                    continue;
+                }
+            }
+            constituents.push((whole, part));
+        }
+        constituents
+    }
+
+    fn has_tuple(&self, types: &[TypeId]) -> bool {
+        types.iter().any(|&ty| self.is_tuple(ty))
+    }
+
     /// `resolveIntersectionTypeMembers`
     fn resolve_intersection_type_members(&mut self, whole: TypeId, parts: &[TypeId]) -> Shape<'s> {
         let mut shape = Shape::new_in(self.arena);
@@ -5635,9 +5664,9 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> (Shape<'s>, Option<Constituents<'p>>) {
         let mut properties = IntersectionBuilder::new_in(self.arena);
         let mut waiting = may_wait.then(Constituents::new);
-        for &constituent in parts {
+        for (this_argument, constituent) in self.constituents_with_this(whole, parts) {
             let (part, union, queried_type, Some(members)) =
-                self.members_of_constituent(whole, constituent)
+                self.members_of_constituent(this_argument, constituent)
             else {
                 continue;
             };
@@ -7811,7 +7840,7 @@ impl<'p, 's> Checker<'p, 's> {
                     return apparent;
                 }
                 return self
-                    .apparent_type_with_tuple_constraints(members, original_type)
+                    .apparent_type_with_tuple_constraints(members, apparent, original_type)
                     .unwrap_or(apparent);
             }
             TypeData::Intrinsic(Intrinsic::String)
@@ -7844,23 +7873,37 @@ impl<'p, 's> Checker<'p, 's> {
         self.plain_global_ref(wrapper)
     }
 
-    /// The apparent type of an intersection of `members`, some of which are type variables constrained to a tuple. `this`
-    /// in the members of their constraint is the type variable, for which a tuple has no slot, so the type variable itself
-    /// is the constituent (`members_of_constituent`). `None` if there's no such type variable.
+    /// The apparent type of an intersection of `members`, some of which are type variables constrained to a tuple or
+    /// to an intersection with one. `this` in the members of their constraint is the type variable, for which a tuple has
+    /// no slot, so the type variable itself is the constituent (`constituents_with_this`). `None` if there's no such type
+    /// variable, or if `apparent`, where they are replaced by their constraints, reduces to `never`: the reduction doesn't
+    /// compare the properties of a constraint like `["a"] & { 0: 1 }` in a type variable.
     fn apparent_type_with_tuple_constraints(
         &mut self,
         members: &[TypeId],
+        apparent: TypeId,
         this_argument: TypeId,
     ) -> Option<TypeId> {
         let mut has_tuple_constraint = false;
+        let mut has_intersection_constraint = false;
         let mut parts = Vec::with_capacity(members.len());
         for &member in members {
             let part = self.type_with_this_argument_ex(member, this_argument, true);
-            let is_tuple_variable = self.is_deferred(member) && self.is_tuple(part);
+            let is_tuple_variable = self.is_deferred(member)
+                && match self.data(part) {
+                    TypeData::Intersection(members) => self.has_tuple(members),
+                    _ => self.is_tuple(part),
+                };
             has_tuple_constraint |= is_tuple_variable;
+            has_intersection_constraint |= is_tuple_variable && self.is_intersection(part);
             parts.push(if is_tuple_variable { member } else { part });
         }
-        has_tuple_constraint.then(|| self.intersection(&parts))
+        if !has_tuple_constraint
+            || has_intersection_constraint && self.reduced(apparent) == TypeId::NEVER
+        {
+            return None;
+        }
+        Some(self.intersection(&parts))
     }
 
     /// `resolved_base_constraint`, with `unknown` for a type that has no constraint.

@@ -48,6 +48,27 @@ export function b<T extends [1]>(x: [1] & (0 | 1), y: T & (0 | 1)) { y = x; }
     expect(await check(files, threads)).toEqual({ errors, exitCode: 1 });
   });
 
+  test("the constraint is an intersection with a tuple", async () => {
+    const files = {
+      "a.ts": `export function a<T extends [1] & { q: 1 }>(x: [1] & ("a" | "b") & { q: 1 }, y: ("a" | "b") & T) { y = x; }
+export function b<T extends [1] & (() => 1)>(x: [1] & ("a" | "b") & (() => 1), y: ("a" | "b") & T) { y = x; }
+export function c<T extends [] & (() => 1), U extends [] & (() => 1)>(x: T & ("a" | "b"), y: U & ("a" | "b")) { x = y; }
+declare function g<T extends [0 | 1] & { sort(): 5 }>(y: T & ("a" | "b")): void;
+export function d<T extends [0 | 1] & { sort(): 5 }>(x: [0 | 1] & ("a" | "b") & { sort(): 5 }) { g<T>(x); }
+export function e<T extends readonly [1] & { q: 1 }>(x: readonly [1] & ("a" | "b") & { q: 1 }, y: ("a" | "b") & T) { y = x; }
+export function f<T extends ["a"] & { 0: 1 }>(x: T & ("a" | "b")) { return x.length; }
+`,
+    };
+    const errors = [
+      "a.ts:1:100 TS2322",
+      "a.ts:2:102 TS2322",
+      "a.ts:3:113 TS2322",
+      "a.ts:5:103 TS2345",
+      "a.ts:7:78 TS2339",
+    ];
+    expect(await check(files, threads)).toEqual({ errors, exitCode: 1 });
+  });
+
   test("`this` in the members is the type variable", async () => {
     const files = {
       "a.ts": `class K<T extends [1]> { x!: T & "s"; m(): this { const y: T = this.x.sort(); const z: 1 = this.x.sort(); return this; } }

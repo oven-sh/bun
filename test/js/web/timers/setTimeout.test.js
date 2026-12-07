@@ -395,6 +395,7 @@ it("setTimeout should refresh after already been run", done => {
 
   setTimeout(() => {
     timer.refresh();
+    // Long enough for a third run to show.
     setTimeout(() => {
       expect(count).toBe(2);
       done();

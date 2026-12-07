@@ -72,7 +72,8 @@ test.skipIf(!isLinux)("os.freemem() uses MemAvailable, not MemFree (#29072)", ()
   // than the MemAvailable–MemFree gap on any host with a populated
   // page cache (which every CI runner has by the time a test runs).
   const tolerance = 64 * 1024 * 1024;
-  expect(free).toBeGreaterThanOrEqual(Math.min(info.MemAvailable, after.MemAvailable) - tolerance);
+  const lowestAvailable = Math.min(info.MemAvailable, after.MemAvailable);
+  expect(free).toBeGreaterThanOrEqual(lowestAvailable - tolerance);
   expect(free).toBeLessThanOrEqual(Math.max(info.MemAvailable, after.MemAvailable) + tolerance);
 
   // Additionally, when the gap between MemAvailable and MemFree is
@@ -80,10 +81,8 @@ test.skipIf(!isLinux)("os.freemem() uses MemAvailable, not MemFree (#29072)", ()
   // common case on Linux), assert that `free` is closer to MemAvailable
   // than to MemFree. This is the direct proof the fix is in effect:
   // the pre-fix implementation returned ~MemFree, which would fail here.
-  const gap = info.MemAvailable - info.MemFree;
-  if (gap > tolerance * 2) {
-    const distToAvailable = Math.abs(free - info.MemAvailable);
-    const distToFree = Math.abs(free - info.MemFree);
-    expect(distToAvailable).toBeLessThan(distToFree);
+  const highestFree = Math.max(info.MemFree, after.MemFree);
+  if (lowestAvailable - highestFree > tolerance * 2) {
+    expect(lowestAvailable - free).toBeLessThan(free - highestFree);
   }
 });

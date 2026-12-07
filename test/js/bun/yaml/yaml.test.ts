@@ -2770,9 +2770,9 @@ my_config:
 
       const { input, expected } = buildTest(24);
 
-      const before = process.cpuUsage();
+      const before = process.threadCpuUsage();
       const parsed = YAML.parse(input);
-      const { user, system } = process.cpuUsage(before);
+      const { user, system } = process.threadCpuUsage(before);
       expect(parsed).toEqual(expected);
       expect((user + system) / 1000).toBeLessThan(isDebug || isASAN ? 2000 : 100);
     });

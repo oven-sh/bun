@@ -1015,6 +1015,8 @@ impl<'s> Program<'s> {
             found_cycle: false,
             left_a_cycle: false,
             stale_resolutions: Vec::new(),
+            cached_in_cycles: Vec::new(),
+            provisional_aliases: Default::default(),
             unpopped_resolutions: Default::default(),
             popped_for_symbol: None,
             circular_before_parameter_symbol: Default::default(),
@@ -2760,6 +2762,13 @@ pub struct Checker<'p, 's> {
     /// leaves its own behind. Listed from the bottom. Each entry is the height of `stack` below it
     /// and `!result`. Each has its property (`typeResolutionHasProperty`).
     stale_resolutions: Vec<(usize, bool)>,
+    /// The expressions of JavaScript files for which `checkExpressionCached` has stored a type in a
+    /// cycle that's in progress, with the serial of their frame. This checker checks them again
+    /// instead, which gives the same type unless an alias gets another one (`reassign_type_of_alias`).
+    cached_in_cycles: Vec<(u64, FileId, ExprId, TypeId)>,
+    /// The aliases in JavaScript files whose type was once provisional. `getTypeOfAlias` assigned that type, so it
+    /// doesn't resolve them again.
+    provisional_aliases: crate::util::FxHashSet<Sym>,
     contextual: context::PushedContextualTypes,
     /// Empty maps that `set_rechecked_aside` reuses.
     spare_rechecked: Vec<Rechecked>,

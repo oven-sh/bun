@@ -387,6 +387,12 @@ impl<'p, 's> Checker<'p, 's> {
         // For `module` and `exports`, `getTypeOfVariableOrParameterOrPropertyWorker` returns
         // without `popTypeResolution`: only a `pushTypeResolution` that fails reports.
         let is_module_exports = table_flags.contains(SymFlags::MODULE_EXPORTS);
+        let serial = self.frames.last().map_or(0, |frame| frame.serial);
+        // A stale entry above the alias hides it from `findResolutionCycleStartIndex`, so a nested
+        // call may have resolved it too.
+        let is_hidden_alias = table_flags.contains(SymFlags::ALIAS)
+            && self.hir(sym.file).is_js
+            && self.is_below_stale_resolution(self.stack.len() - 1);
         let left = match is_module_exports {
             true => self.leave_without_pop(sym),
             false => self.leave(Query::Symbol(sym)),
@@ -401,9 +407,7 @@ impl<'p, 's> Checker<'p, 's> {
             } else if table_flags.contains(SymFlags::ALIAS) {
                 // `getTypeOfAlias` assigns it regardless of what a nested call assigned.
                 let stored = self.cycle_result();
-                self.p.symbol_types.rewrite(&self.task, sym, ty, stored);
-                self.recent_symbol_types.forget(sym);
-                ty
+                self.assign_type_of_alias(sym, ty, stored, serial)
             } else {
                 let stored = self.cycle_result();
                 self.p.symbol_types.insert(&self.task, sym, ty, stored)
@@ -425,7 +429,7 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => {}
             }
             // The caller gets the same as below.
-            if flags.intersects(SymFlags::ACCESSOR) {
+            if flags.intersects(SymFlags::ACCESSOR) || table_flags.contains(SymFlags::ALIAS) {
                 return stored_type;
             }
             if stored_type != ty {
@@ -460,10 +464,9 @@ impl<'p, 's> Checker<'p, 's> {
             Ok(stored) => {
                 if self.p.symbol_types.insert(&self.task, sym, ty, stored) != ty {
                     // So does `getTypeOfAlias`.
-                    if table_flags.contains(SymFlags::ALIAS) {
-                        self.p.symbol_types.rewrite(&self.task, sym, ty, stored);
-                        self.recent_symbol_types.forget(sym);
-                    } else {
+                    if !table_flags.contains(SymFlags::ALIAS)
+                        || self.assign_type_of_alias(sym, ty, stored, serial) != ty
+                    {
                         self.note_unassigned_type();
                     }
                 }
@@ -477,11 +480,47 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 self.cache_provisionally(Query::Symbol(sym), u64::from(ty.0), open);
                 let assigned = self.p.symbol_types.get(&self.task, &sym);
-                if assigned.is_some_and(|assigned| assigned != ty) {
+                if assigned.is_none()
+                    && table_flags.contains(SymFlags::ALIAS)
+                    && self.hir(sym.file).is_js
+                {
+                    self.provisional_aliases.insert(sym);
+                }
+                if assigned.is_some_and(|assigned| assigned != ty)
+                    && (!is_hidden_alias
+                        || self.assign_type_of_alias(sym, ty, Stored::new(), serial) != ty)
+                {
                     self.note_unassigned_type();
                 }
             }
         }
+        ty
+    }
+
+    /// `getTypeOfAlias` assigns `links.resolvedType` regardless of what a nested call assigned. `serial` is that of the
+    /// frame of `alias`. Returns `links.resolvedType`.
+    #[cold]
+    #[inline(never)]
+    fn assign_type_of_alias(
+        &mut self,
+        alias: Sym,
+        ty: TypeId,
+        stored: Stored,
+        serial: u64,
+    ) -> TypeId {
+        if self.hir(alias.file).is_js
+            && let Some(assigned) = self.p.symbol_types.get(&self.task, &alias)
+            && assigned != ty
+        {
+            if self.provisional_aliases.contains(&alias) {
+                return assigned;
+            }
+            // As in `cycle_result`.
+            self.task.stop_writing_immediately();
+            self.cache_types_of_exprs_in_cycle(alias.file, serial);
+        }
+        (self.p.symbol_types).rewrite(&self.task, alias, ty, stored);
+        self.recent_symbol_types.forget(alias);
         ty
     }
 

@@ -79,6 +79,8 @@ impl<'s> Checker<'_, 's> {
         self.fixed_length_asked_last = None;
         self.refused_instantiations_tried.clear();
         self.return_types_assigned_within.clear();
+        self.cached_in_cycles.clear();
+        self.provisional_aliases.clear();
     }
 
     /// Call after `check_file`. Returns true if the native stack ran out in that file, and resets

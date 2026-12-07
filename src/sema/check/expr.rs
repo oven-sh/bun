@@ -332,6 +332,69 @@ impl<'p, 's> Checker<'p, 's> {
         self.p.expr_types.rewrite(&self.task, (file, e), ty, stored);
     }
 
+    /// See `cached_in_cycles`. `leave` has just returned `Err` for `e`.
+    #[cold]
+    fn note_cached_in_cycle(&mut self, file: FileId, e: ExprId, ty: TypeId) {
+        let Some(serial) = self.left_frame.as_ref().map(|frame| frame.serial) else {
+            return;
+        };
+        if !self.hir(file).is_js || !self.is_in_cached_expression(file, e) {
+            return;
+        }
+        let outermost = self.frames.first().map_or(serial, |frame| frame.serial);
+        if (self.cached_in_cycles.last()).is_some_and(|it| it.0 < outermost) {
+            self.cached_in_cycles.clear();
+        }
+        self.cached_in_cycles.push((serial, file, e, ty));
+    }
+
+    /// True if `checkExpressionCached` stores the type of `e` or of an expression around it, so that nothing checks `e`
+    /// again.
+    fn is_in_cached_expression(&self, file: FileId, e: ExprId) -> bool {
+        let hir = self.hir(file);
+        let mut node = hir.node(e);
+        while node.is_some() && !hir.kind(node).is_function_like() {
+            if let NodeData::Expr(around) = hir.data(node) {
+                if self.is_checked_by_check_expression_cached(file, around) {
+                    return !self.is_return_checked_again(file, around);
+                }
+                // `getTypeFromPropertyDescriptor`
+                if let Parent::Expr(call) = self.bound(file).parent_of_expr(around)
+                    && crate::bind::define_property_call(hir, call).is_some()
+                    && let ExprKind::Call(c) = hir[call].kind
+                    && hir.id_at(hir[c].args, 2) == around
+                {
+                    return true;
+                }
+            }
+            node = hir.parent(node);
+        }
+        false
+    }
+
+    /// tsc caches a `return` statement's expression without its parentheses, so the walk checks it again. It caches an
+    /// initializer with its parentheses.
+    fn is_return_checked_again(&self, file: FileId, e: ExprId) -> bool {
+        is_parenthesized(self.hir(file), e)
+            && matches!(
+                self.bound(file).parent_of_expr(e),
+                crate::bind::Parent::Stmt(_)
+            )
+    }
+
+    /// Stores the `cached_in_cycles` of `file` whose frames began after `serial`. The first type wins.
+    pub(super) fn cache_types_of_exprs_in_cycle(&mut self, file: FileId, serial: u64) {
+        for i in 0..self.cached_in_cycles.len() {
+            let (at, of, e, ty) = self.cached_in_cycles[i];
+            if at > serial
+                && of == file
+                && (self.task.file == Some(file) || !self.has_side_effect_for_check_file(file, e))
+            {
+                (self.p.expr_types).insert(&self.task, (file, e), ty, Stored::new());
+            }
+        }
+    }
+
     /// True if evaluating `e` has a side effect on the checker that `check_file` reads in a later
     /// pass over `file` (`deferred_nodes`, `unresolved_identifiers`). A cache hit would skip the
     /// side effect, so only the task checking `file` stores the entry and every other task
@@ -537,6 +600,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if let Err(open) = left {
                     cold_path();
                     if !is_uncached {
+                        self.note_cached_in_cycle(file, e, ty);
                         self.cache_provisionally(Query::Expr(file, e), u64::from(ty.0), open);
                     }
                 }
@@ -572,16 +636,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// `expressions_cached_with_errors_discarded`.
     #[cold]
     fn note_cached_discarding(&mut self, file: FileId, e: ExprId) {
-        // tsc caches a `return` statement's expression without its parentheses, so the walk checks
-        // it again. It caches an initializer with its parentheses.
-        let is_checked_again = is_parenthesized(self.hir(file), e)
-            && matches!(
-                self.bound(file).parent_of_expr(e),
-                crate::bind::Parent::Stmt(_)
-            );
         if self.task.file == Some(file)
             && self.is_checked_by_check_expression_cached(file, e)
-            && !is_checked_again
+            && !self.is_return_checked_again(file, e)
         {
             self.expressions_cached_with_errors_discarded.push(e);
         }

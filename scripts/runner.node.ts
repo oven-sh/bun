@@ -1754,6 +1754,14 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
     }
   };
 
+  // TypeScript writes the line ends of the system. Node.js checks the expected output out with those, this repository with LF.
+  if (isWindows && tests.some(t => t.endsWith("test-snapshot-typescript.js"))) {
+    const expected = join(testsPath, "js/node/test/fixtures/snapshot/ts-example.js");
+    const text = readFileSync(expected, "utf8");
+    writeFileSync(expected, text.replace(/\r?\n/g, "\r\n"));
+    process.once("exit", () => writeFileSync(expected, text));
+  }
+
   let helpersOfNodeError: string | undefined;
   if (!isWindows && tests.some(t => needsHelpersOfNode.test(t))) {
     beforeFirstTest.push(

@@ -110,6 +110,15 @@ test.concurrent.each<[string, Record<string, string>, string[]]>([
     },
     [],
   ],
+  [
+    "a loop over what is read in the cycle",
+    {
+      "j0.js": 'const j1 = require("./j1");\nmodule.exports = { z: j1.z, w: j1.w(), b: {} };\n',
+      "j1.js":
+        'const j0 = require("./j0");\nconst a = j0;\nObject.defineProperty(exports, "z", { value: [j0] });\nexports.w = function () {\n  for (const x of j0) return x;\n};\n',
+    },
+    [],
+  ],
 ])("%s", async (_, files, errors) => {
   using dir = tempDir("check-required-modules", { ...files, "tsconfig.json": JSON.stringify({ compilerOptions }) });
   for (const threads of [1, 2, 8, 64]) {

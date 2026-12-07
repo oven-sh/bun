@@ -360,13 +360,24 @@ impl<'p, 's> Checker<'p, 's> {
                 if self.is_checked_by_check_expression_cached(file, around) {
                     return !self.is_return_checked_again(file, around);
                 }
-                // `getTypeFromPropertyDescriptor`
-                if let Parent::Expr(call) = self.bound(file).parent_of_expr(around)
-                    && crate::bind::define_property_call(hir, call).is_some()
-                    && let ExprKind::Call(c) = hir[call].kind
-                    && hir.id_at(hir[c].args, 2) == around
-                {
-                    return true;
+                match self.bound(file).parent_of_expr(around) {
+                    // `getTypeFromPropertyDescriptor`
+                    Parent::Expr(call)
+                        if crate::bind::define_property_call(hir, call).is_some()
+                            && let ExprKind::Call(c) = hir[call].kind
+                            && hir.id_at(hir[c].args, 2) == around =>
+                    {
+                        return true;
+                    }
+                    // `checkRightHandSideOfForOf`, which `checkForOfStatement` calls only if nothing is declared.
+                    Parent::Stmt(s)
+                        if s.is_some()
+                            && let StmtKind::ForOf { left, expr, .. } = hir[s].kind
+                            && expr == around =>
+                    {
+                        return matches!(hir[left].kind, StmtKind::Var(_));
+                    }
+                    _ => {}
                 }
             }
             node = hir.parent(node);
@@ -597,15 +608,22 @@ impl<'p, 's> Checker<'p, 's> {
                 {
                     self.drop_reported();
                 }
-                let (is_final, may_be_nested) = match self.frames.last() {
-                    Some(it) => (!it.has_read_members_in_place, it.next_of_class != 0),
-                    None => (true, true),
+                let (is_final, may_be_nested, reported_from) = match self.frames.last() {
+                    Some(it) => (
+                        !it.has_read_members_in_place,
+                        it.next_of_class != 0,
+                        it.reported_from as usize,
+                    ),
+                    None => (true, true, 0),
                 };
+                let has_reported = self.reported.len() > reported_from;
                 let left = self.leave(Query::Expr(file, e));
                 if let Err(open) = left {
                     cold_path();
                     if !is_uncached {
-                        self.note_cached_in_cycle(file, e, ty);
+                        if !has_reported {
+                            self.note_cached_in_cycle(file, e, ty);
+                        }
                         self.cache_provisionally(Query::Expr(file, e), u64::from(ty.0), open);
                     } else if is_memoised && self.has_left_unassigned_type() {
                         self.cache_provisionally(Query::Expr(file, e), u64::from(ty.0), open);

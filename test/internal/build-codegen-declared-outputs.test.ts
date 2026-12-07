@@ -10,8 +10,8 @@
  * writes when run for real into a scratch dir.
  */
 import { describe, expect, test } from "bun:test";
-import { bunExe, bunRun, tempDir } from "harness";
-import { readdirSync } from "node:fs";
+import { bunEnv, bunExe, bunRun, tempDir } from "harness";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 import { emitBindgen, registerCodegenRules, type CodegenOutputs } from "../../scripts/build/codegen.ts";
@@ -191,4 +191,26 @@ describe("emitBindgen", () => {
     },
     generatorTimeout,
   );
+});
+
+test("bake-codegen.ts writes generated.ts before it bundles anything", async () => {
+  const copied = ["src/codegen/bake-codegen.ts", "src/codegen/helpers.ts", "src/runtime/bake/dev_server/protocol.rs"];
+  using dir = tempDir("build-bake-codegen", {
+    ...Object.fromEntries(
+      copied.map(file => [file, readFileSync(resolve(import.meta.dirname, "../..", file), "utf8")]),
+    ),
+    "preload.ts": `Bun.build = () => {
+      console.log(require("node:fs").existsSync(import.meta.dirname + "/src/runtime/bake/generated.ts"));
+      process.exit(0);
+    };`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--preload=./preload.ts", copied[0], `--codegen-root=${dir}`],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("true\n");
+  expect(exitCode).toBe(0);
 });

@@ -1,4 +1,5 @@
-import { tempDir, tempDirWithFiles } from "harness";
+import { isWindows, tempDir, tempDirWithFiles } from "harness";
+import { mkfifo } from "mkfifo";
 import { join } from "path";
 const assert = require("assert");
 const os = require("os");
@@ -585,10 +586,51 @@ describe("a call that takes a FileHandle", () => {
     expect(handles.filter(Boolean).length).toBe(20);
   });
 
+  // Each call waits for the other end of a FIFO.
+  const data = Buffer.alloc(1024 * 1024, "x");
+  it.skipIf(isWindows).each([
+    ["readFile", "r", []],
+    ["writeFile", "w", [data]],
+    ["appendFile", "w", [data]],
+  ])("does not let it be collected: %s of a FIFO", async (name, flags, args) => {
+    using dir = tempDir("fs-promises-handle-fifo", {});
+    const path = join(String(dir), "fifo");
+    mkfifo(path);
+    const otherEnd = fs.openSync(path, "r+");
+    const start = async () => {
+      const handle = await open(path, flags);
+      return { weak: new WeakRef(handle), call: fsPromises[name](handle, ...args) };
+    };
+    const { weak, call } = await start();
+    for (let turn = 0; turn < 3; turn++) {
+      await new Promise(resolve => setImmediate(resolve));
+      Bun.gc(true);
+    }
+    const handle = weak.deref();
+
+    if (name === "readFile") {
+      fs.writeSync(otherEnd, "x");
+      fs.closeSync(otherEnd);
+    } else {
+      const buffer = Buffer.alloc(64 * 1024);
+      for (let left = data.length; left > 0;) {
+        left -= await new Promise((resolve, reject) =>
+          fs.read(otherEnd, buffer, 0, buffer.length, null, (error, count) => (error ? reject(error) : resolve(count))),
+        );
+      }
+      fs.closeSync(otherEnd);
+    }
+    const result = await call;
+    await handle?.close();
+    expect(handle).toBeDefined();
+    expect(result?.toString()).toBe(name === "readFile" ? "x" : undefined);
+  });
+
   it("does not make close() wait for it", async () => {
     using dir = tempDir("fs-promises-handle-closed", {});
     const path = join(String(dir), "file");
     const handle = await open(path, "w");
+    // The write goes to a duplicate of the descriptor.
     async function* chunks() {
       try {
         yield "chunk";

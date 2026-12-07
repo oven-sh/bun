@@ -1928,6 +1928,8 @@ struct QueryFrame {
     has_read_members_in_place: bool,
     /// The next visit gets another type for a name that was read under it. See `note_unassigned_type`.
     has_read_unassigned_type: bool,
+    /// The next visit doesn't report it again. See `keep_errors_about_unassigned_type`.
+    keeps_reported: bool,
     /// Something was reported while it was the innermost one.
     has_reported: bool,
     /// `getNarrowableTypeForReference` reached `isConstraintPosition` under it, so whether the
@@ -1958,6 +1960,7 @@ impl QueryFrame {
             is_stored_by_nested_visit: false,
             has_read_members_in_place: false,
             has_read_unassigned_type: false,
+            keeps_reported: false,
             has_reported: false,
             may_substitute_constraints: false,
             is_quick_type: false,
@@ -3675,6 +3678,7 @@ impl<'p, 's> Checker<'p, 's> {
             is_stored_by_nested_visit: false,
             has_read_members_in_place: false,
             has_read_unassigned_type: false,
+            keeps_reported: false,
             has_reported: false,
             may_substitute_constraints: false,
             is_quick_type: false,
@@ -5592,6 +5596,7 @@ impl<'p, 's> Checker<'p, 's> {
     #[cold]
     #[inline(never)]
     fn note_unassigned_type(&mut self) {
+        self.keep_errors_about_unassigned_type();
         let is_in_loop = self.is_in_flow_loop();
         let is_quick = |at: usize| {
             self.frames[at].is_quick_type
@@ -5649,6 +5654,19 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         };
         (hir.ids(hir[c].args)).any(|arg| self.stack.get(at + 1) == Some(&Query::Expr(file, arg)))
+    }
+
+    /// Call where the innermost query gets a type that isn't `links.resolvedType`. No later check of the expression sees that
+    /// type, and tsgo doesn't drop the errors about it.
+    fn keep_errors_about_unassigned_type(&mut self) {
+        for at in (0..self.stack.len()).rev() {
+            self.frames[at].keeps_reported = true;
+            let is_operand = matches!(self.stack[at], Query::Expr(file, e)
+                if matches!(self.hir(file)[e].kind, ExprKind::Ident(_) | ExprKind::NonNull(_)));
+            if !is_operand {
+                return;
+            }
+        }
     }
 
     /// True if every check of `e` is a `checkExpressionCached`, because it's the initializer of a variable,

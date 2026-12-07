@@ -1,0 +1,81 @@
+// A variable in a cycle can have one type for the first expression that asks for it and `any` for every later one. The errors that the first expression finds
+// were lost if it was in another cycle itself.
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { run } from "../../aot/harness/run";
+
+const compilerOptions = {
+  strict: true,
+  noEmit: true,
+  target: "esnext",
+  module: "preserve",
+  moduleResolution: "bundler",
+  lib: ["esnext"],
+  types: [],
+};
+const variable = (name: string) =>
+  `error TS7022: '${name}' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.`;
+const returnType =
+  "error TS7024: Function implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.";
+
+const generate = "declare function generate<T>(f: () => Generator): T;\n";
+const second = "const second = generate(function* () {\n  yield second;\n});\n";
+const property = `${generate}const first = generate(function* () {\n  yield second.name;\n  return first;\n});\n${second}export {};\n`;
+
+// The file, and what TypeScript reports for it.
+const programs: Record<string, { text: string; errors: string[]; noImplicitAny?: boolean }> = {
+  "a property": {
+    text: property,
+    errors: ["a.ts(3,9): error TS18046: 'second' is of type 'unknown'."],
+  },
+  "a property, with noImplicitAny": {
+    text: property,
+    errors: [
+      `a.ts(2,24): ${returnType}`,
+      `a.ts(2,7): ${variable("first")}`,
+      "a.ts(3,9): error TS18046: 'second' is of type 'unknown'.",
+      `a.ts(6,25): ${returnType}`,
+      `a.ts(6,7): ${variable("second")}`,
+    ],
+    noImplicitAny: true,
+  },
+  "a property in an array": {
+    text: `${generate}const first = generate(function* () {\n  yield [second.name];\n  return first;\n});\n${second}export {};\n`,
+    errors: ["a.ts(3,10): error TS18046: 'second' is of type 'unknown'."],
+  },
+  "an iteration": {
+    text: `${generate}const first = generate(function* () {\n  yield* second;\n  return first;\n});\n${second}export {};\n`,
+    errors: [
+      "a.ts(3,10): error TS2488: Type 'unknown' must have a '[Symbol.iterator]()' method that returns an iterator.",
+    ],
+  },
+  "a property of an object": {
+    text: `${generate}const first = {\n  a: generate(function* () {\n    yield second.name;\n    return first;\n  }),\n};\nconst second = {\n  b: generate(function* () {\n    yield second;\n  }),\n};\nexport {};\n`,
+    errors: ["a.ts(4,18): error TS2339: Property 'name' does not exist on type '{ b: unknown; }'."],
+  },
+  "an expression that isn't in a cycle": {
+    text: `${generate}const first = generate(function* () {\n  yield second.name;\n});\n${second}export {};\n`,
+    errors: ["a.ts(3,9): error TS18046: 'second' is of type 'unknown'."],
+  },
+  "a variable that is declared before": {
+    text: `${generate}${second}const first = generate(function* () {\n  yield second.name;\n  return first;\n});\nexport {};\n`,
+    errors: [],
+  },
+};
+
+test.concurrent.each(Object.keys(programs))("%s", async name => {
+  const { text, errors, noImplicitAny = false } = programs[name];
+  using dir = tempDir("check-errors-about-types-that-a-cycle-replaces", {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, noImplicitAny }, files: ["a.ts"] }),
+    "a.ts": text,
+  });
+  for (const threads of [1, 2, 8, 64]) {
+    const command = [bunExe(), "check", "--no-pretty", "--all", `--threads=${threads}`, "-p", "."];
+    const { stdout, exitCode } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
+    const found = stdout
+      .split("\n")
+      .filter(line => line.includes("error TS"))
+      .sort();
+    expect({ threads, errors: found, exitCode }).toEqual({ threads, errors, exitCode: errors.length ? 1 : 0 });
+  }
+});

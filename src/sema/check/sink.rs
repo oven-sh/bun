@@ -835,6 +835,9 @@ impl Checker<'_, '_> {
     #[cold]
     pub(super) fn settle_reported(&mut self, frame: QueryFrame, q: Query) {
         let from = frame.reported_from as usize;
+        if frame.keeps_reported && frame.marks.tainted() {
+            return self.log_reported_from(from);
+        }
         // Nothing is checked again with the types that a loop has collected so far. A trial, or a cycle that doesn't go
         // through the loop, has nothing to do with them.
         if frame.marks.drops_reported()

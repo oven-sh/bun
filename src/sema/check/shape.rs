@@ -320,7 +320,7 @@ impl CachedMembers {
 
 /// A shape, and its handle in the store if it's final.
 #[derive(Copy, Clone)]
-struct Built<'p> {
+pub(super) struct Built<'p> {
     resolved: &'p Resolved<'p>,
     store_handle: Option<Handle>,
 }
@@ -483,9 +483,13 @@ pub(super) enum MembersInPlace {
 }
 
 /// See `Checker::index_infos_in_instantiation`.
-pub(super) struct IndexInfosInInstantiation {
+pub(super) struct IndexInfosInInstantiation<'p> {
     /// The type whose members are being resolved.
     pub(super) ty: TypeId,
+    /// The call is `resolveObjectTypeMembers`, which assigns nothing until it has the index infos.
+    is_reference: bool,
+    /// The members that an inner call for a reference has assigned.
+    assigned: Option<Built<'p>>,
     /// The results of `instantiate` since `instantiateIndexInfos` began, each with a flag for
     /// whether it read members that were in place. Older results aren't read, because `ty` counts
     /// as `{}` in the meantime and tsgo's only instantiation cache is that of the active mappers.
@@ -1599,6 +1603,14 @@ impl<'p, 's> Checker<'p, 's> {
                 })
             }
             &TypeData::Ref { target, .. } => {
+                if let Some(assigned) = self.members_assigned_by_inner_call(ty) {
+                    self.note_no_members_in_place();
+                    return Some((assigned, MapperId::IDENTITY));
+                }
+                if let Some(&members) = self.members_up_to_a_limit.get(&ty) {
+                    self.note_state_was_read();
+                    return Some((members, MapperId::IDENTITY));
+                }
                 let declared = self.declared_type(target);
                 if !matches!(self.data(declared), TypeData::Ref { .. }) {
                     return None;
@@ -1694,6 +1706,9 @@ impl<'p, 's> Checker<'p, 's> {
                 } else {
                     (declared, MapperId::IDENTITY)
                 };
+                if this == ty {
+                    self.references_in_resolution.push((ty, false));
+                }
                 // `getResolvedMembersOrExportsOfSymbol`: while the late-bound names are being
                 // resolved, the members with literal names are available.
                 let mut resolved = self.shape_memo_bound(
@@ -1741,7 +1756,18 @@ impl<'p, 's> Checker<'p, 's> {
                 } else {
                     mapper
                 };
-                Some((resolved, outer))
+                if this != ty {
+                    return Some((resolved, outer));
+                }
+                let members = match outer == MapperId::IDENTITY {
+                    true => (resolved, outer),
+                    false => self.instantiate_declared_index_infos(ty, target, resolved, outer),
+                };
+                self.references_in_resolution.pop();
+                for reference in &mut self.references_in_resolution {
+                    reference.1 |= reference.0 == ty;
+                }
+                Some(members)
             }
             &TypeData::Anon { origin, mapper } => {
                 if let Origin::Mapped(file, node) = origin {
@@ -1866,7 +1892,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `resolveAnonymousTypeMembers` is instantiating them.
     pub(super) fn has_no_members_in_place(&mut self, ty: TypeId) -> bool {
         let mut in_progress = self.index_infos_in_instantiation.iter();
-        let is_in_progress = in_progress.any(|it| it.ty == ty);
+        let is_in_progress = in_progress.any(|it| it.ty == ty && !it.is_reference);
         if is_in_progress {
             self.note_no_members_in_place();
         }
@@ -1899,19 +1925,10 @@ impl<'p, 's> Checker<'p, 's> {
         if declared.index.is_empty() {
             return (target, mapper);
         }
-        let (scope, in_place) = (self.begin_scope(), self.members_in_place_hits);
-        let (limit_hits, hit_at) = (self.instantiation_limit_hits, self.members_in_place_hit_at);
-        self.index_infos_in_instantiation
-            .push(IndexInfosInInstantiation {
-                ty,
-                instantiations: FxHashMap::default(),
-                hits: 0,
-            });
-        let values: SmallVec<[TypeId; 2]> = (declared.index.iter())
-            .map(|info| self.instantiate(info.value, mapper))
-            .collect();
-        let popped = self.index_infos_in_instantiation.pop();
-        let marks = self.members_in_place_hits - in_place;
+        let limit_hits = self.instantiation_limit_hits;
+        let declared_values = declared.index.iter().map(|info| info.value);
+        let (values, scope, marks) =
+            self.instantiate_values_of_index_infos(ty, false, declared_values, mapper);
         if marks == 0 {
             let is_valid_for_every_caller = self.instantiation_limit_hits == limit_hits
                 && self.index_infos_in_instantiation.is_empty();
@@ -1927,16 +1944,21 @@ impl<'p, 's> Checker<'p, 's> {
             }
             return (target, mapper);
         }
-        if self.index_infos_in_instantiation.is_empty()
-            && popped.is_some_and(|outermost| outermost.hits == marks)
-            && self.non_cacheable_mark() == (scope.counters.0 + marks, scope.counters.1)
-        {
-            // The only members read in place are the ones that are complete now, and no caller has
-            // seen the marks.
-            self.members_in_place_hits = in_place;
-            (self.cycles, self.members_in_place_hit_at) = (scope.counters.0, hit_at);
-        }
-        let mut shape = declared.clone_in(self.arena);
+        let values: SmallVec<[(usize, TypeId); 2]> = values.into_iter().enumerate().collect();
+        self.members_with_values_of_index_infos(ty, target, mapper, &values, scope)
+    }
+
+    /// The members of `target` under `mapper`, computed since `scope` began, where the index infos at some positions have
+    /// these value types. They're stored under `key`.
+    fn members_with_values_of_index_infos(
+        &mut self,
+        key: TypeId,
+        target: Built<'p>,
+        mapper: MapperId,
+        values: &[(usize, TypeId)],
+        scope: Scope,
+    ) -> (Built<'p>, MapperId) {
+        let mut shape = target.resolved.shape.clone_in(self.arena);
         let (props, call, construct, index) = shape.lists_mut();
         for prop in props {
             self.instantiate_prop(prop, mapper);
@@ -1944,14 +1966,17 @@ impl<'p, 's> Checker<'p, 's> {
         for sig in call.iter_mut().chain(construct) {
             *sig = self.instantiate_sig(*sig, mapper);
         }
-        for (info, value) in index.iter_mut().zip(values) {
-            info.value = value;
+        for (i, info) in index.iter_mut().enumerate() {
+            info.value = match values.iter().find(|it| it.0 == i) {
+                Some(&(_, value)) => value,
+                None => self.instantiate(info.value, mapper),
+            };
         }
         let own = Resolved::of(shape, self.arena);
         let built = match self.end_scope(scope) {
             Ok(stored) if target.store_handle.is_some() => {
                 let (shape_handle, resolved) =
-                    (self.p.shapes).insert_ref(&self.task, ty, own, stored);
+                    (self.p.shapes).insert_ref(&self.task, key, own, stored);
                 Built {
                     resolved,
                     store_handle: Some(shape_handle),
@@ -1960,6 +1985,146 @@ impl<'p, 's> Checker<'p, 's> {
             _ => self.provisional_members(own),
         };
         (built, MapperId::IDENTITY)
+    }
+
+    /// `instantiateIndexInfos` in `resolveObjectTypeMembers` of `ty`, a reference to `target` that is its own `this`,
+    /// whose members are those of `declared` under `mapper`. No member of `ty` is assigned yet. So a value type that needs
+    /// them begins the call again, and that ends at `instantiationDepth == 100`. Returns the members of `ty`.
+    ///
+    /// FOR SPEED, a reference shares the members of its target, and each reader instantiates the value type it reads.
+    /// `ty` only gets its own members if the call began again.
+    fn instantiate_declared_index_infos(
+        &mut self,
+        ty: TypeId,
+        target: Sym,
+        declared: Built<'p>,
+        mapper: MapperId,
+    ) -> (Built<'p>, MapperId) {
+        let mut infos: SmallVec<[(usize, TypeId); 2]> = SmallVec::new();
+        for (i, info) in declared.resolved.shape.index.iter().enumerate() {
+            if self.types().instantiation_class(info.value) == InstantiationClass::Other
+                && let Some((file, member)) = info.declaration
+                && self.is_declared_member(target, file, member)
+            {
+                infos.push((i, info.value));
+            }
+        }
+        // Once a call inside this one has assigned the members, they're in place.
+        if infos.is_empty() || self.references_in_resolution.contains(&(ty, true)) {
+            return (declared, mapper);
+        }
+        let values = infos.iter().map(|it| it.1);
+        let (values, scope, _) = self.instantiate_values_of_index_infos(ty, true, values, mapper);
+        let began_again = self.references_in_resolution.last() == Some(&(ty, true));
+        let is_inner = (self.index_infos_in_instantiation.iter()).any(|it| it.ty == ty);
+        if !began_again && !is_inner {
+            return (declared, mapper);
+        }
+        let values: SmallVec<[(usize, TypeId); 2]> = (infos.iter().zip(&values))
+            .map(|(it, &value)| (it.0, value))
+            .collect();
+        if !is_inner {
+            let key = match self.declared_type(target) == ty {
+                true => self.type_with_this_argument(ty, ty),
+                false => ty,
+            };
+            let (members, mapper) =
+                self.members_with_values_of_index_infos(key, declared, mapper, &values, scope);
+            if members.store_handle.is_none() {
+                self.members_up_to_a_limit.insert(ty, members);
+            }
+            return (members, mapper);
+        }
+        // The inherited index infos are instantiated once those of `target` are in place.
+        for reference in &mut self.references_in_resolution {
+            reference.1 |= reference.0 == ty;
+        }
+        let unstored = Built {
+            resolved: declared.resolved,
+            store_handle: None,
+        };
+        let (assigned, mapper) =
+            self.members_with_values_of_index_infos(ty, unstored, mapper, &values, scope);
+        for caller in &mut self.index_infos_in_instantiation {
+            if caller.ty == ty {
+                caller.assigned = Some(assigned);
+            }
+        }
+        self.note_no_members_in_place();
+        (assigned, mapper)
+    }
+
+    fn members_assigned_by_inner_call(&self, ty: TypeId) -> Option<Built<'p>> {
+        let mut in_progress = self.index_infos_in_instantiation.iter();
+        in_progress.find(|it| it.ty == ty)?.assigned
+    }
+
+    /// Instantiates the value types of the index signatures of `ty` while it's in `index_infos_in_instantiation`. Also
+    /// returns the scope that began before that and how often members in place were read in it.
+    fn instantiate_values_of_index_infos(
+        &mut self,
+        ty: TypeId,
+        is_reference: bool,
+        values: impl Iterator<Item = TypeId>,
+        mapper: MapperId,
+    ) -> (SmallVec<[TypeId; 2]>, Scope, u64) {
+        let (scope, in_place) = (self.begin_scope(), self.members_in_place_hits);
+        let hit_at = self.members_in_place_hit_at;
+        self.index_infos_in_instantiation
+            .push(IndexInfosInInstantiation {
+                ty,
+                is_reference,
+                assigned: None,
+                instantiations: FxHashMap::default(),
+                hits: 0,
+            });
+        // `resolveObjectTypeMembers` creates a mapper, so nothing is in the cache of the active one.
+        let outer = match is_reference {
+            true => self.take_instantiations_under_active_mappers(),
+            false => Vec::new(),
+        };
+        let values = values.map(|it| self.instantiate(it, mapper)).collect();
+        if is_reference {
+            self.take_instantiations_under_active_mappers();
+            self.instantiations_up_to_a_limit.extend(outer);
+        }
+        let popped = self.index_infos_in_instantiation.pop();
+        let marks = self.members_in_place_hits - in_place;
+        if marks != 0
+            && self.index_infos_in_instantiation.is_empty()
+            && popped.is_some_and(|outermost| outermost.hits == marks)
+            && self.non_cacheable_mark() == (scope.counters.0 + marks, scope.counters.1)
+        {
+            // The only members read in place are the ones that are complete now, and no caller has
+            // seen the marks.
+            self.members_in_place_hits = in_place;
+            (self.cycles, self.members_in_place_hit_at) = (scope.counters.0, hit_at);
+        }
+        (values, scope, marks)
+    }
+
+    /// Removes the entries of `instantiations_up_to_a_limit` that are valid under an active mapper.
+    fn take_instantiations_under_active_mappers(
+        &mut self,
+    ) -> Vec<((TypeId, MapperId), (u32, TypeId, Option<u64>))> {
+        let entries = &mut self.instantiations_up_to_a_limit;
+        let taken = (entries.iter())
+            .filter(|(_, value)| value.0 != 0)
+            .map(|(&key, &value)| (key, value))
+            .collect();
+        entries.retain(|_, value| value.0 == 0);
+        taken
+    }
+
+    /// True if a declaration of `sym` contains `member`.
+    fn is_declared_member(&self, sym: Sym, file: FileId, member: MemberId) -> bool {
+        (self.files().decls_of(sym)).into_iter().any(|(at, decl)| {
+            let members = match at == file {
+                true => decl.members_of_class_or_interface(self.hir(file)),
+                false => None,
+            };
+            members.is_some_and(|members| members.iter().any(|it| it == member))
+        })
     }
 
     /// The identity mapper over the same type parameters.

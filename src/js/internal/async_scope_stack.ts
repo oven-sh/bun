@@ -1,4 +1,4 @@
-// The enter()/exit() stack of node:domain and cls-hooked. In Node it is one global stack, and async_hooks pushes the value that was
+// The enter()/exit() stack of node:domain. In Node it is one global stack, and async_hooks pushes the value that was
 // on top when a callback was scheduled around the callback. Here the top rides the async context instead.
 const { AsyncLocalStorage } = require("node:async_hooks");
 const AsyncContextFrame = require("internal/async_context_frame");
@@ -16,11 +16,6 @@ class Scope<T> {
     this.parent = parent;
     this.isShared = isShared;
   }
-}
-
-function unlink<T>(from: Scope<T> | undefined, scope: Scope<T>) {
-  while (from !== undefined && from.parent !== scope) from = from.parent;
-  if (from !== undefined) from.parent = scope.parent;
 }
 
 // An empty stack, whatever is shared.
@@ -83,34 +78,22 @@ class AsyncScopeStack<T> {
 
   /** Replaces the assignment before it: `process.domain = null; schedule(); process.domain = previous`. */
   assign(value: T | null | undefined) {
-    const top = this.top();
-    if (top?.isAssigned) this.remove(top);
+    if (this.top()?.isAssigned) this.#pop();
     if ((value ??= null) !== this.active()) this.push(value).isAssigned = true;
   }
 
-  /** `scope` is on the stack. What was entered after it stays. */
-  remove(scope: Scope<T>) {
-    const { parent } = scope;
-    let top = this.top()!;
-    if (top.isAssigned && top.parent === scope) {
-      this.remove(top);
-      top = scope;
-    }
-    if (top === scope) enterWith.$call(this.#storage, parent ?? (scope.isShared ? undefined : vacated));
-    else unlink(top, scope);
-    if (scope.isShared) {
-      if (this.#shared === scope) this.#shared = parent;
-      else unlink(this.#shared, scope);
-    }
-    scope.parent = undefined;
-    scope.isShared = false;
+  #pop(): Scope<T> {
+    const top = this.top()!;
+    const { parent } = top;
+    enterWith.$call(this.#storage, parent ?? (top.isShared ? undefined : vacated));
+    if (top.isShared) this.#unshareAbove(parent);
+    else top.parent = undefined;
+    return top;
   }
 
-  /** `scope` is on the stack. What was entered after it goes too. */
+  /** `scope` is on the stack. */
   popThrough(scope: Scope<T>) {
-    for (let top = this.top()!; top !== scope; top = this.top()!) this.remove(top);
-    if (scope.isShared) this.#unshareAbove(scope);
-    this.remove(scope);
+    while (this.#pop() !== scope);
   }
 
   #unshareAbove(last: Scope<T> | undefined) {

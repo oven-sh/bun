@@ -2386,15 +2386,6 @@ describe.concurrent("the callback of a convenience method", () => {
     expect(await lost(setup)).toEqual(["36\n", 0]);
   });
 
-  it("has its cls-hooked context", async () => {
-    const setup = `
-      const namespace = require("cls-hooked").createNamespace("zlib");
-      run = (it, fn) => namespace.run(() => fn(namespace.set("it", it)));
-      callback = () => seen(namespace.get("it"));
-      limits.push(5);`;
-    expect(await lost(setup)).toEqual(["36\n", 0]);
-  });
-
   it("gets what replacements of _transform() and push() make of the data", async () => {
     const script = `
       const zlib = require("zlib"), { _transform, push } = zlib.Inflate.prototype;

@@ -614,7 +614,7 @@ pub enum TypeData<'s> {
         mapper: MapperId,
     },
     /// An object type that was computed: a spread, a rest, `Pick<T, K>`.
-    Synth(ArenaBox<'s, Shape<'s>>),
+    Synth(ArenaBox<'s, StoredShape<'s>>),
     /// The type for which `{ [P in keyof T]: X }` (`mapped`) yields `source`. `of` is the `T`. Its
     /// members are resolved on demand. `createReverseMappedType`
     ReverseMapped {
@@ -934,6 +934,195 @@ pub struct Shape<'s> {
     pub mapper: MapperId,
 }
 
+/// The `Shape` of a synthesized type, in the form in which the type keeps it. The fields are documented on `Shape`.
+#[derive(PartialEq, Eq, Hash, Debug)]
+pub struct StoredShape<'s> {
+    pub symbol_declared_at: Option<(FileId, u32, ExprId)>,
+    pub props: List<'s, Prop<'s>>,
+    /// `None` if and only if every field has its default value, so equal shapes are stored alike.
+    rest: Option<ArenaBox<'s, RestOfShape<'s>>>,
+    pub literal: Literalness,
+    pub is_regular: bool,
+    pub contains_widening_type: bool,
+    pub is_js_literal: bool,
+    pub created_from: Option<(TypeId, TypeId)>,
+    pub spread_rank: u32,
+    pub mapper: MapperId,
+}
+
+const _: () = assert!(size_of::<StoredShape<'static>>() == 64);
+
+/// What few synthesized types have.
+#[derive(PartialEq, Eq, Hash, Debug, Default)]
+pub struct RestOfShape<'s> {
+    symbol: Option<Sym>,
+    call: List<'s, SigId>,
+    construct: List<'s, SigId>,
+    index: List<'s, IndexInfo>,
+    is_object_rest_type: bool,
+    instantiation_expression: Option<InstantiationExpression>,
+    instantiation_target: Option<TypeId>,
+    default_of: Option<Sym>,
+    properties_of: Option<TypeId>,
+    single_signature_arguments: Option<TypeId>,
+    has_no_instantiable_symbol: bool,
+    pattern_at: Option<(FileId, u32)>,
+    constructed_by: ConstructedBy,
+}
+
+/// The getters of `StoredShape` for the fields of `RestOfShape`.
+macro_rules! rest_of_shape {
+    (lists { $($list:ident: $item:ty,)* } values { $($value:ident: $ty:ty,)* }) => {
+        impl StoredShape<'_> {
+            $(#[inline]
+            pub fn $list(&self) -> &[$item] {
+                self.rest.as_ref().map_or(&[], |rest| &rest.$list)
+            })*
+            $(#[inline]
+            pub fn $value(&self) -> $ty {
+                self.rest.as_ref().map(|rest| rest.$value).unwrap_or_default()
+            })*
+        }
+    };
+}
+
+rest_of_shape! {
+    lists {
+        call: SigId,
+        construct: SigId,
+        index: IndexInfo,
+    }
+    values {
+        symbol: Option<Sym>,
+        is_object_rest_type: bool,
+        instantiation_expression: Option<InstantiationExpression>,
+        instantiation_target: Option<TypeId>,
+        default_of: Option<Sym>,
+        properties_of: Option<TypeId>,
+        single_signature_arguments: Option<TypeId>,
+        has_no_instantiable_symbol: bool,
+        pattern_at: Option<(FileId, u32)>,
+        constructed_by: ConstructedBy,
+    }
+}
+
+/// `List::from` keeps a block that's at least half full, as `mi_realloc` does.
+#[inline]
+fn without_spare_capacity<'s, T>(items: ArenaVec<'s, T>) -> List<'s, T> {
+    if items.len() == items.capacity() {
+        return items.into();
+    }
+    let arena: &'s Arena = items.allocator();
+    List::from_iter_in(items, arena)
+}
+
+impl<'s> StoredShape<'s> {
+    #[inline]
+    fn new_in(shape: Shape<'s>, arena: &'s Arena) -> StoredShape<'s> {
+        let rest = RestOfShape {
+            symbol: shape.symbol,
+            call: shape.call.into(),
+            construct: shape.construct.into(),
+            index: shape.index.into(),
+            is_object_rest_type: shape.is_object_rest_type,
+            instantiation_expression: shape.instantiation_expression,
+            instantiation_target: shape.instantiation_target,
+            default_of: shape.default_of,
+            properties_of: shape.properties_of,
+            single_signature_arguments: shape.single_signature_arguments,
+            has_no_instantiable_symbol: shape.has_no_instantiable_symbol,
+            pattern_at: shape.pattern_at,
+            constructed_by: shape.constructed_by,
+        };
+        StoredShape {
+            symbol_declared_at: shape.symbol_declared_at,
+            props: without_spare_capacity(shape.props),
+            rest: (rest != RestOfShape::default()).then(|| ArenaBox::new_in(rest, arena)),
+            literal: shape.literal,
+            is_regular: shape.is_regular,
+            contains_widening_type: shape.contains_widening_type,
+            is_js_literal: shape.is_js_literal,
+            created_from: shape.created_from,
+            spread_rank: shape.spread_rank,
+            mapper: shape.mapper,
+        }
+    }
+
+    /// See `Shape::is_plain`.
+    fn is_plain(&self) -> bool {
+        let has_plain_rest = matches!(
+            self.rest.as_deref(),
+            None | Some(RestOfShape {
+                symbol: None,
+                call: _,
+                construct: _,
+                index: _,
+                is_object_rest_type: false,
+                instantiation_expression: None,
+                instantiation_target: None,
+                default_of: None,
+                properties_of: None,
+                single_signature_arguments: None,
+                has_no_instantiable_symbol: false,
+                pattern_at: None,
+                constructed_by: ConstructedBy(None),
+            })
+        );
+        has_plain_rest
+            && matches!(
+                self,
+                StoredShape {
+                    symbol_declared_at: None,
+                    props: _,
+                    rest: _,
+                    literal: Literalness::No,
+                    is_regular: false,
+                    contains_widening_type: false,
+                    is_js_literal: false,
+                    created_from: None,
+                    spread_rank: 0,
+                    mapper: MapperId::IDENTITY,
+                }
+            )
+    }
+
+    /// A copy to make another type from. `arena` must belong to the calling thread.
+    pub fn to_shape<'t>(&self, arena: &'t Arena) -> Shape<'t> {
+        Shape {
+            symbol_declared_at: self.symbol_declared_at,
+            symbol: self.symbol(),
+            props: vec_from_iter_in(self.props.iter().map(|it| it.clone_in(arena)), arena),
+            call: vec_from_iter_in(self.call().iter().copied(), arena),
+            construct: vec_from_iter_in(self.construct().iter().copied(), arena),
+            index: vec_from_iter_in(self.index().iter().copied(), arena),
+            literal: self.literal,
+            is_regular: self.is_regular,
+            contains_widening_type: self.contains_widening_type,
+            is_js_literal: self.is_js_literal,
+            is_object_rest_type: self.is_object_rest_type(),
+            instantiation_expression: self.instantiation_expression(),
+            instantiation_target: self.instantiation_target(),
+            default_of: self.default_of(),
+            created_from: self.created_from,
+            spread_rank: self.spread_rank,
+            properties_of: self.properties_of(),
+            single_signature_arguments: self.single_signature_arguments(),
+            has_no_instantiable_symbol: self.has_no_instantiable_symbol(),
+            pattern_at: self.pattern_at(),
+            constructed_by: self.constructed_by(),
+            mapper: self.mapper,
+        }
+    }
+}
+
+impl<'s> TypeData<'s> {
+    /// `arena` must belong to the calling thread.
+    #[inline]
+    pub fn synth_in(shape: Shape<'s>, arena: &'s Arena) -> TypeData<'s> {
+        TypeData::Synth(ArenaBox::new_in(StoredShape::new_in(shape, arena), arena))
+    }
+}
+
 /// The resolved members of an object type. The other `Shape` fields only distinguish one synthesized type from another,
 /// and are read from the type itself.
 #[derive(Debug)]
@@ -1026,7 +1215,7 @@ impl<'s> From<Shape<'s>> for Listed<'s> {
     fn from(shape: Shape<'s>) -> Listed<'s> {
         Listed {
             is_plain: shape.is_plain(),
-            props: ListedItems::own(shape.props.into()),
+            props: ListedItems::own(without_spare_capacity(shape.props)),
             call: ListedItems::own(shape.call.into()),
             construct: ListedItems::own(shape.construct.into()),
             index: ListedItems::own(shape.index.into()),
@@ -1043,16 +1232,16 @@ impl<'s> Listed<'s> {
     ///
     /// # Safety
     /// `shape` stays where it is, unchanged, for as long as the result is used.
-    pub unsafe fn lent_by(shape: &Shape<'_>) -> Listed<'s> {
+    pub unsafe fn lent_by(shape: &StoredShape<'_>) -> Listed<'s> {
         // SAFETY: caller contract.
-        let shape: &Shape<'s> = unsafe { &*std::ptr::from_ref(shape).cast() };
+        let shape: &StoredShape<'s> = unsafe { &*std::ptr::from_ref(shape).cast() };
         Listed {
             is_plain: shape.is_plain(),
             props: ListedItems::lent(&shape.props),
-            call: ListedItems::lent(&shape.call),
-            construct: ListedItems::lent(&shape.construct),
-            index: ListedItems::lent(&shape.index),
-            properties_of: shape.properties_of.unwrap_or(TypeId::UNRESOLVED),
+            call: ListedItems::lent(shape.call()),
+            construct: ListedItems::lent(shape.construct()),
+            index: ListedItems::lent(shape.index()),
+            properties_of: shape.properties_of().unwrap_or(TypeId::UNRESOLVED),
             literal: shape.literal,
             has_symbol_declared_at: shape.symbol_declared_at.is_some(),
             is_lent: true,
@@ -3219,7 +3408,7 @@ impl<'s> TypeStore<'s> {
         }
         let booleans = ShortList::copy_from_slice_in(&[TypeId::FALSE, TypeId::TRUE], arena);
         assert_eq!(publish(TypeData::Union(booleans)), TypeId::BOOLEAN);
-        let synth = |shape| TypeData::Synth(ArenaBox::new_in(shape, arena));
+        let synth = |shape| TypeData::synth_in(shape, arena);
         assert_eq!(
             publish(synth(Shape {
                 literal: Literalness::EmptyObject,
@@ -3842,10 +4031,10 @@ impl<'p, 's> Types<'p, 's> {
                     }
                 }
                 flags |= property_flags;
-                for i in &shape.index {
+                for i in shape.index() {
                     flags |= self.object_flags(i.key) | self.object_flags(i.value);
                 }
-                for &s in shape.call.iter().chain(&shape.construct) {
+                for &s in shape.call().iter().chain(shape.construct()) {
                     flags |= self.sig_flags(s);
                 }
                 flags |=
@@ -3866,7 +4055,7 @@ impl<'p, 's> Types<'p, 's> {
                 if is_plain {
                     flags.remove(ObjectFlags::REQUIRES_WIDENING);
                 }
-                if shape.has_no_instantiable_symbol {
+                if shape.has_no_instantiable_symbol() {
                     flags.remove(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES);
                 }
                 flags
@@ -4285,14 +4474,18 @@ impl<'p, 's> Types<'p, 's> {
         let TypeData::Synth(shape) = data else {
             return;
         };
-        if !shape.has_no_instantiable_symbol || shape.call.is_empty() && shape.construct.is_empty()
-        {
+        let Some(rest) = &mut shape.rest else {
+            return;
+        };
+        if !rest.has_no_instantiable_symbol || rest.call.is_empty() && rest.construct.is_empty() {
             return;
         }
-        shape.has_no_instantiable_symbol = false;
+        rest.has_no_instantiable_symbol = false;
         let flags = self.object_flags_of(data);
-        if let TypeData::Synth(shape) = data {
-            shape.has_no_instantiable_symbol =
+        if let TypeData::Synth(shape) = data
+            && let Some(rest) = &mut shape.rest
+        {
+            rest.has_no_instantiable_symbol =
                 flags.contains(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES);
         }
     }
@@ -5040,30 +5233,61 @@ impl Follow for ConstructedBy {
     }
 }
 
-follow_struct!(Shape<'_> {
-    symbol_declared_at,
-    symbol,
-    props,
-    call,
-    construct,
-    index,
-    literal,
-    is_regular,
-    contains_widening_type,
-    is_js_literal,
-    is_object_rest_type,
-    instantiation_expression,
-    instantiation_target,
-    default_of,
-    created_from,
-    spread_rank,
-    properties_of,
-    single_signature_arguments,
-    has_no_instantiable_symbol,
-    pattern_at,
-    constructed_by,
-    mapper
-});
+/// `Rank::content` hashes the fields in the order they're visited, so that order decides how types are sorted.
+impl Follow for StoredShape<'_> {
+    fn visit<V: Visitor>(&self, visitor: &mut V) {
+        let StoredShape {
+            symbol_declared_at,
+            props,
+            rest,
+            literal,
+            is_regular,
+            contains_widening_type,
+            is_js_literal,
+            created_from,
+            spread_rank,
+            mapper,
+        } = self;
+        let none = RestOfShape::default();
+        let RestOfShape {
+            symbol,
+            call,
+            construct,
+            index,
+            is_object_rest_type,
+            instantiation_expression,
+            instantiation_target,
+            default_of,
+            properties_of,
+            single_signature_arguments,
+            has_no_instantiable_symbol,
+            pattern_at,
+            constructed_by,
+        } = rest.as_deref().unwrap_or(&none);
+        symbol_declared_at.visit(visitor);
+        symbol.visit(visitor);
+        props.visit(visitor);
+        call.visit(visitor);
+        construct.visit(visitor);
+        index.visit(visitor);
+        literal.visit(visitor);
+        is_regular.visit(visitor);
+        contains_widening_type.visit(visitor);
+        is_js_literal.visit(visitor);
+        is_object_rest_type.visit(visitor);
+        instantiation_expression.visit(visitor);
+        instantiation_target.visit(visitor);
+        default_of.visit(visitor);
+        created_from.visit(visitor);
+        spread_rank.visit(visitor);
+        properties_of.visit(visitor);
+        single_signature_arguments.visit(visitor);
+        has_no_instantiable_symbol.visit(visitor);
+        pattern_at.visit(visitor);
+        constructed_by.visit(visitor);
+        mapper.visit(visitor);
+    }
+}
 follow_struct!(Listed<'_> {
     props,
     call,
@@ -5319,29 +5543,32 @@ clone_in_struct!(Prop {
     mapper,
     name_type
 });
-clone_in_struct!(Shape {
+clone_in_struct!(StoredShape {
     symbol_declared_at,
-    symbol,
     props,
-    call,
-    construct,
-    index,
+    rest,
     literal,
     is_regular,
     contains_widening_type,
     is_js_literal,
+    created_from,
+    spread_rank,
+    mapper
+});
+clone_in_struct!(RestOfShape {
+    symbol,
+    call,
+    construct,
+    index,
     is_object_rest_type,
     instantiation_expression,
     instantiation_target,
     default_of,
-    created_from,
-    spread_rank,
     properties_of,
     single_signature_arguments,
     has_no_instantiable_symbol,
     pattern_at,
-    constructed_by,
-    mapper
+    constructed_by
 });
 impl CloneIn for Listed<'_> {
     type In<'t> = Listed<'t>;

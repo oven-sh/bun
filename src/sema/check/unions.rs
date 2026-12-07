@@ -1542,9 +1542,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let members = self.members(apparent)?;
         for prop in &members.shape().props {
-            let prop_type = self.type_of_prop(prop, members.mapper);
-            if self.is_unit(prop_type) {
-                return Some((prop.name, self.with_freshness(prop_type, false)));
+            if let Some(unit) = self.unit_type_of_prop(prop, members.mapper) {
+                return Some((prop.name, self.with_freshness(unit, false)));
             }
         }
         None
@@ -1667,7 +1666,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn is_class_instance(&self, ty: TypeId) -> bool {
         match self.data(ty) {
             TypeData::Ref { target, .. } => self.files().flags(*target).contains(SymFlags::CLASS),
-            TypeData::Synth(shape) => shape.constructed_by.0.is_some(),
+            TypeData::Synth(shape) => shape.constructed_by().0.is_some(),
             _ => false,
         }
     }
@@ -2675,11 +2674,11 @@ impl<'p, 's> Checker<'p, 's> {
                 // `getOrCreateTypeFromSignature`: the symbol has the signature's declaration. The symbol of
                 // `getInstantiatedTypePart` has none, and sorts after those that have one.
                 None if shape.literal == Literalness::No
-                    && shape.instantiation_expression.is_none()
+                    && shape.instantiation_expression().is_none()
                     && shape.props.is_empty()
-                    && shape.index.is_empty() =>
+                    && shape.index().is_empty() =>
                 {
-                    match (&shape.call[..], &shape.construct[..]) {
+                    match (shape.call(), shape.construct()) {
                         ([sig], []) | ([], [sig]) => {
                             let (file, func, _) = self.sig_decl(*sig)?;
                             at(file, self.hir(file)[func].start)
@@ -2706,7 +2705,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// such a symbol after those that have one and before nil.
     fn name_of_symbol_without_declarations(&self, ty: TypeId) -> Option<&'static [u8]> {
         match self.data(ty) {
-            TypeData::Synth(shape) if shape.instantiation_expression.is_some() => {
+            TypeData::Synth(shape) if shape.instantiation_expression().is_some() => {
                 Some(&b"\xFEinstantiationExpression"[..])
             }
             TypeData::Synth(shape) => matches!(
@@ -3106,8 +3105,8 @@ impl<'p, 's> Checker<'p, 's> {
             // `getInstantiationExpressionType`, one expression after the other.
             (TypeData::Synth(x), TypeData::Synth(y)) => match (x.created_from, y.created_from) {
                 (Some((l, r)), Some((m, s))) => {
-                    let node = |shape: &Shape| {
-                        let (file, pos) = match shape.instantiation_expression? {
+                    let node = |shape: &StoredShape| {
+                        let (file, pos) = match shape.instantiation_expression()? {
                             InstantiationExpression::Expr(file, e) => (file, self.hir(file)[e].pos),
                             InstantiationExpression::TypeNode(file, node) => {
                                 (file, self.hir(file)[node].pos)
@@ -3120,7 +3119,10 @@ impl<'p, 's> Checker<'p, 's> {
                         .then_with(|| types(l, m))
                         .then_with(|| types(r, s))
                 }
-                _ => match (x.single_signature_arguments, y.single_signature_arguments) {
+                _ => match (
+                    x.single_signature_arguments(),
+                    y.single_signature_arguments(),
+                ) {
                     (Some(x), Some(y)) => types(x, y),
                     (x, y) => y.is_some().cmp(&x.is_some()),
                 },

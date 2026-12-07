@@ -2728,7 +2728,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
 
     fn is_implied_by_pattern(&self, ty: TypeId, pattern: PatId) -> bool {
         let position = (self.file, self.hir()[pattern].pos);
-        matches!(self.c.data(ty), TypeData::Synth(shape) if shape.pattern_at == Some(position))
+        matches!(self.c.data(ty), TypeData::Synth(shape) if shape.pattern_at() == Some(position))
     }
 
     fn find_this_subject(&self, of: FileId, function: FnId) -> Option<Subject> {

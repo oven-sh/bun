@@ -2342,7 +2342,7 @@ impl<'p, 's> Checker<'p, 's> {
                         }
                         keys.extend(
                             shape
-                                .index
+                                .index()
                                 .iter()
                                 .map(|i| i.key)
                                 .filter(|&key| key == TypeId::NUMBER || key == TypeId::SYMBOL),
@@ -3411,8 +3411,8 @@ impl<'p, 's> Checker<'p, 's> {
             ),
             TypeData::Synth(shape) => (
                 shape.mapper,
-                shape.is_object_rest_type
-                    || shape.instantiation_expression.is_some()
+                shape.is_object_rest_type()
+                    || shape.instantiation_expression().is_some()
                     || shape.symbol_declared_at.is_some_and(|it| it.2.is_some()),
             ),
             _ => return false,
@@ -3533,8 +3533,8 @@ impl<'p, 's> Checker<'p, 's> {
             | TypeData::Cond { mapper, .. } => left.extend(values(*mapper)),
             TypeData::Synth(shape) => {
                 if all {
-                    signatures.extend(shape.call.iter().chain(&shape.construct).copied());
-                } else if !shape.call.is_empty() || !shape.construct.is_empty() {
+                    signatures.extend(shape.call().iter().chain(shape.construct()).copied());
+                } else if !shape.call().is_empty() || !shape.construct().is_empty() {
                     return true;
                 }
                 for p in &shape.props {
@@ -3548,7 +3548,7 @@ impl<'p, 's> Checker<'p, 's> {
                         }
                     }
                 }
-                left.extend(shape.index.iter().map(|i| i.value));
+                left.extend(shape.index().iter().map(|i| i.value));
                 left.extend(values(shape.mapper));
             }
             TypeData::IndexedAccess { obj, index, .. } => left.extend([*obj, *index]),

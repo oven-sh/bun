@@ -260,6 +260,7 @@ impl Checker<'_, '_> {
         self.outermost_comparison = None;
         self.checked_type_references.0 = None;
         self.instantiation_limit_hits = 0;
+        self.skipped_instantiations.clear();
         self.instantiations_up_to_a_limit.clear();
         self.mapped_constraints_up_to_a_limit.clear();
         self.relations_cut_short.clear();

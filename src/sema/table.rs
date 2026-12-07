@@ -14,7 +14,6 @@ use crate::check::commit::View;
 use crate::check::task::{Stored, Task};
 use crate::local::{
     Buffer, HashedInTask, LOCAL, ListInTask, MaybeLocal, Slot, SlotNumber, is_local_number,
-    node_word,
 };
 use crate::program::{FileId, Sym};
 use crate::session::Session;
@@ -1200,9 +1199,8 @@ impl<I: Id + Follow, V: Packed<Cell = AtomicU32> + Follow, W: Location, A: Alloc
     }
 }
 
-/// An indirect table's task-local values, each with its key as the task-local part encodes it,
-/// indexed by handle without `LOCAL`.
-type IndirectInTask<T> = ListInTask<(u64, T)>;
+/// An indirect table's task-local values, indexed by handle without `LOCAL`.
+type IndirectInTask<T> = ListInTask<T>;
 
 /// Returns the value `handle` refers to. The reference has the table's lifetime, but a reference to
 /// a task-local value is valid only until the task ends (`Task::end`, `Task::begin`, the drop).
@@ -1217,7 +1215,7 @@ fn indirect_at<'p, 's, T: Send + 's, A: Alloc>(
     match handle.local_number() {
         None => values.get(handle.0),
         Some(number) => {
-            let value = &task.buffer().typed(slot).unwrap().get(number).1;
+            let value = task.buffer().typed(slot).unwrap().get(number);
             // SAFETY: a `LocalVec` element never moves and lives until the task ends. See above.
             unsafe { &*std::ptr::from_ref(value) }
         }
@@ -1227,10 +1225,9 @@ fn indirect_at<'p, 's, T: Send + 's, A: Alloc>(
 fn store_in_task<'s, T: Send + 's>(
     slot: &Slot<IndirectInTask<T>>,
     task: &Task<'s>,
-    key: u64,
     value: T,
 ) -> Handle {
-    Handle(task.buffer().typed_or_new(slot).push((key, value)) | LOCAL)
+    Handle(task.buffer().typed_or_new(slot).push(value) | LOCAL)
 }
 
 /// Stores a new entry's value, in the shared `values` or in the task, and returns its handle. `may_be_shared` means
@@ -1239,13 +1236,13 @@ fn store_in_task<'s, T: Send + 's>(
 fn store_value<'s, T: Follow + Send + 's, A: Alloc>(
     (values, slot): (&AppendVec<T, A>, &Slot<IndirectInTask<T>>),
     task: &Task<'s>,
-    (key, may_be_shared): (u64, bool),
+    may_be_shared: bool,
     value: T,
 ) -> Handle {
     if may_be_shared && task.shares_what_it_stores() && !value.is_bound(&task.own) {
         return Handle(values.push(value));
     }
-    store_in_task(slot, task, key, value)
+    store_in_task(slot, task, value)
 }
 
 impl<'s, K: NodeKey, T: Follow + Send + 's, W: Location, A: Alloc>
@@ -1266,9 +1263,8 @@ impl<'s, K: NodeKey, T: Follow + Send + 's, W: Location, A: Alloc>
     pub fn insert_ref(&self, task: &Task<'s>, key: K, value: T, stored: Stored) -> &T {
         let slot = &self.in_task;
         let handle = self.handles.get(task, &key).unwrap_or_else(|| {
-            let word = node_word(key.file().0, key.index());
             let has_cell = self.handles.bases.at(key.file(), key.index()).is_some();
-            let new_handle = store_value((&self.values, slot), task, (word, has_cell), value);
+            let new_handle = store_value((&self.values, slot), task, has_cell, value);
             self.handles.insert(task, key, new_handle, stored)
         });
         indirect_at(&self.values, slot, task, handle)
@@ -1326,7 +1322,7 @@ impl<'s, I: Id + Follow, T: Follow + Send + 's, W: Location, A: Alloc>
             && !value.is_bound(&task.own);
         let is_immediate = task.may_write_immediately(self.handles.slot, stored);
         if is_for_all && is_immediate && stays_in_task(task, &key) {
-            let new_handle = store_in_task(&self.in_task, task, u64::from(key.number()), value);
+            let new_handle = store_in_task(&self.in_task, task, value);
             return self.handles.insert_for_this_task(task, key, new_handle);
         }
         // A handle with `LOCAL` is meaningless to another task.
@@ -1336,7 +1332,7 @@ impl<'s, I: Id + Follow, T: Follow + Send + 's, W: Location, A: Alloc>
             if is_for_all {
                 task.hold_back();
             }
-            let new_handle = store_in_task(&self.in_task, task, u64::from(key.number()), value);
+            let new_handle = store_in_task(&self.in_task, task, value);
             return self.handles.insert_in_task(task, key, new_handle);
         }
         // A value that loses the race stays allocated, and nothing refers to it.

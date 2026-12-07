@@ -1,5 +1,5 @@
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bun_bundler::Transpiler;
 #[cfg(not(windows))]
@@ -24,6 +24,15 @@ bun_core::declare_scope!(hot_reloader, visible);
 
 use bun_core::env::IS_KQUEUE;
 
+static WATCHER_OF_PROGRAM: OnceLock<Arc<Watcher>> = OnceLock::new();
+
+/// Whether it is the one of `bun run --watch` or `bun test --watch`.
+pub fn restarts_program(watcher: &Arc<Watcher>) -> bool {
+    WATCHER_OF_PROGRAM
+        .get()
+        .is_some_and(|program| Arc::ptr_eq(program, watcher))
+}
+
 /// `bun run` and `bun test` with `--hot` or `--watch`.
 pub fn enable_hot_module_reloading(
     vm: &VirtualMachine,
@@ -44,7 +53,11 @@ pub fn enable_hot_module_reloading(
         },
         ..HotReloader::new(vm.transpiler.get())
     };
+    let reloads_immediately = reloader.reload_immediately;
     let watcher = reloader.start();
+    if reloads_immediately {
+        let _ = WATCHER_OF_PROGRAM.set(Arc::clone(&watcher));
+    }
     vm.transpiler
         .with_mut(|t| t.resolver.watcher = Some(Arc::clone(&watcher)));
     vm.bun_watcher.set(Some(watcher));

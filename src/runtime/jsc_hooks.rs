@@ -2710,7 +2710,7 @@ fn maybe_watch_file(
     path: &Fs::Path,
     hash: u32,
 ) {
-    let Some(watcher) = jsc_vm.bun_watcher.get() else {
+    let Some(watcher) = &jsc_vm.transpiler.get().resolver.watcher else {
         return;
     };
     if input_file.is_none() {
@@ -2727,7 +2727,7 @@ fn maybe_watch_file(
 
 /// Like `maybe_watch_file`, for a file the transpiler didn't open itself.
 fn auto_watch_file(jsc_vm: &VirtualMachine, path_text: &[u8]) {
-    let Some(watcher) = jsc_vm.bun_watcher.get() else {
+    let Some(watcher) = &jsc_vm.transpiler.get().resolver.watcher else {
         return;
     };
     if !bun_paths::is_absolute(path_text) || bun_core::strings::contains(path_text, b"node_modules")

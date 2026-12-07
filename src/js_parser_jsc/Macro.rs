@@ -1,8 +1,8 @@
 //! Every macro runs on one thread, in a VM of its own. The thread that parses sleeps until it answers.
 
 use core::ptr::NonNull;
-use std::sync::OnceLock;
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, OnceLock};
 
 use bun_ast::{E, Expr, ExprData, ExprNodeList, G, Loc, ToJSError};
 use bun_ast::{Log, Range, Source};
@@ -15,6 +15,7 @@ use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
 
 use crate::Error;
 use bun_js_parser::Macro::MacroContext;
+use bun_watcher::Watcher;
 
 use crate::expr_jsc::ExprJsc;
 use crate::generated_bindgen::macros::Bun__Macro__onSettled;
@@ -159,8 +160,15 @@ fn call_macro(
     });
     let thread = thread.as_ref().map_err(|err| *err)?;
 
+    // SAFETY: the contract of `MacroContext::new`.
+    let watcher = unsafe { &(*transpiler).resolver.watcher };
+    let watcher = watcher
+        .as_ref()
+        .filter(|watcher| jsc::hot_reloader::restarts_program(watcher));
+
     match Invocation::post_and_wait(
         thread,
+        watcher.cloned(),
         input_specifier,
         function_name,
         args,
@@ -322,6 +330,8 @@ impl From<String> for Interruption {
 }
 
 pub struct Invocation {
+    /// Set if a module of a program under `--watch` calls the macro, not code that the program builds.
+    watcher: Option<Arc<Watcher>>,
     path: &'static [u8],
     function_name: &'static [u8],
     args: &'static [Expr],
@@ -352,6 +362,7 @@ pub(crate) fn on_settled(js: &mut JsScope<'_>, _: JsLocal<'_>, invocation: *mut 
 impl Invocation {
     fn post_and_wait(
         vm: &VmHandle,
+        watcher: Option<Arc<Watcher>>,
         path: &[u8],
         function_name: &[u8],
         args: &[Expr],
@@ -361,6 +372,7 @@ impl Invocation {
         // SAFETY: the macro thread reads them only before it answers, and this thread sleeps until then.
         let invocation = unsafe {
             Invocation {
+                watcher,
                 path: bun_ptr::detach_lifetime(path),
                 function_name: bun_ptr::detach_lifetime(function_name),
                 args: bun_ptr::detach_lifetime(args),
@@ -404,6 +416,8 @@ impl Invocation {
     }
 
     fn advance(&mut self, vm: &'static VirtualMachine) -> Result<Vec<Node>, Interruption> {
+        vm.transpiler
+            .with_mut(|t| t.resolver.watcher.clone_from(&self.watcher));
         let settled = self.awaited.as_ref().map(Strong::get);
         if let Some(conversion) = &mut self.conversion {
             return conversion.run(vm, settled.expect("it waited"));

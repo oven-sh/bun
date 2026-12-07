@@ -5770,13 +5770,19 @@ impl<'p, 's> Checker<'p, 's> {
         let left = self.leave(Query::LiteralProp(file, p));
         if self.left_a_cycle {
             let stored = self.cycle_result();
-            (self.p.literal_prop_types).rewrite(&self.task, (file, p), TypeId::ANY, stored);
+            let assigned =
+                (self.p.literal_prop_types).insert(&self.task, (file, p), TypeId::ANY, stored);
             let hir = self.hir(file);
             if let ExprKind::Fn(accessor) = hir[hir[p].value].kind {
                 let owner = Some(Query::LiteralProp(file, p));
                 self.report_circular_return_type(owner, file, accessor);
             }
-            return TypeId::ANY;
+            return assigned;
+        }
+        // `getTypeOfAccessors`: `links.resolvedType` is assigned only if it's nil, and the caller
+        // gets that value. A nested visit may have assigned it.
+        if is_accessor && let Some(known) = self.p.literal_prop_types.get(&self.task, &(file, p)) {
+            return known;
         }
         match left {
             Ok(_) if !is_final => ty,

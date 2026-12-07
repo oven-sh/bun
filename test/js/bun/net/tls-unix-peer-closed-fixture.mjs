@@ -3,7 +3,7 @@
 // Prints one JSON object: { [socket]: events }. Node runs it too, without the sockets that need Bun.
 // usage: tls-unix-peer-closed-fixture.mjs <rejectUnauthorized: true | false>
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeSync } from "node:fs";
 import http2 from "node:http2";
 import https from "node:https";
 import net from "node:net";
@@ -19,6 +19,8 @@ const FLOOD_READ = 2;
 const BYTE_SENT = 3;
 // More than the kernel takes at once, so a writable event completes the write.
 const FLOOD = 1 << 20;
+// How long a thread waits for the other one, or for a socket to close. A wait that ends this way fails the run.
+const DEADLINE = 30_000;
 const raise = (slots, slot) => {
   Atomics.store(slots, slot, 1);
   Atomics.notify(slots, slot);
@@ -35,7 +37,7 @@ if (!isMainThread) {
     "byte.sock": net.createServer(socket => void socket.on("close", done).end("x", () => socket.destroy())),
     // Closes over a line that it never reads, once the client has sent it.
     "unread.sock": net.createServer({ pauseOnConnect: true }, socket => {
-      Atomics.wait(workerData, LINE_SENT, 0);
+      if (Atomics.wait(workerData, LINE_SENT, 0, DEADLINE) === "timed-out") return;
       Atomics.store(workerData, LINE_SENT, 0);
       socket.on("close", done).destroy();
     }),
@@ -46,7 +48,7 @@ if (!isMainThread) {
         if ((read += chunk.length) < FLOOD) return;
         socket.pause();
         raise(workerData, FLOOD_READ);
-        Atomics.wait(workerData, BYTE_SENT, 0);
+        if (Atomics.wait(workerData, BYTE_SENT, 0, DEADLINE) === "timed-out") return;
         socket.on("close", done).destroy();
       });
     }),
@@ -86,11 +88,18 @@ if (!isMainThread) {
   const worker = new Worker(new URL(import.meta.url), { workerData: peer });
   await once(worker, "message");
 
+  const report = {};
+  // Ends the run with the events so far. A socket that hangs would only time the test out, with no socket named.
+  const fail = () => {
+    writeSync(1, JSON.stringify(report) + "\n");
+    process.exit(1);
+  };
+  const untilPeerRaises = (slot, value, events, missing) => {
+    if (Atomics.wait(peer, slot, value, DEADLINE) === "timed-out") fail(events.push(missing));
+  };
   let dialed = 0;
   // Called once the peer has its connection.
-  const untilPeerIsDone = events => {
-    if (Atomics.wait(peer, DONE, dialed++, 30_000) === "timed-out") events.push("the peer never finished");
-  };
+  const untilPeerIsDone = events => untilPeerRaises(DONE, dialed++, events, "the peer never finished");
   const text = error => `${error?.code}: ${error?.message}`;
   const watch = (socket, events, done) =>
     socket
@@ -232,7 +241,7 @@ if (!isMainThread) {
     sockets["tls.connect({ socket }) in a write callback, behind a reset"] = (events, done) => {
       const socket = net.connect("flood.sock", () => {
         socket.write(Buffer.alloc(FLOOD), () => {
-          Atomics.wait(peer, FLOOD_READ, 0);
+          untilPeerRaises(FLOOD_READ, 0, events, "the peer never read the flood");
           socket.write("x");
           raise(peer, BYTE_SENT);
           untilPeerIsDone(events);
@@ -242,12 +251,14 @@ if (!isMainThread) {
     };
   }
 
-  const report = {};
   for (const [name, dial] of Object.entries(sockets)) {
     const events = (report[name] = []);
     const done = Promise.withResolvers();
+    // No event tells that a socket never closes.
+    const deadline = setTimeout(() => fail(events.push("the socket never closed")), DEADLINE);
     dial(events, done.resolve);
     await done.promise;
+    clearTimeout(deadline);
   }
   console.log(JSON.stringify(report));
   await worker.terminate();

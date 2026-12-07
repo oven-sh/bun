@@ -488,6 +488,7 @@ impl<'p, 's> Checker<'p, 's> {
                 Query::Pat(..)
                     | Query::ParameterSymbol(..)
                     | Query::Symbol(_)
+                    | Query::TypeNode(..)
                     | Query::Return(..)
                     | Query::ReturnAtFirstLook(..)
             )

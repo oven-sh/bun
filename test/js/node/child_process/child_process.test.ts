@@ -9,6 +9,7 @@ import {
   isPosix,
   isRoot,
   isWindows,
+  libcPathForDlopen,
   nodeExe,
   runBunInstall,
   shellExe,
@@ -2515,6 +2516,44 @@ console.log(short);`;
     });
     const [stdout, exitCode] = await Promise.all([parent.stdout.text(), parent.exited]);
     expect({ stdout, exitCode }).toEqual({ stdout: "0\n", exitCode: 0 });
+  });
+
+  // More than two reads of 256 KiB have to be queued at the exit, so the socket needs a larger buffer than the default.
+  const maxSendBuffer = isLinux ? Number(fs.readFileSync("/proc/sys/net/core/wmem_max", "utf8")) : 0;
+  it.skipIf(maxSendBuffer < 1024 * 1024)("has all that a socket with a large buffer held read at 'exit'", async () => {
+    using dir = tempDir("stdio-large-buffer", {
+      "child.cjs": `const { dlopen, ptr } = require("bun:ffi");
+const { setsockopt } = dlopen(${JSON.stringify(libcPathForDlopen())}, {
+  setsockopt: { args: ["int", "int", "int", "ptr", "u32"], returns: "int" },
+}).symbols;
+if (setsockopt(2, 1, 7, ptr(new Int32Array([4 << 20])), 4) !== 0) throw new Error("setsockopt failed");
+for (let b = Buffer.alloc(800_000, "x"); b.length; ) b = b.subarray(require("fs").writeSync(2, b));
+`,
+      "parent.cjs": `const { spawn } = require("child_process");
+require("stream").setDefaultHighWaterMark(false, 1024 * 1024);
+const child = spawn("sh", ["-c", 'cat <&3 & exec "$0" child.cjs', process.execPath], {
+  stdio: ["ignore", "ignore", "pipe", "pipe"],
+});
+let read = 0;
+child.stderr.on("data", chunk => { read += chunk.length; });
+child.on("exit", () => {
+  console.log(read);
+  child.stdio[3].end();
+});
+// Emitted once the first read has found the socket empty.
+child.stderr.once("resume", () => {
+  // Until the waiter thread has reaped the child.
+  while (require("fs").existsSync("/proc/" + child.pid)) Bun.sleepSync(1);
+});
+`,
+    });
+    await using parent = Bun.spawn([bunExe(), "parent.cjs"], {
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1", BUN_GARBAGE_COLLECTOR_LEVEL: "0" },
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const [stdout, exitCode] = await Promise.all([parent.stdout.text(), parent.exited]);
+    expect({ stdout, exitCode }).toEqual({ stdout: "800000\n", exitCode: 0 });
   });
 
   it("runs afterEach() before a timer when the last of a child's output ends the test", async () => {

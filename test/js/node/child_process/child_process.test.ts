@@ -5,6 +5,7 @@ import {
   bunEnv,
   bunExe,
   isLinux,
+  isMacOS,
   isPosix,
   isRoot,
   isWindows,
@@ -810,6 +811,27 @@ describe("spawn()", () => {
     expect(end!).toBeDefined();
     expect(end! - start < 2000).toBe(true);
   });
+
+  it.skipIf(isWindows).each([0, 1, 1536, 2048, 2049, 30_000])(
+    "delivers a write of %d bytes as one chunk, whether it is there before the first read or not",
+    async size => {
+      for (const readsLate of [false, true]) {
+        using dir = tempDir("one-chunk", { data: Buffer.alloc(size, "x").toString() });
+        const child = spawn("sh", ["-c", "cat data; echo written >&2; read _; cat data"], { cwd: String(dir) });
+        if (readsLate) await once(child.stderr, "data");
+        const chunks: Buffer[] = [];
+        child.stdout.on("data", chunk => {
+          chunks.push(chunk);
+          child.stdin.end("\n");
+        });
+        if (size === 0) child.stdin.end("\n");
+        await once(child, "close");
+        expect(chunks.map(chunk => [Buffer.isBuffer(chunk), chunk.toString()])).toEqual(
+          size === 0 ? [] : Array(2).fill([true, Buffer.alloc(size, "x").toString()]),
+        );
+      }
+    },
+  );
 
   it("should allow us to set env", async () => {
     async function getChildEnv(env: any): Promise<object> {
@@ -2349,5 +2371,173 @@ describe.skipIf(!isPosix)("child.stdout pull nested in a 'data' event", () => {
     // The budget covers the failure modes: a symbolized ASAN report takes
     // several seconds, and the fixtures give up on their markers after 15 s so
     // their own error, not a test timeout, is what gets reported.
+  }, 30_000);
+});
+
+describe.skipIf(isWindows)("a child that stays ahead of the reader of its stderr", () => {
+  const files = {
+    "flood.cjs": `const fs = require("fs");
+const pad = Buffer.alloc(+process.argv[2], "x").toString();
+for (let i = 0; ; i++) for (let b = Buffer.from(i + pad + "\\n"); b.length; ) b = b.subarray(fs.writeSync(2, b));
+`,
+    "bytes.cjs": `const fs = require("fs");
+// Four writers, so that together they are faster than the kernel hands their bytes to the reader.
+if (!process.argv[2]) for (let i = 0; i < 3; i++) require("child_process").spawn(process.execPath, [__filename, "more"], { stdio: "inherit" });
+for (let i = 0, b = Buffer.from("x"); i < 100_000; ) i += fs.writeSync(2, b);
+`,
+  };
+  type Reader = (
+    cwd: string,
+    args: string[],
+    onChunk: (chunk: Uint8Array) => void,
+  ) => { kill(): void; ended: Promise<unknown> };
+  const nodeChild = (cwd: string, args: string[]) => {
+    const child = spawn(bunExe(), args, { cwd, env: bunEnv, stdio: ["ignore", "ignore", "pipe"] });
+    const closed = new Promise((resolve, reject) => child.on("close", resolve).on("error", reject));
+    return { stderr: child.stderr, kill: () => void child.kill("SIGKILL"), closed };
+  };
+  const readers: Record<string, Reader> = {
+    "a 'data' listener"(cwd, args, onChunk) {
+      const { stderr, kill, closed } = nodeChild(cwd, args);
+      stderr.on("data", onChunk);
+      return { kill, ended: closed };
+    },
+    "a 'data' listener that pauses for a tick"(cwd, args, onChunk) {
+      const { stderr, kill, closed } = nodeChild(cwd, args);
+      stderr.on("data", chunk => {
+        onChunk(chunk);
+        stderr.pause();
+        process.nextTick(() => stderr.resume());
+      });
+      return { kill, ended: closed };
+    },
+    "for await over a Node stream"(cwd, args, onChunk) {
+      const { stderr, kill, closed } = nodeChild(cwd, args);
+      const read = (async () => {
+        for await (const chunk of stderr) onChunk(chunk);
+      })();
+      return { kill, ended: Promise.all([read, closed]) };
+    },
+    "for await over a web stream"(cwd, args, onChunk) {
+      const child = Bun.spawn([bunExe(), ...args], { cwd, env: bunEnv, stdio: ["ignore", "ignore", "pipe"] });
+      const read = (async () => {
+        for await (const chunk of child.stderr) onChunk(chunk);
+      })();
+      return { kill: () => child.kill("SIGKILL"), ended: Promise.all([read, child.exited]) };
+    },
+  };
+
+  it.each(Object.entries(readers))("%s lets the event loop turn", async (_name, reader) => {
+    using dir = tempDir("stdio-flood", files);
+    const total = 300;
+    const pad = Buffer.alloc(20_000, "x").toString();
+    const chunks: Buffer[] = [];
+    let inThisTurn = 0;
+    let mostInOneTurn = 0;
+    let immediate = setImmediate(function turn() {
+      inThisTurn = 0;
+      immediate = setImmediate(turn);
+    });
+    const { kill, ended } = reader(String(dir), ["flood.cjs", String(pad.length)], chunk => {
+      if (chunks.push(Buffer.from(chunk)) >= total) return kill();
+      mostInOneTurn = Math.max(mostInOneTurn, ++inThisTurn);
+      // A listener slower than the child, so that the next read finds the socket filled again.
+      Bun.sleepSync(1);
+    });
+    try {
+      await ended;
+    } finally {
+      kill();
+      clearImmediate(immediate);
+    }
+
+    expect(chunks.length).toBeGreaterThanOrEqual(total);
+    // Twice (the pulls that a turn starts with, and its poll event) 32 reads and what was queued behind them.
+    expect(mostInOneTurn).toBeLessThan(total / 2);
+    const lines = Buffer.concat(chunks).toString().split("\n").slice(0, -1);
+    expect(lines.length).toBeGreaterThan(0);
+    expect(lines.findIndex((line, i) => line !== i + pad)).toBe(-1);
+  });
+
+  // Linux queues a few hundred writes of one byte, so a long chunk of them is a read that followed the writer.
+  it.skipIf(!isLinux).each(Object.entries(readers))(
+    "%s follows writes of one byte no more than once",
+    async (_name, reader) => {
+      using dir = tempDir("stdio-bytes", files);
+      const lengths: number[] = [];
+      await reader(String(dir), ["bytes.cjs"], chunk => void lengths.push(chunk.length)).ended;
+      expect(lengths.reduce((sum, length) => sum + length, 0)).toBe(400_000);
+      expect(lengths.filter(length => length >= 32 * 1024).length).toBeLessThanOrEqual(1);
+    },
+  );
+
+  // Where in the output a turn ends depends on its length, so each of these meets the exit at another point.
+  it.skipIf(!isLinux && !isMacOS).each([30, 34, 38, 42, 46, 50, 54, 58])(
+    "has all %d blocks read at 'exit', with the socket held open by its own child",
+    async blocks => {
+      const child = spawn("sh", ["-c", `cat <&3 & exec head -c ${blocks * 65536} /dev/zero >&2`], {
+        stdio: ["ignore", "ignore", "pipe", "pipe"],
+      });
+      let read = 0;
+      child.stderr!.on("data", chunk => {
+        read += chunk.length;
+        Bun.sleepSync(1);
+      });
+      const closed = new Promise((resolve, reject) => child.on("close", resolve).on("error", reject));
+      const readAtExit = await new Promise((resolve, reject) =>
+        child.on("exit", () => resolve(read)).on("error", reject),
+      );
+      (child.stdio[3] as import("node:stream").Writable).end();
+      await closed;
+      expect(readAtExit).toBe(blocks * 65536);
+    },
+  );
+
+  it.skipIf(!isLinux)("has all lines read at 'exit' when a thread waits for the child", async () => {
+    const script = `const { spawn } = require("child_process");
+let short = 0;
+for (let i = 0; i < 20; i++) {
+  const child = spawn("sh", ["-c", "cat <&3 & i=0; while [ $i -lt 1500 ]; do echo line >&2; i=$((i+1)); done"], {
+    stdio: ["ignore", "ignore", "pipe", "pipe"],
+  });
+  let read = 0;
+  child.stderr.on("data", chunk => { read += chunk.length; Bun.sleepSync(1); });
+  const closed = new Promise(resolve => child.on("close", resolve));
+  await new Promise(resolve => child.on("exit", resolve));
+  if (read !== 7500) short++;
+  child.stdio[3].end();
+  await closed;
+}
+console.log(short);`;
+    const parent = Bun.spawn([bunExe(), "-e", script], {
+      env: { ...bunEnv, BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1", BUN_GARBAGE_COLLECTOR_LEVEL: "0" },
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const [stdout, exitCode] = await Promise.all([parent.stdout.text(), parent.exited]);
+    expect({ stdout, exitCode }).toEqual({ stdout: "0\n", exitCode: 0 });
+  });
+
+  it("runs afterEach() before a timer when the last of a child's output ends the test", async () => {
+    using dir = tempDir("stdio-test-step", {
+      "order.test.ts": `import { afterAll, afterEach, test } from "bun:test";
+let late = 0, hasEnded = false;
+const timer = setInterval(() => { if (hasEnded) late++; }, 1);
+afterEach(() => { hasEnded = false; });
+afterAll(() => { clearInterval(timer); console.log("late: " + late); });
+for (let i = 0; i < 60; i++) test("test " + i, async () => {
+  const child = Bun.spawn(["head", "-c", "3000000", "/dev/zero"], { stdio: ["ignore", "pipe", "ignore"] });
+  for await (const chunk of child.stdout) Bun.sleepSync(1);
+  hasEnded = true;
+});
+`,
+    });
+    await using parent = Bun.spawn([bunExe(), "test", "order.test.ts"], {
+      cwd: String(dir),
+      env: bunEnv,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const [stdout, exitCode] = await Promise.all([parent.stdout.text(), parent.exited]);
+    expect(stdout).toContain("late: 0\n");
+    expect(exitCode).toBe(0);
   }, 30_000);
 });

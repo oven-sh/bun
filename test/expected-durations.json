@@ -53055,6 +53055,10 @@
     "windows": 14000,
     "windows-aarch64": 13600
   },
+  "cli/check/unrequested-return-types-of-signatures.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/values-made-in-one-loop.test.ts": {
     "default": 650,
     "asan": 890,

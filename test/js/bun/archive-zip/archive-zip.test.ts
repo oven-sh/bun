@@ -3020,7 +3020,9 @@ describe.concurrent.each([
     symlinkSync("real", join(String(dir), "via"));
     const entries = ["real/file", "via/file"].map(name => ({ name, data: name }));
     expect(await extract(entries, dir)).toBe(2);
-    expect(readFileSync(join(String(dir), "real/file"), "utf8")).toBe("via/file");
+    expect(readFileSync(join(String(dir), "real/file"), "utf8")).toBeOneOf(
+      isZip ? ["real/file", "via/file"] : ["via/file"],
+    );
   });
 
   describe("a directory that is not there yet", () => {
@@ -3057,6 +3059,19 @@ describe.concurrent.each([
       const names = ["0", "1", "2", "3"];
       expect(await Promise.all(names.map(name => extract([{ name }], join(String(dir), "out"))))).toEqual([1, 1, 1, 1]);
       expect(listing(String(dir))).toEqual(["out", ...names.map(name => `out/${name}`)]);
+    });
+
+    test.if(isLinux || isMacOS)("does not take the place of an empty one that is there by then", async () => {
+      using dir = tempDir("zip-new", {});
+      const out = join(String(dir), "out");
+      const many = Array.from({ length: 300 }, (_, i) => ({ name: `${i}`, data: text }));
+      const extracted = extract(many, out);
+      for (const end = Date.now() + 4000; !readdirSync(String(dir)).length && Date.now() < end;);
+      const isFirst = mkdirSync(out, { recursive: true, mode: 0o700 }) !== undefined;
+      const { ino } = lstatSync(out);
+      expect(await extracted).toBe(300);
+      expect([lstatSync(out).ino, permissions(out) === 0o700, readdirSync(out).length]).toEqual([ino, isFirst, 300]);
+      expect(readdirSync(String(dir))).toEqual(["out"]);
     });
 
     test.skipIf(!isPosix)("has the permissions of any other", async () => {
@@ -3503,6 +3518,44 @@ describe.concurrent("the password option", () => {
         expect(await failure(read([{ ...entry, ...change }]))).toEqual(damagedOrOther);
       }
     }
+  });
+
+  const aes = winZipAes(password, { name: "a", data: "a" });
+  const unknown = 'unsupported ZIP feature: entry "a" uses another encryption method than ZipCrypto or that of WinZip';
+  const disagree = 'invalid ZIP archive: local and central encryption flags disagree for entry "a"';
+  const sizes = 'invalid ZIP archive: local and central header crc-32 or sizes disagree for entry "a"';
+  test.each<[string, Partial<Raw>, string | undefined]>([
+    ["no field in the local header", { local: { extra: Buffer.of() } }, undefined],
+    ["a field that was never filled in", { local: { extra: aesField(0, 0, 0) } }, undefined],
+    ["the same field twice", { extra: Buffer.concat([aes.extra!, aes.extra!]) }, undefined],
+    ["a long field", { extra: field(0x9901, aes.extra!.subarray(4), Buffer.of(0)) }, undefined],
+    ["no field", { extra: Buffer.of() }, unknown],
+    ["no field in the central header", { extra: Buffer.of(), local: { extra: aes.extra } }, unknown],
+    ["version 0", { extra: aesField(0, 3, 0) }, unknown],
+    ["version 3", { extra: aesField(3, 3, 0) }, unknown],
+    ["version 258", { extra: aesField(258, 3, 0) }, unknown],
+    ["strength 0", { extra: aesField(2, 0, 0) }, unknown],
+    ["strength 4", { extra: aesField(2, 4, 0) }, unknown],
+    ["another vendor", { extra: field(0x9901, u16(2), Buffer.from("EA"), Buffer.of(3), u16(0)) }, unknown],
+    ["a short field", { extra: field(0x9901, aes.extra!.subarray(4, 10)) }, unknown],
+    ["strong encryption", { flags: 0x41 }, unknown],
+    ["masked headers", { flags: 0x2001 }, unknown],
+    ["two methods", { local: { extra: aesField(2, 3, 8) } }, disagree],
+    ["two versions", { local: { extra: aesField(1, 3, 0) } }, disagree],
+    ["two strengths", { local: { extra: aesField(2, 1, 0) } }, disagree],
+    ["two fields", { extra: Buffer.concat([aes.extra!, aesField(2, 3, 8)]) }, disagree],
+    ["no sizes in the local header", { flags: 9, local: { size: 0, compressedSize: 0 } }, undefined],
+    ["other sizes in the local header", { flags: 9, local: { size: 0, compressedSize: 28 } }, sizes],
+    ["no length in the local header", { local: { compressedSize: 0xffffffff } }, sizes],
+    ["no flag", { flags: 0 }, 'unsupported ZIP feature: entry "a" uses compression method 99'],
+    ["bzip2", { extra: aesField(2, 3, 12) }, 'unsupported ZIP feature: entry "a" uses compression method 12'],
+    ["AES in AES", { extra: aesField(2, 3, 99) }, 'unsupported ZIP feature: entry "a" uses compression method 99'],
+    ["patch data", { flags: 0x21 }, 'unsupported ZIP feature: entry "a" is patch data'],
+  ])("AES with %s", async (_, change, message) => {
+    const entries = [{ ...aes, ...change }];
+    if (message === undefined) return expect(await read(entries)).toEqual({ a: "a" });
+    expect(await failure(read(entries))).toMatchObject({ message });
+    expect(await failure(read(entries, {}))).toMatchObject({ message });
   });
 
   test("a directory with more than the encryption of nothing has contents", async () => {
@@ -4005,6 +4058,17 @@ describe.concurrent("a file system that cannot do everything", () => {
     const result = await runWith({ renameat: errno, renameat2: errno }, script, dir);
     expect(result).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
     expect(listing(String(dir))).toEqual(["in.zip", "out", "out/a", "out/a/b"]);
+  });
+
+  it("renames without flags only", async () => {
+    using dir = tempDir("zip-limited", { "in.zip": build([{ name: "a" }, { name: "b", data: "b", crc32: 1 }]) });
+    const script = `
+      restrict();
+      const archive = new Bun.Archive(Bun.file("in.zip"));
+      console.log(await archive.extract("all").catch(error => error.code), await archive.extract("out", { glob: "a" }));`;
+    const result = await runWith({ renameat2: ENOSYS }, script, dir);
+    expect(result).toEqual({ stdout: "ERR_ZIP_ENTRY_CORRUPT 1\n", stderr: "", exitCode: 0 });
+    expect(listing(String(dir))).toEqual(["in.zip", "out", "out/a"]);
   });
 
   it.each(["EACCES", "EPERM", "EROFS"])("takes neither symlinks nor files, with %s", async code => {

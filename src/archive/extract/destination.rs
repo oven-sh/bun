@@ -267,7 +267,20 @@ impl Stage {
     }
 
     fn rename_to(&mut self, name: Path) -> bun_sys::Result<()> {
-        bun_sys::renameat(&self.parent, &self.draft, &self.parent, &name)?;
+        let parent = self.parent.fd();
+        let rename = || bun_sys::renameat(parent, &self.draft, parent, &name);
+        // Otherwise, it takes the place of an empty directory.
+        #[cfg(unix)]
+        let rename = || {
+            let mode = bun_sys::RenameMode::NoReplace;
+            bun_sys::renameat2(parent, &self.draft, parent, &name, mode).or_else(|err| {
+                match err.get_errno() {
+                    E::EEXIST => Err(err),
+                    _ => rename(),
+                }
+            })
+        };
+        rename()?;
         self.draft = name;
         Ok(())
     }

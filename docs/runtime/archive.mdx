@@ -225,7 +225,7 @@ The rules below are the same for tarballs and zip archives, with or without a gl
 **What is already there**
 
 - Bun removes a file or symlink that is in the place of a file or symlink entry, and creates a new one. It does not write to the old file. A file entry does not replace a directory, or a symlink to one.
-- Of several files or symlinks with the same name, the last one wins. That includes `a` and `A` where the file system takes one for the other.
+- Of several files or symlinks with the same name, the last one wins. That includes `a` and `A` where the file system takes one for the other. If a symlink that is already there leads two files of a zip archive to the same path, either one can win.
 - A symlink entry does not replace a directory or an extracted file. If Bun extracts an entry through a symlink that is already there, it replaces no symlink either.
 - On Linux and macOS, Bun follows a relative symlink that stays inside the target directory. It doesn't write through one that leads out of it, or that has an absolute target.
 

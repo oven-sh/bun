@@ -778,10 +778,12 @@ impl EntryFilesAheadOfParent {
     /// chunk too, so that they still run ahead of the files of the parent (`is_in_parent`) that follow them.
     /// A file moves only when all that ran ahead of it still does, when it cannot tell which chunk holds it, and when
     /// no top-level await is in it or in a file that it imports: the chunk of an `import()` target imports the parent.
+    /// `entry_file_stays`: the chunk of the entry point has to hold its file.
     fn find(
         &mut self,
         this: &LinkerContext,
         entry_id: usize,
+        entry_file_stays: bool,
         is_own: impl Fn(u32) -> bool,
         is_in_parent: impl Fn(u32) -> bool,
     ) -> &[u32] {
@@ -791,7 +793,7 @@ impl EntryFilesAheadOfParent {
         self.stack.clear();
         self.stays.set_all(false);
         self.entered.set_all(false);
-        let moves = self.walk(this, entry_id, is_own, is_in_parent);
+        let moves = self.walk(this, entry_id, entry_file_stays, is_own, is_in_parent);
         for &file in &self.own {
             self.position[file as usize] = Self::NOWHERE;
         }
@@ -808,6 +810,7 @@ impl EntryFilesAheadOfParent {
         &mut self,
         this: &LinkerContext,
         entry_id: usize,
+        entry_file_stays: bool,
         is_own: impl Fn(u32) -> bool,
         is_in_parent: impl Fn(u32) -> bool,
     ) -> Option<(usize, bool)> {
@@ -845,9 +848,8 @@ impl EntryFilesAheadOfParent {
         // An external `import` loads ahead of its whole chunk. `stays` has the files with one that follows a file that
         // the parent chunk runs, or can run: a file of the parent can start the same wrapped file.
         let mut parent_can_have_run = false;
-        stack.push(Frame::Enter(
-            this.graph.entry_points.items_source_index()[entry_id],
-        ));
+        let entry_file = this.graph.entry_points.items_source_index()[entry_id];
+        stack.push(Frame::Enter(entry_file));
         while let Some(frame) = stack.pop() {
             let file = match frame {
                 Frame::Enter(file) => {
@@ -914,6 +916,7 @@ impl EntryFilesAheadOfParent {
                 continue;
             }
             if stays.is_set(file as usize)
+                || (entry_file_stays && file == entry_file)
                 || flags[file as usize].is_async_or_has_async_dependency
                 || Self::can_tell_its_chunk(this, file)
             {
@@ -1118,24 +1121,29 @@ pub(crate) fn merge_small_chunks(
     // need to its module namespace (Rollup's `preserveEntrySignatures:
     // "exports-only"`). Chunks loaded together with it still fold into each
     // other. `--compile` leaves the chunks of user entry points alone too.
+    // Such a chunk keeps the entry point's file. A file that the entry point
+    // imports can leave it (`EntryFilesAheadOfParent`): that adds no binding.
     let export_aliases = this.graph.meta.items_sorted_and_filtered_export_aliases();
     let loaders = this.parse_graph().input_files.items_loader();
     // The host can load such a file as `entry.js?v=1`; an `import "./entry.js"` in a chunk would then run it a second time.
     let host_names_url = |source_index: usize| {
         !this.options.entry_naming_has_hash && loaders[source_index] != Loader::Html
     };
+    let keeps_its_file = |entry_id: usize| {
+        (!is_dynamic_entry(entry_id) && this.options.compile_mode.is_executable())
+            || !export_aliases[entry_source_indices[entry_id] as usize].is_empty()
+    };
     let keeps_its_files = |entry_id: usize| {
         let source_index = entry_source_indices[entry_id] as usize;
-        (!is_dynamic_entry(entry_id) && this.options.compile_mode.is_executable())
-            || flags[source_index].wrap == WrapKind::Cjs
+        flags[source_index].wrap == WrapKind::Cjs
             || flags[source_index].needs_synthetic_default_export
-            || !export_aliases[source_index].is_empty()
     };
     // A user entry point with a top-level await is still evaluating when an `import()` that it awaits links: a chunk
     // that imported its chunk would wait on it forever.
     let pin_entry_chunk = |entry_id: usize| {
         let source_index = entry_source_indices[entry_id] as usize;
         keeps_its_files(entry_id)
+            || keeps_its_file(entry_id)
             || (!is_dynamic_entry(entry_id)
                 && (host_names_url(source_index)
                     || flags[source_index].is_async_or_has_async_dependency))
@@ -1493,6 +1501,7 @@ pub(crate) fn merge_small_chunks(
                 let moved = ahead_of_parent.find(
                     this,
                     entry_id,
+                    keeps_its_file(entry_id),
                     |file| group_of_file[file as usize] == own,
                     |file| joins_parent.is_set(group_of_file[file as usize]),
                 );

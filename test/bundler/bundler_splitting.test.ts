@@ -842,6 +842,14 @@ describe("bundler", () => {
       { entryPoints: ["/index.js", "/admin.js"] },
     ],
     ["WithMinChunkSize", {}, "index app\nsettings app", `"index"`, { minChunkSize: 1024 * 1024 }],
+    // The chunk of an entry point with exports keeps its file. setup.js can leave it.
+    [
+      "EntryHasExports",
+      { "/index.js": setupBeforeShared["/index.js"] + `export const x = 1;` },
+      "index app\nsettings app",
+      `"index"`,
+      {},
+    ],
     // index.js runs what it imports itself. Its file goes along when one of these must run ahead of the shared code.
     [
       "FollowsCommonJSPackage",
@@ -922,6 +930,36 @@ describe("bundler", () => {
       run: { file: "/out/index.js", stdout },
     });
   }
+  // setup.js leaves the chunk of index.js. index.js exports the binding of setup.js from the chunk that holds it now.
+  itBundled("splitting/EntryWithExportsKeepsSignatureWhenSetupImportMoves", {
+    files: {
+      ...setupBeforeShared,
+      "/index.js": /* js */ `
+        import "./setup.js";
+        import { Store } from "./store.js";
+        console.log("index", new Store().name);
+        export { appName } from "./setup.js";
+        export const settings = import("./settings.js");
+      `,
+      "/setup.js": `globalThis.APP = { name: "app" }; export const appName = globalThis.APP.name;`,
+      "/run.js": /* js */ `
+        const m = await import("./out/index.js");
+        await m.settings;
+        console.log(Object.keys(m).sort().join(), m.appName);
+      `,
+    },
+    entryPoints: ["/index.js"],
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    onAfterBundle(api) {
+      noChunkImportsIndex(api);
+      expect(outputsWith(api, `"index"`)).toEqual(["index.js"]);
+      expect(outputsWith(api, "globalThis.APP = ")).toEqual([chunkContaining(api, "class Store")]);
+    },
+    run: { file: "/run.js", stdout: "index app\nsettings app\nappName,settings app" },
+  });
   itBundled("splitting/EntrySetupImportsRunInOrderBeforeSharedCode", {
     files: {
       ...setupBeforeShared,
@@ -1262,7 +1300,12 @@ describe("bundler", () => {
       },
       {},
     ],
-    ["EntryHasExports", { "/index.js": setupBeforeShared["/index.js"] + `export const x = 1;` }, {}],
+    // index.js has exports, so its chunk holds it. It cannot go along with setup.js, which has to follow the package.
+    [
+      "EntryWithExportsFollowsCommonJSPackage",
+      { ...sharedPackage, "/index.js": `import "shared";\n` + setupBeforeShared["/index.js"] + `export const x = 1;` },
+      {},
+    ],
     // The chunk of an `import()` target imports the shared chunk. While a file there awaits that target, neither finishes.
     ["HasTopLevelAwait", { "/setup.js": `globalThis.APP = { name: "app" }; await 0;` }, {}],
     [

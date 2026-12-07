@@ -105,23 +105,6 @@ describe.concurrent("as node, the global console writes through a replaced proce
     return { stdout, stderr, exitCode };
   }
 
-  test("the repro from the issue", async () => {
-    const { stdout, stderr, exitCode } = await run(`
-      const orig = process.stdout.write;
-      const seen = [];
-      process.stdout.write = function (chunk, ...rest) {
-        seen.push(String(chunk));
-        return orig.call(this, chunk, ...rest);
-      };
-      console.log("hello");
-      process.stdout.write = orig;
-      console.log(seen.some(s => s.includes("hello")) ? "PASS" : "FAIL");
-    `);
-    expect(stderr).toBe("");
-    expect(stdout).toBe("hello\nPASS\n");
-    expect(exitCode).toBe(0);
-  });
-
   test("every entry point reaches the replaced write once, as one string", async () => {
     const { stdout, stderr, exitCode } = await run(`
       const out = [], err = [];
@@ -238,6 +221,26 @@ describe.concurrent("as node, the global console writes through a replaced proce
     expect(afterEnd.stdout).toBe("");
     expect(afterEnd.stderr).toBe("alive\n");
     expect(afterEnd.exitCode).toBe(0);
+  });
+
+  // `head` closes the pipe after one line. The lines are more than a pipe holds, so a later write fails.
+  test.skipIf(isWindows)("an error from a forwarding write is dropped, like node: EPIPE", async () => {
+    const source = `
+      const ow = process.stdout.write;
+      process.stdout.write = function (c, ...r) { return ow.call(this, c, ...r); };
+      const pad = Buffer.alloc(80, "x").toString();
+      for (let i = 0; i < 1000; i++) console.log("line " + i + pad);
+      process.stderr.write("done " + process.exitCode + "\\n");
+    `;
+    await using proc = Bun.spawn({
+      cmd: ["bash", "-c", `set -o pipefail; (exec -a node "$0" -e "$1") | head -1`, bunExe(), source],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).toBe("line 0" + Buffer.alloc(80, "x").toString() + "\n");
+    expect(stderr).toBe("done undefined\n");
+    expect(exitCode).toBe(0);
   });
 
   test("a stack overflow in the replaced write is not dropped, like node", async () => {

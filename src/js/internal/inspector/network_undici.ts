@@ -3,16 +3,13 @@ const DateNow = Date.now;
 
 const {
   kInspectorRequestId,
-  kResourceType,
   getMonotonicTime,
   getNextRequestId,
   registerDiagnosticChannels,
   sniffMimeType,
 } = require("internal/inspector/network");
 const { Network } = require("node:inspector");
-const { Buffer } = require("node:buffer");
 
-// Convert an undici request headers array to a plain object (Map<string, string>)
 function requestHeadersArrayToDictionary(headers) {
   const dict: Record<string, string> = {};
   let charset;
@@ -31,7 +28,6 @@ function requestHeadersArrayToDictionary(headers) {
   return [dict, charset, mimeType];
 }
 
-// Convert an undici response headers array to a plain object (Map<string, string>)
 function responseHeadersArrayToDictionary(headers) {
   const dict: Record<string, string> = {};
   let charset;
@@ -87,7 +83,7 @@ function onClientRequestError({ request, error }) {
   Network.loadingFailed({
     requestId: request[kInspectorRequestId],
     timestamp: getMonotonicTime(),
-    type: kResourceType.Fetch,
+    type: "Fetch",
     errorText: error.message,
   });
 }
@@ -128,7 +124,7 @@ function onClientResponseHeaders({ request, response }) {
   Network.responseReceived({
     requestId: request[kInspectorRequestId],
     timestamp: getMonotonicTime(),
-    type: kResourceType.Fetch,
+    type: "Fetch",
     response: {
       url,
       status: response.statusCode,

@@ -14,6 +14,7 @@
 #include <JavaScriptCore/MarkedSpaceInlines.h>
 #include <JavaScriptCore/SubspaceInlines.h>
 #include <wtf/Scope.h>
+#include <wtf/SetForScope.h>
 #include <wtf/Condition.h>
 #include <wtf/NeverDestroyed.h>
 #include "ScriptExecutionContext.h"
@@ -1028,6 +1029,11 @@ public:
     }
 
     void drainSynchronously();
+    void drainWhilePaused()
+    {
+        SetForScope isPaused(inPauseLoop, true);
+        drainSynchronously();
+    }
 
     Vector<String>& buffered() { return m_buffered; }
     void clear() { m_buffered.clear(); }
@@ -1037,7 +1043,6 @@ public:
     unsigned dispatchDepth = 0;
     bool drainPosted = false;
     bool inPauseLoop = false;
-    ScriptExecutionContextIdentifier scriptExecutionContextIdentifier {};
     // Weak: the callback is owned by the node:inspector module. A strong
     // process-lifetime root here would pin the whole realm at VM teardown.
     JSC::Weak<JSC::JSObject> onMessages;
@@ -1091,13 +1096,8 @@ void InProcessInspectorChannel::drainSynchronously()
 
 static void drainInProcessInspectorWhilePaused(Zig::GlobalObject* globalObject)
 {
-    auto& channel = inProcessInspectorChannel();
-    bool wasInPauseLoop = channel.inPauseLoop;
-    channel.inPauseLoop = true;
-    channel.drainSynchronously();
-    channel.inPauseLoop = wasInPauseLoop;
-    if (!wasInPauseLoop && channel.dispatchDepth == 0)
-        finishDeferredInProcessDetach(globalObject);
+    inProcessInspectorChannel().drainWhilePaused();
+    finishDeferredInProcessDetach(globalObject);
 }
 
 // Pause loop: defer to the remote connection loop when one is attached; otherwise deliver
@@ -1110,18 +1110,13 @@ static void inProcessRunWhilePaused(JSC::JSGlobalObject& globalObject, bool& isD
         return;
     }
     pauseNumber++;
-    auto& channel = inProcessInspectorChannel();
-    bool wasInPauseLoop = channel.inPauseLoop;
-    channel.inPauseLoop = true;
-    channel.drainSynchronously();
-    channel.inPauseLoop = wasInPauseLoop;
+    inProcessInspectorChannel().drainWhilePaused();
     if (!isDoneProcessingEvents) {
         if (auto* debugger = globalObject.debugger())
             debugger->continueProgram();
         isDoneProcessingEvents = true;
     }
-    if (!wasInPauseLoop && channel.dispatchDepth == 0)
-        finishDeferredInProcessDetach(static_cast<Zig::GlobalObject*>(&globalObject));
+    finishDeferredInProcessDetach(static_cast<Zig::GlobalObject*>(&globalObject));
 }
 
 class JSBunInspectorConnection final : public JSC::JSDestructibleObject {
@@ -1683,7 +1678,7 @@ static void closeServerOfWorker(ScriptExecutionContextIdentifier context)
     }
     if (!state)
         return;
-    auto forget = [context, state](ScriptExecutionContext* = nullptr) {
+    auto forget = [context, state] {
         state->controlCallback.clear();
         Locker<Lock> locker(nodeInspectorStatesLock);
         nodeInspectorStates().remove(context);
@@ -1833,14 +1828,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_dispatchInProcessInspectorMessage, (JSGlobal
     RETURN_IF_EXCEPTION(scope, {});
 
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto* context = globalObject->scriptExecutionContext();
     auto& channel = inProcessInspectorChannel();
     channel.discarding = false;
     if (JSC::JSObject* callback = callFrame->argument(1).getObject())
         channel.onMessages = JSC::Weak<JSC::JSObject>(callback);
     if (!channel.connected) {
         channel.connected = true;
-        channel.scriptExecutionContextIdentifier = context->identifier();
         ensureBunInspectorController(globalObject);
         globalObject->setInspectable(true);
         auto& debuggable = globalObject->inspectorDebuggable();
@@ -1853,8 +1846,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_dispatchInProcessInspectorMessage, (JSGlobal
     channel.dispatchDepth++;
     dispatchToInspector(globalObject, WTF::move(message));
     channel.dispatchDepth--;
-    if (channel.dispatchDepth == 0 && !channel.inPauseLoop)
-        finishDeferredInProcessDetach(globalObject);
+    finishDeferredInProcessDetach(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     if (auto* debugger = reinterpret_cast<Inspector::JSGlobalObjectDebugger*>(globalObject->debugger()))
         debugger->runWhilePausedCallback = inProcessRunWhilePaused;

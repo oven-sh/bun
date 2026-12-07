@@ -3001,9 +3001,7 @@ impl RunCommand {
 
     /// `--vfs-load`. `internal/vfs/load` mounts the source and finds the entry point in it.
     pub(crate) fn exec_vfs_load(ctx: &mut ContextData, source: &[u8]) -> crate::Result<()> {
-        let mut arguments = ctx.positionals.clone();
-        arguments.append(&mut ctx.passthrough);
-        ctx.passthrough = arguments;
+        ctx.passthrough.splice(..0, ctx.positionals.clone());
         let mut cwd_buf = bun_paths::path_buffer_pool::get();
         let cwd = crate::cli::getcwd_or_exe_dir(&mut cwd_buf);
         let path = bun_paths::Path::resolve(&[cwd, source]);
@@ -3104,9 +3102,7 @@ impl RunCommand {
         }
         if !names_file {
             if interactive || Output::is_stdin_tty() {
-                let mut arguments = std::mem::take(&mut ctx.positionals);
-                arguments.append(&mut ctx.passthrough);
-                ctx.passthrough = arguments;
+                ctx.passthrough.splice(..0, ctx.positionals.drain(..));
                 return Self::exec_node_repl(ctx);
             }
             Self::exec_node_main(ctx, NodeMain::Stdin);
@@ -3263,9 +3259,7 @@ impl RunCommand {
             let _ = bun_sys::File::borrow(&Fd::stdin()).read_to_end_into(&mut source);
             ctx.runtime_options.eval.script = source.leak();
         }
-        let mut arguments = std::mem::take(&mut ctx.positionals);
-        arguments.append(&mut ctx.passthrough);
-        ctx.passthrough = arguments;
+        ctx.passthrough.splice(..0, ctx.positionals.drain(..));
         ctx.debug.hot_reload = cli::command::HotReload::None;
         if let Err(err) = Self::boot_main(ctx, BootMain::Node(main)) {
             Self::boot_failed_exit(ctx, b"node", &err);

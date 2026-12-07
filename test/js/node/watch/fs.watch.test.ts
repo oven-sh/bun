@@ -5,6 +5,7 @@ import {
   bunExe,
   bunRun,
   bunRunAsScript,
+  expectToEndAtThrow,
   isASAN,
   isDebug,
   isLinux,
@@ -2341,82 +2342,29 @@ test("fs.watch wrapper reference survives GC across event, abort and close paths
   expect(exitCode).toBe(0);
 }, 30_000);
 
-test("fs.watch callback throw is a fatal uncaught exception", async () => {
-  using dir = tempDir("watch-throw", {});
-  const fixture = `
+describe("a callback that throws", () => {
+  const keepsWriting = `
     const fs = require("node:fs");
-    const dir = ${JSON.stringify(String(dir))};
-    fs.watch(dir, () => {
-      throw new Error("watch-boom");
-    });
-    // Rewrite until the watcher fires; the fatal exit ends the process.
-    setInterval(() => fs.writeFileSync(dir + "/x", String(Date.now())), 20);
-  `;
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "-e", fixture],
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: "",
-    stderr: expect.stringContaining("watch-boom"),
-    exitCode: 1,
-  });
-});
+    const timer = setInterval(() => fs.writeFileSync(__dirname + "/x", String(Date.now())), 20);`;
 
-test("fs.promises.watch throwing ignore matcher is a fatal uncaught exception", async () => {
-  using dir = tempDir("pwatch-throw", {});
-  const fixture = `
-    const fs = require("node:fs");
-    const dir = ${JSON.stringify(String(dir))};
-    (async () => {
-      for await (const e of fs.promises.watch(dir, { ignore: () => { throw new Error("ignore-boom"); } })) {
-      }
-    })();
-    setInterval(() => fs.writeFileSync(dir + "/x", String(Date.now())), 20);
-  `;
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "-e", fixture],
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: "",
-    stderr: expect.stringContaining("ignore-boom"),
-    exitCode: 1,
-  });
-});
+  test.each([
+    `fs.watch(__dirname, boom)`,
+    `(async () => { for await (const _ of fs.promises.watch(__dirname, { ignore: boom })); })()`,
+  ])("ends the process: %s", watch => expectToEndAtThrow(keepsWriting + watch));
 
-test("fs.watch callback throw reaches an uncaughtException handler", async () => {
-  using dir = tempDir("watch-caught", {});
-  const fixture = `
-    const fs = require("node:fs");
-    const dir = ${JSON.stringify(String(dir))};
-    process.on("uncaughtException", err => {
-      console.log("CAUGHT:" + err.message);
-      watcher.close();
-      clearInterval(timer);
+  test("reaches an 'uncaughtException' listener", async () => {
+    using dir = tempDir("watch-caught", {
+      "index.cjs": `${keepsWriting}
+        const watcher = fs.watch(__dirname, () => { throw new Error("boom"); });
+        process.on("uncaughtException", error => {
+          console.log("caught", error.message);
+          watcher.close();
+          clearInterval(timer);
+        });`,
     });
-    const watcher = fs.watch(dir, () => {
-      throw new Error("watch-boom");
-    });
-    const timer = setInterval(() => fs.writeFileSync(dir + "/x", String(Date.now())), 20);
-  `;
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "-e", fixture],
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: expect.stringContaining("CAUGHT:watch-boom"),
-    stderr: "",
-    exitCode: 0,
+    const result = await bunRun(path.join(String(dir), "index.cjs"));
+    expect(result.stdout).toStartWith("caught boom");
+    expect(result).toSpawn();
   });
 });
 

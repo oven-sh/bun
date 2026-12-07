@@ -36,11 +36,11 @@ namespace Bun {
 
 using namespace JSC;
 
-static JSValue callMember(JSGlobalObject* globalObject, JSObject* object, ASCIILiteral name, const ArgList& args)
+static JSValue callMember(JSGlobalObject* globalObject, JSValue object, ASCIILiteral name, const ArgList& args)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue function = object->get(globalObject, Identifier::fromString(vm, name));
+    JSValue function = object.get(globalObject, Identifier::fromString(vm, name));
     RETURN_IF_EXCEPTION(scope, {});
     JSValue result = call(globalObject, function, getCallData(function), jsUndefined(), args);
     RETURN_IF_EXCEPTION(scope, {});
@@ -55,43 +55,37 @@ static JSValue callHook(Zig::GlobalObject* globalObject, ASCIILiteral name, cons
     return result.isUndefined() ? JSValue() : result;
 }
 
+JSValue callExportOfInternalModule(JSGlobalObject* lexicalGlobalObject, InternalModuleRegistry::Field module, ASCIILiteral name, const ArgList& args)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSValue exports = DeclaredModuleLoad::requireNamedAtRunTime(globalObject, module, ErrorCode::MODULE_NOT_FOUND);
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, callMember(globalObject, exports, name, args));
+}
+
+JSValue callExportForCommandLine(JSGlobalObject* lexicalGlobalObject, InternalModuleRegistry::Field module, ASCIILiteral name, const ArgList& args)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSValue exports = DeclaredModuleLoad::requireForCommandLine(globalObject, module);
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, callMember(globalObject, exports, name, args));
+}
+
 JSValue setUpModuleHooksThread(Zig::GlobalObject* globalObject, JSValue workerData)
 {
-    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     globalObject->isModuleHooksThread = true;
-    JSValue thread = DeclaredModuleLoad::requireNamedAtRunTime(globalObject, InternalModuleRegistry::InternalModulesHooksThread, ErrorCode::MODULE_NOT_FOUND);
-    RETURN_IF_EXCEPTION(scope, {});
     MarkedArgumentBuffer args;
     args.append(workerData);
-    RELEASE_AND_RETURN(scope, callMember(globalObject, asObject(thread), "setUpThread"_s, args));
-}
-
-JSValue callModuleHooksExport(JSGlobalObject* lexicalGlobalObject, ASCIILiteral name, const ArgList& args)
-{
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    JSValue hooks = DeclaredModuleLoad::requireNamedAtRunTime(globalObject, InternalModuleRegistry::InternalModulesHooks, ErrorCode::MODULE_NOT_FOUND);
-    RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, callMember(globalObject, asObject(hooks), name, args));
-}
-
-JSValue callModuleDefaultsExport(JSGlobalObject* lexicalGlobalObject, ASCIILiteral name, const ArgList& args)
-{
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    JSValue defaults = DeclaredModuleLoad::requireNamedAtRunTime(globalObject, InternalModuleRegistry::InternalModulesDefaults, ErrorCode::MODULE_NOT_FOUND);
-    RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, callMember(globalObject, asObject(defaults), name, args));
+    return callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesHooksThread, "setUpThread"_s, args);
 }
 
 JSValue loadModuleSourceObject(Zig::GlobalObject* globalObject, JSString* key)
 {
-    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    JSValue sourcePhase = DeclaredModuleLoad::requireNamedAtRunTime(globalObject, InternalModuleRegistry::InternalModulesEsmSourcePhase, ErrorCode::MODULE_NOT_FOUND);
-    RETURN_IF_EXCEPTION(scope, {});
     MarkedArgumentBuffer args;
     args.append(key);
-    RELEASE_AND_RETURN(scope, callMember(globalObject, asObject(sourcePhase), "loadModuleSourceObject"_s, args));
+    return callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesEsmSourcePhase, "loadModuleSourceObject"_s, args);
 }
 
 static bool mayBeWasm(StringView key)
@@ -115,12 +109,10 @@ NEVER_INLINE JSValue wrapWasmModule(Zig::GlobalObject* globalObject, JSString* k
         if (!mayBeWasm(view)) [[likely]]
             return {};
     }
-    JSValue sourcePhase = DeclaredModuleLoad::requireNamedAtRunTime(globalObject, InternalModuleRegistry::InternalModulesEsmSourcePhase, ErrorCode::MODULE_NOT_FOUND);
-    RETURN_IF_EXCEPTION(scope, {});
     MarkedArgumentBuffer args;
     args.append(key);
     args.append(source);
-    JSValue result = callMember(globalObject, asObject(sourcePhase), "wrapWasmModule"_s, args);
+    JSValue result = callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesEsmSourcePhase, "wrapWasmModule"_s, args);
     RETURN_IF_EXCEPTION(scope, {});
     return result.isUndefined() ? JSValue() : result;
 }

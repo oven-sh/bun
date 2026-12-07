@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, it, mock, spyOn } from "bun:test";
 import {
   bunEnv,
   bunExe,
+  bunRun,
   gc,
   getMaxFD,
   isDebug,
@@ -73,7 +74,7 @@ import { spawnSync } from "bun";
 import { mkfifo } from "mkfifo";
 import { ReadStream as ReadStream_, WriteStream as WriteStream_ } from "./export-from.js";
 import { ReadStream as ReadStreamStar_, WriteStream as WriteStreamStar_ } from "./export-star-from.js";
-import { rows as utf8StreamCallOrders } from "./fs-utf8stream-call-orders-fixture.cjs";
+import { traceOf, rows as utf8StreamCallOrders } from "./fs-utf8stream-call-orders-fixture.cjs";
 
 const Buffer = globalThis.Buffer || Uint8Array;
 
@@ -3131,7 +3132,6 @@ describe("readFile `buffer` option", () => {
         const file = require("node:path").join(__dirname, "f.txt");
         // The lowest descriptor that is free: one more for each file that was left open.
         const lowest = () => { const fd = fs.openSync(file, "r"); fs.closeSync(fd); return fd; };
-        const aborted = AbortSignal.abort();
         const options = {
           throws: () => ({ buffer() { throw new Error("thrown"); } }),
           "no view": () => ({ buffer: () => 42 }),
@@ -3159,14 +3159,7 @@ describe("readFile `buffer` option", () => {
         })();
       `,
     });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "leak.js"],
-      env: bunEnv,
-      cwd: String(dir),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const { stdout, stderr, exitCode } = await bunRun(join(String(dir), "leak.js"));
     const failures = { "throws": "thrown", "no view": "ERR_INVALID_ARG_TYPE", "too small": "ERR_INVALID_ARG_VALUE" };
     const expected: Record<string, [string, number]> = {};
     for (const form of Object.keys(forms)) {
@@ -3229,19 +3222,7 @@ describe("readFile `buffer` option", () => {
         })();
       `,
     });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "gc.js"],
-      env: bunEnv,
-      cwd: String(dir),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout: JSON.parse(stdout || "null"), stderr, exitCode }).toEqual({
-      stdout: { read: [content], protected: 0 },
-      stderr: "",
-      exitCode: 0,
-    });
+    expect(await bunRun(join(String(dir), "gc.js"))).toSpawn(JSON.stringify({ read: [content], protected: 0 }));
   });
 
   describe.each(asyncForms)("%s while the file is read", (form, read) => {
@@ -3661,17 +3642,14 @@ describe("open/mkdir mode string validation matches node", () => {
 });
 
 describe("writeFileSync", () => {
-  it.each(["", "a"])("fails to open a directory for %j", data => {
+  it.each([
+    ["", undefined, "EISDIR"],
+    ["a", undefined, "EISDIR"],
+    ["a", { flag: "wx" }, "EEXIST"],
+  ])("fails to open a directory for %j with %j", (data, options, code) => {
     using dir = tempDir("write-file-to-directory", {});
-    expect(() => writeFileSync(String(dir), data)).toThrow(
-      expect.objectContaining({ code: "EISDIR", syscall: "open", path: String(dir) }),
-    );
-  });
-
-  it("finds that a directory exists with the flag 'wx'", () => {
-    using dir = tempDir("write-file-to-directory", {});
-    expect(() => writeFileSync(String(dir), "a", { flag: "wx" })).toThrow(
-      expect.objectContaining({ code: "EEXIST", syscall: "open", path: String(dir) }),
+    expect(() => writeFileSync(String(dir), data, options)).toThrow(
+      expect.objectContaining({ code, syscall: "open", path: String(dir) }),
     );
   });
 
@@ -9167,7 +9145,7 @@ describe("fs.Utf8Stream", () => {
 
   // The rows and their traces are in the fixture. The traces are those of Node.js v26.12.1.
   it.concurrent.each(Object.entries(utf8StreamCallOrders))("call order: %s", async (_name, row) => {
-    expect(await row.run()).toEqual(row.expected);
+    expect(await traceOf(row)).toEqual(row.expected);
   });
 
   it.concurrent("periodicFlush writes what is below minLength", async () => {
@@ -9192,14 +9170,7 @@ describe("fs.Utf8Stream", () => {
         });
       `,
     });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "periodic-flush-fixture.mjs"],
-      env: bunEnv,
-      cwd: String(dir),
-      stderr: "inherit",
-    });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect({ stdout: stdout.trim(), exitCode }).toEqual({ stdout: `{"utf8":"abc","buffer":"abc"}`, exitCode: 0 });
+    expect(await bunRun(join(String(dir), "periodic-flush-fixture.mjs"))).toSpawn(`{"utf8":"abc","buffer":"abc"}`);
   });
 
   it.concurrent("a chunk queued behind a non-ASCII chunk is written before 'drain'", async () => {

@@ -20,12 +20,12 @@ const {
   PromiseWithResolvers,
   SafeSet,
   StringPrototypeToLowerCase,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 const { AsyncResource } = require("node:async_hooks");
 const { createHistogram } = require("node:perf_hooks");
-const { TIMEOUT_MAX } = require("internal/test_runner/shims");
-const { kEmptyObject } = require("internal/test_runner/shims");
 const {
+  TIMEOUT_MAX,
+  kEmptyObject,
   validateAbortSignal,
   validateFunction,
   validateInteger,

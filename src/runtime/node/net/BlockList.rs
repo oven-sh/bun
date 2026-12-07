@@ -18,11 +18,8 @@ static SERIALIZED_REFS: Guarded<Vec<(u64, RefPtr<BlockList>)>> = Guarded::new(Ve
 
 use crate::generated_bindgen::block_list::js_BlockList as js;
 use crate::node::util::validators;
-use crate::socket::socket_address::{SocketAddress, sockaddr};
+use crate::socket::socket_address::{SocketAddress, inet, sockaddr};
 
-use crate::socket::socket_address::inet;
-
-/// The address of a `SocketAddress`, or of an address string in `family`.
 fn validate_string(global: &JSGlobalObject, value: JSValue, name: &str) -> JsResult<()> {
     if value.is_string() {
         return Ok(());
@@ -30,6 +27,7 @@ fn validate_string(global: &JSGlobalObject, value: JSValue, name: &str) -> JsRes
     Err(global.throw_invalid_argument_type_value(name, "string", value))
 }
 
+/// The address of a `SocketAddress`, or of an address string in `family`.
 fn sockaddr_from_js(
     global: &JSGlobalObject,
     value: JSValue,

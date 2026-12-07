@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMusl, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, isLinux, isMusl, isWindows, tempDir } from "harness";
 import assert from "node:assert";
 import fs from "node:fs";
 // import child from "node:child_process";
@@ -311,13 +311,7 @@ describe("path.resolve", () => {
           answer();
         }`,
     });
-    await using proc = Bun.spawn({ cmd: [bunExe(), "main.cjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ lines: stdout.trim().split(/\r?\n/), stderr }).toEqual({
-      lines: [",,", "inner,inner,inner", "exit"],
-      stderr: "",
-    });
-    expect(exitCode).toBe(0);
+    expect(await bunRun(path.join(String(dir), "main.cjs"))).toSpawn(",,\ninner,inner,inner\nexit");
   });
 
   test.skipIf(isWindows)("a backslash at the end of the cwd is part of its name", async () => {

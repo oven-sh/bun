@@ -1,5 +1,5 @@
 // Ported from Node.js v26.12.1 lib/internal/test_runner/reporter/v8-serializer.js
-const { TypedArrayPrototypeGetLength } = require("internal/test_runner/primordials");
+const { TypedArrayPrototypeGetLength } = require("internal/node_primordials");
 const { DefaultSerializer } = require("internal/v8/serdes");
 const { serializeError } = require("internal/error_serdes");
 

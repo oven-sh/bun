@@ -154,6 +154,10 @@ fn check_permission(global: &JSGlobalObject, address: SocketAddr) -> JsResult<()
     permission::check(global, Scope::Net, address.to_string().as_bytes())
 }
 
+fn throw(global: &JSGlobalObject, code: ErrorCode, message: &str) -> JsError {
+    global.err(code, format_args!("{message}")).throw()
+}
+
 fn throw_uv_error(
     global: &JSGlobalObject,
     error: &bun_sys::Error,
@@ -255,20 +259,9 @@ impl Endpoint {
     }
 
     fn emit(&self, event: Event, argument: JSValue) {
-        let Some(this_value) = self.this_value.get().try_get() else {
-            return;
-        };
-        let owner = js::owner_get_cached(this_value);
-        let (Some(dispatch), Some(owner)) = (js::dispatch_get_cached(this_value), owner) else {
-            return;
-        };
-        self.global().bun_vm().event_loop().run_callback(
-            self.script_context,
-            dispatch,
-            self.global(),
-            JSValue::UNDEFINED,
-            &[JSValue::js_number_from_int32(event as i32), owner, argument],
-        );
+        let this = self.this_value.get().try_get();
+        let target = this.and_then(|it| js::dispatch_get_cached(it).zip(js::owner_get_cached(it)));
+        event.emit(self.global(), self.script_context, target, argument);
     }
 
     fn keep(&self) {
@@ -416,12 +409,11 @@ impl Endpoint {
 
     fn check_usable(&self, global: &JSGlobalObject) -> JsResult<()> {
         if self.socket.get().is_none() {
-            return Err(global
-                .err(
-                    ErrorCode::INVALID_STATE,
-                    format_args!("Endpoint is closing"),
-                )
-                .throw());
+            return Err(throw(
+                global,
+                ErrorCode::INVALID_STATE,
+                "Endpoint is closing",
+            ));
         }
         Ok(())
     }
@@ -434,12 +426,11 @@ impl Endpoint {
     ) -> JsResult<()> {
         let global = cx.global();
         let Some(address) = parse_address(host, port) else {
-            return Err(global
-                .err(
-                    ErrorCode::INVALID_ARG_VALUE,
-                    format_args!("Invalid address"),
-                )
-                .throw());
+            return Err(throw(
+                global,
+                ErrorCode::INVALID_ARG_VALUE,
+                "Invalid address",
+            ));
         };
         check_permission(global, address)?;
         let refuse = |code| {
@@ -541,12 +532,11 @@ impl Endpoint {
     ) -> JsResult<JSValue> {
         let global = cx.global();
         let Some(peer) = parse_address(host, port) else {
-            return Err(global
-                .err(
-                    ErrorCode::INVALID_ARG_VALUE,
-                    format_args!("Invalid remote address"),
-                )
-                .throw());
+            return Err(throw(
+                global,
+                ErrorCode::INVALID_ARG_VALUE,
+                "Invalid remote address",
+            ));
         };
         check_permission(global, peer)?;
         self.check_usable(global)?;
@@ -554,12 +544,11 @@ impl Endpoint {
             return Err(wrong_role(global));
         }
         if self.sessions.get().contains_key(&peer.into()) {
-            return Err(global
-                .err(
-                    ErrorCode::INVALID_STATE,
-                    format_args!("Session already exists for this address"),
-                )
-                .throw());
+            return Err(throw(
+                global,
+                ErrorCode::INVALID_STATE,
+                "Session already exists for this address",
+            ));
         }
         let resume = session.to_js().as_array_buffer(global);
         let role = Role::Client {
@@ -581,12 +570,7 @@ impl Endpoint {
             }
             Err(message) => {
                 bun_boringssl_sys::ERR_clear_error();
-                Err(global
-                    .err(
-                        ErrorCode::CRYPTO_OPERATION_FAILED,
-                        format_args!("{message}"),
-                    )
-                    .throw())
+                Err(throw(global, ErrorCode::CRYPTO_OPERATION_FAILED, message))
             }
         }
     }

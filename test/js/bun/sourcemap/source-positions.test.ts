@@ -1782,37 +1782,20 @@ describe.concurrent("a loaded file with its own source map", () => {
   };
 
   // The map is read by the first stack that needs it. Here that is a collection: the file is gone before any stack
-  // is read, and a stack that no collection formatted would be in the loaded file.
-  test("a stack that a collection formats is in the original file", async () => {
+  // is read, and a stack that no collection formatted would be in the loaded file. node v26.13.0 prints
+  // `at thrower (<dir>/make.js:2:37)`: only a read of `.stack` reads the map there.
+  test.each([
+    ["Bun.gc()", "", "makeErrors(); Bun.gc(true);"],
+    ["the collection behind the load of the entry point", "makeErrors();", ""],
+  ])("a stack that %s formats is in the original file", async (_, atLoad, later) => {
     using dir = tempDir("own-source-map-collection", {
       ...madeUnread,
       "main.cjs": `
         const { make } = require("./make.js");
-        const errors = Array.from({ length: 8 }, () => make());
+        const makeErrors = () => (globalThis.errors = Array.from({ length: 8 }, () => make()));
+        ${atLoad}
         setImmediate(() => {
-          Bun.gc(true);
-          require("node:fs").rmSync("./make.js.map");
-          console.log(JSON.stringify([...new Set(errors.map(error => error.stack.split("\\n")[1].trim()))]));
-        });
-      `,
-    });
-    expect(printed(await run(String(dir), ["--enable-source-maps", "main.cjs"]))).toEqual({
-      stdout: ["at thrower (<dir>/make.ts:7:1)"],
-      stderr: "",
-      exitCode: 0,
-    });
-  });
-
-  // Bun collects once when the entry point has loaded. That collection reads the map here, in a program that asks
-  // for no collection and reads no stack before the file is gone. node v26.13.0 prints
-  // `at thrower (<dir>/make.js:2:37)`: only a read of `.stack` reads the map there.
-  test("the collection that Bun runs once the entry point has loaded reads the source map", async () => {
-    using dir = tempDir("own-source-map-collection-at-startup", {
-      ...madeUnread,
-      "main.cjs": `
-        const { make } = require("./make.js");
-        globalThis.errors = Array.from({ length: 8 }, () => make());
-        setImmediate(() => {
+          ${later}
           require("node:fs").rmSync("./make.js.map");
           console.log(JSON.stringify([...new Set(errors.map(error => error.stack.split("\\n")[1].trim()))]));
         });

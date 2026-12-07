@@ -1244,19 +1244,16 @@ it("process.nextTick and AsyncLocalStorage.enterWith don't conflict", async () =
   expect(call2).toBe(true);
 });
 
+async function runThrowing(files, args, env = bunEnv) {
+  using dir = tempDir("top-level-throw", files);
+  await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env, cwd: String(dir), stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, errors: Array.from(stderr.matchAll(/^error: (\w+)/gim), match => match[1]), exitCode };
+}
+
 describe.each([[[]], [["--bun", "node"]]])("the entry point throws: bun %j", prefix => {
   const isNode = prefix.length > 0;
-  async function run(files, args) {
-    using dir = tempDir("top-level-throw", files);
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), ...prefix, ...args],
-      env: bunEnv,
-      cwd: String(dir),
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    return { stdout, errors: Array.from(stderr.matchAll(/^error: (\w+)/gim), match => match[1]), exitCode };
-  }
+  const run = (files, args) => runThrowing(files, [...prefix, ...args]);
 
   describe.each([
     ["a tick", `process.nextTick(() => { throw new Error("later"); });`],
@@ -1394,12 +1391,6 @@ describe.each([[[]], [["--bun", "node"]]])("the entry point throws: bun %j", pre
 });
 
 describe("the entry point throws", () => {
-  async function run(files, args, env = bunEnv) {
-    using dir = tempDir("top-level-throw", files);
-    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env, cwd: String(dir), stderr: "pipe" });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    return { stdout, errors: Array.from(stderr.matchAll(/^error: (\w+)/gim), match => match[1]), exitCode };
-  }
   const throwsOnce = `if (!globalThis.threw) { globalThis.threw = true; throw new Error("first"); } console.log("main");`;
 
   it.concurrent.each([
@@ -1409,7 +1400,7 @@ describe("the entry point throws", () => {
       `require("module").runMain = () => import("./a.cjs").catch(e => console.log("caught " + e.message));`,
     ],
   ])("%s catches it", async (_, preload) => {
-    expect(await run({ "p.js": preload, "a.cjs": throwsOnce }, ["--preload", "./p.js", "a.cjs"])).toEqual({
+    expect(await runThrowing({ "p.js": preload, "a.cjs": throwsOnce }, ["--preload", "./p.js", "a.cjs"])).toEqual({
       stdout: "caught first\n",
       errors: [],
       exitCode: 0,
@@ -1421,7 +1412,11 @@ describe("the entry point throws", () => {
       "p.js": `require("module").runMain = () => import("./a.cjs").catch(() => setTimeout(() => { throw new Error("later"); }));`,
       "a.cjs": throwsOnce,
     };
-    expect(await run(files, ["--preload", "./p.js", "a.cjs"])).toEqual({ stdout: "", errors: ["later"], exitCode: 1 });
+    expect(await runThrowing(files, ["--preload", "./p.js", "a.cjs"])).toEqual({
+      stdout: "",
+      errors: ["later"],
+      exitCode: 1,
+    });
   });
 
   it.concurrent("what it wrote to a child arrives", async () => {
@@ -1433,7 +1428,7 @@ describe("the entry point throws", () => {
     };
     // The child outlives its parent.
     const env = { ...bunEnv, BUN_FEATURE_FLAG_NO_ORPHANS: undefined };
-    expect(await run(files, ["a.cjs"], env)).toEqual({ stdout: "x", errors: ["first"], exitCode: 1 });
+    expect(await runThrowing(files, ["a.cjs"], env)).toEqual({ stdout: "x", errors: ["first"], exitCode: 1 });
   });
 
   it.concurrent.each([
@@ -1446,6 +1441,6 @@ describe("the entry point throws", () => {
       "a.cjs": `new (require("worker_threads").Worker)(__dirname + "/w.mjs", { execArgv: ["-r", __dirname + "/p.cjs"] })
         .on("error", e => console.log(e.message));`,
     };
-    expect(await run(files, ["a.cjs"])).toEqual({ stdout: "tick\nfirst\n", errors: [], exitCode: 0 });
+    expect(await runThrowing(files, ["a.cjs"])).toEqual({ stdout: "tick\nfirst\n", errors: [], exitCode: 0 });
   });
 });

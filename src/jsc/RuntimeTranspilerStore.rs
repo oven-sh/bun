@@ -707,15 +707,8 @@ impl TranspilerJob {
                 &parse_result.source,
                 entry.metadata.source_mapping_url,
                 source_maps_support,
+                transpiler.resolver.watcher.as_deref(),
             );
-            if let Some(watcher) = &transpiler.resolver.watcher {
-                crate::saved_source_map::watch_own_source_map(
-                    watcher,
-                    &parse_result.source,
-                    entry.metadata.source_mapping_url,
-                    own_source_map,
-                );
-            }
             this.resolved_source = ResolvedSource {
                 source_code: core::mem::take(&mut entry.output_code),
                 is_commonjs_module: entry.metadata.module_type == CacheModuleType::Cjs,
@@ -795,15 +788,8 @@ impl TranspilerJob {
             &parse_result.source,
             parse_result.ast.source_mapping_url,
             source_maps_support,
+            transpiler.resolver.watcher.as_deref(),
         );
-        if let Some(watcher) = &transpiler.resolver.watcher {
-            crate::saved_source_map::watch_own_source_map(
-                watcher,
-                &parse_result.source,
-                parse_result.ast.source_mapping_url,
-                own_source_map,
-            );
-        }
         let printed_ast = PrintedAst::new(&parse_result.ast, own_source_map);
         let is_commonjs_module = printed_ast.is_commonjs_module;
         let mut module_info: Option<Box<analyze_transpiled_module::ModuleInfo>> =

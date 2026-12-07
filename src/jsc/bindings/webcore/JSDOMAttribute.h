@@ -86,7 +86,7 @@ public:
         auto throwScope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
         auto* thisObject = castThisValue<JSClass>(lexicalGlobalObject, JSC::JSValue::decode(thisValue));
         if (!thisObject) [[unlikely]]
-            return throwValueOfThisError(lexicalGlobalObject, throwScope, JSClass::info()->className);
+            return throwThisTypeError(lexicalGlobalObject, throwScope, JSClass::info()->className, {});
         RELEASE_AND_RETURN(throwScope, (JSC::JSValue::encode(getter(lexicalGlobalObject, *thisObject))));
     }
 

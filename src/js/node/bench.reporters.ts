@@ -1,5 +1,5 @@
 // Hardcoded module "node:bench/reporters"
-require("internal/test_runner/shims").emitExperimentalWarning("Benchmarks");
+require("internal/shared").emitExperimentalWarning("Benchmarks");
 
 export default {
   get json() {

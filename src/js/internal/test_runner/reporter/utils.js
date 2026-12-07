@@ -4,8 +4,7 @@ const {
   RegExpPrototypeSymbolSplit,
   SafeMap,
   StringPrototypeRepeat,
-  hardenRegExp,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 const colors = require("internal/util/colors");
 const { inspectWithNoCustomRetry } = require("internal/test_runner/shims");
 const indentMemo = new SafeMap();
@@ -65,7 +64,7 @@ function indent(nesting) {
 function formatError(error, indent) {
   const err = error.code === "ERR_TEST_FAILURE" ? error.cause : error;
   const message = ArrayPrototypeJoin(
-    RegExpPrototypeSymbolSplit(hardenRegExp(/\r?\n/), inspectWithNoCustomRetry(err, inspectOptions)),
+    RegExpPrototypeSymbolSplit(/\r?\n/, inspectWithNoCustomRetry(err, inspectOptions)),
     `\n${indent}  `,
   );
   return `\n${indent}  ${message}\n`;

@@ -1,7 +1,17 @@
 import cluster from "cluster";
 import crypto from "crypto";
 import { readFileSync, realpathSync } from "fs";
-import { bunEnv, bunExe, tls as cert1, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  tls as cert1,
+  expectToEndAtThrow,
+  isASAN,
+  isDebug,
+  isLinux,
+  isWindows,
+  tempDir,
+} from "harness";
 import http from "http";
 import http2 from "http2";
 import https from "https";
@@ -3755,43 +3765,17 @@ describe("throwing 'secureConnection' listener", () => {
     expect(exitCode).toBe(0);
   });
 
-  // The server still listens, so a report that the process survives would
-  // leave it running, and the immediate is work that a later exit would still
-  // run. Node v26.3.0 prints the error and exits 1 at the throw.
   it("ends the process when nothing listens for uncaughtException", async () => {
-    const script = `
-      const tlsMod = require("node:tls");
-      const server = tlsMod.createServer(${JSON.stringify(cert1)}, function onConn(sock) {
-        sock.on("error", function onSockErr(err) {
-          console.log("socket-error:" + err.message);
-        });
-        setImmediate(() => console.log("immediate-ran"));
-        throw new Error("boom-secureConnection");
+    await expectToEndAtThrow(`
+      const tls = require("node:tls");
+      const server = tls.createServer(${JSON.stringify(cert1)}, socket => {
+        socket.on("error", error => console.log("socket error", error.message));
+        boom();
       });
-      server.on("tlsClientError", function onTlsClientError(err) {
-        console.log("tlsClientError:" + err.message);
-      });
-      server.listen(0, "127.0.0.1", function onListen() {
-        const client = tlsMod.connect({
-          port: server.address().port,
-          host: "127.0.0.1",
-          rejectUnauthorized: false,
-        });
-        client.on("error", function onClientError() {});
-      });
-    `;
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "-e", script],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual({
-      stdout: "",
-      stderr: expect.stringContaining("boom-secureConnection"),
-      exitCode: 1,
-    });
+      server.on("tlsClientError", error => console.log("tlsClientError", error.message));
+      server.listen(0, "127.0.0.1", () => {
+        tls.connect({ port: server.address().port, host: "127.0.0.1", rejectUnauthorized: false }).on("error", () => {});
+      });`);
   });
 });
 

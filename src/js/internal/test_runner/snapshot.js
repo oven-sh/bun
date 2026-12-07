@@ -10,7 +10,7 @@ const {
   String,
   StringPrototypeReplaceAll,
   StringPrototypeSlice,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 const { kEmptyObject } = require("internal/test_runner/shims");
 let debug = require("internal/test_runner/shims").debuglog("test_runner", fn => {
   debug = fn;

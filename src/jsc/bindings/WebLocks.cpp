@@ -6,7 +6,6 @@
 #include "WorkerMessagingProxy.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/JSCInlines.h>
-#include <JavaScriptCore/ObjectConstructor.h>
 #include <wtf/HashSet.h>
 #include <wtf/Lock.h>
 #include <wtf/NeverDestroyed.h>

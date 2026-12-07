@@ -9,7 +9,7 @@ const {
   StringPrototypeReplaceAll,
   StringPrototypeStartsWith,
   Symbol,
-} = require("internal/vfs/primordials");
+} = require("internal/node_primordials");
 
 const { posix: pathPosix } = require("node:path");
 const { VirtualProvider } = require("internal/vfs/provider");
@@ -26,17 +26,13 @@ const {
   createEROFS,
 } = require("internal/vfs/errors");
 const { createFileStats, createDirectoryStats, createSymlinkStats } = require("internal/vfs/stats");
-const { Dirent } = require("internal/vfs/util");
-const { kEmptyObject } = require("internal/vfs/util");
-const {
-  fs: { UV_DIRENT_FILE, UV_DIRENT_DIR, UV_DIRENT_LINK },
-} = $processBindingConstants;
+const { Dirent } = require("internal/fs/binding");
+const { kEmptyObject } = require("internal/shared");
+const { UV_DIRENT_FILE, UV_DIRENT_DIR, UV_DIRENT_LINK } = $processBindingConstants.fs;
 
 /**
  * Converts a time argument (Date, number, or string) to milliseconds.
  * Numbers are treated as seconds (matching Node.js utimes convention).
- * @param {Date|number|string} time The time value
- * @returns {number} Milliseconds since epoch
  */
 function toMs(time) {
   if (typeof time === "number") return time * 1000;
@@ -45,22 +41,17 @@ function toMs(time) {
   return time;
 }
 
-// Private symbols
 const kRoot = Symbol("kRoot");
 const kReadonly = Symbol("kReadonly");
 const kStatWatchers = Symbol("kStatWatchers");
 
-// Entry types
 const TYPE_FILE = 0;
 const TYPE_DIR = 1;
 const TYPE_SYMLINK = 2;
+const kDirentTypes = [UV_DIRENT_FILE, UV_DIRENT_DIR, UV_DIRENT_LINK];
 
-// Maximum symlink resolution depth
 const kMaxSymlinkDepth = 40;
 
-/**
- * Internal entry representation for MemoryProvider.
- */
 class MemoryEntry {
   constructor(type, options = kEmptyObject) {
     this.type = type;
@@ -91,14 +82,9 @@ class MemoryEntry {
   }
 }
 
-/**
- * In-memory filesystem provider.
- * Supports full read/write operations.
- */
 class MemoryProvider extends VirtualProvider {
   constructor() {
     super();
-    // Root directory
     this[kRoot] = new MemoryEntry(TYPE_DIR);
     this[kRoot].children = new SafeMap();
     this[kReadonly] = false;
@@ -114,11 +100,6 @@ class MemoryProvider extends VirtualProvider {
     return true;
   }
 
-  /**
-   * Sets the provider to read-only mode.
-   * Once set to read-only, the provider cannot be changed back to writable.
-   * This is useful for finalizing a VFS after initial population.
-   */
   setReadOnly() {
     this[kReadonly] = true;
   }
@@ -127,28 +108,14 @@ class MemoryProvider extends VirtualProvider {
     return true;
   }
 
-  /**
-   * Normalizes a path to use forward slashes, removes trailing slash,
-   * and resolves . and .. components.
-   * @param {string} path The path to normalize
-   * @returns {string} Normalized path
-   */
   #normalizePath(path) {
-    // Convert backslashes to forward slashes
     let normalized = StringPrototypeReplaceAll(path, "\\", "/");
-    // Ensure absolute path
     if (normalized[0] !== "/") {
       normalized = "/" + normalized;
     }
-    // Use path.posix.normalize to resolve . and ..
     return pathPosix.normalize(normalized);
   }
 
-  /**
-   * Splits a path into segments.
-   * @param {string} path Normalized path
-   * @returns {string[]} Path segments
-   */
   #splitPath(path) {
     if (path === "/") {
       return [];
@@ -156,28 +123,14 @@ class MemoryProvider extends VirtualProvider {
     return path.slice(1).split("/");
   }
 
-  /**
-   * Resolves a symlink target to an absolute path.
-   * @param {string} symlinkPath The path of the symlink
-   * @param {string} target The symlink target
-   * @returns {string} Resolved absolute path
-   */
   #resolveSymlinkTarget(symlinkPath, target) {
     if (target.startsWith("/")) {
       return this.#normalizePath(target);
     }
-    // Relative target: resolve against symlink's parent directory
     const parentPath = pathPosix.dirname(symlinkPath);
     return this.#normalizePath(pathPosix.join(parentPath, target));
   }
 
-  /**
-   * Looks up an entry by path, optionally following symlinks.
-   * @param {string} path The path to look up
-   * @param {boolean} followSymlinks Whether to follow symlinks
-   * @param {number} depth Current symlink resolution depth
-   * @returns {{ entry: MemoryEntry|null, resolvedPath: string|null, eloop?: boolean }}
-   */
   #lookupEntry(path, followSymlinks = true, depth = 0) {
     const normalized = this.#normalizePath(path);
 
@@ -222,7 +175,6 @@ class MemoryProvider extends VirtualProvider {
       current = entry;
     }
 
-    // Follow symlink at the end if requested
     if (current.isSymbolicLink() && followSymlinks) {
       if (depth >= kMaxSymlinkDepth) {
         return { entry: null, resolvedPath: null, eloop: true };
@@ -234,13 +186,6 @@ class MemoryProvider extends VirtualProvider {
     return { entry: current, resolvedPath: currentPath };
   }
 
-  /**
-   * Gets an entry by path, throwing if not found.
-   * @param {string} path The path
-   * @param {string} syscall The syscall name for error
-   * @param {boolean} followSymlinks Whether to follow symlinks
-   * @returns {MemoryEntry}
-   */
   #getEntry(path, syscall, followSymlinks = true) {
     const result = this.#lookupEntry(path, followSymlinks);
     if (result.eloop) {
@@ -252,14 +197,7 @@ class MemoryProvider extends VirtualProvider {
     return result.entry;
   }
 
-  /**
-   * Ensures parent directories exist, optionally creating them.
-   * @param {string} path The full path
-   * @param {boolean} create Whether to create missing directories
-   * @param {string} syscall The syscall name for errors
-   * @returns {MemoryEntry} The parent directory entry
-   */
-  #ensureParent(path, create, syscall) {
+  #ensureParent(path, syscall) {
     if (path === "/") {
       return this[kRoot];
     }
@@ -272,7 +210,6 @@ class MemoryProvider extends VirtualProvider {
       const segment = segments[i];
       const currentPath = pathPosix.join("/", ...segments.slice(0, i));
 
-      // Follow symlinks in parent path
       if (current.isSymbolicLink()) {
         const targetPath = this.#resolveSymlinkTarget(currentPath, current.target);
         const result = this.#lookupEntry(targetPath, true, 0);
@@ -286,20 +223,13 @@ class MemoryProvider extends VirtualProvider {
         throw createENOTDIR(syscall, path);
       }
 
-      let entry = current.children.get(segment);
+      const entry = current.children.get(segment);
       if (!entry) {
-        if (create) {
-          entry = new MemoryEntry(TYPE_DIR);
-          entry.children = new SafeMap();
-          current.children.set(segment, entry);
-        } else {
-          throw createENOENT(syscall, path);
-        }
+        throw createENOENT(syscall, path);
       }
       current = entry;
     }
 
-    // Follow symlinks on the final parent entry
     if (current.isSymbolicLink()) {
       const targetPath = this.#resolveSymlinkTarget(parentPath, current.target);
       const result = this.#lookupEntry(targetPath, true, 0);
@@ -316,12 +246,6 @@ class MemoryProvider extends VirtualProvider {
     return current;
   }
 
-  /**
-   * Creates stats for an entry.
-   * @param {MemoryEntry} entry The entry
-   * @param {number} [size] Override size for files
-   * @returns {Stats}
-   */
   #createStats(entry, size, bigint) {
     const options = {
       mode: entry.mode,
@@ -369,8 +293,7 @@ class MemoryProvider extends VirtualProvider {
       }
     } catch (err) {
       if (err.code !== "ENOENT" || !access.create) throw err;
-      // Create the file
-      const parent = this.#ensureParent(normalized, false, "open");
+      const parent = this.#ensureParent(normalized, "open");
       const name = pathPosix.basename(normalized);
       entry = new MemoryEntry(TYPE_FILE, { mode });
       entry.content = Buffer.alloc(0);
@@ -432,15 +355,7 @@ class MemoryProvider extends VirtualProvider {
     if (withFileTypes) {
       const dirents = [];
       for (const { 0: name, 1: childEntry } of entry.children) {
-        let type;
-        if (childEntry.isSymbolicLink()) {
-          type = UV_DIRENT_LINK;
-        } else if (childEntry.isDirectory()) {
-          type = UV_DIRENT_DIR;
-        } else {
-          type = UV_DIRENT_FILE;
-        }
-        ArrayPrototypePush(dirents, new Dirent(name, type, normalized));
+        ArrayPrototypePush(dirents, new Dirent(name, kDirentTypes[childEntry.type], normalized));
       }
       return dirents;
     }
@@ -448,13 +363,6 @@ class MemoryProvider extends VirtualProvider {
     return ArrayFrom(entry.children.keys());
   }
 
-  /**
-   * Recursively reads directory contents.
-   * @param {MemoryEntry} dirEntry The directory entry
-   * @param {string} dirPath The normalized directory path
-   * @param {boolean} withFileTypes Whether to return Dirent objects
-   * @returns {string[]|Dirent[]}
-   */
   #readdirRecursive(dirEntry, dirPath, withFileTypes) {
     const results = [];
     // Directories on the current traversal path. A directory reached again
@@ -491,15 +399,7 @@ class MemoryProvider extends VirtualProvider {
       const childRelative = frame.relativePath ? frame.relativePath + "/" + name : name;
 
       if (withFileTypes) {
-        let type;
-        if (childEntry.isSymbolicLink()) {
-          type = UV_DIRENT_LINK;
-        } else if (childEntry.isDirectory()) {
-          type = UV_DIRENT_DIR;
-        } else {
-          type = UV_DIRENT_FILE;
-        }
-        ArrayPrototypePush(results, new Dirent(childRelative, type, dirPath));
+        ArrayPrototypePush(results, new Dirent(childRelative, kDirentTypes[childEntry.type], dirPath));
       } else {
         ArrayPrototypePush(results, childRelative);
       }
@@ -534,18 +434,15 @@ class MemoryProvider extends VirtualProvider {
     const normalized = this.#normalizePath(path);
     const recursive = options?.recursive === true;
 
-    // Check if already exists
     const existing = this.#lookupEntry(normalized, true);
     if (existing.entry) {
       if (existing.entry.isDirectory() && recursive) {
-        // Already exists, that's ok for recursive
         return undefined;
       }
       throw createEEXIST("mkdir", path);
     }
 
     if (recursive) {
-      // Create all parent directories
       const segments = this.#splitPath(normalized);
       let current = this[kRoot];
       let currentPath = "/";
@@ -587,7 +484,7 @@ class MemoryProvider extends VirtualProvider {
       return firstCreated;
     }
 
-    const parent = this.#ensureParent(normalized, false, "mkdir");
+    const parent = this.#ensureParent(normalized, "mkdir");
     const name = pathPosix.basename(normalized);
     const entry = new MemoryEntry(TYPE_DIR, { mode: options?.mode });
     entry.children = new SafeMap();
@@ -618,7 +515,7 @@ class MemoryProvider extends VirtualProvider {
       throw createENOTEMPTY("rmdir", path);
     }
 
-    const parent = this.#ensureParent(normalized, false, "rmdir");
+    const parent = this.#ensureParent(normalized, "rmdir");
     const name = pathPosix.basename(normalized);
     parent.children.delete(name);
     const now = DateNow();
@@ -642,7 +539,7 @@ class MemoryProvider extends VirtualProvider {
       throw createEISDIR("unlink", path);
     }
 
-    const parent = this.#ensureParent(normalized, false, "unlink");
+    const parent = this.#ensureParent(normalized, "unlink");
     const name = pathPosix.basename(normalized);
     parent.children.delete(name);
     entry.nlink--;
@@ -663,11 +560,10 @@ class MemoryProvider extends VirtualProvider {
     const normalizedOld = this.#normalizePath(oldPath);
     const normalizedNew = this.#normalizePath(newPath);
 
-    // Get the entry (without following symlinks for the entry itself)
     const entry = this.#getEntry(normalizedOld, "rename", false);
 
     // Validate destination parent exists (do not auto-create)
-    const newParent = this.#ensureParent(normalizedNew, false, "rename");
+    const newParent = this.#ensureParent(normalizedNew, "rename");
     const newName = pathPosix.basename(normalizedNew);
 
     if (entry.isDirectory()) {
@@ -682,23 +578,19 @@ class MemoryProvider extends VirtualProvider {
       }
     }
 
-    // Check if destination exists
     const existingDest = newParent.children.get(newName);
     if (existingDest === entry) {
       // Both names resolve to the same entry: rename does nothing
       return;
     }
     if (existingDest) {
-      // Cannot overwrite a directory with a non-directory
       if (existingDest.isDirectory() && !entry.isDirectory()) {
         throw createEISDIR("rename", newPath);
       }
-      // Cannot overwrite a non-directory with a directory
       if (!existingDest.isDirectory() && entry.isDirectory()) {
         throw createENOTDIR("rename", newPath);
       }
       if (existingDest.isDirectory()) {
-        // Cannot overwrite a non-empty directory
         if (existingDest.children.size > 0) {
           throw createENOTEMPTY("rename", newPath);
         }
@@ -708,11 +600,10 @@ class MemoryProvider extends VirtualProvider {
     }
 
     // Remove from old location (after destination validation)
-    const oldParent = this.#ensureParent(normalizedOld, false, "rename");
+    const oldParent = this.#ensureParent(normalizedOld, "rename");
     const oldName = pathPosix.basename(normalizedOld);
     oldParent.children.delete(oldName);
 
-    // Add to new location
     newParent.children.set(newName, entry);
 
     const now = DateNow();
@@ -742,13 +633,12 @@ class MemoryProvider extends VirtualProvider {
       throw createEINVAL("link", existingPath);
     }
 
-    // Check if new path already exists
     const existing = this.#lookupEntry(normalizedNew, false);
     if (existing.entry) {
       throw createEEXIST("link", newPath);
     }
 
-    const parent = this.#ensureParent(normalizedNew, false, "link");
+    const parent = this.#ensureParent(normalizedNew, "link");
     const name = pathPosix.basename(normalizedNew);
     // Hard link: same entry object referenced by both names
     parent.children.set(name, entry);
@@ -784,13 +674,12 @@ class MemoryProvider extends VirtualProvider {
 
     const normalized = this.#normalizePath(path);
 
-    // Check if already exists
     const existing = this.#lookupEntry(normalized, false);
     if (existing.entry) {
       throw createEEXIST("symlink", path);
     }
 
-    const parent = this.#ensureParent(normalized, false, "symlink");
+    const parent = this.#ensureParent(normalized, "symlink");
     const name = pathPosix.basename(normalized);
     const entry = new MemoryEntry(TYPE_SYMLINK);
     entry.target = target;
@@ -819,18 +708,14 @@ class MemoryProvider extends VirtualProvider {
     return this.realpathSync(path, options);
   }
 
-  // === METADATA OPERATIONS ===
-
   chmodSync(path, mode) {
     const entry = this.#getEntry(path, "chmod", true);
-    // Preserve file type bits, update permission bits
     entry.mode = (entry.mode & ~0o7777) | (mode & 0o7777);
     entry.ctime = DateNow();
   }
 
   lchmodSync(path, mode) {
     const entry = this.#getEntry(path, "chmod", false);
-    // Preserve file type bits, update permission bits
     entry.mode = (entry.mode & ~0o7777) | (mode & 0o7777);
     entry.ctime = DateNow();
   }
@@ -863,42 +748,19 @@ class MemoryProvider extends VirtualProvider {
     entry.ctime = DateNow();
   }
 
-  // === WATCH OPERATIONS ===
-
-  /**
-   * Watches a file or directory for changes.
-   * @param {string} path The path to watch
-   * @param {object} [options] Watch options
-   * @returns {VFSWatcher}
-   */
   watch(path, options) {
     const normalized = this.#normalizePath(path);
     return new VFSWatcher(this, normalized, options);
   }
 
-  /**
-   * Watches a file or directory for changes (async iterable version).
-   * Used by fs.promises.watch().
-   * @param {string} path The path to watch
-   * @param {object} [options] Watch options
-   * @returns {VFSWatchAsyncIterable}
-   */
   watchAsync(path, options) {
     const normalized = this.#normalizePath(path);
     return new VFSWatchAsyncIterable(this, normalized, options);
   }
 
-  /**
-   * Watches a file for changes using stat polling.
-   * @param {string} path The path to watch
-   * @param {object} [options] Watch options
-   * @param {Function} [listener] Change listener
-   * @returns {VFSStatWatcher}
-   */
   watchFile(path, options, listener) {
     const normalized = this.#normalizePath(path);
 
-    // Reuse existing watcher for the same path
     let watcher = this[kStatWatchers].get(normalized);
     if (!watcher) {
       watcher = new VFSStatWatcher(this, normalized, options);
@@ -912,11 +774,6 @@ class MemoryProvider extends VirtualProvider {
     return watcher;
   }
 
-  /**
-   * Stops watching a file for changes.
-   * @param {string} path The path to stop watching
-   * @param {Function} [listener] Optional listener to remove
-   */
   unwatchFile(path, listener) {
     const normalized = this.#normalizePath(path);
     const watcher = this[kStatWatchers].get(normalized);
@@ -928,11 +785,9 @@ class MemoryProvider extends VirtualProvider {
     if (listener) {
       watcher.removeListener("change", listener);
     } else {
-      // Remove all listeners
       watcher.removeAllListeners("change");
     }
 
-    // If no more listeners, stop and remove the watcher
     if (watcher.hasNoListeners()) {
       watcher.stop();
       this[kStatWatchers].delete(normalized);

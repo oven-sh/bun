@@ -4,6 +4,7 @@ import fs from "fs";
 import {
   bunEnv,
   bunExe,
+  bunRun,
   isLinux,
   isMacOS,
   isPosix,
@@ -2701,9 +2702,7 @@ it("a child calls a replaced process.disconnect() once when its parent disconnec
       process.on("message", () => {});
       process.send("ready");`,
   });
-  await using proc = Bun.spawn({ cmd: [bunExe(), "parent.js"], cwd: String(dir), env: bunEnv, stderr: "inherit" });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect({ stdout, exitCode }).toEqual({ stdout: "disconnect() true\n'disconnect' false\nexit 0\n", exitCode: 0 });
+  expect(await bunRun(path.join(String(dir), "parent.js"))).toSpawn("disconnect() true\n'disconnect' false\nexit 0");
 });
 
 it("child.stdin has a readable side that has ended", async () => {
@@ -2725,11 +2724,7 @@ it("child.stdin has a readable side that has ended", async () => {
 });
 
 it("spawn() works with Object.prototype.writable", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `const { spawn } = require("child_process");
+  const script = `const { spawn } = require("child_process");
       require("fs").WriteStream, require("net");
       Object.prototype.writable = true;
       try {
@@ -2737,12 +2732,8 @@ it("spawn() works with Object.prototype.writable", async () => {
       } catch (error) {
         console.log(error.message);
         process.exit(1);
-      }`,
-    ],
-    env: bunEnv,
-    stderr: "inherit",
-  });
-  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["written", 0]);
+      }`;
+  expect(await bunRun(["-e", script])).toSpawn("written");
 });
 
 it.each([[[, "pipe", "pipe"]], [[, , "pipe"]], [new Array(3)]])("spawnSync() takes input with stdio %p", stdio => {
@@ -2764,20 +2755,13 @@ describe.concurrent("code that wraps the start of a process changes its environm
     ["spawnSync", `process.binding("spawn_sync")`],
     ["spawn", `require("child_process").ChildProcess.prototype`],
   ])("%s()", async (method, holder) => {
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "-e", `${wrap(holder)} require("child_process").${method}(...${print});`],
-      env: bunEnv,
-      stderr: "inherit",
-    });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect({ stdout, exitCode }).toEqual({ stdout: "added given\n", exitCode: 0 });
+    const script = `${wrap(holder)} require("child_process").${method}(...${print});`;
+    expect(await bunRun(["-e", script])).toSpawn("added given");
   });
 });
 
 it("spawnSync() does not read its input from Object.prototype", async () => {
   const script = `Object.prototype.input = 1;
     console.log(require("child_process").spawnSync(process.execPath, ["-p", "2"], { encoding: "utf8" }).stdout.trim());`;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect({ stdout, exitCode }).toEqual({ stdout: "2\n", exitCode: 0 });
+  expect(await bunRun(["-e", script])).toSpawn("2");
 });

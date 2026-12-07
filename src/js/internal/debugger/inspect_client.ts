@@ -1,5 +1,4 @@
 // Port of Node.js lib/internal/debugger/inspect_client.js (v26.12.1).
-"use strict";
 
 const {
   ArrayPrototypeForEach,
@@ -11,9 +10,8 @@ const {
   ObjectKeys,
   ObjectValues,
   Promise,
-} = require("internal/debugger/primordials");
+} = require("internal/node_primordials");
 
-const { Buffer } = require("node:buffer");
 const crypto = require("node:crypto");
 const { EventEmitter, once } = require("node:events");
 const http = require("node:http");
@@ -338,10 +336,8 @@ class Client extends EventEmitter {
       const { statusCode } = httpRes;
       if (statusCode >= 400) {
         process.stderr.write(`Unexpected HTTP code: ${statusCode}\n`);
-        httpRes.pipe(process.stderr);
-      } else {
-        httpRes.pipe(process.stderr);
       }
+      httpRes.pipe(process.stderr);
     });
 
     const handshakeListener = (res, socket) => {

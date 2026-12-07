@@ -23,7 +23,7 @@ const {
   SyntaxError,
   TypeError,
   URIError,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 
 const customInspectSymbol = SymbolFor("nodejs.util.inspect.custom");
 
@@ -67,9 +67,7 @@ function TryGetAllProperties(object, target) {
         descriptor.value = FunctionPrototypeCall(getter, target);
         delete descriptor.get;
         delete descriptor.set;
-      } catch {
-        // Continue regardless of error.
-      }
+      } catch {}
     }
     if (
       key === "cause" ||
@@ -103,10 +101,8 @@ function GetName(object) {
   return desc?.value;
 }
 
-let internalUtilInspect;
-function inspect(...args) {
-  internalUtilInspect ??= require("internal/util/inspect");
-  return internalUtilInspect.inspect(...args);
+function inspect(value) {
+  return require("internal/util/inspect").inspect(value);
 }
 
 let serialize;
@@ -143,22 +139,16 @@ function serializeWithoutCause(error, rememberSet, chain) {
         }
       }
     }
-  } catch {
-    // Continue regardless of error.
-  }
+  } catch {}
   try {
     if (error != null && customInspectSymbol in error) {
       return Buffer.from(StringFromCharCode(kCustomInspectedObject) + inspect(error), "utf8");
     }
-  } catch {
-    // Continue regardless of error.
-  }
+  } catch {}
   try {
     const serialized = serialize(error);
     return Buffer.concat([Buffer.from([kSerializedObject]), serialized]);
-  } catch {
-    // Continue regardless of error.
-  }
+  } catch {}
   return Buffer.from(StringFromCharCode(kInspectedError) + inspect(error), "utf8");
 }
 

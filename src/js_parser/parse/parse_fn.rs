@@ -7,6 +7,7 @@ use crate::parser::{
     ARGUMENTS_STR as arguments_str, AwaitOrYield, FnOrArrowDataParse, LexicalDecl,
     ParseStatementOptions, TypeParameterFlag,
 };
+use crate::ts_strip::UnsupportedKind;
 use bun_ast as js_ast;
 use bun_ast::op::Level;
 use bun_ast::{E, Expr, Flags, G, S, Stmt};
@@ -64,9 +65,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
         // Even anonymous functions can have TypeScript type parameters
         if Self::IS_TYPESCRIPT_ENABLED {
-            let type_params_lo = p.lexer.start as u32;
-            let _ = p.skip_type_script_type_parameters(TypeParameterFlag::ALLOW_CONST_MODIFIER)?;
-            p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, type_params_lo);
+            let _ = p.erase_type_parameters(TypeParameterFlag::ALLOW_CONST_MODIFIER)?;
         }
 
         // Introduce a fake block scope for function declarations inside if statements
@@ -116,8 +115,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     p.has_non_local_export_declare_inside_namespace = true;
                 }
 
-                p.ts_strip_record_to_here(crate::ts_strip::EntryKind::BlankStmt, loc.start as u32);
-                return Ok(p.s(S::TypeScript {}, loc));
+                return Ok(p.erased_stmt(loc));
             }
         }
 
@@ -216,12 +214,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     p.skip_type_script_type(Level::Lowest)?;
                 }
                 if p.lexer.token != T::TComma {
-                    p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, this_lo);
+                    p.ts_strip_blank_from(this_lo);
                     break;
                 }
 
                 p.lexer.next()?;
-                p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, this_lo);
+                p.ts_strip_blank_from(this_lo);
                 continue;
             }
 
@@ -300,7 +298,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         // rest parameter is always object, leave metadata as m_none
                         p.skip_type_script_type(Level::Lowest)?;
                     }
-                    p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, colon_lo);
+                    p.ts_strip_blank_from(colon_lo);
                 }
             }
 
@@ -316,12 +314,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             }
 
             if is_typescript_ctor_field {
-                p.ts_strip_record_to_here(
-                    crate::ts_strip::EntryKind::Unsupported(
-                        crate::ts_strip::UnsupportedKind::ParameterProperty,
-                    ),
-                    arg.loc.start as u32,
-                );
+                p.ts_strip_reject(UnsupportedKind::ParameterProperty, arg.loc.start as u32);
             }
 
             args.push(G::Arg {
@@ -391,7 +384,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 } else {
                     p.skip_typescript_return_type()?;
                 }
-                p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, colon_lo);
+                p.ts_strip_blank_from(colon_lo);
             } else if p.options.features.emit_decorator_metadata
                 && opts.allow_ts_decorators
                 && (opts.has_argument_decorators || opts.has_decorators)
@@ -465,9 +458,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
         // Even anonymous functions can have TypeScript type parameters
         if Self::IS_TYPESCRIPT_ENABLED {
-            let type_params_lo = p.lexer.start as u32;
-            let _ = p.skip_type_script_type_parameters(TypeParameterFlag::ALLOW_CONST_MODIFIER)?;
-            p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, type_params_lo);
+            let _ = p.erase_type_parameters(TypeParameterFlag::ALLOW_CONST_MODIFIER)?;
         }
 
         let func = p.parse_fn(

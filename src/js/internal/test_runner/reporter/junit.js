@@ -13,7 +13,7 @@ const {
   RegExpPrototypeSymbolReplace,
   String,
   StringPrototypeRepeat,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 
 const { inspectWithNoCustomRetry } = require("internal/test_runner/shims");
 const { hostname } = require("node:os");

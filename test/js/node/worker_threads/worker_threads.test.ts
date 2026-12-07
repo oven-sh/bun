@@ -1,5 +1,5 @@
 import { describe, expect, it, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, isLinux, isWindows, tempDir, tls, tmpdirSync } from "harness";
+import { bunEnv, bunExe, bunRun, isDebug, isLinux, isWindows, tempDir, tls, tmpdirSync } from "harness";
 import { once } from "node:events";
 import fs from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -843,10 +843,7 @@ test("process.cwd() of a worker follows process.chdir() of the main thread", asy
       console.log(process.chdir.name);
     `,
   });
-  await using proc = Bun.spawn({ cmd: [bunExe(), "main.js"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout).toBe("chdir\ntrue true\ntrue true\n");
-  expect(exitCode).toBe(0);
+  expect(await bunRun(join(String(dir), "main.js"))).toSpawn("chdir\ntrue true\ntrue true");
 });
 
 test("terminate() of a running, idle worker resolves 1 like Node", async () => {
@@ -2022,20 +2019,11 @@ test.concurrent.each([
   ["before", "port1.ref(); port2.close();"],
   ["after", "port2.close(); port1.ref();"],
 ])("ref() %s the peer closes holds until this side has heard of it", async (_, steps) => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `const { port1, port2 } = new MessageChannel();
+  const script = `const { port1, port2 } = new MessageChannel();
        ${steps}
        console.log(port1.hasRef());
-       process.on("exit", () => console.log(port1.hasRef()));`,
-    ],
-    env: bunEnv,
-    stderr: "inherit",
-  });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect({ stdout, exitCode }).toEqual({ stdout: "true\nfalse\n", exitCode: 0 });
+       process.on("exit", () => console.log(port1.hasRef()));`;
+  expect(await bunRun(["-e", script])).toSpawn("true\nfalse");
 });
 
 // EventTarget removes a {once:true} listener natively, so the JS-side registry
@@ -3680,8 +3668,7 @@ test("a worker whose CommonJS entry point throws does not run the microtasks it 
     "main.cjs": `new (require("node:worker_threads").Worker)(__dirname + "/worker.cjs").on("error", e => console.log(e.message));`,
     "worker.cjs": `Promise.resolve().then(() => require("node:fs").writeSync(1, "microtask\\n")); throw new Error("thrown");`,
   });
-  await using proc = Bun.spawn({ cmd: [bunExe(), "main.cjs"], cwd: String(dir), env: bunEnv, stdout: "pipe" });
-  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["thrown\n", 0]);
+  expect(await bunRun(join(String(dir), "main.cjs"))).toSpawn("thrown");
 });
 
 test("an uncaught error arrives with a long chain of causes", async () => {
@@ -3716,8 +3703,7 @@ test
       worker.postMessage(0);
     });
     worker.on("exit", () => console.log(opened.every(fd => fs.fstatSync(fd))));`;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], env: bunEnv, stderr: "inherit" });
-  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["true\ntrue\n", 0]);
+  expect(await bunRun(["-e", source])).toSpawn("true\ntrue");
 });
 
 test("trackUnmanagedFds sees fs.open() with an argument behind the callback", async () => {
@@ -3730,6 +3716,11 @@ test("trackUnmanagedFds sees fs.open() with an argument behind the callback", as
   expect(await once(worker, "exit")).toEqual([0]);
 });
 
+async function expectToPrint(argv0: string, args: string[], expected: string) {
+  await using proc = Bun.spawn({ cmd: [bunExe(), ...args], argv0, env: bunEnv, stderr: "inherit" });
+  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual([expected + "\n", 0]);
+}
+
 describe.concurrent("the names at the top level of an eval worker are its own", () => {
   describe.each(["bun", "node"])("as %s", argv0 => {
     test.each([
@@ -3740,8 +3731,7 @@ describe.concurrent("the names at the top level of an eval worker are its own", 
     ])("%s", async (source, expected) => {
       const inWorker = `new (require("worker_threads").Worker)(${JSON.stringify(source)}, { eval: true })`;
       for (const program of argv0 === "node" ? [inWorker, source] : [inWorker]) {
-        await using proc = Bun.spawn({ cmd: [bunExe(), "-e", program], argv0, env: bunEnv, stderr: "inherit" });
-        expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual([expected + "\n", 0]);
+        await expectToPrint(argv0, ["-e", program], expected);
       }
     });
   });
@@ -3755,58 +3745,33 @@ test.each([
   expect(await once(new Worker(new URL(url)), "message")).toEqual([1]);
 });
 
-test.concurrent.each([
-  [`var Bun = 1; Bun`, "1"],
-  [`"use strict"; const Bun = 1; (function () { return this; })()`, "undefined"],
-  [`const Bun = 1; var a = 2; function b() {} [globalThis.a, typeof globalThis.b].join()`, "2,function"],
-  [`function Bun() {} typeof Bun`, "function"],
-  [`var Bun = 1; typeof require("fs").readFileSync(process.execPath).length + typeof globalThis.Bun`, "numberobject"],
-])("node -p %s", async (source, expected) => {
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-p", source], argv0: "node", env: bunEnv, stderr: "inherit" });
-  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual([expected + "\n", 0]);
-});
-
+const withEval = (change: string) => [["--import", "data:text/javascript," + change]];
 describe.each([
-  ["--disallow-code-generation-from-strings"],
-  ["--import", `data:text/javascript,const e = eval; globalThis.eval = s => (console.log("called"), e(s))`],
-  ["--import", `data:text/javascript,globalThis.eval = eval.bind()`],
-  ["--import", `data:text/javascript,globalThis.eval = new Proxy(eval, {})`],
-  ["--import", `data:text/javascript,globalThis.eval = Object.defineProperty(eval.bind(), "name", { value: "eval" })`],
-  ["--import", `data:text/javascript,delete globalThis.eval`],
-])("node %s %s", (...flags) => {
+  [[]],
+  [["--disallow-code-generation-from-strings"]],
+  withEval(`const e = eval; globalThis.eval = s => (console.log("called"), e(s))`),
+  withEval(`globalThis.eval = eval.bind()`),
+  withEval(`globalThis.eval = new Proxy(eval, {})`),
+  withEval(`globalThis.eval = Object.defineProperty(eval.bind(), "name", { value: "eval" })`),
+  withEval(`delete globalThis.eval`),
+])("node %j", flags => {
   test.concurrent.each([
     [`var Bun = 1; Bun`, "1"],
     [`#!a\nlet Bun = 1; Bun // b`, "1"],
     [`"use strict"; const Bun = 1; (function () { return this; })()`, "undefined"],
     [`const Bun = 1; var a = 2; function b() {} [globalThis.a, typeof globalThis.b].join()`, "2,function"],
     [`function Bun() {} typeof Bun + typeof require("fs").readFileSync(process.execPath).length`, "functionnumber"],
+    [`var Bun = 1; typeof require("fs").readFileSync(process.execPath).length + typeof globalThis.Bun`, "numberobject"],
     [`var Bun = 1, a; function a() {} console.log(Bun, typeof a, this === globalThis)`, "1 function true\nundefined"],
     [`"use strict"; var Bun = 1, a; function a() { return this; } console.log(Bun, a())`, "1 undefined\nundefined"],
   ])("-p %s", async (source, expected) => {
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), ...flags.filter(flag => typeof flag === "string"), "-p", source],
-      argv0: "node",
-      env: bunEnv,
-      stderr: "inherit",
-    });
-    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual([expected + "\n", 0]);
+    await expectToPrint("node", [...flags, "-p", source], expected);
   });
 });
 
 test("a script that declares Bun and can't be a block runs with a replaced eval", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "--import",
-      "data:text/javascript,globalThis.eval = eval.bind()",
-      "-e",
-      "let Bun, a; var b; function b() {} console.log(typeof b)",
-    ],
-    argv0: "node",
-    env: bunEnv,
-    stderr: "inherit",
-  });
-  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["function\n", 0]);
+  const flags = ["--import", "data:text/javascript,globalThis.eval = eval.bind()"];
+  await expectToPrint("node", [...flags, "-e", "let Bun, a; var b; function b() {} console.log(typeof b)"], "function");
 });
 
 test.each([
@@ -3828,11 +3793,7 @@ test("node -e shows the line of a script that declares Bun as it was written", a
 });
 
 test("the module loads where the first tries find no room on the stack", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `function atTheBrink(run) {
+  const script = `function atTheBrink(run) {
         try {
           return atTheBrink(run);
         } catch (error) {
@@ -3840,12 +3801,6 @@ test("the module loads where the first tries find no room on the stack", async (
           return run();
         }
       }
-      console.log(atTheBrink(() => typeof process.nextTick), atTheBrink(() => typeof require("node:worker_threads").Worker));`,
-    ],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr }).toEqual({ stdout: "function function\n", stderr: "" });
-  expect(exitCode).toBe(0);
+      console.log(atTheBrink(() => typeof process.nextTick), atTheBrink(() => typeof require("node:worker_threads").Worker));`;
+  expect(await bunRun(["-e", script])).toSpawn("function function");
 });

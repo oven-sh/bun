@@ -91,4 +91,4 @@ function sourceMapForCoverage(sourceURL: string, content: string) {
   return { lineLengths: content.split(kLineTerminator).map(line => line.length), data, url: data ? null : url };
 }
 
-export default { findSourceMap, getErrorSource, getSourceMapsSupport, sourceMapForCoverage };
+export default { findSourceMap, getErrorSource, sourceMapForCoverage };

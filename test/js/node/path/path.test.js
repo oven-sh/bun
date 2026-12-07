@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows } from "harness";
+import { bunEnv, bunExe, bunRun, isWindows } from "harness";
 import assert from "node:assert";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -347,21 +347,12 @@ const inWorker = String.raw\`
     console.log(await new Promise(resolve => new Worker(inWorker, { eval: true, env }).once("message", resolve)));
   }
 })();`;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ lines: stdout.trim().split(/\r?\n/), stderr }).toEqual({
-    lines: ["Q:\\cwd\\a,Q:\\written\\a", "Q:\\given\\a,Q:\\written\\a", "Q:\\cwd\\a,Q:\\cwd\\a"],
-    stderr: "",
-  });
-  expect(exitCode).toBe(0);
+  const lines = ["Q:\\cwd\\a,Q:\\written\\a", "Q:\\given\\a,Q:\\written\\a", "Q:\\cwd\\a,Q:\\cwd\\a"];
+  expect(await bunRun(["-e", script])).toSpawn(lines.join("\n"));
 });
 
 test.concurrent("does not depend on built-ins that a script can change after the module is loaded", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `const { posix, win32 } = require("node:path");
+  const script = `const { posix, win32 } = require("node:path");
 const real = process;
 real.cwd = () => "/real";
 globalThis.process = { cwd: () => "/fake", env: {} };
@@ -375,29 +366,17 @@ console.log(posix.resolve("a", "b", "c", "d"));
 console.log(win32.resolve("C:a", "b", "c", "d"));
 console.log(posix.join("a", "b", "c", "d"));
 console.log(win32.toNamespacedPath("//a/b/c"));
-console.log(posix.relative("a", "b"));`,
-    ],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+console.log(posix.relative("a", "b"));`;
+  const result = await bunRun(["-e", script]);
   // On Windows the first line is the same, but the second depends on the real cwd of drive C.
-  expect({
-    lines: stdout.trim().split(/\r?\n/).toSpliced(1, +isWindows),
-    stderr,
-  }).toEqual({
-    lines: ["/real/a/b/c/d", "C:\\real\\a\\b\\c\\d", "a/b/c/d", "\\\\?\\UNC\\a\\b\\c", "../b"].toSpliced(1, +isWindows),
-    stderr: "",
-  });
-  expect(exitCode).toBe(0);
+  expect(result.stdout.split("\n").toSpliced(1, +isWindows)).toEqual(
+    ["/real/a/b/c/d", "C:\\real\\a\\b\\c\\d", "a/b/c/d", "\\\\?\\UNC\\a\\b\\c", "../b"].toSpliced(1, +isWindows),
+  );
+  expect(result).toSpawn();
 });
 
 test.concurrent("throws a RangeError for a result that exceeds the maximum string length", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `const { posix, win32 } = require("node:path");
+  const script = `const { posix, win32 } = require("node:path");
 require("bun:internal-for-testing").setSyntheticAllocationLimitForTesting(1 << 20);
 for (const unit of ["a", "\\u65e5"]) {
   const half = Buffer.alloc(1 << 20, unit, "utf16le").toString("utf16le");
@@ -418,19 +397,9 @@ for (const unit of ["a", "\\u65e5"]) {
   }
   process.cwd = () => "C:/x";
   console.log(win32.resolve(half, half, half, "/a"), posix.resolve(half, half, half, "/a"));
-}`,
-    ],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ lines: stdout.trim().split(/\r?\n/), stderr }).toEqual({
-    lines: Array(2)
-      .fill([...Array(6).fill("RangeError Invalid string length"), "C:\\a /a"])
-      .flat(),
-    stderr: "",
-  });
-  expect(exitCode).toBe(0);
+}`;
+  const lines = [...Array(6).fill("RangeError Invalid string length"), "C:\\a /a"];
+  expect(await bunRun(["-e", script])).toSpawn([...lines, ...lines].join("\n"));
 });
 
 test.concurrent("resolve() notices each way to replace process.cwd", async () => {
@@ -473,11 +442,8 @@ for (const more of [0, 200, 600]) {
   }
   console.log(said.join(" "));
 }`;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  const line = "/made/x /made/x /made/x [object Object]/x TypeError TypeError /made/x\n";
-  expect({ stdout, stderr }).toEqual({ stdout: line + line + line, stderr: "" });
-  expect(exitCode).toBe(0);
+  const line = "/made/x /made/x /made/x [object Object]/x TypeError TypeError /made/x";
+  expect(await bunRun(["-e", script])).toSpawn(Array(3).fill(line).join("\n"));
 });
 
 test.concurrent("join() and relative() notice each way to replace normalize and resolve", async () => {
@@ -519,16 +485,10 @@ for (const more of [0, 1, 200, 600]) {
     console.log(said.join(" ").replaceAll(win32.sep, "/"));
   }
 }`;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  const joined = "b /made/b /made/b /made/b TypeError TypeError /made/b\n";
-  const related = "../../b ../b ../b ../b TypeError TypeError ../b\n";
-  const once = joined + joined + related + "../../" + joined;
-  expect({ stdout, stderr }).toEqual({
-    stdout: Buffer.alloc(4 * once.length, once).toString(),
-    stderr: "",
-  });
-  expect(exitCode).toBe(0);
+  const joined = "b /made/b /made/b /made/b TypeError TypeError /made/b";
+  const related = "../../b ../b ../b ../b TypeError TypeError ../b";
+  const lines = [joined, joined, related, "../../" + joined];
+  expect(await bunRun(["-e", script])).toSpawn(Array(4).fill(lines).flat().join("\n"));
 });
 
 test.concurrent("a replacement that recurses without end throws a RangeError", async () => {
@@ -552,10 +512,7 @@ for (const p of [posix, win32]) {
     holder[name] = own;
   }
 }`;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr }).toEqual({ stdout: Array(8).fill("RangeError\n").join(""), stderr: "" });
-  expect(exitCode).toBe(0);
+  expect(await bunRun(["-e", script])).toSpawn(Array(8).fill("RangeError").join("\n"));
 });
 
 test("a ShadowRealm has its own module", async () => {

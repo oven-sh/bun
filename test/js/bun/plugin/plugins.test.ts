@@ -1,7 +1,7 @@
 /// <reference types="./plugins" />
 import { plugin } from "bun";
 import { describe, expect, it, mock } from "bun:test";
-import { autoInstallTempDir, bunEnv, bunExe, Heap, isWindows } from "harness";
+import { autoInstallTempDir, bunEnv, bunExe, bunRun, Heap, isWindows } from "harness";
 import { resolve } from "path";
 
 declare global {
@@ -5223,26 +5223,14 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
   };
   async function run(entry: string, source: string, env: Record<string, string> = {}) {
     using dir = tempDir("plugin-async-local-storage", { ...files, [entry]: source });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), entry],
-      cwd: String(dir),
-      env: { ...bunEnv, ...env },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    return { stdout: stdout.trim().split("\n"), stderr, exitCode };
+    const result = await bunRun(resolve(String(dir), entry), env);
+    expect(result).toSpawn();
+    return result.stdout.split("\n");
   }
   // For what the host loads by itself: the arguments of bun, and what it prints.
-  async function runBun(args: string[], env: Record<string, string> = {}) {
+  async function runBun(args: string[]) {
     using dir = tempDir("plugin-async-local-storage", files);
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), ...args],
-      cwd: String(dir),
-      env: { ...bunEnv, ...env },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd: String(dir), env: bunEnv, stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     return { stdout: stdout.trim().split("\n").sort(), stderr, exitCode };
   }
@@ -5269,15 +5257,13 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
+    ).toEqual(
+      [
         ...graph("A", ["a", "b", "c", "d"], ["c"]),
         ...graph("B", ["x", "y"], ["y"]),
         ...graph(undefined, ["n", "m"]),
       ].sort(),
-      stderr: "",
-      exitCode: 0,
-    });
+    );
   });
 
   it("as do an import() from a timer, one from a promise reaction and one after exit()", async () => {
@@ -5294,15 +5280,13 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
+    ).toEqual(
+      [
         ...graph("timer", ["a", "b", "c", "d"], ["c"]),
         ...graph("reaction", ["x", "y"], ["y"]),
         ...graph(undefined, ["n", "m"]),
       ].sort(),
-      stderr: "",
-      exitCode: 0,
-    });
+    );
   });
 
   it("as does what Module.runMain() loads", async () => {
@@ -5316,7 +5300,7 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           storage.run("runMain", () => runMain("virt:main"));
         `,
       ),
-    ).toEqual({ stdout: graph("runMain", ["main", "a", "b", "c", "d"], ["c"]).sort(), stderr: "", exitCode: 0 });
+    ).toEqual(graph("runMain", ["main", "a", "b", "c", "d"], ["c"]).sort());
   });
 
   it("a CommonJS body, what it requires, an object's getter and a build.module() factory see it too", async () => {
@@ -5330,18 +5314,14 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
-        "body dependency.cjs: A",
-        "body esm.mjs: A",
-        "factory of build.module(): A",
-        "getter of object.getter: A",
-        "onLoad object.getter: A",
-        "onLoad required.custom: A",
-      ],
-      stderr: "",
-      exitCode: 0,
-    });
+    ).toEqual([
+      "body dependency.cjs: A",
+      "body esm.mjs: A",
+      "factory of build.module(): A",
+      "getter of object.getter: A",
+      "onLoad object.getter: A",
+      "onLoad required.custom: A",
+    ]);
   });
 
   it("the then() of a namespace runs in the store of the import() too", async () => {
@@ -5355,15 +5335,13 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
+    ).toEqual(
+      [
         ...graph("T", ["thenable", "below-thenable"]),
         "resolved with what then() hands on: undefined",
         "then of thenable: T",
       ].sort(),
-      stderr: "",
-      exitCode: 0,
-    });
+    );
   });
 
   it("as does what import.defer() loads", async () => {
@@ -5380,7 +5358,7 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({ stdout: graph("call", ["deferred", "below-deferred"]).sort(), stderr: "", exitCode: 0 });
+    ).toEqual(graph("call", ["deferred", "below-deferred"]).sort());
   });
 
   it("a load that fails keeps the store up to the hook that fails it", async () => {
@@ -5397,15 +5375,13 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
+    ).toEqual(
+      [
         ...hooks("F", ["fails", "throws"]),
         ...graph("G", ["x", "y"], ["y"]),
         "import() of fails: thrown by onLoad: undefined",
       ].sort(),
-      stderr: "",
-      exitCode: 0,
-    });
+    );
   });
 
   // The modules that wait for a module with a top-level await run when its body ends, in the job of whoever
@@ -5431,8 +5407,8 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
+    ).toEqual(
+      [
         "body first: two",
         "body parent: one",
         "body slow behind its await: one",
@@ -5442,9 +5418,7 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
         // "parent" asks for "slow" too.
         "onResolve slow: two",
       ].sort(),
-      stderr: "",
-      exitCode: 0,
-    });
+    );
   });
 
   // What the hook of a dependency enters with enterWith() ends with the hook: the rest of the load goes on in the
@@ -5463,16 +5437,14 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           ${load}
         `,
       ),
-    ).toEqual({
-      stdout: [
+    ).toEqual(
+      [
         ...graph("A", [root, "enters-leaf"]),
         "body enters-middle: A",
         "onLoad enters-middle: entered by a hook",
         "onResolve enters-middle: A",
       ].sort(),
-      stderr: "",
-      exitCode: 0,
-    });
+    );
   });
 
   // The hooks for the module that import() names run inside the call, before the load begins: the load keeps what is
@@ -5492,19 +5464,15 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
-        "behind the call of import(): entered by a hook",
-        "body below-enters-itself: entered by a hook",
-        "body enters-itself: entered by a hook",
-        "onLoad below-enters-itself: entered by a hook",
-        "onLoad enters-itself: entered by a hook",
-        "onResolve below-enters-itself: entered by a hook",
-        "onResolve enters-itself: A",
-      ],
-      stderr: "",
-      exitCode: 0,
-    });
+    ).toEqual([
+      "behind the call of import(): entered by a hook",
+      "body below-enters-itself: entered by a hook",
+      "body enters-itself: entered by a hook",
+      "onLoad below-enters-itself: entered by a hook",
+      "onLoad enters-itself: entered by a hook",
+      "onResolve below-enters-itself: entered by a hook",
+      "onResolve enters-itself: A",
+    ]);
   });
 
   // Bun runs a CommonJS file that an ES module imports where the loader fetches it, in a job of its own. Node runs
@@ -5520,16 +5488,12 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
-        "after the import(): undefined",
-        "body beside-enters.mjs: A",
-        "body enters.cjs: entered by enters.cjs",
-        "body imports-enters.mjs: A",
-      ],
-      stderr: "",
-      exitCode: 0,
-    });
+    ).toEqual([
+      "after the import(): undefined",
+      "body beside-enters.mjs: A",
+      "body enters.cjs: entered by enters.cjs",
+      "body imports-enters.mjs: A",
+    ]);
   });
 
   // The modules of a Bun.ModuleGraph run in the graph's context. The host's hooks that load them are the host's.
@@ -5545,18 +5509,14 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
-        "body dependency.cjs: undefined",
-        "body esm.mjs: undefined",
-        "factory of build.module(): host",
-        "getter of object.getter: undefined",
-        "onLoad object.getter: host",
-        "onLoad required.custom: undefined",
-      ],
-      stderr: "",
-      exitCode: 0,
-    });
+    ).toEqual([
+      "body dependency.cjs: undefined",
+      "body esm.mjs: undefined",
+      "factory of build.module(): host",
+      "getter of object.getter: undefined",
+      "onLoad object.getter: host",
+      "onLoad required.custom: undefined",
+    ]);
   });
 
   // What the host calls through run() runs in the graph's context, and so does a module that it imports there.
@@ -5580,14 +5540,10 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
-        "body of-the-host-awaits.mjs behind its await in the host's context: undefined",
-        "body of-the-host-awaits.mjs in the host's context: undefined",
-      ],
-      stderr: "",
-      exitCode: 0,
-    });
+    ).toEqual([
+      "body of-the-host-awaits.mjs behind its await in the host's context: undefined",
+      "body of-the-host-awaits.mjs in the host's context: undefined",
+    ]);
   });
 
   it("a hook of the host for a dependency of a graph's module runs in the host's context", async () => {
@@ -5611,14 +5567,10 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
-        "body imports-where.mjs in a graph's context: undefined",
-        "onLoad dependency.where in the host's context: undefined",
-      ],
-      stderr: "",
-      exitCode: 0,
-    });
+    ).toEqual([
+      "body imports-where.mjs in a graph's context: undefined",
+      "onLoad dependency.where in the host's context: undefined",
+    ]);
   });
 
   // Inside graph.run() evaluate() hands on nothing, as a load that begins there keeps nothing. So the module that waits
@@ -5641,7 +5593,7 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           process.exit(0);
         `,
       ),
-    ).toEqual({ stdout: ["behind evaluate(): undefined"], stderr: "", exitCode: 0 });
+    ).toEqual(["behind evaluate(): undefined"]);
   });
 
   // A synchronous load also runs the jobs of an import() that a module calls meanwhile. They run inside the call of
@@ -5661,18 +5613,14 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           importedInside.then(report);
         `,
       ),
-    ).toEqual({
-      stdout: [
-        "after require(): entered by required.mjs",
-        "after run(): undefined",
-        "body below-imported-inside.mjs: entered by required.mjs",
-        "body imported-inside.mjs: entered by required.mjs",
-        "body required-dependency.mjs: A",
-        "body required.mjs: A",
-      ],
-      stderr: "",
-      exitCode: 0,
-    });
+    ).toEqual([
+      "after require(): entered by required.mjs",
+      "after run(): undefined",
+      "body below-imported-inside.mjs: entered by required.mjs",
+      "body imported-inside.mjs: entered by required.mjs",
+      "body required-dependency.mjs: A",
+      "body required.mjs: A",
+    ]);
   });
 
   // A synchronous load is no import(): all of it runs inside the call of require(), in the context of the caller.
@@ -5690,17 +5638,13 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
-        "after require(): entered by enters.cjs",
-        "after run(): undefined",
-        "body beside-enters.mjs: entered by enters.cjs",
-        "body enters.cjs: entered by enters.cjs",
-        "body imports-enters.mjs: entered by enters.cjs",
-      ],
-      stderr: "",
-      exitCode: 0,
-    });
+    ).toEqual([
+      "after require(): entered by enters.cjs",
+      "after run(): undefined",
+      "body beside-enters.mjs: entered by enters.cjs",
+      "body enters.cjs: entered by enters.cjs",
+      "body imports-enters.mjs: entered by enters.cjs",
+    ]);
   });
 
   // A synchronous load takes over what an import() is fetching, and runs the jobs of that import() that come due
@@ -5745,7 +5689,7 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
             storage.run("import", () => import("./${imported}")).then(report);
           `,
         ),
-      ).toEqual({ stdout: modules.map(name => `body ${name}: require`), stderr: "", exitCode: 0 });
+      ).toEqual(modules.map(name => `body ${name}: require`));
     },
   );
 
@@ -5762,16 +5706,12 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           importedInside.then(report);
         `,
       ),
-    ).toEqual({
-      stdout: [
-        "awaits-immediate.mjs before its await: require",
-        "awaits-immediate.mjs behind its await: require",
-        "body above-await.mjs: import",
-        "body calls-import-of-waits.mjs: require",
-      ],
-      stderr: "",
-      exitCode: 0,
-    });
+    ).toEqual([
+      "awaits-immediate.mjs before its await: require",
+      "awaits-immediate.mjs behind its await: require",
+      "body above-await.mjs: import",
+      "body calls-import-of-waits.mjs: require",
+    ]);
   });
 
   // The load of the entry point keeps no store. What require() has in the slot while it runs a job of that load is
@@ -5788,8 +5728,8 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
+    ).toEqual(
+      [
         "body entry.mjs: undefined",
         "body settles-first.mjs: require",
         "waits-for-first.mjs behind its await: undefined",
@@ -5797,9 +5737,7 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
         "waits-for-second.mjs before its await: require",
         "waits-for-second.mjs behind its await: require",
       ].sort(),
-      stderr: "",
-      exitCode: 0,
-    });
+    );
   });
 
   // A graph's loader has an async context of its own, and the host runs the code of a graph's modules. Inside a graph
@@ -5817,17 +5755,13 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
-        "after require(): entered by enters.cjs",
-        "body below-middle.cjs: entered by enters.cjs",
-        "body enters.cjs: entered by enters.cjs",
-        "body graph-required.mjs: undefined",
-        "body shared.cjs: caller",
-      ],
-      stderr: "",
-      exitCode: 0,
-    });
+    ).toEqual([
+      "after require(): entered by enters.cjs",
+      "body below-middle.cjs: entered by enters.cjs",
+      "body enters.cjs: entered by enters.cjs",
+      "body graph-required.mjs: undefined",
+      "body shared.cjs: caller",
+    ]);
   });
 
   // A module with a top-level await goes on in the store of the load that began it, and so do the modules that wait for
@@ -5879,11 +5813,7 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: ["body imports-touched.mjs: A", "body touched.cjs: A", "require() in the hook threw: A"],
-      stderr: "",
-      exitCode: 0,
-    });
+    ).toEqual(["body imports-touched.mjs: A", "body touched.cjs: A", "require() in the hook threw: A"]);
   });
 
   // The program evaluates a module of node:vm by itself. evaluate() begins the evaluation as import() begins a load, so
@@ -5923,21 +5853,17 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
-        "a module of an import(), evaluate() in the store of the module: import",
-        "a module of an import(), evaluate() under exit(): undefined",
-        "a module of an import(), evaluate() under run(): evaluate",
-        "a module that the drain of a require() evaluates, evaluate() in the store of the module: require",
-        "a module that the drain of a require() evaluates, evaluate() under exit(): undefined",
-        "a module that the drain of a require() evaluates, evaluate() under run(): evaluate",
-        "the entry point, evaluate() in the store of the module: undefined",
-        "the entry point, evaluate() under exit(): undefined",
-        "the entry point, evaluate() under run(): evaluate",
-      ],
-      stderr: "",
-      exitCode: 0,
-    });
+    ).toEqual([
+      "a module of an import(), evaluate() in the store of the module: import",
+      "a module of an import(), evaluate() under exit(): undefined",
+      "a module of an import(), evaluate() under run(): evaluate",
+      "a module that the drain of a require() evaluates, evaluate() in the store of the module: require",
+      "a module that the drain of a require() evaluates, evaluate() under exit(): undefined",
+      "a module that the drain of a require() evaluates, evaluate() under run(): evaluate",
+      "the entry point, evaluate() in the store of the module: undefined",
+      "the entry point, evaluate() under exit(): undefined",
+      "the entry point, evaluate() under run(): evaluate",
+    ]);
   });
 
   // The job behind a top-level await runs the modules that wait. Where one of them awaits too, the job behind that await
@@ -5970,16 +5896,12 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
-        "1 dependency behind its own await: evaluate",
-        "2 middle behind the await of its dependency: evaluate",
-        "3 middle behind its own await: entered by middle",
-        "4 root behind the await of middle: evaluate",
-      ],
-      stderr: "",
-      exitCode: 0,
-    });
+    ).toEqual([
+      "1 dependency behind its own await: evaluate",
+      "2 middle behind the await of its dependency: evaluate",
+      "3 middle behind its own await: entered by middle",
+      "4 root behind the await of middle: evaluate",
+    ]);
   });
 
   // mock.module() for a module that is linked and has not run evaluates the module inside the call. The job of the
@@ -6020,31 +5942,27 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           report();
         `,
       ),
-    ).toEqual({
-      stdout: [
-        "awaits-microtask.mjs before its await: entered by enters.mjs",
-        "awaits-microtask.mjs behind its await: entered by enters.mjs",
-        "behind the import() of imports-entered.mjs: undefined",
-        "behind the import() of imports-only-enters.mjs: undefined",
-        "behind the import() of virt:enters-root: undefined",
-        "body enters-leaf: entered by a hook",
-        "body enters-middle: entered by a hook",
-        "body enters-root: entered by a hook",
-        "body enters.cjs: entered by enters.cjs",
-        "body enters.mjs: entered by enters.mjs",
-        "body imports-entered.mjs: entered by enters.mjs",
-        "body imports-only-enters.mjs: entered by enters.cjs",
-        "imports-only-enters.mjs behind its await: entered by enters.cjs",
-        "onLoad enters-leaf: entered by a hook",
-        "onLoad enters-middle: entered by a hook",
-        "onLoad enters-root: undefined",
-        "onResolve enters-leaf: entered by a hook",
-        "onResolve enters-middle: undefined",
-        "onResolve enters-root: undefined",
-      ],
-      stderr: "",
-      exitCode: 0,
-    });
+    ).toEqual([
+      "awaits-microtask.mjs before its await: entered by enters.mjs",
+      "awaits-microtask.mjs behind its await: entered by enters.mjs",
+      "behind the import() of imports-entered.mjs: undefined",
+      "behind the import() of imports-only-enters.mjs: undefined",
+      "behind the import() of virt:enters-root: undefined",
+      "body enters-leaf: entered by a hook",
+      "body enters-middle: entered by a hook",
+      "body enters-root: entered by a hook",
+      "body enters.cjs: entered by enters.cjs",
+      "body enters.mjs: entered by enters.mjs",
+      "body imports-entered.mjs: entered by enters.mjs",
+      "body imports-only-enters.mjs: entered by enters.cjs",
+      "imports-only-enters.mjs behind its await: entered by enters.cjs",
+      "onLoad enters-leaf: entered by a hook",
+      "onLoad enters-middle: entered by a hook",
+      "onLoad enters-root: undefined",
+      "onResolve enters-leaf: entered by a hook",
+      "onResolve enters-middle: undefined",
+      "onResolve enters-root: undefined",
+    ]);
   });
 
   it("the factory of mock.module() for a static dependency runs in the store of the import()", async () => {
@@ -6064,7 +5982,7 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
 
   // The store rides in cells that a load has anyway. A load under a store makes the cells that it makes without one.
   it("a store adds no cell to a load", async () => {
-    const { stdout, stderr, exitCode } = await run(
+    const lines = await run(
       "entry.mjs",
       `
         import { heapStats } from "bun:jsc";
@@ -6105,12 +6023,7 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
       `,
       { BUN_JSC_useGC: "0" },
     );
-    const result = JSON.parse(stdout.join("\n"));
-    expect({ same: result.same || result, records: result.records, stderr, exitCode }).toEqual({
-      same: true,
-      records: 14,
-      stderr: "",
-      exitCode: 0,
-    });
+    const result = JSON.parse(lines.join("\n"));
+    expect({ same: result.same || result, records: result.records }).toEqual({ same: true, records: 14 });
   });
 });

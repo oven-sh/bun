@@ -1,9 +1,7 @@
 // Port of Node.js lib/internal/debugger/inspect_repl.js (v26.12.1) for the
 // `bun inspect` / `node inspect` CLI debugger.
-"use strict";
 
 const {
-  Array,
   ArrayFrom,
   ArrayPrototypeFilter,
   ArrayPrototypeFind,
@@ -21,11 +19,8 @@ const {
   JSONStringify,
   MathMax,
   ObjectAssign,
-  ObjectDefineProperties,
   ObjectDefineProperty,
-  ObjectGetOwnPropertyDescriptors,
   ObjectKeys,
-  ObjectSetPrototypeOf,
   ObjectValues,
   Promise,
   PromisePrototypeThen,
@@ -33,10 +28,9 @@ const {
   PromiseWithResolvers,
   ReflectGetOwnPropertyDescriptor,
   RegExpPrototypeExec,
-  SafeMap,
+  RegExpPrototypeSymbolReplace,
   SafePromiseAllReturnArrayLike,
   SafePromiseAllReturnVoid,
-  SideEffectFreeRegExpPrototypeSymbolReplace,
   String,
   StringFromCharCode,
   StringPrototypeEndsWith,
@@ -48,7 +42,8 @@ const {
   StringPrototypeStartsWith,
   StringPrototypeToUpperCase,
   StringPrototypeTrim,
-} = require("internal/debugger/primordials");
+  copyOwnProperties,
+} = require("internal/node_primordials");
 
 const { validateString, validateNumber } = require("internal/validators");
 
@@ -126,7 +121,7 @@ function extractFunctionName(description) {
 
 const builtinIds = require("node:module").builtinModules;
 function isNativeUrl(url) {
-  url = SideEffectFreeRegExpPrototypeSymbolReplace(/\.js$/, url, "");
+  url = RegExpPrototypeSymbolReplace(/\.js$/, url, "");
 
   return StringPrototypeStartsWith(url, "node:internal/") || ArrayPrototypeIncludes(builtinIds, url);
 }
@@ -136,7 +131,6 @@ function getRelativePath(filenameOrURL) {
 
   const filename = StringPrototypeStartsWith(filenameOrURL, "file://") ? fileURLToPath(filenameOrURL) : filenameOrURL;
 
-  // Change path to relative, if possible
   if (StringPrototypeStartsWith(filename, dir)) {
     return StringPrototypeSlice(filename, dir.length);
   }
@@ -159,12 +153,10 @@ function markSourceColumn(sourceText, position, useColors) {
   const head = StringPrototypeSlice(sourceText, 0, position);
   let tail = StringPrototypeSlice(sourceText, position);
 
-  // Colourize char if stdout supports colours
   if (useColors) {
-    tail = SideEffectFreeRegExpPrototypeSymbolReplace(/(.+?)([^\w]|$)/, tail, "\u001b[32m$1\u001b[39m$2");
+    tail = RegExpPrototypeSymbolReplace(/(.+?)([^\w]|$)/, tail, "\u001b[32m$1\u001b[39m$2");
   }
 
-  // Return source line with coloured char at `position`
   return head + tail;
 }
 
@@ -351,7 +343,7 @@ class ScopeSnapshot {
 
   constructor(scope, properties) {
     ObjectAssign(this, scope);
-    this.properties = new SafeMap();
+    this.properties = new Map();
     this.completionGroup = ArrayPrototypeMap(properties, prop => {
       const value = new RemoteObject(prop.value);
       this.properties.set(prop.name, value);
@@ -363,19 +355,8 @@ class ScopeSnapshot {
     const type = StringPrototypeToUpperCase(this.type[0]) + StringPrototypeSlice(this.type, 1);
     const name = this.name ? `<${this.name}>` : "";
     const prefix = `${type}${name} `;
-    return SideEffectFreeRegExpPrototypeSymbolReplace(/^Map /, utilInspect(this.properties, opts), prefix);
+    return RegExpPrototypeSymbolReplace(/^Map /, utilInspect(this.properties, opts), prefix);
   }
-}
-
-function copyOwnProperties(target, source) {
-  const descriptors = ObjectGetOwnPropertyDescriptors(source);
-
-  const descValues = ObjectValues(descriptors);
-  for (let i = 0; i < descValues.length; ++i) {
-    ObjectSetPrototypeOf(descValues[i], null);
-  }
-
-  ObjectDefineProperties(target, descriptors);
 }
 
 function aliasProperties(target, mapping) {
@@ -552,16 +533,16 @@ function createRepl(inspector) {
     }
 
     loadScopes() {
-      return SafePromiseAllReturnArrayLike(
-        ArrayPrototypeFilter(this.scopeChain, scope => scope.type !== "global"),
-        async scope => {
+      const scopes = ArrayPrototypeFilter(this.scopeChain, scope => scope.type !== "global");
+      return Promise.all(
+        ArrayPrototypeMap(scopes, async scope => {
           const { objectId } = scope.object;
           const { result } = await Runtime.getProperties({
             objectId,
             generatePreview: true,
           });
           return new ScopeSnapshot(scope, result);
-        },
+        }),
       );
     }
 
@@ -705,7 +686,6 @@ function createRepl(inspector) {
     return PromisePrototypeThen(formatWatchers(verbose), print);
   }
 
-  // List source code
   function list(delta = 5) {
     if (!selectedFrame) {
       throw $ERR_DEBUGGER_ERROR("Requires execution to be paused");
@@ -842,7 +822,7 @@ function createRepl(inspector) {
       return PromisePrototypeThen(Debugger.setBreakpoint({ location, condition }), registerBreakpoint);
     }
 
-    const escapedPath = SideEffectFreeRegExpPrototypeSymbolReplace(/([/\\.?*()^${}|[\]])/g, script, "\\$1");
+    const escapedPath = RegExpPrototypeSymbolReplace(/([/\\.?*()^${}|[\]])/g, script, "\\$1");
     const urlRegex = `^(.*[\\/\\\\])?${escapedPath}$`;
 
     return PromisePrototypeThen(
@@ -852,7 +832,6 @@ function createRepl(inspector) {
         condition,
       }),
       bp => {
-        // TODO: handle bp.locations in case the regex matches existing files
         if (!bp.location) {
           // Fake it for now.
           ObjectAssign(bp, {
@@ -909,14 +888,13 @@ function createRepl(inspector) {
     return promise;
   }
 
-  Debugger.on("paused", ({ callFrames, reason /* , hitBreakpoints */ }) => {
+  Debugger.on("paused", ({ callFrames, reason }) => {
     if (process.env.NODE_INSPECT_RESUME_ON_START === "1" && reason === "Break on start") {
       debuglog("Paused on start, but NODE_INSPECT_RESUME_ON_START" + " environment variable is set to 1, resuming");
       inspector.client.callMethod("Debugger.resume");
       return;
     }
 
-    // Save execution context's data
     currentBacktrace = Backtrace.from(callFrames);
     selectedFrame = currentBacktrace[0];
     const { scriptId, lineNumber } = selectedFrame.location;
@@ -1107,9 +1085,6 @@ function createRepl(inspector) {
       unwatch(expr) {
         const index = ArrayPrototypeIndexOf(watchedExpressions, expr);
 
-        // Unwatch by expression
-        // or
-        // Unwatch by watcher number
         ArrayPrototypeSplice(watchedExpressions, index !== -1 ? index : +expr, 1);
       },
 
@@ -1121,17 +1096,14 @@ function createRepl(inspector) {
         const oldContext = repl.context;
 
         exitDebugRepl = () => {
-          // Restore all listeners
           process.nextTick(() => {
             ArrayPrototypeForEach(listeners, listener => {
               repl.on("SIGINT", listener);
             });
           });
 
-          // Exit debug repl
           ObjectAssign(repl, { eval: controlEval });
 
-          // Swap history
           history.debug = repl.history;
           repl.history = history.control;
 
@@ -1145,17 +1117,13 @@ function createRepl(inspector) {
           exitDebugRepl = null;
         };
 
-        // Exit debug repl on SIGINT
         repl.on("SIGINT", exitDebugRepl);
 
-        // Exit debug repl on repl exit
         repl.on("exit", exitDebugRepl);
 
-        // Set new
         ObjectAssign(repl, { eval: debugEval });
         repl.context = {};
 
-        // Swap history
         history.control = repl.history;
         repl.history = history.debug;
 
@@ -1226,7 +1194,6 @@ function createRepl(inspector) {
       resetOnStart();
     });
 
-    // Init once for the initial connection
     await initAfterStart();
 
     const replOptions = {

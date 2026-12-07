@@ -162,13 +162,13 @@ extern "C" size_t us_bundled_root_certs_der(const uint8_t *const **out_certs, co
   return roots.certs.size();
 }
 
-// std::call_once, not a flag: concurrent Workers must block until the list is
-// fully parsed rather than observe a half-built STACK_OF(X509).
 struct us_extra_certs_t {
   STACK_OF(X509) *certs = nullptr;
   std::string failure;
 };
 
+// std::call_once, not a flag: concurrent Workers must block until the list is
+// fully parsed rather than observe a half-built STACK_OF(X509).
 static const us_extra_certs_t &us_load_extra_certs(const char *filename) {
   static us_extra_certs_t extra;
   static std::once_flag once;

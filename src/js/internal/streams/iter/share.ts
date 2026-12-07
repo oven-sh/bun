@@ -72,6 +72,19 @@ function throwIfShareError(error: unknown) {
   if (error !== kNoShareError) throw error;
 }
 
+function bufferBatch(buffer: { push(entry: BatchEntry): void }, batch, options: ResolvedShareOptions) {
+  const entry = createBatchEntry(batch);
+  // 'drop-oldest' evicts whole entries. A single pulled batch can be much
+  // larger than the budget (for example when from() combines many values
+  // of a sync source), and evicting it would discard every chunk in it,
+  // including ones that no consumer has read. Split such batches so that
+  // eviction keeps the newest chunks that fit the budget.
+  const entries = options.backpressure === "drop-oldest" ? splitBatchEntry(entry, options.budget) : undefined;
+  if (entries === undefined) buffer.push(entry);
+  else for (let i = 0; i < entries.length; i++) buffer.push(entries[i]);
+  return entry.byteLength;
+}
+
 class ShareImpl {
   #source: AsyncIterable<unknown> | Iterable<unknown>;
   #options: ResolvedShareOptions;
@@ -113,10 +126,7 @@ class ShareImpl {
   pull(...args) {
     const parsed = parsePullArgs(args);
     const { transforms } = parsed;
-    const options = converters.PullOptions(parsed.options, {
-      __proto__: null,
-      context: "options",
-    });
+    const options = converters.PullOptions(parsed.options);
     const { signal } = options;
 
     // Avoid registering a consumer that the pre-aborted pipeline will never
@@ -408,7 +418,8 @@ class ShareImpl {
         if (result.done) {
           this.#sourceExhausted = true;
         } else if (!discard) {
-          this.#bufferBatch(result.value);
+          const byteLength = bufferBatch(this.#buffer, result.value, this.#options);
+          this.#bufferedBytes += byteLength;
         }
       } catch (error) {
         this.#sourceError = error;
@@ -424,25 +435,6 @@ class ShareImpl {
         this.#pullWaiters = [];
       }
     })();
-  }
-
-  #bufferBatch(batch) {
-    const entry = createBatchEntry(batch);
-    // 'drop-oldest' evicts whole entries. A single pulled batch can be much
-    // larger than the budget (for example when from() combines many values
-    // of a sync source), and evicting it would discard every chunk in it,
-    // including ones that no consumer has read. Split such batches so that
-    // eviction keeps the newest chunks that fit the budget.
-    const entries =
-      this.#options.backpressure === "drop-oldest" ? splitBatchEntry(entry, this.#options.budget) : undefined;
-    if (entries === undefined) {
-      this.#buffer.push(entry);
-    } else {
-      for (let i = 0; i < entries.length; i++) {
-        this.#buffer.push(entries[i]);
-      }
-    }
-    this.#bufferedBytes += entry.byteLength;
   }
 
   #tryTrimBuffer() {
@@ -741,7 +733,8 @@ class SyncShareImpl {
       if (result.done) {
         this.#sourceExhausted = true;
       } else {
-        this.#bufferBatch(result.value);
+        const byteLength = bufferBatch(this.#buffer, result.value, this.#options);
+        this.#bufferedBytes += byteLength;
       }
     } catch (error) {
       this.#sourceError = error;
@@ -749,25 +742,6 @@ class SyncShareImpl {
     } finally {
       this.#pulling = false;
     }
-  }
-
-  #bufferBatch(batch) {
-    const entry = createBatchEntry(batch);
-    // 'drop-oldest' evicts whole entries. A single pulled batch can be much
-    // larger than the budget (for example when from() combines many values
-    // of a sync source), and evicting it would discard every chunk in it,
-    // including ones that no consumer has read. Split such batches so that
-    // eviction keeps the newest chunks that fit the budget.
-    const entries =
-      this.#options.backpressure === "drop-oldest" ? splitBatchEntry(entry, this.#options.budget) : undefined;
-    if (entries === undefined) {
-      this.#buffer.push(entry);
-    } else {
-      for (let i = 0; i < entries.length; i++) {
-        this.#buffer.push(entries[i]);
-      }
-    }
-    this.#bufferedBytes += entry.byteLength;
   }
 
   #tryTrimBuffer() {
@@ -830,10 +804,7 @@ class SyncShareImpl {
 function share(source, options: StreamOptions = { __proto__: null }) {
   // Normalize source via from() - accepts strings, ArrayBuffers, protocols, etc.
   const normalized = from(source);
-  options = converters.ShareOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.ShareOptions(options);
   const { budget = kMultiConsumerDefaultBudget, backpressure = "strict", signal } = options;
   validateBudget(budget);
 
@@ -856,10 +827,7 @@ function share(source, options: StreamOptions = { __proto__: null }) {
 function shareSync(source, options: StreamOptions = { __proto__: null }) {
   // Normalize source via fromSync() - accepts strings, ArrayBuffers, protocols, etc.
   const normalized = fromSync(source);
-  options = converters.ShareSyncOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.ShareSyncOptions(options);
   const { budget = kMultiConsumerDefaultBudget, backpressure = "strict" } = options;
   validateBudget(budget);
   // A synchronous consumer can neither wait for the slowest consumer to

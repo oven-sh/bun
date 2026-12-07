@@ -1,10 +1,10 @@
 // The Node.js internals that the ported test runner, bench runner and watch mode read, under Node's names.
 const validators = require("internal/validators");
-const { kEmptyObject, once, reportUncaughtException } = require("internal/shared");
+const { emitExperimentalWarning, kEmptyObject, once, reportUncaughtException } = require("internal/shared");
 const { getCLIOptionsInfo, getOptionValue, getOptionsAsFlagsFromBinding } = require("internal/options");
 const { isURL } = require("internal/url");
 const { isNativeError, isUint8Array } = require("node:util/types");
-const { validateArray, validateString, validatePort } = validators;
+const { validateArray } = validators;
 
 const ObjectDefineProperty = Object.defineProperty;
 const ErrorCaptureStackTrace = Error.captureStackTrace;
@@ -62,10 +62,6 @@ function ERR_TEST_FAILURE(cause, failureType) {
   return error;
 }
 
-function triggerUncaughtException(error) {
-  reportUncaughtException(error);
-}
-
 /** What Node does about an error that a listener of 'uncaughtException' throws. */
 function exitWithFatalError(error, exitCode = 7) {
   if (isError(error)) {
@@ -81,13 +77,6 @@ function exitWithFatalError(error, exitCode = 7) {
 
 // ---- internal/util
 
-const experimentalWarnings = new Set();
-function emitExperimentalWarning(feature) {
-  if (experimentalWarnings.$has(feature)) return;
-  experimentalWarnings.$add(feature);
-  process.emitWarning(`${feature} is an experimental feature and might change at any time`, "ExperimentalWarning");
-}
-
 function deprecateProperty(key, message, code) {
   let warned = false;
   return options => {
@@ -95,11 +84,6 @@ function deprecateProperty(key, message, code) {
     warned = true;
     process.emitWarning(message, "DeprecationWarning", code);
   };
-}
-
-function setOwnProperty(obj, key, value) {
-  ObjectDefineProperty(obj, key, { __proto__: null, configurable: true, enumerable: true, value, writable: true });
-  return value;
 }
 
 function isError(e) {
@@ -150,11 +134,6 @@ function validateStringArray(value, name) {
   }
 }
 
-function validateStringWithoutNullBytes(value, name) {
-  validateString(value, name);
-  if (value.includes("\u0000")) throw $ERR_INVALID_ARG_VALUE(name, value, "must be a string without null bytes");
-}
-
 function validatePath(path, name = "path") {
   if (typeof path !== "string" && !isUint8Array(path)) {
     throw $ERR_INVALID_ARG_TYPE(name, ["string", "Buffer", "URL"], path);
@@ -168,34 +147,6 @@ function getValidatedPath(fileURLOrPath, name = "path") {
   const path = isURL(fileURLOrPath) ? fileURLToPath(fileURLOrPath) : fileURLOrPath;
   validatePath(path, name);
   return path;
-}
-
-// ---- internal/util/inspector
-
-const kInspectArgRegex = new RegExp("--inspect(?:-brk|-port)?|--debug-port");
-const kInspectMsgRegex = new RegExp(
-  "Debugger listening on ws://\\[?(.+?)\\]?:(\\d+)/|For help, see: https://nodejs\\.org/en/docs/inspector|Debugger attached|Waiting for the debugger to disconnect\\.\\.\\.",
-);
-
-function isUsingInspector() {
-  return process.execArgv.some(arg => kInspectArgRegex.test(arg)) || kInspectArgRegex.test(process.env.NODE_OPTIONS);
-}
-
-let debugPortOffset = 1;
-function getInspectPort(inspectPort) {
-  if (typeof inspectPort === "function") {
-    inspectPort = inspectPort();
-  } else if (inspectPort == null) {
-    inspectPort = process.debugPort + debugPortOffset;
-    if (inspectPort > 65535) inspectPort = inspectPort - 65535 + 1024 - 1;
-    debugPortOffset++;
-  }
-  validatePort(inspectPort);
-  return inspectPort;
-}
-
-function isInspectorMessage(string) {
-  return isUsingInspector() && kInspectMsgRegex.test(string);
 }
 
 // ---- module loading
@@ -229,18 +180,14 @@ export default {
   ERR_TEST_FAILURE,
   Module: require("node:module"),
   TIMEOUT_MAX: 2 ** 31 - 1,
-  URL,
   URLParse: URL.parse,
+  cascadedLoader,
   debuglog,
   deprecateProperty,
   emitExperimentalWarning,
-  esmLoader: { __proto__: null, getOrInitializeCascadedLoader: () => cascadedLoader },
-  exitCodes: { __proto__: null, kNoFailure: 0, kGenericUserError: 1 },
   fileURLToPath,
-  findSourceMap: file => require("node:module").findSourceMap(file),
   getCLIOptionsInfo,
   getCallerLocation,
-  getInspectPort,
   getOptionValue,
   getOptionsAsFlagsFromBinding,
   getValidatedPath,
@@ -248,18 +195,14 @@ export default {
   exitWithFatalError,
   isBunTest: $bindgen("jest.bind.ts", "isBunTest"),
   isError,
-  isInspectorMessage,
   isURL,
-  isUsingInspector,
   kEmptyObject,
+  kGenericUserError: 1,
   kIsNodeError,
   loadPreloadModules,
   once,
   pathToFileURL,
-  registerHooks: hooks => require("internal/modules/hooks").registerHooks(hooks),
-  setOwnProperty,
-  triggerUncaughtException,
+  reportUncaughtException,
   validatePath,
   validateStringArray,
-  validateStringWithoutNullBytes,
 };

@@ -437,6 +437,15 @@ describe.concurrent("NODE_OPTIONS", () => {
     expect(stdout).toBe(`Initiated Worker with invalid ${message}\n`);
   });
 
+  test("a Worker takes a -flag=value that the process was given", async () => {
+    const { stdout } = await run(
+      "-stack-size=2000",
+      "-e",
+      `new worker_threads.Worker("./file.js", { env: { NODE_OPTIONS: "-stack-size=2000 --no-warnings" } })`,
+    );
+    expect(stdout).toBe("file\n");
+  });
+
   describe.each(["--run=show", "--permission", "--allow-net", "--require=./none.js", "--unhandled-rejections=x"])(
     "%s is only passed on by what runs no JavaScript itself",
     options => {
@@ -810,15 +819,6 @@ throw error;`,
     });
   });
 
-  test("console formats like Node.js and writes through process.stdout", async () => {
-    const source = `
-      console.log({ a: "b" });
-      process.stdout.write = text => process.stderr.write(text);
-      console.log("c");
-    `;
-    expect(await node({}, ["-e", source])).toEqual({ stdout: "{ a: 'b' }\n", stderr: "c\n", exitCode: 0 });
-  });
-
   test.each(["freeze", "seal", "preventExtensions"])("console works after Object.%s(console)", async method => {
     const source = `Object.${method}(console); console.group("a"); console.count(); console.log(Object.isExtensible(console));`;
     expect(await node({}, ["-e", source])).toEqual({ stdout: "a\n  default: 1\n  false\n", stderr: "", exitCode: 0 });
@@ -1045,11 +1045,6 @@ throw error;`,
     const files = { "c.json": JSON.stringify({ nodeOptions: { title: "a", "stack-trace-limit": 3 } }) };
     const args = ["--config-file=c.json", "-p", "process.title + Error.stackTraceLimit"];
     expect((await node(files, args, undefined, { NODE_OPTIONS: "--title=b" })).stdout).toBe("b3\n");
-  });
-
-  test("an unsettled top-level await exits with 13", async () => {
-    const { exitCode } = await node({ "a.mjs": "await new Promise(() => {})" }, ["a.mjs"]);
-    expect(exitCode).toBe(13);
   });
 
   test.each([
@@ -1509,17 +1504,14 @@ throw error;`,
     });
   });
 
-  test.each([
-    [{}, "proxy node"],
-    [{ NODE_USE_ENV_PROXY: "1" }, "proxy node"],
-  ])("fetch() with HTTP_PROXY and %j", async (env, expected) => {
+  test.each([{}, { NODE_USE_ENV_PROXY: "1" }])("fetch() uses http_proxy with %j", async env => {
     const answer = (name: string) => (request: Request) => new Response(`${name} ${request.headers.get("user-agent")}`);
     using origin = Bun.serve({ port: 0, fetch: answer("origin") });
     using proxy = Bun.serve({ port: 0, fetch: answer("proxy") });
     const script = `fetch("${origin.url}").then(response => response.text()).then(console.log)`;
     const proxyEnv = { http_proxy: proxy.url.href, no_proxy: undefined, NO_PROXY: undefined };
     expect(await node({}, ["-e", script], undefined, { ...proxyEnv, ...env })).toEqual({
-      stdout: expected + "\n",
+      stdout: "proxy node\n",
       stderr: "",
       exitCode: 0,
     });

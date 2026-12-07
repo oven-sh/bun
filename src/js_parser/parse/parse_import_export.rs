@@ -287,7 +287,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
             if p.lexer.token != T::TComma {
                 if let Some(spec_lo) = erased_spec_lo {
-                    p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, spec_lo);
+                    p.ts_strip_blank_from(spec_lo);
                 }
                 break;
             }
@@ -300,7 +300,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
             if let Some(spec_lo) = erased_spec_lo {
                 // Include the trailing comma (swc visit_import_specifiers).
-                p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, spec_lo);
+                p.ts_strip_blank_from(spec_lo);
             }
 
             if p.lexer.has_newline_before {
@@ -474,7 +474,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             // we're done if there's no comma
             if p.lexer.token != T::TComma {
                 if let Some(spec_lo) = erased_spec_lo {
-                    p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, spec_lo);
+                    p.ts_strip_blank_from(spec_lo);
                 }
                 break;
             }
@@ -485,7 +485,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             p.lexer.next()?;
             if let Some(spec_lo) = erased_spec_lo {
                 // Include the trailing comma (swc visit_named_export).
-                p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, spec_lo);
+                p.ts_strip_blank_from(spec_lo);
             }
             if p.lexer.has_newline_before {
                 is_single_line = false;

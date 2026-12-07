@@ -1,7 +1,6 @@
 // Port of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/vfs/fd.js
-const { FunctionPrototypeBind, ObjectDefineProperty, SafeMap, Symbol } = require("internal/vfs/primordials");
+const { FunctionPrototypeBind, ObjectDefineProperty, SafeMap, Symbol } = require("internal/node_primordials");
 
-// Private symbols
 const kFd = Symbol("kFd");
 const kEntry = Symbol("kEntry");
 
@@ -10,51 +9,20 @@ const kEntry = Symbol("kEntry");
 const VFS_FD_MASK = 0x40000000;
 let nextFd = 0;
 
-// Global registry of open virtual file descriptors
 const openFDs = new SafeMap();
 
-/**
- * Represents an open virtual file descriptor.
- * Wraps a VirtualFileHandle from the provider.
- */
 class VirtualFD {
-  /**
-   * @param {number} fd The file descriptor number
-   * @param {VirtualFileHandle} entry The virtual file handle
-   */
   constructor(fd, entry) {
     this[kFd] = fd;
     this[kEntry] = entry;
   }
 
-  /**
-   * Gets the file descriptor number.
-   * @returns {number}
-   */
   get fd() {
     return this[kFd];
   }
 
-  /**
-   * Gets the file handle.
-   * @returns {VirtualFileHandle}
-   */
   get entry() {
     return this[kEntry];
-  }
-
-  getAsyncId() {
-    return this[kFd];
-  }
-
-  async close() {
-    await this[kEntry].close();
-    closeVirtualFd(this[kFd]);
-  }
-
-  closeSync() {
-    this[kEntry].closeSync();
-    closeVirtualFd(this[kFd]);
   }
 }
 
@@ -92,11 +60,6 @@ function createVfsFileHandle(vfd) {
   return fileHandle;
 }
 
-/**
- * Opens a virtual file and returns its file descriptor.
- * @param {VirtualFileHandle} entry The virtual file handle
- * @returns {number} The file descriptor
- */
 function openVirtualFd(entry) {
   const fd = VFS_FD_MASK | nextFd++;
   const vfd = new VirtualFD(fd, entry);
@@ -104,20 +67,10 @@ function openVirtualFd(entry) {
   return fd;
 }
 
-/**
- * Gets a VirtualFD by its file descriptor number.
- * @param {number} fd The file descriptor number
- * @returns {VirtualFD|undefined}
- */
 function getVirtualFd(fd) {
   return openFDs.get(fd);
 }
 
-/**
- * Closes a virtual file descriptor.
- * @param {number} fd The file descriptor number
- * @returns {boolean} True if the fd was found and closed
- */
 function closeVirtualFd(fd) {
   return openFDs.delete(fd);
 }

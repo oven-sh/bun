@@ -27,21 +27,18 @@ const {
   StringPrototypeRepeat,
   StringPrototypeSlice,
   StringPrototypeSplit,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 
 const { parseTagFilterExpression } = require("internal/test_runner/tag_filter");
 
 const { ScopedResource } = require("internal/test_runner/scope");
 const { builtinChannel } = require("internal/shared");
 const { relative, sep, resolve } = require("node:path");
-const { pathToFileURL } = require("internal/test_runner/shims");
-const { getOptionValue } = require("internal/test_runner/shims");
+const { cascadedLoader, getOptionValue, pathToFileURL, validatePath } = require("internal/test_runner/shims");
 
-const { ERR_TEST_FAILURE, kIsNodeError } = require("internal/test_runner/shims");
+const { ERR_TEST_FAILURE, emitExperimentalWarning, kEmptyObject, kIsNodeError } = require("internal/test_runner/shims");
 const { isGeneratorFunction } = require("node:util/types");
 const { validateInteger, validateFunction, validateUint32 } = require("internal/test_runner/shims");
-const { validatePath } = require("internal/test_runner/shims");
-const { emitExperimentalWarning, kEmptyObject } = require("internal/test_runner/shims");
 
 const kMultipleCallbackInvocations = "multipleCallbackInvocations";
 const kRegExpPattern = /^\/(.*)\/([a-z]*)$/;
@@ -114,19 +111,11 @@ const kBuiltinReporters = new SafeMap([
 const kDefaultReporter = "spec";
 const kDefaultDestination = "stdout";
 
-/**
- * Create a random uint32 seed.
- * @returns {number}
- */
 function createRandomSeed() {
   return MathFloor(MathRandom() * (kMaxRandomSeed + 1));
 }
 
-/**
- * Create a Mulberry32 pseudo-random number generator from a uint32 seed.
- * @param {number} seed
- * @returns {() => number}
- */
+/** Create a Mulberry32 pseudo-random number generator from a uint32 seed. */
 function createSeededGenerator(seed) {
   let state = seed >>> 0;
   return () => {
@@ -176,7 +165,6 @@ async function getReportersMap(reporters, destinations) {
   return SafePromiseAllReturnArrayLike(reporters, async (name, i) => {
     const destination = builtinDestination(destinations[i]) ?? createDestination(destinations[i]);
 
-    // Load the test reporter passed to --test-reporter
     let reporter = tryBuiltinReporter(name);
 
     if (reporter === undefined) {
@@ -188,7 +176,6 @@ async function getReportersMap(reporters, destinations) {
         parentURL = "file:///";
       }
 
-      const cascadedLoader = require("internal/test_runner/shims").esmLoader.getOrInitializeCascadedLoader();
       reporter = await cascadedLoader.import(name, parentURL, { __proto__: null });
     }
 
@@ -286,21 +273,21 @@ function parseCommandLine() {
     }
   }
 
+  const tagFilterFlag = getOptionValue("--experimental-test-tag-filter");
+  if (tagFilterFlag?.length > 0) {
+    emitExperimentalWarning("Test tags");
+    // File wrappers are exempt from tag filtering, so holding the parsed
+    // ASTs in the parent is safe under any isolation mode; under
+    // isolation='process' the source expressions are re-emitted to the
+    // child processes, which re-parse and apply the filter themselves.
+    testTagFilterExpressions = tagFilterFlag;
+    testTagFilters = ArrayPrototypeMap(tagFilterFlag, (expr, i) =>
+      parseTagFilterExpression(expr, `--experimental-test-tag-filter[${i}]`),
+    );
+  }
+
   if (isTestRunner) {
     isolation = getOptionValue("--test-isolation");
-
-    const tagFilterFlag = getOptionValue("--experimental-test-tag-filter");
-    if (tagFilterFlag?.length > 0) {
-      emitExperimentalWarning("Test tags");
-      // File wrappers are exempt from tag filtering, so holding the parsed
-      // ASTs in the parent is safe under any isolation mode; under
-      // isolation='process' the source expressions are re-emitted to the
-      // child processes, which re-parse and apply the filter themselves.
-      testTagFilterExpressions = tagFilterFlag;
-      testTagFilters = ArrayPrototypeMap(tagFilterFlag, (expr, i) =>
-        parseTagFilterExpression(expr, `--experimental-test-tag-filter[${i}]`),
-      );
-    }
 
     if (isolation === "none") {
       concurrency = 1;
@@ -326,32 +313,11 @@ function parseCommandLine() {
     }
   } else {
     concurrency = 1;
-    const testNamePatternFlag = getOptionValue("--test-name-pattern");
-    only = getOptionValue("--test-only");
-    testNamePatterns =
-      testNamePatternFlag?.length > 0
-        ? ArrayPrototypeMap(testNamePatternFlag, re => convertStringToRegExp(re, "--test-name-pattern"))
-        : null;
-    const testSkipPatternFlag = getOptionValue("--test-skip-pattern");
-    testSkipPatterns =
-      testSkipPatternFlag?.length > 0
-        ? ArrayPrototypeMap(testSkipPatternFlag, re => convertStringToRegExp(re, "--test-skip-pattern"))
-        : null;
-    const tagFilterFlag = getOptionValue("--experimental-test-tag-filter");
-    if (tagFilterFlag?.length > 0) {
-      emitExperimentalWarning("Test tags");
-      testTagFilterExpressions = tagFilterFlag;
-      testTagFilters = ArrayPrototypeMap(tagFilterFlag, (expr, i) =>
-        parseTagFilterExpression(expr, `--experimental-test-tag-filter[${i}]`),
-      );
-    }
   }
 
   if (coverage) {
     coverageExcludeGlobs = getOptionValue("--test-coverage-exclude");
     if (!coverageExcludeGlobs || coverageExcludeGlobs.length === 0) {
-      // TODO(pmarchini): this default should follow something similar to c8 defaults
-      // Default exclusions should be also exported to be used by other tools / users
       coverageExcludeGlobs = [kDefaultPattern];
     }
     coverageIncludeGlobs = getOptionValue("--test-coverage-include");
@@ -504,9 +470,8 @@ function getUncoveredLines(lines) {
   return ArrayPrototypeFlatMap(lines, line => (line.count === 0 ? line.line : []));
 }
 
-function formatUncoveredLines(lines, table) {
-  if (table) return ArrayPrototypeJoin(formatLinesToRanges(lines), " ");
-  return ArrayPrototypeJoin(lines, ", ");
+function formatUncoveredLines(lines) {
+  return ArrayPrototypeJoin(formatLinesToRanges(lines), " ");
 }
 
 const kColumns = ["line %", "branch %", "funcs %"];
@@ -526,11 +491,9 @@ function buildFileTree(summary) {
     ArrayPrototypeForEach(parts, (part, index) => {
       current[part] ||= { __proto__: null };
       current = current[part];
-      // If this is the last part, add the file to the tree
       if (index === parts.length - 1) {
         current.file = file;
       }
-      // Keep track of the longest part for padding
       longestPart = MathMax(longestPart, part.length);
     });
 
@@ -541,60 +504,46 @@ function buildFileTree(summary) {
   return { __proto__: null, tree, treeDepth, longestFile };
 }
 
-function getCoverageReport(pad, summary, symbol, color, table) {
+function getCoverageReport(pad, summary, symbol, color) {
   const { green, yellow, red, white } = require("internal/util/colors");
   const prefix = `${pad}${symbol}`;
   let report = `${color}${prefix}start of coverage report\n`;
 
-  let filePadLength;
-  let columnPadLengths = [];
-  let uncoveredLinesPadLength;
-  let tableWidth;
-
-  // Create a tree of file paths
   const { tree, treeDepth, longestFile } = buildFileTree(summary);
-  if (table) {
-    // Calculate expected column sizes based on the tree
-    filePadLength = table && longestFile;
-    filePadLength += treeDepth - 1;
-    if (color) {
-      filePadLength += 2;
-    }
-    filePadLength = MathMax(filePadLength, "all files".length);
-    if (filePadLength > process.stdout.columns / 2) {
-      filePadLength = MathFloor(process.stdout.columns / 2);
-    }
-    const fileWidth = filePadLength + 2;
+  let filePadLength = longestFile + treeDepth - 1;
+  if (color) {
+    filePadLength += 2;
+  }
+  filePadLength = MathMax(filePadLength, "all files".length);
+  if (filePadLength > process.stdout.columns / 2) {
+    filePadLength = MathFloor(process.stdout.columns / 2);
+  }
+  const fileWidth = filePadLength + 2;
 
-    columnPadLengths = ArrayPrototypeMap(kColumns, column => (table ? MathMax(column.length, 6) : 0));
-    const columnsWidth = ArrayPrototypeReduce(columnPadLengths, (acc, columnPadLength) => acc + columnPadLength + 3, 0);
+  const columnPadLengths = ArrayPrototypeMap(kColumns, column => MathMax(column.length, 6));
+  const columnsWidth = ArrayPrototypeReduce(columnPadLengths, (acc, columnPadLength) => acc + columnPadLength + 3, 0);
 
-    uncoveredLinesPadLength =
-      table &&
-      ArrayPrototypeReduce(
-        summary.files,
-        (acc, file) => MathMax(acc, formatUncoveredLines(getUncoveredLines(file.lines), table).length),
-        0,
-      );
-    uncoveredLinesPadLength = MathMax(uncoveredLinesPadLength, "uncovered lines".length);
-    const uncoveredLinesWidth = uncoveredLinesPadLength + 2;
+  let uncoveredLinesPadLength = ArrayPrototypeReduce(
+    summary.files,
+    (acc, file) => MathMax(acc, formatUncoveredLines(getUncoveredLines(file.lines)).length),
+    0,
+  );
+  uncoveredLinesPadLength = MathMax(uncoveredLinesPadLength, "uncovered lines".length);
+  const uncoveredLinesWidth = uncoveredLinesPadLength + 2;
 
-    tableWidth = fileWidth + columnsWidth + uncoveredLinesWidth;
+  let tableWidth = fileWidth + columnsWidth + uncoveredLinesWidth;
 
-    const availableWidth = (process.stdout.columns || Infinity) - prefix.length;
-    const columnsExtras = tableWidth - availableWidth;
-    if (table && columnsExtras > 0) {
-      filePadLength = MathMin(availableWidth * 0.5, filePadLength);
-      uncoveredLinesPadLength = MathMax(availableWidth - columnsWidth - (filePadLength + 2) - 2, 1);
-      tableWidth = availableWidth;
-    } else {
-      uncoveredLinesPadLength = Infinity;
-    }
+  const availableWidth = (process.stdout.columns || Infinity) - prefix.length;
+  const columnsExtras = tableWidth - availableWidth;
+  if (columnsExtras > 0) {
+    filePadLength = MathMin(availableWidth * 0.5, filePadLength);
+    uncoveredLinesPadLength = MathMax(availableWidth - columnsWidth - (filePadLength + 2) - 2, 1);
+    tableWidth = availableWidth;
+  } else {
+    uncoveredLinesPadLength = Infinity;
   }
 
   function getCell(string, width, pad, truncate, coverage) {
-    if (!table) return string;
-
     let result = string;
     if (pad) result = pad(result, width);
     if (truncate) result = truncate(result, width);
@@ -635,7 +584,7 @@ function getCoverageReport(pad, summary, symbol, color, table) {
         });
         fileCoverage /= kColumnsKeys.length;
 
-        const uncoveredLines = formatUncoveredLines(getUncoveredLines(file.lines), table);
+        const uncoveredLines = formatUncoveredLines(getUncoveredLines(file.lines));
 
         report += writeReportLine({
           __proto__: null,
@@ -659,10 +608,8 @@ function getCoverageReport(pad, summary, symbol, color, table) {
     }
   }
 
-  // -------------------------- Coverage Report --------------------------
-  if (table) report += addTableLine(prefix, tableWidth);
+  report += addTableLine(prefix, tableWidth);
 
-  // Print the header
   report += writeReportLine({
     __proto__: null,
     file: "file",
@@ -671,14 +618,12 @@ function getCoverageReport(pad, summary, symbol, color, table) {
     uncoveredLines: "uncovered lines",
   });
 
-  if (table) report += addTableLine(prefix, tableWidth);
+  report += addTableLine(prefix, tableWidth);
 
-  // Print the body
   printCoverageBodyTree(tree);
 
-  if (table) report += addTableLine(prefix, tableWidth);
+  report += addTableLine(prefix, tableWidth);
 
-  // Print the footer
   const allFilesCoverages = ArrayPrototypeMap(kColumnsKeys, columnKey => summary.totals[columnKey]);
   report += writeReportLine({
     __proto__: null,
@@ -688,7 +633,7 @@ function getCoverageReport(pad, summary, symbol, color, table) {
     uncoveredLines: "",
   });
 
-  if (table) report += addTableLine(prefix, tableWidth);
+  report += addTableLine(prefix, tableWidth);
 
   report += `${prefix}end of coverage report\n`;
   if (color) {
@@ -703,7 +648,6 @@ async function setupGlobalSetupTeardownFunctions(globalSetupPath, cwd) {
   if (globalSetupPath) {
     validatePath(globalSetupPath, "options.globalSetupPath");
     const fileURL = pathToFileURL(resolve(cwd, globalSetupPath));
-    const cascadedLoader = require("internal/test_runner/shims").esmLoader.getOrInitializeCascadedLoader();
     const globalSetupModule = await cascadedLoader.import(fileURL, pathToFileURL(cwd + sep).href, kEmptyObject);
     if (globalSetupModule.globalSetup) {
       validateFunction(globalSetupModule.globalSetup, "globalSetupModule.globalSetup");

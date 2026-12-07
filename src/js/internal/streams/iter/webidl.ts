@@ -7,7 +7,7 @@ const {
 } = require("internal/webidl");
 const { isUint8Array } = require("node:util/types");
 
-const isAbortSignal: (value: unknown) => boolean = $newCppFunction("JSAbortSignal.cpp", "jsFunctionIsAbortSignal", 1);
+const isAbortSignal = (value: unknown) => $inheritsAbortSignal(value);
 
 const BackpressurePolicy = createEnumConverter("BackpressurePolicy", [
   "strict",
@@ -29,30 +29,41 @@ const preventClose = { key: "preventClose", converter: boolean, defaultValue: fa
 const preventFail = { key: "preventFail", converter: boolean, defaultValue: false };
 const signal = { key: "signal", converter: createInterfaceConverter("AbortSignal", isAbortSignal) };
 
-const SignalOptions = createDictionaryConverter([signal]);
-const BufferedOptions = createDictionaryConverter([backpressure, budget, signal]);
+type Converter = import("internal/webidl").Converter;
+
+function ofArgument(context: string, convert: Converter) {
+  const options = { __proto__: null, context };
+  return value => convert(value, options);
+}
+
+function ofOptions(members: Parameters<typeof createDictionaryConverter>[0]) {
+  return ofArgument("options", createDictionaryConverter(members));
+}
+
+const SignalOptions = ofOptions([signal]);
+const BufferedOptions = ofOptions([backpressure, budget, signal]);
 const DuplexDirectionOptions = createDictionaryConverter([
   { key: "backpressure", converter: BackpressurePolicy },
   budget,
 ]);
 
-const converters: Record<string, import("internal/webidl").Converter> = {
-  WriterChunk,
-  WriterChunkSequence: createSequenceConverter(WriterChunk),
+const converters = {
+  WriterChunk: ofArgument("chunk", WriterChunk),
+  WriterChunkSequence: ofArgument("chunks", createSequenceConverter(WriterChunk)),
   WriteOptions: SignalOptions,
   PullOptions: SignalOptions,
   MergeOptions: SignalOptions,
   PushStreamOptions: BufferedOptions,
   BroadcastOptions: BufferedOptions,
   ShareOptions: BufferedOptions,
-  ShareSyncOptions: createDictionaryConverter([backpressure, budget]),
-  PipeToOptions: createDictionaryConverter([preventClose, preventFail, signal]),
-  PipeToSyncOptions: createDictionaryConverter([failOnIncompleteClose, preventClose, preventFail]),
-  ConsumeOptions: createDictionaryConverter([limit, signal]),
-  ConsumeSyncOptions: createDictionaryConverter([limit]),
-  TextConsumeOptions: createDictionaryConverter([limit, signal, encoding]),
-  TextConsumeSyncOptions: createDictionaryConverter([limit, encoding]),
-  DuplexOptions: createDictionaryConverter([
+  ShareSyncOptions: ofOptions([backpressure, budget]),
+  PipeToOptions: ofOptions([preventClose, preventFail, signal]),
+  PipeToSyncOptions: ofOptions([failOnIncompleteClose, preventClose, preventFail]),
+  ConsumeOptions: ofOptions([limit, signal]),
+  ConsumeSyncOptions: ofOptions([limit]),
+  TextConsumeOptions: ofOptions([limit, signal, encoding]),
+  TextConsumeSyncOptions: ofOptions([limit, encoding]),
+  DuplexOptions: ofOptions([
     { key: "a", converter: DuplexDirectionOptions },
     { key: "b", converter: DuplexDirectionOptions },
     backpressure,

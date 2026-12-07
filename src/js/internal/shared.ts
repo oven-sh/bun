@@ -36,19 +36,6 @@ function hideFromStack(...fns: Function[]) {
   }
 }
 
-let warned: Set<string>;
-function warnNotImplementedOnce(feature: string, issue?: number) {
-  if (!warned) {
-    warned = new Set();
-  }
-
-  if (warned.has(feature)) {
-    return;
-  }
-  warned.add(feature);
-  console.warn(new NotImplementedError(feature, issue));
-}
-
 class ExceptionWithHostPort extends Error {
   errno: number;
   syscall: string;
@@ -572,7 +559,6 @@ export default {
   kInternalAssertionSuffix,
   throwNotImplemented,
   hideFromStack,
-  warnNotImplementedOnce,
   ExceptionWithHostPort,
   NodeAggregateError,
   ConnResetException,

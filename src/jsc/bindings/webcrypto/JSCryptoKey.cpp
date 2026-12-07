@@ -115,7 +115,7 @@ static EncodedJSValue getAttribute(JSGlobalObject* lexicalGlobalObject, EncodedJ
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(lexicalGlobalObject));
     auto* thisObject = dynamicDowncast<JSCryptoKey>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
-        return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type CryptoKey"_s);
+        return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "CryptoKey"_s);
     RELEASE_AND_RETURN(scope, JSValue::encode(getter(*lexicalGlobalObject, *thisObject)));
 }
 
@@ -195,7 +195,7 @@ JSC_DEFINE_HOST_FUNCTION(jsCryptoKeyPrototype_inspectCustom, (JSGlobalObject * l
         RETURN_IF_EXCEPTION(scope, {});
         if (depth < 0)
             return JSValue::encode(thisValue);
-        return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type CryptoKey"_s);
+        return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "CryptoKey"_s);
     }
 
     auto& impl = thisObject->wrapped();

@@ -29,8 +29,7 @@ impl RequireModule {
 
 /// Whether `"module-sync"` is a condition of `"exports"`. Never in a bundle, whose `require()` knows no `"module.exports"` export.
 pub fn matches_module_sync() -> bool {
-    RequireModule::LikeNode.is_set()
-        || (PRETEND_TO_BE_NODE.load(Ordering::Relaxed) && !RequireModule::Disabled.is_set())
+    RequireModule::LikeNode.is_set() || (pretends_to_be_node() && !RequireModule::Disabled.is_set())
 }
 
 /// `--trace-require-module`: 1 is `all`, 2 is `no-node-modules`.
@@ -76,6 +75,11 @@ pub static ENTRY_URL: AtomicBool = AtomicBool::new(false);
 /// The executable was started as `node`. Set before the command line is parsed.
 #[unsafe(export_name = "Bun__pretendsToBeNode")]
 pub static PRETEND_TO_BE_NODE: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn pretends_to_be_node() -> bool {
+    PRETEND_TO_BE_NODE.load(Ordering::Relaxed)
+}
 
 /// `node --no-strip-types`
 #[unsafe(export_name = "Bun__Node__NoStripTypes")]

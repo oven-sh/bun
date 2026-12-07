@@ -237,31 +237,7 @@ function* processTransformResultSync(result) {
  * @param {*} result
  */
 function appendTransformResultSync(target, result) {
-  if (result === null) {
-    return;
-  }
-  if (isUint8ArrayBatch(result)) {
-    if (result.length > 0) {
-      target.push(result);
-    }
-    return;
-  }
-  if (isUint8Array(result)) {
-    target.push([result]);
-    return;
-  }
-  if (typeof result === "string") {
-    target.push([toUint8Array(result)]);
-    return;
-  }
-  if (isAnyArrayBuffer(result)) {
-    target.push([new Uint8Array(result)]);
-    return;
-  }
-  if (ArrayBuffer.isView(result)) {
-    target.push([arrayBufferViewToUint8Array(result)]);
-    return;
-  }
+  if (appendTransformResultFast(target, result)) return;
   for (const batch of processTransformResultSync(result)) {
     target.push(batch);
   }
@@ -357,32 +333,7 @@ async function* processTransformResultAsync(result): AsyncGenerator<Batch, void,
  * @returns {Promise<void>|undefined}
  */
 function appendTransformResultAsync(target, result) {
-  if (result === null) {
-    return;
-  }
-  if (isUint8ArrayBatch(result)) {
-    if (result.length > 0) {
-      target.push(result);
-    }
-    return;
-  }
-  if (isUint8Array(result)) {
-    target.push([result]);
-    return;
-  }
-  if (typeof result === "string") {
-    target.push([toUint8Array(result)]);
-    return;
-  }
-  if (isAnyArrayBuffer(result)) {
-    target.push([new Uint8Array(result)]);
-    return;
-  }
-  if (ArrayBuffer.isView(result)) {
-    target.push([arrayBufferViewToUint8Array(result)]);
-    return;
-  }
-  return appendTransformResultAsyncSlow(target, result);
+  if (!appendTransformResultFast(target, result)) return appendTransformResultAsyncSlow(target, result);
 }
 
 async function appendTransformResultAsyncSlow(target, result) {
@@ -399,6 +350,12 @@ function normalizeTransformResultFast(result) {
   if (typeof result === "string") return [toUint8Array(result)];
   if (isAnyArrayBuffer(result)) return [new Uint8Array(result)];
   if (ArrayBuffer.isView(result)) return [arrayBufferViewToUint8Array(result)];
+}
+
+function appendTransformResultFast(target, result) {
+  const batch = result === null ? null : normalizeTransformResultFast(result);
+  if (batch) target.push(batch);
+  return batch !== undefined;
 }
 
 // =============================================================================
@@ -788,10 +745,7 @@ function pullSync(source, ...transforms) {
 function pull(source, ...args) {
   const parsed = parsePullArgs(args);
   const { transforms } = parsed;
-  const options = converters.PullOptions(parsed.options, {
-    __proto__: null,
-    context: "options",
-  });
+  const options = converters.PullOptions(parsed.options);
   const { signal } = options;
   const normalized = from(source);
 
@@ -970,10 +924,7 @@ function pullWithConsumerCleanup(source, transforms, signal) {
 function pipeToSync(source, ...args) {
   const parsed = parsePipeToArgs(args, "writeSync");
   const { transforms, writer } = parsed;
-  const options = converters.PipeToSyncOptions(parsed.options, {
-    __proto__: null,
-    context: "options",
-  });
+  const options = converters.PipeToSyncOptions(parsed.options);
   const hasWritevSync = typeof writer.writevSync === "function";
   const endSync = writer.endSync;
 
@@ -1058,10 +1009,7 @@ function failWriterQuietly(writer, error) {
 async function pipeTo(source, ...args) {
   const parsed = parsePipeToArgs(args, "write");
   const { transforms, writer } = parsed;
-  const options = converters.PipeToOptions(parsed.options, {
-    __proto__: null,
-    context: "options",
-  });
+  const options = converters.PipeToOptions(parsed.options);
   const { signal } = options;
 
   function failWriter(error) {

@@ -790,7 +790,6 @@ CryptoKeyUsageBitmap SubtleCrypto::toCryptoKeyUsageBitmap(const Vector<CryptoKey
     return result;
 }
 
-// Maybe we want more specific error messages?
 // Rejects with a DOMException carrying a `cause`, as Node's do.
 static void rejectWithCause(Ref<DeferredPromise>&& promise, ExceptionCode ec, const String& message, Function<JSC::JSValue(JSDOMGlobalObject&)>&& makeCause)
 {
@@ -823,6 +822,7 @@ static bool rejectWithOpenSSLError(Ref<DeferredPromise>& promise, ExceptionCode 
     return true;
 }
 
+// Maybe we want more specific error messages?
 static void rejectWithException(Ref<DeferredPromise>&& passedPromise, ExceptionCode ec, const String& msg)
 {
     // createDOMException() turns this code into JavaScript's own SyntaxError.

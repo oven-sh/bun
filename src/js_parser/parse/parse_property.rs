@@ -9,6 +9,7 @@ use crate::parser::{
     AwaitOrYield, DeferredErrors, FnOrArrowDataParse, ParseStatementOptions, PropertyOpts,
     SkipTypeParameterResult, TypeParameterFlag,
 };
+use crate::ts_strip::EntryKind;
 use bun_ast as js_ast;
 use bun_ast::flags;
 use bun_ast::lexer_tables::PropertyModifierKeyword;
@@ -121,9 +122,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         if func.flags.contains(flags::Function::IsForwardDeclaration) {
             // Skip this property entirely
             p.pop_and_discard_scope();
-            if let Some(member_lo) = opts.ts_strip_member_lo {
-                p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, member_lo);
-            }
             return Ok(None);
         }
 
@@ -310,13 +308,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                                     p.lexer.expect_or_insert_semicolon()?;
 
                                     // Skip this property entirely
-                                    let member_lo = opts
-                                        .ts_strip_member_lo
-                                        .unwrap_or(key_range.loc.start as u32);
-                                    p.ts_strip_record_to_here(
-                                        crate::ts_strip::EntryKind::Blank,
-                                        member_lo,
-                                    );
                                     return Ok(None);
                                 }
                                 _ => {}
@@ -442,13 +433,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                                             }
 
                                             p.discard_scopes_up_to(scope_index);
-                                            let member_lo = opts
-                                                .ts_strip_member_lo
-                                                .unwrap_or(name_range.loc.start as u32);
-                                            p.ts_strip_record_to_here(
-                                                crate::ts_strip::EntryKind::Blank,
-                                                member_lo,
-                                            );
                                             return Ok(None);
                                         }
                                     }
@@ -467,6 +451,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                                                 if prop.kind == PropertyKind::Normal
                                                     && prop.value.is_none()
                                                     && opts.ts_decorators.len() > 0
+                                                    && !p.ts_strip_active()
                                                 {
                                                     let mut prop_ = prop;
                                                     prop_.kind = PropertyKind::Abstract;
@@ -474,13 +459,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                                                 }
                                             }
                                             p.discard_scopes_up_to(scope_index);
-                                            let member_lo = opts
-                                                .ts_strip_member_lo
-                                                .unwrap_or(name_range.loc.start as u32);
-                                            p.ts_strip_record_to_here(
-                                                crate::ts_strip::EntryKind::Blank,
-                                                member_lo,
-                                            );
                                             return Ok(None);
                                         }
                                     }
@@ -508,7 +486,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                                             && PropertyModifierKeyword::find(raw) == Some(keyword)
                                         {
                                             p.ts_strip_record_span(
-                                                crate::ts_strip::EntryKind::Blank,
+                                                EntryKind::Blank,
                                                 name_range.loc.start as u32,
                                                 name_range.end().start as u32,
                                             );
@@ -659,7 +637,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         && opts.ts_decorators.is_empty()
                     {
                         p.ts_strip_record_span(
-                            crate::ts_strip::EntryKind::SemiOverwrite,
+                            EntryKind::SemiOverwrite,
                             modifier_lo,
                             modifier_lo + 1,
                         );
@@ -686,16 +664,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 // "class X { foo?<T>(): T }"
                 // "const x = { foo<T>(): T {} }"
                 if !has_definite_assignment_assertion_operator {
-                    let type_params_lo = p.lexer.start as u32;
-                    has_type_parameters = p.skip_type_script_type_parameters(
-                        TypeParameterFlag::ALLOW_CONST_MODIFIER,
-                    )? != SkipTypeParameterResult::DidNotSkipAnything;
-                    if has_type_parameters {
-                        p.ts_strip_record_to_here(
-                            crate::ts_strip::EntryKind::Blank,
-                            type_params_lo,
-                        );
-                    }
+                    has_type_parameters = p
+                        .erase_type_parameters(TypeParameterFlag::ALLOW_CONST_MODIFIER)?
+                        != SkipTypeParameterResult::DidNotSkipAnything;
                 }
             }
 
@@ -743,7 +714,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         } else {
                             p.skip_type_script_type(Level::Lowest)?;
                         }
-                        p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, colon_lo);
+                        p.ts_strip_blank_from(colon_lo);
                         // swc: a field named `get`/`set`/`static` would fuse with
                         // the next member once `: T` is blanked; rewrite `:` as `;`.
                         if p.ts_strip_active() && p.lexer.token != T::TEquals && !is_computed {
@@ -753,7 +724,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                                     || str_.eql_comptime(b"static")
                                 {
                                     p.ts_strip_record_span(
-                                        crate::ts_strip::EntryKind::SemiOverwrite,
+                                        EntryKind::SemiOverwrite,
                                         colon_lo,
                                         colon_lo + 1,
                                     );

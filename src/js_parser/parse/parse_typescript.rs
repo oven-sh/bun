@@ -5,6 +5,7 @@ use crate::Error;
 use crate::lexer::{self as js_lexer, T};
 use crate::p::P;
 use crate::parser::{FnOrArrowDataParse, ParseStatementOptions, Ref, StatementScope};
+use crate::ts_strip::{EntryKind, UnsupportedKind};
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast::expr::EFlags;
 use bun_ast::flags;
@@ -195,10 +196,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     if Self::IS_TYPESCRIPT_ENABLED {
                         let type_args_lo = p.lexer.start as u32;
                         if p.skip_type_script_type_arguments::<false, false>()? {
-                            p.ts_strip_record_to_here(
-                                crate::ts_strip::EntryKind::Blank,
-                                type_args_lo,
-                            );
+                            p.ts_strip_blank_from(type_args_lo);
                             continue;
                         }
                     }
@@ -226,9 +224,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             && p.source.contents[loc.to_usize()..].starts_with(b"module")
         {
             p.ts_strip_record_span(
-                crate::ts_strip::EntryKind::Unsupported(
-                    crate::ts_strip::UnsupportedKind::ModuleKeyword,
-                ),
+                EntryKind::Unsupported(UnsupportedKind::ModuleKeyword),
                 loc.start as u32,
                 u32::try_from(p.lexer.end).expect("int cast"),
             );
@@ -421,16 +417,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             if opts.scope.is_module() {
                 p.local_type_names.put(name_text, true)?;
             }
-            p.ts_strip_record_to_here(crate::ts_strip::EntryKind::BlankStmt, loc.start as u32);
-            return Ok(p.s(S::TypeScript {}, loc));
+            return Ok(p.erased_stmt(loc));
         }
 
         // Reaching here means the namespace has runtime output, which
         // strip-only mode cannot express.
-        p.ts_strip_record_to_here(
-            crate::ts_strip::EntryKind::Unsupported(crate::ts_strip::UnsupportedKind::Namespace),
-            loc.start as u32,
-        );
+        p.ts_strip_reject(UnsupportedKind::Namespace, loc.start as u32);
 
         let mut arg_ref = Ref::NONE;
         if !opts.is_typescript_declare {
@@ -578,16 +570,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         if opts.is_typescript_declare {
             // "import type foo = require('bar');"
             // "import type foo = bar.baz;"
-            p.ts_strip_record_to_here(crate::ts_strip::EntryKind::BlankStmt, loc.start as u32);
-            return Ok(p.s(S::TypeScript {}, loc));
+            return Ok(p.erased_stmt(loc));
         }
 
         // A live `import foo = …` has runtime semantics strip mode cannot
         // express.
-        p.ts_strip_record_to_here(
-            crate::ts_strip::EntryKind::Unsupported(crate::ts_strip::UnsupportedKind::ImportEquals),
-            loc.start as u32,
-        );
+        p.ts_strip_reject(UnsupportedKind::ImportEquals, loc.start as u32);
 
         let ref_ = p
             .declare_symbol(SymbolKind::Constant, default_name_loc, default_name)
@@ -765,14 +753,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 p.has_non_local_export_declare_inside_namespace = true;
             }
 
-            p.ts_strip_record_to_here(crate::ts_strip::EntryKind::BlankStmt, loc.start as u32);
-            return Ok(p.s(S::TypeScript {}, loc));
+            return Ok(p.erased_stmt(loc));
         }
 
-        p.ts_strip_record_to_here(
-            crate::ts_strip::EntryKind::Unsupported(crate::ts_strip::UnsupportedKind::Enum),
-            loc.start as u32,
-        );
+        p.ts_strip_reject(UnsupportedKind::Enum, loc.start as u32);
 
         p.has_enum_stmts = true;
 

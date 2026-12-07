@@ -1,5 +1,3 @@
-"use strict";
-
 const {
   validateAbortSignal,
   validateBoolean,
@@ -20,14 +18,6 @@ interface DebounceOptions {
 
 type Call = PromiseWithResolvers<unknown>;
 
-/**
- * Creates a function that delays calling `fn` until `wait` milliseconds have
- * elapsed since its most recent invocation.
- * @param {Function} fn
- * @param {number} wait
- * @param {DebounceOptions} [options]
- * @returns {Function}
- */
 function debounce(fn, wait, options: DebounceOptions = kEmptyObject) {
   validateFunction(fn, "fn");
   validateInteger(wait, "wait", 0, TIMEOUT_MAX);

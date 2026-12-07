@@ -8,7 +8,7 @@ const {
   SafeSet,
   SetPrototypeAdd,
   SetPrototypeHas,
-} = require("internal/vfs/primordials");
+} = require("internal/node_primordials");
 
 const { VirtualProvider } = require("internal/vfs/provider");
 const { decodeOpenFlags } = require("internal/vfs/file_handle");
@@ -22,10 +22,8 @@ const {
   createEXDEV,
 } = require("internal/vfs/errors");
 const { posix: pathPosix } = require("node:path");
-const { Dirent } = require("internal/vfs/util");
-const {
-  fs: { COPYFILE_EXCL },
-} = $processBindingConstants;
+const { Dirent } = require("internal/fs/binding");
+const { COPYFILE_EXCL } = $processBindingConstants.fs;
 const {
   UV_DIRENT_DIR,
   UV_DIRENT_FILE,

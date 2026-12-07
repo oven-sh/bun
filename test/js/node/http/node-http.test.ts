@@ -9,6 +9,7 @@ import {
   bunEnv,
   bunExe,
   exampleSite,
+  expectToEndAtThrow,
   isASAN,
   isCI,
   isDebug,
@@ -11114,52 +11115,16 @@ it.skipIf(!isLinux)("a request behind the tail of a res.write() gets its body af
   }
 });
 
-// node ends the process at the throw of an uncaught error that nothing takes.
-// The tick, the immediate and the timer that the callback queued before the
-// throw do not run. Only 'exit' listeners run. The timer ends the process with
-// status 3: a build that goes on after the report fails here and does not wait
-// for the interval.
-describe("a server listener that throws with no 'uncaughtException' listener ends the process at the throw", () => {
-  const prelude = `
-    process.on("exit", code => console.log("exit", code));
-    function boom(label) {
-      process.nextTick(() => console.log("TICK"));
-      setImmediate(() => console.log("IMMEDIATE"));
-      setTimeout(() => {
-        console.log("TIMER");
-        process.exit(3);
-      }, 0);
-      throw new Error(label);
-    }
-    setInterval(() => {}, 1e9);
-  `;
-  it.concurrent.each([
-    [
-      "request",
-      `const http = require("http"); const s = http.createServer(() => boom("boom-request")); s.listen(0, "127.0.0.1", () => http.get({ port: s.address().port, host: "127.0.0.1" }).on("error", () => {}));`,
-    ],
-    [
-      "connection",
-      `const http = require("http"); const s = http.createServer(() => {}); s.on("connection", () => boom("boom-connection")); s.listen(0, "127.0.0.1", () => http.get({ port: s.address().port, host: "127.0.0.1" }).on("error", () => {}));`,
-    ],
-    [
-      "data",
-      `const http = require("http"); const s = http.createServer(req => req.on("data", () => boom("boom-data"))); s.listen(0, "127.0.0.1", () => { const r = http.request({ port: s.address().port, host: "127.0.0.1", method: "POST" }); r.on("error", () => {}); r.end("body"); });`,
-    ],
-  ])("%s", async (name, body) => {
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "-e", prelude + body],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual({
-      stdout: "exit 1\n",
-      stderr: expect.stringContaining("boom-" + name),
-      exitCode: 1,
-    });
-  });
+it.concurrent.each([
+  [`"request", boom`, "GET", ""],
+  [`"connection", boom`, "GET", ""],
+  [`"request", req => req.on("data", boom)`, "POST", "body"],
+])("an uncaught throw in server.on(%s) ends the process", async (listener, method, body) => {
+  await expectToEndAtThrow(`
+    const http = require("http");
+    const server = http.createServer().on(${listener}).listen(0, "127.0.0.1", () => {
+      http.request({ port: server.address().port, host: "127.0.0.1", method: "${method}" }).on("error", () => {}).end("${body}");
+    });`);
 });
 
 describe("server.listen(handle)", () => {

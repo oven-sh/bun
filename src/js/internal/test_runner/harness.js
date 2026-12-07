@@ -7,14 +7,10 @@ const {
   PromiseResolve,
   PromiseWithResolvers,
   SafePromiseAllReturnVoid,
-} = require("internal/test_runner/primordials");
-const { getCallerLocation } = require("internal/test_runner/shims");
+} = require("internal/node_primordials");
+const { ERR_TEST_FAILURE, TIMEOUT_MAX, getCallerLocation, kGenericUserError } = require("internal/test_runner/shims");
 const { currentScope, declaringScope } = require("internal/test_runner/scope");
 const { relative } = require("node:path");
-const { ERR_TEST_FAILURE } = require("internal/test_runner/shims");
-const {
-  exitCodes: { kGenericUserError },
-} = require("internal/test_runner/shims");
 const { kCancelledByParent, Test, Suite } = require("internal/test_runner/test");
 const {
   parseCommandLine,
@@ -23,7 +19,6 @@ const {
   setupGlobalSetupTeardownFunctions,
   parsePreviousRuns,
 } = require("internal/test_runner/utils");
-const { TIMEOUT_MAX } = require("internal/test_runner/shims");
 const { bigint: hrtime } = process.hrtime;
 const { exitWithFatalError } = require("internal/test_runner/shims");
 
@@ -98,7 +93,7 @@ function createTestTree(rootTestOptions, globalOptions) {
     harness,
     name: "<root>",
   });
-  setupProcessState(globalRoot, globalOptions, harness);
+  setupProcessState(globalRoot, globalOptions);
   globalRoot.startTime = hrtime();
   return globalRoot;
 }
@@ -114,12 +109,10 @@ function createProcessEventHandler(eventName, rootTest) {
 
     const test = currentScope();
 
-    // Check if this error is coming from a reporter. If it is, throw it.
     if (test === reporterScope) {
       exitWithFatalError(err);
     }
 
-    // Check if this error is coming from a test or test hook. If it is, fail the test.
     if (!test || test.finished || test.hookType) {
       // If the test is already finished or the resource that created the error
       // is not mapped to a Test, report this as a top level diagnostic.
@@ -299,7 +292,6 @@ function setupProcessState(root, globalOptions) {
   process.on("uncaughtException", exceptionHandler);
   process.on("unhandledRejection", rejectionHandler);
   process.on("beforeExit", exitHandler);
-  // TODO(MoLow): Make it configurable to hook when isTestRunner === false.
   if (globalOptions.isTestRunner) {
     process.on("SIGINT", terminationHandler);
     process.on("SIGTERM", terminationHandler);

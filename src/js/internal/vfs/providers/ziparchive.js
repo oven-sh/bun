@@ -10,10 +10,10 @@ const {
   StringPrototypeStartsWith,
   SymbolAsyncDispose,
   SymbolDispose,
-} = require("internal/vfs/primordials");
+} = require("internal/node_primordials");
 
 const { VirtualProvider } = require("internal/vfs/provider");
-const { VirtualFileHandle, decodeOpenFlags, kAccess } = require("internal/vfs/file_handle");
+const { VirtualFileHandle, decodeOpenFlags, isCurrentPosition, kAccess } = require("internal/vfs/file_handle");
 const {
   createEBADF,
   createEEXIST,
@@ -25,10 +25,8 @@ const {
   createEROFS,
 } = require("internal/vfs/errors");
 const { createFileStats, createDirectoryStats } = require("internal/vfs/stats");
-const { Dirent } = require("internal/vfs/util");
-const {
-  fs: { UV_DIRENT_DIR, UV_DIRENT_FILE },
-} = $processBindingConstants;
+const { Dirent } = require("internal/fs/binding");
+const { UV_DIRENT_DIR, UV_DIRENT_FILE } = $processBindingConstants.fs;
 const { ZipBuffer, ZipFile } = require("internal/zip");
 
 const EMPTY_BUFFER = Buffer.alloc(0);
@@ -42,10 +40,6 @@ function normalize(vfsPath) {
 // have no string form, so `decodeOpenFlags` is the one place that interprets
 // them and these helpers are thin readers over it. They accept both strings
 // and numbers so call sites need not care which they were given.
-function isCurrentPosition(position) {
-  return position === null || position === undefined || position === -1;
-}
-
 function isWriteTruncate(flags) {
   return decodeOpenFlags(flags).truncate;
 }
@@ -67,9 +61,6 @@ function isWritableFlag(flags) {
  * Builds the options needed to preserve an entry's metadata and compression
  * method when adding it under a new name. Converts the raw ZIP compression
  * method number to the corresponding `add()`/`addSync()` option.
- * @param {ZipEntry} entry
- * @returns {{ mode: number | undefined, modified: Date,
- *   method: 'store' | 'zstd' | 'deflate' }}
  */
 function renameOptions(entry) {
   return {
@@ -82,10 +73,6 @@ function renameOptions(entry) {
 /**
  * Finds the entries belonging to an implicit directory and maps their names
  * from the old directory prefix to the new one.
- * @param {ZipBuffer | ZipFile} source
- * @param {string} oldName
- * @param {string} newName
- * @returns {Array<{ oldName: string, newName: string }>}
  */
 function getDirectoryRenames(source, oldName, newName) {
   const entries = [];
@@ -117,15 +104,6 @@ class ZipFileHandle extends VirtualFileHandle {
   #entryMode;
   #modified;
 
-  /**
-   * @param {string} path
-   * @param {string} flags
-   * @param {number} mode
-   * @param {ZipBuffer | ZipFile} source
-   * @param {string} name The archive-relative entry name
-   * @param {Buffer} initial The entry's current decompressed content, or an
-   *   empty buffer for a new/truncated file
-   */
   constructor(path, flags, mode, source, name, initial, entry = null, dirty = false) {
     super(path, flags, mode);
     // An existing entry keeps its own mode and modification time across a
@@ -291,9 +269,6 @@ class ZipFileHandle extends VirtualFileHandle {
 class ZipProvider extends VirtualProvider {
   #source;
 
-  /**
-   * @param {ZipBuffer | ZipFile} source
-   */
   constructor(source) {
     super();
     if (!(source instanceof ZipBuffer) && !(source instanceof ZipFile)) {
@@ -306,17 +281,9 @@ class ZipProvider extends VirtualProvider {
     return !this.#source.writable;
   }
 
-  /**
-   * @param {string} name
-   * @returns {Promise<import('internal/zip').ZipEntry | null>}
-   */
   async #getEntry(name) {
     return this.#source.has(name) ? this.#source.get(name) : null;
   }
-  /**
-   * @param {string} name
-   * @returns {import('internal/zip').ZipEntry | null}
-   */
   #getEntrySync(name) {
     if (!this.#source.has(name)) return null;
     // `ZipBuffer.prototype.get` is already synchronous (it has no `getSync`
@@ -324,10 +291,6 @@ class ZipProvider extends VirtualProvider {
     // is used instead when present.
     return typeof this.#source.getSync === "function" ? this.#source.getSync(name) : this.#source.get(name);
   }
-  /**
-   * @param {string} name
-   * @returns {boolean}
-   */
   #deleteEntrySync(name) {
     // Same reasoning as `#getEntrySync`: `ZipBuffer.prototype.delete` is
     // already synchronous; `ZipFile.prototype.delete` is not, so its
@@ -338,8 +301,6 @@ class ZipProvider extends VirtualProvider {
   /**
    * Whether `name` (no trailing slash) is a directory: either explicitly
    * (a `"name/"` entry) or implicitly (some entry starts with `"name/"`).
-   * @param {string} name
-   * @returns {boolean}
    */
   #isDirectory(name) {
     const prefix = `${name}/`;
@@ -354,9 +315,6 @@ class ZipProvider extends VirtualProvider {
    * Throws when an ancestor of `name` is a file. Missing ancestors are valid:
    * ZIP archives represent directories implicitly when they contain entries
    * beneath them.
-   * @param {string} name
-   * @param {string} syscall
-   * @param {string} path
    */
   #validateParentDirectories(name, syscall, path) {
     let slash = StringPrototypeIndexOf(name, "/");
@@ -648,10 +606,6 @@ class ZipProvider extends VirtualProvider {
   async close() {
     if (typeof this.#source.close === "function") await this.#source.close();
   }
-  /**
-   * Synchronous counterpart of `close()`, aliased as `Symbol.dispose` for
-   * `using`.
-   */
   closeSync() {
     if (typeof this.#source.closeSync === "function") this.#source.closeSync();
   }

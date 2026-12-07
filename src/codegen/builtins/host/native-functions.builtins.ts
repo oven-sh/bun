@@ -255,7 +255,6 @@ export default b.declarations(
   }),
   // src/runtime/node/node_assert.rs, emit(): what printMyersDiff of node_assert_binding.bind.ts answers.
   b.layout("PrintedMyersDiff", { message: b.string, skipped: b.bool }),
-  b.static(cpp("JSAbortSignal.cpp", "jsFunctionIsAbortSignal"), testsKindOfCell),
   // It does nothing once there is compiled code.
   b.static(cpp("StructuredClone.cpp", "jsFunctionMarkTransferMode"), {
     args: { object: b.any.optional, mode: b.any.optional },

@@ -5,17 +5,15 @@ const {
   String,
   StringPrototypeIndexOf,
   StringPrototypeSlice,
-} = require("internal/vfs/primordials");
+} = require("internal/node_primordials");
 
-const { Dirent } = require("internal/vfs/util");
+const { Dirent } = require("internal/fs/binding");
 const { VirtualProvider } = require("internal/vfs/provider");
 const { decodeOpenFlags } = require("internal/vfs/file_handle");
 const { createEEXIST, createEINVAL, createEISDIR, createENOENT, createEROFS } = require("internal/vfs/errors");
 const { createDirectoryStats } = require("internal/vfs/stats");
 const { isLayerId } = require("internal/vfs/router");
-const {
-  fs: { UV_DIRENT_DIR },
-} = $processBindingConstants;
+const { UV_DIRENT_DIR } = $processBindingConstants.fs;
 
 const kRoot = 0;
 const kLayer = 1;
@@ -30,9 +28,6 @@ const kLayer = 1;
 class ReservedRootProvider extends VirtualProvider {
   #layers;
 
-  /**
-   * @param {Map<number, VirtualFileSystem>} layers The active layers
-   */
   constructor(layers) {
     super();
     this.#layers = layers;
@@ -42,11 +37,6 @@ class ReservedRootProvider extends VirtualProvider {
     return true;
   }
 
-  /**
-   * @param {string} path A provider-relative path
-   * @param {string} syscall
-   * @returns {{ kind: number, layerId?: number }}
-   */
   #lookup(path, syscall) {
     if (path === "/") return { __proto__: null, kind: kRoot };
     if (StringPrototypeIndexOf(path, "/", 1) === -1) {
@@ -107,7 +97,6 @@ class ReservedRootProvider extends VirtualProvider {
       ArrayPrototypePush(result, withFileTypes ? new Dirent(name, UV_DIRENT_DIR, "/") : name);
     }
 
-    // A recursive listing descends into each layer.
     if (recursive) {
       const layerOptions = { __proto__: null, withFileTypes, recursive: true };
       for (let i = 0; i < layerIds.length; i++) {

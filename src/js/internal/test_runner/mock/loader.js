@@ -1,11 +1,11 @@
 // Ported from Node.js v26.12.1 lib/internal/test_runner/mock/loader.js
-const { JSONStringify, SafeMap } = require("internal/test_runner/primordials");
+const { JSONStringify, SafeMap } = require("internal/node_primordials");
 
 const kMockSearchParam = "node-test-mock";
 const kBadExportsMessage =
   "Cannot create mock because named exports " + "cannot be applied to the provided default export.";
 
-const { URL, URLParse } = require("internal/test_runner/shims");
+const { URLParse } = require("internal/test_runner/shims");
 let debug = require("internal/test_runner/shims").debuglog("test_runner", fn => {
   debug = fn;
 });
@@ -60,9 +60,9 @@ function load(url, context, nextLoad) {
   // Also collapse 'commonjs-sync' and 'require-commonjs' to 'commonjs'.
   let format = original.format;
   switch (original.format) {
-    case "builtin": // Deliberate fallthrough
-    case "bun": // Deliberate fallthrough
-    case "commonjs-sync": // Deliberate fallthrough
+    case "builtin":
+    case "bun":
+    case "commonjs-sync":
     case "require-commonjs":
       format = "commonjs";
       break;
@@ -83,7 +83,6 @@ function load(url, context, nextLoad) {
 }
 
 function createSourceFromMock(mock, format) {
-  // Create mock implementation from provided exports.
   const { exportNames, hasDefaultExport, url } = mock;
   const useESM = format === "module" || format === "module-typescript";
   const source = `${testImportSource(useESM)}

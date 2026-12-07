@@ -1,5 +1,5 @@
 import { pathToFileURL } from "bun";
-import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, expectToEndAtThrow, isWindows, tempDir, tempDirWithFiles } from "harness";
 import { once } from "node:events";
 import fs from "node:fs";
 import path from "path";
@@ -625,27 +625,10 @@ describe("fs.watchFile", () => {
   }, 30_000);
 });
 
-test("fs.watchFile listener throw is a fatal uncaught exception", async () => {
-  using dir = tempDir("watchfile-throw", { "target.txt": "0" });
-  const fixture = `
+test("an uncaught throw in the listener of fs.watchFile() ends the process", async () => {
+  await expectToEndAtThrow(`
     const fs = require("node:fs");
-    const file = ${JSON.stringify(path.join(String(dir), "target.txt"))};
-    fs.watchFile(file, { interval: 20 }, () => {
-      throw new Error("watchfile-boom");
-    });
-    // Grow the file until a poll observes a change; the fatal exit ends the process.
-    setInterval(() => fs.appendFileSync(file, "x"), 20);
-  `;
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "-e", fixture],
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: "",
-    stderr: expect.stringContaining("watchfile-boom"),
-    exitCode: 1,
-  });
+    fs.writeFileSync("target.txt", "0");
+    fs.watchFile("target.txt", { interval: 20 }, boom);
+    setInterval(() => fs.appendFileSync("target.txt", "x"), 20);`);
 });

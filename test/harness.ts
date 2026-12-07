@@ -976,6 +976,33 @@ export async function bunRun(
   };
 }
 
+/**
+ * Runs `source`, which calls `boom()` where nothing catches it. `boom()` queues work and throws. As in Node.js, only
+ * 'exit' listeners may run after that: a process that goes on prints more and exits with 3.
+ */
+export async function expectToEndAtThrow(
+  source: string,
+  { file = "index.cjs", stdout = "exit 1 1", exitCode = 1 } = {},
+) {
+  using dir = tempDir("ends-at-throw", {
+    [file]: `
+      function boom() {
+        process.on("exit", code => console.log("exit", code, process.exitCode));
+        process.nextTick(() => console.log("tick"));
+        setImmediate(() => console.log("immediate"));
+        setInterval(() => process.exit(3), 0);
+        throw new Error("boom");
+      }
+      ${source}`,
+  });
+  expect(await bunRun(join(String(dir), file))).toEqual({
+    stdout,
+    stderr: expect.stringContaining("error: boom"),
+    exitCode,
+    signalCode: null,
+  });
+}
+
 export function bunTest(file: string, env?: Record<string, string>) {
   var path = require("path");
   const result = Bun.spawnSync([bunExe(), "test", path.basename(file)], {

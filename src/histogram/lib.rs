@@ -258,6 +258,14 @@ impl Histogram {
 
     /// Removes the counts of `other`, slot by slot.
     pub fn subtract(&mut self, other: &Self) {
+        *self = Self {
+            reset_count: self.reset_count + 1,
+            ewma: self.ewma,
+            ..self.counts_without(other)
+        };
+    }
+
+    fn counts_without(&self, other: &Self) -> Self {
         let mut rest = self.empty_with_same_layout();
         for (index, n) in self.counts() {
             let n = n.saturating_sub(other.count_at_index(index));
@@ -266,9 +274,7 @@ impl Histogram {
             }
         }
         rest.exceeds = self.exceeds.saturating_sub(other.exceeds);
-        rest.reset_count = self.reset_count + 1;
-        rest.ewma = self.ewma;
-        *self = rest;
+        rest
     }
 
     /// What was recorded since `earlier`, a copy of `self`, was taken.
@@ -288,15 +294,7 @@ impl Histogram {
         {
             return Err(DiffError::NotEarlier);
         }
-        let mut diff = self.empty_with_same_layout();
-        for (index, n) in self.counts() {
-            let n = n - earlier.count_at_index(index);
-            if n != 0 {
-                diff.add_to_slot(index, n);
-            }
-        }
-        diff.exceeds = self.exceeds - earlier.exceeds;
-        Ok(diff)
+        Ok(self.counts_without(earlier))
     }
 
     /// Moves the counts out, which leaves `self` empty.

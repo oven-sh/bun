@@ -1,5 +1,5 @@
 // Port of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/vfs/dir.js
-const { SymbolAsyncDispose, SymbolAsyncIterator, SymbolDispose } = require("internal/vfs/primordials");
+const { SymbolAsyncDispose, SymbolAsyncIterator, SymbolDispose } = require("internal/node_primordials");
 
 /**
  * Virtual directory handle returned by VFS opendir/opendirSync.

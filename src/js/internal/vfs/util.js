@@ -1,17 +1,12 @@
-// The helpers of Node's internal/fs/utils, internal/util and internal/validators that lib/internal/vfs uses.
-const validators = require("internal/validators");
+// The helpers of Node's internal/fs/utils that lib/internal/vfs uses.
+const { validateAbortSignal, validateInt32 } = require("internal/validators");
 const { kEmptyObject } = require("internal/shared");
-const { isBigInt64Array, isDate } = require("node:util/types");
-const { Dirent, Stats, BigIntStats } = require("internal/fs/binding");
+const { isDate } = require("node:util/types");
 
-const { validateAbortSignal, validateInt32 } = validators;
 const { O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_SYNC, O_TRUNC, O_WRONLY } = $processBindingConstants.fs;
 
 // `handlers` is null while no file system is mounted.
 const vfsState = { __proto__: null, handlers: null };
-function setVfsHandlers(handlers) {
-  vfsState.handlers = handlers;
-}
 
 function assertEncoding(encoding) {
   if (encoding && !Buffer.isEncoding(encoding)) {
@@ -37,43 +32,6 @@ function getOptions(options, defaultOptions = kEmptyObject) {
   }
 
   return options;
-}
-
-function getStatsFromBinding(stats) {
-  if (isBigInt64Array(stats)) {
-    return new BigIntStats(
-      stats[0],
-      stats[1],
-      stats[2],
-      stats[3],
-      stats[4],
-      stats[5],
-      stats[6],
-      stats[7],
-      stats[8],
-      stats[9],
-      stats[10] * 1_000_000_000n + stats[11],
-      stats[12] * 1_000_000_000n + stats[13],
-      stats[14] * 1_000_000_000n + stats[15],
-      stats[16] * 1_000_000_000n + stats[17],
-    );
-  }
-  return new Stats(
-    stats[0],
-    stats[1],
-    stats[2],
-    stats[3],
-    stats[4],
-    stats[5],
-    stats[6],
-    stats[7],
-    stats[8],
-    stats[9],
-    stats[10] * 1_000 + stats[11] / 1_000_000,
-    stats[12] * 1_000 + stats[13] / 1_000_000,
-    stats[14] * 1_000 + stats[15] / 1_000_000,
-    stats[16] * 1_000 + stats[17] / 1_000_000,
-  );
 }
 
 function stringToFlags(flags, name = "flags") {
@@ -144,42 +102,4 @@ function toUnixTimestamp(time, name = "time") {
   throw $ERR_INVALID_ARG_TYPE(name, ["Date", "Time in seconds"], time);
 }
 
-function setOwnProperty(obj, key, value) {
-  Object.defineProperty(obj, key, {
-    __proto__: null,
-    configurable: true,
-    enumerable: true,
-    value,
-    writable: true,
-  });
-  return value;
-}
-
-const experimentalWarnings = new Set();
-function emitExperimentalWarning(feature) {
-  if (experimentalWarnings.$has(feature)) return;
-  experimentalWarnings.$add(feature);
-  process.emitWarning(`${feature} is an experimental feature and might change at any time`, "ExperimentalWarning");
-}
-
-export default {
-  assertEncoding,
-  constants: { kWriteFileMaxChunkSize: 512 * 1024 },
-  Dirent,
-  emitExperimentalWarning,
-  getOptions,
-  getStatsFromBinding,
-  getValidatedPath: validators.getValidatedFsPath,
-  kEmptyObject,
-  parseFileMode: validators.parseFileMode,
-  setOwnProperty,
-  setVfsHandlers,
-  stringToFlags,
-  toUnixTimestamp,
-  validateBoolean: validators.validateBoolean,
-  validateFunction: validators.validateFunction,
-  validateInteger: validators.validateInteger,
-  validateObject: validators.validateObject,
-  validateString: validators.validateString,
-  vfsState,
-};
+export default { assertEncoding, getOptions, stringToFlags, toUnixTimestamp, vfsState };

@@ -81,25 +81,20 @@ fn throw_refused(global: &JSGlobalObject, value: JSValue) -> JsError {
     let view = value
         .as_array_buffer(global)
         .filter(|buffer| buffer.typed_array_type != JSType::ArrayBuffer);
-    let Some(view) = view else {
-        return global.throw_invalid_arguments(format_args!(
-            "Failed to execute 'getRandomValues' on 'Crypto': 1st argument is not an ArrayBufferView."
-        ));
+    let reason = match view {
+        None => "not an ArrayBufferView",
+        Some(view) if view.shared => "a view on a SharedArrayBuffer, which is not allowed",
+        Some(view) if view.resizable => "backed by a resizable ArrayBuffer, which is not allowed",
+        Some(_) => {
+            return global.throw_dom_exception(
+                bun_jsc::DOMExceptionCode::TypeMismatchError,
+                format_args!("The data argument must be an integer-type TypedArray"),
+            );
+        }
     };
-    if view.shared {
-        return global.throw_invalid_arguments(format_args!(
-            "Failed to execute 'getRandomValues' on 'Crypto': 1st argument is a view on a SharedArrayBuffer, which is not allowed."
-        ));
-    }
-    if view.resizable {
-        return global.throw_invalid_arguments(format_args!(
-            "Failed to execute 'getRandomValues' on 'Crypto': 1st argument is backed by a resizable ArrayBuffer, which is not allowed."
-        ));
-    }
-    global.throw_dom_exception(
-        bun_jsc::DOMExceptionCode::TypeMismatchError,
-        format_args!("The data argument must be an integer-type TypedArray"),
-    )
+    global.throw_invalid_arguments(format_args!(
+        "Failed to execute 'getRandomValues' on 'Crypto': 1st argument is {reason}."
+    ))
 }
 
 pub(crate) fn timing_safe_equal<'a>(

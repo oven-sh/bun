@@ -1,6 +1,4 @@
-// Port of the cluster-facing helpers from Node v26.3.0
-// lib/internal/util/inspector.js: detecting debug options in an execArgv and
-// allocating consecutive inspector ports for forked workers.
+// Port of Node v26.3.0 lib/internal/util/inspector.js
 const { validatePort } = require("internal/validators");
 
 const kMinPort = 1024;
@@ -8,7 +6,6 @@ const kMaxPort = 65535;
 const kInspectArgRegex = /--inspect(?:-brk|-port)?|--debug-port/;
 
 function isUsingInspector(execArgv: string[] = process.execArgv) {
-  // Node memoizes per execArgv array; this only runs on the cold fork path.
   for (let i = 0; i < execArgv.length; i++) {
     if (kInspectArgRegex.exec(execArgv[i]) !== null) return true;
   }

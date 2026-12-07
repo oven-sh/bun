@@ -7,7 +7,7 @@ const {
   ArrayPrototypeUnshift,
   Date,
   DatePrototypeToLocaleString,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 const assert = require("node:assert");
 const Transform = require("internal/streams/transform");
 const colors = require("internal/util/colors");
@@ -23,7 +23,6 @@ const {
 
 class SpecReporter extends Transform {
   #stack = [];
-  #reported = [];
   #failedTests = [];
   #cwd = process.cwd();
 
@@ -54,7 +53,7 @@ class SpecReporter extends Transform {
       ArrayPrototypePush(results, formattedErr);
     }
 
-    this.#failedTests = []; // Clean up the failed tests
+    this.#failedTests = [];
     return ArrayPrototypeJoin(results, "\n");
   }
   #handleTestReportEvent(type, data) {
@@ -70,7 +69,6 @@ class SpecReporter extends Transform {
       const parent = ArrayPrototypePop(this.#stack);
       assert(parent.type === "test:start");
       const msg = parent.data;
-      ArrayPrototypeUnshift(this.#reported, msg);
       prefix += `${indent(msg.nesting)}${reporterUnicodeSymbolMap["arrow:right"]}${msg.name}\n`;
     }
     const indentation = indent(data.nesting);
@@ -102,7 +100,6 @@ class SpecReporter extends Transform {
           data.summary,
           reporterUnicodeSymbolMap["test:coverage"],
           colors.blue,
-          true,
         );
       case "test:summary":
         // We report only the root test summary

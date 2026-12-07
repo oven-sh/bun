@@ -1767,7 +1767,11 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
 
   if (tests.some(t => /js[\\/]node[\\/]test[\\/]ffi[\\/]/.test(t))) {
     beforeFirstTest.push(
-      spawnBun(execPath, { args: [join(testsPath, "js/node/ffi/build-fixture-library.ts")], cwd }).then(
+      spawnBun(execPath, {
+        args: [join(testsPath, "js/node/ffi/build-fixture-library.ts")],
+        cwd,
+        timeout: integrationTimeout,
+      }).then(
         ({ ok, error, stdout }) =>
           ok || console.warn("Failed to build the library of node:ffi's tests:", error, stdout),
       ),

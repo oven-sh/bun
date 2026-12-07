@@ -1,7 +1,8 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunExe, tempDir } from "harness";
 import { join } from "node:path";
 import { test } from "./harness/default-timeout";
+import { run } from "./harness/run";
 
 // Compiled code makes and settles promises without asking for hooks.
 const program = `
@@ -18,21 +19,15 @@ const program = `
     console.log(error.code);
   }`;
 
-async function run(cmd: string[], cwd: string) {
-  await using proc = Bun.spawn({ cmd, cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  return { lines: stdout.split("\n").filter(Boolean), stderr, exitCode };
-}
-
 test("--aot", async () => {
   using dir = tempDir("no-promise-hooks", { "program.cjs": program });
   const cwd = String(dir);
   const executable = join(cwd, "program");
   expect(await run([bunExe(), "run", "program.cjs"], cwd)).toMatchObject({
-    lines: ["PROMISE,TickObject", "hooked"],
+    stdout: "PROMISE,TickObject\nhooked\n",
     exitCode: 0,
   });
   const build = [bunExe(), "build", "--compile", "--aot", "program.cjs", "--outfile", executable];
   expect(await run(build, cwd)).toMatchObject({ exitCode: 0 });
-  expect(await run([executable], cwd)).toMatchObject({ lines: ["TickObject", "ERR_NOT_IMPLEMENTED"], exitCode: 0 });
+  expect(await run([executable], cwd)).toMatchObject({ stdout: "TickObject\nERR_NOT_IMPLEMENTED\n", exitCode: 0 });
 }, 240_000);

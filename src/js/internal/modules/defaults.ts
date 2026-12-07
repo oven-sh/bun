@@ -48,10 +48,7 @@ const enum Loader {
   JS = 2,
   TS = 3,
   TSX = 4,
-  JSON = 7,
-  Text = 14,
   None = 254,
-  CustomExtension = 255,
 }
 
 const enum ClaimOfPlugins {
@@ -63,31 +60,9 @@ const enum ClaimOfPlugins {
 }
 
 // The formats that Bun has and Node.js does not are named after their loader.
-const loaderNames = [
-  undefined,
-  "jsx",
-  "js",
-  "ts",
-  "tsx",
-  "css",
-  "file",
-  "json",
-  "jsonc",
-  "toml",
-  "wasm",
-  "addon",
-  "base64",
-  "dataurl",
-  "text",
-  "sh",
-  "sqlite",
-  "sqlite_embedded",
-  "html",
-  "yaml",
-  "json5",
-  "md",
-  "xml",
-];
+const loaderNames: (string | undefined)[] = [undefined, ...$LoaderIdToLabel];
+loaderNames[loaderNames.indexOf("napi")] = "addon";
+loaderNames[loaderNames.indexOf("bunsh")] = "sh";
 const formatsOfText = new Set(["css", "jsonc", "toml", "text", "yaml", "json5", "md", "xml"]);
 // "bun": a builtin module that Node.js does not have, or a module of Bun.plugin().
 const formatsWithoutSource = new Set(["addon", "bun", "file", "sqlite", "sqlite_embedded", "html"]);

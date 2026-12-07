@@ -59,6 +59,21 @@ struct Entry {
     persisted: bool,
 }
 
+impl Entry {
+    fn new(filename: &[u8], kind: CacheKind, code_hash: [u8; HASH_SIZE], code_size: u32) -> Self {
+        Self {
+            filename: filename.into(),
+            kind,
+            code_hash,
+            code_size,
+            code: None,
+            blob: None,
+            transpiled: None,
+            persisted: false,
+        }
+    }
+}
+
 /// 128-byte-aligned blob. JSC's bytecode decoder reads the blob in place and
 /// requires the same alignment the standalone graph provides (see
 /// StandaloneModuleGraph.rs "Bytecode alignment" note). Either a heap buffer
@@ -622,16 +637,7 @@ pub fn fetch(
         }
     }
 
-    let mut entry = Entry {
-        filename: filename.into(),
-        kind,
-        code_hash,
-        code_size,
-        code: None,
-        blob: None,
-        transpiled: None,
-        persisted: false,
-    };
+    let mut entry = Entry::new(filename, kind, code_hash, code_size);
 
     read_cache_file(state, key, &mut entry, Some(code));
 
@@ -680,16 +686,7 @@ pub fn note_parse_failure(filename: &[u8], is_cjs: bool) {
     if state.entries.contains_key(&key) {
         return;
     }
-    let mut entry = Entry {
-        filename: filename.into(),
-        kind,
-        code_hash: [0u8; HASH_SIZE],
-        code_size: 0,
-        code: None,
-        blob: None,
-        transpiled: None,
-        persisted: false,
-    };
+    let mut entry = Entry::new(filename, kind, [0u8; HASH_SIZE], 0);
     // The read is attempted (and logged) like Node; without current code the
     // stored entry can never validate, so this only populates the log.
     read_cache_file(state, key, &mut entry, None);
@@ -714,16 +711,7 @@ pub(crate) fn fetch_transpiled<T>(
     let mut entry = match state.entries.remove(&key) {
         Some(entry) if entry.code_hash == code_hash && entry.code_size == code_size => entry,
         _ => {
-            let mut entry = Entry {
-                filename: filename.into(),
-                kind,
-                code_hash,
-                code_size,
-                code: None,
-                blob: None,
-                transpiled: None,
-                persisted: false,
-            };
+            let mut entry = Entry::new(filename, kind, code_hash, code_size);
             read_cache_file(state, key, &mut entry, Some(source));
             entry
         }

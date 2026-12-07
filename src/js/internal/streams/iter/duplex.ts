@@ -19,10 +19,7 @@ type DuplexOptions = StreamOptions & { a?: StreamOptions; b?: StreamOptions };
  * @returns {[DuplexChannel, DuplexChannel]}
  */
 function duplex(options: DuplexOptions = { __proto__: null }) {
-  options = converters.DuplexOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.DuplexOptions(options);
   const { budget, backpressure, signal, a, b } = options;
 
   // Channel A writes to B's readable (A->B direction).

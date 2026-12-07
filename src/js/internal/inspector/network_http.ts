@@ -2,9 +2,9 @@
 // http client's diagnostics_channel events into inspector Network events.
 const {
   kInspectorRequestId,
-  kResourceType,
   getMonotonicTime,
   getNextRequestId,
+  headerValueToString,
   registerDiagnosticChannels,
   sniffMimeType,
 } = require("internal/inspector/network");
@@ -25,10 +25,7 @@ function getRequestURL(request: any, host: string) {
   return `${request.protocol}//${host}${path}`;
 }
 
-// Convert a Headers object (Map<string, number | string | string[]>) to a
-// plain object (Map<string, string>).
 function convertHeaderObject(headers: Record<string, unknown> = {}) {
-  // The 'host' header that contains the host and port of the URL.
   let host: string | undefined;
   let charset: string | undefined;
   let mimeType: string | undefined;
@@ -44,17 +41,7 @@ function convertHeaderObject(headers: Record<string, unknown> = {}) {
       charset = result.charset;
       mimeType = result.mimeType;
     }
-    if (typeof value === "string") {
-      dict[key] = value;
-    } else if ($isArray(value)) {
-      if (lowerCasedKey === "cookie") dict[key] = value.join("; ");
-      // ChromeDevTools frontend treats 'set-cookie' as a special case
-      // https://github.com/ChromeDevTools/devtools-frontend/blob/4275917f84266ef40613db3c1784a25f902ea74e/front_end/core/sdk/NetworkRequest.ts#L1368
-      else if (lowerCasedKey === "set-cookie") dict[key] = value.join("\n");
-      else dict[key] = value.join(", ");
-    } else {
-      dict[key] = String(value);
-    }
+    dict[key] = headerValueToString(lowerCasedKey, value);
   }
   return [dict, host, charset, mimeType] as const;
 }
@@ -88,7 +75,7 @@ function onClientRequestError({ request, error }: any) {
   Network.loadingFailed({
     requestId: request[kInspectorRequestId],
     timestamp: getMonotonicTime(),
-    type: kResourceType.Other,
+    type: "Other",
     errorText: error.message,
   });
 }
@@ -104,7 +91,7 @@ function onClientResponseFinish({ request, response }: any) {
   Network.responseReceived({
     requestId: request[kInspectorRequestId],
     timestamp: getMonotonicTime(),
-    type: kResourceType.Other,
+    type: "Other",
     response: {
       url: request[kRequestUrl],
       status: response.statusCode,

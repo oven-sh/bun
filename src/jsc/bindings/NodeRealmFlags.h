@@ -10,7 +10,6 @@ class GlobalObject;
 
 namespace Bun {
 
-// --disable-proto
 void applyDisableProtoFlag(JSC::JSGlobalObject*);
 
 // --experimental-shadow-realm: neither the globals nor the built-in modules that can do I/O.

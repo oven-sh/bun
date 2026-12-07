@@ -5,12 +5,13 @@ const { cpuProfiler, hideFromStack } = require("internal/shared");
 const { validateString, validateFunction } = require("internal/validators");
 const { SafeSet, SafeMap } = require("internal/primordials");
 const EventEmitter = require("node:events");
-const { Buffer } = require("node:buffer");
 const { pathToFileURL } = require("node:url");
 const { isAbsolute } = require("node:path");
 const DateNow = Date.now;
 
-// #handleMethod marker: protocol error delivered as plain `{code,message}` (Node's onMessage contract).
+// #handleMethod return marker for inspector-protocol errors: the callback
+// receives the plain `{ code, message }` object (Node delivers protocol
+// errors as plain objects, not Error instances).
 const kProtocolError = Symbol("kProtocolError");
 const kInProcess = Symbol("kInProcess");
 
@@ -19,6 +20,7 @@ function makeProtocolError(error: { code?: number; message?: string }) {
   return $ERR_INSPECTOR_COMMAND(`${error.code ?? -32000}: ${error.message ?? "Unknown error"}`);
 }
 
+// Native profiler functions exposed via $newCppFunction
 const startCPUProfiler = $newCppFunction("JSInspectorProfiler.cpp", "jsFunction_startCPUProfiler", 0);
 const stopCPUProfiler = $newCppFunction("JSInspectorProfiler.cpp", "jsFunction_stopCPUProfiler", 0);
 const setCPUSamplingInterval = $newCppFunction("JSInspectorProfiler.cpp", "jsFunction_setCPUSamplingInterval", 1);
@@ -113,7 +115,8 @@ function open(port?: number, host?: string, wait?: boolean) {
   try {
     resolvedUrl = openNodeInspector(requestedUrl, destinations.includes("stderr"));
   } catch (e) {
-    // Node prints a diagnostic and returns (no throw) on bind failure: https://github.com/nodejs/node/blob/main/src/inspector_agent.cc
+    // Node prints one diagnostic line and returns instead of throwing when the
+    // socket cannot be bound, so a caller can retry with a different port.
     const raw = (e as Error)?.message ?? String(e);
     const prefix = "Failed to start inspector: ";
     const detail = raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
@@ -129,15 +132,20 @@ function open(port?: number, host?: string, wait?: boolean) {
     throw resolvedUrl;
   }
   if (resolvedUrl === null) {
-    // null = debugger thread already started via CLI --inspect / BUN_INSPECT (JSC protocol, no
-    // controlCallback); inspector.close() cannot shut that down, so flag it explicitly.
+    // A prior inspector.open() success is caught by the top guard above, so
+    // null here means the debugger thread was started outside node:inspector
+    // (CLI --inspect / BUN_INSPECT). That server speaks the JSC protocol and
+    // never registered a controlCallback, so inspector.close() cannot shut it
+    // down; the default ERR_INSPECTOR_ALREADY_ACTIVATED message would send the
+    // user to a no-op close().
     throw $ERR_INSPECTOR_ALREADY_ACTIVATED(
       "An inspector was already started via --inspect and cannot be reopened from node:inspector",
     );
   }
 
   activeInspectorUrl = resolvedUrl;
-  // Node writes the resolved port back so process.debugPort reflects open(0)'s ephemeral port.
+  // Node writes the resolved port back so process.debugPort reflects it after
+  // open(0) picks an ephemeral port.
   try {
     process.debugPort = Number(new URL(resolvedUrl).port);
   } catch {}
@@ -158,7 +166,8 @@ function close() {
   if (listeningInspectorUrl() === undefined) {
     return;
   }
-  // Blocks until the debugger thread has stopped the server, so the port is refused on return.
+  // Sends the "close" control message and blocks until the debugger thread has
+  // stopped the server, so the port is already refused when close() returns.
   closeNodeInspector();
   activeInspectorUrl = undefined;
 }
@@ -198,14 +207,9 @@ function deliverBackendMessages(messages: string[]) {
 
 function drainInProcessBackend() {
   drainScheduled = false;
-  if (inProcessAdapters.size === 0) {
-    // No one to deliver to, but take the batch anyway so an orphaned channel's
-    // C++ buffer cannot grow while a deferred detach waits on a remote frontend.
-    drainInProcessInspectorMessages();
-    return;
-  }
-  const messages = drainInProcessInspectorMessages();
-  if (messages.length) deliverBackendMessages(messages);
+  // With no one to deliver to the batch is still taken, so an orphaned channel's
+  // C++ buffer cannot grow while a deferred detach waits on a remote frontend.
+  deliverBackendMessages(drainInProcessInspectorMessages());
 }
 
 function scheduleBackendDrain() {
@@ -274,8 +278,10 @@ function toRemoteObject(arg: unknown): object {
   }
 }
 
-// V8 pumps consoleAPICalled asynchronously so listeners can't re-enter; we emit synchronously,
-// so guard: console calls from inside a listener run the original method but are not re-emitted.
+// Node delivers consoleAPICalled through V8's message pump, so a listener
+// that logs cannot re-enter the console hook. We emit synchronously, so a
+// guard is needed: console calls made from inside a listener run the
+// original method but are not re-emitted.
 let emittingConsoleAPI = false;
 
 function emitConsoleAPICalled(type: string, args: unknown[], stackTrace?: object) {
@@ -284,8 +290,10 @@ function emitConsoleAPICalled(type: string, args: unknown[], stackTrace?: object
   try {
     const timestamp = DateNow();
     for (const session of runtimeEnabledSessions) {
-      // A throwing listener or toRemoteObject (user toString) must not break console.log or
-      // starve later sessions; Node surfaces listener exceptions as process warnings.
+      // Neither a throwing listener nor a throwing argument serialization
+      // (toRemoteObject reads user-controlled toString) may make the console
+      // call itself throw, suppress the underlying output, or starve later
+      // sessions; Node surfaces listener exceptions as process warnings.
       try {
         // Fresh message per session so listener mutations don't leak across sessions.
         const params: any = {
@@ -419,7 +427,8 @@ function removeConsoleHooks() {
   const consoleObject = globalThis.console;
   for (let i = 0; i < hookedConsoleMethods.length; i++) {
     const entry = hookedConsoleMethods[i];
-    // Only restore slots that still hold our hook (user code may have reassigned).
+    // Only restore slots that still hold our hook — user code may have
+    // reassigned the method since the Runtime domain was enabled.
     if (consoleObject[entry[0]] === entry[2]) {
       consoleObject[entry[0]] = entry[1];
     }
@@ -961,7 +970,9 @@ function buildScriptCoverageList(
     // V8 does not report empty scripts (the whole-script range would be zero-width).
     if (sourceLength === 0) continue;
     let { url } = script;
-    // V8 reports file-backed scripts with file:// URLs even for plain paths: https://source.chromium.org/chromium/chromium/src/+/main:v8/src/inspector/
+    // V8 coverage reports file-backed scripts with file:// URLs even when the
+    // script name is a plain filesystem path (e.g. a vm script filename or a
+    // require()d module), so convert absolute paths the same way.
     if (url && isAbsolute(url)) {
       url = pathToFileURL(url).href;
     }
@@ -991,7 +1002,9 @@ function buildScriptCoverageList(
       while (stack.length > 0 && functions[stack[stack.length - 1]][1] <= block[0]) {
         stack.pop();
       }
-      // Stack is a nesting chain (ends decrease toward top); first from top covering block's end is innermost owner.
+      // The stack is a nesting chain (siblings get popped above), so ends
+      // decrease towards the top; the first entry from the top that still
+      // covers the block's end is the innermost containing function.
       let owner = -1;
       for (let i = stack.length - 1; i >= 0; i--) {
         if (functions[stack[i]][1] >= block[1]) {
@@ -1006,8 +1019,9 @@ function buildScriptCoverageList(
       }
     }
 
-    // From delta-subtracted block counts only: the function `executed` flag is cumulative
-    // and would make a second takePreciseCoverage report 1 with no new execution.
+    // Derived from the (delta-subtracted) block counts only: the function
+    // `executed` flag is cumulative and would make a second takePreciseCoverage
+    // report 1 even when nothing ran since the first.
     const scriptExecuted = blocks.some(([, , count]) => count > 0) ? 1 : 0;
     const entries: object[] = [];
 
@@ -1045,8 +1059,10 @@ function buildScriptCoverageList(
       }
 
       const ownBlocks = blocksPerFunction[i];
-      // Call count ≈ entry-block count. Diverges from V8 for generators/async: JSC compiles them
-      // as two nested CodeBlocks whose body entry counts state-0 resumes, not user-visible calls.
+      // Approximate the call count from the entry block (the one with the
+      // smallest start offset). Diverges from V8 for generators/async
+      // functions, which JSC compiles as two nested CodeBlocks whose body
+      // entry counts state-0 resumes rather than user-visible calls.
       let count = 1;
       if (ownBlocks.length > 0) {
         let entryBlock = ownBlocks[0];
@@ -1262,6 +1278,7 @@ class Session extends EventEmitter {
     callback?: (err: Error | null, result?: any) => void,
   ) {
     validateString(method, "method");
+    // Handle overloaded signature: post(method, callback)
     if (callback === undefined && typeof params === "function") {
       callback = params;
       params = undefined;
@@ -1483,7 +1500,8 @@ class Session extends EventEmitter {
       }
 
       case "Profiler.getBestEffortCoverage": {
-        // JSC has no always-on invocation counters, so unlike V8 this returns [] unless startPreciseCoverage ran.
+        // JSC has no always-on invocation counters, so unlike V8 this returns
+        // [] unless startPreciseCoverage has run in this VM.
         const scripts = collectCoverageScripts();
         if (scripts instanceof ErrorObject) return scripts;
         return { result: buildScriptCoverageList(scripts, false, false) };

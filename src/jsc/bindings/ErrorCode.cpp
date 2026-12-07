@@ -107,8 +107,7 @@ namespace Bun {
 using namespace JSC;
 using namespace WTF;
 
-// Only in src/node_errors.h of Node.js: plain errors with a `code`.
-static bool isThrownOnlyByNativeCryptoOfNode(WTF::ASCIILiteral code)
+bool isThrownOnlyByNativeCryptoOfNode(WTF::StringView code)
 {
     static constexpr WTF::ASCIILiteral codes[] = {
         "ERR_CRYPTO_INVALID_AUTH_TAG"_s,
@@ -130,7 +129,7 @@ static bool isThrownOnlyByNativeCryptoOfNode(WTF::ASCIILiteral code)
         "ERR_TLS_INVALID_PROTOCOL_METHOD"_s,
         "ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED"_s,
     };
-    return std::ranges::any_of(codes, [&](auto candidate) { return candidate == code; });
+    return std::ranges::any_of(codes, [&](auto candidate) { return code == candidate; });
 }
 
 static JSC::JSObject* createErrorPrototype(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::ErrorType type, WTF::ASCIILiteral name, WTF::ASCIILiteral code)

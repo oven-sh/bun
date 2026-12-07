@@ -482,11 +482,6 @@ export default b.declarations(
   ),
   extendAll(
     ["AbortSignal"],
-    ...nativeBindings(
-      "NewCppFunction",
-      "JSAbortSignal.cpp",
-      "jsFunctionAbortSignalWithReason",
-      "jsFunctionIsAbortSignal",
-    ),
+    ...nativeBindings("NewCppFunction", "JSAbortSignal.cpp", "jsFunctionAbortSignalWithReason"),
   ),
 );

@@ -7,12 +7,8 @@ use bun_jsc::{
     BuiltinName, JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSType, JSValue,
     JsResult,
 };
-use core::sync::atomic::Ordering;
 
-#[inline]
-pub(crate) fn is_on() -> bool {
-    crate::cli::PRETEND_TO_BE_NODE.load(Ordering::Relaxed)
-}
+pub(crate) use bun_options_types::node_module_flags::pretends_to_be_node as is_on;
 
 /// What `src/js/thirdparty/undici.ts` makes of a dispatcher.
 pub(crate) struct Route {

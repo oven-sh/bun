@@ -605,14 +605,7 @@ impl EventLoop {
         this_value: JSValue,
         arguments: &[JSValue],
     ) {
-        self.run_callback_folding(
-            context,
-            callback,
-            global_object,
-            this_value,
-            arguments,
-            crate::task::report_error_or_terminate,
-        );
+        self.run_callback_impl::<false>(context, callback, global_object, this_value, arguments);
     }
 
     /// `run_callback` for a caller that goes on after the report of what the callback threw (see
@@ -625,25 +618,17 @@ impl EventLoop {
         this_value: JSValue,
         arguments: &[JSValue],
     ) {
-        self.run_callback_folding(
-            context,
-            callback,
-            global_object,
-            this_value,
-            arguments,
-            crate::task::report_error_or_terminate_keep_alive,
-        );
+        self.run_callback_impl::<true>(context, callback, global_object, this_value, arguments);
     }
 
     #[inline]
-    fn run_callback_folding(
+    fn run_callback_impl<const KEEP_ALIVE: bool>(
         &self,
         context: crate::ContextId,
         callback: JSValue,
         global_object: &JSGlobalObject,
         this_value: JSValue,
         arguments: &[JSValue],
-        fold: fn(&JSGlobalObject, crate::JsError) -> Result<(), Stopped>,
     ) {
         // The gate for native code entering user JS from outside the task
         // queue (all 50+ callers funnel through here): not once teardown has
@@ -658,7 +643,10 @@ impl EventLoop {
         if let Err(err) = callback.call(global_object, this_value, arguments) {
             // A top-level call: reported (or, for the VM's termination, taken) here; the caller reads
             // the gate, not a pending exception, to know the VM has stopped.
-            let _ = fold(global_object, err);
+            let _ = match KEEP_ALIVE {
+                true => crate::task::report_error_or_terminate_keep_alive(global_object, err),
+                false => crate::task::report_error_or_terminate(global_object, err),
+            };
         }
     }
 

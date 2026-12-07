@@ -26,6 +26,7 @@ use crate::parser::{
     ParseClassOptions, ParseStatementOptions, ParsedPath, PropertyOpts, SkipTypeParameterResult,
     StmtList, TypeParameterFlag,
 };
+use crate::ts_strip::EntryKind;
 use bun_ast as js_ast;
 use bun_ast::expr::EFlags;
 use bun_ast::op::Level;
@@ -160,7 +161,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             if Self::IS_TYPESCRIPT_ENABLED {
                 let type_args_lo = p.lexer.start as u32;
                 let _ = p.skip_type_script_type_arguments::<false, false>()?; // isInsideJSXElement
-                p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, type_args_lo);
+                p.ts_strip_blank_from(type_args_lo);
             }
         }
 
@@ -176,7 +177,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     }
                     p.lexer.next()?;
                 }
-                p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, implements_lo);
+                p.ts_strip_blank_from(implements_lo);
             }
         }
 
@@ -220,10 +221,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 has_decorators = has_decorators || opts.ts_decorators.len() > 0;
             }
 
-            if p.ts_strip_active() {
-                opts.ts_strip_member_lo = Some(first_decorator_loc.start as u32);
-            }
-
             // This property may turn out to be a type in TypeScript, which should be ignored
             if let Some(property) =
                 p.parse_property(js_ast::g::PropertyKind::Normal, &mut opts, None)?
@@ -264,6 +261,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 // abstract method), which drops its decorators and computed key too.
                 // Discard any scopes recorded while parsing them.
                 p.discard_scopes_up_to(property_scope_index);
+                p.ts_strip_blank_from(first_decorator_loc.start as u32);
             }
         }
 
@@ -480,10 +478,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 type_colon_range = p.lexer.range();
                 p.lexer.next()?;
                 p.skip_type_script_type(Level::Lowest)?;
-                p.ts_strip_record_to_here(
-                    crate::ts_strip::EntryKind::Blank,
-                    type_colon_range.loc.start as u32,
-                );
+                p.ts_strip_blank_from(type_colon_range.loc.start as u32);
             }
 
             // There may be a "=" after the type (but not after an "as" cast)
@@ -598,10 +593,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     is_arrow_fn = p.try_skip_type_script_arrow_return_type_with_backtracking()?;
                 }
                 if is_arrow_fn {
-                    p.ts_strip_record_to_here(
-                        crate::ts_strip::EntryKind::ArrowReturnType,
-                        colon_lo,
-                    );
+                    p.ts_strip_record_to_here(EntryKind::ArrowReturnType, colon_lo);
                 }
             }
 
@@ -748,12 +740,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
         // Even anonymous classes can have TypeScript type parameters
         if Self::IS_TYPESCRIPT_ENABLED {
-            let type_params_lo = p.lexer.start as u32;
-            let _ = p.skip_type_script_type_parameters(
+            let _ = p.erase_type_parameters(
                 TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS
                     | TypeParameterFlag::ALLOW_CONST_MODIFIER,
             )?;
-            p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, type_params_lo);
         }
         let mut class_opts = ParseClassOptions {
             allow_ts_decorators: true,
@@ -775,8 +765,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     p.has_non_local_export_declare_inside_namespace = true;
                 }
 
-                p.ts_strip_record_to_here(crate::ts_strip::EntryKind::BlankStmt, loc.start as u32);
-                return Ok(p.s(S::TypeScript {}, loc));
+                return Ok(p.erased_stmt(loc));
             }
         }
 
@@ -1330,7 +1319,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     let colon_lo = p.lexer.start as u32;
                     p.lexer.expect(T::TColon)?;
                     p.skip_type_script_type(Level::Lowest)?;
-                    p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, colon_lo);
+                    p.ts_strip_blank_from(colon_lo);
                 }
             }
 
@@ -1753,7 +1742,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                             SkipTypeParameterResult::DidNotSkipAnything => {}
                             result => {
                                 p.ts_strip_record_to_here(
-                                    crate::ts_strip::EntryKind::ArrowTypeParams { is_async: true },
+                                    EntryKind::ArrowTypeParams { is_async: true },
                                     type_params_lo,
                                 );
                                 p.lexer.next()?;

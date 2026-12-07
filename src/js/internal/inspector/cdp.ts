@@ -1,9 +1,14 @@
-// Translates V8 CDP (https://chromedevtools.github.io/devtools-protocol/) to/from the JSC inspector
-// protocol (https://github.com/WebKit/WebKit/tree/main/Source/JavaScriptCore/inspector/protocol).
-// One adapter per frontend connection; backend commands use a separate id space.
+// Translates between the V8 Chrome DevTools Protocol (CDP) spoken by clients
+// of node:inspector (Chrome DevTools, vscode-js-debug, vitest --inspect, ...)
+// and the JSC/WebKit inspector protocol spoken by Bun's inspector backend.
+//
+// One adapter instance serves one frontend connection. `handleClientMessage`
+// receives raw CDP JSON from the client, `handleBackendMessage` receives raw
+// JSC-protocol JSON from the backend connection. Command ids from the client
+// are preserved by giving backend commands their own id space and correlating
+// the responses.
 const { pathToFileURL, fileURLToPath } = require("node:url");
 const { SafeMap, SafeSet } = require("internal/primordials");
-const { Buffer } = require("node:buffer");
 const { basename, isAbsolute } = require("node:path");
 
 const { getOptionValue } = require("internal/options");
@@ -508,8 +513,10 @@ const ASYNC_BOUNDARY_DESCRIPTIONS: Record<string, string> = {
   finally: "Promise.finally",
 } as any;
 
-// No "log" entry: JSC reports console.warn/error/info/debug as { type: "log", level: ... }, so a
-// type match on "log" would mask the level. #translateConsoleMessage falls through to level map.
+// No "log" entry: JSC reports console.warn/error/info/debug as
+// { type: "log", level: "warning"/"error"/... }, so a type-level match on "log"
+// would mask the level. #translateConsoleMessage falls through to
+// CONSOLE_LEVEL_MAP for those and for console.log itself.
 const CONSOLE_TYPE_MAP: Record<string, string> = {
   __proto__: null,
   dir: "dir",
@@ -736,11 +743,7 @@ class InspectorCDPAdapter {
     writeToClient: (message: string) => void,
     allocateBackendId: () => number,
     isWaitingForDebugger: () => boolean = () => false,
-    disconnectNotify: DisconnectNotifyState = {
-      handshakeStarted: false,
-      retaining: 0,
-      adapters: undefined,
-    },
+    disconnectNotify: DisconnectNotifyState = { handshakeStarted: false, retaining: 0, adapters: undefined },
     willBreakOnStart: () => boolean = () => false,
     thread: number = MAIN_THREAD,
     setIsWaitedFor?: (enabled: boolean) => void,
@@ -947,10 +950,6 @@ class InspectorCDPAdapter {
       script.mappings = undefined;
     }
     return script.map;
-  }
-
-  #mapToOriginalLocation(location: AnyObject): AnyObject {
-    return this.#toOriginalPauseLocation(location) as AnyObject;
   }
 
   #onBreakpointReset(bp: PreParseBreakpoint, clientBreakpointId: string, result: AnyObject, error?: AnyObject) {
@@ -1378,9 +1377,7 @@ class InspectorCDPAdapter {
     const position =
       generatedToOriginal(map, location.lineNumber ?? 0, location.columnNumber ?? 0) ??
       this.#scripts.$get(location.scriptId)!.originalEnd;
-    const translated: AnyObject = { scriptId: location.scriptId, lineNumber: position.lineNumber };
-    translated.columnNumber = position.columnNumber;
-    return translated;
+    return { scriptId: location.scriptId, ...position };
   }
 
   // JSC pauses on a variable declaration at its keyword, V8 at the initializer.
@@ -1406,9 +1403,7 @@ class InspectorCDPAdapter {
     const source = this.#scripts.$get(location.scriptId)?.source;
     const position = originalToGenerated(map, location.lineNumber ?? 0, location.columnNumber ?? 0, source);
     if (!position) return location;
-    const translated: AnyObject = { scriptId: location.scriptId, lineNumber: position.lineNumber };
-    translated.columnNumber = position.columnNumber;
-    return translated;
+    return { scriptId: location.scriptId, ...position };
   }
 
   #isStaleResetBreakpoint(breakpointId: string): boolean {
@@ -1514,7 +1509,7 @@ class InspectorCDPAdapter {
 
   #toOriginalLocations(locations: AnyObject[] | undefined): AnyObject[] {
     if (!locations) return [];
-    return locations.map(this.#mapToOriginalLocation, this);
+    return locations.map(location => this.#toOriginalPauseLocation(location)!);
   }
 
   handleClientMessage(message: string): void {
@@ -1622,8 +1617,10 @@ class InspectorCDPAdapter {
         this.setContextsEnabled(true);
         this.#writeToBackend("Bun.reportConsoleCalls");
         this.#sendToBackend("Runtime.enable");
-        // Console.messageAdded is re-emitted as Runtime.consoleAPICalled. Answer from this command
-        // so console events flow before the client sees Runtime.enable resolve.
+        // Console output arrives as Console.messageAdded and is re-emitted as
+        // Runtime.consoleAPICalled. Answer the client from this one for the
+        // same reason as Debugger.enable below: a client that runs code once
+        // Runtime.enable resolves expects console events to be flowing.
         this.#sendToBackend("Console.enable", undefined, id, method);
         return;
 
@@ -1659,8 +1656,10 @@ class InspectorCDPAdapter {
           generatePreview: params.generatePreview,
           emulateUserGesture: params.userGesture,
         };
-        // JSC has no awaitPromise on Runtime.evaluate; chain Runtime.awaitPromise on the result.
-        // Step one forces returnByValue:false so the Promise yields an objectId, not a serialization.
+        // JSC has no `awaitPromise` on Runtime.evaluate; emulate it by
+        // chaining Runtime.awaitPromise when the result is a promise. The
+        // initial evaluate must not use returnByValue (it would serialize the
+        // Promise itself instead of returning the objectId to await on).
         if (params.awaitPromise === true) {
           const firstStep = { ...jscParams, returnByValue: false };
           this.#sendToBackend(
@@ -1748,9 +1747,13 @@ class InspectorCDPAdapter {
         // scriptParsed replay for already-parsed scripts inside #sendToBackend.
         this.#debuggerEnabled = true;
         this.#sendToBackend("Debugger.enable");
-        // V8's Debugger.enable implicitly arms breakpoints and `debugger;`; JSC requires explicit
-        // opt-in. Answer from the last command so pausing is armed before the client runs code.
-        // https://chromedevtools.github.io/devtools-protocol/tot/Debugger/#method-enable
+        // V8's Debugger.enable activates breakpoints and pauses on `debugger;`
+        // by default; JSC requires explicit opt-in for both. A client may run
+        // code as soon as it sees the Debugger.enable response and expects
+        // pausing to already be armed, so answer it from the last of the three
+        // commands instead of the first: the backend replies in order, so that
+        // response is proof all three landed. #translateResult still builds
+        // V8's { debuggerId } shape from the clientMethod passed here.
         this.#sendToBackend("Debugger.setBreakpointsActive", { active: true });
         this.#sendToBackend("Debugger.setPauseOnDebuggerStatements", { enabled: true }, id, method);
         return;

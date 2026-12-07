@@ -1915,10 +1915,11 @@ void JSCommonJSModule::evaluateWithPotentiallyOverriddenCompile(
 
 static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph*, JSCommonJSModule*);
 
-static bool isFirstModuleEntryPoint(Zig::GlobalObject* globalObject, JSMap* requireMap, const String& key)
+static bool isEntryPointOfProcess(Zig::GlobalObject* globalObject, JSMap* requireMap, const String& sourceURL, const BunString& key)
 {
     const String& entryPoint = globalObject->keyOfEntryPoint;
-    return entryPoint.isNull() ? requireMap->size() == 0 : entryPoint == key;
+    bool isFirstModule = entryPoint.isNull() ? requireMap->size() == 0 : entryPoint == sourceURL;
+    return (isFirstModule || (!isBunTest && Bun__VM__isMainModule(globalObject->bunVM(), &key))) && !hasLoadedCompiledCommonJSModule(globalObject);
 }
 
 std::optional<JSC::SourceCode> createCommonJSModule(
@@ -1956,7 +1957,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         // The process's entry point is module "."; a graph has no such module.
         BunString key = Bun::toString(sourceURL);
         bool isPreload = !graph && Bun__VM__isPreload(globalObject->bunVM(), &key);
-        if (!graph && !isPreload && (isFirstModuleEntryPoint(globalObject, requireMap, sourceURL) || (!isBunTest && Bun__VM__isMainModule(globalObject->bunVM(), &key))) && !hasLoadedCompiledCommonJSModule(globalObject)) {
+        if (!graph && !isPreload && isEntryPointOfProcess(globalObject, requireMap, sourceURL, key)) {
             requireMapKey = JSC::jsString(vm, WTF::String("."_s));
         }
 
@@ -2139,7 +2140,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         // The process's entry point is module "."; a graph has no such module.
         BunString key = Bun::toString(sourceURL);
         bool isPreload = !graph && Bun__VM__isPreload(globalObject->bunVM(), &key);
-        if (!graph && !isPreload && (isFirstModuleEntryPoint(globalObject, requireMap, sourceURL) || (!isBunTest && Bun__VM__isMainModule(globalObject->bunVM(), &key))) && !hasLoadedCompiledCommonJSModule(globalObject)) {
+        if (!graph && !isPreload && isEntryPointOfProcess(globalObject, requireMap, sourceURL, key)) {
             requireMapKey = JSC::jsString(vm, WTF::String("."_s));
         }
 

@@ -11,21 +11,14 @@ const {
   SafeSet,
   StringPrototypeRepeat,
   StringPrototypeReplaceAll,
-} = require("internal/test_runner/primordials");
-const { inspectWithNoCustomRetry } = require("internal/test_runner/shims");
-const { isError, kEmptyObject } = require("internal/test_runner/shims");
+} = require("internal/node_primordials");
+const { inspectWithNoCustomRetry, isError, kEmptyObject } = require("internal/test_runner/shims");
 const { getCoverageReport } = require("internal/test_runner/utils");
-const kDefaultIndent = "    "; // 4 spaces
+const kDefaultIndent = "    ";
 const kFrameStartRegExp = /^ {4}at /;
 const kLineBreakRegExp = /\n|\r\n/;
 const kDefaultTAPVersion = 13;
 const inspectOptions = { __proto__: null, colors: false, breakLength: Infinity };
-let testModule; // Lazy loaded due to circular dependency.
-
-function lazyLoadTest() {
-  testModule ??= require("internal/test_runner/test");
-  return testModule;
-}
 
 async function* tapReporter(source) {
   yield `TAP version ${kDefaultTAPVersion}\n`;
@@ -61,7 +54,7 @@ async function* tapReporter(source) {
         yield `${indent(data.nesting)}# ${tapEscape(data.message)}\n`;
         break;
       case "test:coverage":
-        yield getCoverageReport(indent(data.nesting), data.summary, "# ", "", true);
+        yield getCoverageReport(indent(data.nesting), data.summary, "# ", "");
         break;
       case "test:interrupted":
         for (let i = 0; i < data.tests.length; i++) {
@@ -125,7 +118,6 @@ function indent(nesting) {
   return value;
 }
 
-// In certain places, # and \ need to be escaped as \# and \\.
 function tapEscape(input) {
   let result = StringPrototypeReplaceAll(input, "\b", "\\b");
   result = StringPrototypeReplaceAll(result, "\f", "\\f");
@@ -200,7 +192,7 @@ function jsToYaml(indent, name, value, seen) {
   }
 
   if (isErrorObj) {
-    const { kUnwrapErrors } = lazyLoadTest();
+    const { kUnwrapErrors } = require("internal/test_runner/test");
     const { cause, code, failureType, message, expected, actual, operator, stack, name } = value;
     let errMsg = message ?? "<unknown error>";
     let errName = name;

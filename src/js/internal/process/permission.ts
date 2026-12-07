@@ -1,6 +1,5 @@
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/process/permission.js
 const enabled: boolean = $bindgen("permission.bind.ts", "isEnabled")();
-const audit: boolean = $bindgen("permission.bind.ts", "isAudit")();
 const nativeHas = $bindgen("permission.bind.ts", "has");
 const nativeDrop = $bindgen("permission.bind.ts", "drop");
 const accessError: (scope: string, resource: string) => Error | undefined = $bindgen(
@@ -61,7 +60,6 @@ function availableFlags() {
 export default Object.freeze({
   __proto__: null,
   isEnabled: () => enabled,
-  isAuditMode: () => audit,
   has,
   drop,
   check,

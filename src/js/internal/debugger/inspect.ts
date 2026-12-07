@@ -1,6 +1,5 @@
 // Port of Node.js lib/internal/debugger/inspect.js (v26.12.1) — the entry
 // point for the `bun inspect` / `node inspect` CLI debugger.
-"use strict";
 
 const {
   ArrayPrototypeForEach,
@@ -18,7 +17,7 @@ const {
   RegExpPrototypeSymbolSplit,
   StringPrototypeEndsWith,
   StringPrototypeSplit,
-} = require("internal/debugger/primordials");
+} = require("internal/node_primordials");
 
 const { EventEmitter } = require("node:events");
 const util = require("node:util");
@@ -31,7 +30,6 @@ const createRepl = require("internal/debugger/inspect_repl");
 
 const debuglog = util.debuglog("inspect");
 
-// Node's process exit codes (internalBinding('errors').exitCodes upstream).
 const kGenericUserError = 1;
 const kInvalidCommandLineArgument = 9;
 const kNoFailure = 0;
@@ -39,7 +37,6 @@ const kNoFailure = 0;
 function createAgentProxy(domain, client) {
   const agent: any = new EventEmitter();
   agent.then = (then, _catch) => {
-    // TODO: potentially fetch the protocol and pretty-print it here.
     const descriptor = {
       [util.inspect.custom](depth, { stylize }) {
         return stylize(`[Agent ${domain}]`, "special");
@@ -108,7 +105,6 @@ class NodeInspector {
     this.client.on("debugEvent", this.handleDebugEvent);
     const startRepl = createRepl(this);
 
-    // Handle all possible exits
     process.on("exit", () => this.killChild());
     const exitCodeZero = () => process.exit(kNoFailure);
     process.once("SIGTERM", exitCodeZero);
@@ -231,7 +227,6 @@ function parseInteractiveArgs(args) {
   const target = ArrayPrototypeShift(args);
   let host = "127.0.0.1";
   let port = 9229;
-  let isRemote = false;
   let script = target;
   let scriptArgs = args;
 
@@ -239,18 +234,14 @@ function parseInteractiveArgs(args) {
   const portMatch = RegExpPrototypeExec(/^--port=(\d+)$/, target);
 
   if (hostMatch) {
-    // Connecting to remote debugger
     host = hostMatch[1];
     port = Number(hostMatch[2]);
-    isRemote = true;
     script = null;
   } else if (portMatch) {
-    // Start on custom port
     port = Number(portMatch[1]);
     script = args[0];
     scriptArgs = ArrayPrototypeSlice(args, 1);
   } else if (args.length === 1 && RegExpPrototypeExec(/^\d+$/, args[0]) !== null && target === "-p") {
-    // Start debugger against a given pid
     const pid = Number(args[0]);
     try {
       (process as any)._debugProcess(pid);
@@ -262,13 +253,11 @@ function parseInteractiveArgs(args) {
       throw e;
     }
     script = null;
-    isRemote = true;
   }
 
   return {
     host,
     port,
-    isRemote,
     script,
     scriptArgs,
   };

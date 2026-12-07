@@ -10,10 +10,9 @@ const {
   StringPrototypeSplit,
   StringPrototypeToLowerCase,
   StringPrototypeTrim,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 
-const { emitExperimentalWarning } = require("internal/test_runner/shims");
-const { validateArray, validateString } = require("internal/test_runner/shims");
+const { emitExperimentalWarning, validateArray, validateString } = require("internal/test_runner/shims");
 
 const kCharAmpersand = 0x26;
 const kCharBackslash = 0x5c;
@@ -57,12 +56,6 @@ const kTagForbiddenChars = new SafeSet([
 
 const kReservedWords = new SafeSet(["and", "or", "not"]);
 
-/**
- * Frozen, shared empty array used as the canonical "no tags" value for
- * tests that don't declare their own and have no tagged ancestors.
- * Sharing one frozen instance avoids per-test allocation.
- * @type {readonly string[]}
- */
 const kEmptyTagArray = ObjectFreeze([]);
 
 function isWhitespace(ch) {
@@ -89,28 +82,6 @@ function isIdentBreak(ch) {
   );
 }
 
-/**
- * Validate and canonicalize a `tags` option value supplied to `test()`,
- * `it()`, `suite()`, or `describe()`.
- *
- * Each tag must be a non-empty string that contains no whitespace, no
- * operator characters (`& | ! ( ) *`), and is not the reserved word
- * `'and'`, `'or'`, or `'not'` in any casing. Tags are canonicalized to
- * lowercase and deduplicated on the lowercased form, preserving the
- * first-seen declaration order.
- *
- * Calling this with a non-empty array also emits the one-shot
- * `ExperimentalWarning` for the test-tags feature.
- * @param {unknown} tags - The value supplied by the user for `options.tags`.
- * @param {string} optName - Option name to embed in thrown error messages
- *   (typically `'options.tags'`).
- * @returns {string[]} Lowercased, deduplicated tags in declaration order.
- *   Returns an empty array when `tags` is `[]`.
- * @throws {ERR_INVALID_ARG_TYPE} If `tags` is not an array, or any element
- *   is not a string.
- * @throws {ERR_INVALID_ARG_VALUE} If any element is empty, contains a
- *   forbidden character, or is a reserved word in any casing.
- */
 function validateAndCanonicalizeTagValues(tags, optName) {
   validateArray(tags, optName);
 
@@ -161,11 +132,6 @@ function validateAndCanonicalizeTagValues(tags, optName) {
   return ObjectFreeze(result);
 }
 
-// ---------------------------------------------------------------------------
-// Lexer
-// ---------------------------------------------------------------------------
-
-// Token types
 const T_AND = "AND";
 const T_OR = "OR";
 const T_NOT = "NOT";
@@ -247,10 +213,6 @@ function lex(expr, name) {
   return tokens;
 }
 
-// ---------------------------------------------------------------------------
-// Regex escaping for wildcard tags
-// ---------------------------------------------------------------------------
-
 // `*` is the only metacharacter intentionally not escaped: the caller
 // handles it as a wildcard.
 function escapeForRegExp(str) {
@@ -306,11 +268,6 @@ function makeTagNode(ident) {
   return { __proto__: null, type: "tag", value: StringPrototypeToLowerCase(ident) };
 }
 
-// ---------------------------------------------------------------------------
-// Parser - recursive descent
-// Precedence: not > and > or  (standard Boolean)
-// ---------------------------------------------------------------------------
-
 /**
  * Parse a tag filter expression string into an AST suitable for
  * `evaluateTagFilters`.
@@ -325,17 +282,6 @@ function makeTagNode(ident) {
  *     operators. Word forms must be whitespace-separated; punctuation
  *     forms do not.
  *   - Parentheses for grouping.
- * @param {string} expr - The expression to parse.
- * @param {string} name - Option name to embed in thrown error messages
- *   (typically `'--experimental-test-tag-filter[<i>]'` or
- *   `'options.testTagFilters[<i>]'`).
- * @returns {object} An opaque AST node. The shape is internal; pass it
- *   only to `evaluateTagFilters`.
- * @throws {ERR_INVALID_ARG_TYPE} If `expr` is not a string.
- * @throws {ERR_INVALID_ARG_VALUE} If `expr` is empty, contains only
- *   whitespace, or has a syntax error (unbalanced parentheses, dangling
- *   operator, adjacent identifiers, etc.). The error message includes
- *   the offending position.
  */
 function parseTagFilterExpression(expr, name) {
   validateString(expr, name);
@@ -355,7 +301,6 @@ function parseTagFilterExpression(expr, name) {
     return tokens[pos++];
   }
 
-  /** @returns {any} */
   function parseExpr() {
     return parseOr();
   }
@@ -380,7 +325,6 @@ function parseTagFilterExpression(expr, name) {
     return left;
   }
 
-  /** @returns {any} */
   function parseNot() {
     if (peek().type === T_NOT) {
       const { pos: notPos } = consume();
@@ -423,20 +367,6 @@ function parseTagFilterExpression(expr, name) {
   return ast;
 }
 
-// ---------------------------------------------------------------------------
-// Evaluator
-// ---------------------------------------------------------------------------
-
-/**
- * Evaluate a tag filter AST against a set of test tags.
- *
- * Untagged tests have an empty SafeSet. The semantics are:
- *   - An include expression (tag/wildcard/and/or) evaluates false for empty set.
- *   - 'not X' evaluates true when X is false (so untagged tests pass 'not X').
- * @param {object} ast - AST node from parseTagFilterExpression.
- * @param {SafeSet} tags - Lowercased canonical tags for the test.
- * @returns {boolean}
- */
 function evaluateTagFilter(ast, tags) {
   const { type } = ast;
 
@@ -456,7 +386,6 @@ function evaluateTagFilter(ast, tags) {
     return tags.has(ast.value);
   }
 
-  // type === 'wildcard'
   let matched = false;
   tags.forEach(tag => {
     if (!matched && RegExpPrototypeExec(ast.re, tag) !== null) {
@@ -475,10 +404,6 @@ function evaluateTagFilter(ast, tags) {
  * Untagged tests (an empty `tags` set) fail any include expression
  * (`tag`, `wildcard`, `and`, `or`) and pass `not X`, so excluding tags
  * does not accidentally remove untagged tests.
- * @param {object[]} asts - ASTs returned by `parseTagFilterExpression`.
- * @param {SafeSet<string>} tags - The test's lowercased canonical tag
- *   set (use `Set` in non-internal contexts; both work).
- * @returns {boolean} `true` if the test should run.
  */
 function evaluateTagFilters(asts, tags) {
   for (let i = 0; i < asts.length; i++) {

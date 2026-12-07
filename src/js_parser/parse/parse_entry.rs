@@ -1,6 +1,6 @@
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::VecExt;
-use bun_options_types::node_module_flags::PRETEND_TO_BE_NODE;
+use bun_options_types::node_module_flags::pretends_to_be_node;
 
 use crate::Error;
 use crate::Macro::{MacroContext, MacroRemap};
@@ -294,7 +294,7 @@ impl<'a> Options<'a> {
             hasher.update(b"NO_TS");
         }
 
-        if PRETEND_TO_BE_NODE.load(core::sync::atomic::Ordering::Relaxed) {
+        if pretends_to_be_node() {
             hasher.update(b"node");
         }
 
@@ -1983,7 +1983,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                         || (p.options.features.commonjs_at_runtime
                             && !p.has_es_module_syntax
                             && !p.has_import_meta
-                            && PRETEND_TO_BE_NODE.load(core::sync::atomic::Ordering::Relaxed))
+                            && pretends_to_be_node())
                         || (!p.options.bundle
                             && p.module_scope().strict_mode
                                 == bun_ast::StrictModeKind::ExplicitStrictMode)

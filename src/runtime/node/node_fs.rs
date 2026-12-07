@@ -2703,22 +2703,15 @@ pub(crate) mod args {
     use super::*;
     use crate::node::types::throw_invalid_path_type;
 
-    fn get_recursive(ctx: &JSGlobalObject, options: JSValue) -> JsResult<Option<JSValue>> {
-        Ok(options
-            .get(ctx, "recursive")?
-            .filter(|value| !value.is_undefined()))
-    }
-
     fn validate_recursive(ctx: &JSGlobalObject, value: JSValue) -> JsResult<bool> {
         if value.is_boolean() {
             return Ok(value == JSValue::TRUE);
         }
-        let received = JSGlobalObject::determine_specific_type(ctx, value)?;
-        Err(validators::throw_err_invalid_arg_type_with_message(
+        Err(validators::invalid_arg_type(
             ctx,
-            format_args!(
-                "The \"options.recursive\" property must be of type boolean. Received {received}"
-            ),
+            "options.recursive",
+            "of type boolean",
+            value,
         ))
     }
 
@@ -3491,7 +3484,7 @@ pub(crate) mod args {
             if let Some(val) = arguments.next() {
                 arguments.eat();
                 if val.is_object() {
-                    if let Some(value) = get_recursive(ctx, val)? {
+                    if let Some(value) = val.get(ctx, "recursive")? {
                         recursive = validate_recursive(ctx, value)?;
                     }
                     if let Some(mode_) = val.get(ctx, "mode")? {
@@ -3591,7 +3584,7 @@ pub(crate) mod args {
                     _ => {
                         if val.is_object() {
                             encoding = get_encoding(val, ctx, encoding)?;
-                            if let Some(value) = get_recursive(ctx, val)?
+                            if let Some(value) = val.get(ctx, "recursive")?
                                 && !value.is_null()
                             {
                                 recursive = validate_recursive(ctx, value)?;
@@ -4078,12 +4071,11 @@ pub(crate) mod args {
 
             let buf_len = buffer.slice().len();
             if buf_len == 0 {
-                let received = JSGlobalObject::inspect_for_error_message(ctx, buffer_value)?;
-                return Err(validators::throw_err_invalid_arg_value(
+                return Err(validators::invalid_arg_value(
                     ctx,
-                    format_args!(
-                        "The argument 'buffer' is empty and cannot be written. Received {received}"
-                    ),
+                    "buffer",
+                    buffer_value,
+                    "is empty and cannot be written",
                 ));
             }
             // validateOffsetLengthRead(offset, length, buffer.byteLength);
@@ -4242,9 +4234,10 @@ pub(crate) mod args {
             } else if is_array_buffer_view(buffer) {
                 None
             } else {
-                return Err(throw_invalid_buffer_option(
+                return Err(validators::invalid_arg_type(
                     ctx,
-                    "\"options.buffer\" property must be of type function or an instance of Buffer, TypedArray, or DataView",
+                    "options.buffer",
+                    "of type function or an instance of Buffer, TypedArray, or DataView",
                     buffer,
                 ));
             };
@@ -4337,9 +4330,10 @@ pub(crate) mod args {
                     .call(global, options.value(), &[JSValue::js_number(size as f64)])
                     .and_then(|view| {
                         if !is_array_buffer_view(view) {
-                            return Err(throw_invalid_buffer_option(
+                            return Err(validators::invalid_arg_type(
                                 global,
-                                "\"options.buffer()\" property must be an instance of Buffer, TypedArray, or DataView",
+                                "options.buffer()",
+                                "an instance of Buffer, TypedArray, or DataView",
                                 view,
                             ));
                         }
@@ -4360,22 +4354,6 @@ pub(crate) mod args {
         ty.is_array_buffer_like() && ty != bun_jsc::JSType::ArrayBuffer
     }
 
-    /// ERR_INVALID_ARG_TYPE with Node's text for the `buffer` option.
-    #[cold]
-    fn throw_invalid_buffer_option(
-        ctx: &JSGlobalObject,
-        expectation: &str,
-        value: JSValue,
-    ) -> bun_jsc::JsError {
-        let received = match JSGlobalObject::determine_specific_type(ctx, value) {
-            Ok(received) => received,
-            Err(err) => return err,
-        };
-        validators::throw_err_invalid_arg_type_with_message(
-            ctx,
-            format_args!("The {expectation}. Received {received}"),
-        )
-    }
     impl ReadFile<'static> {
         pub(crate) fn from_js(
             ctx: &JSGlobalObject,
@@ -9075,7 +9053,6 @@ pub(crate) enum RealpathVariant {
 
 /// Where `read_file_into` reads to.
 enum ReadFileSink<'a> {
-    /// The bytes of the view.
     View(BorrowedBuf<'a, u8>),
     /// Bytes of its own, of which `ReadFileAside` says why: up to `limit`, and `step` more each time that they are full.
     Aside {

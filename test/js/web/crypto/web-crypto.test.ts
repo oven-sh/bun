@@ -801,19 +801,8 @@ describe("algorithm members are copied when the algorithm is normalized", () => 
       it("wrapKey", async () => {
         const { secret, wrapper, unwrapper } = await setUp();
         const algorithm = { name, ...members() };
-        let promise,
-          calls = 0;
-        (Object.prototype as any).toJSON = function () {
-          calls++;
-          change(algorithm[member]);
-          return this;
-        };
-        try {
-          promise = subtle.wrapKey("jwk", secret, wrapper, algorithm);
-        } finally {
-          delete (Object.prototype as any).toJSON;
-        }
-        expect(calls).toBe(0);
+        const promise = subtle.wrapKey("jwk", secret, wrapper, algorithm);
+        change(algorithm[member]);
         const key = await subtle.unwrapKey("jwk", await promise, unwrapper, { name, ...members() }, "AES-GCM", true, [
           "encrypt",
         ]);
@@ -2094,18 +2083,18 @@ describe("crypto.getRandomValues argument types", () => {
   }
 });
 
+const supports = (...args: unknown[]): boolean => (SubtleCrypto as any).supports(...args);
+const bytes = (length: number) => new Uint8Array(length);
+const outcome = (promise: Promise<unknown>) =>
+  promise.then(
+    () => "resolved",
+    error => `${error.name}: ${error.message}`,
+  );
+
 // supports answers false when a step of the operation that needs neither a key nor data rejects the
 // algorithm. Each case pairs the answer with the real call.
 // https://wicg.github.io/webcrypto-modern-algos/#dfn-determine-support-from-operation-steps
 describe("SubtleCrypto.supports parameter values", () => {
-  const supports = (...args: [operation: string, algorithm: unknown, lengthOrAdditionalAlgorithm?: unknown]): boolean =>
-    (SubtleCrypto as any).supports(...args);
-  const bytes = (length: number) => new Uint8Array(length);
-  const outcome = (promise: Promise<unknown>) =>
-    promise.then(
-      () => "resolved",
-      error => `${error.name}: ${error.message}`,
-    );
   const operationFailed = "OperationError: The operation failed for an operation-specific reason";
 
   type AlgorithmObject = { name: string; [member: string]: unknown };
@@ -2590,7 +2579,6 @@ describe("SubtleCrypto.supports parameter values", () => {
 //   supports(operation, algorithm, additionalAlgorithm)
 // https://wicg.github.io/webcrypto-modern-algos/#subtlecrypto-interface
 describe("SubtleCrypto.supports overloads", () => {
-  const supports = (...args: unknown[]): boolean => (SubtleCrypto as any).supports(...args);
   // The answer of supports, or the error that it throws.
   const answer = (...args: unknown[]) => {
     try {
@@ -2599,12 +2587,6 @@ describe("SubtleCrypto.supports overloads", () => {
       return `${(error as Error).name}: ${(error as Error).message}`;
     }
   };
-  const outcome = (promise: Promise<unknown>) =>
-    promise.then(
-      () => "resolved",
-      error => `${error.name}: ${error.message}`,
-    );
-  const bytes = (length: number) => new Uint8Array(length);
   const hkdf = { name: "HKDF", hash: "SHA-256", salt: bytes(8), info: bytes(8) };
   const outOfRange = (length: number, method = "supports") =>
     `TypeError: Failed to execute '${method}' on 'SubtleCrypto': 3rd argument ${

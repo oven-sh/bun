@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { watch, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir, tmpdirSync } from "harness";
+import { bunEnv, bunExe, bunRun, isWindows, tempDir, tmpdirSync } from "harness";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -365,15 +365,9 @@ test("a signal that only a Request holds has its default reason after a collecti
       console.log([...new Set(requests.map(request => String(request.signal.reason)))].join());
     }
   `;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env: bunEnv, stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr }).toEqual({
-    stdout:
-      "TimeoutError: The operation was aborted due to timeout\n".repeat(2) +
-      "AbortError: This operation was aborted\n".repeat(2),
-    stderr: "",
-  });
-  expect(exitCode).toBe(0);
+  const timedOut = "TimeoutError: The operation was aborted due to timeout";
+  const aborted = "AbortError: This operation was aborted";
+  expect(await bunRun(["-e", src])).toSpawn([timedOut, timedOut, aborted, aborted].join("\n"));
 });
 
 test("a signal that only a Request holds has its default reason after every collection", async () => {
@@ -397,8 +391,5 @@ test("a signal that only a Request holds has its default reason after every coll
     }
     console.log([...reasons].join());
   `;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env: bunEnv, stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr }).toEqual({ stdout: "AbortError: This operation was aborted\n", stderr: "" });
-  expect(exitCode).toBe(0);
+  expect(await bunRun(["-e", src])).toSpawn("AbortError: This operation was aborted");
 });

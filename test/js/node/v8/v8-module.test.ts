@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, tempDir } from "harness";
 import { readdirSync } from "node:fs";
 import { GCProfiler, isStringOneByteRepresentation, promiseHooks } from "node:v8";
 
@@ -232,6 +232,15 @@ test("v8.promiseHooks sees the promises of code that was optimized before", asyn
   expect(promises.map(promise => seen.has(promise))).toEqual([true, true, true]);
 });
 
+/** Prints the code of the error that ends the Worker, if any, and its exit code. */
+const runInWorker = (source: string, resourceLimits?: object) =>
+  bunRun([
+    "-e",
+    `new (require("worker_threads").Worker)(${JSON.stringify(source)}, ${JSON.stringify({ eval: true, resourceLimits })})
+      .on("error", error => console.log(error.code))
+      .on("exit", code => console.log(code));`,
+  ]);
+
 describe.concurrent("heap limit", () => {
   const leak = `const all = []; for (;;) all.push(new Array(1024).fill({}));`;
 
@@ -248,40 +257,18 @@ describe.concurrent("heap limit", () => {
   });
 
   test("long strings from buffers do not count", async () => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "--max-old-space-size=32",
-        "-p",
-        `Array.from({ length: 30 }, () => Buffer.alloc(2 ** 21, "a").toString()).length + " " + v8.getHeapStatistics().heap_size_limit`,
-      ],
-      env: bunEnv,
-      stderr: "inherit",
-    });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toBe(`30 ${32 * 2 ** 20}\n`);
-    expect(exitCode).toBe(0);
+    const script = `Array.from({ length: 30 }, () => Buffer.alloc(2 ** 21, "a").toString()).length + " " + v8.getHeapStatistics().heap_size_limit`;
+    expect(await bunRun(["--max-old-space-size=32", "-p", script])).toSpawn(`30 ${32 * 2 ** 20}`);
   });
 
   test.each([
     ...["latin1", "ascii", "utf16le", "hex", "base64"].map(encoding => `buffer.toString("${encoding}")`),
     `new TextDecoder().decode(buffer)`,
   ])("long strings from %s and their parts do not count", async decode => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "--max-old-space-size=16",
-        "-p",
-        `const buffer = Buffer.alloc(2 ** 22, "a");
+    const script = `const buffer = Buffer.alloc(2 ** 22, "a");
           Array.from({ length: 20 }, (_, i) => ${decode}.slice(i % 2))
-            .filter(string => string.charCodeAt(5)).length`,
-      ],
-      env: bunEnv,
-      stderr: "inherit",
-    });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toBe("20\n");
-    expect(exitCode).toBe(0);
+            .filter(string => string.charCodeAt(5)).length`;
+    expect(await bunRun(["--max-old-space-size=16", "-p", script])).toSpawn("20");
   });
 
   test.each([
@@ -299,44 +286,21 @@ describe.concurrent("heap limit", () => {
     ],
     ["ahead of a loop", `const a = new Array(1e7).fill(0.5), b = new Array(1e6).fill(0.5); for (;;);`],
   ])("resourceLimits ends the worker alone: allocation %s", async (_, source) => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `new (require("worker_threads").Worker)(${JSON.stringify(source)}, { eval: true, resourceLimits: { maxOldGenerationSizeMb: 32 } })
-          .on("error", error => console.log(error.code))
-          .on("exit", code => console.log(code));`,
-      ],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "inherit",
+    expect(await runInWorker(source, { maxOldGenerationSizeMb: 32 })).toMatchObject({
+      stdout: "ERR_WORKER_OUT_OF_MEMORY\n1",
+      exitCode: 0,
     });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toBe("ERR_WORKER_OUT_OF_MEMORY\n1\n");
-    expect(exitCode).toBe(0);
   });
 
   test("the contents of buffers do not count after long strings from buffers have died", async () => {
     const source = `
+      const v8 = require("v8");
       let strings = Array.from({ length: 40 }, () => Buffer.alloc(2 ** 23, "a").toString("latin1"));
       const buffers = Array.from({ length: 10 }, () => new Uint8Array(2 ** 23));
       strings = undefined;
       Bun.gc(true);
       setImmediate(() => console.log(buffers.length, v8.getHeapStatistics().used_heap_size < 2 ** 24));`;
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `new (require("worker_threads").Worker)(${JSON.stringify(`const v8 = require("v8");` + source)}, { eval: true, resourceLimits: { maxOldGenerationSizeMb: 64 } })
-          .on("error", error => console.log(error.code));`,
-      ],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "inherit",
-    });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toBe("10 true\n");
-    expect(exitCode).toBe(0);
+    expect(await runInWorker(source, { maxOldGenerationSizeMb: 64 })).toSpawn("10 true\n0");
   });
 
   test.each([
@@ -365,33 +329,18 @@ describe.concurrent("heap limit", () => {
   });
 });
 
-async function outputOfWorker(source: string) {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `new (require("worker_threads").Worker)(${JSON.stringify(source)}, { eval: true }).on("exit", code => console.log(code));`,
-    ],
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "inherit",
-  });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  return { stdout, exitCode };
-}
-
 test.concurrent("a Worker ends while it samples allocations of node:vm code", async () => {
   expect(
-    await outputOfWorker(`
+    await runInWorker(`
       require("v8").startHeapProfile({ sampleInterval: 1 });
       require("vm").runInThisContext("Array.from({ length: 1e5 }, (_, i) => ({ i }))", { importModuleDynamically() {} });`),
-  ).toEqual({ stdout: "0\n", exitCode: 0 });
+  ).toSpawn("0");
 });
 
 test.concurrent("nothing runs behind a promise hook that ends its Worker", async () => {
   expect(
-    await outputOfWorker(`
+    await runInWorker(`
       require("v8").promiseHooks.onBefore(() => process.exit(7));
       Promise.resolve("handler\\n").then(require("fs").writeSync.bind(null, 1));`),
-  ).toEqual({ stdout: "7\n", exitCode: 0 });
+  ).toSpawn("7");
 });

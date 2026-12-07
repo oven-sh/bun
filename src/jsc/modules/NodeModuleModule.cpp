@@ -999,33 +999,21 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionFindPackageJSON, (JSGlobalObject * globalObje
 {
     if (JSC::getVM(globalObject).hasCompiledCode()) [[unlikely]]
         return throwNotAvailableAheadOfTime(globalObject, "findPackageJSON"_s);
-    return JSC::JSValue::encode(callModuleDefaultsExport(globalObject, "findPackageJSON"_s, ArgList(callFrame)));
-}
-
-static JSC::EncodedJSValue callExport(JSGlobalObject* lexicalGlobalObject, InternalModuleRegistry::Field module, ASCIILiteral name, JSC::CallFrame* callFrame)
-{
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    JSValue exports = DeclaredModuleLoad::requireNamedAtRunTime(globalObject, module, ErrorCode::MODULE_NOT_FOUND);
-    RETURN_IF_EXCEPTION(scope, {});
-    JSValue function = asObject(exports)->get(globalObject, Identifier::fromString(vm, name));
-    RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, JSC::JSValue::encode(call(globalObject, function, getCallData(function), jsUndefined(), ArgList(callFrame))));
+    return JSC::JSValue::encode(callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesDefaults, "findPackageJSON"_s, ArgList(callFrame)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionFindSourceMap, (JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     if (JSC::getVM(lexicalGlobalObject).hasCompiledCode()) [[unlikely]]
         return JSC::JSValue::encode(JSC::jsUndefined());
-    return callExport(lexicalGlobalObject, InternalModuleRegistry::InternalSourceMapSourceMapCache, "findSourceMap"_s, callFrame);
+    return JSC::JSValue::encode(callExportOfInternalModule(lexicalGlobalObject, InternalModuleRegistry::InternalSourceMapSourceMapCache, "findSourceMap"_s, ArgList(callFrame)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionStripTypeScriptTypes, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     if (JSC::getVM(globalObject).hasCompiledCode()) [[unlikely]]
         return throwNotAvailableAheadOfTime(globalObject, "stripTypeScriptTypes"_s);
-    return callExport(globalObject, InternalModuleRegistry::InternalModulesTypescript, "stripTypeScriptTypes"_s, callFrame);
+    return JSC::JSValue::encode(callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesTypescript, "stripTypeScriptTypes"_s, ArgList(callFrame)));
 }
 
 extern "C" bool Bun__wasCommonJSModuleCollected(JSGlobalObject* lexicalGlobalObject, const BunString* filename)
@@ -1077,12 +1065,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRegister, (JSGlobalObject * globalObject, JSC
 {
     if (!Bun__pretendsToBeNode)
         return JSC::JSValue::encode(JSC::jsUndefined());
-    return JSC::JSValue::encode(callModuleHooksExport(globalObject, "register"_s, ArgList(callFrame)));
+    return JSC::JSValue::encode(callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesHooks, "register"_s, ArgList(callFrame)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionRegisterHooks, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    return JSC::JSValue::encode(callModuleHooksExport(globalObject, "registerHooks"_s, ArgList(callFrame)));
+    return JSC::JSValue::encode(callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesHooks, "registerHooks"_s, ArgList(callFrame)));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(nodeModuleStat, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue, PropertyName))
@@ -1108,7 +1096,7 @@ JSC_DEFINE_CUSTOM_SETTER(setNodeModuleStat, (JSGlobalObject * lexicalGlobalObjec
         return true;
     MarkedArgumentBuffer arguments;
     arguments.append(value);
-    callModuleHooksExport(globalObject, "didReplaceStat"_s, arguments);
+    callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesHooks, "didReplaceStat"_s, arguments);
     RETURN_IF_EXCEPTION(scope, false);
     return true;
 }

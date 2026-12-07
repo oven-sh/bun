@@ -31,6 +31,7 @@ const {
   convertChunks,
   getWriterSignal,
   onSignalAbort,
+  raceWithSignal,
   validateBackpressure,
   toWriterUint8Array,
 } = require("internal/streams/iter/utils");
@@ -54,29 +55,6 @@ function toClassicError(reason, reasonMap?: WeakMap<object, unknown>) {
   error.reason = reason;
   reasonMap?.set(error, { __proto__: null, reason });
   return error;
-}
-
-function raceWithSignal(promise, signal) {
-  if (signal === undefined) return promise;
-  if (signal.aborted) return Promise.$reject(signal.reason);
-
-  const { promise: signaledPromise, resolve, reject } = Promise.withResolvers();
-  const onAbort = () => reject(signal.reason);
-  signal.addEventListener("abort", onAbort, {
-    __proto__: null,
-    once: true,
-  });
-  promise.$then(
-    value => {
-      signal.removeEventListener("abort", onAbort);
-      resolve(value);
-    },
-    reason => {
-      signal.removeEventListener("abort", onAbort);
-      reject(reason);
-    },
-  );
-  return signaledPromise;
 }
 
 // Lazy-loaded to avoid circular dependencies. Readable and Writable
@@ -458,8 +436,7 @@ function toReadableSync(source: Iterable<Uint8Array[]>, options = kNullPrototype
           hasBatch = true;
         }
       } catch (error) {
-        const classicError = toClassicError(error);
-        throw classicError;
+        throw toClassicError(error);
       }
     },
     destroy(err, cb) {

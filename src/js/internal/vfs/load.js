@@ -9,7 +9,7 @@ function invalidTarget(path) {
 function finishVfsMounts() {
   const source = getOptionValue("--vfs-load");
   if (source === "" || !getOptionValue("--experimental-vfs")) return;
-  require("internal/vfs/util").emitExperimentalWarning("--vfs-load");
+  require("internal/shared").emitExperimentalWarning("--vfs-load");
 
   const resolvedSource = require("node:path").resolve(source);
   let stats;

@@ -1,5 +1,3 @@
-"use strict";
-
 const {
   validateAbortSignal,
   validateBoolean,
@@ -25,14 +23,6 @@ type Call = PromiseWithResolvers<unknown> & { args?: unknown[] };
 
 const timerClockMs: () => number = $bindgen("Timer.bind.ts", "timerClockMs");
 
-/**
- * Creates a function that invokes `fn` at most `limit` times per `interval`.
- * @param {Function} fn
- * @param {number} limit
- * @param {number} interval
- * @param {ThrottleOptions} [options]
- * @returns {Function}
- */
 function throttle(fn, limit, interval, options: ThrottleOptions = kEmptyObject) {
   validateFunction(fn, "fn");
   validateInteger(limit, "limit", 1);

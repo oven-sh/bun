@@ -1259,7 +1259,6 @@ impl<'s> Program<'s> {
             unknown_symbols: Default::default(),
             functions_marked_in_messages: Default::default(),
             aliases_looked_up: Default::default(),
-            exports_checked_in_messages: Default::default(),
             withheld_until_the_file_ends: Vec::new(),
             files_with_errors: Default::default(),
             nodes_deferred_in_earlier_files: Vec::new(),
@@ -2303,9 +2302,6 @@ pub struct Checker<'p, 's> {
     /// The aliases in the file being checked that were resolved by the lookup of a name that isn't a
     /// reference. `true` if `addDiagnostic` discarded the errors.
     aliases_looked_up: FxHashMap<Sym, bool>,
-    /// The first names of the misplaced exports in the file being checked whose expressions were checked
-    /// while a message was printed. `true` if `addDiagnostic` discarded the errors.
-    exports_checked_in_messages: FxHashMap<ExprId, bool>,
     /// The files in which this task has found an error since its last commit. See `View::hides`.
     files_with_errors: crate::util::FxHashSet<FileId>,
     /// What the task adds to `Program::nodes_deferred_by_later_files` when it commits.

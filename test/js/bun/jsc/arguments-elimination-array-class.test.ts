@@ -1,3 +1,4 @@
+import { numberOfDFGCompiles } from "bun:jsc";
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
 
@@ -72,8 +73,14 @@ const programs: Record<string, [source: string, output: string]> = {
   ],
 };
 
+// Without the DFG tier (a build without the JIT, or BUN_JSC_useJIT=0 in the environment), numberOfDFGCompiles
+// answers 1000000 for each function that ran, and the programs would pass in the interpreter.
+function ranOnce() {}
+ranOnce();
+const hasOptimizingJIT = numberOfDFGCompiles(ranOnce) < 1000000;
+
 for (const [name, [source, output]] of Object.entries(programs)) {
-  test.concurrent(name, async () => {
+  test.skipIf(!hasOptimizingJIT).concurrent(name, async () => {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
@@ -82,6 +89,7 @@ for (const [name, [source, output]] of Object.entries(programs)) {
       ],
       env: {
         ...bunEnv,
+        BUN_JSC_useFTLJIT: "1",
         BUN_JSC_useConcurrentJIT: "0",
         BUN_JSC_thresholdForJITAfterWarmUp: "20",
         BUN_JSC_thresholdForJITSoon: "20",
@@ -91,10 +99,9 @@ for (const [name, [source, output]] of Object.entries(programs)) {
         BUN_JSC_thresholdForFTLOptimizeSoon: "400",
       },
       stdout: "pipe",
-      stderr: "inherit",
+      stderr: "pipe",
     });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toBe(output + "\n");
-    expect(exitCode).toBe(0);
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: output + "\n", stderr: "", exitCode: 0 });
   });
 }

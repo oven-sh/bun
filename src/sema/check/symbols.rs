@@ -568,12 +568,34 @@ impl<'p, 's> Checker<'p, 's> {
             }
             export_symbol => {
                 let symbol = export_symbol.symbol().unwrap_or(alias);
+                // `resolveAlias(alias)` finds it too, for each alias on the way.
+                if symbol != alias
+                    && self.is_import_alias_of_entity(alias)
+                    && self.resolve_alias(alias) == AliasTarget::Unknown
+                    && self.is_cycle_found_in_time(alias.file)
+                {
+                    self.report_circularity_error_of_symbol(owner, alias);
+                }
                 let declaration = (files.value_declaration(symbol))
                     .or_else(|| files.declaration_of_alias_symbol(symbol));
                 if declaration.is_some_and(|(file, _)| self.is_cycle_found_in_time(file)) {
                     self.report_circularity_error_of_symbol(owner, symbol);
                 }
             }
+        }
+    }
+
+    /// True if `alias` is declared by an `import a = b` without `require`.
+    pub(super) fn is_import_alias_of_entity(&self, alias: Sym) -> bool {
+        match self.files().declaration_of_alias_symbol(alias) {
+            // A leaf's HIR is freed after its task.
+            Some((file, Decl::ImportEquals(i)))
+                if self.task.file == Some(file) || !self.files().module(file).is_leaf =>
+            {
+                let target = self.hir(file)[i].target;
+                matches!(target, crate::hir::ImportEqualsTarget::Entity(_))
+            }
+            _ => false,
         }
     }
 

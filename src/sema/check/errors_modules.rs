@@ -653,12 +653,13 @@ impl Checker<'_, '_> {
             // `checkWithStatement` doesn't check the body.
             None => !matches!(decl, Decl::Require(name) if hir.is_in_with(hir[name].pos)),
         };
+        self.close_cycle_of_alias_target(sym);
         // `links.aliasTarget != nil`, `pushTypeResolution`
         if is_checked || self.is_stack_low() || !self.alias_targets_reported.insert(sym) {
             return;
         }
         self.keep_until_checked();
-        self.alias_targets_in_progress.push(sym);
+        self.alias_targets_in_progress.push((sym, self.stack.len()));
         let from = self.reported.len();
         self.get_target_of_alias_declaration(file, sym, decl, statement);
         // `resolveIndirectionAlias`
@@ -674,6 +675,24 @@ impl Checker<'_, '_> {
         // `aliasTarget` is assigned once, whatever happens to the queries in progress.
         if !self.frames.is_empty() {
             self.log_reported_from(from);
+        }
+    }
+
+    /// `pushTypeResolution(alias, TypeSystemPropertyNameAliasTarget)` finds a cycle: something that the target of `alias`
+    /// depends on resolves it.
+    fn close_cycle_of_alias_target(&mut self, alias: Sym) {
+        let start = self.resolution_start;
+        let in_progress = (self.alias_targets_in_progress.iter().rev())
+            .find(|&&(other, height)| other == alias && height >= start);
+        if let Some(&(_, height)) = in_progress {
+            let below = &self.stack[..height.min(self.stack.len())];
+            if let Some(i) = below.iter().rposition(|&q| q == Query::Symbol(alias)) {
+                self.close_cycle(i);
+                if self.mark_cycle_from(i) {
+                    self.note_cycle();
+                    self.task.closed_a_cycle = true;
+                }
+            }
         }
     }
 
@@ -726,6 +745,18 @@ impl Checker<'_, '_> {
         } else if let Decl::ImportEquals(i) = decl
             && let ImportEqualsTarget::Entity(names) = hir[i].target
         {
+            let scope = self.bound(file).import_equals_scope[i.idx()];
+            if !names.is_empty()
+                && scope.is_some()
+                && let Some(first) = (self.files()).resolve_name(
+                    file,
+                    scope,
+                    hir[names.at(0)].text,
+                    SymFlags::NAMESPACE,
+                )
+            {
+                self.close_cycle_of_alias_target(first);
+            }
             // `getTargetOfImportEqualsDeclaration`
             self.get_symbol_of_part_of_right_hand_side_of_import_equals(file, i, names);
             self.aliases_import_alias_of_type_only(file, i, names);
@@ -889,6 +920,14 @@ impl Checker<'_, '_> {
     #[inline(never)]
     pub(super) fn note_alias_looked_up(&mut self, mut alias: Sym) {
         let is_discarded = self.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL;
+        // An alias that's being resolved is circular, and so is each one whose target depends on it.
+        if !self.alias_targets_in_progress.is_empty()
+            && self.task.file == Some(alias.file)
+            && self.is_import_alias_of_entity(alias)
+            && self.files().resolve_alias(alias).is_none()
+        {
+            self.type_of_symbol(alias);
+        }
         while self.task.file == Some(alias.file)
             && self.files().flags(alias).contains(SymFlags::ALIAS)
             && !self.aliases_looked_up.contains_key(&alias)

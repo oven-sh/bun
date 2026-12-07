@@ -2903,7 +2903,8 @@ pub struct Checker<'p, 's> {
     /// Entries of `Log::node_keys`. See the function of the same name.
     withheld_until_the_file_ends: Vec<[u32; 3]>,
     /// The ones for which `resolveAlias` is in progress.
-    alias_targets_in_progress: Vec<Sym>,
+    /// - `.1`: the height of `stack`, for `resolution_start`.
+    alias_targets_in_progress: Vec<(Sym, usize)>,
     /// The file `resolve_aliases_in_reach` was last called for in this visit, its `unresolved_until` and its
     /// `first_marks_of_missing`.
     aliases_of_properties: (FileId, u32, Vec<(Sym, u32)>),

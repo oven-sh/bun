@@ -1677,6 +1677,7 @@ impl Checker<'_, '_> {
         }
         // The target of a global alias is a module. `try_resolve_alias` returns `None` for an alias in progress.
         let before = (self.cycles, self.taints);
+        let marked_before = marked.clone();
         let is_cacheable = marked.is_empty()
             && self.alias_targets_in_progress.is_empty()
             && !self.is_any_alias_target_in_progress();
@@ -1695,9 +1696,30 @@ impl Checker<'_, '_> {
             known.borrow_mut().among_locals.extend(found);
         }
         self.suggestions_among_globals = known;
+        self.resolve_global_aliases_of_script(file, scope, &marked_before);
         self.resolution_start = resolution_start;
         self.reporting_nonexistent.truncate(outer);
         self.resolving_aliases_in_reach.pop();
+    }
+
+    /// The last part of `resolve_aliases_in_reach`, which looks in `globals`: the `import a = b.c` in blocks of a script.
+    fn resolve_global_aliases_of_script(&mut self, file: FileId, scope: ScopeId, marked: &[Sym]) {
+        let files = self.files();
+        if files.module(file).is_module() {
+            return;
+        }
+        let mut aliases: Vec<(Sym, ImportEqualsId)> = self
+            .aliases_of_properties_in_reach(file, scope)
+            .filter(|(alias, _)| {
+                !marked.contains(alias)
+                    && files.globals.get(files.symbol(*alias).name) == Some(alias)
+            })
+            .collect();
+        // `sortSymbols`
+        aliases.sort_by_key(|&(_, i)| i);
+        for (alias, _) in aliases {
+            self.try_resolve_alias_ex(alias, true);
+        }
     }
 
     /// The end of the part of `file` where a name that isn't found can be the first to resolve an alias whose target
@@ -2222,7 +2244,8 @@ impl Checker<'_, '_> {
                     let outer = self.alias_targets_in_progress.len();
                     for &alias in in_progress {
                         if !self.is_misplaced_import_alias_unresolved(file, alias) {
-                            self.alias_targets_in_progress.push(alias);
+                            let height = self.stack.len();
+                            self.alias_targets_in_progress.push((alias, height));
                         }
                     }
                     self.on_failed_to_resolve_symbol(file, location, scope, name, meaning, message);
@@ -3441,7 +3464,10 @@ impl Checker<'_, '_> {
     fn try_resolve_alias_ex(&mut self, candidate: Sym, asks_for_type: bool) -> Option<SymFlags> {
         let files = self.files();
         // `findResolutionCycleStartIndex(symbol, TypeSystemPropertyNameAliasTarget) >= 0`
-        if self.alias_targets_in_progress.contains(&candidate) {
+        let start = self.resolution_start;
+        if (self.alias_targets_in_progress.iter())
+            .any(|&(alias, height)| alias == candidate && height >= start)
+        {
             return None;
         }
         if let Some(i) = self.alias_target_in_progress(candidate) {

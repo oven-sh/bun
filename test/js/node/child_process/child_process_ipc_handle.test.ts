@@ -1334,47 +1334,68 @@ if (cluster.isPrimary) {
     using dir = tempDir("ipc-ux", {
       "parent.js": `
 const { fork } = require('node:child_process');
+const fs = require('node:fs');
 const kind = process.argv[2];
-// The child has none of the pipes of this process, so that they end when this process exits.
-// Windows ends a child together with its parent unless it is detached.
-const child = fork('child.js', { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
-const finish = got => { console.log(JSON.stringify(got)); process.exit(0); };
-child.once('exit', (code, signal) => finish({ childExit: code ?? signal }));
+const child = fork('child.js');
+let finished = false;
+child.once('exit', (code, signal) => {
+  if (!finished) process.send({ childExit: code ?? signal }, () => process.exit(1));
+});
 const server = kind === 'http'
   ? require('node:http').createServer((req, res) => res.end('parent'))
   : require('node:net').createServer(socket => socket.end('parent'));
 server.listen('h.sock', () => {
   child.send('server', server);
-  // close() would remove the path. An exit leaves it, and then only the child listens on it.
-  child.once('message', finish);
+  child.once('message', got => {
+    process.send(got, () => {
+      // Both processes listen on the socket, and close() would remove its path. So this process waits outside its
+      // event loop, where it accepts nothing, until the test has had its answer and ends stdin.
+      fs.readSync(0, Buffer.alloc(1));
+      finished = true;
+      server.close();
+      child.disconnect();
+      process.disconnect();
+    });
+  });
 });
 `,
       "child.js": `
 const net = require('node:net');
-setTimeout(() => process.exit(1), 60_000).unref();
+let received;
 process.on('message', (message, handle) => {
+  received = handle;
   const isServer = handle instanceof net.Server;
-  if (isServer) handle.on('connection', socket => socket.end('child', () => handle.close()));
+  if (isServer) handle.on('connection', socket => socket.end('child'));
   process.send({ handle: isServer });
 });
+process.on('disconnect', () => received?.close());
 `,
     });
+    const reported = Promise.withResolvers<unknown>();
     await using proc = Bun.spawn({
       cmd: [bunExe(), "parent.js", kind],
-      // The child has to outlive the parent.
-      env: { ...bunEnv, BUN_FEATURE_FLAG_NO_ORPHANS: undefined },
+      env: bunEnv,
       cwd: String(dir),
+      stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
+      ipc: message => reported.resolve(message),
     });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout: stdout && JSON.parse(stdout), stderr }).toEqual({ stdout: { handle: true }, stderr: "" });
-    expect(exitCode).toBe(0);
+    const stderrText = proc.stderr.text();
+    const report = await Promise.race([
+      reported.promise,
+      proc.exited.then(async exitCode => ({ exitCode, stderr: await stderrText })),
+    ]);
+    expect(report).toEqual({ handle: true });
     const client = net.connect(join(String(dir), "h.sock")).setEncoding("utf8");
     let data = "";
     client.on("data", chunk => (data += chunk));
     await once(client, "end");
     expect(data).toBe("child");
+    proc.stdin.end();
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), stderrText, proc.exited]);
+    expect({ stdout, stderr }).toEqual({ stdout: "", stderr: "" });
+    expect(exitCode).toBe(0);
   });
 
   // What goes out is a duplicate of the listening socket, so the send needs one more descriptor. Windows makes no

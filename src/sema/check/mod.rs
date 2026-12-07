@@ -2953,7 +2953,7 @@ pub struct Checker<'p, 's> {
         AssignedSignature,
         Option<TypeId>,
     )>,
-    /// The functions whose `this` parameter `type_of_this_parameter` is computing.
+    /// The functions whose `this` parameter `type_of_this_parameter` or `sig_this_parameter` is computing.
     this_parameters_in_progress: smallvec::SmallVec<[(FileId, crate::hir::FnId); 2]>,
     /// The function expressions whose `this` parameter is `any` because nothing says what it is.
     this_parameters_without_context: crate::util::FxHashSet<(FileId, crate::hir::FnId)>,

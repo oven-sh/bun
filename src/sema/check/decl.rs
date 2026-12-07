@@ -5593,15 +5593,16 @@ impl<'p, 's> Checker<'p, 's> {
             crate::bind::FnOwner::Expr(owner) => self.is_context_sensitive(file, owner),
             _ => false,
         };
-        if !takes_one_from_context {
+        // After type argument inference the contextual signature can be the function's own signature, or combine it
+        // with others. `assignContextualParameterTypes` hasn't assigned its `thisParameter` yet.
+        if !takes_one_from_context || self.this_parameters_in_progress.contains(&(file, func)) {
             return None;
         }
-        let contextual = self.assigned_contextual_signature(file, func)?;
-        // The contextual signature can be the function's own signature.
-        if (self.sig_decl(contextual)).is_some_and(|(f, g, _)| (f, g) == (file, func)) {
-            return None;
-        }
-        let (this, declared_by) = self.sig_this_parameter(contextual)?;
+        self.this_parameters_in_progress.push((file, func));
+        let contextual = self.assigned_contextual_signature(file, func);
+        let this = contextual.and_then(|contextual| self.sig_this_parameter(contextual));
+        self.this_parameters_in_progress.pop();
+        let (this, declared_by) = this?;
         Some((self.instantiate(this, mapper), declared_by))
     }
 

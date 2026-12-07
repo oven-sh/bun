@@ -206,7 +206,7 @@ fn is_ipc_channel_key(key: &[u8]) -> bool {
 }
 
 impl Loader {
-    /// Shared "empty-ish" predicate for proxy env vars: an unset/empty value,
+    /// Shared "empty-ish" predicate for proxy and S3 endpoint env vars: an unset/empty value,
     /// or a literal empty-quote pair left over from shell `export FOO=""` /
     /// `export FOO=''`.
     #[inline]
@@ -313,7 +313,7 @@ impl Loader {
                         endpoint = parsed.host_with_path;
                         insecure_http = parsed.is_http;
                     }
-                    None if value.is_empty() => {}
+                    None if Self::is_emptyish(value) => {}
                     None => endpoint_error = Some(s3_endpoint_without_host(name, value)),
                 }
             }

@@ -158,8 +158,8 @@ pub struct S3Credentials {
     pub insecure_http: bool,
     /// indicates if the endpoint is a virtual hosted style bucket
     pub virtual_hosted_style: bool,
-    /// The environment gave an endpoint without a host. Read only while `endpoint` is empty.
-    pub endpoint_has_no_host: bool,
+    /// The environment gave an endpoint without a host. Read it through `endpoint_is_refused`.
+    endpoint_has_no_host: bool,
 }
 
 // `S3Credentials` owns its bytes via
@@ -230,6 +230,11 @@ impl S3Credentials {
             virtual_hosted_style: false,
             endpoint_has_no_host,
         }
+    }
+
+    /// The environment gave an endpoint without a host and no `endpoint` option replaced it, so nothing can be signed.
+    pub fn endpoint_is_refused(&self) -> bool {
+        self.endpoint.is_empty() && self.endpoint_has_no_host
     }
 
     pub fn estimated_size(&self) -> usize {
@@ -377,7 +382,7 @@ impl S3Credentials {
                 // only the host part is needed here
                 break 'brk_host Box::<[u8]>::from(host);
             } else {
-                if self.endpoint_has_no_host {
+                if self.endpoint_is_refused() {
                     return Err(SignError::EndpointHasNoHost);
                 }
                 if !is_valid_host_component(region) {

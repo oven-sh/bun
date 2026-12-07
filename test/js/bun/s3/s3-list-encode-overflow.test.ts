@@ -221,7 +221,6 @@ describe("S3_ENDPOINT and AWS_ENDPOINT", () => {
     ["/127.0.0.1:9000", quoted("/127.0.0.1:9000")],
     ["<your-endpoint>", quoted("<your-endpoint>")],
     // What `docker run --env-file` passes for a quoted line.
-    ['""', quoted('""')],
     ['"http://127.0.0.1:9000"', quoted('"http://127.0.0.1:9000"')],
     ["'http://127.0.0.1:9000'", quoted("'http://127.0.0.1:9000'")],
     ["   ", quoted("   ")],
@@ -296,8 +295,11 @@ describe("S3_ENDPOINT and AWS_ENDPOINT", () => {
       { S3_ENDPOINT: "http://127.0.0.1:1", AWS_ENDPOINT: "http://" },
       "http://127.0.0.1:1/bucket/key.txt",
     ],
-    // Only the empty string is "no endpoint". It still hides AWS_ENDPOINT.
+    // An empty value is "no endpoint". It still hides AWS_ENDPOINT.
     ["an empty S3_ENDPOINT is AWS", { S3_ENDPOINT: "", AWS_ENDPOINT: "http://127.0.0.1:1" }, aws],
+    // A pair of quotes is what `docker run --env-file` passes for a quoted empty value.
+    ['S3_ENDPOINT="" is empty', { S3_ENDPOINT: '""', AWS_ENDPOINT: "http://127.0.0.1:1" }, aws],
+    ["AWS_ENDPOINT='' is empty", { AWS_ENDPOINT: "''" }, aws],
     ["no endpoint is AWS", {}, aws],
     // A port is enough to be read as an endpoint. It was never read as AWS.
     ["a port without a host name is still an endpoint", { S3_ENDPOINT: "http://:9000" }, "http://:9000/bucket/key.txt"],
@@ -381,6 +383,8 @@ describe("S3_ENDPOINT and AWS_ENDPOINT", () => {
           writer.write("data");
           await writer.end();
         }),
+        // Not awaited: writer() itself throws. A writer that fails later can end with no error.
+        "writer()": await attempt(() => void file.writer().end()),
         "delete": await attempt(() => file.delete()),
         "list": await attempt(() => Bun.s3.list()),
         "Bun.file": await attempt(() => Bun.file("s3://bucket/key.txt").text()),
@@ -398,6 +402,7 @@ describe("S3_ENDPOINT and AWS_ENDPOINT", () => {
           }),
         ),
       }));`;
+    const endpoint = refused("S3_ENDPOINT", quoted("http://"));
     // A response can go to another machine, so its body does not show the variable.
     const outcomes = (error: string, status: string, body: string) => ({
       "text": error,
@@ -405,7 +410,9 @@ describe("S3_ENDPOINT and AWS_ENDPOINT", () => {
       "exists": error,
       "stat": error,
       "write": error,
-      "writer": error,
+      // writer() looks at the endpoint before anything looks at the keys.
+      "writer": endpoint,
+      "writer()": endpoint,
       "delete": error,
       "list": error,
       "Bun.file": error,
@@ -416,11 +423,7 @@ describe("S3_ENDPOINT and AWS_ENDPOINT", () => {
     const missing = "Missing S3 credentials. 'accessKeyId', 'secretAccessKey', 'bucket', and 'endpoint' are required";
 
     it.each([
-      [
-        "with keys",
-        {},
-        outcomes(refused("S3_ENDPOINT", quoted("http://")), "ERR_S3_INVALID_ENDPOINT", "Invalid S3 endpoint"),
-      ],
+      ["with keys", {}, outcomes(endpoint, "ERR_S3_INVALID_ENDPOINT", "Invalid S3 endpoint")],
       [
         "without keys",
         {

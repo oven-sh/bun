@@ -396,6 +396,13 @@ pub(crate) fn writable_stream(
     request_payer: bool,
 ) -> JsResult<JSValue> {
     bun_removable_features::removable_definition!(S3Client, writable_stream);
+    if credentials.endpoint_is_refused() {
+        // A writer loses a failure that comes while nothing waits for it, so this one is thrown now.
+        return Err(throw_sign_error(
+            bun_s3_signing::Error::EndpointHasNoHost,
+            cx.global(),
+        ));
+    }
     let target = Target {
         credentials,
         path: path.into(),

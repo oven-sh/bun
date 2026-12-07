@@ -241,7 +241,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     pub(crate) has_top_level_return: bool,
     pub(crate) latest_return_had_semicolon: bool,
     pub(crate) has_import_meta: bool,
-    pub(crate) has_runtime_specifier: bool,
+    /// See `Ast::observes_its_file`. `has_import_meta` counts too.
+    pub(crate) observes_its_file: bool,
     pub(crate) has_es_module_syntax: bool,
     pub(crate) top_level_await_keyword: bun_ast::Range,
     pub(crate) fn_or_arrow_data_parse: FnOrArrowDataParse,
@@ -871,7 +872,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         if !self.options.bundle {
             return Ok(());
         }
-        self.has_runtime_specifier = true;
+        self.observes_its_file = true;
         if matches!(
             self.options.allow_unresolved,
             crate::parser::options::AllowUnresolved::All
@@ -5787,6 +5788,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         if self.options.lower_import_meta_main_for_node_js {
             self.record_usage_of_runtime_require();
         }
+        self.observes_its_file = true;
         Expr {
             loc,
             data: js_ast::ExprData::EImportMetaMain(E::ImportMetaMain { inverted }),
@@ -9003,8 +9005,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             top_level_await_keyword: self.top_level_await_keyword,
             commonjs_named_exports: core::mem::take(&mut self.commonjs_named_exports),
             has_commonjs_export_names: self.has_commonjs_export_names,
-            has_import_meta: self.has_import_meta,
-            has_runtime_specifier: self.has_runtime_specifier,
+            observes_its_file: self.options.bundle
+                && (self.observes_its_file || self.has_import_meta),
 
             hashbang: hashbang.into(),
             export_default_alias_of_import: self.export_default_alias_of_import,
@@ -9285,7 +9287,7 @@ impl<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, 'log, TYPESC
             has_top_level_return: false,
             latest_return_had_semicolon: false,
             has_import_meta: false,
-            has_runtime_specifier: false,
+            observes_its_file: false,
             has_es_module_syntax: false,
             top_level_await_keyword: bun_ast::Range::NONE,
             fn_or_arrow_data_parse,

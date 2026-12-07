@@ -129,12 +129,11 @@ bitflags::bitflags! {
         const FORCE_CJS_TO_ESM = 1 << 4;
         const HAS_LAZY_EXPORT = 1 << 5;
         const COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED = 1 << 6;
-        const HAS_IMPORT_META = 1 << 8;
+        /// See `Ast::observes_its_file`.
+        const OBSERVES_ITS_FILE = 1 << 8;
         /// See `Ast::commonjs_lifted_to_esm`.
         const COMMONJS_LIFTED_TO_ESM = 1 << 9;
-        /// See `Ast::has_runtime_specifier`.
-        const HAS_RUNTIME_SPECIFIER = 1 << 10;
-        // _padding: u5 fills the rest
+        // _padding: u6 fills the rest
     }
 }
 
@@ -200,8 +199,7 @@ impl<'arena> BundledAst<'arena> {
             Flags::COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED,
             ast.commonjs_module_exports_assigned_deoptimized,
         );
-        flags.set(Flags::HAS_IMPORT_META, ast.has_import_meta);
-        flags.set(Flags::HAS_RUNTIME_SPECIFIER, ast.has_runtime_specifier);
+        flags.set(Flags::OBSERVES_ITS_FILE, ast.observes_its_file);
 
         Self {
             approximate_newline_count: ast.approximate_newline_count as u32,

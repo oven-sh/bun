@@ -946,9 +946,10 @@ pub(crate) fn for_each_edge(
                 if is_live
                     && is_statement
                     && !record.path.is_disabled
-                    && !record
-                        .flags
-                        .contains(ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS)
+                    && !record.flags.intersects(
+                        ImportRecordFlags::IS_UNUSED
+                            | ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS,
+                    )
                 {
                     each(part_index, true, Edge::External);
                 }

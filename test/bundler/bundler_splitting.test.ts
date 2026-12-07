@@ -842,10 +842,37 @@ describe("bundler", () => {
       { entryPoints: ["/index.js", "/admin.js"] },
     ],
     ["WithMinChunkSize", {}, "index app\nsettings app", `"index"`, { minChunkSize: 1024 * 1024 }],
-    // The chunk of an entry point with exports keeps its file. setup.js can leave it.
+    // The package drops its import of b.js, which nothing uses. No module loads there.
     [
-      "EntryHasExports",
-      { "/index.js": setupBeforeShared["/index.js"] + `export const x = 1;` },
+      "ImportsFromBarrelBehindSharedCode",
+      {
+        "/index.js": `import "./early.js";\n` + setupBeforeShared["/index.js"],
+        "/early.js": `console.log("early");`,
+        "/setup.js": `import { a } from "barrel"; globalThis.APP = { name: a };`,
+        "/settings.js": `import "./early.js";\n` + setupBeforeShared["/settings.js"],
+        "/node_modules/barrel/package.json": `{ "name": "barrel", "sideEffects": false }`,
+        "/node_modules/barrel/index.js": `export { a } from "./a.js"; export { b } from "./b.js";`,
+        "/node_modules/barrel/a.js": `export const a = "app";`,
+        "/node_modules/barrel/b.js": `export const b = "b";`,
+      },
+      "early\nindex app\nsettings app",
+      `"index"`,
+      {},
+    ],
+    // The only import of setup.js ahead of store.js is in a file that tree shaking drops.
+    [
+      "ImportedAheadOfSharedCodeByDroppedFile",
+      {
+        "/index.js": /* js */ `
+          import "pure/x.js";
+          import { Store } from "./store.js";
+          import "./setup.js";
+          console.log("index", new Store().name);
+          import("./settings.js");
+        `,
+        "/node_modules/pure/package.json": `{ "name": "pure", "sideEffects": false }`,
+        "/node_modules/pure/x.js": `import "../../setup.js"; export const unused = 1;`,
+      },
       "index app\nsettings app",
       `"index"`,
       {},
@@ -857,22 +884,6 @@ describe("bundler", () => {
       "shared\nindex app\nsettings app",
       undefined,
       {},
-    ],
-    // A browser build moves index.js when no `import()` in it runs at load (`HasImportCallAtLoadInBrowserBuild`).
-    [
-      "FollowsCommonJSPackageInBrowserBuild",
-      {
-        ...sharedPackage,
-        "/index.js":
-          `import "shared";\n` +
-          setupBeforeShared["/index.js"].replace(
-            `import("./settings.js");`,
-            `const load = () => import("./settings.js"); load();`,
-          ),
-      },
-      "shared\nindex app\nsettings app",
-      undefined,
-      { target: "browser" },
     ],
     [
       "IsCommonJS",
@@ -930,36 +941,6 @@ describe("bundler", () => {
       run: { file: "/out/index.js", stdout },
     });
   }
-  // setup.js leaves the chunk of index.js. index.js exports the binding of setup.js from the chunk that holds it now.
-  itBundled("splitting/EntryWithExportsKeepsSignatureWhenSetupImportMoves", {
-    files: {
-      ...setupBeforeShared,
-      "/index.js": /* js */ `
-        import "./setup.js";
-        import { Store } from "./store.js";
-        console.log("index", new Store().name);
-        export { appName } from "./setup.js";
-        export const settings = import("./settings.js");
-      `,
-      "/setup.js": `globalThis.APP = { name: "app" }; export const appName = globalThis.APP.name;`,
-      "/run.js": /* js */ `
-        const m = await import("./out/index.js");
-        await m.settings;
-        console.log(Object.keys(m).sort().join(), m.appName);
-      `,
-    },
-    entryPoints: ["/index.js"],
-    splitting: true,
-    target: "bun",
-    outdir: "/out",
-    format: "esm",
-    onAfterBundle(api) {
-      noChunkImportsIndex(api);
-      expect(outputsWith(api, `"index"`)).toEqual(["index.js"]);
-      expect(outputsWith(api, "globalThis.APP = ")).toEqual([chunkContaining(api, "class Store")]);
-    },
-    run: { file: "/run.js", stdout: "index app\nsettings app\nappName,settings app" },
-  });
   itBundled("splitting/EntrySetupImportsRunInOrderBeforeSharedCode", {
     files: {
       ...setupBeforeShared,
@@ -1300,10 +1281,26 @@ describe("bundler", () => {
       },
       {},
     ],
-    // index.js has exports, so its chunk holds it. It cannot go along with setup.js, which has to follow the package.
+    ["EntryHasExports", { "/index.js": setupBeforeShared["/index.js"] + `export const x = 1;` }, {}],
+    // index.js would go along with setup.js, which has to follow the package. In the other chunk it is not the main module.
     [
-      "EntryWithExportsFollowsCommonJSPackage",
-      { ...sharedPackage, "/index.js": `import "shared";\n` + setupBeforeShared["/index.js"] + `export const x = 1;` },
+      "EntryAsksIfItIsMain",
+      {
+        ...sharedPackage,
+        "/index.js":
+          `import "shared";\n` + setupBeforeShared["/index.js"] + `if (require.main === module) console.log("main");`,
+      },
+      {},
+    ],
+    [
+      "EntryAsksIfItIsNotMain",
+      {
+        ...sharedPackage,
+        "/index.js":
+          `import "shared";\n` +
+          setupBeforeShared["/index.js"] +
+          `if (require.main !== module) console.log("not main");`,
+      },
       {},
     ],
     // The chunk of an `import()` target imports the shared chunk. While a file there awaits that target, neither finishes.
@@ -1315,11 +1312,17 @@ describe("bundler", () => {
     ],
     // `__chunks()` is in index.js. An `import()` that runs ahead of it gets no `modulepreload` links.
     [
-      "HasImportCallAtLoadInBrowserBuild",
+      "HasImportCallInBrowserBuild",
       {
-        "/setup.js": `globalThis.APP = { name: "app" }; globalThis.tools = import("./tools.js");`,
+        "/setup.js": `globalThis.APP = { name: "app" }; const load = () => import("./tools.js"); globalThis.tools = load();`,
         "/tools.js": `console.log("tools");`,
       },
+      { target: "browser" },
+    ],
+    // index.js has an `import()` too, so it cannot go along with setup.js, which has to follow the package.
+    [
+      "FollowsCommonJSPackageInBrowserBuild",
+      { ...sharedPackage, "/index.js": `import "shared";\n` + setupBeforeShared["/index.js"] },
       { target: "browser" },
     ],
   ] as const) {
@@ -1409,6 +1412,157 @@ describe("bundler", () => {
       noChunkImports(api, "entry");
     },
     run: { file: "/out/entry.js", stdout: "a1,b,setup,a2" },
+  });
+  // Without a file to move, the chunks of an entry point with a top-level await stay as they are.
+  itBundled("splitting/AwaitingEntryKeepsSharedChunksApartWhenNoFileMoves", {
+    files: {
+      "/entry.js": /* js */ `
+        import { a } from "./a.js";
+        import { b } from "./b.js";
+        await import("./lazy-a.js");
+        await import("./lazy-b.js");
+        console.log("entry", a, b);
+      `,
+      "/a.js": `console.log("a"); export const a = "a";`,
+      "/b.js": `console.log("b"); export const b = "b";`,
+      "/lazy-a.js": `import { a } from "./a.js"; console.log(a + "!");`,
+      "/lazy-b.js": `import { b } from "./b.js"; console.log(b + "!");`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    onAfterBundle(api) {
+      expect(jsOutputs(api)).toEqual(["entry.js", "entry.js", "entry.js", "lazy-a.js", "lazy-b.js"]);
+    },
+    run: { file: "/out/entry.js", stdout: "a\nb\na!\nb!\nentry a b" },
+  });
+  // A page loads app.ts, which has the top-level await. setup.ts moves out of the chunk of the page.
+  itBundled("splitting/AwaitingScriptOfPageSetupImportRunsBeforeSharedCode", {
+    files: {
+      ...awaitingEntry,
+      "/index.html": `<!DOCTYPE html><html><head><script type="module" src="./entry.ts"></script></head><body></body></html>`,
+    },
+    entryPoints: ["/index.html"],
+    splitting: true,
+    outdir: "/out",
+    onAfterBundle(api) {
+      const html = api.readFile("/out/index.html");
+      const script = html.match(/<script type="module" crossorigin src="\.\/([^"]+)">/)![1];
+      const preloaded = [...html.matchAll(/<link rel="modulepreload" crossorigin href="\.\/([^"]+)">/g)].map(m => m[1]);
+      const shared = chunkContaining(api, ".config.message");
+      expect(jsFilesIn(api)).toHaveLength(3);
+      expect(shared).not.toBe(script);
+      expect(preloaded).toEqual([shared]);
+      expect(outputsWith(api, "globalThis.config = ")).toEqual([shared]);
+      api.writeFile("/out/run.js", `await import("./${script}");`);
+    },
+    run: [
+      { file: "/out/run.js", args: ["plain"], stdout: "ready" },
+      { file: "/out/run.js", stdout: "ready" },
+    ],
+  });
+  // entry.ts itself starts the CommonJS package, where it imports it, and entry.ts cannot leave its chunk.
+  itBundled("splitting/AwaitingEntrySetupPackageRunsBeforeSharedCode", {
+    todo: true,
+    files: {
+      ...awaitingEntry,
+      "/entry.ts": awaitingEntry["/entry.ts"].replace("./setup.ts", "setup"),
+      "/node_modules/setup/index.js": `globalThis.config = { message: "ready" }; module.exports = {};`,
+    },
+    entryPoints: ["/entry.ts"],
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    run: { file: "/out/entry.js", args: ["plain"], stdout: "ready" },
+  });
+  // Node loads the imports of a chunk before the chunks that it imports run, and Bun loads an import where it is.
+  itBundled("splitting/AwaitingEntryExternalSetupPackageRunsBeforeSharedCode", {
+    todo: true,
+    files: { ...awaitingEntry, "/entry.ts": awaitingEntry["/entry.ts"].replace("./setup.ts", "setup") },
+    runtimeFiles: { "/out/node_modules/setup/index.js": `globalThis.config = { message: "ready" };` },
+    entryPoints: ["/entry.ts"],
+    external: ["setup"],
+    splitting: true,
+    target: "node",
+    outdir: "/out",
+    format: "esm",
+    run: { file: "/out/entry.js", args: ["plain"], stdout: "ready", runtime: "node" },
+  });
+  // The package loads a builtin module with `require()`, so the runtime stays in index.js, and so does the file that starts the package.
+  itBundled("splitting/EntrySetupPackageThatRequiresBuiltinRunsBeforeSharedCode", {
+    todo: true,
+    files: {
+      ...setupBeforeShared,
+      "/index.js": setupBeforeShared["/index.js"].replace("./setup.js", "setup"),
+      "/node_modules/setup/index.js": `const { sep } = require("node:path"); globalThis.APP = { name: "app" + sep.length };`,
+    },
+    entryPoints: ["/index.js"],
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    run: { file: "/out/index.js", stdout: "index app1\nsettings app1" },
+  });
+  // Past 127 chunks, the sets that this pass keeps per chunk are on the heap.
+  itBundled("splitting/ManyImportCallTargets", {
+    files: {
+      "/entry.js":
+        Array.from({ length: 130 }, (_, i) => `import("./p${i}.js");`).join("\n") + `\nconsole.log("entry");`,
+      ...Object.fromEntries(
+        Array.from({ length: 130 }, (_, i) => [
+          `/p${i}.js`,
+          i < 128
+            ? `globalThis.count = (globalThis.count ?? 0) + 1;`
+            : `import { s } from "./s.js"; console.log(s, ${i});`,
+        ]),
+      ),
+      "/s.js": `export const s = "shared";`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    onAfterBundle(api) {
+      expect(jsFilesIn(api)).toHaveLength(132);
+    },
+    run: { file: "/out/entry.js", stdout: "entry\nshared 128\nshared 129" },
+  });
+  // setup.js moves into the chunk of store.js, which the walk of index.js lays out. That walk does not reach a.js and
+  // b.js, which import each other, so --min-chunk-size leaves them in a chunk that the walk of settings.js lays out.
+  itBundled("splitting/MinChunkSizeKeepsImportCycleOutOfChunkWithEntrySetupImport", {
+    files: {
+      ...setupBeforeShared,
+      "/index.js": /* js */ `
+        import "./setup.js";
+        import { Store } from "./store.js";
+        console.log("index", new Store().name);
+        import("./settings.js").then(() => import("./other.js"));
+      `,
+      // Padded, so that index.js can afford the fold.
+      "/store.js": setupBeforeShared["/store.js"] + `// ${Buffer.alloc(32 * 1024, "padding ").toString()}`,
+      "/settings.js": /* js */ `
+        import { Store } from "./store.js";
+        import { a } from "./a.js";
+        console.log("settings", new Store().name, JSON.stringify(a));
+      `,
+      "/other.js": `import { a } from "./a.js"; console.log("other", JSON.stringify(a));`,
+      "/a.js": `import { b } from "./b.js"; export const a = [b];`,
+      "/b.js": `import { a } from "./a.js"; export const b = 1; export const getA = () => a;`,
+    },
+    entryPoints: ["/index.js"],
+    splitting: true,
+    minChunkSize: 1024 * 1024,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    onAfterBundle(api) {
+      expect(outputsWith(api, "globalThis.APP = ")).toEqual([chunkContaining(api, "class Store")]);
+    },
+    run: { file: "/out/index.js", stdout: "index app\nsettings app [1]\nother [1]" },
   });
   // boot.js awaits cfg.js, whose chunk imports the chunk of shared.js. In that chunk, boot.js would wait on itself.
   itBundled("splitting/EntrySetupImportThatAwaitsImportCallStaysInEntryFile", {
@@ -5175,6 +5329,11 @@ describe("bundler", () => {
     // entry.ts imports files of its own ahead of what it shares with f0.ts. Folding moves them into the shared chunk.
     [534, true, ""],
     [2012, true, ""],
+    // entry.ts has a top-level await. With its `import()` targets counted as loaded after it for every chunk, and not
+    // only for the chunks that load with entry.ts alone, folding makes these worse.
+    [18, false, ""],
+    [2139, false, ""],
+    [2699, false, ""],
   ] as const) {
     test.todoIf(!!todo).concurrent(`splitting/FoldingNeverMakesABundleWorse: graph ${seed}`, async () => {
       expect(await checkGraph(bunExe(), seed)).toEqual({ seed, status: "ok", folded, problems: [] });

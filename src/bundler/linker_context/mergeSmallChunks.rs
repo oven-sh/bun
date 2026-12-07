@@ -168,6 +168,11 @@ struct Group {
     wants_inits: bool,
     /// Neither merged nor merged into.
     pinned: bool,
+    /// How many files it holds (plus those folded in).
+    files: u32,
+    /// Rule 1 moved files of an entry point's own chunk here. The entry point's walk lays such a chunk out
+    /// (`find_safe_walks`), and it does not reach a file that rule 2 folds in.
+    holds_moved_files: bool,
     /// See `entries_loaded_mid_evaluation`.
     loads_mid_evaluation: Option<AutoBitSet>,
     /// Every live part of every file is side-effect free.
@@ -216,6 +221,8 @@ impl Group {
             recheck: false,
             wants_inits: false,
             pinned,
+            files: 0,
+            holds_moved_files: false,
             loads_mid_evaluation: None,
             pure: true,
             deps: Vec::new(),
@@ -251,6 +258,8 @@ fn fold(groups: &mut [Group], from: usize, into: usize) {
         (&mut b[0], &mut a[into])
     };
     target.size += source.size;
+    target.files += source.files;
+    target.holds_moved_files |= source.holds_moved_files;
     target.pure &= source.pure;
     target.loaded.set_union(&source.loaded);
     for (t, s) in [
@@ -759,8 +768,7 @@ impl EntryFilesAheadOfParent {
     /// The chunk that holds the file decides what it evaluates to.
     fn can_tell_its_chunk(this: &LinkerContext, file: u32) -> bool {
         use crate::bundled_ast::Flags;
-        this.graph.ast.items_flags()[file as usize]
-            .intersects(Flags::HAS_IMPORT_META | Flags::HAS_RUNTIME_SPECIFIER)
+        this.graph.ast.items_flags()[file as usize].contains(Flags::OBSERVES_ITS_FILE)
             || this.graph.ast.items_module_scope()[file as usize].contains_direct_eval
             || this.graph.ast.items_import_records()[file as usize]
                 .iter()
@@ -828,7 +836,6 @@ impl EntryFilesAheadOfParent {
             ..
         } = self;
         let flags = this.graph.meta.items_flags();
-        let parts = this.graph.ast.items_parts();
         let entry_bits = this.graph.files.items_entry_bits();
         let css = &this.parse_graph().css_asts;
         // Of a file that holds the path of an asset, which is printed from the directory of its chunk. It runs nothing.
@@ -836,10 +843,25 @@ impl EntryFilesAheadOfParent {
             .parse_graph()
             .input_files
             .items_unique_key_for_additional_file();
-        // An `import()` that runs while the parent chunk loads gets no `modulepreload` links: `__chunks()` is in the entry point's chunk.
+        // An `import()` that runs while the parent chunk loads gets no `modulepreload` links: `__chunks()` is in the
+        // entry point's chunk. Whether a call runs that early is not known, so a file with an `import()` stays.
         let module_preload = this.module_preload();
         let is_live = |file: u32| this.graph.files_live.is_set(file as usize);
         let is_wrapped = |file: u32| flags[file as usize].wrap != WrapKind::None;
+        // A chunk prints the file.
+        let places = |file: u32| {
+            file != runtime
+                && is_live(file)
+                && css[file as usize].is_none()
+                && asset_keys[file as usize].is_empty()
+        };
+        // A file of another chunk that runs something where it is imported. An unwrapped file that tree shaking may
+        // drop can still read what another file wrote: `typeof X`.
+        let evaluates_outside_own = |file: u32| {
+            places(file)
+                && !is_own(file)
+                && !(is_wrapped(file) && this.loading_file_has_no_side_effects(file))
+        };
 
         // `ran[..ahead_of_parent]` ran ahead of a file of the parent.
         let mut ahead_of_parent = 0;
@@ -857,33 +879,29 @@ impl EntryFilesAheadOfParent {
                         continue;
                     }
                     entered.set(file as usize);
+                    if evaluates_outside_own(file)
+                        && !is_in_parent(file)
+                        && entry_bits[file as usize].is_set(entry_id)
+                    {
+                        // A third chunk has one place among the imports of the entry point, which depends on what the parent chunk holds.
+                        return None;
+                    }
                     stack.push(Frame::Leave(file));
                     let mark = stack.len();
                     let is_own_file = is_own(file);
-                    for_each_edge(
-                        this,
-                        file,
-                        is_live(file),
-                        |part_index, _, edge| match edge {
-                            Edge::Import(other) => {
-                                stack.push(Frame::Enter(other));
-                                if is_own_file && !is_wrapped(file) && is_wrapped(other) {
-                                    stack.push(Frame::Start(file));
-                                }
+                    for_each_edge(this, file, is_live(file), |_, _, edge| match edge {
+                        Edge::Import(other) => {
+                            stack.push(Frame::Enter(other));
+                            if is_own_file && !is_wrapped(file) && is_wrapped(other) {
+                                stack.push(Frame::Start(file));
                             }
-                            Edge::External if is_own_file => stack.push(Frame::External(file)),
-                            Edge::LoadLater(_)
-                                if module_preload
-                                    && is_own_file
-                                    && !part_has_no_side_effects(
-                                        &parts[file as usize].as_slice()[part_index as usize],
-                                    ) =>
-                            {
-                                stays.set(file as usize);
-                            }
-                            _ => {}
-                        },
-                    );
+                        }
+                        Edge::External if is_own_file => stack.push(Frame::External(file)),
+                        Edge::LoadLater(_) if module_preload && is_own_file => {
+                            stays.set(file as usize);
+                        }
+                        _ => {}
+                    });
                     stack[mark..].reverse();
                     continue;
                 }
@@ -899,24 +917,13 @@ impl EntryFilesAheadOfParent {
                 }
                 Frame::Leave(file) => file,
             };
-            if file == runtime
-                || !is_live(file)
-                || css[file as usize].is_some()
-                || !asset_keys[file as usize].is_empty()
-            {
+            if !places(file) {
                 continue;
             }
             if !is_own(file) {
-                // An unwrapped file that tree shaking may drop can still read what another file wrote: `typeof X`.
-                if is_wrapped(file) && this.loading_file_has_no_side_effects(file) {
-                    continue;
-                }
-                if is_in_parent(file) {
+                if evaluates_outside_own(file) && is_in_parent(file) {
                     parent_can_have_run = true;
                     ahead_of_parent = ran.len();
-                } else if entry_bits[file as usize].is_set(entry_id) {
-                    // A third chunk has one place among the imports of the entry point, which depends on what the parent chunk holds.
-                    return None;
                 }
                 continue;
             }
@@ -1125,23 +1132,22 @@ pub(crate) fn merge_small_chunks(
     // entry point has exports: absorbing one adds the bindings other chunks
     // need to its module namespace (Rollup's `preserveEntrySignatures:
     // "exports-only"`). Chunks loaded together with it still fold into each
-    // other. `--compile` leaves the chunks of user entry points alone too.
-    // Such a chunk keeps the entry point's file. A file that the entry point
-    // imports can leave it (`EntryFilesAheadOfParent`): that adds no binding.
+    // other. `--compile` leaves the chunks of user entry points alone too:
+    // such a chunk keeps the entry point's file, and a file that the entry
+    // point imports can leave it (`EntryFilesAheadOfParent`).
     let export_aliases = this.graph.meta.items_sorted_and_filtered_export_aliases();
     let loaders = this.parse_graph().input_files.items_loader();
     // The host can load such a file as `entry.js?v=1`; an `import "./entry.js"` in a chunk would then run it a second time.
     let host_names_url = |source_index: usize| {
         !this.options.entry_naming_has_hash && loaders[source_index] != Loader::Html
     };
-    let keeps_its_file = |entry_id: usize| {
-        (!is_dynamic_entry(entry_id) && this.options.compile_mode.is_executable())
-            || !export_aliases[entry_source_indices[entry_id] as usize].is_empty()
-    };
+    let keeps_its_file =
+        |entry_id: usize| !is_dynamic_entry(entry_id) && this.options.compile_mode.is_executable();
     let keeps_its_files = |entry_id: usize| {
         let source_index = entry_source_indices[entry_id] as usize;
         flags[source_index].wrap == WrapKind::Cjs
             || flags[source_index].needs_synthetic_default_export
+            || !export_aliases[source_index].is_empty()
     };
     // A user entry point with a top-level await is still evaluating when an `import()` that it awaits links: a chunk
     // that imported its chunk would wait on it forever.
@@ -1388,6 +1394,7 @@ pub(crate) fn merge_small_chunks(
             }
         };
         group.size += size;
+        group.files += 1;
         group.pure &= pure;
         if group.target != Some(target) {
             group.target = None;
@@ -1495,9 +1502,14 @@ pub(crate) fn merge_small_chunks(
     // awaits in its own chunk alone, once its `import()` targets count as
     // loaded after it (`started`). Such a class folds only when that lets a
     // file of the entry point's chunk move (`EntryFilesAheadOfParent`); its
-    // groups then leave the classes above. Otherwise nothing changes.
+    // groups then leave the classes above. Otherwise nothing changes: a fold
+    // of this rule can put a group behind a chunk of another class that ran
+    // between the two (graph 496 of `FoldingNeverMakesABundleWorse`). Once
+    // the rule checks for that, such a class can always fold.
     let mut started_classes: Vec<(AutoBitSet, Vec<usize>)> = Vec::new();
     if let Some(started) = &started {
+        // Per entry point: 1 + the index of its class in `started_classes`.
+        let class_of_entry: &mut [u32] = temp.alloc_slice_fill_copy(entry_points_len, 0u32);
         for (group_index, group) in groups.values().iter().enumerate() {
             if !group.bits.has_intersection(&awaits_in_own_chunk) {
                 continue;
@@ -1506,25 +1518,23 @@ pub(crate) fn merge_small_chunks(
             let awaits_in_own_chunk_alone = |entry_id: usize| {
                 awaits_in_own_chunk.is_set(entry_id) && !awaits_elsewhere.is_set(entry_id)
             };
-            if class.count() != 1
-                || !awaits_in_own_chunk_alone(class.find_first_set().expect("one bit set"))
-            {
+            if class.count() != 1 {
                 continue;
             }
-            match started_classes
-                .iter_mut()
-                .find(|(other, _)| other.eql(&class))
-            {
-                Some((_, members)) => members.push(group_index),
-                None => started_classes.push((class, vec![group_index])),
+            let entry_id = class.find_first_set().expect("one bit set");
+            if !awaits_in_own_chunk_alone(entry_id) {
+                continue;
             }
+            if class_of_entry[entry_id] == 0 {
+                started_classes.push((class, Vec::new()));
+                class_of_entry[entry_id] = started_classes.len() as u32;
+            }
+            started_classes[class_of_entry[entry_id] as usize - 1]
+                .1
+                .push(group_index);
         }
     }
-    let mut in_started_class = AutoBitSet::init_empty(if started_classes.is_empty() {
-        0
-    } else {
-        groups.count()
-    })?;
+    let mut in_started_class = AutoBitSet::init_empty(groups.count())?;
     let mut folded_same = 0usize;
     let mut moved_out_of_entry_chunk: Vec<u32> = Vec::new();
     let mut ahead_of_parent: Option<EntryFilesAheadOfParent> = None;
@@ -1566,7 +1576,12 @@ pub(crate) fn merge_small_chunks(
                 .bits
                 .find_first_set()
                 .expect("one bit set");
-            if !keeps_its_files(entry_id) && groups.values()[own].target == Some(target_platform) {
+            // With the entry point's file alone in its chunk, and bound to it, no file can move.
+            let has_files_to_move = groups.values()[own].files > 1 || !keeps_its_file(entry_id);
+            if !keeps_its_files(entry_id)
+                && has_files_to_move
+                && groups.values()[own].target == Some(target_platform)
+            {
                 let mut joins_parent = AutoBitSet::init_empty(groups.count())?;
                 for member in unpinned {
                     if groups.values()[member].target == Some(target_platform) {
@@ -1589,6 +1604,8 @@ pub(crate) fn merge_small_chunks(
                     let deps = groups.values()[own].deps.clone();
                     let parent = &mut groups.values_mut()[target_index];
                     parent.pure = false;
+                    parent.holds_moved_files = true;
+                    parent.files += moved.len() as u32;
                     merge_sorted(&mut parent.deps, &deps);
                     parent.deps.retain(|&dep| dep != target_index);
                 }
@@ -1852,6 +1869,9 @@ pub(crate) fn merge_small_chunks(
                 if target == candidate
                     || t.merged_into.is_some()
                     || t.pinned
+                    // Only two files or more can import each other, and only the walk of another entry point
+                    // lays out such files in an order that works.
+                    || (t.holds_moved_files && c.files > 1)
                     || t.target != c.target
                     || !c.loaded.subset_of(&t.loaded)
                     || t.loads_entry_of(&c.loaded)

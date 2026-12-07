@@ -1844,7 +1844,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             }
             return;
         }
-        p.has_runtime_specifier |= p.options.bundle;
+        p.observes_its_file = true;
         p.should_fold_typescript_constant_expressions =
             prev_should_fold_typescript_constant_expressions;
     }

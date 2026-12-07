@@ -64,6 +64,8 @@ public:
     bool wasRemoved() const { return m_wasRemoved; }
     bool resistsStopPropagation() const { return m_resistStopPropagation; }
 
+    const auto& abortSignal() const { return m_abortSignal; }
+
     void markAsRemoved();
 
     // Associates this listener with the abort algorithm that was registered

@@ -793,6 +793,8 @@ const runsAsNode = new Set([
   "parallel/test-runner-no-isolation.mjs",
   "parallel/test-runner-string-to-regexp.js",
   "parallel/test-runner-tag-filter-cli.mjs",
+  "parallel/test-snapshot-warning.js",
+  "parallel/test-snapshot-worker.js",
   "parallel/test-source-map-enable.js",
   "parallel/test-sqlite-authz.js",
   "parallel/test-sqlite-config.js",

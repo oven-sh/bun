@@ -8,6 +8,7 @@
 #include <JavaScriptCore/JSWeakMap.h>
 #include "UtilInspect.h"
 #include "BunProcess.h"
+#include "StartupSnapshot.h"
 #include "BunDebugger.h"
 #include "ProcessTimeout.h"
 #include "NodeAsyncHooks.h"
@@ -2946,6 +2947,9 @@ extern "C" void Bun__Process__emitWarning(Zig::GlobalObject* globalObject, Encod
 
 JSValue Process::emitWarningErrorInstance(JSC::JSGlobalObject* lexicalGlobalObject, JSValue errorInstance)
 {
+    // The builder has seen the warnings of the modules that are loaded again.
+    if (StartupSnapshot::isReading()) [[unlikely]]
+        return jsUndefined();
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
     VM& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);

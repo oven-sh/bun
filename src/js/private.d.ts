@@ -1482,6 +1482,7 @@ interface $BunModules {
   "internal/source_map/source_map_cache": $ModuleValue<typeof import("./internal/source_map/source_map_cache")>;
   "internal/v8/serdes": $ModuleValue<typeof import("./internal/v8/serdes")>;
   "internal/v8/coverage": $ModuleValue<typeof import("./internal/v8/coverage")>;
+  "internal/v8/startup_snapshot": $ModuleValue<typeof import("./internal/v8/startup_snapshot")>;
   "internal/errors/unhandled_error_event": $ModuleValue<typeof import("./internal/errors/unhandled_error_event")>;
   "internal/process/pre_execution": $ModuleValue<typeof import("./internal/process/pre_execution")>;
   "internal/promisify": $ModuleValue<typeof import("./internal/promisify")>;

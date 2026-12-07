@@ -1749,6 +1749,14 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             ctx.runtime_options.process_timeout =
                 node_options::text_of_process("--process-timeout");
         }
+        if cmd != CommandTag::TestCommand
+            && (has_node_flag("--build-snapshot")
+                || (has_node_flag("--snapshot-blob")
+                    && node_options::is_snapshot_blob_for_this_process()))
+        {
+            (bun_options_types::node_module_flags::USES_STARTUP_SNAPSHOT)
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         if is_watched {
             report_to_watcher();
         }

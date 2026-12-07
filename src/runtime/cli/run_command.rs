@@ -1607,6 +1607,8 @@ impl Run<'_> {
                 !crate::cli::check_command::check_project_before(&ctx.args, watching)
             }
         };
+        let builds_snapshot =
+            vm.main_entry_point.get() == MainEntryPoint::Node(NodeMain::BuildSnapshot);
         let loaded = (!has_type_errors).then(|| vm.load_entry_point(entry));
         match loaded {
             None => {}
@@ -1729,6 +1731,10 @@ impl Run<'_> {
                 vm.on_before_exit();
             }
 
+            if builds_snapshot {
+                cli::startup_snapshot::run_serialize_callbacks(vm);
+            }
+
             if (vm.has_abandoned_import.get() || cli::node_options::is_node())
                 && vm.exit_handler.exit_code.get() == 0
                 && (vm.pending_internal_promise())
@@ -1752,6 +1758,9 @@ impl Run<'_> {
             vm.exit_handler.requested.set(true);
         }
         vm.on_exit();
+        if builds_snapshot {
+            cli::startup_snapshot::write(vm);
+        }
 
         if ANY_UNHANDLED.load(Ordering::Relaxed) {
             print_unhandled_version_note(vm);
@@ -3037,6 +3046,18 @@ impl RunCommand {
         }
     }
 
+    /// Returns where the command line still names the program.
+    pub(crate) fn exec_startup_snapshot_if_used(ctx: &mut ContextData, tag: CommandTag) {
+        if !node_module_flags::USES_STARTUP_SNAPSHOT.load(Ordering::Relaxed) {
+            return;
+        }
+        let command_words = usize::from(tag == CommandTag::RunCommand).min(ctx.positionals.len());
+        if let Some(main) = cli::startup_snapshot::prepare(ctx, command_words) {
+            ctx.positionals.drain(..command_words);
+            Self::exec_node_main(ctx, main);
+        }
+    }
+
     /// `node` argv0 emulation. Port of `execAsIfNode`.
     pub(crate) fn exec_as_if_node(ctx: &mut ContextData) -> crate::Result<()> {
         // SAFETY: single-threaded CLI startup; `PRETEND_TO_BE_NODE` is set in
@@ -3068,6 +3089,8 @@ impl RunCommand {
             Output::println(format_args!("{}", cli::node_options::bash_completion()));
             Global::exit(0);
         }
+
+        Self::exec_startup_snapshot_if_used(ctx, CommandTag::RunAsNodeCommand);
 
         let first = ctx.positionals.first().map_or(&b""[..], |it| it);
         let names_file = !first.is_empty() && first != b"-";

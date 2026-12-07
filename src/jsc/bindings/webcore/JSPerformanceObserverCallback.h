@@ -38,6 +38,8 @@ public:
 
     ~JSPerformanceObserverCallback() final;
 
+    JSC::JSObject* function() { return m_data.callback(); }
+
     // Functions
     CallbackResult<typename IDLUndefined::ImplementationType> handleEvent(typename IDLInterface<PerformanceObserver>::ParameterType thisObject, typename IDLInterface<PerformanceObserverEntryList>::ParameterType entries, typename IDLInterface<PerformanceObserver>::ParameterType observer) override;
 

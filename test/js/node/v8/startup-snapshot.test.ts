@@ -1,0 +1,347 @@
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+async function run(cwd: string, args: string[], argv0?: string, env?: Record<string, string>) {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), ...args],
+    argv0,
+    cwd,
+    env: { ...bunEnv, ...env },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode, signal: proc.signalCode };
+}
+
+const withMain = (builder: string, main: string) =>
+  `${builder}\nrequire("v8").startupSnapshot.setDeserializeMainFunction(async () => { console.log(JSON.stringify(await (async () => { ${main} })())); });`;
+
+const settings: [name: string, builder: string, main: string, expected: unknown][] = [
+  [
+    "process.setUncaughtExceptionCaptureCallback()",
+    `let capture; process.setUncaughtExceptionCaptureCallback(error => capture(error.message));`,
+    `setImmediate(() => { throw new Error("a"); }); return new Promise(resolve => (capture = resolve))`,
+    "a",
+  ],
+  [
+    "buffer.INSPECT_MAX_BYTES",
+    `require("buffer").INSPECT_MAX_BYTES = 1;`,
+    `return Buffer.alloc(3).inspect()`,
+    "<Buffer 00 ... 2 more bytes>",
+  ],
+  ["dns.setServers()", `require("dns").setServers(["10.1.2.3"]);`, `return require("dns").getServers()`, ["10.1.2.3"]],
+  [
+    "events.defaultMaxListeners",
+    `const events = require("events"); events.defaultMaxListeners = 3; const target = new EventTarget(); events.setMaxListeners(4, target);`,
+    `return [events.getMaxListeners(new EventTarget()), events.getMaxListeners(target)]`,
+    [3, 4],
+  ],
+  [
+    "AsyncLocalStorage",
+    `const storage = new (require("async_hooks").AsyncLocalStorage)(); storage.run(1, () => {});`,
+    `return storage.run(2, async () => { await new Promise(setImmediate); return storage.getStore(); })`,
+    2,
+  ],
+  [
+    "async_hooks.createHook()",
+    `let count = 0; require("async_hooks").createHook({ init: (_, type) => void (type === "Immediate" && count++) }).enable();`,
+    `count = 0; setImmediate(() => {}); return count`,
+    1,
+  ],
+  [
+    "the timeline of performance",
+    `const mark = performance.mark("a", { detail: { b: 1 } }); performance.mark("c"); performance.clearMarks("c");`,
+    `return performance.getEntries().map(entry => [entry.name, entry.detail, entry === mark])`,
+    [["a", { b: 1 }, true]],
+  ],
+  [
+    "a PerformanceObserver that nothing refers to",
+    `let observe; new PerformanceObserver(list => observe(list.getEntries()[0].name)).observe({ type: "mark" });`,
+    `performance.mark("a"); return new Promise(resolve => (observe = resolve))`,
+    "a",
+  ],
+  [
+    "Error.prepareStackTrace",
+    `Error.prepareStackTrace = error => "custom " + error.message;`,
+    `return new Error("a").stack`,
+    "custom a",
+  ],
+  [
+    "Module._resolveFilename",
+    `const Module = require("module"); Module._resolveFilename = name => { throw new Error("no " + name); };`,
+    `try { Module.createRequire(__filename).resolve("./a"); } catch (error) { return error.message; }`,
+    "no ./a",
+  ],
+  [
+    "a timer that has fired",
+    `let fire = () => {}; const timer = setTimeout((...args) => fire(args), 1, 2, 3);`,
+    `timer.refresh(); return new Promise(resolve => (fire = resolve))`,
+    [2, 3],
+  ],
+  [
+    "AbortSignal.any()",
+    `const controller = new AbortController(); const signal = AbortSignal.any([controller.signal]);`,
+    `controller.abort(1); return signal.reason`,
+    1,
+  ],
+  [
+    "the prototype of a native class",
+    `Object.getPrototypeOf(setImmediate(() => {})).added = 1;`,
+    `return setImmediate(() => {}).added`,
+    1,
+  ],
+  [
+    "mock.timers of node:test",
+    `require("node:test").mock.timers.enable({ apis: ["Date"], now: 5 });`,
+    `return Date.now()`,
+    5,
+  ],
+  [
+    "vm.compileFunction() with contextExtensions",
+    `const call = require("vm").compileFunction("return a()", [], { contextExtensions: [{ a() { return this.b; }, b: 4 }] });`,
+    `return call()`,
+    4,
+  ],
+  [
+    "process.prependListener()",
+    `process.on("warning", function c() {}).prependListener("warning", function b() {}).prependListener("warning", function a() {});`,
+    `return process.listeners("warning").map(({ name }) => (name.length === 1 ? name : "runtime"))`,
+    ["a", "b", "runtime", "c"],
+  ],
+  [
+    "the process that built it",
+    `process.env.FROM_BUILDER = "1"; const { pid, env, stdout } = process;`,
+    `return [process.env.FROM_BUILDER, pid === process.pid, env === process.env, stdout === process.stdout]`,
+    [null, false, true, true],
+  ],
+];
+
+describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
+  const build = (cwd: string, file = "builder.js") =>
+    run(cwd, ["--snapshot-blob", "a.blob", "--build-snapshot", file], argv0);
+  const start = (cwd: string, ...args: string[]) => run(cwd, ["--snapshot-blob", "a.blob", ...args], argv0);
+
+  test.concurrent.each([
+    ["language", "ok 24"],
+    ["builtins", "ok true"],
+  ])("restores the %s fixture", async (name, stdout) => {
+    using dir = tempDir("snapshot", {});
+    const builder = join(import.meta.dir, `startup-snapshot-${name}.fixture.js`);
+    expect(await build(String(dir), builder)).toMatchObject({ stdout: "", exitCode: 0 });
+    expect(await start(String(dir))).toEqual({ stdout, stderr: "", exitCode: 0, signal: null });
+
+    writeFileSync(join(String(dir), "config.json"), JSON.stringify({ builder, withoutCodeCache: true }));
+    const args = ["--snapshot-blob", "a.blob", "--build-snapshot-config", "config.json"];
+    expect(await run(String(dir), args, argv0)).toMatchObject({ stdout: "", exitCode: 0 });
+    expect(await start(String(dir))).toEqual({ stdout, stderr: "", exitCode: 0, signal: null });
+  });
+
+  test.concurrent("does not run the builder or the files that it required again", async () => {
+    using dir = tempDir("snapshot", {
+      "dependency.js": `console.log("dependency"); let count = 0; exports.next = () => ++count;`,
+      "builder.js": withMain(
+        `console.log("builder");
+        const load = require("module").createRequire(__filename);
+        const dependency = load("./dependency.js");
+        dependency.next();`,
+        `return [dependency.next(), load("./dependency.js") === dependency]`,
+      ),
+    });
+    expect((await build(String(dir))).stdout.split(/\r?\n/)).toEqual(["builder", "dependency"]);
+    expect(await start(String(dir))).toEqual({ stdout: "[2,true]", stderr: "", exitCode: 0, signal: null });
+  });
+
+  test.concurrent("keeps what native code was told", async () => {
+    const parts = settings.map(([, builder, main]) => `{ ${builder} probes.push(async () => { ${main} }); }`);
+    using dir = tempDir("snapshot", {
+      "builder.js": withMain(
+        `const probes = [];\n${parts.join("\n")}`,
+        `const results = []; for (const probe of probes) results.push(await probe()); return results`,
+      ),
+    });
+    expect(await build(String(dir))).toMatchObject({ stdout: "", exitCode: 0 });
+    const { stdout, stderr, exitCode } = await start(String(dir));
+    expect(stderr).toBe("");
+    expect(Object.fromEntries(JSON.parse(stdout).map((value, i) => [settings[i][0], value]))).toEqual(
+      Object.fromEntries(settings.map(([name, , , expected]) => [name, expected])),
+    );
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("the heap is there before --require and the entry point", async () => {
+    using dir = tempDir("snapshot", {
+      "builder.js": `globalThis.value = 1; require("v8").startupSnapshot.addDeserializeCallback(() => value++);`,
+      "preload.js": `value *= 10;`,
+      "main.js": `console.log(value, process.argv.slice(2));`,
+    });
+    expect((await build(String(dir))).exitCode).toBe(0);
+    expect(await start(String(dir), "--require", "./preload.js", "main.js")).toMatchObject({
+      stdout: "20 []",
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent.each([
+    ["starts with #!", `#!/usr/bin/env node\nconst value = 1;`, `return value`, 1],
+    [
+      "handles the error of a serialize callback",
+      `const { startupSnapshot } = require("v8"), log = [];
+      process.on("uncaughtException", error => log.push(error.message));
+      startupSnapshot.addSerializeCallback(() => log.push("a"));
+      startupSnapshot.addSerializeCallback(() => { throw new Error("b"); });
+      startupSnapshot.addSerializeCallback(() => log.push("c"));`,
+      `return log`,
+      ["a", "b", "c"],
+    ],
+    [
+      "adds one capture callback twice",
+      `let count = 0;
+      const capture = () => ++count === 2;
+      process.addUncaughtExceptionCaptureCallback(capture);
+      process.addUncaughtExceptionCaptureCallback(capture);`,
+      `setImmediate(() => { throw new Error("a"); }); await new Promise(setImmediate); return count`,
+      2,
+    ],
+  ])("a builder that %s", async (_, builder, main, expected) => {
+    using dir = tempDir("snapshot", { "builder.js": withMain(builder, main) });
+    expect(await build(String(dir))).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(await start(String(dir))).toMatchObject({ stdout: JSON.stringify(expected), stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("reports a syntax error of the builder", async () => {
+    using dir = tempDir("snapshot", { "builder.js": `\nlet a = ;` });
+    const { stderr, exitCode } = await build(String(dir));
+    expect(stderr).toContain("SyntaxError: Unexpected token ';'");
+    expect(stderr).toContain("builder.js:2");
+    expect(exitCode).toBe(1);
+  });
+
+  test.concurrent("only node loads a blob that NODE_OPTIONS names", async () => {
+    using dir = tempDir("snapshot", { "builder.js": `globalThis.value = 1;`, "main.js": `console.log(typeof value);` });
+    expect((await build(String(dir))).exitCode).toBe(0);
+    expect(await run(String(dir), ["main.js"], argv0, { NODE_OPTIONS: "--snapshot-blob a.blob" })).toMatchObject({
+      stdout: argv0 ? "number" : "undefined",
+      exitCode: 0,
+    });
+    const args = ["--snapshot-blob", "a.blob", "main.js"];
+    expect(await run(String(dir), args, argv0, { NODE_OPTIONS: "--snapshot-blob other.blob" })).toMatchObject({
+      stdout: "number",
+      exitCode: 0,
+    });
+  });
+});
+
+test.concurrent("bun run builds and loads a snapshot", async () => {
+  using dir = tempDir("snapshot", {
+    "builder.js": `globalThis.value = 1;`,
+    "main.js": `console.log(typeof value);`,
+    "with-main.js": withMain(``, `return process.argv.slice(1)`),
+  });
+  const bunRun = (...args: string[]) => run(String(dir), ["run", "--snapshot-blob", "a.blob", ...args]);
+  expect(await bunRun("--build-snapshot", "builder.js")).toMatchObject({ stdout: "", exitCode: 0 });
+  expect(await bunRun("main.js")).toMatchObject({ stdout: "number", exitCode: 0 });
+  expect(await bunRun("--build-snapshot", "with-main.js")).toMatchObject({ stdout: "", exitCode: 0 });
+  expect(await bunRun("a", "b")).toMatchObject({ stdout: '["a","b"]', exitCode: 0 });
+});
+
+test.concurrent.each([
+  [
+    `globalThis.kept = require("crypto").createHash("sha1");`,
+    "An instance of Hash is not supported. It is reached through globalThis > kept",
+  ],
+  [`globalThis.kept = (function* () {})();`, "A generator object that has not finished is not supported"],
+  [`globalThis.kept = require("vm").createContext({});`, "An instance of NodeVMGlobalObject is not supported"],
+  [`URL.createObjectURL(new Blob([]));`, "A call of createObjectURL() whose effect lasts is not supported"],
+  [
+    `require("net").createServer(function accept() {}).listen(0).unref();`,
+    `The function "accept" that an open handle or other native code keeps is not supported`,
+  ],
+  [
+    `(globalThis.kept = new TextDecoder()).decode(new Uint8Array([0xe2]), { stream: true });`,
+    "An instance of TextDecoder is not supported",
+  ],
+])("refuses to build from %s", async (builder, message) => {
+  using dir = tempDir("snapshot", { "builder.js": builder });
+  const { stderr, exitCode } = await run(String(dir), ["--snapshot-blob", "a.blob", "--build-snapshot", "builder.js"]);
+  expect(stderr).toContain("Cannot create the startup snapshot: " + message);
+  expect(existsSync(join(String(dir), "a.blob"))).toBe(false);
+  expect(exitCode).toBe(14);
+});
+
+describe("a file that is not what the builder wrote", () => {
+  async function blobOf(dir: string, name: string) {
+    const builder = join(import.meta.dir, `startup-snapshot-${name}.fixture.js`);
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ builder, withoutCodeCache: true }));
+    await run(dir, ["--snapshot-blob", "a.blob", "--build-snapshot-config", "config.json"]);
+    const blob = readFileSync(join(dir, "a.blob"));
+    let header = 8;
+    for (let i = 0; i < 5; i++) header += 1 + blob[header];
+    return { blob, header, body: header + 16 };
+  }
+  function load(dir: string, name: string, blob: Buffer, argv0?: string, env?: Record<string, string>) {
+    writeFileSync(join(dir, name), blob);
+    return run(dir, ["--snapshot-blob", name], argv0, env);
+  }
+
+  test.concurrent("is refused by its header", async () => {
+    using dir = tempDir("snapshot", {});
+    const { blob, header, body } = await blobOf(String(dir), "language");
+    const changed = (index: number) => Buffer.from(blob).fill(blob[index] ^ 1, index, index + 1);
+    const results = await Promise.all([
+      load(String(dir), "0", Buffer.alloc(0)),
+      load(String(dir), "1", changed(9)),
+      load(String(dir), "2", blob, "node"),
+      load(String(dir), "3", blob.subarray(0, header + 3)),
+      load(String(dir), "4", blob.subarray(0, -1)),
+      load(String(dir), "5", Buffer.concat([blob, Buffer.alloc(1)])),
+      load(String(dir), "6", changed(body + 100)),
+    ]);
+    expect(results.map(({ stderr, exitCode }) => [stderr.replace(/(version) [^ ]+/, "$1 _"), exitCode])).toEqual([
+      ["The startup snapshot is not a Node.js snapshot blob.", 14],
+      [
+        `Failed to load the startup snapshot because it was built with Node.js version _ and the current Node.js version is ${process.versions.node}.`,
+        14,
+      ],
+      [
+        "Failed to load the startup snapshot because it was built with command bun and the current command is node.",
+        14,
+      ],
+      ["The startup snapshot is truncated.", 14],
+      ["The startup snapshot is truncated.", 14],
+      ["The startup snapshot is corrupted.", 14],
+      ["The startup snapshot is corrupted.", 14],
+    ]);
+  });
+
+  test.concurrent("runs or is refused when its checksum is right", async () => {
+    using dir = tempDir("snapshot", {});
+    const { blob, header, body } = await blobOf(String(dir), "language");
+    const count = isASAN || isDebug ? 4 : 16;
+    const records = blob.length - 8000;
+    const results = await Promise.all(
+      Array.from({ length: count }, (_, i) => {
+        const changed = Buffer.from(blob);
+        changed[records + i * 499] ^= 4 << (i % 4);
+        changed.writeBigUInt64LE(Bun.hash.xxHash3(changed.subarray(body)), header + 8);
+        return load(String(dir), String(i), changed, undefined, { BUN_JSC_jitPolicyScale: "0.01" });
+      }),
+    );
+    expect(results.filter(it => it.signal !== null || ![0, 1, 14].includes(it.exitCode))).toEqual([]);
+    expect(results.some(it => it.stderr.includes("its contents are not valid"))).toBe(true);
+  });
+
+  test.concurrent("runs without a code cache that is not for its text", async () => {
+    using dir = tempDir("snapshot", { "builder.js": withMain(`const value = () => "before";`, `return value()`) });
+    await run(String(dir), ["--snapshot-blob", "a.blob", "--build-snapshot", "builder.js"]);
+    const blob = readFileSync(join(String(dir), "a.blob"));
+    let header = 8;
+    for (let i = 0; i < 5; i++) header += 1 + blob[header];
+    blob.write("after!", blob.indexOf('=> "before"') + 4);
+    blob.writeBigUInt64LE(Bun.hash.xxHash3(blob.subarray(header + 16)), header + 8);
+    expect(await load(String(dir), "b.blob", blob)).toMatchObject({ stdout: '"after!"', exitCode: 0 });
+  });
+});

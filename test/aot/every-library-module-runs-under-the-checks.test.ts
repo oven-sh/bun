@@ -58,6 +58,9 @@ const heldByNoExecutable = new Set<string>([
   "internal:util/syntax_error",
   // --process-timeout
   "internal:process/describe_resources",
+  // --build-snapshot and --snapshot-blob
+  "internal:v8/snapshot_natives",
+  "internal:v8/startup_snapshot",
   // node --eval
   "internal:process/execution",
   // The loader names them at run time, where no code is compiled, and `--frozen-intrinsics` is refused.

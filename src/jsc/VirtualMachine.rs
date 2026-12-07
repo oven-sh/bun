@@ -181,6 +181,8 @@ pub enum NodeMain {
     Stdin,
     Check,
     CheckStdin,
+    BuildSnapshot,
+    Snapshot,
 }
 
 /// The built-in module that `Bun__loadBuiltinEntryPoint` runs. Mirrors
@@ -3258,6 +3260,7 @@ unsafe extern "C" {
     ) -> *mut JSGlobalObject;
     // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle (`&` is
     // ABI-identical to a non-null `*mut`); remaining args are by-value scalars.
+    safe fn Bun__StartupSnapshot__start(global: &JSGlobalObject) -> JSValue;
     safe fn Bun__runNodeMain(global: &JSGlobalObject, main: NodeMain) -> JSValue;
     safe fn Bun__loadBuiltinEntryPoint(
         global: &JSGlobalObject,
@@ -3711,6 +3714,17 @@ impl VirtualMachine {
             crate::cpp::Bun__preExecutionBootstrap(self.global());
         } else if needs_pre_execution {
             crate::cpp::Bun__applyStackTraceLimitOption(self.global());
+        }
+        if bun_options_types::node_module_flags::USES_STARTUP_SNAPSHOT
+            .load(core::sync::atomic::Ordering::Relaxed)
+            && self.is_main_thread.get()
+            && let global = self.global()
+            && let Err(err) = jsc::from_js_host_call(global, || Bun__StartupSnapshot__start(global))
+        {
+            let rejected = crate::JSPromise::rejected_promise_with_caught_exception(global, err)?;
+            rejected.set_handled();
+            self.set_pending_internal_promise(Some(rejected));
+            return Ok(rejected);
         }
         self.reach_milestone(Milestone::BootstrapComplete);
         if self.worker_ref().is_some() {

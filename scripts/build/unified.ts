@@ -186,6 +186,11 @@ const noUnify: readonly string[] = [
   // keeping it out of unified bundles avoids the macro pollution (`min`/`max`
   // /`ERROR`/etc.) leaking into siblings.
   "src/jsc/bindings/image_wic_shim.cpp",
+
+  // They name engine types unqualified, which a sibling's `using namespace` makes ambiguous.
+  "src/jsc/bindings/StartupSnapshot.cpp",
+  "src/jsc/bindings/StartupSnapshotReader.cpp",
+  "src/jsc/bindings/StartupSnapshotWriter.cpp",
 ];
 
 /**

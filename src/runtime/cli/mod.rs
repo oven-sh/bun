@@ -136,6 +136,7 @@ pub(crate) mod repl_command;
 #[path = "run_compiled.rs"]
 pub(crate) mod run_compiled;
 pub(crate) mod startup_options;
+pub(crate) mod startup_snapshot;
 #[path = "upgrade_command.rs"]
 pub(crate) mod upgrade_command;
 // MOVE_UP: `--analyze` branch of
@@ -1408,6 +1409,7 @@ pub(crate) mod command {
         if ctx.runtime_options.watches_like_node {
             super::watch_mode::run(ctx, None);
         }
+        run_command::RunCommand::exec_startup_snapshot_if_used(ctx, tag);
         if ctx.runtime_options.node_runner {
             return run_command::RunCommand::exec_node_runner(ctx);
         }

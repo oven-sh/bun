@@ -21,6 +21,7 @@
 #include "config.h"
 #include "BunPermission.h"
 #include "JSWorker.h"
+#include "StartupSnapshot.h"
 #include "BunHeapSampler.h"
 #include "CodeGenerationFromStrings.h"
 
@@ -188,6 +189,8 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
     auto* castedThis = uncheckedDowncast<JSWorkerDOMConstructor>(callFrame->jsCallee());
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     ASSERT(castedThis);
+    if (Bun::StartupSnapshot::isBuilding()) [[unlikely]]
+        return Bun::throwError(lexicalGlobalObject, throwScope, Bun::ErrorCode::ERR_NOT_SUPPORTED_IN_SNAPSHOT, "Creating workers is not supported in startup snapshot"_s);
     if (callFrame->argumentCount() < 1) [[unlikely]]
         return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
     auto* context = castedThis->scriptExecutionContext();

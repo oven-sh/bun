@@ -49,6 +49,9 @@ export const Timeout = b.class({
   },
 });
 
+/** For a timer that a startup snapshot restores. */
+export const markAsFired = b.fn({ args: { timer: Timeout } });
+
 export const Immediate = b.class({
   rustPath: "crate::timer::ImmediateObject",
   refCounted: true,

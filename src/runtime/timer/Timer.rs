@@ -583,6 +583,10 @@ pub(crate) mod internal_bindings {
         Timespec::now(TimespecMockMode::ForceRealTime).ms() as f64
     }
 
+    pub(crate) fn mark_as_fired(timer: &TimeoutObject) {
+        timer.mark_as_fired();
+    }
+
     /// Implements `timerInternals.setNextTimerId(id)`. The id can only increase, so ids never repeat.
     pub(crate) fn set_next_timer_id<'a>(
         heap: &JsHeap<'a>,

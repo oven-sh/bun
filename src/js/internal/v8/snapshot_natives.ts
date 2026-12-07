@@ -1,0 +1,269 @@
+// Instances of native classes in a startup snapshot: what one is made from, and how.
+// `describe` runs after the builder, so it calls what was read before. `create` runs before the changes of the builder
+// are applied, and an object that it is given has no properties yet. `finish` runs last.
+type Description = [kind: string, create: unknown[], finish?: unknown[]];
+
+const { getOwnPropertyDescriptor, getOwnPropertyNames, getPrototypeOf } = Object;
+const { stringify, parse, isRawJSON, rawJSON } = JSON as any;
+const global = globalThis as any;
+
+function reader(prototype: object, ...names: PropertyKey[]) {
+  const functions = names.map(name => {
+    let descriptor, holder;
+    for (holder = prototype; !(descriptor = getOwnPropertyDescriptor(holder, name));) holder = getPrototypeOf(holder);
+    return descriptor.get ?? descriptor.value;
+  });
+  return (object: unknown) => {
+    const values: any[] = [];
+    for (let i = 0; i < functions.length; i++) $arrayPush(values, functions[i].$call(object));
+    return values;
+  };
+}
+
+function classesOf(namespace: object | undefined, method: string) {
+  return (namespace ? getOwnPropertyNames(namespace) : []).filter(
+    name => typeof namespace![name]?.prototype?.[method] === "function" && $isCallable(namespace![name]),
+  );
+}
+
+const globalChannel = $bindgen("dns_internals.bind.ts", "globalChannel");
+const markAsFired = $bindgen("Timer.bind.ts", "markAsFired");
+let observe: Function;
+const moduleFields = ["id", "filename", "path", "paths", "loaded", "children", "parent", "_compile"];
+const detailOf = (bytes: string) => require("node:v8").deserialize(Buffer.from(bytes, "latin1"));
+
+let describers: Record<string, (object: any, inner: any[]) => Description | undefined>;
+// What an object hands out and keeps, like the signal of an AbortController.
+const parts = new Map<object, Description>();
+
+function whole(kind: string, object: object, name: string, part: object, create: unknown[]) {
+  parts.$set(part, ["part", [object, name]]);
+  return [kind, create, [part]] as Description;
+}
+
+function prepare() {
+  const simple = (kind: string, prototype: object, ...names: string[]) => {
+    const read = reader(prototype, ...names);
+    return (object: unknown) => [kind, read(object)] as Description;
+  };
+  const { StringDecoder } = require("node:string_decoder");
+  const { MIMEType } = require("node:util");
+  const timeout = setTimeout(() => {});
+  const immediate = setImmediate(() => {});
+  clearTimeout(timeout);
+  clearImmediate(immediate);
+
+  const readURL = reader(URL.prototype, "href", "searchParams");
+  const readMIME = reader(MIMEType.prototype, "toString", "params");
+  const readController = reader(AbortController.prototype, "signal");
+  const readSignal = reader(AbortSignal.prototype, "aborted", "reason");
+  const readDecoder = reader(StringDecoder.prototype, "encoding", "lastChar", "lastNeed", "lastTotal");
+  const readTimeout = reader(getPrototypeOf(timeout), "_destroyed", "_onTimeout", "_idleTimeout", "_repeat", "hasRef");
+  const readImmediate = reader(getPrototypeOf(immediate), "_destroyed");
+  const readTextDecoder = reader(TextDecoder.prototype, "encoding", "fatal", "ignoreBOM");
+  const { decode } = TextDecoder.prototype;
+  const byteOrderMarks = {
+    __proto__: null,
+    "utf-8": new Uint8Array([0xef, 0xbb, 0xbf]),
+    "utf-16le": new Uint8Array([0xff, 0xfe]),
+    "utf-16be": new Uint8Array([0xfe, 0xff]),
+  };
+  const readModule = reader(new (require("node:module"))(""), ...moduleFields);
+  const readEntry = reader(PerformanceEntry.prototype, "name", "startTime", "duration");
+  const readDetail = {
+    PerformanceMark: reader(PerformanceMark.prototype, "detail"),
+    PerformanceMeasure: reader(PerformanceMeasure.prototype, "detail"),
+  };
+  const { getEntriesByName } = performance;
+  const { includes } = Array.prototype;
+  const { serialize } = require("node:v8");
+  const { latin1Slice } = Buffer.prototype as any;
+  function describeEntry(kind: keyof typeof readDetail, entry: object): Description {
+    const create = readEntry(entry);
+    $arrayPush(create, latin1Slice.$call(serialize(readDetail[kind](entry)[0])));
+    $arrayPush(create, includes.$call(getEntriesByName.$call(performance, create[0]), entry));
+    return [kind, create];
+  }
+  const readHeaders = reader(Headers.prototype, "entries");
+  const branded = [
+    ...classesOf(Intl, "resolvedOptions").map(name => ["Intl", name, reader(Intl[name].prototype, "resolvedOptions")]),
+    ["Intl", "Locale", reader(Intl.Locale.prototype, "toString")],
+    ...classesOf(global.Temporal, "toJSON").map(name => [
+      "Temporal",
+      name,
+      reader(global.Temporal[name].prototype, "toJSON"),
+    ]),
+  ] as [string, string, (object: unknown) => unknown[]][];
+
+  describers = {
+    __proto__: null!,
+    URL(url) {
+      const { 0: href, 1: searchParams } = readURL(url);
+      return whole("URL", url, "searchParams", searchParams, [href]);
+    },
+    URLSearchParams: simple("URLSearchParams", URLSearchParams.prototype, "toString"),
+    MIMEType(type) {
+      const { 0: text, 1: params } = readMIME(type);
+      return whole("MIMEType", type, "params", params, [text]);
+    },
+    TextEncoder: () => ["TextEncoder", []],
+    TextDecoder(decoder) {
+      const options = readTextDecoder(decoder);
+      // One that is in the middle of a stream answers something else than a new one.
+      const mark = byteOrderMarks[options[0]];
+      if (decode.$call(decoder, mark) === (mark && options[2] ? "\ufeff" : "")) return ["TextDecoder", options];
+    },
+    EventTarget: () => ["EventTarget", []],
+    Event: simple("Event", Event.prototype, "type", "bubbles", "cancelable", "composed", "defaultPrevented"),
+    CustomEvent: simple(
+      "Event",
+      CustomEvent.prototype,
+      "type",
+      "bubbles",
+      "cancelable",
+      "composed",
+      "defaultPrevented",
+      "detail",
+    ),
+    DOMException: simple("DOMException", DOMException.prototype, "message", "name"),
+    AbortController(controller) {
+      const { 0: signal } = readController(controller);
+      return whole("AbortController", controller, "signal", signal, readSignal(signal));
+    },
+    AbortSignal(signal, inner) {
+      const { 0: aborted, 1: reason } = readSignal(signal);
+      if (aborted) return ["AbortSignal", [reason]];
+      if (inner[0]) return ["AbortSignal.any", inner];
+    },
+    ChannelWrap: (_, { 0: isGlobal }) => (isGlobal ? ["globalChannel", []] : undefined),
+    Module: module => ["Module", [], readModule(module)],
+    PerformanceMark: mark => describeEntry("PerformanceMark", mark),
+    PerformanceMeasure: measure => describeEntry("PerformanceMeasure", measure),
+    Headers(headers) {
+      const flat: string[] = [];
+      for (const { 0: name, 1: value } of readHeaders(headers)[0]) {
+        $arrayPush(flat, name);
+        $arrayPush(flat, value);
+      }
+      return ["Headers", flat];
+    },
+    StringDecoder(decoder) {
+      const { 0: encoding, 1: lastChar, 2: lastNeed, 3: lastTotal } = readDecoder(decoder);
+      const description: Description = ["StringDecoder", [encoding]];
+      for (let i = 0; lastNeed && i < lastTotal - lastNeed; i++) $arrayPush(description[1], lastChar[i]);
+      return description;
+    },
+    Timeout(timer, args) {
+      const { 0: destroyed, 1: callback, 2: after, 3: repeat, 4: hasRef } = readTimeout(timer);
+      // What a timer that has fired holds may have been made from the timer.
+      const finish = [callback];
+      for (let i = 0; i < args.length; i++) $arrayPush(finish, args[i]);
+      return ["Timeout", [destroyed, callback == null, after, repeat, hasRef], finish];
+    },
+    Immediate: timer => (readImmediate(timer)[0] ? ["Immediate", []] : undefined),
+    PerformanceObserver: (_, inner) => ["PerformanceObserver", [inner[0]], [inner[1], inner[2]]],
+    Object(object) {
+      if (isRawJSON(object)) return ["rawJSON", [object.rawJSON]];
+      for (let i = 0; i < branded.length; i++) {
+        const { 0: namespace, 1: name, 2: read } = branded[i];
+        try {
+          return [namespace, [name, stringify(read(object)[0])]];
+        } catch {}
+      }
+    },
+  };
+}
+
+export default {
+  prepare,
+  globalChannel,
+  describe(className: string, object: object, inner: unknown[]) {
+    return parts.$get(object) ?? describers[className]?.(object, inner);
+  },
+  create: {
+    __proto__: null,
+    part: (object, name) => object[name],
+    URL: href => new URL(href),
+    URLSearchParams: text => new URLSearchParams(text),
+    MIMEType: text => new (require("node:util").MIMEType)(text),
+    TextEncoder: () => new TextEncoder(),
+    TextDecoder: (encoding, fatal, ignoreBOM) => new TextDecoder(encoding, { fatal, ignoreBOM }),
+    EventTarget: () => new EventTarget(),
+    Event(type, bubbles, cancelable, composed, defaultPrevented, ...detail) {
+      const event = detail.length
+        ? new CustomEvent(type, { bubbles, cancelable, composed, detail: detail[0] })
+        : new Event(type, { bubbles, cancelable, composed });
+      if (defaultPrevented) event.preventDefault();
+      return event;
+    },
+    DOMException: (message, name) => new DOMException(message, name),
+    AbortController(aborted, reason) {
+      const controller = new AbortController();
+      if (aborted) controller.abort(reason);
+      return controller;
+    },
+    AbortSignal: reason => AbortSignal.abort(reason),
+    "AbortSignal.any": (_, ...sources) => AbortSignal.any(sources),
+    globalChannel,
+    Module: () => new (require("node:module"))(""),
+    PerformanceMark(name, startTime, _, detail, isBuffered) {
+      const options = { startTime, detail: detailOf(detail) };
+      return isBuffered ? performance.mark(name, options) : new PerformanceMark(name, options);
+    },
+    PerformanceMeasure(name, start, duration, detail, isBuffered) {
+      const measure = performance.measure(name, { start, duration, detail: detailOf(detail) });
+      if (!isBuffered) performance.clearMeasures(name);
+      return measure;
+    },
+    Headers(...flat) {
+      const headers = new Headers();
+      for (let i = 0; i < flat.length; i += 2) headers.append(flat[i], flat[i + 1]);
+      return headers;
+    },
+    StringDecoder(encoding, ...pending) {
+      const decoder = new (require("node:string_decoder").StringDecoder)(encoding);
+      decoder.write(new Uint8Array(pending));
+      return decoder;
+    },
+    Timeout(isDestroyed, isCleared, after, repeat, hasRef) {
+      const timer = (repeat == null ? setTimeout : setInterval)(() => {}, repeat ?? after);
+      if (isCleared) clearTimeout(timer);
+      else if (isDestroyed) markAsFired(timer as unknown as $Bindgen.Timeout);
+      return hasRef ? timer : timer.unref();
+    },
+    Immediate() {
+      const immediate = setImmediate(() => {});
+      clearImmediate(immediate);
+      return immediate;
+    },
+    PerformanceObserver(callback) {
+      const NativeObserver = getPrototypeOf(require("node:perf_hooks").PerformanceObserver);
+      observe = NativeObserver.prototype.observe;
+      return new NativeObserver(callback);
+    },
+    rawJSON,
+    Intl(name, options) {
+      options = parse(options);
+      return name === "Locale" ? new Intl.Locale(options) : new Intl[name](options.locale, options);
+    },
+    Temporal: (name, text) => global.Temporal[name].from(parse(text)),
+  },
+  finish: {
+    __proto__: null,
+    // It has seen the entries that `create` makes again.
+    PerformanceObserver(observer, types, isTypeObserver) {
+      const entryTypes = ["navigation", "mark", "measure", "resource"].filter((_, bit) => types & (1 << bit));
+      if (isTypeObserver) for (const type of entryTypes) observe.$call(observer, { type });
+      else if (types) observe.$call(observer, { entryTypes });
+    },
+    // The reader sets the arguments.
+    Timeout(timer, callback) {
+      if (callback != null) timer._onTimeout = callback;
+    },
+    Module(module, ...values) {
+      for (let i = 0; i < moduleFields.length; i++) {
+        if (module[moduleFields[i]] !== values[i]) module[moduleFields[i]] = values[i];
+      }
+    },
+  },
+};

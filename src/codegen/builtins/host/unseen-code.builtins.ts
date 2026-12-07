@@ -330,6 +330,7 @@ const nativeFiles = [
   "NodeWASI.cpp",
   "Path.cpp",
   "ProcessBindingTTYWrap.cpp",
+  "StartupSnapshot.cpp",
   "StructuredClone.cpp",
   "TestEnvironment.cpp",
   "Undici.cpp",

@@ -69,6 +69,7 @@ public:
     void queueEntry(PerformanceEntry&);
     void deliver();
 
+    bool isTypeObserver() const { return m_isTypeObserver; }
     bool isRegistered() const { return m_registered; }
     PerformanceObserverCallback& callback() { return m_callback.get(); }
 

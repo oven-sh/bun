@@ -123,7 +123,7 @@ static JSObject* methodsOfConsole(Zig::GlobalObject* globalObject, JSObject* con
     MarkedArgumentBuffer arguments;
     arguments.append(console);
     for (auto function : { jsFunctionIsUnseenStreamTTY, jsFunctionTryPrintLine, jsFunctionSetHasOpenGroup })
-        arguments.append(JSFunction::create(vm, globalObject, 0, String(), function, ImplementationVisibility::Private));
+        arguments.append(JSFunction::create(vm, globalObject, 0, function == jsFunctionSetHasOpenGroup ? "setHasOpenGroup"_s : String(), function, ImplementationVisibility::Private));
     JSValue methods = JSC::call(globalObject, bind, getCallData(bind), jsUndefined(), arguments);
     RETURN_IF_EXCEPTION(scope, {});
     process->m_methodsOfNodeConsole.set(vm, process, asObject(methods));

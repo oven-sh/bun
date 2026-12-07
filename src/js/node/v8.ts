@@ -483,18 +483,32 @@ function queryObjects(ctor, options = kEmptyObject) {
   return objects.map(object => inspect(object, { depth: 0 }));
 }
 
-function throwNotBuildingSnapshot() {
-  throw $ERR_NOT_BUILDING_SNAPSHOT("Operation cannot be invoked when not building startup snapshot");
+const isBuildingSnapshot: () => boolean = $newCppFunction("StartupSnapshot.cpp", "jsFunctionIsBuildingSnapshot", 0);
+// Loaded by native code, so that no compiled program holds it.
+const loadBuilder: () => typeof import("internal/v8/startup_snapshot").default = $newCppFunction(
+  "StartupSnapshot.cpp",
+  "jsFunctionLoadSnapshotBuilder",
+  0,
+);
+function builder() {
+  if (!isBuildingSnapshot()) {
+    throw $ERR_NOT_BUILDING_SNAPSHOT("Operation cannot be invoked when not building startup snapshot");
+  }
+  return loadBuilder();
 }
 
 const promiseHooks = require("internal/promise_hooks"),
   startupSnapshot = {
-    addDeserializeCallback: throwNotBuildingSnapshot,
-    addSerializeCallback: throwNotBuildingSnapshot,
-    setDeserializeMainFunction: throwNotBuildingSnapshot,
-    // Bun never builds a V8 startup snapshot, so this is always false, matching
-    // Node's behavior during normal execution.
-    isBuildingSnapshot: () => false,
+    addDeserializeCallback(callback, data) {
+      builder().addDeserializeCallback(callback, data);
+    },
+    addSerializeCallback(callback, data) {
+      builder().addSerializeCallback(callback, data);
+    },
+    setDeserializeMainFunction(callback, data) {
+      builder().setDeserializeMainFunction(callback, data);
+    },
+    isBuildingSnapshot,
   };
 
 export default {
@@ -527,7 +541,7 @@ export default {
 
 hideFromStack(
   notimpl,
-  throwNotBuildingSnapshot,
+  builder,
   cachedDataVersionTag,
   getHeapSnapshot,
   getHeapStatistics,

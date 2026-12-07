@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "ZigGlobalObject.h"
+#include "StartupSnapshot.h"
 #include "BunDebugger.h"
 #include "NodeAsyncHooks.h"
 #include "CodeGenerationFromStrings.h"
@@ -448,6 +449,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
                 JSC::Options::useJIT() = false;
                 JSC::Options::useWasm() = false;
             }
+            // Shared code takes for granted that the closures of one text have scopes of one shape.
+            if (Bun::StartupSnapshot::willRead()) [[unlikely]]
+                JSC::Options::useBaselineJITCodeSharing() = false;
             JSC::Options::useTemporal() = true;
             JSC::Options::useAOT() = runsCompiledCode;
             // Upstream enabled Wasm Memory64 by default (0d0080ea539d); keep

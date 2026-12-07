@@ -62,6 +62,9 @@ pub static Bun__Node__ExperimentalShadowRealm: AtomicBool = AtomicBool::new(fals
 #[unsafe(no_mangle)]
 pub static Bun__Node__Jitless: AtomicBool = AtomicBool::new(false);
 
+/// `--build-snapshot` or `--snapshot-blob`
+pub static USES_STARTUP_SNAPSHOT: AtomicBool = AtomicBool::new(false);
+
 pub static PRESERVE_SYMLINKS_MAIN: AtomicBool = AtomicBool::new(false);
 
 /// The flag alone, not `BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING`.

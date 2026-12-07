@@ -14,6 +14,7 @@
 #include "InternalModuleRegistryConstants.h"
 #include "IsolatedModuleCache.h"
 #include "ModuleGraph.h"
+#include "StartupSnapshot.h"
 #include "ZigSourceProvider.h"
 #include "wtf/Forward.h"
 
@@ -193,6 +194,14 @@ static String internalModuleString(uint32_t offset, uint32_t length)
     return WTF::StringImpl::createWithoutCopying(std::span<const char>(bun_internal_modules_data + offset, length));
 }
 
+String InternalModuleRegistry::nameOf(uint32_t id)
+{
+    if (id >= bun_internal_modules_header.moduleCount)
+        return "native module"_s;
+    const auto& m = internalModuleRecord(id);
+    return internalModuleString(m.nameOffset, m.nameLength);
+}
+
 #ifdef BUN_DYNAMIC_JS_LOAD_PATH
 static String internalModuleSource(uint32_t id)
 {
@@ -217,6 +226,26 @@ static String internalModuleSource(uint32_t id)
 #endif
 
 static void throwModuleTextRemovedError(JSC::JSGlobalObject*, uint32_t id);
+
+static UnlinkedFunctionExecutable* createExecutableFromText(JSC::VM& vm, const SourceCode& source, const String& moduleName, uint32_t id)
+{
+    JSC::BuiltinSourceMetadata metadata { static_cast<unsigned>(source.length()), static_cast<unsigned>(strlen("function (")), 0, static_cast<int>(strlen("})\n")), false, true };
+    auto* executable = createBuiltinExecutable(vm, source, metadata, Identifier::fromString(vm, moduleName), ImplementationVisibility::Public, ConstructorKind::None, ConstructAbility::CannotConstruct, InlineAttribute::None);
+    prefillSourceProviderCache(vm, source, id);
+    return executable;
+}
+
+NEVER_INLINE RefPtr<JSC::CachedBytecode> InternalModuleRegistry::generateBytecode(JSC::VM& vm, uint32_t id, SourceCode& source)
+{
+    BUN_REMOVABLE_DEFINITION(Tools, &InternalModuleRegistry::generateBytecode);
+    const auto& m = internalModuleRecord(id);
+    String moduleName = internalModuleString(m.nameOffset, m.nameLength);
+    source = makeInternalModuleSource(internalModuleSource(id), moduleName, internalModuleString(m.urlOffset, m.urlLength), internalModuleProvenance(id));
+    auto* executable = createExecutableFromText(vm, source, moduleName, id);
+    ParserError error;
+    JSC::recursivelyGenerateUnlinkedCodeBlocksForFunction(vm, executable, source, error);
+    return error.isValid() ? nullptr : JSC::encodeBuiltinFunction(vm, executable, source, bun_internal_modules_header.sourceStamp, nullptr, JSC::BytecodeCacheUpdatable::No);
+}
 
 static NEVER_INLINE JSC::JSValue generateInternalModuleFromText(JSC::JSGlobalObject* globalObject, JSC::VM& vm, uint32_t id)
 {
@@ -245,10 +274,10 @@ static NEVER_INLINE JSC::JSValue generateInternalModuleFromText(JSC::JSGlobalObj
             if (executable)
                 s_internalModulesFromBytecode.fetch_add(1, std::memory_order_relaxed);
         }
+        if (StartupSnapshot::isReading()) [[unlikely]]
+            executable = StartupSnapshot::decodeModule(vm, id, source);
         if (!executable) {
-            JSC::BuiltinSourceMetadata metadata { static_cast<unsigned>(source.length()), static_cast<unsigned>(strlen("function (")), 0, static_cast<int>(strlen("})\n")), false, true };
-            executable = createBuiltinExecutable(vm, source, metadata, Identifier::fromString(vm, moduleName), ImplementationVisibility::Public, ConstructorKind::None, ConstructAbility::CannotConstruct, InlineAttribute::None);
-            prefillSourceProviderCache(vm, source, id);
+            executable = createExecutableFromText(vm, source, moduleName, id);
             s_internalModulesFromSource.fetch_add(1, std::memory_order_relaxed);
         }
         if (outlivesGlobal)
@@ -402,7 +431,7 @@ void InternalModuleRegistry::finishCreation(VM& vm)
 
 Structure* InternalModuleRegistry::createStructure(VM& vm, JSGlobalObject* globalObject)
 {
-    return Structure::create(vm, globalObject, jsNull(), TypeInfo(InternalFieldTupleType, StructureFlags), info(), 0, 0);
+    return Structure::create(vm, globalObject, jsNull(), TypeInfo(ObjectType, StructureFlags), info(), 0, 0);
 }
 
 static void appendToModuleLoadList(JSGlobalObject* globalObject, JSArray* list, uint32_t id)
@@ -437,6 +466,7 @@ JSValue InternalModuleRegistry::requireId(JSGlobalObject* globalObject, VM& vm, 
 
     auto value = internalField(id).get();
     if (!value || value.isUndefined()) {
+        StartupSnapshot::ModuleLoadScope recorded(globalObject, id);
         value = createInternalModuleById(globalObject, vm, id);
         RETURN_IF_EXCEPTION(throwScope, {});
         internalField(id).set(vm, this, value);
@@ -528,6 +558,7 @@ JSC_DEFINE_HOST_FUNCTION(InternalModuleRegistry::jsCreateInternalModuleById, (JS
     RETURN_IF_EXCEPTION(throwScope, {});
 
     auto registry = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject)->internalModuleRegistry();
+    StartupSnapshot::ModuleLoadScope recorded(lexicalGlobalObject, id);
     auto mod = registry->createInternalModuleById(lexicalGlobalObject, vm, static_cast<Field>(id));
     RETURN_IF_EXCEPTION(throwScope, {});
     registry->internalField(static_cast<Field>(id)).set(vm, registry, mod);

@@ -169,6 +169,11 @@ impl TimeoutObject {
         self.phase.set(Phase::Cleared);
     }
 
+    pub(super) fn mark_as_fired(&self) {
+        self.event_loop_timer.disarm();
+        self.phase.set(Phase::Idle);
+    }
+
     /// `cancel` on behalf of script.
     pub(super) fn clear(&self, vm: &VirtualMachine) {
         let live = match self.phase.get() {

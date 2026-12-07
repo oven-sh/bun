@@ -99,6 +99,13 @@ export default b.declarations(
       "jsFunctionSetHeapProfileNearHeapLimit",
       "jsFunctionSetHeapSnapshotNearHeapLimit",
     ),
+    ...nativeBindings(
+      "NewCppFunction",
+      "StartupSnapshot.cpp",
+      "jsFunctionIsBuildingSnapshot",
+      "jsFunctionLoadSnapshotBuilder",
+    ),
+    ...nativeBindings("Bindgen", "Timer.bind.ts", "markAsFired"),
   ),
   extendAll(externalValueFeatures, ...nativeBindings("Cpp", "NodeV8Serdes.cpp", "Bun::createV8SerdesBinding")),
   extendAll(["ParseArgs"], ...nativeBindings("Bindgen", "parse_args.bind.ts", "parseArgs")),

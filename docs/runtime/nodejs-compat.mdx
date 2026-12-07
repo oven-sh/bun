@@ -159,7 +159,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:v8`](https://nodejs.org/api/v8.html)
 
-🟡 Heap snapshots, heap statistics, CPU and heap profiles, `GCProfiler`, `promiseHooks`, `queryObjects()` and code coverage (`takeCoverage()`, `NODE_V8_COVERAGE`) are implemented. The heap statistics describe JavaScriptCore's heap, and `getCppHeapStatistics()` is always empty. `setFlagsFromString()` only acts on `--expose-gc`. Bun cannot build a startup snapshot, so `startupSnapshot.isBuildingSnapshot()` is always `false`. `serialize()`, `deserialize()` and the serializer classes use V8's wire format, which `deserialize()` of `bun:jsc` does not read. For profiling, see also [`bun:jsc`](/project/benchmarking#javascript-heap-stats).
+🟡 Heap snapshots, heap statistics, CPU and heap profiles, `GCProfiler`, `promiseHooks`, `queryObjects()` and code coverage (`takeCoverage()`, `NODE_V8_COVERAGE`) are implemented. The heap statistics describe JavaScriptCore's heap, and `getCppHeapStatistics()` is always empty. `setFlagsFromString()` only acts on `--expose-gc`. `startupSnapshot` is implemented, with [some limits](#startup-snapshots). `serialize()`, `deserialize()` and the serializer classes use V8's wire format, which `deserialize()` of `bun:jsc` does not read. For profiling, see also [`bun:jsc`](/project/benchmarking#javascript-heap-stats).
 
 ### [`node:vm`](https://nodejs.org/api/vm.html)
 
@@ -542,8 +542,23 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 Bun accepts the [command-line options of Node.js](https://nodejs.org/api/cli.html). `bun <file>`, `bun run <file>` and `bun test` also read them from `NODE_OPTIONS`. An option that Node.js does not allow there ends the process with exit code `9`. Standalone executables do not read `NODE_OPTIONS`.
 
 - `--max-old-space-size`, `--max-old-space-size-percentage` and `--max-heap-size` limit JavaScriptCore's heap. Without them, the heap has no limit.
-- Most other V8 options are accepted and have no effect. So are `--build-snapshot`, `--snapshot-blob`, `--experimental-sea-config`, `--secure-heap`, `--openssl-config`, `--icu-data-dir` and `--use-strict`.
+- Most other V8 options are accepted and have no effect. So are `--experimental-sea-config`, `--secure-heap`, `--openssl-config`, `--icu-data-dir` and `--use-strict`.
 - Where Bun has an option of the same name, such as `--check`, `-c` or `-i`, `bun` keeps its own meaning.
+
+## Startup snapshots
+
+`--build-snapshot` runs a builder script and saves the state that it leaves. `--snapshot-blob` starts from that state and does not run the script again. The builder registers callbacks with [`v8.startupSnapshot`](https://nodejs.org/api/v8.html#startup-snapshot-api).
+
+```sh
+bun --snapshot-blob app.blob --build-snapshot builder.js
+bun --snapshot-blob app.blob index.js
+```
+
+- A blob is code. Load only blobs that you trust as much as an executable.
+- A blob works with one build of Bun, on one platform and architecture, and under the command that built it (`bun` or `node`). Bun and Node.js cannot read each other's blobs.
+- The builder is a CommonJS script in JavaScript. Its `require()` loads built-in modules only.
+- A value that Bun cannot save ends the build with exit code `14`, and the message says what refers to the value. Among these are open handles, most instances of native classes, unfinished generators, and pending promises that an `await` or a callback under `AsyncLocalStorage` waits for. Under `bun`, end each `console.count()`, `console.time()` and `console.group()` before the builder ends.
+- `bun` ignores a `--snapshot-blob` in `NODE_OPTIONS`, and `bun test` ignores both flags.
 
 ## Permission model
 

@@ -51816,6 +51816,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/conditions-on-results-of-calls-in-cycles.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/contextual-signatures-in-a-cycle.test.ts": {
     "default": 3000,
     "asan": 12000

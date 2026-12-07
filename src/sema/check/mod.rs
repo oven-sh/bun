@@ -5770,6 +5770,55 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// True if `checkExpressionCached` assigns the type of `e`, even if that isn't the only check of `e`, as for the body of
+    /// an arrow function. If that body is in parentheses, `checkIfExpressionRefinesAnyParameter` assigns the type of what's
+    /// in them, and `getReturnTypeFromBody` reads that of the whole.
+    fn is_assigned_by_check_expression_cached(&self, file: FileId, e: ExprId) -> bool {
+        use crate::bind::Parent;
+        self.is_checked_by_check_expression_cached(file, e)
+            || matches!(self.bound(file).parent_of_expr(e), Parent::FnBody(_))
+                && !is_parenthesized(self.hir(file), e)
+    }
+
+    /// Returns the expression that the object literal member `p` is part of and whose type `checkExpressionCached` assigns.
+    fn cached_expression_around(&self, file: FileId, p: PropId) -> Option<ExprId> {
+        use crate::bind::Parent;
+        let bound = self.bound(file);
+        let mut e = bound.prop_owner[p.idx()];
+        while e.is_some() {
+            if self.is_assigned_by_check_expression_cached(file, e) {
+                return Some(e);
+            }
+            e = match bound.parent_of_expr(e) {
+                Parent::Expr(parent) => parent,
+                Parent::Prop(p) => bound.prop_owner[p.idx()],
+                _ => return None,
+            };
+        }
+        None
+    }
+
+    /// True if `checkExpressionCached` assigns the result of `q`, or the type of an object literal that it's a member of.
+    fn is_assigned_in_expression(&self, q: Query) -> bool {
+        match q {
+            Query::Expr(file, e) => self.is_assigned_by_check_expression_cached(file, e),
+            Query::LiteralProp(file, p) => self.cached_expression_around(file, p).is_some(),
+            _ => false,
+        }
+    }
+
+    /// True if `checkExpressionCached` has assigned a type, in a cycle that's in progress, to an expression that the object
+    /// literal member `p` is part of. So nothing checks `p` again.
+    fn is_member_of_assigned_expression(&self, file: FileId, p: PropId) -> bool {
+        let entry = self
+            .cached_expression_around(file, p)
+            .and_then(|e| self.provisional.get(&Query::Expr(file, e)));
+        entry.is_some_and(|entry| {
+            let scope = self.frames.get(entry.depth as usize);
+            scope.is_some_and(|frame| frame.serial == entry.serial)
+        })
+    }
+
     /// Changes whenever a computation is cut short at a point that depends on the depth of the
     /// caller: an instantiation limit was hit, or the native stack ran low.
     #[inline]
@@ -6630,6 +6679,18 @@ impl<'p, 's> Checker<'p, 's> {
             Some(from) if !flow => depth.max(from.saturating_sub(1)),
             _ => depth,
         });
+        // `checkExpressionCached` doesn't check it again, so it's valid until the query at which the cycle closed ends.
+        let scope = match from {
+            Some(from)
+                if !flow
+                    && from != 0
+                    && scope == Some(from)
+                    && self.is_assigned_in_expression(q) =>
+            {
+                Some(from - 1)
+            }
+            _ => scope,
+        };
         // TypeScript makes another query instead of the one behind the barrier, and that one marks the cycle.
         let barrier = match !is_behind_barrier && self.interrupted_cycle_at >= frame.serial {
             true => self.interrupted_barrier_in_progress(),
@@ -6857,7 +6918,7 @@ impl<'p, 's> Checker<'p, 's> {
             && self.early_parameters.is_empty()
             && match q {
                 Query::Expr(file, e) => {
-                    !self.is_checked_by_check_expression_cached(file, e)
+                    !self.is_assigned_by_check_expression_cached(file, e)
                         && match self.hir(file)[e].kind {
                             // After the error of a cycle, its return type is requested again.
                             ExprKind::Call(_) | ExprKind::New(_) => {
@@ -6867,7 +6928,10 @@ impl<'p, 's> Checker<'p, 's> {
                             _ => true,
                         }
                 }
-                Query::LiteralProp(..) => entry.raw == u64::from(TypeId::ERROR.0),
+                Query::LiteralProp(file, p) => {
+                    entry.raw == u64::from(TypeId::ERROR.0)
+                        && !self.is_member_of_assigned_expression(file, p)
+                }
                 _ => false,
             }
         {
@@ -6876,7 +6940,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `findResolutionCycleStartIndex` doesn't search below a resolution that has its result, and the rest is checked again.
         if entry.event_bits & 1 != 0
             && entry.from != 0
-            && matches!(q, Query::Expr(file, e) if !self.is_checked_by_check_expression_cached(file, e))
+            && matches!(q, Query::Expr(file, e) if !self.is_assigned_by_check_expression_cached(file, e))
             && self
                 .highest_frame_with_result()
                 .is_some_and(|at| at >= entry.from as usize)

@@ -54,6 +54,34 @@ pub fn display_path(entry: &Entry) -> Result<std::borrow::Cow<'_, [u8]>, AllocEr
     Ok(strings::to_utf8_list_with_type(Vec::new(), os_path(entry, &mut wide)?)?.into())
 }
 
+/// The paths that a hard link can be to, the way [`display_path`] gives the path of that entry: the first is what its own header says.
+#[cfg(not(windows))]
+pub fn display_hard_link(
+    entry: &Entry,
+) -> Result<[Option<std::borrow::Cow<'_, [u8]>>; 2], AllocError> {
+    Ok([entry.hard_link().map(Into::into), None])
+}
+/// The second is for an entry whose path is a pax record where the link is a header field, or the reverse.
+#[cfg(windows)]
+pub fn display_hard_link(
+    entry: &Entry,
+) -> Result<[Option<std::borrow::Cow<'_, [u8]>>; 2], AllocError> {
+    let Some(name) = entry.hard_link() else {
+        return Ok([None, None]);
+    };
+    let read = |as_the_other| {
+        let mut wide = Vec::new();
+        bun_tar::compose::hard_link_to_utf16(entry, as_the_other, &mut wide)
+            .map_err(|_| AllocError)?;
+        Ok(strings::to_utf8_list_with_type(Vec::new(), &wide)?.into())
+    };
+    let other = match name.is_ascii() {
+        true => None,
+        false => Some(read(true)?),
+    };
+    Ok([Some(read(false)?), other])
+}
+
 /// A reader for an archive that is all in memory, gzipped or not. Fails for what is not one.
 pub fn open_memory(bytes: &[u8], dialect: Dialect) -> bun_tar::Result<MemoryDecoder<'_>> {
     MemoryDecoder::new(bytes, Options::for_host(dialect))

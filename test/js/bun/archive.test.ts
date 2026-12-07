@@ -1,5 +1,6 @@
+import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isRoot, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isGlibc, isLinux, isMacOS, isRoot, isWindows, tempDir } from "harness";
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,
@@ -52,14 +53,24 @@ function ustarEntry(name: string | Buffer, data: Buffer): Buffer {
   return Buffer.concat([ustarHeader(name, data.length), data, pad]);
 }
 
-function ustarSymlink(name: string, target: string): Buffer {
-  const h = ustarHeader(name, 0, "2");
+function ustarLink(typeflag: "1" | "2", name: string, target: string, size: number, mode?: Uint8Array): Buffer {
+  if (Buffer.byteLength(target) > 99) throw new Error("ustar link name too long: " + target);
+  const h = ustarHeader(name, size, typeflag, { mode });
   h.write(target, 157);
   h.write("        ", 148);
   let sum = 0;
   for (let i = 0; i < 512; i++) sum += h[i];
   h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
   return h;
+}
+
+function ustarSymlink(name: string, target: string): Buffer {
+  return ustarLink("2", name, target, 0);
+}
+
+// A hard link has no bytes behind its header, whatever `size` that states.
+function ustarHardLink(name: string, target: string, size: number = 0, mode?: Uint8Array): Buffer {
+  return ustarLink("1", name, target, size, mode);
 }
 
 // GNU tar base-256 ("binary") form of a numeric header field: the top bit of
@@ -1311,6 +1322,30 @@ describe("Bun.Archive", () => {
           links: [["out", "../outside"]],
           archives: [[file("out/a/b/new.txt")]],
           results: [refused("out/a/b/new.txt")],
+        },
+        "a hard link through a symlink": {
+          links: [["out", "../outside"]],
+          archives: [[file("a"), ustarHardLink("out/new.txt", "a")]],
+          results: [refused("out/new.txt")],
+        },
+        "a hard link through a symlink below a directory": {
+          links: [["deep/er/out", "../../../outside"]],
+          archives: [[file("a"), ustarHardLink("deep/er/out/new.txt", "a")]],
+          results: [refused("deep/er/out/new.txt")],
+        },
+        "a hard link to nothing through a symlink": {
+          links: [["out", "../outside"]],
+          archives: [[file("a"), ustarHardLink("out/new.txt", "nothing")]],
+          results: [1],
+        },
+        "a hard link to a file through a symlink": {
+          links: [["out", "../outside"]],
+          archives: [[file("a"), ustarHardLink("new.txt", "out/victim.txt"), ustarHardLink("again", "a")]],
+          results: [2],
+        },
+        "a hard link to a file through the symlink of an earlier archive": {
+          archives: [[ustarSymlink("out", "../outside")], [ustarHardLink("new.txt", "out/victim.txt")]],
+          results: [0, 0],
         },
         "a file through a symlink below a directory": {
           links: [["deep/er/out", "../../../outside"]],
@@ -2651,25 +2686,28 @@ describe("Bun.Archive", () => {
     });
 
     // Old tar writers repeat the size of the file in the header of a hard link, which has no body.
-    test("files() and extract() give a hard link whose header states a size no bytes", async () => {
+    test("files() and extract() read no bytes for a hard link whose header states a size", async () => {
       const archive = new Uint8Array(
         Buffer.concat([
           ustarEntry("a.txt", Buffer.from("AAAA")),
-          ustarHeader("link", 5000, "1"),
+          ustarHardLink("link", "a.txt", 5000),
+          // It names no file, and is passed over.
+          ustarHeader("nameless", 5000, "1"),
           ustarEntry("z.txt", Buffer.from("ZZ")),
           Buffer.alloc(1024),
         ]),
       );
       const sizes = [
         ["a.txt", 4],
-        ["link", 0],
+        ["link", 4],
         ["z.txt", 2],
       ];
       const files = await new Bun.Archive(archive).files();
       expect([...files].map(([name, file]) => [name, file.size])).toEqual(sizes);
 
       using dir = tempDir("archive-hard-link-size", {});
-      await new Bun.Archive(archive).extract(String(dir));
+      expect(await new Bun.Archive(archive).extract(String(dir))).toBe(3);
+      expect(readdirSync(String(dir)).sort()).toEqual(["a.txt", "link", "z.txt"]);
       expect(sizes.map(([name]) => [name, statSync(join(String(dir), String(name))).size])).toEqual(sizes);
     });
 
@@ -2836,6 +2874,648 @@ describe("Bun.Archive", () => {
     expect(stdout.trim()).toBe("rejected EFBIG big.bin");
     expect(readdirSync(join(String(dir), "out"))).toEqual([]);
     expect(exitCode).toBe(0);
+  });
+
+  describe("hard links", () => {
+    const bytes = (...entries: Buffer[]) => Buffer.concat([...entries, Buffer.alloc(1024)]);
+    const tar = (...entries: Buffer[]) => new Bun.Archive(bytes(...entries));
+    const file = (name: string, data: string = name) => ustarEntry(name, Buffer.from(data));
+    const padded = (body: Buffer) => Buffer.concat([body, Buffer.alloc((512 - (body.length % 512)) % 512)]);
+    // The GNU header for a name ("L") or a link name ("K") that the next header has no room for.
+    const gnuLong = (type: "L" | "K", value: string) => {
+      const body = Buffer.from(value + "\0");
+      return Buffer.concat([ustarHeader("././@LongLink", body.length, type), padded(body)]);
+    };
+    // The pax header for the entry behind it.
+    const pax = (records: Record<string, string>) => {
+      const body = Buffer.concat(
+        Object.entries(records).map(([key, value]) => {
+          const rest = Buffer.from(` ${key}=${value}\n`);
+          let length = rest.length + 1;
+          while (String(length).length + rest.length !== length) length++;
+          return Buffer.concat([Buffer.from(String(length)), rest]);
+        }),
+      );
+      return Buffer.concat([ustarHeader("PaxHeaders/x", body.length, "x"), padded(body)]);
+    };
+    // Each of `names` with the first of them that is the same file, or with null if there is none.
+    const sameFiles = (dir: unknown, names: string[]) => {
+      const first = new Map<string, string>();
+      return Object.fromEntries(
+        names.map(name => {
+          const stat = lstatSync(join(String(dir), name), { bigint: true, throwIfNoEntry: false });
+          if (!stat) return [name, null];
+          const key = `${stat.dev}:${stat.ino}`;
+          if (!first.has(key)) first.set(key, name);
+          return [name, first.get(key)];
+        }),
+      );
+    };
+    const texts = async (files: Map<string, File>) =>
+      Object.fromEntries(await Promise.all([...files].map(async ([name, file]) => [name, await file.text()])));
+    const read = (dir: unknown, names: string[]) =>
+      Object.fromEntries(names.map(name => [name, readFileSync(join(String(dir), name), "utf8")]));
+    const inspected = (archive: Bun.Archive) => Number(/files: (\d+)/.exec(Bun.inspect(archive))?.[1]);
+
+    test("extract() makes one, files() returns it, and Bun.inspect counts it", async () => {
+      // What GNU tar makes of a file with two names and a symlink to one of them.
+      const archive = tar(
+        ustarHeader("./", 0, "5"),
+        ustarSymlink("./link", "hard"),
+        file("./a", "hi\n"),
+        ustarHardLink("./hard", "./a"),
+      );
+      using dir = tempDir("archive-hard-link", {});
+      expect(await archive.extract(String(dir))).toBe(isWindows ? 2 : 3);
+      expect(sameFiles(dir, ["a", "hard"])).toEqual({ a: "a", hard: "a" });
+      expect(statSync(join(String(dir), "a")).nlink).toBe(2);
+      expect(readFileSync(join(String(dir), "hard"), "utf8")).toBe("hi\n");
+      if (!isWindows) expect(readFileSync(join(String(dir), "link"), "utf8")).toBe("hi\n");
+
+      expect(await texts(await archive.files())).toEqual({ "./a": "hi\n", "./hard": "hi\n" });
+      expect(inspected(archive)).toBe(2);
+    });
+
+    test("one can be in another directory than its file, and its header can state the size again", async () => {
+      const archive = tar(
+        file("lib/a"),
+        // Old writers give the size of the file in the header of the hard link.
+        ustarHardLink("bin/deep/hard", "lib/a", 5000),
+        // The type of the file can be in the mode.
+        ustarHardLink("typed", "lib/a", 0, Buffer.from("0100644\0")),
+        file("z"),
+        file("empty", ""),
+        ustarHardLink("empty2", "empty"),
+        ustarHardLink("empty3", "empty2"),
+      );
+      using dir = tempDir("archive-hard-link-nested", {});
+      expect(await archive.extract(String(dir))).toBe(7);
+      const names = ["lib/a", "bin/deep/hard", "typed", "z", "empty", "empty2", "empty3"];
+      const text = {
+        "lib/a": "lib/a",
+        "bin/deep/hard": "lib/a",
+        typed: "lib/a",
+        z: "z",
+        empty: "",
+        empty2: "",
+        empty3: "",
+      };
+      expect(sameFiles(dir, names)).toEqual({
+        "lib/a": "lib/a",
+        "bin/deep/hard": "lib/a",
+        typed: "lib/a",
+        z: "z",
+        empty: "empty",
+        empty2: "empty",
+        empty3: "empty",
+      });
+      expect(read(dir, names)).toEqual(text);
+      expect(await texts(await archive.files())).toEqual(text);
+      expect(inspected(archive)).toBe(7);
+    });
+
+    test.each([
+      ["an empty directory", {}],
+      ["a directory with files", { old: "old", kept: "kept" }],
+    ])("there is none to what extract() has not written as a file, into %s", async (_, before) => {
+      const archive = tar(
+        ustarHeader("dir/", 0, "5"),
+        ustarHardLink("forward", "later"),
+        file("later"),
+        ustarHardLink("ok", "later"),
+        ustarHardLink("missing", "nothing"),
+        ustarHardLink("of-directory", "dir"),
+        ustarSymlink("symlink", "later"),
+        ustarHardLink("of-symlink", "symlink"),
+        // The archive did not bring this file.
+        ustarHardLink("of-old", "old"),
+        // What is in the place of one that is not made stays.
+        ustarHardLink("kept", "nothing"),
+        ustarHardLink("later", "./later"),
+        ustarHardLink("", "later"),
+        // Without a name for its file, it is nothing, whatever size it states.
+        ustarHeader("nameless", 0, "1"),
+        ustarHeader("nameless-sized", 5000, "1"),
+      );
+      using dir = tempDir("archive-hard-link-none", before);
+      expect(await archive.extract(String(dir))).toBe(isWindows ? 3 : 4);
+      const made = isWindows ? ["dir", "later", "ok"] : ["dir", "later", "ok", "symlink"];
+      expect(readdirSync(String(dir)).sort()).toEqual([...Object.keys(before), ...made].sort());
+      expect(read(dir, [...Object.keys(before), "later", "ok"])).toEqual({ ...before, later: "later", ok: "later" });
+      expect(sameFiles(dir, [...Object.keys(before), "later", "ok"])).toEqual({
+        ...Object.fromEntries(Object.keys(before).map(name => [name, name])),
+        later: "later",
+        ok: "later",
+      });
+
+      expect(await texts(await archive.files())).toEqual({ later: "later", ok: "later" });
+      expect(inspected(archive)).toBe(2);
+    });
+
+    test("one stays with the bytes of its file, and the next one can be to it", async () => {
+      const archive = tar(
+        file("a", "first"),
+        file("b"),
+        ustarHardLink("h1", "a"),
+        ustarHardLink("h2", "h1"),
+        // Takes the place of a file.
+        ustarHardLink("b", "h2"),
+        ustarHardLink("h3", "b"),
+        // The names that it had keep what it was.
+        file("a", "second"),
+        ustarHardLink("h4", "a"),
+        // Again, over itself.
+        ustarHardLink("h4", "a"),
+      );
+      using dir = tempDir("archive-hard-link-chain", {});
+      const names = ["a", "b", "h1", "h2", "h3", "h4"];
+      const same = { a: "a", b: "b", h1: "b", h2: "b", h3: "b", h4: "a" };
+      const text = { a: "second", b: "first", h1: "first", h2: "first", h3: "first", h4: "second" };
+      // Again over what the first time has left.
+      for (let i = 0; i < 2; i++) {
+        expect(await archive.extract(String(dir))).toBe(9);
+        expect(sameFiles(dir, names)).toEqual(same);
+        expect(read(dir, names)).toEqual(text);
+      }
+      expect(statSync(join(String(dir), "b")).nlink).toBe(4);
+      // A name has what the last entry with it has.
+      expect(await texts(await archive.files())).toEqual(text);
+      expect(inspected(archive)).toBe(9);
+    });
+
+    test("one to a name that the file system takes for its own leaves the file", async () => {
+      using dir = tempDir("archive-hard-link-case", {});
+      const archive = tar(file("name", "kept"), ustarHardLink("NAME", "name"), ustarHardLink("other", "name"));
+      for (let i = 0; i < 2; i++) {
+        await archive.extract(String(dir));
+        expect(read(dir, ["name", "NAME", "other"])).toEqual({ name: "kept", NAME: "kept", other: "kept" });
+        expect(sameFiles(dir, ["name", "NAME", "other"])).toEqual({ name: "name", NAME: "name", other: "name" });
+      }
+    });
+
+    // What node-tar made a hard link to a file outside of the destination for.
+    test.each([
+      [
+        "an absolute path (GHSA-8qq5-rm4j-mr97)",
+        (outside: string) => [gnuLong("K", outside), ustarHardLink("h", "short")],
+      ],
+      [
+        "a path with .. (GHSA-34x7-hfp2-rc4v)",
+        () => [ustarHardLink("h", "../secret"), ustarHardLink("a/b/h", "../../../secret")],
+      ],
+      [
+        "a path through symlinks (GHSA-83g3-92jg-28cx)",
+        () => [
+          ustarSymlink("a/b/c/up", "../.."),
+          ustarSymlink("a/b/escape", "c/up/../.."),
+          ustarHardLink("h", "a/b/escape/secret"),
+        ],
+      ],
+      ["a path on a drive (GHSA-qffp-2rhf-9h96)", () => [ustarHardLink("h", "C:../secret")]],
+    ])("there is none to a file outside of the destination by %s", async (_, entries) => {
+      using dir = tempDir("archive-hard-link-outside", { "secret": "outside", "out": {} });
+      const [out, secret] = [join(String(dir), "out"), join(String(dir), "secret")];
+      const archive = tar(file("secret", "inside"), ...entries(secret), file("ok"), ustarHardLink("ok2", "ok"));
+      // The second time, the symlinks of the first are there.
+      for (let i = 0; i < 2; i++) {
+        await archive.extract(out);
+        expect(sameFiles(out, ["ok", "ok2"])).toEqual({ ok: "ok", ok2: "ok" });
+        expect({ text: readFileSync(secret, "utf8"), nlink: statSync(secret).nlink }).toEqual({
+          text: "outside",
+          nlink: 1,
+        });
+      }
+    });
+
+    test.skipIf(isWindows)("no symlink that was in the destination leads to the file", async () => {
+      using dir = tempDir("archive-hard-link-symlink", { "real": {} });
+      symlinkSync("real", join(String(dir), "via"));
+      const archive = tar(
+        file("via/a"),
+        ustarHardLink("through", "via/a"),
+        ustarHardLink("direct", "real/a"),
+        file("b"),
+        ustarHardLink("hb", "b"),
+      );
+      expect(await archive.extract(String(dir))).toBe(3);
+      expect(sameFiles(dir, ["real/a", "through", "direct", "b", "hb"])).toEqual({
+        "real/a": "real/a",
+        through: null,
+        direct: null,
+        b: "b",
+        hb: "b",
+      });
+    });
+
+    test.skipIf(isWindows)("one that is not made does not count as an entry that went through a symlink", async () => {
+      using dir = tempDir("archive-hard-link-detour", { "real": {}, "old": "old", "new": "new" });
+      symlinkSync("real", join(String(dir), "alias"));
+      symlinkSync("old", join(String(dir), "s"));
+      const archive = tar(
+        ustarHardLink("alias/h", "nothing"),
+        ustarSymlink("s", "new"),
+        file("a"),
+        ustarHardLink("h", "a"),
+      );
+      expect(await archive.extract(String(dir), { glob: "**" })).toBe(3);
+      expect(readlinkSync(join(String(dir), "s"))).toBe("new");
+      expect(readdirSync(join(String(dir), "real"))).toEqual([]);
+    });
+
+    test("only one that is made can fail for its path", async () => {
+      const deep = "d/".repeat(300) + "h";
+      using dir = tempDir("archive-hard-link-deep", {});
+      const skipped = tar(file("a"), ustarHardLink("h", "a"), gnuLong("L", deep), ustarHardLink("short", "nothing"));
+      expect(await skipped.extract(String(dir))).toBe(2);
+      const made = tar(file("a"), gnuLong("L", deep), ustarHardLink("short", "a"));
+      expect(await made.extract(String(dir)).catch(e => e.code)).toBe("ENAMETOOLONG");
+    });
+
+    // A hard link that is made is a file.
+    test.each([
+      ["a directory in its place", (entry: (name: string) => Buffer) => [entry("l"), ustarHeader("l/", 0, "5")]],
+      ["a file in it", (entry: (name: string) => Buffer) => [entry("l"), file("l/x")]],
+      ["a place in its own file", (entry: (name: string) => Buffer) => [entry("a/b")]],
+      ["the place of a directory", (entry: (name: string) => Buffer) => [ustarHeader("l/", 0, "5"), entry("l")]],
+    ])("extract() rejects for %s the way it does for a file", async (_, entries) => {
+      const failure = async (entry: (name: string) => Buffer) => {
+        using dir = tempDir("archive-hard-link-file", {});
+        return await tar(file("a"), ...entries(entry))
+          .extract(String(dir))
+          .then(
+            count => ({ count }),
+            e => ({ code: e.code, path: e.path }),
+          );
+      };
+      const asFile = await failure(name => file(name));
+      expect(asFile).toEqual({ code: expect.any(String), path: expect.any(String) });
+      expect(await failure(name => ustarHardLink(name, "a"))).toEqual(asFile);
+    });
+
+    test.each([
+      ["hard", {}, {}],
+      ["a", { a: "a" }, { a: "a" }],
+      ["!a", { x: "x", y: "y" }, { x: "x", y: "y" }],
+      [["a", "hard"], { a: "a", hard: "a" }, { a: "a", hard: "a" }],
+      [["a", "hard", "again"], { a: "a", hard: "a", again: "a" }, { a: "a", hard: "a", again: "a" }],
+      [["a", "again"], { a: "a" }, { a: "a" }],
+      ["*", { x: "x", a: "a", y: "y", hard: "a", again: "a" }, { x: "x", a: "a", y: "y", hard: "a", again: "a" }],
+    ])("the glob %p has to select the file too", async (glob, written, returned) => {
+      const archive = tar(file("x"), file("a"), file("y"), ustarHardLink("hard", "a"), ustarHardLink("again", "hard"));
+      using dir = tempDir("archive-hard-link-glob", {});
+      expect(await archive.extract(String(dir), { glob })).toBe(Object.keys(written).length);
+      expect(read(dir, readdirSync(String(dir)))).toEqual(written);
+      const linked = Object.entries(written as Record<string, string>).flatMap(([name, text]) =>
+        text === "a" ? [name] : [],
+      );
+      expect(sameFiles(dir, linked)).toEqual(Object.fromEntries(linked.map(name => [name, "a"])));
+      expect(await texts(await archive.files(glob))).toEqual(returned);
+    });
+
+    test.each([
+      [
+        "GNU headers",
+        (path?: string, link?: string) =>
+          Buffer.concat([...(link ? [gnuLong("K", link)] : []), ...(path ? [gnuLong("L", path)] : [])]),
+      ],
+      [
+        "pax records",
+        (path?: string, linkpath?: string) => pax({ ...(path && { path }), ...(linkpath && { linkpath }) }),
+      ],
+    ])("long and composed names in %s", async (_, named) => {
+      const long = "long/" + Buffer.alloc(120, "n").toString() + "/file";
+      const composed = "e\u0301/o\u0308";
+      const archive = tar(
+        named(long),
+        file("short", "long"),
+        named(undefined, long),
+        ustarHardLink("of-long", "short"),
+        named(long + "-link", long),
+        ustarHardLink("short", "short"),
+        named(composed),
+        file("short", "composed"),
+        named(composed + "-link", composed),
+        ustarHardLink("short", "short"),
+      );
+      using dir = tempDir("archive-hard-link-names", {});
+      expect(await archive.extract(String(dir))).toBe(5);
+      const [a, b] = readdirSync(String(dir)).filter(name => name !== "long" && name !== "of-long");
+      expect(b).toBeUndefined();
+      const inComposed = readdirSync(join(String(dir), a)).sort();
+      const names = [long, "of-long", long + "-link", ...inComposed.map(name => join(a, name))];
+      expect(sameFiles(dir, names)).toEqual({
+        [long]: long,
+        "of-long": long,
+        [long + "-link"]: long,
+        [names[3]]: names[3],
+        [names[4]]: names[3],
+      });
+      const files = await archive.files();
+      expect([...files.keys()].slice(0, 3)).toEqual([long, "of-long", long + "-link"]);
+      expect(await Promise.all([...files.values()].map(file => file.text()))).toEqual([
+        "long",
+        "long",
+        "long",
+        "composed",
+        "composed",
+      ]);
+      expect(inspected(archive)).toBe(5);
+    });
+
+    // GNU tar writes a pax record for a path that is not ASCII, and not for the path of a hard link to it.
+    test.each([
+      [
+        "the path a pax record and the link a header field",
+        (path: string) => [pax({ path }), file("p", "x")],
+        ustarHardLink,
+      ],
+      [
+        "the link a pax record and the path a header field",
+        (path: string) => [file(path, "x")],
+        (name: string, linkpath: string) => Buffer.concat([pax({ linkpath }), ustarHardLink(name, "p")]),
+      ],
+    ])("a name that is not ASCII, %s", async (_, entry, link) => {
+      for (const name of ["caf\u00e9", "cafe\u0301"]) {
+        const archive = tar(...entry(name), link("hard", name));
+        using dir = tempDir("archive-hard-link-pax", {});
+        expect(await archive.extract(String(dir))).toBe(2);
+        const other = readdirSync(String(dir)).find(it => it !== "hard")!;
+        expect(sameFiles(dir, [other, "hard"])).toEqual({ [other]: other, hard: other });
+        expect((await archive.files()).size).toBe(2);
+        expect(inspected(archive)).toBe(2);
+      }
+    });
+
+    test("a name in the prefix field", async () => {
+      const prefixed = (header: Buffer, prefix: string) => {
+        header.write(prefix, 345);
+        header.write("        ", 148);
+        let sum = 0;
+        for (let i = 0; i < 512; i++) sum += header[i];
+        header.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+        return header;
+      };
+      const archive = tar(
+        prefixed(ustarHeader("a", 1), "in/a/prefix"),
+        padded(Buffer.from("x")),
+        prefixed(ustarHardLink("h", "in/a/prefix/a"), "other"),
+      );
+      using dir = tempDir("archive-hard-link-prefix", {});
+      expect(await archive.extract(String(dir))).toBe(2);
+      expect(sameFiles(dir, ["in/a/prefix/a", "other/h"])).toEqual({
+        "in/a/prefix/a": "in/a/prefix/a",
+        "other/h": "in/a/prefix/a",
+      });
+      expect([...(await archive.files()).keys()]).toEqual(["in/a/prefix/a", "other/h"]);
+    });
+
+    test.skipIf(isWindows)("symlinks tell the files of the archive from what was there", async () => {
+      using dir = tempDir("archive-hard-link-written", { s: "old", keep: "old" });
+      const archive = tar(
+        file("a"),
+        file("x"),
+        ustarHardLink("h", "a"),
+        ustarSymlink("s", "a"),
+        ustarSymlink("x", "a"),
+        ustarSymlink("h", "x"),
+      );
+      expect(await archive.extract(String(dir))).toBe(4);
+      expect(readlinkSync(join(String(dir), "s"))).toBe("a");
+      expect(sameFiles(dir, ["a", "x", "h", "keep"])).toEqual({ a: "a", x: "x", h: "a", keep: "keep" });
+    });
+
+    test("files() gives one the bytes of its file without a copy", async () => {
+      const data = Buffer.alloc(4 * 1024 * 1024, "x");
+      const archive = tar(ustarEntry("big", data), ustarHardLink("hard", "big"), ustarHardLink("again", "hard"));
+      const files = await archive.files();
+      expect([...files.keys()]).toEqual(["big", "hard", "again"]);
+      for (const name of ["hard", "again"]) {
+        const hard = files.get(name)!;
+        expect({ name: hard.name, size: hard.size }).toEqual({ name, size: data.length });
+        expect(data.equals(await hard.bytes())).toBe(true);
+        expect(estimateShallowMemoryUsageOf(hard)).toBeLessThan(1024);
+      }
+      expect(estimateShallowMemoryUsageOf(files.get("big"))).toBeGreaterThanOrEqual(data.length);
+    });
+
+    // On Windows, the name of a file that another extraction is removing stays taken until that has closed it,
+    // and `extract()` rejects with EPERM for the file or the hard link that it then cannot put there.
+    test.skipIf(isWindows)(
+      "extractions into one directory at the same time do not fail for each other's files",
+      async () => {
+        const names = Array.from({ length: 200 }, (_, i) => `f${i}`);
+        const archive = bytes(
+          ...names.map(name => file(name)),
+          ...names.map(name => ustarHardLink("h" + name, name)),
+          ...names.map(name => ustarHardLink("d/h" + name, "h" + name)),
+        );
+        using dir = tempDir("archive-hard-link-concurrent", {});
+        for (let round = 0; round < 5; round++) {
+          const results = await Promise.allSettled(
+            Array.from({ length: 6 }, () => new Bun.Archive(archive).extract(String(dir))),
+          );
+          expect(results.filter(result => result.status === "rejected").map(result => String(result.reason))).toEqual(
+            [],
+          );
+        }
+        // One alone, over what they left.
+        expect(await new Bun.Archive(archive).extract(String(dir))).toBe(600);
+        expect(sameFiles(dir, ["f7", "hf7", "d/hf7"])).toEqual({ f7: "f7", hf7: "f7", "d/hf7": "f7" });
+      },
+    );
+
+    // A file system that has no hard links, or no more for a file.
+    const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
+    describe.skipIf(!isGlibc || !cc)("where the file system does not make one", () => {
+      const fixture = {
+        "shim.c": `
+          #include <errno.h>
+          #include <stdlib.h>
+          int linkat(int from, const char *target, int to, const char *path, int flags) {
+            errno = atoi(getenv("LINKAT_ERRNO"));
+            return -1;
+          }
+        `,
+        "extract.ts": `
+          import { readFileSync, readdirSync, statSync } from "node:fs";
+          const count = await new Bun.Archive(readFileSync("archive.tar"))
+            .extract("out")
+            .catch(e => (e.code ? e.code + " " + e.path + ": " : "") + e.message);
+          const files = Object.fromEntries(
+            readdirSync("out", { recursive: true })
+              .sort()
+              .map(name => [name, statSync("out/" + name)])
+              .filter(([, stat]) => stat.isFile())
+              .map(([name, stat]) => [
+                name,
+                [stat.nlink, (stat.mode & 0o777).toString(8), stat.size, Math.round(stat.mtimeMs / 1000)],
+              ]),
+          );
+          console.log(JSON.stringify({ count, files, a: files.a[2] < 100 ? readFileSync("out/a", "utf8") : "" }));
+        `,
+      };
+      async function extractWith(dir: string, env: Record<string, string>, archive: Buffer) {
+        const shim = join(dir, "shim.so");
+        const compiled = Bun.spawnSync({ cmd: [cc!, "-shared", "-fPIC", "-o", shim, join(dir, "shim.c")] });
+        expect(compiled.stderr.toString()).toBe("");
+        writeFileSync(join(dir, "archive.tar"), archive);
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "extract.ts"],
+          env: {
+            ...bunEnv,
+            LD_PRELOAD: [shim, bunEnv.LD_PRELOAD].filter(Boolean).join(":"),
+            ...env,
+          },
+          cwd: dir,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stdout: stdout.slice(0, 1), stderr, exitCode }).toEqual({ stdout: "{", stderr: "", exitCode: 0 });
+        return JSON.parse(stdout);
+      }
+      const extractWithout = (dir: string, errno: number, archive: Buffer) =>
+        extractWith(dir, { LINKAT_ERRNO: String(errno) }, archive);
+      const header = (name: string, type: string, mtime: number) =>
+        ustarHeader(name, type === "0" ? 1 : 0, type, {
+          mode: Buffer.from("0000640\0"),
+          mtime: Buffer.from(mtime.toString(8).padStart(11, "0") + "\0"),
+        });
+      const link = (name: string, target: string, mtime: number) => {
+        const h = header(name, "1", mtime);
+        h.write(target, 157);
+        h.write("        ", 148);
+        let sum = 0;
+        for (let i = 0; i < 512; i++) sum += h[i];
+        h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+        return h;
+      };
+
+      // EXDEV, EACCES, EPERM, EOPNOTSUPP, ENOSYS, EMLINK
+      test.concurrent.each([18, 13, 1, 95, 38, 31])("it is a copy after errno %d", async errno => {
+        using dir = tempDir("archive-hard-link-copy", fixture);
+        const archive = bytes(
+          header("a", "0", 1_000_000),
+          padded(Buffer.from("x")),
+          link("h", "a", 2_000_000),
+          link("d/h", "h", 3_000_000),
+        );
+        expect(await extractWithout(String(dir), errno, archive)).toEqual({
+          count: 3,
+          files: { a: [1, "640", 1, 1_000_000], "d/h": [1, "640", 1, 3_000_000], h: [1, "640", 1, 2_000_000] },
+          a: "x",
+        });
+      });
+
+      // EIO
+      test("extract() rejects after another errno", async () => {
+        using dir = tempDir("archive-hard-link-eio", fixture);
+        const archive = bytes(file("a"), ustarHardLink("h", "a"));
+        expect(await extractWithout(String(dir), 5, archive)).toEqual({
+          count: expect.stringMatching(/^EIO h: /),
+          files: { a: [1, "644", 1, 0] },
+          a: "a",
+        });
+      });
+
+      test("the copies add up to no more than the archive can hold", async () => {
+        using dir = tempDir("archive-hard-link-budget", fixture);
+        // 33 MiB of nothing, three times, from 3 KiB: 64 MiB is the least that an archive can hold.
+        const archive = bytes(
+          oldGnuSparseEntry("a", 33 * 1024 * 1024, []),
+          ustarHardLink("h1", "a"),
+          ustarHardLink("h2", "a"),
+        );
+        const { count, files } = await extractWithout(String(dir), 95, archive);
+        expect({ count, files: Object.keys(files) }).toEqual({
+          count: "The archive has too many hard links",
+          files: ["a", "h1"],
+        });
+      });
+
+      // Somebody else who writes to the destination puts a symlink in the place of a file, between the look
+      // at the file and the hard link to it. A kernel makes a hard link to a symlink.
+      test.concurrent.each([
+        // Linux links the file that it has open, whatever its name has become.
+        ["the open file", {}, { count: 5, b: "file x", same: true }],
+        // Without `/proc` and the capability, and on other systems, the link is by name.
+        ["its name", { LINKAT_BY_NAME: "1" }, { count: 4, b: "none", same: false }],
+      ])(
+        "no symlink that takes the place of the file gets another name, with a link to %s",
+        async (_, env, expected) => {
+          using dir = tempDir("archive-hard-link-swap", {
+            "outside": "outside",
+            "shim.c": `
+            #define _GNU_SOURCE
+            #include <dlfcn.h>
+            #include <errno.h>
+            #include <stdlib.h>
+            #include <string.h>
+            #include <unistd.h>
+            int linkat(int from, const char *target, int to, const char *path, int flags) {
+              static int (*real)(int, const char *, int, const char *, int);
+              static int swapped;
+              if (!real) real = dlsym(RTLD_NEXT, "linkat");
+              int by_name = target[0] != 0 && strncmp(target, "/proc/", 6) != 0;
+              if (!by_name && getenv("LINKAT_BY_NAME")) {
+                errno = ENOENT;
+                return -1;
+              }
+              if (!swapped && strcmp(path, "b") == 0) {
+                swapped = 1;
+                unlink("out/a");
+                symlink("../outside", "out/a");
+              }
+              return real(from, target, to, path, flags);
+            }
+          `,
+            "extract.ts": `
+            import { lstatSync, readFileSync, readlinkSync } from "node:fs";
+            const count = await new Bun.Archive(readFileSync("archive.tar")).extract("out");
+            const stat = name => lstatSync("out/" + name, { throwIfNoEntry: false });
+            const b = stat("b");
+            console.log(JSON.stringify({
+              count,
+              a: readlinkSync("out/a"),
+              b: !b ? "none" : b.isSymbolicLink() ? "symlink" : "file " + readFileSync("out/b", "utf8"),
+              same: b?.ino === stat("keep").ino,
+              ok: stat("ok").nlink,
+              outside: lstatSync("outside").nlink,
+            }));
+          `,
+          });
+          const archive = bytes(
+            file("a", "x"),
+            ustarHardLink("keep", "a"),
+            ustarHardLink("b", "a"),
+            file("ok"),
+            ustarHardLink("ok2", "ok"),
+          );
+          expect(await extractWith(String(dir), env, archive)).toEqual({
+            ...expected,
+            a: "../outside",
+            ok: 2,
+            outside: 1,
+          });
+        },
+      );
+    });
+
+    // It takes 260 MiB, and seconds where every byte of them is checked.
+    test.skipIf(isDebug || isASAN)("there is a limit to the paths of the files that one can be to", async () => {
+      // A megabyte of path each, of which 128 MiB are kept. Each is a gzip member of its own.
+      const named = (index: number, entry: Buffer) => {
+        const path = String(index).padStart(4, "0") + Buffer.alloc(1024 * 1024 - 64, "n").toString();
+        return Bun.gzipSync(Buffer.concat([pax({ path }), entry]));
+      };
+      const files = Array.from({ length: 130 }, (_, index) => named(index, file("short", "")));
+      const end = Bun.gzipSync(Buffer.alloc(1024));
+      // Without a hard link, and with one to a file whose path was kept, nothing is wrong.
+      const kept = new Bun.Archive(Buffer.concat([...files.slice(0, 2), ustarHardLink("h", "a"), end]));
+      expect(await kept.files().then(files => files.size)).toBe(2);
+      const left = new Bun.Archive(Buffer.concat([...files, Bun.gzipSync(ustarHardLink("h", "nothing")), end]));
+      expect(await left.files().catch(e => e.message)).toBe("The archive has too many hard links");
+    });
   });
 
   describe("extract with glob patterns", () => {

@@ -47,13 +47,21 @@ impl Options {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkKind {
+    Symbolic,
+    /// Of an entry that has no bytes of its own.
+    Hard,
+}
+
 #[derive(Debug, Default)]
 pub struct Entry {
     path: Vec<u8>,
     path_is_utf8: bool,
     path_is_final: bool,
     link: Vec<u8>,
-    is_symlink: bool,
+    link_is_utf8: bool,
+    link_kind: Option<LinkKind>,
     mode: u32,
     size: i64,
     mtime: Option<i64>,
@@ -73,7 +81,15 @@ impl Entry {
         self.path_is_final
     }
     pub fn symlink(&self) -> Option<&[u8]> {
-        self.is_symlink.then_some(&self.link[..])
+        (self.link_kind == Some(LinkKind::Symbolic)).then_some(&self.link[..])
+    }
+    /// The path of an earlier entry that this one is another name for, which a damaged header leaves empty. Whatever [`kind`](Self::kind) says, the entry has no bytes.
+    pub fn hard_link(&self) -> Option<&[u8]> {
+        (self.link_kind == Some(LinkKind::Hard)).then_some(&self.link[..])
+    }
+    /// The target is a pax record that [`Charset`] could convert. Otherwise its encoding is unknown.
+    pub fn link_is_utf8(&self) -> bool {
+        self.link_is_utf8
     }
     /// One of `S::IF*`, or what the mode field held for the few types that say nothing about it.
     pub fn filetype(&self) -> u32 {
@@ -1335,6 +1351,7 @@ impl Reader {
         if !self.pax_link.is_empty() {
             let converts = !utf8 || self.converts(&self.pax_link)?;
             assign(&mut self.entry.link, slice_to_nul(&self.pax_link))?;
+            self.entry.link_is_utf8 = utf8 && converts;
             if !converts {
                 status = Status::Warn;
             }
@@ -1371,6 +1388,7 @@ impl Reader {
                     }
                     Collect::LongLink => {
                         assign(&mut self.entry.link, slice_to_nul(value))?;
+                        self.entry.link_is_utf8 = false;
                         self.link_may_point_outside |= npm::may_point_outside(value);
                     }
                     _ => {
@@ -1646,6 +1664,9 @@ impl Reader {
             entry.size = 0;
             self.bytes_remaining = 0;
         };
+        if matches!(self.typeflag, b'1' | b'2') && self.entry.link.is_empty() {
+            assign(&mut self.entry.link, slice_to_nul(header::linkname(h)))?;
+        }
         match self.typeflag {
             b'1' => {
                 if self.entry.size > 0 {
@@ -1661,12 +1682,12 @@ impl Reader {
                         self.bytes_remaining = 0;
                     }
                 }
+                if self.entry.size == 0 {
+                    self.entry.link_kind = Some(LinkKind::Hard);
+                }
             }
             b'2' => {
-                self.entry.is_symlink = true;
-                if self.entry.link.is_empty() {
-                    assign(&mut self.entry.link, slice_to_nul(header::linkname(h)))?;
-                }
+                self.entry.link_kind = Some(LinkKind::Symbolic);
                 no_body(&mut self.entry, S::IFLNK);
             }
             b'3' => no_body(&mut self.entry, S::IFCHR),

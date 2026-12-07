@@ -76,7 +76,7 @@ describe("the tar reader", () => {
       [
         'directory perm=644 size=0 mtime=0 path="d/"',
         'symlink perm=644 size=0 mtime=0 path="l" -> "../target"',
-        'type-0 perm=644 size=0 mtime=0 path="h"',
+        'type-0 perm=644 size=0 mtime=0 path="h" => "f"',
         'character-device perm=644 size=0 mtime=0 path="c"',
         'block-device perm=644 size=0 mtime=0 path="b"',
         'fifo perm=644 size=0 mtime=0 path="p"',

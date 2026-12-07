@@ -14,6 +14,7 @@ use crate::webcore::blob::{
 };
 use crate::webcore::s3::credentials_jsc::copy_options;
 use crate::webcore::{Blob, BlobExt as _, EncodingLabel, TextDecoder};
+use bun_archive::extract::Role;
 use bun_archive::input::{FilePath, FileRange, Input, Location, SharedBytes, View};
 use bun_archive::pack::{self, NewFile, Origin, Recipe};
 use bun_archive::{Failure, extract, tar, zip};
@@ -291,11 +292,38 @@ fn count_files_in_tar(data: &[u8]) -> usize {
     };
     let mut count = 0;
     while let Ok(Some(entry)) = reader.next_entry() {
-        if entry.kind() == bun_sys::FileKind::File {
-            count += 1;
+        match extract::role(entry) {
+            Role::File => count += 1,
+            // It counts if it is to a file, and until here nothing has kept the names of those.
+            Role::HardLink => return count_files_and_links_in_tar(data).unwrap_or(count),
+            _ => {}
         }
     }
     count
+}
+
+/// What `files()` returns. A damaged archive has those in front of the damage.
+#[optimize(size)]
+fn count_files_and_links_in_tar(data: &[u8]) -> Fallible<usize> {
+    let mut reader = bun_archive::open_memory(data, tar::Dialect::General)?;
+    let mut files = extract::LinkTargets::new(data.len());
+    let mut count = 0;
+    while let Ok(Some(entry)) = reader.next_entry() {
+        let role = extract::role(entry);
+        if !matches!(role, Role::File | Role::HardLink) {
+            continue;
+        }
+        let destination = extract::destination_of(&bun_archive::display_path(entry)?, false)?;
+        let destination = destination.unwrap_or_default();
+        if role == Role::HardLink && files.target_of(entry, &destination)?.is_none() {
+            continue;
+        }
+        count += 1;
+        if !destination.is_empty() {
+            files.add(&destination, ())?;
+        }
+    }
+    Ok(count)
 }
 
 /// A zip archive can start with anything, so it is what remains.
@@ -1316,8 +1344,14 @@ enum Outcome {
 
 struct FileEntry {
     path: Box<[u8]>,
-    data: Vec<u8>,
+    data: FileData,
     modified: Modified,
+}
+
+enum FileData {
+    Bytes(Vec<u8>),
+    /// A hard link, with the index of the file that has the bytes.
+    SameAs(usize),
 }
 
 enum Modified {
@@ -1429,7 +1463,7 @@ impl Opened {
         })?;
         let files = files.into_iter().map(|file| FileEntry {
             path: file.name.into(),
-            data: file.data,
+            data: FileData::Bytes(file.data),
             modified: match file.modified {
                 bun_zip::Modified::Utc(ms) => Modified::Ms(ms as f64),
                 bun_zip::Modified::Local(time) => Modified::Local(time),
@@ -1451,16 +1485,22 @@ fn with_filter<T>(
 
 fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec<FileEntry>> {
     let mut reader = bun_archive::open_memory(data, tar::Dialect::General)?;
-    let mut entries = Vec::new();
+    let mut entries: Vec<FileEntry> = Vec::new();
+    // By where `extract()` puts them, from the first hard link on.
+    let mut linkable: Option<extract::LinkTargets<usize>> = None;
     while let Some(entry) = reader.next_entry()? {
-        if entry.kind() != bun_sys::FileKind::File {
+        let role = extract::role(entry);
+        if !matches!(role, Role::File | Role::HardLink) {
             continue;
         }
         let path = bun_archive::display_path(entry)?;
+        let destination = match globs.is_some() || linkable.is_some() || role == Role::HardLink {
+            true => extract::destination_of(&path, false)?,
+            false => None,
+        };
         if let Some(globs) = globs {
             // All that `extract()` selects, and what is asked for by its key.
-            let destination = extract::destination_of(&path, false)?;
-            let verdict = match destination.map(|it| judge(globs, &it)) {
+            let verdict = match destination.as_ref().map(|it| judge(globs, it)) {
                 None | Some(extract::Verdict::NotSelected) => judge(globs, &path),
                 Some(verdict) => verdict,
             };
@@ -1469,11 +1509,31 @@ fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec
             }
         }
         let path = Box::from(path);
-        let size = usize::try_from(entry.size().max(0)).expect("int cast");
         let modified = Modified::Ms(entry.mtime() as f64 * 1000.0);
-
-        let mut data = Vec::new();
-        reader.read_data(size, &mut data)?;
+        let destination = destination.unwrap_or_default();
+        let data = if role == Role::HardLink {
+            let linkable = match &mut linkable {
+                Some(linkable) => linkable,
+                None => linkable.insert(by_destination(&entries, data.len())?),
+            };
+            // Like `extract()`, which makes it only of a file that it has written.
+            match linkable.target_of(entry, &destination)? {
+                Some((_, file)) => FileData::SameAs(file),
+                None => continue,
+            }
+        } else {
+            let size = usize::try_from(entry.size().max(0)).expect("int cast");
+            let mut data = Vec::new();
+            reader.read_data(size, &mut data)?;
+            FileData::Bytes(data)
+        };
+        if let Some(linkable) = linkable.as_mut().filter(|_| !destination.is_empty()) {
+            let file = match data {
+                FileData::Bytes(_) => entries.len(),
+                FileData::SameAs(file) => file,
+            };
+            linkable.add(&destination, file)?;
+        }
         entries.push(FileEntry {
             path,
             data,
@@ -1481,6 +1541,21 @@ fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec
         });
     }
     Ok(entries)
+}
+
+/// The files that a hard link behind them can be to.
+#[optimize(size)]
+fn by_destination(
+    entries: &[FileEntry],
+    archive_len: usize,
+) -> Fallible<extract::LinkTargets<usize>> {
+    let mut files = extract::LinkTargets::new(archive_len);
+    for (index, file) in entries.iter().enumerate() {
+        if let Some(destination) = extract::destination_of(&file.path, false)? {
+            files.add(&destination, index)?;
+        }
+    }
+    Ok(files)
 }
 
 fn gzip(data: &[u8], level: Level) -> Fallible<Vec<u8>> {
@@ -2116,8 +2191,23 @@ impl ReadBytesHandler for WaitingForBytes {
 fn files_to_js(global: &JSGlobalObject, files: Vec<FileEntry>) -> JsResult<JSValue> {
     let map = JSMap::create(global);
     let map_ref = JSMap::from_js(&map).expect("a Map was just made");
+    let has_links = files
+        .iter()
+        .any(|file| matches!(file.data, FileData::SameAs(_)));
+    // Of each file so far, for the hard links to them.
+    let mut stores = Vec::new();
     for entry in files {
-        let blob = Blob::create_with_bytes_and_allocator(entry.data, global, false);
+        let is_link = matches!(entry.data, FileData::SameAs(_));
+        let blob = match entry.data {
+            FileData::Bytes(data) => Blob::create_with_bytes_and_allocator(data, global, false),
+            FileData::SameAs(file) => match &stores[file] {
+                Some(store) => Blob::init_with_store(Clone::clone(store), global),
+                None => Blob::create_with_bytes_and_allocator(Vec::new(), global, false),
+            },
+        };
+        if has_links {
+            stores.push(blob.store().cloned());
+        }
         blob.is_jsdom_file.set(true);
         blob.name.set(bun_core::String::clone_utf8(&entry.path));
         blob.last_modified.set(match entry.modified {
@@ -2126,7 +2216,15 @@ fn files_to_js(global: &JSGlobalObject, files: Vec<FileEntry>) -> JsResult<JSVal
         });
 
         let name_js = blob.name.get().to_js(global)?;
-        let blob_js = blob.into_js(global);
+        let blob_js = match is_link {
+            false => blob.into_js(global),
+            // The file has told the collector of the bytes.
+            true => {
+                blob.reported_estimated_size
+                    .set(blob.name.get().byte_slice().len());
+                crate::webcore::blob::js::to_js(Blob::new(blob), global)
+            }
+        };
         map_ref.set(global, name_js, blob_js)?;
     }
     Ok(map)
@@ -2380,22 +2478,31 @@ pub(crate) mod testing {
                         entry.size(),
                         entry.mtime(),
                     );
+                    // A name that is not UTF-8 has one unit for each byte.
+                    let from_wide = |wide: Vec<u16>, is_utf8: bool| match is_utf8 {
+                        true => String::from_utf16_lossy(&wide).into_bytes(),
+                        false => wide.into_iter().map(|unit| unit as u8).collect(),
+                    };
                     let mut wide = Vec::new();
                     if options.windows && tar::compose::to_utf16(entry, &mut wide).is_ok() {
-                        // A name that is not UTF-8 has one unit for each byte.
-                        let name = if entry.path_is_utf8() {
-                            String::from_utf16_lossy(&wide).into_bytes()
-                        } else {
-                            wide.into_iter().map(|unit| unit as u8).collect()
-                        };
-                        write_name(&mut log, &name);
+                        write_name(&mut log, &from_wide(wide, entry.path_is_utf8()));
                     } else {
                         write_name(&mut log, entry.path());
                     }
-                    // Nothing reads a link's target on Windows.
+                    // Nothing reads the target of a symlink on Windows.
                     if let Some(target) = entry.symlink().filter(|_| !options.windows) {
                         log.push_str(" -> ");
                         write_name(&mut log, target);
+                    }
+                    if let Some(target) = entry.hard_link() {
+                        log.push_str(" => ");
+                        let mut wide = Vec::new();
+                        let to_wide = tar::compose::hard_link_to_utf16(entry, false, &mut wide);
+                        if options.windows && to_wide.is_ok() {
+                            write_name(&mut log, &from_wide(wide, entry.link_is_utf8()));
+                        } else {
+                            write_name(&mut log, target);
+                        }
                     }
                     log.push('\n');
                     skip = match options.skip {

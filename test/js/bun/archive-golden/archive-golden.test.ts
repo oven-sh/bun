@@ -55,6 +55,36 @@ describe("Bun.Archive reads archives the way it was recorded to", () => {
     }
   });
 
+  // A hard link is the one entry that the three read in ways of their own: by the file on disk, by the
+  // files that were returned, and by name alone.
+  test.skipIf(!isPosix)("files() returns the files that extract() writes, and Bun.inspect counts them", async () => {
+    const resolved = (key: string) => {
+      const names: string[] = [];
+      for (const name of key.split(/[\/\\]/)) {
+        if (name === "..") names.pop();
+        else if (name !== "" && name !== ".") names.push(name);
+      }
+      return "/" + names.join("/");
+    };
+    const wrong: unknown[] = [];
+    for (const c of cases) {
+      if (!c.extract.startsWith("extracted ") || c.files === "rejected\n") continue;
+      const archive = new Bun.Archive(c.archive);
+      const files = await archive.files();
+      const keys = new Set([...files.keys()].map(resolved));
+      const written = [...c.extract.matchAll(/^file ("(?:[^"\\]|\\.)*") /gm)].map(([, path]) =>
+        Buffer.from(JSON.parse(path), "latin1").toString(),
+      );
+      const missing = written.filter(path => !keys.has(path));
+      // It counts entries, and two of them can have one name.
+      const counted = Number(/files: (\d+)/.exec(Bun.inspect(archive))?.[1]);
+      if (missing.length > 0 || !(counted >= files.size)) {
+        wrong.push({ index: c.index, missing, counted, returned: files.size });
+      }
+    }
+    expect(wrong).toEqual([]);
+  });
+
   // Without openat2 or O_RESOLVE_BENEATH, other code has to come to the same results.
   test.skipIf(!isPosix)("extract() when the kernel is not asked to resolve paths", async () => {
     using dir = tempDir("archive-golden", {});

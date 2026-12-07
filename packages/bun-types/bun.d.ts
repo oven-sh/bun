@@ -8555,7 +8555,8 @@ declare module "bun" {
        * - `"ignore"`, `null`, `undefined`: The process has no standard input (default)
        * - `"pipe"`: The process has a new {@link FileSink} for standard input
        * - `"inherit"`: The process inherits the standard input of the current process
-       * - `ArrayBufferView`, `Blob`, `Bun.file()`, `Response`, `Request`: The process reads from buffer/stream.
+       * - `ArrayBufferView`, `Blob`, `Response`, `Request`: The process reads from buffer/stream.
+       * - `Bun.file(path)`: The process reads from the file. Bun opens the file before it starts the process and does not create it. If Bun cannot open the file (for example, the file does not exist), the spawn throws.
        * - `number`: The process reads from the file descriptor
        *
        * For stdout and stderr you may pass:
@@ -8585,6 +8586,7 @@ declare module "bun" {
        * - `"pipe"`: The process has a new {@link FileSink} for standard input
        * - `"inherit"`: The process inherits the standard input of the current process
        * - `ArrayBufferView`, `Blob`: The process reads from the buffer
+       * - `Bun.file(path)`: The process reads from the file. Bun opens the file before it starts the process and does not create it. If Bun cannot open the file (for example, the file does not exist), the spawn throws.
        * - `number`: The process reads from the file descriptor
        *
        * @default "ignore"

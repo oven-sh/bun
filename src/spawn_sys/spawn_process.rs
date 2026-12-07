@@ -14,10 +14,14 @@ use bun_core::CStrList;
 use bun_core::CStrRef;
 #[cfg(target_os = "macos")]
 use bun_core::Output;
+#[cfg(unix)]
+use bun_core::ZStr;
 use bun_sys::{self, Fd, File};
 
 #[cfg(not(windows))]
 use crate::posix_spawn::posix_spawn;
+#[cfg(unix)]
+use crate::posix_spawn::to_posix_path;
 #[cfg(unix)]
 use posix_spawn::{Actions as PosixSpawnActions, Attr as PosixSpawnAttr};
 
@@ -396,6 +400,15 @@ pub enum Stdio {
     Dup2(Dup2),
 }
 
+/// The flags that open a [`Stdio::Path`] at child fd `slot`. The child only reads fd 0, and the direction of an extra slot is unknown.
+pub fn path_open_flags(slot: usize) -> i32 {
+    match slot {
+        0 => bun_sys::O::RDONLY,
+        1 | 2 => bun_sys::O::WRONLY | bun_sys::O::CREAT,
+        _ => bun_sys::O::RDWR | bun_sys::O::CREAT,
+    }
+}
+
 #[derive(Default)]
 pub struct SpawnResult {
     pub pid: PidT,
@@ -555,6 +568,38 @@ impl PosixSpawnFdGuard {
         self.to_close_at_end.push(File::from_fd(moved));
         Ok(moved)
     }
+
+    /// Opens `path` here, where its error can name it: a failed file action has only an errno. `base` is where the child is when it runs the file actions.
+    fn open_read_slot(
+        &mut self,
+        actions: &mut PosixSpawnActions,
+        max_slot: i32,
+        slot: Fd,
+        base: &[u8],
+        path: &[u8],
+    ) -> crate::Result<bun_sys::Result<()>> {
+        let path = if base.is_empty() || path.first().is_none_or(|&first| first == b'/') {
+            to_posix_path(path)?
+        } else {
+            to_posix_path(&[base, b"/".as_slice(), path].concat())?
+        };
+        // O_NOCTTY: a terminal at this path becomes the controlling terminal of neither process.
+        let flags = path_open_flags(0) | bun_sys::O::NOCTTY;
+        let opened = match bun_sys::open(ZStr::from_cstr(&path), flags, 0) {
+            Ok(fd) => bun_sys::CloseOnDrop::new(fd),
+            Err(err) => return Ok(Err(err)),
+        };
+        let src = match self.source_above_slots(max_slot, opened.fd()) {
+            Ok(src) => src,
+            Err(err) => return Ok(Err(err)),
+        };
+        actions.dup2(src, slot)?;
+        // Otherwise the open took the number of a slot that is closed here, and the child gets its duplicate.
+        if src == opened.fd() {
+            self.to_close_at_end.push(File::from_fd(opened.into_raw()));
+        }
+        Ok(Ok(()))
+    }
 }
 
 #[cfg(unix)]
@@ -682,11 +727,17 @@ pub fn spawn_process_posix(
             && bun_sys::get_fcntl_flags(Fd::from_native(slot as FdT)).is_err()
     };
     let closed_stdio: [bool; 3] = core::array::from_fn(|i| inherits_closed_fd(stdio_options[i], i));
-    if options
-        .extra_fds
-        .iter()
-        .enumerate()
-        .any(|(i, stdio)| inherits_closed_fd(stdio, 3 + i))
+    // A path at stdin is opened here and takes the lowest free number: a closed descriptor in `stdio` would then look open.
+    let is_closed_fd =
+        |stdio: &Stdio| matches!(stdio, Stdio::Pipe(fd) if bun_sys::get_fcntl_flags(*fd).is_err());
+    let mut all_stdio = stdio_options.into_iter().chain(&*options.extra_fds);
+    let has_closed_fd = matches!(options.stdin, Stdio::Path(_)) && all_stdio.any(is_closed_fd);
+    if has_closed_fd
+        || options
+            .extra_fds
+            .iter()
+            .enumerate()
+            .any(|(i, stdio)| inherits_closed_fd(stdio, 3 + i))
     {
         return Ok(Err(bun_sys::Error::from_code(
             bun_sys::E::EBADF,
@@ -728,7 +779,7 @@ pub fn spawn_process_posix(
             Stdio::Inherit => {
                 // A closed slot would inherit whatever fd is created later at that number (e.g. the ipc socketpair); libuv gives it /dev/null.
                 if closed_stdio[i] {
-                    actions.open_z(fileno, c"/dev/null", flag | bun_sys::O::CREAT as u32, 0o664)?;
+                    actions.open_z(fileno, c"/dev/null", flag, 0)?;
                 } else {
                     // process.stdout/stderr put O_NONBLOCK on the shared description; libuv clears it for child fds 0-2 too.
                     let _ = bun_sys::update_nonblocking(fileno, false);
@@ -736,10 +787,22 @@ pub fn spawn_process_posix(
                 }
             }
             Stdio::Ipc | Stdio::Ignore => {
-                actions.open_z(fileno, c"/dev/null", flag | bun_sys::O::CREAT as u32, 0o664)?;
+                actions.open_z(fileno, c"/dev/null", flag, 0)?;
+            }
+            Stdio::Path(path) if i == 0 => {
+                let base: &[u8] = if attr.uses_bun_spawn() {
+                    &options.cwd
+                } else {
+                    b""
+                };
+                if let Err(err) =
+                    cleanup.open_read_slot(&mut actions, max_slot, fileno, base, path)?
+                {
+                    return Ok(Err(err));
+                }
             }
             Stdio::Path(path) => {
-                actions.open(fileno, path, flag | bun_sys::O::CREAT as u32, 0o664)?;
+                actions.open(fileno, path, path_open_flags(i) as u32, 0o664)?;
             }
             Stdio::Buffer => {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -866,12 +929,7 @@ pub fn spawn_process_posix(
                 extra_fds.push(ExtraPipe::Unavailable);
             }
             Stdio::Path(path) => {
-                actions.open(
-                    fileno,
-                    path,
-                    (bun_sys::O::RDWR | bun_sys::O::CREAT) as u32,
-                    0o664,
-                )?;
+                actions.open(fileno, path, path_open_flags(3 + i) as u32, 0o664)?;
                 extra_fds.push(ExtraPipe::Unavailable);
             }
             Stdio::Ipc | Stdio::Buffer | Stdio::SocketFd => {

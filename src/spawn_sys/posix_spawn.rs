@@ -39,7 +39,8 @@ mod darwin_spawn_np {
 // MOVE_DOWN stub from `bun_errno`). Shim the remainder locally so this file
 // is self-contained; delete in favour of `bun_sys::posix::*` once that module
 // widens.
-use self::posix_compat::{Errno, errno, to_posix_path};
+pub(crate) use self::posix_compat::to_posix_path;
+use self::posix_compat::{Errno, errno};
 #[cfg(target_os = "macos")]
 use self::posix_compat::{errno_from_posix_spawn, mode_t};
 use libc::pid_t;
@@ -86,7 +87,7 @@ mod posix_compat {
     }
 
     /// Copy a path into a NUL-terminated buffer.
-    pub(super) fn to_posix_path(path: &[u8]) -> Result<CString, Error> {
+    pub(crate) fn to_posix_path(path: &[u8]) -> Result<CString, Error> {
         CString::new(path).map_err(|_| crate::Error::Unexpected)
     }
 }
@@ -247,6 +248,14 @@ pub mod bun_spawn {
         pub(crate) fn reset_signals(&mut self) -> Result<(), Error> {
             self.reset_signals = true;
             Ok(())
+        }
+
+        /// Whether `posix_spawn_bun` runs the spawn. Its child changes directory before the file actions run. The system posix_spawn runs them first.
+        pub(crate) fn uses_bun_spawn(&self) -> bool {
+            cfg!(any(target_os = "linux", target_os = "android"))
+                || cfg!(target_os = "freebsd")
+                || (cfg!(target_os = "macos")
+                    && (self.pty_slave_fd >= 0 || self.uid.is_some() || self.gid.is_some()))
         }
     }
 }
@@ -562,11 +571,7 @@ pub mod posix_spawn {
         //   (libuv makes the same fork() fallback for UV_PROCESS_SETUID/SETGID).
         //   For other spawns on macOS, we use system posix_spawn which is safer
         //   (Apple's posix_spawn uses a kernel fast-path that avoids fork() entirely).
-        let use_bun_spawn = cfg!(any(target_os = "linux", target_os = "android"))
-            || cfg!(target_os = "freebsd")
-            || (cfg!(target_os = "macos") && (pty_slave_fd >= 0 || uid.is_some() || gid.is_some()));
-
-        if use_bun_spawn {
+        if attr.copied().unwrap_or_default().uses_bun_spawn() {
             return spawn_bun(
                 path,
                 &BunSpawnRequest {
@@ -644,7 +649,7 @@ pub mod posix_spawn {
             });
         }
 
-        // Linux/FreeBSD: `use_bun_spawn` is statically true above, so the
+        // Linux/FreeBSD: `uses_bun_spawn()` is statically true above, so the
         // early return always fires; rustc can't prove that from the runtime
         // bool. macOS falls through to the system-posix_spawn block above.
         #[cfg(not(target_os = "macos"))]

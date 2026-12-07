@@ -1061,11 +1061,14 @@ fn spawn_maybe_sync(
                         .throw_value(c.target.blame(&err).to_js(cx.global())));
                 }
                 match err.get_errno() {
+                    // An `open` error has the path of the `Bun.file()` in `stdio` that failed to open.
                     sys::Errno::EACCES
                     | sys::Errno::ENOENT
                     | sys::Errno::EPERM
                     | sys::Errno::EISDIR
-                    | sys::Errno::ENOTDIR => {
+                    | sys::Errno::ENOTDIR
+                        if err.syscall != sys::Tag::open =>
+                    {
                         let display_path: &ZStr = &argv.args[0];
                         if !display_path.as_bytes().is_empty() {
                             let systemerror = err.with_path(display_path).to_system_error();

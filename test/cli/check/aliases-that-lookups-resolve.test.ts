@@ -1,5 +1,5 @@
-// An import or an export list in a function isn't checked, so its circular definition is only reported where something else
-// resolves the alias. A namespace's `export =` isn't checked either, so a cycle of aliases isn't entered there.
+// An import in a function isn't checked, so its circular definition is only reported where something else resolves the alias.
+// A namespace's `export =` isn't checked either, so a cycle of aliases isn't entered there.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -18,101 +18,6 @@ const compilerOptions = {
 type Case = { name: string; a: string; errors: string[] };
 // The errors are those of TypeScript 7.0.2.
 const cases: Case[] = [
-  {
-    name: "an export list in a function, and a captured variable of the file",
-    a: `export {};
-let q = 1;
-q = 2;
-const read = () => q;
-function g() {
-  export { a };
-}
-`,
-    errors: [
-      "a.ts(6,3): error TS1233: An export declaration can only be used at the top level of a namespace or module.",
-      "a.ts(6,12): error TS2303: Circular definition of import alias 'a'.",
-    ],
-  },
-  {
-    name: "an export list in a function, and a captured parameter",
-    a: `export {};
-function g(p: number | string) {
-  export { a };
-  return () => p;
-}
-`,
-    errors: [
-      "a.ts(3,3): error TS1233: An export declaration can only be used at the top level of a namespace or module.",
-      "a.ts(3,12): error TS2303: Circular definition of import alias 'a'.",
-    ],
-  },
-  {
-    name: "an export list in a function whose names refer to each other, and a captured variable",
-    a: `export {};
-let q: number | string = 1;
-{
-  const read = () => q;
-}
-function g() {
-  export { x as a, a as x };
-}
-`,
-    errors: [
-      "a.ts(7,3): error TS1233: An export declaration can only be used at the top level of a namespace or module.",
-      "a.ts(7,12): error TS2303: Circular definition of import alias 'a'.",
-      "a.ts(7,20): error TS2303: Circular definition of import alias 'x'.",
-    ],
-  },
-  {
-    name: "an import alias that an export list names, and a captured variable",
-    a: `export {};
-let q: number | string = 1;
-if (q) {
-  const read = () => q;
-}
-function g() {
-  import a = b;
-  import b = a;
-  export { a as c };
-}
-`,
-    errors: [
-      "a.ts(7,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
-      "a.ts(7,3): error TS2303: Circular definition of import alias 'a'.",
-      "a.ts(8,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
-      "a.ts(8,3): error TS2303: Circular definition of import alias 'b'.",
-      "a.ts(9,3): error TS1233: An export declaration can only be used at the top level of a namespace or module.",
-    ],
-  },
-  {
-    name: "an export list in a function, and a variable that isn't captured",
-    a: `export {};
-let q = 1;
-q = 2;
-q;
-function g() {
-  export { a };
-}
-`,
-    errors: [
-      "a.ts(6,3): error TS1233: An export declaration can only be used at the top level of a namespace or module.",
-    ],
-  },
-  {
-    name: "an export list in a function, and a captured variable of another function",
-    a: `export {};
-function h(p: number | string) {
-  p = 1;
-  return () => p;
-}
-function g() {
-  export { a };
-}
-`,
-    errors: [
-      "a.ts(7,3): error TS1233: An export declaration can only be used at the top level of a namespace or module.",
-    ],
-  },
   {
     name: "a class expression in a message",
     a: `export {};

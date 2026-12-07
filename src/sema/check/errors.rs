@@ -2516,7 +2516,7 @@ impl Checker<'_, '_> {
 
     /// The functions, and the file, that `markNodeAssignments` is called for because they declare a variable whose
     /// assignments `checkIdentifier` asks for, and those that it may be called for.
-    pub(super) fn functions_with_marked_assignments(
+    fn functions_with_marked_assignments(
         &self,
         file: FileId,
     ) -> (crate::util::FxHashSet<Node>, crate::util::FxHashSet<Node>) {

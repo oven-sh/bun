@@ -52631,6 +52631,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/cycles-through-an-import-that-a-loop-assigns.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/cycles-through-defaults.test.ts": {
     "default": 230,
     "asan": 1200,

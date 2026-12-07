@@ -26,12 +26,17 @@ test("lazy property builder that transitions Bun and throws does not abort", asy
     cmd: [
       bunExe(),
       "-e",
-      `let phase = 0;
+      `import { jscDescribe } from "bun:jsc";
+const structureOf = object => jscDescribe(object).match(/StructureID: ([0-9]+)/)[1];
+let fired = false;
+let transitioned;
 globalThis.Error = new Proxy(function () {}, {
   get(target, key, receiver) {
-    if (key === "prototype" && phase === 0) {
-      phase = 1;
+    if (key === "prototype" && !fired) {
+      fired = true;
+      const before = structureOf(Bun);
       Bun.semver;
+      transitioned = structureOf(Bun) !== before;
       throw "boom";
     }
     return Reflect.get(target, key, receiver);
@@ -43,7 +48,7 @@ try {
 } catch (e) {
   caught = e;
 }
-console.log("caught:", caught, "phase:", phase);`,
+console.log("caught:", caught, "transitioned:", transitioned);`,
     ],
     env: bunEnv,
     stderr: "pipe",
@@ -51,11 +56,12 @@ console.log("caught:", caught, "phase:", phase);`,
 
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-  // "phase: 1" proves the builder re-entered the Bun object mid-lookup; if the
-  // sql module stops reading Error.prototype at evaluation time, this test no
-  // longer exercises the code path and needs a new trigger.
+  // "transitioned: true" proves that the read of Bun.semver changed the structure of
+  // Bun inside the builder. Any other value means that Bun.semver is no longer lazy, or
+  // that the sql module no longer reads Error.prototype at evaluation time. This test
+  // then no longer exercises the code path and needs a new trigger.
   expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: "caught: boom phase: 1\n",
+    stdout: "caught: boom transitioned: true\n",
     stderr: "",
     exitCode: 0,
   });

@@ -612,8 +612,8 @@ impl Checker<'_, '_> {
     /// True if this task doesn't report an error in `file` because it checks a later file. tsc never collects such an
     /// error, since it's reported after `file` was checked. If the check of `file` or of an earlier file also reaches
     /// the error, that file's own task reports it.
-    /// - An entry under a record is shared no matter which task stores it, so its errors go with it, unless only later
-    ///   files can get to it.
+    /// - An entry under a record is shared no matter which task stores it, so its errors go with it. The exception is the
+    ///   return type of a signature: `close_cycle` keeps a circular one from the checks of earlier files.
     /// - tsc's check of a file resolves every alias the file declares. Here that happens on demand, so the first task
     ///   to resolve the alias reports.
     fn defers_to_earlier_file(&self, owner: Option<Query>, diagnostic: &Reported) -> bool {
@@ -624,9 +624,8 @@ impl Checker<'_, '_> {
                 Some(Query::AliasTarget(alias)) => is_late(alias.file),
                 // The check of `file` may never request these type arguments.
                 Some(Query::TypeArguments(_)) if matches!(diagnostic.code, 4109 | 4110) => true,
-                Some(q) if q.syntax().is_none() => {
-                    !self.is_reported_in_time(owner, file) || self.is_out_of_reach(q, file)
-                }
+                Some(Query::ReturnOfSignature(_)) => true,
+                Some(q) if q.syntax().is_none() => !self.is_reported_in_time(owner, file),
                 _ => true,
             }
     }

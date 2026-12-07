@@ -4732,28 +4732,8 @@ impl<'p, 's> Checker<'p, 's> {
         let is_near = |file: FileId| {
             component_of(file) == component_of(visited) && files.module(file).is_closed
         };
-        self.are_about_or_mention(queries, &is_near)
-    }
-
-    /// True if no file that's checked by the time `file` is can run `q`, because it mentions a declaration of a module that
-    /// comes later and declares nothing global. An importer comes after the files it imports in program order, unless they
-    /// import each other.
-    fn is_out_of_reach(&self, q: Query, file: FileId) -> bool {
-        let files = self.files();
-        let component_of = |file: FileId| files.components.of_file.get(file.idx());
-        let checked = files.rank_of_file(file) as usize + 1;
-        let is_later = |module: FileId| {
-            files.module(module).is_closed
-                && !(files.order.iter().take(checked))
-                    .any(|&earlier| component_of(earlier) == component_of(module))
-        };
-        self.are_about_or_mention(&[q], &is_later)
-    }
-
-    /// True if every one of `queries` is about, or mentions, a declaration in a file for which `is_near` is true.
-    fn are_about_or_mention(&self, queries: &[Query], is_near: &dyn Fn(FileId) -> bool) -> bool {
         let mut mentioned = Mentioned {
-            is_near,
+            is_near: &is_near,
             is_found: false,
             seen: Default::default(),
             to_visit: Vec::new(),

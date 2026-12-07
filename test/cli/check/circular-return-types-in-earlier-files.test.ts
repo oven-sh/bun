@@ -32,6 +32,16 @@ test.concurrent.each([
     },
     [`m.ts(2,94): ${circular}`, `n.ts(2,17): ${implicit("f")}`],
   ],
+  [
+    "in an earlier file that doesn't import the later one",
+    {
+      "m.ts": `import { pick } from "./n";\nexport class A {\n  static a = pick(A, "a");\n}\n`,
+      "n.ts": "export declare function pick<T, K extends keyof T>(x: T, k: K): T[K];\n",
+    },
+    [
+      "m.ts(3,10): error TS7022: 'a' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+    ],
+  ],
 ] as const)("%s", async (_, files, expected) => {
   using dir = tempDir("check-circular-return-types", {
     "tsconfig.json": JSON.stringify({ compilerOptions, files: ["m.ts"] }),

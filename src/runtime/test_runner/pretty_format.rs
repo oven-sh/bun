@@ -1385,15 +1385,7 @@ impl<'a> Formatter<'a> {
                     return Ok(());
                 }
                 Tag::Class => {
-                    // Older versions printed a mock function, `URL` and the like as `[class Function]`.
-                    let was_function = value.js_type() == JSType::InternalFunction
-                        && value.get_class_info_name().is_some_and(|name| name != b"Function");
-                    let printable = if was_function && self.like_older_bun.is_some() {
-                        bun_core::String::static_(b"Function")
-                    } else {
-                        self.same_as_older_bun &= !was_function;
-                        value.get_class_name(self.global_this)?
-                    };
+                    let printable = self.class_name(value)?;
                     self.add_for_new_line(printable.length());
 
                     if printable.is_empty() {
@@ -1543,7 +1535,11 @@ impl<'a> Formatter<'a> {
                             }
                             return Err(JsError::Thrown);
                         }
-                        return Ok(());
+                        // Older versions printed its properties after it.
+                        if self.like_older_bun.is_none() {
+                            self.same_as_older_bun = false;
+                            return Ok(());
+                        }
                     } else if let Some(request) = value.as_class_ref::<crate::webcore::Request>() {
                         let mut bridge = AsFmt::new(&mut *writer.ctx);
                         if request
@@ -1577,7 +1573,11 @@ impl<'a> Formatter<'a> {
                             }
                             return Err(JsError::Thrown);
                         }
-                        return Ok(());
+                        // Older versions printed its properties after it.
+                        if self.like_older_bun.is_none() {
+                            self.same_as_older_bun = false;
+                            return Ok(());
+                        }
                     } else if let Some(blob) = value.as_class_ref::<crate::webcore::Blob>() {
                         let mut bridge = AsFmt::new(&mut *writer.ctx);
                         if blob
@@ -2649,6 +2649,7 @@ pub(crate) trait AsymmetricMatcherFormatter {
     fn amf_add_for_new_line(&mut self, n: usize);
     fn amf_global_this(&self) -> &JSGlobalObject;
     fn amf_quote_strings(&mut self) -> &mut bool;
+    fn amf_class_name(&mut self, class: JSValue) -> JsResult<bun_core::String>;
     /// `printAs(tag, …)` routed through the formatter's own runtime
     /// dispatcher. Only `Object` / `String` / `Array` are reached.
     fn amf_print_as<W: bun_io::Write, const C: bool>(
@@ -2660,6 +2661,24 @@ pub(crate) trait AsymmetricMatcherFormatter {
     ) -> JsResult<()>;
 }
 
+impl Formatter<'_> {
+    /// Older versions printed the name of a mock function, `URL` and the like as `Function`.
+    fn class_name(&mut self, class: JSValue) -> JsResult<bun_core::String> {
+        let was_function = class.js_type() == JSType::InternalFunction
+            && class.get_class_info_name().is_some_and(|name| name != b"Function")
+            // `Bun.Cookie` and `Bun.CookieMap` do not inherit from `Function.prototype`, so they found no `Function` there.
+            && {
+                let prototype = class.get_prototype(self.global_this)?;
+                prototype.is_object() && prototype.get_prototype(self.global_this)?.is_object()
+            };
+        if was_function && self.like_older_bun.is_some() {
+            return Ok(bun_core::String::static_(b"Function"));
+        }
+        self.same_as_older_bun &= !was_function;
+        class.get_class_name(self.global_this)
+    }
+}
+
 impl AsymmetricMatcherFormatter for Formatter<'_> {
     #[inline]
     fn amf_add_for_new_line(&mut self, n: usize) { self.add_for_new_line(n); }
@@ -2667,6 +2686,9 @@ impl AsymmetricMatcherFormatter for Formatter<'_> {
     fn amf_global_this(&self) -> &JSGlobalObject { self.global_this }
     #[inline]
     fn amf_quote_strings(&mut self) -> &mut bool { &mut self.quote_strings }
+    fn amf_class_name(&mut self, class: JSValue) -> JsResult<bun_core::String> {
+        self.class_name(class)
+    }
     fn amf_print_as<W: bun_io::Write, const C: bool>(
         &mut self,
         tag: bun_jsc::FormatTag,
@@ -2688,6 +2710,9 @@ impl AsymmetricMatcherFormatter for bun_jsc::console_object::Formatter<'_> {
     fn amf_global_this(&self) -> &JSGlobalObject { self.global_this }
     #[inline]
     fn amf_quote_strings(&mut self) -> &mut bool { &mut self.quote_strings }
+    fn amf_class_name(&mut self, class: JSValue) -> JsResult<bun_core::String> {
+        class.get_class_name(self.global_this)
+    }
     fn amf_print_as<W: bun_io::Write, const C: bool>(
         &mut self,
         tag: bun_jsc::FormatTag,
@@ -2770,7 +2795,7 @@ impl JestPrettyFormat {
                 writer.write_all(b"Any<");
             }
 
-            let class_name = constructor_value.get_class_name(this.amf_global_this())?;
+            let class_name = this.amf_class_name(constructor_value)?;
             this.amf_add_for_new_line(class_name.length());
             writer.print(format_args!(
                 "{}{}{}",
@@ -3411,7 +3436,8 @@ impl bun_io::Write for ExpectedText<'_> {
 
 impl JestPrettyFormat {
     /// True if `saved` is what older versions of Bun wrote for `value`, so their snapshots still pass.
-    /// They printed DOM nodes as plain objects, accessors as `[native code]`, and non-enumerable properties.
+    /// They printed DOM nodes as plain objects, accessors as `[native code]`, non-enumerable properties,
+    /// most native classes as `Function`, and a `Response` or `BuildArtifact` twice.
     #[cold]
     pub(crate) fn did_older_bun_print(global: &JSGlobalObject, value: JSValue, saved: &[u8]) -> JsResult<bool> {
         let differs = core::cell::Cell::new(false);

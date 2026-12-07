@@ -2437,6 +2437,48 @@ describe.concurrent("a snapshot that does not match what the value prints as", (
     expect({ log, stderr: exitCode ? stderr : "", exitCode }).toEqual({ log: [], stderr: "", exitCode: 0 });
   });
 
+  test("passes when it is what an older Bun wrote for expect.any() of a class that native code makes", async () => {
+    const printed = `{\n  "buffer": Any<Function>,\n  "cookie": Any<Cookie>,\n  "not": NotAny<Function>,\n  "response": Any<Response>,\n  "url": Any<Function>,\n}`;
+    const { log, stderr, exitCode } = await logOf({
+      "a.test.js": `
+          const matchers = () => ({ buffer: expect.any(Buffer), cookie: expect.any(Bun.Cookie), not: expect.not.any(URL), response: expect.any(Response), url: expect.any(URL) });
+          const value = () => ({ buffer: Buffer.from("a"), cookie: new Bun.Cookie("a", "b"), not: 1, response: new Response("a"), url: new URL("http://a/") });
+          test("in a file", () => { expect(value()).toMatchSnapshot(matchers()); });
+          test("in the value", () => { expect(matchers()).toMatchInlineSnapshot(\`\n${printed}\n\`); });
+          test("inline", () => {
+            expect(value()).toMatchInlineSnapshot(matchers(), \`\n${printed}\n\`);
+            expect(expect.any(URL)).toMatchInlineSnapshot(\`Any<URL>\`);
+            expect(() => expect(expect.any(Response)).toMatchInlineSnapshot(\`Any<Function>\`)).toThrow();
+          });
+        `,
+      "__snapshots__/a.test.js.snap": headers.bun + `\nexports[\`in a file 1\`] = \`\n${printed}\n\`;\n`,
+    });
+    expect({ log, stderr: exitCode ? stderr : "", exitCode }).toEqual({ log: [], stderr: "", exitCode: 0 });
+  });
+
+  test("passes when it is what an older Bun wrote for a Response or a BuildArtifact", async () => {
+    const response = `Response (1 bytes) {\n  ok: true,\n  url: "",\n  status: 200,\n  statusText: "",\n  headers: Headers {},\n  redirected: false,\n  bodyUsed: false,\n  Blob (1 bytes)\n}Response {}`;
+    const artifact = `BuildArtifact (entry-point) {\n  path: "./a.js",\n  loader: "jsx",\n  kind: "entry-point",\n  hash: "HASH",\n  Blob (SIZE) {\n    type: "text/javascript;charset=utf-8"\n  },\n  sourcemap: null\n}BuildArtifact {}`;
+    const { log, stderr, exitCode } = await logOf({
+      "a.js": "export default 1;",
+      "a.test.js": `
+          test("in a file", () => { expect(new Response("a")).toMatchSnapshot(); });
+          test("inline", () => {
+            expect(new Response("a")).toMatchInlineSnapshot(\`${response}\`);
+            expect(new Response("a")).toMatchInlineSnapshot(\`${response.replace("}Response {}", "}")}\`);
+            expect(() => expect(new Response("b", { status: 201 })).toMatchInlineSnapshot(\`${response}\`)).toThrow();
+          });
+          test("artifact", async () => {
+            const { outputs: [artifact] } = await Bun.build({ entrypoints: ["./a.js"] });
+            const printed = \`${artifact}\`.replace("HASH", artifact.hash).replace("SIZE", artifact.size + " bytes");
+            expect(artifact).toMatchInlineSnapshot(printed);
+          });
+        `,
+      "__snapshots__/a.test.js.snap": headers.bun + `\nexports[\`in a file 1\`] = \`${response}\`;\n`,
+    });
+    expect({ log, stderr: exitCode ? stderr : "", exitCode }).toEqual({ log: [], stderr: "", exitCode: 0 });
+  });
+
   test("passes when it is what an older Bun wrote for a mock function or a class that native code makes", async () => {
     const printed = `{\n  "Buffer": [class Function],\n  "Response": [class Response],\n  "URL": [class Function],\n  "mock": [class Function],\n}`;
     const { log, stderr, exitCode } = await logOf({

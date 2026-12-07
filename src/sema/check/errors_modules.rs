@@ -1461,9 +1461,12 @@ impl Checker<'_, '_> {
         if import.flags.contains(Flags::AMBIENT) {
             return false;
         }
-        // Another file may name it.
-        let is_global = (aliases.get(&Decl::ImportEquals(i)))
-            .is_some_and(|sym| files.globals.get(import.name) == Some(sym));
+        // A file that's checked earlier may name it.
+        let is_named_elsewhere = (aliases.get(&Decl::ImportEquals(i)))
+            .is_some_and(|sym| files.globals.get(import.name) == Some(sym))
+            && (files.order.iter().take(files.rank_of_file(file) as usize)).any(|&other| {
+                !crate::resolve::is_declaration_file_name(files.module(other).file_name())
+            });
         // `markImportEqualsAliasReferenced`, `markExportSpecifierAliasReferenced`, `markIdentifierAliasReferenced`
         let is_exported = import.flags.contains(Flags::EXPORT);
         let is_referenced = is_exported && is_in_appropriate_context(bound, import.stmt)
@@ -1471,6 +1474,7 @@ impl Checker<'_, '_> {
                 !export.has_module_specifier
                     && !export.type_only
                     && is_in_appropriate_context(bound, export.stmt)
+                    && !hir.is_ambient(hir.node(export.stmt))
                     && export.items.iter().any(|s| {
                         !hir[s].type_only
                             && hir[s].local == import.name
@@ -1492,7 +1496,9 @@ impl Checker<'_, '_> {
                         .symbol(bound.symbol_of_expr(e))
                         .decls
                         .contains(&Decl::ImportEquals(i))
-                    && (is_global || self.modules_is_identifier_checked(file, e))
+                    && (is_named_elsewhere
+                        || !hir.is_ambient(hir.node(e))
+                            && self.modules_is_identifier_checked(file, e))
             });
         if is_referenced {
             return true;

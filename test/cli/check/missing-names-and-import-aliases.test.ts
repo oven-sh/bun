@@ -377,6 +377,60 @@ function g() {
       "a.ts(11,14): error TS2702: 'D' only refers to a type, but is being used as a namespace here.",
     ],
   },
+  {
+    name: "a missing namespace, whose alias only an ambient enum names",
+    files: {
+      "a.ts": `import x = Missing.a;
+declare enum E {
+  A = x,
+}
+`,
+    },
+    errors: [
+      "a.ts(1,12): error TS2503: Cannot find namespace 'Missing'.",
+      "a.ts(3,7): error TS1066: In ambient enum declarations member initializer must be constant expression.",
+    ],
+  },
+  {
+    name: "a missing namespace, whose misplaced alias only an ambient class names",
+    files: {
+      "a.ts": `{
+  import x = Missing.a;
+}
+declare class C extends x.b {}
+`,
+    },
+    errors: [
+      "a.ts(2,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "a.ts(2,14): error TS2503: Cannot find namespace 'Missing'.",
+    ],
+  },
+  {
+    name: "a missing namespace, whose alias only an ambient namespace exports",
+    files: {
+      "a.ts": `export {};
+import x = Missing.a;
+declare namespace N {
+  export { x };
+}
+`,
+    },
+    errors: ["a.ts(2,12): error TS2503: Cannot find namespace 'Missing'."],
+  },
+  {
+    name: "a missing namespace, whose alias is named as a value",
+    files: {
+      "a.ts": `import x = Missing.a;
+enum E {
+  A = x,
+}
+`,
+    },
+    errors: [
+      "a.ts(1,12): error TS2304: Cannot find name 'Missing'.",
+      "a.ts(1,12): error TS2503: Cannot find namespace 'Missing'.",
+    ],
+  },
 ];
 
 test.concurrent.each(cases)("$name", async ({ files, errors }) => {

@@ -3121,6 +3121,10 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = self.with_alias_for_type_node(file, node, ty);
         if self.is_innermost_tainted() {
             self.keep_type_of_annotation_in_cycle(ty);
+            if let Some(frame) = self.frames.last() {
+                let from = (frame.reported_from as usize).min(self.reported.len());
+                self.reported_in_cycle = (frame.serial, self.reported[from..].to_vec());
+            }
         }
         match self.leave(Query::TypeNode(file, node)) {
             // If the node was in progress several times, the outermost frame stores last.
@@ -3144,7 +3148,17 @@ impl<'p, 's> Checker<'p, 's> {
                     None => {
                         self.left_frame = left_frame;
                         let q = Query::TypeNode(file, node);
-                        self.cache_provisionally(q, u64::from(ty.0), open);
+                        // It's assigned in a cycle as well.
+                        if ty != TypeId::UNRESOLVED
+                            && let Some(stored) = self.stored_in_cycle()
+                        {
+                            self.log_reported_in_cycle(q);
+                            self.p
+                                .type_node_types
+                                .rewrite(&self.task, (file, node), ty, stored);
+                        } else {
+                            self.cache_provisionally(q, u64::from(ty.0), open);
+                        }
                     }
                 }
             }

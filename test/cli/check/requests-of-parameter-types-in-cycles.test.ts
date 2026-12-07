@@ -500,6 +500,102 @@ export const api = client<typeof app>();
     },
     ["api.ts(3,14) TS7022", "app.ts(3,14) TS7022", "app.ts(3,25) TS7024", "app.ts(3,58) TS2339"],
   ],
+  [
+    "an indexed access type after the cycle is found",
+    {
+      "lib.ts": `export interface Col<T> { _t: T; references(f: () => Col<any>): any }
+export type Table<N, C extends Record<string, Col<any>>> = { [K in keyof C]: C[K] };
+export type Row<T> = T extends Table<any, infer C> ? { any: C } : never;
+export type Val<T> = { [K in keyof T]: T[K] extends Col<infer V> ? V : never };
+export declare function table<N, C extends Record<string, Col<any>>>(n: N, c: C, x?: (t: Table<N, C>) => unknown): Table<N, C>;
+export declare function pair<A, B>(a: A, b: (a: A) => B): [A, B];
+export declare function obj<C>(c: C, x?: (t: C) => unknown): C;
+export declare function json<T>(): Col<T>;
+`,
+      "c.ts": `import { json, pair, table, type Row } from "./lib";
+import { n2 } from "./b";
+export const n0 = table('n0', { x: json<typeof n2>() }, tt => []);
+export const n1 = pair({ id: json<Row<typeof n0>[]>() }, p => json<{ q: (typeof n2)["js"] }>());
+`,
+      "b.ts": `import { json, pair, type Val } from "./lib";
+import { n0, n1 } from "./c";
+export const n2 = pair({ x: json<Val<typeof n1>>(), ref: json<{ q: typeof n1 }>(), js: json<number>().references(() => n0.id) }, p => json<typeof n2>());
+`,
+    },
+    ["b.ts(3,130) TS7024", "b.ts(3,14) TS7022", "c.ts(3,14) TS7022", "c.ts(4,14) TS7022", "c.ts(4,58) TS7024"],
+  ],
+  [
+    "a mapped type after the cycle is found",
+    {
+      "lib.ts": `export interface Col<T> { _t: T; references(f: () => Col<any>): any }
+export type Table<N, C extends Record<string, Col<any>>> = { [K in keyof C]: C[K] };
+export type Row<T> = T extends Table<any, infer C> ? { any: C } : never;
+export type Val<T> = { [K in keyof T]: T[K] extends Col<infer V> ? V : never };
+export declare function table<N, C extends Record<string, Col<any>>>(n: N, c: C, x?: (t: Table<N, C>) => unknown): Table<N, C>;
+export declare function pair<A, B>(a: A, b: (a: A) => B): [A, B];
+export declare function obj<C>(c: C, x?: (t: C) => unknown): C;
+export declare function json<T>(): Col<T>;
+`,
+      "b.ts": `import { json, obj, pair, type Val } from "./lib";
+import { n1 } from "./c";
+export const n0 = pair({ ref: json<Val<(typeof n2)[keyof typeof n2]>>(), id: json<(typeof n0)["id"]>() }, p => n2);
+export const n2 = obj({ id: json<typeof n1>(), x: json<{ q: (typeof n0)["id"] }>() }, tt => []);
+`,
+      "c.ts": `import { json, pair } from "./lib";
+import { n0 } from "./b";
+export const n1 = pair({ id: json<Readonly<(typeof n1)[keyof typeof n1]>>(), ref: json<number>().references(() => n1) }, p => n0);
+`,
+    },
+    ["b.ts(3,14) TS7022", "b.ts(4,14) TS7022", "c.ts(3,14) TS7022"],
+  ],
+  [
+    "an argument that the cycle is found in",
+    {
+      "lib.ts": `export interface Col<T> { _t: T; references(f: () => Col<any>): any; }
+export declare function table<C>(c: C, x?: (t: C) => unknown): C;
+export declare function wrap<C>(f: () => C): { w: C };
+export declare function int(): Col<number>;
+export declare function json<T>(): Col<T>;
+`,
+      "a.ts": `import { table, wrap, int, json } from "./lib";
+export const n0 = wrap(() => ({ js: int().references(n1.id) }));
+export const n1 = table({ x: n0, id: int() });
+`,
+    },
+    ["a.ts(2,14) TS7022", "a.ts(2,24) TS7024", "a.ts(3,14) TS7022"],
+  ],
+  [
+    "an argument that the cycle of a type query is found in",
+    {
+      "lib.ts": `export interface Col<T> { _t: T; references(f: () => Col<any>): any; }
+export declare function table<C>(c: C, x?: (t: C) => unknown): C;
+export declare function wrap<C>(f: () => C): { w: C };
+export declare function int(): Col<number>;
+export declare function json<T>(): Col<T>;
+`,
+      "a.ts": `import { table, wrap, int, json } from "./lib";
+export const n0 = wrap(() => ({ js: int().references(n1.id) }));
+export const n1 = table({ x: json<(typeof n1)["id"]>(), id: int() }, t => t);
+`,
+    },
+    ["a.ts(3,14) TS7022"],
+  ],
+  [
+    "an argument of the initializer that the cycle is found in",
+    {
+      "lib.ts": `export interface Col<T> { _t: T; references(f: () => Col<any>): any; }
+export declare function table<C>(c: C, x?: (t: C) => unknown): C;
+export declare function wrap<C>(f: () => C): { w: C };
+export declare function int(): Col<number>;
+export declare function json<T>(): Col<T>;
+`,
+      "a.ts": `import { table, wrap, int, json } from "./lib";
+export const n0 = int().references(n1.id);
+export const n1 = table({ x: json<(typeof n1)["id"]>(), id: int() }, t => t);
+`,
+    },
+    ["a.ts(2,36) TS2448", "a.ts(2,36) TS2454", "a.ts(3,14) TS7022"],
+  ],
 ];
 
 test.concurrent.each(programs.flatMap(program => [1, 8].map(threads => [...program, threads] as const)))(

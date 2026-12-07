@@ -5621,10 +5621,11 @@ impl<'p, 's> Checker<'p, 's> {
         if !is_in_loop && innermost.is_none() {
             return;
         }
-        // The rest of the call sees the type that its callee got.
+        // The rest of the call sees the type that its callee got. An argument is checked again where its error is reported.
         if !is_in_loop
             && let Some(at) = innermost
             && matches!(self.stack[at], Query::Call(..) | Query::Expr(..))
+            && !self.is_argument_of_call(at)
         {
             return;
         }
@@ -5636,6 +5637,18 @@ impl<'p, 's> Checker<'p, 's> {
             self.fully_marked.taint(&mut self.frames, at);
             self.frames[at].has_read_unassigned_type = true;
         }
+    }
+
+    /// True if `stack[at]` is the resolution of a call, and the next query is for one of its arguments.
+    fn is_argument_of_call(&self, at: usize) -> bool {
+        let Query::Call(file, call) = self.stack[at] else {
+            return false;
+        };
+        let hir = self.hir(file);
+        let (ExprKind::Call(c) | ExprKind::New(c)) = hir[call].kind else {
+            return false;
+        };
+        (hir.ids(hir[c].args)).any(|arg| self.stack.get(at + 1) == Some(&Query::Expr(file, arg)))
     }
 
     /// True if every check of `e` is a `checkExpressionCached`, because it's the initializer of a variable,

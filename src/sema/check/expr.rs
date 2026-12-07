@@ -505,6 +505,9 @@ impl<'p, 's> Checker<'p, 's> {
         if is_memoised && let Some(&known) = self.rechecked_exprs.get(&(file, e)) {
             return known;
         }
+        if is_memoised && let Some(raw) = self.provisional_unassigned_type(Query::Expr(file, e)) {
+            return TypeId(raw as u32);
+        }
         let mut is_uncached = is_rechecked;
         let mut visible_from = self.resolution_start;
         // `checkExpression` has no re-entrancy guard. If an expression was being checked when a
@@ -603,6 +606,8 @@ impl<'p, 's> Checker<'p, 's> {
                     cold_path();
                     if !is_uncached {
                         self.note_cached_in_cycle(file, e, ty);
+                        self.cache_provisionally(Query::Expr(file, e), u64::from(ty.0), open);
+                    } else if is_memoised && self.has_left_unassigned_type() {
                         self.cache_provisionally(Query::Expr(file, e), u64::from(ty.0), open);
                     }
                 }
@@ -3733,7 +3738,11 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(&known) = self.rechecked_members.get(&(file, p)) {
             return known;
         }
-        if !self.enter(Query::LiteralProp(file, p)) {
+        let query = Query::LiteralProp(file, p);
+        if let Some(raw) = self.provisional_unassigned_type(query) {
+            return TypeId(raw as u32);
+        }
+        if !self.enter(query) {
             return TypeId::UNRESOLVED;
         }
         let outer = self.begin_recheck();
@@ -3741,8 +3750,14 @@ impl<'p, 's> Checker<'p, 's> {
         self.end_recheck(outer);
         // An uncached check (`checkExpression`) stores nothing in `literal_prop_types`.
         self.settle_reported_without_entry();
-        if self.leave(Query::LiteralProp(file, p)).is_ok() {
-            self.rechecked_members.insert((file, p), ty);
+        match self.leave(query) {
+            Ok(_) => {
+                self.rechecked_members.insert((file, p), ty);
+            }
+            Err(open) if self.has_left_unassigned_type() => {
+                self.cache_provisionally(query, u64::from(ty.0), open);
+            }
+            Err(_) => {}
         }
         let prop = &self.hir(file)[p];
         if matches!(prop.kind, PropKind::Init | PropKind::Method) {
@@ -4532,13 +4547,14 @@ impl<'p, 's> Checker<'p, 's> {
         object_flags
     }
 
-    /// True if a member of the object literal being checked has read a loop's incomplete type or
-    /// `anySignature` since `(taints, any_signature_reads)` was `reads`. See
+    /// True if a member of the object literal being checked has read a loop's incomplete type, a type that the next check doesn't
+    /// see (`note_unassigned_type`) or `anySignature` since `(taints, any_signature_reads)` was `reads`. See
     /// `object_literal_in_flow_loop`.
     fn has_read_unfinished_type_since(&self, reads: (u64, u32)) -> bool {
         // `recheck_in_flow_loop` taints the frame before anything is read.
         let is_in_flow_loop = self.taints != reads.0
-            && (self.frames.last()).is_some_and(|frame| frame.incomplete_flow);
+            && (self.frames.last())
+                .is_some_and(|frame| frame.incomplete_flow || frame.has_read_unassigned_type);
         // Or a member is `any` because it read `anySignature`. A type resolution in progress stores
         // the literal's type with that `any`: `const a = { k: ((p) => p)(a) }` is `{ k: any }`. See
         // `any_signature_while_arguments_are_checked`.

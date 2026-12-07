@@ -549,6 +549,54 @@ export const n1 = pair({ id: json<Readonly<(typeof n1)[keyof typeof n1]>>(), ref
     ["b.ts(3,14) TS7022", "b.ts(4,14) TS7022", "c.ts(3,14) TS7022"],
   ],
   [
+    "an argument that the cycle is found in",
+    {
+      "lib.ts": `export interface Col<T> { _t: T; references(f: () => Col<any>): any; }
+export declare function table<C>(c: C, x?: (t: C) => unknown): C;
+export declare function wrap<C>(f: () => C): { w: C };
+export declare function int(): Col<number>;
+export declare function json<T>(): Col<T>;
+`,
+      "a.ts": `import { table, wrap, int, json } from "./lib";
+export const n0 = wrap(() => ({ js: int().references(n1.id) }));
+export const n1 = table({ x: n0, id: int() });
+`,
+    },
+    ["a.ts(2,14) TS7022", "a.ts(2,24) TS7024", "a.ts(3,14) TS7022"],
+  ],
+  [
+    "an argument that the cycle of a type query is found in",
+    {
+      "lib.ts": `export interface Col<T> { _t: T; references(f: () => Col<any>): any; }
+export declare function table<C>(c: C, x?: (t: C) => unknown): C;
+export declare function wrap<C>(f: () => C): { w: C };
+export declare function int(): Col<number>;
+export declare function json<T>(): Col<T>;
+`,
+      "a.ts": `import { table, wrap, int, json } from "./lib";
+export const n0 = wrap(() => ({ js: int().references(n1.id) }));
+export const n1 = table({ x: json<(typeof n1)["id"]>(), id: int() }, t => t);
+`,
+    },
+    ["a.ts(3,14) TS7022"],
+  ],
+  [
+    "an argument of the initializer that the cycle is found in",
+    {
+      "lib.ts": `export interface Col<T> { _t: T; references(f: () => Col<any>): any; }
+export declare function table<C>(c: C, x?: (t: C) => unknown): C;
+export declare function wrap<C>(f: () => C): { w: C };
+export declare function int(): Col<number>;
+export declare function json<T>(): Col<T>;
+`,
+      "a.ts": `import { table, wrap, int, json } from "./lib";
+export const n0 = int().references(n1.id);
+export const n1 = table({ x: json<(typeof n1)["id"]>(), id: int() }, t => t);
+`,
+    },
+    ["a.ts(2,36) TS2448", "a.ts(2,36) TS2454", "a.ts(3,14) TS7022"],
+  ],
+  [
     "slices of a store that call each other",
     {
       "store.ts": `import { one } from "./one";
@@ -629,6 +677,44 @@ test.concurrent.each(programs.flatMap(program => [1, 8].map(threads => [...progr
   async (_title, program, errors, threads) => {
     const files = typeof program === "string" ? { "a.ts": program } : program;
     expect(await check(files, threads)).toEqual({ errors, exitCode: 1 });
+  },
+);
+
+// One check of an argument gets one type for each of its members, whatever the cycle assigns meanwhile.
+const invoked = [
+  "steps.invoke({ f: second }).id",
+  "steps.invoke({ ...{ f: second } }).id",
+  "steps.nested({ a: { f: second } }).id",
+  "steps.list([{ f: second }]).id",
+  "new Invocation({ f: second }).result.id",
+  "steps.box({ f: second }).value.f.result.id",
+  "steps.call(() => ({ f: second })).f.result.id",
+];
+test.concurrent.each(invoked.flatMap(value => [1, 8].map(threads => [value, threads] as const)))(
+  "%s in a cycle at %d threads",
+  async (value, threads) => {
+    const files = {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, noImplicitAny: false },
+      }),
+      "lib.ts": `export interface Fn<R> { result: R }
+type Result<F> = F extends Fn<infer R> ? R : never;
+export interface Steps {
+  invoke<F extends Fn<any>>(options: { f: F }): Result<F>;
+  nested<F extends Fn<any>>(options: { a: { f: F } }): Result<F>;
+  list<F extends Fn<any>>(options: { f: F }[]): Result<F>;
+  box<T>(value: T): { value: T };
+  call<T>(callback: () => T): T;
+}
+export declare class Invocation<F extends Fn<any>> { constructor(options: { f: F }); result: Result<F> }
+export declare function make<R>(handler: (steps: Steps) => R): Fn<R>;
+`,
+      "a.ts": `import { Invocation, make } from "./lib";
+export const first = make(steps => ({ id: 1, value: ${value} }));
+export const second = make(steps => ({ id: 2, value: second.result }));
+`,
+    };
+    expect(await check(files, threads)).toEqual({ errors: [], exitCode: 0 });
   },
 );
 

@@ -160,7 +160,8 @@ struct Provisional {
     /// - 32: a request for members got the members in place, which bit 1 doesn't cover
     /// - 64: `anySignature` was read
     /// - 128: the query itself has reported something
-    event_bits: u8,
+    /// - 256: a name got a type that isn't `links.resolvedType` (`note_unassigned_type`)
+    event_bits: u16,
     serial: u64,
 }
 
@@ -5654,6 +5655,13 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline(never)]
     fn note_unassigned_type(&mut self) {
         self.keep_errors_about_unassigned_type();
+        self.mark_unassigned_type();
+    }
+
+    /// `note_unassigned_type`, for a caller that has read a result computed from such a type.
+    #[cold]
+    #[inline(never)]
+    fn mark_unassigned_type(&mut self) {
         let is_in_loop = self.is_in_flow_loop();
         let is_quick = |at: usize| {
             self.frames[at].is_quick_type
@@ -5683,10 +5691,11 @@ impl<'p, 's> Checker<'p, 's> {
         if !is_in_loop && innermost.is_none() {
             return;
         }
-        // The rest of the call sees the type that its callee got.
+        // The rest of the call sees the type that its callee got. An argument is checked again where its error is reported.
         if !is_in_loop
             && let Some(at) = innermost
             && matches!(self.stack[at], Query::Call(..) | Query::Expr(..))
+            && !self.is_argument_of_call(at)
         {
             return;
         }
@@ -5698,6 +5707,18 @@ impl<'p, 's> Checker<'p, 's> {
             self.fully_marked.taint(&mut self.frames, at);
             self.frames[at].has_read_unassigned_type = true;
         }
+    }
+
+    /// True if `stack[at]` is the resolution of a call, and the next query is for one of its arguments.
+    fn is_argument_of_call(&self, at: usize) -> bool {
+        let Query::Call(file, call) = self.stack[at] else {
+            return false;
+        };
+        let hir = self.hir(file);
+        let (ExprKind::Call(c) | ExprKind::New(c)) = hir[call].kind else {
+            return false;
+        };
+        (hir.ids(hir[c].args)).any(|arg| self.stack.get(at + 1) == Some(&Query::Expr(file, arg)))
     }
 
     /// Call where the innermost query gets a type that isn't `links.resolvedType`. No later check of the expression sees that
@@ -6545,7 +6566,7 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         };
         if frame.has_read_unassigned_type {
-            return;
+            return self.cache_unassigned_type(q, raw);
         }
         // What starts over would find it: a frame below may be tainted by something else, and then that's the one that is
         // looked at.
@@ -6600,7 +6621,7 @@ impl<'p, 's> Checker<'p, 's> {
             && let Some(depth) = scope
             && let Some(scope) = self.frames.get(depth)
         {
-            let since = |at: u64| u8::from(at >= frame.serial);
+            let since = |at: u64| u16::from(at >= frame.serial);
             self.provisional.insert(
                 q,
                 Provisional {
@@ -6614,15 +6635,56 @@ impl<'p, 's> Checker<'p, 's> {
                     height: self.stack.len() as u32,
                     event_bits: since(self.cycle_at)
                         | since(self.limit_at) << 1
-                        | u8::from(flow) << 2
+                        | u16::from(flow) << 2
                         | since(self.rejected_at) << 3
-                        | u8::from(is_behind_barrier) << 4
+                        | u16::from(is_behind_barrier) << 4
                         | since(self.members_in_place_hit_at) << 5
                         | since(self.any_signature_read_at) << 6
-                        | u8::from(frame.has_reported) << 7,
+                        | u16::from(frame.has_reported) << 7,
                     serial: scope.serial,
                 },
             );
+        }
+    }
+
+    /// `cache_provisionally` for a result that `note_unassigned_type` has marked. One check of an expression gets it once. Only
+    /// the next check of the whole expression computes it again.
+    fn cache_unassigned_type(&mut self, q: Query, raw: u64) {
+        if self.is_in_flow_loop() {
+            return;
+        }
+        let unmarked = (self.frames.iter()).rposition(|frame| !frame.has_read_unassigned_type);
+        let depth = unmarked.map_or(0, |at| at + 1);
+        if let Some(scope) = self.frames.get(depth) {
+            let entry = Provisional {
+                raw,
+                depth: depth as u32,
+                from: depth as u32,
+                height: self.stack.len() as u32,
+                event_bits: 256,
+                serial: scope.serial,
+            };
+            self.provisional.insert(q, entry);
+        }
+    }
+
+    /// True if `note_unassigned_type` has marked the query that `leave` has just returned `Err` for.
+    #[cold]
+    fn has_left_unassigned_type(&self) -> bool {
+        (self.left_frame.as_ref()).is_some_and(|frame| frame.has_read_unassigned_type)
+    }
+
+    /// The result that `cache_unassigned_type` stored for `q`, for a caller that doesn't read what else `provisional` returns.
+    #[inline]
+    fn provisional_unassigned_type(&mut self, q: Query) -> Option<u64> {
+        if self.provisional.is_empty() {
+            return None;
+        }
+        cold_path();
+        let is_marked = |entry: &Provisional| entry.event_bits & 256 != 0;
+        match self.provisional.get(&q).is_some_and(is_marked) {
+            true => self.provisional_hit(q),
+            false => None,
         }
     }
 
@@ -6757,6 +6819,10 @@ impl<'p, 's> Checker<'p, 's> {
         if self.frames.get(depth).map(|frame| frame.serial) != Some(entry.serial) {
             self.provisional.remove(&q);
             return None;
+        }
+        if entry.event_bits & 256 != 0 {
+            self.mark_unassigned_type();
+            return Some(entry.raw);
         }
         if entry.event_bits & 8 != 0 && self.stack.len() < entry.height as usize {
             return None;

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a2da64cd214c3af94c6d63eff8fb78d2695e0dd29063fd07c64806dffa3e9d80.
+// Written against that file with the SHA-256 19ec612a9ae18937edd854174d4319264b84152057cf6bf1ab4e46cae7f00c53.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1448,8 +1448,9 @@ const SocketHandlers = {
   // What it throws goes to `error`.
   pskCallback(socket: $Node.SocketHandle<$Node.TLSSocket>, peerName) {
     const self = socket.data;
-    if (self.destroyed) return;
-    const answer = require("internal/tls").askPskCallback(self, self[kPsk]!.callback, peerName);
+    const psk = self[kPsk];
+    if (self.destroyed || !psk) return;
+    const answer = require("internal/tls").askPskCallback(self, psk.callback, peerName);
     // destroy() has no handle to close while upgradeTLS() is feeding `initialData`.
     return self.destroyed ? undefined : answer;
   },
@@ -2449,6 +2450,7 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
     var tls: TLSConnectOptions | undefined = undefined;
     if (isTLS) {
       if (checkServerIdentity !== undefined) validateFunction(checkServerIdentity, "options.checkServerIdentity");
+      if (this.isServer) this[kPsk] = undefined;
       this.isServer = false;
       // Client always request Cert
       this._requestCert = true;

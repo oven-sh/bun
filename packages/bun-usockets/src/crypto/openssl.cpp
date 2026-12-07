@@ -3351,8 +3351,17 @@ static void ssl_use_ciphers_of(SSL *ssl, const SSL_CTX *server) {
   ERR_clear_error();
 }
 
+static bool ssl_ctx_has_only_psk_ciphers(const SSL_CTX *ctx) {
+  const STACK_OF(SSL_CIPHER) *ciphers = SSL_CTX_get_ciphers(ctx);
+  for (size_t i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
+    if (SSL_CIPHER_get_auth_nid(sk_SSL_CIPHER_value(ciphers, i)) != NID_auth_psk) return false;
+  }
+  return sk_SSL_CIPHER_num(ciphers) > 0;
+}
+
 /* Every SNI context switch goes through here. The connection keeps the verify mode it inherited at accept,
  * and with `keeps_server_policy` the ciphers and the signature algorithms that `ctx` doesn't name itself.
+ * The client picks the name, so ciphers that require a PSK only give way to others that do.
  *
  * SSL_set_SSL_CTX also copies the context's session id context, which for
  * contexts built in Rust is the digest of their options
@@ -3378,7 +3387,9 @@ static void us_ssl_apply_selected_ctx(SSL *ssl, SSL_CTX *ctx, int keeps_server_p
   }
   SSL_set_SSL_CTX(ssl, ctx);
   if (keeps_server_policy) {
-    if (SSL_CTX_get_ex_data(server.get(), us_ctx_user_ciphers_ex_idx) && !SSL_CTX_get_ex_data(ctx, us_ctx_user_ciphers_ex_idx)) {
+    if (SSL_CTX_get_ex_data(server.get(), us_ctx_user_ciphers_ex_idx) &&
+        (!SSL_CTX_get_ex_data(ctx, us_ctx_user_ciphers_ex_idx) ||
+         (ssl_ctx_has_only_psk_ciphers(server.get()) && !ssl_ctx_has_only_psk_ciphers(ctx)))) {
       ssl_use_ciphers_of(ssl, server.get());
     }
     const char *sigalgs = (const char *)SSL_CTX_get_ex_data(server.get(), us_ctx_sigalgs_ex_idx);

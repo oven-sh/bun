@@ -1063,8 +1063,9 @@ const SocketHandlers = {
   // What it throws goes to `error`.
   pskCallback(socket: Socket<TLSSocketInstance>, peerName) {
     const self = socket.data;
-    if (self.destroyed) return;
-    const answer = require("internal/tls").askPskCallback(self, self[kPsk].callback, peerName);
+    const psk = self[kPsk];
+    if (self.destroyed || !psk) return;
+    const answer = require("internal/tls").askPskCallback(self, psk.callback, peerName);
     // destroy() has no handle to close while upgradeTLS() is feeding `initialData`.
     return self.destroyed ? undefined : answer;
   },
@@ -2053,6 +2054,7 @@ Socket.prototype.connect = function connect(...args) {
     var tls: TLSConnectOptions | undefined = undefined;
     if (isTLS) {
       if (checkServerIdentity !== undefined) validateFunction(checkServerIdentity, "options.checkServerIdentity");
+      if (this.isServer) this[kPsk] = undefined;
       this.isServer = false;
       // Client always request Cert
       this._requestCert = true;

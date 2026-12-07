@@ -6801,6 +6801,8 @@ describe("pskCallback", () => {
   };
   const noSharedCipher = { server: ["ERR_SSL_NO_SHARED_CIPHER"], client: ["ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE"] };
   const hintFailed = "ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED";
+  const certificateSuite = "ECDHE-RSA-AES128-GCM-SHA256";
+  const keyless = { ciphers: certificateSuite, pskCallback: undefined, rejectUnauthorized: false };
   const text = (bytes: number, fill = "a") => Buffer.alloc(bytes, fill).toString();
   const closeOf = (socket: Duplex) => new Promise(resolve => socket.once("close", resolve));
 
@@ -7038,6 +7040,14 @@ describe("pskCallback", () => {
           clientRefused,
         );
       }
+    });
+
+    it("a context that SNICallback selects doesn't let in a client without the key", async () => {
+      const context = tls.createSecureContext({ ...COMMON_CERT, ciphers: certificateSuite });
+      const server = { SNICallback: (_: string, done: Function) => done(null, context) };
+      const servername = "psk.example";
+      expect(await handshake(transport, server, { ...keyless, servername })).toEqual(noSharedCipher);
+      expect(await handshake(transport, server, { servername })).toEqual(completed);
     });
   });
 
@@ -7372,6 +7382,100 @@ describe("pskCallback", () => {
       { servername: "psk.example" },
     );
     expect([seen, asked]).toEqual([completed, "psk.example"]);
+  });
+
+  it.each([
+    ["tls", createServer],
+    ["https", https.createServer],
+    ["http2", http2.createSecureServer],
+  ] as [string, Function][])("%s: addContext() doesn't let in a client without the key", async (_, create) => {
+    const server: Server = create(serverDefaults);
+    server.addContext("psk.example", { ...COMMON_CERT, ciphers: certificateSuite });
+    const address = await listen(server);
+    const outcomes: string[] = [];
+    try {
+      for (const options of [keyless, { ...keyless, maxVersion: undefined }, {}]) {
+        const client = connect({
+          ...clientDefaults,
+          ...options,
+          ...address,
+          servername: "psk.example",
+          ALPNProtocols: ["h2", "http/1.1"],
+        } as Options);
+        client.on("secureConnect", () => (outcomes.push("secure"), client.destroy()));
+        client.on("error", (error: NodeJS.ErrnoException) => outcomes.push(error.code!));
+        await closeOf(client);
+      }
+    } finally {
+      server.close();
+    }
+    expect(outcomes).toEqual([...noSharedCipher.client, ...noSharedCipher.client, "secure"]);
+  });
+
+  it.each([
+    ["default", undefined, "PSK", "PSK"],
+    ["PSK or a certificate", `PSK:${certificateSuite}`, "PSK", "PSK"],
+    ["PSK", "PSK", "PSK-AES128-CBC-SHA", "PSK-AES128-CBC-SHA"],
+  ])("a context that SNI selects can narrow the ciphers (server: %s)", async (_, ofServer, ofContext, accepted) => {
+    const context = tls.createSecureContext({ ...COMMON_CERT, ciphers: ofContext });
+    const server = {
+      ...COMMON_CERT,
+      ciphers: ofServer,
+      SNICallback: (_: string, done: Function) => done(null, context),
+    };
+    const servername = "psk.example";
+    expect(await handshake(listening, server, { ...keyless, servername })).toEqual(noSharedCipher);
+    expect(await handshake(listening, server, { ciphers: accepted, servername })).toEqual(completed);
+    if (ofContext === "PSK") return;
+    expect(await handshake(listening, server, { ciphers: "PSK-AES256-CBC-SHA", servername })).toEqual(noSharedCipher);
+  });
+
+  it("connect() doesn't ask a server's callback for a client's key", async () => {
+    let calls = 0;
+    const server = createServer(serverDefaults as Options);
+    const { port, host } = await listen(server);
+    const socket = new TLSSocket(
+      undefined as any,
+      {
+        ...clientDefaults,
+        isServer: true,
+        pskCallback: () => (calls++, psk),
+      } as Options,
+    );
+    try {
+      const [error] = await once(socket.connect(port, host), "error");
+      expect({ calls, code: error.code }).toEqual({ calls: 0, code: "ERR_SSL_NO_CIPHERS_AVAILABLE" });
+    } finally {
+      server.close();
+    }
+  });
+
+  it("connect() in the middle of a handshake leaves the callback unasked", async () => {
+    const ciphers = "PSK-AES128-CBC-SHA";
+    const [socket, wire] = duplexPair();
+    const client = connect({ ...clientDefaults, ciphers, socket, ALPNProtocols: ["a"] } as Options);
+    const [clientHello] = await once(wire, "data");
+    client.destroy();
+
+    let calls = 0;
+    const server = createServer({
+      ...serverDefaults,
+      ciphers,
+      ALPNCallback(this: TLSSocket) {
+        this.connect({ socket: duplexPair()[0] } as any);
+        return "a";
+      },
+      pskCallback: () => (calls++, psk),
+    } as Options);
+    const raw = net.connect(await listen(server)).on("error", () => {});
+    try {
+      raw.write(Buffer.concat([clientHello, Buffer.from("160303000b100000070005", "hex"), Buffer.from("alice")]));
+      const [error] = await once(server, "tlsClientError");
+      expect({ calls, code: error.code }).toEqual({ calls: 0, code: "ERR_SSL_PSK_IDENTITY_NOT_FOUND" });
+    } finally {
+      raw.destroy();
+      server.close();
+    }
   });
 
   describe("sessions", () => {

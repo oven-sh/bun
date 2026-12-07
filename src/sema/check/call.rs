@@ -174,6 +174,17 @@ fn class_of_call(file: FileId, call: ExprId) -> usize {
     (crate::util::fx_hash(&(file, call)) >> 56) as usize
 }
 
+/// An instantiation expression whose error is being printed.
+pub(super) struct InstantiationExpressionInError {
+    node: InstantiationExpression,
+    /// The type of its operand.
+    operand: TypeId,
+    result: TypeId,
+    stack_height: usize,
+    /// The type in the message has led back to it.
+    is_reached_again: bool,
+}
+
 impl<'p, 's> Checker<'p, 's> {
     /// `isContextSensitive`. For `JsxAttributes`, see `is_jsx_attributes_context_sensitive`.
     pub fn is_context_sensitive(&self, file: FileId, e: ExprId) -> bool {
@@ -2333,6 +2344,16 @@ impl<'p, 's> Checker<'p, 's> {
         if ty == TypeId::SILENT_NEVER || self.is_error_type(ty) {
             return ty;
         }
+        // `instantiationExpressionTypes`. The result is stored before the error is reported, and the type in its message
+        // can lead back to the expression.
+        let in_error = (self.instantiation_expressions_in_error.iter_mut())
+            .find(|it| (it.node, it.operand) == (node, ty));
+        if let Some(in_error) = in_error {
+            in_error.is_reached_again = true;
+            let (result, stack_height) = (in_error.result, in_error.stack_height);
+            self.close_cycle_above(stack_height);
+            return result;
+        }
         // `hasSomeApplicableSignature`, `nonApplicableType`
         let mut found = (false, None);
         let result = self.instantiated_type(ty, args, node, &mut found);
@@ -2340,7 +2361,22 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(error_type) = error_type
             && let Some(loc) = self.range_of_type_argument_list(node)
         {
-            self.error_at(loc, 2635, &[super::sink::Arg::Type(error_type)]);
+            self.instantiation_expressions_in_error
+                .push(InstantiationExpressionInError {
+                    node,
+                    operand: ty,
+                    result,
+                    stack_height: self.stack.len(),
+                    is_reached_again: false,
+                });
+            let error = self.new_diagnostic(loc, 2635, &[super::sink::Arg::Type(error_type)]);
+            let printed = self.instantiation_expressions_in_error.pop();
+            if printed.is_some_and(|it| it.is_reached_again) {
+                // The innermost query may have been evaluated and stored in between, without the error.
+                self.add_diagnostic_of(self.stack.last().copied(), error);
+            } else {
+                self.add_diagnostic(error);
+            }
         }
         result
     }

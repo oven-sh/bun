@@ -52794,6 +52794,10 @@
     "windows": 500,
     "windows-aarch64": 480
   },
+  "cli/check/instantiation-expressions-in-cycles.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/lists-without-a-type-in-arguments.test.ts": {
     "default": 50,
     "asan": 410,

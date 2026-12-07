@@ -383,14 +383,25 @@ describe("Bun.Archive", () => {
             [...(await new Bun.Archive(data).files())].map(async ([name, file]) => [name, await file.text()]),
           ),
         );
+      // The entries of this one are not in a plain object. The same input is accepted for zip.
+      const asObject = new Proxy(new Map([["a.txt", "hello"]]), {
+        ownKeys: map => [...map.keys()],
+        getOwnPropertyDescriptor: () => ({ enumerable: true, configurable: true }),
+        get: (map, key) => map.get(key as string),
+      });
       for (const data of [
         new Files(),
         new Proxy({ "a.txt": "hello" }, {}),
+        asObject,
         Object.assign(Object.create(null), { "a.txt": "hello" }),
         Object.assign([], { "a.txt": "hello" }),
       ]) {
         expect(await texts(data)).toEqual({ "a.txt": "hello" });
       }
+      using dir = tempDir("archive-entries", {});
+      const path = join(String(dir), "a.tar");
+      await Bun.Archive.write(path, asObject as any);
+      expect(await texts(await Bun.file(path).bytes())).toEqual({ "a.txt": "hello" });
     });
 
     test("converts non-string/buffer values to strings", async () => {

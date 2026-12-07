@@ -2885,9 +2885,8 @@ pub(crate) mod tests {
             assert_eq!(record_end, bytes.len());
             let expected = root.map(|root| [b"/work/", root].concat());
             let expected = expected.map(|path| path.strip_suffix(b"/").unwrap_or(&path).to_vec());
-            if cfg!(not(windows)) {
-                assert_eq!(program.root_on_disk(b"/work"), expected);
-            }
+            let expected = expected.map(|path| bun_paths::to_native(&path).into_owned());
+            assert_eq!(program.root_on_disk(b"/work"), expected);
             assert_eq!(program.knows_root_on_disk(), root.is_some());
         }
     }

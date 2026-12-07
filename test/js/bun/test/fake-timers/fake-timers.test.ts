@@ -3234,7 +3234,7 @@ describe("a fake put back by a spy or stub after useRealTimers()", () => {
 });
 
 // Fake timers do not put back a spy that was restored while they were on. The restore has put back what the spy replaced.
-// Bun 1.4.4 and earlier end the same way. Jest and Vitest put the restored spy back.
+// Bun 1.4.5 and earlier end the same way. Jest and Vitest put the restored spy back.
 describe("a spy that is restored while fake timers are on", () => {
   const properties = [
     ...["setTimeout", "clearTimeout", "setInterval", "clearInterval"].map(name => [name, globalThis] as const),

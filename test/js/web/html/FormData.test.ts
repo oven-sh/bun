@@ -488,6 +488,49 @@ describe("FormData", () => {
     );
   });
 
+  // A part whose name, file name or value is too long for a JS string. The synthetic limit stands in
+  // for the 2 GiB one. Without the check the entry takes a null name, and reading it ends the process.
+  it("throws for a part that is too long for a string", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          // The limit is 1 MiB, so each of these three parts is over it.
+          const long = Buffer.alloc(2 * 1024 * 1024, "a").toString();
+          const part = (disposition, value) =>
+            '--b\\r\\nContent-Disposition: form-data; ' + disposition + '\\r\\n\\r\\n' + value + '\\r\\n--b--\\r\\n';
+          const bodies = {
+            name: part('name="' + long + '"', "v"),
+            filename: part('name="k"; filename="' + long + '"', "v"),
+            value: part('name="k"', long),
+          };
+          const results = {};
+          for (const [which, body] of Object.entries(bodies)) {
+            try {
+              const form = FormData.from(Buffer.from(body), "b");
+              results[which] = "no error: " + JSON.stringify(form.toJSON());
+            } catch (e) {
+              results[which] = e.code;
+            }
+          }
+          console.log(JSON.stringify(results));
+        `,
+      ],
+      env: { ...bunEnv, BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: String(1024 * 1024) },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout:
+        JSON.stringify({ name: "ERR_STRING_TOO_LONG", filename: "ERR_STRING_TOO_LONG", value: "ERR_STRING_TOO_LONG" }) +
+        "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   // The child holds the body: about 4.2 GiB, or 4.5 GiB under ASAN. In a container totalmem() is the host's RAM.
   it.skipIf(Math.min(totalmem(), process.constrainedMemory() || Infinity) < 10 * 1024 ** 3)(
     "reads the name, file name and type of a part that starts past 4 GiB",

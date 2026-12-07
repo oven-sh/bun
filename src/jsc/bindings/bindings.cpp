@@ -6750,11 +6750,29 @@ extern "C" int JSC__JSValue__toISOString(EncodedJSValue dateValue, JSC::JSGlobal
 
 #pragma mark - WebCore::DOMFormData
 
+// `toStringCopy` gives a null string for bytes that are too long for a JS string. An entry whose
+// name is null crashes `Identifier::fromString` in `getInternalProperties`, and an entry whose
+// value is null reads as "". Throw as `createFromURLQuery` below does.
+ALWAYS_INLINE static bool entryPartFits(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, const EncodedSlice& slice, const WTF::String& string)
+{
+    if (string.isNull() && slice.len > 0) [[unlikely]] {
+        Bun::ERR::STRING_TOO_LONG(throwScope, globalObject);
+        return false;
+    }
+    return true;
+}
+
 // Both append functions throw and return false on failure.
 CPP_DECL bool WebCore__DOMFormData__append(WebCore::DOMFormData* arg0, JSC::JSGlobalObject* globalObject, const EncodedSlice* arg1, const EncodedSlice* arg2)
 {
     auto throwScope = DECLARE_THROW_SCOPE(globalObject->vm());
-    auto result = arg0->append(toStringCopy(*arg1), toStringCopy(*arg2));
+    auto name = toStringCopy(*arg1);
+    auto value = toStringCopy(*arg2);
+    if (!entryPartFits(throwScope, globalObject, *arg1, name)
+        || !entryPartFits(throwScope, globalObject, *arg2, value)) [[unlikely]] {
+        return false;
+    }
+    auto result = arg0->append(name, value);
     if (result.hasException()) [[unlikely]] {
         WebCore::propagateException(*globalObject, throwScope, result.releaseException());
         return false;
@@ -6765,8 +6783,14 @@ CPP_DECL bool WebCore__DOMFormData__append(WebCore::DOMFormData* arg0, JSC::JSGl
 CPP_DECL bool WebCore__DOMFormData__appendBlob(WebCore::DOMFormData* arg0, JSC::JSGlobalObject* arg1, const EncodedSlice* arg2, void* blobValueInner, const EncodedSlice* fileName)
 {
     auto throwScope = DECLARE_THROW_SCOPE(arg1->vm());
+    auto name = toStringCopy(*arg2);
+    auto file = toStringCopy(*fileName);
+    if (!entryPartFits(throwScope, arg1, *arg2, name)
+        || !entryPartFits(throwScope, arg1, *fileName, file)) [[unlikely]] {
+        return false;
+    }
     RefPtr<Blob> blob = WebCore::Blob::create(blobValueInner);
-    auto result = arg0->append(toStringCopy(*arg2), blob, toStringCopy(*fileName));
+    auto result = arg0->append(name, blob, file);
     if (result.hasException()) [[unlikely]] {
         WebCore::propagateException(*arg1, throwScope, result.releaseException());
         return false;

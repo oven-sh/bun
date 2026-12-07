@@ -2480,10 +2480,10 @@ describe.concurrent("a snapshot that does not match what the value prints as", (
   });
 
   test("passes when it is what an older Bun wrote for a mock function or a class that native code makes", async () => {
-    const printed = `{\n  "Buffer": [class Function],\n  "Response": [class Response],\n  "URL": [class Function],\n  "mock": [class Function],\n}`;
+    const printed = `{\n  "Buffer": [class Function],\n  "Cookie": [class Cookie],\n  "CookieMap": [class CookieMap],\n  "Response": [class Response],\n  "URL": [class Function],\n  "mock": [class Function],\n}`;
     const { log, stderr, exitCode } = await logOf({
       "a.test.js": `
-          const value = () => ({ mock: jest.fn(), URL, Buffer, Response });
+          const value = () => ({ mock: jest.fn(), URL, Buffer, Response, Cookie: Bun.Cookie, CookieMap: Bun.CookieMap });
           test("in a file", () => { expect(value()).toMatchSnapshot(); });
           test("inline", () => {
             expect(value()).toMatchInlineSnapshot(\`\n${printed}\n\`);

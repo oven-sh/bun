@@ -5664,6 +5664,11 @@ impl<'p, 's> Checker<'p, 's> {
             self.note_gave_up();
             return self.mark_tainted_by_limit();
         }
+        // An instantiation limit has cut it short, and the stack has nothing to do with it.
+        if !self.is_comparing_for_query && !self.ran_out_of_stack.get() {
+            self.note_gave_up();
+            return self.mark_tainted_by_limit();
+        }
         self.times_cut_short.set(self.times_cut_short.get() + 1);
         // Every other cut discards the task.
         if self.is_comparing_for_query {
@@ -5968,8 +5973,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Where `report_at_current_node` reports. `None`: nowhere.
     fn span_to_report_limit_at(&self) -> Option<(FileId, u32, u32)> {
-        // Under `eager`, tsgo evaluates this later or never, with another `currentNode`.
-        if !self.eager.is_empty() {
+        // Under `eager`, tsgo evaluates this later or never, with another `currentNode`. It does evaluate `loop_values` there.
+        if self.eager.len() > self.loop_values.len() {
             return None;
         }
         // Outside of an expression, `c.currentNode` is the statement or declaration that `checkSourceElement`

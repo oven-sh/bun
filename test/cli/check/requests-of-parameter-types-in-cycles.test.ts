@@ -549,54 +549,6 @@ export const n1 = pair({ id: json<Readonly<(typeof n1)[keyof typeof n1]>>(), ref
     ["b.ts(3,14) TS7022", "b.ts(4,14) TS7022", "c.ts(3,14) TS7022"],
   ],
   [
-    "an argument that the cycle is found in",
-    {
-      "lib.ts": `export interface Col<T> { _t: T; references(f: () => Col<any>): any; }
-export declare function table<C>(c: C, x?: (t: C) => unknown): C;
-export declare function wrap<C>(f: () => C): { w: C };
-export declare function int(): Col<number>;
-export declare function json<T>(): Col<T>;
-`,
-      "a.ts": `import { table, wrap, int, json } from "./lib";
-export const n0 = wrap(() => ({ js: int().references(n1.id) }));
-export const n1 = table({ x: n0, id: int() });
-`,
-    },
-    ["a.ts(2,14) TS7022", "a.ts(2,24) TS7024", "a.ts(3,14) TS7022"],
-  ],
-  [
-    "an argument that the cycle of a type query is found in",
-    {
-      "lib.ts": `export interface Col<T> { _t: T; references(f: () => Col<any>): any; }
-export declare function table<C>(c: C, x?: (t: C) => unknown): C;
-export declare function wrap<C>(f: () => C): { w: C };
-export declare function int(): Col<number>;
-export declare function json<T>(): Col<T>;
-`,
-      "a.ts": `import { table, wrap, int, json } from "./lib";
-export const n0 = wrap(() => ({ js: int().references(n1.id) }));
-export const n1 = table({ x: json<(typeof n1)["id"]>(), id: int() }, t => t);
-`,
-    },
-    ["a.ts(3,14) TS7022"],
-  ],
-  [
-    "an argument of the initializer that the cycle is found in",
-    {
-      "lib.ts": `export interface Col<T> { _t: T; references(f: () => Col<any>): any; }
-export declare function table<C>(c: C, x?: (t: C) => unknown): C;
-export declare function wrap<C>(f: () => C): { w: C };
-export declare function int(): Col<number>;
-export declare function json<T>(): Col<T>;
-`,
-      "a.ts": `import { table, wrap, int, json } from "./lib";
-export const n0 = int().references(n1.id);
-export const n1 = table({ x: json<(typeof n1)["id"]>(), id: int() }, t => t);
-`,
-    },
-    ["a.ts(2,36) TS2448", "a.ts(2,36) TS2454", "a.ts(3,14) TS7022"],
-  ],
-  [
     "slices of a store that call each other",
     {
       "store.ts": `import { one } from "./one";

@@ -20,6 +20,19 @@ function updateFile(filepath: string, data: string) {
   fs.writeFileSync(tmp, data);
   fs.renameSync(tmp, filepath);
 }
+// The first stat() of a watcher runs on another thread. Only for a missing file does it tell when it is done.
+async function watchOneUpdate(filepath: string, target = filepath) {
+  fs.renameSync(filepath, filepath + ".away");
+  fs.utimesSync(filepath + ".away", 1, 1);
+  const { promise, resolve } = Promise.withResolvers<[fs.Stats, fs.Stats]>();
+  const steps = [() => fs.renameSync(filepath + ".away", filepath), () => updateFile(filepath, "hello1")];
+  fs.watchFile(target, { interval: 50 }, (curr, prev) => (steps.length ? steps.shift()!() : resolve([curr, prev])));
+  try {
+    return await promise;
+  } finally {
+    fs.unwatchFile(target);
+  }
+}
 const encodingFileName = `新建文夹件.txt`;
 let testDir = "";
 beforeEach(() => {
@@ -89,28 +102,24 @@ describe("fs.watchFile", () => {
     expect(results).toEqual(Array(20).fill({ stdout: `seen ${turns}`, exitCode: 0 }));
   }, 60_000);
   test("it watches a file", async () => {
-    let { promise, resolve } = Promise.withResolvers<void>();
-    let entries: any = [];
-    fs.watchFile(path.join(testDir, "watch.txt"), { interval: 50 }, (curr, prev) => {
-      entries.push([curr, prev]);
-      resolve();
-      resolve = () => {};
-    });
-    let increment = 0;
-    const interval = repeat(() => {
-      increment++;
-      updateFile(path.join(testDir, "watch.txt"), "hello" + increment);
-    });
-    await promise;
-    clearInterval(interval);
-
-    fs.unwatchFile(path.join(testDir, "watch.txt"));
-
-    expect(entries.length).toBeGreaterThan(0);
-    console.log(entries);
-    expect(entries[0][0].size).toBeGreaterThan(5);
-    expect(entries[0][1].size).toBe(5);
-    expect(entries[0][0].mtimeMs).toBeGreaterThan(entries[0][1].mtimeMs);
+    const [curr, prev] = await watchOneUpdate(path.join(testDir, "watch.txt"));
+    expect(curr.size).toBe(6);
+    expect(prev.size).toBe(5);
+    expect(curr.mtimeMs).toBeGreaterThan(prev.mtimeMs);
+  });
+  test("the first change of a file that is there comes with its state before", async () => {
+    const file = path.join(testDir, "watch.txt");
+    const { promise, resolve } = Promise.withResolvers<[fs.Stats, fs.Stats]>();
+    fs.watchFile(file, { interval: 50 }, (curr, prev) => resolve([curr, prev]));
+    const interval = repeat(() => fs.appendFileSync(file, "a"));
+    try {
+      const [curr, prev] = await promise;
+      expect(prev.size).toBeGreaterThanOrEqual(5);
+      expect(prev.size).toBeLessThan(curr.size);
+    } finally {
+      clearInterval(interval);
+      fs.unwatchFile(file);
+    }
   });
   test.skipIf(isWindows)("a backslash is part of the file name", async () => {
     using dir = tempDir("watchfile-backslash", { "a\\b": "abc", "a/b": "the decoy" });
@@ -131,29 +140,10 @@ describe("fs.watchFile", () => {
     }
   });
   test("unicode file name", async () => {
-    let entries: any = [];
-    let { promise, resolve } = Promise.withResolvers<void>();
-    fs.watchFile(path.join(testDir, encodingFileName), { interval: 50 }, (curr, prev) => {
-      entries.push([curr, prev]);
-      resolve();
-      resolve = () => {};
-    });
-
-    let increment = 0;
-    const interval = repeat(() => {
-      increment++;
-      updateFile(path.join(testDir, encodingFileName), "hello" + increment);
-    });
-    await promise;
-    clearInterval(interval);
-
-    fs.unwatchFile(path.join(testDir, encodingFileName));
-
-    expect(entries.length).toBeGreaterThan(0);
-
-    expect(entries[0][0].size).toBe(6);
-    expect(entries[0][1].size).toBe(5);
-    expect(entries[0][0].mtimeMs).toBeGreaterThan(entries[0][1].mtimeMs);
+    const [curr, prev] = await watchOneUpdate(path.join(testDir, encodingFileName));
+    expect(curr.size).toBe(6);
+    expect(prev.size).toBe(5);
+    expect(curr.mtimeMs).toBeGreaterThan(prev.mtimeMs);
   });
 
   test("bigint stats", async () => {
@@ -197,27 +187,10 @@ describe("fs.watchFile", () => {
     const fileUrl = pathToFileURL(filepath).href; // e.g. file:///tmp/.../space%20dir/space%20file.txt
     expect(fileUrl).toContain("%20");
 
-    let { promise, resolve } = Promise.withResolvers<void>();
-    let entries: any = [];
-    fs.watchFile(fileUrl, { interval: 50 }, (curr, prev) => {
-      entries.push([curr, prev]);
-      resolve();
-      resolve = () => {};
-    });
-    let increment = 0;
-    const interval = repeat(() => {
-      increment++;
-      updateFile(filepath, "hello" + increment);
-    });
-    await promise;
-    clearInterval(interval);
-
-    fs.unwatchFile(fileUrl);
-
-    expect(entries.length).toBeGreaterThan(0);
-    expect(entries[0][0].size).toBeGreaterThan(5);
-    expect(entries[0][1].size).toBe(5);
-    expect(entries[0][0].mtimeMs).toBeGreaterThan(entries[0][1].mtimeMs);
+    const [curr, prev] = await watchOneUpdate(filepath, fileUrl);
+    expect(curr.size).toBe(6);
+    expect(prev.size).toBe(5);
+    expect(curr.mtimeMs).toBeGreaterThan(prev.mtimeMs);
   });
 
   test("watchFile returns a shared StatWatcher and unwatchFile stops it", async () => {

@@ -6012,6 +6012,28 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// Returns the argument for `restore_tainted`.
+    fn save_tainted(&self) -> (Vec<bool>, usize, Vec<(u64, u32)>) {
+        let frames = self
+            .frames
+            .iter()
+            .map(|frame| frame.marks.tainted())
+            .collect();
+        (frames, self.lowest_taint, self.taint_events.clone())
+    }
+
+    /// Whatever the queries since `save_tainted` re-entered, the results of the frames that were in progress then are only
+    /// provisional if they were so then.
+    fn restore_tainted(&mut self, (saved, lowest, events): (Vec<bool>, usize, Vec<(u64, u32)>)) {
+        for (frame, tainted) in self.frames.iter_mut().zip(saved) {
+            if !tainted {
+                frame.marks.clear_tainted(&mut self.fully_marked);
+            }
+        }
+        self.lowest_taint = lowest;
+        self.taint_events = events;
+    }
+
     fn note_taint_event(&mut self, from: usize) {
         let is_covered = |event: &(u64, u32)| event.1 as usize >= from;
         while self.taint_events.last().is_some_and(is_covered) {

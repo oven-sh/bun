@@ -788,6 +788,17 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "a.ts(3,7): error TS7022: 'v' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
     ],
   },
+  "an interface whose base type's members are bound again behind a computed name": {
+    files: {
+      "a.ts":
+        "declare const s: unique symbol;\ninterface C { [s]: any; [v]: any }\ninterface D extends C {}\ndeclare const d: D;\nconst v = d.p;\n",
+    },
+    errors: [
+      "a.ts(3,11): error TS2741: Property '[s]' is missing in type 'D' but required in type 'C'.",
+      "a.ts(5,13): error TS2339: Property 'p' does not exist on type 'D'.",
+      "a.ts(5,7): error TS7022: 'v' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

@@ -1361,6 +1361,10 @@ impl<'p, 's> Checker<'p, 's> {
     /// `symbol.Members` is nil. The links are nil too, so the names are bound again. The outer
     /// call's table replaces this one, and nothing recomputes what was derived from this one, so
     /// re-entering a query here is no reason to roll those results back.
+    ///
+    /// The members of an interface that extends `sym` are such a result, unless the interface has a
+    /// `thisType`. The members that are resolved here are then those of a reference with another
+    /// `this` argument, and the checks of its declaration look at those of its declared type.
     fn resolve_members_from_nil_links(
         &mut self,
         ty: TypeId,
@@ -1369,10 +1373,34 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Shape<'s> {
         self.resolving_members_again = None;
         let dropped = self.save_drops_reported();
+        let has_this_type = self.resolves_members_with_this_type(sym);
+        let tainted = (!has_this_type).then(|| self.save_tainted());
         let (binding, bases) = (MemberBinding::Late, BaseMembers::Inherited);
         let shape = self.build_declared_shape(sym, under, binding, bases, None, Some(ty));
         self.restore_drops_reported(dropped);
+        if let Some(tainted) = tainted {
+            self.restore_tainted(tainted);
+        }
         shape
+    }
+
+    /// True if a computed name in `sym` that is being bound resolves the members of a class, or of an interface that has
+    /// a `thisType`.
+    fn resolves_members_with_this_type(&mut self, sym: Sym) -> bool {
+        let side = (self.files().canonical(sym), false);
+        let mut binding = self.late_binding.iter();
+        let height = binding.find(|it| (it.1, it.2) == side).map_or(0, |it| it.0);
+        let in_progress = self.stack.get(height..).unwrap_or_default().iter();
+        let targets: SmallVec<[Sym; 8]> = in_progress
+            .filter_map(|query| match *query {
+                Query::Shape(ty) => match *self.data(ty) {
+                    TypeData::Ref { target, .. } => Some(target),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        targets.into_iter().any(|target| self.has_this_type(target))
     }
 
     /// `getMembersOfSymbol(sym)` in `getTypeFromTypeLiteralOrFunctionOrConstructorTypeNode`: the

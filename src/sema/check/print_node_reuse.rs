@@ -157,6 +157,7 @@ impl<'p> Printer<'_, 'p, '_> {
                 }
                 // An export of a module or a namespace.
                 (file, variable @ Decl::Var(_)) => Some((file, self.c.hir(file).node(variable))),
+                (file, Decl::ExportExpr(export)) => Some((file, self.c.hir(file).node(export))),
                 // Among assignment declarations, the first annotated one determines the type.
                 (file, Decl::Expando(first) | Decl::ThisProperty(first)) => {
                     let list = self.c.assignments_of_symbol(*symbol);

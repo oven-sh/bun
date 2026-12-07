@@ -523,7 +523,7 @@ impl<'s> Checker<'_, 's> {
     /// `checkDecorators` returns before it checks the decorators of a node that can't be decorated.
     fn check_decorator_if_allowed(&mut self, file: FileId, owner: DecoratorOwner, e: ExprId) {
         if self.bound(file).rejected_decorators.contains(&e) {
-            self.never_check(self.start_of(file, e), self.end_of_expr(file, e));
+            self.never_check(file, self.start_of(file, e), self.end_of_expr(file, e));
         } else {
             self.check_decorator(file, owner, e);
         }
@@ -1654,10 +1654,10 @@ impl<'s> Checker<'_, 's> {
                             };
                             // The type of the class needs the name.
                             if let PropKey::Computed(name) = hir[member].key {
-                                self.never_check(start, hir[member].name_pos);
+                                self.never_check(file, start, hir[member].name_pos);
                                 start = self.end_of_expr(file, name);
                             }
-                            self.never_check(start, end);
+                            self.never_check(file, start, end);
                         }
                     }
                 } else if is_visited {
@@ -1836,7 +1836,7 @@ impl<'s> Checker<'_, 's> {
                     // `parseVariableDeclarationList` leaves the list empty only before `of Identifier )`.
                     StmtKind::Var(decls) if decls.is_empty() => {
                         let start = self.start_of(file, expr);
-                        self.never_check(start, start + 1);
+                        self.never_check(file, start, start + 1);
                     }
                     StmtKind::Var(_) => {
                         self.check_for_initializer(file, left, Kind::ForOfStatement);
@@ -2340,7 +2340,8 @@ impl<'s> Checker<'_, 's> {
             let value = hir[p].value;
             if is_never_checked {
                 if value.is_some() {
-                    self.never_check(self.start_of(file, value), self.end_of_expr(file, value));
+                    let start = self.start_of(file, value);
+                    self.never_check(file, start, self.end_of_expr(file, value));
                 }
                 continue;
             }

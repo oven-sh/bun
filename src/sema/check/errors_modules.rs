@@ -1812,7 +1812,7 @@ impl Checker<'_, '_> {
                 self.discards_errors_of_export_equals = Some(false);
                 return;
             }
-            self.never_check(self.start_of(file, e), self.end_of_expr(file, e));
+            self.never_check(file, self.start_of(file, e), self.end_of_expr(file, e));
         }
     }
 
@@ -2346,7 +2346,8 @@ impl Checker<'_, '_> {
             for value in options.iter().map(|it| hir[it].value) {
                 // 1453 is reported at a string.
                 if value.is_some() && self.modules_string_literal_like(file, value).is_none() {
-                    self.never_check(self.start_of(file, value), self.end_of_expr(file, value));
+                    let start = self.start_of(file, value);
+                    self.never_check(file, start, self.end_of_expr(file, value));
                 }
             }
         }
@@ -2393,7 +2394,7 @@ impl Checker<'_, '_> {
                         || (self.min_type_argument_count(&params)..=params.len()).contains(&count))
             });
             if !are_resolved {
-                self.never_check(hir[first].pos, hir[inner].end);
+                self.never_check(file, hir[first].pos, hir[inner].end);
             }
         }
     }

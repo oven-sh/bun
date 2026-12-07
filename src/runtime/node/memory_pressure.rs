@@ -14,7 +14,7 @@
 //!     writing, the watcher silently does nothing.
 //!   - Windows: a dedicated thread blocks on
 //!     `CreateMemoryResourceNotification(LowMemoryResourceNotification)` and
-//!     posts back to the JS event loop when it signals, with a 30 s holdoff
+//!     `HighCommitCondition`. It posts when one stays signalled, with a 30 s holdoff
 //!     before re-waiting (the handle is level-triggered).
 //!
 //! All three backends post a `MemoryPressureTask` to the event loop rather
@@ -295,15 +295,18 @@ mod posix {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// Windows backend: CreateMemoryResourceNotification on a dedicated thread
+// Windows backend: the kernel's memory events on a dedicated thread
 // ────────────────────────────────────────────────────────────────────────────
 
 #[cfg(windows)]
 mod windows {
     use core::ffi::c_void;
 
+    use bun_core::w;
     use bun_jsc::JSGlobalObject;
+    use bun_jsc::virtual_machine::VirtualMachine;
     use bun_sys::windows::kernel32::WaitForSingleObject;
+    use bun_sys::windows::{NtOpenEvent, SYNCHRONIZE};
     use std::os::windows::io::{AsRawHandle as _, HandleOrNull, OwnedHandle};
 
     use super::slot;
@@ -320,6 +323,8 @@ mod windows {
     /// posting once we wait on `shutdown` alone for this long before
     /// re-checking, so sustained pressure fires at most every 30 s.
     const HOLDOFF_MS: DWORD = 30_000;
+    /// High commit is also signalled until the page file has grown: up to 200 ms on an overloaded disk.
+    const PAGE_FILE_GROWTH_MS: DWORD = 500;
 
     unsafe extern "system" {
         safe fn CreateMemoryResourceNotification(kind: MemoryResourceNotification) -> HandleOrNull;
@@ -342,14 +347,37 @@ mod windows {
         }
     }
 
-    fn thread_main(vm: bun_jsc::VmHandle, notify: &OwnedHandle, shutdown: usize) {
+    fn thread_main(
+        vm: bun_jsc::VmHandle,
+        low_memory: &OwnedHandle,
+        high_commit: Option<&OwnedHandle>,
+        shutdown: usize,
+    ) {
+        const LOW_MEMORY: DWORD = WAIT_OBJECT_0 + 1;
+        const HIGH_COMMIT: DWORD = WAIT_OBJECT_0 + 2;
+
         bun_core::output::Source::configure_named_thread(bun_core::zstr!("MemoryPressure"));
-        let handles: [HANDLE; 2] = [shutdown as HANDLE, notify.as_raw_handle()];
+        let handles: [HANDLE; 3] = [
+            shutdown as HANDLE,
+            low_memory.as_raw_handle(),
+            high_commit.map_or(core::ptr::null_mut(), |event| event.as_raw_handle()),
+        ];
+        let count = if high_commit.is_some() { 3 } else { 2 };
         loop {
-            // SAFETY: the watcher joins before it closes `shutdown`.
-            let rc = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
-            if rc != WAIT_OBJECT_0 + 1 {
-                break;
+            // SAFETY: `count` is within `handles`, and the watcher joins before it closes `shutdown`.
+            let rc = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, u32::MAX) };
+            match rc {
+                LOW_MEMORY => {}
+                HIGH_COMMIT => {
+                    if WaitForSingleObject(handles[0], PAGE_FILE_GROWTH_MS) == WAIT_OBJECT_0 {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+            // Every working set trim pulses `low_memory`. A query can read a pulse as set, a wait cannot.
+            if WaitForSingleObject(handles[rc as usize], 0) != WAIT_OBJECT_0 {
+                continue;
             }
             let lvl = super::level::CRITICAL;
             if let bun_jsc::vm_handle::Posted::Refused(_) =
@@ -370,27 +398,31 @@ mod windows {
             return;
         }
 
-        let notify = CreateMemoryResourceNotification(MemoryResourceNotification::Low);
-        let Ok(notify) = OwnedHandle::try_from(notify) else {
+        let low_memory = CreateMemoryResourceNotification(MemoryResourceNotification::Low);
+        let Ok(low_memory) = OwnedHandle::try_from(low_memory) else {
             return;
         };
-        let Ok(shutdown) = bun_sys::windows::CreateEventW() else {
-            return;
-        };
+        // Not `MaximumCommitCondition`, which a full disk never signals. Wine has neither.
+        let high_commit = NtOpenEvent(w!("\\KernelObjects\\HighCommitCondition"), SYNCHRONIZE).ok();
+        slot(vm).set(watch(vm, low_memory, high_commit));
+    }
 
-        let (vm, s) = (global.bun_vm().handle(), shutdown.as_raw_handle() as usize);
-        let Ok(thread) = std::thread::Builder::new()
+    pub(super) fn watch(
+        vm: &VirtualMachine,
+        low_memory: OwnedHandle,
+        high_commit: Option<OwnedHandle>,
+    ) -> Option<MemoryPressureWatcher> {
+        let shutdown = bun_sys::windows::CreateEventW().ok()?;
+        let (vm, s) = (vm.handle(), shutdown.as_raw_handle() as usize);
+        let thread = std::thread::Builder::new()
             .name("MemoryPressure".into())
             .stack_size(64 * 1024)
-            .spawn(move || thread_main(vm, &notify, s))
-        else {
-            return;
-        };
-
-        slot(global.bun_vm()).set(Some(MemoryPressureWatcher {
+            .spawn(move || thread_main(vm, &low_memory, high_commit.as_ref(), s))
+            .ok()?;
+        Some(MemoryPressureWatcher {
             shutdown,
             thread: Some(thread),
-        }));
+        })
     }
 
     pub(super) fn uninstall(global: &JSGlobalObject) {
@@ -486,6 +518,33 @@ pub(crate) fn watcher_has_os_backend(heap: &JsHeap<'_>) -> bool {
     #[cfg(windows)]
     {
         Bun__MemoryPressure__isInstalled(global)
+    }
+}
+
+/// `memoryPressureWatchEvents(lowMemory, highCommit)`: `highCommit` is 0 for none.
+pub(crate) fn watch_events(heap: &JsHeap<'_>, low_memory: usize, high_commit: usize) -> bool {
+    #[cfg(windows)]
+    {
+        use bun_sys::windows::{HANDLE, duplicate_handle};
+        // SAFETY: replaces the watcher in the VM's slot, which runs no JavaScript.
+        let vm = unsafe { heap.global() }.bun_vm();
+        if slot(vm).get().is_none() {
+            return false;
+        }
+        let high_commit = (high_commit != 0).then(|| duplicate_handle(high_commit as HANDLE));
+        let (Ok(low_memory), Ok(high_commit)) = (
+            duplicate_handle(low_memory as HANDLE),
+            high_commit.transpose(),
+        ) else {
+            return false;
+        };
+        slot(vm).set(windows::watch(vm, low_memory, high_commit));
+        slot(vm).get().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (heap, low_memory, high_commit);
+        false
     }
 }
 

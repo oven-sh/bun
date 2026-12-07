@@ -52765,6 +52765,10 @@
     "windows": 160,
     "windows-aarch64": 200
   },
+  "cli/check/functions-in-patterns-and-their-values.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/functions-in-their-own-contextual-types.test.ts": {
     "default": 1500,
     "asan": 6000

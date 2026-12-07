@@ -2874,7 +2874,7 @@ impl<'p, 's> Checker<'p, 's> {
         // type again, this time with that resolution in progress, and caches the result.
         if let Some(sig) = self.contextual_signature(file, func)
             && !self.is_resolving_return_type(sig)
-            && !self.is_at_first_look(sig)
+            && !(self.is_at_first_look(sig) && self.ignores_first_look(sig, file, func))
         {
             let expected = self.return_type_not_in_resolution(sig);
             let (is_generator, is_async) = (
@@ -2939,6 +2939,54 @@ impl<'p, 's> Checker<'p, 's> {
             }
             SigData::Synth(SynthSig { of, .. }) => of.iter().any(|&s| self.is_at_first_look(s)),
             _ => false,
+        }
+    }
+
+    /// `sig`, the contextual signature of `func`, belongs to a function that's being checked for the first time. True if its
+    /// return type isn't a contextual type. In TypeScript it is, unless that function is `func` itself: no resolution has
+    /// been pushed for it, so it's resolved again, which can be circular. The values of a nested pattern with a default are
+    /// checked in another order here, so it isn't used for those either.
+    fn ignores_first_look(&self, sig: SigId, file: FileId, func: FnId) -> bool {
+        match *self.types().sig(sig) {
+            SigData::Decl {
+                file: of_file,
+                func: of_func,
+                ..
+            } => {
+                (of_file, of_func) == (file, func)
+                    || self.is_in_default_of_nested_pattern(of_file, of_func)
+                    || self.is_in_default_of_nested_pattern(file, func)
+            }
+            _ => true,
+        }
+    }
+
+    /// True if `func` is part of the default of a pattern that's an element of another pattern, or of the default of an
+    /// element of such a pattern.
+    fn is_in_default_of_nested_pattern(&self, file: FileId, func: FnId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let FnOwner::Expr(mut e) = bound.fns[func.idx()].owner else {
+            return false;
+        };
+        let mut pat = loop {
+            match bound.parent_of_expr(e) {
+                Parent::Expr(parent) => e = parent,
+                Parent::Prop(prop) => e = bound.prop_owner[prop.idx()],
+                Parent::PatPropDefault(prop) => break hir[prop].value,
+                Parent::PatElemDefault(elem) => break hir[elem].pat,
+                _ => return false,
+            }
+        };
+        loop {
+            let (parent, default) = match bound.pat_parent[pat.idx()] {
+                PatParent::Prop(parent, prop) => (parent, hir[prop].default),
+                PatParent::Elem(parent, elem) => (parent, hir[elem].default),
+                _ => return false,
+            };
+            if default.is_some() && !matches!(hir[pat].kind, PatKind::Ident(_)) {
+                return true;
+            }
+            pat = parent;
         }
     }
 

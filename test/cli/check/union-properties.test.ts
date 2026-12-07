@@ -5034,7 +5034,7 @@ test.concurrent.skipIf(!tsc)("matches tsc on a theme's style rules for 3, 8 and 
 // show in the peak or to reach a limit, which is too many for a debug or sanitized build.
 const withMethods = (types: number, methods: number, returned = "T") => `export {};
 declare const flag: boolean;
-interface Many<T, Same = string> { list: T[]; ${each(methods, i => `m${i}(): ${returned};`, " ")} }
+interface Many<T, Same = string> { ${each(methods, i => `m${i}(): ${returned};`, " ")} }
 declare const ${each(types, i => `many${i}: Many<${i}>`, ", ")};
 `;
 const reducedOneByOne = (types: number) => each(types, i => `flag ? many${i} : /x/;`, " ") + "\n";

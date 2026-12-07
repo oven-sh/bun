@@ -57,6 +57,11 @@ function settleCallbackWithNull(promise, callback) {
   );
 }
 
+// As node, `fs.close(fd)` without a callback throws the error of the close to the process.
+function defaultCloseCallback(err) {
+  if (err != null) throw err;
+}
+
 function openAsBlob(path, options) {
   return Promise.$resolve(Bun.file(path, options));
 }
@@ -91,7 +96,7 @@ var access = function access(path, mode, callback?) {
       callback = wrapFsCallback(callback);
       fs.closeCb(err => callback(err), fd);
     } else if (callback === undefined) {
-      fs.close(fd).then(() => {});
+      fs.closeCb(defaultCloseCallback, fd);
     } else {
       callback = ensureCallback(callback);
     }
@@ -1186,8 +1191,9 @@ class Dir {
   #closeOp() {
     const handle = this.#handle;
     if (handle < 0) throw $ERR_DIR_CLOSED();
-    if (handle > 2) fs.closeSync(handle);
+    // The close releases the descriptor even when it throws.
     this.#handle = -1;
+    if (handle > 2) fs.closeSync(handle);
   }
 
   close(cb?: (err?: Error) => void) {
@@ -1204,8 +1210,9 @@ class Dir {
     const handle = this.#handle;
     if (handle < 0) throw $ERR_DIR_CLOSED();
     if (this.#pendingCount > 0) throw this.#dirConcurrentError();
-    if (handle > 2) fs.closeSync(handle);
+    // The close releases the descriptor even when it throws.
     this.#handle = -1;
+    if (handle > 2) fs.closeSync(handle);
   }
 
   // Like node, disposing an already-closed Dir is a no-op rather than

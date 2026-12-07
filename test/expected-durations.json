@@ -51796,6 +51796,10 @@
     "windows": 100,
     "windows-aarch64": 100
   },
+  "cli/check/a-chain-of-return-types-that-is-too-deep.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
   "cli/check/awaited-imports-of-commonjs-packages.test.ts": {
     "default": 1500,
     "asan": 6000

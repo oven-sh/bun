@@ -1170,21 +1170,15 @@ function emitDirect(
   // archive. With cfg.archiveDeps the old per-dep .a is produced instead
   // (useful for bisecting duplicate-symbol issues, since a .a only
   // contributes members the linker actually pulls).
+  // What downstream waits on for the headers: the generated one and the fetch stamp, not the .o files.
+  const headerOutputs = sourceStamp === undefined ? implicit : [...implicit, sourceStamp];
   if (cfg.archiveDeps) {
     const lib = ar(n, cfg, join("deps", name, `${cfg.libPrefix}${name}${cfg.libSuffix}`), objects, checks);
     n.phony(name, [lib]);
-    return { libs: [lib, ...(spec.libs ?? [])], objects: [], headerOutputs: [lib], checks };
+    return { libs: [lib, ...(spec.libs ?? [])], objects: [], headerOutputs: [lib, ...headerOutputs], checks };
   }
   n.phony(name, [...objects, ...checks]);
-  // headerOutputs: what downstream needs to wait on for HEADERS to be
-  // ready. For no-archive direct deps that's the codegen header
-  // plus the fetch stamp — not the .o files.
-  return {
-    libs: spec.libs ?? [],
-    objects,
-    headerOutputs: sourceStamp === undefined ? implicit : [...implicit, sourceStamp],
-    checks,
-  };
+  return { libs: spec.libs ?? [], objects, headerOutputs, checks };
 }
 
 /**

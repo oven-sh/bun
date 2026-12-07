@@ -1,7 +1,6 @@
 #![feature(adt_const_params, allocator_ext, ascii_char)]
 #![feature(core_io, core_io_borrowed_buf, vec_split_at_spare)]
 #![feature(thread_local)] // bare `__thread` slot for `thread_id::current()` cache
-#![feature(freeze)] // `impl_field_parent!`'s `shared` arm rejects `Freeze` children at compile time
 #![allow(non_snake_case)]
 // bun_core is the T0 foundation crate that bun_threading, bun_sys, and
 // bun_collections depend on; importing any of them to satisfy the disallowed-*
@@ -539,8 +538,6 @@ pub use util::*;
 ///     **not** [`Freeze`](core::marker::Freeze): rustc passes a `&F` to a
 ///     `Freeze` `F` as `noalias readonly`, so a store through anything derived
 ///     from it is UB that release builds do exploit — the store is deleted.
-///     Use [`impl_field_parent!`]'s `shared` arm instead of open-coding this
-///     case; it rejects `Freeze` children at compile time.
 #[inline(always)]
 pub const unsafe fn container_of<P, F>(field: *const F, offset: usize) -> *mut P {
     // SAFETY: per fn contract — `field` is interior to a `P`; `byte_sub`
@@ -602,13 +599,9 @@ macro_rules! from_field_ptr {
 ///     fn parent;             // (&mut self) -> &PipeReader
 ///     fn mut parent_mut;     // (&mut self) -> *mut PipeReader
 /// }
-/// bun_core::impl_field_parent! { FileReader => Source.context;
-///     pub fn shared parent_const; // (&self) -> &Source     — only compiles while FileReader: !Freeze
-///     pub fn raw parent;          // (&self) -> *mut Source — same check
-/// }
 /// ```
 ///
-/// Any subset of the four arms, in any order.
+/// Either arm, or both.
 ///
 /// ## Why the receivers are what they are
 ///
@@ -624,20 +617,9 @@ macro_rules! from_field_ptr {
 ///   form preferable to a stored back-pointer for `&mut self` methods: a
 ///   pointer loaded from a field is *not* based on the argument, and `&mut
 ///   self` is `noalias`.
-/// - From `&self` (the `shared` and `raw` arms) the parent may be read and
-///   written only because `$Child` is not [`Freeze`](core::marker::Freeze).
-///   For a `Freeze` child rustc passes `&self` as `noalias readonly` and LLVM
-///   deletes stores made through anything derived from it — refcount bumps,
-///   flag sets — depending purely on inlining. Both arms therefore fail to
-///   compile for a `Freeze` `$Child`. If that assertion fires, do not add a
-///   `Cell` to placate it: move the methods that need the parent onto
-///   `&$Parent`, or take `&mut self`. `shared` gives `&$Parent` (so only its
-///   interior-mutable fields are writable); `raw` gives the pointer for
-///   `&self` methods that must call `&mut $Parent` methods or set plain
-///   fields, under the usual no-other-live-reference rule.
 ///
 /// No arm hands out `&mut $Parent`: `self` is inside it, so that would be two
-/// live `&mut` to the same bytes. The pointer-returning arms are dereferenced
+/// live `&mut` to the same bytes. The pointer-returning arm is dereferenced
 /// at the point of use.
 ///
 /// None of this is defined under Stacked Borrows, which is why
@@ -666,36 +648,6 @@ macro_rules! impl_field_parent {
         }
         $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($rest)*);
     };
-    // (&self) -> &$Parent, `$Child: !Freeze` enforced
-    (@arm [$Child:ty] [$Parent:ident] [$field:ident] $v:vis fn shared $name:ident ; $($rest:tt)*) => {
-        $crate::assert_not_freeze!($Child, $Parent);
-        impl $Child {
-            #[inline]
-            $v fn $name(&self) -> &$Parent {
-                // SAFETY: macro contract — `self` is `$Parent.$field`; the
-                // assertion above guarantees `&self` carries no `readonly`.
-                unsafe { &*$crate::from_field_ptr!($Parent, $field, ::core::ptr::from_ref(self)) }
-            }
-        }
-        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($rest)*);
-    };
-    // (&self) -> *mut $Parent, `$Child: !Freeze` enforced. For `&self`
-    // methods that must reach non-cell parent state (`&mut $Parent` methods,
-    // plain fields): going through the `shared` arm's `&$Parent` first would
-    // freeze those bytes, so this hands back the pointer underived.
-    (@arm [$Child:ty] [$Parent:ident] [$field:ident] $v:vis fn raw $name:ident ; $($rest:tt)*) => {
-        $crate::assert_not_freeze!($Child, $Parent);
-        impl $Child {
-            #[inline]
-            $v fn $name(&self) -> *mut $Parent {
-                // SAFETY: macro contract — `self` is `$Parent.$field`.
-                unsafe {
-                    $crate::from_field_ptr!($Parent, $field, ::core::ptr::from_ref(self).cast_mut())
-                }
-            }
-        }
-        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($rest)*);
-    };
     // (&mut self) -> &$Parent
     (@arm [$Child:ty] [$Parent:ident] [$field:ident] $v:vis fn $name:ident ; $($rest:tt)*) => {
         impl $Child {
@@ -709,48 +661,6 @@ macro_rules! impl_field_parent {
         }
         $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($rest)*);
     };
-}
-
-/// Compile-time `assert!($Child: !Freeze)`, for code that reaches a parent
-/// through a pointer derived from `&$Child` (see [`container_of`]). rustc
-/// passes a `&T` to a [`Freeze`](core::marker::Freeze) `T` as `noalias
-/// readonly`, so any store through such a pointer is deleted in release
-/// builds; this turns "someone removed the last `Cell` from `$Child`" into a
-/// build error at the site that depends on it instead of a heap corruption.
-#[macro_export]
-macro_rules! assert_not_freeze {
-    ($Child:ty, $Parent:ty $(,)?) => {
-        const _: () = {
-            #[allow(unused_imports)]
-            use $crate::__NotFreeze as _;
-            ::core::assert!(
-                !<$crate::__IsFreeze<$Child>>::IS_FREEZE,
-                concat!(
-                    "`",
-                    stringify!($Child),
-                    "` is Freeze, so `&self` is passed `noalias readonly` ",
-                    "and writes to `",
-                    stringify!($Parent),
-                    "` through a pointer derived from it ",
-                    "would be miscompiled. Put the methods that need the parent on `&",
-                    stringify!($Parent),
-                    "` instead, or derive the pointer from `&mut self`."
-                ),
-            );
-        };
-    };
-}
-
-#[doc(hidden)]
-pub struct __IsFreeze<T: ?Sized>(core::marker::PhantomData<T>);
-#[doc(hidden)]
-pub trait __NotFreeze {
-    const IS_FREEZE: bool = false;
-}
-impl<T: ?Sized> __NotFreeze for __IsFreeze<T> {}
-impl<T: ?Sized + core::marker::Freeze> __IsFreeze<T> {
-    // Inherent consts shadow trait consts, so this wins exactly when `T: Freeze`.
-    pub const IS_FREEZE: bool = true;
 }
 
 // ─── IntrusiveField<F> ──────────────────────────────────────────────────────

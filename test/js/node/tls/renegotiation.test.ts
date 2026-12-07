@@ -1266,6 +1266,54 @@ it("Bun.connect sends the client certificate a renegotiation asks for", async ()
   }
 });
 
+it("getCertificate() stays the one that was sent when a renegotiation asks for none", async () => {
+  await using server = Bun.spawn({
+    cmd: [
+      "node",
+      "-e",
+      `const server = require("tls").createServer({
+        cert: process.env.SERVER_CERT,
+        key: process.env.SERVER_KEY,
+        maxVersion: "TLSv1.2",
+        requestCert: true,
+        rejectUnauthorized: false,
+        sigalgs: "rsa_pss_rsae_sha256",
+        secureOptions: require("crypto").constants.SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION,
+      }, socket => {
+        const received = socket.getPeerCertificate().subject.CN;
+        socket.on("error", () => {});
+        socket.once("data", () => socket.renegotiate({ requestCert: false }, err => socket.end(err ? err.code : received)));
+      }).listen(0, "127.0.0.1", () => console.log(server.address().port));`,
+    ],
+    stdout: "pipe",
+    stderr: "inherit",
+    stdin: "ignore",
+    env: { ...bunEnv, SERVER_CERT: tls.cert, SERVER_KEY: tls.key },
+  });
+  const { value } = await server.stdout.getReader().read();
+  const client = tlsConnect({
+    port: Number(new TextDecoder().decode(value)),
+    host: "127.0.0.1",
+    ca: tls.cert,
+    key: [agent3.key, readFileSync(join(nodeKeys, "ec10-key.pem"), "utf8")],
+    cert: [agent3.cert, readFileSync(join(nodeKeys, "ec10-cert.pem"), "utf8")],
+  });
+  const reported = () => (client.getCertificate() as { subject: { CN: string } }).subject.CN;
+  const { promise, resolve, reject } = Promise.withResolvers<Record<string, string>>();
+  let before: string;
+  client.once("secureConnect", () => {
+    before = reported();
+    client.write("renegotiate");
+  });
+  client.once("data", received => resolve({ received: String(received), before, after: reported() }));
+  client.on("error", reject).on("close", () => reject(new Error("closed before the answer")));
+  try {
+    expect(await promise).toEqual({ received: "agent3", before: "agent3", after: "agent3" });
+  } finally {
+    client.destroy();
+  }
+});
+
 // TLS 1.2 servers that renegotiate at a moment when no application data follows, so only the end of the renegotiation
 // itself can report it. The process prints the ports of:
 // 1. "ends": renegotiates right after the handshake, then ends the connection.

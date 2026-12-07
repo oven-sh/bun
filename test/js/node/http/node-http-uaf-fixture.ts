@@ -5,8 +5,8 @@
 //
 // Part 1 produces that order of events once per round with a raw socket: read
 // the body, close the client, wait until the server saw the close, then write.
-// Part 2 is the report's load pattern: REQUESTS POSTs with CONCURRENCY in
-// flight, each aborted 1 to 6 ms after it started, each answered 1 ms after its
+// Part 2 is the report's load pattern: REQUESTS POSTs, CONCURRENCY at a
+// time, each aborted 1 to 6 ms after it started, each answered 1 ms after its
 // body was read.
 //
 // Prints one JSON line with the outcome of every round and the request tally.
@@ -65,17 +65,16 @@ const app = http.createServer((req, res) => {
   req.on("end", () => setTimeout(respondLate, 1, res));
 });
 await once(app.listen(0, "127.0.0.1"), "listening");
-const url = `http://127.0.0.1:${(app.address() as net.AddressInfo).port}/error`;
+const { port } = app.address() as net.AddressInfo;
+const url = `http://127.0.0.1:${port}/error`;
 
 // `aborted` only counts AbortError. Other errors land in `failed` by name, so a
 // reset or a refused connection can't pass as an abort.
 const tally = { requests: 0, handled: 0, responded: 0, aborted: 0, failed: {} as Record<string, number> };
-app.on("request", () => tally.handled++);
-let free = CONCURRENCY;
-let slotFreed = Promise.withResolvers<void>();
-const inFlight = new Set<Promise<void>>();
+app.on("request", req => req.method === "POST" && tally.handled++);
 
 async function request() {
+  tally.requests++;
   const controller = new AbortController();
   setTimeout(() => controller.abort(), Math.random() * 5 + 1);
   try {
@@ -92,21 +91,15 @@ async function request() {
     if (name === "AbortError") tally.aborted++;
     else tally.failed[code ?? name] = (tally.failed[code ?? name] ?? 0) + 1;
   }
-  free++;
-  slotFreed.resolve();
-  slotFreed = Promise.withResolvers<void>();
 }
 
-for (let i = 0; i < REQUESTS; i++) {
-  while (free === 0) await slotFreed.promise;
-  free--;
-  tally.requests++;
-  const p = request().finally(() => inFlight.delete(p));
-  inFlight.add(p);
+while (tally.requests < REQUESTS) {
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, REQUESTS - tally.requests) }, request));
+  // An aborted connection keeps its place in the accept queue. A full one (128 on macOS) resets or refuses the next.
+  const behindThem = net.connect(port, "127.0.0.1").resume();
+  behindThem.write("GET / HTTP/1.0\r\n\r\n");
+  await once(behindThem, "close");
 }
-// Let the last requests settle first. close() resets the ones still in the
-// accept queue.
-await Promise.all(inFlight);
 app.close();
 
 console.log(JSON.stringify({ rounds, tally }));

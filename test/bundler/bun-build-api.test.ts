@@ -3205,6 +3205,22 @@ describe.concurrent("Bun.build while another build waits for its plugins", () =>
     expect(await run(script, files)).toEqual(printed("true\n"));
   });
 
+  test.each([
+    ["that it started", `const outer = start(() => build("lists.ts"));`],
+    ["that was asked for after its own", `const outer = start(() => other), other = build("lists.ts");`],
+  ])("a build finds the file that its plugin wrote after waiting for a build %s", async (_, order) => {
+    const script = `
+      const start = wait => build("entry.ts", b => b.onLoad({ filter: /embedded/ }, async () => {
+        await wait();
+        writeFileSync("gen/late.ts", "export default 'inner code';");
+        return { contents: "export { default } from './gen/late';", loader: "js" };
+      }));
+      ${order}
+      await hasInner(outer);`;
+    const files = { "lists.ts": `import "./gen/early";`, "gen/early.ts": `console.log("early");` };
+    expect(await run(script, files)).toEqual(printed("true\n"));
+  });
+
   test("a macro still answers after a nested build has called it", async () => {
     const script = `
       const outer = build("entry.ts", b => b.onLoad({ filter: /embedded/ }, async () => void (await hasInner(build("inner.ts")))));

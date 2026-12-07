@@ -78,7 +78,7 @@ interface::define_linked_functions! {
         compile(options, provider, log).map(wrap_compilation).map_err(wrap_failure)
     }
 
-    fn bun_aot_log_diagnostic(log: &mut Log, code: Code, arguments: &[&[u8]]) {
+    fn bun_aot_log_diagnostic(log: &Log, code: Code, arguments: &[&[u8]]) {
         log_diagnostic(log, code, arguments);
     }
 

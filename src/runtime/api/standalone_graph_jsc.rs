@@ -47,14 +47,13 @@ fn template_blob(
         }
         // `cached_blob` is typed against the lower crate's opaque `Blob`
         // (it cannot name `webcore::Blob` without a dep cycle).
-        Blob::new(blob).into_non_null().cast()
+        bun_core::heap::alloc_nn(blob).cast()
     })
 }
 
 /// A fresh dupe of the template, owned by `global`'s VM.
 pub(crate) fn file_blob(file: &'static File, global: &JSGlobalObject) -> Blob {
-    // SAFETY: `template_blob` returns the pointer from `Blob::new`, never
-    // freed for the process lifetime; only read here.
+    // SAFETY: `template_blob` returns a `Blob` that is never freed, and it is only read here.
     let blob = unsafe { template_blob(file).cast::<Blob>().as_ref() }.dupe();
     blob.set_global_this(global);
     blob

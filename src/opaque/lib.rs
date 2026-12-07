@@ -60,13 +60,6 @@ macro_rules! opaque_ffi {
             pub fn opaque_ref<'a>(p: *const Self) -> &'a Self {
                 $crate::opaque_deref(p)
             }
-            /// Safe `*mut Self → &mut Self` for an opaque ZST handle. See
-            /// [`bun_opaque::opaque_deref_mut`](crate::opaque_deref_mut) for
-            /// the soundness proof; panics on null.
-            #[inline(always)]
-            pub fn opaque_mut<'a>(p: *mut Self) -> &'a mut Self {
-                $crate::opaque_deref_mut(p)
-            }
             /// `&self → *mut Self` for FFI calls that take a non-const handle.
             ///
             /// Sound because `_p: UnsafeCell<_>` sits at offset 0 of this

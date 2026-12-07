@@ -87,8 +87,7 @@ pub(crate) struct ExecutableSettings<'r> {
     pub(crate) target: &'r CompileTarget,
     pub(crate) executable_path: Option<&'r [u8]>,
     pub(crate) root_dir: Fd,
-    /// The transpiler holds the same pointer and reads through it while the build runs. As with
-    /// `CompileRequest::log`, whoever needs the loader makes a reference for that use alone.
+    /// Aliases `Transpiler::env`, which is read while the build runs. Dereference it for each use.
     pub(crate) env: *mut bun_dotenv::Loader,
     pub(crate) windows: &'r WindowsOptions,
     pub(crate) exec_argv: &'r [u8],
@@ -107,9 +106,7 @@ pub(crate) struct CompileRequest<'r, 'a> {
     pub(crate) entry_points: &'r [&'r [u8]],
     pub(crate) bundler: Option<BundlerInputs<'a>>,
     pub(crate) executable: ExecutableSettings<'r>,
-    /// The transpiler holds the same pointer, and its resolver and bundler write through it while
-    /// the build runs. Whoever writes here makes a reference for that write alone.
-    pub(crate) log: *mut bun_ast::Log,
+    pub(crate) log: &'a bun_ast::Log,
 }
 
 pub(crate) struct CompileOutcome {

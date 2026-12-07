@@ -222,7 +222,7 @@ export interface RustBuildInputs {
   /**
    * Fetch stamps for vendored Rust crates the workspace consumes as path dependencies (lol-html, rust-argon2).
    * Inputs of the plan edge — cargo cannot load the workspace before their manifests exist, and a commit bump
-   * re-plans — and order-only for every crate edge.
+   * re-plans. The crates wait for the plan.
    */
   vendorStamps: string[];
 }

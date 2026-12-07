@@ -31,7 +31,7 @@ const generatedInputsScript = resolve(here, "check-generated-inputs.ts");
  * The scripts whose edit reruns an edge. A rustc edge names run.ts alone: what run.ts imports (fs.ts, cargo-env.ts,
  * error.ts) it uses for build scripts and for reporting, not for what rustc writes, and fs.ts is shared by the whole
  * build system — an edit to it must not recompile every crate (fetch edges name only fetch-cli.ts for the same
- * reason). Build-script runs and the planner rerun in moments, so they name everything they load.
+ * reason). Build-script runs and the planner rerun in moments, so they name everything they use.
  */
 const rustcScriptDeps = [runScript];
 const buildScriptRunDeps = [

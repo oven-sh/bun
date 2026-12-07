@@ -1062,11 +1062,13 @@ test("BunFrontendDevServer and HTTPServer domains keep emitting after an inspect
     const pending = new Map<number, (msg: any) => void>();
     const firstDevServerEvent = Promise.withResolvers<string>();
     const firstHttpServerEvent = Promise.withResolvers<string>();
+    const clientDisconnected = Promise.withResolvers<void>();
     ws.addEventListener("message", ({ data }) => {
       const msg = JSON.parse(String(data));
       if (msg.id !== undefined) pending.get(msg.id)?.(msg);
       else if (msg.method?.startsWith("BunFrontendDevServer.")) firstDevServerEvent.resolve(msg.method);
       else if (msg.method?.startsWith("HTTPServer.")) firstHttpServerEvent.resolve(msg.method);
+      if (msg.method === "BunFrontendDevServer.clientDisconnected") clientDisconnected.resolve();
     });
     const send = (method: string) => {
       const id = nextId++;
@@ -1098,7 +1100,9 @@ test("BunFrontendDevServer and HTTPServer domains keep emitting after an inspect
       devServer: await Promise.race([firstDevServerEvent.promise, timeout]),
       httpServer: await Promise.race([firstHttpServerEvent.promise, timeout]),
     };
+    // Otherwise it can be the first event of the next session.
     hmr.close();
+    await Promise.race([clientDisconnected.promise, timeout]);
 
     const closed = Promise.withResolvers<void>();
     ws.addEventListener("close", () => closed.resolve());

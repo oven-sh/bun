@@ -491,6 +491,13 @@ impl<'p, 's> Checker<'p, 's> {
             entry.next_of_class;
     }
 
+    /// True if `links.resolvedSignature` of `call` is assigned.
+    #[cold]
+    pub(super) fn is_resolved_signature_assigned(&self, file: FileId, call: ExprId) -> bool {
+        self.find_resolved_meanwhile(file, call).is_some()
+            || (self.p.calls).get(&self.task, &(file, call)).is_some()
+    }
+
     /// Returns the position of the innermost entry of `resolved_meanwhile` for the call.
     fn find_resolved_meanwhile(&self, file: FileId, call: ExprId) -> Option<usize> {
         let mut next = self.resolved_meanwhile_of_class[class_of_call(file, call)];

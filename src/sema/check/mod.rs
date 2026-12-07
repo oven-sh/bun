@@ -6848,7 +6848,7 @@ impl<'p, 's> Checker<'p, 's> {
                             // After the error of a cycle, its return type is requested again.
                             ExprKind::Call(_) | ExprKind::New(_) => {
                                 entry.raw == u64::from(TypeId::ERROR.0)
-                                    && self.p.calls.get(&self.task, &(file, e)).is_some()
+                                    && self.is_resolved_signature_assigned(file, e)
                             }
                             _ => true,
                         }

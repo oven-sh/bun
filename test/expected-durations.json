@@ -53126,6 +53126,10 @@
     "windows": 3500,
     "windows-aarch64": 4400
   },
+  "cli/check/services-that-call-each-other.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/short-cuts-count-what-they-pass.test.ts": {
     "default": 3300,
     "asan": 230,

@@ -184,6 +184,7 @@ macro_rules! buffered_fields {
             circular_type_param_defaults conditionals
             mapped_param_constraints
             expr_types flows_too_deep calls call_return_types call_diagnostics diagnostics_of_re_resolved_calls
+            decorator_diagnostics
             effects_signatures resolved_effects_signatures context_free_expr_types context_free_types
             type_predicates_from_body initializer_is_undefined circular_initializers circular_returns deferred_nodes
             resolved_parameter_symbols
@@ -507,6 +508,13 @@ pub struct Program<'s> {
     /// related information.
     call_diagnostics:
         ByNodeIndirect<(FileId, ExprId), Vec<Reported>, buffered!(call_diagnostics), &'s Session>,
+    /// What `checkDecorator` reported for the decorators that were resolved in a cycle.
+    decorator_diagnostics: ByNodeIndirect<
+        (FileId, ExprId),
+        Vec<Reported>,
+        buffered!(decorator_diagnostics),
+        &'s Session,
+    >,
     /// `NodeCheckFlagsContextChecked`, with the signature passed to
     /// `assignContextualParameterTypes`. `None` means it wasn't called.
     context_checked:
@@ -796,6 +804,7 @@ impl<'s> Program<'s> {
             blocks_too_large_for_flow_analysis: ByKey::new_in(session),
             jsx_attributes_types: ByNode::new_in(&exprs, session),
             call_diagnostics: ByNodeIndirect::new_in(&exprs, session),
+            decorator_diagnostics: ByNodeIndirect::new_in(&exprs, session),
             context_checked: ByNode::new_in(&fns, session),
             context_free_types: ByNode::new_in(&fns, session),
             diagnostics_of_re_resolved_calls: ByNodeIndirect::new_in(&exprs, session),
@@ -848,6 +857,7 @@ impl<'s> Program<'s> {
         *self.global_errors.get_mut() = Default::default();
         self.exporting_modules = Default::default();
         self.call_diagnostics = ByNodeIndirect::new_in(&no_nodes, session);
+        self.decorator_diagnostics = ByNodeIndirect::new_in(&no_nodes, session);
         self.diagnostics_of_re_resolved_calls = ByNodeIndirect::new_in(&no_nodes, session);
         self.key_properties = ByIdIndirect::new_in(session);
         self.distributed_intersections = ByKey::new_in(session);
@@ -1281,6 +1291,8 @@ impl<'s> Program<'s> {
             checked_with_contextual_type: Vec::new(),
             contextual_signatures_at_check: Vec::new(),
             call_resolution_errors: None,
+            decorators_in_progress: Vec::new(),
+            decorator_signatures_in_progress: Vec::new(),
             is_call_re_resolved: false,
             untyped_call_resolved_again: None,
             syntax_errors: None,
@@ -2579,6 +2591,8 @@ pub struct Checker<'p, 's> {
     /// The diagnostics `resolveCall` has just reported. `resolved_signature` takes them, and stores
     /// them only together with the entry of `calls`.
     call_resolution_errors: Option<Vec<Reported>>,
+    decorators_in_progress: Vec<decorators::DecoratorInProgress>,
+    decorator_signatures_in_progress: Vec<(FileId, DecoratorOwner)>,
     flow_memo: flow::FlowMemo,
     aot_answers: aot::KeptAnswers,
     /// The derived parts of conditional and mapped types, and the aliases of types.
@@ -5069,6 +5083,21 @@ impl<'p, 's> Checker<'p, 's> {
         for in_progress in &mut self.mapped_constraints_in_progress {
             in_progress.2 |= in_progress.1 > i;
         }
+        true
+    }
+
+    /// Rejects a request for a decorator in progress since `height`, if TypeScript wouldn't have made it there (`eager`).
+    fn reject_decorator_behind_barrier(&mut self, height: usize) -> bool {
+        if !self.is_behind_barrier(height) {
+            return false;
+        }
+        cold_path();
+        self.close_ring_from(height);
+        if height < self.stack.len() {
+            self.mark_tainted_from(height);
+        }
+        self.note_cycle();
+        self.task.closed_a_cycle = true;
         true
     }
 

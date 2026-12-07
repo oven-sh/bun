@@ -949,21 +949,6 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `ty` for callers outside inference, where `NoInfer<T>`, by itself or in a union, is just
-    /// `T`.
-    pub(super) fn without_no_infer(&mut self, ty: TypeId) -> TypeId {
-        if !self.has_type_variables(ty) {
-            return ty;
-        }
-        self.map_type(ty, |c, m| match *c.data(m) {
-            TypeData::Substitution {
-                base,
-                constraint: TypeId::UNKNOWN,
-            } => base,
-            _ => m,
-        })
-    }
-
     /// `isNoInferType`
     #[inline]
     pub(super) fn is_no_infer(&self, ty: TypeId) -> bool {

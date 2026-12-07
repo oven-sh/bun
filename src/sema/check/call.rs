@@ -1929,7 +1929,6 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> TypeId {
         let (ty, node) = match arg {
             Arg::Expr(e) => {
-                let contextual_type = self.without_no_infer(contextual_type);
                 return self.check_expression_with_contextual_type(
                     file,
                     e,
@@ -1954,7 +1953,6 @@ impl<'p, 's> Checker<'p, 's> {
         };
         // A synthetic expression isn't a node here. Whatever is pushed for it is pushed for the
         // node it's positioned at, in which nothing is checked meanwhile.
-        let contextual_type = self.without_no_infer(contextual_type);
         self.push_contextual_type(file, node, Some(contextual_type), false);
         let ty = self.check_with_inference_context(
             file,
@@ -2694,7 +2692,6 @@ impl<'p, 's> Checker<'p, 's> {
         e: ExprId,
         param: TypeId,
     ) -> TypeId {
-        let param = self.without_no_infer(param);
         self.push_contextual_type(file, e, Some(param), false);
         self.inference_contexts.push(InferenceContextInfo {
             file,
@@ -2753,7 +2750,7 @@ impl<'p, 's> Checker<'p, 's> {
             let spread_type = match args.last() {
                 Some(&Arg::Spread(_, list, ..)) => Some(list),
                 Some(&Arg::SpreadElement(_, _, operand, _)) => {
-                    let contextual_type = self.without_no_infer(rest);
+                    let contextual_type = rest;
                     Some(self.check_expression_with_contextual_type(
                         file,
                         operand,
@@ -3554,6 +3551,6 @@ impl<'p, 's> Checker<'p, 's> {
                 .param_type_asked_at(sig, &params, index)
                 .unwrap_or(TypeId::ANY),
         };
-        Some(self.without_no_infer(param))
+        Some(param)
     }
 }

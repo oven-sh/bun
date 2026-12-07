@@ -84,10 +84,12 @@ static AsyncContextFrame* contextsOf(JSC::Exception* exception)
     return noted ? dynamicDowncast<AsyncContextFrame>(noted) : nullptr;
 }
 
-JSValue AsyncContextFrame::contextLeftBy(JSC::Exception* exception)
+// Where Node reports the exception: in the callback's context, out of every run() inside it. Empty if leave() did not see it.
+extern "C" JSC::EncodedJSValue AsyncContextFrame__contextLeftBy(JSC::EncodedJSValue thrown)
 {
-    auto* contexts = contextsOf(exception);
-    return contexts ? contexts->context.get() : JSValue();
+    auto* exception = thrown ? dynamicDowncast<JSC::Exception>(JSValue::decode(thrown)) : nullptr;
+    auto* contexts = exception ? contextsOf(exception) : nullptr;
+    return JSValue::encode(contexts ? contexts->context.get() : JSValue());
 }
 
 JSValue AsyncContextFrame::contextOfFirstThrow(JSC::Exception* exception)

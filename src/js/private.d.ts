@@ -1418,7 +1418,6 @@ interface $BunModules {
   "internal/async_context_frame": $ModuleValue<typeof import("./internal/async_context_frame")>;
   "internal/async_hooks": $ModuleValue<typeof import("./internal/async_hooks")>;
   "internal/async_hooks_tick": $ModuleValue<typeof import("./internal/async_hooks_tick")>;
-  "internal/async_scope_stack": $ModuleValue<typeof import("./internal/async_scope_stack")>;
   "internal/bake": $ModuleValue<typeof import("./internal/bake")>;
   "internal/cluster/RoundRobinHandle": $ModuleValue<typeof import("./internal/cluster/RoundRobinHandle")>;
   "internal/cluster/SharedHandle": $ModuleValue<typeof import("./internal/cluster/SharedHandle")>;

@@ -474,11 +474,13 @@ static JSValue makeContextCurrent(Zig::GlobalObject* globalObject, JSModuleGraph
 // returns the one to put back.
 extern "C" uint32_t Bun__VirtualMachine__replaceEnteredContext(void* bunVM, uint32_t context);
 
-ErrorHandlerContextScope::ErrorHandlerContextScope(Zig::GlobalObject* globalObject, JSModuleGraph* owner)
+ErrorHandlerContextScope::ErrorHandlerContextScope(Zig::GlobalObject* globalObject, JSModuleGraph* owner, JSValue asyncContext)
     : m_globalObject(globalObject)
     , m_previous(globalObject->m_asyncContextData.get()->getInternalField(0))
     , m_previousEntered(Bun__VirtualMachine__replaceEnteredContext(globalObject->bunVM(), (owner ? owner->context() : *globalObject->scriptExecutionContext()).identifier()))
 {
+    if (asyncContext)
+        globalObject->m_asyncContextData.get()->putInternalField(globalObject->vm(), 0, asyncContext);
     makeContextCurrent(globalObject, owner);
 }
 

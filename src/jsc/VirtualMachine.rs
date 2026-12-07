@@ -457,20 +457,14 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         err: JSValue,
         is_rejection: c_int,
-        rejected_in: JSValue,
+        async_context: JSValue,
     ) -> c_int;
-    safe fn Bun__handleErrorInDomain(
-        global: &JSGlobalObject,
-        err: JSValue,
-        is_rejection: bool,
-        rejected_in: JSValue,
-        of_module_graph: bool,
-    ) -> bool;
+    safe fn AsyncContextFrame__contextLeftBy(thrown: JSValue) -> JSValue;
     safe fn Bun__handleUnhandledRejection(
         global: &JSGlobalObject,
         reason: JSValue,
         promise: JSValue,
-        rejected_in: JSValue,
+        async_context: JSValue,
     ) -> c_int;
     safe fn Bun__emitHandledPromiseEvent(global: &JSGlobalObject, promise: JSValue) -> bool;
     /// ModuleGraph.cpp: the context of the innermost `Bun.ModuleGraph` the
@@ -1851,7 +1845,8 @@ impl VirtualMachine {
         err: JSValue,
         is_rejection: bool,
     ) -> bool {
-        self.uncaught_exception_in(global_object, err, err, is_rejection, JSValue::ZERO)
+        let async_context = AsyncContextFrame__contextLeftBy(err);
+        self.uncaught_exception_in(global_object, err, is_rejection, async_context)
     }
 
     /// Prints the value inside of an exception, with its properties.
@@ -1860,18 +1855,18 @@ impl VirtualMachine {
         global_object: &JSGlobalObject,
         thrown: JSValue,
     ) -> bool {
+        let async_context = AsyncContextFrame__contextLeftBy(thrown);
         let err = thrown.to_error().unwrap_or(thrown);
-        self.uncaught_exception_in(global_object, err, thrown, false, JSValue::ZERO)
+        self.uncaught_exception_in(global_object, err, false, async_context)
     }
 
-    /// `rejected_in`: as for [`Self::unhandled_rejection_owned`].
+    /// `async_context`: what the process's handlers run in. Empty: the current one.
     fn uncaught_exception_in(
         &self,
         global_object: &JSGlobalObject,
         err: JSValue,
-        thrown: JSValue,
         is_rejection: bool,
-        rejected_in: JSValue,
+        async_context: JSValue,
     ) -> bool {
         // A VM that has stopped (or is being torn down) has nobody to report to; and what a caller took
         // to be an error may be its termination.
@@ -1882,27 +1877,20 @@ impl VirtualMachine {
         // An exception thrown by a Bun.ModuleGraph's module code is that graph's to
         // handle, ahead of the test runner and the thread-wide path. (A rejection
         // re-entering here under --unhandled-rejections=strict/throw was already judged.)
-        if !is_rejection
-            && (Bun__handleErrorInDomain(global_object, thrown, false, rejected_in, true)
-                || Bun__ModuleGraph__handleUncaughtException(global_object, err))
-        {
+        if !is_rejection && Bun__ModuleGraph__handleUncaughtException(global_object, err) {
             return true;
         }
 
         if isBunTest.load(core::sync::atomic::Ordering::Relaxed) {
             // What a listener throws comes back here, and is the runner's.
-            if !self.is_handling_uncaught_exception.get() {
+            if self.is_running_vitest_entry.get() && !self.is_handling_uncaught_exception.get() {
                 let _handling = self.is_handling_uncaught_exception.raise_for_scope();
-                let handled = if self.is_running_vitest_entry.get() {
-                    Bun__handleUncaughtException(
-                        global_object,
-                        thrown,
-                        if is_rejection { 1 } else { 0 },
-                        rejected_in,
-                    ) > 0
-                } else {
-                    Bun__handleErrorInDomain(global_object, thrown, false, rejected_in, false)
-                };
+                let handled = Bun__handleUncaughtException(
+                    global_object,
+                    err.to_error().unwrap_or(err),
+                    if is_rejection { 1 } else { 0 },
+                    async_context,
+                ) > 0;
                 if handled {
                     return true;
                 }
@@ -1932,9 +1920,9 @@ impl VirtualMachine {
         let handling = self.is_handling_uncaught_exception.raise_for_scope();
         let handled = Bun__handleUncaughtException(
             global_object,
-            thrown,
+            err.to_error().unwrap_or(err),
             if is_rejection { 1 } else { 0 },
-            rejected_in,
+            async_context,
         ) > 0;
         if !handled {
             // `beforeExit` has already been dispatched, so the run is winding
@@ -4002,22 +3990,16 @@ impl VirtualMachine {
         }
 
         if owner.is_cell()
-            && (Bun__handleErrorInDomain(global_object, reason, true, rejected_in, true)
-                || Bun__ModuleGraph__handleUnhandledRejection(global_object, reason, owner))
+            && Bun__ModuleGraph__handleUnhandledRejection(global_object, reason, owner)
         {
             let _ = self.event_loop().drain_microtasks();
             return;
         }
 
         if isBunTest.load(core::sync::atomic::Ordering::Relaxed) {
-            let handled = if self.is_running_vitest_entry.get() {
-                Bun__handleUnhandledRejection(global_object, reason, promise, rejected_in) > 0
-            } else {
-                // Empty: a test file failed to load.
-                !rejected_in.is_empty()
-                    && Bun__handleErrorInDomain(global_object, reason, true, rejected_in, false)
-            };
-            if handled {
+            if self.is_running_vitest_entry.get()
+                && Bun__handleUnhandledRejection(global_object, reason, promise, rejected_in) > 0
+            {
                 let _ = self.event_loop().drain_microtasks();
                 return;
             }
@@ -4079,8 +4061,7 @@ impl VirtualMachine {
             }
             Mode::Strict => {
                 let wrapped = unhandled_rejection_as_uncaught_error(global_object, reason);
-                let _ =
-                    self.uncaught_exception_in(global_object, wrapped, wrapped, true, rejected_in);
+                let _ = self.uncaught_exception_in(global_object, wrapped, true, rejected_in);
                 let handled = handle_unhandled();
                 if !handled {
                     emit_warning(self);
@@ -4094,7 +4075,7 @@ impl VirtualMachine {
                     return;
                 }
                 let wrapped = unhandled_rejection_as_uncaught_error(global_object, reason);
-                if self.uncaught_exception_in(global_object, wrapped, wrapped, true, rejected_in) {
+                if self.uncaught_exception_in(global_object, wrapped, true, rejected_in) {
                     drain(self);
                     return;
                 }

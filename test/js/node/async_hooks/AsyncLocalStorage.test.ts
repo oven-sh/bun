@@ -1626,6 +1626,24 @@ test("exit() and nested run() release the shadowed outer store", async () => {
   for (const t of timers) clearTimeout(t);
 });
 
+test.concurrent.each(["throw", "strict"])(
+  "--unhandled-rejections=%s: an uncaughtException handler reads the store of the rejection",
+  async mode => {
+    const script = `
+      const als = new (require("node:async_hooks").AsyncLocalStorage)();
+      process.on("uncaughtException", () => console.log(als.getStore()));
+      als.run("a", () => Promise.reject(new Error()));
+      Promise.reject(new Error());
+      als.run("b", () => Promise.reject(new Error()));`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--no-warnings", "--unhandled-rejections=" + mode, "-e", script],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["a\nundefined\nb\n", 0]);
+  },
+);
+
 // node runs 'uncaughtException' handlers inside the async context the failing callback was STARTED in:
 // not whatever was current where the exception is finally reported, and not a context the callback
 // entered itself before it threw.

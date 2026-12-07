@@ -41,8 +41,6 @@ public:
         globalObject->m_asyncContextData->putInternalField(vm, 0, previous);
     }
     static void noteContextLeftBy(JSC::JSGlobalObject*, JSC::Exception*);
-    // Where Node reports the exception: in the callback's context, out of every run() inside it. Empty if leave() did not see it.
-    static JSC::JSValue contextLeftBy(JSC::Exception*);
     static JSC::JSValue contextOfFirstThrow(JSC::Exception*);
 
     DECLARE_INFO;

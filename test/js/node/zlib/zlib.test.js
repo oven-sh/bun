@@ -2369,23 +2369,6 @@ describe.concurrent("the callback of a convenience method", () => {
     expect(await lost(setup)).toEqual(["36\n", 0]);
   });
 
-  it("runs in its domain", async () => {
-    const setup = `
-      run = (it, fn) => Object.assign(require("domain").create(), { it }).run(fn);
-      callback = () => seen(process.domain?.it);
-      limits.push(5);`;
-    expect(await lost(setup)).toEqual(["36\n", 0]);
-  });
-
-  it("throws to its domain", async () => {
-    const setup = `
-      run = (it, fn) => require("domain").create().on("error", () => seen(it)).run(fn);
-      callback = () => { throw new Error("thrown"); };
-      process.on("uncaughtException", () => seen());
-      limits.push(5);`;
-    expect(await lost(setup)).toEqual(["36\n", 0]);
-  });
-
   it("gets what replacements of _transform() and push() make of the data", async () => {
     const script = `
       const zlib = require("zlib"), { _transform, push } = zlib.Inflate.prototype;

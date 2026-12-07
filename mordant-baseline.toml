@@ -9,7 +9,6 @@
 "generic_body_not_generic:src/bundler/Chunk.rs" = 3
 "generic_body_not_generic:src/bundler/ParseTask.rs" = 1
 "generic_body_not_generic:src/bundler/linker_context/generateChunksInParallel.rs" = 1
-"narrowed_two_ways:src/bundler/bundle_v2.rs" = 1
 "safe_fn_returns_shared_mut:src/bundler/ThreadPool.rs" = 2
 "safe_fn_returns_shared_mut:src/bundler/transpiler.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/Chunk.rs" = 1

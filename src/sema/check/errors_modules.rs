@@ -640,7 +640,8 @@ impl Checker<'_, '_> {
         }
         let (hir, bound) = (self.hir(file), self.bound(file));
         let statement = statement_of_alias_declaration(hir, decl);
-        // FOR SPEED: nothing stops the check of such a declaration, which reports the same errors.
+        // FOR SPEED: nothing stops the check of such a declaration, which reports the same errors. For an `import a = b.c`,
+        // those don't include the cycle that its target may lead to.
         let has_phase_modifier = statement.is_some_and(|s| {
             matches!(hir[s].kind, StmtKind::Import(x) if hir[x].type_only || hir[x].is_deferred)
         });
@@ -649,13 +650,21 @@ impl Checker<'_, '_> {
                 matches!(bound.parent_of_stmt(s), Parent::File)
                     && hir.import_attributes.is_empty()
                     && !has_phase_modifier
+                    && !self.is_import_alias_of_entity(sym)
             }
             // `checkWithStatement` doesn't check the body.
             None => !matches!(decl, Decl::Require(name) if hir.is_in_with(hir[name].pos)),
         };
         self.close_cycle_of_alias_target(sym);
+        // `pushTypeResolution` doesn't see a resolution that began before `resolution_start`.
+        let start = self.resolution_start;
+        let mut in_progress = (self.alias_targets_in_progress.iter()).filter(|it| it.0 == sym);
+        let is_out_of_sight = in_progress.next_back().is_some_and(|it| it.1 < start);
         // `links.aliasTarget != nil`, `pushTypeResolution`
-        if is_checked || self.is_stack_low() || !self.alias_targets_reported.insert(sym) {
+        if is_checked
+            || self.is_stack_low()
+            || !self.alias_targets_reported.insert(sym) && !is_out_of_sight
+        {
             return;
         }
         self.keep_until_checked();
@@ -676,6 +685,41 @@ impl Checker<'_, '_> {
         if !self.frames.is_empty() {
             self.log_reported_from(from);
         }
+    }
+
+    /// `find_cycle_of_import_alias` for what `name` resolves to.
+    pub(super) fn find_cycle_of_name(
+        &mut self,
+        file: FileId,
+        scope: ScopeId,
+        name: Atom,
+        meaning: SymFlags,
+    ) {
+        let files = self.files();
+        // FOR SPEED
+        let is_alias = |&sym: &Sym| files.flags(sym).contains(SymFlags::ALIAS);
+        if scope.is_none()
+            || self.bound(file).import_equals_scope.is_empty()
+                && !files.globals.get(name).is_some_and(is_alias)
+        {
+            return;
+        }
+        if let Some(alias) = files.resolve_name(file, scope, name, meaning) {
+            self.find_cycle_of_import_alias(alias);
+        }
+    }
+
+    /// `resolveAlias(alias)`, limited to the cycle that it finds if the target of an `import a = b.c` depends on the alias
+    /// itself.
+    fn find_cycle_of_import_alias(&mut self, alias: Sym) {
+        let files = self.files();
+        if !files.flags(alias).contains(SymFlags::ALIAS)
+            || files.resolve_alias(alias).is_some()
+            || !self.is_import_alias_of_entity(alias)
+        {
+            return;
+        }
+        self.type_of_symbol(alias);
     }
 
     /// `pushTypeResolution(alias, TypeSystemPropertyNameAliasTarget)` finds a cycle: something that the target of `alias`
@@ -756,6 +800,7 @@ impl Checker<'_, '_> {
                 )
             {
                 self.close_cycle_of_alias_target(first);
+                self.find_cycle_of_import_alias(first);
             }
             // `getTargetOfImportEqualsDeclaration`
             self.get_symbol_of_part_of_right_hand_side_of_import_equals(file, i, names);
@@ -921,12 +966,8 @@ impl Checker<'_, '_> {
     pub(super) fn note_alias_looked_up(&mut self, mut alias: Sym) {
         let is_discarded = self.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL;
         // An alias that's being resolved is circular, and so is each one whose target depends on it.
-        if !self.alias_targets_in_progress.is_empty()
-            && self.task.file == Some(alias.file)
-            && self.is_import_alias_of_entity(alias)
-            && self.files().resolve_alias(alias).is_none()
-        {
-            self.type_of_symbol(alias);
+        if !self.alias_targets_in_progress.is_empty() {
+            self.find_cycle_of_import_alias(alias);
         }
         while self.task.file == Some(alias.file)
             && self.files().flags(alias).contains(SymFlags::ALIAS)

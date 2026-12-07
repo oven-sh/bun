@@ -1714,6 +1714,11 @@ impl<'s> Checker<'_, 's> {
                 if spec.is_some() && matches!(bound.parent_of_stmt(s), Parent::File) {
                     self.note_look_at_export_equals_of_module(file, spec);
                 }
+                // `checkAliasSymbol` begins with `resolveAlias`.
+                if matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_)) {
+                    let scope = bound.import_equals_scope[i.idx()];
+                    self.find_cycle_of_name(file, scope, hir[i].name, SymFlags::all());
+                }
                 if matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_))
                     && self.should_check_erasable_syntax(file)
                     && !hir.is_ambient(hir.node(s))

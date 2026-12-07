@@ -721,9 +721,11 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 return Entity::Result(self.evaluate_enum_member(file, e, member, location));
             }
+            self.find_cycle_of_entity_name(file, obj);
             return no_value;
         }
         let Some(symbol) = self.resolve_entity_name_expression(file, e, SymFlags::VALUE) else {
+            self.find_cycle_of_entity_name(file, e);
             return no_value;
         };
         // `Infinity` and `NaN`, unless they are shadowed.
@@ -751,6 +753,18 @@ impl<'p, 's> Checker<'p, 's> {
                 no_value
             }
             None => no_value,
+        }
+    }
+
+    /// `find_cycle_of_name` for the first name of `e`, an `IsEntityNameExpression`.
+    fn find_cycle_of_entity_name(&mut self, file: FileId, e: ExprId) {
+        let (hir, mut first, mut meaning) = (self.hir(file), e, SymFlags::VALUE);
+        while let ExprKind::Dot { obj, .. } = hir[first].kind {
+            (first, meaning) = (obj, SymFlags::NAMESPACE);
+        }
+        if let ExprKind::Ident(name) = hir[first].kind {
+            let scope = self.enclosing_scope_of_expr(file, first);
+            self.find_cycle_of_name(file, scope, name, meaning);
         }
     }
 
@@ -3559,6 +3573,11 @@ impl<'p, 's> Checker<'p, 's> {
                         return TypeId::ANY;
                     }
                     let names: SmallVec<[Atom; 4]> = hir.texts(name).collect();
+                    let meaning = match names.len() {
+                        1 => SymFlags::TYPE,
+                        _ => SymFlags::NAMESPACE,
+                    };
+                    self.find_cycle_of_name(file, scope, names[0], meaning);
                     let args = self.types_from_nodes(file, args);
                     return self.unresolved_name_type(&names, &args);
                 };

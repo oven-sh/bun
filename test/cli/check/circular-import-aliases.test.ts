@@ -142,6 +142,87 @@ enum E {
       "main.ts(8,3): error TS2303: Circular definition of import alias 'b'.",
     ],
   ],
+  [
+    "an alias before the enum, at the top of a file",
+    `import a = E.b;
+enum E {
+  A = a,
+}
+`,
+    [
+      "main.ts(1,1): error TS2303: Circular definition of import alias 'a'.",
+      "main.ts(1,12): error TS2450: Enum 'E' used before its declaration.",
+      "main.ts(1,14): error TS2694: Namespace 'E' has no exported member 'b'.",
+    ],
+  ],
+  [
+    "an exported alias after the enum",
+    `enum E {
+  A = -a,
+}
+export import a = E.b;
+`,
+    [
+      "main.ts(4,1): error TS2303: Circular definition of import alias 'a'.",
+      "main.ts(4,21): error TS2694: Namespace 'E' has no exported member 'b'.",
+    ],
+  ],
+  [
+    "an alias that an ambient enum names",
+    `declare enum E {
+  A = a,
+}
+import a = E.b;
+`,
+    [
+      "main.ts(2,7): error TS1066: In ambient enum declarations member initializer must be constant expression.",
+      "main.ts(4,1): error TS2303: Circular definition of import alias 'a'.",
+      "main.ts(4,14): error TS2694: Namespace 'E' has no exported member 'b'.",
+    ],
+  ],
+  [
+    "an alias that a constant enum names",
+    `export {};
+const enum E {
+  A = a.c,
+}
+{
+  import a = E.b;
+}
+`,
+    [
+      "main.ts(3,7): error TS2474: const enum member initializers must be constant expressions.",
+      `main.ts(6,3): ${misplaced}`,
+      "main.ts(6,3): error TS2303: Circular definition of import alias 'a'.",
+      "main.ts(6,16): error TS2694: Namespace 'E' has no exported member 'b'.",
+    ],
+  ],
+  [
+    "an alias that's resolved before the call that names it",
+    `namespace N {
+  import a = E.b;
+  enum E {
+    A = a(),
+  }
+}
+`,
+    [
+      "main.ts(2,14): error TS2450: Enum 'E' used before its declaration.",
+      "main.ts(2,16): error TS2694: Namespace 'E' has no exported member 'b'.",
+    ],
+  ],
+  [
+    "an alias that a type resolves before the call that names it",
+    `let x: a;
+enum E {
+  A = a(),
+}
+{
+  import a = E.b;
+}
+`,
+    [`main.ts(6,3): ${misplaced}`, "main.ts(6,16): error TS2694: Namespace 'E' has no exported member 'b'."],
+  ],
 ])("%s", async (_, text, errors) => {
   using dir = tempDir("check-circular-import-aliases", {
     "main.ts": text,

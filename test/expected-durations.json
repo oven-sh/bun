@@ -52967,6 +52967,10 @@
     "default": 500,
     "asan": 2000
   },
+  "cli/check/type-variables-of-tuples-in-intersections.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/typedefs-found-in-themselves.test.ts": {
     "default": 200,
     "asan": 506,

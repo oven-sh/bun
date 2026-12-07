@@ -7639,7 +7639,15 @@ impl<'p, 's> Checker<'p, 's> {
                 let is_unchanged = self.is_intersection(apparent)
                     && (self.types().can_become_one_reference(members)
                         || members.iter().any(|&member| self.is_tuple(member)));
-                return if is_unchanged { ty } else { apparent };
+                if is_unchanged {
+                    return ty;
+                }
+                if !self.is_intersection(apparent) {
+                    return apparent;
+                }
+                return self
+                    .apparent_type_with_tuple_constraints(members, original_type)
+                    .unwrap_or(apparent);
             }
             TypeData::Intrinsic(Intrinsic::String)
             | TypeData::StringLit { .. }
@@ -7669,6 +7677,25 @@ impl<'p, 's> Checker<'p, 's> {
             _ => return ty,
         };
         self.plain_global_ref(wrapper)
+    }
+
+    /// The apparent type of an intersection of `members`, some of which are type variables constrained to a tuple. `this`
+    /// in the members of their constraint is the type variable, for which a tuple has no slot, so the type variable itself
+    /// is the constituent (`members_of_constituent`). `None` if there's no such type variable.
+    fn apparent_type_with_tuple_constraints(
+        &mut self,
+        members: &[TypeId],
+        this_argument: TypeId,
+    ) -> Option<TypeId> {
+        let mut has_tuple_constraint = false;
+        let mut parts = Vec::with_capacity(members.len());
+        for &member in members {
+            let part = self.type_with_this_argument_ex(member, this_argument, true);
+            let is_tuple_variable = self.is_deferred(member) && self.is_tuple(part);
+            has_tuple_constraint |= is_tuple_variable;
+            parts.push(if is_tuple_variable { member } else { part });
+        }
+        has_tuple_constraint.then(|| self.intersection(&parts))
     }
 
     /// `resolved_base_constraint`, with `unknown` for a type that has no constraint.

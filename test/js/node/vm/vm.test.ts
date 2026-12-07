@@ -127,6 +127,14 @@ describe("vm", () => {
       expect(result).toBe(2);
     });
 
+    test("contextExtensions are in scope of the compiled function", () => {
+      const contextExtensions = [{ fromExtension: 1 }];
+      const read = compileFunction("return () => fromExtension", [], { contextExtensions });
+      expect([read()(), runInThisContext("typeof fromExtension")]).toEqual([1, "undefined"]);
+      expect(() => compileFunction("(", [], { contextExtensions })).toThrow(SyntaxError);
+      expect(runInThisContext("typeof fromExtension")).toBe("undefined");
+    });
+
     // Security tests
     test("Template literal attack should not break out of sandbox", () => {
       const before = globalThis.hacked;

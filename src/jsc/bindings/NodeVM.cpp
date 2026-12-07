@@ -1731,10 +1731,16 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
         }
     }
 
-    options.parsingContext->setGlobalScopeExtension(functionScope);
+    JSGlobalObject* parsingContext = options.parsingContext;
+    JSScope* outerExtension = parsingContext->globalScopeExtension();
+    parsingContext->setGlobalScopeExtension(functionScope);
 
     // Create the function using constructAnonymousFunction with the appropriate scope chain
     JSFunction* function = constructAnonymousFunction(globalObject, ArgList(constructFunctionArgs), sourceOrigin, WTF::move(options), JSC::SourceTaintedOrigin::Untainted, functionScope);
+    if (outerExtension)
+        parsingContext->setGlobalScopeExtension(outerExtension);
+    else
+        parsingContext->clearGlobalScopeExtension();
     RETURN_IF_EXCEPTION(scope, {});
 
     if (!function) {

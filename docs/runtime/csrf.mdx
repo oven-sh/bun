@@ -120,7 +120,7 @@ const token = Bun.CSRF.generate("my-secret", { sessionId: "user-session-id", exp
 const isValid = Bun.CSRF.verify(token, { secret: "my-secret", sessionId: "user-session-id", maxAge: WEEK });
 ```
 
-A token generated with `expiresIn: 0` and verified with `maxAge: 0` never expires. Avoid this: rotating the secret is then the only way to invalidate it.
+A token generated with `expiresIn: 0` and verified with `maxAge: 0` never expires. Avoid this: the token then stays valid until you rotate the secret or retire the `sessionId` it is bound to.
 
 ---
 

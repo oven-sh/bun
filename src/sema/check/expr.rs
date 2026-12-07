@@ -562,7 +562,7 @@ impl<'p, 's> Checker<'p, 's> {
             _ => {}
         }
         // `checkWithStatement` doesn't check the body.
-        if hir.is_in_with(hir[e].pos) {
+        if !hir.with_bodies.is_empty() && hir.is_in_with(hir[e].pos) {
             cold_path();
             self.keep_until_checked();
         }

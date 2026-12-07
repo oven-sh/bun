@@ -233,10 +233,13 @@ struct ContextCheck {
 #[derive(Default)]
 struct ContextChecks {
     checks: Vec<ContextCheck>,
+    /// Empty unless there are more than `FEW` checks.
     positions: FxHashMap<(FileId, FnId), usize>,
 }
 
 impl ContextChecks {
+    const FEW: usize = 16;
+
     fn is_empty(&self) -> bool {
         self.checks.is_empty()
     }
@@ -250,29 +253,40 @@ impl ContextChecks {
     }
 
     fn find(&self, file: FileId, func: FnId) -> Option<&ContextCheck> {
-        let position = *self.positions.get(&(file, func))?;
+        let function = (file, func);
+        if self.positions.is_empty() {
+            return self.checks.iter().rfind(|it| it.function == function);
+        }
+        let position = *self.positions.get(&function)?;
         Some(&self.checks[position])
     }
 
     fn contains(&self, file: FileId, func: FnId) -> bool {
-        self.positions.contains_key(&(file, func))
+        self.find(file, func).is_some()
     }
 
     fn push(&mut self, file: FileId, func: FnId, assigned: AssignedSignature) -> usize {
+        debug_assert!(!self.contains(file, func));
         let position = self.checks.len();
-        let earlier = self.positions.insert((file, func), position);
-        debug_assert!(earlier.is_none());
         self.checks.push(ContextCheck {
             function: (file, func),
             assigned,
             assigned_parameter_count: 0,
             assigned_this: None,
         });
+        if position >= Self::FEW {
+            let known = self.positions.len();
+            let checks = self.checks.iter().enumerate().skip(known);
+            (self.positions).extend(checks.map(|(position, check)| (check.function, position)));
+        }
         position
     }
 
     fn pop(&mut self) {
-        if let Some(check) = self.checks.pop() {
+        let popped = self.checks.pop();
+        if self.checks.len() <= Self::FEW {
+            self.positions.clear();
+        } else if let Some(check) = popped {
             self.positions.remove(&check.function);
         }
     }
@@ -378,6 +392,8 @@ pub struct Program<'s> {
     /// `getResolvedSignature` doesn't check them again.
     accesses_of_any_in_cycles:
         ByNode<(FileId, ExprId), (), buffered!(accesses_of_any_in_cycles), &'s Session>,
+    /// True if there have been any `accesses_of_any_in_cycles`.
+    has_accesses_of_any_in_cycles: std::sync::atomic::AtomicBool,
     /// References whose control flow walk reached depth 2000 (2563). `getTypeAtFlowNode`
     flows_too_deep: ByNode<(FileId, ExprId), (), buffered!(flows_too_deep), &'s Session>,
     /// The same for references that aren't expressions: a binding pattern, a function, the name of
@@ -770,6 +786,7 @@ impl<'s> Program<'s> {
             circular_returns: ByNode::new_in(&fns, session),
             calls_before_signatures: ByNode::new_in(&exprs, session),
             accesses_of_any_in_cycles: ByNode::new_in(&exprs, session),
+            has_accesses_of_any_in_cycles: Default::default(),
             flows_too_deep: ByNode::new_in(&exprs, session),
             effects_signatures: ByNode::new_in(&exprs, session),
             resolved_effects_signatures: ByNode::new_in(&exprs, session),
@@ -3293,7 +3310,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    #[inline(never)]
+    #[inline]
     fn look_up_trees(&self, file: FileId) -> &'s ModuleTrees<'s> {
         self.modules[file.idx()].trees()
     }

@@ -1982,15 +1982,27 @@ impl<'s> Checker<'_, 's> {
     /// `check_expression` for the callee or an argument of a call.
     #[inline]
     fn check_operand_of_call(&mut self, file: FileId, e: ExprId) {
+        let has_any = &self.p.has_accesses_of_any_in_cycles;
+        let e = match has_any.load(std::sync::atomic::Ordering::Relaxed) {
+            true => self.check_access_of_any_in_cycle(file, e),
+            false => e,
+        };
+        self.check_expression(file, e);
+    }
+
+    /// Returns what is accessed if `e` is among `Program::accesses_of_any_in_cycles`, otherwise `e`. Checks the indexes in
+    /// between.
+    #[cold]
+    #[inline(never)]
+    fn check_access_of_any_in_cycle(&mut self, file: FileId, e: ExprId) -> ExprId {
         let hir = self.hir(file);
+        let mut accessed = e;
         if e.is_some()
             && matches!(hir[e].kind, ExprKind::Dot { .. } | ExprKind::Index { .. })
             && (self.p.accesses_of_any_in_cycles)
                 .get(&self.task, &(file, e))
                 .is_some()
         {
-            cold_path();
-            let mut accessed = e;
             loop {
                 accessed = match hir[accessed].kind {
                     ExprKind::Dot { obj, .. } => obj,
@@ -2001,10 +2013,8 @@ impl<'s> Checker<'_, 's> {
                     _ => break,
                 };
             }
-            self.check_expression(file, accessed);
-            return;
         }
-        self.check_expression(file, e);
+        accessed
     }
 
     /// `checkExpression`: checks `e`, then the subexpressions that checking `e` didn't need to

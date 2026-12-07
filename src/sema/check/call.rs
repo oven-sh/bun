@@ -890,7 +890,9 @@ impl<'p, 's> Checker<'p, 's> {
             };
             let is_any = |entry: &Provisional| entry.raw == u64::from(TypeId::ANY.0);
             if is_access && (self.provisional.get(&Query::Expr(file, e))).is_some_and(is_any) {
-                (self.p.accesses_of_any_in_cycles).insert(&self.task, (file, e), (), stored);
+                let p = self.p;
+                (p.has_accesses_of_any_in_cycles).store(true, std::sync::atomic::Ordering::Relaxed);
+                (p.accesses_of_any_in_cycles).insert(&self.task, (file, e), (), stored);
             }
         }
     }

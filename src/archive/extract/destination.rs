@@ -334,7 +334,7 @@ impl Destination {
     ) -> Result<Linked, Failure> {
         /// Others can be extracting to the same place.
         const ATTEMPTS: usize = 16;
-        let mut linked = self.link(target, path);
+        let mut linked = self.link(&found, target, path);
         for attempt in 1..ATTEMPTS {
             let prepared = match linked.as_ref().map_err(bun_sys::Error::get_errno) {
                 // Removing what is in the way would remove the file.
@@ -352,7 +352,7 @@ impl Destination {
                 _ => break,
             };
             prepared.map_err(|err| Failure::Write(with_path(&err, path)))?;
-            linked = self.link(target, path);
+            linked = self.link(&found, target, path);
         }
         match linked {
             Ok(()) => Ok(Linked::Name),
@@ -404,8 +404,8 @@ pub(crate) enum Linked {
 /// A regular file that a hard link can be to.
 pub(crate) struct Found {
     stat: Stat,
-    /// To copy from, whatever becomes of its name.
-    #[cfg(windows)]
+    /// What the name can no longer be taken from: on Linux to link, without access to its bytes, and on Windows to copy.
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     file: File,
 }
 
@@ -544,8 +544,10 @@ impl Destination {
         target: &OSPath,
         is_ours: IsOurs<'_>,
     ) -> bun_sys::Result<Option<Found>> {
-        match beneath::lstatat(self.0.fd(), target, Symlinks::Refuse) {
-            Ok(stat) if S::ISREG(stat.st_mode as _) && is_ours(&stat) => Ok(Some(Found { stat })),
+        match self.look_at(target) {
+            Ok(found) if S::ISREG(found.stat.st_mode as _) && is_ours(&found.stat) => {
+                Ok(Some(found))
+            }
             Ok(_) => Ok(None),
             Err(err) => match err.get_errno() {
                 E::ENOSPC | E::EDQUOT | E::EIO | E::ENOMEM | E::EMFILE | E::ENFILE => {
@@ -556,8 +558,54 @@ impl Destination {
         }
     }
 
-    fn link(&self, target: &OSPath, path: &OSPath) -> bun_sys::Result<()> {
-        beneath::linkat(self.0.fd(), target, path, Symlinks::FollowInside)
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn look_at(&self, target: &OSPath) -> bun_sys::Result<Found> {
+        let flags = O::PATH | O::NOFOLLOW;
+        let file = beneath::openat(self.0.fd(), target, flags, 0, Symlinks::Refuse)?;
+        let file = File::from_fd(file);
+        Ok(Found {
+            stat: bun_sys::fstat(file.fd())?,
+            file,
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn look_at(&self, target: &OSPath) -> bun_sys::Result<Found> {
+        let stat = beneath::lstatat(self.0.fd(), target, Symlinks::Refuse)?;
+        Ok(Found { stat })
+    }
+
+    /// Of the file that was looked at, which its name can no longer be of.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn link(&self, found: &Found, target: &OSPath, path: &OSPath) -> bun_sys::Result<()> {
+        let (file, root) = (found.file.fd(), self.0.fd());
+        match beneath::link_open_file(file, root, path, Symlinks::FollowInside) {
+            Err(err)
+                if err.syscall == Tag::link
+                    && err.get_errno() == E::ENOENT
+                    && bun_sys::fstat(file).is_ok_and(|stat| stat.st_nlink > 0) =>
+            {
+                self.link_by_name(target, path)
+            }
+            linked => linked,
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn link(&self, _: &Found, target: &OSPath, path: &OSPath) -> bun_sys::Result<()> {
+        self.link_by_name(target, path)
+    }
+
+    /// Where the kernel links no open file. The name can be of a symlink by now, and a hard link to that is not left in place.
+    fn link_by_name(&self, target: &OSPath, path: &OSPath) -> bun_sys::Result<()> {
+        beneath::linkat(self.0.fd(), target, path, Symlinks::FollowInside)?;
+        match beneath::lstatat(self.0.fd(), path, Symlinks::FollowInside) {
+            Ok(stat) if !S::ISREG(stat.st_mode as _) => {
+                let _ = self.remove_file(path);
+                Err(bun_sys::Error::from_code(E::ENOENT, Tag::link))
+            }
+            _ => Ok(()),
+        }
     }
 
     #[optimize(size)]
@@ -680,7 +728,7 @@ impl Destination {
     }
 
     /// `CreateHardLinkW` takes no directory to start from.
-    fn link(&self, target: &OSPath, path: &OSPath) -> bun_sys::Result<()> {
+    fn link(&self, _: &Found, target: &OSPath, path: &OSPath) -> bun_sys::Result<()> {
         let mut buffer = bun_paths::w_path_buffer_pool::get();
         let root = bun_sys::get_fd_path_w(self.0.fd(), &mut buffer.0[..])?;
         let in_root = |path: &OSPath| {

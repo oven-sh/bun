@@ -1,5 +1,6 @@
+import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isGlibc, isLinux, isMacOS, isRoot, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isGlibc, isLinux, isMacOS, isRoot, isWindows, tempDir } from "harness";
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,
@@ -3284,7 +3285,6 @@ describe("Bun.Archive", () => {
     });
 
     test("files() gives one the bytes of its file without a copy", async () => {
-      const { estimateShallowMemoryUsageOf } = await import("bun:jsc");
       const data = Buffer.alloc(4 * 1024 * 1024, "x");
       const archive = tar(ustarEntry("big", data), ustarHardLink("hard", "big"), ustarHardLink("again", "hard"));
       const files = await archive.files();
@@ -3347,7 +3347,7 @@ describe("Bun.Archive", () => {
           console.log(JSON.stringify({ count, files, a: files.a[2] < 100 ? readFileSync("out/a", "utf8") : "" }));
         `,
       };
-      async function extractWithout(dir: string, errno: number, archive: Buffer) {
+      async function extractWith(dir: string, env: Record<string, string>, archive: Buffer) {
         const shim = join(dir, "shim.so");
         const compiled = Bun.spawnSync({ cmd: [cc!, "-shared", "-fPIC", "-o", shim, join(dir, "shim.c")] });
         expect(compiled.stderr.toString()).toBe("");
@@ -3357,7 +3357,7 @@ describe("Bun.Archive", () => {
           env: {
             ...bunEnv,
             LD_PRELOAD: [shim, bunEnv.LD_PRELOAD].filter(Boolean).join(":"),
-            LINKAT_ERRNO: String(errno),
+            ...env,
           },
           cwd: dir,
           stdout: "pipe",
@@ -3367,6 +3367,8 @@ describe("Bun.Archive", () => {
         expect({ stdout: stdout.slice(0, 1), stderr, exitCode }).toEqual({ stdout: "{", stderr: "", exitCode: 0 });
         return JSON.parse(stdout);
       }
+      const extractWithout = (dir: string, errno: number, archive: Buffer) =>
+        extractWith(dir, { LINKAT_ERRNO: String(errno) }, archive);
       const header = (name: string, type: string, mtime: number) =>
         ustarHeader(name, type === "0" ? 1 : 0, type, {
           mode: Buffer.from("0000640\0"),
@@ -3423,6 +3425,89 @@ describe("Bun.Archive", () => {
           files: ["a", "h1"],
         });
       });
+
+      // Somebody else who writes to the destination puts a symlink in the place of a file, between the look
+      // at the file and the hard link to it. A kernel makes a hard link to a symlink.
+      test.concurrent.each([
+        // Linux links the file that it has open, whatever its name has become.
+        ["the open file", {}, { count: 5, b: "file x", same: true }],
+        // Without `/proc` and the capability, and on other systems, the link is by name.
+        ["its name", { LINKAT_BY_NAME: "1" }, { count: 4, b: "none", same: false }],
+      ])(
+        "no symlink that takes the place of the file gets another name, with a link to %s",
+        async (_, env, expected) => {
+          using dir = tempDir("archive-hard-link-swap", {
+            "outside": "outside",
+            "shim.c": `
+            #define _GNU_SOURCE
+            #include <dlfcn.h>
+            #include <errno.h>
+            #include <stdlib.h>
+            #include <string.h>
+            #include <unistd.h>
+            int linkat(int from, const char *target, int to, const char *path, int flags) {
+              static int (*real)(int, const char *, int, const char *, int);
+              static int swapped;
+              if (!real) real = dlsym(RTLD_NEXT, "linkat");
+              int by_name = target[0] != 0 && strncmp(target, "/proc/", 6) != 0;
+              if (!by_name && getenv("LINKAT_BY_NAME")) {
+                errno = ENOENT;
+                return -1;
+              }
+              if (!swapped && strcmp(path, "b") == 0) {
+                swapped = 1;
+                unlink("out/a");
+                symlink("../outside", "out/a");
+              }
+              return real(from, target, to, path, flags);
+            }
+          `,
+            "extract.ts": `
+            import { lstatSync, readFileSync, readlinkSync } from "node:fs";
+            const count = await new Bun.Archive(readFileSync("archive.tar")).extract("out");
+            const stat = name => lstatSync("out/" + name, { throwIfNoEntry: false });
+            const b = stat("b");
+            console.log(JSON.stringify({
+              count,
+              a: readlinkSync("out/a"),
+              b: !b ? "none" : b.isSymbolicLink() ? "symlink" : "file " + readFileSync("out/b", "utf8"),
+              same: b?.ino === stat("keep").ino,
+              ok: stat("ok").nlink,
+              outside: lstatSync("outside").nlink,
+            }));
+          `,
+          });
+          const archive = bytes(
+            file("a", "x"),
+            ustarHardLink("keep", "a"),
+            ustarHardLink("b", "a"),
+            file("ok"),
+            ustarHardLink("ok2", "ok"),
+          );
+          expect(await extractWith(String(dir), env, archive)).toEqual({
+            ...expected,
+            a: "../outside",
+            ok: 2,
+            outside: 1,
+          });
+        },
+      );
+    });
+
+    // It takes 260 MiB, and seconds where every byte of them is checked.
+    test.skipIf(isDebug || isASAN)("there is a limit to the paths of the files that one can be to", async () => {
+      // A megabyte of path each, of which 128 MiB are kept. Each is a gzip member of its own.
+      const named = (index: number, entry: Buffer) => {
+        const path = String(index).padStart(4, "0") + Buffer.alloc(1024 * 1024 - 64, "n").toString();
+        return Bun.gzipSync(Buffer.concat([pax({ path }), entry]));
+      };
+      const files = Array.from({ length: 130 }, (_, index) => named(index, file("short", "")));
+      const end = Bun.gzipSync(Buffer.alloc(1024));
+      // Without a hard link, and with one to a file whose path was kept, nothing is wrong.
+      const kept = new Bun.Archive(Buffer.concat([...files.slice(0, 2), ustarHardLink("h", "a"), end]));
+      expect(await kept.files().then(files => files.size)).toBe(2);
+      const left = new Bun.Archive(Buffer.concat([...files, Bun.gzipSync(ustarHardLink("h", "nothing")), end]));
+      expect(await left.files().catch(e => e.message)).toBe("The archive has too many hard links");
     });
   });
 

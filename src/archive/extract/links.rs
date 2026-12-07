@@ -8,7 +8,7 @@ use bun_sys::FileKind;
 use bun_tar::Entry;
 
 use super::{destination_of, folded};
-use crate::display_hard_link;
+use crate::{Failure, display_hard_link};
 
 /// What `extract()`, `files()` and `Bun.inspect` make of an entry.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,6 +41,8 @@ pub fn role(entry: &Entry) -> Role {
 pub struct LinkTargets<T> {
     by_destination: HashMap<Vec<u8>, T, RandomState>,
     memory_left: usize,
+    /// A file has been left out.
+    is_full: bool,
 }
 
 impl<T: Copy> LinkTargets<T> {
@@ -49,13 +51,14 @@ impl<T: Copy> LinkTargets<T> {
             by_destination: HashMap::default(),
             // Names take next to nothing once they are compressed.
             memory_left: archive_len.max(128 * 1024 * 1024),
+            is_full: false,
         }
     }
 
     /// Also for a hard link, with the file that it is to: the next one can be to it.
     ///
-    /// Once the names have taken the memory that there is for them, no more are kept, and there is no hard link
-    /// to those files. All readers of an archive add the same names, so that they stop at the same one.
+    /// Once the names have taken the memory that there is for them, no more are kept. An archive without a hard
+    /// link to one of those files is read as before.
     pub fn add(&mut self, destination: &[u8], file: T) -> Result<(), AllocError> {
         if let Some(known) = self.by_destination.get_mut(destination) {
             *known = file;
@@ -63,7 +66,7 @@ impl<T: Copy> LinkTargets<T> {
         }
         let memory = size_of::<(Vec<u8>, T)>() + destination.len();
         let Some(left) = self.memory_left.checked_sub(memory) else {
-            self.memory_left = 0;
+            self.is_full = true;
             return Ok(());
         };
         self.memory_left = left;
@@ -77,11 +80,12 @@ impl<T: Copy> LinkTargets<T> {
     }
 
     /// The file that the hard link at `destination` is to, and where it is. `None` for one to itself, to nothing that was added, or without a place of its own.
+    /// Fails for one that can be to a file that was left out.
     pub fn target_of(
         &self,
         entry: &Entry,
         destination: &[u8],
-    ) -> Result<Option<(Vec<u8>, T)>, AllocError> {
+    ) -> Result<Option<(Vec<u8>, T)>, Failure> {
         if destination.is_empty() {
             return Ok(None);
         }
@@ -100,6 +104,9 @@ impl<T: Copy> LinkTargets<T> {
                 return Ok(Some((target, file)));
             }
         }
-        Ok(None)
+        match self.is_full {
+            true => Err(Failure::TooManyHardLinks),
+            false => Ok(None),
+        }
     }
 }

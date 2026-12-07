@@ -168,7 +168,8 @@ pub fn lstatat(dir: Fd, path: &[u8], symlinks: Symlinks) -> Maybe<Stat> {
     })
 }
 
-/// Makes `path` another name of the file at `target`, which no symlink leads to. Only an `EXDEV` of [`Tag::link`] says that the two are on different file systems.
+/// Makes `path` another name of what is at `target`, which no symlink leads to, but which can be one: no kernel follows it.
+/// Only an `EXDEV` of [`Tag::link`] says that the two are on different file systems.
 pub fn linkat(dir: Fd, target: &[u8], path: &[u8], symlinks: Symlinks) -> Maybe<()> {
     // No kernel makes `a/l` of `a/l/`.
     if path.last() == Some(&b'/') {
@@ -178,6 +179,18 @@ pub fn linkat(dir: Fd, target: &[u8], path: &[u8], symlinks: Symlinks) -> Maybe<
         in_parent(dir, path, symlinks, Tag::open, |to, name| {
             crate::linkat(from, target, to, name)
         })
+    })
+}
+
+/// Makes `path` another name of the open `file`, whatever has taken the name that it was opened by.
+/// An `ENOENT` of [`Tag::link`] is for a file that has no name left, and for a kernel that links no open file: that takes a capability, or `/proc`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn link_open_file(file: Fd, dir: Fd, path: &[u8], symlinks: Symlinks) -> Maybe<()> {
+    if path.last() == Some(&b'/') {
+        return Err(Error::from_code(E::ENOENT, Tag::open).with_path(path));
+    }
+    in_parent(dir, path, symlinks, Tag::open, |to, name| {
+        crate::linkat_tmpfile(file, to, name)
     })
 }
 

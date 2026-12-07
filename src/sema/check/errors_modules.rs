@@ -655,7 +655,9 @@ impl Checker<'_, '_> {
             // `checkWithStatement` doesn't check the body.
             None => !matches!(decl, Decl::Require(name) if hir.is_in_with(hir[name].pos)),
         };
-        self.close_cycle_of_alias_target(sym);
+        if self.is_import_alias_of_entity(sym) {
+            self.close_cycle_of_alias_target(sym);
+        }
         // `pushTypeResolution` doesn't see a resolution that began before `resolution_start`.
         let start = self.resolution_start;
         let mut in_progress = (self.alias_targets_in_progress.iter()).filter(|it| it.0 == sym);

@@ -156,9 +156,10 @@ if (!isMainThread) {
         connect(handlers(events, done));
         untilPeerIsDone(events);
       },
-      // `open` is then the report of the handshake.
+      // `open` is then the report of the handshake, and the socket holds the error.
       "Bun.connect() with no handshake handler"(events, done) {
-        connect({ ...handlers(events, done), handshake: undefined });
+        const open = socket => void events.push("open " + socket.getAuthorizationError()?.code);
+        connect({ ...handlers(events, done), open, handshake: undefined });
         untilPeerIsDone(events);
       },
       "Bun.connect() with end(data) in open"(events, done) {
@@ -219,7 +220,7 @@ if (!isMainThread) {
         upgraded.write("hello", error => events.push("write() " + error?.code));
       });
     };
-    // The socket under the TLS socket did send its own write.
+    // A write of the socket under the TLS socket is no TLS write: behind this close it has the error of the refused send.
     sockets["write() on the wrapped socket, to that peer"] = (events, done) => {
       startTLS(socket => {
         untilPeerIsDone(events);

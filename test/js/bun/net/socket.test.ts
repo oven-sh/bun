@@ -6695,7 +6695,8 @@ describe.each([
         "tls.connect({ socket })": ["end", `error ${disconnected}`, "close true"],
         "tls.connect() to a peer that answered one byte": ended,
         ...(isLinux && {
-          // A write that waited for the handshake is canceled. One that the socket under the TLS socket sent is not.
+          // A failed read closes with its error. A write that waited for the handshake is canceled, and one of the socket
+          // under the TLS socket has the error of the refused send.
           "write() to a peer that closed over an unread line": [reset, "write() ECANCELED", "close true"],
           "write() on the wrapped socket, to that peer": ["write() EPIPE"],
           "tls.connect({ socket }) in a write callback, behind a reset": [reset, "close true"],
@@ -6703,7 +6704,7 @@ describe.each([
       };
       const inBunOnly = {
         "Bun.connect()": ["open", "handshake false ECONNRESET", "close no error"],
-        "Bun.connect() with no handshake handler": ["open", "close no error"],
+        "Bun.connect() with no handshake handler": ["open ECONNRESET", "close no error"],
         "Bun.connect() with end(data) in open": ["end(data) 3", "handshake false ECONNRESET", "close write ECANCELED"],
         "upgradeTLS()": ["open", "handshake false ECONNRESET", "raw close no error", "close no error"],
         "Bun.listen()": ["open", "handshake false ECONNRESET", "close no error"],

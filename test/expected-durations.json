@@ -52892,6 +52892,10 @@
     "windows": 220,
     "windows-aarch64": 220
   },
+  "cli/check/methods-that-narrow-by-a-call-in-a-cycle.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/misplaced-import-aliases.test.ts": {
     "default": 500,
     "asan": 2000

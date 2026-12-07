@@ -36,6 +36,8 @@ pub(super) const NOT_WITH_HIGHER: u8 = 2;
 pub(super) const TAKES_AVX2: u8 = 1;
 // In `x` of `ROUND`, and in the bits `ROUNDING` of that of `F2I`, where zero stands for `TO_ZERO`.
 // From 1 on: down, up, to zero, as set, the same without an exception, to even, away from zero.
+pub(super) const DOWN: u8 = 1;
+pub(super) const UP: u8 = 2;
 pub(super) const TO_ZERO: u8 = 3;
 pub(super) const AS_SET: u8 = 4;
 pub(super) const AS_SET_QUIETLY: u8 = 5;
@@ -337,6 +339,8 @@ pub(super) struct Func {
     pub(super) known_of_vars: Vec<(u32, Known)>,
     /// Since the last epoch.
     pub(super) has_had_news: bool,
+    /// Phis have all their operands and know whether they head loops.
+    pub(super) is_being_swept: bool,
     /// For shortcuts.
     pub(super) has_been_searched: bool,
     /// No more operations are going to be joined.

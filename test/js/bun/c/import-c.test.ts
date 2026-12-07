@@ -1479,15 +1479,8 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
         return (at[0] & 0xf8) == 0x50 || ((at[0] | 2) == 0x83 && at[1] == 0xec) ? 6 : 5; // push, sub rsp
       #endif
       }`,
-    "joined.c": `
+    "has.h": `
       #define APART __attribute__((noinline))
-      APART float absolute(float x) { return __builtin_fabs(x); }
-      APART long long both(const long long *p) { long long a = p[0] * 3; a ^= a >> 7; a *= 5; a ^= a >> 9; return a + p[1]; }
-      APART int either(int a, int b, volatile int *p) { if (a < 3 || b == 9) return *p; return a; }
-      APART void rotate(unsigned *p) { for (int i = 0; i < 4; i++) p[i] = p[i] << 9 | p[i] >> 23; }
-      APART void some(float *to, const float *from, int n) { for (int i = 0; i < n; i++) if (from[i] > 0) to[i] = from[i] * 3; }
-      APART void only_if(int *p, int a, int b) { int v = b; if (a) v = *p; *p = v + 1; }
-      APART int handed_over(int *p, int keeps) { p[0] = 5; __atomic_store_n(p + 1, !keeps, __ATOMIC_RELEASE); int v = 0; if (keeps) v = p[0]; return v; }
       #ifdef __aarch64__
       #define STEP 4
       #else
@@ -1500,7 +1493,16 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
           if ((word & mask) == bits) return 1;
         }
         return 0;
-      }
+      }`,
+    "joined.c": `
+      #include "has.h"
+      APART float absolute(float x) { return __builtin_fabs(x); }
+      APART long long both(const long long *p) { long long a = p[0] * 3; a ^= a >> 7; a *= 5; a ^= a >> 9; return a + p[1]; }
+      APART int either(int a, int b, volatile int *p) { if (a < 3 || b == 9) return *p; return a; }
+      APART void rotate(unsigned *p) { for (int i = 0; i < 4; i++) p[i] = p[i] << 9 | p[i] >> 23; }
+      APART void some(float *to, const float *from, int n) { for (int i = 0; i < n; i++) if (from[i] > 0) to[i] = from[i] * 3; }
+      APART void only_if(int *p, int a, int b) { int v = b; if (a) v = *p; *p = v + 1; }
+      APART int handed_over(int *p, int keeps) { p[0] = 5; __atomic_store_n(p + 1, !keeps, __ATOMIC_RELEASE); int v = 0; if (keeps) v = p[0]; return v; }
       int main(void) {
       #ifdef __aarch64__
         return !has(absolute, 8, 0xfffffc00, 0x1e22c000) // fcvt d, s
@@ -1514,6 +1516,30 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
         return !has(absolute, 8, 0xffffff, 0x5a0ff3) // cvtss2sd
           | has(only_if, 12, 0xf0ff, 0x400f) << 1 // cmov
           | !has(handed_over, 24, 0xf0ff, 0x400f) << 2;
+      #endif
+      }`,
+    "seen-through.c": `
+      #include "has.h"
+      APART int below(float x) { int i = x; return i - (x < i); }
+      APART float fraction(int x) { return x / 65536.f; }
+      APART float products(const float *a, const float *b, int n) { float s = 0, t = 0; for (int i = 0; i < n; i++) s += a[i] * b[i], t += a[i] * a[i]; return s + t; }
+      APART void reads_back(float *to, float *also, const float *from, int n) { for (int i = 0; i < n; i++) to[i] = from[i], also[i] = 1, to[i] = 3 / to[i]; }
+      APART void alike(float *to, const float *from, int n) { for (; n > 0; n--, to += 3, from += 3) to[0] -= from[0], to[1] -= from[1], to[2] -= from[2]; }
+      int main(void) {
+      #ifdef __aarch64__
+        return has(below, 4, 0xfffffc00, 0x1e300000) // fcvtms w, s
+          | has(products, 256, 0xffe0fc00, 0x6e20dc00) << 1 // fmul v.4s
+          | has(reads_back, 256, 0xffe0fc00, 0x6e20fc00) << 2 // fdiv v.4s
+          | (has(alike, 256, 0xffe0fc00, 0x4ea0d400) // fsub v.4s
+            && !has(alike, 256, 0xbf60f000, 0x0c404000)) << 3 // ld3
+          | has(fraction, 4, 0xfffffc00, 0x1e02c000) << 4; // scvtf s, w, #16
+      #else
+        #define WITH_YMM(function, code) (has(function, 256, 0xff07ff, code << 16 | 0x04c5) || has(function, 256, 0xff071fff, code << 24 | 0x0401c4))
+        return has(below, 16, 0xffffffff, 0x0a3a0f66) // roundss
+          | WITH_YMM(products, 0x59) << 1 // vmulps
+          | WITH_YMM(reads_back, 0x5e) << 2 // vdivps
+          | (WITH_YMM(alike, 0x5c) // vsubps
+            && !has(alike, 256, 0xff071fff, 0x180503c4)) << 3; // vinsertf128
       #endif
       }`,
     "as-left.c": asLeftByParent,
@@ -1740,6 +1766,11 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
       stderr: "",
       exitCode: isArm64 ? 0b111111 : 0b111,
     });
+  });
+
+  test("what is written out at length is seen through", async () => {
+    const args = ["--compile", "seen-through.c", "--outfile=out"];
+    expect(await build([executable], ...args)).toMatchObject({ stderr: "", exitCode: isArm64 ? 0b11111 : 0b1111 });
   });
 
   test("calls with which a function ends take no stack", async () => {

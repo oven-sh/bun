@@ -6,7 +6,7 @@ const MOST_LEVELS: u32 = 48;
 
 impl Func {
     /// The lesser one (`C_LT` or `C_B`) or the greater one (`C_GT` or `C_A`) of two integers.
-    pub(super) fn as_extreme(&self, v: V) -> Option<(u8, V, V)> {
+    pub(in crate::opt) fn as_extreme(&self, v: V) -> Option<(u8, V, V)> {
         let d = self.at(v);
         let test = self.at(d.a * (d.op == SELECT) as u32);
         if test.op != CMP || test.x <= C_NE || self.ty(test.a) != d.ty || d.ty > I64 {
@@ -214,16 +214,24 @@ impl Plan<'_> {
             false => self.late.contains(&v),
         }
     }
+    /// Ahead of the checks, the address may not be what it is by the time it is used.
+    fn may_mislead(&self, f: &Func, access: &Inst, address: V) -> bool {
+        self.is_made_of_late_loads(f, address, 8)
+            || (self.relies_on_checks && self.varies(f, access.a))
+    }
     /// Stands for a value that differs from turn to turn.
     pub(super) fn stand_in(&self, f: &mut Func, d: Inst, known: Known) -> V {
         let v = f.push(d.with(d.fl | STAYS), self.shape.head);
         (f.known[v], f.rank[v]) = (known, self.rank);
         v
     }
+    fn has_written(&self) -> bool {
+        self.accesses.iter().any(Access::is_store) || !self.kept.is_empty()
+    }
     fn read_ahead_of_loop(&mut self, f: &mut Func, d: Inst) -> V {
         let copy = f.push(d, self.shape.ahead);
         (f.known[copy], f.rank[copy]) = (f.known_of(&d), self.c.rank(self.shape.ahead));
-        if self.accesses.iter().any(Access::is_store) || !self.kept.is_empty() {
+        if self.has_written() {
             self.late.push(copy);
         }
         self.hoisted.push(copy);
@@ -255,7 +263,7 @@ impl Plan<'_> {
                 let (mut phi, mut first, x) = (0, 0, f.at(store).x);
                 if d.op == LOAD || holds != 0 {
                     let is_there = holds == 0 || self.is_always_there(f, address, d.x);
-                    if !is_there || self.is_made_of_late_loads(f, address, 8) {
+                    if !is_there || self.may_mislead(f, &d, address) {
                         return no();
                     }
                     first = self.read_ahead_of_loop(
@@ -281,6 +289,7 @@ impl Plan<'_> {
             let value = f.as_read(now, d.x);
             self.flat.note(v, value);
             self.kept[number].is_read = true;
+            self.relies_on_checks |= now != self.kept[number].phi;
         } else {
             let value = self.flat.value(f, d.b);
             let value = f.as_read(value, x);
@@ -322,13 +331,29 @@ impl Plan<'_> {
         if !self.varies(f, address) && self.keep(f, v, address, holds)? {
             return Some(());
         }
+        let ((base, offset), size) = (f.base_and_offset(address), MT_SIZE[d.x as usize] as i64);
+        let overlaps = |it: &&Access| {
+            let (other, at) = f.base_and_offset(it.at.start);
+            let distance = at.wrapping_sub(offset);
+            it.is_store() && other == base && -it.size < distance && distance < size
+        };
+        if let Some(&last) = self.accesses.iter().rfind(overlaps)
+            && (d.op, last.at.start, last.holds, last.size) == (LOAD, address, 0, size)
+        {
+            self.relies_on_checks = true;
+            let since = self.accesses[last.number as usize..].iter();
+            (self.apart).extend(since.filter(|it| it.is_store()).map(|it| [last.v, it.v]));
+            let value = f.as_read(last.value, d.x);
+            self.flat.note(v, value);
+            return Some(());
+        }
         let mut it = Access {
             v,
             holds: 0,
             is_certain: holds == 0,
             is_harmless: holds == 0 || self.is_always_there(f, address, d.x),
             value: 0,
-            size: MT_SIZE[d.x as usize] as i64,
+            size,
             at: Affine {
                 start: address,
                 step: 0,
@@ -341,8 +366,7 @@ impl Plan<'_> {
             let value = self.flat.value(f, d.b);
             (it.value, it.holds) = (f.with_small_conversions(value, &mut Vec::new(), 6), holds);
         } else if !self.varies(f, address) {
-            // Ahead of the checks, it may not be what it is by the time it is used.
-            if !it.is_harmless || self.is_made_of_late_loads(f, address, 8) {
+            if !it.is_harmless || self.may_mislead(f, &d, address) {
                 return no();
             }
             let is_same = |&&it: &&V| {
@@ -352,6 +376,7 @@ impl Plan<'_> {
             if let Some(&known) = self.hoisted.iter().find(is_same) {
                 self.flat.note(v, known);
                 self.same.push((v, known));
+                self.relies_on_checks |= self.has_written();
                 return Some(());
             }
             let copy = self.read_ahead_of_loop(f, Inst { a: address, ..d });
@@ -650,7 +675,10 @@ impl Plan<'_> {
         for i in 0..self.carried.len() {
             let it = &self.carried[i];
             if it.kind == Kind::Former && self.phis_in(f, it.next) >> i & 1 != 0 {
-                self.carried[i].kind = Kind::Total(self.as_total(f, i).or_else(|| no())?);
+                self.carried[i].kind = match f.ty(it.phi) {
+                    ..=I64 => Kind::Total(self.as_total(f, i).or_else(|| no())?),
+                    _ => Kind::InOrder,
+                };
                 totals |= 1 << i;
             }
         }
@@ -660,9 +688,10 @@ impl Plan<'_> {
                 | self.phis_in(f, it.holds)
                 | self.phis_in(f, it.value);
         }
-        for it in &self.carried {
+        for (it, i) in self.carried.iter().zip(0..) {
             used |= match it.kind {
                 Kind::Total(total) => self.phis_in(f, total.more),
+                Kind::InOrder => self.phis_in(f, it.next) & !(1 << i),
                 _ => self.phis_in(f, it.next),
             };
         }

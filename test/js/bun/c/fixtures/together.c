@@ -115,6 +115,78 @@ static uint64_t numbers(void) {
   return h;
 }
 
+APART static int floors(float x) { int i = x; return x < i ? i - 1 : i; }
+APART static long long ceils(double x) { long long i = x; return i + (x > i); }
+APART static int floors_whole_numbers_too(float x) { int i = x; return i - (x <= i); }
+APART static int goes_the_other_way(float x) { int i = x; return i - (x > i) + 3 * (i + (x < i)); }
+APART static unsigned wraps(double x) { int i = x; return x < 0 ? (unsigned)i - (x < i) : (unsigned)i + (x > i); }
+APART static int asks_another(float x, float y) { int i = x; return i - (y < i); }
+APART static float fraction(int x, unsigned y, long long z) { return x * 0x1p-32f + y * 0x1p-1f + x * 0x1p-33f + z * 0x1p-64f + z * 0x1p-65f; }
+APART static long long fixed(float x, double y) { return (int)(x * 256) + (long long)(y * 0x1p40) + (unsigned)(fabsf(x) * 0x1p10f) + (int)(x * .5f) + (int)(x * 3); }
+APART static float there_and_back(float x, double y) { return (float)(int)x + (float)(unsigned)fabsf(x) + (double)(long long)y + (float)(int)floorf(x); }
+APART static int both_within(int a, int b) { return a >= -2 && a < 2 && b >= 3 && b < 7; }
+APART static int one_without(signed char a, signed char b) { return a < -8 || a > 7 || b < -8 || b > 7; }
+APART static int signs(int a, int b) { return (a < 0 && b < 0) + 2 * (a >= 0 || b >= 0) + 4 * (a >= 0 && b >= 0) + 8 * (a >= 0 && b < 0) + 16 * ((unsigned)a > -5u && (unsigned)b > -5u); }
+APART static int unlike_ranges(int a, int b) { return (a >= -2 && a < 2 && b >= 0 && b < 8) + 2 * (a >= 0 && a < 3 && b >= 0 && b < 3); }
+static uint64_t by_hand(void) {
+  static const float reals[] = { 0, -0.f, 0.1f, -0.1f, 1, -1, 2.5f, -2.5f, 8388607.5f, -8388607.5f, 1e-40f, -1e-40f, 99999 };
+  uint64_t h = 0;
+  for (unsigned i = 0; i < sizeof reals / sizeof *reals; i++) {
+    float x = reals[i];
+    h = mix(mix(mix(mix(h, floors(x)), ceils(x * 1e9)), ceils(x)), floors_whole_numbers_too(x));
+    h = mix(mix(mix(h, goes_the_other_way(x)), asks_another(x, -x)), bits(fraction(h, h >> 32, h)));
+    h = mix(mix(h, fixed(x / 2, x / 3)), bits(there_and_back(x, x * 1e9)));
+  }
+  for (int a = -10; a < 10; a++) for (int b = -10; b < 10; b++) h = mix(h, both_within(a, b) + 2 * one_without(a, b) + 4 * unlike_ranges(a, b) + 16 * signs(a, b));
+  h = mix(mix(h, wraps(2147483647.5)), wraps(-2147483648.5));
+  return mix(h, both_within(INT32_MIN, 4) + 2 * both_within(0, INT32_MAX) + 4 * both_within(INT32_MAX, INT32_MIN));
+}
+
+union pixel { struct { unsigned char r, g, b, a; } it; uint32_t all; };
+APART static uint32_t keeps_some_bytes(const unsigned char *in, int n, unsigned char *out) {
+  union pixel now = { { 1, 2, 3, 4 } }, before;
+  for (int i = 0; i < n; i++) {
+    before = now;
+    now.it.r = in[i], now.it.g += in[i];
+    if (in[i] & 1) now.it.b = i, out[0]++; else if (in[i] & 2) now.it.a ^= 16, out[1]++;
+    out[2] += now.it.r, out[3] ^= now.it.g, out[4] += now.it.b - before.it.b, out[5] += now.it.a == before.it.a;
+  }
+  return now.all;
+}
+APART static uint32_t shifts_on_one_way(uint32_t x, int how, int *count) { uint32_t y = x; if (how) y = x << 8 | 5, ++*count; return (y >> 8 & 255) + (y & 255) * 1000; }
+APART static uint32_t masks_on_one_way(uint32_t x, int how, int *count) { uint32_t y = x; if (how) y = x & ~0xf00, ++*count; return (y >> 8 & 255) + (y & 255) * 1000; }
+static union { unsigned char bytes[16]; uint32_t words[4]; } marks;
+APART static void changes_in_copied_blocks(signed char at) {
+  for (int i = 0; i < 5; i++) { marks.words[at & 3] = 1; if (at) continue; at = 0, marks.bytes[0] = 0; }
+}
+#define TWO_WAYS_IN(n) if (zero & 1) goto b##n; a##n: x += 3; zero = 0; b##n: x ^= 5; if (zero & 64) goto a##n;
+#define TEN(m, n) m(n##0) m(n##1) m(n##2) m(n##3) m(n##4) m(n##5) m(n##6) m(n##7) m(n##8) m(n##9)
+#define TEN_TIMES(n) TEN(TWO_WAYS_IN, n)
+APART static unsigned goes_round_where_nothing_leads(unsigned x, unsigned y) {
+  int first = 0, second = 0;
+  if (first) goto one;
+  if (second) goto two;
+  goto rest;
+one:
+  zero = y & 255, y |= 0x100, y ^= 0x1400;
+  if (zero & 8) goto rest;
+two:
+  zero = (y & 255) + 1, y |= 0x100, y ^= 0x1400;
+  if (zero & 16) goto one;
+rest:
+  TEN_TIMES(1) TEN_TIMES(2) TEN_TIMES(3) TEN_TIMES(4) TEN_TIMES(5) TEN_TIMES(6) TEN_TIMES(7) TEN_TIMES(8) TEN_TIMES(9) TEN_TIMES(10) TEN_TIMES(11) TEN_TIMES(12)
+  return x + y;
+}
+static uint64_t bytes(void) {
+  unsigned char in[40], out[6] = { 0 };
+  int count = 0;
+  for (int i = 0; i < 40; i++) in[i] = i * i * 7 + (i >> 2);
+  uint64_t h = keeps_some_bytes(in, zero + 40, out);
+  for (int i = 0; i < 6; i++) h = mix(mix(mix(h, out[i]), shifts_on_one_way(h, i & 1, &count)), masks_on_one_way(h, i & 1, &count));
+  changes_in_copied_blocks(zero + 1);
+  return mix(mix(mix(h, marks.words[0] + 2 * marks.words[1]), count), goes_round_where_nothing_leads(h, count));
+}
+
 APART static void runs_on(int *a, const int *b, int rows, int n) {
   for (int r = 0; r < rows; r++)
     for (int i = 1; i < n; i++) a[i] = a[i - 1] * 3 + b[i + r];
@@ -142,7 +214,7 @@ static uint64_t turns(void) {
 
 int main(void) {
   for (int turn = 0; turn < 30; turn++) {
-    unsigned long long results[] = { pairs(), tests(), numbers(), turns() };
-    if (turn % 29 == 0) printf("%llx %llx %llx %llx\n", results[0], results[1], results[2], results[3]);
+    unsigned long long results[] = { pairs(), tests(), numbers(), by_hand(), bytes(), turns() };
+    if (turn % 29 == 0) printf("%llx %llx %llx %llx %llx %llx\n", results[0], results[1], results[2], results[3], results[4], results[5]);
   }
 }

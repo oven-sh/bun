@@ -284,6 +284,75 @@ impl Plan<'_> {
             .then_some(())
             .or_else(|| no())
     }
+    /// The group, and the number in it.
+    pub(super) fn place_in_group(&self, f: &Func, v: V) -> Option<(u32, i64)> {
+        let it = self.accesses.iter().find(|it| it.v == v)?;
+        let Manner::InGroup(group) = it.manner else {
+            return None;
+        };
+        let offset = |address: V| f.base_and_offset(address).1;
+        let distance = offset(it.at.start) - offset(self.groups[group as usize].at.start);
+        (distance % it.size == 0).then_some((group, distance / it.size))
+    }
+    /// One is made of the first members of groups like the other of those with this number.
+    fn is_made_like(
+        &self,
+        f: &Func,
+        [first, other]: [V; 2],
+        number: i64,
+        patience: &mut u32,
+    ) -> bool {
+        let (d, e) = (f.at(first), f.at(other));
+        let looked_up = |v: V| Some(self.looked_up.iter().find(|it| it.0 == v)?.1);
+        *patience = patience.saturating_sub(1);
+        if !self.varies(f, first) {
+            return first == other;
+        } else if (d.op, d.ty, d.x, d.fl) != (e.op, e.ty, e.x, e.fl)
+            || f.known[first] != f.known[other]
+            || *patience == 0
+            || d.op == INSN
+        {
+            return false;
+        } else if let [Some(a), Some(b)] = [first, other].map(looked_up) {
+            return self.is_made_like(f, [a, b], number, patience);
+        } else if !d.floats() {
+            let places = [first, other].map(|it| self.place_in_group(f, it));
+            return matches!(places, [Some((a, 0)), Some((b, at))] if a == b && at == number);
+        }
+        let mut pairs = f.operands(first).zip(f.operands(other));
+        pairs.all(|(a, b)| self.is_made_like(f, [a, b], number, patience))
+            || (matches!(d.op, ADD | MUL | AND | OR | XOR)
+                && self.is_made_like(f, [d.a, e.b], number, patience)
+                && self.is_made_like(f, [d.b, e.a], number, patience))
+    }
+    pub(super) fn are_members_alike(&self, f: &Func) -> bool {
+        let count = |it: &Group| it.bytes as i64 / self.accesses[it.members[0] as usize].size;
+        let is_row = |it: &Group| {
+            let members = it.members.iter().map(|&it| &self.accesses[it as usize]);
+            let (first, mut patience) = (&self.accesses[it.members[0] as usize], 400);
+            (it.at.step, it.at.step % first.size) == (it.bytes as i64, 0)
+                && count(it) == count(&self.groups[0])
+                && members.zip(0..).all(|(member, number)| {
+                    let values = [first.value, member.value];
+                    member.size == first.size
+                        && (!first.is_store()
+                            || self.is_made_like(f, values, number, &mut patience))
+                })
+        };
+        let is_meant = |it: &Access| match it.manner {
+            Manner::InGroup(_) => it.holds == 0,
+            Manner::LookedUp => !it.is_store(),
+            manner => manner == Manner::Stays,
+        };
+        !self.reads_ahead
+            && !self.groups.is_empty()
+            && self
+                .carried
+                .iter()
+                .all(|it| matches!(it.kind, Kind::Counter(_)))
+            && self.accesses.iter().all(is_meant)
+            && self.groups.iter().all(is_row)
+    }
     /// What a phi is going to get has to be read ahead of the stores for which the next turn needs it.
     pub(super) fn read_in_time_for_phis(&mut self, f: &Func) -> Option<()> {
         let formers: Vec<usize> = (0..self.carried.len())
@@ -367,7 +436,8 @@ impl Plan<'_> {
     }
     /// The least number of turns by which the first may not be ahead of the second.
     fn least_lead(&self, [first, second]: [&Access; 2]) -> i64 {
-        (first.order() < second.order()) as i64
+        let pairs = [[first.v, second.v], [second.v, first.v]];
+        (first.order() < second.order() && !pairs.iter().any(|it| self.apart.contains(it))) as i64
     }
     /// As far as is known by now.
     pub(super) fn most_turns_at_once(&self, f: &mut Func) -> u32 {
@@ -389,7 +459,7 @@ impl Plan<'_> {
         most
     }
     pub(super) fn check_distances(&mut self, f: &mut Func, lanes: u32) -> Option<()> {
-        const MOST_CHECKS: usize = 10;
+        const MOST_CHECKS: usize = 24;
         let (mut near, mut anywhere) = (Vec::<Forbidden>::new(), Vec::new());
         for pair @ [first, second] in self.pairs_that_may_overlap(f) {
             let [(from, offset), (to, other)] = pair.map(|it| f.base_and_offset(it.at.start));

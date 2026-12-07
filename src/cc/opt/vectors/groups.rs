@@ -432,6 +432,42 @@ impl Stage<'_, '_> {
         grown(self, parts)
     }
 
+    /// If the phi with this number has that value.
+    fn scalar_with(
+        &mut self,
+        v: V,
+        lane: u32,
+        (number, so_far): (usize, V),
+        patience: &mut u32,
+    ) -> Option<V> {
+        let (f, mut d) = (&*self.m.f, *self.m.f.at(v));
+        *patience = patience.checked_sub(1)?;
+        if v == self.plan.carried[number].phi {
+            return Some(so_far);
+        } else if self.plan.phis_in(f, v) >> number & 1 == 0 {
+            return self.scalar(v, lane, (d.op == LOAD) as u32);
+        } else if !d.floats() || matches!(d.op, INSN | LOAD) || self.plan.divisions.contains(&v) {
+            return None;
+        }
+        for it in [&mut d.a, &mut d.b, &mut d.c]
+            .into_iter()
+            .take(f.at(v).arity() as usize)
+        {
+            *it = self.scalar_with(*it, lane, (number, so_far), patience)?;
+        }
+        self.m.cost += 1;
+        Some(self.m.f.remake(d))
+    }
+    pub(super) fn go_through_lanes(&mut self, number: usize, first: V) -> Option<V> {
+        let (phi, next) = (self.phi(first), self.plan.carried[number].next);
+        let mut lanes: Vec<u32> = (0..self.lanes).collect();
+        lanes.sort_by_key(|&it| self.turn_of(it));
+        let last = (lanes.into_iter()).try_fold(phi, |so_far, lane| {
+            self.scalar_with(next, lane, (number, so_far), &mut 24)
+        })?;
+        self.m.f.set_incoming(phi, 1, last);
+        Some(last)
+    }
     /// The value in a single lane.
     fn scalar(&mut self, v: V, lane: u32, depth: u32) -> Option<V> {
         let d = *self.m.f.at(v);
@@ -450,6 +486,10 @@ impl Stage<'_, '_> {
             && (depth != 0 || access.is_some_and(|it| it.manner != Manner::InARow))
         {
             let a = match access {
+                Some(it) if let Some(row) = self.row_for_member(v) => {
+                    let first = self.address(row);
+                    self.m.f.plus(first, lane as i64 * it.size)
+                }
                 Some(it) if it.manner != Manner::LookedUp => {
                     let first = self.address(it.at);
                     self.m.f.plus(first, self.turn_of(lane) * it.at.step)

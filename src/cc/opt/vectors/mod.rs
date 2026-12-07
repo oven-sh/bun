@@ -57,6 +57,9 @@ fn is_moderate(number: i64) -> bool {
     number.unsigned_abs() >> 40 == 0
 }
 
+/// What it takes to check, to set up and to choose among the new loops.
+const STEPS_TO_GET_GOING: u32 = 32;
+
 /// The registers over which the lanes are spread.
 type Parts = Vec<V>;
 
@@ -188,6 +191,8 @@ enum Kind {
     Total(Total),
     /// A value of the turn before.
     Former,
+    /// It goes through the lanes one after the other.
+    InOrder,
 }
 
 /// From one turn to the next.
@@ -247,12 +252,16 @@ struct Plan<'a> {
     /// Loads that go ahead of the loop, and those among them that have had a store ahead of them.
     hoisted: Vec<V>,
     late: Vec<V>,
+    /// A load has been taken to find what it only finds if the checks are passed.
+    relies_on_checks: bool,
     /// What does not change after all, and its value.
     same: Vec<(V, V)>,
     kept: Vec<Kept>,
     /// They float, though they may trap.
     divisions: Vec<V>,
     accesses: Vec<Access>,
+    /// Stores of which the second is taken to leave alone what the first has written in the same turn.
+    apart: Vec<[V; 2]>,
     groups: Vec<Group>,
     /// Loads and their addresses.
     looked_up: Vec<(V, V)>,
@@ -279,6 +288,8 @@ struct Plan<'a> {
     cost_of_turn: u32,
     /// The last turn has the first lane.
     goes_down: bool,
+    /// The same is done to all members of groups, so that it does not matter which lanes they get.
+    has_members_alike: bool,
     /// In place of a loop.
     bundles: Vec<bundles::Bundle>,
 }
@@ -371,10 +382,12 @@ impl<'a> Plan<'a> {
             flat: Copier::default(),
             hoisted: Vec::new(),
             late: Vec::new(),
+            relies_on_checks: false,
             same: Vec::new(),
             kept: Vec::new(),
             divisions: Vec::new(),
             accesses: Vec::new(),
+            apart: Vec::new(),
             groups: Vec::new(),
             looked_up: Vec::new(),
             reads_ahead: false,
@@ -392,6 +405,7 @@ impl<'a> Plan<'a> {
             turns: 0,
             cost_of_turn: 0,
             goes_down: false,
+            has_members_alike: false,
             bundles: Vec::new(),
         }
     }
@@ -464,10 +478,13 @@ impl<'a> Plan<'a> {
         );
         let built = Stage::build(self, f, patterns, size, (from, end));
         let turns = f.constant(self.turns).filter(|&it| it <= 16);
-        let is_unrolled = turns.is_some_and(|it| it as u32 * self.cost_of_turn <= MOST_TO_UNROLL);
+        let is_short = match turns {
+            Some(turns) => turns as u32 * self.cost_of_turn <= MOST_TO_UNROLL,
+            None => f.known[self.turns].hi <= 8,
+        };
         let built = built.filter(|it| {
             it.cost * 5 <= self.cost_of_turn * size.lanes * 4
-                && !(it.has_singles && is_unrolled)
+                && !(it.has_singles && is_short)
                 && (it.kept < 8 || it.registers <= if f.is_arm64 { 32 } else { 18 })
         });
         if built.is_none() {
@@ -555,8 +572,15 @@ impl<'a> Plan<'a> {
         let bytes = if may_be_wide && !is_short { 32 } else { 16 };
         let (mut steps, mut progress, mut range) = (Vec::new(), start, [MOST_LANES, 0]);
         let registers = if f.is_arm64 { 24 } else { 12 };
+        // A few of them take as long as they take, however fast the rest is.
+        let in_order = (self.carried.iter()).filter(|it| it.kind == Kind::InOrder);
+        let in_order = in_order.count() as u32;
         for lanes in [4, 2, 1].map(|it| it * bytes / widest) {
-            if lanes > most || lanes < least || (lanes <= few && narrow.is_some()) {
+            if lanes > most
+                || lanes < least
+                || (lanes <= few && narrow.is_some())
+                || (in_order != 0 && lanes > in_order * (4 << f.is_arm64 as u32))
+            {
                 continue;
             }
             let count = f.blocks.len();
@@ -598,8 +622,15 @@ impl<'a> Plan<'a> {
             range = [lanes; 2];
             break;
         }
-        let (always, wide, mut lanes) = (f.int(I32, 1), steps.len(), few);
+        let has_room_between = few == 2 && range[1] > 4;
+        let (always, wide, mut lanes) =
+            (f.int(I32, 1), steps.len(), few << has_room_between as u32);
         let is_counted = f.constant(self.turns).is_some();
+        let pays = |it: &Self, lanes: u32| lanes * it.cost_of_turn >= STEPS_TO_GET_GOING;
+        let may_begin_lower = !is_counted
+            && !self.has_members_alike
+            && few / 2 >= least.max(4)
+            && pays(self, few / 2);
         while narrow.is_some()
             && lanes >= least
             && lanes <= most
@@ -614,17 +645,20 @@ impl<'a> Plan<'a> {
                     runs_once: !is_first,
                 };
                 let Some(built) = self.try_to_build(f, patterns, size, &progress) else {
-                    break;
+                    if lanes <= few {
+                        break;
+                    }
+                    lanes = few;
+                    continue;
                 };
-                let condition = if steps.is_empty() { always } else { has_more };
+                let always_runs = steps.is_empty() && !may_begin_lower;
+                let condition = if always_runs { always } else { has_more };
                 let step;
                 (step, progress) = self.step(f, built, [condition, always], &progress);
                 steps.push(step);
-                range = if is_first {
-                    [lanes, range[1].max(lanes)]
-                } else {
-                    range
-                };
+                if lanes >= few || (may_begin_lower && pays(self, lanes)) {
+                    range = [lanes, range[1].max(lanes)];
+                }
             }
             lanes /= 2;
         }
@@ -666,6 +700,7 @@ impl<'a> Plan<'a> {
         self.read_in_time_for_phis(f)?;
         let directions = self.accesses.iter().map(|it| it.at.step.signum());
         self.goes_down = directions.sum::<i64>() < 0;
+        self.has_members_alike = self.are_members_alike(f);
         let (outside, mut patience) = (self.users_outside(f, users), 200);
         let stays = |it: &&Access| it.is_store() && it.manner == Manner::Stays;
         let needed = outside.iter().flat_map(|&it| f.operands(it));
@@ -680,7 +715,12 @@ impl<'a> Plan<'a> {
         let results = Stage::results(self, f, patterns, &progress)?;
         self.check_distances(f, most)?;
         self.check_ranges(f)?;
-        let least = f.int(I64, least as i64);
+        let paying = match f.constant(self.turns) {
+            Some(_) => 0,
+            None => (STEPS_TO_GET_GOING + self.conditions.len().saturating_sub(1) as u32 * 4)
+                .div_ceil(self.cost_of_turn.max(1)),
+        };
+        let least = f.int(I64, least.max(paying) as i64);
         let are_enough = f.cmp(C_GE, self.turns, least);
         self.conditions.insert(0, are_enough);
         if self.conditions.iter().any(|&it| f.constant(it) == Some(0)) || !may!(f, "vectors {head}")

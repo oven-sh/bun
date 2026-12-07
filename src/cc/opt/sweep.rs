@@ -700,6 +700,7 @@ pub(super) fn sweep(
         has_other_preds[b as usize] = core::mem::replace(&mut block.preds_seen, count) != count;
         *f.block_mut(b) = block;
     }
+    f.is_being_swept = true;
     let mut facts = Facts::default();
     facts.is_late = is_late;
     let mut it = Sweep {
@@ -734,6 +735,7 @@ pub(super) fn sweep(
         it.above.push((b, 0, context));
         it.block(b);
     }
+    it.f.is_being_swept = false;
     it.f.end_epoch();
     (it.has_changed, it.shortcuts)
 }

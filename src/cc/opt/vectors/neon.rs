@@ -278,6 +278,37 @@ impl Joiner<'_> {
         (self.m.bytes_of_constant(it.v)).is_some_and(|it| it[..count] == [byte; 16][..count])
             && count != 0
     }
+    /// Of the power of two that is in all lanes that count.
+    fn exponent_in(&mut self, it: Field) -> Option<i64> {
+        let (bytes, size) = (self.m.bytes_of_constant(it.v)?, it.size as usize);
+        let bytes = &bytes[it.lane().unwrap_or(0) as usize * size..];
+        let (first, count) = (&bytes[..size], it.bytes().max(it.size) as usize);
+        let bits = (first.iter().rev()).fold(0, |all, &it| all << 8 | it as u64);
+        let (of_fraction, bias) = match size {
+            4 => (23, 127),
+            8 => (52, 1023),
+            _ => return None,
+        };
+        let exponent = (bits >> of_fraction) as i64 - bias;
+        (bits.trailing_zeros() >= of_fraction
+            && exponent.abs() <= 64
+            && bytes[..count].chunks(size).all(|it| it == first))
+        .then_some(exponent)
+    }
+    /// A conversion takes the lowest bits of the integer for a fraction.
+    fn with_fraction(&mut self, it: &Line) -> Option<Line> {
+        if !it.is(&["fmul"]) {
+            let product = (self.own_line(it.from[0])).filter(|line| line.is(&["fmul"]))?;
+            let bits = self
+                .exponent_in(product.from[1])
+                .filter(|_| it.number.is_none())?;
+            return (product.to == it.to && bits > 0)
+                .then(|| Line::new(&it.name, it.to, &[product.from[0]]).with(bits));
+        }
+        let bits = -self.exponent_in(it.from[1])?;
+        let line = (self.own_line(it.from[0])).filter(|line| line.is(&["scvtf", "ucvtf"]))?;
+        (line.to == it.to && line.number.is_none() && bits > 0).then(|| line.with(bits))
+    }
     /// From where a single lane has been taken.
     fn source_of(&self, it: Field) -> Field {
         let f = &*self.m.f;
@@ -336,12 +367,48 @@ impl Joiner<'_> {
     fn lane(&mut self, of: V, mt: u8, number: u32) -> V {
         (&mut self.m as &mut dyn Registers).lane(of, mt, number)
     }
-    /// The bits of an integer, if they lie in a register for vectors.
+    /// The bits of an integer, if they lie in a register for vectors, or come from one.
     fn real_for(&mut self, v: V) -> Option<V> {
-        let ty = self.m.f.ty(v);
-        let (size, part) = (size_of(ty), General);
-        let source = self.source_of(Field { v, size, part });
-        Some(self.lane(source.v, ty + 2, source.lane()?))
+        let d = *self.m.f.at(v);
+        let size = size_of(d.ty);
+        if !matches!(d.op, F2I | F2U) {
+            let source = self.source_of(Field {
+                v,
+                size,
+                part: General,
+            });
+            return Some(self.lane(source.v, d.ty + 2, source.lane()?));
+        } else if !d.floats() || d.x & !ROUNDING != 0 || self.m.f.ty(d.a) != d.ty + 2 {
+            return None;
+        }
+        let (to, sign) = (
+            Field {
+                v: 0,
+                size,
+                part: First,
+            },
+            if d.op == F2I { 's' } else { 'u' },
+        );
+        let name = format!("fcvt{}{sign}", b"zmp   na"[d.x as usize] as char);
+        let scaled = self.scaled_conversion(&d, to);
+        (scaled.and_then(|it| self.make(d.ty + 2, &it)))
+            .or_else(|| self.make(d.ty + 2, &Line::new(&name, to, &[to.of(d.a)])))
+    }
+    /// To an integer, of a product with a power of two.
+    fn scaled_conversion(&mut self, d: &Inst, to: Field) -> Option<Line> {
+        let (f, x) = (&*self.m.f, *self.m.f.at(d.a));
+        if x.op != MUL || !x.floats() || x.ty > F64 || f.uses[d.a] != 1 || d.x & ROUNDING != 0 {
+            return None;
+        }
+        let real = Field {
+            v: x.b,
+            size: size_of(x.ty),
+            part: First,
+        };
+        let exponent = self.exponent_in(real).filter(|&it| it > 0)?;
+        let is_signed = d.op == F2I && d.x & FOR_32_BITS == 0;
+        let name = if is_signed { "fcvtzs" } else { "fcvtzu" };
+        Some(Line::new(name, to, &[real.of(x.a)]).with(exponent))
     }
 
     /// `dup`, and `mov` to a lane.
@@ -646,6 +713,7 @@ impl Joiner<'_> {
             ("sub", 2) => (self.of_narrow_lanes(&it, "subl")).or_else(|| self.accumulated(&it, v)),
             ("mul", 2) if it.from[1].bytes() != 0 => self.of_narrow_lanes(&it, "mull"),
             ("fadd", 2) => self.in_pairs(&it),
+            ("fmul", 2) | ("fcvtzs" | "fcvtzu", 1) => self.with_fraction(&it),
             ("orr", 2) => self.spliced(&it).or_else(|| self.with_inverse(&it)),
             ("eor", 2) => self.spliced(&it),
             ("and", 2) => self.with_inverse(&it),
@@ -673,7 +741,34 @@ impl Joiner<'_> {
         let (size, part) = (size_of(d.ty), First);
         let to = Field { v: 0, size, part };
         let is_real = matches!(d.ty, F32 | F64);
+        let first = d.a * (d.arity() != 0) as u32;
+        let x = *self.m.f.at(first);
+        let is_own = x.floats() && self.m.f.uses[first] == 1 && self.m.f.find(first) == first;
+        let general = |v: V, size: u32| Field {
+            v,
+            size,
+            part: General,
+        };
         let line = match d.op {
+            MUL if is_real
+                && is_own
+                && matches!(x.op, I2F | U2F)
+                && let Some(exponent @ ..0) = self.exponent_in(to.of(d.b)) =>
+            {
+                let name = if x.op == I2F { "scvtf" } else { "ucvtf" };
+                let from = general(x.a, size_of(self.m.f.ty(x.a)));
+                Line::new(name, to, &[from]).with(-exponent)
+            }
+            MUL if is_real
+                && is_own
+                && let Some(line) = self.line(first).filter(|it| it.is(&["scvtf", "ucvtf"]))
+                && (line.to, line.number) == (to, None)
+                && let Some(exponent @ ..0) = self.exponent_in(to.of(d.b)) =>
+            {
+                line.with(-exponent)
+            }
+            F2I if d.x & FOR_32_BITS != 0 => self.scaled_conversion(&d, general(0, 4))?,
+            F2I | F2U => self.scaled_conversion(&d, general(0, size))?,
             MUL if is_real => [(d.a, d.b), (d.b, d.a)].into_iter().find_map(|(a, b)| {
                 let source = self.source_of(to.of(b));
                 matches!(source.part, One(1..)).then(|| Line::new("fmul", to, &[to.of(a), source]))
@@ -724,19 +819,7 @@ impl Joiner<'_> {
         if !is_plain || d.x != f.ty(d.b) || d.x > I64 || f.uses[d.b] != 1 {
             return None;
         }
-        let value = *f.at(d.b);
-        if !matches!(value.op, F2I | F2U) {
-            return self.real_for(d.b);
-        } else if !value.floats() || value.x & !ROUNDING != 0 || f.ty(value.a) != d.x + 2 {
-            return None;
-        }
-        let (size, part) = (size_of(d.x), First);
-        let (to, sign) = (
-            Field { v: 0, size, part },
-            if value.op == F2I { 's' } else { 'u' },
-        );
-        let name = format!("fcvt{}{sign}", b"zmp   na"[value.x as usize] as char);
-        self.make(d.x + 2, &Line::new(&name, to, &[to.of(value.a)]))
+        self.real_for(d.b)
     }
 }
 

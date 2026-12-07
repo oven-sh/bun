@@ -161,8 +161,8 @@ impl<'a, 'b> Stage<'a, 'b> {
         step.min(0) * (self.lanes as i64 - 1)
     }
     /// Those of the pieces, each of so many bytes, and whether their lanes are in reverse order.
-    fn addresses(&mut self, at: Affine, bytes: u32) -> (Vec<V>, bool) {
-        let (first, all) = (self.address(at), at.step.abs() * self.lanes as i64);
+    fn addresses(&mut self, at: Affine, in_lane: u32, bytes: u32) -> (Vec<V>, bool) {
+        let (first, all) = (self.address(at), (in_lane * self.lanes) as i64);
         let (is_reversed, lowest) = (
             (at.step < 0) != self.plan.goes_down,
             self.to_lowest(at.step),
@@ -182,6 +182,17 @@ impl<'a, 'b> Stage<'a, 'b> {
             is_reversed,
         )
     }
+    /// Its share of what the turns that are taken together have of its group.
+    pub(super) fn row_for_member(&mut self, v: V) -> Option<Affine> {
+        let place = self.plan.place_in_group(self.m.f, v);
+        let (group, number) = place.filter(|_| self.plan.has_members_alike)?;
+        let (at, size) = (
+            self.plan.groups[group as usize].at,
+            size_of(self.m.f.at(v).x),
+        );
+        let start = (self.m.f).plus(at.start, number * (self.lanes * size) as i64);
+        Some(Affine { start, ..at })
+    }
     pub(super) fn type_in_memory(bytes: u32) -> u8 {
         [U8, U16, F32, F64, V128, V256][bytes.ilog2() as usize]
     }
@@ -196,6 +207,7 @@ impl<'a, 'b> Stage<'a, 'b> {
             self.plan.accesses.iter().find(|it| it.v == v).copied(),
         );
         let in_a_row = match access {
+            Some(it) if let Some(row) = self.row_for_member(v) => Some((row, it.place)),
             Some(
                 it @ Access {
                     manner: Manner::InGroup(group),
@@ -214,7 +226,7 @@ impl<'a, 'b> Stage<'a, 'b> {
             return self.extended(parts, own, size, is_unsigned);
         };
         let bytes = self.bytes_in_part(size) / size * own;
-        let (addresses, is_reversed) = self.addresses(at, bytes);
+        let (addresses, is_reversed) = self.addresses(at, own, bytes);
         let part = |address: V| {
             let mt = Self::type_in_memory(bytes);
             let part = self.pin(
@@ -259,7 +271,7 @@ impl<'a, 'b> Stage<'a, 'b> {
     }
     fn store(&mut self, number: usize) -> Option<()> {
         let it @ Access {
-            at,
+            mut at,
             value,
             holds,
             place,
@@ -269,6 +281,7 @@ impl<'a, 'b> Stage<'a, 'b> {
         match manner {
             Manner::Stays | Manner::Merged => return Some(()),
             Manner::OneByOne | Manner::LookedUp => return self.write_one_by_one(it),
+            _ if let Some(row) = self.row_for_member(it.v) => at = row,
             Manner::InGroup(group)
                 if self.plan.groups[group as usize].members[0] == number as u32 =>
             {
@@ -284,7 +297,7 @@ impl<'a, 'b> Stage<'a, 'b> {
         } else {
             self.mask(holds, size)?
         };
-        let (addresses, is_reversed) = self.addresses(at, bytes);
+        let (addresses, is_reversed) = self.addresses(at, size, bytes);
         let has_instruction =
             size >= 4 && bytes >= 16 && !self.is_arm64() && self.m.features & AVX != 0;
         let mut some = InSomeLanes {
@@ -574,7 +587,7 @@ impl<'a, 'b> Stage<'a, 'b> {
                     let more = s.total(&total, progress.values[i])?;
                     total.of(s.m.f, it.first, more)
                 }
-                Kind::Former => progress.values[i],
+                Kind::Former | Kind::InOrder => progress.values[i],
             })
         };
         (0..progress.values.len()).map(result).collect()
@@ -590,7 +603,7 @@ impl<'a, 'b> Stage<'a, 'b> {
         let first = |i: usize| match s.plan.carried[i].kind {
             Kind::Counter(_) => 0,
             Kind::Total(it) => s.filled_with(s.neutral(&it), it.element.size)[0],
-            Kind::Former => s.plan.carried[i].first,
+            Kind::Former | Kind::InOrder => s.plan.carried[i].first,
         };
         let values = (0..count).map(first).collect();
         Progress {
@@ -633,6 +646,7 @@ impl<'a, 'b> Stage<'a, 'b> {
                 Kind::Counter(_) => {}
                 Kind::Total(it) => *value = s.add_up(&it, *value)?,
                 Kind::Former => *value = s.last_value(s.plan.carried[i].next)?,
+                Kind::InOrder => *value = s.go_through_lanes(i, *value)?,
             }
         }
         let (f, has_avx2) = (&mut *s.m.f, s.m.takes_avx2 != 0);

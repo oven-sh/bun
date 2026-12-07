@@ -25,6 +25,7 @@ impl Func {
         };
         own + self
             .operands(v)
+            .skip(self.as_extreme(v).is_some() as usize)
             .map(|it| self.cost_of_computing(it, at_hand, depth - 1))
             .sum::<u32>()
     }

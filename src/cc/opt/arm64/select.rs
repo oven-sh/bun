@@ -423,8 +423,8 @@ fn flags_for(cc: u8) -> u32 {
 fn length_of_chain(s: &S<'_>, c: V, is_first: bool, most: usize) -> Option<usize> {
     let d = s.f.at(c);
     match d.op {
+        CMP if d.floats() => Some(1),
         _ if !d.floats() || !(is_first || s.f.uses[c] == 1) => None,
-        CMP => Some(1),
         AND | OR if d.ty == I32 && most > 1 => {
             let (a, b) = (
                 length_of_chain(s, d.a, false, most - 1)?,
@@ -501,7 +501,7 @@ fn jump_on_register(s: &S<'_>, c: V) -> Option<Word> {
         _ => Some(word(wide(f.ty(v)) | CBZ | (is_set as u32) << 24, v, 0)),
     }
 }
-/// A condition that is used for its value, and for nothing else.
+/// A condition that is used for its value.
 fn as_truth(s: &S<'_>, v: V) -> Option<Test> {
     let c = if s.f.at(v).op == ZEXT && is_only(s, v) {
         s.f.at(v).a

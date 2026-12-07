@@ -2,6 +2,7 @@
 use super::func::*;
 use super::known::*;
 use crate::expr::fold_cmp;
+use crate::features::SSE4_1;
 use crate::ir::*;
 
 pub(super) fn fold_integers(op: u8, ty: u8, a: i64, b: i64) -> Option<i64> {
@@ -178,9 +179,62 @@ impl Func {
         (self.ty(left) == ty).then_some(left)
     }
 
+    /// Of the bits that are wanted: a value that has them, and by how much it has to be shifted to the left.
+    fn source_of_bits(&self, v: V, wanted: u64, depth: u32) -> (V, i32) {
+        let (v, d) = (self.find(v), self.at(self.find(v)));
+        let Some(depth) = depth.checked_sub(1) else {
+            return (v, 0);
+        };
+        let has_none = |v: V, of: u64| of & !self.known[v].zeros == 0;
+        let (of, wanted, by) = match (d.op, self.constant(d.b * (d.arity() == 2) as u32)) {
+            (PHI, _) if d.x != HEADS_LOOP && self.block(self.block_of[v]).preds.len() <= 3 => {
+                let mut all = (self.operands_of_phi(v).iter())
+                    .map(|&it| (it != 0).then(|| self.source_of_bits(it, wanted, depth * 2 / 3)));
+                let first = all
+                    .next()
+                    .flatten()
+                    .filter(|&it| all.all(|other| other == Some(it)));
+                return first.unwrap_or((v, 0));
+            }
+            _ if !d.floats() => return (v, 0),
+            (OR | XOR, _) if has_none(d.b, wanted) => (d.a, wanted, 0),
+            (OR | XOR, _) if has_none(d.a, wanted) => (d.b, wanted, 0),
+            (AND, Some(c)) if wanted & !(c as u64) == 0 => (d.a, wanted, 0),
+            (TRUNC, _) => (d.a, wanted, 0),
+            (ZEXT | SEXT, _) if wanted >> 32 == 0 => (d.a, wanted, 0),
+            (EXT, _) if wanted >> (MT_SIZE[d.x as usize] * 8) == 0 => (d.a, wanted, 0),
+            (SHL, Some(by @ 0..64)) if wanted.trailing_zeros() as i64 >= by => {
+                (d.a, wanted >> by, by as i32)
+            }
+            (SHR | SAR, Some(by @ 0..64))
+                if (wanted.leading_zeros() + bits_of(d.ty)) as i64 >= 64 + by =>
+            {
+                (d.a, wanted << by, -by as i32)
+            }
+            _ => return (v, 0),
+        };
+        let (source, more) = self.source_of_bits(of, wanted, depth);
+        (source, by + more)
+    }
     /// A value that has the same bits where `wanted` has any.
     pub(super) fn narrowed(&mut self, v: V, wanted: u64, depth: u32) -> V {
         let d = *self.at(v);
+        let looks_back = d.op == PHI || (d.op == SHR && self.at(d.a).op == PHI);
+        if looks_back && d.ty <= I64 && wanted & mask_of(d.ty) != 0 && self.is_being_swept {
+            let (source, by) = self.source_of_bits(v, wanted & mask_of(d.ty), 20);
+            if source != v && (by == 0 || d.op == PHI) {
+                let wide = if d.ty == I64 {
+                    self.widened(ZEXT, source)
+                } else {
+                    source
+                };
+                let wide = self.shift(if by < 0 { SHR } else { SHL }, wide, by.unsigned_abs());
+                return match self.ty(wide) == d.ty {
+                    true => wide,
+                    false => self.un(TRUNC, I32, 0, wide),
+                };
+            }
+        }
         if !d.floats() || d.ty > I64 {
             return v;
         }
@@ -540,8 +594,42 @@ impl Func {
             .unwrap_or((v, 1))
     }
 
+    /// What has been cut off is made up for, where that has gone the wrong way.
+    fn rounded_by_hand(&mut self, op: u8, fl: u8, cut: V, went_wrong: V) -> Option<V> {
+        let (d, test) = (*self.at(cut), self.at(went_wrong));
+        let test = *self.at(if test.op == ZEXT { test.a } else { went_wrong });
+        let (less, greater) = match (test.op, test.x) {
+            (CMP, C_LT) => (test.a, test.b),
+            (CMP, C_GT) => (test.b, test.a),
+            _ => return None,
+        };
+        let (number, back) = if op == SUB {
+            (less, greater)
+        } else {
+            (greater, less)
+        };
+        let back = self.at(back);
+        let is_it = d.x == 0
+            && [&d, &test, back].iter().all(|it| it.floats())
+            && (number, back.op, back.a) == (d.a, I2F, cut)
+            && back.ty <= F64
+            && (fl & EXACT != 0 || (self.ty(number), d.ty) != (F64, I32))
+            && (self.is_arm64 || self.features & SSE4_1 != 0);
+        is_it.then(|| {
+            let how = if op == SUB { DOWN } else { UP };
+            let rounded = self.intern(Inst::new(ROUND, self.ty(number), how, number, 0, 0));
+            self.un(F2I, d.ty, 0, rounded)
+        })
+    }
+
     fn bin_of_values(&mut self, op: u8, ty: u8, fl: u8, a: V, b: V) -> Option<V> {
         let (x, y) = (*self.at(a), *self.at(b));
+        if matches!(op, ADD | SUB)
+            && x.op == F2I
+            && let Some(v) = self.rounded_by_hand(op, fl, a, b)
+        {
+            return Some(v);
+        }
         let may_reorder = ty == I64 || fl & EXACT == 0;
         let other = |d: &Inst, v: V| match v {
             _ if d.a == v => Some(d.b),
@@ -904,6 +992,36 @@ impl Func {
                 let (v, k) = (self.with_constant(OR, v, (p ^ r) as i64), (p | r) as i64);
                 let k = self.int(ty, k);
                 return Some(self.cmp(tested ^ 1, v, k));
+            }
+        }
+        if let (Some((v, p, q)), Some((w, r, s))) = (self.as_range(a), self.as_range(b)) {
+            let [(p, last), (r, also_last)] = [(p, q), (r, s)].map(|(first, last)| match op {
+                AND => (first, last.wrapping_sub(first) & mask_of(ty)),
+                _ => (
+                    last.wrapping_add(1) & mask_of(ty),
+                    first.wrapping_sub(last).wrapping_sub(2) & mask_of(ty),
+                ),
+            });
+            let first = if p == r && p == !last & mask_of(ty) {
+                p
+            } else {
+                0
+            };
+            let takes_more = (p != first && x.a == v) || (r != first && y.a == w);
+            if last == also_last
+                && last != 0
+                && last & last.wrapping_add(1) == 0
+                && v != w
+                && !takes_more
+            {
+                let [v, w] =
+                    [(v, p), (w, r)].map(|it| self.plus(it.0, first.wrapping_sub(it.1) as i64));
+                let both = self.bin(if first == 0 { OR } else { AND }, ty, v, w);
+                let are_within = self.is_within(both, first, first + last);
+                return Some(match op {
+                    AND => are_within,
+                    _ => self.negated(are_within),
+                });
             }
         }
         let is_zero = |f: &Func, v: V| f.constant(v) == Some(0);
@@ -1500,10 +1618,11 @@ impl Func {
             _ => (p == q).then(|| m.wrapping_sub(n)),
         };
         let are_constant = x.op == CONST && y.op == CONST;
+        let exact = x.fl & (EXACT * (x.op == ADD && x.a == no) as u8);
         match step.map(|it| wrap(ty, it)) {
             Some(1) => {
                 let c = wide(self, c);
-                return self.bin(ADD, ty, no, c);
+                return self.bin_with(ADD, ty, exact, no, c);
             }
             Some(-1) if are_constant && y.imm() != 0 => {
                 let c = self.negated(c);
@@ -1512,7 +1631,7 @@ impl Func {
             }
             Some(-1) => {
                 let c = wide(self, c);
-                return self.bin(SUB, ty, no, c);
+                return self.bin_with(SUB, ty, exact, no, c);
             }
             Some(step) if step > 0 && step & (step - 1) == 0 && are_constant && y.imm() == 0 => {
                 let c = wide(self, c);

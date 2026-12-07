@@ -62,6 +62,16 @@ NOINLINE static void change_kept(void) { *remembered += 3, *pool += 5; }
 NOINLINE static u32 *fresh(int n) { return n > 1000 ? NULL : malloc(n * 4); }
 NOINLINE static u32 *lent(int n) { u32 *p = fresh(n); remember(p); return p; }
 NOINLINE static u32 *shared(int n) { return n < 1000 ? pool : fresh(n); }
+static u64 bits_of(f64 x) { u64 u; memcpy(&u, &x, 8); return u; }
+NOINLINE static void of_many(u8 *p, u8 *q, u8 *r, u8 *s, const u8 *t, const u8 *u, const u8 *v, const u8 *w, int n) {
+  for (int i = 0; i < n; i++) p[i] = t[i] + u[i], q[i] = u[i] ^ v[i], r[i] = v[i] - w[i], s[i] = w[i] + t[i];
+}
+/* The first and the second may be the same. */
+NOINLINE static void through_row(u32 **p, u32 **q, u32 *unused, u32 *used, u32 *to, int n) { for (int i = 0; i < n; i++) p[i] = unused, q[i] = used, to[i] = *p[i] + i; }
+NOINLINE static void through_cell(u32 **p, u32 **q, u32 *unused, u32 *used, u32 *to, int n) { for (int i = 0; i < n; i++) *p = unused, q[i] = used, to[i] = **p + i; }
+NOINLINE static void through_either(u32 **p, u32 **q, u32 *used, u32 *to, int n) { for (int i = 0; i < n; i++) { u32 seen = !*p; q[i] = used, to[i] = **p + seen + i; } }
+NOINLINE static void into_row(u32 **p, u32 **q, u32 *unused, u32 *used, u32 *to, int n) { for (int i = 0; i < n; i++) p[i] = unused, q[i] = used, *p[i] += i, to[i] = i; }
+static u16 two_at(const u8 *p) { u16 it; memcpy(&it, p, 2); return it; }
 #define TIMES_4(x) x x x x
 #define TIMES_24(x) TIMES_4(x x x x x x)
 #define EACH for (int i = 0; i < n; i++)
@@ -276,7 +286,46 @@ NOINLINE static u32 *shared(int n) { return n < 1000 ? pool : fresh(n); }
   X(sums_of_sums, u8, u8, u8, 0, u64 s = 1, t = 0; for (; n >= 16; n -= 16, a += 16) { SIXTEEN(SUM_OF_SUMS) } return s << 32 ^ t;) \
   ROW(rounds, u64, 16, SIXTEEN(TAKE_SUM) for (int i = 0; i < k % 3; i++) { QUARTER(0, 4, 8, 12) QUARTER(1, 5, 9, 13) QUARTER(2, 6, 10, 14) QUARTER(3, 7, 11, 15) QUARTER(0, 5, 10, 15) QUARTER(1, 6, 11, 12) QUARTER(2, 7, 8, 13) QUARTER(3, 4, 9, 14) } SIXTEEN(PUT) return 0;) \
   ROW(vectors_across_call, u64, 32, two s = { k, n }; SIXTEEN(TWO_SUMS) s[0] = t15[1] ^ u15[0]; SIXTEEN(MIX_TWO) u64 more = with_eight(s[0] ^ s[1]) > 3; SIXTEEN(PUT_TWO) return 0;) \
-  MAP(low_half_with_sign, i32, i16, i16, (i16)(0xffff & (((i64)a[i] * b[i] * k + 16384) >> 15)) + noted(i))
+  MAP(low_half_with_sign, i32, i16, i16, (i16)(0xffff & (((i64)a[i] * b[i] * k + 16384) >> 15)) + noted(i)) \
+  X(in_order, u8, f32, f32, 0, f32 s = k; EACH s += a[i] * b[i] * .1f; return bits_of(s);) \
+  X(in_order_down, u8, f32, i16, 0, f32 s = k; for (int i = n; i--;) s -= a[i] * .1f * b[i]; return bits_of(s);) \
+  X(in_order_against, u8, f64, f32, 0, f64 s = k; EACH s += a[n - 1 - i] * .1 * b[i]; return bits_of(s);) \
+  X(in_order_twice, u8, pair, pair, 0, f32 s = 0, t = -0.f; EACH s += a[i].re * b[i].re * .1f - a[i].im, t = t / 2 + a[i].im * b[i].re * .3f; return bits_of(s) * 3 + bits_of(t);) \
+  X(in_order_if, u8, f32, f32, 0, f32 s = .1f; EACH if (a[i] * .3f > b[i] * .7f) s += a[i] * .1f; return bits_of(s);) \
+  X(in_order_limited, u8, f32, f32, 0, f32 s = .1f; EACH { f32 x = a[i] * b[i] * .1f + b[i]; s = s > 999 ? s - x : s + x; } return bits_of(s);) \
+  X(in_order_in_memory, f32, f32, f32, 1, EACH d[0] = d[0] / 2 + a[i] * .01f - b[i] * .03f; return 0;) \
+  X(in_order_and_written, f32, f32, f32, 1, f32 s = .1f; EACH { f32 x = a[i] * .1f - b[i] * .3f; s += x; d[i] = x; } return bits_of(s);) \
+  X(in_order_so_far, f32, f32, f32, 0, f32 s = .1f; EACH d[i] = s += a[i] * b[i] * .1f; return 0;) \
+  X(in_order_of_sums, u8, f32, f32, 0, f32 s = .1f, t = 0; EACH s += a[i] * b[i] * .1f, t += s * b[i]; return bits_of(t);) \
+  X(in_order_with_former, u8, f32, f32, 0, f32 s = .1f, before = k; EACH s += before * b[i] * .1f, before = a[i]; return bits_of(s);) \
+  X(alike, point, point, point, 1, EACH d[i].x = a[i].x / 2 - b[i].x / 4, d[i].y = a[i].y / 2 - b[i].y / 4, d[i].z = a[i].z / 2 - b[i].z / 4; return 0;) \
+  X(alike_in_place, rgba, rgba, rgba, 1, EACH d[i].a += a[i].a * k, d[i].g += k * a[i].g, d[i].r += a[i].r * k, d[i].b += a[i].b * k; return 0;) \
+  X(alike_wider, point, rgb, point, 0, EACH d[i].x = a[i].r * b[i].x, d[i].y = a[i].g * b[i].y, d[i].z = a[i].b * b[i].z; return 0;) \
+  X(alike_looked_up, point, rgb, point, 0, EACH d[i].x = table[a[i].r] * b[i].x + k, d[i].y = table[a[i].g] * b[i].y + k, d[i].z = table[a[i].b] * b[i].z + k; return 0;) \
+  X(alike_if, stereo, stereo, stereo, 1, EACH { stereo x = a[i], y = b[i]; d[i].l = y.l & 1 ? x.l / 3 : k; d[i].r = y.r & 1 ? x.r / 3 : k; } return 0;) \
+  X(alike_down, stereo, stereo, stereo, 1, for (int i = n; i--;) d[i].l = a[i].l ^ b[i].l, d[i].r = a[i].r ^ b[i].r; return 0;) \
+  X(alike_but_last, rgba, rgba, rgba, 1, EACH d[i].r = a[i].r | b[i].r, d[i].g = a[i].g | b[i].g, d[i].b = a[i].b | b[i].b, d[i].a = a[i].a ^ b[i].a; return 0;) \
+  X(alike_but_swapped, rgb, rgb, rgb, 0, EACH d[i].r = a[i].r + b[i].r, d[i].g = a[i].b + b[i].g, d[i].b = a[i].g + b[i].b; return 0;) \
+  X(alike_but_counted, stereo, stereo, u8, 0, EACH d[i].l = a[i].l ^ i, d[i].r = a[i].r ^ i; return 0;) \
+  X(alike_but_shared, point, point, f32, 0, EACH d[i].x = a[i].x * b[i], d[i].y = a[i].y * b[i], d[i].z = a[i].z * b[i]; return 0;) \
+  X(alike_but_fewer, stereo, rgba, rgba, 0, rgba *e = (rgba *)b; EACH { rgba x = a[i]; d[i].l = x.r, d[i].r = x.g, e[i].r = ~x.r, e[i].g = ~x.g, e[i].b = ~x.b, e[i].a = ~x.a; } return 0;) \
+  X(alike_but_summed, stereo, stereo, u8, 0, u32 s = 0; EACH d[i].l = ~a[i].l, d[i].r = ~a[i].r, s += a[i].l; return s;) \
+  X(alike_but_apart, u16, u8, u8, 0, u32 last = 0; for (int i = 0; i < n / 5; i++, a += 5) d[2 * i] = two_at(a) + 1, d[2 * i + 1] = two_at(a + 2) + 1, last = two_at(a + 3); return last;) \
+  X(read_back_pointers, u32, u8, u8, 0, static u32 *cells[300], it; volatile int once = !!n; it = k; through_row(cells, cells, NULL, &it, d, n), through_cell(cells, cells, NULL, &it, d, once), *cells = NULL, through_either(cells, cells, &it, d, n), into_row(cells, cells, NULL, &it, d, n / 2); return it;) \
+  X(read_back_partly, u32, u32, u16, 0, u32 s = 0; EACH { d[i] = a[i] * 3; memcpy((u16 *)(d + i) + 1, b + i, 2); s += d[i]; } return s;) \
+  X(read_back, i16, i16, i16, 1, EACH { d[i] = a[i] / 2 + b[i] / 2; d[i] = d[i] < k ? d[i] : k; } return 0;) \
+  X(read_back_other, u16, u16, u16, 1, u16 *e = (u16 *)b; EACH { d[i] = a[i] + 1; e[i] = d[i] * 3; d[i] ^= e[i] + a[i]; } return 0;) \
+  X(read_back_behind, u16, u16, u16, 1, u16 *e = (u16 *)b; u32 s = 0; EACH { d[i] = a[i] + 1; e[i] = k; s += d[i]; } return s;) \
+  X(read_back_more, u16, u8, u16, 0, u64 s = 0; EACH { *(u8 *)(d + i) = a[i]; s += (d[i] * 3 + b[i] * 5) / 7 ^ (d[i] | b[i]) / 9; } return s;) \
+  X(read_back_bits, u32, f32, u8, 0, EACH { f32 x = a[i] * .1f; memcpy(d + i, &x, 4); d[i] ^= b[i]; } return 0;) \
+  X(read_back_with_sign, u8, u8, u8, 0, i64 s = 0; EACH { d[i] = a[i] + b[i]; s += *(i8 *)(d + i); } return s;) \
+  X(read_back_if, u8, u8, u8, 1, u8 *e = (u8 *)b; EACH { u8 x = e[i]; if (a[i] & 1) d[i] = x; e[i] = 7; d[i] += 3; } return 0;) \
+  X(many_arrays, u8, u8, u8, 1, int m = n / 4; of_many(d, d + m, d + 2 * m, d + 3 * m, a, a + m, b + 2 * m, b + 3 * m, m); return 0;) \
+  X(channels, u8, f32, u8, 0, int c = k % 6 + 1; for (int i = 0; i + c <= n; i += c) for (int j = 0; j < c; j++) d[i + j] = (int)(fabsf(a[i + j]) / 500 * 255 + .5); return 0;) \
+  MAP(floor_by_hand, i32, f32, u8, (i32)a[i] - (a[i] < (i32)a[i])) MAP(ceil_by_hand, i64, f64, u8, (i64)a[i] + (a[i] > (i64)a[i])) \
+  MAP(to_fraction, i32, f32, f64, (i32)(a[i] * 65536) + (i32)(b[i] * 4096) + (i32)(a[i] * .25f) + (i32)(a[i] * -8)) \
+  MAP(from_fraction, f32, i32, u32, a[i] * 0x1p-31f + b[i] * 0x1p-32f + a[i] * 0x1p-33f + b[i] * -.5f) \
+  MAP(from_long_fraction, f64, i64, u64, a[i] * 0x1p-64 + b[i] * 0x1p-63 + a[i] * 0x1p-65)
 
 #define X(name, D, A, B, overlaps, ...) \
   NOINLINE static u64 name(void *to, const void *from, const void *other, int n, int k) { D *d = to; const A *a = from; const B *b = other; (void)d, (void)a, (void)b, (void)k; __VA_ARGS__ }

@@ -364,7 +364,15 @@ static volatile union { uint8_t u8[16]; long double l; } real = { .l = 1.5L };
   X(constants, uint32_t, (U32(a) ^ 0x7fff7fff) + (U32(b) & 0xffff00ff) + (U32(c) | 0x12ffff) + 0x3f800000, (a.u32[i] ^ 0x7fff7fff) + (b.u32[i] & 0xffff00ff) + (c.u32[i] | 0x12ffff) + 0x3f800000) \
   X(more_constants, uint64_t, (vld1q_u64(a.u64) ^ 0xff0000ffff00ff00) + (vld1q_u64(b.u64) ^ 0xc010000000000000) + 0x2121212121212121, (a.u64[i] ^ 0xff0000ffff00ff00) + (b.u64[i] ^ 0xc010000000000000) + 0x2121212121212121) \
   X(lane_converted, float, (float)vgetq_lane_s32(vshrq_n_s32(S32(a), 9), 2), a.i32[2] >> 9) \
-  X(narrow_lane_converted, float, (float)vgetq_lane_s16(vaddq_s16(S16(a), S16(b)), 2), (int16_t)(a.i16[2] + b.i16[2]))
+  X(narrow_lane_converted, float, (float)vgetq_lane_s16(vaddq_s16(S16(a), S16(b)), 2), (int16_t)(a.i16[2] + b.i16[2])) \
+  X(from_fraction, float, vmulq_n_f32(vcvtq_f32_u32(U32(a)), 0x1p-32f), a.u32[i] / 65536.f / 65536) \
+  X(from_too_small_a_fraction, float, vmulq_n_f32(vcvtq_f32_s32(S32(a)), 0x1p-33f), a.i32[i] / 65536.f / 131072) \
+  X(from_unlike_fractions, float, vmulq_f32(vcvtq_f32_s32(S32(a)), (float32x4_t){ .5f, .5f, .25f, .5f }), a.i32[i] / (i == 2 ? 4.f : 2.f)) \
+  X(from_fraction_in_lane, float, vmulq_laneq_f32(vcvtq_f32_s32(S32(a)), ((float32x4_t){ .5f, .25f, 5, 7 }), 1), a.i32[i] / 4.f) \
+  X(from_no_fraction, float, vmulq_laneq_f32(vcvtq_f32_s32(S32(a)), ((float32x4_t){ .5f, 3, 5, 7 }), 1), a.i32[i] * 3.f) \
+  X(to_fraction, int32_t, vcvtq_s32_f32(vmulq_n_f32(F32(fa), 4)), fa[i] * 4) \
+  X(to_no_fraction, int32_t, vcvtq_s32_f32(vmulq_laneq_f32(F32(fa), ((float32x4_t){ 256, 3, 5, 7 }), 2)), fa[i] * 5) \
+  X(to_limited_fraction, uint32_t, (uint32_t)(fc[0] * 0x1p30f), fc[0] < 0 ? 0 : fc[0] < 4 ? (uint32_t)fc[0] << 30 : ~0u)
 #define DEFINE(name, T, value, lane) NOINLINE static void name(void) { CHECK(T, value, lane); }
 COMPOSED(DEFINE)
 #define CALL(name, ...) name();

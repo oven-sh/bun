@@ -6391,10 +6391,12 @@ impl NodeFS {
         // The sync case claims the per-VM pipe-read scratch when it is free;
         // otherwise (async, no VM, or a read further up the stack holds it)
         // a heap buffer stands in.
-        let mut scratch = match self.vm {
-            Some(vm) if flavor == Flavor::Sync => vm.rare_data().pipe_read_scratch.claim(),
+        let shared_scratch = match self.vm {
+            Some(vm) if flavor == Flavor::Sync => Some(&*vm.rare_data().pipe_read_scratch),
             _ => None,
         };
+        let mut scratch = shared_scratch.and_then(|shared| shared.claim());
+        let shared_scratch = shared_scratch.filter(|_| scratch.is_some());
         let mut heap_buffer: Vec<u8> = Vec::new();
         let pre_stat_max = args.max_size.map_or(usize::MAX, |v| v as usize);
         let pre_stat_buf = match &mut scratch {
@@ -6408,7 +6410,11 @@ impl NodeFS {
         let len = spare.len().min(pre_stat_max);
         let mut pre_stat_buf = BorrowedBuf::from(&mut spare[..len]);
         while pre_stat_buf.len() < pre_stat_buf.capacity() {
-            if read_descriptor(file.fd(), pre_stat_buf.unfilled())? == 0 {
+            let read = read_descriptor(file.fd(), pre_stat_buf.unfilled());
+            if let Some(shared) = shared_scratch {
+                shared.note_filled(pre_stat_buf.len());
+            }
+            if read? == 0 {
                 did_succeed = true;
                 break;
             }

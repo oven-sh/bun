@@ -3588,10 +3588,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `isArrayLikeType`. A tuple is compared too, because that resolves the type of its elements,
-    /// which finds a cycle.
+    /// `isArrayLikeType`. Comparing a tuple can find a cycle.
     pub(super) fn is_array_like(&mut self, ty: TypeId) -> bool {
-        if self.is_array(ty) {
+        if self.is_array(ty) || self.is_tuple_that_compares_without_cycles(ty) {
             return true;
         }
         if ty.is_undefined() || ty.is_null() {
@@ -3599,6 +3598,46 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let any_list = self.readonly_array_of(TypeId::ANY);
         self.is_assignable(ty, any_list)
+    }
+
+    /// FOR SPEED: true if `ty` is a tuple, and comparing it with `readonly any[]` resolves nothing.
+    /// `getNormalizedType` is called with the union of the element types. If they're all the same,
+    /// that resolves the type arguments or the base types of a reference. It resolves the
+    /// properties of an intersection even if it's only one of the union's types.
+    fn is_tuple_that_compares_without_cycles(&self, ty: TypeId) -> bool {
+        let TypeData::Tuple { elems, .. } = self.data(ty) else {
+            return false;
+        };
+        let Some(elems) = elems.actual() else {
+            return false;
+        };
+        if self.is_generic_tuple_type(ty) || elems.iter().any(|&elem| self.may_be_reduced(elem)) {
+            return false;
+        }
+        // `getUnionType` doesn't add these to the union, or not in every program.
+        let is_dropped =
+            |elem: TypeId| elem == TypeId::NEVER || elem.is_undefined() || elem.is_null();
+        let mut types = elems.iter().copied().filter(|&elem| !is_dropped(elem));
+        let Some(first) = types.next() else {
+            return true;
+        };
+        types.any(|elem| elem != first)
+            || matches!(
+                self.data(first),
+                TypeData::Intrinsic(_)
+                    | TypeData::StringLit { .. }
+                    | TypeData::NumberLit { .. }
+                    | TypeData::BigIntLit { .. }
+                    | TypeData::BoolLit { .. }
+                    | TypeData::EnumLit { .. }
+                    | TypeData::Enum { .. }
+                    | TypeData::UniqueSymbol { .. }
+                    | TypeData::TypeParam(..)
+                    | TypeData::Union(_)
+                    | TypeData::Anon { .. }
+                    | TypeData::Fns { .. }
+                    | TypeData::Synth(_)
+            )
     }
 
     /// `getBindingElementTypeFromParentType`, for an array pattern: element `index` of the

@@ -560,3 +560,44 @@ describe("AbortSignal rejections use node's AbortError shape", () => {
     expectNodeAbortError(writeErr, signal.reason);
   });
 });
+
+describe("a call that takes a FileHandle", () => {
+  it("does not let it be collected", async () => {
+    using dir = tempDir("fs-promises-handle-held", {});
+    const { promise: gate, resolve: openGate } = Promise.withResolvers();
+    const start = async index => {
+      const handle = await open(join(String(dir), "file" + index), "w");
+      async function* chunks() {
+        await gate;
+        yield "chunk";
+      }
+      return { weak: new WeakRef(handle), call: fsPromises.writeFile(handle, chunks()) };
+    };
+    const started = await Promise.all(Array.from({ length: 20 }, (_, index) => start(index)));
+    for (let turn = 0; turn < 3; turn++) {
+      await new Promise(resolve => setImmediate(resolve));
+      Bun.gc(true);
+    }
+    const handles = started.map(({ weak }) => weak.deref());
+    openGate();
+    await Promise.all(started.map(({ call }) => call));
+    await Promise.all(handles.map(handle => handle?.close()));
+    expect(handles.filter(Boolean).length).toBe(20);
+  });
+
+  it("does not make close() wait for it", async () => {
+    using dir = tempDir("fs-promises-handle-closed", {});
+    const path = join(String(dir), "file");
+    const handle = await open(path, "w");
+    async function* chunks() {
+      try {
+        yield "chunk";
+      } finally {
+        await handle.close();
+      }
+    }
+    await fsPromises.writeFile(handle, chunks());
+    expect(handle.fd).toBe(-1);
+    expect(fs.readFileSync(path, "utf8")).toBe("chunk");
+  });
+});

@@ -1,0 +1,79 @@
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe } from "harness";
+
+// https://github.com/oven-sh/bun/issues/50192
+//
+// The FTL eliminates an arguments object, a rest array or the array of a spread that only the frame reads, and
+// removes the checks on it. A check that cannot pass has to stay: the code after it is already compiled as code
+// that does not run. Each program has an access that the other kind of object trained.
+const programs: Record<string, [source: string, output: string]> = {
+  // `Pipeable.pipe` and `pipe` of effect: one helper reads the arguments object of one and the rest array of the other.
+  "an arguments object read with the array mode of a rest array": [
+    `const pipeArguments = (self, args) => { let ret = self; for (let i = 0; i < args.length; i++) ret = args[i](ret); return ret; };
+     function pipe(a, ...args) { return pipeArguments(a, args); }
+     const Pipeable = { pipe() { return pipeArguments(this, arguments); } };
+     const addOne = n => n + 1, timesTen = n => n * 10, minusThree = n => n - 3;
+     const box = Object.create(Pipeable);
+     box.valueOf = () => 0;
+     for (let warm = 0; numberOfDFGCompiles(Pipeable.pipe) < 1 && warm < 1e6; warm++) box.pipe(addOne, timesTen);
+     results.add(pipe(0, addOne, timesTen));
+     for (let i = 0; i < 20000; i++) results.add(box.pipe(addOne, timesTen)).add(box.pipe(addOne, timesTen, minusThree));`,
+    "10 7",
+  ],
+  "an arguments object read on a path that never ran": [
+    `const helper = (args, flag) => { if (flag) return args[1]; return 1; };
+     const array = [true, 7];
+     array.tag = 1;
+     const box = { f(flag, x) { return helper(arguments, flag); } };
+     for (let i = 0; i < 50; i++) helper(array, true);
+     for (let i = 0; i < 20000; i++) results.add(box.f(false, 5));
+     results.add(box.f(true, 5));`,
+    "1 5",
+  ],
+  "a rest array read on a path that never ran": [
+    `const helper = (args, flag) => { if (flag) return args[0]; return 1; };
+     const object = { 0: "zero", 1: "one" };
+     function f(flag, ...rest) { return helper(rest, flag); }
+     for (let i = 0; i < 50; i++) helper(object, true);
+     for (let i = 0; i < 20000; i++) results.add(f(false, 5));
+     results.add(f(true, 5));`,
+    "1 5",
+  ],
+  "the array of a single spread read on a path that never ran": [
+    `const helper = (array, flag) => { if (flag) return array.length; return 1; };
+     const o = {};
+     const array = [o, o, o];
+     function f(flag, ...rest) { return helper([...rest], flag); }
+     for (let i = 0; i < 50; i++) helper(array, true);
+     for (let i = 0; i < 20000; i++) results.add(f(false, o, o));
+     results.add(f(true, o, o));`,
+    "1 2",
+  ],
+};
+
+for (const [name, [source, output]] of Object.entries(programs)) {
+  test.concurrent(name, async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `import { numberOfDFGCompiles } from "bun:jsc"; const results = new Set(); ${source} console.log([...results].join(" "));`,
+      ],
+      env: {
+        ...bunEnv,
+        BUN_JSC_useConcurrentJIT: "0",
+        BUN_JSC_thresholdForJITAfterWarmUp: "20",
+        BUN_JSC_thresholdForJITSoon: "20",
+        BUN_JSC_thresholdForOptimizeAfterWarmUp: "100",
+        BUN_JSC_thresholdForOptimizeSoon: "100",
+        BUN_JSC_thresholdForFTLOptimizeAfterWarmUp: "400",
+        BUN_JSC_thresholdForFTLOptimizeSoon: "400",
+      },
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe(output + "\n");
+    expect(exitCode).toBe(0);
+  });
+}

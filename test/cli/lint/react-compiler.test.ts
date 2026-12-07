@@ -168,7 +168,8 @@ export function Body() {
 }
 
 export function useNow() {
-  return new Date();
+  const [offset] = useState(0);
+  return new Date().getTime() + offset;
 }
 
 export function Memo() {
@@ -552,10 +553,11 @@ describe.concurrent("bun lint: `new Date()` and `Date()` are reported where they
         [4, 15, "`Date`"],
         [5, 16, "`Date`"],
         [6, 37, "`Date`"],
-        [14, 29, "`Date`"],
-        [16, 12, "`Date`"],
-        [22, 22, "`Date`"],
-        [27, 26, "`Date`"],
+        [11, 10, "`Date`"],
+        [15, 29, "`Date`"],
+        [17, 12, "`Date`"],
+        [23, 22, "`Date`"],
+        [28, 26, "`Date`"],
       ],
     });
     expect(exit).toBe(1);

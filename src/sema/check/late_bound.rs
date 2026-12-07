@@ -410,6 +410,67 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `symbol.Declarations` of the late-bound member `m` of a class or interface whose name is declared both with and
+    /// without `export`, if they differ from `declarations_of_member`. The local symbol of that name lists the exported
+    /// declarations too, and `lateBindMember` binds each member only once, for the symbol whose members are requested
+    /// first. That's the symbol of the first declaration. `None` if a type names it before that declaration.
+    pub(super) fn declarations_of_partly_exported_member(
+        &mut self,
+        file: FileId,
+        m: MemberId,
+    ) -> Option<List<'p, (FileId, Decl)>> {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        if !matches!(hir[m].key, PropKey::Computed(e) if is_dynamic_name(hir, e))
+            || hir[m].flags.contains(Flags::STATIC)
+        {
+            return None;
+        }
+        let container = match bound.member_owner[m.idx()] {
+            crate::bind::MemberOwner::Class(class) => Decl::Class(class),
+            crate::bind::MemberOwner::Interface(interface) => Decl::Interface(interface),
+            _ => return None,
+        };
+        let parent = bound.symbol_of_declaration(container);
+        let scope = bound.scope_of_declaration(hir, container);
+        if parent.is_none() || scope.is_none() {
+            return None;
+        }
+        let name = bound.symbol(parent).name;
+        let local = bound.lookup(bound.scopes[scope.idx()].locals, name)?;
+        let exported = bound.symbol(local).export_symbol;
+        if exported.is_none() || parent != local && parent != exported {
+            return None;
+        }
+        let declarations = bound.symbol(local).decls;
+        let is_container = |it: &&Decl| matches!(it, Decl::Class(_) | Decl::Interface(_));
+        let first = *declarations.iter().find(is_container)?;
+        let files = self.files();
+        let is_local_first = bound.symbol_of_declaration(first) == local
+            && (files.decls_of(files.sym(file, exported)).first())
+                .is_some_and(|it| it.0 == file && declarations.contains(&it.1));
+        if is_local_first == (parent == local) {
+            return None;
+        }
+        let start = first.name_pos_of_class_or_interface(hir)?;
+        let is_named_earlier = hir.types.iter().any(|node| {
+            node.pos < start
+                && matches!(node.kind, TypeNodeKind::Ref { name: names, .. }
+                    if hir.texts(names).next() == Some(name))
+        });
+        if is_named_earlier {
+            return None;
+        }
+        let late = self.late_bound_members(files.sym(file, local), false)?;
+        let index = *late.symbol_of.get(&(file, Decl::Member(m)))?;
+        let declarations = late.symbols[index as usize].declarations.iter().copied();
+        let is_bound_here = |it: &(FileId, Decl)| {
+            let symbol = bound.symbol_of_declaration(it.1);
+            is_local_first || symbol.is_some() && bound.symbol(symbol).parent == local
+        };
+        let declarations = declarations.filter(is_bound_here).collect();
+        Some(list_of_declarations(&Arc::new(declarations)))
+    }
+
     /// `getExportsOfSymbol(container)[name]` when the binder's table has the alias `early` there.
     /// `None` means the late-bound symbol with that name.
     pub(super) fn resolved_export_of_alias(

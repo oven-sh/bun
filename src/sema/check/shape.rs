@@ -2169,6 +2169,7 @@ impl<'p, 's> Checker<'p, 's> {
         let began_again = self.references_in_resolution.last() == Some(&(ty, true));
         let is_inner = (self.index_infos_in_instantiation.iter()).any(|it| it.ty == ty);
         if !began_again && !is_inner {
+            _ = self.end_scope(scope);
             return (declared, mapper);
         }
         let values: SmallVec<[(usize, TypeId); 2]> = (infos.iter().zip(&values))

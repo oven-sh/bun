@@ -234,6 +234,9 @@ extern "C" [[ZIG_EXPORT(check_slow)]] bool ReadableStream__error(JSC::EncodedJSV
     JSValue destroyer = nodeStreamDestroyer(globalObject);
     RETURN_IF_EXCEPTION(scope, true);
     ASSERT(destroyer.isCallable());
+    // Nothing in the build checks that native-readable.ts still exports `destroyer`.
+    if (!destroyer.isCallable()) [[unlikely]]
+        return true;
     QueuedTask task { nullptr, InternalMicrotask::BunPerformMicrotaskJob, 0, globalObject, destroyer, asyncContext, consumer, error };
     vm.queueMicrotask(WTF::move(task));
     return true;

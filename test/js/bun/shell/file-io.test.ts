@@ -1,6 +1,6 @@
 import { $ } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isPosix, isWindows, substDrive, tempDir } from "harness";
+import { bunEnv, bunExe, isMacOS, isPosix, isWindows, substDrive, tempDir } from "harness";
 import * as fs from "node:fs";
 import { join } from "node:path";
 import { createTestBuilder } from "./test_builder";
@@ -57,7 +57,9 @@ describe("IOWriter file output redirection", () => {
       await $`${Bun.which("mkfifo")!} ${out} ${release}`;
       const reader = fs.openSync(out, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
       try {
-        const shell = $`sh -c ${'echo hi; exec >&-; read line < "$0"'} ${release} > ${out}`.then(r => r.exitCode);
+        // The sh of macOS executes bash, and its own descriptors can stay open after bash has started.
+        const sh = isMacOS ? "bash" : "sh";
+        const shell = $`${sh} -c ${'echo hi; exec >&-; read line < "$0"'} ${release} > ${out}`.then(r => r.exitCode);
         // Opens once the command has the other end, which is after it closed its stdout.
         const writer = await fs.promises.open(release, "w");
         const read = () => {

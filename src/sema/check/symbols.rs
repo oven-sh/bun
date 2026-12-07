@@ -472,7 +472,11 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
             Err(open) => {
-                if self.is_assigned_in_cycle(value_declaration, ty)
+                // `getTypeOfAlias` assigns a type that its target isn't assigned.
+                let is_assigned_to_alias = table_flags.contains(SymFlags::ALIAS)
+                    && !self.hir(sym.file).is_js
+                    && (self.left_frame.as_ref()).is_some_and(|frame| frame.keeps_reported);
+                if (is_assigned_to_alias || self.is_assigned_in_cycle(value_declaration, ty))
                     && let Some(stored) = self.stored_in_cycle()
                 {
                     self.p.symbol_types.insert(&self.task, sym, ty, stored);

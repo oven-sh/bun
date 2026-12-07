@@ -5714,6 +5714,7 @@ impl<'p, 's> Checker<'p, 's> {
         for at in from..self.frames.len() {
             self.fully_marked.taint(&mut self.frames, at);
             self.frames[at].has_read_unassigned_type = true;
+            self.frames[at].keeps_reported = true;
         }
     }
 
@@ -5734,8 +5735,21 @@ impl<'p, 's> Checker<'p, 's> {
     fn keep_errors_about_unassigned_type(&mut self) {
         for at in (0..self.stack.len()).rev() {
             self.frames[at].keeps_reported = true;
-            let is_operand = matches!(self.stack[at], Query::Expr(file, e)
-                if matches!(self.hir(file)[e].kind, ExprKind::Ident(_) | ExprKind::NonNull(_)));
+            let is_operand = match self.stack[at] {
+                Query::Expr(file, e) => {
+                    matches!(
+                        self.hir(file)[e].kind,
+                        ExprKind::Ident(_) | ExprKind::NonNull(_)
+                    )
+                }
+                Query::Pat(file, pat) => {
+                    matches!(
+                        self.hir(file)[pat].kind,
+                        PatKind::Object(_) | PatKind::Array(_)
+                    )
+                }
+                _ => false,
+            };
             if !is_operand {
                 return;
             }

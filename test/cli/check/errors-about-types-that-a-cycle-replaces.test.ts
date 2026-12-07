@@ -20,10 +20,12 @@ const returnType =
 
 const generate = "declare function generate<T>(f: () => Generator): T;\n";
 const second = "const second = generate(function* () {\n  yield second;\n});\n";
+const load = "declare function call<T>(f: () => T): T;\ndeclare function load<T>(): { id: number };\n";
+const loaded = "const second = load<typeof second>();\n";
 const property = `${generate}const first = generate(function* () {\n  yield second.name;\n  return first;\n});\n${second}export {};\n`;
 
 // The file, and what TypeScript reports for it.
-const programs: Record<string, { text: string; errors: string[]; noImplicitAny?: boolean }> = {
+const programs: Record<string, { text: string; imported?: string; errors: string[]; noImplicitAny?: boolean }> = {
   "a property": {
     text: property,
     errors: ["a.ts(3,9): error TS18046: 'second' is of type 'unknown'."],
@@ -53,6 +55,22 @@ const programs: Record<string, { text: string; errors: string[]; noImplicitAny?:
     text: `${generate}const first = {\n  a: generate(function* () {\n    yield second.name;\n    return first;\n  }),\n};\nconst second = {\n  b: generate(function* () {\n    yield second;\n  }),\n};\nexport {};\n`,
     errors: ["a.ts(4,18): error TS2339: Property 'name' does not exist on type '{ b: unknown; }'."],
   },
+  "a property of a conditional expression": {
+    text: `${load}const first = call(() => [(1 > 0 ? second : null).name, first]);\n${loaded}export {};\n`,
+    errors: [
+      "a.ts(3,27): error TS2531: Object is possibly 'null'.",
+      "a.ts(3,51): error TS2339: Property 'name' does not exist on type '{ id: number; }'.",
+    ],
+  },
+  "a property that is destructured": {
+    text: `${load}const first = call(() => {\n  const { name } = second;\n  return [first, name];\n});\n${loaded}export {};\n`,
+    errors: ["a.ts(4,11): error TS2339: Property 'name' does not exist on type '{ id: number; }'."],
+  },
+  "a property of an import": {
+    text: `import "./b";\n${load}export ${loaded}`,
+    imported: `import { second } from "./a";\n${load}const first = call(() => [first, second.name]);\n`,
+    errors: ["b.ts(4,41): error TS2339: Property 'name' does not exist on type '{ id: number; }'."],
+  },
   "an expression that isn't in a cycle": {
     text: `${generate}const first = generate(function* () {\n  yield second.name;\n});\n${second}export {};\n`,
     errors: ["a.ts(3,9): error TS18046: 'second' is of type 'unknown'."],
@@ -64,10 +82,11 @@ const programs: Record<string, { text: string; errors: string[]; noImplicitAny?:
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {
-  const { text, errors, noImplicitAny = false } = programs[name];
+  const { text, imported = "", errors, noImplicitAny = false } = programs[name];
   using dir = tempDir("check-errors-about-types-that-a-cycle-replaces", {
     "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, noImplicitAny }, files: ["a.ts"] }),
     "a.ts": text,
+    "b.ts": imported,
   });
   for (const threads of [1, 2, 8, 64]) {
     const command = [bunExe(), "check", "--no-pretty", "--all", `--threads=${threads}`, "-p", "."];

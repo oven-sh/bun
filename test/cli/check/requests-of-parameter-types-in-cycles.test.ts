@@ -596,6 +596,80 @@ export const n1 = table({ x: json<(typeof n1)["id"]>(), id: int() }, t => t);
     },
     ["a.ts(2,36) TS2448", "a.ts(2,36) TS2454", "a.ts(3,14) TS7022"],
   ],
+  [
+    "slices of a store that call each other",
+    {
+      "store.ts": `import { one } from "./one";
+import { two } from "./two";
+export interface Store extends ReturnType<typeof one>, ReturnType<typeof two> {}
+export type Get = () => Store;
+export declare const store: Store;
+`,
+      "one.ts": `import type { Get } from "./store";
+export const one = (get: Get) => ({
+  find(n: number) { return { id: n, v: get().list(n).id }; },
+  make: (n: number) => { const c = get().find(n); if (!c) throw 1; return get().team(n); },
+});
+`,
+      "two.ts": `import type { Get } from "./store";
+export const two = (get: Get) => ({
+  item: (n: number) => { return { id: 1, v: get().find(n).id, ...get().make(n) }; },
+  list(n: number) { return { id: n, v: get().item(1).id }; },
+  team(n: number) { const c = get().item(1); if (!c) throw 1; return { id: 1, v: [c].map(x => x.id) }; },
+});
+`,
+      "main.ts": `import { store } from "./store";
+export const k0 = store.list(1).nope;
+export const k1 = store.find(1).nope;
+export const k2 = store.team(1).nope;
+`,
+    },
+    [
+      "one.ts(3,3) TS7023",
+      "one.ts(4,3) TS7023",
+      "two.ts(3,3) TS7023",
+      "two.ts(4,3) TS7023",
+      "two.ts(5,27) TS7022",
+      "two.ts(5,3) TS7023",
+    ],
+  ],
+  [
+    "slices of a store that call each other and return arrays",
+    {
+      "store.ts": `import { one } from "./one";
+import { two } from "./two";
+export interface Store extends ReturnType<typeof one>, ReturnType<typeof two> {}
+export type Get = () => Store;
+export declare const store: Store;
+`,
+      "one.ts": `import type { Get } from "./store";
+export const one = (get: Get) => ({
+  find(n: number) { return [get().list(n).id]; },
+  make: (n: number) => { const c = get().find(n); if (!c) throw 1; return get().team(n); },
+});
+`,
+      "two.ts": `import type { Get } from "./store";
+export const two = (get: Get) => ({
+  item: (n: number) => { return { id: 1, v: get().find(n)[0], ...get().make(n) }; },
+  list(n: number) { return { id: n, v: get().item(1).id }; },
+  team(n: number) { const c = get().item(1); if (!c) throw 1; return { id: 1, v: [c].map(x => x.id) }; },
+});
+`,
+      "main.ts": `import { store } from "./store";
+export const k0 = store.list(1).nope;
+export const k1 = store.find(1).nope;
+export const k2 = store.team(1).nope;
+`,
+    },
+    [
+      "one.ts(3,3) TS7023",
+      "one.ts(4,3) TS7023",
+      "two.ts(3,3) TS7023",
+      "two.ts(4,3) TS7023",
+      "two.ts(5,27) TS7022",
+      "two.ts(5,3) TS7023",
+    ],
+  ],
 ];
 
 test.concurrent.each(programs.flatMap(program => [1, 8].map(threads => [...program, threads] as const)))(

@@ -6744,9 +6744,21 @@ impl<'p, 's> Checker<'p, 's> {
             && entry.from != 0
             && entry.from as usize <= self.resolution_start
             && self.early_parameters.is_empty()
-            && matches!(q, Query::Expr(file, e)
-                if !matches!(self.hir(file)[e].kind, ExprKind::Call(_) | ExprKind::New(_))
-                    && !self.is_checked_by_check_expression_cached(file, e))
+            && match q {
+                Query::Expr(file, e) => {
+                    !self.is_checked_by_check_expression_cached(file, e)
+                        && match self.hir(file)[e].kind {
+                            // After the error of a cycle, its return type is requested again.
+                            ExprKind::Call(_) | ExprKind::New(_) => {
+                                entry.raw == u64::from(TypeId::ERROR.0)
+                                    && self.p.calls.get(&self.task, &(file, e)).is_some()
+                            }
+                            _ => true,
+                        }
+                }
+                Query::LiteralProp(..) => entry.raw == u64::from(TypeId::ERROR.0),
+                _ => false,
+            }
         {
             return None;
         }

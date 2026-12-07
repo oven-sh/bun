@@ -52578,6 +52578,10 @@
     "windows": 140,
     "windows-aarch64": 170
   },
+  "cli/check/arrow-functions-in-cases.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/assigned-results-of-recursive-callbacks.test.ts": {
     "default": 70,
     "asan": 349,

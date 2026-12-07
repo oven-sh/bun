@@ -314,9 +314,12 @@ test.failing("abort() errors a fully-buffered fetch response body whose Response
 });
 
 // Readable.fromWeb() and Duplex.from() take the native source of `res.body` and pull from it on demand.
+// A Readable.fromWeb() that nothing reads never pulls, so its rows pass only when the abort tells it.
+// Duplex.from() listens for 'readable' on the Readable it makes, which then reads on the next tick, and
+// a pull from the failed source rejects with the reason: its rows pass even when the abort tells nobody.
 const holders: Record<string, (body: ReadableStream) => Readable> = {
-  "Readable.fromWeb(res.body)": body => Readable.fromWeb(body as any),
-  "Duplex.from(res.body)": body => Duplex.from(body as any),
+  "Readable.fromWeb(res.body)": body => Readable.fromWeb(body),
+  "Duplex.from(res.body)": body => Duplex.from(body),
 };
 
 // What becomes of a Readable that the test only watches.
@@ -398,7 +401,7 @@ describe("abort() fails a Readable.fromWeb(res.body) over a fully-buffered body"
     const controller = new AbortController();
     const res = await fetch(server.url, { signal: controller.signal });
     await server.received();
-    const readable = Readable.fromWeb(res.body as any);
+    const readable = Readable.fromWeb(res.body!);
     const told = outcome(readable);
     setImmediate(() => {
       controller.abort();
@@ -415,7 +418,7 @@ describe("abort() fails a Readable.fromWeb(res.body) over a fully-buffered body"
     const controller = new AbortController();
     const res = await fetch(server.url, { signal: controller.signal });
     await server.received();
-    const readable = Readable.fromWeb(res.body as any);
+    const readable = Readable.fromWeb(res.body!);
     readable.read(0);
     // The first pull took a part of the body. The rest is still in the source.
     expect(readable.readableLength).toBeWithin(1, size);
@@ -438,7 +441,7 @@ describe("abort() fails a Readable.fromWeb(res.body) over a fully-buffered body"
       const controller = new AbortController();
       const res = await fetch(server.url, { signal: controller.signal });
       await server.received();
-      const readable = Readable.fromWeb(res.body as any);
+      const readable = Readable.fromWeb(res.body!);
       if (timing === "before it starts") controller.abort();
       let written = 0;
       const sink = new Writable({
@@ -466,7 +469,7 @@ describe("abort() fails a Readable.fromWeb(res.body) over a fully-buffered body"
     const controller = new AbortController();
     const res = await fetch(server.url, { signal: controller.signal });
     await server.received();
-    const body = res.body as any;
+    const body = res.body!;
     const readable = Readable.fromWeb(body);
     readable.read(0);
     expect(readable.readableLength).toBe(1024);
@@ -702,7 +705,7 @@ describe("aborting mid-body fails every reader of res.body with signal.reason", 
       const controller = new AbortController();
       const reason = new Error("custom");
       const res = await fetch(server.url, { signal: controller.signal });
-      const readable = Readable.fromWeb(res.body as any);
+      const readable = Readable.fromWeb(res.body!);
       const told = outcome(readable);
       setImmediate(() => {
         controller.abort(reason);
@@ -723,7 +726,7 @@ describe("aborting mid-body fails every reader of res.body with signal.reason", 
         using server = await stalledBodyServer();
         const controller = new AbortController();
         const res = await fetch(server.url, { signal: controller.signal });
-        const readable = Readable.fromWeb(res.body as any);
+        const readable = Readable.fromWeb(res.body!);
         const told = outcome(readable);
         if (timing === "it waits for more") {
           // The 40 bytes arrived, and one turn later the next pull is parked.
@@ -738,7 +741,7 @@ describe("aborting mid-body fails every reader of res.body with signal.reason", 
         } else {
           controller.abort(reason);
         }
-        const error = (await withinTurns(told)) as any;
+        const error = (await withinTurns(told)) as { name?: string; code?: string } | undefined;
         expect({ timing, name: error?.name, code: error?.code }).toEqual({
           timing,
           name: "AbortError",
@@ -756,7 +759,7 @@ describe("aborting mid-body fails every reader of res.body with signal.reason", 
     const controller = new AbortController();
     const res = await fetch(server.url, { signal: controller.signal });
     const storage = new AsyncLocalStorage<string>();
-    const body = storage.run("res.body", () => res.body as any);
+    const body = storage.run("res.body", () => res.body!);
     const readable = storage.run("fromWeb", () => Readable.fromWeb(body));
     const store = new Promise(resolve => readable.on("error", () => resolve(storage.getStore())));
     storage.run("abort", () => controller.abort(new Error("custom")));

@@ -6816,6 +6816,14 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 report.diagnostics.extend(global_errors());
             }
         }
+        let left = program.take_declarations_left();
+        if !left.is_empty() {
+            let chunks: Vec<&[FileId]> = left.chunks(left.len().div_ceil(MIN_TASKS)).collect();
+            host.parallel(chunks.len(), &|i| {
+                accept(check_chunk(chunks[i], Requested::Declaration));
+            });
+            finish_files();
+        }
         if !with_include_problems.is_empty() {
             host.parallel(1, &|_| {
                 let mut checker = new_checker(wanted, None);

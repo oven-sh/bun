@@ -30,6 +30,14 @@ impl<'s> Components<'s> {
         of_file: &[],
     };
 
+    /// True if `file` imports a file that comes after it in program order, directly or through other files. Only files that
+    /// import each other do.
+    pub fn imports_later_file(&self, file: FileId) -> bool {
+        let component = self.of_file.get(file.idx());
+        let component = component.and_then(|&at| self.all.get(at as usize));
+        component.is_some_and(|component| component.files.last() != Some(&file))
+    }
+
     /// `order`: the program's files in program order. `imports(file)`: the files that `file` refers to, in any order,
     /// possibly with duplicates.
     pub fn new(

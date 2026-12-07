@@ -297,6 +297,8 @@ pub struct Program<'s> {
     /// The unresolved identifiers, and the errors in JSDoc types that `checkSourceFile` doesn't reach, that the check of an
     /// earlier file than theirs got to first, by file and position: that file's rank, and true if the error was discarded.
     errors_met_by_earlier_files: Guarded<FxHashMap<(FileId, u32), (u32, bool)>>,
+    /// The files whose `GetDeclarationDiagnostics` wait until every file is checked. See `Checker::leave_declaration`.
+    declarations_left: Guarded<Vec<FileId>>,
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
     /// such file. See `Checker::was_union_awaited`.
     unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
@@ -739,6 +741,7 @@ impl<'s> Program<'s> {
             imports_referenced_before: Default::default(),
             nodes_deferred_by_later_files: Default::default(),
             errors_met_by_earlier_files: Default::default(),
+            declarations_left: Default::default(),
             unions_awaited: Default::default(),
             auto_array_type,
             package_names_of_linked_files: Default::default(),
@@ -856,6 +859,7 @@ impl<'s> Program<'s> {
         *self.properties_referenced_before.get_mut() = Default::default();
         *self.imports_referenced_before.get_mut() = Default::default();
         *self.errors_met_by_earlier_files.get_mut() = FxHashMap::default();
+        self.declarations_left.get_mut().clear();
         *self.unions_awaited.get_mut() = FxHashMap::default();
         *self.nodes_deferred_by_later_files.get_mut() = FxHashMap::default();
         *self.late_bound_tables.get_mut() = Vec::new();
@@ -1137,6 +1141,7 @@ impl<'s> Program<'s> {
             cached_by_emit: Vec::new(),
             reported: Vec::new(),
             is_checking_in_flow_loop: false,
+            is_printing_declarations: false,
             never_checked: Default::default(),
             never_checked_in_last_file: Vec::new(),
             left_out: Default::default(),
@@ -1981,10 +1986,9 @@ pub enum Requested {
     /// under `All`. If it's too large for control flow analysis (TS2563), that check turns the analysis off
     /// one block at a time and stores the types of everything else before any rule requests them.
     Types,
-    /// .. and `GetDeclarationDiagnostics`. The declaration transformer queries the checker only
-    /// about what the file exports.
+    /// `GetDeclarationDiagnostics` alone. The declaration transformer queries the checker only about what the file exports.
     Declaration,
-    /// .. and `getBindAndCheckDiagnostics`.
+    /// `GetSyntacticDiagnostics`, `getBindAndCheckDiagnostics` and `GetDeclarationDiagnostics`.
     All,
     /// `Syntactic`, and every diagnostic of class `EarlyError`. It computes no type.
     EarlyErrors,
@@ -3142,6 +3146,8 @@ pub struct Checker<'p, 's> {
     /// other than the task's. It then records nothing for the end of `checkSourceFile`, which is
     /// the file walk's job, and it checks the calls that it visits.
     is_checking_in_flow_loop: bool,
+    /// True while the declaration transformer runs for a file that was just checked.
+    is_printing_declarations: bool,
     /// True if anything in the file being checked is in an ambient context.
     has_ambient_context: bool,
     /// `saveDeferredDiagnostics`
@@ -4659,6 +4665,9 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Calls `Task::close_cycle` for a cycle whose queries are all in `stack[from..]`.
     pub(super) fn close_cycle(&self, from: usize) {
+        if self.is_printing_declarations {
+            self.leave_declaration(from);
+        }
         self.task.close_cycle_in_progress(
             |positions| self.is_reachable_only_by_importers(positions),
             &self.stack,

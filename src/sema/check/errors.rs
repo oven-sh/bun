@@ -72,6 +72,13 @@ impl Checked {
 }
 
 impl Program<'_> {
+    /// The files that `Requested::All` left without `GetDeclarationDiagnostics`, in program order.
+    pub fn take_declarations_left(&self) -> Vec<FileId> {
+        let mut left = std::mem::take(&mut *self.declarations_left.lock());
+        left.sort_unstable_by_key(|&file| self.files.rank_of_file(file));
+        left
+    }
+
     /// Call when a task commits. The first file in program order that got to a name decides.
     pub(super) fn note_errors_met_in_later_files(
         &self,
@@ -374,6 +381,12 @@ impl Checker<'_, '_> {
     fn run_checks(&mut self, file: FileId) -> Checked {
         self.begin_stack_of_file();
         self.begin_visit(file);
+        if self.expected == Requested::Declaration {
+            self.emit_resolver_links = Default::default();
+            let declaration = self.get_declaration_diagnostics(file);
+            self.is_type_checked = true;
+            return self.checked(Vec::new(), declaration);
+        }
         let hir = self.hir(file);
         // `GetSyntacticDiagnostics` and `getBindAndCheckDiagnosticsWithChecker` are separate. Only the second depends
         // on whether the file is checked.
@@ -392,7 +405,7 @@ impl Checker<'_, '_> {
             let syntactic = std::mem::take(&mut self.reported);
             let early_errors = self.early_errors_of_unchecked_file(file);
             let mut declaration = Vec::new();
-            if matches!(self.expected, Requested::Declaration | Requested::All) {
+            if self.expected == Requested::All {
                 self.emit_resolver_links = Default::default();
                 declaration = self.get_declaration_diagnostics(file);
             }
@@ -491,7 +504,14 @@ impl Checker<'_, '_> {
         self.log_reported_from(0);
         let emits_later = !self.emits_first();
         self.is_type_checked = emits_later;
-        let declaration = self.get_declaration_diagnostics(file);
+        let declaration = if emits_later && self.is_declaration_left(file) {
+            Vec::new()
+        } else {
+            self.is_printing_declarations = emits_later;
+            let declaration = self.get_declaration_diagnostics(file);
+            self.is_printing_declarations = false;
+            declaration
+        };
         self.is_type_checked = true;
         let mut directives = Directives::default();
         let semantic = semantic.into_iter();
@@ -528,6 +548,46 @@ impl Checker<'_, '_> {
         }
         checked.semantic = Some(semantic);
         checked
+    }
+
+    /// True if `file`'s declaration transformer waits until every file is checked.
+    fn is_declaration_left(&self, file: FileId) -> bool {
+        let files = self.files();
+        if !files.options.emits_declarations || !files.components.imports_later_file(file) {
+            return false;
+        }
+        let mut left = self.p.declarations_left.lock();
+        let is_left = left.contains(&file);
+        // Nothing rechecks what the last round checks.
+        if !is_left && self.task.is_trusted() {
+            left.push(file);
+            return true;
+        }
+        is_left
+    }
+
+    /// Call when the declaration transformer has come around a cycle, whose queries are `stack[from..]`. It runs after every
+    /// file is checked in tsgo. A later file that's in the cycle enters it elsewhere, so the visit of the current file is
+    /// discarded, and the recheck leaves its transformer to the end.
+    #[cold]
+    pub(super) fn leave_declaration(&self, from: usize) {
+        let (files, Some(file)) = (self.files(), self.task.file) else {
+            return;
+        };
+        let component_of = |it: FileId| files.components.of_file.get(it.idx());
+        let is_later = |it: FileId| {
+            files.rank_of_file(it) > files.rank_of_file(file)
+                && component_of(it) == component_of(file)
+        };
+        let mut cycle = self.stack[from..].iter();
+        if self.task.was_discarded() || !cycle.any(|q| q.syntax().is_some_and(is_later)) {
+            return;
+        }
+        let mut left = self.p.declarations_left.lock();
+        if !left.contains(&file) {
+            left.push(file);
+        }
+        self.task.discard_until_recheck();
     }
 
     fn unsuppressed_include_diagnostics(

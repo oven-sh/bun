@@ -24,7 +24,7 @@ pub(super) struct Stage<'a, 'b> {
     first_turn: V,
     /// The number of the turn, or its negative.
     index: V,
-    pointers: Vec<(Affine, V)>,
+    pointers: Vec<Pointer>,
     /// By the group, the offset and the size.
     pub(super) read: Vec<([u32; 3], V)>,
     /// By the value and the lane.
@@ -59,6 +59,14 @@ struct Partial {
     address: V,
     value: V,
     bits: V,
+}
+
+#[derive(Copy, Clone)]
+struct Pointer {
+    at: Affine,
+    /// By which it is ahead.
+    offset: i64,
+    phi: V,
 }
 
 /// What has been built, and is yet to be linked.
@@ -113,22 +121,25 @@ impl<'a, 'b> Stage<'a, 'b> {
             Some(_) => f.base_and_offset(at.start),
             None => (at.start, 0),
         };
-        let at = Affine { start, ..at };
-        let known = self.pointers.iter().find(|it| it.0 == at).map(|it| it.1);
-        let pointer = known.unwrap_or_else(|| {
+        let (at, is_arm64) = (Affine { start, ..at }, f.is_arm64);
+        let is_near = |it: &&Pointer| match offset.wrapping_sub(it.offset) {
+            _ if it.at != at => false,
+            distance @ -960..960 => !is_arm64 || distance % 16 == 0 || distance.abs() < 192,
+            _ => !is_arm64,
+        };
+        let known = self.pointers.iter().find(is_near).copied();
+        let it = known.unwrap_or_else(|| {
             // It points to the lowest address.
-            let first = at.at(self.m.f, self.first_turn);
-            let first = self.m.f.plus(first, self.to_lowest(at.step));
-            let pointer = self.phi_that_steps(first, at.step * self.lanes as i64);
-            self.pointers.push((at, pointer));
-            self.m.cost += !self.is_arm64() as u32;
-            pointer
+            let (first, offset) = (at.at(self.m.f, self.first_turn), is_arm64 as i64 * offset);
+            let first = (self.m.f).plus(first, offset.wrapping_add(self.to_lowest(at.step)));
+            let phi = self.phi_that_steps(first, at.step * self.lanes as i64);
+            self.pointers.push(Pointer { at, offset, phi });
+            self.m.cost += !is_arm64 as u32;
+            Pointer { at, offset, phi }
         });
-        let offset = self
-            .m
-            .f
-            .int(I64, offset.wrapping_sub(self.to_lowest(at.step)));
-        self.m.f.bin_with(ADD, I64, POINTS, pointer, offset)
+        let distance = (offset.wrapping_sub(it.offset)).wrapping_sub(self.to_lowest(at.step));
+        let distance = self.m.f.int(I64, distance);
+        self.m.f.bin_with(ADD, I64, POINTS, it.phi, distance)
     }
     /// Among those that are taken together.
     pub(super) fn turn_of(&self, lane: u32) -> i64 {
@@ -274,7 +285,8 @@ impl<'a, 'b> Stage<'a, 'b> {
             self.mask(holds, size)?
         };
         let (addresses, is_reversed) = self.addresses(at, bytes);
-        let has_instruction = size >= 4 && bytes >= 16 && self.m.features & AVX != 0;
+        let has_instruction =
+            size >= 4 && bytes >= 16 && !self.is_arm64() && self.m.features & AVX != 0;
         let mut some = InSomeLanes {
             place,
             size,

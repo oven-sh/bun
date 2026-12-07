@@ -167,6 +167,7 @@ pub(crate) static ALIASES: &[(&str, u8)] = &[
     ("__restrict__", K_RESTRICT),
     ("__inline", K_INLINE),
     ("__inline__", K_INLINE),
+    ("__private_extern__", K_EXTERN),
     ("__typeof__", K_TYPEOF),
     ("__typeof", K_TYPEOF),
     ("__typeof_unqual__", K_TYPEOF_UNQUAL),

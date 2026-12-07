@@ -1,6 +1,7 @@
 //! Chooses the instructions.
 use super::*;
 use crate::a64::*;
+use crate::asm::{MEANING, MEANS_EXTRACT};
 use crate::features::LSE;
 use crate::float::{Format, LongDouble};
 use crate::ir::*;
@@ -531,18 +532,12 @@ fn logical(s: &S<'_>, d: &Inst) -> Word {
 }
 /// The factors, and the instruction that adds their product.
 fn product(s: &S<'_>, d: &Inst, more_bits: u32) -> Word {
-    let half = |v: V, how: u32| match (as_field(s, v), s.f.constant(v)) {
-        (Some((of, 32, it)), _) if it == how => Some(of),
-        (_, Some(c))
-            if c == if how == SBFM {
-                c as i32 as i64
-            } else {
-                c as u32 as i64
-            } =>
-        {
-            Some(v)
+    let half = |v: V, how: u32| match as_field(s, v) {
+        Some((of, 32, it)) if it == how => Some(of),
+        _ => {
+            let (k, least) = (s.f.known[v], if how == SBFM { -1 << 31 } else { 0 });
+            (k.lo >= least && k.hi < least + (1 << 32)).then_some(v)
         }
-        _ => None,
     };
     for (how, ins) in [(SBFM, SMADDL), (UBFM, UMADDL)] {
         if let (I64, Some(x), Some(y)) = (d.ty, half(d.a, how), half(d.b, how)) {
@@ -1221,8 +1216,59 @@ fn pattern(s: &mut S<'_>, v: V, d: &Inst) {
     results.into_iter().for_each(|(v, r)| s.bind(v, r));
 }
 
+/// `movi`, `mvni` or `fmov`, for these bits in both halves.
+fn repeated_constant(bits: u64) -> Option<u32> {
+    let twice = |it: u64| it << 32 | it;
+    let forms = [0, 2, 4, 6, 8, 10, 12, 13, 14, 15].map(|mode| [(mode, 0), (mode, 1)]);
+    forms.into_iter().flatten().find_map(|(mode, other)| {
+        let flip = (other as u64).wrapping_neg();
+        let byte_at = |at: u32| (bits ^ flip) >> at & 255;
+        let (byte, made) = match (mode, other) {
+            (..8, _) => (
+                byte_at(mode * 4),
+                twice(byte_at(mode * 4) << (mode * 4)) ^ flip,
+            ),
+            (..12, _) => {
+                let at = mode * 4 - 32;
+                (
+                    byte_at(at),
+                    ((byte_at(at) << at) * 0x1_0001_0001_0001) ^ flip,
+                )
+            }
+            (..14, _) => {
+                let at = mode * 8 - 88;
+                (byte_at(at), twice(((byte_at(at) + 1) << at) - 1) ^ flip)
+            }
+            (14, 0) => (byte_at(0), byte_at(0) * 0x101_0101_0101_0101),
+            (14, _) => {
+                let lowest = bits & 0x101_0101_0101_0101;
+                (
+                    lowest.wrapping_mul(0x102_0408_1020_4080) >> 56,
+                    lowest * 255,
+                )
+            }
+            (_, 0) => {
+                let fits = matches!(bits >> 25 & 0x3f, 0x1f | 0x20) as u64;
+                (
+                    bits >> 24 & 0x80 | bits >> 19 & 0x7f,
+                    fits * twice(bits & 0xfff8_0000),
+                )
+            }
+            _ => {
+                let fits = matches!(bits >> 54 & 0x1ff, 0xff | 0x100) as u64;
+                (
+                    bits >> 56 & 0x80 | bits >> 48 & 0x7f,
+                    fits * (bits >> 48 << 48),
+                )
+            }
+        };
+        let byte = byte as u32;
+        (made == bits)
+            .then_some(0x4f00_0400 | other << 29 | byte >> 5 << 16 | mode << 12 | (byte & 31) << 5)
+    })
+}
 /// The instruction that has it all in itself.
-fn short_constant(d: &Inst) -> Option<u32> {
+fn short_constant(f: &Func, d: &Inst) -> Option<u32> {
     let bits = if d.ty == F32 {
         (f32::from_bits(d.b) as f64).to_bits()
     } else {
@@ -1236,6 +1282,11 @@ fn short_constant(d: &Inst) -> Option<u32> {
                 0x1e20_1000 | double(d.ty) | ((bits >> 56 & 0x80 | bits >> 48 & 0x7f) as u32) << 13,
             )
         }
+        (FCONST, F64) => repeated_constant(bits).map(|it| it & !(1 << 30)),
+        (VCONST, V128) => match *f.extra.slice(d.b, d.b + d.c) {
+            [a, b, c, d] if [a, b] == [c, d] => repeated_constant((b as u64) << 32 | a as u64),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1257,7 +1308,7 @@ fn make(s: &mut S<'_>, v: V, d: &Inst) {
     let address = || Draft::new(ADDRESS, I64, 0, 0);
     let draft = match d.op {
         CONST => Draft::new(NUMBER, ty, 0, d.imm()),
-        FCONST | VCONST if let Some(bits) = short_constant(d) => {
+        FCONST | VCONST if let Some(bits) = short_constant(f, d) => {
             Draft::new(WORD, ty, D, bits as i64)
         }
         FCONST | VCONST => {
@@ -1334,7 +1385,8 @@ fn load(s: &mut S<'_>, v: V, load: &Inst, ty: u8) {
     let mut draft = Draft::new(READ, load.x, log, bits as i64)
         .with(operand(r, DEF, ty))
         .at(s, place);
-    draft.d.form = (load.fl & VOLATILE != 0) as u8 * IS_VOLATILE;
+    draft.d.form = ((load.fl & VOLATILE != 0) as u8 * IS_VOLATILE)
+        | (load.fl & (NOT_WITH_LOWER | NOT_WITH_HIGHER)) << SHIFT_OF_PARTNERS;
     let at = draft.add(s);
     if load.floats() && s.code.insts[at as usize].count == 1 {
         s.code.can_be_remade(r, at, false);
@@ -1353,8 +1405,9 @@ fn store(s: &mut S<'_>, d: &Inst) {
             (STLR | (log as u32) << 30 | (is_zero as u32 * 31)) as i64,
         ),
     };
-    draft.d.form =
-        ((d.fl & (VOLATILE | IN_ORDER) != 0) as u8 * IS_VOLATILE) | (is_zero as u8 * OF_ZERO);
+    draft.d.form = ((d.fl & (VOLATILE | IN_ORDER) != 0) as u8 * IS_VOLATILE)
+        | (is_zero as u8 * OF_ZERO)
+        | (d.fl & (NOT_WITH_LOWER | NOT_WITH_HIGHER)) << SHIFT_OF_PARTNERS;
     if !is_zero {
         draft = draft.reads(s, d.b, 0);
     }
@@ -1619,7 +1672,7 @@ impl Select for Arm64 {
                 set_to_number(d.ty, 0, d.imm(), |_| count += 1);
                 count == 1
             }
-            FCONST => short_constant(d).is_some(),
+            FCONST | VCONST => short_constant(s.f, d).is_some(),
             SLOT | OUT | TABLE | FRAMEADDR | LABELADDR => true,
             _ => {
                 is_page(s, v)
@@ -1638,6 +1691,7 @@ fn is_zeroed(s: &S<'_>, v: V) -> bool {
         TRUNC => s.f.known[d.a].zeros >> 32 == 0xffff_ffff,
         PARAM => d.a >= A_STACK,
         CONST | LOAD | ADD..=BITCAST | SELECT => true,
+        INSN => s.world.patterns_with(d.a).at(d.a).effects & MEANING == MEANS_EXTRACT,
         _ => false,
     }
 }

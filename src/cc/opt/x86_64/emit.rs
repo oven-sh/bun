@@ -960,6 +960,7 @@ impl Emitter<'_> {
             self.encoder
                 .encode(patterns, d.imm as u32, &bound, manner, self.f.target)
         else {
+            debug_assert!(d.imm as u32 & crate::asm::OF_OPTIMIZER == 0);
             self.is_supported = false;
             return;
         };

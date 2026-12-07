@@ -35,7 +35,7 @@ type Reader<'a> = &'a mut dyn FnMut(&[u8]) -> Option<Vec<u8>>;
 /// Starts the name of what the compiler fills in. A letter and a number follow.
 const GIVEN: u8 = 0xfe;
 /// Followed by the index of an operand of the node, and the modifier.
-const HOLE: u8 = 0xff;
+pub(crate) const HOLE: u8 = 0xff;
 const MOST_BYTES: usize = 1 << 30;
 
 /// These two bytes can only be meant to be in a string.

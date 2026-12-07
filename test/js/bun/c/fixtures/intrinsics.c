@@ -306,6 +306,69 @@ NOINLINE static void floats(void) {
   CHECK(double, vpaddd_f64(d), da[0] + da[1]);
 }
 
+#define U8(it) vld1q_u8(it.u8)
+#define S8(it) vld1q_s8(it.i8)
+#define U16(it) vld1q_u16(it.u16)
+#define S16(it) vld1q_s16(it.i16)
+#define U32(it) vld1q_u32(it.u32)
+#define S32(it) vld1q_s32(it.i32)
+#define F32(it) vld1q_f32(it)
+static volatile union { uint8_t u8[16]; long double l; } real = { .l = 1.5L };
+#define EITHER(n) (i < n ? &a : &b)
+// There is one instruction for some of these. Each has a function of its own, so that nothing else uses its parts.
+#define COMPOSED(X) \
+  X(spliced, uint32_t, vorrq_u32(vshrq_n_u32(U32(b), 23), vshlq_n_u32(U32(a), 9)), a.u32[i] << 9 | b.u32[i] >> 23) \
+  X(overlapping, uint32_t, vaddq_u32(vshrq_n_u32(U32(b), 22), vshlq_n_u32(U32(a), 9)), (a.u32[i] << 9) + (b.u32[i] >> 22)) \
+  X(with_sign, int32_t, vorrq_s32(vshrq_n_s32(S32(b), 23), vshlq_n_s32(S32(a), 9)), a.u32[i] << 9 | b.i32[i] >> 23) \
+  X(one_lane, uint64_t, vorr_u8((uint8x8_t)vget_low_u64(vshlq_n_u64(vld1q_u64(a.u64), 9)), (uint8x8_t)vget_low_u64(vshrq_n_u64(vld1q_u64(b.u64), 55))), a.u64[0] << 9 | b.u64[0] >> 55) \
+  X(long_double, uint8_t, ({ union { long double l; uint8x16_t v; } it = { .v = { 0 } }; it.l = 1.5L; vceqq_u8(vshlq_n_u8(U8(a), 7), it.v); }), -((uint8_t)(a.u8[i] << 7) == real.u8[i])) \
+  X(reversed, uint32_t, veorq_u32(vshlq_n_u32(U32(a), 16), vshrq_n_u32(U32(a), 16)), a.u32[i] << 16 | a.u32[i] >> 16) \
+  X(halves, uint32_t, veorq_u32(vshlq_n_u32(U32(a), 16), vshrq_n_u32(U32(b), 16)), a.u32[i] << 16 | b.u32[i] >> 16) \
+  X(shift_added, int16_t, vaddq_s16(vshrq_n_s16(S16(a), 3), S16(b)), (a.i16[i] >> 3) + b.i16[i]) \
+  X(product_taken, int16_t, vsubq_s16(S16(c), vmulq_s16(S16(a), S16(b))), c.i16[i] - a.i16[i] * b.i16[i]) \
+  X(taken_from_product, int16_t, vsubq_s16(vmulq_s16(S16(a), S16(b)), S16(c)), a.i16[i] * b.i16[i] - c.i16[i]) \
+  X(other_lanes, uint16_t, vaddq_u16(vreinterpretq_u16_u8(vshrq_n_u8(U8(a), 1)), U16(b)), (a.u16[i] >> 1 & 0x7f7f) + b.u16[i]) \
+  X(distances, uint16_t, vaddq_u16(U16(c), vabdl_u8(vget_high_u8(U8(a)), vget_high_u8(U8(b)))), c.u16[i] + __builtin_abs(a.u8[i + 8] - b.u8[i + 8])) \
+  X(low_and_high, uint16_t, vabdl_u8(vget_low_u8(U8(a)), vget_high_u8(U8(b))), __builtin_abs(a.u8[i] - b.u8[i + 8])) \
+  X(pairs_added, int32_t, vaddq_s32(vpaddlq_s16(S16(a)), vshrq_n_s32(S32(b), 1)), a.i16[2 * i] + a.i16[2 * i + 1] + (b.i32[i] >> 1)) \
+  X(both_extended, int16_t, vsubq_s16(vmovl_high_s8(S8(a)), vmovl_high_s8(S8(b))), a.i8[i + 8] - b.i8[i + 8]) \
+  X(mixed_signs, int16_t, vmulq_s16(vmovl_high_s8(S8(a)), vreinterpretq_s16_u16(vmovl_high_u8(U8(b)))), a.i8[i + 8] * b.u8[i + 8]) \
+  X(taken_from_extended, uint16_t, vsubq_u16(vmovl_u8(vld1_u8(a.u8)), U16(b)), a.u8[i] - b.u16[i]) \
+  X(shifted_a_little, uint32_t, vshlq_n_u32(vmovl_high_u16(U16(a)), 15), a.u16[i + 4] << 15) \
+  X(shifted_much, uint32_t, vshlq_n_u32(vmovl_high_u16(U16(a)), 17), (uint32_t)a.u16[i + 4] << 17) \
+  X(neighbours, uint32_t, vaddq_u32(vuzp2q_u32(U32(a), U32(b)), vuzp1q_u32(U32(a), U32(b))), EITHER(2)->u32[i % 2 * 2] + EITHER(2)->u32[i % 2 * 2 + 1]) \
+  X(strangers, uint32_t, vaddq_u32(vuzp2q_u32(U32(b), U32(a)), vuzp1q_u32(U32(a), U32(b))), EITHER(2)->u32[i % 2 * 2] + (i < 2 ? &b : &a)->u32[i % 2 * 2 + 1]) \
+  X(zero_is_greater, uint8_t, vcgtq_s8(vdupq_n_s8(0), S8(a)), -(a.i8[i] < 0)) \
+  X(greater_than_ones, uint8_t, vcgtq_s8(S8(a), vdupq_n_s8(-1)), -(a.i8[i] >= 0)) \
+  X(not_greater, uint8_t, vmvnq_u8(vcgtq_u8(vshrq_n_u8(U8(a), 6), vshrq_n_u8(U8(b), 6))), -(a.u8[i] >> 6 <= b.u8[i] >> 6)) \
+  X(not_positive, uint8_t, vmvnq_u8(vcgtzq_s8(vshrq_n_s8(S8(a), 6))), -(a.i8[i] >> 6 <= 0)) \
+  X(not_greater_or_unordered, uint32_t, vmvnq_u32(vcgtq_f32(vsqrtq_f32(F32(fa)), F32(fb))), -!(__builtin_sqrtf(fa[i]) > fb[i])) \
+  X(in_common, uint8_t, vmvnq_u8(vceqq_u8(vandq_u8(U8(a), vshrq_n_u8(U8(b), 6)), vdupq_n_u8(0))), -((a.u8[i] & b.u8[i] >> 6) != 0)) \
+  X(without, uint8_t, vandq_u8(vmvnq_u8(U8(a)), U8(b)), ~a.u8[i] & b.u8[i]) \
+  X(mask_inverted, uint8_t, vbslq_u8(vmvnq_u8(U8(c)), U8(a), U8(b)), (~c.u8[i] & a.u8[i]) | (c.u8[i] & b.u8[i])) \
+  X(mask_again, uint8_t, vaddq_u8(vbslq_u8(U8(c), U8(a), U8(b)), U8(c)), ((c.u8[i] & a.u8[i]) | (~c.u8[i] & b.u8[i])) + c.u8[i]) \
+  X(mask_and_other, uint8_t, vaddq_u8(vbslq_u8(U8(c), U8(a), U8(b)), veorq_u8(U8(b), U8(c))), ((c.u8[i] & a.u8[i]) | (~c.u8[i] & b.u8[i])) + (b.u8[i] ^ c.u8[i])) \
+  X(upper_bits, uint8_t, vshrn_high_n_u16(vshrn_n_u16(U16(a), 8), U16(b), 8), EITHER(8)->u16[i % 8] >> 8) \
+  X(other_bits, uint8_t, vshrn_high_n_u16(vshrn_n_u16(U16(a), 7), U16(b), 8), EITHER(8)->u16[i % 8] >> (7 + i / 8)) \
+  X(lower_bits, uint8_t, vmovn_high_u16(vmovn_u16(U16(a)), U16(b)), EITHER(8)->u16[i % 8]) \
+  X(upper_bits_of_sum, uint8_t, vshrn_n_u16(vsubq_u16(U16(a), U16(b)), 8), (a.u16[i] - b.u16[i]) >> 8) \
+  X(lane_spread, int32_t, vmulq_s32(vdupq_n_s32(vgetq_lane_s16(S16(a), 3)), vdupq_n_s32(vgetq_lane_s32(S32(b), 2))), (uint32_t)a.i16[3] * b.u32[2]) \
+  X(part_of_a_lane, uint8_t, vsetq_lane_u8(vgetq_lane_u32(U32(a), 3), U8(b), 5), i == 5 ? a.u8[12] : b.u8[i]) \
+  X(more_than_a_lane, uint32_t, vsetq_lane_u32(vgetq_lane_u8(U8(a), 3), U32(b), 1), i == 1 ? a.u8[3] : b.u32[i]) \
+  X(by_a_lane, float, vfmsq_f32(F32(fc), vdupq_lane_f32(vget_high_f32(F32(fa)), 1), F32(fb)), fc[i] - fa[3] * fb[i]) \
+  X(difference, float, vabsq_f32(vsubq_f32(F32(fa), F32(fb))), __builtin_fabsf(fa[i] - fb[i])) \
+  X(upper_pair, float, ({ float32x4_t f = vmulq_f32(F32(fa), F32(fb)); f[3] + f[2]; }), fa[2] * fb[2] + fa[3] * fb[3]) \
+  X(no_pair, float, ({ float32x4_t f = vmulq_f32(F32(fa), F32(fb)); f[1] + f[2]; }), fa[1] * fb[1] + fa[2] * fb[2]) \
+  X(saturated, int8_t, ({ int8x16_t x = vshlq_n_s8(S8(a), 6); vbslq_s8(vcltzq_s8(x), vbslq_s8(vceqq_s8(x, vdupq_n_s8(-128)), vdupq_n_s8(127), vnegq_s8(x)), x); }), "\0\100\177\100"[a.u8[i] & 3]) \
+  X(nearly_saturated, int8_t, ({ int8x16_t x = vshlq_n_s8(S8(a), 6); vbslq_s8(vceqq_s8(x, vdupq_n_s8(-128)), vdupq_n_s8(126), vnegq_s8(x)); }), "\0\300\176\100"[a.u8[i] & 3]) \
+  X(constants, uint32_t, (U32(a) ^ 0x7fff7fff) + (U32(b) & 0xffff00ff) + (U32(c) | 0x12ffff) + 0x3f800000, (a.u32[i] ^ 0x7fff7fff) + (b.u32[i] & 0xffff00ff) + (c.u32[i] | 0x12ffff) + 0x3f800000) \
+  X(more_constants, uint64_t, (vld1q_u64(a.u64) ^ 0xff0000ffff00ff00) + (vld1q_u64(b.u64) ^ 0xc010000000000000) + 0x2121212121212121, (a.u64[i] ^ 0xff0000ffff00ff00) + (b.u64[i] ^ 0xc010000000000000) + 0x2121212121212121) \
+  X(lane_converted, float, (float)vgetq_lane_s32(vshrq_n_s32(S32(a), 9), 2), a.i32[2] >> 9) \
+  X(narrow_lane_converted, float, (float)vgetq_lane_s16(vaddq_s16(S16(a), S16(b)), 2), (int16_t)(a.i16[2] + b.i16[2]))
+#define DEFINE(name, T, value, lane) NOINLINE static void name(void) { CHECK(T, value, lane); }
+COMPOSED(DEFINE)
+#define CALL(name, ...) name();
+
 NOINLINE static uint8x16x3_t backwards(uint8x16x3_t it) { return (uint8x16x3_t){{it.val[2], it.val[1], it.val[0]}}; }
 
 NOINLINE static void structures(void) {
@@ -345,6 +408,7 @@ NOINLINE static void cryptography(void) {
 static void check(void) {
   integers();
   floats();
+  COMPOSED(CALL)
   structures();
   if (__builtin_cpu_supports("aes") && __builtin_cpu_supports("sha2")) cryptography();
   CHECK(uint32_t, __crc32cd(a.u32[0], b.u64[0]), castagnoli(a.u32[0], b.u64[0], 64));

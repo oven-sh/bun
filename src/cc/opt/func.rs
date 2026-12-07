@@ -29,6 +29,9 @@ pub(super) const IS_ALIGNED: u8 = 32;
 pub(super) const UNCHANGING: u8 = 64;
 /// Not to be taken apart again.
 pub(super) const FINAL: u8 = 128;
+// Of an access, in the end: it is not to be joined to that of a neighbour.
+pub(super) const NOT_WITH_LOWER: u8 = 1;
+pub(super) const NOT_WITH_HIGHER: u8 = 2;
 /// Of `INSN`.
 pub(super) const TAKES_AVX2: u8 = 1;
 // In `x` of `ROUND`, and in the bits `ROUNDING` of that of `F2I`, where zero stands for `TO_ZERO`.
@@ -345,6 +348,8 @@ pub(super) struct Func {
     pub(super) symbol: u32,
     /// From the end of a loop past its head, which does nothing but branch, to the block behind the empty one to which that leads.
     pub(super) ways_past_heads: Vec<[B; 3]>,
+    /// By access: another one that may follow at once.
+    pub(super) partners: Vec<V>,
     pub(super) labels: u32,
     pub(super) target: Target,
     pub(super) is_arm64: bool,

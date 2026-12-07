@@ -109,6 +109,11 @@ impl Patterns {
         self.words[it.at + 4] as u64 | (self.words[it.at + 5] as u64) << 32
     }
 
+    /// In which `HOLE`, a number and a modifier stand for a result or an operand.
+    pub(crate) fn text(&self, it: Pattern) -> &[u8] {
+        &self.texts[self.words[it.at] as usize..self.words[it.at + 1] as usize]
+    }
+
     pub(super) fn add(
         &mut self,
         text: &[u8],

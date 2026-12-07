@@ -2,9 +2,11 @@
 use super::emit::{Emitter, written_by};
 use super::*;
 use crate::a64::{ADD_IMM, SUB_IMM, WIDE};
+use crate::opt::func::{NOT_WITH_HIGHER, NOT_WITH_LOWER};
 use crate::opt::mir::*;
 
 const WINDOW: usize = 16;
+const WIDE_WINDOW: usize = 96;
 
 #[derive(Copy, Clone)]
 pub(super) struct Access {
@@ -66,11 +68,15 @@ impl Touch {
     fn of(e: &Emitter<'_>, d: &MInst) -> Touch {
         let (all, access) = (e.code.operands_of(d), e.access_of(d));
         let read = all.iter().filter(|it| it.how & USE != 0 && it.r < IN_SLOT);
-        let is_plain = matches!(
-            d.op,
-            LABEL | COPIES | NUMBER | WORD | CHANGE | TESTED | READ | WRITE | ADDRESS | PAGE | MOVE
-        );
-        let is_between_places = d.op == MOVE && access.is_none() && all[0].r >= IN_SLOT;
+        let is_plain = match d.op {
+            LABEL | COPIES | NUMBER | WORD | CHANGE | TESTED | READ | WRITE | ADDRESS | PAGE
+            | MOVE => true,
+            PATTERN => e.only_computes(d),
+            _ => false,
+        };
+        let is_between_places = d.op == MOVE
+            && access.is_none()
+            && (all[0].r >= IN_SLOT || (IN_SLOT..REMADE).contains(&all[1].r));
         let [reads, writes] = match d.op {
             COPIES => [0; 2],
             _ => [
@@ -119,6 +125,17 @@ fn step_of(e: &Emitter<'_>, d: &MInst, base: u8) -> Option<i32> {
     }
 }
 
+fn joined_at(all: &[Result<Joined, bool>], touches: &[Touch], i: usize) -> Option<Joined> {
+    match all[i] {
+        Ok(it) => Some(it),
+        Err(stays) => touches[i].access.filter(|_| stays).map(|first| Joined {
+            first,
+            second: None,
+            step: None,
+        }),
+    }
+}
+
 /// For each instruction: what stands in its place, or else whether it stays.
 pub(super) fn join(e: &Emitter<'_>, insts: &[MInst]) -> Vec<Result<Joined, bool>> {
     let mut all = vec![Err(true); insts.len()];
@@ -141,6 +158,11 @@ pub(super) fn join(e: &Emitter<'_>, insts: &[MInst]) -> Vec<Result<Joined, bool>
                 && !(a.is_load && a.register == b.register)
             {
                 let (first, second) = if a.offset < b.offset { (a, b) } else { (b, a) };
+                let is_split = {
+                    let (low, high) = if a.offset < b.offset { (i, j) } else { (j, i) };
+                    e.stays_apart(&insts[low], NOT_WITH_HIGHER)
+                        || e.stays_apart(&insts[high], NOT_WITH_LOWER)
+                };
                 let both = Joined {
                     first,
                     second: Some(second.register),
@@ -148,7 +170,7 @@ pub(super) fn join(e: &Emitter<'_>, insts: &[MInst]) -> Vec<Result<Joined, bool>
                 };
                 let pass = |it: &Access| touches[i + 1..j].iter().all(|other| other.lets_pass(it));
                 let goes_down = !a.is_load && pass(&a);
-                if both.takes(first.offset) && (goes_down || pass(&b)) {
+                if both.takes(first.offset) && !is_split && (goes_down || pass(&b)) {
                     let (at, gone) = if goes_down { (j, i) } else { (i, j) };
                     (all[at], all[gone]) = (Ok(both), Err(false));
                     let [x, y] = [touches[i], touches[j]];
@@ -179,14 +201,8 @@ pub(super) fn join(e: &Emitter<'_>, insts: &[MInst]) -> Vec<Result<Joined, bool>
         }
     }
     for i in 0..insts.len() {
-        let it = match (all[i], touches[i].access) {
-            (Ok(it), _) => it,
-            (Err(true), Some(first)) => Joined {
-                first,
-                second: None,
-                step: None,
-            },
-            _ => continue,
+        let Some(it) = joined_at(&all, &touches, i) else {
+            continue;
         };
         let (base, offset) = (it.first.base, it.first.offset);
         if base == SP || it.names(base) {
@@ -195,6 +211,11 @@ pub(super) fn join(e: &Emitter<'_>, insts: &[MInst]) -> Vec<Result<Joined, bool>
         let is_in_the_way = |j: &usize| {
             touches[*j].is_barrier || (touches[*j].reads | touches[*j].writes) & one(base) != 0
         };
+        let can_follow = |j: &usize| {
+            let other = joined_at(&all, &touches, *j).filter(|_| offset == 0);
+            !touches[*j].is_barrier
+                && other.is_some_and(|it| it.first.base == base && !it.names(base))
+        };
         let step_at = |j: usize| {
             Some((
                 j,
@@ -202,9 +223,18 @@ pub(super) fn join(e: &Emitter<'_>, insts: &[MInst]) -> Vec<Result<Joined, bool>
                     .filter(|&by| it.takes(by) && matches!(all[j], Err(true)))?,
             ))
         };
-        let behind = (i + 1..insts.len().min(i + WINDOW))
-            .find(is_in_the_way)
-            .and_then(step_at);
+        let mut others = (i + 1..insts.len().min(i + WIDE_WINDOW)).filter(is_in_the_way);
+        let moved = |j: usize, by: i32| {
+            let mut it = joined_at(&all, &touches, j).expect("is one");
+            it.first.offset -= by;
+            (j, it)
+        };
+        let behind = others.clone().find(|j| !can_follow(j)).and_then(step_at);
+        let followers: Vec<(usize, Joined)> = behind.map_or(Vec::new(), |(_, by)| {
+            let before = others.by_ref().take_while(can_follow);
+            before.map(|j| moved(j, by)).collect()
+        });
+        let behind = behind.filter(|_| followers.iter().all(|(_, it)| it.takes(it.first.offset)));
         let ahead = || {
             (i.saturating_sub(WINDOW)..i)
                 .rev()
@@ -212,7 +242,12 @@ pub(super) fn join(e: &Emitter<'_>, insts: &[MInst]) -> Vec<Result<Joined, bool>
                 .and_then(step_at)
         };
         let (j, by, is_ahead) = match behind {
-            Some((j, by)) if offset == 0 || offset == by => (j, by, offset != 0),
+            Some((j, by)) if offset == 0 || offset == by => {
+                for (at, it) in followers {
+                    all[at] = Ok(it);
+                }
+                (j, by, offset != 0)
+            }
             _ if offset == 0
                 && let Some((j, by)) = ahead() =>
             {

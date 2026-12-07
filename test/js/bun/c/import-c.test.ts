@@ -1479,6 +1479,43 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
         return (at[0] & 0xf8) == 0x50 || ((at[0] | 2) == 0x83 && at[1] == 0xec) ? 6 : 5; // push, sub rsp
       #endif
       }`,
+    "joined.c": `
+      #define APART __attribute__((noinline))
+      APART float absolute(float x) { return __builtin_fabs(x); }
+      APART long long both(const long long *p) { long long a = p[0] * 3; a ^= a >> 7; a *= 5; a ^= a >> 9; return a + p[1]; }
+      APART int either(int a, int b, volatile int *p) { if (a < 3 || b == 9) return *p; return a; }
+      APART void rotate(unsigned *p) { for (int i = 0; i < 4; i++) p[i] = p[i] << 9 | p[i] >> 23; }
+      APART void some(float *to, const float *from, int n) { for (int i = 0; i < n; i++) if (from[i] > 0) to[i] = from[i] * 3; }
+      APART void only_if(int *p, int a, int b) { int v = b; if (a) v = *p; *p = v + 1; }
+      APART int handed_over(int *p, int keeps) { p[0] = 5; __atomic_store_n(p + 1, !keeps, __ATOMIC_RELEASE); int v = 0; if (keeps) v = p[0]; return v; }
+      #ifdef __aarch64__
+      #define STEP 4
+      #else
+      #define STEP 1
+      #endif
+      static int has(const void *function, int bytes, unsigned mask, unsigned bits) {
+        for (int i = 0; i < bytes; i += STEP) {
+          unsigned word;
+          __builtin_memcpy(&word, (const char *)function + i, 4);
+          if ((word & mask) == bits) return 1;
+        }
+        return 0;
+      }
+      int main(void) {
+      #ifdef __aarch64__
+        return !has(absolute, 8, 0xfffffc00, 0x1e22c000) // fcvt d, s
+          | has(only_if, 16, 0xffe00c00, 0x1a800000) << 1 // csel w
+          | !has(handed_over, 40, 0xffe00c00, 0x1a800000) << 2
+          | (has(both, 8, 0xffc00000, 0xa9400000) // ldp x
+            && has(either, 12, 0xffe00c10, 0x7a400800)) << 3 // ccmp w, #n
+          | has(rotate, 16, 0xffe0fc00, 0x6f204400) << 4 // sri v.4s
+          | has(some, 512, 0xffe0fc00, 0x6e20dc00) << 5; // fmul v.4s
+      #else
+        return !has(absolute, 8, 0xffffff, 0x5a0ff3) // cvtss2sd
+          | has(only_if, 12, 0xf0ff, 0x400f) << 1 // cmov
+          | !has(handed_over, 24, 0xf0ff, 0x400f) << 2;
+      #endif
+      }`,
     "as-left.c": asLeftByParent,
     "address-in-code.c": `void f(void) {}\n__asm__(".text\\n.quad ${isMacOS ? "_" : ""}f");`,
     "unused.c": `void nowhere(void);\nstatic void unused(void) { nowhere(); }\nint main(void) {}`,
@@ -1695,6 +1732,13 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     expect(await build([bunExe(), "out/bits.js"], "--target=bun", "bits.c", "--outdir=out")).toMatchObject({
       stderr: "",
       exitCode: 3,
+    });
+  });
+
+  test("one instruction does the work of two", async () => {
+    expect(await build([bunExe(), "out/joined.js"], "--target=bun", "joined.c", "--outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: isArm64 ? 0b111111 : 0b111,
     });
   });
 

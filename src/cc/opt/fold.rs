@@ -994,6 +994,7 @@ impl Func {
             FABS if matches!(d.op, NEG | FABS) && floats => self.un(FABS, ty, 0, d.a),
             NEG if ty > I64 => return None,
             NEG if d.op == SUB && self.is_only_use(a) => self.bin(SUB, ty, d.b, d.a),
+            NEG if d.op == SELECT => return self.into_arms(d, |f, it| f.un(NEG, ty, 0, it)),
             NEG if d.op == NOT => self.plus(d.a, 1),
             NEG | NOT if let Some((v, c)) = self.as_op(a, ADD) => {
                 let c = self.int(ty, c.wrapping_neg().wrapping_sub((op == NOT) as i64));
@@ -1112,6 +1113,7 @@ impl Func {
             F2I if d.op == ROUND && self.is_arm64 != matches!(d.x, AS_SET | AS_SET_QUIETLY) => {
                 self.un(F2I, ty, x & !ROUNDING | d.x, d.a)
             }
+            F2I | F2U if d.op == F2F && floats && self.ty(d.a) < d.ty => self.un(op, ty, x, d.a),
             F2I if x & ROUNDING == 0 => {
                 let number = self.number_in(a)?;
                 let fits = number > least(ty) as f64 - 1.0 && number < -(least(ty) as f64);
@@ -1135,6 +1137,7 @@ impl Func {
                 let r = self.as_single(d.b)?;
                 self.bin(d.op, F32, l, r)
             }
+            F2F if ty == F32 => return self.as_single(a),
             BITCAST if d.op == FCONST && d.ty == F80 && d.imm() != 0 => return None,
             BITCAST if d.op == FCONST && ty <= I64 => self.int(ty, d.imm()),
             BITCAST if d.op == FCONST && d.imm() == 0 && ty < d.ty => self.float(ty, 0),
@@ -1161,8 +1164,15 @@ impl Func {
     /// The `float` of which this `double` has been made.
     fn as_single(&mut self, v: V) -> Option<V> {
         let d = *self.at(v);
-        if d.op == F2F && d.floats() && self.ty(d.a) == F32 {
+        let widens = |d: &Inst| d.op == F2F && d.floats() && self.ty(d.a) == F32;
+        if widens(&d) {
             return Some(d.a);
+        } else if matches!(d.op, NEG | FABS | ROUND) && d.floats() && widens(self.at(d.a)) {
+            let a = self.at(d.a).a;
+            return Some(match d.op {
+                ROUND => self.intern(Inst { ty: F32, a, ..d }),
+                op => self.un(op, F32, 0, a),
+            });
         } else if d.op == I2F
             && d.floats()
             && self.known[d.a].lo >= -1 << 24
@@ -1408,7 +1418,7 @@ impl Func {
         } else if cc & 15 == C_LT && self.number_in(b) == Some(0.0) && self.is_not_negative(a, 6) {
             return self.int(I32, (cc != C_LT) as i64);
         } else if self.ty(a) != F32
-            && self.at(a).op == F2F
+            && matches!(self.at(a).op, F2F | NEG | FABS | ROUND)
             && let Some(l) = self.as_single(a)
             && let Some(r) = self.as_single(b)
         {

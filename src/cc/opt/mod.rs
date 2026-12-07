@@ -591,10 +591,24 @@ fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
     if !f.is_arm64 && optional!(f, world, "masks", vectors::choose_by_masks(f, patterns)) {
         c = settle(f, c, world, false);
     }
+    for _ in 0..f.is_arm64 as u32 * 4 {
+        if !optional!(
+            f,
+            world,
+            "join",
+            vectors::join_instructions(f, &c, world, (patterns, encoder))
+        ) {
+            break;
+        }
+        c = settle(f, c, world, false);
+    }
     if optional!(f, world, "targets", cases::look_up_targets_late(f, &c)) {
         c = settle(f, c, world, false);
     }
     if optional!(f, world, "cases", cases::fold_by_cases(f, &c)) {
+        c = settle(f, c, world, false);
+    }
+    if f.is_arm64 && optional!(f, world, "chain", choices::chain_tests(f, &c)) {
         c = settle(f, c, world, false);
     }
     let world = &World {
@@ -608,6 +622,7 @@ fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
     entries::find_ways_past_heads(f, &c);
     let c = c.renewed(f);
     f.find_blocks_with_avx2(&c, world.library[library::IF_AVX2 as usize]);
+    _ = f.is_arm64 && optional!(f, world, "pairs", neighbours::find_partners(f, &c, world));
     let (select, emit) = match f.is_arm64 {
         true => (
             arm64::select as fn(_, _, _) -> _,

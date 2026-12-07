@@ -2,7 +2,7 @@
 use super::pairs::{Access, Joined, join};
 use super::*;
 use crate::a64::*;
-use crate::asm::{Bound, Encoder, Manner};
+use crate::asm::{Bound, Encoder, Manner, OF_OPTIMIZER};
 use crate::ir::*;
 use crate::opt::alloc::Allocation;
 use crate::opt::frame::Variables;
@@ -58,6 +58,8 @@ pub(super) struct Emitter<'a> {
     /// The end of the last instruction that has a twin that sets the flags.
     may_set_flags: u32,
     known: Option<Holds>,
+    /// In loops.
+    changing_slots: Vec<Loc>,
     is_supported: bool,
 }
 
@@ -218,7 +220,7 @@ impl Emitter<'_> {
         let is_load = all
             .first()
             .is_some_and(|it| it.how & DEF != 0 && it.r < IN_SLOT);
-        Some(Access {
+        (register != V31).then_some(Access {
             ins,
             log,
             register,
@@ -393,6 +395,19 @@ impl Emitter<'_> {
         self.put(B_COND | (cc ^ 1) as u32 | 2 << 5);
         self.rrr(0x4ea0_1c00, r, yes, yes);
     }
+    pub(super) fn stays_apart(&self, access: &MInst, mark: u8) -> bool {
+        match access.op {
+            READ | WRITE => access.form >> SHIFT_OF_PARTNERS & mark != 0,
+            _ => (self.code.operands_of(access).iter())
+                .any(|it| self.changing_slots.binary_search(&it.r).is_ok()),
+        }
+    }
+    pub(super) fn only_computes(&self, pattern: &MInst) -> bool {
+        let patterns = self.world.patterns_with(pattern.imm as u32);
+        let it = patterns.at(pattern.imm as u32);
+        it.effects & (P_STAYS | P_READS | P_WRITES | P_IS_STATEMENT) == 0
+            && patterns.clobbered(it) == 0
+    }
     fn pattern(&mut self, d: &MInst) {
         let (all, patterns) = (
             self.code.operands_of(d),
@@ -437,7 +452,10 @@ impl Emitter<'_> {
                 self.out
                     .extend(bytes.as_chunks().0.iter().map(|&it| u32::from_le_bytes(it)));
             }
-            _ => self.is_supported = false,
+            _ => {
+                debug_assert!(d.imm as u32 & OF_OPTIMIZER == 0);
+                self.is_supported = false;
+            }
         }
     }
     fn loop_to_change(&mut self, d: &MInst) {
@@ -646,7 +664,7 @@ impl Emitter<'_> {
             step,
         } = it;
         let Some(second) = second else {
-            let (by, when) = step.map_or((0, 0), |it| (it.by, if it.is_ahead { 3 } else { 1 }));
+            let (by, when) = step.map_or((offset, 0), |it| (it.by, 1 + 2 * it.is_ahead as u32));
             return self.rrr(
                 ins & NOT_SCALED | (by as u32 & 0x1ff) << 12 | when << 10,
                 register,
@@ -878,6 +896,11 @@ pub(in crate::opt) fn emit(
     }
     let layout = lay_out(code, &machine(f, code), f.labels);
     let code = &*code;
+    let in_loops = (layout.order.iter()).filter(|&&b| code.blocks[b as usize].is_in_loop);
+    let moves = (in_loops.flat_map(|&b| code.insts_of(b))).filter(|d| d.op == MOVE);
+    let mut changing_slots: Vec<Loc> = moves.map(|d| code.operands_of(d)[0].r).collect();
+    changing_slots.retain(|&it| it >= IN_SLOT);
+    changing_slots.sort_unstable();
     let mut e = Emitter {
         f,
         code,
@@ -893,6 +916,7 @@ pub(in crate::opt) fn emit(
         flags: Flags::default(),
         may_set_flags: NONE,
         known: None,
+        changing_slots,
         is_supported: true,
     };
     let (mut placed, mut flags_left) = (

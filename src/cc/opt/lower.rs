@@ -292,6 +292,7 @@ impl Func {
             self.append(b, call);
             return;
         }
+        let mut waiting = Vec::new();
         for (offset, mt) in self.pieces_of(d.c) {
             let value = if d.op == COPY {
                 let from = self.plus(d.b, offset as i64);
@@ -302,7 +303,10 @@ impl Func {
                 self.vector_of_bytes(mt, &[d.b as u8; 32][..MT_SIZE[mt as usize] as usize])
             };
             let to = self.plus(d.a, offset as i64);
-            self.append(b, Inst::new(STORE, VOID, mt, to, value, 0));
+            waiting.push(Inst::new(STORE, VOID, mt, to, value, 0));
+            if waiting.len() > self.is_arm64 as usize || offset + self.bytes_of(mt) == d.c {
+                waiting.drain(..).for_each(|it| _ = self.append(b, it));
+            }
         }
     }
     /// Ahead of the call.

@@ -90,6 +90,8 @@ impl Func {
         let d = self.at(v);
         match d.op {
             ZEXT | TRUNC => 0,
+            BITCAST if (d.ty > I64) == (self.ty(d.a) > I64) => 0,
+            BITCAST | LANE if self.is_arm64 && (d.ty <= I64 || d.op == BITCAST) => 5,
             DIV..=UMOD | SQRT => 14,
             ADD..=MUL | INSN | FMIN | FMAX if d.ty > I64 => 4,
             MUL | BITCAST => 3,
@@ -634,9 +636,10 @@ impl Finder<'_> {
                     ..
                 } => {
                     stores.iter().for_each(|&it| ledger.remove(f, survey, it));
-                    ledger.saved += *are_read_at_once as u32
-                        * STEPS_LOST_BY_WAITING
-                        * ledger.weight_at(survey.depth_of(stores[0]));
+                    let weight = ledger.weight_at(survey.depth_of(stores[0]));
+                    let go_in_pairs = f.is_arm64 && matches!(f.at(stores[0]).x, I32 | I64);
+                    ledger.saved += *are_read_at_once as u32 * STEPS_LOST_BY_WAITING * weight;
+                    ledger.saved -= go_in_pairs as u32 * (stores.len() as u32 / 2) * weight;
                 }
                 Root::Total { root, .. } => ledger.remove(f, survey, *root),
                 Root::Phis(_) => {}
@@ -758,9 +761,8 @@ impl Finder<'_> {
         if !change.phis.is_empty() {
             let (f, c, delays) = (&*s.m.f, self.survey.c, &s.m.delays);
             let delay_of = |v: V| {
-                delays
-                    .binary_search_by_key(&v, |it| it.0)
-                    .map_or(0, |at| delays[at].1)
+                (delays.binary_search_by_key(&v, |it| it.0))
+                    .map_or_else(|_| f.delay_of_scalar(v), |at| delays[at].1)
             };
             let [new, old] = [
                 delay_of_turn(f, c, &change.phis, &delay_of),

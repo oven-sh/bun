@@ -32,7 +32,8 @@ pub(super) struct Lives {
     /// The part of `placed` that is of this block, as far as it has been looked at.
     seen: Range<usize>,
     candidates: Vec<V>,
-    registers_taken: u32,
+    /// For integers, and for all else.
+    registers_taken: [u32; 2],
     /// By instructions that have had to wait too long.
     delay: u32,
 }
@@ -104,11 +105,12 @@ impl Selector<'_> {
     }
     fn count(&mut self, v: V, lives: bool) {
         if self.lives.of[v as usize].is_counted != lives
-            && self.f.ty(v) <= I64
+            && self.f.ty(v) != VOID
             && !(self.is_trivial)(self, v)
         {
             self.lives.of[v as usize].is_counted = lives;
-            self.lives.registers_taken = self.lives.registers_taken + lives as u32 - !lives as u32;
+            let taken = &mut self.lives.registers_taken[(self.f.ty(v) > I64) as usize];
+            *taken = *taken + lives as u32 - !lives as u32;
         }
     }
     fn reads_of(&self, v: V) -> &[V] {
@@ -229,7 +231,7 @@ impl Selector<'_> {
             it.of[v as usize] = Life::default();
         }
         it.candidates.clear();
-        it.registers_taken = 0;
+        it.registers_taken = [0; 2];
     }
     pub(super) fn end_lives(&mut self) {
         loop {
@@ -271,9 +273,12 @@ impl Selector<'_> {
             .time_of(v)
             .saturating_sub(self.now() + LONGEST_WAIT[1] - 4);
     }
+    pub(super) fn has_plenty_of_registers_for(&self, v: V) -> bool {
+        let taken = self.lives.registers_taken[(self.f.ty(v) > I64) as usize];
+        taken <= if self.f.is_arm64 { 22 } else { 9 }
+    }
     fn longest_wait(&self, v: V) -> u32 {
-        let plenty = if self.f.is_arm64 { 22 } else { 9 };
-        LONGEST_WAIT[(self.f.ty(v) > I64 || self.lives.registers_taken > plenty) as usize]
+        LONGEST_WAIT[(self.f.ty(v) > I64 || !self.has_plenty_of_registers_for(v)) as usize]
     }
     /// If it has just been computed, or is now.
     fn time_of(&self, v: V) -> u32 {

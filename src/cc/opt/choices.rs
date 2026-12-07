@@ -6,6 +6,8 @@ use super::func::*;
 use super::known::*;
 use crate::ir::*;
 
+const MOST_STEPS_FOR_TEST: u32 = 2;
+
 impl Func {
     /// What it takes to compute the value, apart from those that are `at_hand`.
     fn cost_of_computing(&self, v: V, at_hand: &dyn Fn(V) -> bool, depth: u32) -> u32 {
@@ -37,7 +39,11 @@ impl Func {
     }
     /// It is needed for the branch at the end of the block or just ahead of it, or computed ahead of the loop.
     fn is_computed_by(&self, b: B, v: V) -> bool {
-        let mut last = self.block(b).insts.iter().rev().take(4);
+        let above = match self.block(b).preds[..] {
+            [p] => self.block(p).insts.last(),
+            _ => None,
+        };
+        let mut last = self.block(b).insts.iter().rev().take(4).chain(above);
         self.rank[v] < self.rank[self.last(b)]
             || (self.uses[v] > 1
                 && last.any(|&it| self.operands(it).any(|it| self.is_made_of(it, v, 3))))
@@ -76,6 +82,22 @@ impl Func {
         }
         has_changed
     }
+    /// The address is read or written in any case.
+    fn is_accessed_around(&self, [b, join]: [B; 2], load: &Inst) -> bool {
+        let goes_on = |&&v: &&V| match self.at(v).op {
+            LOAD | STORE => self.at(v).fl & (VOLATILE | IN_ORDER) == 0,
+            op => matches!(op, NOP | ASSUME | PREFETCH | COPY | ZERO | DIV..=UMOD | BR),
+        };
+        let (ahead, behind) = (&self.block(b).insts, &self.block(join).insts);
+        let mut near = (ahead.iter().rev().take_while(goes_on).take(8))
+            .chain(behind.iter().take_while(goes_on).take(8));
+        near.any(|&v| {
+            let d = self.at(v);
+            matches!(d.op, LOAD | STORE)
+                && self.find(d.a) == self.find(load.a)
+                && self.bytes_of(d.x) >= self.bytes_of(load.x)
+        })
+    }
     /// What both ways read first is read ahead of the branch. So is what one reads, if that is all it does.
     fn hoist_loads(&mut self, b: B, objects: &Objects<'_>) -> bool {
         let [x, y] = [self.block(b).succs[0], self.block(b).succs[1]];
@@ -109,7 +131,8 @@ impl Func {
                     .merely_leads_to(other)
                     .is_some_and(|to| self.block(it).succs[..] == [to])
                 && self.block(self.block(it).succs[0]).phis.len() == 1
-                && objects.is_always_there(self, &objects.place_of(self, self.at(load)))
+                && (objects.is_always_there(self, &objects.place_of(self, self.at(load)))
+                    || self.is_accessed_around([b, self.block(it).succs[0]], self.at(load)))
             {
                 self.insts[load].fl &= !IS_ALIGNED;
                 hoist(self, it);
@@ -152,9 +175,11 @@ impl Func {
             if self.ty(phi) > I64 && !(are_compared || is_cheap) {
                 return false;
             }
-            let at_hand = |v: V| self.is_computed_by(b, v);
-            cost +=
-                1 + self.cost_of_computing(p, &at_hand, 4) + self.cost_of_computing(q, &at_hand, 4);
+            let own_cost = |v: V, other: V| {
+                let is_free = |it: V| self.is_computed_by(b, it) || self.is_made_of(other, it, 4);
+                self.cost_of_computing(v, &is_free, 4)
+            };
+            cost += 1 + own_cost(p, q) + own_cost(q, p);
             chosen.push((phi, p, q));
         }
         let is_foreseen = end.x != 0 || self.block(x).is_cold != self.block(y).is_cold;
@@ -178,8 +203,16 @@ impl Func {
     fn merely_tests(&self, b: B) -> bool {
         self.block(b).insts.len() == 1 && self.block(b).preds.len() == 1 && self.block(b).label == 0
     }
+    fn length_of_alternatives(&self, v: V) -> u32 {
+        let d = self.at(v);
+        match d.op {
+            CMP if d.floats() && self.ty(d.a) <= F64 => 1,
+            OR if d.fl & FINAL != 0 => 1 + self.length_of_alternatives(d.b),
+            _ => 100,
+        }
+    }
     /// Two tests in a row, each of which may lead to the same place.
-    fn join_tests(&mut self, b: B) -> bool {
+    fn join_tests(&mut self, b: B, chains_in: Option<&Cfg>) -> bool {
         for first in 0..2 {
             let (out, next) = (self.block(b).succs[first], self.block(b).succs[1 - first]);
             let Some(goal) = self.merely_leads_to(out) else {
@@ -201,13 +234,26 @@ impl Func {
                 let (p, q) = (self.find(self.end(b).a), self.find(self.end(next).a));
                 let p = if first == 0 { p } else { self.negated(p) };
                 let q = if second == 0 { q } else { self.negated(q) };
-                if self.at(p).op != CMP
-                    || self.at(q).op != CMP
-                    || self.cost_of_computing(q, &|v| self.is_computed_by(b, v), 4) > 4
-                {
+                let cost = |v: V| self.cost_of_computing(v, &|v| self.is_computed_by(b, v), 5);
+                let either = if self.at(p).op != CMP {
                     continue;
-                }
-                let Some(either) = self.both_conditions(OR, p, q) else {
+                } else if let Some(c) = chains_in {
+                    let l = c.loop_of[b as usize];
+                    let is_foreseen = self.end(b).x | self.end(next).x != 0
+                        || [goal, next, rest]
+                            .iter()
+                            .any(|&it| self.block(it).is_cold || (l != NONE && !c.is_in(it, l)));
+                    let count = self.length_of_alternatives(q);
+                    if is_foreseen || count > 3 || cost(q) > MOST_STEPS_FOR_TEST * count {
+                        continue;
+                    }
+                    self.intern(Inst::new(OR, I32, 0, p, q, 0).with(FINAL))
+                } else if self.at(q).op == CMP
+                    && cost(q) <= 4
+                    && let Some(either) = self.both_conditions(OR, p, q)
+                {
+                    either
+                } else {
                     continue;
                 };
                 let last = self.last(b);
@@ -356,10 +402,24 @@ pub(super) fn save_branches(f: &mut Func, order: &[B], c: &Cfg, world: &World<'_
         }
         let end = f.end(b);
         has_changed |= match end.op {
-            BR => f.hoist_loads(b, &objects) | (f.choose_without_branch(b) || f.join_tests(b)),
+            BR => {
+                f.hoist_loads(b, &objects) | (f.choose_without_branch(b) || f.join_tests(b, None))
+            }
             SWITCH => f.join_cases(b),
             _ => false,
         };
+    }
+    has_changed
+}
+
+/// ARM64 can make a comparison depend on the one before. Uses have been counted, and a sweep has to follow.
+pub(super) fn chain_tests(f: &mut Func, c: &Cfg) -> bool {
+    let mut has_changed = false;
+    for &b in c.order.iter().rev() {
+        has_changed |= !f.block(b).insts.is_empty()
+            && f.end(b).op == BR
+            && may!(f, "chain {b}")
+            && f.join_tests(b, Some(c));
     }
     has_changed
 }

@@ -46,6 +46,8 @@ const THROUGH_WORD_WITH_CODE: u8 = 2;
 const IS_VOLATILE: u8 = 1;
 /// Of a store.
 const OF_ZERO: u8 = 2;
+/// Of an access: by so many bits `NOT_WITH_LOWER` and `NOT_WITH_HIGHER` are shifted.
+const SHIFT_OF_PARTNERS: u8 = 2;
 /// Of a branch: it looks at a register, and `imm` is the instruction.
 const WITHOUT_FLAGS: u8 = 1;
 /// If the first register that it looks at has the number, it has it in all 64 bits.

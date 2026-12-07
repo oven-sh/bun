@@ -122,7 +122,8 @@ impl Loads<'_> {
             };
             match d.op {
                 LOAD | STORE if d.fl & (VOLATILE | IN_ORDER) == 0 => {
-                    if d.op == LOAD && self.f.base_and_offset(d.a).0 != place.base {
+                    let is_far = self.f.is_arm64 && (d.ty > I64) != (load.ty > I64);
+                    if d.op == LOAD && (is_far || self.f.base_and_offset(d.a).0 != place.base) {
                         continue;
                     }
                     let bytes = self.f.bytes_of(d.x);
@@ -171,6 +172,7 @@ impl Loads<'_> {
             if self.f.block(b).preds.len() > MOST_PREDS {
                 return false;
             }
+            let is_first = self.seen.is_empty();
             for i in 0..self.f.block(b).preds.len() {
                 let p = self.f.block(b).preds[i];
                 let there = self.translated(address, b, i as u32, 4);
@@ -179,10 +181,13 @@ impl Loads<'_> {
                     .get(self.number_of[p as usize] as usize)
                     .filter(|it| it.0 == p);
                 if let Some(known) = known {
-                    if there.unwrap_or(0) != known.1 {
+                    if there.unwrap_or(0) == known.1 {
+                        continue;
+                    } else if is_first {
                         return false;
                     }
-                    continue;
+                    self.seen[self.number_of[b as usize] as usize].2 = AtEnd::Unknown;
+                    break;
                 } else if self.seen.len() == MOST_BLOCKS {
                     return false;
                 }

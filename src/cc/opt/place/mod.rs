@@ -136,6 +136,25 @@ impl Selector<'_> {
     pub(super) fn is_due(&self, v: V) -> bool {
         self.planned_in[v as usize] == self.at && self.register_of[v as usize] == 0
     }
+    /// Of an access, or of what has it in itself.
+    fn partner_of(&self, v: V) -> Option<V> {
+        let d = self.f.at(v);
+        let has_it = d.op == SEXT && self.is_fused(d.a);
+        let other = *self.f.partners.get(if has_it { d.a } else { v } as usize)?;
+        if other == 0 || self.is_fused(other) != has_it {
+            return None;
+        }
+        let other = if has_it {
+            self.user_of[other as usize]
+        } else {
+            other
+        };
+        let is_ready = match self.f.at(other).floats() {
+            true => self.is_due(other),
+            false => self.register_of[other as usize] == 0,
+        };
+        (is_ready && (d.op == STORE || self.has_plenty_of_registers_for(other))).then_some(other)
+    }
     fn carried_with(&self, v: V) -> Option<Carried> {
         let at = self.place_in_carried.get(v as usize)?.checked_sub(1)?;
         Some(self.carried[at as usize])
@@ -299,6 +318,9 @@ impl Selector<'_> {
                     self.wait_for_operands(top);
                 }
                 (self.emit)(self, top);
+                if let Some(other) = self.partner_of(top) {
+                    (self.emit)(self, other);
+                }
                 if ends_lives {
                     self.end_lives();
                 }
@@ -694,16 +716,20 @@ impl Selector<'_> {
     fn fill_block(&mut self, planned: &[V], early: &[(u32, V)]) {
         let (f, b, mut needed) = (self.f, self.at, Vec::new());
         let (&end, rest) = f.block(b).insts.split_last().expect("has an end");
-        let mut early = early.iter().peekable();
+        let (mut early, mut done) = (early.iter().peekable(), 0);
         for (&v, i) in rest.iter().zip(1..) {
-            if !self.is_fused(v) && self.register_of[v as usize] == 0 {
+            if !self.is_fused(v) && self.register_of[v as usize] == 0 && v != done {
+                let both = [Some(v), self.partner_of(v)].into_iter().flatten();
                 needed.clear();
-                (self.needs)(self, v, b, &mut needed);
+                (both.clone()).for_each(|it| (self.needs)(self, it, b, &mut needed));
                 self.compute_all(&needed);
                 self.wait_for_operands(v);
-                (self.emit)(self, v);
-                if self.register_of[v as usize] == 0 {
-                    self.note_done(v);
+                for it in both {
+                    (self.emit)(self, it);
+                    if self.register_of[it as usize] == 0 {
+                        self.note_done(it);
+                        done = it;
+                    }
                 }
             }
             self.reached = i;

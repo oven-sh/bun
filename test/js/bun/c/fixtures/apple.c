@@ -24,7 +24,14 @@ static void show(const void *it) {
 }
 static const void *same(void) { return __builtin___CFStringMakeConstantString("one"); }
 
+__private_extern__ int declared_first;
+__private_extern__ int of_this_program(void) { return declared_first + 1; }
+__private_extern__ int declared_first = 4;
+__private_extern__ inline __attribute__((gnu_inline)) int defined_here(int x) { return x * 2; }
+static int (*volatile by_address)(int) = defined_here;
+
 int main(void) {
+  printf("%d\n", by_address(of_this_program()));
   struct literal ten = { 0, 0, 0, (void *)add, 10 }, twenty = { 0, 0, 0, (void *)add, 20 }, wide = { 0, 0, 0, (void *)spread, 7 };
   adder blocks[] = { (adder)(void *)&ten, (int (^)(int))(void *)&twenty };
   int total = 0;

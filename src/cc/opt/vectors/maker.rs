@@ -24,8 +24,16 @@ pub(super) struct Maker<'a> {
     pub(super) delays: Vec<(V, u32)>,
 }
 
-fn delay_of(description: &str) -> u32 {
+fn changes_kind_of_register(description: &str, arch: Arch) -> bool {
+    let has = |word: &[u8; 2]| bun_highway::memmem(description.as_bytes(), word).is_some();
+    arch == Arch::Arm64 && [b"%w", b"%x"].into_iter().any(has)
+}
+
+fn delay_of(description: &str, arch: Arch) -> u32 {
     let has = |word: &&str| bun_highway::memmem(description.as_bytes(), word.as_bytes()).is_some();
+    if changes_kind_of_register(description, arch) {
+        return 6;
+    }
     let kinds: [(&[&str], u32); 4] = [
         (&["div", "sqrt"], 14),
         (&["pmulld"], 10),
@@ -40,7 +48,7 @@ fn delay_of(description: &str) -> u32 {
     kinds
         .iter()
         .find(|it| it.0.iter().any(has))
-        .map_or(1, |it| it.1)
+        .map_or(1 + (arch == Arch::Arm64) as u32, |it| it.1)
 }
 
 fn cost_of(description: &str) -> u32 {
@@ -179,7 +187,7 @@ impl Registers for Maker<'_> {
         } else if let (false, Err(at)) =
             (is_at_hand, self.delays.binary_search_by_key(&v, |it| it.0))
         {
-            self.delays.insert(at, (v, delay_of(description)));
+            self.delays.insert(at, (v, delay_of(description, arch)));
             // Many processors have only one unit for them.
             let moves_lanes = [
                 "shuf", "unpck", "insert", "movlh", "alignr", "pinsr", "pextr", "pack",
@@ -192,6 +200,7 @@ impl Registers for Maker<'_> {
                 self.charge(v, moves_lanes.iter().any(has) as u32),
             );
             self.cost = cost + (self.cost - cost) / 2;
+            self.charge(v, changes_kind_of_register(description, arch) as u32);
             self.charge(v, cost_of(description));
         }
         v
@@ -221,6 +230,7 @@ impl Registers for Maker<'_> {
         let size = MT_SIZE[d.ty as usize] as usize;
         match d.op {
             FCONST if d.ty > F80 => bytes[..size].fill(d.b as u8),
+            FCONST if d.ty == F80 => return None,
             CONST | FCONST => bytes[..size].copy_from_slice(&d.imm().to_le_bytes()[..size]),
             VCONST => {
                 let words = self.f.extra.slice(d.b, d.b + d.c).iter();

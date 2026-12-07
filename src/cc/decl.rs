@@ -499,7 +499,7 @@ impl Tu {
             storage: 0,
             at,
         };
-        let (mut seen, mut longs, mut q) = (0u32, 0, 0);
+        let (mut seen, mut longs, mut q, mut is_private) = (0u32, 0, 0, false);
         let (mut atomic, mut is_complex, mut is_auto) = (false, false, false);
         loop {
             let k = self.tok.k();
@@ -525,7 +525,10 @@ impl Tu {
                     longs += (k == K_LONG) as u32;
                 }
                 K_CONST => q |= Q_CONST,
-                K_TYPEDEF..=K_REGISTER => s.storage = k,
+                K_TYPEDEF..=K_REGISTER => {
+                    s.storage = k;
+                    is_private = k == K_EXTERN && self.spell(self.tok) != b"extern";
+                }
                 K_STRUCT | K_UNION => {
                     s.ty = self.record(k, &mut s.at)?;
                     continue;
@@ -630,6 +633,8 @@ impl Tu {
         }
         if s.at.fl & A_CONSTEXPR != 0 {
             s.storage = K_STATIC;
+        } else if is_private && s.at.fl & A_INLINE != 0 {
+            s.storage = 0;
         }
         if is_complex {
             s.ty = self.complex_of(s.ty)?;

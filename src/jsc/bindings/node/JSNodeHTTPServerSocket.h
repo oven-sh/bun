@@ -110,7 +110,7 @@ public:
     bool onPeerEnded();
     /* Node's parser.finish(), for the socket's 'end' listener. Returns whether the stream ended inside a message. */
     bool finishParsing();
-    void onUpgradeBodyEnded();
+    void onUpgradeBodyEnded(std::span<const uint8_t> head);
     void onHandshake(int success, us_bun_verify_error_t verifyError);
     /* Hands the connection to the socket handle for good, for the request of the current response. Returns false if it's closed. */
     bool leaveHttp(bool restOfReadTaken);

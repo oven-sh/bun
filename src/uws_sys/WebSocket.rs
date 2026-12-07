@@ -427,21 +427,19 @@ impl<const SSL: bool> Response<SSL> {
         let mut len = 0;
         let parked = c::uws_res_parked_bytes(SSL.into(), socket, &mut len);
         // SAFETY: an open HTTP socket, which holds those bytes until it vacates the room for the state.
-        let (ws, mut early_frames) = unsafe {
-            let early_frames = bun_core::ffi::slice(parked, len).to_vec();
+        let (ws, early_frames) = unsafe {
+            let early_frames = Box::from(bun_core::ffi::slice(parked, len));
             c::uws_res_destroy_for_upgrade(SSL.into(), socket);
             let ws = ctx.take_socket(socket, SSL, data, deflate_params);
             (ws, early_frames)
         };
         // Every reason for a pause belonged to the HTTP connection.
         ws.socket().resume();
-        ws.cork_always(|| {
-            ws.emit(Event::Open);
-            // From a client that didn't wait for the 101 (RFC 6455 4.1).
-            if len != 0 && !ws.has_stopped_reading() {
-                on_data(socket, early_frames.as_mut_ptr(), len as c_int);
-            }
-        });
+        ws.state().early_frames.set(early_frames);
+        ws.cork_always(|| ws.emit(Event::Open));
+        if len != 0 && !ws.has_stopped_reading() {
+            ws.socket().request_writable();
+        }
         true
     }
 }
@@ -532,6 +530,8 @@ struct State {
     has_timed_out: Cell<bool>,
     /// A send reported backpressure, and no drain event has seen an empty buffer since.
     needs_drain_event: Cell<bool>,
+    /// From a client that didn't wait for the 101 (RFC 6455 4.1). The socket's next event reads them, when `upgrade()` has returned.
+    early_frames: Cell<Box<[u8]>>,
 }
 
 impl State {
@@ -549,6 +549,7 @@ impl State {
             is_close_frame_sent: Cell::new(false),
             has_timed_out: Cell::new(false),
             needs_drain_event: Cell::new(false),
+            early_frames: Cell::default(),
         }
     }
 
@@ -558,7 +559,7 @@ impl State {
 }
 
 const STATE_OFFSET: usize = 56;
-const _: () = assert!(size_of::<State>() <= 128 && align_of::<State>() <= 8);
+const _: () = assert!(size_of::<State>() <= 144 && align_of::<State>() <= 8);
 
 #[derive(Clone, Copy)]
 pub struct AnyWebSocket(*mut us_socket_t);
@@ -1057,11 +1058,25 @@ static VTABLE: VTable = VTable {
 extern "C" fn on_data(socket: &us_socket_t, data: *mut u8, len: c_int) -> *mut us_socket_t {
     let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
-    let state = ws.state();
+    read_early_frames(ws);
     // SAFETY: the loop lends what it read for the call.
-    let data = unsafe { core::slice::from_raw_parts_mut(data, len as usize) };
-    if state.is_shutting_down() {
-        return socket;
+    read_frames(ws, unsafe {
+        core::slice::from_raw_parts_mut(data, len as usize)
+    });
+    socket
+}
+
+fn read_early_frames(ws: AnyWebSocket) {
+    let mut early_frames = ws.state().early_frames.take();
+    if !early_frames.is_empty() {
+        read_frames(ws, &mut early_frames);
+    }
+}
+
+fn read_frames(ws: AnyWebSocket, data: &mut [u8]) {
+    let state = ws.state();
+    if ws.has_stopped_reading() {
+        return;
     }
     // The rest of a TLS read arrives after a pause too.
     if !ws.is_paused() {
@@ -1078,13 +1093,16 @@ extern "C" fn on_data(socket: &us_socket_t, data: *mut u8, len: c_int) -> *mut u
         }
     }
     c::uws_socket_uncork(ws.socket());
-    socket
 }
 
 extern "C" fn on_writable(socket: &us_socket_t) -> *mut us_socket_t {
     let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
-    if ws.socket().is_shutdown() {
+    // `resume` polls for writable too.
+    if !ws.is_paused() {
+        read_early_frames(ws);
+    }
+    if ws.socket().is_closed() || ws.socket().is_shutdown() {
         return socket;
     }
     let state = ws.state();
@@ -1131,6 +1149,7 @@ extern "C" fn on_close(socket: &us_socket_t, _: c_int, reason: *mut c_void) -> *
     state.reader.borrow_mut().release();
     state.compressor.take();
     state.decompressor.take();
+    state.early_frames.take();
     c::uws_socket_clear_buffer(ws.socket());
     socket
 }
@@ -1157,6 +1176,7 @@ extern "C" fn on_timeout(socket: &us_socket_t) -> *mut us_socket_t {
 extern "C" fn on_end(socket: &us_socket_t) -> *mut us_socket_t {
     let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
+    read_early_frames(ws);
     c::uws_socket_uncork_without_sending(ws.socket());
     ws.socket().close(CloseCode::normal);
     socket

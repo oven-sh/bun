@@ -178,6 +178,8 @@ export const isNamedPipeSocket = b.fn({ args: { socket: SocketHandle }, returns:
 /** Node's `handle.hasPendingRead()`: data, a FIN or an error that the loop has not polled for yet. */
 export const hasPendingRead = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
 export const getBytesRead = b.fn({ args: { socket: SocketHandle }, returns: b.f64 });
+/** Dispatches the data that is queued for a plain socket that reads, before the event loop polls it. The end of the stream stays for the event loop. */
+export const readQueuedData = b.fn({ args: { socket: SocketHandle }, capability: "js" });
 
 // `bun:internal-for-testing`
 export const createSocketPair = b.fn({ ...js, returns: b.array(b.i32) });

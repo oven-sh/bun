@@ -755,6 +755,9 @@ void us_socket_resume(us_socket_r s);
 void us_socket_pause(us_socket_r s);
 #ifndef WIN32
 void us_socket_read_now(us_socket_r s);
+/* Dispatches the data that the kernel has queued for a plain socket that reads, before the loop polls it.
+ * The peer's FIN stays for the loop. */
+void us_socket_read_queued_data(us_socket_r s);
 #endif
 
 #ifdef __cplusplus

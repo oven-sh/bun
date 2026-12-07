@@ -765,9 +765,9 @@ describe("fs.watch", () => {
       let onEvent = () => {};
       const nextEvent = () => new Promise<void>(resolve => (onEvent = resolve));
       const watcher = fs.watch(watched, { recursive: target === "recursive" }, () => onEvent());
+      const watching = nextEvent();
+      const interval = repeat(() => fs.appendFileSync(file, "x"));
       try {
-        const watching = nextEvent();
-        const interval = repeat(() => fs.appendFileSync(file, "x"));
         await watching;
         clearInterval(interval);
 
@@ -777,6 +777,7 @@ describe("fs.watch", () => {
           await event;
         }
       } finally {
+        clearInterval(interval);
         watcher.close();
       }
     },
@@ -2053,14 +2054,13 @@ describe("fs.promises.watch", () => {
       const iterator = fs.promises
         .watch(p(""), { maxQueue: 16, overflow: "error", ignore } as any)
         [Symbol.asyncIterator]();
+      let made = 0;
+      const interval = repeat(() => {
+        for (let i = 0; i < 8; i++) fs.mkdirSync(p(`d${made++}`));
+      });
       try {
         // Takes the first event. After it nothing reads: the queue has room for 16, and one more is too many.
-        const first = iterator.next();
-        let made = 0;
-        const interval = repeat(() => {
-          for (let i = 0; i < 8; i++) fs.mkdirSync(p(`d${made++}`));
-        });
-        expect((await first).done).toBe(false);
+        expect((await iterator.next()).done).toBe(false);
         while (seen < 1 + 16 + 1) await new Promise(resolve => setImmediate(resolve));
         clearInterval(interval);
 
@@ -2071,6 +2071,7 @@ describe("fs.promises.watch", () => {
         });
         expect(await iterator.next()).toEqual({ value: undefined, done: true });
       } finally {
+        clearInterval(interval);
         await iterator.return?.();
       }
     });

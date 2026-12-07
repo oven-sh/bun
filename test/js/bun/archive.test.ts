@@ -315,6 +315,84 @@ describe("Bun.Archive", () => {
       }).toThrow();
     });
 
+    test("throws for an object that keeps its contents outside of its properties", async () => {
+      using dir = tempDir("archive-opaque", {});
+      const tar = await new Bun.Archive({ "a.txt": "hello" }).bytes();
+      const stream = new Blob([tar]).stream();
+      const opaque: any[] = [
+        stream,
+        new ReadableStream(),
+        new Response(tar),
+        new Request("http://localhost/", { method: "POST", body: tar }),
+        Promise.resolve({ "a.txt": "hello" }),
+        new Map([["a.txt", "hello"]]),
+        new Set(["a.txt"]),
+        new Headers({ "a.txt": "hello" }),
+        new FormData(),
+        new Date(),
+        () => {},
+        new Proxy(new Map([["a.txt", "hello"]]), {}),
+        new Proxy(new Blob([tar]), {}),
+        // An empty name is not an entry.
+        Object.assign(new Map(), { "": "" }),
+      ];
+      for (const data of [...opaque, new Bun.Archive(tar)]) {
+        for (const options of [undefined, { format: "tar" }, { compress: "gzip" }] as const) {
+          expect(() => new Bun.Archive(data, options)).toThrow(
+            expect.objectContaining({
+              name: "TypeError",
+              message: "Expected an object, Blob, TypedArray, or ArrayBuffer",
+            }),
+          );
+        }
+      }
+      for (const data of opaque) {
+        for (const [name, options] of [
+          ["a.tar"],
+          ["a.tar.gz", { compress: "gzip" }],
+          ["a.zip", { format: "tar" }],
+        ] as const) {
+          expect(() => Bun.Archive.write(join(String(dir), name), data, options)).toThrow(
+            expect.objectContaining({
+              name: "TypeError",
+              message: "Expected an object, Blob, TypedArray, ArrayBuffer, or Archive",
+            }),
+          );
+        }
+      }
+      expect(stream.locked).toBe(false);
+      expect(readdirSync(String(dir))).toEqual([]);
+    });
+
+    test("accepts an object that keeps its entries in its properties", async () => {
+      class Empty {}
+      class Files {
+        "a.txt" = "hello";
+      }
+      const empty = await new Bun.Archive({}).bytes();
+      expect(empty).toHaveLength(10240);
+      for (const data of [new Empty(), Object.create(null), new Proxy({}, {}), []] as any[]) {
+        expect(await new Bun.Archive(data).bytes()).toEqual(empty);
+        expect(await new Bun.Archive(data, { format: "tar" }).bytes()).toEqual(empty);
+      }
+      // Without a format, a Blob that has no bytes is an object that has no entries.
+      expect(await new Bun.Archive(new Blob([])).bytes()).toEqual(empty);
+      const texts = async (data: any) =>
+        Object.fromEntries(
+          await Promise.all(
+            [...(await new Bun.Archive(data).files())].map(async ([name, file]) => [name, await file.text()]),
+          ),
+        );
+      for (const data of [
+        new Files(),
+        new Proxy({ "a.txt": "hello" }, {}),
+        Object.assign(Object.create(null), { "a.txt": "hello" }),
+        Object.assign([], { "a.txt": "hello" }),
+      ]) {
+        expect(await texts(data)).toEqual({ "a.txt": "hello" });
+      }
+    });
+
     test("converts non-string/buffer values to strings", async () => {
       // @ts-expect-error - testing runtime behavior
       const archive = new Bun.Archive({ "file.txt": 123 }, {});

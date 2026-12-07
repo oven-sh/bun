@@ -515,12 +515,10 @@ pub(super) struct Declaring {
 }
 
 /// Selects whether a class or interface shape includes the members of its base types
-/// (`resolveObjectTypeMembers`), of the first base types (see `inheriting`), or only the ones it declares
-/// (`resolveDeclaredMembers`).
+/// (`resolveObjectTypeMembers`) or only the ones it declares (`resolveDeclaredMembers`).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum BaseMembers {
     Omitted,
-    First(usize),
     Inherited,
 }
 
@@ -1570,150 +1568,6 @@ impl<'p, 's> Checker<'p, 's> {
             && self.files().has_members_table(target)
     }
 
-    /// The shape of `ty`, a reference to the class or interface `target`, which is stored under `key`. `under` is
-    /// `mapper` of `resolveObjectTypeMembers`, if the shape isn't the one of the declared type.
-    fn shape_of_reference(
-        &mut self,
-        ty: TypeId,
-        target: Sym,
-        (key, under): (TypeId, MapperId),
-        binding: MemberBinding,
-        (are_provisional, depends_on_state): (bool, bool),
-    ) -> Built<'p> {
-        // `getResolvedMembersOrExportsOfSymbol`: while the late-bound names are being
-        // resolved, the members with literal names are available.
-        self.shape_memo_bound(
-            binding,
-            key,
-            |c| {
-                if are_provisional && key == ty {
-                    c.mark_tainted_from(c.frames.len() - 1);
-                }
-                if depends_on_state {
-                    c.note_state_was_read();
-                }
-                let bases = BaseMembers::Inherited;
-                c.build_declared_shape(target, under, binding, bases, Some(key), Some(ty))
-            },
-            |c| {
-                // `resolveObjectTypeMembers`: the declared members, then the base types,
-                // then the members of those.
-                let is_bound = !c.is_late_binding(key);
-                if !is_bound && !c.files().has_members_table(target) {
-                    return c.resolve_members_from_nil_links(ty, target, under);
-                }
-                if !is_bound {
-                    c.note_members_from_early_symbols(target, false);
-                }
-                let in_place = c.inheriting.iter().rev().find(|it| it.0 == key);
-                let (binding, bases) = if is_bound && let Some(&(.., many)) = in_place {
-                    (MemberBinding::Late, BaseMembers::First(many))
-                } else if is_bound && c.base_types_so_far.iter().any(|it| it.0 == target) {
-                    (MemberBinding::Late, BaseMembers::Inherited)
-                } else {
-                    (MemberBinding::Early, BaseMembers::Inherited)
-                };
-                c.build_declared_shape(target, under, binding, bases, None, Some(ty))
-            },
-        )
-    }
-
-    /// True if an intersection is a base type of the class or interface `sym`, or of one of its base types.
-    fn inherits_from_intersection(&mut self, sym: Sym) -> bool {
-        self.inherits_from_intersection_past(sym, &mut Default::default())
-    }
-
-    fn inherits_from_intersection_past(
-        &mut self,
-        sym: Sym,
-        asked: &mut crate::util::FxHashSet<Sym>,
-    ) -> bool {
-        (self.base_types(sym).iter()).any(|&base| match *self.data(base) {
-            TypeData::Intersection(_) => true,
-            TypeData::Ref { target, .. } => {
-                target != sym
-                    && asked.insert(target)
-                    && self.inherits_from_intersection_past(target, asked)
-            }
-            _ => false,
-        })
-    }
-
-    /// True if one of the properties that were inherited from an intersection, and that several of its constituents
-    /// have, has a type that requests members of `this` when it's instantiated, like `this["p"]` or `keyof this`.
-    ///
-    /// `createUnionOrIntersectionProperty` requests the types of such properties at once, and the heir has only the
-    /// members that it declares at that point. So `this["p"]` is `unknown` in an heir that doesn't declare `p`. That's not
-    /// the type in the members that all instantiations of the heir share, where `this` is a type parameter.
-    fn has_combined_types_with_this(&mut self, resolved: &'p Resolved<'p>) -> bool {
-        resolved.shape.props.iter().any(|prop| match &prop.source {
-            PropSource::Intersected(_, parts) => self.combines_types_with_this(parts),
-            _ => false,
-        })
-    }
-
-    /// `parts` are the properties that an intersection's property combines. Only annotated types are examined.
-    fn combines_types_with_this(&mut self, parts: &[Prop]) -> bool {
-        parts.iter().any(|part| match &part.source {
-            PropSource::Symbol(sym) => {
-                let is_annotated = (self.declarations_of_property(*sym).iter()).any(|&(file, decl)| {
-                    matches!(decl, Decl::Member(m) if self.hir(file)[m].kind == MemberKind::Property
-                        && self.hir(file)[m].ty.is_some())
-                });
-                is_annotated && {
-                    let ty = self.type_of_symbol(*sym);
-                    self.is_resolved_by_instantiation(ty)
-                }
-            }
-            PropSource::Intersected(_, parts) => self.combines_types_with_this(parts),
-            _ => false,
-        })
-    }
-
-    /// True if instantiating `ty` can request members of a type argument. The members of an object type are instantiated
-    /// when they're requested.
-    fn is_resolved_by_instantiation(&self, ty: TypeId) -> bool {
-        let resolved = tf::INDEX
-            | tf::INDEXED_ACCESS
-            | tf::CONDITIONAL
-            | tf::SUBSTITUTION
-            | tf::TEMPLATE_LITERAL
-            | tf::STRING_MAPPING;
-        if !self.has_type_variables(ty) {
-            return false;
-        }
-        match self.data(ty) {
-            TypeData::Union(members) | TypeData::Intersection(members) => {
-                (members.iter()).any(|&member| self.is_resolved_by_instantiation(member))
-            }
-            TypeData::Ref { args, .. } | TypeData::Tuple { elems: args, .. } => {
-                (args.actual().unwrap_or_default().iter())
-                    .any(|&arg| self.is_resolved_by_instantiation(arg))
-            }
-            _ => self.flags(ty) & resolved != 0,
-        }
-    }
-
-    /// `props` is what a class or interface has just inherited from one base type. See `has_combined_types_with_this`.
-    fn request_combined_types(&mut self, props: &[Prop<'s>]) {
-        for prop in props {
-            let PropSource::Intersected(whole, parts) = &prop.source else {
-                continue;
-            };
-            if prop.mapper != MapperId::IDENTITY || !self.combines_types_with_this(parts) {
-                continue;
-            }
-            let (hits, limits) = (self.members_in_place_hits, self.limits);
-            let ty = self.type_of_intersected_prop(prop, *whole, parts);
-            // `links.resolvedType` is assigned, even though it was computed from members in place.
-            if self.members_in_place_hits != hits && self.limits == limits {
-                self.task.stop_writing_immediately();
-                let key = (*whole, prop.name);
-                (self.p.intersected_props).insert(&self.task, key, ty, Stored::new());
-            }
-        }
-    }
-
     /// `members` for a type with no cached entry.
     fn members_on_cache_miss(&mut self, ty: TypeId) -> Option<Members<'p>> {
         let scope = self.begin_scope();
@@ -1868,36 +1722,42 @@ impl<'p, 's> Checker<'p, 's> {
                 if this == ty {
                     self.references_in_resolution.push((ty, false));
                 }
-                let mut resolved = self.shape_of_reference(
-                    ty,
-                    target,
-                    (key, under),
+                // `getResolvedMembersOrExportsOfSymbol`: while the late-bound names are being
+                // resolved, the members with literal names are available.
+                let mut resolved = self.shape_memo_bound(
                     binding,
-                    (are_provisional, depends_on_state),
+                    key,
+                    |c| {
+                        if are_provisional && key == ty {
+                            c.mark_tainted_from(c.frames.len() - 1);
+                        }
+                        if depends_on_state {
+                            c.note_state_was_read();
+                        }
+                        let bases = BaseMembers::Inherited;
+                        c.build_declared_shape(target, under, binding, bases, Some(key), Some(ty))
+                    },
+                    |c| {
+                        // `resolveObjectTypeMembers`: the declared members, then the base types,
+                        // then the members of those.
+                        let is_bound = !c.is_late_binding(key);
+                        if !is_bound && !c.files().has_members_table(target) {
+                            return c.resolve_members_from_nil_links(ty, target, under);
+                        }
+                        if !is_bound {
+                            c.note_members_from_early_symbols(target, false);
+                        }
+                        let is_in_place = c.inheriting.iter().any(|it| it.0 == key);
+                        let (binding, bases) = if is_bound && is_in_place {
+                            (MemberBinding::Late, BaseMembers::Omitted)
+                        } else if is_bound && c.base_types_so_far.iter().any(|it| it.0 == target) {
+                            (MemberBinding::Late, BaseMembers::Inherited)
+                        } else {
+                            (MemberBinding::Early, BaseMembers::Inherited)
+                        };
+                        c.build_declared_shape(target, under, binding, bases, None, Some(ty))
+                    },
                 );
-                let mut under = under;
-                if key == declared
-                    && !depends_on_state
-                    && !are_provisional
-                    && resolved.store_handle.is_some()
-                    && !self.is_deferred(this)
-                    && !self.is_intersection(this)
-                    && self.inherits_from_intersection(target)
-                    && self.has_combined_types_with_this(resolved.resolved)
-                    && !(resolved.resolved.shape.index.iter())
-                        .any(|info| self.has_type_variables(info.value))
-                {
-                    let own = match declared == ty {
-                        true => self.type_with_this_argument(ty, this),
-                        false => ty,
-                    };
-                    if own != declared {
-                        under = mapper;
-                        let key = (own, under);
-                        resolved =
-                            self.shape_of_reference(ty, target, key, binding, (false, false));
-                    }
-                }
                 // `mapper` is built from the provisional arguments.
                 if are_provisional {
                     resolved.store_handle = None;
@@ -3633,28 +3493,12 @@ impl<'p, 's> Checker<'p, 's> {
             self.resolving_at_base_types.pop();
         }
         let own = b.shape.props.len();
-        let inherited = match base_members {
-            BaseMembers::Omitted => 0,
-            BaseMembers::First(many) => many,
-            BaseMembers::Inherited
-                if may_pass_by_lists_above && self.inherit_from_plain_classes(&mut b, sym) =>
-            {
-                0
-            }
-            BaseMembers::Inherited => bases.len(),
-        };
-        let inheriting = in_place.zip(resolving);
-        (self.inheriting).extend(inheriting.map(|(key, ty)| (key, ty, 0)));
-        for (at, &base) in bases.iter().enumerate().take(inherited) {
+        let inherits = base_members == BaseMembers::Inherited
+            && !(may_pass_by_lists_above && self.inherit_from_plain_classes(&mut b, sym));
+        self.inheriting.extend(in_place.zip(resolving));
+        for base in bases.iter().copied().filter(|_| inherits) {
             let base = self.instantiate(base, under);
-            let inherited_before = b.shape.props.len();
             self.inherit(&mut b, base, this);
-            if under != MapperId::IDENTITY && inheriting.is_some() {
-                self.request_combined_types(&b.shape.props[inherited_before..]);
-                if let Some(inheriting) = self.inheriting.last_mut() {
-                    inheriting.2 = at + 1;
-                }
-            }
         }
         if in_place.is_some() {
             self.inheriting.pop();

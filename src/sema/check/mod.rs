@@ -2674,9 +2674,8 @@ pub struct Checker<'p, 's> {
     enum_values_in_progress: Vec<((FileId, EnumId), Vec<decl::Evaluated>)>,
     /// The classes and interfaces whose shapes are resolving the members of their base types, by shape key.
     /// `resolveObjectTypeMembers` calls `setStructuredTypeMembers` with the declared members before that. The second
-    /// field is `t` of `resolveObjectTypeMembers`, because only that reference has `ObjectFlagsUnresolvedMembers`. The third
-    /// field is how many base types' members it already has: `addInheritedMembers` adds them to the same table.
-    inheriting: Vec<(TypeId, TypeId, usize)>,
+    /// field is `t` of `resolveObjectTypeMembers`, because only that reference has `ObjectFlagsUnresolvedMembers`.
+    inheriting: Vec<(TypeId, TypeId)>,
     /// `resolvedBaseTypes` of each class or interface whose base types are being resolved.
     base_types_so_far: Vec<(Sym, Vec<TypeId>)>,
     /// The classes and interfaces whose members were resolved while their `getBaseTypes` was in

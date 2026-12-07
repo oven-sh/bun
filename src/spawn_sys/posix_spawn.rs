@@ -39,8 +39,7 @@ mod darwin_spawn_np {
 // MOVE_DOWN stub from `bun_errno`). Shim the remainder locally so this file
 // is self-contained; delete in favour of `bun_sys::posix::*` once that module
 // widens.
-pub(crate) use self::posix_compat::to_posix_path;
-use self::posix_compat::{Errno, errno};
+use self::posix_compat::{Errno, errno, to_posix_path};
 #[cfg(target_os = "macos")]
 use self::posix_compat::{errno_from_posix_spawn, mode_t};
 use libc::pid_t;
@@ -87,7 +86,7 @@ mod posix_compat {
     }
 
     /// Copy a path into a NUL-terminated buffer.
-    pub(crate) fn to_posix_path(path: &[u8]) -> Result<CString, Error> {
+    pub(super) fn to_posix_path(path: &[u8]) -> Result<CString, Error> {
         CString::new(path).map_err(|_| crate::Error::Unexpected)
     }
 }
@@ -248,14 +247,6 @@ pub mod bun_spawn {
         pub(crate) fn reset_signals(&mut self) -> Result<(), Error> {
             self.reset_signals = true;
             Ok(())
-        }
-
-        /// Whether `posix_spawn_bun` runs the spawn. Its child changes directory before the file actions run. The system posix_spawn runs them first.
-        pub(crate) fn uses_bun_spawn(&self) -> bool {
-            cfg!(any(target_os = "linux", target_os = "android"))
-                || cfg!(target_os = "freebsd")
-                || (cfg!(target_os = "macos")
-                    && (self.pty_slave_fd >= 0 || self.uid.is_some() || self.gid.is_some()))
         }
     }
 }
@@ -435,7 +426,9 @@ pub mod posix_spawn {
     // (single source of truth for bun-spawn.cpp's `bun_spawn_request_t`). The
     // `sys::Result`-wrapping spawn helper stays here because `bun_core` cannot
     // depend on `bun_sys`.
-    pub(super) use bun_core::spawn_ffi::{ActionsList, BunSpawnRequest, posix_spawn_bun};
+    pub(super) use bun_core::spawn_ffi::{
+        ActionsList, BunSpawnRequest, SpawnFailure, posix_spawn_bun,
+    };
 
     fn spawn_bun(
         path: &CStr,
@@ -551,10 +544,12 @@ pub mod posix_spawn {
         Ok((posix_actions, posix_attr))
     }
 
+    /// On an error, `failure` says which step failed if that step has a name.
     pub(crate) fn spawn_z(
         path: &CStr,
         actions: Option<&Actions>,
         attr: Option<&Attr>,
+        failure: &mut SpawnFailure,
         argv: CStrList<'_>,
         envp: Option<CStrList<'_>>,
     ) -> sys::Result<pid_t> {
@@ -571,7 +566,11 @@ pub mod posix_spawn {
         //   (libuv makes the same fork() fallback for UV_PROCESS_SETUID/SETGID).
         //   For other spawns on macOS, we use system posix_spawn which is safer
         //   (Apple's posix_spawn uses a kernel fast-path that avoids fork() entirely).
-        if attr.copied().unwrap_or_default().uses_bun_spawn() {
+        let use_bun_spawn = cfg!(any(target_os = "linux", target_os = "android"))
+            || cfg!(target_os = "freebsd")
+            || (cfg!(target_os = "macos") && (pty_slave_fd >= 0 || uid.is_some() || gid.is_some()));
+
+        if use_bun_spawn {
             return spawn_bun(
                 path,
                 &BunSpawnRequest {
@@ -597,6 +596,7 @@ pub mod posix_spawn {
                     set_uid: uid.is_some(),
                     set_gid: gid.is_some(),
                     cgroup_fd: attr.map_or(-1, |a| a.cgroup_fd),
+                    failure,
                 },
                 argv,
                 envp,
@@ -641,6 +641,28 @@ pub mod posix_spawn {
                 return sys::Result::Ok(pid);
             }
 
+            // The kernel gives only an errno. Its opens run before its chdir, so access() from here finds a stdin path that is missing or not readable. Other open failures keep the command as the path.
+            let stdin_path = actions.and_then(|act| {
+                let opens = |action: &&bun_spawn::Action| {
+                    action.kind == bun_spawn::FileActionType::Open
+                        && action.fds[0] == 0
+                        && action.flags & libc::O_CREAT == 0
+                };
+                act.actions.iter().find(opens).map(|action| action.path)
+            });
+            if let Some(stdin_path) = stdin_path {
+                // SAFETY: the path of an `Open` action is a NUL-terminated string that `act.paths` owns.
+                let cannot_read = unsafe {
+                    libc::faccessat(libc::AT_FDCWD, stdin_path, libc::R_OK, libc::AT_EACCESS)
+                } != 0;
+                if cannot_read && sys::posix::errno() == rc {
+                    *failure = SpawnFailure {
+                        step: bun_core::spawn_ffi::SpawnStep::Open,
+                        fd: 0,
+                    };
+                }
+            }
+
             return sys::Result::Err(sys::Error {
                 errno: rc as sys::ErrorInt,
                 syscall: SYSCALL_POSIX_SPAWN,
@@ -649,7 +671,7 @@ pub mod posix_spawn {
             });
         }
 
-        // Linux/FreeBSD: `uses_bun_spawn()` is statically true above, so the
+        // Linux/FreeBSD: `use_bun_spawn` is statically true above, so the
         // early return always fires; rustc can't prove that from the runtime
         // bool. macOS falls through to the system-posix_spawn block above.
         #[cfg(not(target_os = "macos"))]

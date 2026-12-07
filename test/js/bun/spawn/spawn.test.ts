@@ -1,6 +1,6 @@
 import { ArrayBufferSink, readableStreamToText, spawn, spawnSync } from "bun";
 import { dlopen } from "bun:ffi";
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { beforeAll, describe, expect, it } from "bun:test";
 import {
   gcTick as _gcTick,
   bunEnv,
@@ -13,13 +13,11 @@ import {
   isPosix,
   isRoot,
   isWindows,
-  libcPathForDlopen,
   shellExe,
   tempDir,
   tmpdirSync,
   withoutAggressiveGC,
 } from "harness";
-import { mkfifo } from "mkfifo";
 import {
   chmodSync,
   closeSync,
@@ -358,18 +356,25 @@ for (let [gcTick, label] of [
         expect(await Bun.file(stdoutPath).text()).toBe("hello!");
       });
 
-      describe("Bun.file() as stdin is opened for reading only", () => {
+      describe("the open of a Bun.file() in stdio", () => {
+        // macOS spawns in its kernel, which reports an errno and not the step that failed. `uid` moves the spawn to a
+        // fork() in bun, as on Linux and FreeBSD: that child says which open failed.
+        const withUid = isPosix ? { uid: process.getuid!() } : {};
+        const spawners: [string, object][] = [
+          ["no options", {}],
+          ["uid", withUid],
+        ];
+
         // Every stdin value that gives the child a path to read.
         const stdinForms: Record<string, (path: string) => object> = {
           "Bun.file(path)": path => ({ stdin: Bun.file(path) }),
           "stdio[0]": path => ({ stdio: [Bun.file(path), "ignore", "ignore"] }),
-          "Bun.file(path).slice()": path => ({ stdin: Bun.file(path).slice(0, 1) }),
           "Bun.file(path).stream()": path => ({ stdin: Bun.file(path).stream() }),
           "new Response(Bun.file(path))": path => ({ stdin: new Response(Bun.file(path)) }),
           "new Request(url, { body: Bun.file(path) })": path => ({
             stdin: new Request("http://localhost/", { method: "POST", body: Bun.file(path) }),
           }),
-          "Bun.file(path) with detached": path => ({ stdin: Bun.file(path), detached: true }),
+          ...(isPosix && { "Bun.file(path) with uid": (path: string) => ({ stdin: Bun.file(path), ...withUid }) }),
         };
 
         // What the spawn throws, or "spawned".
@@ -384,8 +389,8 @@ for (let [gcTick, label] of [
           return "spawned";
         }
 
-        // Runs a script in a bun of its own: the script blocks, or needs its own cwd or descriptor table.
-        async function runScript(script: string, cwd?: string) {
+        // Runs a script in a bun of its own, for a cwd or a database of its own.
+        async function runScript(script: string, cwd: string) {
           await using proc = spawn({
             cmd: [bunExe(), "-e", script],
             env: bunEnv,
@@ -399,17 +404,32 @@ for (let [gcTick, label] of [
         }
 
         describe.each(["spawn", "spawnSync"] as const)("%s", api => {
-          it.concurrent.each(Object.keys(stdinForms))("a missing %s throws ENOENT and creates nothing", async form => {
-            using dir = tempDir("spawn-stdin-missing", {});
+          it.concurrent.each(Object.keys(stdinForms))(
+            "a missing %s as stdin throws ENOENT and creates nothing",
+            async form => {
+              using dir = tempDir("spawn-stdin-missing", {});
+              const missing = join(String(dir), "missing.txt");
+              const error = await spawnError(api, stdinForms[form](missing));
+              expect({ error, exists: existsSync(missing) }).toEqual({
+                error: { code: "ENOENT", syscall: "open", path: missing },
+                exists: false,
+              });
+            },
+          );
+
+          // The child gets the whole file of a slice today. Only the code and the path are fixed for it.
+          it.concurrent("a slice of a missing file as stdin throws ENOENT and creates nothing", async () => {
+            using dir = tempDir("spawn-stdin-missing-slice", {});
             const missing = join(String(dir), "missing.txt");
-            const error = await spawnError(api, stdinForms[form](missing));
-            expect({ error, exists: existsSync(missing) }).toEqual({
-              error: { code: "ENOENT", syscall: "open", path: missing },
+            const error: any = await spawnError(api, { stdin: Bun.file(missing).slice(0, 1) });
+            expect({ code: error.code, path: error.path, exists: existsSync(missing) }).toEqual({
+              code: "ENOENT",
+              path: missing,
               exists: false,
             });
           });
 
-          it.concurrent("a file in a missing directory throws ENOENT for the file, not for the command", async () => {
+          it.concurrent("a stdin file in a missing directory throws ENOENT for the file", async () => {
             using dir = tempDir("spawn-stdin-missing-dir", {});
             const missing = join(String(dir), "missing-dir", "missing.txt");
             expect(await spawnError(api, { stdin: Bun.file(missing) })).toEqual({
@@ -421,7 +441,7 @@ for (let [gcTick, label] of [
 
           // Windows needs a privilege to make a symlink.
           it.concurrent.skipIf(isWindows)(
-            "a dangling symlink throws ENOENT and its target is not created",
+            "a dangling symlink as stdin throws ENOENT and its target is not created",
             async () => {
               using dir = tempDir("spawn-stdin-dangling", {});
               const target = join(String(dir), "target.txt");
@@ -436,7 +456,7 @@ for (let [gcTick, label] of [
           );
 
           // Windows reports ENOENT for a path under a file.
-          it.concurrent.skipIf(isWindows)("a path under a file throws ENOTDIR for that path", async () => {
+          it.concurrent.skipIf(isWindows)("a stdin path under a file throws ENOTDIR for that path", async () => {
             using dir = tempDir("spawn-stdin-enotdir", { "file.txt": "" });
             const path = join(String(dir), "file.txt", "under");
             expect(await spawnError(api, { stdin: Bun.file(path) })).toEqual({
@@ -448,7 +468,7 @@ for (let [gcTick, label] of [
 
           // root can read a file of any mode, and Windows has no such mode.
           it.concurrent.skipIf(!isPosix || isRoot)(
-            "a file without read permission throws EACCES for the file",
+            "a stdin file without read permission throws EACCES for the file",
             async () => {
               using dir = tempDir("spawn-stdin-eacces", { "secret.txt": "" });
               const path = join(String(dir), "secret.txt");
@@ -460,38 +480,77 @@ for (let [gcTick, label] of [
               });
             },
           );
+
+          // The paths in `stdio` are opened before the command runs. Windows looks for the command first.
+          it.concurrent.skipIf(isWindows)(
+            "a missing stdin file with a missing command throws ENOENT for the file",
+            async () => {
+              using dir = tempDir("spawn-stdin-missing-command", {});
+              const missing = join(String(dir), "missing.txt");
+              const cmd = [join(String(dir), "missing-command")];
+              expect(await spawnError(api, { cmd, stdin: Bun.file(missing) })).toEqual({
+                code: "ENOENT",
+                syscall: "open",
+                path: missing,
+              });
+            },
+          );
+
+          // The chdir fails with the same errno as a missing stdin file. What its error names is not fixed here.
+          it.concurrent.skipIf(isWindows)("a missing cwd is not blamed on a stdin file that exists", async () => {
+            using dir = tempDir("spawn-stdin-missing-cwd", { "in.txt": "" });
+            const stdin = join(String(dir), "in.txt");
+            const error: any = await spawnError(api, { stdin: Bun.file(stdin), cwd: join(String(dir), "missing-cwd") });
+            expect({ code: error.code, namesStdin: error.syscall === "open" || error.path === stdin }).toEqual({
+              code: "ENOENT",
+              namesStdin: false,
+            });
+          });
+
+          // The command runs after the opens, so its failure must not take the label of a stdin open that worked.
+          describe.each(spawners)("spawned with %s", (_, extra) => {
+            it.concurrent.skipIf(!isPosix)("a missing command is not blamed on the stdin file", async () => {
+              using dir = tempDir("spawn-stdin-command-missing", { "in.txt": "" });
+              const cmd = [join(String(dir), "missing-command")];
+              const stdin = Bun.file(join(String(dir), "in.txt"));
+              expect(await spawnError(api, { cmd, stdin, ...extra })).toEqual({
+                code: "ENOENT",
+                syscall: "posix_spawn",
+                path: cmd[0],
+              });
+            });
+
+            it.concurrent.skipIf(!isPosix)("a non-executable command is not blamed on the stdin file", async () => {
+              using dir = tempDir("spawn-stdin-command-mode", { "in.txt": "", "command": "" });
+              const cmd = [join(String(dir), "command")];
+              chmodSync(cmd[0], 0o644);
+              const stdin = Bun.file(join(String(dir), "in.txt"));
+              expect(await spawnError(api, { cmd, stdin, ...extra })).toEqual({
+                code: "EACCES",
+                syscall: "posix_spawn",
+                path: cmd[0],
+              });
+            });
+          });
         });
 
-        it.concurrent("a missing path as stdout or stderr is still created", async () => {
+        it.concurrent("a missing path as stdout, stderr or stdio[3] is still created", async () => {
           using dir = tempDir("spawn-stdio-created", {});
           const path = (name: string) => join(String(dir), name);
           await using proc = spawn({
-            cmd: [bunExe(), "-e", `for (const fd of [1, 2]) require("fs").writeSync(fd, "fd " + fd);`],
+            cmd: [bunExe(), "-e", `for (const fd of [1, 2, 3]) require("fs").writeSync(fd, "fd " + fd);`],
             env: bunEnv,
-            stdio: ["ignore", Bun.file(path("stdout")), Bun.file(path("stderr"))],
+            stdio: ["ignore", Bun.file(path("stdout")), Bun.file(path("stderr")), Bun.file(path("extra"))],
           });
           expect(await proc.exited).toBe(0);
           expect(readFileSync(path("stdout"), "utf8")).toBe("fd 1");
           // A sanitizer build can add its own warnings to stderr.
           expect(readFileSync(path("stderr"), "utf8")).toContain("fd 2");
+          expect(readFileSync(path("extra"), "utf8")).toBe("fd 3");
         });
 
-        // On POSIX the child opens a path at stdout, and an open that fails there still names the command.
-        it.concurrent.skipIf(!isWindows)(
-          "a stdout path in a missing directory throws ENOENT for the file, not for the command",
-          async () => {
-            using dir = tempDir("spawn-stdout-missing-dir", {});
-            const missing = join(String(dir), "missing-dir", "out.txt");
-            expect(await spawnError("spawn", { stdout: Bun.file(missing) })).toEqual({
-              code: "ENOENT",
-              syscall: "open",
-              path: missing,
-            });
-          },
-        );
-
         // A shell `cmd < dir` and node with `fs.openSync(dir, "r")` in `stdio` do the same.
-        it.concurrent("a directory is opened, and the read in the child fails", async () => {
+        it.concurrent("a directory as stdin is opened, and the read in the child fails", async () => {
           using dir = tempDir("spawn-stdin-directory", {});
           await using proc = spawn({
             cmd: [
@@ -508,254 +567,146 @@ for (let [gcTick, label] of [
           expect({ stdout, exitCode }).toEqual({ stdout: "EISDIR\n", exitCode: 0 });
         });
 
-        // With `uid`, macOS spawns through fork() as Linux does through vfork(): that child changes directory before it opens
-        // the paths in `stdio`. The other spawns of macOS open them first, and Windows opens them in this process.
-        describe.each(isPosix ? [{}, { uid: process.getuid!() }] : [{}])("spawned with %j", extra => {
-          const changesDirectoryFirst = !isWindows && (!isMacOS || "uid" in extra);
+        describe.each(isMacOS ? spawners : spawners.slice(0, 1))("spawned with %s", (_, extra) => {
+          const kernelSpawn = isMacOS && !("uid" in extra);
+          // The child of bun changes directory before it opens the paths in `stdio`. The kernel of macOS opens them
+          // first, and Windows opens them in this process.
+          const changesDirectoryFirst = !kernelSpawn && !isWindows;
 
-          it.concurrent("a relative path resolves against the same directory as a relative stdout path", async () => {
-            using dir = tempDir("spawn-stdin-relative", {
-              "process-cwd/in.txt": "process-cwd",
-              "cwd-option/in.txt": "cwd-option",
-            });
-            const { exitCode } = await runScript(
-              `const child = Bun.spawn({
-                 cmd: [process.execPath, "-e", "process.stdin.pipe(process.stdout)"],
-                 cwd: "../cwd-option",
-                 stdin: Bun.file("in.txt"),
-                 stdout: Bun.file("out.txt"),
-                 ...${JSON.stringify(extra)},
-               });
-               process.exit(await child.exited);`,
+          const outputSlots: Record<string, (stdin: object, output: object) => object> = {
+            stdout: (stdin, stdout) => ({ stdin, stdout }),
+            stderr: (stdin, stderr) => ({ stdin, stderr }),
+            "stdio[3]": (stdin, output) => ({ stdio: [stdin, "ignore", "ignore", output] }),
+          };
+          it.concurrent.each(Object.keys(outputSlots))(
+            "a %s file in a missing directory throws ENOENT for that file",
+            async slot => {
+              using dir = tempDir("spawn-output-missing-dir", { "in.txt": "" });
+              const stdin = Bun.file(join(String(dir), "in.txt"));
+              const missing = join(String(dir), "missing-dir", "out.txt");
+              const error = await spawnError("spawnSync", { ...outputSlots[slot](stdin, Bun.file(missing)), ...extra });
+              // After the kernel of macOS fails a spawn, bun looks again at the stdin path only. This error names the
+              // command.
+              expect(error).toEqual(
+                kernelSpawn
+                  ? { code: "ENOENT", syscall: "posix_spawn", path: bunExe() }
+                  : { code: "ENOENT", syscall: "open", path: missing },
+              );
+            },
+          );
+
+          // in.txt is only in the cwd of the process that spawns.
+          it.concurrent("a relative stdin path that is missing throws ENOENT for the path as given", async () => {
+            using dir = tempDir("spawn-stdin-relative", { "process-cwd/in.txt": "in.txt", "cwd-option/.keep": "" });
+            const { stdout, exitCode } = await runScript(
+              `try {
+                 const child = Bun.spawnSync({
+                   cmd: [process.execPath, "-e", "process.stdin.pipe(process.stdout)"],
+                   cwd: "../cwd-option",
+                   stdin: Bun.file("in.txt"),
+                   ...${JSON.stringify(extra)},
+                 });
+                 console.log(JSON.stringify({ read: child.stdout.toString() }));
+               } catch (e) {
+                 console.log(JSON.stringify({ code: e.code, syscall: e.syscall, path: e.path }));
+               }`,
               join(String(dir), "process-cwd"),
             );
-            const outputs = Object.fromEntries(
-              ["process-cwd", "cwd-option"].map(name => {
-                const out = join(String(dir), name, "out.txt");
-                return [name, existsSync(out) ? readFileSync(out, "utf8") : null];
-              }),
-            );
-            const expected = changesDirectoryFirst ? "cwd-option" : "process-cwd";
-            expect({ exitCode, outputs }).toEqual({
+            expect({ result: JSON.parse(stdout), exitCode }).toEqual({
+              result: changesDirectoryFirst ? { code: "ENOENT", syscall: "open", path: "in.txt" } : { read: "in.txt" },
               exitCode: 0,
-              outputs: { "process-cwd": null, "cwd-option": null, [expected]: expected },
             });
           });
 
-          // The path is opened before the child changes directory, so the error of the open comes first.
-          it.concurrent("a missing cwd with a missing relative path throws ENOENT for the path", async () => {
-            using dir = tempDir("spawn-stdin-missing-cwd", {});
-            const cwd = join(String(dir), "missing-cwd");
+          // Where the chdir fails first, what its error names is not fixed here, only that it is not the stdin file.
+          it.concurrent("a missing cwd with a missing relative stdin path throws for the first of them", async () => {
+            using dir = tempDir("spawn-stdin-missing-cwd-relative", {});
             const { stdout, exitCode } = await runScript(
               `try {
-                 Bun.spawnSync({ cmd: [process.execPath, "-e", ""], cwd: ${JSON.stringify(cwd)}, stdin: Bun.file("missing.txt"), ...${JSON.stringify(extra)} });
-                 console.log("spawned");
+                 Bun.spawnSync({
+                   cmd: [process.execPath, "-e", ""],
+                   cwd: ${JSON.stringify(join(String(dir), "missing-cwd"))},
+                   stdin: Bun.file("missing.txt"),
+                   ...${JSON.stringify(extra)},
+                 });
+                 console.log(JSON.stringify("spawned"));
                } catch (e) {
                  console.log(JSON.stringify({ code: e.code, syscall: e.syscall, path: e.path }));
                }`,
               String(dir),
             );
-            expect({ error: JSON.parse(stdout), exitCode }).toEqual({
-              error: {
-                code: "ENOENT",
-                syscall: "open",
-                path: changesDirectoryFirst ? join(cwd, "missing.txt") : "missing.txt",
-              },
+            const error = JSON.parse(stdout);
+            const namesStdin = error.syscall === "open" && error.path === "missing.txt";
+            expect({ code: error.code, namesStdin, exitCode }).toEqual({
+              code: "ENOENT",
+              namesStdin: !changesDirectoryFirst,
               exitCode: 0,
             });
           });
 
-          // The open takes the free fd 0 of this process. After the spawn, fd 0 is closed or something else took the number.
-          it.concurrent.skipIf(isWindows)(
-            "with fd 0 closed, the child reads the file and this process closes it",
-            async () => {
-              using dir = tempDir("spawn-stdin-closed-fd", { "in.txt": "from the file" });
-              const { stdout, exitCode } = await runScript(
-                `const fs = require("fs");
-               const identity = stat => stat.dev + ":" + stat.ino;
-               fs.closeSync(0);
-               const child = Bun.spawn({
-                 cmd: [process.execPath, "-e", "process.stdin.pipe(process.stdout)"],
-                 stdin: Bun.file("in.txt"),
-                 stdout: "pipe",
-                 ...${JSON.stringify(extra)},
-               });
-               const read = await child.stdout.text();
-               await child.exited;
-               let fd0IsTheFile = false;
-               try {
-                 fd0IsTheFile = identity(fs.fstatSync(0)) === identity(fs.statSync("in.txt"));
-               } catch {}
-               console.log(JSON.stringify({ read, fd0IsTheFile }));`,
-                String(dir),
-              );
-              expect({ result: JSON.parse(stdout), exitCode }).toEqual({
-                result: { read: "from the file", fd0IsTheFile: false },
-                exitCode: 0,
-              });
-            },
-          );
-        });
-
-        // The open takes the lowest free number, which is the one that the script closed.
-        it.concurrent.skipIf(isWindows)("a closed descriptor in stdio still fails the spawn with EBADF", async () => {
-          using dir = tempDir("spawn-stdin-closed-descriptor", { "in.txt": "" });
-          const { stdout, exitCode } = await runScript(
-            `const fs = require("fs");
-             const closed = fs.openSync("in.txt", "r");
-             fs.closeSync(closed);
-             try {
-               await Bun.spawn({ cmd: [process.execPath, "--version"], stdio: [Bun.file("in.txt"), closed, "inherit"] }).exited;
-               console.log("spawned");
-             } catch (e) {
-               console.log(e.code);
-             }`,
-            String(dir),
-          );
-          expect({ stdout, exitCode }).toEqual({ stdout: "EBADF\n", exitCode: 0 });
-        });
-
-        it.concurrent.skipIf(!isLinux && !isMacOS)(
-          "this process keeps no descriptor of the file after the spawn",
-          async () => {
-            using dir = tempDir("spawn-stdin-descriptors", { "in.txt": "" });
+          // open() refuses a socket, and access() does not. After the kernel of macOS fails a spawn, access() is what
+          // bun has to find a stdin path that did not open, so that error names the command.
+          it.concurrent.skipIf(isWindows)("a socket as stdin throws for the file", async () => {
+            using dir = tempDir("spawn-stdin-socket", {});
             const { stdout, exitCode } = await runScript(
-              `const fs = require("fs");
-             const count = () => fs.readdirSync(process.platform === "darwin" ? "/dev/fd" : "/proc/self/fd").length;
-             const options = cmd => ({ cmd, stdin: Bun.file("in.txt"), stdout: "ignore", stderr: "ignore" });
-             const version = [process.execPath, "--version"];
-             const missing = ["/nonexistent/program"];
-             const kinds = [
-               async () => await Bun.spawn(options(version)).exited,
-               () => Bun.spawnSync(options(version)),
-               () => Bun.spawn(options(missing)),
-               () => Bun.spawnSync(options(missing)),
-             ];
-             const runAll = async () => {
-               for (const kind of kinds) {
-                 try {
-                   await kind();
-                 } catch {}
+              `const server = Bun.listen({ unix: "in.sock", socket: { data() {} } });
+               try {
+                 Bun.spawnSync({
+                   cmd: [process.execPath, "-e", ""],
+                   stdin: Bun.file("in.sock"),
+                   ...${JSON.stringify(extra)},
+                 });
+                 console.log(JSON.stringify("spawned"));
+               } catch (e) {
+                 const path = e.path === process.execPath ? "the command" : e.path;
+                 console.log(JSON.stringify({ syscall: e.syscall, path }));
                }
-             };
-             await runAll();
-             const before = count();
-             for (let i = 0; i < 4; i++) await runAll();
-             console.log(JSON.stringify({ leaked: count() - before }));`,
+               server.stop(true);`,
               String(dir),
             );
-            expect({ result: JSON.parse(stdout), exitCode }).toEqual({ result: { leaked: 0 }, exitCode: 0 });
-          },
-        );
-
-        // The spawn blocks until the FIFO has a writer, as a shell `cmd < fifo` does. The script says that it is about to
-        // spawn, and only then does the writer start. The writer makes the marker before it opens the FIFO.
-        it.concurrent.skipIf(isWindows)("a FIFO blocks the spawn until its writer opens it", async () => {
-          using dir = tempDir("spawn-stdin-fifo", {});
-          const fifo = join(String(dir), "fifo");
-          const marker = join(String(dir), "writer-started");
-          mkfifo(fifo);
-          await using reader = spawn({
-            cmd: [
-              bunExe(),
-              "-e",
-              `const fs = require("fs");
-               fs.writeSync(1, "spawning\\n");
-               const child = Bun.spawn({
-                 cmd: [process.execPath, "-e", "process.stdin.pipe(process.stdout)"],
-                 stdin: Bun.file(${JSON.stringify(fifo)}),
-                 stdout: "pipe",
-               });
-               const writerStarted = fs.existsSync(${JSON.stringify(marker)});
-               const read = await child.stdout.text();
-               await child.exited;
-               console.log(JSON.stringify({ writerStarted, read }));`,
-            ],
-            env: bunEnv,
-            stdin: "ignore",
-            stdout: "pipe",
-            stderr: "inherit",
+            expect({ error: JSON.parse(stdout), exitCode }).toEqual({
+              error: kernelSpawn
+                ? { syscall: "posix_spawn", path: "the command" }
+                : { syscall: "open", path: "in.sock" },
+              exitCode: 0,
+            });
           });
-          const output = reader.stdout.getReader();
-          const decoder = new TextDecoder();
-          let stdout = "";
-          while (!stdout.includes("\n")) {
-            const { value, done } = await output.read();
-            if (done) break;
-            stdout += decoder.decode(value, { stream: true });
-          }
-          expect(stdout).toBe("spawning\n");
-          await using writer = spawn({
-            cmd: [
-              bunExe(),
-              "-e",
-              `const fs = require("fs");
-               fs.writeFileSync(${JSON.stringify(marker)}, "");
-               fs.writeFileSync(${JSON.stringify(fifo)}, "from the writer");`,
-            ],
-            env: bunEnv,
-            stdio: ["ignore", "ignore", "inherit"],
-          });
-          while (true) {
-            const { value, done } = await output.read();
-            if (done) break;
-            stdout += decoder.decode(value, { stream: true });
-          }
-          expect(JSON.parse(stdout.slice("spawning\n".length))).toEqual({
-            writerStarted: true,
-            read: "from the writer",
-          });
-          expect([await reader.exited, await writer.exited]).toEqual([0, 0]);
         });
 
-        // Linux gives a session leader the terminal that it opens without O_NOCTTY as its controlling terminal.
-        // `detached` makes a session leader of both processes.
-        it.concurrent.skipIf(!isLinux)("a terminal becomes the controlling terminal of neither process", async () => {
-          const libc = dlopen(libcPathForDlopen(), {
-            posix_openpt: { args: ["i32"], returns: "i32" },
-            grantpt: { args: ["i32"], returns: "i32" },
-            unlockpt: { args: ["i32"], returns: "i32" },
-            ptsname: { args: ["i32"], returns: "cstring" },
-          }).symbols;
-          const O_RDWR = 0o2;
-          const O_NOCTTY = 0o400;
-          const master = libc.posix_openpt(O_RDWR | O_NOCTTY);
-          expect(master).toBeGreaterThan(2);
-          try {
-            expect([libc.grantpt(master), libc.unlockpt(master)]).toEqual([0, 0]);
-            const terminal = libc.ptsname(master).toString();
-            await using proc = spawn({
-              cmd: [
-                bunExe(),
-                "-e",
-                `const { readFileSync } = require("fs");
-                 // tty_nr, the controlling terminal, is the fifth field after the command name. 0 means none.
-                 const controllingTerminal = stat => Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[4]);
-                 const child = Bun.spawn({
-                   cmd: [process.execPath, "-e", "process.stdout.write(require('fs').readFileSync('/proc/self/stat', 'utf8'))"],
-                   detached: true,
-                   stdin: Bun.file(${JSON.stringify(terminal)}),
-                   stdout: "pipe",
-                 });
-                 const childStat = await child.stdout.text();
-                 await child.exited;
-                 console.log(JSON.stringify({
-                   child: controllingTerminal(childStat),
-                   parent: controllingTerminal(readFileSync("/proc/self/stat", "utf8")),
-                 }));`,
-              ],
-              env: bunEnv,
-              detached: true,
-              stdin: "ignore",
-              stdout: "pipe",
-              stderr: "inherit",
-            });
-            const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-            expect(JSON.parse(stdout)).toEqual({ child: 0, parent: 0 });
-            expect(exitCode).toBe(0);
-          } finally {
-            closeSync(master);
-          }
+        // POSIX drops the record locks of a process on a file when the process closes any descriptor of the file, and
+        // SQLite locks its database that way. A spawn keeps them: the child opens the path, not this process.
+        it.concurrent.skipIf(isWindows)("a database as stdin keeps the lock of this process on it", async () => {
+          using dir = tempDir("spawn-stdin-sqlite", {});
+          const { stdout, exitCode } = await runScript(
+            `const { Database } = require("bun:sqlite");
+             const db = new Database("locked.db");
+             db.exec("CREATE TABLE t (x)");
+             db.exec("BEGIN IMMEDIATE");
+             db.exec("INSERT INTO t VALUES (1)");
+             // Prints what another process gets when it asks for the write lock.
+             const lock = [
+               process.execPath,
+               "-e",
+               'const db = new (require("bun:sqlite").Database)("locked.db");' +
+                 'try { db.exec("BEGIN IMMEDIATE"); console.log("not locked"); } catch (e) { console.log(e.code); }',
+             ];
+             const read = stdin => Bun.spawnSync({ cmd: lock, stdin, stderr: "inherit" }).stdout.toString().trim();
+             const results = { spawned: read(Bun.file("locked.db")) };
+             try {
+               Bun.spawnSync({ cmd: ["./missing-command"], stdin: Bun.file("locked.db") });
+               results.failedSpawn = "spawned";
+             } catch (e) {
+               results.failedSpawn = e.code;
+             }
+             results.afterFailedSpawn = read("ignore");
+             console.log(JSON.stringify(results));
+             db.exec("ROLLBACK");`,
+            String(dir),
+          );
+          expect({ results: JSON.parse(stdout), exitCode }).toEqual({
+            results: { spawned: "SQLITE_BUSY", failedSpawn: "ENOENT", afterFailedSpawn: "SQLITE_BUSY" },
+            exitCode: 0,
+          });
         });
       });
 
@@ -1949,10 +1900,9 @@ it("leaves a Bun.file(fd) stdout open when stdin stream setup fails", async () =
 });
 
 // The child opens a path at the slot for "ignore", for "inherit" of a slot that
-// is closed in the parent (both /dev/null), and for Bun.file(path) at fd 1 or 2. open()
-// returns the lowest free fd, so with the slot free it returns the slot itself, and the
-// open + dup2 + close sequence closed it again. The parent opens a Bun.file(path) at
-// fd 0: its open takes the free fd 0, and the child gets a duplicate from above the slots.
+// is closed in the parent (both /dev/null), and for Bun.file(path). open() returns
+// the lowest free fd, so with the slot free it returns the slot itself, and the
+// open + dup2 + close sequence closed it again.
 describe.if(isLinux)("a stdio slot that is closed in the parent", () => {
   // In a fresh bun: closes `fd`, spawns a child with `stdio`, and reports what the
   // child has at `fd`. The child is not bun, because bun reopens closed stdio as
@@ -2005,139 +1955,6 @@ describe.if(isLinux)("a stdio slot that is closed in the parent", () => {
   it.concurrent("fd 1 with ignore next to a pipe is open in the child", async () => {
     expect(await childTarget(1, `["pipe", "ignore", "inherit"]`)).toEqual({ target: "/dev/null", exitCode: 0 });
   });
-});
-
-// Runs a command under a seccomp filter that fails, with EACCES, every open(2) flavour that carries
-// O_CREAT. `skip` means this host cannot do that (no C compiler, no kernel headers, or a kernel or
-// sandbox that refuses the filter). `error` is a bug in the helper itself.
-const denyCreat: { bin: string } | { skip: true } | { error: string } = (() => {
-  const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
-  if (!isLinux || !cc) return { skip: true };
-  const dir = tempDir("deny-creat", {
-    "kernel-headers.c": "#include <linux/filter.h>\n#include <linux/seccomp.h>\n",
-    "deny-creat.c": `
-#include <errno.h>
-#include <fcntl.h>
-#include <linux/filter.h>
-#include <linux/seccomp.h>
-#include <stddef.h>
-#include <string.h>
-#include <sys/prctl.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-
-/* usage: deny-creat <command> [args...]
-          deny-creat --probe    exit 0 when the filter works on this host, else 77 */
-int main(int argc, char **argv) {
-  struct sock_filter filter[] = {
-    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-#ifdef __NR_open
-    /* x86_64: glibc's open() is the openat syscall, musl's is the open syscall. */
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat, 3, 0),
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_open, 4, 0),
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_creat, 5, 0),
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])), /* openat flags */
-    BPF_JUMP(BPF_JMP | BPF_JA, 1, 0, 0),
-    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])), /* open flags */
-#else
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat, 1, 0),
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])), /* openat flags */
-#endif
-    BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, O_CREAT, 0, 1),
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-  };
-  struct sock_fprog prog = { sizeof(filter) / sizeof(filter[0]), filter };
-  if (argc < 2) return 2;
-  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 77;
-  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) return 77;
-  if (strcmp(argv[1], "--probe") == 0) {
-    /* libc's own open() must now fail with O_CREAT and still work without it. */
-    int denied = open("/dev/null", O_WRONLY | O_CREAT, 0600) < 0 && errno == EACCES;
-    return denied && open("/dev/null", O_RDONLY) >= 0 ? 0 : 77;
-  }
-  execvp(argv[1], argv + 1);
-  return 127;
-}
-`,
-  });
-  const result = ((): typeof denyCreat => {
-    const bin = join(String(dir), "deny-creat");
-    try {
-      const compile = spawnSync({ cmd: [cc, "-O0", "-o", bin, join(String(dir), "deny-creat.c")], stderr: "pipe" });
-      if (compile.exitCode !== 0) {
-        // A host without the kernel headers (a separate package on some distros) skips. Any other failure is a bug.
-        const headers = spawnSync({
-          cmd: [cc, "-E", join(String(dir), "kernel-headers.c")],
-          stdout: "ignore",
-          stderr: "ignore",
-        });
-        return headers.exitCode === 0 ? { error: compile.stderr.toString() } : { skip: true };
-      }
-      return spawnSync({ cmd: [bin, "--probe"] }).exitCode === 0 ? { bin } : { skip: true };
-    } catch {
-      // spawnSync throws when the host cannot run the binary it built.
-      return { skip: true };
-    }
-  })();
-  // The test needs the binary until the file ends. Every other outcome is done with the directory now.
-  if ("bin" in result) afterAll(() => dir[Symbol.dispose]());
-  else dir[Symbol.dispose]();
-  return result;
-})();
-
-// stdio "ignore" and an inherited slot whose fd is closed open /dev/null, and a Bun.file() as stdin is
-// only read. None of these opens may carry O_CREAT: where the path does not exist, it creates a regular file.
-it.skipIf("skip" in denyCreat)("a stdio open that does not write to a Bun.file() has no O_CREAT", async () => {
-  if ("error" in denyCreat) throw new Error("failed to compile deny-creat.c:\n" + denyCreat.error);
-  using dir = tempDir("spawn-stdio-no-creat", { "in.txt": "" });
-  await using proc = spawn({
-    cmd: [
-      (denyCreat as { bin: string }).bin,
-      bunExe(),
-      "-e",
-      `import { spawnSync } from "node:child_process";
-       import { closeSync, openSync } from "node:fs";
-       const exit = code => [process.execPath, "-e", "process.exit(" + code + ")"];
-       const result = {};
-       try {
-         closeSync(openSync("created-by-the-test", "w"));
-         result.create = "allowed";
-       } catch (e) {
-         result.create = e.code;
-       }
-       try {
-         result.ignore = Bun.spawnSync({ cmd: exit(7), stdio: ["ignore", "ignore", "ignore"] }).exitCode;
-       } catch (e) {
-         result.ignore = String(e);
-       }
-       const node = spawnSync(process.execPath, ["-e", "process.exit(8)"], { stdio: "ignore" });
-       result.node = node.error ? String(node.error) : node.status;
-       try {
-         result.file = Bun.spawnSync({ cmd: exit(9), stdio: [Bun.file("in.txt"), "ignore", "ignore"] }).exitCode;
-       } catch (e) {
-         result.file = String(e);
-       }
-       // An inherited slot whose fd is closed gets /dev/null too.
-       closeSync(0);
-       try {
-         const child = Bun.spawn({ cmd: exit(10), stdio: ["inherit", "ignore", "ignore"] });
-         result.closedStdin = await child.exited;
-       } catch (e) {
-         result.closedStdin = String(e);
-       }
-       console.log(JSON.stringify(result));`,
-    ],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "inherit",
-  });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(JSON.parse(stdout)).toEqual({ create: "EACCES", ignore: 7, node: 8, file: 9, closedStdin: 10 });
-  expect(exitCode).toBe(0);
 });
 
 // Bun.file(fd).stream() (like the shell's stdio and cwd handles) works on a

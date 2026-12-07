@@ -2986,11 +2986,14 @@ impl Checker<'_, '_> {
         {
             return;
         }
-        let resolve_name = |meaning: SymFlags| files.resolve_name(file, scope, name, meaning);
+        let resolve_name = |c: &mut Self, meaning: SymFlags| {
+            let found = c.resolve(file, scope, name, meaning, false);
+            found.unwrap_or(None)
+        };
         // `checkAndReportErrorForUsingTypeAsNamespace`
         if meaning == SymFlags::NAMESPACE
-            && let Some(symbol) = resolve_name(SymFlags::TYPE.difference(SymFlags::NAMESPACE))
-                .and_then(|s| files.resolve_alias_as(s, SymFlags::TYPE))
+            && let Some(symbol) = resolve_name(self, SymFlags::TYPE.difference(SymFlags::NAMESPACE))
+            && let Some(symbol) = files.resolve_alias_as_with(symbol, SymFlags::TYPE, self)
             && files.flags(symbol).intersects(SymFlags::TYPE)
         {
             let parent = hir.parent(location);
@@ -3019,7 +3022,8 @@ impl Checker<'_, '_> {
             (SymFlags::MODULE, 2709)
         };
         if (code == 2708 || meaning.intersects(SymFlags::TYPE.difference(SymFlags::VALUE)))
-            && resolve_name(namespace).is_some_and(|s| self.resolved_flags(s).intersects(namespace))
+            && let Some(symbol) = resolve_name(self, namespace)
+            && self.resolved_flags(symbol).intersects(namespace)
         {
             self.error_at(at, code, &[reported]);
             return;
@@ -3044,7 +3048,7 @@ impl Checker<'_, '_> {
                 self.error_at(at, code, &[reported]);
                 return;
             }
-            if let Some(symbol) = resolve_name(SymFlags::TYPE.difference(SymFlags::VALUE)) {
+            if let Some(symbol) = resolve_name(self, SymFlags::TYPE.difference(SymFlags::VALUE)) {
                 let flags = self.resolved_flags(symbol);
                 if flags.intersects(SymFlags::TYPE) && !flags.intersects(SymFlags::VALUE) {
                     // `isES2015OrLaterConstructorName`
@@ -3071,7 +3075,7 @@ impl Checker<'_, '_> {
             {
                 Some(SymFlags::PROPERTY)
             } else {
-                resolve_name(SymFlags::VALUE.difference(SymFlags::TYPE)).and_then(|symbol| {
+                resolve_name(self, SymFlags::VALUE.difference(SymFlags::TYPE)).and_then(|symbol| {
                     if self.files().flags(symbol).contains(SymFlags::ALIAS) {
                         self.flags_of_alias_target(symbol)
                     } else {
@@ -3217,8 +3221,8 @@ impl Checker<'_, '_> {
     }
 
     /// `getSymbolFlags`. Empty for an alias that doesn't resolve.
-    fn resolved_flags(&self, sym: Sym) -> SymFlags {
-        let flags = self.files().symbol_flags(sym);
+    fn resolved_flags(&mut self, sym: Sym) -> SymFlags {
+        let flags = self.get_symbol_flags(sym);
         if flags == SymFlags::all() {
             SymFlags::empty()
         } else {

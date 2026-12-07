@@ -53,10 +53,9 @@ impl EntityNameLookup for Checker<'_, '_> {
         Checker::get_symbol(self, table_symbol, meaning)
     }
 
-    /// The symbol tables already have the target, unless there's a symbol to combine.
     fn resolve_alias(&mut self, alias: Sym) -> Option<Sym> {
-        let combined = self.combined_symbol_of_resolved_alias(alias);
-        combined.or_else(|| self.files().resolve_alias(alias))
+        let target = self.alias_target_by_types(alias);
+        target.or_else(|| self.files().resolve_alias(alias))
     }
 }
 
@@ -1070,8 +1069,22 @@ impl<'p, 's> Checker<'p, 's> {
                     return AliasTarget::Unknown;
                 }
                 let object = self.owner_of_exported_property(module, name);
+                let type_or_namespace = object.and_then(|object| {
+                    let property = self.symbol_declaring_property(object, name)?;
+                    let symbol = match dont_resolve_alias || combined.is_some() {
+                        true => property,
+                        false => self.resolve_symbol(property).symbol()?,
+                    };
+                    let is_type_or_namespace =
+                        (files.flags(symbol)).intersects(SymFlags::TYPE | SymFlags::NAMESPACE);
+                    is_type_or_namespace.then_some(symbol)
+                });
                 if !self.leave_alias_targets(&resolving) {
                     return AliasTarget::Unknown;
+                }
+                // `combineValueAndTypeSymbols` returns such a `valueSymbol` unchanged.
+                if let Some(symbol) = type_or_namespace {
+                    return AliasTarget::Symbol(symbol);
                 }
                 symbol_from_variable = object.map(|object| (object, name));
             }
@@ -1242,16 +1255,16 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `resolveAlias(alias)`, if the result was created by `combineValueAndTypeSymbols` for `alias`
-    /// or for an alias on the chain to its target.
-    pub(super) fn combined_symbol_of_resolved_alias(&mut self, alias: Sym) -> Option<Sym> {
+    /// `resolveAlias(alias)`, if `alias` or an alias on the chain to its target may refer to a property of the value of
+    /// an `export =`. The symbol tables have any other target.
+    pub(super) fn alias_target_by_types(&mut self, alias: Sym) -> Option<Sym> {
         let files = self.files();
-        if !files.has_symbol_to_combine(alias) {
-            return None;
+        if files.has_symbol_to_combine(alias)
+            || files.resolve_alias(alias).is_none() && files.may_be_property_of_export_equals(alias)
+        {
+            return self.resolve_alias(alias).symbol();
         }
-        let target = self.resolve_alias(alias).symbol()?;
-        let (_, is_combined) = files.alias_of_transient_symbol(target)?;
-        is_combined.then_some(target)
+        None
     }
 
     /// `getSymbolFlags`
@@ -1312,7 +1325,10 @@ impl<'p, 's> Checker<'p, 's> {
             }
             flags |= files.flags(symbol);
         }
-        flags
+        match self.alias_in_combined_symbol(symbol) {
+            Some(alias) => flags | files.symbol_flags(alias).intersection(SymFlags::TYPE),
+            None => flags,
+        }
     }
 
     /// `resolveAlias(alias)`. `Err` has its flags if it isn't a symbol in the tables: a property
@@ -1416,6 +1432,26 @@ impl<'p, 's> Checker<'p, 's> {
         // `getReducedApparentType`
         let apparent = self.reduced_apparent_type(object);
         Some(self.prop_ref(apparent, name)?.0)
+    }
+
+    /// The symbol that declares the property `name` of `object`.
+    fn symbol_declaring_property(&mut self, object: TypeId, name: Atom) -> Option<Sym> {
+        match self.property_of_alias_target(object, name)?.source {
+            PropSource::Symbol(symbol) => Some(symbol),
+            _ => None,
+        }
+    }
+
+    /// The `valueSymbol` of a `combined` symbol, if it's an alias. `combined` is then an alias for its target too.
+    pub(super) fn alias_in_combined_symbol(&mut self, combined: Sym) -> Option<Sym> {
+        let files = self.files();
+        let (import, is_combined) = files.alias_of_transient_symbol(combined)?;
+        if !is_combined {
+            return None;
+        }
+        let (object, name) = self.symbol_from_variable(import)?;
+        let symbol = self.symbol_declaring_property(object, name)?;
+        files.is_non_local_alias(symbol).then_some(symbol)
     }
 
     /// The module that `getTargetOfNamespaceImport` or `getTargetOfNamespaceExport` passes to

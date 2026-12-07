@@ -3732,13 +3732,13 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Option<Sym> {
         let found = self.resolve_entity_name(file, scope, name, SymFlags::TYPE, ignore_errors)?;
         // `resolveEntityName` resolves an alias to the first symbol in the chain that has a type meaning.
-        let target = match self.files().flags(found).contains(SymFlags::ALIAS) {
-            true => match self.combined_symbol_of_resolved_alias(found) {
-                Some(combined) => combined,
-                None => self.files().resolve_alias_as(found, SymFlags::TYPE)?,
-            },
-            false => found,
-        };
+        let files = self.files();
+        let mut target = files.resolve_alias_as_with(found, SymFlags::TYPE, self)?;
+        if !files.flags(target).intersects(SymFlags::TYPE)
+            && let Some(alias) = self.alias_in_combined_symbol(target)
+        {
+            target = files.resolve_alias_as(alias, SymFlags::TYPE)?;
+        }
         // `getSymbol` only returns a symbol that has the requested meaning.
         self.files()
             .flags(target)

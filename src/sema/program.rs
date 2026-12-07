@@ -12052,7 +12052,7 @@ resolutions! {
         exclude_type_only_meanings: bool,
         exclude_local_meanings: bool
     ) -> SymFlags;
-    fn may_be_property_of_export_equals(sym: Sym) -> bool;
+    pub fn may_be_property_of_export_equals(sym: Sym) -> bool;
     fn is_named_import_from_export_equals(sym: Sym) -> bool;
     pub fn resolve_name(file: FileId, scope: ScopeId, name: Atom, meaning: SymFlags) -> Option<Sym>;
     pub fn resolve(

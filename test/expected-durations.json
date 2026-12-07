@@ -52877,6 +52877,10 @@
     "windows": 80,
     "windows-aarch64": 100
   },
+  "cli/check/names-imported-from-export-equals.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/names-in-arguments-of-import-types.test.ts": {
     "default": 1300,
     "asan": 5500

@@ -8,6 +8,7 @@
 #include "JSDOMWrapperCache.h"
 #include "JSReadableStream.h"
 #include "JSReadableStreamDefaultController.h"
+#include "ModuleGraph.h"
 #include "WebCoreJSBuiltins.h"
 #include "GeneratedReadableStream.h"
 #include "ZigGlobalObject.h"
@@ -17,6 +18,7 @@
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSFunction.h>
 #include <JavaScriptCore/JSPromise.h>
+#include <JavaScriptCore/MicrotaskQueue.h>
 
 // The extern "C" / Rust FFI surface. Every symbol name, signature, and ReadableStreamTag
 // discriminant (Invalid=-1, JavaScript=0, Blob=1, File=2, Bytes=4)
@@ -186,14 +188,54 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void ReadableStream__cancelWithReason(JSC:
     markPromiseAsHandled(vm, result);
 }
 
-// Returns whether this call errored the stream: false for one that had already closed or errored.
+// `destroyer` of internal/streams/destroy, read off internal/streams/native-readable: under --aot an export that native code reads is out of sight of compiled code, and no library code reads this one.
+static JSValue nodeStreamDestroyer(Zig::GlobalObject* globalObject)
+{
+    return BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalStreamsNativeReadable, "native:NewCppFunction:streams/BunStreamConsumers.cpp:jsFunctionTransferToNativeReadableStream", "destroyer"_s);
+}
+
+// The `sinkOwner` slot of the source of a transferred stream holds the node:stream Readable that took it. A File source takes none.
+static WriteBarrier<Unknown>* consumerSlot(JSCell* handle)
+{
+    if (auto* bytesSource = dynamicDowncast<JSBytesInternalReadableStreamSource>(handle))
+        return &bytesSource->m_sinkOwner;
+    if (auto* blobSource = dynamicDowncast<JSBlobInternalReadableStreamSource>(handle))
+        return &blobSource->m_sinkOwner;
+    return nullptr;
+}
+
+// Returns whether this call errored the stream: false for one that had already closed or errored. The Readable that took the stream is then failed by destroyer(), in a job queued here so that it runs before the rejection of a pull that waits.
 extern "C" [[ZIG_EXPORT(check_slow)]] bool ReadableStream__error(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject, JSC::EncodedJSValue reason)
 {
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
     if (!stream || stream->m_state != ReadableStreamState::Readable)
         return false;
 
-    Bun::WebStreams::webStreamControllerError(globalObject, stream, JSValue::decode(reason));
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue error = JSValue::decode(reason);
+    // Erroring the stream clears its async context, which the job below runs in.
+    JSValue asyncContext = stream->m_asyncContext.get();
+    Bun::WebStreams::webStreamControllerError(globalObject, stream, error);
+    RETURN_IF_EXCEPTION(scope, false);
+    ASSERT(stream->m_state == ReadableStreamState::Errored);
+    if (!stream->m_transferred)
+        return true;
+
+    auto* slot = consumerSlot(stream->m_nativePtr.get().asCell());
+    JSValue consumer = slot ? slot->get() : JSValue();
+    if (!consumer || !consumer.isObject())
+        return true;
+    if (!asyncContext)
+        asyncContext = jsUndefined();
+    // A Bun.ModuleGraph that was disposed hears nothing more. The microtask queue drops the job of a realm that `bun test --isolate` retired.
+    if (Bun::shouldDropCallbackOfStoppedModuleGraph(globalObject, asyncContext)) [[unlikely]]
+        return true;
+    JSValue destroyer = nodeStreamDestroyer(globalObject);
+    RETURN_IF_EXCEPTION(scope, true);
+    ASSERT(destroyer.isCallable());
+    QueuedTask task { nullptr, InternalMicrotask::BunPerformMicrotaskJob, 0, globalObject, destroyer, asyncContext, consumer, error };
+    vm.queueMicrotask(WTF::move(task));
     return true;
 }
 

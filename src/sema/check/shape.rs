@@ -1791,7 +1791,8 @@ impl<'p, 's> Checker<'p, 's> {
                 if this != ty {
                     return Some((resolved, outer));
                 }
-                let members = match outer == MapperId::IDENTITY {
+                let has_index_infos = !resolved.resolved.shape.index.is_empty();
+                let members = match outer == MapperId::IDENTITY || !has_index_infos {
                     true => (resolved, outer),
                     false => self.instantiate_declared_index_infos(ty, target, resolved, outer),
                 };
@@ -7872,12 +7873,13 @@ impl<'p, 's> Checker<'p, 's> {
                 if is_unchanged {
                     return ty;
                 }
-                if !self.is_intersection(apparent) {
-                    return apparent;
-                }
-                return self
-                    .apparent_type_with_tuple_constraints(members, apparent, original_type)
-                    .unwrap_or(apparent);
+                // Among the constraints that `apparent` consists of, a tuple would be one of its members.
+                return match self.data(apparent) {
+                    TypeData::Intersection(constraints) if self.has_tuple(constraints) => self
+                        .apparent_type_with_tuple_constraints(members, apparent, original_type)
+                        .unwrap_or(apparent),
+                    _ => apparent,
+                };
             }
             TypeData::Intrinsic(Intrinsic::String)
             | TypeData::StringLit { .. }

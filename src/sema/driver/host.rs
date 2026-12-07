@@ -118,11 +118,7 @@ pub fn is_below_backslash(path: &[u8]) -> bool {
 }
 
 /// Logs an error and returns false if an entry point (or `cwd`, if there are none) is in or is a directory with a `\` in its name.
-pub fn check_entry_point_dirs(
-    cwd: &[u8],
-    entry_points: &[Vec<u8>],
-    log: &mut bun_ast::Log,
-) -> bool {
+pub fn check_entry_point_dirs(cwd: &[u8], entry_points: &[Vec<u8>], log: &bun_ast::Log) -> bool {
     let cwd_itself = [Vec::new()];
     let paths = if entry_points.is_empty() {
         &cwd_itself[..]
@@ -1341,13 +1337,13 @@ fn parse_package_json(arena: &Arena, text: &[u8]) -> Option<Json> {
     let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
     let _ast_scope = ast_memory_allocator.enter();
     let source = bun_ast::Source::init_path_string(b"package.json".as_slice(), text);
-    let mut log = bun_ast::Log::init();
-    let parsed = ParsedJson::parse_json(&source, &mut log).ok()?;
+    let log = bun_ast::Log::init();
+    let parsed = ParsedJson::parse_json(&source, &log).ok()?;
     let bun_ast::expr::Data::EObjectJSON(root) = parsed.root.data else {
         return None;
     };
     // The only warning is about a duplicate key.
-    unmarshal_fields(root.get(), log.warnings > 0)
+    unmarshal_fields(root.get(), log.warnings.get() > 0)
 }
 
 /// Every member of a JSON object, such as a source map.
@@ -1359,13 +1355,13 @@ pub(crate) fn parse_json_object(arena: &Arena, text: &[u8]) -> Option<Json> {
     let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
     let _ast_scope = ast_memory_allocator.enter();
     let source = bun_ast::Source::init_path_string(b"object.json".as_slice(), text);
-    let mut log = bun_ast::Log::init();
-    let parsed = ParsedJson::parse_json(&source, &mut log).ok()?;
+    let log = bun_ast::Log::init();
+    let parsed = ParsedJson::parse_json(&source, &log).ok()?;
     let bun_ast::expr::Data::EObjectJSON(root) = parsed.root.data else {
         return None;
     };
     let members = root.get().properties().iter().map(|property| {
-        let value = unmarshal_json_value(&property.value, log.warnings > 0)?;
+        let value = unmarshal_json_value(&property.value, log.warnings.get() > 0)?;
         Some((property.key.slice().to_vec(), value))
     });
     Some(Json::Object(members.collect::<Option<_>>()?))

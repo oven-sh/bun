@@ -7,7 +7,7 @@ use bun_threading::work_pool::{OwnedTask, WorkPool};
 use crate::node::PathLike;
 use crate::node::fs::{ShellAsyncCpTask, args};
 use crate::shell::ShellErr;
-use crate::shell::builtin::{BadFlag, Builtin, Kind};
+use crate::shell::builtin::{Arg, BadFlag, Builtin, Kind, split_flags};
 use crate::shell::builtins::batch::Batch;
 use crate::shell::interpreter::{
     Interpreter, NodeId, ShellTask, WorkPoolTask, shell_join_path, shell_resolve_operand,
@@ -16,8 +16,8 @@ use crate::shell::yield_::Yield;
 
 const USAGE: &[u8] = b"usage: cp [-R [-H | -L | -P]] [-fi | -n] [-aclpsvXx] source_file target_file\n       cp [-R [-H | -L | -P]] [-fi | -n] [-aclpsvXx] source_file ... target_directory\n";
 
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
-    let (flags, operands) = Builtin::of(interp, cmd).split_flags();
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yield {
+    let (flags, operands) = split_flags(args);
     let mut opts = Opts::default();
     if let Err(flag) = flags.iter().try_for_each(|flag| opts.parse(flag)) {
         return Builtin::fail_flag(interp, cmd, flag);
@@ -420,24 +420,27 @@ impl bun_event_loop::BoxedTask for ShellCpTask {
 
 impl MiniTask for ShellCpTask {
     fn run_from_main_thread(self: Box<Self>) {
-        let task = self;
-        // SAFETY: see the field; this is its thread.
-        let interp = unsafe { &*task.task.interp };
-        let cmd = task.cmd;
-        #[cfg(windows)]
-        let Some(batch) = Batch::of(interp, cmd) else {
-            return;
-        };
-        #[cfg(windows)]
-        let Some(task) = batch.ebusy.get_or_insert_default().admit(task) else {
-            let running = &Builtin::of(interp, cmd).running;
-            running.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
-            return Batch::settle(interp, cmd).run(interp);
-        };
-        let (err, out) = task.take_report();
-        drop(task);
-        Batch::report(interp, cmd, err, out).run(interp);
+        // SAFETY: the interpreter is live (see `ShellTask::interp`), and this runs on its thread.
+        let interp = unsafe { self.task.interp.get() };
+        interp.resume(|interp| report(interp, self));
     }
+}
+
+fn report(interp: &mut Interpreter, task: Box<ShellCpTask>) -> Yield {
+    let cmd = task.cmd;
+    #[cfg(windows)]
+    let Some(batch) = Batch::of(interp, cmd) else {
+        return Yield::suspended();
+    };
+    #[cfg(windows)]
+    let Some(task) = batch.ebusy.get_or_insert_default().admit(task) else {
+        let running = &Builtin::of(interp, cmd).running;
+        running.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+        return Batch::settle(interp, cmd);
+    };
+    let (err, out) = task.take_report();
+    drop(task);
+    Batch::report(interp, cmd, err, out)
 }
 
 #[derive(Clone, Copy, Default)]

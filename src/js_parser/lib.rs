@@ -51,6 +51,8 @@ pub mod Macro {
     pub struct MacroContext<'a> {
         /// A `bun_bundler::Transpiler`, which this crate cannot name.
         transpiler: *mut (),
+        /// Where the resolver of `transpiler` reports to while it looks for the macro.
+        pub resolver_log: &'a bun_ast::Log,
         /// A structured clone, for every call.
         pub last_argument: Option<&'a [u8]>,
     }
@@ -62,7 +64,7 @@ pub mod Macro {
             arena: &bun_alloc::Arena,
             import_record_path: &[u8],
             source_dir: &[u8],
-            log: &mut bun_ast::Log,
+            log: &bun_ast::Log,
             source: &bun_ast::Source,
             import_range: bun_ast::Range,
             caller: bun_ast::Expr,
@@ -74,9 +76,14 @@ pub mod Macro {
         /// # Safety
         /// `transpiler` is a `bun_bundler::Transpiler` that is live for `'a`, and nothing else
         /// uses its resolver, or writes to its options, at the time the parser calls a macro.
-        pub unsafe fn new(transpiler: *mut (), last_argument: Option<&'a [u8]>) -> Self {
+        pub unsafe fn new(
+            transpiler: *mut (),
+            resolver_log: &'a bun_ast::Log,
+            last_argument: Option<&'a [u8]>,
+        ) -> Self {
             Self {
                 transpiler,
+                resolver_log,
                 last_argument,
             }
         }
@@ -89,10 +96,10 @@ pub mod Macro {
         #[inline]
         pub(crate) fn call(
             self,
-            arena: &'a bun_alloc::Arena,
+            arena: &bun_alloc::Arena,
             import_record_path: &[u8],
             source_dir: &[u8],
-            log: &mut bun_ast::Log,
+            log: &bun_ast::Log,
             source: &bun_ast::Source,
             import_range: bun_ast::Range,
             caller: bun_ast::Expr,
@@ -144,7 +151,7 @@ pub enum AlreadyBundled {
 
 /// `impl EqlParser for P` — moved out of `bun_ast::expr` (next to `P`).
 impl<'a, const IS_TS: bool, const SCAN: bool> bun_ast::expr::EqlParser
-    for crate::p::P<'a, IS_TS, SCAN>
+    for crate::p::P<'a, '_, IS_TS, SCAN>
 {
     #[inline]
     fn arena(&self) -> &bun_alloc::Arena {
@@ -635,8 +642,7 @@ pub mod renamer {
             symbols[ref_.inner_index() as usize].nested_scope_slot = VALID_SLOT;
         }
 
-        for child in module_scope.children.slice() {
-            // `StoreRef<Scope>: Deref<Target = Scope>` — safe arena-backed deref.
+        for child in module_scope.children() {
             slot_counts.union_max(assign_nested_scope_slots_helper(
                 &mut sorted_members,
                 child,
@@ -707,8 +713,7 @@ pub mod renamer {
 
         // Assign slots for the symbols of child scopes
         let mut slot_counts = slot;
-        for child in scope.children.slice() {
-            // `StoreRef<Scope>: Deref<Target = Scope>` — safe arena-backed deref.
+        for child in scope.children() {
             slot_counts.union_max(assign_nested_scope_slots_helper(
                 sorted_members,
                 child,

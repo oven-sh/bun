@@ -13,7 +13,7 @@ import { builtinUsesJson, removableFeaturesJson, trimDirectory, trimScript } fro
 import { linksWithLld, type Config } from "./config.ts";
 import { assert } from "./error.ts";
 import { writeIfChanged } from "./fs.ts";
-import type { BuildNode, Graph, PoolName, Rule } from "./graph.ts";
+import type { BuildNode, Graph, Rule } from "./graph.ts";
 import { quote } from "./shell.ts";
 import { machoPostlinkCommand } from "./shims.ts";
 import { toolIdentityFile } from "./tools.ts";
@@ -266,8 +266,6 @@ export interface CompileOpts {
    * before first compile attempts to #include it".
    */
   orderOnlyInputs?: string[];
-  /** Job pool override. */
-  pool?: PoolName;
 }
 
 /**
@@ -344,7 +342,6 @@ function compile(n: Graph, cfg: Config, src: string, opts: CompileOpts, lang: "c
     inputs: [absSrc],
     orderOnlyInputs: [...pchChecksums, ...(opts.orderOnlyInputs ?? [])],
     implicitInputs,
-    ...(opts.pool !== undefined ? { pool: opts.pool } : {}),
   };
   const flags = opts.flags.join(" ");
   if (lang === "cc") {

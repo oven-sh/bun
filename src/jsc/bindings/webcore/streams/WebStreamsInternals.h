@@ -676,7 +676,7 @@ JSC::JSValue consumeDirectStreamToArrayBuffer(JSC::JSGlobalObject*, JSReadableSt
 
 // WebStreamsExports.cpp — the extern "C" / Rust FFI surface. Every symbol keeps its EXACT
 // name and signature; the ReadableStreamTag discriminants are FROZEN by assert_ffi_discr! on
-// the Rust side (Invalid=-1, JavaScript=0, Blob=1, File=2, Direct=3 [never emitted], Bytes=4).
+// the Rust side (Invalid=-1, JavaScript=0, Blob=1, File=2, Bytes=4).
 
 // Builds a DirectPending stream that pulls from an async iterator / async-generator function
 // (the ReadableStreamTag__tagged coercion path). This is Bun's direct-mode wrapper, NOT the

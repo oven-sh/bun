@@ -2,14 +2,16 @@ use bun_collections::VecExt;
 // This file defines the `P` parser struct (generic over typescript/jsx/scan_only
 // const params) and its core methods.
 
+use core::iter::{Chain, Once, Rev, once};
 use core::ptr::NonNull;
+use core::slice::Iter;
 use std::io::Write as _;
 
 use bun_alloc::Arena as Bump;
 
 use bun_alloc::ArenaVecExt as _;
 use bun_ast::{ImportKind, ImportRecord};
-use bun_collections::{ArrayHashMap, HashMap, StringHashMap};
+use bun_collections::{HashMap, StringHashMap};
 use bun_core::Output;
 use bun_core::strings;
 use bun_wyhash::Wyhash;
@@ -25,10 +27,9 @@ use crate::{
     FindLabelSymbolResult, FnOnlyDataVisit, FnOrArrowDataParse, FnOrArrowDataVisit,
     ImportItemForNamespaceMap, InvalidLoc, JSXImport, JSXTransformType, Jest,
     LOC_MODULE_SCOPE as loc_module_scope, LocList, MacroState, ParseStatementOptions, ParsedPath,
-    PrependTempRefsOpts, ReactRefresh, Ref, RefMap, RefRefMap, RuntimeImports, ScopeOrder,
-    ScopeOrderList, StrictModeFeature, StringBoolMap, Substitution, TempRef, ThenCatchChain,
-    TransposeState, UsedAs, WrapMode, fs, is_eval_or_arguments, options,
-    statement_cares_about_scope,
+    PrependTempRefsOpts, ReactRefresh, Ref, RefMap, RefRefMap, RuntimeImports, StrictModeFeature,
+    StringBoolMap, Substitution, TempRef, ThenCatchChain, TransposeState, UsedAs, WrapMode, fs,
+    is_eval_or_arguments, options, statement_cares_about_scope,
 };
 use bun_ast as js_ast;
 use bun_ast::DeclaredSymbol;
@@ -44,12 +45,11 @@ type BumpVec<'a, T> = bun_alloc::ArenaVec<'a, T>;
 type List<'a, T> = BumpVec<'a, T>;
 type ListManaged<'a, T> = BumpVec<'a, T>;
 
-/// Erases `P<'a, TS, SCAN>`'s const-generics so helpers like `JSXTag::parse`
+/// Erases `P<'a, '_, TS, SCAN>`'s const-generics so helpers like `JSXTag::parse`
 /// can take any instantiation. Only the surface those helpers actually
 /// touch is exposed.
-pub(crate) trait ParserLike<'a> {
-    fn lexer(&mut self) -> &mut js_lexer::Lexer<'a>;
-    fn log_ptr(&self) -> core::ptr::NonNull<bun_ast::Log>;
+pub(crate) trait ParserLike<'a, 'log> {
+    fn lexer(&mut self) -> &mut js_lexer::Lexer<'a, 'log>;
     fn bump(&self) -> &'a Bump;
     fn source(&self) -> &'a bun_ast::Source<'a>;
     fn new_expr<T: js_ast::expr::IntoExprData>(&mut self, t: T, loc: bun_ast::Loc) -> Expr;
@@ -57,14 +57,10 @@ pub(crate) trait ParserLike<'a> {
 }
 // Trait + impl defined so Expr methods can bound on it. Method bodies
 // forward to the inherent impls.
-impl<'a, const TS: bool, const SCAN: bool> ParserLike<'a> for P<'a, TS, SCAN> {
+impl<'a, 'log, const TS: bool, const SCAN: bool> ParserLike<'a, 'log> for P<'a, 'log, TS, SCAN> {
     #[inline]
-    fn lexer(&mut self) -> &mut js_lexer::Lexer<'a> {
+    fn lexer(&mut self) -> &mut js_lexer::Lexer<'a, 'log> {
         &mut self.lexer
-    }
-    #[inline]
-    fn log_ptr(&self) -> core::ptr::NonNull<bun_ast::Log> {
-        self.log
     }
     #[inline]
     fn bump(&self) -> &'a Bump {
@@ -172,10 +168,8 @@ pub(crate) struct ParserSnapshot<'a> {
     esm_import_keyword: bun_ast::Range,
     esm_export_keyword: bun_ast::Range,
     enclosing_class_keyword: bun_ast::Range,
-    current_scope: js_ast::StoreRef<Scope>,
+    outer_scopes_len: usize,
     current_scope_children_len: usize,
-    scopes_in_order_len: usize,
-    scopes_in_order_for_enum_len: usize,
     symbols_len: usize,
     allocated_names_len: usize,
     import_records_len: usize,
@@ -226,9 +220,9 @@ pub enum ReactRefreshExportKind {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // P — the parser struct.
-// `'a` covers borrowed init() params (log/define/source) AND the arena (`bump`).
+// `'a` covers borrowed init() params (define/source) AND the arena (`bump`).
 // ─────────────────────────────────────────────────────────────────────────────
-pub struct P<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
+pub struct P<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     /// Runtime JSX transform mode. Was the `<J: JsxT>` const-generic type
     /// parameter; demoted to a field because JSX only affects a handful of
     /// expression arms (see the `bun .` startup note in `parser.rs`) and the
@@ -238,13 +232,9 @@ pub struct P<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     pub(crate) macro_: MacroState<'a>,
     pub(crate) arena: &'a Bump,
     pub(crate) options: ParserOptions<'a>,
-    /// Raw pointer alias of `lexer.log`. Rust cannot store two `&'a mut Log` to one allocation
-    /// (Stacked-Borrows UB), so this is a `NonNull` and reborrowed at use sites
-    /// via `P::log()`. The pointee outlives `'a` (enforced by `Parser::init`).
-    pub(crate) log: core::ptr::NonNull<bun_ast::Log>,
     pub(crate) define: &'a Define,
     pub(crate) source: &'a bun_ast::Source<'a>,
-    pub lexer: js_lexer::Lexer<'a>,
+    pub lexer: js_lexer::Lexer<'a, 'log>,
     pub(crate) allow_in: bool,
     pub(crate) allow_private_identifiers: bool,
 
@@ -264,9 +254,11 @@ pub struct P<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     // allocated_names_pool: ?*AllocatedNamesPool.Node = null,
     pub(crate) latest_arrow_arg_loc: bun_ast::Loc,
     pub(crate) forbid_suffix_after_as_loc: bun_ast::Loc,
-    pub(crate) current_scope: js_ast::StoreRef<js_ast::Scope>,
-    pub(crate) scopes_for_current_part: List<'a, *mut js_ast::Scope>,
-    pub(crate) symbols: ListManaged<'a, js_ast::Symbol>,
+    /// The parse pass builds the tree of scopes, and the visit pass opens them again.
+    pub(crate) current_scope: &'a mut js_ast::Scope<'a>,
+    /// Ancestors of `current_scope`, outermost first.
+    pub(crate) outer_scopes: List<'a, &'a mut js_ast::Scope<'a>>,
+    pub(crate) symbols: ListManaged<'a, js_ast::Symbol<'a>>,
     pub(crate) ts_use_counts: List<'a, u32>,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
@@ -509,30 +501,6 @@ pub struct P<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     // If yes, then automatically add the JSX import.
     pub(crate) needs_jsx_import: NeedsJSXType,
 
-    // The parser does two passes and we need to pass the scope tree information
-    // from the first pass to the second pass. That's done by tracking the calls
-    // to pushScopeForParsePass() and popScope() during the first pass in
-    // scopesInOrder.
-    //
-    // Then, when the second pass calls pushScopeForVisitPass() and popScope(),
-    // we consume entries from scopesInOrder and make sure they are in the same
-    // order. This way the second pass can efficiently use the same scope tree
-    // as the first pass without having to attach the scope tree to the AST.
-    //
-    // We need to split this into two passes because the pass that declares the
-    // symbols must be separate from the pass that binds identifiers to declared
-    // symbols to handle declaring a hoisted "var" symbol in a nested scope and
-    // binding a name to it in a parent or sibling scope.
-    pub(crate) scopes_in_order: ScopeOrderList<'a>,
-    // Shared slice: the visit pass only ever *reads* `ScopeOrder` (which is
-    // `Copy`) and advances/reslices the cursor. A `&'a mut [_]` here forced
-    // raw-ptr round-trips at the enum-preprocess save/restore sites and
-    // produced overlapping `&mut` under Stacked Borrows when the inner
-    // `visit_stmts` re-looked-up the same arena slice from
-    // `scopes_in_order_for_enum`. A `&'a [_]` is `Copy`, so save/restore is a
-    // plain value copy and the map can hand out the same slice freely.
-    pub(crate) scope_order_to_visit: &'a [ScopeOrder<'a>],
-
     // These properties are for the visit pass, which runs after the parse pass.
     // The visit pass binds identifiers to declared symbols, does constant
     // folding, substitutes compile-time variable definitions, and lowers certain
@@ -541,7 +509,6 @@ pub struct P<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     /// The target of the call that was entered last, if it is a binary expression.
     pub(crate) called_binary: Option<js_ast::StoreRef<E::Binary>>,
     pub(crate) loop_body: js_ast::StmtData,
-    pub(crate) module_scope: js_ast::StoreRef<js_ast::Scope>,
     pub(crate) is_control_flow_dead: bool,
     /// Visiting an export that `replace_exports` deletes. Its uses are not counted (the code is
     /// dead), but recorded in `used_by_deleted_exports`.
@@ -554,19 +521,22 @@ pub struct P<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     pub(crate) track_scope_uses: bool,
     /// Next `Scope::visit_span` pre-order index. The module scope is 0.
     pub(crate) visit_scope_count: u32,
-    /// Class body scopes whose field initializer is being visited. Lowering
+    /// Class body scopes (`visit_span[0]`) whose field initializer is being visited. Lowering
     /// may move the initializer into the constructor, so its uses count as
     /// uses anywhere in the class body.
-    pub(crate) field_init_class_bodies: Vec<js_ast::StoreRef<Scope>>,
+    pub(crate) field_init_class_bodies: Vec<u32>,
     /// Becomes `Ast::scope_uses`.
     pub(crate) scope_uses: Vec<js_ast::ast_result::ScopeUse>,
-    /// `(class body scope, symbol)`; becomes `Ast::scope_uses.spans` once the
-    /// visit pass has numbered every scope. A `None` scope is the whole file.
-    pub(crate) span_uses: Vec<(Option<js_ast::StoreRef<Scope>>, u32)>,
+    /// Becomes `Ast::scope_uses.spans` once `last` is filled in from `class_body_ends`.
+    pub(crate) span_uses: Vec<js_ast::ast_result::ScopeUseSpan>,
+    /// Indexed by `visit_span[0]`: `visit_span[1]` of a class body, else `u32::MAX` as in `ScopeUseSpan::whole_file`.
+    pub(crate) class_body_ends: Vec<u32>,
+    /// Indexed by `visit_span[0]`: `Scope::contains_direct_eval`. Filled only when bundling.
+    pub(crate) scope_contains_direct_eval: Vec<bool>,
 
     /// True while `visit_single_stmt` is visiting a non-block body. `if`,
     /// `else`, `while`, and `do` reach it without pushing a scope, so inside
-    /// their unbraced body `current_scope == module_scope` is still true at
+    /// their unbraced body `is_in_module_scope()` is still true at
     /// module level even though the statement is not a top-level module
     /// statement. `s_expr` consults this together with the scope check to
     /// gate the CJS→ESM `export {}` rewrite. (`for`/`with`/`label` callers
@@ -702,11 +672,7 @@ pub struct P<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     pub(crate) ts_namespace: RecentlyVisitedTSNamespace,
     pub(crate) top_level_enums: List<'a, Ref>,
 
-    // Value is a shared `&'a [ScopeOrder<'a>]`. The visit pass never writes
-    // through these slices — it only reads
-    // `Copy` elements and advances a cursor — so the map and
-    // `scope_order_to_visit` may safely alias the same arena allocation.
-    pub(crate) scopes_in_order_for_enum: ArrayHashMap<bun_ast::Loc, &'a [ScopeOrder<'a>]>,
+    pub(crate) has_enum_stmts: bool,
 
     // If this is true, then all top-level statements are wrapped in a try/catch
     pub(crate) will_wrap_module_in_try_catch_for_using: bool,
@@ -720,7 +686,7 @@ pub struct P<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, 'log, TYPESCRIPT, SCAN_ONLY> {
     pub(crate) const IS_TYPESCRIPT_ENABLED: bool = TYPESCRIPT;
     pub(crate) const TRACK_SYMBOL_USAGE_DURING_PARSE_PASS: bool = SCAN_ONLY && TYPESCRIPT;
 
@@ -731,18 +697,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         self.jsx_transform.is_enabled()
     }
 
-    /// Reborrow the shared `Log`. The `&self` receiver lets call sites pass
-    /// other `self.*` fields as arguments (`self.log().add_error(Some(self.source), …)`)
-    /// without a borrow-checker conflict; callers must not hold two results of
-    /// `log()` live at once.
     #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) fn log(&self) -> &mut bun_ast::Log {
-        // SAFETY: `self.log` was created from an `&'a mut Log` that outlives
-        // `'a` (and therefore `self`). `self.lexer.log` aliases the same
-        // allocation as a `NonNull` (not `&mut`), so no long-lived Unique tag
-        // exists to be invalidated by this transient reborrow.
-        unsafe { &mut *self.log.as_ptr() }
+    pub(crate) fn log(&self) -> &'log bun_ast::Log {
+        self.lexer.log
     }
 
     pub(crate) fn report_stack_overflow(&self, loc: bun_ast::Loc) {
@@ -771,56 +728,43 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         self.nearest_stmt_list.map(|mut p| unsafe { p.as_mut() })
     }
 
-    /// Shared borrow of the current scope.
-    ///
-    /// `current_scope` is a [`StoreRef`](js_ast::StoreRef) into the parser
-    /// arena: initialised to a valid arena-allocated Scope in `init()` and
-    /// every reassignment (push/pop scope) stores another arena-owned handle;
-    /// the pointee outlives `'a` and is never freed during parsing.
     #[inline]
-    pub(crate) fn current_scope(&self) -> &js_ast::Scope {
-        &self.current_scope
+    pub(crate) fn is_in_module_scope(&self) -> bool {
+        self.outer_scopes.is_empty()
     }
 
-    /// Unique borrow of the current scope. Takes `&mut self` so two live
-    /// `&mut Scope` cannot alias from a shared `&P` (PORTING.md §Forbidden).
-    /// Caller must not also hold a borrow obtained via `module_scope[_mut]()`
-    /// when the two handles alias (top level).
     #[inline]
-    pub(crate) fn current_scope_mut(&mut self) -> &mut js_ast::Scope {
-        &mut self.current_scope
+    pub(crate) fn module_scope(&self) -> &js_ast::Scope<'a> {
+        self.outer_scopes.first().unwrap_or(&self.current_scope)
     }
 
-    /// Shared borrow of the module (top-level) scope.
     #[inline]
-    pub(crate) fn module_scope(&self) -> &js_ast::Scope {
-        &self.module_scope
+    pub(crate) fn module_scope_mut(&mut self) -> &mut js_ast::Scope<'a> {
+        self.outer_scopes
+            .first_mut()
+            .unwrap_or(&mut self.current_scope)
     }
 
-    /// Unique borrow of the module scope. Takes `&mut self` (see
-    /// `current_scope_mut`).
-    #[inline]
-    pub(crate) fn module_scope_mut(&mut self) -> &mut js_ast::Scope {
-        &mut self.module_scope
+    /// Innermost first. Not `impl Iterator`: callers borrow `self` mutably before they `break`.
+    pub(crate) fn open_scopes(
+        &self,
+    ) -> Chain<Once<&&'a mut Scope<'a>>, Rev<Iter<'_, &'a mut Scope<'a>>>> {
+        once(&self.current_scope).chain(self.outer_scopes.iter().rev())
     }
 
-    /// `current_scope` as an arena-backed [`StoreRef`](js_ast::StoreRef) handle.
-    ///
-    /// Use this for parent-chain walks that need to hold the cursor across
-    /// `&mut self` calls — `StoreRef` is `Copy` and does not borrow `self`, so
-    /// it sidesteps the borrowck conflict that `current_scope()` (which
-    /// returns a `&Scope` tied to `&self`) would hit.
-    #[inline]
-    pub(crate) fn current_scope_ref(&self) -> js_ast::StoreRef<js_ast::Scope> {
-        self.current_scope
+    pub(crate) fn open_scopes_mut(&mut self) -> impl Iterator<Item = &mut &'a mut Scope<'a>> {
+        once(&mut self.current_scope).chain(self.outer_scopes.iter_mut().rev())
     }
 
-    /// `module_scope` as an arena-backed [`StoreRef`](js_ast::StoreRef) handle.
-    /// Same rationale as [`current_scope_ref`] — `Copy` and does not borrow
-    /// `self`, so it can be held across `&mut self` calls.
-    #[inline]
-    pub(crate) fn module_scope_ref(&self) -> js_ast::StoreRef<js_ast::Scope> {
-        self.module_scope
+    fn enter_scope(&mut self, scope: &'a mut Scope<'a>) {
+        let parent = core::mem::replace(&mut self.current_scope, scope);
+        self.outer_scopes.push(parent);
+    }
+
+    /// Returns the scope that was current.
+    fn leave_scope(&mut self) -> Option<&'a mut Scope<'a>> {
+        let parent = self.outer_scopes.pop()?;
+        Some(core::mem::replace(&mut self.current_scope, parent))
     }
 
     #[inline]
@@ -862,11 +806,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     pub(crate) fn load_name_from_ref(&self, r#ref: Ref) -> &'a [u8] {
         use js_ast::base::RefTag;
         match r#ref.tag() {
-            // SAFETY: original_name is an arena-owned slice valid for 'a (Symbol is created
-            // from p.arena / source.contents in this same parse).
-            RefTag::Symbol => self.symbols[r#ref.inner_index() as usize]
-                .original_name
-                .slice(),
+            RefTag::Symbol => self.symbols[r#ref.inner_index() as usize].original_name,
             RefTag::SourceContentsSlice => {
                 let start = r#ref.source_index() as usize;
                 let end = start + r#ref.inner_index() as usize;
@@ -878,7 +818,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     }
 }
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
     pub(crate) const ALLOW_MACROS: bool = !cfg!(target_family = "wasm");
 
     /// use this instead of checking p.source.index
@@ -1075,7 +1015,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         ref_: namespace_ref,
                     },
                     import_record_id,
-                    scope: Some(self.current_scope),
+                    scope: Some(self.current_scope.visit_span[0]),
                 });
         }
         Some(())
@@ -1229,7 +1169,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 .push(DeferredImportNamespace {
                     namespace: LocRef { loc, ref_: local },
                     import_record_id,
-                    scope: Some(self.current_scope),
+                    scope: Some(self.current_scope.visit_span[0]),
                 });
         }
     }
@@ -1307,7 +1247,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             return None;
         };
         let sym = &self.symbols[id.ref_.inner_index() as usize];
-        if sym.kind != js_ast::symbol::Kind::Unbound || sym.original_name.slice() != b"Promise" {
+        if sym.kind != js_ast::symbol::Kind::Unbound || sym.original_name != b"Promise" {
             return None;
         }
         let args = call.args.slice();
@@ -1790,19 +1730,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if !self.track_scope_uses {
             return ScopeUseList::default();
         }
-        // Pushed first in the visit pass and never popped.
+        // The module scope is never popped.
         self.module_scope_mut().visit_span[1] = self.visit_scope_count.saturating_sub(1);
         let file = ScopeUseSpan::whole_file;
-        let mut spans: Vec<ScopeUseSpan> = Vec::with_capacity(self.span_uses.len() + 2);
-        for &(scope, symbol) in &self.span_uses {
-            spans.push(match scope.and_then(|scope| scope.visit_span()) {
-                Some((first, last)) => ScopeUseSpan {
-                    symbol,
-                    first,
-                    last,
-                },
-                None => file(symbol),
-            });
+        let mut spans = core::mem::take(&mut self.span_uses);
+        for span in &mut spans {
+            if let Some(&last) = self.class_body_ends.get(span.first as usize) {
+                span.last = last;
+            }
         }
         // `module.exports` prints as `exports`, `exports` may print as
         // `module.exports`.
@@ -1816,7 +1751,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     spans.push(ScopeUseSpan::whole_file(ref_.inner_index()));
                 }
             }
-            for child in scope.children.slice() {
+            for child in scope.children() {
                 generated(symbols, child, spans);
             }
         }
@@ -1861,9 +1796,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             for (_, member) in scope.members.iter() {
                 let symbol: &Symbol = &symbols[member.ref_.inner_index() as usize];
                 if symbol.slot_namespace() != js_ast::symbol::SlotNamespace::MustNotBeRenamed {
-                    // SAFETY: Symbol.original_name is an arena-owned slice valid for the parser lifetime.
                     char_freq.scan(
-                        symbol.original_name.slice(),
+                        symbol.original_name,
                         -(i32::try_from(symbol.use_count_estimate).expect("int cast")),
                     );
                 }
@@ -1872,15 +1806,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             if let Some(r#ref) = scope.label_ref.to_nullable() {
                 let symbol = &symbols[r#ref.inner_index() as usize];
                 if symbol.slot_namespace() != js_ast::symbol::SlotNamespace::MustNotBeRenamed {
-                    // SAFETY: see above.
                     char_freq.scan(
-                        symbol.original_name.slice(),
+                        symbol.original_name,
                         -(i32::try_from(symbol.use_count_estimate).expect("int cast")) - 1,
                     );
                 }
             }
 
-            for child in scope.children.slice() {
+            for child in scope.children() {
                 visit(symbols, char_freq, child);
             }
         }
@@ -1912,10 +1845,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             js_ast::b::B::BMissing(_) => {}
             js_ast::b::B::BIdentifier(ident) => {
                 let ident = ident.get();
-                // `Symbol.original_name` is an arena-owned `StoreStr` valid for 'a.
-                let name: &'a [u8] = self.symbols[ident.r#ref.inner_index() as usize]
-                    .original_name
-                    .slice();
+                let name = self.symbols[ident.r#ref.inner_index() as usize].original_name;
                 self.record_export(binding.loc, name, ident.r#ref)
                     .expect("unreachable");
             }
@@ -1984,20 +1914,27 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     }
 
     pub(crate) fn record_scope_use(&mut self, ref_: Ref) {
+        use js_ast::ast_result::ScopeUseSpan;
         if !self.track_scope_uses {
             return;
         }
         let symbol = ref_.inner_index();
-        let scope = self.current_scope;
+        let scope = &*self.current_scope;
+        let class_body = |first| ScopeUseSpan {
+            symbol,
+            first,
+            last: u32::MAX,
+        };
         if scope.visit_span[0] == u32::MAX {
             // The parse pass (TypeScript decorator metadata resolves type
             // names then): no scope numbering yet.
-            self.span_uses.push((None, symbol));
+            self.span_uses.push(ScopeUseSpan::whole_file(symbol));
         } else if scope.kind == js_ast::scope::Kind::ClassBody {
             // A field initializer is visited in the class body scope but may
             // be printed inside the constructor.
-            if self.span_uses.last().copied() != Some((Some(scope), symbol)) {
-                self.span_uses.push((Some(scope), symbol));
+            let span = class_body(scope.visit_span[0]);
+            if self.span_uses.last() != Some(&span) {
+                self.span_uses.push(span);
             }
         } else {
             let point = js_ast::ast_result::ScopeUse {
@@ -2008,9 +1945,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 self.scope_uses.push(point);
             }
         }
-        for &class_body in &self.field_init_class_bodies {
-            if self.span_uses.last().copied() != Some((Some(class_body), symbol)) {
-                self.span_uses.push((Some(class_body), symbol));
+        for &first in &self.field_init_class_bodies {
+            if self.span_uses.last() != Some(&class_body(first)) {
+                self.span_uses.push(class_body(first));
             }
         }
     }
@@ -2100,9 +2037,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     /// Marks the root of the link chain, the symbol `symbol::Map::follow`
     /// returns. A block `var n` hoisted onto a parameter `n` is a linked ref
     /// of the same variable.
-    pub(crate) fn record_assignment(&mut self, ref_: Ref) {
-        let root = js_ast::symbol::follow_symbols(&self.symbols, ref_);
-        self.symbols[root.inner_index() as usize].set_has_been_assigned_to(true);
+    pub(crate) fn record_assignment(symbols: &mut [Symbol], ref_: Ref) {
+        let root = js_ast::symbol::follow_symbols(symbols, ref_);
+        symbols[root.inner_index() as usize].set_has_been_assigned_to(true);
     }
 
     /// See `Symbol::import_used_as_value`.
@@ -2181,10 +2118,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             && self.symbols[ref_.inner_index() as usize].kind == js_ast::symbol::Kind::Import
         {
             let r = js_lexer::range_of_identifier(self.source, loc);
-            // SAFETY: original_name is an arena-owned slice valid for 'a.
-            let original = self.symbols[ref_.inner_index() as usize]
-                .original_name
-                .slice();
+            let original = self.symbols[ref_.inner_index() as usize].original_name;
             self.log().add_range_error_fmt(
                 Some(self.source),
                 r,
@@ -2209,10 +2143,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     if let Some(member) = ns_map.get(alias) {
                         match member.data {
                             js_ast::ts::Data::EnumNumber(num) => {
-                                // SAFETY: arena-owned original_name slice.
-                                let name = self.symbols[ref_.inner_index() as usize]
-                                    .original_name
-                                    .slice();
+                                let name = self.symbols[ref_.inner_index() as usize].original_name;
                                 return self.wrap_inlined_enum(
                                     Expr {
                                         loc,
@@ -2222,10 +2153,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 );
                             }
                             js_ast::ts::Data::EnumString(str_ptr) => {
-                                // SAFETY: arena-owned original_name slice.
-                                let name = self.symbols[ref_.inner_index() as usize]
-                                    .original_name
-                                    .slice();
+                                let name = self.symbols[ref_.inner_index() as usize].original_name;
                                 let value = self.new_expr(&*str_ptr, loc);
                                 return self.wrap_inlined_enum(value, name);
                             }
@@ -2270,10 +2198,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 match member_data {
                     js_ast::ts::Data::EnumNumber(num) => {
                         let num = *num;
-                        // SAFETY: arena-owned original_name slice.
-                        let name = self.symbols[ref_.inner_index() as usize]
-                            .original_name
-                            .slice();
+                        let name = self.symbols[ref_.inner_index() as usize].original_name;
                         return self.wrap_inlined_enum(
                             Expr {
                                 loc,
@@ -2284,10 +2209,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
                     js_ast::ts::Data::EnumString(str_ptr) => {
                         let str_ptr = *str_ptr;
-                        // SAFETY: arena-owned original_name slice.
-                        let name = self.symbols[ref_.inner_index() as usize]
-                            .original_name
-                            .slice();
+                        let name = self.symbols[ref_.inner_index() as usize].original_name;
                         let value = self.new_expr(&*str_ptr, loc);
                         return self.wrap_inlined_enum(value, name);
                     }
@@ -2309,10 +2231,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
             // Substitute a namespace export reference now if appropriate
             if let Some(ns_ref) = self.is_exported_inside_namespace.get(&ref_).copied() {
-                // SAFETY: arena-owned original_name slice.
-                let name: &'a [u8] = self.symbols[ref_.inner_index() as usize]
-                    .original_name
-                    .slice();
+                let name = self.symbols[ref_.inner_index() as usize].original_name;
 
                 self.record_usage(ns_ref);
                 let target = self.new_expr(E::Identifier::init(ns_ref), loc);
@@ -2493,7 +2412,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             ref_: namespace_ref,
             is_top_level: true,
         });
-        // SAFETY: arena-owned Scope pointer valid for parser 'a lifetime; no aliasing &mut outstanding
         VecExt::append(&mut self.module_scope_mut().generated, namespace_ref);
         for (&(alias_name, ref_), clause_item) in imports.iter().zip(clause_items.iter_mut()) {
             *clause_item = js_ast::ClauseItem {
@@ -2635,7 +2553,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             ref_: namespace_ref,
             is_top_level: true,
         });
-        // SAFETY: arena-owned Scope pointer valid for parser 'a lifetime; no aliasing &mut outstanding
         VecExt::append(&mut self.module_scope_mut().generated, namespace_ref);
 
         for entry in clauses {
@@ -3269,26 +3186,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     }
 
     pub(crate) fn prepare_for_visit_pass(&mut self) -> Result<(), crate::Error> {
-        {
-            // Compact `scopes_in_order` (parse pass leaves None holes from
-            // popAndDiscardScope) into a dense bump-slice for the visit pass.
-            let mut buf =
-                BumpVec::<ScopeOrder<'a>>::with_capacity_in(self.scopes_in_order.len(), self.arena);
-            for item_ in self.scopes_in_order.iter().flatten() {
-                buf.push(*item_);
-            }
-            // `into_bump_slice()` leaks the BumpVec into the arena and returns
-            // a `&'a [T]` for that allocation.
-            self.scope_order_to_visit = buf.into_bump_slice();
-        }
-
         self.is_file_considered_to_have_esm_exports = !self.top_level_await_keyword.is_empty()
             || !self.esm_export_keyword.is_empty()
             || self.options.module_type == options::ModuleType::Esm;
 
-        self.push_scope_for_visit_pass(js_ast::scope::Kind::Entry, loc_module_scope)?;
+        debug_assert!(self.is_in_module_scope());
+        self.current_scope.visit_span[0] = 0;
+        self.visit_scope_count = 1;
         self.fn_or_arrow_data_visit.is_outside_fn_or_arrow = true;
-        self.module_scope = self.current_scope;
         self.has_es_module_syntax = self.has_es_module_syntax
             || self.esm_import_keyword.len > 0
             || self.esm_export_keyword.len > 0
@@ -3365,7 +3270,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 .recursive_set_strict_mode(js_ast::StrictModeKind::ImplicitStrictModeTopLevelAwait);
         }
 
-        self.hoist_symbols(self.module_scope_ref());
+        let mut module_scope = core::mem::take(self.current_scope);
+        self.hoist_symbols(&mut module_scope, &mut BumpVec::new_in(self.arena));
+        *self.current_scope = module_scope;
 
         let mut generated_symbols_count: u32 = 3;
 
@@ -3438,7 +3345,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         self.options.bundle || self.options.features.minify_identifiers
     }
 
-    fn hoist_symbols(&mut self, mut scope: js_ast::StoreRef<js_ast::Scope>) {
+    /// `outer`: the scopes around `scope`, the module's first.
+    fn hoist_symbols<'s>(
+        &mut self,
+        scope: &'s mut Scope<'a>,
+        outer: &mut BumpVec<'a, (js_ast::scope::Kind, &'s mut js_ast::scope::Members<'a>)>,
+    ) {
         // This runs before the visit pass, so it walks the scope tree at the full
         // nesting depth the parser allowed; deep trees must error here instead of
         // overflowing the stack.
@@ -3451,53 +3363,28 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if scope.kind == js_ast::scope::Kind::FunctionArgs
             && scope.strict_mode == js_ast::StrictModeKind::ExplicitStrictMode
         {
-            for child in scope.children.slice_mut() {
+            for child in scope.children.iter_mut().flatten() {
                 child.recursive_set_strict_mode(js_ast::StrictModeKind::ExplicitStrictMode);
             }
         }
 
-        // `StoreRef` is the arena back-pointer with safe `Deref`/`DerefMut` —
-        // scope is arena-owned and valid for the parser 'a lifetime; the visit
-        // pass is single-threaded so no aliasing `&mut` is outstanding. Read the
-        // immutable bits (kind/parent/strict_mode/members snapshot) up front; the
-        // only later access is the `scope.generated` push (DerefMut, after the
-        // shared borrow is dropped) and the post-loop `children` walk.
-        let scope_ref = &*scope;
-        if !scope_ref.kind_stops_hoisting() {
-            let arena = self.arena;
-            // Re-borrow `self.symbols` after each `new_symbol` call.
-
+        if !scope.kind_stops_hoisting() {
             // Check for collisions that would prevent to hoisting "var" symbols up to the enclosing function scope
-            if let Some(scope_parent) = scope_ref.parent {
-                let scope_strict_mode = scope_ref.strict_mode;
-                let scope_is_with = scope_ref.kind == js_ast::scope::Kind::With;
-                // The loop below never inserts into `scope.members` itself (only ancestors), so
-                // snapshotting `(name_ptr, Member)` pairs up front preserves iteration semantics
-                // and lets us re-borrow `*scope` mutably inside the body.
-                let member_snapshot: BumpVec<'a, (js_ast::StoreStr, js_ast::scope::Member)> = {
-                    let members = &scope_ref.members;
-                    let mut v = BumpVec::with_capacity_in(members.count(), arena);
-                    for (k, m) in members.iter() {
-                        v.push((js_ast::StoreStr::new(k), *m));
-                    }
-                    v
-                };
-                // `scope_ref` (shared borrow of the `StoreRef` local) must end
-                // before the `DerefMut` write to `scope.generated` inside the
-                // loop; NLL drops it at last use (the snapshot block above).
-                'next_member: for (_key_ptr, mut value) in member_snapshot.into_iter() {
+            if let Some(parent_depth) = outer.len().checked_sub(1) {
+                let scope_strict_mode = scope.strict_mode;
+                let scope_is_with = scope.kind == js_ast::scope::Kind::With;
+                'next_member: for &(mut value) in scope.members.values() {
                     let mut symbol_idx = value.ref_.inner_index() as usize;
 
-                    // `Symbol.original_name` is an arena-owned `StoreStr` valid for 'a.
-                    let name: &'a [u8] = self.symbols[symbol_idx].original_name.slice();
+                    let name = self.symbols[symbol_idx].original_name;
                     let mut hash: Option<u32> = None;
 
-                    if scope_parent.kind == js_ast::scope::Kind::CatchBinding
+                    if outer[parent_depth].0 == js_ast::scope::Kind::CatchBinding
                         && self.symbols[symbol_idx].kind != js_ast::symbol::Kind::Hoisted
                     {
                         hash = Some(Scope::get_member_hash(name));
                         if let Some(existing_member) =
-                            scope_parent.get_member_with_hash(name, hash.unwrap())
+                            outer[parent_depth].1.get_hashed(hash.unwrap(), name)
                         {
                             self.log().add_symbol_already_declared_error(
                                 self.source,
@@ -3512,9 +3399,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     if !self.symbols[symbol_idx].is_hoisted() {
                         continue;
                     }
-
-                    let mut __scope: Option<js_ast::StoreRef<Scope>> = Some(scope_parent);
-                    debug_assert!(__scope.is_some());
 
                     let mut is_sloppy_mode_block_level_fn_stmt = false;
                     let original_member_ref = value.ref_;
@@ -3544,13 +3428,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         //   f();
                         //
                         if self.will_use_renamer() {
-                            // `Symbol.original_name` is an arena-owned `StoreStr` valid for 'a.
-                            let original_name: &'a [u8] =
-                                self.symbols[symbol_idx].original_name.slice();
-                            let hoisted_ref =
-                                self.new_symbol(js_ast::symbol::Kind::Hoisted, original_name);
-                            // No live `&` borrow of `scope` exists here (the members
-                            // snapshot was taken by value); `StoreRef` `DerefMut`.
+                            let hoisted_ref = self.new_symbol(js_ast::symbol::Kind::Hoisted, name);
                             VecExt::append(&mut scope.generated, hoisted_ref);
                             self.hoisted_ref_for_sloppy_mode_block_fn
                                 .insert(value.ref_, hoisted_ref);
@@ -3569,11 +3447,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         hash = Some(Scope::get_member_hash(name));
                     }
 
-                    while let Some(mut _scope_ptr) = __scope {
-                        // `_scope_ptr` walks the parent chain so it never aliases `scope`
-                        // (whose only live borrow is the by-value members snapshot above).
-                        let _scope = &mut *_scope_ptr;
-                        let scope_kind = _scope.kind;
+                    for (depth, (scope_kind, members)) in outer.iter_mut().enumerate().rev() {
+                        let scope_kind = *scope_kind;
 
                         // Variable declarations hoisted past a "with" statement may actually end
                         // up overwriting a property on the target of the "with" statement instead
@@ -3589,9 +3464,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             self.set_must_not_be_renamed_through_links(value.ref_);
                         }
 
-                        if let Some(member_in_scope) =
-                            _scope.get_member_with_hash(name, hash.unwrap())
-                        {
+                        if let Some(&member_in_scope) = members.get_hashed(hash.unwrap(), name) {
                             let existing_idx = member_in_scope.ref_.inner_index() as usize;
                             let existing_kind = self.symbols[existing_idx].kind;
 
@@ -3616,17 +3489,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                         member_in_scope.ref_,
                                     );
                                 }
-                                // `StringHashMap` get_or_put already stores the key on insert and
-                                // cannot hand out `&mut K` (see StringHashMapGetOrPut docs), so
-                                // no key write is needed here.
-                                // SAFETY: `name` is a symbol's `original_name`.
-                                *unsafe {
-                                    _scope.get_or_put_member_with_hash(name, hash.unwrap())
-                                }
-                                .value_ptr = member_in_scope;
 
                                 // "function foo() {} { var foo; }"
-                                if _scope_ptr == self.module_scope
+                                if depth == 0
                                     && self.symbols[symbol_idx].kind
                                         == js_ast::symbol::Kind::Hoisted
                                     && Symbol::is_kind_function(existing_kind)
@@ -3674,7 +3539,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                                 bstr::BStr::new(name)
                                             ),
                                         );
-                                    } else if _scope_ptr == scope_parent {
+                                    } else if depth == parent_depth {
                                         // Never mind about this, turns out it's not needed after all
                                         let _ = self
                                             .hoisted_ref_for_sloppy_mode_block_fn
@@ -3687,42 +3552,37 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             // If this is a catch identifier, silently merge the existing symbol
                             // into this symbol but continue hoisting past this catch scope
                             self.symbols[existing_idx].link.set(value.ref_);
-                            // SAFETY: `name` is a symbol's `original_name`.
-                            *unsafe { _scope.get_or_put_member_with_hash(name, hash.unwrap()) }
-                                .value_ptr = value;
+                            *members.get_or_put_hashed(hash.unwrap(), name).value_ptr = value;
                         }
 
-                        if _scope.kind_stops_hoisting() {
-                            // SAFETY: `name` is a symbol's `original_name`.
-                            *unsafe { _scope.get_or_put_member_with_hash(name, hash.unwrap()) }
-                                .value_ptr = value;
+                        if scope_kind.stops_hoisting() {
+                            *members.get_or_put_hashed(hash.unwrap(), name).value_ptr = value;
                             break;
                         }
-
-                        __scope = _scope.parent;
                     }
                 }
             }
         }
 
-        {
-            // `StoreRef` Deref — arena-owned, valid for parser 'a lifetime; the
-            // recursive calls only touch descendant scopes.
-            let children = scope.children.slice();
-            for child in children {
-                self.hoist_symbols(*child);
-            }
+        outer.push((scope.kind, &mut scope.members));
+        for child in scope.children.iter_mut().flatten() {
+            self.hoist_symbols(child, outer);
         }
+        outer.pop();
     }
 
-    #[inline]
-    fn next_scope_in_order_for_visit_pass(&mut self) -> ScopeOrder<'a> {
-        let (head, rest) = self
-            .scope_order_to_visit
-            .split_first()
-            .expect("scope_order_to_visit empty");
-        self.scope_order_to_visit = rest;
-        *head
+    /// Among the children of the current scope that the visit pass has not passed yet.
+    pub(crate) fn index_of_scope_at(&self, loc: bun_ast::Loc) -> Option<usize> {
+        let children = &self.current_scope.children;
+        (self.current_scope.next_child as usize..children.len())
+            .find(|&i| matches!(&children[i], Some(child) if child.loc == loc))
+    }
+
+    /// The visit pass skips only the scopes of dropped code, unless it ran out of stack.
+    pub(crate) fn has_visited_child_scopes(&self) -> bool {
+        let mut children = self.current_scope.children();
+        self.reported_stack_overflow.get()
+            || children.all(|child| child.loc.is_empty() || child.visit_span().is_some())
     }
 
     pub(crate) fn push_scope_for_visit_pass(
@@ -3730,44 +3590,26 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         kind: js_ast::scope::Kind,
         loc: bun_ast::Loc,
     ) -> Result<(), crate::Error> {
-        if self.reported_stack_overflow.get() {
-            while let Some((head, rest)) = self.scope_order_to_visit.split_first() {
-                if head.loc.start == loc.start && head.scope_ref().kind == kind {
-                    break;
-                }
-                self.scope_order_to_visit = rest;
-            }
-        }
-
-        let order = self.next_scope_in_order_for_visit_pass();
+        let found = self.index_of_scope_at(loc).and_then(|index| {
+            self.current_scope.next_child = index as u32 + 1;
+            self.current_scope.children[index].take_if(|scope| scope.kind == kind)
+        });
 
         // Sanity-check that the scopes generated by the first and second passes match
-        // The kind check is unconditional in release builds; only the loc
-        // check is debug-only. Preserve that grouping here.
-        let order_scope = order.scope_ref();
-        if (cfg!(debug_assertions) && order.loc.start != loc.start) || order_scope.kind != kind {
-            self.log().level = bun_ast::Level::Verbose;
+        let Some(scope) = found else {
+            self.log().level.set(bun_ast::Level::Verbose);
             let _ = self.log().add_debug_fmt(
                 Some(self.source),
                 loc,
                 format_args!("Expected this scope (.{})", <&'static str>::from(kind)),
             );
-            let _ = self.log().add_debug_fmt(
-                Some(self.source),
-                order.loc,
-                format_args!(
-                    "Found this scope (.{})",
-                    <&'static str>::from(order_scope.kind)
-                ),
-            );
             self.panic("Scope mismatch while visiting", format_args!(""));
-        }
+        };
 
-        let mut scope = order.scope_ref();
+        debug_assert!(scope.visit_span[0] == u32::MAX);
         scope.visit_span[0] = self.visit_scope_count;
         self.visit_scope_count += 1;
-        self.current_scope = scope;
-        self.scopes_for_current_part.push(order.scope);
+        self.enter_scope(scope);
         Ok(())
     }
 
@@ -3777,36 +3619,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         &mut self,
         KIND: js_ast::scope::Kind,
         loc: bun_ast::Loc,
-    ) -> Result<usize, crate::Error> {
-        let mut parent: js_ast::StoreRef<Scope> = self.current_scope;
-        let arena = self.arena;
-        // Consume the arena `&mut Scope` directly into a `NonNull` so the
-        // SharedRW raw-pointer tag derived inside `NonNull::from` is the one
-        // stored in `parent.children` / `current_scope` / `scopes_in_order`.
-        // Deriving `scope_nn` from a `&mut` reborrow and then writing through
-        // the original `&mut` would pop `scope_nn`'s tag off the borrow stack
-        // (Stacked Borrows); going `&mut → NonNull → StoreRef` avoids that —
-        // every later deref/store goes through the `StoreRef` wrapping `scope_nn`.
-        // `..Scope::EMPTY` (a `const`) instead of `..Default::default()` so the
-        // remaining fields are filled from a compile-time value: no temporary
-        // `Scope` is built via the `Default` chain and then partially dropped,
-        // and the `members`/`children`/`generated` empty headers const-fold.
-        // This runs once per pushed scope (every block/fn/class body).
-        let scope_nn: NonNull<Scope> = NonNull::from(arena.alloc(Scope {
-            kind: KIND,
-            parent: Some(parent),
-            ..Scope::EMPTY
-        }));
-        // `StoreRef` wraps the SharedRW `NonNull` derived above; every later
-        // `Deref`/`DerefMut` goes through `scope_nn`, so reborrows do not pop
-        // its tag (see comment above).
-        let mut scope = js_ast::StoreRef::from(scope_nn);
-
-        // `parent != scope` (fresh alloc) so the two `&mut` do not alias.
-        VecExt::append(&mut parent.children, scope);
-        scope.strict_mode = parent.strict_mode;
-
-        self.current_scope = scope;
+    ) -> Result<(), crate::Error> {
+        let strict_mode = self.current_scope.strict_mode;
+        let scope = self.arena.alloc(Scope::new(KIND, loc, strict_mode));
 
         if KIND == js_ast::scope::Kind::With {
             // "with" statements change the default from ESModule to CommonJS at runtime.
@@ -3816,46 +3631,33 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
 
             // Marked up the chain like contains_direct_eval, for compute_reserved_names_for_scope.
-            let mut scope_iter: Option<js_ast::StoreRef<Scope>> = Some(scope);
-            while let Some(mut s) = scope_iter {
-                if s.contains_with {
-                    break;
-                }
+            scope.contains_with = true;
+            for s in self.open_scopes_mut().take_while(|s| !s.contains_with) {
                 s.contains_with = true;
-                scope_iter = s.parent;
             }
         }
 
+        let parent = &*self.current_scope;
         if cfg!(debug_assertions) {
             // Enforce strictly increasing scope locations to catch parse/visit pass
             // mismatches. Skip once a parse error is logged: error recovery can push
             // two scopes at one loc and the visit pass won't run anyway.
-            if self.log().errors == 0 && !self.scopes_in_order.is_empty() {
-                let mut last_i = self.scopes_in_order.len() - 1;
-                while self.scopes_in_order[last_i].is_none() && last_i > 0 {
-                    last_i -= 1;
-                }
-
-                // reshaped for borrowck — copy out loc before borrowing self mutably.
-                if let Some(prev_loc) = self.scopes_in_order[last_i].as_ref().map(|s| s.loc) {
-                    if prev_loc.start >= loc.start {
-                        self.log().level = bun_ast::Level::Verbose;
-                        let _ = self.log().add_debug_fmt(
-                            Some(self.source),
-                            prev_loc,
-                            format_args!("Previous Scope"),
-                        );
-                        let _ = self.log().add_debug_fmt(
-                            Some(self.source),
-                            loc,
-                            format_args!("Next Scope"),
-                        );
-                        self.panic(
-                            "Scope location must be greater than previous",
-                            format_args!("{} must be greater than {}", loc.start, prev_loc.start),
-                        );
-                    }
-                }
+            let sibling = parent.children().next_back().filter(|s| !s.loc.is_empty());
+            let prev_loc = sibling.unwrap_or(parent).loc;
+            if self.log().errors.get() == 0 && prev_loc.start >= loc.start {
+                self.log().level.set(bun_ast::Level::Verbose);
+                let _ = self.log().add_debug_fmt(
+                    Some(self.source),
+                    prev_loc,
+                    format_args!("Previous Scope"),
+                );
+                let _ =
+                    self.log()
+                        .add_debug_fmt(Some(self.source), loc, format_args!("Next Scope"));
+                self.panic(
+                    "Scope location must be greater than previous",
+                    format_args!("{} must be greater than {}", loc.start, prev_loc.start),
+                );
             }
         }
 
@@ -3863,9 +3665,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // errors if a statement in the function body tries to re-declare any of the
         // arguments.
         if KIND == js_ast::scope::Kind::FunctionBody {
-            // `parent` is the saved old `current_scope`; arena-owned, distinct
-            // from the freshly-allocated `scope`, so the read does not alias the
-            // `&mut *scope` write below.
             debug_assert!(parent.kind == js_ast::scope::Kind::FunctionArgs);
 
             for (key, value) in parent.members.iter() {
@@ -3874,21 +3673,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let value = *value;
                 let adjacent_kind = self.symbols[value.ref_.inner_index() as usize].kind;
                 if adjacent_kind != js_ast::symbol::Kind::HoistedFunction {
-                    // SAFETY: `key` derefs to a slice into source text / the
-                    // lexer string-table (see `get_or_put_member_with_hash`),
-                    // both of which outlive every arena-backed `Scope`. Avoids
-                    // a per-argument `mi_heap_malloc` on every function body.
-                    unsafe { scope.members.put(key, value) };
+                    scope.members.put(key, value);
                 }
             }
         }
 
-        // Remember the length in case we call popAndDiscardScope() later
-        let scope_index = self.scopes_in_order.len();
-        self.scopes_in_order
-            .push(Some(ScopeOrder::new(loc, scope.as_ptr())));
-        // Output.print("\nLoc: {d}\n", .{loc.start});
-        Ok(scope_index)
+        self.enter_scope(scope);
+        Ok(())
     }
 
     // Note: do not write to "p.log" in this function. Any errors due to conversion
@@ -4115,28 +3906,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
     }
 
-    pub(crate) fn pop_and_discard_scope(&mut self, scope_index: usize) {
-        // Move up to the parent scope
-        let to_discard = self.current_scope_ref();
-        let parent = to_discard.parent.expect("unreachable");
-
-        self.current_scope = parent;
-
-        // Truncate the scope order where we started to pretend we never saw this scope
-        self.scopes_in_order.truncate(scope_index);
-
-        let children = &parent.children;
-        // Remove the last child from the parent scope
-        let last = children.len_u32() - 1;
-        if children.slice()[last as usize] != to_discard {
-            self.panic("Internal error", format_args!(""));
-        }
-
-        // Intentionally leave `parent.children` unchanged (contrast
-        // `discard_scopes_up_to`, which writes the modified children list back).
-        // The discarded scope remains in `parent.children` and is later visited
-        // by the hoist-symbols / compute-character-frequency recursion.
-        // Only assert above; do not actually pop.
+    /// The scope stays among its parent's children, for `hoist_symbols` and `compute_character_frequency`.
+    pub(crate) fn pop_and_discard_scope(&mut self) {
+        self.current_scope.loc = bun_ast::Loc::EMPTY;
+        self.pop_scope();
     }
 
     pub(crate) fn process_import_statement(
@@ -4306,7 +4079,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             .into_bump_str()
             .as_bytes();
             stmt.namespace_ref = self.new_symbol(js_ast::symbol::Kind::Other, name);
-            VecExt::append(&mut self.current_scope_mut().generated, stmt.namespace_ref);
+            VecExt::append(&mut self.current_scope.generated, stmt.namespace_ref);
         }
 
         let mut item_refs = ImportItemForNamespaceMap::new();
@@ -4581,7 +4354,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             ref_: self.new_symbol(js_ast::symbol::Kind::Other, identifier),
         };
 
-        VecExt::append(&mut self.current_scope_mut().generated, name.ref_);
+        VecExt::append(&mut self.current_scope.generated, name.ref_);
 
         name
     }
@@ -4590,7 +4363,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let inner_index = self.symbols.len() as js_ast::base::RefInt; // @truncate
         self.symbols.push(Symbol {
             kind,
-            original_name: js_ast::StoreStr::new(identifier),
+            original_name: identifier,
             ..Default::default()
         });
 
@@ -4605,35 +4378,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         )
     }
 
+    /// `scope_index`: how many children the current scope had. Scopes discarded by `pop_and_discard_scope` stay.
     pub(crate) fn discard_scopes_up_to(&mut self, scope_index: usize) {
-        // Remove any direct children from their parent. `StoreRef` is `Copy` and
-        // does not borrow `self`, so the immutable iter over `scopes_in_order`
-        // can run while `children` is held `&mut` through the handle.
-        let mut cur = self.current_scope_ref();
-        let current_scope_ptr: *mut js_ast::Scope = cur.as_ptr();
-        let children = &mut cur.children;
-
-        for _child in &self.scopes_in_order[scope_index..] {
-            let Some(child) = _child else { continue };
-
-            let parent = child.scope_ref().parent;
-            if parent.map(|p| p.as_ptr()) == Some(current_scope_ptr) {
-                let mut i: usize = (children.len_u32() - 1) as usize;
-                loop {
-                    if children.mut_(i).as_ptr() == child.scope {
-                        let _ = children.ordered_remove(i);
-                        break;
-                    }
-                    if i == 0 {
-                        break;
-                    }
-                    i -= 1;
-                }
-            }
-        }
-
-        // Truncate the scope order where we started to pretend we never saw this scope
-        self.scopes_in_order.truncate(scope_index);
+        self.current_scope
+            .children
+            .extract_if(
+                scope_index..,
+                |child| matches!(child, Some(child) if !child.loc.is_empty()),
+            )
+            .for_each(drop);
     }
 
     // TypeScript namespace lowering — never reached when transpiling plain JS
@@ -4649,10 +4402,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             js_ast::b::B::BMissing(_) => {}
             js_ast::b::B::BIdentifier(id) => {
                 let id = id.get();
-                // `Symbol.original_name` is an arena-owned `StoreStr` valid for 'a.
-                let name = self.symbols[id.r#ref.inner_index() as usize]
-                    .original_name
-                    .slice();
+                let name = self.symbols[id.r#ref.inner_index() as usize].original_name;
                 exported_members.put(
                     name,
                     js_ast::TSNamespaceMember {
@@ -4731,10 +4481,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     js_ast::b::B::BIdentifier(ident) => {
                         let r = js_lexer::range_of_identifier(self.source, decl.binding.loc);
                         let ident_ref = ident.r#ref;
-                        // SAFETY: original_name is an arena-owned slice valid for 'a.
-                        let name = self.symbols[ident_ref.inner_index() as usize]
-                            .original_name
-                            .slice();
+                        let name = self.symbols[ident_ref.inner_index() as usize].original_name;
                         self.log().add_range_error_fmt(
                             Some(self.source),
                             r,
@@ -4772,7 +4519,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     ) -> js_ast::StoreRef<js_ast::TSNamespaceScope> {
         let map: Option<js_ast::StoreRef<js_ast::TSNamespaceMemberMap>> = 'brk: {
             // Merge with a sibling namespace from the same scope
-            if let Some(existing_member) = self.current_scope().members.get(name) {
+            if let Some(existing_member) = self.current_scope.members.get(name) {
                 if let Some(member_data) =
                     self.ref_to_ts_namespace_member.get(&existing_member.ref_)
                 {
@@ -4784,7 +4531,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
             // Merge with a sibling namespace from a different scope
             if is_export {
-                if let Some(ns) = self.current_scope().ts_namespace {
+                if let Some(ns) = self.current_scope.ts_namespace {
                     let exported: &js_ast::TSNamespaceMemberMap = &ns.exported_members;
                     if let Some(member) = exported.get(name) {
                         if let js_ast::ts::Data::Namespace(m) = member.data {
@@ -4818,7 +4565,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         detail: &[u8],
     ) {
         if self.options.bundle
-            && self.current_scope().strict_mode == js_ast::StrictModeKind::ExplicitStrictMode
+            && self.current_scope.strict_mode == js_ast::StrictModeKind::ExplicitStrictMode
         {
             // It adds to the log, and nothing in it fails.
             let _ = self.mark_strict_mode_feature(feature, r, detail);
@@ -4850,7 +4597,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             .as_bytes(),
         };
 
-        let scope = self.current_scope();
+        let scope = &*self.current_scope;
         if self.is_strict_mode() {
             let mut why: &'a [u8] = b"";
             let mut where_: bun_ast::Range = bun_ast::Range::NONE;
@@ -4906,7 +4653,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
     #[inline]
     pub(crate) fn is_strict_mode(&self) -> bool {
-        self.current_scope().strict_mode != js_ast::StrictModeKind::SloppyMode
+        self.current_scope.strict_mode != js_ast::StrictModeKind::SloppyMode
     }
 
     #[inline]
@@ -4942,9 +4689,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         name: &'static [u8],
     ) -> Result<Ref, crate::Error> {
         let name_hash = Scope::get_member_hash(name);
-        // SAFETY: arena-owned Scope pointer valid for parser 'a lifetime; shared
-        // borrow only (`get_member_with_hash` takes `&self`), so the later
-        // re-derivations at L4149/L4160 cannot overlap a stale unique tag.
         let member = self.module_scope().get_member_with_hash(name, name_hash);
 
         // If the code declared this symbol using "var name", then this is actually
@@ -4979,16 +4723,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let ref_ = self.new_symbol(kind, name);
 
         if member.is_none() {
-            // SAFETY: `name` is `'static`.
-            unsafe {
-                self.module_scope_mut().members.put(
-                    name,
-                    js_ast::scope::Member {
-                        ref_,
-                        loc: bun_ast::Loc::EMPTY,
-                    },
-                )
-            };
+            self.module_scope_mut().members.put(
+                name,
+                js_ast::scope::Member {
+                    ref_,
+                    loc: bun_ast::Loc::EMPTY,
+                },
+            );
             return Ok(ref_);
         }
 
@@ -5070,31 +4811,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // Allocate a new symbol
         let mut ref_ = self.new_symbol(kind, name);
 
-        // Single-probe `getOrPut`. The previous two-probe shape
-        // (`members.get` then `members.put_borrowed`) existed only because the
-        // merge decision read `self.current_scope()` while the entry borrow was
-        // live, which under Stacked Borrows invalidated the entry's `&mut`.
-        // That coupling is gone: `can_merge_symbol_kinds` is an associated fn
-        // taking the scope `Kind` by value, so we copy `scope.kind` out before
-        // taking the entry, and every other read inside the match
-        // (`self.symbols`, `self.log()`, `self.source`) touches `P` fields
-        // disjoint from the arena `Scope` the entry borrows. Copying the
-        // `StoreRef` out (instead of going through `current_scope_mut`, which
-        // would tie the borrow to `&mut self`) is what lets borrowck see that
-        // disjointness — `StoreRef` is `Copy` and does not borrow `self`, so
-        // the entry below can coexist with `self.symbols` / `self.log()` reads.
-        // SAFETY (key lifetime): `name: &'a [u8]` points into source text or
-        // the lexer string-table, both of which outlive the arena-owned
-        // `Scope` — see `Scope::get_or_put_member_with_hash`.
-        let mut scope: js_ast::StoreRef<js_ast::Scope> = self.current_scope;
-        let scope_kind = scope.kind;
-        // SAFETY: see key-lifetime note above — `name: &'a [u8]` outlives the
-        // arena-owned `Scope` map.
-        let entry = unsafe {
-            scope
-                .members
-                .get_or_put_hashed(js_ast::scope::Members::hash(name), name)
-        };
+        let scope_kind = self.current_scope.kind;
+        let entry = self
+            .current_scope
+            .members
+            .get_or_put_hashed(js_ast::scope::Members::hash(name), name);
         if entry.found_existing {
             let existing: js_ast::scope::Member = *entry.value_ptr;
             let symbol_idx = existing.ref_.inner_index() as usize;
@@ -5108,8 +4829,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             match merge {
                 MR::Forbidden => {
                     // Entry already holds `existing`; leave it untouched.
-                    // SAFETY: original_name is an arena-owned slice valid for 'a.
-                    let orig = self.symbols[symbol_idx].original_name.slice();
+                    let orig = self.symbols[symbol_idx].original_name;
                     self.log().add_symbol_already_declared_error(
                         self.source,
                         orig,
@@ -5128,7 +4848,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     // If these are both functions, remove the overwritten declaration
                     if kind.is_function() && existing_kind.is_function() {
                         self.symbols[symbol_idx].set_remove_overwritten_function_declaration(true);
-                    } else if self.current_scope == self.module_scope
+                    } else if self.outer_scopes.is_empty()
                         && ((existing_kind == js_ast::symbol::Kind::Hoisted && kind.is_function())
                             || (existing_kind.is_function()
                                 && kind == js_ast::symbol::Kind::Hoisted))
@@ -5154,10 +4874,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
     pub(crate) fn validate_function_name(&mut self, func: &G::Fn) {
         if let Some(name) = &func.name {
-            // SAFETY: Symbol.original_name is an arena/source-contents slice valid for 'a.
-            let original_name: &[u8] = self.symbols[name.ref_.inner_index() as usize]
-                .original_name
-                .slice();
+            let original_name = self.symbols[name.ref_.inner_index() as usize].original_name;
 
             if func.flags.contains(Flags::Function::IsAsync) && original_name == b"await" {
                 self.log().add_range_error(
@@ -5289,10 +5006,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     }
 
     pub(crate) fn pop_scope(&mut self) {
-        // `StoreRef` handle is `Copy` and does not borrow `self`, so the loop
-        // body can write to `self.symbols` (disjoint allocation) while the
-        // scope is read via `Deref`.
-        let current_scope = self.current_scope_ref();
+        let current_scope = &*self.current_scope;
         // We cannot rename anything inside a scope containing a direct eval() call
         if current_scope.contains_direct_eval {
             let mut iter = current_scope.members.iter();
@@ -5346,17 +5060,22 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
         }
 
-        // The parse pass pops scopes before the visit pass numbers them.
-        let mut scope = current_scope;
-        if scope.visit_span[0] != u32::MAX {
-            scope.visit_span[1] = self.visit_scope_count - 1;
-        }
-        self.current_scope = current_scope.parent.unwrap_or_else(|| {
+        let is_visited = current_scope.visit_span[0] != u32::MAX;
+        debug_assert!(!is_visited || self.has_visited_child_scopes());
+        let Some(scope) = self.leave_scope() else {
             self.panic(
                 "Internal error: attempted to call popScope() on the topmost scope",
                 format_args!(""),
             )
-        });
+        };
+        let parent = &mut *self.current_scope;
+        // The parse pass pops scopes before the visit pass numbers them.
+        if is_visited {
+            scope.visit_span[1] = self.visit_scope_count - 1;
+            parent.children[parent.next_child as usize - 1] = Some(scope);
+        } else {
+            parent.children.push(Some(scope));
+        }
     }
 
     pub(crate) fn mark_expr_as_parenthesized(&mut self, expr: &mut Expr) {
@@ -5394,7 +5113,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             );
         }
 
-        self.log().level = bun_ast::Level::Verbose;
+        self.log().level.set(bun_ast::Level::Verbose);
         let _ = self.log().print(Output::error_writer());
 
         Output::panic(format_args!("{}\n{}", fmt, args));
@@ -5511,7 +5230,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         self.part_uses.clear();
         self.part_generation += 1;
         self.declared_symbols.clear_retaining_capacity();
-        self.scopes_for_current_part.clear();
+        let first_scope = self.current_scope.next_child;
         self.import_records_for_current_part.clear();
         self.import_symbol_property_uses.clear_retaining_capacity();
 
@@ -5593,14 +5312,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     );
                     js_ast::PartImportRecordIndices::from_slice(v.as_slice())
                 },
-                // SAFETY: fresh bump allocation, uniquely owned by the new Part.
-                scopes: bun_ast::StoreSlice::new_mut(
-                    core::mem::replace(
-                        &mut self.scopes_for_current_part,
-                        BumpVec::new_in(self.arena),
-                    )
-                    .into_bump_slice_mut(),
-                ),
+                scopes: [first_scope, self.current_scope.next_child],
                 can_be_removed_if_unused,
                 tag: if self.had_commonjs_named_exports_this_visit {
                     bun_ast::PartTag::CommonjsNamedExport
@@ -6566,8 +6278,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // need to be separated from the initializer. This allows us to safely move
         // this declaration into a nested scope.
         if (self.options.bundle || self.will_wrap_module_in_try_catch_for_using)
-            // SAFETY: arena-owned Scope pointer valid for parser 'a lifetime; no aliasing &mut outstanding
-            && self.current_scope().parent.is_none()
+            && self.is_in_module_scope()
             && !kind.is_using()
             && !(kind == js_ast::s::Kind::KConst
                 && self.options.features.is_library
@@ -6917,7 +6628,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 value: None,
             }]);
 
-            if self.current_scope == self.module_scope {
+            if self.is_in_module_scope() {
                 // Top-level namespace: "var"
                 stmts.push(self.s(
                     S::Local {
@@ -6954,8 +6665,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     let left = self.new_expr(
                         E::Dot {
                             target: Expr::init_identifier(namespace, name_loc),
-                            // `Symbol.original_name` is already `StoreStr` (= `E::Str`); plain copy.
-                            name,
+                            name: name.into(),
                             name_loc,
                             ..Default::default()
                         },
@@ -7255,7 +6965,7 @@ fn path_package_name<'a>(path: &fs::Path<'a>) -> Option<&'a [u8]> {
     Some(pkgname)
 }
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
     pub(crate) fn lower_class(&mut self, stmtorexpr: js_ast::StmtOrExpr) -> &'a mut [Stmt] {
         use js_ast::g::PropertyKind;
         match stmtorexpr {
@@ -7528,7 +7238,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             let target = self.new_expr(E::Super {}, stmt.loc);
                             let arguments_ref =
                                 self.new_symbol(js_ast::symbol::Kind::Unbound, arguments_str);
-                            VecExt::append(&mut self.current_scope_mut().generated, arguments_ref);
+                            VecExt::append(&mut self.current_scope.generated, arguments_ref);
 
                             let spread_inner =
                                 self.new_expr(E::Identifier::init(arguments_ref), stmt.loc);
@@ -8030,14 +7740,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             .expect("infallible: in namespace");
         self.record_usage(enclosing_ref);
 
-        // E::Dot.name is `&'static [u8]` pending crate-wide 'bump
-        // threading. Symbol.original_name is an arena-owned `StoreStr` (lives for
-        // parser 'a, which outlives every Expr). Erase the lifetime to fit the
-        // placeholder field type.
-        // SAFETY: arena-owned slice valid for the AST lifetime.
-        let name: &'static [u8] = self.symbols[r#ref.inner_index() as usize]
-            .original_name
-            .slice();
+        let name = self.symbols[r#ref.inner_index() as usize].original_name;
 
         self.new_expr(
             E::Dot {
@@ -8095,29 +7798,25 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             found: false,
         };
 
-        // `StoreRef<Scope>` is a `Copy` arena handle with safe `Deref`, so the
-        // parent-chain walk needs no raw-pointer `unsafe` and does not borrow
-        // `self` (allowing `record_usage(&mut self)` inside the loop).
-        let mut _scope: Option<js_ast::StoreRef<Scope>> = Some(self.current_scope_ref());
-
-        while let Some(scope) = _scope {
+        for scope in self.open_scopes() {
             if scope.kind_stops_hoisting() {
                 break;
             }
             if let Some(label_ref) = scope.label_ref.to_nullable() {
                 if scope.kind == js_ast::scope::Kind::Label
-                    // `Symbol.original_name` is an arena-owned `StoreStr` valid for 'a.
-                    && strings::eql(name, self.symbols[label_ref.inner_index() as usize].original_name.slice())
+                    && strings::eql(
+                        name,
+                        self.symbols[label_ref.inner_index() as usize].original_name,
+                    )
                 {
+                    res.is_loop = scope.label_stmt_is_loop;
                     // Track how many times we've referenced this symbol
                     self.record_usage(label_ref);
                     res.r#ref = label_ref;
-                    res.is_loop = scope.label_stmt_is_loop;
                     res.found = true;
                     return res;
                 }
             }
-            _scope = scope.parent;
         }
 
         let r = js_lexer::range_of_identifier(self.source, loc);
@@ -8188,47 +7887,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         )
     }
 
-    // This code is tricky.
-    // - Doing it incorrectly will cause segfaults.
-    // - Doing it correctly drastically affects runtime performance while parsing larger files
-    // The key is in how we remove scopes from the list
-    // If we do an orderedRemove, it gets very slow.
-    // swapRemove is fast. But a little more dangerous.
-    // Instead, we just tombstone it.
-    pub(crate) fn pop_and_flatten_scope(&mut self, scope_index: usize) {
-        // Move up to the parent scope. `StoreRef` handles are `Copy` and carry
-        // safe `Deref`/`DerefMut`, so the parent-chain walk needs no open-coded
-        // raw-pointer derefs. `to_flatten` and `parent` are distinct arena
-        // allocations (a scope is never its own parent), so the shared read of
-        // `to_flatten.children` below does not alias the `&mut parent.children`
-        // writes.
-        let to_flatten = self.current_scope_ref();
-        let mut parent = to_flatten.parent.unwrap();
-        self.current_scope = parent;
-
-        // Erase this scope from the order. This will shift over the indices of all
-        // the scopes that were created after us. However, we shouldn't have to
-        // worry about other code with outstanding scope indices for these scopes.
-        // These scopes were all created in between this scope's push and pop
-        // operations, so they should all be child scopes and should all be popped
-        // by the time we get here.
-        self.scopes_in_order[scope_index] = None;
-        // Decrement the length so that in code with lots of scopes, we use
-        // less memory and do less work
-        if self.scopes_in_order.len() == scope_index + 1 {
-            self.scopes_in_order.truncate(scope_index);
-        }
-
-        // Remove the last child from the parent scope
-        let last = parent.children.len_u32() - 1;
-        debug_assert!(parent.children.slice()[last as usize] == to_flatten);
-        parent.children.truncate(last as usize);
-
-        for item in to_flatten.children.slice() {
-            let mut item = *item;
-            item.parent = Some(parent);
-            VecExt::append(&mut parent.children, item);
-        }
+    pub(crate) fn pop_and_flatten_scope(&mut self) {
+        let to_flatten = self.leave_scope().unwrap();
+        self.current_scope.children.append(&mut to_flatten.children);
     }
 
     /// Everything the parse pass mutates, so that a speculative parse of an
@@ -8249,8 +7910,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             lexer: self.lexer.snapshot(),
             comments_to_preserve_before,
             log_msgs_len: log.msgs.len(),
-            log_errors: log.errors,
-            log_warnings: log.warnings,
+            log_errors: log.errors.get(),
+            log_warnings: log.warnings.get(),
             allow_in: self.allow_in,
             allow_private_identifiers: self.allow_private_identifiers,
             has_classic_runtime_warned: self.has_classic_runtime_warned,
@@ -8265,10 +7926,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             esm_import_keyword: self.esm_import_keyword,
             esm_export_keyword: self.esm_export_keyword,
             enclosing_class_keyword: self.enclosing_class_keyword,
-            current_scope: self.current_scope,
+            outer_scopes_len: self.outer_scopes.len(),
             current_scope_children_len: self.current_scope.children.len(),
-            scopes_in_order_len: self.scopes_in_order.len(),
-            scopes_in_order_for_enum_len: self.scopes_in_order_for_enum.len(),
             symbols_len: self.symbols.len(),
             allocated_names_len: self.allocated_names.len(),
             import_records_len: self.import_records.len(),
@@ -8282,8 +7941,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         let log = self.log();
         log.msgs.truncate(snapshot.log_msgs_len);
-        log.errors = snapshot.log_errors;
-        log.warnings = snapshot.log_warnings;
+        log.errors.set(snapshot.log_errors);
+        log.warnings.set(snapshot.log_warnings);
 
         self.allow_in = snapshot.allow_in;
         self.allow_private_identifiers = snapshot.allow_private_identifiers;
@@ -8301,14 +7960,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         self.enclosing_class_keyword = snapshot.enclosing_class_keyword;
 
         // Every scope pushed since is a descendant of the then-current scope, appended
-        // to its `children` (also by `pop_and_flatten_scope`) and to `scopes_in_order`.
-        let mut scope = snapshot.current_scope;
-        scope.children.truncate(snapshot.current_scope_children_len);
-        self.current_scope = scope;
-        self.scopes_in_order.truncate(snapshot.scopes_in_order_len);
-        while self.scopes_in_order_for_enum.len() > snapshot.scopes_in_order_for_enum_len {
-            self.scopes_in_order_for_enum.pop();
+        // to its `children` (also by `pop_and_flatten_scope`).
+        while self.outer_scopes.len() > snapshot.outer_scopes_len {
+            self.leave_scope();
         }
+        self.current_scope
+            .children
+            .truncate(snapshot.current_scope_children_len);
 
         // Enum and namespace symbols also key `ref_to_ts_namespace_member`; a symbol
         // that later reuses the index must not inherit their namespace data.
@@ -8334,14 +7992,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     /// When not transpiling we dont use the renamer, so our solution is to generate really
     /// hard to collide with variables, instead of actually making things collision free
     pub(crate) fn generate_temp_ref(&mut self, default_name: Option<&'a [u8]>) -> Ref {
-        self.generate_temp_ref_with_scope(default_name, self.current_scope)
+        let r#ref = self.new_temp_symbol(default_name);
+        VecExt::append(&mut self.current_scope.generated, r#ref);
+        r#ref
     }
 
-    pub(crate) fn generate_temp_ref_with_scope(
-        &mut self,
-        default_name: Option<&'a [u8]>,
-        mut scope: js_ast::StoreRef<Scope>,
-    ) -> Ref {
+    fn new_temp_symbol(&mut self, default_name: Option<&'a [u8]>) -> Ref {
         let name: &'a [u8] = if let Some(n) = default_name.filter(|_| self.will_use_renamer()) {
             n
         } else {
@@ -8350,11 +8006,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 .into_bump_str()
                 .as_bytes()
         };
-        let r#ref = self.new_symbol(js_ast::symbol::Kind::Other, name);
-
-        VecExt::append(&mut scope.generated, r#ref);
-
-        r#ref
+        self.new_symbol(js_ast::symbol::Kind::Other, name)
     }
 
     /// `bun run` doesn't rename symbols, so there a generated name gets a per-file counter.
@@ -8377,17 +8029,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
     /// Nested scopes are renamed from `Scope::generated`, a file's top level from `Part::declared_symbols`.
     pub(crate) fn declare_temp_var(&mut self, ref_: Ref) {
-        let mut scope = self.current_scope_ref();
-        // A parameter default has no statement list; its `var` goes outside the function.
-        while !scope.kind_stops_hoisting() || scope.kind == js_ast::scope::Kind::FunctionArgs {
-            scope = scope.parent.unwrap();
-        }
+        let scope = self.open_scopes_mut().find(|s| s.is_var_scope()).unwrap();
         VecExt::append(&mut scope.generated, ref_);
+        let is_top_level = scope.loc == loc_module_scope;
         self.declared_symbols
-            .append(DeclaredSymbol {
-                ref_,
-                is_top_level: scope == self.module_scope,
-            })
+            .append(DeclaredSymbol { ref_, is_top_level })
             .expect("oom");
     }
 
@@ -8506,9 +8152,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 | js_ast::ExprData::EImportIdentifier(js_ast::E::ImportIdentifier {
                     ref_, ..
                 }) if is_argument => {
-                    let name = self.symbols[ref_.inner_index() as usize]
-                        .original_name
-                        .slice();
+                    let name = self.symbols[ref_.inner_index() as usize].original_name;
                     return ReactRefresh::is_componentish_name(name);
                 }
                 js_ast::ExprData::ECall(call)
@@ -8538,7 +8182,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         export_kind: ReactRefreshExportKind,
     ) -> Result<(), crate::Error> {
         debug_assert!(self.options.features.react_fast_refresh);
-        debug_assert!(self.current_scope == self.module_scope);
+        debug_assert!(self.is_in_module_scope());
 
         if ReactRefresh::is_componentish_name(original_name) {
             self.emit_react_refresh_register(stmts, original_name, r#ref, export_kind)?;
@@ -8554,7 +8198,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         export_kind: ReactRefreshExportKind,
     ) -> Result<(), crate::Error> {
         debug_assert!(self.options.features.react_fast_refresh);
-        debug_assert!(self.current_scope == self.module_scope);
+        debug_assert!(self.is_in_module_scope());
 
         // $RefreshReg$(component, "file.ts:Original Name")
         let loc = bun_ast::Loc::EMPTY;
@@ -8594,7 +8238,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         original_name: &'a [u8],
     ) -> Expr {
         debug_assert!(self.options.features.server_components.wraps_exports());
-        debug_assert!(self.current_scope == self.module_scope);
+        debug_assert!(self.is_in_module_scope());
 
         if self.options.features.server_components
             == options::ServerComponents::WrapExportsForServerReference
@@ -8634,7 +8278,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // `ReactRefresh::hook_ctx_mut` centralises the
         // raw-pointer deref and returns a borrow detached from `self` (the
         // storage is on a caller stack frame), so we can call other `&mut self`
-        // methods (generate_temp_ref_with_scope, declared_symbols.append) while
+        // methods (new_temp_symbol, declared_symbols.append) while
         // holding it.
         let Some(ctx_storage) = self.react_refresh.hook_ctx_mut() else {
             return; // not in a function, ignore this hook call.
@@ -8647,24 +8291,18 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
             // `var _s = $RefreshSig$()` goes in the statement list around this
             // function, so the name lives where a `var` there hoists to.
-            let mut scope = self.current_scope_ref();
-            while scope.kind != js_ast::scope::Kind::FunctionBody {
-                let Some(p) = scope.parent else { break };
-                scope = p;
-            }
-            // Out of this function: its body, then its arguments.
-            for _ in 0..2 {
-                if let Some(p) = scope.parent {
-                    scope = p;
-                }
-            }
-            while (!scope.kind_stops_hoisting() || scope.kind == js_ast::scope::Kind::FunctionArgs)
-                && let Some(p) = scope.parent
-            {
-                scope = p;
-            }
-
-            let signature_cb = self.generate_temp_ref_with_scope(Some(b"_s"), scope);
+            let signature_cb = self.new_temp_symbol(Some(b"_s"));
+            let scope = self
+                .open_scopes_mut()
+                .skip_while(|scope| scope.kind != js_ast::scope::Kind::FunctionBody)
+                // Out of this function: its body, then its arguments.
+                .skip(2)
+                .find(|scope| scope.is_var_scope());
+            let scope = match scope {
+                Some(scope) => scope,
+                None => self.module_scope_mut(),
+            };
+            VecExt::append(&mut scope.generated, signature_cb);
             *ctx_storage = Some(crate::HookContext {
                 hasher: Wyhash::init(0),
                 signature_cb,
@@ -8696,8 +8334,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     break 'hash_arg;
                 }
                 let arg = hook_call.args.slice()[arg_index];
-                arg.data
-                    .write_to_hasher(&mut ctx.hasher, self.symbols.as_mut_slice());
+                arg.data.write_to_hasher(&mut ctx.hasher, &self.symbols);
             }
         } else {
             match &hook_call.target.data {
@@ -8881,7 +8518,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 // ═══════════════════════════════════════════════════════════════════════════
 // P::to_ast — final assembly P→Ast.
 // ═══════════════════════════════════════════════════════════════════════════
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
     pub(crate) fn to_ast(
         &mut self,
         parts: &mut ListManaged<'a, js_ast::Part>,
@@ -9039,14 +8676,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // that references it.
         if self.module_scope().contains_direct_eval {
             let pin = bundling && exports_kind == js_ast::ExportsKind::Cjs;
-            let module_scope = self.module_scope_ref();
-            for member in module_scope.members.values() {
+            for member in self.current_scope.members.values() {
                 let kind = self.symbols[member.ref_.inner_index() as usize].kind;
                 if kind == js_ast::symbol::Kind::Import {
                     continue;
                 }
                 if kind != js_ast::symbol::Kind::Unbound {
-                    self.record_assignment(member.ref_);
+                    Self::record_assignment(&mut self.symbols, member.ref_);
                 }
                 if pin {
                     self.symbols[member.ref_.inner_index() as usize].set_must_not_be_renamed(true);
@@ -9207,7 +8843,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             // closure mutates `top_level_symbols_to_parts` (disjoint from `self.symbols`).
             struct Ctx<'s> {
                 top_level: &'s mut bun_ast::ast_result::TopLevelSymbolToParts,
-                symbols: &'s [Symbol],
+                symbols: &'s [Symbol<'s>],
                 part_index: u32,
             }
             for (part_index, part) in parts.iter_mut().enumerate() {
@@ -9274,14 +8910,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // now in the parser because we want it to be done in parallel per file and
         // we're already executing code in parallel here
         let nested_scope_slot_counts = if self.options.features.minify_identifiers {
-            // `StoreRef` handle does not borrow `self`, so the `&mut self.symbols`
-            // below does not conflict with the scope read.
-            let module_scope = self.module_scope_ref();
-            renamer::assign_nested_scope_slots(
-                arena,
-                module_scope.get(),
-                self.symbols.as_mut_slice(),
-            )
+            renamer::assign_nested_scope_slots(arena, self.current_scope, &mut self.symbols)
         } else {
             js_ast::SlotCounts::default()
         };
@@ -9292,8 +8921,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let scope_uses = self.take_scope_uses();
 
         // Scope is not `Clone` (Vec/HashMap members), so move it out and leave
-        // a default in `*self.module_scope`. `to_ast` is terminal — the parser
-        // does not touch `module_scope` afterwards.
+        // a default behind. `to_ast` is terminal.
         let module_scope = core::mem::take(self.module_scope_mut());
 
         let uses_module_ref =
@@ -9527,14 +9155,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     }
 }
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, 'log, TYPESCRIPT, SCAN_ONLY> {
     /// PERF: `P` is over 4 KiB. The literal is the tail expression, with no `Result`, so it is written in the caller's frame.
     pub fn init(
         arena: &'a Bump,
-        log: core::ptr::NonNull<bun_ast::Log>,
         source: &'a bun_ast::Source<'a>,
         define: &'a Define,
-        mut lexer: js_lexer::Lexer<'a>,
+        mut lexer: js_lexer::Lexer<'a, 'log>,
         mut opts: ParserOptions<'a>,
     ) -> Self {
         // Pre-size the parser's per-file name/ref-keyed symbol maps so the
@@ -9547,22 +9174,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // the vast majority of real files in a single allocation.
         let estimated_symbol_count = source.contents.len() / 16;
 
-        // ~one scope per 64 source bytes covers most files without regrowth.
-        let mut scope_order =
-            ScopeOrderList::with_capacity_in((source.contents.len() / 64).max(1), arena);
-        let scope_obj = arena.alloc(Scope {
-            members: Default::default(),
-            children: bun_alloc::AstAlloc::vec(),
-            generated: bun_alloc::AstAlloc::vec(),
-            kind: js_ast::scope::Kind::Entry,
-            label_ref: Ref::NONE,
-            parent: None,
-            ..Default::default()
-        });
-        scope_obj.members.reserve(estimated_symbol_count);
-        let scope = js_ast::StoreRef::from_bump(scope_obj);
-
-        scope_order.push(Some(ScopeOrder::new(loc_module_scope, scope.as_ptr())));
+        let scope = arena.alloc(Scope::new(
+            js_ast::scope::Kind::Entry,
+            loc_module_scope,
+            js_ast::StrictModeKind::SloppyMode,
+        ));
+        scope.members.reserve(estimated_symbol_count);
 
         // Only enable during bundling, when not bundling CJS
         let commonjs_named_exports_deoptimized = if opts.bundle {
@@ -9638,7 +9255,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             import_records: ImportRecordList::Owned(BumpVec::new_in(arena)), // overwritten below for !SCAN_ONLY
             named_imports: Default::default(),
             named_exports: Default::default(),
-            log,
             stack_check: bun_core::StackCheck::init(),
             starts_for_parse_only: None,
             reported_stack_overflow: core::cell::Cell::new(false),
@@ -9653,8 +9269,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             source,
             macro_: MacroState::init(),
             current_scope: scope,
-            module_scope: scope,
-            scopes_in_order: scope_order,
+            outer_scopes: BumpVec::new_in(arena),
             needs_jsx_import: false,
             lexer,
 
@@ -9675,7 +9290,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             allocated_names: BumpVec::new_in(arena),
             latest_arrow_arg_loc: bun_ast::Loc::EMPTY,
             forbid_suffix_after_as_loc: bun_ast::Loc::EMPTY,
-            scopes_for_current_part: BumpVec::new_in(arena),
             symbols: BumpVec::with_capacity_in(estimated_symbol_count, arena),
             ts_use_counts: BumpVec::new_in(arena),
             exports_ref: Ref::NONE,
@@ -9751,7 +9365,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             import_items_for_namespace: Default::default(),
             is_import_item: Default::default(),
             export_default_alias_of_import: Ref::NONE,
-            scope_order_to_visit: &[],
             is_control_flow_dead: false,
             in_deleted_export: false,
             used_by_deleted_exports: Default::default(),
@@ -9760,6 +9373,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             field_init_class_bodies: Vec::new(),
             scope_uses: Vec::new(),
             span_uses: Vec::new(),
+            class_body_ends: Vec::new(),
+            scope_contains_direct_eval: Vec::new(),
             is_inside_single_stmt_body: false,
             is_revisit_for_substitution: false,
             method_call_must_be_replaced_with_undefined: false,
@@ -9779,7 +9394,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 map: None,
             },
             top_level_enums: BumpVec::new_in(arena),
-            scopes_in_order_for_enum: Default::default(),
+            has_enum_stmts: false,
             will_wrap_module_in_try_catch_for_using: false,
             nearest_stmt_list: None,
             decorator_class_name: None,
@@ -9806,7 +9421,7 @@ pub(crate) struct LowerUsingDeclarationsContext {
 
 impl LowerUsingDeclarationsContext {
     pub(crate) fn init<'a, const T: bool, const S_: bool>(
-        p: &mut P<'a, T, S_>,
+        p: &mut P<'a, '_, T, S_>,
     ) -> Result<Self, crate::Error> {
         Ok(Self {
             first_using_loc: bun_ast::Loc::EMPTY,
@@ -9817,7 +9432,7 @@ impl LowerUsingDeclarationsContext {
 
     pub(crate) fn scan_stmts<'a, const T: bool, const S_: bool>(
         &mut self,
-        p: &mut P<'a, T, S_>,
+        p: &mut P<'a, '_, T, S_>,
         stmts: &mut [Stmt],
     ) {
         for stmt in stmts.iter_mut() {
@@ -9869,9 +9484,8 @@ impl LowerUsingDeclarationsContext {
                     ));
                 }
             }
-            // SAFETY: arena-owned Scope pointer valid for parser 'a lifetime; no aliasing &mut outstanding
             if p.will_wrap_module_in_try_catch_for_using
-                && p.current_scope().kind == js_ast::scope::Kind::Entry
+                && p.current_scope.kind == js_ast::scope::Kind::Entry
             {
                 local.kind = js_ast::s::Kind::KVar;
             } else {
@@ -9882,7 +9496,7 @@ impl LowerUsingDeclarationsContext {
 
     pub(crate) fn finalize<'a, const T: bool, const S_: bool>(
         &mut self,
-        p: &mut P<'a, T, S_>,
+        p: &mut P<'a, '_, T, S_>,
         stmts: &'a mut [Stmt],
         should_hoist_fns: bool,
     ) -> ListManaged<'a, Stmt> {
@@ -9918,7 +9532,9 @@ impl LowerUsingDeclarationsContext {
                                 loc: name.loc,
                                 ref_: name.ref_,
                             },
-                            alias: p.symbols[name.ref_.inner_index() as usize].original_name,
+                            alias: p.symbols[name.ref_.inner_index() as usize]
+                                .original_name
+                                .into(),
                             alias_loc: name.loc,
                             ..Default::default()
                         });
@@ -9970,7 +9586,9 @@ impl LowerUsingDeclarationsContext {
                                         loc: decl.binding.loc,
                                         ref_: id_ref,
                                     },
-                                    alias: p.symbols[id_ref.inner_index() as usize].original_name,
+                                    alias: p.symbols[id_ref.inner_index() as usize]
+                                        .original_name
+                                        .into(),
                                     alias_loc: decl.binding.loc,
                                     ..Default::default()
                                 });

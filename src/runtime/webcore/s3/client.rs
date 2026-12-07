@@ -44,7 +44,7 @@ use crate::generated_bindgen::s3_upload_stream::{
 };
 use crate::webcore::ByteStream;
 use crate::webcore::ReadableStream;
-use crate::webcore::readable_stream::Source as ReadableStreamPtr;
+use crate::webcore::readable_stream::Source as ReadableStreamSource;
 use crate::webcore::readable_stream::Strong as ReadableStreamStrong;
 use crate::webcore::s3::multipart::{NetworkSink, NetworkSinkWrapperRef, Owed, Target};
 use crate::webcore::sink::{JSSink, ReadableSinkController};
@@ -461,15 +461,7 @@ pub(crate) fn upload_stream(
         )
         .to_js());
     }
-    if let ReadableStreamPtr::Invalid = readable_stream.ptr {
-        return Ok(bun_jsc::JSPromise::rejected_promise(
-            cx.global(),
-            cx.global()
-                .create_error_instance(format_args!("ReadableStream is invalid")),
-        )
-        .to_js());
-    }
-    if let Some(stream) = readable_stream.ptr.bytes()
+    if let ReadableStreamSource::Bytes(stream) = readable_stream.source().get()
         && let Some(err) = stream.take_pending_error()
     {
         let js_err = err.to_js(cx.global());
@@ -500,9 +492,10 @@ pub(crate) fn upload_stream(
     // Native ByteStream fast-path: wire the source/sink handles directly so
     // bytes flow via `ByteStream::on_data` → `SinkHandle::write` without the JS
     // `readStreamIntoSink` pump.
-    if let Some(byte_stream) = readable_stream.ptr.bytes() {
+    if let ReadableStreamSource::Bytes(byte_stream) = readable_stream.source().get() {
         if byte_stream.sink.get().is_none() && readable_stream.try_lock_native(cx.global()) {
-            sink.source.set(SourceHandle::ByteStream(byte_stream));
+            let source = bun_ptr::BackRef::new(byte_stream);
+            sink.source.set(SourceHandle::ByteStream(source));
             let sink_handle = crate::webcore::SinkHandle::S3Upload(bun_ptr::BackRef::new(&sink));
             byte_stream.sink.set(sink_handle);
             byte_stream.sink_paused.set(false);
@@ -536,7 +529,7 @@ pub(crate) fn upload_stream(
     // The controller cell is installed into `sink.source` by `assign_to_stream`.
     let pump = ReadableSinkController::assign_to_stream(
         cx.global(),
-        readable_stream.value,
+        readable_stream.value(),
         sink.as_non_null(),
     );
     if let Some(err) = pump.to_error() {
@@ -728,7 +721,7 @@ impl S3DownloadStreamWrapper {
         }
     }
 
-    fn fail(&self, bytes: &ByteStream, err: &Error::S3Error) {
+    fn fail(&self, bytes: &crate::webcore::byte_stream::Source, err: &Error::S3Error) {
         bytes.on_data(crate::webcore::streams::StreamResult::Err(
             crate::webcore::streams::StreamError::JSValue(bun_jsc::strong::Optional::create(
                 s3_error_to_js(err, &self.global, Some(&self.path)),
@@ -854,10 +847,7 @@ pub(crate) fn readable_stream(
     // store as `'static` for the heap-allocated wrapper.
     let global_static = GlobalRef::from(cx.global());
 
-    let reader = RefPtr::new(crate::webcore::byte_stream::Source {
-        global_this: Cell::new(Some(global_static)),
-        ..Default::default()
-    });
+    let reader = crate::webcore::byte_stream::Source::new(cx.global(), Default::default());
     let reader = crate::webcore::byte_stream::Source::wrap(reader, cx);
     let readable_value = ReadableStream::from_native(cx.global(), reader.to_js())?;
 
@@ -867,8 +857,7 @@ pub(crate) fn readable_stream(
         global: global_static,
         task: Cell::new(core::ptr::null_mut()),
     });
-    // SAFETY: `reader` is the live source made above.
-    unsafe { wrapper.stream.hold(reader.as_ptr().cast()) };
+    wrapper.stream.hold(&reader);
 
     reader
         .producer

@@ -481,10 +481,4 @@ function main(): void {
   };
   // Only if changed: an identical re-plan (touched Cargo.toml, same graph) must not bump the mtime and reconfigure.
   writeIfChanged(out, JSON.stringify(plan) + "\n");
-  const by = new Map<string, number>();
-  for (const u of unitGraph.units) {
-    const kind = `${u.mode === "run-custom-build" ? "run " : ""}${u.target.kind[0]}${u.platform ? "" : " (host)"}`;
-    by.set(kind, (by.get(kind) ?? 0) + 1);
-  }
-  console.log(`${unitGraph.units.length} units: ${[...by].map(([k, n]) => `${n} ${k}`).join(", ")}`);
 }

@@ -51772,6 +51772,10 @@
     "windows": 100,
     "windows-aarch64": 100
   },
+  "cli/check/awaited-imports-of-commonjs-packages.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/declarations-that-spread-a-default-export.test.ts": {
     "default": 1500,
     "asan": 6000

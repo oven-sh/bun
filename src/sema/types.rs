@@ -1129,8 +1129,11 @@ pub enum Literalness {
     PatternWithComputedNames,
     /// The type `import()` yields for a module that gets a synthesized `default`
     /// (`getTypeWithSyntheticDefaultImportType`). Its symbol is a type literal without members, so
-    /// `IsEmptyAnonymousObjectType` treats it as `{}`, widened or not.
+    /// `IsEmptyAnonymousObjectType` treats it as `{}`.
     SyntheticDefault,
+    /// The same before `getWidenedType`, for a module whose type `getSpreadType` spreads. It's never
+    /// fresh.
+    SyntheticDefaultLiteral,
     /// `emptyObjectType`. It has no symbol. A type that `getRestType` or
     /// `getWidenedTypeOfObjectLiteral` creates without members is `No`.
     EmptyObject,
@@ -1158,7 +1161,20 @@ impl Literalness {
                 | Literalness::Written
                 | Literalness::JsxAttributes
                 | Literalness::Partial
+                | Literalness::SyntheticDefaultLiteral
         )
+    }
+
+    /// `Shape::literal` and `Shape::is_regular` of what `getWidenedTypeOfObjectLiteral` makes of it.
+    #[inline]
+    pub fn widened(self) -> (Literalness, bool) {
+        match self {
+            // `ObjectFlagsNonInferrableType` stays.
+            Literalness::Partial => (Literalness::Partial, true),
+            // `t.symbol` stays.
+            Literalness::SyntheticDefaultLiteral => (Literalness::SyntheticDefault, false),
+            _ => (Literalness::No, false),
+        }
     }
 
     /// `patternForType[t] != nil` for a type that no expression has.
@@ -3839,6 +3855,7 @@ impl<'p, 's> Types<'p, 's> {
                         | Literalness::OfUnknown
                         | Literalness::AutoArray
                         | Literalness::EmptyTypeLiteral
+                        | Literalness::SyntheticDefault
                 );
                 let mut flags = if is_plain {
                     ObjectFlags::empty()

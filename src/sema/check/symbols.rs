@@ -2425,11 +2425,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }),
                 TypeData::Synth(shape) => {
                     let mut shape = shape.clone_in(self.arena);
-                    (shape.literal, shape.is_regular) = match shape.literal {
-                        // `ObjectFlagsNonInferrableType` stays.
-                        Literalness::Partial => (Literalness::Partial, true),
-                        _ => (Literalness::No, false),
-                    };
+                    (shape.literal, shape.is_regular) = shape.literal.widened();
                     shape.contains_widening_type = false;
                     for prop in &mut shape.props {
                         prop.flags.remove(PropFlags::REGULAR);
@@ -2495,9 +2491,8 @@ impl<'p, 's> Checker<'p, 's> {
             (shape.created_from, shape.spread_rank) = (widened.created_from, widened.spread_rank);
             shape.has_no_instantiable_symbol = widened.has_no_instantiable_symbol;
             shape.pattern_at = widened.pattern_at;
-            if widened.literal == Literalness::Partial {
-                (shape.literal, shape.is_regular) = (Literalness::Partial, true);
-            }
+            shape.default_of = widened.default_of;
+            (shape.literal, shape.is_regular) = widened.literal.widened();
         }
         shape.is_js_literal = self.has_js_literal_flag(ty);
         let result = self.synth(shape);

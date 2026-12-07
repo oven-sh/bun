@@ -2711,7 +2711,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
             TypeData::Synth(shape) => matches!(
                 shape.literal,
-                Literalness::EmptyTypeLiteral | Literalness::SyntheticDefault
+                Literalness::EmptyTypeLiteral
+                    | Literalness::SyntheticDefault
+                    | Literalness::SyntheticDefaultLiteral
             )
             .then_some(&b"\xFEtype"[..]),
             TypeData::Anon {

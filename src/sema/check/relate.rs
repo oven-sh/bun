@@ -1013,7 +1013,12 @@ impl<'p, 's> Checker<'p, 's> {
         let mapper = match self.data(ty) {
             // `getTypeWithSyntheticDefaultImportType` gives its result the symbol of a type literal
             // without members.
-            TypeData::Synth(shape) if shape.literal == Literalness::SyntheticDefault => {
+            TypeData::Synth(shape)
+                if matches!(
+                    shape.literal,
+                    Literalness::SyntheticDefault | Literalness::SyntheticDefaultLiteral
+                ) =>
+            {
                 return true;
             }
             TypeData::Synth(shape) => Some(shape.mapper),

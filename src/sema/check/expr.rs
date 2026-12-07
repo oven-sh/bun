@@ -2409,11 +2409,18 @@ impl<'p, 's> Checker<'p, 's> {
                 // The symbol synthesized for it is a type literal without members, so
                 // `IsEmptyAnonymousObjectType` treats it as `{}`.
                 ty = self.map_type(with_default, |c, m| match c.data(m) {
-                    TypeData::Synth(shape) => c.synth(Shape {
-                        literal: Literalness::SyntheticDefault,
-                        default_of: Some(module),
-                        ..(**shape).clone_in(self.arena)
-                    }),
+                    TypeData::Synth(shape) => {
+                        let is_spread = shape.literal.is_of_expression();
+                        c.synth(Shape {
+                            literal: match is_spread {
+                                true => Literalness::SyntheticDefaultLiteral,
+                                false => Literalness::SyntheticDefault,
+                            },
+                            is_regular: is_spread,
+                            default_of: Some(module),
+                            ..(**shape).clone_in(self.arena)
+                        })
+                    }
                     _ => m,
                 });
             }

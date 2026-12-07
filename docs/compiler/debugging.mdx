@@ -56,7 +56,7 @@ The flag also removes the source text of your functions, as [`--no-compile-funct
 bun compile --obfuscate ./repo.ts
 ```
 
-`--obfuscate` does everything `--sourcemap=external` does, and sets the `name` of every function and class to `""`. Check code that reads names: a table keyed by `constructor.name` puts every class under one key. Property names and strings stay in the executable, because your program needs them at runtime.
+`--obfuscate` does everything `--sourcemap=external` does, and sets the `name` of every function and class to `""`. Check code that reads names: a table keyed by `constructor.name` puts every class under one key. Property names and strings stay in the executable, because your program needs them at runtime. Private names, like `#count`, don't.
 
 ### List the strings in the executable
 

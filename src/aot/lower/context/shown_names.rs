@@ -2,8 +2,9 @@ use std::iter::successors;
 use std::mem::take;
 
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{Binding, Bound, Decl, ScopeId, ScopeKind, SymbolId};
+use bun_sema::bind::{Binding, Bound, Decl, PrivateNameId, ScopeId, ScopeKind, SymbolId};
 use bun_sema::hir::File;
+use bun_sema::program::FileId;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -18,6 +19,7 @@ pub(super) struct ShownNames {
     short_binding_names: Vec<Option<StringId>>,
     short_function_names: Option<FxHashMap<SymbolId, StringId>>,
     pub(super) written_function_names: Vec<u8>,
+    pub(super) private_names: FxHashMap<(FileId, PrivateNameId), StringId>,
 }
 
 impl ShownNames {
@@ -46,7 +48,7 @@ impl ShownNames {
             scopes_around_evals,
             short_binding_names: vec![None; FIRST_CHARACTERS.len()],
             short_function_names: options.minifies_identifiers.then(FxHashMap::default),
-            written_function_names: Vec::new(),
+            ..ShownNames::default()
         }
     }
 }
@@ -55,7 +57,7 @@ const FIRST_CHARACTERS: &[u8; 54] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP
 const LATER_CHARACTERS: &[u8; 64] =
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$0123456789";
 
-fn append_number(mut number: usize, text: &mut SmallVec<[u8; 24]>) {
+pub(super) fn append_number(mut number: usize, text: &mut SmallVec<[u8; 24]>) {
     text.push(FIRST_CHARACTERS[number % FIRST_CHARACTERS.len()]);
     number /= FIRST_CHARACTERS.len();
     while number > 0 {
@@ -73,6 +75,14 @@ impl FileLowering<'_, '_, '_, '_> {
     pub(in crate::lower) fn add_written_function_names(&mut self, of_part: &[u8]) {
         let listed = &mut self.shown_names.written_function_names;
         listed.extend_from_slice(of_part);
+    }
+
+    pub(in crate::lower) fn list_written_name(&mut self, shown: &[u8], written: &[u8]) {
+        let listed = &mut self.shown_names.written_function_names;
+        for part in [shown, written] {
+            listed.extend_from_slice(part);
+            listed.push(0);
+        }
     }
 
     pub(in crate::lower) fn names_functions_by_keys(&self) -> bool {
@@ -163,11 +173,7 @@ impl FileLowering<'_, '_, '_, '_> {
         );
         let name = self.intern_bytes(&text);
         let written = self.queries.atom_bytes(self.bound.symbol(symbol).name);
-        let listed = &mut self.shown_names.written_function_names;
-        for part in [&text[..], written_name_of_local(written)] {
-            listed.extend_from_slice(part);
-            listed.push(0);
-        }
+        self.list_written_name(&text, written_name_of_local(written));
         let names = self.shown_names.short_function_names.as_mut()?;
         names.insert(symbol, name);
         Some(name)

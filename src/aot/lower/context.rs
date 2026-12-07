@@ -1,5 +1,6 @@
 mod function;
 mod function_table;
+mod private_names;
 mod shown_names;
 #[cfg(test)]
 mod tests;

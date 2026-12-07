@@ -5057,6 +5057,10 @@
     "windows": 3000,
     "windows-aarch64": 2400
   },
+  "aot/cli/private-names-in-minified-executables.test.ts": {
+    "default": 6000,
+    "asan": 24000
+  },
   "aot/cli/sentry-source-map.test.ts": {
     "default": 1400,
     "asan": 2700,

@@ -799,6 +799,31 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "a.ts(5,7): error TS7022: 'v' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
     ],
   },
+  "a missing property of a function that leads back to where it's read": {
+    files: {
+      "a.ts": 'import { count } from "./b";\nexport function load() { let item; item = count.total; return item; }\n',
+      "b.ts": 'import { load } from "./a";\nexport function count() { return [load()]; }\n',
+    },
+    errors: [
+      "a.ts(2,17): error TS7023: 'load' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "a.ts(2,49): error TS2339: Property 'total' does not exist on type '() => any'.",
+      "b.ts(2,17): error TS7023: 'count' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+    ],
+  },
+  "a missing property of a function that leads back to the variable it's read for": {
+    files: {
+      "a.ts": 'import { count } from "./b";\nexport const first = count.first;\n',
+      "b.ts":
+        'import { total } from "./c";\nexport function count() { let n; if (Math.random()) { n = total!; } return { first: n }; }\n',
+      "c.ts": 'import { first } from "./a";\nexport const total = first().total;\n',
+    },
+    errors: [
+      "a.ts(2,14): error TS7022: 'first' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+      "a.ts(2,28): error TS2339: Property 'first' does not exist on type '() => any'.",
+      "b.ts(2,17): error TS7023: 'count' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "c.ts(2,14): error TS7022: 'total' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

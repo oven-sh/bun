@@ -284,7 +284,7 @@ extern "C" void ReadableStream__closeConsumedAsBody(JSC::EncodedJSValue possible
 }
 
 // The `lockedStream` slot (ReadableStream.bind.ts): the only way from the source of a natively locked or transferred stream back to the stream.
-WriteBarrier<Unknown>* Bun::WebStreams::nativeSourceLockedStreamSlot(JSCell* handle)
+static WriteBarrier<Unknown>* nativeSourceLockedStreamSlot(JSCell* handle)
 {
     if (auto* bytesSource = dynamicDowncast<JSBytesInternalReadableStreamSource>(handle))
         return &bytesSource->m_lockedStream;
@@ -295,6 +295,25 @@ WriteBarrier<Unknown>* Bun::WebStreams::nativeSourceLockedStreamSlot(JSCell* han
     return nullptr;
 }
 
+extern "C" void Bun__ByteBlobLoader__lockedStreamFilled(void* source);
+extern "C" void Bun__FileReader__lockedStreamFilled(void* source);
+extern "C" void Bun__ByteStream__lockedStreamFilled(void* source);
+
+// The one place that fills a `lockedStream` slot: the Rust source looks for a stream to end only once it was told here that its handle holds one.
+void Bun::WebStreams::fillNativeSourceLockedStream(JSC::VM& vm, JSCell* handle, JSReadableStream* stream)
+{
+    if (auto* bytesSource = dynamicDowncast<JSBytesInternalReadableStreamSource>(handle)) {
+        bytesSource->m_lockedStream.set(vm, bytesSource, stream);
+        Bun__ByteStream__lockedStreamFilled(bytesSource->wrapped());
+    } else if (auto* fileSource = dynamicDowncast<JSFileInternalReadableStreamSource>(handle)) {
+        fileSource->m_lockedStream.set(vm, fileSource, stream);
+        Bun__FileReader__lockedStreamFilled(fileSource->wrapped());
+    } else if (auto* blobSource = dynamicDowncast<JSBlobInternalReadableStreamSource>(handle)) {
+        blobSource->m_lockedStream.set(vm, blobSource, stream);
+        Bun__ByteBlobLoader__lockedStreamFilled(blobSource->wrapped());
+    }
+}
+
 static void lockNative(JSC::VM& vm, JSReadableStream* stream)
 {
     stream->m_disturbed = true;
@@ -302,8 +321,7 @@ static void lockNative(JSC::VM& vm, JSReadableStream* stream)
     JSValue handle = stream->m_nativePtr.get();
     if (handle.isEmpty() || !handle.isCell())
         return;
-    if (auto* slot = nativeSourceLockedStreamSlot(handle.asCell()))
-        slot->set(vm, handle.asCell(), stream);
+    fillNativeSourceLockedStream(vm, handle.asCell(), stream);
 }
 
 // Locks the stream for a native sink about to attach to its source. Returns false, changing nothing, if it was started or locked: the caller reads it through a reader.

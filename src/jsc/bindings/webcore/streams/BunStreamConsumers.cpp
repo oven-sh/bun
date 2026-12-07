@@ -1467,8 +1467,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionTransferToNativeReadableStream, (JSGlobalObje
     else
         stream->m_asyncContext.clear();
     // A transferred stream has no reader or controller: this slot is how its source reaches it to end it.
-    if (auto* slot = Bun::WebStreams::nativeSourceLockedStreamSlot(handle.asCell()))
-        slot->set(getVM(globalObject), handle.asCell(), stream);
+    Bun::WebStreams::fillNativeSourceLockedStream(getVM(globalObject), handle.asCell(), stream);
     return JSValue::encode(handle);
 }
 

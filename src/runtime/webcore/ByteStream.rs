@@ -562,7 +562,7 @@ impl ByteStream {
             && self.buffered.is_empty()
             && !self.has_pending_error()
         {
-            self.finish_from_pull();
+            self.finish(None);
         }
     }
 

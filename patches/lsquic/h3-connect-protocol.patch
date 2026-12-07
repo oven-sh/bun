@@ -1,0 +1,75 @@
+--- a/include/lsquic.h
++++ b/include/lsquic.h
+@@ -1321,8 +1321,9 @@
+     double          es_sreset_rate;
+ 
+     /**
+-     * bun: HTTP/3 SETTINGS_ENABLE_CONNECT_PROTOCOL — currently only
+-     * participates in the 0-RTT early-data context.
++     * bun: HTTP/3 SETTINGS_ENABLE_CONNECT_PROTOCOL.  A server sends it for
++     * Extended CONNECT (RFC 9220), and it participates in the 0-RTT
++     * early-data context.
+      */
+     int             es_h3_connect_protocol;
+ 
+--- a/src/liblsquic/lsquic_full_conn_ietf.c
++++ b/src/liblsquic/lsquic_full_conn_ietf.c
+@@ -3904,7 +3904,8 @@
+                 conn->ifc_settings->es_max_header_list_size, dyn_table_size,
+                 max_risked_streams, conn->ifc_flags & IFC_SERVER,
+                 conn->ifc_settings->es_datagrams
+-                    && conn->ifc_settings->es_h3_datagram /* bun */
++                    && conn->ifc_settings->es_h3_datagram /* bun */,
++                conn->ifc_settings->es_h3_connect_protocol /* bun */
+ #if LSQUIC_WEBTRANSPORT_SERVER_SUPPORT
+                 ,
+                 conn->ifc_settings->es_webtransport_server,
+--- a/src/liblsquic/lsquic_hcso_writer.c
++++ b/src/liblsquic/lsquic_hcso_writer.c
+@@ -122,7 +122,8 @@
+                         unsigned max_header_list_size,
+                         unsigned dyn_table_size, unsigned max_risked_streams,
+                         int is_server,
+-                        int h3_datagram /* bun */
++                        int h3_datagram /* bun */,
++                        int h3_connect_protocol /* bun */
+ #if LSQUIC_WEBTRANSPORT_SERVER_SUPPORT
+                         , int webtransport_server,
+                         unsigned max_webtransport_server_streams
+@@ -198,6 +199,24 @@
+         p += 1 << bits;
+         bits = vint_val2bits(1);
+         vint_write(p, 1, bits, 1 << bits);
++        p += 1 << bits;
++    }
++
++    /* bun: write out SETTINGS_ENABLE_CONNECT_PROTOCOL=1 (RFC 9220).  The
++     * WebTransport block below writes it itself.
++     */
++    if (is_server && h3_connect_protocol
++#if LSQUIC_WEBTRANSPORT_SERVER_SUPPORT
++        && !(webtransport_server && max_webtransport_server_streams)
++#endif
++        )
++    {
++#define BUN_H3_ENABLE_CONNECT_PROTOCOL (0x8)
++        bits = hcso_setting_type2bits(writer, BUN_H3_ENABLE_CONNECT_PROTOCOL);
++        vint_write(p, BUN_H3_ENABLE_CONNECT_PROTOCOL, bits, 1 << bits);
++        p += 1 << bits;
++        bits = vint_val2bits(1);
++        vint_write(p, 1, bits, 1 << bits);
+         p += 1 << bits;
+     }
+ 
+--- a/src/liblsquic/lsquic_hcso_writer.h
++++ b/src/liblsquic/lsquic_hcso_writer.h
+@@ -24,7 +24,8 @@
+ int
+ lsquic_hcso_write_settings (struct hcso_writer *,
+                             unsigned, unsigned, unsigned, int,
+-                            int /* bun: advertise SETTINGS_H3_DATAGRAM=1 */
++                            int /* bun: advertise SETTINGS_H3_DATAGRAM=1 */,
++                            int /* bun: advertise SETTINGS_ENABLE_CONNECT_PROTOCOL=1 */
+ #if LSQUIC_WEBTRANSPORT_SERVER_SUPPORT
+                             ,int, unsigned
+ #endif

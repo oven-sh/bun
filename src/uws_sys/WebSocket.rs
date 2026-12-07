@@ -576,6 +576,7 @@ const _: () = assert!(size_of::<State>() <= 144 && align_of::<State>() <= 8);
 pub enum AnyWebSocket<'a> {
     Socket(&'a SocketWebSocket),
     H2(StreamWebSocket<crate::h2::Response>),
+    H3(StreamWebSocket<crate::h3::Response>),
 }
 
 impl<'a> From<&'a SocketWebSocket> for AnyWebSocket<'a> {
@@ -607,6 +608,10 @@ macro_rules! each_transport {
                 let _pin = $ws.pin();
                 $body
             }),
+            AnyWebSocket::H3($ws) => outlined(move || {
+                let _pin = $ws.pin();
+                $body
+            }),
         }
     };
 }
@@ -615,12 +620,14 @@ impl<'a> AnyWebSocket<'a> {
     /// Every variant points to something that is aligned to more.
     const TAG_MASK: usize = 0b11;
     const H2_TAG: usize = 1;
+    const H3_TAG: usize = 2;
 
     /// One word for [`Self::from_tagged_ptr`].
     pub fn to_tagged_ptr(&self) -> *mut c_void {
         match self {
             Self::Socket(ws) => ws.us_socket().cast(),
             Self::H2(ws) => ws.as_ptr().map_addr(|addr| addr | Self::H2_TAG),
+            Self::H3(ws) => ws.as_ptr().map_addr(|addr| addr | Self::H3_TAG),
         }
     }
 
@@ -631,8 +638,10 @@ impl<'a> AnyWebSocket<'a> {
         match ptr.addr() & Self::TAG_MASK {
             // SAFETY: fn contract.
             0 => Self::Socket(unsafe { SocketWebSocket::from_us_socket(untagged.cast()) }),
-            // SAFETY: `to_tagged_ptr` took it from one.
-            _ => Self::H2(unsafe { StreamWebSocket::from_ptr(untagged) }),
+            // SAFETY: `to_tagged_ptr` took it from one of that transport.
+            Self::H2_TAG => Self::H2(unsafe { StreamWebSocket::from_ptr(untagged) }),
+            // SAFETY: as above.
+            _ => Self::H3(unsafe { StreamWebSocket::from_ptr(untagged) }),
         }
     }
 
@@ -652,7 +661,7 @@ impl<'a> AnyWebSocket<'a> {
     pub fn us_socket(&self) -> Option<*mut us_socket_t> {
         match self {
             Self::Socket(ws) => Some(ws.us_socket()),
-            Self::H2(_) => None,
+            Self::H2(_) | Self::H3(_) => None,
         }
     }
 

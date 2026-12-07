@@ -172,6 +172,26 @@ void uws_h3_res_cork(uws_h3_res_t* res, void* ctx, void (*corker)(void*))
     ((Http3Response*)res)->cork([ctx, corker]() { corker(ctx); });
 }
 
+/* ───── tunnel (RFC 9220) ───── */
+
+bool uws_h3_res_is_websocket_connect(uws_h3_res_t* res) { return ((Http3Response*)res)->getHttpResponseData()->websocketConnect; }
+bool uws_h3_res_can_accept_tunnel(uws_h3_res_t* res) { return ((Http3Response*)res)->canAcceptTunnel(); }
+void uws_h3_res_accept_tunnel(uws_h3_res_t* res) { ((Http3Response*)res)->acceptTunnel(); }
+void uws_h3_res_set_tunnel_deadline(uws_h3_res_t* res, uint16_t seconds) { ((Http3Response*)res)->setTunnelDeadline(seconds); }
+void uws_h3_res_cancel_tunnel(uws_h3_res_t* res) { ((Http3Response*)res)->cancelTunnel(); }
+void uws_h3_res_request_read(uws_h3_res_t* res) { ((Http3Response*)res)->requestRead(); }
+
+bool uws_h3_res_write_tunnel_frame(uws_h3_res_t* res, const us_iovec_t* head, const us_iovec_t* payload)
+{
+    return ((Http3Response*)res)->writeTunnelFrame(sv(head), sv(payload));
+}
+
+/* The handler unmasks the bytes where they are: in the read buffer of the context, which is read into again for every call. */
+void uws_h3_res_on_tunnel_data(uws_h3_res_t* res, void (*h)(uws_h3_res_t*, char*, size_t, bool, void*), void* opt)
+{
+    ((Http3Response*)res)->onData(opt, (Http3ResponseData::OnDataCallback)h);
+}
+
 int uws_h3_res_get_remote_address_info(uws_h3_res_t* res, char (&ip)[16], uint16_t* port)
 {
     us_quic_socket_t* qs = us_quic_stream_socket((us_quic_stream_t*)res);

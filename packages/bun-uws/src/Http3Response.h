@@ -8,8 +8,10 @@
 #include "Utilities.h"
 
 #include <charconv>
+#include <chrono>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace uWS {
 
@@ -171,6 +173,86 @@ struct Http3Response {
         return !(getHttpResponseData()->state & Http3ResponseData::HTTP_RESPONSE_PENDING);
     }
 
+    /* An Extended CONNECT for "websocket" that is unanswered, with both sides open. */
+    bool canAcceptTunnel() {
+        Http3ResponseData *d = getHttpResponseData();
+        return d->websocketConnect && !d->tunnel && !d->remoteFin
+            && !(d->state & (Http3ResponseData::HTTP_WRITE_CALLED | Http3ResponseData::HTTP_END_CALLED));
+    }
+
+    /* Answers the Extended CONNECT with 200 and the headers written so far. */
+    void acceptTunnel() {
+        if (!canAcceptTunnel()) return;
+        Http3ResponseData *d = getHttpResponseData();
+        d->tunnel = true;
+        d->requestBodyBudget = UINT64_MAX;
+        contextData()->tunnels.push_back(this);
+        flushHeaders();
+    }
+
+    /* Both parts, one after the other. False if some of it waits. */
+    bool writeTunnelFrame(std::string_view head, std::string_view payload) {
+        Http3ResponseData *d = getHttpResponseData();
+        if (!d->tunnel || d->endAfterDrain || (d->state & Http3ResponseData::HTTP_END_CALLED)) return false;
+        write(head);
+        return write(payload);
+    }
+
+    /* onTimeout runs once, that long from now. 0 for no deadline. */
+    void setTunnelDeadline(uint16_t seconds) {
+        Http3ResponseData *d = getHttpResponseData();
+        if (!d->tunnel) return;
+        Http3ContextData *cd = contextData();
+        if (d->tunnelDeadlineArmed != (seconds != 0)) {
+            d->tunnelDeadlineArmed = seconds != 0;
+            cd->tunnelDeadlines += d->tunnelDeadlineArmed ? 1 : -1;
+        }
+        if (!seconds) return;
+        d->tunnelDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        /* See Http3Context::runTunnels. */
+        if (cd->tunnelDeadlines == 1 || d->tunnelDeadline < cd->nextTunnelTick) cd->nextTunnelTick = d->tunnelDeadline;
+    }
+
+    /* inStream runs with no bytes once the handler that is running now has returned, for bytes that were kept from it. */
+    void requestRead() {
+        Http3ResponseData *d = getHttpResponseData();
+        if (!d->tunnel || d->readRequested) return;
+        d->readRequested = true;
+        contextData()->readRequests.push_back(this);
+        us_quic_socket_context_request_pass(us_quic_stream_context((us_quic_stream_t *) this));
+    }
+
+    /* Ends both sides of a tunnel now, without what is buffered. on_stream_close follows from a later pass. */
+    void cancelTunnel() {
+        Http3ResponseData *d = getHttpResponseData();
+        if (!d->tunnel) return;
+        forgetTunnel();
+        d->onWritable = nullptr;
+        d->inStream = nullptr;
+        d->backpressure.clear();
+        d->endAfterDrain = false;
+        d->state |= Http3ResponseData::HTTP_END_CALLED;
+        d->state &= ~Http3ResponseData::HTTP_RESPONSE_PENDING;
+        us_quic_stream_reset((us_quic_stream_t *) this, US_QUIC_H3_REQUEST_CANCELLED);
+    }
+
+    /* The stream is a tunnel no more: nothing of it is due, and its writes do nothing. */
+    void forgetTunnel() {
+        Http3ResponseData *d = getHttpResponseData();
+        if (!d->tunnel) return;
+        Http3ContextData *cd = contextData();
+        d->tunnel = false;
+        std::erase(cd->tunnels, this);
+        if (d->tunnelDeadlineArmed) {
+            d->tunnelDeadlineArmed = false;
+            cd->tunnelDeadlines--;
+        }
+        if (d->readRequested) {
+            d->readRequested = false;
+            std::erase(cd->readRequests, this);
+        }
+    }
+
     size_t getBufferedAmount() { return getHttpResponseData()->backpressure.length(); }
 
     Http3Response *pause() { us_quic_stream_hold_window((us_quic_stream_t *) this, 1); return this; }
@@ -219,6 +301,7 @@ struct Http3Response {
             sendBufferedHeaders(d, false);
             if (d->headersDeferred) return false;
         }
+        size_t before = d->backpressure.length();
         while (d->backpressure.length() != 0) {
             int w = us_quic_stream_write((us_quic_stream_t *) this,
                 d->backpressure.data(), (unsigned) d->backpressure.length());
@@ -226,7 +309,11 @@ struct Http3Response {
                 failStream();
                 return true;
             }
-            if (w == 0) return false;
+            if (w == 0) {
+                /* A tunnel counts every byte that leaves as activity, not only the last one. */
+                if (d->tunnel && d->backpressure.length() < before && d->onWritable) d->onWritable(this, d->offset, d->writableUserData);
+                return false;
+            }
             d->offset += (uint64_t) w;
             d->backpressure.erase((unsigned) w);
         }
@@ -236,18 +323,30 @@ struct Http3Response {
             markDone(d);
             return true;
         }
-        if (d->onWritable) {
+        /* A tunnel only hears of bytes that left. */
+        if (d->onWritable && (before || !d->tunnel)) {
             return d->onWritable(this, d->offset, d->writableUserData);
         }
         return true;
     }
 
 private:
+    Http3ContextData *contextData() {
+        return (Http3ContextData *) us_quic_socket_context_ext(us_quic_stream_context((us_quic_stream_t *) this));
+    }
+
     void appendHeader(Http3ResponseData *d, std::string_view name, std::string_view value) {
         d->appendHeader(name.data(), (unsigned) name.size(), value.data(), (unsigned) value.size());
     }
 
     void sendBufferedHeaders(Http3ResponseData *d, bool endStream) {
+        /* A 2xx response to CONNECT says that the tunnel is open (RFC 9110 §9.3.6), and what follows it would be read
+         * as the tunnel's bytes. Only acceptTunnel() opens one. */
+        if (d->websocketConnect && !d->tunnel && !d->hdrs.isEmpty()) {
+            const us_quic_header_t &status = d->hdrs[0];
+            char *code = d->hdrBuf.mutableSpan().data() + (uintptr_t) status.value;
+            if (status.value_len == 3 && code[0] == '2') memcpy(code, "501", 3);
+        }
         const char *base = d->hdrBuf.span().data();
         for (auto &h : d->hdrs) {
             h.name = base + (uintptr_t) h.name;
@@ -344,6 +443,12 @@ private:
 
     void markDone(Http3ResponseData *d) {
         d->onWritable = nullptr;
+        if (d->tunnel) {
+            /* Only our side of a tunnel has ended. The peer ends its side by itself, after its answer to a Close frame. */
+            d->state |= Http3ResponseData::HTTP_END_CALLED;
+            d->state &= ~Http3ResponseData::HTTP_RESPONSE_PENDING;
+            return;
+        }
         d->inStream = nullptr;
         /* Leave onAborted armed: unlike an HTTP/1 socket, the QUIC stream
          * is freed once both sides FIN, so on_stream_close fires it for

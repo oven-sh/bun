@@ -244,6 +244,10 @@ export const lsquic: Dependency = {
     // lsquic_http1x_if.c includes the header of ls-hpack, a submodule for gQUIC,
     // only for the lsxpack_header.h behind it.
     "patches/lsquic/http1x-lsxpack-include.patch",
+    // SETTINGS_ENABLE_CONNECT_PROTOCOL was only written by the WebTransport
+    // server, which Bun does not compile. A server with es_h3_connect_protocol
+    // sends it, so that a client may open a WebSocket (RFC 9220).
+    "patches/lsquic/h3-connect-protocol.patch",
   ],
 
   fetchDeps: ["lsqpack", "boringssl"],

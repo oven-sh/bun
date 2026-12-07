@@ -6,6 +6,7 @@
 #include "quic.h"
 
 #include <wtf/Vector.h>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 
@@ -69,6 +70,17 @@ struct Http3ResponseData {
     uint64_t declaredContentLength = NO_CONTENT_LENGTH;
     uint64_t receivedBodyBytes = 0;
     uint8_t state = 0;
+
+    /* The request is an Extended CONNECT for "websocket" (RFC 9220 §3). */
+    bool websocketConnect = false;
+    /* acceptTunnel() answered it: DATA is the tunnel's in both directions, and either side ends its half on its own. */
+    bool tunnel = false;
+    /* The peer has ended its side. */
+    bool remoteFin = false;
+    bool tunnelDeadlineArmed = false;
+    /* Listed in Http3ContextData::readRequests. */
+    bool readRequested = false;
+    std::chrono::steady_clock::time_point tunnelDeadline;
 
     void appendHeader(const char *name, unsigned nlen, const char *value, unsigned vlen) {
         size_t off = hdrBuf.size();

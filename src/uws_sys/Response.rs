@@ -647,11 +647,12 @@ impl<'a> AnyResponse<'a> {
         }
     }
 
-    /// The request is an Extended CONNECT for a WebSocket (RFC 8441 §4), which only [`Self::upgrade`] accepts.
+    /// The request is an Extended CONNECT for a WebSocket (RFC 8441 §4, RFC 9220 §3), which only [`Self::upgrade`] accepts.
     pub fn is_websocket_connect(self) -> bool {
         match self {
             AnyResponse::H2(r) => r.is_websocket_connect(),
-            AnyResponse::SSL(_) | AnyResponse::TCP(_) | AnyResponse::H3(_) => false,
+            AnyResponse::H3(r) => r.is_websocket_connect(),
+            AnyResponse::SSL(_) | AnyResponse::TCP(_) => false,
         }
     }
 
@@ -902,7 +903,7 @@ impl<'a> AnyResponse<'a> {
     /// See `Response::can_upgrade`.
     pub fn can_upgrade(self) -> bool {
         match self {
-            AnyResponse::H3(_) => false,
+            AnyResponse::H3(r) => r.can_upgrade(),
             AnyResponse::H2(r) => r.can_upgrade(),
             AnyResponse::SSL(r) => r.can_upgrade(),
             AnyResponse::TCP(r) => r.can_upgrade(),
@@ -926,8 +927,14 @@ impl<'a> AnyResponse<'a> {
         // SAFETY: fn contract.
         unsafe {
             match self {
-                // No HTTP/3 request has an upgrade pending, so `server.upgrade()` returns false before reaching here.
-                AnyResponse::H3(_) => unreachable!(),
+                AnyResponse::H3(r) => StreamWebSocket::upgrade(
+                    r,
+                    data.cast(),
+                    sec_web_socket_protocol,
+                    sec_web_socket_extensions,
+                    ctx,
+                    early_frames,
+                ),
                 AnyResponse::H2(r) => StreamWebSocket::upgrade(
                     r,
                     data.cast(),

@@ -745,11 +745,16 @@ impl Subprocess<'_> {
                     .and_then(crate::webcore::ReadableStream::from_js_direct)
                     && let crate::webcore::readable_stream::Source::File(reader) =
                         stream.source().get()
-                    && reader.read_before_exit()
                 {
-                    did_read = true;
-                    // The stream pulls again from a microtask. No test step may run before the exit is reported.
-                    let _ = jsc_vm.global().drain_microtasks_and_next_ticks();
+                    let reader = reader.ref_guard();
+                    reader.reader.reset_turn_budget();
+                    while reader.read_before_exit() {
+                        did_read = true;
+                        // The stream pulls again from a microtask. No test step may run before the exit is reported.
+                        if jsc_vm.global().drain_microtasks_and_next_ticks().is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         }

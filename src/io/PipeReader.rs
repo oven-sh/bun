@@ -597,6 +597,10 @@ impl PosixBufferedReader {
         Some((self.get_fd(), self.get_file_type()))
     }
 
+    pub fn offset(&self) -> usize {
+        self.offset.get()
+    }
+
     /// The next read takes all that is queued now, whatever this turn has read.
     pub fn reset_turn_budget(&self) {
         self.budget.renew();
@@ -738,41 +742,20 @@ impl PosixBufferedReader {
         }
     }
 
-    /// One read of a pipe's usual size, so that a short `dst` does not cut a chunk in two. A chunk that does not fit goes to the buffer, whole.
-    fn read_once_past(&self, file_type: FileType, fd: Fd, dst: &mut [u8]) -> ReadOnce {
-        let mut chunk = Vec::with_capacity(64 * 1024);
-        let read = bun_core::vec::append_with(&mut chunk, self.clamp_len(usize::MAX), |spare| {
-            self.read_once(file_type, fd, spare)
-        });
-        match (read, dst.get_mut(..chunk.len())) {
-            (ReadOnce::Read(_, stop), None) => {
-                chunk.shrink_to_fit();
-                self.buffer.set(chunk);
-                ReadOnce::Read(0, stop)
-            }
-            (read, Some(dst)) => {
-                dst.copy_from_slice(&chunk);
-                read
-            }
-            (read @ ReadOnce::Stop(_), None) => read,
-        }
-    }
-
-    /// One non-blocking read into `dst` for a consumer pulling synchronously; arms the poll when nothing is available. The buffer is empty before, and the caller looks into it after.
+    /// One non-blocking read straight into `dst` for a consumer pulling synchronously; arms the poll when nothing is available. For a socket also when `dst` is short: it would cut a chunk in two, and the read that the poll brings delivers it whole.
     pub fn read_into(&self, ev: EventLoopHandle, dst: &mut [u8]) -> (usize, ReadState, ReadResult) {
         let Some((fd, file_type)) = self.begin_read().filter(|_| !dst.is_empty()) else {
             return (0, ReadState::Progress, ReadResult::Pending);
         };
-        if let bun_core::Pollable::NotReady = self.readiness(file_type, fd) {
+        let waits = dst.len() < 16 * 1024
+            && file_type == FileType::Socket
+            && self.has_flag(ReaderFlags::POLLABLE)
+            && !self.limit.reached();
+        if waits || matches!(self.readiness(file_type, fd), bun_core::Pollable::NotReady) {
             return (0, ReadState::Progress, self.register_poll(ev));
         }
         self.renew_budget(&ev, file_type, false);
-        let read = if dst.len() < 16 * 1024 && file_type != FileType::File {
-            self.read_once_past(file_type, fd, dst)
-        } else {
-            self.read_once_into(file_type, fd, dst)
-        };
-        let (n, stop) = match read {
+        let (n, stop) = match self.read_once_into(file_type, fd, dst) {
             ReadOnce::Read(n, stop) => (n, stop),
             ReadOnce::Stop(stop) => (0, Some(stop)),
         };

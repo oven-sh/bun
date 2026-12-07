@@ -323,7 +323,7 @@ impl readable_stream::SourceContext for ByteStream {
                 own.resize(wanted, 0);
                 self.buffered.copy_out(&mut own);
                 if self.buffered.is_empty() {
-                    self.signal_drained();
+                    self.on_buffer_drained();
                 }
                 return streams::Result::Owned(own);
             }
@@ -333,7 +333,7 @@ impl readable_stream::SourceContext for ByteStream {
             debug_assert!(to_write > 0);
 
             if self.buffered.is_empty() {
-                self.signal_drained();
+                self.on_buffer_drained();
             }
 
             return streams::Result::IntoArray(IntoArray {
@@ -539,6 +539,18 @@ impl ByteStream {
     #[inline]
     pub(crate) fn signal_drained(self: &Source) {
         self.producer.get().ready(None, None);
+    }
+
+    /// A pull took the last buffered byte: the producer can send again, and after the last chunk the stream locked to this source ends.
+    fn on_buffer_drained(self: &Source) {
+        self.signal_drained();
+        // The producer can deliver from inside the signal, and a stored error is for the next pull to return.
+        if self.has_received_last_chunk.get()
+            && self.buffered.is_empty()
+            && !self.has_pending_error()
+        {
+            self.end_locked_stream(None);
+        }
     }
 
     /// Take the untaken bytes. The caller calls [`Self::signal_drained`] after it writes them.

@@ -140,6 +140,9 @@ ExceptionOr<void> WorkerMessagingProxy::startWorkerGlobalScope(const String& scr
     for (auto& str : m_options.preloadModules) {
         if (str.startsWith("file://"_s)) {
             WTF::URL urlObject = WTF::URL(str);
+            // The null URL: the string is too long for a URL.
+            if (urlObject.isNull()) [[unlikely]]
+                return Exception { OutOfMemoryError };
             if (!urlObject.isValid())
                 return Exception { TypeError, makeString("Invalid file URL: \""_s, str, '"') };
             str = urlObject.fileSystemPath();

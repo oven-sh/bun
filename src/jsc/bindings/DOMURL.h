@@ -78,7 +78,7 @@ private:
 
     const URL& fullURLIgnoringSearchParams() const final { return m_url; }
     const URL* fullURL() const final { return href(); }
-    void setFullURL(const URL&) final;
+    bool setFullURL(const URL&) final;
     ExceptionOr<void> setFullURLWithNewQuery(const URL&) final;
     bool flushPendingSearchParamsUpdate() const;
 

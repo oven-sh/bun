@@ -206,17 +206,17 @@ impl Encoding {
             }
             Self::Username => {
                 let mut url = dummy_url();
-                url.set_username(value);
+                url.set_username(value)?;
                 Ok(Text::PartOf(url, URL::encoded_username))
             }
             Self::Password => {
                 let mut url = dummy_url();
-                url.set_password(value);
+                url.set_password(value)?;
                 Ok(Text::PartOf(url, URL::encoded_password))
             }
             Self::Hostname => {
                 let mut url = dummy_url();
-                if !url.set_host(value) {
+                if !url.set_host(value)? {
                     return Err(PatternError::Type(
                         "Invalid input to canonicalize a URL host string.",
                     ));
@@ -244,11 +244,11 @@ impl Encoding {
                 let mut url = dummy_url();
                 if value.starts_with_ascii(b"/") {
                     check_length(value.len)?;
-                    url.set_pathname(value);
+                    url.set_pathname(value)?;
                     return Ok(Text::PartOf(url, URL::pathname));
                 }
                 let prefixed = concat_within_limit(EncodedSlice::latin1(b"/-"), value)?;
-                url.set_pathname(prefixed.to_encoded_slice());
+                url.set_pathname(prefixed.to_encoded_slice())?;
                 Ok(Text::PartOf(url, |url| url.pathname().substring(2)))
             }
             Self::OpaquePathname => {
@@ -260,12 +260,12 @@ impl Encoding {
             }
             Self::Search => {
                 let mut url = dummy_url();
-                url.set_query(value);
+                url.set_query(value)?;
                 Ok(Text::PartOf(url, URL::query))
             }
             Self::Hash => {
                 let mut url = dummy_url();
-                url.set_fragment_identifier(value);
+                url.set_fragment_identifier(value)?;
                 Ok(Text::PartOf(url, URL::fragment_identifier))
             }
         }

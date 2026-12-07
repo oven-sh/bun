@@ -39,6 +39,13 @@ static bool hasAcceptableHost(const WTF::URL& url)
     return Bun::hasValidPunycodeHost(url.host()) || !url.hasSpecialScheme();
 }
 
+ALWAYS_INLINE ExceptionOr<void> URLDecomposition::setFullURLIfItFits(const URL& fullURL)
+{
+    if (!setFullURL(fullURL)) [[unlikely]]
+        return Exception { OutOfMemoryError };
+    return {};
+}
+
 String URLDecomposition::origin() const
 {
     auto& fullURL = this->fullURLIgnoringSearchParams();
@@ -71,8 +78,7 @@ ExceptionOr<void> URLDecomposition::setProtocol(StringView value)
         return Exception { OutOfMemoryError };
     URL copy = *currentURL;
     copy.setProtocol(value);
-    setFullURL(copy);
-    return {};
+    return setFullURLIfItFits(copy);
 }
 
 String URLDecomposition::username() const
@@ -89,8 +95,7 @@ ExceptionOr<void> URLDecomposition::setUsername(StringView user)
     if (fullURL.host().isEmpty() || fullURL.protocolIsFile())
         return {};
     fullURL.setUser(user);
-    setFullURL(fullURL);
-    return {};
+    return setFullURLIfItFits(fullURL);
 }
 
 String URLDecomposition::password() const
@@ -107,8 +112,7 @@ ExceptionOr<void> URLDecomposition::setPassword(StringView password)
     if (fullURL.host().isEmpty() || fullURL.protocolIsFile())
         return {};
     fullURL.setPassword(password);
-    setFullURL(fullURL);
-    return {};
+    return setFullURLIfItFits(fullURL);
 }
 
 String URLDecomposition::host() const
@@ -161,8 +165,9 @@ ExceptionOr<void> URLDecomposition::setHost(StringView value)
                 fullURL.setHostAndPort(value.left(separator + 1 + portLength));
         }
     }
-    if (fullURL.isValid() && hasAcceptableHost(fullURL))
-        setFullURL(fullURL);
+    // The null URL is a URL that is too long, which setFullURLIfItFits() reports.
+    if (fullURL.isNull() || (fullURL.isValid() && hasAcceptableHost(fullURL)))
+        return setFullURLIfItFits(fullURL);
     return {};
 }
 
@@ -182,8 +187,9 @@ ExceptionOr<void> URLDecomposition::setHostname(StringView host)
     if (fullURL.hasOpaquePath())
         return {};
     fullURL.setHost(host);
-    if (fullURL.isValid() && hasAcceptableHost(fullURL))
-        setFullURL(fullURL);
+    // The null URL is a URL that is too long, which setFullURLIfItFits() reports.
+    if (fullURL.isNull() || (fullURL.isValid() && hasAcceptableHost(fullURL)))
+        return setFullURLIfItFits(fullURL);
     return {};
 }
 
@@ -234,8 +240,7 @@ ExceptionOr<void> URLDecomposition::setPort(StringView value)
     if (!port)
         return {};
     fullURL.setPort(*port);
-    setFullURL(fullURL);
-    return {};
+    return setFullURLIfItFits(fullURL);
 }
 
 // WTF::URL::setQuery() can change the path too ("sc://u@h" gets a "/"), so this takes the query of the searchParams first if it fits.
@@ -254,8 +259,7 @@ ExceptionOr<void> URLDecomposition::setPathname(StringView value)
     if (fullURL.hasOpaquePath())
         return {};
     fullURL.setPath(value);
-    setFullURL(fullURL);
-    return {};
+    return setFullURLIfItFits(fullURL);
 }
 
 String URLDecomposition::search() const
@@ -316,8 +320,7 @@ ExceptionOr<void> URLDecomposition::setHash(StringView value)
         fullURL.removeFragmentIdentifier();
     else
         fullURL.setFragmentIdentifier(value.startsWith('#') ? value.substring(1) : value);
-    setFullURL(fullURL);
-    return {};
+    return setFullURLIfItFits(fullURL);
 }
 
 }

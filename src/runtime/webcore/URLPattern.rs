@@ -84,6 +84,12 @@ enum PatternError {
     OutOfMemory,
 }
 
+impl From<bun_url::whatwg::TooLong> for PatternError {
+    fn from(_: bun_url::whatwg::TooLong) -> Self {
+        Self::OutOfMemory
+    }
+}
+
 impl<'a> IntoError<'a> for PatternError {
     #[cold]
     fn into_error(self, heap: &JsHeap<'a>) -> Error<'a> {

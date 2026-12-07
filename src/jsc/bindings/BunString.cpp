@@ -720,34 +720,43 @@ extern "C" bool URL__hasOpaquePath(const WTF::URL* url)
     return url->hasOpaquePath();
 }
 
-extern "C" void URL__setUsername(WTF::URL* url, const EncodedSlice* value)
+// A setter of WTF::URL gives the null URL for a URL that is too long for a String. These return false for it.
+extern "C" bool URL__setUsername(WTF::URL* url, const EncodedSlice* value)
 {
     url->setUser(Zig::toStringView(*value));
+    return !url->isNull();
 }
 
-extern "C" void URL__setPassword(WTF::URL* url, const EncodedSlice* value)
+extern "C" bool URL__setPassword(WTF::URL* url, const EncodedSlice* value)
 {
     url->setPassword(Zig::toStringView(*value));
+    return !url->isNull();
 }
 
-extern "C" bool URL__setHost(WTF::URL* url, const EncodedSlice* value)
+// 0 if the value is no host, 1 if the URL has it now, 2 if the URL is too long with it.
+extern "C" uint8_t URL__setHost(WTF::URL* url, const EncodedSlice* value)
 {
-    return url->setHost(Zig::toStringView(*value));
+    if (!url->setHost(Zig::toStringView(*value)))
+        return 0;
+    return url->isNull() ? 2 : 1;
 }
 
-extern "C" void URL__setPathname(WTF::URL* url, const EncodedSlice* value)
+extern "C" bool URL__setPathname(WTF::URL* url, const EncodedSlice* value)
 {
     url->setPath(Zig::toStringView(*value));
+    return !url->isNull();
 }
 
-extern "C" void URL__setQuery(WTF::URL* url, const EncodedSlice* value)
+extern "C" bool URL__setQuery(WTF::URL* url, const EncodedSlice* value)
 {
     url->setQuery(Zig::toStringView(*value));
+    return !url->isNull();
 }
 
-extern "C" void URL__setFragmentIdentifier(WTF::URL* url, const EncodedSlice* value)
+extern "C" bool URL__setFragmentIdentifier(WTF::URL* url, const EncodedSlice* value)
 {
     url->setFragmentIdentifier(Zig::toStringView(*value));
+    return !url->isNull();
 }
 
 extern "C" BunString URL__href(WTF::URL* url)

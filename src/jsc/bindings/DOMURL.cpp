@@ -92,11 +92,20 @@ inline DOMURL::DOMURL(URL&& completeURL)
 // (null if none was given); the JS error's message stays "Invalid URL" and
 // they surface as `error.input` / `error.base` like Node's ERR_INVALID_URL
 // (see createDOMException).
+// WTF gives the null URL for a URL that is too long for a String. A URL that is only not valid keeps its input as its string.
+static bool isTooLong(const URL& parsed, const String& input)
+{
+    return parsed.isNull() && !input.isNull();
+}
+
 ExceptionOr<Ref<DOMURL>> DOMURL::create(const String& url)
 {
     URL completeURL { url };
-    if (!completeURL.isValid() || !hasValidParsedHost(completeURL, url))
+    if (!completeURL.isValid() || !hasValidParsedHost(completeURL, url)) {
+        if (isTooLong(completeURL, url)) [[unlikely]]
+            return Exception { OutOfMemoryError };
         return Exception { InvalidURLError, url };
+    }
     return adoptRef(*new DOMURL(WTF::move(completeURL)));
 }
 
@@ -104,8 +113,11 @@ ExceptionOr<Ref<DOMURL>> DOMURL::create(const String& url, const URL& base, cons
 {
     ASSERT(base.isValid() || base.isNull());
     URL completeURL { base, url };
-    if (!completeURL.isValid() || !hasValidParsedHost(completeURL, url))
+    if (!completeURL.isValid() || !hasValidParsedHost(completeURL, url)) {
+        if (isTooLong(completeURL, url)) [[unlikely]]
+            return Exception { OutOfMemoryError };
         return Exception { InvalidURLError, url, baseInput };
+    }
     return adoptRef(*new DOMURL(WTF::move(completeURL)));
 }
 
@@ -161,8 +173,11 @@ bool DOMURL::canParse(const String& url, const String& base, BaseURLCache* cache
 ExceptionOr<void> DOMURL::setHref(const String& url)
 {
     URL completeURL { URL {}, url };
-    if (!completeURL.isValid() || !hasValidParsedHost(completeURL, url))
+    if (!completeURL.isValid() || !hasValidParsedHost(completeURL, url)) {
+        if (isTooLong(completeURL, url)) [[unlikely]]
+            return Exception { OutOfMemoryError };
         return Exception { InvalidURLError, url };
+    }
     m_url = WTF::move(completeURL);
     m_searchParamsDirty = false;
     if (m_searchParams)
@@ -180,19 +195,25 @@ static ALWAYS_INLINE URL parseForSetter(const URL& fullURL)
     return completeURL;
 }
 
-void DOMURL::setFullURL(const URL& fullURL)
+bool DOMURL::setFullURL(const URL& fullURL)
 {
     ASSERT(!m_searchParamsDirty);
     URL completeURL = parseForSetter(fullURL);
-    if (completeURL.isValid())
+    if (completeURL.isValid()) [[likely]] {
         m_url = WTF::move(completeURL);
+        return true;
+    }
+    return !fullURL.isNull();
 }
 
 ExceptionOr<void> DOMURL::setFullURLWithNewQuery(const URL& fullURL)
 {
     URL completeURL = parseForSetter(fullURL);
-    if (!completeURL.isValid())
+    if (!completeURL.isValid()) {
+        if (fullURL.isNull()) [[unlikely]]
+            return Exception { OutOfMemoryError };
         return {};
+    }
     if (m_searchParams) {
         // The pairs are decoded first, so a setter that throws changes nothing.
         auto pairs = URLSearchParams::parseURLEncodedForm(completeURL.query());
@@ -223,9 +244,13 @@ bool DOMURL::flushPendingSearchParamsUpdate() const
         size_t length = m_url.pathEnd() + (query.isEmpty() ? 0 : 1 + static_cast<size_t>(query.length())) + m_url.fragmentIdentifierWithLeadingNumberSign().length();
         if (Bun::exceedsURLLengthLimit(length)) [[unlikely]]
             return false;
-        self->m_url.setQuery(query.isEmpty() ? StringView() : StringView(query));
-        ASSERT(m_url.isValid());
-        ASSERT(m_url.string().length() >= length && m_url.string().length() - length <= 1);
+        URL updated = m_url;
+        updated.setQuery(query.isEmpty() ? StringView() : StringView(query));
+        // The null URL: WTF had no memory for the new string.
+        if (!updated.isValid()) [[unlikely]]
+            return false;
+        ASSERT(updated.string().length() >= length && updated.string().length() - length <= 1);
+        self->m_url = WTF::move(updated);
     }
     m_searchParamsDirty = false;
     return true;

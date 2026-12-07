@@ -71,12 +71,12 @@ pub mod whatwg {
         safe fn URL__query(url: &URL) -> EncodedSlice<'_>;
         safe fn URL__fragmentIdentifier(url: &URL) -> EncodedSlice<'_>;
         safe fn URL__hasOpaquePath(url: &URL) -> bool;
-        safe fn URL__setUsername(url: &mut URL, value: &EncodedSlice<'_>);
-        safe fn URL__setPassword(url: &mut URL, value: &EncodedSlice<'_>);
-        safe fn URL__setHost(url: &mut URL, value: &EncodedSlice<'_>) -> bool;
-        safe fn URL__setPathname(url: &mut URL, value: &EncodedSlice<'_>);
-        safe fn URL__setQuery(url: &mut URL, value: &EncodedSlice<'_>);
-        safe fn URL__setFragmentIdentifier(url: &mut URL, value: &EncodedSlice<'_>);
+        safe fn URL__setUsername(url: &mut URL, value: &EncodedSlice<'_>) -> bool;
+        safe fn URL__setPassword(url: &mut URL, value: &EncodedSlice<'_>) -> bool;
+        safe fn URL__setHost(url: &mut URL, value: &EncodedSlice<'_>) -> u8;
+        safe fn URL__setPathname(url: &mut URL, value: &EncodedSlice<'_>) -> bool;
+        safe fn URL__setQuery(url: &mut URL, value: &EncodedSlice<'_>) -> bool;
+        safe fn URL__setFragmentIdentifier(url: &mut URL, value: &EncodedSlice<'_>) -> bool;
         fn URL__deinit(url: *mut URL);
         safe fn URL__getHref(input: &String, exclude_fragment: bool) -> String;
         safe fn URL__getFileURLString(input: &String) -> String;
@@ -204,26 +204,38 @@ pub mod whatwg {
         }
     }
 
+    /// The URL is too long for a string with the value that a setter got. Every part of it is empty now.
+    #[derive(Debug)]
+    pub struct TooLong;
+
+    fn fits(fits: bool) -> Result<(), TooLong> {
+        if fits { Ok(()) } else { Err(TooLong) }
+    }
+
     /// A setter takes Latin-1 or UTF-16 and parses the URL again. If that fails, every part is empty.
     impl Parsed {
-        pub fn set_username(&mut self, value: EncodedSlice<'_>) {
-            URL__setUsername(&mut self.0, &value)
+        pub fn set_username(&mut self, value: EncodedSlice<'_>) -> Result<(), TooLong> {
+            fits(URL__setUsername(&mut self.0, &value))
         }
-        pub fn set_password(&mut self, value: EncodedSlice<'_>) {
-            URL__setPassword(&mut self.0, &value)
+        pub fn set_password(&mut self, value: EncodedSlice<'_>) -> Result<(), TooLong> {
+            fits(URL__setPassword(&mut self.0, &value))
         }
-        /// False if `value` is no host.
-        pub fn set_host(&mut self, value: EncodedSlice<'_>) -> bool {
-            URL__setHost(&mut self.0, &value)
+        /// `Ok(false)` if `value` is no host.
+        pub fn set_host(&mut self, value: EncodedSlice<'_>) -> Result<bool, TooLong> {
+            match URL__setHost(&mut self.0, &value) {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(TooLong),
+            }
         }
-        pub fn set_pathname(&mut self, value: EncodedSlice<'_>) {
-            URL__setPathname(&mut self.0, &value)
+        pub fn set_pathname(&mut self, value: EncodedSlice<'_>) -> Result<(), TooLong> {
+            fits(URL__setPathname(&mut self.0, &value))
         }
-        pub fn set_query(&mut self, value: EncodedSlice<'_>) {
-            URL__setQuery(&mut self.0, &value)
+        pub fn set_query(&mut self, value: EncodedSlice<'_>) -> Result<(), TooLong> {
+            fits(URL__setQuery(&mut self.0, &value))
         }
-        pub fn set_fragment_identifier(&mut self, value: EncodedSlice<'_>) {
-            URL__setFragmentIdentifier(&mut self.0, &value)
+        pub fn set_fragment_identifier(&mut self, value: EncodedSlice<'_>) -> Result<(), TooLong> {
+            fits(URL__setFragmentIdentifier(&mut self.0, &value))
         }
     }
 

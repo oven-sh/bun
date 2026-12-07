@@ -4,6 +4,7 @@
 #include <JavaScriptCore/AOTMembersLeftOut.h>
 #include <JavaScriptCore/HeapSnapshotBuilder.h>
 #include "ZigGlobalObject.h"
+#include "VectorSizeLimit.h"
 #include "JavaScriptCore/ArgList.h"
 #include "JSDOMURL.h"
 #include "helpers.h"
@@ -861,6 +862,11 @@ JSC_DEFINE_HOST_FUNCTION(functionPathToFileURL, (JSC::JSGlobalObject * lexicalGl
         pathString = pathResolveWTFString(lexicalGlobalObject, pathString);
 
         auto fileURL = WTF::URL::fileURLWithFileSystemPath(pathString);
+        // The null URL is a URL that is too long for a String.
+        if (fileURL.isNull()) [[unlikely]] {
+            throwOutOfMemoryError(lexicalGlobalObject, throwScope);
+            return {};
+        }
         auto object = WebCore::DOMURL::create(fileURL.string(), String());
         jsValue = WebCore::toJSNewlyCreated<IDLInterface<DOMURL>>(*lexicalGlobalObject, globalObject, throwScope, WTF::move(object));
     }
@@ -950,6 +956,20 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
     RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(jsonValue));
 }
 
+// The number of bytes that WTF::URL::fileSystemPath() decodes a path to: an escape is one byte.
+static size_t percentDecodedLength(StringView path)
+{
+    size_t length = path.length();
+    size_t decodedLength = length;
+    for (size_t i = 0; i + 2 < length; ++i) {
+        if (path[i] == '%' && isASCIIHexDigit(path[i + 1]) && isASCIIHexDigit(path[i + 2])) {
+            decodedLength -= 2;
+            i += 2;
+        }
+    }
+    return decodedLength;
+}
+
 JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
@@ -963,6 +983,11 @@ JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObj
         if (arg0.isString()) {
             url = WTF::URL(arg0.toWTFString(globalObject));
             RETURN_IF_EXCEPTION(scope, {});
+            // The null URL: the string is too long for a URL.
+            if (url.isNull()) [[unlikely]] {
+                throwOutOfMemoryError(globalObject, scope);
+                return {};
+            }
         } else {
             Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "url"_s, "string"_s, arg0);
             return {};
@@ -1012,6 +1037,11 @@ JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObj
     }
 
     auto fileSystemPath = url.fileSystemPath();
+    // The path is null if it is too long for WTF to decode. A shorter path is null if an escape in it is not UTF-8.
+    if (fileSystemPath.isNull() && !WTF::isValidCapacityForVector<char16_t>(percentDecodedLength(url.path()))) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
 
 #if OS(WINDOWS)
     if (!isAbsolutePath(fileSystemPath)) {

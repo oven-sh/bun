@@ -115,6 +115,12 @@ ImportMetaObject* ImportMetaObject::createFromSpecifier(JSC::JSGlobalObject* glo
     } else {
         url = URL::fileURLWithFileSystemPath(specifier);
     }
+    // The null URL: the specifier is too long for a URL. Only a data: specifier can be that long.
+    if (url.isNull()) [[unlikely]] {
+        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+        throwOutOfMemoryError(globalObject, scope);
+        return create(globalObject, specifier);
+    }
     return create(globalObject, url.string());
 }
 
@@ -551,6 +557,11 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
             }
 
             WTF::URL url(fromURL, specifier);
+            // The null URL: the specifier is too long for a URL.
+            if (url.isNull()) [[unlikely]] {
+                throwOutOfMemoryError(globalObject, scope);
+                return {};
+            }
             RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, url.string())));
         }
     } else {

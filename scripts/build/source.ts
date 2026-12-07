@@ -12,14 +12,14 @@
  * re-extraction after a failed patch doesn't re-download.
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
+import { reportingReads } from "./codegen.ts";
 import { ar, cc, cxx, link, nasm, pch, type PrecompiledHeader } from "./compile.ts";
 import type { Config } from "./config.ts";
 import { assert } from "./error.ts";
 import { computeSourceIdentity, fetchCliPath } from "./fetch-cli.ts";
 import { computeDepFlags, computeTargetLinkFlags } from "./flags.ts";
-import { writeIfChanged } from "./fs.ts";
 import type { Graph } from "./graph.ts";
 import { quote, quoteArgs } from "./shell.ts";
 
@@ -31,11 +31,11 @@ import { quote, quoteArgs } from "./shell.ts";
  * Identity is commit + patch-content, NOT disk content, so hand-edits to
  * vendor/<dep>/*.c are preserved.
  */
-function invalidateStaleSource(refStamp: string, commit: string, patchPaths: string[]): void {
+function invalidateStaleSource(n: Graph, refStamp: string, commit: string, patchPaths: string[]): void {
   if (!existsSync(refStamp)) return;
   // A missing patch fails the fetch, with a clear error.
   const patchContents = patchPaths.map(p => (existsSync(p) ? readFileSync(p, "utf8") : "<missing>"));
-  if (readFileSync(refStamp, "utf8").trim() !== computeSourceIdentity(commit, patchContents)) rmSync(refStamp);
+  if (readFileSync(refStamp, "utf8").trim() !== computeSourceIdentity(commit, patchContents)) n.remove(refStamp);
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -259,12 +259,14 @@ export interface DirectBuild {
   /** Include dirs relative to srcDir (no -I prefix). "." for the root. */
   includes?: string[];
   /**
-   * Headers written to buildDir/deps/<name>/ at configure time, from filename
+   * Headers, and other files that configure knows, in buildDir/deps/<name>/: from filename
    * to contents; buildDir is added to -I so sources find them. For
    * autotools-style `#include "config.h"` where we hand-write the answers
    * instead of probing.
    */
   headers?: Record<string, string>;
+  /** Files in buildDir/deps/<name>/ that an earlier configuration left, and that would still be found. Absolute. */
+  stale?: string[];
   /** Further source groups beside the top-level one (which may then be empty). */
   groups?: SourceGroup[];
   /** Generators and executables, in any order; they are ordered by their inputs/outputs. */
@@ -485,11 +487,12 @@ export function registerDepRules(n: Graph, cfg: Config): void {
   });
 
   // DirectBuild `gen` steps.
-  n.rule("dep_gen", {
-    command: "$cmd",
-    description: "gen $desc",
-    cwd: "$cwd",
-    stream,
+  const generator = { description: "gen $desc", cwd: "$cwd", stream };
+  n.rule("dep_gen", { command: "$cmd", ...generator });
+  n.rule("dep_gen_bun", {
+    command: `${q(cfg.bun)} ${reportingReads(cfg, "bun")} $cmd`,
+    reportsReads: true,
+    ...generator,
   });
 
   // DirectBuild.forbidUndefined: llvm-nm over the dep's objects, listed in a
@@ -710,7 +713,7 @@ function emitFetch(
   const refStamp = resolve(srcDir, ".ref");
   const patchPaths = patches.map(p => resolve(cfg.cwd, p));
 
-  invalidateStaleSource(refStamp, source.commit, patchPaths);
+  invalidateStaleSource(n, refStamp, source.commit, patchPaths);
 
   n.build({
     outputs: [refStamp],
@@ -805,9 +808,7 @@ function emitPrebuilt(
     const { lib, symbols } = provides.requireDefined;
     assert(provides.libs.includes(lib), `${name}: requireDefined.lib ${lib} is not one of its libs`);
     assert(symbols.length > 0, `${name}: requireDefined.symbols is empty`);
-    const buildDir = depBuildDir(cfg, name);
-    mkdirSync(buildDir, { recursive: true });
-    checks.push(resolve(buildDir, ".defined-symbols-checked"));
+    checks.push(resolve(depBuildDir(cfg, name), ".defined-symbols-checked"));
     n.build({
       outputs: checks,
       rule: "dep_check_defined",
@@ -918,12 +919,10 @@ function emitDirect(
   // Written at configure time via writeIfChanged (mtime only moves when
   // contents change).
   const headers = Object.entries(spec.headers ?? {});
-  if (headers.length > 0) {
-    mkdirSync(buildDir, { recursive: true });
-    for (const [h, body] of headers) {
-      writeIfChanged(resolve(buildDir, h), body === "" ? "/* stub — generated at configure */\n" : body);
-    }
+  for (const [h, body] of headers) {
+    n.file(resolve(buildDir, h), body === "" ? "/* stub — generated at configure */\n" : body);
   }
+  for (const path of spec.stale ?? []) n.remove(path);
 
   // ─── Compile + archive ───
   const genInc = headers.length > 0 ? [`-I${q(buildDir)}`] : [];
@@ -963,15 +962,16 @@ function emitDirect(
   const steps = spec.steps ?? [];
   for (const step of steps) {
     if (step.kind === "exe") continue;
+    const byBun = step.cmd[0] === cfg.bun;
     n.build({
       outputs: step.outputs,
       ...(step.implicitOutputs !== undefined && { implicitOutputs: step.implicitOutputs }),
-      rule: "dep_gen",
+      rule: byBun ? "dep_gen_bun" : "dep_gen",
       inputs: step.inputs,
       orderOnlyInputs: orderOnly,
       ...(step.env !== undefined && { env: step.env }),
       stdoutIsOutput: step.stdout === true,
-      vars: { name, cwd: step.cwd, desc: step.desc, cmd: quoteArgs(step.cmd, hostWin) },
+      vars: { name, cwd: step.cwd, desc: step.desc, cmd: quoteArgs(step.cmd.slice(Number(byBun)), hostWin) },
     });
   }
 
@@ -1087,7 +1087,6 @@ function emitForbidUndefined(
   assert(symbols.length > 0, `${name}: forbidUndefined is empty`);
   if (cfg.nm === undefined) return [];
 
-  mkdirSync(buildDir, { recursive: true });
   const stamp = resolve(buildDir, ".undefined-symbols-checked");
   n.build({
     outputs: [stamp],

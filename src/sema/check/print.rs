@@ -601,6 +601,8 @@ pub(super) fn type_to_string_with(
 ) -> Vec<u8> {
     let counts = !checker.reprinting;
     if counts && checker.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL {
+        // Printing the type could have closed a cycle.
+        checker.discard_task_unless_first();
         return b"?".to_vec();
     }
     let no_truncation = checker.files().options.no_error_truncation || flags & NO_TRUNCATION != 0;

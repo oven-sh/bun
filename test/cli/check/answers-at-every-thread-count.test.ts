@@ -717,6 +717,21 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "b.tsx(3,3): error TS1258: A default export must be at the top level of a file or module declaration.",
     ],
   },
+  "a cycle through a type that isn't printed inside two messages": {
+    files: {
+      "a.ts":
+        'import { list } from "./c";\nexport const object = { get first() { return list[0]; } };\nexport const other = { all: () => list };\n',
+      "b.ts": 'import { object, other } from "./a";\nexport const wrong: { p: typeof other } = () => object;\n',
+      "c.ts": `import { object } from "./a";\n${statements}\nexport const list = [1].map(() => new object().a);\n`,
+    },
+    errors: [
+      "a.ts(2,29): error TS7023: 'first' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "b.ts(2,14): error TS2322: Type '() => { readonly first: any; }' is not assignable to type '{ p: { all: () => any; }; }'.",
+      "c.ts(3,14): error TS7022: 'list' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+      "c.ts(3,29): error TS7024: Function implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "c.ts(3,39): error TS2351: This expression is not constructable.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

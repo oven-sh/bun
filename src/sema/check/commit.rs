@@ -68,8 +68,9 @@
 //!   there and this task would still report it (`View::hides`). A task only moves forward in program order, so it
 //!   never finds such entries of its own. This covers the entries under nodes, not those under records.
 //! - **A task that finds an error while it prints a message is only trusted if it's first**
-//!   (`Checker::discard_task_unless_first`). tsc drops what it finds two messages deep. The check of an earlier file may
-//!   get there in more messages or in fewer, but not if it finds what the later task has stored.
+//!   (`Checker::discard_task_unless_first`). tsc drops what it finds two messages deep, and prints no types there, so it
+//!   doesn't go around a cycle that printing one would close. The check of an earlier file may get there in more messages
+//!   or in fewer, but not if it finds what the later task has stored.
 //! - **What's only checked if a query gets there is checked by a task that's first** (`Checker::keep_until_checked`).
 //!   `checkSourceFile` skips some nodes, for example the body of a `with` statement. Only the query that evaluates such a
 //!   node reports its errors, and a task that finds a result that follows from the node doesn't evaluate it. So a task

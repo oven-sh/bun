@@ -1505,6 +1505,11 @@ mod _async_tasks {
         }
     }
 
+    thread_local! {
+        /// Were it freed, mimalloc would give its page back when the thread sleeps and set up another at the next call.
+        static POOL_PATH_BUF: core::cell::Cell<Path> = core::cell::Cell::default();
+    }
+
     /// The JS-thread half of an async fs operation.
     #[derive(bun_jsc::JsAffine)]
     pub(crate) struct AsyncFSJs {
@@ -1527,8 +1532,15 @@ mod _async_tasks {
 
         fn run(mut job: Running<Self>) {
             let this = job.off();
-            let mut node_fs = NodeFS::default();
+            let mut node_fs = NodeFS {
+                sync_error_buf: POOL_PATH_BUF.take(),
+                vm: None,
+            };
             this.result = NodeFS::dispatch::<R, A, F>(&mut node_fs, &this.args, Flavor::Async);
+            // The buffer never shrinks, so one that grew for a path too long to open is not kept.
+            if let Ok(path) = node_fs.sync_error_buf.check_len() {
+                POOL_PATH_BUF.set(path);
+            }
             job.finish();
         }
 

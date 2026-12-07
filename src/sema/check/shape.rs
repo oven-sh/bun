@@ -1203,10 +1203,11 @@ impl<'p, 's> Checker<'p, 's> {
             }
             return self.provisional_shape(shape);
         }
+        // `getResolvedSignature` resets `resolutionStart`, but not `ObjectFlagsMembersResolved`.
         let mut resolved_before = self.members_resolved_before_base_types.iter();
         if let Some(&(_, resolved, _)) = resolved_before.find(|it| it.0 == key)
             && let TypeData::Ref { target, .. } = *self.data(key)
-            && self.stack[self.resolution_start..].contains(&Query::Bases(target))
+            && self.stack[self.first_base_types_start..].contains(&Query::Bases(target))
         {
             self.note_members_in_place();
             return Built {
@@ -1230,7 +1231,14 @@ impl<'p, 's> Checker<'p, 's> {
             self.resolving_members_again = Some(key);
             let shape = meanwhile(self);
             self.resolving_members_again = None;
-            return self.provisional_shape(shape);
+            let built = self.provisional_shape(shape);
+            if let TypeData::Ref { target, .. } = *self.data(key)
+                && let Some(at) = (self.base_types_so_far.iter()).rposition(|it| it.0 == target)
+            {
+                self.members_resolved_before_base_types
+                    .push((key, built.resolved, at));
+            }
+            return built;
         }
         if let Some(built) = self.provisionally_cached_shape(Query::Shape(key)) {
             return built;
@@ -4107,7 +4115,9 @@ impl<'p, 's> Checker<'p, 's> {
             Some((_, first)) if first != sym => {
                 let height = self.stack.len();
                 let resolution_start = std::mem::replace(&mut self.resolution_start, height);
+                let outer = std::mem::replace(&mut self.first_base_types_start, height);
                 self.base_types(first);
+                self.first_base_types_start = outer;
                 self.resolution_start = resolution_start;
                 let known = self.p.base_types.get_ref(&self.task, &sym);
                 known.map_or_else(List::default, |known| List::Permanent(known))

@@ -51804,6 +51804,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/base-types-in-cycles-through-calls.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/declarations-come-after-every-check.test.ts": {
     "default": 1500,
     "asan": 6000

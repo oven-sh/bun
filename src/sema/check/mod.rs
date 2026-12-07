@@ -994,6 +994,7 @@ impl<'s> Program<'s> {
             inheriting: Vec::new(),
             base_types_so_far: Vec::new(),
             members_resolved_before_base_types: Vec::new(),
+            first_base_types_start: 0,
             resolving_at_base_types: Vec::new(),
             mapped_constraints_in_progress: Vec::new(),
             mapped_props_reentered_through_members: Vec::new(),
@@ -2718,6 +2719,8 @@ pub struct Checker<'p, 's> {
     /// progress. Their `ObjectFlagsMembersResolved` lasts until `getBaseTypes` returns. Each entry
     /// is the shape key, the shape, and the index of the entry in `base_types_so_far`.
     members_resolved_before_base_types: Vec<(TypeId, &'p shape::Resolved<'p>, usize)>,
+    /// The height of `stack` at the innermost `base_types` call of `base_types_in_progress`, or 0.
+    first_base_types_start: usize,
     /// `t` of each `resolveObjectTypeMembers` call that's inside `getBaseTypes(source)`. When that
     /// returns, the call sets `t`'s members and overwrites whatever a request in the meantime has set.
     resolving_at_base_types: Vec<TypeId>,

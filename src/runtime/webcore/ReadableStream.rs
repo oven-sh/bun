@@ -1054,6 +1054,34 @@ impl<C: SourceContext> NewSource<C> {
         ));
     }
 
+    /// Settles the pull parked in `pending` with `result`. One that ends the source first ends the stream locked to it: errored with the value the pull rejects with, else closed.
+    #[inline]
+    pub(crate) fn settle(&self, pending: &streams::Pending, result: streams::Result<'_>) {
+        if result.is_done() {
+            self.settle_last(pending, result);
+        } else {
+            pending.run(result);
+        }
+    }
+
+    #[cold]
+    fn settle_last(&self, pending: &streams::Pending, mut result: streams::Result<'_>) {
+        // A cancel settles the pull and leaves the stream to whoever cancelled.
+        if pending.is_pending() && !self.cancelled.get() {
+            let global_this = &*self.global_this();
+            let error = match &mut result {
+                streams::Result::Err(err) => {
+                    err.pin_js(global_this);
+                    Some(&*err)
+                }
+                _ => None,
+            };
+            // The stream ends first: `run` can drain microtasks, whose reactions must find it in its final state.
+            self.end_locked_stream(error);
+        }
+        pending.run(result);
+    }
+
     fn upgrade_wrapper(&self) {
         if self.this_jsvalue.get().is_not_empty() {
             let global = &*self.global_this();

@@ -202,6 +202,15 @@ impl StreamError {
             StreamError::AbortReason(reason) => reason.to_js(global_object),
         }
     }
+
+    /// [`Self::to_js`], kept: every later `to_js` gives this same value.
+    pub(crate) fn pin_js(&mut self, global_object: &JSGlobalObject) -> JSValue {
+        let value = self.to_js(global_object);
+        if !matches!(self, StreamError::JSValue(_)) {
+            *self = StreamError::JSValue(jsc::strong::Optional::create(value, global_object));
+        }
+        value
+    }
 }
 
 impl StreamResult<'_> {

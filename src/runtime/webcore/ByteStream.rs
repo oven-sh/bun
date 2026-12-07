@@ -786,7 +786,12 @@ impl ByteStream {
 
             bun_output::scoped_log!(ByteStream, "ByteStream.onData pending.run()");
 
-            self.pending.run(result);
+            if has_remaining {
+                // The tail of this chunk is still buffered: the stream must not end before a pull takes it.
+                self.pending.run(result);
+            } else {
+                self.settle(&self.pending, result);
+            }
 
             return Ok(());
         }
@@ -883,7 +888,7 @@ impl ByteStream {
 
         if !view.is_empty() {
             self.pending_error.set(None);
-            self.pending.run(streams::Result::Done);
+            self.settle(&self.pending, streams::Result::Done);
         }
 
         if let Some(mut action) = self.buffer_action.replace(None) {

@@ -489,7 +489,7 @@ impl FileReader {
             self.detach_sink(Some(&err));
             sink.end(Some(err));
         } else {
-            self.pending.run(streams::Result::Err(err));
+            self.settle(&self.pending, streams::Result::Err(err));
         }
     }
 
@@ -641,7 +641,7 @@ impl FileReader {
         };
         self.pending_value
             .with_mut(|p| p.clear_without_deallocation());
-        self.pending.run(result);
+        self.settle(&self.pending, result);
         // Re-entrant cancel or a nested pull that read to EOF closed the reader; tell the io caller to stop so it does not re-read the captured fd.
         ret && !self.done.get() && !self.reader.is_done()
     }
@@ -666,7 +666,7 @@ impl FileReader {
 
     fn on_reader_done(self: &Source) {
         bun_core::scoped_log!(FileReader, "onReaderDone()");
-        // `pending.run()` and `on_close()` can run user JS, and the `self.buffered` /
+        // `settle()` and `on_close()` can run user JS, and the `self.buffered` /
         // `io_ref` reads below must not land on a freed box.
         let _pin = self.ref_guard();
         let sink = self.sink.get();
@@ -684,11 +684,14 @@ impl FileReader {
             self.consume_reader_buffer();
             if self.pending.is_pending() {
                 let buffered = self.buffered.replace(Vec::new());
-                self.pending.run(if buffered.is_empty() {
-                    streams::Result::Done
-                } else {
-                    streams::Result::OwnedAndDone(buffered)
-                });
+                self.settle(
+                    &self.pending,
+                    if buffered.is_empty() {
+                        streams::Result::Done
+                    } else {
+                        streams::Result::OwnedAndDone(buffered)
+                    },
+                );
             }
             // Don't handle buffered data here - it will be returned on the next onPull
             // This ensures proper ordering of chunks
@@ -711,7 +714,7 @@ impl FileReader {
             self.buffered.set(Vec::new());
         }
 
-        // `sink.end()` and `pending.run()` run user JS, which can reach on_reader_done
+        // `sink.end()` and `settle()` run user JS, which can reach on_reader_done
         // and drop the across-read ref before the read of it below.
         let _pin = self.ref_guard();
 
@@ -721,8 +724,10 @@ impl FileReader {
             self.detach_sink(Some(&err));
             sink.end(Some(err));
         } else if self.pending.is_pending() {
-            self.pending
-                .run(streams::Result::Err(streams::StreamError::Error(err)));
+            self.settle(
+                &self.pending,
+                streams::Result::Err(streams::StreamError::Error(err)),
+            );
         } else {
             // `pending.run()` would no-op and the pull promise would never settle.
             self.read_error.set(Some(err));

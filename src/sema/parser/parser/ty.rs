@@ -1069,12 +1069,16 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// `parseType` where TypeScript checks `isStartOfType` first, as `isListElement` does. For `isStartOfType` a
     /// reserved word doesn't start a type, although it can be the name in a type reference.
     fn type_in_list(&mut self) -> TypeNodeId {
-        // With recovery, `is_at_element` has already checked, and a comma is an element whose type is missing.
-        if !self.recovers() && !self.is_start_of_type() && !self.is_name_in_type_for_oxc() {
+        if !self.is_start_of_list_type() {
             self.fail();
             return TypeNodeId::NONE;
         }
         self.ty()
+    }
+
+    fn is_start_of_list_type(&mut self) -> bool {
+        // With recovery, `is_at_element` has already checked, and a comma is an element whose type is missing.
+        self.recovers() || self.is_start_of_type() || self.is_name_in_type_for_oxc()
     }
 
     /// `parseTypeArgumentsOfTypeReference`
@@ -1821,6 +1825,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             p.token() == T::Colon || p.eat(T::Question) && p.token() == T::Colon
         });
         let has_dots = self.eat(T::DotDotDot);
+        if is_named && !has_dots && !self.is_start_of_list_type() && !self.is_for_oxc() {
+            self.fail();
+            return;
+        }
         let mut element = TupleElem {
             ty: TypeNodeId::NONE,
             written: TypeNodeId::NONE,

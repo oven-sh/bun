@@ -8241,6 +8241,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/reserved-words-as-tuple-labels.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/return-types-of-functions-named-in-their-bodies.test.ts": {
     "default": 1500,
     "asan": 6000

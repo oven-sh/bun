@@ -333,12 +333,25 @@ pub trait SourceProvider: Sync {
         }
     }
 
-    fn compile_components(&self, file: &ComponentFile<'_>, observer: &mut dyn Observer) -> bool {
-        compile_components_without_bundler(file, self.define(), observer)
+    /// `Err`: the parser refuses `file`, and `log` holds an error that says why.
+    fn compile_components(
+        &self,
+        file: &ComponentFile<'_>,
+        observer: &mut dyn Observer,
+        log: &mut Log,
+    ) -> Result<(), Failed> {
+        compile_components_without_bundler(file, self.define(), observer, log)
     }
 
-    fn expand_globs(&self, file: &ComponentFile<'_>) -> Vec<ExpandedImportMetaGlob> {
-        expand_globs_without_bundler(file, self.define())
+    /// Adds every call that the parser expands to `expanded`, also where it refuses `file` afterwards. `Err`: as for
+    /// `compile_components`.
+    fn expand_globs(
+        &self,
+        file: &ComponentFile<'_>,
+        expanded: &mut Vec<ExpandedImportMetaGlob>,
+        log: &mut Log,
+    ) -> Result<(), Failed> {
+        expand_globs_without_bundler(file, self.define(), expanded, log)
     }
 
     fn check_embedded_files(&self, log: &mut Log) -> Result<(), Failed>;
@@ -373,26 +386,54 @@ pub fn compile_components_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
     observer: &mut dyn Observer,
-) -> bool {
-    observe(observer, || parse_without_bundler(file, define, None))
+    log: &mut Log,
+) -> Result<(), Failed> {
+    observe(observer, || parse_without_bundler(file, define, None, log))
 }
 
 pub fn expand_globs_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
-) -> Vec<ExpandedImportMetaGlob> {
-    let mut expanded = Vec::new();
-    record_import_meta_globs(&mut expanded, || {
-        parse_without_bundler(file, define, Some(ImportMetaGlobHost::WITHOUT_ALIASES))
-    });
-    expanded
+    expanded: &mut Vec<ExpandedImportMetaGlob>,
+    log: &mut Log,
+) -> Result<(), Failed> {
+    record_import_meta_globs(expanded, || {
+        let host = ImportMetaGlobHost::WITHOUT_ALIASES;
+        parse_without_bundler(file, define, Some(host), log)
+    })
+}
+
+/// Moves what a parser `said` of `file` to `log`. `failure` names the error that ended the parse. A parse that failed
+/// leaves an error in `log`.
+pub fn finish_second_parse(
+    file: &ComponentFile<'_>,
+    failure: Option<&str>,
+    said: &Log,
+    log: &mut Log,
+) -> Result<(), Failed> {
+    let has_errors = said.has_errors();
+    said.append_to(log);
+    match (failure, has_errors) {
+        (None, false) => return Ok(()),
+        (Some(name), false) => {
+            let path = BStr::new(file.module.path);
+            log.add_error_fmt(
+                None,
+                Loc::EMPTY,
+                format_args!("{name} while parsing \"{path}\""),
+            );
+        }
+        (_, true) => {}
+    }
+    Err(Failed)
 }
 
 fn parse_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
     glob_host: Option<ImportMetaGlobHost<'_>>,
-) -> bool {
+    log: &mut Log,
+) -> Result<(), Failed> {
     let arena = Arena::new();
     let mut store = ASTMemoryAllocator::borrowing(&arena);
     let _scope = store.enter();
@@ -427,10 +468,11 @@ fn parse_without_bundler(
             &*default_define
         }
     };
-    let log = Log::init();
+    let said = Log::init();
     let parsed =
-        Parser::init(options, &log, &source, define, &arena).and_then(|parser| parser.parse());
-    parsed.is_ok() && !log.has_errors()
+        Parser::init(options, &said, &source, define, &arena).and_then(|parser| parser.parse());
+    let failure = parsed.err().map(|error| error.name());
+    finish_second_parse(file, failure, &said, log)
 }
 
 pub struct WithoutServices;

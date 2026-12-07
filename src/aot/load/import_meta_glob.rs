@@ -1,6 +1,6 @@
 use bstr::BStr;
 use bun_ast::runtime::ReactCompilerMode;
-use bun_ast::{Loc, Source};
+use bun_ast::{Loc, Log, Source};
 use bun_core::fmt::format_json_string_utf8;
 use bun_js_parser::{ExpandedImportMetaGlob, ImportMetaGlobFiles, InvalidImportMetaGlob};
 use bun_sema::atom::{Atom, Interner};
@@ -19,7 +19,8 @@ use bun_sema_driver::host::to_native;
 use crate::diagnostics::LoadMessages;
 use crate::load::is_in_node_modules;
 use crate::load::react_compiler::module_items::{POSITION, finish_file, put_around_body};
-use crate::load::source_provider::{ComponentFile, ModuleName, SourceProvider};
+use crate::load::react_compiler::warn_of_refused_parse;
+use crate::load::source_provider::{ComponentFile, Failed, ModuleName, SourceProvider};
 use crate::load::sources::{ParsedSource, SourceKind};
 
 #[cfg(test)]
@@ -438,7 +439,9 @@ fn ask_parser(
     provider: &dyn SourceProvider,
     request: &EarlyTransformRequest<'_, '_>,
     source: &ParsedSource,
-) -> Vec<ExpandedImportMetaGlob> {
+    expanded: &mut Vec<ExpandedImportMetaGlob>,
+    log: &mut Log,
+) -> Result<(), Failed> {
     let module = match &source.plugin_module {
         Some(module) => ModuleName {
             namespace: &module.namespace,
@@ -449,14 +452,15 @@ fn ask_parser(
             path: to_native(request.path),
         },
     };
-    provider.expand_globs(&ComponentFile {
+    let file = ComponentFile {
         module,
         contents: &request.hir.text,
         loader: source.loader,
         mode: ReactCompilerMode::Disabled,
         settings: request.settings,
         is_entry_point: request.import_meta_main != Some(false),
-    })
+    };
+    provider.expand_globs(&file, expanded, log)
 }
 
 pub(crate) fn expand_calls<'s>(
@@ -476,7 +480,12 @@ pub(crate) fn expand_calls<'s>(
     if calls.is_empty() {
         return TreeChange::Unchanged;
     }
-    let expanded = ask_parser(provider, request, source);
+    let (mut expanded, mut log) = (Vec::new(), Log::init());
+    let parsed = ask_parser(provider, request, source, &mut expanded, &mut log);
+    if parsed.is_err() && expanded.is_empty() {
+        let left_undone = "import.meta.glob() is not expanded in this file";
+        warn_of_refused_parse(messages, request, &log, left_undone);
+    }
     let find_expanded = |call: &WrittenCall| {
         let mut expanded = expanded.iter();
         expanded.find(|it| u32::try_from(it.start) == Ok(call.start))

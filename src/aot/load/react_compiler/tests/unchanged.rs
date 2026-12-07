@@ -6,8 +6,8 @@ use bun_sema::resolve::TreeChange;
 use bun_sema_parser::{CompileParseOptions, parse_for_compile};
 
 use super::{
-    COMPILER_RUNTIME, HELLO, MAIN_PATH, RULE, Tree, UNTYPED_HELLO, with_compiled_tree,
-    with_project, with_tree, with_workbench,
+    COMPILER_RUNTIME, HELLO, MAIN_PATH, REFUSAL, RULE, RefusesEveryFile, Tree, UNTYPED_HELLO,
+    with_compiled_tree, with_project, with_tree, with_workbench,
 };
 use crate::compile::testing::default_settings;
 use crate::diagnostics::{Diagnostics, LoadMessages};
@@ -359,5 +359,43 @@ fn file_with_macro_is_left_as_written_without_the_bundler() {
 
         let (change, _) = bench.transform(ReactCompilerMode::Client);
         assert_eq!(change, TreeChange::Unchanged);
+    });
+}
+
+const SKIPPED: &str = "The React Compiler skips this file, because Bun's bundler rejects it: ";
+
+#[test]
+fn file_that_the_bundler_refuses_is_left_as_written_and_named() {
+    with_workbench(HELLO, |bench| {
+        let nodes = bench.tree.exprs.as_ptr();
+        let (change, source, said) =
+            bench.transform_with(&RefusesEveryFile, ReactCompilerMode::Client);
+        assert_eq!(change, TreeChange::Unchanged);
+        assert!(!source.has_compiled_components);
+        assert_eq!(bench.tree.exprs.as_ptr(), nodes);
+        assert_eq!(said, [[SKIPPED, REFUSAL].concat().into_bytes()]);
+    });
+}
+
+#[test]
+fn file_that_the_default_parser_refuses_after_it_compiled_a_function_is_named() {
+    let text = [HELLO, "const fixed = 1;\nfixed = 2;\n"].concat();
+    with_workbench(&text, |bench| {
+        assert!(bench.tree.syntax_errors().next().is_none());
+        let (change, _, said) = bench.transform_with(&WithoutServices, ReactCompilerMode::Client);
+        assert_eq!(change, TreeChange::Unchanged);
+        let reason = "Cannot assign to \"fixed\" because it is a constant";
+        assert_eq!(said, [[SKIPPED, reason].concat().into_bytes()]);
+    });
+}
+
+#[test]
+fn file_that_the_parser_of_the_build_refuses_too_is_not_named() {
+    let text = [HELLO, "export const broken = ;\n"].concat();
+    with_workbench(&text, |bench| {
+        assert!(bench.tree.syntax_errors().next().is_some());
+        let (change, _, said) = bench.transform_with(&RefusesEveryFile, ReactCompilerMode::Client);
+        assert_eq!(change, TreeChange::Unchanged);
+        assert_eq!(said, [] as [Vec<u8>; 0]);
     });
 }

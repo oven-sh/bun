@@ -4,7 +4,9 @@ use crate::options::Target;
 use crate::parse_task::Step;
 use crate::parse_task::parse_worker::run_with_source_code;
 use crate::{ParseTask, Worker};
-use bun_aot::load::source_provider::{ComponentFile, apply_jsx_settings};
+use bun_aot::load::source_provider::{
+    ComponentFile, Failed, apply_jsx_settings, finish_second_parse,
+};
 use bun_ast::{Index, Log};
 use bun_js_parser::{
     ExpandedImportMetaGlob, leave_import_meta_globs_as_written, record_import_meta_globs,
@@ -16,30 +18,29 @@ use bun_react_compiler::{Observer, observe};
 const SOURCE_INDEX: u32 = 2;
 const TARGET: Target = Target::Bun;
 
-/// Parses `file` through `ParseTask`, so the parser gets exactly the options a bundle gives it. Returns false if the
-/// file has an error, such as a macro call.
+/// Parses `file` through `ParseTask`, so the parser gets exactly the options a bundle gives it. `Err`: the file has an
+/// error, such as a macro call, and `log` holds it.
 pub(crate) fn compile_components(
     context: &BuildContext,
     file: &ComponentFile<'_>,
     observer: &mut dyn Observer,
     log: &mut Log,
-) -> bool {
+) -> Result<(), Failed> {
     // An expanded `import.meta.glob()` refers to imports that exist only in the parser's tree.
     leave_import_meta_globs_as_written(|| observe(observer, || parse(context, file, log)))
 }
 
-/// Every call of `import.meta.glob()` in `file` as a bundle expands it.
+/// Every call of `import.meta.glob()` in `file` as a bundle expands it. `Err`: as for `compile_components`.
 pub(crate) fn expand_globs(
     context: &BuildContext,
     file: &ComponentFile<'_>,
+    expanded: &mut Vec<ExpandedImportMetaGlob>,
     log: &mut Log,
-) -> Vec<ExpandedImportMetaGlob> {
-    let mut expanded = Vec::new();
-    record_import_meta_globs(&mut expanded, || parse(context, file, log));
-    expanded
+) -> Result<(), Failed> {
+    record_import_meta_globs(expanded, || parse(context, file, log))
 }
 
-fn parse(context: &BuildContext, file: &ComponentFile<'_>, log: &mut Log) -> bool {
+fn parse(context: &BuildContext, file: &ComponentFile<'_>, log: &mut Log) -> Result<(), Failed> {
     let mut worker = Worker::get(context.bundle());
     with_ast_scope(|arena| {
         // SAFETY: `parsed` holds the AST that borrows `arena` and `file.contents`, and drops inside this closure.
@@ -54,8 +55,23 @@ fn parse(context: &BuildContext, file: &ComponentFile<'_>, log: &mut Log) -> boo
         set_main_inlining(&mut worker, false);
         let mut task = create_task(context, file);
         let mut step = Step::Pending;
-        let parsed = run_with_source_code(&mut task, &mut worker, &mut step, log, arena, contents);
-        parsed.is_ok_and(|success| !success.log.has_errors())
+        let mut said = Log::init();
+        let parsed = run_with_source_code(
+            &mut task,
+            &mut worker,
+            &mut step,
+            &mut said,
+            arena,
+            contents,
+        );
+        let failure = match parsed {
+            Ok(success) => {
+                success.log.append_to(&said);
+                None
+            }
+            Err(error) => Some(error.name()),
+        };
+        finish_second_parse(file, failure, &said, log)
     })
 }
 

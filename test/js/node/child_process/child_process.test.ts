@@ -2518,16 +2518,21 @@ console.log(short);`;
     expect({ stdout, exitCode }).toEqual({ stdout: "0\n", exitCode: 0 });
   });
 
-  // More than two reads of 256 KiB have to be queued at the exit, so the socket needs a larger buffer than the default.
-  const maxSendBuffer = isLinux ? Number(fs.readFileSync("/proc/sys/net/core/wmem_max", "utf8")) : 0;
-  it.skipIf(maxSendBuffer < 1024 * 1024)("has all that a socket with a large buffer held read at 'exit'", async () => {
-    using dir = tempDir("stdio-large-buffer", {
+  // Linux ends a read after a message that carries a descriptor, so that two chunks leave a part of what one socket buffer holds.
+  it.skipIf(!isLinux)("has more than two chunks of queued output read at 'exit'", async () => {
+    using dir = tempDir("stdio-queued-at-exit", {
       "child.cjs": `const { dlopen, ptr } = require("bun:ffi");
-const { setsockopt } = dlopen(${JSON.stringify(libcPathForDlopen())}, {
+const { setsockopt, sendmsg } = dlopen(${JSON.stringify(libcPathForDlopen())}, {
   setsockopt: { args: ["int", "int", "int", "ptr", "u32"], returns: "int" },
+  sendmsg: { args: ["int", "ptr", "int"], returns: "i64_fast" },
 }).symbols;
-if (setsockopt(2, 1, 7, ptr(new Int32Array([4 << 20])), 4) !== 0) throw new Error("setsockopt failed");
-for (let b = Buffer.alloc(800_000, "x"); b.length; ) b = b.subarray(require("fs").writeSync(2, b));
+// SO_SNDBUF, which the kernel doubles.
+if (setsockopt(2, 1, 7, ptr(new Int32Array([1 << 20])), 4) !== 0) throw new Error("setsockopt failed");
+const data = Buffer.alloc(32768, "x");
+const iov = new BigUint64Array([BigInt(ptr(data)), BigInt(data.length)]);
+const rights = new BigUint64Array([20n, 1n | (1n << 32n), 2n]);
+const message = new BigUint64Array([0n, 0n, BigInt(ptr(iov)), 1n, BigInt(ptr(rights)), 24n, 0n]);
+for (let i = 0; i < 10; i++) if (Number(sendmsg(2, ptr(message), 0)) !== data.length) throw new Error("sendmsg failed");
 `,
       "parent.cjs": `const { spawn } = require("child_process");
 require("stream").setDefaultHighWaterMark(false, 1024 * 1024);
@@ -2553,7 +2558,7 @@ child.stderr.once("resume", () => {
       stdio: ["ignore", "pipe", "inherit"],
     });
     const [stdout, exitCode] = await Promise.all([parent.stdout.text(), parent.exited]);
-    expect({ stdout, exitCode }).toEqual({ stdout: "800000\n", exitCode: 0 });
+    expect({ stdout, exitCode }).toEqual({ stdout: "327680\n", exitCode: 0 });
   });
 
   it("runs afterEach() before a timer when the last of a child's output ends the test", async () => {

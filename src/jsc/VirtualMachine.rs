@@ -6225,12 +6225,10 @@ impl VirtualMachine {
         let max_line_number_pad = count_digits(max_line + 1);
 
         let mut source_lines = exception.stack.source_line_iterator();
-        let mut last_pad: u64 = 0;
         while let Some(source) = source_lines.until_last() {
             let display_line = source.line + 1;
             let int_size = count_digits(display_line);
             let pad = max_line_number_pad.saturating_sub(int_size);
-            last_pad = pad;
             writer.splat_byte_all(b' ', pad as usize)?;
 
             let trimmed = source.trimmed_text();
@@ -6259,7 +6257,6 @@ impl VirtualMachine {
             }
             drop(source.text);
         }
-        let _ = last_pad;
 
         let name = &exception.name;
         let message = &exception.message;

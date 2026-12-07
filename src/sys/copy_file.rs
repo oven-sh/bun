@@ -142,7 +142,6 @@ pub fn copy_file_with_state(
 
         // Try copy_file_range first as that works at the FS level and is the
         // most efficient method (if available).
-        let mut offset: u64 = 0;
         'cfr_loop: loop {
             // The kernel checks the u64 value `offset+count` for overflow, use
             // a 32 bit value so that the syscall won't return EINVAL except for
@@ -158,9 +157,7 @@ pub fn copy_file_with_state(
             if amt == 0 {
                 break 'cfr_loop;
             }
-            offset += amt as u64;
         }
-        let _ = offset;
         return Ok(());
     }
 

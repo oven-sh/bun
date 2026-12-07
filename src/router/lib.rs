@@ -191,13 +191,11 @@ impl Routes {
     ) -> Option<Match<'p>> {
         // Trim trailing slash
         let mut path = url_path.path;
-        let mut redirect = false;
 
         // Normalize trailing slash
         // "/foo/bar/index/" => "/foo/bar/index"
         if !path.is_empty() && path[path.len() - 1] == b'/' {
             path = &path[0..path.len() - 1];
-            redirect = true;
         }
 
         // Normal case: "/foo/bar/index" => "/foo/bar"
@@ -205,25 +203,20 @@ impl Routes {
         // Extremely pathological: "/index/index/index/index/index/index/index" => "index"
         while path.ends_with(b"/index") {
             path = &path[0..path.len() - b"/index".len()];
-            redirect = true;
         }
 
         if path == b"index" {
             path = b"";
-            redirect = true;
         }
 
         // one final time, trim trailing slash
         while !path.is_empty() && path[path.len() - 1] == b'/' {
             path = &path[0..path.len() - 1];
-            redirect = true;
         }
 
         if path == b"." {
             path = b"";
-            redirect = false;
         }
-        let _ = redirect;
 
         if path.is_empty() {
             if let Some(index) = &self.index {

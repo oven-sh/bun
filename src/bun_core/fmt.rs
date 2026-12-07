@@ -1357,7 +1357,6 @@ impl Display for FormatValidIdentifier<'_> {
         let mut iterator = strings::CodepointIterator::init(self.name);
         let mut cursor = strings::Cursor::default();
 
-        let mut has_needed_gap = false;
         let mut needs_gap;
         let mut start_i: usize = 0;
 
@@ -1396,7 +1395,6 @@ impl Display for FormatValidIdentifier<'_> {
                     if needs_gap {
                         f.write_str("_")?;
                         needs_gap = false;
-                        has_needed_gap = true;
                     }
                     let i = cursor.i as usize;
                     write_bytes(f, &slice[i..i + cursor.width as usize])?;
@@ -1409,10 +1407,8 @@ impl Display for FormatValidIdentifier<'_> {
             // If it ends with an emoji
             if needs_gap {
                 f.write_str("_")?;
-                has_needed_gap = true;
             }
 
-            let _ = has_needed_gap;
             return Ok(());
         }
 

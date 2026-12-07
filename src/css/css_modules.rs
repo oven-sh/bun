@@ -29,12 +29,10 @@ impl<'a> CssModule<'a> {
         let hashes = 'hashes: {
             let mut hashes = BumpVec::with_capacity_in(sources.len(), bump);
             for path in sources.iter() {
-                let mut alloced = false;
                 let source: &[u8] = 'source: {
                     // Make paths relative to project root so hashes are stable
                     if let Some(root) = project_root {
                         if bun_paths::is_absolute(root) {
-                            alloced = true;
                             let relative = bun_paths::Path::relative(root, path.as_ref());
                             break 'source bump.alloc_slice_copy(&relative);
                         }
@@ -42,7 +40,6 @@ impl<'a> CssModule<'a> {
                     break 'source path.as_ref();
                 };
                 // `source` is arena-allocated, bulk-freed on bump.reset()
-                let _ = alloced;
                 hashes.push(hash(
                     bump,
                     format_args!("{}", bstr::BStr::new(source)),

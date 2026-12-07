@@ -41,10 +41,10 @@ use crate::resolve::{
     ModuleKind, Options, PackageId, ParseOptions, ProjectResolvers, ResolvedModule, Resolver,
     ScriptKind, ScriptTarget, Tracer, ancestors, contains_path, displayed_path,
     file_extension_is_one_of, file_path, format_by_extension, get_base_file_name,
-    get_lib_file_name, has_ts_implementation_extension, inside, is_javascript, is_javascript_file,
-    is_relative, is_same_path, join, parent_directory, path_is_relative, remove_file_extension,
-    run_with_current_helpers, supported_extensions, to_file_name_lower_case, to_path, to_path_in,
-    typescript_path,
+    get_lib_file_name, has_trailing_directory_separator, has_ts_implementation_extension, inside,
+    is_javascript, is_javascript_file, is_relative, is_same_path, join, parent_directory,
+    path_is_relative, remove_file_extension, run_with_current_helpers, supported_extensions,
+    to_file_name_lower_case, to_path, to_path_in, typescript_path,
 };
 use crate::session::{
     Arena, ArenaBox, ArenaHashMap, ArenaHashSet, ArenaVec, Session, map_in, set_in, transfer_arena,
@@ -4021,6 +4021,7 @@ fn unsupported_extension_of_lib(host: &dyn Host, options: &Options, path: &[u8])
 
 /// `HasExtension`
 fn has_extension(path: &[u8]) -> bool {
+    let path = path.strip_suffix(b"/").unwrap_or(path);
     for &byte in path.iter().rev() {
         match byte {
             b'.' => return true,
@@ -4078,9 +4079,13 @@ fn reference_problem(options: &Options, code: u32, path: &[u8]) -> Problem {
 }
 
 /// `resolveTripleslashPathReference`: the path that the `/// <reference path>` with the value
-/// `reference_text` in the file at `from` refers to.
-fn referenced_path(reference_text: &[u8], from: &[u8]) -> Vec<u8> {
-    join(parent_directory(from), reference_text)
+/// `reference_text` in the file at `from` refers to. `NormalizePath` keeps a separator at the end.
+pub(crate) fn referenced_path(reference_text: &[u8], from: &[u8]) -> Vec<u8> {
+    let mut path = join(parent_directory(from), reference_text);
+    if has_trailing_directory_separator(reference_text) && !path.ends_with(b"/") {
+        path.push(b'/');
+    }
+    path
 }
 
 /// `getSourceFileFromReference`: the file that a `/// <reference path>` in `from` resolves to,

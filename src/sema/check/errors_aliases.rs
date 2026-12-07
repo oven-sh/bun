@@ -18,11 +18,11 @@ use super::explain::NOWHERE;
 use super::sink::{NO_DIRECTIVE, held};
 use super::*;
 use crate::bind::{ClassOwner, Decl, Parent, PatParent, SymbolId};
-use crate::program::{TypeOnlyDeclaration, source_file_may_be_emitted};
+use crate::program::{TypeOnlyDeclaration, referenced_path, source_file_may_be_emitted};
 use crate::resolve::{
     ModuleKind, Options, ScriptTarget, file_extension_is, get_relative_path_from_directory,
-    has_ts_implementation_extension, is_declaration_file_name, join, parent_directory,
-    path_is_relative, try_extract_ts_extension,
+    has_ts_implementation_extension, is_declaration_file_name, parent_directory, path_is_relative,
+    try_extract_ts_extension,
 };
 use crate::util::SharedSort;
 use crate::verify::relative_from_file;
@@ -136,7 +136,7 @@ impl Checker<'_, '_> {
         let path = files.module(file).file_name();
         for &(kind, value, start, _) in &self.hir(file).references {
             if kind == ReferenceKind::Path
-                && join(parent_directory(path), self.atoms().bytes(value)) == path
+                && referenced_path(self.atoms().bytes(value), path) == path
             {
                 let end = start + self.atoms().bytes(value).len() as u32;
                 self.error_at((file, start, end), 1006, &[]);

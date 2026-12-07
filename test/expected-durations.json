@@ -52933,6 +52933,10 @@
     "default": 500,
     "asan": 2000
   },
+  "cli/check/reference-paths-that-end-in-a-slash.test.ts": {
+    "default": 900,
+    "asan": 4500
+  },
   "cli/check/references-beside-the-flow-depth-limit.test.ts": {
     "default": 6300,
     "asan": 280,

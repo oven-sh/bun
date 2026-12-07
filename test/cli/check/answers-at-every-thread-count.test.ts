@@ -54,6 +54,12 @@ const tags = Array.from({ length: 1500 }, (_, i) => {
 // A file that begins with them is checked after the files that come later.
 const statements = Array.from({ length: 400 }, (_, i) => `[${i}].map(a => [a].map(b => ({ a, b })));`).join(" ");
 
+// While `store` is resolved, `this.name` in a getter is a function. Later it's what the getter returns.
+const store = `type Getters = Record<string, ((state: object) => any) | (() => any)>;
+type Results<G> = { readonly [K in keyof G]: G[K] extends (...a: any[]) => infer R ? R : object };
+export declare function store<G extends Getters>(o: { getters?: G & ThisType<Results<G>> & Getters }): () => Results<G>;
+`;
+
 const programs: Record<string, { files: Record<string, string>; options?: object; errors: string[] }> = {
   "a circular constraint before an enum that reads its own member": {
     files: {
@@ -834,6 +840,22 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "a.ts(1,18): error TS1206: Decorators are not valid here.",
       "b.ts(1,23): error TS2322: Type 'string' is not assignable to type 'number'.",
     ],
+  },
+  "a getter that reads a property of what another one returns": {
+    files: {
+      "a.ts": `import { store } from "./store";\n${statements}\nexport const users = store({ getters: {\n  first() { return this.second.id; },\n  second() { return { id: 1 }; },\n} });\n`,
+      "b.ts": 'import { users } from "./a";\nexport const second = users().second;\n',
+      "store.ts": store,
+    },
+    errors: ["a.ts(4,32): error TS2339: Property 'id' does not exist on type '() => { id: number; }'."],
+  },
+  "a getter that spreads what another one returns": {
+    files: {
+      "a.ts": `import { store } from "./store";\n${statements}\nexport const users = store({ getters: {\n  first() { return { id: 1, ok: true, ...this.second }; },\n  second() { return { id: 1, ok: true }; },\n} });\n`,
+      "b.ts": 'import { users } from "./a";\nexport const id: string = users().second.id;\n',
+      "store.ts": store,
+    },
+    errors: ["b.ts(2,14): error TS2322: Type 'number' is not assignable to type 'string'."],
   },
 };
 

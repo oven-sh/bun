@@ -9419,7 +9419,29 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         };
-        self.property_of_members(apparent, members?, name, skips)
+        let found = self.property_of_members(apparent, members?, name, skips);
+        // `getNamedMembers` resolves the aliases that a module exports once `resolved.members` has the exports.
+        if found.is_none()
+            && let TypeData::Anon {
+                origin: Origin::Module(module),
+                ..
+            } = *self.data(apparent)
+            && self.is_in_flight(Query::Shape(apparent))
+            && let Some(export) = self.files().export(module, name)
+            && self.symbol_is_value(export)
+        {
+            let mut shape = Shape::new_in(self.arena);
+            shape.props.push(Prop {
+                name,
+                flags: self.export_flags(export),
+                source: PropSource::Symbol(export),
+                mapper: MapperId::IDENTITY,
+                name_type: TypeId::UNRESOLVED,
+            });
+            let resolved = self.provisional_shape(shape).resolved;
+            return (resolved.prop(name)).map(|prop| (prop, MapperId::IDENTITY));
+        }
+        found
     }
 
     #[inline]

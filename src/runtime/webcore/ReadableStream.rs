@@ -1105,17 +1105,15 @@ impl<C: SourceContext> NewSource<C> {
     #[cold]
     fn settle_last(&self, pending: &streams::Pending, mut result: streams::Result<'_>) {
         // A cancel settles the pull and leaves the stream to whoever cancelled.
-        if pending.is_pending() && !self.cancelled.get() {
-            let global_this = &*self.global_this();
-            let error = match &mut result {
-                streams::Result::Err(err) => {
-                    err.pin_js(global_this);
-                    Some(&*err)
-                }
-                _ => None,
-            };
+        if pending.is_pending()
+            && !self.cancelled.get()
+            && let Some(this_jsvalue) = self.this_jsvalue.try_get()
+        {
             // The stream ends first: `run` can drain microtasks, whose reactions must find it in its final state.
-            self.end_locked_stream(error);
+            self.finish(this_jsvalue, |global| match &mut result {
+                streams::Result::Err(err) => Some(err.pin_js(global)),
+                _ => None,
+            });
         }
         pending.run(result);
     }

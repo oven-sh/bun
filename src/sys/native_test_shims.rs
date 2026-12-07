@@ -40,9 +40,8 @@ unsafe extern "C" fn highway_memmem(
         )
     };
     (0..len)
-        .map(|start| &haystack[start..])
-        .find(|it| it.starts_with(needle))
-        .map_or(core::ptr::null(), |it| it.as_ptr())
+        .find(|&start| haystack[start..].starts_with(needle))
+        .map_or(core::ptr::null(), |start| haystack[start..].as_ptr())
 }
 
 #[unsafe(no_mangle)]

@@ -3091,7 +3091,7 @@ describe("Bun.serve HTTP/3 stop()", () => {
 
   // 1 MB takes several round trips of acknowledgements. It overflows the one UDP socket of fetch(), so it does not run
   // beside the next tests, whose servers are gone before they can send again what was dropped.
-  test("delivers a response in flight before the process exits", async () => {
+  test.serial("delivers a response in flight before the process exits", async () => {
     const expected = Buffer.alloc(1024 * 1024, "abcdefghijklmnop");
     await using proc = Bun.spawn({
       cmd: [

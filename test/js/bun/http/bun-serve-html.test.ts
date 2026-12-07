@@ -522,11 +522,12 @@ plugins = []`,
       "bunfig.toml": `[serve.static]
 plugins = ["./plugin.js"]`,
       "plugin.js": `
+import { appendFileSync } from "node:fs";
 export default {
   name: "test-plugin",
   setup(build) {
+    appendFileSync(import.meta.dir + "/setups.txt", "setup;");
     // Add a small delay to simulate plugin initialization
-    require("fs").appendFileSync(import.meta.dir + "/setups.txt", "setup;");
     return new Promise(resolve => setTimeout(resolve, 1000));
   }
 }`,
@@ -609,9 +610,6 @@ async function waitForServer(
     cwd: dir,
     stdio: ["inherit", "inherit", "inherit"],
     ipc(message, subprocess) {
-      subprocess.send({
-        files: entryPoints,
-      });
       defer.resolve({
         subprocess,
         port: message.port,
@@ -619,6 +617,7 @@ async function waitForServer(
       });
     },
   });
+  process.send({ files: entryPoints });
   return defer.promise;
 }
 

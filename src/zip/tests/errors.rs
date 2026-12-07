@@ -17,6 +17,9 @@ fn kinds_and_sentences() {
         (Problem::SharedPath, Kind::InvalidArchive),
         (Problem::UnknownMethod(12), Kind::UnsupportedFeature),
         (Problem::CutSize, Kind::UnsupportedFeature),
+        (Problem::MissingPassword, Kind::MissingPassword),
+        (Problem::WrongPassword, Kind::InvalidPassword),
+        (Problem::OtherEncoding, Kind::InvalidEncodedData),
         (Problem::WrongCrc32, Kind::CorruptEntry),
     ];
     for (problem, kind) in starts_with_entry {

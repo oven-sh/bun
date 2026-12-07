@@ -1616,6 +1616,10 @@ impl Checker<'_, '_> {
             || files
                 .resolve_name(file, scope, name, SymFlags::all())
                 .is_some()
+            // `checkAndReportErrorForInvalidInitializer`
+            || files
+                .resolve(file, scope, name, SymFlags::VALUE, true)
+                .is_err()
         {
             return;
         }

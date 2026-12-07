@@ -16,7 +16,7 @@ const compilerOptions = {
 const misplaced = "error TS1232: An import declaration can only be used at the top level of a namespace or module.";
 
 // The errors are those of TypeScript 7.0.2.
-test.concurrent.each<[string, string, string[]]>([
+test.concurrent.each<[string, string, string[], string?]>([
   [
     "a name that only lacks its class, in a static block",
     `class C {
@@ -694,10 +694,29 @@ function f() {
       "main.ts(9,16): error TS2503: Cannot find namespace 'b'.",
     ],
   ],
-])("%s", async (_, text, errors) => {
+  [
+    "a name in an initializer that the constructor declares",
+    `export {};
+class C {
+  p = v;
+  constructor() {
+    function v() {}
+  }
+}
+{
+  import a = b.c;
+}
+`,
+    [
+      "main.ts(3,7): error TS2301: Initializer of instance member variable 'p' cannot reference identifier 'v' declared in the constructor.",
+      `main.ts(9,3): ${misplaced}`,
+    ],
+    "es2021",
+  ],
+])("%s", async (_, text, errors, target = compilerOptions.target) => {
   using dir = tempDir("check-misplaced-import-aliases", {
     "main.ts": text,
-    "tsconfig.json": JSON.stringify({ compilerOptions }),
+    "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, target } }),
   });
   const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
     ...bunEnv,

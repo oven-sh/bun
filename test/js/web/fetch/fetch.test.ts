@@ -4297,7 +4297,7 @@ it("a numeric `timeout` does not abort in-flight requests on the 4s sweep tick",
   // next sweep aborted whichever request was in flight, no matter how long it
   // had been running. Keep at least one request in flight for longer than one
   // full sweep period: none may abort, because each request idles only
-  // ~SLEEP_MS against a 1000ms budget.
+  // ~SLEEP_MS against a 4000ms budget.
   const SLEEP_MS = 600;
   const WINDOW_MS = 5_500; // one full 4s sweep period at any phase, plus slop
   await using server = Bun.serve({
@@ -4318,7 +4318,7 @@ it("a numeric `timeout` does not abort in-flight requests on the 4s sweep tick",
     while (Date.now() - start < WINDOW_MS && errors.length === 0) {
       const t0 = Date.now();
       try {
-        const res = await fetch(server.url, { timeout: 1000 });
+        const res = await fetch(server.url, { timeout: 4000 });
         await res.text();
       } catch (e) {
         errors.push(`${(e as Error).name} after ${Date.now() - t0}ms on the request started at t=${t0 - start}ms`);

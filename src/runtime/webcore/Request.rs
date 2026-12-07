@@ -173,17 +173,6 @@ impl Request {
         unsafe { &mut (*self.body.as_ptr()).value }
     }
 
-    /// R-2: short-hand for `unsafe { self.headers.get_mut() }`. The
-    /// single-JS-thread invariant (see `JsCell` docs) means no other
-    /// `&mut Option<HeadersRef>` is live for the duration of the borrow.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    fn headers_mut(&self) -> &mut Option<HeadersRef> {
-        // SAFETY: single-JS-thread; callers below keep the borrow short and do
-        // not re-enter a path that touches `self.headers`.
-        unsafe { self.headers.get_mut() }
-    }
-
     // Returns if the request has headers already cached/set.
     pub(crate) fn has_fetch_headers(&self) -> bool {
         self.headers.get().is_some()
@@ -214,24 +203,25 @@ impl Request {
             )));
         } else {
             // we don't have a request context, so we need to create an empty headers object
-            let headers = self.headers_mut().insert(HeadersRef::create_empty());
+            let mut headers = HeadersRef::create_empty();
             let body = self.body_value();
-            body.put_content_type_default(headers, global_this)?;
+            let mut result = body.put_content_type_default(&mut headers, global_this);
             // Only this header list takes the type of a Blob whose unread stream() is the body.
-            if let BodyValue::Locked(locked) = body
+            if result.is_ok()
+                && let BodyValue::Locked(locked) = body
                 && let Some(readable) = locked.readable.get()
-                && let crate::webcore::readable_stream::Source::Blob(loader) = readable.ptr
+                && let crate::webcore::readable_stream::Source::Blob(loader) =
+                    readable.source().get()
+                && !loader.content_type.get().is_empty()
             {
-                // SAFETY: `locked.readable` holds the stream, which keeps its `ByteBlobLoader` alive.
-                let content_type = unsafe { (*loader).content_type.get() };
-                if !content_type.is_empty() {
-                    headers.put_default(
-                        HTTPHeaderName::ContentType,
-                        &StringView::ascii(content_type.as_slice()),
-                        global_this,
-                    )?;
-                }
+                result = headers.put_default(
+                    HTTPHeaderName::ContentType,
+                    &StringView::ascii(loader.content_type.get().as_slice()),
+                    global_this,
+                );
             }
+            self.headers.set(Some(headers));
+            result?;
         }
 
         Ok(self.headers.get().as_deref().unwrap())
@@ -562,8 +552,8 @@ impl Request {
                             .print_as::<_, ENABLE_ANSI_COLORS>(
                                 bun_jsc::FormatTag::Object,
                                 writer,
-                                stream.value,
-                                stream.value.js_type(),
+                                stream.value(),
+                                stream.value().js_type(),
                             )
                             .map_err(js_err)?;
                     }

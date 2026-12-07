@@ -67,7 +67,7 @@ unsafe extern "C" {
 /// module, `<path the bytecode is keyed on> <digest> <code blocks>` (`- -` where the bytecode does not decode for the
 /// module). Two builds of the same sources have equal digests however their bytecode is laid out.
 #[inline(never)]
-fn write_digests(vm: &VirtualMachine, graph: &'static dyn bun_resolver::StandaloneModuleGraph) {
+fn write_digests(vm: &VirtualMachine, graph: &'static bun_standalone_graph::Graph) {
     bun_removable_features::removable_definition!(Interpreter, write_digests);
     let Some(path) = bun_core::env_var::BUN_BYTECODE_DIGEST_OUT.get_not_empty() else {
         return;
@@ -132,12 +132,9 @@ fn output_path() -> Option<&'static [u8]> {
 }
 
 /// For every VM, once its `DecoderStringTable` (if the executable has one) is installed.
-pub(crate) fn init_vm(
-    vm: &VirtualMachine,
-    graph: &'static dyn bun_resolver::StandaloneModuleGraph,
-) {
+pub(crate) fn init_vm(vm: &VirtualMachine, graph: &'static bun_standalone_graph::Graph) {
     // `bytecodeOrderStats()` of `bun:jsc`: this VM counts the function bodies it decodes by the payload's regions.
-    if let Some((payload, region_ends)) = graph.linked_bytecode_payload() {
+    if let Some((payload, region_ends)) = &graph.linked_bytecode_payload {
         // SAFETY: `jsc_vm` is this thread's live VM; the payload is a live section of the executable.
         unsafe {
             Bun__BytecodeOrder__setLinkedPayload(
@@ -163,13 +160,13 @@ fn enable_if_requested(vm: &VirtualMachine) {
 /// Once: a process that outlives the signal it sent itself has written its order file when it really exits.
 pub(crate) fn write_at_exit(
     vm: &VirtualMachine,
-    graph: Option<&'static dyn bun_resolver::StandaloneModuleGraph>,
+    graph: Option<&'static bun_standalone_graph::Graph>,
 ) {
     static WRITTEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     let Some(graph) = graph else {
         return;
     };
-    if graph.compiled_program().is_some() {
+    if graph.compiled_program.is_some() {
         crate::compiled_program::finish_order_recording();
         return;
     }
@@ -184,7 +181,7 @@ pub(crate) fn write_at_exit(
 /// What every VM of the process recorded, as an order file names it: JavaScriptCore knows the code it saw run by where
 /// it starts in which of the executable's bytecode, and the names come from parsing the text all of it was compiled from.
 #[inline(never)]
-fn write_order_file(graph: &'static dyn bun_resolver::StandaloneModuleGraph) {
+fn write_order_file(graph: &'static bun_standalone_graph::Graph) {
     bun_removable_features::removable_definition!(Interpreter, write_order_file);
     let Some(path) = output_path() else {
         return;

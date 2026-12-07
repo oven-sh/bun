@@ -1,22 +1,25 @@
 /**
  * `scripts/build.ts` config flags: every `PartialConfig` field is a `--flag`, parsed by the kind the field's type
- * gives it. Driven through the script itself; each case ends in argument parsing, before anything is configured.
+ * gives it. Driven through the script itself; no case builds anything.
  */
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isDebug, tempDir } from "harness";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 
 const buildScript = join(import.meta.dirname, "..", "..", "scripts", "build.ts");
+// A debug build takes seconds to glob the sources.
+const runtime = (isDebug && Bun.which("bun")) || bunExe();
 
-async function build(...args: string[]): Promise<{ stderr: string; exitCode: number }> {
+async function build(...args: string[]): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), buildScript, ...args],
+    cmd: [runtime, buildScript, ...args],
     env: bunEnv,
-    stdout: "ignore",
+    stdout: "pipe",
     stderr: "pipe",
   });
-  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  return { stderr, exitCode };
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
 }
 
 test.concurrent.each(["abc", "", "-1", "0x1c", "1e1", "2.5"])(
@@ -48,5 +51,36 @@ test.concurrent("every spelling of a field is accepted", async () => {
     "--help",
   );
   expect(stderr).toStartWith("Usage: bun scripts/build.ts");
+  expect(exitCode).toBe(0);
+});
+
+// mode=codegen has no binary to run: it would refuse what is left for one.
+test.concurrent.each(["-n", "-nv", "-vn", "-nj4", "-vk0"])("%s is the build's", async flag => {
+  const { stderr, exitCode } = await build("--mode=codegen", flag, "--help");
+  expect(stderr).toStartWith("Usage: bun scripts/build.ts");
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent.each(["-", "-e", "-nope"])("%s is the binary's", async flag => {
+  const { stderr, exitCode } = await build("--mode=codegen", flag, "--help");
+  expect(stderr).toContain("mode=codegen builds no binary to run");
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent("-t refuses a tool it does not have", async () => {
+  const { stderr, exitCode } = await build("--mode=codegen", "-t", "browse");
+  expect(stderr).toStartWith("error: Unknown tool: -t browse");
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent.skipIf(!Bun.which("perl")).each([
+  [["-t", "targets"], "codegen: phony\n"],
+  [["-n"], "] gen ErrorCode+*.h\n"],
+])("%p answers while a build has the directory, and writes nothing", async (question, answer) => {
+  using dir = tempDir("build-cli", { ".build-lock/1": String(process.pid) });
+  const { stdout, stderr, exitCode } = await build("--mode=codegen", `--build-dir=${dir}`, ...question);
+  expect(stderr).not.toContain("waiting for");
+  expect(stdout).toContain(answer);
+  expect(readdirSync(String(dir), { recursive: true }).sort()).toEqual([".build-lock", join(".build-lock", "1")]);
   expect(exitCode).toBe(0);
 });

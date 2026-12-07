@@ -6,6 +6,7 @@ import http from "http";
 import net from "net";
 import { Duplex } from "stream";
 import tls from "tls";
+import { reservedPort } from "../../../_util/reserved-port";
 
 test("should be able to upgrade a paused socket and also have backpressure on it #15438", async () => {
   // enought to trigger backpressure
@@ -478,14 +479,9 @@ test("upgradeTLS() refuses a socket that is still connecting", async () => {
 
 test("connect({ socket }) from the 'connectionAttempt' event of a connect() that fails closes the wrapped socket", async () => {
   const server = tls.createServer(certs).on("tlsClientError", () => {});
-  const refuses = net.createServer();
   try {
-    await Promise.all([
-      once(server.listen(0, "127.0.0.1"), "listening"),
-      once(refuses.listen(0, "127.0.0.1"), "listening"),
-    ]);
-    const { port } = refuses.address() as net.AddressInfo;
-    await once(refuses.close(), "close");
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const port = await reservedPort();
 
     const socket = net.connect((server.address() as net.AddressInfo).port, "127.0.0.1");
     await once(socket, "connect");

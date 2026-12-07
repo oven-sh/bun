@@ -8,7 +8,6 @@ use crate::generated_bindgen::sink::{
     ArrayBufferSinkStartOptions, FileSinkStartOptions, NetworkSinkStartOptions,
     ReadableSinkControllerStartOptions, SinkChunk, SinkFd, js_ReadableSinkController as js,
 };
-use crate::webcore::SinkHandle;
 use crate::webcore::fetch::FetchRequestBodySink;
 use crate::webcore::file_sink::FileSink;
 use crate::webcore::s3::multipart::NetworkSink;
@@ -20,8 +19,8 @@ use bun_jsc::{
     ErrorCode, JSGlobalObject, JSValue, JsCell, JsClass, JsError, JsResult, JsThread,
     SysErrorJsc as _,
 };
-use bun_ptr::{AliasableBox, BackRef};
-use bun_removable_features::{removable_body, removable_body_behind_value};
+use bun_ptr::AliasableBox;
+use bun_removable_features::removable_body_behind_value;
 use bun_sys::{self as sys, Error as SysError};
 
 pub(crate) use crate::webcore::array_buffer_sink::ArrayBufferSink;
@@ -65,22 +64,22 @@ macro_rules! impl_js_sink_forwarders {
         fn memory_cost(&self) -> usize {
             Self::memory_cost(self)
         }
-        fn write_bytes(
-            this: &mut Self::Entered<'_>,
+        fn write_bytes<'a>(
+            this: &'a mut Self::Entered<'_>,
             data: &$crate::webcore::streams::Result<'_>,
-        ) -> $crate::webcore::streams::result::Writable {
+        ) -> $crate::webcore::streams::result::Writable<'a> {
             Self::write(this, data)
         }
-        fn write_utf16(
-            this: &mut Self::Entered<'_>,
+        fn write_utf16<'a>(
+            this: &'a mut Self::Entered<'_>,
             text: &[u16],
-        ) -> $crate::webcore::streams::result::Writable {
+        ) -> $crate::webcore::streams::result::Writable<'a> {
             Self::write_utf16(this, text)
         }
-        fn write_latin1(
-            this: &mut Self::Entered<'_>,
+        fn write_latin1<'a>(
+            this: &'a mut Self::Entered<'_>,
             data: &$crate::webcore::streams::Result<'_>,
-        ) -> $crate::webcore::streams::result::Writable {
+        ) -> $crate::webcore::streams::result::Writable<'a> {
             Self::write_latin1(this, data)
         }
         fn end(
@@ -118,15 +117,18 @@ pub(crate) trait JsSinkType: Sized + 'static {
     }
 
     fn memory_cost(&self) -> usize;
-    fn write_bytes(
-        this: &mut Self::Entered<'_>,
+    fn write_bytes<'a>(
+        this: &'a mut Self::Entered<'_>,
         data: &streams::Result<'_>,
-    ) -> streams::result::Writable;
-    fn write_utf16(this: &mut Self::Entered<'_>, text: &[u16]) -> streams::result::Writable;
-    fn write_latin1(
-        this: &mut Self::Entered<'_>,
+    ) -> streams::result::Writable<'a>;
+    fn write_utf16<'a>(
+        this: &'a mut Self::Entered<'_>,
+        text: &[u16],
+    ) -> streams::result::Writable<'a>;
+    fn write_latin1<'a>(
+        this: &'a mut Self::Entered<'_>,
         data: &streams::Result<'_>,
-    ) -> streams::result::Writable;
+    ) -> streams::result::Writable<'a>;
     fn end(this: &mut Self::Entered<'_>, err: Option<SysError>) -> sys::Result<()>;
     fn end_from_js(this: &mut Self::Entered<'_>, cx: &JsThread<'_>) -> sys::Result<JSValue>;
     fn flush_from_js(
@@ -139,7 +141,7 @@ pub(crate) trait JsSinkType: Sized + 'static {
         config: streams::Start,
         context: &bun_jsc::ScriptExecutionContext,
     ) -> sys::Result<()>;
-    fn pending_state_is_pending(&self) -> bool {
+    fn has_pending_write(&self) -> bool {
         false
     }
     fn protect_js_wrapper(&self, _global: &JSGlobalObject, _this_value: JSValue) {}
@@ -256,6 +258,16 @@ fn write_chunk<'a, T: JsSinkType>(
         SinkChunk::Other(value) => return Err(throw_invalid_chunk(cx.global(), value.to_js())),
     };
     Ok(written.to_js(&cx.js_thread()))
+}
+
+fn write_bytes_to_sink<T: JsSinkType>(
+    sink: NonNull<T>,
+    global: &JSGlobalObject,
+    bytes: &[u8],
+) -> JSValue {
+    // SAFETY: see the section comment.
+    let (_ref, mut sink) = unsafe { T::enter_with_ref(sink) };
+    T::write_bytes(&mut sink, &Temporary(bytes)).to_js(&global.js_thread_of_caller())
 }
 
 fn flush_sink<T: JsSinkType>(
@@ -408,7 +420,7 @@ impl<T: WrappedSink> JSSink<T> {
         let result =
             T::end_from_js(&mut sink, &cx.js_thread()).map_err(|error| error.throw(cx.global()));
         // The object stays attached and alive so that the pending write can resolve its promise.
-        if sink.pending_state_is_pending() {
+        if sink.has_pending_write() {
             sink.protect_js_wrapper(cx.global(), this_value.to_js());
         }
         result
@@ -540,26 +552,26 @@ pub(crate) enum AnyControlledSink {
 }
 
 impl AnyControlledSink {
-    /// # Safety
-    /// The sink is live for as long as the handle is used.
-    unsafe fn to_sink_handle(self) -> SinkHandle {
-        // SAFETY: caller contract.
-        unsafe {
-            match self {
-                Self::FileSink(sink) => SinkHandle::FileSink(BackRef::from_raw(sink.as_ptr())),
-                Self::RewriterPipe(sink) => {
-                    SinkHandle::HTMLRewriter(BackRef::from_raw(sink.as_ptr()))
-                }
-                Self::HTTPResponseSink(sink) => {
-                    SinkHandle::HttpResponse(BackRef::from_raw_mut(sink.as_ptr()))
-                }
-                Self::HTTPSResponseSink(sink) => {
-                    SinkHandle::HttpsResponse(BackRef::from_raw_mut(sink.as_ptr()))
-                }
-                Self::NetworkSink(sink) => SinkHandle::S3Upload(BackRef::from_raw(sink.as_ptr())),
-                Self::FetchRequestBodySink(sink) => {
-                    SinkHandle::FetchRequestBody(BackRef::from_raw_mut(sink.as_ptr()))
-                }
+    /// A `RewriterPipe` reads `bytes` while it runs script, without the copy that `write_bytes` makes.
+    fn write_in_place(self, global: &JSGlobalObject, bytes: &[u8]) -> JSValue {
+        match self {
+            Self::FileSink(sink) => write_bytes_to_sink(sink, global, bytes),
+            Self::RewriterPipe(sink) => removable_body_behind_value!(HtmlRewriter, {
+                // SAFETY: both callers get `self` from an attached controller, so the sink is live.
+                let written = unsafe { sink.as_ref() }.write(&Temporary(bytes));
+                written.to_js(&global.js_thread_of_caller())
+            }),
+            Self::HTTPResponseSink(sink) => {
+                removable_body_behind_value!(Serve, { write_bytes_to_sink(sink, global, bytes) })
+            }
+            Self::HTTPSResponseSink(sink) => {
+                removable_body_behind_value!(Serve, { write_bytes_to_sink(sink, global, bytes) })
+            }
+            Self::NetworkSink(sink) => {
+                removable_body_behind_value!(S3Client, { write_bytes_to_sink(sink, global, bytes) })
+            }
+            Self::FetchRequestBodySink(sink) => {
+                removable_body_behind_value!(Fetch, { write_bytes_to_sink(sink, global, bytes) })
             }
         }
     }
@@ -657,11 +669,13 @@ impl ReadableSinkController {
         (!self.is_detached.get()).then_some(self.sink)
     }
 
-    /// For a native transform, which writes to the sink without the controller's methods.
-    pub(crate) fn sink_handle(&self) -> SinkHandle {
-        // SAFETY: the sink is live for as long as the controller is attached.
-        self.sink()
-            .map_or(SinkHandle::None, |sink| unsafe { sink.to_sink_handle() })
+    /// For the output of a native transform, which script cannot reach. `None` once detached.
+    pub(crate) fn write_transformed(
+        &self,
+        global: &JSGlobalObject,
+        bytes: &[u8],
+    ) -> Option<JSValue> {
+        Some(self.sink()?.write_in_place(global, bytes))
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
@@ -942,14 +956,15 @@ impl ReadableSinkController {
         if bytes.is_empty() {
             return Ok(JSValue::js_number(0.0));
         }
-        // SAFETY: the controller is attached, so the sink is live.
-        let written = match unsafe { sink.to_sink_handle() } {
-            SinkHandle::HTMLRewriter(pipe) => {
-                removable_body!(HtmlRewriter, Abort, { pipe.write_copy(bytes) })
+        let global = cx.global();
+        Ok(match sink {
+            AnyControlledSink::RewriterPipe(sink) => {
+                removable_body_behind_value!(HtmlRewriter, {
+                    write_bytes_to_sink(sink, global, bytes)
+                })
             }
-            sink => sink.write(&Temporary(bytes)),
-        };
-        Ok(written.to_js(&cx.js_thread()))
+            sink => sink.write_in_place(global, bytes),
+        })
     }
 
     /// 2 and 6 must match `sinkPrototype(..)` in `Sink.bind.ts`.

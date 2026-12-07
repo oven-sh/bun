@@ -1,5 +1,5 @@
 import { describe, expect, it, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, tempDir, tls, tmpdirSync } from "harness";
+import { bunEnv, bunExe, isDebug, isLinux, isWindows, tempDir, tls, tmpdirSync } from "harness";
 import { once } from "node:events";
 import fs from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -836,6 +836,118 @@ test.concurrent.each([
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ lines: stdout.trim().split("\n").sort(), stderr }).toEqual({ lines, stderr: "" });
   expect(exitCode).toBe(0);
+});
+
+describe.skipIf(isWindows)("no file descriptor is left for the worker's event loop", () => {
+  const start = {
+    node: /* js */ `() => new Promise(resolve => {
+      const events = [];
+      new (require("node:worker_threads").Worker)("", { eval: true })
+        .on("online", () => events.push("online"))
+        .on("error", e => events.push(e.code + " " + e.message))
+        .on("exit", code => resolve([...events, code]));
+    })`,
+    web: /* js */ `() => new Promise(resolve => {
+      const events = [];
+      const worker = new Worker("data:text/javascript,");
+      worker.addEventListener("open", () => events.push("online"));
+      worker.addEventListener("error", e => events.push(e.message));
+      worker.addEventListener("close", e => resolve([...events, e.code]));
+    })`,
+  };
+  const failure = {
+    node: ["ERR_WORKER_INIT_FAILED Worker initialization failure: EMFILE", 0],
+    web: ["Error: Worker initialization failure: EMFILE", 1],
+  };
+
+  // epoll takes a second descriptor for its eventfd.
+  describe.each(isLinux ? [0, 1] : [0])("%d free", free => {
+    test.concurrent.each(["node", "web"] as const)("a %s worker gets 'error' and the next one starts", async kind => {
+      const fixture = /* js */ `
+        const fs = require("node:fs");
+        const start = ${start[kind]};
+        (async () => {
+          const before = await start();
+          const held = [];
+          for (;;) { try { held.push(fs.openSync("/dev/null", "r")); } catch { break; } }
+          for (const fd of held.splice(0, ${free})) fs.closeSync(fd);
+          const failed = await start();
+          let reopened = 0;
+          for (;;) { try { held.push(fs.openSync("/dev/null", "r")); reopened++; } catch { break; } }
+          for (const fd of held) fs.closeSync(fd);
+          console.log(JSON.stringify({ before, failed, reopened, after: await start() }));
+        })();
+      `;
+      await using proc = Bun.spawn({
+        cmd: ["/bin/sh", "-c", `ulimit -n 256 && exec "$1" --no-install -e "$2"`, "sh", bunExe(), fixture],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout.trim(), stderr }).toEqual({
+        stdout: JSON.stringify({
+          before: ["online", 0],
+          failed: failure[kind],
+          reopened: free,
+          after: ["online", 0],
+        }),
+        stderr: "",
+      });
+      expect(exitCode).toBe(0);
+    });
+  });
+});
+
+describe("a port sent to a worker that never received it is closed", () => {
+  const send = {
+    workerData: `worker = new Worker(entry, { workerData: port2, transferList: [port2] });`,
+    postMessage: `worker = new Worker(entry); worker.postMessage(port2, [port2]);`,
+    "postMessage of a Web Worker": `worker = new globalThis.Worker(entry); worker.postMessage(port2, [port2]);`,
+  };
+  // A debug build opens a file for each built-in module that it loads.
+  const why = ["the entry point is missing", ...(isWindows || isDebug ? [] : ["no file descriptor is left"])];
+
+  describe.each(why)("%s", why => {
+    test.concurrent.each(Object.entries(send))("%s", async (_, send) => {
+      using dir = tempDir("worker-undelivered-port", {});
+      const fixture = /* js */ `
+        const fs = require("node:fs");
+        const { Worker, MessageChannel } = require("node:worker_threads");
+        const entry = require("node:path").resolve("missing.js");
+        console.log("start");
+        const held = [];
+        if (${why === "no file descriptor is left"}) for (;;) { try { held.push(fs.openSync("/dev/null", "r")); } catch { break; } }
+        const { port1, port2 } = new MessageChannel();
+        port1.on("message", () => {});
+        port1.on("close", () => {
+          console.log("close");
+          // LeakSanitizer needs one at exit.
+          for (const fd of held) fs.closeSync(fd);
+        });
+        ${send}
+        let isOutOfFiles = false;
+        const onError = e => void (isOutOfFiles = e.message.includes("EMFILE"));
+        if (worker.on) worker.on("error", onError);
+        else worker.addEventListener("error", onError);
+        process.on("exit", () => console.log(isOutOfFiles));
+      `;
+      const cmd = [bunExe(), "--no-install", "-e", fixture];
+      await using proc = Bun.spawn({
+        cmd: isWindows ? cmd : ["/bin/sh", "-c", `ulimit -n 256 && exec "$@"`, "sh", ...cmd],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr }).toEqual({
+        stdout: `start\nclose\n${why === "no file descriptor is left"}\n`,
+        stderr: "",
+      });
+      expect(exitCode).toBe(0);
+    });
+  });
 });
 
 describe("getHeapSnapshot", () => {
@@ -2981,7 +3093,7 @@ test("a worker inside a process with an IPC channel has no process.send of its o
         const { fork } = require("node:child_process");
         const child = fork(__filename, ["child"]);
         child.on("message", m => console.log(JSON.stringify(m)));
-        child.on("exit", code => process.exit(code));
+        child.on("close", code => process.exit(code));
       }
     `,
   });

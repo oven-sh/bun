@@ -330,25 +330,17 @@ impl bun_core::output::ErrName for SystemErrno {
 // The strum::IntoStaticStr
 // derive on each per-OS `SystemErrno` IS the table; no hand-written `&[&str]`
 // duplicate exists anywhere. bun_core (T0) consumes this through the
-// `ErrnoNames` link-interface below — bun_errno already depends on bun_core,
+// `declare_linked!` block in its lib.rs — bun_errno already depends on bun_core,
 // so a direct Cargo edge would cycle.
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Platform errno integer → its `SystemErrno` tag name.
 /// `None` for `0` (SUCCESS), out-of-range, or non-positive input —
 /// the contract bun_core's `coreutils_error_map` relies on.
-#[inline]
+#[bun_core::define_linked(bun_core)]
 fn system_errno_name(errno: i32) -> Option<&'static str> {
     let errno = u16::try_from(errno).ok().filter(|&errno| errno != 0)?;
     SystemErrno::from_repr(errno).map(<&'static str>::from)
-}
-
-// Wire the above into bun_core's `ErrnoNames` hook. `()` owner — pure
-// stateless functions; the handle is the const `ErrnoNames::SYS`.
-bun_core::link_impl_ErrnoNames! {
-    Sys for extern () => |_this| {
-        name(errno) => system_errno_name(errno),
-    }
 }
 
 #[cfg(test)]

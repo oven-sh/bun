@@ -38,6 +38,17 @@ impl DosTime {
         }
     }
 
+    /// The other way around. What is too much for its field carries over, as with `Date`.
+    pub fn local_seconds(self) -> i64 {
+        let [year, month, day, hour, minute, second] = self.fields().map(i64::from);
+        // https://howardhinnant.github.io/date_algorithms.html#days_from_civil
+        let months = year * 12 + month - 3;
+        let (year, months_since_march) = (months / 12, months % 12);
+        let leap_days = year / 4 - year / 100 + year / 400;
+        let days = year * 365 + leap_days + (153 * months_since_march + 2) / 5 + day - 1 - 719_468;
+        days * DAY + hour * 3600 + minute * 60 + second
+    }
+
     fn year(self) -> u16 {
         FIRST_YEAR + (self.date >> 9)
     }

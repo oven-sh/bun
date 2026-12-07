@@ -12,9 +12,8 @@ use crate::ir::ids::{FunctionId, Id, LayoutId, ModuleId};
 use crate::ir::parallel::InParallel;
 use crate::load::read_file_bytes;
 use crate::lower::AppendedText;
-use std::cell::UnsafeCell;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum ModuleOrigin {
@@ -33,39 +32,11 @@ enum Text {
     },
 }
 
-/// The function sources of many modules in one block, which goes back to the system as soon as the engine has them.
-#[derive(Default)]
-pub struct FunctionSources(UnsafeCell<Box<[u8]>>);
-
-// SAFETY: it only changes in `release`.
-unsafe impl Sync for FunctionSources {}
-// SAFETY: as a box of bytes.
-unsafe impl Send for FunctionSources {}
-
-impl FunctionSources {
-    pub fn new(sources: Box<[u8]>) -> FunctionSources {
-        FunctionSources(UnsafeCell::new(sources))
-    }
-
-    fn get(&self) -> &[u8] {
-        // SAFETY: nothing reads them during `release`.
-        unsafe { &*self.0.get() }
-    }
-
-    /// # Safety
-    ///
-    /// No other thread uses them, and nothing borrows them.
-    unsafe fn release(&self) {
-        // SAFETY: the caller's promise.
-        unsafe { *self.0.get() = Box::default() };
-    }
-}
-
 pub struct ModuleSource {
     pub path: Box<[u8]>,
     text: Text,
     erased_type_ranges: Option<PackedTypeRanges>,
-    function_source: Option<(Arc<FunctionSources>, Range<usize>)>,
+    function_source: Option<Range<usize>>,
     origin: ModuleOrigin,
     package_name: Option<Box<[u8]>>,
     appended_texts: Vec<AppendedText>,
@@ -103,15 +74,11 @@ impl ModuleSource {
         }
     }
 
-    /// Its function source is `part` of `sources`.
-    pub fn with_function_source_in(
-        self,
-        sources: &Arc<FunctionSources>,
-        part: Range<usize>,
-    ) -> Self {
+    /// `part` is a range into `SourceTexts::function_sources`.
+    pub fn with_function_source_at(self, part: Range<usize>) -> Self {
         debug_assert_eq!(part.len(), self.function_source_len());
         ModuleSource {
-            function_source: Some((Arc::clone(sources), part)),
+            function_source: Some(part),
             ..self
         }
     }
@@ -153,17 +120,7 @@ impl ModuleSource {
         types.map_or(0, |types| types.kept_len(self.len()))
     }
 
-    /// Nothing if it lies in no `FunctionSources`, or in one that is released.
-    pub fn held_function_source(&self) -> Option<&[u8]> {
-        let (sources, part) = self.function_source.as_ref()?;
-        sources.get().get(part.clone())
-    }
-
-    pub fn copy_function_source_to(&self, destination: &mut [u8]) {
-        if let Some(held) = self.held_function_source() {
-            destination.copy_from_slice(held);
-            return;
-        }
+    fn copy_function_source_to(&self, destination: &mut [u8]) {
         if self.erased_type_ranges.is_some()
             && let Some(text) = self.text()
         {
@@ -178,6 +135,7 @@ impl ModuleSource {
         }
     }
 
+    #[cfg(test)]
     pub fn function_source(&self) -> Vec<u8> {
         let mut text = vec![0; self.function_source_len()];
         self.copy_function_source_to(&mut text);
@@ -205,7 +163,8 @@ impl ModuleSource {
 #[derive(Default)]
 pub struct SourceTexts {
     modules: Vec<Option<ModuleSource>>,
-    function_sources: Arc<FunctionSources>,
+    /// One allocation shared by many modules, freed as soon as the engine has read it.
+    function_sources: Box<[u8]>,
     written_names: Vec<u8>,
     module_bodies: Vec<FunctionId>,
     outlines: Vec<Option<Outline>>,
@@ -218,7 +177,7 @@ impl SourceTexts {
     pub fn new(modules: Vec<Option<ModuleSource>>) -> SourceTexts {
         SourceTexts {
             modules,
-            function_sources: Arc::default(),
+            function_sources: Box::default(),
             written_names: Vec::new(),
             module_bodies: Vec::new(),
             outlines: Vec::new(),
@@ -228,19 +187,27 @@ impl SourceTexts {
         }
     }
 
-    pub fn with_function_sources(self, function_sources: Arc<FunctionSources>) -> SourceTexts {
+    pub fn with_function_sources(self, function_sources: Box<[u8]>) -> SourceTexts {
         SourceTexts {
             function_sources,
             ..self
         }
     }
 
-    /// # Safety
-    ///
-    /// No other thread uses the function sources, and nothing borrows one.
-    pub unsafe fn release_function_sources(&self) {
-        // SAFETY: the caller's promise.
-        unsafe { self.function_sources.release() };
+    /// `None` if `source` has no range, or after `release_function_sources`.
+    pub fn held_function_source(&self, source: &ModuleSource) -> Option<&[u8]> {
+        self.function_sources.get(source.function_source.clone()?)
+    }
+
+    pub fn copy_function_source_to(&self, source: &ModuleSource, destination: &mut [u8]) {
+        match self.held_function_source(source) {
+            Some(held) => destination.copy_from_slice(held),
+            None => source.copy_function_source_to(destination),
+        }
+    }
+
+    pub fn release_function_sources(&mut self) {
+        self.function_sources = Box::default();
     }
 
     pub fn set_written_names(&mut self, names: Vec<u8>) {
@@ -339,7 +306,7 @@ impl SourceTexts {
     pub fn size_of_texts(&self) -> usize {
         let sources = self.modules.iter().flatten();
         let texts: usize = sources.map(ModuleSource::kept_len).sum();
-        texts + self.function_sources.get().len()
+        texts + self.function_sources.len()
     }
 
     pub fn origin(&self, module: ModuleId) -> ModuleOrigin {
@@ -542,27 +509,28 @@ mod tests {
 
     #[test]
     fn released_function_source_is_unavailable() {
-        let sources = Arc::new(FunctionSources::new(Box::from(*b"a();b();")));
         let source = |path: &str, text: &str, part: Range<usize>| {
             let source = ModuleSource::new(path.as_bytes(), text.as_bytes());
             let source = source.with_function_source(Some(PackedTypeRanges::default()));
-            Some(source.with_function_source_in(&sources, part))
+            Some(source.with_function_source_at(part))
         };
         let modules = vec![
             source("/p/a.ts", "a();", 0..4),
-            source("/p/b.ts", "b();", 4..8),
+            source("/p/b.ts", "B();", 4..8),
         ];
-        let texts = SourceTexts::new(modules).with_function_sources(Arc::clone(&sources));
+        let mut texts = SourceTexts::new(modules).with_function_sources(Box::from(*b"a();b();"));
         let second = texts.get(ModuleId::new(1)).unwrap();
         assert_eq!(texts.size_of_texts(), 16);
-        assert_eq!(second.held_function_source(), Some(&b"b();"[..]));
-        assert_eq!(BString::from(second.function_source()), "b();");
+        assert_eq!(texts.held_function_source(second), Some(&b"b();"[..]));
+        let mut destination = [0; 4];
+        texts.copy_function_source_to(second, &mut destination);
+        assert_eq!(&destination, b"b();");
 
-        // SAFETY: this is the only thread, and nothing is borrowed.
-        unsafe { texts.release_function_sources() };
+        texts.release_function_sources();
+        let second = texts.get(ModuleId::new(1)).unwrap();
         assert_eq!(texts.size_of_texts(), 8);
-        assert_eq!(second.held_function_source(), None);
-        assert_eq!(BString::from(second.function_source()), "b();");
+        assert_eq!(texts.held_function_source(second), None);
+        assert_eq!(BString::from(second.function_source()), "B();");
     }
 
     #[test]

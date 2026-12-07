@@ -102,7 +102,7 @@ test("an identity with several cert/key pairs installs a matching pair", async (
     alpn: ["quic-test"],
   });
   try {
-    // BoringSSL's legacy API keeps one credential per SSL_CTX: the last pair.
+    // One identity per key type: the last pair.
     expect(await servedCommonName(server.address, "anything.example")).toBe("agent2");
   } finally {
     await server.close();
@@ -605,11 +605,13 @@ test("a server that verifies clients trusts the default CA list and doesn't anno
   });
 });
 
-// https://github.com/oven-sh/bun/issues/32234
-test("a client verifies an Ed25519 server certificate", async () => {
-  const fixtures = join(import.meta.dir, "..", "tls", "fixtures");
-  const cert = readFileSync(join(fixtures, "ed25519-cert.pem"));
-  const key = createPrivateKey(readFileSync(join(fixtures, "ed25519-key.pem")));
+test.each([
+  // https://github.com/oven-sh/bun/issues/32234
+  ["Ed25519", "tls/fixtures/ed25519-cert.pem", "tls/fixtures/ed25519-key.pem"],
+  ["ML-DSA-87", "tls/fixtures/ml-dsa-87-cert.pem", "test/fixtures/keys/ml_dsa_87_private_seed_only.pem"],
+])("a client verifies an %s server certificate", async (_name, certFile, keyFile) => {
+  const cert = readFileSync(join(import.meta.dir, "..", certFile));
+  const key = createPrivateKey(readFileSync(join(import.meta.dir, "..", keyFile)));
   await using server = await listen(ignoreErrors, {
     sni: { "*": { keys: [key], certs: [cert] } },
     alpn: ["quic-test"],
@@ -620,6 +622,32 @@ test("a client verifies an Ed25519 server certificate", async () => {
   } finally {
     await session.close();
   }
+});
+
+test("session.certificate is the one that was served, of several", async () => {
+  const read = (name: string) => readFileSync(join(import.meta.dir, "..", name));
+  const reported = Promise.withResolvers<string | undefined>();
+  await using server = await listen(
+    session => {
+      ignoreErrors(session);
+      session.closed.then(() => reported.reject(new Error("closed before the handshake")), reported.reject);
+      session.onhandshake = () => reported.resolve((session.certificate as X509Certificate | undefined)?.subject);
+    },
+    {
+      sni: {
+        "*": {
+          keys: [createPrivateKey(read("test/fixtures/keys/ml_dsa_65_private_seed_only.pem")), key1],
+          certs: [read("tls/fixtures/ml-dsa-65-cert.pem"), cert1],
+        },
+      },
+      alpn: ["quic-test"],
+    },
+  );
+  const served = await servedCommonName(server.address!, "localhost");
+  expect({ served, reported: await reported.promise }).toEqual({
+    served: "ml-dsa-65-localhost",
+    reported: "CN=ml-dsa-65-localhost",
+  });
 });
 
 test("connect() refuses a servername with a NUL byte", async () => {

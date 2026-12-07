@@ -169,12 +169,11 @@ pub struct SqlRuntimeHooks {
     pub ssl_config_from_js: fn(&JSGlobalObject, JSValue) -> Option<Box<bun_http::SSLConfig>>,
 }
 
-unsafe extern "Rust" {
-    /// The single `&'static` instance, defined `#[no_mangle]` in
+bun_core::declare_linked! {
+    /// The single `&'static` instance, defined in
     /// `bun_runtime::hw_exports::sql_hooks`. Link-time resolved — no
-    /// `AtomicPtr`, no init-order hazard. Immutable POD vtable, so reading it
-    /// has no preconditions beyond the link succeeding → `safe static`.
-    safe static __BUN_SQL_RUNTIME_HOOKS: SqlRuntimeHooks;
+    /// `AtomicPtr`, no init-order hazard.
+    static __BUN_SQL_RUNTIME_HOOKS: SqlRuntimeHooks;
 }
 
 #[inline]

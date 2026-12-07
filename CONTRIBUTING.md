@@ -23,23 +23,23 @@ Using your system's package manager, install Bun's dependencies:
 {% codetabs group="os" %}
 
 ```bash#macOS (Homebrew)
-$ brew install automake ccache cmake coreutils gnu-sed go icu4c libiconv libtool ninja pkg-config rustup-init ruby
+$ brew install automake ccache cmake coreutils gnu-sed go icu4c libiconv libtool pkg-config rustup-init ruby
 ```
 
 ```bash#Ubuntu/Debian
-$ sudo apt install curl wget lsb-release software-properties-common cmake git golang libtool ninja-build pkg-config ruby-full xz-utils
+$ sudo apt install curl wget lsb-release software-properties-common cmake git golang libtool pkg-config ruby-full xz-utils
 ```
 
 ```bash#Arch
-$ sudo pacman -S base-devel cmake git go libiconv libtool make ninja pkg-config python rustup sed unzip ruby
+$ sudo pacman -S base-devel cmake git go libiconv libtool make pkg-config python rustup sed unzip ruby
 ```
 
 ```bash#Fedora
-$ sudo dnf install clang23 llvm23 lld23 cmake git golang libtool ninja-build pkg-config ruby libatomic-static libstdc++-static sed unzip which libicu-devel 'perl(Math::BigInt)'
+$ sudo dnf install clang23 llvm23 lld23 cmake git golang libtool pkg-config ruby libatomic-static libstdc++-static sed unzip which libicu-devel 'perl(Math::BigInt)'
 ```
 
 ```bash#openSUSE Tumbleweed
-$ sudo zypper install go cmake ninja automake git icu rustup
+$ sudo zypper install go cmake automake git icu rustup
 ```
 
 {% /codetabs %}
@@ -347,6 +347,14 @@ If you see this error when compiling, run:
 
 ```bash
 $ xcode-select --install
+```
+
+### macOS release builds download an SDK
+
+A release build links with WebKit's LLVM bitcode, which names the macOS SDK it was compiled against. If your SDK is newer, the build downloads that version from Apple once (about 60 MB, needs `xz`), because the link warns wherever the two versions meet. To use your own:
+
+```bash
+$ export MACOS_SDK_PATH=$(xcrun --show-sdk-path)
 ```
 
 ### Cannot find `libatomic.a`

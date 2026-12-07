@@ -278,7 +278,7 @@ test("a factory promise still pending on return patches an already-imported ES m
   const factory = Promise.withResolvers<object>();
   const patched = mock.module(path, () => factory.promise);
   expect(patched).toBeInstanceOf(Promise);
-  // Nothing is patched while the factory is pending, and nothing blocks waiting for it.
+  // Nothing is patched while the factory is pending.
   expect(ns.a()).toBe("real-a");
 
   factory.resolve({ a: () => "mocked-a" });

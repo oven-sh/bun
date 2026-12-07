@@ -395,9 +395,9 @@ impl<'a> Installer<'a> {
 
         if let crate::patch_install::Callback::Apply(apply) = &mut patch_task.callback {
             if apply.logger.has_errors() {
-                let mut log = Log::init();
-                apply.logger.append_to(&mut log);
-                return Err(TaskError::Patching(log));
+                let log = Log::init();
+                apply.logger.append_to(&log);
+                return Err(TaskError::Patching(Box::new(log)));
             }
             let _ = apply.logger.print(Output::error_writer());
         }
@@ -985,7 +985,7 @@ pub enum TaskError {
     Binaries(crate::Error),
     /// (dependency entry, error)
     DependencyBinaries(Box<[(StoreEntryId, crate::Error)]>),
-    Patching(Log),
+    Patching(Box<Log>),
     Download {
         err: crate::Error,
         url: Box<[u8]>,
@@ -1282,9 +1282,9 @@ impl Task {
         let cwd = installer
             .abs_store_path(self.entry_id)
             .map_err(|err| TaskError::RunScripts(err.into()))?;
-        let mut log = Log::init();
+        let log = Log::init();
         let Some(list) = pkg_scripts
-            .get_list(&mut log, &cwd, dep_name, pkg_res, is_trusted)
+            .get_list(&log, &cwd, dep_name, pkg_res, is_trusted)
             .map_err(TaskError::RunScripts)?
         else {
             return Ok(false);
@@ -1312,12 +1312,12 @@ impl Task {
         let dep_name = lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name);
         let pkg_res = installer.resolution(entry_id);
 
-        let mut log = Log::init();
+        let log = Log::init();
         let list = installer
             .abs_real_store_path(entry_id, which)
             .map_err(crate::Error::from)
             // `true` counts the scripts that would run, like the hoisted installer does.
-            .and_then(|dir| pkg_scripts.get_list(&mut log, &dir, dep_name, pkg_res, true));
+            .and_then(|dir| pkg_scripts.get_list(&log, &dir, dep_name, pkg_res, true));
         match list {
             Ok(Some(list)) => {
                 if manager.options.log_level.is_verbose() {
@@ -1455,7 +1455,7 @@ impl<'a> Installer<'a> {
 
         if let Some(patch) = lockfile.patched_dependencies.get(&name_and_version_hash) {
             let Some(contents_hash) = patch.patchfile_hash() else {
-                let mut log = Log::init();
+                let log = Log::init();
                 log.add_error_fmt_opts(
                     format_args!(
                         "the hash of patch file {} was not calculated before install, this is a bug in Bun",
@@ -1463,7 +1463,7 @@ impl<'a> Installer<'a> {
                     ),
                     Default::default(),
                 );
-                return Err(TaskError::Patching(log));
+                return Err(TaskError::Patching(Box::new(log)));
             };
             return Ok(PatchInfo::Patch(PatchInfoPatch {
                 name_and_version_hash,
@@ -2142,7 +2142,7 @@ impl<'a> Installer<'a> {
     /// the output does not depend on which task finished first.
     pub(crate) fn warn_left_out_links(&self) {
         for text in self.tasks.iter().flat_map(|task| &task.left_out_links) {
-            self.manager().log_mut().add_warning_fmt(
+            self.manager().log.add_warning_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!("{}", bun_core::fmt::escape_control_chars(text)),

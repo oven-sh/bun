@@ -17,7 +17,7 @@ Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy Unrestricted
 
 ### System Dependencies
 
-Bun v1.1 or later. The build uses Bun to run its own code generators.
+A recent release of Bun. The build and its code generators run on it.
 
 ```ps1
 irm bun.sh/install.ps1 | iex
@@ -86,11 +86,6 @@ To verify, check for an MSVC-only command such as `mt.exe`:
 Get-Command mt
 ```
 
-<Note>
-  Avoid installing `ninja` / `cmake` into your global path: you may end up building Bun without `.\scripts\vs-shell.ps1`
-  sourced.
-</Note>
-
 ## Building
 
 ```ps1
@@ -107,7 +102,7 @@ Add this folder to `$Env:PATH`: open the Start menu, type "Path", and use the en
 
 ## Extra paths
 
-- The build extracts WebKit to `$Env:BUN_INSTALL\build-cache\webkit-<version>-debug-aot` (`webkit-<version>-arm64-debug-aot` on ARM64); `BUN_INSTALL` defaults to `~\.bun`. Set `$Env:BUN_BUILD_CACHE_DIR` to put the build cache somewhere else.
+- The build extracts WebKit to `$Env:BUN_INSTALL\build-cache\webkit-<version>-debug` (`webkit-<version>-arm64-debug` on ARM64); `BUN_INSTALL` defaults to `~\.bun`. Set `$Env:BUN_BUILD_CACHE_DIR` to put the build cache somewhere else.
 
 ## Tests
 
@@ -125,10 +120,6 @@ bun-debug test "C:\bun\test\js\bun\resolve\import-meta.test.js"
 
 ## Troubleshooting
 
-### .rc file fails to build
-
-`llvm-rc.exe` is odd; don't use it. Use `rc.exe` instead: make sure you are in a Visual Studio dev terminal, and check `rc /?` to confirm it is `Microsoft Resource Compiler`.
-
 ### failed to write output 'bun-debug.exe': permission denied
 
 You cannot overwrite `bun-debug.exe` while it is open. You likely have a running instance, maybe in the VS Code debugger.
@@ -142,11 +133,11 @@ You can also build Windows binaries (both x64 and arm64) on a Linux host. The bu
 1. The same LLVM version a native build uses (`pins.llvm` in `scripts/build/ci-images/spec.ts`), installed so that `clang-cl`, `lld-link`, `llvm-lib` and `llvm-rc` are available. On Debian/Ubuntu, `apt.llvm.org` packages provide all of them.
 2. `nasm` (only needed for Windows x64; BoringSSL's x64 assembly is NASM syntax).
 3. Rust std for the Windows targets (`rust-toolchain.toml` lists them; `rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc` if missing).
-4. A Windows sysroot: an [xwin](https://github.com/Jake-Shadle/xwin) splat of the MSVC CRT, Windows SDK, and ATL laid out like a Visual Studio install. Downloading these components means accepting Microsoft's license terms for them.
+4. A Windows sysroot: an [xwin](https://github.com/Jake-Shadle/xwin) splat of the MSVC CRT and Windows SDK laid out like a Visual Studio install. Downloading these components means accepting Microsoft's license terms for them.
 
 ```bash
 cargo install xwin # or download a release binary
-xwin --accept-license --arch x86_64,aarch64 --sdk-version 10.0.26100 --crt-version 14.44.17.14 --include-atl splat \
+xwin --accept-license --arch x86_64,aarch64 --sdk-version 10.0.26100 --crt-version 14.44.17.14 splat \
   --use-winsysroot-style --preserve-ms-arch-notation --include-debug-libs \
   --output /opt/winsysroot
 # clang-cl/lld-link look up SDK paths as "Include"/"Lib"; the splat writes
@@ -180,5 +171,5 @@ Release cross builds use ThinLTO with cross-language (Rust↔C++) LTO, like ever
 
 - Bun's C/C++ compiles with `-flto=thin`
 - rustc emits LLVM bitcode (`-Clinker-plugin-lto`)
-- the `-lto` ThinLTO prebuilt (`bun-webkit-windows-amd64-lto-aot`, `bun-webkit-windows-arm64-lto-aot`) is the WebKit that gets linked
+- the `-lto` ThinLTO prebuilt (`bun-webkit-windows-amd64-lto`, `bun-webkit-windows-arm64-lto`) is the WebKit that gets linked
 - everything links with LLVM's `lld-link`, which reads both compilers' bitcode: the build requires clang's LLVM and rustc's to be the same major version

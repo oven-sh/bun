@@ -1,7 +1,5 @@
 #include "root.h"
 
-#if ENABLE(AOT)
-
 #include "BunAOTCompile.h"
 
 #include "AOTSchemaHash.h"
@@ -262,23 +260,3 @@ extern "C" size_t Bun__AOT__describeRegExpConstructionError(const uint8_t* patte
         memcpy(message, sentence.characters(), copiedLength);
     return sentence.length();
 }
-#else // ENABLE(AOT)
-
-#include <cstddef>
-#include <cstdint>
-
-// What src/aot/engine/shared.rs asks. Nothing else of this file has a caller in a Bun without the compiler.
-extern "C" size_t Bun__AOT__imageAlignment() { return 1; }
-extern "C" void Bun__AOT__relocateImage(uint8_t*, size_t, uint64_t) {}
-extern "C" uint32_t Bun__AOT__readStoredStrings(const uint8_t*, size_t, uint8_t, void*, void (*)(void*, const uint8_t*, size_t, const uint8_t*, size_t)) { return 2; }
-extern "C" size_t Bun__AOT__describeDifferenceOfRuntime(const uint8_t*, size_t, uint8_t*, size_t) { return 0; }
-extern "C" size_t Bun__AOT__describeRegExpSyntaxError(const uint8_t*, size_t, const uint8_t*, size_t, uint8_t*, size_t) { return 0; }
-extern "C" uint32_t Bun__AOT__classifyRegExpLiteral(const uint8_t*, size_t, const uint8_t*, size_t) { return 0; }
-extern "C" size_t Bun__AOT__describeRegExpConstructionError(const uint8_t*, size_t, const uint8_t*, size_t, uint8_t*, size_t) { return 0; }
-// What src/runtime/cli/run_compiled.rs names.
-extern "C" size_t Bun__AOT__peakResidentMegabytesOfProcess() { return 0; }
-// What src/runtime/cli/compile_command/build.rs names.
-extern "C" size_t Bun__AOT__describeWhereThisThreadStopped(uint8_t*, size_t) { return 0; }
-extern "C" size_t Bun__AOT__describeWhatThreadsAreCompiling(uint8_t*, size_t) { return 0; }
-
-#endif // ENABLE(AOT)

@@ -20,7 +20,7 @@
 
 #[cfg(not(windows))]
 use core::cell::OnceCell;
-use core::cell::{Cell, UnsafeCell};
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -38,12 +38,13 @@ use crate::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
 use crate::EventLoopHandle;
 
 /// Intrusive MPSC queue over `AnyTaskWithExtraContext` linked via its `.next` field.
-type ConcurrentTaskQueue = UnboundedQueue<Unique<AnyTaskWithExtraContext>>;
+type ConcurrentTaskQueue = UnboundedQueue<Node>;
+type Node = Unique<AnyTaskWithExtraContext>;
 
 bun_core::intrusive_field!(AnyTaskWithExtraContext, next: bun_threading::Link<Self>);
 
 /// FIFO of the nodes of queued tasks.
-type Queue = LinearFifo<*mut AnyTaskWithExtraContext, DynamicBuffer<*mut AnyTaskWithExtraContext>>;
+type Queue = LinearFifo<Node, DynamicBuffer<Node>>;
 
 /// The part of a [`MiniEventLoop`] that other threads use.
 pub struct Inbox {
@@ -53,8 +54,7 @@ pub struct Inbox {
 
 /// Shared borrows only: what a tick runs reaches the loop again, and other threads post to it.
 pub struct MiniEventLoop {
-    /// No borrow spans a task.
-    tasks: UnsafeCell<Queue>,
+    tasks: RefCell<Queue>,
     pub inbox: Inbox,
     pub loop_: &'static UwsLoop,
     #[cfg(not(windows))]
@@ -134,7 +134,7 @@ impl MiniEventLoop {
     pub(crate) fn init() -> MiniEventLoop {
         let loop_: &UwsLoop = UwsLoop::get();
         MiniEventLoop {
-            tasks: UnsafeCell::new(Queue::init()),
+            tasks: RefCell::new(Queue::init()),
             inbox: Inbox {
                 tasks: ConcurrentTaskQueue::default(),
                 uws_loop: AtomicPtr::new(core::ptr::from_ref(loop_).cast_mut()),
@@ -152,38 +152,14 @@ impl MiniEventLoop {
 
     /// Moves what was posted into `tasks`, and returns how many are waiting there.
     fn tick_concurrent(&self) -> usize {
-        // SAFETY: no task runs in this borrow.
-        let tasks = unsafe { &mut *self.tasks.get() };
+        let mut tasks = self.tasks.borrow_mut();
         let concurrent = self.inbox.tasks.pop_batch();
-        let count = concurrent.len();
-        if count == 0 {
-            return tasks.readable_length();
+        tasks
+            .ensure_unused_capacity(concurrent.len())
+            .expect("unreachable");
+        for task in concurrent {
+            tasks.write_item(task).expect("unreachable");
         }
-
-        // `ensure_unused_capacity` early-returns without realigning when
-        // capacity is already sufficient, and `writable_slice(0)` only yields
-        // the first contiguous segment `buf[head+count..]` — so an empty fifo
-        // with `head > 0` would yield a short slice and the loop would `break`
-        // early, silently dropping tasks already popped from `concurrent`. Use
-        // `writable_with_size`, which realigns when the contiguous slice is
-        // too short, so the returned slice is always `>= count` long.
-        //
-        // Fill the writable slice first, track items written in a local, then
-        // commit via `update()` after the borrow ends.
-        let mut written: usize = 0;
-        {
-            let mut writable = tasks.writable_with_size(count).expect("unreachable");
-            for task in concurrent {
-                writable[0] = task.into_raw();
-                writable = &mut writable[1..];
-                written += 1;
-                if writable.is_empty() {
-                    break;
-                }
-            }
-        }
-        tasks.update(written);
-
         tasks.readable_length()
     }
 
@@ -209,15 +185,12 @@ impl MiniEventLoop {
 
     fn run_tasks(&self, context: *mut c_void) {
         loop {
-            // SAFETY: a queued task is live until it runs. It may queue others and free itself, so
-            // nothing is borrowed across the call.
-            let (callback, ctx) = unsafe {
-                let Some(task) = (*self.tasks.get()).read_item() else {
-                    return;
-                };
-                ((*task).callback, (*task).ctx)
+            // The `RefMut` is dropped before the callback, which may re-enter the loop.
+            let Some(task) = self.tasks.borrow_mut().read_item() else {
+                return;
             };
-            callback(ctx.expect("ctx is non-null").as_ptr(), context.cast());
+            let ctx = task.ctx.expect("ctx is non-null");
+            (task.callback)(ctx.as_ptr(), context.cast());
         }
     }
 
@@ -284,8 +257,8 @@ impl Inbox {
         self.enqueue_task_concurrent(node);
     }
 
-    fn enqueue_task_concurrent(&self, task: Unique<AnyTaskWithExtraContext>) {
-        // Read first: the push lets a bundle finish and drop `self`.
+    fn enqueue_task_concurrent(&self, task: Node) {
+        // Read before the push, after which a bundle can finish and drop `self`.
         let uws_loop = self.uws_loop.load(Ordering::Relaxed);
         self.tasks.push(task);
         // SAFETY: the main and bundle threads never call `free_thread_loop`. `Loop` is `!Sync`, but
@@ -302,21 +275,19 @@ impl Inbox {
 
 bun_io::link_impl_EventLoopCtx! {
     Mini for MiniEventLoop => |this| {
-        loop_() => (*this).loop_,
-        file_polls_ptr() => (*this).file_polls(),
+        loop_() => this.loop_,
+        file_polls() => this.file_polls(),
         // Mini has no pending_unref_counter; the upstream deliberately panics.
         increment_pending_unref_counter() => panic!("FIXME TODO"),
-        free_file_polls_after_tick() => (*this).has_file_polls_to_free.set(true),
-        pipe_read_scratch() => &raw const *(*this).pipe_read_scratch,
+        free_file_polls_after_tick() => this.has_file_polls_to_free.set(true),
+        pipe_read_scratch() => &this.pipe_read_scratch,
     }
 }
 
 impl MiniEventLoop {
     #[inline]
     pub fn as_event_loop_ctx(&'static self) -> bun_io::EventLoopCtx {
-        let this = core::ptr::from_ref(self).cast_mut();
-        // SAFETY: `self` is `'static`. Dispatch takes shared borrows only.
-        unsafe { bun_io::EventLoopCtx::new(bun_io::EventLoopCtxKind::Mini, this) }
+        bun_io::EventLoopCtx::from_static(self)
     }
 }
 

@@ -1728,7 +1728,7 @@ pub(crate) mod js_bundler {
                                 this.entry_points.keys(),
                                 bun_resolver::fs::FileSystem::get().top_level_dir(),
                                 Some(&this.files),
-                                &mut bun_ast::Log::init(),
+                                &bun_ast::Log::init(),
                             )
                         });
                         let entry_point: &[u8] = match expanded_entry_points.as_deref() {
@@ -2573,8 +2573,8 @@ pub(crate) struct BuildArtifact {
 pub(crate) use bun_bundler::options::OutputKind;
 
 /// `JSValue::as(Blob)` BuildArtifact fallback — declared
-/// `extern "Rust"` in `bun_jsc::webcore_types`; link-time resolved.
-#[unsafe(no_mangle)]
+/// with `declare_linked!` in `bun_jsc::webcore_types`; link-time resolved.
+#[bun_core::define_linked(bun_jsc)]
 fn __bun_blob_from_build_artifact(value: JSValue) -> *mut Blob {
     // The caller makes the guard.
     core::mem::ManuallyDrop::new(<BuildArtifact as bun_jsc::JsClass>::from_js(&value))

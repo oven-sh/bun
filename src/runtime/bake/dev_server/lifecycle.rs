@@ -32,16 +32,17 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
     };
     let top_level_dir: &'static [u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
-    // SAFETY: `options.arena` outlives every `Transpiler` field it backs (see
-    // `Options::arena` doc — "must live until DevServer drops").
-    let arena: &'static Arena = unsafe { bun_ptr::detach_lifetime_ref(options.arena) };
+    let log = bun_ptr::AliasableBox::new(Log::init());
+    // SAFETY: both outlive the transpilers, see `Options::arena` and `DevServer::log`. Only this
+    // thread uses the log; each bundler worker has its own.
+    let (arena, transpiler_log): (&'static Arena, &'static Log) =
+        unsafe { (bun_ptr::detach_lifetime_ref(options.arena), &*log.as_ptr()) };
     let unresolved_view = options.framework.as_bundler_view();
-    let mut log = Log::init();
-    let mut init_transpiler = |renderer, bundler_options| {
+    let init_transpiler = |renderer, bundler_options| {
         (options.framework)
             .init_transpiler(
                 arena,
-                &mut log,
+                transpiler_log,
                 bake::Mode::Development,
                 renderer,
                 &unresolved_view,
@@ -86,7 +87,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 routes: Vec::new(),
                 static_routes: Default::default(),
                 dynamic_routes: Default::default(),
-                pattern_string_arena: Arena::new(),
+                part_payloads: Vec::new(),
             },
             route_bundles: Vec::new(),
             graph_safety_lock: ThreadLock::init_unlocked(),
@@ -154,11 +155,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
     }
 
     let watcher = Some(Arc::clone(&dev.bun_watcher));
-    // The transpilers still point at the local that `log` moved out of.
-    let log = &raw mut dev.log;
     for transpiler in dev.transpilers_mut() {
-        transpiler.set_log(log);
-        transpiler.options.log = log;
         transpiler.options.dev_server = dev_ptr as *const ();
         transpiler.resolver.watcher.clone_from(&watcher);
     }
@@ -175,7 +172,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
         .is_err()
     {
         if dev.framework.is_built_in_react {
-            bake::Framework::add_react_install_command_note(&mut dev.log);
+            bake::Framework::add_react_install_command_note(&dev.log);
         }
         return Err(global.throw_value(dev.log.to_js_aggregate_error(
             global,

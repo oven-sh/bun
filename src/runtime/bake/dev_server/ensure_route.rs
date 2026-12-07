@@ -473,8 +473,8 @@ impl DevServer {
         &mut self,
         pattern: &[u8],
     ) -> Option<route_bundle::Index> {
-        let mut params: router::MatchedParams = Default::default();
-        if let Some(route_index) = self.router.match_slow(pattern, &mut params) {
+        let matched = self.router.match_slow(pattern, &mut Default::default());
+        if let Some(route_index) = matched {
             return Some(
                 self.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index))
                     .expect("oom"),

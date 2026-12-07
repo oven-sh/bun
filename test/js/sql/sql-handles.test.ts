@@ -287,7 +287,7 @@ const errorOf = (promise: PromiseLike<unknown>): Promise<any> =>
     err => err,
   );
 
-/** Not expect(fn).toThrow(): that one waits for what `fn` returns, and nothing starts a lazy query. */
+/** Not expect(fn).toThrow(): that one starts the lazy query that `fn` returns. */
 function thrownBy(fn: () => unknown) {
   try {
     fn();

@@ -5570,6 +5570,49 @@ test("bounds alias expansion for parsed and imported YAML documents", async () =
   expect(exitCode).toBe(0);
 }, 60_000);
 
+describe.each(["word", "wörd", "w語d", Buffer.alloc(70, "w").toString()])("where the text of a scalar ends (%s)", w => {
+  test.each([
+    [`k: ${w} ${w}  - ${w}. --- ... ${w}`, { k: `${w} ${w}  - ${w}. --- ... ${w}` }],
+    [`k: ${w} ${w} # ${w}`, { k: `${w} ${w}` }],
+    [`k: ${w}\t# ${w}`, { k: w }],
+    [`k: ${w}#${w} ${w}#`, { k: `${w}#${w} ${w}#` }],
+    [`k: ${w}:${w} :${w}`, { k: `${w}:${w} :${w}` }],
+    [`${w} ${w} : ${w}`, { [`${w} ${w}`]: w }],
+    [`k: ${w}, [${w}] {${w}}`, { k: `${w}, [${w}] {${w}}` }],
+    [`[${w} ${w} , ${w} ${w}\t]`, [`${w} ${w}`, `${w} ${w}`]],
+    [`{${w} ${w}: ${w} ${w} }`, { [`${w} ${w}`]: `${w} ${w}` }],
+    [`k: ${w} ${w} \r\n  ${w} ${w} \t\n\n  ${w} ${w} `, { k: `${w} ${w} ${w} ${w}\n${w} ${w}` }],
+    [`k: true ${w}\nj: 12 ${w}\ni: null${w}`, { k: `true ${w}`, j: `12 ${w}`, i: `null${w}` }],
+    [`${w} ${w}\n--- ${w}`, [`${w} ${w}`, w]],
+    [`k: '${w} ''${w}'' "${w}" \\n '`, { k: `${w} '${w}' "${w}" \\n ` }],
+    [`k: '${w} ${w} \t\n  ${w} # : ${w}'`, { k: `${w} ${w} ${w} # : ${w}` }],
+    [`k: "${w} '${w}' \\"${w} \\n${w} "`, { k: `${w} '${w}' "${w} \n${w} ` }],
+    [`k: "${w} ${w} \t\n  ${w} \\\n  ${w}"`, { k: `${w} ${w} ${w} ${w}` }],
+    [
+      `k: |\n  ${w} # ${w}: \t\r\n   ${w} --- \n\n  - ${w}\nj: 1`,
+      { k: `${w} # ${w}: \t\n ${w} --- \n\n- ${w}\n`, j: 1 },
+    ],
+    [`k: >-\n  ${w} ${w} \n  ${w}\n   ${w}\n  ${w}`, { k: `${w} ${w}  ${w}\n ${w}\n${w}` }],
+    [`|\n${w} ...\n...\n`, `${w} ...\n`],
+  ])("%j", (input, expected) => {
+    expect(YAML.parse(input)).toEqual(expected);
+  });
+
+  test.each([
+    `k: ${w} ${w}\0${w}`,
+    `k: ${w} \0`,
+    `k: '${w} ${w}\0'`,
+    `k: '${w} ${w}`,
+    `k: "${w} ${w}\0"`,
+    `k: "${w} ${w} `,
+    `k: |\n  ${w} ${w}\0${w}`,
+    `'${w} ${w}\n--- ${w}'`,
+    `"${w} ${w}\n... ${w}"`,
+  ])("%j is an error", input => {
+    expect(() => YAML.parse(input)).toThrow(SyntaxError);
+  });
+});
+
 describe("plain scalar whitespace handling", () => {
   test("internal whitespace runs are preserved exactly", () => {
     expect(YAML.parse("key: word1   word2")).toEqual({ key: "word1   word2" });

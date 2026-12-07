@@ -778,6 +778,16 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "b.ts(2,7): error TS2322: Type 'number' is not assignable to type '{ [Symbol.iterator]: (this: {}) => void; }'.",
     ],
   },
+  "an element read while the computed names of the object's members are bound": {
+    files: {
+      "a.ts": "interface C { k: any; [v]: number }\ndeclare const c: C;\nconst v = c[v];\n",
+    },
+    errors: [
+      "a.ts(3,11): error TS7053: Element implicitly has an 'any' type because expression of type 'any' can't be used to index type 'C'.",
+      "a.ts(3,13): error TS2448: Block-scoped variable 'v' used before its declaration.",
+      "a.ts(3,7): error TS7022: 'v' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

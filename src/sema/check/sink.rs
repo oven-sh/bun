@@ -907,6 +907,22 @@ impl Checker<'_, '_> {
         })
     }
 
+    /// Keeps the diagnostics reported from index `from` on if `object` only has its early-bound members. A later check
+    /// finds all of them. The diagnostics belong to the innermost query that doesn't drop its own.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn keep_reported_about_early_members(&mut self, object: TypeId, from: usize) {
+        let mut frames = self.frames.iter();
+        let keeps = frames.rposition(|frame| !frame.marks.drops_reported());
+        if keeps.is_some_and(|at| at + 1 == self.frames.len()) || !self.is_late_binding(object) {
+            return;
+        }
+        let owner = keeps.map(|at| self.stack[at]);
+        for diagnostic in self.reported.split_off(from) {
+            self.add_diagnostic_of(owner, diagnostic);
+        }
+    }
+
     /// Logs the diagnostics reported from index `from` on as belonging to the task.
     pub(super) fn log_reported_from(&mut self, from: usize) {
         for diagnostic in self.reported.split_off(from) {

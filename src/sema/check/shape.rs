@@ -1289,7 +1289,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// members. It assigns the early-bound symbols to its links first, and neither it nor
     /// `resolveStructuredTypeMembers` has a guard, so a request in the meantime resolves `ty`'s
     /// members from the early-bound symbols.
-    fn is_late_binding(&self, ty: TypeId) -> bool {
+    pub(super) fn is_late_binding(&self, ty: TypeId) -> bool {
         if self.late_binding.is_empty() {
             return false;
         }

@@ -1392,7 +1392,9 @@ impl<'p, 's> Checker<'p, 's> {
                     && !access_flags.contains(AccessFlags::SUPPRESS_NO_IMPLICIT_ANY_ERROR)
                 {
                     let printed = self.apparent_type_of_intersection(object);
+                    let from = self.reported.len();
                     self.report_implicit_any_element((file, e), printed, (index, full_index), name);
+                    self.keep_reported_about_early_members(object, from);
                 }
                 return None;
             }

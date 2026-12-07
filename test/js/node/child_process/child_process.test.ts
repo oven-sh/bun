@@ -2387,7 +2387,7 @@ for (let i = 0, b = Buffer.from("x"); i < 100_000; ) i += fs.writeSync(2, b);
     onChunk: (chunk: Uint8Array) => void,
   ) => { kill(): void; ended: Promise<unknown> };
   const nodeChild = (cwd: string, args: string[]) => {
-    const child = spawn(bunExe(), args, { cwd, stdio: ["ignore", "ignore", "pipe"] });
+    const child = spawn(bunExe(), args, { cwd, env: bunEnv, stdio: ["ignore", "ignore", "pipe"] });
     const closed = new Promise((resolve, reject) => child.on("close", resolve).on("error", reject));
     return { stderr: child.stderr, kill: () => void child.kill("SIGKILL"), closed };
   };

@@ -288,7 +288,6 @@ fn is_task_independent(q: Query) -> bool {
         | Query::Pat(..)
         | Query::ParameterSymbol(..)
         | Query::LiteralProp(..)
-        | Query::LiteralPropSymbol(..)
         | Query::TypeNode(..)
         | Query::Enum(..)
         | Query::Expr(..)

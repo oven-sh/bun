@@ -8189,10 +8189,6 @@
     "windows": 55700,
     "windows-aarch64": 51600
   },
-  "cli/check/circular-import-aliases.test.ts": {
-    "default": 1300,
-    "asan": 5500
-  },
   "cli/check/circular-re-exports-another-file-adds-to.test.ts": {
     "default": 1500,
     "asan": 6000

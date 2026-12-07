@@ -148,6 +148,8 @@ unsafe extern "C" {
     safe fn ReadableStream__tryLockNative(stream: JSValue, global: &JSGlobalObject) -> bool;
     /// WebStreamsExports.cpp: the stored error of the errored stream in the `lockedStream` slot of `handle`, else the empty value. Pure.
     safe fn Bun__NativeStreamSource__lockedStreamError(handle: JSValue) -> JSValue;
+    /// WebStreamsExports.cpp: the stream in the `lockedStream` slot of `handle` drops its async context and, with `release`, leaves the slot. Runs no script.
+    safe fn Bun__NativeStreamSource__dropLockedStreamContext(handle: JSValue, release: bool);
     /// BunStreamSource.cpp: queue the adapter's close on the microtask queue.
     safe fn Bun__NativeStreamSourceAdapter__onClose(global: &JSGlobalObject, adapter: JSValue);
     safe fn ZigGlobalObject__createNativeReadableStream(
@@ -1037,19 +1039,23 @@ impl<C: SourceContext> NewSource<C> {
             return;
         }
         self.cancelled.set(true);
-        self.clear_consumer();
+        // A cancel does not end the stream, which stays in its slot for the `finish` of `cancel_from_js`. The async context it kept for the consumer goes now.
+        if let Some(this) = self.clear_consumer() {
+            Bun__NativeStreamSource__dropLockedStreamContext(this, false);
+        }
         C::on_cancel(self);
         let mut p = self.producer.replace(streams::SourceHandle::None);
         p.close(None);
     }
 
-    /// Drops the consumer of [`Self::set_consumer`]: a source that ended or was cancelled fails nobody. The owner of a native sink has the same slot, and stays.
-    fn clear_consumer(&self) {
-        if self.holds_consumer.replace(false)
-            && let Some(this) = self.this_jsvalue.try_get()
-        {
-            C::js_sink_owner_set_cached(this, &self.global_this(), JSValue::ZERO);
+    /// Drops the consumer of [`Self::set_consumer`]: a source that ended or was cancelled fails nobody. The owner of a native sink has the same slot, and stays. Returns the wrapper that held a consumer.
+    fn clear_consumer(&self) -> Option<JSValue> {
+        if !self.holds_consumer.replace(false) {
+            return None;
         }
+        let this = self.this_jsvalue.try_get()?;
+        C::js_sink_owner_set_cached(this, &self.global_this(), JSValue::ZERO);
+        Some(this)
     }
 
     /// [`ReadableStream::error`] errored the stream of this source with `reason`: what waits on the source fails with it now, and a later pull with the stream's stored error.
@@ -1114,6 +1120,8 @@ impl<C: SourceContext> NewSource<C> {
         // The source ended, so its consumer goes even when the stream is left open for a reader whose context stopped.
         self.clear_consumer();
         if !self.is_reader_live() {
+            // Nothing ends that stream later: it leaves the slot, and drops the async context it kept for the consumer.
+            Bun__NativeStreamSource__dropLockedStreamContext(this_jsvalue, true);
             return;
         }
         let global_this = &*self.global_this();

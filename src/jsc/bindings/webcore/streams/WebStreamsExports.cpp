@@ -343,6 +343,17 @@ extern "C" JSC::EncodedJSValue Bun__NativeStreamSource__lockedStreamError(JSC::E
     return JSValue::encode(stream->m_storedError.get());
 }
 
+// For a source that lets go of its consumer and does not end the stream in the handle's `lockedStream` slot: that stream drops the async context it kept for the consumer. `release` empties the slot too, for a stream that nothing will end.
+extern "C" void Bun__NativeStreamSource__dropLockedStreamContext(JSC::EncodedJSValue encodedHandle, bool release)
+{
+    auto* slot = nativeSourceLockedStreamSlot(JSValue::decode(encodedHandle).asCell());
+    if (!slot || !slot->get())
+        return;
+    readableStreamClearSourceBarriers(uncheckedDowncast<JSReadableStream>(slot->get()));
+    if (release)
+        slot->clear();
+}
+
 extern "C" JSC::EncodedJSValue ReadableStream__empty(Zig::GlobalObject* globalObject)
 {
     auto& vm = JSC::getVM(globalObject);

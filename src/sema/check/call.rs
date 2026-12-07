@@ -3497,13 +3497,13 @@ impl<'p, 's> Checker<'p, 's> {
                 source = self.optional(source);
             }
             if let Some(target) = self.param_type_at(&expected, i) {
-                self.with_visible_inference_context(level, |c, n| c.infer(n, source, target, 0));
+                self.infer_in_visible_context(level, source, target);
             }
         }
         if hir[func].ret.is_some() {
             let source = self.type_from_node(file, hir[func].ret);
             let target = self.sig_return(contextual);
-            self.with_visible_inference_context(level, |c, n| c.infer(n, source, target, 0));
+            self.infer_in_visible_context(level, source, target);
         }
     }
 

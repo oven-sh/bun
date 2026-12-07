@@ -41,6 +41,22 @@ pub struct Checked {
 }
 
 impl Checked {
+    /// True if `finish_file` only returns what is in the file's buffer (`Program::has_buffered_diagnostics`).
+    pub fn has_no_diagnostics(&self) -> bool {
+        let Checked {
+            syntactic,
+            semantic,
+            declaration,
+            include,
+            expected_errors,
+            never_checked: _,
+            unused_private_members: _,
+            declaration_file: _,
+        } = self;
+        let lists = [syntactic, declaration, include, expected_errors];
+        lists.into_iter().chain(semantic).all(Vec::is_empty)
+    }
+
     /// Moves the declaration diagnostics (`GetDeclarationDiagnostics`) into their own `Checked`, so that `finish_file`
     /// converts them separately. Returns `None` if there are none.
     pub fn take_declaration_diagnostics(&mut self) -> Option<Checked> {

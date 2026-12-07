@@ -5091,10 +5091,11 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let deepest_stack = AtomicUsize::new(0);
     let has_run_out_of_stack = AtomicBool::new(false);
     let queries = AtomicUsize::new(0);
-    // `Files::parse_and_bind` retains the text of every file except those of the default library.
+    // `Files::parse_and_bind` retains the text of every file except those of the default library. A leaf without
+    // diagnostics gives its text up (`Files::free_text`), but the reason why a file is included can still point into it.
     let text_of = |file: FileId| {
         let module = &program.files.modules[file.idx()];
-        if module.is_lib {
+        if module.is_lib || module.is_leaf && program.files.hir(file).text.is_empty() {
             host.read(module.file_name()).unwrap_or_default()
         } else {
             std::borrow::Cow::Borrowed(&program.files.hir(file).text[..])
@@ -5694,7 +5695,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let reading = bun_sema::program::ReadingTask::begin();
             checker.begin_task(first_round + round as u32, first as u32);
             checker.see_commits(is_last_round);
-            let mut trees_to_free = Vec::new();
+            let (mut trees_to_free, mut texts_to_free) = (Vec::new(), Vec::new());
             let (mut spent, mut index) = (0, first);
             let upcoming = loop {
                 let file = to_check[index];
@@ -5912,6 +5913,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     && file_work.is_none_or(|work| (work.frees_tree)(file))
                 {
                     trees_to_free.push(file);
+                    if file_work.is_none() && checked.has_no_diagnostics() {
+                        texts_to_free.push(file);
+                    }
                 }
                 accept(Outcome {
                     checked: vec![(file, checked)],
@@ -5934,6 +5938,12 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             // The checker borrows the files' HIR, so it must be gone before their trees are freed.
             spares.lock().push((thread, checker.into_spare()));
             free_trees(trees_to_free);
+            for file in texts_to_free {
+                if !program.has_buffered_diagnostics(file) {
+                    // SAFETY: as for its trees.
+                    unsafe { program.files.free_text(file) };
+                }
+            }
             let is_longest = logs_round && since_round_began() - task_began > longest_task.lock().0;
             let trees_gone = if is_longest { count_trees_gone() } else { 0 };
             drop(reading);

@@ -292,6 +292,23 @@ pub(crate) struct ModuleTrees<'s> {
     /// Lives as long as `bound`. Whether an alias resolves to the symbol synthesized for it can
     /// only be decided from types.
     transient_symbols: ArenaVec<'s, TransientSymbol>,
+    /// What `hir.text` borrows from, after `keep_text`.
+    kept_text: Option<&'s Guarded<Vec<u8>>>,
+}
+
+impl<'s> ModuleTrees<'s> {
+    /// `keep_list` for the text, except that `Files::free_text` can free it before the session ends.
+    fn keep_text(&mut self, session: &'s Session) {
+        if let Cow::Owned(owned) = &mut self.hir.text
+            && !owned.is_empty()
+        {
+            let kept = session.keep(Guarded::new(std::mem::take(owned)));
+            let text = std::ptr::from_ref(kept.lock().as_slice());
+            // SAFETY: only `Files::free_text` changes the vector, after it has ended this borrow.
+            self.hir.text = Cow::Borrowed(unsafe { &*text });
+            self.kept_text = Some(kept);
+        }
+    }
 }
 
 /// Copied from the `ModuleTrees`, for the tasks that ask about files whose trees they may not read.
@@ -6946,7 +6963,7 @@ impl<'s> Files<'s> {
             });
             // `Files::settle_text`
             if !may_be_unread {
-                keep_list(session, &mut trees.hir.text);
+                trees.keep_text(session);
             }
         });
         steps.end("each module by itself");
@@ -7746,6 +7763,19 @@ impl<'s> Files<'s> {
         trees.transient_symbols.clear();
     }
 
+    /// Frees the text of `file` after `free_tree`, unless other programs share it.
+    ///
+    /// # Safety
+    /// No reference into the `ModuleTrees` or the text of `file` may be alive on any thread.
+    pub unsafe fn free_text(&self, file: FileId) {
+        // SAFETY: caller contract.
+        let trees = unsafe { &mut *self.modules[file.idx()].module.trees.get() };
+        if let Some(kept) = trees.kept_text.take() {
+            trees.hir.text = Cow::default();
+            *kept.lock() = Vec::new();
+        }
+    }
+
     /// Frees most of the HIR and of the binder's tables of every file. What is small waits for the end of the session.
     ///
     /// # Safety
@@ -8347,6 +8377,7 @@ impl<'s> Files<'s> {
             hir: parse.hir,
             bound: parse.bound,
             transient_symbols: ArenaVec::new_in(arena),
+            kept_text: None,
         });
         Loaded {
             module: ArenaBox::new_in(ModuleWithTrees { module, trees }, arena),

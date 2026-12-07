@@ -3993,6 +3993,24 @@ const kind: number = Shape.kind;
   });
 
   describe("files that aren't imported", () => {
+    const listing = (files: string[], options = {}) =>
+      JSON.stringify({ compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, ...options }, files });
+
+    test("are quoted by an error in another file, though they have none themselves", async () => {
+      using dir = project({
+        "tsconfig.json": listing(["a.ts", "b.ts"]),
+        "dep.ts": `export const v = 1;\n`,
+        "Dep.ts": `export const v = 1;\n`,
+        "a.ts": `\n\nimport { v } from "./dep";\n`,
+        "b.ts": `import { v } from "./Dep";\n`,
+      });
+      const { stdout, stderr, exitCode } = await check(dir, ["--pretty"]);
+      expect(stdout + stderr).toContain(
+        `3 | import { v } from "./dep";\n                      ^\nnote: File is included via import here.\n   at a.ts:3:19`,
+      );
+      expect(exitCode).toBe(1);
+    });
+
     test("checks a test file and the helper it imports", async () => {
       using dir = project({
         "src/add.ts": `export const add = (a: number, b: number) => a + b;\n`,

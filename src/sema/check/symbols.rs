@@ -5318,6 +5318,7 @@ impl<'p, 's> Checker<'p, 's> {
         if ty.is_bound(&self.task.own) {
             return;
         }
+        self.task.commit_only_between_files();
         let visited = self.task.file;
         self.task.discard_unless_first(|| {
             visited.is_some_and(|file| self.files().module(file).is_closed)

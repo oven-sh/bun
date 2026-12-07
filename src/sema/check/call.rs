@@ -1961,6 +1961,11 @@ impl<'p, 's> Checker<'p, 's> {
             inference_context,
             check_mode,
             |c, check_mode| {
+                if !check_mode
+                    .intersects(CheckMode::INFERENTIAL | CheckMode::SKIP_GENERIC_FUNCTIONS)
+                {
+                    return ty;
+                }
                 c.instantiate_type_with_single_generic_call_signature(file, node, ty, check_mode)
             },
         );

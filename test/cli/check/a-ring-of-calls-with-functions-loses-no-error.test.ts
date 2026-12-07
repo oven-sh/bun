@@ -1,12 +1,10 @@
 // Functions that call one another through `pick`, at random. TypeScript goes around them many times before it finds that every result leads to itself, and the
 // checker ran out of stack on the way. What it unwound then was computed again without knowing that it had been part of a cycle, and errors were gone.
+// In a larger ring it also gave up when it had gone around too many times, and said that it ran out of stack.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isGlibc, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
 
-const size = 700;
-// What TypeScript reports.
-const expected = 527;
 const util = `
 export function pick<T>(f: (x: T) => T, x: T): T;
 export function pick<T, U>(f: (x: T) => U, x: U): U;
@@ -17,7 +15,14 @@ export function pick(...a: any[]): any { return a; }
 // No other platform has been read.
 const isRead = isGlibc && process.arch === "x64" && !isDebug && !isASAN;
 
-test.skipIf(!isRead)(`a ring of ${size} functions with two calls each`, async () => {
+// The last column is what TypeScript reports.
+const rings: [size: number, threads: number, expected: number][] = [
+  [700, 1, 527],
+  [1000, 1, 758],
+  [1000, 8, 758],
+];
+
+test.skipIf(!isRead).each(rings)("%d functions with two calls each, %d threads", async (size, threads, expected) => {
   let seed = size;
   const next = () => {
     seed = Number((BigInt(seed) * 1103515245n + 12345n) % 2147483648n);
@@ -31,7 +36,7 @@ test.skipIf(!isRead)(`a ring of ${size} functions with two calls each`, async ()
     "util.ts": util,
     "main.ts": 'import { pick } from "./util";\n' + Array.from({ length: size }, (_, i) => link(i)).join(""),
   });
-  const command = [bunExe(), "check", "--no-pretty", "--all"];
+  const command = [bunExe(), "check", "--no-pretty", "--all", `--threads=${threads}`];
   const { stdout, stderr, exitCode } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
   const errors = new Set(
     Array.from(

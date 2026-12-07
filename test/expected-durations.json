@@ -53033,6 +53033,10 @@
     "windows": 3500,
     "windows-aarch64": 3700
   },
+  "cli/check/spread-tuples-in-cycles.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/spreads-of-classes-in-declarations.test.ts": {
     "default": 120,
     "asan": 346,

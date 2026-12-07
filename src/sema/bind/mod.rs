@@ -1498,6 +1498,8 @@ pub struct FnInfo {
     /// `NodeFlagsContainsThis`: it contains a `this` expression or type, possibly inside arrow
     /// functions, function types or signatures.
     pub contains_this: bool,
+    /// It's a signature or a function type inside a conditional type.
+    pub is_in_conditional_type: bool,
     pub is_context_sensitive: Option<bool>,
 }
 

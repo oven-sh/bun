@@ -135,6 +135,7 @@ fn describe_fn(info: &FnInfo, bound: &Bound<'_>, numbering: &Numbering) -> Strin
         end,
         exit,
         contains_this,
+        is_in_conditional_type,
         is_context_sensitive,
     } = *info;
     let scope = numbering.scope(scope);
@@ -151,6 +152,7 @@ fn describe_fn(info: &FnInfo, bound: &Bound<'_>, numbering: &Numbering) -> Strin
             end,
             exit,
             contains_this,
+            is_in_conditional_type,
             is_context_sensitive
         )
     )

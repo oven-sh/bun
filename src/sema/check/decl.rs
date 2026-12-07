@@ -993,18 +993,19 @@ impl<'p, 's> Checker<'p, 's> {
         mentioned: &Mentioned,
     ) -> MapperId {
         let mapper = self.identity_mapper_of_mentioned_in_scope(file, scope, pos, mentioned);
-        if mentioned.enclosing_infer_params.is_empty() {
+        self.with_infer_params(mapper, &mentioned.enclosing_infer_params)
+    }
+
+    /// `mapper`, which also maps each of `infer_params` to itself.
+    fn with_infer_params(&self, mapper: MapperId, infer_params: &[TypeId]) -> MapperId {
+        if infer_params.is_empty() {
             return mapper;
         }
         // They're in scope in the true branch.
         let mapping = self.types().mapping(mapper);
         let is_missing = |param: &&TypeId| !mapping.iter().any(|pair| pair.0 == **param);
         let mut pairs = mapping.to_vec();
-        pairs.extend(
-            (mentioned.enclosing_infer_params.iter())
-                .filter(is_missing)
-                .map(|&p| (p, p)),
-        );
+        pairs.extend(infer_params.iter().filter(is_missing).map(|&p| (p, p)));
         self.types().mapper(pairs)
     }
 
@@ -1285,7 +1286,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.collect_mentions(file, node, &mut mentioned);
         self.collect_mentions_of_enclosing_extends_types(file, node, &mut mentioned);
         if is_in_conditional_type {
-            self.collect_enclosing_infer_params(file, node, &mut mentioned);
+            mentioned.enclosing_infer_params = self.enclosing_infer_params(file, node);
         }
         let mapper =
             self.identity_mapper_of_mentioned(file, scope, self.hir(file)[node].pos, &mentioned);
@@ -1311,11 +1312,16 @@ impl<'p, 's> Checker<'p, 's> {
         scope: ScopeId,
         decls: &[(FileId, FnId)],
     ) -> MapperId {
-        if self.type_params_in_scope(file, scope).is_empty() {
+        let enclosing_infer_params = match decls.first() {
+            Some(&(f, func)) => self.infer_params_around_signature(f, func),
+            None => SmallVec::new(),
+        };
+        if self.type_params_in_scope(file, scope).is_empty() && enclosing_infer_params.is_empty() {
             return MapperId::IDENTITY;
         }
         let mut mentioned = Mentioned {
             candidates: self.type_param_names_in_scope(file, scope),
+            enclosing_infer_params,
             ..Mentioned::default()
         };
         for &(f, func) in decls {
@@ -1469,12 +1475,30 @@ impl<'p, 's> Checker<'p, 's> {
         false
     }
 
-    fn collect_enclosing_infer_params(
+    /// `getOuterTypeParameters` for a function type or a member of a type literal: the `infer` type parameters of the
+    /// conditional types around it.
+    fn infer_params_around_signature(&mut self, file: FileId, func: FnId) -> SmallVec<[TypeId; 4]> {
+        use crate::bind::{FnOwner, MemberOwner};
+        let bound = self.bound(file);
+        if !bound.fns[func.idx()].is_in_conditional_type {
+            return SmallVec::new();
+        }
+        let node = match bound.fns[func.idx()].owner {
+            FnOwner::Type(function_type) => function_type,
+            FnOwner::Member(member) => match bound.member_owner[member.idx()] {
+                MemberOwner::TypeLiteral(literal) => literal,
+                _ => return SmallVec::new(),
+            },
+            _ => return SmallVec::new(),
+        };
+        self.enclosing_infer_params(file, node)
+    }
+
+    fn enclosing_infer_params(
         &mut self,
         file: FileId,
         mut node: TypeNodeId,
-        out: &mut Mentioned,
-    ) {
+    ) -> SmallVec<[TypeId; 4]> {
         let mut declared = Vec::new();
         while let Some(parent) = Self::type_node_parent(self.hir(file), node).some() {
             if let TypeNodeKind::Cond { extends, .. } = self.hir(file)[parent].kind {
@@ -1482,10 +1506,10 @@ impl<'p, 's> Checker<'p, 's> {
             }
             node = parent;
         }
-        for tp in declared {
-            let param = self.type_param(file, tp);
-            out.enclosing_infer_params.push(param);
-        }
+        declared
+            .into_iter()
+            .map(|tp| self.type_param(file, tp))
+            .collect()
     }
 
     fn collect_fn_mentions(&self, file: FileId, func: FnId, out: &mut Mentioned) {
@@ -4516,13 +4540,17 @@ impl<'p, 's> Checker<'p, 's> {
             let sym = self.files().sym(file, bound.class_symbol[class.idx()]);
             return self.sig_of_constructor(sym, file, class, func);
         }
-        let scope = self.bound(file).fns[func.idx()].scope;
+        let scope = bound.fns[func.idx()].scope;
         let parent = if scope.is_some() {
-            self.bound(file).scopes[scope.idx()].parent
+            bound.scopes[scope.idx()].parent
         } else {
             ScopeId::NONE
         };
-        let mapper = self.identity_mapper_with_adopted(file, parent);
+        let mut mapper = self.identity_mapper_with_adopted(file, parent);
+        if bound.fns[func.idx()].is_in_conditional_type {
+            let infer_params = self.infer_params_around_signature(file, func);
+            mapper = self.with_infer_params(mapper, &infer_params);
+        }
         self.types()
             .intern_sig(SigData::Decl { file, func, mapper })
     }

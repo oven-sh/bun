@@ -342,6 +342,8 @@ pub(super) struct Binder<'f, 's> {
     by_alias: bool,
     /// Type literal nesting depth of the type being bound.
     type_literal_depth: u32,
+    /// Same for conditional types.
+    conditional_type_depth: u32,
     /// The function whose parameters are being visited, with no node in between that
     /// `requiresScopeChangeWorker` doesn't descend into.
     scope_change_of: FnId,
@@ -441,6 +443,7 @@ impl<'f, 's> Binder<'f, 's> {
             flow_after_name: FlowId::NONE,
             by_alias: false,
             type_literal_depth: 0,
+            conditional_type_depth: 0,
             scope_change_of: FnId::NONE,
             associated_declaration: PatId::NONE,
             instance_states: Vec::new(),
@@ -4067,6 +4070,7 @@ impl<'f, 's> Binder<'f, 's> {
             end,
             exit,
             contains_this: self.seen_this,
+            is_in_conditional_type: self.conditional_type_depth > 0,
             is_context_sensitive: Some(self.is_context_sensitive_function(
                 f,
                 IdList::new(rs, rl),
@@ -4843,6 +4847,7 @@ impl<'f, 's> Binder<'f, 's> {
                 {
                     self.note_infer(self.f[expected].ty, InferPosition::MappedTemplate(checked));
                 }
+                self.conditional_type_depth += 1;
                 self.ty(check);
                 // `Resolve`: the `infer` type parameters can only be referenced in the true branch.
                 // Types in the `extends` type are still generic in them (`getOuterTypeParameters`),
@@ -4856,6 +4861,7 @@ impl<'f, 's> Binder<'f, 's> {
                 self.ty(yes);
                 self.pop_scope();
                 self.ty(no);
+                self.conditional_type_depth -= 1;
             }
             TypeNodeKind::Infer(param) => {
                 // It belongs to the conditional type whose `extends` type contains it, regardless

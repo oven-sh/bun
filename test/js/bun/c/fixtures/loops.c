@@ -298,6 +298,7 @@ static u16 two_at(const u8 *p) { u16 it; memcpy(&it, p, 2); return it; }
   X(in_order_so_far, f32, f32, f32, 0, f32 s = .1f; EACH d[i] = s += a[i] * b[i] * .1f; return 0;) \
   X(in_order_of_sums, u8, f32, f32, 0, f32 s = .1f, t = 0; EACH s += a[i] * b[i] * .1f, t += s * b[i]; return bits_of(t);) \
   X(in_order_with_former, u8, f32, f32, 0, f32 s = .1f, before = k; EACH s += before * b[i] * .1f, before = a[i]; return bits_of(s);) \
+  X(long_double_waits, f64, f64, f64, 0, long double m = 0; EACH m += a[i]; EACH d[i] = a[i] * (a[i] * (1 / (b[i] * b[i] + 1))); return bits_of(m);) \
   X(alike, point, point, point, 1, EACH d[i].x = a[i].x / 2 - b[i].x / 4, d[i].y = a[i].y / 2 - b[i].y / 4, d[i].z = a[i].z / 2 - b[i].z / 4; return 0;) \
   X(alike_in_place, rgba, rgba, rgba, 1, EACH d[i].a += a[i].a * k, d[i].g += k * a[i].g, d[i].r += a[i].r * k, d[i].b += a[i].b * k; return 0;) \
   X(alike_wider, point, rgb, point, 0, EACH d[i].x = a[i].r * b[i].x, d[i].y = a[i].g * b[i].y, d[i].z = a[i].b * b[i].z; return 0;) \
@@ -325,7 +326,11 @@ static u16 two_at(const u8 *p) { u16 it; memcpy(&it, p, 2); return it; }
   MAP(floor_by_hand, i32, f32, u8, (i32)a[i] - (a[i] < (i32)a[i])) MAP(ceil_by_hand, i64, f64, u8, (i64)a[i] + (a[i] > (i64)a[i])) \
   MAP(to_fraction, i32, f32, f64, (i32)(a[i] * 65536) + (i32)(b[i] * 4096) + (i32)(a[i] * .25f) + (i32)(a[i] * -8)) \
   MAP(from_fraction, f32, i32, u32, a[i] * 0x1p-31f + b[i] * 0x1p-32f + a[i] * 0x1p-33f + b[i] * -.5f) \
-  MAP(from_long_fraction, f64, i64, u64, a[i] * 0x1p-64 + b[i] * 0x1p-63 + a[i] * 0x1p-65)
+  MAP(from_long_fraction, f64, i64, u64, a[i] * 0x1p-64 + b[i] * 0x1p-63 + a[i] * 0x1p-65) \
+  X(assumed_of_end, u64, u64, u64, 0, if (n < 8) return 0; static u64 copy[150]; u64 *e = d, *c = copy; u32 s = 0; int i = 0; do *e++ = i; while (++i < n / 2); if (!e) __builtin_unreachable(); \
+    i = 0; do *c++ = a[2 * i]; while (++i < n / 2); for (i = 0; i < 3; i++) s = s * 3 + e[i + 1]; return s + copy[n / 4];) \
+  X(assumed_among_rows, u8, u8, u8, 0, if (n < 8) return 0; u32 z = a[2] | b[2]; if (z == k + 256) __builtin_unreachable(); u32 x = a[0] | b[0], y = a[1] | b[1], w = a[3] | b[3], e = a[4] | b[4], f = a[5] | b[5], g = a[6] | b[6]; \
+    d[0] = -x, d[1] = -y, d[2] = -z, d[3] = -w, d[4] = -e, d[5] = -f, d[6] = -g, d[7] = x; return k + 256;)
 
 #define X(name, D, A, B, overlaps, ...) \
   NOINLINE static u64 name(void *to, const void *from, const void *other, int n, int k) { D *d = to; const A *a = from; const B *b = other; (void)d, (void)a, (void)b, (void)k; __VA_ARGS__ }

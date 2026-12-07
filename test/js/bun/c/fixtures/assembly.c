@@ -151,6 +151,13 @@ APART void copy(void *to, const void *from, size_t n) {
   asm volatile("1: ldrb w16, [%1], #1\n\tstrb w16, [%0], #1\n\tsubs %2, %2, #1\n\tb.ne 1b" : "+r"(to), "+r"(from), "+r"(n) : : "x16", "cc", "memory");
 #endif
 }
+APART wide pinned_beside_early(int n, wide step) {
+  wide sum, turns = 0;
+  if (n <= 0) return 0;
+  asm(EITHER("xorl %k0, %k0\n1: addq %3, %0; incq %2; decl %1; jnz 1b", "mov %0, #0\n1: add %0, %0, %3\n\tadd %2, %2, #1\n\tsubs %w1, %w1, #1\n\tb.ne 1b")
+      : "=&r"(sum), EITHER("+c", "+r")(n), "+r"(turns) : "r"(step) : "cc");
+  return sum + turns;
+}
 APART struct two swap(struct two p) { asm(EITHER("rolq $32, %0", "ror %0, %0, #32") : "+r"(p)); return p; }
 APART unsigned __int128 carry(unsigned __int128 x) {
 #ifdef __x86_64__
@@ -231,7 +238,7 @@ int main(void) {
       add(2, 3), in_and_out(1), tied(6, 7), low, high, memory(v), local(4), globals(), immediates(1), named(9, 2), modifiers(0x1204),
       add_doubles(1.5, 2) * 2, root(16), on_the_stack_of_x87(1, 3), is_less(1, 2), is_less(2, 1), first, second, word,
       sign(5), sign(0), sign(-5), next(1), next(INT32_MAX), left, loop(4), magnitude(-3), magnitude(4), register_variables(4), keeps(2, 3),
-      p.a, p.b, w >> 64, w, narrow(127), alternatives(4), dialects(1), intel(), by_name(), shift(1, 3), shift(3, 1), many(1, 2, 3, 4),
+      p.a, p.b, w >> 64, w, narrow(127), alternatives(4), dialects(1), intel(), by_name(), shift(1, 3), shift(3, 1), many(1, 2, 3, 4), pinned_beside_early(6, 7),
       field, side_effect(v), cast_output(), jumps_over(3), bits_of(1), constants(), stack_pointer(), never_reached(2), hidden(6),
       only_one_is_conditional(0), swapped(1, 2), by_way_of_macro(8, 2),
       at_file_scope(3, 4), local_label, to_static(), shared_macro(), within(), inner_label[0], naked(3), odd(),

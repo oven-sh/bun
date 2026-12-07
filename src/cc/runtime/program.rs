@@ -1,3 +1,4 @@
+use crate::known::{Found, Known};
 use crate::os::{Region, Undisturbed};
 use crate::segments::Segments;
 use crate::stack::{
@@ -7,7 +8,8 @@ use crate::stack::{
 use crate::{cpu, support};
 use bun_cc::relocatable::Role;
 use bun_cc::{
-    BYTES_OF_PROGRAM, Compiler, Diagnostic, Host, Interface, Machine, Memory, Options, Sink, Source,
+    BYTES_OF_PROGRAM, Compiler, Diagnostic, EXECUTABLE, Host, Interface, Machine, Memory, Options,
+    Sink, Source,
 };
 use bun_threading::Guarded;
 use core::ffi::{CStr, c_void};
@@ -172,6 +174,7 @@ pub enum Purpose {
 
 /// Its code may run for as long as it lives.
 pub struct Program {
+    _known: Option<Known>,
     context: Arc<Context>,
     interface: Interface,
     base: usize,
@@ -235,7 +238,15 @@ impl Program {
             *context.compiler.lock() = Some(compiler);
             Ok(interface)
         })?;
+        let itself = Arc::downgrade(&context);
+        let find_function = move |address, found: Found<'_>| {
+            if let Some(context) = itself.upgrade() {
+                context.with_compiler(|it| it.function_at(address).map(|it| found(it.0, it.1)));
+            }
+        };
+        let code = base + EXECUTABLE[1].start..base + EXECUTABLE[1].end;
         Ok(Program {
+            _known: runs.then(|| Known::new(code, Box::new(find_function))),
             context,
             interface,
             base,
@@ -292,15 +303,20 @@ impl Bound {
         bun_cc::segments::bind(&HostOf(system), segments, program, directory)
     }
 
-    /// Libraries are looked for in `directory` first.
+    /// For what Bun has written, so that a crash in it is one of Bun.
     pub fn from_relocatable(
         system: &dyn System,
         bytes: &[u8],
         directory: &[u8],
     ) -> Result<Bound, Diagnostic> {
-        Bound::from_copy(system, Segments::of_relocatable(bytes)?, directory)
+        let segments = Segments::of_relocatable(bytes)?;
+        Ok(Bound {
+            interface: Bound::bind(system, &segments, 0, directory)?,
+            _own: Some(segments),
+        })
     }
 
+    /// Libraries are looked for in `directory` first.
     pub fn from_copy(
         system: &dyn System,
         segments: Segments,
@@ -308,7 +324,7 @@ impl Bound {
     ) -> Result<Bound, Diagnostic> {
         Ok(Bound {
             interface: Bound::bind(system, &segments, 0, directory)?,
-            _own: Some(segments),
+            _own: Some(segments.known()),
         })
     }
 

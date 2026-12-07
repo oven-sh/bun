@@ -27,6 +27,7 @@ pub struct Layout {
     /// The start and the end of the `RUNTIME_FUNCTION`s.
     pub functions: [u32; 2],
     programs: u32,
+    names: u32,
 }
 
 impl Layout {
@@ -45,6 +46,7 @@ impl Layout {
             address: from.word()?,
             functions: [from.word()?, from.word()?],
             programs: from.word()?,
+            names: from.word()?,
         };
         let [first, last] = it.functions;
         let is_sound = [first, last, it.code, it.data, it.zeros, it.end].is_sorted()
@@ -314,6 +316,8 @@ pub fn place<'a>(
             }
         }
     }
+    let named = all.iter().flat_map(|it| &it.from.symbols);
+    let names = cursor.take(4 + named.map(|it| 12 + it.2.len()).sum::<usize>());
     let words_of_functions: usize = all.iter().map(|it| it.from.functions.0.len()).sum();
     let functions = cursor.take(placement.functions_ahead.len() + words_of_functions * 4);
     let functions = functions..cursor.at;
@@ -374,6 +378,13 @@ pub fn place<'a>(
             name,
         }));
     }
+    let mut at = write_words(&mut bytes, names, core::iter::once(symbols.len() as u32));
+    for it in &symbols {
+        let ahead = [it.at, it.size, it.name.len() as u32];
+        at = write_words(&mut bytes, at as u64, ahead.into_iter());
+        bytes[at..][..it.name.len()].copy_from_slice(it.name);
+        at += it.name.len();
+    }
     let tables = all.iter().map(|it| it.table as u32);
     write_words(&mut bytes, BYTES_OF_HEADER as u64, tables);
     let layout = Layout {
@@ -385,6 +396,7 @@ pub fn place<'a>(
         address: address as u32,
         functions: [functions.start as u32, functions.end as u32],
         programs: all.len() as u32,
+        names: names as u32,
     };
     let header = [
         VERSION,
@@ -398,6 +410,7 @@ pub fn place<'a>(
         layout.functions[0],
         layout.functions[1],
         layout.programs,
+        layout.names,
         // Tells the file from others.
         hash(&bytes),
     ];
@@ -408,6 +421,14 @@ pub fn place<'a>(
         layout,
         symbols,
     })
+}
+
+/// The name of the function whose code lies there.
+pub fn function_at(constants: &[u8], at: u32) -> Option<&[u8]> {
+    let mut from = Reader(constants.get(Layout::of(constants)?.names as usize..)?);
+    let all = (0..from.word()?).map_while(|_| Some((from.word()?, from.word()?, from.bytes()?)));
+    let mut found = all.filter(|&(start, size, _)| at.wrapping_sub(start) < size);
+    Some(found.next()?.2)
 }
 
 /// Segments in the memory in which they run.

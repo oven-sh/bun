@@ -1,5 +1,6 @@
 //! The code of the C files of a program that has been built.
 
+use bun_cc::Diagnostic;
 use bun_cc::segments::{BYTES_OF_HEADER, Layout};
 use bun_cc_runtime::Segments;
 use bun_core::Mutex;
@@ -16,10 +17,12 @@ pub(super) fn copy_ahead(relocatable: &'static [u8]) {
     COPIES.lock().extend(copy.map(|it| (relocatable, it)));
 }
 
-pub(super) fn take_copy_of(relocatable: &[u8]) -> Option<Segments> {
+pub(super) fn copy_of(relocatable: &[u8]) -> Result<Segments, Diagnostic> {
     let mut all = COPIES.lock();
-    let at = all.iter().position(|it| core::ptr::eq(it.0, relocatable))?;
-    Some(all.swap_remove(at).1)
+    match all.iter().position(|it| core::ptr::eq(it.0, relocatable)) {
+        Some(at) => Ok(all.swap_remove(at).1),
+        None => Segments::of_relocatable(relocatable),
+    }
 }
 
 /// They lie behind its payload.

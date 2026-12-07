@@ -334,6 +334,7 @@ dependencies = [
  "bun_cc_runtime",
  "bun_collections",
  "bun_core",
+ "bun_crash_handler",
  "bun_css",
  "bun_dispatch",
  "bun_dotenv",

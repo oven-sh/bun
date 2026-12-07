@@ -260,6 +260,25 @@ impl Sweep<'_> {
         let it = self.above.last_mut().expect("has this block");
         it.2 = mixed(it.2, condition);
     }
+    /// Whoever moves or replaces values takes no notice of assumptions.
+    fn is_within_reach(&self, condition: V, b: B) -> bool {
+        const MOST_VALUES: usize = 64;
+        let (f, mut all, mut next) = (&*self.f, vec![condition], 0);
+        while let Some(&v) = all.get(next) {
+            next += 1;
+            if f.at(v).floats() {
+                for it in f.operands(v) {
+                    all.extend((!all.contains(&it)).then_some(it));
+                }
+            } else if !f.has_been_passed(v) || !self.c.dominates(f.block_of[v], b) {
+                return false;
+            }
+            if all.len() > MOST_VALUES {
+                return false;
+            }
+        }
+        true
+    }
     fn operand(&mut self, old: V) -> V {
         let v = self.resolve(old);
         if self.is_settled && v == old && !self.f.has_news(v, 0) {
@@ -610,7 +629,8 @@ impl Sweep<'_> {
                 f.narrow(v, known_of_result(&d, d.ty, x, y));
             }
             ASSUME => {
-                if f.at(d.a).op == CONST {
+                let b = f.block_of[v];
+                if f.at(d.a).op == CONST || !self.is_within_reach(d.a, b) {
                     return false;
                 }
                 self.assume(d.a);
@@ -653,6 +673,7 @@ impl Sweep<'_> {
         self.f.block_mut(b).insts.reserve(old.len());
         for v in old {
             self.is_settled = is_settled && v < self.f.first_unseen;
+            self.f.mark_current(v);
             each_operand!(self.f, v, |it| self.operand(it));
             if self.f.at(v).ends_block() {
                 self.f.block_mut(b).insts.push(v);
@@ -689,6 +710,7 @@ pub(super) fn sweep(
         let (mut block, rank) = (core::mem::take(f.block_mut(b)), c.rank(b));
         for &phi in &block.phis {
             (f.insts[phi].c, f.insts[phi].x) = (phis, x);
+            f.mark_current(phi);
             phis += 1;
         }
         for &v in block.phis.iter().chain(&block.insts) {

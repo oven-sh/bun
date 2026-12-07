@@ -118,6 +118,21 @@ bun compile --trim main.c
 
 For [`--trim`](/compiler/size), a C file that JavaScript can call counts as a native addon if it uses Node-API or loads a shared library.
 
+### When the code crashes
+
+If C code that JavaScript has called crashes, Bun names the functions that were running, and does not send a crash report. `--minify-identifiers` leaves the names out of what `bun build` makes. A program that has been started with `bun main.c` ends as any other does.
+
+```txt
+panic(main thread): Segmentation fault at address 0x0
+oh no: C code has crashed. This indicates a bug in that code, or in how Bun has compiled it.
+
+C code on the stack:
+  copy_name (/app/parse.c)
+  parse (/app/parse.c)
+```
+
+Optimized code leaves gaps in the list. `BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER=1` turns the optimizer off, for `import`, `cc` and `bun build`. `__attribute__((optnone))` and `#pragma clang optimize off` do so for single functions.
+
 ---
 
 ## Usage (cc in `bun:ffi`)

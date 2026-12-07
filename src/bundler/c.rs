@@ -100,6 +100,7 @@ pub mod compiler {
     use bun_sys::DynLib;
     use core::ffi::{CStr, c_void};
     use core::mem::ManuallyDrop;
+    use core::sync::atomic::Ordering::Relaxed;
     use std::sync::Arc;
 
     pub type Find<'a> = &'a dyn Fn(&CStr) -> *const c_void;
@@ -112,9 +113,20 @@ pub mod compiler {
 
     impl Process {
         pub fn new(symbol: fn(&CStr, Find<'_>) -> *const c_void) -> Process {
+            bun_analytics::features::c_code.fetch_add(1, Relaxed);
+            tell_crash_handler();
             let libraries = Mutex::new(Vec::new());
             Process { symbol, libraries }
         }
+    }
+
+    fn tell_crash_handler() {
+        bun_crash_handler::report_crashes_in_c(bun_crash_handler::CCode {
+            is_code: bun_cc_runtime::is_code,
+            is_stand_in: bun_cc_runtime::is_stand_in,
+            describe_code_at: bun_cc_runtime::describe_code_at,
+            describe_work_of_this_thread: bun_cc_runtime::describe_work_of_this_thread,
+        });
     }
 
     #[cfg(windows)]
@@ -433,6 +445,8 @@ pub mod compiler {
         options.system_framework_dirs = target.directories_of_frameworks(sdk, bun_sys::exists);
         options.optimizes_after = env_var::BUN_DEBUG_C_OPTIMIZE_AFTER::get().map(|it| it as u32);
         options.waits_for_optimizer = options.optimizes_after.is_some();
+        options.never_optimizes |=
+            env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER.get() == Some(true);
         #[cfg(debug_assertions)]
         if let Some(words) = env_var::BUN_DEBUG_C_OPTIMIZER::get() {
             bun_cc::debug_optimizer(words, |text| {
@@ -524,7 +538,9 @@ pub mod compiler {
         } else if is_compiled(contents) {
             return Err(message_of(&damaged()));
         }
+        tell_crash_handler();
         let (contents, mut for_c) = (Some(contents), Options::new(target));
+        for_c.leaves_out_names = options.minify_identifiers;
         if role == Role::Library && callers == Callers::AreCompiledAhead {
             for_c.entries_for = Some(__bun_runtime_engine_for_c());
         }

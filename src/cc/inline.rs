@@ -373,6 +373,8 @@ impl Tu {
             i += 1;
             if !self.eat(lex::COMMA)? {
                 break;
+            } else if self.tok.k() == RP {
+                return self.err("expression expected");
             }
         }
         if param != end_of_params {
@@ -427,7 +429,7 @@ impl Tu {
         const PASSED_ON: u32 =
             FN_LOOPS | FN_ASM | FN_NO_TIER | FN_PUTS_OFF | FN_STRICT | FN_MAY_NOT_END;
         self.f.flags |= t.f.flags & PASSED_ON | FN_INLINED;
-        self.f.folds += 1;
+        self.f.folds = self.f.folds.wrapping_add(1);
         self.subst.truncate(map);
         if rmt == AGG {
             let e = Ex {

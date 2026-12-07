@@ -243,6 +243,11 @@ impl Tu {
         if it.operands.len() > MOST_OPERANDS {
             return self.err("too many operands");
         }
+        let base = self.args.n();
+        for operand in &it.operands {
+            self.args.push(operand.name);
+        }
+        self.require_different_names(base, "operands")?;
         self.expect(RP)?;
         Ok(it)
     }
@@ -269,6 +274,9 @@ impl Tu {
         if !matches!(e.k, E_VAR | E_MEM) || size.is_some_and(|it| it != self.t(e.ty).size) {
             return self.err("lvalue required");
         }
+        if self.kind(e.ty) != KARRAY {
+            self.require_modifiable(e)?;
+        }
         Ok(e)
     }
 
@@ -280,6 +288,10 @@ impl Tu {
             self.expect(RB)?;
         }
         let constraint = self.text_of_asm()?;
+        let sign = bun_highway::index_of_any_char(&constraint, b"=+").map(|it| constraint[it]);
+        if is_output != sign.is_some() {
+            return self.err("the constraints of outputs have = or +, and only they do");
+        }
         self.expect(LP)?;
         let mut e = if is_output {
             self.output_of_asm()?
@@ -294,7 +306,7 @@ impl Tu {
             e.n = self.stash(e.n);
         }
         self.expect(RP)?;
-        let first = (is_output && constraint.trim_ascii_start().starts_with(b"+")).then_some(e);
+        let first = (sign == Some(b'+')).then_some(e);
         Ok(Operand {
             name,
             constraint,

@@ -236,14 +236,18 @@ impl Tu {
     }
 
     /// Sees nothing of the program but types.
+    pub(crate) fn last_predefined(&mut self) -> u32 {
+        let name = self.intern_str(b"__fp16");
+        let mut s = self.idents[name].sym;
+        while self.syms[s].prev != 0 {
+            s = self.syms[s].prev;
+        }
+        s
+    }
     fn body_with(&mut self, text: &[u8]) -> Body {
         // What the lexer knows about the end of the text is no longer true.
         self.block = 0;
-        let mut last_predefined = self.intern_str(b"__fp16");
-        last_predefined = self.idents[last_predefined].sym;
-        while self.syms[last_predefined].prev != 0 {
-            last_predefined = self.syms[last_predefined].prev;
-        }
+        let last_predefined = self.last_predefined();
         Body {
             tu: self.index,
             p: self.place_of_text(text) as usize,

@@ -1,13 +1,15 @@
 //! Code that has been compiled beforehand, in the memory in which it runs.
+use crate::known::{Found, Known};
 use crate::os::{self, Room};
 use crate::stack::no_address_space;
 use bun_cc::relocatable::is_for;
-use bun_cc::segments::{Layout, Loaded, Placement, damaged, place};
+use bun_cc::segments::{Layout, Loaded, Placement, damaged, function_at, place};
 use bun_cc::{Diagnostic, Target};
 use core::ops::Range;
 
 /// Their code may run for as long as they live.
 pub struct Segments {
+    _known: Option<Known>,
     base: *mut u8,
     layout: Layout,
     _room: Option<Room>,
@@ -21,21 +23,39 @@ unsafe impl Sync for Segments {}
 impl Segments {
     fn within(room: Room, layout: Layout) -> Segments {
         Segments {
+            _known: None,
             base: room.base(),
             layout,
             _room: Some(room),
         }
     }
 
+    pub(crate) fn known(self) -> Segments {
+        let (base, Layout { code, data, .. }) = (self.base.expose_provenance(), self.layout);
+        let find_function = move |address: usize, found: Found<'_>| {
+            let constants = core::ptr::with_exposed_provenance(base);
+            // SAFETY: as in `constants`. `Known` ends ahead of them.
+            let constants = unsafe { core::slice::from_raw_parts(constants, code as usize) };
+            if let Some(name) = function_at(constants, (address - base) as u32) {
+                found(name, b"");
+            }
+        };
+        let code = base + code as usize..base + data as usize;
+        let _known = Some(Known::new(code, Box::new(find_function)));
+        Segments { _known, ..self }
+    }
+
     /// # Safety
     /// The system has loaded them there with the executable, and nothing else takes them.
     pub unsafe fn where_loaded(base: *mut u8, layout: Layout) -> Segments {
-        let _room = None;
-        Segments {
+        let (_known, _room) = (None, None);
+        let it = Segments {
+            _known,
             base,
             layout,
             _room,
-        }
+        };
+        it.known()
     }
 
     /// In memory that is first written and then run.
@@ -66,7 +86,7 @@ impl Segments {
     ) -> Option<Segments> {
         // SAFETY: as the caller says.
         let room = unsafe { Room::with_file(file, offset, layout, hint) }?;
-        Some(Segments::within(room, layout))
+        Some(Segments::within(room, layout).known())
     }
 
     /// # Safety
@@ -75,7 +95,7 @@ impl Segments {
     pub unsafe fn moved_from(loaded: *mut u8, layout: Layout, hint: usize) -> Option<Segments> {
         // SAFETY: as the caller says.
         let room = unsafe { Room::with_pages_from(loaded, layout, hint) }?;
-        Some(Segments::within(room, layout))
+        Some(Segments::within(room, layout).known())
     }
 }
 

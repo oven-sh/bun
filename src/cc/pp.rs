@@ -180,7 +180,13 @@ fn is_feature(name: &[u8], target: Target) -> bool {
             | b"tls"
     )
 }
+const SURROGATES: core::ops::Range<u32> = 0xd800..0xe000;
+pub(crate) fn names_no_character(c: u32) -> bool {
+    SURROGATES.contains(&c)
+}
 const MOST_NESTED_INCLUDES: usize = 200;
+/// In `conds`, beside whether a group has been switched on.
+const IS_BEHIND_ELSE: u8 = 2;
 /// In `once`: only `#import` leaves the file out.
 const JUST_ENTERED: u32 = 1 << 31;
 const MOST_BYTES_OF_LIST_OF_PARTS: u32 = 1 << 16;
@@ -310,10 +316,13 @@ impl Tu {
             _ => self.p,
         };
         let f = &self.g.files[self.file as usize];
-        let at = match self.frames.all().last() {
+        let (start, end) = (f.start as usize, (f.start + f.len) as usize);
+        let (at, msg) = match self.frames.all().last() {
             // In what stands for an `#embed`.
-            Some(it) if it.file == self.file && at > (f.start + f.len) as usize => it.p,
-            _ => at,
+            Some(it) if it.file == self.file && at > end => (it.p, msg),
+            _ if at < end => (at, msg),
+            _ => comment_that_goes_beyond(&self.g.text, start, end)
+                .map_or((at, msg), |it| (it, "unterminated comment")),
         };
         let line = self.line_at(self.file, at);
         let f = &self.g.files[self.file as usize];
@@ -526,7 +535,7 @@ impl Tu {
             self.lex_d();
             loop {
                 let mut t = self.lex_d();
-                if t.k() == RP {
+                if t.k() == RP && n == 0 {
                     break;
                 }
                 if n == params.len() {
@@ -535,19 +544,21 @@ impl Tu {
                 if t.k() == ELLIPSIS {
                     variadic = true;
                     params[n] = self.id_va_args;
-                } else if t.k() == IDENT {
+                } else if t.k() == IDENT && !params[..n].contains(&t.v()) {
                     params[n] = t.v();
                 } else {
                     return self.err_at(At::Macro, "bad macro parameter");
                 }
                 n += 1;
                 t = self.lex_d();
-                if t.k() == ELLIPSIS {
+                if t.k() == ELLIPSIS && !variadic {
                     variadic = true;
                     t = self.lex_d();
                 }
                 if t.k() == RP {
                     break;
+                } else if t.k() != COMMA || variadic {
+                    return self.err_at(At::Macro, "bad macro parameter");
                 }
             }
         }
@@ -595,6 +606,12 @@ impl Tu {
                 t = t.plus(DONE);
             }
             self.macro_toks.push(t);
+        }
+        let body = &self.macro_toks.all()[start as usize..];
+        if (body.first().into_iter().chain(body.last())).any(|it| it.k() == PASTE) {
+            return self.err_at(At::Macro, "this macro starts or ends with ##");
+        } else if is_fn && !self.asm.is_file_of_assembly && body.iter().any(|it| it.k() == HASH) {
+            return self.err_at(At::Macro, "no parameter follows the # in this macro");
         }
         let d = &mut self.macros[m];
         d.body = start;
@@ -652,7 +669,7 @@ impl Tu {
                 return Ok(true);
             }
             self.idents[t.v()].stop_batch();
-            self.skip_args()?;
+            self.skip_args(d.nparams != 0)?;
         }
         let start = self.toks.n();
         if d.pastes {
@@ -679,16 +696,15 @@ impl Tu {
         self.p += goes_on as usize;
         goes_on
     }
-    fn skip_args(&mut self) -> Res {
+    fn skip_args(&mut self, takes_some: bool) -> Res {
         let mut depth = 1;
-        while !self.ctxs.is_empty() || self.in_directive || self.cp != self.ce {
+        while !self.ctxs.is_empty() || self.in_directive || self.cp != self.ce || !takes_some {
             if self.cp == self.ce && !self.ctxs.is_empty() {
                 self.pop_ctx();
                 continue;
             }
             let t = self.raw_x()?;
             match t.k() {
-                LP => depth += 1,
                 RP => {
                     depth -= 1;
                     if depth == 0 {
@@ -700,7 +716,8 @@ impl Tu {
                 }
                 EOL if self.goes_on_in_next_line() => {}
                 EOL | ENDARG | EOF => return self.err_at(At::Macro, "unterminated macro call"),
-                _ => {}
+                _ if !takes_some => return self.err_at(At::Macro, "too many macro arguments"),
+                k => depth += (k == LP) as i32,
             }
         }
         loop {
@@ -1109,7 +1126,7 @@ impl Tu {
                     return Ok(false);
                 }
                 let a = self.raw_x()?;
-                self.skip_args()?;
+                self.skip_args(true)?;
                 let yes = a.k() == IDENT
                     && match sp {
                         B_HAS_BUILTIN => self.is_builtin(a.v()),
@@ -1228,7 +1245,10 @@ impl Tu {
                 while s[q] != close && s[q] != b'\n' && s[q] != 0 {
                     q += 1;
                 }
-                self.p = q + (s[q] == close) as usize;
+                if s[q] != close {
+                    return self.err_at(At::Text, "unterminated name of a file");
+                }
+                self.p = q + 1;
                 return Ok((s[p + 1..q].to_vec(), close == b'"'));
             }
         }
@@ -1237,11 +1257,16 @@ impl Tu {
             let s = self.spell(t);
             return Ok((s[1..s.len().max(2) - 1].to_vec(), true));
         }
+        if t.k() != LT {
+            return self.err_at(At::Text, "\"file\" or <file> expected");
+        }
         let mut name = Vec::new();
         loop {
             let t = self.next_x()?;
-            if t.k() == GT || t.k() == EOL || t.k() == EOF {
+            if t.k() == GT {
                 return Ok((name, false));
+            } else if t.k() == EOL || t.k() == EOF {
+                return self.err_at(At::Text, "unterminated name of a file");
             }
             name.extend_from_slice(self.spell(t));
         }
@@ -1296,13 +1321,12 @@ impl Tu {
     }
     #[inline(never)]
     pub(crate) fn pop_file(&mut self) -> Res<bool> {
-        if self.frames.is_empty() {
+        if self.has_group_open() {
+            return self.err_at(At::Text, "unterminated #if");
+        } else if self.frames.is_empty() {
             return Ok(false);
         }
         let f = self.frames.pop();
-        if self.conds.n() != f.conds {
-            return self.err_at(At::Text, "unterminated #if");
-        }
         self.p = f.p;
         self.file = f.file;
         self.dir = f.dir;
@@ -1310,6 +1334,41 @@ impl Tu {
         self.guard_depth = f.guard_depth;
         self.presumed = f.presumed;
         Ok(true)
+    }
+    /// In this file.
+    fn has_group_open(&self) -> bool {
+        self.conds.n() != self.frames.all().last().map_or(0, |it| it.conds)
+    }
+    /// A body that is read late may start inside of a group.
+    fn require_open_group(&mut self) -> Res {
+        if !self.has_group_open() && self.mac_limit == u32::MAX {
+            return self.err_at(At::Text, "there is no #if ahead of this");
+        }
+        Ok(())
+    }
+    fn note_alternative(&mut self, directive: u8) -> Res {
+        if *self.conds.last() & IS_BEHIND_ELSE != 0 {
+            return self.err_at(At::Text, "there is an #else ahead of this");
+        }
+        *self.conds.last() |= (directive == D_ELSE) as u8 * IS_BEHIND_ELSE;
+        if self.guard_depth + 1 == self.conds.n() {
+            self.guard = 0;
+        }
+        Ok(())
+    }
+    #[cold]
+    fn other_directive(&mut self, t: Tok) -> Res {
+        let start_of_file = self.g.files[self.file as usize].start as usize;
+        let is_allowed = match t.k() {
+            IDENT => matches!(self.name(t.v()), b"sccs" | b"assert" | b"unassert"),
+            NOT => self.p == start_of_file + b"#!".len(),
+            k => k == EOL,
+        };
+        if !is_allowed && !self.asm.is_file_of_assembly {
+            return self.err_at(At::Text, "unknown directive");
+        }
+        self.end_line();
+        Ok(())
     }
     fn end_line(&mut self) {
         let mut x = false;
@@ -1487,12 +1546,14 @@ impl Tu {
             return self.line(t);
         }
         if t.k() != IDENT {
-            self.end_line();
-            return Ok(());
+            return self.other_directive(t);
         }
         match self.idents[t.v()].special {
             D_DEFINE => {
                 let n = self.macro_name()?;
+                if self.idents[n.v()].special == S_DEFINED {
+                    return self.err_at(At::Text, "defined cannot be the name of a macro");
+                }
                 let is_fn = self.g.text[self.p] == b'(';
                 let at = self.p as u32;
                 let mut unbalanced = false;
@@ -1532,17 +1593,18 @@ impl Tu {
                     self.skip_group()?;
                 }
             }
-            D_ELIF | D_ELSE | D_ELIFDEF | D_ELIFNDEF => {
+            d @ (D_ELIF | D_ELSE | D_ELIFDEF | D_ELIFNDEF) => {
+                self.require_open_group()?;
                 if self.conds.is_empty() {
-                    // A body that is read late may start inside of a group.
                     self.conds.push(1);
                 }
-                if self.guard_depth + 1 == self.conds.n() {
-                    self.guard = 0;
-                }
+                self.note_alternative(d)?;
                 self.skip_group()?;
             }
-            D_ENDIF => self.endif(),
+            D_ENDIF => {
+                self.require_open_group()?;
+                self.endif();
+            }
             directive @ (D_INCLUDE | D_INCLUDE_NEXT | D_IMPORT) => {
                 self.in_directive = true;
                 self.include(directive)?
@@ -1561,22 +1623,27 @@ impl Tu {
                 let number = self.next_x()?;
                 self.line(number)?;
             }
-            _ => self.end_line(),
+            D_WARNING | D_IDENT => self.end_line(),
+            _ => self.other_directive(t)?,
         }
         Ok(())
     }
     fn line(&mut self, number: Tok) -> Res {
-        if number.k() != NUM {
+        let name = self.next_x()?;
+        let is_digit = |it: &u8| it.is_ascii_digit() || *it == b'\'';
+        let is_sound = number.k() == NUM
+            && self.spell(number).iter().all(is_digit)
+            && (name.k() == EOL || self.spell(name).starts_with(b"\""));
+        if !is_sound && (number.k() != NUM || !self.asm.is_file_of_assembly) {
             return self.err("bad #line");
         }
-        let name = self.next_x()?;
         self.drop_ctxs();
         self.in_directive = false;
         self.end_line();
         if name.k() == STR {
             self.presumed.name = name.v();
         }
-        let digits = self.spell(number).iter().take_while(|c| c.is_ascii_digit());
+        let digits = self.spell(number).iter().filter(|c| c.is_ascii_digit());
         let next = digits.fold(0, |n: i32, c| {
             n.saturating_mul(10).saturating_add((c - b'0') as i32)
         });
@@ -1623,10 +1690,8 @@ impl Tu {
                     depth -= 1;
                 }
                 d @ (D_ELIF | D_ELSE | D_ELIFDEF | D_ELIFNDEF) if depth == 0 => {
-                    if self.guard_depth + 1 == self.conds.n() {
-                        self.guard = 0;
-                    }
-                    if *self.conds.last() != 0 {
+                    self.note_alternative(d)?;
+                    if *self.conds.last() & 1 != 0 {
                         continue;
                     }
                     let yes = match d {
@@ -1638,7 +1703,7 @@ impl Tu {
                         }
                     };
                     if yes {
-                        *self.conds.last() = 1;
+                        *self.conds.last() |= 1;
                         self.end_line();
                         return Ok(());
                     }
@@ -1803,13 +1868,26 @@ impl Tu {
             return Ok(c);
         }
         self.ptok = self.next_x()?;
-        let a = self.pp_cond()?;
+        let a = self.pp_unless(c.v == 0, Self::pp_cond)?;
+        if self.ptok.k() != COLON {
+            return self.err("bad #if");
+        }
         self.ptok = self.next_x()?;
-        let b = self.pp_cond()?;
+        let b = self.pp_unless(c.v != 0, Self::pp_cond)?;
         Ok(PpVal {
             v: if c.v != 0 { a.v } else { b.v },
             u: a.u || b.u,
         })
+    }
+    fn pp_unless(
+        &mut self,
+        is_decided: bool,
+        read: impl FnOnce(&mut Self) -> Res<PpVal>,
+    ) -> Res<PpVal> {
+        self.conditions_decided += is_decided as u32;
+        let v = read(self)?;
+        self.conditions_decided -= is_decided as u32;
+        Ok(v)
     }
     fn pp_binary(&mut self, min: u8) -> Res<PpVal> {
         let mut l = self.pp_unary()?;
@@ -1820,7 +1898,8 @@ impl Tu {
                 return Ok(l);
             }
             self.ptok = self.next_x()?;
-            let r = self.pp_binary(prec + 1)?;
+            let is_decided = (k == ANDAND && l.v == 0) || (k == OROR && l.v != 0);
+            let r = self.pp_unless(is_decided, |it| it.pp_binary(prec + 1))?;
             let u = l.u || r.u;
             let (a, b) = (l.v, r.v);
             let flag = |x: bool| PpVal {
@@ -1832,6 +1911,9 @@ impl Tu {
                     v: a.wrapping_mul(b),
                     u,
                 },
+                SLASH | PERCENT if b == 0 && self.conditions_decided == 0 => {
+                    return self.err("division by zero in #if");
+                }
                 SLASH | PERCENT if b == 0 => PpVal { v: 0, u },
                 SLASH => PpVal {
                     v: if u {
@@ -1896,8 +1978,8 @@ impl Tu {
                 return self.err("macro name expected");
             }
             let yes = self.is_defined(n.v());
-            if paren {
-                self.raw_x()?;
+            if paren && self.raw_x()?.k() != RP {
+                return self.err("')' expected");
             }
             self.ptok = self.next_x()?;
             return Ok(PpVal {
@@ -1912,6 +1994,9 @@ impl Tu {
                 if fl & 8 != 0 {
                     let at = self.without_separators(t.v());
                     (v, fl) = self.parse_int(at);
+                }
+                if fl & 8 != 0 {
+                    return self.err("integer required");
                 }
                 Ok(PpVal {
                     v: v as i64,
@@ -1984,22 +2069,27 @@ impl Tu {
                 v = v << 4 | ((s[p] & 15) + 9 * (s[p] >> 6)) as u64;
                 p += 1;
             }
-        } else if s[p + 1] | 32 == b'b' {
+            if p == at as usize + 2 {
+                return (0, 8);
+            }
+        } else if s[p + 1] | 32 == b'b' && matches!(s[p + 2], b'0' | b'1') {
             p += 2;
             while s[p] == b'0' || s[p] == b'1' {
                 v = v << 1 | (s[p] - b'0') as u64;
                 p += 1;
             }
         } else {
-            while s[p].is_ascii_digit() {
+            p += (s[p + 1] | 32 == b'o' && s[p + 2].is_ascii_digit()) as usize * 2;
+            while (b'0'..=b'7').contains(&s[p]) {
                 v = v << 3 | (s[p] - b'0') as u64;
                 p += 1;
             }
         }
         loop {
             match s[p] {
-                b'u' | b'U' => fl |= 1,
-                b'l' | b'L' => fl |= 2 | (fl & 2) << 3,
+                b'u' | b'U' if fl & 1 == 0 => fl |= 1,
+                b'l' | b'L' if fl & 2 == 0 => fl |= 2,
+                c @ (b'l' | b'L') if fl & 16 == 0 && s[p - 1] == c => fl |= 16,
                 b'i' | b'I' if self.g.options.target.follows_microsoft() => {
                     return match chunk(s, p + 1) {
                         [b'6', b'4'] => (v, fl | 18),
@@ -2084,8 +2174,9 @@ impl Tu {
                     *p += 1;
                     left -= 1;
                 }
-                *is_ucn = c != b'x';
-                v
+                let is_cut = if c == b'x' { left == 99 } else { left != 0 };
+                *is_ucn = c != b'x' || is_cut;
+                if is_cut { SURROGATES.start } else { v }
             }
             c => c as u32,
         })
@@ -2109,7 +2200,11 @@ impl Tu {
             if s[p] == b'\n' || s[p] == 0 {
                 return self.err("unterminated character constant");
             }
-            if let Some(c) = Self::unescape(s, &mut p, pfx != 0, &mut false) {
+            let mut is_ucn = false;
+            if let Some(c) = Self::unescape(s, &mut p, pfx != 0, &mut is_ucn) {
+                if is_ucn && names_no_character(c) {
+                    return self.err("bad escape sequence");
+                }
                 v = if pfx != 0 {
                     c as i32
                 } else {
@@ -2117,6 +2212,9 @@ impl Tu {
                 };
                 n += 1;
             }
+        }
+        if n == 0 {
+            return self.err("empty character constant");
         }
         Ok((
             if pfx == 0 && n == 1 && !char_is_unsigned {

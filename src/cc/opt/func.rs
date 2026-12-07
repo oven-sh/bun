@@ -555,6 +555,10 @@ impl Func {
     pub(super) fn is_current(&self, v: V) -> bool {
         self.epoch_of[v] == self.epoch || !self.at(v).floats() || self.at(v).op <= LABELADDR
     }
+    /// By the sweep, of what is pinned.
+    pub(super) fn has_been_passed(&self, v: V) -> bool {
+        self.epoch_of[v] == self.epoch
+    }
     pub(super) fn mark_current(&mut self, v: V) {
         self.epoch_of[v] = self.epoch;
     }

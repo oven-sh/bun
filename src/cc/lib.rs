@@ -10,6 +10,7 @@ mod abi;
 mod arm64;
 mod asm;
 mod builtin;
+mod checks;
 mod complex;
 mod decl;
 mod entries;
@@ -49,6 +50,7 @@ pub use float::{float_from_half, half_from_double, half_from_long_double};
 pub use link::{BYTES_OF_PROGRAM, EXECUTABLE};
 #[cfg(debug_assertions)]
 pub use opt::debug::debug_optimizer;
+pub use opt::{Name, function_being_optimized};
 pub use program::{
     Compiler, Diagnostic, Export, Host, Interface, Library, Machine, Memory, Options, Signature,
     Sink, Source, ValueType,

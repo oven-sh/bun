@@ -2,10 +2,12 @@
 #include_next <stdint.h>
 #elif !defined _STDINT_H
 #define _STDINT_H
-#define __bun_cc_types(n)                                                    \
-    typedef __INT##n##_TYPE__ int##n##_t, int_least##n##_t, int_fast##n##_t; \
-    typedef __UINT##n##_TYPE__ uint##n##_t, uint_least##n##_t, uint_fast##n##_t;
-__bun_cc_types(8) __bun_cc_types(16) __bun_cc_types(32) __bun_cc_types(64) typedef __INTPTR_TYPE__ intptr_t;
+#define __bun_cc_types(n, fast)                                \
+    typedef __INT##n##_TYPE__ int##n##_t, int_least##n##_t;    \
+    typedef __UINT##n##_TYPE__ uint##n##_t, uint_least##n##_t; \
+    typedef __INT##fast##_TYPE__ int_fast##n##_t;              \
+    typedef __UINT##fast##_TYPE__ uint_fast##n##_t;
+__bun_cc_types(8, 8) __bun_cc_types(16, 32) __bun_cc_types(32, 32) __bun_cc_types(64, 64) typedef __INTPTR_TYPE__ intptr_t;
 typedef __UINTPTR_TYPE__ uintptr_t;
 typedef __INTMAX_TYPE__ intmax_t;
 typedef __UINTMAX_TYPE__ uintmax_t;
@@ -51,9 +53,9 @@ typedef __UINTMAX_TYPE__ uintmax_t;
 #define INT_FAST8_MAX __INT8_MAX__
 #define INT_FAST8_MIN (-__INT8_MAX__ - 1)
 #define UINT_FAST8_MAX __UINT8_MAX__
-#define INT_FAST16_MAX __INT16_MAX__
-#define INT_FAST16_MIN (-__INT16_MAX__ - 1)
-#define UINT_FAST16_MAX __UINT16_MAX__
+#define INT_FAST16_MAX __INT32_MAX__
+#define INT_FAST16_MIN (-__INT32_MAX__ - 1)
+#define UINT_FAST16_MAX __UINT32_MAX__
 #define INT_FAST32_MAX __INT32_MAX__
 #define INT_FAST32_MIN (-__INT32_MAX__ - 1)
 #define UINT_FAST32_MAX __UINT32_MAX__

@@ -1,3 +1,4 @@
+use crate::checks::{go_together, may_be_repeated};
 use crate::expr::*;
 use crate::init::Initializer;
 use crate::ir::{self, *};
@@ -53,6 +54,10 @@ const A_SPREADS: u32 = 1 << 22;
 pub(crate) const A_CONSTEXPR: u32 = 1 << 23;
 const A_WEAKREF: u32 = 1 << 24;
 pub(crate) const A_COLD: u32 = 1 << 25;
+/// There are no specifiers.
+const A_NONE: u32 = 1 << 26;
+const A_AUTO: u32 = 1 << 27;
+pub(crate) const A_NO_TYPE: u32 = 1 << 28;
 /// In `mode`, beside the number of bytes.
 const MODE_OF_FLOAT: u8 = 32;
 const MODE_OF_VECTOR: u8 = 64;
@@ -139,9 +144,12 @@ pub(crate) enum DeclOp {
     },
     VariableArray {
         len: u32,
+        known: Option<i64>,
     },
     Function(Ty),
 }
+
+const TWO_TYPES: &str = "two types in one declaration, where a ';' may be missing";
 
 fn is_known_vendor(name: &[u8]) -> bool {
     matches!(name, b"gnu" | b"__gnu__" | b"clang" | b"_Clang")
@@ -221,6 +229,9 @@ impl Tu {
                     let name = self.identifier_or_keyword()?;
                     self.next()?;
                     self.attribute(self.idents[name].special, is_declspec, at)?;
+                    if !is_declspec && self.tok.k() != RP {
+                        self.expect(lex::COMMA)?;
+                    }
                 }
             }
             self.next()?;
@@ -501,8 +512,13 @@ impl Tu {
         };
         let (mut seen, mut longs, mut q, mut is_private) = (0u32, 0, 0, false);
         let (mut atomic, mut is_complex, mut is_auto) = (false, false, false);
+        let mut turns = 0;
         loop {
             let k = self.tok.k();
+            turns += 1;
+            if (K_STRUCT..=K_VALIST).contains(&k) && (seen != 0 || s.ty != u32::MAX) {
+                return self.err(TWO_TYPES);
+            }
             match k {
                 IDENT => {
                     if seen != 0 || s.ty != u32::MAX {
@@ -521,11 +537,21 @@ impl Tu {
                     s.ty = d.ty;
                 }
                 K_VOID..=K_INT128 => {
+                    let is_again = seen & 1 << (k - K_VOID) != 0;
+                    if s.ty != u32::MAX || (is_again && !may_be_repeated(k)) {
+                        return self.err(TWO_TYPES);
+                    }
                     seen |= 1 << (k - K_VOID);
                     longs += (k == K_LONG) as u32;
                 }
                 K_CONST => q |= Q_CONST,
                 K_TYPEDEF..=K_REGISTER => {
+                    if s.storage != 0
+                        && s.storage != k
+                        && !self.g.options.target.follows_microsoft()
+                    {
+                        return self.err("more than one storage class");
+                    }
                     s.storage = k;
                     is_private = k == K_EXTERN && self.spell(self.tok) != b"extern";
                 }
@@ -601,7 +627,15 @@ impl Tu {
             }
             self.next()?;
         }
+        s.at.fl |= ((turns == 1) as u32 * A_NONE) | (is_auto as u32 * A_AUTO);
         if s.ty == u32::MAX {
+            // `__int64` counts twice.
+            if longs > 2 && self.g.options.target.follows_microsoft() {
+                longs = 2;
+            }
+            if !seen.is_power_of_two() && !go_together(seen, longs) || longs > 2 {
+                return self.err("these keywords do not make a type");
+            }
             let has = |k: u8| seen & 1 << (k - K_VOID) != 0;
             let u = has(K_UNSIGNED) as u32 * 4;
             s.ty = if has(K_CHAR) {
@@ -627,7 +661,7 @@ impl Tu {
             } else if has(K_INT128) {
                 T_I128 + u
             } else {
-                s.at.fl |= (is_auto && seen == 0) as u32 * A_AUTOTYPE;
+                s.at.fl |= (seen == 0) as u32 * (A_NO_TYPE | (is_auto as u32 * A_AUTOTYPE));
                 T_INT + u
             };
         }
@@ -635,6 +669,11 @@ impl Tu {
             s.storage = K_STATIC;
         } else if is_private && s.at.fl & A_INLINE != 0 {
             s.storage = 0;
+        }
+        if (s.storage == K_TYPEDEF && s.at.fl & A_THREAD != 0)
+            || (s.storage != 0 && s.at.fl & (A_AUTO | A_AUTOTYPE | A_CONSTEXPR) == A_AUTO)
+        {
+            return self.err("more than one storage class");
         }
         if is_complex {
             s.ty = self.complex_of(s.ty)?;
@@ -716,18 +755,27 @@ impl Tu {
             self.is_type_of_member = false;
             if self.tok.k() == K_STATIC_ASSERT {
                 continue;
+            } else if s.at.fl & A_NONE != 0 {
+                return self.type_expected();
+            } else if s.storage != 0 || s.at.fl & (A_AUTO | A_THREAD | A_INLINE) != 0 {
+                return self.err("a member has no storage class");
             }
-            loop {
+            for is_first in core::iter::once(true).chain(core::iter::repeat(false)) {
                 let (mut name, mut mat, mut mty) = (0, s.at, s.ty);
-                if self.tok.k() != COLON && self.tok.k() != SEMI {
+                if self.tok.k() != COLON && !(is_first && matches!(self.tok.k(), SEMI | RC)) {
                     mty = self.declarator(s.ty, &mut name, &mut mat)?;
+                    if name == 0 {
+                        return self.err("identifier expected");
+                    }
                 }
                 let (mut is_bf, mut w) = (false, 0);
                 if self.eat(COLON)? {
                     is_bf = true;
                     let bits = self.const_int()?;
-                    if !(KBOOL..=KU128).contains(&self.kind(mty))
+                    if !self.is_int(mty)
+                        || self.is_incomplete(mty)
                         || !((name != 0) as i64..=self.t(mty).size * 8).contains(&bits)
+                        || (self.kind(mty) == KBOOL && bits > 1)
                     {
                         return self.err("bad bit-field");
                     }
@@ -738,7 +786,10 @@ impl Tu {
                     mty = self.apply_mode(mty, &mut mat)?;
                 }
                 if self.kind(mty) == KVLA {
-                    return self.err("unsupported: variable length member");
+                    mty = self.with_fixed_length(mty)?;
+                    if self.kind(mty) == KVLA {
+                        return self.err("unsupported: variable length member");
+                    }
                 }
                 let is_anonymous = |me: &Self| {
                     s.at.fl & A_WITHOUT_TAG != 0
@@ -762,6 +813,9 @@ impl Tu {
             if self.tok.k() != RC {
                 self.expect(SEMI)?;
             }
+        }
+        if self.t(ty).size >= 0 {
+            return self.err("the tag has been defined within its own definition");
         }
         let pack = self.pack as u64;
         self.next()?;
@@ -798,8 +852,10 @@ impl Tu {
         }
         let nall = self.members.n() - first;
         let has_volatile = (first..first + n).any(|i| self.has_volatile_parts(self.members[i].ty));
+        let has_const = (self.members.slice(first, first + n).iter())
+            .any(|it| self.has_constant_parts(it.ty & !((it.name == 0) as u32 * Q_CONST)));
         let t = self.tm(ty);
-        t.fl |= has_volatile as u8 * TF_HAS_VOLATILE;
+        t.fl |= (has_volatile as u8 * TF_HAS_VOLATILE) | (has_const as u8 * TF_HAS_CONST);
         t.size = size as i64;
         t.align = layout.align as u32;
         t.align_of_members = layout.align_of_members.min(16) as u8;
@@ -810,6 +866,7 @@ impl Tu {
         if at.fl & A_TRANSPARENT != 0 {
             t.fl |= TF_TRANSPARENT;
         }
+        self.check_members(ty)?;
         if !self.atomic_but_incomplete.is_empty() {
             self.complete_atomic_types(ty);
         }
@@ -996,6 +1053,7 @@ impl Tu {
         let fresh = |s: &mut Self| {
             let t = s.new_type(KUINT, I32, 4, 4, 0);
             s.make_enumeration_like(t, if are_int { T_INT } else { T_UINT });
+            s.tm(t).nall = are_int as u32;
             t
         };
         let tag = self.tok;
@@ -1020,6 +1078,7 @@ impl Tu {
         }
         if let Some(fixed) = fixed {
             self.make_enumeration_like(ty, fixed);
+            self.tm(ty).nall = 1;
         }
         if has_tag && self.tok.k() != LC {
             return Ok(ty);
@@ -1027,8 +1086,13 @@ impl Tu {
         self.expect(LC)?;
         let (mut v, mut lo, mut hi) = (0i128, 0i128, 0i128);
         let first = self.syms.n();
+        let is_again = core::mem::replace(&mut self.tm(ty).n, 1) != 0;
+        if self.tok.k() == RC && !are_int {
+            return self.err("identifier expected");
+        }
         while self.tok.k() != RC {
             let id = self.identifier()?;
+            let former = self.declared_here(id);
             self.next()?;
             self.attributes(&mut Attr::default())?;
             if self.eat(ASSIGN)? {
@@ -1039,6 +1103,10 @@ impl Tu {
             }
             if fixed.is_some_and(|it| !self.holds(it, v)) {
                 return self.err("the value does not fit the type of the enumeration");
+            }
+            let is_same = |it: Sym| (it.kind, it.v, it.val) == (SY_ENUM, ty, v as i64);
+            if former.map_or(is_again, |it| !is_again || !is_same(it)) {
+                return self.redefinition(if is_again { tag.v() } else { id });
             }
             let s = self.declare(
                 id,
@@ -1085,6 +1153,7 @@ impl Tu {
         } + (lo >= 0) as u32 * 4;
         let like = if are_int { T_INT } else { like };
         self.make_enumeration_like(ty, fixed.unwrap_or(like));
+        self.tm(ty).nall = 1;
         if !self.holds(T_INT, lo) || !self.holds(T_INT, hi) {
             let all = self.syms.slice_mut(first, self.syms.n()).iter_mut();
             all.filter(|s| s.kind == SY_ENUM && s.v == ty)
@@ -1190,12 +1259,15 @@ impl Tu {
                     block | qualifiers & 3
                 }
                 DeclOp::Array { len } => self.array_of(ty, len)?,
-                DeclOp::VariableArray { len } => {
+                DeclOp::VariableArray { len, known } => {
                     let size = self.size_node(ty);
                     let bytes = self.bin(MUL, I64, len, size);
-                    self.vla_of(ty, bytes)
+                    self.vla_of(ty, bytes, known)
                 }
                 DeclOp::Function(f) => {
+                    if matches!(self.kind(ty), KARRAY | KVLA | KFUNC) {
+                        return self.err_about("a function cannot return", ty);
+                    }
                     self.tm(f).base = ty;
                     f
                 }
@@ -1253,12 +1325,17 @@ impl Tu {
                 let mut op = DeclOp::Array { len: -1 };
                 if self.tok.k() == STAR && self.peek()?.k() == RB {
                     self.next()?;
+                    op = DeclOp::Array { len: LEFT_OPEN };
                 } else if self.tok.k() != RB {
                     if !matches!(self.tok.k(), NUM | SMALL) || self.peek()?.k() != RB {
                         self.declare_parameters();
                     }
                     let folds = self.f.folds;
                     let e = self.assignment()?;
+                    let e = self.rv(e)?;
+                    if !self.is_int(e.ty) {
+                        return self.err_about("the size of an array cannot be of type", e.ty);
+                    }
                     let n = self.conv(e, T_LLONG)?;
                     if self.is_const(n) && (folds == self.f.folds || self.depth == 0) {
                         let len = self.nd(n).imm();
@@ -1269,7 +1346,13 @@ impl Tu {
                     } else if self.depth == 0 {
                         return self.err("array size is not constant");
                     } else {
-                        op = DeclOp::VariableArray { len: self.stash(n) };
+                        let is_known = self.is_const(n)
+                            && self.nd(n).imm() >= 0
+                            && has_only_read_constants(self.f.folds, folds);
+                        op = DeclOp::VariableArray {
+                            known: is_known.then(|| self.nd(n).imm()),
+                            len: self.stash(n),
+                        };
                     }
                 }
                 self.expect(RB)?;
@@ -1346,8 +1429,11 @@ impl Tu {
                     name: self.tok.v(),
                     var: 0,
                 });
+                let name = self.tok;
                 self.expect(IDENT)?;
-                if !self.eat(lex::COMMA)? {
+                if matches!(self.tok.k(), IDENT | STAR) {
+                    return self.unknown_type(name);
+                } else if !self.eat(lex::COMMA)? {
                     break;
                 }
             }
@@ -1358,29 +1444,35 @@ impl Tu {
                     break;
                 }
                 let mut s = self.specifiers()?;
+                if s.at.fl & A_NONE != 0 {
+                    return self.type_expected();
+                } else if !matches!(s.storage, 0 | K_REGISTER) || s.at.fl & (A_AUTO | A_THREAD) != 0
+                {
+                    return self.err("a parameter has no storage class but register");
+                }
                 let mut name = 0;
                 let mut ty = self.declarator(s.ty, &mut name, &mut s.at)?;
                 if self.tok.k() == K_ATTRIBUTE {
                     self.attributes(&mut s.at)?;
                 }
                 if self.kind(ty) == KVOID {
-                    if name != 0 {
-                        return self.err("parameter has incomplete type");
+                    if name != 0 || ty & 3 != 0 || s.storage != 0 || base != self.param_stack.n() {
+                        return self.err_about("a parameter cannot be of type", ty);
                     }
                     break;
                 }
                 if s.at.mode != 0 {
                     ty = self.apply_mode(ty, &mut s.at)?;
                 }
-                let mut ty = self.adjust_parameter(ty);
-                if self.t(ty).fl & TF_TRANSPARENT != 0 && name == 0 {
-                    ty = self.members[self.t(ty).first].ty;
-                }
+                let ty = self.adjust_parameter(ty);
                 self.param_stack.push(Param { ty, name, var: 0 });
                 if !self.eat(lex::COMMA)? {
                     break;
                 }
             }
+        }
+        if self.param_stack.n() - base > 1 {
+            self.check_parameters(base)?;
         }
         self.expect(RP)?;
         self.depth -= 1;
@@ -1406,7 +1498,9 @@ impl Tu {
     }
     pub(crate) fn type_name_with_storage(&mut self) -> Res<Spec> {
         let mut s = self.specifiers()?;
-        if self.tok.k() != RP && self.tok.k() != lex::COMMA {
+        if s.at.fl & A_NONE != 0 {
+            return self.type_expected();
+        } else if self.tok.k() != RP && self.tok.k() != lex::COMMA {
             s.ty = self.declarator(s.ty, &mut 0, &mut s.at)?;
             if s.at.mode != 0 {
                 s.ty = self.apply_mode(s.ty, &mut s.at)?;
@@ -1563,18 +1657,18 @@ impl Tu {
             None => Initializer::Absent,
         })
     }
-    fn typedef(&mut self, name: u32, mut ty: Ty, at: &Attr) {
+    fn typedef(&mut self, name: u32, mut ty: Ty, at: &Attr) -> Res {
+        let is_news = self.check_typedef(name, ty)?;
         if at.align != 0 {
             ty = self.aligned_type(ty, at.align);
         }
-        if at.fl & A_TRANSPARENT != 0 {
+        if at.fl & A_TRANSPARENT != 0 && self.kind(ty) == KUNION {
             self.tm(ty).fl |= TF_TRANSPARENT;
         }
-        let s = self.idents[name].sym;
-        if self.depth == 0 && self.syms[s].kind == SY_TYPEDEF && self.syms[s].v == 0 {
-            return;
+        if is_news {
+            self.declare(name, SY_TYPEDEF, ty, 0);
         }
-        self.declare(name, SY_TYPEDEF, ty, 0);
+        Ok(())
     }
     pub(crate) fn qualifiers_of_elements(&self, mut ty: Ty) -> u32 {
         let mut qualifiers = ty & 3;
@@ -1596,6 +1690,9 @@ impl Tu {
         let g = self.gsym_of(s);
         let ty = self.syms[s].ty;
         let t = *self.t(ty);
+        if t.kind == KVOID {
+            return self.err_about("incomplete type", ty);
+        }
         let align = t.align.max(at.align).max(self.g.link.syms[g].align).max(
             if t.kind == KARRAY && (t.size >= 16 || t.size < 0) {
                 16
@@ -1613,7 +1710,7 @@ impl Tu {
                 Section::OfCallbacksForThreads(order) => l.callbacks_for_threads.push((order, g)),
             }
             if self.g.link.syms[g].fl & G_INIT != 0 {
-                return self.err("redefinition");
+                return self.redefinition(self.syms[s].ident);
             }
             let noted = self.g.link.noted();
             let read = match initializer {
@@ -1631,9 +1728,9 @@ impl Tu {
             if noted != self.g.link.noted() {
                 self.g.link.syms[g].fl |= G_HOLDS_ADDRESSES;
             }
-        } else if t.size < 0 || (self.depth == 0 && self.has_flexible_member(ty)) {
+        } else if self.is_incomplete(ty) || (self.depth == 0 && self.has_flexible_member(ty)) {
             if self.depth != 0 {
-                return self.err("variable has incomplete type");
+                return self.err_about("incomplete type", ty);
             }
             self.tentative.push(s);
         } else if self.g.options.common && self.syms[s].fl & SF_STATIC == 0 {
@@ -1832,10 +1929,17 @@ impl Tu {
             return self.static_assert();
         }
         loop {
-            let (mut name, mut at) = (0, s.at);
+            let (mut name, mut at, first) = (0, s.at, self.tok);
             let mut ty = self.declarator(s.ty, &mut name, &mut at)?;
             if name == 0 {
                 return self.err("identifier expected");
+            } else if s.at.fl & A_NONE != 0
+                && matches!(self.tok.k(), IDENT | STAR)
+                && (first.k(), ty) == (IDENT, s.ty)
+            {
+                return self.unknown_type(first);
+            } else if s.at.fl & (A_AUTO | A_AUTOTYPE) == A_AUTO {
+                return self.err("auto is for the variables of a function");
             }
             self.after_declarator(&mut ty, &mut at)?;
             let mut read = None;
@@ -1843,7 +1947,7 @@ impl Tu {
                 read = self.value_with_type(&mut ty, true)?;
             }
             if s.storage == K_TYPEDEF {
-                self.typedef(name, ty, &at);
+                self.typedef(name, ty, &at)?;
             } else if s.storage == K_REGISTER {
                 self.declare_global_register(name, ty, at.asm_name)?;
             } else if at.fl & A_WEAKREF != 0 && at.alias != 0 {
@@ -1854,6 +1958,14 @@ impl Tu {
                 let is_fn = self.kind(ty) == KFUNC;
                 if is_fn && self.t(ty).fl & TF_OLD != 0 && self.t(ty).nall != 0 {
                     self.old_parameters(ty)?;
+                    self.tm(ty).nall *= (self.tok.k() == LC) as u32;
+                }
+                if is_fn && at.fl & A_THREAD != 0 {
+                    return self.err("a function cannot be thread-local");
+                }
+                self.check_global(name, ty, s.storage, &at)?;
+                if at.fl & A_INLINE != 0 && s.storage != K_STATIC {
+                    self.declared_inline.push(name);
                 }
                 let sym = self.declare_global(name, ty, s.storage, fl);
                 if at.asm_name != 0 && self.syms[sym].v == 0 {
@@ -1961,6 +2073,7 @@ impl Tu {
             }
             self.expect(SEMI)?;
         }
+        self.check_parameters(base)?;
         self.depth -= 1;
         self.pop_syms(mark);
         while self.param_stack.n() > base {
@@ -2022,10 +2135,23 @@ impl Tu {
             if name == 0 {
                 return self.err("identifier expected");
             }
+            if self.kind(ty) == KVLA
+                && (matches!(s.storage, K_STATIC | K_EXTERN) || self.tok.k() == ASSIGN)
+            {
+                ty = self.with_fixed_length(ty)?;
+            }
             let t = *self.t(ty);
+            if s.storage != 0 || at.fl & A_THREAD != 0 {
+                self.check_storage_of_local(&s, ty)?;
+            }
+            let has_linkage = t.kind == KFUNC || s.storage == K_EXTERN;
+            if s.storage != K_TYPEDEF && !has_linkage {
+                self.require_new_name(name)?;
+            }
             if s.storage == K_TYPEDEF {
-                self.typedef(name, ty, &at);
-            } else if t.kind == KFUNC || s.storage == K_EXTERN {
+                self.typedef(name, ty, &at)?;
+            } else if has_linkage {
+                self.check_global(name, ty, K_EXTERN, &at)?;
                 let fl = self.sym_flags(name, &at, s.storage);
                 let sym = self.declare_global(name, ty, K_EXTERN, fl);
                 if at.asm_name != 0 && self.syms[sym].v == 0 {
@@ -2074,7 +2200,7 @@ impl Tu {
             } else {
                 self.end_expr();
                 if t.size < 0 && !(t.kind == KARRAY && self.tok.k() == ASSIGN) {
-                    return self.err("variable has incomplete type");
+                    return self.err_about("incomplete type", ty);
                 }
                 let l = self.declare_local(name, ty, at.align)?;
                 if at.asm_name != 0 {
@@ -2082,13 +2208,21 @@ impl Tu {
                 }
                 if self.tok.k() == ASSIGN {
                     self.next()?;
+                    let sym = self.syms.n() - 1;
                     if l.k == E_VAR && self.tok.k() != LC {
+                        let folds = self.f.folds;
                         let e = self.assignment()?;
                         let v = self.conv(e, ty)?;
+                        if ty & 3 == Q_CONST
+                            && matches!(self.nd(v).op, CONST | FCONST | GADDR)
+                            && has_only_read_constants(self.f.folds, folds)
+                            && at.asm_name == 0
+                        {
+                            self.syms[sym].val = v as i64;
+                        }
                         let n = self.set_var(l.n, v);
                         self.eval(n);
                     } else {
-                        let sym = self.syms.n() - 1;
                         let ty = self.local_init(l)?;
                         self.syms[sym].ty = ty;
                     }

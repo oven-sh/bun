@@ -605,6 +605,16 @@ impl Link {
     pub(crate) fn name(&self, g: u32) -> &[u8] {
         &self.names[self.syms[g].name as usize..][..self.syms[g].len as usize]
     }
+    pub(crate) fn named_code(&self) -> impl Iterator<Item = u32> {
+        (1..self.syms.n()).filter(|&g| {
+            let (s, name) = (&self.syms[g], self.name(g));
+            s.fl & (G_DEFINED | G_FUNC) == G_DEFINED | G_FUNC
+                && s.alias == 0
+                && s.addr >= self.base + AREAS[CODE] as u64
+                && !name.is_empty()
+                && name.iter().all(u8::is_ascii_graphic)
+        })
+    }
     pub(crate) fn local(&mut self, name: &[u8], is_fn: bool) -> u32 {
         self.names.extend_from_slice(name);
         self.syms.add(GSym {
@@ -898,6 +908,13 @@ impl Link {
     /// How many addresses have been noted, which spares a look at those of other objects.
     pub(crate) fn noted(&self) -> Noted {
         [self.absolute.n(), self.pending.n(), self.labels.n()]
+    }
+    /// The place of one that has been noted in these bytes, and the symbol that is yet to be added. `u32::MAX` stands for a label.
+    pub(crate) fn address_among(&self, at: u32, size: u32) -> Option<(u32, u32)> {
+        let known = self.absolute.all().iter().map(|&place| (place, 0));
+        let pending = self.pending.all().iter().map(|it| (it[0], it[1]));
+        let labels = self.labels.all().iter().map(|it| (it[0], u32::MAX));
+        (known.chain(pending).chain(labels)).find(|it| it.0 < at + size && at < it.0 + 8)
     }
     pub(crate) fn replicate(&mut self, from: u32, to: u32, size: usize, since: Noted) {
         self.copy(from, to, size);

@@ -1109,8 +1109,8 @@ fn pattern(s: &mut S<'_>, v: V, d: &Inst) {
     let early = (0..it.results)
         .filter(|&i| patterns.how(it, i) & H_ANY != H_ANY && patterns.how(it, i) & H_APART != 0);
     let early = early.fold(0, |all, i| all | one(patterns.how(it, i) as u8));
-    inst.cc = !d.floats() as u8;
-    let clobbered = patterns.clobbered(it) | (inst.cc as u64 * ALL_ON_X87);
+    inst.form = !d.floats() as u8 * MAY_USE_X87;
+    let clobbered = patterns.clobbered(it) | (!d.floats() as u64 * ALL_ON_X87);
     let at = s.add(inst, &operands);
     if clobbered | early != 0 {
         s.code.clobbers.push((at, [clobbered | early, clobbered]));

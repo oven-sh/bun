@@ -3,7 +3,7 @@ use super::cfg::Cfg;
 use super::func::*;
 use super::inline::*;
 use super::traits::*;
-use super::{Input, Library, Output, Tools, Wish, World, finish, improve, prepare};
+use super::{AtWork, Input, Library, Name, Output, Tools, Wish, World, finish, improve, prepare};
 use crate::features::OPAQUE;
 use crate::ir::*;
 use crate::link::{G_FUNC, G_LOCAL, G_OPTIMIZED, G_POINTED_TO, Link};
@@ -50,6 +50,7 @@ impl Kept {
 
 /// The work is begun in this order. The results are in that of the numbers.
 fn in_parallel<T: Send>(
+    inputs: &[&Input],
     order: &[usize],
     link: &Link,
     work: &(dyn Fn(usize, &mut Tools) -> T + Sync),
@@ -59,6 +60,7 @@ fn in_parallel<T: Send>(
     let take_part = || {
         let (mut tools, mut done) = (Tools::default(), Vec::new());
         while let Some(&i) = order.get(next.fetch_add(1, Relaxed)) {
+            let _at_work = AtWork::on(inputs[i].name);
             done.push((i, work(i, &mut tools)));
         }
         done
@@ -163,7 +165,7 @@ pub(crate) fn compile_all(
     library: &Library,
     is_whole: bool,
 ) -> Vec<Outcome> {
-    let count = inputs.len();
+    let (count, _at_work) = (inputs.len(), AtWork::on(Name::of(b"")));
     kept.traits.find_wrappers(inputs);
     let mut largest_first: Vec<usize> = (0..count).collect();
     largest_first.sort_by_key(|&i| core::cmp::Reverse(inputs[i].header.node1));
@@ -174,7 +176,7 @@ pub(crate) fn compile_all(
         own_patterns: &link.patterns,
         trusts_callees: false,
     };
-    let mut prepared = in_parallel(&largest_first, link, &|i, _| {
+    let mut prepared = in_parallel(inputs, &largest_first, link, &|i, _| {
         let (f, c) = prepare(inputs[i], &world)?;
         Some(Prepared {
             can_be_inlined: inputs[i].wish != Wish::Never && f.can_be_inlined(&c),
@@ -331,7 +333,7 @@ pub(crate) fn compile_all(
         own_patterns: &link.patterns,
         trusts_callees: false,
     };
-    in_parallel(&order, link, &|i, _| {
+    in_parallel(inputs, &order, link, &|i, _| {
         let result = prepared[i].as_ref().map(|it| {
             let callee_named = |g: u32| match may_be_inlined(g) {
                 None => kept.callee(g),
@@ -392,7 +394,7 @@ pub(crate) fn compile_all(
         }
         to_finish.push(Guarded::init(it.filter(|_| is_used[i])));
     }
-    let outcomes = in_parallel(&largest_first, link, &|i, tools| {
+    let outcomes = in_parallel(inputs, &largest_first, link, &|i, tools| {
         let it = to_finish[i].lock().take();
         match it.and_then(|it| finish(it.f, &world, tools)) {
             Some(code) => Outcome::Code(Box::new(code)),

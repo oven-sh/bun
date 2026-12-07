@@ -365,10 +365,8 @@ mod platform {
             let directory = bun_paths::dirname(file).unwrap_or_default();
             let process = Process::new(symbol);
             let bound = match placed {
-                None => match c_segments::take_copy_of(bytes) {
-                    Some(copy) => Bound::from_copy(&process, copy, directory),
-                    None => Bound::from_relocatable(&process, bytes, directory),
-                },
+                None => c_segments::copy_of(bytes)
+                    .and_then(|copy| Bound::from_copy(&process, copy, directory)),
                 Some(index) => {
                     let segments = c_segments::of_executable().map_err(message)?;
                     // SAFETY: or else it would have been found.

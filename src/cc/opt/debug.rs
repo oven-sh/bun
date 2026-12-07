@@ -49,8 +49,9 @@ pub(super) fn skips(pass: &str) -> bool {
     values_of(b"skip=").any(|it| it == pass.as_bytes())
 }
 pub(super) fn is_left_out(symbol: u32, world: &World<'_>) -> bool {
-    values_of(b"only=").count() != 0
-        && !values_of(b"only=").any(|it| it == name_of_function(symbol, world))
+    let is_meant = |it| it == name_of_function(symbol, world);
+    assert!(!values_of(b"crash=").any(is_meant), "as asked for");
+    values_of(b"only=").count() != 0 && !values_of(b"only=").any(is_meant)
 }
 pub(super) fn may(symbol: u32, what: Arguments<'_>) -> bool {
     static COUNT: AtomicU32 = AtomicU32::new(0);

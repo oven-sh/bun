@@ -33,7 +33,7 @@ pub(crate) struct Sym {
     pub(crate) prev: u32,
     pub(crate) ty: Ty,
     pub(crate) v: u32,
-    pub(crate) val: i64, // of an enumerator; the assembler name of a global
+    pub(crate) val: i64, // of an enumerator; the node that a constant scalar is set to; the assembler name of a global
     pub(crate) kind: u8,
     pub(crate) fl: u8,
     pub(crate) depth: u16,
@@ -97,6 +97,11 @@ pub(crate) struct Tu {
     pub(crate) ptok: Tok,
     pub(crate) frames: UVec<Frame>,
     pub(crate) conds: UVec<u8>,
+    /// Around the part of an `#if` that is being read, so that its value does not count.
+    pub(crate) conditions_decided: u32,
+    pub(crate) builtins_being_read: u32,
+    /// The names of functions that are not static.
+    pub(crate) declared_inline: Vec<u32>,
     pub(crate) packs: UVec<u8>,
     pub(crate) once: UVec<u32>,
     pub(crate) once_hidden: [u32; 2],
@@ -277,6 +282,9 @@ impl Tu {
             asm: asm::State::default(),
             vectors: vector::State::default(),
             intrinsics: crate::intrinsic::State::default(),
+            conditions_decided: 0,
+            builtins_being_read: 0,
+            declared_inline: Vec::new(),
             weak_names: Vec::new(),
             weak_aliases: Vec::new(),
             external_names: Vec::new(),
@@ -539,7 +547,10 @@ impl Tu {
     /// What an identifier means here. A body that is read late does not see what was declared behind it.
     #[inline(always)]
     pub(crate) fn lookup(&self, id: u32) -> u32 {
-        let mut s = self.idents[id].sym;
+        self.visible_from(self.idents[id].sym)
+    }
+    #[inline(always)]
+    pub(crate) fn visible_from(&self, mut s: u32) -> u32 {
         while self.is_hidden(s) {
             s = self.syms[s].prev;
         }

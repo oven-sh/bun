@@ -2498,7 +2498,7 @@ impl<'a> Gen<'a> {
         let mut start = self.bytes_saved() as u32 + 16;
         let has_arguments_above = f.flags & FN_VARARG != 0
             || (0..f.nparams).any(|i| self.extra[f.params + i * 4 + 1] >= A_STACK);
-        if has_arguments_above || self.describes_frames {
+        if has_arguments_above || self.describes_frames || f.flags & FN_FRAME != 0 {
             self.side = Side::BelowFramePointer;
             start -= 16;
         }

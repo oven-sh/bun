@@ -96,6 +96,8 @@ extern "C" fn unlock(address: usize) {
 pub(crate) type Lookup<'a> = &'a dyn Fn(&CStr) -> *const c_void;
 
 pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
+    #[cfg(unix)]
+    let _kept = crate::loader::ErrorKept::begin();
     let own = match name {
         b"__bun_cc_thread_local" => thread_local as *const (),
         b"__bun_cc_setjmp" => cpu::builtin_setjmp as *const (),
@@ -119,6 +121,7 @@ pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
         },
     };
     if !own.is_null() {
+        crate::known::note_stand_in(own.addr());
         return own as u64;
     }
     let (mut small, large) = (
@@ -136,7 +139,11 @@ pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
         &large
     };
     match CStr::from_bytes_with_nul(terminated).map_or(0, |name| symbol(name) as u64) {
-        0 => os::linked_statically(symbol, name) as u64,
+        0 => {
+            let own = os::linked_statically(symbol, name);
+            crate::known::note_stand_in(own.addr());
+            own as u64
+        }
         address => address,
     }
 }

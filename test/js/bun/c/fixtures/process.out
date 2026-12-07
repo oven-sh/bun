@@ -2,6 +2,7 @@
 0
 20860 20960 20059 20159 80000 80000 5
 2000 3000 1500 0
+1 1 1 1 1 1 1
 keeps_errno 21 same
 atomics ef18fb00395dede8 same
 atomic_operators a27f4c33429e13eb same

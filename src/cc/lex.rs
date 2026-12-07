@@ -145,7 +145,7 @@ macro_rules! keywords { ($base:expr_2021; $($($n:ident)? $s:literal),* $(,)?) =>
 } }
 pub(crate) const KW0: u8 = 72;
 keywords! { KW0;
-    K_VOID "void", K_CHAR "char", K_SHORT "short", "int", K_LONG "long", K_FLOAT "float", K_DOUBLE "double", K_SIGNED "signed", K_UNSIGNED "unsigned",
+    K_VOID "void", K_CHAR "char", K_SHORT "short", K_INT "int", K_LONG "long", K_FLOAT "float", K_DOUBLE "double", K_SIGNED "signed", K_UNSIGNED "unsigned",
     K_BOOL "_Bool", K_INT128 "__int128", K_COMPLEX "_Complex", K_STRUCT "struct", K_UNION "union", K_ENUM "enum", K_TYPEOF "typeof", K_TYPEOF_UNQUAL "typeof_unqual", K_AUTOTYPE "__auto_type",
     K_VALIST "__builtin_va_list", K_FLOAT128 "__float128",
     K_CONST "const", K_VOLATILE "volatile", K_RESTRICT "restrict", K_ATOMIC "_Atomic", K_ATTRIBUTE "__attribute__", K_ALIGNAS "_Alignas",
@@ -265,6 +265,9 @@ const IS_DIGRAPH: u32 = 1 << 31;
 /// Zeros around the text, so that a look ahead or back finds something.
 const MARGIN: usize = 160;
 
+/// A comment, unless the file ends in one. Then that one ends here, and what follows is an error.
+const BEHIND_FILE: &[u8] = b"\n\n/*/\n\x01*/";
+
 /// All that the program is read from.
 #[derive(Default)]
 pub(crate) struct Text(Vec<u8>);
@@ -308,6 +311,7 @@ impl Text {
         }
         tidy(&mut self.0, before + 1);
         let len = self.0.len() - before - 1;
+        self.0.extend_from_slice(BEHIND_FILE);
         self.0.extend_from_slice(&[0; 64 + MARGIN]);
         Some((before as u32 + 1, len as u32))
     }
@@ -569,6 +573,21 @@ fn skip_quoted(s: &[u8], mut p: usize, q: u8) -> usize {
         }
         p += if d == 0 { 1 } else { 2 };
     }
+}
+#[cold]
+pub(crate) fn comment_that_goes_beyond(s: &[u8], mut p: usize, end: usize) -> Option<usize> {
+    while p < end {
+        p = match chunk(s, p) {
+            b"/*" => match skip_block_comment(s, p + 2) {
+                behind if behind > end => return Some(p),
+                behind => behind,
+            },
+            b"//" => skip_line_comment(s, p),
+            &[quote @ (b'"' | b'\''), _] => skip_quoted(s, p + 1, quote),
+            _ => p + 1,
+        };
+    }
+    None
 }
 /// The byte at `p`, or what the digraph stands for that has its `%` there.
 #[inline(always)]

@@ -20,6 +20,7 @@ APART static int says_so(double x) {
   DIFFERS(unknown, x / 3)
 }
 APART static int says_so_in_a_macro(double x) { _Pragma("STDC FENV_ACCESS ON") DIFFERS(unknown, x / 3) }
+APART static int has_constants(void) { const double x = 1, y = 3; DIFFERS(fesetround, x / y) }
 static inline __attribute__((always_inline)) double third_in(double x, int mode) {
 #pragma STDC FENV_ACCESS ON
   unknown(mode);
@@ -59,7 +60,7 @@ APART static unsigned long long whole(float x, double y, long double z) {
 int main(void) {
   for (int turn = 0; turn < 30; turn++) {
     int all[] = { divides(one), calls(one), converts(many), wraps(one), says_so(one), has_been_told(one), raises(one * 12), raises(one / 2),
-      says_so_in_a_macro(one), inlines(one), sets_the_register(one), checks(one), keeps_the_address(one), comes_from_a_macro(one) };
+      says_so_in_a_macro(one), inlines(one), sets_the_register(one), checks(one), keeps_the_address(one), comes_from_a_macro(one), has_constants() };
     unsigned long long sums[] = { whole(large, large, large), whole(one, one, one) };
     if (turn % 29) continue;
     for (unsigned i = 0; i < sizeof all / sizeof *all; i++) printf("%d ", all[i]);

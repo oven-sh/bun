@@ -66,16 +66,18 @@ With debug assertions, `verify.rs` checks the `Func` between passes and `alloc/c
 
 - **The dialect is Microsoft's**, see `Target::follows_microsoft` and `predefined.h`. `include/windows` has the headers that come with Visual Studio rather than with the SDK.
 - **The C library is `ucrtbase.dll`**, not the copy that is linked into Bun. `runtime/ucrt.rs` has what a program gets from the static libraries and the code that starts it.
+- **Arguments are evaluated from left to right**, as elsewhere. Other compilers for Windows start from the right.
 - **Each function that has a frame is described to the system** (`describe_frame`), which `__try`, `longjmp` and the exceptions of C++ go by.
 - **The filters of `__except` and the blocks of `__finally` lie within their function**, which keeps its variables in memory and saves all registers. They are called like functions, and put the frame pointer back.
 
 ## What stays in the baseline
 
-Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__try`, `asm goto`, assembly that counts on the frame or global register variables, return a `_Complex long double` on the x87, are very large, or let the address of a label go anywhere but from a static table to `goto`. A loop that is running in a function that calls `setjmp` or has an array of variable length is not taken over.
+Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__try`, `asm goto`, assembly that counts on the frame or global register variables, return a `_Complex long double` on the x87, are very large, or let the address of a label go anywhere but from a static table to `goto`. A loop that is running in a function that calls `setjmp` or has an array of variable length is not taken over. Neither is one that calls anything, once a function has been seen to test a place in the stack for being the same as another, and that function stays as well.
 
 ## What is missing
 
-- `__float128`, `_BitInt`, `_Decimal32` and its like, nested functions, trigraphs, warnings, and many of the errors that a compiler owes for invalid programs.
+- `__float128`, `_BitInt`, `_Decimal32` and its like, nested functions, trigraphs and warnings.
+- Errors for what only the newer versions of GCC and Clang refuse (implicit declarations, conversions between integers and pointers or between pointers to different types, `return` that does not go with the type), in macros and `inline` functions that are never used, and for many arguments of builtins and attributes.
 - Literals of blocks, and the intrinsics of AMX, SVE and SME.
 - FreeBSD and Android.
 - More than one file and flags (`flags.rs`) but for `cc()`.
@@ -92,6 +94,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - On Apple's processors a thread cannot run such code while it writes some, and a signal may find a thread of JavaScriptCore doing that.
 - A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable.
 - `dl_iterate_phdr` does not know where the segments of an executable have moved, and libraries do not see the symbols of a program.
+- Frames change their size when a function is optimized, which a program can tell in other ways than the one that is looked for.
 - The numbers of thread-local variables are not given back.
 - In an object file `__ImageBase` is the start of the program, which is no module.
 
@@ -101,6 +104,7 @@ Through `bun`, as in `test/js/bun/c`:
 
 - `bun file.c` runs the baseline, and what is hot in optimized code.
 - `BUN_DEBUG_C_OPTIMIZE_AFTER=1` optimizes a function at its first call, and a number above 15 at a turn of a loop. The program waits for it.
+- `BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER=1` leaves all to the baseline, as `-O0` does.
 - A megabyte of line feeds at the end of a file has it compiled function by function.
 - `bun build --target=bun file.c` makes an asset, and `--compile` segments.
 
@@ -113,3 +117,4 @@ With debug assertions, `BUN_DEBUG_C_OPTIMIZER` takes any number of these words:
 | `skip=pass`            | Leaves out a pass that `mod.rs` calls `optional`.                                                    |
 | `only=function`        | Leaves all others to the baseline.                                                                   |
 | `limit=number`         | Makes no more changes than that, and names the last one. On a single core it finds the one at fault. |
+| `crash=function`       | Panics.                                                                                              |

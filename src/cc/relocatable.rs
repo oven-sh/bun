@@ -1,10 +1,10 @@
 //! A compiled program whose areas have yet to be given their places.
-use crate::link::{AREAS, BSS, CODE, G_DEFINED, G_FUNC, Link, ORIGIN, UNUSED, area_near, area_of};
+use crate::link::{AREAS, BSS, CODE, Link, ORIGIN, UNUSED, area_near, area_of};
 use crate::program::Interface;
 use crate::target::Target;
 
 const MAGIC: &[u8] = b"\0bun cc\0";
-pub(crate) const VERSION: u32 = 8;
+pub(crate) const VERSION: u32 = 9;
 /// In place of the index among the programs of an executable.
 const FOLLOWS: u32 = u32::MAX;
 
@@ -51,17 +51,8 @@ impl Writer {
     }
 }
 
-fn write_symbols(out: &mut Writer, link: &Link) {
-    let is_named_code = |&g: &u32| {
-        let (s, name) = (&link.syms[g], link.name(g));
-        s.fl & (G_DEFINED | G_FUNC) == G_DEFINED | G_FUNC
-            && s.alias == 0
-            && s.addr >= link.base + AREAS[CODE] as u64
-            && !name.is_empty()
-            && name.iter().all(u8::is_ascii_graphic)
-    };
-    let all = (1..link.syms.n()).filter(is_named_code);
-    let mut all: Vec<[u32; 2]> = all
+fn write_symbols(out: &mut Writer, link: &Link, keeps_names: bool) {
+    let mut all: Vec<[u32; 2]> = (link.named_code().filter(|_| keeps_names))
         .map(|g| [(link.syms[g].addr - link.base) as u32, g])
         .collect();
     all.sort_unstable();
@@ -106,7 +97,12 @@ fn table(link: &Link, addresses: Vec<[u32; 2]>, interface: &Interface) -> Vec<u8
     out.0
 }
 
-pub(crate) fn write(mut link: Link, role: Role, interface: &Interface) -> Vec<u8> {
+pub(crate) fn write(
+    mut link: Link,
+    role: Role,
+    interface: &Interface,
+    keeps_names: bool,
+) -> Vec<u8> {
     let base = link.base;
     let mut addresses = Vec::with_capacity(link.absolute.len());
     for i in 0..link.absolute.n() {
@@ -153,7 +149,7 @@ pub(crate) fn write(mut link: Link, role: Role, interface: &Interface) -> Vec<u8
     }
     out.groups(core::mem::take(&mut link.dependent));
     out.words(link.functions.iter().copied());
-    write_symbols(&mut out, &link);
+    write_symbols(&mut out, &link, keeps_names);
     out.bytes(&table(&link, addresses, interface));
     out.0
 }

@@ -8,6 +8,7 @@
 #include <shellapi.h>
 #include <signal.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -22,6 +23,7 @@ struct packed { char a; long long b; struct aligned c; int d : 3; };
 struct tagged { int x; };
 struct takes_members { struct tagged; int y; };
 enum large { large = 0xffffffffu };
+_Static_assert(sizeof(int_fast16_t) == 4 && UINT_FAST16_MAX == UINT32_MAX, "as <inttypes.h> prints them");
 static void layout(void) {
   printf("%zu %zu %zu %zu %zu %zu %zu\n", sizeof(struct mixed_bits), sizeof(struct empty_break), sizeof(union bits_in_union), _Alignof(union bits_in_union),
          sizeof(struct packed), offsetof(struct packed, c), sizeof(struct takes_members));

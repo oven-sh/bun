@@ -464,6 +464,12 @@ impl<'a> Literal<'a> {
     pub(crate) fn len(&self) -> usize {
         self.text.len()
     }
+    pub(crate) fn is_written_as_float(&self) -> bool {
+        match self.radix {
+            16 => self.text.len() > self.digits.len() + 2,
+            _ => !self.text.iter().all(u8::is_ascii_digit),
+        }
+    }
     fn exact(&self) -> Exact {
         // More than the longest number has that lies halfway between two others.
         const MOST_DIGITS: usize = 12_000;

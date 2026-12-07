@@ -165,6 +165,20 @@ pub(crate) fn enter<R>(work: impl FnOnce(usize) -> Result<R, Diagnostic>) -> Res
     run_with(lock(), work)
 }
 
+pub(crate) fn is_in_the_compiler() -> bool {
+    IS_IN_THE_COMPILER.get()
+}
+
+/// Not at all if it stays busy, as when it has crashed.
+pub(crate) fn with_compiler_at_rest(work: impl FnOnce()) {
+    for _ in 0..50 {
+        if let Ok(_held) = STACK.try_lock() {
+            return work();
+        }
+        std::thread::sleep(core::time::Duration::from_millis(1));
+    }
+}
+
 /// For a step of the work aside, which has a stack of the same size to itself.
 pub(crate) fn enter_from_aside<R>(work: impl FnOnce(usize) -> R) -> R {
     let held = lock();

@@ -891,7 +891,10 @@ impl Tu {
             }
             CONSTANT_P => {
                 let (mark, folds) = (self.mark(), self.f.folds);
-                let e = self.arg()?;
+                let mut e = self.assignment()?;
+                if e.k != E_MEM || !self.is_record(e.ty) {
+                    e = self.rv(e)?;
+                }
                 let has_to_run = folds != self.f.folds || self.has_effects_since(mark);
                 self.rewind(mark);
                 let d = *self.nd(e.n);
@@ -927,6 +930,9 @@ impl Tu {
                 let z = self.iconst(I64, 0);
                 self.tok = self.tok.with_k(DOT);
                 let e = self.postfix(memx(z, ty))?;
+                if e.k != E_MEM || e.fl & X_BITFIELD != 0 {
+                    return self.err("this has no offset");
+                }
                 Ok(rvx(e.n, self.t_size))
             }
             VA_START | C23_VA_START => {

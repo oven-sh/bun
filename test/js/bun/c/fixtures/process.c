@@ -1,4 +1,6 @@
+#define _GNU_SOURCE
 #include "repeat.h"
+#include <dlfcn.h>
 #include <errno.h>
 #include <fenv.h>
 #include <limits.h>
@@ -28,6 +30,28 @@ static void handler(int number) { signals += number == SIGUSR1; }
 static int descending(const void *a, const void *b) { return *(const int *)b - *(const int *)a; }
 static u64 in_child(void) { return step(77) + 1; }
 static u64 keeps_errno(void) { errno = 33; step(1); return errno; }
+/* Each calls a function that nothing has called yet. */
+NOINLINE static long number(const char *s) { return strtol(s, 0, 10); }
+NOINLINE static size_t span(const char *s) { return strspn(s, "./"); }
+NOINLINE static size_t other_span(const char *s) { return strcspn(s, "./"); }
+static void error_of_loader(void) {
+  printf("%d ", dlerror() == 0);
+  dlopen("./no-such-library", RTLD_NOW);
+  number("1");
+  const char *error = dlerror();
+  span("./a");
+  printf("%d ", error && strstr(error, "no-such-library"));
+  printf("%d ", dlerror() == 0);
+#if defined __GLIBC__ || defined __APPLE__
+  dlopen("./no-such-library", RTLD_NOW);
+  other_span("a.");
+#endif
+  dlopen(0, RTLD_NOW);
+  printf("%d ", dlerror() == 0);
+  printf("%d ", dlsym(RTLD_NEXT, "strlen") != 0);
+  printf("%d ", dlsym(RTLD_DEFAULT, "dlopen") == (void *)dlopen && dlsym(RTLD_DEFAULT, "dlerror") == (void *)dlerror);
+  printf("%d\n", !dlsym(RTLD_DEFAULT, "no_such_symbol") && strstr(dlerror(), "no_such_symbol"));
+}
 static u64 folded(void) { static const double tenth = 1.0 / 10.0; double literal = 0.1; u64 a, b; memcpy(&a, &tenth, 8); memcpy(&b, &literal, 8); return mix(a, b); }
 static u64 atomics(void) {
   signed char c = 1; short s = -2; int i = 3; long l = 4, expected = 9; void *p = 0;
@@ -73,6 +97,7 @@ int main(void) {
   qsort(numbers, 3000, sizeof *numbers, descending);
   printf("%d %d %d %d\n", signals, numbers[0], numbers[1500], numbers[2999]);
 
+  error_of_loader();
   REPEAT(keeps_errno); REPEAT(atomics); REPEAT(atomic_operators);
   for (int i = 0; i < 4; i++) pthread_create(&threads[i], 0, multiply, 0);
   for (int i = 0; i < 4; i++) pthread_join(threads[i], 0);

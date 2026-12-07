@@ -221,6 +221,9 @@ pub(crate) const FN_256: u32 = 1 << 17; // holds vectors of so many bits
 pub(crate) const FN_512: u32 = 1 << 18;
 pub(crate) const FN_PUTS_OFF: u32 = 1 << 20; // calls what has to be inlined
 pub(crate) const FN_MAY_NOT_END: u32 = 1 << 21; // has a loop of which C does not say that it does
+pub(crate) const FN_CALLS: u32 = 1 << 22;
+pub(crate) const FN_ASKS: u32 = 1 << 23; // calls a function without arguments for a word
+pub(crate) const FN_COMPARES_WORDS: u32 = 1 << 24; // for being equal
 pub(crate) const FN_STRICT: u32 = 1 << 19; // looks at the state of the unit for floating point numbers
 
 #[derive(Copy, Clone, Default)]

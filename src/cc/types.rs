@@ -24,15 +24,20 @@ pub(crate) const T_BRAIN: Ty = 20 << 2;
 pub(crate) const T_FP16: Ty = 22 << 2;
 pub(crate) const BASIC_TYPES: usize = 23;
 
+/// The `len` of `[*]`.
+pub(crate) const LEFT_OPEN: i64 = -2;
+
 pub(crate) const TF_UNSIGNED: u8 = 1;
 pub(crate) const TF_VARIADIC: u8 = 2;
 pub(crate) const TF_OLD: u8 = 4;
 pub(crate) const TF_ATOMIC: u8 = 8;
+/// `n` tells whether its constants have been listed, `nall` whether it is complete.
 pub(crate) const TF_ENUM: u8 = 16;
 /// Of a pointer.
 pub(crate) const TF_NULLPTR: u8 = 2;
 /// Of a structure or a union.
 pub(crate) const TF_HAS_VOLATILE: u8 = 2;
+pub(crate) const TF_HAS_CONST: u8 = 32;
 /// Of a pointer.
 pub(crate) const TF_BLOCK: u8 = 32;
 pub(crate) const TF_TRANSPARENT: u8 = 64;
@@ -49,7 +54,7 @@ pub(crate) struct Type {
     pub(crate) size: i64, // below zero: incomplete
     pub(crate) base: Ty,
     pub(crate) first: u32, // first member or parameter; the variable with the size of a VLA
-    pub(crate) n: u32,     // members or parameters
+    pub(crate) n: u32,     // members or parameters; whether the length of a VLA is known
     pub(crate) nall: u32,  // with the members of anonymous members
     pub(crate) origin: u32,
     /// Whatever the type itself asks for. No more than 16.
@@ -196,14 +201,15 @@ impl Tu {
     }
     pub(crate) fn array_of(&mut self, base: Ty, len: i64) -> Res<Ty> {
         let b = *self.t(base);
-        if b.kind == KVOID || b.kind == KFUNC {
-            return self.err("bad type of array elements");
+        let is_left_open = b.kind == KARRAY && b.len != -1;
+        if b.kind == KVOID || b.kind == KFUNC || (self.is_incomplete(base) && !is_left_open) {
+            return self.err_about("an array cannot have elements of type", base);
         }
         if b.kind == KVLA {
             let size = self.size_node(base);
             let n = self.iconst(I64, len);
             let n = self.bin(MUL, I64, size, n);
-            return Ok(self.vla_of(base, n));
+            return Ok(self.vla_of(base, n, Some(len)));
         }
         let Some(size) = b.size.checked_mul(len) else {
             return self.err("type is too large");
@@ -218,10 +224,15 @@ impl Tu {
         (self.tm(t).len, self.tm(t).insists_on) = (len, b.insists_on);
         Ok(t)
     }
+    #[inline(always)]
+    pub(crate) fn is_incomplete(&self, ty: Ty) -> bool {
+        let t = self.t(ty);
+        t.size < 0 || (t.fl & TF_ENUM != 0 && self.types[t.origin].nall == 0)
+    }
     pub(crate) fn require_object_type(&mut self, ty: Ty) -> Res {
         let t = self.t(ty);
-        if t.size < 0 || t.kind == KVOID || t.kind == KFUNC {
-            return self.err("incomplete type");
+        if self.is_incomplete(ty) || t.kind == KVOID || t.kind == KFUNC {
+            return self.err_about("incomplete type", ty);
         }
         Ok(())
     }
@@ -234,14 +245,29 @@ impl Tu {
             ty
         })
     }
-    pub(crate) fn vla_of(&mut self, base: Ty, bytes: u32) -> Ty {
+    pub(crate) fn vla_of(&mut self, base: Ty, bytes: u32, known: Option<i64>) -> Ty {
         let align = self.t(base).align;
         let t = self.new_type(KVLA, AGG, 0, align, base);
         let v = self.block_var(I64, 8, 8);
         let n = self.set_var(v, bytes);
         self.eval(n);
-        self.tm(t).first = v;
+        let it = self.tm(t);
+        (it.first, it.n, it.len) = (v, known.is_some() as u32, known.unwrap_or(0));
         t
+    }
+    /// If the lengths are known. Clang allows that where they may not vary.
+    #[cold]
+    pub(crate) fn with_fixed_length(&mut self, ty: Ty) -> Res<Ty> {
+        let (mut fixed, mut lengths) = (ty, Vec::new());
+        while self.kind(fixed) == KVLA {
+            let t = self.t(fixed);
+            if t.n == 0 {
+                return Ok(ty);
+            }
+            lengths.push(t.len);
+            fixed = t.base | fixed & 3;
+        }
+        (lengths.into_iter().rev()).try_fold(fixed, |base, len| self.array_of(base, len))
     }
     pub(crate) fn size_node(&mut self, ty: Ty) -> u32 {
         let t = *self.t(ty);
@@ -347,10 +373,9 @@ impl Tu {
         if let Some(at) = names.iter().position(|&it| it == name) {
             return Ok(self.members[first + at as u32]);
         }
-        self.err(&format!(
-            "no member named {}",
-            crate::util::lossy(self.name(name))
-        ))
+        self.require_object_type(ty)?;
+        let name = crate::util::lossy(self.name(name));
+        self.err_about(&format!("no member named {name} in"), ty)
     }
     #[inline]
     pub(crate) fn compatible(&self, a: Ty, b: Ty) -> bool {
@@ -361,31 +386,78 @@ impl Tu {
             return true;
         }
         let (x, y) = (self.t(a), self.t(b));
-        if a & 3 != b & 3 || x.kind != y.kind || !steps.take() {
+        if !steps.take() {
             return false;
+        } else if let (KARRAY | KVLA, KARRAY | KVLA) = (x.kind, y.kind) {
+            let len = |it: &Type| if it.kind == KVLA { -1 } else { it.len };
+            return (len(x) < 0 || len(y) < 0 || x.len == y.len)
+                && self.alike(x.base | a & 3, y.base | b & 3, steps);
+        } else if a & 3 != b & 3 && x.kind != KFUNC {
+            return false;
+        } else if x.kind != y.kind {
+            return x.fl & y.fl & TF_ENUM != 0 && x.origin == y.origin;
         }
         match x.kind {
-            KPTR | KVLA => {
+            KPTR => {
                 (x.fl ^ y.fl) & (TF_BLOCK | TF_NULLPTR) == 0 && self.alike(x.base, y.base, steps)
-            }
-            KARRAY => {
-                (x.len < 0 || y.len < 0 || x.len == y.len) && self.alike(x.base, y.base, steps)
             }
             KVECTOR => x.len == y.len && self.alike(x.base, y.base, steps),
             KHALF | KCOMPLEX => x.base == y.base,
             KSTRUCT | KUNION => x.origin == y.origin || self.are_defined_alike(x, y, steps),
             KFUNC => {
                 self.alike(x.base & !3, y.base & !3, steps)
-                    && ((x.fl | y.fl) & TF_OLD != 0
-                        || (x.n == y.n
-                            && x.fl == y.fl
-                            && (0..x.n).all(|i| {
-                                let (p, q) = (self.params[x.first + i], self.params[y.first + i]);
-                                self.alike(p.ty & !3, q.ty & !3, steps)
-                            })))
+                    && match (x.fl & TF_OLD, y.fl & TF_OLD) {
+                        (0, 0) => x.fl == y.fl && self.take_alike(x, y, steps),
+                        (0, _) => self.goes_with_prototype(y, x, steps),
+                        (_, 0) => self.goes_with_prototype(x, y, steps),
+                        _ => true,
+                    }
             }
             _ => x.fl & y.fl & TF_ENUM == 0 || x.origin == y.origin || has_same_tag(x, y),
         }
+    }
+    fn take_alike(&self, x: &Type, y: &Type, steps: &mut Steps) -> bool {
+        x.nall == y.nall
+            && (0..x.nall).all(|i| {
+                let [p, q] = [x, y].map(|it| self.params[it.first + i].ty & !3);
+                self.alike(p, q, steps)
+                    || self.stands_for(p, q, steps)
+                    || self.stands_for(q, p, steps)
+                    || (x.fl & TF_OLD != 0 && self.may_be_passed_for(p, q, steps))
+            })
+    }
+    /// To a parameter of a definition in the old style.
+    #[cold]
+    fn may_be_passed_for(&self, parameter: Ty, ty: Ty, steps: &mut Steps) -> bool {
+        match (self.t(parameter), self.t(ty)) {
+            (x, y) if (x.kind, y.kind) == (KPTR, KPTR) => self.alike(x.base | 3, y.base | 3, steps),
+            _ => self.alike(self.promoted(parameter), ty, steps),
+        }
+    }
+    /// A transparent union for any of its members.
+    #[cold]
+    fn stands_for(&self, union: Ty, ty: Ty, steps: &mut Steps) -> bool {
+        let t = self.t(union);
+        let mut members = (t.first..t.first + t.n).map(|it| self.members[it].ty & !3);
+        t.kind == KUNION
+            && t.fl & TF_TRANSPARENT != 0
+            && members.any(|it| self.alike(it, ty, steps))
+    }
+    /// As an argument for which there is no parameter.
+    fn promoted(&self, ty: Ty) -> Ty {
+        match self.kind(ty) {
+            KBOOL..KINT => T_INT,
+            KFLOAT => T_DOUBLE,
+            _ => ty,
+        }
+    }
+    #[cold]
+    fn goes_with_prototype(&self, old: &Type, prototype: &Type, steps: &mut Steps) -> bool {
+        if old.nall != 0 {
+            return self.take_alike(old, prototype, steps);
+        }
+        let mut parameters = (0..prototype.n).map(|i| self.params[prototype.first + i].ty);
+        prototype.fl & TF_VARIADIC == 0 && parameters.all(|it| self.promoted(it) == it)
     }
     #[cold]
     fn are_defined_alike(&self, x: &Type, y: &Type, steps: &mut Steps) -> bool {

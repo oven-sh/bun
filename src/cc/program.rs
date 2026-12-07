@@ -179,7 +179,9 @@ pub struct Options {
     pub(crate) prefers_archives: bool,
     pub(crate) short_enums: bool,
     pub(crate) short_wchar: bool,
-    pub(crate) never_optimizes: bool,
+    pub never_optimizes: bool,
+    /// Of functions that are not exported, in what is relocatable.
+    pub leaves_out_names: bool,
     /// In place of the system's root, or of the SDK of macOS.
     pub sysroot: Option<Vec<u8>>,
     /// For `address_of`. The caller is told of every error, so nothing is left for later.
@@ -318,6 +320,8 @@ pub(crate) struct Global {
     pub(crate) statics: UVec<[u32; 3]>,
     /// The symbol, the translation unit, the type.
     pub(crate) exported: UVec<[u32; 3]>,
+    /// Where the code of the baseline starts, the symbol, the file.
+    pub(crate) generated: Vec<(u64, u32, u32)>,
     pub(crate) generators: Generators,
     pub(crate) tier: tier::State,
     pub(crate) bytes_read: u64,
@@ -555,6 +559,7 @@ impl Compiler {
             }
         } else {
             g.tuning = Tuning::WHEN_IT_RUNS_ELSEWHERE;
+            g.tuning.inline *= !g.options.never_optimizes as u32;
             g.lazy = g.optimizes_ahead();
             g.options.leaves_out_what_is_unused = true;
         }
@@ -628,6 +633,18 @@ impl Compiler {
             .then(|| l.final_address(g) as usize)
     }
 
+    /// The name of the function whose code lies there, and the path of its file, which may be missing.
+    pub fn function_at(&self, address: usize) -> Option<(&[u8], &[u8])> {
+        let (g, l) = (&self.tu.g, &self.tu.g.link);
+        let starts = (g.generated.iter().map(|it| (it.0, it.1)))
+            .chain(g.tier.code_made())
+            .chain(l.named_code().map(|it| (l.syms[it].addr, it)));
+        let (_, found) = starts.filter(|it| it.0 <= address as u64).max()?;
+        let generated = g.generated.iter().find(|it| it.1 == found);
+        let file = generated.and_then(|it| g.files.get(it.2 as usize));
+        Some((l.name(found), file.map_or(b"", |it| &it.path)))
+    }
+
     pub fn take_interface(&mut self) -> Interface {
         core::mem::take(&mut self.interface)
     }
@@ -671,7 +688,8 @@ impl Compiler {
 
     /// Of a program that has been compiled without a machine.
     pub fn into_relocatable(self, role: crate::relocatable::Role) -> Vec<u8> {
-        crate::relocatable::write(self.tu.g.link, role, &self.interface)
+        let keeps_names = !self.tu.g.options.leaves_out_names;
+        crate::relocatable::write(self.tu.g.link, role, &self.interface, keeps_names)
     }
 }
 

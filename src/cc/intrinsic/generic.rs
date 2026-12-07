@@ -167,7 +167,9 @@ impl Tu {
             let s = self.declare(name, SY_VALUE, e.ty, e.n);
             self.syms[s].val = (e.k as i64) << 32 | e.aux as i64;
         }
+        self.builtins_being_read += 1;
         let e = self.next().and_then(|()| self.expr());
+        self.builtins_being_read -= 1;
         let e = e.and_then(|it| if it.k == E_COND { Ok(it) } else { self.rv(it) });
         self.pop_syms(syms);
         outer.keep_state_of_function(&self.f);

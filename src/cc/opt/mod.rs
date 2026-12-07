@@ -61,6 +61,7 @@ use crate::ir::*;
 use crate::link::*;
 use crate::tier::{Reference, Save};
 use cfg::Cfg;
+use core::cell::Cell;
 use func::*;
 pub(crate) use library::{IS_THERE_WITH_AVX2, Library, library};
 pub(crate) use program::{Kept, Outcome, compile_all};
@@ -82,6 +83,46 @@ pub(crate) struct Input {
     pub(crate) is_cold: bool,
     /// Its code is needed, whether these functions call it or not.
     pub(crate) is_root: bool,
+    pub(crate) name: Name,
+}
+
+/// The start of it. A thread that has crashed reads it, so it is not on the heap.
+#[derive(Copy, Clone)]
+pub struct Name([u8; 63], u8);
+
+impl Name {
+    pub(crate) fn of(name: &[u8]) -> Name {
+        let mut it = Name([0; _], 0);
+        it.1 = name.len().min(it.0.len()) as u8;
+        it.0[..it.1 as usize].copy_from_slice(&name[..it.1 as usize]);
+        it
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.0[..self.1 as usize]
+    }
+}
+
+thread_local! {
+    static AT_WORK_ON: Cell<Option<Name>> = const { Cell::new(None) };
+}
+
+pub(crate) struct AtWork(Option<Name>);
+
+impl AtWork {
+    pub(crate) fn on(function: Name) -> AtWork {
+        AtWork(AT_WORK_ON.replace(Some(function)))
+    }
+}
+
+impl Drop for AtWork {
+    fn drop(&mut self) {
+        AT_WORK_ON.set(self.0);
+    }
+}
+
+/// By this thread. The name is empty while it looks at several.
+pub fn function_being_optimized() -> Option<Name> {
+    AT_WORK_ON.get()
 }
 
 /// About being inlined.

@@ -89,7 +89,10 @@ pub(in crate::opt) fn check(code: &Code, machine: &Machine, [values, sets]: &[Ve
                     );
                     let is_apart = |o: &Operand| o.how & DEF != 0 && (o.how | it.how) & APART != 0;
                     let shares = all.iter().zip(&sets[d.first as usize..]).any(|(o, s)| {
-                        is_apart(o) && o.r == it.r && (s.r != set.r || it.how & FIXED != 0)
+                        is_apart(o)
+                            && o.r == it.r
+                            && o.how & it.how & FIXED == 0
+                            && (s.r != set.r || it.how & FIXED != 0)
                     });
                     assert!(!shares, "block {b}, {i}: not apart");
                 }

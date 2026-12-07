@@ -143,6 +143,7 @@ impl Tu {
     fn is_array_like(&self, ty: Ty, e: Ex) -> bool {
         let (from, to) = (self.t(e.ty), self.t(ty));
         e.k == E_MEM
+            && e.fl & (X_MADE_HERE | X_STRING) != 0
             && from.kind == KARRAY
             && from.size >= 0
             && self.compatible(from.base & !3, to.base & !3)
@@ -216,7 +217,9 @@ impl Tu {
         if d.at == 0 {
             let l = member_at(self.add_off(d.base, off), ty & !Q_CONST, m);
             let e = self.rv(e)?;
-            if !m.is_bf {
+            if t.kind == KARRAY {
+                return self.err("bad initializer");
+            } else if !m.is_bf {
                 d.covered += t.size;
                 d.constants += (e.k == E_RV && self.is_const(e.n)) as u32;
             }
@@ -314,6 +317,7 @@ impl Tu {
     /// A range stands for its last element.
     #[inline(never)]
     fn designation(&mut self, ranges: &mut Vec<Range>) -> Res {
+        let mut is_lone_index = self.tok.k() == LB;
         loop {
             if self.eat(LB)? {
                 let i = self.const_int()?;
@@ -349,9 +353,12 @@ impl Tu {
                 }
             }
             if self.tok.k() != LB && self.tok.k() != DOT {
-                self.eat(ASSIGN)?;
-                return Ok(());
+                if is_lone_index && self.tok.k() != ASSIGN {
+                    return Ok(());
+                }
+                return self.expect(ASSIGN);
             }
+            is_lone_index = false;
             let (ty, off, _) = self.element(self.levels[self.levels.n() - 1]);
             self.levels.push(Level { ty, off, i: 0 });
         }
@@ -391,10 +398,7 @@ impl Tu {
             } else {
                 self.initializer(d, ty, off, m)?;
             }
-            while self.eat(lex::COMMA)? && self.tok.k() != RC {
-                self.assignment()?;
-            }
-            self.expect(RC)?;
+            self.end_braces_of_scalar()?;
             return Ok(0);
         }
         if off < d.high && t.size > 0 {
@@ -488,6 +492,14 @@ impl Tu {
             self.check_room(d, d.end, 0)?;
         }
         Ok(len)
+    }
+    fn end_braces_of_scalar(&mut self) -> Res {
+        let mark = self.mark();
+        while self.eat(lex::COMMA)? && self.tok.k() != RC {
+            self.assignment()?;
+            self.rewind(mark);
+        }
+        self.expect(RC)
     }
     /// What the last elements of the ranges have been given goes to the others.
     #[cold]
@@ -644,8 +656,7 @@ impl Tu {
             let s = self.assign(l, e)?;
             self.discard(s)?;
             for _ in 0..depth {
-                self.eat(lex::COMMA)?;
-                self.expect(RC)?;
+                self.end_braces_of_scalar()?;
             }
             return Ok(l.ty);
         }
@@ -715,6 +726,12 @@ impl Tu {
     }
     pub(crate) fn compound_literal(&mut self, s: &Spec) -> Res<Ex> {
         let (ty, t) = (s.ty, *self.t(s.ty));
+        if t.kind == KVLA {
+            return match self.with_fixed_length(ty)? {
+                fixed if fixed != ty => self.compound_literal(&Spec { ty: fixed, ..*s }),
+                _ => self.err("an array of variable length has no literal"),
+            };
+        }
         if s.at.fl & A_THREAD != 0 || (s.storage == K_STATIC && !self.is_outside_of_code()) {
             return self.static_literal(s);
         }

@@ -107,6 +107,25 @@ struct Entry {
     /// With calls that are under way, as a value of the counter.
     patience: u64,
 }
+fn only_marks_place(d: &Var) -> bool {
+    d.fl & V_ADDR != 0 && d.mt < AGG && d.weight == 0
+}
+#[derive(Default)]
+struct Depths {
+    are_compared: bool,
+    /// Functions that do little but look at their frame.
+    told_by: Vec<u32>,
+    /// A function, and one whose result it compares.
+    results: Vec<[u32; 2]>,
+}
+
+impl Depths {
+    fn who_compares(&self) -> impl Iterator<Item = u32> {
+        let of = |&teller: &u32| self.results.iter().filter(move |it| it[1] == teller);
+        self.told_by.iter().flat_map(of).map(|it| it[0])
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     homes: Vec<Home>,
@@ -118,12 +137,18 @@ pub(crate) struct State {
     handed_in: usize,
     pub(crate) is_optimizing: bool,
     has_optimized: bool,
+    depths: Depths,
     kept: opt::Kept,
 }
 
 impl State {
     pub(crate) fn has_work(&self) -> bool {
         self.taken != self.entries.len()
+    }
+    /// Where it starts, and the function.
+    pub(crate) fn code_made(&self) -> impl Iterator<Item = (u64, u32)> {
+        let all = self.entries.iter().filter(|it| it.code != 0);
+        all.map(|it| (it.code, it.func))
     }
     fn number_of_entry(&self, func: u32, place: u32) -> Option<usize> {
         self.entries
@@ -268,9 +293,72 @@ impl Tu {
             _ => !self.names_table_of_labels(s.a),
         })
     }
+    /// The coroutines of Tcl want to find the stack as deep as they have left it.
+    pub(crate) fn look_for_comparison_of_depths(&mut self, f: &mut FnIr) {
+        let calls = self.ir.scopes[f.scope0].calls;
+        if f.flags & FN_FRAME != 0 && f.nparams + calls == 0 {
+            self.g.tier.depths.told_by.push(f.func);
+        }
+        let mut vars = self.ir.vars.all().iter();
+        if f.flags & FN_COMPARES_WORDS != 0
+            && (f.flags & (FN_FRAME | FN_ASKS) != 0 || vars.any(only_marks_place))
+        {
+            let compares = self.compares_place_in_frame(f.func);
+            f.flags |= compares as u32 * FN_NO_TIER;
+            self.g.tier.depths.are_compared |= compares;
+        }
+    }
+    /// For being the same as another. The results of calls with which it does that are noted.
+    #[cold]
+    fn compares_place_in_frame(&mut self, function: u32) -> bool {
+        const FRAME: u32 = u32::MAX;
+        const VARIABLE: u32 = u32::MAX - 1;
+        let (mut nodes, mut vars) = (vec![0; self.ir.nodes.len()], vec![0; self.ir.vars.len()]);
+        let (mut frame, mut variable, mut is_used) = (false, false, false);
+        for (n, d) in self.ir.nodes.all().iter().enumerate() {
+            let [a, b] = [d.a, d.b].map(|it| nodes.get(it as usize).copied().unwrap_or(0));
+            nodes[n] = match d.op {
+                FRAMEADDR => FRAME,
+                LADDR => only_marks_place(&self.ir.vars[d.a]) as u32 * VARIABLE,
+                CALL if d.x & CALL_DIRECT != 0 && d.c == 0 => d.a,
+                VAR => vars[d.a as usize],
+                SETVAR => {
+                    vars[d.a as usize] = b.max(vars[d.a as usize]);
+                    b
+                }
+                ir::COMMA => b,
+                STORE if a != VARIABLE => b,
+                CMP if d.x <= C_NE && a != b && !self.is_const(d.b) => {
+                    for it in [a, b] {
+                        match it {
+                            0 => {}
+                            FRAME => frame = true,
+                            VARIABLE => variable = true,
+                            of => self.g.tier.depths.results.push([function, of]),
+                        }
+                    }
+                    0
+                }
+                CMP => 0,
+                _ => {
+                    each_child!(d, self.ir.extra, |c| is_used |=
+                        nodes[c as usize] == VARIABLE);
+                    0
+                }
+            };
+        }
+        frame || (variable && !is_used)
+    }
+    pub(crate) fn hash_of_variables(&self) -> u32 {
+        let named = self.named.slice(self.named_base, self.named.n()).iter();
+        named.fold(self.user_labels.n(), |all, &v| {
+            let d = &self.ir.vars[v];
+            (all.rotate_left(7) ^ d.size ^ (d.mt as u32) << 24).wrapping_mul(0x9e37_79b1)
+        })
+    }
     pub(crate) fn note_homes(&mut self, f: &FnIr, body: u32) {
         let (s, b) = (&mut self.g.tier, &mut self.g.bodies[body]);
-        b.flags = f.flags;
+        b.flags = f.flags | (self.ir.scopes[f.scope0].calls * FN_CALLS);
         if body == 0 || f.flags & (FN_LOOPS | FN_LABELADDR) == 0 {
             return;
         }
@@ -333,7 +421,11 @@ impl Tu {
         place: u32,
     ) -> Option<(u32, Vec<(u32, u32, i32)>)> {
         let b = self.g.bodies[body];
-        let head = if place == DISPATCH {
+        let reads_the_same = b.hash_of_variables == self.hash_of_variables();
+        debug_assert!(reads_the_same);
+        let head = if !reads_the_same {
+            return None;
+        } else if place == DISPATCH {
             0
         } else {
             self.ir
@@ -482,11 +574,13 @@ impl Tu {
                 },
                 is_cold: b.state & B_COLD != 0,
                 is_root: false,
+                name: opt::Name::of(self.g.link.name(g)),
             },
             tables: core::mem::take(&mut self.g.link.labels),
         }))
     }
     fn read_to_optimize(&mut self, g: u32, place: u32) -> Res<Option<Job>> {
+        let _at_work = opt::AtWork::on(opt::Name::of(self.g.link.name(g)));
         let body = self.g.link.syms[g].body;
         let b = self.g.bodies[body];
         self.turn_into(b.tu);
@@ -699,12 +793,15 @@ impl Tu {
         let (counter, b) = (sym.slot + 8, self.g.bodies[sym.body]);
         let calls = i32::from_le_bytes(self.g.link.read_array(counter)).wrapping_neg()
             % Tuning::COST_OF_TURN;
-        let place = if at.place == NOWHERE || b.flags & (FN_VLA | FN_TWICE) != 0 {
+        let depths = &self.g.tier.depths;
+        let are_compared = depths.are_compared || depths.who_compares().next().is_some();
+        let obstacles = FN_VLA | FN_TWICE | (are_compared as u32 * FN_CALLS);
+        let place = if at.place == NOWHERE || b.flags & obstacles != 0 {
             0
         } else {
             at.place
         };
-        let found = if sym.body == 0 {
+        let found = if sym.body == 0 || depths.who_compares().any(|it| it == at.function) {
             Err(NEVER)
         } else {
             self.entry_for(at.function, place, calls)

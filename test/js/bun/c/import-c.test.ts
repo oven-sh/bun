@@ -4,6 +4,7 @@ import {
   bunExe,
   isArm64,
   isASAN,
+  isDebug,
   isLinux,
   isMacOS,
   isMusl,
@@ -653,6 +654,7 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       '#pragma comment(lib, "broken.S")',
       "int f(void *p) {\n  return __builtin_stdc_bit_width(*p);\n}",
       "_Atomic struct { int a; } s;\nvoid f(void) {\n  s += 1;\n}",
+      'char *s = "/*"; // /*\nint x; /* a */ /* b\n',
     ];
     const { stdout, exitCode } = await run(
       {
@@ -683,13 +685,271 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       2:1 this is no address, or a label is missing
       3:3 unknown directive in \`.what\`
       2:37 bad arguments for __builtin_stdc_bit_width
-      3:9 bad operands"
+      3:9 bad operands
+      2:16 unterminated comment"
     `);
     expect(exitCode).toBe(0);
   });
 
+  const forbidden: Record<string, [string, string][]> = {
+    "literals": [
+      ["int a = 018;", "bad number"],
+      ["int a = 0x;", "bad number"],
+      ["int a = 0b2;", "bad number"],
+      ["int a = 1uu;", "bad number"],
+      ["int a = 1lul;", "bad number"],
+      ["int a = 1lL;", "bad number"],
+      ["float a = 1f;", "bad number"],
+      ["double a = 0x1.8;", "bad number"],
+      ["double a = 1.2.3;", "bad number"],
+      ["double a = 1e+;", "bad number"],
+      ["int a = '';", "empty character constant"],
+      ["int a = '\\x';", "bad escape sequence"],
+      ['char *a = "C:\\Users";', "bad escape sequence"],
+      ['char *a = "\\uD800";', "bad escape sequence"],
+      ['void *a = u"a" L"b";', "strings with different prefixes cannot be joined"],
+    ],
+    "directives": [
+      ["int a; /* int b;", "unterminated comment"],
+      ["#if 0\n/*\n#endif", "unterminated comment"],
+      ["void f(void) { /* }", "unterminated comment"],
+      ["#inclde <stdio.h>", "unknown directive"],
+      ["#endif", "there is no #if ahead of this"],
+      ["#else", "there is no #if ahead of this"],
+      ["#if 1\n#else\n#else\n#endif", "there is an #else ahead of this"],
+      ["#if 0\n#else\n#elif 1\n#endif", "there is an #else ahead of this"],
+      ["#if 1\nint a;", "unterminated #if"],
+      ["#if 1 / 0\n#endif", "division by zero in #if"],
+      ["#if 1.5\n#endif", "integer required"],
+      ["#if defined(a\n#endif", "')' expected"],
+      ["#if 1 ? 2\n#endif", "bad #if"],
+      ["#define defined", "defined cannot be the name of a macro"],
+      ["#define f(a, a) a\nint b = f(1, 2);", "bad macro parameter"],
+      ["#define f(a,) a\nint b = f(1);", "bad macro parameter"],
+      ["#define f(..., a) a\nint b = f(1);", "bad macro parameter"],
+      ["#define f(a) #b\nchar *c = f(1);", "no parameter follows the # in this macro"],
+      ["#define f ## 1\nint b = f;", "this macro starts or ends with ##"],
+      ["#define f(a) a ##\nint b = f(1);", "this macro starts or ends with ##"],
+      ["#define f() 1\nint b = f(2);", "too many macro arguments"],
+      ["#include stdio.h", '"file" or <file> expected'],
+      ["#include <stdio.h", "unterminated name of a file"],
+      ["#line 1x", "bad #line"],
+      ["#line 1 a", "bad #line"],
+    ],
+    "specifiers": [
+      ["long char a;", "these keywords do not make a type"],
+      ["short long a;", "these keywords do not make a type"],
+      ["signed unsigned a;", "these keywords do not make a type"],
+      ["unsigned float a;", "these keywords do not make a type"],
+      ["long long double a;", "these keywords do not make a type"],
+      ["int int a;", "two types in one declaration, where a ';' may be missing"],
+      ["struct s { int a; }\nint main(void) {}", "two types in one declaration, where a ';' may be missing"],
+      ["int struct s a;", "two types in one declaration, where a ';' may be missing"],
+      ["typedef _Thread_local int a;", "more than one storage class"],
+      ["void f(void) { static auto int a; }", "more than one storage class"],
+      ["auto int a;", "auto is for the variables of a function"],
+      ["int a __attribute__((unused used));", "',' expected"],
+      ["thing a;", "thing is not the name of a type"],
+      ["thing *f(void);", "thing is not the name of a type"],
+      ["void f(thing a);", "thing is not the name of a type"],
+      ["void f(int a, thing b);", "thing is not the name of a type"],
+      ["struct s { thing a; };", "thing is not the name of a type"],
+      ["int a = sizeof(int (*)(int, ));", "type expected"],
+      ["void f(static int a);", "a parameter has no storage class but register"],
+      ["void f(int a, void);", 'a parameter cannot be of type "void"'],
+      ["void f(const void);", 'a parameter cannot be of type "const void"'],
+      ["void f(int a, int a);", "two parameters are named a"],
+      ["int f(a) int a, a; { return a; }", "two parameters are named a"],
+      ["struct s { static int a; };", "a member has no storage class"],
+      ["struct s { int *; };", "identifier expected"],
+    ],
+    "declarations": [
+      ["void f(void) { int a; int a; }", "redefinition of a"],
+      ["void f(int a) { int a; }", "redefinition of a"],
+      ["void f(void) { int a; extern int a; }", "redefinition of a"],
+      ["void f(void) { static int a; extern int a; }", "redefinition of a"],
+      ["enum { a, a };", "redefinition of a"],
+      ["int a; enum { a };", "redefinition of a"],
+      ["enum e { a }; enum e { b };", "redefinition of e"],
+      ["typedef int a; int a;", "redefinition of a"],
+      ["int a; typedef int a;", "redefinition of a"],
+      ["void f(int n) { typedef int a[n]; typedef int a[n]; }", "redefinition of a"],
+      ["typedef int a; typedef double a;", 'a has been declared as "int", not "double"'],
+      ["int a; double a;", 'a has been declared as "int", not "double"'],
+      ["int a[2]; int a[3];", 'a has been declared as "int[2]", not "int[3]"'],
+      ["int a[2]; int *a;", 'a has been declared as "int[2]", not "int *"'],
+      ["int a(void); int a;", 'a has been declared as "int (void)", not "int"'],
+      ["int f(void); void *f(void);", 'f has been declared as "int (void)", not "void *(void)"'],
+      ["int a; void f(void) { extern char a; }", 'a has been declared as "int", not "char"'],
+      ["int a; _Thread_local int a;", "a is thread-local in one declaration, and not in another"],
+      ["_Thread_local int f(void);", "a function cannot be thread-local"],
+      ["void a;", 'incomplete type "void"'],
+      ["struct s { int a, a; };", "two members are named a"],
+      ["struct s { int a; union { int a; }; };", "two members are named a"],
+      ["struct s { int a[], b; };", "only the last member may be an array without a size"],
+      ["struct s { struct s { int a; } b; };", "the tag has been defined within its own definition"],
+      ["struct s { _Bool a : 2; };", "bad bit-field"],
+      ["struct s; struct s a[2];", 'an array cannot have elements of type "struct s"'],
+      ["void f(int a[][]);", 'an array cannot have elements of type "int[]"'],
+      ["int f(void)[2];", 'a function cannot return "int[2]"'],
+      ["int f(void)(void);", 'a function cannot return "int (void)"'],
+      ["struct s f(void) {}", 'the function returns the incomplete type "struct s"'],
+      ["int a[1.5];", 'the size of an array cannot be of type "double"'],
+      ["void f(void) { static int g(void); }", "a function that is declared in a block has to be extern"],
+      ["void f(int n) { static int a[n]; }", "an array of variable length cannot be static or extern"],
+      ["void f(void) { _Thread_local int a; }", "a thread-local variable in a block has to be static or extern"],
+      ["void f(int n) { (int[n]){ 1 }; }", "an array of variable length has no literal"],
+      ["struct { int a; } v = { .a 1 };", "'=' expected"],
+      ["int a[2][2] = { [0][1] 1 };", "'=' expected"],
+      ["void f(void) { int a[2], b[2] = a; }", "bad initializer"],
+    ],
+    "statements": [
+      ["void f(void) { case 1:; }", "there is no switch around this label"],
+      ["void f(void) { default:; }", "there is no switch around this label"],
+      ["void f(int a) { switch (a) { default:; default:; } }", "second default"],
+      ["void f(int n) { if (n) goto out; char a[n]; out:; }", "jump into the scope of an array of variable length"],
+      ["void f(int n) { { char a[n]; in:; } goto in; }", "jump into the scope of an array of variable length"],
+      [
+        "void f(int n) { switch (n) { case 0:; char a[n]; case 1:; } }",
+        "jump into the scope of an array of variable length",
+      ],
+      ["void f(double a) { goto *a; }", 'cannot convert "double" to "void *"'],
+      ["int a = ({ 1; });", "statements outside of a function"],
+      ["void *a = &&b;", "expression expected"],
+      ['void f(int a) { asm("" : "r"(a)); }', "the constraints of outputs have = or +, and only they do"],
+      ['void f(int a) { asm("" : : "=r"(a)); }', "the constraints of outputs have = or +, and only they do"],
+      ['void f(const int a) { asm("" : "=r"(a)); }', 'cannot assign to "const int"'],
+      ['void f(int a) { asm("" : [b] "=r"(a) : [b] "r"(a)); }', "two operands are named b"],
+    ],
+    "assignments": [
+      ["void f(const int a) { a = 1; }", 'cannot assign to "const int"'],
+      ["void f(const int a) { ++a; }", 'cannot assign to "const int"'],
+      ["void f(const int *a) { a[0]--; }", 'cannot assign to "const int"'],
+      ["void f(char *const a) { a += 1; }", 'cannot assign to "char *const"'],
+      ["struct s { int a[2]; }; void f(const struct s *p) { p->a[0] = 1; }", 'cannot assign to "const int"'],
+      ["struct s { const int a; }; void f(struct s *p, struct s *q) { *p = *q; }", 'cannot assign to "struct s"'],
+      ["typedef int t[2]; void f(const t a) { a[0] = 1; }", 'cannot assign to "const int"'],
+      ["struct s { int a; } g(void); void f(void) { g().a = 1; }", "lvalue required"],
+      ["struct s { int a; } a, b; void f(void) { (a = b) = a; }", "lvalue required"],
+      ["struct s { int a; } a, b; void f(void) { (a, b) = a; }", "lvalue required"],
+      ["struct s { int a; } g(void); int *f(void) { return &g().a; }", "this has no address"],
+      ["struct s { int a : 3; } v; int *p = &v.a;", "this has no address"],
+      ["struct s { int a : 3; } v; int a = sizeof v.a;", "the operand is a bit-field"],
+      ["struct s { int a : 3; } v; typeof(v.a) a;", "the operand is a bit-field"],
+      ["struct s { int a : 3; }; int a = __builtin_offsetof(struct s, a);", "this has no offset"],
+      ["union u { int a; } v; void f(void) { v = 1; }", 'cannot convert "int" to "union u"'],
+    ],
+    "operands": [
+      ["void f(int *p) { p + 1.0; }", 'invalid operands of +: "int *" and "double"'],
+      ["void f(int *p) { p + p; }", 'invalid operands of +: "int *" and "int *"'],
+      ["void f(int *p) { p += 1.0; }", 'invalid operands of +: "int *" and "double"'],
+      ["void f(int *p) { p &= 1; }", 'invalid operands of &: "int *" and "int"'],
+      ["void f(int *p) { p == 1.0; }", 'invalid operands of ==: "int *" and "double"'],
+      ["void f(struct s *p) { p++; }", 'arithmetic with a pointer to the incomplete type "struct s"'],
+      ["void f(struct s *p) { p - p; }", 'invalid operands of -: "struct s *" and "struct s *"'],
+      ["void f(struct s *p, void g()) { g(*p); }", 'incomplete type "struct s"'],
+      ["void f(struct s *p) { p->a; }", 'incomplete type "struct s"'],
+      ["struct s g(void); void f(void) { g(); }", 'incomplete type "struct s"'],
+      ["double f(int *p) { return p; }", 'cannot convert "int *" to "double"'],
+      ["int *f(double a) { return (int *)a; }", 'cannot convert "double" to "int *"'],
+      ["struct s { int a; } v; void f(void) { if (v); }", 'scalar required, not "struct s"'],
+      ["struct s { int a; } v; int f(void) { return 1 || v; }", 'scalar required, not "struct s"'],
+      ["struct s { int a; } v; void f(int a) { a ? v : 1; }", 'invalid operands of ?:: "struct s" and "int"'],
+      ["void f(int a, int *p) { a ? p : 1.0; }", 'invalid operands of ?:: "int *" and "double"'],
+      ["void f(void) { while (f()); }", 'scalar required, not "void"'],
+      ["void f(void (*p)(void)) { p[0]; }", 'there are no arrays of "void (void)"'],
+      ["void f(typeof(nullptr) p) { *p; }", 'pointer required, not "nullptr_t"'],
+      ["void f(int a) { f(1, ); }", "expression expected"],
+      ["int a = _Alignof(struct s);", 'incomplete type "struct s"'],
+      ["int a = _Generic(1, default: 1, default: 2);", "second default"],
+      ["enum { a = (char *)0 };", 'integer required, not "char *"'],
+      [
+        "void f(int (*(*p)[2])(const char *, ...)) { -p; }",
+        'invalid operand of type "int (*(*)[2])(const char *, ...)"',
+      ],
+    ],
+    "what Microsoft allows": [
+      ["int a; static int a;", "a is static in one declaration, and not in another"],
+      ["static int a; int a;", "a is static in one declaration, and not in another"],
+      ["int f(void); static int f(void);", "f is static in one declaration, and not in another"],
+      ["void f(int); void f(int, int);", 'f has been declared as "void (int)", not "void (int, int)"'],
+      ["void f(int *); void f(const int *);", 'f has been declared as "void (int *)", not "void (const int *)"'],
+      ["void f(char); void f();", 'f has been declared as "void (char)", not "void ()"'],
+      ["void f(); void f(int, ...);", 'f has been declared as "void ()", not "void (int, ...)"'],
+      ["typedef long a; typedef unsigned long a;", 'a has been declared as "long", not "unsigned long"'],
+      ["extern typedef int a;", "more than one storage class"],
+      ["long long long a;", "these keywords do not make a type"],
+      ["enum {} a;", "identifier expected"],
+      ["enum e a;", 'incomplete type "enum e"'],
+      ["enum e; int a = sizeof(enum e);", 'incomplete type "enum e"'],
+      ["enum e; void f(enum e a) {}", 'incomplete type "enum e"'],
+      ["void f(int *p, char *q) { p - q; }", 'invalid operands of -: "int *" and "char *"'],
+    ],
+  };
+
+  async function messagesFor(sources: string[]) {
+    const index = `
+      for (let i = 0; i < ${sources.length}; i++)
+        try { require("./" + i + ".c"); console.log("accepted"); } catch ({ message }) { console.log(message); }
+    `;
+    const files = Object.fromEntries(sources.map((source, i) => [`${i}.c`, source]));
+    const { stdout } = await run({ ...files, "index.js": index }, "index.js");
+    return stdout.split("\n").map((message, i) => [sources[i], message]);
+  }
+
+  test.each(Object.entries(forbidden))("forbidden: %s", async (area, cases) => {
+    const isAllowed = isWindows && area === "what Microsoft allows";
+    expect(await messagesFor(cases.map(([source]) => source))).toEqual(
+      cases.map(([source, message]) => [source, isAllowed ? "accepted" : message]),
+    );
+  });
+
+  test("none for what GCC or Clang lets pass", async () => {
+    const sources = [
+      "#include <stddef.h>\ntypedef short wint_t;",
+      ...(isLinux && !isMusl
+        ? [
+            "#include <stdlib.h>\ntypedef union { long long a; void *b; } max_align_t;",
+            "#include <stdio.h>\ntypedef unsigned short wchar_t; typedef int ptrdiff_t; int offsetof, va_start;",
+          ]
+        : []),
+      ...(isWindows
+        ? []
+        : [
+            "#include <stdarg.h>\n#ifndef _VA_LIST\ntypedef char *va_list;\n#endif",
+            "#include <stddef.h>\n#ifndef _WCHAR_T_DEFINED\ntypedef unsigned short wchar_t;\n#endif",
+            "typedef unsigned size_t;\n#define _SIZE_T_DEFINED\n#include <stddef.h>",
+            "#define _STDDEF_H\ntypedef unsigned size_t;\n#include <stddef.h>",
+            '#include <stddef.h>\n#undef NULL\n#define NULL 0\n#include <stddef.h>\n_Static_assert(sizeof NULL == 4, "");',
+          ]),
+      "void f(void) { const int m = -1; const long long n = 1ll << 40; if (0) { int a[m]; char b[n]; } }",
+      "void f(void) { const int n = 2; int a[][n] = { { 1, 2 } }; typedef int t[n][n]; static t b; }",
+      "typedef void f(void); extern const f *p; extern f *p; void g(const f *); void g(f *);",
+      "enum e; extern _Atomic enum e a; enum e { b = -1 }; extern _Atomic enum e a;",
+      "struct s { const struct { int a; }; } v, w; void f(void) { v = w; }",
+      'typedef unsigned short __fp16; _Static_assert((__fp16)1.5 == 1, ""); int _Float32;',
+      "typedef enum { a } e __attribute__((transparent_union)); int b = __builtin_types_compatible_p(void(e), void(char *));",
+      "int a = _Generic(1, int: 1, _Atomic int: 2) + _Generic((char *)0, char *: 1, char *restrict: 2);",
+      "struct s { const int a; char b[28]; }; _Atomic struct s v; struct s f(void) { return v; }",
+      "struct s { const int a; char b[28]; } v; void f(struct s *p) { __atomic_load(&v, p, 5); }",
+      "extern inline __attribute__((gnu_inline)) int f(void) { return 1; } static int f(void) { return 2; }",
+      "static int (*vfork)(void), (**p)(void) = &vfork; void f(void) { vfork = 0; }",
+      'void f(int a, char *p) { asm("" : "&=r"(a), "+m"(*(const char (*)[16])p)); }',
+      "struct s *p; int a = _Generic(*p, default: 1) + __builtin_constant_p(*p);",
+      "void f(void); f(void) {}",
+      "void g(void) { f(); void f(int); } void f(int a) {}",
+      "int f(a, b); int f(int);",
+      "int f(const char *); int f(a) char *a; { return *a; }",
+      "struct s { int a; } v; struct s *f(void) { ({ v; }).a = 1; return &({ v; }); }",
+      "static int a; void f(void) { int a; { extern int a; } }",
+      "struct s { struct { const int a; } b[2]; }; void f(struct s *p, struct s *q) { *p = *q; }",
+      ...(isWindows ? ["unsigned long __int64 a; long long __int64 b;"] : []),
+    ];
+    expect(await messagesFor(sources)).toEqual(sources.map(source => [source, "accepted"]));
+  });
+
   test.each([
-    ["syntax", "int f( { }", "')' expected"],
+    ["syntax", "int f(int { }", "')' expected"],
     ["missing header", "#include <nothing/here.h>", 'could not find "nothing/here.h"'],
     ["napi.h", "#include <napi.h>", 'could not find "napi.h", which is for C++. Node-API for C is in "node_api.h"'],
     ["function defined twice", "int f(void) { return 1; } int f(void) { return 2; }", "redefinition"],
@@ -1318,6 +1578,151 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
   });
 });
 
+describe.skipIf(!isSupported).concurrent("a crash", () => {
+  const files = {
+    "leaf.h": `__attribute__((noinline)) static int leaf(volatile int *p) { return *p; }`,
+    "lib.c": `
+      #include <assert.h>
+      #include <node_api.h>
+      #include <stdio.h>
+      #include <string.h>
+      #include "leaf.h"
+      #ifndef _WIN32
+      #include <sys/resource.h>
+      __attribute__((constructor)) static void start(void) { setrlimit(RLIMIT_CORE, &(struct rlimit){ 0, 0 }); }
+      #endif
+      static int middle(void) { return leaf((int *)8) + 1; }
+      int reads(void) { return middle() + 1; }
+      int hot(void) { unsigned s = 0; for (unsigned i = 0; i < 1000; i++) s += i ^ s; return s ? *(volatile int *)8 : 0; }
+      int measures(void) { const char *volatile s = (char *)8; return strlen(s) + 1; }
+      int asserts(void) { volatile int one = 1; assert(!one); return 1; }
+      int prints(napi_env env) { napi_value v; napi_get_global(env, &v); return printf("%s %d", (char *)8, 1) + 1; }
+      int compares(void) { volatile size_t n = 40; return memcmp((char *)8, "0123456789012345678901234567890123456789", n) + 1; }
+      int divides(void) { volatile int a = 1, b = 0; return a / b + 1; }
+      int divides_more(void) { volatile __int128 a = 1, b = 0; return a / b + 1; }
+      int count; __attribute__((noinline)) size_t passes_on(const char *s) { count++; return strlen(s); }
+      int tails(void) { return passes_on((char *)8) + passes_on((char *)16); }
+      int jumps(void) { int (*volatile f)(void) = (void *)16; return f() + 1; }
+      int misleads(napi_env env) { return napi_get_undefined((napi_env)64, (napi_value *)8) + 1; }
+      int misleads_further(napi_env env) { return napi_throw_error(env, (char *)8, "message") + 1; }`,
+    "large.js": `require("./large.c")[process.argv[2]]();`,
+    "large.c": `#include "lib.c"\n${Buffer.alloc(1 << 20, "\n")}`,
+    "index.js": `require("./lib.c")[process.argv[2]]();`,
+    "cc.js": `
+      import { cc } from "bun:ffi";
+      cc({ source: import.meta.dir + "/lib.c", symbols: { reads: { returns: "int" } } }).close();
+      cc({ source: import.meta.dir + "/lib.c", symbols: { reads: { returns: "int" } } }).symbols.reads();`,
+  };
+  const plain = { BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER: "1" };
+  let dir: ReturnType<typeof tempDir>, server: Bun.Server<undefined>;
+  const reported: string[] = [];
+  const last = Promise.withResolvers<void>();
+  beforeAll(() => {
+    dir = tempDir("crash-c", files);
+    server = Bun.serve({
+      port: 0,
+      fetch({ url }) {
+        reported.push(new URL(url).pathname.split("/")[1]);
+        last.resolve();
+        return new Response();
+      },
+    });
+  });
+  afterAll(() => {
+    server.stop(true);
+    dir[Symbol.dispose]();
+  });
+
+  async function crash(cmd: string[], env = {}, reportsAs = "unwanted") {
+    const { stderr } = await spawn(cmd, String(dir), { BUN_CRASH_REPORT_URL: server.url + reportsAs, ...env });
+    const frames = stderr.split("C code on the stack:\n")[1]?.split("\n\n")[0].split("\n");
+    return { blames: stderr.match(/oh no: (.*)/)?.[1], frames: frames?.map(it => it.trim()), stderr };
+  }
+  const blames = "C code has crashed. This indicates a bug in that code, or in how Bun has compiled it.";
+
+  // The sanitizer handles the signals.
+  describe.skipIf(isASAN)("in C", () => {
+    test.each([
+      ["reads", plain, ["leaf (<dir>/leaf.h)", "middle (<dir>/lib.c)", "reads (<dir>/lib.c)"]],
+      ["hot", { BUN_DEBUG_C_OPTIMIZE_AFTER: "1" }, ["hot (<dir>/lib.c)"]],
+      ["hot", { BUN_DEBUG_C_OPTIMIZE_AFTER: "20" }, Array(isWindows ? 2 : 1).fill("hot (<dir>/lib.c)")],
+      ["measures", {}, ["measures (<dir>/lib.c)"]],
+      ["measures", { BUN_DEBUG_C_OPTIMIZE_AFTER: "1" }, ["measures (<dir>/lib.c)"]],
+      ["jumps", {}, ["jumps (<dir>/lib.c)"]],
+      ["compares", {}, ["compares (<dir>/lib.c)"]],
+      ["tails", { BUN_DEBUG_C_OPTIMIZE_AFTER: "1" }, ["tails (<dir>/lib.c)"]],
+      ...(isArm64 ? [] : ["divides", "divides_more"]).map(it => [it, {}, [it + " (<dir>/lib.c)"]] as const),
+      ["prints", {}, expect.arrayContaining(["prints (<dir>/lib.c)"])],
+      ...(isWindows ? [] : [["asserts", {}, ["asserts (<dir>/lib.c)"]] as const]),
+    ] as const)("%s %j", async (name, env, frames) => {
+      const result = await crash([bunExe(), "index.js", name], env);
+      expect(result).toMatchObject({ blames, frames });
+      expect(result.stderr).toMatch(/^Features:.* c_code/m);
+      expect(result.stderr).not.toContain(server.url.host);
+    });
+
+    test.skipIf(isWindows)("asserts, function by function", async () => {
+      expect(await crash([bunExe(), "large.js", "asserts"])).toMatchObject({
+        blames,
+        frames: ["asserts (<dir>/lib.c)"],
+      });
+    });
+
+    test("in what Bun calls for it", async () => {
+      expect(await crash([bunExe(), "index.js", "misleads_further"], { BUN_CRASH_REPORT_URL: "" })).toMatchObject({
+        blames: "Bun has crashed. This indicates a bug in Bun, or in the C code that has called it.",
+        frames: ["misleads_further (<dir>/lib.c)"],
+      });
+    });
+
+    test("cc()", async () => {
+      const frames = ["leaf (<dir>/leaf.h)", "middle (<dir>/lib.c)", "reads (<dir>/lib.c)"];
+      expect(await crash([bunExe(), "cc.js"], plain)).toMatchObject({ blames, frames });
+    });
+
+    test.each([
+      ["bundled", ["--target=bun"], ["leaf", "middle", "reads"]],
+      ["executable", ["--compile"], ["leaf", "middle", "reads"]],
+      ["minified", ["--compile", "--minify"], Array(3).fill(expect.stringMatching(/^0x[0-9a-f]{1,3}$/))],
+    ] as const)("%s", async (name, flags, frames) => {
+      const output = name == "bundled" ? "--outdir=bundled" : "--outfile=" + name;
+      const built = await spawn([bunExe(), "build", ...flags, "index.js", output], String(dir), plain);
+      expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+      const program = join(String(dir), name + (isWindows ? ".exe" : ""));
+      const cmd = name == "bundled" ? [bunExe(), "bundled/index.js"] : [program];
+      expect(await crash([...cmd, "reads"])).toMatchObject({ blames, frames });
+      if (name == "minified") expect(readFileSync(program).includes("\x06\0\0\0middle")).toBe(false);
+    });
+
+    test("is not reported, unlike one in what it calls of Bun", async () => {
+      await crash([bunExe(), "index.js", "reads"]);
+      expect(await crash([bunExe(), "index.js", "misleads"], {}, "wanted")).toMatchObject({
+        blames: "Bun has crashed. This indicates a bug in Bun, or in the C code that has called it.",
+        frames: ["misleads (<dir>/lib.c)"],
+      });
+      await last.promise;
+      expect(reported).toEqual(["wanted"]);
+    });
+  });
+
+  test.skipIf(!isDebug).each([
+    ["index.js", "hot"],
+    ["build", "--target=bun", "index.js", "--outdir=never"],
+  ])("in the optimizer: %s", async (...args) => {
+    const { blames, stderr } = await crash([bunExe(), ...args, "--debug-crash-handler-use-trace-string"], {
+      BUN_CRASH_REPORT_URL: "",
+      BUN_DEBUG_C_OPTIMIZE_AFTER: "1",
+      BUN_DEBUG_C_OPTIMIZER: "crash=hot",
+    });
+    expect(stderr).toContain(
+      "Crashed while optimizing the C function hot\n" +
+        "__attribute__((optnone)) keeps the optimizer away from it.\n" +
+        "BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER=1 turns the optimizer off.\n",
+    );
+    expect(blames).toBe("Bun has crashed. This indicates a bug in Bun, not your code.");
+  });
+});
+
 // Every fixture prints what is in the file beside it, which is the output of clang's build.
 describe.skipIf(!isSupported).concurrent("programs", () => {
   const fixtures = join(import.meta.dir, "fixtures");
@@ -1577,6 +1982,29 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     const flags = ["--compile", "--disallow-code-generation-from-strings=strict", "--outfile=out"];
     expect(await spawn([bunExe(), "build", ...flags, "index.js"], String(dir))).toMatchObject({ exitCode: 0 });
     expect(await spawn([executable], String(dir))).toMatchObject({ stdout: "3\nEvalError", stderr: "", exitCode: 0 });
+  });
+
+  test("BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER", async () => {
+    using dir = tempDir("plain-c", { "tail.c": files["tail.c"] });
+    const exitCodes = async (off: string) => {
+      const env = { BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER: off, BUN_DEBUG_C_OPTIMIZE_AFTER: "1" };
+      await spawn([bunExe(), "build", "--target=bun", "tail.c", "--outdir=" + off], String(dir), env);
+      const all = [spawn([bunExe(), "tail.c"], String(dir), env), spawn([bunExe(), off + "/tail.js"], String(dir))];
+      return (await Promise.all(all)).map(it => it.exitCode);
+    };
+    expect(await Promise.all([exitCodes("0"), exitCodes("1")])).toEqual([
+      [5, 5],
+      [6, 6],
+    ]);
+  });
+
+  test.skipIf(!isWindows)("--compile leaves a fault to the __try of what JavaScript calls", async () => {
+    using dir = tempDir("try-c", {
+      "lib.c": `int catches(void) { __try { return *(volatile int *)8; } __except (1) { return 7; } }`,
+      "index.js": `console.log(require("./lib.c").catches());`,
+    });
+    await spawn([bunExe(), "build", "--compile", "index.js", "--outfile=out"], String(dir));
+    expect(await spawn([executable], String(dir))).toMatchObject({ stdout: "7", stderr: "", exitCode: 0 });
   });
 
   test("--compile of a C program", async () => {

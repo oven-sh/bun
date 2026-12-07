@@ -1491,7 +1491,8 @@ impl Emitter<'_> {
 }
 
 fn needs_x87(d: &MInst) -> bool {
-    matches!(d.op, CALL_TO | LEAVE_BY_CALL | RETURN) || (d.op == PATTERN && d.cc != 0)
+    matches!(d.op, CALL_TO | LEAVE_BY_CALL | RETURN)
+        || (d.op == PATTERN && d.form & MAY_USE_X87 != 0)
 }
 fn occupied_behind(code: &Code, d: &MInst, ahead: u64) -> u64 {
     let results = code

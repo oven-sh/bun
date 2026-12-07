@@ -37,6 +37,7 @@ pub(crate) struct FnState {
     pub(crate) unwind_base: u32,
     pub(crate) default: u32,
     pub(crate) switch_ty: Ty,
+    pub(crate) switch_depth: u32,
     pub(crate) gprs: u32,
     pub(crate) fprs: u32,
     pub(crate) stack: u32,
@@ -55,6 +56,7 @@ pub(crate) struct FnState {
     /// How often what is no constant expression may have come to a constant, as by inlining.
     pub(crate) folds: u32,
 }
+const JUMPS_TO_ARRAY: &str = "jump into the scope of an array of variable length";
 /// Of an `S_NOP`, which is one again if the jump behind it is taken back.
 const WAS_LABEL: u8 = u8::MAX;
 #[derive(Copy, Clone)]
@@ -71,6 +73,8 @@ pub(crate) struct Label {
     prev: u32,
     label: u32,
     depth: u32, // of `unwind` where it is defined
+    /// The `newest_array` there. Until then, the number of variables at the first jump to it.
+    array: u32,
 }
 /// What leaving a block has to do: restore the stack pointer or call a function.
 #[derive(Copy, Clone)]
@@ -105,6 +109,7 @@ pub(crate) struct Body {
     pub(crate) counter: u32,
     pub(crate) size: u32,
     pub(crate) homes: [u32; 2],
+    pub(crate) hash_of_variables: u32,
     pub(crate) labels: [u32; 2],
     pub(crate) exit: u32,
     pub(crate) flags: u32,
@@ -142,6 +147,7 @@ impl Body {
         counter: 0,
         size: 0,
         homes: [0; 2],
+        hash_of_variables: 0,
         labels: [0; 2],
         exit: 0,
         flags: 0,
@@ -353,6 +359,7 @@ impl Tu {
             prev: e,
             label,
             depth: u32::MAX,
+            array: u32::MAX,
         }))
     }
     pub(crate) fn user_label(&mut self, id: u32) -> Res<u32> {
@@ -400,6 +407,11 @@ impl Tu {
         self.f.flags |= FN_VLA;
         let what = self.variable_with_stack_pointer();
         self.unwind.push(Unwind { func: 0, what });
+    }
+    /// The variable with the stack pointer ahead of the last array of variable length in scope.
+    fn newest_array(&self, from: u32) -> u32 {
+        let mut all = self.unwind.slice(from, self.unwind.n()).iter();
+        all.rfind(|it| it.func == 0).map_or(0, |it| it.what)
     }
     /// What outlives the arrays of variable length that lie above it.
     pub(crate) fn alloca_until_return(&mut self, size: u32) -> u32 {
@@ -503,6 +515,7 @@ impl Tu {
                         prev,
                         label,
                         depth: u32::MAX,
+                        array: u32::MAX,
                     });
                     self.local_labels.push(self.labels.n() - 1);
                     self.next()?;
@@ -579,7 +592,7 @@ impl Tu {
             let c = self.copy(a, e.n, t.size);
             self.eval(c);
             return Ok(Ex {
-                fl: X_TEMP,
+                fl: X_TEMP | X_MADE_HERE,
                 ..memx(a, e.ty)
             });
         }
@@ -601,6 +614,9 @@ impl Tu {
         })
     }
     pub(crate) extern "C" fn stmt_expr(&mut self) -> Res<Ex> {
+        if self.depth == 0 && self.builtins_being_read == 0 {
+            return self.err("statements outside of a function");
+        }
         self.expr_scope();
         let (scope, marker) = (self.f.expr_scope, self.f.expr_marker);
         self.f.expr_scope = 0;
@@ -724,7 +740,7 @@ impl Tu {
         let e = self.expr()?;
         let mut e = self.promote(e)?;
         if self.kind(e.ty) > KU128 {
-            return self.err("integer required");
+            return self.err_about("integer required, not", e.ty);
         }
         if e.k == E_PAIR {
             e = self.cast(e, T_LLONG)?;
@@ -740,6 +756,7 @@ impl Tu {
             self.f.default,
             self.f.switch_ty,
         ) = (end, self.unwind.n(), 0, e.ty);
+        self.f.switch_depth = self.unwind.n();
         self.f.weight = (f.weight / 2).max(1);
         self.in_scope(Self::statement)?;
         let default = if self.f.default != 0 {
@@ -754,6 +771,7 @@ impl Tu {
             self.f.switch_ty,
             self.f.weight,
         ) = (f.brk, f.brk_depth, f.default, f.switch_ty, f.weight);
+        self.f.switch_depth = f.switch_depth;
         // The labels of the cases are out of reach for jumps from elsewhere.
         self.f.nlabels -= self.cases.n() - base + (default != end) as u32;
         let is_unsigned = self.is_unsigned(e.ty);
@@ -989,6 +1007,14 @@ impl Tu {
         let l = self.labels[e];
         self.ir.back[l.label] |= (l.depth != u32::MAX) as u8;
         self.f.flags |= (l.depth != u32::MAX) as u32 * FN_MAY_NOT_END;
+        if l.depth == u32::MAX {
+            self.labels[e].array = l.array.min(self.ir.vars.n());
+        } else if l.array != 0 {
+            let mut all = self.unwind.all().iter();
+            if !all.any(|it| (it.func, it.what) == (0, l.array)) {
+                return self.err(JUMPS_TO_ARRAY);
+            }
+        }
         if self.unwind.n() == self.f.unwind_base {
             self.jmp(l.label);
         } else if l.depth != u32::MAX {
@@ -1006,7 +1032,11 @@ impl Tu {
         if self.labels[e].depth != u32::MAX {
             return self.err("duplicate label");
         }
-        self.labels[e].depth = self.unwind.n();
+        let array = self.newest_array(self.f.unwind_base);
+        if self.labels[e].array <= array {
+            return self.err(JUMPS_TO_ARRAY);
+        }
+        (self.labels[e].depth, self.labels[e].array) = (self.unwind.n(), array);
         self.stmt(S_LABEL, 2, self.labels[e].label, 0);
         self.f.nlabels += 1;
         self.next()?;
@@ -1129,6 +1159,13 @@ impl Tu {
             K_IF | K_WHILE | K_FOR | K_DO => self.in_scope(Self::choice_or_loop)?,
             K_RETURN => self.return_statement()?,
             K_SWITCH => self.in_scope(Self::switch)?,
+            K_CASE | K_DEFAULT if self.f.switch_ty == T_VOID => {
+                return self.err("there is no switch around this label");
+            }
+            K_CASE | K_DEFAULT if self.newest_array(self.f.switch_depth) != 0 => {
+                return self.err(JUMPS_TO_ARRAY);
+            }
+            K_DEFAULT if self.f.default != 0 => return self.err("second default"),
             K_CASE => {
                 // A run of cases shares a label.
                 let l = self.label();
@@ -1180,7 +1217,7 @@ impl Tu {
                 self.next()?;
                 if self.eat(STAR)? {
                     let e = self.expr()?;
-                    let n = self.conv(e, T_ULLONG)?;
+                    let n = self.conv(e, self.t_voidp)?;
                     self.f.flags |= FN_LABELADDR;
                     self.stmt(S_IJMP, 0, n, 0);
                     self.end_expr();
@@ -1263,6 +1300,9 @@ impl Tu {
         }
         self.f.name = self.syms[sym].ident;
         self.f.ret = ft.base;
+        if self.is_incomplete(ft.base) {
+            return self.err_about("the function returns the incomplete type", ft.base);
+        }
         let (syms, gotos) = (self.syms.n(), self.gotos.n());
         self.depth += 1;
         let base = self.args.n();
@@ -1289,7 +1329,14 @@ impl Tu {
                 if p.var != 0 {
                     v = p.var;
                 }
-                let is_promoted = ft.fl & self.t(self.syms[sym].ty).fl & TF_OLD != 0;
+                let is_promoted = ft.fl & TF_OLD != 0 && {
+                    let declared = self.t(self.syms[sym].ty);
+                    let all = self
+                        .params
+                        .slice(declared.first, declared.first + declared.n);
+                    let in_prototype = all.get((i - ft.first) as usize);
+                    in_prototype.is_none_or(|it| self.t(it.ty).mt != t.mt)
+                };
                 if mt == F32 && is_promoted {
                     mt = F64;
                     v = self.new_var(F64, 8, 8);
@@ -1325,7 +1372,7 @@ impl Tu {
                 continue;
             }
             if t.size < 0 {
-                return self.err("parameter has incomplete type");
+                return self.err_about("incomplete type", p.ty);
             }
             let passed = (!template).then(|| self.pass(&mut places, p.ty));
             if let Some(Passed::ByReference) = passed {
@@ -1502,7 +1549,7 @@ impl Tu {
             self.g.link.syms[g].fl |= G_INIT;
         }
         if is_second {
-            return self.err("redefinition");
+            return self.redefinition(s.ident);
         }
         let on_demand = ((inline || self.g.options.leaves_out_what_is_unused)
             && self.syms[sym].fl & (SF_STATIC | SF_INLINE_ONLY) != 0
@@ -1593,19 +1640,31 @@ impl Tu {
         }
     }
     fn compile(&mut self, g: u32, sym: u32, ty: Ty, body: u32) -> Res {
+        let file = self.file;
         let mut fir = self.function_body(sym, ty, body)?;
         if fir.flags & FN_TOO_DEEP != 0 {
             return self.err("an expression in this function is nested too deeply");
         }
         fir.func = g;
+        fir.flags |= self.g.options.never_optimizes as u32 * FN_FRAME;
         self.g.link.syms[fir.func].fl |= G_DEFINED;
         self.g.bodies[body].size = self.ir.nodes.n() + self.ir.stmts.n();
+        if self.g.tuning.counts && fir.flags & (FN_FRAME | FN_COMPARES_WORDS) != 0 {
+            self.look_for_comparison_of_depths(&mut fir);
+        }
+        if self.g.tuning.counts && fir.flags & (FN_LOOPS | FN_LABELADDR) != 0 {
+            self.g.bodies[body].hash_of_variables = self.hash_of_variables();
+        }
         let all = fir.flags & FN_INLINED != 0;
         self.split(&mut fir, all);
         self.realign(&mut fir);
         self.check_linking()?;
         self.g.generate(&mut self.ir, &fir);
         self.check_linking()?;
+        if self.g.link.runs_here() {
+            let start = self.g.link.syms[g].addr;
+            self.g.generated.push((start, g, file));
+        }
         if self.g.tuning.counts {
             self.note_homes(&fir, body);
         }

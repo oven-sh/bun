@@ -7,6 +7,9 @@ pub mod c_library;
 #[cfg_attr(target_arch = "x86_64", path = "x64.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "arm64.rs")]
 mod cpu;
+mod known;
+#[cfg(unix)]
+mod loader;
 #[cfg_attr(unix, path = "posix.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 mod os;
@@ -18,6 +21,7 @@ mod stack;
 mod support;
 mod thread_local;
 
+pub use known::{describe_code_at, describe_work_of_this_thread, is_code, is_stand_in};
 pub use os::append_with_huge_pages;
 pub use program::{Bound, Program, Purpose, System};
 pub use segments::Segments;

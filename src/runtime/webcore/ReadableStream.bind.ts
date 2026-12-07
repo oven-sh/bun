@@ -36,6 +36,8 @@ const bufferedSource = {
   isClosed: members.isClosed,
   json: buffered.json,
   pull: members.pull,
+  /** `Readable.fromWeb` registers its Readable for `ReadableStream::error` to fail. Not on a File source: a read in flight roots its wrapper, which would pin a Readable that nobody holds. */
+  setConsumer: { args: { consumer: b.any }, passThis: true },
   start: members.start,
   text: buffered.text,
   updateRef: members.updateRef,
@@ -43,7 +45,7 @@ const bufferedSource = {
 
 const source = { refCounted: true, finalize: true, thisValue: "this_jsvalue", memoryCost: true } as const;
 
-/** `owner` roots the peer that produces into this source, `sinkOwner` the peer it pipes into. */
+/** `owner` roots the peer that produces into this source, `sinkOwner` the peer it pipes into or the consumer that `setConsumer` registered. */
 const internalFields = ["pendingPromise", "closeAdapter", "owner", "sinkOwner"] as const;
 
 export const BlobInternalReadableStreamSource = b.class({

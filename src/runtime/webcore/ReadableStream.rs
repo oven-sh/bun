@@ -836,6 +836,10 @@ pub struct NewSource<C: SourceContext> {
     /// end is not reported to a `Bun.ModuleGraph` that was disposed meanwhile: closing the JS
     /// stream settles every read its script is waiting on.
     pub reader_context: Cell<Option<jsc::ContextId>>,
+    /// The context of the script that registered a consumer ([`Self::set_consumer`]), `ContextId::NONE` until one does. Not in `reader_context`, which `ProducerHold::has_consumer` reads as a reader that started.
+    consumer_context: Cell<jsc::ContextId>,
+    /// The wrapper's `sinkOwner` slot holds that consumer, not the owner of a native sink.
+    holds_consumer: Cell<bool>,
     /// Armed while this is the source of a stream script of a `Bun.ModuleGraph` was given: what it
     /// reads from (a file, a child's pipe nobody is reading) is closed with that graph. The same
     /// for a test file under `bun test --isolate`: a read that never ends would keep its buffer,
@@ -873,6 +877,8 @@ impl<C: SourceContext> NewSource<C> {
             wrapper_unrooted: Cell::new(false),
             is_closed: Cell::new(false),
             reader_context: Cell::new(None),
+            consumer_context: Cell::new(jsc::ContextId::NONE),
+            holds_consumer: Cell::new(false),
             abort_handle: jsc::AbortHandle::for_owner::<Self>(),
         })
     }
@@ -1011,6 +1017,7 @@ impl<C: SourceContext> NewSource<C> {
     /// Same as [`Self::set_owner`] for the `sinkOwner` slot: roots the peer
     /// this source pipes into (its `sink` backref).
     pub fn set_sink_owner(&self, value: JSValue) {
+        self.holds_consumer.set(false);
         if let Some(this) = self.this_jsvalue.try_get() {
             C::js_sink_owner_set_cached(this, &self.global_this(), value);
         }
@@ -1030,9 +1037,19 @@ impl<C: SourceContext> NewSource<C> {
             return;
         }
         self.cancelled.set(true);
+        self.clear_consumer();
         C::on_cancel(self);
         let mut p = self.producer.replace(streams::SourceHandle::None);
         p.close(None);
+    }
+
+    /// Drops the consumer of [`Self::set_consumer`]: a source that ended or was cancelled fails nobody. The owner of a native sink has the same slot, and stays.
+    fn clear_consumer(&self) {
+        if self.holds_consumer.replace(false)
+            && let Some(this) = self.this_jsvalue.try_get()
+        {
+            C::js_sink_owner_set_cached(this, &self.global_this(), JSValue::ZERO);
+        }
     }
 
     /// [`ReadableStream::error`] errored the stream of this source with `reason`: what waits on the source fails with it now, and a later pull with the stream's stored error.
@@ -1042,9 +1059,12 @@ impl<C: SourceContext> NewSource<C> {
     }
 
     fn is_reader_live(&self) -> bool {
-        self.reader_context
+        // Until a read starts, the context that registered a consumer stands in for the reader's.
+        let context = self
+            .reader_context
             .get()
-            .is_none_or(|context| self.global_this().bun_vm().is_context_live(context))
+            .unwrap_or_else(|| self.consumer_context.get());
+        context == jsc::ContextId::NONE || self.global_this().bun_vm().is_context_live(context)
     }
 
     /// Tell the C++ `JSNativeStreamSourceAdapter` (if a stream consumer attached one) that the native side closed.
@@ -1084,6 +1104,7 @@ impl<C: SourceContext> NewSource<C> {
         if C::js_locked_stream_get_cached(this_jsvalue).is_none() || !self.is_reader_live() {
             return;
         }
+        self.clear_consumer();
         let global_this = &*self.global_this();
         crate::dispatch::fold(bun_jsc::cpp::Bun__NativeStreamSource__endLockedStream(
             this_jsvalue,
@@ -1269,6 +1290,24 @@ impl<C: SourceContext> NewSource<C> {
     pub fn cancel_from_js(&self, this_value: JsWrapper<'_, Self>, _: &mut JsScope<'_>) {
         self.cancel();
         self.finish(this_value.to_js(), |_| None);
+    }
+
+    /// `setConsumer`: the node:stream Readable that took this source, kept in the `sinkOwner` slot for [`ReadableStream::error`] to fail until the source ends or is cancelled.
+    pub fn set_consumer(&self, this_value: JsWrapper<'_, Self>, consumer: JsLocal<'_>) {
+        let consumer = consumer.to_js();
+        if self.cancelled.get() || !consumer.is_object() {
+            return;
+        }
+        let this_jsvalue = this_value.to_js();
+        // Anything else in the slot is a native sink's: its owner stays rooted across `detach_sink(..); sink.end(..)`.
+        if !self.holds_consumer.get() && C::js_sink_owner_get_cached(this_jsvalue).is_some() {
+            return;
+        }
+        let global_this = &*self.global_this();
+        C::js_sink_owner_set_cached(this_jsvalue, global_this, consumer);
+        self.holds_consumer.set(true);
+        self.consumer_context
+            .set(global_this.bun_vm().context_of_caller().id());
     }
 
     pub fn finalize(&self) {

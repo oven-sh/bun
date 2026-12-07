@@ -670,13 +670,14 @@ int us_socket_is_closed(us_socket_r s) nonnull_fn_decl;
 #define LIBUS_QUEUED_INPUT_EOF 2   /* the peer sent a FIN */
 #define LIBUS_QUEUED_INPUT_ERROR 3 /* the read side failed, e.g. a reset */
 /* What the read side of the socket holds right now, without a trip through
- * the event loop. The peek consumes nothing, so the poll still reports the
+ * the event loop. The peek consumes no input, so the poll still reports the
  * same input later and the normal read path still handles it. Callers that
  * own a socket between loop iterations use this to tell an idle connection
- * from one the peer has already written to or closed. */
+ * from one the peer has already written to or closed. Linux reports a socket
+ * error once: a read after LIBUS_QUEUED_INPUT_ERROR no longer sees it. */
 int us_socket_queued_input(us_socket_r s) nonnull_fn_decl;
 
-/* Why the kernel rejected a send for good (LIBUS_ERR numbering), or 0. The socket reads on, then closes by itself with ECONNRESET. */
+/* Why the kernel rejected a send for good (LIBUS_ERR numbering), or 0. The socket reads on, then closes by itself with ECONNRESET, or behind a failed TLS handshake event with no error. */
 int us_socket_rejected_send_error(us_socket_r s) nonnull_fn_decl;
 
 /* TLS ciphertext bytes already sealed for this socket and reported as

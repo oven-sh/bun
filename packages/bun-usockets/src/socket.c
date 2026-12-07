@@ -430,11 +430,11 @@ void us_internal_socket_reject_send(struct us_socket_t *s, int error) {
 
 struct us_socket_t *us_internal_socket_close_after_rejected_send(struct us_socket_t *s) {
     /* An owner that already let go reads nothing. */
-    int unread = !s->ssl_close_after_spill && us_socket_queued_input(s) == LIBUS_QUEUED_INPUT_DATA;
+    int queued = s->ssl_close_after_spill ? LIBUS_QUEUED_INPUT_NONE : us_socket_queued_input(s);
     if (s->ssl) {
-        return us_internal_ssl_close_after_rejected_send(s, unread);
+        return us_internal_ssl_close_after_rejected_send(s, queued);
     }
-    return unread && !s->flags.is_paused ? s : us_internal_socket_close_raw(s, LIBUS_ECONNRESET, NULL);
+    return queued == LIBUS_QUEUED_INPUT_DATA && !s->flags.is_paused ? s : us_internal_socket_close_raw(s, LIBUS_ECONNRESET, NULL);
 }
 
 /* macOS can report more bytes sent than it was given (golang/go#61060). How many it took is unknown, so nothing

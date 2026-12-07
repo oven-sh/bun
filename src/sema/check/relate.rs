@@ -1031,7 +1031,14 @@ impl<'p, 's> Checker<'p, 's> {
                 origin: Origin::Mapped(..),
                 ..
             } => return false,
-            // A type literal that has an `Origin` has members in its symbol.
+            // `len(getMembersOfSymbol(t.symbol)) == 0`: the body of a generic alias.
+            &TypeData::Anon {
+                origin: Origin::TypeLiteral(file, node),
+                ..
+            } if matches!(self.hir(file)[node].kind, TypeNodeKind::Object(members) if members.is_empty()) =>
+            {
+                return true;
+            }
             TypeData::Anon { .. } | TypeData::ReverseMapped { .. } => None,
             _ => return false,
         };

@@ -3444,8 +3444,9 @@ impl<'p, 's> Checker<'p, 's> {
                 })
             }
             TypeNodeKind::Object(members) => {
-                // `emptyTypeLiteralType`, unless it's the body of an alias.
-                if members.is_empty() {
+                // `emptyTypeLiteralType`, unless it's the body of an alias. That of a generic alias is instantiated like
+                // any other type literal.
+                if members.is_empty() && !self.is_body_of_generic_alias(file, scope, node) {
                     return match self.alias_for_type_node(file, scope, node) {
                         Some((alias, type_arguments)) => {
                             self.with_alias(TypeId::EMPTY_TYPE_LITERAL, alias, &type_arguments)

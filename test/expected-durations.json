@@ -52773,6 +52773,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/generic-aliases-of-empty-types.test.ts": {
+    "default": 1000,
+    "asan": 4000
+  },
   "cli/check/import-aliases-beside-namespaces.test.ts": {
     "default": 320,
     "asan": 781,

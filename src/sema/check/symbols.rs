@@ -3485,6 +3485,23 @@ impl<'p, 's> Checker<'p, 's> {
                 let _ = self.leave(Query::Pat(file, parent));
                 ty
             }
+            // Nothing stores the type of the pattern, or what `getQuickTypeOfExpression` gets from a signature. So if the return
+            // type of the function is being resolved, each element is circular.
+            PatParent::Var(d)
+                if hir[d].ty.is_none()
+                    && hir[d].init.is_some()
+                    && matches!(
+                        hir[hir[d].init].kind,
+                        ExprKind::Call(_) | ExprKind::Await(_)
+                    ) =>
+            {
+                let ty = self.type_of_pat(file, parent);
+                let quick = match self.has_any_flag(ty) && !self.stack.is_empty() {
+                    true => self.quick_type_of_expr(file, hir[d].init),
+                    false => None,
+                };
+                quick.unwrap_or(ty)
+            }
             // A binding element whose name is a pattern has no symbol, so
             // `getTypeForBindingElement` runs again instead of reading what `pat_types` has from
             // the parameter's resolved type.

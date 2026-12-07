@@ -186,13 +186,15 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void ReadableStream__cancelWithReason(JSC:
     markPromiseAsHandled(vm, result);
 }
 
-extern "C" [[ZIG_EXPORT(check_slow)]] void ReadableStream__error(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject, JSC::EncodedJSValue reason)
+// Returns whether this call errored the stream: false for one that had already closed or errored.
+extern "C" [[ZIG_EXPORT(check_slow)]] bool ReadableStream__error(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject, JSC::EncodedJSValue reason)
 {
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
-    if (!stream) [[unlikely]]
-        return;
+    if (!stream || stream->m_state != ReadableStreamState::Readable)
+        return false;
 
     Bun::WebStreams::webStreamControllerError(globalObject, stream, JSValue::decode(reason));
+    return true;
 }
 
 extern "C" uint8_t ReadableStream__bodyFacts(JSC::EncodedJSValue possibleReadableStream)
@@ -283,6 +285,18 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__NativeStreamSource__endLockedStr
         readableStreamCloseIfPossible(globalObject, stream);
     else
         Bun::WebStreams::webStreamControllerError(globalObject, stream, error);
+}
+
+// The stored error of the errored stream in the handle's `lockedStream` slot. Empty if the slot is, or if that stream is not errored.
+extern "C" JSC::EncodedJSValue Bun__NativeStreamSource__lockedStreamError(JSC::EncodedJSValue encodedHandle)
+{
+    auto* slot = nativeSourceLockedStreamSlot(JSValue::decode(encodedHandle).asCell());
+    if (!slot || !slot->get())
+        return {};
+    auto* stream = uncheckedDowncast<JSReadableStream>(slot->get());
+    if (stream->m_state != ReadableStreamState::Errored)
+        return {};
+    return JSValue::encode(stream->m_storedError.get());
 }
 
 extern "C" JSC::EncodedJSValue ReadableStream__empty(Zig::GlobalObject* globalObject)

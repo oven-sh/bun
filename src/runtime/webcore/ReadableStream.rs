@@ -145,6 +145,8 @@ unsafe extern "C" {
     safe fn ReadableStream__markConsumedAsBody(stream: JSValue, global: &JSGlobalObject);
     safe fn ReadableStream__closeConsumedAsBody(stream: JSValue, global: &JSGlobalObject);
     safe fn ReadableStream__tryLockNative(stream: JSValue, global: &JSGlobalObject) -> bool;
+    /// WebStreamsExports.cpp: the stored error of the errored stream in the `lockedStream` slot of `handle`, else the empty value. Pure.
+    safe fn Bun__NativeStreamSource__lockedStreamError(handle: JSValue) -> JSValue;
     /// BunStreamSource.cpp: queue the adapter's close on the microtask queue.
     safe fn Bun__NativeStreamSourceAdapter__onClose(global: &JSGlobalObject, adapter: JSValue);
     safe fn ZigGlobalObject__createNativeReadableStream(
@@ -269,14 +271,18 @@ impl ReadableStream {
 
     /// Like [`Self::cancel`] but pending reads reject with `reason` instead of resolving `{done: true}`.
     pub(crate) fn error(&self, global_this: &JSGlobalObject, reason: JSValue) -> JsResult<()> {
-        let result = bun_jsc::cpp::ReadableStream__error(self.value, global_this, reason);
-        match self.source().get() {
-            Source::Bytes(bytes) => bytes.error_native_consumer(reason),
-            Source::File(file) => file.error_native_consumer(reason),
-            _ => {}
+        let errored = bun_jsc::cpp::ReadableStream__error(self.value, global_this, reason);
+        // A stream that had already ended fails nobody: what took its whole body still ends cleanly.
+        if !matches!(errored, Ok(false)) {
+            match self.source().get() {
+                Source::Blob(source) => source.fail_consumer(reason),
+                Source::File(source) => source.fail_consumer(reason),
+                Source::Bytes(source) => source.fail_consumer(reason),
+                Source::JavaScript => {}
+            }
         }
         self.done();
-        result
+        errored.map(|_| ())
     }
 
     /// What the body this stream was made from knew about its bytes.
@@ -770,6 +776,8 @@ pub trait SourceContext: Sized {
     fn on_pull<'a>(self: &'a NewSource<Self>, buf: &mut [u8], view: JSValue)
     -> streams::Result<'a>;
     fn on_cancel(self: &NewSource<Self>);
+    /// [`NewSource::fail_consumer`]: a native sink, a whole-body read or a parked pull of this source fails with `reason`.
+    fn on_stream_error(self: &NewSource<Self>, _reason: JSValue) {}
     /// Called from `Drop for NewSource`.
     fn deinit_fn(&self) {}
 
@@ -805,6 +813,8 @@ pub trait SourceContext: Sized {
 pub struct NewSource<C: SourceContext> {
     pub context: C,
     pub cancelled: Cell<bool>,
+    /// Set by [`Self::fail_consumer`]: a pull rejects, whatever the source has left.
+    failed: Cell<bool>,
     /// The JS wrapper owns one ref. Every other ref is a [`NativeRef`].
     ref_count: Cell<u32>,
     /// Upstream producer to notify on cancel/drain/consumer-attach. Replaces
@@ -852,6 +862,7 @@ impl<C: SourceContext> NewSource<C> {
         RefPtr::new(Self {
             context,
             cancelled: Cell::new(false),
+            failed: Cell::new(false),
             ref_count: Cell::new(1),
             producer: Cell::new(streams::SourceHandle::None),
             global_this: Cell::new(global.into()),
@@ -1011,6 +1022,12 @@ impl<C: SourceContext> NewSource<C> {
         p.close(None);
     }
 
+    /// [`ReadableStream::error`] errored the stream of this source with `reason`: what waits on the source fails with it now, and a later pull with the stream's stored error.
+    pub(crate) fn fail_consumer(&self, reason: JSValue) {
+        self.failed.set(true);
+        C::on_stream_error(self, reason);
+    }
+
     fn is_reader_live(&self) -> bool {
         self.reader_context
             .get()
@@ -1135,6 +1152,18 @@ impl<C: SourceContext> NewSource<C> {
     }
 }
 
+/// What a pull answers after [`NewSource::fail_consumer`]: a promise rejected with the stored error of the stream in the `lockedStream` slot of `handle`, or with an `AbortError` once that slot is empty. A rejection, so that what erroring the stream queued runs first.
+#[cold]
+fn failed_pull(handle: JSValue, global: &JSGlobalObject) -> JSValue {
+    let stored = Bun__NativeStreamSource__lockedStreamError(handle);
+    let error = if stored.is_empty() {
+        streams::StreamError::AbortReason(jsc::CommonAbortReason::UserAbort).to_js(global)
+    } else {
+        stored
+    };
+    jsc::JSPromise::rejected_promise(global, error).to_js()
+}
+
 // ─── codegen-facing inherent methods ─────────────────────────────────────────
 // The thunks of `ReadableStream.bind.ts` call these by exact name on `NewSource<C>`.
 impl<C: SourceContext> NewSource<C> {
@@ -1151,6 +1180,9 @@ impl<C: SourceContext> NewSource<C> {
         // would let that code carry on with what it takes for the whole of the data.)
         if self.abort_handle.context_stopped() {
             return Ok(jsc::JSPromise::create(global_this).to_js());
+        }
+        if self.failed.get() {
+            return Ok(failed_pull(this_value.to_js(), global_this));
         }
         let view = view.to_js();
         let Some(mut buffer) = view.as_array_buffer(global_this) else {

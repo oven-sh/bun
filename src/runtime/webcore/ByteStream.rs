@@ -359,6 +359,19 @@ impl readable_stream::SourceContext for ByteStream {
         Self::on_cancel(self)
     }
 
+    fn on_stream_error(self: &Source, reason: JSValue) {
+        let waiting = self.sink.get().is_some()
+            || self.buffer_action.get().is_some()
+            || self.pending.is_pending();
+        self.on_data(streams::Result::Err(if waiting {
+            let global = &*self.global_this();
+            streams::StreamError::JSValue(StrongOptional::create(reason, global))
+        } else {
+            // Kept for a `start()` or a whole-body read on this handle later. A stored `reason` would be a GC root.
+            streams::StreamError::AbortReason(jsc::CommonAbortReason::UserAbort)
+        }));
+    }
+
     fn deinit_fn(&self) {
         bun_jsc::mark_binding!();
         if !self.done.get() {
@@ -854,20 +867,6 @@ impl ByteStream {
         bun_jsc::mark_binding!();
         let global = &*self.global_this();
         self.pending_value.with_mut(|pv| pv.set(global, view));
-    }
-
-    /// The JS stream was errored with `reason`. A native reader that waits now fails with it.
-    pub(crate) fn error_native_consumer(self: &Source, reason: JSValue) {
-        let waiting = self.sink.get().is_some()
-            || self.buffer_action.get().is_some()
-            || self.pending.is_pending();
-        self.on_data(streams::Result::Err(if waiting {
-            let global = &*self.global_this();
-            streams::StreamError::JSValue(StrongOptional::create(reason, global))
-        } else {
-            // Kept for a reader that already holds this source and pulls later. A stored `reason` would be a GC root.
-            streams::StreamError::AbortReason(jsc::CommonAbortReason::UserAbort)
-        }));
     }
 
     pub(crate) fn on_cancel(self: &Source) {

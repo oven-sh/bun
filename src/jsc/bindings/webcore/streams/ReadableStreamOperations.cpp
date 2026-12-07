@@ -520,6 +520,7 @@ static void releaseNativeSourceRef(JSGlobalObject* globalObject, JSReadableStrea
     auto* handle = uncheckedDowncast<WebCore::JSNativeStreamSourceAdapter>(controller->m_algorithms.algorithmContext.get())->handle();
     if (!handle)
         return;
+    nativeSourceReaderReleased(handle);
     JSValue updateRef = handle->getIfPropertyExists(globalObject, builtinNames(vm).updateRefPublicName());
     RETURN_IF_EXCEPTION(scope, void());
     if (!updateRef || !updateRef.isCallable())
@@ -600,7 +601,9 @@ void setUpReadableStreamDefaultReader(JSGlobalObject* globalObject, JSReadableSt
         throwException(globalObject, scope, Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: ReadableStream is locked"_s));
         return;
     }
-    RELEASE_AND_RETURN(scope, readableStreamReaderGenericInitialize(globalObject, reader, stream));
+    readableStreamReaderGenericInitialize(globalObject, reader, stream);
+    RETURN_IF_EXCEPTION(scope, void());
+    resumeNativeSource(stream);
 }
 
 // SetUpReadableStreamBYOBReader(reader, stream)
@@ -1528,17 +1531,23 @@ std::pair<JSReadableStream*, JSReadableStream*> readableByteStreamTee(JSGlobalOb
     return { branch1, branch2 };
 }
 
-// ReadableStreamTee(stream, cloneForBranch2 = false)
-std::pair<JSReadableStream*, JSReadableStream*> readableStreamTee(JSGlobalObject* globalObject, JSReadableStream* stream)
+// ReadableStreamTee(stream, cloneForBranch2 = false). The byte tee always copies branch2's chunks.
+std::pair<JSReadableStream*, JSReadableStream*> readableStreamTee(JSGlobalObject* globalObject, JSReadableStream* stream, bool isBodyClone)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     std::pair<JSReadableStream*, JSReadableStream*> failure { nullptr, nullptr };
     stream->materializeIfNeeded(globalObject);
     RETURN_IF_EXCEPTION(scope, failure);
-    if (stream->m_controllerKind == ControllerKind::Byte)
-        RELEASE_AND_RETURN(scope, readableByteStreamTee(globalObject, stream));
-    RELEASE_AND_RETURN(scope, readableStreamDefaultTee(globalObject, stream));
+    auto branches = stream->m_controllerKind == ControllerKind::Byte
+        ? readableByteStreamTee(globalObject, stream)
+        : readableStreamDefaultTee(globalObject, stream);
+    RETURN_IF_EXCEPTION(scope, failure);
+    // Branches that script asked for are the program's streams, so they lose `BodyFacts::NATIVE_STREAM`. A clone's keep it.
+    uint8_t facts = stream->m_bodyFacts & (isBodyClone ? 0xff : ~0x2);
+    branches.first->m_bodyFacts = facts;
+    branches.second->m_bodyFacts = facts;
+    return branches;
 }
 
 // ReadableStreamPipeTo(source, dest, preventClose, preventAbort, preventCancel[, signal]).

@@ -29,7 +29,6 @@ bun_hpack.workspace = true
 bun_http1.workspace = true
 bun_http_types.workspace = true
 bun_io.workspace = true
-bun_deflate.workspace = true
 bun_ast.workspace = true
 bun_ptr.workspace = true
 bun_removable_features.workspace = true

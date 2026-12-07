@@ -108,7 +108,6 @@ const tsconfigWithTypesOfBun = JSON.stringify({
 
 const folder = tempDir("aot-without-executable-memory", {
   "refuses.ts": refuses,
-  "tsconfig.json": tsconfigWithTypesOfBun,
 });
 afterAll(() => folder[Symbol.dispose]());
 const directory = String(folder);
@@ -117,11 +116,14 @@ const executables = new Map<string, Promise<string>>();
 /** Each program is built once, for the first test that asks. */
 const build = (name: string) =>
   executables.getOrInsertComputed(name, async () => {
-    const executable = join(directory, name + (isWindows ? ".exe" : ""));
-    await Bun.write(join(directory, name + ".ts"), Bun.file(join(programs, name + ".ts")));
+    // A folder of its own: a build reads every file below its tsconfig.json, and the programs are written while others build.
+    const own = join(directory, name);
+    const executable = join(own, name + (isWindows ? ".exe" : ""));
+    await Bun.write(join(own, "tsconfig.json"), tsconfigWithTypesOfBun);
+    await Bun.write(join(own, name + ".ts"), Bun.file(join(programs, name + ".ts")));
     const built = await run(
-      [bunExe(), "build", "--compile", "--aot", join(directory, name + ".ts"), "--outfile", executable],
-      directory,
+      [bunExe(), "build", "--compile", "--aot", join(own, name + ".ts"), "--outfile", executable],
+      own,
     );
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: expect.any(String), exitCode: 0 });
     return executable;
@@ -183,7 +185,7 @@ describe.skipIf(!isSupported)("an executable needs no permission to make memory 
     });
     const withTheJIT = join(directory, "with-the-jit");
     const built = await run(
-      [bunExe(), "build", "--compile", join(directory, counts + ".ts"), "--outfile", withTheJIT],
+      [bunExe(), "build", "--compile", join(directory, counts, counts + ".ts"), "--outfile", withTheJIT],
       directory,
     );
     expect(built.exitCode).toBe(0);

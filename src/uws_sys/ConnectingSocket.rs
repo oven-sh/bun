@@ -58,10 +58,6 @@ impl ConnectingSocket {
         us_connecting_socket_is_shut_down(self) == 1
     }
 
-    pub(crate) fn long_timeout(&self, seconds: c_uint) {
-        us_connecting_socket_long_timeout(self, seconds)
-    }
-
     pub(crate) fn shutdown(&self) {
         us_connecting_socket_shutdown(self)
     }
@@ -86,7 +82,6 @@ unsafe extern "C" {
     pub(crate) safe fn us_connecting_socket_get_native_handle(s: &ConnectingSocket) -> *mut c_void;
     pub(crate) safe fn us_connecting_socket_is_closed(s: &ConnectingSocket) -> i32;
     pub(crate) safe fn us_connecting_socket_is_shut_down(s: &ConnectingSocket) -> i32;
-    pub(crate) safe fn us_connecting_socket_long_timeout(s: &ConnectingSocket, seconds: c_uint);
     pub(crate) safe fn us_connecting_socket_shutdown(s: &ConnectingSocket);
     pub(crate) safe fn us_connecting_socket_shutdown_read(s: &ConnectingSocket);
     pub(crate) safe fn us_connecting_socket_timeout(s: &ConnectingSocket, seconds: c_uint);

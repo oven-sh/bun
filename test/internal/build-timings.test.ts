@@ -1,18 +1,13 @@
 /**
- * `bun scripts/build.ts --timings` (scripts/build/timings.ts) reads a build directory: `build.ninja` for the graph,
- * `.ninja_log` for when each command ran, and the mtime of an output a command released early. The build directory
- * here has a `build.ninja` written by the build's own writer, a log in ninja's format with the properties measured on
- * real ones (every output logged under both spellings, lines in no particular order, a stamp that is the command's
- * start except for a restat rule, taken a little late now and then), and output files stamped the way rust/run.ts
- * stamps them.
+ * `bun scripts/build.ts --timings` (scripts/build/timings.ts) reads the graph and the build directory's log.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { tempDir } from "harness";
-import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
-import { BuildError } from "../../scripts/build/error.ts";
-import { type ManifestEdge, Ninja, readManifest } from "../../scripts/build/ninja.ts";
+import { BuildLog } from "../../scripts/build/build-log.ts";
+import { Graph } from "../../scripts/build/graph.ts";
 import { rustcPhasesPath } from "../../scripts/build/rust/units.ts";
 import {
   type Build,
@@ -22,7 +17,6 @@ import {
   formatReport,
   loadBuild,
   lowParallelismWindows,
-  parseNinjaLog,
   queueTimes,
   totalsByRule,
   waits,
@@ -35,27 +29,32 @@ const root = tempDir("build-timings", {});
 afterAll(() => root[Symbol.dispose]());
 const buildDir = join(String(root), "build");
 const out = (name: string) => join(buildDir, name);
-/** A build directory under `cwd`, as `Config` describes one; `os` is the host's. */
-const at = (dir: string, os = "linux") => ({ buildDir: dir, cwd: String(root), host: { os } });
-// Outside the build directory, so the graph names it by a relative path, spelled the way the host spells paths.
 const ref = join(String(root), "vendor", "dep", ".ref");
-const refName = relative(buildDir, ref);
+const n = new Graph({ buildDir });
 let build: Build;
 
-function touch(path: string, mtimeMs: number, content = ""): void {
-  writeFileSync(path, content);
-  utimesSync(path, mtimeMs / 1000, mtimeMs / 1000);
+/** Logs that the build that began at `build` ran what writes `output`, and released `early` on the way. */
+function logged(n: Graph, build: number, output: string, start: number, end: number, early?: [string, number]): void {
+  const log = new BuildLog(n.buildDir, "write");
+  log.finished({
+    outputs: (n.producer(output)?.outputs ?? [n.abs(output)]).map(path => log.id(path)),
+    command: "f00d",
+    inputs: "f00d",
+    discovered: [],
+    build,
+    start,
+    end,
+    released: early === undefined ? [] : [[log.id(n.abs(early[0])), early[1]]],
+  });
 }
 
-beforeAll(async () => {
+beforeAll(() => {
   mkdirSync(buildDir, { recursive: true });
-  const n = new Ninja({ buildDir });
   n.pool("dep", 4);
   n.pool("compile", 2);
   n.rule("dep_fetch", {
     command: "fetch $name $repo $commit $dest $cache $patches",
     description: "fetch $name",
-    restat: true,
     pool: "dep",
   });
   n.rule("rust_rustc", { command: "rustc $manifest", description: "rustc $crate $what" });
@@ -76,7 +75,7 @@ beforeAll(async () => {
       implicitInputs,
       orderOnlyInputs: [ref],
       vars: { manifest: `${name}.json`, crate: name, what },
-      ...(what === "" ? { earlyOutputPrefix: "@early@" } : {}),
+      ...(what === "" ? { earlyOutputs: [out(`lib${name}.rmeta`)] } : {}),
     });
   crate("a", []);
   // A library reads only the metadata of the library it depends on; the root links, so it reads the code too.
@@ -96,44 +95,23 @@ beforeAll(async () => {
     vars: { ldflags: "", lazy: "" },
   });
   n.phony("all", [out("exe")]);
-  await n.write();
 
-  const edges = readManifest(n.toString()).edges;
-  const edgeOf = (output: string) => edges.find(e => e.outputs.includes(output))!;
-  // ninja logs a command once per output, implicit outputs included, with the same times on every line.
-  const logged = (edge: ManifestEdge, start: number, end: number, stampMs: number) =>
-    [...edge.outputs, ...edge.implicitOutputs].map(
-      o => `${start}\t${end}\t${BigInt(stampMs) * 1_000_000n}\t${o}\tf00d`,
-    );
-  const log = [
-    "# ninja log v7",
-    // The second ninja, an hour later: x.cpp was edited. x.o waited two seconds for something outside the graph.
-    ...logged(edgeOf("x.o"), 2000, 2050, T1 + 2000),
-    ...logged(edgeOf("exe"), 2100, 3400, T1 + 2100),
-    // The first ninja built everything. A restat rule's stamp is its output's mtime, not its start.
-    ...logged(edgeOf(refName), 5, 105, T0 + 100),
-    ...logged(edgeOf("liba.rlib"), 110, 1110, T0 + 110),
-    ...logged(edgeOf("x.o"), 110, 160, T0 + 112),
-    ...logged(edgeOf("libb.rlib"), 412, 2412, T0 + 412),
-    // ninja got to `.ninja_lock` 21 ms after it read its clock.
-    ...logged(edgeOf("libroot.a"), 2415, 3415, T0 + 2415 + 21),
-    ...logged(edgeOf("exe"), 3420, 3900, T0 + 3420),
-    // An output of a graph that is gone.
-    `0\t9000\t${BigInt(T0) * 1_000_000n}\tremoved.o\tf00d`,
-    "",
-  ];
-  writeFileSync(out(".ninja_log"), log.join("\n"));
-
-  // rust/run.ts stamps the `.rmeta` when rustc reports it and the `.rlib` when rustc exits.
-  touch(out("liba.rmeta"), T0 + 110 + 300);
-  touch(out("liba.rlib"), T0 + 1105);
-  touch(out("libb.rmeta"), T0 + 412 + 200);
-  touch(out("libb.rlib"), T0 + 2410);
+  // The first build built everything.
+  logged(n, T0, ref, 5, 105);
+  logged(n, T0, "x.o", 110, 160);
+  logged(n, T0, "liba.rlib", 110, 1110, ["liba.rmeta", 410]);
+  logged(n, T0, "libb.rlib", 412, 2412, ["libb.rmeta", 612]);
+  logged(n, T0, "libroot.a", 2415, 3415);
+  logged(n, T0, "exe", 3420, 3900);
+  // An output of a graph that is gone.
+  logged(n, T0, "removed.o", 0, 9000);
+  // The second, an hour later: x.cpp was edited. x.o waited two seconds for something outside the graph.
+  logged(n, T1, "x.o", 2000, 2050);
+  logged(n, T1, "exe", 2100, 3400);
 
   // --time-trace=on: clang's trace beside the object, rustc's passes beside the crate.
-  touch(
+  writeFileSync(
     out("x.json"),
-    T1 + 2050,
     JSON.stringify({
       beginningOfTime: (T1 + 2001) * 1000,
       traceEvents: [
@@ -162,65 +140,13 @@ beforeAll(async () => {
   // Left by a build of `a` that was interrupted the day before: not the execution in the log.
   writeFileSync(rustcPhasesPath(out("liba.rlib")), JSON.stringify(passes(T0 - 86_400_000)));
 
-  build = loadBuild(at(buildDir));
+  build = loadBuild(n, String(root));
 });
 
 const labels = (xs: { label: string }[]) => xs.map(x => x.label);
 
-describe("readManifest", () => {
-  test("reads back what Ninja writes: outputs under both spellings, each kind of input, bindings, pools", () => {
-    const { edges, pools, rules } = build.manifest;
-    expect([...pools]).toEqual([
-      ["dep", 4],
-      ["compile", 2],
-    ]);
-    expect(rules.get("dep_fetch")).toEqual({
-      description: "fetch $name",
-      restat: true,
-      generator: false,
-      pool: "dep",
-    });
-    const b = edges.find(e => e.bindings.crate === "b")!;
-    expect(b).toEqual({
-      rule: "rust_rustc",
-      outputs: ["libb.rlib", "libb.rmeta"],
-      implicitOutputs: [out("libb.rlib"), out("libb.rmeta")],
-      inputs: [],
-      implicitInputs: ["liba.rmeta"],
-      orderOnlyInputs: [refName],
-      validations: [],
-      bindings: { manifest: "b.json", crate: "b", what: "", early_output_prefix: "@early@" },
-    });
-    expect(edges.find(e => e.rule === "cxx")!.bindings.pool).toBe("compile");
-    expect(edges.find(e => e.rule === "phony")).toMatchObject({ outputs: ["all"], inputs: ["exe"] });
-  });
-
-  test("a value that ends in a dollar does not continue onto the next line", () => {
-    const n = new Ninja({ buildDir });
-    n.rule("codegen", { command: "cd $cwd && run $args", description: "gen $desc" });
-    n.build({
-      outputs: [out("a.h")],
-      rule: "codegen",
-      inputs: [],
-      vars: { cwd: ".", args: "--match '^a$'$", desc: "a" },
-    });
-    expect(readManifest(n.toString()).edges[0]!.bindings).toEqual({ cwd: ".", args: "--match '^a$'$", desc: "a" });
-  });
-});
-
-describe("parseNinjaLog", () => {
-  test("accepts only the format the build's ninja writes", () => {
-    expect(parseNinjaLog("# ninja log v7\n1\t2\t3000000\ta.o\tbeef\n")).toEqual([
-      { start: 1, end: 2, stamp: 3000000n, output: "a.o" },
-    ]);
-    const otherNinja = () => parseNinjaLog("# ninja log v6\n1\t2\t3\ta.o\tbeef\n");
-    expect(otherNinja).toThrow(BuildError);
-    expect(otherNinja).toThrow('.ninja_log starts with "# ninja log v6", not "# ninja log v7"');
-  });
-});
-
 describe("loadBuild", () => {
-  test("splits the log into the ninjas that wrote it, whatever order its lines are in", () => {
+  test("splits the log into the builds that wrote it", () => {
     expect(build.runs.map(r => [r.epochMs, labels(r.executions)])).toEqual([
       [T0, ["fetch dep", "cxx x.o", "rustc a", "rustc b", "rustc root → libroot.a", "link exe"]],
       [T1, ["cxx x.o", "link exe"]],
@@ -242,7 +168,7 @@ describe("loadBuild", () => {
     ]);
   });
 
-  test("finds when a command released an output early from the output's mtime", () => {
+  test("says how far into a command it released an output", () => {
     const released = [...build.last.values()].map(x => [x.label, [...x.released]]);
     expect(released.filter(([, r]) => r!.length > 0)).toEqual([
       ["rustc a", [[out("liba.rmeta"), 300]]],
@@ -317,132 +243,6 @@ describe("analysis", () => {
       // exe waited for x.o, which ended at 2050.
       [undefined, undefined, 1, 50, "link exe"],
     ]);
-  });
-});
-
-describe("a build in which ninja started over", () => {
-  // ninja brings build.ninja up to date first; when that rewrote it, ninja starts over and counts from zero again.
-  // Every CI build does: the Rust plan does not exist yet, and a new plan reconfigures.
-  test("is one run on one clock, and everything else waits on the edge that writes build.ninja", async () => {
-    using restarted = tempDir("build-timings-restart", {});
-    const dir = join(String(restarted), "build");
-    mkdirSync(dir, { recursive: true });
-    const where = { buildDir: dir, cwd: String(restarted), host: { os: "linux" } };
-    const n = new Ninja({ buildDir: dir });
-    n.rule("dep_fetch", {
-      command: "fetch $name $repo $commit $dest $cache $patches",
-      description: "fetch $name",
-      restat: true,
-    });
-    n.rule("regen", { command: "configure", description: "reconfigure", generator: true });
-    n.rule("cxx", { command: "c++ $cxxflags -c $in -o $out", description: "cxx $out" });
-    const stamp = join(String(restarted), "vendor", ".ref");
-    const vars = { name: "dep", repo: "o/dep", commit: "abc", dest: "vendor", cache: "cache", patches: "" };
-    n.build({ outputs: [stamp], rule: "dep_fetch", inputs: [], vars });
-    n.build({ outputs: [join(dir, "build.ninja")], rule: "regen", inputs: [], implicitInputs: [stamp] });
-    // Nothing in the graph says x.o needs build.ninja.
-    n.build({
-      outputs: [join(dir, "x.o")],
-      rule: "cxx",
-      inputs: [join(String(restarted), "x.cpp")],
-      vars: { cxxflags: "" },
-    });
-    await n.write();
-
-    const ns = (ms: number) => BigInt(ms) * 1_000_000n;
-    const log = (reconfigure: { start: number; end: number }, xStartedAtMs: number) =>
-      writeFileSync(
-        join(dir, ".ninja_log"),
-        [
-          "# ninja log v7",
-          // The first process only fetched and reconfigured. The fetch's stamp is not its start: the rule restats, so
-          // it is the mtime of what the command wrote.
-          `5\t105\t${ns(T0 + 100)}\t${relative(dir, stamp)}\tf00d`,
-          // build.ninja's stamp is not the command's at all: every later configure stamps build.ninja and has
-          // ninja record it. This one is from a configure the next day.
-          `${reconfigure.start}\t${reconfigure.end}\t${ns(T1 + 86_400_000)}\tbuild.ninja\tf00d`,
-          `20\t520\t${ns(xStartedAtMs)}\tx.o\tf00d`,
-          "",
-        ].join("\n"),
-      );
-
-    // reconfigure started 5 ms after the fetch it reads ended, so it ran in the fetch's process, and the process
-    // that compiled x.o began 3 ms after it ended.
-    log({ start: 110, end: 900 }, T0 + 903 + 20);
-    const b = loadBuild(where);
-    // One build: x.o's 20 → 520 on the second process's clock is 920 → 1420 on the first's.
-    expect(b.runs.map(r => r.executions.map(x => [x.label, x.start, x.end]))).toEqual([
-      [
-        ["fetch dep", 5, 105],
-        ["reconfigure", 110, 900],
-        ["cxx x.o", 920, 1420],
-      ],
-    ]);
-    expect(criticalPath(b).steps.map(s => [s.execution.label, s.blocksNextForMs])).toEqual([
-      ["fetch dep", 100],
-      ["reconfigure", 790],
-      ["cxx x.o", 500],
-    ]);
-    expect([...waits(b, b.runs[0]!)].map(([x, w]) => [x.label, w.blocker?.label, w.ms])).toEqual([
-      ["fetch dep", undefined, 5],
-      ["reconfigure", "fetch dep", 5],
-      ["cxx x.o", "reconfigure", 20],
-    ]);
-
-    // A reconfigure from some other process, which the log has nothing else of, and a build that began just after
-    // the configure that rewrote its stamp: it is in no run, and is not taken for the start of that build.
-    log({ start: 4000, end: 4700 }, T1 + 86_400_000 + 50 + 20);
-    const later = loadBuild(where);
-    expect(later.runs.map(r => r.executions.map(x => [x.label, x.start, x.end]))).toEqual([
-      [["fetch dep", 5, 105]],
-      [["cxx x.o", 20, 520]],
-    ]);
-    // A fetch ending right where that reconfigure started is not enough either: the process ninja rewrites
-    // build.ninja in runs nothing but what build.ninja needs, and this one compiled x.o.
-    writeFileSync(
-      join(dir, ".ninja_log"),
-      [
-        "# ninja log v7",
-        `3895\t3995\t${ns(T1 + 3990)}\t${relative(dir, stamp)}\tf00d`,
-        `4000\t4700\t${ns(T1 + 86_400_000)}\tbuild.ninja\tf00d`,
-        `4000\t4500\t${ns(T1 + 4000)}\tx.o\tf00d`,
-        "",
-      ].join("\n"),
-    );
-    expect(loadBuild(where).runs.map(r => r.executions.map(x => x.label))).toEqual([["fetch dep", "cxx x.o"]]);
-    log({ start: 4000, end: 4700 }, T1 + 86_400_000 + 50 + 20);
-
-    // It still took what it took: a build of everything waits for it.
-    expect(criticalPath(later).steps.map(s => [s.execution.label, s.blocksNextForMs])).toEqual([
-      ["fetch dep", 100],
-      ["reconfigure", 700],
-      ["cxx x.o", 500],
-    ]);
-  });
-});
-
-describe("on a Windows host", () => {
-  test("ninja's stamps are 100 ns ticks from its own epoch, 10400 s before 2001, and still line up with file mtimes", async () => {
-    using windows = tempDir("build-timings-windows", {});
-    const dir = String(windows);
-    const n = new Ninja({ buildDir: dir });
-    n.rule("rust_rustc", { command: "rustc $manifest", description: "rustc $crate $what" });
-    n.build({
-      outputs: [join(dir, "liba.rlib"), join(dir, "liba.rmeta")],
-      rule: "rust_rustc",
-      inputs: [],
-      vars: { manifest: "a.json", crate: "a", what: "" },
-      earlyOutputPrefix: "@early@",
-    });
-    await n.write();
-    // src/disk_interface.cc TimeStampFromFileTime: FILETIME (100 ns since 1601) less 12622770400 seconds.
-    const ticks = (unixMs: number) => (BigInt(unixMs - Date.UTC(1601, 0, 1)) - 12_622_770_400_000n) * 10_000n;
-    writeFileSync(join(dir, ".ninja_log"), `# ninja log v7\n110\t1110\t${ticks(T0 + 110)}\tliba.rlib\tf00d\n`);
-    touch(join(dir, "liba.rmeta"), T0 + 110 + 300);
-    touch(join(dir, "liba.rlib"), T0 + 1105);
-
-    const [a] = [...loadBuild(at(dir, "windows")).last.values()];
-    expect([a!.stampMs, [...a!.released.values()]]).toEqual([T0 + 110, [300]]);
   });
 });
 
@@ -535,7 +335,7 @@ describe("chart", () => {
 
   test("the page carries its data and cannot be broken out of by a label", () => {
     // A label is a rule's description with an edge's variables in it, and a variable can hold anything.
-    const hostile = loadBuild(at(buildDir));
+    const hostile = loadBuild(n, String(root));
     hostile.runs[0]!.executions[0]!.label = "gen </script><script>alert(1)</script>";
     const page = chartHtml(hostile);
     const data = /<script id="data" type="application\/json">(.*?)<\/script>/.exec(page)![1]!;

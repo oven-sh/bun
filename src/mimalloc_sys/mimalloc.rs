@@ -58,7 +58,7 @@ unsafe extern "C" {
     pub fn mi_realloc_aligned(p: *mut c_void, newsize: usize, alignment: usize) -> *mut c_void;
 }
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque mimalloc heap handle (`mi_heap_t`).
     pub struct Heap;
 }

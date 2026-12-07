@@ -1,8 +1,9 @@
 // Tests for `--staged` and `--changed` in `bun lint` and `bun fmt`.
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -52,13 +53,20 @@ async function git(cwd: string, ...args: string[]) {
   return stdout;
 }
 
+// Every repository starts as a copy of this one: it is the git processes that take the time on Windows.
+const empty = join(String(machine), "empty");
+beforeAll(async () => {
+  await git(String(machine), "init", "-q", "-b", "main", "--template=", empty);
+  await git(empty, "config", "commit.gpgsign", "false");
+  await git(empty, "config", "core.autocrlf", "false");
+  await git(empty, "config", "maintenance.auto", "false");
+});
+
 /** Creates a repository on `main`. If there are any `files`, they go into a first commit. */
 async function repository(files: Record<string, string>) {
   const dir = tempDir("bun-lint-git", files);
   const root = realpathSync(String(dir));
-  await git(root, "init", "-q", "-b", "main");
-  await git(root, "config", "commit.gpgsign", "false");
-  await git(root, "config", "core.autocrlf", "false");
+  cpSync(empty, root, { recursive: true });
   if (Object.keys(files).length > 0) await commit(root);
   return { root, [Symbol.dispose]: () => dir[Symbol.dispose]() };
 }
@@ -447,10 +455,10 @@ describe.concurrent.each(commands)("bun %s", command => {
   test.skipIf(isWindows)("works in a pre-commit hook, on the index of that commit", async () => {
     using repo = await repository({ "a.js": tidy, "b.js": tidy });
     const { root } = repo;
-    const hook = join(root, ".git/hooks/pre-commit");
+    const hook = ".git/hooks/pre-commit";
     const words = [bunExe(), ...writing[command], "--staged"].map(it => `'${it}'`).join(" ");
-    writeFileSync(hook, `#!/bin/sh\nexec ${words}\n`);
-    chmodSync(hook, 0o755);
+    write(root, hook, `#!/bin/sh\nexec ${words}\n`);
+    chmodSync(join(root, hook), 0o755);
 
     write(root, "a.js", before);
     await git(root, "add", "a.js");

@@ -3,7 +3,7 @@
  *
  * Order matters for two reasons:
  *   1. `fetchDeps` relationships — a dep with fetchDeps must come AFTER the
- *      deps it references, so the referenced .ref stamp node exists in ninja
+ *      deps it references, so the referenced .ref stamp node exists
  *      when we add order-only edges to it. (lsqpack before lsquic.)
  *   2. Link order — when these libs hit the final link line, static linking
  *      resolves left-to-right. Deps that PROVIDE symbols should come after
@@ -13,7 +13,6 @@
 import type { Dependency } from "../source.ts";
 import { boringssl } from "./boringssl.ts";
 import { highway } from "./highway.ts";
-import { libuv } from "./libuv.ts";
 import { lolhtml } from "./lolhtml.ts";
 import { lsqpack } from "./lsqpack.ts";
 import { lsquic } from "./lsquic.ts";
@@ -34,7 +33,6 @@ export const allDeps: readonly Dependency[] = [
   nodejsHeaders,
 
   highway,
-  libuv,
   lolhtml,
   rustArgon2,
   lsqpack,
@@ -52,17 +50,4 @@ export const allDeps: readonly Dependency[] = [
 ];
 
 // Re-export individuals for direct import when needed.
-export {
-  boringssl,
-  highway,
-  libuv,
-  lolhtml,
-  lsqpack,
-  lsquic,
-  mimalloc,
-  nodejsHeaders,
-  rustArgon2,
-  sqlite,
-  tinycc,
-  webkit,
-};
+export { boringssl, highway, lolhtml, lsqpack, lsquic, mimalloc, nodejsHeaders, rustArgon2, sqlite, tinycc, webkit };

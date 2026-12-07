@@ -175,8 +175,6 @@ us_dispatch_shims! {
         = vt.on_close(s, code, reason) or s.as_mut_ptr();
     fn us_dispatch_timeout(s: &us_socket_t) -> *mut us_socket_t
         = vt.on_timeout(s) or s.as_mut_ptr();
-    fn us_dispatch_long_timeout(s: &us_socket_t) -> *mut us_socket_t
-        = vt.on_long_timeout(s) or s.as_mut_ptr();
     fn us_dispatch_end(s: &us_socket_t) -> *mut us_socket_t
         = vt.on_end(s) or s.as_mut_ptr();
     fn us_dispatch_connect_error(s: &us_socket_t, code: c_int) -> *mut us_socket_t
@@ -200,43 +198,54 @@ unsafe extern "C" fn us_dispatch_ssl_raw_tap(
     len: c_int,
 ) -> *mut us_socket_t {
     debug_assert!(s.kind() == SocketKind::BunSocketTls);
-    if let Some(consumer) = TLSSocket::twin_consumer(s) {
-        // A negative length from the C side means there is nothing to deliver;
-        // never panic across the `extern "C"` boundary.
-        let Ok(len) = usize::try_from(len) else {
-            return s.as_mut_ptr();
-        };
-        // SAFETY: `data` points to `len` readable bytes from the TLS BIO; loop.c
-        // guarantees the buffer outlives this call.
-        let slice = unsafe { core::slice::from_raw_parts(data, len) };
+    // A negative length from the C side means there is nothing to deliver;
+    // never panic across the `extern "C"` boundary.
+    let Ok(len) = usize::try_from(len) else {
+        return s.as_mut_ptr();
+    };
+    // SAFETY: `data` points to `len` readable bytes from the TLS BIO; loop.c
+    // guarantees the buffer outlives this call.
+    let slice = unsafe { core::slice::from_raw_parts(data, len) };
+    if let Some(consumer) = TLSSocket::twin_consumer(s, slice) {
         crate::dispatch::fold(consumer.on_data(slice));
     }
     s.as_mut_ptr()
 }
 
-/// A new (resumable) TLS session is ready. BoringSSL's new-session callback
-/// parks the serialized session while `SSL_read`/`SSL_do_handshake` runs;
-/// `ssl_flush_pending_session()` dispatches it here once that stack has
-/// unwound. Mirrors Node's `NewSessionCallback` → `onnewsession` flow. Only
-/// `bun_socket_tls` sockets reach this.
+/// A session or a keylog line that BoringSSL delivered inside `SSL_read` / `SSL_do_handshake`, for either TLS engine. Returns 0 once the socket has closed or reconnected, or if nothing listens for keylog lines.
 ///
 /// # Safety
-/// `data` must point to `len` readable bytes.
+/// `bun_socket` is the live `TLSSocket` its `on_open` gave to `us_ssl_set_bun_socket`, and `data` points to `len` readable bytes.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn us_dispatch_session(s: &us_socket_t, data: *const u8, len: c_int) {
-    let Some(tls) = SocketOwnerRef::<TLSSocket, true>::of(s).and_then(SocketOwnerRef::cloned)
-    else {
-        return;
-    };
-    // A negative length from the C side means there is nothing to deliver;
-    // never panic across the `extern "C"` boundary.
-    let Ok(len) = usize::try_from(len) else {
-        return;
-    };
-    // SAFETY: `data` points to `len` readable bytes owned by the caller for the
-    // duration of this call.
-    let slice = unsafe { core::slice::from_raw_parts(data, len) };
-    crate::dispatch::fold(tls.on_session(slice));
+pub(crate) unsafe extern "C" fn us_dispatch_tls_event(
+    bun_socket: *mut c_void,
+    is_keylog: c_int,
+    data: *const u8,
+    len: core::ffi::c_uint,
+) -> c_int {
+    // SAFETY: fn contract. The handler can close the socket, which drops the connection's ref.
+    let tls = unsafe { bun_ptr::RefPtr::init_ref(bun_socket.cast::<TLSSocket>()) };
+    // SAFETY: fn contract.
+    let slice = unsafe { core::slice::from_raw_parts(data, len as usize) };
+    let entered = tls.socket.get();
+    let mut is_heard = true;
+    crate::dispatch::fold(if is_keylog != 0 {
+        tls.clone().on_keylog(slice).map(|it| is_heard = it)
+    } else {
+        tls.clone().on_session(slice)
+    });
+    c_int::from(is_heard && !entered.is_detached() && tls.socket.get().socket == entered.socket)
+}
+
+/// The name check of the verify step for a Bun socket, over either TLS engine: a `US_IDENTITY_*` verdict.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn us_dispatch_bun_socket_identity(
+    bun_socket: *mut c_void,
+    ssl: &mut bun_boringssl_sys::SSL,
+) -> c_int {
+    // SAFETY: openssl.cpp passes the live `TLSSocket` whose `on_open` called `us_ssl_set_bun_socket`.
+    let tls = unsafe { &*bun_socket.cast::<TLSSocket>() };
+    tls.server_identity(ssl) as c_int
 }
 
 /// The name check of the verify step, routed to the owner of the socket in the handshake: a `US_IDENTITY_*` verdict.
@@ -264,59 +273,10 @@ pub(crate) extern "C" fn us_dispatch_server_identity(
         };
     }
     let verdict = ask_owner! {
-        TLSSocket => TLSSocket::server_identity,
         NewHttpUpgradeClient<true> => NewHttpUpgradeClient::server_identity,
         PostgresSQLConnection => PostgresSQLConnection::server_identity,
         JSMySQLConnection => JSMySQLConnection::server_identity,
         Hold => js_valkey::SocketHandler::<true>::server_identity,
     };
     verdict as c_int
-}
-
-/// BoringSSL's new-session callback, routed to the owner of the socket in `SSL_read`: 1 asks for `us_dispatch_session`.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn us_dispatch_new_session(
-    s: &us_socket_t,
-    session: &bun_boringssl_sys::SSL_SESSION,
-) -> c_int {
-    use bun_boringssl_sys::OwnedSslSession;
-    match s.kind() {
-        SocketKind::HttpClientTls => {
-            bun_http::session_cache::on_new_session(s, session);
-            0
-        }
-        SocketKind::BunSocketTls => NewSocketHandler::<true>::from(s)
-            .ext::<SocketOwnerRef<TLSSocket, true>>()
-            // SAFETY: the kind says what the ext holds. Replacing the session closes nothing.
-            .and_then(|ext| unsafe {
-                (*ext).with_owner(|tls| {
-                    tls.latest_session
-                        .set(Some(OwnedSslSession::retain(session)))
-                })
-            })
-            .is_some() as c_int,
-        _ => 0,
-    }
-}
-
-/// Hands an NSS key-log line parked by the keylog callback to the JS
-/// `keylog` handler.
-///
-/// # Safety
-/// `data` must point to `len` readable bytes.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn us_dispatch_keylog(s: &us_socket_t, data: *const u8, len: c_int) {
-    let Some(tls) = SocketOwnerRef::<TLSSocket, true>::of(s).and_then(SocketOwnerRef::cloned)
-    else {
-        return;
-    };
-    // A negative length from the C side means there is nothing to deliver;
-    // never panic across the `extern "C"` boundary.
-    let Ok(len) = usize::try_from(len) else {
-        return;
-    };
-    // SAFETY: `data` points to `len` readable bytes owned by the caller for the
-    // duration of this call.
-    let slice = unsafe { core::slice::from_raw_parts(data, len) };
-    crate::dispatch::fold(tls.on_keylog(slice));
 }

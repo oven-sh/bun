@@ -15,10 +15,12 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
+use core::mem::ManuallyDrop;
 
 use bun_core::strings::AsciiStatus;
+use bun_http_types::Encoding::Encoding;
 use bun_http_types::MimeType::MimeType;
-use bun_ptr::RefPtr;
+use bun_ptr::{RefCount, RefPtr};
 
 use crate::JsCell;
 use crate::node_path::{PathLike, PathOrFileDescriptor};
@@ -131,6 +133,38 @@ impl From<MimeType> for BlobContentType {
     }
 }
 
+bitflags::bitflags! {
+    /// What is known about a body's bytes. It moves with them through every form a body takes.
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub struct BodyFacts: u8 {
+        /// They are a JS string's, which `Bun.serve` sends as `text/plain;charset=utf-8`.
+        const STRING = 1 << 0;
+        /// They reach a reader through a stream that Bun made, not one the program made.
+        const NATIVE_STREAM = 1 << 1;
+        const DECODED_GZIP = 1 << 2;
+        const DECODED_DEFLATE = 1 << 3;
+        const DECODED_BROTLI = 1 << 4;
+        const DECODED_ZSTD = 1 << 5;
+        /// `fetch()` took one of these codings off, so a `Content-Encoding` that names it no longer describes them.
+        const DECODED = Self::DECODED_GZIP.bits()
+            | Self::DECODED_DEFLATE.bits()
+            | Self::DECODED_BROTLI.bits()
+            | Self::DECODED_ZSTD.bits();
+    }
+}
+
+impl BodyFacts {
+    pub fn decoded_from(coding: Encoding) -> Self {
+        match coding {
+            Encoding::Gzip => Self::DECODED_GZIP,
+            Encoding::Deflate => Self::DECODED_DEFLATE,
+            Encoding::Brotli => Self::DECODED_BROTLI,
+            Encoding::Zstd => Self::DECODED_ZSTD,
+            Encoding::Identity | Encoding::Chunked => Self::empty(),
+        }
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Blob
 // ──────────────────────────────────────────────────────────────────────────
@@ -154,11 +188,8 @@ pub struct Blob {
     pub charset: Cell<AsciiStatus>,
     /// Was it created via the `File` constructor?
     pub is_jsdom_file: Cell<bool>,
-    /// Zero for a by-value `Blob`. On a heap one, the JS wrapper, `BlobRefPtr`s and `ExternalShared`s each hold a ref.
-    ///
-    /// Public so `bun_runtime` can construct `Blob { ref_count: …, .. }`
-    /// literals.
-    pub ref_count: bun_ptr::RawRefCount,
+    /// Set while these are, or were, the bytes of a Request or Response body.
+    pub body_facts: Cell<BodyFacts>,
     pub global_this: Cell<Option<GlobalRef>>,
     pub last_modified: Cell<f64>,
     /// Only used by `<input type="file">` / `File` (issue #10178).
@@ -188,7 +219,7 @@ impl Default for Blob {
             content_type_was_set: Cell::new(false),
             charset: Cell::new(AsciiStatus::Unknown),
             is_jsdom_file: Cell::new(false),
-            ref_count: bun_ptr::RawRefCount::init(0),
+            body_facts: Cell::new(BodyFacts::empty()),
             global_this: Cell::new(None),
             last_modified: Cell::new(0.0),
             name: bun_ptr::JsCell::new(bun_core::String::DEAD),
@@ -204,17 +235,15 @@ const _: () = {
         #[allow(improper_ctypes)]
         safe fn Bun__Bindgen__Blob__create(
             global: &JSGlobalObject,
-            wrapped: RefPtr<Blob>,
+            wrapped: RefPtr<RefCountedBlob>,
         ) -> JSValue;
     }
 
     // `JSValue::as(Blob)` special-case: a `BuildArtifact`
     // wraps a `Blob`, so downcasting to `Blob` must also match it. The struct
     // lives in `bun_runtime`, so resolve the fallback at link time.
-    //
-    // safe: the Rust-ABI body in `bun_runtime` is a safe function.
-    unsafe extern "Rust" {
-        safe fn __bun_blob_from_build_artifact(value: JSValue) -> *mut Blob;
+    bun_core::declare_linked! {
+        fn __bun_blob_from_build_artifact(value: JSValue) -> *mut Blob;
     }
 
     impl JsClass for Blob {
@@ -225,14 +254,15 @@ const _: () = {
             };
             // C++ `mayHoldBlob` (blob.h) answers for a cell of any other type without this call.
             debug_assert!(blob.is_null() || value.js_type() == crate::JSType::DOMWrapper);
-            // SAFETY: a `JSBlob` holds a ref on what it wraps, and so does a `JSBuildArtifact`, of which the `Blob` is a field.
+            // SAFETY: a `JSBlob` owns a ref on its `RefCountedBlob`, whose first field is the `Blob`.
+            // A `JSBuildArtifact` owns the struct that has the `Blob` as a field.
             unsafe { WrapperGuard::new(value, blob) }
         }
         fn from_js_direct(value: &JSValue) -> Option<WrapperGuard<'_, Self>> {
             if !value.is_cell() {
                 return None;
             }
-            // SAFETY: `value` is a cell, and a `JSBlob` holds a ref on what it wraps.
+            // SAFETY: `value` is a cell, and the cast is the one for a `JSBlob` in `from_js`.
             unsafe { WrapperGuard::new(value, Bun__Bindgen__Blob__fromJSDirect(*value).cast()) }
         }
         fn to_js(self, global: &JSGlobalObject) -> JSValue {
@@ -248,15 +278,11 @@ const _: () = {
 impl Blob {
     /// Heap-promote.
     #[inline]
-    pub fn new(mut blob: Blob) -> RefPtr<Blob> {
-        blob.ref_count = bun_ptr::RawRefCount::init(1);
-        RefPtr::new(blob)
-    }
-
-    #[inline]
-    pub fn is_heap_allocated(&self) -> bool {
-        // Single read of `self.ref_count`'s raw value.
-        self.ref_count.unsafe_get_value() != 0
+    pub fn new(blob: Blob) -> RefPtr<RefCountedBlob> {
+        RefPtr::new(RefCountedBlob {
+            blob,
+            ref_count: RefCount::init(),
+        })
     }
 
     #[inline]
@@ -357,21 +383,6 @@ impl Blob {
     /// New view onto the same store, +1 ref.
     #[inline]
     pub fn dupe(&self) -> Blob {
-        self.dupe_with_content_type(false)
-    }
-
-    /// Alias for [`Self::dupe`].
-    #[inline]
-    pub fn borrowed_view(&self) -> Blob {
-        self.dupe()
-    }
-
-    /// Ignores
-    /// `include_content_type` and **always** deep-copies a heap-allocated
-    /// `content_type` so freeing one side does not dangle the other (the old
-    /// borrow path was removed because it dropped user-supplied parameters
-    /// like multipart boundaries on a static-mime miss).
-    pub fn dupe_with_content_type(&self, _include_content_type: bool) -> Blob {
         Blob {
             reported_estimated_size: Cell::new(self.reported_estimated_size.get()),
             size: Cell::new(self.size.get()),
@@ -381,7 +392,7 @@ impl Blob {
             content_type_was_set: Cell::new(self.content_type_was_set.get()),
             charset: Cell::new(self.charset.get()),
             is_jsdom_file: Cell::new(self.is_jsdom_file.get()),
-            ref_count: bun_ptr::RawRefCount::init(0), // setNotHeapAllocated
+            body_facts: Cell::new(self.body_facts.get()),
             global_this: Cell::new(self.global_this.get()),
             last_modified: Cell::new(self.last_modified.get()),
             name: self.name.clone(),
@@ -396,15 +407,15 @@ impl Blob {
     // pulling the whole `BlobExt` trait into scope.
     // ────────────────────────────────────────────────────────────────────
 
-    /// `Blob.hasContentTypeFromUser()` — `true` when the user set a type
-    /// explicitly *or* the store is file/S3-backed (whose mime is sniffed).
+    /// Returns true if the type isn't empty and the user set it or the store is file/S3-backed (whose mime is sniffed).
     #[inline]
     pub fn has_content_type_from_user(&self) -> bool {
-        self.content_type_was_set.get()
-            || self
-                .store()
-                .map(|s| matches!(s.data, store::Data::File(_) | store::Data::S3(_)))
-                .unwrap_or(false)
+        !self.content_type_slice().is_empty()
+            && (self.content_type_was_set.get()
+                || self
+                    .store()
+                    .map(|s| matches!(s.data, store::Data::File(_) | store::Data::S3(_)))
+                    .unwrap_or(false))
     }
 
     /// `Blob.contentTypeOrMimeType()` — explicit `content_type` if set, else
@@ -465,85 +476,43 @@ impl Blob {
     }
 }
 
-// SAFETY: `Blob__ref`/`Blob__deref` operate on the intrusive `ref_count` and
-// keep the heap-allocated `Blob` alive while the count is > 0.
-unsafe impl bun_ptr::ExternalSharedDescriptor for Blob {
-    unsafe fn ext_ref(this: *mut Self) {
-        // SAFETY: caller guarantees `this` points to a live heap-allocated Blob.
-        unsafe { Blob__ref(this) }
-    }
-    unsafe fn ext_deref(this: *mut Self) {
-        // SAFETY: caller guarantees `this` points to a live heap-allocated Blob
-        // and is releasing a count it owns.
-        unsafe { Blob__deref(this) }
+/// The pointee of a `JSBlob` and of a `BlobRefPtr`. `Blob::from_js` and `Blob__dupe` read the pointer as `&Blob`.
+#[repr(C)]
+#[derive(bun_ptr::RefCounted)]
+pub struct RefCountedBlob {
+    blob: Blob,
+    ref_count: RefCount<Self>,
+}
+
+const _: () = assert!(core::mem::offset_of!(RefCountedBlob, blob) == 0);
+
+impl core::ops::Deref for RefCountedBlob {
+    type Target = Blob;
+    fn deref(&self) -> &Blob {
+        &self.blob
     }
 }
 
-/// Only for a `Blob` produced by [`Blob::new`].
-impl bun_ptr::AnyRefCounted for Blob {
-    #[inline]
-    unsafe fn rc_ref(this: *mut Self) {
-        // SAFETY: caller guarantees `this` points to a live heap-allocated Blob.
-        unsafe { Blob__ref(this) }
-    }
-    #[inline]
-    unsafe fn rc_deref(this: *mut Self) {
-        // SAFETY: as `rc_ref`, and the caller releases a ref it owns.
-        unsafe { Blob__deref(this) }
-    }
-    #[inline]
-    unsafe fn rc_has_one_ref(this: *const Self) -> bool {
-        // SAFETY: caller guarantees `this` points to a live heap-allocated Blob.
-        unsafe { (*this).ref_count.unsafe_get_value() == 1 }
-    }
-}
-
-/// Retain half of the refcount protocol behind `BlobImplRefDerefTraits`
-/// (`src/jsc/bindings/blob.h`), [`bun_ptr::ExternalShared`] and [`bun_ptr::AnyRefCounted`].
-///
-/// # Safety
-/// `this` must point to a live `Blob` produced by [`Blob::new`], and the call
-/// must happen on the thread that owns it (the count is not atomic).
+/// SAFETY: the caller owns a ref on `this`, and runs on the thread that owns the `Blob`: the refcount is not atomic.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Blob__ref(this: *mut Blob) {
-    // SAFETY: caller contract above.
-    unsafe {
-        debug_assert!(
-            (*this).is_heap_allocated(),
-            "cannot ref: this Blob is not heap-allocated"
-        );
-        (*this).ref_count.increment();
-    }
+unsafe extern "C" fn Blob__ref(this: ManuallyDrop<RefPtr<RefCountedBlob>>) {
+    let _ = RefPtr::clone(&this).into_raw();
 }
 
-/// Release half of the refcount protocol behind `BlobImplRefDerefTraits`
-/// (`src/jsc/bindings/blob.h`), [`bun_ptr::ExternalShared`] and the JS
-/// wrapper's ref ([`bun_ptr::AnyRefCounted`]).
-///
-/// # Safety
-/// `this` must point to a live `Blob` produced by [`Blob::new`], the caller
-/// must own one of its counts (which this call consumes), and the call must
-/// happen on the thread that owns it (the count is not atomic). Releasing the
-/// last count frees the `Blob`, so `this` is dangling once this returns.
+/// SAFETY: as [`Blob__ref`], and the caller transfers ownership of the ref.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Blob__deref(this: *mut Blob) {
-    // SAFETY: caller contract above.
-    unsafe {
-        debug_assert!(
-            (*this).is_heap_allocated(),
-            "cannot deref: this Blob is not heap-allocated"
-        );
-        if (*this).ref_count.decrement() == bun_ptr::raw_ref_count::DecrementResult::ShouldDestroy {
-            drop(bun_core::heap::take(this));
-        }
-    }
-}
+unsafe extern "C" fn Blob__deref(_: RefPtr<RefCountedBlob>) {}
 
 // ──────────────────────────────────────────────────────────────────────────
 // Store
 // ──────────────────────────────────────────────────────────────────────────
 
 pub mod store {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+
+    use bun_sys::Mode;
+
     use super::*;
 
     /// Intrusively-refcounted; always
@@ -695,17 +664,13 @@ pub mod store {
             }
         }
 
-        /// The bytes of [`Self::init_static`] must not be written to.
-        pub fn slice_raw(&mut self) -> *mut [u8] {
+        /// `None` for the bytes of [`Self::init_static`], which are read-only.
+        pub fn as_mut_ptr(&mut self) -> Option<*mut u8> {
             match &mut self.storage {
-                Storage::Heap(bytes) => {
-                    core::ptr::slice_from_raw_parts_mut(bytes.as_mut_ptr(), bytes.len())
-                }
-                Storage::Static(bytes) => core::ptr::from_ref(*bytes).cast_mut(),
+                Storage::Heap(bytes) => Some(bytes.as_mut_ptr()),
+                Storage::Static(_) => None,
                 #[cfg(unix)]
-                Storage::Mapped(mapping) => {
-                    core::ptr::slice_from_raw_parts_mut(mapping.as_ptr(), mapping.size())
-                }
+                Storage::Mapped(mapping) => Some(mapping.as_ptr()),
             }
         }
 
@@ -722,45 +687,88 @@ pub mod store {
     // File
     // ────────────────────────────────────────────────────────────────────
 
-    /// A blob store referencing a file on disk.
-    #[derive(Clone)]
+    /// A blob store referencing a file on disk. `Relaxed` fields are cached values that need no ordering.
     pub struct File {
-        /// Never written again. Pool jobs read it, `mode` and `seekable`, and write `last_modified`, without a lock.
+        /// Thread-isolated or owned, because thread pool jobs read the path.
         pub pathlike: PathOrFileDescriptor<'static>,
         pub mime_type: MimeType,
-        pub is_atty: Option<bool>,
-        pub mode: bun_sys::Mode,
-        pub seekable: Option<bool>,
-        pub max_size: SizeType,
+        is_atty: AtomicBool,
+        mode: AtomicU32,
+        /// Release store, acquire load: publishes `mode` and `max_size`.
+        has_stat: AtomicBool,
+        max_size: AtomicU64,
         /// Milliseconds since ECMAScript epoch.
-        pub last_modified: crate::JSTimeType,
+        last_modified: AtomicU64,
         /// `st_mode` as a body's `clone()` saw it, kept apart from what the `Bun.file()` sharing this store answers from.
-        pub mode_seen_by_clone: Option<bun_sys::Mode>,
-    }
-
-    impl Default for File {
-        fn default() -> Self {
-            Self {
-                pathlike: PathOrFileDescriptor::Fd(bun_sys::Fd::INVALID),
-                mime_type: bun_http_types::MimeType::OTHER,
-                is_atty: None,
-                mode: 0,
-                seekable: None,
-                max_size: MAX_SIZE,
-                last_modified: crate::INIT_TIMESTAMP,
-                mode_seen_by_clone: None,
-            }
-        }
+        mode_seen_by_clone: AtomicU32,
     }
 
     impl File {
         #[inline]
         pub fn init(pathlike: PathOrFileDescriptor<'static>, mime_type: Option<MimeType>) -> File {
             File {
-                pathlike,
+                pathlike: pathlike.thread_isolated_copy(),
                 mime_type: mime_type.unwrap_or(bun_http_types::MimeType::OTHER),
-                ..Default::default()
+                is_atty: AtomicBool::new(false),
+                mode: AtomicU32::new(0),
+                has_stat: AtomicBool::new(false),
+                max_size: AtomicU64::new(MAX_SIZE),
+                last_modified: AtomicU64::new(crate::INIT_TIMESTAMP),
+                mode_seen_by_clone: AtomicU32::new(Mode::MAX),
             }
+        }
+
+        pub fn init_stdio(fd: bun_sys::Fd, is_atty: bool, mode: Mode) -> File {
+            File {
+                is_atty: AtomicBool::new(is_atty),
+                mode: AtomicU32::new(mode),
+                ..File::init(PathOrFileDescriptor::Fd(fd), None)
+            }
+        }
+
+        pub fn is_atty(&self) -> bool {
+            self.is_atty.load(Relaxed)
+        }
+
+        pub fn set_is_atty(&self) {
+            self.is_atty.store(true, Relaxed);
+        }
+
+        /// `None` before [`Self::set_stat`].
+        pub fn seekable(&self) -> Option<bool> {
+            self.has_stat
+                .load(Acquire)
+                .then(|| bun_sys::S::ISREG(self.mode()))
+        }
+
+        pub fn mode(&self) -> Mode {
+            self.mode.load(Relaxed)
+        }
+
+        pub fn max_size(&self) -> SizeType {
+            self.max_size.load(Relaxed)
+        }
+
+        pub fn set_stat(&self, mode: Mode, max_size: SizeType) {
+            self.max_size.store(max_size, Relaxed);
+            self.mode.store(mode, Relaxed);
+            self.has_stat.store(true, Release);
+        }
+
+        pub fn last_modified(&self) -> crate::JSTimeType {
+            self.last_modified.load(Relaxed)
+        }
+
+        pub fn set_last_modified(&self, time: crate::JSTimeType) {
+            self.last_modified.store(time, Relaxed);
+        }
+
+        pub fn mode_seen_by_clone(&self) -> Option<Mode> {
+            Some(self.mode_seen_by_clone.load(Relaxed)).filter(|&mode| mode != Mode::MAX)
+        }
+
+        pub fn set_mode_seen_by_clone(&self, mode: Mode) {
+            self.mode_seen_by_clone.store(mode, Relaxed);
         }
     }
 
@@ -903,19 +911,16 @@ pub mod store {
         }
 
         #[inline]
-        pub fn has_one_ref(&self) -> bool {
+        fn has_one_ref(&self) -> bool {
             self.ref_count.has_one_ref()
         }
 
-        /// Mutable access to `data` through a shared handle. The caller must
-        /// ensure no other `&mut` to the same `Store` is live (single-threaded
-        /// JS event-loop discipline).
+        /// As `Arc::get_mut`.
         #[inline]
-        #[allow(clippy::mut_from_ref)]
-        pub fn data_mut(this: &RefPtr<Store>) -> &mut Data {
-            // SAFETY: caller guarantees no other `&mut` to this `Store` is
-            // live; `as_ptr` carries the allocation's provenance.
-            unsafe { &mut (*this.as_ptr()).data }
+        pub fn get_mut(this: &mut RefPtr<Store>) -> Option<&mut Data> {
+            // SAFETY: `this` is the only ref, and is borrowed mutably.
+            this.has_one_ref()
+                .then(|| unsafe { &mut (*this.as_ptr()).data })
         }
     }
 

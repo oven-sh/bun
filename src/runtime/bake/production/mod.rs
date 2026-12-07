@@ -125,6 +125,9 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
         b.options.install = install_ptr;
         b.resolver.opts.install = install_ptr;
         b.resolver.opts.global_cache = ctx.debug.global_cache;
+        b.resolver.package_manager_log = Some(ctx.log);
+        let args = &b.options.transform_options;
+        bun_options_types::context::set_shared_args(std::sync::Arc::clone(args));
         let offline = ctx
             .debug
             .offline_mode_setting
@@ -171,9 +174,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     if vm.transpiler.with_mut(|t| t.configure_defines()).is_err() {
         fail_with_build_error(vm);
     }
-    // `vm.log` was set from `ctx.log` above (non-null, process-lifetime);
-    // `log_mut()` is the safe accessor encapsulating the NonNull deref.
-    bun_http::async_http::load_env(vm.log_mut().unwrap(), vm.env_loader());
+    bun_http::async_http::load_env(vm.log, vm.env_loader());
     vm.load_extra_env();
     vm.is_main_thread.set(true);
     jsc::virtual_machine::IS_MAIN_THREAD_VM.set(true);
@@ -208,11 +209,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
 #[cold]
 #[inline(never)]
 fn fail_with_build_error(vm: &VirtualMachine) -> ! {
-    // `vm.log` is the process-lifetime ctx.log set in build_command;
-    // `log_ref()` is the safe accessor encapsulating the NonNull deref.
-    if let Some(log) = vm.log_ref() {
-        let _ = log.print(Output::error_writer());
-    }
+    let _ = vm.log.print(Output::error_writer());
     Global::exit(1);
 }
 
@@ -271,9 +268,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
                         err,
                         "'bun build --app' cannot find your application's config file\n\
                          \n\
-                         The default location for this is `bun.app.ts`\n\
-                         \n\
-                         TODO: insert a link to `bun.com/docs`",
+                         The default location for this is `bun.app.ts`",
                         (),
                     );
                     Global::crash();
@@ -350,6 +345,16 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         }
     };
 
+    if let Some(setup) = options.bundler_options.plugin_setup.get() {
+        let setup = setup.as_promise().unwrap();
+        setup.set_handled();
+        vm.wait_for_promise(AnyPromise(setup))
+            .map_err(|stopped| js_err(stopped.throw(vm.global())))?;
+        if let Unwrapped::Rejected(err) = setup.unwrap(jsc_vm, UnwrapMode::MarkHandled) {
+            return Err(js_err(global.throw_value(err)));
+        }
+    }
+
     let framework = &mut options.framework;
 
     let separate_ssr_graph = framework
@@ -370,14 +375,11 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
     loader.map.put(b"NODE_ENV", b"production")?;
     dotenv::set_instance(std::ptr::from_mut::<dotenv::Loader>(loader));
 
-    // `vm.log` is set from `ctx.log` (non-null, process-lifetime);
-    // `log_mut()` is the safe accessor encapsulating the NonNull deref.
-    let vm_log = vm.log_mut().unwrap();
     let unresolved_view = framework.as_bundler_view();
-    let mut init_transpiler = |renderer, bundler_options| {
+    let init_transpiler = |renderer, bundler_options| {
         framework.init_transpiler(
             &options.arena,
-            vm_log,
+            vm.log,
             bake::Mode::ProductionStatic,
             renderer,
             &unresolved_view,
@@ -425,8 +427,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         .is_err()
     {
         if framework.is_built_in_react {
-            // SAFETY: `server_transpiler.log` is the process-lifetime ctx.log.
-            bake::Framework::add_react_install_command_note(unsafe { &mut *server_transpiler.log });
+            bake::Framework::add_react_install_command_note(vm.log);
         }
         bun_core::err_generic!("Failed to resolve all imports required by the framework");
         Output::flush();
@@ -874,8 +875,9 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         let mut next: Option<router::RouteIndex> = Some(route_index);
         while let Some(current_index) = next {
             let current = router.route_ptr(current_index);
-            pattern.prepend_part(current.part);
-            match current.part {
+            let part = router.part_of(current);
+            pattern.prepend_part(part);
+            match part {
                 router::Part::Param(name) | router::Part::CatchAll(name) => {
                     params_buf.push(name);
                 }

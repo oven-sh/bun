@@ -412,7 +412,7 @@ impl Image {
         let (width, height, opt) = (width.to_js(), height.to_js(), options.to_js());
         if !width.is_number() {
             return Err(
-                global.throw_invalid_arguments(format_args!("resize(width, height?, options?)"))
+                global.throw_invalid_arguments(format_args!("image.resize() expects a width in pixels as its first argument: resize(width, height?, options?)"))
             );
         }
         // 0x3FFF² is the max_pixels default; capping each side at 0x3FFFF (≈262k)
@@ -1214,7 +1214,7 @@ impl Image {
 // ───────────────────────────── worker task ──────────────────────────────────
 
 /// `.blob` source: ask the Blob for its bytes via the store-agnostic
-/// `Blob.readBytesToHandler` (file → ReadFile/ReadFileUV, S3 → S3.download,
+/// `Blob.readBytesToHandler` (file → ReadFile, S3 → S3.download,
 /// memory → dupe), receive the owned `[]u8` directly — never wrapped in a
 /// JSValue — swap it into `image.source = .owned`, and re-enter `schedule()`.
 /// Promise-of-promise flattens, so the caller sees one `await` for
@@ -1499,15 +1499,8 @@ impl PipelineTask {
             //   • st_size cap → file-based decompression-bomb fails up
             //     front with a clear error instead of materialising a
             //     multi-GB encoded buffer before `maxPixels` even runs.
-            // O_NONBLOCK so the open itself can't block on a FIFO. POSIX-only:
-            // on Windows it omits FILE_SYNCHRONOUS_IO_NONALERT (overlapped
-            // handle) and the subsequent sync read fails EINVAL. Windows has
-            // no open-blocking FIFOs in the same sense; the !S_ISREG check
-            // below still rejects pipes/devices.
-            #[cfg(unix)]
+            // O_NONBLOCK so the open itself can't block on a FIFO.
             let oflags = sys::O::RDONLY | sys::O::NONBLOCK;
-            #[cfg(not(unix))]
-            let oflags = sys::O::RDONLY;
             let file = match sys::File::openat(sys::Fd::cwd(), p, oflags, 0) {
                 sys::Result::Ok(f) => f,
                 sys::Result::Err(e) => {

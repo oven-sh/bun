@@ -38,11 +38,9 @@ pub use crate::semver_string as string;
 
 // ──────────────────────────────────────────────────────────────────────────
 // StringBuilder — trait abstracting the builder type used by callers
-// in Version::count / Version::clone_into. Concrete impl is
-// `semver_string::Builder`; higher-tier crates may provide their own.
+// in Version::append. The impl is in `bun_install::lockfile`.
 // ──────────────────────────────────────────────────────────────────────────
 pub trait StringBuilder {
-    fn count(&mut self, slice_: &[u8]);
     fn append<T: crate::semver_string::BuilderStringType>(&mut self, slice_: &[u8]) -> T;
 
     /// Convenience wrapper for `append::<String>` so callers
@@ -55,17 +53,6 @@ pub trait StringBuilder {
     #[inline]
     fn append_external_string(&mut self, s: &[u8]) -> crate::external_string::ExternalString {
         self.append::<crate::external_string::ExternalString>(s)
-    }
-}
-
-impl StringBuilder for crate::semver_string::Builder {
-    #[inline]
-    fn count(&mut self, slice_: &[u8]) {
-        crate::semver_string::Builder::count(self, slice_)
-    }
-    #[inline]
-    fn append<T: crate::semver_string::BuilderStringType>(&mut self, slice_: &[u8]) -> T {
-        crate::semver_string::Builder::append::<T>(self, slice_)
     }
 }
 
@@ -807,10 +794,6 @@ pub mod semver_string {
         #[inline]
         pub fn contains(&self, hash: u64) -> bool {
             self.map.contains_key(&hash)
-        }
-        #[inline]
-        pub fn get(&self, hash: u64) -> Option<String> {
-            self.map.get(&hash).copied()
         }
         /// Number of slots reservable without rehash.
         #[inline]

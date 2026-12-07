@@ -2,12 +2,13 @@
 //! formatting-only releases collapse to nothing and minified bundles become line-diffable.
 
 use super::pm_diff_command::Threads;
+use super::pm_diff_relayout::relayout;
 use bun_alloc::Arena;
 use bun_ast::Symbol;
 use core::cell::Cell;
 use core::cmp::Ordering;
 use core::ops::Range;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::mpsc;
 
 /// One source-map point: printed (line, col) came from original (line, col); all 0-based.
@@ -105,7 +106,8 @@ pub(crate) fn normalize(path: &[u8], bytes: &[u8], options: Options) -> Option<N
                 let source = bun_ast::Source::init_path_string(path, bytes);
                 let mut ast = parse_js(&arena, &source, loader, options)?;
                 let symbols = take_symbols(&mut ast);
-                print_js(&arena, ast, symbols, &source, options)
+                relayout(&arena, &mut ast, options.relayout);
+                print_js(&arena, &ast, symbols, &source, options)
             };
             printed.map(|printed| printed.decode(bytes))
         }
@@ -116,12 +118,30 @@ pub(crate) fn normalize(path: &[u8], bytes: &[u8], options: Options) -> Option<N
     Some(out)
 }
 
+/// Like `normalize`, for a caller that only has to know whether the file parses: JS is not printed.
+pub(crate) fn parse_only(path: &[u8], bytes: &[u8], options: Options) -> Option<Normalized> {
+    let Kind::Js(loader) = kind_for(path).filter(|_| bytes.len() <= MAX_BYTES)? else {
+        return normalize(path, bytes, options);
+    };
+    let _store = StoreScope::enter();
+    let arena = Arena::new();
+    let source = bun_ast::Source::init_path_string(path, bytes);
+    parse_js(&arena, &source, loader, options).map(|_| Normalized {
+        text: Vec::new(),
+        map: Vec::new(),
+        imports: Vec::new(),
+        was_minified: false,
+    })
+}
+
 pub(crate) enum Pair {
     Renamed {
         old: Normalized,
         new: Normalized,
         /// The names that were not renamed, such as those of globals and exports, sorted.
         as_written: Vec<Vec<u8>>,
+        /// What `normalize` returns for each side without a source map. Only from `normalize_minified_pair`.
+        apart: Box<(Option<Normalized>, Option<Normalized>)>,
     },
     /// What `normalize` returns for each side, except that `old` may be `None` if `new` is.
     Apart {
@@ -189,17 +209,14 @@ fn print_pair(
     let Some(Kind::Js(loader)) = kind_for(path).filter(|_| fits) else {
         return one_by_one();
     };
-    let names = Arena::new();
-    let as_written = Cell::new(None);
-    let not_renamed = |side: Locals| prints_apart.then_some(side.symbols);
-    let symbols_for = |o: Locals, n: Locals| {
-        if o.nesting.max(n.nesting) > MAX_NESTING {
-            return [o, n].map(not_renamed);
-        }
-        let mut namer = Namer::new(&names, [o, n], all_names);
-        namer.plan(Some(0), Some(0), 0);
-        as_written.set(Some(namer.taken));
-        namer.sides.map(|side| Some(side.symbols))
+    let renaming = Renaming {
+        names: Arena::new(),
+        all_names,
+        prints_apart,
+        as_written: Cell::new(None),
+    };
+    let decode = |printed: Option<(Printed, Option<Printed>)>, source: &[u8]| {
+        printed.map(|(it, apart)| (it.decode(source), apart.map(|it| it.decode(source))))
     };
     let on_two_threads = |threads: Threads| {
         let ((send_locals, locals), (send_symbols, symbols)) = (mpsc::channel(), mpsc::channel());
@@ -207,48 +224,73 @@ fn print_pair(
             old.len().min(new.len()),
             || {
                 let store = StoreScope::enter();
-                let printed = print_with(path, old, loader, options[0], |o| {
-                    let [o, n] = symbols_for(o, locals.recv().ok()?);
-                    send_symbols.send(n).ok()?;
-                    o
-                });
+                let printed = print_with(
+                    &Input::new(path, old),
+                    loader,
+                    options[0],
+                    !all_names,
+                    |o| {
+                        let (o, n) = renaming.symbols_for(o, locals.recv().ok()?);
+                        send_symbols.send(n).ok()?;
+                        o
+                    },
+                );
                 drop(store);
-                let printed = printed.map(|printed| printed.decode(old));
+                let printed = decode(printed, old);
                 // If `old` is not parsed, the other thread still waits for its symbols. Otherwise this waits for it to end.
                 if let Ok(n) = locals.recv() {
-                    let _ = send_symbols.send(not_renamed(n));
+                    let _ = send_symbols.send(renaming.not_renamed(n));
                 }
                 printed
             },
             // Drops `send_locals` when it ends, which ends a wait for them.
             move || {
                 let store = StoreScope::enter();
-                let printed = print_with(path, new, loader, options[1], |n| {
-                    send_locals.send(n).ok()?;
-                    symbols.recv().ok()?
-                });
+                let printed = print_with(
+                    &Input::new(path, new),
+                    loader,
+                    options[1],
+                    !all_names,
+                    |n| {
+                        // SAFETY: only the lifetime changes. `recv` blocks until the other thread has sent back or
+                        // dropped `n.symbols` and dropped the rest (`send_symbols` outlives the join), and
+                        // `symbols_for` cannot store the names elsewhere.
+                        let n = unsafe { core::mem::transmute::<Locals<'_>, Locals<'_>>(n) };
+                        send_locals.send(n).ok()?;
+                        symbols.recv().ok()?
+                    },
+                );
                 drop(store);
-                printed.map(|printed| printed.decode(new))
+                decode(printed, new)
             },
         )
     };
     let on_this_thread = || {
         let store = StoreScope::enter();
         let mut printed_o = None;
-        let printed_n = print_with(path, new, loader, options[1], |n| {
-            let (mut n, mut symbols_n) = (Some(n), None);
-            printed_o = print_with(path, old, loader, options[0], |o| {
-                let [o, n] = symbols_for(o, n.take()?);
-                symbols_n = n;
-                o
-            });
-            symbols_n.or_else(|| n.and_then(not_renamed))
-        });
+        let printed_n = print_with(
+            &Input::new(path, new),
+            loader,
+            options[1],
+            !all_names,
+            |n| {
+                let (mut n, mut symbols_n) = (Some(n), None);
+                printed_o = print_with(
+                    &Input::new(path, old),
+                    loader,
+                    options[0],
+                    !all_names,
+                    |o| {
+                        let (o, n) = renaming.symbols_for(o, n.take()?);
+                        symbols_n = n;
+                        o
+                    },
+                );
+                symbols_n.or_else(|| renaming.not_renamed(n?))
+            },
+        );
         drop(store);
-        (
-            printed_o.map(|printed| printed.decode(old)),
-            printed_n.map(|printed| printed.decode(new)),
-        )
+        (decode(printed_o, old), decode(printed_n, new))
     };
     let (o, n) = threads
         .and_then(on_two_threads)
@@ -259,34 +301,90 @@ fn print_pair(
             ..print
         })
     };
-    match (o, n, as_written.into_inner()) {
-        (Some(old), Some(new), Some(as_written)) => Pair::Renamed {
-            old,
-            new,
+    match (o, n, renaming.as_written.into_inner()) {
+        (Some(o), Some(n), Some(as_written)) => Pair::Renamed {
+            old: o.0,
+            new: n.0,
             as_written,
+            apart: Box::new((apart(o.1, old), apart(n.1, new))),
         },
         (o, n, None) => Pair::Apart {
-            old: apart(o, old),
-            new: apart(n, new),
+            old: apart(o.map(|it| it.0), old),
+            new: apart(n.map(|it| it.0), new),
         },
         // The printer gave up after the symbols were renamed.
         _ => one_by_one(),
     }
 }
 
-/// Parses a file, and prints it with the symbols that `symbols_for` returns.
-fn print_with(
-    path: &[u8],
-    bytes: &[u8],
+/// Outlives both parses of a pair.
+struct Renaming {
+    names: Arena,
+    all_names: bool,
+    prints_apart: bool,
+    as_written: Cell<Option<Vec<Vec<u8>>>>,
+}
+
+type Symbols<'a> = Vec<Symbol<'a>>;
+/// The symbols to print with, and whether they are renamed.
+type SymbolsToPrint<'a> = (Symbols<'a>, bool);
+
+impl Renaming {
+    fn not_renamed<'a>(&self, side: Locals<'a>) -> Option<SymbolsToPrint<'a>> {
+        self.prints_apart.then_some((side.symbols, false))
+    }
+
+    fn symbols_for<'r: 'o + 'n, 'o, 'n>(
+        &'r self,
+        old: Locals<'o>,
+        new: Locals<'n>,
+    ) -> (Option<SymbolsToPrint<'o>>, Option<SymbolsToPrint<'n>>) {
+        if old.nesting.max(new.nesting) > MAX_NESTING {
+            return (self.not_renamed(old), self.not_renamed(new));
+        }
+        let mut namer = Namer::new(&self.names, old, new, self.all_names);
+        namer.plan(Some(0), Some(0), 0);
+        self.as_written.set(Some(namer.taken));
+        (
+            Some((namer.old.symbols, true)),
+            Some((namer.new.symbols, true)),
+        )
+    }
+}
+
+/// What the AST of a file borrows.
+struct Input<'t> {
+    source: bun_ast::Source<'t>,
+    arena: Arena,
+}
+
+impl<'t> Input<'t> {
+    fn new(path: &'t [u8], bytes: &'t [u8]) -> Self {
+        Input {
+            arena: Arena::new(),
+            source: bun_ast::Source::init_path_string(path, bytes),
+        }
+    }
+}
+
+/// Parses a file, and prints it with the symbols that `symbols_for` returns. If it says that they are renamed,
+/// `also_apart` asks for a second print, with the names as written and no source map.
+fn print_with<'a>(
+    Input { source, arena }: &'a Input<'a>,
     loader: bun_ast::Loader,
     options: Options,
-    symbols_for: impl FnOnce(Locals) -> Option<Vec<Symbol>>,
-) -> Option<Printed> {
-    let arena = Arena::new();
-    let source = bun_ast::Source::init_path_string(path, bytes);
-    let mut ast = parse_js(&arena, &source, loader, options)?;
-    let symbols = symbols_for(Locals::take_from(&mut ast))?;
-    print_js(&arena, ast, symbols, &source, options)
+    also_apart: bool,
+    symbols_for: impl FnOnce(Locals<'a>) -> Option<SymbolsToPrint<'a>>,
+) -> Option<(Printed, Option<Printed>)> {
+    let mut ast = parse_js(arena, source, loader, options)?;
+    let locals = Locals::take_from(&mut ast);
+    let as_parsed = also_apart.then(|| locals.symbols.iter().map(copy_symbol).collect());
+    let (symbols, renamed) = symbols_for(locals)?;
+    relayout(arena, &mut ast, options.relayout);
+    let printed = print_js(arena, &ast, symbols, source, options)?;
+    let apart = (as_parsed.filter(|_| renamed))
+        .and_then(|it| print_js(arena, &ast, it, source, options.without_source_map()));
+    Some((printed, apart))
 }
 
 /// Returns true if `old` and `shown` have the same comparison key, which makes them the same
@@ -313,6 +411,7 @@ fn same_key(
         old,
         new: shown,
         as_written,
+        ..
     } = print_pair(path, old, shown, options, all_names, otherwise, threads)
     else {
         return false;
@@ -439,19 +538,23 @@ fn parse_js<'a>(
     opts.transform_only = true;
     opts.suppress_warnings_about_weird_code = true;
     let define: &'a bun_js_parser::Define = arena.alloc(bun_js_parser::Define::default());
-    let mut log = bun_ast::Log::init();
-    let parser = bun_js_parser::Parser::init(opts, &mut log, source, define, arena).ok()?;
+    let log = bun_ast::Log::init();
+    let parser = bun_js_parser::Parser::init(opts, &log, source, define, arena).ok()?;
     let bun_js_parser::Result::Ast(ast) = parser.parse().ok()? else {
         return None;
     };
-    (log.errors == 0).then_some(ast)
+    (log.errors.get() == 0).then_some(ast)
 }
 
 /// In a source map, a lone `\r`, U+2028 and U+2029 also end a line. This maps each such line of
 /// `text` to the `\n` line it starts on and its byte offset there. `None` means both counts agree.
 fn newline_lines(text: &[u8]) -> Option<Vec<(u32, u32)>> {
     use bun_core::strings;
-    if !strings::contains_char(text, b'\r') && !strings::contains(text, b"\xe2\x80") {
+    let mut after_cr = strings::split(text, b"\r").skip(1);
+    if after_cr.all(|rest| rest.starts_with(b"\n"))
+        && !strings::contains(text, b"\xe2\x80\xa8")
+        && !strings::contains(text, b"\xe2\x80\xa9")
+    {
         return None;
     }
     let mut starts = vec![(0, 0)];
@@ -478,11 +581,21 @@ fn newline_lines(text: &[u8]) -> Option<Vec<(u32, u32)>> {
     Some(starts)
 }
 
-fn take_symbols(ast: &mut bun_ast::Ast<'_>) -> Vec<Symbol> {
+fn take_symbols<'a>(ast: &mut bun_ast::Ast<'a>) -> Symbols<'a> {
     let arena = *ast.symbols.allocator();
     core::mem::replace(&mut ast.symbols, bun_alloc::ArenaVec::new_in(arena))
         .into_iter()
         .collect()
+}
+
+fn copy_symbol<'a>(symbol: &Symbol<'a>) -> Symbol<'a> {
+    Symbol {
+        namespace_alias: (symbol.namespace_alias.as_deref())
+            .map(|alias| bun_alloc::ast_box(bun_ast::G::NamespaceAlias { ..*alias })),
+        link: symbol.link.clone(),
+        chunk_index: Symbol::default().chunk_index,
+        ..*symbol
+    }
 }
 
 /// A print whose source map is still encoded, which keeps it small until the AST is freed.
@@ -495,12 +608,11 @@ struct Printed {
 
 fn print_js<'a>(
     arena: &'a Arena,
-    mut ast: Box<bun_ast::Ast<'a>>,
+    ast: &bun_ast::Ast<'a>,
     symbols: Vec<Symbol>,
     source: &'a bun_ast::Source<'a>,
     options: Options,
 ) -> Option<Printed> {
-    super::pm_diff_relayout::relayout(arena, &mut ast, options.relayout);
     let imports: Vec<Vec<u8>> = ast
         .import_records
         .as_slice()
@@ -521,6 +633,7 @@ fn print_js<'a>(
         require_ref: Some(ast.require_ref),
         import_meta_ref: ast.import_meta_ref,
         source_map_handler: Some(&chunk),
+        internal_source_map: true,
         mangled_props: None,
         ..Default::default()
     };
@@ -529,7 +642,7 @@ fn print_js<'a>(
     } else {
         bun_js_printer::print_ast::<false, false>
     };
-    print_ast(&mut printer, arena, &ast, symbols, source, print_opts).ok()?;
+    print_ast(&mut printer, arena, ast, symbols, source, print_opts).ok()?;
     Some(Printed {
         text: printer.ctx.buffer.list,
         map: chunk.into_inner(),
@@ -557,31 +670,21 @@ impl Printed {
                     None => (line, col),
                 }
             };
-            if let Ok(parsed) = bun_sourcemap::mapping::parse(
-                chunk.buffer.list.as_slice(),
-                None,
-                1,
-                bun_sourcemap::mapping::ParseOptions {
-                    allow_names: false,
-                    sort: true,
-                },
-            ) {
-                let (from, to) = (parsed.mappings.original(), parsed.mappings.generated());
-                map.reserve(to.len());
-                for (g, o) in to.iter().zip(from) {
-                    if g.lines.zero_based() >= 0 && o.lines.zero_based() >= 0 {
-                        let (gen_line, gen_col) =
-                            place(&printed, g.lines.zero_based(), g.columns.zero_based());
-                        let (orig_line, orig_col) =
-                            place(&original, o.lines.zero_based(), o.columns.zero_based());
-                        map.push(MapPoint {
-                            gen_line,
-                            gen_col,
-                            orig_line,
-                            orig_col,
-                        });
-                    }
-                }
+            if let Some(points) = bun_sourcemap::InternalSourceMap::new(&chunk.buffer.list) {
+                map.reserve(points.mapping_count());
+                points.for_each(|point| {
+                    let (g, o) = (point.generated, point.original);
+                    let (gen_line, gen_col) =
+                        place(&printed, g.lines.zero_based(), g.columns.zero_based());
+                    let (orig_line, orig_col) =
+                        place(&original, o.lines.zero_based(), o.columns.zero_based());
+                    map.push(MapPoint {
+                        gen_line,
+                        gen_col,
+                        orig_line,
+                        orig_col,
+                    });
+                });
             }
         }
         // The printer leaves the hashbang to its caller. The hashbang decides what runs the file, so it
@@ -617,17 +720,18 @@ impl Printed {
 /// A name is `<letters for the symbol's index in its scope><scope depth>`, so nothing inner can capture something
 /// outer and sibling scopes are independent. Within a scope the two sides are aligned (LCS on symbol kind + use
 /// count) and matched symbols share an index, so inserting a function does not renumber everything after it.
-struct Namer<'s> {
+struct Namer<'r, 'o, 'n> {
     /// Holds the new names of both sides.
-    names: &'s Arena,
-    sides: [Locals; 2],
+    names: &'r Arena,
+    old: Locals<'o>,
+    new: Locals<'n>,
     /// Per side, per symbol: `candidates` has returned it, so no other scope names it too.
     listed: [Vec<bool>; 2],
     /// Every name that is not renamed, such as a global or a long local, sorted. A renamed local is
     /// never given one of these names.
     taken: Vec<Vec<u8>>,
-    /// The name for each index and depth that has one.
-    given: BTreeMap<(usize, usize), bun_ast::StoreStr>,
+    /// Per depth, the name for each index. A scope hands them out from 0 up.
+    given: Vec<Vec<&'r [u8]>>,
     scratch: Vec<u8>,
     /// Rename every local (the comparison key), not only mangled-looking ones (the un-minified display).
     all_names: bool,
@@ -636,9 +740,9 @@ struct Namer<'s> {
 /// `Namer::plan` recurses once per level, so locals are not renamed in files that nest deeper.
 const MAX_NESTING: u32 = 256;
 
-/// What `Namer` needs of one side. The strings in `symbols` live as long as the AST.
-struct Locals {
-    symbols: Vec<Symbol>,
+/// What `Namer` needs of one side.
+struct Locals<'a> {
+    symbols: Symbols<'a>,
     /// Per symbol: name-free use-site profile hash (0 = unused / not computed).
     profiles: Vec<u64>,
     scopes: Vec<FlatScope>,
@@ -651,8 +755,8 @@ struct Locals {
     pinned: Vec<u32>,
 }
 
-impl Locals {
-    fn take_from(ast: &mut bun_ast::Ast<'_>) -> Locals {
+impl<'a> Locals<'a> {
+    fn take_from(ast: &mut bun_ast::Ast<'a>) -> Self {
         let (scopes, members, nesting) = flatten(&ast.module_scope);
         let exports = ast.named_exports.values().iter();
         let mut pinned: Vec<u32> = exports.map(|export| export.ref_.inner_index()).collect();
@@ -690,15 +794,18 @@ fn count_bucket(n: u32) -> u64 {
     }
 }
 
-impl<'s> Namer<'s> {
-    fn new(names: &'s Arena, mut sides: [Locals; 2], all_names: bool) -> Namer<'s> {
+impl<'r: 'o + 'n, 'o, 'n> Namer<'r, 'o, 'n> {
+    fn new(names: &'r Arena, mut old: Locals<'o>, mut new: Locals<'n>, all_names: bool) -> Self {
         // The printer reads this flag too, so only renamed sides get it.
-        for side in &mut sides {
+        let pin = |side: &mut Locals<'_>| {
             for &pinned in &side.pinned {
                 let symbol = Self::root(&side.symbols, pinned as usize);
                 side.symbols[symbol].set_must_not_be_renamed(true);
             }
-        }
+        };
+        pin(&mut old);
+        pin(&mut new);
+        let sides = [&old, &new];
         // Locals the parser pinned (direct eval, `with`) keep their names, as globals do.
         let mut taken: Vec<&[u8]> = sides
             .iter()
@@ -707,17 +814,18 @@ impl<'s> Namer<'s> {
                 sym.slot_namespace() == bun_ast::symbol::SlotNamespace::MustNotBeRenamed
                     || (!all_names && sym.original_name.len() > 2)
             })
-            .map(|sym| sym.original_name.slice())
+            .map(|sym| sym.original_name)
             .collect();
         taken.sort_unstable();
         taken.dedup();
         Namer {
             names,
             all_names,
-            listed: sides.each_ref().map(|side| vec![false; side.symbols.len()]),
+            listed: sides.map(|side| vec![false; side.symbols.len()]),
             taken: taken.into_iter().map(<[u8]>::to_vec).collect(),
-            sides,
-            given: BTreeMap::new(),
+            old,
+            new,
+            given: Vec::new(),
             scratch: Vec::new(),
         }
     }
@@ -741,7 +849,7 @@ impl<'s> Namer<'s> {
             scopes,
             members,
             ..
-        } = &self.sides[side];
+        } = [&self.old, &self.new][side];
         let Range { start, end } = scopes[scope as usize].members;
         let members = &members[start as usize..end as usize];
         let mut out = Vec::with_capacity(members.len());
@@ -761,21 +869,24 @@ impl<'s> Namer<'s> {
                 kind: sym.kind as u8,
                 fingerprint: (sym.kind as u64) << 32 | count_bucket(sym.use_count_estimate),
                 profile,
-                name_hash: bun_wyhash::hash(sym.original_name.slice()),
+                name_hash: bun_wyhash::hash(sym.original_name),
             });
         }
         out
     }
 
     fn assign(&mut self, side: usize, symbol: usize, index: usize, depth: usize) {
-        let name = match self.given.get(&(index, depth)) {
+        let name = match self.given.get(depth).and_then(|names| names.get(index)) {
             Some(&name) => name,
             None => self.new_name(index, depth),
         };
-        self.sides[side].symbols[symbol].original_name = name;
+        match side {
+            0 => self.old.symbols[symbol].original_name = name,
+            _ => self.new.symbols[symbol].original_name = name,
+        }
     }
 
-    fn new_name(&mut self, index: usize, depth: usize) -> bun_ast::StoreStr {
+    fn new_name(&mut self, index: usize, depth: usize) -> &'r [u8] {
         const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
         let out = &mut self.scratch;
         out.clear();
@@ -797,8 +908,11 @@ impl<'s> Namer<'s> {
         {
             out.push(b'_');
         }
-        let name = bun_ast::StoreStr::new(self.names.alloc_slice_copy(out));
-        self.given.insert((index, depth), name);
+        let name = &*self.names.alloc_slice_copy(out);
+        if self.given.len() <= depth {
+            self.given.resize(depth + 1, Vec::new());
+        }
+        self.given[depth].push(name);
         name
     }
 
@@ -833,8 +947,8 @@ impl<'s> Namer<'s> {
         // Scopes that declare nothing (arg lists, plain blocks) do not use up a depth digit.
         let child_depth = depth + usize::from(index > 0);
         for (o, n) in pair_scopes(
-            children(&self.sides[0].scopes, old),
-            children(&self.sides[1].scopes, new),
+            children(&self.old.scopes, old),
+            children(&self.new.scopes, new),
         ) {
             self.plan(o, n, child_depth);
         }
@@ -876,7 +990,7 @@ fn flatten(root: &bun_ast::Scope) -> (Vec<FlatScope>, Vec<u32>, u32) {
             scopes: 1,
             weight: scope.members.len() as u32,
         });
-        stack.extend(scope.children.iter().rev().map(|c| (&**c, at, level + 1)));
+        stack.extend(scope.children().rev().map(|c| (c, at, level + 1)));
     }
     for at in (1..out.len()).rev() {
         let (scopes, weight) = (out[at].scopes, out[at].weight);
@@ -1138,7 +1252,7 @@ fn normalize_json(path: &[u8], bytes: &[u8]) -> Option<Normalized> {
     let _store = StoreScope::enter();
     let arena = Arena::new();
     let source = bun_ast::Source::init_path_string(path, bytes);
-    let expr = bun_parsers::json::parse_utf8(&source, &mut bun_ast::Log::init(), &arena).ok()?;
+    let expr = bun_parsers::json::parse_utf8(&source, &bun_ast::Log::init(), &arena).ok()?;
     let mut writer = bun_js_printer::BufferWriter::init();
     writer.append_newline = true;
     let mut printer = bun_js_printer::BufferPrinter::init(writer);

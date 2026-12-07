@@ -443,7 +443,7 @@ impl<'a> YarnLock<'a> {
 fn append_package_json(
     this: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     workspace_path: Option<SemverString>,
 ) -> Result<LockfilePackage, Error> {
     let mut path = Path::from_top_level_dir();
@@ -461,7 +461,11 @@ fn append_package_json(
             log.add_error_fmt(
                 None,
                 loc,
-                format_args!("{} reading \"{}\"", err.name(), path),
+                format_args!(
+                    "Could not read \"{}\": {}",
+                    path,
+                    bun_core::coreutils_error_map::Described(err.name()),
+                ),
             );
             return Err(err);
         }
@@ -586,7 +590,7 @@ fn bind_importer_dependencies(
 pub(crate) fn migrate_yarn_lockfile(
     this: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     data: &[u8],
 ) -> Result<LoadResult, Error> {
     // Yarn reads a file as v1 only when the marker is in the comment lines at its top.
@@ -871,7 +875,7 @@ pub(crate) fn migrate_yarn_lockfile(
                     Some(name_hash),
                     sliced_string.slice,
                     &sliced_string,
-                    Some(&mut *log),
+                    Some(log),
                     None,
                 )
                 .unwrap_or_default();

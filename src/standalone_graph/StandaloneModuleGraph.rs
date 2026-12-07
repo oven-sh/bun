@@ -43,7 +43,7 @@ bun_core::declare_scope!(StandaloneModuleGraph, hidden);
 
 // `bun_webcore::Blob` lives in a higher tier and `cached_blob` is only ever
 // set from `bun_runtime`, so it is modeled as an opaque erased pointer here.
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque stand-in for `bun_webcore::Blob`. Only stored as `NonNull<Blob>`.
     pub struct Blob;
 }
@@ -123,6 +123,23 @@ impl StandaloneModuleGraph {
     }
 }
 
+pub fn apply_standalone_runtime_flags(
+    b: &mut bun_bundler::Transpiler,
+    graph: &StandaloneModuleGraph,
+) {
+    use bun_options_types::schema::api::DotEnvBehavior;
+    let disable_env = graph.flags.contains(Flags::DISABLE_DEFAULT_ENV_FILES);
+    b.options.env.disable_default_env_files = disable_env;
+    b.options.env.behavior = if disable_env {
+        DotEnvBehavior::disable
+    } else {
+        DotEnvBehavior::LoadAllWithoutInlining
+    };
+
+    b.resolver.opts.load_tsconfig_json = !graph.flags.contains(Flags::DISABLE_AUTOLOAD_TSCONFIG);
+    b.resolver.opts.load_package_json = !graph.flags.contains(Flags::DISABLE_AUTOLOAD_PACKAGE_JSON);
+}
+
 // A runtime `suffix: &[u8]` parameter cannot be
 // const-concatenated. All callers pass either `""` or `"root/"`, so the runtime
 // variant special-cases those two literals (`unreachable!` guards anything new).
@@ -150,7 +167,7 @@ impl StandaloneModuleGraph {
         if !is_bun_standalone_file_path(name) {
             return None;
         }
-        self.find_assume_standalone_path(name)
+        self.find_file_assume_standalone_path(name)
     }
 
     pub(crate) fn lookup_file(&self, name: &[u8]) -> Option<&File> {
@@ -388,7 +405,7 @@ impl StandaloneModuleGraph {
         out
     }
 
-    fn find_assume_standalone_path(&self, name: &[u8]) -> Option<&File> {
+    fn find_file_assume_standalone_path(&self, name: &[u8]) -> Option<&File> {
         #[cfg(windows)]
         let mut buf = path::Path::new();
         #[cfg(windows)]
@@ -446,52 +463,48 @@ unsafe impl Send for StandaloneModuleGraph {}
 // SAFETY: see `Send` impl.
 unsafe impl Sync for StandaloneModuleGraph {}
 
-/// Resolver-facing trait object impl. The resolver and VM hold the graph as
-/// `&'static dyn bun_resolver::StandaloneModuleGraph` so they stay below
-/// `bun_standalone_graph` in the dep graph; this is the sole implementor.
-impl bun_resolver::StandaloneModuleGraph for StandaloneModuleGraph {
-    fn has_module_info(&self, name: &[u8]) -> bool {
+/// A module of the executable together with its ahead-of-time bytecode.
+pub struct BytecodeModule {
+    pub source: BunString,
+    /// The path the bytecode is keyed on.
+    pub origin_path: &'static [u8],
+    pub is_esm: bool,
+    /// The payload the module's cache entry is in, and where in it.
+    pub bytecode: *mut [u8],
+    pub bytecode_entry_offset: u32,
+}
+
+impl StandaloneModuleGraph {
+    /// Whether the file at `name` is an ES module whose record needs no parsing: it has a `module_info` body or is in the pre-resolved graph.
+    pub fn has_module_info(&self, name: &[u8]) -> bool {
         self.find_ref(name)
             .is_some_and(|file| !file.module_info.is_empty() || file.prelinked_index != u32::MAX)
     }
-    fn prelinked_module_graph(&self) -> (&'static [u8], &'static [u8]) {
+    /// The pre-resolved ES module graph and the slot table its names index; both empty when the executable has no graph.
+    pub fn prelinked_module_graph(&self) -> (&'static [u8], &'static [u8]) {
         (self.prelinked_module_graph, self.module_info_string_table)
     }
-    fn prelinked_module_index(&self, name: &[u8]) -> u32 {
+    /// The graph module index of the embedded file at `name`, or `u32::MAX`.
+    pub fn prelinked_module_index(&self, name: &[u8]) -> u32 {
         if self.prelinked_module_graph.is_empty() {
             return u32::MAX;
         }
         self.find_ref(name)
             .map_or(u32::MAX, |file| file.prelinked_index)
     }
-    fn prelinked_module_name(&self, index: u32) -> Option<&'static [u8]> {
+    /// The canonical embedded name (module key) of graph module `index`.
+    pub fn prelinked_module_name(&self, index: u32) -> Option<&'static [u8]> {
         let &file = self.prelinked_module_files.get(index as usize)?;
         self.files.values().get(file as usize).map(|file| file.name)
     }
-    fn find_assume_standalone_path(&self, name: &[u8]) -> Option<&'static [u8]> {
-        let file = self.lookup_file(name)?;
-        (!self.has_no_file_contents(file)).then_some(file.name)
-    }
-
-    fn base_public_path_with_default_suffix(&self) -> &'static [u8] {
-        BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX.as_bytes()
-    }
-
-    fn compile_exec_argv(&self) -> &[u8] {
-        self.compile_exec_argv
-    }
-    fn builtin_module_bytecode(&self, id: u32) -> Option<(*mut [u8], u32)> {
-        StandaloneModuleGraph::builtin_module_bytecode(self, id)
-    }
-    fn for_each_builtin_bytecode(&self, each: &mut dyn FnMut(u32, *mut [u8], u32)) {
+    /// Every internal module that has bytecode: `(id, payload, entry offset)`.
+    pub fn for_each_builtin_bytecode(&self, each: &mut dyn FnMut(u32, *mut [u8], u32)) {
         for &(id, bytes, entry_offset) in &self.builtin_bytecode {
             each(id, bytes, entry_offset);
         }
     }
-    fn bytecode_string_table(&self) -> &'static [u8] {
-        self.bytecode_string_table
-    }
-    fn module_graph_load_bytes(&self) -> usize {
+    /// Bytes the VM reads to load the module graph: bytecode (or source), module records and the string table, not source maps or assets.
+    pub fn module_graph_load_bytes(&self) -> usize {
         let modules: usize = self
             .files
             .values()
@@ -519,7 +532,8 @@ impl bun_resolver::StandaloneModuleGraph for StandaloneModuleGraph {
             .sum();
         modules + linked_payload + builtins + self.bytecode_string_table.len()
     }
-    fn for_each_path(&self, each: &mut dyn FnMut(&'static [u8])) {
+    /// The path of every file, and the path every module's bytecode is keyed on.
+    pub fn for_each_path(&self, each: &mut dyn FnMut(&'static [u8])) {
         for file in self.files.values() {
             each(file.name);
             if !file.bytecode_origin_path.is_empty() {
@@ -527,14 +541,15 @@ impl bun_resolver::StandaloneModuleGraph for StandaloneModuleGraph {
             }
         }
     }
-    fn for_each_bytecode_module(&self, each: &mut dyn FnMut(bun_resolver::BytecodeModule)) {
+    /// Every module that has bytecode (`BUN_BYTECODE_ORDER_OUT`, `BUN_BYTECODE_DIGEST_OUT`).
+    pub fn for_each_bytecode_module(&self, each: &mut dyn FnMut(BytecodeModule)) {
         for file in self
             .files
             .values()
             .iter()
             .filter(|f| !f.bytecode.is_empty())
         {
-            each(bun_resolver::BytecodeModule {
+            each(BytecodeModule {
                 source: file.to_wtf_string(),
                 origin_path: file.bytecode_origin_path,
                 is_esm: file.module_format != ModuleFormat::Cjs,
@@ -543,12 +558,19 @@ impl bun_resolver::StandaloneModuleGraph for StandaloneModuleGraph {
             });
         }
     }
-    fn linked_bytecode_payload(
-        &self,
-    ) -> Option<(*const [u8], [u32; LINKED_BYTECODE_REGION_COUNT])> {
-        self.linked_bytecode_payload
-            .map(|(payload, region_ends)| (payload.cast_const(), region_ends))
+}
+
+/// This crate depends on `bun_resolver`, so the resolver stores the graph as a `&'static` trait object.
+impl bun_resolver::StandaloneModuleGraph for StandaloneModuleGraph {
+    fn find_assume_standalone_path(&self, name: &[u8]) -> Option<&'static [u8]> {
+        let file = self.lookup_file(name)?;
+        (!self.has_no_file_contents(file)).then_some(file.name)
     }
+
+    fn base_public_path_with_default_suffix(&self) -> &'static [u8] {
+        BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX.as_bytes()
+    }
+
     fn compiled_program(&self) -> Option<&CompiledProgram> {
         self.compiled_program.as_ref()
     }
@@ -638,9 +660,9 @@ mod macho {
 
     unsafe extern "C" {
         /// `<mach-o/getsect.h>`: the named segment's load command in the main executable.
-        fn getsegbyname(
-            segname: *const core::ffi::c_char,
-        ) -> *const bun_sys::macho::segment_command_64;
+        safe fn getsegbyname(
+            segname: bun_core::CStrRef<'_>,
+        ) -> Option<&'static bun_sys::macho::segment_command_64>;
         /// `<mach-o/dyld.h>`: the path dyld loaded image `image_index` from.
         fn _dyld_get_image_name(image_index: u32) -> *const core::ffi::c_char;
     }
@@ -650,14 +672,9 @@ mod macho {
     /// (`MADV_WILLNEED` blocks on Darwin until the pages are in, so it is no use
     /// for overlapping I/O with startup.)
     pub(super) fn read_ahead(lo: usize, hi: usize) {
-        // SAFETY: NUL-terminated segment name; returns null or a pointer into the
-        // main image's load commands, which live as long as the process.
-        let segment = unsafe { getsegbyname(c"__BUN".as_ptr()) };
-        if segment.is_null() {
+        let Some(segment) = getsegbyname(c"__BUN".into()) else {
             return;
-        }
-        // SAFETY: non-null per the check above.
-        let segment = unsafe { &*segment };
+        };
         let slide = bun_sys::c::_dyld_get_image_vmaddr_slide(0) as usize;
         let segment_start = (segment.vmaddr as usize).wrapping_add(slide);
         let segment_end = segment_start.saturating_add(segment.filesize as usize);
@@ -996,7 +1013,6 @@ impl File {
     pub fn stat(&self) -> Stat {
         let mut result: Stat = bun_core::ffi::zeroed();
         result.st_size = self.utf8_contents().len() as _;
-        // `Stat` is `libc::stat` (POSIX) / `uv_stat_t` (Windows, `st_mode: u64`).
         result.st_mode = (libc::S_IFREG | 0o644) as _;
         result
     }
@@ -2332,7 +2348,7 @@ impl CompileResult {
 }
 
 /// The temp copy of the executable that `inject` wrote the module graph into:
-/// the open file plus the absolute path it was created at, which the caller
+/// the open file plus where it was created, which the caller
 /// renames into place (an fd cannot be mapped back to a path on every
 /// filesystem).
 pub(crate) struct Injected {
@@ -2347,14 +2363,15 @@ struct UnfinishedCopy<'a> {
 }
 
 impl Injected {
-    /// `copy` was opened relative to `cwd` (or by an absolute name); pin the name in
-    /// `temp_path` so a later `chdir` cannot retarget the rename/unlink.
+    /// Pins a name that is relative to `cwd`, so a later `chdir` cannot retarget the rename/unlink.
     fn new(copy: UnfinishedCopy<'_>, cwd: &[u8]) -> Option<Injected> {
-        let temp_path = path::Path::resolve(&[cwd, &copy.name]).check_len().ok()?;
+        let dir = copy.name.dir();
+        let base = if dir == Fd::cwd() { cwd } else { b"" };
+        let temp_path = path::Path::resolve(&[base, &copy.name]).check_len().ok()?;
         copy.name.keep();
         Some(Injected {
             file: copy.file,
-            temp_path: UnlinkOnDrop::new(Fd::cwd(), temp_path),
+            temp_path: UnlinkOnDrop::new(dir, temp_path),
         })
     }
 }
@@ -2369,7 +2386,7 @@ pub(crate) fn inject(
     self_exe: &ZStr,
     inject_options: &InjectOptions,
     target: &CompileTarget,
-    output_directory: &[u8],
+    output_directory: Fd,
     additions: &mut InjectionAdditions<'_>,
 ) -> Option<Injected> {
     additions.name_executable(payload);
@@ -2411,11 +2428,11 @@ pub(crate) fn inject(
     };
     // An executable with compiled code can be large: beside the output file, so the rename at the end stays in one directory of one file system.
     #[cfg(not(windows))]
-    {
-        if additions.has_code {
-            zname = zname_owned.insert(path::Path::from_parts(&[output_directory, zname]));
-        }
-    }
+    let mut dir = if additions.has_code {
+        output_directory
+    } else {
+        Fd::cwd()
+    };
     #[cfg(windows)]
     let _ = output_directory;
 
@@ -2430,7 +2447,7 @@ pub(crate) fn inject(
             if let Err(err) = w::CopyFileW(&exe, out, false) {
                 bun_core::pretty_errorln!(
                     "<r><red>error<r><d>:<r> failed to copy bun executable into temporary file: {}",
-                    err.to_system_errno()
+                    err.to_e()
                 );
                 return None;
             }
@@ -2462,10 +2479,10 @@ pub(crate) fn inject(
         {
             // if we're on a mac, use clonefile() if we can
             // failure is okay, clonefile is just a fast path.
-            if let bun_sys::Result::Ok(()) = Syscall::clonefile(self_exe, zname) {
-                let name = UnlinkOnDrop::new(Fd::cwd(), zname);
+            if let bun_sys::Result::Ok(()) = Syscall::clonefileat(Fd::cwd(), self_exe, dir, zname) {
+                let name = UnlinkOnDrop::new(dir, zname);
                 let flags = bun_sys::O::RDWR | bun_sys::O::CLOEXEC;
-                if let Ok(file) = ExecutableFile::openat(Fd::cwd(), &name, flags, 0) {
+                if let Ok(file) = ExecutableFile::openat(dir, &name, flags, 0) {
                     break 'brk (file.fd(), UnfinishedCopy { file, name });
                 }
             }
@@ -2478,7 +2495,7 @@ pub(crate) fn inject(
             let mut tried_changing_abs_dir = false;
             for retry in 0..3 {
                 match ExecutableFile::openat(
-                    Fd::cwd(),
+                    dir,
                     zname,
                     bun_sys::O::CLOEXEC | bun_sys::O::RDWR | bun_sys::O::CREAT | bun_sys::O::EXCL,
                     // Not 0: WSL2 DrvFS re-checks the mode on ftruncate() (#40111).
@@ -2505,9 +2522,10 @@ pub(crate) fn inject(
                                 {
                                     let in_tmpdir = path::Path::from_parts(&[
                                         bun_bundler::bun_fs::RealFS::tmpdir_path(),
-                                        path::basename(zname),
+                                        zname,
                                     ]);
                                     zname = zname_owned.insert(in_tmpdir);
+                                    dir = Fd::cwd();
                                     continue;
                                 }
                             }
@@ -2530,7 +2548,7 @@ pub(crate) fn inject(
             unreachable!()
         };
         #[cfg(not(windows))]
-        let name = UnlinkOnDrop::new(Fd::cwd(), zname);
+        let name = UnlinkOnDrop::new(dir, zname);
         #[cfg(not(windows))]
         let (fd, copy) = (file.fd(), UnfinishedCopy { file, name });
         #[cfg(not(windows))]
@@ -3177,8 +3195,6 @@ pub fn to_executable(
     runtime_options: RuntimeOptions,
     additions: &mut ExecutableAdditions<'_, '_>,
 ) -> crate::Result<CompileResult> {
-    #[cfg(windows)]
-    let _ = root_dir;
     let image_place = place_of_image(target, additions.compiled_program.as_deref());
     let GraphBytes { mut bytes, image } = match to_bytes(
         target,
@@ -3212,19 +3228,6 @@ pub fn to_executable(
         Err(e) => return Ok(CompileResult::Err(e)),
     };
 
-    #[cfg(windows)]
-    let output_directory: &[u8] = b".";
-    #[cfg(not(windows))]
-    let mut output_directory_buf = bun_paths::path_buffer_pool::get();
-    #[cfg(not(windows))]
-    let output_directory: &[u8] = if additions.compiled_program.is_some() {
-        match bun_sys::get_fd_path(root_dir, &mut output_directory_buf) {
-            Ok(directory) => directory,
-            Err(_) => b".",
-        }
-    } else {
-        b"."
-    };
     let mut injection = additions.for_injection(image);
     let image_outside_graph = match image_place {
         ImagePlace::InGraph => None,
@@ -3239,7 +3242,7 @@ pub fn to_executable(
         &self_exe,
         windows_options,
         target,
-        output_directory,
+        root_dir,
         &mut injection,
     ) else {
         // inject() has already printed the specific error.
@@ -3291,7 +3294,7 @@ pub fn to_executable(
                 | windows::MOVEFILE_REPLACE_EXISTING
                 | windows::MOVEFILE_WRITE_THROUGH,
         ) {
-            let err = err.to_system_errno();
+            let err = err.to_e();
             if err == bun_sys::SystemErrno::EISDIR {
                 return Ok(CompileResult::fail_fmt(format_args!(
                     "{} is a directory. Please choose a different --outfile or delete the directory",
@@ -3338,8 +3341,9 @@ pub fn to_executable(
         let temp_posix: &ZStr = &injected.temp_path;
         let outfile_posix = path::Path::from(bun_paths::basename(outfile));
 
+        let temp_dir = injected.temp_path.dir();
         if let Err(e) =
-            bun_sys::move_file_z_with_handle(fd, Fd::cwd(), temp_posix, root_dir, &outfile_posix)
+            bun_sys::move_file_z_with_handle(fd, temp_dir, temp_posix, root_dir, &outfile_posix)
         {
             if e.get_errno() == bun_errno::SystemErrno::EISDIR {
                 return Ok(CompileResult::fail_fmt(format_args!(
@@ -3711,13 +3715,13 @@ pub(crate) fn serialize_json_source_map_for_standalone(
     use bun_ast::ExprData as AstData;
 
     let json_src = bun_ast::Source::init_path_string("sourcemap.json", json_source);
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
 
     // the allocator given to the JS parser is not respected for all parts
     // of the parse, so we need to remember to reset the ast store
     let _reset_guard = bun_ast::StoreResetGuard::new();
 
-    let parsed = bun_parsers::json::ParsedJson::parse_json(&json_src, &mut log)
+    let parsed = bun_parsers::json::ParsedJson::parse_json(&json_src, &log)
         .map_err(|_| crate::Error::InvalidSourceMap)?;
     let json = parsed.root;
 

@@ -15,6 +15,8 @@ use core::ptr::{NonNull, addr_of_mut};
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::collections::HashMap;
 
+pub enum LinkedSignatures {}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Re-exports
 // ──────────────────────────────────────────────────────────────────────────
@@ -467,23 +469,22 @@ unsafe impl core::alloc::GlobalAlloc for Mimalloc {
 
 // ── out_of_memory ─────────────────────────────────────────────────────────
 // `bun_alloc` is T0 and cannot depend on `bun_crash_handler`, so the upward
-// call is routed through a link-time `extern "Rust"` symbol defined by
+// call is routed through a `declare_linked!` symbol defined by
 // `bun_crash_handler`. Resolved at link time → the target lives in read-only
 // `.text`, so memory corruption cannot redirect it (the previous `AtomicPtr`
 // slot was writable). Under `cfg(test)` (this crate's standalone test binary
 // does not link `bun_crash_handler`) the fallback is a direct abort.
+
+#[cfg(not(test))]
+bun_dispatch::declare_linked! {
+    fn __bun_crash_handler_out_of_memory() -> !;
+}
 
 #[cold]
 #[inline(never)]
 pub fn out_of_memory() -> ! {
     #[cfg(not(test))]
     {
-        unsafe extern "Rust" {
-            // Defined `#[no_mangle] extern "Rust"` in `bun_crash_handler` and
-            // linked into every binary that depends on this crate; no args, no
-            // preconditions — `safe fn` discharges the link-time proof here.
-            safe fn __bun_crash_handler_out_of_memory() -> !;
-        }
         __bun_crash_handler_out_of_memory()
     }
     #[cfg(test)]
@@ -634,8 +635,7 @@ impl WTFStringImplStruct {
     /// Inline port of `WTF::StringImpl::deref()` (StringImpl.h:1193).
     ///
     /// Hot path is a single `lock xadd`; only the last-ref branch crosses FFI
-    /// to `StringImpl::destroy`. `Relaxed` matches WebKit's
-    /// `m_refCount.fetch_sub(s_refCountIncrement, std::memory_order_relaxed)`.
+    /// to `StringImpl::destroy`. `Release` matches WebKit's `fetch_sub(s_refCountIncrement, std::memory_order_release)`, which `setMutableFlags()` and `destroy()` acquire.
     #[inline]
     pub fn deref(&self) {
         if self.is_static() {
@@ -643,7 +643,7 @@ impl WTFStringImplStruct {
         }
         let old = self
             .m_ref_count
-            .fetch_sub(Self::S_REF_COUNT_INCREMENT, Ordering::Relaxed);
+            .fetch_sub(Self::S_REF_COUNT_INCREMENT, Ordering::Release);
         debug_assert!(old > 0); // hasAtLeastOneRef
         if old != Self::S_REF_COUNT_INCREMENT {
             return;

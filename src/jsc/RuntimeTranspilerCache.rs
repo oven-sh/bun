@@ -89,7 +89,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 52: Every directive is printed: a `"use strict"` in a function body too, and the
 /// prologue of the file first.
 /// Version 53: The name of a Node.js builtin in `import()` is printed as it is written.
-const EXPECTED_VERSION: u32 = 53;
+/// Version 54: `return new Error()` keeps its `new`, and `const x = f(); return x` its variable.
+const EXPECTED_VERSION: u32 = 54;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a
@@ -363,7 +364,7 @@ impl Entry {
             debug_assert!(file_len == vecs.iter().map(sys::IoVec::size).sum());
 
             let end_position = i64::try_from(file_len).expect("int cast");
-            let _ = sys::preallocate_file(tmpfile.file.fd().cast(), 0, end_position);
+            let _ = sys::preallocate_file(tmpfile.file.fd().native(), 0, end_position);
             while position < end_position {
                 let written = sys::pwritev(tmpfile.file.fd(), vecs, position)?;
                 if written == 0 {
@@ -654,12 +655,8 @@ impl RuntimeTranspilerCache {
         input_stat_size: u64,
     ) -> crate::CrateResult<Entry> {
         let mut metadata_bytes_buf = [0u8; Metadata::SIZE];
-        // NONBLOCK: a FIFO must not block the open. On Windows it would make the handle overlapped.
-        #[cfg(unix)]
-        let open_flags = sys::O::RDONLY | sys::O::NONBLOCK;
-        #[cfg(not(unix))]
-        let open_flags = sys::O::RDONLY;
-        let cache_fd = sys::open(cache_file_path, open_flags, 0)?;
+        // NONBLOCK: a FIFO must not block the open.
+        let cache_fd = sys::open(cache_file_path, sys::O::RDONLY | sys::O::NONBLOCK, 0)?;
         let file = sys::File::from_fd(cache_fd);
         // On any error, delete the cache file.
         let cache_file = sys::UnlinkOnDrop::new(Fd::cwd(), cache_file_path);
@@ -671,10 +668,6 @@ impl RuntimeTranspilerCache {
         let stat_size = u64::try_from(stat.st_size).map_err(|_| crate::CrateError::MissingData)?;
 
         let metadata_bytes = file.pread_all(&mut metadata_bytes_buf, 0)?;
-        #[cfg(windows)]
-        {
-            file.seek_to(0)?;
-        }
         let mut reader = bun_io::FixedBufferStream::new(&metadata_bytes_buf[0..metadata_bytes]);
 
         let mut entry = Entry::default();
@@ -717,7 +710,7 @@ impl RuntimeTranspilerCache {
 
         let cache_dir = if let Some(dirname) = cache_file_path.dirname() {
             let dir = sys::Dir::cwd().make_open_path(dirname, sys::OpenDirOptions::default())?;
-            Some(sys::File::from_fd(dir.into_raw()).make_lib_uv_owned()?)
+            Some(sys::File::from_fd(dir.into_raw()))
         } else {
             None
         };

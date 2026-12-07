@@ -22,8 +22,6 @@ use bun_core::strings;
 use bun_core::{self, Global, Output, ZBox, env_var, fmt as bun_fmt};
 #[cfg(not(windows))]
 use bun_core::{ZStr, getenv_z};
-#[cfg(windows)]
-use bun_jsc::EventLoopHandle;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_ptr::Interned;
 #[cfg(not(windows))]
@@ -120,7 +118,7 @@ pub(crate) fn filter<'a>(
     // log, and we want the runtime transpiler left untouched for actually
     // executing tests afterward.
     let arena: &'static Arena = crate::cli::cli_arena();
-    let log: &'static mut bun_ast::Log = arena.alloc(bun_ast::Log::new());
+    let log: &'static bun_ast::Log = arena.alloc(bun_ast::Log::new());
 
     let mut scan_transpiler =
         match Transpiler::init(arena, log, ctx.args.clone(), Some(vm.transpiler.get().env)) {
@@ -545,15 +543,6 @@ fn run_git(git_path: &[u8], cwd: &[u8], args: &[&[u8]]) -> GitResult {
         stderr: spawn_sync::SyncStdio::Buffer,
         stdin: spawn_sync::SyncStdio::Ignore,
         envp: None,
-        // The test command has a JSC VM running; reuse its event loop on
-        // Windows rather than spinning up a MiniEventLoop.
-        #[cfg(windows)]
-        windows: spawn_sync::WindowsOptions {
-            // `init` takes the erased `*mut ()` event-loop pointer
-            // directly, so unwrap it here.
-            loop_: EventLoopHandle::init(VirtualMachine::get().event_loop_ptr()),
-            ..Default::default()
-        },
         ..Default::default()
     }) {
         Ok(p) => p,

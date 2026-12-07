@@ -13,9 +13,13 @@ import {
 import {
   bunEnv,
   bunExe,
+  canHideFdPaths,
+  dirWithoutFdPaths,
   expectRssDeltaBelow,
   isASAN,
+  isLinux,
   isWindows,
+  makeTreeSync,
   normalizeBunSnapshot,
   tempDir,
   tempDirWithFiles,
@@ -1620,6 +1624,30 @@ describe.skipIf(isASAN)("compiler runtime header directory under BUN_TMPDIR", ()
     );
     expect(stdout).toBe("3\n");
     expect(exitCode).toBe(0);
+  });
+
+  it.skipIf(!isLinux || !canHideFdPaths())("is found without paths of open files and after a chdir", async () => {
+    using place = dirWithoutFdPaths();
+    makeTreeSync(place.dir, {
+      ...files,
+      "tmp": {},
+      "fixture.js": /* js */ `
+        import { cc } from "bun:ffi";
+        const options = { source: import.meta.dir + "/add.c", symbols: { add: { args: ["int", "int"], returns: "int" } } };
+        console.log(cc(options).symbols.add(1, 2));
+        process.chdir("tmp");
+        console.log(cc(options).symbols.add(3, 4));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [...place.cmd, bunExe(), "fixture.js"],
+      env: { ...bunEnv, BUN_TMPDIR: "tmp" },
+      cwd: place.dir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "3\n7\n", stderr: "", exitCode: 0 });
   });
 
   it.skipIf(isWindows)("does not write compiler runtime headers through a symlinked entry", async () => {

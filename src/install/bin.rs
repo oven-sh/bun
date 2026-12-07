@@ -51,32 +51,6 @@ impl Default for Bin {
 }
 
 impl Bin {
-    pub(crate) fn count<B: StringBuilder>(
-        &self,
-        buf: &[u8],
-        extern_strings: &[ExternalString],
-        builder: &mut B,
-    ) -> u32 {
-        match self.tag {
-            Tag::File => builder.count(self.file().slice(buf)),
-            Tag::NamedFile => {
-                builder.count(self.named_file()[0].slice(buf));
-                builder.count(self.named_file()[1].slice(buf));
-            }
-            Tag::Dir => builder.count(self.dir().slice(buf)),
-            Tag::Map => {
-                let list = self.map().get(extern_strings);
-                for extern_string in list {
-                    builder.count(extern_string.slice(buf));
-                }
-                return list.len() as u32; // @truncate
-            }
-            _ => {}
-        }
-
-        0
-    }
-
     pub(crate) fn eql(
         l: &Bin,
         r: &Bin,
@@ -129,17 +103,12 @@ impl Bin {
         }
     }
 
-    /// Callers pass the precomputed offset of the writable tail within
-    /// `all_extern_strings` (a full-buffer view would alias the writable
-    /// tail, which is UB under Stacked Borrows) and we build the
-    /// `ExternalStringList` directly. Named `clone_with_buffers` to avoid
-    /// shadowing `Clone::clone`.
+    /// Named `clone_with_buffers` to avoid shadowing `Clone::clone`.
     pub(crate) fn clone_with_buffers<B: StringBuilder>(
         &self,
         buf: &[u8],
         prev_external_strings: &[ExternalString],
-        extern_strings_slice_off: u32,
-        extern_strings_slice: &mut [ExternalString],
+        extern_strings: &mut Vec<ExternalString>,
         builder: &mut B,
     ) -> Bin {
         match self.tag {
@@ -160,17 +129,14 @@ impl Bin {
                 Value::init_dir(builder.append_string(self.dir().slice(buf))),
             ),
             Tag::Map => {
-                for (i, extern_string) in self.map().get(prev_external_strings).iter().enumerate() {
-                    extern_strings_slice[i] =
-                        builder.append_external_string(extern_string.slice(buf));
-                }
+                let list = self.map().get(prev_external_strings);
+                let off = extern_strings.len() as u32;
+                extern_strings
+                    .extend((list.iter()).map(|s| builder.append_external_string(s.slice(buf))));
 
                 Bin::new(
                     Tag::Map,
-                    Value::init_map(ExternalStringList::new(
-                        extern_strings_slice_off,
-                        extern_strings_slice.len() as u32,
-                    )),
+                    Value::init_map(ExternalStringList::new(off, list.len() as u32)),
                 )
             }
         }
@@ -419,7 +385,7 @@ pub enum ToJsonStyle {
 }
 
 // The canonical
-// `bun_semver::StringBuilder` trait (count + append<T> + provided
+// `bun_semver::StringBuilder` trait (append<T> + provided
 // append_string/append_external_string wrappers). Re-exported so
 // `bin_real::StringBuilder` paths still resolve.
 pub use bun_semver::StringBuilder;

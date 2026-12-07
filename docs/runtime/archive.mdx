@@ -198,6 +198,8 @@ console.log(`Extracted ${count} entries`);
 
 `extract()` creates the target directory if it doesn't exist and replaces existing files. It returns the number of files, directories and symlinks that it extracted.
 
+A new target directory appears with everything in it, or not at all: Bun extracts to a temporary directory next to it, and renames that at the end. If that fails, for example because the target directory exists by then, Bun extracts to it directly. The temporary directory stays if the process ends before `extract()` does.
+
 Files, directories and symlinks get the modification times in the archive, the same that `files()` returns as `lastModified`. Those of a tarball are whole seconds. `extract()` does not reject when it cannot set a time, as on some network file systems. To leave everything with the current time, pass `mtime: false`. Build tools such as `make` compare these times, and take a file with an old time to be unchanged:
 
 ```ts
@@ -223,7 +225,7 @@ The rules below are the same for tarballs and zip archives, with or without a gl
 **What is already there**
 
 - Bun removes a file or symlink that is in the place of a file or symlink entry, and creates a new one. It does not write to the old file. A file entry does not replace a directory, or a symlink to one.
-- Of several files or symlinks with the same name, the last one wins.
+- Of several files or symlinks with the same name, the last one wins. That includes `a` and `A` where the file system takes one for the other.
 - A symlink entry does not replace a directory or an extracted file. If Bun extracts an entry through a symlink that is already there, it replaces no symlink either.
 - On Linux and macOS, Bun follows a relative symlink that stays inside the target directory. It doesn't write through one that leads out of it, or that has an absolute target.
 
@@ -237,7 +239,7 @@ The rules below are the same for tarballs and zip archives, with or without a gl
 
 - `extract()` rejects when it cannot create or write a file or a directory. The error has the `code` of the system call, or `"EXDEV"` for a symlink that is absolute or leads out of the target directory, and the `path` of the entry relative to the target directory.
 - A damaged tarball gives a `ReadError` without a `code`. `extract()` also rejects when the directories of a tarball, at 4 KiB each, add up to more than 64 MiB and more than 1,032 times its size. For a zip archive, see [Zip Archives](#zip-archives).
-- What Bun already wrote stays, except for a file that it could not finish.
+- What Bun already wrote to an existing directory stays, except for a file that it could not finish.
 
 On Windows, `extract()` does not check the junctions and symlinks that already exist in the target directory.
 
@@ -479,7 +481,7 @@ Both reject an archive that zip tools read in different ways. An entry has two h
 - The headers of an entry disagree on its type, its compression method, its size or, for a symlink, its target.
 - A file or a symlink has the path of another entry, unless both have the same name, byte for byte, and the same type. An empty file makes way for a directory.
 
-For what `extract()` makes of an entry, see [Extracting to Disk](#extracting-to-disk). If the file system makes one file of entries with different paths, such as `a` and `A`, Bun removes that file, and `extract()` rejects with `"EEXIST"`. In a tarball, the last one wins. An entry that has only the date and time of MS-DOS is taken to be in the local time zone.
+For what `extract()` makes of an entry, see [Extracting to Disk](#extracting-to-disk). An entry that has only the date and time of MS-DOS is taken to be in the local time zone.
 
 Errors about the archive itself have one of these codes:
 
@@ -510,7 +512,6 @@ Bun decrypts ZipCrypto and the AES encryption of WinZip (AE-1 and AE-2, with key
 
 - Bun encodes a string as UTF-8. For a password in another encoding, pass its bytes.
 - `extract()` tries the password on the first encrypted entries before it writes anything.
-- Bun checks the authentication code of an AES entry before it decrypts the entry.
 - ZipCrypto lets up to 1 in 128 wrong passwords pass its check. The `code` of the error is `ERR_ZIP_ENTRY_CORRUPT` then, and the file that the entry was to replace stays.
 - Bun reads entries that are not encrypted as usual. Neither method encrypts or authenticates paths, sizes or permissions.
 - If entries have different passwords, use one `Bun.Archive` and one glob for each password.

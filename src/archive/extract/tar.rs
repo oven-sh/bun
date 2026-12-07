@@ -7,8 +7,8 @@ use bun_sys::{E, FileKind, Mode, S, Stat, Tag};
 use bun_tar::{Dialect, MemoryDecoder};
 
 use super::{
-    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, destination_of, identity, is_excluded,
-    most_contents_of, path_for, selects, with_path,
+    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Way, destination_of, either_way,
+    identity, is_excluded, most_contents_of, path_for, selects, with_path,
 };
 use crate::input::Result;
 use crate::{Failure, ReadDataError, WriteStrategy, display_path, open_memory, read_data_into};
@@ -180,15 +180,25 @@ fn write(
 }
 
 /// Returns how many files, directories and symlinks there are now.
-#[optimize(size)]
 pub fn tarball(
     data: &[u8],
     root: &[u8],
     filter: Option<Filter<'_>>,
     restores_times: bool,
 ) -> Result<u32> {
+    either_way(&|way| extract(data, root, way, filter, restores_times))
+}
+
+#[optimize(size)]
+fn extract(
+    data: &[u8],
+    root: &[u8],
+    way: Way,
+    filter: Option<Filter<'_>>,
+    restores_times: bool,
+) -> Result<Option<u32>> {
     let mut reader = open_memory(data, Dialect::General)?;
-    let disk = Destination::make(root).map_err(Failure::Write)?;
+    let disk = Destination::make(root, way).map_err(Failure::Write)?;
     let was_empty = cfg!(windows) || disk.is_empty();
     let (mut directories, mut detours) = (Directories::new(data.len()), Detours::default());
     let (mut symlinks, mut extracted) = (DeferredSymlinks::default(), Vec::new());
@@ -268,5 +278,5 @@ pub fn tarball(
             disk.set_modified_of_directory(&path, modified);
         }
     }
-    Ok(count)
+    Ok(disk.publish().then_some(count))
 }

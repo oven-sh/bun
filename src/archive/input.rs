@@ -14,6 +14,10 @@ pub(crate) type Result<T> = core::result::Result<T, Failure>;
 
 pub type SharedBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
+pub(crate) fn share(bytes: &SharedBytes) -> SharedBytes {
+    Arc::clone(bytes)
+}
+
 #[derive(Clone)]
 pub enum Location {
     Path(FilePath),
@@ -235,6 +239,22 @@ pub enum Input {
 }
 
 impl Input {
+    /// For threads that are done before `self` drops.
+    pub(crate) fn lend(&self) -> Self {
+        match *self {
+            Self::Memory(ref bytes) => Self::Memory(share(bytes)),
+            Self::File {
+                ref file,
+                start,
+                size,
+            } => Self::File {
+                file: MaybeOwnedFile::Borrowed(file.fd()),
+                start,
+                size,
+            },
+        }
+    }
+
     pub(crate) fn parts(&self) -> u64 {
         self.view().size().div_ceil(PART_LEN as u64).max(1)
     }

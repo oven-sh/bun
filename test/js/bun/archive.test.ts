@@ -2834,7 +2834,7 @@ describe("Bun.Archive", () => {
     });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
     expect(stdout.trim()).toBe("rejected EFBIG big.bin");
-    expect(readdirSync(join(String(dir), "out"))).toEqual([]);
+    expect(readdirSync(String(dir)).sort()).toEqual(["big.tar.gz", "extract.mjs"]);
     expect(exitCode).toBe(0);
   });
 

@@ -4,8 +4,8 @@ mod destination;
 mod tar;
 
 pub(crate) use destination::{
-    DIRECTORY_LEN, DeferredSymlinks, Destination, Identity, MAX_DEPTH, identity, is_excluded,
-    most_contents_of, path_for, selects, with_path,
+    DIRECTORY_LEN, DeferredSymlinks, Destination, Identity, MAX_DEPTH, Way, either_way, identity,
+    is_excluded, most_contents_of, path_for, selects, with_path,
 };
 pub use destination::{Filter, Verdict, destination_of, folded, resolved};
 pub use tar::tarball;

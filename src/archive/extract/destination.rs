@@ -1,13 +1,12 @@
 //! The directory that an archive is extracted to.
 
-use core::sync::atomic::{AtomicBool, Ordering};
-
 use bun_alloc::AllocError;
 #[cfg(unix)]
 use bun_core::ZStr;
 use bun_core::strings::{self, NormalizationForm};
 #[cfg(unix)]
-use bun_paths::{MAX_PATH_BYTES, fs::FileSystem};
+use bun_paths::MAX_PATH_BYTES;
+use bun_paths::fs::FileSystem;
 use bun_paths::{OSPath, OSPathChar, Path};
 #[cfg(unix)]
 use bun_sys::beneath::{self, Symlinks};
@@ -228,42 +227,121 @@ fn time_of(ms: i64) -> TimeLike {
     }
 }
 
-/// With whether a file has taken the place of something, and the time at which all counts as accessed.
-pub(crate) struct Destination(Dir, AtomicBool, TimeLike);
+fn unused_name() -> Path {
+    let mut buffer = [0; 64];
+    let name = FileSystem::tmpname(b"tmp", &mut buffer, bun_core::fast_random());
+    Path::from(name.expect("it is shorter").as_bytes())
+}
+
+/// A directory that gets its name once all is in it. Deleted if it does not.
+struct Stage {
+    parent: Dir,
+    draft: Path,
+    name: Path,
+}
+
+impl Stage {
+    /// `None` if there is something at `root`, or a directory cannot be renamed there.
+    #[optimize(size)]
+    fn beside(root: &Path) -> Option<Self> {
+        let path = Path::from(bun_paths::without_trailing_sep(root));
+        let name = path.basename();
+        if matches!(name, b"" | b"." | b"..")
+            || (cfg!(windows) && legal_on_windows(name).ok()? != name)
+            || bun_sys::lstat(&path).err()?.get_errno() != E::ENOENT
+        {
+            return None;
+        }
+        // A share and `c:name` are not in the working directory.
+        let here = bun_paths::root(&path).is_empty().then_some(b".".as_slice());
+        let parent = Path::from(path.dirname().or(here)?);
+        let _ = Fd::cwd().make_path(&parent);
+        let mut stage = Self {
+            parent: Dir::open(&parent).ok()?,
+            draft: unused_name(),
+            name: Path::from(name),
+        };
+        bun_sys::mkdirat(&stage.parent, &stage.draft, 0o755).ok()?;
+        stage.rename_to(unused_name()).ok()?;
+        Some(stage)
+    }
+
+    fn rename_to(&mut self, name: Path) -> bun_sys::Result<()> {
+        bun_sys::renameat(&self.parent, &self.draft, &self.parent, &name)?;
+        self.draft = name;
+        Ok(())
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if self.draft.as_bytes() != self.name.as_bytes() {
+            let removed = bun_sys::rmdirat(&self.parent, &self.draft);
+            let _ = removed.or_else(|_| self.parent.delete_tree(&self.draft));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Way {
+    AtOnceIfNew,
+    InPlace,
+}
+
+/// `extract` returns `None` if it could not [`publish`](Destination::publish).
+pub(crate) fn either_way(
+    extract: &dyn Fn(Way) -> Result<Option<u32>, Failure>,
+) -> Result<u32, Failure> {
+    match extract(Way::AtOnceIfNew)? {
+        Some(count) => Ok(count),
+        None => extract(Way::InPlace).map(Option::unwrap_or_default),
+    }
+}
+
+/// With the time at which all counts as accessed.
+pub(crate) struct Destination(Dir, TimeLike, Option<Stage>);
 
 impl Destination {
-    pub(crate) fn make(root: &[u8]) -> bun_sys::Result<Self> {
+    #[optimize(size)]
+    pub(crate) fn make(root: &[u8], way: Way) -> bun_sys::Result<Self> {
+        let now = time_of(bun_core::time::milli_timestamp());
         let mut root = Path::from(root);
         root.add_current_drive();
+        if let Way::AtOnceIfNew = way
+            && let Some(stage) = Stage::beside(&root)
+            && let Ok(dir) = stage.parent.open_at(&stage.draft)
+        {
+            return Ok(Self(dir, now, Some(stage)));
+        }
         let made = Fd::cwd().make_path(&root);
         let opened = Dir::open(&root).map_err(|err| match err.get_errno() {
             E::ENOENT => made.err().unwrap_or(err),
             _ => err,
         });
-        let now = time_of(bun_core::time::milli_timestamp());
-        opened.map(|dir| Self(dir, AtomicBool::new(false), now))
+        opened.map(|dir| Self(dir, now, None))
+    }
+
+    /// Returns whether all is where it belongs. Otherwise, nothing is.
+    pub(crate) fn publish(self) -> bool {
+        let Self(dir, _, stage) = self;
+        drop(dir);
+        stage.is_none_or(|mut it| it.rename_to(Path::from(it.name.as_bytes())).is_ok())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         matches!(bun_sys::iterate_dir(self.0.fd()).next(), Ok(None))
     }
 
-    pub(crate) fn has_made_way(&self) -> bool {
-        self.1.load(Ordering::Relaxed)
-    }
-
     fn stat(&self, path: &[OSPathChar]) -> bun_sys::Result<Stat> {
         bun_sys::fstatat(&self.0, &Path::from(path))
     }
 
-    /// Not of what has hard links, which has been there before.
     pub(crate) fn has(&self, path: &OSPath) -> bool {
         bun_sys::lstatat(&self.0, &Path::from(path)).is_ok()
     }
 
     pub(crate) fn identity_of(&self, path: &OSPath) -> Option<Identity> {
-        let stat = bun_sys::lstatat(&self.0, &Path::from(path)).ok();
-        identity(&stat.filter(|it| it.st_nlink <= 1)?)
+        identity(&bun_sys::lstatat(&self.0, &Path::from(path)).ok()?)
     }
 
     /// If this fails, the file tries again, and gets to tell what is wrong.
@@ -276,7 +354,7 @@ impl Destination {
     /// After the last write. Not every file system takes every time, or any, and some say so with `EIO`.
     pub(crate) fn set_modified(&self, file: Fd, ms: Option<i64>) {
         if let Some(ms) = ms {
-            let _ = bun_sys::futimens(file, self.2, time_of(ms));
+            let _ = bun_sys::futimens(file, self.1, time_of(ms));
         }
     }
 
@@ -296,13 +374,10 @@ impl Destination {
             Ok(stat) if S::ISDIR(stat.st_mode as _) => {
                 Err(bun_sys::Error::from_code(E::EISDIR, Tag::open))
             }
-            _ => {
-                self.1.store(true, Ordering::Relaxed);
-                self.remove_file(path).or_else(|err| match err.get_errno() {
-                    E::ENOENT => Ok(()),
-                    _ => Err(err),
-                })
-            }
+            _ => self.remove_file(path).or_else(|err| match err.get_errno() {
+                E::ENOENT => Ok(()),
+                _ => Err(err),
+            }),
         }
     }
 
@@ -445,9 +520,7 @@ impl Destination {
     ) -> bun_sys::Result<()> {
         let real = beneath::real_path(self.0.fd(), bun_paths::dirname(path).unwrap_or(b"."))?;
         let parent = beneath::open_dir(self.0.fd(), &Path::from(&*real), Symlinks::Refuse)?;
-        let mut buffer = [0; 64];
-        let draft = FileSystem::tmpname(b"tmp", &mut buffer, bun_core::fast_random());
-        then(parent.fd(), &real, draft.expect("it is shorter"))
+        then(parent.fd(), &real, &unused_name())
     }
 
     /// What is there stays if that fails.
@@ -632,7 +705,7 @@ impl DeferredSymlinks {
                 _ => Err(err),
             });
             if let (Ok(()), &Some(ms)) = (&created, modified) {
-                let _ = beneath::lutimens(root, path.as_bytes(), destination.2, time_of(ms));
+                let _ = beneath::lutimens(root, path.as_bytes(), destination.1, time_of(ms));
             }
             count += u32::from(is_done(created, path)?);
         }

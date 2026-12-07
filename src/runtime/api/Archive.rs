@@ -1409,7 +1409,7 @@ impl Opened {
                 };
                 reading.with_options(|options| {
                     let to_ms = restores_times.then_some(&to_ms as _);
-                    zip::extract(self.input, path, filter, to_ms, options)
+                    zip::extract(&self.input, path, filter, to_ms, &options)
                 })
             }
         });
@@ -1546,13 +1546,13 @@ impl NewArchiveFile<'_> {
     fn create(&self) -> bun_sys::Result<File> {
         let path = self.path_to_open();
         creating_parents(&mut { self.mkdirp }, path, || {
-            self.create_at(Fd::cwd(), path, 0)
+            self.create_at(Fd::cwd(), path)
         })
     }
 
     #[optimize(size)]
-    fn create_at(&self, dir: Fd, path: &[u8], flags: i32) -> bun_sys::Result<File> {
-        let flags = flags | O::CREAT | O::WRONLY;
+    fn create_at(&self, dir: Fd, path: &[u8]) -> bun_sys::Result<File> {
+        let flags = O::CREAT | O::WRONLY;
         let Some(mode) = self.exact_mode.filter(|_| cfg!(unix)) else {
             return File::openat(dir, path, flags | O::TRUNC, self.mode());
         };
@@ -1676,16 +1676,7 @@ impl NewArchiveFile<'_> {
     #[optimize(size)]
     fn copy(&self, draft: &File, len: u64, dir: &Dir, name: &ZStr) -> Fallible<u64> {
         draft.seek_to(0).map_err(Failure::Write)?;
-        // It can have become something else in the meantime.
-        #[cfg(unix)]
-        const FLAGS: i32 = O::NONBLOCK | O::NOCTTY;
-        #[cfg(windows)]
-        const FLAGS: i32 = 0;
-        let file = (self.create_at(dir.fd(), name, FLAGS)).map_err(Failure::Write)?;
-        if cfg!(unix) && !file.stat().is_ok_and(|it| S::ISREG(it.st_mode as _)) {
-            let err = bun_sys::Error::from_code(E::EINVAL, bun_sys::Tag::write);
-            return Err(Failure::Write(err));
-        }
+        let file = (self.create_at(dir.fd(), name)).map_err(Failure::Write)?;
         let is_short = || cfg!(unix) && file.stat().is_ok_and(|it| it.st_size as u64 != len);
         match bun_sys::copy_file(draft.fd(), file.fd()) {
             // `copy_file_range()` can take what it cannot do for the end of the file.

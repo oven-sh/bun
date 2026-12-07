@@ -8,7 +8,7 @@ use bun_collections::DynamicBitSet;
 use bun_collections::index_sort::try_sort_slice_unstable_by as sort_by;
 use bun_core::{slice_as_bytes, strings};
 use bun_paths::{MAX_PATH_BYTES, OSPath, OSPathChar, Path};
-use bun_sys::{E, Mode, S, Stat, Tag};
+use bun_sys::{Mode, S, Stat};
 use bun_threading::{Guarded, Mutex};
 use bun_zip::{
     Archive, Checksum, Contents, Decode, Encryption, Entry, EntryKind, Modified, Problem, Progress,
@@ -18,10 +18,10 @@ use bun_zip::{
 use crate::Failure;
 use crate::crew::{Shift, Work, work_together};
 use crate::extract::{
-    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, MAX_DEPTH, destination_of,
-    identity, is_excluded, most_contents_of, path_for, selects, with_path,
+    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, MAX_DEPTH, Way, destination_of,
+    either_way, folded, identity, is_excluded, most_contents_of, path_for, selects, with_path,
 };
-use crate::input::{Input, Result, SharedBytes, View};
+use crate::input::{Input, Result, SharedBytes, View, share};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -87,7 +87,7 @@ struct Target {
     path: Range<usize>,
     perm: Option<Mode>,
     modified: Option<i64>,
-    /// The same for paths that differ in case at most, and in their order.
+    /// The same for paths that are [`folded`] to the same, and in their order.
     first_alike: usize,
     /// In `Extraction::lanes`, of which a directory has a few.
     lane: u8,
@@ -610,11 +610,8 @@ impl Extraction {
             reader.read(&input, buffer, PIECE_LEN)
         };
         let mut progress = read(reader, buffer)?;
-        // Only the CRC-32 tells for sure that it is the right password.
-        if let (Progress::More, Some(Encryption::Traditional { .. })) =
-            (progress, file.contents.encryption)
-            && self.disk.has(path)
-        {
+        // Only the end tells for sure that it is the right password.
+        if progress == Progress::More && file.contents.encryption.is_some() && self.disk.has(path) {
             while read(reader, buffer)? == Progress::More {}
             reader.start(file.contents, Checksum::Verify)?;
             progress = read(reader, buffer)?;
@@ -718,44 +715,17 @@ fn follow_symlinks(
     Ok(has_followed)
 }
 
-/// Sorted. Fails if the file system has made one file of entries with different paths, which it does not leave there.
+/// Sorted
 #[optimize(size)]
-fn identities(
-    files: &[Chosen],
-    paths: &[OSPathChar],
-    disk: &Destination,
-) -> Result<Vec<(Identity, usize)>> {
+fn identities(files: &[Chosen], paths: &[OSPathChar], disk: &Destination) -> Result<Vec<Identity>> {
     let (mut all, mut path) = (Vec::new(), OSPath::new());
     all.try_reserve_exact(files.len())?;
-    for (at, file) in files.iter().enumerate() {
+    for file in files {
         path.set(file.with.path_in(paths));
-        all.extend(disk.identity_of(&path).map(|identity| (identity, at)));
+        all.extend(disk.identity_of(&path));
     }
-    sort_by_key(&mut all, |&(identity, at)| (identity, files[at].index))?;
-    let mut first_failure: Option<&Chosen> = None;
-    for &[(identity, first), (next_identity, next)] in all.array_windows() {
-        let (first, next) = (files[first].with.path_in(paths), &files[next]);
-        if identity != next_identity || first == next.with.path_in(paths) {
-            continue;
-        }
-        // Somebody else can have replaced one, and the other can have got its number.
-        let mut is_still = |it| {
-            path.set(it);
-            disk.identity_of(&path) == Some(identity)
-        };
-        if is_still(first) && is_still(next.with.path_in(paths)) {
-            let _ = disk.remove_file(&path);
-            first_failure = first_failure
-                .filter(|it| it.index < next.index)
-                .or(Some(next));
-        }
-    }
-    let Some(file) = first_failure else {
-        return Ok(all);
-    };
-    path.set(file.with.path_in(paths));
-    let taken = bun_sys::Error::from_code(E::EEXIST, Tag::open);
-    Err(Failure::Write(with_path(&taken, &path)))
+    sort_by(&mut all, Ord::cmp)?;
+    Ok(all)
 }
 
 /// Those of `directories` that have one of `taken` in them, outer ones first.
@@ -844,14 +814,25 @@ fn decode_target(target: &[u8], encoding: Option<Decode<'_>>) -> Result<Vec<u8>>
 }
 
 /// Returns how many files, directories and symlinks there are now. With `to_ms`, they have the times of their entries.
-#[optimize(size)]
 pub fn extract(
-    input: Input,
+    input: &Input,
     root: &[u8],
     filter: Option<Filter<'_>>,
     to_ms: Option<&dyn Fn(Modified) -> i64>,
-    options: ReadOptions<'_>,
+    options: &ReadOptions<'_>,
 ) -> Result<u32> {
+    either_way(&|way| extract_once(input, root, way, filter, to_ms, options))
+}
+
+#[optimize(size)]
+fn extract_once(
+    input: &Input,
+    root: &[u8],
+    way: Way,
+    filter: Option<Filter<'_>>,
+    to_ms: Option<&dyn Fn(Modified) -> i64>,
+    options: &ReadOptions<'_>,
+) -> Result<Option<u32>> {
     let mut archive = Archive::open(&input.view())?;
     let mut paths: Vec<OSPathChar> = Vec::new();
     let mut pick = |entry: &Entry<'_>, destination: Vec<u8>| {
@@ -873,14 +854,14 @@ pub fn extract(
         paths.extend_from_slice(&path);
         Ok(Some(Target::new(start..paths.len(), perm)))
     };
-    let (mut chosen, mut others) = choose(&mut archive, input.view(), filter, &options, &mut pick)?;
+    let (mut chosen, mut others) = choose(&mut archive, input.view(), filter, options, &mut pick)?;
     if let Some(to_ms) = to_ms {
         for Chosen { index, with, .. } in &mut chosen {
             with.modified = archive.entry(*index).map(|it| to_ms(it.modified()));
         }
     }
 
-    let disk = Destination::make(root).map_err(Failure::Write)?;
+    let disk = Destination::make(root, way).map_err(Failure::Write)?;
     let has_links = chosen.iter().any(|it| it.kind == EntryKind::Symlink);
     let has_followed = cfg!(unix)
         && (has_links || filter.is_some())
@@ -914,10 +895,9 @@ pub fn extract(
             ));
         }
         let mut target = Cow::Borrowed(in_header.unwrap_or(&target));
-        let count_of = |slash| strings::count_char(&target, slash);
         if cfg!(unix)
             && entry.is_some_and(|it| it.header.lacks_encoding_of(&target))
-            && count_of(b'/') + count_of(b'\\') < MAX_DEPTH
+            && strings::count_char(&target, b'/') < MAX_DEPTH
         {
             let decoded = decode_target(&target, options.encoding)?;
             // A symlink whose own name is ASCII has no reason to be flagged.
@@ -971,14 +951,15 @@ pub fn extract(
             .wrapping_add(at / 16 % 3) as u8;
     }
     let spellings = gathered(files.iter().map(|file| {
-        bun_wyhash::hash_ascii_lowercase(0, slice_as_bytes(file.with.path_in(&paths)))
+        path.set(file.with.path_in(&paths));
+        hash(&folded(&Path::from(&path).into_portable()))
     }))?;
     for (file, first) in files.iter_mut().zip(first_of_each(&spellings)?) {
         file.with.first_alike = first;
     }
     sort_by_key(&mut files, |file| (file.with.first_alike, file.index))?;
 
-    let queue = Queue::new(input, options.password, files)?;
+    let queue = Queue::new(input.lend(), options.password.as_ref().map(share), files)?;
     let helpers = queue.helpers();
     let extraction = Extraction {
         queue,
@@ -989,12 +970,12 @@ pub fn extract(
     let Extraction {
         queue, paths, disk, ..
     } = work_together(extraction, helpers);
-    let extracted = match disk.has_made_way() || symlinks.may_replace(&disk) {
-        true => identities(&queue.files, &paths, &disk),
-        false => Ok(Vec::new()),
+    let files = queue.finish(&archive)?;
+    let extracted = match symlinks.may_replace(&disk) {
+        true => identities(&files, &paths, &disk)?,
+        false => Vec::new(),
     };
-    let extracted = queue.finish(&archive).and(extracted)?;
-    let is_extracted = |identity| (extracted.binary_search_by_key(&identity, |it| it.0)).is_ok();
+    let is_extracted = |identity| extracted.binary_search(&identity).is_ok();
     let is_kept = |stat: &Stat| match S::ISLNK(stat.st_mode as _) {
         true => has_followed,
         false => identity(stat).is_none_or(is_extracted),
@@ -1004,7 +985,7 @@ pub fn extract(
         path.set(directory.path_in(&paths));
         disk.set_modified_of_directory(&path, directory.modified);
     }
-    Ok(count as u32 + created)
+    Ok(disk.publish().then_some(count as u32 + created))
 }
 
 pub struct ReadFile {

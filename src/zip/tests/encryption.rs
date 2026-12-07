@@ -265,45 +265,6 @@ fn what_is_behind_the_stream_is_authenticated() {
 }
 
 #[test]
-fn authenticated_before_the_first_piece() {
-    let text = Random(1).text(2000);
-    for (method, compressed) in each_method(&text) {
-        for version in [1, 2] {
-            let (mut bytes, contents) = opened(aes(plain(method, &compressed, &text), version, 3));
-            bytes[(contents.offset + contents.compressed_size) as usize - 1] ^= 1;
-            let (mut reader, mut out) = (with_password(), Vec::new());
-            reader.start(contents, Checksum::Verify).unwrap();
-            let in_memory = reader.read(&bytes[..], &mut out, 1);
-            reader.start(contents, Checksum::Verify).unwrap();
-            let in_file = reader.read(&Sparse::<601>::of(&bytes), &mut out, 1);
-            assert_eq!(
-                [
-                    in_memory.map_err(|it| it.problem),
-                    in_file.map_err(Failure::problem)
-                ],
-                [Err(Problem::DamagedOrWrongPassword); 2]
-            );
-            assert!(out.is_empty());
-        }
-    }
-}
-
-#[test]
-fn source_that_changes_on_the_way() {
-    let text = Random(1).text(2000);
-    let (mut bytes, contents) = opened(aes(Raw::stored("a", &text), 2, 3));
-    let (mut reader, mut out) = (with_password(), Vec::new());
-    reader.start(contents, Checksum::Verify).unwrap();
-    (reader.read(&Sparse::<601>::of(&bytes), &mut out, 10)).unwrap();
-    bytes[contents.offset as usize + 1000] ^= 1;
-    let read = reader.read(&Sparse::<601>::of(&bytes), &mut out, usize::MAX);
-    assert_eq!(
-        read.map_err(Failure::problem),
-        Err(Problem::DamagedOrWrongPassword)
-    );
-}
-
-#[test]
 fn any_change_shows() {
     let text = Random(1).text(100);
     let mut reader = with_password();

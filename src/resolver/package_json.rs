@@ -18,6 +18,7 @@ use bun_sys::Fd;
 
 use crate as resolver;
 use crate::fs;
+use crate::result::{HasDebugLogs, Indented};
 use bun_parsers::json_parser;
 
 // ── bun_install types (MOVE_DOWN: bun_install_types) ──────────────────────
@@ -88,7 +89,7 @@ pub struct PackageJSON {
     /// The `PackageJSON` itself is the owner so the bytes free if it ever drops.
     /// (This owner field keeps that erased borrow, and the map values above, alive.)
     pub(crate) source_contents: Box<[u8]>,
-    pub(crate) json_tape: Option<Box<js_ast::E::JsonTape>>,
+    pub(crate) json_tape: Option<Box<js_ast::E::JsonTape<'static>>>,
     pub(crate) main_fields: MainFieldMap,
     pub module_type: ModuleType,
     pub version: Box<[u8]>,
@@ -284,7 +285,7 @@ impl SideEffects {
 impl PackageJSON {
     pub fn parse_macros_json(
         macros: js_ast::Expr,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         json_source: &bun_ast::Source,
     ) -> MacroMap {
         let mut macro_map = MacroMap::default();
@@ -374,11 +375,7 @@ impl PackageJSON {
         let include_scripts = include_scripts_ == IncludeScripts::IncludeScripts;
 
         let r_fs = fs::FileSystem::get();
-        // SAFETY: PORT (Stacked Borrows) — `r.log()` returns a RAW `*mut` (see
-        // the `Resolver::log()` note), and no other `&mut *r.log` retag occurs
-        // while this one is live in this function. Caller upholds the
-        // single-thread `Resolver` aliasing contract.
-        let r_log: &mut bun_ast::Log = unsafe { &mut *r.log() };
+        let r_log = r.log;
 
         let package_json_path_ =
             Path::resolve(&[r_fs.top_level_dir(), input_path, b"package.json"]);
@@ -403,7 +400,7 @@ impl PackageJSON {
         // (allocator dropped — global mimalloc)
 
         let entry_contents: Box<[u8]> =
-            match (r.caches.fs).read_file_and_close(package_json_path, dirname_fd) {
+            match crate::cache::Fs::read_file_and_close(package_json_path, dirname_fd) {
                 Ok(contents) => contents.into_boxed_slice(),
                 Err(err) => {
                     if err != crate::Error::Sys(bun_errno::SystemErrno::EISDIR) {
@@ -774,7 +771,7 @@ impl PackageJSON {
                                 &package_json.version,
                                 DependencyVersionTag::Npm,
                                 &sliced,
-                                Some(&mut *r_log),
+                                Some(r_log),
                             ) {
                                 if dependency_version.is_exact_npm() {
                                     if let Some(resolved) = pm.lockfile_resolve(
@@ -903,7 +900,7 @@ impl PackageJSON {
                                         name_hash,
                                         version_str,
                                         &sliced_str,
-                                        Some(&mut *r_log),
+                                        Some(r_log),
                                         !strings::contains(package_json_path, NODE_MODULES_NEEDLE),
                                     ) {
                                         let dependency = Dependency {
@@ -1049,7 +1046,7 @@ impl ExportsMap {
 
     pub(crate) fn parse(
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         json: js_ast::Expr,
     ) -> Option<ExportsMap> {
         let mut visitor = Visitor {
@@ -1070,7 +1067,7 @@ impl ExportsMap {
 
 pub(crate) struct Visitor<'a> {
     pub(crate) source: &'a bun_ast::Source<'a>,
-    pub(crate) log: &'a mut bun_ast::Log,
+    pub(crate) log: &'a bun_ast::Log,
     stack_check: StackCheck,
 }
 
@@ -1344,6 +1341,12 @@ pub(crate) struct ESModule<'a> {
     pub(crate) conditions: &'a ConditionsMap,
     /// `resolve_target` uses bigger stack frames than the JSON parser, so it can overflow on a target that parsed.
     pub(crate) stack_check: StackCheck,
+}
+
+impl HasDebugLogs for ESModule<'_> {
+    fn debug_logs(&mut self) -> Option<&mut resolver::DebugLogs> {
+        self.debug_logs.as_deref_mut()
+    }
 }
 
 #[derive(Clone)]
@@ -1873,28 +1876,17 @@ impl<'a> ESModule<'a> {
                         bstr::BStr::new(subpath),
                         bstr::BStr::new(str)
                     ));
-                    log.increase_indent();
                 }
-                // A scopeguard cannot hold the &mut across the recursive
-                // `&mut self` calls below; every return path in this arm invokes
-                // `dedent!()` manually instead (audited: every return in this arm dedents).
-                macro_rules! dedent {
-                    () => {
-                        if let Some(log) = self.debug_logs.as_deref_mut() {
-                            log.decrease_indent();
-                        }
-                    };
-                }
+                let mut this = Indented::new(self);
                 macro_rules! invalid_specifier_if_too_long {
                     ($len:expr) => {
                         if $len > MAX_PATH_BYTES {
-                            if let Some(log) = self.debug_logs.as_deref_mut() {
+                            if let Some(log) = this.debug_logs.as_deref_mut() {
                                 log.add_note_fmt(format_args!(
                                     "The path \"{}\" is invalid because it is too long",
                                     bstr::BStr::new(subpath)
                                 ));
                             }
-                            dedent!();
                             return Resolution {
                                 path: Box::<[u8]>::from(subpath),
                                 status: Status::InvalidModuleSpecifier,
@@ -1904,13 +1896,12 @@ impl<'a> ESModule<'a> {
                 }
 
                 if package_url.len() + str.len() + subpath.len() + 8 > MAX_PATH_BYTES {
-                    if let Some(log) = self.debug_logs.as_deref_mut() {
+                    if let Some(log) = this.debug_logs.as_deref_mut() {
                         log.add_note_fmt(format_args!(
                             "The target \"{}\" is invalid because the resolved path would be too long",
                             bstr::BStr::new(str)
                         ));
                     }
-                    dedent!();
                     return Resolution {
                         path: Box::<[u8]>::from(str),
                         status: Status::InvalidPackageTarget,
@@ -1921,13 +1912,12 @@ impl<'a> ESModule<'a> {
                 // does not end with "/", throw an Invalid Module Specifier error.
                 if !PATTERN {
                     if !subpath.is_empty() && !strings::ends_with_char(str, b'/') {
-                        if let Some(log) = self.debug_logs.as_deref_mut() {
+                        if let Some(log) = this.debug_logs.as_deref_mut() {
                             log.add_note_fmt(format_args!(
                                 "The target \"{}\" is invalid because it doesn't end with a \"/\"",
                                 bstr::BStr::new(str)
                             ));
                         }
-                        dedent!();
 
                         return Resolution {
                             path: Box::<[u8]>::from(str),
@@ -1944,14 +1934,13 @@ impl<'a> ESModule<'a> {
                 // segments into the target and escape the package directory.
                 if !subpath.is_empty() {
                     if let Some(invalid) = find_invalid_subpath_segment(subpath) {
-                        if let Some(log) = self.debug_logs.as_deref_mut() {
+                        if let Some(log) = this.debug_logs.as_deref_mut() {
                             log.add_note_fmt(format_args!(
                                 "The path \"{}\" is invalid because it contains an invalid segment \"{}\"",
                                 bstr::BStr::new(subpath),
                                 bstr::BStr::new(invalid)
                             ));
                         }
-                        dedent!();
                         return Resolution {
                             path: Box::<[u8]>::from(subpath),
                             status: Status::InvalidModuleSpecifier,
@@ -1961,7 +1950,7 @@ impl<'a> ESModule<'a> {
 
                 // If target does not start with "./", then...
                 if !strings::starts_with(str, b"./") {
-                    if let Some(log) = self.debug_logs.as_deref_mut() {
+                    if let Some(log) = this.debug_logs.as_deref_mut() {
                         log.add_note_fmt(format_args!(
                             "The target \"{}\" is invalid because it doesn't start with a \"./\"",
                             bstr::BStr::new(str)
@@ -1978,15 +1967,14 @@ impl<'a> ESModule<'a> {
                             invalid_specifier_if_too_long!(len);
                             let _ = replace(str, b"*", subpath, &mut resolve_target_buf.0);
                             let result = &resolve_target_buf.0[0..len];
-                            if let Some(log) = self.debug_logs.as_deref_mut() {
+                            if let Some(log) = this.debug_logs.as_deref_mut() {
                                 log.add_note_fmt(format_args!(
-                                    "Subsituted \"{}\" for \"*\" in \".{}\" to get \".{}\" ",
+                                    "Substituted \"{}\" for \"*\" in \".{}\" to get \".{}\" ",
                                     bstr::BStr::new(subpath),
                                     bstr::BStr::new(str),
                                     bstr::BStr::new(result)
                                 ));
                             }
-                            dedent!();
                             return Resolution {
                                 path: Box::<[u8]>::from(result),
                                 status: Status::PackageResolve,
@@ -2003,7 +1991,7 @@ impl<'a> ESModule<'a> {
                                 &mut resolve_target_buf.0,
                                 &mut joined.0,
                             );
-                            if let Some(log) = self.debug_logs.as_deref_mut() {
+                            if let Some(log) = this.debug_logs.as_deref_mut() {
                                 log.add_note_fmt(format_args!(
                                     "Resolved \".{}\" to \".{}\"",
                                     bstr::BStr::new(str),
@@ -2011,14 +1999,12 @@ impl<'a> ESModule<'a> {
                                 ));
                             }
                             let path = Box::<[u8]>::from(result);
-                            dedent!();
                             return Resolution {
                                 path,
                                 status: Status::PackageResolve,
                             };
                         }
                     }
-                    dedent!();
                     return Resolution {
                         path: Box::<[u8]>::from(str),
                         status: Status::InvalidPackageTarget,
@@ -2028,14 +2014,13 @@ impl<'a> ESModule<'a> {
                 // If target split on "/" or "\" contains any ".", ".." or "node_modules"
                 // segments after the first segment, throw an Invalid Package Target error.
                 if let Some(invalid) = find_invalid_segment(str) {
-                    if let Some(log) = self.debug_logs.as_deref_mut() {
+                    if let Some(log) = this.debug_logs.as_deref_mut() {
                         log.add_note_fmt(format_args!(
                             "The target \"{}\" is invalid because it contains an invalid segment \"{}\"",
                             bstr::BStr::new(str),
                             bstr::BStr::new(invalid)
                         ));
                     }
-                    dedent!();
                     return Resolution {
                         path: Box::<[u8]>::from(str),
                         status: Status::InvalidPackageTarget,
@@ -2050,14 +2035,13 @@ impl<'a> ESModule<'a> {
                 // If target split on "/" or "\" contains any ".", ".." or "node_modules"
                 // segments after the first segment, throw an Invalid Package Target error.
                 if let Some(invalid) = find_invalid_segment(resolved_target) {
-                    if let Some(log) = self.debug_logs.as_deref_mut() {
+                    if let Some(log) = this.debug_logs.as_deref_mut() {
                         log.add_note_fmt(format_args!(
                             "The target \"{}\" is invalid because it contains an invalid segment \"{}\"",
                             bstr::BStr::new(str),
                             bstr::BStr::new(invalid)
                         ));
                     }
-                    dedent!();
                     return Resolution {
                         path: Box::<[u8]>::from(str),
                         status: Status::InvalidModuleSpecifier,
@@ -2070,7 +2054,7 @@ impl<'a> ESModule<'a> {
                     invalid_specifier_if_too_long!(len);
                     let _ = replace(resolved_target, b"*", subpath, &mut resolve_target_buf.0);
                     let result = &resolve_target_buf.0[0..len];
-                    if let Some(log) = self.debug_logs.as_deref_mut() {
+                    if let Some(log) = this.debug_logs.as_deref_mut() {
                         log.add_note_fmt(format_args!(
                             "Substituted \"{}\" for \"*\" in \".{}\" to get \".{}\" ",
                             bstr::BStr::new(subpath),
@@ -2080,14 +2064,13 @@ impl<'a> ESModule<'a> {
                     }
 
                     if let Some(invalid) = find_invalid_segment(result) {
-                        if let Some(log) = self.debug_logs.as_deref_mut() {
+                        if let Some(log) = this.debug_logs.as_deref_mut() {
                             log.add_note_fmt(format_args!(
                                 "The path \"{}\" is invalid because it contains an invalid segment \"{}\"",
                                 bstr::BStr::new(result),
                                 bstr::BStr::new(invalid)
                             ));
                         }
-                        dedent!();
                         return Resolution {
                             path: Box::<[u8]>::from(result),
                             status: Status::InvalidModuleSpecifier,
@@ -2095,14 +2078,13 @@ impl<'a> ESModule<'a> {
                     }
 
                     // Wildcard expansion: tag for `probe_target_extensions` (oven-sh/bun#29679, #10001).
-                    dedent!();
                     return Resolution {
                         path: Box::<[u8]>::from(result),
                         status: Status::ExactEndsWithStar,
                     };
                 } else {
                     let result: &[u8] = &Path::join(&[resolved_target, subpath]);
-                    if let Some(log) = self.debug_logs.as_deref_mut() {
+                    if let Some(log) = this.debug_logs.as_deref_mut() {
                         log.add_note_fmt(format_args!(
                             "Substituted \"{}\" for \"*\" in \".{}\" to get \".{}\" ",
                             bstr::BStr::new(subpath),
@@ -2111,7 +2093,6 @@ impl<'a> ESModule<'a> {
                         ));
                     }
                     let path = Box::<[u8]>::from(result);
-                    dedent!();
                     return Resolution {
                         path,
                         status: Status::Exact,

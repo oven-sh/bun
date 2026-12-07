@@ -5,13 +5,16 @@
 #![deny(improper_ctypes, improper_ctypes_definitions)]
 #![feature(thread_local)]
 #![feature(adt_const_params)]
+#![feature(arbitrary_self_types)]
+#![feature(ascii_char)]
 #![feature(core_io_borrowed_buf, borrowed_buf_init)]
 #![feature(vec_fallible_shrink)]
+#![cfg_attr(all(unix, target_arch = "x86_64"), feature(breakpoint))]
 // The unit-test harness leaves out `bin_entry` (below), the root that keeps
 // this crate's `pub(crate)` items alive, so in a test build most of the crate
 // reads as dead code. `dead_code` is checked by the crate's own build.
 #![cfg_attr(test, allow(dead_code))]
-// `#[optimize(size)]` is for what runs once per process or per test file, or only words a message.
+// `#[optimize(size)]` is for what runs once per process, test file or archive, or only words a message.
 
 pub(crate) mod error;
 pub(crate) use error::{Error, Result};
@@ -87,7 +90,7 @@ pub(crate) mod valkey_jsc;
 // so `*_command.rs` and `test/parallel/*.rs` files resolve their
 // `use crate::…` lines without per-file edits.
 pub(crate) use cli::{
-    Cli, Command, build_command, command, filter_arg, package_manager_command, run_command,
+    Command, build_command, command, filter_arg, package_manager_command, run_command,
     shell_completions, test_command,
 };
 

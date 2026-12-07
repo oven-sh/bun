@@ -5,6 +5,7 @@ use bun_ast::server_component_boundary;
 use bun_collections::MultiArrayList;
 use enum_map::EnumMap;
 
+use crate::DeferredBatchTask::DeferredBatch;
 use crate::IndexStringMap::IndexStringMap;
 use crate::PathToSourceIndexMap::PathToSourceIndexMap;
 use crate::options;
@@ -55,8 +56,11 @@ pub struct Graph<'a> {
     /// tasks will be run, and the count is "moved" back to `pending_items`
     pub(crate) deferred_pending: u32,
 
+    /// How many units of the two counters above are `onResolve` and `onLoad` requests.
+    pub(crate) plugin_requests: u32,
+
     /// Which deferred batch is being collected: bumped each time `drain_deferred_tasks` moves the parked
-    /// units back, so a `Load` can tell whether its own unit is still parked. Bundle thread only.
+    /// units back, so a `Load` can tell whether its own unit is still parked. Only the bundle thread writes it.
     pub(crate) defer_epoch: u32,
     /// The VM that owns the plugins is shutting down: `dispatch()` hands it nothing further (what it
     /// holds comes back answered as cancelled) and the pass fails at its next checkpoint.
@@ -187,6 +191,7 @@ impl<'a> Graph<'a> {
             ast: MultiArrayList::default(),
             pending_items: 0,
             deferred_pending: 0,
+            plugin_requests: 0,
             defer_epoch: 0,
             cancelled: false,
             build_graphs: EnumMap::default(),
@@ -232,7 +237,8 @@ impl BundleV2<'_> {
             self.graph.pending_items += self.graph.deferred_pending + 1;
             self.graph.deferred_pending = 0;
             self.graph.defer_epoch += 1;
-            self.drain_defer_task.schedule();
+            // SAFETY: counted above, and a pass with pending items neither ends nor drains.
+            unsafe { DeferredBatch::schedule(self) };
 
             return true;
         }

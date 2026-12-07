@@ -40,9 +40,6 @@ test/cli/test/isolation-one-module-fetched-twice.test.ts: --isolate: two import(
 # isolation.test.ts, by what stands behind its lines.
 # These import a macro. A macro stops the build of a compiled run with TS100053, as docs/compiler/compatibility.mdx says.
 test/cli/test/isolation.test.ts: --isolate: a macro runs in every file when a plugin is registered
-test/cli/test/isolation.test.ts: --isolate: collects globals pinned by leaked handles > a macro left loaded
-test/cli/test/isolation.test.ts: bun test --isolate > a test file's macros are loaded again for each file (--isolate)
-test/cli/test/isolation.test.ts: bun test --isolate > a test file's macros are loaded again for each file (--parallel worker)
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate, large files, BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate, large files, BUN_RUNTIME_TRANSPILER_CACHE_PATH=undefined
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate, small files, BUN_RUNTIME_TRANSPILER_CACHE_PATH=undefined
@@ -121,12 +118,9 @@ test/js/bun/test/expect-deferred.test.ts: matchers that have to wait for a promi
 # From here on, by what stands behind them:
 #   30887.test.ts, missing-module.test.js: a compiled run writes and reads no entry of the run-time transpiler's cache: these ask for one.
 #   junit.test.js: the words of a syntax error are the checker's.
-#   plugins.test.ts: plugins of the run time: a plugin isn't asked about a test file, a name that only a plugin resolves stops the build, macros through plugins; patched Promise methods see the loading.
+#   plugins.test.ts: plugins of the run time: a plugin isn't asked about a test file, a name that only a plugin resolves stops the build; patched Promise methods see the loading.
 #   snapshot.test.ts "error snapshots" fails as it is under NO_COLOR=1, which the harness sets: nothing of --aot.
 test/cli/test/parallel.test.ts: --parallel: a worker that dies mid-file takes the processes its test spawned with it
-test/js/bun/plugin/plugins.test.ts: a macro called in a file that is not the entry point > in bun test ["--isolate"]
-test/js/bun/plugin/plugins.test.ts: a macro called in a file that is not the entry point > in bun test ["--parallel=2"]
-test/js/bun/plugin/plugins.test.ts: a macro called in a file that is not the entry point > in bun test []
 test/js/bun/plugin/plugins.test.ts: onLoad that declines > lets a builtin load under bun test, where onLoad runs for builtins
 test/js/bun/plugin/plugins.test.ts: onResolve > is asked once about a test file
 test/js/bun/plugin/plugins.test.ts: onResolve > that answers what is not there about a test file fails that file, and the next one runs

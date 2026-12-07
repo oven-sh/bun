@@ -186,7 +186,7 @@ impl PostgresSQLConnection {
             return;
         }
         self.update_flags(|f| f.toggle(ConnectionFlags::COPY_OUT_PAUSED));
-        let _ = match *self.socket.get() {
+        let _ = match self.socket.get() {
             Socket::SocketTcp(socket) if reading => socket.resume_stream(),
             Socket::SocketTcp(socket) => socket.pause_stream(),
             Socket::SocketTls(socket) if reading => socket.resume_stream(),

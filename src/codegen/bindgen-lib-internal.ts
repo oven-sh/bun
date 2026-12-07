@@ -490,6 +490,10 @@ export abstract class Type {
   get borrowsCell(): boolean {
     return this.dependencies.some(type => type.borrowsCell);
   }
+  /** `rustFromExtern` borrows `expr`, a copy of the ref that a cell holds, for the call. */
+  get borrowsExtern(): boolean {
+    return this.dependencies.some(type => type.borrowsExtern);
+  }
   /** Points into the C++ host function's frame: only usable for the duration of a host call. */
   get borrowsFrame(): boolean {
     return this.dependencies.some(type => type.borrowsFrame);
@@ -1516,7 +1520,8 @@ export class BufferSourceType extends Type {
     return new RefType(
       "Bun::Bindgen::IDLArrayBufferRef",
       this.tsType,
-      "bun_jsc::JSCArrayBuffer",
+      "bun_core::ExternalShared<bun_jsc::JSCArrayBuffer>",
+      "adopt",
       null,
       bufferSourceKinds,
       sharedBuffers,
@@ -1772,7 +1777,9 @@ export class VariadicType extends Type {
 export class RefType extends Type {
   readonly idlType: string;
   readonly tsType: string;
-  readonly pointee: string;
+  readonly handle: string;
+  /** The function of `handle` that takes ownership of a ref without incrementing the refcount. */
+  readonly adopt: string;
   readonly header: string | null;
   readonly #valueKinds: ValueKinds;
   readonly #refuses: string | null;
@@ -1781,7 +1788,8 @@ export class RefType extends Type {
   constructor(
     idlType: string,
     tsType: string,
-    pointee: string,
+    handle: string,
+    adopt: string,
     header: string | null,
     valueKinds: ValueKinds,
     refuses: string | null,
@@ -1790,7 +1798,8 @@ export class RefType extends Type {
     super();
     this.idlType = idlType;
     this.tsType = tsType;
-    this.pointee = pointee;
+    this.handle = handle;
+    this.adopt = adopt;
     this.header = header;
     this.#valueKinds = valueKinds;
     this.#refuses = refuses;
@@ -1822,10 +1831,10 @@ export class RefType extends Type {
     return "*mut core::ffi::c_void";
   }
   rustType(): string {
-    return `bun_core::ExternalShared<${this.pointee}>`;
+    return this.handle;
   }
   rustFromExtern(expr: string): string {
-    return `bun_core::ExternalShared::<${this.pointee}>::adopt(${expr}.cast())`;
+    return `<${this.handle}>::${this.adopt}(${expr}.cast())`;
   }
 }
 
@@ -3421,6 +3430,8 @@ export interface ClassOptions extends ClassTableColumns {
   protoCaller?: string;
   /** Traits to bring into scope, for members that are trait methods. */
   rustTraits?: readonly string[];
+  /** With `refCounted`: the `Deref` target of the struct, whose methods implement the members. */
+  rustTarget?: string;
   /** The prototype inherits from `Error.prototype` instead of `Object.prototype`, and its `name` is the class's. */
   prototypeBase?: "Error";
   /** A WebIDL interface, as WebCore's bindings make one. See "webIDL" in the docs. */
@@ -3755,6 +3766,7 @@ export class ClassType extends NamedType {
   readonly overridesToJS: boolean;
   readonly final: boolean;
   readonly rustTraits: readonly string[];
+  readonly rustTarget: string;
   readonly forBind: boolean;
   readonly protoCaller: string | undefined;
   readonly illegalConstructor: boolean;
@@ -3795,6 +3807,7 @@ export class ClassType extends NamedType {
       "forBind",
       "protoCaller",
       "rustTraits",
+      "rustTarget",
       "prototypeBase",
       "webIDL",
       "configurable",
@@ -3908,6 +3921,8 @@ export class ClassType extends NamedType {
     assert(this.refCounted || !this.overridesToJS, "overridesToJS is only for a refCounted class");
     this.final = options.final ?? true;
     this.rustTraits = options.rustTraits ?? [];
+    assert(this.refCounted || !options.rustTarget, "rustTarget is only for a refCounted class");
+    this.rustTarget = options.rustTarget ?? this.rustPath;
     this.forBind = options.forBind ?? false;
     assert(
       !(this.forBind && options.prototypeBase),
@@ -4094,6 +4109,9 @@ export class ClassType extends NamedType {
   get borrowsCell(): boolean {
     return true;
   }
+  get borrowsExtern(): boolean {
+    return this.refCounted;
+  }
   get tryConvertThrows(): boolean {
     return false;
   }
@@ -4115,10 +4133,10 @@ export class ClassType extends NamedType {
     return "*mut core::ffi::c_void";
   }
   rustType(): string {
-    return `&'a ${this.rustPath}`;
+    return this.refCounted ? `&'a bun_ptr::RefPtr<${this.rustPath}>` : `&'a ${this.rustPath}`;
   }
   rustFromExtern(expr: string): string {
-    if (this.refCounted) return `bindgen::class_ref_from_extern::<${this.rustPath}>(${expr}, heap)`;
+    if (this.refCounted) return `bindgen::class_ref_from_extern::<${this.rustPath}>(&${expr}, heap)`;
     return `bindgen::JsWrapper::<${this.rustPath}>::from_extern(core::ptr::NonNull::new_unchecked(${expr}), heap).payload_ref()`;
   }
   rustToJS(value: string): string {

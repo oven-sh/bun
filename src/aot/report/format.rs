@@ -1,4 +1,6 @@
-use bun_core::fmt::{ItoaBuf, itoa};
+use std::io::Write;
+
+use bun_core::fmt::{ItoaBuf, escape_control_chars, itoa};
 use bun_paths::{Path, is_absolute, to_portable_in_place};
 
 pub(super) struct PathPrinter {
@@ -37,6 +39,10 @@ pub(super) fn write_parts(out: &mut Vec<u8>, parts: &[&[u8]]) {
     for part in parts {
         out.extend_from_slice(part);
     }
+}
+
+pub(super) fn write_printable(out: &mut Vec<u8>, text: &[u8]) {
+    let _ = write!(out, "{}", escape_control_chars(text));
 }
 
 fn write_decimal(out: &mut Vec<u8>, value: u32) {

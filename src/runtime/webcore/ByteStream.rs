@@ -1,13 +1,15 @@
 use core::cell::Cell;
-use std::collections::TryReserveError;
 
+use bun_alloc::AllocError;
 use bun_collections::VecExt;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::strong::Optional as StrongOptional;
-use bun_jsc::{self as jsc, JSValue, JsCell};
-use bun_ptr::{OptionCellExt as _, RefPtr};
+use bun_jsc::{self as jsc, JSValue, JsCell, JsCellRefExt as _};
+use bun_ptr::OptionCellExt as _;
 use bun_sys::Error as SysError;
 
+use crate::generated_bindgen::readable_stream::js_BytesInternalReadableStreamSource;
+use crate::webcore::readable_stream::NativeRef;
 use crate::webcore::streams::{self, BufferAction, IntoArray};
 use crate::webcore::{DrainResult, SinkHandle, blob, readable_stream};
 
@@ -28,11 +30,17 @@ pub struct ByteStream {
     pub(crate) pending_value: JsCell<StrongOptional>, // jsc.Strong.Optional
     pub(crate) high_water_mark: blob::SizeType,
     /// Native sink this stream is piped into; `on_data` dispatches and honors `Writable`.
-    pub(crate) sink: JsCell<SinkHandle>,
+    pub(crate) sink: Cell<SinkHandle>,
     /// Set on `Writable::Backpressure` (buffer instead of write); cleared by [`Self::resume`].
     pub(crate) sink_paused: Cell<bool>,
     pub(crate) size_hint: Cell<blob::SizeType>,
     pub(crate) buffer_action: JsCell<Option<BufferAction>>,
+    /// The last reader released its lock. The controller's own pull may still be pending.
+    reader_released: Cell<bool>,
+    /// Up to this many bytes that do not fit the view of the next pull come back in an array of their own.
+    next_pull_limit: Cell<usize>,
+    /// The `next_pull_limit` of the pull that is parked.
+    pending_limit: Cell<usize>,
 }
 
 impl Default for ByteStream {
@@ -45,10 +53,13 @@ impl Default for ByteStream {
             done: Cell::new(false),
             pending_value: JsCell::new(StrongOptional::empty()),
             high_water_mark: 0,
-            sink: JsCell::new(SinkHandle::None),
+            sink: Cell::new(SinkHandle::None),
             sink_paused: Cell::new(false),
             size_hint: Cell::new(0),
             buffer_action: JsCell::new(None),
+            reader_released: Cell::new(false),
+            next_pull_limit: Cell::new(0),
+            pending_limit: Cell::new(0),
         }
     }
 }
@@ -101,14 +112,19 @@ impl Buffered {
         bytes
     }
 
-    fn extend(&self, chunk: &[u8]) {
-        self.bytes.with_mut(|b| b.extend_from_slice(chunk));
-    }
-
-    fn try_extend(&self, chunk: &[u8]) -> Result<(), TryReserveError> {
-        self.bytes.with_mut(|b| b.try_reserve(chunk.len()))?;
-        self.extend(chunk);
-        Ok(())
+    fn try_extend(&self, chunk: &[u8]) -> Result<(), AllocError> {
+        #[cfg(socket_fault_injection)]
+        {
+            use bun_uws_sys::fault_inject::{BYTE_STREAM_BUFFER, fails};
+            if !chunk.is_empty() && fails(BYTE_STREAM_BUFFER) {
+                return Err(AllocError);
+            }
+        }
+        self.bytes.with_mut(|b| {
+            b.try_reserve(chunk.len()).map_err(|_| AllocError)?;
+            b.extend_from_slice(chunk);
+            Ok(())
+        })
     }
 
     /// Drop every buffered byte and release the allocation.
@@ -142,13 +158,24 @@ impl Buffered {
 /// ReadableStream source backed by a ByteStream.
 pub(crate) type Source = readable_stream::NewSource<ByteStream>;
 
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__ByteStream__onReaderLockChanged(source: &Source, locked: bool) {
+    source.context.reader_released.set(!locked);
+    source.producer.get().reader_lock_changed();
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__ByteStream__setNextPullLimit(source: &Source, limit: usize) {
+    source.context.next_pull_limit.set(limit);
+}
+
 /// A network body producer's (fetch, S3) hold on the stream it feeds: a counted ref on the stream's
 /// `Source`, so delivery and unhooking go through memory the producer keeps alive rather than the
 /// JS wrapper (which the VM's last sweep destroys in no particular order), plus the parked bit of
 /// the receive backpressure. It roots the wrapper only for a native sink or a whole-body read.
 #[derive(Default)]
 pub(crate) struct ProducerHold {
-    source: JsCell<Option<RefPtr<Source>>>,
+    source: JsCell<Option<NativeRef<ByteStream>>>,
     parked: Cell<bool>,
 }
 
@@ -165,19 +192,12 @@ pub(crate) enum AfterDelivery {
 
 impl ProducerHold {
     /// Take the producer ref on the stream's source (JS thread).
-    ///
-    /// # Safety
-    /// `bytes` is the live ByteStream of a stream the caller holds.
-    pub(crate) unsafe fn hold(&self, bytes: *mut ByteStream) {
+    pub(crate) fn hold(&self, source: &jsc::WrapperGuard<'_, Source>) {
         self.release();
-        // SAFETY: fn contract.
-        let source = unsafe {
-            let source = Source::from_context_ptr(bytes);
-            // Before the ref, so `increment_count` only roots a wrapper that stays rooted.
-            Self::sync_root(&*source);
-            RefPtr::init_ref(source)
-        };
-        self.source.set(Some(source));
+        // Before `NativeRef::new`, so that it only roots a wrapper that stays rooted.
+        Self::sync_root(source);
+        let source = js_BytesInternalReadableStreamSource::ref_from_guard(source);
+        self.source.set(Some(NativeRef::new(source)));
     }
 
     fn sync_wrapper_root(&self) {
@@ -199,20 +219,29 @@ impl ProducerHold {
         self.source.get().is_some()
     }
 
+    /// Whether a reader, a native sink or a whole-body read has taken the held stream.
+    pub(crate) fn has_consumer(&self) -> bool {
+        self.source.get().as_ref().is_some_and(|source| {
+            (source.reader_context.get().is_some() && !source.context.reader_released.get())
+                || source.context.sink.get().is_some()
+                || source.context.buffer_action.get().is_some()
+        })
+    }
+
     /// The held stream, pinned for the guard's life: a consumer inside `on_data` can cancel the
     /// producer (which drops the hold), and the wrapper is not always rooted.
-    pub(crate) fn bytes(&self) -> Option<PinnedBytes> {
-        self.source.get().clone().map(PinnedBytes)
+    pub(crate) fn bytes(&self) -> Option<NativeRef<ByteStream>> {
+        self.source.get().clone()
     }
 
     /// Stop being the producer. The source stays pinned by the returned guard, so the caller can
     /// still deliver a terminal chunk. Touches no JS cell.
-    pub(crate) fn take(&self) -> Option<PinnedBytes> {
+    pub(crate) fn take(&self) -> Option<NativeRef<ByteStream>> {
         let source = self.source.take()?;
         self.parked.set(false);
         source.producer.set(streams::SourceHandle::None);
         source.wrapper_unrooted.set(false);
-        Some(PinnedBytes(source))
+        Some(source)
     }
 
     /// `take` and drop. Touches no JS cell (safe inside a GC sweep).
@@ -251,20 +280,10 @@ impl Drop for ProducerHold {
     }
 }
 
-/// A counted ref on a stream's `Source` for the guard's life; derefs to its ByteStream.
-pub(crate) struct PinnedBytes(RefPtr<Source>);
-
-impl core::ops::Deref for PinnedBytes {
-    type Target = ByteStream;
-    fn deref(&self) -> &ByteStream {
-        &self.0.context
-    }
-}
-
 impl readable_stream::SourceContext for ByteStream {
     crate::source_context_codegen!(js_BytesInternalReadableStreamSource);
 
-    fn on_start(&self) -> streams::Start {
+    fn on_start(self: &Source) -> streams::Start {
         if self.has_received_last_chunk.get() {
             // `Empty` would close the stream without the pull that returns the stored error.
             if self.has_pending_error() {
@@ -289,13 +308,26 @@ impl readable_stream::SourceContext for ByteStream {
         streams::Start::ChunkSize((512 * 1024 + page_size).min(self.high_water_mark.max(page_size)))
     }
 
-    fn on_pull(&self, buffer: &mut [u8], view: JSValue) -> streams::Result<'_> {
+    fn on_pull<'a>(self: &'a Source, buffer: &mut [u8], view: JSValue) -> streams::Result<'a> {
         bun_jsc::mark_binding!();
         debug_assert!(!buffer.is_empty());
         debug_assert!(self.buffer_action.get().is_none());
 
+        let limit = self.next_pull_limit.replace(0);
+
         if !self.buffered.is_empty() {
             debug_assert!(self.value().is_empty()); // == .zero
+            let wanted = self.buffered.len().min(limit);
+            let mut own = Vec::new();
+            if wanted > buffer.len() && own.try_reserve_exact(wanted).is_ok() {
+                own.resize(wanted, 0);
+                self.buffered.copy_out(&mut own);
+                if self.buffered.is_empty() {
+                    self.signal_drained();
+                }
+                return streams::Result::Owned(own);
+            }
+
             let to_write = self.buffered.copy_out(buffer);
             // Both sides are non-empty, so the copy moved at least one byte.
             debug_assert!(to_write > 0);
@@ -319,10 +351,11 @@ impl readable_stream::SourceContext for ByteStream {
         }
 
         self.set_value(view);
+        self.pending_limit.set(limit);
         streams::Result::Pending(&self.pending)
     }
 
-    fn on_cancel(&self) {
+    fn on_cancel(self: &Source) {
         Self::on_cancel(self)
     }
 
@@ -335,11 +368,11 @@ impl readable_stream::SourceContext for ByteStream {
         }
     }
 
-    fn wrapper_finalized(&self) {
-        self.parent_const().producer.get().consumer_collected();
+    fn wrapper_finalized(self: &Source) {
+        self.producer.get().consumer_collected();
     }
 
-    fn drain_internal_buffer(&self) -> Vec<u8> {
+    fn drain_internal_buffer(self: &Source) -> Vec<u8> {
         Self::drain(self)
     }
 
@@ -349,7 +382,7 @@ impl readable_stream::SourceContext for ByteStream {
     }
 
     fn to_buffered_value(
-        &self,
+        self: &Source,
         cx: &bun_jsc::JsThread<'_>,
         action: streams::BufferActionTag,
     ) -> bun_jsc::JsResult<JSValue> {
@@ -379,11 +412,6 @@ impl readable_stream::SourceContext for ByteStream {
     }
 }
 
-// SAFETY: `ByteStream` is always the `context` field of a `Source`
-// (ReadableStream.NewSource); never constructed standalone. Everything it
-// touches on the `Source` is a `Cell`, so the `&Source` arm suffices.
-bun_core::impl_field_parent! { ByteStream => Source.context; pub fn shared parent_const; }
-
 impl ByteStream {
     pub(crate) fn from_drain_result(drain_result: DrainResult) -> Self {
         let mut this = Self::default();
@@ -412,20 +440,20 @@ impl ByteStream {
     }
 
     /// Drop the native sink and end the stream locked to it: errored with the producer's `err`, else closed.
-    pub(crate) fn detach_sink(&self, err: Option<&streams::StreamError>) {
+    pub(crate) fn detach_sink(self: &Source, err: Option<&streams::StreamError>) {
         self.sink_paused.set(false);
         if self.sink.replace(SinkHandle::None).is_some() {
-            self.parent_const().end_locked_stream(err);
+            self.end_locked_stream(err);
         }
     }
 
-    pub(crate) fn unpipe_without_deref(&self) {
+    pub(crate) fn unpipe_without_deref(self: &Source) {
         self.detach_sink(None);
     }
 
     /// The sink is gone before the stream ended (its peer went away). The stream stays
     /// locked to it, so nobody else can read the rest: close the producer too.
-    pub(crate) fn detach_finished_sink(&self) {
+    pub(crate) fn detach_finished_sink(self: &Source) {
         if self.has_received_last_chunk.get() {
             self.unpipe_without_deref();
         } else {
@@ -440,16 +468,18 @@ impl ByteStream {
     }
 
     /// Sink's drain ack: unpause, push buffered bytes, end if last chunk already arrived.
-    pub fn resume(&self) {
+    pub fn resume(self: &Source) {
         if !self.sink_paused.get() {
             return;
         }
         self.sink_paused.set(false);
 
-        let sink = *self.sink.get();
+        let sink = self.sink.get();
         if sink.is_none() {
             return;
         }
+        // Roots the JS wrapper, which owns `self`, because the sink and the producer can run script.
+        let _wrapper = jsc::EnsureStillAlive(self.this_jsvalue.get_or_undefined());
 
         if !self.buffered.is_empty() {
             let buffered = self.buffered.take();
@@ -495,21 +525,20 @@ impl ByteStream {
     }
 
     /// Sink closed early: detach and drive the NewSource cancel path.
-    pub fn cancel_from_sink(&self, _err: Option<SysError>) {
+    pub fn cancel_from_sink(self: &Source, _err: Option<SysError>) {
         self.detach_sink(None);
         if self.done.get() {
             return;
         }
         self.has_received_last_chunk.set(true);
         self.on_cancel();
-        let source = self.parent_const();
-        let mut p = source.producer.replace(streams::SourceHandle::None);
+        let mut p = self.producer.replace(streams::SourceHandle::None);
         p.close(None);
     }
 
     #[inline]
-    pub(crate) fn signal_drained(&self) {
-        self.parent_const().producer.get().ready(None, None);
+    pub(crate) fn signal_drained(self: &Source) {
+        self.producer.get().ready(None, None);
     }
 
     /// Take the untaken bytes. The caller calls [`Self::signal_drained`] after it writes them.
@@ -519,11 +548,20 @@ impl ByteStream {
 
     /// Called by native fast-paths after wiring `self.sink`: a consumer now
     /// waits for bytes, so a parked producer resumes.
-    pub fn signal_consumer_attached(&self) {
-        self.parent_const().producer.get().start();
+    pub fn signal_consumer_attached(self: &Source) {
+        self.producer.get().start();
     }
 
-    pub(crate) fn on_data(&self, mut stream: streams::Result<'_>) {
+    #[inline]
+    pub(crate) fn on_data(self: &Source, stream: streams::Result<'_>) {
+        bun_core::handle_oom(self.try_on_data(stream));
+    }
+
+    /// `Err`: the chunk is lost, so the producer has to send an error next.
+    pub(crate) fn try_on_data(
+        self: &Source,
+        mut stream: streams::Result<'_>,
+    ) -> Result<(), AllocError> {
         bun_jsc::mark_binding!();
         if self.done.get() {
             // The owned `Vec<u8>`/`Vec`
@@ -532,7 +570,7 @@ impl ByteStream {
 
             bun_output::scoped_log!(ByteStream, "ByteStream.onData already done... do nothing");
 
-            return;
+            return Ok(());
         }
 
         debug_assert!(
@@ -540,21 +578,19 @@ impl ByteStream {
         );
         self.has_received_last_chunk.set(stream.is_done());
 
-        // Snapshot `sink` (Copy): write/end may re-enter ByteStream; no JsCell borrow across that.
-        let sink = *self.sink.get();
+        // Snapshot `sink`: write/end may re-enter ByteStream.
+        let sink = self.sink.get();
         if sink.is_some() {
             // Upstream error must reach the sink even while back-pressured.
             if let streams::Result::Err(err) = stream {
                 self.detach_sink(Some(&err));
                 sink.end(Some(err));
-                return;
+                return Ok(());
             }
 
             if self.sink_paused.get() {
                 bun_output::scoped_log!(ByteStream, "ByteStream.onData sink paused → buffer");
-                self.append(stream, 0)
-                    .unwrap_or_else(|_| panic!("Out of memory while copying request body"));
-                return;
+                return self.append(stream, 0);
             }
 
             let is_done = stream.is_done();
@@ -565,12 +601,12 @@ impl ByteStream {
                 streams::Writable::Err(e) => {
                     self.detach_sink(None);
                     sink.end(Some(streams::StreamError::Error(e)));
-                    return;
+                    return Ok(());
                 }
                 streams::Writable::Done => {
                     self.detach_sink(None);
                     sink.end(None);
-                    return;
+                    return Ok(());
                 }
                 _ => {
                     self.signal_drained();
@@ -581,7 +617,7 @@ impl ByteStream {
                 self.detach_sink(None);
                 sink.end(None);
             }
-            return;
+            return Ok(());
         }
 
         if self.buffer_action.get().is_some() {
@@ -590,7 +626,7 @@ impl ByteStream {
                 // (`?` would skip it).
                 bun_output::scoped_log!(ByteStream, "ByteStream.onData err  action.reject()");
 
-                let global = self.parent_const().global_this();
+                let global = &*self.global_this();
                 // R-2: move the action out of the cell *before* `signal_drained`
                 // and `reject`; both can re-enter and consume the slot.
                 let mut action = self.buffer_action.replace(None).unwrap();
@@ -601,7 +637,7 @@ impl ByteStream {
                 self.pending_error.set(None);
                 self.buffer_action.set(None);
 
-                return;
+                return Ok(());
             }
 
             // R-2: the drain signal can re-enter and consume `buffer_action`,
@@ -612,7 +648,7 @@ impl ByteStream {
                 // `defer { this.buffer_action = null; }` — handled by `replace(None)` below.
                 let Some(mut action) = self.buffer_action.replace(None) else {
                     // Consumed re-entrantly during `signal_drained`.
-                    return;
+                    return Ok(());
                 };
 
                 if self.buffered.capacity() == 0 && matches!(stream, streams::Result::Done) {
@@ -622,8 +658,8 @@ impl ByteStream {
                     );
 
                     let mut blob = self.to_any_blob().unwrap();
-                    action.fulfill(self.parent_const().global_this(), &mut blob);
-                    return;
+                    action.fulfill(&self.global_this(), &mut blob);
+                    return Ok(());
                 }
                 if self.buffered.capacity() == 0 {
                     if let streams::Result::OwnedAndDone(owned) = stream {
@@ -637,8 +673,8 @@ impl ByteStream {
                         // `stream`).
                         self.buffered.adopt(owned, 0);
                         let mut blob = self.to_any_blob().unwrap();
-                        action.fulfill(self.parent_const().global_this(), &mut blob);
-                        return;
+                        action.fulfill(&self.global_this(), &mut blob);
+                        return Ok(());
                     }
                 }
 
@@ -648,18 +684,19 @@ impl ByteStream {
                 );
 
                 if self.buffered.try_extend(stream.slice()).is_err() {
-                    return self.reject_out_of_memory(action);
+                    self.reject_out_of_memory(action);
+                    return Ok(());
                 }
                 drop(stream);
                 let mut blob = self.to_any_blob().unwrap();
-                action.fulfill(self.parent_const().global_this(), &mut blob);
+                action.fulfill(&self.global_this(), &mut blob);
             } else if self.buffered.try_extend(stream.slice()).is_err()
                 && let Some(action) = self.buffer_action.replace(None)
             {
                 self.reject_out_of_memory(action);
             }
 
-            return;
+            return Ok(());
         }
 
         let chunk = stream.slice();
@@ -667,7 +704,7 @@ impl ByteStream {
         if self.pending.is_pending() {
             debug_assert!(self.buffered.is_empty());
             // JS can detach the buffer between the pull and now, which gives an empty slice.
-            let global = self.parent_const().global_this();
+            let global = &*self.global_this();
             let mut pending_view = self
                 .pending_value
                 .get()
@@ -675,20 +712,43 @@ impl ByteStream {
                 .and_then(|view| view.as_array_buffer(global))
                 .unwrap_or_default();
             let pending_buf = pending_view.slice_mut();
-            let to_copy_len = chunk.len().min(pending_buf.len());
-            let pending_buffer_len = pending_buf.len();
+            let wanted = chunk.len().min(self.pending_limit.replace(0));
+            let mut own = Vec::new();
+            let outgrows_view = !pending_buf.is_empty()
+                && wanted > pending_buf.len()
+                && own.try_reserve_exact(wanted).is_ok();
+            let to_copy_len = if outgrows_view {
+                wanted
+            } else {
+                chunk.len().min(pending_buf.len())
+            };
             debug_assert!(pending_buf.as_ptr() != chunk.as_ptr());
-            pending_buf[..to_copy_len].copy_from_slice(&chunk[..to_copy_len]);
+            if outgrows_view {
+                own.extend_from_slice(&chunk[..to_copy_len]);
+            } else {
+                pending_buf[..to_copy_len].copy_from_slice(&chunk[..to_copy_len]);
+            }
             let has_remaining = chunk.len() > to_copy_len;
+            if has_remaining {
+                let stream = core::mem::replace(&mut stream, streams::Result::Done);
+                self.append(stream, to_copy_len)?;
+            }
 
-            let is_really_done =
-                self.has_received_last_chunk.get() && to_copy_len <= pending_buffer_len;
+            let is_really_done = self.has_received_last_chunk.get();
 
             let into_array = || IntoArray {
                 value: self.value(),
                 len: to_copy_len as blob::SizeType, // @truncate
             };
-            let result = if is_really_done {
+            let result = if outgrows_view {
+                let _ = self.value();
+                if is_really_done {
+                    self.done.set(true);
+                    streams::Result::OwnedAndDone(own)
+                } else {
+                    streams::Result::Owned(own)
+                }
+            } else if is_really_done {
                 self.done.set(true);
 
                 if to_copy_len > 0 {
@@ -702,10 +762,7 @@ impl ByteStream {
                 streams::Result::IntoArray(into_array())
             };
 
-            if has_remaining {
-                self.append(stream, to_copy_len)
-                    .unwrap_or_else(|_| panic!("Out of memory while copying request body"));
-            } else {
+            if !has_remaining {
                 // Only resume the producer when the whole chunk fit the pull
                 // view. When the tail spilled into `buffer` the next `on_pull`
                 // signals once it drains, so resuming now would let another
@@ -719,35 +776,30 @@ impl ByteStream {
 
             self.pending.run(result);
 
-            return;
+            return Ok(());
         }
 
         bun_output::scoped_log!(ByteStream, "ByteStream.onData no action just append");
 
         self.append(stream, 0)
-            .unwrap_or_else(|_| panic!("Out of memory while copying request body"));
     }
 
-    fn reject_out_of_memory(&self, mut action: BufferAction) {
+    fn reject_out_of_memory(self: &Source, mut action: BufferAction) {
         self.cancel_from_sink(None);
-        let global = self.parent_const().global_this();
+        let global = &*self.global_this();
         let error = StrongOptional::create(global.create_out_of_memory_error(), global);
         action.reject(global, &streams::StreamError::JSValue(error));
     }
 
     /// Buffer `stream`, whose first `offset` bytes a pending pull already took.
-    fn append(
-        &self,
-        stream: streams::Result<'_>,
-        offset: usize,
-    ) -> Result<(), bun_alloc::AllocError> {
+    fn append(&self, stream: streams::Result<'_>, offset: usize) -> Result<(), AllocError> {
         if self.buffered.capacity() == 0 {
             match stream {
                 streams::Result::Owned(owned) | streams::Result::OwnedAndDone(owned) => {
                     self.buffered.adopt(owned, offset);
                 }
                 streams::Result::TemporaryAndDone(temp) | streams::Result::Temporary(temp) => {
-                    self.buffered.adopt(temp[offset..].to_vec(), 0);
+                    self.buffered.try_extend(&temp[offset..])?;
                 }
                 streams::Result::Err(err) => self.pending_error.set(Some(err)),
                 streams::Result::Done => {}
@@ -758,10 +810,10 @@ impl ByteStream {
 
         match stream {
             streams::Result::TemporaryAndDone(temp) | streams::Result::Temporary(temp) => {
-                self.buffered.extend(&temp[offset..]);
+                self.buffered.try_extend(&temp[offset..])?;
             }
             streams::Result::OwnedAndDone(owned) | streams::Result::Owned(owned) => {
-                self.buffered.extend(&owned.slice()[offset..]);
+                self.buffered.try_extend(&owned.slice()[offset..])?;
                 // `owned: Vec<u8>` drops here.
             }
             streams::Result::Err(err) => {
@@ -781,19 +833,19 @@ impl ByteStream {
         Ok(())
     }
 
-    fn set_value(&self, view: JSValue) {
+    fn set_value(self: &Source, view: JSValue) {
         bun_jsc::mark_binding!();
-        let global = self.parent_const().global_this();
+        let global = &*self.global_this();
         self.pending_value.with_mut(|pv| pv.set(global, view));
     }
 
     /// The JS stream was errored with `reason`. A native reader that waits now fails with it.
-    pub(crate) fn error_native_consumer(&self, reason: JSValue) {
+    pub(crate) fn error_native_consumer(self: &Source, reason: JSValue) {
         let waiting = self.sink.get().is_some()
             || self.buffer_action.get().is_some()
             || self.pending.is_pending();
         self.on_data(streams::Result::Err(if waiting {
-            let global = self.parent_const().global_this();
+            let global = &*self.global_this();
             streams::StreamError::JSValue(StrongOptional::create(reason, global))
         } else {
             // Kept for a reader that already holds this source and pulls later. A stored `reason` would be a GC root.
@@ -801,7 +853,7 @@ impl ByteStream {
         }));
     }
 
-    pub(crate) fn on_cancel(&self) {
+    pub(crate) fn on_cancel(self: &Source) {
         bun_jsc::mark_binding!();
         let view = self.value();
         self.buffered.clear();
@@ -809,7 +861,7 @@ impl ByteStream {
         self.pending_value.set(Default::default());
         // A native sink wired to this stream must fail, not later see an EOF and commit what it
         // has (an S3 upload would complete with a truncated object).
-        let sink = *self.sink.get();
+        let sink = self.sink.get();
         if sink.is_some() {
             self.detach_sink(None);
             sink.end(Some(streams::StreamError::AbortReason(
@@ -823,7 +875,7 @@ impl ByteStream {
         }
 
         if let Some(mut action) = self.buffer_action.replace(None) {
-            let global = self.parent_const().global_this();
+            let global = &*self.global_this();
             action.reject(
                 global,
                 &streams::StreamError::AbortReason(jsc::CommonAbortReason::UserAbort),
@@ -832,7 +884,7 @@ impl ByteStream {
         }
     }
 
-    pub(crate) fn drain(&self) -> Vec<u8> {
+    pub(crate) fn drain(self: &Source) -> Vec<u8> {
         let drained = self.take_buffer();
         if !drained.is_empty() {
             // After taking, as in `on_pull`: the producer decides whether to
@@ -854,8 +906,8 @@ impl ByteStream {
     }
 
     /// End the attached sink with the stored producer error. Returns false if none is stored.
-    pub(crate) fn end_sink_with_pending_error(&self) -> bool {
-        let sink = *self.sink.get();
+    pub(crate) fn end_sink_with_pending_error(self: &Source) -> bool {
+        let sink = self.sink.get();
         debug_assert!(sink.is_some());
         let Some(err) = self.take_pending_error() else {
             return false;
@@ -865,15 +917,12 @@ impl ByteStream {
         true
     }
 
-    pub(crate) fn to_any_blob(&self) -> Option<blob::Any> {
+    pub(crate) fn to_any_blob(self: &Source) -> Option<blob::Any> {
         if self.has_received_last_chunk.get() && !self.has_pending_error() {
             let buffer = self.buffered.take();
             self.done.set(true);
-            self.parent_const().is_closed.set(true);
-            return Some(blob::Any::InternalBlob(blob::Internal {
-                bytes: buffer,
-                was_string: false,
-            }));
+            self.is_closed.set(true);
+            return Some(blob::Any::from_owned_slice(buffer));
         }
 
         None
@@ -886,12 +935,11 @@ impl ByteStream {
 pub(crate) fn cancel_on_drain(cx: &mut JsScope<'_>, stream: JsLocal<'_>) -> bun_jsc::JsResult<()> {
     let global = cx.global();
     let stream = readable_stream::ReadableStream::from_js(stream.to_js(), global)?;
-    let Some(bytes) = stream.and_then(|s| s.ptr.bytes()) else {
+    let source = stream.as_ref().map(|s| s.source());
+    let Some(bytes) = source.as_ref().and_then(|s| s.bytes()) else {
         return Err(global.throw(format_args!("expected a ByteStream-backed ReadableStream")));
     };
-    bytes
-        .parent_const()
-        .producer
-        .set(streams::SourceHandle::TestingCancelOnDrain(bytes));
+    let producer = bun_ptr::BackRef::new(bytes);
+    (bytes.producer).set(streams::SourceHandle::TestingCancelOnDrain(producer));
     Ok(())
 }

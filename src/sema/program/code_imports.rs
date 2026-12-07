@@ -1,10 +1,11 @@
 use super::code_barrels::ImportRequests;
 use super::code_load::{Analyzed, CodeTarget, LoadKey, LoadedCode};
 use super::*;
+use crate::fold::Decisions;
 use crate::import_sites::{
     ImportSite, ImportSiteKind, ImportSpecifier, ResolvedFrom, find_names_folded_by_transpiler,
-    find_written_arms, is_linked_by_bundler, is_name_read_by_transpiler, is_name_written_out,
-    is_site_of_handed_url,
+    find_require_call, find_written_arms, is_linked_by_bundler, is_name_read_by_transpiler,
+    is_name_written_out, is_site_of_handed_url,
 };
 use crate::resolve::{
     CodeFailure, CodeFile, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution,
@@ -25,6 +26,7 @@ pub(super) fn resolve_code_imports<'s, 'r>(
     let mut resolutions = Vec::with_capacity(sites.len());
     let mut targets = Vec::new();
     let folder_of_text = context.host.directory_of(key.path);
+    let required = context.files_required_by_unknown_names_in(key.path);
     for (index, site) in sites.iter().enumerate() {
         let key = match analyzed.analysis.path_to_resolve_from(index) {
             Some(ResolvedFrom::File(path)) => LoadKey {
@@ -111,6 +113,16 @@ pub(super) fn resolve_code_imports<'s, 'r>(
         let followed = analyzed.analysis.known_load_names_at(site.specifier_node);
         let followed: SmallVec<[Atom; 2]> = followed.collect();
         let resolution = add_written_arms(context, key, site, &followed, resolution);
+        let resolution = match may_require_files_noted(site.kind) {
+            true => {
+                let attributes = LoaderAttributes::of_site(hir, site);
+                let is_code = |file: &CodeFile<'r>| attributes.require_code(context, file.path);
+                add_files_to_unknown(context, resolution, || {
+                    required.iter().copied().filter(is_code)
+                })
+            }
+            false => resolution,
+        };
         resolutions.push(resolution);
         let origin = TargetOrigin {
             kind: loader_kind(site),
@@ -208,10 +220,12 @@ impl<'s, 'r> LoadedCode<'s, 'r> {
                 HostResolution::Path(path) => CodeResolution::File(CodeFile {
                     path: resolver.keep(&path),
                     host_module: None,
+                    required: None,
                 }),
                 HostResolution::ModuleSource { module, path } => CodeResolution::File(CodeFile {
                     path: resolver.keep(&path),
                     host_module: Some(module),
+                    required: None,
                 }),
                 HostResolution::Module(module) => CodeResolution::HostModule(module),
                 _ => continue,
@@ -254,6 +268,25 @@ fn add_written_arms<'r>(
     arms: &[Atom],
     resolution: SiteResolution<'r>,
 ) -> SiteResolution<'r> {
+    let kind = (
+        CodeImportKind::from_site(site.kind),
+        CodeImportForm::from_site(site.kind),
+    );
+    add_files_to_unknown(context, resolution, || {
+        arms.iter().filter_map(move |&arm| {
+            match resolve_specifier(context, key, context.atoms.bytes(arm), kind) {
+                CodeResolution::File(file) => Some(file),
+                _ => None,
+            }
+        })
+    })
+}
+
+fn add_files_to_unknown<'r, F: Iterator<Item = CodeFile<'r>>>(
+    context: &CodeLoadContext<'_, '_, 'r>,
+    resolution: SiteResolution<'r>,
+    files: impl FnOnce() -> F,
+) -> SiteResolution<'r> {
     let SiteResolution::Computed(ComputedResolution::All {
         cause,
         host_modules,
@@ -261,16 +294,9 @@ fn add_written_arms<'r>(
     else {
         return resolution;
     };
-    let kind = (
-        CodeImportKind::from_site(site.kind),
-        CodeImportForm::from_site(site.kind),
-    );
     let mut candidates = host_modules.to_vec();
-    for &arm in arms {
-        let named = resolve_specifier(context, key, context.atoms.bytes(arm), kind);
-        if let CodeResolution::File(file) = named
-            && !candidates.contains(&ComputedCandidate::File(file))
-        {
+    for file in files() {
+        if !candidates.contains(&ComputedCandidate::File(file)) {
             candidates.push(ComputedCandidate::File(file));
         }
     }
@@ -447,6 +473,7 @@ fn resolve_file_loaded_another_way<'r>(
         false => CodeResolution::File(CodeFile {
             path,
             host_module: None,
+            required: None,
         }),
     }
 }
@@ -473,6 +500,7 @@ fn resolve_data_url<'r>(
     Some(CodeResolution::File(CodeFile {
         path: context.resolver.keep(&path),
         host_module: None,
+        required: None,
     }))
 }
 
@@ -520,6 +548,7 @@ fn resolve_database<'r>(
     Some(CodeResolution::File(CodeFile {
         path: context.resolver.keep(&path),
         host_module: None,
+        required: None,
     }))
 }
 
@@ -671,6 +700,33 @@ fn may_have_unread_type(hir: &hir::File<'_>, site: &ImportSite) -> bool {
     has_options && type_attribute(hir, site).is_none()
 }
 
+/// Whether a `require()` has options that may name a type that the build doesn't know.
+pub fn may_name_type_at_run_time(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    decisions: &Decisions<'_>,
+    site: &ImportSite,
+) -> bool {
+    let (ImportSiteKind::Require(call) | ImportSiteKind::ImportMetaRequire(call)) = site.kind
+    else {
+        return false;
+    };
+    let ExprKind::Call(call) = hir[call].kind else {
+        return false;
+    };
+    let Call { callee, args, .. } = hir[call];
+    let found = find_require_call(hir, bound, Some(decisions), callee, args);
+    let arguments = found.map_or(args, |found| found.args);
+    let Some(options) = hir.ids(arguments).nth(1) else {
+        return false;
+    };
+    let names_type = !matches!(
+        written_member(hir, options, known::r#type),
+        WrittenMember::Absent
+    );
+    names_type && type_attribute(hir, site).is_none()
+}
+
 enum WrittenMember {
     Unread,
     Absent,
@@ -678,7 +734,7 @@ enum WrittenMember {
 }
 
 fn written_member(hir: &hir::File<'_>, object: ExprId, name: Atom) -> WrittenMember {
-    let Some(ExprKind::Object(props)) = hir.exprs.get(object.idx()).map(|it| it.kind) else {
+    let ExprKind::Object(props) = hir[hir.skip_type_assertions(object)].kind else {
         return WrittenMember::Unread;
     };
     let mut found = WrittenMember::Absent;
@@ -721,6 +777,48 @@ fn writes_out_options_without_type(hir: &hir::File<'_>, site: &ImportSite) -> bo
 fn embed_attribute(hir: &hir::File<'_>, site: &ImportSite) -> Option<Atom> {
     let attributes = site.attributes.some()?;
     hir.import_attribute(attributes, known::embed)
+}
+
+pub(super) fn may_require_files_noted(site: ImportSiteKind) -> bool {
+    matches!(
+        site,
+        ImportSiteKind::Require(_) | ImportSiteKind::ImportMetaRequire(_)
+    )
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) struct LoaderAttributes {
+    type_attribute: Option<Atom>,
+    embed_attribute: Option<Atom>,
+}
+
+impl LoaderAttributes {
+    pub(super) fn of_site(hir: &hir::File<'_>, site: &ImportSite) -> LoaderAttributes {
+        LoaderAttributes {
+            type_attribute: loader_attribute(hir, site),
+            embed_attribute: embed_attribute(hir, site),
+        }
+    }
+
+    pub(super) fn is_empty(self) -> bool {
+        self.type_attribute.is_none() && self.embed_attribute.is_none()
+    }
+
+    pub(super) fn require_code(self, context: &CodeLoadContext<'_, '_, '_>, path: &[u8]) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let text = |value: Option<Atom>| value.map(|value| context.atoms.bytes(value));
+        let (type_attribute, embed_attribute) =
+            (text(self.type_attribute), text(self.embed_attribute));
+        let kind = CodeImportKind::Require;
+        let request = LoaderRequest {
+            is_linked_by_bundler: false,
+            ..(context.resolver).loader_request(path, kind, type_attribute, embed_attribute)
+        };
+        let loader = context.host.loader_of(&request);
+        context.host.loads_as_code(path, loader)
+    }
 }
 
 fn loader_kind(site: &ImportSite) -> CodeImportKind {
@@ -813,6 +911,7 @@ fn add_target<'r>(
     targets.push(CodeTarget {
         key,
         host_module: file.host_module,
+        required: file.required.filter(|_| loader == Default::default()),
         increases_depth,
         has_loader_attribute: type_attribute.is_some(),
         is_linked_by_bundler,

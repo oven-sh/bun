@@ -1170,13 +1170,7 @@ pub fn parse_f32(s: &[u8]) -> Option<f32> {
 /// use [`parse_int`] / [`parse_f64`].
 #[inline]
 pub fn parse_ascii<T: core::str::FromStr>(s: &[u8]) -> Option<T> {
-    if !s.is_ascii() {
-        return None;
-    }
-    // SAFETY: every byte < 0x80 ⇒ `s` is valid (ASCII ⊂ UTF-8).
-    unsafe { core::str::from_utf8_unchecked(s) }
-        .parse::<T>()
-        .ok()
+    s.as_ascii()?.as_str().parse().ok()
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1238,16 +1232,23 @@ pub enum URLProto {
 
 impl Display for URLFormatter<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}://",
-            match self.proto {
-                URLProto::Http => "http",
-                URLProto::Https => "https",
-                URLProto::Unix => "unix",
-                URLProto::Abstract => "abstract",
+        match self.proto {
+            URLProto::Http => f.write_str("http://")?,
+            URLProto::Https => f.write_str("https://")?,
+            URLProto::Unix => {
+                let path = self.hostname.unwrap_or(b"");
+                // Without a leading `/`, the URL parser reads the first segment as the host.
+                let host_len = strings::index_of_char_usize(path, b'/').unwrap_or(path.len());
+                f.write_str("unix://")?;
+                write_socket_path(f, &path[..host_len], true)?;
+                return write_socket_path(f, &path[host_len..], false);
             }
-        )?;
+            URLProto::Abstract => {
+                f.write_str("abstract://")?;
+                write_socket_path(f, self.hostname.unwrap_or(b""), true)?;
+                return f.write_str("/");
+            }
+        }
 
         if let Some(hostname) = self.hostname {
             let needs_brackets =
@@ -1261,10 +1262,6 @@ impl Display for URLFormatter<'_> {
             f.write_str("localhost")?;
         }
 
-        if self.proto == URLProto::Unix {
-            return Ok(());
-        }
-
         let is_port_optional = self.port.is_none()
             || (self.proto == URLProto::Https && self.port == Some(443))
             || (self.proto == URLProto::Http && self.port == Some(80));
@@ -1274,6 +1271,26 @@ impl Display for URLFormatter<'_> {
             write!(f, ":{}/", self.port.unwrap())
         }
     }
+}
+
+/// Percent-encodes `%` and every byte the URL parser rejects, strips, encodes or reads as a delimiter.
+fn write_socket_path(f: &mut Formatter<'_>, bytes: &[u8], is_host: bool) -> fmt::Result {
+    for &b in bytes {
+        let encode = match b {
+            0..=b' ' | 0x7F.. | b'#' | b'%' | b'<' | b'>' | b'?' | b'^' => true,
+            // Forbidden host code points.
+            b'/' | b':' | b'@' | b'[' | b'\\' | b']' | b'|' => is_host,
+            // The rest of the path percent-encode set.
+            b'"' | b'`' | b'{' | b'}' => !is_host,
+            _ => false,
+        };
+        if encode {
+            write!(f, "%{b:02X}")?;
+        } else {
+            f.write_char(b as char)?;
+        }
+    }
+    Ok(())
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -2773,16 +2790,13 @@ pub struct HexBytes<'a, const LOWER: bool>(pub &'a [u8]);
 impl<'a, const LOWER: bool> Display for HexBytes<'a, LOWER> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let table = if LOWER {
-            &LOWER_HEX_TABLE
+            const { LOWER_HEX_TABLE.as_ascii().unwrap() }
         } else {
-            &UPPER_HEX_TABLE
+            const { UPPER_HEX_TABLE.as_ascii().unwrap() }
         };
-        let mut buf = [0u8; 2];
         for &b in self.0 {
-            buf[0] = table[(b >> 4) as usize];
-            buf[1] = table[(b & 0x0f) as usize];
-            // SAFETY: hex alphabet is ASCII.
-            f.write_str(unsafe { core::str::from_utf8_unchecked(&buf) })?;
+            let pair = [table[(b >> 4) as usize], table[(b & 0x0f) as usize]];
+            f.write_str(pair.as_str())?;
         }
         Ok(())
     }
@@ -3443,7 +3457,7 @@ pub fn int_as_bytes<T: ::itoa::Integer>(buf: &mut [u8], value: T) -> &[u8] {
 /// returning a [`ZStr`](crate::ZStr) borrowing the head of `buf`.
 ///
 /// Used when handing an integer to a C API that wants a `*const c_char`
-/// service/port string (e.g. `getaddrinfo`, `ares_getaddrinfo`). 21 bytes
+/// service/port string (e.g. `getaddrinfo`). 21 bytes
 /// covers `u64::MAX` (20 digits) + NUL; `u16`/`u32` callers widen via `as u64`.
 #[inline]
 pub fn itoa_z(buf: &mut [u8; 21], n: u64) -> &crate::ZStr {

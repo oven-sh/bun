@@ -11,6 +11,7 @@ use bun_aot::load::source_provider::{
 use bun_aot::{SourceProvider, WithoutServices};
 use bun_ast::{ASTMemoryAllocator, Loader, Log, Msg, SideEffects};
 use bun_core::ZBox;
+use bun_core::scoped::SetForScope;
 use bun_js_parser::{Define, ExpandedImportMetaGlob};
 use bun_paths::{Path, to_native_in_place};
 use bun_react_compiler::Observer;
@@ -38,6 +39,7 @@ pub(crate) struct BuildContext {
 // SAFETY: immutable after its phase. `build` finishes setting up the carrier before `compile`
 // starts, and the fields read through this pointer do not change until `compile` returns.
 // `plugins.rs` alone makes a `&mut BundleV2` from it, under its lock.
+// Only `work_beside_engine` accesses the transpiler's log.
 unsafe impl Send for BuildContext {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for BuildContext {}
@@ -75,6 +77,7 @@ pub struct FileFinder(Resolver<'static>);
 
 // SAFETY: one thread at a time holds it. What it points to belongs to the transpiler it was made from, which is not
 // written while it lives, or to every resolver of the process, which share it under their own locks.
+// Only `find` and `is_named_by_tsconfig` use the resolver, after replacing `log`, which borrows the transpiler's log.
 unsafe impl Send for FileFinder {}
 
 impl FileFinder {
@@ -107,18 +110,24 @@ impl FileFinder {
         with_ast_scope(|_| self.find_in_ast_scope(search))
     }
 
+    pub fn is_named_by_tsconfig(&mut self, search: &FileSearch<'_>) -> bool {
+        with_ast_scope(|_| {
+            let unread_log = Log::init();
+            // SAFETY: the guard restores the previous `log` field before `unread_log` is dropped.
+            let log = unsafe { bun_ptr::detach_lifetime_ref(&unread_log) };
+            let mut resolver = SetForScope::new(&mut self.0, |it| &mut it.log, log);
+            let directory = bun_paths::to_native(to_native(search.directory));
+            resolver.is_named_by_tsconfig(&directory, search.specifier, import_kind(search.kind))
+        })
+    }
+
     // The resolver reads `package.json` and `tsconfig.json` into the thread's store of trees.
     fn find_in_ast_scope(&mut self, search: &FileSearch<'_>) -> FoundCode {
-        let resolver = &mut self.0;
-        let kind = match search.kind {
-            CodeImportKind::EntryPoint => bun_ast::ImportKind::EntryPointBuild,
-            CodeImportKind::Import => bun_ast::ImportKind::Stmt,
-            CodeImportKind::Require => bun_ast::ImportKind::Require,
-        };
-        let mut unread_log = Log::init();
-        // SAFETY: the resolver and `unread_log` outlive the guard.
-        let _log_scope =
-            unsafe { Resolver::scoped_log(&raw mut *resolver, NonNull::from(&mut unread_log)) };
+        let unread_log = Log::init();
+        // SAFETY: the guard restores the previous `log` field before `unread_log` is dropped.
+        let log = unsafe { bun_ptr::detach_lifetime_ref(&unread_log) };
+        let mut resolver = SetForScope::new(&mut self.0, |it| &mut it.log, log);
+        let kind = import_kind(search.kind);
         resolver.prefer_module_field = search.prefers_module_field;
         resolver.esm_failure = None;
         let mut directory =
@@ -156,6 +165,14 @@ impl FileFinder {
     }
 }
 
+fn import_kind(kind: CodeImportKind) -> bun_ast::ImportKind {
+    match kind {
+        CodeImportKind::EntryPoint => bun_ast::ImportKind::EntryPointBuild,
+        CodeImportKind::Import => bun_ast::ImportKind::Stmt,
+        CodeImportKind::Require => bun_ast::ImportKind::Require,
+    }
+}
+
 fn describe_failure(status: Status) -> FoundCode {
     let failure = match status {
         Status::InvalidModuleSpecifier => CodeFailure::InvalidModuleSpecifier,
@@ -184,7 +201,7 @@ pub(crate) fn with_test_context<R>(
 ) -> R {
     static OUTPUT: std::sync::Once = std::sync::Once::new();
     OUTPUT.call_once(bun_core::output::stdio::init);
-    let mut log = Log::init();
+    let log = Log::init();
     let event_loop = bun_event_loop::AnyEventLoop::default();
     let arena = Arena::new();
     let transform_options = crate::options::TransformOptions {
@@ -193,8 +210,7 @@ pub(crate) fn with_test_context<R>(
         ..Default::default()
     };
     let transpiler = arena.alloc(
-        Transpiler::init(&arena, &raw mut log, transform_options, None)
-            .expect("default options are valid"),
+        Transpiler::init(&arena, &log, transform_options, None).expect("default options are valid"),
     );
     configure(&mut transpiler.options);
     let mut bundle = BundleV2::init(
@@ -711,6 +727,21 @@ impl FilesForFileSystem {
     }
 }
 
+impl BundlerServices {
+    fn with_file_finder<R>(&self, ask: impl FnOnce(&mut FileFinder) -> R) -> R {
+        let idle = self.file_finders.lock().pop();
+        let create = || {
+            let conditions = [AOT_CONDITION.to_vec()];
+            // SAFETY: `build` keeps the carrier and its transpiler as they are until `shut_down` has returned.
+            unsafe { FileFinder::new(self.context.bundle().transpiler(), &conditions) }
+        };
+        let mut finder = idle.unwrap_or_else(create);
+        let answer = ask(&mut finder);
+        self.file_finders.lock().push(finder);
+        answer
+    }
+}
+
 impl SourceProvider for BundlerServices {
     fn work_beside_engine(&self, paths: &PathsOfProgram<'_>) {
         let wanted = &self.names_wanted;
@@ -731,6 +762,7 @@ impl SourceProvider for BundlerServices {
             .map(|it| pair(&it.source_path, &it.public_path))
             .collect();
         // SAFETY: the front end has ended, so no thread resolves or loads; `build`, which owns the carrier, waits in `bun_aot::compile`.
+        // The compiler has its own log, so no other thread uses `resolver.log`.
         let resolver = unsafe {
             &mut (*self.context.bundle_pointer().as_ptr())
                 .transpiler
@@ -787,16 +819,12 @@ impl SourceProvider for BundlerServices {
         self.plugins.is_some()
     }
 
+    fn is_named_by_tsconfig(&self, search: &FileSearch<'_>) -> bool {
+        self.with_file_finder(|finder| finder.is_named_by_tsconfig(search))
+    }
+
     fn find_file(&self, _host: &dyn Host, search: &FileSearch<'_>) -> FoundCode {
-        let idle = self.file_finders.lock().pop();
-        let create = || {
-            let conditions = [AOT_CONDITION.to_vec()];
-            // SAFETY: `build` keeps the carrier and its transpiler as they are until `shut_down` has returned.
-            unsafe { FileFinder::new(self.context.bundle().transpiler(), &conditions) }
-        };
-        let mut finder = idle.unwrap_or_else(create);
-        let found = finder.find(search);
-        self.file_finders.lock().push(finder);
+        let found = self.with_file_finder(|finder| finder.find(search));
         if let FoundCode::NotFound(failure) = found
             && failure.is_refusal_of_package_json()
             && search.kind != CodeImportKind::EntryPoint

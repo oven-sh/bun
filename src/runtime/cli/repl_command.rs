@@ -64,12 +64,15 @@ impl ReplCommand {
         // post-init below, like run_command.rs.
         let dns_order = DnsOrder::from_string(&ctx.runtime_options.dns_result_order)
             .unwrap_or_else(|| {
-                bun_core::pretty_errorln!("<r><red>error<r><d>:<r> Invalid DNS result order.");
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r><d>:<r> Invalid --dns-result-order: \"{}\". Must be \"verbatim\", \"ipv4first\" or \"ipv6first\"",
+                    bstr::BStr::new(&ctx.runtime_options.dns_result_order)
+                );
                 Global::exit(1);
             });
 
         let options = jsc::VirtualMachineInitOptions {
-            transform_options: core::mem::take(&mut ctx.args),
+            transform_options: ctx.args.clone(),
             argv: core::mem::take(&mut ctx.passthrough).leak(),
             debugger: core::mem::take(&mut ctx.runtime_options.debugger),
             global_cache: ctx.debug.global_cache,
@@ -106,7 +109,7 @@ impl ReplCommand {
             Global::exit(1);
         }
 
-        bun_http::async_http::load_env(vm.log_mut().unwrap(), vm.transpiler.get().env());
+        bun_http::async_http::load_env(vm.log, vm.transpiler.get().env());
         vm.load_extra_env();
 
         bun_jsc::virtual_machine::IS_MAIN_THREAD_VM.set(true);
@@ -133,10 +136,7 @@ impl ReplCommand {
         Output::flush();
         let writer = Output::error_writer_buffered();
         let _flush = Output::flush_guard();
-        if let Some(log) = vm.log.get() {
-            // SAFETY: log is a valid NonNull<Log> for the VM lifetime.
-            let _ = unsafe { (*log.as_ptr()).print(writer) };
-        }
+        let _ = vm.log.print(writer);
     }
 }
 
@@ -202,13 +202,10 @@ impl<'a, 'r> ReplRunner<'a, 'r> {
 
         // Set up require(), module, __filename, __dirname relative to cwd
         let cwd = bun_resolver::fs::FileSystem::get().top_level_dir_without_trailing_slash();
-        // SAFETY: cwd is a valid byte slice; FFI fn reads exactly `len` bytes.
         // C++ is `[[ZIG_EXPORT(check_slow)]]` → use the generated `bun_jsc::cpp` wrapper,
         // which opens a `TopExceptionScope` before the call (post-hoc `has_exception()`
         // would assert under `BUN_JSC_validateExceptionChecks=1`).
-        unsafe {
-            bun_jsc::cpp::Bun__REPL__setupGlobalRequire(global, cwd.as_ptr(), cwd.len())?;
-        }
+        bun_jsc::cpp::Bun__REPL__setupGlobalRequire(global, cwd)?;
 
         // Set timezone if specified
         // SAFETY: transpiler.env is a valid *mut Loader set during VM init.

@@ -1,6 +1,6 @@
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, isMacOS, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, tempDir, tls } from "harness";
 
 describe("heapStats() mimalloc integration", () => {
   test("mimalloc aggregate stats are present", () => {
@@ -63,6 +63,22 @@ describe("heapStats() mimalloc integration", () => {
     }
     void before;
   });
+
+  // A debug build pads every block.
+  test.concurrent.skipIf(isASAN || isDebug)(
+    "the receive buffer of an event loop has a page of its own size",
+    async () => {
+      const script = `
+      import { heapStats } from "bun:jsc";
+      const pages = heapStats({ dump: true }).mimallocDump.heaps.flatMap(heap => heap.pages);
+      console.log(pages.some(page => page.block_size > 512 * 1024 && page.block_size < 640 * 1024));
+    `;
+      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "inherit" });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("true\n");
+      expect(exitCode).toBe(0);
+    },
+  );
 
   // mimalloc tags its arena mmaps with an app-reserved VM tag (240-255). The old default,
   // 100, is VM_MEMORY_IOACCELERATOR, so profilers reported Bun's heap as GPU memory.
@@ -141,11 +157,14 @@ describe("heapStats() mimalloc integration", () => {
           "-e",
           `
           import { heapStats } from "bun:jsc";
+          import { readdirSync, readFileSync } from "node:fs";
           const rss = () => process.memoryUsage.rss() / 1048576;
           // the bytes the allocator handed back to the OS so far
           const purged = () => heapStats().mimalloc.purged / 1048576;
-          // The allocator starts its purge thread the first time a thread blocks.
-          await Bun.sleep(1);
+          // The allocator starts its purge thread the first time a thread blocks, which a timer that is due doesn't make it do.
+          const threads = () => readdirSync("/proc/self/task").map(id => readFileSync("/proc/self/task/" + id + "/comm", "utf8"));
+          for (const end = performance.now() + 30_000; !threads().includes("mi-scavenger\\n"); await Bun.sleep(1))
+            if (performance.now() > end) throw new Error("the purge thread did not start");
           const first = [], second = [];
           for (let i = 0; i < 32; i++) first.push(new Uint8Array(8 * 1024 * 1024).fill(1));
           for (let i = 0; i < 16; i++) second.push(new Uint8Array(8 * 1024 * 1024).fill(1));
@@ -293,4 +312,190 @@ describe("heapStats() mimalloc integration", () => {
       expect(perRequest).toBeLessThan(20);
     },
   );
+
+  // Linux only: reads /proc/self/smaps_rollup, as RssAnon is inexact on some kernels. Not ASAN: malloc is not mimalloc there.
+  test.concurrent.skipIf(!isLinux || isASAN)(
+    "the scratch of fs.readFileSync is resident only where it was written",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+        const fs = require("fs");
+        const page = Buffer.alloc(4096);
+        const anonymous = () => {
+          const fd = fs.openSync("/proc/self/smaps_rollup", "r");
+          const status = page.latin1Slice(0, fs.readSync(fd, page));
+          fs.closeSync(fd);
+          return Number(/^Anonymous:\\s+(\\d+) kB/m.exec(status)[1]);
+        };
+        // Leaves free blocks of the scratch's size that were used and given back: a zeroed allocation writes all of one.
+        let buffers = Array.from({ length: 48 }, () => new Uint8Array(256 * 1024).fill(1));
+        globalThis.kept = buffers.filter((_, index) => index % 6 === 0);
+        const full = anonymous();
+        buffers = null;
+        Bun.gc(true);
+        const deadline = performance.now() + 3000;
+        let before;
+        while (full - (before = anonymous()) < 256 * 20 && performance.now() < deadline) await Bun.sleep(20);
+        fs.readFileSync("/proc/self/status");
+        console.log(JSON.stringify({ purged: full - before, added: anonymous() - before }));
+        `,
+        ],
+        env: { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", MIMALLOC_PURGE_HOLES_LARGE_FLOOR: "0" },
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toMatch(/^\{.*\}\n$/);
+      const { purged, added } = JSON.parse(stdout);
+      // Half of the freed blocks: not every build gives all of them back.
+      expect(purged).toBeGreaterThanOrEqual(256 * 20);
+      expect(added).toBeLessThan(128);
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  const overSocket = (options: string, connect: string) => `
+    let chunks, left, done;
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      ${options}
+      socket: { data: (_, chunk) => void (chunks.push(Buffer.from(chunk)), (left -= chunk.length) || done(chunks)) },
+    });
+    const client = ${connect};
+    const transfer = () => {
+      chunks = [];
+      left = payload.length * 8;
+      for (let i = 0; i < 8; i++) client.write(payload);
+      return new Promise(resolve => (done = resolve));
+    };`;
+
+  // Linux only and not ASAN, as above.
+  test.concurrent.skipIf(!isLinux || isASAN).each([
+    ["fs.readFileSync", `const transfer = async () => [fs.readFileSync("large")];`],
+    [
+      "a pipe",
+      `const transfer = () => Array.fromAsync(Bun.spawn({ cmd: ["cat", ...Array(8).fill("large")], stdout: "pipe" }).stdout);`,
+    ],
+    ["a socket", overSocket("", `require("net").connect(server.port, "127.0.0.1")`)],
+    [
+      "a TLS socket",
+      overSocket(
+        `tls: ${JSON.stringify(tls)},`,
+        `require("tls").connect({ port: server.port, host: "127.0.0.1", rejectUnauthorized: false })`,
+      ),
+    ],
+  ])(
+    "a sleeping loop gives back the pages that a large read from %s left in its scratch",
+    async (_, setup) => {
+      using dir = tempDir("loop-scratch", { large: Buffer.alloc(240 * 1024, "a").toString() });
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+        const fs = require("fs");
+        const payload = fs.readFileSync("large");
+        ${setup}
+        // What was read stays alive, so that only the scratch can leave.
+        const kept = (globalThis.kept = []);
+        for await (const line of console) {
+          if (line === "exit") process.exit(0);
+          const chunks = await transfer();
+          kept.push(chunks);
+          console.log(
+            JSON.stringify({
+              largest: Math.max(...chunks.map(chunk => chunk.length)) >> 10,
+              intact: chunks.every(chunk => chunk.every(byte => byte === 97)),
+            }),
+          );
+        }
+        `,
+        ],
+        cwd: String(dir),
+        env: { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", BUN_JSC_useGC: "0" },
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const reader = proc.stdout.getReader();
+      const transfer = async () => {
+        proc.stdin.write("transfer\n");
+        await proc.stdin.flush();
+        let line = "";
+        while (!line.endsWith("\n")) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error("the child exited");
+          line += new TextDecoder().decode(value);
+        }
+        return JSON.parse(line);
+      };
+      const anonymous = async () =>
+        Number(/^Anonymous:\s+(\d+) kB/m.exec(await Bun.file(`/proc/${proc.pid}/smaps_rollup`).text())![1]);
+
+      const pageSize = Number(
+        /^KernelPageSize:\s+(\d+) kB/m.exec(await Bun.file(`/proc/${proc.pid}/smaps`).text())![1],
+      );
+
+      // A reading that comes more than a second after the transfer finds nothing left to give back: the next one may.
+      let released = 0;
+      let expected = 1;
+      for (let attempt = 0; attempt < 3 && released < expected; attempt++) {
+        const { largest, intact } = await transfer();
+        let before = await anonymous();
+        expect(intact).toBe(true);
+        // The first 32 KiB stay, only whole pages leave, and the kernel decides how much one read returns.
+        expected = largest - 32 - 2 * pageSize;
+        const started = performance.now();
+        // The allocator gives back what the transfer freed in the meantime.
+        while (performance.now() - started < 700) {
+          before = Math.min(before, await anonymous());
+          await Bun.sleep(50);
+        }
+        while ((released = before - (await anonymous())) < expected && performance.now() - started < 2000) {
+          await Bun.sleep(50);
+        }
+      }
+      expect(released).toBeGreaterThanOrEqual(expected);
+      expect((await transfer()).intact).toBe(true);
+      proc.stdin.write("exit\n");
+      await proc.stdin.flush();
+      expect(await proc.exited).toBe(0);
+    },
+    15_000,
+  );
 });
+
+// A pool thread that has slept for 100 ms hands its heap to the scavenger, which frees the pages that hold no block.
+// A debug build pads every block.
+test.concurrent.skipIf(isASAN || isDebug || !(isLinux || isMacOS))(
+  "node:fs calls that are far apart do not take a page each",
+  async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+      const { access } = require("node:fs/promises");
+      const pages = () => require("bun:jsc").heapStats().mimalloc.page_bins.find(bin => bin.block_size === 256).total;
+      const before = pages();
+      for (let i = 0; i < 10; i++) {
+        await access("/");
+        await Bun.sleep(150);
+      }
+      console.log(pages() - before);
+      `,
+      ],
+      env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(Number(stdout)).toBeLessThan(8);
+    expect(exitCode).toBe(0);
+  },
+);

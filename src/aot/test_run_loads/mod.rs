@@ -80,18 +80,18 @@ impl WhyEveryFile {
 
     fn notice(self) -> Option<&'static [u8]> {
         match self {
-            WhyEveryFile::NamesPlugin => Some(b"This names Bun.plugin"),
-            WhyEveryFile::LoadsFileUnderQuery => Some(b"This loads a file under a query"),
+            WhyEveryFile::NamesPlugin => Some(b"This uses Bun.plugin"),
+            WhyEveryFile::LoadsFileUnderQuery => Some(b"This loads a file with a query string"),
             WhyEveryFile::TakesOutUnderUnknownKey => Some(
-                b"This takes a module out of the table of loaded modules under a key that the build can't tell",
+                b"This deletes a module from require.cache under a key that the build can't work out",
             ),
             WhyEveryFile::HandsEntryOnUnderUnknownKey => Some(
-                b"This hands on an entry of the table of loaded modules under a key that the build can't tell",
+                b"This passes on an entry of require.cache under a key that the build can't work out",
             ),
             WhyEveryFile::HandsTableOn => Some(
-                b"This file hands the table of loaded modules on to code that may take anything out of it",
+                b"This file passes require.cache to code that may delete anything from it",
             ),
-            WhyEveryFile::StoresLoader => Some(b"This file may store a loader for a kind of file"),
+            WhyEveryFile::StoresLoader => Some(b"This file may register a loader for a file extension"),
             WhyEveryFile::ResetsModules => None,
         }
     }

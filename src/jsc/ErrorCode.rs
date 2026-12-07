@@ -9,38 +9,9 @@
 
 #![allow(non_upper_case_globals)]
 
-use core::ffi::c_void;
 use core::fmt::Arguments;
 
 use crate::{JSGlobalObject, JSPromise, JSValue, JsError};
-
-// ──────────────────────────────────────────────────────────────────────────
-// `JSGlobalObject` is currently defined twice during the port: the legacy
-// opaque stub at `crate::JSGlobalObject` (lib.rs) and the real port at
-// `crate::js_global_object::JSGlobalObject`. Both are `#[repr(C)]` zero-sized
-// opaque handles to the same C++ `JSC::JSGlobalObject`, so they are ABI-
-// identical and a `&T → *mut c_void` reinterpret is sound. `ErrorCode::fmt`
-// et al. are called from both sides; this trait erases the nominal split
-// until the stub is removed and `js_global_object::JSGlobalObject` becomes
-// the sole re-export.
-// ──────────────────────────────────────────────────────────────────────────
-pub trait GlobalObjectRef {
-    /// Raw `JSC::JSGlobalObject*` for FFI.
-    fn as_global_ptr(&self) -> *mut c_void;
-    /// `globalThis.vm().throwError(globalThis, value)`.
-    fn throw_js_value(&self, value: JSValue) -> JsError;
-}
-
-impl GlobalObjectRef for crate::JSGlobalObject {
-    #[inline]
-    fn as_global_ptr(&self) -> *mut c_void {
-        std::ptr::from_ref::<Self>(self).cast_mut().cast::<c_void>()
-    }
-    #[inline]
-    fn throw_js_value(&self, value: JSValue) -> JsError {
-        self.throw_value(value)
-    }
-}
 
 type ErrorCodeInt = u16;
 
@@ -75,31 +46,18 @@ impl ErrorCode {
     /// The C++ side picks the ctor / `.name` / `.code` from `errors[self.0]`.
     #[cold]
     #[inline(never)]
-    pub fn fmt<G: GlobalObjectRef + ?Sized>(self, global: &G, args: Arguments<'_>) -> JSValue {
+    pub fn fmt(self, global: &JSGlobalObject, args: Arguments<'_>) -> JSValue {
         let message = bun_core::String::create_format(args);
-        // `G` is one of the two `#[repr(C)]` opaque ZST `JSGlobalObject`
-        // handles (see `GlobalObjectRef` doc); `opaque_ref` is the safe
-        // ZST-handle deref proof (panics on null).
-        let global = JSGlobalObject::opaque_ref(global.as_global_ptr().cast::<JSGlobalObject>());
         Bun__createErrorWithCode(global, self, &message)
     }
 
     /// `Error.throw(this, globalThis, fmt, args)` — `.fmt` then
     /// `globalThis.throwValue`.
-    #[inline]
-    pub fn throw<G: GlobalObjectRef + ?Sized>(self, global: &G, args: Arguments<'_>) -> JsError {
-        throw_code(
-            JSGlobalObject::opaque_ref(global.as_global_ptr().cast::<JSGlobalObject>()),
-            self,
-            args,
-        )
+    #[cold]
+    #[inline(never)]
+    pub fn throw(self, global: &JSGlobalObject, args: Arguments<'_>) -> JsError {
+        global.throw_value(self.fmt(global, args))
     }
-}
-
-#[cold]
-#[inline(never)]
-fn throw_code(global: &JSGlobalObject, code: ErrorCode, args: Arguments<'_>) -> JsError {
-    global.throw_js_value(code.fmt(global, args))
 }
 
 impl From<ErrorCode> for &'static str {
@@ -130,13 +88,13 @@ unsafe extern "C" {
 /// Pending error (code + format args).
 /// Returned from `JSGlobalObject::err(code, args)` so callers can choose
 /// `.throw()` / `.to_js()` / `.reject()` at the use site.
-pub struct ErrorBuilder<'a, G: GlobalObjectRef + ?Sized = JSGlobalObject> {
-    pub global: &'a G,
+pub struct ErrorBuilder<'a> {
+    pub global: &'a JSGlobalObject,
     pub(crate) code: ErrorCode,
     pub args: Arguments<'a>,
 }
 
-impl<'a, G: GlobalObjectRef + ?Sized> ErrorBuilder<'a, G> {
+impl ErrorBuilder<'_> {
     /// Throw this error as a JS exception.
     #[inline]
     pub fn throw(self) -> JsError {
@@ -153,14 +111,7 @@ impl<'a, G: GlobalObjectRef + ?Sized> ErrorBuilder<'a, G> {
     #[inline]
     pub fn reject(self) -> JSValue {
         let v = self.code.fmt(self.global, self.args);
-        // `G` is one of the two `#[repr(C)]` opaque ZST `JSGlobalObject`
-        // handles (see `GlobalObjectRef` doc); both name the same C++ object,
-        // so reinterpreting the pointer for `JSPromise::rejected_promise`
-        // (which is still typed against the lib.rs stub) is sound. `opaque_ref`
-        // is the safe ZST-handle deref (panics on null).
-        let global: &JSGlobalObject =
-            JSGlobalObject::opaque_ref(self.global.as_global_ptr().cast::<JSGlobalObject>());
-        JSPromise::rejected_promise(global, v).to_js()
+        JSPromise::rejected_promise(self.global, v).to_js()
     }
 }
 

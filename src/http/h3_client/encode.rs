@@ -44,6 +44,10 @@ pub(crate) fn write_request(
 
     let mut buffer = RequestBuffer::default();
     let request = client.build_request(&mut buffer);
+    // lsxpack stores a field's length in 16 bits, so a longer method would be truncated.
+    if request.method.len() > usize::from(u16::MAX) {
+        return Err(crate::Error::HTTP3HeaderEncodingError);
+    }
     if verbose != HTTPVerboseLevel::None {
         let body = req_body.slice();
         crate::print_request(
@@ -133,6 +137,7 @@ pub(crate) fn write_request(
         HTTPStage::Body
     };
     client.state.response_stage = HTTPStage::Headers;
+    client.trace_request_stage();
 
     // For streaming bodies the JS sink waits for can_stream to start
     // pumping; report progress now so it begins.
@@ -144,7 +149,7 @@ pub(crate) fn write_request(
 
 /// Push as much of the request body onto `qs` as flow control allows. Called
 /// from `write_request`, `callbacks.on_stream_writable`, and
-/// `ClientSession.stream_body_by_http_id` (when the JS sink delivers more bytes).
+/// `ClientSession::stream_request_body` (when the JS sink delivers more bytes).
 pub(crate) fn drain_send_body(stream: &mut Stream, qs: &mut quic::Stream) {
     if stream.request_body_done {
         return;
@@ -182,13 +187,14 @@ pub(crate) fn drain_send_body(stream: &mut Stream, qs: &mut quic::Stream) {
             qs.shutdown();
             client.state.request_stage = HTTPStage::Done;
         } else if !drained {
-            qs.want_write(true);
+            qs.want_write();
         } else if data_len > 0 {
             locked.report_drain();
         }
         drop(locked);
         if stream.request_body_done {
             body.buffer = None;
+            client.trace_request_stage();
         }
         return;
     }
@@ -207,7 +213,8 @@ pub(crate) fn drain_send_body(stream: &mut Stream, qs: &mut quic::Stream) {
         stream.request_body_done = true;
         qs.shutdown();
         client.state.request_stage = HTTPStage::Done;
+        client.trace_request_stage();
     } else {
-        qs.want_write(true);
+        qs.want_write();
     }
 }

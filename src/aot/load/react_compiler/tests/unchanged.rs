@@ -261,10 +261,11 @@ fn generation_error_is_a_build_error() {
     compiler.report_compiler_error("Invalid type configuration for module", MAIN_PATH);
     let (log, has_internal_errors) = write_messages(&messages);
     assert!(!has_internal_errors);
-    assert_eq!((log.msgs.len(), log.errors), (1, 1));
+    assert_eq!((log.msgs.len(), log.errors.get()), (1, 1));
     let expected =
         b"React Compiler: Invalid type configuration for module in \"/project/main.tsx\"";
-    assert_eq!(&*log.msgs[0].data.text, expected);
+    let msgs = log.msgs.take();
+    assert_eq!(&*msgs[0].data.text, expected);
 }
 
 #[test]
@@ -276,7 +277,8 @@ fn unsupported_node_is_an_internal_error() {
     assert!(has_internal_errors);
     assert_eq!(log.msgs.len(), 1);
     let expected = b"React Compiler output has a EClass node in /project/main.tsx";
-    assert!(log.msgs[0].data.text.ends_with(expected));
+    let msgs = log.msgs.take();
+    assert!(msgs[0].data.text.ends_with(expected));
 }
 
 #[test]
@@ -324,6 +326,7 @@ fn name_that_binds_to_another_declaration_behind_the_writer_is_found() {
                 experimental_decorators: false,
                 every_file_is_a_module: true,
                 reads_jsdoc: true,
+                accepts_legacy_octal: false,
                 ignores_pure_comments: false,
             };
             parse_for_compile(arena, &options, text.as_bytes(), atoms)

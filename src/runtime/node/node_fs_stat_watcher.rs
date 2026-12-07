@@ -1,11 +1,11 @@
 use core::cell::Cell;
-use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering, fence};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
 use bun_core::strings;
 use bun_core::{Timespec, TimespecMockMode, ZBox, ZStr};
-use bun_event_loop::ConcurrentTask::{ConcurrentTask, Task};
+use bun_event_loop::ConcurrentTask::ConcurrentTask;
 use bun_io::JsKeepAlive;
 use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::node::PathLike;
@@ -13,7 +13,7 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, WorkPool, WorkPoolTask,
 };
-use bun_ptr::{BackRef, RefPtr, ThisPtr, ThreadSafeRefCount};
+use bun_ptr::{BackRef, CellExt as _, RefPtr, ThreadSafeRefCount};
 use bun_resolver::fs;
 use bun_sys::{self, PosixStat};
 use bun_threading::{Guarded, UnboundedQueue};
@@ -45,10 +45,12 @@ fn stat_to_js_stats(
 #[derive(bun_ptr::ThreadSafeRefCounted)]
 pub(crate) struct StatWatcherScheduler {
     current_interval: AtomicI32,
+    /// The shortest interval appended since the last pass was scheduled, which that pass may have missed. JS thread only.
+    appended_interval: Cell<Option<i32>>,
     /// Set by `timer_callback` immediately before scheduling `work_pool_callback`
     /// on the thread pool, cleared by `work_pool_callback` once it has finished
-    /// touching `watchers`. `shutdown_for_exit` spin-waits on this so it never
-    /// races the work-pool thread for the queue.
+    /// touching the watchers. `shutdown_for_exit` spin-waits on this so it never
+    /// races the work-pool thread for them.
     work_pool_in_flight: AtomicBool,
     /// Set by `shutdown_for_exit`. Once true, `work_pool_callback` stops
     /// rescheduling the timer (so no `Holder` task is left stranded in the
@@ -60,8 +62,13 @@ pub(crate) struct StatWatcherScheduler {
     vm: BackRef<VirtualMachine>,
     /// Held while the periodic stat pass is out on the pool (set in
     /// `timer_callback`, moved out by `work_pool_callback`).
-    pass: Cell<Option<StatPass>>,
-    watchers: WatcherQueue,
+    ticket: Cell<Option<bun_jsc::Ticket>>,
+    /// The watchers that no pass has seen yet.
+    watchers: UnboundedQueue<Appended>,
+    /// The others. Holds a ref on each.
+    scheduled: Guarded<Vec<Scheduled>>,
+    /// A watcher was closed since the last pass began.
+    any_closed: AtomicBool,
 
     pub(crate) event_loop_timer: EventLoopTimer,
 
@@ -76,42 +83,36 @@ struct StatPass {
     ticket: bun_jsc::Ticket,
 }
 
-/// Holds a ref on each watcher in it.
-#[derive(Default)]
-struct WatcherQueue(UnboundedQueue<StatWatcher>);
+/// What a pass needs to skip a watcher without touching it: most of a few thousand are not due.
+struct Scheduled {
+    last_check: Instant,
+    interval: i32,
+    watcher: RefPtr<StatWatcher>,
+}
 
-impl WatcherQueue {
-    fn push(&self, watcher: RefPtr<StatWatcher>) {
-        self.0.push(watcher.into_non_null());
+/// The ref that [`StatWatcherScheduler::append`] keeps.
+struct Appended(RefPtr<StatWatcher>);
+
+// SAFETY: only the hop of the initial stat appends, and a watcher has one.
+unsafe impl bun_ptr::IntrusivePtr for Appended {
+    type Target = StatWatcher;
+
+    fn into_raw(self) -> *mut StatWatcher {
+        self.0.into_raw()
     }
 
-    fn pop_all(&self) -> impl Iterator<Item = RefPtr<StatWatcher>> {
-        let mut batch = self.0.pop_batch().iterator();
-        core::iter::from_fn(move || {
-            let watcher = batch.next();
-            // SAFETY: the ref `push` gave up.
-            (!watcher.is_null()).then(|| unsafe { RefPtr::from_raw(watcher) })
-        })
+    unsafe fn from_raw(ptr: *mut StatWatcher) -> Self {
+        // SAFETY: fn contract.
+        Self(unsafe { RefPtr::from_raw(ptr) })
     }
 }
 
-// Intrusive `next`-link accessors for `UnboundedQueue<StatWatcher>`.
-//
-// SAFETY: all four route through the same `next: *mut StatWatcher` field; the
-// atomic variants reinterpret it as `AtomicPtr<StatWatcher>` (same size/align,
-// `addr_of!` preserves provenance).
-unsafe impl bun_threading::Linked for StatWatcher {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-        // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-        unsafe { core::ptr::addr_of!((*item).next) }
-    }
-}
+bun_core::intrusive_field!(StatWatcher, next: bun_threading::Link<Self>);
 
 impl Drop for StatWatcherScheduler {
     fn drop(&mut self) {
         assert!(
-            self.watchers.0.is_empty(),
+            self.watchers.is_empty() && self.scheduled.get_mut().is_empty(),
             "destroying StatWatcherScheduler while it still has watchers",
         );
     }
@@ -130,6 +131,7 @@ impl StatWatcherScheduler {
     pub(crate) fn init(vm: &VirtualMachine) -> RefPtr<StatWatcherScheduler> {
         RefPtr::new(StatWatcherScheduler {
             current_interval: AtomicI32::new(0),
+            appended_interval: Cell::new(None),
             work_pool_in_flight: AtomicBool::new(false),
             is_shutdown: AtomicBool::new(false),
             task: WorkPoolTask {
@@ -138,8 +140,10 @@ impl StatWatcherScheduler {
             },
             main_thread: thread::current().id(),
             vm: BackRef::new(vm),
-            pass: Cell::new(None),
-            watchers: WatcherQueue::default(),
+            ticket: Cell::new(None),
+            watchers: UnboundedQueue::default(),
+            scheduled: Guarded::init(Vec::new()),
+            any_closed: AtomicBool::new(false),
             event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::StatWatcherScheduler),
             ref_count: ThreadSafeRefCount::init(),
         })
@@ -153,16 +157,19 @@ impl StatWatcherScheduler {
         debug_assert!(!watcher.closed.load(Ordering::Relaxed));
         debug_assert!(watcher.next.is_null());
 
-        // Outlives the push: only this thread closes the watcher, and it holds a ref until then.
-        let this = watcher.scheduler.this_ptr();
+        let this = watcher.scheduler.clone();
         let interval = watcher.interval;
         debug_assert_eq!(this.main_thread, thread::current().id());
-        this.watchers.push(watcher);
+        this.watchers.push(Appended(watcher));
+        this.appended_interval
+            .update(|appended| Some(appended.map_or(interval, |appended| appended.min(interval))));
+        // Pairs with the fence in `work_pool_callback`: either it sees the watcher, or this sees its 0.
+        fence(Ordering::SeqCst);
         let current = this.get_interval();
         if current == 0 || current > interval {
             // we are not running or the new watcher has a smaller interval
             this.current_interval.store(interval, Ordering::Relaxed);
-            Self::set_timer(this, interval);
+            this.set_timer(interval);
         }
     }
 
@@ -171,12 +178,12 @@ impl StatWatcherScheduler {
     }
 
     /// Set the timer (this function is not thread safe, should be called only from the main thread)
-    fn set_timer(this: ThisPtr<Self>, interval: i32) {
+    fn set_timer(self: &RefPtr<Self>, interval: i32) {
         let timer_all = crate::jsc_hooks::timer_all();
 
         // if the interval is 0 means that we stop the timer
         if interval == 0 {
-            timer_all.remove(&this.event_loop_timer);
+            timer_all.remove(&self.event_loop_timer);
             return;
         }
 
@@ -184,14 +191,14 @@ impl StatWatcherScheduler {
         // deadline lives in the real heap and must be in real-clock units.
         timer_all.update(
             // SAFETY: a field projection of the live scheduler.
-            unsafe { &raw mut (*this.as_ptr()).event_loop_timer },
+            unsafe { &raw mut (*self.as_ptr()).event_loop_timer },
             &Timespec::ms_from_now(TimespecMockMode::ForceRealTime, i64::from(interval)),
         );
     }
 
-    pub(crate) fn timer_callback(this: ThisPtr<Self>) {
-        if this.vm().script_execution_status() != jsc::ScriptExecutionStatus::Running
-            || this.is_shutdown.load(Ordering::Relaxed)
+    pub(crate) fn timer_callback(self: RefPtr<Self>) {
+        if self.vm().script_execution_status() != jsc::ScriptExecutionStatus::Running
+            || self.is_shutdown.load(Ordering::Relaxed)
         {
             return;
         }
@@ -209,35 +216,31 @@ impl StatWatcherScheduler {
         // from `initial_stat_success_on_main_thread` while `self.task` is
         // still in flight, so guard here: if already in flight, re-arm the
         // one-shot timer and try again next fire. `work_pool_callback` clears
-        // the flag on exit; the re-arm must be unconditional because its
-        // `!contain_watchers` branch stores `current_interval = 0` directly
-        // (no `set_interval` / no timer update) and can race an `append()`
-        // that landed after its `pop_batch()`, which would otherwise leave a
-        // live watcher with the timer disarmed. `.max(5)` matches the clamp
-        // applied to every watcher interval in `StatWatcher::init`.
-        if this.work_pool_in_flight.swap(true, Ordering::AcqRel) {
-            Self::set_timer(this, this.get_interval().max(5));
+        // the flag on exit; the re-arm must be unconditional because a pass
+        // that found no watchers posts no timer update, also if an
+        // `append()` lands before it clears the flag. `.max(5)` matches the
+        // clamp applied to every watcher interval in `StatWatcher::init`.
+        if self.work_pool_in_flight.swap(true, Ordering::AcqRel) {
+            self.set_timer(self.get_interval().max(5));
             return;
         }
 
-        this.pass.set(Some(StatPass {
-            scheduler: RefPtr::from_this(this),
-            ticket: this.vm().ticket(),
-        }));
-        // SAFETY: a field projection of the live scheduler.
-        WorkPool::schedule(unsafe { &raw mut (*this.as_ptr()).task });
+        self.appended_interval.set(None);
+        self.ticket.set(Some(self.vm().ticket()));
+        // SAFETY: not in flight, and `work_pool_callback` adopts the ref.
+        unsafe { WorkPool::schedule(&raw mut (*self.into_raw()).task) };
     }
 
     /// Thread-pool callback (safe fn — coerces to the `WorkPoolTask.callback`
     /// field type at the struct-init site in `init`).
     fn work_pool_callback(task: *mut WorkPoolTask) {
-        // SAFETY: `task` is the field `timer_callback` scheduled, and `pass` keeps its owner
-        // alive. Moved out before anything is posted: the JS thread may re-arm (and store the
-        // next pass) as soon as it hears from this one.
-        let pass = unsafe { &*bun_core::from_field_ptr!(StatWatcherScheduler, task, task) }
-            .pass
-            .take()
-            .expect("set by timer_callback");
+        // SAFETY: `task` is the field `timer_callback` scheduled, giving up a ref on its owner.
+        let scheduler = unsafe {
+            RefPtr::from_raw(bun_core::from_field_ptr!(StatWatcherScheduler, task, task))
+        };
+        // Before anything is posted: the JS thread may store the next one as soon as it hears from this pass.
+        let ticket = scheduler.ticket.take().expect("set by timer_callback");
+        let pass = StatPass { scheduler, ticket };
         let this = &pass.scheduler;
 
         // Instant.now will not fail on our target platforms.
@@ -245,36 +248,52 @@ impl StatWatcherScheduler {
 
         let mut min_interval: i32 = i32::MAX;
         let mut closest_next_check: u64 = u64::try_from(min_interval).expect("int cast");
-        let mut contain_watchers = false;
-        for w in this.watchers.pop_all() {
-            if w.closed.load(Ordering::Relaxed) {
-                continue;
-            }
-            contain_watchers = true;
-
+        // Before the queue is taken and `closed` is read: what is closed later raises the flag again.
+        let any_closed = this.any_closed.swap(false, Ordering::Acquire);
+        let mut scheduled = this.scheduled.lock();
+        for Appended(watcher) in this.watchers.pop_batch() {
+            scheduled.push(Scheduled {
+                last_check: watcher.created,
+                interval: watcher.interval,
+                watcher,
+            });
+        }
+        scheduled.retain_mut(|it| {
             let time_since =
-                u64::try_from(now.duration_since(w.last_check.get()).as_nanos()).expect("int cast");
-            let interval = u64::try_from(w.interval).expect("int cast") * 1_000_000;
+                u64::try_from(now.duration_since(it.last_check).as_nanos()).expect("int cast");
+            let interval = u64::try_from(it.interval).expect("int cast") * 1_000_000;
+            let is_due = time_since >= interval.saturating_sub(500);
 
-            if time_since >= interval.saturating_sub(500) {
-                w.last_check.set(now);
-                StatWatcher::restat(&w, &pass.ticket);
+            if (any_closed || is_due) && it.watcher.closed.load(Ordering::Relaxed) {
+                return false;
+            }
+            if is_due {
+                it.last_check = now;
+                it.watcher.restat(&pass.ticket);
             } else {
                 closest_next_check = (interval - time_since).min(closest_next_check);
             }
-            min_interval = min_interval.min(w.interval);
-            this.watchers.push(w);
+            min_interval = min_interval.min(it.interval);
+            true
+        });
+        if scheduled.len() < scheduled.capacity() / 4 {
+            scheduled.shrink_to_fit();
         }
+        let contain_watchers = !scheduled.is_empty();
+        drop(scheduled);
 
-        let rearm = contain_watchers && !this.is_shutdown.load(Ordering::Relaxed);
-        let interval = if rearm {
+        let interval = if contain_watchers {
             // choose the smallest interval or the closest time to the next check
             min_interval.min(i32::try_from(closest_next_check).expect("int cast"))
         } else {
             0
         };
         this.current_interval.store(interval, Ordering::Relaxed);
-        // Publish the queue writes above before declaring the work-pool hop
+        // Pairs with the fence in `append`.
+        fence(Ordering::SeqCst);
+        let rearm = (contain_watchers || !this.watchers.is_empty())
+            && !this.is_shutdown.load(Ordering::Relaxed);
+        // Publish the writes above before declaring the work-pool hop
         // finished; `shutdown_for_exit` Acquire-loads this and then drains.
         this.work_pool_in_flight.store(false, Ordering::Release);
         if rearm {
@@ -285,15 +304,15 @@ impl StatWatcherScheduler {
         }
     }
 
-    /// Drain every queued [`StatWatcher`] and release the per-VM scheduler ref
+    /// Drain every [`StatWatcher`] and release the per-VM scheduler ref
     /// stored in `RuntimeState`. Runs on the JS thread during `global_exit` /
     /// worker shutdown, before JSC teardown, so each watcher can still be
     /// `close()`'d (downgrades its `JsRef` Strong) and so `finalize()` —
     /// reached from `lastChanceToFinalize` — drops the last ref.
     ///
-    /// Without this the queue forms a refcount cycle at exit
-    /// (`scheduler.watchers` → `StatWatcher` → `StatWatcher.scheduler`) and
-    /// every still-queued watcher leaks.
+    /// Without this `watchers` and `scheduled` form a refcount cycle at exit
+    /// (scheduler → `StatWatcher` → `StatWatcher.scheduler`) and every
+    /// watcher in them leaks.
     pub(crate) fn shutdown_for_exit(vm: &VirtualMachine) {
         let Some(this) = crate::jsc_hooks::stat_watcher_scheduler(vm).take() else {
             return;
@@ -303,16 +322,19 @@ impl StatWatcherScheduler {
         this.is_shutdown.store(true, Ordering::Relaxed);
         // Disarm the event-loop timer so `timer_callback` cannot schedule a new
         // work-pool task after we've waited below.
-        Self::set_timer(this.this_ptr(), 0);
+        this.set_timer(0);
 
-        // Wait for any in-flight work-pool task to finish touching `watchers`.
-        // The task is bounded (one stat per queued watcher) so this is a short
+        // Wait for any in-flight work-pool task to finish touching the watchers.
+        // The task is bounded (one stat per watcher) so this is a short
         // spin in the rare case it overlaps.
         while this.work_pool_in_flight.load(Ordering::Acquire) {
             core::hint::spin_loop();
         }
 
-        for w in this.watchers.pop_all() {
+        let scheduled = core::mem::take(&mut *this.scheduled.lock());
+        let scheduled = scheduled.into_iter().map(|it| it.watcher);
+        let appended = this.watchers.pop_batch().map(|it| it.0);
+        for w in scheduled.chain(appended) {
             if !w.closed.load(Ordering::Relaxed) {
                 // Downgrade the `JsRef` Strong so the JS wrapper becomes
                 // collectible at `lastChanceToFinalize`.
@@ -327,9 +349,8 @@ impl StatWatcherScheduler {
 // R-2 (host-fn re-entrancy): every JS-exposed method takes `&self`; per-field
 // interior mutability via `Cell` (Copy) / `JsCell` (non-Copy). `closed` is
 // `AtomicBool` because it is genuinely cross-thread (written by `close()` on
-// the JS thread, read by the work-pool callback). `last_check` is `Cell`
-// (worker-thread-only after init); `persistent`/`poll_ref`/`this_value` are
-// JS-thread-only. Read-only-after-construction fields stay bare.
+// the JS thread, read by the work-pool callback).
+// `persistent`/`poll_ref`/`this_value` are JS-thread-only. Read-only-after-construction fields stay bare.
 /// `StatWatcher`, declared in `node_fs_stat_watcher.bind.ts`.
 #[derive(bun_ptr::ThreadSafeRefCounted)]
 pub(crate) struct StatWatcher {
@@ -342,13 +363,13 @@ pub(crate) struct StatWatcher {
 
     ref_count: ThreadSafeRefCount<StatWatcher>,
 
-    /// Closed is set to true to tell the scheduler to remove from list and deref.
+    /// Set by `mark_closed`, which tells the scheduler to drop its ref.
     closed: AtomicBool,
     path: ZBox, // owned NUL-terminated path; was `[:0]u8` allocSentinel'd + freed in deinit (Drop frees)
     persistent: Cell<bool>,
     bigint: bool,
     interval: i32,
-    last_check: Cell<Instant>,
+    created: Instant,
 
     // JSC_BORROW per LIFETIMES.tsv — global outlives every watcher; `BackRef`
     // gives safe `&JSGlobalObject` projection (Deref) at every read site.
@@ -363,7 +384,7 @@ pub(crate) struct StatWatcher {
     scheduler: RefPtr<StatWatcherScheduler>,
 
     /// Armed until `close()`: the watcher closes with the context that started it.
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
 bun_jsc::impl_abort_handle_owner!(StatWatcher, abort_handle, |this, _cause| {
@@ -377,7 +398,7 @@ impl Drop for StatWatcher {
     fn drop(&mut self) {
         log!("deinit {:x}", std::ptr::from_ref(self) as usize);
         // The watcher leaves its context in `close()`, NOT here: the last
-        // `deref` can happen on the work-pool thread (queue ref dropped in
+        // `deref` can happen on the work-pool thread (ref dropped in
         // `work_pool_callback` / `InitialStatTask`). Every drop of an armed
         // watcher is preceded by a JS-thread `close()` (the Strong `this_value`
         // self-ref keeps the wrapper alive until `close()` downgrades it, so
@@ -397,28 +418,28 @@ impl StatWatcher {
     }
 
     fn lazy_scheduler(vm: &VirtualMachine) -> RefPtr<StatWatcherScheduler> {
-        crate::jsc_hooks::stat_watcher_scheduler(vm).with_mut(|slot| {
+        crate::jsc_hooks::stat_watcher_scheduler(vm).with_taken(|slot| {
             slot.get_or_insert_with(|| StatWatcherScheduler::init(vm))
                 .clone()
         })
     }
 
     /// Pool thread → JS thread, where `hop` runs unless the VM is tearing down.
-    fn post_to_js_thread(this: RefPtr<Self>, hop: StatWatcherHop, ticket: &bun_jsc::Ticket) {
-        this.pending_hop.set(hop as u8);
-        ticket.post(ConcurrentTask::create(Task::from_ref::<Self>(this)));
+    fn post_to_js_thread(self: RefPtr<Self>, hop: StatWatcherHop, ticket: &bun_jsc::Ticket) {
+        self.pending_hop.set(hop as u8);
+        ticket.post(ConcurrentTask::create::<Self>(self));
     }
 
     /// JS thread dispatch of a [`post_to_js_thread`](Self::post_to_js_thread) hop.
-    pub(crate) fn run_hop(this: RefPtr<Self>) -> bun_event_loop::JsResult<()> {
-        match this.pending_hop.get() {
+    pub(crate) fn run_hop(self: RefPtr<Self>) -> bun_event_loop::JsResult<()> {
+        match self.pending_hop.get() {
             x if x == StatWatcherHop::InitialStatSuccess as u8 => {
-                Self::initial_stat_success_on_main_thread(this)
+                self.initial_stat_success_on_main_thread()
             }
             x if x == StatWatcherHop::InitialStatError as u8 => {
-                Self::initial_stat_error_on_main_thread(this)
+                self.initial_stat_error_on_main_thread()
             }
-            _ => this.swap_and_call_listener_on_main_thread(),
+            _ => self.swap_and_call_listener_on_main_thread(),
         }
     }
 
@@ -467,45 +488,52 @@ impl StatWatcher {
         }
         let el_ctx = self.ctx.loop_ctx();
         self.poll_ref.unref(el_ctx);
-        self.closed.store(true, Ordering::Relaxed);
+        self.mark_closed();
         self.this_value.with_mut(|r| r.downgrade());
     }
 
-    /// The scheduler holds its own ref; `closed` tells it to drop it.
+    /// The scheduler holds its own ref; `mark_closed` tells it to drop it.
     pub(crate) fn finalize(&self) {
         log!("Finalize\n");
-        self.closed.store(true, Ordering::Relaxed);
+        self.mark_closed();
     }
 
-    fn initial_stat_success_on_main_thread(this: RefPtr<Self>) -> bun_event_loop::JsResult<()> {
-        if this.closed.load(Ordering::Relaxed) {
+    fn mark_closed(&self) {
+        if !self.closed.swap(true, Ordering::Relaxed) {
+            // Publishes `closed` to the pass that takes the flag.
+            self.scheduler.any_closed.store(true, Ordering::Release);
+        }
+    }
+
+    fn initial_stat_success_on_main_thread(self: RefPtr<Self>) -> bun_event_loop::JsResult<()> {
+        if self.closed.load(Ordering::Relaxed) {
             return Ok(());
         }
 
-        let Some(js_this) = this.this_value.get().try_get() else {
+        let Some(js_this) = self.this_value.get().try_get() else {
             return Ok(());
         };
-        let global_this = this.global_this();
+        let global_this = self.global_this();
 
         // Propagated to the task fold: reporting here would leave a
         // termination pending for the next queued task's JS entry.
-        let jsvalue = stat_to_js_stats(global_this, &this.get_last_stat(), this.bigint)?;
+        let jsvalue = stat_to_js_stats(global_this, &self.get_last_stat(), self.bigint)?;
         js::prev_stat_set_cached(js_this, global_this, jsvalue);
 
-        StatWatcherScheduler::append(this);
+        StatWatcherScheduler::append(self);
         Ok(())
     }
 
-    fn initial_stat_error_on_main_thread(this: RefPtr<Self>) -> bun_event_loop::JsResult<()> {
-        if this.closed.load(Ordering::Relaxed) {
+    fn initial_stat_error_on_main_thread(self: RefPtr<Self>) -> bun_event_loop::JsResult<()> {
+        if self.closed.load(Ordering::Relaxed) {
             return Ok(());
         }
 
-        let Some(js_this) = this.this_value.get().try_get() else {
+        let Some(js_this) = self.this_value.get().try_get() else {
             return Ok(());
         };
-        let global_this = this.global_this();
-        let jsvalue = stat_to_js_stats(global_this, &this.get_last_stat(), this.bigint)?;
+        let global_this = self.global_this();
+        let jsvalue = stat_to_js_stats(global_this, &self.get_last_stat(), self.bigint)?;
         js::prev_stat_set_cached(js_this, global_this, jsvalue);
 
         let result = js::listener_get_cached(js_this).unwrap().call(
@@ -517,8 +545,8 @@ impl StatWatcher {
         // Append to the scheduler before propagating a listener error so the
         // watcher keeps running after a throwing listener (Node semantics).
         // `append` does not enter JS, so it is safe with an exception pending.
-        if !this.closed.load(Ordering::Relaxed) {
-            StatWatcherScheduler::append(this);
+        if !self.closed.load(Ordering::Relaxed) {
+            StatWatcherScheduler::append(self);
         }
 
         // Propagate to the dispatcher: `report_error_or_terminate` reports a
@@ -530,16 +558,16 @@ impl StatWatcher {
     }
 
     /// Pool thread (the scheduler's pass).
-    fn restat(this: &RefPtr<Self>, ticket: &bun_jsc::Ticket) {
+    fn restat(self: &RefPtr<Self>, ticket: &bun_jsc::Ticket) {
         log!("recalling stat");
-        let stat = restat_impl(&this.path);
+        let stat = restat_impl(&self.path);
         let res = match stat {
             Ok(res) => res,
             // SAFETY: all-zero is a valid PosixStat (POD #[repr(C)])
             Err(_) => bun_core::ffi::zeroed::<PosixStat>(),
         };
 
-        let last_stat = this.get_last_stat();
+        let last_stat = self.get_last_stat();
 
         // Ignore atime changes when comparing stats
         // Compare field-by-field to avoid false positives from padding bytes
@@ -563,8 +591,9 @@ impl StatWatcher {
             return;
         }
 
-        this.set_last_stat(&res);
-        Self::post_to_js_thread(this.clone(), StatWatcherHop::Changed, ticket);
+        self.set_last_stat(&res);
+        self.clone()
+            .post_to_js_thread(StatWatcherHop::Changed, ticket);
     }
 
     /// After a restat found the file changed, this calls the listener function.
@@ -621,7 +650,7 @@ impl StatWatcher {
             bigint: args.bigint,
             interval: 5.max(args.interval),
             // Instant.now will not fail on our target platforms.
-            last_check: Cell::new(Instant::now()),
+            created: Instant::now(),
             global_this: args.global_this,
             this_value: JsCell::new(JsRef::empty()),
             poll_ref: JsKeepAlive::default(),
@@ -756,13 +785,13 @@ pub(crate) enum StatWatcherHop {
     Changed = 3,
 }
 
-impl bun_event_loop::RefTask for StatWatcher {
+impl bun_event_loop::Taskable for StatWatcher {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::StatWatcherHop;
-    type Ref = RefPtr<Self>;
-    fn release_unrun(_: Self::Ref) {}
+    type Payload = RefPtr<Self>;
+    fn release_unrun(_: Self::Payload) {}
     /// The watcher closes with the context that started it (`abort_handle`); a hop that arrives
     /// afterwards finds it closed.
-    fn context(_: &Self::Ref) -> bun_event_loop::ContextId {
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }
@@ -800,7 +829,7 @@ impl InitialStatTask {
                 StatWatcherHop::InitialStatError
             }
         };
-        StatWatcher::post_to_js_thread(self.watcher, hop, &self.ticket);
+        self.watcher.post_to_js_thread(hop, &self.ticket);
     }
 }
 
@@ -813,8 +842,14 @@ impl StatWatcherTimerUpdate {
     pub(crate) fn run(self: Box<Self>) {
         // `bun test --isolate` retires a file's scheduler and goes on ticking.
         if !self.scheduler.is_shutdown.load(Ordering::Relaxed) {
-            let interval = self.scheduler.get_interval();
-            StatWatcherScheduler::set_timer(self.scheduler.this_ptr(), interval);
+            let mut interval = self.scheduler.get_interval();
+            if let Some(appended) = self.scheduler.appended_interval.get()
+                && (interval == 0 || interval > appended)
+            {
+                interval = appended;
+                (self.scheduler.current_interval).store(interval, Ordering::Relaxed);
+            }
+            self.scheduler.set_timer(interval);
         }
     }
 }

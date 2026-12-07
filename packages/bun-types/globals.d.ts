@@ -2019,6 +2019,7 @@ declare var Response: Bun.__internal.UseLibDomIfAvailable<
      *
      * @param body Value to serialize with `JSON.stringify`
      * @param init Options for the response
+     * @throws {TypeError} If `JSON.stringify(body)` returns `undefined`, as it does for `undefined`, a symbol or a function
      * @link https://github.com/whatwg/fetch/issues/1389
      */
     json(body?: any, init?: ResponseInit | number): Response;
@@ -2174,6 +2175,10 @@ interface BunFetchRequestInit extends RequestInit {
    * default (h2 is offered iff the flag is on). `"h2"`, `"h3"` and `"h1"`
    * are aliases.
    *
+   * Without this option, a request the server refuses over HTTP/2 with
+   * `HTTP_1_1_REQUIRED` before sending a response is sent again over
+   * HTTP/1.1, unless its body is a stream.
+   *
    * Requires `https`. Not part of the Fetch API specification.
    * @experimental
    */
@@ -2184,6 +2189,11 @@ interface BunFetchRequestInit extends RequestInit {
    * body is not decompressed and the `Content-Encoding` header is preserved.
    * This can improve performance when you handle compressed data yourself or
    * forward it as-is.
+   *
+   * If the response ends before the compressed data does, Bun gives you the
+   * bytes it decoded. To reject such a response, pass `false` and pipe the body
+   * through a `DecompressionStream`.
+   *
    * Not part of the Fetch API specification.
    *
    * @default true

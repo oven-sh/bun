@@ -8,7 +8,7 @@ const {
   kWaitForProxyTunnel,
   kPerRequestCheckServerIdentity,
 } = require("internal/http");
-const { getLazy, kEmptyObject, once } = require("internal/shared");
+const { getLazy, kEmptyObject, once, builtinChannel } = require("internal/shared");
 const { validateNumber, validateOneOf, validateString } = require("internal/validators");
 const { isIP } = require("internal/net/isIP");
 const { kDestroyOnRead } = require("internal/net/symbols");
@@ -80,7 +80,7 @@ function Agent(options): void {
 
   const proxyEnv = this.options.proxyEnv;
   if (typeof proxyEnv === "object" && proxyEnv !== null) {
-    this[kProxyConfig] = parseProxyConfigFromEnv(proxyEnv, this.protocol, this.keepAlive);
+    this[kProxyConfig] = parseProxyConfigFromEnv(proxyEnv, this.protocol);
     $debug(`new ${this.protocol} agent with proxy config`, this[kProxyConfig]);
   }
 
@@ -107,7 +107,7 @@ function Agent(options): void {
     // Bytes a freed socket holds or receives have no request: the next request
     // would parse them as its response (https://hackerone.com/reports/3582376).
     // Destroy it here if they are buffered, in node:net if they arrive later.
-    if (socket.readableLength > 0) {
+    if (socket.readableLength > 0 || socket.readableEnded) {
       $debug("BUFFERED DATA on FREE socket - destroying poisoned socket");
       socket.destroy();
       return;
@@ -241,10 +241,16 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
   return name;
 };
 
+const onClientRequestErrorChannel = builtinChannel("http.client.request.error");
+
 function handleSocketAfterProxy(err, req) {
   if (err.code === "ERR_PROXY_TUNNEL") {
     if (err.proxyTunnelTimeout) {
       req.emit("timeout"); // Propagate the timeout from the tunnel to the request.
+    }
+    // Node does not publish this one.
+    if (onClientRequestErrorChannel.hasSubscribers) {
+      onClientRequestErrorChannel.publish({ request: req, error: err });
     }
     req.emit("error", err);
   }

@@ -1,5 +1,5 @@
 use super::SourceDialect;
-use super::mentions::mentioned_id;
+use super::mentions::{STEPS_CLIMBED_WITHOUT_NOTES, mentioned_id};
 use super::resolver::{
     ExprState, HolderKind, HooksOfInstanceof, ResolvedValue, Resolver, is_of_loader,
 };
@@ -113,10 +113,44 @@ impl Resolver<'_, '_> {
         value.is_some_and(|value| value.path.id == BuiltinId::ModuleObjectExports)
     }
 
+    /// The outermost operator of a row of `||`, `??` and `&&` that may answer with what `operand` answers.
+    pub(super) fn find_end_of_row(&self, operand: ExprId) -> ExprId {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let mut node = operand;
+        let mut climbed = Vec::new();
+        while let Parent::Expr(parent) = bound.parent_of_expr(node)
+            && match hir[parent].kind {
+                ExprKind::Binary { op, right, .. } => match op {
+                    BinOp::Or | BinOp::Nullish => true,
+                    BinOp::And => node == right,
+                    _ => false,
+                },
+                _ => false,
+            }
+        {
+            node = parent;
+            if let Some(&end) = self.ends_of_rows.borrow().get(&node) {
+                node = end;
+                break;
+            }
+            climbed.push(node);
+        }
+        if !climbed.is_empty() {
+            let mut ends = self.ends_of_rows.borrow_mut();
+            ends.extend(climbed.into_iter().map(|expr| (expr, node)));
+        }
+        node
+    }
+
     pub(super) fn classify_use(&self, e: ExprId) -> MentionUse {
         let input = self.input;
         let mut node = e;
+        let mut steps = 0;
         loop {
+            steps += 1;
+            if steps % STEPS_CLIMBED_WITHOUT_NOTES == 0 {
+                node = self.find_end_of_row(node);
+            }
             let flow = match input.bound.parent_of_expr(node) {
                 Parent::Expr(parent) => self.classify_expr_parent(e, node, parent),
                 Parent::Stmt(stmt) => {
@@ -339,7 +373,7 @@ impl Resolver<'_, '_> {
                     && self.input.runs_tests
                     && writes_on_first_operand(builtin)
                     && !self.is_of_loader(operand)
-                    && !self.exposes_first_operand(call, builtin) =>
+                    && !self.exposes_first_operand(call, operand, builtin) =>
             {
                 MentionUse::Inspected
             }
@@ -417,7 +451,12 @@ impl Resolver<'_, '_> {
             return false;
         }
         let mut node = e;
+        let mut steps = 0;
         loop {
+            steps += 1;
+            if steps % STEPS_CLIMBED_WITHOUT_NOTES == 0 {
+                node = self.find_end_of_row(node);
+            }
             let parent = match bound.parent_of_expr(node) {
                 Parent::Expr(parent) => parent,
                 Parent::PropKey(_)

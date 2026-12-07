@@ -60,6 +60,8 @@ feature Archive "Bun.Archive"
 
 feature Semver "Bun.semver"
 
+feature Diff "Bun.diff"
+
 feature Ansi "Bun.sliceAnsi and Bun.wrapAnsi"
 
 feature EscapeHtml "Bun.escapeHTML"
@@ -93,6 +95,7 @@ feature BunJsc "bun:jsc"
 feature ModuleGraph "Bun.ModuleGraph"
 
 feature Valkey "Bun.redis and Bun.RedisClient"
+  cxx-function create_no_js_no_pubsub JSValkeyClient>::create_no_js_no_pubsub$
 
 feature RuntimeTranspiler "Bun.Transpiler and the transpiler for code loaded at run time"
   minimum 700000
@@ -145,8 +148,8 @@ feature ChildProcess "child process support"
 feature Sockets "Bun.listen, Bun.connect and node:net"
 
 feature Dns "Bun.dns and node:dns"
-  minimum 100000 elf
-  minimum 100000 macho
+  minimum 40000 elf
+  minimum 40000 macho
 
 feature BunUtilities "Bun.stripANSI, Bun.mmap, Bun.which, Bun.indexOfLine, Bun.sleep, Bun.sleepSync, Bun.gc, Bun.shrink, Bun.allocUnsafe, Bun.nanoseconds, Bun.peek and Bun.concatArrayBuffers"
 
@@ -175,19 +178,20 @@ feature Http3 "HTTP/3 in Bun.serve and fetch"
   cxx-function H3 (^|\s)uWS::H3\w*::
 
 feature TlsSockets "TLS sockets and servers"
-  cxx-function uWS uWS::(TemplatedApp|HttpContext|HttpContextData|HttpResponse|HttpResponseData|AsyncSocket|WebSocket|WebSocketContext|WebSocketContextData)<(?:true|1)[,>]
+  cxx-function uWS uWS::(TemplatedApp|HttpContext|HttpContextData|HttpResponse|HttpResponseData|AsyncSocket)<(?:true|1)[,>]
 
 feature X509 "crypto.X509Certificate and crypto.KeyObject"
 
 feature Tls "TLS"
   c-function us_internal_ssl_attach us_internal_ssl_detach us_internal_ssl_close us_internal_ssl_shutdown
   c-function us_internal_ssl_on_open us_internal_ssl_on_data us_internal_ssl_on_writable us_internal_ssl_on_timeout
-  c-function us_internal_ssl_on_end us_internal_ssl_on_end_after_rejected_send us_internal_ssl_on_close
+  c-function us_internal_ssl_on_end us_internal_ssl_close_after_rejected_send us_internal_ssl_on_close
   c-function us_internal_ssl_write us_internal_ssl_writev us_internal_ssl_fatal_write_error us_internal_ssl_spill_pending
-  c-function us_internal_ssl_is_shut_down us_internal_ssl_is_low_prio us_internal_ssl_is_handshake_finished
-  c-function us_internal_ssl_handshake_callback_has_fired us_internal_ssl_get_native_handle us_internal_ssl_verify_error
-  c-function us_internal_ssl_sni_servername us_internal_ssl_socket_relocated us_internal_ssl_ctx_up_ref us_internal_ssl_ctx_unref
+  c-function us_internal_ssl_is_shut_down us_internal_ssl_is_low_prio
+  c-function us_internal_ssl_get_native_handle us_internal_ssl_verify_error
+  c-function us_internal_ssl_sealed_close_notify us_internal_ssl_socket_relocated us_internal_ssl_ctx_up_ref us_internal_ssl_ctx_unref
   c-function us_internal_free_loop_ssl_data
+  c-function us_internal_ssl_trim_scratch
 
 feature BunInfo "the development server's /bun:info route"
 

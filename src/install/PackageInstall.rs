@@ -11,9 +11,9 @@ use bun_semver::String as SemverString;
 #[cfg(not(windows))]
 use bun_sys::OpenDirOptions;
 use bun_sys::{self as sys, Dir, EntryKind, Fd, walker_skippable};
-#[cfg(windows)]
-use bun_threading::WaitGroup;
 use bun_threading::thread_pool::Batch;
+#[cfg(windows)]
+use bun_threading::wait_group::{Pending, WaitGroup};
 use bun_threading::work_pool::{OwnedTask, Task as WorkPoolTask};
 
 use crate::package_installer::NodeModulesFolder;
@@ -30,6 +30,7 @@ pub struct PackageInstall<'a> {
     /// the `CacheDirectory`, the cwd sentinel, or a
     /// short-lived `Dir` held by the caller — `PackageInstall` never closes it.
     pub(crate) cache_dir: Fd,
+    pub(crate) cache_dir_path: &'a [u8],
     pub(crate) cache_dir_subpath: &'a ZStr,
     pub(crate) destination_dir_subpath: &'a ZStr,
 
@@ -45,7 +46,11 @@ pub struct PackageInstall<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct PackageFiles<'a> {
     pub(crate) cache_dir: Fd,
+    pub(crate) cache_dir_path: &'a [u8],
     pub(crate) cache_dir_subpath: &'a ZStr,
+    /// The path of the `destination_dir` that `install` gets.
+    #[cfg(windows)]
+    pub(crate) destination_dir_path: &'a [u8],
     pub(crate) destination_dir_subpath: &'a ZStr,
 }
 
@@ -196,9 +201,9 @@ impl InstallResult {
             && !failure.file.is_empty()
         {
             bun_core::pretty_errorln!(
-                "<r><red>{}<r>: copying file {}",
-                failure.err.name(),
-                bun_core::fmt::EscapeControlChars(bstr::BStr::new(&failure.file))
+                "<r><red>error<r>: could not copy {}: {}",
+                bun_core::fmt::EscapeControlChars(bstr::BStr::new(&failure.file)),
+                failure.err.name()
             );
         }
         self
@@ -344,14 +349,11 @@ fn mkdir_recursive_os_path(path: &[u16]) -> sys::Maybe<()> {
     })
 }
 
-/// With the `\\?\` prefix.
 #[cfg(windows)]
-fn long_path_of(dir: Fd) -> Result<OSPath, bun_errno::SystemErrno> {
-    use bun_sys::windows::{self, Win32ErrorExt as _};
-    let mut buf = bun_paths::w_path_buffer_pool::get();
-    let len = windows::GetFinalPathNameByHandleW(dir.native(), &mut buf[..], 0)
-        .map_err(|err| err.to_system_errno())?;
-    Ok(OSPath::from(&buf[..len]))
+fn long_os_path(parts: &[&[u8]]) -> OSPath {
+    let mut path = OSPath::from_parts(parts);
+    path.make_long_path();
+    path
 }
 
 /// Open a directory handle relative to `dir`.
@@ -657,7 +659,7 @@ fn lay_link(
             #[cfg(windows)]
             {
                 if let Ok(dir) = sys::get_fd_path_owned(dest.fd())
-                    && sys::sys_uv::link(&real, &path::Path::from_parts(&[&dir, name])).is_ok()
+                    && sys::link(&real, &path::Path::from_parts(&[&dir, name])).is_ok()
                 {
                     return Ok(());
                 }
@@ -665,7 +667,9 @@ fn lay_link(
             sys::File::open(&real, sys::O::RDONLY | sys::O::CLOEXEC, 0)
                 .and_then(|from| {
                     let to = dest.create_file_z(name, Default::default())?;
-                    let _ = sys::fchmod(to.handle(), target.st_mode as sys::Mode);
+                    if cfg!(not(windows)) {
+                        let _ = sys::fchmod(to.handle(), target.st_mode as sys::Mode);
+                    }
                     sys::copy_file(from.handle(), to.handle())
                 })
                 .map_err(|_| "failed to copy target")
@@ -678,37 +682,6 @@ fn lay_link(
 // (takes `Fd`/`&ZStr`, returns `Maybe<()>`). The wrapper preserves the errno
 // via `Error::get_errno()` for the per-errno branching below.
 
-// ───────────────────────────── NewTaskQueue ─────────────────────────────
-
-#[cfg(windows)]
-pub(crate) struct NewTaskQueue<TaskType> {
-    /// One-shot, first-write-wins handoff of the failed task from a worker
-    /// thread to the consumer that called `wait()`. A `Mutex<Option<Box<_>>>`
-    /// makes ownership explicit (vs. the original `AtomicPtr`, which forced
-    /// every reader to remember `Box::from_raw` and risked leaks/double-free).
-    pub(crate) errored_task: bun_threading::Guarded<Option<Box<TaskType>>>,
-    pub(crate) wait_group: WaitGroup,
-}
-
-#[cfg(windows)]
-impl<TaskType> NewTaskQueue<TaskType> {
-    pub(crate) fn complete_one(&self) {
-        self.wait_group.finish();
-    }
-
-    pub(crate) fn push(&self, task: Box<TaskType>)
-    where
-        TaskType: OwnedTask,
-    {
-        self.wait_group.add_one();
-        THREAD_POOL.schedule(Batch::from_owned(task));
-    }
-
-    pub(crate) fn wait(&self) {
-        self.wait_group.wait();
-    }
-}
-
 // ───────────────────────────── HardLinkWindowsInstallTask ─────────────────────────────
 
 #[cfg(windows)]
@@ -720,7 +693,7 @@ struct HardLinkWindowsInstallTask {
     bytes: Box<[u16]>,
     src_len: usize,
     task: WorkPoolTask,
-    err: Option<crate::Error>,
+    _pending: Pending<&'static WaitGroup>,
 }
 
 #[cfg(windows)]
@@ -729,34 +702,49 @@ bun_threading::intrusive_work_task!(HardLinkWindowsInstallTask, task);
 #[cfg(windows)]
 impl OwnedTask for HardLinkWindowsInstallTask {
     fn run(mut self: Box<Self>) {
-        match self.link() {
-            Some(err) => {
-                self.err = Some(err);
-                // Only the first error is kept.
-                HARDLINK_QUEUE.errored_task.lock().get_or_insert(self);
-            }
-            None => drop(self),
+        if let Some(err) = self.link() {
+            FIRST_HARDLINK_ERROR.lock().get_or_insert(err);
         }
-        HARDLINK_QUEUE.complete_one();
     }
 }
 
 #[cfg(windows)]
-type HardLinkQueue = NewTaskQueue<HardLinkWindowsInstallTask>;
+static HARDLINK_TASKS: WaitGroup = WaitGroup::init();
 
 #[cfg(windows)]
-static HARDLINK_QUEUE: HardLinkQueue = HardLinkQueue {
-    errored_task: bun_threading::Guarded::new(None),
-    wait_group: WaitGroup::init(),
-};
+static FIRST_HARDLINK_ERROR: bun_threading::Guarded<Option<crate::Error>> =
+    bun_threading::Guarded::new(None);
+
+/// One at a time: Windows has no `LinkBatch`. Dropping it waits for the tasks that were pushed.
+#[cfg(windows)]
+struct HardLinkQueue;
+
+#[cfg(windows)]
+impl HardLinkQueue {
+    fn new() -> Self {
+        *FIRST_HARDLINK_ERROR.lock() = None;
+        Self
+    }
+
+    fn push(&self, task: Box<HardLinkWindowsInstallTask>) {
+        THREAD_POOL.schedule(Batch::from_owned(task));
+    }
+
+    fn finish(self) -> crate::Result<()> {
+        drop(self);
+        FIRST_HARDLINK_ERROR.lock().take().map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HardLinkQueue {
+    fn drop(&mut self) {
+        HARDLINK_TASKS.wait();
+    }
+}
 
 #[cfg(windows)]
 impl HardLinkWindowsInstallTask {
-    fn reset_queue() -> &'static HardLinkQueue {
-        *HARDLINK_QUEUE.errored_task.lock() = None;
-        &HARDLINK_QUEUE
-    }
-
     fn init(src: &[path::OSPathChar], dest: &[path::OSPathChar]) -> Box<Self> {
         let allocation_size = src.len() + 1 + dest.len() + 1;
 
@@ -771,7 +759,7 @@ impl HardLinkWindowsInstallTask {
             bytes: combined,
             src_len: src.len(),
             task: WorkPoolTask::default(),
-            err: None,
+            _pending: Pending::new(&HARDLINK_TASKS),
         })
     }
 
@@ -820,7 +808,7 @@ impl HardLinkWindowsInstallTask {
         }
 
         let err = windows::CopyFileW(src, dest, false).err()?;
-        Some(err.to_system_errno().into())
+        Some(err.to_e().into())
     }
 }
 
@@ -853,7 +841,9 @@ pub(crate) struct LinkJob {
     pub(crate) dependency_id: DependencyID,
     /// The `node_modules` to install into. The creator of the batch keeps it open.
     pub(crate) tree_dir: Fd,
-    pub(crate) cache_dir: Fd,
+    #[cfg(windows)]
+    pub(crate) tree_path: Box<[u8]>,
+    pub(crate) cache: &'static crate::package_manager::directories::CacheDirectory,
     pub(crate) cache_dir_subpath: bun_core::ZBox,
     pub(crate) destination_dir_subpath: bun_core::ZBox,
     /// See `PackageInstaller::copy_trees`.
@@ -886,14 +876,17 @@ impl LinkBatch {
         // Move the old package aside right before linking, so it's only missing for as long as
         // linking takes.
         let tree_dir = Dir::borrow(&job.tree_dir);
-        let old = if job.skip_delete {
+        let _old = if job.skip_delete {
             None
         } else {
             move_aside(tree_dir, &job.destination_dir_subpath, job.random)
         };
         let result = PackageFiles {
-            cache_dir: job.cache_dir,
+            cache_dir: job.cache.handle.fd(),
+            cache_dir_path: &job.cache.path,
             cache_dir_subpath: &job.cache_dir_subpath,
+            #[cfg(windows)]
+            destination_dir_path: &job.tree_path,
             destination_dir_subpath: &job.destination_dir_subpath,
         }
         .install(
@@ -904,9 +897,6 @@ impl LinkBatch {
             job.resolution_tag,
             None,
         );
-        if let Some(old) = old {
-            let _ = tree_dir.delete_tree(old.as_bytes());
-        }
         let _ = job.result.set(result);
     }
 
@@ -1170,11 +1160,11 @@ impl<'a> PackageInstall<'a> {
             return None;
         }
 
-        let mut log = bun_ast::Log::init();
+        let log = bun_ast::Log::init();
 
         initialize_store();
 
-        let mut package_json_checker = bun_json::PackageJSONVersionChecker::init(source, &mut log);
+        let mut package_json_checker = bun_json::PackageJSONVersionChecker::init(source, &log);
         if package_json_checker.parse().is_err() || package_json_checker.has_errors() {
             return None;
         }
@@ -1282,7 +1272,7 @@ impl PackageFiles<'_> {
                             // `from_raw`'s release-mode transmute on an unexpected value.
                             Err(e) => match e.get_errno() {
                                 sys::Errno::EXDEV => return Err(crate::Error::NotSupported), // not same file system
-                                sys::Errno::EOPNOTSUPP => {
+                                sys::Errno::ENOTSUP | sys::Errno::EOPNOTSUPP => {
                                     return Err(crate::Error::NotSupported);
                                 }
                                 sys::Errno::ENOENT => {
@@ -1335,7 +1325,7 @@ impl PackageFiles<'_> {
             Ok(()) => Ok(InstallResult::Success),
             Err(e) => match e.get_errno() {
                 sys::Errno::EXDEV => Err(crate::Error::NotSupported), // not same file system
-                sys::Errno::EOPNOTSUPP => Err(crate::Error::NotSupported),
+                sys::Errno::ENOTSUP | sys::Errno::EOPNOTSUPP => Err(crate::Error::NotSupported),
                 sys::Errno::ENOENT => Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT)),
                 // We first try to delete the directory
                 // But, this can happen if this package contains a node_modules folder
@@ -1348,6 +1338,10 @@ impl PackageFiles<'_> {
         }
     }
 
+    fn source_path(&self) -> path::Path {
+        path::Path::resolve_as_os(self.cache_dir_path, self.cache_dir_subpath)
+    }
+
     fn init_install_dir(
         &mut self,
         destination_dir: &Dir,
@@ -1356,19 +1350,18 @@ impl PackageFiles<'_> {
     ) -> Result<InstallDirState, Box<Failure>> {
         let destbase = destination_dir;
         let destpath = self.destination_dir_subpath;
+        #[cfg(windows)]
+        let src = self.source_path();
 
         let cached_package_dir = match {
             #[cfg(windows)]
             {
                 if method == Method::Symlink {
-                    bun_sys::open_dir_no_renaming_or_deleting_windows(
-                        self.cache_dir,
-                        self.cache_dir_subpath.as_bytes(),
-                    )
-                    .map(Dir::from_fd)
-                    .map_err(Into::into)
+                    bun_sys::open_dir_no_renaming_or_deleting_windows(self.cache_dir, &src)
+                        .map(Dir::from_fd)
+                        .map_err(Into::into)
                 } else {
-                    open_dir(self.cache_dir, self.cache_dir_subpath)
+                    open_dir(self.cache_dir, &src)
                 }
             }
             #[cfg(not(windows))]
@@ -1399,9 +1392,7 @@ impl PackageFiles<'_> {
 
         #[cfg(windows)]
         {
-            let mut dest = long_path_of(destbase.fd())
-                .map_err(|err| Failure::boxed(err.into(), Step::OpeningDestDir))?;
-            dest.push(destpath);
+            let dest = long_os_path(&[self.destination_dir_path, destpath]);
 
             if let Err(err) = sys::mkdir_w(&dest) {
                 // Like `make_open_real_dir`, replace a symlink at the destination, never follow it.
@@ -1414,8 +1405,7 @@ impl PackageFiles<'_> {
                 let _ = mkdir_recursive_os_path(&dest);
             }
 
-            let src = long_path_of(walker.root())
-                .map_err(|err| Failure::boxed(err.into(), Step::CopyingFiles))?;
+            let src = long_os_path(&[&src]);
             Ok(InstallDirState { walker, dest, src })
         }
     }
@@ -1522,9 +1512,7 @@ impl PackageFiles<'_> {
                 let _ = sys::unlink_w(dest);
                 result = windows::CopyFileW(src, dest, true);
             }
-            result.map_err(|err| {
-                copy_failed(err.to_system_errno().into(), entry_path, &mut failed_file)
-            })
+            result.map_err(|err| copy_failed(err.to_e().into(), entry_path, &mut failed_file))
         });
         #[cfg(not(windows))]
         let result = copy(&state.subdir, &mut state.walker, &mut failed_file);
@@ -1553,24 +1541,9 @@ impl PackageFiles<'_> {
             let destination_dir = &state.subdir;
             let walker = &mut state.walker;
             #[cfg(windows)]
-            let queue = HardLinkWindowsInstallTask::reset_queue();
-            // Workers are already running the tasks that were pushed, so remember any loop error
-            // and always reach `queue.wait()`.
-            #[cfg(windows)]
-            let mut loop_err: Option<crate::Error> = None;
+            let queue = HardLinkQueue::new();
 
-            loop {
-                let entry = match walker.next() {
-                    Ok(Some(e)) => e,
-                    Ok(None) => break,
-                    #[cfg(not(windows))]
-                    Err(e) => return Err(e.into()),
-                    #[cfg(windows)]
-                    Err(e) => {
-                        loop_err = Some(e.into());
-                        break;
-                    }
-                };
+            while let Some(entry) = walker.next()? {
                 #[cfg(unix)]
                 {
                     match entry.kind {
@@ -1581,9 +1554,10 @@ impl PackageFiles<'_> {
                             // EACCES/EPERM: FUSE (e.g. Android SDCARD) does not support hardlinks
                             fn map_linkat_err(err: sys::Error) -> crate::Error {
                                 match err.get_errno() {
-                                    sys::E::EXDEV | sys::E::EACCES | sys::E::EPERM => {
-                                        crate::Error::NotSameFileSystem
-                                    }
+                                    sys::E::EXDEV
+                                    | sys::E::EACCES
+                                    | sys::E::EPERM
+                                    | sys::E::ENOTSUP => crate::Error::NotSameFileSystem,
                                     _ => err.into(),
                                 }
                             }
@@ -1626,20 +1600,7 @@ impl PackageFiles<'_> {
             }
 
             #[cfg(windows)]
-            {
-                queue.wait();
-
-                if let Some(err) = loop_err {
-                    return Err(err);
-                }
-
-                // No tasks are running after `wait()`, so `.take()` is uncontended.
-                if let Some(task) = queue.errored_task.lock().take() {
-                    if let Some(err) = task.err {
-                        return Err(err);
-                    }
-                }
-            }
+            queue.finish()?;
 
             Ok(())
         }
@@ -1708,11 +1669,7 @@ impl PackageFiles<'_> {
             Ok(())
         });
         #[cfg(not(windows))]
-        let result = {
-            let mut buf = bun_paths::path_buffer_pool::get();
-            let mut source_dir = path::Path::from(sys::get_fd_path(state.walker.root(), &mut buf)?);
-            copy(&state.subdir, &mut state.walker, &mut source_dir)
-        };
+        let result = copy(&state.subdir, &mut state.walker, &mut self.source_path());
 
         Ok(match result {
             Ok(()) => InstallResult::Success,
@@ -1727,11 +1684,11 @@ pub(crate) const MOVED_ASIDE_PREFIX: &str = ".old-";
 
 /// Renames `subpath`, if it exists, to a name in `destination_dir` that's derived from `random`.
 /// Can run on any thread.
-pub(crate) fn move_aside(
-    destination_dir: &Dir,
+pub(crate) fn move_aside<'a>(
+    destination_dir: &'a Dir,
     subpath: &ZStr,
     random: u64,
-) -> Option<bun_core::ZBox> {
+) -> Option<sys::DeleteTreeOnDrop<bun_core::ZBox, &'a Dir>> {
     let old = bun_core::ZBox::from_vec(
         format!(
             "{MOVED_ASIDE_PREFIX}{}",
@@ -1740,7 +1697,7 @@ pub(crate) fn move_aside(
         .into_bytes(),
     );
     match sys::renameat(destination_dir.fd(), subpath, destination_dir.fd(), &old) {
-        Ok(()) => Some(old),
+        Ok(()) => Some(sys::DeleteTreeOnDrop::new(destination_dir, old)),
         // overlayfs can't rename a directory from a lower layer. Delete it instead, so the new
         // files don't mix with the old ones.
         Err(err) if err.get_errno() == sys::E::EXDEV => {
@@ -1767,14 +1724,13 @@ impl<'a> PackageInstall<'a> {
         let pool = &*THREAD_POOL;
         pool.warm(1);
         if !pool.has_workers() {
-            let _ = destination_dir.delete_tree(temp_path.as_bytes());
             return;
         }
         // Deleting a large tree takes a while. Now that it has a random name, another thread can
         // delete it.
         let top_level_dir = bun_fs::FileSystem::get().top_level_dir();
         let absolute_path =
-            path::Path::resolve(&[top_level_dir, &self.node_modules.path, &temp_path]);
+            path::Path::resolve(&[top_level_dir, &self.node_modules.path, &temp_path.keep()]);
         let task = Box::new(UninstallTask {
             absolute_path: absolute_path.as_bytes().into(),
             task: WorkPoolTask::default(),
@@ -1785,11 +1741,7 @@ impl<'a> PackageInstall<'a> {
     }
 
     fn is_dangling_symlink(path: &ZStr) -> bool {
-        #[cfg(windows)]
-        let opened = sys::sys_uv::open(path, 0, 0);
-        #[cfg(not(windows))]
-        let opened = sys::open(path, sys::O::PATH, 0);
-        opened.map(sys::File::from_fd).is_err()
+        sys::File::open(path, sys::O::PATH, 0).is_err()
     }
 
     pub(crate) fn install_from_link(
@@ -1858,11 +1810,7 @@ impl<'a> PackageInstall<'a> {
         // When we're linking on Windows, we want to avoid keeping the source directory handle open
         #[cfg(windows)]
         {
-            let mut dest_wide = match long_path_of(destination_dir.fd()) {
-                Ok(wide) => wide,
-                Err(err) => return InstallResult::fail(err.into(), Step::LinkingDependency),
-            };
-            dest_wide.push(dest_path);
+            let dest_wide = long_os_path(&[&self.node_modules.path, dest_path]);
             if subdir.is_some() {
                 let _ = mkdir_recursive_os_path(dest_wide.dirname().unwrap_or_default());
             }
@@ -2015,7 +1963,10 @@ impl<'a> PackageInstall<'a> {
 
         PackageFiles {
             cache_dir: self.cache_dir,
+            cache_dir_path: self.cache_dir_path,
             cache_dir_subpath: self.cache_dir_subpath,
+            #[cfg(windows)]
+            destination_dir_path: &self.node_modules.path,
             destination_dir_subpath: self.destination_dir_subpath,
         }
         .install(
@@ -2104,19 +2055,19 @@ impl PackageFiles<'_> {
             )
             && Self::make_staging_dir(destination_dir, staging, method_, skip_delete).is_ok()
         {
+            let staging = sys::DeleteTreeOnDrop::new(destination_dir, staging);
             let staged = PackageFiles {
-                destination_dir_subpath: staging,
+                destination_dir_subpath: &staging,
                 ..*self
             }
             .install_into(destination_dir, method_, resolution_tag, owner);
             if let failure @ InstallResult::Failure(_) = staged {
-                let _ = destination_dir.delete_tree(staging.as_bytes());
                 return failure;
             }
-            if rename_staging_into_place(destination_dir.fd(), staging, dest).is_ok() {
+            if rename_staging_into_place(destination_dir.fd(), &staging, dest).is_ok() {
+                staging.keep();
                 return InstallResult::Success;
             }
-            let _ = destination_dir.delete_tree(staging.as_bytes());
         }
         // No staging (`Staging::Off`, `dest` is occupied, the rename is refused): link in place.
         self.install_into(destination_dir, method_, resolution_tag, owner)

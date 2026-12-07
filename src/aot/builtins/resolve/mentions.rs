@@ -25,11 +25,15 @@ use bun_sema::hir::{
 use bun_sema::import_sites::ImportSiteKind;
 use smallvec::{SmallVec, smallvec};
 
-enum WhoseThis {
+#[derive(Copy, Clone)]
+pub(super) enum WhoseThis {
     OfFunction(FnId),
     OfFileOrMember,
     Unknown,
 }
+
+/// A climb from an expression that is longer than this notes where it came.
+pub(super) const STEPS_CLIMBED_WITHOUT_NOTES: u32 = 32;
 
 pub(super) fn expose_in(called: &mut Vec<BuiltinId>, exposed: &mut Vec<BuiltinId>, id: BuiltinId) {
     called.push(id);
@@ -236,11 +240,30 @@ impl Resolver<'_, '_> {
     }
 
     fn find_whose_this(&self, this: ExprId) -> WhoseThis {
+        let mut climbed = Vec::new();
+        let found = self.climb_to_whose_this(this, &mut climbed);
+        if !climbed.is_empty() {
+            let mut answers = self.whose_this_is_below.borrow_mut();
+            answers.extend(climbed.into_iter().map(|expr| (expr, found)));
+        }
+        found
+    }
+
+    /// Adds to `climbed` what a later climb need not climb again.
+    fn climb_to_whose_this(&self, this: ExprId, climbed: &mut Vec<ExprId>) -> WhoseThis {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let mut parent = bound.parent_of_expr(this);
+        let mut steps = 0;
         loop {
             let function = match parent {
                 Parent::Expr(user) => {
+                    steps += 1;
+                    if steps > STEPS_CLIMBED_WITHOUT_NOTES {
+                        if let Some(&found) = self.whose_this_is_below.borrow().get(&user) {
+                            return found;
+                        }
+                        climbed.push(user);
+                    }
                     parent = bound.parent_of_expr(user);
                     continue;
                 }
@@ -399,8 +422,10 @@ impl Resolver<'_, '_> {
         let stored_to = self.outermost_assertion_of(member);
         match bound.parent_of_expr(stored_to) {
             Parent::Expr(store) => match hir[store].kind {
-                ExprKind::Assign { target, value, .. } if target == stored_to => {
-                    self.may_read_this(value)
+                ExprKind::Assign { op, target, value } if target == stored_to => {
+                    // `process += x` stores what the operator makes, which is no function.
+                    matches!(op, None | Some(BinOp::And | BinOp::Or | BinOp::Nullish))
+                        && self.may_read_this(value)
                 }
                 _ => bound.is_write_only_access(hir, stored_to),
             },
@@ -658,12 +683,20 @@ impl Resolver<'_, '_> {
         if let Some(receiver) = self.find_receiver_held_as_answer(expr, id) {
             self.expose(receiver);
         }
-        if self.is_stored_over_by_what_may_read_this(expr, id)
-            && let Some((holder, _)) = self.input.hir.member_key(expr)
-            && let Some(holder) =
-                mentioned_id(self.state(self.input.hir.skip_type_assertions(holder)))
-        {
-            self.expose(holder);
+        if self.is_stored_over_by_what_may_read_this(expr, id) {
+            let holder = match self.input.hir.member_key(expr) {
+                Some((holder, _)) => {
+                    mentioned_id(self.state(self.input.hir.skip_type_assertions(holder)))
+                }
+                // `escape = reader` lays it on the global object, which may call it as a method. `saved = reader` stores into a variable alone, whatever it held.
+                None if matches!(self.state(expr), ExprState::Builtin(_)) => table::entry(id)
+                    .holder
+                    .filter(|&holder| table::canonical_id(holder) == BuiltinId::GlobalThis),
+                None => None,
+            };
+            if let Some(holder) = holder {
+                self.expose(holder);
+            }
         }
         self.mention_members_read_under_written_keys(expr);
         let mention_use = self.classify_use(expr);
@@ -788,42 +821,50 @@ impl Resolver<'_, '_> {
     fn count_steps_up_where_only_looked_at(&self, value: ExprId) -> Option<u32> {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let is_of_bun = self.input.dialect == SourceDialect::Runtime;
-        match self.classify_use(value) {
-            MentionUse::Inspected => Some(0),
-            MentionUse::Aliased => {
-                let Parent::VarInit(declaration) =
-                    bound.parent_of_expr(self.outermost_assertion_of(value))
-                else {
-                    return None;
-                };
-                let Binding::Symbol(holder) = bound.initialized_binding(hir[declaration].pat)
-                else {
-                    return None;
-                };
-                let reads = self.names_of(holder);
-                let mut steps = reads.map(|read| self.count_steps_up_where_only_looked_at(read));
-                steps.try_fold(0, |most, steps| Some(most.max(steps?)))
-            }
-            MentionUse::Exposed => {
-                let operand = self.outermost_assertion_of(value);
-                match self.find_call_taking_first(operand)? {
-                    (
-                        answer,
-                        _,
-                        BuiltinId::ObjectGetPrototypeOf | BuiltinId::ReflectGetPrototypeOf,
-                    ) => Some(self.count_steps_up_where_only_looked_at(answer)? + 1),
-                    (_, _, BuiltinId::ReflectSetPrototypeOf) => is_of_bun.then_some(0),
-                    (answer, _, BuiltinId::ObjectSetPrototypeOf) => {
-                        (is_of_bun && self.is_answer_dropped(answer)).then_some(0)
-                    }
-                    _ => None,
+        let mut most = 0;
+        let mut pending: SmallVec<[(ExprId, u32); 4]> = smallvec![(value, 0)];
+        while let Some((value, steps)) = pending.pop() {
+            match self.classify_use(value) {
+                MentionUse::Inspected => most = most.max(steps),
+                MentionUse::Aliased => {
+                    let Parent::VarInit(declaration) =
+                        bound.parent_of_expr(self.outermost_assertion_of(value))
+                    else {
+                        return None;
+                    };
+                    let Binding::Symbol(holder) = bound.initialized_binding(hir[declaration].pat)
+                    else {
+                        return None;
+                    };
+                    most = most.max(steps);
+                    pending.extend(self.names_of(holder).map(|read| (read, steps)));
                 }
+                MentionUse::Exposed => {
+                    let operand = self.outermost_assertion_of(value);
+                    match self.find_call_taking_first(operand)? {
+                        (
+                            answer,
+                            _,
+                            BuiltinId::ObjectGetPrototypeOf | BuiltinId::ReflectGetPrototypeOf,
+                        ) => pending.push((answer, steps + 1)),
+                        (_, _, BuiltinId::ReflectSetPrototypeOf) if is_of_bun => {
+                            most = most.max(steps);
+                        }
+                        (answer, _, BuiltinId::ObjectSetPrototypeOf)
+                            if is_of_bun && self.is_answer_dropped(answer) =>
+                        {
+                            most = most.max(steps);
+                        }
+                        _ => return None,
+                    }
+                }
+                MentionUse::Holder
+                | MentionUse::ReadByComputedKey
+                | MentionUse::Called(_)
+                | MentionUse::Destructured(_) => return None,
             }
-            MentionUse::Holder
-            | MentionUse::ReadByComputedKey
-            | MentionUse::Called(_)
-            | MentionUse::Destructured(_) => None,
         }
+        Some(most)
     }
 
     fn hands_holder_to_nobody(&self, descriptor: ExprId) -> bool {

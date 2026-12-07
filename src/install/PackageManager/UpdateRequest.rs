@@ -66,17 +66,11 @@ pub struct UpdateRequestIndex(
     >,
 );
 
-/// Park CLI-lifetime bytes in a process-lifetime static so LSan sees them as
-/// reachable. `UpdateRequest::name`/`version_buf` store raw `&'static`/
+/// Leaks `b`. `UpdateRequest::name`/`version_buf` store raw `&'static`/
 /// `RawSlice` views because they may later be repointed at lockfile buffers.
 fn anchor_cli_bytes(b: Box<[u8]>) -> &'static [u8] {
-    static ANCHOR: bun_threading::Guarded<Vec<Box<[u8]>>> = bun_threading::Guarded::new(Vec::new());
-    let ptr: *const [u8] = &raw const *b;
-    ANCHOR.lock().push(b);
-    // SAFETY: `b`'s heap allocation is owned by `ANCHOR` for the rest of the
-    // process. `Box<[u8]>` is a fat pointer; pushing it into the Vec moves
-    // only the pointer, not the heap data.
-    unsafe { &*ptr }
+    bun_core::asan::ignore_object(b.as_ptr().cast());
+    Box::leak(b)
 }
 
 impl UpdateRequest {
@@ -154,7 +148,7 @@ impl UpdateRequest {
 
     pub fn parse<'a>(
         pm: Option<&mut PackageManager>,
-        log: &mut Log,
+        log: &Log,
         positionals: &[&[u8]],
         update_requests: &'a mut Array,
         subcommand: Subcommand,
@@ -164,7 +158,7 @@ impl UpdateRequest {
     }
     pub fn parse_with_error<'a>(
         mut pm: Option<&mut PackageManager>,
-        log: &mut Log,
+        log: &Log,
         positionals: &[&[u8]],
         update_requests: &'a mut Array,
         subcommand: Subcommand,
@@ -223,7 +217,7 @@ impl UpdateRequest {
                 value,
                 None,
                 &SlicedString::init(input, value),
-                Some(&mut *log),
+                Some(log),
                 pm.as_deref_mut(),
             )
             .filter(|_| dependency::nameless_npm_alias(value).is_none()) else {
@@ -239,7 +233,7 @@ impl UpdateRequest {
                     input,
                     None,
                     &SlicedString::init(input, input),
-                    Some(&mut *log),
+                    Some(log),
                     pm.as_deref_mut(),
                 )
                 .filter(|ver| {
@@ -289,7 +283,7 @@ impl UpdateRequest {
 }
 
 #[cold]
-fn unrecognised_format(log: &mut Log, positional: &[u8], fatal: bool) -> crate::Error {
+fn unrecognised_format(log: &Log, positional: &[u8], fatal: bool) -> crate::Error {
     let positional = bun_core::fmt::for_terminal(bstr::BStr::new(positional));
     if fatal {
         Output::err_generic(

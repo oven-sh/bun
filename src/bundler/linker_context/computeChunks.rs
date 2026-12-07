@@ -36,7 +36,7 @@ fn make_flags(has_html_chunk: bool, is_browser_chunk_from_server_build: bool) ->
 /// Returns `order`. If the `@import` chain is too deep, logs an error and returns
 /// an empty order. The logged error fails the build after `compute_chunks` returns.
 fn css_order_or_log<'a>(
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     sources: &[bun_ast::Source],
     order: Result<Vec<chunk::CssImportOrder<'a>>, CssImportChainTooDeep>,
 ) -> Vec<chunk::CssImportOrder<'a>> {
@@ -66,7 +66,7 @@ fn css_chunk_key<'a>(
 #[inline(never)]
 pub(crate) fn compute_chunks<'a>(
     this: &mut LinkerContext<'_, 'a>,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> crate::Result<Box<[Chunk<'a>]>> {
     let _trace = bun_core::perf::trace("Bundler.computeChunks");
 
@@ -523,8 +523,7 @@ pub(crate) fn compute_chunks<'a>(
     };
     let chunks: &mut [Chunk] = sorted_chunks.slice_mut();
 
-    let entry_point_chunk_indices: &mut [u32] =
-        this.graph.files.items_entry_point_chunk_index_mut();
+    let entry_point_chunk_indices = this.graph.files.items_entry_point_chunk_index_mut();
     // Map from the entry point file to this chunk. We will need this later if
     // a file contains a dynamic import to this entry point, since we'll need
     // to look up the path for this chunk to use with the import.
@@ -538,7 +537,7 @@ pub(crate) fn compute_chunks<'a>(
             {
                 continue;
             }
-            entry_point_chunk_indices[chunk.entry_point.source_index() as usize] =
+            *entry_point_chunk_indices[chunk.entry_point.source_index() as usize].get_mut() =
                 u32::try_from(chunk_id).expect("int cast");
         }
     }
@@ -639,6 +638,7 @@ pub(crate) fn compute_chunks<'a>(
             };
             let mut real_path_buf = bun_paths::path_buffer_pool::get();
             let in_memory;
+            let mut is_real = true;
             let dir: &[u8] = 'dir: {
                 let Ok(dir_file) = bun_sys::File::openat(
                     bun_sys::Fd::cwd(),
@@ -659,6 +659,7 @@ pub(crate) fn compute_chunks<'a>(
                         return Err(crate::Error::BuildFailed);
                     };
                     in_memory = normalized;
+                    is_real = false;
                     let has_volume = !bun_paths::volume(&in_memory).is_empty();
                     break 'dir &in_memory[usize::from(!has_volume)..];
                 };
@@ -682,6 +683,13 @@ pub(crate) fn compute_chunks<'a>(
 
             let root_dir = &this.resolver.opts.root_dir;
             chunk.template.placeholder.dir = Path::relative(root_dir, dir).as_bytes().into();
+            // In an executable `node:fs` finds `D:/a/b.js`, and not `../a/b.js`.
+            if !is_real
+                && bun_paths::climbs_out(&chunk.template.placeholder.dir)
+                && !this.options.compile_mode.is_executable()
+            {
+                chunk.template.resolve_dir(root_dir);
+            }
         }
 
         if !mirrors_source {

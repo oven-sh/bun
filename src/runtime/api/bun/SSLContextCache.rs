@@ -1,4 +1,4 @@
-//! Process/VM-scoped weak cache of `SSL_CTX*` keyed by config digest.
+//! Per-VM cache of `SSL_CTX*` keyed by config digest: weak, except for the `KEPT` contexts that clients asked for last and that read no file.
 //!
 //! The map holds **zero** refs on the cached `SSL_CTX*`. An `SSL_CTX` ex_data
 //! slot stores a back-pointer to the heap `Entry`; BoringSSL's `CRYPTO_EX_free`
@@ -7,7 +7,7 @@
 //! `get_or_create` for that digest sees the tombstone and rebuilds.
 //!
 //! Race-freedom relies on the per-VM instance only being touched from the JS
-//! thread: every consumer's `SSL_CTX_free` (socket close, `owned_ssl_ctx`
+//! thread: every consumer's `SSL_CTX_free` (socket close, `SSLWrapper`
 //! deinit, `SecureContext.finalize`) runs there — JSC sweeps destructible
 //! objects on the mutator, not heap-helper, thread. The mutex makes the
 //! tombstone-write / `get_or_create`-load+`up_ref` ordering explicit and
@@ -19,6 +19,7 @@
 //! `tls.ts` SHA-256/WeakRef memo: every path that turns an `SSLConfig` into an
 //! `SSL_CTX*` goes through here, so one config = one CTX per process.
 
+use core::cell::Cell;
 use core::ffi::{c_int, c_long, c_void};
 use core::ptr;
 
@@ -30,8 +31,8 @@ use bun_threading::Guarded;
 use bun_uws as uws;
 use bun_uws::create_bun_socket_error_t;
 
-// `jsc.API.ServerConfig.SSLConfig` — re-exported from src/runtime/socket/SSLConfig.rs
-use crate::api::server::server_config::SSLConfig;
+/// 16 contexts that each parsed all bundled roots take 2.8 MB.
+const KEPT: usize = 16;
 
 #[derive(Default)]
 pub(crate) struct SSLContextCache {
@@ -41,6 +42,8 @@ pub(crate) struct SSLContextCache {
 #[derive(Default)]
 struct Entries {
     map: ArrayHashMap<Digest, AliasableBox<Entry>, DigestContext>,
+    /// The contexts that clients asked for last, newest first, so that a program that opens one connection at a time doesn't build its context each time.
+    kept: [Option<OwnedSslCtx>; KEPT],
     ops_since_compact: u32,
 }
 
@@ -66,9 +69,9 @@ impl ArrayHashContext<Digest> for DigestContext {
 
 pub(crate) struct Entry {
     /// Nulled by `bun_ssl_ctx_cache_on_free` when BoringSSL drops the last
-    /// ref. Tombstoned entries are reclaimed on the next `get_or_create` for
+    /// ref, or a listen socket that used it closes. Tombstoned entries are reclaimed on the next `get_or_create` for
     /// the same digest, or by the periodic compact.
-    pub ctx: *mut boringssl::SSL_CTX,
+    ctx: Cell<*mut boringssl::SSL_CTX>,
     /// BACKREF: the cache outlives every `Entry` it allocates (Drop clears
     /// ex_data first so the `CRYPTO_EX_free` callback never sees a dangling
     /// owner).
@@ -76,30 +79,49 @@ pub(crate) struct Entry {
 }
 
 impl SSLContextCache {
-    /// The map itself holds no ref.
-    pub(crate) fn get_or_create(
-        &self,
-        config: &SSLConfig,
-        err: &mut create_bun_socket_error_t,
-    ) -> Option<OwnedSslCtx> {
-        let opts = config.as_usockets();
-        self.get_or_create_digest(&opts, opts.digest(), err)
-    }
-
-    /// Variant for callers that already projected to `BunSocketContextOptions`
-    /// (e.g. via `as_usockets_for_client_verification()`).
-    pub(crate) fn get_or_create_opts(
-        &self,
+    /// For a client, whose context can go with its connection.
+    pub(crate) fn get_or_create_for_client(
         opts: &uws::SocketContext::BunSocketContextOptions,
         err: &mut create_bun_socket_error_t,
     ) -> Option<OwnedSslCtx> {
-        self.get_or_create_digest(opts, opts.digest(), err)
+        let ctx = Self::get_or_create_digest(opts, opts.digest(), err)?;
+        // A file can get new content under the same digest, so its context goes with its last user and the next one reads the file again.
+        if opts.reads_files() {
+            return Some(ctx);
+        }
+        let evicted = crate::jsc_hooks::ssl_ctx_cache().entries.lock().keep(&ctx);
+        // Freeing it can run `bun_ssl_ctx_cache_on_free`, which reaches the cache through the entry, so the lock has to be free.
+        drop(evicted);
+        Some(ctx)
     }
 
-    /// Core entry — `d` already computed by caller. `SecureContext.intern()`
-    /// threads its WeakGCMap key through here so the SHA-256 runs once total
-    /// instead of three times on a miss.
+    /// For a server. One whose options name files reads them again, whoever else holds a context with the same digest.
+    pub(crate) fn get_or_create_for_server(
+        opts: &uws::SocketContext::BunSocketContextOptions,
+        err: &mut create_bun_socket_error_t,
+    ) -> Option<OwnedSslCtx> {
+        let mut d = opts.digest();
+        if opts.reads_files() {
+            return opts.create_ssl_context_with_digest(&d, err);
+        }
+        // Not the context of a client with the same options: `kept` would hold the session ticket keys past the server's end.
+        let mut hasher = bun_sha_hmac::SHA256::init();
+        hasher.update(b"server");
+        hasher.update(&d);
+        hasher.r#final(&mut d);
+        Self::get_or_create_digest(opts, d, err)
+    }
+
+    /// For an owner that holds the context across connections. `d` is `opts.digest()`.
     pub(crate) fn get_or_create_digest(
+        opts: &uws::SocketContext::BunSocketContextOptions,
+        d: Digest,
+        err: &mut create_bun_socket_error_t,
+    ) -> Option<OwnedSslCtx> {
+        crate::jsc_hooks::ssl_ctx_cache().find_or_build(opts, d, err)
+    }
+
+    fn find_or_build(
         &self,
         opts: &uws::SocketContext::BunSocketContextOptions,
         d: Digest,
@@ -108,15 +130,10 @@ impl SSLContextCache {
         {
             let entries = self.entries.lock();
             if let Some(entry) = entries.map.get(&d) {
-                // SAFETY: `ctx` is only written under this mutex.
-                let ctx = unsafe { (*entry.as_ptr()).ctx };
+                let ctx = entry.ctx.get();
                 if !ctx.is_null() {
-                    // SAFETY: ctx non-null and tombstone write is serialized by this mutex;
-                    // the up_ref is the +1 `from_raw` takes.
-                    return unsafe {
-                        boringssl::SSL_CTX_up_ref(ctx);
-                        OwnedSslCtx::from_raw(ctx)
-                    };
+                    // SAFETY: non-null, and this mutex serializes the tombstone write.
+                    return Some(OwnedSslCtx::retain(unsafe { &*ctx }));
                 }
             }
         }
@@ -134,27 +151,22 @@ impl SSLContextCache {
         let vacant = match entries.map.entry(d) {
             MapEntry::Vacant(vacant) => vacant,
             MapEntry::Occupied(occupied) => {
-                let entry = occupied.get().as_ptr();
-                // SAFETY: `ctx` is only written under this mutex.
-                let existing = unsafe { (*entry).ctx };
+                let slot = &occupied.get().ctx;
+                let existing = slot.get();
                 if !existing.is_null() {
-                    // SAFETY: existing non-null; the up_ref is the +1 `from_raw` takes.
-                    return unsafe {
-                        boringssl::SSL_CTX_up_ref(existing);
-                        OwnedSslCtx::from_raw(existing)
-                    };
+                    // SAFETY: non-null, and this mutex serializes the tombstone write.
+                    return Some(OwnedSslCtx::retain(unsafe { &*existing }));
                 }
                 // Tombstone — adopt the rebuilt CTX into the existing slot.
                 if set_entry(&ctx, occupied.get()) {
-                    // SAFETY: as above.
-                    unsafe { (*entry).ctx = ctx.as_ptr() };
+                    slot.set(ctx.as_ptr());
                 }
                 return Some(ctx);
             }
         };
 
         let entry = AliasableBox::new(Entry {
-            ctx: ctx.as_ptr(),
+            ctx: Cell::new(ctx.as_ptr()),
             owner: bun_ptr::BackRef::new(self),
         });
         if !set_entry(&ctx, &entry) {
@@ -179,12 +191,25 @@ fn set_entry(ctx: &OwnedSslCtx, entry: &AliasableBox<Entry>) -> bool {
 }
 
 impl Entries {
+    /// Moves `ctx` to the front of `kept`. Returns the context that fell off the end.
+    fn keep(&mut self, ctx: &OwnedSslCtx) -> Option<OwnedSslCtx> {
+        let is_ctx = |kept: &Option<OwnedSslCtx>| {
+            kept.as_ref()
+                .is_some_and(|kept| kept.as_ptr() == ctx.as_ptr())
+        };
+        if let Some(at) = self.kept.iter().position(is_ctx) {
+            self.kept[..=at].rotate_right(1);
+            return None;
+        }
+        self.kept.rotate_right(1);
+        self.kept[0].replace(ctx.clone())
+    }
+
     /// Reclaim tombstoned entries.
     fn compact(&mut self) {
         let mut i: usize = 0;
         while i < self.map.count() {
-            // SAFETY: we hold the mutex. A null `ctx` no longer points back at the entry.
-            if unsafe { (*self.map.values()[i].as_ptr()).ctx.is_null() } {
+            if self.map.values()[i].ctx.get().is_null() {
                 self.map.swap_remove_at(i);
             } else {
                 i += 1;
@@ -219,26 +244,24 @@ pub(crate) extern "C" fn bun_ssl_ctx_cache_on_free(
     }
     // SAFETY: non-null ptr is the *Entry we stored via SSL_CTX_set_ex_data; the
     // owning cache outlives every SSL_CTX it hands out (Drop clears ex_data first).
-    let entry: &mut Entry = unsafe { bun_ptr::callback_ctx::<Entry>(ptr) };
+    // `ctx` is only read and written under the mutex.
+    let entry = unsafe { &*ptr.cast::<Entry>() };
     let _guard = entry.owner.entries.lock();
-    entry.ctx = ptr::null_mut();
+    entry.ctx.set(ptr::null_mut());
 }
 
 impl Drop for SSLContextCache {
     /// VM teardown. Clears each live entry's ex_data so the eventual
     /// `SSL_CTX_free` (from sockets/SecureContexts that outlive RareData) doesn't
-    /// dereference the freed `Entry`/map. Map itself holds no refs, so no
-    /// `SSL_CTX_free` here.
+    /// dereference the freed `Entry`/map. `kept` lets go of its contexts after this.
     fn drop(&mut self) {
         let entries = self.entries.lock();
         for entry in entries.map.values() {
-            // SAFETY: we hold the mutex, so a `ctx` that is not null has not been freed.
-            unsafe {
-                let ctx = (*entry.as_ptr()).ctx;
-                if !ctx.is_null() {
-                    let index = c::us_ssl_ctx_cache_ex_idx();
-                    let _ = boringssl::SSL_CTX_set_ex_data(ctx, index, ptr::null_mut());
-                }
+            let ctx = entry.ctx.get();
+            if !ctx.is_null() {
+                let index = c::us_ssl_ctx_cache_ex_idx();
+                // SAFETY: we hold the mutex, so a `ctx` that is not null has not been freed.
+                let _ = unsafe { boringssl::SSL_CTX_set_ex_data(ctx, index, ptr::null_mut()) };
             }
         }
     }

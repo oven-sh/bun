@@ -32,7 +32,7 @@ pub use bv2_impl::{
     BuildResult, DependenciesScanner, DependenciesScannerResult, OnDependenciesAnalyze,
 };
 
-pub use crate::DeferredBatchTask::DeferredBatchTask;
+use crate::DeferredBatchTask::DeferredBatchTask;
 use crate::Graph::Graph;
 use crate::IndexInt;
 use crate::PathToSourceIndexMap::{ModuleMap, PathToSourceIndexMap};
@@ -264,7 +264,7 @@ impl<'a> BundleV2<'a> {
     }
 
     /// Mutable projection of the `plugins` backref for FFI calls that take
-    /// `*mut` (`drain_deferred`). The pointee is disjoint from `self` storage.
+    /// `*mut`. The pointee is disjoint from `self` storage.
     #[inline]
     pub(crate) fn plugins_mut(&mut self) -> Option<&mut JSBundlerPlugin> {
         // SAFETY: BACKREF — see `plugins_ref`. `&mut self` ensures no other
@@ -795,7 +795,7 @@ pub mod bv2_impl {
             // JSC-aware methods (`add_plugin`, `global_object`, …) are
             // added by `bun_runtime` via the `PluginJscExt` extension trait so
             // this crate stays free of `JSValue` / `JSGlobalObject`.
-            bun_opaque::opaque_ffi! { pub struct Plugin; }
+            bun_opaque::opaque_handle! { pub struct Plugin; }
             unsafe extern "C" {
                 // The three `safe fn`s below take only references, boxes and by-value
                 // scalars: every pointer the C++ side reads is guaranteed valid by
@@ -829,7 +829,7 @@ pub mod bv2_impl {
                     kind: u8,
                 );
                 #[link_name = "JSBundlerPlugin__drainDeferred"]
-                safe fn JSBundlerPlugin__drainDeferred(this: &mut Plugin, rejected: bool);
+                safe fn JSBundlerPlugin__drainDeferred(this: &Plugin, rejected: bool);
                 #[link_name = "JSBundlerPlugin__hasOnBeforeParsePlugins"]
                 safe fn JSBundlerPlugin__hasOnBeforeParsePlugins(this: &Plugin) -> i32;
                 #[link_name = "JSBundlerPlugin__freezeFilters"]
@@ -855,10 +855,10 @@ pub mod bv2_impl {
             impl Plugin {
                 /// `Plugin.drainDeferred` — resolve every onLoad
                 /// `.defer()` promise. The
-                /// only bundler caller (`DeferredBatchTask::run_on_js_thread`)
+                /// only bundler caller (`DeferredBatch::run_on_js_thread`)
                 /// ignores failures, so the void FFI call is the observable
                 /// behaviour at this tier.
-                pub(crate) fn drain_deferred(&mut self, rejected: bool) {
+                pub(crate) fn drain_deferred(&self, rejected: bool) {
                     JSBundlerPlugin__drainDeferred(self, rejected)
                 }
 
@@ -1236,10 +1236,8 @@ pub mod bv2_impl {
                 pub owner: LoadOwner<'a>,
                 /// Defer may only be called once.
                 pub called_defer: bool,
-                /// `.defer()`ed during this `Graph::defer_epoch`: until that epoch's batch is drained (or
-                /// this load's answer arrives first) its scan-counter unit sits in
-                /// `Graph::deferred_pending`. Bundle thread only.
-                pub(crate) deferred_in: Option<u32>,
+                /// The `Graph::defer_epoch` that a `.defer()` falls in: it cannot end while this load is pending.
+                pub(crate) defer_epoch: u32,
                 /// Intrusive node for the Mini-loop queue: carries this load's answer back to the bundle
                 /// thread (`on_load_async`).
                 pub task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext,
@@ -1259,7 +1257,7 @@ pub mod bv2_impl {
                     value: LoadValue::Pending,
                     owner,
                     called_defer: false,
-                    deferred_in: None,
+                    defer_epoch: bv2.graph.defer_epoch,
                     task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext::default(),
                     defer_task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext::default(),
                 }
@@ -1319,26 +1317,28 @@ pub mod bv2_impl {
                 }
             }
             /// A plugin `.defer()`red a [`Load`]: the notice to the loop that runs the bundle, when
-            /// that is a JS loop. Borrows the request: the answer, which frees it, is queued later.
-            #[repr(transparent)]
-            pub struct LoadDeferred(Load<'static>);
+            /// that is a JS loop.
+            pub struct LoadDeferred(*mut BundleV2<'static>);
             impl bun_event_loop::Taskable for LoadDeferred {
                 const TAG: bun_event_loop::TaskTag =
                     bun_event_loop::task_tag::BundleV2PluginLoadDeferred;
-                /// Nothing is owned.
-                unsafe fn release_unrun(_: *mut Self) {}
+                type Payload = Self;
+                fn release_unrun(_: Self) {}
                 /// A step of the bundle.
-                unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
+                fn context(_: &Self) -> bun_event_loop::ContextId {
                     bun_event_loop::ContextId::NONE
                 }
             }
             impl LoadDeferred {
+                /// SAFETY: it is queued once, for the bundle's thread, ahead of the answer to `load`.
+                pub unsafe fn new(load: &Load<'_>) -> Self {
+                    Self(load.bv2)
+                }
                 #[inline(never)]
-                pub fn run(&mut self) {
+                pub fn run(self) {
                     bun_removable_features::removable_definition!(Bundler, Self::run);
-                    // SAFETY: `bv2` is a live backref set in `Load::init`.
-                    let bv2 = unsafe { &mut *self.0.bv2 };
-                    BundleV2::on_notify_defer(&mut self.0, bv2);
+                    // SAFETY: the pass cannot finish before the answer, which is still to come.
+                    unsafe { &mut *self.0 }.on_notify_defer();
                 }
             }
         }
@@ -1375,37 +1375,21 @@ pub mod bv2_impl {
     pub mod dispatch {
         use core::sync::atomic::{AtomicBool, Ordering};
 
-        pub use crate::{DevServerHandle, DevServerHandleKind};
+        pub use crate::DevServerHandle;
 
-        impl DevServerHandle {
-            #[inline]
-            pub(crate) fn put_or_overwrite_asset_erased<P>(
-                &self,
-                path: &P,
-                contents: &[u8],
-                content_hash: u64,
-            ) -> crate::Result<()> {
-                self.put_or_overwrite_asset(
-                    core::ptr::from_ref::<P>(path).cast::<()>(),
-                    contents,
-                    content_hash,
-                )
-            }
+        bun_opaque::opaque_handle! {
+            /// Opaque `JSC::EncoderStringTable` — one instance shared by every chunk's `encodeCodeBlock` in a `--compile --bytecode` build.
+            pub struct EncoderStringTable;
+            /// Opaque `JSC::BytecodeLinkEncoder` — every chunk of a `--compile --bytecode` link encoded into one payload (`bytecode_order`).
+            pub struct BytecodeLinkEncoder;
         }
 
-        /// Opaque `JSC::EncoderStringTable` — one instance shared by every chunk's `encodeCodeBlock` in a `--compile --bytecode` build.
-        pub(crate) enum EncoderStringTable {}
-        /// Opaque `JSC::BytecodeLinkEncoder` — every chunk of a `--compile --bytecode` link encoded into one payload (`bytecode_order`).
-        pub(crate) enum BytecodeLinkEncoder {}
-
-        unsafe extern "Rust" {
-            /// Defined `#[no_mangle]` in `bun_jsc::cached_bytecode`. Generic
+        bun_core::declare_linked! {
+            /// Defined in `bun_jsc::cached_bytecode`. Generic
             /// "generate JSC bytecode off the main JS thread" helper — marks the
             /// calling thread as bytecode-only, initializes JSC, generates, and
             /// returns an owned copy of the bytes. Definer-prefixed (`__bun_jsc_*`).
-            /// All arguments are safe Rust types (no raw-pointer preconditions),
-            /// so the link-time-resolved body upholds Rust's invariants on its own.
-            safe fn __bun_jsc_generate_cached_bytecode(
+            fn __bun_jsc_generate_cached_bytecode(
                 format: crate::options_impl::Format,
                 source: &[u8],
                 source_provider_url: &bun_core::String,
@@ -1414,17 +1398,17 @@ pub mod bv2_impl {
                 external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
             ) -> Option<Box<[u8]>>;
 
-            /// Defined `#[no_mangle]` in `bun_jsc::cached_bytecode`: this executable's builtins section
+            /// Defined in `bun_jsc::cached_bytecode`: this executable's builtins section
             /// (`bun_exe_format::builtins`).
-            safe fn __bun_jsc_host_builtins() -> &'static [u8];
+            fn __bun_jsc_host_builtins() -> &'static [u8];
             /// Bytecode for this executable's internal module `id`, as InternalModuleRegistry consumes it.
-            safe fn __bun_jsc_generate_internal_module_bytecode(
+            fn __bun_jsc_generate_internal_module_bytecode(
                 id: u32,
                 depth: u32,
                 external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
             ) -> Option<Box<[u8]>>;
             /// Same, for another executable's internal module given its source, registry name, url and source stamp.
-            safe fn __bun_jsc_generate_internal_module_bytecode_from_source(
+            fn __bun_jsc_generate_internal_module_bytecode_from_source(
                 source: &[u8],
                 name: &[u8],
                 url: &[u8],
@@ -1433,22 +1417,22 @@ pub mod bv2_impl {
                 external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
             ) -> Option<Box<[u8]>>;
 
-            safe fn __bun_jsc_encoder_string_table_new() -> core::ptr::NonNull<EncoderStringTable>;
-            safe fn __bun_jsc_encoder_string_table_take(
+            fn __bun_jsc_encoder_string_table_new() -> core::ptr::NonNull<EncoderStringTable>;
+            fn __bun_jsc_encoder_string_table_take(
                 table: core::ptr::NonNull<EncoderStringTable>,
                 hot_strings: &[u64],
             ) -> Box<[u8]>;
-            safe fn __bun_jsc_bytecode_link_encoder_new(
+            fn __bun_jsc_bytecode_link_encoder_new(
                 external_strings: core::ptr::NonNull<EncoderStringTable>,
                 hot_functions: &[u64],
                 known_functions: &[u64],
                 evaluated_modules: &[u64],
                 not_evaluated_modules: &[u64],
             ) -> core::ptr::NonNull<BytecodeLinkEncoder>;
-            safe fn __bun_jsc_bytecode_link_encoder_destroy(
+            fn __bun_jsc_bytecode_link_encoder_destroy(
                 encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
             );
-            safe fn __bun_jsc_bytecode_link_encoder_add_module(
+            fn __bun_jsc_bytecode_link_encoder_add_module(
                 encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
                 format: crate::options_impl::Format,
                 source: &[u8],
@@ -1457,13 +1441,13 @@ pub mod bv2_impl {
                 optimize: bool,
                 names: &crate::bytecode_order::CodeNamesRef<'_>,
             ) -> bool;
-            safe fn __bun_jsc_bytecode_link_encoder_add_internal_module(
+            fn __bun_jsc_bytecode_link_encoder_add_internal_module(
                 encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
                 id: u32,
                 depth: u32,
                 names: &crate::bytecode_order::CodeNamesRef<'_>,
             ) -> bool;
-            safe fn __bun_jsc_bytecode_link_encoder_add_internal_module_from_source(
+            fn __bun_jsc_bytecode_link_encoder_add_internal_module_from_source(
                 encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
                 source: &[u8],
                 name: &[u8],
@@ -1472,17 +1456,17 @@ pub mod bv2_impl {
                 depth: u32,
                 names: &crate::bytecode_order::CodeNamesRef<'_>,
             ) -> bool;
-            safe fn __bun_jsc_bytecode_link_encoder_finish(
+            fn __bun_jsc_bytecode_link_encoder_finish(
                 encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
                 module_count: usize,
             ) -> Option<crate::bytecode_order::LinkedPayload>;
-            /// The runtime-resolvable slot for one module-info string (`EncoderStringTable::slot_for_wtf8`).
-            safe fn __bun_jsc_encoder_string_table_slot(
+            /// The runtime-resolvable slot for one module-info string (`EncoderStringTable::slotFor`).
+            fn __bun_jsc_encoder_string_table_slot(
                 table: core::ptr::NonNull<EncoderStringTable>,
                 wtf8: &[u8],
             ) -> u32;
             /// `WTF::StringImpl::hash()` of the string with these WTF-8 contents.
-            safe fn __bun_jsc_wtf_string_hash(wtf8: &[u8]) -> u32;
+            fn __bun_jsc_wtf_string_hash(wtf8: &[u8]) -> u32;
         }
 
         /// `WTF::StringImpl::hash()` of a WTF-8 string, as JSC hashes the atom it becomes at runtime.
@@ -1678,11 +1662,29 @@ pub mod bv2_impl {
             /// That VM is shutting down: stop waiting for the plugins' answers and fail the build.
             pub cancelled: &'a AtomicBool,
             pub poster: &'a dyn bun_event_loop::PostToJs,
+            pub turn: &'a dyn Turn,
         }
         impl CompletionHandle<'_> {
             pub(crate) fn is_cancelled(&self) -> bool {
                 self.cancelled.load(Ordering::SeqCst)
             }
+
+            pub(crate) fn wait_for_plugins<R>(&self, wait: impl FnOnce() -> R) -> R {
+                self.turn.wait_begins();
+                let result = wait();
+                self.turn.wait_ends();
+                result
+            }
+        }
+
+        /// One `Bun.build()` works at a time. Another one may while this one waits for its plugins.
+        pub trait Turn: Sync {
+            fn wait_begins(&self);
+            /// Blocks until the build may work again.
+            fn wait_ends(&self);
+            /// On the plugins' thread, before the build is woken.
+            fn answer_sent(&self);
+            fn answer_taken(&self);
         }
     }
 
@@ -1695,7 +1697,7 @@ pub mod bv2_impl {
     /// of those.
     #[cold]
     pub(crate) fn log_unhandled_resolve_error(
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: Option<&bun_ast::Source>,
         range: bun_ast::Range,
         err: _resolver::Error,
@@ -1762,7 +1764,7 @@ pub mod bv2_impl {
             let this_compile = this_transpiler.options.compile_mode.is_executable();
             let this_env = this_transpiler.env;
 
-            let mut ct = Transpiler::for_worker(this_transpiler, arena, this_transpiler.log);
+            let mut ct = Transpiler::for_worker(this_transpiler, arena, this_transpiler.log());
 
             ct.options.target = Target::Browser;
             // Don't inherit SSR mode from the server target: the SSR pass
@@ -1819,7 +1821,7 @@ pub mod bv2_impl {
             &mut self,
             abs_path: &[u8],
             bake_graph: bake::Graph,
-        ) -> &mut bun_ast::Log {
+        ) -> &bun_ast::Log {
             Self::log_for_resolution_failures_impl(
                 &mut self.dev_server,
                 &mut self.transpiler,
@@ -1834,13 +1836,13 @@ pub mod bv2_impl {
             transpiler: &'s mut &mut Transpiler<'_>,
             abs_path: &[u8],
             bake_graph: bake::Graph,
-        ) -> &'s mut bun_ast::Log {
+        ) -> &'s bun_ast::Log {
             if let Some(dev) = dev_server {
                 // CYCLEBREAK GENUINE: DevServer → vtable.
                 // SAFETY: owner is a live *mut DevServer per handle invariant.
-                return unsafe { &mut *dev.log_for_resolution_failures(abs_path, bake_graph) };
+                return unsafe { &*dev.log_for_resolution_failures(abs_path, bake_graph) };
             }
-            transpiler.log_mut()
+            transpiler.log()
         }
     }
 
@@ -2201,7 +2203,7 @@ pub mod bv2_impl {
                 // other answer; the pass keeps consuming answers until none is pending, hands nothing further
                 // to that VM (`dispatch()`), and fails as a whole at its next checkpoint.
                 self.graph.cancelled = true;
-                self.transpiler.log_mut().add_error(
+                self.transpiler.log().add_error(
                     None,
                     bun_ast::Loc::EMPTY,
                     &b"Bun.build was cancelled: the VM that owns its plugins shut down"[..],
@@ -2223,6 +2225,15 @@ pub mod bv2_impl {
             // SAFETY: the loop outlives the bundle pass, and it is not part of `*self`.
             let any_loop = unsafe { any_loop.as_ref() };
             while !self.is_done() {
+                let graph = &self.graph;
+                if graph.plugin_requests == graph.pending_items + graph.deferred_pending
+                    && let (Some(completion), bun_event_loop::AnyEventLoop::Mini(mini)) =
+                        (self.completion, any_loop)
+                    && !mini.has_tasks()
+                {
+                    completion.wait_for_plugins(|| mini.wait_for_tasks());
+                    continue;
+                }
                 any_loop.tick(core::ptr::from_mut(self).cast());
             }
             bun_core::scoped_log!(
@@ -2242,7 +2253,7 @@ pub mod bv2_impl {
             if !self.graph.entry_points.is_empty() {
                 return Ok(());
             }
-            self.transpiler.log_mut().add_error(
+            self.transpiler.log().add_error(
                 None,
                 bun_ast::Loc::EMPTY,
                 "None of the entry points could be bundled",
@@ -2313,7 +2324,7 @@ pub mod bv2_impl {
                 entry_points: &mut entry_points,
                 sources: &mut sources,
             };
-            if type_check(checked, self.transpiler.log_mut()) {
+            if type_check(checked, self.transpiler.log()) {
                 return Ok(());
             }
             Err(crate::Error::BuildFailed)
@@ -2728,7 +2739,7 @@ pub mod bv2_impl {
             if this.transpiler.options.code_splitting
                 && this.transpiler.options.output_format != options::Format::Esm
             {
-                this.transpiler.log_mut().add_error(
+                this.transpiler.log().add_error(
                     None,
                     bun_ast::Loc::EMPTY,
                     "Code splitting is currently only supported when format is set to \"esm\"",
@@ -2749,7 +2760,7 @@ pub mod bv2_impl {
                 match crate::bytecode_order::BytecodeOrder::load(paths) {
                     Ok((order, without_hints)) => {
                         for (path, unusable) in without_hints {
-                            this.transpiler.log_mut().add_warning_fmt(
+                            this.transpiler.log().add_warning_fmt(
                                 None,
                                 bun_ast::Loc::EMPTY,
                                 format_args!(
@@ -2762,7 +2773,7 @@ pub mod bv2_impl {
                         this.bytecode_order = order;
                     }
                     Err((path, err)) => {
-                        this.transpiler.log_mut().add_error_fmt(
+                        this.transpiler.log().add_error_fmt(
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
@@ -3088,7 +3099,7 @@ pub mod bv2_impl {
                 let resolved = match transpiler.resolve_entry_point(abs_path, &dot_slash) {
                     Ok(r) => r,
                     Err(err) => {
-                        let log = transpiler.log;
+                        let log = transpiler.log();
                         let dev = self.dev_server.expect("unreachable");
                         dev.handle_parse_task_failure(
                             err,
@@ -3098,12 +3109,11 @@ pub mod bv2_impl {
                                 bake::Graph::Server
                             },
                             abs_path,
-                            log.cast_const(),
+                            log,
                             std::ptr::from_mut(self),
                         )
                         .expect("oom");
-                        // SAFETY: `transpiler.log` is the `'a`-owned log; sole writer here.
-                        unsafe { (*log).reset() };
+                        log.reset();
                         continue;
                     }
                 };
@@ -3220,14 +3230,6 @@ pub mod bv2_impl {
             linker_graph.ast = self.graph.ast.clone()?;
 
             for module_scope in linker_graph.ast.items_module_scope_mut() {
-                // `children` are arena-allocated `StoreRef<Scope>`s; we re-point
-                // their `parent` BACKREF at the cloned module scope. `StoreRef`'s
-                // safe `DerefMut` replaces the open-coded `unsafe { child.as_mut() }`.
-                let parent_ptr = bun_ast::StoreRef::from(NonNull::from(&mut *module_scope));
-                for child in module_scope.children.slice_mut() {
-                    child.parent = Some(parent_ptr);
-                }
-
                 if FeatureFlags::HELP_CATCH_MEMORY_ISSUES {
                     /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
                 }
@@ -3594,13 +3596,9 @@ pub mod bv2_impl {
 
             self.increment_scan_counter();
 
-            // SAFETY: `task` is the box just allocated; sole reference here.
-            self.graph
-                .pool()
-                .worker_pool()
-                .schedule(bun_threading::thread_pool::Batch::from(unsafe {
-                    core::ptr::addr_of_mut!((*task).task)
-                }));
+            // SAFETY: a field of the box above. The bundle waits for the task.
+            let batch = unsafe { bun_threading::thread_pool::Batch::from(&raw mut (*task).task) };
+            self.graph.pool().worker_pool().schedule(batch);
 
             Ok(u32::try_from(source_index).expect("int cast"))
         }
@@ -3748,7 +3746,7 @@ pub mod bv2_impl {
             linker_graph.additional_output_files = additional_output_files;
 
             let mut linker = LinkerContext::load(&this, linker_graph, &reachable_files)?;
-            let mut chunks = linker.link(this.transpiler.log_mut())?;
+            let mut chunks = linker.link(this.transpiler.log())?;
             this.dump_pool_stats("link");
 
             // Do this at the very end, after processing all the imports/exports so that we can follow exports as needed.
@@ -3765,7 +3763,7 @@ pub mod bv2_impl {
 
             let output_files = crate::linker_context_mod::generate_chunks_in_parallel::<false>(
                 &mut linker,
-                this.transpiler.log_mut(),
+                this.transpiler.log(),
                 &mut chunks,
             )?;
             this.dump_pool_stats("print");
@@ -3877,7 +3875,7 @@ pub mod bv2_impl {
             linker_graph.additional_output_files = additional_output_files;
 
             let mut linker = LinkerContext::load(&this, linker_graph, &reachable_files)?;
-            let mut chunks = linker.link(this.transpiler.log_mut())?;
+            let mut chunks = linker.link(this.transpiler.log())?;
 
             if chunks.is_empty() {
                 return Ok(Vec::new());
@@ -3885,7 +3883,7 @@ pub mod bv2_impl {
 
             crate::linker_context_mod::generate_chunks_in_parallel::<false>(
                 &mut linker,
-                this.transpiler.log_mut(),
+                this.transpiler.log(),
                 &mut chunks,
             )
         }
@@ -3935,9 +3933,10 @@ pub mod bv2_impl {
                 let loaders = &*input_files.loader;
                 let targets = self.graph.ast.items_target();
                 let mut has_unusable_output_path = false;
+                let is_executable = self.transpiler.options.compile_mode.is_executable();
                 // Without an output directory the paths are only returned, so they can have any length.
-                let opens_output_paths = !self.transpiler.resolver.opts.output_dir.is_empty()
-                    || self.transpiler.options.compile_mode.is_executable();
+                let opens_output_paths =
+                    !self.transpiler.resolver.opts.output_dir.is_empty() || is_executable;
                 let mut templates: Vec<(usize, options::PathTemplate)> = Vec::new();
 
                 for reachable_source in reachable_files {
@@ -3982,6 +3981,10 @@ pub mod bv2_impl {
 
                             template.placeholder.name = pathname.base.to_vec().into_boxed_slice();
                             template.placeholder.dir = pathname.dir.to_vec().into_boxed_slice();
+                            // In an executable `node:fs` finds `D:/a/b.txt`, and not `./b.txt`.
+                            if bun_paths::is_absolute(&relative) && !is_executable {
+                                template.resolve_dir(&self.transpiler.options.root_dir);
+                            }
                             let mut ext: &[u8] = pathname.ext;
                             if !ext.is_empty() && ext[0] == b'.' {
                                 ext = &ext[1..];
@@ -4019,7 +4022,6 @@ pub mod bv2_impl {
                     }
                 }
 
-                let is_executable = self.transpiler.options.compile_mode.is_executable();
                 // The output path of a copied file -> its output file and its module.
                 let mut copied: bun_collections::StringHashMap<(u32, usize)> = Default::default();
                 for (index, mut template) in templates {
@@ -4056,7 +4058,7 @@ pub mod bv2_impl {
 
                         if opens_output_paths
                             && !template.check_output_path(
-                                self.transpiler.log_mut(),
+                                self.transpiler.log(),
                                 source.path.pretty,
                                 &output_path,
                             )
@@ -4109,6 +4111,19 @@ pub mod bv2_impl {
             Ok(additional_output_files)
         }
 
+        /// See [`dispatch::Turn::answer_sent`].
+        pub fn answer_sent(&self) {
+            if let Some(completion) = self.completion {
+                completion.turn.answer_sent();
+            }
+        }
+
+        fn answer_taken(&self) {
+            if let Some(completion) = self.completion {
+                completion.turn.answer_taken();
+            }
+        }
+
         pub fn on_load_async(&self, load: Box<jsc_api::JSBundler::Load>) {
             if let jsc_api::JSBundler::LoadOwner::Waiter { waiter, .. } = load.owner {
                 // SAFETY: `aot::plugins` frees no waiter before the build shuts down, and that waits
@@ -4116,6 +4131,7 @@ pub mod bv2_impl {
                 unsafe { waiter.as_ref() }.answer_load(load.value);
                 return;
             }
+            self.answer_sent();
             let load = bun_core::heap::into_raw(load);
             // Dispatch to the loop that *owns* `BundleV2`.
             // For `Bun.build` this is a Mini loop running on the bundler thread, so
@@ -4150,6 +4166,7 @@ pub mod bv2_impl {
                 unsafe { waiter.as_ref() }.answer_resolve(resolve.value);
                 return;
             }
+            self.answer_sent();
             let resolve = bun_core::heap::into_raw(resolve);
             // See `on_load_async` — must dispatch on the bundler's own loop.
             match self.any_loop() {
@@ -4199,7 +4216,9 @@ pub mod bv2_impl {
                 unreachable!("`on_load_async` answers a waiter");
             };
             let (source_index, path) = (parse_task.source_index, parse_task.path);
-            if load.deferred_in == Some(this.graph.defer_epoch) {
+            this.graph.plugin_requests -= 1;
+            this.answer_taken();
+            if load.called_defer && load.defer_epoch == this.graph.defer_epoch {
                 // Answered while `.defer()`red and before that batch was drained (cancelled, or a plugin
                 // that did not wait): its unit is still parked in `deferred_pending`; move it back so this
                 // answer accounts for it like any other.
@@ -4214,10 +4233,7 @@ pub mod bv2_impl {
             );
             // `helpCatchMemoryIssues` was a mimalloc TLH probe; bumpalo has no equivalent.
             let _ = FeatureFlags::HELP_CATCH_MEMORY_ISSUES;
-            // `log_mut()` returns an unbounded `&mut Log` (backref to the
-            // arena/DevServer-owned log) so the `&mut this.graph.*` reborrows
-            // below type-check without per-use-site `unsafe { &mut *log }`.
-            let log = this.transpiler.log_mut();
+            let log = this.transpiler.log();
 
             // TODO: watcher
 
@@ -4251,7 +4267,7 @@ pub mod bv2_impl {
                         Some(source),
                         bun_ast::Loc::EMPTY,
                         format_args!(
-                            "Module not found {} in namespace {}",
+                            "Could not load {}: it is in the namespace {}, and no onLoad plugin loaded it",
                             bun_core::fmt::quote(source.path.pretty),
                             bun_core::fmt::quote(source.path.namespace),
                         ),
@@ -4348,12 +4364,12 @@ pub mod bv2_impl {
                             &this.graph.input_files.items_source()[source_index.get() as usize];
                         // A stack-allocated Log object containing the singular message
                         let kind = msg.kind;
-                        let temp_log = bun_ast::Log {
-                            errors: (kind == bun_ast::Kind::Err) as u32,
-                            warnings: (kind == bun_ast::Kind::Warn) as u32,
-                            msgs: vec![msg],
+                        let mut temp_log = bun_ast::Log {
+                            errors: ((kind == bun_ast::Kind::Err) as u32).into(),
+                            warnings: ((kind == bun_ast::Kind::Warn) as u32).into(),
                             ..Default::default()
                         };
+                        *temp_log.msgs.get_mut() = vec![msg];
                         dev.handle_parse_task_failure(
                             crate::Error::Plugin,
                             parse_task.known_target.bake_graph(),
@@ -4365,8 +4381,10 @@ pub mod bv2_impl {
                     } else {
                         let kind = msg.kind;
                         log.msgs.push(msg);
-                        log.errors += (kind == bun_ast::Kind::Err) as u32;
-                        log.warnings += (kind == bun_ast::Kind::Warn) as u32;
+                        log.errors
+                            .update(|n| n + (kind == bun_ast::Kind::Err) as u32);
+                        log.warnings
+                            .update(|n| n + (kind == bun_ast::Kind::Warn) as u32);
                     }
 
                     // An error occurred, prevent spinning the event loop forever
@@ -4427,6 +4445,8 @@ pub mod bv2_impl {
         #[inline(never)]
         pub(crate) fn on_resolve(resolve: jsc_api::JSBundler::Resolve, this: &mut BundleV2) {
             bun_removable_features::removable_definition!(Bundler, Self::on_resolve);
+            this.graph.plugin_requests -= 1;
+            this.answer_taken();
             debug_assert!(matches!(
                 resolve.owner,
                 jsc_api::JSBundler::ResolveOwner::Bundle
@@ -4538,7 +4558,7 @@ pub mod bv2_impl {
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
-                                "Module not found {} in namespace {}",
+                                "Could not resolve {}: it is in the namespace {}, and no onResolve plugin resolved it",
                                 bun_core::fmt::quote(resolve.import_record.specifier),
                                 bun_core::fmt::quote(resolve.import_record.namespace),
                             ),
@@ -4550,7 +4570,7 @@ pub mod bv2_impl {
                             Some(source),
                             resolve.import_record.range,
                             format_args!(
-                                "Module not found {} in namespace {}",
+                                "Could not resolve {}: it is in the namespace {}, and no onResolve plugin resolved it",
                                 bun_core::fmt::quote(resolve.import_record.specifier),
                                 bun_core::fmt::quote(resolve.import_record.namespace),
                             ),
@@ -4629,8 +4649,10 @@ pub mod bv2_impl {
                     );
                     let kind = err.kind;
                     log.msgs.push(err);
-                    log.errors += (kind == bun_ast::Kind::Err) as u32;
-                    log.warnings += (kind == bun_ast::Kind::Warn) as u32;
+                    log.errors
+                        .update(|n| n + (kind == bun_ast::Kind::Err) as u32);
+                    log.warnings
+                        .update(|n| n + (kind == bun_ast::Kind::Warn) as u32);
                 }
                 jsc_api::JSBundler::ResolveValue::Pending => unreachable!(),
             }
@@ -4681,7 +4703,7 @@ pub mod bv2_impl {
         ) -> Result<BuildResult, Error> {
             self.unique_key = generate_unique_key();
 
-            if self.transpiler.log().errors > 0 {
+            if self.transpiler.log().has_errors() {
                 return Err(crate::Error::BuildFailed);
             }
 
@@ -4694,7 +4716,7 @@ pub mod bv2_impl {
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
 
-            if self.transpiler.log().errors > 0 {
+            if self.transpiler.log().has_errors() {
                 return Err(crate::Error::BuildFailed);
             }
             self.fail_if_no_entry_points()?;
@@ -4718,15 +4740,15 @@ pub mod bv2_impl {
             self.add_server_component_boundaries_as_extra_entry_points()?;
 
             let mut linker = LinkerContext::load(self, linker_graph, &reachable_files)?;
-            let mut chunks = linker.link(self.transpiler.log_mut())?;
+            let mut chunks = linker.link(self.transpiler.log())?;
 
-            if self.transpiler.log().errors > 0 {
+            if self.transpiler.log().has_errors() {
                 return Err(crate::Error::BuildFailed);
             }
 
             let mut output_files = crate::linker_context_mod::generate_chunks_in_parallel::<false>(
                 &mut linker,
-                self.transpiler.log_mut(),
+                self.transpiler.log(),
                 &mut chunks,
             )?;
 
@@ -4890,14 +4912,10 @@ pub mod bv2_impl {
             dev_server: &dispatch::DevServerHandle,
         ) -> Result<(), AllocError> {
             // SAFETY: DevServer guarantees `current_bundle` is Some during finish.
-            // The vtable slot returns `*mut ()` derived from the current bundle's `start_data`;
+            // The pointer is derived from the current bundle's `start_data`;
             // DevServer holds it exclusively for the duration of finalize, so the `&mut DevServerInput`
             // here is mut-valid and unaliased until this fn returns.
-            let start = unsafe {
-                &mut *dev_server
-                    .current_bundle_start_data()
-                    .cast::<DevServerInput>()
-            };
+            let start = unsafe { &mut *dev_server.current_bundle_start_data() };
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
 
@@ -4929,14 +4947,14 @@ pub mod bv2_impl {
                             // resolution, which is not usually the case.
                             css_total_files
                                 .push(Index::init(u32::try_from(index).expect("int cast")));
-                            let mut log = bun_ast::Log::init();
+                            let log = bun_ast::Log::init();
                             if LinkerContext::scan_css_imports(
                                 u32::try_from(index).expect("int cast"),
                                 import_records.as_slice(),
                                 &self.graph.css_asts,
                                 sources,
                                 loaders,
-                                &mut log,
+                                &log,
                             ) == crate::linker_context_mod::ScanCssImportsResult::Errors
                             {
                                 // TODO: it could be possible for a plugin to change
@@ -5147,7 +5165,7 @@ pub mod bv2_impl {
 
             crate::linker_context_mod::generate_chunks_in_parallel::<true>(
                 &mut linker,
-                self.transpiler.log_mut(),
+                self.transpiler.log(),
                 &mut chunks,
             )
             .map_err(|_| AllocError)?;
@@ -5161,8 +5179,8 @@ pub mod bv2_impl {
             // An `@import` chain that is too deep has no chunk. It is reported like an invalid import.
             for (entry_point, too_deep) in css_too_deep {
                 let sources = self.graph.input_files.items_source();
-                let mut log = bun_ast::Log::init();
-                too_deep.add_to_log(sources, &mut log);
+                let log = bun_ast::Log::init();
+                too_deep.add_to_log(sources, &log);
                 dev_server
                     .handle_parse_task_failure(
                         crate::Error::InvalidCssImport,
@@ -5301,6 +5319,7 @@ pub mod bv2_impl {
         }
 
         fn dispatch_resolve(&mut self, record: jsc_api::JSBundler::MiniImportRecord<'a>) {
+            self.graph.plugin_requests += 1;
             Box::new(jsc_api::JSBundler::Resolve::init(self, record)).dispatch(self);
         }
 
@@ -5321,6 +5340,7 @@ pub mod bv2_impl {
                     bstr::BStr::new(&parse.path.text)
                 );
                 let owner = jsc_api::JSBundler::LoadOwner::Bundle(parse);
+                self.graph.plugin_requests += 1;
                 Box::new(jsc_api::JSBundler::Load::init(self, owner)).dispatch(self);
                 return None;
             }
@@ -5509,7 +5529,7 @@ pub mod bv2_impl {
                 // JSAst.empty and the deferred plugin callback index-out-of-
                 // bounds crashes in BundleV2.onResolve. In a
                 // non-dev build the linker never runs after this error
-                // (`transpiler.log.errors > 0` aborts before link time). The
+                // (`transpiler.log().errors > 0` aborts before link time). The
                 // dev server does link with failed files, but it filters them
                 // out by their empty `parts` list and never reads a failed
                 // file's import_records, so saving them is safe.
@@ -5934,18 +5954,13 @@ pub mod bv2_impl {
                     match resolved {
                         Ok(r) => break r,
                         Err(err) => {
-                            // borrowck — `log_for_resolution_failures` returns
-                            // `&mut Log` tied to `&mut self`, but it's always a raw-ptr
-                            // deref (DevServer vtable or `transpiler.log`). Detach via
-                            // `*mut` so later `self.*` reads don't conflict.
-                            // SAFETY: log lives in DevServer/transpiler, disjoint from `self.graph`.
-                            let log: &mut bun_ast::Log = unsafe {
-                                &mut *std::ptr::from_mut::<bun_ast::Log>(
-                                    self.log_for_resolution_failures(
-                                        source.path.text,
-                                        ctx.target.bake_graph(),
-                                    ),
-                                )
+                            // SAFETY: `self` does not own the log, which is the dev server's log for this
+                            // file or the transpiler's log. The code below neither moves nor frees it.
+                            let log = unsafe {
+                                bun_ptr::detach_lifetime_ref(self.log_for_resolution_failures(
+                                    source.path.text,
+                                    ctx.target.bake_graph(),
+                                ))
                             };
 
                             // Only perform directory busting when hot-reloading is enabled
@@ -6199,17 +6214,17 @@ pub mod bv2_impl {
                                 // This information cannot be queried while printing because a lock wouldn't get held.
                                 import_record.path.text = path.text;
                                 import_record.path.namespace = b"file";
-                                import_record.path.pretty = self
-                                    .arena()
-                                    .alloc_str(&format!(
+                                import_record.path.pretty = self.arena().alloc_slice_copy(
+                                    format!(
                                         "{}/{}{}",
                                         bake_types::ASSET_PREFIX,
                                         bun_core::fmt::bytes_to_hex_lower_string(
                                             &hash.to_ne_bytes()
                                         ),
                                         bstr::BStr::new(bun_paths::extension(path.text)),
-                                    ))
-                                    .as_bytes();
+                                    )
+                                    .as_bytes(),
+                                );
                                 import_record.path.is_disabled = false;
                             } else {
                                 import_record.path.text = path.text;
@@ -6640,8 +6655,7 @@ pub mod bv2_impl {
             if let Some(i) = answered {
                 if last_error.is_some() && self.dev_server.is_some() {
                     // The dev server links failed files too, and skips a file that has no parts.
-                    // SAFETY: truncating to len 0 never exposes uninitialized elements.
-                    unsafe { self.graph.ast.items_parts_mut()[idx].set_len(0) };
+                    self.graph.ast.items_parts_mut()[idx].forget_elements();
                 }
                 let made = import_records.as_slice()[i].source_index;
                 if declined && scheduled > 0 && made.is_valid() {
@@ -6684,35 +6698,30 @@ pub mod bv2_impl {
             );
             js_parser_options.bundle = true;
 
-            let unique_key: &[u8] = self
-                .arena()
-                .alloc_str(&format!(
+            let unique_key: &[u8] = self.arena().alloc_slice_copy(
+                format!(
                     "{}",
                     chunk::UniqueKey {
                         prefix: self.unique_key,
                         kind: chunk::QueryKind::HtmlImport,
                         index: self.graph.html_imports.len() as u32,
                     },
-                ))
-                .as_bytes();
+                )
+                .as_bytes(),
+            );
 
             // Extract raw pointers so the `&mut self` borrow from
             // `transpiler_for_target` doesn't overlap `self.arena()` below.
-            // SAFETY: `define`/`log` live for `'a` (owned by the Transpiler /
-            // BACKREF set in `BundleV2::init`).
-            let (define_ptr, log_ptr): (*mut bun_js_parser::Define, *mut bun_ast::Log) = {
-                let transpiler = self.transpiler_for_target(target);
-                (&raw mut *transpiler.options.define, transpiler.log)
-            };
+            let transpiler = self.transpiler_for_target(target);
+            let (define_ptr, log) = (&raw mut *transpiler.options.define, transpiler.log());
 
             let ast_for_html_entrypoint = JSAst::init(
                 bun_js_parser::new_lazy_export_ast(
                     heap,
-                    // SAFETY: `define`/`log` live for `'a` (owned by the Transpiler).
+                    // SAFETY: `define` lives for `'a` (owned by the Transpiler).
                     unsafe { &mut *define_ptr },
                     js_parser_options,
-                    // SAFETY: `define`/`log` live for `'a` (owned by the Transpiler).
-                    unsafe { &mut *log_ptr },
+                    log,
                     Expr::init(
                         E::EString {
                             data: unique_key.into(),
@@ -6793,12 +6802,12 @@ pub mod bv2_impl {
                 for (importer, range) in waited {
                     let importer_path = self.graph.input_files.items_source()[importer].path.text;
                     let importer_graph = self.graph.ast.items_target()[importer].bake_graph();
-                    // SAFETY: the log lives in the dev server, disjoint from `self.graph`.
-                    let log: &mut bun_ast::Log = unsafe {
-                        bun_ptr::detach_lifetime_mut(
-                            self.log_for_resolution_failures(importer_path, importer_graph),
-                        )
-                    };
+                    let log = Self::log_for_resolution_failures_impl(
+                        &mut self.dev_server,
+                        &mut self.transpiler,
+                        importer_path,
+                        importer_graph,
+                    );
                     log.add_range_error_fmt(
                         Some(&self.graph.input_files.items_source()[importer]),
                         range,
@@ -6863,15 +6872,11 @@ pub mod bv2_impl {
     impl<'a> BundleV2<'a> {
         /// A load handed to the plugins called `.defer()`: its scan-counter unit is parked in
         /// `deferred_pending` until the deferred batch runs or its answer arrives. Bundle thread.
-        pub fn on_notify_defer(load: &mut jsc_api::JSBundler::Load, this: &mut BundleV2) {
-            debug_assert!(matches!(
-                load.owner,
-                jsc_api::JSBundler::LoadOwner::Bundle(_)
-            ));
-            this.thread_lock.assert_locked();
-            load.deferred_in = Some(this.graph.defer_epoch);
-            this.graph.deferred_pending += 1;
-            this.decrement_scan_counter();
+        pub fn on_notify_defer(&mut self) {
+            self.thread_lock.assert_locked();
+            self.answer_taken();
+            self.graph.deferred_pending += 1;
+            self.decrement_scan_counter();
         }
 
         #[inline(never)]
@@ -6958,8 +6963,7 @@ pub mod bv2_impl {
                     }
                 }
                 parse_task::ResultValue::Success(mut result) => {
-                    // SAFETY: `transpiler.log` is a live BACKREF set in BundleV2::init.
-                    result.log.append_to(this.transpiler.log_mut());
+                    result.log.append_to(this.transpiler.log());
 
                     this.has_any_top_level_await_modules = this.has_any_top_level_await_modules
                         || !result.ast.top_level_await_keyword.is_empty();
@@ -7022,7 +7026,7 @@ pub mod bv2_impl {
                         if let Some(dev) = this.dev_server {
                             let source =
                                 &this.graph.input_files.items_source()[result_source_index];
-                            dev.put_or_overwrite_asset_erased(
+                            dev.put_or_overwrite_asset(
                                 &source.path,
                                 // SAFETY: when shouldCopyForBundling is true, the
                                 // contents are allocated by bun.default_allocator
@@ -7248,7 +7252,7 @@ pub mod bv2_impl {
                             .expect("oom");
                     }
                 }
-                parse_task::ResultValue::Err(mut err) => {
+                parse_task::ResultValue::Err(err) => {
                     if process_log {
                         if let Some(dev_server) = this.dev_server {
                             // Copy out the path slice so the `input_files`
@@ -7267,22 +7271,25 @@ pub mod bv2_impl {
                                 )
                                 .expect("oom");
                         } else if !err.log.msgs.is_empty() {
-                            // SAFETY: `transpiler.log` is a live BACKREF set in BundleV2::init.
-                            err.log.append_to(this.transpiler.log_mut());
+                            err.log.append_to(this.transpiler.log());
                         } else {
-                            let step_name = match err.step {
-                                crate::parse_task::Step::Pending => "pending",
+                            let failed_to = match err.step {
+                                crate::parse_task::Step::Pending => "read",
                                 crate::parse_task::Step::Parse => "parse",
-                                crate::parse_task::Step::Resolve => "resolve",
+                                crate::parse_task::Step::Resolve => "resolve the imports of",
                             };
-                            // SAFETY: `transpiler.log` is a live BACKREF set in BundleV2::init.
-                            this.transpiler.log_mut().add_error_fmt(
+                            let path: &'a [u8] = this.graph.input_files.items_source()
+                                [err.source_index.get() as usize]
+                                .path
+                                .pretty;
+                            this.transpiler.log().add_error_fmt(
                                 None,
                                 bun_ast::Loc::EMPTY,
                                 format_args!(
-                                    "{} while {}",
-                                    bstr::BStr::new(err.err.name()),
-                                    step_name
+                                    "Could not {} {}: {}",
+                                    failed_to,
+                                    bun_core::fmt::quote(path),
+                                    bun_core::coreutils_error_map::Described(err.err.name()),
                                 ),
                             );
                         }

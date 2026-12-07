@@ -46,7 +46,6 @@ const MIRI_CRATES = [
   "bun_hash",
   "bun_base64",
   "bun_bundler",
-  "bun_cares_sys",
   "bun_clap",
   "bun_dispatch",
   "bun_errno",
@@ -70,8 +69,8 @@ const MIRI_CRATES = [
 // their tests start other programs, call vendored C, or would take hours to interpret.
 const MIRI_UNIT_TESTS: Record<string, string[]> = {
   bun_aot: ["ir::parallel"],
-  bun_core: ["c_str_list", "util::tests"],
-  bun_io: ["max_buf"],
+  bun_core: ["c_str_list", "scoped::tests", "util::tests"],
+  bun_io: ["fd_wait", "max_buf"],
 };
 
 function run(cmd: string, args: string[], opts: Parameters<typeof spawnSync>[2] = {}) {
@@ -80,22 +79,16 @@ function run(cmd: string, args: string[], opts: Parameters<typeof spawnSync>[2] 
 
 // `bun_core/build.rs` needs `build_options.rs`; cargo can't resolve the
 // workspace until the vendored path deps (`vendor/lolhtml/`,
-// `vendor/rust-argon2/`) exist. All come from the configure step, which is a
-// no-op when already done.
+// `vendor/rust-argon2/`) exist. Configure writes the first.
 const buildOptionsRs = resolve(repo, "build/debug/codegen/build_options.rs");
 const lolhtmlCargo = resolve(repo, "vendor/lolhtml/Cargo.toml");
 const argon2Cargo = resolve(repo, "vendor/rust-argon2/Cargo.toml");
 if (!existsSync(buildOptionsRs) || !existsSync(lolhtmlCargo) || !existsSync(argon2Cargo)) {
-  console.log("\x1b[36m[setup]\x1b[0m bun run build --configure-only");
-  if (run("bun", ["run", "build", "--configure-only"]).status !== 0) process.exit(1);
-  if (
-    (!existsSync(lolhtmlCargo) || !existsSync(argon2Cargo)) &&
-    run("bun", ["run", "build", "--target=clone-lolhtml", "--target=clone-rust-argon2"]).status !== 0
-  ) {
-    process.exit(1);
-  }
+  const setup = ["run", "build", "--target=clone-lolhtml", "--target=clone-rust-argon2"];
+  console.log(`\x1b[36m[setup]\x1b[0m bun ${setup.join(" ")}`);
+  if (run("bun", setup).status !== 0) process.exit(1);
   // Re-check: configure can succeed without producing these (e.g. partial
-  // checkout, ninja target rename) — fail fast instead of letting cargo
+  // checkout, target rename) — fail fast instead of letting cargo
   // produce a confusing workspace-resolution error.
   for (const [path, hint] of [
     [buildOptionsRs, "bun run build --configure-only"],

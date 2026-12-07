@@ -11,11 +11,13 @@ use crate::resolve::{CodeFailure, CodeFile};
 const FILE: CodeResolution<'static> = CodeResolution::File(CodeFile {
     path: b"/a.js",
     host_module: None,
+    required: None,
 });
 
 const FILE_CANDIDATE: ComputedCandidate<'static> = ComputedCandidate::File(CodeFile {
     path: b"/a.js",
     host_module: None,
+    required: None,
 });
 
 const fn host_module_candidate(id: u32) -> ComputedCandidate<'static> {

@@ -1,9 +1,10 @@
 //! File system helpers.
 
 use crate::paths;
+use bun_core::ZBox;
 use bun_paths::{Path, path_buffer_pool};
 use bun_sema::util::FxHashSet;
-use bun_sys::{EntryKind, Fd, File, O};
+use bun_sys::{EntryKind, Fd, File, O, Tmpfile};
 use bun_threading::Guarded;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -12,10 +13,8 @@ pub(crate) fn describe(error: &bun_sys::Error) -> Vec<u8> {
     [error.name(), b": ", error.msg().unwrap_or(b"unknown error")].concat()
 }
 
-/// For the calls that go through libuv on Windows (`stat`, `lstat`, `realpath`, `rename`). libuv passes the path
-/// to the system unchanged, which limits it to 260 characters unless it's in the namespaced form that Node uses for
-/// every path.
-fn for_libuv(path: &[u8]) -> Path {
+/// On Windows, `stat`, `lstat`, `realpath` and `rename` limit a path to 260 characters unless it's in the namespaced form.
+fn to_syscall_path(path: &[u8]) -> Path {
     let path = match cfg!(windows) && path.len() >= 240 {
         true => Path::from(&paths::namespaced(path)),
         false => Path::from(path),
@@ -41,7 +40,7 @@ fn identity_if_linked(found: &bun_sys::Stat) -> Option<Identity> {
 /// Returns the kind and size of the file at `path`, following symlinks, plus [`identity_if_linked`]. Returns `None` if
 /// nothing exists there, or if it's neither a file nor a directory.
 pub(crate) fn stat(path: &[u8]) -> Option<(Kind, u64, Option<Identity>)> {
-    let found = bun_sys::stat(&for_libuv(path)).ok()?;
+    let found = bun_sys::stat(&to_syscall_path(path)).ok()?;
     let kind = match bun_sys::kind_from_mode(found.st_mode as _) {
         EntryKind::File => Kind::File,
         EntryKind::Directory => Kind::Directory,
@@ -63,7 +62,7 @@ pub(crate) enum LinkKind {
 
 /// Like [`stat`], but doesn't follow a symlink at `path`.
 pub(crate) fn lstat(path: &[u8]) -> Option<(LinkKind, u64, Option<Identity>)> {
-    let found = bun_sys::lstat(&for_libuv(path)).ok()?;
+    let found = bun_sys::lstat(&to_syscall_path(path)).ok()?;
     let kind = match bun_sys::kind_from_mode(found.st_mode as _) {
         EntryKind::File => LinkKind::File,
         EntryKind::Directory => LinkKind::Directory,
@@ -79,7 +78,7 @@ pub(crate) fn link_kind_and_size(path: &[u8]) -> Option<(LinkKind, u64)> {
 
 /// Returns what the symlink at `path` resolves to. `Ok(None)` if that's neither a file nor a directory.
 pub(crate) fn link_target_kind(path: &[u8]) -> bun_sys::Result<Option<Kind>> {
-    let found = bun_sys::stat(&for_libuv(path))?;
+    let found = bun_sys::stat(&to_syscall_path(path))?;
     Ok(match bun_sys::kind_from_mode(found.st_mode as _) {
         EntryKind::File => Some(Kind::File),
         EntryKind::Directory => Some(Kind::Directory),
@@ -101,8 +100,7 @@ fn too_large() -> bun_sys::Error {
 
 /// Opens `path` for reading without blocking. A blocking open of a named pipe waits for a writer that may never come.
 fn open_nonblocking(path: &[u8]) -> bun_sys::Result<File> {
-    let nonblocking = if cfg!(unix) { O::NONBLOCK } else { 0 };
-    File::openat(Fd::cwd(), path, O::RDONLY | nonblocking, 0)
+    File::openat(Fd::cwd(), path, O::RDONLY | O::NONBLOCK, 0)
 }
 
 /// Reads `file` to the end. `file` isn't a regular file and was opened by [`open_nonblocking`].
@@ -274,7 +272,7 @@ pub(crate) fn list(path: &[u8]) -> Option<Listing> {
 /// Returns `path` with symlinks resolved and every name spelled as its directory stores it.
 pub(crate) fn real_path(path: &[u8]) -> Option<Vec<u8>> {
     let mut buffer = path_buffer_pool::get();
-    let real = bun_sys::realpath(&for_libuv(path), &mut buffer);
+    let real = bun_sys::realpath(&to_syscall_path(path), &mut buffer);
     Some(paths::from_native(real.ok()?))
 }
 
@@ -296,15 +294,10 @@ fn rename(from: &[u8], to: &[u8]) -> bun_sys::Result<()> {
     // On Windows, this call can also replace a file that's open for reading. Not every file system supports it.
     bun_sys::renameat(Fd::cwd(), &Path::from(&from), Fd::cwd(), &Path::from(&to)).or_else(|error| {
         match cfg!(windows) {
-            true => bun_sys::rename(&for_libuv(&from), &for_libuv(&to)),
+            true => bun_sys::rename(&to_syscall_path(&from), &to_syscall_path(&to)),
             false => Err(error),
         }
     })
-}
-
-fn remove(path: &[u8]) {
-    let path = paths::to_native(path.to_vec());
-    let _ = bun_sys::unlinkat(Fd::cwd(), &Path::from(&path));
 }
 
 /// Returns a file's extended attributes: tags, ACL, security label. A file renamed over it doesn't inherit them. `None`
@@ -327,39 +320,39 @@ struct Before {
 fn replace(real: &[u8], text: &[u8], old: &Before) -> bun_sys::Result<bool> {
     let before = &old.stat;
     let directory = &real[..real.len() - paths::basename(real).len()];
-    let temporary = [directory, temporary_name().as_bytes()].concat();
+    let name = [directory, temporary_name().as_bytes(), b"\0"].concat();
     let mode = before.st_mode as bun_sys::Mode & 0o7777;
-    let Ok(file) = File::openat(
+    let Ok(temporary) = Tmpfile::open(
         Fd::cwd(),
-        &temporary,
+        ZBox::from_vec_with_nul(name),
         O::RDWR | O::CREAT | O::EXCL | O::CLOEXEC,
         mode,
     ) else {
         return Ok(false);
     };
-    let write_result = file.stat().and_then(|created| {
-        if (created.st_uid, created.st_gid) != (before.st_uid, before.st_gid) {
+    let file = &temporary.file;
+    let created = file.stat()?;
+    if (created.st_uid, created.st_gid) != (before.st_uid, before.st_gid) {
+        return Ok(false);
+    }
+    // The directory gives a new file its label and default ACL, normally the same ones it gave the old file.
+    #[cfg(unix)]
+    {
+        if old.attributes.is_none() || attributes(file) != old.attributes {
             return Ok(false);
         }
-        // The directory gives a new file its label and default ACL, normally the same ones it gave the old file.
-        #[cfg(unix)]
-        {
-            if old.attributes.is_none() || attributes(&file) != old.attributes {
-                return Ok(false);
-            }
-        }
-        // Restore the bits that `umask` cleared.
-        if cfg!(unix) && created.st_mode as bun_sys::Mode & 0o7777 != mode {
-            bun_sys::fchmod(file.handle(), mode)?;
-        }
-        file.write_all(text).map(|()| true)
-    });
-    drop(file);
-    let is_replaced = matches!(write_result, Ok(true)) && rename(&temporary, real).is_ok();
-    if !is_replaced {
-        remove(&temporary);
     }
-    write_result.map(|_| is_replaced)
+    // Restore the bits that `umask` cleared.
+    if cfg!(unix) && created.st_mode as bun_sys::Mode & 0o7777 != mode {
+        bun_sys::fchmod(file.handle(), mode)?;
+    }
+    file.write_all(text)?;
+    let temporary = temporary.close();
+    if rename(&temporary, real).is_err() {
+        return Ok(false);
+    }
+    temporary.keep();
+    Ok(true)
 }
 
 /// Writes `text` at offset 0 of `file`. On failure, returns the error and the number of bytes already written.
@@ -478,7 +471,7 @@ pub(crate) fn write_atomically(
 ) -> Result<(), Vec<u8>> {
     let resolve = || {
         let mut buffer = path_buffer_pool::get();
-        bun_sys::realpath(&for_libuv(path), &mut buffer)
+        bun_sys::realpath(&to_syscall_path(path), &mut buffer)
             .map(<[u8]>::to_vec)
             .map_err(|error| describe(&error))
     };
@@ -517,7 +510,7 @@ fn real_path_of_new(path: &[u8]) -> bun_sys::Result<Vec<u8>> {
                 return Err(fails(bun_sys::E::ELOOP));
             }
             let mut target = path_buffer_pool::get();
-            let len = bun_sys::readlink(&for_libuv(&path), &mut target[..])?;
+            let len = bun_sys::readlink(&to_syscall_path(&path), &mut target[..])?;
             let target = paths::from_native(&target[..len]);
             followed.push(path);
             path = paths::resolve(&real_path(&parent).unwrap_or(parent), &target);
@@ -573,7 +566,7 @@ fn write_to_stream(cwd: &[u8], path: &[u8], stream: Identity, text: &[u8]) -> Re
 /// `/dev/stdout`, is written to directly.
 pub(crate) fn write_new(cwd: &[u8], path: &[u8], text: &[u8]) -> Result<(), Vec<u8>> {
     if cfg!(unix)
-        && let Ok(found) = bun_sys::stat(&for_libuv(path))
+        && let Ok(found) = bun_sys::stat(&to_syscall_path(path))
         && let Some(stream) = identity_if_stream(&found)
     {
         return write_to_stream(cwd, path, stream, text);

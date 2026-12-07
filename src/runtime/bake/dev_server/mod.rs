@@ -95,7 +95,6 @@ use ensure_route::{
 };
 use failures::mark_all_route_children;
 pub(crate) use finalize::{CachedFileIndex, HotUpdateContext};
-use hmr_socket::hmr_socket_behavior;
 pub(crate) use hot_reload_event::{HotReloadEvent, PendingReloadEvent};
 use http::{
     DevHandlerId, dev_route_tramp, extract_pathname_from_url, host_forbidden,
@@ -527,7 +526,8 @@ pub(crate) struct DevServer {
     /// The log used by all `server_transpiler`, `client_transpiler` and `ssr_transpiler`.
     /// Note that it is rarely correct to write messages into it. Instead, associate
     /// messages with the IncrementalGraph file or Route using `SerializedFailure`
-    pub(crate) log: Log,
+    // Declared after the transpilers, which borrow it, so that it is dropped after them.
+    log: bun_ptr::AliasableBox<Log>,
     pub(crate) plugin_state: PluginState,
     pub(crate) plugins: Option<Plugins>,
     /// See `CurrentBundle` doc comment.

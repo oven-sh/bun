@@ -116,7 +116,7 @@ bool isDebuggerAdmitted();
 JSC::JSValue errorIfDebuggerIsRefused(JSC::JSGlobalObject*, ASCIILiteral builtin);
 
 // jest.requireActual() and similar: the require() result of the compiled module under the key. Empty: use the host's own require().
-JSC::JSValue requireCompiledModuleForTestRunner(Zig::GlobalObject*, const WTF::String& key);
+JSC::JSValue requireCompiledModuleForTestRunner(Zig::GlobalObject*, const WTF::String& key, const WTF::String& from);
 void didDeleteRequireCacheEntry(Zig::GlobalObject*, const WTF::String& key);
 // Called before and after a mock ends. In `bun test` the original has a key of its own, so the end decides what the file's own key holds. `restoresOriginal`: packagesToRestore of unmockModule(). True: nothing is under the file's own key, and the file leaves the program.
 bool willUnmockCompiledFile(Zig::GlobalObject*, const WTF::String& key, bool restoresOriginal, bool isReplacedByLaterMock);

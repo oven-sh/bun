@@ -352,6 +352,34 @@ it("import override to bun:test", async () => {
   expect(await import("#bun_test")).toBeDefined();
 });
 
+it("the debug log of a lookup starts at the same indentation after an imports lookup", async () => {
+  using dir = tempDir("resolver-imports-log-indent", {
+    "bunfig.toml": `logLevel = "debug"`,
+    "package.json": JSON.stringify({ imports: { "#found": "./found.js" } }),
+    "found.js": `export const found = () => 1;`,
+    "index.js": `
+      import { found } from "#found" with { type: "macro" };
+      import { missing } from "#missing" with { type: "macro" };
+      console.log(found(), missing());
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build", "--no-bundle", "index.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr.match(/note: +(Searching|Looking) for #\w+/g)).toEqual([
+    "note: Searching for #found",
+    "note:  Looking for #found",
+    "note: Searching for #missing",
+    "note:  Looking for #missing",
+  ]);
+  expect(exitCode).toBe(1);
+});
+
 it.if(isWindows)("directory cache key computation", () => {
   expect(import(`${process.cwd()}\\\\doesnotexist.ts`)).rejects.toThrow();
   expect(import(`${process.cwd()}\\\\\\doesnotexist.ts`)).rejects.toThrow();
@@ -845,7 +873,7 @@ describe.concurrent("an absolute specifier about as long as a path buffer", () =
         ${specifiers}
         const { success, logs } = await Bun.build({ entrypoints: specifiers, throw: false });
         const notFound = specifiers.filter(specifier =>
-          logs.some(log => log.message === 'ModuleNotFound resolving "' + specifier + '" (entry point)'),
+          logs.some(log => log.message === 'Could not find the entry point "' + specifier + '"'),
         );
         console.log(success, notFound.length === specifiers.length);
       `,
@@ -2244,7 +2272,7 @@ it.skipIf(isWindows)("does not find a file whose folder fits a path buffer and w
         () => require(folder),
         () => new Bun.FileSystemRouter({ dir: root, style: "nextjs" }),
       ]) {
-        try { load(); console.log("loaded"); } catch (e) { console.log(e.code ?? e.message.slice(0, 27)); }
+        try { load(); console.log("loaded"); } catch (e) { console.log(e.code ?? e.message.slice(e.message.lastIndexOf(": ") + 2)); }
       }`,
     ],
     env: bunEnv,
@@ -2253,7 +2281,7 @@ it.skipIf(isWindows)("does not find a file whose folder fits a path buffer and w
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stdout).toBe("MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nENAMETOOLONG opening route:\n");
+  expect(stdout).toBe("MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nthe path is too long (ENAMETOOLONG)\n");
   expect(exitCode).toBe(0);
 });
 
@@ -3062,6 +3090,15 @@ test.concurrent('an alias to a package with "extends" in its tsconfig.json loads
     "entry.js": `import first from "lib"; import second from "./other.js"; console.log(first, second);`,
   });
   expect(await bunRun(join(String(dir), "entry.js"))).toSpawn("main main");
+});
+
+test.skipIf(!isWindows)("resolving a missing name below a device path creates nothing", () => {
+  using dir = tempDir("resolve-device-path", { "a.js": "" });
+  expect(() => require.resolve(`\\\\.\\${dir}\\missing`)).toThrow(
+    expect.objectContaining({ code: "MODULE_NOT_FOUND" }),
+  );
+  expect(require.resolve(`\\\\.\\${dir}\\a`)).toEndWith("\\a.js");
+  expect(readdirSync(String(dir))).toEqual(["a.js"]);
 });
 
 test.concurrent.each(["/./", "//"])("finds a worker that is created later and written with %s", async separator => {

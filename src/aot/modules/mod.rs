@@ -59,6 +59,7 @@ pub use requests::Spelling;
 pub(crate) use spelled_files::{directory_of, find_files_that_unknown_names_may_require};
 pub(crate) use test_replacements::asks_for_original_beside_mock;
 pub use unlinked_files::UnlinkedFiles;
+pub(crate) use wrapped::parent_of_pattern;
 pub use wrapped::{InnerModule, InnerModuleKind, WrappedModules};
 pub(crate) use written_descriptor::{DescribedPart, WrittenDescriptor};
 
@@ -258,8 +259,12 @@ fn scan_modules(input: &BindInput<'_, '_>, left: StatementsLeft) -> ScannedModul
     for &(_, file) in &modules.left_to_loader {
         is_reloadable[file.idx()] = false;
     }
-    modules.reloadable_commonjs_files =
-        test_run_evictions::find_reloadable_commonjs_files(input, &scans, &is_reloadable);
+    modules.reloadable_commonjs_files = test_run_evictions::find_reloadable_commonjs_files(
+        input,
+        &scans,
+        &absent_modules,
+        &is_reloadable,
+    );
     let commonjs_files = modules.reloadable_commonjs_files.iter();
     run_again.extend(commonjs_files.map(|&file| ModuleRef::File(file)));
     let compiled_files = input.files.compiled_files().iter();

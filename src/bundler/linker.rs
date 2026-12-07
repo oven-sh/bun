@@ -18,10 +18,7 @@ use crate::options::{self, BundleOptions, ImportPathFormat};
 use crate::options_impl::Target as BundleTarget;
 use crate::transpiler::{ParseResult, ResolveQueue, ResolveResults};
 
-pub struct Linker {
-    // arena field dropped — global mimalloc (callers pass `bun.default_allocator`)
-    pub log: *mut Log,
-}
+pub struct Linker;
 
 const RUNTIME_SOURCE_PATH: &[u8] = b"bun:wrap";
 
@@ -34,29 +31,10 @@ const RUNTIME_SOURCE_PATH: &[u8] = b"bun:wrap";
 // fallback under a `LazyLock` instead — same lifetime semantics
 // (process-static, never freed), just not BSS-backed. Swap to the macro once
 // the crate-level feature flag lands.
-type ImportPathsList = bun_alloc::BSSStringList<{ 512 * 2 }, { 128 + 1 }>;
-
-/// `Send + Sync` newtype around the leaked `BSSStringList` heap allocation so
-/// it can sit inside a `LazyLock`. The underlying list serializes its own
-/// mutation through an internal `Mutex` (see `BSSStringList::append`), so
-/// sharing the raw pointer across threads is sound; the `&mut self` receiver
-/// on `append` is not an exclusivity requirement.
-struct ImportPathsListPtr(core::ptr::NonNull<ImportPathsList>);
-// SAFETY: `BSSStringList` guards every mutating method with `self.mutex`, and
-// the allocation is process-lifetime (never freed). The pointer is therefore
-// safe to publish and dereference from any thread.
-unsafe impl Send for ImportPathsListPtr {}
-// SAFETY: same invariant as `Send` — internal mutex serializes mutation and the
-// allocation is process-lifetime, so shared `&` access from any thread is sound.
-unsafe impl Sync for ImportPathsListPtr {}
+type ImportPathsListPtr = bun_alloc::BSSStringListPtr<{ 512 * 2 }, { 128 + 1 }>;
 
 static RELATIVE_PATHS_LIST: std::sync::LazyLock<ImportPathsListPtr> =
-    std::sync::LazyLock::new(|| ImportPathsListPtr(ImportPathsList::init()));
-
-#[inline]
-fn relative_paths_list_ptr() -> *mut ImportPathsList {
-    RELATIVE_PATHS_LIST.0.as_ptr()
-}
+    std::sync::LazyLock::new(bun_alloc::BSSStringList::init);
 
 // ── HardcodedModule alias lookup ────────────────────────────────────────
 // Thin adapter over `bun_resolve_builtins::Alias::get` so the call site keeps
@@ -73,6 +51,7 @@ mod hardcoded_module {
     pub(super) struct Alias {
         pub path: &'static [u8],
         pub tag: ImportRecordTag,
+        pub node_builtin: bool,
     }
     pub(super) fn get(name: &[u8], target: BundleTarget, opts: AliasOptions) -> Option<Alias> {
         bun_resolve_builtins::Alias::get(
@@ -85,6 +64,7 @@ mod hardcoded_module {
         .map(|a| Alias {
             path: a.path.as_bytes(),
             tag: a.tag,
+            node_builtin: a.node_builtin,
         })
     }
 }
@@ -98,44 +78,15 @@ mod hardcoded_module {
 /// singleton (the `OnceLock`-style exception PORTING.md carves out).
 #[inline]
 pub(crate) fn dupe(src: &[u8]) -> &'static [u8] {
-    // SAFETY: `relative_paths_list_ptr()` is Once-initialized and never freed
-    // (process-lifetime singleton). `append` takes `*mut Self`, serializes on
-    // the inner mutex, copies `src` into its owned backing buffer and returns
-    // a slice borrowing that storage; the returned borrow is `'static`-valid
-    // by construction.
-    unsafe { ImportPathsList::append(relative_paths_list_ptr(), &src).expect("OOM") }
+    RELATIVE_PATHS_LIST.append(&src).expect("OOM")
 }
 impl Linker {
-    /// Exclusive borrow of the owning `Transpiler.log`.
-    ///
-    /// SAFETY: `self.log` is the `*mut Log` copied from `Transpiler.log` in
-    /// `configure_linker*` / `set_log`. Callers borrow `&mut self.linker`
-    /// field-disjointly from `Transpiler.log`, and no callee reached from a
-    /// `Linker` method re-derives a borrow of `*self.log`, so the `&mut`
-    /// returned here is exclusive for its lifetime. Never null.
-    #[inline]
-    pub(crate) fn log_mut(&mut self) -> &mut Log {
-        debug_assert!(!self.log.is_null());
-        // SAFETY: non-null backref to `Transpiler.log` set in `configure_linker*`;
-        // callers borrow `&mut self.linker` field-disjointly so no other live
-        // borrow of `*self.log` exists for the returned lifetime.
-        unsafe { &mut *self.log }
-    }
-
-    pub(crate) fn init(log: *mut Log) -> Self {
-        // The `LazyLock` accessor initializes `relative_paths_list` lazily on
-        // first `intern_path()` / `relative_paths_list()` call, so no eager
-        // poke is needed (it would be startup overhead for non-bundling code paths).
-        Self { log }
-    }
-
     // ── getModKey / getHashedFilename ────────────────────────────────────
     // `ModKey` lives at module scope (`bun_resolver::fs::ModKey`)
     // alongside `RealFS`. `file_path` is typed `PFs::Path` (not `Fs::Path`)
     // so `get_hashed_filename` — whose callers all build `PFs::Path` — can
     // forward directly; only `.text` (a `&[u8]`) is read.
     pub(crate) fn get_mod_key(
-        &mut self,
         file_path: &PFs::Path<'_>,
         fd: Option<Fd>,
     ) -> crate::Result<Fs::ModKey> {
@@ -165,11 +116,10 @@ impl Linker {
     }
 
     pub(crate) fn get_hashed_filename(
-        &mut self,
         file_path: &PFs::Path<'_>,
         fd: Option<Fd>,
     ) -> crate::Result<&'static [u8]> {
-        let modkey = self.get_mod_key(file_path, fd)?;
+        let modkey = Self::get_mod_key(file_path, fd)?;
         let mut hash_name_buf = [0u8; 1024];
         Ok(dupe(modkey.hash_name(file_path.text, &mut hash_name_buf)?))
     }
@@ -181,7 +131,7 @@ impl Linker {
     /// `options::ImportPathFormat` doesn't derive `ConstParamTy`, and the
     /// crate doesn't enable `adt_const_params`.
     pub fn link<const IGNORE_RUNTIME: bool, const IS_BUN: bool>(
-        &mut self,
+        log: &Log,
         options: &BundleOptions<'_>,
         file_path: &Fs::Path<'_>,
         result: &mut ParseResult,
@@ -245,6 +195,11 @@ impl Linker {
                             {
                                 continue;
                             }
+                            // The `module.import` tracing channel publishes it as it is written.
+                            if replacement.node_builtin && import_record.kind == ImportKind::Dynamic
+                            {
+                                continue;
+                            }
                             import_record.path.text = replacement.path;
                             import_record.tag = replacement.tag;
                             import_record
@@ -256,7 +211,7 @@ impl Linker {
                             // if a module is not found here, it is not found at
                             // all so we can just disable it
                             if Self::when_module_not_found::<IS_BUN>(
-                                self.log_mut(),
+                                log,
                                 target,
                                 import_record,
                                 source,
@@ -280,10 +235,8 @@ impl Linker {
         Ok(())
     }
 
-    // Takes the disjoint pieces explicitly rather than `&mut self` plus
-    // overlapping sub-borrows of `result`.
     fn when_module_not_found<const IS_BUN: bool>(
-        log: &mut Log,
+        log: &Log,
         target: BundleTarget,
         import_record: &mut ImportRecord,
         source: &bun_ast::Source,

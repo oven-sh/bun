@@ -164,7 +164,8 @@ test.skipIf(isASAN)(
       const roundTripMs = performance.now() - rtStart;
       expect(evalResult?.result?.result?.value).toBe(2);
 
-      await send("Debugger.resume");
+      // The program can exit before the answer is sent.
+      send("Debugger.resume").catch(() => {});
 
       const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
 

@@ -1131,7 +1131,7 @@ describe.concurrent("bun run", () => {
 
       if (stderr.includes("myscript.ts") && stderr.includes("EACCES")) {
         // for some reason on musl, the run_here folder is in $PATH
-        // 'error: Failed to run "myscript.ts" due to:\nEACCES: run_here/myscript.ts: Permission denied (posix_spawn())'
+        // 'error: Failed to run "myscript.ts":\nEACCES: run_here/myscript.ts: Permission denied (posix_spawn())'
       } else {
         expect(stderr).toBe('error: Module not found "myscript.ts"\n');
       }
@@ -1236,7 +1236,7 @@ describe.concurrent("bun run", () => {
   // BUN-3MAQ: guards the user-visible contract that a >32,767-u16 environment
   // block reaches a .bunx child intact. CreateProcessW with
   // CREATE_UNICODE_ENVIRONMENT has no documented block-size limit. This does
-  // not assert which spawn path (fast .bunx shim vs. libuv fallback) was
+  // not assert which spawn path (fast .bunx shim vs. ordinary spawn) was
   // taken, since both are correct; it fails only if the child loses env data
   // or the process crashes. POSIX hits E2BIG first, so Windows-only.
   it.if(isWindows)(

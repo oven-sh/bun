@@ -214,7 +214,7 @@ extern "C" [[ZIG_EXPORT(check_slow)]] bool ReadableStream__error(JSC::EncodedJSV
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue error = JSValue::decode(reason);
-    // Erroring the stream clears its async context, which the job below runs in.
+    // Erroring the stream clears its async context. For a transferred stream it is the one of the Readable.fromWeb() call, and the job below runs in it.
     JSValue asyncContext = stream->m_asyncContext.get();
     Bun::WebStreams::webStreamControllerError(globalObject, stream, error);
     RETURN_IF_EXCEPTION(scope, false);

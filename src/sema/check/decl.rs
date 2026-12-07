@@ -5856,7 +5856,10 @@ impl<'p, 's> Checker<'p, 's> {
             if let Some((file, func, _)) = self.sig_decl(self.types().sig_origin(sig)) {
                 self.report_circular_return_type(Some(Query::ReturnOfSignature(sig)), file, func);
             }
-            return (self.p.resolved_return_types).insert(&self.task, sig, TypeId::ANY, stored);
+            // `sig.resolvedReturnType` is assigned only if it's nil.
+            let assigned = self.signature_return_types_assigned_within.remove(&sig);
+            let ty = assigned.unwrap_or(TypeId::ANY);
+            return (self.p.resolved_return_types).insert(&self.task, sig, ty, stored);
         }
         // `if sig.resolvedReturnType == nil`
         if let Some(resolved) = self.p.resolved_return_types.get(&self.task, &sig) {
@@ -5869,6 +5872,15 @@ impl<'p, 's> Checker<'p, 's> {
                     .insert(&self.task, sig, ty, stored);
             }
             Err(open) => {
+                // As `note_return_type_assigned_within` does.
+                if ty != TypeId::UNRESOLVED
+                    && self.is_in_flight(Query::ReturnOfSignature(sig))
+                    && self.stored_in_cycle().is_some()
+                {
+                    (self.signature_return_types_assigned_within)
+                        .entry(sig)
+                        .or_insert(ty);
+                }
                 self.cache_provisionally(Query::ReturnOfSignature(sig), u64::from(ty.0), open);
             }
         }

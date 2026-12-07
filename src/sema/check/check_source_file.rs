@@ -81,6 +81,7 @@ impl<'s> Checker<'_, 's> {
         self.return_types_assigned_within.clear();
         self.cached_in_cycles.clear();
         self.provisional_aliases.clear();
+        self.signature_return_types_assigned_within.clear();
     }
 
     /// Call after `check_file`. Returns true if the native stack ran out in that file, and resets

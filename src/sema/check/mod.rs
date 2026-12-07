@@ -1322,6 +1322,7 @@ impl<'s> Program<'s> {
             signatures_assigned_within: Default::default(),
             min_argument_counts: Default::default(),
             return_types_assigned_within: Default::default(),
+            signature_return_types_assigned_within: Default::default(),
             errors_of_nested_resolutions: Vec::new(),
             restrictive_instantiations: Default::default(),
             unresolved_renamed_params: Default::default(),
@@ -3031,6 +3032,8 @@ pub struct Checker<'p, 's> {
     min_argument_counts: FxHashMap<SigId, (u64, usize)>,
     /// `sig.resolvedReturnType` of the functions in progress, as a nested resolution has assigned it.
     return_types_assigned_within: FxHashMap<(FileId, FnId), TypeId>,
+    /// The same for the signatures that aren't the declared signature of a function.
+    signature_return_types_assigned_within: FxHashMap<SigId, TypeId>,
     /// The file, start and end of the expressions in which a query was rejected for lack of native
     /// stack. See `reject_for_lack_of_stack`.
     rejected_expressions: OutermostRanges,

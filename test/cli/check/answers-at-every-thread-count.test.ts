@@ -732,6 +732,41 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "c.ts(3,39): error TS2351: This expression is not constructable.",
     ],
   },
+  "functions in a cycle of a file that a later file reads first": {
+    files: {
+      "a.ts": `export const even = (n: number) => odd(n);\nfunction odd(n: number) { return other(n); }\nfunction other(n: number) { return n ? odd(n) : 1; }\n${statements}\n`,
+      "b.ts":
+        'import { even } from "./a";\nconst first = { get value() { return inner(); }, call: () => inner() };\nexport const outer = (n: number) => n ? first.value : first.call();\nconst second = { get value() { return even(1); }, call: (n: number) => outer(n) };\nconst inner = (n?: number) => n ? second.value : second.call(1);\n',
+      "c.ts": 'import { outer } from "./b";\nexport const list = [outer];\n',
+    },
+    errors: [
+      "a.ts(2,10): error TS7023: 'odd' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "a.ts(3,10): error TS7023: 'other' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "b.ts(2,21): error TS7023: 'value' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "b.ts(2,50): error TS7023: 'call' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "b.ts(3,14): error TS7023: 'outer' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "b.ts(4,51): error TS7023: 'call' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "b.ts(5,7): error TS7023: 'inner' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+    ],
+  },
+  "functions in a cycle of a file that an earlier and a later file read": {
+    files: {
+      "a.ts": `export const even = (n: number) => odd(n);\nfunction odd(n: number) { return other(n); }\nfunction other(n: number) { return n ? odd(n) : 1; }\n${statements}\n`,
+      "c.ts":
+        'import { even } from "./a";\nimport { zero } from "./z";\nexport const none = zero();\nconst first = { get value() { return inner(); }, call: () => inner() };\nexport const outer = (n: number) => n ? first.value : first.call();\nconst second = { get value() { return even(1); }, call: (n: number) => outer(n) };\nconst inner = (n?: number) => n ? second.value : second.call(1);\n',
+      "d.ts": 'import { outer } from "./c";\nexport const list = [outer];\n',
+      "z.ts":
+        'import { even } from "./a";\nimport { outer } from "./c";\nexport const list = [outer];\nexport const one = even(1);\nexport const zero = () => 0;\n',
+    },
+    errors: [
+      "a.ts(2,10): error TS7023: 'odd' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "a.ts(3,10): error TS7023: 'other' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "c.ts(4,21): error TS7023: 'value' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "c.ts(5,14): error TS7023: 'outer' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "c.ts(6,51): error TS7023: 'call' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "c.ts(7,7): error TS7023: 'inner' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

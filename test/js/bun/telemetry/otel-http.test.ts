@@ -641,6 +641,24 @@ describe("fetch", () => {
     ]);
   });
 
+  test("a body that is still arriving outlives the realm that fetched it", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: () => new Response(new ReadableStream({ start: controller => controller.enqueue("part") })),
+    });
+    const fetchInRealm = "(url, done) => void fetch(url).then(() => done())";
+    const inNewRealm = () => new Promise(done => new ShadowRealm().evaluate(fetchInRealm)(server.url.href, done));
+    await Promise.all(Array.from({ length: 8 }, inNewRealm));
+    while (server.pendingRequests > 0) {
+      await new Promise(setImmediate);
+      Bun.gc(true);
+    }
+    const got = byName(await collect(16), "bun.http.client");
+    expect(got.map(s => [s.name, s.status.code, s.attributes["http.response.status_code"]])).toEqual(
+      Array(8).fill(["GET", 0, 200]),
+    );
+  });
+
   test("an upload that fails while the response is on its way is an error", async () => {
     using origin = await http2Origin(stream => {
       stream.respond({ ":status": 200 });

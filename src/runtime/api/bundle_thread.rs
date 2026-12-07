@@ -116,7 +116,7 @@ struct State {
     idle_threads: u32,
     has_watcher: bool,
     are_started_stuck: Stuck,
-    /// The resolver rereads a directory whose listing has a lower generation. The runtime's have 0.
+    /// The resolver of a build rereads a directory whose listing has another generation. The runtime's have 0.
     generation: Generation,
 }
 

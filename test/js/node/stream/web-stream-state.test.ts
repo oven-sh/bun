@@ -56,6 +56,7 @@ describe.concurrent("a stream that a native consumer takes", () => {
     locked: stream.locked,
     inspect: /state: '(\w+)'/.exec(Bun.inspect(stream))?.[1],
   });
+  const open = { readable: true, errored: false, disturbed: true, locked: true, inspect: "readable" };
   const closed = { readable: false, errored: false, disturbed: true, locked: true, inspect: "closed" };
   const errored = { readable: false, errored: true, disturbed: true, locked: true, inspect: "errored" };
 
@@ -388,7 +389,7 @@ describe.concurrent("a stream that a native consumer takes", () => {
   const takers: Record<string, Take> = {
     "Readable.fromWeb(stream)": (stream, options) => Readable.fromWeb(stream, options),
     "Duplex.from(stream)": stream => Duplex.from(stream),
-    "Duplex.from({ readable: stream })": stream => Duplex.from({ readable: stream } as any),
+    "Duplex.from({ readable: stream })": stream => Duplex.from({ readable: stream } as ReadableWritablePair),
     "compose(stream)": stream => compose(stream),
   };
 
@@ -434,8 +435,9 @@ describe.concurrent("a stream that a native consumer takes", () => {
     "the stdout of a running child": pumped["the stdout of a running child"],
   };
 
-  // Each returns the state of the stream at the moment from which it has to be closed.
-  const stops: Record<string, (take: Take, source: Held) => Promise<unknown>> = {
+  // Each returns the state of the stream at the moment from which it has to be closed. One that stops at the first
+  // chunk calls atFirstChunk() just before it does.
+  const stops: Record<string, (take: Take, source: Held, atFirstChunk?: () => void) => Promise<unknown>> = {
     "by the time 'end' is emitted": async (take, { stream, finish }) => {
       const consumer = take(stream);
       let atEnd: unknown;
@@ -455,7 +457,7 @@ describe.concurrent("a stream that a native consumer takes", () => {
       await new Promise<void>((resolve, reject) =>
         consumer.on("error", reject).on("readable", () => {
           finish();
-          if ((consumer as any)._readableState.ended) resolve();
+          if ((consumer as Readable & { _readableState: { ended: boolean } })._readableState.ended) resolve();
         }),
       );
       // Nothing has read it, so it has emitted no 'end'.
@@ -466,19 +468,22 @@ describe.concurrent("a stream that a native consumer takes", () => {
       return state(stream);
     },
     "by destroy() before the first read": async (take, { stream }) => {
-      // Duplex.from() and compose() report their own destroy() as an AbortError.
-      const consumer = take(stream).on("error", () => {});
+      const errors: string[] = [];
+      const consumer = take(stream).on("error", error => errors.push(error.name));
       const closing = new Promise(resolve => consumer.once("close", resolve));
       consumer.destroy();
       const atReturn = state(stream);
       await closing;
+      // Duplex.from() and compose() report their own destroy() as an AbortError.
+      expect(errors).toEqual(take === takers["Readable.fromWeb(stream)"] ? [] : ["AbortError"]);
       return atReturn;
     },
-    "by destroy(error) at the first chunk": async (take, { stream }) => {
+    "by destroy(error) at the first chunk": async (take, { stream }, atFirstChunk) => {
       const consumer = take(stream);
       const closing = new Promise(resolve => consumer.once("close", resolve));
       const atReturn = await new Promise((resolve, reject) =>
         consumer.once("error", reject).once("data", () => {
+          atFirstChunk?.();
           consumer.destroy(new Error("the consumer failed"));
           resolve(state(stream));
         }),
@@ -486,8 +491,11 @@ describe.concurrent("a stream that a native consumer takes", () => {
       await closing;
       return atReturn;
     },
-    "by a break out of for await": async (take, { stream }) => {
-      for await (const _ of take(stream)) break;
+    "by a break out of for await": async (take, { stream }, atFirstChunk) => {
+      for await (const _ of take(stream)) {
+        atFirstChunk?.();
+        break;
+      }
       return state(stream);
     },
     "by a signal that is already aborted": async (take, { stream }) => {
@@ -496,12 +504,13 @@ describe.concurrent("a stream that a native consumer takes", () => {
       expect(await finished(consumer).catch(error => error.name)).toBe("AbortError");
       return atReturn;
     },
-    "by a signal that is aborted at the first chunk": async (take, { stream }) => {
+    "by a signal that is aborted at the first chunk": async (take, { stream }, atFirstChunk) => {
       const abort = new AbortController();
       const consumer = take(stream, { signal: abort.signal });
       const failed = finished(consumer).catch(error => error.name);
       const atReturn = await new Promise((resolve, reject) =>
         consumer.once("error", reject).once("data", () => {
+          atFirstChunk?.();
           abort.abort();
           resolve(state(stream));
         }),
@@ -584,23 +593,33 @@ describe.concurrent("a stream that a native consumer takes", () => {
     });
   });
 
-  // Above, the first chunk of these is the whole stream. Here the source still holds most of it.
-  test.each(["new Blob().stream()", "new Response(bytes).body", "Bun.file().stream()"])(
-    "%s is closed by destroy(error) at the first of many chunks",
-    async kind => {
-      await using source = await taken[kind](new Uint8Array(8 * getDefaultHighWaterMark(false)));
-      const run = stops["by destroy(error) at the first chunk"];
-      expect(await run(takers["Readable.fromWeb(stream)"], source)).toEqual(closed);
-      await finished(source.stream);
+  // Above, the first chunk of these is the whole stream. Here the source still holds most of it: the stream is open
+  // at the first chunk, and it is the stop that closes it.
+  describe.each(["new Blob().stream()", "new Response(bytes).body", "Bun.file().stream()"])(
+    "%s of many chunks",
+    kind => {
+      test.each([
+        "by destroy(error) at the first chunk",
+        "by a break out of for await",
+        "by a signal that is aborted at the first chunk",
+      ])("is closed %s", async stop => {
+        await using source = await taken[kind](new Uint8Array(8 * getDefaultHighWaterMark(false)));
+        const take = takers["Readable.fromWeb(stream)"];
+        let atFirstChunk: unknown;
+        const atReturn = await stops[stop](take, source, () => (atFirstChunk = state(source.stream)));
+        expect({ atFirstChunk, atReturn }).toEqual({ atFirstChunk: open, atReturn: closed });
+        await finished(source.stream);
+      });
     },
   );
 
-  // One byte over the highWaterMark: the Readable holds all of it after one read and does not read again,
-  // so the read that took the last chunk is the one that has to end the stream.
+  // Exactly the highWaterMark: the Readable holds all of it after one read and does not read again, so the read that
+  // took the last chunk is the one that has to end the stream. Node's Blob stream is still readable here: it learns
+  // of its end with the next pull.
   test.each(["new Blob().stream()", "new Response(bytes).body"])(
     "%s is closed while a paused Readable holds all of it at its highWaterMark",
     async kind => {
-      const body = new Uint8Array(getDefaultHighWaterMark(false) + 1);
+      const body = new Uint8Array(getDefaultHighWaterMark(false));
       await using source = await taken[kind](body);
       const consumer = Readable.fromWeb(source.stream);
       await once(consumer, "readable");
@@ -633,12 +652,7 @@ describe.concurrent("a stream that a native consumer takes", () => {
     consumer.read(0);
     (await accepted).write(new Uint8Array(2 * highWaterMark));
     await once(consumer, "readable");
-    expect({ buffered: consumer.readableLength, ...state(stream) }).toEqual({
-      buffered: highWaterMark,
-      ...closed,
-      readable: true,
-      inspect: "readable",
-    });
+    expect({ buffered: consumer.readableLength, ...state(stream) }).toEqual({ buffered: highWaterMark, ...open });
     // Hands out the first half and takes the second. The Readable is at its highWaterMark again and reads no more.
     expect(consumer.read()).toHaveLength(highWaterMark);
     expect({ buffered: consumer.readableLength, ...state(stream) }).toEqual({ buffered: highWaterMark, ...closed });

@@ -73,6 +73,26 @@ describe("a symbol key of an interface declared with and without export", () => 
       "namespace N {\n  interface A { [key]: 1 }\n  export interface A { [key]: 2 }\n}\nexport { N };\n",
       ["a.ts:3:13 TS2395", "a.ts:4:20 TS2395", "a.ts:4:24 TS2717"],
     ],
+    [
+      "named earlier, local first",
+      "export function f(a: A) { return a[key]; }\ninterface A { [key]: 1 }\nexport interface A { [key]: 2 }\n",
+      ["a.ts:3:11 TS2395", "a.ts:4:18 TS2395", "a.ts:4:22 TS2717"],
+    ],
+    [
+      "the type of an earlier variable",
+      "export let x: A;\nexport interface A { [key]: 1 }\ninterface A { [key]: 2 }\n",
+      ["a.ts:3:18 TS2395", "a.ts:4:11 TS2395"],
+    ],
+    [
+      "an earlier type parameter with that name",
+      "export function f<A>(a: A) { return a; }\nexport interface A { [key]: 1 }\ninterface A { [key]: 2 }\n",
+      ["a.ts:3:18 TS2395", "a.ts:4:11 TS2395"],
+    ],
+    [
+      "an earlier interface with that name in a namespace",
+      "namespace N {\n  interface A { a: 1 }\n  export let x: A;\n}\nexport interface A { [key]: 1 }\ninterface A { [key]: 2 }\n",
+      ["a.ts:6:18 TS2395", "a.ts:7:11 TS2395"],
+    ],
   ])("%s", async (_, text, errors) => {
     expect(await check(text)).toEqual(expected(errors));
   });

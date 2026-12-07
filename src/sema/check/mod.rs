@@ -1323,7 +1323,6 @@ impl<'s> Program<'s> {
             has_little_memory: false,
             lacks_stack_of_rings: false,
             is_stack_of_rings_known: false,
-            work_of_rings: WorkOfRings::default(),
             resolution_starts: Vec::new(),
             has_stack_for_questions: false,
             work: 0,
@@ -1343,6 +1342,7 @@ impl<'s> Program<'s> {
             unwind_to: usize::MAX,
             lowest_to_start_over: 0,
             failed_restart_search: FailedRestartSearch::default(),
+            unrestartable_ranges: Vec::new(),
             unwound: Vec::new(),
             unwound_at: Default::default(),
             unwound_marked: 0..0,
@@ -2504,7 +2504,6 @@ pub struct Checker<'p, 's> {
     /// There's no more stack for a ring than for anything else, so the last round restarts where a shorter stack ends. Also true
     /// in every round of a process with little memory.
     lacks_stack_of_rings: bool,
-    work_of_rings: WorkOfRings,
     /// See `note_resolution_start`. The heights rise.
     resolution_starts: Vec<ResolutionStart>,
     /// The thread has `most_stack_of_rings` twice: `begin_stack_of_question`.
@@ -2544,6 +2543,8 @@ pub struct Checker<'p, 's> {
     /// looked for from here up.
     lowest_to_start_over: usize,
     failed_restart_search: FailedRestartSearch,
+    /// From the bottom up. They don't overlap.
+    unrestartable_ranges: Vec<UnrestartableRange>,
     /// The queries that the waiting ones in `retry_too_deep_query` unwound. For tsgo they're in progress.
     unwound: Vec<UnwoundQuery>,
     /// The position in `unwound`. A query that gets back to one of them from a full stack is part of a ring that needs more
@@ -3124,21 +3125,6 @@ struct Restart {
     has_resolutions_of_typescript: bool,
 }
 
-/// How many queries in flight `starts_over_from_lower` may look at for each query in a ring while there's stack left.
-const SEARCHES_OF_RINGS: u64 = 256;
-
-/// The queries that were made since the outermost one in flight, where that led to a ring that's deeper than the stack.
-#[derive(Default)]
-struct WorkOfRings {
-    /// In this file before the outermost query in flight.
-    before: u64,
-    /// `QueryFrame::serial` of the outermost query in flight, and `work` when this was last looked at.
-    outermost: u64,
-    seen: u64,
-    /// How many queries in flight `starts_over_from_lower` looked at.
-    searched: std::cell::Cell<u64>,
-}
-
 /// See `Checker::note_resolution_start`.
 struct ResolutionStart {
     /// The position in `stack`.
@@ -3188,6 +3174,38 @@ struct RestartContexts {
     context_checked_under: Option<(usize, (u64, (FileId, FnId)))>,
     quick_initializer: Option<(usize, (usize, usize))>,
     barrier: Option<usize>,
+}
+
+impl RestartContexts {
+    /// Of two entries of the same list, the inner one ends first.
+    fn include(&mut self, other: &RestartContexts) {
+        fn add<T: Copy>(entry: &mut Option<(usize, T)>, other: Option<(usize, T)>) {
+            if other.map(|it| it.0) > entry.map(|it| it.0) {
+                *entry = other;
+            }
+        }
+        self.has_flow_loops |= other.has_flow_loops;
+        add(&mut self.inference_context, other.inference_context);
+        add(&mut self.context_check, other.context_check);
+        add(&mut self.context_checked_under, other.context_checked_under);
+        add(&mut self.quick_initializer, other.quick_initializer);
+    }
+}
+
+/// An index of `inference_contexts`, `context_checking.checks` or `context_checked_under`.
+enum ContextInProgress {
+    Inference(usize),
+    Check(usize),
+    CheckedUnder(usize),
+}
+
+/// None of `stack[from..to]` starts over until one of `contexts` has ended.
+struct UnrestartableRange {
+    from: usize,
+    to: usize,
+    /// `Checker::work` when that was found. Every frame that was there has a lower `QueryFrame::serial`.
+    work: u64,
+    contexts: RestartContexts,
 }
 
 fn last_entry<E, T>(entries: &[E], name: impl Fn(&E) -> T) -> Option<(usize, T)> {
@@ -3380,19 +3398,6 @@ impl<'p, 's> Checker<'p, 's> {
         self.is_stack_of_rings_known = false;
         self.lacks_stack_of_rings = self.has_little_memory
             || self.has_stack_of_last_round() && self.most_stack_of_rings == self.stack_limit;
-        self.work_of_rings = WorkOfRings::default();
-    }
-
-    /// Counts the queries up to now.
-    fn work_of_rings(&mut self) -> u64 {
-        let outermost = self.frames.first().map_or(self.work, |it| it.serial);
-        let of_rings = &mut self.work_of_rings;
-        if of_rings.outermost != outermost {
-            of_rings.before += of_rings.seen - of_rings.outermost;
-            of_rings.outermost = outermost;
-        }
-        of_rings.seen = self.work;
-        of_rings.before + self.work - outermost
     }
 
     /// The thread has that much stack a second time. A thread of the tests says that it has less than it has.
@@ -4017,17 +4022,6 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return false;
         }
-        if self.stack_limit_of_rings > self.stack_limit
-            && !self.is_most_of_stack_of_rings_in_use()
-            && self.work_of_rings.searched.get() > SEARCHES_OF_RINGS * self.work_of_rings()
-        {
-            return false;
-        }
-        let starts_over = |q: &Query| {
-            matches!(q, Query::Symbol(_) | Query::Return(..) | Query::Declared(_))
-                && !self.has_context_in_progress(*q)
-                && (self.flow_loops.is_empty() || self.is_resolution(*q))
-        };
         let floor = self.lowest_to_start_over.min(self.stack.len());
         let known = &self.failed_restart_search;
         let frame = known
@@ -4047,25 +4041,13 @@ impl<'p, 's> Checker<'p, 's> {
             true => known.height.max(floor),
             false => floor,
         };
-        // `has_context_in_progress` looks at all of them for each query.
-        let contexts = self.inference_contexts.len()
-            + self.context_checking.checks.len()
-            + self.context_checked_under.len();
-        let searched = &self.work_of_rings.searched;
-        let of_this_search = self.stack.len().saturating_sub(floor) * (contexts + 1);
-        searched.set(searched.get() + of_this_search as u64);
-        let starts_over_at = |at: &usize| {
-            let sees_loops =
-                || (self.quick_initializers.iter()).any(|it| (it.0..it.1).contains(at));
-            starts_over(&self.stack[*at]) && (self.flow_loops.is_empty() || !sees_loops())
-        };
+        let nearest = self.innermost_restartable(looked_at);
         // `resolutionStart` where the innermost one was requested.
         let mut resolution_start = self.resolution_start;
-        let innermost = match starts_over(&q) {
+        let innermost = match self.is_restartable(q) {
             true => Some(q),
             false => {
-                let at = (looked_at..self.stack.len()).rev().find(starts_over_at);
-                if let Some(at) = at {
+                if let Some(at) = nearest {
                     match self.resolution_start_of(at) {
                         Some(start) => resolution_start = start,
                         // If a call above it has changed it, nobody knows what it was.
@@ -4079,27 +4061,30 @@ impl<'p, 's> Checker<'p, 's> {
                         None => {}
                     }
                 }
-                at.map(|at| self.stack[at])
+                nearest.map(|at| self.stack[at])
             }
         };
         let outermost = innermost.and_then(|_| {
             let floor = floor.max(self.innermost_barrier().unwrap_or(0));
-            (floor..self.stack.len()).find(starts_over_at)
+            self.outermost_restartable(floor)
         });
         // Lowering asks for the types alone. Where the stack ends in a ring has no say in which of them it gets.
+        let has_deeper = !self.answers_lowering
+            && !(self.unwound_at.is_empty() && self.deeper_than_stack.is_empty());
         let is_deeper = |q: &Query| {
-            !self.answers_lowering
-                && (self.unwound_at.contains_key(q) || self.deeper_than_stack.contains(q))
+            has_deeper && (self.unwound_at.contains_key(q) || self.deeper_than_stack.contains(q))
         };
         let is_final = innermost.is_some_and(|innermost| {
-            innermost != q && is_deeper(&innermost) || self.stack[floor..].iter().any(is_deeper)
+            has_deeper
+                && (innermost != q && is_deeper(&innermost)
+                    || self.stack[floor..].iter().any(is_deeper))
         });
         let has_come_around = is_final || innermost.as_ref().is_some_and(is_deeper);
         let (outermost, innermost, between) = match (outermost, innermost) {
             (Some(at), Some(innermost)) if self.stack[at] != innermost && !has_come_around => {
                 let between = (at + 1..self.stack.len()).filter(|&at| self.stack[at] != innermost);
                 let between = between.filter_map(|at| {
-                    let starts_over = starts_over(&self.stack[at]);
+                    let starts_over = self.is_restartable(self.stack[at]);
                     let is_unwound = starts_over
                         || !self.lacks_stack_of_rings && self.is_resolution(self.stack[at]);
                     is_unwound.then_some((at, starts_over))
@@ -4204,7 +4189,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `resolution_start` when `stack[at]` was entered, if less than half of the stack was left then.
     fn resolution_start_of(&self, at: usize) -> Option<usize> {
-        let noted = (self.resolution_starts.iter()).rfind(|noted| noted.height <= at)?;
+        let above = (self.resolution_starts).partition_point(|noted| noted.height <= at);
+        let noted = &self.resolution_starts[above.checked_sub(1)?];
         let is_noted = noted.height == at && self.frames[at].serial == noted.serial;
         is_noted.then_some(noted.start)
     }
@@ -4281,6 +4267,116 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    fn is_restartable(&self, q: Query) -> bool {
+        matches!(q, Query::Symbol(_) | Query::Return(..) | Query::Declared(_))
+            && !self.has_context_in_progress(q)
+            && (self.flow_loops.is_empty() || self.is_resolution(q))
+    }
+
+    /// Returns None if `stack[at]` starts over. Otherwise, it doesn't before one of these has ended.
+    fn contexts_preventing_restart(&self, at: usize) -> Option<RestartContexts> {
+        let q = self.stack[at];
+        let mut contexts = RestartContexts::default();
+        if !matches!(q, Query::Symbol(_) | Query::Return(..) | Query::Declared(_)) {
+            return Some(contexts);
+        }
+        match self.context_in_progress(q) {
+            Some(ContextInProgress::Inference(at)) => {
+                let it = &self.inference_contexts[at];
+                contexts.inference_context = Some((at, (it.file, it.node)));
+                return Some(contexts);
+            }
+            Some(ContextInProgress::Check(at)) => {
+                let it = &self.context_checking.checks[at];
+                contexts.context_check = Some((at, it.function));
+                return Some(contexts);
+            }
+            Some(ContextInProgress::CheckedUnder(at)) => {
+                let it = &self.context_checked_under[at];
+                contexts.context_checked_under = Some((at, (it.1, it.2)));
+                return Some(contexts);
+            }
+            None => {}
+        }
+        if self.flow_loops.is_empty() {
+            return None;
+        }
+        contexts.has_flow_loops = true;
+        if self.is_resolution(q) {
+            let mut quick = self.quick_initializers.iter();
+            let index = quick.position(|it| (it.0..it.1).contains(&at))?;
+            contexts.quick_initializer = Some((index, self.quick_initializers[index]));
+        }
+        Some(contexts)
+    }
+
+    /// Returns where the part of `known` that still holds ends.
+    fn valid_end_of(&self, known: &UnrestartableRange) -> usize {
+        match self.are_restart_contexts_open(&known.contexts, 0) {
+            true => {
+                let there = (self.frames).partition_point(|frame| frame.serial < known.work);
+                known.to.min(there)
+            }
+            false => 0,
+        }
+    }
+
+    /// Returns the position of the innermost query in `stack[floor..]` that starts over. It looks at each query in flight
+    /// once, unless a context that kept it from starting over has ended.
+    fn innermost_restartable(&mut self, floor: usize) -> Option<usize> {
+        let mut at = self.stack.len();
+        let mut contexts = RestartContexts::default();
+        loop {
+            if let Some(known) = self.unrestartable_ranges.last() {
+                let end = self.valid_end_of(known);
+                let is_over = end <= known.from;
+                if is_over || end == at {
+                    if !is_over {
+                        at = known.from;
+                        contexts.include(&known.contexts);
+                    }
+                    self.unrestartable_ranges.pop();
+                    continue;
+                }
+            }
+            if at <= floor {
+                break;
+            }
+            match self.contexts_preventing_restart(at - 1) {
+                Some(it) => contexts.include(&it),
+                None => break,
+            }
+            at -= 1;
+        }
+        if let Some(below) = self.unrestartable_ranges.last_mut() {
+            below.to = below.to.min(at);
+        }
+        if at < self.stack.len() {
+            self.unrestartable_ranges.push(UnrestartableRange {
+                from: at,
+                to: self.stack.len(),
+                work: self.work,
+                contexts,
+            });
+        }
+        (at > floor).then(|| at - 1)
+    }
+
+    /// Returns the position of the outermost one.
+    fn outermost_restartable(&self, floor: usize) -> Option<usize> {
+        let mut at = floor;
+        while at < self.stack.len() {
+            let next = (self.unrestartable_ranges).partition_point(|known| known.from <= at);
+            let known = next.checked_sub(1).map(|it| &self.unrestartable_ranges[it]);
+            match known.map_or(0, |known| self.valid_end_of(known)) {
+                end if end > at => at = end,
+                _ if self.contexts_preventing_restart(at).is_none() => return Some(at),
+                _ => at += 1,
+            }
+        }
+        None
+    }
+
     /// False if one of `contexts` has ended.
     fn are_restart_contexts_open(&self, contexts: &RestartContexts, floor: usize) -> bool {
         contexts.floor <= floor
@@ -4322,27 +4418,45 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return false;
         }
-        let is_inside = |file: FileId, at: u32| {
+        match q {
+            Query::Return(..) | Query::Symbol(_) | Query::Declared(_) => {
+                self.context_in_progress(q).is_some()
+            }
+            _ => true,
+        }
+    }
+
+    /// Returns the first of them, for the type of one declaration.
+    fn context_in_progress(&self, q: Query) -> Option<ContextInProgress> {
+        let around = |file: FileId, at: u32| {
             let contains = |of: FileId, e: ExprId| {
                 of == file && (self.start_of(of, e)..self.end_of_expr(of, e)).contains(&at)
             };
             let is_in_function = |of: FileId, func: FnId| {
                 of == file && self.takes_context(of, func).is_none_or(|e| contains(of, e))
             };
-            (self.inference_contexts.iter()).any(|it| contains(it.file, it.node))
-                || (self.context_checking.checks.iter())
-                    .any(|check| is_in_function(check.function.0, check.function.1))
-                || (self.context_checked_under.iter())
-                    .any(|&(_, _, (of, func), ..)| is_in_function(of, func))
+            let mut arguments = self.inference_contexts.iter();
+            if let Some(at) = arguments.position(|it| contains(it.file, it.node)) {
+                return Some(ContextInProgress::Inference(at));
+            }
+            let mut checks = self.context_checking.checks.iter();
+            let check = checks.position(|it| is_in_function(it.function.0, it.function.1));
+            if let Some(at) = check {
+                return Some(ContextInProgress::Check(at));
+            }
+            let mut under = self.context_checked_under.iter();
+            let at = under.position(|&(_, _, (of, func), ..)| is_in_function(of, func))?;
+            Some(ContextInProgress::CheckedUnder(at))
         };
         match q {
-            Query::Return(file, func) => is_inside(file, self.hir(file)[func].start),
+            Query::Return(file, func) => around(file, self.hir(file)[func].start),
             Query::Symbol(sym) | Query::Declared(sym) => {
-                (self.files().decls_of(sym).iter()).any(|&(file, decl)| {
-                    is_inside(file, self.files().start_of_declaration(file, decl))
+                let declarations = self.files().decls_of(sym);
+                declarations.iter().find_map(|&(file, decl)| {
+                    around(file, self.files().start_of_declaration(file, decl))
                 })
             }
-            _ => true,
+            _ => None,
         }
     }
 

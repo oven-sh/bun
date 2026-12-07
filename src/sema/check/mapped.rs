@@ -268,7 +268,19 @@ impl<'p, 's> Checker<'p, 's> {
         mapper: MapperId,
     ) -> bool {
         let constraint = self.mapped_keys(ty);
-        if self.is_generic_index_type(constraint) {
+        let is_generic = if self.types().member_flags(constraint) & tf::OBJECT == 0 {
+            self.is_generic_index_type(constraint)
+        } else if self.mapped_types_with_object_keys.contains(&ty) {
+            // The keys of `ty` are `ty` itself, as in `type A = [...[{ [P in A[0]]: 1 }]]`.
+            // `isGenericMappedType` has no guard.
+            false
+        } else {
+            self.mapped_types_with_object_keys.push(ty);
+            let is_generic = self.is_generic_index_type(constraint);
+            self.mapped_types_with_object_keys.pop();
+            is_generic
+        };
+        if is_generic {
             return true;
         }
         // It's also generic if its `as` clause mentions something generic other than the key, so

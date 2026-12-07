@@ -1145,6 +1145,7 @@ impl<'s> Program<'s> {
             mapped_types_in_progress: Default::default(),
             never_in_progress_from: Vec::new(),
             reverse_mapped_inferences_from: Vec::new(),
+            mapped_type_nodes_in_progress: Vec::new(),
             defaults_in_progress: Vec::new(),
             identical_base_types_in_progress: Vec::new(),
             names_of_small_numbers: Default::default(),
@@ -1158,6 +1159,7 @@ impl<'s> Program<'s> {
             has_class_or_function_declaration: Default::default(),
             flow_containers_of_classes: Default::default(),
             generic_mapped_types_in_progress: Vec::new(),
+            mapped_types_with_object_keys: Vec::new(),
             stack_below_generic_mapped_types: 0,
             generic_mapped_types_cut_short: Vec::new(),
             recent_members: Box::new([shape::RecentMembers::NONE; shape::RECENT_MEMBERS]),
@@ -2831,6 +2833,9 @@ pub struct Checker<'p, 's> {
     pub(super) never_in_progress_from: Vec<usize>,
     /// The height of `stack` at which the worker of each `inferReverseMappedType` in progress began.
     pub(super) reverse_mapped_inferences_from: Vec<usize>,
+    /// The mapped type nodes whose keys' constraints `getTypeFromMappedTypeNode` is resolving, each
+    /// with the height of `stack` when that began.
+    pub(super) mapped_type_nodes_in_progress: Vec<(usize, (FileId, TypeNodeId))>,
     /// The type parameters whose `resolvedDefaultType` is `resolvingDefaultType`, each with the height
     /// of `stack` when that began. The flag is true once it has become `circularConstraintType`.
     defaults_in_progress: Vec<(TypeId, usize, bool)>,
@@ -2843,6 +2848,8 @@ pub struct Checker<'p, 's> {
     stack_below_generic_mapped_types: isize,
     /// The ones for which it hit the `instantiation_count` limit since `check_file` began.
     generic_mapped_types_cut_short: Vec<TypeId>,
+    /// The mapped types whose constraint types, which contain an object type, `isGenericMappedType` is testing.
+    mapped_types_with_object_keys: Vec<TypeId>,
     /// The `stack` of `getResolvedBaseConstraint`: the recursion identities of the nested
     /// constraint computations in progress.
     constraint_stack: Vec<relate::RecursionId>,
@@ -4547,12 +4554,18 @@ impl<'p, 's> Checker<'p, 's> {
     /// gives the same result no matter where it's entered. tsgo goes around until it reaches a member that it
     /// guards. Type syntax and conditional types have no guard, so a ring with only one other member closes at
     /// that member, wherever it was entered. And base constraints that lead to each other are all circular. The default
-    /// of a type parameter isn't a query, and is guarded.
+    /// of a type parameter isn't a query, and is guarded. So is a mapped type, which has its type while the constraint of
+    /// its key is being resolved.
     pub(super) fn close_ring_from(&self, i: usize) {
         let mut guarded = self.stack[i..].iter().filter(|&&q| is_guarded(q));
         let are_constraints = matches!(guarded.next(), Some(Query::Constraint(_)));
         let has_default = (self.defaults_in_progress.last()).is_some_and(|it| it.1 > i);
-        if has_default || guarded.any(|q| !are_constraints || !matches!(q, Query::Constraint(_))) {
+        let has_mapped_type =
+            (self.mapped_type_nodes_in_progress.last()).is_some_and(|it| it.0 > i);
+        if has_default
+            || has_mapped_type
+            || guarded.any(|q| !are_constraints || !matches!(q, Query::Constraint(_)))
+        {
             self.close_cycle(i);
         }
     }
@@ -4806,6 +4819,7 @@ impl<'p, 's> Checker<'p, 's> {
         //   function that gets its type immediately.
         // - It gets the signature that a call has been assigned since, before the call's errors are reported.
         // - It gets no predicate (`noTypePredicate`) from the function whose predicate is being inferred.
+        // - It gets the mapped type whose key's constraint is being resolved.
         // - It's below a stale entry, where `findResolutionCycleStartIndex` stops.
         // - It's a type node below a parameter that has its result, where `findResolutionCycleStartIndex` also stops.
         // - It looks for the name that isn't found again, without the aliases in progress.
@@ -4826,6 +4840,7 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.ends_at_reduction_in_progress(i)
                 || self.ends_at_reverse_mapped_inference_in_progress(i)
                 || self.ends_at_default_in_progress(i)
+                || self.ends_at_mapped_type_in_progress(i)
                 || self.ends_at_identical_base_type_in_progress(i)
                 || self.ends_at_function_in_context_check(i)
                 || self.ends_at_resolved_call(q, i)
@@ -5039,6 +5054,18 @@ impl<'p, 's> Checker<'p, 's> {
         let resolution = self.first_resolution_from(i);
         let mut began = self.defaults_in_progress.iter();
         began.any(|&(_, height, _)| height > i && height <= resolution)
+    }
+
+    /// True if repeating the path from `stack[i]` ends before it reaches a resolution, at a mapped
+    /// type node whose key's constraint is being resolved. `getTypeFromMappedTypeNode` sets
+    /// `links.resolvedType` first.
+    fn ends_at_mapped_type_in_progress(&self, i: usize) -> bool {
+        if self.mapped_type_nodes_in_progress.is_empty() {
+            return false;
+        }
+        let resolution = self.first_resolution_from(i);
+        let mut began = self.mapped_type_nodes_in_progress.iter();
+        began.any(|&(height, _)| height > i && height <= resolution)
     }
 
     /// True if repeating the path from `stack[i]` ends before it reaches a resolution, at a type

@@ -52843,6 +52843,10 @@
     "windows": 620,
     "windows-aarch64": 600
   },
+  "cli/check/mapped-types-in-their-own-keys.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/mapped-types-nested-too-deep.test.ts": {
     "default": 130,
     "asan": 375,

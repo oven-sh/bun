@@ -3486,11 +3486,23 @@ impl<'p, 's> Checker<'p, 's> {
                 })
             }
             TypeNodeKind::Mapped(m) => {
-                // `getTypeFromMappedTypeNode`: the constraint of the key is resolved eagerly,
-                // through its base constraint (`hasNonCircularBaseConstraint`), which detects a
-                // cycle through a type alias.
+                // `getTypeFromMappedTypeNode` sets `links.resolvedType` before it resolves the
+                // constraint of the key.
+                if (self.mapped_type_nodes_in_progress.iter()).any(|it| it.1 == (file, node)) {
+                    let mapper = self.identity_mapper_for_node(file, scope, node);
+                    return self.intern(TypeData::Anon {
+                        origin: Origin::Mapped(file, node),
+                        mapper,
+                    });
+                }
+                // The constraint is resolved eagerly, through the key's base constraint
+                // (`hasNonCircularBaseConstraint`), which detects a cycle through a type alias.
                 let key = self.type_param(file, hir[m].param);
+                let height = self.stack.len();
+                self.mapped_type_nodes_in_progress
+                    .push((height, (file, node)));
                 self.base_constraint(key);
+                self.mapped_type_nodes_in_progress.pop();
                 let mapper = self.identity_mapper_for_node(file, scope, node);
                 self.instantiate_mapped(file, node, mapper)
             }

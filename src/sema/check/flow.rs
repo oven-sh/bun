@@ -1464,15 +1464,15 @@ impl Walk {
             .max(self.furthest_left_unpushed)
     }
 
-    /// Starts over as an exact walk.
-    fn start_over(&mut self) {
+    /// Starts over, as an exact walk if `is_exact`.
+    fn start_over(&mut self, is_exact: bool) {
         let reference = self.reference.clone();
         let fresh = Walk::new(reference, self.declared, self.initial, self.crossing);
         *self = Walk {
             has_reference_key: self.has_reference_key,
             start: self.start,
             marks: self.marks,
-            is_exact: true,
+            is_exact,
             ..fresh
         };
     }
@@ -7163,8 +7163,11 @@ impl<'p, 's> Checker<'p, 's> {
             if !self.reads_types_alone {
                 self.flow_memo.far_short_cuts_get_too_deep_in = Some(file);
             }
-            walk.start_over();
+            walk.start_over(true);
             evolved = self.flow_type(walk, flow);
+        }
+        if evolved.incomplete && !walk.too_deep && walk.steps < MAX_STEPS {
+            evolved = self.retry_incomplete_flow_type(walk, flow, evolved);
         }
         if let Some(begun) = begun {
             self.end_memoizable(begun);
@@ -7223,6 +7226,46 @@ impl<'p, 's> Checker<'p, 's> {
             return declared;
         }
         result
+    }
+
+    /// `walk` found the incomplete type `found` at `flow`. If no loop is in progress, the walk reached some node on two paths,
+    /// and the second one got the type that `sharedFlows` recorded for the node while the walk followed a loop's back edge.
+    /// That loop is in `flowLoopCache` now, so the next walk doesn't follow its back edges and may get another type.
+    #[cold]
+    #[inline(never)]
+    fn retry_incomplete_flow_type(
+        &mut self,
+        walk: &mut Walk,
+        flow: FlowId,
+        found: FlowType,
+    ) -> FlowType {
+        let innermost = self.flow_loops.last().map(|pushed| pushed.5);
+        if innermost.is_some_and(|depth| self.is_flow_loop_visible(depth)) {
+            return found;
+        }
+        let file = walk.reference.file;
+        let is_checked_first = !self.reads_types_alone
+            && self.task.commits()
+            && !self.task.was_discarded()
+            && (self.task.file)
+                .is_some_and(|it| it != file && self.is_checked_no_later_than(file, it));
+        if !is_checked_first {
+            return found;
+        }
+        walk.start_over(walk.is_exact);
+        let again = self.flow_type(walk, flow);
+        if self.task.is_trusted_about_every_cycle() || walk.too_deep {
+            return again;
+        }
+        // The check of `file` gets the type of the next walk, unless it requests this reference's type before it gets to the loop.
+        let made = match walk.unmade {
+            Some(elements) => self.evolving_array_with(elements),
+            None => again.ty,
+        };
+        if made != found.ty {
+            self.task.discard_unless_first(|| false);
+        }
+        again
     }
 
     /// `getFlowTypeOfDestructuring` for a binding pattern element that isn't a rest element.

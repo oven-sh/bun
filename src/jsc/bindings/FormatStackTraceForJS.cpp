@@ -961,8 +961,12 @@ JSC_DEFINE_CUSTOM_GETTER(errorInstanceLazyStackCustomGetter, (JSGlobalObject * g
             return {};
         }
         result = computeErrorInfoToJSValue(vm, *ownedStackTrace, line, column, sourceURL, errorObject);
-        if (!isBeingMaterialized)
+        if (!isBeingMaterialized) {
             errorObject->setStackFrames(vm, {});
+            // Or the next lookup formats the empty trace over the result.
+            errorObject->setStackPropertyProvidedByCapturedStackTrace();
+            errorObject->materializeErrorInfoIfNeeded(vm);
+        }
     }
     RETURN_IF_EXCEPTION(scope, {});
     errorObject->putDirect(vm, vm.propertyNames->stack, result, JSC::PropertyAttribute::DontEnum | 0);

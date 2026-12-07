@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9483d7acd4cb74d522df4e62af657d8a35cb4bbe05ec981c7388a066e630254d.
+// Written against that file with the SHA-256 9bd498f19518944a88322371f85b24b34f57c01027940dba8ff8b4d75cd46ee7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -845,7 +845,7 @@ export function createOnWarning(
           process.platform === "win32"
             ? $bindgen("node_path.bind.ts", "basenameWin32")
             : $bindgen("node_path.bind.ts", "basenamePosix")
-        )(argv0);
+        )(argv0, ".exe");
       } else if (CAN_LOAD_NODE_PATH) {
         // Throws unless the program replaced basename(). In Node process.argv0 is read-only, so this cannot throw there.
         try {

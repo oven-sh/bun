@@ -184,12 +184,17 @@ class FSWatcher extends EventEmitter {
       throw e;
     }
     this._handle = handle;
-    activeResources?.track(this, "FSEventWrap", watcher => watcher.#watcher != null);
+    activeResources?.track(this, "FSEventWrap", FSWatcher.#isOpen);
     if (require("internal/shared").optionOf(options, "persistent") === false) activeResources?.setHasRef(this, false);
+  }
+
+  static #isOpen(watcher: FSWatcher) {
+    return watcher.#watcher != null;
   }
 
   #onEvent(eventType: string, filenameOrError: string | Buffer | Error | undefined, fromAbort = false) {
     if (eventType === "close") {
+      this.#watcher = null;
       if (this.#silentClose) return;
       // close on next microtask tick to avoid long-running function calls when
       // we're trying to detach the watcher

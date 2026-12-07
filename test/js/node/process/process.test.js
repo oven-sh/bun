@@ -3911,6 +3911,12 @@ describe("default 'warning' listener is registered at startup", () => {
     expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 0 });
   });
 
+  it.concurrent("the first warning names the program without .exe", async () => {
+    const { stderr, exitCode } = await run(["-e", `process.argv0 = "/a/tool.exe"; process.emitWarning("made up");`]);
+    expect(stderr).toContain("(Use `tool --trace-warnings");
+    expect(exitCode).toBe(0);
+  });
+
   it.concurrent("the first warning does not call a replaced path.basename", async () => {
     const { stdout, exitCode } = await run([
       "-e",
@@ -4904,6 +4910,15 @@ describe.concurrent("active resources", () => {
       lines: ["UDPWrap,TCPServerWrap,ProcessWrap,FSEventWrap,StatWatcher", "true", "none", "ProcessWrap", "none"],
       exitCode: 0,
     });
+  });
+
+  it("does not list a watcher that its signal closed", async () => {
+    const script = `
+      const controller = new AbortController();
+      const watcher = require("fs").watch(".", { signal: controller.signal });
+      watcher.on("close", () => console.log(process._getActiveHandles().includes(watcher)));
+      controller.abort();`;
+    expect(await run(script)).toEqual({ lines: ["false"], exitCode: 0 });
   });
 
   it("tells the requests of fs.promises from those with a callback", async () => {

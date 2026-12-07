@@ -1520,7 +1520,12 @@ impl<const SSL: bool> Handler<SSL> {
         }
         // An idle keep-alive socket is healthy, so close it with a FIN, not a reset.
         if tagged.is::<PooledSocket<SSL>>() {
-            return HTTPContext::<SSL>::close_socket(socket);
+            if !SSL {
+                return HTTPContext::<SSL>::close_socket(socket);
+            }
+            // After a close_notify alone the server sends the first FIN, which leaves it the TIME_WAIT.
+            HTTPContext::<SSL>::mark_socket_as_dead(socket);
+            return socket.close_lingering();
         }
 
         HTTPContext::<SSL>::terminate_socket(socket);

@@ -2372,11 +2372,9 @@ declare module "bun" {
    * chunks of different types, consider {@link readableStreamToBlob}.
    *
    * @param stream The stream to consume.
-   * @returns The concatenated chunks as an `ArrayBuffer`, or a promise that resolves with one.
+   * @returns A promise that resolves with the concatenated chunks as an `ArrayBuffer`.
    */
-  function readableStreamToArrayBuffer(
-    stream: ReadableStream<ArrayBufferView | ArrayBufferLike>,
-  ): Promise<ArrayBuffer> | ArrayBuffer;
+  function readableStreamToArrayBuffer(stream: ReadableStream<ArrayBufferView | ArrayBufferLike>): Promise<ArrayBuffer>;
 
   /**
    * Consume all data from a {@link ReadableStream} until it closes or errors.
@@ -2414,9 +2412,9 @@ declare module "bun" {
    * Consume all data from a {@link ReadableStream} until it closes or errors.
    *
    * @param stream The stream to consume
-   * @returns The chunks as an array, or a promise that resolves with one
+   * @returns A promise that resolves with the chunks as an array
    */
-  function readableStreamToArray<T>(stream: ReadableStream<T>): Promise<T[]> | T[];
+  function readableStreamToArray<T>(stream: ReadableStream<T>): Promise<T[]>;
 
   /**
    * Escape the following characters in a string:

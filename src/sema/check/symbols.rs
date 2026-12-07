@@ -54,8 +54,14 @@ impl EntityNameLookup for Checker<'_, '_> {
     }
 
     fn resolve_alias(&mut self, alias: Sym) -> Option<Sym> {
-        let target = self.alias_target_by_types(alias);
-        target.or_else(|| self.files().resolve_alias(alias))
+        let files = self.files();
+        let target = files.resolve_alias(alias);
+        if files.has_symbol_to_combine(alias)
+            || target.is_none() && files.may_be_property_of_export_equals(alias)
+        {
+            return self.alias_target_by_types(alias).or(target);
+        }
+        target
     }
 }
 
@@ -1265,16 +1271,12 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `resolveAlias(alias)`, if `alias` or an alias on the chain to its target may refer to a property of the value of
-    /// an `export =`. The symbol tables have any other target.
-    pub(super) fn alias_target_by_types(&mut self, alias: Sym) -> Option<Sym> {
-        let files = self.files();
-        if files.has_symbol_to_combine(alias)
-            || files.resolve_alias(alias).is_none() && files.may_be_property_of_export_equals(alias)
-        {
-            return self.resolve_alias(alias).symbol();
-        }
-        None
+    /// `resolveAlias(alias)`, where `alias` or an alias on the chain to its target may refer to a property of the value
+    /// of an `export =`. The symbol tables have any other target.
+    #[cold]
+    #[inline(never)]
+    fn alias_target_by_types(&mut self, alias: Sym) -> Option<Sym> {
+        self.resolve_alias(alias).symbol()
     }
 
     /// `getSymbolFlags`

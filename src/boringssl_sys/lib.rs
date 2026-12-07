@@ -4,6 +4,8 @@
 pub mod boringssl;
 pub use boringssl::*;
 
+use core::ptr::{NonNull, null, null_mut};
+
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 
 /// Fill `buf` with cryptographically-secure random bytes via BoringSSL `RAND_bytes`.
@@ -58,6 +60,58 @@ pub fn pbkdf2_hmac(
             out.len(),
             out.as_mut_ptr(),
         ) > 0
+    }
+}
+
+/// Encrypts each block on its own, for a mode of operation that BoringSSL does not have.
+pub struct Aes(NonNull<boringssl::EVP_CIPHER_CTX>);
+
+// SAFETY: it is the only owner of the context, which is tied to no thread.
+unsafe impl Send for Aes {}
+
+impl Aes {
+    /// `None` unless `key` has 16, 24 or 32 bytes, and there is memory.
+    pub fn new(key: &[u8]) -> Option<Self> {
+        let cipher = match key.len() {
+            16 => boringssl::EVP_aes_128_ecb(),
+            24 => boringssl::EVP_aes_192_ecb(),
+            32 => boringssl::EVP_aes_256_ecb(),
+            _ => return None,
+        };
+        let this = NonNull::new(boringssl::EVP_CIPHER_CTX_new()).map(Self);
+        // SAFETY: `key` is as long as `cipher` takes it, which has no IV.
+        let this = this.filter(|it| unsafe {
+            boringssl::EVP_EncryptInit_ex(it.0.as_ptr(), cipher, null_mut(), key.as_ptr(), null())
+                == 1
+        });
+        if this.is_none() {
+            boringssl::ERR_clear_error();
+        }
+        this
+    }
+
+    /// Panics if `out` is shorter than `blocks`.
+    pub fn encrypt(&mut self, blocks: &[[u8; 16]], out: &mut [[u8; 16]]) {
+        let (blocks, out, mut written) = (blocks.as_flattened(), out.as_flattened_mut(), 0);
+        // SAFETY: `new` initialized the context, and each pointer is valid for the length next to it.
+        unsafe {
+            boringssl::EVP_EncryptUpdate_ex(
+                self.0.as_ptr(),
+                out.as_mut_ptr(),
+                &mut written,
+                out.len(),
+                blocks.as_ptr(),
+                blocks.len(),
+            );
+        }
+        assert_eq!(written, blocks.len());
+    }
+}
+
+impl Drop for Aes {
+    fn drop(&mut self) {
+        // SAFETY: nothing else has the pointer.
+        unsafe { boringssl::EVP_CIPHER_CTX_free(self.0.as_ptr()) }
     }
 }
 

@@ -2,7 +2,7 @@
 
 `src/` is a Cargo workspace (rooted at the repo's top-level `Cargo.toml`, ~200
 member crates). Each crate is one rustc invocation producing an rlib,
-planned by cargo and run by ninja (`scripts/build/rust.ts`, `scripts/build/rust/`). Key crates:
+planned by cargo and run by the build (`scripts/build/rust.ts`, `scripts/build/rust/`). Key crates:
 
 - `bun_core` (`src/bun_core/`) — strings, formatting, logging, env vars, allocator/heap helpers, the foundation everything else uses
 - `bun_sys` (`src/sys/`) — cross-platform syscall wrappers (`File`, `Fd`, `Dir`, `Error`)

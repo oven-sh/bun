@@ -110,7 +110,7 @@ export function builtinUsesArguments({ cfg, engine }: Pick<Ctx, "cfg" | "engine"
     : [`--engine-directory=${engine.directory}`, `--builtin-uses=${builtinUsesJson(cfg)}`];
 }
 
-export function emitRemovableFeatures({ n, cfg, sources, o, dirStamp }: Ctx): void {
+export function emitRemovableFeatures({ n, cfg, sources, o }: Ctx): void {
   const script = resolve(cfg.cwd, "src", "codegen", "generate-removable-features.ts");
   const rust = resolve(cfg.codegenDir, "removable_features.rs");
   const header = resolve(cfg.codegenDir, "BunRemovableFeatures.h");
@@ -128,7 +128,6 @@ export function emitRemovableFeatures({ n, cfg, sources, o, dirStamp }: Ctx): vo
       resolve(cfg.cwd, "src", "codegen", "helpers.ts"),
       ...sources.removableFeatures,
     ],
-    orderOnlyInputs: [dirStamp],
     vars: {
       cwd: cfg.cwd,
       desc: "removable features",
@@ -141,7 +140,7 @@ export function emitRemovableFeatures({ n, cfg, sources, o, dirStamp }: Ctx): vo
   o.cppHeaders.push(header);
 }
 
-export function emitAotSchema({ n, cfg, o, dirStamp, engine }: Ctx): void {
+export function emitAotSchema({ n, cfg, o, engine }: Ctx): void {
   assert(engine !== undefined, "emitAotSchema needs an engine");
   const rust = schemaRustFiles(cfg);
   const header = schemaHashHeader(cfg);
@@ -150,7 +149,6 @@ export function emitAotSchema({ n, cfg, o, dirStamp, engine }: Ctx): void {
     outputs,
     rule: "codegen_bun",
     inputs: engine.schemaInputs,
-    orderOnlyInputs: [dirStamp],
     vars: {
       cwd: cfg.cwd,
       desc: "AOTSchema.def",
@@ -170,7 +168,7 @@ export function emitAotSchema({ n, cfg, o, dirStamp, engine }: Ctx): void {
   o.cppHeaders.push(header);
 }
 
-export function emitBuiltinsTable({ n, cfg, sources, o, dirStamp, engine }: Ctx): void {
+export function emitBuiltinsTable({ n, cfg, sources, o, engine }: Ctx): void {
   assert(engine !== undefined, "emitBuiltinsTable needs an engine");
   const script = resolve(cfg.cwd, "src", "codegen", "builtins", "index.ts");
   const bindings = resolve(cfg.cwd, "src", "jsc", "bindings");
@@ -221,7 +219,6 @@ export function emitBuiltinsTable({ n, cfg, sources, o, dirStamp, engine }: Ctx)
       ...engine.builtinTableInputs,
     ],
     implicitInputs: [o.rootInstall],
-    orderOnlyInputs: [dirStamp],
     vars: {
       cwd: cfg.cwd,
       desc: "the table of built-ins",
@@ -248,7 +245,7 @@ export function emitBuiltinsTable({ n, cfg, sources, o, dirStamp, engine }: Ctx)
   o.cppHeaders.push(tableHeader);
 }
 
-export function emitBuiltinSources({ n, cfg, sources, o, dirStamp, engine }: Ctx): void {
+export function emitBuiltinSources({ n, cfg, sources, o, engine }: Ctx): void {
   assert(engine !== undefined, "emitBuiltinSources needs an engine");
   const script = resolve(cfg.cwd, "src", "codegen", "builtins-manifest.ts");
   const bindings = resolve(cfg.cwd, "src", "jsc", "bindings");
@@ -279,7 +276,6 @@ export function emitBuiltinSources({ n, cfg, sources, o, dirStamp, engine }: Ctx
       resolve(cfg.cwd, "bun.lock"),
     ],
     implicitInputs: [o.rootInstall],
-    orderOnlyInputs: [dirStamp],
     vars: {
       cwd: cfg.cwd,
       desc: "builtin_sources.bin",
@@ -301,7 +297,7 @@ export function emitBuiltinSources({ n, cfg, sources, o, dirStamp, engine }: Ctx
   o.builtinSourcesArchive = archive;
 }
 
-/** ninja breaks scheduling ties by emission order. */
+/** Scheduling ties go by emission order. */
 export function emitAotCodegen(ctx: Ctx): void {
   emitRemovableFeatures(ctx);
   if (ctx.engine === undefined) return;

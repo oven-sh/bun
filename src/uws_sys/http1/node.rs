@@ -25,7 +25,11 @@ unsafe extern "C" {
     safe fn Bun__NodeHTTPServerSocket__onReadParsed(this: NonNull<c_void>);
     safe fn Bun__NodeHTTPServerSocket__onParseFailed(this: NonNull<c_void>);
     safe fn Bun__NodeHTTPServerSocket__onUnheardRead(this: NonNull<c_void>);
-    safe fn Bun__NodeHTTPServerSocket__onUpgradeBodyEnded(this: NonNull<c_void>);
+    fn Bun__NodeHTTPServerSocket__onUpgradeBodyEnded(
+        this: NonNull<c_void>,
+        head: *const u8,
+        len: usize,
+    );
     safe fn Bun__NodeHTTPServerSocket__onHandshake(
         this: NonNull<c_void>,
         success: c_int,
@@ -40,7 +44,7 @@ unsafe extern "C" {
     );
 }
 
-fn node_socket(res: &uws_res) -> Option<NonNull<c_void>> {
+pub(super) fn node_socket(res: &uws_res) -> Option<NonNull<c_void>> {
     debug_assert!(!res.connection().is_vacated.get());
     NonNull::new(res.connection().socket.node_socket.get())
 }
@@ -88,9 +92,12 @@ pub(super) fn on_unheard_read(res: &uws_res) {
     }
 }
 
-/// True if what follows is not HTTP.
-pub(super) fn on_upgrade_body_ended(res: &uws_res) -> bool {
-    (node_socket(res).map(Bun__NodeHTTPServerSocket__onUpgradeBodyEnded)).is_some()
+/// `head` followed the body in the read.
+pub(super) fn on_upgrade_body_ended(res: &uws_res, head: &[u8]) {
+    if let Some(this) = node_socket(res) {
+        // SAFETY: it reads that many bytes, during the call.
+        unsafe { Bun__NodeHTTPServerSocket__onUpgradeBodyEnded(this, head.as_ptr(), head.len()) };
+    }
 }
 
 pub(super) fn on_handshake(res: &uws_res, success: c_int, error: us_bun_verify_error_t) {

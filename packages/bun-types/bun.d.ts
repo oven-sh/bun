@@ -11083,6 +11083,70 @@ declare module "bun" {
   }
 
   /**
+   * Options for reading an existing zip archive with {@link Archive.files} and {@link Archive.extract}.
+   *
+   * Both methods reject with `"ERR_INVALID_ARG_VALUE"` if you set `password` or `encoding` and the data
+   * is a tarball.
+   *
+   * @example
+   * ```ts
+   * const archive = new Bun.Archive(Bun.file("report.zip"), {
+   *   password: process.env.ZIP_PASSWORD,
+   *   encoding: "shift_jis",
+   * });
+   * ```
+   */
+  interface ZipArchiveReadOptions {
+    /**
+     * Bun detects the format. If you set this option anyway, every method rejects when the data is not a zip archive.
+     */
+    format?: "zip" | undefined;
+    /**
+     * The password of encrypted entries. Bun decrypts ZipCrypto and the AES encryption of WinZip (AE-1 and AE-2,
+     * with keys of 128, 192 and 256 bits). Entries that are not encrypted are read as usual.
+     *
+     * A string is encoded as UTF-8. For a password in another encoding, pass its bytes.
+     *
+     * The `code` of the error is `"ERR_ZIP_MISSING_PASSWORD"` without this option, and `"ERR_ZIP_INVALID_PASSWORD"`
+     * for the wrong password. ZipCrypto lets up to 1 in 128 wrong passwords pass its check. The `code` is
+     * `"ERR_ZIP_ENTRY_CORRUPT"` then.
+     *
+     * This option does not encrypt anything: `bytes()`, `blob()` and `Bun.write()` give the archive as it is.
+     */
+    password?: StringOrBuffer | ArrayBufferView | undefined;
+    /**
+     * The encoding of paths that the archive does not mark as UTF-8 and does not also have in Unicode.
+     * Windows writes them in the code page of the system, such as `"shift_jis"`, `"gbk"`, `"cp866"` or `"cp850"`.
+     *
+     * The `code` of the error is `"ERR_ENCODING_INVALID_ENCODED_DATA"` if a path is not valid in this encoding.
+     *
+     * By default, Bun takes each name in a path for UTF-8 if it is valid UTF-8, and for CP437 otherwise.
+     */
+    encoding?: ZipArchiveEncoding | undefined;
+  }
+
+  /**
+   * A label of `TextDecoder` other than those of UTF-16 and ISO-2022-JP, or a code page that Windows uses for zip archives.
+   */
+  type ZipArchiveEncoding =
+    | Exclude<
+        Encoding,
+        | "csiso2022jp"
+        | "iso-2022-jp"
+        | "unicodefffe"
+        | "utf-16be"
+        | "csunicode"
+        | "iso-10646-ucs-2"
+        | "ucs-2"
+        | "unicode"
+        | "unicodefeff"
+        | "utf-16"
+        | "utf-16le"
+      >
+    | `${"cp" | "ibm"}${437 | 720 | 737 | 775 | 850 | 852 | 855 | 857 | 862}`
+    | `cp${874 | 932 | 936 | 949 | 950}`;
+
+  /**
    * Options for extracting archive contents.
    */
   interface ArchiveExtractOptions {
@@ -11192,6 +11256,19 @@ declare module "bun" {
    */
   export class Archive {
     /**
+     * Wrap an existing zip archive, with what it takes to read it.
+     *
+     * @param data - The zip archive
+     * @param options - The password and the encoding of paths
+     *
+     * @example
+     * ```ts
+     * const archive = new Bun.Archive(Bun.file("secret.zip"), { password: process.env.ZIP_PASSWORD });
+     * await archive.extract("./output");
+     * ```
+     */
+    constructor(data: Blob | ArrayBufferView | ArrayBufferLike, options: ZipArchiveReadOptions | undefined);
+    /**
      * Create an `Archive` instance from input data.
      *
      * By default, the archive is an uncompressed tarball. Use `{ compress: "gzip" }` to compress it,
@@ -11298,7 +11375,8 @@ declare module "bun" {
      *
      * The files of a zip archive are extracted on several threads, and each is checked against its CRC-32.
      * The `code` of an error about the zip archive itself is `"ERR_ZIP_INVALID_ARCHIVE"`, `"ERR_ZIP_UNSUPPORTED_FEATURE"`,
-     * `"ERR_ZIP_ENTRY_CORRUPT"` or `"ERR_ZIP_ARCHIVE_TOO_LARGE"`.
+     * `"ERR_ZIP_ENTRY_CORRUPT"`, `"ERR_ZIP_ARCHIVE_TOO_LARGE"`, `"ERR_ZIP_MISSING_PASSWORD"` or
+     * `"ERR_ZIP_INVALID_PASSWORD"`.
      *
      * @param path - The directory path to extract to
      * @param options - Optional extraction options

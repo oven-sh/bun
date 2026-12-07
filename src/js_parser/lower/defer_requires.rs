@@ -258,7 +258,7 @@ pub fn has_react_compiler(path: &[u8]) -> bool {
     bun_paths::package_of(path).is_some_and(|it| it == b"eslint-plugin-react-hooks")
 }
 
-impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
+impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
     /// Returns how many functions that are called in place most of the module is in.
     pub(crate) fn defer_requires(&mut self, parts: &[js_ast::Part]) -> u32 {
         let mut found = Found {
@@ -274,10 +274,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
         };
         if found.has_react_compiler {
             for (symbol, origin) in self.symbols.iter().zip(&mut found.origins) {
-                if matches!(
-                    &*symbol.original_name,
-                    b"parseEnvironmentConfig" | b"withLoc"
-                ) {
+                if matches!(symbol.original_name, b"parseEnvironmentConfig" | b"withLoc") {
                     *origin = Origin::MakerOfValues;
                 }
             }
@@ -698,7 +695,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
     }
 
     fn loaders_of_bundled_modules(&self) -> Vec<bool> {
-        let names = || self.symbols.iter().map(|it| it.original_name.slice());
+        let names = || self.symbols.iter().map(|it| it.original_name);
         let is_by_esbuild = names().any(|it| matches!(it, b"__commonJS" | b"__commonJSMin"));
         let mut by_rollup: Vec<&[u8]> = names()
             .filter_map(|it| it.strip_prefix(b"hasRequired"))
@@ -714,11 +711,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
     }
 
     fn is_call_of_interop_helper(&self, call: &E::Call) -> bool {
-        let name_of = |it: Ref| {
-            self.symbols[it.inner_index() as usize]
-                .original_name
-                .slice()
-        };
+        let name_of = |it: Ref| self.symbols[it.inner_index() as usize].original_name;
         match call.target.data {
             ExprData::EIdentifier(it) => is_interop_helper(name_of(it.ref_)),
             // `tslib.__importDefault`, `_interop_require_default._`
@@ -767,7 +760,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                 };
                 let class = &self.symbols[class.ref_.inner_index() as usize];
                 class.kind == Kind::Unbound
-                    && matches!(&*class.original_name, b"Map" | b"Set")
+                    && matches!(class.original_name, b"Map" | b"Set")
                     && (it.args.slice().iter()).all(|it| self.is_mere_value(*it, found, into))
             }
             ExprData::EArray(it) => {

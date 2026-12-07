@@ -2145,6 +2145,10 @@ impl NodeHTTPResponse {
     ) -> JsResult<JSValue> {
         let len = chunk.len();
         let bytes = match chunk.buffer_value {
+            // A view without an ArrayBuffer has nothing to pin, so `transfer()` would take the bytes.
+            Some(buffer) if !buffer.materialize_array_buffer_view_buffer() => {
+                return Err(global_object.throw_out_of_memory());
+            }
             Some(buffer) => StringOrBuffer::buffer_from_js(global_object, buffer, Flavor::Async)?,
             None => chunk.bytes,
         };

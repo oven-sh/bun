@@ -1,3 +1,4 @@
+use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::ptr;
 use core::sync::atomic::Ordering;
@@ -170,6 +171,8 @@ struct Reader<'a, const IS_NODE: bool> {
     res: &'a uws_res,
     context: &'a Context,
     end_of_read: *const u8,
+    /// The read is over behind the body of an accepted upgrade.
+    has_upgrade_body_ended: &'a Cell<bool>,
 }
 
 impl<const IS_NODE: bool> request::Connection for Reader<'_, IS_NODE> {
@@ -192,7 +195,7 @@ impl<const IS_NODE: bool> request::Connection for Reader<'_, IS_NODE> {
         {
             connection.mark(State::HTTP_PEER_SENT_ALL);
         }
-        if !self.res.on_body::<IS_NODE>(data, is_last) {
+        if !(self.res).on_body::<IS_NODE>(data, is_last, self.has_upgrade_body_ended) {
             return None;
         }
         if !IS_NODE && is_last {
@@ -307,7 +310,7 @@ extern "C" fn on_node_end(res: &uws_res) -> *mut us_socket_t {
             connection.unmark(State::HTTP_NODE_LEAVE_AFTER_BODY);
             res.end_request_body();
             if !res.is_closed_or_upgraded() {
-                node::on_upgrade_body_ended(res);
+                node::on_upgrade_body_ended(res, b"");
             }
         }
         return socket;
@@ -417,7 +420,7 @@ impl uws_res {
         } else {
             connection.unmark(State::HTTP_PEER_SENT_ALL);
         }
-        if connection.is_draining_before_close() && !connection.is_tunnel() {
+        if connection.is_draining_before_close() {
             return;
         }
 
@@ -425,10 +428,12 @@ impl uws_res {
         debug_assert!(!connection.is_parsing.get());
         connection.is_parsing.set(true);
         let was_idle = connection.is_idle.replace(false);
+        let has_upgrade_body_ended = Cell::new(false);
         let mut reader = Reader::<IS_NODE> {
             res: self,
             context,
             end_of_read: data.as_ptr_range().end,
+            has_upgrade_body_ended: &has_upgrade_body_ended,
         };
         if !IS_NODE {
             request::Connection::parser(&mut reader).parks_next_request =
@@ -437,6 +442,14 @@ impl uws_res {
         let outcome = request::read::<IS_NODE>(reader, data, &context.request_options.get());
         connection.is_parsing.set(false);
 
+        if IS_NODE
+            && has_upgrade_body_ended.get()
+            && let Outcome::Stopped { consumed } = outcome
+        {
+            self.uncork();
+            // Dispatched afterwards, it would pass for the plaintext of a TLS session that the listener started.
+            return node::on_upgrade_body_ended(self, &data[consumed..]);
+        }
         if let Outcome::Failed(error) = outcome {
             return self.on_parse_error::<IS_NODE>(context, error, data);
         }
@@ -611,11 +624,16 @@ impl uws_res {
             }
         }
         connection.begin_response(state);
-        connection.body_budget.set(u64::MAX);
+        connection.http().body_budget.set(u64::MAX);
     }
 
     /// False if the read is over.
-    fn on_body<const IS_NODE: bool>(&self, data: &[u8], is_last: bool) -> bool {
+    fn on_body<const IS_NODE: bool>(
+        &self,
+        data: &[u8],
+        is_last: bool,
+        has_upgrade_body_ended: &Cell<bool>,
+    ) -> bool {
         let connection = self.connection();
         let mut leaves = false;
         if IS_NODE && is_last {
@@ -629,11 +647,12 @@ impl uws_res {
         }
 
         if let Some(on_data) = connection.on_data.get() {
-            let Some(budget) = connection.body_budget.get().checked_sub(data.len() as u64) else {
+            let budget = connection.http().body_budget.get();
+            let Some(budget) = budget.checked_sub(data.len() as u64) else {
                 self.refuse_request_body();
                 return !self.is_closed() && self.stop_behind_closing_response();
             };
-            connection.body_budget.set(budget);
+            connection.http().body_budget.set(budget);
             if !is_last {
                 let mut received = connection.received_since_timeout.get() + data.len() as u32;
                 if received >= MIN_BYTES_PER_SECOND * u32::from(connection.idle_timeout.get()) {
@@ -654,7 +673,7 @@ impl uws_res {
             if is_last && (IS_NODE || !is_shut_down) {
                 connection.on_data.set(None);
             }
-            if is_shut_down && !(IS_NODE && connection.reads_body_after_shutdown()) {
+            if is_shut_down && !leaves && !(IS_NODE && connection.reads_body_after_shutdown()) {
                 return false;
             }
         }
@@ -665,8 +684,8 @@ impl uws_res {
         if is_last && connection.has(State::HTTP_NODE_CLOSE_AFTER_MESSAGE) {
             return false;
         }
-        // A socket that is shut down stays, with its parser detached.
-        !(leaves && node::on_upgrade_body_ended(self))
+        has_upgrade_body_ended.set(leaves && node::node_socket(self).is_some());
+        !has_upgrade_body_ended.get()
     }
 
     pub(super) fn end_request_body(&self) {

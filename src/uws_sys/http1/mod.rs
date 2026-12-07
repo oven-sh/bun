@@ -61,8 +61,6 @@ pub(crate) struct Connection {
     on_timeout: Cell<Option<OnEvent>>,
     /// How much of the body `end` and `try_end` have written.
     offset: Cell<u64>,
-    /// How much more of the request body the handler may get.
-    body_budget: Cell<u64>,
     idle_timer: IdleTimeout,
     /// 0 unless `node:http` waits for the rest of a request.
     request_start_ms: Cell<u64>,
@@ -76,6 +74,9 @@ struct Http {
     parked: Cell<Parked>,
     /// The last chunk, with the trailer section.
     last_chunk: Cell<Box<[u8]>>,
+    /// How much more of the request body the handler may get.
+    body_budget: Cell<u64>,
+    _room_for_web_socket: u64,
 }
 
 bitflags::bitflags! {
@@ -174,7 +175,6 @@ impl Connection {
             on_data: Cell::new(None),
             on_timeout: Cell::new(None),
             offset: Cell::new(0),
-            body_budget: Cell::new(u64::MAX),
             idle_timer: IdleTimeout::default(),
             request_start_ms: Cell::new(0),
             bytes_read: Cell::new(0),
@@ -182,6 +182,8 @@ impl Connection {
                 parser: UnsafeCell::new(RequestParser::new(default_max_head_len)),
                 parked: Cell::default(),
                 last_chunk: Cell::default(),
+                body_budget: Cell::new(u64::MAX),
+                _room_for_web_socket: 0,
             }),
         }
     }
@@ -371,15 +373,14 @@ impl uws_res {
     }
 
     /// With the 101 corked. The caller writes at `VACATED_OFFSET`. Returns what the client sent without waiting for the 101.
-    pub(crate) fn vacate_for_web_socket(&self) -> Vec<u8> {
-        let Parked { mut bytes, start } = self.leave();
-        bytes.drain(..start);
+    pub(crate) fn vacate_for_web_socket(&self) -> Box<[u8]> {
+        let Parked { bytes, start } = self.leave();
         self.connection().socket.node_socket.set(ptr::null_mut());
         if !self.connection().is_node.get() {
             // A paused WebSocket gets the messages ahead of a hangup when it resumes.
             self.raw().set_hangup_closes_unsent(false);
         }
-        bytes
+        bytes[start..].into()
     }
 
     /// The caller writes at `VACATED_OFFSET`, and reports the close if this returns true.

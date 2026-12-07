@@ -515,7 +515,7 @@ impl uws_res {
             self.end_without_body(true);
             return false;
         }
-        (self.connection().body_budget).set(self.context().max_request_body_size.get());
+        (self.connection().http().body_budget).set(self.context().max_request_body_size.get());
         true
     }
 

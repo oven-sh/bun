@@ -36,7 +36,6 @@ pub use aliasable_box::AliasableBox;
 mod intrusive_ptr;
 pub use intrusive_ptr::{IntrusivePtr, Unique};
 
-pub mod raw_ref_count;
 pub mod weak_ptr;
 
 pub mod tagged_pointer;
@@ -54,15 +53,13 @@ pub use bun_core_macros::{CellRefCounted, RefCounted, ThreadSafeRefCounted};
 
 pub mod parent_ref;
 pub use parent_ref::ParentRef;
-pub use raw_ref_count::RawRefCount;
 pub use weak_ptr::WeakPtr;
 
 // Intrusive parent-from-field recovery — canonical helpers live in `bun_core`
 // (lowest tier, every crate can reach them); re-exported here so callers can
 // spell `bun_ptr::container_of` / `bun_ptr::from_field_ptr!`.
 pub use bun_core::{
-    IntrusiveField, assert_not_freeze, container_of, from_field_ptr, impl_field_parent,
-    intrusive_field,
+    IntrusiveField, container_of, from_field_ptr, impl_field_parent, intrusive_field,
 };
 
 // C-callback `void *user_data` → `&mut T` recovery — same tiering rationale
@@ -560,26 +557,19 @@ mod container_of_tests {
     //! Miri-clean under Tree Borrows (`bun run rust:miri`). Stacked Borrows
     //! rejects every reference-derived form by design; only
     //! `raw_place_projection` is defined under both models.
-    use core::cell::{Cell, UnsafeCell};
+    use core::cell::Cell;
 
     struct Parent {
         count: Cell<u32>,
         plain: u32,
         by_mut: ByMut,
-        by_shared: UnsafeCell<ByShared>,
     }
     /// A `Freeze` child reached through `&mut self`.
     struct ByMut {
         hits: u32,
     }
-    /// A `!Freeze` child reached through `&self`, itself sitting in an
-    /// interior-mutable slot the parent writes through (the `JsCell` shape).
-    struct ByShared {
-        hits: Cell<u32>,
-    }
 
     bun_core::impl_field_parent! { ByMut => Parent.by_mut; fn parent; fn mut parent_ptr; }
-    bun_core::impl_field_parent! { ByShared => Parent.by_shared; fn shared parent; }
 
     impl Parent {
         fn boxed() -> *mut Parent {
@@ -587,18 +577,7 @@ mod container_of_tests {
                 count: Cell::new(0),
                 plain: 0,
                 by_mut: ByMut { hits: 0 },
-                by_shared: UnsafeCell::new(ByShared { hits: Cell::new(0) }),
             }))
-        }
-        /// Parent method that reaches back into the child it was called from.
-        fn bump_shared_child(&self) {
-            // SAFETY: single-threaded test; no `&mut ByShared` is live.
-            unsafe {
-                (*self.by_shared.get())
-                    .hits
-                    .set((*self.by_shared.get()).hits.get() + 1)
-            };
-            self.count.set(self.count.get() + 1);
         }
     }
 
@@ -609,15 +588,6 @@ mod container_of_tests {
             // SAFETY: `plain` is disjoint from `by_mut`; deref at point of use.
             unsafe { (*self.parent_ptr()).plain = 20 };
             self.hits += 1;
-        }
-    }
-
-    impl ByShared {
-        fn touch(&self) {
-            self.hits.set(1);
-            self.parent().count.set(30);
-            self.parent().bump_shared_child();
-            assert_eq!(self.hits.get(), 2);
         }
     }
 
@@ -653,35 +623,5 @@ mod container_of_tests {
             drive(&mut *p);
             drop(bun_core::heap::take(p));
         }
-    }
-
-    /// `shared` arm: `&self` on a `!Freeze` child, writing the parent's cells
-    /// and letting the parent write back into the child mid-call.
-    #[test]
-    fn shared_receiver_with_reentrant_parent() {
-        fn drive(parent: &Parent) {
-            // SAFETY: single-threaded test; no `&mut ByShared` is live.
-            unsafe { (*parent.by_shared.get()).touch() };
-            assert_eq!(parent.count.get(), 31);
-        }
-        let p = Parent::boxed();
-        // SAFETY: `p` is live.
-        unsafe {
-            drive(&*p);
-            drop(bun_core::heap::take(p));
-        }
-    }
-
-    #[test]
-    fn freeze_detection() {
-        use bun_core::__NotFreeze as _;
-        const {
-            assert!(<bun_core::__IsFreeze<ByMut>>::IS_FREEZE);
-            assert!(!<bun_core::__IsFreeze<ByShared>>::IS_FREEZE);
-            assert!(!<bun_core::__IsFreeze<Parent>>::IS_FREEZE);
-            // Interior mutability behind a pointer does not count.
-            assert!(<bun_core::__IsFreeze<Box<Cell<u32>>>>::IS_FREEZE);
-        }
-        bun_core::assert_not_freeze!(ByShared, Parent);
     }
 }

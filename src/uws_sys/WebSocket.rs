@@ -416,18 +416,17 @@ impl uws_res {
         }
 
         let (socket, is_ssl) = (self.raw(), self.is_ssl());
-        let mut early_frames = self.vacate_for_web_socket();
+        let early_frames = self.vacate_for_web_socket();
+        let has_early_frames = !early_frames.is_empty();
         // SAFETY: it is open, and was just vacated.
         let ws = unsafe { ctx.take_socket(socket, is_ssl, data, deflate_params) };
         // Every reason for a pause belonged to the HTTP connection.
         ws.socket().resume();
-        ws.cork_always(|| {
-            ws.emit(Event::Open);
-            // From a client that didn't wait for the 101 (RFC 6455 4.1).
-            if !early_frames.is_empty() && !ws.has_stopped_reading() {
-                read(socket, &mut early_frames);
-            }
-        });
+        ws.state().early_frames.set(early_frames);
+        ws.cork_always(|| ws.emit(Event::Open));
+        if has_early_frames && !ws.has_stopped_reading() {
+            ws.socket().request_writable();
+        }
         true
     }
 }
@@ -518,6 +517,8 @@ struct State {
     has_timed_out: Cell<bool>,
     /// A send reported backpressure, and no drain event has seen an empty buffer since.
     needs_drain_event: Cell<bool>,
+    /// From a client that didn't wait for the 101 (RFC 6455 4.1). The socket's next event reads them, when `upgrade()` has returned.
+    early_frames: Cell<Box<[u8]>>,
 }
 
 impl State {
@@ -535,6 +536,7 @@ impl State {
             is_close_frame_sent: Cell::new(false),
             has_timed_out: Cell::new(false),
             needs_drain_event: Cell::new(false),
+            early_frames: Cell::default(),
         }
     }
 
@@ -1046,18 +1048,26 @@ static VTABLE: VTable = VTable {
 };
 
 extern "C" fn on_data(socket: &us_socket_t, data: *mut u8, len: c_int) -> *mut us_socket_t {
-    // SAFETY: the loop lends what it read for the call.
-    read(socket, unsafe {
-        core::slice::from_raw_parts_mut(data, len as usize)
-    });
-    socket.as_mut_ptr()
-}
-
-fn read(socket: &us_socket_t, data: &mut [u8]) {
     let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
+    read_early_frames(ws);
+    // SAFETY: the loop lends what it read for the call.
+    read_frames(ws, unsafe {
+        core::slice::from_raw_parts_mut(data, len as usize)
+    });
+    socket
+}
+
+fn read_early_frames(ws: AnyWebSocket) {
+    let mut early_frames = ws.state().early_frames.take();
+    if !early_frames.is_empty() {
+        read_frames(ws, &mut early_frames);
+    }
+}
+
+fn read_frames(ws: AnyWebSocket, data: &mut [u8]) {
     let state = ws.state();
-    if state.is_shutting_down() {
+    if ws.has_stopped_reading() {
         return;
     }
     // The rest of a TLS read arrives after a pause too.
@@ -1080,7 +1090,11 @@ fn read(socket: &us_socket_t, data: &mut [u8]) {
 extern "C" fn on_writable(socket: &us_socket_t) -> *mut us_socket_t {
     let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
-    if ws.socket().is_shutdown() {
+    // `resume` polls for writable too.
+    if !ws.is_paused() {
+        read_early_frames(ws);
+    }
+    if ws.socket().is_closed() || ws.socket().is_shutdown() {
         return socket;
     }
     let state = ws.state();
@@ -1128,6 +1142,7 @@ extern "C" fn on_close(socket: &us_socket_t, _: c_int, reason: *mut c_void) -> *
     state.reader.borrow_mut().release();
     state.compressor.take();
     state.decompressor.take();
+    state.early_frames.take();
     ws.writer().clear_buffer();
     socket
 }
@@ -1154,6 +1169,7 @@ extern "C" fn on_timeout(socket: &us_socket_t) -> *mut us_socket_t {
 extern "C" fn on_end(socket: &us_socket_t) -> *mut us_socket_t {
     let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
+    read_early_frames(ws);
     ws.writer().uncork_without_sending();
     ws.socket().close(CloseCode::normal);
     socket

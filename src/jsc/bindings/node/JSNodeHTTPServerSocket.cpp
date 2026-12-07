@@ -5,6 +5,7 @@
 #include "DOMIsoSubspaces.h"
 #include "ScriptExecutionContext.h"
 #include "helpers.h"
+#include "JSBuffer.h"
 #include <JavaScriptCore/TopExceptionScope.h>
 #include <JavaScriptCore/JSCJSValueInlines.h>
 #include <JavaScriptCore/ObjectConstructor.h>
@@ -197,7 +198,7 @@ bool JSNodeHTTPServerSocket::finishParsing()
     return !isClosed() && uws_res_finish_parsing(socket);
 }
 
-void JSNodeHTTPServerSocket::onUpgradeBodyEnded()
+void JSNodeHTTPServerSocket::onUpgradeBodyEnded(std::span<const uint8_t> head)
 {
     if (!m_socketHandle) {
         return;
@@ -211,13 +212,27 @@ void JSNodeHTTPServerSocket::onUpgradeBodyEnded()
         args.append(duplex);
     }
     if (!leaveHttp(false)) {
+        if (isClosed()) {
+            return;
+        }
+        // A socket that is ending stays, with its parser detached.
         detachParser(true);
-        return;
     }
     if (!callback || !duplex || globalObject->scriptExecutionStatus(globalObject, this) != ScriptExecutionStatus::Running) {
         return;
     }
-    // onclose(socket): the connection is open, and it's the socket's from here on.
+    {
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+        auto* headBuffer = WebCore::createBuffer(globalObject, head);
+        if (auto* exception = scope.exception()) [[unlikely]] {
+            if (scope.tryClearException()) {
+                globalObject->reportUncaughtExceptionAtEventLoop(globalObject, exception);
+            }
+            return;
+        }
+        args.append(headBuffer);
+    }
+    // onclose(socket, head): the connection is open, and it's the socket's from here on.
     Bun__EventLoop__enter(globalObject);
     callStoredCallback(globalObject, callback, this, args);
     Bun__EventLoop__exit(globalObject);
@@ -636,7 +651,7 @@ extern "C" void Bun__NodeHTTPServerSocket__onRawRead(JSNodeHTTPServerSocket* soc
 extern "C" void Bun__NodeHTTPServerSocket__onReadParsed(JSNodeHTTPServerSocket* socket) { socket->onReadParsed(); }
 extern "C" void Bun__NodeHTTPServerSocket__onParseFailed(JSNodeHTTPServerSocket* socket) { socket->detachParserIfDue(); }
 extern "C" void Bun__NodeHTTPServerSocket__onUnheardRead(JSNodeHTTPServerSocket* socket) { socket->onUnheardRead(); }
-extern "C" void Bun__NodeHTTPServerSocket__onUpgradeBodyEnded(JSNodeHTTPServerSocket* socket) { socket->onUpgradeBodyEnded(); }
+extern "C" void Bun__NodeHTTPServerSocket__onUpgradeBodyEnded(JSNodeHTTPServerSocket* socket, const uint8_t* head, size_t length) { socket->onUpgradeBodyEnded({ head, length }); }
 extern "C" void Bun__NodeHTTPServerSocket__onHandshake(JSNodeHTTPServerSocket* socket, int success, us_bun_verify_error_t verifyError) { socket->onHandshake(success, verifyError); }
 extern "C" bool Bun__NodeHTTPServerSocket__onPeerEnded(JSNodeHTTPServerSocket* socket) { return socket->onPeerEnded(); }
 extern "C" void Bun__NodeHTTPServerSocket__halfCloseAfterDrain(JSNodeHTTPServerSocket* socket) { socket->halfCloseAfterDrain(); }

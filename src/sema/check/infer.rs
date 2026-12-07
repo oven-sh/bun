@@ -2815,6 +2815,10 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.hir(file)[func].type_params.is_empty() {
             return Vec::new();
         }
+        // The contextual signature leads back to the function, so there are no type parameters to adopt.
+        if self.adopting_type_params.contains(&(file, func)) {
+            return Vec::new();
+        }
         let Some(owner) = self.takes_context(file, func) else {
             return Vec::new();
         };
@@ -2829,7 +2833,9 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(contextual) = contextual else {
             return Vec::new();
         };
+        self.adopting_type_params.push((file, func));
         let mut params = self.sig_type_params(contextual).into_vec();
+        self.adopting_type_params.pop();
         params.retain(|&param| {
             self.types()
                 .map(mapper, param)

@@ -971,6 +971,7 @@ impl<'s> Program<'s> {
             last_enter: EnterOutcome::Entered,
             resolution_start: 0,
             eager: Vec::new(),
+            adopting_type_params: Vec::new(),
             early_parameters: Vec::new(),
             cut_parameters: 0,
             loop_values: Vec::new(),
@@ -2768,6 +2769,8 @@ pub struct Checker<'p, 's> {
     /// there, or not yet. A cycle through such a point may be an artifact of this resolver, so the
     /// result is unresolved rather than an error.
     eager: Vec<usize>,
+    /// The functions that `adopted_type_params_of` is looking up.
+    adopting_type_params: Vec<(FileId, FnId)>,
     /// The entries of `eager` that represent the type of a parameter, read before TypeScript requests it.
     early_parameters: Vec<usize>,
     /// How many parameters of the list being computed reached a limit early, or have a type that isn't assigned yet.

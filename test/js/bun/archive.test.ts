@@ -1,5 +1,5 @@
 import { estimateShallowMemoryUsageOf } from "bun:jsc";
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isGlibc, isLinux, isMacOS, isRoot, isWindows, tempDir } from "harness";
 import { randomBytes } from "node:crypto";
 import {
@@ -3327,15 +3327,52 @@ describe("Bun.Archive", () => {
     // A file system that has no hard links, or no more for a file.
     const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
     describe.skipIf(!isGlibc || !cc)("where the file system does not make one", () => {
-      const fixture = {
-        "shim.c": `
-          #include <errno.h>
-          #include <stdlib.h>
-          int linkat(int from, const char *target, int to, const char *path, int flags) {
+      // With LINKAT_ERRNO, no hard link is made. Without it, a symlink takes the place of "out/a" before the
+      // hard link "b" is made, and with LINKAT_BY_NAME no open file is linked.
+      const shimSource = `
+        #define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <errno.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <unistd.h>
+        int linkat(int from, const char *target, int to, const char *path, int flags) {
+          static int (*real)(int, const char *, int, const char *, int);
+          static int swapped;
+          if (getenv("LINKAT_ERRNO")) {
             errno = atoi(getenv("LINKAT_ERRNO"));
             return -1;
           }
-        `,
+          if (!real) real = dlsym(RTLD_NEXT, "linkat");
+          int by_name = target[0] != 0 && strncmp(target, "/proc/", 6) != 0;
+          if (!by_name && getenv("LINKAT_BY_NAME")) {
+            errno = ENOENT;
+            return -1;
+          }
+          if (!swapped && strcmp(path, "b") == 0) {
+            swapped = 1;
+            unlink("out/a");
+            symlink("../outside", "out/a");
+          }
+          return real(from, target, to, path, flags);
+        }
+      `;
+      let shims: ReturnType<typeof tempDir> | undefined;
+      beforeAll(async () => {
+        if (!isGlibc || !cc) return;
+        shims = tempDir("archive-hard-link-shim", { "shim.c": shimSource });
+        await using proc = Bun.spawn({
+          cmd: [cc, "-shared", "-fPIC", "-o", join(String(shims), "shim.so"), join(String(shims), "shim.c"), "-ldl"],
+          env: bunEnv,
+          stdout: "ignore",
+          stderr: "pipe",
+        });
+        const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+        expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      });
+      afterAll(() => shims?.[Symbol.dispose]());
+
+      const fixture = {
         "extract.ts": `
           import { readFileSync, readdirSync, statSync } from "node:fs";
           const count = await new Bun.Archive(readFileSync("archive.tar"))
@@ -3355,9 +3392,7 @@ describe("Bun.Archive", () => {
         `,
       };
       async function extractWith(dir: string, env: Record<string, string>, archive: Buffer) {
-        const shim = join(dir, "shim.so");
-        const compiled = Bun.spawnSync({ cmd: [cc!, "-shared", "-fPIC", "-o", shim, join(dir, "shim.c")] });
-        expect(compiled.stderr.toString()).toBe("");
+        const shim = join(String(shims), "shim.so");
         writeFileSync(join(dir, "archive.tar"), archive);
         await using proc = Bun.spawn({
           cmd: [bunExe(), "extract.ts"],
@@ -3445,30 +3480,6 @@ describe("Bun.Archive", () => {
         async (_, env, expected) => {
           using dir = tempDir("archive-hard-link-swap", {
             "outside": "outside",
-            "shim.c": `
-            #define _GNU_SOURCE
-            #include <dlfcn.h>
-            #include <errno.h>
-            #include <stdlib.h>
-            #include <string.h>
-            #include <unistd.h>
-            int linkat(int from, const char *target, int to, const char *path, int flags) {
-              static int (*real)(int, const char *, int, const char *, int);
-              static int swapped;
-              if (!real) real = dlsym(RTLD_NEXT, "linkat");
-              int by_name = target[0] != 0 && strncmp(target, "/proc/", 6) != 0;
-              if (!by_name && getenv("LINKAT_BY_NAME")) {
-                errno = ENOENT;
-                return -1;
-              }
-              if (!swapped && strcmp(path, "b") == 0) {
-                swapped = 1;
-                unlink("out/a");
-                symlink("../outside", "out/a");
-              }
-              return real(from, target, to, path, flags);
-            }
-          `,
             "extract.ts": `
             import { lstatSync, readFileSync, readlinkSync } from "node:fs";
             const count = await new Bun.Archive(readFileSync("archive.tar")).extract("out");
@@ -3503,18 +3514,22 @@ describe("Bun.Archive", () => {
 
     // It takes 260 MiB, and seconds where every byte of them is checked.
     test.skipIf(isDebug || isASAN)("there is a limit to the paths of the files that one can be to", async () => {
-      // A megabyte of path each, of which 128 MiB are kept. Each is a gzip member of its own.
-      const named = (index: number, entry: Buffer) => {
-        const path = String(index).padStart(4, "0") + Buffer.alloc(1024 * 1024 - 64, "n").toString();
-        return Bun.gzipSync(Buffer.concat([pax({ path }), entry]));
-      };
-      const files = Array.from({ length: 130 }, (_, index) => named(index, file("short", "")));
-      const end = Bun.gzipSync(Buffer.alloc(1024));
-      // Without a hard link, and with one to a file whose path was kept, nothing is wrong.
-      const kept = new Bun.Archive(Buffer.concat([...files.slice(0, 2), ustarHardLink("h", "a"), end]));
-      expect(await kept.files().then(files => files.size)).toBe(2);
-      const left = new Bun.Archive(Buffer.concat([...files, Bun.gzipSync(ustarHardLink("h", "nothing")), end]));
+      // A megabyte of path each, of which 128 MiB are kept. Each entry is a gzip member of its own.
+      const path = (index: number) => String(index).padStart(4, "0") + Buffer.alloc(1024 * 1024 - 64, "n").toString();
+      const member = (...parts: Buffer[]) => Bun.gzipSync(Buffer.concat(parts));
+      const files = Array.from({ length: 130 }, (_, index) => member(pax({ path: path(index) }), file("short", "")));
+      const archive = (...entries: Buffer[]) =>
+        new Bun.Archive(Buffer.concat([...files, ...entries, member(Buffer.alloc(1024))]));
+
+      // One to a file whose path was kept is still made.
+      const kept = archive(member(pax({ linkpath: path(0) }), ustarHardLink("h", "short")));
+      expect((await kept.files()).size).toBe(131);
+
+      // One that can be to a file whose path was not kept is not passed over.
+      const left = archive(member(ustarHardLink("h", "nothing")), member(file("last", "")));
       expect(await left.files().catch(e => e.message)).toBe("The archive has too many hard links");
+      // Then `Bun.inspect` counts the files, also those behind the hard link.
+      expect(inspected(left)).toBe(131);
     });
   });
 

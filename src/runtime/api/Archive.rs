@@ -290,12 +290,16 @@ fn count_files_in_tar(data: &[u8]) -> usize {
     let Ok(mut reader) = bun_archive::open_memory(data, tar::Dialect::General) else {
         return 0;
     };
-    let mut count = 0;
+    let (mut count, mut counts_links) = (0, true);
     while let Ok(Some(entry)) = reader.next_entry() {
         match extract::role(entry) {
             Role::File => count += 1,
             // It counts if it is to a file, and until here nothing has kept the names of those.
-            Role::HardLink => return count_files_and_links_in_tar(data).unwrap_or(count),
+            Role::HardLink if counts_links => match count_files_and_links_in_tar(data) {
+                Ok(count) => return count,
+                // `files()` rejects for this archive. These are its files.
+                Err(_) => counts_links = false,
+            },
             _ => {}
         }
     }

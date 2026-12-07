@@ -322,6 +322,28 @@ impl Destination {
         (created.map(File::from_fd)).map_err(|err| with_path(&err, path))
     }
 
+    /// Of a regular file that no symlink leads to, and only if it `is_ours`: a hard link to anything else would give a name to what the archive did not bring.
+    /// On Windows, the caller knows by its name that the file is one that this extraction has written.
+    #[optimize(size)]
+    pub(crate) fn file_to_link(
+        &self,
+        target: &OSPath,
+        is_ours: IsOurs<'_>,
+    ) -> bun_sys::Result<Option<Found>> {
+        match self.look_at(target) {
+            Ok(found) if S::ISREG(found.stat.st_mode as _) && is_ours(&found.stat) => {
+                Ok(Some(found))
+            }
+            Ok(_) => Ok(None),
+            Err(err) => match err.get_errno() {
+                E::ENOSPC | E::EDQUOT | E::EIO | E::ENOMEM | E::EMFILE | E::ENFILE => {
+                    Err(with_path(&err, target))
+                }
+                _ => Ok(None),
+            },
+        }
+    }
+
     /// Makes `path` another name of what [`file_to_link`](Self::file_to_link) found at `target`, or a copy of it where there can be none.
     #[optimize(size)]
     pub(crate) fn link_file(
@@ -537,27 +559,6 @@ impl Destination {
         beneath::unlinkat(self.0.fd(), path, Symlinks::FollowInside)
     }
 
-    /// Of a regular file that no symlink leads to, and only if it `is_ours`: a hard link to anything else would give a name to what the archive did not bring.
-    #[optimize(size)]
-    pub(crate) fn file_to_link(
-        &self,
-        target: &OSPath,
-        is_ours: IsOurs<'_>,
-    ) -> bun_sys::Result<Option<Found>> {
-        match self.look_at(target) {
-            Ok(found) if S::ISREG(found.stat.st_mode as _) && is_ours(&found.stat) => {
-                Ok(Some(found))
-            }
-            Ok(_) => Ok(None),
-            Err(err) => match err.get_errno() {
-                E::ENOSPC | E::EDQUOT | E::EIO | E::ENOMEM | E::EMFILE | E::ENFILE => {
-                    Err(with_path(&err, target))
-                }
-                _ => Ok(None),
-            },
-        }
-    }
-
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn look_at(&self, target: &OSPath) -> bun_sys::Result<Found> {
         let flags = O::PATH | O::NOFOLLOW;
@@ -713,18 +714,13 @@ impl Destination {
         bun_sys::unlinkat(self.0.fd(), &Path::from(path))
     }
 
-    /// The caller knows by its name that the file is one that this extraction has written.
-    pub(crate) fn file_to_link(
-        &self,
-        target: &OSPath,
-        _: IsOurs<'_>,
-    ) -> bun_sys::Result<Option<Found>> {
-        let opened = bun_sys::openat_windows(self.0.fd(), target, O::RDONLY | O::NOFOLLOW, 0);
-        let found = (opened.map(File::from_fd).ok())
-            .and_then(|file| Some((bun_sys::fstat(file.fd()).ok()?, file)));
-        Ok(found
-            .filter(|(stat, _)| S::ISREG(stat.st_mode as _))
-            .map(|(stat, file)| Found { stat, file }))
+    fn look_at(&self, target: &OSPath) -> bun_sys::Result<Found> {
+        let file = bun_sys::openat_windows(self.0.fd(), target, O::RDONLY | O::NOFOLLOW, 0)?;
+        let file = File::from_fd(file);
+        Ok(Found {
+            stat: bun_sys::fstat(file.fd())?,
+            file,
+        })
     }
 
     /// `CreateHardLinkW` takes no directory to start from.

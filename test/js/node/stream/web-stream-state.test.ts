@@ -1,8 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { once } from "node:events";
 import { join } from "node:path";
 // @ts-expect-error isDisturbed is missing
-import { isDisturbed, isErrored, isReadable, Readable } from "node:stream";
+import { compose, Duplex, getDefaultHighWaterMark, isDisturbed, isErrored, isReadable, Readable } from "node:stream";
 import { finished } from "node:stream/promises";
 
 test("node:stream observes ReadableStream state", async () => {
@@ -377,5 +378,260 @@ describe.concurrent("a stream that a native consumer takes", () => {
     expect(error.code).toBe("ENOENT");
     expect(state(stream)).toEqual(errored);
     expect(await finished(stream).catch(error => error)).toBe(error);
+  });
+
+  // node:stream takes such a stream too: Readable.fromWeb() reads its native source without a reader, and
+  // Duplex.from() and compose() go through Readable.fromWeb(). Only the source can end the stream then.
+  type Held = { stream: ReadableStream; finish(): void } & AsyncDisposable;
+  type Take = (stream: ReadableStream, options?: { signal: AbortSignal }) => Readable;
+  const takers: Record<string, Take> = {
+    "Readable.fromWeb(stream)": (stream, options) => Readable.fromWeb(stream, options),
+    "Duplex.from(stream)": stream => Duplex.from(stream),
+    "Duplex.from({ readable: stream })": stream => Duplex.from({ readable: stream } as any),
+    "compose(stream)": stream => compose(stream),
+  };
+
+  // One server for every fetch() body of the rows below. It answers like heldUpstream(), and the "last" of a
+  // response leaves after the finish() of its own request.
+  const releases = new Map<string, Promise<void>>();
+  let shared: Bun.Server<undefined>;
+  beforeAll(() => {
+    shared = Bun.serve({
+      port: 0,
+      fetch: request =>
+        new Response(
+          new ReadableStream({
+            async pull(controller) {
+              controller.enqueue(encode("first "));
+              await releases.get(new URL(request.url).pathname);
+              controller.enqueue(encode("last"));
+              controller.close();
+            },
+          }),
+        ),
+    });
+  });
+  afterAll(() => shared.stop(true));
+
+  // Each yields "first last" unless it is given a body. A body in flight and a pipe yield "first ", wait for
+  // finish(), then yield "last".
+  const taken: Record<string, (body?: Uint8Array) => Held | Promise<Held>> = {
+    "new Blob().stream()": (body = encode("first last")) => held(() => new Blob([body]).stream()),
+    "new Response(bytes).body": (body = encode("first last")) => held(() => new Response(body).body!),
+    "Bun.file().stream()": (body = encode("first last")) => {
+      const dir = tempDir("web-stream-state", { "in.txt": Buffer.from(body) });
+      const stream = Bun.file(join(dir, "in.txt")).stream();
+      return { stream, finish() {}, [Symbol.asyncDispose]: () => dir[Symbol.asyncDispose]() };
+    },
+    "a fetch() body": async () => {
+      const { promise: released, resolve: finish } = Promise.withResolvers<void>();
+      const path = `/${releases.size}`;
+      releases.set(path, released);
+      const { body } = await fetch(new URL(path, shared.url));
+      return { stream: body!, finish, async [Symbol.asyncDispose]() {} };
+    },
+    "the stdout of a running child": pumped["the stdout of a running child"],
+  };
+
+  // Each returns the state of the stream at the moment from which it has to be closed.
+  const stops: Record<string, (take: Take, source: Held) => Promise<unknown>> = {
+    "by the time 'end' is emitted": async (take, { stream, finish }) => {
+      const consumer = take(stream);
+      let atEnd: unknown;
+      consumer.on("end", () => (atEnd = state(stream)));
+      let text = "";
+      for await (const chunk of consumer) {
+        text += chunk;
+        // The rest leaves only now, so the read that waits for it is the one that finds the end.
+        finish();
+      }
+      expect(text).toBe("first last");
+      return atEnd;
+    },
+    "while its last chunk waits in a paused Readable": async (take, { stream, finish }) => {
+      const consumer = take(stream);
+      // 'readable' is emitted when data arrives, and once more when the end does.
+      await new Promise<void>((resolve, reject) =>
+        consumer.on("error", reject).on("readable", () => {
+          finish();
+          if ((consumer as any)._readableState.ended) resolve();
+        }),
+      );
+      // Nothing has read it, so it has emitted no 'end'.
+      expect({ buffered: consumer.readableLength, ended: consumer.readableEnded }).toEqual({
+        buffered: 10,
+        ended: false,
+      });
+      return state(stream);
+    },
+    "by destroy() before the first read": async (take, { stream }) => {
+      // Duplex.from() and compose() report their own destroy() as an AbortError.
+      const consumer = take(stream).on("error", () => {});
+      const closing = new Promise(resolve => consumer.once("close", resolve));
+      consumer.destroy();
+      const atReturn = state(stream);
+      await closing;
+      return atReturn;
+    },
+    "by destroy(error) at the first chunk": async (take, { stream }) => {
+      const consumer = take(stream);
+      const closing = new Promise(resolve => consumer.once("close", resolve));
+      const atReturn = await new Promise((resolve, reject) =>
+        consumer.once("error", reject).once("data", () => {
+          consumer.destroy(new Error("the consumer failed"));
+          resolve(state(stream));
+        }),
+      );
+      await closing;
+      return atReturn;
+    },
+    "by a break out of for await": async (take, { stream }) => {
+      for await (const _ of take(stream)) break;
+      return state(stream);
+    },
+    "by a signal that is already aborted": async (take, { stream }) => {
+      const consumer = take(stream, { signal: AbortSignal.abort() });
+      const atReturn = state(stream);
+      expect(await finished(consumer).catch(error => error.name)).toBe("AbortError");
+      return atReturn;
+    },
+    "by a signal that is aborted at the first chunk": async (take, { stream }) => {
+      const abort = new AbortController();
+      const consumer = take(stream, { signal: abort.signal });
+      const failed = finished(consumer).catch(error => error.name);
+      const atReturn = await new Promise((resolve, reject) =>
+        consumer.once("error", reject).once("data", () => {
+          abort.abort();
+          resolve(state(stream));
+        }),
+      );
+      expect(await failed).toBe("AbortError");
+      return atReturn;
+    },
+  };
+
+  describe.each(Object.entries(takers))("%s", (taker, take) => {
+    describe.each(Object.entries(taken))("%s", (kind, make) => {
+      // Readable.fromWeb() takes every stream through every stop. The others go through it and take no options:
+      // they read every stream to the end, and take a fetch() body through the other stops.
+      const direct = taker === "Readable.fromWeb(stream)";
+      const covered = Object.entries(stops).filter(
+        ([stop]) => direct || (!stop.includes("signal") && (stop.includes("'end'") || kind === "a fetch() body")),
+      );
+      test.each(covered)("is closed %s", async (_stop, run) => {
+        await using source = await make();
+        // Asked for while the stream is readable, so it is the stream that has to settle it.
+        const early = finished(source.stream).catch(error => error);
+        expect(await run(take, source)).toEqual(closed);
+        expect(await early).toBeUndefined();
+        await finished(source.stream);
+      });
+    });
+
+    test("errors a Bun.file() stream whose file does not open", async () => {
+      using dir = tempDir("web-stream-state", {});
+      const stream = Bun.file(join(dir, "missing")).stream();
+      const early = finished(stream).catch(error => error);
+      const error = await finished(take(stream).resume()).catch(error => error);
+      expect(error.code).toBe("ENOENT");
+      expect(state(stream)).toEqual(errored);
+      expect(await early).toBe(error);
+      expect(await finished(stream).catch(error => error)).toBe(error);
+    });
+
+    test("errors a fetch() body whose connection drops", async () => {
+      // Serves a chunked body and drops the connection in the middle of it.
+      const connections: { end(): void }[] = [];
+      using upstream = Bun.listen({
+        hostname: "127.0.0.1",
+        port: 0,
+        socket: {
+          data(socket) {
+            socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nfirst \r\n");
+            connections.push(socket);
+          },
+        },
+      });
+      const stream = (await fetch(`http://127.0.0.1:${upstream.port}/`)).body!;
+      const early = finished(stream).catch(error => error);
+      const consumer = take(stream);
+      expect(String((await once(consumer, "data"))[0])).toBe("first ");
+      for (const connection of connections) connection.end();
+      const error = await finished(consumer).catch(error => error);
+      expect(error.code).toBe("ECONNRESET");
+      expect(state(stream)).toEqual(errored);
+      expect(await early).toBe(error);
+      expect(await finished(stream).catch(error => error)).toBe(error);
+    });
+  });
+
+  // Above, the first chunk of these is the whole stream. Here the source still holds most of it.
+  test.each(["new Blob().stream()", "new Response(bytes).body", "Bun.file().stream()"])(
+    "%s is closed by destroy(error) at the first of many chunks",
+    async kind => {
+      await using source = await taken[kind](new Uint8Array(8 * getDefaultHighWaterMark(false)));
+      const run = stops["by destroy(error) at the first chunk"];
+      expect(await run(takers["Readable.fromWeb(stream)"], source)).toEqual(closed);
+      await finished(source.stream);
+    },
+  );
+
+  // One byte over the highWaterMark: the Readable holds all of it after one read and does not read again,
+  // so the read that took the last chunk is the one that has to end the stream.
+  test.each(["new Blob().stream()", "new Response(bytes).body"])(
+    "%s is closed while a paused Readable holds all of it at its highWaterMark",
+    async kind => {
+      const body = new Uint8Array(getDefaultHighWaterMark(false) + 1);
+      await using source = await taken[kind](body);
+      const consumer = Readable.fromWeb(source.stream);
+      await once(consumer, "readable");
+      expect({ buffered: consumer.readableLength, ...state(source.stream) }).toEqual({
+        buffered: body.length,
+        ...closed,
+      });
+      await finished(source.stream);
+    },
+  );
+
+  // The body and its end reach the source in one piece while a read waits with a buffer for half of it. The rest
+  // stays in the source, and the stream is open as long as it does.
+  test("a fetch() body closes with the read that takes the rest of its last chunk", async () => {
+    const highWaterMark = 1024;
+    const { promise: accepted, resolve: accept } = Promise.withResolvers<{ write(data: Uint8Array): number }>();
+    using upstream = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(socket) {
+          socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${2 * highWaterMark}\r\n\r\n`);
+          accept(socket);
+        },
+      },
+    });
+    const stream = (await fetch(`http://127.0.0.1:${upstream.port}/`)).body!;
+    const consumer = Readable.fromWeb(stream, { highWaterMark });
+    // Starts the read that waits.
+    consumer.read(0);
+    (await accepted).write(new Uint8Array(2 * highWaterMark));
+    await once(consumer, "readable");
+    expect({ buffered: consumer.readableLength, ...state(stream) }).toEqual({
+      buffered: highWaterMark,
+      ...closed,
+      readable: true,
+      inspect: "readable",
+    });
+    // Hands out the first half and takes the second. The Readable is at its highWaterMark again and reads no more.
+    expect(consumer.read()).toHaveLength(highWaterMark);
+    expect({ buffered: consumer.readableLength, ...state(stream) }).toEqual({ buffered: highWaterMark, ...closed });
+    await finished(stream);
+  });
+
+  // The stream stays locked, and no Readable is left to end it. Node leaves such a stream readable for good.
+  test("is closed when Readable.fromWeb() throws after it took the stream", () => {
+    const stream = new Blob(["first last"]).stream();
+    // Passes for a signal until the Readable listens to it.
+    const signal = { aborted: false } as AbortSignal;
+    expect(() => Readable.fromWeb(stream, { signal })).toThrow(TypeError);
+    expect(state(stream)).toEqual(closed);
   });
 });

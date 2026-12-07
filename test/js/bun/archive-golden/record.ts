@@ -5,7 +5,8 @@
 // The results in the repository come from the last Bun that read archives with libarchive (1.4.4).
 // Sparse files have been held to their size since. It passed over the CRC-16 of a gzip header, and the
 // archives that have one were given the right one later. What extract() makes of an entry (permissions, counts,
-// symlinks, what a failure leaves) was recorded again when tarballs got the rules of zip archives.
+// symlinks, what a failure leaves) was recorded again when tarballs got the rules of zip archives. Hard
+// links were recorded when Bun.Archive began to make them, with the cases that have one to a file.
 import { tempDir } from "harness";
 import { join } from "node:path";
 import { loadCases, observeExtract, observeFiles, recordArguments, type Case } from "./observe";

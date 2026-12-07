@@ -196,7 +196,7 @@ const count = await archive.extract("./extracted");
 console.log(`Extracted ${count} entries`);
 ```
 
-`extract()` creates the target directory if it doesn't exist and replaces existing files. It returns the number of files, directories and symlinks that it extracted.
+`extract()` creates the target directory if it doesn't exist and replaces existing files. It returns the number of files, directories, symlinks and hard links that it extracted.
 
 Files, directories and symlinks get the modification times in the archive, the same that `files()` returns as `lastModified`. Those of a tarball are whole seconds. `extract()` does not reject when it cannot set a time, as on some network file systems. To leave everything with the current time, pass `mtime: false`. Build tools such as `make` compare these times, and take a file with an old time to be unchanged:
 
@@ -231,12 +231,15 @@ The rules below are the same for tarballs and zip archives, with or without a gl
 
 - Bun skips a symlink entry whose target leads out of the target directory or has more than 256 names, that has no place where it belongs, or that the file system does not support. If the directory is not writable, or the disk is full or fails, `extract()` rejects. On Windows, Bun skips all symlink entries.
 - With a glob, Bun skips a symlink entry whose target the glob does not select. A pattern that starts with `!` also applies to a symlink entry as if it were a directory, and to the path that existing symlinks lead an entry to.
-- Bun skips hard links, devices and named pipes.
+- A hard link entry in a tarball becomes another name for its file, if an earlier entry of the archive has that path and the same call to `extract()` wrote it as a regular file. From there on it is a file: the rules above for paths and for what is already there apply to it, and `extract()` rejects where it would for a file entry in its place.
+- If the file system cannot make the link (it has no hard links, has no more for this file, or the two paths are on different file systems), the entry becomes a copy of the file, with its own modification time and without the holes of a sparse file.
+- Bun skips every other hard link entry, and leaves what is in its place: one to a file that was already in the target directory, to a file that comes later in the archive, to a directory or a symlink, to a path that a symlink in the target directory leads to, or without the path of a file. With a glob, the glob has to select the file too. Unlike `tar`, `extract()` does not reject for a hard link that it skips.
+- Bun skips devices and named pipes.
 
 **Errors**
 
 - `extract()` rejects when it cannot create or write a file or a directory. The error has the `code` of the system call, or `"EXDEV"` for a symlink that is absolute or leads out of the target directory, and the `path` of the entry relative to the target directory.
-- A damaged tarball gives a `ReadError` without a `code`. `extract()` also rejects when the directories of a tarball, at 4 KiB each, add up to more than 64 MiB and more than 1,032 times its size. For a zip archive, see [Zip Archives](#zip-archives).
+- A damaged tarball gives a `ReadError` without a `code`. `extract()` also rejects when the directories of a tarball, at 4 KiB each, add up to more than 64 MiB and more than 1,032 times its size. The same limit holds for the copies that it makes of hard links, counted on their own. For a zip archive, see [Zip Archives](#zip-archives).
 - What Bun already wrote stays, except for a file that it could not finish.
 
 On Windows, `extract()` does not check the junctions and symlinks that already exist in the target directory.
@@ -278,7 +281,7 @@ const srcCount = await archive.extract("./extracted", {
 
 ### Get All Files
 
-Use `.files()` to get archive contents as a `Map` of `File` objects without extracting to disk. Unlike `extract()`, which processes all entry types, `files()` returns only regular files (no directories):
+Use `.files()` to get archive contents as a `Map` of `File` objects without extracting to disk. Unlike `extract()`, which processes all entry types, `files()` returns only regular files (no directories). A hard link in a tarball is under its own path, with the contents of the earlier file that it is to, if `files()` returns that file. The two share the bytes in memory:
 
 ```ts
 const tarball = await Bun.file("package.tar.gz").bytes();
@@ -357,7 +360,7 @@ for (const [path] of files) {
 await archive.extract("./safe-output", { glob: ["src/**", "lib/**", "!**/.*", "!**/.*/**"] });
 ```
 
-`files()` returns regular files. Pass the same rules to `extract()` as a `glob` to apply them to directories and symlinks too, and pass the `format` that you expect.
+`files()` returns regular files and the hard links to them. Pass the same rules to `extract()` as a `glob` to apply them to directories and symlinks too, and pass the `format` that you expect.
 
 When called with a glob pattern, `files()` returns an empty `Map` if no files match:
 

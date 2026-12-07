@@ -3,7 +3,7 @@
 use bun_core::{ZStr, strings};
 use bun_paths::{MAX_PATH_BYTES, Path, path_buffer_pool};
 
-use crate::{Dir, E, Error, Fd, Maybe, Mode, O, Tag, TimeLike};
+use crate::{Dir, E, Error, Fd, Maybe, Mode, O, Stat, Tag, TimeLike};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Symlinks {
@@ -159,6 +159,26 @@ pub fn symlinkat_where_safe(
 
 pub fn unlinkat(dir: Fd, path: &[u8], symlinks: Symlinks) -> Maybe<()> {
     in_parent(dir, path, symlinks, Tag::unlink, crate::unlinkat)
+}
+
+/// Of `path` itself, also where it is a symlink.
+pub fn lstatat(dir: Fd, path: &[u8], symlinks: Symlinks) -> Maybe<Stat> {
+    in_parent(dir, path, symlinks, Tag::lstat, |parent, name| {
+        crate::lstatat(parent, name)
+    })
+}
+
+/// Makes `path` another name of the file at `target`, which no symlink leads to. Only an `EXDEV` of [`Tag::link`] says that the two are on different file systems.
+pub fn linkat(dir: Fd, target: &[u8], path: &[u8], symlinks: Symlinks) -> Maybe<()> {
+    // No kernel makes `a/l` of `a/l/`.
+    if path.last() == Some(&b'/') {
+        return Err(Error::from_code(E::ENOENT, Tag::open).with_path(path));
+    }
+    in_parent(dir, target, Symlinks::Refuse, Tag::open, |from, target| {
+        in_parent(dir, path, symlinks, Tag::open, |to, name| {
+            crate::linkat(from, target, to, name)
+        })
+    })
 }
 
 /// Of a symlink, and not of what it leads to.

@@ -11373,6 +11373,9 @@ declare module "bun" {
      * On Linux and macOS, nothing is written through a symlink in the target directory that is absolute or leads out of it.
      * The `code` of the error is `"EXDEV"`.
      *
+     * A hard link in a tarball becomes another name for a regular file that the same call extracted before it, or a copy
+     * of that file where the file system cannot make the link. Any other hard link is skipped.
+     *
      * The files of a zip archive are extracted on several threads, and each is checked against its CRC-32.
      * The `code` of an error about the zip archive itself is `"ERR_ZIP_INVALID_ARCHIVE"`, `"ERR_ZIP_UNSUPPORTED_FEATURE"`,
      * `"ERR_ZIP_ENTRY_CORRUPT"`, `"ERR_ZIP_ARCHIVE_TOO_LARGE"`, `"ERR_ZIP_MISSING_PASSWORD"` or
@@ -11382,7 +11385,7 @@ declare module "bun" {
      * @param options - Optional extraction options
      * @param options.glob - Glob pattern(s) to filter entries (positive patterns include, negative patterns starting with `!` exclude)
      * @param options.mtime - Whether to restore modification times (default `true`)
-     * @returns A promise that resolves with the number of entries extracted (files, directories, and symlinks)
+     * @returns A promise that resolves with the number of entries extracted (files, directories, symlinks, and hard links)
      *
      * @example
      * **Extract all entries:**
@@ -11468,7 +11471,8 @@ declare module "bun" {
      * - `lastModified`: The file's modification time from the archive
      * - Standard Blob methods (`text()`, `arrayBuffer()`, `stream()`, etc.)
      *
-     * Only regular files are included; directories and symlinks are not returned.
+     * Only regular files are included; directories and symlinks are not returned. A hard link in a tarball is
+     * included under its own path, with the contents of the earlier file that it is to.
      * File contents are loaded into memory, so for large archives consider using `extract()` instead.
      * The promise rejects once the holes read from the archive's sparse files add up to more than 1,024 times
      * the size of the archive. Up to 64 MiB are always read, and never more than 1 GiB.

@@ -265,7 +265,21 @@ pub fn to_utf16(entry: &Entry, out: &mut Vec<u16>) -> Result<()> {
         out.extend(npm::decode(name).flat_map(str::encode_utf16));
         return Ok(());
     }
-    if entry.path_is_utf8() && !name.is_ascii() {
+    name_to_utf16(name, entry.path_is_utf8(), out)
+}
+
+/// Appends the path that `entry` is a hard link to, the way [`to_utf16`] writes the path of that entry.
+///
+/// One of the two can be a pax record and the other a header field, with the same bytes. `as_the_other`
+/// reads this one the way that it was not given.
+pub fn hard_link_to_utf16(entry: &Entry, as_the_other: bool, out: &mut Vec<u16>) -> Result<()> {
+    let name = entry.hard_link().unwrap_or_default();
+    out.try_reserve(name.len())?;
+    name_to_utf16(name, entry.link_is_utf8() != as_the_other, out)
+}
+
+fn name_to_utf16(name: &[u8], is_utf8: bool, out: &mut Vec<u16>) -> Result<()> {
+    if is_utf8 && !name.is_ascii() {
         if let Some(chars) = compose(name)? {
             for c in chars {
                 let c = char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER);

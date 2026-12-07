@@ -1071,6 +1071,8 @@ export function tree(root: Buffer, relative: Buffer, out: string[]) {
     } else {
       chmodSync(path, 0o600);
       out.push(`file ${shown} nlink=${stat.nlink} size=${stat.size} crc=${crc(readFileSync(path))}`);
+      // Its other names are yet to be looked at.
+      if (stat.nlink > 1) chmodSync(path, stat.mode & 0o7777);
     }
   }
 }

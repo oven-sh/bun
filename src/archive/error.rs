@@ -49,6 +49,9 @@ pub enum Failure {
     TooManySymlinks,
     #[error("The archive has too many directories")]
     TooManyDirectories,
+    /// Where they are made as copies, which take room that nothing in the archive has compressed.
+    #[error("The archive has too many hard links")]
+    TooManyHardLinks,
     #[error(transparent)]
     Alloc(#[from] bun_alloc::AllocError),
 }

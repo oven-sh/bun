@@ -1,14 +1,14 @@
 use std::hash::RandomState;
 
-use bun_collections::hashbrown::HashMap;
+use bun_collections::hashbrown::{HashMap, HashSet};
 use bun_collections::index_sort::try_sort_slice_unstable_by as sort_by;
 use bun_paths::{OSPath, OSPathChar, Path, SEP};
-use bun_sys::{E, FileKind, Mode, S, Stat, Tag};
+use bun_sys::{E, Mode, S, Stat, Tag};
 use bun_tar::{Dialect, MemoryDecoder};
 
 use super::{
-    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, destination_of, identity, is_excluded,
-    most_contents_of, path_for, selects, with_path,
+    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, LinkTargets, Linked, Role,
+    destination_of, identity, is_excluded, most_contents_of, path_for, role, selects, with_path,
 };
 use crate::input::Result;
 use crate::{Failure, ReadDataError, WriteStrategy, display_path, open_memory, read_data_into};
@@ -140,14 +140,14 @@ impl Detours {
         &mut self,
         disk: &Destination,
         path: &OSPath,
-        kind: FileKind,
+        role: Role,
         filter: Option<Filter<'_>>,
     ) -> Result<bool> {
         if self.has_followed && filter.is_none() {
             return Ok(false);
         }
-        let folder = match kind {
-            FileKind::Directory => path,
+        let folder = match role {
+            Role::Directory => path,
             _ => path.dirname().unwrap_or_default(),
         };
         if folder != &**self.last_folder {
@@ -159,9 +159,13 @@ impl Detours {
             (None, _) | (_, None) => Ok(false),
             (Some(filter), Some(Ok(real))) => {
                 let real = Path::join(&[real, &Path::from(&path[folder.len()..])]);
-                Ok(is_excluded(filter, &real, kind == FileKind::File))
+                Ok(is_excluded(
+                    filter,
+                    &real,
+                    matches!(role, Role::File | Role::HardLink),
+                ))
             }
-            (_, Some(Err(_))) if kind == FileKind::SymLink => Ok(true),
+            (_, Some(Err(_))) if role == Role::SymLink => Ok(true),
             (_, Some(Err(err))) => Err(Failure::Write(with_path(err, path))),
         }
     }
@@ -179,7 +183,87 @@ fn write(
     })
 }
 
-/// Returns how many files, directories and symlinks there are now.
+/// The files that were written where there were others, which a hard link and a symlink have to tell them from.
+enum Written {
+    Listed(Vec<Identity>),
+    /// From the first hard link on, which looks one up while there are more to come.
+    Indexed(HashSet<Identity, RandomState>),
+}
+
+impl Written {
+    fn add(&mut self, stat: &Stat) -> Result<()> {
+        let Some(file) = identity(stat) else {
+            return Ok(());
+        };
+        match self {
+            Self::Listed(list) => {
+                list.try_reserve(1)?;
+                list.push(file);
+            }
+            Self::Indexed(set) => {
+                set.try_reserve(1).map_err(|_| bun_alloc::AllocError)?;
+                set.insert(file);
+            }
+        }
+        Ok(())
+    }
+
+    fn index(&mut self) -> Result<()> {
+        if let Self::Listed(list) = self {
+            let mut set = HashSet::default();
+            (set.try_reserve(list.len())).map_err(|_| bun_alloc::AllocError)?;
+            set.extend(list.drain(..));
+            *self = Self::Indexed(set);
+        }
+        Ok(())
+    }
+
+    /// Once there are no more to come.
+    fn close(&mut self) -> Result<()> {
+        match self {
+            Self::Listed(list) => Ok(sort_by(list, Ord::cmp)?),
+            Self::Indexed(_) => Ok(()),
+        }
+    }
+
+    /// After [`index`](Self::index) or [`close`](Self::close).
+    fn has(&self, file: &Identity) -> bool {
+        match self {
+            Self::Listed(sorted) => sorted.binary_search(file).is_ok(),
+            Self::Indexed(set) => set.contains(file),
+        }
+    }
+}
+
+/// Where the first `count` entries have put a file, for the first hard link, which has to be to one of them.
+/// Whether the file of each is still what is there is for the disk to say.
+#[optimize(size)]
+fn files_of_first(
+    count: usize,
+    data: &[u8],
+    filter: Option<Filter<'_>>,
+) -> Result<LinkTargets<()>> {
+    let mut files = LinkTargets::new(data.len());
+    let mut reader = open_memory(data, Dialect::General)?;
+    for _ in 0..count {
+        let Some(entry) = reader.next_entry()? else {
+            break;
+        };
+        if role(entry) != Role::File {
+            continue;
+        }
+        let Some(destination) = destination_of(&display_path(entry)?, false)? else {
+            continue;
+        };
+        let is_selected = filter.is_none_or(|filter| selects(filter, &destination));
+        if is_selected && path_for(&destination).is_ok() {
+            files.add(&destination, ())?;
+        }
+    }
+    Ok(files)
+}
+
+/// Returns how many files, directories, symlinks and hard links there are now.
 #[optimize(size)]
 pub fn tarball(
     data: &[u8],
@@ -191,15 +275,19 @@ pub fn tarball(
     let disk = Destination::make(root).map_err(Failure::Write)?;
     let was_empty = cfg!(windows) || disk.is_empty();
     let (mut directories, mut detours) = (Directories::new(data.len()), Detours::default());
-    let (mut symlinks, mut extracted) = (DeferredSymlinks::default(), Vec::new());
+    let (mut symlinks, mut extracted) = (DeferredSymlinks::default(), Written::Listed(Vec::new()));
     let (mut strategy, mut count) = (WriteStrategy::default(), 0u32);
+    // By name, the files that a hard link can be to, and how many entries there were before it.
+    let (mut linkable, mut passed): (Option<LinkTargets<()>>, usize) = (None, 0);
+    let mut copies_left = most_contents_of(data.len() as u64);
 
     while let Some(entry) = reader.next_entry()? {
-        let kind = entry.kind();
-        let is_directory = kind == FileKind::Directory;
-        if !is_directory && kind != FileKind::File && kind != FileKind::SymLink {
+        passed += 1;
+        let role = role(entry);
+        if role == Role::Skipped {
             continue;
         }
+        let is_directory = role == Role::Directory;
         let name = display_path(entry)?;
         let Some(destination) = destination_of(&name, is_directory)? else {
             continue;
@@ -211,19 +299,48 @@ pub fn tarball(
         };
         let modified = restores_times.then(|| entry.mtime().saturating_mul(1000));
         let is_selected = filter.is_none_or(|filter| selects(filter, &destination));
+        // Only a file that this has written counts as written by this.
+        let is_ours = |extracted: &Written, stat: &Stat| {
+            was_empty || identity(stat).is_some_and(|it| extracted.has(&it))
+        };
+        // A hard link that is not made is no reason to fail, so whether it is one to make comes before all else about it.
+        let link = match role {
+            Role::HardLink if !is_selected => continue,
+            Role::HardLink => {
+                let files = match &mut linkable {
+                    Some(files) => files,
+                    None => linkable.insert(files_of_first(passed - 1, data, filter)?),
+                };
+                let Some((target, ())) = files.target_of(entry, &destination)? else {
+                    continue;
+                };
+                let Ok(target) = path_for(&target) else {
+                    continue;
+                };
+                if !was_empty {
+                    extracted.index()?;
+                }
+                let found = disk.file_to_link(&target, &|stat| is_ours(&extracted, stat));
+                match found.map_err(Failure::Write)? {
+                    Some(found) => Some((target, found)),
+                    None => continue,
+                }
+            }
+            _ => None,
+        };
         let path = match path_for(&destination) {
             Ok(path) => path,
             Err(_) if !is_selected => continue,
             Err(err) => return Err(Failure::Write(err)),
         };
-        if !is_selected || (!was_empty && detours.lead_astray(&disk, &path, kind, filter)?) {
+        if !is_selected || (!was_empty && detours.lead_astray(&disk, &path, role, filter)?) {
             if is_directory {
                 directories.pass_over(&disk, &path, perm)?;
             }
             continue;
         }
 
-        if kind == FileKind::SymLink {
+        if role == Role::SymLink {
             let target = entry.symlink().unwrap_or_default();
             if symlinks.add(&path, target, modified, filter)? {
                 directories.make_folder_of(&disk, &path)?;
@@ -236,29 +353,43 @@ pub fn tarball(
             return Err(Failure::Write(with_path(&err, &path)));
         }
         directories.make_folder_of(&disk, &path)?;
-        count += 1;
         if is_directory {
+            count += 1;
             directories.make(&disk, &path, perm, modified)?;
             continue;
         }
-        let file = (disk.create_file(&path, Some(perm))).map_err(Failure::Write)?;
-        // A hard link can state the size of its file.
-        let written = match entry.size() {
-            1.. => write(&mut reader, file, &path, &mut strategy),
-            _ => Ok(file),
+        let file = if let Some((target, found)) = link {
+            let is_ours = |stat: &Stat| is_ours(&extracted, stat);
+            match disk.link_file(&target, found, &path, &is_ours, &mut copies_left)? {
+                Linked::Name => None,
+                Linked::Copy(file) => Some(file),
+                Linked::Gone => continue,
+            }
+        } else {
+            let file = (disk.create_file(&path, Some(perm))).map_err(Failure::Write)?;
+            let written = match entry.size() {
+                1.. => write(&mut reader, file, &path, &mut strategy),
+                _ => Ok(file),
+            };
+            Some(written.inspect_err(|_| _ = disk.remove_file(&path))?)
         };
-        let file = written.inspect_err(|_| _ = disk.remove_file(&path))?;
-        disk.set_modified(file.fd(), modified);
-        if !was_empty && let Ok(stat) = bun_sys::fstat(file.fd()) {
-            extracted.try_reserve(1)?;
-            extracted.extend(identity(&stat));
+        count += 1;
+        // A hard link has the time of its file.
+        if let Some(file) = file {
+            disk.set_modified(file.fd(), modified);
+            if !was_empty && let Ok(stat) = bun_sys::fstat(file.fd()) {
+                extracted.add(&stat)?;
+            }
+        }
+        if let Some(files) = &mut linkable {
+            files.add(&destination, ())?;
         }
     }
 
-    sort_by(&mut extracted, Ord::cmp)?;
+    extracted.close()?;
     let is_kept = |stat: &Stat| match S::ISLNK(stat.st_mode as _) {
         true => detours.has_followed,
-        false => was_empty || identity(stat).is_none_or(|it| extracted.binary_search(&it).is_ok()),
+        false => was_empty || identity(stat).is_none_or(|it| extracted.has(&it)),
     };
     count += (symlinks.create(&disk, &is_kept, filter)).map_err(Failure::Write)?;
     let mut path = OSPath::new();

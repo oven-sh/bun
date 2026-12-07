@@ -321,7 +321,108 @@ impl Destination {
         }
         (created.map(File::from_fd)).map_err(|err| with_path(&err, path))
     }
+
+    /// Makes `path` another name of what [`file_to_link`](Self::file_to_link) found at `target`, or a copy of it where there can be none.
+    #[optimize(size)]
+    pub(crate) fn link_file(
+        &self,
+        target: &OSPath,
+        mut found: Found,
+        path: &OSPath,
+        is_ours: IsOurs<'_>,
+        copies_left: &mut u64,
+    ) -> Result<Linked, Failure> {
+        /// Others can be extracting to the same place.
+        const ATTEMPTS: usize = 16;
+        let mut linked = self.link(target, path);
+        for attempt in 1..ATTEMPTS {
+            let prepared = match linked.as_ref().map_err(bun_sys::Error::get_errno) {
+                // Removing what is in the way would remove the file.
+                Err(E::EEXIST) if self.is_at(&found, target, path) => return Ok(Linked::Name),
+                Err(E::EEXIST) => self.make_way(path),
+                Err(E::ENOENT) if attempt == 1 => self.make_parents(path, &mut |_| {}),
+                Err(E::ENOENT) => match self.file_to_link(target, is_ours) {
+                    Ok(Some(again)) => {
+                        found = again;
+                        Ok(())
+                    }
+                    Ok(None) => return Ok(Linked::Gone),
+                    Err(err) => return Err(Failure::Write(err)),
+                },
+                _ => break,
+            };
+            prepared.map_err(|err| Failure::Write(with_path(&err, path)))?;
+            linked = self.link(target, path);
+        }
+        match linked {
+            Ok(()) => Ok(Linked::Name),
+            Err(err) if can_be_copy(&err) => self.copy_file(target, &found, path, copies_left),
+            Err(err) => Err(Failure::Write(with_path(&err, path))),
+        }
+    }
+
+    /// Whether the file `found` at `target` is what is at `path`. Where files have no numbers, a name that differs only in case is the same file.
+    fn is_at(&self, found: &Found, target: &OSPath, path: &OSPath) -> bool {
+        match identity(&found.stat) {
+            Some(file) => (bun_sys::lstatat(&self.0, &Path::from(path)).ok())
+                .is_some_and(|there| identity(&there) == Some(file)),
+            None => folded(&Path::from(target)).as_bytes() == folded(&Path::from(path)).as_bytes(),
+        }
+    }
+
+    /// `copies_left` is in bytes: the archive has not compressed what these take. Holes are not kept.
+    fn copy_to(
+        &self,
+        source: &File,
+        len: u64,
+        path: &OSPath,
+        perm: Option<Mode>,
+        copies_left: &mut u64,
+    ) -> Result<Linked, Failure> {
+        *copies_left = (copies_left.checked_sub(len)).ok_or(Failure::TooManyHardLinks)?;
+        let file = self.create_file(path, perm).map_err(Failure::Write)?;
+        match bun_sys::copy_file(source.fd(), file.fd()) {
+            Ok(()) => Ok(Linked::Copy(file)),
+            Err(err) => {
+                let _ = self.remove_file(path);
+                Err(Failure::Write(with_path(&err, path)))
+            }
+        }
+    }
 }
+
+/// What a hard link has become.
+pub(crate) enum Linked {
+    /// Another name of the file.
+    Name,
+    /// A file of its own with the same bytes.
+    Copy(File),
+    /// Nothing: somebody else has taken the file away.
+    Gone,
+}
+
+/// A regular file that a hard link can be to.
+pub(crate) struct Found {
+    stat: Stat,
+    /// To copy from, whatever becomes of its name.
+    #[cfg(windows)]
+    file: File,
+}
+
+/// Whether a copy can stand in for a hard link that failed this way: the file system has none, or no more for this file, or the two are on different ones.
+fn can_be_copy(err: &bun_sys::Error) -> bool {
+    // On Windows the link goes by full paths, which have more ways to fail than what is open.
+    cfg!(windows)
+        // `beneath` has another use for `EXDEV`.
+        || (err.syscall == Tag::link
+            && (matches!(
+                err.get_errno(),
+                E::EXDEV | E::EACCES | E::EPERM | E::ENOTSUP | E::ENOSYS | E::EMLINK
+            ) || err.get_errno() == E::EOPNOTSUPP))
+}
+
+/// Whether a file is one that this extraction has written.
+pub(crate) type IsOurs<'a> = &'a dyn Fn(&Stat) -> bool;
 
 /// Is told of each directory that was not there.
 type Made<'a> = &'a mut dyn FnMut(&[OSPathChar]);
@@ -436,6 +537,52 @@ impl Destination {
         beneath::unlinkat(self.0.fd(), path, Symlinks::FollowInside)
     }
 
+    /// Of a regular file that no symlink leads to, and only if it `is_ours`: a hard link to anything else would give a name to what the archive did not bring.
+    #[optimize(size)]
+    pub(crate) fn file_to_link(
+        &self,
+        target: &OSPath,
+        is_ours: IsOurs<'_>,
+    ) -> bun_sys::Result<Option<Found>> {
+        match beneath::lstatat(self.0.fd(), target, Symlinks::Refuse) {
+            Ok(stat) if S::ISREG(stat.st_mode as _) && is_ours(&stat) => Ok(Some(Found { stat })),
+            Ok(_) => Ok(None),
+            Err(err) => match err.get_errno() {
+                E::ENOSPC | E::EDQUOT | E::EIO | E::ENOMEM | E::EMFILE | E::ENFILE => {
+                    Err(with_path(&err, target))
+                }
+                _ => Ok(None),
+            },
+        }
+    }
+
+    fn link(&self, target: &OSPath, path: &OSPath) -> bun_sys::Result<()> {
+        beneath::linkat(self.0.fd(), target, path, Symlinks::FollowInside)
+    }
+
+    #[optimize(size)]
+    fn copy_file(
+        &self,
+        target: &OSPath,
+        found: &Found,
+        path: &OSPath,
+        copies_left: &mut u64,
+    ) -> Result<Linked, Failure> {
+        // A pipe that has taken the place of the file does not keep this waiting.
+        let flags = O::RDONLY | O::NONBLOCK;
+        let opened = beneath::openat(self.0.fd(), target, flags, 0, Symlinks::Refuse)
+            .map(File::from_fd)
+            .and_then(|source| Ok((bun_sys::fstat(source.fd())?, source)));
+        let (stat, source) = match opened {
+            Ok((stat, source)) if identity(&stat) == identity(&found.stat) => (stat, source),
+            Ok(_) => return Ok(Linked::Gone),
+            Err(err) if err.get_errno() == E::ENOENT => return Ok(Linked::Gone),
+            Err(err) => return Err(Failure::Write(with_path(&err, target))),
+        };
+        let perm = stat.st_mode as Mode & 0o777;
+        self.copy_to(&source, stat.st_size as u64, path, Some(perm), copies_left)
+    }
+
     /// With the directory that `path` is in, its path without symlinks, and a name that is not taken there.
     #[optimize(size)]
     fn beside(
@@ -516,6 +663,44 @@ impl Destination {
 
     pub(crate) fn remove_file(&self, path: &OSPath) -> bun_sys::Result<()> {
         bun_sys::unlinkat(self.0.fd(), &Path::from(path))
+    }
+
+    /// The caller knows by its name that the file is one that this extraction has written.
+    pub(crate) fn file_to_link(
+        &self,
+        target: &OSPath,
+        _: IsOurs<'_>,
+    ) -> bun_sys::Result<Option<Found>> {
+        let opened = bun_sys::openat_windows(self.0.fd(), target, O::RDONLY | O::NOFOLLOW, 0);
+        let found = (opened.map(File::from_fd).ok())
+            .and_then(|file| Some((bun_sys::fstat(file.fd()).ok()?, file)));
+        Ok(found
+            .filter(|(stat, _)| S::ISREG(stat.st_mode as _))
+            .map(|(stat, file)| Found { stat, file }))
+    }
+
+    /// `CreateHardLinkW` takes no directory to start from.
+    fn link(&self, target: &OSPath, path: &OSPath) -> bun_sys::Result<()> {
+        let mut buffer = bun_paths::w_path_buffer_pool::get();
+        let root = bun_sys::get_fd_path_w(self.0.fd(), &mut buffer.0[..])?;
+        let in_root = |path: &OSPath| {
+            let mut full = OSPath::from(&*root);
+            full.push(&**path);
+            full.make_long_path();
+            full
+        };
+        bun_sys::link_w(&in_root(target), &in_root(path))
+    }
+
+    fn copy_file(
+        &self,
+        _: &OSPath,
+        found: &Found,
+        path: &OSPath,
+        copies_left: &mut u64,
+    ) -> Result<Linked, Failure> {
+        let len = found.stat.st_size as u64;
+        self.copy_to(&found.file, len, path, None, copies_left)
     }
 }
 

@@ -72,6 +72,7 @@ impl<'s> Checker<'_, 's> {
 
         self.order_dependent.clear();
         self.unions_awaited.clear();
+        self.nodes_deferred_in_earlier_files.clear();
         self.has_uncommitted_measurement_cycle = false;
         self.variances_awaiting_commit.get_mut().clear();
         self.fixed_length_asked_last = None;
@@ -118,6 +119,11 @@ impl<'s> Checker<'_, 's> {
             .flat_map(|&tag| index.of(tag).iter().copied())
             .filter(|&e| (self.p.deferred_nodes.get(&self.task, &(file, e))).is_some())
             .collect();
+        for e in self.nodes_of_later_visits_found_earlier(file) {
+            if !earlier.contains(&e) {
+                earlier.push(e);
+            }
+        }
         earlier.shared_sort_unstable_by_key(|&e| hir[e].pos);
         for e in earlier {
             self.check_node_deferred(file, e);
@@ -326,9 +332,22 @@ impl<'s> Checker<'_, 's> {
     /// their file's `checkSourceFile` come first. `Program::deferred_nodes` stores them until then.
     pub(super) fn check_node_deferred(&mut self, file: FileId, e: ExprId) {
         if self.task.file != Some(file) {
-            (self.p.deferred_nodes).insert(&self.task, (file, e), (), Stored::new());
+            self.check_node_of_another_file_deferred(file, e);
         } else if !self.is_type_checked && self.is_deferred_node.insert(e) {
             self.deferred_nodes.push_back(e);
+        }
+    }
+
+    /// In tsc, the check of a later file gets there after the check of `file`. The order of the deferred nodes decides where
+    /// a cycle is entered.
+    #[inline(never)]
+    fn check_node_of_another_file_deferred(&mut self, file: FileId, e: ExprId) {
+        let files = self.files();
+        let rank = files.rank_of_file(file);
+        if (self.task.file).is_none_or(|visited| files.rank_of_file(visited) < rank) {
+            (self.p.deferred_nodes).insert(&self.task, (file, e), (), Stored::new());
+        } else if !self.is_checked_for_good(file) {
+            self.nodes_deferred_in_earlier_files.push((file, e));
         }
     }
 

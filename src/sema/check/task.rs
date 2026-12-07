@@ -496,6 +496,9 @@ impl<'s> Task<'s> {
             self.keep_results_of_cycle(from);
         } else {
             self.discard_until_recheck();
+            if let Some(view) = self.view() {
+                view.hide_commits_of_later_files_under_pinned();
+            }
         }
     }
 

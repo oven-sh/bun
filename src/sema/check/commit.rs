@@ -100,6 +100,7 @@
 
 use super::task::{Task, tables_of, tables_written_immediately};
 use super::{Checker, Program, Query, Spare};
+use crate::hir::ExprId;
 use crate::local::{Log, node_word};
 use crate::program::{FileId, Files, Sym};
 use crate::session::Arena;
@@ -168,6 +169,11 @@ struct Numbers {
     /// Indexed by commit number: the highest `Files::rank_of_file` among the files the commit's task was checking. [0]
     /// is unused. `Commits` frees it, because arena contents are never dropped.
     ranks: Guarded<Vec<u32>>,
+    /// Indexed by commit number: the last commit that the visit of the commit's task sees in the file it visits.
+    began: Guarded<Vec<u32>>,
+    /// The files under which a visit that a cycle got discarded has hidden the commits of later files: the last commit at that
+    /// time. See `View::hide_commits_of_later_files_under_pinned`.
+    hidden_since: Guarded<FxHashMap<u32, u32>>,
 }
 
 /// A commit by a task that `Task::close_cycle` trusted.
@@ -256,6 +262,8 @@ impl KeyFilter {
 impl Drop for Commits<'_> {
     fn drop(&mut self) {
         *self.numbers.ranks.lock() = Vec::new();
+        *self.numbers.began.lock() = Vec::new();
+        *self.numbers.hidden_since.lock() = FxHashMap::default();
     }
 }
 
@@ -268,6 +276,8 @@ impl<'s> Commits<'s> {
                 stored: AtomicU32::new(0),
                 with_a_cycle: AtomicU32::new(0),
                 ranks: Guarded::new(vec![0]),
+                began: Guarded::new(vec![0]),
+                hidden_since: Guarded::new(FxHashMap::default()),
             }),
             claims: Claims {
                 table: Guarded::default(),
@@ -325,6 +335,8 @@ impl<'s> Commits<'s> {
         *self.claims.table.get_mut() = FxHashMap::default();
         *self.cycle_commits.get_mut() = Vec::new();
         *self.numbers.ranks.lock() = Vec::new();
+        *self.numbers.began.lock() = Vec::new();
+        *self.numbers.hidden_since.lock() = FxHashMap::default();
     }
 
     /// `ranks` is `Files::rank_of_file`, indexed by file. Without this call, no task hides anything. See `View::hides`.
@@ -349,6 +361,7 @@ impl<'s> Commits<'s> {
             ranks_of_files: self.ranks_of_files,
             with_errors: self.with_errors,
             rank: Cell::new(0),
+            began: Cell::new(0),
             file_snapshots: vec![Cell::new(0); files].into_boxed_slice(),
             touched: RefCell::default(),
             pinned: Cell::new(NO_FILE),
@@ -459,6 +472,8 @@ pub(crate) struct View<'s> {
     with_errors: &'s [AtomicU32],
     /// `ranks_of_files[pinned]`
     rank: Cell<u32>,
+    /// The last commit the task sees in `pinned`.
+    began: Cell<u32>,
     /// Indexed by file: one more than the number of the last commit the task sees there, or 0 if the task hasn't looked
     /// at the file since `forget`.
     file_snapshots: Box<[Cell<u32>]>,
@@ -554,6 +569,7 @@ impl View<'_> {
         self.rank
             .set(self.ranks_of_files.get(file.idx()).copied().unwrap_or(0));
         self.compared_with_pinned.set(snapshot);
+        self.began.set(snapshot);
     }
 
     /// True if the task ignores what `commit` stored under `file`.
@@ -601,6 +617,18 @@ impl View<'_> {
         let ranks = self.numbers.ranks.lock();
         let seen = ranks.iter().take(self.snapshot_of(file) as usize + 1);
         !self.has_hidden_since_pinned.get() && seen.max() > Some(&self.rank.get())
+    }
+
+    /// Call where a cycle has got the visit discarded. Where the recheck enters the cycle depends on what the checks of
+    /// earlier files have evaluated. From now on, tasks hide what the tasks of later files stored there, see `hides`.
+    pub(super) fn hide_commits_of_later_files_under_pinned(&self) {
+        let pinned = self.pinned.get();
+        if let Some(word) = self.with_errors.get(pinned as usize / 32) {
+            word.fetch_or(1 << (pinned % 32), Ordering::Relaxed);
+        }
+        let newest = self.numbers.stored.load(Ordering::Acquire);
+        let mut hidden = self.numbers.hidden_since.lock();
+        hidden.entry(pinned).or_insert(newest);
     }
 
     /// See `Task::overlaps_a_cycle_commit`.
@@ -916,6 +944,43 @@ impl<'s> Checker<'_, 's> {
     pub(super) fn keep_until_checked(&self) {
         self.task.commit_only_between_files();
         self.discard_task_unless_first();
+    }
+
+    /// True if `file`'s check has ended and isn't discarded.
+    #[inline]
+    pub(super) fn is_checked_for_good(&self, file: FileId) -> bool {
+        let word = self.p.commits.checked.get(file.idx() / 32);
+        word.is_some_and(|word| word.load(Ordering::Acquire) >> (file.0 % 32) & 1 != 0)
+    }
+
+    /// The nodes of `file` that only the checks of later files have deferred, and that the check of an earlier file would have,
+    /// if it hadn't found what those stored. That check is of a file in the import cycle of `file`, ended after the later one
+    /// had committed, and began before such entries were hidden.
+    #[inline(never)]
+    pub(super) fn nodes_of_later_visits_found_earlier(&self, file: FileId) -> Vec<ExprId> {
+        let noted = self.p.nodes_deferred_by_later_files.lock();
+        let (Some(noted), Some(view)) = (noted.get(&file), self.task.view()) else {
+            return Vec::new();
+        };
+        let files = self.files();
+        let component = files.components.of_file.get(file.idx());
+        let component = component.and_then(|&at| files.components.all.get(at as usize));
+        let rank = files.rank_of_file(file);
+        let is_closed = files.module(file).is_closed;
+        let near = component.map_or(&[][..], |component| component.files);
+        let is_near = |other: u32| near.iter().any(|&it| files.rank_of_file(it) == other);
+        let may_reach = |other: u32| other < rank && (!is_closed || is_near(other));
+        let numbers = view.numbers;
+        let hidden_since = numbers.hidden_since.lock().get(&file.0).copied();
+        let (ranks, began) = (numbers.ranks.lock(), numbers.began.lock());
+        let seen = ranks.len().min(view.snapshot_of(file) as usize + 1);
+        let is_found = |commit: u32| {
+            (commit as usize + 1..seen).any(|at| {
+                may_reach(ranks[at]) && hidden_since.is_none_or(|hidden| began[at] <= hidden)
+            })
+        };
+        let found = noted.iter().filter(|&&(_, commit)| is_found(commit));
+        found.map(|it| it.0).collect()
     }
 
     /// True if no task can report another error in a type of `file`, which only `file` and the files that import it can
@@ -1358,7 +1423,15 @@ impl<'s> Checker<'_, 's> {
             let mut referenced = p.imports_referenced_before.lock();
             referenced.extend(self.imports_referenced_in_later_files.drain());
         }
+        if !self.nodes_deferred_in_earlier_files.is_empty() {
+            let mut noted = p.nodes_deferred_by_later_files.lock();
+            for (file, e) in self.nodes_deferred_in_earlier_files.drain(..) {
+                noted.entry(file).or_default().push((e, number));
+            }
+        }
         p.commits.numbers.ranks.lock().push(rank);
+        let began = self.task.view().map_or(0, |view| view.began.get());
+        p.commits.numbers.began.lock().push(began);
         p.commits
             .announce_cycles(ring, number, || p.register_notes(&self.task));
         let task = &self.task;

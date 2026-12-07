@@ -299,6 +299,9 @@ pub struct Program<'s> {
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
     /// such file. See `Checker::was_union_awaited`.
     unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
+    /// The nodes that the checks of later files than theirs have deferred, with the commit's number. See
+    /// `Checker::nodes_of_later_visits_found_earlier`.
+    nodes_deferred_by_later_files: Guarded<FxHashMap<FileId, Vec<(ExprId, u32)>>>,
     /// The imports that the check of an earlier file than theirs marked as referenced when it printed a type
     /// (`Checker::imports_referenced_in_later_files`). `finish_file` retracts what the check of their file reported.
     imports_referenced_before: Guarded<crate::util::FxHashSet<Sym>>,
@@ -722,6 +725,7 @@ impl<'s> Program<'s> {
                 .for_files(files.ranks(), session.arena()),
             properties_referenced_before: Default::default(),
             imports_referenced_before: Default::default(),
+            nodes_deferred_by_later_files: Default::default(),
             errors_met_by_earlier_files: Default::default(),
             unions_awaited: Default::default(),
             auto_array_type,
@@ -839,6 +843,7 @@ impl<'s> Program<'s> {
         *self.imports_referenced_before.get_mut() = Default::default();
         *self.errors_met_by_earlier_files.get_mut() = FxHashMap::default();
         *self.unions_awaited.get_mut() = FxHashMap::default();
+        *self.nodes_deferred_by_later_files.get_mut() = FxHashMap::default();
         *self.late_bound_tables.get_mut() = Vec::new();
         *self.global_errors.get_mut() = Default::default();
         self.exporting_modules = Default::default();
@@ -1254,6 +1259,7 @@ impl<'s> Program<'s> {
             exports_checked_in_messages: Default::default(),
             withheld_until_the_file_ends: Vec::new(),
             files_with_errors: Default::default(),
+            nodes_deferred_in_earlier_files: Vec::new(),
             errors_met_in_later_files: Default::default(),
             unions_awaited: Default::default(),
             unions_with_lost_members: 0,
@@ -2289,6 +2295,8 @@ pub struct Checker<'p, 's> {
     exports_checked_in_messages: FxHashMap<ExprId, bool>,
     /// The files in which this task has found an error since its last commit. See `View::hides`.
     files_with_errors: crate::util::FxHashSet<FileId>,
+    /// What the task adds to `Program::nodes_deferred_by_later_files` when it commits.
+    nodes_deferred_in_earlier_files: Vec<(FileId, ExprId)>,
     /// What the task adds to `Program::errors_met_by_earlier_files` when it commits.
     errors_met_in_later_files: FxHashMap<(FileId, u32), (u32, bool)>,
     /// What the task adds to `Program::unions_awaited` when it commits.

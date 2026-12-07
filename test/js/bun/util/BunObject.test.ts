@@ -110,7 +110,8 @@ test.concurrent("a lazy property builder that throws is not recorded as a missin
   // stops throwing once any of them has loaded it. Each site reads its own property from Bun (the
   // first of its keys) because the cache is per property name. A by_val site gets its key as an
   // argument and sees two keys. A key that is a constant is compiled as a by_id access, and the
-  // optimizing JIT does the same for a site that has seen one key.
+  // optimizing JIT does the same for a site that has seen one key. The validator is on so that a
+  // debug build also aborts if one of these paths leaves the builder's exception unchecked.
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
@@ -139,7 +140,7 @@ test.concurrent("a lazy property builder that throws is not recorded as a missin
        results.afterwards = typeof Bun.sql;
        console.log(JSON.stringify(results));`,
     ],
-    env: bunEnv,
+    env: { ...bunEnv, BUN_JSC_validateExceptionChecks: "1" },
     stdout: "pipe",
     stderr: "pipe",
   });

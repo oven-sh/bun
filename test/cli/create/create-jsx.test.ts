@@ -4,6 +4,7 @@ import { readFileSync, statSync } from "fs";
 import { cp, readdir } from "fs/promises";
 import { bunEnv, bunExe, isCI, isWindows, normalizeBunSnapshot, tempDir, tempDirWithFiles } from "harness";
 import path from "path";
+import { npmAtOneMoment } from "../../_util/npm-at-one-moment";
 
 async function getServerUrl(process: Subprocess<any, "pipe", any>, all = { text: "" }) {
   // Read the port number from stdout
@@ -108,6 +109,7 @@ for (const development of [true, false]) {
     const normalizeHTML = normalizeHTMLFn(development);
     const env = {
       ...bunEnv,
+      ...npmAtOneMoment(),
       BUN_PORT: "0",
       NODE_ENV: development ? undefined : "production",
     };

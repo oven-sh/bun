@@ -1,5 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { npmAtOneMoment } from "../../_util/npm-at-one-moment";
 
 // These tests install npm packages, so they need a longer timeout
 setDefaultTimeout(30_000);
@@ -70,7 +71,7 @@ fetch('http://localhost:${server.port}', {
   const installProc = Bun.spawn({
     cmd: [bunExe(), "install"],
     cwd: String(dir),
-    env: bunEnv,
+    env: { ...bunEnv, ...npmAtOneMoment() },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -153,7 +154,7 @@ fetch('http://localhost:${server.port}', {
   const installProc = Bun.spawn({
     cmd: [bunExe(), "install"],
     cwd: String(dir),
-    env: bunEnv,
+    env: { ...bunEnv, ...npmAtOneMoment() },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -256,7 +257,7 @@ fetch('http://localhost:${server.port}', {
   const installProc = Bun.spawn({
     cmd: [bunExe(), "install"],
     cwd: String(dir),
-    env: bunEnv,
+    env: { ...bunEnv, ...npmAtOneMoment() },
     stdout: "pipe",
     stderr: "pipe",
   });

@@ -882,13 +882,6 @@ impl<'p, 's> Checker<'p, 's> {
         let is_frame_cacheable = self.leave(Query::TypeArguments(ty)).is_ok();
         if self.left_a_cycle {
             // `popTypeResolution` fails.
-            let errors = self.list_of(std::iter::repeat_n(TypeId::ERROR, declared.len()));
-            let stored = (self.end_scope_as(scope, false)).unwrap_or_else(|_| self.cycle_result());
-            let resolved: &'p [TypeId] = (self
-                .p
-                .resolved_type_arguments
-                .insert_ref(&self.task, ty, errors, stored))
-            .1;
             let at = (
                 file,
                 self.hir(file)[node].pos,
@@ -899,7 +892,12 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => self.new_diagnostic(at, 4110, &[]),
             };
             self.add_diagnostic_of(Some(Query::TypeArguments(ty)), err);
-            return resolved;
+            let errors = self.list_of(std::iter::repeat_n(TypeId::ERROR, declared.len()));
+            let stored = (self.end_scope_as(scope, false)).unwrap_or_else(|_| self.cycle_result());
+            let resolved_type_arguments = &self.p.resolved_type_arguments;
+            return resolved_type_arguments
+                .insert_ref(&self.task, ty, errors, stored)
+                .1;
         }
         // `c.instantiateTypes(typeArguments, d.mapper)`. It may request the type arguments of `ty`
         // again, which is not a cycle. tsgo recurses until `instantiationDepth == 100`, every level

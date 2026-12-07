@@ -8193,6 +8193,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/circular-type-arguments-found-by-later-files.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/comparisons-in-printed-defaults.test.ts": {
     "default": 400,
     "asan": 2000

@@ -12,7 +12,7 @@ const transferToNativeReadable: (stream: ReadableStream) => NativePtr | undefine
   1,
 );
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
-const { errorOrDestroy } = require("internal/streams/destroy");
+const { errorOrDestroy, destroyer } = require("internal/streams/destroy");
 
 const kRefCount = Symbol("refCount");
 const kCloseState = Symbol("closeState");
@@ -303,4 +303,5 @@ function unref(this: NativeReadable) {
   }
 }
 
-export default { constructNativeReadable, tryConstructNativeReadable };
+// `destroyer` is here for native code alone: ReadableStream__error reads it off this module to fail the Readable that took a stream.
+export default { constructNativeReadable, tryConstructNativeReadable, destroyer };

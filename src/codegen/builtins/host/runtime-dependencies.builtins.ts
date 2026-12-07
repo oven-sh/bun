@@ -67,6 +67,23 @@ const standardStreamModulesThatTestsCanWatch = standardStreamModules.map(load =>
 }));
 
 const loadedModulesByPath: Readonly<Record<b.BuiltinPath, readonly b.ModuleLoadSpec[]>> = {
+  // WebStreamsExports.cpp ReadableStream__error: destroyer() gets the Readable that setConsumer() of the handle was handed, and the reason.
+  "native:NewCppFunction:streams/BunStreamConsumers.cpp:jsFunctionTransferToNativeReadableStream": [
+    {
+      module: "internal/streams/native-readable",
+      exports: [
+        b.exportRead(
+          "destroyer",
+          b.calledByHost({
+            times: "Repeatedly",
+            this: b.undefined,
+            args: [b.nativeMemory, b.nativeMemory],
+            result: b.dropped,
+          }),
+        ),
+      ],
+    },
+  ],
   "node:fs/promises": evaluates("internal/fifo"),
   "node:repl": standardStreamModules,
   "node:worker_threads": evaluates("internal/worker/stdio"),

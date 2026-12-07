@@ -64,7 +64,7 @@ function watch(
   }
   type Queue = InstanceType<typeof import("internal/fifo").default<Event>>;
   let queue = $createFIFO() as Queue;
-  // The defaults and the checks of Node.js: lib/internal/fs/watchers.js, `watch`.
+  // The defaults and the checks of Node.js: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/fs/watchers.js#L386-L395
   const { maxQueue = 2048, overflow = "ignore" } = options || {};
   validateInteger(maxQueue, "options.maxQueue");
   validateOneOf(overflow, "options.overflow", ["ignore", "error"]);
@@ -101,6 +101,7 @@ function watch(
   const watcher = fs.watch(filename, options || {}, (eventType, filename) => {
     if (eventType !== "close" && eventType !== "error") {
       if (filename != null && ignoreMatcher?.(filename)) return;
+      // The bound of Node.js: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/fs/watchers.js#L438-L447
       if (queue.size() >= maxQueue) {
         if (overflow !== "error") {
           process.emitWarning("fs.watch maxQueue exceeded");

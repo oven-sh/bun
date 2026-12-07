@@ -2331,10 +2331,11 @@ impl<'p, 's> Checker<'p, 's> {
                     return target;
                 }
                 // `check_source_file` reports errors for the stored type. A type derived from what
-                // a loop has collected so far isn't stored, but its errors are reported too. In
-                // both cases the comparison, the elaboration and the printing of a message can
-                // close a circularity.
-                let incomplete = (self.frames.last()).is_some_and(|frame| frame.incomplete_flow);
+                // a loop has collected so far isn't stored, and the next check doesn't see one that
+                // isn't `links.resolvedType`, but their errors are reported too. In each case the
+                // comparison, the elaboration and the printing of a message can close a circularity.
+                let incomplete = (self.frames.last())
+                    .is_some_and(|frame| frame.incomplete_flow || frame.has_read_unassigned_type);
                 let mut reported_later = Vec::new();
                 let output = (!incomplete).then_some(&mut reported_later);
                 check_satisfies(self, file, e, x, source, ty, output);

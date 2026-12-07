@@ -71,6 +71,14 @@ const programs: Record<string, { text: string; imported?: string; errors: string
     imported: `import { second } from "./a";\n${load}const first = call(() => [first, second.name]);\n`,
     errors: ["b.ts(4,41): error TS2339: Property 'name' does not exist on type '{ id: number; }'."],
   },
+  "an expression that satisfies a type": {
+    text: `${load}const first = call(() => {\n  return second satisfies string;\n});\n${loaded}export {};\n`,
+    errors: ["a.ts(4,17): error TS1360: Type '{ id: number; }' does not satisfy the expected type 'string'."],
+  },
+  "an assertion that is checked again": {
+    text: `${load}const first = call(() => {\n  return second as string;\n});\n${loaded}export {};\n`,
+    errors: [],
+  },
   "an expression that isn't in a cycle": {
     text: `${generate}const first = generate(function* () {\n  yield second.name;\n});\n${second}export {};\n`,
     errors: ["a.ts(3,9): error TS18046: 'second' is of type 'unknown'."],

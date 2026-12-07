@@ -5679,10 +5679,13 @@ impl<'p, 's> Checker<'p, 's> {
             self.frames[at].is_quick_type
                 || self.quick_initializers.iter().any(|quick| quick.1 == at)
         };
+        // `checkExpressionCached` stores nothing with a check mode.
+        let is_first_look =
+            |at: usize| at > 0 && matches!(self.stack[at - 1], Query::ReturnAtFirstLook(..));
         let is_stored = |at: usize| match self.stack[at] {
             Query::Expr(file, e) => {
                 !is_quick(at)
-                    && (self.is_checked_by_check_expression_cached(file, e)
+                    && (self.is_checked_by_check_expression_cached(file, e) && !is_first_look(at)
                         || !is_in_loop
                             && matches!(
                                 self.hir(file)[e].kind,

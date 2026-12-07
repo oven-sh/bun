@@ -662,10 +662,14 @@ impl Checker<'_, '_> {
     /// another number of messages, but not if it finds what this task has stored.
     #[cold]
     pub(super) fn discard_task_unless_first(&self) {
-        let innermost = self.stack.len().saturating_sub(1)..self.stack.len();
+        self.discard_task_unless_first_at(self.stack.len().saturating_sub(1));
+    }
+
+    /// `discard_task_unless_first`, for the queries in `stack[from..]`.
+    pub(super) fn discard_task_unless_first_at(&self, from: usize) {
         self.task.discard_unless_first(|| {
             (self.task.file).is_some_and(|file| self.files().module(file).is_closed)
-                && self.is_reachable_only_by_importers(innermost)
+                && self.is_reachable_only_by_importers(from..self.stack.len())
         });
     }
 

@@ -926,11 +926,10 @@ impl<'p> Checker<'p, '_> {
         is_unchecked_js: bool,
     ) {
         // `NodeCheckFlagsTypeChecked`: the error is already being built.
-        if self
-            .reporting_nonexistent
-            .iter()
-            .any(|r| r.0 == file && r.1 == e)
+        if let Some(&(_, _, depth)) =
+            (self.reporting_nonexistent.iter()).find(|r| r.0 == file && r.1 == e)
         {
+            self.discard_task_unless_first_at(depth);
             return;
         }
         // `typeToStringEx` returns "?" and `addDiagnostic` discards the diagnostic. TypeScript 7.0 never reports it

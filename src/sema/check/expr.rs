@@ -649,6 +649,8 @@ impl<'p, 's> Checker<'p, 's> {
         }) {
             return None;
         }
+        // What was evaluated since then depends on the message. The check of an earlier file may get there without it.
+        self.discard_task_unless_first_at(depth);
         // `checkFunctionExpressionOrObjectLiteralMethodDeferred` resolves a function's return type
         // before it checks the body. For other functions `checkReturnStatement` is the first to do
         // so. In a full check the return types of the functions around the access, and of those that

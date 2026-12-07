@@ -581,9 +581,10 @@ describe("a call that takes a FileHandle", () => {
     }
     const handles = started.map(({ weak }) => weak.deref());
     openGate();
-    await Promise.all(started.map(({ call }) => call));
+    const results = await Promise.allSettled(started.map(({ call }) => call));
     await Promise.all(handles.map(handle => handle?.close()));
     expect(handles.filter(Boolean).length).toBe(20);
+    expect(results.filter(({ status }) => status === "rejected")).toEqual([]);
   });
 
   // Each call waits for the other end of a FIFO.
@@ -596,34 +597,57 @@ describe("a call that takes a FileHandle", () => {
     using dir = tempDir("fs-promises-handle-fifo", {});
     const path = join(String(dir), "fifo");
     mkfifo(path);
-    const otherEnd = fs.openSync(path, "r+");
-    const start = async () => {
-      const handle = await open(path, flags);
-      return { weak: new WeakRef(handle), call: fsPromises[name](handle, ...args) };
-    };
-    const { weak, call } = await start();
-    for (let turn = 0; turn < 3; turn++) {
-      await new Promise(resolve => setImmediate(resolve));
-      Bun.gc(true);
-    }
-    const handle = weak.deref();
-
-    if (name === "readFile") {
-      fs.writeSync(otherEnd, "x");
-      fs.closeSync(otherEnd);
-    } else {
-      const buffer = Buffer.alloc(64 * 1024);
-      for (let left = data.length; left > 0;) {
-        left -= await new Promise((resolve, reject) =>
-          fs.read(otherEnd, buffer, 0, buffer.length, null, (error, count) => (error ? reject(error) : resolve(count))),
-        );
+    // Non-blocking, so that draining it ends once the call settles, even if it fails early.
+    const otherEnd = fs.openSync(path, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+    let otherEndIsOpen = true;
+    let handle;
+    let result;
+    let drained = 0;
+    try {
+      const start = async () => {
+        const handle = await open(path, flags);
+        return { weak: new WeakRef(handle), call: fsPromises[name](handle, ...args) };
+      };
+      const { weak, call } = await start();
+      let settled = false;
+      const outcome = Promise.allSettled([call]).finally(() => {
+        settled = true;
+      });
+      for (let turn = 0; turn < 3; turn++) {
+        await new Promise(resolve => setImmediate(resolve));
+        Bun.gc(true);
       }
-      fs.closeSync(otherEnd);
+      handle = weak.deref();
+
+      if (name === "readFile") {
+        fs.writeSync(otherEnd, "x");
+        fs.closeSync(otherEnd);
+        otherEndIsOpen = false;
+      } else {
+        const buffer = Buffer.alloc(64 * 1024);
+        while (true) {
+          const last = settled;
+          try {
+            drained += fs.readSync(otherEnd, buffer);
+          } catch (error) {
+            if (error.code !== "EAGAIN") throw error;
+            // Nothing left to read, and the call had already settled.
+            if (last) break;
+            await new Promise(resolve => setImmediate(resolve));
+          }
+        }
+      }
+      [result] = await outcome;
+    } finally {
+      if (otherEndIsOpen) fs.closeSync(otherEnd);
+      await handle?.close();
     }
-    const result = await call;
-    await handle?.close();
     expect(handle).toBeDefined();
-    expect(result?.toString()).toBe(name === "readFile" ? "x" : undefined);
+    expect(result).toEqual({
+      status: "fulfilled",
+      value: name === "readFile" ? Buffer.from("x") : undefined,
+    });
+    expect(drained).toBe(name === "readFile" ? 0 : data.length);
   });
 
   it("does not make close() wait for it", async () => {

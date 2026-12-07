@@ -1,3 +1,4 @@
+// Runs alone: beside other files the runner would allow it more time than its step has.
 // Two groups of steps of .buildkite/ci.ts run this file (getCrossCompileSteps). In the first, a few platforms build for all that we release.
 // In the second, each platform that runs tests holds what the others have built for it against what it builds itself, and runs it.
 //

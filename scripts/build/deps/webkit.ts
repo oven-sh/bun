@@ -649,7 +649,9 @@ const perl = "perl";
 
 /** One generator step; cwd defaults to DerivedSources (several generators write there implicitly). */
 function gen(wk: WebKitBuild, opts: Omit<GenStep, "cwd"> & { cwd?: string }): void {
-  wk.steps.push({ cwd: wk.DS, ...opts });
+  // Another generator would count a new __pycache__ as a change to a folder that it reads.
+  const env = opts.cmd[0] === wk.python ? { PYTHONDONTWRITEBYTECODE: "1", ...opts.env } : opts.env;
+  wk.steps.push({ cwd: wk.DS, ...opts, ...(env !== undefined && { env }) });
 }
 /** A generator that prints its output. */
 const genStdout = (wk: WebKitBuild, out: string, cmd: string[], inputs: string[], desc: string): void =>

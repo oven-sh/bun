@@ -461,7 +461,10 @@ const internalModulesStamp = sourceStamp(
 
 // The same for every platform, so that `bun compile --target` can tell that an executable has the modules it compiles.
 const portableInternalModulesStamp = sourceStamp([
-  JSON.stringify({ ...define, "process.platform": null, "process.arch": null }),
+  JSON.stringify({ ...define, "process.platform": null, "process.arch": null, debug }),
+  ...["bundle-modules.ts", "client-js.ts"].map(generator =>
+    fs.readFileSync(path.join(import.meta.dir, generator), "utf8").replaceAll("\r\n", "\n"),
+  ),
   ...textsToBundle,
 ]);
 

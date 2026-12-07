@@ -166,6 +166,20 @@ describe.concurrent("--compile-executable-path", () => {
     expect(existsSync(join(String(dir), "out"))).toBe(false);
   });
 
+  test.skipIf(!revision)("--compile-executable-path with --aot refuses other built-in modules", async () => {
+    using dir = tempDir("aot-executable-path-builtin-modules", files);
+    const other = Buffer.from(thisBun);
+    const offsetOfPortableStamp = 44;
+    other[other.indexOf(Buffer.from("BUNBLTNS\x02\0\0\0", "latin1")) + offsetOfPortableStamp] ^= 0xff;
+    writeOther(String(dir), "modules", other);
+    const { stderr, exitCode } = await build(String(dir), "./modules");
+    expect(stderr).toContain(
+      "error: ./modules can't run code compiled by this Bun: its built-in modules have another text",
+    );
+    expect(exitCode).toBe(1);
+    expect(existsSync(join(String(dir), "out"))).toBe(false);
+  });
+
   test.skipIf(!revision)("Bun.build names its own option when it refuses another revision of Bun", async () => {
     using dir = tempDir("aot-executable-path-revision-api", {
       ...files,

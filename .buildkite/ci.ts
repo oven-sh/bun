@@ -966,19 +966,21 @@ const crossCompileHosts = ["linux-x64", "linux-aarch64", "darwin-aarch64", "wind
  * test/aot/cli/cross-compile-between-machines.test.ts.
  */
 function getCrossCompileSteps(
-  targets: Platform[],
+  buildPlatforms: Platform[],
   testPlatforms: Platform[],
   options: PipelineOptions,
   baking: ReadonlySet<string>,
 ): GroupStep[] {
+  const isTarget = ({ profile = "release" }: Target) => profile === "release";
   const machines = new Map<string, Platform>();
-  for (const platform of testPlatforms.filter(platform => isInRelease(platform) && platform.tier !== "beta")) {
+  for (const platform of testPlatforms.filter(isTarget)) {
+    if (platform.tier === "beta" || platform.excludeTests?.includes("aot/")) continue;
     if (!machines.has(getTargetKey(platform))) machines.set(getTargetKey(platform), platform);
   }
-  const targetKeys = targets.map(getTargetKey);
+  const targetKeys = buildPlatforms.filter(isTarget).map(getTargetKey);
   if (![...machines.keys()].every(key => targetKeys.includes(key))) return [];
   const hosts = crossCompileHosts.filter(key => machines.has(key));
-  if (!hosts.length) return [];
+  if (!hosts.length || machines.size < 2) return [];
 
   const getStep = (phase: "build" | "check", key: string, buildsFor: string[], dependsOn: string[]): CommandStep => {
     const platform = machines.get(key)!;
@@ -992,6 +994,8 @@ function getCrossCompileSteps(
     const hostsToCompareWith = otherHosts.filter(host => (machines.get(host)!.os === "windows") === isWindows);
     const upload = `buildkite-agent artifact upload "cross-compiled-*-by-bun-${key}-for-*.gz"`;
     const step = getTestBunStep({ ...platform, tests: ["aot/cli/cross-compile-between-machines"] }, options);
+    // Bytes that differ in one build of three would be the same in a retry.
+    const runTest = phase === "check" ? `${step.command} --retries=0` : `${step.command}`;
     return {
       ...step,
       key: `${key}-cross-compile-${phase}`,
@@ -1012,8 +1016,8 @@ function getCrossCompileSteps(
         ...hostsToCompareWith.flatMap(host => buildsFor.map(target => downloadBuilt("programs", host, target))),
         ...otherHosts.flatMap(host => [downloadBuilt("project", host, key), downloadBuilt("suite", host, key)]),
         ...(isWindows
-          ? [`${step.command}`, "set status=%errorlevel%", `cd ${folder}`, `${upload} || exit /b 1`, "exit /b %status%"]
-          : ["status=0", `${step.command} || status=$$?`, `cd ${folder}`, upload, "exit $$status"]),
+          ? [runTest, "set status=%errorlevel%", `cd ${folder}`, `${upload} || exit /b 1`, "exit /b %status%"]
+          : ["status=0", `${runTest} || status=$$?`, `cd ${folder}`, upload, "exit $$status"]),
       ],
     };
   };
@@ -1969,10 +1973,11 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
 
   const checksCrossCompiling =
     isMainBranch() ||
+    isReleaseBranch() ||
     options.changedFiles?.includes("scripts/build/deps/webkit.sha256") ||
     /\[cross compile\]/i.test(getCommitMessage() ?? "");
   if (checksCrossCompiling && !buildId && !options.skipTests && !options.testFiles?.length) {
-    steps.push(...getCrossCompileSteps(buildPlatforms.filter(isInRelease), relevantTestPlatforms, options, baking));
+    steps.push(...getCrossCompileSteps(buildPlatforms, relevantTestPlatforms, options, baking));
   }
 
   // Binary-size tracking: main records the baseline, PRs enforce the threshold.

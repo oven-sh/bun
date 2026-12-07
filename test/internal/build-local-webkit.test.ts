@@ -711,6 +711,13 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     expect(spec.headers!["cmakeconfig.h"]).toContain("#define ENABLE_SHADOW_REALM 0\n");
   });
 
+  test("the python generators leave no __pycache__ in the checkout", () => {
+    const { spec } = describeBuild({ asan: false });
+    const steps = spec.steps!.filter((s): s is GenStep => s.kind !== "exe" && s.cmd[0] === python);
+    expect(steps.length).toBeGreaterThan(0);
+    expect(steps.filter(s => s.env?.PYTHONDONTWRITEBYTECODE !== "1").map(s => s.desc)).toEqual([]);
+  });
+
   test("--ffi=off compiles the checkout with ENABLE_FFI=0", () => {
     const { spec } = describeBuild({ asan: false, ffi: false });
     expect(spec.headers!["cmakeconfig.h"]).toContain("#define ENABLE_FFI 0\n");

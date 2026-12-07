@@ -65,7 +65,8 @@ server.listen(0, common.mustCall(() => {
       // In a real attack, there is always time between the poison arriving
       // and the next client request. setTimeout(0) runs after the I/O poll
       // phase, giving the guard a chance to receive the poisoned data.
-      setTimeout(common.mustCall(() => {
+      // Bun: wait for the guard, not for 50 ms.
+      freeSocket.once('close', common.mustCall(() => {
         // The guard should have destroyed the poisoned socket
         assert.strictEqual(freeSocket.destroyed, true);
         assert.strictEqual(agent.freeSockets[name], undefined);
@@ -85,7 +86,7 @@ server.listen(0, common.mustCall(() => {
             server.close();
           }));
         }));
-      }), 50);
+      }));
     }));
   }));
 }));

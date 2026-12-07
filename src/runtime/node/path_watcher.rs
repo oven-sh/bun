@@ -166,13 +166,15 @@ pub(crate) struct PathWatcher {
     #[cfg(target_os = "macos")]
     pub(super) is_fifo: bool,
 
-    /// JS `FSWatcher` contexts sharing this OS watch. Each gets its own ChangeEvent
-    /// for per-handler duplicate suppression.
+    /// JS `FSWatcher` contexts sharing this OS watch, each with the last event forwarded to it.
     handlers: ArrayHashMap<*mut c_void, ChangeEvent>,
 
     /// The inotify wds or kqueue fds: one for a file or directory, many for a recursive watch.
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     descriptors: Vec<i32>,
+    /// A recursive watch that could not add every directory: a subdirectory can lack the wd of its parent.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    partial: bool,
 }
 
 // SAFETY: a handler is an `FSWatcher`, which detaches under the manager's lock before it is freed.
@@ -182,12 +184,7 @@ unsafe impl Send for PathWatcher {}
 /// What a handler holds until it detaches.
 pub(crate) struct Handle(WatcherId);
 
-/// Per-handler duplicate suppression.
-///
-/// Suppresses only exact duplicates: same path hash *and* same event type
-/// within a 1ms window. Distinct files changed in the same millisecond must
-/// each emit — node delivers both (see test/js/node/test/parallel
-/// fs-watch tests that write two files back-to-back).
+/// The last path event `emit` forwarded to one handler, for `should_emit`.
 ///
 /// Fields are `Cell` so `should_emit` takes `&self` — the emit paths then only
 /// ever need shared access to a `PathWatcher`.
@@ -195,23 +192,20 @@ pub(crate) struct Handle(WatcherId);
 pub(crate) struct ChangeEvent {
     hash: Cell<u64>,
     event_type: Cell<WatchEventKind>,
-    timestamp: Cell<i64>,
 }
 
 impl ChangeEvent {
-    fn should_emit(&self, hash: u64, timestamp: i64, event_type: WatchEventKind) -> bool {
-        let time_diff = timestamp - self.timestamp.get();
-        if self.timestamp.get() == 0
-            || time_diff > 1
-            || self.event_type.get() != event_type
-            || self.hash.get() != hash
+    /// False for a repeat of the last event while its batch has not started on the JS thread.
+    fn should_emit(&self, handler: *mut c_void, hash: u64, event_type: WatchEventKind) -> bool {
+        if self.hash.get() == hash
+            && self.event_type.get() == event_type
+            && FSWatcher::is_last_forwarded_unstarted(handler)
         {
-            self.timestamp.set(timestamp);
-            self.event_type.set(event_type);
-            self.hash.set(hash);
-            return true;
+            return false;
         }
-        false
+        self.hash.set(hash);
+        self.event_type.set(event_type);
+        true
     }
 }
 
@@ -220,19 +214,19 @@ impl PathWatcher {
     /// `&self`: per-handler state is `Cell`-based, so the emit paths never
     /// need an exclusive `PathWatcher` borrow.
     pub(super) fn emit(&self, event_type: WatchEventKind, rel_path: &[u8], is_file: bool) {
-        let timestamp = bun_core::time::milli_timestamp();
         let h = hash(rel_path);
         for (&ctx, ev) in self.handlers.iter() {
-            if ev.should_emit(h, timestamp, event_type) {
+            if ev.should_emit(ctx, h, event_type) {
                 FSWatcher::on_path_update(Some(ctx), event_type.to_event(rel_path.into()), is_file);
+                FSWatcher::did_forward(ctx);
             }
         }
     }
 
     /// Like [`emit`](Self::emit), but without per-handler duplicate suppression.
-    /// The `IN_IGNORED` retiring a deleted inode's wd lands in the same
-    /// millisecond as its `IN_DELETE_SELF`, with the same path and type, so
-    /// `should_emit` would fold the two into one; node (libuv) delivers both.
+    /// The `IN_IGNORED` retiring a deleted inode's wd comes right after its
+    /// `IN_DELETE_SELF`, with the same path and type, so `should_emit` would
+    /// fold the two into one; node (libuv) delivers both.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn emit_unsuppressed(&self, event_type: WatchEventKind, rel_path: &[u8], is_file: bool) {
         for &ctx in self.handlers.keys() {
@@ -377,6 +371,8 @@ pub(crate) fn watch(
         handlers,
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
         descriptors: Vec::new(),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        partial: false,
     });
 
     #[cfg(not(target_os = "macos"))]
@@ -619,6 +615,7 @@ impl Linux {
         if watcher.recursive && !watcher.is_file {
             if let Some(err) = self.walk_and_add(id, wds, &watcher.path) {
                 // Partial coverage: emit 'error' but keep the watcher, like node.
+                watcher.partial = true;
                 watcher.emit_error(&err, false);
                 watcher.flush();
             }
@@ -861,6 +858,11 @@ impl Linux {
                             name
                         }
                     } else if name.is_empty() {
+                        if ev.mask & (IN::DELETE_SELF | IN::MOVE_SELF) != 0 && !watcher.partial {
+                            // The parent's wd reports a subdirectory that went away, by name.
+                            oi += 1;
+                            continue;
+                        }
                         owner_subpath
                     } else {
                         rel_path.set(owner_subpath);
@@ -900,8 +902,9 @@ impl Linux {
                         // for every discovered entry, like node's recursive watcher
                         // does when it scans a newly added folder
                         // (lib/internal/fs/recursive_watch.js). An entry created after
-                        // the watch attached may emit twice; per-handler ChangeEvent
-                        // coalescing absorbs back-to-back duplicates.
+                        // the watch attached is reported by the walk and by its own
+                        // IN_CREATE. `should_emit` folds the second report only while
+                        // the batch with the first has not started on the JS thread.
                         walk_subtree::<false>(
                             child_abs,
                             &rel_owned,
@@ -918,6 +921,7 @@ impl Linux {
                             },
                         );
                         if let Some(err) = add_err {
+                            watcher.partial = true;
                             watcher.emit_error(&err, false);
                         }
                     }

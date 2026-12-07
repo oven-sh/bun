@@ -413,7 +413,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `symbol.Declarations` of the late-bound member `m` of a class or interface whose name is declared both with and
     /// without `export`, if they differ from `declarations_of_member`. The local symbol of that name lists the exported
     /// declarations too, and `lateBindMember` binds each member only once, for the symbol whose members are requested
-    /// first. That's the symbol of the first declaration. `None` if a type names it before that declaration.
+    /// first. That's the symbol of the first declaration. `None` if a type names the other symbol before that.
     pub(super) fn declarations_of_partly_exported_member(
         &mut self,
         file: FileId,
@@ -452,12 +452,27 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         let start = first.name_pos_of_class_or_interface(hir)?;
-        let is_named_earlier = hir.types.iter().any(|node| {
+        let second = files.sym(file, if is_local_first { exported } else { local });
+        // The declaration of a variable doesn't request the members of its type.
+        let is_type_of_unused_variable = |i: usize| {
+            hir.var_decls.iter().any(|it| {
+                it.ty.is_some()
+                    && it.ty.idx() == i
+                    && it.init.is_none()
+                    && matches!(hir[it.pat].kind, PatKind::Ident(variable)
+                        if !(hir.exprs.iter()).any(|e| e.pos < start
+                            && matches!(e.kind, ExprKind::Ident(used) if used == variable)))
+            })
+        };
+        let is_second_named_earlier = hir.types.iter().enumerate().any(|(i, node)| {
             node.pos < start
                 && matches!(node.kind, TypeNodeKind::Ref { name: names, .. }
                     if hir.texts(names).next() == Some(name))
+                && files.resolve_name(file, bound.type_scope[i], name, SymFlags::TYPE)
+                    == Some(second)
+                && !is_type_of_unused_variable(i)
         });
-        if is_named_earlier {
+        if is_second_named_earlier {
             return None;
         }
         let late = self.late_bound_members(files.sym(file, local), false)?;

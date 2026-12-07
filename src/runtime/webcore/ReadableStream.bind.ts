@@ -4,7 +4,7 @@ const js = { capability: "js", throws: true } as const;
 const read = { returns: b.any.returning("Promise"), ...js } as const;
 
 const members = {
-  cancel: { capability: "js", length: 1, rustName: "cancel_from_js" },
+  cancel: { capability: "js", length: 1, rustName: "cancel_from_js", passThis: true },
   drain: { returns: b.any.returning("Uint8Array", "undefined"), ...js, length: 1, rustName: "drain_from_js" },
   isClosed: { getter: b.bool, pure: true },
   pull: {
@@ -14,7 +14,7 @@ const members = {
     passThis: true,
     length: 1,
   },
-  start: { returns: b.any.returning("number", "Uint8Array", "undefined"), ...js, length: 1 },
+  start: { returns: b.any.returning("number", "Uint8Array", "undefined"), ...js, length: 1, passThis: true },
   updateRef: { args: { enable: b.bool.loose } },
 } as const;
 

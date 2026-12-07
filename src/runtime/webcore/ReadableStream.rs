@@ -1037,20 +1037,28 @@ impl<C: SourceContext> NewSource<C> {
         Bun__NativeStreamSourceAdapter__onClose(global_this, adapter);
     }
 
-    /// A stream that [`ReadableStream::try_lock_native`] locked has no reader or controller, so its source ends it: errored with `err`, else closed.
+    /// Ends the stream locked to this source (by a native sink, or because a node:stream Readable took it), which has no reader or controller: errored with `err`, else closed.
     pub fn end_locked_stream(&self, err: Option<&streams::StreamError>) {
-        if !self.is_reader_live() {
+        if let Some(this_jsvalue) = self.this_jsvalue.try_get() {
+            self.finish(this_jsvalue, |global| err.map(|err| err.to_js(global)));
+        }
+    }
+
+    /// [`Self::end_locked_stream`] with the wrapper at hand and the error as a JS value. A source that is locked to no stream pays one load, and `error` runs only for a stream that takes it.
+    #[inline]
+    fn finish(
+        &self,
+        this_jsvalue: JSValue,
+        error: impl FnOnce(&JSGlobalObject) -> Option<JSValue>,
+    ) {
+        if C::js_locked_stream_get_cached(this_jsvalue).is_none() || !self.is_reader_live() {
             return;
         }
-        let Some(this_jsvalue) = self.this_jsvalue.try_get() else {
-            return;
-        };
         let global_this = &*self.global_this();
-        let reason = err.map_or(JSValue::ZERO, |err| err.to_js(global_this));
         crate::dispatch::fold(bun_jsc::cpp::Bun__NativeStreamSource__endLockedStream(
             this_jsvalue,
             global_this,
-            reason,
+            error(global_this).unwrap_or_default(),
         ));
     }
 
@@ -1149,10 +1157,14 @@ impl<C: SourceContext> NewSource<C> {
             return Ok(JSValue::UNDEFINED);
         };
         let result = C::on_pull(self, buffer.slice_mut(), view);
-        Self::process_result(this_value.to_js(), &cx, flags.to_js(), result)
+        self.process_result(this_value.to_js(), &cx, flags.to_js(), result)
     }
 
-    pub fn start(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+    pub fn start(
+        &self,
+        this_value: JsWrapper<'_, Self>,
+        cx: &mut JsScope<'_>,
+    ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
         let global_this = cx.global();
         self.global_this.set(global_this.into());
@@ -1161,7 +1173,11 @@ impl<C: SourceContext> NewSource<C> {
             streams::Start::Empty => Ok(JSValue::js_number(0.0)),
             streams::Start::Ready => Ok(JSValue::js_number(16384.0)),
             streams::Start::ChunkSize(size) => Ok(JSValue::js_number(size as f64)),
-            streams::Start::Err(err) => Err(global_this.throw_value(err.to_js(global_this))),
+            streams::Start::Err(err) => {
+                let js_err = err.to_js(global_this);
+                self.finish(this_value.to_js(), |_| Some(js_err));
+                Err(global_this.throw_value(js_err))
+            }
             rc => rc.to_js(global_this),
         }
     }
@@ -1171,6 +1187,7 @@ impl<C: SourceContext> NewSource<C> {
     }
 
     fn process_result(
+        &self,
         this_jsvalue: JSValue,
         cx: &bun_jsc::JsThread<'_>,
         flags: JSValue,
@@ -1180,6 +1197,7 @@ impl<C: SourceContext> NewSource<C> {
             streams::Result::Err(err) => {
                 let js_err = err.to_js(cx.global());
                 js_err.ensure_still_alive();
+                self.finish(this_jsvalue, |_| Some(js_err));
                 Err(cx.global().throw_value(js_err))
             }
             streams::Result::Pending(_) => {
@@ -1190,18 +1208,24 @@ impl<C: SourceContext> NewSource<C> {
             streams::Result::TemporaryAndDone(_)
             | streams::Result::OwnedAndDone(_)
             | streams::Result::IntoArrayAndDone(_) => {
+                self.finish(this_jsvalue, |_| None);
                 // `flags` is a `pull()` argument. Bun's callers pass an array, but other code can pass anything.
                 if flags.is_array() {
                     flags.put_index(cx.global(), 0, JSValue::TRUE)?;
                 }
                 result.to_js(cx)
             }
+            streams::Result::Done => {
+                self.finish(this_jsvalue, |_| None);
+                result.to_js(cx)
+            }
             _ => result.to_js(cx),
         }
     }
 
-    pub fn cancel_from_js(&self, _: &mut JsScope<'_>) {
+    pub fn cancel_from_js(&self, this_value: JsWrapper<'_, Self>, _: &mut JsScope<'_>) {
         self.cancel();
+        self.finish(this_value.to_js(), |_| None);
     }
 
     pub fn finalize(&self) {

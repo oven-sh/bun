@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b50baff202cf0ee23837eb654251965e91990fc749c8e1a14333b2112f8738ab.
+// Written against that file with the SHA-256 a598d92c538b5148da952ef9c7bca01d8f010d67b8f5df4f8188cd8e1c945667.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1344,6 +1344,11 @@ Server.prototype.listen = function (this: $Node.HttpServer) {
     // Bun defaults to port 3000.
     // Node defaults to port 0.
     if (port == null && !socketPath) {
+      // Node listens on the handle of a server given here, or throws: https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2301-L2311
+      // This listen() takes no handle. It says so, as net.Server does, and binds no other port in silence.
+      if ("_handle" in options || "handle" in options) {
+        throw $ERR_INVALID_ARG_VALUE("options", options, 'must have the property "port" or "path"');
+      }
       port = 0;
     }
 

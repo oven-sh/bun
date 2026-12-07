@@ -1076,6 +1076,74 @@ process.on('disconnect', () => kept.close());
     );
   });
 
+  // Node's http.Server listens on the handle of the server that it is given. This one cannot yet, and says so. The
+  // child serves HTTP on the socket through the 'connection' event of the server that arrived.
+  test.concurrent(
+    "http.createServer().listen(received) throws in the child, and 'connection' of the received server serves",
+    async () => {
+      using dir = tempDir("ipc-handle-http-server-listen", {
+        "parent.js": `
+const { fork } = require('node:child_process');
+const http = require('node:http');
+const server = http.createServer((req, res) => res.end('parent'));
+const child = fork('child.js');
+let finished = false;
+child.once('exit', (code, signal) => {
+  if (finished) return;
+  console.log(JSON.stringify({ childExit: code ?? signal }));
+  process.exit(1);
+});
+server.listen(0, '127.0.0.1', () => {
+  const { port } = server.address();
+  child.send('server', server);
+  child.once('message', got => {
+    // From here on only the child accepts.
+    server.close(() => {
+      http.get({ port, host: '127.0.0.1', agent: false }, res => {
+        let body = '';
+        res.setEncoding('utf8').on('data', chunk => (body += chunk)).on('end', () => {
+          finished = true;
+          console.log(JSON.stringify({ ...got, answer: body }));
+          child.disconnect();
+        });
+      });
+    });
+  });
+});
+`,
+        "child.js": `
+const http = require('node:http');
+const web = http.createServer((req, res) => res.end('child'));
+let received;
+process.on('message', (message, handle) => {
+  received = handle;
+  let code = 'no error';
+  try { web.listen(handle); } catch (error) { code = error.code; }
+  handle.on('connection', socket => web.emit('connection', socket));
+  process.send({ code, listening: web.listening });
+});
+process.on('disconnect', () => {
+  received.close();
+  if (web.listening) web.close();
+});
+`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "parent.js"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout && JSON.parse(stdout), stderr }).toEqual({
+        stdout: { code: "ERR_INVALID_ARG_VALUE", listening: false, answer: "child" },
+        stderr: "",
+      });
+      expect(exitCode).toBe(0);
+    },
+  );
+
   // Node is the parent here and only receives. As the sender it throws on Windows for a server that does not listen:
   // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L834-L842
   test.concurrent.skipIf(!node).each(["http", "https"])(

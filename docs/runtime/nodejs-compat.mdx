@@ -55,7 +55,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:http`](https://nodejs.org/api/http.html)
 
-🟢 Fully implemented. `http.Server` does not extend `net.Server`. `listen({ fd })` is not supported on Windows. Bun ignores `listen(handle)` and the `ipv6Only` option of `listen()`.
+🟢 Fully implemented. `http.Server` does not extend `net.Server`. `listen({ fd })` is not supported on Windows. `listen(handle)` throws `ERR_INVALID_ARG_VALUE`.
 
 ### [`node:https`](https://nodejs.org/api/https.html)
 

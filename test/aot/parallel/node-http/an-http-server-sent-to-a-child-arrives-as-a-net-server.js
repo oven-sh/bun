@@ -1,4 +1,4 @@
-// An http.Server sent over the channel: the bare message while it does not listen, and a net.Server on its socket while it does.
+// An http.Server sent over the channel: the bare message while it does not listen, and a net.Server on its socket while it does. An http.Server of the child does not take that server as a handle.
 import http from "node:http";
 import net from "node:net";
 
@@ -15,6 +15,11 @@ if (process.argv.length > 2) {
         handle instanceof net.Server,
         handle.listening,
       );
+      try {
+        http.createServer().listen(handle);
+      } catch (error) {
+        console.log("listen(handle) in the child:", error.code);
+      }
       handle.close();
     }
     process.send(`got ${message}`);

@@ -53,6 +53,7 @@ interface NativePtr {
   updateRef: (ref: boolean) => void;
   cancel: (error: any) => void;
   setFlowing?: (flowing: boolean) => void;
+  setConsumer?: (consumer: NativeReadable) => void;
 }
 
 let debugId = 0;
@@ -73,7 +74,10 @@ function tryConstructNativeReadable(readableStream: ReadableStream, options, sig
   const bunNativePtr = transferToNativeReadable(readableStream);
   if (bunNativePtr === undefined) return undefined;
   try {
-    return fromNativeHandle(bunNativePtr, options, signal);
+    const readable = fromNativeHandle(bunNativePtr, options, signal);
+    // ReadableStream__error (a fetch abort) fails the Readable registered here. A File handle takes none, and one that `signal` already cancelled ignores it.
+    bunNativePtr.setConsumer?.(readable);
+    return readable;
   } catch (error) {
     bunNativePtr.cancel(error);
     throw error;

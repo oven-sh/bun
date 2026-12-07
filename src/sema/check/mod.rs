@@ -4210,16 +4210,9 @@ impl<'p, 's> Checker<'p, 's> {
                     || self.stack[floor..].iter().any(is_deeper))
         });
         let has_come_around = is_final || innermost.as_ref().is_some_and(is_deeper);
-        let (outermost, innermost, between) = match (outermost, innermost) {
+        let (outermost, innermost) = match (outermost, innermost) {
             (Some(at), Some(innermost)) if self.stack[at] != innermost && !has_come_around => {
-                let between = (at + 1..self.stack.len()).filter(|&at| self.stack[at] != innermost);
-                let between = between.filter_map(|at| {
-                    let starts_over = self.is_restartable(self.stack[at]);
-                    let is_unwound = starts_over
-                        || !self.lacks_stack_of_rings && self.is_resolution(self.stack[at]);
-                    is_unwound.then_some((at, starts_over))
-                });
-                (at, innermost, between.collect::<Vec<_>>())
+                (at, innermost)
             }
             _ => {
                 if is_final || outermost.is_none() || innermost != Some(q) {
@@ -4251,7 +4244,12 @@ impl<'p, 's> Checker<'p, 's> {
                 serial: self.frames[at].serial,
                 is_final: true,
                 is_twice: true,
-                contexts: self.restart_contexts(floor),
+                // What was found doesn't depend on the other contexts.
+                contexts: RestartContexts {
+                    floor,
+                    barrier: self.innermost_barrier(),
+                    ..Default::default()
+                },
             };
             return false;
         }
@@ -4268,8 +4266,15 @@ impl<'p, 's> Checker<'p, 's> {
             return true;
         }
         let unwound = self.unwound.len();
-        for (at, starts_over) in between {
+        for at in outermost + 1..self.stack.len() {
             let query = self.stack[at];
+            if query == innermost {
+                continue;
+            }
+            let starts_over = self.is_restartable(query);
+            if !starts_over && (self.lacks_stack_of_rings || !self.is_resolution(query)) {
+                continue;
+            }
             let below = match starts_over {
                 true => self.unwound_at.insert(query, self.unwound.len()),
                 false => None,

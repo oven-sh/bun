@@ -2448,7 +2448,7 @@ describe.concurrent("a snapshot that does not match what the value prints as", (
           test("inline", () => {
             expect(value()).toMatchInlineSnapshot(matchers(), \`\n${printed}\n\`);
             expect(expect.any(URL)).toMatchInlineSnapshot(\`Any<URL>\`);
-            expect(() => expect(expect.any(Response)).toMatchInlineSnapshot(\`Any<Function>\`)).toThrow();
+            expect(() => expect(expect.any(Response)).toMatchInlineSnapshot(\`Any<Function>\`)).toThrow("toMatchInlineSnapshot");
           });
         `,
       "__snapshots__/a.test.js.snap": headers.bun + `\nexports[\`in a file 1\`] = \`\n${printed}\n\`;\n`,
@@ -2466,7 +2466,7 @@ describe.concurrent("a snapshot that does not match what the value prints as", (
           test("inline", () => {
             expect(new Response("a")).toMatchInlineSnapshot(\`${response}\`);
             expect(new Response("a")).toMatchInlineSnapshot(\`${response.replace("}Response {}", "}")}\`);
-            expect(() => expect(new Response("b", { status: 201 })).toMatchInlineSnapshot(\`${response}\`)).toThrow();
+            expect(() => expect(new Response("b", { status: 201 })).toMatchInlineSnapshot(\`${response}\`)).toThrow("toMatchInlineSnapshot");
           });
           test("artifact", async () => {
             const { outputs: [artifact] } = await Bun.build({ entrypoints: ["./a.js"] });

@@ -904,10 +904,10 @@ impl Checker<'_, '_> {
     ///   cacheable, and for a cycle that has no query.
     pub(super) fn add_diagnostic_of(&mut self, owner: Option<Query>, mut diagnostic: Reported) {
         self.locate_global_diagnostic(owner, &mut diagnostic);
-        // As in `add_diagnostic`. For a diagnostic in another file, tsgo's result depends on file
-        // order, and the entry is already stored, so the diagnostic stays with it.
+        // As in `add_diagnostic`. A cycle's error is discarded in every file, because the check of its file doesn't find
+        // the cycle again. Any other error in another file stays with the entry, which is already stored.
         if self.serialization_level >= MAX_SERIALIZATION_LEVEL
-            && self.task.file == Some(diagnostic.file)
+            && (self.task.file == Some(diagnostic.file) || is_circularity_error(diagnostic.code))
         {
             return self.discard_task_unless_first();
         }

@@ -882,6 +882,14 @@ pub fn spawn_process_posix(
                         Err(e) => return Ok(Err(e)),
                     };
 
+                // As for stdin, stdout and stderr, but both ends read and write.
+                #[cfg(target_os = "macos")]
+                for fd in fds {
+                    use bun_sys::net::setsockopt_int;
+                    let _ = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, 1024 * 512);
+                    let _ = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, 1024 * 512);
+                }
+
                 cleanup.to_close_at_end.push(File::from_fd(fds[1]));
                 extra_fds.push(ExtraPipe::OwnedFd(File::from_fd(fds[0])));
 

@@ -8174,6 +8174,10 @@
     "windows": 100,
     "windows-aarch64": 200
   },
+  "cli/check/aliases-in-skipped-files.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/aliases-that-lookups-resolve.test.ts": {
     "default": 700,
     "asan": 3000

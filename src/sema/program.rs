@@ -11279,6 +11279,14 @@ impl<'s> Files<'s> {
             if !symbol.flags.contains(SymFlags::ALIAS) {
                 continue;
             }
+            // `SkipTypeChecking`
+            let module = self.module(sym.file);
+            if self.options.skip_lib_check && module.facts.kind == FileKind::Declaration
+                || self.options.skip_default_lib_check && module.is_lib
+            {
+                unchecked.push(sym);
+                continue;
+            }
             // This is where the walk reaches an `ExportAssignment`, which declares one of these names.
             if symbol.name == known::default || symbol.name == known::export_equals {
                 let mut is_checked = symbol.name == known::default;

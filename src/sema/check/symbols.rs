@@ -3302,6 +3302,30 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// True if `e` is a call, possibly awaited, of a function whose return type is being resolved.
+    fn calls_function_in_progress(&mut self, file: FileId, mut e: ExprId) -> bool {
+        let hir = self.hir(file);
+        while e.is_some()
+            && let ExprKind::Await(awaited) = hir[e].kind
+        {
+            e = awaited;
+        }
+        if e.is_none() {
+            return false;
+        }
+        let ExprKind::Call(call) = hir[e].kind else {
+            return false;
+        };
+        let callee = hir[call].callee;
+        if matches!(hir[callee].kind, ExprKind::Super) {
+            return false;
+        }
+        let ty = self.type_of_expr(file, callee);
+        let signature = self.single_call_signature(ty);
+        let declaration = signature.and_then(|signature| self.sig_decl(signature));
+        declaration.is_some_and(|(of, func, _)| self.is_resolving(Query::Return(of, func)))
+    }
+
     /// `getTypeForBindingElementParent`: the type the pattern `parent` destructures, for its
     /// element `pat`.
     pub(super) fn type_for_binding_element_parent(
@@ -3380,6 +3404,18 @@ impl<'p, 's> Checker<'p, 's> {
             PatParent::Var(d) if is_rest && hir[d].ty.is_none() && hir[d].init.is_some() => {
                 let ty = self.check_declaration_initializer_for_rest(file, hir[d].init);
                 self.widen_type_inferred_from_initializer(file, parent, ty)
+            }
+            // A declaration whose name is a pattern has no symbol, and `getQuickTypeOfExpression` doesn't store the type
+            // of a call. So the second name of the pattern is in the same cycle as the first.
+            PatParent::Var(d)
+                if hir[d].ty.is_none()
+                    && self.provisional.contains_key(&Query::Pat(file, parent))
+                    && self.calls_function_in_progress(file, hir[d].init)
+                    && self.enter(Query::Pat(file, parent)) =>
+            {
+                let ty = self.type_of_pat_uncached(file, parent);
+                let _ = self.leave(Query::Pat(file, parent));
+                ty
             }
             // A binding element whose name is a pattern has no symbol, so
             // `getTypeForBindingElement` runs again instead of reading what `pat_types` has from

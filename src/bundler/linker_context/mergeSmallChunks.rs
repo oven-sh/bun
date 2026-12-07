@@ -1333,6 +1333,15 @@ pub(crate) fn merge_small_chunks(
 
     // Group the live JS files by their chunk key, and the groups by their
     // load-condition class (the key with redundant dynamic entries removed).
+    // Only the runtime helpers a chunk uses are emitted, so its source
+    // size says nothing about the chunk's; count it as free.
+    let source_size = |source_index: u32| {
+        if source_index == Index::RUNTIME.value() {
+            0
+        } else {
+            sources[source_index as usize].contents().len() as u64
+        }
+    };
     let group_of_file: &mut [usize] = temp.alloc_slice_fill_copy(files_len, usize::MAX);
     let mut inits: Vec<u32> = Vec::new();
     let mut files_with_inits = AutoBitSet::init_empty(files_len)?;
@@ -1345,13 +1354,7 @@ pub(crate) fn merge_small_chunks(
         }
         let bits = &file_entry_bits[source_index as usize];
         let target = ast_targets[source_index as usize];
-        // Only the runtime helpers a chunk uses are emitted, so its source
-        // size says nothing about the chunk's; count it as free.
-        let size = if source_index == Index::RUNTIME.value() {
-            0
-        } else {
-            sources[source_index as usize].contents().len() as u64
-        };
+        let size = source_size(source_index);
         // Loading a file earlier than before is only unobservable when none
         // of its live parts run anything at the top level.
         let wrapped = flags[source_index as usize].wrap != WrapKind::None;
@@ -1601,10 +1604,15 @@ pub(crate) fn merge_small_chunks(
                 );
                 moved_any = !moved.is_empty();
                 if moved_any {
-                    let deps = groups.values()[own].deps.clone();
+                    let size: u64 = moved.iter().map(|&file| source_size(file)).sum();
+                    let from = &mut groups.values_mut()[own];
+                    from.size -= size;
+                    from.files -= moved.len() as u32;
+                    let deps = from.deps.clone();
                     let parent = &mut groups.values_mut()[target_index];
                     parent.pure = false;
                     parent.holds_moved_files = true;
+                    parent.size += size;
                     parent.files += moved.len() as u32;
                     merge_sorted(&mut parent.deps, &deps);
                     parent.deps.retain(|&dep| dep != target_index);

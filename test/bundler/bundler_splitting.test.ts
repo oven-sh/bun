@@ -1507,16 +1507,19 @@ describe("bundler", () => {
     run: { file: "/out/index.js", stdout: "index app1\nsettings app1" },
   });
   // Past 127 chunks, the sets that this pass keeps per chunk are on the heap.
+  // The `import()` calls load in no fixed order, so entry.js prints once all of them have.
   itBundled("splitting/ManyImportCallTargets", {
     files: {
-      "/entry.js":
-        Array.from({ length: 130 }, (_, i) => `import("./p${i}.js");`).join("\n") + `\nconsole.log("entry");`,
+      "/entry.js": /* js */ `
+        const loaded = Promise.all([${Array.from({ length: 130 }, (_, i) => `import("./p${i}.js")`).join(", ")}]);
+        loaded.then(() => console.log("entry", globalThis.count, globalThis.shared.sort().join()));
+      `,
       ...Object.fromEntries(
         Array.from({ length: 130 }, (_, i) => [
           `/p${i}.js`,
           i < 128
             ? `globalThis.count = (globalThis.count ?? 0) + 1;`
-            : `import { s } from "./s.js"; console.log(s, ${i});`,
+            : `import { s } from "./s.js"; (globalThis.shared ??= []).push(s + ${i});`,
         ]),
       ),
       "/s.js": `export const s = "shared";`,
@@ -1529,7 +1532,38 @@ describe("bundler", () => {
     onAfterBundle(api) {
       expect(jsFilesIn(api)).toHaveLength(132);
     },
-    run: { file: "/out/entry.js", stdout: "entry\nshared 128\nshared 129" },
+    run: { file: "/out/entry.js", stdout: "entry 128 shared128,shared129" },
+  });
+  // index.js has a top-level await, so settings.js does not count as a loader of the chunk of index.js. It loads the
+  // chunk of store.js, which holds setup.js now. Next to that, it can afford helper.js too.
+  itBundled("splitting/MinChunkSizeCountsEntrySetupImportInChunkThatHoldsIt", {
+    files: {
+      ...setupBeforeShared,
+      "/index.js": /* js */ `
+        import "./setup.js";
+        import { Store } from "./store.js";
+        console.log("index", new Store().name);
+        await import("./settings.js");
+        await import("./a.js");
+        await import("./b.js");
+      `,
+      "/setup.js": setupBeforeShared["/setup.js"] + `// ${Buffer.alloc(64 * 1024, "padding ").toString()}`,
+      "/a.js": `import { Store } from "./store.js"; import { helper } from "./helper.js"; console.log("a", new Store().name, helper());`,
+      "/b.js": `import { Store } from "./store.js"; import { helper } from "./helper.js"; console.log("b", new Store().name, helper());`,
+      "/helper.js": `export function helper() { return "helper ${Buffer.alloc(256, "x").toString()}".length; }`,
+    },
+    entryPoints: ["/index.js"],
+    splitting: true,
+    minChunkSize: 1024 * 1024,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    onAfterBundle(api) {
+      const shared = chunkContaining(api, "class Store");
+      expect(outputsWith(api, "globalThis.APP = ")).toEqual([shared]);
+      expect(outputsWith(api, "function helper")).toEqual([shared]);
+    },
+    run: { file: "/out/index.js", stdout: "index app\nsettings app\na app 263\nb app 263" },
   });
   // setup.js moves into the chunk of store.js, which the walk of index.js lays out. That walk does not reach a.js and
   // b.js, which import each other, so --min-chunk-size leaves them in a chunk that the walk of settings.js lays out.

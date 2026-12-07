@@ -2532,7 +2532,8 @@ const data = Buffer.alloc(32768, "x");
 const iov = new BigUint64Array([BigInt(ptr(data)), BigInt(data.length)]);
 const rights = new BigUint64Array([20n, 1n | (1n << 32n), 2n]);
 const message = new BigUint64Array([0n, 0n, BigInt(ptr(iov)), 1n, BigInt(ptr(rights)), 24n, 0n]);
-for (let i = 0; i < 10; i++) if (Number(sendmsg(2, ptr(message), 0)) !== data.length) throw new Error("sendmsg failed");
+// The parent reads nothing until this process is gone, so nothing here may wait for room: MSG_DONTWAIT, and no error message.
+for (let i = 0; i < 10; i++) if (Number(sendmsg(2, ptr(message), 0x40)) !== data.length) process.exit(1);
 `,
       "parent.cjs": `const { spawn } = require("child_process");
 require("stream").setDefaultHighWaterMark(false, 1024 * 1024);

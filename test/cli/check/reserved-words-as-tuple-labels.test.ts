@@ -55,7 +55,7 @@ const allowed = [
   ...Object.keys(errorsOfLabel).map(word => `[a: 1, ...${word}: 1[]]`),
   "[function: 1, import: 2, new: 3, null: 4, this: 5]",
   "[true?: 1, false?: 2, typeof?: 3, void?: 4]",
-  "[let: 1, static: 2, yield: 3, await: 4, async: 5, of: 6, type: 7, interface: 8]",
+  "[async: 1, of: 2, type: 3]",
 ];
 
 async function check(types: Record<string, string>, threads: number) {

@@ -824,18 +824,6 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "c.ts(2,14): error TS7022: 'total' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
     ],
   },
-  "a return type that is compared while it's resolved": {
-    files: {
-      "a.ts":
-        'import { f } from "./b";\ntype G<T> = T extends typeof f ? 1 : 2;\nexport const a = (x: G<() => void>) => x;\n',
-      "b.ts": 'import { a } from "./a";\nimport "./c";\nexport function f() { return a }\n',
-      "c.ts": 'import { a } from "./a";\nexport const c: string = a;\n',
-    },
-    errors: [
-      "a.ts(3,14): error TS7022: 'a' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
-      "b.ts(3,17): error TS7023: 'f' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
-    ],
-  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

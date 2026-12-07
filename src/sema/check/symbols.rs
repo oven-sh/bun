@@ -4234,7 +4234,7 @@ impl<'p, 's> Checker<'p, 's> {
             }) if of.len() > 1 => {}
             SigData::Synth(&SynthSig { ret, .. }) => {
                 return if self.is_resolving_return_type(sig) {
-                    self.any_for_return_type_in_resolution(sig)
+                    self.any_for_return_type_in_resolution()
                 } else {
                     ret
                 };
@@ -4255,11 +4255,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// progress, and `r.relation.set` stores its result over the result of this one. `relations` retains the first
     /// entry, so this one isn't stored there. See `keep_any_return_comparison`.
     #[cold]
-    fn any_for_return_type_in_resolution(&mut self, sig: SigId) -> TypeId {
-        // If the cycle had been entered at another resolution, it would have been reported there.
-        if let Some(from) = self.position_of_return_in_resolution(sig) {
-            self.close_ring_from(from);
-        }
+    fn any_for_return_type_in_resolution(&mut self) -> TypeId {
         let height = self.stack.len();
         if self.non_circular_returns.iter().any(|&at| at < height) {
             self.any_returns_in_resolution += 1;
@@ -4271,7 +4267,7 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline(never)]
     fn resolve_non_circular_return_type_of_signature(&mut self, sig: SigId) -> TypeId {
         if self.is_resolving_return_type(sig) {
-            return self.any_for_return_type_in_resolution(sig);
+            return self.any_for_return_type_in_resolution();
         }
         self.return_type_not_in_resolution(sig)
     }

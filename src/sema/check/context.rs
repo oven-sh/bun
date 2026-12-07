@@ -3036,24 +3036,6 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// The position in `stack` of the resolution that `is_resolving_return_type` finds.
-    pub(super) fn position_of_return_in_resolution(&self, sig: SigId) -> Option<usize> {
-        let start = self.resolution_start.min(self.stack.len());
-        let position = |q| Some(start + self.position_in_progress(q, start)?);
-        match *self.types().sig(sig) {
-            SigData::Decl { mapper, .. } if self.is_instantiating(mapper) => {
-                position(Query::ReturnOfSignature(sig))
-            }
-            SigData::Decl { file, func, .. } => position(Query::Return(file, func)),
-            SigData::Synth(SynthSig { of, .. }) => of
-                .iter()
-                .filter_map(|&s| self.position_of_return_in_resolution(s))
-                .min()
-                .or_else(|| position(Query::ReturnOfSignature(sig))),
-            _ => None,
-        }
-    }
-
     /// `getContextualTypeForReturnExpression`, `getContextualTypeForYieldOperand`: returns the
     /// union members of a generator's return type that have an iteration return type.
     fn members_with_iteration_return_type(&mut self, declared: TypeId, is_async: bool) -> TypeId {

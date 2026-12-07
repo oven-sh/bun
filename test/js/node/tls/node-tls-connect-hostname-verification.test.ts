@@ -59,6 +59,36 @@ describe("tls.connect hostname verification without explicit servername", () => 
     });
   });
 
+  test("only a check that can see the issuers has them looked up", async () => {
+    await withServer(async port => {
+      async function connect(options: tls.ConnectionOptions) {
+        const socket = tls.connect({ host: "localhost", port, ca, ...options });
+        let chains = 0;
+        const { getPeerCertificate } = socket;
+        socket.getPeerCertificate = function (this: tls.TLSSocket, detailed?: boolean) {
+          if (detailed) chains++;
+          return getPeerCertificate.call(this, detailed);
+        } as typeof getPeerCertificate;
+        try {
+          await once(socket, "secureConnect");
+          return { chains };
+        } catch (err: any) {
+          return { chains, code: err.code, issuer: err.cert.issuerCertificate.subject.CN };
+        } finally {
+          socket.destroy();
+        }
+      }
+      assert.deepStrictEqual(await connect({ servername: "agent1" }), { chains: 0 });
+      const refused = { chains: 1, code: "ERR_TLS_CERT_ALTNAME_INVALID", issuer: "ca1" };
+      assert.deepStrictEqual(await connect({}), refused);
+      assert.deepStrictEqual(await connect({ servername: "agent2" }), refused);
+      let issuer: unknown;
+      const checkServerIdentity = (_: string, cert: any) => void (issuer = cert.issuerCertificate.subject.CN);
+      assert.deepStrictEqual(await connect({ checkServerIdentity }), { chains: 1 });
+      assert.strictEqual(issuer, "ca1");
+    });
+  });
+
   test("reports authorized=false on hostname mismatch with rejectUnauthorized=false", async () => {
     await withServer(async port => {
       const { promise, resolve, reject } = Promise.withResolvers<{ authorized: boolean; authorizationError: string }>();
@@ -604,4 +634,34 @@ describe("Bun.connect TLS hostname verification", () => {
       listener.stop(true);
     }
   });
+});
+
+// undici passes `servername: null` when the origin's host is an IP address.
+describe("tls.connect({ servername: null }) to an IP address sends no SNI", () => {
+  for (const wrapsSocket of [false, true]) {
+    test(wrapsSocket ? "over options.socket" : "over its own connection", async () => {
+      const seen = Promise.withResolvers<unknown>();
+      const server = tls.createServer(ipSanCert, socket => {
+        seen.resolve(socket.servername);
+        socket.end();
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const options = { host: "127.0.0.1", port: (server.address() as AddressInfo).port };
+      const raw = wrapsSocket ? net.connect(options) : undefined;
+      try {
+        if (raw) await once(raw, "connect");
+        const socket = tls.connect({ ...options, socket: raw, ca: ipSanCert.cert, servername: null as any });
+        await once(socket, "secureConnect");
+        assert.deepStrictEqual(
+          { server: await seen.promise, client: socket.servername, authorized: socket.authorized },
+          { server: false, client: false, authorized: true },
+        );
+        socket.destroy();
+      } finally {
+        raw?.destroy();
+        server.close();
+      }
+    });
+  }
 });

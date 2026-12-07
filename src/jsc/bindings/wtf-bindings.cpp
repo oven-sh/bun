@@ -1,5 +1,6 @@
 #include "root.h"
 #include "wtf-bindings.h"
+#include "helpers.h"
 #include "BunTTYState.h"
 #include <wtf/StackBounds.h>
 #include <wtf/StackCheck.h>
@@ -14,9 +15,6 @@
 static_assert(WTF::maxECMAScriptTime == 8.64e15, "bun_jsc::wtf::MAX_ECMASCRIPT_TIME in WTF.rs must match");
 
 #include "wtf/SIMDUTF.h"
-#if OS(WINDOWS)
-#include <uv.h>
-#endif
 
 #if !OS(WINDOWS)
 #include <stdatomic.h>
@@ -200,11 +198,9 @@ static int ttySetMode(int fd, int mode, BunTTYState& state, int action)
 
     return rc;
 }
-#endif
 
 extern "C" int Bun__ttySetMode(int fd, int mode, void* rawState, int drain)
 {
-#if !OS(WINDOWS)
     // Copied in and out so callers can hand us an unaligned byte buffer: the
     // JS streams keep theirs in a Uint8Array.
     BunTTYState state;
@@ -216,14 +212,8 @@ extern "C" int Bun__ttySetMode(int fd, int mode, void* rawState, int drain)
     int rc = ttySetMode(fd, mode, state, drain ? TCSADRAIN : TCSANOW);
     memcpy(rawState, &state, sizeof(state));
     return rc;
-#else
-    UNUSED_PARAM(fd);
-    UNUSED_PARAM(mode);
-    UNUSED_PARAM(rawState);
-    UNUSED_PARAM(drain);
-    return 0;
-#endif
 }
+#endif
 
 extern "C" double WTF__parseDouble(const Latin1Character* string, size_t length, size_t* position)
 {
@@ -246,11 +236,15 @@ extern "C" double Bun__parseDateTimeString(const Latin1Character* string, size_t
 }
 
 namespace Bun {
-String base64URLEncodeToString(Vector<uint8_t> data)
+String base64URLEncodeToString(const Vector<uint8_t>& data)
 {
     auto size = data.size();
     size_t encodedLength = ((size * 4) + 2) / 3;
     if (!encodedLength)
+        return String();
+
+    // String::createUninitialized CRASH()es above String::MaxLength.
+    if (encodedLength > std::min(Bun__stringSyntheticAllocationLimit, static_cast<size_t>(String::MaxLength))) [[unlikely]]
         return String();
 
     std::span<Latin1Character> ptr;

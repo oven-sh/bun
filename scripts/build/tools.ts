@@ -143,13 +143,25 @@ export function findBun(os: OS): string {
  * machine is not the image the spec describes. Elsewhere clang only has to be
  * of the pin's release series (findLlvmTool).
  */
-export function checkImageTools(toolchain: { bun: string; cmake: string; clangVersion: string | undefined }): void {
+export function checkImageTools(toolchain: {
+  bun: string;
+  cmake: string | undefined;
+  clangVersion: string | undefined;
+}): void {
   const tools: [name: string, expected: string, actual: { version: string } | { reason: string }][] = [
     ["bun", pins.bun.version, getToolVersion(toolchain.bun, "--version")],
-    ["cmake", pins.cmake.version, getToolVersion(toolchain.cmake, "--version")],
     // CI runs the build with the image's node.
     ["node", pins.nodejs.version, { version: process.versions.node }],
   ];
+  // The Windows images have the cmake of Scoop's bucket.
+  if (process.platform !== "win32") {
+    const { cmake } = toolchain;
+    tools.push([
+      "cmake",
+      pins.cmake.version,
+      cmake === undefined ? { reason: "missing" } : getToolVersion(cmake, "--version"),
+    ]);
+  }
   // An explicit LLVM directory is its own pin (see toolchainOverride).
   if (toolchainOverride.llvm === undefined) {
     const version = toolchain.clangVersion;
@@ -240,12 +252,11 @@ export type IdentifiedTool = "cc" | "cxx" | "hostCc" | "nasm" | "ld";
  * replacing a tool rebuilds what that tool produced and nothing else. The Rust
  * units get the same from the rustc version and commit in their hash.
  *
- * ninja cannot see a replaced tool on its own. A command line names the tool
+ * A replaced tool does not show otherwise. A command line names the tool
  * by path, and an upgrade behind a stable path (a package manager's `current`
  * link, a Homebrew `opt/` symlink, /usr/bin) leaves the path, and so the
- * command, unchanged. Naming the binary as an input does not help either: a
- * freshly installed binary keeps its packaged mtime, which is usually older
- * than the objects it should invalidate. The build directory then holds
+ * command, unchanged, and the file at that path can be a launcher that does
+ * not change with it. The build directory then holds
  * objects from two compilers, and with LTO their bitcode meets in one link —
  * LLVM 21's next to LLVM 23's failed with `undefined symbol: hwy::Abort`.
  *
@@ -256,7 +267,7 @@ export function toolIdentityFile(cfg: Config, tool: IdentifiedTool): string {
   return resolve(cfg.buildDir, "toolchain-identity", `${tool}.txt`);
 }
 
-/** Called by configure, before ninja runs. An unchanged tool keeps its file's mtime and rebuilds nothing. */
+/** Called by configure, before the build runs. An unchanged tool keeps its file's mtime and rebuilds nothing. */
 export function writeToolIdentities(cfg: Config): void {
   const tools: IdentifiedTool[] = ["cc", "cxx", "hostCc", "nasm", "ld"];
   for (const tool of tools) {
@@ -502,9 +513,6 @@ function findLlvmTool(
  * (clang-cl, llvm-lib, lld-link, llvm-rc) even when the host is linux/macOS,
  * since those all ship in every LLVM distribution and are inherently
  * cross-capable. Defaults to the host (native build).
- *
- * zig/bun/esbuild are resolved separately (they come from cache/, not PATH)
- * so pass them in as placeholders for now; they'll be filled by downloaders.
  */
 export function resolveLlvmToolchain(
   os: OS,
@@ -517,7 +525,6 @@ export function resolveLlvmToolchain(
   | "hostCc"
   | "hostCxx"
   | "ar"
-  | "ranlib"
   | "ld"
   | "ld64Lld"
   | "rustLlvmVersion"
@@ -532,7 +539,6 @@ export function resolveLlvmToolchain(
   | "dsymutil"
   | "ccache"
   | "rc"
-  | "mt"
   | "nasm"
   | "clangVersion"
   | "clangResourceDir"
@@ -599,17 +605,6 @@ export function resolveLlvmToolchain(
     required: true,
   })?.path;
 
-  // ranlib: llvm-ranlib (unix hosts only — llvm-lib targets don't need it).
-  // Needed for nested cmake builds (CMAKE_RANLIB). llvm-ar's `s` flag does the
-  // same thing for our direct archives, but deps may call ranlib explicitly.
-  let ranlib: string | undefined;
-  if (os !== "windows") {
-    ranlib = findLlvmTool("llvm-ranlib", paths, os, {
-      checkVersion: false,
-      required: true,
-    })?.path;
-  }
-
   // ld: lld-link for windows targets, ld.lld on Linux (passed as --ld-path=).
   // On Darwin clang drives the system linker directly.
   let ld: string;
@@ -663,21 +658,13 @@ export function resolveLlvmToolchain(
     dsymutil = findLlvmTool("dsymutil", paths, os, { checkVersion: false, required: false })?.path;
   }
 
-  // rc/mt: windows targets only. Passed to nested cmake — when
-  // CMAKE_C_COMPILER is an explicit path, cmake's find_program for these
-  // may not search the compiler's directory, so we resolve them here and
-  // pass explicitly. rc is required (cmake's try_compile on windows uses
-  // it, and the final link embeds windows-app-info.res); mt is optional
-  // (not all LLVM distros ship it — source.ts sets
-  // CMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY as fallback).
+  // rc: windows targets only (the final link embeds windows-app-info.res).
   let rc: string | undefined;
-  let mt: string | undefined;
   if (msvcTarget) {
     rc = findLlvmTool("llvm-rc", paths, os, { checkVersion: false, required: true })?.path;
-    mt = findLlvmTool("llvm-mt", paths, os, { checkVersion: false, required: false })?.path;
   }
 
-  // nasm: BoringSSL win-x64 and libjpeg-turbo x86_64 SIMD; compile.ts:nasm() asserts at the use site.
+  // nasm: BoringSSL win-x64; compile.ts:nasm() asserts at the use site.
   const nasm = findTool({
     names: ["nasm"],
     required: false,
@@ -709,7 +696,6 @@ export function resolveLlvmToolchain(
     hostCc,
     hostCxx,
     ar,
-    ranlib,
     ld,
     ld64Lld,
     rustLlvmVersion,
@@ -724,7 +710,6 @@ export function resolveLlvmToolchain(
     dsymutil,
     ccache,
     rc,
-    mt,
     nasm,
   };
 }
@@ -733,17 +718,12 @@ export function resolveLlvmToolchain(
  * Find an arbitrary system tool (not LLVM-specific).
  * Thin wrapper for convenience.
  */
-export function findSystemTool(name: string, opts?: { required?: boolean; hint?: string }): string | undefined {
-  const spec: ToolSpec = {
-    names: [name],
-    required: opts?.required ?? false,
-  };
-  if (opts?.hint !== undefined) spec.hint = opts.hint;
-  return findTool(spec)?.path;
+export function findSystemTool(name: string): string | undefined {
+  return findTool({ names: [name], required: false })?.path;
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// Rust toolchain (cargo) — needed for lolhtml only
+// Rust toolchain (cargo)
 // ───────────────────────────────────────────────────────────────────────────
 
 export interface CargoToolchain {
@@ -782,10 +762,12 @@ export function probeRustToolchain(os: OS): {
   // it evidently did more than that check: every build job of CI build 91391
   // spent 34-36s in here without a line of output. Skip when there's no
   // pinned channel or no rustup — the `rustc` queries below will just use
-  // whatever's there.
+  // whatever's there — and when the pinned toolchain is already complete: the
+  // check of the manifest goes to the network, and on a bad day that alone
+  // took 22 to 63s of every build on a machine that had everything.
   const rustup = findTool({ names: ["rustup"], paths: [join(cargoHome, "bin")], required: false })?.path;
   const channel = readRustToolchainChannel();
-  if (rustup !== undefined && channel !== undefined) {
+  if (rustup !== undefined && channel !== undefined && !pinnedToolchainIsInstalled(channel)) {
     const started = performance.now();
     spawnSync(
       rustup,
@@ -811,9 +793,9 @@ export function probeRustToolchain(os: OS): {
   // ensured. Without it the proxy, running in the repo root, applies
   // rust-toolchain.toml in full: besides selecting the channel it installs
   // every entry of its `components` and `targets` lists that is missing
-  // (rustfmt, clippy, miri and the std of 11 targets — ~2.4 GB),
+  // (rustfmt, clippy, miri and the std of 12 targets — ~2.5 GB),
   // with its output piped into nowhere here. The build itself installs what
-  // it needs (rust-src above, the target's std in the rust_build_cross rule),
+  // it needs (rust-src above: it compiles std from source),
   // and the toml still applies to anyone running cargo directly. Generous
   // timeout: without rustup there is no pre-flight and this proxy invocation
   // may still be the one that auto-installs the channel.
@@ -836,6 +818,23 @@ export function probeRustToolchain(os: OS): {
   const rustHostTriple = vv.match(/^host:\s*(\S+)/m)?.[1];
   const rustLlvmVersion = vv.match(/^LLVM version:\s*(\d+\.\d+\.\d+)/m)?.[1];
   return { rustLlvmVersion, rustSysroot: sysroot, rustHostTriple };
+}
+
+/**
+ * The toolchain of a dated channel never changes, so once rustup has recorded
+ * what the pre-flight asks for (`lib/rustlib/components`, written when a
+ * component is in place) there is nothing left to ask.
+ */
+function pinnedToolchainIsInstalled(channel: string): boolean {
+  if (!/-\d{4}-\d{2}-\d{2}$/.test(channel)) return false;
+  const toolchains = join(process.env.RUSTUP_HOME ?? join(homedir(), ".rustup"), "toolchains");
+  if (!existsSync(toolchains)) return false;
+  return readdirSync(toolchains).some(name => {
+    const list = join(toolchains, name, "lib", "rustlib", "components");
+    if (!name.startsWith(`${channel}-`) || !existsSync(list)) return false;
+    const components = readFileSync(list, "utf8").split("\n");
+    return ["rustc-", "cargo-", "rust-std-", "rust-src"].every(prefix => components.some(c => c.startsWith(prefix)));
+  });
 }
 
 /**

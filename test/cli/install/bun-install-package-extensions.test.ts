@@ -1,10 +1,10 @@
 import { file, spawn, write } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, symlinkSync } from "fs";
+import { existsSync, mkdirSync, readdirSync, symlinkSync } from "fs";
 import { realpath, rm } from "fs/promises";
 import { bunEnv, bunExe } from "harness";
 import { basename, dirname, join } from "path";
-import { TestRegistry } from "registry";
+import { installEnv, TestRegistry } from "registry";
 
 // `packageExtensions` in the root package.json adds dependencies and peer dependencies that a
 // registry package forgot to declare. The fixtures `a-dep`, `no-deps`, `peer-no-deps` and
@@ -80,7 +80,8 @@ async function project(linker: Linker, bunfigOpts: { saveTextLockfile?: boolean 
     async resolvedFrom(name: string, version: string, dependency: string): Promise<string | undefined> {
       let nodeModules = join(dir, "node_modules");
       if (linker === "isolated") {
-        // Through the root's link: added peers rename the entry, and the one it replaces stays in the store.
+        // Read through the root's link, because added peers rename the entry, and the entry that it replaces stays in
+        // the store.
         nodeModules = dirname(await realpath(join(nodeModules, name)));
         expect(basename(dirname(nodeModules))).toStartWith(`${name}@${version}`);
       }
@@ -155,7 +156,7 @@ describe.each(["hoisted", "isolated"] as const)("packageExtensions (%s)", linker
     expect((await app.lock()).packageExtensions).toEqual({
       "a-dep@1.0.3": { peerDependencies: ["left-pad", "no-deps", "peer-no-deps"] },
     });
-    // The required peer is what the root provides. Nobody provides the optional ones.
+    // The root provides the required peer. Nobody provides the optional ones.
     expect(await app.locked()).toEqual(["a-dep@1.0.3", "peer-no-deps@1.0.1"]);
     expect(await app.resolvedFrom("a-dep", "1.0.3", "peer-no-deps")).toBe("1.0.1");
     expect(await app.resolvedFrom("a-dep", "1.0.3", "left-pad")).toBeUndefined();
@@ -164,7 +165,7 @@ describe.each(["hoisted", "isolated"] as const)("packageExtensions (%s)", linker
     await app.install(manifest, false, "--frozen-lockfile");
   });
 
-  test.concurrent("what the package declares itself wins", async () => {
+  test.concurrent("the package's own declaration wins", async () => {
     const app = await project(linker);
     await app.install(
       {
@@ -265,21 +266,24 @@ describe.each(["hoisted", "isolated"] as const)("packageExtensions (%s)", linker
     expect(await loadable()).toEqual([]);
   });
 
-  // bun.lock says which rows were added, so a row the package declares is not taken for one.
-  test.concurrent("removing a key that repeats what the package declares keeps the package's row", async () => {
-    const app = await project(linker);
-    const dependencies = { "one-fixed-dep": "1.0.0" };
-    await app.install({ dependencies }, true);
-    const without = await app.lockText();
+  // bun.lock records which dependencies were added, so one that the package declares isn't mistaken for an added one.
+  test.concurrent(
+    "removing a key that repeats the package's own declaration keeps the package's dependency",
+    async () => {
+      const app = await project(linker);
+      const dependencies = { "one-fixed-dep": "1.0.0" };
+      await app.install({ dependencies }, true);
+      const without = await app.lockText();
 
-    await app.install(
-      { dependencies, packageExtensions: { "one-fixed-dep": { dependencies: { "no-deps": "1.0.0" } } } },
-      false,
-    );
-    expect(await app.lockText()).toBe(without);
-    await app.install({ dependencies }, false);
-    expect(await app.entry("one-fixed-dep")).toEqual({ dependencies: { "no-deps": "1.0.0" } });
-  });
+      await app.install(
+        { dependencies, packageExtensions: { "one-fixed-dep": { dependencies: { "no-deps": "1.0.0" } } } },
+        false,
+      );
+      expect(await app.lockText()).toBe(without);
+      await app.install({ dependencies }, false);
+      expect(await app.entry("one-fixed-dep")).toEqual({ dependencies: { "no-deps": "1.0.0" } });
+    },
+  );
 
   test.concurrent("makes a peer that the package declares optional, and required again", async () => {
     const app = await project(linker);
@@ -309,6 +313,26 @@ describe.each(["hoisted", "isolated"] as const)("packageExtensions (%s)", linker
       peerDependencies: { "no-deps": "^1.0.0" },
       optionalPeers: ["no-deps"],
     });
+  });
+
+  test.concurrent("removing the key that made `catalog:` peers optional resolves them to `latest`", async () => {
+    const app = await project(linker);
+    const dependencies = { "peer-deps-fixed": "1.0.0" };
+    await app.install({ dependencies }, true);
+
+    const lock = await app.lock();
+    // While the queue waits for the manifest of `a-dep`, the look-ahead reads the cached one of `no-deps`.
+    const optionalPeers = ["a-dep", "no-deps"];
+    lock.packages["peer-deps-fixed"][2] = {
+      peerDependencies: { "a-dep": "catalog:", "no-deps": "catalog:" },
+      optionalPeers,
+    };
+    delete lock.packages["no-deps"];
+    lock.packageExtensions = { "peer-deps-fixed@1.0.0": { optionalPeers } };
+    await write(join(app.dir, "bun.lock"), JSON.stringify(lock));
+
+    await app.install({ dependencies }, true);
+    expect(await app.locked()).toEqual(["a-dep@1.0.10", "no-deps@2.0.0", "peer-deps-fixed@1.0.0"]);
   });
 
   test.concurrent("an override applies to an added dependency", async () => {
@@ -392,7 +416,7 @@ describe.each(["hoisted", "isolated"] as const)("packageExtensions (%s)", linker
     await app.install(manifest, false);
   });
 
-  test.concurrent("bun.lockb records what was added as well", async () => {
+  test.concurrent("bun.lockb also records what was added", async () => {
     const app = await project(linker, { saveTextLockfile: false });
     const extended = (version: string) => ({
       dependencies: { "a-dep": "1.0.5" },
@@ -413,6 +437,47 @@ describe.each(["hoisted", "isolated"] as const)("packageExtensions (%s)", linker
     await app.install({ dependencies: { "a-dep": "1.0.5" } }, false, "--frozen-lockfile");
   });
 });
+
+// The override resolves the added no-deps at once, from the manifest in the cache. The key resolves it again, which
+// has to wait for left-pad.
+test.concurrent.each(["hoisted", "isolated"] as const)(
+  "the tarball of an added dependency arrives while the dependency waits (%s)",
+  async linker => {
+    let dir = "";
+    using slow = new TestRegistry({
+      async intercept({ url }) {
+        if (!url.endsWith("/left-pad")) return;
+        const deadline = Date.now() + 30_000;
+        while (!readdirSync(join(dir, ".bun-cache")).some(name => name.startsWith("no-deps@2.0.0"))) {
+          if (Date.now() > deadline) throw new Error("no-deps@2.0.0 did not reach the cache");
+          await Bun.sleep(1);
+        }
+      },
+    });
+    await slow.start();
+    dir = (await slow.createTestDir({ bunfigOpts: { linker } })).packageDir;
+    const install = async (manifest: Manifest) => {
+      await write(join(dir, "package.json"), JSON.stringify(manifest));
+      await using proc = spawn({ cmd: [bunExe(), "install"], cwd: dir, env: installEnv(dir), stderr: "pipe" });
+      const [err, , exitCode] = await Promise.all([proc.stderr.text(), proc.stdout.text(), proc.exited]);
+      expect(err).toContain("Saved lockfile");
+      expect(exitCode).toBe(0);
+    };
+
+    const dependencies = { "a-dep": "1.0.5", "one-fixed-dep": "1.0.0" };
+    await install({ dependencies });
+    await install({
+      dependencies: { ...dependencies, "left-pad": "1.0.0" },
+      overrides: { "no-deps": "2.0.0" },
+      packageExtensions: { "a-dep": { dependencies: { "no-deps": "^1.0.0" } } },
+    });
+    const { packages } = Bun.JSON5.parse(await file(join(dir, "bun.lock")).text()) as any;
+    expect([packages["a-dep"][2], packages["no-deps"][0]]).toEqual([
+      { dependencies: { "no-deps": "^1.0.0" } },
+      "no-deps@2.0.0",
+    ]);
+  },
+);
 
 test.concurrent("the same name in several groups follows the rules of a manifest", async () => {
   const app = await project("hoisted");
@@ -452,7 +517,7 @@ test.concurrent("a key with a mistake is ignored with a warning", async () => {
         "a-dep@not a range": { dependencies },
         "a-dep@": { dependencies },
         "": { dependencies },
-        // Read against the extended package, these would not mean what they say.
+        // Read against the extended package, these wouldn't mean what they say.
         "a-dep@1.x": { dependencies: { "no-deps": "file:./no-deps" } },
         "a-dep@^1": { dependencies: { "no-deps": "link:./no-deps" } },
         "a-dep@~1": { dependencies: { "no-deps": "workspace:*" } },
@@ -512,7 +577,7 @@ test.concurrent("only the root package.json is read", async () => {
   expect(exitCode).toBe(0);
 });
 
-test.concurrent("what no key adds any more is unlinked from the extended package only", async () => {
+test.concurrent("a dependency that no key adds anymore is only unlinked from the extended package", async () => {
   const root = { name: "app", workspaces: ["packages/*"], dependencies: { "a-dep": "1.0.5" } };
   const { packageDir, packageJson } = await registry.createTestDir({
     bunfigOpts: { linker: "isolated" },

@@ -10,15 +10,20 @@ import path from "node:path";
 // to keep protectedObjectTypeCounts/protectedObjectCount user-visible.
 
 describe.concurrent("Strong handles are backed by StrongRootBlock", () => {
-  // SQL statements drop their cached-Structure Strongs from JSCell destructors, i.e. mid-sweep;
-  // emptying and unlinking a block from there must not touch sibling cells (debug builds assert).
+  // A SQL connection drops its cached statements, each with a Strong on its row Structure, from its JSCell
+  // destructor, i.e. mid-sweep; emptying and unlinking a block from there must not touch sibling cells
+  // (debug builds assert).
   test("blocks emptied from sweep-time finalizers are released", async () => {
     const fixture = path.join(import.meta.dir, "../../sql/postgres-statement-structure-gc.fixture.ts");
     await using proc = Bun.spawn({ cmd: [bunExe(), fixture], env: bunEnv, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
-    const { count, protectedWhileHeld, protectedAfter } = JSON.parse(stdout.trim().split("\n").at(-1)!);
+    const { count, protectedWhileHeld, protectedAfterClose, protectedAfter } = JSON.parse(
+      stdout.trim().split("\n").at(-1)!,
+    );
     expect(protectedWhileHeld).toBeGreaterThanOrEqual(count);
+    // close() released none, so it is the collection that does.
+    expect(protectedAfterClose).toBeGreaterThanOrEqual(count);
     expect(protectedAfter).toBeLessThan(10);
     expect(exitCode).toBe(0);
   });
@@ -60,6 +65,26 @@ describe.concurrent("Strong handles are backed by StrongRootBlock", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([
+    ["setInterval", "this._repeat = null"],
+    ["setInterval", "this._idleTimeout = -1"],
+    ["setTimeout", "this._repeat = -1"],
+    ["setTimeout", "this._idleTimeout = -1; this.refresh()"],
+    ["setTimeout", "queueMicrotask(() => { this._idleTimeout = -1; this.refresh(); })"],
+  ])("%s is not rooted after its callback ends it with %s", async (set, body) => {
+    const src = `
+      const { heapStats } = require("bun:jsc");
+      // Not the completion value of the script, which -e roots.
+      const timer = ${set}(function () {
+        ${body};
+        setImmediate(() => console.log("rooted:", heapStats().protectedObjectTypeCounts.Timeout || 0));
+      }, 1);
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "rooted: 0\n", stderr: "", exitCode: 0 });
+  });
+
   for (const kind of ["setTimeout", "setInterval", "setImmediate"] as const) {
     test(`${kind}: callback stays reachable across GC while armed`, async () => {
       const body =
@@ -86,6 +111,30 @@ describe.concurrent("Strong handles are backed by StrongRootBlock", () => {
   }
 });
 
+test.concurrent.each([
+  ["callback", "setImmediate(() => held)"],
+  ["only argument", "setImmediate(noop, held)"],
+  ["arguments", "setImmediate(noop, held, 1)"],
+])("an Immediate that has run lets go of its %s", async (_, schedule) => {
+  const src = `
+    const refs = [];
+    const noop = () => {};
+    globalThis.immediates = Array.from({ length: 100 }, () => {
+      const held = {};
+      refs.push(new WeakRef(held));
+      return ${schedule};
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    Bun.gc(true);
+    console.log(refs.filter(ref => ref.deref()).length);
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(Number.parseInt(stdout)).toBeLessThan(10);
+  expect(exitCode).toBe(0);
+});
+
 describe.concurrent("AbortSignal.timeout is released when its wrapper is collected", () => {
   test("dropped signals without listeners free their native timer", async () => {
     const src = `
@@ -106,7 +155,8 @@ describe.concurrent("AbortSignal.timeout is released when its wrapper is collect
       console.log(JSON.stringify({ deltaMB: (after - before) / (1024 * 1024) }));
       process.exit(0);
     `;
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env: bunEnv, stderr: "pipe" });
+    const env = { ...bunEnv, WebKitMallocForceEnabled: "1" };
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env, stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
     const { deltaMB } = JSON.parse(stdout);

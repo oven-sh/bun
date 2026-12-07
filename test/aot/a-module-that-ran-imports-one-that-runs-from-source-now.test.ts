@@ -1,0 +1,44 @@
+import { expect } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { run } from "./harness/run";
+import { test } from "./supported";
+
+const importerOf = (name: string, imported: string) =>
+  `import { value as inner } from "./${imported}.mjs";\nexport const value = () => "${name} " + inner();`;
+
+const load = (file: string) =>
+  `try { console.log("|", (await import("./${file}.mjs")).value()); } catch (error) { console.log("|", String(error).split("\\n")[0]); }`;
+
+for (const flags of [[], ["--isolate"], ["--rerun-each=2"]]) {
+  test.concurrent(
+    `the mock lacks the name ${flags.join(" ")}`,
+    async () => {
+      using dir = tempDir("aot-module-that-ran", {
+        "package.json": `{ "name": "module-that-ran" }`,
+        "mocked.cjs": `for (const name of ["one"].concat(globalThis.more ? ["four"] : [])) exports[name] = name;`,
+        "reader.mjs": `import { one } from "./mocked.cjs";\nexport const value = () => "reader " + one;`,
+        "middle.mjs": importerOf("middle", "reader"),
+        "top.mjs": importerOf("top", "middle"),
+        "four.mjs": `import { four } from "./mocked.cjs";\nexport const value = () => "four " + four;`,
+        "both.mjs": `import { value as middle } from "./middle.mjs";\nimport { value as four } from "./four.mjs";\nexport const value = () => "both " + middle() + four();`,
+        "a.test.mjs": `import { test } from "bun:test";\nimport { value } from "./top.mjs";\ntest("top", () => console.log("|", value()));`,
+        "b.test.mjs": `import { test, vi } from "bun:test";
+test("loads", async () => {
+  ${load("both")}
+  vi.doMock("./mocked.cjs", () => ({ two: "mock" }));
+  ${load("both")}
+  delete require.cache[require.resolve("./mocked.cjs")];
+  ${load("top")}
+});`,
+      });
+      const seenWith = async (...more: string[]) => {
+        const { stdout, exitCode } = await run([bunExe(), "test", ...more, ...flags], String(dir), bunEnv);
+        return { lines: stdout.split("\n").filter(line => line.startsWith("|")), exitCode };
+      };
+      const [plain, compiled] = await Promise.all([seenWith(), seenWith("--aot")]);
+      expect(plain.exitCode).toBe(0);
+      expect(compiled).toEqual(plain);
+    },
+    120_000,
+  );
+}

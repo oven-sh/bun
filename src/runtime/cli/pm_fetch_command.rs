@@ -2,9 +2,9 @@ use bstr::BStr;
 
 use bun_core::{Global, Output};
 use bun_install::package_manager_real::{
-    PackageManager, get_cache_directory_and_abs_path, package_manager_options::LogLevel,
-    populate_package_cache,
+    PackageManager, get_cache_directory, populate_package_cache,
 };
+use bun_paths::without_trailing_sep;
 
 use crate::cli::Command;
 
@@ -13,7 +13,7 @@ pub(crate) fn exec(
     pm: &mut PackageManager,
     original_cwd: &[u8],
 ) -> crate::Result<()> {
-    // Off under `--silent` and `--no-summary`; `fetch` clears the flag it reads.
+    // False with `--silent` and `--no-summary`. Read it now, because `fetch` clears the flag.
     let print_summary = pm.options.should_print_command_name();
     // Read before calling `fetch`, which sets `dry_run` for its own use.
     let dry_run = pm.options.dry_run;
@@ -29,15 +29,13 @@ pub(crate) fn exec(
     let start_time = ctx.start_time;
     let summary = populate_package_cache::fetch(pm, ctx, original_cwd)?;
 
-    let _ = pm
-        .log_mut()
-        .print(std::ptr::from_mut(Output::error_writer()));
-    if pm.log_mut().has_errors() || pm.any_failed_to_install {
+    let _ = pm.log.print(Output::error_writer());
+    if pm.log.has_errors() || pm.any_failed_to_install {
         Global::exit(1);
     }
 
-    // Nothing is linked or run here, so the scan is left to the command that does.
-    if pm.options.security_scanner.is_some() && pm.options.log_level != LogLevel::Silent {
+    // Nothing is linked or run here, so the scan is left to the command that links.
+    if pm.options.security_scanner.is_some() && pm.options.log_level.is_verbose() {
         bun_core::note!(
             "packages are not scanned until <b>bun install<r> runs the security scanner"
         );
@@ -66,8 +64,8 @@ pub(crate) fn exec(
     Output::print_start_end_stdout(start_time, bun_core::time::nano_timestamp());
     bun_core::pretty!("<r>\n");
 
-    let (_, cache_dir) = get_cache_directory_and_abs_path(pm);
-    bun_core::prettyln!("<d>Cache: {}<r>", BStr::new(cache_dir.slice()));
+    let cache_dir = without_trailing_sep(&get_cache_directory(pm).path);
+    bun_core::prettyln!("<d>Cache: {}<r>", BStr::new(cache_dir));
     Output::flush();
 
     Ok(())

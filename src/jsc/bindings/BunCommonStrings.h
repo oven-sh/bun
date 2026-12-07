@@ -96,6 +96,7 @@
     macro(binaryTypeNodeBuffer, "nodebuffer") \
     macro(binaryTypeUint8Array, "uint8array") \
     macro(buffer, "buffer") \
+    macro(fetchBasic, "basic") \
     macro(fetchCors, "cors") \
     macro(fetchFollow, "follow") \
     macro(fetchForceCache, "force-cache") \
@@ -116,12 +117,12 @@
     macro(lax, "lax") \
     macro(mockResultIncomplete, "incomplete") \
     macro(none, "none") \
-    macro(protocolHttp, "http") \
-    macro(protocolHttps, "https") \
     macro(quicDatagramAbandoned, "abandoned") \
     macro(quicDatagramAcknowledged, "acknowledged") \
     macro(quicDatagramLost, "lost") \
     macro(s3Error, "S3Error") \
+    macro(mySQLError, "MySQLError") \
+    macro(postgresError, "PostgresError") \
     macro(strict, "strict") \
     macro(jwkCrv, "crv") \
     macro(jwkD, "d") \

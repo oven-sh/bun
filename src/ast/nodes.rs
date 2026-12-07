@@ -7,7 +7,7 @@ use bun_collections::{ArrayHashMap, AutoContext, MultiArrayList, StringHashMap};
 use bun_core::Output;
 
 use crate::char_freq::CHAR_FREQ_COUNT;
-use crate::{Binding, E, Expr, Index, Ref, Scope, Stmt, symbol};
+use crate::{Binding, E, Expr, Index, Ref, Stmt, symbol};
 
 pub use crate::flags as Flags;
 
@@ -72,11 +72,7 @@ impl<T> StoreRef<T> {
     /// constants). Mutation through the resulting `StoreRef` is UB.
     #[inline]
     pub const fn from_static(r: &'static T) -> Self {
-        // SAFETY: `r` is a non-null, aligned, dereferenceable `'static`
-        // reference. Provenance is shared/read-only: the pointee is *never*
-        // written through — `DerefMut` on a `StoreRef` produced here is UB and
-        // callers must not do so (audited: only `Deref`/`get()` reads occur).
-        StoreRef(unsafe { NonNull::new_unchecked(core::ptr::from_ref(r).cast_mut()) })
+        StoreRef(NonNull::from_ref(r))
     }
     /// Borrow the pointee (explicit form of `Deref`).
     #[inline]
@@ -185,10 +181,8 @@ impl StoreStr {
     #[inline]
     pub const fn new(s: &[u8]) -> Self {
         debug_assert!(s.len() <= u32::MAX as usize);
-        // SAFETY: `&[u8]` always has a non-null data pointer.
-        let ptr = unsafe { NonNull::new_unchecked(s.as_ptr().cast_mut()) };
         StoreStr {
-            ptr,
+            ptr: NonNull::from_ref(s).cast(),
             len: s.len() as u32,
         }
     }
@@ -362,10 +356,8 @@ impl<T> StoreSlice<T> {
     #[inline]
     pub const fn new(s: &[T]) -> Self {
         debug_assert!(s.len() <= u32::MAX as usize);
-        // SAFETY: `&[T]` always has a non-null data pointer.
-        let ptr = unsafe { NonNull::new_unchecked(s.as_ptr().cast_mut()) };
         StoreSlice {
-            ptr,
+            ptr: NonNull::from_ref(s).cast(),
             len: s.len() as u32,
         }
     }
@@ -376,17 +368,10 @@ impl<T> StoreSlice<T> {
     #[inline]
     pub fn new_mut(s: &mut [T]) -> Self {
         debug_assert!(s.len() <= u32::MAX as usize);
-        // SAFETY: `&mut [T]` always has a non-null data pointer.
-        let ptr = unsafe { NonNull::new_unchecked(s.as_mut_ptr()) };
         StoreSlice {
-            ptr,
+            ptr: NonNull::from_mut(s).cast(),
             len: s.len() as u32,
         }
-    }
-
-    #[inline]
-    pub const fn as_ptr(self) -> *const T {
-        self.ptr.as_ptr()
     }
 
     /// Re-borrow as `&[T]`. Same safety contract as `StoreStr::slice` /
@@ -569,6 +554,7 @@ impl Default for LocRef {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct ClauseItem {
     /// The local alias used for the imported/exported symbol in the current module.
     /// For imports: `import { foo as bar }` - "bar" is the alias
@@ -698,6 +684,7 @@ pub struct Catch {
 pub struct Finally {
     pub loc: crate::Loc,
     pub stmts: StmtNodeList,
+    pub body_loc: crate::Loc,
 }
 
 pub struct Case {
@@ -970,7 +957,7 @@ impl DeclaredSymbol {
         ctx: &mut C,
         f: impl Fn(&mut C, Ref),
     ) {
-        let entries = decls.entries.slice();
+        let entries = &decls.entries;
         let is_top_level: &[bool] = entries.items::<"is_top_level", bool>();
         let refs: &[Ref] = entries.items::<"ref_", Ref>();
 
@@ -1010,7 +997,8 @@ pub type DependencyList = bun_alloc::AstVec<Dependency>;
 /// splitting.
 pub struct Part {
     pub stmts: StoreSlice<Stmt>,
-    pub scopes: StoreSlice<*mut Scope>, // TODO: &'bump mut [&'bump mut Scope]
+    /// `start..end` in the module scope's `children`.
+    pub scopes: [u32; 2],
 
     /// Each is an index into the file-level import record list
     pub import_record_indices: PartImportRecordIndices,
@@ -1087,7 +1075,7 @@ impl Default for Part {
     fn default() -> Self {
         Self {
             stmts: StoreSlice::EMPTY,
-            scopes: StoreSlice::EMPTY,
+            scopes: [0, 0],
             import_record_indices: PartImportRecordIndices::new_in(bun_alloc::AstAlloc),
             declared_symbols: DeclaredSymbolList::default(),
             symbol_uses: PartSymbolUseMap::default(),

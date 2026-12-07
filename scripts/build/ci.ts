@@ -7,133 +7,39 @@
  * whichever of them wrote them.
  */
 
-import { spawn as nodeSpawn, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, relative, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isBuildkite, markBuildkiteStepReported, reportAnnotationToBuildkite } from "../buildkite.ts";
 import { formatAnnotationToHtml, parseAnnotations } from "./annotations.ts";
 import { bunExeName, shouldStrip, type BunOutput } from "./bun.ts";
 import type { Config } from "./config.ts";
-import { webkitTestFFIPath } from "./deps/webkit.ts";
-import { BuildError } from "./error.ts";
+import { webkitAotFile, webkitJSCPath, webkitTestAotPath, webkitTestFFIPath } from "./deps/webkit.ts";
+import { assert, BuildError } from "./error.ts";
 import { crossFeaturesJson } from "./features-json.ts";
 import { linkerMapOutputs, orderFilePath, usesOrderFile } from "./flags.ts";
 
-interface SpawnAnnotatedOptions {
-  /** Working directory for the subprocess. */
-  cwd?: string;
-  /** Label for duration printing (defaults to basename of command). */
-  label?: string;
-  /** Environment variables for the subprocess. */
-  env?: NodeJS.ProcessEnv;
-}
-
 /**
- * Spawn a subprocess with CI output handling. Only call this in CI —
- * locally use plain spawnSync for zero-overhead no-ops.
- *
- * Tees stdout/stderr to the terminal AND a buffer. On non-zero exit,
- * parses the buffer for compiler errors (rustc/clang/cmake) and posts each
- * as a Buildkite annotation. If nothing parseable is found, posts a generic
- * "build failed" annotation with the full output. Prints duration at end.
- *
- * Exits the process with the subprocess's exit code on failure.
- * Returns only on success.
+ * Parses what a failed build printed for compiler errors (rustc/clang) and
+ * posts each as a Buildkite annotation. If nothing parseable is found, posts
+ * a generic "build failed" annotation with the full output.
  */
-export async function spawnWithAnnotations(
-  command: string,
-  args: string[],
-  opts: SpawnAnnotatedOptions = {},
-): Promise<void> {
-  const label = opts.label ?? command;
-
-  const child = nodeSpawn(command, args, {
-    stdio: "pipe",
-    cwd: opts.cwd,
-    env: opts.env,
-  });
-
-  // Kill child on parent signals so ninja doesn't linger.
-  let killedManually = false;
-  const onKill = () => {
-    if (!child.killed) {
-      killedManually = true;
-      child.kill();
-    }
-  };
-  if (process.platform !== "win32") {
-    process.once("beforeExit", onKill);
-    process.once("SIGINT", onKill);
-    process.once("SIGTERM", onKill);
-  }
-  const clearOnKill = () => {
-    process.off("beforeExit", onKill);
-    process.off("SIGINT", onKill);
-    process.off("SIGTERM", onKill);
-  };
-
-  const start = Date.now();
-  let buffer = "";
-
-  // Tee: write to terminal live AND buffer for later annotation parsing.
-  const stdout = new Promise<void>(resolve => {
-    child.stdout!.on("end", resolve);
-    child.stdout!.on("data", (chunk: Buffer) => {
-      buffer += chunk.toString();
-      process.stdout.write(chunk);
-    });
-  });
-  const stderr = new Promise<void>(resolve => {
-    child.stderr!.on("end", resolve);
-    child.stderr!.on("data", (chunk: Buffer) => {
-      buffer += chunk.toString();
-      process.stderr.write(chunk);
-    });
-  });
-
-  const { exitCode, signalCode, error } = await new Promise<{
-    exitCode: number | null;
-    signalCode: NodeJS.Signals | null;
-    error?: Error;
-  }>(resolve => {
-    child.on("error", error => {
-      clearOnKill();
-      resolve({ exitCode: null, signalCode: null, error });
-    });
-    child.on("exit", (exitCode, signalCode) => {
-      clearOnKill();
-      resolve({ exitCode, signalCode });
-    });
-  });
-
-  await Promise.all([stdout, stderr]);
-
-  const elapsed = Date.now() - start;
-  const elapsedStr =
-    elapsed > 60000 ? `${(elapsed / 60000).toFixed(2)} minutes` : `${(elapsed / 1000).toFixed(2)} seconds`;
-  console.log(`${label} took ${elapsedStr}`);
-
-  if (error) {
-    console.error(`Failed to spawn ${command}: ${error.message}`);
-    process.exit(127);
-  }
-
-  if (exitCode === 0) return;
-
-  // ─── Failure: report annotations to Buildkite ───
+export function reportBuildFailure(output: string): void {
   if (isBuildkite) {
     let annotated = false;
     try {
-      // In piped mode, ninja prints ALL command output including successful
-      // jobs — so the buffer contains dep cmake deprecation warnings from
-      // vendored CMakeLists.txt we don't control. Keep dep errors (broken
-      // compiler, bad flags) since those are actionable; drop dep warnings.
-      const annotatable = buffer
-        .split("\n")
-        .filter(line => !/^\[[\w-]+\]\s+CMake (Deprecation )?Warning/i.test(line.replace(/\x1b\[[0-9;]*m/g, "")))
-        .join("\n");
-      const { annotations } = parseAnnotations(annotatable);
+      const { annotations } = parseAnnotations(output);
       for (const ann of annotations) {
         reportAnnotationToBuildkite({
           priority: 10,
@@ -147,12 +53,12 @@ export async function spawnWithAnnotations(
     }
 
     // Nothing matched the compiler-error regexes → post a generic annotation
-    // with the full buffered output so there's still a PR-visible signal.
+    // with the full output so there's still a PR-visible signal.
     if (!annotated) {
       const content = formatAnnotationToHtml({
         filename: relative(process.cwd(), fileURLToPath(import.meta.url)),
         title: "build failed",
-        content: buffer,
+        content: output,
         source: "build",
         level: "error",
       });
@@ -164,14 +70,7 @@ export async function spawnWithAnnotations(
     }
   }
 
-  if (signalCode) {
-    if (!killedManually) console.error(`Command killed: ${signalCode}`);
-  } else {
-    console.error(`Command exited: code ${exitCode}`);
-  }
-
   markBuildkiteStepReported();
-  process.exit(exitCode ?? 1);
 }
 
 /**
@@ -245,12 +144,12 @@ const TIMINGS_META_DATA = "timings:";
 //   ${bunTriplet}-profile.zip   (plain release)
 //     └── ${bunTriplet}-profile/
 //           ├── bun-profile[.exe]
-//           ├── testFFI[.exe]            (WebKit FFI test binary, when shipped)
 //           ├── features.json
 //           ├── bun-profile.linker-map   (linkerMapOutputs: release, non-asan)
 //           ├── bun-profile.map          (windows; with the above, what the
 //           │                             trace-order step resolves addresses with)
 //           ├── linker.order             (the order file this binary was linked with, if any)
+//           ├── bun-profile.trim/        (what the trimmable link found: entry points, requires, groups, retained-by)
 //           ├── bun-profile.pdb          (windows)
 //           └── bun-profile.dSYM         (mac)
 //
@@ -263,6 +162,15 @@ const TIMINGS_META_DATA = "timings:";
 //           ├── bun-asan
 //           └── features.json
 //
+//   test-tools-${bunTriplet}[-asan].zip   (in no release)
+//     └── ${bunTriplet}-profile/ or -asan/   (so it unpacks beside that Bun)
+//           ├── testFFI[.exe]            (WebKit FFI test binary, when shipped)
+//           ├── jsc[.exe]                (WebKit's shell, with this bun's table of built-ins where the tarball has its objects)
+//           ├── testaot[.exe]            (the engine's AoT test program, likewise)
+//           ├── aot-tests/               (its IR tests: WebKit's Source/JavaScriptCore/aot/tests)
+//           ├── aot-engine/              (the engine's generators and its schema, for the tests that import them)
+//           └── aot_builtin_table.json   (the table of built-ins this Bun was built with: test/aot/generate.ts writes programs from it)
+//
 // bunTriplet = bun-${os}-${arch}[-musl][-baseline]
 //
 // Test steps (runner.node.ts) download '**' from build-bun and pick any
@@ -271,7 +179,7 @@ const TIMINGS_META_DATA = "timings:";
 // ───────────────────────────────────────────────────────────────────────────
 
 /**
- * Base triplet (bun-os-arch[-musl][-baseline]). Variant suffix (-profile,
+ * Base triplet (bun-os-arch[-musl][-hardened][-baseline]). Variant suffix (-profile,
  * -asan) is added by the caller. Matches ci.ts getTargetTriplet() and
  * cmake's bunTriplet — any drift breaks test-step downloads.
  */
@@ -279,6 +187,8 @@ export function computeBunTriplet(cfg: Config): string {
   let t = `bun-${cfg.os}-${cfg.arch}`;
   if (cfg.abi === "musl") t += "-musl";
   if (cfg.abi === "android") t += "-android";
+  // The release fetches its files by name, and CI builds a hardened Bun beside the one that ships.
+  if (cfg.hardened) t += "-hardened";
   // No `-baseline` suffix: x64 is always baseline and the historical
   // `-baseline` names are published as release-side aliases.
   return t;
@@ -286,7 +196,7 @@ export function computeBunTriplet(cfg: Config): string {
 
 /**
  * Post-link packaging and upload for the modes that link in CI. Runs
- * AFTER ninja succeeds — at that point bun-profile (and stripped bun) exist.
+ * AFTER the build succeeds — at that point bun-profile (and stripped bun) exist.
  *
  * Generates features.json, packages into zips,
  * uploads. Contract with test steps: see block comment above.
@@ -325,11 +235,43 @@ export function packageAndUpload(cfg: Config, output: BunOutput): void {
   // Result: bun-linux-x64-profile, bun-linux-x64-asan, etc.
   const bunPath = exeName.replace(/^bun/, bunTriplet);
   const files: string[] = [basename(exe), "features.json"];
-  const testFFI = webkitTestFFIPath(cfg);
-  if (existsSync(testFFI)) {
-    chmodSync(testFFI, 0o755);
-    files.push(testFFI);
+  const testTools: string[] = [];
+  for (const program of [webkitTestFFIPath(cfg), webkitJSCPath(cfg), webkitTestAotPath(cfg)]) {
+    if (existsSync(program)) {
+      chmodSync(program, 0o755);
+      testTools.push(program);
+    }
   }
+  const engineTests = webkitAotFile(cfg, "tests");
+  if (existsSync(engineTests)) {
+    // makeZip names an entry by its base name, and this folder's is `tests`.
+    const staged = resolve(buildDir, "aot-tests");
+    rmSync(staged, { recursive: true, force: true });
+    cpSync(engineTests, staged, { recursive: true });
+    testTools.push("aot-tests");
+  }
+  // What src/codegen/engine-directory.ts looks for: tests import the generators, which are files of the engine.
+  const engineDirectory = webkitAotFile(cfg, "directory");
+  if (existsSync(join(engineDirectory, "builtins", "generator"))) {
+    const staged = resolve(buildDir, "aot-engine");
+    rmSync(staged, { recursive: true, force: true });
+    for (const part of [
+      ["builtins", "generator"],
+      ["ir", "generator"],
+      ["ir", "schema"],
+      ["ir", "AOTSchema.def"],
+    ]) {
+      cpSync(join(engineDirectory, ...part), join(staged, ...part), { recursive: true });
+    }
+    // What the engine was compiled with, where a prebuilt WebKit has it.
+    const compiledWith = webkitAotFile(cfg, "builtins-generated");
+    for (const name of readdirSync(compiledWith).filter(name => name.startsWith("AOTBuiltin"))) {
+      cpSync(join(compiledWith, name), join(staged, "builtins", "generated", name));
+    }
+    testTools.push("aot-engine");
+  }
+  const builtinTable = resolve(cfg.codegenDir, "aot_builtin_table.json");
+  if (existsSync(builtinTable)) testTools.push(builtinTable);
   // Debug symbols / linker map — platform-specific extras.
   if (cfg.windows) {
     files.push(`${exeName}.pdb`);
@@ -346,7 +288,11 @@ export function packageAndUpload(cfg: Config, output: BunOutput): void {
   if (hasOrderFile) {
     files.push(basename(orderFilePath(cfg)));
   }
+  if (cfg.trimmable) files.push(`${basename(exe)}.trim`);
   zipPaths.push(makeZip(cfg, bunPath, files));
+  // runner.node.ts takes any bun*.zip for a Bun, and bun-pr any zip with "profile" in its name.
+  const testToolsZip = `test-tools-${bunPath.replace("-profile", "")}.zip`;
+  if (testTools.length) zipPaths.push(makeZip(cfg, bunPath, testTools, testToolsZip));
 
   // ─── Stripped zip ───
   // Only for plain release (shouldStrip). Just the stripped `bun` binary.
@@ -363,22 +309,22 @@ export function packageAndUpload(cfg: Config, output: BunOutput): void {
 }
 
 /**
- * Create a zip at buildDir/${name}.zip containing buildDir/${name}/<files>.
+ * Create a zip at buildDir/${zip} containing ${name}/<files>.
  *
  * Uses `cmake -E tar cfv x.zip --format=zip` — cmake's cross-platform
  * zip wrapper (wraps libarchive). GNU tar (Linux default) DOESN'T support
- * --format=zip; bsdtar does but isn't guaranteed on Linux. cmake is
- * already a required tool (we use it for nested dep builds), so this
- * adds no new dependency. Identical to cmake's own packaging approach
+ * --format=zip; bsdtar does but isn't guaranteed on Linux. cmake is on
+ * every CI image (`pins.cmake`, ci-images/spec.ts); this is the build's
+ * only use of it. Identical to cmake's own packaging approach
  * (BuildBun.cmake:1544).
  *
  * Files that don't exist are silently skipped (e.g., .pdb on a clean build).
  * Returns the zip path relative to buildDir (for the upload call).
  */
-function makeZip(cfg: Config, name: string, files: string[]): string {
+function makeZip(cfg: Config, name: string, files: string[], zip = `${name}.zip`): string {
+  assert(cfg.cmake !== undefined, "cmake, which writes the zips, is not in PATH");
   const buildDir = cfg.buildDir;
   const stageDir = resolve(buildDir, name);
-  const zip = `${name}.zip`;
 
   // Clean previous run (idempotent).
   rmSync(stageDir, { recursive: true, force: true });
@@ -402,7 +348,7 @@ function makeZip(cfg: Config, name: string, files: string[]): string {
   console.log(`Creating ${zip} (${copied} files)...`);
   // Relative path `name` puts `name/` prefix inside the zip — what test
   // steps expect: they extract → `chmod +x ${triplet}/bun`.
-  run([cfg.cmake, "-E", "tar", "cfv", zip, "--format=zip", name], buildDir);
+  run([cfg.cmake, "-E", "tar", "cf", zip, "--format=zip", name], buildDir);
 
   // Clean up the staging dir.
   rmSync(stageDir, { recursive: true, force: true });
@@ -475,9 +421,9 @@ export function orderFileContext(): OrderFileContext {
   };
 }
 
-/** Targets that use an order file. Every build links. */
+/** Targets that use an order file. Every build links. No step traces a hardened build, so there is none of its name to inherit. */
 export function orderFileEligible(cfg: Config, ctx: OrderFileContext): boolean {
-  return usesOrderFile(cfg) && ctx.buildkite;
+  return usesOrderFile(cfg) && ctx.buildkite && !cfg.hardened;
 }
 
 /**

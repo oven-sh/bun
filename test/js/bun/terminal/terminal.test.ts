@@ -10,6 +10,17 @@ function enableEcho(terminal: Bun.Terminal) {
 }
 
 describe("Bun.Terminal", () => {
+  test("[Symbol.asyncDispose] is named [Symbol.asyncDispose], and is writable, configurable and not enumerable", () => {
+    const { value, ...attributes } = Object.getOwnPropertyDescriptor(Bun.Terminal.prototype, Symbol.asyncDispose)!;
+    expect({ name: value.name, length: value.length, ...attributes }).toEqual({
+      name: "[Symbol.asyncDispose]",
+      length: 0,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  });
+
   describe("constructor", () => {
     test("creates a PTY with default options", async () => {
       await using terminal = new Bun.Terminal({});
@@ -838,7 +849,7 @@ describe("Bun.Terminal", () => {
         // Collection runs the finalizer, which hands the remaining pty fds to
         // a close thread; poll both conditions rather than a delay.
         let fdsAfter = openFds();
-        for (let i = 0; i < 50 && (collected < N || fdsAfter > fdsBefore); i++) {
+        for (const end = Date.now() + 3000; Date.now() < end && (collected < N || fdsAfter > fdsBefore); ) {
           churn();
           Bun.gc(true);
           await new Promise(r => setImmediate(r));
@@ -1130,7 +1141,7 @@ describe("Bun.Terminal", () => {
       }
     }
 
-    test("can create many terminals with FD cleanup", () => {
+    test("can create many terminals with FD cleanup", async () => {
       const terminals: Bun.Terminal[] = [];
       const TERMINAL_COUNT = 50;
 
@@ -1155,11 +1166,16 @@ describe("Bun.Terminal", () => {
         expect(terminal.closed).toBe(true);
       }
 
-      // Give time for cleanup
       Bun.gc(true);
 
+      // Another thread closes some of them.
+      let finalFds = countOpenFds();
+      for (const end = Date.now() + 3000; finalFds - baselineFds >= TERMINAL_COUNT * 2 && Date.now() < end;) {
+        await Bun.sleep(1);
+        finalFds = countOpenFds();
+      }
+
       // FD count should return to near baseline (within acceptable delta for GC timing)
-      const finalFds = countOpenFds();
       if (baselineFds >= 0 && finalFds >= 0) {
         const fdDelta = finalFds - baselineFds;
         // Allow some delta for async cleanup, but should be much less than the opened count

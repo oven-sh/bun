@@ -24,7 +24,20 @@ type Result<T> = crate::CrateResult<T>;
 
 // The 25+ per-token `t_*` helpers are private; only `parse_stmt` is surfaced.
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+/// The basename of `path` as an identifier, for the namespace of an `export * from`.
+fn export_star_name<'a>(arena: &'a bun_alloc::Arena, path: &[u8]) -> &'a [u8] {
+    use std::io::Write as _;
+    let base = fs::PathName::init(path).non_unique_name_string_base();
+    let mut buf: Vec<u8> = Vec::new();
+    write!(&mut buf, "{}", bun_core::fmt::fmt_identifier(base)).expect("unreachable");
+    // Strict code cannot declare these. esbuild has this suffix on every such name.
+    if crate::parser::is_eval_or_arguments(&buf) {
+        buf.extend_from_slice(b"_star");
+    }
+    arena.alloc_slice_copy(&buf)
+}
+
+impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
     // Note on `#[inline]` / `#[inline(never)]` / `#[cold]` annotations across the `t_*` arms:
     // `parse_stmt` is invoked once per leading statement token; profiling showed its
     // stack-adjust prologue/epilogue dominating because LLVM was hoisting the larger
@@ -78,7 +91,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     fn t_at(p: &mut Self, opts: &mut ParseStatementOptions<'a>) -> Result<Stmt> {
         // Parse decorators before class statements, which are potentially exported
         if Self::IS_TYPESCRIPT_ENABLED || p.options.features.standard_decorators {
-            let scope_index = p.scopes_in_order.len();
+            let scope_index = p.current_scope.children.len();
             let ts_decorators = p.parse_type_script_decorators()?;
 
             // If this turns out to be a "declare class" statement, we need to undo the
@@ -89,15 +102,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             //   "@decorator declare abstract class Foo {}"
             //   "@decorator export declare class Foo {}"
             //   "@decorator export declare abstract class Foo {}"
-            //
-            // spec stores the Vec<Expr> directly into `opts.ts_decorators.values`.
-            // `DeferredTsDecorators::values` is currently typed `&'a [Expr]` (parser.rs), so until
-            // that field is widened to `ExprNodeList` we copy into the arena (Expr is `Copy`) and
-            // let `ts_decorators` drop normally — no `mem::forget` / `from_raw_parts` lifetime
-            // laundering (forbidden per PORTING.md §Forbidden patterns).
-            let ts_decorators_slice: &'a [Expr] = p.arena.alloc_slice_copy(ts_decorators.slice());
             opts.ts_decorators = Some(DeferredTsDecorators {
-                values: ts_decorators_slice,
+                values: ts_decorators,
                 scope_index,
             });
 
@@ -223,6 +229,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     test,
                     yes,
                     no: None,
+                    else_loc: bun_ast::Loc::EMPTY,
                 },
                 current_loc,
             );
@@ -249,6 +256,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 return Ok(root_if.unwrap());
             }
 
+            current_if.unwrap().else_loc = p.lexer.loc();
             p.lexer.next()?;
 
             // Handle final else
@@ -314,7 +322,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // Push a scope so we make sure to prevent any bare identifiers referenced
         // within the body from being renamed. Renaming them might change the
         // semantics of the code.
-        let _ = p.push_scope_for_parse_pass(js_ast::scope::Kind::With, body_loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::With, body_loc)?;
         let mut stmt_opts = ParseStatementOptions::default();
         let body = p.parse_stmt(&mut stmt_opts)?;
         p.pop_scope();
@@ -338,7 +346,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.lexer.expect(T::TCloseParen)?;
 
         let body_loc = p.lexer.loc();
-        let _ = p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, body_loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, body_loc)?;
         // Wrap the body in an inner closure so `pop_scope` runs once on
         // its `Result`, covering every `?` early-exit as well as explicit returns.
         let result: Result<Stmt> = (|| {
@@ -409,7 +417,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.lexer.next()?;
         let body_loc = p.lexer.loc();
         p.lexer.expect(T::TOpenBrace)?;
-        let _ = p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc)?;
         let mut stmt_opts = ParseStatementOptions::default();
         let body = p.parse_stmts_up_to(T::TCloseBrace, &mut stmt_opts)?;
         p.pop_scope();
@@ -420,7 +428,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         if p.lexer.token == T::TCatch {
             let catch_loc = p.lexer.loc();
-            let _ = p.push_scope_for_parse_pass(js_ast::scope::Kind::CatchBinding, catch_loc)?;
+            p.push_scope_for_parse_pass(js_ast::scope::Kind::CatchBinding, catch_loc)?;
             p.lexer.next()?;
             let mut binding: Option<js_ast::Binding> = None;
 
@@ -449,7 +457,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             let catch_body_loc = p.lexer.loc();
             p.lexer.expect(T::TOpenBrace)?;
 
-            let _ = p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, catch_body_loc)?;
+            p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, catch_body_loc)?;
             let stmts = p.parse_stmts_up_to(T::TCloseBrace, &mut stmt_opts)?;
             p.pop_scope();
             p.lexer.next()?;
@@ -464,14 +472,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         if p.lexer.token == T::TFinally || catch.is_none() {
             let finally_loc = p.lexer.loc();
-            let _ = p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, finally_loc)?;
+            p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, finally_loc)?;
             p.lexer.expect(T::TFinally)?;
+            let finally_body_loc = p.lexer.loc();
             p.lexer.expect(T::TOpenBrace)?;
             let stmts = p.parse_stmts_up_to(T::TCloseBrace, &mut stmt_opts)?;
             p.lexer.next()?;
             finally = Some(js_ast::Finally {
                 loc: finally_loc,
                 stmts: bun_ast::StoreSlice::from_bump(stmts),
+                body_loc: finally_body_loc,
             });
             p.pop_scope();
         }
@@ -489,7 +499,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
     #[inline(never)]
     fn t_for(p: &mut Self, _: &mut ParseStatementOptions, loc: bun_ast::Loc) -> Result<Stmt> {
-        let _ = p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc)?;
         // Wrap the body in an inner closure so `pop_scope` runs once on
         // its `Result`, covering every `?` early-exit as well as explicit returns.
         let result: Result<Stmt> = (|| {
@@ -800,7 +810,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         _: &mut ParseStatementOptions,
         loc: bun_ast::Loc,
     ) -> Result<Stmt> {
-        let _ = p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc)?;
         // Wrap the body in an inner closure so `pop_scope` runs once on
         // its `Result`, covering every `?` early-exit.
         let result: Result<Stmt> = (|| {
@@ -913,7 +923,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
                     p.lexer.expect(T::TFunction)?;
                     opts.is_export = true;
-                    return p.parse_fn_stmt(loc, opts, Some(async_range));
+                    return p.parse_fn_stmt(async_range.loc, opts, Some(async_range));
                 }
 
                 if Self::IS_TYPESCRIPT_ENABLED {
@@ -998,7 +1008,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             lexical_decl: LexicalDecl::AllowAll,
                             ..Default::default()
                         };
-                        let stmt = p.parse_fn_stmt(loc, &mut stmt_opts, Some(async_range))?;
+                        let stmt =
+                            p.parse_fn_stmt(async_range.loc, &mut stmt_opts, Some(async_range))?;
                         if matches!(stmt.data, js_ast::StmtData::STypeScript(_)) {
                             // This was just a type annotation
                             return Ok(stmt);
@@ -1129,7 +1140,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         is_name_optional: true,
                         ..Default::default()
                     };
-                    let stmt: Stmt = p.parse_class_stmt(loc, &mut stmt_opts)?;
+                    let stmt: Stmt = p.parse_class_stmt(p.lexer.loc(), &mut stmt_opts)?;
 
                     // Use the statement name if present, since it's a better name
                     let default_name: LocRef = 'default_name_getter: {
@@ -1150,7 +1161,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             js_ast::StmtData::SClass(class) => {
                                 if let Some(_name) = class.class.class_name {
                                     break 'default_name_getter LocRef {
-                                        loc: default_loc,
+                                        loc: _name.loc,
                                         ref_: _name.ref_,
                                     };
                                 }
@@ -1187,8 +1198,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
                 p.lexer.expect_or_insert_semicolon()?;
 
-                // Use the expression name if present, since it's a better name
-                let default_name = p.default_name_for_expr(expr, default_loc);
+                // A function or class expression binds its name in its own scope, so that name
+                // can't be the module's binding for the default export.
+                let default_name = match expr.data {
+                    // Not a symbol yet. The visit pass makes the default name for an identifier.
+                    js_ast::ExprData::EIdentifier(ident) => LocRef {
+                        loc: default_loc,
+                        ref_: ident.ref_,
+                    },
+                    _ => p.create_default_name(default_loc),
+                };
                 Ok(p.s(
                     S::ExportDefault {
                         default_name,
@@ -1225,15 +1244,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     // "export * from 'path'"
                     p.lexer.expect_contextual_keyword(b"from")?;
                     path = p.parse_path()?;
-                    // Sanitize the basename into an identifier and copy into the arena.
-                    let name: &'a [u8] = {
-                        use std::io::Write as _;
-                        let base = fs::PathName::init(path.text).non_unique_name_string_base();
-                        let mut buf: Vec<u8> = Vec::new();
-                        write!(&mut buf, "{}", bun_core::fmt::fmt_identifier(base))
-                            .expect("unreachable");
-                        p.arena.alloc_slice_copy(&buf)
-                    };
+                    let name = export_star_name(p.arena, path.text);
                     namespace_ref = p.store_name_in_ref(name);
                 }
 
@@ -1249,13 +1260,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     p.log().add_error(
                         Some(p.source),
                         path.loc,
-                        b"cannot use macro in export statement",
+                        b"An \"export * from\" statement cannot import a macro",
                     );
                 } else if path.import_tag != ImportRecordTag::None {
                     p.log().add_error(
                         Some(p.source),
                         loc,
-                        b"cannot use export statement with \"type\" attribute",
+                        b"An \"export * from\" statement cannot have a \"type\" import attribute",
                     );
                 }
 
@@ -1304,13 +1315,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         p.log().add_error(
                             Some(p.source),
                             loc,
-                            b"export from cannot be used with \"type\": \"macro\"",
+                            b"An \"export {...} from\" statement cannot import a macro",
                         );
                     } else if parsed_path.import_tag != ImportRecordTag::None {
                         p.log().add_error(
                             Some(p.source),
                             loc,
-                            b"export from cannot be used with \"type\" attribute",
+                            b"An \"export {...} from\" statement cannot have a \"type\" import attribute",
                         );
                     }
 
@@ -1335,7 +1346,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             .flags
                             .insert(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN);
                     }
-                    p.current_scope_mut().is_after_const_local_prefix = true;
+                    p.current_scope.is_after_const_local_prefix = true;
                     p.has_es_module_syntax = true;
                     return Ok(p.s(
                         S::ExportFrom {
@@ -1679,7 +1690,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         label_loc: bun_ast::Loc,
         label_ref: Ref,
     ) -> Result<Stmt> {
-        let _ = p.push_scope_for_parse_pass(js_ast::scope::Kind::Label, loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::Label, loc)?;
         // Pop after parsing the labeled body; done explicitly so we can keep
         // `p` exclusively borrowed.
 
@@ -1832,7 +1843,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 if !p.lexer.has_newline_before
                     && (p.lexer.token == T::TClass || opts.ts_decorators.is_some())
                 {
-                    return Ok(Some(p.parse_class_stmt(loc, opts)?));
+                    return Ok(Some(p.parse_class_stmt(p.lexer.loc(), opts)?));
                 }
                 if opts.ts_decorators.is_some() {
                     let r = js_lexer::range_of_identifier(p.source, loc);
@@ -1848,6 +1859,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     && p.lexer.token == T::TOpenBrace
                 {
                     p.lexer.next()?;
+                    opts.ts_decorators = None;
                     let _ = p.parse_stmts_up_to(T::TCloseBrace, opts)?;
                     p.lexer.next()?;
                     return Ok(Some(p.s(S::TypeScript {}, loc)));
@@ -1879,18 +1891,19 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 if p.lexer.is_contextual_keyword(b"global") {
                     p.lexer.next()?;
                     p.lexer.expect(T::TOpenBrace)?;
-                    let scope_index = p.scopes_in_order.len();
+                    let scope_index = p.current_scope.children.len();
+                    // The decorators belong to this statement, not to the statements in its body.
+                    opts.ts_decorators = None;
                     let _ = p.parse_stmts_up_to(T::TCloseBrace, opts)?;
                     p.lexer.next()?;
-                    // The statements inside are dropped, so discard any scopes they
-                    // recorded or the visit pass will hit a scope order mismatch.
+                    // The statements inside are dropped, so discard any scopes they recorded.
                     p.discard_scopes_up_to(scope_index);
                     return Ok(Some(p.s(S::TypeScript {}, loc)));
                 }
 
                 // "declare const x: any"
                 let after_declare_range = p.lexer.range();
-                let scope_index = p.scopes_in_order.len();
+                let scope_index = p.current_scope.children.len();
                 let stmt = p.parse_stmt(opts)?;
                 // Anything unexpected is a syntax error ("declare foo", "declare type \n Foo").
                 // esbuild rewinds its lexer here; we point at the range captured above instead.
@@ -1915,8 +1928,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 } else {
                     // The statement is dropped below (or reduced to just its bindings
                     // for "export declare var" inside a namespace), so discard any
-                    // scopes it recorded or the visit pass will hit a scope order
-                    // mismatch (e.g. "declare foo: bar" parses a labeled statement
+                    // scopes it recorded (e.g. "declare foo: bar" parses a labeled statement
                     // that records a Label scope).
                     p.discard_scopes_up_to(scope_index);
                 }

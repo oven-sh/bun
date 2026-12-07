@@ -1,28 +1,21 @@
 /**
- * Code generation as ninja rules.
+ * Code generation.
  *
- * Each codegen step is a single ninja `build` statement with explicit
- * inputs (script + sources) and outputs. All rules set `restat = 1` —
- * most codegen scripts use `writeIfNotChanged`, so downstream is pruned
- * when output content didn't change.
+ * Each codegen step is a single edge with explicit inputs (script +
+ * sources) and outputs. Most codegen scripts use `writeIfNotChanged`, so
+ * nothing downstream reruns when output content didn't change.
  *
  * Source lists come from the patterns in glob-sources.ts, globbed once at
- * configure time via `globAllSources()`. The expanded
- * paths are baked into build.ninja; adding a file picks up on next configure.
+ * configure time via `globAllSources()`.
  *
  * ## Undeclared outputs
  *
- * Every generated file that is compiled or #included must be a declared
- * output of its step. Compiles only order-depend on codegen (bun.ts); the
- * depfile is what rebuilds them when a generated header changes, and a
- * depfile entry does that within the same run only if it names a declared
- * output, which ninja re-stats after the step ran. A file no edge declares
- * is stat'd once at startup, so a compile that includes it picks up a rerun
- * of the step one build late. That is why emitBindgen declares
- * the per-file Generated*.h headers and not just the .cpp that gets compiled.
+ * Every generated file that is compiled or #included should be a declared
+ * output of its step: one that is not does not bring the step back when it
+ * goes missing. That is why emitBindgen declares the per-file Generated*.h
+ * headers and not just the .cpp that gets compiled.
  *
- * Files nothing compiles may stay undeclared (bundle-modules' eval/ dir,
- * JSSink.lut.txt consumed within its own step). The .d.ts files src/js is
+ * Files nothing compiles may stay undeclared (bundle-modules' eval/ dir). The .d.ts files src/js is
  * typechecked against are declared, in cfg.typesDir: see `generatedTypes`. The remaining
  * #included exception is BunBuiltinNames+extras.h from bundle-functions.ts,
  * reached through the PCH.
@@ -31,29 +24,31 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, dirname, relative, resolve } from "node:path";
 import type { Sources } from "../glob-sources.ts";
+import { builtinUsesArguments, emitAotCodegen, guardInputs, hashTableInputs, type EngineSources } from "./aot.ts";
 import { generateBuildOptionsRs } from "./buildOptionsRs.ts";
-import type { CodegenFields } from "./config.ts";
+import { webkitVersionName, type CodegenFields } from "./config.ts";
 import { BuildError, assert } from "./error.ts";
 import { writeIfChanged } from "./fs.ts";
+import type { Graph } from "./graph.ts";
 import { generateJsonByteClass } from "./jsonByteClass.ts";
-import type { Ninja } from "./ninja.ts";
 import { quote, quoteArgs } from "./shell.ts";
 import { generateXmlByteClass } from "./xmlByteClass.ts";
 
 // The individual emit functions take these four params. Bundled to keep
 // signatures short.
-interface Ctx {
-  n: Ninja;
+export interface Ctx {
+  n: Graph;
   cfg: CodegenFields;
   sources: Sources;
   o: CodegenOutputs;
-  dirStamp: string;
+  /** The JavaScriptCore this graph builds against (deps/webkit.ts webkitEngineSources). Undefined: the graph has none (`mode: "codegen"`). */
+  engine?: EngineSources | undefined;
 }
 
 /**
  * Read a package.json and return the node_modules/<dep> entries it installs.
  * Used as outputs of `bun install` — if any are missing, install re-runs.
- * The entry itself, not a file inside it: ninja creates the parent directory
+ * The entry itself, not a file inside it: the build creates the parent directory
  * of every declared output before running the edge, and a pre-created
  * node_modules/<dep>/ directory is exactly what makes bun's isolated linker
  * skip the symlink it would have put there.
@@ -72,7 +67,7 @@ function readPackageDeps(pkgDir: string): string[] {
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// Ninja rule registration
+// Rule registration
 // ───────────────────────────────────────────────────────────────────────────
 
 /**
@@ -95,7 +90,7 @@ function codegenTarget(cfg: CodegenFields): { platform: string; arch: string } {
   return { platform, arch };
 }
 
-export function registerCodegenRules(n: Ninja, cfg: CodegenFields): void {
+export function registerCodegenRules(n: Graph, cfg: CodegenFields): void {
   // Shell syntax: HOST platform, not target; these rules run on the host.
   const hostWin = cfg.host.os === "windows";
   const q = (p: string) => quote(p, hostWin);
@@ -103,8 +98,6 @@ export function registerCodegenRules(n: Ninja, cfg: CodegenFields): void {
   const esbuild = q(cfg.esbuild);
   const { platform, arch } = codegenTarget(cfg);
 
-  // Generic codegen: `cd <cwd> && [env VARS] <runtime> <args>`.
-  //
   // `codegen` runs the script with cfg.jsRuntime, the runtime that runs
   // configure (node in CI, bun for `bun bd`). So its scripts must run
   // under both. `codegen_bun` is for the scripts that still need bun.
@@ -114,53 +107,29 @@ export function registerCodegenRules(n: Ninja, cfg: CodegenFields): void {
   // bundled JS modules (replacements.ts, bundle-modules.ts,
   // create-hash-table.ts) read these so a cross-compiled binary doesn't
   // ship with the build host's platform baked in.
-  //
-  // restat = 1 because most scripts use writeIfNotChanged(). Scripts that
-  // don't (generate-jssink) always write → restat is a no-op for
-  // them, no harm.
-  const env = hostWin
-    ? `set TARGET_PLATFORM=${platform}&& set TARGET_ARCH=${arch}&& `
-    : `TARGET_PLATFORM=${platform} TARGET_ARCH=${arch} `;
-  const codegenCommand = (runtime: string) =>
-    hostWin ? `cmd /c "cd /d $cwd && ${env}${runtime} $args"` : `cd $cwd && ${env}${runtime} $args`;
-  n.rule("codegen", {
-    command: codegenCommand(cfg.jsRuntime),
-    description: "gen $desc",
-    restat: true,
-  });
-  n.rule("codegen_bun", {
-    command: codegenCommand(bun),
-    description: "gen $desc",
-    restat: true,
-  });
+  const env = { TARGET_PLATFORM: platform, TARGET_ARCH: arch };
+  n.rule("codegen", { command: `${cfg.jsRuntime} $args`, description: "gen $desc", cwd: "$cwd", env });
+  n.rule("codegen_bun", { command: `${bun} $args`, description: "gen $desc", cwd: "$cwd", env });
 
-  // esbuild invocations. No restat — esbuild always touches outputs.
-  // No pool — esbuild is fast and single-threaded per bundle.
+  // npm's launcher on Windows is a batch file, which only cmd runs.
   n.rule("esbuild", {
-    command: hostWin ? `cmd /c "cd /d $cwd && ${esbuild} $args"` : `cd $cwd && ${esbuild} $args`,
+    command: cfg.esbuild.endsWith(".cmd") ? `cmd /c "${esbuild} $args"` : `${esbuild} $args`,
     description: "esbuild $desc",
+    cwd: "$cwd",
   });
 
-  // bun install. Inputs: package.json + bun.lock. Outputs: a stamp file we
-  // touch on success, plus each node_modules/<dep> entry as IMPLICIT outputs
-  // (so deleting node_modules/ correctly retriggers install).
-  //
-  // Why stamp + restat instead of just the node_modules paths as outputs:
-  // `bun install --frozen-lockfile` with no changes doesn't touch anything.
-  // If package.json was edited at time T and install ran at T-1day, the
-  // node_modules files have mtimes from T-1day < T → ninja loops forever.
-  // Touching the stamp gives ninja something with mtime T to compare against.
-  // Restat lets implicit outputs keep their old mtimes, pruning downstream.
+  // bun install. Inputs: package.json + bun.lock. Outputs: a stamp, since
+  // what an install changes is somewhere under node_modules/, plus each
+  // node_modules/<dep> entry as IMPLICIT outputs (so deleting node_modules/
+  // correctly retriggers install).
   //
   // CMake only tracked package.json as input; we add bun.lock so lockfile
   // version bumps actually reinstall.
-  const touch = hostWin ? "type nul >" : "touch";
   n.rule("bun_install", {
-    command: hostWin
-      ? `cmd /c "cd /d $dir && ${bun} install --frozen-lockfile && ${touch} $stamp"`
-      : `cd $dir && ${bun} install --frozen-lockfile && ${touch} $stamp`,
+    command: `${bun} install --frozen-lockfile --no-summary`,
     description: "install $dir",
-    restat: true,
+    cwd: "$dir",
+    stamp: true,
     // bun install can be memory-hungry and grabs a lockfile; serialize.
     pool: "bun_install",
   });
@@ -171,36 +140,14 @@ export function registerCodegenRules(n: Ninja, cfg: CodegenFields): void {
   // install and deletes it after. `npm ci` replaces node_modules, so a tree
   // that `bun install` wrote does not get in the way.
   if (cfg.npm !== undefined) {
-    const npmCi = `${cfg.jsRuntime} ${q(resolve(cfg.cwd, "scripts", "build", "npm-ci.ts"))} ${q(cfg.npm)} $dir`;
     n.rule("npm_install", {
-      command: hostWin ? `cmd /c "${npmCi} && ${touch} $stamp"` : `${npmCi} && ${touch} $stamp`,
+      command: `${cfg.jsRuntime} ${q(resolve(cfg.cwd, "scripts", "build", "npm-ci.ts"))} ${q(cfg.npm)} .`,
       description: "npm install $dir",
-      restat: true,
+      cwd: "$dir",
+      stamp: true,
       pool: "bun_install",
     });
   }
-
-  // Codegen dir stamp — all outputs go into cfg.codegenDir, but the dir must
-  // exist first. Scripts generally mkdir themselves, but some (esbuild) don't.
-  n.build({
-    outputs: [codegenDirStamp(cfg)],
-    rule: "mkdir_stamp",
-    inputs: [],
-    vars: { dir: n.rel(cfg.codegenDir) },
-  });
-
-  // Stamps dir — holds bun_install stamp files.
-  const stampsDir = resolve(cfg.buildDir, "stamps");
-  n.build({
-    outputs: [resolve(stampsDir, ".dir")],
-    rule: "mkdir_stamp",
-    inputs: [],
-    vars: { dir: n.rel(stampsDir) },
-  });
-}
-
-function codegenDirStamp(cfg: CodegenFields): string {
-  return resolve(cfg.codegenDir, ".dir");
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -231,6 +178,9 @@ export interface CodegenOutputs {
   /** Generated .cpp files. Compiled alongside handwritten C++ in bun.ts. */
   cppSources: string[];
 
+  /** Those of `cppSources` that are the table of built-ins. JavaScriptCore names its symbols, so WebKit's own programs link the objects too. */
+  builtinTableSources: string[];
+
   /**
    * Generated headers that are #included by hand-written .cpp files.
    * The PCH order-depends on all of these, and cxx waits on PCH — so
@@ -260,6 +210,12 @@ export interface CodegenOutputs {
   /** The `.incbin`'d blob — implicit input to the `.S` compile edge. */
   internalModulesBin: string;
 
+  /** What src/builtin_sources/archive.S `.incbin`s. Undefined in a graph without an engine. */
+  builtinSourcesArchive?: string;
+
+  /** The bundled text of src/runtime.bun.js. */
+  bundledHelpers: string;
+
   /**
    * Stamp output from `bun install` at repo root.
    * The esbuild tool and the cppbind lezer parser live here. Any
@@ -272,15 +228,9 @@ export interface CodegenOutputs {
 /**
  * Emit all codegen steps. Returns grouped outputs for downstream wiring.
  *
- * Call after registerCodegenRules() and after registerDirStamps() (we use
- * the `mkdir_stamp` rule for the codegen dir).
+ * Call after registerCodegenRules().
  */
-export function emitCodegen(n: Ninja, cfg: CodegenFields, sources: Sources): CodegenOutputs {
-  n.comment("─── Codegen ───");
-  n.blank();
-
-  const dirStamp = codegenDirStamp(cfg);
-
+export function emitCodegen(n: Graph, cfg: CodegenFields, sources: Sources, engine?: EngineSources): CodegenOutputs {
   // ─── Root install (provides esbuild + lezer-cpp for cppbind) ───
   const rootInstall = emitPackageInstall(n, cfg, cfg.cwd);
 
@@ -289,16 +239,18 @@ export function emitCodegen(n: Ninja, cfg: CodegenFields, sources: Sources): Cod
     generatedTypes: [],
     rustInputs: [],
     cppSources: [],
+    builtinTableSources: [],
     cppHeaders: [],
     cppAll: [],
     internalModulesAsm: resolve(cfg.codegenDir, "InternalModuleRegistryConstants.S"),
     internalModulesBin: resolve(cfg.codegenDir, "InternalModuleRegistryConstants.bin"),
+    bundledHelpers: resolve(cfg.codegenDir, "runtime.out.js"),
     rootInstall,
   };
 
-  const ctx: Ctx = { n, cfg, sources, o, dirStamp };
+  const ctx: Ctx = { n, cfg, sources, o, engine };
 
-  // Configure-time write (not a ninja edge — it's a constant manifest like
+  // Configure-time write (not an edge — it's a constant manifest like
   // depVersionsHeader). bun_core `include!`s it, and bun_core/build.rs emits the
   // matching `rerun-if-changed`.
   const buildOptionsRs = generateBuildOptionsRs(cfg);
@@ -316,25 +268,23 @@ export function emitCodegen(n: Ninja, cfg: CodegenFields, sources: Sources): Cod
   o.rustInputs.push(xmlByteClass.rs);
   o.cppHeaders.push(xmlByteClass.h);
 
+  emitAotCodegen(ctx);
   emitBunError(ctx);
   emitStringMaps(ctx);
   emitRuntimeJs(ctx);
   emitNodeFallbacks(ctx);
   emitErrorCode(ctx);
-  emitGeneratedClasses(ctx);
   emitHostExports(ctx);
   emitCppBind(ctx);
   emitJsModules(ctx);
   emitBakeCodegen(ctx);
   emitBindgen(ctx);
-  emitJsSink(ctx);
   emitObjectLuts(ctx);
   emitLintDocs(ctx);
   emitCompressedEmbeds(ctx);
 
   n.phony("codegen", o.all);
   n.phony("generated-types", o.generatedTypes);
-  n.blank();
 
   // Assemble cppAll — the cxx-relevant subset. See field docstring.
   o.cppAll = [...new Set([...o.cppHeaders, ...o.cppSources])];
@@ -351,10 +301,9 @@ export function emitCodegen(n: Ninja, cfg: CodegenFields, sources: Sources): Cod
  * path — use it as an implicit input on anything that needs node_modules/.
  *
  * The stamp is the explicit output; each node_modules/<dep> entry is an
- * implicit output (so deleting node_modules/ correctly retriggers install,
- * and restat prunes downstream when install was a no-op).
+ * implicit output (so deleting node_modules/ correctly retriggers install).
  */
-function emitPackageInstall(n: Ninja, cfg: CodegenFields, pkgDir: string): string {
+function emitPackageInstall(n: Graph, cfg: CodegenFields, pkgDir: string): string {
   const rule = cfg.packageManager === "npm" ? "npm_install" : "bun_install";
   const depPackageJsons = readPackageDeps(pkgDir);
   assert(depPackageJsons.length > 0, `package.json has no dependencies: ${pkgDir}/package.json`);
@@ -383,10 +332,7 @@ function emitPackageInstall(n: Ninja, cfg: CodegenFields, pkgDir: string): strin
     rule,
     inputs,
     implicitInputs: rule === "npm_install" ? [resolve(cfg.cwd, "scripts", "build", "npm-ci.ts")] : [],
-    orderOnlyInputs: [resolve(cfg.buildDir, "stamps", ".dir")],
-    // stamp must be absolute — the command `cd $dir && ... && touch $stamp`
-    // runs from $dir, not from buildDir. n.rel() would break that.
-    vars: { dir: pkgDir, stamp },
+    vars: { dir: pkgDir },
   });
 
   return stamp;
@@ -394,15 +340,14 @@ function emitPackageInstall(n: Ninja, cfg: CodegenFields, pkgDir: string): strin
 
 /**
 /** `--debug=ON` / `--debug=OFF` flag used by several scripts. */
-function debugFlag(cfg: CodegenFields): string {
+export function debugFlag(cfg: CodegenFields): string {
   return cfg.debug ? "--debug=ON" : "--debug=OFF";
 }
 
 /**
- * Shell-quote args for a codegen rule command string. These rules wrap in
- * `cmd /c` on a Windows HOST, so quoting follows the host shell.
+ * Quote args for a codegen rule command string, the way the HOST reads one.
  */
-function shJoin(cfg: CodegenFields, args: string[]): string {
+export function shJoin(cfg: CodegenFields, args: string[]): string {
   return quoteArgs(args, cfg.host.os === "windows");
 }
 
@@ -410,7 +355,7 @@ function shJoin(cfg: CodegenFields, args: string[]): string {
 // Individual step emitters
 // ───────────────────────────────────────────────────────────────────────────
 
-function emitBunError({ n, cfg, sources, o, dirStamp }: Ctx): void {
+function emitBunError({ n, cfg, sources, o }: Ctx): void {
   const sourceDir = resolve(cfg.cwd, "packages", "bun-error");
   const installStamp = emitPackageInstall(n, cfg, sourceDir);
 
@@ -424,7 +369,6 @@ function emitBunError({ n, cfg, sources, o, dirStamp }: Ctx): void {
     // Install stamp as implicit — changing preact version re-bundles.
     // Root install as well (esbuild tool lives there).
     implicitInputs: [installStamp, o.rootInstall],
-    orderOnlyInputs: [dirStamp],
     vars: {
       cwd: sourceDir,
       desc: "bun-error",
@@ -437,6 +381,7 @@ function emitBunError({ n, cfg, sources, o, dirStamp }: Ctx): void {
         "--bundle",
         "--platform=browser",
         "--format=esm",
+        "--log-level=warning",
       ]),
     },
   });
@@ -455,7 +400,7 @@ function emitBunError({ n, cfg, sources, o, dirStamp }: Ctx): void {
  * except text that only `bun lint`, `bun fmt` and `bun check` read.
  * Output: `<codegenDir>/compressed/<name>.zst`.
  */
-function emitCompressedEmbeds({ n, cfg, o, dirStamp }: Ctx): void {
+function emitCompressedEmbeds({ n, cfg, o }: Ctx): void {
   const script = resolve(cfg.cwd, "src", "codegen", "compress-embed.ts");
   const assets: { inputs: string[]; name: string }[] = [
     // Repo files, named by repo-relative path.
@@ -464,6 +409,7 @@ function emitCompressedEmbeds({ n, cfg, o, dirStamp }: Ctx): void {
       "completions/bun.zsh",
       "completions/bun.fish",
       "src/runtime/bake/bun-framework-react/client.tsx",
+      "src/runtime/bake/bun-bake-react/client.tsx",
       "src/lint/linter/config/presets.txt",
       "src/lint/linter/deprecated.txt",
       "src/lint/linter/schema/schemas.txt",
@@ -506,7 +452,6 @@ function emitCompressedEmbeds({ n, cfg, o, dirStamp }: Ctx): void {
       outputs: [out],
       rule: "codegen",
       inputs: [script, ...inputs],
-      orderOnlyInputs: [dirStamp],
       vars: { cwd: cfg.cwd, desc: `compressed/${name}.zst`, args: shJoin(cfg, [script, out, ...inputs]) },
     });
     o.all.push(out);
@@ -518,14 +463,13 @@ function emitCompressedEmbeds({ n, cfg, o, dirStamp }: Ctx): void {
 /** The text that `bun lint --rules` and `bun lint --explain` print. Written to `codegenDir`. */
 const LINT_DOCS = ["lint-rule-pages.txt"];
 
-function emitLintDocs({ n, cfg, sources, o, dirStamp }: Ctx): void {
+function emitLintDocs({ n, cfg, sources, o }: Ctx): void {
   const script = resolve(cfg.cwd, "src", "codegen", "generate-lint-docs.ts");
   const outputs = LINT_DOCS.map(name => resolve(cfg.codegenDir, name));
   n.build({
     outputs,
     rule: "codegen",
     inputs: [script, ...sources.lintRuleDocs],
-    orderOnlyInputs: [dirStamp],
     vars: {
       cwd: cfg.cwd,
       desc: "lint-rule-pages.txt",
@@ -536,16 +480,16 @@ function emitLintDocs({ n, cfg, sources, o, dirStamp }: Ctx): void {
   o.rustInputs.push(...outputs);
 }
 
-function emitRuntimeJs({ n, cfg, o, dirStamp }: Ctx): void {
+function emitRuntimeJs({ n, cfg, o }: Ctx): void {
   const src = resolve(cfg.cwd, "src", "runtime.bun.js");
-  const out = resolve(cfg.codegenDir, "runtime.out.js");
+  const out = o.bundledHelpers;
 
   n.build({
     outputs: [out],
     rule: "esbuild",
     inputs: [src],
-    implicitInputs: [o.rootInstall],
-    orderOnlyInputs: [dirStamp],
+    // runtime.bun.js re-exports it.
+    implicitInputs: [resolve(cfg.cwd, "src", "runtime.js"), o.rootInstall],
     vars: {
       cwd: cfg.cwd,
       desc: "runtime.out.js",
@@ -559,6 +503,7 @@ function emitRuntimeJs({ n, cfg, o, dirStamp }: Ctx): void {
         "--platform=node",
         "--minify",
         "--external:/bun:*",
+        "--log-level=warning",
       ]),
     },
   });
@@ -567,7 +512,7 @@ function emitRuntimeJs({ n, cfg, o, dirStamp }: Ctx): void {
   o.rustInputs.push(out);
 }
 
-function emitNodeFallbacks({ n, cfg, sources, o, dirStamp }: Ctx): void {
+function emitNodeFallbacks({ n, cfg, sources, o }: Ctx): void {
   const sourceDir = resolve(cfg.cwd, "src", "node-fallbacks");
   const installStamp = emitPackageInstall(n, cfg, sourceDir);
 
@@ -576,18 +521,17 @@ function emitNodeFallbacks({ n, cfg, sources, o, dirStamp }: Ctx): void {
   // builds) and its zstd-compressed `.js.zst` twin (embedded by release
   // builds — see src/resolver/node_fallbacks.rs).
   const jsOutputs = sources.nodeFallbacks.map(s => resolve(outDir, basename(s)));
-  const outputs = [...jsOutputs, ...jsOutputs.map(o => `${o}.zst`)];
+  const outputs = [...jsOutputs, ...jsOutputs.map(o => `${o}.zst`), resolve(outDir, "react-refresh.js")];
 
   // The script (build-fallbacks.ts) reads its args as [outdir, ...sources]
   // but actually ignores the sources — it does readdirSync(".") to discover
-  // files. We pass them anyway so ninja tracks them as inputs.
+  // files. We pass them anyway so they are tracked as inputs.
   const script = resolve(sourceDir, "build-fallbacks.ts");
   n.build({
     outputs,
     rule: "codegen_bun",
     inputs: [script, ...sources.nodeFallbacks],
     implicitInputs: [installStamp],
-    orderOnlyInputs: [dirStamp],
     vars: {
       cwd: sourceDir,
       desc: "node-fallbacks/*.js",
@@ -598,33 +542,6 @@ function emitNodeFallbacks({ n, cfg, sources, o, dirStamp }: Ctx): void {
 
   o.all.push(...outputs);
   o.rustInputs.push(...outputs);
-
-  // ─── react-refresh (separate bundle, uses node-fallbacks' node_modules) ───
-  const rrSrc = resolve(sourceDir, "node_modules", "react-refresh", "cjs", "react-refresh-runtime.development.js");
-  const rrOut = resolve(outDir, "react-refresh.js");
-  n.build({
-    outputs: [rrOut],
-    rule: "codegen_bun",
-    inputs: [resolve(sourceDir, "package.json"), resolve(sourceDir, "bun.lock")],
-    implicitInputs: [installStamp],
-    orderOnlyInputs: [dirStamp],
-    vars: {
-      cwd: sourceDir,
-      desc: "node-fallbacks/react-refresh.js",
-      args: shJoin(cfg, [
-        "build",
-        rrSrc,
-        `--outfile=${rrOut}`,
-        "--target=browser",
-        "--format=cjs",
-        "--minify",
-        `--define:process.env.NODE_ENV="development"`,
-      ]),
-    },
-  });
-
-  o.all.push(rrOut);
-  o.rustInputs.push(rrOut);
 }
 
 /**
@@ -635,11 +552,10 @@ function emitNodeFallbacks({ n, cfg, sources, o, dirStamp }: Ctx): void {
  * `.generated.rs` is a deterministic artifact. A stale checked-in copy is
  * regenerated and pushed back to the PR by the autofix workflow
  * (.github/workflows/format.yml runs `codegen:string-maps` with the
- * formatters); `bun run codegen:verify` is the local equivalent. `restat = 1`
- * on the codegen rule + `writeIfNotChanged` in the script keep this a no-op
- * when unchanged.
+ * formatters); `bun run codegen:verify` is the local equivalent.
+ * `writeIfNotChanged` in the script keeps this a no-op when unchanged.
  */
-function emitStringMaps({ n, cfg, sources, o, dirStamp }: Ctx): void {
+function emitStringMaps({ n, cfg, sources, o }: Ctx): void {
   const script = resolve(cfg.cwd, "src", "codegen", "generate-string-map.ts");
   for (const src of sources.stringMaps) {
     // `src/js_parser/defines_table.string-map.ts` → `src/js_parser/defines_table.generated.rs`
@@ -649,7 +565,6 @@ function emitStringMaps({ n, cfg, sources, o, dirStamp }: Ctx): void {
       outputs: [out],
       rule: "codegen",
       inputs: [script, src],
-      orderOnlyInputs: [dirStamp],
       vars: {
         cwd: cfg.cwd,
         desc: `string-map ${stem}`,
@@ -661,7 +576,7 @@ function emitStringMaps({ n, cfg, sources, o, dirStamp }: Ctx): void {
   }
 }
 
-function emitErrorCode({ n, cfg, o, dirStamp }: Ctx): void {
+function emitErrorCode({ n, cfg, o }: Ctx): void {
   const script = resolve(cfg.cwd, "src", "codegen", "generate-node-errors.ts");
   const inputs = [
     script,
@@ -685,7 +600,6 @@ function emitErrorCode({ n, cfg, o, dirStamp }: Ctx): void {
     outputs,
     rule: "codegen",
     inputs,
-    orderOnlyInputs: [dirStamp],
     vars: {
       cwd: cfg.cwd,
       desc: "ErrorCode+*.h",
@@ -699,50 +613,18 @@ function emitErrorCode({ n, cfg, o, dirStamp }: Ctx): void {
   o.cppHeaders.push(...cppOutputs);
 }
 
-function emitGeneratedClasses({ n, cfg, sources, o, dirStamp }: Ctx): void {
-  const script = resolve(cfg.cwd, "src", "codegen", "generate-classes.ts");
-
-  const outputs = [
-    resolve(cfg.codegenDir, "ZigGeneratedClasses.h"),
-    resolve(cfg.codegenDir, "ZigGeneratedClasses.cpp"),
-    resolve(cfg.codegenDir, "ZigGeneratedClasses+lazyStructureHeader.h"),
-    resolve(cfg.codegenDir, "ZigGeneratedClasses+DOMClientIsoSubspaces.h"),
-    resolve(cfg.codegenDir, "ZigGeneratedClasses+DOMIsoSubspaces.h"),
-    resolve(cfg.codegenDir, "ZigGeneratedClasses+lazyStructureImpl.h"),
-    // Rust sibling: include!()'d by src/runtime/generated_classes.rs. Must be
-    // a declared output: bun_runtime's dep-info names it, and ninja can only
-    // rebuild that crate in the same build as this step if it knows the file.
-    resolve(cfg.codegenDir, "generated_classes.rs"),
-  ];
-  const types = resolve(cfg.typesDir, "ZigGeneratedClasses.d.ts");
-
-  n.build({
-    outputs: [...outputs, types],
-    rule: "codegen",
-    inputs: [script, ...sources.zigGeneratedClasses],
-    orderOnlyInputs: [dirStamp],
-    vars: {
-      cwd: cfg.cwd,
-      desc: "ZigGeneratedClasses.{cpp,h,rs}",
-      args: shJoin(cfg, [script, ...sources.zigGeneratedClasses, cfg.codegenDir, cfg.typesDir]),
-    },
-  });
-
-  o.all.push(...outputs, types);
-  o.generatedTypes.push(types);
-  o.rustInputs.push(...outputs);
-  o.cppSources.push(outputs[1]!); // .cpp
-  o.cppHeaders.push(outputs[0]!, outputs[2]!, outputs[3]!, outputs[4]!, outputs[5]!); // .h files
-}
-
-function emitHostExports({ n, cfg, sources, o, dirStamp }: Ctx): void {
+/** What says which types a native member may declare. */
+const declaredTypeInputs = (cfg: Ctx["cfg"]): string[] => [
+  resolve(cfg.cwd, "src", "codegen", "declared-type-checks.ts"),
+];
+function emitHostExports({ n, cfg, sources, o }: Ctx): void {
   const script = resolve(cfg.cwd, "src", "codegen", "generate-host-exports.ts");
   const output = resolve(cfg.codegenDir, "generated_host_exports.rs");
 
   // Inputs: every .rs under src/runtime + src/jsc + src/http_jsc (the scrape scope). The
   // `sources.rust` glob already covers these plus Cargo manifests; filter to
   // those crates so unrelated edits (e.g. src/bundler) don't re-run the
-  // scrape. restat=1 + writeIfNotChanged means a no-marker-change edit
+  // scrape. writeIfNotChanged means a no-marker-change edit
   // produces identical output and nothing downstream rebuilds.
   const slashed = (p: string) => p.replace(/\\/g, "/");
   const scrapeDirs = [
@@ -760,7 +642,6 @@ function emitHostExports({ n, cfg, sources, o, dirStamp }: Ctx): void {
     rule: "codegen",
     inputs: [script],
     implicitInputs: rsInputs,
-    orderOnlyInputs: [dirStamp],
     vars: {
       cwd: cfg.cwd,
       desc: "generated_host_exports.rs",
@@ -774,7 +655,7 @@ function emitHostExports({ n, cfg, sources, o, dirStamp }: Ctx): void {
   o.rustInputs.push(output);
 }
 
-function emitCppBind({ n, cfg, sources, o, dirStamp }: Ctx): void {
+function emitCppBind({ n, cfg, sources, o }: Ctx): void {
   const script = resolve(cfg.cwd, "src", "codegen", "cppbind.ts");
 
   const outputRs = resolve(cfg.codegenDir, "cpp.rs");
@@ -784,9 +665,9 @@ function emitCppBind({ n, cfg, sources, o, dirStamp }: Ctx): void {
   // as an explicit input instead of it reading a magic hardcoded path.
   // Relative paths, forward slashes — same format cppbind expects.
   //
-  // Written at CONFIGURE time (not via a ninja rule): it's a derived
+  // Written at CONFIGURE time (not by an edge): it's a derived
   // manifest from our glob, and we want writeIfChanged semantics so a
-  // stable .cpp set → unchanged mtime → ninja doesn't re-run cppbind.
+  // stable .cpp set → unchanged mtime → cppbind doesn't re-run.
   // codegenDir may not exist yet on first configure — mkdir it.
   mkdirSync(cfg.codegenDir, { recursive: true });
   const cxxSourcesFile = resolve(cfg.codegenDir, "cxx-sources.txt");
@@ -799,7 +680,6 @@ function emitCppBind({ n, cfg, sources, o, dirStamp }: Ctx): void {
     inputs: [script],
     // cppbind scans ALL .cpp files for [[ZIG_EXPORT]] annotations. Every
     // .cpp is an implicit input so changing an annotation retriggers.
-    // ~540 files — ninja handles this fine via .ninja_deps stat caching.
     // cxxSourcesFile also listed — if the list itself changes (file
     // added/removed), that's a different input set.
     implicitInputs: [
@@ -810,7 +690,6 @@ function emitCppBind({ n, cfg, sources, o, dirStamp }: Ctx): void {
       // catches lezer version bumps.
       o.rootInstall,
     ],
-    orderOnlyInputs: [dirStamp],
     vars: {
       cwd: cfg.cwd,
       desc: "cpp.rs (cppbind)",
@@ -824,7 +703,7 @@ function emitCppBind({ n, cfg, sources, o, dirStamp }: Ctx): void {
   o.rustInputs.push(outputRs);
 }
 
-function emitJsModules({ n, cfg, sources, o, dirStamp }: Ctx): void {
+function emitJsModules({ n, cfg, sources, o, engine }: Ctx): void {
   const script = resolve(cfg.cwd, "src", "codegen", "bundle-modules.ts");
 
   // InternalModuleRegistry.cpp is read by the script (for a sanity check).
@@ -833,6 +712,14 @@ function emitJsModules({ n, cfg, sources, o, dirStamp }: Ctx): void {
   // ($makeErrorWithCode(N, ...)); without this dep an ErrorCode.ts edit leaves
   // stale error numbers in the JS bundles while the C++ enum regenerates.
   const errorCodeInput = resolve(cfg.cwd, "src", "jsc", "bindings", "ErrorCode.ts");
+  // internal-module-registry-scanner.ts reads the native module ids from this file.
+  const nativeModuleListInput = resolve(cfg.cwd, "src", "jsc", "modules", "NativeModuleList.h");
+  // replacements.ts reads the native globals' names from this file.
+  const globalObjectTableInput = resolve(cfg.cwd, "src", "jsc", "bindings", "ZigGlobalObject.lut.txt");
+  // replacements.ts bakes js_classes.ts indices into every bundled module ($inherits(N, ...)).
+  const jsClassesInput = resolve(cfg.cwd, "src", "jsc", "bindings", "js_classes.ts");
+  // bundle-modules.ts hashes this header's entries into the builtins section (engineStamp).
+  const builtinNamesInput = resolve(cfg.cwd, "src", "js", "builtins", "BunBuiltinNames.h");
 
   const outputs = [
     resolve(cfg.codegenDir, "WebCoreJSBuiltins.cpp"),
@@ -841,16 +728,13 @@ function emitJsModules({ n, cfg, sources, o, dirStamp }: Ctx): void {
     resolve(cfg.codegenDir, "InternalModuleRegistry+createInternalModuleById.h"),
     resolve(cfg.codegenDir, "InternalModuleRegistry+enum.h"),
     resolve(cfg.codegenDir, "InternalModuleRegistry+numberOfModules.h"),
+    resolve(cfg.codegenDir, "JSClasses+enum.h"),
     resolve(cfg.codegenDir, "NativeModuleImpl.h"),
     resolve(cfg.codegenDir, "SyntheticModuleType.h"),
     resolve(cfg.codegenDir, "BuiltinModuleKeys.h"),
     resolve(cfg.codegenDir, "GeneratedJS2Native.h"),
-    // Rust sibling: include!()'d by src/runtime/generated_js2native.rs. Must be
-    // a declared output, for the same reason as generated_classes.rs.
-    resolve(cfg.codegenDir, "generated_js2native.rs"),
     // Specifier → module-ID tag table: include!()'d by the
-    // `resolved_source_tag` module in src/jsc/lib.rs. Declared for the same
-    // reason as generated_js2native.rs.
+    // `resolved_source_tag` module in src/jsc/lib.rs.
     resolve(cfg.codegenDir, "generated_resolved_source_tag.rs"),
     // Canonical builtin key -> BuiltinModuleKeys.h index: include!()'d by `builtin_module_key_index` in src/jsc/lib.rs.
     resolve(cfg.codegenDir, "generated_builtin_module_key_index.rs"),
@@ -863,14 +747,33 @@ function emitJsModules({ n, cfg, sources, o, dirStamp }: Ctx): void {
   n.build({
     outputs: [...outputs, ...types],
     rule: "codegen_bun",
-    inputs: [script, ...sources.js, ...sources.jsCodegen, extraInput, errorCodeInput],
-    orderOnlyInputs: [dirStamp],
+    inputs: [
+      script,
+      ...sources.js,
+      ...sources.jsCodegen,
+      extraInput,
+      errorCodeInput,
+      nativeModuleListInput,
+      globalObjectTableInput,
+      jsClassesInput,
+      builtinNamesInput,
+    ],
+    implicitInputs: guardInputs({ cfg, engine }).filter(path => !sources.jsCodegen.includes(path)),
     vars: {
       cwd: cfg.cwd,
       desc: "JS modules (bundle-modules)",
       // Note: arg is BUILD_PATH (buildDir), not CODEGEN_PATH. The script
       // derives CODEGEN_DIR = join(BUILD_PATH, "codegen") internally.
-      args: shJoin(cfg, ["run", script, debugFlag(cfg), cfg.buildDir, cfg.typesDir, typesOnlyFlag(cfg, sources)]),
+      args: shJoin(cfg, [
+        "run",
+        script,
+        debugFlag(cfg),
+        cfg.buildDir,
+        cfg.typesDir,
+        typesOnlyFlag(cfg, sources),
+        `--webkit-version=${webkitVersionName(cfg.webkitVersion)}`,
+        ...builtinUsesArguments({ cfg, engine }),
+      ]),
     },
   });
 
@@ -881,7 +784,7 @@ function emitJsModules({ n, cfg, sources, o, dirStamp }: Ctx): void {
   o.cppHeaders.push(...outputs.filter(p => p.endsWith(".h")));
 }
 
-function emitBakeCodegen({ n, cfg, sources, o, dirStamp }: Ctx): void {
+function emitBakeCodegen({ n, cfg, sources, o }: Ctx): void {
   const script = resolve(cfg.cwd, "src", "codegen", "bake-codegen.ts");
 
   // InternalModuleRegistry.cpp is listed as a dep in CMake for this step too.
@@ -899,7 +802,7 @@ function emitBakeCodegen({ n, cfg, sources, o, dirStamp }: Ctx): void {
     resolve(cfg.codegenDir, "bake.server.js"),
     resolve(cfg.codegenDir, "bake.error.js"),
   ];
-  // The enums of dev_server/mod.rs as TypeScript, written beside the runtime sources that import it. It is the
+  // The enums of dev_server/protocol.rs as TypeScript, written beside the runtime sources that import it. It is the
   // same in every profile, like the declarations in cfg.typesDir.
   const generatedTs = resolve(cfg.cwd, "src", "runtime", "bake", "generated.ts");
 
@@ -907,7 +810,6 @@ function emitBakeCodegen({ n, cfg, sources, o, dirStamp }: Ctx): void {
     outputs: [...outputs, generatedTs],
     rule: "codegen_bun",
     inputs: [script, ...sources.bakeRuntime],
-    orderOnlyInputs: [dirStamp],
     vars: {
       cwd: cfg.cwd,
       desc: "bake.{client,server,error}.js",
@@ -926,7 +828,7 @@ function isCompiled(cfg: CodegenFields, src: string): boolean {
   return cfg.debug || cfg.assertions || !src.endsWith("_test.bind.ts");
 }
 
-function typesOnlyFlag(cfg: CodegenFields, sources: Sources): string {
+export function typesOnlyFlag(cfg: CodegenFields, sources: Sources): string {
   return `--types-only=${sources.bindgen
     .filter(src => !isCompiled(cfg, src))
     .map(src => basename(src))
@@ -934,7 +836,7 @@ function typesOnlyFlag(cfg: CodegenFields, sources: Sources): string {
 }
 
 /** Exported for test/internal/build-codegen-declared-outputs.test.ts. */
-export function emitBindgen({ n, cfg, sources, o, dirStamp }: Ctx): void {
+export function emitBindgen({ n, cfg, sources, o, engine }: Ctx): void {
   const script = resolve(cfg.cwd, "src", "codegen", "bindgen.ts");
   const crates = new Map(sources.bindgen.map(src => [src, crateOf(src)]));
   const compiled = sources.bindgen.filter(src => isCompiled(cfg, src));
@@ -950,6 +852,7 @@ export function emitBindgen({ n, cfg, sources, o, dirStamp }: Ctx): void {
     ...outputNames.map(name => resolve(cfg.codegenDir, `${name}.h`)),
     resolve(cfg.codegenDir, "GeneratedBindings+Tables.h"),
     resolve(cfg.codegenDir, "GeneratedBindings+Counts.h"),
+    resolve(cfg.codegenDir, "GeneratedBindings+Classes.h"),
   ];
   const rust = [...new Set(compiled.map(src => crates.get(src)))].map(crate =>
     resolve(cfg.codegenDir, `generated_bindgen_${crate}.rs`),
@@ -960,7 +863,7 @@ export function emitBindgen({ n, cfg, sources, o, dirStamp }: Ctx): void {
     outputs: [...cpp, ...headers, ...rust, types],
     rule: "codegen",
     inputs: [...sources.bindgen, ...sources.bindgenCodegen],
-    orderOnlyInputs: [dirStamp],
+    implicitInputs: [...declaredTypeInputs(cfg), ...guardInputs({ cfg, engine })],
     vars: {
       cwd: cfg.cwd,
       desc: ".bind.ts → Generated*.{cpp,h}, generated_bindgen_*.rs",
@@ -971,6 +874,7 @@ export function emitBindgen({ n, cfg, sources, o, dirStamp }: Ctx): void {
         typesOnlyFlag(cfg, sources),
         `--codegen-path=${cfg.codegenDir}`,
         `--types-path=${cfg.typesDir}`,
+        ...builtinUsesArguments({ cfg, engine }),
       ]),
     },
   });
@@ -992,7 +896,7 @@ function pascalCase(s: string): string {
 }
 
 /** The Cargo package whose directory contains `file`. */
-function crateOf(file: string): string {
+export function crateOf(file: string): string {
   for (let dir = dirname(file); dir !== dirname(dir); dir = dirname(dir)) {
     const manifest = resolve(dir, "Cargo.toml");
     if (!existsSync(manifest)) continue;
@@ -1000,44 +904,6 @@ function crateOf(file: string): string {
     if (name) return name[1]!;
   }
   throw new BuildError(`${file} is not inside a Cargo package`);
-}
-
-function emitJsSink({ n, cfg, o, dirStamp }: Ctx): void {
-  const script = resolve(cfg.cwd, "src", "codegen", "generate-jssink.ts");
-  const hashTableScript = resolve(cfg.cwd, "src", "codegen", "create-hash-table.ts");
-  const perlScript = resolve(cfg.cwd, "src", "codegen", "create_hash_table");
-
-  // generate-jssink.ts writes JSSink.{cpp,h,lut.txt} + generated_jssink.rs (the
-  // Rust `#[no_mangle]` thunks), then calls create-hash-table.ts in-process to
-  // convert .lut.txt → .lut.h. So all of {cpp,h,lut.h,rs} are outputs of this
-  // one step (.lut.txt is really an intermediate — we don't expose it).
-  const jssinkRs = resolve(cfg.codegenDir, "generated_jssink.rs");
-  const outputs = [
-    resolve(cfg.codegenDir, "JSSink.cpp"),
-    resolve(cfg.codegenDir, "JSSink.h"),
-    resolve(cfg.codegenDir, "JSSink.lut.h"),
-    jssinkRs,
-  ];
-
-  n.build({
-    outputs,
-    rule: "codegen",
-    inputs: [script, hashTableScript, perlScript],
-    orderOnlyInputs: [dirStamp],
-    vars: {
-      cwd: cfg.cwd,
-      desc: "JSSink.{cpp,h,lut.h,rs}",
-      args: shJoin(cfg, [script, cfg.codegenDir]),
-    },
-  });
-
-  o.all.push(...outputs);
-  o.cppSources.push(outputs[0]!); // .cpp
-  o.cppHeaders.push(outputs[1]!, outputs[2]!); // .h + .lut.h
-  // bun_runtime `include!`s generated_jssink.rs, so the workspace crate edges
-  // must order after this codegen step — `rustInputs` is the list they wait
-  // on (same as generated_host_exports).
-  o.rustInputs.push(jssinkRs);
 }
 
 /**
@@ -1048,7 +914,7 @@ function emitJsSink({ n, cfg, o, dirStamp }: Ctx): void {
  * perl script parses into JSC HashTableValue arrays. The TS wrapper adds
  * platform-specific #if preprocessing via TARGET_PLATFORM env var.
  */
-function emitObjectLuts({ n, cfg, o, dirStamp }: Ctx): void {
+function emitObjectLuts({ n, cfg, o, engine }: Ctx): void {
   const script = resolve(cfg.cwd, "src", "codegen", "create-hash-table.ts");
   const perlScript = resolve(cfg.cwd, "src", "codegen", "create_hash_table");
 
@@ -1086,12 +952,11 @@ function emitObjectLuts({ n, cfg, o, dirStamp }: Ctx): void {
       outputs: [out],
       rule: "codegen",
       inputs: [src],
-      implicitInputs: [script, perlScript],
-      orderOnlyInputs: [dirStamp],
+      implicitInputs: [script, perlScript, ...hashTableInputs({ cfg, engine })],
       vars: {
         cwd: cfg.cwd,
         desc: basename(out),
-        args: shJoin(cfg, [script, src, out]),
+        args: shJoin(cfg, [script, src, out, ...builtinUsesArguments({ cfg, engine })]),
       },
     });
     o.all.push(out);

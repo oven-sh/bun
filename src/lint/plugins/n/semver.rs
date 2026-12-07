@@ -1,15 +1,15 @@
-//! The `Range` and `subset` of node-semver that eslint-plugin-n uses, on the semver of `bun install`.
+//! node-semver's `Range` and `subset`, which eslint-plugin-n uses, built on `bun install`'s semver implementation.
 
 use bun_core::{handle_oom, strings};
-use bun_semver::query::{self, Group};
+use bun_semver::query::{self, Group, List, Query};
 use bun_semver::range::{Comparator, Op};
 use bun_semver::{SlicedString, Version};
 
 #[derive(Clone)]
 pub(crate) struct Range {
-    /// As it is written, with single spaces.
+    /// The source text, with runs of whitespace collapsed to single spaces.
     pub(crate) raw: Vec<u8>,
-    /// Its prereleases are parts of `raw`.
+    /// Its prerelease tags are slices of `raw`.
     group: Group,
 }
 
@@ -34,10 +34,13 @@ fn gte(version: Version) -> bun_semver::Range {
 }
 
 /// `a || b || ..`
-fn any_of(ranges: impl Iterator<Item = bun_semver::Range>) -> Group {
+fn any_of(mut ranges: impl Iterator<Item = bun_semver::Range>) -> Group {
     let mut group = Group::default();
+    group.head.head.range = ranges.next().unwrap_or_default();
+    let mut tail = &mut group.head;
     for range in ranges {
-        handle_oom(group.or_range(&range));
+        let head = Query { range, next: None };
+        tail = tail.next.insert(Box::new(List { head, next: None }));
     }
     group
 }
@@ -49,16 +52,14 @@ impl Range {
             .filter(|it| !it.is_empty())
             .collect::<Vec<_>>()
             .join(&b" "[..]);
-        let mut group = handle_oom(query::parse(&raw, SlicedString::init(&raw, &raw)));
+        let group = handle_oom(query::parse(&raw, SlicedString::init(&raw, &raw)));
         if group.has_skipped() {
             return None;
         }
-        // Nothing reads it, and in a clone it would be the address of the `raw` of the original.
-        group.input = std::ptr::from_ref::<[u8]>(b"");
         Some(Range { raw, group })
     }
 
-    /// `^a || ^b || >=latest`, for `versions` of which the first is the latest.
+    /// `^a || ^b || >=latest`. The first of `versions` must be the latest.
     pub(crate) fn since(versions: &[[u8; 3]]) -> Option<Range> {
         let latest = gte(version_of(*versions.first()?));
         let carets = versions

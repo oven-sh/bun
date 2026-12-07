@@ -70,16 +70,17 @@ pub(crate) fn view(
 
             // Try our best to get the package.json name they meant
             'from_package_json: {
-                // `root_dir` is in the resolver's directory cache: probes must hold `entries_mutex`.
+                // `root_dir` is in the resolver's directory cache, so lookups must hold
+                // `entries_mutex`.
                 let has_package_json = {
-                    let _entries_lock = bun_resolver::fs::FileSystem::instance()
+                    let _entries_lock = bun_resolver::fs::FileSystem::get()
                         .fs
                         .entries_mutex
                         .lock_guard();
                     manager.root_dir.has_comptime_query(b"package.json")
                 };
                 if !has_package_json {
-                    const NO_NAME: &str = "No package name was given and no package.json was found";
+                    const NO_NAME: &str = "no package name given and no package.json found";
                     if json_output {
                         print_json_error(NO_NAME, spec_, None);
                     } else {
@@ -96,8 +97,8 @@ pub(crate) fn view(
                 };
                 let str: &[u8] = bump.alloc_slice_copy(&str);
                 let source = &bun_ast::Source::init_path_string(b"package.json", str);
-                let mut pkg_log = bun_ast::Log::init();
-                let Ok(pkg_json) = JSON::parse_utf8(source, &mut pkg_log, &bump) else {
+                let pkg_log = bun_ast::Log::init();
+                let Ok(pkg_json) = JSON::parse_utf8(source, &pkg_log, &bump) else {
                     break 'from_package_json;
                 };
                 if let Some(name) = string_of(&pkg_json, &bump, b"name").filter(|n| !n.is_empty()) {
@@ -130,38 +131,38 @@ pub(crate) fn view(
 
     let mut response_buf = MutableString::init(2048)?;
     let header_buf: &[u8] = headers.content.written_slice();
-    let mut req =
-        manager.registry_request(http::Method::GET, url, headers.entries, header_buf, b"");
+    let href = url.href;
+    let req = manager.registry_request(http::Method::GET, url, headers.entries, header_buf, b"");
 
-    let res = match manager.send_with_retries(&mut req, &mut response_buf) {
+    let res = match manager.send_with_retries(req, &mut response_buf) {
         Ok(r) => r,
         Err(err) => {
-            Output::err(err, "view request failed to send", ());
+            Output::err(err, "could not send the request to the registry", ());
             Global::crash();
         }
     };
 
     if res.status_code() >= 400 {
-        npm::response_error::<false>(&req, &res, Some((name, version)), &mut response_buf)?;
+        npm::response_error::<false>(href, &res, Some((name, version)), &mut response_buf)?;
     }
 
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     let source = &bun_ast::Source::init_path_string(b"view.json", response_buf.list.as_slice());
-    let json: ast::Expr = match JSON::parse_utf8(source, &mut log, &bump) {
+    let json: ast::Expr = match JSON::parse_utf8(source, &log, &bump) {
         Ok(j) => j,
         Err(err) => {
             Output::err(err, "failed to parse response body as JSON", ());
             Global::crash();
         }
     };
-    if log.errors > 0 {
-        log.print(std::ptr::from_mut(Output::error_writer()))?;
+    if log.has_errors() {
+        log.print(Output::error_writer())?;
         Global::crash();
     }
 
     let parsed_manifest = match PackageManifest::parse(
-        scope,
-        &mut log,
+        scope.manifest_cache_key(),
+        &log,
         response_buf.list.as_slice(),
         name,
         b"",  // last_modified (not needed for view)
@@ -270,7 +271,8 @@ pub(crate) fn view(
 
             let max_versions_to_display: usize = 5;
 
-            // Newest published versions; prereleases only when nothing else was ever published.
+            // The newest published versions. Prereleases are only included if nothing else was ever
+            // published.
             let mut all_versions = parsed_manifest.release_versions();
             if all_versions.is_empty() {
                 all_versions = parsed_manifest.prerelease_versions();
@@ -291,7 +293,8 @@ pub(crate) fn view(
         Global::exit(1);
     }
 
-    // Treat versions specially because npm does some normalization on there: valid ones, in semver order.
+    // Versions are handled specially, because npm normalizes them: only the valid ones, in semver
+    // order.
     if let Some(versions_object) = json.get_object(b"versions") {
         let versions_e_obj = versions_object
             .data
@@ -309,10 +312,9 @@ pub(crate) fn view(
             }
         }
         bun_collections::index_sort::sort_slice_by(&mut keys, |a, b| a.0.order(b.0, a.1, b.1));
-        let keys: Vec<ast::Expr> = keys.into_iter().map(|(_, _, key)| key).collect();
         let versions_array = ast::Expr::init(
             ast::E::Array {
-                items: ast::ExprNodeList::from_owned_slice(keys.into_boxed_slice()),
+                items: bun_alloc::AstAlloc::vec_from_iter(keys.into_iter().map(|(_, _, key)| key)),
                 ..Default::default()
             },
             bun_ast::Loc { start: -1 },
@@ -320,7 +322,8 @@ pub(crate) fn view(
         manifest.set(&bump, b"versions", versions_array)?;
     }
 
-    // Like `npm view`, add the package-level fields (`dist-tags`, `time`); the readme on request.
+    // Like `npm view`, add the package-level fields (`dist-tags`, `time`). The readme is only added
+    // on request.
     json.try_for_each_property(|key, _, value| {
         if key != b"versions"
             && (key != b"readme" || !fields.is_empty())
@@ -444,7 +447,8 @@ pub(crate) fn view(
         .map(|deps| deps.properties.slice())
         .unwrap_or_default();
 
-    // Every string printed below is registry-controlled: always `escape_control_chars` it.
+    // Every string printed below comes from the registry, so always pass it through
+    // `escape_control_chars`.
     prettyln!(
         "<b><blue><u>{}<r><d>@<r><blue><b><u>{}<r> <d>|<r> <cyan>{}<r> <d>|<r> deps<d>:<r> {} <d>|<r> versions<d>:<r> {}",
         escape_control_chars(pkg_name),

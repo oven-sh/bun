@@ -1744,9 +1744,8 @@ describe("inputs the parser cannot address", () => {
 });
 
 describe("documents whose block metadata the parser cannot address", () => {
-  // Block offsets are u32s too, so `block_bytes` (the flat buffer of block
-  // headers and verbatim-line records) is capped independently of the input
-  // length. Filling the real ~4 GiB cap needs ~256M blocks, so the child
+  // Block headers and verbatim-line records are capped independently of the
+  // input length. Filling the real ~4 GiB cap needs ~256M blocks, so the child
   // shrinks it through `setMaxMarkdownBlockBytesForTesting`
   // (bun:internal-for-testing) and proves the exact boundary: a document
   // whose metadata lands exactly on the cap renders, and one more block (or
@@ -1756,7 +1755,7 @@ describe("documents whose block metadata the parser cannot address", () => {
     const script = `
       import { setMaxMarkdownBlockBytesForTesting } from "bun:internal-for-testing";
       // One single-line paragraph costs exactly one 16-byte BlockHeader plus
-      // one 12-byte VerbatimLine in block_bytes, with no alignment padding.
+      // one 12-byte VerbatimLine.
       const PARAGRAPH_BYTES = 16 + 12;
       const AT_LIMIT = 40;
       const paragraphs = n => Array.from({ length: n }, (_, i) => "p" + i).join("\\n\\n");
@@ -2001,6 +2000,85 @@ test("a delimiter at the edge of the text of a link has the bracket next to it",
 test("white space is between the destination of a link and its title", () => {
   expect(Markdown.html('[a](<b>"c")\n')).toBe("<p>[a](<b>&quot;c&quot;)</p>\n");
   expect(Markdown.html('[a](<b> "c")\n')).toBe('<p><a href="b" title="c">a</a></p>\n');
+});
+
+describe("HTML start conditions", () => {
+  test.each([
+    // The tag name can be the last thing in the input.
+    ["<h1", "<h1\n"],
+    ["a\n\n<hr", "<p>a</p>\n<hr\n"],
+    ["<style", "<style\n"],
+    // After the tag name, a `/` only counts as part of `/>`.
+    ["<hr/x\n*a*", "<p>&lt;hr/x\n<em>a</em></p>\n"],
+    ["<pre/x\n*a*", "<p>&lt;pre/x\n<em>a</em></p>\n"],
+    ["<div/>\n*a*", "<div/>\n*a*\n"],
+    // An unquoted attribute value needs at least one character.
+    ["<a a=>", "<p>&lt;a a=&gt;</p>\n"],
+    ["b <a a=>", "<p>b &lt;a a=&gt;</p>\n"],
+    // Inside a tag, only spaces, tabs and line endings count as whitespace.
+    ["<a\vb>", "<p>&lt;a\vb&gt;</p>\n"],
+    ["b <a\fb>", "<p>b &lt;a\fb&gt;</p>\n"],
+  ])("%j", (text, html) => {
+    expect(Markdown.html(text)).toBe(html);
+  });
+});
+
+test("an autolink can't contain ASCII control characters", () => {
+  expect(Markdown.html("<http://a\x01b>")).toBe("<p>&lt;http://a\x01b&gt;</p>\n");
+  expect(Markdown.html("<http://a\x7Fb>")).toBe("<p>&lt;http://a\x7Fb&gt;</p>\n");
+});
+
+// A run of one or two `~` only matches a run of the same length, and the match uses up both runs.
+describe("strikethrough", () => {
+  test.each([
+    ["~a~", "<del>a</del>", "~a~"],
+    ["~~a~~", "<del>a</del>", "~~a~~"],
+    ["~~a~", "~~a~", "~~a~"],
+    ["~a~~", "~a~~", "~a~~"],
+    ["b ~~~a~~~", "b ~~~a~~~", "b ~~~a~~~"],
+    ["~a~ ~~b~~ ~c~", "<del>a</del> <del>b</del> <del>c</del>", "~a~ ~~b~~ ~c~"],
+    ["~~a ~b~ c~~", "<del>a <del>b</del> c</del>", "~~a ~b~ c~~"],
+    ["~a ~~b~~ c~", "<del>a <del>b</del> c</del>", "~a ~~b~~ c~"],
+    ["*~a~*", "<em><del>a</del></em>", "<em>~a~</em>"],
+    ["~*a*~", "<del><em>a</em></del>", "~<em>a</em>~"],
+    ["**~~a~~**", "<strong><del>a</del></strong>", "<strong>~~a~~</strong>"],
+    ["~~__a__~~", "<del><strong>a</strong></del>", "~~<strong>a</strong>~~"],
+    ["*~a*~", "<em>~a</em>~", "<em>~a</em>~"],
+    ["~*a~*", "<del>*a</del>*", "~<em>a~</em>"],
+    ["~~a~~b~~c~~", "<del>a</del>b<del>c</del>", "~~a~~b~~c~~"],
+    ["~a~b~c~", "<del>a</del>b<del>c</del>", "~a~b~c~"],
+    ["a~~b~~c", "a<del>b</del>c", "a~~b~~c"],
+    ["~~ a~~", "~~ a~~", "~~ a~~"],
+    ["~~a ~~", "~~a ~~", "~~a ~~"],
+    ["~~a\nb~~", "<del>a\nb</del>", "~~a\nb~~"],
+    ["~~a~~~", "~~a~~~", "~~a~~~"],
+    ["~~**a~~**", "<del>**a</del>**", "~~<strong>a~~</strong>"],
+    ["_~~a~~_ ~b~", "<em><del>a</del></em> <del>b</del>", "<em>~~a~~</em> ~b~"],
+  ])("%j", (text, on, off) => {
+    expect(Markdown.html(text)).toBe(`<p>${on}</p>\n`);
+    expect(Markdown.html(text, { strikethrough: false })).toBe(`<p>${off}</p>\n`);
+  });
+});
+
+test("a long delimiter run uses all of its characters to open and close emphasis", () => {
+  const repeated = (fill: string, count: number) => Buffer.alloc(count * fill.length, fill).toString();
+  const nested = (depth: number, text: string) =>
+    `${repeated("<strong>", depth)}${text}${repeated("</strong>", depth)}`;
+  expect(Markdown.html(`${repeated("_", 13)}!${repeated("_", 13)}`)).toBe(`<p><em>${nested(6, "!")}</em></p>\n`);
+  expect(Markdown.html(`${repeated("*", 14)}a${repeated("*", 14)}`)).toBe(`<p>${nested(7, "a")}</p>\n`);
+  expect(Markdown.html(`${repeated("*", 2000)}a${repeated("*", 2000)}`)).toBe(`<p>${nested(1000, "a")}</p>\n`);
+  // One run can close many openers.
+  expect(Markdown.html(`${repeated("**a ", 20)}b${repeated("*", 40)}`)).toBe(
+    `<p>${repeated("<strong>a ", 20)}b${repeated("</strong>", 20)}</p>\n`,
+  );
+});
+
+test("after an empty list item and a blank line in a block quote, indentation is relative to the quote", () => {
+  const quote = (html: string) => `<blockquote>\n${html}</blockquote>\n`;
+  const list = "<ul>\n<li></li>\n</ul>\n";
+  expect(Markdown.html(">-\n>\n>    a")).toBe(quote(`${list}<p>a</p>\n`));
+  expect(Markdown.html("> -\n>\n>     a")).toBe(quote(`${list}<pre><code>a\n</code></pre>\n`));
+  expect(Markdown.html("> > -\n> >\n> >     a")).toBe(quote(quote(`${list}<pre><code>a\n</code></pre>\n`)));
 });
 
 // What some scan once started again for each repetition, and what is like it, weighed against as many bytes of prose by

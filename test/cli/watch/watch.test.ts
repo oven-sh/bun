@@ -1,9 +1,20 @@
 import type { Subprocess } from "bun";
 import { spawn } from "bun";
 import { afterEach, expect, it } from "bun:test";
-import { bunEnv, bunExe, isBroken, isLinux, isMacOS, isWindows, tempDir, tmpdirSync } from "harness";
-import { readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir, tmpdirSync } from "harness";
+import {
+  copyFileSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, join } from "node:path";
 
 let watchee: Subprocess;
 
@@ -24,40 +35,39 @@ function stdoutWaiter(proc: Subprocess<"ignore", "pipe", any>) {
   };
 }
 
+/** One write. `Bun.write()` writes and then truncates, which can be a second restart, or one that reads half of each. */
+function save(path: string, contents: string) {
+  writeFileSync(path, contents.padEnd(statSync(path).size), { flag: "r+" });
+}
+
 for (const dir of ["dir", "©️"]) {
-  it.todoIf(isBroken && isWindows)(
-    `should watch files${dir === "dir" ? "" : " (non-ascii path)"}`,
-    async () => {
-      const cwd = join(tmpdirSync(), dir);
-      const path = join(cwd, "watchee.js");
+  it(`should watch files${dir === "dir" ? "" : " (non-ascii path)"}`, async () => {
+    const cwd = join(tmpdirSync(), dir);
+    const path = join(cwd, "watchee.js");
 
-      const updateFile = async (i: number) => {
-        await Bun.write(path, `console.log(${i}, __dirname);`);
-      };
+    const source = (i: number) => `console.log(${i}, __dirname);`;
 
-      let i = 0;
-      await updateFile(i);
-      await Bun.sleep(1000);
-      watchee = spawn({
-        cwd,
-        cmd: [bunExe(), "--watch", "watchee.js"],
-        env: bunEnv,
-        stdout: "pipe",
-        stderr: "inherit",
-        stdin: "ignore",
-      });
+    let i = 0;
+    await Bun.write(path, source(i));
+    await Bun.sleep(1000);
+    watchee = spawn({
+      cwd,
+      cmd: [bunExe(), "--watch", "watchee.js"],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
 
-      for await (const line of watchee.stdout as ReadableStream<Uint8Array>) {
-        if (i == 10) break;
-        var str = new TextDecoder().decode(line);
-        expect(str).toContain(`${i} ${cwd}`);
-        i++;
-        await updateFile(i);
-      }
-      rmSync(path);
-    },
-    10000,
-  );
+    for await (const line of watchee.stdout as ReadableStream<Uint8Array>) {
+      if (i == 10) break;
+      var str = new TextDecoder().decode(line);
+      expect(str).toContain(`${i} ${cwd}`);
+      i++;
+      save(path, source(i));
+    }
+    rmSync(path);
+  }, 10000);
 }
 
 afterEach(async () => {
@@ -83,7 +93,7 @@ it.skipIf(isWindows)(
 process.on("SIGTERM", () => {
   require("fs").writeFileSync("second-listener-ran.txt", "hello");
 });
-console.log("started");
+setImmediate(() => console.log("started"));
 setInterval(() => {}, 1000);
 `,
     });
@@ -115,7 +125,7 @@ setInterval(() => {}, 1000);
           if (starts === 1 && !touched) {
             touched = true;
             // First boot seen: touch the file to trigger the kill-signal reload.
-            await Bun.write(path, (await Bun.file(path).text()) + "\n// touched");
+            save(path, (await Bun.file(path).text()) + "\n// touched");
           }
         }
       }
@@ -174,7 +184,7 @@ for (;;) spawnThreadsForTesting(1000, fd, 2);
     const reloads = 8;
     await waitForStarts(1);
     for (let i = 1; i <= reloads; i++) {
-      await Bun.write(path, (await Bun.file(path).text()) + `// touch ${i}\n`);
+      save(path, (await Bun.file(path).text()) + `// touch ${i}\n`);
       await waitForStarts(i + 1);
     }
     reader.releaseLock();
@@ -186,29 +196,59 @@ for (;;) spawnThreadsForTesting(1000, fd, 2);
   30000,
 );
 
-// Watcher::start() must propagate a failed thread spawn as an Err through its
-// Result return instead of aborting inside start() with `.expect()`. An
-// LD_PRELOAD shim arms on inotify_init1 (which Watcher::init() calls on Linux
-// immediately before start()) and fails the very next pthread_create.
+// The two tests below build an LD_PRELOAD shim around the libc calls that Watcher::init() and
+// start() make on Linux. NO_CORE_C disables core files, which CI's runner would flag as a crash.
 const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
+const NO_CORE_C = /* c */ `
+#include <sys/resource.h>
+__attribute__((constructor)) static void no_core(void) {
+  struct rlimit rl = {0, 0};
+  setrlimit(RLIMIT_CORE, &rl);
+}
+`;
+
+async function compileShim(dir: string): Promise<string> {
+  const shimPath = join(dir, "shim.so");
+  await using ccProc = Bun.spawn({
+    cmd: [cc!, "-shared", "-fPIC", "-o", shimPath, join(dir, "shim.c"), "-ldl", "-lpthread"],
+    env: bunEnv,
+    stderr: "pipe",
+    stdout: "pipe",
+  });
+  const [ccOut, ccErr, ccExit] = await Promise.all([ccProc.stdout.text(), ccProc.stderr.text(), ccProc.exited]);
+  if (ccExit !== 0) throw new Error(`shim compile failed: ${ccErr || ccOut}`);
+  return shimPath;
+}
+
+async function runWatcheeWithShim(dir: string, shimPath: string, args: string[]) {
+  const existing = bunEnv.LD_PRELOAD;
+  await using proc = Bun.spawn({
+    // --debug-crash-handler-use-trace-string skips the debug build's slow
+    // backtrace symbolication so an aborting child exits promptly.
+    cmd: [bunExe(), "--debug-crash-handler-use-trace-string", ...args],
+    cwd: dir,
+    env: { ...bunEnv, LD_PRELOAD: existing ? `${shimPath}:${existing}` : shimPath },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode, signalCode: proc.signalCode };
+}
+
+// Watcher::start() must propagate a failed thread spawn as an Err through its
+// Result return instead of aborting inside start() with `.expect()`. The shim
+// arms on inotify_init1 (which Watcher::init() calls on Linux immediately
+// before start()) and fails the very next pthread_create.
 it.skipIf(!isLinux || !cc)("propagates FileWatcher thread spawn failure instead of panicking in start()", async () => {
   const SHIM_C = /* c */ `
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
-#include <sys/resource.h>
-
+${NO_CORE_C}
 static int (*real_inotify_init1)(int);
 static int (*real_pthread_create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 static volatile int armed = 0;
-
-/* The child is expected to abort; suppress the core file so CI's runner does
- * not flag it as a crash. RLIMIT_CORE survives execvp. */
-__attribute__((constructor)) static void no_core(void) {
-  struct rlimit rl = {0, 0};
-  setrlimit(RLIMIT_CORE, &rl);
-}
 
 int inotify_init1(int flags) {
   if (!real_inotify_init1) real_inotify_init1 = dlsym(RTLD_NEXT, "inotify_init1");
@@ -230,27 +270,8 @@ int pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), vo
     "shim.c": SHIM_C,
     "watchee.js": "console.log('unreachable');\n",
   });
-  const shimPath = join(String(dir), "shim.so");
-  await using ccProc = Bun.spawn({
-    cmd: [cc!, "-shared", "-fPIC", "-o", shimPath, join(String(dir), "shim.c"), "-ldl", "-lpthread"],
-    env: bunEnv,
-    stderr: "pipe",
-    stdout: "pipe",
-  });
-  const [ccOut, ccErr, ccExit] = await Promise.all([ccProc.stdout.text(), ccProc.stderr.text(), ccProc.exited]);
-  if (ccExit !== 0) throw new Error(`shim compile failed: ${ccErr || ccOut}`);
-
-  const existing = bunEnv.LD_PRELOAD;
-  await using proc = Bun.spawn({
-    // --debug-crash-handler-use-trace-string skips the debug build's slow
-    // backtrace symbolication so the child exits promptly.
-    cmd: [bunExe(), "--debug-crash-handler-use-trace-string", "--watch", "watchee.js"],
-    cwd: String(dir),
-    env: { ...bunEnv, LD_PRELOAD: existing ? `${shimPath}:${existing}` : shimPath },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const shimPath = await compileShim(String(dir));
+  const { stdout, stderr, exitCode } = await runWatcheeWithShim(String(dir), shimPath, ["--watch", "watchee.js"]);
 
   // The .expect("spawn FileWatcher thread") panic inside start() must be gone;
   // the error now reaches the caller, which reports it by errno name.
@@ -259,6 +280,230 @@ int pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), vo
   expect(stdout).not.toContain("unreachable");
   expect(exitCode).not.toBe(0);
 });
+
+// EMFILE means the user is out of inotify instances or the process is out of file descriptors.
+it.skipIf(!isLinux || !cc)("prints an error and exits with code 1 when inotify_init1 fails", async () => {
+  using dir = tempDir("watch-init-fail", {
+    "shim.c": /* c */ `
+#include <errno.h>
+${NO_CORE_C}
+int inotify_init1(int flags) {
+  (void)flags;
+  errno = EMFILE;
+  return -1;
+}
+`,
+    "watchee.js": "console.log('unreachable');\n",
+  });
+  const shimPath = await compileShim(String(dir));
+  expect(await runWatcheeWithShim(String(dir), shimPath, ["--watch", "watchee.js"])).toEqual({
+    stdout: "",
+    stderr: "error: Failed to enable File Watcher: EMFILE\n",
+    exitCode: 1,
+    signalCode: null,
+  });
+});
+
+it.skipIf(isWindows)("--watch reports an error when its executable was deleted", async () => {
+  using dir = tempDir("watch-exe-removed", {
+    "app/entry.js": `console.log("iter first"); setInterval(() => {}, 1000);`,
+  });
+  const exe = join(String(dir), basename(bunExe()));
+  copyFileSync(bunExe(), exe);
+  const proc = spawn({
+    // The flag skips a debug build's slow crash symbolication.
+    cmd: [exe, "--debug-crash-handler-use-trace-string", "--watch", "entry.js"],
+    cwd: join(String(dir), "app"),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: "ignore",
+  });
+  watchee = proc;
+  const stderr = proc.stderr.text();
+
+  const { waitFor, release } = stdoutWaiter(proc);
+  await waitFor("iter first");
+  release();
+
+  rmSync(exe);
+  save(join(String(dir), "app", "entry.js"), `console.log("iter second");`);
+
+  expect(await stderr).toContain(`error: Failed to reload "${exe}`);
+  expect(await stderr).toContain(`ENOENT (execve)`);
+  expect(await proc.exited).toBe(1);
+});
+
+// On Windows, the first --watch process acts as a manager that restarts the script in a child process on every change.
+it.skipIf(!isWindows)("--watch reports an error when its executable was renamed", async () => {
+  // Windows can keep the renamed executable mapped briefly after the manager exits, so ignore a failed delete.
+  const dir = tempDir("watch-exe-renamed", {
+    "app/entry.js": `console.log("iter first"); setInterval(() => {}, 1000);`,
+  });
+  try {
+    const exe = join(String(dir), basename(bunExe()));
+    copyFileSync(bunExe(), exe);
+    await using proc = spawn({
+      cmd: [exe, "--watch", "entry.js"],
+      cwd: join(String(dir), "app"),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+      stdin: "ignore",
+    });
+    const stderr = proc.stderr.text();
+
+    const { waitFor, release } = stdoutWaiter(proc);
+    await waitFor("iter first");
+    release();
+
+    renameSync(exe, exe + ".renamed");
+    save(join(String(dir), "app", "entry.js"), `console.log("iter second");`);
+
+    expect((await stderr).replaceAll("\r\n", "\n")).toBe(`error: Failed to start "${exe}": ENOENT (CreateProcessW)\n`);
+    expect(await proc.exited).toBe(1);
+  } finally {
+    try {
+      rmSync(String(dir), { recursive: true, force: true });
+    } catch {}
+  }
+});
+
+// The listeners of the kill signal are the last JavaScript that runs before the process starts again. A signal that
+// arrives while they run used to be queued for a loop that did not turn again.
+for (const [how, statement] of [
+  ["returns", ""],
+  ["calls process.exit()", "process.exit();"],
+]) {
+  it.skipIf(isWindows)(
+    `a SIGTERM that arrives while --watch restarts the process ends it (the listener ${how})`,
+    async () => {
+      using dir = tempDir("watch-sigterm-during-restart", {
+        "script.js": `
+          const { spawnSync } = require("node:child_process");
+          process.on("SIGTERM", () => {
+            spawnSync("kill", ["-TERM", String(process.pid)]);
+            ${statement}
+          });
+          setImmediate(() => console.log("ready"));
+          setInterval(() => {}, 1000);
+        `,
+      });
+      const proc = (watchee = spawn({
+        cmd: [bunExe(), "--watch", "--no-clear-screen", "script.js"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "inherit",
+        stdin: "ignore",
+      }));
+      const { waitFor, release, output } = stdoutWaiter(proc);
+      await waitFor("ready\n");
+      const path = join(String(dir), "script.js");
+      save(path, readFileSync(path, "utf8") + "\n");
+      await waitFor("ready\nready\n").catch(() => proc.exited);
+      release();
+      expect({ output: output(), signalCode: proc.signalCode }).toEqual({ output: "ready\n", signalCode: "SIGTERM" });
+    },
+  );
+
+  // Node restarts the script whatever its listener does.
+  it.skipIf(isWindows)(
+    `a SIGTERM that the listener sends to its own process does not stop the restart (the listener ${how})`,
+    async () => {
+      using dir = tempDir("watch-sigterm-to-self-during-restart", {
+        "script.js": `
+          process.on("SIGTERM", () => {
+            process.kill(process.pid, "SIGTERM");
+            ${statement}
+          });
+          setImmediate(() => console.log("ready"));
+          setInterval(() => {}, 1000);
+        `,
+      });
+      const proc = (watchee = spawn({
+        cmd: [bunExe(), "--watch", "--no-clear-screen", "script.js"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "inherit",
+        stdin: "ignore",
+      }));
+      const { waitFor, release } = stdoutWaiter(proc);
+      await waitFor("ready\n");
+      const path = join(String(dir), "script.js");
+      save(path, readFileSync(path, "utf8") + "\n");
+      await waitFor("ready\nready\n");
+      release();
+    },
+  );
+}
+
+it.skipIf(isWindows)("a SIGTERM whose listener has run does not stop the next restart", async () => {
+  using dir = tempDir("watch-sigterm-seen", {
+    "script.js": `
+      process.on("SIGTERM", () => setImmediate(() => console.log("seen")));
+      setImmediate(() => console.log("ready"));
+      setInterval(() => {}, 1000);
+    `,
+  });
+  const proc = (watchee = spawn({
+    cmd: [bunExe(), "--watch", "--watch-kill-signal", "SIGINT", "--no-clear-screen", "script.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+    stdin: "ignore",
+  }));
+  const { waitFor, release } = stdoutWaiter(proc);
+  await waitFor("ready\n");
+  proc.kill("SIGTERM");
+  await waitFor("ready\nseen\n");
+  const path = join(String(dir), "script.js");
+  save(path, readFileSync(path, "utf8") + "\n");
+  await waitFor("ready\nseen\nready\n");
+  release();
+});
+
+// The watcher's thread starts the process again if the kill signal has no listeners, and if the script is busy.
+for (const killSignal of ["SIGINT", "SIGTERM"]) {
+  for (const sender of ["another process", "the script"]) {
+    it.skipIf(isWindows)(
+      `a SIGTERM that ${sender} sent ${sender === "the script" ? "does not stop" : "ends"} a busy script that --watch restarts (the kill signal is ${killSignal})`,
+      async () => {
+        using dir = tempDir("watch-sigterm-of-busy-script", {
+          "script.js": `
+            process.on("SIGTERM", () => {});
+            ${sender === "the script" ? `process.kill(process.pid, "SIGTERM");` : ""}
+            console.log("ready");
+            const end = Date.now() + 30_000;
+            while (Date.now() < end) {}
+          `,
+        });
+        const proc = (watchee = spawn({
+          cmd: [bunExe(), "--watch", "--watch-kill-signal", killSignal, "--no-clear-screen", "script.js"],
+          cwd: String(dir),
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "inherit",
+          stdin: "ignore",
+        }));
+        const { waitFor, release, output } = stdoutWaiter(proc);
+        await waitFor("ready\n");
+        if (sender === "another process") proc.kill("SIGTERM");
+        const path = join(String(dir), "script.js");
+        save(path, readFileSync(path, "utf8") + "\n");
+        await waitFor("ready\nready\n").catch(() => proc.exited);
+        release();
+        expect({ output: output(), signalCode: proc.signalCode }).toEqual(
+          sender === "the script"
+            ? { output: "ready\nready\n", signalCode: null }
+            : { output: "ready\n", signalCode: "SIGTERM" },
+        );
+      },
+    );
+  }
+}
 
 // A script that registers a SIGTERM handler and then spins in synchronous
 // code must still restart on file change: the watcher thread posts the reload
@@ -270,7 +515,7 @@ it("--watch forces a restart when the kill-signal listener thread is stuck in sy
       process.on("SIGTERM", () => {});
       console.log("iter first");
       // The busy loop never yields to the event loop, so the posted
-      // WatchReloadTask cannot run and the watcher-thread fallback must
+      // HotReloadTask cannot run and the watcher-thread fallback must
       // fire. Self-limiting: it spins far past the 500ms fallback window
       // but exits on its own, so a leaked watch pair cannot burn CPU
       // forever if the test dies before killing it.
@@ -291,7 +536,7 @@ it("--watch forces a restart when the kill-signal listener thread is stuck in sy
   const { waitFor, release } = stdoutWaiter(watchee);
 
   await waitFor("iter first");
-  await Bun.write(
+  save(
     join(String(dir), "busy.js"),
     `process.on("SIGTERM", () => {});
      console.log("iter second");
@@ -316,7 +561,7 @@ it("--watch forces a restart when the kill-signal handler itself never returns",
         while (Date.now() < end) {}
         process.exit(1);
       });
-      console.log("iter first");
+      setImmediate(() => console.log("iter first"));
       setInterval(() => {}, 1000);
     `,
   });
@@ -332,7 +577,7 @@ it("--watch forces a restart when the kill-signal handler itself never returns",
   const { waitFor, release } = stdoutWaiter(watchee);
 
   await waitFor("iter first");
-  await Bun.write(
+  save(
     join(String(dir), "busy.js"),
     `console.log("iter second");
      process.exit(0);`,
@@ -376,7 +621,7 @@ it("--watch forced restart clears the terminal when colors are enabled", async (
   const { waitFor, release, output } = stdoutWaiter(proc);
 
   await waitFor("iter first");
-  await Bun.write(
+  save(
     join(String(dir), "busy.js"),
     `process.on("SIGTERM", () => {});
      console.log("iter second");
@@ -417,7 +662,7 @@ it("NODE_COMPILE_CACHE persists across a --watch reload", async () => {
   const { waitFor, release } = stdoutWaiter(watchee);
 
   await waitFor("iter first");
-  await Bun.write(join(String(dir), "app.js"), `require("./dep.js"); console.log("iter second");`);
+  save(join(String(dir), "app.js"), `require("./dep.js"); console.log("iter second");`);
   await waitFor("iter second");
 
   release();
@@ -456,7 +701,7 @@ it.skipIf(isWindows)(
     while (!messages.includes("iter first") && Date.now() < deadline) await Bun.sleep(10);
     expect(messages).toContain("iter first");
 
-    await Bun.write(join(String(dir), "app.js"), `process.send?.("iter second");`);
+    save(join(String(dir), "app.js"), `process.send?.("iter second");`);
     while (!messages.includes("iter second") && Date.now() < deadline) await Bun.sleep(10);
     expect(messages).toContain("iter second");
 
@@ -608,7 +853,7 @@ it.skipIf(isWindows || (isMacOS && !Bun.which("lsof")))(
     const before = (await watchedFds(watchee.pid, cwd)).get("/")!.length;
 
     for (let i = 2; i <= 3; i++) {
-      await Bun.write(join(cwd, "dep.ts"), `export const x = ${i};`);
+      save(join(cwd, "dep.ts"), `export const x = ${i};`);
       await out.waitFor(`started ${i}`);
     }
     const after = (await watchedFds(watchee.pid, cwd)).get("/")!.length;

@@ -1,11 +1,10 @@
+use bun_sys::File;
+
 use crate::shell::ExitCode;
 use crate::shell::ast;
-use crate::shell::interpreter::{
-    Interpreter, Node, NodeId, Pipe, ShellExecEnv, ShellExecEnvKind, StateKind, closefd, log,
-};
+use crate::shell::interpreter::{EnvId, Interpreter, Node, NodeId, log};
 use crate::shell::io::{IO, InKind, OutKind};
-use crate::shell::io_reader::IOReader;
-use crate::shell::io_writer::{self, IOWriter};
+use crate::shell::io_writer;
 use crate::shell::states::base::Base;
 use crate::shell::states::cmd::Cmd;
 use crate::shell::states::cond_expr::CondExpr;
@@ -13,9 +12,9 @@ use crate::shell::states::r#if::If;
 use crate::shell::states::subshell::Subshell;
 use crate::shell::yield_::Yield;
 
-pub(crate) struct Pipeline {
+pub(crate) struct Pipeline<'a> {
     pub(crate) base: Base,
-    pub node: bun_ptr::BackRef<ast::Pipeline>,
+    pub node: &'a ast::Pipeline<'a>,
     pub(crate) io: IO,
     pub(crate) exited_count: u32,
     /// `None` until `setup_commands` has inited every child.
@@ -46,17 +45,17 @@ impl Default for PipelineState {
     }
 }
 
-impl Pipeline {
+impl<'a> Pipeline<'a> {
     pub(crate) fn init(
-        interp: &Interpreter,
-        shell: *mut ShellExecEnv,
-        node: &ast::Pipeline,
+        interp: &mut Interpreter<'a>,
+        shell: EnvId,
+        node: &'a ast::Pipeline<'a>,
         parent: NodeId,
         io: IO,
     ) -> NodeId {
         interp.alloc_node(Node::Pipeline(Pipeline {
             base: Base::new(parent, shell),
-            node: bun_ptr::BackRef::new(node),
+            node,
             io,
             exited_count: 0,
             cmds: None,
@@ -82,7 +81,7 @@ impl Pipeline {
         )
     }
 
-    pub(crate) fn next(interp: &Interpreter, this: NodeId) -> Yield {
+    pub(crate) fn next(interp: &mut Interpreter, this: NodeId) -> Yield {
         match interp.as_pipeline(this).state {
             PipelineState::StartingCmds { idx } => Self::next_starting(interp, this, idx),
             PipelineState::Pending | PipelineState::WaitingWriteErr => Yield::suspended(),
@@ -95,7 +94,7 @@ impl Pipeline {
 
     /// Starts ONE child per call; `drain_pipelines` (Yield.rs) re-enters
     /// `Pipeline::next` for the next one once the current child suspends.
-    fn next_starting(interp: &Interpreter, this: NodeId, idx: u32) -> Yield {
+    fn next_starting(interp: &mut Interpreter, this: NodeId, idx: u32) -> Yield {
         if interp.failed() {
             // A nested pipeline's member failed while this one was still starting.
             if interp.as_pipeline(this).cmds.is_none() {
@@ -133,11 +132,11 @@ impl Pipeline {
     /// Creates the pipes and inits every child without starting any, so a
     /// failed pipe or dup finishes the pipeline (`Some(yield)`) while no child
     /// runs a subtree that `deinit` cannot reach.
-    fn setup_commands(interp: &Interpreter, this: NodeId) -> Option<Yield> {
-        let (node, parent_shell, evtloop) = {
-            let me = interp.as_pipeline(this);
-            (me.node, me.base.shell, interp.event_loop)
-        };
+    fn setup_commands(interp: &mut Interpreter, this: NodeId) -> Option<Yield> {
+        let (node, shell) = (
+            interp.as_pipeline(this).node,
+            interp.as_pipeline(this).base.shell,
+        );
         let items: &[ast::PipelineItem] = node.items;
         let cmd_count = items
             .iter()
@@ -149,7 +148,7 @@ impl Pipeline {
             return Some(Self::finish(interp, this, 0));
         }
 
-        let mut pipes: Vec<Pipe> = Vec::with_capacity(cmd_count - 1);
+        let mut pipes: Vec<[File; 2]> = Vec::with_capacity(cmd_count - 1);
         for _ in 0..cmd_count - 1 {
             // On POSIX use a
             // UNIX stream socketpair via `socketpairForShell` — on macOS
@@ -162,12 +161,9 @@ impl Pipeline {
             #[cfg(unix)]
             let r = bun_sys::socketpair_for_shell(libc::AF_UNIX, libc::SOCK_STREAM, 0, false);
             match r {
-                Ok(p) => pipes.push(p),
+                Ok(p) => pipes.push(p.map(File::from_fd)),
                 Err(e) => {
-                    for p in &pipes {
-                        closefd(p[0]);
-                        closefd(p[1]);
-                    }
+                    drop(pipes);
                     let sys_err = e.to_shell_system_error();
                     return Some(Self::write_failing_error(
                         interp,
@@ -178,43 +174,36 @@ impl Pipeline {
             }
         }
 
-        let interp_ptr: *mut Interpreter = interp.as_ctx_ptr();
+        let mut pipes = pipes.into_iter();
+        let mut read_end: Option<File> = None;
         let mut cmds: Vec<CmdOrResult> = Vec::with_capacity(cmd_count);
         for item in items {
             if matches!(item, ast::PipelineItem::Assigns(_)) {
                 continue;
             }
-            // Position among runnable children (indexes `pipes[]`/`cmds[]`).
-            let cmd_idx = cmds.len();
-
             let child_io = {
                 let me = interp.as_pipeline(this);
-                let stdin = if cmd_idx == 0 {
+                let stdin = if let Some(read_end) = read_end.take() {
+                    InKind::Fd(interp.init_reader(read_end))
+                } else {
                     me.io.stdin.clone()
-                } else {
-                    let r = IOReader::init(pipes[cmd_idx - 1][0], evtloop);
-                    r.set_interp(interp_ptr);
-                    InKind::Fd(r)
                 };
-                let stdout = if cmd_idx == cmd_count - 1 {
-                    me.io.stdout.clone()
-                } else {
+                let stdout = if let Some([read, write]) = pipes.next() {
+                    read_end = Some(read);
                     // `is_socket` is set on POSIX — the POSIX
                     // pipe is actually a socketpair end (see above).
-                    let w = IOWriter::init(
-                        pipes[cmd_idx][1],
+                    let w = interp.init_writer(
+                        write,
                         io_writer::Flags {
                             pollable: true,
-                            is_socket: cfg!(unix),
+                            #[cfg(not(windows))]
+                            is_socket: true,
                             ..Default::default()
                         },
-                        evtloop,
                     );
-                    w.set_interp(interp_ptr);
-                    OutKind::Fd(crate::shell::io::OutFd {
-                        writer: w,
-                        captured: None,
-                    })
+                    OutKind::Fd(w)
+                } else {
+                    me.io.stdout.clone()
                 };
                 IO {
                     stdin,
@@ -225,21 +214,10 @@ impl Pipeline {
 
             // Each pipeline child gets its own duped env (var assignments
             // inside a pipeline must not leak to siblings or the parent).
-            // SAFETY: `parent_shell` is a live env owned by this pipeline's
-            // parent state.
-            let duped = match unsafe {
-                (*parent_shell).dupe_for_subshell(&child_io, ShellExecEnvKind::Pipeline)
-            } {
+            let env = match interp.envs[shell].dupe_for_subshell() {
                 Ok(d) => d,
                 Err(e) => {
-                    // Close the pipe ends that neither `child_io` nor an inited child owns.
-                    drop(child_io);
-                    for p in &pipes[cmd_idx..] {
-                        closefd(p[0]);
-                    }
-                    for p in &pipes[core::cmp::min(cmd_idx + 1, pipes.len())..] {
-                        closefd(p[1]);
-                    }
+                    drop((child_io, read_end, pipes));
                     interp.as_pipeline_mut(this).cmds = Some(cmds.into_boxed_slice());
                     let sys_err = e.to_shell_system_error();
                     return Some(Self::write_failing_error(
@@ -250,14 +228,19 @@ impl Pipeline {
                 }
             };
 
-            let child = match *item {
-                ast::PipelineItem::Cmd(c) => Cmd::init(interp, duped, c, this, child_io),
-                ast::PipelineItem::Subshell(s) => Subshell::init(interp, duped, s, this, child_io),
-                ast::PipelineItem::If(f) => If::init(interp, duped, f, this, child_io),
-                ast::PipelineItem::CondExpr(c) => CondExpr::init(interp, duped, c, this, child_io),
+            let id = match *item {
+                ast::PipelineItem::Cmd(c) => Cmd::init(interp, shell, c, this, child_io),
+                ast::PipelineItem::Subshell(s) => {
+                    let id = Subshell::init(interp, env, s, this, child_io);
+                    cmds.push(CmdOrResult::Cmd(id));
+                    continue;
+                }
+                ast::PipelineItem::If(f) => If::init(interp, shell, f, this, child_io),
+                ast::PipelineItem::CondExpr(c) => CondExpr::init(interp, shell, c, this, child_io),
                 ast::PipelineItem::Assigns(_) => unreachable!("skipped above"),
             };
-            cmds.push(CmdOrResult::Cmd(child));
+            interp.set_own_env(id, env);
+            cmds.push(CmdOrResult::Cmd(id));
         }
         interp.as_pipeline_mut(this).cmds = Some(cmds.into_boxed_slice());
         None
@@ -267,7 +250,7 @@ impl Pipeline {
     /// trampoline sees `is_done`, removes us from `pipeline_stack`, and
     /// `next()` reports to the parent. Calling `child_done(parent, ..)`
     /// directly would free this node while it is still on `pipeline_stack`.
-    fn finish(interp: &Interpreter, this: NodeId, exit_code: ExitCode) -> Yield {
+    fn finish(interp: &mut Interpreter, this: NodeId, exit_code: ExitCode) -> Yield {
         interp.as_pipeline_mut(this).state = PipelineState::Done { exit_code };
         Yield::Next(this)
     }
@@ -277,34 +260,22 @@ impl Pipeline {
     /// `on_io_writer_chunk`); otherwise append to the captured stderr buffer
     /// and finish with exit 1.
     fn write_failing_error(
-        interp: &Interpreter,
+        interp: &mut Interpreter,
         this: NodeId,
         args: core::fmt::Arguments<'_>,
     ) -> Yield {
         use std::io::Write as _;
         let mut buf = Vec::new();
         let _ = buf.write_fmt(args);
-        let stderr_fd = match &interp.as_pipeline(this).io.stderr {
-            OutKind::Fd(fd) => Some((std::sync::Arc::clone(&fd.writer), fd.captured)),
-            OutKind::Pipe | OutKind::Ignore => None,
-        };
-        if let Some((writer, captured)) = stderr_fd {
+        let me = interp.as_pipeline_mut(this);
+        if let OutKind::Fd(fd) = &me.io.stderr {
             // Only the fd arm transitions state.
-            interp.as_pipeline_mut(this).state = PipelineState::WaitingWriteErr;
+            me.state = PipelineState::WaitingWriteErr;
             let child = io_writer::ChildPtr::new(this, io_writer::WriterTag::Pipeline);
-            return writer.enqueue(child, captured, &buf);
+            return fd.enqueue(child, &buf);
         }
-        if let OutKind::Pipe = &interp.as_pipeline(this).io.stderr {
-            // SAFETY: single trampoline frame; no other borrow of the env's
-            // (or its parent's) stderr buffer is live.
-            let stderr = unsafe {
-                interp
-                    .as_pipeline_mut(this)
-                    .base
-                    .shell_mut()
-                    .buffered_stderr_mut()
-            };
-            stderr.extend_from_slice(&buf);
+        if let OutKind::Pipe(env) = interp.as_pipeline(this).io.stderr {
+            interp.envs[env].buffered_stderr.extend_from_slice(&buf);
         }
         Self::finish(interp, this, 1)
     }
@@ -314,7 +285,7 @@ impl Pipeline {
     /// not the write succeeded: the parent always needs a completion, and a
     /// failed stderr write has nowhere else to be reported.
     pub(crate) fn on_io_writer_chunk(
-        interp: &Interpreter,
+        interp: &mut Interpreter,
         this: NodeId,
         _written: usize,
         _err: Option<bun_sys::SystemError>,
@@ -327,7 +298,7 @@ impl Pipeline {
     }
 
     pub(crate) fn child_done(
-        interp: &Interpreter,
+        interp: &mut Interpreter,
         this: NodeId,
         child: NodeId,
         exit_code: ExitCode,
@@ -338,13 +309,9 @@ impl Pipeline {
             child,
             exit_code
         );
+        interp.deinit_node(child);
         // Find the child in `cmds` and replace with its result.
         Self::record_result(interp, this, child, exit_code);
-        // We duped a ShellExecEnv per child in `next_starting`. Cmd/If/CondExpr
-        // do NOT free `base.shell` in their own `deinit`, so free it here.
-        // Subshell frees its own; Assigns is skipped.
-        Self::deinit_child_duped_env(interp, child);
-        interp.deinit_node(child);
         if interp.failed() {
             Self::release_unstarted(interp, this);
         }
@@ -352,7 +319,7 @@ impl Pipeline {
     }
 
     /// `Done` once every member reported, else keep waiting for the rest.
-    fn finish_if_all_exited(interp: &Interpreter, this: NodeId) -> Yield {
+    fn finish_if_all_exited(interp: &mut Interpreter, this: NodeId) -> Yield {
         let me = interp.as_pipeline(this);
         let Some(cmds) = me.cmds.as_deref() else {
             return Yield::suspended();
@@ -375,7 +342,7 @@ impl Pipeline {
         Yield::Next(this)
     }
 
-    fn record_result(interp: &Interpreter, this: NodeId, child: NodeId, exit_code: ExitCode) {
+    fn record_result(interp: &mut Interpreter, this: NodeId, child: NodeId, exit_code: ExitCode) {
         let me = interp.as_pipeline_mut(this);
         me.exited_count += 1;
         if let Some(cmds) = &mut me.cmds {
@@ -389,7 +356,7 @@ impl Pipeline {
     }
 
     /// The script failed: free the members that never started so their pipe ends close.
-    fn release_unstarted(interp: &Interpreter, this: NodeId) {
+    fn release_unstarted(interp: &mut Interpreter, this: NodeId) {
         let PipelineState::StartingCmds { idx } = interp.as_pipeline(this).state else {
             return;
         };
@@ -409,40 +376,19 @@ impl Pipeline {
             .unwrap_or_default();
         for child in unstarted {
             log!("Pipeline {} release unstarted child {}", this, child);
-            Self::record_result(interp, this, child, 1);
-            Self::deinit_child_duped_env(interp, child);
             interp.deinit_node(child);
+            Self::record_result(interp, this, child, 1);
         }
         interp.as_pipeline_mut(this).state = PipelineState::Pending;
     }
 
-    /// Free the per-child env duped in `next_starting` for child kinds that
-    /// don't free `base.shell` themselves.
-    fn deinit_child_duped_env(interp: &Interpreter, child: NodeId) {
-        let kind = interp.node(child).kind();
-        if matches!(
-            kind,
-            StateKind::Cmd | StateKind::IfClause | StateKind::Condexpr
-        ) {
-            if let Some(base) = interp.node_mut(child).base_mut() {
-                let shell = core::mem::replace(&mut base.shell, core::ptr::null_mut());
-                if !shell.is_null() {
-                    // SAFETY: `shell` is the duped env this pipeline child owned;
-                    // null-checked above and exclusively held here.
-                    ShellExecEnv::deinit_impl(shell);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn deinit(interp: &Interpreter, this: NodeId) {
+    pub(crate) fn deinit(interp: &mut Interpreter, this: NodeId) {
         log!("Pipeline {} deinit", this);
         // Only children that never started (setup failed) are still here.
         let cmds = interp.as_pipeline_mut(this).cmds.take();
         if let Some(cmds) = cmds {
             for c in cmds.into_vec() {
                 if let CmdOrResult::Cmd(id) = c {
-                    Self::deinit_child_duped_env(interp, id);
                     interp.deinit_node(id);
                 }
             }

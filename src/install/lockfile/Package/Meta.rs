@@ -18,7 +18,8 @@ pub struct Meta {
 
     pub(crate) arch: Architecture,
     pub(crate) os: OperatingSystem,
-    /// In former padding: an older `bun.lockb` reads back as `Libc::NONE` (not declared).
+    /// Stored in what used to be padding, so an older `bun.lockb` reads back as `Libc::NONE` (not
+    /// declared).
     pub(crate) libc: Libc,
     pub(crate) _padding_libc: u8,
 
@@ -86,13 +87,6 @@ impl Meta {
 
     pub(crate) fn needs_update(&self) -> bool {
         self.has_install_script == HasInstallScript::Old
-    }
-
-    // The only concrete builder type used in install is the lockfile
-    // `StringBuilder`, so take it directly instead of a placeholder trait that
-    // nothing implements.
-    pub(crate) fn count(&self, buf: &[u8], builder: &mut LockfileStringBuilder<'_>) {
-        builder.count(self.man_dir.slice(buf));
     }
 
     pub(crate) fn init() -> Meta {

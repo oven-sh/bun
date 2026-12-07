@@ -206,7 +206,7 @@ impl Stringifier {
         let buf = lockfile.buffers.string_bytes.as_slice();
         let deps_buf = lockfile.buffers.dependencies.as_slice();
         let resolution_buf = lockfile.buffers.resolutions.as_slice();
-        let pkgs = lockfile.packages.slice();
+        let pkgs = &lockfile.packages;
         let pkg_resolutions: &[Resolution] = pkgs.items_resolution();
         let pkg_metas: &[Meta] = pkgs.items_meta();
 
@@ -276,7 +276,7 @@ impl Stringifier {
         let extern_strings = lockfile.buffers.extern_strings.as_slice();
         let deps_buf = lockfile.buffers.dependencies.as_slice();
         let resolution_buf = lockfile.buffers.resolutions.as_slice();
-        let pkgs = lockfile.packages.slice();
+        let pkgs = &lockfile.packages;
         let pkg_dep_lists: &[DependencySlice] = pkgs.items_dependencies();
         let pkg_resolutions: &[Resolution] = pkgs.items_resolution();
         let pkg_names: &[String] = pkgs.items_name();
@@ -1051,7 +1051,8 @@ impl Stringifier {
             Negatable::<Npm::Architecture>::to_json(meta.arch, &mut AsFmt::new(writer))?;
         }
 
-        // Only a restriction to one libc matters; by name rather than `Negatable`'s "!musl".
+        // Only a restriction to a single libc matters. It's written by name instead of
+        // `Negatable`'s "!musl".
         if let Some(libc) = meta.libc.single_name() {
             write_key(&mut *writer, b" \"libc\": \"")?;
             writer.write_all(libc)?;
@@ -1517,7 +1518,8 @@ pub(crate) enum ResolveError {
     Unresolvable,
 }
 
-/// A package printed at several paths binds its edges per row; equal or better evidence wins.
+/// A package that's printed at several paths binds its dependencies once per path. Equal or better
+/// evidence wins.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, PartialOrd, Ord)]
 enum RowEvidence {
     Unbound,
@@ -1531,7 +1533,8 @@ enum RowEvidence {
     /// The walk found a copy that is outside an optional peer's range. If the peer resolved to any
     /// other package, that package would be printed in this row's own path.
     Refused,
-    /// The copy printed in the package's own path, only there for the package's own edge.
+    /// The copy that's printed under the package's own path. It's only there for the package's own
+    /// dependency.
     OwnEntry,
     /// The walk found nothing, so the optional peer is unresolved. A resolved one has a copy above
     /// every path that its package is printed at.
@@ -1685,7 +1688,7 @@ fn item_loc(source: &bun_ast::Source, key_loc: bun_ast::Loc, index: usize) -> bu
 fn parse_integrity(
     integrity_str: &[u8],
     lockfile_version: Version,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     key_loc: bun_ast::Loc,
     index: usize,
@@ -1725,7 +1728,7 @@ fn parse_catalog(
     catalog: &mut super::catalog_map::Map,
     rows: &[JSON::E::PropertyJSON],
     string_buf: &mut StringBuf<'_>,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     invalid: ParseError,
 ) -> Result<(), ParseError> {
@@ -1756,7 +1759,7 @@ fn parse_catalog(
             dep_name_hash,
             version_sliced.slice,
             &version_sliced,
-            &mut *log,
+            log,
             None,
         ) else {
             log.add_error(
@@ -1795,7 +1798,7 @@ pub(crate) fn parse_into_binary_lockfile(
     lockfile: &mut BinaryLockfile,
     root: JSON::Expr,
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     manager: Option<&PackageManager>,
 ) -> Result<(), ParseError> {
     let at_value = |key_loc| value_loc_of(source, key_loc);
@@ -1958,7 +1961,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         },
                         version_str,
                         &mut sbuf!(lockfile),
-                        &mut *log,
+                        log,
                     )
                     .map_err(|_| ParseError::OutOfMemory)?;
                 if !ok {
@@ -2017,7 +2020,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         rule_target,
                         version_str,
                         &mut sbuf!(lockfile),
-                        &mut *log,
+                        log,
                     )
                     .map_err(|_| ParseError::OutOfMemory)?;
                 if !ok {
@@ -2222,7 +2225,7 @@ pub(crate) fn parse_into_binary_lockfile(
         let (off, len) = parse_append_dependencies(
             lockfile,
             &root_pkg_exr,
-            &mut *log,
+            log,
             source,
             &mut optional_peers_buf,
             &mut unresolved_rows,
@@ -2244,7 +2247,8 @@ pub(crate) fn parse_into_binary_lockfile(
 
         root_pkg.meta.id = 0;
         root_pkg.meta.origin = Origin::Local;
-        // Before the packages are read: a `<name>@root:` entry is this package, not a second one.
+        // Set before the packages are read, so that a `<name>@root:` entry is recognized as this
+        // package and not as a second one.
         root_pkg.resolution = Resolution::init(crate::resolution::TaggedValue::Root);
         let root_name_hash = root_pkg.name_hash;
         lockfile.packages.append(root_pkg)?;
@@ -2280,7 +2284,7 @@ pub(crate) fn parse_into_binary_lockfile(
             let (off, len) = parse_append_dependencies(
                 lockfile,
                 &value,
-                &mut *log,
+                log,
                 source,
                 &mut optional_peers_buf,
                 &mut unresolved_rows,
@@ -2399,7 +2403,7 @@ pub(crate) fn parse_into_binary_lockfile(
                 fail!(
                     InvalidPackageResolution,
                     at_item(key_loc, res_info_idx),
-                    b"Invalid package name"
+                    b"invalid package name"
                 );
             }
 
@@ -2453,9 +2457,7 @@ pub(crate) fn parse_into_binary_lockfile(
                 if registry_str.is_empty() {
                     let url = ExtractTarball::build_url(
                         configured_registry,
-                        &strings::StringOrTinyString::init(
-                            name.slice(lockfile.buffers.string_bytes.as_slice()),
-                        ),
+                        name.slice(lockfile.buffers.string_bytes.as_slice()),
                         res.npm().version,
                         lockfile.buffers.string_bytes.as_slice(),
                     )?;
@@ -2481,7 +2483,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         continue;
                     }
 
-                    let pkgs = lockfile.packages.slice();
+                    let pkgs = &lockfile.packages;
                     let pkg_resolutions = pkgs.items_resolution();
                     let string_buf = lockfile.buffers.string_bytes.as_slice();
 
@@ -2573,7 +2575,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         let (off, len) = parse_append_dependencies(
                             lockfile,
                             &deps_expr,
-                            &mut *log,
+                            log,
                             source,
                             &mut optional_peers_buf,
                             &mut unresolved_rows,
@@ -2695,7 +2697,11 @@ pub(crate) fn parse_into_binary_lockfile(
                     // keep the path-traversal guard intact at every version.
                     let enforce_safe_tag =
                         tag == ResolutionTag::Github || lockfile_version.at_least(Version::V2);
-                    if enforce_safe_tag && !crate::repository::is_safe_resolved_tag(bun_tag_str) {
+                    let too_long = bun_tag_str.len() > crate::repository::MAX_RESOLVED_TAG_LEN;
+                    if too_long
+                        || (enforce_safe_tag
+                            && !crate::repository::is_safe_resolved_tag(bun_tag_str))
+                    {
                         fail!(
                             InvalidPackageInfo,
                             at_item(key_loc, bun_tag_idx),
@@ -2713,7 +2719,7 @@ pub(crate) fn parse_into_binary_lockfile(
                 _ => {}
             }
 
-            // Optional: older lockfiles have none for tarball and git deps.
+            // Optional, because older lockfiles don't have one for tarball and git dependencies.
             if matches!(
                 res.tag,
                 ResolutionTag::LocalTarball
@@ -2757,7 +2763,7 @@ pub(crate) fn parse_into_binary_lockfile(
         lockfile.buffers.resolutions =
             vec![invalid_package_id; lockfile.buffers.dependencies.len()];
 
-        let pkgs = lockfile.packages.slice();
+        let pkgs = &lockfile.packages;
         let pkg_deps = pkgs.items_dependencies();
         let pkg_names = pkgs.items_name();
         let pkg_name_hashes = pkgs.items_name_hash();
@@ -2797,6 +2803,7 @@ pub(crate) fn parse_into_binary_lockfile(
             )?;
             (members.clone()).find(|&id| pkg_name_hashes[id as usize] == name_hash)
         };
+        // Hoisting binds the peers again once every other dependency is resolved.
         let peer_by_version = |dep: &Dependency| {
             resolve_peer_dep_version_based(
                 dep,
@@ -2940,7 +2947,7 @@ pub(crate) fn parse_into_binary_lockfile(
                 let dep = &dependencies[dep_id as usize];
 
                 // A stripped `catalog:` edge (`CatalogMap::strip_reference`) stays unresolved, as in a fresh install.
-                if dep.version.tag == DependencyVersionTag::Uninitialized {
+                if dep.version.tag() == DependencyVersionTag::Uninitialized {
                     continue 'deps;
                 }
 
@@ -3024,8 +3031,8 @@ pub(crate) fn parse_into_binary_lockfile(
         lockfile.tag_workspace_links(link_workspace_packages);
 
         // The install reports a refused name itself, after it applies package.json.
-        let mut refused_names = bun_ast::Log::init();
-        if let Err(tree::SubtreeError::OutOfMemory) = lockfile.resolve(&mut refused_names) {
+        let refused_names = bun_ast::Log::init();
+        if let Err(tree::SubtreeError::OutOfMemory) = lockfile.resolve(&refused_names) {
             return Err(ParseError::OutOfMemory);
         }
     }
@@ -3075,7 +3082,93 @@ pub(crate) fn resolve_peer_dep_version_based(
     )
 }
 
-/// What that scan looks for; `None` for an edge the path walk binds.
+/// For each package name: the packages that have no provider for a peer dependency on that name, and
+/// the required peer dependencies on it that have no provider in at least one place, one per
+/// distinct range. Filled on demand.
+#[derive(Default)]
+pub(crate) struct PeerRangeCache(
+    core::cell::RefCell<HashMap<PackageNameHash, (DynamicBitSet, Box<[DependencyID]>)>>,
+);
+
+/// Finds the version that packages with a peer dependency on the same name can share.
+#[derive(Clone, Copy)]
+pub(crate) struct PeerRanges<'a> {
+    pub(crate) cache: &'a PeerRangeCache,
+    pub(crate) lockfile: &'a BinaryLockfile,
+}
+
+impl PeerRanges<'_> {
+    /// `peer` is a peer dependency of `owner`. If no package provides it, returns the highest
+    /// installed version that satisfies it and every other required peer range on that name that no
+    /// package provides. As in pnpm, those packages share one copy.
+    pub(crate) fn shared_version(self, owner: PackageID, peer: &Dependency) -> Option<PackageID> {
+        let lockfile = self.lockfile;
+        let string_buf = lockfile.buffers.string_bytes.as_slice();
+        let pkg_resolutions = lockfile.packages.items_resolution();
+        let (range, name_hash) =
+            version_based_peer_range(peer, &lockfile.catalogs, &lockfile.overrides, string_buf)?;
+        let candidates = lockfile.package_index.get(&name_hash)?.as_slice();
+        if candidates.len() < 2 {
+            return None;
+        }
+        let dependencies = lockfile.buffers.dependencies.as_slice();
+        let mut cache = self.cache.0.borrow_mut();
+        let (missing, rows) = cache
+            .entry(name_hash)
+            .or_insert_with(|| self.collect(name_hash));
+        if !missing.is_set(owner as usize) {
+            return None;
+        }
+        candidates.iter().copied().find(|&id| {
+            let resolution = &pkg_resolutions[id as usize];
+            resolution.satisfies_dependency_version(range, string_buf, string_buf)
+                && rows.iter().all(|&row| {
+                    let range =
+                        (lockfile.catalogs).resolve_range(string_buf, &dependencies[row as usize]);
+                    resolution.satisfies_dependency_version(range, string_buf, string_buf)
+                })
+        })
+    }
+
+    fn collect(self, name_hash: PackageNameHash) -> (DynamicBitSet, Box<[DependencyID]>) {
+        let lockfile = self.lockfile;
+        let string_buf = lockfile.buffers.string_bytes.as_slice();
+        let dependencies = lockfile.buffers.dependencies.as_slice();
+        let packages = lockfile.packages.items_resolution();
+        let resolutions = lockfile.buffers.resolutions.as_slice();
+        let missing =
+            super::reachable::packages_without_peer_provider(lockfile, resolutions, name_hash);
+        let somewhere = super::reachable::packages_reached_without_peer_provider(
+            lockfile,
+            resolutions,
+            name_hash,
+        );
+        let mut rows: Vec<(u64, DependencyID)> = Vec::new();
+        for (owner, list) in lockfile.packages.items_dependencies().iter().enumerate() {
+            if !somewhere.is_set(owner) || packages[owner].tag != ResolutionTag::Npm {
+                continue;
+            }
+            for id in list.begin()..list.end() {
+                if let Some((range, asks_for)) = version_based_peer_range(
+                    &dependencies[id as usize],
+                    &lockfile.catalogs,
+                    &lockfile.overrides,
+                    string_buf,
+                ) && asks_for == name_hash
+                    && range.tag() == DependencyVersionTag::Npm
+                {
+                    rows.push((bun_wyhash::hash(range.literal.slice(string_buf)), id));
+                }
+            }
+        }
+        index_sort::sort_slice_unstable_by(&mut rows, |a, b| a.cmp(b));
+        rows.dedup_by_key(|row| row.0);
+        (missing, rows.into_iter().map(|row| row.1).collect())
+    }
+}
+
+/// Returns the range and the name that the scan looks for, or `None` for a dependency that the path
+/// walk binds.
 fn version_based_peer_range<'a>(
     dep: &'a Dependency,
     catalogs: &'a CatalogMap,
@@ -3096,10 +3189,9 @@ fn version_based_peer_range<'a>(
     // the path walk. The exemptions mirror
     // `enqueue_dependency_with_main_and_success_fn`: `npm:` aliases and
     // workspace-only edges are never overridden.
-    let overridable = !dep.behavior.is_workspace()
-        && (dep.version.tag != DependencyVersionTag::Npm || !dep.version.npm().is_alias);
+    let overridable = !dep.behavior.is_workspace() && !dep.version.is_npm_alias();
     // Overrides are applied before catalog resolution, so a catalog peer is overridden by its own name.
-    let override_name_hash = if dep.version.tag == DependencyVersionTag::Catalog {
+    let override_name_hash = if dep.version.tag() == DependencyVersionTag::Catalog {
         dep.name_hash
     } else {
         name_hash
@@ -3110,24 +3202,25 @@ fn version_based_peer_range<'a>(
     Some((range, name_hash))
 }
 
-/// `package_index` is keyed by real package names; for an alias, `range` carries it.
+/// `package_index` is keyed by real package names. For an alias, `range` has the real name.
 pub(crate) fn peer_candidate_name_hash(
     dep: &Dependency,
     range: &DependencyVersion,
     string_buf: &[u8],
 ) -> PackageNameHash {
-    let name = match range.tag {
-        DependencyVersionTag::Npm => range.npm().name,
-        DependencyVersionTag::DistTag => range.dist_tag().name,
-        DependencyVersionTag::Git => range.git().package_name,
-        DependencyVersionTag::Github => range.github().package_name,
-        DependencyVersionTag::Tarball => range.tarball().package_name,
+    let name = match &range.value {
+        DependencyVersionValue::Npm(npm) => npm.name,
+        DependencyVersionValue::DistTag(dist_tag) => dist_tag.name,
+        DependencyVersionValue::Git(repo) | DependencyVersionValue::Github(repo) => {
+            repo.package_name
+        }
+        DependencyVersionValue::Tarball(tarball) => tarball.package_name,
         _ => return dep.name_hash,
     };
     StringBuilder::string_hash(name.slice(string_buf))
 }
 
-/// The scan itself; the yarn.lock migration also binds `*` and overridden peers with it.
+/// The scan itself. The yarn.lock migration also uses it to bind `*` and overridden peers.
 pub(crate) fn resolve_peer_dep_by_range(
     range: &DependencyVersion,
     name_hash: PackageNameHash,
@@ -3145,7 +3238,7 @@ pub(crate) fn resolve_peer_dep_by_range(
     })
 }
 
-/// Call after hoisting: binds ranged peers whose target is in no tree the way a reload would.
+/// Call after hoisting. Binds the peers whose target isn't in any tree the way a reload would.
 pub(crate) fn rebind_peers_to_printed_packages(
     lockfile: &mut BinaryLockfile,
 ) -> Result<(), bun_alloc::AllocError> {
@@ -3209,7 +3302,7 @@ fn dependency_resolution_failure(
     pkg_path: Option<&[u8]>,
     buf: &[u8],
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     loc: bun_ast::Loc,
 ) -> ParseError {
     let behavior_str = if dep.behavior.contains(Behavior::DEV) {
@@ -3252,7 +3345,7 @@ fn dependency_resolution_failure(
 fn parse_append_dependencies(
     lockfile: &mut BinaryLockfile,
     obj: &Expr,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     optional_peers_buf: &mut HashMap<u64, ()>,
     // Receives the optional dependencies that `obj` lists as "unresolved".
@@ -3349,7 +3442,7 @@ fn parse_append_dependencies(
                         name.hash,
                         version_sliced.slice,
                         &version_sliced,
-                        &mut *log,
+                        log,
                         None,
                     ) {
                         Some(v) => v,
@@ -3409,10 +3502,9 @@ fn parse_append_dependencies(
                 name_hash,
                 behavior: Behavior::WORKSPACE,
                 version: DependencyVersion {
-                    tag: DependencyVersionTag::Workspace,
-                    value: DependencyVersionValue {
-                        workspace: sbuf!(lockfile).append(row.key.slice())?,
-                    },
+                    value: DependencyVersionValue::Workspace(
+                        sbuf!(lockfile).append(row.key.slice())?,
+                    ),
                     literal: String::default(),
                 },
             };

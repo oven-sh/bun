@@ -8,6 +8,8 @@
 #include "DOMClientIsoSubspaces.h"
 #include "DOMIsoSubspaces.h"
 #include "ErrorCode.h"
+#include "GeneratedBlob.h"
+#include "GeneratedSink.h"
 #include "helpers.h"
 #include "JSDOMFormData.h"
 #include "JSDOMGlobalObject.h"
@@ -236,8 +238,7 @@ WTF::String withoutUTF8BOM(const WTF::String& string)
     return string;
 }
 
-// The generic toText result strip: the accumulator's rope-path strip followed by the
-// end()-path strip of the sink pump this replaced (so "\uFEFF\uFEFF..." loses both).
+// Strips twice, like the accumulator's rope path followed by the end() path of the sink pump this replaced.
 static WTF::String stripTextResultBOM(const WTF::String& string)
 {
     return withoutUTF8BOM(withoutUTF8BOM(string));
@@ -540,6 +541,23 @@ static JSValue convertChunksToBytes(JSGlobalObject* globalObject, JSValue chunks
 static JSValue textAccumulatorWrite(JSC::VM& vm, JSGlobalObject*, JSC::JSObject* owner, BunTextAccumulator&, JSValue chunk);
 static WTF::String finishTextAccumulator(JSC::VM& vm, JSGlobalObject*, JSC::JSObject* owner, BunTextAccumulator&);
 
+// Joins the string chunks with one allocation. Returns a null string if that fails.
+template<typename CharacterType>
+static WTF::String tryJoinStringChunks(const MarkedArgumentBuffer& chunks, unsigned length)
+{
+    std::span<CharacterType> characters;
+    WTF::String joined = WTF::String::tryCreateUninitialized(length, characters);
+    if (joined.isNull()) [[unlikely]]
+        return joined;
+    for (unsigned i = 0; i < chunks.size(); i++) {
+        JSString* chunk = asString(chunks.at(i));
+        // Copies a rope's fibers directly without resolving the rope.
+        chunk->resolveToBuffer(characters.first(chunk->length()));
+        characters = characters.subspan(chunk->length());
+    }
+    return joined;
+}
+
 // The chunk-array -> text conversion: pure-string arrays join once (no UTF-8 round trip);
 // mixed/binary chunk arrays run through the shared text accumulator.
 static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksValue)
@@ -585,6 +603,7 @@ static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksV
     // MarkedArgumentBuffer for the conversion below.
     MarkedArgumentBuffer values;
     bool allStrings = true;
+    bool all8Bit = true;
     WTF::CheckedUint32 codeUnits = 0;
     for (unsigned i = 0; i < length; i++) {
         JSValue chunk = chunks->getIndex(globalObject, i);
@@ -592,8 +611,10 @@ static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksV
         values.append(chunk);
         if (!chunk.isString())
             allStrings = false;
-        else if (allStrings)
+        else if (allStrings) {
             codeUnits += asString(chunk)->length();
+            all8Bit = all8Bit && asString(chunk)->is8Bit();
+        }
     }
     if (values.hasOverflowed()) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
@@ -604,18 +625,14 @@ static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksV
             throwOutOfMemoryError(globalObject, scope);
             return {};
         }
-        WTF::StringBuilder rope;
-        rope.reserveCapacity(codeUnits.value());
-        for (unsigned i = 0; i < length; i++) {
-            WTF::String string = asString(values.at(i))->value(globalObject);
-            RETURN_IF_EXCEPTION(scope, {});
-            rope.append(string);
-        }
-        if (rope.hasOverflowed()) [[unlikely]] {
+        WTF::String joined = all8Bit
+            ? tryJoinStringChunks<Latin1Character>(values, codeUnits.value())
+            : tryJoinStringChunks<char16_t>(values, codeUnits.value());
+        if (joined.isNull()) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);
             return {};
         }
-        RELEASE_AND_RETURN(scope, jsString(vm, stripTextResultBOM(rope.toString())));
+        RELEASE_AND_RETURN(scope, jsString(vm, stripTextResultBOM(joined)));
     }
 
     // Mixed string/binary chunks: drive the shared accumulator so adjacent-string rope
@@ -625,7 +642,12 @@ static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksV
     auto* sink = WebCore::JSBunStandaloneTextSink::create(vm, runtime->standaloneTextSinkStructure(domGlobalObject));
     for (unsigned i = 0; i < length; i++) {
         textAccumulatorWrite(vm, globalObject, sink, sink->m_accumulator, values.at(i));
-        RETURN_IF_EXCEPTION(scope, {});
+        if (scope.exception()) [[unlikely]] {
+            // Nothing reads the sink after this, so free its text now. The GC doesn't know how big it is.
+            WTF::Locker locker { sink->cellLock() };
+            sink->m_accumulator.reset(locker);
+            return {};
+        }
     }
     WTF::String text = finishTextAccumulator(vm, globalObject, sink, sink->m_accumulator);
     RETURN_IF_EXCEPTION(scope, {});
@@ -664,14 +686,9 @@ static JSValue textAccumulatorWrite(JSC::VM& vm, JSGlobalObject* globalObject, J
         WTF::String string = asString(chunk)->value(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         unsigned length = string.length();
-        if (length) {
-            accumulator.rope.append(string);
-            if (accumulator.rope.hasOverflowed()) [[unlikely]] {
-                throwOutOfMemoryError(globalObject, scope);
-                return {};
-            }
-            accumulator.hasString = true;
-            accumulator.estimatedLength += length;
+        if (length && !accumulator.tryAppendString(string)) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return {};
         }
         return jsNumber(length);
     }
@@ -688,8 +705,13 @@ static JSValue textAccumulatorWrite(JSC::VM& vm, JSGlobalObject* globalObject, J
     if (byteLength) {
         accumulator.hasBuffer = true;
         JSC::JSString* flushedRope = nullptr;
-        if (accumulator.rope.length()) {
-            flushedRope = jsString(vm, accumulator.rope.toString());
+        if (accumulator.hasRope()) {
+            WTF::String rope = accumulator.tryRopeString();
+            if (rope.isNull()) [[unlikely]] {
+                throwOutOfMemoryError(globalObject, scope);
+                return {};
+            }
+            flushedRope = jsString(vm, WTF::move(rope));
             RETURN_IF_EXCEPTION(scope, {});
         }
         bool appended;
@@ -706,8 +728,7 @@ static JSValue textAccumulatorWrite(JSC::VM& vm, JSGlobalObject* globalObject, J
     return jsNumber(static_cast<double>(byteLength));
 }
 
-// createTextStream.finishInternal (RSI:1463-1501). Does NOT strip the leading UTF-8 BOM on
-// the buffer / mixed paths (only the pure-string rope path strips it) — see withoutUTF8BOM.
+// createTextStream.finishInternal (RSI:1463-1501). Only the pure-string rope path strips the leading BOM. See withoutUTF8BOM.
 static WTF::String finishTextAccumulator(JSC::VM& vm, JSGlobalObject* globalObject, JSC::JSObject* owner, BunTextAccumulator& accumulator)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -722,13 +743,12 @@ static WTF::String finishTextAccumulator(JSC::VM& vm, JSGlobalObject* globalObje
     if (!hasString && !hasBuffer)
         return WTF::emptyString();
     if (hasString && !hasBuffer) {
-        if (exceedsStringLimit(accumulator.rope.length())) [[unlikely]] {
-            releaseAccumulated();
+        WTF::String rope = accumulator.tryRopeString();
+        releaseAccumulated();
+        if (rope.isNull()) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);
             return WTF::String();
         }
-        WTF::String rope = accumulator.rope.toString();
-        releaseAccumulated();
         if (rope.length() && rope[0] == 0xFEFF)
             return rope.substring(1);
         return rope;
@@ -757,8 +777,13 @@ static WTF::String finishTextAccumulator(JSC::VM& vm, JSGlobalObject* globalObje
             return WTF::String();
         }
     }
-    if (accumulator.rope.length()) {
-        WTF::String rope = accumulator.rope.toString();
+    if (accumulator.hasRope()) {
+        WTF::String rope = accumulator.tryRopeString();
+        if (rope.isNull()) [[unlikely]] {
+            releaseAccumulated();
+            throwOutOfMemoryError(globalObject, scope);
+            return WTF::String();
+        }
         if (rope[0] == 0xFEFF)
             rope = rope.substring(1);
         if (!appendUTF8WithinStringLimit(rope, bytes)) [[unlikely]] {
@@ -905,7 +930,7 @@ JSValue tryUseReadableStreamBufferedFastPath(JSGlobalObject* globalObject, WebCo
     JSObject* handle = nativePtr.getObject();
     if (!handle)
         return {};
-    if (stream->m_disturbed)
+    if (!stream->hasPendingNativeSource())
         return {};
     JSValue methodValue = handle->get(globalObject, method);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1069,7 +1094,7 @@ JSValue consumeDirectStreamToArrayBuffer(JSGlobalObject* globalObject, WebCore::
         RELEASE_AND_RETURN(scope, promiseRejectedWith(globalObject, createLockedError(globalObject)));
 
     MarkedArgumentBuffer noArguments;
-    JSObject* arrayBufferSink = JSC::construct(globalObject, domGlobalObject->ArrayBufferSink(), noArguments, "ArrayBufferSink is not constructible"_s);
+    JSObject* arrayBufferSink = JSC::construct(globalObject, Bun::Bindgen::constructorForClass<Bun::Bindgen::Generated::JSArrayBufferSink>(globalObject), noArguments, "ArrayBufferSink is not constructible"_s);
     RETURN_IF_EXCEPTION(scope, {});
 
     stream->m_directSource.clear();
@@ -1311,12 +1336,11 @@ JSValue readableStreamToBlob(JSGlobalObject* globalObject, WebCore::JSReadableSt
     return derived;
 }
 
-JSValue readableStreamToFormData(JSGlobalObject* globalObject, WebCore::JSReadableStream* stream, JSValue contentType)
+// readableStreamToBlob(stream).then(blob => onFulfilled(blob, context))
+static JSValue readableStreamToBlobThen(JSGlobalObject* globalObject, WebCore::JSReadableStream* stream, JSFunction* onFulfilled, JSValue context)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (auto* error = unusableStreamError(globalObject, stream))
-        RELEASE_AND_RETURN(scope, promiseRejectedWith(globalObject, error));
     JSValue blobResult = readableStreamToBlob(globalObject, stream);
     RETURN_IF_EXCEPTION(scope, {});
     auto* blobPromise = dynamicDowncast<JSPromise>(blobResult);
@@ -1324,10 +1348,20 @@ JSValue readableStreamToFormData(JSGlobalObject* globalObject, WebCore::JSReadab
         blobPromise = promiseFulfilledWith(globalObject, blobResult);
         RETURN_IF_EXCEPTION(scope, {});
     }
-    auto* runtime = JSStreamsRuntime::from(globalObject);
     auto* derived = JSPromise::create(vm, globalObject->promiseStructure());
-    blobPromise->performPromiseThenWithContext(vm, globalObject, runtime->onReadableStreamToFormDataFulfilled(), jsUndefined(), derived, contentType);
+    blobPromise->performPromiseThenWithContext(vm, globalObject, onFulfilled, jsUndefined(), derived, context);
     return derived;
+}
+
+JSValue readableStreamToFormData(JSGlobalObject* globalObject, WebCore::JSReadableStream* stream, JSValue contentType)
+{
+    return readableStreamToBlobThen(globalObject, stream, JSStreamsRuntime::from(globalObject)->onReadableStreamToFormDataFulfilled(), contentType);
+}
+
+JSValue readableStreamToBodyBlob(JSGlobalObject* globalObject, WebCore::JSReadableStream* stream, JSValue contentType)
+{
+    auto* context = InternalFieldTuple::create(getVM(globalObject), defaultGlobalObject(globalObject)->internalFieldTupleStructure(), stream, contentType);
+    return readableStreamToBlobThen(globalObject, stream, JSStreamsRuntime::from(globalObject)->onReadableStreamToBodyBlobFulfilled(), context);
 }
 
 } // namespace WebStreams
@@ -1419,24 +1453,15 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToFormData, (JSGlobalObject * g
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionTransferToNativeReadableStream, (JSGlobalObject*, CallFrame* callFrame))
 {
-    if (auto* stream = dynamicDowncast<JSReadableStream>(callFrame->argument(0))) {
-        stream->m_transferred = true;
-        stream->m_disturbed = true;
-    }
-    return JSValue::encode(jsUndefined());
-}
-
-// A transferred stream has no reader and no controller: the NativeReadable that drives its handle reports the end. The lock (m_transferred) stays.
-JSC_DEFINE_HOST_FUNCTION(jsFunctionCloseTransferredReadableStream, (JSGlobalObject * globalObject, CallFrame* callFrame))
-{
-    auto& vm = getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->argument(0));
-    if (!stream || !stream->m_transferred)
+    if (!stream || !stream->hasPendingNativeSource())
         return JSValue::encode(jsUndefined());
-    Bun::WebStreams::readableStreamCloseIfPossible(globalObject, stream);
-    RETURN_IF_EXCEPTION(scope, {});
-    return JSValue::encode(jsUndefined());
+    JSValue handle = stream->nativePtrForJS();
+    if (!handle || !handle.isObject())
+        return JSValue::encode(jsUndefined());
+    stream->m_transferred = true;
+    stream->m_disturbed = true;
+    return JSValue::encode(handle);
 }
 
 // [reaction-convention] handlers (FOR_EACH_WEB_STREAMS_REACTION_HANDLER_BUN_CONSUMERS).
@@ -1520,11 +1545,24 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onReadableStreamToBlobFulfilled, (J
     auto scope = DECLARE_THROW_SCOPE(vm);
     MarkedArgumentBuffer arguments;
     arguments.append(callFrame->argument(0));
-    JSObject* blob = JSC::construct(globalObject, defaultGlobalObject(globalObject)->JSBlobConstructor(), arguments, "Blob is not constructible"_s);
+    JSObject* blob = JSC::construct(globalObject, Bun::Bindgen::constructorForClass<Bun::Bindgen::Generated::JSBlob>(globalObject), arguments, "Blob is not constructible"_s);
     RETURN_IF_EXCEPTION(scope, {});
     Bun::WebStreams::releaseInternalChunkArray(globalObject, callFrame->argument(0));
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(blob);
+}
+
+extern "C" void Body__finishBlobOfStream(JSGlobalObject*, EncodedJSValue blob, EncodedJSValue contentType, uint8_t facts);
+
+JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onReadableStreamToBodyBlobFulfilled, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* context = uncheckedDowncast<InternalFieldTuple>(callFrame->uncheckedArgument(1));
+    auto* stream = uncheckedDowncast<JSReadableStream>(context->getInternalField(0));
+    Body__finishBlobOfStream(globalObject, JSValue::encode(callFrame->argument(0)), JSValue::encode(context->getInternalField(1)), stream->m_bodyFacts);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(callFrame->argument(0));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onReadableStreamToFormDataFulfilled, (JSGlobalObject * globalObject, CallFrame* callFrame))

@@ -32,7 +32,8 @@ macro_rules! debug {
 
 mod npm_lock;
 
-/// A fresh `Buf` per append: one held longer would lock out every other `lockfile.*` access.
+/// Creates a new `Buf` for each append, because holding one longer would lock out every other
+/// `lockfile.*` access.
 macro_rules! sbuf {
     ($lockfile:expr) => {
         bun_semver::string::Buf {
@@ -48,7 +49,8 @@ macro_rules! string_bytes {
 }
 pub(crate) use {sbuf, string_bytes};
 
-/// YAML / package.json strings are Store-backed; the `'static` is the field's own lifetime.
+/// YAML and package.json strings are backed by the Store. The `'static` is the field's own
+/// lifetime.
 pub(crate) fn as_str(expr: &Expr) -> Option<&'static [u8]> {
     match &expr.data {
         ExprData::EString(s) if s.is_utf8() => Some(s.data.slice()),
@@ -60,7 +62,7 @@ pub(crate) fn get_str(expr: &Expr, key: &[u8]) -> Option<&'static [u8]> {
     expr.get(key).and_then(|e| as_str(&e))
 }
 
-/// The entries of a mapping; none for anything else.
+/// Returns the entries of a mapping, or nothing for any other value.
 pub(crate) fn props(expr: &Expr) -> impl Iterator<Item = (&Expr, &Expr)> {
     let properties = match &expr.data {
         ExprData::EObject(object) => object.properties.as_slice(),
@@ -103,10 +105,7 @@ pub(crate) fn push_workspace_dependency(
         name_hash,
         behavior: Behavior::WORKSPACE,
         version: dependency::Version {
-            tag: dependency::VersionTag::Workspace,
-            value: dependency::Value {
-                workspace: sbuf!(this).append(path)?,
-            },
+            value: dependency::Value::Workspace(sbuf!(this).append(path)?),
             ..Default::default()
         },
     };
@@ -139,17 +138,18 @@ pub(crate) fn parse_manifest_bin(
     Ok(())
 }
 
-pub fn detect_and_load_other_lockfile<'a>(
-    this: &'a mut Lockfile,
+pub fn detect_and_load_other_lockfile(
+    this: &mut Lockfile,
     dir: Fd,
+    dir_path: &[u8],
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
-) -> LoadResult<'a> {
+    log: &bun_ast::Log,
+) -> LoadResult {
     // check for npm-shrinkwrap.json, package-lock.json, yarn.lock, etc...
     // if it exists, do an in-memory migration
     let timer = std::time::Instant::now();
 
-    // npm itself reads npm-shrinkwrap.json over package-lock.json; the two share a format.
+    // npm itself prefers npm-shrinkwrap.json over package-lock.json. The two have the same format.
     let mut found = Vec::new();
     for (name, name_z) in [
         ("npm-shrinkwrap.json", zstr!("npm-shrinkwrap.json")),
@@ -157,38 +157,29 @@ pub fn detect_and_load_other_lockfile<'a>(
         ("yarn.lock", zstr!("yarn.lock")),
         ("pnpm-lock.yaml", zstr!("pnpm-lock.yaml")),
     ] {
-        let Ok(file) = File::openat(dir, name_z, O::RDONLY, 0) else {
+        let Ok(data) = File::openat(dir, name_z, O::RDONLY, 0).and_then(|file| file.read_to_end())
+        else {
             continue;
         };
-        let Ok(data) = file.read_to_end() else {
-            continue;
-        };
-        found.push((name, name_z, file, data));
+        found.push((name, name_z, data));
     }
 
-    for (i, &(name, name_z, ref file, ref data)) in found.iter().enumerate() {
+    for (i, &(name, name_z, ref data)) in found.iter().enumerate() {
         // The name of the lockfile to try if this one cannot be migrated.
         let next = found.get(i + 1).map(|next| next.0);
-        let mut path_buf = bun_paths::path_buffer_pool::get();
         let migrate_result = match name {
-            "yarn.lock" => yarn::migrate_yarn_lockfile(&mut *this, manager, log, data),
-            "pnpm-lock.yaml" => migrate_pnpm_lockfile(&mut *this, manager, log, data),
+            "yarn.lock" => yarn::migrate_yarn_lockfile(this, manager, log, data),
+            "pnpm-lock.yaml" => migrate_pnpm_lockfile(this, manager, log, data),
             _ => {
-                let Ok(path) = bun_sys::get_fd_path(file.handle(), &mut path_buf) else {
+                let path = bun_paths::Path::resolve(&[dir_path, name.as_bytes()]);
+                let Ok(path) = path.check_len() else {
                     continue;
                 };
-                migrate_npm_lockfile(&mut *this, manager, log, data, path, dir, name, next)
+                migrate_npm_lockfile(this, manager, log, data, &path, dir, name, next)
             }
         };
-        let err = match finish_migration(migrate_result, manager, log, &timer, name_z) {
-            Ok((migrated, format)) => {
-                return LoadResult::Ok(LoadResultOk {
-                    lockfile: this,
-                    migrated,
-                    serializer_result: Default::default(),
-                    format,
-                });
-            }
+        let err = match finish_migration(migrate_result, this, manager, log, &timer, name_z) {
+            Ok(ok) => return LoadResult::Ok(ok),
             Err(err) => err,
         };
         // The install can continue without this lockfile, and errors left in `log` would fail it.
@@ -198,7 +189,7 @@ pub fn detect_and_load_other_lockfile<'a>(
         };
         if !manager.options.log_level.is_silent() && !reported_unsupported_lockfile_version(&err) {
             bun_core::warn!(
-                "{} cannot be migrated ({}); trying {}",
+                "cannot migrate {} ({}), trying {}",
                 name,
                 err.value.name(),
                 next,
@@ -209,12 +200,12 @@ pub fn detect_and_load_other_lockfile<'a>(
     LoadResult::NotFound
 }
 
-fn migrate_pnpm_lockfile<'a>(
-    this: &'a mut Lockfile,
+fn migrate_pnpm_lockfile(
+    this: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     data: &[u8],
-) -> Result<LoadResult<'a>, Error> {
+) -> Result<LoadResult, Error> {
     match pnpm::migrate_pnpm_lockfile(this, manager, log, data) {
         Ok(r) => Ok(r),
         Err(MigratePnpmLockfileError::PnpmLockfileTooOld) => {
@@ -254,14 +245,14 @@ fn migrating_error(err: Error, lockfile_name: &'static ZStr) -> LoadResultErr {
     }
 }
 
-/// On success, returns the `migrated` and `format` fields for the caller's `LoadResultOk`.
 fn finish_migration(
-    migrate_result: Result<LoadResult<'_>, Error>,
+    migrate_result: Result<LoadResult, Error>,
+    lockfile: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     timer: &std::time::Instant,
     lockfile_name: &'static ZStr,
-) -> Result<(Migrated, LockfileFormat), LoadResultErr> {
+) -> Result<LoadResultOk, LoadResultErr> {
     let ok = match migrate_result {
         Ok(LoadResult::Ok(ok)) => ok,
         Ok(LoadResult::Err(err)) => return Err(err),
@@ -269,31 +260,31 @@ fn finish_migration(
         Err(err) => return Err(migrating_error(err, lockfile_name)),
     };
     // Other lockfiles have no `trustedDependencies`, and `bun pm migrate` saves this one as-is.
-    if let Err(err) = ok
-        .lockfile
+    if let Err(err) = lockfile
         .read_trusted_dependencies_from_manifests(&mut manager.workspace_package_json_cache, log)
     {
         return Err(migrating_error(err, lockfile_name));
     }
-    // Nor the root's `patchedDependencies`. Its package.json was read just above.
+    // The root's `patchedDependencies` aren't recorded either. Its package.json was read just
+    // above.
     if let Some(path) = crate::lockfile_real::join_top_level_dir(&[b"package.json"])
         && let crate::GetJsonResult::Entry(root) = manager
             .workspace_package_json_cache
-            .get_with_path(log, path.slice(), Default::default())
+            .get_with_path(log, &path, Default::default())
     {
         bun_core::handle_oom(crate::lockfile_real::package::append_patched_dependencies(
-            ok.lockfile,
+            lockfile,
             root.root,
             &bun_alloc::Arena::new(),
         ));
     }
     report_migrated(manager, log, timer, lockfile_name);
-    Ok((ok.migrated, ok.format))
+    Ok(ok)
 }
 
-fn print_errors_and_reset(manager: &PackageManager, log: &mut bun_ast::Log) {
+fn print_errors_and_reset(manager: &PackageManager, log: &bun_ast::Log) {
     if !manager.options.log_level.is_silent() && log.has_errors() {
-        let _ = log.print(std::ptr::from_mut(Output::error_writer()));
+        let _ = log.print(Output::error_writer());
         Output::flush();
     }
     log.reset();
@@ -303,7 +294,7 @@ fn print_errors_and_reset(manager: &PackageManager, log: &mut bun_ast::Log) {
 pub(crate) fn parse_root_overrides(
     this: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     json: bun_ast::Expr,
     workspace_names: &WorkspaceMap,
@@ -313,9 +304,6 @@ pub(crate) fn parse_root_overrides(
     }
     let root_package = *this.packages.get(0);
     let (mut builder, lf) = this.string_builder_split();
-    lf.overrides
-        .parse_count(manager, log, source, workspace_names, json, &mut builder);
-    builder.allocate()?;
     lf.overrides.parse_append(
         manager,
         lf.dependencies.as_slice(),
@@ -325,9 +313,7 @@ pub(crate) fn parse_root_overrides(
         workspace_names,
         json,
         &mut builder,
-    )?;
-    builder.clamp();
-    Ok(())
+    )
 }
 
 /// True when the migrator already printed the version warn/error + upgrade note, so lockfile-load reporters must stay quiet.
@@ -361,7 +347,7 @@ fn report_unsupported_lockfile_version(
     Output::flush();
     if let Some(next) = next {
         bun_core::warn!(
-            "{} is lockfileVersion {}, which bun cannot migrate; trying {}",
+            "cannot migrate {}: unsupported lockfileVersion {}, trying {}",
             lockfile_name,
             version,
             next,
@@ -371,13 +357,13 @@ fn report_unsupported_lockfile_version(
     }
     if falls_back_to_package_json(manager) {
         bun_core::warn!(
-            "{} is lockfileVersion {}, which bun cannot migrate; resolving from package.json instead",
+            "cannot migrate {}: unsupported lockfileVersion {}, resolving from package.json",
             lockfile_name,
             version,
         );
     } else {
         bun_core::pretty_errorln!(
-            "<r><red>error<r><d>:<r> {} is lockfileVersion {}, which bun cannot migrate",
+            "<r><red>error<r><d>:<r> cannot migrate {}: unsupported lockfileVersion {}",
             lockfile_name,
             version,
         );
@@ -404,7 +390,7 @@ fn pnpm_lockfile_version(data: &[u8]) -> &[u8] {
 
 fn report_migrated(
     manager: &PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     timer: &std::time::Instant,
     lockfile_name: &ZStr,
 ) {
@@ -412,9 +398,9 @@ fn report_migrated(
         log.reset();
         return;
     }
-    if log.warnings > 0 && !log.has_errors() {
+    if log.warnings.get() > 0 && !log.has_errors() {
         Output::flush();
-        let _ = log.print(std::ptr::from_mut(Output::error_writer()));
+        let _ = log.print(Output::error_writer());
         log.reset();
     }
     Output::print_elapsed(timer.elapsed().as_nanos() as f64 / 1_000_000.0);
@@ -423,16 +409,16 @@ fn report_migrated(
     Output::flush();
 }
 
-fn migrate_npm_lockfile<'a>(
-    this: &'a mut Lockfile,
+fn migrate_npm_lockfile(
+    this: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     data: &[u8],
     abs_path: &[u8],
     dir: Fd,
     lockfile_name: &'static str,
     next: Option<&str>,
-) -> Result<LoadResult<'a>, Error> {
+) -> Result<LoadResult, Error> {
     debug!("begin lockfile migration");
 
     this.init_empty();
@@ -526,7 +512,6 @@ fn migrate_npm_lockfile<'a>(
                 NamesArray::Immutable(json_array.get(), json_array_loc),
                 &json_src,
                 wksp_loc,
-                None,
                 MissingWorkspace::Skip,
             )?;
             debug!("found {} workspace packages", workspace_packages_count);
@@ -557,26 +542,25 @@ fn migrate_npm_lockfile<'a>(
     this.resolve(log)?;
 
     Ok(LoadResult::Ok(LoadResultOk {
-        lockfile: this,
         migrated: Migrated::Npm,
         serializer_result: Default::default(),
         format: LockfileFormat::Binary,
     }))
 }
 
-/// What the install then resolves, to a version the lockfile does not name: `dropped`, and the rows that are bound to nothing.
+/// Warns about the dependencies that the install is going to resolve to a version that the migrated
+/// lockfile doesn't specify: the ones in `dropped`, and the ones that aren't bound to anything.
 pub(crate) fn warn_unlocked_dependencies(
     lockfile: &Lockfile,
     manager: &PackageManager,
     lockfile_name: &str,
     dropped: &[Dependency],
 ) {
-    let log_level = manager.options.log_level;
-    if log_level.is_silent() {
+    if !manager.options.log_level.is_verbose() {
         return;
     }
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let unlocked = || {
+    let unlocked = {
         let unbound = (lockfile.buffers.dependencies.iter())
             .zip(lockfile.buffers.resolutions.iter())
             .filter(|(_, resolution)| **resolution == crate::INVALID_PACKAGE_ID)
@@ -586,30 +570,17 @@ pub(crate) fn warn_unlocked_dependencies(
             !dep.behavior.is_peer()
                 && !dep.behavior.is_optional()
                 && !dep.behavior.is_workspace()
-                && dep.version.tag != dependency::Tag::Workspace
+                && dep.version.tag() != dependency::Tag::Workspace
                 && lockfile.workspace_paths.get(&dep.name_hash).is_none()
         })
     };
-    let count = unlocked().count();
-    for dep in unlocked().take(if log_level.is_verbose() { count } else { 1 }) {
-        let name = bun_core::fmt::for_terminal(bstr::BStr::new(dep.name.slice(buf)));
-        let range = bun_core::fmt::for_terminal(bstr::BStr::new(dep.version.literal.slice(buf)));
-        if count == 1 || log_level.is_verbose() {
-            bun_core::warn!(
-                "{} has no entry for \"{}@{}\"; bun resolves it",
-                lockfile_name,
-                name,
-                range
-            );
-        } else {
-            bun_core::warn!(
-                "{} has no entry for \"{}@{}\" and {} more (--verbose lists them); bun resolves them",
-                lockfile_name,
-                name,
-                range,
-                count - 1
-            );
-        }
+    for dep in unlocked {
+        bun_core::warn!(
+            "{} missing \"{}@{}\", resolving it",
+            lockfile_name,
+            bun_core::fmt::for_terminal(bstr::BStr::new(dep.name.slice(buf))),
+            bun_core::fmt::for_terminal(bstr::BStr::new(dep.version.literal.slice(buf))),
+        );
     }
 }
 

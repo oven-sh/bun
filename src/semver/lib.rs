@@ -38,11 +38,9 @@ pub use crate::semver_string as string;
 
 // ──────────────────────────────────────────────────────────────────────────
 // StringBuilder — trait abstracting the builder type used by callers
-// in Version::count / Version::clone_into. Concrete impl is
-// `semver_string::Builder`; higher-tier crates may provide their own.
+// in Version::append. The impl is in `bun_install::lockfile`.
 // ──────────────────────────────────────────────────────────────────────────
 pub trait StringBuilder {
-    fn count(&mut self, slice_: &[u8]);
     fn append<T: crate::semver_string::BuilderStringType>(&mut self, slice_: &[u8]) -> T;
 
     /// Convenience wrapper for `append::<String>` so callers
@@ -55,17 +53,6 @@ pub trait StringBuilder {
     #[inline]
     fn append_external_string(&mut self, s: &[u8]) -> crate::external_string::ExternalString {
         self.append::<crate::external_string::ExternalString>(s)
-    }
-}
-
-impl StringBuilder for crate::semver_string::Builder {
-    #[inline]
-    fn count(&mut self, slice_: &[u8]) {
-        crate::semver_string::Builder::count(self, slice_)
-    }
-    #[inline]
-    fn append<T: crate::semver_string::BuilderStringType>(&mut self, slice_: &[u8]) -> T {
-        crate::semver_string::Builder::append::<T>(self, slice_)
     }
 }
 
@@ -159,6 +146,7 @@ pub mod external_string {
         pub value: String,
         pub hash: u64,
     }
+    bun_core::impl_pod!(ExternalString);
 
     impl ExternalString {
         #[inline]
@@ -229,6 +217,7 @@ pub mod semver_string {
         /// 3. If the final bit is set, then it's a string that is stored in an external buffer.
         pub bytes: [u8; String::MAX_INLINE_LEN],
     }
+    bun_core::impl_pod!(String);
 
     impl fmt::Debug for String {
         // Buffer-relative `String` cannot be sliced without its arena, so debug
@@ -578,7 +567,8 @@ pub mod semver_string {
 
             let entry = self.pool.get_or_put(hash)?;
             if entry.found_existing {
-                // An equal hash is not an equal string: the second one stays out of the pool.
+                // Equal hashes don't mean equal strings, so the second string isn't added to the
+                // pool.
                 if strings::eql(entry.value_ptr.slice(self.bytes), str) {
                     return Ok(*entry.value_ptr);
                 }
@@ -667,7 +657,8 @@ pub mod semver_string {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             use core::fmt::Write;
             for chunk in self.bytes.utf8_chunks() {
-                // `?`: a query-string delimiter in module resolution, invalid in Windows filenames.
+                // `?` is the query-string delimiter in module resolution, and it's invalid in
+                // Windows filenames.
                 let mut rest = chunk.valid();
                 while let Some(i) = strings::index_of_any(rest.as_bytes(), b"/\\:#?") {
                     f.write_str(&rest[..i])?;
@@ -804,10 +795,6 @@ pub mod semver_string {
         pub fn contains(&self, hash: u64) -> bool {
             self.map.contains_key(&hash)
         }
-        #[inline]
-        pub fn get(&self, hash: u64) -> Option<String> {
-            self.map.get(&hash).copied()
-        }
         /// Number of slots reservable without rehash.
         #[inline]
         pub fn capacity(&self) -> usize {
@@ -830,7 +817,8 @@ pub mod semver_string {
     }
 
     impl Builder {
-        // `Wyhash11::hash` is `#[inline(always)]`: about 700 bytes at each of 130 call sites.
+        // `Wyhash11::hash` is `#[inline(always)]`, which would add about 700 bytes at each of 130
+        // call sites.
         #[inline(never)]
         pub fn string_hash(buf: &[u8]) -> u64 {
             bun_wyhash::Wyhash11::hash(0, buf)
@@ -881,7 +869,7 @@ pub mod semver_string {
         }
 
         // SlicedString is not supported due to inline strings.
-        pub fn append_without_pool<T: BuilderStringType>(&mut self, slice_: &[u8], hash: u64) -> T {
+        fn append_without_pool<T: BuilderStringType>(&mut self, slice_: &[u8], hash: u64) -> T {
             if String::can_inline(slice_) {
                 return T::from_init(self.allocated_slice(), slice_, hash);
             }

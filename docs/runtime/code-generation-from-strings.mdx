@@ -30,7 +30,7 @@ With `=strict`, the engine runs static code and nothing else. Static code is:
 - The modules that Bun's loader reads from where the program is stored: files on disk or, for a [compiled executable](#in-a-compiled-executable), the executable itself.
 - The program given to `bun -e` or on standard input.
 
-Everything else counts as made at run time, and the engine refuses it at the one place where code is made ready to run. The check does not depend on the API that the code came through, so it also holds for a way in that the tables below do not list.
+Everything else is code made at run time, and `=strict` refuses it. The engine checks where it compiles code, not in each API, so the check also covers ways in that the tables below don't list.
 
 Some APIs refuse earlier, so that the error is where the string is: `new vm.Script()` throws, though nothing has run yet.
 
@@ -78,7 +78,7 @@ With the flag and no value, Bun matches Node.js: `node:vm` is not affected, and 
 
 These keep working at both levels:
 
-- Importing module files, with literal or computed specifiers, and modules embedded in a [compiled executable](/bundler/executables).
+- Importing module files, with literal or computed specifiers, and modules embedded in a [compiled executable](/compiler/executables).
 - `new Worker()` with a file.
 - `require()` and `createRequire()` of files and built-in modules.
 - `Bun.ModuleGraph`.
@@ -88,6 +88,8 @@ These keep working at both levels:
 - A plugin that returns an `exports` object.
 - `import()` of a `data:` or `blob:` URL that holds data, such as JSON, and of a `blob:` URL made from `Bun.file()`, which Bun reads from the file.
 - `vm.createContext()` and `new vm.SyntheticModule()`. Neither one compiles a string.
+
+With `=strict`, `module.evaluate()` of a `vm.SyntheticModule` with `timeout` or `breakOnSigint: true` rejects with an `ERR_INVALID_ARG_VALUE` error and doesn't run the module, because `node:vm` couldn't stop it part-way.
 
 A compiled executable with `=strict` loads modules, Workers and `require()`d files from the executable only. See [Files on disk are not part of the program](#files-on-disk-are-not-part-of-the-program).
 
@@ -143,27 +145,35 @@ Tools that transpile through `require.extensions`, such as `ts-node` and `@babel
 
 ## In a compiled executable
 
-Embed the flag when you compile. The executable then runs with it every time, with no arguments:
+Pass the flag when you compile. The executable then runs with it every time, with no arguments:
 
 ```bash icon="terminal" terminal
-bun build --compile --compile-exec-argv="--disallow-code-generation-from-strings=strict" ./server.ts --outfile server
+bun build --compile --disallow-code-generation-from-strings=strict ./server.ts --outfile server
 ```
 
 ```ts build.ts icon="/icons/typescript.svg"
 await Bun.build({
   entrypoints: ["./server.ts"],
   compile: {
-    execArgv: ["--disallow-code-generation-from-strings=strict"],
+    disallowCodeGenerationFromStrings: "strict", // or true, for the level of Node.js's flag
     outfile: "./server",
   },
 });
 ```
+
+It is the same as putting the flag first in `--compile-exec-argv` (`execArgv` in `Bun.build`), which also works.
 
 Write the value with `=`. In `--compile-exec-argv="--disallow-code-generation-from-strings strict"`, with a space, `strict` is a separate argument, which a compiled executable ignores. That executable runs with the flag and no value, and prints no error. The check in [Checking that the flag is on](#checking-that-the-flag-is-on) catches the mistake.
 
 `BUN_OPTIONS` can raise the level of a compiled executable. It cannot lower it.
 
 A compiled executable does not read its own command line as Bun flags. `./server --preload ./x.js` passes both arguments to the program in `process.argv`.
+
+### With `--trim`
+
+`bun compile --trim` does not turn the flag on. `eval` and `new Function` work in a trimmed executable as in any other.
+
+If you pass both, `--trim` can remove more. See [Smaller executables](/compiler/size).
 
 ### Files on disk are not part of the program
 

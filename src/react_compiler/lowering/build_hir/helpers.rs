@@ -331,6 +331,11 @@ pub(super) fn lower_member_expression(
                 Some(obj) => obj,
                 None => lower_expression_to_temporary(builder, &d.target)?,
             };
+            if d.is_import_property_use {
+                builder
+                    .environment_mut()
+                    .note_import_property_target(&object);
+            }
             let prop_literal = PropertyLiteral::String(StoreStr::new(d.name.slice()));
             let value = InstructionValue::PropertyLoad {
                 object: object.clone(),
@@ -1148,11 +1153,10 @@ pub(super) fn lower_object_property_key(
     computed: bool,
 ) -> Result<Option<ObjectPropertyKey>, CompilerError> {
     match &key.data {
-        Data::EString(s) => {
+        // A rope, as in `{ ["a" + "b"]: x }`, is lowered like any other computed key.
+        Data::EString(s) if s.next.is_none() => {
             let name = if s.is_utf16 {
                 arena_str(&bun_core::strings::to_utf8_alloc(s.slice16()))
-            } else if s.next.is_some() {
-                return Err(cold_todo("rope property key", convert_loc(key.loc)));
             } else {
                 StoreStr::new(s.slice8())
             };
@@ -1459,6 +1463,7 @@ fn lower_optional_call_expression_impl(
                     value: InstructionValue::CallExpression {
                         callee: callee.clone(),
                         args,
+                        bun_kind: call.kind,
                         loc,
                     },
                     loc,

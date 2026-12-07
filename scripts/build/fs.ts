@@ -13,13 +13,12 @@ import { dirname } from "node:path";
  * Returns whether a write happened.
  *
  * Used throughout the build system for configure-time generated files
- * (PCH wrapper, dep versions header, build.ninja itself). Preserving
+ * (PCH wrapper, dep versions header). Preserving
  * mtimes on unchanged content is what makes idempotent re-configure
- * actually cheap: ninja sees no changes, does nothing. Without this,
- * every configure touches everything and ninja at minimum re-stats.
+ * actually cheap: without this, every configure would rebuild everything.
  *
  * The write goes through a sibling temp file and a rename, so a reader
- * (ninja, a concurrently running edge, configure reading plan.json) never
+ * (a concurrently running edge, configure reading plan.json) never
  * sees a partial file, and creates the parent directory if needed.
  *
  * Synchronous because configure is single-threaded and the files are

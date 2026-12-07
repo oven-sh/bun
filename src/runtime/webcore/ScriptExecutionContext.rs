@@ -1,4 +1,4 @@
-/// LAYERING: the `Identifier` newtype + `global_object()`/`bun_vm()` accessors
+/// LAYERING: the `Identifier` newtype and its methods
 /// were moved DOWN into `bun_jsc` so that
 /// [`JSGlobalObject::script_execution_context_identifier`][gid] can return the
 /// concrete type without `bun_jsc → bun_runtime` (a cycle). Re-exported here so

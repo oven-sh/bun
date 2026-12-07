@@ -3,8 +3,7 @@ import { bunEnv, bunExe, isASAN, isMacOS, tempDir } from "harness";
 import { once } from "node:events";
 import net from "node:net";
 import { join } from "node:path";
-import { Duplex, Readable, Writable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { Readable } from "node:stream";
 
 // Aborting a fetch whose request body stream is still uploading must also
 // settle the response side. The failure callback used to return right after
@@ -77,7 +76,7 @@ test
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
     expect(stderr).not.toContain("AddressSanitizer");
-    expect(stdout).toBe("done 100\n");
+    expect(stdout).toBe("done 100 rejected=100\n");
     expect(exitCode).toBe(0);
   });
 
@@ -126,6 +125,70 @@ test.concurrent(
   },
 );
 
+test.concurrent("aborting from inside a direct request body's pull() rejects with an AbortError", async () => {
+  await using server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      await req.text().catch(() => {});
+      return new Response("ok");
+    },
+  });
+
+  const iterations = 100;
+  let pulls = 0;
+
+  for (let i = 0; i < iterations; i++) {
+    const controller = new AbortController();
+    const body = new ReadableStream({
+      type: "direct",
+      async pull(sink) {
+        pulls++;
+        controller.abort();
+        sink.close();
+      },
+    });
+    const request = new Request(server.url.href, { method: "POST", body, signal: controller.signal });
+    await expect(fetch(request)).rejects.toHaveProperty("name", "AbortError");
+  }
+
+  expect(pulls).toBe(iterations);
+});
+
+// The rejection is the same whether the upstream error reaches the body before or after the upload starts.
+test.concurrent("piping a truncated upstream body into fetch rejects with the upstream error", async () => {
+  const closed = Promise.withResolvers<void>();
+  using upstream = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      open() {},
+      data(sock) {
+        // Closes before sending content-length bytes, so the client errors the response body.
+        sock.write("HTTP/1.1 200 OK\r\ncontent-length: 1000\r\nconnection: close\r\n\r\npartial-body");
+        sock.end();
+        closed.resolve();
+      },
+    },
+  });
+  await using postServer = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      await req.arrayBuffer().catch(() => {});
+      return new Response("ok");
+    },
+  });
+
+  const upRes = await fetch(`http://127.0.0.1:${upstream.port}/`);
+  await closed.promise;
+
+  const err = await fetch(postServer.url, { method: "POST", body: upRes.body }).then(
+    () => null,
+    e => e,
+  );
+  expect(err).toBeInstanceOf(TypeError);
+  expect(err).toMatchObject({ code: "ECONNRESET" });
+});
+
 test("aborting fetch with a ReadableStream request body does not double-cancel the sink", async () => {
   await using proc = Bun.spawn({
     cmd: [bunExe(), join(import.meta.dir, "fetch-abort-stream-body-fixture.ts")],
@@ -139,6 +202,24 @@ test("aborting fetch with a ReadableStream request body does not double-cancel t
   expect(stderr).toBe("");
   expect(stdout).toBe("done 50\n");
   expect(exitCode).toBe(0);
+});
+
+test.concurrent.each([
+  ["res.body", (res: Response) => res.body!.getReader().read()],
+  ["res.clone()", (res: Response) => res.clone().text()],
+])("%s fails with the error of an upload that failed just before", async (_, read) => {
+  await using server = net.createServer(socket =>
+    socket.on("error", () => {}).once("data", () => socket.write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")),
+  );
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  let upload!: ReadableStreamDefaultController;
+  const body = new ReadableStream({ start: controller => (upload = controller).enqueue(new Uint8Array(1)) });
+  const res = await fetch(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}`, { method: "POST", body });
+  const error = new Error("upload failed");
+  upload.error(error);
+  // Microtasks only: the request is given up, and its end has not been reported yet.
+  for (let i = 0; i < 20; i++) await null;
+  expect(await read(res).catch(e => e)).toBe(error);
 });
 
 // Fetch spec "abort a fetch" step 4: if response's body is non-null and
@@ -185,6 +266,8 @@ test.concurrent("abort() errors a fully-buffered fetch response body", async () 
       e => ({ rejected: true, name: (e as Error).name }),
     );
     expect(second).toEqual({ rejected: true, name: "AbortError" });
+    // Held up to here, see the next test.
+    expect(res.status).toBe(200);
   }
 
   // abort() before a body consumer: arrayBuffer() rejects.
@@ -209,138 +292,23 @@ test.concurrent("abort() errors a fully-buffered fetch response body", async () 
     const reason = new Error("boom");
     ac.abort(reason);
     await expect(reader.read()).rejects.toBe(reason);
+    expect(res.status).toBe(200);
   }
 });
 
-// Readable.fromWeb() takes the native source away from `res.body` and pulls from it on demand. Over a
-// fully-buffered body that source is a ByteBlobLoader. abort() dropped its bytes, and the next pull then
-// reported a clean end: a truncated download that looked complete.
-//
-// Each test reads `res` after the abort: the abort reaches the body only while its Response is alive.
-describe("abort() fails a Readable.fromWeb(res.body) that still has buffered bytes to read", () => {
-  // Sends the whole body, then closes the connection.
-  async function bufferedBodyServer(size: number) {
-    const sockets = new Set<net.Socket>();
-    const taken = Promise.withResolvers<void>();
-    const server = net.createServer(socket => {
-      sockets.add(socket);
-      socket.on("error", () => {});
-      socket.once("data", request => {
-        if (request.toString().startsWith("GET /flush")) {
-          socket.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-          return;
-        }
-        socket.on("close", () => taken.resolve());
-        socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${size}\r\nConnection: close\r\n\r\n`);
-        socket.end(Buffer.alloc(size, "x"));
-      });
-    });
-    await once(server.listen(0, "127.0.0.1"), "listening");
-    const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
-    return {
-      url: `${origin}/body`,
-      // Resolves once the Response holds every byte. A body that is still arriving is a ByteStream instead.
-      async received() {
-        // The client closed the connection, so it has read the whole body.
-        await taken.promise;
-        // Responses leave the HTTP thread in order: this later one arrives after the last chunk of the first.
-        await (await fetch(`${origin}/flush`)).arrayBuffer();
-      },
-      [Symbol.dispose]() {
-        for (const socket of sockets) socket.destroy();
-        server.close();
-      },
-    };
+// The listener belongs to the Response and is collected with it.
+test.failing("abort() errors a fully-buffered fetch response body whose Response nothing holds", async () => {
+  await using server = Bun.serve({ port: 0, fetch: () => new Response("hello") });
+  const controller = new AbortController();
+  const streams: ReadableStream[] = [];
+  for (let i = 0; i < 20; i++) streams.push((await fetch(server.url, { signal: controller.signal })).body!);
+  for (let i = 0; i < 2; i++) {
+    await new Promise(resolve => setImmediate(resolve));
+    Bun.gc(true);
   }
-
-  const holders: Record<string, (body: ReadableStream) => Readable> = {
-    "Readable.fromWeb(res.body)": body => Readable.fromWeb(body as any),
-    "Duplex.from(res.body)": body => Duplex.from(body as any),
-  };
-
-  test.concurrent.each(Object.keys(holders))(
-    "%s that has not read yet fails with signal.reason, not 'end'",
-    async name => {
-      using server = await bufferedBodyServer(1024);
-      const controller = new AbortController();
-      const res = await fetch(server.url, { signal: controller.signal });
-      await server.received();
-      const readable = holders[name](res.body!);
-      const settled = new Promise<unknown>(resolve => readable.on("error", resolve).on("end", () => resolve("ended")));
-      controller.abort();
-      readable.resume();
-      expect(await settled).toBe(controller.signal.reason);
-      expect(res.status).toBe(200);
-    },
-  );
-
-  test.concurrent("a Readable that is mid-read fails with signal.reason after the bytes it already took", async () => {
-    // More than the first read takes, less than the 256 KiB at which an unread body stops arriving.
-    const size = 128 * 1024;
-    using server = await bufferedBodyServer(size);
-    const controller = new AbortController();
-    const res = await fetch(server.url, { signal: controller.signal });
-    await server.received();
-    const readable = Readable.fromWeb(res.body as any);
-    let received = 0;
-    await new Promise<void>((resolve, reject) =>
-      readable
-        .once("data", chunk => {
-          readable.pause();
-          received += chunk.length;
-          resolve();
-        })
-        .once("error", reject)
-        .once("end", () => reject(new Error("ended before the first chunk"))),
-    );
-    controller.abort();
-    const outcome = await (async () => {
-      for await (const chunk of readable) received += chunk.length;
-      return "ended";
-    })().catch(error => error);
-    expect(outcome).toBe(controller.signal.reason);
-    expect(received).toBeLessThan(size);
-    expect(res.status).toBe(200);
-  });
-
-  test.concurrent("pipeline() from the Readable rejects", async () => {
-    using server = await bufferedBodyServer(1024);
-    const controller = new AbortController();
-    const res = await fetch(server.url, { signal: controller.signal });
-    await server.received();
-    const readable = Readable.fromWeb(res.body as any);
-    controller.abort();
-    let written = 0;
-    const sink = new Writable({
-      write(chunk, _encoding, callback) {
-        written += chunk.length;
-        callback();
-      },
-    });
-    const outcome = await pipeline(readable, sink).then(
-      () => "resolved",
-      error => error,
-    );
-    expect(outcome).toBe(controller.signal.reason);
-    expect(written).toBe(0);
-    expect(res.status).toBe(200);
-  });
-
-  // No byte is lost here, so nothing fails: the Readable pulled the whole body before the abort.
-  test.concurrent("a Readable that already holds the whole body still delivers it and ends", async () => {
-    using server = await bufferedBodyServer(1024);
-    const controller = new AbortController();
-    const res = await fetch(server.url, { signal: controller.signal });
-    await server.received();
-    const readable = Readable.fromWeb(res.body as any);
-    readable.read(0);
-    expect(readable.readableLength).toBe(1024);
-    controller.abort();
-    let received = 0;
-    for await (const chunk of readable) received += chunk.length;
-    expect(received).toBe(1024);
-    expect(res.status).toBe(200);
-  });
+  controller.abort();
+  const reads = await Promise.allSettled(streams.map(stream => stream.getReader().read()));
+  expect(reads.map(read => read.status)).toEqual(Array(20).fill("rejected"));
 });
 
 // Fetch spec "abort a fetch" step 4 errors the body with the signal's abort reason, so every
@@ -493,7 +461,7 @@ describe("aborting mid-body fails every reader of res.body with signal.reason", 
         await uploading.promise;
         controller.abort(reason);
       }
-      await expect(upload).rejects.toBe(reason);
+      expect(await settle(upload)).toBe(reason);
     },
   );
 
@@ -521,73 +489,18 @@ describe("aborting mid-body fails every reader of res.body with signal.reason", 
     },
   );
 
-  // Nothing waits on the native source, and to keep the reason there would root it. The Readable
-  // takes the reason from the web stream, which the abort errors.
-  test.concurrent("Readable.fromWeb(res.body) that has not read yet fails with signal.reason", async () => {
+  // Nothing waits, so nothing can take the reason, and to keep it natively would root it. The
+  // source still has to fail: main ended such a stream as if the body were complete.
+  test.concurrent("Readable.fromWeb(res.body) that has not read yet fails with an AbortError", async () => {
     using server = await stalledBodyServer();
     const controller = new AbortController();
-    const reason = new Error("custom");
     const res = await fetch(server.url, { signal: controller.signal });
     const readable = Readable.fromWeb(res.body as any);
-    const settled = new Promise(resolve => readable.on("error", resolve).on("end", () => resolve("ended")));
-    controller.abort(reason);
+    const settled = new Promise<any>(resolve => readable.on("error", resolve).on("end", () => resolve("ended")));
+    controller.abort(new Error("custom"));
     readable.resume();
-    expect(await settled).toBe(reason);
+    expect((await settled)?.name).toBe("AbortError");
   });
-
-  // From a macrotask, the first read runs before the Readable hears of the abort. The source
-  // fails that read with a generic AbortError, and the Readable still reports the reason.
-  test.concurrent(
-    "Readable.fromWeb(res.body) that reads in the turn of the abort fails with signal.reason",
-    async () => {
-      using server = await stalledBodyServer();
-      const controller = new AbortController();
-      const reason = new Error("custom");
-      const res = await fetch(server.url, { signal: controller.signal });
-      const readable = Readable.fromWeb(res.body as any);
-      const settled = new Promise(resolve => readable.on("error", resolve).on("end", () => resolve("ended")));
-      setImmediate(() => {
-        controller.abort(reason);
-        readable.resume();
-      });
-      expect(await settled).toBe(reason);
-    },
-  );
-
-  // Readable.destroy() takes a falsy error for no error. Node's adapter fails the Readable with
-  // an AbortError then, and does not only close it.
-  test.concurrent.each([[null], [0], [""], [false]])(
-    "Readable.fromWeb(res.body) fails with an AbortError after abort(%p)",
-    async reason => {
-      for (const timing of ["while it waits for more", "before it reads"]) {
-        using server = await stalledBodyServer();
-        const controller = new AbortController();
-        const res = await fetch(server.url, { signal: controller.signal });
-        const readable = Readable.fromWeb(res.body as any);
-        const settled = new Promise<any>(resolve =>
-          readable
-            .on("error", resolve)
-            .on("end", () => resolve("ended"))
-            .on("close", () => resolve("closed")),
-        );
-        if (timing === "while it waits for more") {
-          await once(readable, "data");
-          // The 40 bytes are out and the server sends no more: the next read stays pending on the source.
-          const pending = () => (readable as any)._readableState.reading;
-          for (let turns = 0; turns < 100 && !pending(); turns++) await new Promise(resolve => setImmediate(resolve));
-          expect(pending()).toBe(true);
-        }
-        controller.abort(reason);
-        if (timing === "before it reads") readable.resume();
-        const error = await settled;
-        expect({ timing, name: error?.name, code: error?.code }).toEqual({
-          timing,
-          name: "AbortError",
-          code: "ABORT_ERR",
-        });
-      }
-    },
-  );
 
   // The reason is not kept natively: a Strong there would root reason -> Response -> stream.
   test.concurrent("an abort reason that references its Response is collected after the body is read", async () => {

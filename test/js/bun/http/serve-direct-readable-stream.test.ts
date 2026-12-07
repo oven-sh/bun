@@ -1,10 +1,11 @@
 import { sleep } from "bun";
-import { heapStats } from "bun:jsc";
+import { estimateShallowMemoryUsageOf, heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isWindows, tls } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import net from "node:net";
 import { Readable } from "node:stream";
+import nodeTls from "node:tls";
 import {
   expected as directExpected,
   observe as directObserve,
@@ -36,7 +37,51 @@ test("HTTPResponseSink displays correct message", async () => {
   expect(() => leakedCtrl.write("c")).toThrow(
     'This HTTPResponseSink has already been closed. A "direct" ReadableStream terminates its underlying socket once `async pull()` returns.',
   );
-  expect(() => leakedCtrl.write.call({}, "c")).toThrow("Expected HTTPResponseSink");
+  expect(() => leakedCtrl.write.call({}, "c")).toThrow("Expected this to be instanceof ReadableSinkController");
+});
+
+test("every native sink gives a direct stream the same controller class", async () => {
+  const controllers: any[] = [];
+  const stream = () =>
+    new ReadableStream({
+      type: "direct",
+      pull(controller) {
+        controllers.push(controller);
+        controller.write("a");
+        controller.close();
+      },
+    } as any);
+  using server = Bun.serve({ port: 0, fetch: () => new Response(stream()) });
+  expect(await (await fetch(server.url)).text()).toBe("a");
+  using echo = Bun.serve({ port: 0, fetch: async req => new Response(await req.text()) });
+  expect(await (await fetch(echo.url, { method: "POST", body: stream() })).text()).toBe("a");
+
+  const [response, request] = controllers;
+  expect(Object.prototype.toString.call(response)).toBe("[object ReadableSinkController]");
+  expect(Object.getPrototypeOf(request)).toBe(Object.getPrototypeOf(response));
+  expect([response.sinkId, request.sinkId]).toEqual([4, 7]);
+});
+
+test("estimateShallowMemoryUsageOf(controller) includes the sink until the controller detaches", async () => {
+  let attached = 0;
+  let detached = 0;
+  using server = Bun.serve({
+    port: 0,
+    fetch: () =>
+      new Response(
+        new ReadableStream({
+          type: "direct",
+          pull(controller) {
+            attached = estimateShallowMemoryUsageOf(controller);
+            controller.close();
+            detached = estimateShallowMemoryUsageOf(controller);
+          },
+        } as any),
+      ),
+  });
+  await (await fetch(server.url)).text();
+  expect(detached).toBeGreaterThan(0);
+  expect(attached).toBeGreaterThan(detached);
 });
 
 // Sentry BUN-2WJA / BUN-2WKB: JSReadable*Controller.end() ran the onClose
@@ -831,8 +876,12 @@ describe("a pull() that outlives its own end() does not hold the request", () =>
   // tick make a single tryEnd() of the whole body. The client is not reading,
   // so most of it stays unsent and end() parks on the drain. The request then
   // waits for that drain, and only for it.
+  //
+  // If pull() is still pending after the handler's microtasks, the server has
+  // sent the head by then, so the body is one chunk, or raw bytes in HTTP/1.0.
   describe("end() parked on transport backpressure", () => {
     const payload = Buffer.alloc(32 * 1024 * 1024, "x");
+    const chunkFraming = `${payload.length.toString(16)}\r\n`.length + "\r\n0\r\n\r\n".length;
 
     // Windows takes the first write of a response whole, whatever its size
     // (250 MB to a client that is not reading), so one tryEnd() never parks.
@@ -862,9 +911,11 @@ describe("a pull() that outlives its own end() does not hold the request", () =>
       });
 
       const socket = net.connect(server.port!, "127.0.0.1");
-      const received = Promise.withResolvers<number>();
+      const received = Promise.withResolvers<{ chunked: boolean; bodyBytes: number }>();
       let head = "";
+      let chunked = false;
       let bodyBytes = -1;
+      let tail = "";
       socket.on("error", received.reject);
       socket.on("close", () => received.reject(new Error("closed before the whole body arrived")));
       socket.on("data", chunk => {
@@ -872,11 +923,14 @@ describe("a pull() that outlives its own end() does not hold the request", () =>
           head += chunk.toString("latin1");
           const headEnd = head.indexOf("\r\n\r\n");
           if (headEnd < 0) return;
+          chunked = /^transfer-encoding: chunked$/im.test(head.slice(0, headEnd));
           bodyBytes = Buffer.byteLength(head, "latin1") - (headEnd + 4);
+          tail = head.slice(headEnd + 4).slice(-5);
         } else {
           bodyBytes += chunk.length;
+          tail = (tail + (chunk as Buffer).subarray(-5).toString("latin1")).slice(-5);
         }
-        if (bodyBytes >= payload.length) received.resolve(bodyBytes);
+        if (chunked ? tail === "0\r\n\r\n" : bodyBytes >= payload.length) received.resolve({ chunked, bodyBytes });
       });
       socket.on("connect", () => {
         socket.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -887,18 +941,70 @@ describe("a pull() that outlives its own end() does not hold the request", () =>
         const parked = await ended.promise;
         const pendingWhileParked = server.pendingRequests;
         socket.resume();
-        const length = await received.promise;
+        const body = await received.promise;
         // The drain that completed the response and the release of its request share one event loop turn; the client sees the last bytes in a later one.
-        expect({ parked, pendingWhileParked, length, pendingRequests: server.pendingRequests }).toEqual({
+        expect({ parked, pendingWhileParked, ...body, pendingRequests: server.pendingRequests }).toEqual({
           parked: true,
           pendingWhileParked: 1,
-          length: payload.length,
+          chunked: fromLaterTask,
+          bodyBytes: payload.length + (fromLaterTask ? chunkFraming : 0),
           pendingRequests: 0,
         });
       } finally {
         socket.destroy();
       }
       await server.stop();
+    });
+
+    test.skipIf(isWindows).each([
+      ["1.1", false],
+      ["1.1", true],
+      ["1.0", false],
+      ["1.0", true],
+    ] as const)("delivers every byte to a client that ends its side (HTTP/%s, tls: %p)", async (version, secure) => {
+      const body = Buffer.alloc(16 * 1024 * 1024, "0123456789abcdefg");
+      const ended = Promise.withResolvers<boolean>();
+      await using server = Bun.serve({
+        port: 0,
+        idleTimeout: 0,
+        tls: secure ? tls : undefined,
+        fetch: () =>
+          new Response(
+            new ReadableStream(
+              {
+                type: "direct",
+                async pull(c: any) {
+                  c.write("first");
+                  await c.flush();
+                  await later();
+                  c.write(body);
+                  const end = c.end();
+                  ended.resolve(end instanceof Promise);
+                  await end;
+                },
+              } as any,
+              { highWaterMark: body.length + 1 },
+            ),
+          ),
+      });
+      const options = { port: server.port!, host: "127.0.0.1", allowHalfOpen: true };
+      const socket = secure ? nodeTls.connect({ ...options, ca: tls.cert }) : net.connect(options);
+      try {
+        socket.write(`GET / HTTP/${version}\r\nHost: localhost\r\n\r\n`);
+        const parked = await ended.promise;
+        socket.end();
+        const reply = Buffer.concat(await Array.fromAsync(socket));
+        const expected =
+          version === "1.1"
+            ? [Buffer.from(`5\r\nfirst\r\n${body.length.toString(16)}\r\n`), body, Buffer.from("\r\n0\r\n\r\n")]
+            : [Buffer.from("first"), body];
+        expect({
+          parked,
+          whole: reply.subarray(reply.indexOf("\r\n\r\n") + 4).equals(Buffer.concat(expected)),
+        }).toEqual({ parked: true, whole: true });
+      } finally {
+        socket.destroy();
+      }
     });
   });
 });
@@ -2290,11 +2396,11 @@ describe("direct stream edge cases over Bun.serve", () => {
           (async function* () {
             try {
               yield "first";
-              for (let i = 0; i < 50; i++) {
+              // No number of turns is enough for the server to see that the client is gone: only the abort ends this.
+              for (;;) {
                 await later();
                 yield "more";
               }
-              events.push("completed");
             } catch (e: any) {
               events.push("catch:" + (e?.message ?? e));
             } finally {
@@ -2406,4 +2512,45 @@ describe("direct stream edge cases over Bun.serve", () => {
     // Server still answers.
     expect(await (await fetch(server.url, { method: "POST", body: "again" })).text()).toBe("again");
   });
+});
+
+test("survives server.stop(true) called while a body chunk is converted to a string", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      let server;
+      const chunk = Object.assign(new String("x"), {
+        [Symbol.toPrimitive]() { server.stop(true); return "payload"; },
+      });
+      server = Bun.serve({
+        port: 0,
+        fetch: () => new Response(new ReadableStream({
+          async pull(controller) {
+            controller.enqueue("seed");
+            await new Promise(resolve => setImmediate(resolve));
+            controller.enqueue(chunk);
+            controller.close();
+          },
+        })),
+      });
+      try {
+        const res = await fetch(server.url);
+        console.log("status", res.status);
+        console.log("body", JSON.stringify(await res.text()));
+      } catch (e) {
+        console.log("read failed", e.code);
+      }
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  // The connection can reset before or after the client reads the headers.
+  expect(stdout).toMatch(/^(status 200\n)?read failed ECONNRESET\n$/);
+  if (exitCode !== 0) expect(stderr).toBe("");
+  expect(exitCode).toBe(0);
 });

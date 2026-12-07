@@ -14,7 +14,8 @@ pub(crate) fn update_package_json_and_install_catch_error(
     ctx: Context,
     subcommand: Subcommand,
 ) -> Result<(), Error> {
-    update_package_json_and_install(ctx, subcommand).or_else(InstallCommand::handle_error)
+    update_package_json_and_install(ctx, subcommand)
+        .or_else(|e| InstallCommand::handle_error(ctx.log, e))
 }
 
 fn update_package_json_and_install(ctx: Context, subcommand: Subcommand) -> Result<(), Error> {
@@ -29,14 +30,15 @@ fn update_package_json_and_install(ctx: Context, subcommand: Subcommand) -> Resu
     update_package_json_and_install_and_cli(ctx, subcommand, &cli).map_err(Into::into)
 }
 
-/// `--analyze`: bundles the source files, then installs what they import as if it were typed.
+/// For `--analyze`. Bundles the source files, then installs what they import as if it had been
+/// typed on the command line.
 pub(crate) fn analyze_dependencies_and_install(
     ctx: &mut ContextData,
     cli: &mut CommandLineArguments,
     verb: &'static [u8],
     install: &mut dyn FnMut(&mut ContextData, &CommandLineArguments) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    // Raw pointers: `BuildCommand::exec` holds the same `ContextData` across the callback.
+    // Raw pointers, because `BuildCommand::exec` holds the same `ContextData` across the callback.
     struct Analyzer<'a> {
         ctx: *mut ContextData,
         cli: *mut CommandLineArguments,
@@ -91,8 +93,11 @@ pub(crate) fn analyze_dependencies_and_install(
         install,
     };
 
-    let fetcher = DependenciesScanner::new(&mut analyzer, entry_points);
+    let mut fetcher = DependenciesScanner {
+        analyzer: &mut analyzer,
+        entry_points,
+    };
 
     // SAFETY: `ctx_ptr` comes from the `ctx` parameter, which is not used again.
-    BuildCommand::exec(unsafe { &mut *ctx_ptr }, Some(&fetcher))
+    BuildCommand::exec(unsafe { &mut *ctx_ptr }, Some(&mut fetcher))
 }

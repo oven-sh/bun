@@ -7,17 +7,19 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use bun_core::Tag as BunStringTag;
 use bun_http::{self as http, Headers};
 use bun_http_jsc::headers_jsc::from_fetch_headers;
+use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    self as jsc, CallFrame, JSGlobalObject, JSValue, JsCell, JsCellRefExt as _, JsClass as _,
-    JsError, JsRef, JsResult, URLJsc as _,
+    self as jsc, JSGlobalObject, JSValue, JsCell, JsCellRefExt as _, JsError, JsRef, JsResult,
+    URLJsc as _,
 };
+use bun_ptr::RefPtr;
 
-use crate::socket::ssl_config::{SSLConfig, SSLConfigFromJs as _};
-use crate::webcore::FetchHeaders;
-use crate::webcore::response::HeadersRef;
+use super::request_init::HeadersInit;
+use crate::generated_bindgen::ssl_config::TLSOptions;
+use crate::socket::ssl_config::ParsedTls;
 
-pub(crate) use crate::generated_classes::js_FetchSession as js;
+pub(crate) use crate::generated_bindgen::fetch_session::js_FetchSession as js;
 
 /// `proxy` as given to `fetch()` or to a session. Absent means "inherit".
 #[derive(Clone)]
@@ -34,18 +36,22 @@ pub(crate) enum ProxyOption {
 
 /// `tls` as given to `fetch()` or to a session.
 pub(crate) struct TlsOption {
-    pub(crate) ssl_config: Option<http::ssl_config::SharedPtr>,
+    pub(crate) given: Option<http::ssl_config::Builder>,
     pub(crate) reject_unauthorized: Option<bool>,
     pub(crate) check_server_identity: Option<JSValue>,
 }
 
-pub(crate) fn parse_tls(
+/// `given`, and the defaults of this moment for what it leaves out.
+pub(crate) fn resolve_tls(
     vm: &VirtualMachine,
-    global: &JSGlobalObject,
-    tls: JSValue,
-) -> JsResult<TlsOption> {
+    given: http::ssl_config::Builder,
+) -> http::ssl_config::SharedPtr {
+    http::ssl_config::global_registry::intern(vm.tls_config(given, false))
+}
+
+pub(crate) fn parse_tls(global: &JSGlobalObject, tls: JSValue) -> JsResult<TlsOption> {
     let mut parsed = TlsOption {
-        ssl_config: None,
+        given: None,
         reject_unauthorized: None,
         check_server_identity: None,
     };
@@ -67,9 +73,8 @@ pub(crate) fn parse_tls(
             ));
         }
     }
-    if let Some(config) = SSLConfig::from_js(vm, global, tls, false)? {
-        parsed.ssl_config = Some(http::ssl_config::global_registry::intern(config));
-    }
+    // `tls: {}` is a request without TLS options.
+    parsed.given = ParsedTls::given(global, &TLSOptions::from_js(global, tls)?, false)?;
     Ok(parsed)
 }
 
@@ -113,7 +118,7 @@ pub(crate) fn parse_proxy(global: &JSGlobalObject, proxy_arg: JSValue) -> JsResu
         return Ok(ProxyArg::Policy(ProxyOption::Direct));
     }
     // A URL instance has no `.url` own property; treat it as its href.
-    let is_url_instance = bun_jsc::DOMURL::cast_(proxy_arg, global.vm()).is_some();
+    let is_url_instance = bun_jsc::DOMURL::cast_(&proxy_arg, global.vm()).is_some();
     if is_url_instance || (proxy_arg.is_string() && proxy_arg.get_length(global)? > 0) {
         return Ok(ProxyArg::Policy(ProxyOption::Explicit {
             href: proxy_href(global, proxy_arg)?,
@@ -137,13 +142,10 @@ pub(crate) fn parse_proxy(global: &JSGlobalObject, proxy_arg: JSValue) -> JsResu
     let href = proxy_href(global, url_arg)?;
     let mut headers = None;
     if let Some(headers_value) = proxy_arg.get(global, "headers")? {
-        if !headers_value.is_undefined_or_null() {
-            if let Some(fetch_headers) = FetchHeaders::cast(headers_value) {
-                let fetch_headers = bun_ptr::BackRef::from(fetch_headers);
-                headers = Some(from_fetch_headers(Some(&*fetch_headers), None));
-            } else if let Some(fetch_headers) = HeadersRef::create_from_js(global, headers_value)? {
-                headers = Some(from_fetch_headers(Some(&fetch_headers), None));
-            }
+        if !headers_value.is_undefined_or_null()
+            && let Some(fetch_headers) = HeadersInit::from_js(global, &headers_value)?
+        {
+            headers = Some(from_fetch_headers(global, Some(fetch_headers.get()), None)?);
         }
     }
     let respect_no_proxy = proxy_arg
@@ -158,61 +160,54 @@ pub(crate) fn parse_proxy(global: &JSGlobalObject, proxy_arg: JSValue) -> JsResu
 
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
-#[bun_jsc::JsClass]
+#[derive(bun_ptr::CellRefCounted)]
 pub(crate) struct FetchSession {
     pool: http::PoolOptions,
     keep_alive: bool,
-    ssl_config: Option<http::ssl_config::SharedPtr>,
+    tls: Option<http::ssl_config::Builder>,
+    /// `tls` resolved at a `tls_defaults_version()`.
+    ssl_config: JsCell<Option<(u64, http::ssl_config::SharedPtr)>>,
     reject_unauthorized: Option<bool>,
     proxy: Option<ProxyOption>,
     unix: Box<[u8]>,
     /// Whether a request ever named this session, so its pool can hold sockets.
     used: Cell<bool>,
-    /// The wrapper. Strong while `in_flight` is not zero: a request parks its
+    /// The wrapper. Strong while a `SessionHold` exists: a request parks its
     /// socket in this session's pool, and collecting the session closes the pool.
-    this_value: JsCell<JsRef>,
-    /// Requests that hold a `SessionHold`.
-    in_flight: Cell<u32>,
+    pub(crate) this_value: JsCell<JsRef>,
+    /// The wrapper and each `SessionHold` hold a ref.
+    ref_count: Cell<u32>,
     /// Armed in the context whose script made the session: the connections its pool keeps
     /// alive are that context's, and close with it. (The session itself stays usable.)
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
 bun_jsc::impl_abort_handle_owner!(FetchSession, abort_handle, |this, _cause| {
-    // SAFETY: trait contract: `this` is live (the wrapper's `m_ctx`; `finalize` drops the handle).
-    unsafe { &*this }.close_idle_sockets()
+    // SAFETY: trait contract: `this` is live (dropping it drops the handle).
+    unsafe { &*this }.close()
 });
 
 /// One request's hold on its session, from the moment `fetch()` reads the
 /// `session` option: the option is a property of `init`, so nothing else keeps
 /// the wrapper alive while the rest of `init` is read. JS thread only.
-pub(crate) struct SessionHold(core::ptr::NonNull<FetchSession>);
+pub(crate) struct SessionHold(RefPtr<FetchSession>);
 
 impl SessionHold {
     pub(crate) fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<SessionHold> {
-        let Some(session) = FetchSession::from_js(value) else {
+        let Some(session) = js::ref_from_js(value) else {
             return Err(global.throw_invalid_arguments(format_args!(
                 "fetch: 'session' must be a Bun.FetchSession"
             )));
         };
-        // SAFETY: `from_js` returned the live `m_ctx` of the wrapper, which
-        // `value` keeps alive across this function.
-        let session = unsafe { &*session };
         session.used.set(true);
-        let held = session.in_flight.get();
-        session.in_flight.set(held + 1);
-        if held == 0 {
-            session.this_value.with_mut(|this| this.upgrade(global));
+        if session.is_only_hold() {
+            session.this_value.with_mut(|r| r.upgrade(global));
         }
-        Ok(SessionHold(core::ptr::NonNull::from(session)))
+        Ok(SessionHold(session))
     }
 
     fn session(&self) -> &FetchSession {
-        // SAFETY: this hold is part of `in_flight`, and the box is not freed
-        // while that is not zero: the wrapper is strongly held, and a
-        // `finalize` that runs anyway (VM teardown) leaves the box to the
-        // last hold.
-        unsafe { self.0.as_ref() }
+        &self.0
     }
 
     pub(crate) fn pool(&self) -> http::PoolOptions {
@@ -221,8 +216,18 @@ impl SessionHold {
     pub(crate) fn keep_alive(&self) -> bool {
         self.session().keep_alive
     }
-    pub(crate) fn ssl_config(&self) -> Option<http::ssl_config::SharedPtr> {
-        self.session().ssl_config.clone()
+    pub(crate) fn ssl_config(&self, vm: &VirtualMachine) -> Option<http::ssl_config::SharedPtr> {
+        let session = self.session();
+        let given = session.tls.as_ref()?;
+        let version = vm.tls_defaults_version();
+        if let Some((resolved_at, config)) = session.ssl_config.get()
+            && *resolved_at == version
+        {
+            return Some(config.clone());
+        }
+        let config = resolve_tls(vm, given.clone());
+        session.ssl_config.set(Some((version, config.clone())));
+        Some(config)
     }
     pub(crate) fn reject_unauthorized(&self) -> Option<bool> {
         self.session().reject_unauthorized
@@ -241,51 +246,65 @@ impl SessionHold {
 impl Drop for SessionHold {
     fn drop(&mut self) {
         let session = self.session();
-        let left = session.in_flight.get() - 1;
-        session.in_flight.set(left);
-        if left != 0 {
-            return;
-        }
-        if session.this_value.get().is_finalized() {
-            // SAFETY: `finalize` ran under this hold and left the box to it.
-            drop(unsafe { bun_core::heap::take(self.0.as_ptr()) });
-        } else {
-            session.this_value.with_mut(|this| this.downgrade());
+        if session.is_only_hold() {
+            session.this_value.with_mut(JsRef::downgrade);
         }
     }
 }
 
 impl FetchSession {
-    pub(crate) fn constructor(
-        global: &JSGlobalObject,
-        frame: &CallFrame,
-        this_value: JSValue,
-    ) -> JsResult<Box<FetchSession>> {
-        let vm = global.bun_vm();
-        let options = frame.argument(0);
+    /// True when one `SessionHold` and the wrapper hold the refs, or two holds after VM teardown finalized the wrapper.
+    fn is_only_hold(&self) -> bool {
+        self.ref_count.get() == 2
+    }
+
+    pub(crate) fn constructor<'a>(
+        cx: &mut JsScope<'a>,
+        structure: JsStructure<'a, Self>,
+        init: JsLocal<'a>,
+    ) -> JsResult<JsWrapper<'a, Self>> {
         let mut this = Box::new(FetchSession {
             pool: http::PoolOptions {
                 id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
-                idle_timeout_seconds: 0,
+                idle_timeout_ms: 0,
                 max_idle_sockets: 0,
             },
             keep_alive: true,
-            ssl_config: None,
+            tls: None,
+            ssl_config: JsCell::new(None),
             reject_unauthorized: None,
             proxy: None,
             unix: Box::default(),
             used: Cell::new(false),
-            this_value: JsCell::new(JsRef::init_weak(this_value)),
-            in_flight: Cell::new(0),
+            this_value: JsCell::new(JsRef::empty()),
+            ref_count: Cell::new(1),
             abort_handle: bun_jsc::AbortHandle::for_owner::<FetchSession>(),
         });
-        // SAFETY: a heap allocation at its final address; its `Drop` (in `finalize`, or when
+        // SAFETY: a heap allocation at its final address; its `Drop` (with the last ref, or when
         // this constructor fails) disarms the handle.
         unsafe {
-            bun_jsc::AbortHandle::arm_owner(&raw mut *this, vm.context_of_caller(frame));
+            bun_jsc::AbortHandle::arm_owner(&raw mut *this, cx.js_thread().context());
         }
+        let check_server_identity = Self::parse_options(&mut this, cx.global(), init.to_js())?;
+
+        let this_value = structure.create(&cx.heap, RefPtr::from(this));
+        this_value.set_js_ref_weak();
+        if let Some(callback) = check_server_identity {
+            js::check_server_identity_set_cached(this_value.to_js(), cx.global(), callback);
+        }
+        Ok(this_value)
+    }
+
+    /// Returns `tls.checkServerIdentity`, which the JS wrapper holds.
+    fn parse_options(
+        this: &mut Self,
+        global: &JSGlobalObject,
+        options: JSValue,
+    ) -> JsResult<Option<JSValue>> {
+        let vm = global.bun_vm();
+        let mut check_server_identity = None;
         if options.is_undefined_or_null() {
-            return Ok(this);
+            return Ok(None);
         }
         if !options.is_object() {
             return Err(global
@@ -294,12 +313,10 @@ impl FetchSession {
 
         if let Some(tls) = options.get(global, "tls")? {
             if tls.is_object() {
-                let parsed = parse_tls(vm, global, tls)?;
-                this.ssl_config = parsed.ssl_config;
+                let parsed = parse_tls(global, tls)?;
+                this.tls = parsed.given;
                 this.reject_unauthorized = parsed.reject_unauthorized;
-                if let Some(callback) = parsed.check_server_identity {
-                    js::check_server_identity_set_cached(this_value, global, callback);
-                }
+                check_server_identity = parsed.check_server_identity;
             } else if !tls.is_undefined_or_null() {
                 return Err(global.throw_invalid_arguments(format_args!(
                     "FetchSession: 'tls' must be an object"
@@ -335,9 +352,7 @@ impl FetchSession {
                 this.keep_alive = keep_alive.as_boolean();
             } else if keep_alive.is_object() {
                 if let Some(seconds) = positive_number(global, keep_alive, "idleTimeout")? {
-                    // The pool timer has the same wheel limits as the request idle timeout.
-                    this.pool.idle_timeout_seconds =
-                        http::normalize_idle_timeout_seconds(seconds.ceil() as u64);
+                    this.pool.idle_timeout_ms = (seconds.ceil() as u32).saturating_mul(1000);
                 }
                 if let Some(count) = keep_alive.get(global, "maxIdleSockets")? {
                     const FIELD_NAME: &[u8] = b"keepAlive.maxIdleSockets";
@@ -360,7 +375,6 @@ impl FetchSession {
                             min: 1,
                             max: i128::from(u16::MAX),
                             field_name: FIELD_NAME,
-                            always_allow_zero: false,
                         },
                     )?;
                 }
@@ -371,26 +385,27 @@ impl FetchSession {
             }
         }
 
-        Ok(this)
+        Ok(check_server_identity)
     }
 
     /// `fetch` bound to this session, so it can be handed to anything that
     /// takes a `fetch` function.
     pub(crate) fn get_fetch(
         &self,
-        this_value: JSValue,
-        global: &JSGlobalObject,
+        this_value: JsWrapper<'_, Self>,
+        cx: &mut JsScope<'_>,
     ) -> JsResult<JSValue> {
+        let global = cx.global();
         let target = jsc::JSFunction::create(
             global,
             "fetch",
-            super::__jsc_host_session_fetch,
+            crate::generated_bindgen::fetch::Bun__Fetch__sessionFetch,
             1,
             Default::default(),
         );
         target.bind(
             global,
-            this_value,
+            this_value.to_js(),
             &bun_core::String::static_("fetch"),
             1.0,
             &[],
@@ -399,30 +414,14 @@ impl FetchSession {
 
     /// Close this session's idle keep-alive connections. Requests in flight
     /// finish, and the session stays usable.
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn close(&self, _global: &JSGlobalObject, _frame: &CallFrame) -> JsResult<JSValue> {
-        self.close_idle_sockets();
-        Ok(JSValue::UNDEFINED)
-    }
-
-    fn close_idle_sockets(&self) {
+    pub(crate) fn close(&self) {
         if self.used.get() && http::http_thread::is_initialized() {
-            http::http_thread().schedule_pool_close(self.pool.id);
+            http::HTTPThread::schedule_pool_close(self.pool.id);
         }
     }
 
-    #[allow(
-        clippy::boxed_local,
-        reason = "reclaim point for the generated finalizer"
-    )]
-    pub(crate) fn finalize(self: Box<Self>) {
-        self.this_value.with_mut(|this| this.finalize());
-        self.close_idle_sockets();
-        // Only when the VM is torn down under requests in flight: their holds
-        // still point here, and the last one frees the box.
-        if self.in_flight.get() != 0 {
-            let _ = bun_core::heap::into_raw(self);
-        }
+    pub(crate) fn finalize(&self) {
+        self.close();
     }
 }
 

@@ -1,4 +1,5 @@
-//! A pack is hostile input: nothing reaches the cache before the whole pack is verified.
+//! A pack is untrusted input, so nothing is written to the cache until the whole pack has been
+//! verified.
 
 use core::fmt;
 
@@ -16,11 +17,13 @@ use crate::package_manager_real::package_manager_options::LogLevel;
 use crate::repository::is_safe_resolved_tag;
 use crate::resolution::Tag as ResolutionTag;
 
-/// Then records, little endian: u8 kind | u32 path_len | path | u32 mode | u64 size | size bytes.
+/// Followed by records, little endian: u8 kind | u32 path_len | path | u32 mode | u64 size | size
+/// bytes.
 const MAGIC: &[u8; 16] = b"BUNCACHEPACK\0v1\n";
 
 const KIND_END: u8 = 0;
-/// path = cache folder name, ascending; bytes = its records: (2 | 3 | 4)*, then one 5.
+/// The path is the cache folder's name, in ascending order. The bytes are the package's records:
+/// any number of kinds 2, 3 and 4, then one kind 5.
 const KIND_PACKAGE: u8 = 1;
 const KIND_FILE: u8 = 2;
 const KIND_SYMLINK: u8 = 3;
@@ -29,7 +32,8 @@ const KIND_DIRECTORY: u8 = 4;
 /// bytes = u64 wyhash of the folder name, then of the package's bytes up to here.
 const KIND_CHECKSUM: u8 = 5;
 
-/// Longest record path or symlink target; with its NUL it fits a `PathBuffer`.
+/// The longest allowed record path or symlink target. With its NUL terminator, it fits in a
+/// `PathBuffer`.
 const MAX_PACK_PATH_LEN: usize = if bun_core::MAX_PATH_BYTES < 4096 {
     bun_core::MAX_PATH_BYTES - 1
 } else {
@@ -51,14 +55,15 @@ pub struct UnpackSummary {
     pub packages: u32,
     pub created: u32,
     pub already_cached: u32,
-    /// Something is at the entry's name that the installer would not accept; left as it is.
+    /// Entries where something that the installer wouldn't accept already exists under that name.
+    /// They're left alone.
     pub incomplete: u32,
     pub bytes: u64,
 }
 
 pub enum Error {
     Sys(sys::Error),
-    /// Not something `pack` wrote: damaged, cut short, or made to do harm.
+    /// The file isn't something that `pack` wrote: it's damaged, truncated or malicious.
     Pack {
         reason: &'static str,
         record: u64,
@@ -103,30 +108,14 @@ impl fmt::Display for Error {
 
 /// Win32 drops trailing dots and spaces, and takes `NUL.txt` for a device and `a:b` for a stream.
 fn is_safe_windows_component(component: &[u8]) -> bool {
-    if strings::contains_any(component, b":<>\"|?*")
+    !(strings::contains_any(component, b":<>\"|?*")
         || dependency::contains_control_character(component)
         || matches!(component[component.len() - 1], b'.' | b' ')
-    {
-        return false;
-    }
-    let stem_len = strings::index_of_char_usize(component, b'.').unwrap_or(component.len());
-    let stem = strings::trim_right(&component[..stem_len], b" ");
-    let is = |name: &[u8]| strings::eql_case_insensitive_ascii_check_length(stem, name);
-    if is(b"CON") || is(b"PRN") || is(b"AUX") || is(b"NUL") || is(b"CONIN$") || is(b"CONOUT$") {
-        return false;
-    }
-    // COM0-COM9, LPT0-LPT9 and their superscript forms (U+00B9, U+00B2, U+00B3)
-    let is_port = strings::has_prefix_case_insensitive(stem, b"COM")
-        || strings::has_prefix_case_insensitive(stem, b"LPT");
-    !(is_port
-        && match &stem[3..] {
-            [digit] => digit.is_ascii_digit(),
-            [0xC2, superscript] => matches!(superscript, 0xB9 | 0xB2 | 0xB3),
-            _ => false,
-        })
+        || bun_paths::portable::names_windows_device(component))
 }
 
-/// The one check on every path in a pack: joined to a directory, it names something below it.
+/// The check that every path in a pack goes through: joined to a directory, the path has to stay
+/// below that directory.
 fn is_safe_relative_path(path: &[u8]) -> bool {
     !path.is_empty()
         && !strings::contains_any(path, b"\\\0")
@@ -174,7 +163,8 @@ fn is_npm_entry_version(mut s: &[u8]) -> bool {
     }
 }
 
-/// `[@scope/]name`. No second `@`: the scope must not be a `@T@…`, `@G@…` or `@GH@…` entry.
+/// Matches `[@scope/]name`. A second `@` isn't allowed, so that the scope can't be a `@T@…`, `@G@…`
+/// or `@GH@…` entry.
 fn is_npm_entry_package_name(name: &[u8]) -> bool {
     dependency::is_safe_lockfile_package_name(name)
         && name[0] != b'.'
@@ -215,9 +205,10 @@ struct LockfileEntry {
     expected: bool,
 }
 
-/// Unpatched names: both linkers look those up first and make the `_patch_hash=` copy from them.
+/// Returns the unpatched names, because both linkers look those up first and create the
+/// `_patch_hash=` copy from them.
 fn lockfile_entries(pm: &mut PackageManager) -> Vec<LockfileEntry> {
-    // A bundled dependency comes inside its parent's entry and has none of its own.
+    // A bundled dependency ships inside its parent's entry and doesn't have its own.
     let anywhere = reachable::Options {
         bundled: false,
         ..reachable::Options::all(0)
@@ -247,7 +238,7 @@ fn lockfile_entries(pm: &mut PackageManager) -> Vec<LockfileEntry> {
             continue;
         }
         let integrity = pm.lockfile.packages.items_meta()[i].integrity;
-        // Has no entry name until an install records what it extracted.
+        // It has no entry name until an install records what it extracted.
         if resolution.tag.is_tarball() && !integrity.tag.is_supported() {
             continue;
         }
@@ -265,7 +256,7 @@ fn lockfile_entries(pm: &mut PackageManager) -> Vec<LockfileEntry> {
         )
         .cache_dir_subpath;
         entries.push(LockfileEntry {
-            name: ZBox::from_bytes(subpath.as_bytes()),
+            name: subpath.to_zbox(),
             tag: resolution.tag,
             expected: expected.is_set(i),
         });
@@ -283,15 +274,15 @@ fn lockfile_entries(pm: &mut PackageManager) -> Vec<LockfileEntry> {
 fn tmpname(prefix: &[u8]) -> ZBox {
     let mut buf = bun_paths::path_buffer_pool::get();
     let name = FileSystem::tmpname(prefix, &mut buf[..], bun_core::fast_random());
-    ZBox::from_bytes(name.expect("unreachable").as_bytes())
+    name.expect("unreachable").to_zbox()
 }
 
-/// Written next to the destination and renamed over it; removed unless that happened.
+/// Written next to the destination and then renamed over it. Removed on drop if the rename didn't
+/// happen.
 struct TempOutput {
+    tmp: sys::Tmpfile<ZBox>,
+    /// After `tmp`, which is in it.
     dir: Dir,
-    name: ZBox,
-    file: Option<File>,
-    committed: bool,
 }
 
 impl TempOutput {
@@ -300,37 +291,19 @@ impl TempOutput {
             bun_paths::dirname(destination).unwrap_or(b"."),
             Default::default(),
         )?;
-        let name = tmpname(b"pack");
-        let file = sys::openat(
+        let tmp = sys::Tmpfile::open(
             dir.fd(),
-            &name,
+            tmpname(b"pack"),
             O::WRONLY | O::CREAT | O::EXCL | O::CLOEXEC,
             0o644,
         )?;
-        Ok(Self {
-            dir,
-            name,
-            file: Some(File::from_fd(file)),
-            committed: false,
-        })
+        Ok(Self { tmp, dir })
     }
 
-    fn commit(mut self, destination: &[u8]) -> sys::Maybe<()> {
-        // Windows: closed before it is renamed.
-        self.file = None;
+    fn commit(self, destination: &[u8]) -> sys::Maybe<()> {
         let basename = ZBox::from_bytes(bun_paths::basename(destination));
-        sys::renameat(self.dir.fd(), &self.name, self.dir.fd(), &basename)?;
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for TempOutput {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.file = None;
-            let _ = sys::unlinkat(self.dir.fd(), &self.name);
-        }
+        // Windows requires the file to be closed before it's renamed.
+        self.tmp.close().rename_to(&self.dir, &basename)
     }
 }
 
@@ -339,7 +312,8 @@ struct Writer<'a> {
     file: Option<&'a File>,
     buf: Box<[u8]>,
     len: usize,
-    /// Bytes already in `file`. Writes name their offset: `patch_u64` must not move a position.
+    /// The number of bytes already written to `file`. Writes pass an explicit offset, so that
+    /// `patch_u64` doesn't move the file position.
     flushed: u64,
     hasher: Wyhash,
 }
@@ -390,7 +364,7 @@ impl<'a> Writer<'a> {
         self.write(&size.to_le_bytes())
     }
 
-    /// `false`: `file` ended before `size` bytes.
+    /// Returns false if `file` ended before `size` bytes were read.
     fn copy_from(&mut self, file: &File, mut size: u64) -> sys::Maybe<bool> {
         while size > 0 {
             if self.len == self.buf.len() {
@@ -445,24 +419,16 @@ fn pack_entry(
 
     let mut walker = bun_core::handle_oom(walker_skippable::walk(dir.fd(), &[], &[]));
     walker.resolve_unknown_entry_types = true;
-    #[cfg(windows)]
-    let mut rel_buf = bun_paths::path_buffer_pool::get();
     #[cfg(unix)]
     let mut target_buf = bun_paths::path_buffer_pool::get();
-    #[cfg(unix)]
-    let mut join_buf = None;
 
     while let Some(entry) = walker.next()? {
         #[cfg(not(windows))]
         let rel: &[u8] = entry.path.as_bytes();
         #[cfg(windows)]
-        let rel: &[u8] = {
-            let len = bun_paths::strings::from_wpath(&mut rel_buf[..], entry.path.as_slice()).len();
-            bun_paths::resolve_path::platform_to_posix_in_place::<u8>(&mut rel_buf[..len]);
-            &rel_buf[..len]
-        };
+        let rel: &[u8] = &bun_paths::Path::from(entry.path.as_slice()).into_portable();
         if rel.len() > MAX_PACK_PATH_LEN || !is_safe_relative_path(rel) {
-            return Err(refuse("cache entry has a path that cannot be packed", rel));
+            return Err(refuse("cache entry path cannot be packed", rel));
         }
         match entry.kind {
             sys::EntryKind::Directory => w.header(KIND_DIRECTORY, rel, 0o755, 0)?,
@@ -477,7 +443,7 @@ fn pack_entry(
                 let size = u64::try_from(stat.st_size).unwrap_or(0);
                 w.header(KIND_FILE, rel, stat.st_mode as u32 & 0o777, size)?;
                 if !w.copy_from(&file, size)? {
-                    return Err(refuse("file changed while it was being packed", rel));
+                    return Err(refuse("file changed while packing", rel));
                 }
                 summary.files += 1;
                 summary.bytes += size;
@@ -486,12 +452,11 @@ fn pack_entry(
                 #[cfg(unix)]
                 {
                     let len = sys::readlinkat(entry.dir, entry.basename, &mut target_buf[..])?;
-                    let target = ZStr::from_buf(&target_buf[..], len);
-                    if len > MAX_PACK_PATH_LEN
-                        || !bun_libarchive::is_symlink_target_safe(rel, target, &mut join_buf)
+                    let target = ZStr::nul_terminate(&mut target_buf, len);
+                    if len > MAX_PACK_PATH_LEN || !bun_archive::is_symlink_target_safe(rel, target)
                     {
                         return Err(refuse(
-                            "cache entry has a symlink that may lead out of it",
+                            "cache entry has symlink that may point outside it",
                             rel,
                         ));
                     }
@@ -517,7 +482,7 @@ fn pack_entry(
 /// Write every cache entry the loaded lockfile needs, and the cache has, to `destination`.
 pub fn pack(pm: &mut PackageManager, destination: &[u8]) -> Result<PackSummary, Error> {
     let entries = lockfile_entries(pm);
-    let cache_dir = pm.get_cache_directory();
+    let cache_dir = pm.get_cache_directory().handle.fd();
     let output = if pm.options.dry_run {
         None
     } else {
@@ -525,12 +490,12 @@ pub fn pack(pm: &mut PackageManager, destination: &[u8]) -> Result<PackSummary, 
     };
     let mut summary = PackSummary::default();
     {
-        let mut w = Writer::new(output.as_ref().and_then(|output| output.file.as_ref()));
+        let mut w = Writer::new(output.as_ref().map(|output| &*output.tmp.file));
         w.write(MAGIC)?;
         for entry in &entries {
             if entry_tag(entry.name.as_bytes()).is_none() {
                 return Err(Error::Entry {
-                    reason: "cache entry has a name that cannot be packed",
+                    reason: "cache entry name cannot be packed",
                     path: entry.name.as_bytes().into(),
                 });
             }
@@ -599,12 +564,12 @@ impl Reader {
         }
     }
 
-    /// The next unread bytes, at most `max` of them: hashed and consumed.
+    /// Returns the next unread bytes, at most `max` of them. They're hashed and consumed.
     fn next_chunk(&mut self, max: u64) -> Result<&[u8], Error> {
         if self.start == self.end {
             let n = sys::pread(self.file.handle(), &mut self.buf, self.pos as i64)?;
             if n == 0 {
-                return Err(self.refuse("the pack is cut short", b""));
+                return Err(self.refuse("truncated pack file", b""));
             }
             self.start = 0;
             self.end = n;
@@ -647,15 +612,17 @@ impl Reader {
         self.pos += size;
     }
 
-    /// `out` becomes `len` bytes and a NUL.
-    fn read_z(&mut self, out: &mut Vec<u8>, len: usize) -> Result<(), Error> {
-        out.clear();
-        out.resize(len + 1, 0);
-        self.read_exact(&mut out[..len])
+    /// Reads `len` bytes into `buf`.
+    fn read_z<'a>(&mut self, buf: &'a mut Vec<u8>, len: usize) -> Result<&'a ZStr, Error> {
+        buf.clear();
+        buf.resize(len + 1, 0);
+        let buf = buf.as_mut_slice();
+        self.read_exact(&mut buf[..len])?;
+        Ok(ZStr::nul_terminate(buf, len))
     }
 
-    /// Leaves the record's path in `path`, NUL-terminated.
-    fn header(&mut self, path: &mut Vec<u8>) -> Result<Header, Error> {
+    /// Reads the record's path into `buf`.
+    fn header<'a>(&mut self, buf: &'a mut Vec<u8>) -> Result<(Header, &'a ZStr), Error> {
         self.record += 1;
         let mut head = [0u8; 5];
         self.read_exact(&mut head)?;
@@ -664,58 +631,22 @@ impl Reader {
         if path_len > MAX_PACK_PATH_LEN {
             return Err(self.refuse("path is too long", b""));
         }
-        self.read_z(path, path_len)?;
+        let path = self.read_z(buf, path_len)?;
         let mut mode = [0u8; 4];
         self.read_exact(&mut mode)?;
         let mut size = [0u8; 8];
         self.read_exact(&mut size)?;
         let size = u64::from_le_bytes(size);
         if size > self.len.saturating_sub(self.pos) {
-            return Err(self.refuse("the pack is cut short", &path[..path_len]));
+            return Err(self.refuse("truncated pack file", path));
         }
-        Ok(Header {
-            kind,
-            mode: u32::from_le_bytes(mode),
-            size,
-        })
-    }
-}
-
-/// Our own directory in the temporary one; the `n`th new package is staged as `<name>/<n>`.
-struct Staging {
-    parent: Fd,
-    name: ZBox,
-    dir: Option<Dir>,
-}
-
-impl Staging {
-    fn create(parent: Fd) -> sys::Maybe<Self> {
-        let name = tmpname(b"unpack");
-        sys::mkdirat(parent, &name, 0o700)?;
-        let mut staging = Self {
-            parent,
-            name,
-            dir: None,
-        };
-        staging.dir = Some(Dir::borrow(&parent).open_at(staging.name.as_bytes())?);
-        Ok(staging)
-    }
-
-    fn fd(&self) -> Fd {
-        self.dir.as_ref().map_or(Fd::INVALID, Dir::fd)
-    }
-}
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        // Windows: closed before it is removed.
-        self.dir = None;
-        let _ = Dir::borrow(&self.parent).delete_tree(self.name.as_bytes());
+        let mode = u32::from_le_bytes(mode);
+        Ok((Header { kind, mode, size }, path))
     }
 }
 
 fn staged_name(buf: &mut [u8; 21], n: usize) -> &ZStr {
-    ZStr::from_cstr(bun_fmt::itoa_z(buf, n as u64))
+    bun_fmt::itoa_z(buf, n as u64)
 }
 
 /// Read the `size` bytes of package `name` into the new directory `staging`/`staged`.
@@ -736,17 +667,14 @@ fn unpack_package(
 
     let mut path: Vec<u8> = Vec::new();
     let mut target: Vec<u8> = Vec::new();
-    // Made last: while files are written, no path can lead through a link.
+    // Symlinks are created last, so that no path can go through one while files are being written.
     #[cfg(unix)]
-    let mut links: Vec<bun_libarchive::DeferredSymlink> = Vec::new();
-    #[cfg(unix)]
-    let mut join_buf = None;
+    let mut links: Vec<bun_archive::DeferredSymlink> = Vec::new();
 
     loop {
-        let header = r.header(&mut path)?;
-        let rel = ZStr::from_slice_with_nul(&path);
+        let (header, rel) = r.header(&mut path)?;
         if r.pos > end || header.size > end - r.pos {
-            return Err(r.refuse("record runs past the end of its package", rel.as_bytes()));
+            return Err(r.refuse("record runs past end of package", rel.as_bytes()));
         }
         if header.kind == KIND_CHECKSUM {
             let computed = r.hasher.final_();
@@ -788,40 +716,38 @@ fn unpack_package(
                 if header.size > MAX_PACK_PATH_LEN as u64 {
                     return Err(r.refuse("symlink target is too long", rel.as_bytes()));
                 }
-                r.read_z(&mut target, header.size as usize)?;
+                let target = r.read_z(&mut target, header.size as usize)?;
                 #[cfg(unix)]
                 {
-                    let target = ZStr::from_slice_with_nul(&target);
                     if strings::contains_char(target.as_bytes(), 0)
-                        || !bun_libarchive::is_symlink_target_safe(
-                            rel.as_bytes(),
-                            target,
-                            &mut join_buf,
-                        )
+                        || !bun_archive::is_symlink_target_safe(rel.as_bytes(), target)
                     {
                         return Err(r.refuse("unsafe symlink target", rel.as_bytes()));
                     }
-                    links.push(bun_libarchive::DeferredSymlink::new(
+                    links.push(bun_archive::DeferredSymlink::new(
                         rel.as_bytes(),
                         target.as_bytes(),
                     ));
                 }
                 // Tarball extraction makes none here either, so no pack made here has one.
                 #[cfg(not(unix))]
-                return Err(r.refuse(
-                    "symlinks cannot be unpacked on this platform",
-                    rel.as_bytes(),
-                ));
+                {
+                    let _ = target;
+                    return Err(r.refuse(
+                        "symlinks cannot be unpacked on this platform",
+                        rel.as_bytes(),
+                    ));
+                }
             }
             _ => return Err(r.refuse("unknown kind of record", rel.as_bytes())),
         }
     }
 
     #[cfg(unix)]
-    if bun_libarchive::create_deferred_symlinks(dir.fd(), &links, false) as usize != links.len() {
+    if bun_archive::create_deferred_symlinks(dir.fd(), &links, false) as usize != links.len() {
         return Err(r.refuse("symlink collides with another entry", name.as_bytes()));
     }
-    // Windows: closed before it is renamed.
+    // Windows requires the directory to be closed before it's renamed.
     drop(dir);
     if !directories::is_package_in_cache_at(staging, staged, tag) {
         return Err(r.refuse("package is incomplete", name.as_bytes()));
@@ -829,11 +755,12 @@ fn unpack_package(
     Ok(())
 }
 
-/// `false`: something is at `to` already, and stays.
+/// Returns false if something already exists at `to`. It's left alone.
 #[cfg(not(windows))]
 fn rename_no_replace(from_dir: Fd, from: &ZStr, to_dir: Fd, to: &ZStr) -> sys::Maybe<bool> {
     let result = match sys::renameat2(from_dir, from, to_dir, to, sys::RenameMode::NoReplace) {
-        // No such flag here; rename(2) itself never replaces a directory that has anything in it.
+        // This platform doesn't have the flag, but rename(2) itself never replaces a directory that
+        // isn't empty.
         Err(err)
             if err.get_errno() == E::ENOSYS
                 || err.get_errno() == E::EINVAL
@@ -851,15 +778,14 @@ fn rename_no_replace(from_dir: Fd, from: &ZStr, to_dir: Fd, to: &ZStr) -> sys::M
     }
 }
 
-/// `false`: something is at `to` already, and stays.
+/// Returns false if something already exists at `to`. It's left alone.
 #[cfg(windows)]
 fn rename_no_replace(from_dir: Fd, from: &ZStr, to_dir: Fd, to: &ZStr) -> sys::Maybe<bool> {
-    let mut to_buf = bun_paths::w_path_buffer_pool::get();
-    let to_w = bun_paths::strings::to_wpath_normalized(&mut to_buf, to.as_bytes());
-    // A scanner or indexer may hold the new files open; see `cache_publish::RenameRetry`.
+    let to_w: &[u16] = &sys::nt_path(to, sys::Tag::rename)?;
+    // A virus scanner or indexer may have the new files open. See `cache_publish::RenameRetry`.
     let mut retries: u32 = 0;
     loop {
-        let dir = sys::open_dir_at_windows_a(
+        let dir = sys::Dir::from_fd(sys::open_dir_at_windows_a(
             from_dir,
             from.as_bytes(),
             sys::WindowsOpenDirOptions {
@@ -867,9 +793,9 @@ fn rename_no_replace(from_dir: Fd, from: &ZStr, to_dir: Fd, to: &ZStr) -> sys::M
                 iterable: false,
                 ..Default::default()
             },
-        )?;
-        let result = sys::windows::move_opened_file_at(dir, to_dir, to_w, false);
-        let _ = sys::close(dir);
+        )?);
+        let result = sys::windows::move_opened_file_at(dir.fd(), to_dir, to_w, false);
+        drop(dir);
         let Err(err) = result else {
             return Ok(true);
         };
@@ -888,25 +814,26 @@ fn create_index_link(cache_dir: Fd, cache_dir_path: &[u8], entry: &ZStr) {
     let Some(name_len) = strings::index_of_char_pos(entry.as_bytes(), b'@', 1) else {
         return;
     };
-    let mut target_buf = bun_paths::path_buffer_pool::get();
     crate::cache_publish::create_index_link(
         cache_dir,
         cache_dir_path,
         &entry.as_bytes()[..name_len],
         &entry.as_bytes()[name_len + 1..],
-        bun_paths::resolve_path::join_abs_string_buf_z::<bun_paths::platform::Auto>(
-            cache_dir_path,
-            &mut target_buf[..],
-            &[entry.as_bytes()],
-        ),
+        &bun_paths::Path::resolve(&[cache_dir_path, entry]),
     );
 }
 
 /// Restore the entries of the pack at `pack_path` that the cache does not have.
 pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary, Error> {
     let mut r = Reader::open(pack_path)?;
-    let cache_dir = pm.get_cache_directory();
-    let staging = Staging::create(pm.get_temporary_directory().handle.fd())?;
+    let cache = pm.get_cache_directory();
+    let cache_dir = cache.handle.fd();
+    let tmpdir = &pm.get_temporary_directory().handle;
+    let staging_name = tmpname(b"unpack");
+    sys::mkdirat(tmpdir, &staging_name, 0o700)?;
+    let staging_name = sys::DeleteTreeOnDrop::new(tmpdir, staging_name);
+    // The `n`th new package is staged in it as `<n>`.
+    let staging = tmpdir.open_at(&staging_name)?;
     let mut summary = UnpackSummary::default();
     let mut staged: Vec<(ZBox, ResolutionTag)> = Vec::new();
     let mut staged_buf = [0u8; 21];
@@ -914,20 +841,19 @@ pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary
     let mut previous: Vec<u8> = Vec::new();
 
     loop {
-        let header = r.header(&mut path)?;
-        let name = ZStr::from_slice_with_nul(&path);
+        let (header, name) = r.header(&mut path)?;
         match header.kind {
             _ if header.mode != 0 => return Err(r.refuse("malformed record", name.as_bytes())),
             KIND_PACKAGE => {}
             KIND_END if name.is_empty() && r.pos == r.len => break,
-            KIND_END => return Err(r.refuse("bytes after the end of the pack", b"")),
+            KIND_END => return Err(r.refuse("trailing bytes after pack", b"")),
             _ => return Err(r.refuse("record outside of a package", name.as_bytes())),
         }
         let Some(tag) = entry_tag(name.as_bytes()) else {
-            return Err(r.refuse("not the name of a cache entry", name.as_bytes()));
+            return Err(r.refuse("invalid cache entry name", name.as_bytes()));
         };
         if name.as_bytes() <= previous.as_slice() {
-            return Err(r.refuse("packages are not in order", name.as_bytes()));
+            return Err(r.refuse("packages out of order", name.as_bytes()));
         }
         previous.clear();
         previous.extend_from_slice(name.as_bytes());
@@ -946,18 +872,15 @@ pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary
                 header.size,
                 &mut summary,
             )?;
-            staged.push((ZBox::from_bytes(name.as_bytes()), tag));
+            staged.push((name.to_zbox(), tag));
         }
     }
 
-    // The whole pack is verified by now and the cache is untouched. Dropping `staging` deletes it.
+    // The whole pack is verified by now and the cache is untouched.
     if pm.options.dry_run {
         summary.created = staged.len() as u32;
         return Ok(summary);
     }
-
-    let mut cache_dir_path_buf = bun_paths::path_buffer_pool::get();
-    let cache_dir_path: &[u8] = sys::get_fd_path(cache_dir, &mut cache_dir_path_buf)?;
 
     for (n, (name, tag)) in staged.iter().enumerate() {
         let from = staged_name(&mut staged_buf, n);
@@ -970,7 +893,8 @@ pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary
             result => result,
         }?;
         if !created {
-            // Judged only now: what another process publishes meanwhile is there, and whole.
+            // Only checked now, so that an entry another process published in the meantime is
+            // found, and is complete.
             if directories::is_package_in_cache_at(cache_dir, name, *tag) {
                 summary.already_cached += 1;
             } else {
@@ -980,7 +904,7 @@ pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary
         }
         summary.created += 1;
         if *tag == ResolutionTag::Npm {
-            create_index_link(cache_dir, cache_dir_path, name);
+            create_index_link(cache_dir, &cache.path, name);
         }
     }
     Ok(summary)
@@ -992,7 +916,8 @@ fn plural(n: u64) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-/// `positionals` is `["cache", "pack" | "unpack", ...]`; for `pack`, the lockfile is loaded.
+/// `positionals` is `["cache", "pack" | "unpack", ...]`. For `pack`, the lockfile is already
+/// loaded.
 pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
     let verb = bstr::BStr::new(pm.options.positionals[1]);
     let is_pack = pm.options.positionals[1] == b"pack";
@@ -1007,10 +932,13 @@ pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
         }
     };
     // `PackageManager::init` has changed directory since it was typed.
-    let mut abs_buf = bun_paths::path_buffer_pool::get();
-    let Some(abs_file) = bun_paths::resolve_path::join_abs_string_buf_checked::<
-        bun_paths::platform::Auto,
-    >(original_cwd, &mut abs_buf[..], &[file]) else {
+    let spelling = match is_pack {
+        true => bun_sys::converted_spelling(file, bun_paths::from_portable),
+        false => bun_sys::typed_spelling(original_cwd, file, bun_paths::from_portable),
+    };
+    let mut abs_file = bun_paths::Path::resolve(&[original_cwd, &spelling]);
+    abs_file.copy_trailing_sep_from(file);
+    let Ok(abs_file) = abs_file.check_len() else {
         bun_core::pretty_errorln!("<r><red>error<r><d>:<r> \\<file\\> is too long");
         Global::exit(1);
     };
@@ -1019,7 +947,7 @@ pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
     let dry_run = pm.options.dry_run;
     let timer = bun_core::time::Timer::start();
     let result = if is_pack {
-        pack(pm, abs_file).map(|summary| {
+        pack(pm, &abs_file).map(|summary| {
             if !quiet {
                 bun_core::prettyln!(
                     "<green>{}<r> {} package{} ({} file{}, {}) into <b>{}<r> <d>[{}]<r>",
@@ -1035,14 +963,14 @@ pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
             }
             if summary.missing > 0 {
                 bun_core::pretty_errorln!(
-                    "<r><yellow>warn<r>: left out {} package{} the cache does not have (run <b>bun install<r> first)",
+                    "<r><yellow>warn<r>: skipping {} package{} not in cache (run <b>bun install<r> first)",
                     summary.missing,
                     plural(summary.missing.into()),
                 );
             }
         })
     } else {
-        unpack(pm, abs_file).map(|summary| {
+        unpack(pm, &abs_file).map(|summary| {
             if !quiet {
                 bun_core::prettyln!(
                     "<green>{}<r> {} package{} ({} new, {} already cached, {}) <d>[{}]<r>",
@@ -1057,7 +985,7 @@ pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
             }
             if summary.incomplete > 0 {
                 bun_core::pretty_errorln!(
-                    "<r><yellow>warn<r>: left {} incomplete cache entr{} as found; <b>bun install<r> downloads {} again",
+                    "<r><yellow>warn<r>: ignoring {} incomplete cache entr{}, <b>bun install<r> will re-download {}",
                     summary.incomplete,
                     if summary.incomplete == 1 { "y" } else { "ies" },
                     if summary.incomplete == 1 { "it" } else { "them" },

@@ -4847,7 +4847,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// Returns `func`'s entry in `context_checked_under`.
-    fn context_checked_under_taint(
+    pub(super) fn context_checked_under_taint(
         &mut self,
         file: FileId,
         func: FnId,

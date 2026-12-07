@@ -343,6 +343,27 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
+    /// True if the function `e` is an argument of a call that fails. `inferTypeArguments` calls `checkNodeDeferred` for it
+    /// under `CheckModeSkipContextSensitive`, before `getCandidateForOverloadFailure` does for the call, whose deferred
+    /// check is the one that assigns types to the function's parameters.
+    fn is_checked_before_failed_call(&mut self, file: FileId, e: ExprId, func: FnId) -> bool {
+        let hir = self.hir(file);
+        let Parent::Expr(call) = self.bound(file).parent_of_expr(e) else {
+            return false;
+        };
+        let (ExprKind::Call(c) | ExprKind::New(c)) = hir[call].kind else {
+            return false;
+        };
+        // With another number of arguments or type arguments, `resolveCall` doesn't check any of them.
+        let is_of_arity = |code: u32| matches!(code, 2554..=2558 | 2575 | 2743);
+        hir[c].callee != e
+            && (self.p.call_diagnostics.get_ref(&self.task, &(file, call)))
+                .is_some_and(|reported| !reported.iter().any(|it| is_of_arity(it.code)))
+            && self.is_context_sensitive(file, e)
+            && self.context_checked_under_taint(file, func).is_none()
+            && (self.p.context_checked.get(&self.task, &(file, func))).is_none()
+    }
+
     /// In tsc, the check of a later file gets there after the check of `file`. The order of the deferred nodes decides where
     /// a cycle is entered.
     #[inline(never)]
@@ -406,6 +427,10 @@ impl<'s> Checker<'_, 's> {
             ExprKind::Fn(func) if self.is_left_out(file, func) => {}
             // `checkFunctionExpressionOrObjectLiteralMethodDeferred`, `checkAccessorDeclaration`
             ExprKind::Fn(func) => {
+                let outer = self.function_without_parameter_types;
+                if self.is_checked_before_failed_call(file, e, func) {
+                    self.function_without_parameter_types = Some((file, func));
+                }
                 if matches!(hir[func].kind, FnKind::Getter | FnKind::Setter) {
                     if !self.check_grammar_function_like_declaration(file, func)
                         && !self.check_grammar_accessor(file, func)
@@ -435,6 +460,7 @@ impl<'s> Checker<'_, 's> {
                 }
                 self.check_all_code_paths_in_non_void_function_return_or_throw(file, func);
                 self.check_function_body(file, func);
+                self.function_without_parameter_types = outer;
             }
             // `checkTypeParameterDeferred`, `checkClassExpressionDeferred`
             ExprKind::Class(class) => {

@@ -4860,6 +4860,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // tsgo has the signature of a function expression from `checkFunctionExpressionOrObjectLiteralMethod`.
         if self.hir(file)[func].ret.is_none()
+            && self.function_without_parameter_types != Some((file, func))
             && let Some(e) = self.takes_context(file, func)
         {
             self.contextually_check_function_expression_or_object_literal_method(

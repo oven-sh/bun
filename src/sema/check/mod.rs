@@ -1033,6 +1033,7 @@ impl<'s> Program<'s> {
             cycles: 0,
             lowest_taint: usize::MAX,
             context_checked_under: Vec::new(),
+            function_without_parameter_types: None,
             this_parameters_in_progress: Default::default(),
             this_parameters_without_context: Default::default(),
             initializers_resolved_by_nested_visit: Vec::new(),
@@ -3011,6 +3012,9 @@ pub struct Checker<'p, 's> {
         AssignedSignature,
         Option<TypeId>,
     )>,
+    /// The function whose body is checked before `assignContextualParameterTypes`. See
+    /// `is_checked_before_failed_call`.
+    function_without_parameter_types: Option<(FileId, crate::hir::FnId)>,
     /// The functions whose `this` parameter `type_of_this_parameter` or `sig_this_parameter` is computing.
     this_parameters_in_progress: smallvec::SmallVec<[(FileId, crate::hir::FnId); 2]>,
     /// The function expressions whose `this` parameter is `any` because nothing says what it is.

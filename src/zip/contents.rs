@@ -2,10 +2,11 @@
 
 use bun_zlib::{Inflater, inflate};
 
+use crate::cipher::{CODE_LEN, Cipher};
 use crate::deflate64::{self, Deflate64};
 use crate::format::{EMPTY_STREAM_LEN, LocalRecord, flag, method};
 use crate::source::read_at;
-use crate::{Error, Problem, Source};
+use crate::{Encryption, Error, Kind, Problem, Source};
 
 /// All it takes to read an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub struct Contents {
     pub compressed_size: u64,
     /// Where the compressed bytes are.
     pub offset: u64,
+    /// What it adds to the compressed bytes is around them.
+    pub encryption: Option<Encryption>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,14 +119,58 @@ impl Pace {
     }
 }
 
-/// Compressed bytes of a source that is not in memory.
+/// Compressed bytes of a source that does not have them in memory.
 #[derive(Default)]
 struct ReadAhead {
     bytes: Vec<u8>,
     consumed: usize,
+    cipher: Option<Cipher>,
+}
+
+fn decrypt_from(start: usize, bytes: &mut [u8], cipher: &mut Option<Cipher>) {
+    if let Some(cipher) = cipher {
+        cipher.decrypt(bytes.split_at_mut(start).1);
+    }
 }
 
 impl ReadAhead {
+    /// With nothing held
+    fn unlock<S: Source + ?Sized>(
+        &mut self,
+        source: &S,
+        contents: &Contents,
+        password: Option<&[u8]>,
+    ) -> Result<(), S::Error> {
+        let Some(encryption) = contents.encryption else {
+            return Ok(());
+        };
+        let password = password.ok_or_else(|| Error::from(Problem::MissingPassword))?;
+        let len = encryption.header_len();
+        self.bytes.clear();
+        self.consumed = 0;
+        source.read_into(contents.offset - len as u64, len, &mut self.bytes)?;
+        self.consumed = len;
+        let cipher = Cipher::new(encryption, password, &mut self.bytes);
+        self.cipher = Some(cipher.map_err(Error::from)?);
+        Ok(())
+    }
+
+    /// At the end of the stream
+    fn authenticate<S: Source + ?Sized>(
+        &mut self,
+        source: &S,
+        position: &Position,
+    ) -> Result<(), S::Error> {
+        let Some(Cipher::Aes(counter)) = self.cipher.take() else {
+            return Ok(());
+        };
+        let (contents, start) = (&position.contents, self.bytes.len());
+        let read = position.consumed + (start - self.consumed) as u64;
+        let len = (contents.compressed_size - read) as usize + CODE_LEN;
+        source.read_into(contents.offset + read, len, &mut self.bytes)?;
+        Ok((counter.finish(self.bytes.split_at(start).1)).map_err(Error::from)?)
+    }
+
     /// Enough to get on with of the `left` bytes at `offset`, which is as far as they have been consumed.
     fn fill<'a, S: Source + ?Sized>(
         &'a mut self,
@@ -132,7 +179,7 @@ impl ReadAhead {
         left: u64,
     ) -> Result<&'a [u8], S::Error> {
         const { assert!(deflate64::LOOKAHEAD <= S::MAX_READ) };
-        if source.in_memory().is_some() {
+        if source.in_memory().is_some() && self.cipher.is_none() {
             return read_at(source, offset, left as usize, &mut self.bytes);
         }
         let held = self.bytes.len() - self.consumed;
@@ -140,6 +187,7 @@ impl ReadAhead {
         if held < deflate64::LOOKAHEAD && len != 0 {
             self.bytes.drain(..core::mem::take(&mut self.consumed));
             source.read_into(offset + held as u64, len, &mut self.bytes)?;
+            decrypt_from(held, &mut self.bytes, &mut self.cipher);
         }
         Ok(self.bytes.split_at(self.consumed).1)
     }
@@ -161,13 +209,14 @@ struct Position {
 }
 
 /// Reads one entry after the other, with the memory of the one before.
-pub struct Reader {
+pub struct Reader<'a> {
     decoders: Decoders,
     ahead: ReadAhead,
     position: Option<Position>,
+    password: Option<&'a [u8]>,
 }
 
-impl Default for Reader {
+impl Default for Reader<'_> {
     fn default() -> Self {
         Self {
             decoders: Decoders {
@@ -177,11 +226,35 @@ impl Default for Reader {
             },
             ahead: ReadAhead::default(),
             position: None,
+            password: None,
         }
     }
 }
 
-impl Reader {
+impl<'a> Reader<'a> {
+    pub fn new(password: Option<&'a [u8]>) -> Self {
+        Self {
+            password,
+            ..Self::default()
+        }
+    }
+
+    /// As far as it can be told without a look at the compressed bytes. It ends the entry that is being read.
+    pub fn check_password<S: Source + ?Sized>(
+        &mut self,
+        source: &S,
+        contents: &Contents,
+    ) -> Result<(), S::Error> {
+        self.stop();
+        self.ahead.unlock(source, contents, self.password)
+    }
+
+    fn stop(&mut self) {
+        self.position = None;
+        self.ahead.consume(usize::MAX);
+        self.ahead.cipher = None;
+    }
+
     pub fn start(&mut self, contents: Contents, checksum: Checksum) -> Result<(), Problem> {
         self.start_at(Pace::InPieces, contents, checksum)
     }
@@ -192,8 +265,7 @@ impl Reader {
         contents: Contents,
         checksum: Checksum,
     ) -> Result<(), Problem> {
-        self.position = None;
-        self.ahead.consume(usize::MAX);
+        self.stop();
         let codec = contents.codec()?;
         match codec {
             Codec::Store if contents.compressed_size != contents.size => {
@@ -209,7 +281,10 @@ impl Reader {
         self.position = Some(Position {
             contents,
             codec,
-            checksum,
+            checksum: match contents.encryption {
+                Some(Encryption::Aes { has_crc32, .. }) if !has_crc32 => Checksum::Ignore,
+                _ => checksum,
+            },
             pace,
             consumed: 0,
             produced: 0,
@@ -229,6 +304,9 @@ impl Reader {
         let Some(mut position) = self.position.take() else {
             return Ok(Progress::Done);
         };
+        if self.ahead.cipher.is_none() {
+            (self.ahead).unlock(source, &position.contents, self.password)?;
+        }
         let end = out.len().saturating_add(max.max(1));
         let reserved = out.try_reserve_exact(position.room_for(max));
         reserved.map_err(|refused| Error::from(Problem::from(refused)))?;
@@ -252,7 +330,8 @@ impl Reader {
             let (used, has_ended) =
                 position.decode(&mut self.decoders, source, &mut self.ahead, out, room)?;
             let progress = position.advance(used, out.split_at(start).1, has_ended);
-            if progress.map_err(Error::from)? == Progress::Done {
+            if progress.map_err(|it| position.error(it))? == Progress::Done {
+                self.ahead.authenticate(source, &position)?;
                 return Ok(Progress::Done);
             }
         }
@@ -276,6 +355,17 @@ impl Reader {
 }
 
 impl Position {
+    #[cold]
+    fn error(&self, problem: Problem) -> Error {
+        match (self.contents.encryption, problem.kind()) {
+            // One in 128 gets past the check.
+            (Some(Encryption::Traditional { .. }), Kind::CorruptEntry) => {
+                Problem::DamagedOrWrongPassword.into()
+            }
+            _ => problem.into(),
+        }
+    }
+
     fn room_for(&self, max: usize) -> usize {
         /// A size that promises more is believed as it comes true.
         const PLAUSIBLE_RATIO: u64 = 16;
@@ -305,8 +395,9 @@ impl Position {
         } = self.contents;
         let (offset, left) = (offset + self.consumed, compressed_size - self.consumed);
         if let Codec::Store = self.codec {
-            let len = left.min(room as u64) as usize;
+            let (start, len) = (out.len(), left.min(room as u64) as usize);
             source.read_into(offset, len, out)?;
+            decrypt_from(start, out, &mut ahead.cipher);
             return Ok((len, len as u64 == left));
         }
 
@@ -334,7 +425,7 @@ impl Position {
         };
         let used = all.len() - input.len();
         ahead.consume(used);
-        Ok((used, has_ended.map_err(Error::from)?))
+        Ok((used, has_ended.map_err(|it| self.error(it))?))
     }
 
     fn advance(&mut self, used: usize, new: &[u8], has_ended: bool) -> Result<Progress, Problem> {

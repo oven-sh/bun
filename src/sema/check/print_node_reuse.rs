@@ -419,7 +419,12 @@ impl<'p> Printer<'_, 'p, '_> {
                 {
                     self.inferred_return_type_to_node(file, func)
                 }
-                _ => self.type_of_declaration_to_node(file, *node, false),
+                _ => {
+                    if let NodeData::Prop(p) = self.c.hir(file).data(*node) {
+                        self.c.find_cycle_of_literal_prop(file, p);
+                    }
+                    self.type_of_declaration_to_node(file, *node, false)
+                }
             },
             Pseudo::MaybeConst {
                 at,

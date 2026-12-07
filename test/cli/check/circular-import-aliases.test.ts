@@ -223,6 +223,20 @@ enum E {
 `,
     [`main.ts(6,3): ${misplaced}`, "main.ts(6,16): error TS2694: Namespace 'E' has no exported member 'b'."],
   ],
+  [
+    "an alias in an object literal that a message prints",
+    `enum E {
+  A = { a },
+}
+import a = E.b;
+`,
+    [
+      "main.ts(2,7): error TS18033: Type '{ a: any; }' is not assignable to type 'number' as required for computed enum member values.",
+      "main.ts(2,9): error TS7022: 'a' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+      "main.ts(4,1): error TS2303: Circular definition of import alias 'a'.",
+      "main.ts(4,14): error TS2694: Namespace 'E' has no exported member 'b'.",
+    ],
+  ],
 ])("%s", async (_, text, errors) => {
   using dir = tempDir("check-circular-import-aliases", {
     "main.ts": text,

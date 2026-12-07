@@ -1407,6 +1407,9 @@ enum Query {
     /// `getTypeForVariableLikeDeclaration`, which doesn't push a resolution. Both store in `pat_types`.
     ParameterSymbol(FileId, PatId),
     LiteralProp(FileId, PropId),
+    /// `getTypeOfSymbol` of the symbol that a property of an object literal declares. The literal's type has a symbol of its
+    /// own, whose type is `LiteralProp`.
+    LiteralPropSymbol(FileId, PropId),
     TypeNode(FileId, TypeNodeId),
     /// The type of a property of a mapped type: the mapped type and the property name. `getTypeOfMappedSymbol`
     MappedProp(TypeId, Atom),
@@ -1456,7 +1459,9 @@ impl Hash for Query {
             | Query::InferredConstraint(ty)
             | Query::TypeArguments(ty) => ty.hash(state),
             Query::Pat(file, pat) | Query::ParameterSymbol(file, pat) => (file, pat).hash(state),
-            Query::LiteralProp(file, prop) => (file, prop).hash(state),
+            Query::LiteralProp(file, prop) | Query::LiteralPropSymbol(file, prop) => {
+                (file, prop).hash(state)
+            }
             Query::TypeNode(file, node) | Query::WriteType(file, node) => (file, node).hash(state),
             Query::MappedProp(ty, name) => (ty, name).hash(state),
             Query::Enum(file, member) => (file, member).hash(state),
@@ -1553,6 +1558,7 @@ impl Query {
             Query::WriteType(..) => 24,
             Query::Comparison(_) => 25,
             Query::Variances(_) => 26,
+            Query::LiteralPropSymbol(..) => 27,
         }
     }
 
@@ -1573,6 +1579,7 @@ impl Query {
             | Query::ExprInFlowLoop(file, _)
             | Query::Call(file, _)
             | Query::LiteralProp(file, _)
+            | Query::LiteralPropSymbol(file, _)
             | Query::Return(file, _)
             | Query::ReturnAtFirstLook(file, _)
             | Query::Pat(file, _)
@@ -5193,6 +5200,7 @@ impl<'p, 's> Checker<'p, 's> {
             | Query::TypeArguments(_)
             | Query::AliasTarget(_)
             | Query::WriteType(..)
+            | Query::LiteralPropSymbol(..)
             | Query::ParameterSymbol(..) => true,
             // `getTypeOfSymbol` tests for a variable or a property first.
             // `getTypeOfFuncClassEnumModule` and `getTypeOfEnumMember` don't push a resolution.

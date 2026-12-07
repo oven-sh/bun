@@ -5831,6 +5831,35 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `getTypeOfSymbol` of the symbol that the property `p` of an object literal declares, limited to the cycle that it
+    /// finds. A message that prints the literal's type asks for it if the property has the error type.
+    pub(super) fn find_cycle_of_literal_prop(&mut self, file: FileId, p: PropId) {
+        let (hir, q) = (self.hir(file), Query::LiteralPropSymbol(file, p));
+        let prop = &hir[p];
+        if self.frames.is_empty()
+            || !matches!(prop.kind, PropKind::Init | PropKind::Shorthand)
+            || prop.value.is_none()
+            || !self.enter(q)
+        {
+            return;
+        }
+        self.check_expression_uncached(file, prop.value, CheckMode::TYPE_ONLY);
+        let _ = self.leave(q);
+        // `reportCircularityError`
+        if self.left_a_cycle
+            && self.module_options(file).no_implicit_any
+            && let Some((start, end)) = self.error_range_of_declaration(file, Decl::Property(p))
+        {
+            let end_of_name = self.end_of_name_at(file, prop.pos);
+            let name = self.source_text(file, prop.pos, end_of_name);
+            let diagnostic = self.new_diagnostic((file, start, end), 7022, &[Arg::Bytes(&name)]);
+            let from = self.reported.len();
+            self.add_diagnostic(diagnostic);
+            // `links.resolvedType` is assigned once, whatever happens to the queries in progress.
+            self.log_reported_from(from);
+        }
+    }
+
     fn type_of_literal_prop_uncached(&mut self, file: FileId, p: PropId) -> TypeId {
         let hir = self.hir(file);
         let prop = &hir[p];

@@ -1296,6 +1296,7 @@ impl<'s> Checker<'_, 's> {
                     self.variances_of(sym);
                 }
                 Query::AliasTarget(_)
+                | Query::LiteralPropSymbol(..)
                 | Query::InitializerIsUndefined(..)
                 | Query::ReturnOfSignature(_)
                 | Query::Shape(_)

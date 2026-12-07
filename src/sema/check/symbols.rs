@@ -3106,6 +3106,8 @@ impl<'p, 's> Checker<'p, 's> {
         // When nothing is being rechecked, no mode is carried, so `is_checked_type_only` tracks it
         // down from this node.
         let outside = self.type_only_node.replace((file, e));
+        let (reported, cuts) = (self.reported.len(), self.interruptions());
+        let is_in_loop = self.begin_flow_loop_check();
         let ty = if self.is_rechecking() {
             self.check_expression_ex(file, e, check_mode)
         } else {
@@ -3116,7 +3118,19 @@ impl<'p, 's> Checker<'p, 's> {
             false => self.mode_of_recheck,
         };
         let mode_outside = std::mem::replace(&mut self.mode_of_recheck, mode_of_check);
-        self.check_expression_in_flow_loop(file, e);
+        // What was reported before the type was cut short isn't everything.
+        let from = if cuts == self.interruptions() {
+            reported.min(self.reported.len())
+        } else {
+            self.reported.len()
+        };
+        if is_in_loop && let Some(check) = self.flow_loop_checks.last_mut() {
+            check.is_walk = true;
+        }
+        self.check_expression_in_flow_loop_since(file, e, from);
+        if is_in_loop {
+            self.flow_loop_checks.pop();
+        }
         self.mode_of_recheck = mode_outside;
         self.type_only_node = outside;
         ty
@@ -3141,10 +3155,21 @@ impl<'p, 's> Checker<'p, 's> {
     /// with the final types, doesn't report those errors: `last = last.next = node` after `last === null` assigns to
     /// `never`.
     pub(super) fn check_expression_in_flow_loop(&mut self, file: FileId, e: ExprId) {
+        let reported = self.reported.len();
+        self.check_expression_in_flow_loop_since(file, e, reported);
+    }
+
+    /// `check_expression_in_flow_loop`. The diagnostics reported from index `reported` on are those of `type_of_expr(e)`,
+    /// which belongs to the same check in tsgo.
+    pub(super) fn check_expression_in_flow_loop_since(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        reported: usize,
+    ) {
         if !self.is_in_flow_loop() {
             return;
         }
-        let reported = self.reported.len();
         let cuts = self.interruptions();
         let outer = std::mem::replace(&mut self.is_checking_in_flow_loop, true);
         self.check_expression(file, e);

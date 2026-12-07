@@ -154,6 +154,18 @@ enum SigParent {
     Lone(FileId, FnId),
 }
 
+/// An entry of `Checker::flow_loop_checks`.
+pub(super) struct FlowLoopCheck {
+    /// `Checker::flow_loop_pushed_at` when it began.
+    pushed_at: usize,
+    /// `Checker::inference_contexts.len()` when it began.
+    contexts: usize,
+    /// The type is computed, and `check_expression` visits the expression.
+    pub(super) is_walk: bool,
+    /// The last signature of each call, with the index from which computing it tainted frames.
+    calls: crate::util::FxHashMap<(FileId, ExprId), (ResolvedCall, usize)>,
+}
+
 /// An entry of `Checker::resolved_meanwhile`.
 #[derive(Copy, Clone)]
 pub(super) struct ResolvedMeanwhile {
@@ -544,6 +556,64 @@ impl<'p, 's> Checker<'p, 's> {
         Some(self.with_return_type(ResolvedCall { ret, ..known }))
     }
 
+    /// Call before the type is computed of an expression that `check_expression_in_flow_loop` then checks. Returns false if
+    /// no loop is being analyzed. Otherwise pop `flow_loop_checks` after that check.
+    pub(super) fn begin_flow_loop_check(&mut self) -> bool {
+        let Some(pushed_at) = self.flow_loop_pushed_at() else {
+            return false;
+        };
+        self.flow_loop_checks.push(FlowLoopCheck {
+            pushed_at,
+            contexts: self.inference_contexts.len(),
+            is_walk: false,
+            calls: Default::default(),
+        });
+        true
+    }
+
+    /// `getResolvedSignature` stores nothing while `flowLoopStack` isn't empty, and tsgo's `checkExpression` computes the type
+    /// and reports in one visit. Here `check_expression` visits the expression after that, so it takes the signatures found by
+    /// then. Otherwise it resolves each call again, and all the calls around it, for the contextual type of an argument.
+    #[cold]
+    fn signature_of_flow_loop_check(&mut self, file: FileId, call: ExprId) -> Option<ResolvedCall> {
+        let check = self.flow_loop_checks.last()?;
+        if !check.is_walk
+            || !self.is_checking_in_flow_loop
+            || check.contexts != self.inference_contexts.len()
+        {
+            return None;
+        }
+        let (pushed_at, &(resolved, taint)) = (check.pushed_at, check.calls.get(&(file, call))?);
+        if self.flow_loop_pushed_at() != Some(pushed_at) {
+            return None;
+        }
+        self.taint_from(taint);
+        Some(resolved)
+    }
+
+    /// Call when `call`'s signature was resolved while a loop is being analyzed. `serial` is `work` when that began.
+    #[cold]
+    fn note_signature_in_flow_loop(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        resolved: ResolvedCall,
+        serial: u64,
+    ) {
+        let pushed_at = self.flow_loop_pushed_at();
+        if self.rejected_at >= serial || resolved.ret == TypeId::UNRESOLVED {
+            return;
+        }
+        let taint = self.lowest_taint_since(serial);
+        let contexts = self.inference_contexts.len();
+        if let Some(check) = self.flow_loop_checks.last_mut()
+            && pushed_at == Some(check.pushed_at)
+            && (!check.is_walk || check.contexts == contexts)
+        {
+            check.calls.insert((file, call), (resolved, taint));
+        }
+    }
+
     pub fn resolved_signature(&mut self, file: FileId, call: ExprId) -> ResolvedCall {
         if !self.iife_resolving.is_empty() && self.iife_resolving.contains(&(file, call)) {
             return self.any_signature_while_arguments_are_checked();
@@ -568,6 +638,11 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if !self.signatures_resolved_within.is_empty()
             && let Some(known) = self.signature_resolved_within(file, call)
+        {
+            return known;
+        }
+        if !self.flow_loop_checks.is_empty()
+            && let Some(known) = self.signature_of_flow_loop_check(file, call)
         {
             return known;
         }
@@ -626,6 +701,7 @@ impl<'p, 's> Checker<'p, 's> {
         let left = self.leave(Query::Call(file, call));
         if let Err(open) = left
             && !is_in_progress
+            && !self.is_in_flow_loop()
         {
             let is_first =
                 assigned_within.is_none() || reported.as_ref().is_some_and(|it| !it.is_empty());
@@ -672,6 +748,9 @@ impl<'p, 's> Checker<'p, 's> {
                 self.note_reported();
             }
             self.reported.extend(reported);
+        }
+        if !self.flow_loop_checks.is_empty() {
+            self.note_signature_in_flow_loop(file, call, resolved, serial);
         }
         resolved
     }

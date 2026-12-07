@@ -838,11 +838,12 @@ impl Checker<'_, '_> {
         if frame.keeps_reported && frame.marks.tainted() {
             return self.log_reported_from(from);
         }
-        // Nothing is checked again with the types that a loop has collected so far. A trial, or a cycle that doesn't go
-        // through the loop, has nothing to do with them.
+        // Nothing is checked again with the types that a loop has collected so far. A cycle that doesn't go through the loop
+        // has nothing to do with them. An argument is checked several times, and each time the calls in it are resolved again
+        // and report, because `getResolvedSignature` stores nothing then.
         if frame.marks.drops_reported()
             && let Some(loop_at) = self.flow_loop_pushed_at()
-            && self.lowest_taint_since(frame.serial) <= loop_at
+            && (matches!(q, Query::Expr(..)) || self.lowest_taint_since(frame.serial) <= loop_at)
         {
             return;
         }

@@ -1142,6 +1142,7 @@ impl<'s> Program<'s> {
             reported: Vec::new(),
             is_checking_in_flow_loop: false,
             is_printing_declarations: false,
+            flow_loop_checks: Vec::new(),
             never_checked: Default::default(),
             never_checked_in_last_file: Vec::new(),
             left_out: Default::default(),
@@ -3148,6 +3149,8 @@ pub struct Checker<'p, 's> {
     is_checking_in_flow_loop: bool,
     /// True while the declaration transformer runs for a file that was just checked.
     is_printing_declarations: bool,
+    /// The expressions in progress that `check_expression_in_flow_loop` checks after their type is computed.
+    flow_loop_checks: Vec<call::FlowLoopCheck>,
     /// True if anything in the file being checked is in an ambient context.
     has_ambient_context: bool,
     /// `saveDeferredDiagnostics`

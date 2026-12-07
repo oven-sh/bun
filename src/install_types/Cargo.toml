@@ -19,3 +19,4 @@ bun_ast.workspace = true
 bun_paths.workspace = true
 bun_semver.workspace = true
 bun_wyhash.workspace = true
+bun_yarr.workspace = true

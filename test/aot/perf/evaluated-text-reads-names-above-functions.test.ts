@@ -35,7 +35,7 @@ const programs = [...new Set(rows.map(([program]) => program))];
 // A debug or ASAN build counts other instructions.
 const isSlowBuild = isDebug || isASAN;
 
-describe.skipIf(isSlowBuild || !!without("a counter of instructions"))(
+describe.skipIf(isSlowBuild || !!without("instruction counter"))(
   "compile/aot/perf/evaluated-text-reads-names-above-functions",
   () => {
     const folder = String(tempDir("aot-evaluated-text-reads-names-above-functions", {}));

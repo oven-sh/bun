@@ -19,7 +19,7 @@ use bun_core::{StackCheck, strings};
 /// `bun.ast.Index` — bundler source-file index. Hoisted into
 /// `bun_options_types` to keep css below the parser tier.
 use bun_ast::Index as SrcIndex;
-type SymbolList = Vec<bun_ast::Symbol>;
+type SymbolList<'bump> = Vec<bun_ast::Symbol<'bump>>;
 use bun_ast::{ImportKind, ImportRecord};
 
 pub use crate::compat::{self, Feature};
@@ -2166,15 +2166,15 @@ pub type BundlerCssRule<'bump> = CssRule<'bump, BundlerAtRule>;
 
 /// Additional data we don't want stored on the stylesheet
 #[derive(Default)]
-pub struct StylesheetExtra {
+pub struct StylesheetExtra<'bump> {
     /// Used when css modules is enabled
-    pub symbols: SymbolList,
+    pub symbols: SymbolList<'bump>,
     /// A value holds `revert-rule`, which rolls back the style rule that holds it.
     pub(crate) may_revert_rule: bool,
 }
 
-pub struct ParserExtra {
-    pub(crate) symbols: SymbolList,
+pub struct ParserExtra<'bump> {
+    pub(crate) symbols: SymbolList<'bump>,
     pub(crate) local_scope: LocalScope,
     pub(crate) source_index: SrcIndex,
 }
@@ -2469,7 +2469,7 @@ mod stylesheet_impl {
             options: &PrinterOptions<'a>,
             import_info: Option<ImportInfo<'a>>,
             local_names: Option<&'a LocalsResultsMap>,
-            symbols: &'a bun_ast::symbol::Map,
+            symbols: &'a bun_ast::symbol::Map<'a>,
         ) -> PrintResult<ToCssResult> {
             // TODO: this is not necessary
             // Make sure we always have capacity > 0: https://github.com/napi-rs/napi-rs/issues/1124.
@@ -2497,8 +2497,10 @@ mod stylesheet_impl {
             options: ParserOptions<'_>,
             import_records: Option<&mut Vec<ImportRecord<'bump>>>,
             source_index: SrcIndex,
-        ) -> Maybe<(StyleSheet<'bump, DefaultAtRule>, StylesheetExtra), Err<ParserError<'bump>>>
-        {
+        ) -> Maybe<
+            (StyleSheet<'bump, DefaultAtRule>, StylesheetExtra<'bump>),
+            Err<ParserError<'bump>>,
+        > {
             // Returns the concrete `StyleSheet<DefaultAtRule>`. Callers that
             // need a custom at-rule call `parse_with` directly.
             let mut at_rule_parser = BundlerAtRuleParser {
@@ -2527,7 +2529,7 @@ mod stylesheet_impl {
             at_rule_parser: &mut P,
             import_records: Option<&mut Vec<ImportRecord<'bump>>>,
             source_index: SrcIndex,
-        ) -> Maybe<(Self, StylesheetExtra), Err<ParserError<'bump>>> {
+        ) -> Maybe<(Self, StylesheetExtra<'bump>), Err<ParserError<'bump>>> {
             check_input_len(code)?;
             let mut composes = ComposesMap::default();
             let mut parser_extra = ParserExtra {
@@ -2692,7 +2694,7 @@ mod stylesheet_impl {
             options: ParserOptions<'_>,
             import_records: &mut Vec<ImportRecord<'bump>>,
             source_index: SrcIndex,
-        ) -> Maybe<(Self, StylesheetExtra), Err<ParserError<'bump>>> {
+        ) -> Maybe<(Self, StylesheetExtra<'bump>), Err<ParserError<'bump>>> {
             let mut at_rule_parser = BundlerAtRuleParser {
                 arena,
                 track_layers_and_imports: true,
@@ -2854,25 +2856,14 @@ pub struct ParserOptions<'a> {
     /// Whether to ignore invalid rules and declarations rather than erroring.
     pub error_recovery: bool,
     /// A list that will be appended to when a warning occurs.
-    ///
-    /// Stored as a raw `NonNull<Log>` so `warn(&self)`
-    /// can soundly write through it. Deriving `&mut Log` from a `&self`-reachable
-    /// `&'a mut Log` (the previous representation) is UB under Stacked Borrows
-    /// — see PORTING.md §Forbidden patterns. Only `default` sets it, from a
-    /// `&'a mut Log`.
-    logger: Option<core::ptr::NonNull<Log>>,
+    logger: Option<&'a Log>,
     /// Feature flags to enable.
     pub flags: ParserFlags,
-    _lt: core::marker::PhantomData<&'a mut Log>,
 }
 
 impl<'a> ParserOptions<'a> {
     pub(crate) fn warn(&self, warning: &ParseError<ParserError>) {
         if let Some(lg) = self.logger {
-            // SAFETY: `logger` was constructed from a unique `&'a mut Log` (see
-            // `default`); the pointee outlives `'a` and no other borrow of the
-            // Log exists for the duration of parsing.
-            let lg: &mut Log = unsafe { &mut *lg.as_ptr() };
             lg.add_warning_fmt_line_col(
                 self.filename,
                 warning.location.line,
@@ -2884,9 +2875,6 @@ impl<'a> ParserOptions<'a> {
 
     pub(crate) fn warn_fmt(&self, args: fmt::Arguments<'_>, line: u32, column: u32) {
         if let Some(lg) = self.logger {
-            // SAFETY: see `warn` — `logger` carries `*mut Log` provenance from a
-            // unique `&'a mut Log`; no other borrow exists during this call.
-            let lg: &mut Log = unsafe { &mut *lg.as_ptr() };
             lg.add_warning_fmt_line_col(self.filename, line, column, args);
         }
     }
@@ -2899,21 +2887,18 @@ impl<'a> ParserOptions<'a> {
         notes: Box<[bun_ast::Data]>,
     ) {
         if let Some(lg) = self.logger {
-            // SAFETY: see `warn`.
-            let lg: &mut Log = unsafe { &mut *lg.as_ptr() };
             lg.add_warning_fmt_line_col_with_notes(self.filename, line, column, args, notes);
         }
     }
 
-    pub fn default(log: Option<&'a mut Log>) -> ParserOptions<'a> {
+    pub fn default(log: Option<&'a Log>) -> ParserOptions<'a> {
         ParserOptions {
             filename: b"",
             css_modules: None,
             source_index: 0,
             error_recovery: false,
-            logger: log.map(core::ptr::NonNull::from),
+            logger: log,
             flags: ParserFlags::default(),
-            _lt: core::marker::PhantomData,
         }
     }
 }
@@ -2987,7 +2972,7 @@ pub struct Parser<'a, 'bump> {
     pub(crate) stop_before: Delimiters,
     pub(crate) flags: ParserOpts,
     pub(crate) import_records: Option<&'a mut Vec<ImportRecord<'bump>>>,
-    pub(crate) extra: Option<&'a mut ParserExtra>,
+    pub(crate) extra: Option<&'a mut ParserExtra<'bump>>,
 }
 
 impl<'a, 'bump> Parser<'a, 'bump> {
@@ -3024,8 +3009,7 @@ impl<'a, 'bump> Parser<'a, 'bump> {
             let inner_index = u32::try_from(symbols.len()).unwrap();
             symbols.push(bun_ast::Symbol {
                 kind: bun_ast::SymbolKind::LocalCss,
-                // `name` points into the parser source or arena, which outlive the symbol table.
-                original_name: name.into(),
+                original_name: name,
                 ..Default::default()
             });
             *entry = LocalEntry {
@@ -3083,7 +3067,7 @@ impl<'a, 'bump> Parser<'a, 'bump> {
         input: &'a mut ParserInput<'bump>,
         import_records: Option<&'a mut Vec<ImportRecord<'bump>>>,
         flags: ParserOpts,
-        extra: Option<&'a mut ParserExtra>,
+        extra: Option<&'a mut ParserExtra<'bump>>,
     ) -> Self {
         Parser {
             input,

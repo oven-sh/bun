@@ -18,6 +18,20 @@ const both = {
 });`,
 };
 
+function packageAndChain(name: string, length: number) {
+  const files: Record<string, string> = {
+    [`node_modules/${name}/package.json`]: `{ "name": "${name}", "version": "1.0.0", "main": "./main.mjs", "module": "./module.mjs" }`,
+    [`node_modules/${name}/main.mjs`]: `import text from "./words.txt" with { type: "text" };
+(globalThis.seen ??= []).push(text === "words" ? "text" : "path");`,
+    [`node_modules/${name}/module.mjs`]: `(globalThis.seen ??= []).push("module");`,
+    [`node_modules/${name}/words.txt`]: "words",
+    [`${name}${length}.mjs`]: `import path from "./node_modules/${name}/words.txt" with { type: "file" };
+(globalThis.seen ??= []).push(path === "words" ? "text" : "path");`,
+  };
+  for (let at = 1; at < length; at++) files[`${name}${at}.mjs`] = `import "./${name}${at + 1}.mjs";`;
+  return files;
+}
+
 buildBothWays("compile/aot/which file of a package", {
   'import of a package with "main" and "module"': {
     files: {
@@ -45,6 +59,55 @@ console.log(which(), required());`,
       ...both,
     },
     prints: "main main\n",
+  },
+  // A build without `aot` gives both imports the "main" of one of the packages. `bun main.ts` gives each its own.
+  'two packages with one file in "module", and something requires both': {
+    files: {
+      "main.ts": `import "./imports.mjs";`,
+      "imports.mjs": `import { name as one } from "one";
+import { name as two } from "two";
+import { required } from "./required.cjs";
+console.log(one, two, (await import("two")).name, ...required());`,
+      "required.cjs": `exports.required = () => [require("one").name, require("two").name];`,
+      "node_modules/one/package.json": `{ "name": "one", "version": "1.0.0", "main": "./main.js", "module": "../shared.mjs" }`,
+      "node_modules/one/main.js": `exports.name = "one";`,
+      "node_modules/two/package.json": `{ "name": "two", "version": "1.0.0", "main": "./main.js", "module": "../shared.mjs" }`,
+      "node_modules/two/main.js": `exports.name = "two";`,
+      "node_modules/shared.mjs": `export const name = "shared";`,
+    },
+    differs: { stdout: "one two two one two\n" },
+  },
+  // The path of a file is that file. A build without `aot` gives the import of the package the same file.
+  'an import of a package, and an import of the file in its "module"': {
+    files: {
+      "main.ts": `import "./imports.mjs";`,
+      "imports.mjs": `import { which } from "both";
+import { which as whichFile } from "./node_modules/both/lib/esm/main.js";
+import { required } from "./required.cjs";
+console.log(which(), whichFile(), required());`,
+      "required.cjs": `exports.required = () => require("both").which();`,
+      ...both,
+    },
+    differs: { stdout: "main module main\n" },
+  },
+  // The first load of a file decides its type. The "main" imports the file sooner than the end of the chain does. A build without `aot` gives each import its own type.
+  'a file that the "main" of a package imports as text, and the end of a chain of files as a path': {
+    files: {
+      "main.ts": `import "./imports.mjs";`,
+      "imports.mjs": `import "./requires.mjs";
+import "one";
+import "./one1.mjs";
+import "./two1.mjs";
+import "two";
+import "./three1.mjs";
+import "three";
+console.log(...globalThis.seen);`,
+      "requires.mjs": `globalThis.required = () => [require("one"), require("two"), require("three")];`,
+      ...packageAndChain("one", 5),
+      ...packageAndChain("two", 5),
+      ...packageAndChain("three", 4),
+    },
+    differs: { stdout: "text text text text text text\n" },
   },
   'a package with "module" alone, and one with "main" alone': {
     files: {

@@ -78,7 +78,7 @@ impl MemoryAccessor {
                 -2 => break,
                 -1 => {
                     // Not cached: after fork() a stale pid would target the wrong process.
-                    let pid = crate::output::getpid();
+                    let pid = crate::ffi::getpid();
                     let local = libc::iovec {
                         iov_base: buf.as_mut_ptr().cast(),
                         iov_len: buf.len(),
@@ -640,14 +640,10 @@ pub(crate) fn capture_current(first_address: Option<usize>, out: &mut [usize]) -
 #[cfg(windows)]
 pub fn with_current_context<R>(run: impl FnOnce(usize, &bun_windows_sys::CONTEXT) -> R) -> R {
     unsafe extern "system" {
-        fn RtlCaptureContext(context: *mut bun_windows_sys::CONTEXT);
+        safe fn RtlCaptureContext(context: &mut bun_windows_sys::CONTEXT);
     }
-    let mut context = core::mem::MaybeUninit::<bun_windows_sys::CONTEXT>::zeroed();
-    // SAFETY: the pointer is valid for a write of a whole CONTEXT, which all-zero bytes are a value of
-    let context = unsafe {
-        RtlCaptureContext(context.as_mut_ptr());
-        context.assume_init()
-    };
+    let mut context = crate::ffi::zeroed();
+    RtlCaptureContext(&mut context);
     #[cfg(target_arch = "x86_64")]
     let pc = context.Rip;
     #[cfg(target_arch = "aarch64")]

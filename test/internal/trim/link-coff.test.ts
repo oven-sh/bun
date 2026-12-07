@@ -1,6 +1,6 @@
 import { trimExecutable } from "bun:internal-for-testing";
 import { expect, setDefaultTimeout, test } from "bun:test";
-import { tempDir } from "harness";
+import { isCI, tempDir } from "harness";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BuildError } from "../../../scripts/build/error.ts";
@@ -93,7 +93,8 @@ import {
   writeLinkInputs,
 } from "./toy-program.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 const testFile = "link-coff.test.ts";
 if (linkSkipReason !== undefined) skipNotice(testFile, linkSkipReason);

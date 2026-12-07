@@ -177,7 +177,7 @@ test("import whose transpile log holds a resolve error rejects with a ResolveMes
     },
     {
       name: "BuildMessage",
-      message: '"MacroNotFound" error in macro',
+      message: "The macro failed: MacroNotFound",
     },
   ]);
 });

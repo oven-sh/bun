@@ -1280,15 +1280,15 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if self.instantiation_limit_hits != 0
-            && let Some(&(under, known, is_tainted)) =
+            && let Some(&(under, known, tainted_under)) =
                 self.instantiations_up_to_a_limit.get(&(ty, mapper))
             && (under == 0 || under == serial)
+            && tainted_under.is_none_or(|outermost| outermost == self.serial_of_outermost())
         {
             // A cache hit records the same marks as recomputing it would.
             self.instantiation_limit_hits += 1;
-            if is_tainted {
-                self.note_limit();
-                self.mark_tainted_from(0);
+            if tainted_under.is_some() {
+                self.mark_tainted_by_limit();
             }
             return known;
         }
@@ -1379,8 +1379,9 @@ impl<'p, 's> Checker<'p, 's> {
                 // Otherwise `cache[key] = result`, which `popActiveMapper` clears.
                 if self.cycles == cycles_before && hit_the_limit && (is_stored || serial != 0) {
                     let under = if is_stored { 0 } else { serial };
+                    let tainted_under = is_tainted.then(|| self.serial_of_outermost());
                     self.instantiations_up_to_a_limit
-                        .insert((ty, mapper), (under, result, is_tainted));
+                        .insert((ty, mapper), (under, result, tainted_under));
                 }
                 result
             }

@@ -18,19 +18,25 @@ There's no new syntax and nothing to annotate. TypeScript, JavaScript and npm pa
 
 ## What to expect
 
-Under `bun run`, and in an executable from [`bun build --compile`](/compiler/executables), your code starts in an interpreter and a JIT compiles the hot functions while the program runs. `bun compile` does that work at build time. It follows the imports from your entry point, type checks your TypeScript, and works out which objects reach each variable and which function each call reaches. Then it generates machine code for every function the program can reach, npm packages included, and puts it into a copy of the Bun runtime. The executable has no JIT.
+With `bun run` or [`bun build --compile`](/compiler/executables), your code starts in an interpreter, and a JIT compiles the hot functions while the program runs. `bun compile` does that work at build time:
+
+1. It follows the imports from your entry point and type checks your TypeScript.
+2. It works out which objects reach each variable and which function each call reaches.
+3. It generates machine code for every function your program can reach, npm packages included, and adds it to a copy of the Bun runtime.
+
+The executable runs without a JIT.
 
 What you get:
 
 - Your program starts faster. There's no source to parse and nothing to warm up.
-- A large application uses less memory, and a tiny program uses about as much as without AoT. The process has no bytecode, no JIT-compiled code and no profiling data.
+- A large application uses less memory, because the process has no bytecode, JIT-compiled code or profiling data. A tiny program uses about the same as before.
 - Typed code runs faster. A property access is one load from a fixed offset, like a struct field in Go or Rust.
-- A small program's file is smaller, because it leaves out the `bun` command line and the JIT. In a large program, the machine code can outweigh that. [`--trim`](/compiler/size) removes the Bun APIs you don't use.
+- A small program gets a smaller file, because the executable leaves out the `bun` CLI and the JIT. In a large program, the machine code can outweigh that. [`--trim`](/compiler/size) removes the Bun APIs you don't use.
 
 What it costs:
 
 - The build takes longer, and nothing is cached between builds.
-- Untyped code can run slower than under the JIT. A JIT learns which objects show up at each property access by watching the program run. The compiler has to prove it at build time. Where it can't, the code looks the property up at run time. [`bun compile --explain`](/compiler/explain) lists that code, worst first, with a fix for each.
+- Untyped code can run slower than under the JIT. A JIT learns the shape of your objects by watching the program run, but the compiler has to prove it at build time. Where it can't, the code looks properties up at runtime. [`bun compile --explain`](/compiler/explain) lists those lines, worst first, with a fix for each.
 - [A few things differ from `bun run`](/compiler/compatibility).
 
 ## When to stay with the JIT
@@ -39,10 +45,10 @@ What it costs:
 - You build on one platform and deploy to another. `bun compile` only builds for the platform it runs on, so run it in CI or in a container.
 - A library generates its hot code with `new Function`, as some validators and serializers do. [That code is interpreted](/compiler/compatibility#code-from-strings).
 - A dependency replaces methods of [built-in objects](/compiler/compatibility#built-in-objects-are-read-only). Assigning to `Array.prototype.push` throws a `TypeError`.
-- Your program spends its time in [WebAssembly](/compiler/compatibility#webassembly) that it downloads or assembles at run time.
+- Your program spends its time in [WebAssembly](/compiler/compatibility#webassembly) that it downloads or generates at runtime.
 - You need [breakpoints](/compiler/debugging) in the executable.
 
-If you aren't sure, build both ways and put both under the same load. With `--no-aot`, the executable holds your JavaScript and runs it with the JIT.
+If you aren't sure, build both ways and put both under the same load. With `--no-aot`, the executable contains your JavaScript and runs it with the JIT.
 
 ```bash terminal icon="terminal"
 bun compile --no-aot ./server.ts --outfile server-jit
@@ -67,11 +73,19 @@ bun compile ./server.ts --outfile server-aot
   </Tab>
 </Tabs>
 
-`bun compile` is short for `bun build --compile --aot` and takes the same flags. Without an entry point, it builds the file that `"bin"` in `package.json` points to, then `"module"`, then `"main"`, then `index.ts`.
+`bun compile` is short for `bun build --compile --aot` and takes the same flags. Without an entry point, it uses the first of `"bin"`, `"module"` and `"main"` that `package.json` sets, or `index.ts` if there are none.
 
-The entry point can also be the name of a command-line tool that an installed package provides. `bun compile rollup` builds the file that `bun run rollup` runs: the `"bin"` entry named `rollup` in `node_modules/rollup/package.json`, or else what `node_modules/.bin/rollup` points to. The build prints which file that is. A source file of that name in the working directory, such as `rollup.ts`, is compiled instead. `bun build --compile rollup` still resolves the name the way an `import` does, to the package's library.
+### Compile a CLI from npm
 
-If the package has no `"bin"` entry of that name, the build prints a note and compiles the package's library, which usually does nothing when it runs by itself.
+Pass the name of a command-line tool that an installed package provides:
+
+```bash terminal icon="terminal"
+bun compile rollup
+```
+
+Bun compiles the `"bin"` entry named `rollup` in `node_modules/rollup/package.json`, or else the file that `node_modules/.bin/rollup` points to. The build prints which file it picked. If the working directory has a source file with that name, like `rollup.ts`, Bun compiles that file instead.
+
+If the package has no such tool, Bun prints a note and compiles the library that `import "rollup"` loads. `bun build --compile rollup` always compiles the library.
 
 ### Type errors stop the build
 
@@ -108,22 +122,28 @@ During development, [`bun run --aot`](/compiler/debugging) runs the same checks 
 
 ### Harden the compiled code
 
-The compiler leaves out every check that it can prove isn't needed. If a proof were wrong, which would be a bug in Bun, the program could read or write memory that it shouldn't. So every build checks the type of a value where it enters a place whose type is proven, such as a parameter, a field or a variable. `--aot-harden` adds more checks, for programs that handle untrusted input.
+The compiler removes every check that it can prove isn't needed. A bug in such a proof could make your program read or write the wrong memory. As a safeguard, every build checks a value's type when it enters a parameter, field or variable whose type the compiler has proven.
+
+For programs that handle untrusted input, `--aot-harden` adds more checks:
 
 ```bash terminal icon="terminal"
 bun compile ./server.ts --aot-harden=proof-checks,ignore-told-ranges
 ```
 
-| Name                 | What it adds                                                                                                                                   | A tight loop over typed objects |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| `proof-checks`       | Checks the type again at each read, and checks again what the compiler remembers from earlier code. Objects stay on the heap, not on the stack | Runs about 5 times slower       |
-| `ignore-told-ranges` | Checks every index against the length, where the index is used                                                                                 | Runs about 1.7 times slower     |
+| Name                 | What it does                                                                                                            | A tight loop over typed objects |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `proof-checks`       | Checks types again at every read, re-checks facts from earlier code, and keeps objects on the heap instead of the stack | Runs about 5 times slower       |
+| `ignore-told-ranges` | Checks every index against the length where it's used                                                                   | Runs about 1.7 times slower     |
 
-A check that fails prints `internal AOT error` with the place in your code, then Bun's crash report, and aborts the process. The program can't catch it. Neither name is on by default, and neither changes what a correct program does. `proof-checks` tests what the compiler believes about values and runs the compiler's own verifier over the build. It doesn't find every compiler mistake. In `Bun.build`, pass `compile: { aot: true, aotHarden: ["proof-checks"] }`.
+Both are off by default, and neither changes what a correct program does. They don't catch every compiler bug.
+
+When a check fails, the process prints `internal AOT error` with the location in your code and a crash report, then aborts. Your program can't catch it.
+
+In `Bun.build`, pass `compile: { aot: true, aotHarden: ["proof-checks"] }`.
 
 ### Order the executable by a recorded start
 
-`--aot-order` is profile-guided optimization (PGO) for how the executable is laid out. Run it once to record which functions a start uses, then build again with that profile. Bun places the machine code of those functions next to each other, and the strings, constants and object layouts they use too, so a cold start reads less of the file from disk.
+`--aot-order` is profile-guided optimization (PGO) for the layout of the executable. Record which functions run at startup, then build again with that profile. Bun places their machine code and data next to each other, so a cold start reads less of the file from disk.
 
 In one large CLI application, cold start went from 1.67s to 0.69s and memory at startup dropped by 66 MB.
 
@@ -147,15 +167,12 @@ await Bun.build({
 });
 ```
 
-- **Record the start you want to speed up.** A start of another kind gains less.
-- **Several profiles** cover several ways of starting the app: `--aot-order=interactive.order,oneshot.order`. List the most important one first. A function that more than one of them lists lies where the first one lists it.
-- **Profiles keep working as your code changes.** A function that is gone or renamed is skipped, and new code goes behind the recorded code. A build that differs in a version or a date alone, that runs in another folder, or whose files were moved or renamed, finds every function.
-- **Only an executable built with `--aot-record-order` can record.** Every other one has no recorder and reads no environment variable for it.
-- **Only the layout changes.** No function is compiled differently, and builds stay reproducible. The profile contains module paths and function names, not source code.
-- **On Linux, the executable asks for that part of the file when it starts**, so a cold start waits for the disk once and not for one page after the other.
-- A profile that can't be read is an error. A file that isn't a profile prints a warning, and nothing is placed by it. So does a profile of another program, which lists none of this program's functions. A profile that was cut off is used as far as it goes.
-- `%p` in `BUN_AOT_ORDER_OUT` becomes the process id. `Worker` threads are recorded too. A run that records is several times slower.
-- Recording works on Linux.
+- **Record the startup you want to speed up.** Other ways of starting the program gain less.
+- **Several profiles** cover several ways of starting the app: `--aot-order=interactive.order,oneshot.order`. List the most important one first.
+- **Profiles keep working as your code changes.** Bun skips functions that you removed or renamed, and puts new code after the recorded code. Moving or renaming files is fine.
+- **Only the layout changes.** The program behaves the same, and builds stay reproducible. The profile contains module paths and function names, not source code.
+- Recording works on Linux, in executables built with `--aot-record-order`. A recording run is several times slower.
+- `%p` in `BUN_AOT_ORDER_OUT` becomes the process id. `Worker` threads are recorded too.
 
 ## Read next
 

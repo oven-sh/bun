@@ -5,11 +5,11 @@ pub mod ConcurrentTask;
 pub mod DeferredTaskQueue;
 pub mod EventLoopTimer;
 
+pub enum LinkedSignatures {}
+
 // ────────────────────────────────────────────────────────────────────────────
 // AnyEventLoop / MiniEventLoop.
-// `EventLoopHandle::set_as_parent_of` wires the parent. The Windows-only `uv_loop` projection
-// lives on `EventLoopHandle::uv_loop` (`#[cfg(windows)]`); the POSIX build is
-// gate-free.
+// `EventLoopHandle::set_as_parent_of` wires the parent.
 // ────────────────────────────────────────────────────────────────────────────
 
 #[path = "MiniEventLoop.rs"]
@@ -41,14 +41,13 @@ pub use bun_io::PipeReadScratch;
 // `jsc::VirtualMachine` directly. Owner is an erased `*mut jsc::EventLoop`;
 // `bun_jsc::event_loop` provides the `Jsc` arm.
 bun_dispatch::link_interface! {
-    pub JsEventLoop[Jsc] {
+    pub JsEventLoop &[Jsc] {
         // Changes when the loop runs a task, a timer, or I/O, but not when it drains microtasks.
         fn iteration_number() -> u64;
         fn uws_loop() -> &'static bun_uws::Loop;
         fn event_loop_ctx() -> bun_io::EventLoopCtx;
         fn tick();
         fn auto_tick();
-        fn auto_tick_active();
         fn global_object() -> *mut ();
         fn bun_vm() -> *mut ();
         fn enter();

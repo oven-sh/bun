@@ -3,6 +3,7 @@
 //
 //   bun test/aot/tools/ir-test-from-source.ts main.ts > main.ir        needs testaot: $TESTAOT, or beside the Bun that runs this
 //
+// The front end is $FRONT_END, or the Bun that runs this.
 // The source comes first, as comments, then a header that prints the code that the walk builds for every function, then the records with ids from 0: those of the
 // program's files, the library functions that Link does not call unreached, and what either names. A library function that is only named
 // has a body that ends at once.
@@ -12,7 +13,7 @@
 import { bunEnv, bunExe, tempDir } from "harness";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { testaot, toolEnv } from "../shell/tools";
+import { frontEnd, testaot, toolEnv } from "../shell/tools";
 
 /** `written`: a file that counts as success where it is there, whatever the exit code. What a signal has ended has not succeeded. */
 function run(cmd: string[], cwd: string, env: typeof bunEnv, written?: string) {
@@ -77,7 +78,7 @@ export function recordsOfSource(source: string, keepsLibrary = true) {
   const flags = /^\/\/ Flags:.* --aot-erase-types\b/m.test(sourceText) ? ["--aot-erase-types"] : [];
   run(
     // Only the program is wanted. The executable is as large as Bun, and writing it takes longer than the build.
-    [bunExe(), "compile", ...flags, `--aot-out=${program}`, "--aot-testing=NoExecutable", basename(source)],
+    [resolve(frontEnd ?? bunExe()), "compile", ...flags, `--aot-out=${program}`, "--aot-testing=NoExecutable", basename(source)],
     dirname(resolve(source)),
     bunEnv,
     program,
@@ -197,7 +198,11 @@ export function recordsOfSource(source: string, keepsLibrary = true) {
 if (import.meta.main) {
   const source = process.argv[2];
   if (!source || !testaot) {
-    console.error(source ? "there is no testaot" : "usage: bun test/aot/tools/ir-test-from-source.ts <source file>");
+    console.error(
+      source
+        ? "testaot not found: set $TESTAOT, or put testaot next to the Bun that runs this"
+        : "usage: bun test/aot/tools/ir-test-from-source.ts <source file>",
+    );
     process.exit(2);
   }
   const { text, unknownIDs } = recordsOfSource(source);

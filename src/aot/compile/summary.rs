@@ -4,6 +4,7 @@ use crate::ir::{InParallel, collect_from_each, for_each_mut};
 use crate::link::ProgramModule;
 use crate::load::contents::entry_points::NameOfLoad;
 use crate::load::contents::worker_entries::source_path_of;
+use crate::load::installed_packages::{InstalledPackages, is_loose_in_node_modules};
 use crate::load::sources::SourceKind;
 use crate::load::{
     EntryPointKind, PerProject, ProgramFile, ProjectId, Sources, file_size, is_host_path,
@@ -11,7 +12,7 @@ use crate::load::{
 };
 use crate::module_keys::path_without_form;
 use crate::modules::{ModuleGraph, ModuleRef, SiteAnswer};
-use crate::report::{FunctionSources, ModuleOrigin, ModuleSource, SourceTexts};
+use crate::report::{ModuleOrigin, ModuleSource, SourceTexts};
 use crate::statistics::{Stage, StepClock};
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::erasure::PackedTypeRanges;
@@ -22,7 +23,6 @@ use bun_sema::util::SharedSort;
 use bun_sema_driver::host::to_native;
 use rustc_hash::FxHashMap;
 use std::ops::Range;
-use std::sync::Arc;
 
 pub(super) fn collect_entry_point_paths(
     project: &LoadedProject<'_, '_>,
@@ -281,6 +281,7 @@ pub(super) fn collect_folder_paths(
 
 pub(super) fn collect_source_texts(
     projects: &PerProject<ProgramView<'_, '_>>,
+    packages: &InstalledPackages<'_>,
     modules: &[ProgramModule],
     erased_ranges_by_file: &FxHashMap<ProgramFile, PackedTypeRanges>,
     runs_tests: bool,
@@ -300,6 +301,7 @@ pub(super) fn collect_source_texts(
     for_each_mut(&mut slots, in_parallel, &|slot| {
         slot.source = create_module_source(
             projects,
+            packages,
             slot.module,
             erased_ranges_by_file,
             holds_function_sources,
@@ -340,7 +342,7 @@ fn hold_function_sources(
     projects: &PerProject<ProgramView<'_, '_>>,
     slots: &mut [Slot],
     in_parallel: InParallel<'_>,
-) -> Arc<FunctionSources> {
+) -> Box<[u8]> {
     let mut parts: Vec<Range<usize>> = Vec::with_capacity(slots.len());
     let mut end = 0;
     for slot in &*slots {
@@ -364,18 +366,18 @@ fn hold_function_sources(
             source.remove_types_from(text_of(projects, file), place);
         }
     });
-    let sources = Arc::new(FunctionSources::new(bytes.into_boxed_slice()));
     for (slot, part) in slots.iter_mut().zip(parts) {
         if slot.holds_function_source {
             let source = slot.source.take();
-            slot.source = source.map(|source| source.with_function_source_in(&sources, part));
+            slot.source = source.map(|source| source.with_function_source_at(part));
         }
     }
-    sources
+    bytes.into_boxed_slice()
 }
 
 fn create_module_source(
     projects: &PerProject<ProgramView<'_, '_>>,
+    packages: &InstalledPackages<'_>,
     module: ProgramModule,
     erased_ranges_by_file: &FxHashMap<ProgramFile, PackedTypeRanges>,
     holds_function_sources: bool,
@@ -393,9 +395,9 @@ fn create_module_source(
     }
     let text = &files.hir(file).text[..];
     let types = erased_ranges_by_file.get(&program_file).cloned();
-    let origin = find_module_origin(view, program_file);
     let path = view.sources.diagnostic_path(file);
     let path_on_disk = files.module(file).file_name();
+    let (origin, package_name) = find_origin_and_package(view, packages, program_file);
     // Whoever wants a text that is held apart from its function source compares it with what is on disk then.
     let is_on_disk = project == ProjectId::Application
         && match types {
@@ -407,7 +409,38 @@ fn create_module_source(
         true => ModuleSource::new_on_disk(path, path_on_disk, text),
         false => ModuleSource::new(path, text),
     };
-    Some(source.with_function_source(types).with_origin(origin))
+    let source = source.with_function_source(types).with_origin(origin);
+    Some(source.with_package_name(package_name))
+}
+
+pub(super) fn find_origin_and_package(
+    view: ProgramView<'_, '_>,
+    packages: &InstalledPackages<'_>,
+    file: ProgramFile,
+) -> (ModuleOrigin, Option<Box<[u8]>>) {
+    let origin = find_module_origin(view, file);
+    if origin == ModuleOrigin::Runtime {
+        return (origin, None);
+    }
+    let path_of = |file| view.files().module(file).file_name();
+    let path = path_of(file.file);
+    let name = packages.name_of_package_with(path);
+    let is_in_package = match origin {
+        ModuleOrigin::Dependency => name.is_some() || is_loose_in_node_modules(path),
+        // A relative path can lead into `node_modules` too.
+        _ => {
+            let (all, found) = (
+                view.files().entry_points(),
+                view.sources.found_entry_point_count(),
+            );
+            let written = all[..all.len().saturating_sub(found)].iter();
+            name.is_some() && packages.is_installed_apart_from(path, written.map(|&it| path_of(it)))
+        }
+    };
+    match is_in_package {
+        true => (ModuleOrigin::Dependency, name),
+        false => (ModuleOrigin::Program, None),
+    }
 }
 
 fn find_module_origin(view: ProgramView<'_, '_>, file: ProgramFile) -> ModuleOrigin {

@@ -212,6 +212,15 @@ impl TextDecoder {
         Ok(decoded)
     }
 
+    /// All of `bytes`, as with `fatal` and `ignoreBOM`. On any thread.
+    pub(crate) fn decode_strictly(
+        encoding: EncodingLabel,
+        bytes: &[u8],
+    ) -> Result<Vec<u16>, strings::ToUTF16Error> {
+        let mut decoder = encoding.encoding_rs().new_decoder_without_bom_handling();
+        Self::decode_with_encoding_rs::<true>(true, &mut decoder, bytes)
+    }
+
     /// Not thrown here: to throw can run a debugger's JavaScript, which can reach the decoder.
     #[cold]
     fn invalid_data<'a>(&self, heap: &JsHeap<'a>) -> bindgen::Error<'a> {
@@ -553,11 +562,10 @@ pub(crate) extern "C" fn TextDecoder__createForStream(
 /// `TextDecoderStream.prototype.encoding`.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn TextDecoder__encodingToJS(
-    global: &JSGlobalObject,
+    heap: &JsHeap<'_>,
     encoding: EncodingLabel,
 ) -> JSValue {
-    // SAFETY: a host function of a stream called this with no `JsScope` borrowed.
-    unsafe { JsScope::with(global.as_mut_ptr(), |cx| encoding.to_js(&cx.heap).to_js()) }
+    encoding.to_js(heap).to_js()
 }
 
 #[unsafe(no_mangle)]

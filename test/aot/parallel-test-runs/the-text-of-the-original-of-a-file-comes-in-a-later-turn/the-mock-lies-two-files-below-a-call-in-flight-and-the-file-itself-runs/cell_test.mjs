@@ -1,7 +1,7 @@
 import { afterAll, test, vi } from "bun:test";
 
 // `bun test` undoes the mocks of a test file before it goes on to the next one. The load in flight then finds the file itself, and the factory of the mock below it is not called.
-// The call is made in the last hook of the file, so that no file is read between the call and the end: the end of this file always comes first.
+// The call is made in the last hook of the file, so that the end of this file comes first unless the machine is busy.
 test("the test ends in front of the call", () => {
   console.log("the test ends");
 });

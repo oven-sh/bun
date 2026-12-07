@@ -44,7 +44,7 @@ async function price(name: string) {
       run([bun, "build", "--compile", "--aot", word, "program.ts", "--outfile", join(folder, out)], folder, 300);
     const built = await build("as-built", "--explain=guards");
     if (built.code !== 0) return [name, "stops"];
-    const guards = /^note: (\d+) type guards? can fail/m.exec(built.stdout + built.stderr)?.[1] ?? "0";
+    const guards = /^(\d+) type guards? can fail/m.exec(built.stdout + built.stderr)?.[1] ?? "0";
     const both = async () => [
       await run([bun, "program.ts"], folder, 90),
       await run([join(folder, "as-built")], folder, 90),

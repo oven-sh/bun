@@ -1264,6 +1264,8 @@ impl RecordBuilder<'_, '_, '_> {
                 let own = ModuleRef::File(file.file);
                 record.flags |= self.planned_flags(file.project, own);
                 record.exposes_global_object = graph.exposes_global_object(own);
+                record.exports_are_read_off_module_object =
+                    graph.commonjs().uses_module_object(own);
                 record.requests = self.build_requests(file.project, own);
                 record.exports_variable = input.exports_variable(ProgramModule::File(file));
             }

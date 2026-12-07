@@ -51,7 +51,7 @@ test.concurrent("glob entry under a missing directory reports the errno name and
   const { stderr, exitCode } = await runInstall(String(dir));
 
   expect(errorLines(stderr)).toEqual([
-    `error: Failed to run workspace pattern ${entry} due to error ENOENT (open "${join(String(dir), "missing")}")`,
+    `error: Failed to run workspace pattern ${entry}: ENOENT (open "${join(String(dir), "missing")}")`,
   ]);
   expect(exitCode).toBe(1);
 });
@@ -73,7 +73,7 @@ test.concurrent.skipIf(isWindows || isRoot).each([
     const { stderr, exitCode } = await runInstall(String(dir));
 
     expect(errorLines(stderr)).toEqual([
-      `error: Failed to run workspace pattern pkgs/* due to error EACCES (${syscall} "${join(String(dir), "pkgs", failedOn)}")`,
+      `error: Failed to run workspace pattern pkgs/*: EACCES (${syscall} "${join(String(dir), "pkgs", failedOn)}")`,
     ]);
     expect(exitCode).toBe(1);
   } finally {
@@ -117,9 +117,7 @@ test.concurrent("glob entry that fails when bun add writes package.json back is 
 
   // bun asked for the tarball, so the first walk passed.
   expect(tarballRequested).toBe(true);
-  expect(errorLines(stderr)).toEqual([
-    `error: Failed to run workspace pattern ${entry} due to error ENOENT (open "${extra}")`,
-  ]);
+  expect(errorLines(stderr)).toEqual([`error: Failed to run workspace pattern ${entry}: ENOENT (open "${extra}")`]);
   expect(exitCode).toBe(1);
 });
 

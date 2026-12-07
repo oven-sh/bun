@@ -1520,7 +1520,8 @@ export class BufferSourceType extends Type {
     return new RefType(
       "Bun::Bindgen::IDLArrayBufferRef",
       this.tsType,
-      "bun_jsc::JSCArrayBuffer",
+      "bun_core::ExternalShared<bun_jsc::JSCArrayBuffer>",
+      "adopt",
       null,
       bufferSourceKinds,
       sharedBuffers,
@@ -1776,7 +1777,9 @@ export class VariadicType extends Type {
 export class RefType extends Type {
   readonly idlType: string;
   readonly tsType: string;
-  readonly pointee: string;
+  readonly handle: string;
+  /** The function of `handle` that takes ownership of a ref without incrementing the refcount. */
+  readonly adopt: string;
   readonly header: string | null;
   readonly #valueKinds: ValueKinds;
   readonly #refuses: string | null;
@@ -1785,7 +1788,8 @@ export class RefType extends Type {
   constructor(
     idlType: string,
     tsType: string,
-    pointee: string,
+    handle: string,
+    adopt: string,
     header: string | null,
     valueKinds: ValueKinds,
     refuses: string | null,
@@ -1794,7 +1798,8 @@ export class RefType extends Type {
     super();
     this.idlType = idlType;
     this.tsType = tsType;
-    this.pointee = pointee;
+    this.handle = handle;
+    this.adopt = adopt;
     this.header = header;
     this.#valueKinds = valueKinds;
     this.#refuses = refuses;
@@ -1826,10 +1831,10 @@ export class RefType extends Type {
     return "*mut core::ffi::c_void";
   }
   rustType(): string {
-    return `bun_core::ExternalShared<${this.pointee}>`;
+    return this.handle;
   }
   rustFromExtern(expr: string): string {
-    return `bun_core::ExternalShared::<${this.pointee}>::adopt(${expr}.cast())`;
+    return `<${this.handle}>::${this.adopt}(${expr}.cast())`;
   }
 }
 
@@ -3425,6 +3430,8 @@ export interface ClassOptions extends ClassTableColumns {
   protoCaller?: string;
   /** Traits to bring into scope, for members that are trait methods. */
   rustTraits?: readonly string[];
+  /** With `refCounted`: the `Deref` target of the struct, whose methods implement the members. */
+  rustTarget?: string;
   /** The prototype inherits from `Error.prototype` instead of `Object.prototype`, and its `name` is the class's. */
   prototypeBase?: "Error";
   /** A WebIDL interface, as WebCore's bindings make one. See "webIDL" in the docs. */
@@ -3759,6 +3766,7 @@ export class ClassType extends NamedType {
   readonly overridesToJS: boolean;
   readonly final: boolean;
   readonly rustTraits: readonly string[];
+  readonly rustTarget: string;
   readonly forBind: boolean;
   readonly protoCaller: string | undefined;
   readonly illegalConstructor: boolean;
@@ -3799,6 +3807,7 @@ export class ClassType extends NamedType {
       "forBind",
       "protoCaller",
       "rustTraits",
+      "rustTarget",
       "prototypeBase",
       "webIDL",
       "configurable",
@@ -3912,6 +3921,8 @@ export class ClassType extends NamedType {
     assert(this.refCounted || !this.overridesToJS, "overridesToJS is only for a refCounted class");
     this.final = options.final ?? true;
     this.rustTraits = options.rustTraits ?? [];
+    assert(this.refCounted || !options.rustTarget, "rustTarget is only for a refCounted class");
+    this.rustTarget = options.rustTarget ?? this.rustPath;
     this.forBind = options.forBind ?? false;
     assert(
       !(this.forBind && options.prototypeBase),

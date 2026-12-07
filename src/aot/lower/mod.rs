@@ -60,7 +60,7 @@ use crate::ir::generated::MethodKind;
 use crate::ir::{FunctionId, FunctionKey};
 
 pub use self::context::{FileInputs, LoweringInputs, LoweringOptions, SourceKind};
-pub use self::fragment::{Fragment, ModuleFragment, NameOfHeir};
+pub use self::fragment::{AppendedText, Fragment, ModuleFragment, NameOfHeir};
 pub use self::layouts::{NamesCreatedOnExports, ObjectTypeKey};
 pub use self::module::{
     LeftOutDeclarations, LibraryFunctions, collect_library_functions, lower_file_that_throws,
@@ -73,6 +73,7 @@ pub(crate) use self::convert::FamilyFacts;
 #[cfg(test)]
 pub(crate) use self::fragment::FragmentBuilder;
 pub(crate) use self::module::{KeptBetweenWays, find_file_that_asks_mock};
+pub(crate) use self::positions::last_token_position;
 pub(crate) use self::tables::TaskState;
 pub(crate) use bun_sema::types::TypeId as CheckerTypeId;
 

@@ -5,6 +5,11 @@
 #include "BunBuiltinNames.h"
 #include "BunClientData.h"
 #include "JSEventEmitter.h"
+#include <wtf/Deque.h>
+
+#if OS(WINDOWS)
+#include <uv/version.h>
+#endif
 
 namespace Zig {
 class GlobalObject;
@@ -16,6 +21,25 @@ using namespace JSC;
 // Bytes. phys_footprint (Activity Monitor's number) on macOS, the resident set size elsewhere.
 extern "C" int getRSS(size_t* rss);
 extern "C" int getPeakRSS(size_t* peak);
+
+#if OS(WINDOWS)
+inline constexpr char reportedLibuvVersion[] = STRINGIZE_VALUE_OF(UV_VERSION_MAJOR) "." STRINGIZE_VALUE_OF(UV_VERSION_MINOR) "." STRINGIZE_VALUE_OF(UV_VERSION_PATCH);
+#else
+inline constexpr char reportedLibuvVersion[] = "1.48.0";
+#endif
+
+#if OS(WINDOWS)
+// Mirrors CpuUsage in src/sys/windows_format/cpu_time.rs. Times are in microseconds.
+struct CpuUsage {
+    uint64_t user { 0 };
+    uint64_t system { 0 };
+};
+static_assert(sizeof(CpuUsage) == 16);
+
+// Return 0 or a libuv error code.
+extern "C" int Bun__Process__getCpuUsage(CpuUsage*);
+extern "C" int Bun__Process__getThreadCpuUsage(CpuUsage*);
+#endif
 
 class Process : public WebCore::JSEventEmitter {
     using Base = WebCore::JSEventEmitter;
@@ -36,6 +60,10 @@ class Process : public WebCore::JSEventEmitter {
     WriteBarrier<JSObject> m_onWarning;
     // A function of the library: it hands native code what it kept for a tick. No tick runs once the process exits.
     WriteBarrier<JSObject> m_runsWhenProcessExits;
+    // Pairs: a message, and the descriptor that came with it or undefined.
+    WTF::Deque<WriteBarrier<Unknown>> m_heldChannelMessages;
+    bool m_holdsChannelEvents = false;
+    bool m_heldDisconnect = false;
 
     void installDefaultWarningListener(JSC::VM&);
 
@@ -72,7 +100,6 @@ public:
 
     JSValue constructNextTickFn(JSC::VM& vm, Zig::GlobalObject* globalObject);
     void queueNextTick(JSC::JSGlobalObject* globalObject, const ArgList& args);
-    void queueNextTick(JSC::JSGlobalObject* globalObject, JSValue);
     void queueNextTick(JSC::JSGlobalObject* globalObject, JSValue, JSValue);
 
     template<size_t NumArgs>
@@ -83,6 +110,12 @@ public:
     void emitOnNextTick(Zig::GlobalObject* globalObject, ASCIILiteral eventName, JSValue event);
 
     JSObject* ensureOnWarning(Zig::GlobalObject*);
+
+    // Opens the IPC channel ahead of the program, unless a preload did. What arrives waits for the first listener (node:cluster's Worker adds one for 'message'), as if that had opened it.
+    void openChannelOfClusterWorker(Zig::GlobalObject*);
+    bool holdMessage(JSValue message, JSValue fd);
+    bool holdDisconnect() { return m_heldDisconnect = m_holdsChannelEvents; }
+    void releaseChannelEvents();
 
     static JSValue emitWarningErrorInstance(JSC::JSGlobalObject* lexicalGlobalObject, JSValue errorInstance);
     static JSValue emitWarning(JSC::JSGlobalObject* lexicalGlobalObject, JSValue warning, JSValue type, JSValue code, JSValue ctor);

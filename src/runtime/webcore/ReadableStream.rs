@@ -842,6 +842,8 @@ pub struct NewSource<C: SourceContext> {
     consumer_context: Cell<jsc::ContextId>,
     /// The wrapper's `sinkOwner` slot holds that consumer, not the owner of a native sink.
     holds_consumer: Cell<bool>,
+    /// The wrapper's `lockedStream` slot held a stream when [`Self::start`] or [`Self::set_consumer`] last read it, and [`Self::finish_wrapper`] has not emptied it since. For [`Self::finish_from_pull`] and [`Self::settle_last`], which have no wrapper and would pay an FFI call to find a weak one: a node:stream Readable starts the source of the stream it took before it pulls, and nothing pulls from the source of a stream that a native sink locked.
+    has_locked_stream: Cell<bool>,
     /// Armed while this is the source of a stream script of a `Bun.ModuleGraph` was given: what it
     /// reads from (a file, a child's pipe nobody is reading) is closed with that graph. The same
     /// for a test file under `bun test --isolate`: a read that never ends would keep its buffer,
@@ -881,6 +883,7 @@ impl<C: SourceContext> NewSource<C> {
             reader_context: Cell::new(None),
             consumer_context: Cell::new(jsc::ContextId::NONE),
             holds_consumer: Cell::new(false),
+            has_locked_stream: Cell::new(false),
             abort_handle: jsc::AbortHandle::for_owner::<Self>(),
         })
     }
@@ -1107,6 +1110,13 @@ impl<C: SourceContext> NewSource<C> {
         }
     }
 
+    /// [`Self::finish`] without an error, from inside a pull. A source that is locked to no stream returns at once, where [`Self::finish`] would look its wrapper up first.
+    pub(crate) fn finish_from_pull(&self) {
+        if self.has_locked_stream.get() {
+            self.finish(None);
+        }
+    }
+
     /// [`Self::finish`] with the wrapper at hand. A source that is locked to no stream pays one load, and `error` runs only for a stream that takes it.
     #[inline]
     fn finish_wrapper(
@@ -1117,6 +1127,7 @@ impl<C: SourceContext> NewSource<C> {
         if C::js_locked_stream_get_cached(this_jsvalue).is_none() {
             return;
         }
+        self.has_locked_stream.set(false);
         // The source ended, so its consumer goes even when the stream is left open for a reader whose context stopped.
         self.clear_consumer();
         if !self.is_reader_live() {
@@ -1145,7 +1156,8 @@ impl<C: SourceContext> NewSource<C> {
     #[cold]
     fn settle_last(&self, pending: &streams::Pending, mut result: streams::Result<'_>) {
         // A cancel settles the pull and leaves the stream to whoever cancelled.
-        if pending.is_pending()
+        if self.has_locked_stream.get()
+            && pending.is_pending()
             && !self.cancelled.get()
             && let Some(this_jsvalue) = self.this_jsvalue.try_get()
         {
@@ -1252,6 +1264,8 @@ impl<C: SourceContext> NewSource<C> {
         let global_this = cx.global();
         self.global_this.set(global_this.into());
         self.reader_context.set(Some(cx.context().id()));
+        self.has_locked_stream
+            .set(C::js_locked_stream_get_cached(this_value.to_js()).is_some());
         match C::on_start(self) {
             streams::Start::Empty => Ok(JSValue::js_number(0.0)),
             streams::Start::Ready => Ok(JSValue::js_number(16384.0)),
@@ -1314,10 +1328,12 @@ impl<C: SourceContext> NewSource<C> {
     /// `setConsumer`: the node:stream Readable that took this source, kept in the `sinkOwner` slot for [`ReadableStream::error`] to fail until the source ends or is cancelled.
     pub fn set_consumer(&self, this_value: JsWrapper<'_, Self>, consumer: JsLocal<'_>) {
         let consumer = consumer.to_js();
+        let this_jsvalue = this_value.to_js();
+        self.has_locked_stream
+            .set(C::js_locked_stream_get_cached(this_jsvalue).is_some());
         if self.cancelled.get() || !consumer.is_object() {
             return;
         }
-        let this_jsvalue = this_value.to_js();
         // Anything else in the slot is a native sink's: its owner stays rooted across `detach_sink(..); sink.end(..)`.
         if !self.holds_consumer.get() && C::js_sink_owner_get_cached(this_jsvalue).is_some() {
             return;

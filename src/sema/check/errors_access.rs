@@ -10,7 +10,7 @@ use super::enclosing_declaration::Enclosing;
 use super::errors::is_close;
 use super::errors_names_and_exports::fully_qualified_name;
 use super::explain::Line;
-use super::sink::held;
+use super::sink::{Reported, held};
 use super::*;
 use crate::atom::written_name;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId};
@@ -948,6 +948,19 @@ impl<'p> Checker<'p, '_> {
             self.non_existent_properties.insert((file, e), true);
             return;
         }
+        let at = self.span_of_token(file, start);
+        // The first message stays as it is, unless a query in progress drops it.
+        let is_first = |it: &&Reported| {
+            (it.file, it.start) == (at.0, at.1)
+                && matches!(it.code, 2339 | 2550 | 2551 | 2568 | 2576 | 2812)
+        };
+        if created.is_some()
+            && !self.is_in_flow_loop()
+            && let Some(first) = self.reported.iter().find(is_first).cloned()
+        {
+            self.add_diagnostic(first);
+            return;
+        }
         self.reporting_nonexistent.push((file, e, self.stack.len()));
         let dropped = self.save_drops_reported();
         // In tsgo printing a type can close a cycle, so the first time this message is built `with_printer` isn't a
@@ -955,7 +968,6 @@ impl<'p> Checker<'p, '_> {
         // again here, which tsgo never has to do. That second time (`reprinting`) its types are printed behind the
         // barrier and don't count as a serialization level.
         let reprinting = std::mem::replace(&mut self.reprinting, created.is_some());
-        let at = self.span_of_token(file, start);
         let missing = self.declaration_name_at(file, start);
         // The static side and the promised type are queried for a `#x` by its source text, which isn't any property's
         // name.

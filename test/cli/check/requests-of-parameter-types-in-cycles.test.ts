@@ -718,6 +718,34 @@ export const second = make(steps => ({ id: 2, value: second.result }));
   },
 );
 
+test.concurrent.each([1, 8])(
+  "a property that a type in a cycle lacks is reported once at %d threads",
+  async threads => {
+    const files = {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, noImplicitAny: false },
+      }),
+      "client.ts": `export declare class Client {
+  $extends<M extends Record<string, Record<string, any>>>(x: { model: M }): { [K in keyof M]: M };
+}
+`,
+      "db.ts": `import { Client } from "./client";
+import { users } from "./users";
+export const db = new Client().$extends({ model: { users } });
+`,
+      "users.ts": `import { db } from "./db";
+export const users = {
+  async first() {
+    const { row } = db.missing();
+    return row;
+  },
+};
+`,
+    };
+    expect(await check(files, threads)).toEqual({ errors: ["users.ts(4,24) TS2339"], exitCode: 1 });
+  },
+);
+
 // Each file enters the cycle elsewhere, so only the first one in order may keep what it finds.
 test.concurrent.each([1, 2, 8])("a cycle through two files at %d threads", async threads => {
   const files = {

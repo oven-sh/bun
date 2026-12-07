@@ -33,10 +33,13 @@ function convertRustEnum(rust: string, names: string[]) {
 }
 
 async function run() {
-  const overlay = await Bun.build({ entrypoints: [join(base_dir, "client/overlay.css")], minify: true });
-  const overlayCss = await overlay.outputs[0].text();
   const devServerRust = readFileSync(join(base_dir, "dev_server/protocol.rs"), "utf-8");
   writeIfNotChanged(join(base_dir, "generated.ts"), convertRustEnum(devServerRust, ["IncomingMessageId", "MessageId"]));
+
+  // Not before generated.ts is there: in Bun 1.4.4, Bun.build() can miss a file that is newer than an earlier call.
+  const overlay = await Bun.build({ entrypoints: [join(base_dir, "client/overlay.css")], minify: true });
+  assert(overlay.outputs.length === 1, "must bundle to a single file");
+  const overlayCss = await overlay.outputs[0].text();
 
   const results = await Promise.allSettled(
     ["client", "server", "error"].map(async file => {

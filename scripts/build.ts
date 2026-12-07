@@ -93,7 +93,7 @@ async function main(): Promise<void> {
   const configureOnly = args.configureOnly || inspect !== undefined;
   // Only the build's commands use the network, and behind a silent-drop
   // firewall the probe takes its whole 2s.
-  if (!configureOnly) {
+  if (!configureOnly && !args.dryRun) {
     await maybeBypassProxyForCratesIo();
   }
 

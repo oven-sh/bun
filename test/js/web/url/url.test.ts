@@ -1,6 +1,8 @@
 import { describe, expect, it, test } from "bun:test";
 import { bunEnv, bunExe, isWindows } from "harness";
+import assert from "node:assert";
 import { resolveObjectURL } from "node:buffer";
+import fs from "node:fs";
 import util from "node:util";
 import { cannotReachRealLimit, MiB, outcome, outOfMemory, repeated, withStringLimit } from "./string-limit";
 
@@ -541,6 +543,19 @@ describe("url.searchParams lazy href sync", () => {
       entries: [["only", "1"]],
     });
 
+    // The URL keeps the new search as it was written, not as its pairs serialize.
+    sp.append("dropped", "x");
+    u.search = "?a=%zz&&b=%41+c";
+    expect({ search: u.search, href: u.href, entries: [...sp] }).toEqual({
+      search: "?a=%zz&&b=%41+c",
+      href: "http://user:pw@host:81/p2?a=%zz&&b=%41+c#h2",
+      entries: [
+        ["a", "%zz"],
+        ["b", "A c"],
+      ],
+    });
+    u.search = "?only=1";
+
     // Setting href discards any pending searchParams mutation and rebuilds
     // searchParams from the new href.
     sp.append("dropped", "z");
@@ -563,6 +578,58 @@ describe("url.searchParams lazy href sync", () => {
     sp.append("a", "2");
     sp.sort();
     expect(u.search).toBe("?a=2&z=1");
+  });
+
+  // A getter that is read first, before anything took the pairs into the URL, gives what it gives after that. The URL
+  // parser can change more than the query when it takes them: "sc://u@h" gets a "/" as its path.
+  describe.each([
+    "http://user:pw@host:81/path?x=1#f",
+    "http://user:pw@host:81",
+    "postgres://user:pw@host:5432",
+    "redis://:secret@cache:6379",
+    "sc://u@h",
+    "sc://u@h/p",
+    "sc://h",
+    "sc:opaque",
+    "file:///tmp/x",
+    "blob:http://h/id",
+  ])("%s", href => {
+    it.each(["origin", "protocol", "username", "password", "host", "hostname", "port", "pathname", "hash"] as const)(
+      "%s does not depend on what was read before it",
+      getter => {
+        const u = new URL(href);
+        u.searchParams.set("a", "b");
+        const first = u[getter];
+        const serialized = u.href;
+        expect({ first, afterHref: u[getter], reparsed: new URL(serialized)[getter] }).toEqual({
+          first,
+          afterHref: first,
+          reparsed: first,
+        });
+      },
+    );
+  });
+
+  // search = "" drops the pairs that the URL has not taken. The URL is then what the URL Standard gives. After a read
+  // of href the URL has the "/" that WTF's parser gives "sc://u@h?q" (oven-sh/WebKit#1056), and keeps it.
+  it('search = "" after a change of the pairs, before and after a read of href', () => {
+    const changed = () => {
+      const u = new URL("postgres://user:pw@host:5432");
+      u.searchParams.set("sslmode", "require");
+      return u;
+    };
+    const direct = changed();
+    direct.search = "";
+    const afterRead = changed();
+    void afterRead.href;
+    afterRead.search = "";
+    expect({
+      direct: [direct.href, direct.pathname, direct.searchParams.size],
+      afterRead: [afterRead.href, afterRead.pathname, afterRead.searchParams.size],
+    }).toEqual({
+      direct: ["postgres://user:pw@host:5432", "", 0],
+      afterRead: ["postgres://user:pw@host:5432/", "/", 0],
+    });
   });
 
   // N appends through a URL-bound URLSearchParams used to re-serialize and
@@ -656,14 +723,15 @@ describe("url.searchParams that do not fit in the URL", () => {
 
   it("the URL takes pairs that fill it up to the limit", () => {
     withStringLimit(MiB, () => {
-      // WTF's URL parser reserves 8 characters more than its input.
-      const room = MiB - 8 - "http://h/p?a=#f".length;
+      // A URL stays 12 characters under the limit: WTF's URL parser reserves 8 more than its input, and a string of
+      // 16-bit characters holds 12 fewer.
+      const room = MiB - 12 - "http://h/p?a=#f".length;
       const url = new URL("http://h/p#f");
       url.searchParams.append("a", repeated(room, "x"));
       const fits = outcome(() => url.href);
       url.searchParams.set("a", repeated(room + 1, "x"));
       expect({ fits, oneMore: outcome(() => url.href), hash: url.hash }).toEqual({
-        fits: MiB - 8,
+        fits: MiB - 12,
         oneMore: outOfMemory,
         hash: "#f",
       });
@@ -744,6 +812,29 @@ describe("url.searchParams that do not fit in the URL", () => {
         fits: undefined,
         length: "http://h/p?#f".length + 300_000,
       });
+
+      // The whole URL has to fit, not only the value. These URLs have no pairs to decode the new query into.
+      const room = MiB - 12 - "http://h/p?#f".length;
+      const filled = new URL("http://h/p?x=1#f");
+      const overfilled = new URL("http://h/p?x=1#f");
+      const withoutNumberSigns = new URL("http://h/p?x=1#f");
+      expect({
+        atTheLimit: outcome(() => void (filled.search = repeated(room / 3, "#"))),
+        length: filled.href.length,
+        oneMore: outcome(() => void (overfilled.search = repeated(room / 3 + 1, "#"))),
+        unchanged: overfilled.href,
+        plainValue: outcome(() => void (withoutNumberSigns.search = repeated(room + 1, "x"))),
+        plainValueFits: outcome(() => void (withoutNumberSigns.search = repeated(room, "x"))),
+        plainLength: withoutNumberSigns.href.length,
+      }).toEqual({
+        atTheLimit: undefined,
+        length: MiB - 12,
+        oneMore: outOfMemory,
+        unchanged: "http://h/p?x=1#f",
+        plainValue: outOfMemory,
+        plainValueFits: undefined,
+        plainLength: MiB - 12,
+      });
     });
   });
 
@@ -777,6 +868,12 @@ describe("url.searchParams that do not fit in the URL", () => {
         request: outcome(() => void new Request(pending())),
         deepEquals: outcome(() => void Bun.deepEquals(pending(), pending())),
         isDeepStrictEqual: outcome(() => void util.isDeepStrictEqual(pending(), pending())),
+        partialDeepStrictEqual: outcome(() => assert.partialDeepStrictEqual(new URL("http://h/p"), pending())),
+        partialDeepStrictEqualReversed: outcome(() => assert.partialDeepStrictEqual(pending(), new URL("http://h/p"))),
+        partialDeepStrictEqualOfEqualURLs: outcome(() =>
+          assert.partialDeepStrictEqual(new URL("http://h/p?a=1"), new URL("http://h/p?a=1")),
+        ),
+        stat: fs.statSync(pending(import.meta.url)).isFile(),
         // A file URL needs a drive letter on Windows.
         fileURLToPath: Bun.fileURLToPath(pending(isWindows ? "file:///C:/tmp/x" : "file:///tmp/x")),
       }).toEqual({
@@ -785,6 +882,10 @@ describe("url.searchParams that do not fit in the URL", () => {
         request: outOfMemory,
         deepEquals: outOfMemory,
         isDeepStrictEqual: outOfMemory,
+        partialDeepStrictEqual: outOfMemory,
+        partialDeepStrictEqualReversed: outOfMemory,
+        partialDeepStrictEqualOfEqualURLs: undefined,
+        stat: true,
         fileURLToPath: isWindows ? "C:\\tmp\\x" : "/tmp/x",
       });
     });

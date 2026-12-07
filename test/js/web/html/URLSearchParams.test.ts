@@ -434,6 +434,47 @@ describe("pairs that are too long for a string when serialized", () => {
     });
   });
 
+  it("fetch() with the pairs as its body rejects with a RangeError and sends nothing", async () => {
+    let requests = 0;
+    await using server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        requests++;
+        return new Response(await request.text());
+      },
+    });
+    const params = new URLSearchParams();
+    params.set("a", tooLong);
+    let thrown: unknown;
+    let rejected: unknown;
+    const previous = setSyntheticAllocationLimitForTesting(MiB);
+    try {
+      let response: Promise<Response> | undefined;
+      try {
+        response = fetch(server.url, { method: "POST", body: params });
+      } catch (e) {
+        thrown = e;
+      }
+      rejected = await response?.then(
+        () => "resolved",
+        e => ({ name: e.name, message: e.message }),
+      );
+    } finally {
+      setSyntheticAllocationLimitForTesting(previous);
+    }
+    const requestsForTooLong = requests;
+    // The server is there: pairs that fit arrive.
+    params.set("a", "b c");
+    const echoed = await (await fetch(server.url, { method: "POST", body: params })).text();
+    expect({ thrown, rejected, requestsForTooLong, echoed, requests }).toEqual({
+      thrown: undefined,
+      rejected: outOfMemory,
+      requestsForTooLong: 0,
+      echoed: "a=b+c",
+      requests: 1,
+    });
+  });
+
   // util.inspect() prints "name => value" for each pair. A string is cut to 10,000 characters unless maxStringLength says
   // otherwise, so only then can a line, or all the lines together, be too long.
   it("util.inspect() throws a RangeError", () => {
@@ -484,7 +525,8 @@ describe("pairs that are too long for a string when serialized", () => {
     expect(new URLSearchParams([["", ""]]).toString()).toBe("=");
   });
 
-  // A string of 2 ** 30 Latin-1 characters used to abort even when all of them are ASCII and the result fits.
+  // The longest result that fits is 2 ** 31 - 1 characters. WTF's serializer aborted from 1,992,174,388 characters,
+  // where its buffer could not grow, so a length check in front of it could not be exact.
   test.skipIf(cannotReachRealLimit)("at the real limit", async () => {
     await using proc = Bun.spawn({
       cmd: [
@@ -492,13 +534,20 @@ describe("pairs that are too long for a string when serialized", () => {
         "-e",
         `
           const outcome = fn => { try { return fn()?.length; } catch (e) { return e.name + ": " + e.message; } };
+          const e9 = Buffer.alloc(2 ** 29, 0xe9).toString("latin1");
           const params = new URLSearchParams();
-          params.set("a", Buffer.alloc(2 ** 29, 0xe9).toString("latin1"));
+          params.set("a", e9);
           const encoded = outcome(() => params.toString());
           const response = outcome(() => void new Response(params));
-          params.set("a", Buffer.alloc(2 ** 30, "x").toString("latin1"));
-          const ascii = outcome(() => params.toString());
-          console.log(JSON.stringify({ encoded, response, ascii }));
+          // "aaaaaa=" and six characters for each U+00E9 are 2 ** 31 - 1 characters.
+          const value = e9.slice(0, 357_913_940);
+          const longest = new URLSearchParams();
+          longest.set("aaaaaa", value);
+          const serialized = longest.toString();
+          const atTheLimit = [serialized.length, serialized.slice(0, 13), serialized.slice(-6)];
+          const oneMore = new URLSearchParams();
+          oneMore.set("aaaaaaa", value);
+          console.log(JSON.stringify({ encoded, response, atTheLimit, oneMore: outcome(() => oneMore.toString()) }));
           `,
       ],
       env: bunEnv,
@@ -511,8 +560,39 @@ describe("pairs that are too long for a string when serialized", () => {
         JSON.stringify({
           encoded: "RangeError: Out of memory",
           response: "RangeError: Out of memory",
-          ascii: 2 + 2 ** 30,
+          atTheLimit: [2 ** 31 - 1, "aaaaaa=%C3%A9", "%C3%A9"],
+          oneMore: "RangeError: Out of memory",
         }) + "\n",
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
+
+  // The 1 MiB limit reaches only the check of the length in util.inspect(). This reaches the strings that it builds.
+  test.skipIf(cannotReachRealLimit)("util.inspect() at the real limit", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const util = require("node:util");
+          const outcome = fn => { try { return fn()?.length; } catch (e) { return e.name + ": " + e.message; } };
+          class LongName extends URLSearchParams {}
+          Object.defineProperty(LongName, "name", { value: Buffer.alloc(2 ** 31 - 3, "N").toString("latin1") });
+          const withoutPairs = outcome(() => util.inspect(new LongName()));
+          const withPair = outcome(() => util.inspect(new LongName("a=b")));
+          console.log(JSON.stringify({ withoutPairs, withPair }));
+          `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+      stdout:
+        JSON.stringify({ withoutPairs: "RangeError: Out of memory", withPair: "RangeError: Out of memory" }) + "\n",
       stderr: "",
       exitCode: 0,
       signalCode: null,

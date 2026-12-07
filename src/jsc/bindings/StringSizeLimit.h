@@ -13,10 +13,12 @@ inline bool exceedsStringLimit(size_t length)
     return length > Bun__stringSyntheticAllocationLimit || length > WTF::StringImpl::MaxLength;
 }
 
-// The same for a string of 16-bit characters, which holds a few characters less.
-inline bool exceeds16BitStringLimit(size_t length)
+// True if WTF::URL can abort on a URL of this length: its parser reserves 8 characters more, and a 16-bit String holds 12 fewer.
+inline bool exceedsURLLengthLimit(size_t length)
 {
-    return length > Bun__stringSyntheticAllocationLimit || !WTF::StringImpl::isValidLength<char16_t>(length);
+    constexpr size_t margin = 12;
+    static_assert(WTF::StringImpl::isValidLength<char16_t>(WTF::StringImpl::MaxLength - margin));
+    return exceedsStringLimit(length + margin);
 }
 
 // A StringBuilder doubles its reserved capacity at the first 16-bit character, so cap it at half the max 16-bit string length.

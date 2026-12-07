@@ -238,9 +238,11 @@ ExceptionOr<void> URLDecomposition::setPort(StringView value)
     return {};
 }
 
+// WTF::URL::setQuery() can change the path too ("sc://u@h" gets a "/"), so this takes the query of the searchParams first if it fits.
 String URLDecomposition::pathname() const
 {
-    return fullURLIgnoringSearchParams().path().toString();
+    auto* fullURL = this->fullURL();
+    return (fullURL ? *fullURL : fullURLIgnoringSearchParams()).path().toString();
 }
 
 ExceptionOr<void> URLDecomposition::setPathname(StringView value)
@@ -264,19 +266,22 @@ String URLDecomposition::search() const
     return fullURL->query().isEmpty() ? emptyString() : fullURL->queryWithLeadingQuestionMark().toString();
 }
 
-// makeStringByReplacingAll() aborts if its result is too long for a String of the characters of the value.
-static bool fitsInStringWithNumberSignsEscaped(const String& value)
+// makeStringByReplacingAll() and WTF::URL::setQuery() abort if what they build is too long for a String.
+static bool fitsInURLWithNumberSignsEscaped(const URL& url, const String& value)
 {
-    if (!Bun::exceeds16BitStringLimit(static_cast<size_t>(value.length()) * 3)) [[likely]]
+    // More than setQuery() can build: all of the old URL, and three characters for each one of the value.
+    if (!Bun::exceedsURLLengthLimit(url.string().length() + 1 + 3 * static_cast<size_t>(value.length()))) [[likely]]
         return true;
+    // What setQuery() builds from a value without a '#'. Each '#' is two characters more.
+    size_t length = url.pathEnd() + (value.startsWith('?') ? 0 : 1) + static_cast<size_t>(value.length()) + url.fragmentIdentifierWithLeadingNumberSign().length();
     auto countNumberSigns = [](auto characters) {
         size_t count = 0;
         for (auto character : characters)
             count += character == '#';
         return count;
     };
-    size_t length = value.length() + 2 * (value.is8Bit() ? countNumberSigns(value.span8()) : countNumberSigns(value.span16()));
-    return !(value.is8Bit() ? Bun::exceedsStringLimit(length) : Bun::exceeds16BitStringLimit(length));
+    size_t numberSigns = value.is8Bit() ? countNumberSigns(value.span8()) : countNumberSigns(value.span16());
+    return !Bun::exceedsURLLengthLimit(length + 2 * numberSigns);
 }
 
 // The new query replaces the one the searchParams have, so this does not serialize them first.
@@ -288,7 +293,7 @@ ExceptionOr<void> URLDecomposition::setSearch(const String& value)
         fullURL.setQuery({});
     } else {
         // Make sure that '#' in the query does not leak to the hash.
-        if (!fitsInStringWithNumberSignsEscaped(value)) [[unlikely]]
+        if (!fitsInURLWithNumberSignsEscaped(fullURL, value)) [[unlikely]]
             return Exception { OutOfMemoryError };
         fullURL.setQuery(makeStringByReplacingAll(value, '#', "%23"_s));
     }

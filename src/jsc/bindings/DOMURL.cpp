@@ -205,13 +205,6 @@ ExceptionOr<void> DOMURL::setFullURLWithNewQuery(const URL& fullURL)
     return {};
 }
 
-// WTF::URL::setQuery() aborts on a URL that is too long for its String, or for the 8 characters more that URLParser reserves to rewrite it.
-static bool fitsInURL(const URL& url, size_t length)
-{
-    static constexpr size_t urlParserReserve = 8;
-    return !Bun::exceedsStringLimit(length + urlParserReserve) && (url.string().is8Bit() || !Bun::exceeds16BitStringLimit(length));
-}
-
 // The update steps invoked on URLSearchParams::{append,set,delete,sort} set
 // m_searchParamsDirty instead of eagerly re-serializing m_url on every call so
 // that N appends through url.searchParams stay O(N) instead of O(N^2). The
@@ -226,11 +219,13 @@ bool DOMURL::flushPendingSearchParamsUpdate() const
         if (serialized.hasException()) [[unlikely]]
             return false;
         String query = serialized.releaseReturnValue();
-        // The serialized pairs have no character that the URL parser escapes, so this is the length of the new URL.
+        // The length of what setQuery() parses. The parser escapes no character of the serialized pairs, and adds at most a '/'.
         size_t length = m_url.pathEnd() + (query.isEmpty() ? 0 : 1 + static_cast<size_t>(query.length())) + m_url.fragmentIdentifierWithLeadingNumberSign().length();
-        if (!fitsInURL(m_url, length)) [[unlikely]]
+        if (Bun::exceedsURLLengthLimit(length)) [[unlikely]]
             return false;
         self->m_url.setQuery(query.isEmpty() ? StringView() : StringView(query));
+        ASSERT(m_url.isValid());
+        ASSERT(m_url.string().length() >= length && m_url.string().length() - length <= 1);
     }
     m_searchParamsDirty = false;
     return true;

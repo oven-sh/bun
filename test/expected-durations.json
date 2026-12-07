@@ -52664,6 +52664,10 @@
     "windows": 830,
     "windows-aarch64": 850
   },
+  "cli/check/defaults-that-name-their-own-pattern.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/delete-of-a-name.test.ts": {
     "default": 330,
     "asan": 839,

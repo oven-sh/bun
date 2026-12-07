@@ -52546,6 +52546,10 @@
     "windows": 150,
     "windows-aarch64": 190
   },
+  "cli/check/accessors-that-a-nested-check-assigns.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/accessors-that-another-file-pairs.test.ts": {
     "default": 1500,
     "asan": 6000

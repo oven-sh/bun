@@ -75,8 +75,8 @@ function tryConstructNativeReadable(readableStream: ReadableStream, options, sig
   if (bunNativePtr === undefined) return undefined;
   try {
     const readable = fromNativeHandle(bunNativePtr, options, signal);
-    // ReadableStream__error (a fetch abort) fails the Readable registered here. A File handle takes none, and one that `signal` already cancelled ignores it.
-    bunNativePtr.setConsumer?.(readable);
+    // Read off the handle's own class: a File handle has no such member, and a lookup would go on to Object.prototype.
+    $getByIdDirect($Object.$getPrototypeOf(bunNativePtr) as NativePtr, "setConsumer")?.$call(bunNativePtr, readable);
     return readable;
   } catch (error) {
     bunNativePtr.cancel(error);

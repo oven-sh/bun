@@ -198,8 +198,6 @@ console.log(`Extracted ${count} entries`);
 
 `extract()` creates the target directory if it doesn't exist and replaces existing files. It returns the number of files, directories and symlinks that it extracted.
 
-A new target directory appears with everything in it, or not at all: Bun extracts to a temporary directory next to it, and renames that at the end. If that fails, for example because the target directory exists by then, Bun extracts to it directly. The temporary directory stays if the process ends before `extract()` does.
-
 Files, directories and symlinks get the modification times in the archive, the same that `files()` returns as `lastModified`. Those of a tarball are whole seconds. `extract()` does not reject when it cannot set a time, as on some network file systems. To leave everything with the current time, pass `mtime: false`. Build tools such as `make` compare these times, and take a file with an old time to be unchanged:
 
 ```ts
@@ -239,7 +237,7 @@ The rules below are the same for tarballs and zip archives, with or without a gl
 
 - `extract()` rejects when it cannot create or write a file or a directory. The error has the `code` of the system call, or `"EXDEV"` for a symlink that is absolute or leads out of the target directory, and the `path` of the entry relative to the target directory.
 - A damaged tarball gives a `ReadError` without a `code`. `extract()` also rejects when the directories of a tarball, at 4 KiB each, add up to more than 64 MiB and more than 1,032 times its size. For a zip archive, see [Zip Archives](#zip-archives).
-- What Bun already wrote to an existing directory stays, except for a file that it could not finish.
+- What Bun already wrote stays, except for a file that it could not finish.
 
 On Windows, `extract()` does not check the junctions and symlinks that already exist in the target directory.
 

@@ -1409,7 +1409,7 @@ impl Opened {
                 };
                 reading.with_options(|options| {
                     let to_ms = restores_times.then_some(&to_ms as _);
-                    zip::extract(&self.input, path, filter, to_ms, &options)
+                    zip::extract(self.input, path, filter, to_ms, options)
                 })
             }
         });

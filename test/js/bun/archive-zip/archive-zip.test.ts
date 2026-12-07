@@ -2258,7 +2258,7 @@ describe.concurrent("an entry that cannot be read", () => {
     entries.push({ name: "begun first", data: counting(MiB) });
     for (const entry of entries.slice(70)) entry.crc32 = 1;
     const archive = new Bun.Archive(build(entries));
-    using dir = tempDir("zip-first", { 0: {}, 1: {}, 2: {} });
+    using dir = tempDir("zip-first", {});
     for (let i = 0; i < 3; i++) {
       const expected = { code: corrupt[0], message: `${corrupt[1]}entry "f70" failed CRC-32 verification` };
       expect(await failure(archive.files())).toEqual(expected);
@@ -2551,7 +2551,7 @@ describe.concurrent.each([
     for (const name of [deep(257), deep(257) + "/"]) {
       expect(await failure(extract([{ name }], join(String(dir), "2")))).toMatchObject({ code: "ENAMETOOLONG" });
     }
-    expect(readdirSync(String(dir)).sort()).toEqual(["1"]);
+    expect(readdirSync(String(dir)).sort()).toEqual(isZip ? ["1"] : ["1", "2"]);
   });
 
   test("a name that Windows may have given to something else", async () => {
@@ -3025,98 +3025,6 @@ describe.concurrent.each([
     );
   });
 
-  describe("a directory that is not there yet", () => {
-    const entries = [{ name: "a/b", data: "x" }, { name: "c" }];
-
-    test.each(["out", "out/", "on/the/way/out", "on/../out"])("at %p", async path => {
-      using dir = tempDir("zip-new", { on: {} });
-      expect(await extract(entries, `${dir}/${path}`)).toBe(2);
-      expect(listing(join(String(dir), path))).toEqual(["a", "a/b", "c"]);
-      expect(listing(String(dir)).filter(it => it.includes("."))).toEqual([]);
-    });
-
-    test("gets its name once all is in it", async () => {
-      using dir = tempDir("zip-new", {});
-      const out = join(String(dir), "out");
-      const many = Array.from({ length: 300 }, (_, i) => ({ name: `${i}`, data: text }));
-      const extracted = extract(many, out);
-      for (const end = Date.now() + 4000; !existsSync(out) && Date.now() < end;);
-      expect(readdirSync(out)).toHaveLength(300);
-      expect(await extracted).toBe(300);
-    });
-
-    test("is not made if an entry cannot be", async () => {
-      using dir = tempDir("zip-new", {});
-      const failed = failure(
-        extract([...entries, { name: Buffer.alloc(300, "n").toString() }], join(String(dir), "out")),
-      );
-      expect(await failed).toMatchObject({ code: expect.stringMatching(/^E[A-Z]+$/) });
-      expect(readdirSync(String(dir))).toEqual([]);
-    });
-
-    test("takes several archives at once", async () => {
-      using dir = tempDir("zip-new", {});
-      const names = ["0", "1", "2", "3"];
-      expect(await Promise.all(names.map(name => extract([{ name }], join(String(dir), "out"))))).toEqual([1, 1, 1, 1]);
-      expect(listing(String(dir))).toEqual(["out", ...names.map(name => `out/${name}`)]);
-    });
-
-    test.if(isLinux || isMacOS)("does not take the place of an empty one that is there by then", async () => {
-      using dir = tempDir("zip-new", {});
-      const out = join(String(dir), "out");
-      const many = Array.from({ length: 300 }, (_, i) => ({ name: `${i}`, data: text }));
-      const extracted = extract(many, out);
-      for (const end = Date.now() + 4000; !readdirSync(String(dir)).length && Date.now() < end;);
-      const isFirst = mkdirSync(out, { recursive: true, mode: 0o700 }) !== undefined;
-      const { ino } = lstatSync(out);
-      expect(await extracted).toBe(300);
-      expect([lstatSync(out).ino, permissions(out) === 0o700, readdirSync(out).length]).toEqual([ino, isFirst, 300]);
-      expect(readdirSync(String(dir))).toEqual(["out"]);
-    });
-
-    test.skipIf(!isPosix)("has the permissions of any other", async () => {
-      using dir = tempDir("zip-new", {});
-      await extract(entries, join(String(dir), "on/out"));
-      expect(permissions(join(String(dir), "on/out"))).toBe(permissions(join(String(dir), "on")));
-    });
-
-    test.skipIf(!isPosix || isRoot)("is the one that cannot be opened", async () => {
-      using dir = tempDir("zip-new", { in: pack(entries) });
-      const script = `
-        process.umask(0o400);
-        console.log(await new Bun.Archive(Bun.file("in")).extract("out").catch(error => error.code + " " + error.path));
-        require("fs").chmodSync("out", 0o700);`;
-      expect(await run([bunExe(), "-e", script], String(dir))).toEqual({
-        stdout: "EACCES out\n",
-        stderr: "",
-        exitCode: 0,
-      });
-      expect(listing(String(dir))).toEqual(["in", "out"]);
-    });
-
-    test.if(isWindows)("on another drive", async () => {
-      using dir = tempDir("zip-new", { in: pack(entries), other: {} });
-      using drive = substDrive(join(String(dir), "other"));
-      const script = `
-        const [archive, root] = [new Bun.Archive(Bun.file("in")), ${JSON.stringify(drive.root)}];
-        console.log(await archive.extract(root + "top"));
-        await archive.extract(root.slice(0, 2) + "relative").catch(() => {});`;
-      expect(await run([bunExe(), "-e", script], String(dir))).toEqual({ stdout: "2\n", stderr: "", exitCode: 0 });
-      expect(readdirSync(String(dir)).sort()).toEqual(["in", "other"]);
-      expect(listing(join(String(dir), "other/top"))).toEqual(["a", "a/b", "c"]);
-    });
-
-    test.skipIf(!isPosix)("does not take the place of a symlink", async () => {
-      using dir = tempDir("zip-new", {});
-      symlinkSync("nowhere", join(String(dir), "out"));
-      for (const path of ["out", "out/"]) {
-        expect(await failure(extract(entries, `${dir}/${path}`))).toMatchObject({ code: expect.any(String) });
-      }
-      expect(readdirSync(String(dir))).toEqual(["out"]);
-      expect(readlinkSync(join(String(dir), "out"))).toBe("nowhere");
-    });
-  });
-
   test("hard links that it has not got to are left alone", async () => {
     using dir = tempDir("zip-linked", { a: "old", b: "old", dir: {} });
     linkSync(join(String(dir), "b"), join(String(dir), "c"));
@@ -3414,7 +3322,7 @@ describe.concurrent("the password option", () => {
     expect(await failure(open("damaged.zip").extract(join(String(dir), "damaged")))).toMatchObject({
       code: "ERR_ZIP_ENTRY_CORRUPT",
     });
-    expect(readdirSync(String(dir)).sort()).toEqual(["damaged.zip", "in.zip", "out"]);
+    expect(listing(join(String(dir), "damaged"))).toEqual([]);
     expect(await failure(open("damaged.zip").extract(join(String(dir), "out")))).toMatchObject({
       code: "ERR_ZIP_ENTRY_CORRUPT",
     });
@@ -4042,33 +3950,12 @@ describe.concurrent("a file system that cannot do everything", () => {
     [{ utimensat: EPERM }, 0o700, "2"],
     [{ utimensat: EIO }, 0o700, "2"],
   ])("takes no permissions or times, with %j and %o", async (failing, mode, outcome) => {
-    using dir = tempDir("zip-limited", { "in.tar": buildTar([{ name: "a/b" }, { name: "a/", mode }]), "out": {} });
+    using dir = tempDir("zip-limited", { "in.tar": buildTar([{ name: "a/b" }, { name: "a/", mode }]) });
     const script = `
       restrict();
       console.log(await new Bun.Archive(Bun.file("in.tar")).extract("out").then(String, error => error.code));`;
     expect(await runWith(failing, script, dir)).toEqual({ stdout: `${outcome}\n`, stderr: "", exitCode: 0 });
     expect(listing(join(String(dir), "out"))).toEqual(["a", "a/b"]);
-  });
-
-  it.each([ENOSYS, EPERM])("renames no directory, with %j", async errno => {
-    using dir = tempDir("zip-limited", { "in.zip": build([{ name: "a/b" }]) });
-    const script = `
-      restrict();
-      console.log(await new Bun.Archive(Bun.file("in.zip")).extract("out"));`;
-    const result = await runWith({ renameat: errno, renameat2: errno }, script, dir);
-    expect(result).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
-    expect(listing(String(dir))).toEqual(["in.zip", "out", "out/a", "out/a/b"]);
-  });
-
-  it("renames without flags only", async () => {
-    using dir = tempDir("zip-limited", { "in.zip": build([{ name: "a" }, { name: "b", data: "b", crc32: 1 }]) });
-    const script = `
-      restrict();
-      const archive = new Bun.Archive(Bun.file("in.zip"));
-      console.log(await archive.extract("all").catch(error => error.code), await archive.extract("out", { glob: "a" }));`;
-    const result = await runWith({ renameat2: ENOSYS }, script, dir);
-    expect(result).toEqual({ stdout: "ERR_ZIP_ENTRY_CORRUPT 1\n", stderr: "", exitCode: 0 });
-    expect(listing(String(dir))).toEqual(["in.zip", "out", "out/a"]);
   });
 
   it.each(["EACCES", "EPERM", "EROFS"])("takes neither symlinks nor files, with %s", async code => {

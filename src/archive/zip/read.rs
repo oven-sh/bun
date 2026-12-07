@@ -18,10 +18,10 @@ use bun_zip::{
 use crate::Failure;
 use crate::crew::{Shift, Work, work_together};
 use crate::extract::{
-    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, MAX_DEPTH, Way, destination_of,
-    either_way, folded, identity, is_excluded, most_contents_of, path_for, selects, with_path,
+    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, MAX_DEPTH, destination_of,
+    folded, identity, is_excluded, most_contents_of, path_for, selects, with_path,
 };
-use crate::input::{Input, Result, SharedBytes, View, share};
+use crate::input::{Input, Result, SharedBytes, View};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -814,25 +814,14 @@ fn decode_target(target: &[u8], encoding: Option<Decode<'_>>) -> Result<Vec<u8>>
 }
 
 /// Returns how many files, directories and symlinks there are now. With `to_ms`, they have the times of their entries.
-pub fn extract(
-    input: &Input,
-    root: &[u8],
-    filter: Option<Filter<'_>>,
-    to_ms: Option<&dyn Fn(Modified) -> i64>,
-    options: &ReadOptions<'_>,
-) -> Result<u32> {
-    either_way(&|way| extract_once(input, root, way, filter, to_ms, options))
-}
-
 #[optimize(size)]
-fn extract_once(
-    input: &Input,
+pub fn extract(
+    input: Input,
     root: &[u8],
-    way: Way,
     filter: Option<Filter<'_>>,
     to_ms: Option<&dyn Fn(Modified) -> i64>,
-    options: &ReadOptions<'_>,
-) -> Result<Option<u32>> {
+    options: ReadOptions<'_>,
+) -> Result<u32> {
     let mut archive = Archive::open(&input.view())?;
     let mut paths: Vec<OSPathChar> = Vec::new();
     let mut pick = |entry: &Entry<'_>, destination: Vec<u8>| {
@@ -854,14 +843,14 @@ fn extract_once(
         paths.extend_from_slice(&path);
         Ok(Some(Target::new(start..paths.len(), perm)))
     };
-    let (mut chosen, mut others) = choose(&mut archive, input.view(), filter, options, &mut pick)?;
+    let (mut chosen, mut others) = choose(&mut archive, input.view(), filter, &options, &mut pick)?;
     if let Some(to_ms) = to_ms {
         for Chosen { index, with, .. } in &mut chosen {
             with.modified = archive.entry(*index).map(|it| to_ms(it.modified()));
         }
     }
 
-    let disk = Destination::make(root, way).map_err(Failure::Write)?;
+    let disk = Destination::make(root).map_err(Failure::Write)?;
     let has_links = chosen.iter().any(|it| it.kind == EntryKind::Symlink);
     let has_followed = cfg!(unix)
         && (has_links || filter.is_some())
@@ -959,7 +948,7 @@ fn extract_once(
     }
     sort_by_key(&mut files, |file| (file.with.first_alike, file.index))?;
 
-    let queue = Queue::new(input.lend(), options.password.as_ref().map(share), files)?;
+    let queue = Queue::new(input, options.password, files)?;
     let helpers = queue.helpers();
     let extraction = Extraction {
         queue,
@@ -985,7 +974,7 @@ fn extract_once(
         path.set(directory.path_in(&paths));
         disk.set_modified_of_directory(&path, directory.modified);
     }
-    Ok(disk.publish().then_some(count as u32 + created))
+    Ok(count as u32 + created)
 }
 
 pub struct ReadFile {

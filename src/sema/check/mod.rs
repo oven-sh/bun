@@ -3110,9 +3110,6 @@ struct Restart {
     has_resolutions_of_typescript: bool,
 }
 
-/// How many times the queries up to where a ring is known to be deeper than the stack the rings in one file may take.
-const WORK_OF_RINGS: u64 = 4;
-
 /// How many queries in flight `starts_over_from_lower` may look at for each query in a ring while there's stack left.
 const SEARCHES_OF_RINGS: u64 = 256;
 
@@ -3124,8 +3121,6 @@ struct WorkOfRings {
     /// `QueryFrame::serial` of the outermost query in flight, and `work` when this was last looked at.
     outermost: u64,
     seen: u64,
-    /// How many there may be. None until a ring is known to be deeper than the stack.
-    most: Option<u64>,
     /// How many queries in flight `starts_over_from_lower` looked at.
     searched: std::cell::Cell<u64>,
 }
@@ -3386,26 +3381,6 @@ impl<'p, 's> Checker<'p, 's> {
         of_rings.before + self.work - outermost
     }
 
-    /// Call when a ring is deeper than `stack_limit`. The ring stack and the queries that start over answer it, but in a ring
-    /// where every function leads to many others, TypeScript goes around so many times that nobody waits for it.
-    #[cold]
-    fn note_ring_is_deeper_than_stack(&mut self) {
-        if self.work_of_rings.most.is_none() {
-            self.work_of_rings.most = Some(WORK_OF_RINGS * self.work_of_rings());
-        }
-    }
-
-    /// True if the rings in this file took so many queries that the rest of it gets no more than a shorter stack answers.
-    #[cold]
-    fn is_work_of_rings_exhausted(&mut self) -> bool {
-        let is_low = self.stack_in_use() > self.stack_limit as isize;
-        if is_low {
-            self.note_ring_is_deeper_than_stack();
-        }
-        let work = self.work_of_rings();
-        self.work_of_rings.most.is_some_and(|most| work > most)
-    }
-
     /// The thread has that much stack a second time. A thread of the tests says that it has less than it has.
     #[cfg(any(test, feature = "test_support"))]
     pub fn set_has_stack_for_questions(&mut self) {
@@ -3570,20 +3545,6 @@ impl<'p, 's> Checker<'p, 's> {
             && !self.unwound.is_empty()
             && self.closes_cycle_at_unwound(q)
         {
-            return false;
-        }
-        if !self.lacks_stack_of_rings
-            && !self.answers_lowering
-            && (!self.unwound.is_empty() || self.is_half_of_stack_in_use())
-            && self.is_work_of_rings_exhausted()
-        {
-            self.ran_out_of_stack.set(true);
-            self.stack_limit_of_rings = self.stack_limit;
-            self.is_stack_of_rings_known = true;
-            self.lacks_stack_of_rings = true;
-            self.reject_all_in_flight(q);
-            self.last_enter = EnterOutcome::Rejected;
-            self.bailed_out();
             return false;
         }
         if self.is_half_of_stack_in_use() {
@@ -4156,7 +4117,6 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(at) = twice
             && !self.is_most_of_stack_of_rings_in_use()
         {
-            self.note_ring_is_deeper_than_stack();
             self.failed_restart_search = FailedRestartSearch {
                 height: at + 1,
                 serial: self.frames[at].serial,
@@ -4418,9 +4378,6 @@ impl<'p, 's> Checker<'p, 's> {
         self.lowest_to_start_over = lowest_to_start_over;
         if is_waiting {
             let _ = self.leave(waiting);
-            if self.left_a_cycle {
-                self.note_ring_is_deeper_than_stack();
-            }
             match restart.has_resolutions_of_typescript {
                 // tsgo reports every member, and the ones that were unwound don't know.
                 // Every one of them has its type all the same, and lowering reads types alone.

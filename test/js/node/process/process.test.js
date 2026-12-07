@@ -800,7 +800,11 @@ it("process.execPath", () => {
 
 it("process.uptime()", () => {
   expect(process.uptime()).toBeGreaterThan(0);
-  expect(Math.floor(process.uptime())).toBe(Math.floor(performance.now() / 1000));
+  const before = performance.now() / 1000;
+  const uptime = process.uptime();
+  const after = performance.now() / 1000;
+  expect(uptime).toBeGreaterThanOrEqual(before);
+  expect(uptime).toBeLessThanOrEqual(after);
 });
 
 it("process.umask()", () => {

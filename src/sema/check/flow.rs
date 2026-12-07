@@ -8999,8 +8999,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getTypeOfExpression(node.Right)`. `getTypeOfExpression` rechecks an expression that's
     /// already being checked, and terminates at the loop (`recheck_in_flow_loop`). Past a type
-    /// resolution, which hides the loop, `enter` fails, so a cycle through a value assigned on a
-    /// back edge may not be a cycle in TypeScript. `mark_cycle_from` identifies those.
+    /// resolution, which hides the loop, `enter` fails, and the cycle is an error (`loop_values`).
     fn type_of_assigned_value(&mut self, file: FileId, value: ExprId, in_loop: bool) -> TypeId {
         if in_loop {
             self.eager.push(self.stack.len());

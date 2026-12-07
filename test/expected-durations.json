@@ -51808,6 +51808,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/cycles-through-values-that-loops-assign.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/declarations-come-after-every-check.test.ts": {
     "default": 1500,
     "asan": 6000

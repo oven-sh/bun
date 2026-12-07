@@ -63,7 +63,6 @@ pub mod jsdoc;
 mod jsx;
 mod late_bound;
 mod links;
-mod loop_cycles;
 mod mapped;
 mod order;
 mod print;
@@ -2756,7 +2755,7 @@ pub struct Checker<'p, 's> {
     /// How many parameters of the list being computed reached a limit early, or have a type that isn't assigned yet.
     cut_parameters: u32,
     /// The entries of `eager` that represent the value assigned on the back edge of a loop in
-    /// progress. TypeScript requests that value there as well. See `is_cycle_of_initializers`.
+    /// progress. TypeScript requests that value there as well, so a cycle through it is an error.
     loop_values: Vec<usize>,
     /// The height of `stack` at each request of `getNonCircularReturnTypeOfSignature` in progress.
     non_circular_returns: Vec<usize>,
@@ -3932,9 +3931,7 @@ impl<'p, 's> Checker<'p, 's> {
         if goes_around_once_more || !self.is_resolution(q) {
             return false;
         }
-        let barriers = self.eager.iter().filter(|&&from| from >= height).count();
-        let loop_values = (self.loop_values.iter().filter(|&&from| from >= height)).count();
-        if barriers > loop_values || barriers > 0 && !self.is_cycle_of_initializers(height) {
+        if self.is_behind_barrier(height) {
             return false;
         }
         self.close_cycle(height - 1);
@@ -5308,13 +5305,7 @@ impl<'p, 's> Checker<'p, 's> {
         if i < self.resolution_start || self.is_resolved_since(i) {
             return false;
         }
-        // Every entry of `loop_values` is an entry of `eager` too.
-        let barriers = self.eager.iter().filter(|&&from| from > i).count();
-        let loop_values = self.loop_values.iter().filter(|&&from| from > i).count();
-        if self.is_requested_eagerly(i)
-            || barriers > loop_values
-            || barriers > 0 && !self.is_cycle_of_initializers(i)
-        {
+        if self.is_requested_eagerly(i) || self.is_behind_barrier(i + 1) {
             self.unmarked_rejections += 1;
             self.note_interrupted_barrier(i);
             return false;
@@ -6705,6 +6696,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// True if `mark_cycle_from` rejects a cycle whose head is `stack[from - 1]` because of `eager`.
     fn is_behind_barrier(&self, from: usize) -> bool {
+        // Every entry of `loop_values` is an entry of `eager` too.
         let above = |barriers: &[usize]| barriers.iter().filter(|&&at| at >= from).count();
         above(&self.eager) > above(&self.loop_values)
     }

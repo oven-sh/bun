@@ -8285,10 +8285,6 @@
     "default": 1300,
     "asan": 5500
   },
-  "cli/check/symbol-keys-of-exported-and-local-interfaces.test.ts": {
-    "default": 2500,
-    "asan": 10000
-  },
   "cli/check/templates-of-intersections.test.ts": {
     "default": 1300,
     "asan": 5500

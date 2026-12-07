@@ -241,27 +241,15 @@ impl Checker<'_, '_> {
         {
             self.error_at((file, hir[m].name_pos, 0), 1539, &[]);
         }
-        let partly_exported = match node {
-            Decl::Member(m) => self.declarations_of_partly_exported_member(file, m),
-            _ => None,
-        };
-        let first = partly_exported.as_ref().and_then(|it| it.first().copied());
-        let declarations = match partly_exported {
-            Some(declarations) => declarations,
-            None => self.declarations_of_symbol_of_checked_declaration(file, node),
-        };
+        let declarations = self.declarations_of_symbol_of_checked_declaration(file, node);
         if declarations.len() < 2 {
             return;
         }
-        let symbol = match (first, node) {
-            (Some((of, first)), _) => {
-                (self.files()).sym(of, self.bound(of).symbol_of_declaration(first))
-            }
-            (None, Decl::Member(m)) => self.symbol_of_member(file, m),
+        let symbol = match node {
+            Decl::Member(m) => self.symbol_of_member(file, m),
             _ => (self.files()).sym(file, self.bound(file).symbol_of_declaration(node)),
         };
-        let value_declaration = first.or_else(|| self.value_declaration_of_property(symbol));
-        let Some(value_declaration) = value_declaration else {
+        let Some(value_declaration) = self.value_declaration_of_property(symbol) else {
             return;
         };
         let (start, end) = match node {
@@ -315,9 +303,9 @@ impl Checker<'_, '_> {
             let ty = self.type_of_symbol(symbol);
             self.convert_auto_to_any(ty)
         } else {
-            self.get_widened_type_for_variable_like_declaration(value_declaration, true)
+            self.get_widened_type_for_variable_like_declaration(value_declaration)
         };
-        let declaration_type = self.get_widened_type_for_variable_like_declaration(node, false);
+        let declaration_type = self.get_widened_type_for_variable_like_declaration(node);
         if self.is_error_type(t)
             || self.is_error_type(declaration_type)
             || self.is_identical(t, declaration_type)
@@ -340,16 +328,12 @@ impl Checker<'_, '_> {
     fn get_widened_type_for_variable_like_declaration(
         &mut self,
         (file, declaration): (FileId, Decl),
-        is_value_declaration: bool,
     ) -> TypeId {
         let ty = match declaration {
             Decl::Var(pat) | Decl::Param(pat) => self.type_of_pat(file, pat),
             Decl::ParameterProperty(p) => self.type_of_param(file, p),
             Decl::Member(m) => {
-                let ty = match is_value_declaration {
-                    true => self.type_of_member_declaration(file, m),
-                    false => self.type_of_members_uncached(&[(file, m)]),
-                };
+                let ty = self.type_of_member_declaration(file, m);
                 let flags = self.hir(file)[m].flags;
                 if !flags.contains(Flags::OPTIONAL) {
                     ty

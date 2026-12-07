@@ -142,6 +142,28 @@ describe("heapStats() mimalloc integration", () => {
     expect(exitCode).toBe(0);
   });
 
+  // The limit counts what is writable, used or not. malloc and the JIT take a gigabyte each at most, and the structure heap has four.
+  // Not ASAN: its shadow memory is beyond any such limit.
+  test.skipIf(!isLinux || isASAN)("a limit on data is not spent on the unused part of the structure heap", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        ...["sh", "-c", `ulimit -d ${16 * 1024 * 1024} && exec "$@"`, "sh", bunExe(), "-e"],
+        `
+        const kept = [];
+        for (let i = 0; i < 100000; i++) kept.push({ ["a" + (i & 511)]: 1, ["b" + (i >> 9)]: 2 });
+        const status = require("fs").readFileSync("/proc/self/status", "utf8");
+        console.log(kept.length, Number(/^VmData:\\s+(\\d+) kB$/m.exec(status)[1]) >> 20);
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toMatch(/^100000 [0-3]\n$/);
+    expect(exitCode).toBe(0);
+  });
+
   // The allocator's purge thread takes back what was freed 100 ms after the free. What a thread freed while the purge thread
   // was in the middle of a pass was left out for good: it stayed resident until the event loop went idle or something forced
   // a collection. A script that keeps its thread busy does neither. It took a pass in which each of the allocator's arenas

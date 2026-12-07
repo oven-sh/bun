@@ -1809,7 +1809,7 @@ impl<'p, 's> Checker<'p, 's> {
                         ..
                     },
                 ..
-            } => module,
+            } => self.symbol_of_module_value(module)?,
             _ => return None,
         };
         let export = self.files().module_export(module, name)?;

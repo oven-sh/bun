@@ -3687,8 +3687,11 @@ impl<'p, 's> Checker<'p, 's> {
             };
             let merged_resolved_symbol = self.resolve_symbol(current_namespace);
             // `includeTypeOnlyMembers`: the object type of a module or namespace omits type-only exports, so look in the export table first.
-            let exported = (merged_resolved_symbol.symbol())
-                .and_then(|symbol| files.namespace_member(symbol, text));
+            let container = match merged_resolved_symbol.symbol() {
+                Some(symbol) if is_typeof => self.symbol_of_module_value(symbol),
+                symbol => symbol,
+            };
+            let exported = container.and_then(|symbol| files.namespace_member(symbol, text));
             let mut next = self.get_symbol(exported, meaning).map(AliasTarget::Symbol);
             if next.is_none() && is_typeof {
                 let ty = self.type_of_alias_target(merged_resolved_symbol);

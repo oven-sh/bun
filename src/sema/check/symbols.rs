@@ -1117,6 +1117,19 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// The symbol whose exports are the members of `getTypeOfSymbol(symbol)`. `bindCommonJSTypeExports` gives an
+    /// `export =` symbol exports of its own, the types and namespaces beside it, which its type doesn't have.
+    pub(super) fn symbol_of_module_value(&mut self, symbol: Sym) -> Option<Sym> {
+        let files = self.files();
+        if files.symbol(symbol).name != known::export_equals {
+            return Some(symbol);
+        }
+        match files.flags(symbol).contains(SymFlags::ALIAS) {
+            true => self.resolve_alias(symbol).symbol(),
+            false => None,
+        }
+    }
+
     /// `getTypeOfSymbol`
     pub(super) fn type_of_alias_target(&mut self, symbol: AliasTarget) -> TypeId {
         match symbol {

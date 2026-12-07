@@ -52526,8 +52526,8 @@
     "asan": 4500
   },
   "cli/check/a-ring-of-calls-with-functions-loses-no-error.test.ts": {
-    "default": 24000,
-    "asan": 96000
+    "default": 16000,
+    "asan": 64000
   },
   "cli/check/a-ring-of-functions-with-patterns-as-parameters.test.ts": {
     "default": 1500,

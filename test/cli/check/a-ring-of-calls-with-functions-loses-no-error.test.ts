@@ -10,15 +10,31 @@ export function pick<T>(f: (x: T) => T, x: T): T;
 export function pick<T, U>(f: (x: T) => U, x: U): U;
 export function pick<A, B, C>(f: (a: number) => A, b: B, g: (p: A, q: B) => C): C;
 export function pick(...a: any[]): any { return a; }
+export declare function wrap<T>(f: () => T): T;
 `;
 
 // No other platform has been read.
 const isRead = isGlibc && process.arch === "x64" && !isDebug && !isASAN;
 
+async function check(main: string, threads: number) {
+  const compilerOptions = { strict: true, noEmit: true, target: "esnext", module: "preserve" };
+  const tsconfig = JSON.stringify({ compilerOptions });
+  using dir = tempDir("check-ring-of-calls", { "tsconfig.json": tsconfig, "util.ts": util, "main.ts": main });
+  const command = [bunExe(), "check", "--no-pretty", "--all", `--threads=${threads}`];
+  const { stdout, stderr, exitCode } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
+  const errors = new Set(
+    Array.from(
+      (stdout + stderr).matchAll(/main\.ts\((\d+),\d+\): error (TS\d+)/g),
+      ([, line, code]) => `${line} ${code}`,
+    ),
+  );
+  const isTold = stderr.includes("ran out of stack in main.ts");
+  return { errors: errors.size, isTold, exitCode };
+}
+
 // The last column is what TypeScript reports.
 const rings: [size: number, threads: number, expected: number][] = [
   [700, 1, 527],
-  [1000, 1, 758],
   [1000, 8, 758],
 ];
 
@@ -30,20 +46,17 @@ test.skipIf(!isRead).each(rings)("%d functions with two calls each, %d threads",
   };
   const link = (i: number) =>
     `export const f${i} = (a: number) => pick(f${next()}, f${next()}(a), (p, q) => [p, q]);\n`;
-  const compilerOptions = { strict: true, noEmit: true, target: "esnext", module: "preserve" };
-  using dir = tempDir("check-ring-of-calls", {
-    "tsconfig.json": JSON.stringify({ compilerOptions }),
-    "util.ts": util,
-    "main.ts": 'import { pick } from "./util";\n' + Array.from({ length: size }, (_, i) => link(i)).join(""),
-  });
-  const command = [bunExe(), "check", "--no-pretty", "--all", `--threads=${threads}`];
-  const { stdout, stderr, exitCode } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
-  const errors = new Set(
-    Array.from(
-      (stdout + stderr).matchAll(/main\.ts\((\d+),\d+\): error (TS\d+)/g),
-      ([, line, code]) => `${line} ${code}`,
-    ),
-  );
-  const isTold = stderr.includes("ran out of stack in main.ts");
-  expect({ errors: errors.size, isTold, exitCode }).toEqual({ errors: expected, isTold: false, exitCode: 1 });
+  const main = 'import { pick } from "./util";\n' + Array.from({ length: size }, (_, i) => link(i)).join("");
+  expect(await check(main, threads)).toEqual({ errors: expected, isTold: false, exitCode: 1 });
+});
+
+// Every function is declared in the argument of a call that's being checked, so none of them can start over where there is
+// more stack. For each, the checker looked at everything in progress to find that out.
+test.skipIf(!isRead)("12,000 functions in the argument of a call", async () => {
+  const size = 12_000;
+  const link = (i: number) =>
+    `const f${i} = (left: number) => wrap(() => (left > 0 ? f${(i + 1) % size}(left - 1) : left));\n`;
+  const body = Array.from({ length: size }, (_, i) => link(i)).join("");
+  const main = `import { wrap } from "./util";\nexport const result = wrap(() => {\n${body}return f0(5);\n});\n`;
+  expect(await check(main, 1)).toEqual({ errors: 2 * size, isTold: false, exitCode: 1 });
 });

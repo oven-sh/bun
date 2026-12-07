@@ -99,3 +99,95 @@ test("a lazy property whose builtin fails to load throws from the read", async (
     exitCode: 0,
   });
 });
+
+test.concurrent("a lazy property builder that throws is not recorded as a missing property", async () => {
+  // Each access site sees many object shapes first, so it is megamorphic when it sees Bun and the
+  // access takes the megamorphic slow path. That path must not cache this lookup. A builder that
+  // throws stores nothing, so Bun keeps its structure, and a cached "not present" for that
+  // structure makes every later megamorphic access return undefined (false for `in`) without
+  // running the builder again. So the second access of each site has to throw like the first one.
+  // Symbol stays broken for both accesses because the three sql properties share one module, which
+  // stops throwing once any of them has loaded it. Each site reads its own property because the
+  // cache is per property name.
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const byValKey = "postgres";
+       const inByValKey = "$";
+       const sites = {
+         get_by_id: o => typeof o.sql,
+         get_by_val: o => typeof o[byValKey],
+         in_by_id: o => "SQL" in o,
+         in_by_val: o => inByValKey in o,
+       };
+       const shapes = [];
+       for (let i = 0; i < 32; i++) {
+         const o = { sql: 0, postgres: 0, SQL: 0, $: 0 };
+         o["shape" + i] = i;
+         shapes.push(o);
+       }
+       for (let i = 0; i < 200; i++) {
+         for (const o of shapes) for (const name in sites) sites[name](o);
+       }
+       const access = site => { try { return site(Bun); } catch (e) { return e.constructor.name; } };
+       const RealSymbol = Symbol;
+       globalThis.Symbol = NaN;
+       const results = {};
+       for (const name in sites) results[name] = [access(sites[name]), access(sites[name])];
+       globalThis.Symbol = RealSymbol;
+       results.afterwards = typeof Bun.sql;
+       console.log(JSON.stringify(results));`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+    stdout: JSON.stringify({
+      get_by_id: ["TypeError", "TypeError"],
+      get_by_val: ["TypeError", "TypeError"],
+      in_by_id: ["TypeError", "TypeError"],
+      in_by_val: ["TypeError", "TypeError"],
+      afterwards: "function",
+    }),
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+// After a builder throws, the lookup goes on to Bun's prototype with the exception pending. A
+// Proxy there has its own getOwnPropertySlot, and debug builds with
+// BUN_JSC_validateExceptionChecks=1 abort in it unless the builder has checked its own exception
+// scope. A plain receiver walks in JSObject::getPropertySlot. A function receiver sends the walk
+// through JSObject::getNonIndexPropertySlot, which owns a scope. That scope also has to be clean
+// after the second read, where the builder succeeds.
+test.concurrent.each([
+  ["Bun itself", "Bun"],
+  ["a function that inherits from Bun", "Object.setPrototypeOf(function () {}, Bun)"],
+])("a lazy property builder that throws with a Proxy behind Bun, read through %s", async (_, receiver) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `Object.setPrototypeOf(Bun, new Proxy(Object.prototype, {}));
+       const receiver = ${receiver};
+       const RealSymbol = Symbol;
+       globalThis.Symbol = NaN;
+       let thrown;
+       try { receiver.sql; thrown = "no throw"; } catch (e) { thrown = e.constructor.name; }
+       globalThis.Symbol = RealSymbol;
+       console.log(JSON.stringify([thrown, typeof receiver.sql]));`,
+    ],
+    env: { ...bunEnv, BUN_JSC_validateExceptionChecks: "1" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+    stdout: JSON.stringify(["TypeError", "function"]),
+    stderr: "",
+    exitCode: 0,
+  });
+});

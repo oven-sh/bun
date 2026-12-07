@@ -11,6 +11,7 @@ use crate::webcore::jsc as bun_jsc;
 use bun_ptr::{BackRef, RefPtr};
 use bun_sys as syscall;
 
+use crate::generated_bindgen::readable_stream::js_BytesInternalReadableStreamSource;
 use crate::webcore::blob::BodyFacts;
 use crate::webcore::streams;
 use crate::webcore::{self, Blob, ByteBlobLoader, ByteStream, FileReader};
@@ -767,10 +768,12 @@ pub trait SourceContext: Sized {
     fn js_close_adapter_set_cached(this: JSValue, global: &JSGlobalObject, value: JSValue);
     /// `js_${NAME}InternalReadableStreamSource::close_adapter_get_cached`
     fn js_close_adapter_get_cached(this: JSValue) -> Option<JSValue>;
-    /// `js_${NAME}InternalReadableStreamSource::owner_set_cached`
-    fn js_owner_set_cached(this: JSValue, global: &JSGlobalObject, value: JSValue);
     /// `js_${NAME}InternalReadableStreamSource::sink_owner_set_cached`
     fn js_sink_owner_set_cached(this: JSValue, global: &JSGlobalObject, value: JSValue);
+    /// `js_${NAME}InternalReadableStreamSource::sink_owner_get_cached`
+    fn js_sink_owner_get_cached(this: JSValue) -> Option<JSValue>;
+    /// `js_${NAME}InternalReadableStreamSource::locked_stream_get_cached`
+    fn js_locked_stream_get_cached(this: JSValue) -> Option<JSValue>;
 
     fn on_start(self: &NewSource<Self>) -> streams::Start;
     fn on_pull<'a>(self: &'a NewSource<Self>, buf: &mut [u8], view: JSValue)
@@ -918,14 +921,6 @@ macro_rules! source_context_codegen {
             $crate::generated_bindgen::readable_stream::$gen::close_adapter_get_cached(this)
         }
         #[inline]
-        fn js_owner_set_cached(
-            this: $crate::webcore::jsc::JSValue,
-            global: &$crate::webcore::jsc::JSGlobalObject,
-            value: $crate::webcore::jsc::JSValue,
-        ) {
-            $crate::generated_bindgen::readable_stream::$gen::owner_set_cached(this, global, value)
-        }
-        #[inline]
         fn js_sink_owner_set_cached(
             this: $crate::webcore::jsc::JSValue,
             global: &$crate::webcore::jsc::JSGlobalObject,
@@ -934,6 +929,18 @@ macro_rules! source_context_codegen {
             $crate::generated_bindgen::readable_stream::$gen::sink_owner_set_cached(
                 this, global, value,
             )
+        }
+        #[inline]
+        fn js_sink_owner_get_cached(
+            this: $crate::webcore::jsc::JSValue,
+        ) -> Option<$crate::webcore::jsc::JSValue> {
+            $crate::generated_bindgen::readable_stream::$gen::sink_owner_get_cached(this)
+        }
+        #[inline]
+        fn js_locked_stream_get_cached(
+            this: $crate::webcore::jsc::JSValue,
+        ) -> Option<$crate::webcore::jsc::JSValue> {
+            $crate::generated_bindgen::readable_stream::$gen::locked_stream_get_cached(this)
         }
     };
 }
@@ -985,16 +992,22 @@ impl<C: SourceContext> Drop for NewSource<C> {
     }
 }
 
-impl<C: SourceContext> NewSource<C> {
+impl NewSource<ByteStream> {
     /// Point the `owner` slot at the GC cell of the peer producing into this
     /// source (its `producer` backref), so rooting the source roots the
     /// producer. `JSValue::UNDEFINED` clears; no-op without a JS wrapper.
     pub fn set_owner(&self, value: JSValue) {
         if let Some(this) = self.this_jsvalue.try_get() {
-            C::js_owner_set_cached(this, &self.global_this(), value);
+            js_BytesInternalReadableStreamSource::owner_set_cached(
+                this,
+                &self.global_this(),
+                value,
+            );
         }
     }
+}
 
+impl<C: SourceContext> NewSource<C> {
     /// Same as [`Self::set_owner`] for the `sinkOwner` slot: roots the peer
     /// this source pipes into (its `sink` backref).
     pub fn set_sink_owner(&self, value: JSValue) {

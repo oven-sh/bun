@@ -46,18 +46,18 @@ const source = { refCounted: true, finalize: true, thisValue: "this_jsvalue", me
 /** `owner` roots the peer that produces into this source, `sinkOwner` the peer it pipes into. */
 const internalFields = ["pendingPromise", "closeAdapter", "owner", "sinkOwner"] as const;
 
-/** A Blob source never gets a native sink. */
 export const BlobInternalReadableStreamSource = b.class({
   ...source,
   rustPath: "crate::webcore::byte_blob_loader::Source",
-  internalFields,
+  /** Nothing produces into a Blob source, so `lockedStream` takes the place of `owner` and the cell stays at 64 bytes. */
+  internalFields: ["pendingPromise", "closeAdapter", "lockedStream", "sinkOwner"],
   proto: bufferedSource,
 });
 
 export const FileInternalReadableStreamSource = b.class({
   ...source,
   rustPath: "crate::webcore::file_reader::Source",
-  /** `lockedStream` is the stream `ReadableStream__tryLockNative` locked, which `NewSource::end_locked_stream` closes or errors. */
+  /** `lockedStream` is the stream a native consumer took: it has no reader or controller, so `NewSource::end_locked_stream` closes or errors it. */
   internalFields: [...internalFields, "lockedStream"],
   proto: {
     cancel: members.cancel,

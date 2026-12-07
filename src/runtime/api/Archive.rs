@@ -18,7 +18,7 @@ use bun_archive::input::{FilePath, FileRange, Input, Location, SharedBytes, View
 use bun_archive::pack::{self, NewFile, Origin, Recipe};
 use bun_archive::{Failure, extract, tar, zip};
 use bun_collections::index_sort::try_sort_slice_unstable_by;
-use bun_core::{self, Output, Utf8Bytes, ZStr, strings};
+use bun_core::{self, Output, Utf8Bytes, strings};
 use bun_glob as glob;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{
@@ -26,11 +26,8 @@ use bun_jsc::{
     JsThread, Strong,
 };
 use bun_jsc::{StringJsc as _, SysErrorJsc};
-use bun_paths::fs::FileSystem;
 use bun_paths::{Path, portable};
-#[cfg(unix)]
-use bun_sys::beneath::{self, Symlinks};
-use bun_sys::{Dir, E, Fd, File, MaybeOwnedFile, Mode, O, S, Tmpfile};
+use bun_sys::{E, Fd, File, Mode, O, S, Stat};
 use bun_zip::{CodePage, Compression, DosTime, Problem, Source as _};
 use bun_zlib::deflate::Container;
 use bun_zlib::one_shot::{self, Level};
@@ -1328,18 +1325,22 @@ enum Modified {
 /// An archive that can be read on this thread.
 struct Opened {
     input: Input,
+    /// Of the file that it is in.
+    stat: Option<Stat>,
     known: Known,
 }
 
 impl Opened {
     #[optimize(size)]
     fn new(data: &Located, known: Known) -> Fallible<Option<Self>> {
-        let input = match &data.on_disk {
-            Some(range) if !range.is_stream().map_err(Failure::Read)? => range.open()?.0,
-            None if !data.is_s3() => Input::Memory(Arc::new(BlobBytes(data.dupe()))),
+        let (input, stat) = match &data.on_disk {
+            Some(range) if !range.is_stream().map_err(Failure::Read)? => {
+                range.open().map(|(input, stat)| (input, Some(stat)))?
+            }
+            None if !data.is_s3() => (Input::Memory(Arc::new(BlobBytes(data.dupe()))), None),
             _ => return Ok(None),
         };
-        Ok(Some(Self { input, known }))
+        Ok(Some(Self { input, stat, known }))
     }
 
     fn format(&self, reading: &Reading) -> Fallible<Format> {
@@ -1490,26 +1491,11 @@ fn gzip(data: &[u8], level: Level) -> Fallible<Vec<u8>> {
     })
 }
 
-const DRAFT_FLAGS: i32 = O::CREAT | O::EXCL | O::RDWR | O::CLOEXEC;
-
 fn is_unsupported(err: &bun_sys::Error) -> bool {
     matches!(
         err.get_errno(),
         E::EPERM | E::EINVAL | E::ESPIPE | E::EBADF | E::ENOSYS | E::ENOTSUP
     ) || err.get_errno() == E::EOPNOTSUPP
-}
-
-/// An object store that is mounted takes a file from front to back, under its final name.
-fn try_out_drafts(dir: &Dir) -> bun_sys::Result<()> {
-    let mut buffers = [[0; 64]; 2];
-    let [first, second] = (buffers.each_mut())
-        .map(|it| FileSystem::tmpname(b"tmp", it, bun_core::fast_random()).expect("it is shorter"));
-    let draft = Tmpfile::open(dir, first, DRAFT_FLAGS, 0o600)?;
-    draft.file.pwrite_all(b"-", 1)?;
-    draft.file.pwrite_all(b"-", 0)?;
-    draft.file.pread_all(&mut [0], 0)?;
-    draft.close().rename_to(dir, second)?;
-    bun_sys::unlinkat(dir, second)
 }
 
 struct NewArchiveFile<'a> {
@@ -1539,156 +1525,79 @@ impl NewArchiveFile<'_> {
                 && !bun_paths::basename(&normal).eq_ignore_ascii_case(b"nul"))
     }
 
-    fn mode(&self) -> Mode {
-        self.exact_mode.unwrap_or(self.usual_mode)
-    }
-
     fn create(&self) -> bun_sys::Result<File> {
         let path = self.path_to_open();
-        creating_parents(&mut { self.mkdirp }, path, || {
-            self.create_at(Fd::cwd(), path)
-        })
+        creating_parents(&mut { self.mkdirp }, path, || self.create_at(path))
     }
 
     #[optimize(size)]
-    fn create_at(&self, dir: Fd, path: &[u8]) -> bun_sys::Result<File> {
+    fn create_at(&self, path: &[u8]) -> bun_sys::Result<File> {
         let flags = O::CREAT | O::WRONLY;
         let Some(mode) = self.exact_mode.filter(|_| cfg!(unix)) else {
-            return File::openat(dir, path, flags | O::TRUNC, self.mode());
+            let mode = self.exact_mode.unwrap_or(self.usual_mode);
+            return File::openat(Fd::cwd(), path, flags | O::TRUNC, mode);
         };
         // Only the owner can change it, which has to come up while there is something to keep.
-        let file = File::openat(dir, path, flags, mode)?;
+        let file = File::openat(Fd::cwd(), path, flags, mode)?;
         bun_sys::fchmod(file.fd(), mode & file.stat()?.st_mode as Mode)?;
         bun_sys::ftruncate(file.fd(), 0)?;
         bun_sys::fchmod(file.fd(), mode)?;
         Ok(file)
     }
 
-    /// `None` if there is nothing yet.
-    fn is_regular(&self) -> Option<bool> {
+    /// Or there is nothing yet.
+    fn is_regular(&self) -> bool {
         #[cfg(unix)]
         let stat = bun_sys::stat(&self.resolved);
         #[cfg(windows)]
         if bun_archive::input::is_device(&self.resolved) {
-            return Some(false);
+            return false;
         }
         // To follow a symlink to a pipe is to connect to it.
         #[cfg(windows)]
         let stat = bun_sys::lstat(&self.resolved);
-        Some(S::ISREG(stat.ok()?.st_mode as _))
+        (stat.ok()).is_none_or(|it| S::ISREG(it.st_mode as _))
     }
 
-    fn open_parent(&self) -> bun_sys::Result<Dir> {
-        let path = self.path_to_open();
-        let parent = Path::from(bun_paths::dirname(path).unwrap_or(b"."));
-        creating_parents(&mut { self.mkdirp }, path, || {
-            #[cfg(unix)]
-            return beneath::open_dir(Fd::cwd(), &parent, Symlinks::Follow);
-            #[cfg(windows)]
-            return Dir::cwd().open_at_with(&parent, O::PATH);
-        })
+    /// By the rules of `openat`.
+    fn stat(&self) -> Option<Stat> {
+        bun_sys::fstatat(Fd::cwd(), &Path::from(self.path_to_open())).ok()
     }
 
-    /// Without holding the archive in memory, and without touching the path before it is complete. `None` if that cannot be done.
+    /// Without holding the archive in memory. `None` if that cannot be done.
     #[optimize(size)]
-    fn stream(&self, write: &dyn Fn(&File) -> Fallible<u64>) -> Fallible<Option<u64>> {
-        let name = Path::from(bun_paths::basename(&self.resolved));
-        // A share and `c:name` are not in the working directory, and nothing is renamed to a stream.
-        let is_below_root = bun_paths::dirname(&self.resolved).is_some();
-        if (!is_below_root && !bun_paths::root(&self.resolved).is_empty())
-            || (cfg!(windows) && strings::contains_char(&name, b':'))
+    fn stream(
+        &self,
+        source: Option<&Stat>,
+        write: &dyn Fn(&File, Option<&Stat>) -> Fallible<u64>,
+    ) -> Fallible<Option<u64>> {
+        let is_there = |source: &Stat| {
+            (self.stat()).is_some_and(|it| (it.st_dev, it.st_ino) == (source.st_dev, source.st_ino))
+        };
+        if !self.is_regular() || source.is_some_and(is_there) {
+            return Ok(None);
+        }
+        let file = self.create().map_err(Failure::Write)?;
+        let stat = match cfg!(windows) {
+            // The handle is without `FILE_READ_ATTRIBUTES`.
+            true => self.stat(),
+            false => file.stat().ok(),
+        };
+        // There, /dev/stdout is the descriptor itself, with what has been written to it.
+        if cfg!(any(target_os = "macos", target_os = "freebsd"))
+            && stat.is_some_and(|it| it.st_size != 0)
         {
             return Ok(None);
         }
-        if name.is_empty() || !self.resolved.ends_with(&name) || self.is_regular() == Some(false) {
-            return Ok(None);
+        let written = write(&file, stat.as_ref());
+        if written.is_err() {
+            // The start of a tarball passes for all of it.
+            let _ = bun_sys::ftruncate(file.fd(), 0);
         }
-        // Windows does not open it once more to rename it.
-        if cfg!(windows) && self.mode() & 0o200 == 0 {
-            return Ok(None);
-        }
-        // The working directory can change in the meantime.
-        let dir = match self.open_parent() {
-            Ok(dir) => dir,
-            Err(err) if err.get_errno() == E::ENOENT => return Err(Failure::Write(err)),
-            Err(_) => return Ok(None),
-        };
-        let is_taken = match bun_sys::lstatat(&dir, &name) {
-            // Root can create files next to /dev/stdout, where there is little room.
-            #[cfg(unix)]
-            Ok(stat)
-                if S::ISLNK(stat.st_mode as _)
-                    && let Ok(dev) = bun_sys::stat(bun_core::zstr!("/dev"))
-                    && bun_sys::fstat(dir.fd())
-                        .is_ok_and(|it| (it.st_dev, it.st_ino) == (dev.st_dev, dev.st_ino)) =>
-            {
-                return Ok(None);
-            }
-            Ok(_) => true,
-            Err(err) if err.get_errno() == E::ENOENT => false,
-            Err(_) => return Ok(None),
-        };
-
-        let mut buffer = [0; 64];
-        let draft_name = FileSystem::tmpname(b"tmp", &mut buffer, bun_core::fast_random());
-        let draft_name = draft_name.expect("it is shorter");
-        let mode = if is_taken { 0o600 } else { self.mode() };
-        let draft = match Tmpfile::open(&dir, draft_name, DRAFT_FLAGS, mode) {
-            Ok(draft) => draft,
-            Err(_) if is_taken => return Ok(None),
-            Err(err) if is_unsupported(&err) && err.get_errno() != E::EPERM => return Ok(None),
-            Err(err) => return Err(Failure::Write(err)),
-        };
-        let failure = match write(&draft.file) {
-            Ok(len) => {
-                let placed = match (is_taken, self.exact_mode) {
-                    // There is no way back once it has been emptied, as it can be one of the sources.
-                    (true, _) => match draft.file.pread_all(&mut [0], 0) {
-                        Ok(0) if len != 0 => {
-                            Err(bun_sys::Error::from_code(E::ENOTSUP, bun_sys::Tag::read))
-                        }
-                        Ok(_) => return self.copy(&draft.file, len, &dir, &name).map(Some),
-                        Err(err) => Err(err),
-                    },
-                    (false, Some(mode)) if cfg!(unix) => bun_sys::fchmod(draft.file.fd(), mode)
-                        .and_then(|()| draft.close().rename_to(&dir, &name)),
-                    (false, _) => draft.close().rename_to(&dir, &name),
-                };
-                match placed {
-                    Ok(()) => return Ok(Some(len)),
-                    Err(err) => Failure::Write(err),
-                }
-            }
-            Err(failure) => failure,
-        };
-        match failure {
-            Failure::Read(ref err) | Failure::Write(ref err)
-                if is_unsupported(err)
-                    && try_out_drafts(&dir).is_err_and(|err| is_unsupported(&err)) =>
-            {
-                Ok(None)
-            }
-            failure => Err(failure),
-        }
-    }
-
-    /// To what is there, which keeps its owner, its permissions and its other names as with anything else that is written to it.
-    #[optimize(size)]
-    fn copy(&self, draft: &File, len: u64, dir: &Dir, name: &ZStr) -> Fallible<u64> {
-        draft.seek_to(0).map_err(Failure::Write)?;
-        let file = (self.create_at(dir.fd(), name)).map_err(Failure::Write)?;
-        let is_short = || cfg!(unix) && file.stat().is_ok_and(|it| it.st_size as u64 != len);
-        match bun_sys::copy_file(draft.fd(), file.fd()) {
-            // `copy_file_range()` can take what it cannot do for the end of the file.
-            Ok(()) if is_short() => {
-                let all = Input::File {
-                    file: MaybeOwnedFile::Borrowed(draft.fd()),
-                    start: 0,
-                    size: len,
-                };
-                (file.seek_to(0).map_err(Failure::Write)).and_then(|()| all.copy_to(&file))
-            }
-            copied => copied.map(|()| len).map_err(Failure::Write),
+        match written {
+            // An object store that is mounted takes a file from front to back.
+            Err(Failure::Write(err)) if is_unsupported(&err) => Ok(None),
+            written => written.map(Some),
         }
     }
 
@@ -1780,6 +1689,7 @@ impl Task {
         let packed: SharedBytes = Arc::new(pack::to_vec(files, recipe)?);
         Ok(Some(Opened {
             input: Input::Memory(packed),
+            stat: None,
             known: Known::Certain(format),
         }))
     }
@@ -1836,9 +1746,9 @@ impl Task {
     #[optimize(size)]
     fn write(&self, file: &NewArchiveFile<'_>) -> Fallible<Outcome> {
         let streamed = match &self.contents {
-            Contents::Loose { files, recipe } => {
-                file.stream(&|draft| pack::to_file(Arc::clone(files), *recipe, draft))?
-            }
+            Contents::Loose { files, recipe } => file.stream(None, &|to, stat| {
+                pack::to_file(Arc::clone(files), *recipe, to, stat)
+            })?,
             Contents::Packed {
                 data,
                 known,
@@ -1848,7 +1758,7 @@ impl Task {
                 && let Some(opened) = Opened::new(data, *known)? =>
             {
                 opened.check_claim()?;
-                file.stream(&|draft| opened.input.copy_to(draft))?
+                file.stream(opened.stat.as_ref(), &|to, _| opened.input.copy_to(to))?
             }
             Contents::Packed { .. } => None,
         };
@@ -1940,7 +1850,7 @@ impl Task {
                     exact_mode: *mode,
                     mkdirp: mkdirp.unwrap_or(true),
                 });
-                match file.filter(|it| it.is_same_to_openat() && it.is_regular() != Some(false)) {
+                match file.filter(|it| it.is_same_to_openat() && it.is_regular()) {
                     Some(file) => self.write(&file).map_err(|error| file.name_in(error)),
                     None => self.make(),
                 }

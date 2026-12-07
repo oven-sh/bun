@@ -180,7 +180,7 @@ impl FileRange {
     }
 
     /// Only a regular file: a thread could wait for anything else forever.
-    fn open_file(&self) -> bun_sys::Result<(MaybeOwnedFile, Stat)> {
+    pub(crate) fn open_file(&self) -> bun_sys::Result<(MaybeOwnedFile, Stat)> {
         let file = match &self.location {
             Location::Path(path) => {
                 let file = path.resolved().and_then(|it| open(&it));
@@ -199,13 +199,17 @@ impl FileRange {
         Ok((file, stat))
     }
 
-    #[optimize(size)]
     pub fn open(&self) -> Result<(Input, Stat)> {
         let (file, stat) = self.open_file().map_err(Failure::Read)?;
+        Ok((self.of(file, &stat)?, stat))
+    }
+
+    #[optimize(size)]
+    pub(crate) fn of(&self, file: MaybeOwnedFile, stat: &Stat) -> Result<Input> {
         let (start, size) = (self.offset, stat.st_size as u64);
         if size != 0 {
             let size = size.saturating_sub(start).min(self.max_len);
-            return Ok((Input::File { file, start, size }, stat));
+            return Ok(Input::File { file, start, size });
         }
         // What is in /proc and /sys has no size until it is read, and some of it has no end to speak of.
         const MAX_LEN: u64 = 64 * PART_LEN as u64;
@@ -219,7 +223,7 @@ impl FileRange {
             let len = (self.max_len - done).min(done.clamp(64, MAX_LEN / 8)) as usize;
             let read = append_from(&file, start + done, len, &mut all);
             if read.map_err(|error| self.name_in(error))? < len.max(1) {
-                return Ok((Input::Memory(Arc::new(all)), stat));
+                return Ok(Input::Memory(Arc::new(all)));
             }
         }
     }

@@ -1,17 +1,17 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use bun_core::strings;
 use bun_tar::Dialect;
 use bun_threading::Guarded;
 use bun_zip::{
-    Archive, Compression, Compressor, Directory, DosTime, EntryKind, Header, Member, NewEntry,
-    PART_LEN, Sizes, Source, Sum, ZstdStream, method, size_limit,
+    Compression, Compressor, Directory, DosTime, EntryKind, Header, Member, NewEntry, PART_LEN,
+    Problem, Sizes, Source, Sum, ZstdStream, method, size_limit,
 };
 
 use crate::crew::{Shift, Work, work_together};
+use crate::extract::Identity;
 use crate::input::{Input, Result, SharedBytes, View};
-use crate::pack::{NewFile, Output, is_directory};
+use crate::pack::{HEAD_LEN, NewFile, Output, is_directory};
 use crate::{Failure, open_memory};
 
 #[derive(Clone, Copy)]
@@ -38,6 +38,9 @@ struct Unfinished {
 impl Progress {
     fn write(&mut self, piece: &Piece) -> Result<()> {
         let Piece { entry, part, done } = piece;
+        if entry.header.is_empty() {
+            return Ok(());
+        }
         let header = Header::take(&mut entry.header.as_slice())?;
         let member = |sum: Sum, compressed_size| Member {
             header,
@@ -124,6 +127,26 @@ struct Piece {
 }
 
 impl Piece {
+    /// In the place of an entry that is left out.
+    #[cold]
+    fn nothing() -> Self {
+        let entry = Arc::new(Outline {
+            header: Vec::new(),
+            size: 0,
+            parts: 1,
+        });
+        let done = Compressed {
+            method: method::STORE,
+            sum: Sum::default(),
+            bytes: Bytes::Own(Vec::new()),
+        };
+        Self {
+            entry,
+            part: 0,
+            done,
+        }
+    }
+
     /// The memory that it takes up until it is written.
     fn weight(&self) -> usize {
         (size_of::<(VecDeque<Self>, Self, Outline)>() + self.entry.header.capacity())
@@ -248,6 +271,7 @@ impl State {
 struct Packing {
     files: Arc<[NewFile]>,
     settings: Settings,
+    output: Option<Identity>,
     state: Guarded<State>,
 }
 
@@ -258,9 +282,11 @@ struct Scratch {
 }
 
 impl Packing {
-    fn open(&self, index: usize) -> Result<OpenEntry> {
+    fn open(&self, index: usize) -> Result<Option<OpenEntry>> {
         let file = &self.files[index];
-        let opened = file.open()?;
+        let Some(opened) = file.open(self.output)? else {
+            return Ok(None);
+        };
         // EPUB and OpenDocument want it at a fixed offset.
         let is_signature = index == 0 && &*file.name == b"mimetype";
         let mut header = Vec::new();
@@ -277,7 +303,7 @@ impl Packing {
         }
         .write_header(&mut header)
         .map_err(|problem| problem.of(&file.name))?;
-        Ok(OpenEntry {
+        Ok(Some(OpenEntry {
             outline: Arc::new(Outline {
                 header,
                 size: opened.input.view().size(),
@@ -288,14 +314,16 @@ impl Packing {
                 true => Compression::Store,
                 false => self.settings.compression,
             },
-        })
+        }))
     }
 
     fn run_job(&self, job: Job, scratch: &mut Scratch, shift: &Shift<'_>) -> Result<Piece> {
         let (index, part, entry, mut zstd) = match job {
             Job::Part((index, part), entry, zstd) => (index, part, entry, zstd),
             Job::Open(index) => {
-                let entry = Arc::new(self.open(index)?);
+                let Some(entry) = self.open(index)?.map(Arc::new) else {
+                    return Ok(Piece::nothing());
+                };
                 let (mut zstd, &Outline { size, parts, .. }) = (None, &*entry.outline);
                 if parts > 1 {
                     let split = Split {
@@ -423,6 +451,7 @@ pub(crate) fn write(files: Arc<[NewFile]>, settings: Settings, output: Output) -
     let packing = Packing {
         files,
         settings,
+        output: output.identity(),
         state: Guarded::init(State {
             progress: Some(Box::new(Progress {
                 output,
@@ -443,22 +472,25 @@ pub(crate) fn write(files: Arc<[NewFile]>, settings: Settings, output: Output) -
         mut directory,
         ..
     } = *state.progress.expect("nobody is writing");
-    let (len, mut buffer) = (output.len(), Vec::new());
-    let lookbehind = len.min(Directory::LOOKBEHIND as u64);
-    let in_front = (output.view()?).read_up_to(len - lookbehind, lookbehind, &mut buffer)?;
-    let rest = directory.finish(len, in_front, b"")?;
-    let padding = strings::index_of_not_char(rest, 0).unwrap_or_default();
-    output.append(rest)?;
-
-    // Names and contents can add up to the header of a tarball, whose checksum does not outlast another bit.
-    let first_block = (output.view()?).read_up_to(0, 512, &mut buffer)?;
-    if open_memory(first_block, Dialect::General).is_ok() {
+    for _ in 0..2 {
+        let rest = directory.finish(output.len(), output.tail(), b"")?;
+        if !starts_like_tarball(output.head(), rest) {
+            output.append(rest)?;
+            return Ok(output);
+        }
         /// All that it tells is how hard DEFLATE has tried.
         const HINT: u8 = 2;
-        let flags = [first_block[6] ^ HINT];
-        output.overwrite(6, &flags)?;
-        output.overwrite(len + u64::from(padding) + 8, &flags)?;
-        Archive::check_end(&output.view()?)?;
+        output.overwrite(6, &[output.head()[6] ^ HINT])?;
+        directory.flip_flags_of_first(HINT);
     }
-    Ok(output)
+    Err(Problem::AmbiguousEnd.into())
+}
+
+/// Names and contents can add up to the header of a tarball, whose checksum does not outlast another bit.
+#[optimize(size)]
+fn starts_like_tarball(head: &[u8], rest: &[u8]) -> bool {
+    let mut block = [0; HEAD_LEN];
+    let both = block.iter_mut().zip(head.iter().chain(rest));
+    let len = both.map(|(to, &from)| *to = from).count();
+    open_memory(&block[..len], Dialect::General).is_ok()
 }

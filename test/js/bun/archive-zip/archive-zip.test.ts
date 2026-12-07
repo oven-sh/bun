@@ -28,6 +28,7 @@ import {
   readFileSync,
   readlinkSync,
   readSync,
+  rmSync,
   symlinkSync,
   truncateSync,
   utimesSync,
@@ -152,11 +153,15 @@ function likeTarball(archive: Uint8Array, checksum: "digits" | "blank") {
   }
   // The checksum covers the CRC-32, which covers the checksum.
   const rest = sum(0, 512) + 256;
+  const [front, back] = [data.subarray(0, 512), data.subarray(512)];
+  const ofBack = crc32(back);
+  const bits = Array.from({ length: 32 }, (_, bit) => crc32(back, 2 ** bit) ^ ofBack);
+  const goOn = (crc: number) => bits.reduce((all, it, bit) => ((crc >>> bit) & 1 ? all ^ it : all), ofBack) >>> 0;
   for (let i = 0; i < 100_000; i++) {
     const expected = checksum === "digits" ? rest + (i % 64) : 0;
     if (checksum === "digits") bytes.write(expected.toString(8).padStart(6, "0") + "\0 ", 148);
     bytes.writeUInt32LE(i, counter);
-    for (const at of crcs) bytes.writeUInt32LE(crc32(data), at);
+    for (const at of crcs) bytes.writeUInt32LE(goOn(crc32(front)), at);
     if ([counter, ...crcs].reduce((all, at) => all + sum(at, 4), rest) === expected) return { data, bytes };
   }
   throw new Error("no checksum fits");
@@ -507,6 +512,8 @@ describe.concurrent("creating a zip archive", () => {
     [2000, "digits"],
     [2000, "blank"],
     [420, "blank"],
+    [300_000, "digits"],
+    [MiB + 1, "digits"],
   ] as const)("%d bytes that could be taken for the start of a tarball (%s)", async (length, checksum) => {
     const pack = (data: Buffer) =>
       new Bun.Archive({ a: new File([data], "a", { lastModified: 1e12 }) }, { ...zip, compress: "store" });
@@ -515,7 +522,7 @@ describe.concurrent("creating a zip archive", () => {
     using dir = tempDir("zip-start", {});
     await Bun.write(join(String(dir), "out"), pack(data));
     for (const written of [await pack(data).bytes(), readFileSync(join(String(dir), "out"))]) {
-      expect(parse(written)).toMatchObject([{ name: "a", flags: 0x802, data }]);
+      expect(parse(written).map(it => [it.name, it.flags, it.data.equals(data)])).toEqual([["a", 0x802, true]]);
       expect([...(await new Bun.Archive(written).files()).keys()]).toEqual(["a"]);
       expect(await failure(new Bun.Archive(written, { format: "tar" }).files())).toMatchObject({
         message: "Unrecognized archive format",
@@ -530,24 +537,33 @@ describe.concurrent("creating a zip archive", () => {
     const { data } = likeTarball(await pack(zeros).bytes(), "digits");
     const shortest = Buffer.from(await pack(zeros, { b: zeros }).bytes());
     const inner = archiveAt(shortest.indexOf("PK\x01\x02") - zeros.length);
-    expect(parse(await pack(data, { b: inner }).bytes(), { gaps: true })).toMatchObject([
-      { flags: 0x802, data },
-      { flags: 0x800, data: inner },
-    ]);
+    for (const commentLength of [0, 1]) {
+      inner.writeUInt16LE(commentLength, inner.length - 2);
+      expect(parse(await pack(data, { b: inner }).bytes(), { gaps: true })).toMatchObject([
+        { flags: 0x802, data },
+        { flags: 0x800, data: inner },
+      ]);
+    }
 
     // The first header of the directory is the rest of the record: its flags are part of the length of the comment.
     const last = Buffer.concat([u32(0x02014b50), Buffer.alloc(0x014b5000 - 4), u32(0x06054b50), Buffer.alloc(9)]);
     const name = Buffer.alloc(1 + 0x200 - 13 - shortest.readUInt32LE(shortest.length - 10), "b").toString();
     expect(parse(await pack(zeros, { [name]: last }).bytes()).length).toBe(2);
-    using dir = tempDir("zip-end", { out: "kept" });
+    using dir = tempDir("zip-end", {});
     const archive = pack(data, { [name]: last });
-    for (const failed of [archive.bytes(), Bun.write(join(String(dir), "out"), archive)].map(failure)) {
-      expect(await failed).toEqual({
-        code: "ERR_ZIP_INVALID_ARCHIVE",
-        message: "invalid ZIP archive: ambiguous end of central directory records",
-      });
-    }
-    expect([listing(String(dir)), readFileSync(join(String(dir), "out"), "utf8")]).toEqual([["out"], "kept"]);
+    await Bun.write(join(String(dir), "out"), archive);
+    const written = readFileSync(join(String(dir), "out"));
+    expect(written.equals(await archive.bytes())).toBe(true);
+    expect(parse(written, { gaps: true }).map(it => it.flags)).toEqual([0x802, 0x800]);
+    expect([...(await new Bun.Archive(written).files()).keys()]).toEqual(["a", name]);
+  });
+
+  test.each([0, 100_000, 150_000, 250_000])("a long header, %d bytes into a file", async length => {
+    const last = Buffer.concat([noise(60_000), Buffer.alloc(MiB)]);
+    const archive = new Bun.Archive({ a: noise(length), [Buffer.alloc(60_000, "n").toString()]: last }, zip);
+    using dir = tempDir("zip-header", {});
+    await Bun.write(join(String(dir), "out"), archive);
+    expect(readFileSync(join(String(dir), "out")).equals(await archive.bytes())).toBe(true);
   });
 
   test("a backslash in a name separates, as it does when the archive is read", async () => {
@@ -640,7 +656,7 @@ describe.each([
       () => Bun.Archive.write(out, archive),
     ]) {
       expect(await attempt().catch(error => error)).toMatchObject({ code: "ENOENT", path });
-      expect(readdirSync(String(dir))).toEqual([]);
+      expect(existsSync(out) ? readFileSync(out, "utf8") : "").toBe("");
     }
     for (const contents of ["first", "", text]) {
       writeFileSync(path, contents);
@@ -937,20 +953,25 @@ describe.each([
     });
   });
 
-  test.concurrent("does not replace a file if an entry cannot be opened", async () => {
-    using dir = tempDir("archive-kept", { out: "an earlier archive" });
-    const out = join(String(dir), "out");
-    const missing = join(String(dir), "missing");
-    const archive = new Bun.Archive({ a: "a", missing: Bun.file(missing) }, options);
-    expect(await Bun.write(out, archive).catch(error => error)).toMatchObject({ code: "ENOENT", path: missing });
-    expect(await Bun.Archive.write(out, archive).catch(error => error)).toMatchObject({
-      code: "ENOENT",
-      path: missing,
-    });
-    expect(readFileSync(out, "utf8")).toBe("an earlier archive");
+  test.concurrent("leaves the file empty if an entry is not a file", async () => {
+    using dir = tempDir("archive-kept", { out: "an earlier archive", folder: {} });
+    for (const [name, code] of [
+      ["missing", "ENOENT"],
+      ["folder", "EISDIR"],
+    ]) {
+      const path = join(String(dir), name);
+      const archive = new Bun.Archive({ a: "a", b: Bun.file(path) }, options);
+      for (const write of [Bun.write, Bun.Archive.write]) {
+        for (const out of ["out", "new"]) {
+          expect(await write(join(String(dir), out), archive).catch(error => error)).toMatchObject({ code, path });
+          expect(readFileSync(join(String(dir), out), "utf8")).toBe("");
+        }
+      }
+    }
+    expect(listing(String(dir))).toEqual(["folder", "new", "out"]);
   });
 
-  test.concurrent.skipIf(!isPosix)("does not replace a file if an entry cannot be read", async () => {
+  test.concurrent.skipIf(!isPosix)("leaves the file empty if an entry cannot be read", async () => {
     using dir = tempDir("archive-kept", { real: "an earlier archive" });
     symlinkSync("real", join(String(dir), "link"));
     symlinkSync("nowhere", join(String(dir), "dangling"));
@@ -968,8 +989,22 @@ describe.each([
     } finally {
       closeSync(fd);
     }
-    expect(readdirSync(String(dir)).sort()).toEqual(["dangling", "link", "real", "write-only"]);
-    expect(readFileSync(join(String(dir), "real"), "utf8")).toBe("an earlier archive");
+    expect(readdirSync(String(dir)).sort()).toEqual(["dangling", "link", "new", "nowhere", "real", "write-only"]);
+    expect(["new", "nowhere", "real"].map(name => lstatSync(join(String(dir), name)).size)).toEqual([0, 0, 0]);
+  });
+
+  test.concurrent("creates no other file", async () => {
+    using dir = tempDir("archive-alone", { in: counting(8 * MiB) });
+    const archive = new Bun.Archive({ in: Bun.file(join(String(dir), "in")) }, { ...options, level: 9 });
+    const written = Bun.write(join(String(dir), "out"), archive);
+    let names = ["in"];
+    for (const end = Date.now() + 4000; names.length === 1 && Date.now() < end;) names = readdirSync(String(dir));
+    expect(names.sort()).toEqual(["in", "out"]);
+    await written;
+    if (isWindows) return;
+    utimesSync(String(dir), 1, 1);
+    await Bun.write(join(String(dir), "out"), archive);
+    expect(lstatSync(String(dir)).mtimeMs).toBe(1000);
   });
 
   test.concurrent("writes to the file that is there", async () => {
@@ -991,7 +1026,7 @@ describe.each([
   });
 
   test.concurrent.skipIf(!isPosix || isRoot)("needs to be allowed to write to the file only", async () => {
-    using dir = tempDir("archive-allowed", { "a": text, "closed/out": "", "read-only": "kept" });
+    using dir = tempDir("archive-allowed", { "a": text, "closed/out": "", "read-only": "kept", "write-only": "" });
     const archive = new Bun.Archive({ a: Bun.file(join(String(dir), "a")) }, options);
     const [closed, readOnly] = [join(String(dir), "closed"), join(String(dir), "read-only")];
     chmodSync(readOnly, 0o444);
@@ -1005,7 +1040,12 @@ describe.each([
     } finally {
       chmodSync(closed, 0o755);
     }
-    expect(listing(String(dir))).toEqual(["a", "closed", "closed/out", "read-only"]);
+    const writeOnly = join(String(dir), "write-only");
+    chmodSync(writeOnly, 0o200);
+    await Bun.write(writeOnly, archive);
+    chmodSync(writeOnly, 0o600);
+    expect(readFileSync(writeOnly).equals(await archive.bytes())).toBe(true);
+    expect(listing(String(dir))).toEqual(["a", "closed", "closed/out", "read-only", "write-only"]);
   });
 
   test.concurrent("takes paths from the working directory", async () => {
@@ -1027,20 +1067,22 @@ describe.each([
   });
 
   test.concurrent("takes a path for what Bun.file() takes it for", async () => {
-    using dir = tempDir("archive-path", { "near/x": "", "far/cwd/x": "" });
+    using dir = tempDir("archive-path", { "near/x": "", "far/cwd/x": "x" });
     symlinkSync(join(String(dir), "far", "cwd"), join(String(dir), "near", "cwd"), "junction");
     const script = `
       const { parse, resolve } = require("path");
       const rooted = process.cwd().slice(parse(process.cwd()).root.length - 1);
       for (const path of ["dot.", "space ", "../up", "//" + rooted + "/slashes", resolve("nul"), "./a:x.y"]) {
         await Bun.write(path, "entry");
-        const archive = new Bun.Archive({ in: Bun.file(path) }, ${JSON.stringify(options)});
-        const length = await Bun.write(path, archive);
-        const files = await new Bun.Archive(Bun.file(path)).files();
-        console.log(length === (await Bun.file(path).bytes()).length, await files.get("in").text());
+        const [from, to] = [path, "x"].map(it => new Bun.Archive({ in: Bun.file(it) }, ${JSON.stringify(options)}));
+        const read = await from.files();
+        const length = await Bun.write(path, to);
+        const written = await new Bun.Archive(Bun.file(path)).files();
+        const texts = await Promise.all([read, written].map(it => it.get("in").text()));
+        console.log(length === (await Bun.file(path).bytes()).length, ...texts);
       }`;
     expect(await run([bunExe(), "-e", script], join(String(dir), "near", "cwd"))).toEqual({
-      stdout: Buffer.alloc(66, "true entry\n").toString(),
+      stdout: Buffer.alloc(78, "true entry x\n").toString(),
       stderr: "",
       exitCode: 0,
     });
@@ -1048,9 +1090,9 @@ describe.each([
 
   const places = isWindows ? ["directory", "junction"] : ["directory"];
   test.concurrent.each(places)("is written like its bytes to a path that ends with a separator, in a %s", async cwd => {
-    using dir = tempDir("archive-path", { directory: {} });
+    using dir = tempDir("archive-path", { "directory/in": "in" });
     symlinkSync(join(String(dir), "directory"), join(String(dir), "junction"), "junction");
-    const archive = "archive of kept";
+    const archive = "archive of in";
     const refused = [isWindows ? "rejected" : expect.stringMatching(/^E/), { x: "kept" }];
     const everywhere = { x: [true, { x: archive }], new: [true, { new: archive, x: "kept" }] };
     const onPosix = {
@@ -1071,7 +1113,7 @@ describe.each([
         const out = String(count++);
         fs.mkdirSync(out);
         fs.writeFileSync(join(out, "x"), "kept");
-        const archive = new Bun.Archive({ in: Bun.file(join(out, "x")) }, ${JSON.stringify(options)});
+        const archive = new Bun.Archive({ in: Bun.file("in") }, ${JSON.stringify(options)});
         const bytes = await archive.bytes();
         const label = "archive of " + (await (await archive.files()).get("in").text());
         const result = await Bun.write(start + out + sep + end, isPacked ? archive : bytes).then(
@@ -1219,9 +1261,9 @@ describe.each([
       const fs = require("fs"), { resolve } = require("path");
       const archive = new Bun.Archive({ in: Bun.file(resolve("in")) }, { ...${JSON.stringify(options)}, level: 9 });
       for (const name of ["new", "old"]) {
-        const before = fs.readdirSync(".").length;
+        const size = () => fs.statSync(name, { throwIfNoEntry: false })?.size, before = size();
         const written = Bun.write(name, archive);
-        while (fs.readdirSync(".").length === before && Bun.peek.status(written) === "pending") await Bun.sleep(0);
+        while (size() === before && Bun.peek.status(written) === "pending") await Bun.sleep(0);
         process.chdir("other");
         const length = await written;
         process.chdir("..");
@@ -1235,25 +1277,22 @@ describe.each([
     expect(listing(String(dir))).toEqual(["in", "new", "old", "other", "other/x"]);
   });
 
-  test.concurrent.skipIf(!canMount)("fails where there is no room for a copy", async () => {
-    using dir = tempDir("archive-full", { in: noise(600_000), small: {} });
+  test.concurrent.skipIf(!canMount)("needs room once", async () => {
+    using dir = tempDir("archive-full", { fits: noise(600_000), more: noise(1_200_000), small: {} });
     const script = `
       import fs from "node:fs";
-      const archive = new Bun.Archive({ in: Bun.file("in") }, ${JSON.stringify(options)});
-      fs.writeFileSync("small/out", "");
-      fs.linkSync("small/out", "small/hard");
+      fs.writeFileSync("small/out", Buffer.alloc(600_000, "old"));
       fs.symlinkSync("out", "small/link");
-      for (const path of ["small/out", "small/link"]) {
-        fs.truncateSync(path);
-        const { code, path: named } = await Bun.write(path, archive).catch(error => error);
-        console.log(code, named, fs.statSync(path).nlink, fs.readdirSync("small").sort().join());
-      }
-      const old = Buffer.alloc(600_000, "old");
-      fs.writeFileSync("small/out", old);
-      console.log(await Bun.write("small/out", archive).catch(error => error.code), fs.readFileSync("small/out").equals(old));`;
+      for (const name of ["fits", "more"]) {
+        const archive = new Bun.Archive({ in: Bun.file(name) }, ${JSON.stringify(options)});
+        for (const path of ["small/out", "small/link"]) {
+          const { code, path: named } = await Bun.write(path, archive).catch(error => error);
+          console.log(code, named, fs.statSync(path).size > 0);
+        }
+      }`;
     const mount = 'mount -t tmpfs -o size=1m tmpfs small && exec "$0" -e "$1"';
     expect(await run(["unshare", "-Urm", "/bin/sh", "-c", mount, bunExe(), script], String(dir))).toEqual({
-      stdout: "ENOSPC small/out 2 hard,link,out\nENOSPC small/link 2 hard,link,out\nENOSPC true\n",
+      stdout: "undefined undefined true\nundefined undefined true\nENOSPC small/out false\nENOSPC small/link false\n",
       stderr: "",
       exitCode: 0,
     });
@@ -1272,6 +1311,19 @@ describe.each([
       exitCode: 0,
     });
     expect((await new Bun.Archive(Bun.file(join(String(dir), "out"))).files()).get("in")?.size).toBe(300_000);
+  });
+
+  test.concurrent.skipIf(!isPosix).each([">", ">>"])("to /dev/stdout, with %s", async redirect => {
+    using dir = tempDir("archive-dev", { in: noise(300_000), out: "before" });
+    const script = `
+      const archive = new Bun.Archive({ in: Bun.file("in") }, ${JSON.stringify(options)});
+      for (let i = 0; i < 2; i++) await Bun.Archive.write("/dev/stdout", archive);`;
+    const result = await run(["/bin/sh", "-c", `exec "$0" -e "$1" ${redirect} out`, bunExe(), script], String(dir));
+    expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    const bytes = await new Bun.Archive({ in: Bun.file(join(String(dir), "in")) }, options).bytes();
+    // Linux opens the file anew.
+    const parts = isLinux || isAndroid ? [bytes] : [Buffer.from(redirect === ">" ? "" : "before"), bytes, bytes];
+    expect(readFileSync(join(String(dir), "out")).equals(Buffer.concat(parts))).toBe(true);
   });
 
   // It takes a file that belongs to another user.
@@ -1311,16 +1363,71 @@ describe.each([
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "301\n", stderr: "", exitCode: 0 });
   });
 
-  test.concurrent("can be written to one of its entries", async () => {
-    using dir = tempDir("archive-itself", { a: "a" });
+  test.concurrent("leaves out the file that it is written to", async () => {
+    using dir = tempDir("archive-itself", { a: "a", empty: "" });
     const out = join(String(dir), "out");
-    const files = { a: Bun.file(join(String(dir), "a")), out: Bun.file(out), b: "b" };
-    expect(await Bun.Archive.write(out, files, options).catch(error => error)).toMatchObject({ code: "ENOENT" });
-    for (const contents of ["", "what was there"]) {
-      writeFileSync(out, contents);
-      await Bun.Archive.write(out, files, options);
-      expect(await texts(new Bun.Archive(Bun.file(out)))).toEqual({ a: "a", out: contents, b: "b" });
+    const names = async () => [...(await new Bun.Archive(Bun.file(out)).files()).keys()];
+    const [a, itself, long] = [Bun.file(join(String(dir), "a")), Bun.file(out), noise(MiB + 1)];
+    for (const files of [
+      { a, itself, b: "b", empty: Bun.file(join(String(dir), "empty")) },
+      { itself, a },
+      { a, itself },
+      { itself },
+      { long, itself, again: itself.slice(1, 100), a },
+      {
+        ...Object.fromEntries(Array.from({ length: 64 }, (_, i) => [`f${i}`, i % 2 ? a : long.subarray(i, 20_000)])),
+        itself,
+      },
+    ]) {
+      rmSync(out, { force: true });
+      for (const write of [Bun.Archive.write, Bun.Archive.write, Bun.write]) {
+        await write(out, new Bun.Archive(files, options));
+        expect(await names()).toEqual(Object.keys(files).filter(name => name !== "itself" && name !== "again"));
+      }
     }
+    const [hard, soft] = ["hard", "soft"].map(name => join(String(dir), name));
+    linkSync(out, hard);
+    symlinkSync("out", soft);
+    const fd = openSync(out, "r");
+    try {
+      for (const [to, entry] of [[hard, out], [out, soft], [out, fd], ...(isWindows ? [] : [[soft, out]])] as [
+        string,
+        string,
+      ][]) {
+        await Bun.write(to, new Bun.Archive({ entry: Bun.file(entry), a }, options));
+        expect(await texts(new Bun.Archive(Bun.file(out)))).toEqual({ a: "a" });
+      }
+    } finally {
+      closeSync(fd);
+    }
+  });
+
+  test.concurrent.skipIf(!canMount)("does not leave out a file with the same number on another device", async () => {
+    using dir = tempDir("archive-itself", { one: {}, two: {} });
+    const script = `
+      const fs = require("fs");
+      fs.writeFileSync("one/in", "in");
+      await Bun.Archive.write("two/out", { in: Bun.file("one/in") }, ${JSON.stringify(options)});
+      const files = await new Bun.Archive(Bun.file("two/out")).files();
+      console.log(fs.statSync("one/in").ino === fs.statSync("two/out").ino, ...files.keys());`;
+    const mount = 'mount -t tmpfs tmpfs one && mount -t tmpfs tmpfs two && exec "$0" -e "$1"';
+    const { stdout, stderr, exitCode } = await run(
+      ["unshare", "-Urm", "/bin/sh", "-c", mount, bunExe(), script],
+      String(dir),
+    );
+    expect(stderr).toBe("");
+    // Up to Linux 5.8, all of them count together.
+    expect(stdout).toBeOneOf(["true in\n", "false in\n"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.each(["out.", "out "])("does not take another file for %j", async name => {
+    using dir = tempDir("archive-itself", { out: "another file" });
+    const path = join(String(dir), name);
+    await Bun.Archive.write(path, { a: Bun.file(join(String(dir), "out")), itself: Bun.file(path) }, options);
+    expect(await texts(new Bun.Archive(Bun.file(path)))).toEqual({ a: "another file" });
+    await Bun.Archive.write(path, new Bun.Archive(Bun.file(path)));
+    expect(await texts(new Bun.Archive(Bun.file(path)))).toEqual({ a: "another file" });
   });
 
   describe("as the input", () => {
@@ -1418,6 +1525,11 @@ describe.each([
       linkSync(path, join(String(dir), "link"));
       await Bun.write(join(String(dir), "link"), new Bun.Archive(Bun.file(path)));
       expect(readFileSync(path).equals(await made)).toBe(true);
+      for (const write of [Bun.write, Bun.Archive.write]) {
+        writeFileSync(path, Buffer.concat([noise(1000), await made]));
+        await write(path, new Bun.Archive(Bun.file(path).slice(1000)));
+        expect(readFileSync(path).equals(await made)).toBe(true);
+      }
     });
 
     test.concurrent("a Bun.file()", async () => {
@@ -3307,7 +3419,7 @@ describe.concurrent("the password option", () => {
     });
   });
 
-  test.each([kinds[0], kinds[6]])("a file of several pieces, with %s", async (_, encrypt) => {
+  test.each([kinds[0], kinds[6]])("a file of several pieces, with %s", async (kind, encrypt) => {
     const data = counting(MiB + 300_001);
     const entries = [0, 8, 93].map(method => encrypt({ name: `${method}`, data, method }));
     const damaged = { ...entries[0], compressed: Buffer.from(entries[0].compressed!) };
@@ -3326,7 +3438,8 @@ describe.concurrent("the password option", () => {
     expect(await failure(open("damaged.zip").extract(join(String(dir), "out")))).toMatchObject({
       code: "ERR_ZIP_ENTRY_CORRUPT",
     });
-    expect(data.equals(readFileSync(join(String(dir), "out/0")))).toBe(true);
+    expect(listing(join(String(dir), "out"))).toEqual(kind === "ZipCrypto" ? ["0", "8", "93"] : ["8", "93"]);
+    if (kind === "ZipCrypto") expect(data.equals(readFileSync(join(String(dir), "out/0")))).toBe(true);
     expect(await open("in.zip").extract(join(String(dir), "out"))).toBe(3);
     for (const name of "0 8 93".split(" "))
       expect(data.equals(readFileSync(join(String(dir), "out", name)))).toBe(true);
@@ -3868,13 +3981,10 @@ describe.concurrent("a file system that cannot do everything", () => {
     renameat2: [316, 276],
     pread64: [17, 67],
     pwrite64: [18, 68],
-    copy_file_range: [326, 285],
-    ioctl: [16, 29],
     fchmod: [91, 52],
     utimensat: [280, 88],
-    sendfile: [40, 71],
-    read: [0, 63],
     openat: [257, 56],
+    newfstatat: [262, 79],
   };
   const numberOf = (name: string) => numbers[name][["x64", "arm64"].indexOf(process.arch)];
   type Failing = Partial<Record<keyof typeof numbers, number>>;
@@ -3889,9 +3999,9 @@ describe.concurrent("a file system that cannot do everything", () => {
       ...instruction(0x20, 0, 0),
       ...Object.entries(failing).flatMap(([name, errno]) => [
         ...instruction(0x15, 3, numberOf(name)),
-        // The third argument: O_CREAT, or more than the 8 bytes that the event loop reads to wake up.
+        // The third argument: O_CREAT, or anything.
         ...instruction(0x20, 0, 32),
-        ...(name === "openat" ? instruction(0x45, 1, 0o100) : instruction(0x35, 1, name === "read" ? 9 : 0)),
+        ...(name === "openat" ? instruction(0x45, 1, 0o100) : instruction(0x35, 1, 0)),
         ...instruction(0x06, 0, 0x50000 | errno),
         ...instruction(0x20, 0, 0),
       ]),
@@ -3915,12 +4025,10 @@ describe.concurrent("a file system that cannot do everything", () => {
     return [bunExe(), "-e", prelude + script];
   }
   function runWith(failing: Failing, script: string, cwd: unknown) {
-    // LeakSanitizer reads what is in /proc.
-    const ASAN_OPTIONS = [bunEnv.ASAN_OPTIONS, "read" in failing && "detect_leaks=0"].filter(Boolean).join(":");
-    return run(commandWith(failing, script), String(cwd), { ...bunEnv, ASAN_OPTIONS });
+    return run(commandWith(failing, script), String(cwd));
   }
   const it = test.skipIf(!isLinux || Bun.spawnSync(commandWith({}, "restrict()"), { env: bunEnv }).exitCode === 77);
-  const { EACCES, EBADF, EDQUOT, EIO, ENAMETOOLONG, ENOSPC, ENOSYS, ENOTSUP, EPERM, EPROTO, EROFS, ESPIPE } =
+  const { EACCES, EDQUOT, EIO, ENAMETOOLONG, ENOSPC, ENOSYS, ENOTSUP, EPERM, EPROTO, EROFS, ESPIPE } =
     osConstants.errno;
 
   it.each([
@@ -3969,16 +4077,14 @@ describe.concurrent("a file system that cannot do everything", () => {
   });
 
   it.each([
-    [{ renameat: ENOSYS, renameat2: ENOSYS }, "new"],
-    [{ pread64: EBADF }, "new"],
-    [{ pread64: EBADF }, "old"],
-    [{ pread64: 0, renameat: ENOSYS, renameat2: ENOSYS }, "old"],
+    [{ pread64: EIO }, "new"],
+    [{ pread64: EIO }, "old"],
     [{ pwrite64: ESPIPE }, "new"],
-    [{ copy_file_range: 0, ioctl: ENOTSUP }, "old"],
+    [{ pwrite64: ESPIPE }, "old"],
   ])("takes an archive from front to back, with %j, as %s", async (failing, name) => {
     using dir = tempDir("zip-limited", { old: "old" });
     const script = `
-      const archive = new Bun.Archive({ a: Buffer.alloc(${MiB + 1}, "a") }, { format: "zip" });
+      const archive = new Bun.Archive({ a: Buffer.alloc(${MiB + 1}, "a") }, { format: "zip", compress: "store" });
       const bytes = await archive.bytes();
       restrict();
       console.log((await Bun.write("${name}", archive)) === bytes.length);`;
@@ -3988,49 +4094,28 @@ describe.concurrent("a file system that cannot do everything", () => {
     expect(listing(String(dir))).toEqual([...new Set([name, "old"])]);
   });
 
-  it.each(["zip", "tar"])("replaces a file with a %s archive of it", async format => {
-    using dir = tempDir("zip-limited", { old: "old" });
-    const script = `
-      restrict();
-      console.log(typeof (await Bun.write("old", new Bun.Archive({ a: Bun.file("old") }, { format: "${format}" }))));`;
-    const result = await runWith({ copy_file_range: 0, ioctl: ENOTSUP }, script, dir);
-    expect(result).toEqual({ stdout: "number\n", stderr: "", exitCode: 0 });
-    expect(await texts(new Bun.Archive(Bun.file(join(String(dir), "old"))))).toEqual({ a: "old" });
-    expect(listing(String(dir))).toEqual(["old"]);
-  });
-
-  it("removes the temporary file that it cannot copy", async () => {
-    using dir = tempDir("zip-limited", { old: "old" });
-    const script = `
-      restrict();
-      console.log(await Bun.write("old", new Bun.Archive({ a: "a" }, { format: "zip" })).catch(error => error.code));`;
-    const result = await runWith({ copy_file_range: EIO, sendfile: EIO, read: EIO, ioctl: ENOTSUP }, script, dir);
-    expect(result).toEqual({ stdout: "EIO\n", stderr: "", exitCode: 0 });
-    expect(readFileSync(join(String(dir), "old"), "utf8")).toBe("");
-    expect(listing(String(dir))).toEqual(["old"]);
-  });
-
   it("does not pack what it has no place for", async () => {
-    using dir = tempDir("zip-limited", {});
+    using dir = tempDir("zip-limited", { in: "in" });
     const script = `
       restrict();
-      const archive = new Bun.Archive({ a: Bun.file("missing") }, { format: "zip" });
+      const archive = new Bun.Archive({ a: Bun.file("in") }, { format: "zip" });
       console.log(await Bun.write("new", archive).then(String, error => error.code));`;
-    expect(await runWith({ openat: EPERM }, script, dir)).toEqual({ stdout: "EPERM\n", stderr: "", exitCode: 0 });
-  });
-
-  it("leaves nothing behind if it is something else that fails", async () => {
-    using dir = tempDir("zip-limited", {});
-    const script = `
-      restrict();
-      const archive = new Bun.Archive({ a: "a" }, { format: "zip" });
-      console.log(await Bun.write("new", archive, { mode: 0o600 }).then(String, error => error.code));`;
-    const result = await runWith({ fchmod: EPERM }, script, dir);
+    const result = await runWith({ openat: EPERM, pread64: EIO }, script, dir);
     expect(result).toEqual({ stdout: "EPERM\n", stderr: "", exitCode: 0 });
-    expect(listing(String(dir))).toEqual([]);
   });
 
-  it("does not replace a file with a part of an archive", async () => {
+  it.each(["zip", "tar"])("tells nothing about a path, and takes a %s archive", async format => {
+    using dir = tempDir("zip-limited", { in: "in" });
+    const script = `
+      const archive = new Bun.Archive({ a: Bun.file("in") }, { format: "${format}" });
+      restrict();
+      console.log(await Bun.Archive.write("out", archive).catch(error => error.code));`;
+    const result = await runWith({ newfstatat: EIO }, script, dir);
+    expect(result).toEqual({ stdout: "undefined\n", stderr: "", exitCode: 0 });
+    expect(await texts(new Bun.Archive(Bun.file(join(String(dir), "out"))))).toEqual({ a: "in" });
+  });
+
+  it("does not take a part of an archive for all of it", async () => {
     const bytes = build([{ name: "a", data: noise(MiB + 1000) }]);
     using dir = tempDir("zip-limited", { in: Buffer.concat([bytes, Buffer.of(0)]), out: "old" });
     const script = `
@@ -4041,7 +4126,7 @@ describe.concurrent("a file system that cannot do everything", () => {
     const result = await runWith({ pread64: 0 }, script, dir);
     const message = "The archive became shorter while it was being read";
     expect(result).toEqual({ stdout: `${message}\n${message}\n`, stderr: "", exitCode: 0 });
-    expect(readFileSync(join(String(dir), "out"), "utf8")).toBe("old");
+    expect(readFileSync(join(String(dir), "out"), "utf8")).toBe("");
   });
 });
 

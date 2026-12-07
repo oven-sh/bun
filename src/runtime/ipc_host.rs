@@ -11,6 +11,7 @@ use bun_jsc::{JSGlobalObject, JSValue, JsClass, JsResult};
 use bun_ptr::Attached;
 
 use crate::generated_bindgen::ipc_host::{MessageTarget, ReceivedMessage};
+use crate::server::NewServer;
 use crate::socket::Listener;
 
 bun_core::define_scoped_log!(log, IPC, visible);
@@ -62,6 +63,42 @@ fn do_send_err(
     Err(global_object.throw_value(ex))
 }
 
+/// A duplicate of `listen_socket` for the process at the other end of the channel. `Ok(None)`: Windows did not make one.
+fn export_listen_socket(
+    listen_socket: &bun_uws_sys::ListenSocket,
+    handle: JSValue,
+    peer_pid: u32,
+) -> Result<Option<Handle>, bun_sys::Error> {
+    let fd = listen_socket.fd();
+    #[cfg(not(windows))]
+    let exported = {
+        let _ = peer_pid;
+        Some(Handle::init_dup(fd, handle, false)?)
+    };
+    #[cfg(windows)]
+    let exported = Handle::init_export(fd, peer_pid, handle, false);
+    if exported.is_some() {
+        listen_socket.set_shared();
+    }
+    Ok(exported)
+}
+
+/// `None` unless `handle` is this class of what `Bun.serve` returns, which an `http.Server` has as its `_handle`.
+/// `Some(Ok(None))`: the server has stopped listening, or Windows made no duplicate.
+fn export_server<const SSL: bool, const DEBUG: bool>(
+    handle: JSValue,
+    peer_pid: u32,
+) -> Option<Result<Option<Handle>, bun_sys::Error>>
+where
+    NewServer<SSL, DEBUG>: JsClass,
+{
+    let server = handle.as_class_ref::<NewServer<SSL, DEBUG>>()?;
+    Some(match server.listener() {
+        Some(listen_socket) => export_listen_socket(listen_socket, handle, peer_pid),
+        None => Ok(None),
+    })
+}
+
 pub(crate) fn do_send(
     ipc: Option<&SendQueue>,
     global_object: &JSGlobalObject,
@@ -69,9 +106,6 @@ pub(crate) fn do_send(
     from: FromEnum,
     peer_pid: u32,
 ) -> JsResult<bool> {
-    #[cfg(not(windows))]
-    let _ = peer_pid;
-
     let mut is_internal = IsInternal::External;
     if handle.is_callable() {
         callback = handle;
@@ -147,16 +181,9 @@ pub(crate) fn do_send(
             match listener.listener.get() {
                 crate::socket::listener::ListenerType::Uws(socket_uws) => {
                     // may need to handle ssl case
-                    socket_uws.set_shared();
-                    let fd = socket_uws.fd();
-                    #[cfg(not(windows))]
-                    match Handle::init_dup(fd, handle, false) {
-                        Ok(h) => zig_handle = Some(h),
+                    match export_listen_socket(socket_uws, handle, peer_pid) {
+                        Ok(h) => zig_handle = h,
                         Err(e) => dup_err = Some(e),
-                    }
-                    #[cfg(windows)]
-                    {
-                        zig_handle = Handle::init_export(fd, peer_pid, handle, false);
                     }
                 }
                 #[cfg(windows)]
@@ -201,6 +228,16 @@ pub(crate) fn do_send(
                         bun_sys::Tag::write,
                     ));
                 }
+            }
+        } else if let Some(exported) = export_server::<false, false>(handle, peer_pid)
+            .or_else(|| export_server::<true, false>(handle, peer_pid))
+            .or_else(|| export_server::<false, true>(handle, peer_pid))
+            .or_else(|| export_server::<true, true>(handle, peer_pid))
+        {
+            log!("got Bun.serve server");
+            match exported {
+                Ok(h) => zig_handle = h,
+                Err(e) => dup_err = Some(e),
             }
         }
     }

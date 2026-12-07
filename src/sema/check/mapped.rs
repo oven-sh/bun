@@ -3197,8 +3197,13 @@ impl<'p, 's> Checker<'p, 's> {
                 (self.p.mapped_prop_types).insert(&self.task, (of, prop.name), ty, stored)
             }
             Err(open) => {
-                self.cache_provisionally(q, u64::from(ty.0), open);
-                ty
+                // `if links.resolvedType == nil`: the type that an inner evaluation above a `resolution_start` barrier has
+                // assigned stays.
+                let assigned = (self.p.mapped_prop_types).get(&self.task, &(of, prop.name));
+                assigned.unwrap_or_else(|| {
+                    self.cache_provisionally(q, u64::from(ty.0), open);
+                    ty
+                })
             }
         }
     }

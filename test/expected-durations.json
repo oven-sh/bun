@@ -51812,6 +51812,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/generated-apis-of-modules.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/imports-in-cycles-through-calls.test.ts": {
     "default": 1500,
     "asan": 6000

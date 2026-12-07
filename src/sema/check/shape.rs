@@ -10140,10 +10140,11 @@ impl<'p, 's> Checker<'p, 's> {
         if source == target {
             return Ternary::TRUE;
         }
-        let (sp, tp) = (self.sig_params(source), self.sig_params(target));
         // `isMatchingSignature`
-        let (source_least, target_least) =
-            (self.min_argument_count(&sp), self.min_argument_count(&tp));
+        let mut sp = self.sig_params_for_comparison(source);
+        let mut tp = self.sig_params_for_comparison(target);
+        let source_least = self.min_argument_count_for_comparison(source, &mut sp);
+        let target_least = self.min_argument_count_for_comparison(target, &mut tp);
         let same_shape = self.parameter_count(&sp) == self.parameter_count(&tp)
             && source_least == target_least
             && self.has_effective_rest_parameter(&sp) == self.has_effective_rest_parameter(&tp);

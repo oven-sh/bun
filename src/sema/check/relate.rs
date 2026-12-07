@@ -8254,6 +8254,40 @@ impl<'p, 's> Checker<'p, 's> {
         self.min_argument_count_for(None, params)
     }
 
+    /// `sig_params` of a signature that's compared. `getParameterCount` and `getMinArgumentCount` resolve the type of a
+    /// rest parameter, so a cycle through it is found here.
+    pub(super) fn sig_params_for_comparison(&mut self, sig: SigId) -> List<'p, SigParam> {
+        let mut params = self.sig_params_early(sig);
+        if matches!(params, List::Own(_)) && params.last().is_some_and(|last| last.rest) {
+            let last = params.len() - 1;
+            self.request_compared_parameters(sig, &mut params, last..last + 1);
+        }
+        params
+    }
+
+    /// `getMinArgumentCount` of a signature that's compared. `params` is `sig_params_for_comparison(sig)`. `getTypeAtPosition`
+    /// is called for the last required parameter, and for the one before it if that accepts `void`, and so on. So a cycle
+    /// through the type of one of them is found here.
+    pub(super) fn min_argument_count_for_comparison(
+        &mut self,
+        sig: SigId,
+        params: &mut List<'p, SigParam>,
+    ) -> usize {
+        let mut least = self.min_argument_count(params);
+        if matches!(params, List::Own(_)) {
+            let mut required = Self::min_args(params);
+            while required > 0 && least <= required {
+                self.request_compared_parameters(sig, params, required - 1..required);
+                least = self.min_argument_count(params);
+                if least == required {
+                    break;
+                }
+                required -= 1;
+            }
+        }
+        least
+    }
+
     /// `getMinArgumentCount`. If `sig` is given, `params` is its list from `sig_params_with_first`.
     pub(super) fn min_argument_count_for(
         &mut self,
@@ -8369,24 +8403,21 @@ impl<'p, 's> Checker<'p, 's> {
             return Ternary::FALSE;
         }
         let (mut source, mut target) = (source, target);
-        let mut tp = self.sig_params(target);
+        let mut tp = self.sig_params_for_comparison(target);
         let target_count = self.parameter_count(&tp);
-        {
-            let sp = self.sig_params(source);
-            let source_has_more_parameters = !self.has_effective_rest_parameter(&tp)
-                && if check_mode & STRICT_ARITY != 0 {
-                    self.has_effective_rest_parameter(&sp)
-                        || self.parameter_count(&sp) > target_count
-                } else {
-                    self.min_argument_count(&sp) > target_count
-                };
-            if source_has_more_parameters {
-                if REPORT && check_mode & STRICT_ARITY == 0 {
-                    let least = self.min_argument_count(&sp);
-                    self.report_error(r, 2849, &[Arg::Number(least), Arg::Number(target_count)]);
-                }
-                return Ternary::FALSE;
+        let mut sp = self.sig_params_for_comparison(source);
+        let source_has_more_parameters = !self.has_effective_rest_parameter(&tp)
+            && if check_mode & STRICT_ARITY != 0 {
+                self.has_effective_rest_parameter(&sp) || self.parameter_count(&sp) > target_count
+            } else {
+                self.min_argument_count_for_comparison(source, &mut sp) > target_count
+            };
+        if source_has_more_parameters {
+            if REPORT && check_mode & STRICT_ARITY == 0 {
+                let least = self.min_argument_count(&sp);
+                self.report_error(r, 2849, &[Arg::Number(least), Arg::Number(target_count)]);
             }
+            return Ternary::FALSE;
         }
         // `instantiateSignatureEx`: `result.target = sig`
         let mut signature_targets = (
@@ -8403,14 +8434,14 @@ impl<'p, 's> Checker<'p, 's> {
             if canonical != target {
                 signature_targets.1 = Some(Some(target));
                 target = canonical;
-                tp = self.sig_params(target);
+                tp = self.sig_params_early(target);
             }
             signature_targets.0 = Some(Some(source));
             source = self.instantiate_sig_in_context(source, target, true, &mut |c, s, t| {
                 c.compare_types_related::<false>(r, s, t, state) != Ternary::FALSE
             });
+            sp = self.sig_params_early(source);
         }
-        let sp = self.sig_params(source);
         let source_count = self.parameter_count(&sp);
         let (source_rest, target_rest) =
             (self.non_array_rest_type(&sp), self.non_array_rest_type(&tp));
@@ -8462,12 +8493,21 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             None
         };
-        // `tryGetTypeAtPosition`: a cycle through the type of a parameter is found here.
-        let [sp, tp] = [(source, sp), (target, tp)].map(|(sig, params)| match params {
-            List::Own(_) => self.sig_params_compared_up_to(sig, param_count),
-            stored => stored,
-        });
+        let is_open = [&sp, &tp].map(|params| matches!(params, List::Own(_)));
         for i in 0..param_count {
+            // `tryGetTypeAtPosition`: a cycle through the type of a parameter is found here, unless the parameters
+            // before it aren't related.
+            let end = if Some(i) == rest_index {
+                usize::MAX
+            } else {
+                i + 1
+            };
+            if is_open[0] {
+                self.request_compared_parameters(source, &mut sp, i..end);
+            }
+            if is_open[1] {
+                self.request_compared_parameters(target, &mut tp, i..end);
+            }
             let (source_type, target_type) = if Some(i) == rest_index {
                 (
                     Some(self.rest_or_any_type_at_position(&sp, i)),

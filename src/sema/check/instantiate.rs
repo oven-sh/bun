@@ -1668,8 +1668,13 @@ impl<'p, 's> Checker<'p, 's> {
                 self.keyof(t)
             }
             &TypeData::Substitution { base, constraint } => {
-                // A declared type has no mapper in tsgo. Here it has one of identity pairs.
-                if self.types().mapping(mapper).iter().all(|p| p.0 == p.1) {
+                // A declared type has no mapper in tsgo. Here it has one of identity pairs, and the members of an
+                // interface without a `thisType` have one for `this`.
+                let mut pairs = self.types().mapping(mapper).iter();
+                if pairs.all(|&(source, target)| {
+                    source == target
+                        || matches!(*self.data(source), TypeData::ThisParam(owner) if !self.has_this_type(owner))
+                }) {
                     return ty;
                 }
                 let base = self.instantiate(base, mapper);

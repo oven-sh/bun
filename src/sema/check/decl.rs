@@ -4771,6 +4771,19 @@ impl<'p, 's> Checker<'p, 's> {
         self.sig_params_with_first(sig, usize::MAX)
     }
 
+    /// `sig_params` before TypeScript requests the types of the parameters. If the list can't be stored, the caller has
+    /// to request the ones it reads (`request_compared_parameters`).
+    pub(super) fn sig_params_early(&mut self, sig: SigId) -> List<'p, SigParam> {
+        let recent = self.recent_sig_params[sig.0 as usize % RECENT_SIGS];
+        if recent.0 == sig {
+            return List::Permanent(recent.1);
+        }
+        let early = self.begin_early_parameter();
+        let params = self.look_up_sig_params(sig, usize::MAX);
+        self.end_early_parameter(early);
+        params
+    }
+
     /// `sig_params` for a caller that reads the types of the first `count` parameters and of a rest
     /// parameter. tsgo instantiates a parameter's type when it's requested
     /// (`getTypeOfInstantiatedSymbol`), so hitting a limit in another parameter's type isn't an

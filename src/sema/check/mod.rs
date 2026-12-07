@@ -4659,6 +4659,7 @@ impl<'p, 's> Checker<'p, 's> {
         // - It gets the signature that a call has been assigned since, before the call's errors are reported.
         // - It gets no predicate (`noTypePredicate`) from the function whose predicate is being inferred.
         // - It's below a stale entry, where `findResolutionCycleStartIndex` stops.
+        // - It's a type node below a parameter that has its result, where `findResolutionCycleStartIndex` also stops.
         // - It looks for the name that isn't found again, without the aliases in progress.
         // - It reaches the `typeToStringEx` call that led here, with no type resolution on the way, and
         //   prints one serialization level higher. That can close a cycle through what the first call
@@ -4682,6 +4683,7 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.ends_at_resolved_call(q, i)
                 || self.ends_at_predicate_in_progress(i)
                 || self.is_below_stale_resolution(i)
+                || matches!(q, Query::TypeNode(..)) && self.is_below_parameter_with_result(i)
                 || self.ends_at_reported_name(i))
         {
             return false;
@@ -5186,6 +5188,16 @@ impl<'p, 's> Checker<'p, 's> {
     fn is_resolved_since(&self, i: usize) -> bool {
         self.highest_frame_with_result().is_some_and(|at| at >= i)
             || self.is_below_stale_resolution(i)
+    }
+
+    /// `highest_frame_with_result() >= i`, and that's the frame of a parameter that has a type annotation.
+    fn is_below_parameter_with_result(&self, i: usize) -> bool {
+        use crate::bind::PatParent::Param;
+        let at = self.highest_frame_with_result().filter(|&at| at >= i);
+        let Some(Query::Pat(file, pat)) = at.map(|at| self.stack[at]) else {
+            return false;
+        };
+        matches!(self.bound(file).pat_parent[pat.idx()], Param(p) if self.hir(file)[p].ty.is_some())
     }
 
     /// A frame that is still there has everything below it still there.

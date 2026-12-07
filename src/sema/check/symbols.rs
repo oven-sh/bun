@@ -4085,22 +4085,26 @@ impl<'p, 's> Checker<'p, 's> {
         self.resolve_type_of_pat(file, pat, query)
     }
 
-    /// `sig_params_up_to` for `compareSignaturesRelated`, after `sig_params(sig)` couldn't be
-    /// stored. `assignParameterType` has given the parameters of a function expression that have no
+    /// `sig_params_up_to` for the parameters in `range` of `params`, for `compareSignaturesRelated` after `sig_params(sig)`
+    /// couldn't be stored. `assignParameterType` has given the parameters of a function expression that have no
     /// annotation their types, so `tryGetTypeAtPosition` doesn't push a resolution for those. It
     /// does for one whose type `assignParameterType` is still computing.
-    pub(super) fn sig_params_compared_up_to(
+    pub(super) fn request_compared_parameters(
         &mut self,
         sig: SigId,
-        count: usize,
-    ) -> List<'p, SigParam> {
+        params: &mut List<'p, SigParam>,
+        range: std::ops::Range<usize>,
+    ) {
+        let List::Own(params) = params else {
+            return;
+        };
         if let Some(declared) = self.default_construct_base_sig(sig)
             && let SigData::Decl { file, func, .. } | SigData::Construct { file, func, .. } =
                 *self.types().sig(declared)
         {
             let hir = self.hir(file);
             let is_expression = matches!(self.bound(file).fns[func.idx()].owner, FnOwner::Expr(_));
-            for p in hir[func].params.iter().take(count) {
+            for p in hir[func].params.iter().take(range.end).skip(range.start) {
                 let name = hir[p].pat;
                 let is_being_assigned = self.assigned_parameters.iter().any(|&at| {
                     matches!(self.stack.get(at),
@@ -4112,7 +4116,13 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        self.sig_params(sig)
+        let params = params.iter_mut().enumerate();
+        for (i, param) in params.take(range.end).skip(range.start) {
+            let ty = self.type_of_parameter_asked_for(sig, i);
+            if ty != TypeId::UNRESOLVED {
+                param.ty = ty;
+            }
+        }
     }
 
     /// `getNonCircularReturnTypeOfSignature`. FOR SPEED: with `signature.resolvedReturnType != nil`

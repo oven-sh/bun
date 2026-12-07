@@ -3372,6 +3372,22 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// Call when a `this` in a member of `literal` gets its type in the check of another file. While a call with that argument is
+    /// resolved, it has another type than later. The check of `file` may find types that follow from the call before it resolves
+    /// it, and then it doesn't get there meanwhile.
+    #[cold]
+    #[inline(never)]
+    fn discard_task_if_in_call_around(&self, file: FileId, literal: ExprId) {
+        let pos = self.start_of(file, literal);
+        let is_around = |q: &Query| {
+            matches!(*q, Query::Call(of, call) if of == file
+                && (self.start_of(file, call)..self.end_of_expr(file, call)).contains(&pos))
+        };
+        if let Some(at) = self.stack.iter().position(is_around) {
+            self.discard_task_unless_first_at(at);
+        }
+    }
+
     /// `getContextualThisParameterType` for `owner`, a function expression or an object literal
     /// method.
     pub(super) fn contextual_this_parameter_type(
@@ -3429,6 +3445,9 @@ impl<'p, 's> Checker<'p, 's> {
                 && containing.is_some()
                 && matches!(hir[containing].kind, ExprKind::Object(_))
             {
+                if self.task.file != Some(file) {
+                    self.discard_task_if_in_call_around(file, containing);
+                }
                 // `getThisTypeOfObjectLiteralFromContextualType`. `this` comes from a `ThisType<T>`
                 // in the literal's contextual type, or in that of a literal that directly contains
                 // it as a property value.

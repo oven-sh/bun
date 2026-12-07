@@ -416,7 +416,7 @@ impl FileReader {
     fn detach_sink(self: &Source, err: Option<&streams::StreamError>) {
         self.sink_paused.set(false);
         if self.sink.replace(SinkHandle::None).is_some() {
-            self.end_locked_stream(err);
+            self.finish_sink(err);
         }
     }
 
@@ -688,7 +688,7 @@ impl FileReader {
             self.on_close();
             // Not on a cancel, which gets here through `reader.close()` and leaves the stream to its caller, nor under a paused sink, which ends it in `pull_into_sink`.
             if !self.cancelled.get() && self.sink.get().is_none() {
-                self.end_locked_stream(None);
+                self.finish(None);
             }
         }
         self.io_ref.set(None);

@@ -456,7 +456,7 @@ impl ByteStream {
     pub(crate) fn detach_sink(self: &Source, err: Option<&streams::StreamError>) {
         self.sink_paused.set(false);
         if self.sink.replace(SinkHandle::None).is_some() {
-            self.end_locked_stream(err);
+            self.finish_sink(err);
         }
     }
 
@@ -562,7 +562,7 @@ impl ByteStream {
             && self.buffered.is_empty()
             && !self.has_pending_error()
         {
-            self.end_locked_stream(None);
+            self.finish(None);
         }
     }
 

@@ -379,12 +379,12 @@ impl ReadableStream {
                         err_js.ensure_still_alive();
                         let err =
                             StreamError::JSValue(jsc::strong::Optional::create(err_js, global));
-                        file_reader.end_locked_stream(Some(&err));
+                        file_reader.finish(Some(err_js));
                         return NativeWireResult::EndedInline(Some(err));
                     }
                     Some(Start::OwnedAndDone(bytes)) => {
                         let _ = sink.write(&StreamResult::OwnedAndDone(bytes));
-                        file_reader.end_locked_stream(None);
+                        file_reader.finish(None);
                         return NativeWireResult::EndedInline(None);
                     }
                     Some(_) | None => {}
@@ -1087,16 +1087,23 @@ impl<C: SourceContext> NewSource<C> {
         Bun__NativeStreamSourceAdapter__onClose(global_this, adapter);
     }
 
-    /// Ends the stream locked to this source (by a native sink, or because a node:stream Readable took it), which has no reader or controller: errored with `err`, else closed.
-    pub fn end_locked_stream(&self, err: Option<&streams::StreamError>) {
+    /// Ends the stream locked to this source (by a native sink, or because a node:stream Readable took it), which has no reader or controller: errored with `error`, else closed.
+    pub fn finish(&self, error: Option<JSValue>) {
         if let Some(this_jsvalue) = self.this_jsvalue.try_get() {
-            self.finish(this_jsvalue, |global| err.map(|err| err.to_js(global)));
+            self.finish_wrapper(this_jsvalue, |_| error);
         }
     }
 
-    /// [`Self::end_locked_stream`] with the wrapper at hand and the error as a JS value. A source that is locked to no stream pays one load, and `error` runs only for a stream that takes it.
+    /// [`Self::finish`] with the error of a native sink's source: `err` becomes a JS value only for a stream that takes it.
+    pub(crate) fn finish_sink(&self, err: Option<&streams::StreamError>) {
+        if let Some(this_jsvalue) = self.this_jsvalue.try_get() {
+            self.finish_wrapper(this_jsvalue, |global| err.map(|err| err.to_js(global)));
+        }
+    }
+
+    /// [`Self::finish`] with the wrapper at hand. A source that is locked to no stream pays one load, and `error` runs only for a stream that takes it.
     #[inline]
-    fn finish(
+    fn finish_wrapper(
         &self,
         this_jsvalue: JSValue,
         error: impl FnOnce(&JSGlobalObject) -> Option<JSValue>,
@@ -1135,7 +1142,7 @@ impl<C: SourceContext> NewSource<C> {
             && let Some(this_jsvalue) = self.this_jsvalue.try_get()
         {
             // The stream ends first: `run` can drain microtasks, whose reactions must find it in its final state.
-            self.finish(this_jsvalue, |global| match &mut result {
+            self.finish_wrapper(this_jsvalue, |global| match &mut result {
                 streams::Result::Err(err) => Some(err.pin_js(global)),
                 _ => None,
             });
@@ -1243,7 +1250,7 @@ impl<C: SourceContext> NewSource<C> {
             streams::Start::ChunkSize(size) => Ok(JSValue::js_number(size as f64)),
             streams::Start::Err(err) => {
                 let js_err = err.to_js(global_this);
-                self.finish(this_value.to_js(), |_| Some(js_err));
+                self.finish_wrapper(this_value.to_js(), |_| Some(js_err));
                 Err(global_this.throw_value(js_err))
             }
             rc => rc.to_js(global_this),
@@ -1265,7 +1272,7 @@ impl<C: SourceContext> NewSource<C> {
             streams::Result::Err(err) => {
                 let js_err = err.to_js(cx.global());
                 js_err.ensure_still_alive();
-                self.finish(this_jsvalue, |_| Some(js_err));
+                self.finish_wrapper(this_jsvalue, |_| Some(js_err));
                 Err(cx.global().throw_value(js_err))
             }
             streams::Result::Pending(_) => {
@@ -1276,7 +1283,7 @@ impl<C: SourceContext> NewSource<C> {
             streams::Result::TemporaryAndDone(_)
             | streams::Result::OwnedAndDone(_)
             | streams::Result::IntoArrayAndDone(_) => {
-                self.finish(this_jsvalue, |_| None);
+                self.finish_wrapper(this_jsvalue, |_| None);
                 // `flags` is a `pull()` argument. Bun's callers pass an array, but other code can pass anything.
                 if flags.is_array() {
                     flags.put_index(cx.global(), 0, JSValue::TRUE)?;
@@ -1284,7 +1291,7 @@ impl<C: SourceContext> NewSource<C> {
                 result.to_js(cx)
             }
             streams::Result::Done => {
-                self.finish(this_jsvalue, |_| None);
+                self.finish_wrapper(this_jsvalue, |_| None);
                 result.to_js(cx)
             }
             _ => result.to_js(cx),
@@ -1293,7 +1300,7 @@ impl<C: SourceContext> NewSource<C> {
 
     pub fn cancel_from_js(&self, this_value: JsWrapper<'_, Self>, _: &mut JsScope<'_>) {
         self.cancel();
-        self.finish(this_value.to_js(), |_| None);
+        self.finish_wrapper(this_value.to_js(), |_| None);
     }
 
     /// `setConsumer`: the node:stream Readable that took this source, kept in the `sinkOwner` slot for [`ReadableStream::error`] to fail until the source ends or is cancelled.

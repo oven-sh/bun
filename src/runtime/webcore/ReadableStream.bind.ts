@@ -59,7 +59,7 @@ export const BlobInternalReadableStreamSource = b.class({
 export const FileInternalReadableStreamSource = b.class({
   ...source,
   rustPath: "crate::webcore::file_reader::Source",
-  /** `lockedStream` is the stream a native consumer took: it has no reader or controller, so `NewSource::end_locked_stream` closes or errors it. */
+  /** `lockedStream` is the stream a native consumer took: it has no reader or controller, so `NewSource::finish` closes or errors it. */
   internalFields: [...internalFields, "lockedStream"],
   proto: {
     cancel: members.cancel,

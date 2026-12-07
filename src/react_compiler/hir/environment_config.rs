@@ -106,6 +106,14 @@ pub struct EnvironmentConfig {
     /// For `validate_exhaustive_*_dependencies`: the dependencies that are inferred are in the order of their bytes.
     /// Upstream's are in that of `localeCompare`: `a`, `A`, `b`.
     pub dependencies_are_sorted_by_bytes: bool,
+    /// `Date` is a function, and a call of it without arguments is impure: `FunctionSignature::impure_if_no_args`.
+    /// This is upstream's facebook/react#37576, which is later than `UPSTREAM_PORTED`. Without it `Date` is an object
+    /// with `now`.
+    pub date_without_arguments_is_impure: bool,
+    /// A call that `impure_if_no_args` makes impure is reported in the component or hook and in a callback of
+    /// `useMemo`, and in no other function, whatever calls that one. Upstream reports it wherever it reports
+    /// `Date.now()`, also in the callback of `form.handleSubmit(callback)`.
+    pub impure_if_no_args_is_for_render_only: bool,
     pub validate_no_set_state_in_render: bool,
     pub enable_use_keyed_state: bool,
     pub validate_no_set_state_in_effects: bool,
@@ -164,6 +172,8 @@ impl Default for EnvironmentConfig {
             tagged_templates_are_always_called: false,
             react_is_known_by_its_module: true,
             dependencies_are_sorted_by_bytes: false,
+            date_without_arguments_is_impure: false,
+            impure_if_no_args_is_for_render_only: false,
             validate_no_set_state_in_render: true,
             enable_use_keyed_state: false,
             validate_no_set_state_in_effects: false,

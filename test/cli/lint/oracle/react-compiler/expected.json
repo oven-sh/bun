@@ -2785,7 +2785,7 @@
   },
   "fork": {
    "exit": 1,
-   "files": 18,
+   "files": 20,
    "diagnostics": {
     "arguments.jsx": [
      {
@@ -2853,6 +2853,116 @@
       ],
       "message": "Calling setState synchronously within an effect can trigger cascading renders",
       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/set-state-in-effect",
+      "severity": "error"
+     }
+    ],
+    "clock-names.jsx": [
+     {
+      "code": "react(capitalized-calls)",
+      "help": "Render `Date` with JSX if it is a component; otherwise rename it to start with a lowercase letter or allowlist it in the compiler configuration",
+      "labels": [
+       {
+        "label": "`Date` may be a component",
+        "span": {
+         "column": 23,
+         "length": 4,
+         "line": 19,
+         "offset": 345
+        }
+       }
+      ],
+      "message": "Capitalized function called without JSX",
+      "note": "`Date` is treated as a component because it begins with an uppercase letter; React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/static-components",
+      "severity": "error"
+     },
+     {
+      "code": "react(purity)",
+      "help": "`Date` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+      "labels": [
+       {
+        "label": "Cannot call impure function",
+        "span": {
+         "column": 15,
+         "length": 21,
+         "line": 18,
+         "offset": 300
+        }
+       }
+      ],
+      "message": "Cannot call impure function during render",
+      "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+      "severity": "error"
+     },
+     {
+      "code": "react(purity)",
+      "help": "`Date` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+      "labels": [
+       {
+        "label": "Cannot call impure function",
+        "span": {
+         "column": 15,
+         "length": 7,
+         "line": 3,
+         "offset": 51
+        }
+       }
+      ],
+      "message": "Cannot call impure function during render",
+      "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+      "severity": "error"
+     },
+     {
+      "code": "react(purity)",
+      "help": "`Date` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+      "labels": [
+       {
+        "label": "Cannot call impure function",
+        "span": {
+         "column": 16,
+         "length": 11,
+         "line": 13,
+         "offset": 216
+        }
+       }
+      ],
+      "message": "Cannot call impure function during render",
+      "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+      "severity": "error"
+     },
+     {
+      "code": "react(purity)",
+      "help": "`Date` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+      "labels": [
+       {
+        "label": "Cannot call impure function",
+        "span": {
+         "column": 16,
+         "length": 13,
+         "line": 19,
+         "offset": 338
+        }
+       }
+      ],
+      "message": "Cannot call impure function during render",
+      "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+      "severity": "error"
+     },
+     {
+      "code": "react(purity)",
+      "help": "`Date` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+      "labels": [
+       {
+        "label": "Cannot call impure function",
+        "span": {
+         "column": 16,
+         "length": 8,
+         "line": 8,
+         "offset": 141
+        }
+       }
+      ],
+      "message": "Cannot call impure function during render",
+      "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
       "severity": "error"
      }
     ],

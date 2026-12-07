@@ -178,6 +178,9 @@ pub(crate) fn infer_mutation_aliasing_effects(
         effects: Vec::new(),
         catch_handlers: HashMap::default(),
         is_function_expression,
+        impure_if_no_args_is_reported: !env.config.impure_if_no_args_is_for_render_only
+            || !is_function_expression
+            || func.is_memo_callback,
         hoisted_context_declarations,
         non_mutating_spreads,
         effect_value_id_cache: HashMap::with_capacity_and_hasher(
@@ -901,6 +904,9 @@ struct Context {
     effects: Vec<AliasingEffect>,
     catch_handlers: HashMap<BlockId, Place>,
     is_function_expression: bool,
+    /// `EnvironmentConfig::impure_if_no_args_is_for_render_only` does not hold, or the function is the component or
+    /// hook, or one that React calls during render.
+    impure_if_no_args_is_reported: bool,
     hoisted_context_declarations: HashMap<DeclarationId, Option<Place>>,
     non_mutating_spreads: HashSet<IdentifierId>,
     /// Cache of ValueIds keyed by effect, ensuring stable allocation-site identity
@@ -2062,6 +2068,7 @@ fn apply_effect(
                     loc.as_ref(),
                     env,
                     &context.function_values,
+                    context.impure_if_no_args_is_reported,
                     &mut todo_errors,
                 );
                 // Todo errors should short-circuit (TS throws throwTodo)
@@ -2906,6 +2913,7 @@ fn compute_effects_for_legacy_signature(
     _loc: Option<&SourceLocation>,
     env: &Environment,
     function_values: &[Option<FunctionId>],
+    impure_if_no_args_is_reported: bool,
     todo_errors: &mut Vec<crate::diagnostics::CompilerErrorDetail>,
 ) -> Vec<AliasingEffect> {
     let return_value_reason = signature.return_value_reason.unwrap_or(ValueReason::Other);
@@ -2917,7 +2925,10 @@ fn compute_effects_for_legacy_signature(
         reason: return_value_reason,
     });
 
-    if signature.impure && env.config.validate_no_impure_functions_in_render {
+    if signature.impure
+        && env.config.validate_no_impure_functions_in_render
+        && (!signature.impure_if_no_args || (args.is_empty() && impure_if_no_args_is_reported))
+    {
         let mut diagnostic = CompilerDiagnostic::new(
             ErrorCategory::Purity,
             "Cannot call impure function during render",

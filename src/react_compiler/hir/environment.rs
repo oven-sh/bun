@@ -444,6 +444,9 @@ impl Environment {
                     .ok()
                     .and_then(|s| self.globals.get(s))
                 {
+                    if self.config.date_without_arguments_is_impure && globals::is_date_object(ty) {
+                        return Ok(Some(globals::date_function()));
+                    }
                     return Ok(Some(ty.clone()));
                 }
                 if is_hook_name(name) {

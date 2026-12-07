@@ -7254,17 +7254,16 @@ impl<'p, 's> Checker<'p, 's> {
             return found;
         }
         let file = walk.reference.file;
-        let is_checked_first = !self.reads_types_alone
-            && self.task.commits()
+        let is_checked_first = self.task.commits()
             && !self.task.was_discarded()
             && (self.task.file)
                 .is_some_and(|it| it != file && self.is_checked_no_later_than(file, it));
-        if !is_checked_first {
+        if !self.answers_lowering && !is_checked_first {
             return found;
         }
         walk.start_over(walk.is_exact);
         let again = self.flow_type(walk, flow);
-        if self.task.is_trusted_about_every_cycle() || walk.too_deep {
+        if self.answers_lowering || self.task.is_trusted_about_every_cycle() || walk.too_deep {
             return again;
         }
         // The check of `file` gets the type of the next walk, unless it requests this reference's type before it gets to the loop.

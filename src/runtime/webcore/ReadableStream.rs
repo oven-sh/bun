@@ -146,9 +146,9 @@ unsafe extern "C" {
     safe fn ReadableStream__markConsumedAsBody(stream: JSValue, global: &JSGlobalObject);
     safe fn ReadableStream__closeConsumedAsBody(stream: JSValue, global: &JSGlobalObject);
     safe fn ReadableStream__tryLockNative(stream: JSValue, global: &JSGlobalObject) -> bool;
-    /// WebStreamsExports.cpp: the stored error of the errored stream in the `lockedStream` slot of `handle`, else the empty value. Pure.
+    /// WebStreamsExports.cpp: the stored error of the errored stream in the `lockedStream` slot of `handle`, else the empty value. Pure. `handle` must be a source's wrapper: C++ takes it for a cell unchecked.
     safe fn Bun__NativeStreamSource__lockedStreamError(handle: JSValue) -> JSValue;
-    /// WebStreamsExports.cpp: the stream in the `lockedStream` slot of `handle` drops its async context and, with `release`, leaves the slot. Runs no script.
+    /// WebStreamsExports.cpp: the stream in the `lockedStream` slot of `handle` drops its async context and, with `release`, leaves the slot. Runs no script. `handle` must be a source's wrapper: C++ takes it for a cell unchecked.
     safe fn Bun__NativeStreamSource__dropLockedStreamContext(handle: JSValue, release: bool);
     /// BunStreamSource.cpp: queue the adapter's close on the microtask queue.
     safe fn Bun__NativeStreamSourceAdapter__onClose(global: &JSGlobalObject, adapter: JSValue);

@@ -14,8 +14,9 @@ import { isMainThread, parentPort, Worker, workerData } from "node:worker_thread
 const isBun = typeof Bun !== "undefined";
 // Slots of the memory that both threads see.
 const DONE = 0;
-const FLOOD_READ = 1;
-const BYTE_SENT = 2;
+const LINE_SENT = 1;
+const FLOOD_READ = 2;
+const BYTE_SENT = 3;
 // More than the kernel takes at once, so a writable event completes the write.
 const FLOOD = 1 << 20;
 const raise = (slots, slot) => {
@@ -32,6 +33,12 @@ if (!isMainThread) {
     // 'close' follows the close of the descriptor.
     "s.sock": net.createServer(socket => void socket.on("close", done).destroy()),
     "byte.sock": net.createServer(socket => void socket.on("close", done).end("x", () => socket.destroy())),
+    // Closes over a line that it never reads, once the client has sent it.
+    "unread.sock": net.createServer({ pauseOnConnect: true }, socket => {
+      Atomics.wait(workerData, LINE_SENT, 0);
+      Atomics.store(workerData, LINE_SENT, 0);
+      socket.on("close", done).destroy();
+    }),
     // Reads the flood, then closes over the byte that the client sends behind it.
     "flood.sock": net.createServer(socket => {
       let read = 0;
@@ -196,6 +203,30 @@ if (!isMainThread) {
       };
     }
     // Linux resets a unix socket whose peer closed over unread input: a read fails too. XNU and FreeBSD report a FIN.
+    const startTLS = (then, done) => {
+      const socket = net.connect("unread.sock", () => {
+        socket.write("STARTTLS\r\n", () => {
+          raise(peer, LINE_SENT);
+          then(socket);
+        });
+      });
+      if (done) socket.on("error", () => {}).on("close", done);
+    };
+    sockets["write() to a peer that closed over an unread line"] = (events, done) => {
+      startTLS(socket => {
+        untilPeerIsDone(events);
+        const upgraded = watch(tls.connect({ socket, rejectUnauthorized }), events, done);
+        upgraded.write("hello", error => events.push("write() " + error?.code));
+      });
+    };
+    // The socket under the TLS socket did send its own write.
+    sockets["write() on the wrapped socket, to that peer"] = (events, done) => {
+      startTLS(socket => {
+        untilPeerIsDone(events);
+        tls.connect({ socket, rejectUnauthorized }).on("error", () => {});
+        socket.write("raw", error => events.push("write() " + error?.code));
+      }, done);
+    };
     // Inside a writable event that is older than the reset, only a look at the read side finds the failed read.
     sockets["tls.connect({ socket }) in a write callback, behind a reset"] = (events, done) => {
       const socket = net.connect("flood.sock", () => {

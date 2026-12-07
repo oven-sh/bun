@@ -6695,6 +6695,9 @@ describe.each([
         "tls.connect({ socket })": ["end", `error ${disconnected}`, "close true"],
         "tls.connect() to a peer that answered one byte": ended,
         ...(isLinux && {
+          // A write that waited for the handshake is canceled. One that the socket under the TLS socket sent is not.
+          "write() to a peer that closed over an unread line": [reset, "write() ECANCELED", "close true"],
+          "write() on the wrapped socket, to that peer": ["write() EPIPE"],
           "tls.connect({ socket }) in a write callback, behind a reset": [reset, "close true"],
         }),
       };

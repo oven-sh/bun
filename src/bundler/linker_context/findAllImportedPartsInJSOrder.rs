@@ -488,7 +488,7 @@ impl ReadOrder {
                         && first < edge.part_index
                         && edge.part_index <= last
                 }
-                Edge::LoadLater(_) | Edge::External => false,
+                Edge::LoadLater(_) => false,
             };
             if file_edges.edges_of(file).iter().any(splits) {
                 continue;
@@ -818,8 +818,6 @@ pub(crate) enum Edge {
     LoadNow(IndexInt),
     /// An `import()`, or a split `require()` in a part that only declares.
     LoadLater(IndexInt),
-    /// An `import` statement of a module that is not bundled and can have side effects. No walk of this file follows it.
-    External,
 }
 
 #[derive(Clone, Copy)]
@@ -853,7 +851,7 @@ impl FileEdges {
                 file as IndexInt,
                 true,
                 |part_index, requires_run, edge| {
-                    if !matches!(edge, Edge::External) {
+                    if let Some(edge) = edge {
                         edges.push(FileEdge {
                             part_index,
                             requires_run,
@@ -913,11 +911,13 @@ impl FileEdges {
 }
 
 /// A file runs where it is imported, not where its bindings are used: `part.dependencies` does not order what runs.
+/// `None`: an `import` statement of a module that is not bundled and can have side effects. No walk of this file
+/// follows it, and `FileEdges` does not keep it.
 pub(crate) fn for_each_edge(
     c: &LinkerContext,
     source_index: IndexInt,
     runs: bool,
-    mut each: impl FnMut(u32, bool, Edge),
+    mut each: impl FnMut(u32, bool, Option<Edge>),
 ) {
     let records = c.graph.ast.items_import_records()[source_index as usize].as_slice();
     let css = &c.parse_graph().css_asts;
@@ -927,7 +927,7 @@ pub(crate) fn for_each_edge(
         // A CSS or HTML file has no parts; every record counts.
         for record in records {
             if record.source_index.is_valid() {
-                each(0, false, Edge::Import(record.source_index.get()));
+                each(0, false, Some(Edge::Import(record.source_index.get())));
             }
         }
         return;
@@ -951,7 +951,7 @@ pub(crate) fn for_each_edge(
                             | ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS,
                     )
                 {
-                    each(part_index, true, Edge::External);
+                    each(part_index, true, None);
                 }
                 continue;
             }
@@ -961,7 +961,7 @@ pub(crate) fn for_each_edge(
             each(
                 part_index,
                 !is_statement,
-                edge_of_record(c, source_index, part, record),
+                Some(edge_of_record(c, source_index, part, record)),
             );
         }
         // A chunk prints its own copy of the CSS class names that it uses, also when the `import` is in another chunk.
@@ -969,7 +969,7 @@ pub(crate) fn for_each_edge(
             for dependency in part.dependencies.iter() {
                 let other = dependency.source_index.get();
                 if css[other as usize].is_some() {
-                    each(part_index, true, Edge::Import(other));
+                    each(part_index, true, Some(Edge::Import(other)));
                 }
             }
         }
@@ -1116,7 +1116,6 @@ fn load_rank(c: &LinkerContext, edges: &FileEdges, entry_id_of_file: &[u32]) -> 
                     },
                     Edge::LoadNow(other) => LoadFrame::Load(entry_id_of_file[other as usize]),
                     Edge::LoadLater(other) => LoadFrame::Later(entry_id_of_file[other as usize]),
-                    Edge::External => return,
                 });
             });
             stack[mark..].reverse();
@@ -1385,12 +1384,14 @@ impl EntryWalk {
                 Edge::LoadNow(other) => {
                     import(part_index, other, plan.entry_id_of_file[other as usize])
                 }
-                Edge::LoadLater(_) | Edge::External => {}
+                Edge::LoadLater(_) => {}
             };
             match &plan.edges {
                 Some(edges) => edges.for_each(source_index, runs, lead),
                 None => for_each_edge(c, source_index, runs, |part_index, _, edge| {
-                    lead(part_index, edge)
+                    if let Some(edge) = edge {
+                        lead(part_index, edge)
+                    }
                 }),
             }
             if let Some(slot) = slot {

@@ -890,14 +890,14 @@ impl EntryFilesAheadOfParent {
                     let mark = stack.len();
                     let is_own_file = is_own(file);
                     for_each_edge(this, file, is_live(file), |_, _, edge| match edge {
-                        Edge::Import(other) => {
+                        Some(Edge::Import(other)) => {
                             stack.push(Frame::Enter(other));
                             if is_own_file && !is_wrapped(file) && is_wrapped(other) {
                                 stack.push(Frame::Start(file));
                             }
                         }
-                        Edge::External if is_own_file => stack.push(Frame::External(file)),
-                        Edge::LoadLater(_) if module_preload && is_own_file => {
+                        None if is_own_file => stack.push(Frame::External(file)),
+                        Some(Edge::LoadLater(_)) if module_preload && is_own_file => {
                             stays.set(file as usize);
                         }
                         _ => {}

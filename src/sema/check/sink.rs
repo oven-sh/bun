@@ -615,14 +615,11 @@ impl Checker<'_, '_> {
     /// - An entry under a record is shared no matter which task stores it, so its errors go with it.
     /// - tsc's check of a file resolves every alias the file declares. Here that happens on demand, so the first task
     ///   to resolve the alias reports.
-    fn defers_to_earlier_file(&self, owner: Option<Query>, diagnostic: &Reported) -> bool {
-        let file = diagnostic.file;
+    fn defers_to_earlier_file(&self, owner: Option<Query>, file: FileId) -> bool {
         let is_late = |visited: FileId| !self.is_checked_no_later_than(visited, file);
         self.task.file.is_some_and(is_late)
             && match owner {
                 Some(Query::AliasTarget(alias)) => is_late(alias.file),
-                // The check of `file` may never request these type arguments.
-                Some(Query::TypeArguments(_)) if matches!(diagnostic.code, 4109 | 4110) => true,
                 Some(q) if q.syntax().is_none() => !self.is_reported_in_time(owner, file),
                 _ => true,
             }
@@ -891,7 +888,7 @@ impl Checker<'_, '_> {
             && is_circularity_error(diagnostic.code)
             && diagnostic.file != NOWHERE.0
             && self.reports_semantic_errors(diagnostic.file)
-            && self.defers_to_earlier_file(owner, &diagnostic)
+            && self.defers_to_earlier_file(owner, diagnostic.file)
         {
             let members = std::iter::once(crate::util::fx_hash(&q));
             self.task.close_cycle(|| false, members);
@@ -961,7 +958,7 @@ impl Checker<'_, '_> {
         diagnostic.by_emit |= self.is_emitting;
         if diagnostic.file != NOWHERE.0
             && !diagnostic.by_emit
-            && self.defers_to_earlier_file(owner, &diagnostic)
+            && self.defers_to_earlier_file(owner, diagnostic.file)
         {
             // Not every error goes through `add_diagnostic`.
             return self.note_error_in(diagnostic.file);

@@ -3537,10 +3537,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `isArrayLikeType`. A tuple is compared too, because that resolves the type of its elements,
-    /// which finds a cycle.
+    /// `isArrayLikeType`
     pub(super) fn is_array_like(&mut self, ty: TypeId) -> bool {
-        if self.is_array(ty) {
+        if self.is_array_or_tuple(ty) {
             return true;
         }
         if ty.is_undefined() || ty.is_null() {

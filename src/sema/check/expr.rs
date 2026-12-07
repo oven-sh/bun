@@ -3935,7 +3935,7 @@ impl<'p, 's> Checker<'p, 's> {
                     let spread = self.type_of_expr(file, inner);
                     // An array-like type represents its elements, which are expanded once we know
                     // what's being built from them.
-                    if self.is_array_like(spread) {
+                    if self.is_array_or_tuple(spread) || self.is_array_like(spread) {
                         types.push(spread);
                         flags.push(ElemFlags::VARIADIC);
                     } else {

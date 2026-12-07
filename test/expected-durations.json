@@ -8193,10 +8193,6 @@
     "default": 1500,
     "asan": 6000
   },
-  "cli/check/circular-type-arguments-found-by-later-files.test.ts": {
-    "default": 1500,
-    "asan": 6000
-  },
   "cli/check/comparisons-in-printed-defaults.test.ts": {
     "default": 400,
     "asan": 2000
@@ -53008,14 +53004,6 @@
     "musl": 3800,
     "windows": 3500,
     "windows-aarch64": 3700
-  },
-  "cli/check/spread-arguments-with-circular-types.test.ts": {
-    "default": 1500,
-    "asan": 6000
-  },
-  "cli/check/spread-tuples-in-cycles.test.ts": {
-    "default": 1500,
-    "asan": 6000
   },
   "cli/check/spreads-of-classes-in-declarations.test.ts": {
     "default": 120,

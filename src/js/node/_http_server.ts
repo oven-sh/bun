@@ -1177,6 +1177,10 @@ function isListening(server) {
   return !!server[serverSymbol] || pipeListenerOf(server) !== undefined;
 }
 
+function serverIsActive(server) {
+  return server._handle != null && !server._unref;
+}
+
 // uWS can't listen on one, so its connections get Node's connection listener.
 function listenOnNamedPipe(server, path) {
   const { 0: socket, 1: data } = require("node:net").Server.prototype[kForeignListener].$call(server, NetSocket);
@@ -1186,7 +1190,7 @@ function listenOnNamedPipe(server, path) {
   hasListenedOnNamedPipe = true;
   server[kPipeListener] = server._handle = data._handle = listener;
   asyncWrap.hooks?.initServer(server, listener, true);
-  activeResources?.track(server, "PipeWrap", server => server._handle != null && !server._unref);
+  activeResources?.track(server, "PipeWrap", serverIsActive);
   if (server._unref) listener.unref();
 }
 
@@ -1508,11 +1512,7 @@ Server.prototype[kRealListen] = function (
     // supertest only closes its server when `_handle` is set.
     this._handle = handle;
     asyncWrap.hooks?.initServer(this, handle, !!socketPath);
-    activeResources?.track(
-      this,
-      socketPath ? "PipeWrap" : "TCPServerWrap",
-      server => server._handle != null && !server._unref,
-    );
+    activeResources?.track(this, socketPath ? "PipeWrap" : "TCPServerWrap", serverIsActive);
     listenerGeneration = {
       server: this,
       isUnix: !!socketPath || (fd !== undefined && handle.address === null),

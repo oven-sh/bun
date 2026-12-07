@@ -814,7 +814,7 @@ export function createOnWarning(
           process.platform === "win32"
             ? $bindgen("node_path.bind.ts", "basenameWin32")
             : $bindgen("node_path.bind.ts", "basenamePosix")
-        )(argv0);
+        )(argv0, ".exe");
       } else {
         // Throws unless the program replaced basename(). In Node process.argv0 is read-only, so this cannot throw there.
         try {

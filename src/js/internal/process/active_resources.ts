@@ -20,6 +20,7 @@ interface Handle {
 let handles: WeakMap<object, Handle> | undefined;
 let opened = 0;
 
+// `isOpen` must not be a closure over the owner: a heap snapshot lists the values of a WeakMap as roots.
 function track(owner: object, name: string, isOpen: Handle["isOpen"] = hasHandle) {
   (handles ??= new WeakMap()).set(owner, { name, isOpen, hasRef: true, order: opened++ });
 }

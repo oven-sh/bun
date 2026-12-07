@@ -1995,8 +1995,11 @@ extern "C" void Bun__installWatchModeSignalHandler(int signalNumber)
 // As in Node.js, _debugProcess() finds the function to run in the other process in a mapping named after its pid.
 static std::array<wchar_t, 32> debugHandlerMappingName(DWORD pid)
 {
+    // Not swprintf(): nothing else links the wide printf of the C runtime.
+    std::array<char, 32> narrow {};
+    snprintf(narrow.data(), narrow.size(), "node-debug-handler-%lu", pid);
     std::array<wchar_t, 32> name {};
-    swprintf(name.data(), name.size(), L"node-debug-handler-%lu", pid);
+    std::copy(narrow.begin(), narrow.end(), name.begin());
     return name;
 }
 

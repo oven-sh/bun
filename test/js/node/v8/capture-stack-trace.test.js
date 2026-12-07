@@ -2391,3 +2391,26 @@ test.concurrent("a stack taken while a CommonJS module loads names the frame of 
   });
   expect(exitCode).toBe(0);
 });
+
+test("a stack keeps its frames when a message getter reads it", () => {
+  const read = error => error.stack;
+  let isReading = false;
+  class Reading extends Error {
+    get message() {
+      if (!isReading) {
+        isReading = true;
+        read(this);
+        isReading = false;
+      }
+      return "message";
+    }
+  }
+  Error.prepareStackTrace = (_, frames) => (frames.length ? "frames" : "none");
+  const stacks = new Set();
+  for (let i = 0; i < 2000; i++) {
+    const error = new Reading();
+    Error.captureStackTrace(error);
+    stacks.add(read(error)).add(Reflect.get(error, "stack"));
+  }
+  expect([...stacks]).toEqual(["frames"]);
+});

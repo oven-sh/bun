@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "child_process";
-import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "fs";
+import { copyFileSync, existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "path";
 
@@ -39,20 +39,24 @@ test.skipIf(!isWindows && !isMacOS)(
     expect(JSON.parse(readFileSync(join(nodeModules, "dep", "package.json"), "utf8")).version).toBe("1.0.0");
 
     const held = join(nodeModules, "dep", isWindows ? "held.exe" : "held");
-    let heldProc: Bun.Subprocess | undefined;
+    let heldProc: Bun.Subprocess<"pipe", "pipe", "ignore"> | undefined;
     try {
       if (isWindows) {
         // A copy has one hard link. While it runs, NTFS refuses to delete it.
         // `pause` blocks on stdin until the pipe closes.
-        copyFileSync(process.env.ComSpec ?? "C:\\Windows\\System32\\cmd.exe", held);
+        // Windows opens a program by its path for a while after the start, and does not rename a folder with an open file.
+        const started = join(String(dir), "held.exe");
+        copyFileSync(process.env.ComSpec ?? "C:\\Windows\\System32\\cmd.exe", started);
         heldProc = Bun.spawn({
-          cmd: [held, "/c", "pause"],
+          cmd: [started, "/c", "pause"],
           cwd: String(dir),
           env: bunEnv,
           stdin: "pipe",
-          stdout: "ignore",
+          stdout: "pipe",
           stderr: "ignore",
         });
+        await heldProc.stdout.getReader().read();
+        renameSync(started, held);
       } else {
         writeFileSync(held, "locked");
         expect(spawnSync("chflags", ["uchg", held]).status).toBe(0);

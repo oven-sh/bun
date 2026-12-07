@@ -59,7 +59,7 @@ public:
     bool m_lockedWithoutReader : 1 { false };
     // Bun: a Body consumer drained this stream. Its spec reader is never released: never cleared.
     bool m_consumedAsBody : 1 { false };
-    // Set by jsFunctionTransferToNativeReadableStream.
+    // Set by jsFunctionTransferToNativeReadableStream and never cleared: the lock of a stream left for its native source to end.
     bool m_transferred : 1 { false };
     // `typeof rawHighWaterMark === "number"` at construction time.
     bool m_bunHighWaterMarkIsNumber : 1 { false };

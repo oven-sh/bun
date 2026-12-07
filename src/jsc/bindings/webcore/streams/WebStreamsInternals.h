@@ -685,6 +685,8 @@ JSC::JSValue consumeDirectStreamToArrayBuffer(JSC::JSGlobalObject*, JSReadableSt
 // An async-generator-function value is accepted directly (started eagerly). BunAsyncIterableSource.cpp
 bool isNonHostAsyncGeneratorFunction(JSC::JSObject*);
 JSReadableStream* readableStreamFromAsyncIterator(JSC::JSGlobalObject*, JSC::JSValue asyncIterableOrGeneratorFn); // userJS: yes — WebStreamsExports.cpp
+// The `lockedStream` slot of a native source's handle, which ReadableStream__tryLockNative and jsFunctionTransferToNativeReadableStream fill. nullptr for any other cell.
+JSC::WriteBarrier<JSC::Unknown>* nativeSourceLockedStreamSlot(JSC::JSCell* handle); // userJS: no (pure) — WebStreamsExports.cpp
 
 } // namespace WebStreams
 } // namespace Bun

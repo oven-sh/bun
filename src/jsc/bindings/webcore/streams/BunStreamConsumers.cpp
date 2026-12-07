@@ -1451,7 +1451,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToFormData, (JSGlobalObject * g
     RELEASE_AND_RETURN(scope, JSValue::encode(Bun::WebStreams::readableStreamToFormData(globalObject, stream, callFrame->argument(1))));
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionTransferToNativeReadableStream, (JSGlobalObject*, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsFunctionTransferToNativeReadableStream, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->argument(0));
     if (!stream || !stream->hasPendingNativeSource())
@@ -1461,6 +1461,9 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionTransferToNativeReadableStream, (JSGlobalObje
         return JSValue::encode(jsUndefined());
     stream->m_transferred = true;
     stream->m_disturbed = true;
+    // A transferred stream has no reader or controller: this slot is how its source reaches it to end it.
+    if (auto* slot = Bun::WebStreams::nativeSourceLockedStreamSlot(handle.asCell()))
+        slot->set(getVM(globalObject), handle.asCell(), stream);
     return JSValue::encode(handle);
 }
 

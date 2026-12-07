@@ -236,13 +236,15 @@ extern "C" void ReadableStream__closeConsumedAsBody(JSC::EncodedJSValue possible
     scope.assertNoExceptionExceptTermination();
 }
 
-// The `lockedStream` slot (ReadableStream.bind.ts): the only way from a natively locked stream's source back to the stream.
-static WriteBarrier<Unknown>* lockedStreamSlot(JSCell* handle)
+// The `lockedStream` slot (ReadableStream.bind.ts): the only way from the source of a natively locked or transferred stream back to the stream.
+WriteBarrier<Unknown>* Bun::WebStreams::nativeSourceLockedStreamSlot(JSCell* handle)
 {
     if (auto* bytesSource = dynamicDowncast<JSBytesInternalReadableStreamSource>(handle))
         return &bytesSource->m_lockedStream;
     if (auto* fileSource = dynamicDowncast<JSFileInternalReadableStreamSource>(handle))
         return &fileSource->m_lockedStream;
+    if (auto* blobSource = dynamicDowncast<JSBlobInternalReadableStreamSource>(handle))
+        return &blobSource->m_lockedStream;
     return nullptr;
 }
 
@@ -253,7 +255,7 @@ static void lockNative(JSC::VM& vm, JSReadableStream* stream)
     JSValue handle = stream->m_nativePtr.get();
     if (handle.isEmpty() || !handle.isCell())
         return;
-    if (auto* slot = lockedStreamSlot(handle.asCell()))
+    if (auto* slot = nativeSourceLockedStreamSlot(handle.asCell()))
         slot->set(vm, handle.asCell(), stream);
 }
 
@@ -267,10 +269,10 @@ extern "C" bool ReadableStream__tryLockNative(JSC::EncodedJSValue possibleReadab
     return true;
 }
 
-// The source of a stream that ReadableStream__tryLockNative locked dropped its sink: error the stream with `reason`, or close it if `reason` is empty.
+// Ends the stream in the handle's `lockedStream` slot, once: a stream that ReadableStream__tryLockNative locked or jsFunctionTransferToNativeReadableStream transferred. Errors it with `reason`, or closes it if `reason` is empty.
 extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__NativeStreamSource__endLockedStream(JSC::EncodedJSValue encodedHandle, Zig::GlobalObject* globalObject, JSC::EncodedJSValue reason)
 {
-    auto* slot = lockedStreamSlot(JSValue::decode(encodedHandle).asCell());
+    auto* slot = nativeSourceLockedStreamSlot(JSValue::decode(encodedHandle).asCell());
     if (!slot || !slot->get())
         return;
     auto* stream = uncheckedDowncast<JSReadableStream>(slot->get());

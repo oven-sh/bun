@@ -53037,6 +53037,10 @@
     "windows": 3500,
     "windows-aarch64": 3700
   },
+  "cli/check/spread-arguments-with-circular-types.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/spread-tuples-in-cycles.test.ts": {
     "default": 1500,
     "asan": 6000

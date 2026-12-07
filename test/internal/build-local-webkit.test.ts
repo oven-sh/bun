@@ -527,6 +527,16 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     expect(attributesIn("Debug")).toEqual([]);
   });
 
+  test("a release build links the sources for the other CPU in front of those compiled for size", () => {
+    const { sources } = describeBuild({ asan: false, buildType: "Release" }).group("JavaScriptCore");
+    expect(sources.filter(path => /othercpu|CompiledFor/.test(path))).toEqual([
+      "JSC/othercpu/OtherCPUAssembler.cpp",
+      "JSC/othercpu/OtherCPUAOTEncoder.cpp",
+      "B/JavaScriptCore/DerivedSources/unified-sources/CompiledForSizeUnifiedSource-of-8-1.cpp",
+      "B/JavaScriptCore/DerivedSources/unified-sources/CompiledForMinimumSizeUnifiedSource-of-8-1.cpp",
+    ]);
+  });
+
   test("a release build does not unroll loops of unknown trip count in the sources of aot/ compiled for speed", () => {
     const sourcesWithFlagIn = (buildType: "Debug" | "Release") => {
       const { spec, short } = describeBuild({ asan: false, buildType });

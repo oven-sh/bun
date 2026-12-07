@@ -1912,36 +1912,36 @@ function jscGroup(
     cfg.windows && cfg.arm64 && ["MacroAssemblerARM64.cpp", "LowLevelInterpreter.cpp"].includes(basename(src))
       ? ["/clang:-fno-unwind-tables"]
       : [];
+  const withFlags = (path: string) => {
+    const attribute = forSize.get(path);
+    const extra = [
+      ...noUnwindTables(path),
+      ...(attribute !== undefined ? [`-mllvm=-force-attribute=${attribute}`] : []),
+    ];
+    const prefix = aotPrefixOf(path);
+    const bundled = bundledAotSources.get(path);
+    if (prefix !== undefined) {
+      // Unrolling loops whose trip count is not known adds 2% to this code and no speed. Under ThinLTO loops are
+      // unrolled in the link, so this counts where the objects are machine code.
+      if (cfg.release && attribute === undefined) extra.push("-mllvm=-unroll-runtime=false");
+      // CMake builds what ships, and does not define it: `--aot-testing=MisstateFact` is known to local builds alone.
+      if ((bundled ?? [path]).some(source => basename(source) === "AOTFactFaults.cpp"))
+        extra.push("-DENABLE_AOT_FAULT_INJECTION=1");
+      // A switch of aot/ that has no default names every enumerator, and nothing points into a temporary beyond its statement
+      // (aot/AOT.cmake has the same flags).
+      return {
+        path,
+        cflags: [...extra, "-Werror=switch", "-Werror=dangling"],
+        pch: join(JSC, prefix.header),
+        ...(bundled !== undefined && { bundled }),
+      };
+    }
+    return extra.length > 0 ? { path, cflags: extra } : path;
+  };
   return {
     name: "JavaScriptCore",
     sources: [
-      // Last, so that a function several sources instantiate is linked from one that is compiled for speed.
-      ...[...sources.filter(path => !forSize.has(path)), ...sources.filter(path => forSize.has(path))].map(path => {
-        const attribute = forSize.get(path);
-        const extra = [
-          ...noUnwindTables(path),
-          ...(attribute !== undefined ? [`-mllvm=-force-attribute=${attribute}`] : []),
-        ];
-        const prefix = aotPrefixOf(path);
-        const bundled = bundledAotSources.get(path);
-        if (prefix !== undefined) {
-          // Unrolling loops whose trip count is not known adds 2% to this code and no speed. Under ThinLTO loops are
-          // unrolled in the link, so this counts where the objects are machine code.
-          if (cfg.release && attribute === undefined) extra.push("-mllvm=-unroll-runtime=false");
-          // CMake builds what ships, and does not define it: `--aot-testing=MisstateFact` is known to local builds alone.
-          if ((bundled ?? [path]).some(source => basename(source) === "AOTFactFaults.cpp"))
-            extra.push("-DENABLE_AOT_FAULT_INJECTION=1");
-          // A switch of aot/ that has no default names every enumerator, and nothing points into a temporary beyond its statement
-          // (aot/AOT.cmake has the same flags).
-          return {
-            path,
-            cflags: [...extra, "-Werror=switch", "-Werror=dangling"],
-            pch: join(JSC, prefix.header),
-            ...(bundled !== undefined && { bundled }),
-          };
-        }
-        return extra.length > 0 ? { path, cflags: extra } : path;
-      }),
+      ...sources.filter(path => !forSize.has(path)).map(withFlags),
       // Each defines what it is compiled for in front of its first header.
       ...otherCpu.map(path => ({ path, noPch: true })),
       ...otherCpuAot.map(path => ({
@@ -1949,6 +1949,8 @@ function jscGroup(
         cflags: [...(cfg.release ? ["-mllvm=-unroll-runtime=false"] : []), "-Werror=switch", "-Werror=dangling"],
         noPch: true,
       })),
+      // Last, so that a function several sources instantiate is linked from one that is compiled for speed.
+      ...sources.filter(path => forSize.has(path)).map(withFlags),
       // LowLevelInterpreter.cpp: the inline-asm interpreter (includes
       // LLIntAssembly.h). Its own settings, like cmake's LowLevelInterpreterLib:
       // no PCH, and an implicit dep on the generated assembly. Debug: -O1

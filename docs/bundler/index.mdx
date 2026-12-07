@@ -630,7 +630,7 @@ With `splitting`, also fold small side-effect-free chunks into a chunk that more
 
 Code splitting gives each distinct set of importers its own chunk, then merges chunks that are always loaded together. A module that `index.tsx` and a lazily imported module both import goes in the chunk of `index.tsx`, because the lazy module can only load after it. That never makes an entrypoint load more code, so it's always on.
 
-An entrypoint whose file name has no `[hash]` (the default `naming`) takes no other chunk: whatever loads that file can add a query string to its URL (`index.js?v=123`), and an `import "./index.js"` in another chunk would then run it a second time. Its shared code goes into one hashed chunk next to it. Entrypoints that an HTML file loads still take the merge, and so do entrypoints with `[hash]` in `naming.entry`.
+An entrypoint whose file name has no `[hash]` (the default `naming`) takes no other chunk: whatever loads that file can add a query string to its URL (`index.js?v=123`), and an `import "./index.js"` in another chunk would then run it a second time. Its shared code goes into one hashed chunk next to it. Entrypoints that an HTML file loads still take the merge, and so do entrypoints with `[hash]` in `naming.entry`. An entrypoint with a top-level `await` takes no other chunk either, whatever its name is.
 
 `minChunkSize` also merges a chunk whose source files add up to fewer than this many bytes into a chunk that is loaded wherever it is, and in more places. It does that only when the chunk's modules run nothing at the top level: only declarations, `"sideEffects": false`, or code behind a lazy wrapper.
 
@@ -641,6 +641,34 @@ The other entrypoints then carry some definitions they don't use, at most about 
 For `target: "browser"`, where every chunk is a request, 16 KiB is a good start.
 
 An entrypoint with exports of its own never takes in another chunk, so its exports stay as written. With `--compile`, nothing merges into the entrypoint's chunk.
+
+#### Evaluation order
+
+A chunk runs after every chunk that it imports. So the hashed chunk next to `index.js` runs before the code in `index.js`.
+
+That is too early when `index.js` imports a module of its own ahead of the shared code, such as a setup file that the shared code reads from as it loads:
+
+```ts index.ts icon="/icons/typescript.svg"
+import "./setup.ts"; // sets globalThis.config
+import { value } from "./shared.ts"; // reads globalThis.config as it loads
+const lazy = await import("./lazy.ts"); // imports shared.ts too
+```
+
+Bun puts such modules into the hashed chunk too, in import order, so `setup.ts` still runs before `shared.ts`. A module stays in `index.js`, with the modules that follow it, when the move could change something else:
+
+- it has a top-level `await`, or imports a module that has one
+- it can tell which file holds it: it reads `import.meta`, uses a direct `eval`, imports an asset or a relative path that is not bundled, or has an `import()`, `require()` or `require.resolve()` whose argument is not a string
+- with [`modulePreload`](#modulepreload), it has an `import()` that runs as the module loads
+- it imports an [external](#external) package after some of the shared code
+- the entrypoint also loads a chunk that another entrypoint shares
+
+The order can still differ from the source in these cases:
+
+- two or more entrypoints, or two `import()` targets, share a module, and one of them imports a module of its own ahead of it
+- with `target: "bun"`, a `require()` of an ES module loads a chunk that shares a module with the file that calls it
+- a shared module has a top-level `await`
+
+When a module depends on another module having run first, import that module from it. In the example, `import "./setup.ts"` as the first line of `shared.ts` keeps the order in every build.
 
 ### modulePreload
 

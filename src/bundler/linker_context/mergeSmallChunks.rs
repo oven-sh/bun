@@ -860,25 +860,30 @@ impl EntryFilesAheadOfParent {
                     stack.push(Frame::Leave(file));
                     let mark = stack.len();
                     let is_own_file = is_own(file);
-                    for_each_edge(this, file, is_live(file), |part_index, _, edge| match edge {
-                        Edge::Import(other) => {
-                            stack.push(Frame::Enter(other));
-                            if is_own_file && !is_wrapped(file) && is_wrapped(other) {
-                                stack.push(Frame::Start(file));
+                    for_each_edge(
+                        this,
+                        file,
+                        is_live(file),
+                        |part_index, _, edge| match edge {
+                            Edge::Import(other) => {
+                                stack.push(Frame::Enter(other));
+                                if is_own_file && !is_wrapped(file) && is_wrapped(other) {
+                                    stack.push(Frame::Start(file));
+                                }
                             }
-                        }
-                        Edge::External if is_own_file => stack.push(Frame::External(file)),
-                        Edge::LoadLater(_)
-                            if module_preload
-                                && is_own_file
-                                && !part_has_no_side_effects(
-                                    &parts[file as usize].as_slice()[part_index as usize],
-                                ) =>
-                        {
-                            stays.set(file as usize);
-                        }
-                        _ => {}
-                    });
+                            Edge::External if is_own_file => stack.push(Frame::External(file)),
+                            Edge::LoadLater(_)
+                                if module_preload
+                                    && is_own_file
+                                    && !part_has_no_side_effects(
+                                        &parts[file as usize].as_slice()[part_index as usize],
+                                    ) =>
+                            {
+                                stays.set(file as usize);
+                            }
+                            _ => {}
+                        },
+                    );
                     stack[mark..].reverse();
                     continue;
                 }
@@ -1152,10 +1157,13 @@ pub(crate) fn merge_small_chunks(
     // An entry whose chunk (or a chunk it imports) uses top-level await can
     // still be mid-evaluation when an `import()` it started links, so it
     // guarantees nothing: a chunk that `import()` target then imported from
-    // it would wait on it forever. No chunk imports the pinned chunk of a
-    // user entry point, so the files of one do not count: every other chunk
-    // that the entry point loads has finished by then.
-    let mut awaits = AutoBitSet::init_empty(entry_points_len)?;
+    // it would wait on it forever.
+    //
+    // `awaits_in_own_chunk`: the await is in the pinned chunk of a user entry
+    // point. No chunk imports that one, and every other chunk that the entry
+    // point loads has finished when the `import()` links (`started`).
+    let mut awaits_elsewhere = AutoBitSet::init_empty(entry_points_len)?;
+    let mut awaits_in_own_chunk = AutoBitSet::init_empty(entry_points_len)?;
     for source_index in this.graph.reachable_files.iter() {
         let source_index = source_index.get();
         if is_live_js(source_index) && flags[source_index as usize].is_async_or_has_async_dependency
@@ -1164,74 +1172,94 @@ pub(crate) fn merge_small_chunks(
             if bits.count() == 1 {
                 let entry_id = bits.find_first_set().expect("one bit set");
                 if !is_dynamic_entry(entry_id) && pin_entry_chunk(entry_id) {
+                    awaits_in_own_chunk.set(entry_id);
                     continue;
                 }
             }
-            awaits.set_union(bits);
+            awaits_elsewhere.set_union(bits);
         }
     }
+    let mut awaits = awaits_elsewhere.clone()?;
+    awaits.set_union(&awaits_in_own_chunk);
 
-    // A dynamic entry can stand in for its importers when some live code
-    // `import()`s it, nothing `require()`s it, and no importer is mid-evaluation
-    // at a top-level await while it loads. Every other entry is a root: it may
-    // be the first thing loaded (a user entry), or nothing says what precedes it.
-    let mut guaranteed = AutoBitSet::init_empty(entry_points_len)?;
-    for entry_id in 0..entry_points_len {
-        if is_dynamic_entry(entry_id)
-            && !required_sync.is_set(entry_id)
-            && importer_bits[entry_id].find_first_set().is_some()
-            && !importer_bits[entry_id].has_intersection(&awaits)
-        {
-            guaranteed.set(entry_id);
-        }
+    // `LoadOrder::guaranteed`: a dynamic entry can stand in for its importers
+    // when some live code `import()`s it, nothing `require()`s it, and no
+    // importer is mid-evaluation at a top-level await while it loads. Every
+    // other entry is a root: it may be the first thing loaded (a user entry),
+    // or nothing says what precedes it.
+    // `LoadOrder::idom`: the immediate dominators in the `import()` graph over
+    // entries, where a virtual root precedes every root, and each importer
+    // precedes the guaranteed entries it `import()`s.
+    struct LoadOrder {
+        guaranteed: AutoBitSet,
+        idom: Vec<u32>,
     }
-    // The `import()` graph over entries as CSR (`successors_of(n)` =
-    // `edges[offsets[n]..offsets[n + 1]]`): a virtual root precedes every
-    // root, and each importer precedes the guaranteed entries it `import()`s.
     let vroot = entry_points_len;
-    let offsets: &mut [u32] = temp.alloc_slice_fill_copy(entry_points_len + 3, 0u32);
-    for entry_id in 0..entry_points_len {
-        if !guaranteed.is_set(entry_id) {
-            offsets[vroot + 2] += 1;
-            continue;
-        }
-        let mut iter = importer_bits[entry_id].iterator::<true, true>();
-        while let Some(importer) = iter.next() {
-            offsets[importer + 2] += 1;
-        }
-    }
-    for i in 2..offsets.len() {
-        offsets[i] += offsets[i - 1];
-    }
-    let edges: &mut [u32] = temp.alloc_slice_fill_copy(offsets[offsets.len() - 1] as usize, 0u32);
-    for entry_id in 0..entry_points_len {
-        if !guaranteed.is_set(entry_id) {
-            edges[offsets[vroot + 1] as usize] = entry_id as u32;
-            offsets[vroot + 1] += 1;
-            continue;
-        }
-        let mut iter = importer_bits[entry_id].iterator::<true, true>();
-        while let Some(importer) = iter.next() {
-            edges[offsets[importer + 1] as usize] = entry_id as u32;
-            offsets[importer + 1] += 1;
-        }
-    }
-    let successors = |node: usize| &edges[offsets[node] as usize..offsets[node + 1] as usize];
-    let idom = immediate_dominators(
-        entry_points_len + 1,
-        successors,
-        vroot,
-        |entry_id, each: &mut dyn FnMut(usize)| {
-            if guaranteed.is_set(entry_id) {
-                let mut iter = importer_bits[entry_id].iterator::<true, true>();
-                while let Some(importer) = iter.next() {
-                    each(importer);
-                }
-            } else {
-                each(vroot);
+    let load_order = |awaits: &AutoBitSet| -> Result<LoadOrder, bun_alloc::AllocError> {
+        let mut guaranteed = AutoBitSet::init_empty(entry_points_len)?;
+        for entry_id in 0..entry_points_len {
+            if is_dynamic_entry(entry_id)
+                && !required_sync.is_set(entry_id)
+                && importer_bits[entry_id].find_first_set().is_some()
+                && !importer_bits[entry_id].has_intersection(awaits)
+            {
+                guaranteed.set(entry_id);
             }
-        },
-    );
+        }
+        // The graph as CSR (`successors_of(n)` = `edges[offsets[n]..offsets[n + 1]]`).
+        let offsets: &mut [u32] = temp.alloc_slice_fill_copy(entry_points_len + 3, 0u32);
+        for entry_id in 0..entry_points_len {
+            if !guaranteed.is_set(entry_id) {
+                offsets[vroot + 2] += 1;
+                continue;
+            }
+            let mut iter = importer_bits[entry_id].iterator::<true, true>();
+            while let Some(importer) = iter.next() {
+                offsets[importer + 2] += 1;
+            }
+        }
+        for i in 2..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        let edges: &mut [u32] =
+            temp.alloc_slice_fill_copy(offsets[offsets.len() - 1] as usize, 0u32);
+        for entry_id in 0..entry_points_len {
+            if !guaranteed.is_set(entry_id) {
+                edges[offsets[vroot + 1] as usize] = entry_id as u32;
+                offsets[vroot + 1] += 1;
+                continue;
+            }
+            let mut iter = importer_bits[entry_id].iterator::<true, true>();
+            while let Some(importer) = iter.next() {
+                edges[offsets[importer + 1] as usize] = entry_id as u32;
+                offsets[importer + 1] += 1;
+            }
+        }
+        let successors = |node: usize| &edges[offsets[node] as usize..offsets[node + 1] as usize];
+        let idom = immediate_dominators(
+            entry_points_len + 1,
+            successors,
+            vroot,
+            |entry_id, each: &mut dyn FnMut(usize)| {
+                if guaranteed.is_set(entry_id) {
+                    let mut iter = importer_bits[entry_id].iterator::<true, true>();
+                    while let Some(importer) = iter.next() {
+                        each(importer);
+                    }
+                } else {
+                    each(vroot);
+                }
+            },
+        );
+        Ok(LoadOrder { guaranteed, idom })
+    };
+    let LoadOrder { guaranteed, idom } = load_order(&awaits)?;
+    // What loads after what when an `import()` target only needs its importer to have started.
+    let started = if awaits_in_own_chunk.subset_of(&awaits_elsewhere) {
+        None
+    } else {
+        Some(load_order(&awaits_elsewhere)?)
+    };
 
     // `load_class(key)`: `key` minus each guaranteed entry none of whose
     // importers a root reaches through `import()`s without passing through the
@@ -1242,59 +1270,60 @@ pub(crate) fn merge_small_chunks(
     let mut seen: Vec<u32> = vec![0; entry_points_len];
     let mut epoch: u32 = 0;
     let mut worklist: Vec<usize> = Vec::new();
-    let mut load_class = |key: &AutoBitSet| -> crate::Result<AutoBitSet> {
-        let mut class = key.clone()?;
-        let mut dropped = false;
-        let mut candidates = key.iterator::<true, true>();
-        while let Some(entry_id) = candidates.next() {
-            if !guaranteed.is_set(entry_id) {
-                continue;
-            }
-            // Fast path: a key entry dominates `entry_id`, or nothing loads it.
-            let mut up = idom[entry_id];
-            let mut preceded = up == UNREACHED;
-            while !preceded && up as usize != vroot {
-                if key.is_set(up as usize) {
-                    preceded = true;
-                } else {
-                    up = idom[up as usize];
+    let mut load_class =
+        |guaranteed: &AutoBitSet, idom: &[u32], key: &AutoBitSet| -> crate::Result<AutoBitSet> {
+            let mut class = key.clone()?;
+            let mut dropped = false;
+            let mut candidates = key.iterator::<true, true>();
+            while let Some(entry_id) = candidates.next() {
+                if !guaranteed.is_set(entry_id) {
+                    continue;
                 }
-            }
-            if !preceded {
-                // Walk importers backward, stopping at the key; a root reached
-                // this way loads `entry_id` before anything in the key.
-                preceded = true;
-                epoch += 1;
-                worklist.clear();
-                worklist.push(entry_id);
-                'walk: while let Some(below) = worklist.pop() {
-                    let mut iter = importer_bits[below].iterator::<true, true>();
-                    while let Some(importer) = iter.next() {
-                        if key.is_set(importer)
-                            || seen[importer] == epoch
-                            || idom[importer] == UNREACHED
-                        {
-                            continue;
-                        }
-                        if !guaranteed.is_set(importer) {
-                            preceded = false;
-                            break 'walk;
-                        }
-                        seen[importer] = epoch;
-                        worklist.push(importer);
+                // Fast path: a key entry dominates `entry_id`, or nothing loads it.
+                let mut up = idom[entry_id];
+                let mut preceded = up == UNREACHED;
+                while !preceded && up as usize != vroot {
+                    if key.is_set(up as usize) {
+                        preceded = true;
+                    } else {
+                        up = idom[up as usize];
                     }
                 }
+                if !preceded {
+                    // Walk importers backward, stopping at the key; a root reached
+                    // this way loads `entry_id` before anything in the key.
+                    preceded = true;
+                    epoch += 1;
+                    worklist.clear();
+                    worklist.push(entry_id);
+                    'walk: while let Some(below) = worklist.pop() {
+                        let mut iter = importer_bits[below].iterator::<true, true>();
+                        while let Some(importer) = iter.next() {
+                            if key.is_set(importer)
+                                || seen[importer] == epoch
+                                || idom[importer] == UNREACHED
+                            {
+                                continue;
+                            }
+                            if !guaranteed.is_set(importer) {
+                                preceded = false;
+                                break 'walk;
+                            }
+                            seen[importer] = epoch;
+                            worklist.push(importer);
+                        }
+                    }
+                }
+                if preceded {
+                    class.unset(entry_id);
+                    dropped = true;
+                }
             }
-            if preceded {
-                class.unset(entry_id);
-                dropped = true;
+            if dropped && class.find_first_set().is_none() {
+                return Ok(key.clone()?);
             }
-        }
-        if dropped && class.find_first_set().is_none() {
-            return Ok(key.clone()?);
-        }
-        Ok(class)
-    };
+            Ok(class)
+        };
 
     // Group the live JS files by their chunk key, and the groups by their
     // load-condition class (the key with redundant dynamic entries removed).
@@ -1346,7 +1375,7 @@ pub(crate) fn merge_small_chunks(
         let group = match entry {
             MapEntry::Occupied(entry) => entry.into_mut(),
             MapEntry::Vacant(entry) => {
-                let class = load_class(bits)?;
+                let class = load_class(&guaranteed, &idom, bits)?;
                 match classes.entry(temp.alloc_slice_copy(class.bytes(entry_points_len))) {
                     MapEntry::Occupied(e) => e.into_mut().1.push(group_index),
                     MapEntry::Vacant(e) => {
@@ -1461,19 +1490,68 @@ pub(crate) fn merge_small_chunks(
     // with side effects carrying its bit (`compute_cross_chunk_dependencies`).
     // A member that can be evaluating when an entry of the class loads stays
     // out (rule 1 in the doc comment above).
+    //
+    // `started_classes`: the groups that load with a user entry point that
+    // awaits in its own chunk alone, once its `import()` targets count as
+    // loaded after it (`started`). Such a class folds only when that lets a
+    // file of the entry point's chunk move (`EntryFilesAheadOfParent`); its
+    // groups then leave the classes above. Otherwise nothing changes.
+    let mut started_classes: Vec<(AutoBitSet, Vec<usize>)> = Vec::new();
+    if let Some(started) = &started {
+        for (group_index, group) in groups.values().iter().enumerate() {
+            if !group.bits.has_intersection(&awaits_in_own_chunk) {
+                continue;
+            }
+            let class = load_class(&started.guaranteed, &started.idom, &group.bits)?;
+            let awaits_in_own_chunk_alone = |entry_id: usize| {
+                awaits_in_own_chunk.is_set(entry_id) && !awaits_elsewhere.is_set(entry_id)
+            };
+            if class.count() != 1
+                || !awaits_in_own_chunk_alone(class.find_first_set().expect("one bit set"))
+            {
+                continue;
+            }
+            match started_classes
+                .iter_mut()
+                .find(|(other, _)| other.eql(&class))
+            {
+                Some((_, members)) => members.push(group_index),
+                None => started_classes.push((class, vec![group_index])),
+            }
+        }
+    }
+    let mut in_started_class = AutoBitSet::init_empty(if started_classes.is_empty() {
+        0
+    } else {
+        groups.count()
+    })?;
     let mut folded_same = 0usize;
     let mut moved_out_of_entry_chunk: Vec<u32> = Vec::new();
     let mut ahead_of_parent: Option<EntryFilesAheadOfParent> = None;
-    for (class_key, (class, members)) in classes.keys().iter().zip(classes.values()) {
-        let unpinned = || {
-            members.iter().copied().filter(|&i| {
-                let group = &groups.values()[i];
-                !group.pinned && !group.loads_entry_of(class)
-            })
+    let classes_in_order = started_classes
+        .iter()
+        .map(|(class, members)| (class, members, true))
+        .chain(
+            classes
+                .values()
+                .iter()
+                .map(|(class, members)| (class, members, false)),
+        );
+    for (class, members, only_if_moved) in classes_in_order {
+        let class_key = class.bytes(entry_points_len);
+        let is_unpinned = |i: usize, in_started_class: &AutoBitSet| {
+            let group = &groups.values()[i];
+            !group.pinned
+                && !group.loads_entry_of(class)
+                && (only_if_moved || !in_started_class.is_set(i))
         };
-        let Some(target_index) = unpinned().max_by(|&a, &b| {
-            (groups.keys()[a] == *class_key)
-                .cmp(&(groups.keys()[b] == *class_key))
+        let unpinned = members
+            .iter()
+            .copied()
+            .filter(|&i| is_unpinned(i, &in_started_class));
+        let Some(target_index) = unpinned.clone().max_by(|&a, &b| {
+            (groups.keys()[a] == class_key)
+                .cmp(&(groups.keys()[b] == class_key))
                 .then_with(|| groups.values()[a].size.cmp(&groups.values()[b].size))
                 .then_with(|| groups.keys()[b].cmp(groups.keys()[a]))
         }) else {
@@ -1482,6 +1560,7 @@ pub(crate) fn merge_small_chunks(
         let Some(target_platform) = groups.values()[target_index].target else {
             continue;
         };
+        let mut moved_any = false;
         if let Some(&own) = members.iter().find(|&&i| groups.values()[i].pinned) {
             let entry_id = groups.values()[own]
                 .bits
@@ -1489,7 +1568,7 @@ pub(crate) fn merge_small_chunks(
                 .expect("one bit set");
             if !keeps_its_files(entry_id) && groups.values()[own].target == Some(target_platform) {
                 let mut joins_parent = AutoBitSet::init_empty(groups.count())?;
-                for member in unpinned() {
+                for member in unpinned {
                     if groups.values()[member].target == Some(target_platform) {
                         joins_parent.set(member);
                     }
@@ -1505,7 +1584,8 @@ pub(crate) fn merge_small_chunks(
                     |file| group_of_file[file as usize] == own,
                     |file| joins_parent.is_set(group_of_file[file as usize]),
                 );
-                if !moved.is_empty() {
+                moved_any = !moved.is_empty();
+                if moved_any {
                     let deps = groups.values()[own].deps.clone();
                     let parent = &mut groups.values_mut()[target_index];
                     parent.pure = false;
@@ -1518,9 +1598,19 @@ pub(crate) fn merge_small_chunks(
                 moved_out_of_entry_chunk.extend_from_slice(moved);
             }
         }
+        if only_if_moved {
+            if !moved_any {
+                continue;
+            }
+            in_started_class.set(target_index);
+        }
         for &member in members {
             let group = &groups.values()[member];
-            if member == target_index || group.pinned || group.target != Some(target_platform) {
+            if member == target_index
+                || group.pinned
+                || group.target != Some(target_platform)
+                || (!only_if_moved && in_started_class.is_set(member))
+            {
                 continue;
             }
             if group.loads_entry_of(class) {
@@ -1532,6 +1622,9 @@ pub(crate) fn merge_small_chunks(
             }
             fold(groups.values_mut(), member, target_index);
             folded_same += 1;
+            if only_if_moved {
+                in_started_class.set(member);
+            }
         }
     }
     if !fold_pure {
@@ -1542,8 +1635,9 @@ pub(crate) fn merge_small_chunks(
             &moved_out_of_entry_chunk,
         )?;
         debug!(
-            "mergeSmallChunks: {} chunks folded into chunks with the same load conditions",
-            folded_same
+            "mergeSmallChunks: {} chunks folded into chunks with the same load conditions, {} files moved out of an entry point's chunk",
+            folded_same,
+            moved_out_of_entry_chunk.len()
         );
         return Ok(());
     }
@@ -1937,8 +2031,12 @@ pub(crate) fn merge_small_chunks(
 
     rekey_files(this, group_of_file, groups, &moved_out_of_entry_chunk)?;
     debug!(
-        "mergeSmallChunks: {} chunks folded into chunks with the same load conditions, {} side-effect-free chunks folded into a superset in {} passes (min size {} bytes)",
-        folded_same, folded_pure, passes, min_chunk_size
+        "mergeSmallChunks: {} chunks folded into chunks with the same load conditions, {} files moved out of an entry point's chunk, {} side-effect-free chunks folded into a superset in {} passes (min size {} bytes)",
+        folded_same,
+        moved_out_of_entry_chunk.len(),
+        folded_pure,
+        passes,
+        min_chunk_size
     );
     Ok(())
 }

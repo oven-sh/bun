@@ -5172,6 +5172,9 @@ describe("bundler", () => {
     [762, false, ""],
     [993, false, ""],
     [496, true, "f5 runs after f1 once folded"],
+    // entry.ts imports files of its own ahead of what it shares with f0.ts. Folding moves them into the shared chunk.
+    [534, true, ""],
+    [2012, true, ""],
   ] as const) {
     test.todoIf(!!todo).concurrent(`splitting/FoldingNeverMakesABundleWorse: graph ${seed}`, async () => {
       expect(await checkGraph(bunExe(), seed)).toEqual({ seed, status: "ok", folded, problems: [] });

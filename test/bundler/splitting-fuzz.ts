@@ -51,7 +51,7 @@ function generateGraph(seed: number): Graph {
   const awaits = new Set<number>();
   for (let i = 1; i < n; i++) if (chance(0.08)) awaits.add(i);
   const reachesAwait = new Set<number>(awaits);
-  for (let changed = true; changed; ) {
+  for (let changed = true; changed;) {
     changed = false;
     for (let i = 0; i < n; i++) {
       if (!reachesAwait.has(i) && staticImports[i].some(j => reachesAwait.has(j))) {
@@ -163,8 +163,16 @@ export async function finish() {
   console.log(lines.join("\\n"));
 }
 `;
+  // An entry point that imports some modules itself has files of its own ahead of what it shares with f0.ts. Folding
+  // moves such files (`EntryFilesAheadOfParent`). These draws have a stream of their own too.
+  const own = rng(seed ^ 0x2545f491);
+  let ownImports = "";
+  if (own() < 0.3) {
+    for (let k = 1 + Math.floor(own() * 3); k > 0; k--)
+      ownImports += `import "./f${1 + Math.floor(own() * (n - 1))}.ts";\n`;
+  }
   const entries = ["entry.ts"];
-  files["entry.ts"] = `import { finish } from "./log.ts";\nawait import("./f0.ts");\nawait finish();\n`;
+  files["entry.ts"] = `import { finish } from "./log.ts";\n${ownImports}await import("./f0.ts");\nawait finish();\n`;
   if (twoEntries) {
     const other = 1 + int(n - 1);
     files["entry2.ts"] = `import { finish } from "./log.ts";\nawait import("./f${other}.ts");\nawait finish();\n`;

@@ -52979,6 +52979,10 @@
     "default": 500,
     "asan": 2000
   },
+  "cli/check/type-queries-of-missing-type-exports.test.ts": {
+    "default": 900,
+    "asan": 4500
+  },
   "cli/check/type-variables-of-tuples-in-intersections.test.ts": {
     "default": 1500,
     "asan": 6000

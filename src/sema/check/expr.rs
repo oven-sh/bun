@@ -1791,19 +1791,34 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// Returns the type of the export `name` of the module whose type is `ty`, if it resolves to a
-    /// value even though it's exported or imported as type-only.
+    /// value even though it's exported or imported as type-only. An alias that doesn't resolve is
+    /// an error, and an error symbol has every meaning, including value.
     pub(super) fn type_only_member_of_module(&mut self, ty: TypeId, name: Atom) -> Option<TypeId> {
-        let TypeData::Anon {
-            origin: Origin::Module(module) | Origin::Namespace { module, .. },
-            ..
-        } = *self.data(ty)
-        else {
-            return None;
+        let module = match *self.data(ty) {
+            TypeData::Anon {
+                origin: Origin::Module(module),
+                ..
+            } => module,
+            // With a `default` of its own, it's a copy of the properties (`getSpreadType`), which
+            // aren't type-only.
+            TypeData::Anon {
+                origin:
+                    Origin::Namespace {
+                        module,
+                        with_default: false,
+                        ..
+                    },
+                ..
+            } => module,
+            _ => return None,
         };
         let export = self.files().module_export(module, name)?;
-        let target = self.files().resolve_alias_if_needed(export)?;
-        self.files()
-            .flags(target)
+        let flags = self.get_symbol_flags(export);
+        // `resolveAlias` reports why it finds no target.
+        if flags == SymFlags::all() {
+            self.check_target_of_alias_symbol(export);
+        }
+        flags
             .intersects(SymFlags::VALUE)
             .then(|| self.type_of_symbol(export))
     }

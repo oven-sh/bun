@@ -1159,6 +1159,7 @@ impl<'s> Program<'s> {
             has_class_or_function_declaration: Default::default(),
             flow_containers_of_classes: Default::default(),
             generic_mapped_types_in_progress: Vec::new(),
+            circular_type_arguments: Vec::new(),
             mapped_types_with_object_keys: Vec::new(),
             stack_below_generic_mapped_types: 0,
             generic_mapped_types_cut_short: Vec::new(),
@@ -2848,6 +2849,8 @@ pub struct Checker<'p, 's> {
     stack_below_generic_mapped_types: isize,
     /// The ones for which it hit the `instantiation_count` limit since `check_file` began.
     generic_mapped_types_cut_short: Vec<TypeId>,
+    /// The type references whose members have been requested while their type arguments are being resolved.
+    circular_type_arguments: Vec<TypeId>,
     /// The mapped types whose constraint types, which contain an object type, `isGenericMappedType` is testing.
     mapped_types_with_object_keys: Vec<TypeId>,
     /// The `stack` of `getResolvedBaseConstraint`: the recursion identities of the nested
@@ -4820,6 +4823,7 @@ impl<'p, 's> Checker<'p, 's> {
         // - It gets the signature that a call has been assigned since, before the call's errors are reported.
         // - It gets no predicate (`noTypePredicate`) from the function whose predicate is being inferred.
         // - It gets the mapped type whose key's constraint is being resolved.
+        // - It gets the members that have the error type for the type arguments that are being resolved.
         // - It's below a stale entry, where `findResolutionCycleStartIndex` stops.
         // - It's a type node below a parameter that has its result, where `findResolutionCycleStartIndex` also stops.
         // - It looks for the name that isn't found again, without the aliases in progress.
@@ -4841,6 +4845,7 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.ends_at_reverse_mapped_inference_in_progress(i)
                 || self.ends_at_default_in_progress(i)
                 || self.ends_at_mapped_type_in_progress(i)
+                || self.ends_at_circular_type_arguments(i)
                 || self.ends_at_identical_base_type_in_progress(i)
                 || self.ends_at_function_in_context_check(i)
                 || self.ends_at_resolved_call(q, i)
@@ -5066,6 +5071,18 @@ impl<'p, 's> Checker<'p, 's> {
         let resolution = self.first_resolution_from(i);
         let mut began = self.mapped_type_nodes_in_progress.iter();
         began.any(|&(height, _)| height > i && height <= resolution)
+    }
+
+    /// True if the first resolution on the path from `stack[i]` is of type arguments, and the members
+    /// of the type reference have been requested since.
+    fn ends_at_circular_type_arguments(&self, i: usize) -> bool {
+        if self.circular_type_arguments.is_empty() {
+            return false;
+        }
+        match self.stack.get(self.first_resolution_from(i)) {
+            Some(Query::TypeArguments(ty)) => self.circular_type_arguments.contains(ty),
+            _ => false,
+        }
     }
 
     /// True if repeating the path from `stack[i]` ends before it reaches a resolution, at a type

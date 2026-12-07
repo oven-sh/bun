@@ -52854,6 +52854,10 @@
     "windows": 190,
     "windows-aarch64": 230
   },
+  "cli/check/members-in-their-own-type-arguments.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/members-of-default-exported-namespaces.test.ts": {
     "default": 1500,
     "asan": 6000

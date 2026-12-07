@@ -855,28 +855,10 @@ impl<'p, 's> Checker<'p, 's> {
         let scope = self.begin_scope();
         if !self.enter(Query::TypeArguments(ty)) {
             let _ = self.end_scope_as(scope, true);
-            // `errorType` for all of `n.TypeParameters()`, including the outer type parameters of
-            // the declaration.
-            let count = match self.data(ty) {
-                TypeData::Ref { target, .. } => {
-                    let declared = self.declared_type(*target);
-                    match self.resolved_type_arguments(declared) {
-                        Some(parameters) => parameters.len(),
-                        // The declared type failed too, so the native stack is exhausted. The
-                        // length still has to be right, because callers index into the list: an
-                        // array type has an element type.
-                        None => {
-                            self.outer_type_params_of_symbol(*target).len()
-                                + self.local_type_params_of_symbol(*target).len()
-                        }
-                    }
-                }
-                TypeData::Tuple { flags, .. } => flags.len(),
-                _ => 0,
-            };
-            return self.provisional_type_arguments(ty, &vec![TypeId::ERROR; count]);
+            return self.error_type_arguments(ty);
         }
         let declared = self.type_arguments_from_node(ty, file, node);
+        self.circular_type_arguments.retain(|&it| it != ty);
         let is_frame_cacheable = self.leave(Query::TypeArguments(ty)).is_ok();
         if self.left_a_cycle {
             // `popTypeResolution` fails.
@@ -919,6 +901,44 @@ impl<'p, 's> Checker<'p, 's> {
             }
             Err(_) => self.provisional_type_arguments(ty, &instantiated),
         }
+    }
+
+    /// `errorType` for all of `n.TypeParameters()`, including the outer type parameters of the
+    /// declaration.
+    fn error_type_arguments(&mut self, ty: TypeId) -> &'p [TypeId] {
+        let count = match self.data(ty) {
+            TypeData::Ref { target, .. } => {
+                let declared = self.declared_type(*target);
+                match self.resolved_type_arguments(declared) {
+                    Some(parameters) => parameters.len(),
+                    // The declared type failed too, so the native stack is exhausted. The length
+                    // still has to be right, because callers index into the list: an array type has
+                    // an element type.
+                    None => {
+                        self.outer_type_params_of_symbol(*target).len()
+                            + self.local_type_params_of_symbol(*target).len()
+                    }
+                }
+            }
+            TypeData::Tuple { flags, .. } => flags.len(),
+            _ => 0,
+        };
+        self.provisional_type_arguments(ty, &vec![TypeId::ERROR; count])
+    }
+
+    /// `getTypeArguments` in `resolveTypeReferenceMembers`. While the type arguments are being
+    /// resolved, the first request fails, and the members are installed with the error type for each
+    /// of them.
+    fn type_arguments_of_members(&mut self, ty: TypeId) -> &'p [TypeId] {
+        if !self.is_resolving(Query::TypeArguments(ty)) {
+            return self.type_arguments(ty);
+        }
+        if self.circular_type_arguments.contains(&ty) {
+            self.note_members_in_place();
+            return self.error_type_arguments(ty);
+        }
+        self.circular_type_arguments.push(ty);
+        self.type_arguments(ty)
     }
 
     /// Returns `arguments` for a result about `ty` that isn't cacheable. They're stored as the
@@ -1626,7 +1646,8 @@ impl<'p, 's> Checker<'p, 's> {
                 if !matches!(self.data(declared), TypeData::Ref { .. }) {
                     return None;
                 }
-                let (params, args) = (self.type_arguments(declared), self.type_arguments(ty));
+                let params = self.type_arguments(declared);
+                let args = self.type_arguments_of_members(ty);
                 // Compared by value, because `args` can be provisional while the final arguments
                 // are stored.
                 let are_provisional = self.resolved_type_arguments(ty) != Some(args);
@@ -3106,7 +3127,7 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         };
         let mut pairs: SmallVec<[(TypeId, TypeId); 8]> = SmallVec::new();
-        let arguments = self.type_arguments(ty);
+        let arguments = self.type_arguments_of_members(ty);
         for (i, &argument) in (0..).zip(arguments) {
             let parameter = self.intern(TypeData::Marker(Marker::TupleElement(i)));
             pairs.push((parameter, argument));

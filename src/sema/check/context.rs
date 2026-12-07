@@ -448,6 +448,30 @@ impl<'p, 's> Checker<'p, 's> {
             && self.is_reference_within_one_of_the_patterns(file, e, sym)
     }
 
+    /// True if the first identifier in `e` is declared in a pattern that contains `e`.
+    pub(super) fn refers_to_enclosing_pattern(&self, file: FileId, e: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        if e.is_none() {
+            return false;
+        }
+        let symbol = bound.symbol_of_expr(first_identifier(hir, e));
+        if symbol.is_none() {
+            return false;
+        }
+        let Some(&(crate::bind::Decl::Var(declared) | crate::bind::Decl::Param(declared))) =
+            bound.symbol(symbol).decls.first()
+        else {
+            return false;
+        };
+        let (PatParent::Prop(pattern, _) | PatParent::Elem(pattern, _)) =
+            bound.pat_parent[declared.idx()]
+        else {
+            return false;
+        };
+        hir.find_ancestor(hir.node(e), |n| n == hir.node(pattern))
+            .is_some()
+    }
+
     fn is_reference_within_one_of_the_patterns(
         &mut self,
         file: FileId,

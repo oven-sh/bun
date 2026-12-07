@@ -1475,7 +1475,13 @@ impl<'s> Checker<'_, 's> {
             TypeNodeKind::Typeof { args, expr, .. } => {
                 self.check_type_nodes(file, args);
                 self.type_from_node(file, node);
-                self.check_expression(file, expr);
+                // `getTypeFromTypeQueryNode` checks the operand only if it doesn't know the type. A name of the enclosing
+                // pattern is `any` if the type is first requested to find out what the pattern implies for its initializer,
+                // and it can be circular in a later check.
+                let is_any_at_first = self.refers_to_enclosing_pattern(file, expr);
+                if !is_any_at_first {
+                    self.check_expression(file, expr);
+                }
             }
             // `checkTypeLiteral`
             TypeNodeKind::Object(members) => {

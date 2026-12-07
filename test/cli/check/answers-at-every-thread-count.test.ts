@@ -767,6 +767,17 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "c.ts(7,7): error TS7023: 'inner' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
     ],
   },
+  "a `this` parameter in the scope of a computed name that another file prints": {
+    files: {
+      "a.ts": 'import {} from "./b";\nexport class C {\n  [Symbol.iterator](this: {}) { this[k] }\n}\n',
+      "b.ts": 'import { C } from "./a";\nconst c: { [P in keyof C]: C[P] } = 1;\n',
+    },
+    errors: [
+      "a.ts(3,33): error TS7053: Element implicitly has an 'any' type because expression of type 'any' can't be used to index type '{}'.",
+      "a.ts(3,38): error TS2304: Cannot find name 'k'.",
+      "b.ts(2,7): error TS2322: Type 'number' is not assignable to type '{ [Symbol.iterator]: (this: {}) => void; }'.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

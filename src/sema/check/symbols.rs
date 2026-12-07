@@ -2699,6 +2699,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// `query` is `Query::Pat` or `Query::ParameterSymbol` of `pat`.
     #[inline(never)]
     fn resolve_type_of_pat(&mut self, file: FileId, pat: PatId, query: Query) -> TypeId {
+        if matches!(self.bound(file).pat_parent[pat.idx()], PatParent::None)
+            && let Some(func) = self.function_of_this_parameter(file, pat)
+        {
+            return self.type_of_this_parameter(file, func);
+        }
         if self.prepare_query_for_pat(file, pat)
             && let Some((known, _)) = self.p.pat_types.get(&self.task, &(file, pat))
         {
@@ -2783,6 +2788,16 @@ impl<'p, 's> Checker<'p, 's> {
             Err(open) => self.cache_provisionally(query, u64::from(ty.0), open),
         }
         ty
+    }
+
+    /// The function whose `this` parameter has the name `pat`.
+    #[cold]
+    #[inline(never)]
+    fn function_of_this_parameter(&self, file: FileId, pat: PatId) -> Option<FnId> {
+        let hir = self.hir(file);
+        let p = ParamId(hir.params.iter().position(|it| it.pat == pat)? as u32);
+        let func = self.bound(file).param_fn[p.idx()];
+        (hir[func].this_param == p).then_some(func)
     }
 
     /// True if `pat` is in the pattern of a parameter whose `links.resolvedType` is `unknown` while

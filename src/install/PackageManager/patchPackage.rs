@@ -333,7 +333,7 @@ fn read_name_and_version(manager: &PackageManager, folder: &[u8]) -> (Vec<u8>, V
         };
 
     initialize_store();
-    let log = manager.log_mut();
+    let log = manager.log;
     let parsed = match JSON::ParsedJson::parse_package_json(&package_json_source, log) {
         Ok(p) => p,
         Err(err) => {
@@ -448,7 +448,7 @@ pub fn do_patch_commit(
     log_level: LogLevel,
 ) -> Result<Option<PatchCommitResult>, crate::Error> {
     let mut lockfile: Box<Lockfile> = Box::default();
-    let log = manager.log_mut();
+    let log = manager.log;
     let load_result = lockfile.load_from_cwd::<true>(Some(manager), log);
     let linker = load_result.node_linker(&lockfile, manager.options.node_linker);
     match load_result {
@@ -680,8 +680,8 @@ fn patch_applies(
     folder: &[u8],
     patch: &bun_ast::Source,
 ) -> bool {
-    let mut log = bun_ast::Log::init();
-    let patchfile = crate::patch_install::parse_patch_source(patch, &mut log);
+    let log = bun_ast::Log::init();
+    let patchfile = crate::patch_install::parse_patch_source(patch, &log);
     let _ = log.print(Output::error_writer());
     // An install only warns about the sections it skips, because older versions of Bun wrote patch
     // files that have them. A new patch must not have any.
@@ -701,7 +701,7 @@ fn patch_applies(
         .map_err(bun_patch::ApplyError::Sys)
         .and_then(|dir| patchfile.apply(dir.fd));
     if let Err(e) = applied {
-        bun_core::pretty_errorln!("<r><red>error<r>: failed applying patch file: {}", e);
+        bun_core::pretty_errorln!("<r><red>error<r>: failed to apply the patch file: {}", e);
         return false;
     }
     true
@@ -714,7 +714,10 @@ fn diff_against_cache(old_folder: &[u8], new_folder: &[u8]) -> Option<Vec<u8>> {
     let cwd = match sys::getcwd_z(&mut cwdbuf) {
         Ok(fd) => fd,
         Err(e) => {
-            bun_core::pretty_error!("<r><red>error<r>: failed to get cwd path {}<r>\n", e);
+            bun_core::pretty_error!(
+                "<r><red>error<r>: could not get the path of the current directory: {}<r>\n",
+                e
+            );
             return None;
         }
     };
@@ -749,26 +752,32 @@ fn diff_against_cache(old_folder: &[u8], new_folder: &[u8]) -> Option<Vec<u8>> {
     let paths = match (old, new) {
         (Ok(old), Ok(new)) => bun_patch::git_diff_preprocess_paths(&old, &new),
         (Err(e), _) | (_, Err(e)) => {
-            Output::err(e, "failed to make diff", ());
+            Output::err(e, "failed to create the diff", ());
             return None;
         }
     };
     let spawned = bun_patch::spawn_git_diff(&paths[0], &paths[1], cwd, &git);
     let mut spawn_result = match spawned {
         Err(e) => {
-            bun_core::pretty_error!("<r><red>error<r>: failed to make diff {}<r>\n", e.name(),);
+            bun_core::pretty_error!(
+                "<r><red>error<r>: failed to create the diff: {}<r>\n",
+                e.name(),
+            );
             return None;
         }
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            bun_core::pretty_error!("<r><red>error<r>: failed to make diff {}<r>\n", e);
+            bun_core::pretty_error!("<r><red>error<r>: failed to create the diff: {}<r>\n", e);
             return None;
         }
     };
 
     match bun_patch::diff_post_process(&mut spawn_result, &paths[0], &paths[1]) {
         Err(e) => {
-            bun_core::pretty_error!("<r><red>error<r>: failed to make diff {}<r>\n", e.name(),);
+            bun_core::pretty_error!(
+                "<r><red>error<r>: failed to create the diff: {}<r>\n",
+                e.name(),
+            );
             None
         }
         Ok(Ok(stdout)) => Some(stdout),
@@ -780,7 +789,7 @@ fn diff_against_cache(old_folder: &[u8], new_folder: &[u8]) -> Option<Vec<u8>> {
                     .expect("formatting into a Vec is infallible");
             }
             bun_core::pretty_error!(
-                "<r><red>error<r>: failed to make diff {}<r>\n",
+                "<r><red>error<r>: failed to create the diff: {}<r>\n",
                 bun_fmt::escape_control_chars_multiline(&stderr)
             );
             None
@@ -1005,7 +1014,7 @@ pub fn prepare_patch(manager: &mut PackageManager) -> Result<(), crate::Error> {
         &folder,
     ) {
         bun_core::pretty_error!(
-            "<r><red>error<r>: error overwriting folder in node_modules: {}\n<r>",
+            "<r><red>error<r>: could not overwrite the package folder in node_modules: {}\n<r>",
             e.name(),
         );
         Global::crash();
@@ -1056,13 +1065,7 @@ fn has_trusted_scripts(
     }
     // bun.lock does not record a dependency's scripts, so they are read from its package.json.
     let mut scripts = pkg.scripts;
-    let list = scripts.get_list(
-        &mut bun_ast::Log::init(),
-        folder,
-        name,
-        &pkg.resolution,
-        true,
-    );
+    let list = scripts.get_list(&bun_ast::Log::init(), folder, name, &pkg.resolution, true);
     matches!(list, Ok(Some(list)) if list.total > 0)
 }
 
@@ -1086,7 +1089,7 @@ fn download_if_not_cached(manager: &mut PackageManager, pkg: &Package) {
         return;
     }
     if download_pinned_packages(manager, Some(pkg.meta.id), false).is_err() || !is_cached(manager) {
-        let _ = manager.log_mut().print(Output::error_writer());
+        let _ = manager.log.print(Output::error_writer());
         bun_core::pretty_errorln!(
             "<r><red>error<r>: <b>{}<r> not in cache, re-download failed",
             bstr::BStr::new(&name),

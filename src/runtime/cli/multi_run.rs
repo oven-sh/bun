@@ -306,8 +306,12 @@ impl<'a> State<'a> {
         self.remaining_scripts += 1;
         // SAFETY: the process-lifetime DotEnv loader; nothing else reaches it during `start`.
         let env = unsafe { &mut *self.env };
-        if self.handles[index].start(self.shell_bin, env).is_err() {
-            bun_core::pretty_errorln!("<r><red>error<r>: Failed to start process");
+        if let Err(err) = self.handles[index].start(self.shell_bin, env) {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: Failed to start <b>{}<r>: {}",
+                bstr::BStr::new(&self.handles[index].config.label),
+                bstr::BStr::new(err.name()),
+            );
             Global::exit(1);
         }
     }
@@ -855,7 +859,10 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         let root_dir_info = match this_transpiler.resolver.read_dir_info(cwd) {
             Ok(Some(info)) => info,
             Ok(None) | Err(_) => {
-                bun_core::pretty_errorln!("<r><red>error<r>: Failed to read directory");
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r>: Failed to read the directory {}",
+                    bun_core::fmt::quote(cwd)
+                );
                 Global::exit(1);
             }
         };

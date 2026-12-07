@@ -54,20 +54,20 @@ The entry point is a file, or the name of a command-line tool of an installed pa
 
 <ParamField path="--aot-allow-code-from-disk" type="boolean">
   Let <code>import()</code>, <code>require()</code> and <code>new Worker()</code> load code that isn't in the executable
-  from disk at run time. Makes it larger and slower
+  from disk at runtime. Makes it larger and slower
 </ParamField>
 
 <ParamField path="--aot-order" type="string">
-  Lay the executable out by the order file that runs of it wrote (<code>--aot-record-order</code>), so that it starts
-  faster from a cold disk. Takes a list of files, most important first
+  Lay out the executable by a profile that <code>--aot-record-order</code> recorded, so it starts faster from a cold
+  disk. Takes a list of files, most important first
 </ParamField>
 
 <ParamField path="--aot-record-order" type="boolean">
-  Build an executable that writes an order file when it runs with <code>BUN_AOT_ORDER_OUT</code>
+  Build an executable that records a profile to the path in <code>BUN_AOT_ORDER_OUT</code>
 </ParamField>
 
 <ParamField path="--aot-harden" type="string">
-  Make a bug in the compiler harder to turn into a memory bug. Takes a list of <code>proof-checks</code> and{" "}
+  Add runtime checks that guard against compiler bugs. Takes a list of <code>proof-checks</code> and{" "}
   <code>ignore-told-ranges</code>. The executable runs slower
 </ParamField>
 
@@ -97,7 +97,7 @@ The entry point is a file, or the name of a command-line tool of an installed pa
 
 ### Libraries
 
-To build [a package to publish](/compiler/libraries#publish-a-package-with-its-types), run [`bun build --library`](/bundler#cli-usage). `bun compile --library` is an error, also if `package.json` has a `"compile"` script. To pass the flag to that script, use `bun run compile --library`, or `bun --filter <pattern> compile --library` in a workspace.
+To build [a package to publish](/compiler/libraries#publish-a-package-with-its-types), run [`bun build --library`](/bundler#cli-usage). `bun compile --library` is always an error. To pass the flag to a `"compile"` script, use `bun run compile --library`, or `bun --filter <pattern> compile --library` in a workspace.
 
 ### Scripts
 

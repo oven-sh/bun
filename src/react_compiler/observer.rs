@@ -7,7 +7,9 @@ use crate::diagnostics::CompilerError;
 use crate::program::{Host, JsxImportKind};
 use bun_ast::expr::Data as ExprData;
 use bun_ast::stmt::Data as StmtData;
-use bun_ast::{E, Expr, G, ImportKind, ImportRecord, Loc, Ref, Scope, Stmt, Symbol, flags};
+use bun_ast::{
+    E, Expr, G, ImportKind, ImportRecord, Loc, Ref, Stmt, Symbol, flags, scope::Members,
+};
 use rustc_hash::FxHashMap;
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -215,11 +217,14 @@ impl RecordingHost<'_> {
 }
 
 impl Host for RecordingHost<'_> {
-    fn symbols(&self) -> &[Symbol] {
+    fn symbols(&self) -> &[Symbol<'_>] {
         self.host.symbols()
     }
-    fn module_scope(&self) -> &Scope {
-        self.host.module_scope()
+    fn module_members(&self) -> &Members<'_> {
+        self.host.module_members()
+    }
+    fn module_generated(&self) -> &[Ref] {
+        self.host.module_generated()
     }
     fn import_records(&self) -> &[ImportRecord<'_>] {
         self.host.import_records()
@@ -248,8 +253,8 @@ impl Host for RecordingHost<'_> {
     fn ref_name(&self, ref_: Ref) -> &[u8] {
         self.host.ref_name(ref_)
     }
-    fn scope_for_loc(&self, loc: Loc) -> Option<&Scope> {
-        self.host.scope_for_loc(loc)
+    fn members_for_loc(&self, loc: Loc) -> Option<&Members<'_>> {
+        self.host.members_for_loc(loc)
     }
     fn jsx_import(&mut self, kind: JsxImportKind) -> Ref {
         let reference = self.host.jsx_import(kind);

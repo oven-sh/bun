@@ -1,9 +1,11 @@
 use crate::cases::{CASES, Part};
-use crate::decompress::to_slice;
+use crate::decompress::{self, to_slice};
 use crate::support::{Random, adler32, bytes_allocated_by, copy, crc32, with_failing};
 use bun_zlib::deflate::Container as Format;
 use bun_zlib::inflate::Container;
-use bun_zlib::one_shot::{Compressor, Error, Level, Output, compress_bound, compress_to_vec};
+use bun_zlib::one_shot::{
+    Compressor, Error, Level, Output, compress_bound, compress_to_vec, stored_bound,
+};
 
 const FORMATS: [Format; 3] = [Format::Raw, Format::Zlib, Format::Gzip];
 
@@ -164,6 +166,40 @@ fn formats_wrap_the_same_stream() {
         assert!(gzip[10..] == [&raw[..], &crc, &len].concat());
         assert!(to_slice(Container::Gzip, &gzip, data.len()).unwrap().1 == data);
     }
+}
+
+#[test]
+fn parts_add_up_to_one_stream() {
+    let mixed = Part::Mixed(20000, 60, 8, [3, 30], [1, 300]);
+    let data = generate(1, &[mixed, Part::Even(20000, 256, 0), mixed]);
+    for effort in 0..=Level::MAX {
+        for len in [7, 15000, data.len()] {
+            let data = &data[..data.len().min(10 * len)];
+            let (mut compressor, mut stream) = (Compressor::default(), Vec::new());
+            for part in data.chunks(len).chain([&[][..]]) {
+                let limit = compress_bound(part.len(), Format::Raw) + 5;
+                let (start, vec) = (stream.len(), &mut stream);
+                let written =
+                    compressor.compress_part(part, level(effort), Output::Vec { vec, limit });
+                assert_eq!(written, Ok(stream.len() - start));
+                assert!(stream[start..].ends_with(&[0, 0, 0xFF, 0xFF]));
+            }
+            let unfinished = to_slice(Container::Raw, &stream, data.len());
+            assert_eq!(unfinished, Err(decompress::Error::BadData));
+            stream.extend([3, 0]);
+            inflates_to(&stream, data);
+        }
+    }
+}
+
+#[test]
+fn stored_part_fits_its_bound() {
+    for (len, blocks) in [(0, 2), (1, 2), (65535, 2), (65536, 3), (131071, 4)] {
+        let output = Output::Slice(&mut vec![0; stored_bound(len)]);
+        let written = Compressor::default().compress_part(&vec![0; len], Level::STORE, output);
+        assert_eq!(written, Ok(len + 5 * blocks));
+    }
+    assert_eq!(stored_bound(usize::MAX), usize::MAX);
 }
 
 #[test]

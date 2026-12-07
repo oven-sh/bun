@@ -2,7 +2,7 @@
 
 `src/` is a Cargo workspace (rooted at the repo's top-level `Cargo.toml`, ~200
 member crates). Each crate is one rustc invocation producing an rlib,
-planned by cargo and run by ninja (`scripts/build/rust.ts`, `scripts/build/rust/`). Key crates:
+planned by cargo and run by the build (`scripts/build/rust.ts`, `scripts/build/rust/`). Key crates:
 
 - `bun_core` (`src/bun_core/`) — strings, formatting, logging, env vars, allocator/heap helpers, the foundation everything else uses
 - `bun_sys` (`src/sys/`) — cross-platform syscall wrappers (`File`, `Fd`, `Dir`, `Error`)
@@ -196,7 +196,7 @@ source lint bans the `core::arch` intrinsics. A new kernel goes in
 or in a module of that crate if it brings types or code of its own (`webp.rs`, `checksums.rs`).
 The one exception is the assembly of the Brotli and zstd decoders in that crate: serial loops for
 which the compiler runs out of registers, each behind a CPU check, with a portable fallback. After a
-change to a compression kernel, run its proofs (`scripts/prove-kernels/README.md`).
+change to a compression kernel, run `scripts/prove-kernels/update.py`. A source lint fails until then.
 
 ```rust
 use bun_core::strings;

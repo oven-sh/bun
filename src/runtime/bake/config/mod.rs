@@ -43,7 +43,7 @@ impl UserOptions {
                         Err(e) => {
                             return Err(global.throw_error(
                                 e.to_zig_err(),
-                                "while querying current working directory",
+                                "Failed to get the current working directory",
                             ));
                         }
                     };
@@ -100,8 +100,10 @@ impl UserOptions {
             match bun_sys::getcwd_alloc() {
                 Ok(z) => z,
                 Err(e) => {
-                    return Err(global
-                        .throw_error(e.to_zig_err(), "while querying current working directory"));
+                    return Err(global.throw_error(
+                        e.to_zig_err(),
+                        "Failed to get the current working directory",
+                    ));
                 }
             }
         };

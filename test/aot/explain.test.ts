@@ -481,7 +481,7 @@ console.log(total);
     why: "property-read",
     line: 2,
     uses: [4],
-    level: "warn",
+    level: "note",
     fix: [["value + word.length", "Number(value) + word.length"]],
   },
   "dates are compared": {
@@ -494,7 +494,7 @@ console.log(total);
     section: "lost-track",
     line: 4,
     uses: [],
-    level: "warn",
+    level: "note",
     fix: [["new Date(word) < started", "Number(new Date(word)) < Number(started)"]],
   },
   "a property by the name of value is added up": {
@@ -505,7 +505,7 @@ console.log(total);
     why: "property-read",
     line: 3,
     uses: [3],
-    level: "warn",
+    level: "note",
     fix: [["(Bun.file(word) as any).value", "Number((Bun.file(word) as any).value)"]],
   },
   "the items of a spread list are added up": {
@@ -516,7 +516,7 @@ console.log(total);
     why: "property-read",
     line: 2,
     uses: [2],
-    level: "warn",
+    level: "note",
     fix: [["[...process.argv]", "[...process.argv].map(String)"]],
   },
   "a function is called by a computed name": {
@@ -529,7 +529,7 @@ console.log(total);
     section: "computed-name",
     line: 4,
     uses: [4],
-    level: "warn",
+    level: "note",
     fix: [
       [
         "steps: Record<string, (n: number) => number> = { add: n => n + 1, double: n => n * 2 }",
@@ -547,7 +547,7 @@ console.log(total);
     why: "builtin-result",
     line: 1,
     uses: [3],
-    level: "warn",
+    level: "note",
     fix: [["JSON.parse(String(process.argv))", "[...JSON.parse(String(process.argv))].map(Number)"]],
   },
   "what pop() returns is checked": {
@@ -593,7 +593,7 @@ console.log(counts);
     why: "computed-name",
     line: 2,
     uses: [],
-    level: "warn",
+    level: "note",
     fix: [
       ["counts: Record<string, number> = {}", "counts = new Map<string, number>()"],
       ["counts[word] = (counts[word] ?? 0) + 1", "counts.set(word, (counts.get(word) ?? 0) + 1)"],
@@ -616,7 +616,7 @@ console.log(total);
     why: "outside-caller",
     line: 5,
     uses: [11],
-    level: "warn",
+    level: "note",
     fix: [["nodes.push(held)", "nodes.push(new Leaf(Number(held.size)))"]],
   },
   "a property of the runtime is read in a loop": {
@@ -632,6 +632,38 @@ console.log(total);
       ["let total = 0;", "const step = Number(process.env.STEP);\nlet total = 0;"],
       ["total += Number(process.env.STEP)", "total += step"],
     ],
+  },
+  "a loop reads the same parsed object": {
+    source: `const config = JSON.parse(String(process.argv));
+let total = 0;
+for (let i = 0; i < 1000; i++) total += config.step;
+console.log(total);
+`,
+    why: "builtin-result",
+    line: 1,
+    uses: [3],
+    level: "note",
+    fix: [["JSON.parse(String(process.argv))", "{ step: Number(JSON.parse(String(process.argv)).step) }"]],
+  },
+  "a parsed list is filled again for each pass": {
+    source: `const rows: any[] = [];
+function load() {
+  rows.length = 0;
+  for (const row of JSON.parse(String(process.argv))) rows.push(row);
+}
+const state = { rows };
+let total = 0;
+for (let round = 0; round < 100; round++) {
+  load();
+  for (const row of state.rows) total += row.size;
+}
+console.log(total);
+`,
+    why: "builtin-result",
+    line: 4,
+    uses: [4, 10],
+    level: "note",
+    fix: [["rows.push(row)", "rows.push({ size: Number(row.size) })"]],
   },
   "a parsed list is read many times": {
     source: `const rows = JSON.parse(process.argv[2] ?? "[]");
@@ -799,7 +831,7 @@ console.log(counts);
     why: "computed-name",
     line: 3,
     uses: [3],
-    level: "warn",
+    level: "note",
     fix: [
       ["counts: Record<string, number> = {}", "counts = new Map<string, number>()"],
       ["counts[word] = 1", "counts.set(word, 1)"],
@@ -1390,8 +1422,8 @@ for (let round = 0; round < 100; round++) {
   for (const row of rows) total += Number(row.price);
   for (const row of rows) total += Number(row.size);
 }
-const counts: Record<string, number> = {};
-for (const word of [...process.argv].map(String)) counts[word] = total;
+const more = JSON.parse(String(process.argv));
+for (let round = 0; round < 100; round++) for (const row of more) total += Number(row.size);
 const settings = JSON.parse(String(process.argv));
 setInterval({ "\\x1b[2J\\n"() { total += settings.a * settings.a; } }["\\x1b[2J\\n"], 1000);
 console.log(new RegExp(process.argv[2]!));
@@ -1879,6 +1911,50 @@ for (const { message } of result.logs) console.log(message);
       expect(stdout.match(/Only the author of '[^']*'/g)).toEqual(["Only the author of '@shop/Prices'"]);
     }));
 
+  test("a file of a package is one of the package, however it is imported", () =>
+    slot(async () => {
+      const files = {
+        "node_modules/prices/package.json": JSON.stringify({ name: "prices", type: "module" }),
+        "node_modules/prices/main.ts": `import "./index.ts";\n`,
+        "node_modules/prices/index.ts": workspace["packages/prices/index.ts"]!,
+        "main.ts": `import "./node_modules/prices/index.ts";\n`,
+        "prices@1.0.0@@@1/index.ts": workspace["packages/prices/index.ts"]!,
+        "other.ts": `import "./prices@1.0.0@@@1/index.ts";\n`,
+      };
+      const isInPackage = async (...entries: string[]) => {
+        const { causes } = await run(files, "check", "--aot", "--no-pretty", ...textAndJSON, ...entries);
+        return causes.filter(cause => !needsNoFix(cause)).map(cause => cause.inDependency);
+      };
+      expect(await isInPackage("main.ts")).toEqual([true]);
+      expect(await isInPackage("node_modules/prices/main.ts")).toEqual([false]);
+      expect(await isInPackage("main.ts", "node_modules/prices/main.ts")).toEqual([false]);
+      expect(await isInPackage("other.ts")).toEqual([false]);
+    }));
+
+  test("code in a text that is evaluated is shown at the call", () =>
+    slot(async () => {
+      const { lines, causes } = await explain({
+        "main.ts": `const sum = new Function(
+  "text",
+  "const rows = JSON.parse(text); let total = 0;" +
+    "for (let round = 0; round < 100; round++) for (const row of rows) total += row.price; return total;",
+);
+console.log(sum(process.argv[2]));
+`,
+      });
+      const withFix = causes.filter(cause => !needsNoFix(cause));
+      expect(withFix.map(cause => [placeOf(cause), ...cause.uses])).toEqual([["main.ts:1:17"]]);
+      expect(lines.filter(line => line.includes("at main.ts:1:17"))).toHaveLength(1);
+    }));
+
+  test("so is a warning of the compiler about such code", () =>
+    slot(async () => {
+      const { stdout } = await check({
+        "main.ts": `const make = new Function("text", "return new RegExp(text)");\nconsole.log(make(process.argv[2]));\n`,
+      });
+      expect(stdout).toContain("main.ts(1,18): warning");
+    }));
+
   test.skipIf(isWindows)("a named pipe in place of the package.json of such a package is not read", () =>
     slot(async () => {
       using dir = tempDirWithBunTypes("aot-explain-pipe", {
@@ -1891,6 +1967,28 @@ for (const { message } of result.logs) console.log(message);
       expect(causes.map(cause => cause.fix.split(" can change this")[0])).toEqual(["Only the author of '@G@1a2b3c'"]);
     }),
   );
+
+  test("an arrow function takes the place of bind()", () =>
+    slot(async () => {
+      const program = (add: string) => ({
+        "main.ts": `class Counter {
+  count = 0;
+  add(by: number) {
+    return (this.count += by);
+  }
+}
+const counter = new Counter();
+const api = { add: ${add}, size: 3 };
+let total = 0;
+for (let i = 0; i < 1000; i++) if (api.add(i)) total += api.size;
+console.log(total);
+`,
+      });
+      const withFix = async (add: string) => (await explain(program(add))).causes.filter(it => !needsNoFix(it));
+      const atBind = (await withFix("counter.add.bind(counter)")).filter(it => it.line === 8);
+      expect(atBind.map(it => `${it.level} ${sectionOf(it)}`)).toEqual(["note bound-function"]);
+      expect(await withFix("(by: number) => counter.add(by)")).toEqual([]);
+    }));
 
   test("names and paths don't control the terminal", () =>
     slot(async () => {

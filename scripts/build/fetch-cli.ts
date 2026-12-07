@@ -1,22 +1,22 @@
 /**
- * Fetch CLI — the single entry point ninja invokes for all downloads.
+ * Fetch CLI — the single entry point the build invokes for all downloads.
  *
- * Ninja rules reference this file via `cfg.bun <this-file> <kind> <args...>`.
- * This is BUILD-time code (runs under ninja), not CONFIGURE-time. The
- * configure-time modules (source.ts, deps/*.ts) emit ninja rules that call
+ * Rules reference this file via `cfg.bun <this-file> <kind> <args...>`.
+ * This is BUILD-time code, not CONFIGURE-time. The
+ * configure-time modules (source.ts, deps/*.ts) emit edges that call
  * into here but don't execute any of it themselves.
  *
  * ## Adding a new fetch kind
  *
  * 1. Write the implementation below (or in download.ts if shared).
  * 2. Add a `case` in main() that parses argv and calls it.
- * 3. Reference `fetchCliPath` in the ninja rule command.
+ * 3. Reference `fetchCliPath` in the rule command.
  *
  * ## Args format
  *
  *   argv: [bun, fetch-cli.ts, <kind>, ...kind-specific-positional-args]
  *
- * Positional, not flags — these commands are only invoked by ninja with
+ * Positional, not flags — these commands are only invoked by the build with
  * args we control, never by humans. Named flags would be YAGNI.
  */
 
@@ -24,16 +24,17 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { downloadWithRetry, extractTarGz, fetchPrebuilt, pinnedSha256 } from "./download.ts";
 import { BuildError, assert } from "./error.ts";
 import { writeIfChanged } from "./fs.ts";
+import { unquote } from "./shell.ts";
 import { formatElapsed } from "./tty.ts";
 
 /**
- * Absolute path to this file. Ninja rules use this in their command strings.
+ * Absolute path to this file. Rules use this in their command strings.
  *
- * This is a stable way for library modules to build the ninja command
+ * This is a stable way for library modules to build the command
  * without knowing where fetch-cli.ts lives — import this constant and
  * use it in `command: "${cfg.bun} ${fetchCliPath} <kind> ..."`.
  */
@@ -136,8 +137,8 @@ Kinds:
   prebuilt        <name> <url> <dest> <identity> <sha256sums> [...rm_paths]
   check-undefined <name> <nm> <rspfile> <stamp> <symbol,...>
 
-This is invoked by ninja build rules. You shouldn't need to call it
-directly — run ninja targets instead.
+This is invoked by build rules. You shouldn't need to call it
+directly — build a --target instead.
 `;
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -159,7 +160,7 @@ const NM_ARGV_BUDGET = 16_000;
 function checkUndefined(name: string, nm: string, rspfile: string, stamp: string, symbols: string[]): void {
   const objects = readFileSync(rspfile, "utf8")
     .split("\n")
-    .map(line => line.trim())
+    .map(line => unquote(line.trim()))
     .filter(line => line.length > 0);
   assert(objects.length > 0, `check-undefined ${name}: ${rspfile} lists no objects`);
 
@@ -202,7 +203,7 @@ function checkUndefined(name: string, nm: string, rspfile: string, stamp: string
       hint: `The symbols are declared by forbidUndefined in scripts/build/deps/${name}.ts; the comment there says what the references have to go through instead.`,
     });
   }
-  // dep_check_undefined is restat=1: an existing stamp keeps its mtime.
+  // An existing stamp keeps its mtime.
   writeIfChanged(stamp, "");
 }
 
@@ -240,7 +241,7 @@ function checkDefined(name: string, lib: string, stamp: string, symbols: string[
       },
     );
   }
-  // dep_check_defined is restat=1: an existing stamp keeps its mtime.
+  // An existing stamp keeps its mtime.
   writeIfChanged(stamp, "");
 }
 
@@ -251,8 +252,8 @@ function checkDefined(name: string, lib: string, stamp: string, symbols: string[
 /**
  * Fetch a github archive, extract, apply patches, write .ref stamp.
  *
- * Idempotent: if .ref exists and matches the computed identity, does nothing.
- * The ninja rule has restat=1, so a no-op fetch won't trigger downstream.
+ * Idempotent: if .ref exists and matches the computed identity, does
+ * nothing, so a no-op fetch won't trigger downstream.
  *
  * Tarballs are cached in `cache/` keyed by URL sha256 — downloads are skipped
  * if the tarball already exists. Useful when re-extraction is needed after
@@ -288,9 +289,7 @@ async function fetchDep(
   if (existsSync(refPath)) {
     const existing = readFileSync(refPath, "utf8").trim();
     if (existing === identity) {
-      // No-op. Don't touch .ref — restat will see unchanged mtime.
-      // Printed so the ninja [N/M] line has closure instead of silence.
-      console.log(`up to date`);
+      // No-op. Don't touch .ref.
       return;
     }
     // Identity mismatch. Blow it away.
@@ -308,7 +307,7 @@ async function fetchDep(
   await mkdir(cache, { recursive: true });
 
   if (!existsSync(tarballPath)) {
-    await downloadWithRetry(url, tarballPath, name);
+    await downloadWithRetry(url, tarballPath);
   }
 
   // ─── Extract ───
@@ -320,11 +319,7 @@ async function fetchDep(
   await extractTarGz(tarballPath, dest);
 
   // ─── Apply patches ───
-  for (let i = 0; i < patches.length; i++) {
-    const p = patches[i]!;
-    console.log(`applying ${basename(p)}`);
-    applyPatch(dest, p, patchContents[i]!);
-  }
+  patches.forEach((patch, i) => applyPatch(dest, patch, patchContents[i]!));
 
   // ─── Write stamp ───
   // Written LAST — if anything above failed, no stamp means next build retries.

@@ -141,7 +141,7 @@ enum Failure {
     Exited(u8),
     #[error("Process killed by signal {0}")]
     Signaled(u8),
-    #[error("Process error: {}", BStr::new(.0.name()))]
+    #[error("Failed to wait for the process: {}", BStr::new(.0.name()))]
     Wait(sys::Error),
     #[cfg(windows)]
     #[error("{}", BStr::new(.0))]

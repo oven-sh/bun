@@ -94,6 +94,7 @@ impl AbortSignal {
             return Some(AbortReason::Common(match reason {
                 1 => CommonAbortReason::Timeout,
                 2 => CommonAbortReason::UserAbort,
+                4 => CommonAbortReason::RequestBodyTooLarge,
                 _ => CommonAbortReason::ConnectionClosed,
             }));
         }
@@ -326,11 +327,6 @@ impl Timeout {
     }
 }
 
-/// # Safety
-/// `this` must be a live boxed `Timeout` returned from `AbortSignal__Timeout__create`.
-/// Must be called on the owning JS thread: the VM is resolved via the thread-local.
+/// Called on the owning JS thread: `Drop` reads the VM from the thread-local.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn AbortSignal__Timeout__deinit(this: *mut Timeout) {
-    // SAFETY: `this` is the pointer returned from AbortSignal__Timeout__create.
-    unsafe { bun_core::heap::destroy(this) }
-}
+extern "C" fn AbortSignal__Timeout__deinit(_: bun_ptr::AliasableBox<Timeout>) {}

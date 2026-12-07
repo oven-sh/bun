@@ -31,7 +31,11 @@ const serverEndpoint = await listen(mustCall(async (serverSession) => {
 
   // The session's closed rejects with the error from destroy().
   await rejects(serverSession.closed, testError);
-}), { transportParams: { maxIdleTimeout: 1 } });
+}), {
+  transportParams: { maxIdleTimeout: 1 },
+  // Bun: a late ACK or a probe of the client would be answered with a reset.
+  endpoint: { disableStatelessReset: true },
+});
 
 const clientSession = await connect(serverEndpoint.address, {
   transportParams: { maxIdleTimeout: 1 },

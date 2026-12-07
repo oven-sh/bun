@@ -240,10 +240,31 @@ test.each([
 test.each([
   // mov ecx, [rip + 0x37e8ea8c]; add [rax], al; add al, al; call stub
   ["a call is a place, and an `e8` in the operand of a `mov` is none", "8b0d8ceae837000000c0e831000000", "8006", 11],
+  // cmp dword [rbp - 1], 5; cmp [rax], al; add [rax], al; lea rax, [rip + stub]
+  ["an operand is a place, and an `ff 05` at the end of a `cmp` is none", "837dff0538000000488d0531000000", "8006", 11],
+  // mov al, 15; test [rcx], bh; add [rax], al; add al, al; je stub
+  [
+    "a conditional jump is a place, and an `0f 84` across two instructions is none",
+    "b00f8439000000c00f8432000000",
+    "8006",
+    10,
+  ],
   // ret; one zero; jmp stub
   ["a jump that begins the second function is a place", "c300e939000000", "800602", 3],
   // the last byte of an instruction; call stub
   ["a call in a function that begins ahead of the section is a place", "00e83a000000", "f005", 2],
+  // ret; one zero; mov rax, [rip + stub]
+  ["an operand behind `ret` and a zero that pads is a place", "c300488b0537000000", "8006", 5],
+  // The same ahead of a call.
+  ["a call behind `rep ret` and a zero is a place", "f3c300e838000000", "8006", 4],
+  ["a call behind `int3` and a zero is a place", "cc00e839000000", "8006", 3],
+  ["a call behind `hlt` and a zero is a place", "f400e839000000", "8006", 3],
+  ["a call behind `ud2` and a zero is a place", "0f0b00e838000000", "8006", 4],
+  ["a call behind `jmp rel8` and a zero is a place", "ebfe00e838000000", "8006", 4],
+  ["a call behind `jmp rel32` and a zero is a place", "e9fbffffff00e835000000", "8006", 7],
+  ["a call behind `jmp r11` and a zero is a place", "41ffe300e837000000", "8006", 5],
+  // vprotd xmm0, xmm1, 7; call [rip + stub]
+  ["a call behind an XOP instruction is a place", "8fe878c2c107ff1534000000", "8006", 8],
 ])("in a Mach-O file for x64 %s", (_, code, distances, place) => {
   const { file, base, text, functionStarts } = machOWithOneStub(false);
   file.writeUInt32LE(0x01000007, 4);

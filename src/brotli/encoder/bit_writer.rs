@@ -1,4 +1,4 @@
-use super::matching::{load32, put_bytes};
+use super::matching::put_bytes;
 use crate::memory::{self, Result};
 
 const WORD: usize = size_of::<u64>();
@@ -189,19 +189,11 @@ impl BitWriter {
         let start = self.complete_count();
         let (fit, rest) = bytes.split_at(bytes.len().min(self.buffer.len() - start));
         self.buffer[start..][..fit.len()].copy_from_slice(fit);
-        self.buffer.extend_from_slice(rest);
+        memory::extend(&mut self.buffer, rest);
         self.position += 8 * bytes.len() as u32;
         if let Some(incomplete) = self.buffer.get_mut(start + bytes.len()) {
             *incomplete = 0;
         }
-    }
-
-    /// Replaces up to 25 bits, more than four bytes before the position.
-    pub(super) fn overwrite(&mut self, position: usize, count: u32, value: u32) {
-        let shift = position % 8;
-        let old = load32(&self.buffer, position / 8);
-        let new = (old & !(((1 << count) - 1) << shift)) | (value << shift);
-        put_bytes(&mut self.buffer, position / 8, new.to_le_bytes());
     }
 }
 

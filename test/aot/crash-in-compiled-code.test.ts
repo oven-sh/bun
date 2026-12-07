@@ -264,7 +264,7 @@ describe.skipIf(!isLinux || process.arch !== "x64" || isASAN)("a planted fault",
 });
 
 // Its program crashes by bun:internal-for-testing, which a locked environment opens to no compiled code.
-describe.skipIf(isWindows || isASAN || !without("a locked environment"))(
+describe.skipIf(isWindows || isASAN || !without("locked environment"))(
   "a crash in what a compiled function calls",
   () => {
     const program = `import { read } from "bun:ffi";
@@ -539,7 +539,7 @@ console.log(below());
 );
 
 // A hardened build runs no compiled code but an executable's own, so it has no such test run.
-test.skipIf(!isLinux || isASAN || !without("a hardened build"))(
+test.skipIf(!isLinux || isASAN || !without("hardened build"))(
   "in a test run: the frames of the test file and of what it imports, in their order",
   async () => {
     using dir = tempDir("aot-crash-in-a-test-run", filesOfTestRun);

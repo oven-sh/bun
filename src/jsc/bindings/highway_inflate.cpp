@@ -108,6 +108,7 @@ static bool InflateIsSupported() { return !HWY_ARCH_X86_64 || HWY_TARGET == HWY_
 
 #if HWY_ARCH_X86_64 && HWY_TARGET != HWY_AVX2
 
+static bool InflatePrecode(uint64_t, uint8_t*) { return false; }
 static uint32_t InflateBuild(const InflateLitlens*, const InflateDistances*, uint32_t, uint32_t, uint32_t*, uint32_t*) { return 0; }
 static void InflateLookUp(const uint32_t*, uint32_t, InflateLanes*, uint32_t*, size_t) {}
 static uint8_t* InflateGuess(const uint32_t*, uint32_t, const InflateUsual*, const uint8_t*, size_t*, uint8_t*, size_t*) { return nullptr; }
@@ -142,8 +143,51 @@ static HWY_INLINE void Pin(V& v)
 #if HWY_ARCH_X86_64
     asm volatile("" : "+x"(v.raw));
 #else
-    (void)v;
+    asm volatile("" : "+w"(v.raw));
 #endif
+}
+
+static bool InflatePrecode(uint64_t lens, uint8_t* columns)
+{
+    constexpr size_t kEntries = 128, kVectors = kEntries / hn::MaxLanes(D8());
+    static constexpr uint8_t kShifts[] = { 9, 51, 45, 39, 33, 27, 21, 15, 12, 18, 24, 30, 36, 42, 48, 54, 0, 3, 6 };
+    // How many entries a codeword has, in the byte for its length.
+    static constexpr uint64_t kRanges[] = { 0, 64ull << 8, 32ull << 16, 16ull << 24, 8ull << 32, 4ull << 40, 2ull << 48, 1ull << 56 };
+    // The same in those for longer ones, and in the lowest, whose sum may spill into the next.
+    static constexpr uint64_t kInFront[] = { 0, 0x4040404040400040, 0x2020202020000020, 0x1010101000000010, 0x0808080000000008, 0x0404000000000004, 0x0200000000000002, 1 };
+    uint64_t starts = 0;
+    HWY_UNROLL(19)
+    for (const uint8_t shift : kShifts)
+        starts += kInFront[(lens >> shift) % 8];
+    if (static_cast<uint16_t>(starts) != kEntries)
+        return false;
+    const D8 d;
+    const hn::RebindToSigned<D8> di;
+    // The greatest of those that do not start behind the index.
+    hn::Vec<D8> found[kVectors];
+    hn::Vec<decltype(di)> indices[kVectors];
+    for (size_t i = 0; i < kVectors; i++)
+        found[i] = hn::Zero(d), indices[i] = hn::BitCast(di, hn::ShiftRight<1>(hn::ReverseBits(hn::Iota(d, i * hn::MaxLanes(d)))));
+    HWY_UNROLL(1)
+    for (size_t symbol = 0; symbol < sizeof(kShifts); symbol++) {
+        const size_t len = (lens >> kShifts[symbol]) % 8;
+        const auto start = hn::Set(di, static_cast<int8_t>(starts >> 8 * len));
+        const auto key = hn::Set(d, static_cast<uint8_t>(len << 5 | symbol));
+        starts += kRanges[len];
+        HWY_UNROLL(8)
+        for (size_t i = 0; i < kVectors; i++)
+            found[i] = hn::Max(found[i], hn::IfThenZeroElse(hn::RebindMask(d, hn::Gt(start, indices[i])), key));
+    }
+    HWY_UNROLL(8)
+    for (size_t i = 0; i < kVectors; i++, columns += hn::MaxLanes(d)) {
+        const auto len = hn::ShiftRight<5>(found[i]), symbol = hn::And(found[i], hn::Set(d, 31)), repeat = hn::SaturatedSub(symbol, hn::Set(d, 15));
+        const auto by_repeat = [&](uint32_t bytes) HWY_ATTR { return hn::TableLookupBytes(hn::BitCast(d, hn::Set(D32(), bytes)), repeat); };
+        hn::StoreU(hn::Add(len, by_repeat(0x07030200)), d, columns);
+        hn::StoreU(len, d, columns + kEntries);
+        hn::StoreU(by_repeat(0x0B030301), d, columns + 2 * kEntries);
+        hn::StoreU(hn::And(symbol, by_repeat(0xFFFF)), d, columns + 3 * kEntries);
+    }
+    return true;
 }
 
 static HWY_INLINE void Repeat(uint32_t* to, size_t len, uint32_t entry)
@@ -573,8 +617,10 @@ static uint8_t* InflateGuess(const uint32_t* entries, uint32_t root_bits, const 
     // Indices start at the least number.
     const hn::RebindToSigned<D8> di;
     const auto last = hn::Set(di, usual->last ^ 0x80);
+#if HWY_ARCH_X86_64
     const auto reversed = hn::Dup128VecFromValues(d, 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15);
     const auto low = hn::And(reversed, mask), high = hn::And(hn::ShiftLeft<4>(reversed), mask);
+#endif
     size_t from = *bit, count = 0;
     uint32_t entry = 0;
     hn::Vec<D8> indices[32 / hn::MaxLanes(d)], next[32 / hn::MaxLanes(d)];
@@ -586,11 +632,13 @@ static uint8_t* InflateGuess(const uint32_t* entries, uint32_t root_bits, const 
             auto literals = hn::Zero(d), left = hn::Xor(indices[i / hn::Lanes(d)], hn::Set(d, 0x80));
             HWY_UNROLL(1)
             for (size_t part = 0; part <= usual->last; part += 64) {
-                for (size_t j = part; j < part + 64; j += 16, left = hn::Sub(left, hn::Set(d, 16))) {
-                    // NEON has zeros for all that is out of range.
-                    const auto in_range = HWY_ARCH_X86_64 ? hn::SaturatedAdd(left, hn::Set(d, 0x70)) : left;
-                    literals = hn::Or(literals, hn::TableLookupBytesOr0(hn::LoadDup128(d, usual->literals + j), in_range));
-                }
+#if HWY_ARCH_X86_64
+                for (size_t j = part; j < part + 64; j += 16, left = hn::Sub(left, hn::Set(d, 16)))
+                    literals = hn::Or(literals, hn::TableLookupBytesOr0(hn::LoadDup128(d, usual->literals + j), hn::SaturatedAdd(left, hn::Set(d, 0x70))));
+#else
+                literals.raw = vqtbx4q_u8(literals.raw, vld1q_u8_x4(usual->literals + part), left.raw);
+                left = hn::Sub(left, hn::Set(d, 64));
+#endif
             }
             hn::StoreU(literals, d, to + i);
         }
@@ -605,17 +653,22 @@ static uint8_t* InflateGuess(const uint32_t* entries, uint32_t root_bits, const 
             auto words = hn::ResizeBitCast(d, hn::LoadU(d128, at));
             if constexpr (kWords == 8)
                 words = hn::InsertBlock<1>(words, hn::LoadU(d128, at + 2 * len));
-            return hn::BitCast(DI16(), hn::ShiftRight<8>(hn::Mul(hn::TableLookupBytes(hn::BitCast(du, words), bytes), factors)));
+            return hn::Mul(hn::TableLookupBytes(hn::BitCast(du, words), bytes), factors);
         };
-        uint64_t others = 1ull << 32;
-        for (size_t i = 0; i < 32; i += hn::Lanes(d)) {
-            const uint8_t* at = input + from / 8 + i / 8 * len;
-            const auto codes = hn::ReorderDemote2To(d, eight(at), eight(at + len));
-            const auto index = hn::Sub(hn::Or(hn::TableLookupBytes(high, hn::And(codes, hn::Set(d, 15))), hn::TableLookupBytes(low, hn::ShiftRight<4>(codes))), first);
-            others |= hn::BitsFromMask(di, hn::Gt(hn::BitCast(di, index), last)) << i;
-            next[i / hn::Lanes(d)] = index;
+#if HWY_ARCH_X86_64
+        const auto upper = [&](const uint8_t* at) HWY_ATTR { return hn::BitCast(DI16(), hn::ShiftRight<8>(eight(at))); };
+        const auto codes = hn::ReorderDemote2To(d, upper(input + from / 8), upper(input + from / 8 + len));
+        next[0] = hn::Sub(hn::Or(hn::TableLookupBytes(high, hn::And(codes, hn::Set(d, 15))), hn::TableLookupBytes(low, hn::ShiftRight<4>(codes))), first);
+        const size_t next_count = __builtin_ctzll(hn::BitsFromMask(di, hn::Gt(hn::BitCast(di, next[0]), last)) | 1ull << 32);
+#else
+        size_t zeros[2];
+        for (size_t i = 0; i < 2; i++) {
+            const uint8_t* at = input + from / 8 + 2 * i * len;
+            next[i] = hn::Sub(hn::And(hn::ReverseBits(hn::ConcatOdd(d, hn::BitCast(d, eight(at + len)), hn::BitCast(d, eight(at)))), mask), first);
+            zeros[i] = __builtin_ctzg(vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hn::Gt(hn::BitCast(di, next[i]), last).raw), 4)), 0), 64);
         }
-        const size_t next_count = __builtin_ctzll(others);
+        const size_t next_count = (__builtin_unpredictable(zeros[0] == 64) ? 64 + zeros[1] : zeros[0]) / 4;
+#endif
         from += next_count * len;
         uint32_t word;
         memcpy(&word, input + from / 8, 4);
@@ -746,17 +799,18 @@ static HWY_INLINE void Write(const InflateSegment* segment, InflateSheet* sheet)
         hn::Store(hn::Zero(d), d, in_ring(rings.targets, at));
     }
 
-    const auto write = [&](uint8_t at, size_t token) HWY_ATTR {
-        const ptrdiff_t source = static_cast<std::conditional_t<kIsPlain, int16_t, uint16_t>>(in_ring(rings.sources, at)[token]);
+    using Source = std::conditional_t<kIsPlain, int16_t, uint16_t>;
+    const auto copy = [&](uint8_t at, size_t token, uintptr_t base, ptrdiff_t source, ptrdiff_t target) HWY_ATTR {
         uintptr_t to;
-        if (HWY_LIKELY(!__builtin_add_overflow(static_cast<uintptr_t>(in_ring(rings.targets, at)[token]), reinterpret_cast<uintptr_t>(out), &to))) {
+        if (HWY_LIKELY(!__builtin_add_overflow(reinterpret_cast<uintptr_t>(out), static_cast<uintptr_t>(target), &to))) {
             if (kIsPlain && token % 8 == 0)
                 __builtin_prefetch(reinterpret_cast<uint8_t*>(to + kAhead), 1);
-            return Copy(reinterpret_cast<const uint8_t*>(before + source), reinterpret_cast<uint8_t*>(to));
+            return Copy(reinterpret_cast<const uint8_t*>(base + source), reinterpret_cast<uint8_t*>(to));
         }
         const ptrdiff_t next = *in_ring(rings.targets, at + 2 * token + 2);
-        CopyCarefully(reinterpret_cast<const uint8_t*>(before + source), out + ~(to - reinterpret_cast<uintptr_t>(out)), out + (next ^ (next >> 63)));
+        CopyCarefully(reinterpret_cast<const uint8_t*>(base + source), out + ~(to - reinterpret_cast<uintptr_t>(out)), out + (next ^ (next >> 63)));
     };
+    const auto write = [&](uint8_t at, size_t token) HWY_ATTR { copy(at, token, before, static_cast<Source>(in_ring(rings.sources, at)[token]), in_ring(rings.targets, at)[token]); };
 
     uint32_t* row = segment->start;
     const uint32_t *end = segment->end, *placed_row;
@@ -782,10 +836,16 @@ static HWY_INLINE void Write(const InflateSegment* segment, InflateSheet* sheet)
         Pin(bits), Pin(low), between(2);
         auto high = highs(even, odd);
         hn::StoreU(hn::BitCast(D8(), high), D8(), stage + at);
-        bits = hn::Add(bits, bits);
+        bits = HWY_ARCH_X86_64 ? hn::Add(bits, bits) : hn::And(bits, hn::Set(du, 0x7FFF));
         Pin(bits), between(3);
+#if HWY_ARCH_X86_64
         const auto lowest = hn::And(high, hn::Sub(hn::Zero(du), high));
         bits = hn::MulHigh(bits, lowest);
+#else
+        // Never the sign.
+        const auto lowest = hn::And(high, hn::BitCast(du, hn::SaturatedSub(hn::Zero(d), hn::BitCast(d, high))));
+        bits = hn::BitCast(du, V16 { vqdmulhq_s16(hn::BitCast(d, bits).raw, hn::BitCast(d, lowest).raw) });
+#endif
         high = hn::Xor(high, lowest);
         Pin(bits), Pin(high), between(4);
         number = hn::BitCast(d, hn::Add(hn::ShiftRight<1>(high), bits));
@@ -818,8 +878,9 @@ static HWY_INLINE void Write(const InflateSegment* segment, InflateSheet* sheet)
         Pin(is_marked), Pin(targets), between(10);
         auto fourth = hn::Dup128VecFromValues(d, -1, -1, -1, -1, 0x0706, 0x0706, 0x0706, 0x0706), last = hn::Set(d, 0x0F0E);
         sum = hn::Add(sum, hn::TableLookupBytesOr0(sum, fourth));
-        Pin(last);
-        auto total = hn::TableLookupBytes(sum, last);
+        if (HWY_ARCH_X86_64)
+            Pin(last);
+        auto total = HWY_ARCH_X86_64 ? hn::TableLookupBytes(sum, last) : hn::Broadcast<7>(sum);
         targets = hn::Add(targets, sum);
         Pin(total), Pin(targets), between(11);
         new_position = hn::Add(position, total);
@@ -848,7 +909,7 @@ static HWY_INLINE void Write(const InflateSegment* segment, InflateSheet* sheet)
 #if HWY_ARCH_X86_64
         return _mm256_testc_si256(goes_on.raw, hn::Set(d, 0x80).raw);
 #else
-        return hn::AllTrue(d, hn::TestBit(goes_on, hn::Set(d, 0x80)));
+        return (~vget_lane_u64(vreinterpret_u64_s8(vmovn_s16(goes_on.raw)), 0) & 0x8080808080808080) == 0;
 #endif
     };
 
@@ -886,12 +947,28 @@ static HWY_INLINE void Write(const InflateSegment* segment, InflateSheet* sheet)
     uint8_t at = 2 * kGroupLen;
     do {
         read(at - kGroupLen, next_low, next_number, nothing);
+#if HWY_ARCH_ARM_A64
+        HWY_UNROLL(2)
+#endif
         for (bool goes_on = place(at, nothing); goes_on;) {
             const uint8_t placed = at - 2 * kGroupLen, written = placed - kLag;
+#if HWY_ARCH_X86_64
+            const auto write_one = [&](size_t step) HWY_ATTR { write(written, step); };
+#else
+            // An addition can take either half.
+            std::conditional_t<kIsPlain, int32_t, uint32_t> from[4];
+            int32_t to[4];
+            memcpy(from, in_ring(rings.sources, written), 16);
+            memcpy(to, in_ring(rings.targets, written), 16);
             const auto write_one = [&](size_t step) HWY_ATTR {
-                if (step % (16 / kGroup) == 0)
-                    write(written, step / (16 / kGroup));
+                ptrdiff_t source = from[step / 4], target = to[step / 4];
+                asm("" : "+r"(source), "+r"(target));
+                if (step % 4 == 0)
+                    copy(written, step / 2, before + static_cast<Source>(source), 0, static_cast<int16_t>(target));
+                else if (step % 4 == 2)
+                    copy(written, step / 2, before + (source >> 16), 0, target >> 16);
             };
+#endif
             hn::Store(sources, d, in_ring(rings.sources, placed));
             hn::Store(targets, d, in_ring(rings.targets, placed));
             rests = new_rests, position = new_position, low = next_low, number = next_number;
@@ -936,6 +1013,7 @@ HWY_AFTER_NAMESPACE();
 #if HWY_ONCE
 namespace bun {
 HWY_EXPORT(InflateIsSupported);
+HWY_EXPORT(InflatePrecode);
 HWY_EXPORT(InflateBuild);
 HWY_EXPORT(InflateLookUp);
 HWY_EXPORT(InflateGuess);
@@ -946,6 +1024,11 @@ HWY_EXPORT(InflateWrite);
 extern "C" bool highway_inflate_is_supported()
 {
     return BUN_HWY_DISPATCH(InflateIsSupported)();
+}
+
+extern "C" bool highway_inflate_precode(uint64_t lens, uint8_t* columns)
+{
+    return BUN_HWY_DISPATCH(InflatePrecode)(lens, columns);
 }
 
 extern "C" uint32_t highway_inflate_build(const InflateLitlens* litlens, const InflateDistances* distances, uint32_t input_len, uint32_t shortest_length, uint32_t* draft, uint32_t* entries)

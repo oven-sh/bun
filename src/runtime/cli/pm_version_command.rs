@@ -227,8 +227,7 @@ impl PmVersionCommand {
                 ..JSON::PACKAGE_JSON_OPTS
             },
             &package_json_source,
-            // SAFETY: no other borrow of the process-static `Log` is live during this call.
-            unsafe { ctx.log_mut() },
+            ctx.log,
             &json_bump,
         ) {
             Ok(r) => r,
@@ -284,7 +283,10 @@ impl PmVersionCommand {
 
         if let Some(version) = current_version {
             if !pm.options.allow_same_version && version == new_version_str.as_slice() {
-                Output::err_generic("Version not changed", ());
+                Output::err_generic(
+                    "version not changed: package.json is already at {}. Pass --allow-same-version to allow this",
+                    (bstr::BStr::new(version),),
+                );
                 Global::exit(1);
             }
         }
@@ -413,13 +415,7 @@ impl PmVersionCommand {
             &*package_json_contents,
         );
         let json_bump = Arena::new();
-        let json = JSON::parse_package_json_utf8(
-            &package_json_source,
-            // SAFETY: no other borrow of the process-static `Log` is live during this call.
-            unsafe { ctx.log_mut() },
-            &json_bump,
-        )
-        .ok()?;
+        let json = JSON::parse_package_json_utf8(&package_json_source, ctx.log, &json_bump).ok()?;
 
         match json.get(b"version")?.data {
             ExprData::EString(s) => Some(s.data.to_vec()),

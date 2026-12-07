@@ -2094,6 +2094,28 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
   );
 
   test(
+    "microtasks run after each immediate while a plugin loads",
+    async () => {
+      const { stdout, exitCode } = await lint(
+        {
+          ".oxlintrc.json": oxlintrc({ jsPlugins: ["./plugin.mjs"], rules: { "own/order": "error" } }),
+          "plugin.mjs": `
+          const ran = [];
+          setImmediate(() => queueMicrotask(() => ran.push("microtask")));
+          await new Promise(resolve => setImmediate(() => (ran.push("immediate"), resolve())));
+          const create = context => ({ Program: node => context.report({ node, message: ran.join() }) });
+          export default { meta: { name: "own" }, rules: { order: { create } } };`,
+          "a.js": "1;\n",
+        },
+        ["-f", "unix", "a.js"],
+      );
+      expect(stdout).toContain("a.js:1:1: microtask,immediate [Error/own(order)]");
+      expect(exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  test(
     "a plugin with a top-level await still loads after a rule leaves an unhandled rejection",
     async () => {
       const reports = (message: string, before = "") =>

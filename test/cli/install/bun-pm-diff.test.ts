@@ -421,6 +421,16 @@ diffme@1.0.0 → diffme@2.0.0
     expect(exitCode).toBe(0);
   });
 
+  test.each(["member", "alone"])("the name is read from a package.json with a comment, in %s", async folder => {
+    using dir = tempDir("pm-diff-jsonc", {
+      "package.json": `{"name":"root","workspaces":["member"]}`,
+      [`${folder}/package.json`]: `{/**/"name":"diffme","version":"1.0.0",}`,
+    });
+    const { stdout, exitCode } = await diff(["--name-only"], join(String(dir), folder));
+    expect(stdout.split("\n")[0]).toBe("diffme@2.0.0 → .");
+    expect(exitCode).toBe(0);
+  });
+
   test("a workspace package's workspace: and catalog: versions are compared as `bun pm pack` publishes them", async () => {
     const manifest = (pkg: object) => JSON.stringify(pkg, null, 2) + "\n";
     const a = manifest({
@@ -503,6 +513,24 @@ diffme@1.0.0 → diffme@2.0.0
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  test("a package.json with a comment is read as `bun pm pack` publishes it too", async () => {
+    using dir = tempDir("pm-diff-jsonc-workspace", {
+      "package.json": `{"name":"ws-root","workspaces":["packages/*"]}`,
+      "packages/a/package.json": `{/**/"name":"ws-a","version":"1.0.0","files":["index.js"],"dependencies":{"ws-b":"workspace:*",},}`,
+      "packages/a/index.js": "",
+      "packages/a/unpublished.js": "",
+      "packages/b/package.json": `{"name":"ws-b","version":"2.0.0"}`,
+      "out/.keep": "",
+    });
+    const member = join(String(dir), "packages", "a");
+    const { stdout, exitCode } = await diff([await pack(member, join(String(dir), "out")), ".", "--json"], member);
+    const { files, notes } = JSON.parse(stdout);
+    // pack writes package.json without the comment.
+    expect({ files: files.map((file: any) => file.path), notes }).toEqual({ files: ["package.json"], notes: [] });
+    expect(files[0].patch).toContain(`"ws-b":"2.0.0"`);
+    expect(exitCode).toBe(0);
   });
 
   test("a workspace: version that doesn't resolve, or a folder outside of any project, is left as written", async () => {
@@ -1855,6 +1883,47 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
         `{"name":"p","version":"1.0.0","main":"./a.js","main":"./b.js"}`,
       ),
     ).toEqual(["main listed more than once in package.json"]);
+  });
+
+  const nested = (depth: number, value: string) =>
+    Buffer.alloc(depth, "[").toString() + value + Buffer.alloc(depth, "]").toString();
+  const install = `"scripts":{"install":"a"}`;
+  const installAdded = "install script added: a";
+  const notCompared = (side: string, why: string) =>
+    `package.json of ./${side} ${why}, so scripts, dependencies and its other fields are not compared`;
+  test.each([
+    ["a comment", `{}`, `{/**/${install}}`, [installAdded]],
+    ["a trailing comma", `{}`, `{${install},}`, [installAdded]],
+    ["no old file", undefined, `{${install}}`, [notCompared("a", "is missing")]],
+    ["no new file", `{${install}}`, undefined, [notCompared("b", "is missing")]],
+    ["a broken old file", `{`, `{${install}}`, [notCompared("a", "could not be parsed")]],
+    ["a broken new file", `{}`, `{${install}`, [notCompared("b", "could not be parsed")]],
+    ["too deep", `{}`, `{${install},"x":${nested(500_000, "")}}`, [notCompared("b", "nests too deep to be read")]],
+  ])("the notes on package.json do not go silent: %s", async (_, a, b, notes) => {
+    const { raw, exitCode } = await pretty(
+      { "a/same": "", "b/same": "", ...(a && { "a/package.json": a }), ...(b && { "b/package.json": b }) },
+      ["--json"],
+    );
+    expect(JSON.parse(raw).notes).toEqual(notes);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["alone", "", ""],
+    ["beside a shallow one", `,"b":1`, ",changed"],
+  ])("a change deep in package.json is noted at every depth, %s", async (_, more, shallow) => {
+    // Where the printer and then the parser run out of stack depends on the build.
+    const unread = ["a", "b"].map(side => notCompared(side, "nests too deep to be read")).join();
+    const seen = new Set<string>();
+    for (let depth = isDebug || isASAN ? 200 : 1000; !seen.has(unread) && depth < 1e6; depth = Math.ceil(depth * 1.5)) {
+      const file = (value: string, rest = "") => `{"exports":{"a":${nested(depth, value)}${rest}}}`;
+      const files = { "a/package.json": file("1"), "b/package.json": file("2", more) };
+      const { raw, exitCode } = await pretty(files, ["--json", "--raw"]);
+      const notes: string[] = JSON.parse(raw).notes;
+      seen.add(notes.map(note => note.replace(/^exports changed: .*/, "changed")).join());
+      expect(exitCode).toBe(0);
+    }
+    expect([...seen]).toEqual(["changed", "exports nests too deep to be compared in full" + shallow, unread]);
   });
 
   test("a comment-only change is not 'formatting only', and neither is a TypeScript type change", async () => {

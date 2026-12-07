@@ -250,7 +250,7 @@ class Writing:
             ),
             Loop("for (bool goes_on = place(", self.after_placing, self.groups_left),
             Note("read(at, next_low,", lemmas=lambda s: {"progress": ULT(self.stops_left(s), s["stops_left"])}),
-            Note("bits = hn::Add(bits, bits);", note=staged),
+            Note("hn::Add(bits, bits)", note=staged),
             Return("const auto read = [&]", numbers, forget={"next_number": 2}),
             Cut("auto distance = hn::IfThenElse(", self.lengths, forget={"len": 2}),
             Cut(
@@ -259,9 +259,7 @@ class Writing:
                 forget={"Write.targets": 2, "new_position": 2},
                 lemmas=self.no_overflow,
             ),
-            Return(
-                "const auto write = [&](uint8_t at, size_t token)", lambda s: self.initialized(s, self.next_target(s))
-            ),
+            Return("const auto copy = [&]", lambda s: self.initialized(s, self.next_target(s))),
             Cut(
                 "const size_t period = to - from;",
                 self.before_copying,

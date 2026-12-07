@@ -20,6 +20,27 @@ const programs: Record<string, [source: string, output: string]> = {
      for (let i = 0; i < 20000; i++) results.add(box.pipe(addOne, timesTen)).add(box.pipe(addOne, timesTen, minusThree));`,
     "10 7",
   ],
+  // The code after the check is compiled for the first turn of the loop only: its offsets are those of the first object.
+  "an arguments object read in a loop that carries another object": [
+    `const helper = (self, args) => {
+       const turns = { count: 0 };
+       let object = { a: 1 }, sum = 0;
+       for (let i = 0; i < args.length; i++) {
+         if (++turns.count > 100) throw new Error("the loop does not end");
+         sum += object.a;
+         object.a = sum;
+         object = args[i];
+       }
+       return sum + object.a;
+     };
+     function viaRest(self, ...args) { return helper(self, args); }
+     const box = { viaArguments() { return helper(this, arguments); } };
+     const run = () => box.viaArguments({ b: 2, a: 10 }, { c: 3, d: 4, a: 100 });
+     for (let warm = 0; numberOfDFGCompiles(box.viaArguments) < 1 && warm < 1e6; warm++) run();
+     results.add(viaRest(0, { b: 2, a: 10 }, { c: 3, d: 4, a: 100 }));
+     for (let i = 0; i < 20000; i++) results.add(run());`,
+    "111",
+  ],
   "an arguments object read on a path that never ran": [
     `const helper = (args, flag) => { if (flag) return args[1]; return 1; };
      const array = [true, 7];

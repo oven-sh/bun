@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { once } from "node:events";
+import { closeSync, openSync } from "node:fs";
 import { join } from "node:path";
 // @ts-expect-error isDisturbed is missing
 import { compose, Duplex, getDefaultHighWaterMark, isDisturbed, isErrored, isReadable, Readable } from "node:stream";
@@ -537,6 +538,24 @@ describe.concurrent("a stream that a native consumer takes", () => {
       expect(state(stream)).toEqual(errored);
       expect(await early).toBe(error);
       expect(await finished(stream).catch(error => error)).toBe(error);
+    });
+
+    // Opened for writing only, so the file opens and its first read fails: the read that the Readable makes reports
+    // the failure itself, with no read waiting for it.
+    test("errors a Bun.file() stream whose read fails", async () => {
+      using dir = tempDir("web-stream-state", { "in.txt": "first last" });
+      const fd = openSync(join(dir, "in.txt"), "a");
+      try {
+        const stream = Bun.file(fd).stream();
+        const early = finished(stream).catch(error => error);
+        const error = await finished(take(stream).resume()).catch(error => error);
+        expect(error.code).toBe("EBADF");
+        expect(state(stream)).toEqual(errored);
+        expect(await early).toBe(error);
+        expect(await finished(stream).catch(error => error)).toBe(error);
+      } finally {
+        closeSync(fd);
+      }
     });
 
     test("errors a fetch() body whose connection drops", async () => {

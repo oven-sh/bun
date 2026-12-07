@@ -87,7 +87,7 @@ public:
     JSC::WriteBarrier<JSC::Unknown> m_nativePtr;
     // The converted type:"direct" source. Non-null ⇔ type:"direct" AND not yet consumed.
     JSC::WriteBarrier<JSDirectStreamSource> m_directSource;
-    // `$asyncContext` snapshot at construction. Written once in finishCreation.
+    // `$asyncContext` snapshot at construction. jsFunctionTransferToNativeReadableStream replaces it with the context of its caller, which ReadableStream__error fails the consumer in.
     JSC::WriteBarrier<JSC::Unknown> m_asyncContext;
     // Settles when the stream reaches a terminal state, for observers that must not lock it
     // (node:stream's finished()). Created on first request; empty until then.

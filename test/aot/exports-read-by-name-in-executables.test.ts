@@ -1,0 +1,229 @@
+// An executable built with --aot keeps the exports that a program reads, and no others. A program that holds the object of a module, from
+// `import()`, `import * as` or `require()`, reads the exports that it names. Where the object goes out of sight, every export stays.
+import { expect } from "bun:test";
+import { rmSync } from "fs";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { join } from "path";
+import { built, spawned } from "./harness/commands";
+import { afterAll } from "./harness/default-timeout";
+import { bytesAndStoredStrings } from "./harness/executable-bytes";
+import { buildFlags, compileCommand } from "./harness/flags";
+import { withoutDebugInformation } from "./harness/without-debug-information";
+import { beforeAll, describe, eachRow, testOneByOne as test } from "./supported";
+
+// No name is part of another one: the executable stores a text that is part of another text only once.
+const used = {
+  plain: (form: string) => `export function ${form}UsedQ1(): string {
+  return "${form}UsedTextQ2";
+}`,
+  readingThis: (form: string) => `export function ${form}UsedQ1(this: object): string {
+  return "${form}UsedTextQ2" + Object.keys(this).length;
+}`,
+};
+const moduleNamed = (form: string, kind: keyof typeof used = "plain") => `
+${used[kind](form)}
+export function ${form}UnusedQ3(): string {
+  return "${form}UnusedTextQ4" + ${form}HelperQ5();
+}
+function ${form}HelperQ5(): string {
+  return "${form}HelperTextQ6";
+}
+export const ${form}TableQ7 = { ${form}KeyQ8: "${form}TableTextQ9" };
+export class ${form}ClassQ10 {
+  ${form}MethodQ11(): string {
+    return "${form}MethodTextQ12";
+  }
+}
+`;
+const unusedIn = (form: string) =>
+  [
+    "UnusedQ3",
+    "UnusedTextQ4",
+    "HelperQ5",
+    "HelperTextQ6",
+    "TableQ7",
+    "KeyQ8",
+    "TableTextQ9",
+    "ClassQ10",
+    "MethodQ11",
+    "MethodTextQ12",
+  ].map(name => form + name);
+const exportedBy = (form: string) => ["UsedQ1", "UnusedQ3", "TableQ7", "ClassQ10"].map(name => form + name);
+
+interface Form {
+  // `USED` is the name of the export that the form calls, and `MODULE` what names the module.
+  statements: string;
+  top?: string;
+  files?: Record<string, string>;
+}
+
+// The executable holds not even the name of the export that is read.
+const boundByName: Record<string, Form> = {
+  awaitedConstant: { statements: `const names = await import(MODULE); show(names.USED());` },
+  awaitedPattern: { statements: `const { USED } = await import(MODULE); show(USED());` },
+  awaitedPatternWithOtherName: {
+    statements: `const { USED: other = () => "" } = await import(MODULE); show(other());`,
+  },
+  awaitedAndTested: { statements: `const names = await import(MODULE); if (names) show(names?.USED());` },
+  patternOfConstant: { statements: `const names = await import(MODULE); const { USED } = names; show(USED());` },
+  readByAnotherFunction: {
+    statements: `const names = await import(MODULE); const read = () => names.USED; show(read()());`,
+  },
+  parameterOfThen: { statements: `await import(MODULE).then(names => show(names.USED()));` },
+  patternOfThen: { statements: `await import(MODULE).then(({ USED }) => show(USED()), show);` },
+  givenBackByThen: { statements: `const used = await import(MODULE).then(names => names.USED); show(used());` },
+  elementOfAll: { statements: `const [, names] = await Promise.all([1, import(MODULE)]); show(names.USED());` },
+  patternInAll: { statements: `const [{ USED }] = await Promise.all([import(MODULE), 2]); show(USED());` },
+  elementOfAllInThen: { statements: `await Promise.all([import(MODULE)]).then(([names]) => show(names.USED()));` },
+  importedStar: { top: `import * as importedStarNames from MODULE;`, statements: `show(importedStarNames.USED());` },
+  exportedStar: {
+    top: `import { exportedStarNames } from "./exportedStarBetween";`,
+    files: { "exportedStarBetween.ts": `export * as exportedStarNames from MODULE;` },
+    statements: `show(exportedStarNames.USED());`,
+  },
+  handedOnByStar: {
+    files: { "handedOnByStarBetween.ts": `export * from MODULE;` },
+    statements: `const names = await import("./handedOnByStarBetween"); show(names.USED());`,
+  },
+  required: { statements: `const names = require(MODULE); show(names.USED());` },
+  calledAsMethod: { statements: `const names = await import(MODULE); show(names["USED"].call(null));` },
+};
+
+const readByName: Record<string, Form> = {
+  awaitedVariable: { statements: `var names = await import(MODULE); show(names.USED());` },
+  memberOfAwaited: { statements: `show((await import(MODULE)).USED());` },
+  promiseInConstant: { statements: `const promise = import(MODULE); const names = await promise; show(names.USED());` },
+  promiseCaught: { statements: `const names = await import(MODULE).catch(() => null); show(names!.USED());` },
+  promiseAfterAll: { statements: `const names = await import(MODULE).finally(() => {}); show(names.USED());` },
+  passedOnByThen: { statements: `const names = await import(MODULE).then(it => it); show(names.USED());` },
+  functionOfThen: { statements: `await import(MODULE).then(function (names) { show(names.USED()); });` },
+  loadedByArrow: { statements: `const load = () => import(MODULE); const names = await load(); show(names.USED());` },
+  loadedByFunction: {
+    statements: `async function load() { return await import(MODULE); } show((await load()).USED());`,
+  },
+  loadedOnce: {
+    statements: `let names: any; const load = async () => (names ??= await import(MODULE)); show((await load()).USED()); show((await load()).USED());`,
+  },
+  assignedLater: { statements: `let names; if (argumentCount > 0) names = await import(MODULE); show(names!.USED());` },
+  assignedPattern: { statements: `let USED; ({ USED } = await import(MODULE)); show(USED());` },
+  chosen: { statements: `const names = argumentCount > 0 ? await import(MODULE) : null; show(names!.USED());` },
+  copied: { statements: `const names = await import(MODULE); const copy = names; show(copy.USED());` },
+  starInConstant: {
+    top: `import * as starInConstantNames from MODULE;`,
+    statements: `const names = starInConstantNames; show(names.USED());`,
+  },
+  patternOfStar: {
+    top: `import * as patternOfStarNames from MODULE;`,
+    statements: `const { USED } = patternOfStarNames; show(USED());`,
+  },
+};
+
+const outOfSight: Record<string, Form> = {
+  passedOn: { statements: `const names = await import(MODULE); show(Object.keys(names).length, names.USED());` },
+  indexed: {
+    statements: `const names: any = await import(MODULE); show(names["indexedUsed" + "Q" + argumentCount]());`,
+  },
+  spread: { statements: `const names = { ...(await import(MODULE)) }; show(names.USED());` },
+  takenByRest: {
+    statements: `const { USED, ...others } = await import(MODULE); show(USED(), Object.keys(others).length);`,
+  },
+  printed: { statements: `show(Bun.inspect(await import(MODULE)).length > 9);` },
+  storedInObject: { statements: `const held = { names: await import(MODULE) }; show(held.names.USED());` },
+  givenToFunction: { statements: `const call = (names: any) => names.USED(); show(call(await import(MODULE)));` },
+  readsThis: {
+    files: { "readsThis.ts": moduleNamed("readsThis", "readingThis") },
+    statements: `const names = await import(MODULE); show(names.USED());`,
+  },
+  exportedOn: {
+    files: { "exportedOnBetween.ts": `export const names = await import(MODULE);` },
+    statements: `const { names } = await import("./exportedOnBetween"); show(Object.keys(names).length);`,
+  },
+  // A direct eval sees what the whole file imports, so it has a file of its own.
+  seenByEval: {
+    files: { "seenByEvalAlone.ts": `const names = await import(MODULE);\nexport const seen = eval("names.USED()");` },
+    statements: `show((await import("./seenByEvalAlone")).seen);`,
+  },
+  namedArguments: {
+    statements: `await import(MODULE).then(function () { show(Object.keys(arguments[0]).length); });`,
+  },
+  starPassedOn: {
+    top: `import * as starPassedOnNames from MODULE;`,
+    statements: `show(Object.keys(starPassedOnNames).length);`,
+  },
+};
+
+const forms = { ...boundByName, ...readByName, ...outOfSight };
+const written = (form: string, text: string) =>
+  text.replaceAll("USED", `${form}UsedQ1`).replaceAll("MODULE", JSON.stringify(`./${form}`));
+
+const sources: Record<string, string> = {
+  "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, module: "esnext", target: "esnext" } }),
+};
+const tops: string[] = [];
+const bodies: string[] = [];
+for (const [form, { statements, top = "", files = {} }] of Object.entries(forms)) {
+  sources[`${form}.ts`] = moduleNamed(form);
+  for (const [name, text] of Object.entries(files)) sources[name] = written(form, text);
+  tops.push(written(form, top));
+  bodies.push(`async function ${form}() {\n  ${written(form, statements)}\n}\nawait ${form}();`);
+}
+sources["main.ts"] = `// @ts-nocheck
+${tops.join("\n")}
+const argumentCount = process.argv.length > 99 ? 0 : 1;
+const show = (...values: unknown[]) => console.log(...values);
+${bodies.join("\n")}
+`;
+
+describe("compile/aot/exports read by name", () => {
+  const folder = String(tempDir("aot-exports-read-by-name", sources));
+  const extension = isWindows ? ".exe" : "";
+  const plain = join(folder, "plain" + extension);
+  const obfuscated = join(folder, "obfuscated" + extension);
+  let bytes = Buffer.alloc(0);
+  afterAll(() => rmSync(folder, { recursive: true, force: true }));
+
+  beforeAll(async () => {
+    const build = async (outfile: string, ...flags: string[]) =>
+      built(
+        await spawned(
+          [bunExe(), ...compileCommand, ...withoutDebugInformation, ...flags, "./main.ts", "--outfile", outfile],
+          folder,
+          bunEnv,
+        ),
+      );
+    await build(plain);
+    await build(obfuscated, "--minify", buildFlags.obfuscate);
+    bytes = bytesAndStoredStrings(obfuscated);
+  }, 300_000);
+
+  const found = (names: string[]) =>
+    names.filter(name => bytes.includes(name, 0, "latin1") || bytes.includes(name, 0, "utf16le"));
+
+  test("the executables print what `bun main.ts` prints", async () => {
+    const expected = await spawned([bunExe(), "main.ts"], folder, bunEnv);
+    expect(expected.stdout).toContain("awaitedConstantUsedTextQ2\n");
+    for (const executable of [plain, obfuscated]) {
+      const { stdout, stderr, exitCode } = await spawned([executable], folder, bunEnv);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected.stdout, stderr: "", exitCode: 0 });
+    }
+  });
+
+  eachRow(Object.keys({ ...boundByName, ...readByName }).map(form => [form]))(
+    "no unused export of the module stays: %s",
+    form => {
+      expect(found([`${form}UsedTextQ2`])).toHaveLength(1);
+      expect(found(unusedIn(form))).toEqual([]);
+    },
+  );
+
+  eachRow(Object.keys(boundByName).map(form => [form]))("the name of the export that is read is gone too: %s", form => {
+    expect(found([`${form}UsedQ1`])).toEqual([]);
+  });
+
+  eachRow(Object.keys(outOfSight).map(form => [form]))(
+    "every export stays where the object goes out of sight: %s",
+    form => {
+      expect(found(exportedBy(form))).toEqual(exportedBy(form));
+    },
+  );
+});

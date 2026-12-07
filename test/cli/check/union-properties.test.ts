@@ -5082,3 +5082,20 @@ test.concurrent.skipIf(isDebug || isASAN).each([
   },
   longLimit,
 );
+
+test.concurrent.skipIf(isDebug || isASAN)(
+  "a method that an index signature has read doesn't count again when reducing a union there",
+  async () => {
+    using dir = tempDir("bun-check-methods", {
+      "tsconfig.json": tsconfig,
+      "a.ts": `${withMethods(300, 9000, "Same")}interface Read { ${each(9000, i => `m${i}: object;`, " ")} }
+type Box<L> = { x: 1; [key: number]: L extends Read[] ? ([L[number], RegExp] extends [infer U, infer U] ? U : never) : never };
+declare const box: Box<[${each(300, i => `Many<${i}>`, ", ")}]>;
+box.x;
+${wrong}`,
+    });
+    const root = String(dir);
+    expect(await linesOf([bunExe(), "check"], root, root)).toEqual([wrongAt(9)]);
+  },
+  longLimit,
+);

@@ -1205,8 +1205,11 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         }
         self.skipped_instantiations.insert(declared, mapper);
-        let created = self.recent_instantiations.get_tagged(declared.0, mapper.0);
-        if created.is_none() {
+        let was_created = (self.recent_instantiations.get_tagged(declared.0, mapper.0)).is_some()
+            || (self.index_infos_in_instantiation.last()).is_some_and(|innermost| {
+                innermost.instantiations.contains_key(&(declared, mapper))
+            });
+        if !was_created {
             self.instantiation_count += 1;
             self.instantiations_computed += 1;
         }

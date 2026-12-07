@@ -107,20 +107,20 @@ test.concurrent("a lazy property builder that throws is not recorded as a missin
   // structure makes every later megamorphic access return undefined (false for `in`) without
   // running the builder again. So the second access of each site has to throw like the first one.
   // Symbol stays broken for both accesses because the three sql properties share one module, which
-  // stops throwing once any of them has loaded it. Each site reads its own property because the
-  // cache is per property name.
+  // stops throwing once any of them has loaded it. Each site reads its own property from Bun (the
+  // first of its keys) because the cache is per property name. A by_val site gets its key as an
+  // argument and sees two keys. A key that is a constant is compiled as a by_id access, and the
+  // optimizing JIT does the same for a site that has seen one key.
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
       "-e",
-      `const byValKey = "postgres";
-       const inByValKey = "$";
-       const sites = {
-         get_by_id: o => typeof o.sql,
-         get_by_val: o => typeof o[byValKey],
-         in_by_id: o => "SQL" in o,
-         in_by_val: o => inByValKey in o,
-       };
+      `const sites = [
+         { name: "get_by_id", read: o => typeof o.sql, keys: [undefined] },
+         { name: "get_by_val", read: (o, key) => typeof o[key], keys: ["postgres", "sql"] },
+         { name: "in_by_id", read: o => "SQL" in o, keys: [undefined] },
+         { name: "in_by_val", read: (o, key) => key in o, keys: ["$", "SQL"] },
+       ];
        const shapes = [];
        for (let i = 0; i < 32; i++) {
          const o = { sql: 0, postgres: 0, SQL: 0, $: 0 };
@@ -128,13 +128,13 @@ test.concurrent("a lazy property builder that throws is not recorded as a missin
          shapes.push(o);
        }
        for (let i = 0; i < 200; i++) {
-         for (const o of shapes) for (const name in sites) sites[name](o);
+         for (const o of shapes) for (const site of sites) for (const key of site.keys) site.read(o, key);
        }
-       const access = site => { try { return site(Bun); } catch (e) { return e.constructor.name; } };
+       const access = site => { try { return site.read(Bun, site.keys[0]); } catch (e) { return e.constructor.name; } };
        const RealSymbol = Symbol;
        globalThis.Symbol = NaN;
        const results = {};
-       for (const name in sites) results[name] = [access(sites[name]), access(sites[name])];
+       for (const site of sites) results[site.name] = [access(site), access(site)];
        globalThis.Symbol = RealSymbol;
        results.afterwards = typeof Bun.sql;
        console.log(JSON.stringify(results));`,

@@ -771,7 +771,8 @@ describe("fs.watch", () => {
         await watching;
         clearInterval(interval);
 
-        for (let i = 0; i < 50; i++) {
+        // FSEvents holds an event that follows another one for 50 ms, so fewer writes there.
+        for (let i = 0; i < (isLinux ? 50 : 5); i++) {
           const event = nextEvent();
           fs.appendFileSync(file, "x");
           await event;

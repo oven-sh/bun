@@ -51792,6 +51792,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/index-signatures-of-this.test.ts": {
+    "default": 1300,
+    "asan": 5500
+  },
   "cli/check/key-of-another-object-tested-in-loop.test.ts": {
     "default": 100,
     "asan": 400,

@@ -62,7 +62,8 @@ function watch(
   if (typeof options === "string") {
     options = { encoding: options };
   }
-  let queue = $createFIFO() as InstanceType<typeof import("internal/fifo").default<Event>>;
+  type Queue = InstanceType<typeof import("internal/fifo").default<Event>>;
+  let queue = $createFIFO() as Queue;
   // The defaults and the checks of Node.js: lib/internal/fs/watchers.js, `watch`.
   const { maxQueue = 2048, overflow = "ignore" } = options || {};
   validateInteger(maxQueue, "options.maxQueue");
@@ -105,7 +106,7 @@ function watch(
           process.emitWarning("fs.watch maxQueue exceeded");
           return;
         }
-        queue = $createFIFO();
+        queue = $createFIFO() as Queue;
         eventType = "error";
         filename = $ERR_FS_WATCH_QUEUE_OVERFLOW(maxQueue);
       }

@@ -51808,6 +51808,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/imports-in-cycles-through-calls.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/index-signatures-of-this.test.ts": {
     "default": 1300,
     "asan": 5500

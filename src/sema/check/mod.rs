@@ -3841,6 +3841,9 @@ impl<'p, 's> Checker<'p, 's> {
             self.forget_restart();
         }
         let is_low = self.is_stack_low();
+        if is_low && !self.answers_lowering && !self.has_stack_of_last_round() {
+            self.needs_stack_of_last_round.set(true);
+        }
         if is_low || self.is_rejected(q) {
             if !is_low {
                 self.reject_types_in_flight();

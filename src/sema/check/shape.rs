@@ -3225,6 +3225,10 @@ impl<'p, 's> Checker<'p, 's> {
             None => self.members(base),
         };
         let Some(members) = members else { return };
+        // Nothing that uses them is kept, and in a long chain of base types they'd take gigabytes.
+        if self.waits_for_last_round() {
+            return;
+        }
         let mapper = members.mapper;
         b.reserve(members.shape().props.len());
         let mut composed = Composed::new(mapper);

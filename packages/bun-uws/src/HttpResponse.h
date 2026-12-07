@@ -579,7 +579,7 @@ public:
 
     /* The socket must be corked, with the 101 already written. The caller adopts it in place: onData tells the upgrade by the kind of its socket. */
     void destroyForUpgrade() {
-        static_assert(sizeof(UpgradedSocketData) + 128 <= sizeof(HttpResponseData<SSL>));
+        static_assert(sizeof(UpgradedSocketData) + 144 <= sizeof(HttpResponseData<SSL>));
         BackPressure backpressure = leaveHttp().backpressure;
         new (us_socket_ext((us_socket_t *) this)) UpgradedSocketData{{std::move(backpressure)}, nullptr, nullptr};
     }

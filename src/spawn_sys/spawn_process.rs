@@ -952,6 +952,8 @@ pub fn spawn_process_posix(
                 (SpawnStep::Open, Some(Stdio::Path(path))) => {
                     bun_sys::Error::from_code(errno, bun_sys::Tag::open).with_path(path)
                 }
+                // The child could not be placed in `cgroup_fd`. The caller knows the cgroup's path; don't blame argv[0].
+                (SpawnStep::Cgroup, _) => bun_sys::Error::from_code(errno, bun_sys::Tag::clone3),
                 _ => err,
             }));
         }

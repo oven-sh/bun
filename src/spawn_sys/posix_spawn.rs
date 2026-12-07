@@ -462,12 +462,6 @@ pub mod posix_spawn {
             return sys::Result::Ok(pid_t::try_from(pid).expect("int cast"));
         }
 
-        // Negative: the child could not be placed in `cgroup_fd`. The caller
-        // knows the cgroup's path; don't blame argv[0].
-        if rc < 0 {
-            return sys::Result::Err(sys::Error::from_code_int((-rc) as _, sys::Tag::clone3));
-        }
-
         sys::Result::Err(sys::Error {
             // posix_spawn* returns the errno value directly.
             errno: rc as sys::ErrorInt,

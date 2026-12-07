@@ -102,6 +102,7 @@ typedef struct bun_spawn_file_action_list_t {
 enum class SpawnStep : uint8_t {
     Unidentified,
     Open,
+    Cgroup,
 };
 
 typedef struct bun_spawn_failure_t {
@@ -299,7 +300,7 @@ extern "C" ssize_t posix_spawn_bun(
     // Save it so the parent can restore it once vfork returns, like Go's
     // forkAndExecInChild1 and systemd's safe_fork_full do.
     int saved_dumpable = (request->set_uid || request->set_gid) ? prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) : -1;
-    volatile bool cgroup_failed = false;
+    bool cgroup_failed = false;
     bool join_cgroup_in_child = false;
 #endif
     pid_t child = -1;
@@ -373,7 +374,8 @@ extern "C" ssize_t posix_spawn_bun(
                 }
             }
             if (members < 0 || write(members, "0", 1) != 1) {
-                cgroup_failed = true;
+                if (request->failure)
+                    request->failure->step = SpawnStep::Cgroup;
                 return childFailed();
             }
             close(members);
@@ -571,6 +573,8 @@ extern "C" ssize_t posix_spawn_bun(
             // (rmdir'd), EAGAIN (pids.max) ... — all about the destination.
             errno = static_cast<int>(-rc);
             cgroup_failed = true;
+            if (request->failure)
+                request->failure->step = SpawnStep::Cgroup;
         }
     }
     // Otherwise vfork(): the parent is suspended until the child calls exec
@@ -657,10 +661,6 @@ extern "C" ssize_t posix_spawn_bun(
     } else {
         // vfork() failed
         res = errno;
-    }
-    // Negative: joining the cgroup failed, not the spawn proper.
-    if (cgroup_failed) {
-        res = -res;
     }
 
     // PR_SET_DUMPABLE only accepts SUID_DUMP_DISABLE (0) / SUID_DUMP_USER (1);

@@ -4011,6 +4011,7 @@ pub mod spawn_ffi {
         #[default]
         Unidentified = 0,
         Open = 1,
+        Cgroup = 2,
     }
 
     /// Matches `bun_spawn_failure_t`. `fd` is the target of the `Open` action that failed.

@@ -9616,6 +9616,17 @@ impl<'s> Files<'s> {
         &self.modules[file.idx()]
     }
 
+    /// `SkipTypeChecking`
+    pub fn skips_type_checking(&self, file: FileId) -> bool {
+        let (options, module) = (&self.options, self.module(file));
+        let facts = &module.facts;
+        options.no_check
+            || options.skip_lib_check && facts.kind == FileKind::Declaration
+            || options.skip_default_lib_check && module.is_lib
+            || !(facts.check_directive)
+                .unwrap_or_else(|| !facts.is_js || options.check_js != Some(false))
+    }
+
     /// `GetSourceFileFromReference` for a `/// <reference path>` in `origin`.
     pub fn source_file_from_reference(
         &self,
@@ -11279,11 +11290,7 @@ impl<'s> Files<'s> {
             if !symbol.flags.contains(SymFlags::ALIAS) {
                 continue;
             }
-            // `SkipTypeChecking`
-            let module = self.module(sym.file);
-            if self.options.skip_lib_check && module.facts.kind == FileKind::Declaration
-                || self.options.skip_default_lib_check && module.is_lib
-            {
+            if self.skips_type_checking(sym.file) {
                 unchecked.push(sym);
                 continue;
             }

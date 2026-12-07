@@ -321,6 +321,8 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__NativeStreamSource__endLockedStr
         return;
     auto* stream = uncheckedDowncast<JSReadableStream>(slot->get());
     slot->clear();
+    // A close leaves the async context of a stream that has no controller. After a transfer that is the one of the Readable.fromWeb() call, which a held stream would pin.
+    readableStreamClearSourceBarriers(stream);
 
     JSValue error = JSValue::decode(reason);
     if (error.isEmpty())

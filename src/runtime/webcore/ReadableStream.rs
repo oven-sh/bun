@@ -1101,10 +1101,14 @@ impl<C: SourceContext> NewSource<C> {
         this_jsvalue: JSValue,
         error: impl FnOnce(&JSGlobalObject) -> Option<JSValue>,
     ) {
-        if C::js_locked_stream_get_cached(this_jsvalue).is_none() || !self.is_reader_live() {
+        if C::js_locked_stream_get_cached(this_jsvalue).is_none() {
             return;
         }
+        // The source ended, so its consumer goes even when the stream is left open for a reader whose context stopped.
         self.clear_consumer();
+        if !self.is_reader_live() {
+            return;
+        }
         let global_this = &*self.global_this();
         crate::dispatch::fold(bun_jsc::cpp::Bun__NativeStreamSource__endLockedStream(
             this_jsvalue,

@@ -824,6 +824,17 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "c.ts(2,14): error TS7022: 'total' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
     ],
   },
+  "an error as far into its file as a decorator that isn't allowed in another file": {
+    files: {
+      "a.ts": 'export const C = @decorate class {};\nimport "./b";\ndeclare function decorate(c: any): void;\n',
+      "b.ts": 'export const one = 1, wrong: number = "";\nimport { C } from "./a";\nnew C();\n',
+    },
+    options: { experimentalDecorators: true },
+    errors: [
+      "a.ts(1,18): error TS1206: Decorators are not valid here.",
+      "b.ts(1,23): error TS2322: Type 'string' is not assignable to type 'number'.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

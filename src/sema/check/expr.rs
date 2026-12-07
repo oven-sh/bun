@@ -6160,6 +6160,17 @@ impl<'p, 's> Checker<'p, 's> {
         true
     }
 
+    /// The types in the message of an error can lead to what's being resolved, and TypeScript doesn't report it under
+    /// `CheckModeTypeOnly`. So nothing is stored for `getTypeOfExpression`'s node, and its check in the normal mode
+    /// reports the error.
+    #[cold]
+    fn leave_errors_to_normal_check(&mut self, file: FileId) {
+        let root = self.type_only_node.map(|(_, root)| Query::Expr(file, root));
+        let innermost = self.stack.len().saturating_sub(1);
+        let from = self.stack.iter().rposition(|&q| Some(q) == root);
+        self.mark_tainted_from(from.unwrap_or(innermost));
+    }
+
     /// `checkBinaryLikeExpression`, which checks the left operand and then the right, regardless of
     /// the operator. `e` is `errorNode`, which is `left op right` or `left op= right`.
     fn type_of_binary(
@@ -6212,7 +6223,11 @@ impl<'p, 's> Checker<'p, 's> {
                         self.error_at(self.span_of_expr(file, e), 2839, &[Arg::Text(always)]);
                     }
                     self.check_nan_equality(file, e, is_equality, left, right);
-                    self.report_operator_error_unless(file, e, op, l, r, can_be_equal);
+                    if is_type_only && self.has_resolution_from(0) && !can_be_equal(self, l, r) {
+                        self.leave_errors_to_normal_check(file);
+                    } else {
+                        self.report_operator_error_unless(file, e, op, l, r, can_be_equal);
+                    }
                 }
                 TypeId::BOOLEAN
             }

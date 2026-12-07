@@ -1183,15 +1183,46 @@ impl<'p, 's> Checker<'p, 's> {
         sym: Sym,
         outer: MapperId,
     ) -> Option<TypeId> {
-        if !self.instantiated_symbol_links.contains_key(&sym) {
-            return None;
+        let mapper = self.compose(prop.mapper, outer);
+        if let Some(links) = self.instantiated_symbol_links.get(&sym)
+            && let Some(link) = links.iter().find(|link| link.0 == mapper)
+        {
+            return Some(link.1);
+        }
+        (self.p.instantiated_symbol_types).get(&self.task, &(sym, mapper))
+    }
+
+    /// True if `link_of_instantiated_symbol` may find something.
+    #[inline]
+    pub(super) fn has_links_of_instantiated_symbols(&self) -> bool {
+        !self.instantiated_symbol_links.is_empty()
+            || (self.p.has_instantiated_symbol_types).load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `getTypeOfVariableOrParameterOrProperty` assigns `links.resolvedType` only if it's nil, but returns its own result.
+    /// `getTypeOfInstantiatedSymbol` assigns that result, here `target_type`, to the instantiated symbol.
+    #[cold]
+    #[inline(never)]
+    fn keep_type_of_instantiated_symbol(
+        &mut self,
+        prop: &Prop,
+        sym: Sym,
+        outer: MapperId,
+        target_type: TypeId,
+    ) {
+        let Some(stored) = self.stored_in_cycle() else {
+            return;
+        };
+        if prop.flags.contains(PropFlags::THISLESS) {
+            return;
         }
         let mapper = self.compose(prop.mapper, outer);
-        let links = self.instantiated_symbol_links.get(&sym)?;
-        links
-            .iter()
-            .find(|link| link.0 == mapper)
-            .map(|link| link.1)
+        if mapper == MapperId::IDENTITY || self.is_thisless_for_this_mapper(sym) {
+            return;
+        }
+        let ty = self.instantiate(target_type, mapper);
+        (self.p.has_instantiated_symbol_types).store(true, std::sync::atomic::Ordering::Relaxed);
+        (self.p.instantiated_symbol_types).rewrite(&self.task, (sym, mapper), ty, stored);
     }
 
     /// The assignment in `getTypeOfInstantiatedSymbol`, after a `getTypeOfSymbol(links.target)`
@@ -1205,9 +1236,13 @@ impl<'p, 's> Checker<'p, 's> {
         outer: MapperId,
         target_type: TypeId,
     ) {
-        let is_unassigned = self.found_cycle
-            && self.is_resolving(Query::Symbol(sym))
-            && self.p.symbol_types.get(&self.task, &sym).is_none();
+        let assigned = self.p.symbol_types.get(&self.task, &sym);
+        if assigned.is_some_and(|assigned| assigned != target_type) {
+            self.keep_type_of_instantiated_symbol(prop, sym, outer, target_type);
+            return;
+        }
+        let is_unassigned =
+            self.found_cycle && self.is_resolving(Query::Symbol(sym)) && assigned.is_none();
         if !is_unassigned && !self.instantiated_symbol_links.contains_key(&sym) {
             return;
         }

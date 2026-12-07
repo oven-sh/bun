@@ -187,7 +187,7 @@ macro_rules! buffered_fields {
             decorator_diagnostics
             effects_signatures resolved_effects_signatures context_free_expr_types context_free_types
             type_predicates_from_body initializer_is_undefined circular_initializers circular_returns deferred_nodes
-            resolved_parameter_symbols
+            resolved_parameter_symbols instantiated_symbol_types
             calls_before_signatures accesses_of_any_in_cycles untyped_signatures_in_js jsx_fragment_types
             members_bound_in_several_calls
             blocks_too_large_for_flow_analysis
@@ -393,6 +393,12 @@ pub struct Program<'s> {
     /// `getResolvedSignature` doesn't check them again.
     accesses_of_any_in_cycles:
         ByNode<(FileId, ExprId), (), buffered!(accesses_of_any_in_cycles), &'s Session>,
+    /// `links.resolvedType` of the symbols that `instantiateSymbol` creates, by target and mapper, if a cycle has assigned the
+    /// target another type. See `keep_type_of_instantiated_symbol`.
+    instantiated_symbol_types:
+        ByKey<(Sym, MapperId), TypeId, buffered!(instantiated_symbol_types), &'s Session>,
+    /// True if there have been any `instantiated_symbol_types`.
+    has_instantiated_symbol_types: std::sync::atomic::AtomicBool,
     /// True if there have been any `accesses_of_any_in_cycles`.
     has_accesses_of_any_in_cycles: std::sync::atomic::AtomicBool,
     /// References whose control flow walk reached depth 2000 (2563). `getTypeAtFlowNode`
@@ -788,6 +794,8 @@ impl<'s> Program<'s> {
             calls_before_signatures: ByNode::new_in(&exprs, session),
             accesses_of_any_in_cycles: ByNode::new_in(&exprs, session),
             has_accesses_of_any_in_cycles: Default::default(),
+            instantiated_symbol_types: ByKey::new_in(session),
+            has_instantiated_symbol_types: Default::default(),
             flows_too_deep: ByNode::new_in(&exprs, session),
             effects_signatures: ByNode::new_in(&exprs, session),
             resolved_effects_signatures: ByNode::new_in(&exprs, session),

@@ -226,6 +226,31 @@ describe.concurrent.skipIf(isWindows)(
       },
     );
 
+    test.each(["stdout", "stderr"] as const)("process.%s._handle has ref(), unref() and hasRef()", async name => {
+      const otherFd = name === "stdout" ? 2 : 1;
+      await using proc = spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+            const handle = process.${name}._handle;
+            const seen = [handle.hasRef()];
+            handle.unref();
+            seen.push(handle.hasRef());
+            handle.ref();
+            seen.push(handle.hasRef());
+            require("node:fs").writeSync(${otherFd}, JSON.stringify(seen));
+          `,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(JSON.parse(name === "stdout" ? stderr : stdout)).toEqual([true, false, true]);
+      expect(exitCode).toBe(0);
+    });
+
     test("a file has no _handle, as in Node", async () => {
       using dir = tempDir("stdout-file-handle", {});
       await using proc = spawn({

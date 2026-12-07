@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 59291b13cc34aba83aa0fbd8715f7c2b252649df1ba79b17f3d62448e3ed98e7.
+// Written against that file with the SHA-256 7ddfd14f4f0543a604b9c8464b7ddb9a1655e99b2a764d5b03c251b77c4077c1.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -40,7 +40,7 @@ interface StdioWriteStream extends $Node.Writable {
   fd: number;
   _type: "tty" | "fs";
   _isStdio: boolean;
-  _handle?: { fd: number; setBlocking(blocking: boolean): number };
+  _handle?: { fd: number; setBlocking(blocking: boolean): number; ref(): void; unref(): void; hasRef(): boolean };
   /** `tty.WriteStream` only. */
   _refreshSize(): void;
   destroySoon: $Node.Writable["destroy"];
@@ -117,7 +117,15 @@ export function getStdioWriteStream(
   // Node's is a TTY, a Pipe or a TCP. Command-line tools call setBlocking(true) before native code writes to the descriptor.
   if (isTTY || fdType !== BunProcessStdinFdType.file) {
     const setStdioBlocking = $bindgen("node_process.bind.ts", "setStdioBlocking");
-    stream._handle = { fd, setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking) };
+    let hasRef = true;
+    stream._handle = {
+      fd,
+      setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking),
+      // An idle stream never holds the event loop, and a pending write always does.
+      ref: () => void (hasRef = true),
+      unref: () => void (hasRef = false),
+      hasRef: () => hasRef,
+    };
   }
 
   // This is undefined if a FileSink couldn't be opened for the fd. The stream then writes through node:fs.

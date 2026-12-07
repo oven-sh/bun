@@ -93,7 +93,15 @@ export function getStdioWriteStream(
   // Node's is a TTY, a Pipe or a TCP. Command-line tools call setBlocking(true) before native code writes to the descriptor.
   if (isTTY || fdType !== BunProcessStdinFdType.file) {
     const setStdioBlocking = $bindgen("node_process.bind.ts", "setStdioBlocking");
-    stream._handle = { fd, setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking) };
+    let hasRef = true;
+    stream._handle = {
+      fd,
+      setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking),
+      // An idle stream never holds the event loop, and a pending write always does.
+      ref: () => void (hasRef = true),
+      unref: () => void (hasRef = false),
+      hasRef: () => hasRef,
+    };
   }
 
   // This is undefined if a FileSink couldn't be opened for the fd. The stream then writes through node:fs.

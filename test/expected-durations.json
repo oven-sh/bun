@@ -52982,6 +52982,10 @@
     "windows": 80,
     "windows-aarch64": 110
   },
+  "cli/check/nested-calls-that-a-loop-assigns.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/nested-finally-blocks.test.ts": {
     "default": 40,
     "asan": 400,

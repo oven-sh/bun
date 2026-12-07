@@ -129,12 +129,28 @@ console.log(d.name, e.name, h.name, K.s.name, new K().f.name, K.q(), K.prototype
 console.log([1].map(function own() { return own.name; })[0], (function () {}).name === "", (class {}).name === "", (() => {}).name === "");
 `;
 
+// The class is created outside of the parts, and its methods are lowered in them. Each inferred its own type for `key`, and so its own place for `#q`.
+const keyed = `const sign = Symbol();
+let list = [];
+for (const at of "a") list.push(sign);
+if (process.argv.length > 99) for (const at of "b") list = list.filter(Boolean);
+ list.map(key => { class Keyed { [key] = 1; #p = "p"; #q = "q";
+  a() { return "aaaaaaaaaaaaaaaaaaaa"; }
+  b() { return "bbbbbbbbbbbbbbbbbbbb"; }
+  c() { return "cccccccccccccccccccc"; }
+  d() { return "dddddddddddddddddddd"; }
+  e() { return "eeeeeeeeeeeeeeeeeeee"; }
+  q() { return this.#q; } }
+console.log(new Keyed().q()); });
+`;
+
 describe.concurrent.skipIf(!!unsupported)("--aot-testing=LowersInParts", () => {
   test.each([
     ["modules in wrappers", wrapped],
     ["functions and classes of one scope", flat],
     ["hoisted functions beside initializers", hoisted],
     ["names that the code around a function gives it", named],
+    ["a class with a computed field whose key comes from a list that loops fill", keyed],
     ["modules in wrappers, all in one function", `\n(function () {${wrapped}}).call(this);\n`],
     ["functions and classes of one function", `;(() => {${flat}})();\n`],
     ["names given inside one function", `;(() => {${flat}${named}})();\n`],

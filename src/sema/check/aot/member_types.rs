@@ -97,16 +97,24 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 
     pub fn symbol_member_name(&mut self, file: FileId, key: ExprId) -> Option<Atom> {
-        if !matches!(self.c.hir(file)[key].kind, ExprKind::Ident(_)) {
+        let ExprKind::Ident(name) = self.c.hir(file)[key].kind else {
             return None;
-        }
-        let ty = self.c.type_of_expr(file, key);
-        match self.c.data(ty) {
-            TypeData::UniqueSymbol {
-                symbol: UniqueSymbolDeclaration::Variable(_),
-                ..
-            } => self.c.property_name_of_type(ty),
-            _ => None,
+        };
+        let named = self.c.symbol_of_identifier(file, key, name)?;
+        let named = self.files().resolve_alias_if_needed(named)?;
+        let ty = self.c.type_of_symbol(named);
+        let &TypeData::UniqueSymbol {
+            symbol: UniqueSymbolDeclaration::Variable(variable),
+            ..
+        } = self.c.data(ty)
+        else {
+            return None;
+        };
+        let names_symbol = self.canonical_symbol(named.file, named.id)
+            == self.canonical_symbol(variable.file, variable.id);
+        match names_symbol {
+            true => self.c.property_name_of_type(ty),
+            false => None,
         }
     }
 

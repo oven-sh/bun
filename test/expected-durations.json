@@ -53035,6 +53035,10 @@
     "windows": 90,
     "windows-aarch64": 110
   },
+  "cli/check/requests-of-parameter-types-in-cycles.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/required-arrays-in-cycles.test.ts": {
     "default": 1500,
     "asan": 6000

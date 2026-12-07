@@ -1250,7 +1250,12 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         }
         let mapper = self.compose(prop.mapper, outer);
-        if mapper == MapperId::IDENTITY || self.is_thisless_for_this_mapper(sym) {
+        // `resolveObjectTypeMembers` doesn't instantiate the members if every type argument is the type parameter itself, as in
+        // `this.p`.
+        let mut mapping = self.types().mapping(mapper).iter();
+        if mapping.all(|&(parameter, argument)| parameter == argument)
+            || self.is_thisless_for_this_mapper(sym)
+        {
             return;
         }
         // If `sym`'s type is assigned, the link is just its instantiation, so drop whatever a

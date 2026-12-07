@@ -1950,6 +1950,34 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
+    /// `check_expression` for the callee or an argument of a call.
+    #[inline]
+    fn check_operand_of_call(&mut self, file: FileId, e: ExprId) {
+        let hir = self.hir(file);
+        if e.is_some()
+            && matches!(hir[e].kind, ExprKind::Dot { .. } | ExprKind::Index { .. })
+            && (self.p.accesses_of_any_in_cycles)
+                .get(&self.task, &(file, e))
+                .is_some()
+        {
+            cold_path();
+            let mut accessed = e;
+            loop {
+                accessed = match hir[accessed].kind {
+                    ExprKind::Dot { obj, .. } => obj,
+                    ExprKind::Index { obj, index, .. } => {
+                        self.check_expression(file, index);
+                        obj
+                    }
+                    _ => break,
+                };
+            }
+            self.check_expression(file, accessed);
+            return;
+        }
+        self.check_expression(file, e);
+    }
+
     /// `checkExpression`: checks `e`, then the subexpressions that checking `e` didn't need to
     /// visit.
     pub(super) fn check_expression(&mut self, file: FileId, e: ExprId) {
@@ -1990,7 +2018,7 @@ impl<'s> Checker<'_, 's> {
                     self.serialization_level = serialization_level.max(MAX_SERIALIZATION_LEVEL);
                 }
                 let callee = hir[c].callee;
-                self.check_expression(file, callee);
+                self.check_operand_of_call(file, callee);
                 if callee.is_none() || !matches!(hir[callee].kind, ExprKind::Super) {
                     self.check_type_nodes(file, hir.list_at(hir[c].type_args));
                 }
@@ -2011,7 +2039,7 @@ impl<'s> Checker<'_, 's> {
                     }
                 } else {
                     for x in hir.ids(hir[c].args) {
-                        self.check_expression(file, x);
+                        self.check_operand_of_call(file, x);
                     }
                 }
                 self.serialization_level = serialization_level;

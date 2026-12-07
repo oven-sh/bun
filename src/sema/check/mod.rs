@@ -188,7 +188,7 @@ macro_rules! buffered_fields {
             effects_signatures resolved_effects_signatures context_free_expr_types context_free_types
             type_predicates_from_body initializer_is_undefined circular_initializers circular_returns deferred_nodes
             resolved_parameter_symbols
-            calls_before_signatures untyped_signatures_in_js jsx_fragment_types
+            calls_before_signatures accesses_of_any_in_cycles untyped_signatures_in_js jsx_fragment_types
             members_bound_in_several_calls
             blocks_too_large_for_flow_analysis
         )
@@ -373,6 +373,10 @@ pub struct Program<'s> {
     /// were in place and whose signatures were not (`resolveAnonymousTypeMembers`).
     calls_before_signatures:
         ByNode<(FileId, ExprId), (), buffered!(calls_before_signatures), &'s Session>,
+    /// The callees and arguments that had the type `any` in a cycle where `links.resolvedSignature` of their call was assigned.
+    /// `getResolvedSignature` doesn't check them again.
+    accesses_of_any_in_cycles:
+        ByNode<(FileId, ExprId), (), buffered!(accesses_of_any_in_cycles), &'s Session>,
     /// References whose control flow walk reached depth 2000 (2563). `getTypeAtFlowNode`
     flows_too_deep: ByNode<(FileId, ExprId), (), buffered!(flows_too_deep), &'s Session>,
     /// The same for references that aren't expressions: a binding pattern, a function, the name of
@@ -763,6 +767,7 @@ impl<'s> Program<'s> {
             late_bound_tables: Default::default(),
             circular_returns: ByNode::new_in(&fns, session),
             calls_before_signatures: ByNode::new_in(&exprs, session),
+            accesses_of_any_in_cycles: ByNode::new_in(&exprs, session),
             flows_too_deep: ByNode::new_in(&exprs, session),
             effects_signatures: ByNode::new_in(&exprs, session),
             resolved_effects_signatures: ByNode::new_in(&exprs, session),

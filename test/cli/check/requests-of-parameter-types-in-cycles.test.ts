@@ -415,6 +415,91 @@ const f26 = ap((p0 = f17) => []);
     },
     ["a.ts(2,39) TS1355", "a.ts(2,57) TS7022", "a.ts(3,30) TS2740", "a.ts(5,17) TS2322", "util.ts(1,61) TS2355"],
   ],
+  [
+    "a call of an import after the cycle is found",
+    {
+      "ring.ts": `export declare function make<T>(h: (c: number) => T): { t: T };
+export declare function client<A>(): {};
+`,
+      "app.ts": `import { api } from "./api";
+import { make } from "./ring";
+export const app = make(c => ({ v: c ? api : api.set() }));
+`,
+      "api.ts": `import { client } from "./ring";
+import type { app } from "./app";
+export const api = client<typeof app>();
+`,
+    },
+    ["api.ts(3,14) TS7022", "app.ts(3,14) TS7022", "app.ts(3,25) TS7024"],
+  ],
+  [
+    "`new` of an import after the cycle is found",
+    {
+      "ring.ts": `export declare function make<T>(h: (c: number) => T): { t: T };
+export declare function client<A>(): {};
+`,
+      "app.ts": `import { api } from "./api";
+import { make } from "./ring";
+export const app = make(c => ({ v: api, w: new api.set() }));
+`,
+      "api.ts": `import { client } from "./ring";
+import type { app } from "./app";
+export const api = client<typeof app>();
+`,
+    },
+    ["api.ts(3,14) TS7022", "app.ts(3,14) TS7022", "app.ts(3,25) TS7024"],
+  ],
+  [
+    "a property of an import after the cycle is found",
+    {
+      "ring.ts": `export declare function make<T>(h: (c: number) => T): { t: T };
+export declare function client<A>(): {};
+`,
+      "app.ts": `import { api } from "./api";
+import { make } from "./ring";
+export const app = make(c => ({ v: api, w: api.set }));
+`,
+      "api.ts": `import { client } from "./ring";
+import type { app } from "./app";
+export const api = client<typeof app>();
+`,
+    },
+    ["api.ts(3,14) TS7022", "app.ts(3,14) TS7022", "app.ts(3,25) TS7024", "app.ts(3,48) TS2339"],
+  ],
+  [
+    "an element and a call of an import after the cycle is found",
+    {
+      "ring.ts": `export declare function make<T>(h: (c: number) => T): { t: T };
+export declare function client<A>(): {};
+`,
+      "app.ts": `import { api } from "./api";
+import { make } from "./ring";
+export const app = make(c => ({ v: api, w: api["set"], u: api.set(1) }));
+`,
+      "api.ts": `import { client } from "./ring";
+import type { app } from "./app";
+export const api = client<typeof app>();
+`,
+    },
+    ["api.ts(3,14) TS7022", "app.ts(3,14) TS7022", "app.ts(3,25) TS7024", "app.ts(3,44) TS7053"],
+  ],
+  [
+    "a call of an import in which the cycle is found",
+    {
+      "ring.ts": `export declare function make<T>(h: (c: number) => T): { t: T };
+export declare function client<A>(): {};
+`,
+      "app.ts": `import { api } from "./api";
+import { make } from "./ring";
+export const app = make(c => { const q = api; return api.set(q); });
+`,
+      "api.ts": `import { client } from "./ring";
+import type { app } from "./app";
+export const api = client<typeof app>();
+`,
+    },
+    ["api.ts(3,14) TS7022", "app.ts(3,14) TS7022", "app.ts(3,25) TS7024", "app.ts(3,58) TS2339"],
+  ],
 ];
 
 test.concurrent.each(programs.flatMap(program => [1, 8].map(threads => [...program, threads] as const)))(

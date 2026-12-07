@@ -128,7 +128,13 @@ impl Checker<'_, '_> {
         {
             self.reported.extend_from_slice(reported);
         }
-        let called = if is_new {
+        let was_any = resolved.sig.is_none()
+            && (self.p.accesses_of_any_in_cycles)
+                .get(&self.task, &(file, data.callee))
+                .is_some();
+        let called = if was_any {
+            TypeId::ANY
+        } else if is_new {
             self.type_of_expr(file, data.callee)
         } else {
             self.chain_receiver(file, data.callee, data.chain).0

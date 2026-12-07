@@ -792,7 +792,28 @@ impl<'p, 's> Checker<'p, 's> {
         if sig.is_none() {
             (self.p.call_return_types).insert(&self.task, key, resolved.ret, stored);
         }
+        self.keep_accesses_of_any(file, call, stored);
         Some(ResolvedCall { sig, ..resolved })
+    }
+
+    /// See `Program::accesses_of_any_in_cycles`.
+    fn keep_accesses_of_any(&mut self, file: FileId, call: ExprId, stored: Stored) {
+        let hir = self.hir(file);
+        let (ExprKind::Call(c) | ExprKind::New(c)) = hir[call].kind else {
+            return;
+        };
+        let callee = hir[c].callee;
+        for e in hir.ids(hir[c].args).chain([callee]) {
+            let is_access = match hir[e].kind {
+                ExprKind::Dot { .. } | ExprKind::Index { .. } => true,
+                ExprKind::Ident(_) => e == callee,
+                _ => false,
+            };
+            let is_any = |entry: &Provisional| entry.raw == u64::from(TypeId::ANY.0);
+            if is_access && (self.provisional.get(&Query::Expr(file, e))).is_some_and(is_any) {
+                (self.p.accesses_of_any_in_cycles).insert(&self.task, (file, e), (), stored);
+            }
+        }
     }
 
     /// What `assignContextualParameterTypes` assigns in a cycle isn't stored, so the next resolution of such a call assigns it

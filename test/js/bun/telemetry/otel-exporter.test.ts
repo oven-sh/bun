@@ -1606,22 +1606,20 @@ describe.concurrent("OTLP/HTTP exporter", () => {
   });
 
   test("workers that end send no request of their own", async () => {
-    let posts = 0;
-    using hangs = Bun.serve({ port: 0, idleTimeout: 0, fetch: () => (posts++, new Promise<Response>(() => {})) });
+    using c = collector();
     const { exitCode } = await run(
       `if (Bun.isMainThread) {
          for (let i = 0; i < 5; i++) await new Promise(resolve => new Worker(import.meta.path).addEventListener("close", resolve));
        } else {
          Bun.otel.span("s", () => {});
        }`,
-      {
-        BUN_OTEL: "1",
-        OTEL_EXPORTER_OTLP_ENDPOINT: hangs.url.href,
-        OTEL_BSP_SCHEDULE_DELAY: "600000",
-        OTEL_BSP_EXPORT_TIMEOUT: "300",
-      },
+      { ...neverTimesOut, BUN_OTEL: "1", OTEL_EXPORTER_OTLP_ENDPOINT: c.url, OTEL_BSP_SCHEDULE_DELAY: "600000" },
     );
-    expect([exitCode, posts]).toEqual([0, 1]);
+    expect({ posts: c.received.length, spans: c.spans().length, exitCode }).toEqual({
+      posts: 1,
+      spans: 5,
+      exitCode: 0,
+    });
   });
 
   test.skipIf(isWindows)("exit does not wait past the timeout for a console exporter that cannot write", async () => {

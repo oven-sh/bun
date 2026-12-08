@@ -1385,6 +1385,17 @@ describe("Bun.build", () => {
     ).toThrow();
   });
 
+  test.concurrent("a plugin's namespace can have @ and not $, and the error says so", async () => {
+    const build = async (namespace: string) =>
+      Bun.build({
+        entrypoints: ["/a.js"],
+        files: { "/a.js": "" },
+        plugins: [{ name: "a", setup: build => void build.onLoad({ filter: /(?!)/, namespace }, () => undefined) }],
+      });
+    expect((await build("@scope/a_b-1")).success).toBe(true);
+    await expect(build("$a")).rejects.toThrow('namespace can only contain letters, digits, "/", "@", "_" and "-"');
+  });
+
   test.concurrent("non-object plugins throw invalid argument errors", () => {
     for (const plugin of [null, undefined, 1, "hello", true, false, Symbol.for("hello")]) {
       expect(() => {

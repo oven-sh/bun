@@ -73,12 +73,14 @@ declare namespace HTMLRewriterTypes {
     /**
      * The tag name in lowercase (e.g. "div", "span").
      *
-     * Assigning a new name rewrites the start and end tags only. The
-     * contents are not re-parsed, so the new name should have the same
-     * content model as the old one. Renaming a `<script>`, `<style>`,
-     * `<textarea>`, `<title>` or other raw-text element to an ordinary
-     * element such as `<div>` makes a browser parse its former text
-     * contents as markup. The reverse turns child markup into text.
+     * An assignment renames the start tag and the end tag. Bun does not read
+     * the contents again, so give the element a name whose contents an HTML
+     * parser reads the same way. If you rename a `<script>`, `<style>`,
+     * `<textarea>`, `<title>` or another element whose contents are text
+     * to a name such as `div`, a browser reads the tags in that text as
+     * markup. {@link removeAndKeepContent} lists these elements. If you
+     * rename a `<div>` to `textarea`, a browser reads its child elements
+     * as text.
      */
     tagName: string;
     /** Iterator for the element's attributes */
@@ -116,17 +118,19 @@ declare namespace HTMLRewriterTypes {
     /** Remove this element and its contents */
     remove(): Element;
     /**
-     * Remove this element's start and end tags but keep its contents.
+     * Remove the start tag and the end tag of this element, and keep its
+     * contents. Bun writes the contents as they are.
      *
-     * The contents are written out unchanged. Some elements hold text that
-     * the HTML parser does not read as markup: `<script>`, `<style>`,
-     * `<textarea>`, `<title>`, `<noscript>`, `<iframe>`, `<xmp>`,
-     * `<noembed>`, `<noframes>` and `<plaintext>`. Once the tags are gone,
-     * a browser parses that text as markup. For example, unwrapping
-     * `<textarea><img src=x onerror="..."></textarea>` yields a live
-     * `<img>`. A sanitizer should {@link Element.remove | remove()} these
-     * elements, or escape their text in a `text` handler, rather than
-     * unwrap them.
+     * HTMLRewriter reads the contents of these HTML elements as text, not as
+     * markup: `<script>`, `<style>`, `<textarea>`, `<title>`, `<noscript>`,
+     * `<iframe>`, `<xmp>`, `<noembed>`, `<noframes>` and `<plaintext>`. No
+     * `element` handler runs for a tag in that text. After this call the
+     * text is no longer inside the element, and a browser reads the tags in
+     * it as markup: `<textarea><img src=x onerror=run()></textarea>` becomes
+     * `<img src=x onerror=run()>`, and the browser calls `run()`.
+     *
+     * If your handler calls this method on every element that is not on an
+     * allowlist, call {@link remove} on these ten elements in that handler.
      */
     removeAndKeepContent(): Element;
     /** Set the inner content of this element */

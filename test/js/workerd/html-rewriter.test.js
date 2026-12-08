@@ -3743,73 +3743,96 @@ describe("tagName, endTag.name, and comment.text setters", () => {
   });
 });
 
-// The documented contract (packages/bun-types/html-rewriter.d.ts,
-// docs/runtime/html-rewriter.mdx): unwrapping or renaming rewrites the
-// element's own tags only. The contents of a raw-text element are not
-// re-parsed or escaped, and the documented text-handler recipe is what
-// escapes them.
-describe("raw-text element contents pass through removeAndKeepContent and tagName unchanged", () => {
-  const unwrap = selector =>
-    new HTMLRewriter().on(selector, {
-      element(el) {
-        el.removeAndKeepContent();
-      },
-    });
+// "Raw Text Elements" in docs/runtime/html-rewriter.mdx and the JSDoc of Element.tagName and
+// Element.removeAndKeepContent() state what this block pins.
+describe("raw text elements", () => {
+  const contents = "<img src=x onerror=run()>a &amp; b<i>y</i>";
 
-  it("removeAndKeepContent emits RCDATA, RAWTEXT and script contents verbatim", () => {
+  // Reports the output and every element handler call for a tag inside the rewritten element.
+  function rewrite(html, selector, element) {
+    const calls = [];
+    const output = new HTMLRewriter()
+      .on(selector, { element })
+      .on("img, i, g", {
+        element(el) {
+          calls.push(el.tagName);
+        },
+      })
+      .transform(html);
+    return { output, calls };
+  }
+  const untouched = () => {};
+  const removeAndKeepContent = el => {
+    el.removeAndKeepContent();
+  };
+  const renameTo = name => el => {
+    el.tagName = name;
+  };
+  const remove = el => {
+    el.remove();
+  };
+
+  it.each(["script", "style", "textarea", "title", "noscript", "iframe", "xmp", "noembed", "noframes"])(
+    "the contents of <%s> are text",
+    name => {
+      const html = `<p>before</p><${name}>${contents}</${name}><p>after</p>`;
+      expect({
+        untouched: rewrite(html, name, untouched),
+        removeAndKeepContent: rewrite(html, name, removeAndKeepContent),
+        tagName: rewrite(html, name, renameTo("div")),
+        remove: rewrite(html, name, remove),
+      }).toEqual({
+        untouched: { output: html, calls: [] },
+        removeAndKeepContent: { output: `<p>before</p>${contents}<p>after</p>`, calls: [] },
+        tagName: { output: `<p>before</p><div>${contents}</div><p>after</p>`, calls: [] },
+        remove: { output: "<p>before</p><p>after</p>", calls: [] },
+      });
+    },
+  );
+
+  it("the rest of the input is the text of <plaintext>", () => {
+    const rest = `${contents}</plaintext><p>after</p>`;
+    const html = `<p>before</p><plaintext>${rest}`;
     expect({
-      textarea: unwrap("textarea").transform("<textarea><script>alert(1)</script></textarea><p>n</p>"),
-      style: unwrap("style").transform(`<div><style>a{content:'</sty'}</style><i>x</i></div>`),
-      noscript: unwrap("noscript").transform('<noscript><img src="a.png"></noscript>'),
-      script: unwrap("script").transform('<script>if(a<b)document.write("<p id=9>")</script>'),
+      untouched: rewrite(html, "plaintext", untouched),
+      removeAndKeepContent: rewrite(html, "plaintext", removeAndKeepContent),
+      tagName: rewrite(html, "plaintext", renameTo("div")),
+      remove: rewrite(html, "plaintext", remove),
     }).toEqual({
-      textarea: "<script>alert(1)</script><p>n</p>",
-      style: `<div>a{content:'</sty'}<i>x</i></div>`,
-      noscript: '<img src="a.png">',
-      script: 'if(a<b)document.write("<p id=9>")',
+      untouched: { output: html, calls: [] },
+      removeAndKeepContent: { output: `<p>before</p>${rest}`, calls: [] },
+      tagName: { output: `<p>before</p><div>${rest}`, calls: [] },
+      remove: { output: "<p>before</p>", calls: [] },
     });
   });
 
-  it("tagName assignment does not re-parse or escape the contents", () => {
-    const out = new HTMLRewriter()
-      .on("script", {
-        element(el) {
-          el.tagName = "div";
-        },
-      })
-      .transform('<script>if(a<b)document.write("<p id=9>")</script>');
-    expect(out).toBe('<div>if(a<b)document.write("<p id=9>")</div>');
+  it("the contents of a <div> are markup, also after a rename to textarea", () => {
+    const html = `<div>${contents}</div>`;
+    expect({
+      untouched: rewrite(html, "div", untouched),
+      tagName: rewrite(html, "div", renameTo("textarea")),
+    }).toEqual({
+      untouched: { output: html, calls: ["img", "i"] },
+      tagName: { output: `<textarea>${contents}</textarea>`, calls: ["img", "i"] },
+    });
   });
 
-  it("a text handler on the same selector escapes the kept contents", () => {
-    // text.replace(text.text) re-emits each chunk as text, which escapes <, > and &.
-    const escaped = new HTMLRewriter()
-      .on("style, textarea", {
-        element(el) {
-          el.removeAndKeepContent();
-        },
-        text(t) {
-          if (!t.removed && t.text) t.replace(t.text);
-        },
-      })
-      .transform(
-        `<style>p{content:"</sty"} b &amp; c</style><textarea><img src=x onerror="alert(1)"></textarea><p>n</p>`,
-      );
-    expect(escaped).toBe(`p{content:"&lt;/sty"} b &amp;amp; c&lt;img src=x onerror="alert(1)"&gt;<p>n</p>`);
+  it.each(["svg", "math"])("inside <%s> the contents of these elements are markup", ns => {
+    const calls = ["style", "script", "title", "textarea"].map(
+      name => rewrite(`<${ns}><${name}><g></g></${name}></${ns}>`, name, untouched).calls,
+    );
+    expect(calls).toEqual([["g"], ["g"], ["g"], ["g"]]);
+  });
 
-    // For RCDATA (textarea, title) entities are already live, so escaping "<" alone
-    // with { html: true } matches what the DOM would serialize.
-    const rcdata = new HTMLRewriter()
-      .on("textarea, title", {
-        element(el) {
-          el.removeAndKeepContent();
-        },
-        text(t) {
-          if (!t.removed) t.replace(t.text.replaceAll("<", "&lt;"), { html: true });
-        },
-      })
-      .transform('<title>a &amp; b <i>x</i></title><textarea><img src=x onerror="alert(1)"></textarea>');
-    expect(rcdata).toBe('a &amp; b &lt;i>x&lt;/i>&lt;img src=x onerror="alert(1)">');
+  it("the example in the docs", () => {
+    const input = "<textarea><img src=x onerror=run()></textarea>";
+    expect({
+      removeAndKeepContent: rewrite(input, "textarea", removeAndKeepContent).output,
+      tagName: rewrite(input, "textarea", renameTo("div")).output,
+    }).toEqual({
+      removeAndKeepContent: "<img src=x onerror=run()>",
+      tagName: "<div><img src=x onerror=run()></div>",
+    });
   });
 });
 

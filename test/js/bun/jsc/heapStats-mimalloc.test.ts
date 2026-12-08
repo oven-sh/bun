@@ -1,6 +1,7 @@
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir, tls } from "harness";
+import { statSync, symlinkSync } from "node:fs";
 
 describe("heapStats() mimalloc integration", () => {
   test("mimalloc aggregate stats are present", () => {
@@ -559,6 +560,22 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
     expect(JSON.parse(stdout)).toEqual({ last: 1, after: "EFAULT", freed: "EFAULT" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(isWindows)("writes a heap profile for its owner alone, and not through a symbolic link", async () => {
+    using dir = tempDir("native-heap-profile", { other: "intact" });
+    symlinkSync("other", `${dir}/native.0001.heap`);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `console.log(Array.from({ length: 9 }, () => new ArrayBuffer(32 << 20)).length)`],
+      cwd: String(dir),
+      env: { ...bunEnv, MIMALLOC_PROFILE: "native", MIMALLOC_PROFILE_ALLOC_INTERVAL: "64MiB" },
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("9\n");
+    expect(await Bun.file(`${dir}/other`).text()).toBe("intact");
+    expect(statSync(`${dir}/native.0002.heap`).mode & 0o777).toBe(0o600);
     expect(exitCode).toBe(0);
   });
 

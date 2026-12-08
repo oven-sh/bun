@@ -142,10 +142,8 @@ pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
     cfg_select! {
         all(any(target_os = "linux", target_os = "android"), not(miri)) => {
             let start = map(hint, size, protection, libc::MAP_NORESERVE)?;
-            // For this mapping only, so that child processes keep the system's policy.
             if !Opt::AllowThp.is_on() {
-                // SAFETY: this advice does not change what the memory holds.
-                unsafe { advise(start, size, libc::MADV_NOHUGEPAGE) };
+                avoid_huge_pages(start, size);
             }
             Some(start)
         }
@@ -214,6 +212,15 @@ unsafe fn advise(start: usize, size: usize, advice: c_int) -> bool {
     !cfg!(miri) && unsafe { libc::madvise(at(start), size, advice) } == 0
 }
 
+/// For this range only, so that child processes keep the system's policy.
+pub(crate) fn avoid_huge_pages(_start: usize, _size: usize) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: this advice does not change what the memory holds.
+    unsafe {
+        advise(_start, _size, libc::MADV_NOHUGEPAGE)
+    };
+}
+
 pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     // SAFETY: this advice does not change what the memory holds.
@@ -280,6 +287,11 @@ pub(crate) fn now() -> u64 {
         time.assume_init()
     };
     time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
+}
+
+/// Other threads run until the process is gone.
+pub(crate) fn were_other_threads_killed() -> bool {
+    false
 }
 
 pub(crate) fn yield_now() {
@@ -410,6 +422,19 @@ pub(crate) fn random() -> u64 {
     value
 }
 
+/// Whether the process has more rights than whoever made its environment.
+pub(crate) fn is_elevated() -> bool {
+    // SAFETY: no preconditions.
+    unsafe {
+        cfg_select! {
+            any(target_os = "linux", target_os = "android") => {
+                libc::getauxval(libc::AT_SECURE) != 0
+            }
+            _ => libc::issetugid() != 0,
+        }
+    }
+}
+
 /// Calls `each` with every `NAME=value` that starts with `prefix`, in any case.
 pub(crate) fn for_each_variable(prefix: &[u8], each: &mut dyn FnMut(&[u8])) {
     unsafe extern "C" {
@@ -452,7 +477,7 @@ impl File {
     fn with_flags(path: &CStr, flags: c_int) -> Option<File> {
         let _errno = keep_errno();
         // SAFETY: the path is a C string.
-        let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC, 0o644) };
+        let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC, 0o600) };
         (fd >= 0).then(|| File(fd))
     }
 
@@ -461,7 +486,10 @@ impl File {
     }
 
     pub(crate) fn create(path: &CStr) -> Option<File> {
-        File::with_flags(path, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC)
+        File::with_flags(
+            path,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW,
+        )
     }
 
     /// Empty at the end of the file, or after an error.

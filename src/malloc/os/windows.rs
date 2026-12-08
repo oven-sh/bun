@@ -1,6 +1,7 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::ptr::{self, with_exposed_provenance_mut as at};
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::{AtomicPtr, AtomicU32};
 
 use super::{ProcessInfo, Purged};
 use crate::options::Opt;
@@ -149,7 +150,28 @@ extern "system" fn on_tls_event(_module: usize, reason: u32, _reserved: usize) {
 #[unsafe(link_section = ".CRT$XLY")]
 static TLS_CALLBACK: extern "system" fn(usize, u32, usize) = on_tls_event;
 
-pub(crate) fn init() {}
+/// `RtlDllShutdownInProgress`, which is in no import library.
+static IS_SHUTTING_DOWN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+pub(crate) fn init() {
+    let _error = keep_last_error();
+    let (library, name) = (c"ntdll.dll".as_ptr(), c"RtlDllShutdownInProgress".as_ptr());
+    // SAFETY: the names are C strings.
+    let function = unsafe { GetProcAddress(GetModuleHandleA(library), name) };
+    IS_SHUTTING_DOWN.store(function.cast_mut(), Relaxed);
+}
+
+/// `ExitProcess` does that first, and then runs destructors on its own thread.
+pub(crate) fn were_other_threads_killed() -> bool {
+    // SAFETY: the pointer is null or a function of this type.
+    let function: Option<extern "system" fn() -> u8> =
+        unsafe { core::mem::transmute(IS_SHUTTING_DOWN.load(Relaxed)) };
+    function.is_some_and(|it| it() != 0)
+}
+
+pub(crate) fn is_elevated() -> bool {
+    false
+}
 
 pub(crate) fn call_at_thread_exit(_: &'static Thread) {
     // Keeps the linker from dropping it.
@@ -252,6 +274,8 @@ pub(crate) unsafe fn protect(start: usize, size: usize) -> bool {
     // SAFETY: the range is the caller's, and nothing uses it.
     unsafe { VirtualFree(at(start), size, MEM_DECOMMIT) != 0 }
 }
+
+pub(crate) fn avoid_huge_pages(_start: usize, _size: usize) {}
 
 pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {}
 

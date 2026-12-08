@@ -6,6 +6,7 @@ use crate::cell::{Link, Plain};
 use crate::class::SLICE_SHIFT;
 use crate::lock::Lock;
 use crate::meta::{self, Record};
+use crate::os;
 use crate::page::Page;
 
 const REGION_SHIFT: usize = if cfg!(miri) { 22 } else { 26 };
@@ -28,6 +29,14 @@ static REGIONS: [Link<Region>; BUCKETS] = [const { Link::none() }; BUCKETS];
 /// Indexed by the low bits of an address. The first region to want a part of it has its records there.
 static DIRECT: [Records; DIRECT_REGIONS] = [Records::ZERO; DIRECT_REGIONS];
 static DIRECT_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn init() {
+    let (page, start) = (os::page_size(), DIRECT.as_ptr().expose_provenance());
+    os::avoid_huge_pages(
+        start.next_multiple_of(page),
+        size_of_val(&DIRECT).saturating_sub(page),
+    );
+}
 
 /// The record of the slice, or of any other.
 #[inline(always)]

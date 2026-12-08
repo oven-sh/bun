@@ -14,7 +14,7 @@ use crate::options::{self, Opt};
 use crate::page::Page;
 use crate::shard::Shard;
 use crate::spares::Spares;
-use crate::{arena, os, sample, scavenger, slab, stats, sweep};
+use crate::{arena, map, os, sample, scavenger, slab, stats, sweep};
 
 #[repr(C)]
 pub(crate) struct Thread {
@@ -84,6 +84,7 @@ pub(crate) fn init_process() {
     if cfg!(bun_hardened) {
         slab::ORDER_KEY.set(os::random() | 1);
     }
+    map::init();
     arena::reserve_at_start();
     IS_DONE.store(true, Release);
     drop(guard);
@@ -238,7 +239,7 @@ impl Thread {
 mod fork {
     use super::*;
     use crate::shard::SHARDS;
-    use crate::{bitmap, heap, map, meta, orphans, profile};
+    use crate::{bitmap, heap, meta, orphans, profile};
 
     /// Once these are held, no record is added.
     static OUTER: [&Lock; 4] = [&INIT_LOCK, &THREADS.lock, &HEAPS.lock, &SHARDS.lock];
@@ -255,6 +256,8 @@ mod fork {
     }
 
     pub(super) extern "C" fn prepare() {
+        // Another library's handler may allocate next, and only a thread with a record can enter its own locks.
+        _ = Thread::current();
         OUTER.into_iter().for_each(Lock::hold);
         inner().for_each(Lock::hold);
     }
@@ -266,5 +269,35 @@ mod fork {
     pub(super) extern "C" fn child() {
         scavenger::did_fork();
         parent();
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    extern crate std;
+
+    use super::*;
+
+    #[test]
+    fn a_free_does_not_start_an_ended_thread_again() {
+        let body = || {
+            Thread::current_unless_ended().unwrap().end();
+            let is_ended = Thread::current_unless_ended().is_none();
+            assert!(Thread::current().is_some() && is_ended);
+        };
+        std::thread::scope(|scope| scope.spawn(body).join().unwrap());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_later_fork_handler_can_make_a_threads_first_allocation() {
+        init_process();
+        let body = || {
+            fork::prepare();
+            let block = crate::mi_malloc(8);
+            fork::parent();
+            assert!(!block.is_null());
+        };
+        std::thread::scope(|scope| scope.spawn(body).join().unwrap());
     }
 }

@@ -78,6 +78,13 @@ pub(crate) fn purge_if_nobody_else_will() {
     }
 }
 
+/// For a process that went idle. The delay is for memory that is about to be used again.
+fn purge_at_once() {
+    if PURGE_AT.swap(0, SeqCst) != 0 {
+        arena::purge(true);
+    }
+}
+
 fn purge_if_due() {
     let at = PURGE_AT.load(SeqCst);
     if at != 0 && at <= os::now() && PURGE_AT.compare_exchange(at, 0, SeqCst, SeqCst).is_ok() {
@@ -104,7 +111,8 @@ pub(crate) fn park(thread: &Thread) -> bool {
     if !thread.is_started() || !start() {
         return false;
     }
-    thread.park.store(PARKED, SeqCst);
+    // Not a store: a thread that is already parked may be in the middle of a sweep.
+    change(thread, RUNNING, PARKED);
     if !A_THREAD_PARKED.load(SeqCst) {
         A_THREAD_PARKED.store(true, SeqCst);
     }
@@ -146,7 +154,9 @@ pub(crate) fn sweep_this_thread() {
     let thread = os::tls::get();
     if thread.is_started() {
         sweep::run(thread, false, &|| false);
-        purge_if_nobody_else_will();
+        if STATE.get() != STARTED {
+            purge_at_once();
+        }
     }
 }
 
@@ -184,9 +194,8 @@ pub(crate) fn run() -> ! {
         let is_busy = now < poll_at;
         IS_POLLING.store(is_busy, SeqCst);
         let mut due = sweep_parked_threads(now, is_busy);
-        if went_idle && PURGE_AT.swap(0, SeqCst) != 0 {
-            // The delay is for memory that is about to be used again.
-            arena::purge(true);
+        if went_idle {
+            purge_at_once();
         }
         purge_if_due();
         if is_busy {
@@ -197,5 +206,20 @@ pub(crate) fn run() -> ! {
         }
         let timeout = (due != u64::MAX).then(|| due.saturating_sub(os::now()).clamp(1, 30_000));
         os::wait(&WAKE, 0, timeout.map(|it| it as u32));
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use crate::meta::Record;
+
+    #[test]
+    fn parking_again_does_not_hide_a_sweep() {
+        static THREAD: Thread = Thread::ZERO;
+        THREAD.number.set(u32::MAX);
+        THREAD.park.set(BEING_SWEPT);
+        assert!(park(&THREAD));
+        assert_eq!(THREAD.park.get(), BEING_SWEPT);
     }
 }

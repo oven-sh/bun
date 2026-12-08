@@ -51,6 +51,8 @@ impl Lock {
             } else if spins < 100 {
                 spins += 1;
                 core::hint::spin_loop();
+            } else if os::were_other_threads_killed() {
+                return Guard(None);
             } else if (self.0)
                 .compare_exchange(state, state | AWAITED, Relaxed, Relaxed)
                 .is_ok()

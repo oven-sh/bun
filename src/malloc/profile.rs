@@ -53,7 +53,8 @@ pub(crate) fn is_on() -> bool {
 
 pub(crate) fn start(name: &[u8]) {
     let name = name.strip_suffix(b".heap").unwrap_or(name);
-    let profile = (1..256).contains(&name.len()).then(meta::zeroed::<Profile>);
+    let is_allowed = (1..256).contains(&name.len()) && !os::is_elevated();
+    let profile = is_allowed.then(meta::zeroed::<Profile>);
     let Some(profile) = profile.flatten() else {
         return report::warn(format_args!("cannot start the profiler"));
     };

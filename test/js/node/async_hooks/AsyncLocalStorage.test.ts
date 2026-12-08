@@ -1638,9 +1638,13 @@ test.concurrent.each(["throw", "strict"])(
     await using proc = Bun.spawn({
       cmd: [bunExe(), "--no-warnings", "--unhandled-rejections=" + mode, "-e", script],
       env: bunEnv,
-      stderr: "inherit",
+      stderr: "pipe",
     });
-    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["a\nundefined\nb\n", 0]);
+    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([
+      "a\nundefined\nb\n",
+      "",
+      0,
+    ]);
   },
 );
 
@@ -1664,9 +1668,14 @@ test.concurrent(
     const als = new (require("node:async_hooks").AsyncLocalStorage)();
     process.on("uncaughtException", () => console.log(als.getStore()));
     als.run("queued", () => queueMicrotask(() => { als.enterWith("entered"); throw new Error(); }));
-    queueMicrotask(() => console.log(als.getStore()));`;
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
-    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["queued\nundefined\n", 0]);
+    queueMicrotask(() => console.log(als.getStore()));
+    process.on("beforeExit", () => console.log(als.getStore()));`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([
+      "queued\nundefined\nundefined\n",
+      "",
+      0,
+    ]);
   },
 );
 
@@ -1693,8 +1702,8 @@ test.concurrent("an unhandledRejection handler reads the store of what passed th
     for (const form in forms) for (const source in sources) add(form + " " + source, () => forms[form](sources[source]));
     add("fs.promises", () => require("node:fs").promises.stat(__filename + "/missing"));
     setImmediate(() => als.run("other", pending.reject, new Error()));`;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
-  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["[]\n", 0]);
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["[]\n", "", 0]);
 });
 
 // node runs 'uncaughtException' handlers inside the async context the failing callback was STARTED in:

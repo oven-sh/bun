@@ -59,9 +59,7 @@ describe("static initializers", () => {
       .map(a => a.trim())
       .filter(line => line.includes("running initializer") && line.includes(bunExe()));
 
-    // mimalloc v3 on darwin (MI_OSX_ZONE=OFF in scripts/build/deps/mimalloc.ts —
-    // zone override breaks NAPI addons) contributes two: __GLOBAL__sub_I_static.c
-    // and mi_process_attach. CPU feature detection reads cpuid directly
+    // CPU feature detection reads cpuid directly
     // (CPUFeatures.cpp), so x86_64 has no ___cpu_indicator_init from
     // __builtin_cpu_supports. Removals are wins; only additions are regressions.
     expect(

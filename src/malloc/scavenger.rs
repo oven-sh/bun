@@ -1,0 +1,201 @@
+//! The thread that purges free slices when they are due, and sweeps the threads that are parked.
+
+use core::sync::atomic::Ordering::{Acquire, Release, SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
+
+use crate::cell::Plain;
+use crate::options::Opt;
+use crate::sweep::{self, interval};
+use crate::thread::{THREADS, Thread};
+use crate::{arena, os};
+
+const NOT_STARTED: u8 = 0;
+const STARTED: u8 = 1;
+const UNAVAILABLE: u8 = 2;
+static STATE: AtomicU8 = AtomicU8::new(NOT_STARTED);
+
+/// The values of `Thread::park`.
+const RUNNING: u8 = 0;
+const PARKED: u8 = 1;
+const PARKED_AND_SWEPT: u8 = 2;
+const BEING_SWEPT: u8 = 3;
+const WAITING_FOR_SWEEP: u8 = 4;
+
+static WAKE: AtomicU32 = AtomicU32::new(0);
+/// 0 if no purge is scheduled.
+static PURGE_AT: AtomicU64 = AtomicU64::new(0);
+static A_THREAD_PARKED: AtomicBool = AtomicBool::new(false);
+/// Threads park so often that the scavenger looks by itself instead of being woken.
+static IS_POLLING: AtomicBool = AtomicBool::new(false);
+
+/// Returns whether the scavenger's thread runs.
+#[inline]
+pub(crate) fn start() -> bool {
+    #[cold]
+    fn spawn() {
+        let is_first = STATE.compare_exchange(NOT_STARTED, STARTED, SeqCst, SeqCst);
+        let is_wanted = Opt::Scavenger.is_on() && Opt::PurgeDelay.get() > 0;
+        if is_first.is_ok() && !(is_wanted && os::spawn_scavenger()) {
+            STATE.set(UNAVAILABLE);
+        }
+    }
+    if STATE.get() == NOT_STARTED {
+        spawn();
+    }
+    STATE.get() == STARTED
+}
+
+#[cfg(unix)]
+pub(crate) fn did_fork() {
+    STATE.set(NOT_STARTED);
+    IS_POLLING.set(false);
+}
+
+fn wake() {
+    if STATE.get() == STARTED && WAKE.swap(1, SeqCst) == 0 {
+        os::wake(&WAKE);
+    }
+}
+
+#[inline]
+pub(crate) fn schedule_purge() {
+    #[cold]
+    fn schedule() {
+        let delay = (Opt::PurgeDelay.amount()).saturating_mul(Opt::ArenaPurgeMult.amount());
+        let at = os::now().saturating_add(delay.max(1) as u64);
+        if PURGE_AT.compare_exchange(0, at, SeqCst, SeqCst).is_ok() {
+            wake();
+        }
+    }
+    if PURGE_AT.load(SeqCst) == 0 && Opt::PurgeDelay.get() >= 0 {
+        schedule();
+    }
+}
+
+pub(crate) fn purge_if_nobody_else_will() {
+    if STATE.get() != STARTED {
+        purge_if_due();
+    }
+}
+
+fn purge_if_due() {
+    let at = PURGE_AT.load(SeqCst);
+    if at != 0 && at <= os::now() && PURGE_AT.compare_exchange(at, 0, SeqCst, SeqCst).is_ok() {
+        arena::purge(false);
+    }
+}
+
+/// Without the scavenger's thread, the threads that free look at the clock now and then.
+#[inline]
+pub(crate) fn did_release(slices: usize) {
+    static SINCE_LAST_LOOK: AtomicUsize = AtomicUsize::new(0);
+    if STATE.get() != STARTED {
+        let slices = SINCE_LAST_LOOK.get() + slices;
+        SINCE_LAST_LOOK.set(if slices < 16 { slices } else { 0 });
+        if slices >= 16 {
+            purge_if_due();
+        }
+    }
+}
+
+/// After `true`, the thread must not allocate or free until `unpark`.
+#[inline]
+pub(crate) fn park(thread: &Thread) -> bool {
+    if !thread.is_started() || !start() {
+        return false;
+    }
+    thread.park.store(PARKED, SeqCst);
+    if !A_THREAD_PARKED.load(SeqCst) {
+        A_THREAD_PARKED.store(true, SeqCst);
+    }
+    if !IS_POLLING.load(SeqCst) {
+        wake();
+    }
+    true
+}
+
+#[inline]
+pub(crate) fn unpark(thread: &Thread) {
+    let leave = |state| match state {
+        PARKED | PARKED_AND_SWEPT => Some(RUNNING),
+        BEING_SWEPT => Some(WAITING_FOR_SWEEP),
+        _ => None,
+    };
+    if thread.park.try_update(Acquire, Acquire, leave) == Ok(BEING_SWEPT) {
+        while thread.park.load(Acquire) != RUNNING {
+            os::yield_now();
+        }
+    }
+}
+
+#[inline]
+fn change(thread: &Thread, from: u8, to: u8) -> bool {
+    thread.park.load(SeqCst) == from
+        && (thread.park.compare_exchange(from, to, SeqCst, SeqCst)).is_ok()
+}
+
+/// For a thread with pages in its inbox, in case it sleeps.
+#[inline]
+pub(crate) fn sweep_again(thread: &Thread) {
+    if change(thread, PARKED_AND_SWEPT, PARKED) {
+        wake();
+    }
+}
+
+pub(crate) fn sweep_this_thread() {
+    let thread = os::tls::get();
+    if thread.is_started() {
+        sweep::run(thread, false, &|| false);
+        purge_if_nobody_else_will();
+    }
+}
+
+/// Returns when the next of them is due.
+fn sweep_parked_threads(now: u64, is_busy: bool) -> u64 {
+    let mut due = u64::MAX;
+    for thread in THREADS.all() {
+        if thread.next_epoch_at.get() <= now && change(thread, PARKED, BEING_SWEPT) {
+            let is_done = sweep::run(thread, is_busy, &|| thread.park.get() != BEING_SWEPT);
+            if !change(thread, BEING_SWEPT, PARKED_AND_SWEPT) {
+                thread.park.store(RUNNING, Release);
+            } else if !is_done || !thread.inbox.is_empty() {
+                change(thread, PARKED_AND_SWEPT, PARKED);
+            }
+        }
+        if thread.park.load(SeqCst) == PARKED {
+            due = due.min(thread.next_epoch_at.get());
+        }
+    }
+    due
+}
+
+pub(crate) fn run() -> ! {
+    let mut last_park: Option<u64> = None;
+    let mut poll_at = 0;
+    loop {
+        WAKE.swap(0, SeqCst);
+        let now = os::now();
+        let mut went_idle = false;
+        if A_THREAD_PARKED.swap(false, SeqCst) {
+            went_idle = last_park.is_none_or(|last| now - last > 2 * interval());
+            poll_at = if went_idle { 0 } else { now + interval() };
+            last_park = Some(now);
+        }
+        let is_busy = now < poll_at;
+        IS_POLLING.store(is_busy, SeqCst);
+        let mut due = sweep_parked_threads(now, is_busy);
+        if went_idle && PURGE_AT.swap(0, SeqCst) != 0 {
+            // The delay is for memory that is about to be used again.
+            arena::purge(true);
+        }
+        purge_if_due();
+        if is_busy {
+            due = due.min(poll_at);
+        }
+        if let at @ 1.. = PURGE_AT.load(SeqCst) {
+            due = due.min(at);
+        }
+        let timeout = (due != u64::MAX).then(|| due.saturating_sub(os::now()).clamp(1, 30_000));
+        os::wait(&WAKE, 0, timeout.map(|it| it as u32));
+    }
+}

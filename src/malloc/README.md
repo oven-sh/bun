@@ -1,0 +1,101 @@
+# bun_malloc
+
+Bun's memory allocator. It replaced Bun's fork of mimalloc and keeps its C interface (`mi_*`), which JavaScriptCore links
+against, and its `MIMALLOC_*` environment variables. `src/global_allocator` gives it the names `malloc` and `operator new`.
+
+The one big difference from mimalloc: **nothing about a block is stored in or next to it.** There are no free lists. A bit
+in a separate mapping says whether a block is live. So
+
+- `free` knows exactly whether it was given a live block,
+- an overflow or a write to a freed block cannot steer the allocator,
+- free memory is never touched, and any free part of a page can go back to the system,
+- the allocator's logic deals in integers and atomics, and is safe Rust.
+
+The price is a longer fast path. A loop that does nothing but allocate and free one small block is slower than with
+mimalloc.
+
+## Layout
+
+| Name  | What it is                                                                        | File       |
+| ----- | --------------------------------------------------------------------------------- | ---------- |
+| arena | Reserved address space, handed out in slices of 64 KiB without a lock             | `arena.rs` |
+| page  | One or more slices, with a record of 64 bytes and a bitmap                        | `page.rs`  |
+| slab  | A page of one slice with equal blocks of up to 16 KiB                             | `slab.rs`  |
+| runs  | A page of up to 64 units, with blocks of any number of units, up to 512 KiB       | `run.rs`   |
+| huge  | A page that is one block. It can grow and shrink where it is                      | `huge.rs`  |
+| heap  | A set of blocks that can be freed at once. Any thread can allocate in it          | `heap.rs`  |
+| shard | The pages that one thread has of one heap                                         | `shard.rs` |
+| map   | From an address to its page's record. The first 4 GiB take one shift and one mask | `map.rs`   |
+
+## Who may change a page
+
+`Page::list` says where a page is, and so who may change its live bits.
+
+| `List`                    | Who                                                 |
+| ------------------------- | --------------------------------------------------- |
+| `CURRENT`, a shard's list | `Page::thread`, with plain stores                   |
+| `LOOSE`, an orphans' list | Nobody, until a thread gets it from `orphans::hold` |
+| `HELD`                    | The one thread that has it in hand                  |
+
+Every other thread frees a block by setting its bit in a second, _remote_ bitmap, and then `has_remote`. Whoever puts a page
+down publishes its list and then reads `has_remote`. Both are `SeqCst`, so one of the two sees the other. If the free changes
+where the page belongs, the freeing thread moves an orphan itself, and posts any other page to its thread's inbox.
+
+After a remote free sets its bit, the page can end and its record can become another page's. Everything the free does from
+there on has to be harmless to any page, and `orphans::hold` can fail for any orphan at any time.
+
+A page that a thread fills in one go becomes an orphan, so that it can be released while that thread sleeps. The thread
+takes it back if it frees in it.
+
+## Giving memory back
+
+The scavenger's thread purges slices that have been free for `purge_delay`. A thread that is about to block calls
+`mi_on_thread_idle_start`, and the scavenger _sweeps_ it while it sleeps: it releases the thread's empty pages and discards
+the free parts of the others (`sweep.rs`).
+
+## Locks
+
+No fast path takes one. `thread::fork` has all of them in the order in which they nest.
+
+## `unsafe`
+
+Records live in memory that is never unmapped and never reused for another type (`meta.rs`), and every field that changes is
+an atomic (`cell.rs`). So a record is a plain `&'static`, and a race or a stale reference is not undefined behavior. `lib.rs`
+marks the modules that cannot have `unsafe`. A logic error in them can still hand out a block twice.
+
+What is left is system calls (`os/`), the C interface (`capi.rs`, `global.rs`), touching a block's bytes (`block.rs`), and
+the places that give memory away.
+
+## Hardening
+
+| Check                                                                                                    | Builds       |
+| -------------------------------------------------------------------------------------------------------- | ------------ |
+| Double free, and `realloc` or `usable_size` of a freed block, until it is reused                         | all          |
+| A pointer into a block, or to memory that is not the allocator's                                         | all          |
+| Use of a destroyed heap, until its record is reused                                                      | all          |
+| Arenas at a random address, far from the records. Bitmaps between guard pages                            | all          |
+| `MIMALLOC_GUARDED_SAMPLE_RATE=<bytes>`: a guard page after sampled blocks, which also fault after `free` | all          |
+| Blocks in random order. `free` overwrites the first 256 bytes                                            | `--hardened` |
+| A canary after each block. The size and alignment given to `mi_free_size_aligned`                        | debug, ASAN  |
+| New and freed blocks are filled                                                                          | debug        |
+| Freed blocks and the slack after a block are poisoned                                                    | ASAN         |
+
+A failed check panics. The executable's `free` and `operator delete` let memory that is not the allocator's pass, because
+shared libraries allocate some of what they are given. If another thread frees a block and its own thread frees it again, that is caught later, when the
+remote bits are merged, and before the block is handed out again.
+
+## Not carried over from mimalloc
+
+What nothing in Bun or JavaScriptCore calls: subprocesses, QSBR, NUMA affinity, most of the `mi_theap_*` functions,
+`mi_heap_delete`, `mi_heap_visit_blocks`, the output, error and deferred-free hooks, binary heap snapshots, Valgrind
+annotations and the many aliases. `MIMALLOC_PROFILE` writes the text format of `pprof` only. `options.rs` has the options.
+
+## Testing
+
+```sh
+cargo test -p bun_malloc                             # also with RUSTFLAGS=--cfg=bun_debug or --cfg=bun_hardened
+STRESS=100 cargo test -p bun_malloc --release
+MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks" \
+  cargo miri test -p bun_malloc --test allocator
+bun bench/malloc/run.ts <checkout of oven-sh/mimalloc>
+```

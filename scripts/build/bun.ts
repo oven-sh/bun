@@ -414,7 +414,7 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
 /**
  * WebKit's own executables beside bun (deps/webkit.ts jscPrograms says which,
  * and how JSC compiles them): their sources, or with the prebuilt WebKit their
- * objects out of the tarball, linked with the WebKit and mimalloc bun links and
+ * objects out of the tarball, linked with the WebKit and allocator bun links and
  * with bun's table of built-ins, which JavaScriptCore leaves to whoever links
  * it; `testaot` also with the native tests that ask that table
  * (test/aot/native). On request (`--target=jsc`). `engine-test-programs` is
@@ -453,17 +453,14 @@ function emitJscPrograms(
         ...(prefix !== undefined && { pch: prefix.pch, pchHeader: prefix.wrapperHeader, pchBases: prefix.bases }),
       });
     });
-    const from = (["WebKit", "mimalloc"] as const).map(name => deps.get(name)!);
-    const depLink = lazyDepObjects(
-      cfg,
-      from.flatMap(d => d.objects),
-    );
+    const webkit = deps.get("WebKit")!;
+    const depLink = lazyDepObjects(cfg, webkit.objects);
     if (program.name === "testaot") objects.push(...aotNativeTestObjects);
-    // What -moutline-atomics calls is in no library of MSVC's.
-    const rustCrates = [...(program.rustCrates ?? []), ...(cfg.windows && cfg.arm64 ? ["compiler_builtins"] : [])];
+    // This brings compiler_builtins too: what -moutline-atomics calls is in no library of MSVC's.
+    const rustCrates = ["bun_global_allocator", ...(program.rustCrates ?? [])];
     const exe = link(n, cfg, program.name, [...objects, ...builtinTableObjects, ...depLink.eager], {
       lazyObjects: depLink.lazy,
-      libs: [...(program.libs ?? []), ...rust.rlibsFor(rustCrates), ...from.flatMap(d => d.libs)],
+      libs: [...(program.libs ?? []), ...rust.rlibsFor(rustCrates), ...webkit.libs],
       flags: [...computeTargetLinkFlags(cfg), ...program.ldflags, ...systemLibs(cfg)],
       nice: 19,
     });

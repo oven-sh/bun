@@ -3,13 +3,6 @@
 //! resizable (via `mi_heap_realloc_aligned`), so `Vec<T, &MimallocArena>`
 //! does **not** leak the old buffer on grow. `Drop`/`reset()` bulk-free the
 //! whole heap with `mi_heap_destroy`.
-//
-// PERF NOTE: a previous iteration layered a bump-chunk allocator and a cached
-// `mi_theap_t*` here. Reverted: the theap is per-OS-thread while
-// `MimallocArena: Send`, and the bump layer caused #53599's UAF when mimalloc
-// recycled a destroyed `mi_heap_t*` slot. Plain `mi_heap_malloc` is correct.
-// If `_mi_heap_theap` thrash resurfaces in profiles, the supported fix is
-// `mi_heap_set_default(heap)` for the parse scope, not manual theap caching.
 //!
 //! The bumpalo-compatible convenience methods (`alloc`, `alloc_slice_copy`,
 //! `alloc_slice_fill_*`, `alloc_layout`) are provided so that
@@ -18,7 +11,6 @@
 
 use core::alloc::{AllocError, Allocator, Layout};
 use core::cell::{Cell, UnsafeCell};
-use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 #[cfg(debug_assertions)]
@@ -60,7 +52,7 @@ fn debug_thread_stamp() -> u64 {
 /// `Vec<T, &MimallocArena>` / `Box<T, &MimallocArena>` with real per-allocation
 /// free + realloc — the thing `bumpalo::Bump` cannot do.
 pub struct MimallocArena {
-    heap: NonNull<mimalloc::Heap>,
+    heap: &'static mimalloc::Heap,
     /// `true` when `heap` came from `mi_heap_new()` and must be
     /// `mi_heap_destroy`ed on `Drop`/`reset()`. `false` when borrowing the
     /// process-wide `mi_heap_main()` (see [`Self::borrowing_default`]) — Drop
@@ -123,7 +115,7 @@ fn discard_pages(start: usize, size: usize) {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     // SAFETY: nothing reads the pages before writing to them. If the call fails, they do not change.
     unsafe {
-        libc::madvise(start as *mut c_void, size, ADVICE);
+        libc::madvise(start as *mut core::ffi::c_void, size, ADVICE);
     }
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     let _ = (start, size);
@@ -385,10 +377,8 @@ impl Default for MimallocArena {
 impl MimallocArena {
     #[inline]
     pub fn new() -> Self {
-        let heap = mimalloc::mi_heap_new();
-        let heap = NonNull::new(heap).unwrap_or_else(|| crate::out_of_memory());
         Self {
-            heap,
+            heap: mimalloc::mi_heap_new().unwrap_or_else(|| crate::out_of_memory()),
             owns: true,
             #[cfg(debug_assertions)]
             owning_thread: AtomicU64::new(debug_thread_stamp()),
@@ -408,10 +398,8 @@ impl MimallocArena {
     /// hot, short-lived path (e.g. `Bunfig::parse` on `bun -e ''` startup).
     #[inline]
     pub fn borrowing_default() -> Self {
-        let heap = mimalloc::mi_heap_main();
-        let heap = NonNull::new(heap).unwrap_or_else(|| crate::out_of_memory());
         Self {
-            heap,
+            heap: mimalloc::mi_heap_main(),
             owns: false,
             #[cfg(debug_assertions)]
             // `mi_heap_main()` is safe to allocate from on any thread, so the
@@ -445,21 +433,10 @@ impl MimallocArena {
         }
     }
 
-    /// Raw `mi_heap_t*`.
-    ///
-    /// This is the sole accessor for the `heap` field. A `&Heap`-returning
-    /// accessor is intentionally **not** provided: `mimalloc::Heap` is an
-    /// opaque C handle whose internal state is mutated by every `mi_heap_*`
-    /// FFI call (alloc/realloc/free/collect), so holding a `&Heap` across any
-    /// such call would alias a mutated pointee. All access goes through the
-    /// raw pointer instead.
-    ///
-    /// SAFETY (invariant): `self.heap` is always a live heap obtained from
-    /// `mi_heap_new()` — non-null by `NonNull`, and destroyed exactly once in
-    /// `Drop`/`reset()`.
+    /// `Drop` and `reset()` destroy it.
     #[inline]
-    pub fn heap_ptr(&self) -> *mut mimalloc::Heap {
-        self.heap.as_ptr()
+    pub fn heap_ptr(&self) -> &'static mimalloc::Heap {
+        self.heap
     }
 
     /// Destroy the current heap (bulk-freeing all live allocations) and
@@ -469,8 +446,7 @@ impl MimallocArena {
     /// Any pointers previously returned by this arena are invalidated.
     ///
     /// `#[cold]` + `#[inline(never)]`: `mi_heap_destroy` does per-page
-    /// free-list/bitmap teardown (and, when mimalloc's stats are compiled in,
-    /// an `_mi_stats_merge_from` walk over `mi_stats_t`), so this is the slow
+    /// teardown, so this is the slow
     /// path. The hot path is `reset_retain_with_limit`'s retain branch — keep
     /// that lean by not letting this body inline up into it.
     #[cold]
@@ -486,8 +462,7 @@ impl MimallocArena {
         // invariant.
         unsafe { mimalloc::mi_heap_destroy(self.heap_ptr()) };
         self.filling.set(Filling::NOTHING);
-        let heap = mimalloc::mi_heap_new();
-        self.heap = NonNull::new(heap).unwrap_or_else(|| crate::out_of_memory());
+        self.heap = mimalloc::mi_heap_new().unwrap_or_else(|| crate::out_of_memory());
         // `&mut self` proves exclusive access; re-stamp the debug thread-lock
         // so an arena `Send`-moved to a worker and then reset there may
         // allocate on that worker.
@@ -563,32 +538,7 @@ impl MimallocArena {
     /// in this heap. Walks the heap's areas (not its individual blocks); cost
     /// is O(areas), which is cheap. Intended for GC `estimatedSize` reporting.
     pub fn allocated_bytes(&self) -> usize {
-        extern "C" fn visit(
-            _heap: *const mimalloc::Heap,
-            area: *const mimalloc::mi_heap_area_t,
-            _block: *mut c_void,
-            _block_size: usize,
-            arg: *mut c_void,
-        ) -> bool {
-            // SAFETY: mimalloc passes a valid `area` for each heap area when
-            // `visit_all_blocks == false`; `arg` is the `&mut usize` we passed.
-            unsafe {
-                let total = &mut *arg.cast::<usize>();
-                *total += (*area).used.saturating_mul((*area).full_block_size);
-            }
-            true
-        }
-        let mut total: usize = 0;
-        // SAFETY: `self.heap` is live; `visit` upholds the callback contract.
-        unsafe {
-            mimalloc::mi_heap_visit_blocks(
-                self.heap_ptr(),
-                false,
-                Some(visit),
-                (&raw mut total).cast(),
-            );
-        }
-        total
+        mimalloc::mi_heap_allocated_bytes(self.heap)
     }
 
     /// `mi_heap_malloc[_aligned]` on this
@@ -596,21 +546,17 @@ impl MimallocArena {
     #[inline]
     fn aligned_alloc(&self, len: usize, align: usize) -> *mut u8 {
         self.assert_owning_thread();
-        // SAFETY: `self.heap_ptr()` is live (`mi_heap_new()` or
-        // `mi_heap_main()`, see struct invariant).
-        unsafe { heap_alloc_maybe_aligned(self.heap_ptr(), len, align) }
+        mimalloc::mi_heap_malloc_auto_align(self.heap, len, align).cast()
     }
 
-    /// mimalloc gives a larger block a page of its own, as long as the block.
+    /// The allocator gives a larger block a page of its own, as long as the block.
     pub const MAX_SHARED_BLOCK: usize = 512 << 10;
-    /// As long and as aligned as the pages that mimalloc keeps blocks of 64 KiB to 512 KiB in.
+    /// As long as the allocator's longest shared pages.
     const CHUNK_SIZE: usize = 4 << 20;
 
     /// `size` bytes, aligned to 16, in a chunk that several blocks share.
     ///
-    /// For blocks of many sizes that die at about the same time. mimalloc keeps a page for each size class and thread, of
-    /// 4 MiB for blocks of 64 KiB and more: a few hundred such blocks on sixteen threads lie in as many pages, each a
-    /// quarter full. Where the system fills memory in pages of 2 MB the empty part is resident too.
+    /// For blocks of many sizes that die at about the same time, which the allocator would round up and spread over pages.
     ///
     /// The memory is freed when `BlockChunk::free_block` was called for every block of the chunk and the arena
     /// allocates from another, or with the arena. Must be called on the thread that allocates in the arena.
@@ -832,10 +778,7 @@ unsafe impl Allocator for &MimallocArena {
     #[inline]
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         self.assert_owning_thread();
-        // SAFETY: `self.heap_ptr()` is live (struct invariant).
-        let p = unsafe {
-            mimalloc::mi_heap_zalloc_auto_align(self.heap_ptr(), layout.size(), layout.align())
-        };
+        let p = mimalloc::mi_heap_zalloc_aligned(self.heap, layout.size(), layout.align());
         alloc_result(p.cast(), layout.size())
     }
 
@@ -893,33 +836,6 @@ unsafe impl Allocator for &MimallocArena {
 // not touch the heap. `core` has this only for `&A` where `A: Allocator`. `Rc` and `Arc` need it to
 // be `Clone`.
 unsafe impl core::alloc::AllocatorClone for &MimallocArena {}
-
-/// Pick `mi_heap_malloc_aligned` only
-/// when `align > MI_MAX_ALIGN_SIZE`, otherwise the cheaper `mi_heap_malloc`,
-/// then debug-assert the returned block's usable size covers `len`.
-///
-/// SAFETY: `heap` must be a live `mi_heap_t*`.
-#[inline]
-unsafe fn heap_alloc_maybe_aligned(heap: *mut mimalloc::Heap, len: usize, align: usize) -> *mut u8 {
-    // SAFETY: caller guarantees `heap` is live.
-    let p = unsafe {
-        if mimalloc::must_use_aligned_alloc(align) {
-            mimalloc::mi_heap_malloc_aligned(heap, len, align)
-        } else {
-            mimalloc::mi_heap_malloc(heap, len)
-        }
-    };
-    #[cfg(debug_assertions)]
-    if !p.is_null() {
-        // SAFETY: `p` was just returned by mimalloc.
-        let usable = unsafe { mimalloc::mi_malloc_usable_size(p) };
-        debug_assert!(
-            usable >= len,
-            "mimalloc: allocated size is too small: {usable} < {len}"
-        );
-    }
-    p.cast()
-}
 
 // ── ArenaVec helpers ─────────────────────────────────────────────────────
 

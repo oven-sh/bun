@@ -302,7 +302,8 @@ static JSValue constructVersions(VM& vm, JSObject* processObject)
         { "openssl", "1.1.0" },
         // Not linked: src/http1/message parses in its place.
         { "llhttp", "9.4.2" },
-        { "mimalloc", BUN_VERSION_MIMALLOC },
+        // Not linked: src/malloc has its interface.
+        { "mimalloc", "3.6.0" },
         { "uwebsockets", BUN_VERSION_UWS },
         { "webkit", BUN_VERSION_WEBKIT },
         { "zig", BUN_VERSION_ZIG },

@@ -4,7 +4,6 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
-import { mimalloc } from "../../scripts/build/deps/mimalloc.ts";
 import { webkit } from "../../scripts/build/deps/webkit.ts";
 import { fetchCliPath } from "../../scripts/build/fetch-cli.ts";
 import {
@@ -16,7 +15,6 @@ import {
   hardeningFlags,
 } from "../../scripts/build/flags.ts";
 import { cargoBuildInvocation } from "../../scripts/build/rust.ts";
-import type { DirectBuild } from "../../scripts/build/source.ts";
 
 function mockToolchain(overrides: Partial<Toolchain> = {}): Toolchain {
   return {
@@ -80,9 +78,6 @@ function everyFlagOf(cfg: Config) {
     dependencyCxx: dependencies.cxxflags,
     link: own.ldflags,
     rust: cargoBuildInvocation(cfg).env.CARGO_ENCODED_RUSTFLAGS.split("\x1f"),
-    allocator: Object.entries((mimalloc.build(cfg) as DirectBuild).defines ?? {}).map(
-      ([name, value]) => name + "=" + value,
-    ),
   };
 }
 
@@ -102,11 +97,6 @@ const compilerFlags = [
   "-DBUN_HARDENED=1",
   "-DENABLE_AOT_POSITION_INDEPENDENT_IMAGE=1",
 ];
-const namesAllocatorReads = (cfg: Config) =>
-  everyFlagOf(cfg)
-    .allocator.find(define => define.startsWith("MI_GETENV_ALLOWED="))
-    ?.slice("MI_GETENV_ALLOWED=".length)
-    .split(",");
 // Written out a second time on purpose: a name that prints, writes a file or changes what is checked does not get in by one edit.
 const namesOfSizesAndPace = [
   "mimalloc_allow_thp",
@@ -148,8 +138,12 @@ test("--hardened=on gives every C and C++ source, every crate and the link its m
   }
   expect(flags.rust).toEqual(expect.arrayContaining(rustFlags));
   expect(flags.link).toEqual(expect.arrayContaining(linkFlags));
-  expect(flags.allocator).toContain("MI_SECURE=1");
-  expect(namesAllocatorReads(cfg)).toEqual(namesOfSizesAndPace);
+});
+
+test("the allocator reads only sizes and pace from a locked environment", async () => {
+  const source = await Bun.file(new URL("../../src/malloc/options.rs", import.meta.url)).text();
+  const [, table] = /const ALLOWED_IN_LOCKED_ENVIRONMENT: [^=]*= &\[([^\]]*)\]/.exec(source)!;
+  expect(table.match(/\w+/g)).toEqual(namesOfSizesAndPace as RegExpMatchArray);
 });
 
 test("a build without --hardened has none of them", () => {
@@ -158,9 +152,8 @@ test("a build without --hardened has none of them", () => {
   const flags = everyFlagOf(cfg);
   expect(computeHardeningFlags(cfg)).toEqual([]);
   const all = Object.values(flags).flat();
-  for (const flag of [...compilerFlags, ...rustFlags, ...linkFlags, "MI_SECURE=1"]) expect(all).not.toContain(flag);
+  for (const flag of [...compilerFlags, ...rustFlags, ...linkFlags]) expect(all).not.toContain(flag);
   expect(flags.c).toContain("-fno-stack-protector");
-  expect(namesAllocatorReads(cfg)).toBeUndefined();
 });
 
 test("only --require-mdwe=off lets a hardened build's executables start on a kernel without PR_SET_MDWE", () => {
@@ -177,15 +170,12 @@ test("only --lock-environment=off lets tests steer a hardened build by the envir
   const locked = linuxConfig({ hardened: true }, String(dir));
   expect(everyFlagOf(locked).rust).toContain("--cfg=bun_locked_environment");
   expect(everyFlagOf(locked).cxx).toContain("-DBUN_LOCKED_ENVIRONMENT=1");
-  // What the first compiles calls a function of each of the other two.
-  expect(namesAllocatorReads(locked)).toEqual(namesOfSizesAndPace);
   for (const cfg of [
     linuxConfig({ hardened: true, lockEnvironment: false }, String(dir)),
     linuxConfig({}, String(dir)),
   ]) {
     expect(everyFlagOf(cfg).rust).not.toContain("--cfg=bun_locked_environment");
     expect(everyFlagOf(cfg).cxx).not.toContain("-DBUN_LOCKED_ENVIRONMENT=1");
-    expect(namesAllocatorReads(cfg)).toBeUndefined();
   }
   expect(() => linuxConfig({ lockEnvironment: true }, String(dir))).toThrow(
     "lockEnvironment=true requires hardened=true",

@@ -126,8 +126,7 @@ macro_rules! returns {
 }
 
 returns! {
-    0: CRYPTO_library_init ERR_clear_error ERR_load_BIO_strings OpenSSL_add_all_algorithms SSL_load_error_strings
-        mi_free mi_malloc mi_realloc mi_usable_size;
+    0: CRYPTO_library_init ERR_clear_error ERR_load_BIO_strings OpenSSL_add_all_algorithms SSL_load_error_strings;
     1: SSL_library_init;
     // An `&EVP_MD` is pointer-aligned.
     8: EVP_sha1;

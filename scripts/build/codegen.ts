@@ -21,14 +21,14 @@
  * reached through the PCH.
  */
 
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { Sources } from "../glob-sources.ts";
 import { builtinUsesArguments, emitAotCodegen, guardInputs, hashTableInputs, type EngineSources } from "./aot.ts";
 import { generateBuildOptionsRs } from "./buildOptionsRs.ts";
 import { webkitVersionName, type CodegenFields } from "./config.ts";
 import { BuildError, assert } from "./error.ts";
-import { writeIfChanged } from "./fs.ts";
 import type { Graph } from "./graph.ts";
 import { generateJsonByteClass } from "./jsonByteClass.ts";
 import { quote, quoteArgs } from "./shell.ts";
@@ -90,6 +90,13 @@ function codegenTarget(cfg: CodegenFields): { platform: string; arch: string } {
   return { platform, arch };
 }
 
+/** The arguments that make the command of a rule with `reportsReads`. */
+export function reportingReads(cfg: Pick<CodegenFields, "host">, runtime: "bun" | "node"): string {
+  const script = resolve(import.meta.dirname, "report-reads.ts");
+  // A URL, or node takes `C:` for a scheme.
+  return shJoin(cfg, [runtime === "node" ? `--import=${pathToFileURL(script).href}` : `--preload=${script}`]);
+}
+
 export function registerCodegenRules(n: Graph, cfg: CodegenFields): void {
   // Shell syntax: HOST platform, not target; these rules run on the host.
   const hostWin = cfg.host.os === "windows";
@@ -101,15 +108,16 @@ export function registerCodegenRules(n: Graph, cfg: CodegenFields): void {
   // `codegen` runs the script with cfg.jsRuntime, the runtime that runs
   // configure (node in CI, bun for `bun bd`). So its scripts must run
   // under both. `codegen_bun` is for the scripts that still need bun.
-  // Its $args can start with a bun subcommand (`run`, `build`).
   //
   // TARGET_PLATFORM/ARCH: scripts that inline process.platform into the
   // bundled JS modules (replacements.ts, bundle-modules.ts,
   // create-hash-table.ts) read these so a cross-compiled binary doesn't
   // ship with the build host's platform baked in.
   const env = { TARGET_PLATFORM: platform, TARGET_ARCH: arch };
-  n.rule("codegen", { command: `${cfg.jsRuntime} $args`, description: "gen $desc", cwd: "$cwd", env });
-  n.rule("codegen_bun", { command: `${bun} $args`, description: "gen $desc", cwd: "$cwd", env });
+  const generator = { description: "gen $desc", cwd: "$cwd", env, reportsReads: true };
+  const runtime = process.versions.bun === undefined ? "node" : "bun";
+  n.rule("codegen", { command: `${cfg.jsRuntime} ${reportingReads(cfg, runtime)} $args`, ...generator });
+  n.rule("codegen_bun", { command: `${bun} ${reportingReads(cfg, "bun")} $args`, ...generator });
 
   // npm's launcher on Windows is a batch file, which only cmd runs.
   n.rule("esbuild", {
@@ -253,17 +261,17 @@ export function emitCodegen(n: Graph, cfg: CodegenFields, sources: Sources, engi
   // Configure-time write (not an edge — it's a constant manifest like
   // depVersionsHeader). bun_core `include!`s it, and bun_core/build.rs emits the
   // matching `rerun-if-changed`.
-  const buildOptionsRs = generateBuildOptionsRs(cfg);
+  const buildOptionsRs = generateBuildOptionsRs(n, cfg);
   o.all.push(buildOptionsRs);
   o.rustInputs.push(buildOptionsRs);
 
   // Same shape: the JSON byte-classification tables, consumed by both the
   // Highway kernel (.h) and the Rust scalar indexer (.rs).
-  const jsonByteClass = generateJsonByteClass(cfg);
+  const jsonByteClass = generateJsonByteClass(n, cfg);
   o.all.push(jsonByteClass.h, jsonByteClass.rs);
   o.rustInputs.push(jsonByteClass.rs);
   o.cppHeaders.push(jsonByteClass.h);
-  const xmlByteClass = generateXmlByteClass(cfg);
+  const xmlByteClass = generateXmlByteClass(n, cfg);
   o.all.push(xmlByteClass.h, xmlByteClass.rs);
   o.rustInputs.push(xmlByteClass.rs);
   o.cppHeaders.push(xmlByteClass.h);
@@ -347,7 +355,7 @@ export function debugFlag(cfg: CodegenFields): string {
 /**
  * Quote args for a codegen rule command string, the way the HOST reads one.
  */
-export function shJoin(cfg: CodegenFields, args: string[]): string {
+export function shJoin(cfg: Pick<CodegenFields, "host">, args: string[]): string {
   return quoteArgs(args, cfg.host.os === "windows");
 }
 
@@ -535,8 +543,7 @@ function emitNodeFallbacks({ n, cfg, sources, o }: Ctx): void {
     vars: {
       cwd: sourceDir,
       desc: "node-fallbacks/*.js",
-      // `bun run build-fallbacks` resolves to `./build-fallbacks.ts` in cwd
-      args: shJoin(cfg, ["run", "build-fallbacks", outDir, ...sources.nodeFallbacks]),
+      args: shJoin(cfg, ["run", script, outDir, ...sources.nodeFallbacks]),
     },
   });
 
@@ -668,11 +675,9 @@ function emitCppBind({ n, cfg, sources, o }: Ctx): void {
   // Written at CONFIGURE time (not by an edge): it's a derived
   // manifest from our glob, and we want writeIfChanged semantics so a
   // stable .cpp set → unchanged mtime → cppbind doesn't re-run.
-  // codegenDir may not exist yet on first configure — mkdir it.
-  mkdirSync(cfg.codegenDir, { recursive: true });
   const cxxSourcesFile = resolve(cfg.codegenDir, "cxx-sources.txt");
   const cxxSourcesLines = sources.cxx.map(p => relative(cfg.cwd, p).replace(/\\/g, "/"));
-  writeIfChanged(cxxSourcesFile, cxxSourcesLines.join("\n") + "\n");
+  n.file(cxxSourcesFile, cxxSourcesLines.join("\n") + "\n");
 
   n.build({
     outputs: [outputRs],

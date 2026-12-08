@@ -86,7 +86,10 @@ fn can_be_type_arguments_with_an_error(
     let mut from = (failed_at as usize).saturating_sub(less_than);
     // An unexpected word is left for the enclosing construct. Only a list accepts it, as its next element after a
     // missing comma.
-    if failed_token.is_identifier_or_keyword() && !is_inside_type_list(statement, from) {
+    if failed_token.is_identifier_or_keyword()
+        && !is_inside_type_list(statement, from)
+        && !is_at_return_type(statement, from)
+    {
         from = statement.len();
     }
     while let Some(found) = statement
@@ -109,6 +112,15 @@ fn source_range_of(f: &FileBuilder, e: ExprId) -> (u32, u32) {
         (_, Some(unparenthesized)) => (unparenthesized.pos, unparenthesized.end),
         _ => (0, 0),
     }
+}
+
+/// True if offset `end` of `text`, which is the source of some types, follows a `new` without parameters, or the `)` of
+/// what may be parameters. After reporting what's missing there, TypeScript continues with the return type.
+fn is_at_return_type(text: &[u8], end: usize) -> bool {
+    let before = text.get(..end).unwrap_or(text).trim_ascii_end();
+    let is_in_word = |c: &u8| c.is_ascii_alphanumeric() || b"_$".contains(c) || *c >= 0x80;
+    before.ends_with(b")")
+        || (before.strip_suffix(b"new")).is_some_and(|rest| !rest.last().is_some_and(is_in_word))
 }
 
 /// True if offset `end` of `text`, which is the source of some types, is inside a tuple, an object type or a parameter
@@ -249,6 +261,22 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     pub(crate) fn note_await_as_a_name(&mut self) {
         if self.recovers() && !self.options.dialect.oxc {
             self.has_await_identifier = true;
+        }
+        // It's an operator in the computed names of an exported class.
+        if self.has_context(ctx::IN_NAMESPACE) {
+            self.leave_await_to_recovery();
+        }
+    }
+
+    /// Call for an `await` that the parse of a module's text in the await context can read in another way.
+    #[cold]
+    pub(crate) fn leave_await_to_recovery(&mut self) {
+        if !self.recovers()
+            && !self.names_are_in_context_of_module()
+            && !self.options.dialect.oxc
+            && !self.is_ecmascript
+        {
+            self.reject(Rejection::Unsupported);
         }
     }
 
@@ -1080,7 +1108,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 let had_plain = self.has_plain_top_level_await;
                 self.note_await();
                 // Outside the await context it's a name, except before a word or a literal.
-                if self.has_context(ctx::TOP_LEVEL) && !self.next_is_word_or_literal_on_same_line()
+                if self.first_parse_is_off()
+                    && self.has_context(ctx::TOP_LEVEL)
+                    && !self.next_is_word_or_literal_on_same_line()
                 {
                     self.has_await_identifier = true;
                     self.has_plain_top_level_await = had_plain;

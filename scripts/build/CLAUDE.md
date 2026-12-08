@@ -30,7 +30,9 @@ The `dep` pool (depth 4) throttles concurrent fetches.
 
 ## Configure time vs build time
 
-Configure time is Phase 1 below — resolve tools, compute flags, glob sources, make the graph, write constant manifests, validate, pre-create output dirs. Build time is running the edges: turning source files into outputs.
+Configure time is Phase 1 below — resolve tools, compute flags, glob sources, make the graph, validate. Build time is running the edges: turning source files into outputs.
+
+**Configure writes nothing.** A file whose content it knows (a unified source, a manifest) is `n.file(path, content)`, and one that an earlier configuration left in the way is `n.remove(path)`. `build.ts` applies them with `graph.writeFiles()`, under the lock. That is what lets `-t` and `-n` answer while a build is running.
 
 **The smell:** if configure code calls `spawnSync` to compile something, or compares mtimes with `statSync`, it's doing `execute.ts`'s job. Make it a build edge — `n.rule()` + `n.build()`. Size doesn't matter; a 1-file compile is still a build edge.
 
@@ -69,6 +71,8 @@ Edge dependency types:
 
 **`depfile` / `showIncludes`** — the compiler says which headers it read. The list goes into the log, and each of those files is an input of the edge from then on. One that is missing reruns the edge.
 
+**`reportsReads`** — the same for a generator that bun or node runs. `report-reads.ts`, loaded in front of it, lists the modules it loaded, what it read through `node:fs` or `Bun.file()`, what `Bun.build()` bundled, and the directories it listed and found one of those under. It does not see what a child process or a worker reads, or `Bun.Glob`. A file that an edge writes still has to be an input, to be there the first time.
+
 **`earlyOutputs`** — a command can announce an output as complete while it is still running, and what reads that output starts then (a crate's `.rmeta`).
 
 **`followsFrom(file)`** — configure reads `file` to make the graph, and an edge writes it (cargo's plan, the stamp of the WebKit tarball). When that edge changes the file, configure makes the graph again and the build goes on with the new one; the commands that are running are taken over. An edge that would come out differently must wait for that edge. Call it before reading the file. A target the graph does not have is looked for again once those files are up to date.
@@ -77,13 +81,13 @@ Edge dependency types:
 
 ## What runs, and when (`execute.ts`)
 
-- **Up to date** means: `<buildDir>/.build-log` has this edge succeeding with this command (directory, environment and response file included) on files with these names, mtimes and sizes, and its outputs exist. Equal, not older: a file that goes back in time reruns its readers. What a compiler wrote (an edge with `depfile` or `showIncludes`) has to be as it left it too. Other outputs are not compared, so a generated file edited by hand stays until its generator's inputs change.
+- **Up to date** means: `<buildDir>/.build-log` has this edge succeeding with this command (directory, environment and response file included) on files with these names, mtimes and sizes, and its outputs exist. Equal, not older: a file that goes back in time reruns its readers. A directory counts by the names in it, without dotfiles and what the build puts there. What a compiler wrote (an edge with `depfile` or `showIncludes`) has to be as it left it too. Other outputs are not compared, so a generated file edited by hand stays until its generator's inputs change.
 - **It is asked when the edge could start**, after everything it waits for has run, of the files as they are then. So what a fetch or a generator writes without declaring it is seen, in the same build, by every edge ordered after it.
 - **The log is written as commands start and end**, and a start withdraws what vouched for those outputs. A build can be killed at any point. Deleting the log rebuilds everything.
 - **Order:** the longest remaining chain first, by how long each command last took (a crate up to its `.rmeta`). What the graph follows from goes before everything. With no log, as in CI, every other command counts the same; ties go by emission order.
 - **Priority:** the C and C++ compiles, and the links of the test programs, are niced, so that the Rust crate chain and bun's link do not share their cores with work that can wait.
 - **One build per build directory at a time** (`lock.ts`): a second one says so and waits, until the first exits or, without being suspended, has stopped touching the lock.
-- **What the build keeps for itself** in the build directory: `.build-log`, `.build-lock/`, `.build-clock` (touched to read the filesystem's time), `.options` and `.configured` (what it was last configured with), and each edge's `.rsp`.
+- **What the build keeps for itself** in the build directory: `.build-log`, `.build-lock/`, `.build-clock` (touched to read the filesystem's time), `.configured` (what it was last configured with), and each edge's `.rsp`.
 
 ## Iterating on the build system
 
@@ -101,7 +105,7 @@ bun run build --timings                     # where the build's time went (see "
 bun run build --configure-only --timings    # the same report for the directory as it is, without building
 ```
 
-`-t` takes paths from the build directory, and everything after it is the tool's. It configures, so it waits for a running build, and refuses options other than those the directory was last configured with. Until the first build has planned them, the graph has no Rust edges.
+`-t` takes paths from the build directory, and everything after it is the tool's. Like `-n`, it answers for the options it is given, changes nothing and does not wait for a running build. Until the first build has planned them, the graph has no Rust edges.
 
 ## CLI arg parsing
 
@@ -155,21 +159,20 @@ Tables: `cpuTargetFlags` (`-march`/`-mcpu`/`-mtune`), `globalFlags` (bun + all d
 
 1. Parse CLI: `--profile=<name>`, `--<field>=<value>` overrides, `--target=<name>`, `-j`/`-v`/`-k`, bare positionals = exec args for built binary.
 2. Windows: re-exec inside VS dev shell if `VSINSTALLDIR` unset (provides PATH/INCLUDE/LIB for msbuild, which builds a local WebKit's ICU).
-3. `configOf()` (steps 1 and 2 below), `validateBunConfig(cfg)`, lock the build directory, `configure()` (the rest).
+3. `configOf()` (steps 1 and 2 below), `validateBunConfig(cfg)`, lock the build directory, `provision()` (a missing SDK or sysroot), `configure()` (the rest), `graph.writeFiles()`.
 
 ### Phase 1 — Configure (`configure.ts`)
 
 1. `resolveToolchain()` — find clang/ar/lld/strip/cmake/cargo/bun/esbuild. Version-checked where it matters; paths stored on `Toolchain`.
 2. `resolveConfig(partial, toolchain)` — produce the flat `Config`. Detect host, derive all target booleans, compute paths, read package.json version + git sha. Fails if clang's LLVM and rustc's LLVM are not the same major version: the link reads LLVM bitcode from both compilers. So the pinned LLVM (`pins.llvm.version`) and the nightly in `rust-toolchain.toml` move together.
 3. `checkWorkarounds(cfg)` — fail early with clear errors.
-   - `generateCargoConfig(cfg)` — write the repo-root `.cargo/config.toml` (git-ignored) with the per-target `linker = ` from the discovered `cfg.hostCxx`. Advisory only for `bun bd` (the rustc edges pass `-C linker` themselves); it's there for `cargo build`/`cargo check`/rust-analyzer run directly.
+   - `generateCargoConfig(n, cfg)` — the repo-root `.cargo/config.toml` (git-ignored) with the per-target `linker = ` from the discovered `cfg.hostCxx`. Advisory only for `bun bd` (the rustc edges pass `-C linker` themselves); it's there for `cargo build`/`cargo check`/rust-analyzer run directly.
 4. `globAllSources()` — one filesystem snapshot of all `.cpp`/`.c`/`.rs`/codegen-input globs.
 5. `new Graph({buildDir})` + `registerAllRules(n, cfg)` — register every rule template.
 6. `emitBun(n, cfg, sources)` — assemble the build graph (see Phase 2).
-7. `n.default([...])` + `n.writeCompileCommands()` — set default targets, write `compile_commands.json` (for clangd/LSP).
-8. `mkdirAll(...)` — pre-create all object output dirs.
+7. `n.default([...])`, and `compile_commands.json` (for clangd/LSP).
 
-Steps 5 to 8 are what runs again, in the middle of a build, when a file the graph follows from changes.
+Steps 5 to 7 are what runs again, in the middle of a build, when a file the graph follows from changes.
 
 ### Phase 2 — emitBun (`bun.ts::emitBun`)
 
@@ -220,6 +223,7 @@ It is configured by `configureCodegen()`, not `configure()`, and resolves a `Cod
 | `execute.ts`                   | `build()` — what is out of date, in what order, running it                                                                                                              |
 | `build-log.ts`                 | `.build-log`: what ran, on what, and when                                                                                                                               |
 | `depfile.ts`                   | Depfiles and `/showIncludes`                                                                                                                                            |
+| `report-reads.ts`              | Loaded in front of a generator, to write its depfile                                                                                                                    |
 | `progress.ts`                  | What a build prints                                                                                                                                                     |
 | `lock.ts`                      | One build of a build directory at a time                                                                                                                                |
 | `inspect.ts`                   | The `-t` tools                                                                                                                                                          |
@@ -241,14 +245,14 @@ It is configured by `configureCodegen()`, not `configure()`, and resolves a `Cod
 | `bun.ts`                       | `emitBun()` — assembles deps+codegen+rust+compile+link                                                                                                                  |
 | `shims.ts`                     | Platform/toolchain workaround dylibs, `emitShims()`                                                                                                                     |
 | `workarounds.ts`               | Self-obsoleting workaround registry, `checkWorkarounds()`                                                                                                               |
-| `macos-sdk.ts`                 | macOS SDK resolution/download for darwin cross-compiles — `resolveMacosSdkPath()`, `ensureMacosSdk()`                                                                   |
+| `macos-sdk.ts`                 | Which macOS SDK, and its download: for cross-compiles, and on a Mac for LTO with the prebuilt WebKit                                                                    |
 | `features-json.ts`             | Host-side `features.json` for cross lanes — `parsePackedFeaturesList()`, `crossFeaturesJson()`                                                                          |
 | `depVersionsHeader.ts`         | Generates `bun_dependency_versions.h` for `process.versions`                                                                                                            |
 | `buildOptionsRs.ts`            | Generates `build_options.rs` (`bun_core::build_options`) from `Config`                                                                                                  |
 | `jsonByteClass.ts`             | Generates `json_byte_class.{h,rs}` — the JSON byte classification shared by the SIMD kernel and the Rust scalar indexer                                                 |
 | `xmlByteClass.ts`              | Generates `xml_byte_class.{h,rs}` — the XML byte classification shared by the SIMD kernels and the Rust scalar indexer                                                  |
 | `shell.ts`                     | `quote()`/`unquote()`/`slash()` — shell escaping for commands                                                                                                           |
-| `fs.ts`                        | `writeIfChanged()`, `mkdirAll()`                                                                                                                                        |
+| `fs.ts`                        | `writeIfChanged()`                                                                                                                                                      |
 | `error.ts`                     | `BuildError` with hint/file/cause, `assert()`                                                                                                                           |
 | `download.ts`                  | `downloadWithRetry()`, archive extraction                                                                                                                               |
 | `winsysroot.ts`                | Windows MSVC CRT + SDK sysroot (xwin): validates, adds case aliases, CI fetch                                                                                           |
@@ -308,7 +312,7 @@ Why not auto-register in emit functions? Some rules are shared (`cxx` used by bo
 
 **cmd.exe quoting is partial.** `shell.ts` quote() handles spaces/special chars but NOT `%VAR%` expansion, `^` escape, `&|>` redirection. If an arg contains those, switch to powershell.
 
-**A tool is named by path, so the build cannot see it replaced.** An LLVM upgrade behind a stable path (scoop's `current`, a Homebrew `opt/` symlink) leaves every command line unchanged. Configure writes `<buildDir>/toolchain-identity/<tool>.txt` (`tools.ts` `writeToolIdentities`) with what `cc`, `cxx`, `hostCc`, `nasm` and `ld` report for `--version` (for an llvm.org build: the release and the exact commit, the same on every machine), and an edge takes the file of each tool it runs as an implicit input (`toolIdentityFile(cfg, tool)`): a replaced compiler recompiles, a replaced linker only relinks. The Rust units get the same from the rustc version and commit in their hash. A new edge that runs one of those tools should name its file too. Not covered: a toolchain rebuilt in place at the same version and commit (`bun run clean`).
+**A tool is named by path, so the build cannot see it replaced.** An LLVM upgrade behind a stable path (scoop's `current`, a Homebrew `opt/` symlink) leaves every command line unchanged. Configure writes `<buildDir>/toolchain-identity/<tool>.txt` (`tools.ts` `toolIdentities`) with what `cc`, `cxx`, `hostCc`, `nasm` and `ld` report for `--version` (for an llvm.org build: the release and the exact commit, the same on every machine), and an edge takes the file of each tool it runs as an implicit input (`toolIdentityFile(cfg, tool)`): a replaced compiler recompiles, a replaced linker only relinks. The Rust units get the same from the rustc version and commit in their hash. A new edge that runs one of those tools should name its file too. Not covered: a toolchain rebuilt in place at the same version and commit (`bun run clean`).
 
 **`rm -rf build/` doesn't clear the cache locally.** `cfg.cacheDir` is machine-shared at `$BUN_INSTALL/build-cache` for non-CI builds (ccache, tarballs, prebuilt WebKit); `$BUN_BUILD_CACHE_DIR` puts it somewhere else, in CI too (`--cacheDir` still wins for one build). Everything there is content-addressed or version-stamped, so a stale entry can't be hit — don't reach for `bun run clean cache` as a debugging step. If a build misbehaves, the bug is in the inputs or the graph, not the cache; nuking it just costs you a cold rebuild. CI keeps `<buildDir>/cache` so `rm -rf build/` is still a full reset there.
 

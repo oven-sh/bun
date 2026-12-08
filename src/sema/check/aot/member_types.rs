@@ -5,7 +5,7 @@ use super::answers::{
 use super::queries::Queries;
 use crate::atom::{Atom, SymbolNameKind};
 use crate::bind::{Decl, MemberOwner, PatParent};
-use crate::hir::{ExprId, ExprKind, MemberKind, TypeNodeId};
+use crate::hir::{ExprId, ExprKind, MemberKind, TypeNodeId, VarKind};
 use crate::program::{FileId, Sym};
 use crate::types::{
     ComponentsId, IndexInfo, MapperId, Prop, PropFlags, PropSource, TypeData, TypeId,
@@ -97,17 +97,38 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 
     pub fn symbol_member_name(&mut self, file: FileId, key: ExprId) -> Option<Atom> {
-        if !matches!(self.c.hir(file)[key].kind, ExprKind::Ident(_)) {
+        let ExprKind::Ident(name) = self.c.hir(file)[key].kind else {
             return None;
+        };
+        let named = self.c.symbol_of_identifier(file, key, name)?;
+        let named = self.files().resolve_alias_if_needed(named)?;
+        let ty = self.c.type_of_symbol(named);
+        let &TypeData::UniqueSymbol {
+            symbol: UniqueSymbolDeclaration::Variable(variable),
+            ..
+        } = self.c.data(ty)
+        else {
+            return None;
+        };
+        let names_symbol = self.canonical_symbol(named.file, named.id)
+            == self.canonical_symbol(variable.file, variable.id);
+        match names_symbol || self.is_constant_with_written_type(named) {
+            true => self.c.property_name_of_type(ty),
+            false => None,
         }
-        let ty = self.c.type_of_expr(file, key);
-        match self.c.data(ty) {
-            TypeData::UniqueSymbol {
-                symbol: UniqueSymbolDeclaration::Variable(_),
-                ..
-            } => self.c.property_name_of_type(ty),
-            _ => None,
-        }
+    }
+
+    /// `const key: typeof symbols.key = symbols.key;`
+    fn is_constant_with_written_type(&self, named: Sym) -> bool {
+        let (hir, bound) = (self.c.hir(named.file), self.c.bound(named.file));
+        let &[Decl::Var(pattern)] = bound.symbol(named.id).decls else {
+            return false;
+        };
+        let PatParent::Var(declaration) = bound.pat_parent[pattern.idx()] else {
+            return false;
+        };
+        let declaration = &hir[declaration];
+        !hir.is_js && declaration.kind == VarKind::Const && declaration.ty.is_some()
     }
 
     pub fn member_of_symbol_constructor(&mut self, name: Atom) -> Option<Atom> {

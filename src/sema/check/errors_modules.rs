@@ -656,6 +656,7 @@ impl Checker<'_, '_> {
         if is_checked || self.is_stack_low() || !self.alias_targets_reported.insert(sym) {
             return;
         }
+        self.keep_until_checked();
         self.alias_targets_in_progress.push(sym);
         let from = self.reported.len();
         self.get_target_of_alias_declaration(file, sym, decl, statement);
@@ -673,6 +674,19 @@ impl Checker<'_, '_> {
         if !self.frames.is_empty() {
             self.log_reported_from(from);
         }
+    }
+
+    /// True if `alias` is a misplaced `import a = b.c` of `file` that nothing has resolved. Its declaration isn't checked,
+    /// so it's the search for a suggestion that resolves it.
+    pub(super) fn is_misplaced_import_alias_unresolved(&self, file: FileId, alias: Sym) -> bool {
+        let files = self.files();
+        self.task.file == Some(file)
+            && !self.alias_targets_reported.contains(&alias)
+            && matches!(
+                files.declaration_of_alias_symbol(alias),
+                Some((of, Decl::ImportEquals(i))) if of == file
+                    && !is_in_appropriate_context(self.bound(file), self.hir(file)[i].stmt)
+            )
     }
 
     /// The errors `getTargetOfAliasDeclaration` reports for `decl`, the declaration in `file` of the alias `sym`.
@@ -836,9 +850,29 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// `resolveAlias(alias)`, limited to its side effects: it also resolves each alias on the way to the target.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_alias_looked_up(&mut self, mut alias: Sym) {
+        let is_discarded = self.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL;
+        while self.task.file == Some(alias.file)
+            && self.files().flags(alias).contains(SymFlags::ALIAS)
+            && !self.aliases_looked_up.contains_key(&alias)
+        {
+            self.aliases_looked_up.insert(alias, is_discarded);
+            let Some(next) = self.files().alias_links(alias).immediate_target else {
+                break;
+            };
+            alias = next;
+        }
+    }
+
     /// True if something other than the check of its declaration resolves the alias `sym`, which the file declares: a
     /// reference in the file that's checked, or `getNamedMembers` of `typeof globalThis`.
     fn modules_alias_is_used(&self, cx: &Cx<'_>, sym: Sym) -> bool {
+        if self.aliases_looked_up.get(&sym) == Some(&false) {
+            return true;
+        }
         let (hir, bound, files) = (self.hir(cx.file), self.bound(cx.file), self.files());
         let alias = files.symbol(sym).name;
         let all = SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE;
@@ -928,10 +962,10 @@ impl Checker<'_, '_> {
             .iter()
             .take(until.saturating_add(1))
             .any(|&other| {
-                // A leaf's HIR is freed after its task. A file that imports from such an ambient module isn't a leaf,
-                // nor is one that comes before a file it imports from.
-                let is_freed = other != cx.file && files.module(other).is_leaf;
-                if is_freed || !self.is_checked_no_later_than(other, cx.file) {
+                // The tree of any other file may be gone.
+                let has_tree =
+                    other == cx.file || files.module(other).imports_from_unresolved_reexports;
+                if !has_tree || !self.is_checked_no_later_than(other, cx.file) {
                     return false;
                 }
                 let hir = self.hir(other);
@@ -1252,6 +1286,9 @@ impl Checker<'_, '_> {
         if import.flags.contains(Flags::AMBIENT) {
             return false;
         }
+        // Another file may name it.
+        let is_global = (aliases.get(&Decl::ImportEquals(i)))
+            .is_some_and(|sym| files.globals.get(import.name) == Some(sym));
         // `markImportEqualsAliasReferenced`, `markExportSpecifierAliasReferenced`, `markIdentifierAliasReferenced`
         let is_exported = import.flags.contains(Flags::EXPORT);
         let is_referenced = is_exported && is_in_appropriate_context(bound, import.stmt)
@@ -1272,6 +1309,7 @@ impl Checker<'_, '_> {
                         .symbol(bound.symbol_of_expr(e))
                         .decls
                         .contains(&Decl::ImportEquals(i))
+                    && (is_global || self.modules_is_identifier_checked(file, e))
             });
         if is_referenced {
             return true;
@@ -1292,6 +1330,21 @@ impl Checker<'_, '_> {
                 && files.resolve_name(file, from, import.name, value) == Some(symbol)
                 && self.modules_is_marked_as_referenced(file, aliases, other, seen)
         })
+    }
+
+    /// False if `checkIdentifier` is only called for the identifier `e` when a query gets to it, as in the body of a
+    /// `with`.
+    pub(super) fn modules_is_identifier_checked(&self, file: FileId, e: ExprId) -> bool {
+        // `MarkLinkedReferencesRecursively`
+        if self.files().options.emits_first {
+            return true;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let pos = hir[e].pos;
+        let export = hir.find_ancestor(hir.node(e), |n| hir.kind(n) == Kind::ExportAssignment);
+        let is_in_misplaced_export =
+            matches!(hir.data(export), NodeData::Stmt(s) if !is_in_appropriate_context(bound, s));
+        is_in_misplaced_export || !hir.is_in_with(pos) || !self.is_never_checked(pos)
     }
 
     /// `checkModuleExportName` for the name of an import or an export at `pos`, where a string literal is allowed:
@@ -1506,6 +1559,488 @@ impl Checker<'_, '_> {
             }
         }
         self.check_import_attributes(cx, s, spec, is_type_only);
+    }
+
+    /// `getSuggestedSymbolForNonexistentSymbol` resolves the exports of `file` that are aliases.
+    pub(super) fn note_look_at_export_equals(&mut self, file: FileId) {
+        if self.task.file == Some(file) && self.discards_errors_of_export_equals.is_none() {
+            let is_discarded = self.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL;
+            self.discards_errors_of_export_equals = Some(is_discarded);
+        }
+    }
+
+    /// `checkExternalModuleExports` resolves the `export =` of the file, and `getTargetOfAliasLikeExpression` checks a class
+    /// expression and a path that doesn't resolve. `checkExportAssignment` doesn't get to them if the statement `s` is
+    /// misplaced. `e` is its expression.
+    pub(super) fn is_checked_to_resolve_export_equals(
+        &self,
+        file: FileId,
+        s: StmtId,
+        e: ExprId,
+    ) -> bool {
+        let (hir, files) = (self.hir(file), self.files());
+        let is_class = match hir[e].kind {
+            ExprKind::Class(_) => true,
+            ExprKind::Dot { .. } => false,
+            _ => return false,
+        };
+        if !matches!(hir[s].kind, StmtKind::ExportAssign(_)) {
+            return false;
+        }
+        let Some(sym) = files.export(files.file_symbol(file), known::export_equals) else {
+            return false;
+        };
+        matches!(files.declaration_of_alias_symbol(sym), Some((of, Decl::ExportExpr(at))) if of == file && at == s)
+            && (is_class || is_entity_name_expression(hir, e) && files.resolve_alias(sym).is_none())
+    }
+
+    /// True if an import resolves the `export =` of `file` before `checkDeferredNodes` of `file`: the file itself has that
+    /// import, or a file that's checked earlier, which is in an import cycle with it then. `None` if the type of something
+    /// that they import may do it.
+    pub(super) fn is_export_equals_resolved_by_import(&self, file: FileId) -> Option<bool> {
+        self.is_export_equals_resolved_by_import_of(file, |_| true)
+    }
+
+    /// `is_export_equals_resolved_by_import`, by an import of a file that `is_included`.
+    fn is_export_equals_resolved_by_import_of(
+        &self,
+        file: FileId,
+        is_included: impl Fn(FileId) -> bool,
+    ) -> Option<bool> {
+        let (files, alone) = (self.files(), [file]);
+        let components = &files.components;
+        let component = (components.of_file.get(file.idx()))
+            .and_then(|&at| components.all.get(at as usize))
+            .map_or(&alone[..], |it| it.files);
+        let this = files.file_symbol(file);
+        let leads = |of: FileId| {
+            let mut seen = Vec::new();
+            (self.hir(of).specifier_uses.iter()).any(|it| {
+                !matches!(it.kind, SpecifierKind::Import | SpecifierKind::SideEffect)
+                    && files
+                        .module_of_specifier(of, it.spec)
+                        .is_some_and(|module| {
+                            module == this
+                                || it.kind == SpecifierKind::ImportCall
+                                    && self.exports_lead_to_file(module, file, &mut seen)
+                        })
+            }) || (self.symbols_of_alias_declarations(of).iter()).any(|(&decl, &sym)| {
+                self.is_alias_checked(of, decl)
+                    && self.alias_leads_to_file(of, decl, sym, file, (&mut seen, 0))
+            })
+        };
+        let mut checked = component
+            .iter()
+            .copied()
+            .filter(|&it| is_included(it) && self.is_checked_no_later_than(it, file));
+        if checked.clone().any(leads) {
+            return Some(true);
+        }
+        // The files whose declarations may have a type that resolves it.
+        let mut of_types: Vec<FileId> = component.iter().copied().filter(|&it| leads(it)).collect();
+        if of_types.is_empty() {
+            return Some(false);
+        }
+        let imports_from_one = |of: FileId, of_types: &[FileId]| {
+            let is_among = |it: Sym| it.file != of && of_types.contains(&it.file);
+            (self.hir(of).specifier_uses.iter()).any(|it| {
+                !matches!(it.kind, SpecifierKind::Import | SpecifierKind::SideEffect)
+                    && files.module_of_specifier(of, it.spec).is_some_and(is_among)
+            }) || (self.symbols_of_alias_declarations(of).iter())
+                .any(|(_, &sym)| files.alias_links(sym).alias_target.is_some_and(is_among))
+        };
+        loop {
+            let count = of_types.len();
+            for &of in component {
+                if !of_types.contains(&of) && imports_from_one(of, &of_types) {
+                    of_types.push(of);
+                }
+            }
+            if of_types.len() == count {
+                break;
+            }
+        }
+        match checked.any(|of| imports_from_one(of, &of_types)) {
+            true => None,
+            false => Some(false),
+        }
+    }
+
+    /// True if the check of `of` gets to `decl`, which declares an alias, and resolves it.
+    fn is_alias_checked(&self, of: FileId, decl: Decl) -> bool {
+        // `checkExportDeclaration` reports `export * as a` of a module with an `export =`, and doesn't resolve it.
+        !matches!(decl, Decl::ExportStarAs(_))
+            && statement_of_alias_declaration(self.hir(of), decl)
+                .is_none_or(|s| is_in_appropriate_context(self.bound(of), s))
+    }
+
+    /// True if `resolveAlias` of the alias `sym`, which `decl` declares in `of`, resolves the `export =` of `file`. Both
+    /// are in the same import cycle.
+    fn alias_leads_to_file(
+        &self,
+        of: FileId,
+        decl: Decl,
+        sym: Sym,
+        file: FileId,
+        (seen, depth): (&mut Vec<FileId>, u32),
+    ) -> bool {
+        let (hir, files) = (self.hir(of), self.files());
+        // An alias of itself.
+        if depth > 32 {
+            return false;
+        }
+        let (spec, is_namespace) = match decl {
+            Decl::ImportDefault(i) => (hir[i].spec, false),
+            Decl::ImportNamespace(i) => (hir[i].spec, true),
+            Decl::ImportSpec(i) => (hir[hir[i].import].spec, false),
+            Decl::ExportSpec(i) if hir[hir[i].export].has_module_specifier => {
+                (hir[hir[i].export].spec, false)
+            }
+            Decl::ExportStarAs(s) => match hir[s].kind {
+                StmtKind::ExportStar { spec, .. } => (spec, true),
+                _ => return false,
+            },
+            _ => (Atom::NONE, false),
+        };
+        if spec.is_some()
+            && let Some(module) = files.module_of_specifier(of, spec)
+        {
+            if module == files.file_symbol(file) {
+                return true;
+            }
+            if is_namespace {
+                return self.exports_lead_to_file(module, file, seen);
+            }
+        }
+        // `reportNonExportedMember` compares the local of that name with what the module exports.
+        let links = files.alias_links(sym);
+        if links.alias_target.is_none()
+            && let Decl::ImportSpec(i) = decl
+            && let Some(module) = files.module_of_specifier(of, spec)
+            && module == files.file_symbol(module.file)
+            && self.is_in_import_cycle_with(module.file, file)
+        {
+            let exports = files.each_export(module).next().is_some()
+                || (self.hir(module.file).stmts.iter())
+                    .any(|it| matches!(it.kind, StmtKind::ExportStar { .. }));
+            let name = hir[i].imported;
+            return exports
+                && (self.symbols_of_alias_declarations(module.file).iter()).any(
+                    |(&decl, &local)| {
+                        files.symbol(local).name == name
+                            && !matches!(decl, Decl::ExportSpec(_) | Decl::ExportStarAs(_))
+                            && self.alias_leads_to_file(
+                                module.file,
+                                decl,
+                                local,
+                                file,
+                                (seen, depth + 1),
+                            )
+                    },
+                );
+        }
+        let target = links.immediate_target;
+        target.is_some_and(|target| {
+            target != sym
+                && files.flags(target).contains(SymFlags::ALIAS)
+                && files
+                    .declaration_of_alias_symbol(target)
+                    .is_some_and(|(of, decl)| {
+                        self.is_in_import_cycle_with(of, file)
+                            && self.alias_leads_to_file(of, decl, target, file, (seen, depth + 1))
+                    })
+        })
+    }
+
+    /// `getNamedMembers` of the type of `module` resolves what it exports, with the `export =` of what it exports with `*`.
+    fn exports_lead_to_file(&self, module: Sym, file: FileId, seen: &mut Vec<FileId>) -> bool {
+        let (of, files) = (module.file, self.files());
+        if module != files.file_symbol(of)
+            || !self.is_in_import_cycle_with(of, file)
+            || seen.contains(&of)
+        {
+            return false;
+        }
+        seen.push(of);
+        let hir = self.hir(of);
+        hir.stmts.iter().any(|it| {
+            matches!(it.kind, StmtKind::ExportStar { spec, .. }
+            if files.module_of_specifier(of, spec).is_some_and(|module| {
+                module == files.file_symbol(file)
+                    || self.exports_lead_to_file(module, file, seen)
+            }))
+        }) || (self.symbols_of_alias_declarations(of).iter()).any(|(&decl, &sym)| {
+            matches!(
+                decl,
+                Decl::ExportSpec(_) | Decl::ExportStarAs(_) | Decl::ExportExpr(_)
+            ) && self.alias_leads_to_file(of, decl, sym, file, (seen, 0))
+        })
+    }
+
+    /// True if each of the files imports the other, directly or through other files.
+    fn is_in_import_cycle_with(&self, of: FileId, file: FileId) -> bool {
+        let component = &self.files().components.of_file;
+        component.get(of.idx()) == component.get(file.idx())
+    }
+
+    /// Removes what `is_checked_to_resolve_export_equals` reported, if the first call that resolves the `export =` discards it.
+    pub(super) fn discard_errors_of_export_equals(&mut self, file: FileId) {
+        let is_never_resolved = self.is_export_equals_never_resolved(file);
+        if !is_never_resolved && self.discards_errors_of_export_equals != Some(true) {
+            return;
+        }
+        let files = self.files();
+        if let Some(sym) = files.export(files.file_symbol(file), known::export_equals)
+            && let Some((of, Decl::ExportExpr(s))) = files.declaration_of_alias_symbol(sym)
+            && of == file
+            && !matches!(
+                self.bound(file).parent_of_stmt(s),
+                Parent::File | Parent::Module(_)
+            )
+            && let StmtKind::ExportAssign(e) = self.hir(file)[s].kind
+        {
+            // Nothing is discarded where an earlier file resolves it, unless that file discards it.
+            let is_met = |(root, _): (ExprId, Atom)| {
+                self.was_discarded_by_earlier_file((file, self.hir(file)[root].pos))
+            };
+            if !is_never_resolved
+                && !self
+                    .name_of_misplaced_export_equals(file)
+                    .is_some_and(is_met)
+                && self.is_export_equals_resolved_by_import_of(file, |it| it != file) == Some(true)
+            {
+                self.discards_errors_of_export_equals = Some(false);
+                return;
+            }
+            self.never_check(file, self.start_of(file, e), self.end_of_expr(file, e));
+        }
+    }
+
+    /// True if nothing resolves the `export =` of `file` where it's misplaced. `resolveSymbol` doesn't resolve an alias that
+    /// is a namespace too, for the types exported beside it. `checkExternalModuleExports` calls `hasShadowedNamespace`, which
+    /// does, if no value is exported beside it.
+    fn is_export_equals_never_resolved(&mut self, file: FileId) -> bool {
+        let files = self.files();
+        let module = files.file_symbol(file);
+        let is_namespace = files
+            .export(module, known::export_equals)
+            .is_some_and(|it| {
+                (files.flags(it)).contains(SymFlags::NAMESPACE_MODULE | SymFlags::ALIAS)
+            });
+        if !is_namespace
+            || self.misplaced_export_equals(file).is_none()
+            || self.discards_errors_of_export_equals.is_some()
+            || self.is_export_equals_resolved_by_import(file) == Some(true)
+            || !files.each_export(module).any(|(name, symbol)| {
+                // `hasExportedMembersOfKind`. `get_symbol_flags` would report what an alias doesn't resolve to too early.
+                let target = match files.flags(symbol).contains(SymFlags::ALIAS) {
+                    true => files.resolve_alias(symbol).unwrap_or(symbol),
+                    false => symbol,
+                };
+                name != known::export_equals && files.flags(target).intersects(SymFlags::VALUE)
+            })
+            // TypeScript checks the class of another one in a function, whose missing names resolve this one.
+            || (self.hir(file).stmts.iter())
+                .filter(|it| matches!(it.kind, StmtKind::ExportAssign(_)))
+                .nth(1)
+                .is_some()
+            // A file that it isn't in a cycle with is checked earlier if its import doesn't bring the file in.
+            || files.order[..files.rank_of_file(file) as usize]
+                .iter()
+                .any(|&it| {
+                    !self.is_in_import_cycle_with(it, file)
+                        && self.is_checked_no_later_than(it, file)
+                        && (files.module(it).imports.iter()).any(|(_, &target)| target == file)
+                })
+        {
+            return false;
+        }
+        // `getExportsOfModuleWorker` resolves the aliases that are exported beside it.
+        let mut seen = Vec::new();
+        for (name, symbol) in files.each_export(module) {
+            if name == known::export_equals || !files.flags(symbol).contains(SymFlags::ALIAS) {
+                continue;
+            }
+            let Some((of, decl)) = files.declaration_of_alias_symbol(symbol) else {
+                continue;
+            };
+            if of != file {
+                continue;
+            }
+            if self.alias_leads_to_file(file, decl, symbol, file, (&mut seen, 0)) {
+                return false;
+            }
+            let hir = self.hir(file);
+            if let Decl::ExportExpr(s) = decl
+                && let StmtKind::ExportDefault(e) = hir[s].kind
+            {
+                let mut root = e;
+                while let ExprKind::Dot { obj, .. } = hir[root].kind {
+                    root = obj;
+                }
+                if let ExprKind::Ident(name) = hir[root].kind {
+                    self.note_look_for_identifier(file, root, name);
+                }
+            }
+        }
+        self.discards_errors_of_export_equals.is_none()
+    }
+
+    /// `checkExternalModuleExports` resolves the `export =` of the file, which `checkExportAssignment` doesn't get to if
+    /// it's misplaced.
+    pub(super) fn resolve_misplaced_export_equals(&mut self, file: FileId) {
+        // `leave_unvisited`
+        if self.never_checked.borrow().is_empty()
+            || self.discards_errors_of_export_equals == Some(true)
+        {
+            return;
+        }
+        self.resolve_misplaced_export_default(file);
+        let Some((root, name)) = self.name_of_misplaced_export_equals(file) else {
+            return;
+        };
+        if self.is_export_equals_never_resolved(file) {
+            return;
+        }
+        let at = (file, self.hir(file)[root].pos);
+        if self.was_discarded_by_earlier_file(at) {
+            return;
+        }
+        let is_checked = !self.bound(file).is_unchecked(root.idx());
+        let from = self.reported.len();
+        self.report_unresolved_identifier_if(file, root, name, is_checked);
+        for diagnostic in self.reported.iter_mut().skip(from) {
+            diagnostic.is_dropped_by_first = (diagnostic.file, diagnostic.start) == at;
+        }
+    }
+
+    /// `getExportsOfModuleWorker` resolves a misplaced `export default` beside an `export =`, whose missing name has been
+    /// removed as `checkExportAssignment` doesn't get to it.
+    fn resolve_misplaced_export_default(&mut self, file: FileId) {
+        let files = self.files();
+        let module = files.file_symbol(file);
+        if files.export(module, known::export_equals).is_none() {
+            return;
+        }
+        let Some(sym) = files.export(module, known::default) else {
+            return;
+        };
+        let Some((of, Decl::ExportExpr(s))) = files.declaration_of_alias_symbol(sym) else {
+            return;
+        };
+        if of != file
+            || matches!(
+                self.bound(file).parent_of_stmt(s),
+                Parent::File | Parent::Module(_)
+            )
+            || files.resolve_alias(sym).is_some()
+        {
+            return;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let StmtKind::ExportDefault(e) = hir[s].kind else {
+            return;
+        };
+        let mut root = e;
+        while let ExprKind::Dot { obj, .. } = hir[root].kind {
+            root = obj;
+        }
+        let ExprKind::Ident(name) = hir[root].kind else {
+            return;
+        };
+        let pos = hir[root].pos;
+        let is_found = (bound.expr_scope.get(&e)).is_some_and(|&scope| {
+            files
+                .resolve_name(file, scope, name, SymFlags::all())
+                .is_some()
+        });
+        if name == known::globalThis
+            || is_found
+            || (self.reported.iter()).any(|it| it.file == file && it.start == pos)
+        {
+            return;
+        }
+        let is_checked = !bound.is_unchecked(root.idx());
+        self.report_unresolved_identifier_if(file, root, name, is_checked);
+    }
+
+    /// True if `pos` is in the class that a misplaced `export =` of `file` exports, which is only checked to resolve it.
+    pub(super) fn is_in_class_of_misplaced_export_equals(&self, file: FileId, pos: u32) -> bool {
+        self.misplaced_export_equals(file).is_some_and(|e| {
+            matches!(self.hir(file)[e].kind, ExprKind::Class(_))
+                && (self.start_of(file, e)..self.end_of_expr(file, e)).contains(&pos)
+        })
+    }
+
+    /// The expression of the `export =` of `file` if it's misplaced.
+    fn misplaced_export_equals(&self, file: FileId) -> Option<ExprId> {
+        let files = self.files();
+        let sym = files.export(files.file_symbol(file), known::export_equals)?;
+        let Some((of, Decl::ExportExpr(s))) = files.declaration_of_alias_symbol(sym) else {
+            return None;
+        };
+        if of != file
+            || matches!(
+                self.bound(file).parent_of_stmt(s),
+                Parent::File | Parent::Module(_)
+            )
+        {
+            return None;
+        }
+        match self.hir(file)[s].kind {
+            StmtKind::ExportAssign(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// The first identifier of the expression of the `export =` of `file` if it's misplaced and not resolved.
+    fn name_of_misplaced_export_equals(&self, file: FileId) -> Option<(ExprId, Atom)> {
+        let files = self.files();
+        let sym = files.export(files.file_symbol(file), known::export_equals)?;
+        let Some((of, Decl::ExportExpr(s))) = files.declaration_of_alias_symbol(sym) else {
+            return None;
+        };
+        if of != file || files.resolve_alias(sym).is_some() {
+            return None;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        if matches!(bound.parent_of_stmt(s), Parent::File) {
+            return None;
+        }
+        let StmtKind::ExportAssign(e) = hir[s].kind else {
+            return None;
+        };
+        let mut root = e;
+        while let ExprKind::Dot { obj, .. } = hir[root].kind {
+            root = obj;
+        }
+        let ExprKind::Ident(name) = hir[root].kind else {
+            return None;
+        };
+        let &scope = bound.expr_scope.get(&e)?;
+        let found = files.resolve_name(file, scope, name, SymFlags::all());
+        let is_alias = found.is_some_and(|found| files.flags(found).contains(SymFlags::ALIAS));
+        (name != known::globalThis && !is_alias).then_some((root, name))
+    }
+
+    /// Call where the check of `file` resolves an alias of something in the module `spec`, which resolves the `export =` of
+    /// that module.
+    pub(super) fn note_look_at_export_equals_of_module(&mut self, file: FileId, spec: Atom) {
+        let files = self.files();
+        let Some(module) = files.module_of_specifier(file, spec) else {
+            return;
+        };
+        if module != files.file_symbol(module.file) {
+            return;
+        }
+        if module.file == file {
+            self.note_look_at_export_equals(file);
+        } else if self.is_checked_no_later_than(file, module.file)
+            && let Some((name, _)) = self.name_of_misplaced_export_equals(module.file)
+        {
+            let pos = self.hir(module.file)[name].pos;
+            self.note_error_met_in_later_file(module.file, pos);
+        }
     }
 
     /// `checkExportAssignment`
@@ -1811,8 +2346,55 @@ impl Checker<'_, '_> {
             for value in options.iter().map(|it| hir[it].value) {
                 // 1453 is reported at a string.
                 if value.is_some() && self.modules_string_literal_like(file, value).is_none() {
-                    self.never_check(self.start_of(file, value), self.end_of_expr(file, value));
+                    let start = self.start_of(file, value);
+                    self.never_check(file, start, self.end_of_expr(file, value));
                 }
+            }
+        }
+    }
+
+    /// For the import type `node` and those in its type arguments. `checkImportType` doesn't check the arguments, and
+    /// `getTypeFromImportTypeNode` gets their types unless the name isn't found or takes another number of them.
+    pub(super) fn never_check_unresolved_arguments_of_import_types(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+    ) {
+        let hir = self.hir(file);
+        // The nodes in a type node come right before it.
+        for inner in (0..=node.idx() as u32).rev().map(TypeNodeId) {
+            if hir[inner].pos < hir[node].pos {
+                break;
+            }
+            let TypeNodeKind::Import {
+                spec,
+                args,
+                is_typeof,
+                ..
+            } = hir[inner].kind
+            else {
+                continue;
+            };
+            let Some(first) = hir.ids(args).next().filter(|_| !spec.is_none()) else {
+                continue;
+            };
+            let target = self.resolve_import_type(file, inner, false);
+            let are_resolved = target.is_some_and(|target| {
+                // It may be a property of an export.
+                if is_typeof {
+                    return true;
+                }
+                let Some(symbol) = self.resolve_symbol(target).symbol() else {
+                    return false;
+                };
+                let params = self.type_params_of_symbol(symbol);
+                let count = hir.ids(args).count();
+                !params.is_empty()
+                    && (hir.is_js
+                        || (self.min_type_argument_count(&params)..=params.len()).contains(&count))
+            });
+            if !are_resolved {
+                self.never_check(file, hir[first].pos, hir[inner].end);
             }
         }
     }

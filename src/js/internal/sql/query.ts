@@ -28,7 +28,8 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   public [_resolve]: (value: T) => void;
   public [_reject]: (reason?: Error) => void;
   public [_handle]: Handle | null;
-  public [_handler]: (query: Query<T, Handle>, handle: Handle | null) => unknown;
+  /// null: the query settled, and no longer keeps what the handler is bound to
+  public [_handler]: ((query: Query<T, Handle>, handle: Handle | null) => unknown) | null;
   public [_queryStatus]: SQLQueryStatus;
   public [_strings]: QueryStrings;
   public [_values]: any[];
@@ -145,7 +146,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     }
 
     try {
-      handler(this, handle);
+      handler!(this, handle);
     } catch (err) {
       this.reject(err as Error);
     }
@@ -182,6 +183,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   }
 
   #settling() {
+    this[_handler] = null;
     this[_queryStatus] &= ~SQLQueryStatus.active;
     const settled = this[_settled];
     if (settled !== null && $isPromisePending(settled)) {

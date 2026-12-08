@@ -35,7 +35,6 @@ import {
   usesIcuOfLinuxSystem,
   versionScriptPaths,
 } from "./flags.ts";
-import { writeIfChanged } from "./fs.ts";
 import type { Graph } from "./graph.ts";
 import { emitRust, windowsShimPath, type RustOutputs } from "./rust.ts";
 import { quote, slash } from "./shell.ts";
@@ -111,6 +110,10 @@ function systemLibs(cfg: Config): string[] {
       "crypt32.lib",
       "advapi32.lib",
       "iphlpapi.lib",
+      "ole32.lib",
+      "oleaut32.lib",
+      "shell32.lib",
+      "user32.lib",
       "wsock32.lib", // ws2_32 + wsock32 — wsock32 has TransmitFile (sendfile equiv)
       "ws2_32.lib",
       "delayimp.lib", // required for /delayload: in release
@@ -219,7 +222,7 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
   // bun_dependency_versions.h — written at configure time, not by an edge.
   // BunProcess.cpp includes it for process.versions. writeIfNotChanged
   // semantics so bumping an unrelated dep doesn't recompile everything.
-  generateDepVersionsHeader(cfg);
+  generateDepVersionsHeader(n, cfg);
 
   const flags = computeFlags(cfg);
 
@@ -256,7 +259,7 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
   // separate — those are already large single TUs and bundling them would
   // serialize work. Always called so stale bundles are pruned even with
   // --unifiedSources=false.
-  const split = generateUnifiedSources(cfg, sources.cxx);
+  const split = generateUnifiedSources(n, cfg, sources.cxx);
   const cxxSources = [...split.unified, ...split.standalone];
   const cSources = [...sources.c];
 
@@ -297,17 +300,6 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
   noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_deflate.cpp"));
   noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_zstd_ladder.cpp"));
   noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_zstd_stages.cpp"));
-
-  // Windows-only cpp sources (rescle — PE resource editor for --compile).
-  if (cfg.windows) {
-    // rescle.h does `#define UNICODE` before including ATL; with PCH the
-    // headers are already past in MBCS mode and ATL's TCHAR mismatches.
-    const rescle = resolve(cfg.cwd, "src/jsc/bindings/windows/rescle.cpp");
-    const rescleBinding = resolve(cfg.cwd, "src/jsc/bindings/windows/rescle-binding.cpp");
-    cxxSources.push(rescle, rescleBinding);
-    noPchSources.add(rescle);
-    noPchSources.add(rescleBinding);
-  }
 
   // Codegen .cpp files — compiled like regular sources.
   cxxSources.push(...codegen.cppSources);
@@ -397,7 +389,7 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
     libs: depLibs,
     lazyObjects: depLink.lazy,
     flags: ldflags,
-    implicitInputs: [...linkImplicitInputs(cfg), ...shimInputs],
+    implicitInputs: [...linkImplicitInputs(n, cfg), ...shimInputs],
     // Declare the maps the release link writes as side-products (`perf`
     // symbolication on linux; the order file tracer's symbol table on windows).
     linkerMapOutputs: linkerMapOutputs(cfg),
@@ -441,6 +433,7 @@ function emitJscPrograms(
 ): void {
   const testPrograms: string[] = [];
   for (const program of jscPrograms(cfg)) {
+    for (const [path, content] of Object.entries(program.files)) n.file(path, content);
     const orderOnlyInputs = [headersReady];
     const prefixes: Array<{ prefix: PrecompiledHeader; files: RegExp | undefined }> = [];
     for (const { header, files } of program.pch ?? []) {
@@ -635,7 +628,7 @@ function emitBinaryVerify(
   const tools = binaryVerifyTools(cfg);
   if (stamp === undefined || tools === undefined) return [];
   const spec = resolve(cfg.buildDir, `${exeName}.verify.json`);
-  writeIfChanged(spec, JSON.stringify({ name: exeName, exe, tools, expect: binaryExpectations(cfg) }, null, 2) + "\n");
+  n.file(spec, JSON.stringify({ name: exeName, exe, tools, expect: binaryExpectations(cfg) }, null, 2) + "\n");
   const q = (p: string) => quote(p, cfg.windows);
   n.rule("binary_verify", {
     command: `${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} binary $spec`,
@@ -672,7 +665,7 @@ function emitStrippedVerify(n: Graph, cfg: Config, strippedExe: string | undefin
   if (strippedExe === undefined || stamp === undefined || tools === undefined || expect === undefined) return [];
   const name = "bun";
   const spec = resolve(cfg.buildDir, `${name}.verify.json`);
-  writeIfChanged(spec, JSON.stringify({ name, exe: strippedExe, tools, expect }, null, 2) + "\n");
+  n.file(spec, JSON.stringify({ name, exe: strippedExe, tools, expect }, null, 2) + "\n");
   const q = (p: string) => quote(p, cfg.windows);
   n.rule("stripped_verify", {
     command: `${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} binary $spec`,
@@ -706,7 +699,7 @@ function emitShimVerify(n: Graph, cfg: Config): string[] {
   const exe = windowsShimPath(cfg);
   const stamp = resolve(cfg.buildDir, `${name}.binary-verified`);
   const spec = resolve(cfg.buildDir, `${name}.verify.json`);
-  writeIfChanged(spec, JSON.stringify({ name, exe, tools, expect: shimExpectations() }, null, 2) + "\n");
+  n.file(spec, JSON.stringify({ name, exe, tools, expect: shimExpectations() }, null, 2) + "\n");
   const q = (p: string) => quote(p, cfg.windows);
   n.rule("shim_verify", {
     command: `${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} binary $spec`,
@@ -907,9 +900,8 @@ function emitDsymutil(n: Graph, cfg: Config, inputExe: string, exeName: string):
  *     non-Windows hosts. The resource route produces the same RT_MANIFEST
  *     id-1 resource with any linker.
  *
- * This resource section is what rescle's ResourceUpdater modifies when
- * `bun build --compile --windows-title ...` runs. Without it, the copied
- * bun.exe has no VersionInfo to update and rescle silently does nothing.
+ * This resource section is what src/sys/windows/rescle.rs modifies when
+ * `bun build --compile --windows-title ...` runs.
  */
 function emitWindowsResources(n: Graph, cfg: Config): string {
   assert(cfg.windows, "emitWindowsResources is windows-only");
@@ -936,7 +928,7 @@ function emitWindowsResources(n: Graph, cfg: Config): string {
     .replace(/@BUN_ICO_PATH@/g, slash(ico))
     .replace(/@BUN_MANIFEST_PATH@/g, slash(manifest));
   const rcFile = resolve(cfg.buildDir, "windows-app-info.rc");
-  writeIfChanged(rcFile, rcOut);
+  n.file(rcFile, rcOut);
 
   // ─── Compile .rc → .res (build time) ───
   const resFile = resolve(cfg.buildDir, "windows-app-info.res");
@@ -963,9 +955,9 @@ function emitWindowsResources(n: Graph, cfg: Config): string {
  * (The Windows manifest is no longer a link input — it's embedded by the
  * resource compiler; see emitWindowsResources.)
  */
-function linkImplicitInputs(cfg: Config): string[] {
+function linkImplicitInputs(n: Graph, cfg: Config): string[] {
   // The ELF export list is the version scripts' `global:` blocks, written here so the link can take it as a file.
-  if (cfg.linux || cfg.freebsd) writeIfChanged(exportListPath(cfg), exportList(versionScriptPaths(cfg)));
+  if (cfg.linux || cfg.freebsd) n.file(exportListPath(cfg), exportList(versionScriptPaths(cfg)));
   return linkDepends(cfg);
 }
 

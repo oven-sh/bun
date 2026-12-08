@@ -63,6 +63,7 @@ impl FileBinder<'_, '_> {
             roots.shared_sort_by_key(|root| root.symbol);
             self.bind_references(&roots, &mut holders);
         }
+        self.bind_names_of_import_calls();
         self.bind_members_of_export_helpers();
         self.settle_copies(&mut holders);
         holders.shared_sort_unstable_by_key(|holder| holder.symbol);
@@ -943,7 +944,7 @@ impl FileBinder<'_, '_> {
             }
     }
 
-    fn bind_enclosing_member(
+    pub(super) fn bind_enclosing_member(
         &mut self,
         reference: ExprId,
         stands_for: StandsFor,
@@ -1173,7 +1174,7 @@ pub(super) fn find_outermost_type_assertion(
     outermost
 }
 
-fn enclosing_member(
+pub(super) fn enclosing_member(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
     object: ExprId,

@@ -3250,11 +3250,48 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_any(ty) {
             return ty;
         }
+        let present = self.non_undefined_type(ty);
+        // `getTypeFromBindingElement` checks the default uncached, and its type is widened. Now it's checked again, so the
+        // type of an object literal in it is newer than the widened one, and `removeSubtypes` removes the newer one.
+        let rest = self.filter(default_ty, |c, member| {
+            let widened = c.get_widened_type(member);
+            widened == member || !c.parts(present).contains(&widened)
+        });
+        // Another default that reads the name has checked this one before the type of the pattern was widened.
+        let default_ty = if rest == default_ty || self.is_read_by_default_in_pattern(file, pat) {
+            default_ty
+        } else {
+            rest
+        };
         // `widenTypeInferredFromInitializer` of the union of both: a default that is one of the
         // existing literals isn't widened.
-        let present = self.non_undefined_type(ty);
         let whole = self.union_reduced(&[present, default_ty]);
         self.widen_type_inferred_from_initializer(file, pat, whole)
+    }
+
+    /// True if a default in the same pattern as the name `pat` reads that name, other than in a function.
+    fn is_read_by_default_in_pattern(&self, file: FileId, pat: PatId) -> bool {
+        fn reads(hir: &File, node: Node, name: Atom) -> bool {
+            hir.for_each_child(node, &mut |child| match hir.data(child) {
+                NodeData::Expr(e) => match hir[e].kind {
+                    ExprKind::Ident(read) => read == name,
+                    ExprKind::Fn(_) => false,
+                    _ => reads(hir, child, name),
+                },
+                _ => reads(hir, child, name),
+            })
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let PatKind::Ident(name) = hir[pat].kind else {
+            return false;
+        };
+        let mut pattern = pat;
+        while let PatParent::Prop(outer, _) | PatParent::Elem(outer, _) =
+            bound.pat_parent[pattern.idx()]
+        {
+            pattern = outer;
+        }
+        reads(hir, hir.node(pattern), name)
     }
 
     /// `isEmptyArrayLiteralType`

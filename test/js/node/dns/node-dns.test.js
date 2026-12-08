@@ -1290,7 +1290,7 @@ describe("resolve record types", () => {
     await once(socket, "listening");
     const resolver = new dns_promises.Resolver({ timeout: 5000, tries: 1 });
     resolver.setServers(["127.0.0.1:" + socket.address().port]);
-    return { socket, queries, resolver };
+    return { socket, queries, resolver, seen };
   }
 
   test.concurrent("each type goes out as its own RR type and decodes into its own shape", async () => {
@@ -1842,7 +1842,13 @@ describe("resolve record types", () => {
     [4, "ENOTIMP"],
     [5, "EREFUSED"],
   ])("after rcode %d, Bun.dns.lookup() asks the next server and resolve4() fails as in Node", async (rcode, code) => {
-    const servers = await Promise.all([startFakeServer(() => rcode), startFakeServer()]);
+    const first = await startFakeServer(() => rcode);
+    const second = await startFakeServer((qname, rrtype) => {
+      // The first server is done with this question. The next query for it can have the same random id.
+      first.seen.clear();
+      return byType[rrtype].answers(qname);
+    });
+    const servers = [first, second];
     try {
       const script = `
         dns.setServers(${JSON.stringify(servers.flatMap(it => it.resolver.getServers()))});

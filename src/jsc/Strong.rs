@@ -2,13 +2,17 @@
 //! collection. This type implies there is always a valid value held.
 //! For a strong that may be empty (to reuse allocation), use `Optional`.
 
+use core::cell::Cell;
+use core::ffi::c_void;
 use core::ptr::NonNull;
+
+use bun_ptr::CellExt as _;
 
 use crate::{JSGlobalObject, JSValue};
 
 // Note: field renamed from `impl` (Rust keyword) to `handle`.
 pub struct Strong {
-    handle: NonNull<Impl>,
+    handle: Impl,
     // NonNull<T> is already !Send + !Sync, matching the requirement that
     // Strong must be dropped on the JS thread (the StrongRootBlock list hangs
     // off the per-VM JSVMClientData).
@@ -24,7 +28,7 @@ impl Strong {
     }
 
     pub fn get(&self) -> JSValue {
-        let result = Impl::get(self.handle);
+        let result = *self.handle.get();
         debug_assert!(!result.is_empty());
         result
     }
@@ -32,25 +36,15 @@ impl Strong {
     /// Set a new value for the strong reference.
     pub fn set(&mut self, global: &JSGlobalObject, new_value: JSValue) {
         debug_assert!(!new_value.is_empty());
-        Impl::set(self.handle, global, new_value);
-    }
-
-    /// Adopt an `Impl` handle allocated externally (e.g. by C++ bindgen glue),
-    /// taking ownership. The handle will be destroyed on `Drop`.
-    ///
-    /// # Safety
-    /// `handle` must have been produced by `Bun__StrongRef__new` (or equivalent)
-    /// and must not be owned by any other `Strong`/`Optional`.
-    pub(crate) unsafe fn adopt(handle: NonNull<Impl>) -> Strong {
-        Strong { handle }
+        self.handle.set(global, new_value);
     }
 }
 
 impl Drop for Strong {
     /// Release the strong reference.
     fn drop(&mut self) {
-        // SAFETY: `self.handle` came from `Impl::init` and is consumed exactly once here.
-        unsafe { Impl::destroy(self.handle) };
+        // SAFETY: the last use of `self.handle`.
+        unsafe { self.handle.destroy() };
     }
 }
 
@@ -62,7 +56,7 @@ impl Drop for Strong {
 #[repr(transparent)]
 #[derive(Default)]
 pub struct Optional {
-    handle: Option<NonNull<Impl>>,
+    handle: Option<Impl>,
 }
 
 impl Optional {
@@ -83,13 +77,16 @@ impl Optional {
 
     /// Clears the value, but does not de-allocate the Strong reference.
     pub fn clear_without_deallocation(&mut self) {
-        let Some(r) = self.handle else { return };
-        Impl::clear(r);
+        let Some(r) = &mut self.handle else { return };
+        r.clear();
     }
 
     pub fn get(&self) -> Option<JSValue> {
-        let imp = self.handle?;
-        let result = Impl::get(imp);
+        self.as_ref().copied()
+    }
+
+    pub(crate) fn as_ref(&self) -> Option<&JSValue> {
+        let result = self.handle.as_ref()?.get();
         if result.is_empty() {
             return None;
         }
@@ -97,20 +94,20 @@ impl Optional {
     }
 
     pub fn swap(&mut self) -> JSValue {
-        let Some(imp) = self.handle else {
+        let Some(imp) = &mut self.handle else {
             return JSValue::ZERO;
         };
-        let result = Impl::get(imp);
+        let result = *imp.get();
         if result.is_empty() {
             return JSValue::ZERO;
         }
-        Impl::clear(imp);
+        imp.clear();
         result
     }
 
     pub fn has(&self) -> bool {
-        let Some(r) = self.handle else { return false };
-        !Impl::get(r).is_empty()
+        let Some(r) = &self.handle else { return false };
+        !r.get().is_empty()
     }
 
     pub fn try_swap(&mut self) -> Option<JSValue> {
@@ -121,23 +118,15 @@ impl Optional {
         Some(result)
     }
 
-    /// Explicit teardown. Idempotent; equivalent to dropping in place and
-    /// leaving `self` empty so `Drop` is a no-op.
-    pub fn deinit(&mut self) {
-        let Some(r) = self.handle.take() else { return };
-        // SAFETY: `r` came from `Impl::init` and is consumed exactly once here.
-        unsafe { Impl::destroy(r) };
-    }
-
     pub fn set(&mut self, global: &JSGlobalObject, value: JSValue) {
-        let Some(r) = self.handle else {
+        let Some(r) = &mut self.handle else {
             if value.is_empty() {
                 return;
             }
             self.handle = Some(Impl::init(global, value));
             return;
         };
-        Impl::set(r, global, value);
+        r.set(global, value);
     }
 }
 
@@ -145,16 +134,42 @@ impl Drop for Optional {
     /// Frees memory for the underlying Strong reference.
     fn drop(&mut self) {
         let Some(r) = self.handle.take() else { return };
-        // SAFETY: `r` came from `Impl::init` and is consumed exactly once here.
-        unsafe { Impl::destroy(r) };
+        // SAFETY: the last use of `r`.
+        unsafe { r.destroy() };
     }
 }
 
-bun_opaque::opaque_ffi! {
-    /// Opaque FFI handle to a `Bun::StrongRef` (one occupied slot in a
-    /// `Bun::StrongRootBlock`); see StrongRef.cpp.
-    pub struct Impl;
+/// An optional `Strong` that is set and cleared through `&self`.
+#[derive(Default)]
+pub struct StrongCell(Cell<Option<Strong>>);
+
+impl From<Option<Strong>> for StrongCell {
+    fn from(value: Option<Strong>) -> StrongCell {
+        StrongCell(Cell::new(value))
+    }
 }
+
+impl StrongCell {
+    pub fn get(&self) -> Option<JSValue> {
+        self.0.with_taken(|value| value.as_ref().map(Strong::get))
+    }
+
+    pub fn is_some(&self) -> bool {
+        self.0.with_taken(|value| value.is_some())
+    }
+
+    pub fn set(&self, value: Strong) {
+        self.0.set(Some(value));
+    }
+
+    pub fn clear(&self) {
+        self.0.set(None);
+    }
+}
+
+/// One occupied slot in a `Bun::StrongRootBlock`; see StrongRef.cpp.
+#[repr(transparent)]
+struct Impl(NonNull<c_void>);
 
 impl Impl {
     // Low 48 bits of the handle point at the `WriteBarrier<Unknown>` slot (a
@@ -162,43 +177,44 @@ impl Impl {
     const SLOT_MASK: usize = (1usize << 48) - 1;
 
     #[inline(always)]
-    fn slot_ptr(this: NonNull<Impl>) -> *mut crate::DecodedJSValue {
-        (this.as_ptr() as usize & Self::SLOT_MASK) as *mut crate::DecodedJSValue
+    fn slot_ptr(&self) -> *mut JSValue {
+        (self.0.as_ptr() as usize & Self::SLOT_MASK) as *mut JSValue
     }
 
-    pub(crate) fn init(global: &JSGlobalObject, value: JSValue) -> NonNull<Impl> {
+    fn init(global: &JSGlobalObject, value: JSValue) -> Impl {
         crate::mark_binding!();
-        NonNull::new(Bun__StrongRef__new(global, value)).expect("Bun__StrongRef__new returned null")
+        Bun__StrongRef__new(global, value).expect("Bun__StrongRef__new returned null")
     }
 
     #[inline(always)]
-    pub fn get(this: NonNull<Impl>) -> JSValue {
+    fn get(&self) -> &JSValue {
         // SAFETY: StrongRef.cpp guarantees the low 48 bits address a live
-        // `JSC::JSValue`-sized slot for the lifetime of the handle;
-        // `DecodedJSValue` is its `#[repr(C)]` ABI mirror.
-        unsafe { (*Self::slot_ptr(this)).encode() }
+        // `WriteBarrier<Unknown>`, which is an `EncodedJSValue`, for the lifetime of the handle.
+        // Writing to it takes `&mut self`.
+        unsafe { &*self.slot_ptr() }
     }
 
-    pub fn set(this: NonNull<Impl>, global: &JSGlobalObject, value: JSValue) {
+    fn set(&mut self, global: &JSGlobalObject, value: JSValue) {
         crate::mark_binding!();
-        Bun__StrongRef__set(Impl::opaque_ref(this.as_ptr()), global, value);
+        // SAFETY: same slot-pointer invariant as `get`.
+        unsafe { Bun__StrongRef__set(self.0, global, value) };
     }
 
     #[inline(always)]
-    pub(crate) fn clear(this: NonNull<Impl>) {
+    fn clear(&mut self) {
         // SAFETY: same slot-pointer invariant as `get`; clearing holds no
         // barrier (WriteBarrier<Unknown>::clear() just stores encoded 0).
-        unsafe { Self::slot_ptr(this).cast::<i64>().write(0) };
+        unsafe { self.slot_ptr().write(JSValue::ZERO) };
     }
 
-    /// SAFETY: `this` must be a valid handle from `init`; consumed here (do not reuse).
-    pub(crate) unsafe fn destroy(this: NonNull<Impl>) {
+    /// SAFETY: `self` is not used again.
+    unsafe fn destroy(&self) {
         crate::mark_binding!();
         if cfg!(debug_assertions) {
             assert!(
-                (this.as_ptr() as usize) >= 0x10000,
+                (self.0.as_ptr() as usize) >= 0x10000,
                 "Strong<Impl>* corrupted ({:p}); owning struct was overwritten",
-                this.as_ptr(),
+                self.0,
             );
         }
         // destructOnExit / WebWorker__teardownJSCVM unprotect the global and
@@ -210,9 +226,7 @@ impl Impl {
         // slot release is the whole of teardown. The Rust VM TLS outlives ~VM.
         match crate::virtual_machine::VirtualMachine::get_or_null() {
             Some(vm) => {
-                // SAFETY: `get_or_null` returns the thread-local pointer set by
-                // `init()`; the allocation outlives the thread.
-                if unsafe { (*vm).is_shutting_down() } {
+                if vm.is_shutting_down() {
                     return;
                 }
             }
@@ -230,19 +244,13 @@ impl Impl {
                 return;
             }
         }
-        // SAFETY: caller contract guarantees `this` is a live handle from
-        // `Bun__StrongRef__new`; C++ releases the block slot it encodes.
-        unsafe { Bun__StrongRef__delete(this.as_ptr()) };
+        // SAFETY: fn contract; C++ releases the block slot that the handle encodes.
+        unsafe { Bun__StrongRef__delete(self.0) };
     }
 }
 
-// `Impl` and `JSGlobalObject` are opaque `UnsafeCell`-backed ZST handles, so
-// `&Impl`/`&JSGlobalObject` are ABI-identical to non-null `*const T` and C++
-// mutating through them (block slot write) is interior mutation invisible to
-// Rust. The handle's low 48 bits point at the slot and the top 16 hold the
-// index (no heap allocation); `delete` releases the slot and so stays `unsafe fn`.
 unsafe extern "C" {
-    fn Bun__StrongRef__delete(this: *mut Impl);
-    safe fn Bun__StrongRef__new(global: &JSGlobalObject, value: JSValue) -> *mut Impl;
-    safe fn Bun__StrongRef__set(this: &Impl, global: &JSGlobalObject, value: JSValue);
+    fn Bun__StrongRef__delete(this: NonNull<c_void>);
+    safe fn Bun__StrongRef__new(global: &JSGlobalObject, value: JSValue) -> Option<Impl>;
+    fn Bun__StrongRef__set(this: NonNull<c_void>, global: &JSGlobalObject, value: JSValue);
 }

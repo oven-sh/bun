@@ -2,6 +2,41 @@ import { describe, expect, it, test } from "bun:test";
 import { bunEnv, bunExe, isIPv6, isMacOS, isWindows } from "harness";
 import * as dgram from "node:dgram";
 
+test("Symbol.asyncDispose doesn't pass a promise-settling internal to a patched Function.prototype.bind", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      // Record every function bind() is called on without calling any of them.
+      const original = Function.prototype.bind;
+      const handed = [];
+      Function.prototype.bind = function (...args) {
+        handed.push(this);
+        return Reflect.apply(original, this, args);
+      };
+      const settlesAPromise = fn => /(resolve|reject|fulfill)Promise/.test(Function.prototype.toString.call(fn));
+      const dgram = await import("node:dgram");
+      const socket = dgram.createSocket("udp4");
+      socket.connect(1, "127.0.0.1");
+      await socket[Symbol.asyncDispose]();
+      function own() {}
+      own.bind();
+      console.log(JSON.stringify({ recordsOwn: handed.includes(own), settlers: handed.filter(settlesAPromise).map(fn => fn.name) }));
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ out: JSON.parse(stdout.trim() || "null"), stderr: exitCode === 0 ? "" : stderr, exitCode }).toEqual({
+    out: { recordsOwn: true, settlers: [] },
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 // close() from inside a 'message' handler must stop delivery of the remaining
 // datagrams in the current recvmmsg batch. Node guarantees no 'message' fires
 // after 'close'; previously bun replayed the rest of the batch into a handle
@@ -17,22 +52,32 @@ test("node:dgram close() inside 'message' handler stops remaining batch datagram
       const rx = dgram.createSocket("udp4");
       await new Promise(r => rx.bind(0, "127.0.0.1", r));
       const port = rx.address().port;
+      const closed = Promise.withResolvers();
       rx.on("message", d => {
         trace.push("message:" + d.toString());
-        if (d.toString() === "0") rx.close(() => trace.push("closeCallback"));
+        if (d.toString() === "0") {
+          rx.close(() => {
+            trace.push("closeCallback");
+            closed.resolve();
+          });
+        }
       });
       rx.on("close", () => trace.push("closeEvent"));
       const tx = dgram.createSocket("udp4");
       tx.on("error", () => {});
       // Queue a burst on the kernel rx buffer before the loop dispatches
-      // 'message'. Each send is awaited so its syscall has completed before
-      // the next one starts; on loopback this deterministically yields a
+      // 'message': every send is started before the loop gets a turn. Where
+      // loopback delivers during the send, as on Linux, that yields a
       // multi-packet recvmmsg batch.
+      const sends = [];
       for (let i = 0; i < 16; i++) {
-        await new Promise(r => tx.send(String(i), port, "127.0.0.1", r));
+        sends.push(new Promise(r => tx.send(String(i), port, "127.0.0.1", r)));
       }
-      // Let any queued 'message' / 'close' events drain.
-      for (let i = 0; i < 8; i++) await new Promise(r => setImmediate(r));
+      await Promise.all(sends);
+      // Nothing says when the datagrams arrive. The poll that dispatches the
+      // first one would dispatch the rest of its batch, and is over a turn later.
+      await closed.promise;
+      await new Promise(r => setImmediate(r));
       tx.close();
       console.log(JSON.stringify(trace));
     `,
@@ -54,6 +99,21 @@ test("node:dgram close() inside 'message' handler stops remaining batch datagram
     trace: ["message:0", "closeEvent", "closeCallback"],
   });
   expect(exitCode).toBe(0);
+});
+
+test.each([
+  ["that the engine holds as a double", port => new Float64Array([port])[0]],
+  ["that is a string", port => String(port)],
+  ["that is a string in hexadecimal", port => "0x" + port.toString(16)],
+])("node:dgram connect() takes a port %s", async (_, spell) => {
+  await using server = dgram.createSocket("udp4");
+  await using client = dgram.createSocket("udp4");
+  await new Promise(resolve => server.bind(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const { promise, resolve, reject } = Promise.withResolvers();
+  client.connect(spell(port), "127.0.0.1", error => (error ? reject(error) : resolve()));
+  await promise;
+  expect(client.remoteAddress().port).toBe(port);
 });
 
 test("node:dgram Symbol.asyncDispose closes the socket and resolves after 'close'", async () => {

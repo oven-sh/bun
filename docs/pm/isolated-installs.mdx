@@ -3,20 +3,19 @@ title: "Isolated installs"
 description: "Strict dependency isolation similar to pnpm's approach"
 ---
 
-Bun provides an alternative package installation strategy called **isolated installs** that creates strict dependency isolation similar to pnpm's approach. This mode prevents phantom dependencies (packages importing dependencies they never declared) and makes builds reproducible and deterministic.
+With **isolated installs**, each package gets a folder that holds only the dependencies it declares, as with pnpm. This keeps your code from importing phantom dependencies: packages it never declared, which only work because some other package happened to install them.
 
 Isolated installs are the default for **new** workspace/monorepo projects (with `configVersion = 1` in the lockfile). Existing projects continue using hoisted installs unless explicitly configured.
 
 ## What are isolated installs?
 
-Isolated installs create a non-hoisted dependency structure where packages can only access their explicitly declared dependencies. This differs from the traditional "hoisted" installation strategy used by npm and Yarn, where dependencies are flattened into a shared `node_modules` directory.
+The traditional "hoisted" strategy of npm and Yarn flattens dependencies into one shared `node_modules` folder, so any package can import anything that ends up there. Isolated installs give each package a folder that holds only its own dependencies.
 
 ### Key benefits
 
-- **Prevents phantom dependencies** — Packages cannot accidentally import dependencies they haven't declared
-- **Deterministic resolution** — Same dependency tree regardless of what else is installed
-- **Better for monorepos** — Workspace isolation prevents cross-contamination between packages
-- **Reproducible builds** — More predictable resolution behavior across environments
+- **No phantom dependencies in your code**: it can't import a package that only your dependencies depend on. For the packages you install, see `install.hoist = false` below
+- **The same tree everywhere**: a package's folder holds the same dependencies, whatever else is installed
+- **Better for monorepos**: one workspace's dependencies don't leak into another
 
 ## Using isolated installs
 
@@ -76,16 +75,37 @@ node_modules/
 │   │   └── package -> ../package@1.0.0/node_modules/package
 │   ├── package@1.0.0/             # Versioned package installations
 │   │   └── node_modules/
-│   │       └── package/           # Actual package files
+│   │       ├── .bin/              # Executables of the package and its dependencies
+│   │       ├── package/           # Actual package files
+│   │       └── dep -> ../../dep@2.0.0/node_modules/dep  # One symlink per dependency
 │   ├── @scope+package@2.1.0/      # Scoped packages (+ replaces /)
 │   │   └── node_modules/
 │   │       └── @scope/
 │   │           └── package/
+│   ├── package@1.0.0+f8a822eca018d0a1/  # The same version with other peer dependencies
 │   └── ...
 └── package-name -> .bun/package@1.0.0/node_modules/package  # Symlinks
 ```
 
-The part of a store directory name after `@` is the package's resolution. For a registry package, that is its version. For a folder, tarball, git, or GitHub dependency, Bun derives it from the path or URL (plus the commit), so it can be long. Bun writes at most 80 bytes of it: it cuts a longer resolution to at most 63 bytes and appends `+` and 16 hex digits derived from the full resolution. The path of a package inside the store is therefore at most `34 + 2 * <name length> + 80` characters longer than your project directory (17 more when the package has peer dependencies). This matters on Windows, where a path longer than 260 characters still works for Bun itself, but not as the working directory of the package's lifecycle scripts.
+Each store folder is named after the package and what it resolved to: a version for a registry package, or the path, URL or commit of a folder, tarball or git dependency.
+
+In folder names, `/`, `\`, `:`, `#` and `?` become `+`:
+
+| Dependency                 | Store directory                                          |
+| -------------------------- | -------------------------------------------------------- |
+| npm registry               | `is-number@7.0.0`, `@types+react@18.2.0`                 |
+| folder (`file:` directory) | `local-pkg@file+vendor+local-pkg`                        |
+| local tarball              | `bar@.+bar-0.0.2.tgz+3f2a9c01d47be650`                   |
+| remote tarball             | `bar@https+++example.com+bar-0.0.2.tgz+3f2a9c01d47be650` |
+| Git                        | `pkg@git+https+++github.com+user+repo.git+<commit>`      |
+| GitHub                     | `pkg@github+user+repo+<commit>`                          |
+| with peer dependencies     | `react-dom@18.2.0+f8a822eca018d0a1`                      |
+
+- A long path or URL is cut short and ends in a hash. Even so, a package's folder in the store can be over 100 characters deeper than your project. On Windows, a lifecycle script can't run in a folder whose path is longer than 260 characters, so keep such projects in a short path.
+- Credentials and query strings in a URL are left out of the folder name.
+- The root package, workspace packages and `link:` dependencies have no store folder. Dependents link to where those packages are.
+
+This describes the current layout. It can change between Bun versions.
 
 ### Resolution algorithm
 
@@ -93,7 +113,7 @@ The part of a store directory name after `@` is the package's resolution. For a 
 2. **Symlinks** — Top-level `node_modules` contains symlinks pointing to the central store
 3. **Peer resolution** — Complex peer dependencies create specialized directory names
 4. **Deduplication** — Packages with identical package IDs and peer dependency sets are shared
-5. **Re-linking** — On later installs, Bun reuses existing store entries and re-points their symlinks if a dependency was re-resolved. Store entries that are no longer referenced stay until you run [`bun prune`](/pm/cli/prune)
+5. **Re-linking** — Later installs reuse a store entry that exists, without reading its files, and re-point its symlinks if a dependency changed. Run `bun install --force` to rebuild every entry, and [`bun prune`](/pm/cli/prune) to delete the entries nothing uses
 
 ### Workspace handling
 
@@ -102,17 +122,18 @@ In monorepos, Bun handles workspace dependencies specially:
 - **Workspace packages** — Symlinked directly to their source directories, not the store
 - **Workspace dependencies** — Can access other workspace packages in the monorepo
 - **External dependencies** — Installed in the isolated store
+- **Lifecycle scripts** — A workspace package's scripts run after every dependency is installed, so they can use the root's dependencies and executables
 
 ## Comparison with hoisted installs
 
-| Aspect                    | Hoisted (npm/Yarn)                         | Isolated (pnpm-like)                    |
-| ------------------------- | ------------------------------------------ | --------------------------------------- |
-| **Dependency access**     | Packages can access any hoisted dependency | Packages only see declared dependencies |
-| **Phantom dependencies**  | ❌ Possible                                | ✅ Prevented                            |
-| **Disk usage**            | ✅ Lower (shared installs)                 | ✅ Similar (uses symlinks)              |
-| **Determinism**           | ❌ Less deterministic                      | ✅ More deterministic                   |
-| **Node.js compatibility** | ✅ Standard behavior                       | ✅ Compatible via symlinks              |
-| **Best for**              | Single projects, legacy code               | Monorepos, strict dependency management |
+| Aspect                    | Hoisted (npm/Yarn)                         | Isolated (pnpm-like)                      |
+| ------------------------- | ------------------------------------------ | ----------------------------------------- |
+| **Dependency access**     | Packages can access any hoisted dependency | Your code only sees declared dependencies |
+| **Phantom dependencies**  | ❌ Possible                                | ✅ Prevented in your code                 |
+| **Disk usage**            | ✅ Lower (shared installs)                 | ✅ Similar (uses symlinks)                |
+| **Determinism**           | ❌ Less deterministic                      | ✅ More deterministic                     |
+| **Node.js compatibility** | ✅ Standard behavior                       | ✅ Compatible via symlinks                |
+| **Best for**              | Single projects, legacy code               | Monorepos, strict dependency management   |
 
 ## Advanced features
 
@@ -122,14 +143,14 @@ Isolated installs encode peer dependencies in the store path:
 
 ```bash tree layout of node_modules icon="list-tree"
 # Package with peer dependencies creates specialized paths
-node_modules/.bun/package@1.0.0_react@18.2.0/
+node_modules/.bun/package@1.0.0+f8a822eca018d0a1/
 ```
 
-The directory name includes both the package version and its peer dependency versions, so each unique combination gets its own installation.
+The directory name ends in a hash of the packages its peer dependencies resolved to, so each unique combination gets its own installation.
 
 ### Strict resolution with `install.hoist = false`
 
-By default, Bun creates `node_modules/.bun/node_modules`, a fallback directory with a symlink to every installed package. Because this directory is an ancestor of every store entry, a package in the store can resolve dependencies it never declared. Set [`install.hoist = false`](/runtime/bunfig#install-hoist) (or `hoist=false` in `.npmrc`, matching pnpm) to skip creating this directory. Undeclared imports then fail instead of depending on what else happens to be installed. One caveat, shared with pnpm: the root `node_modules` also sits above the store. As a result, packages linked there (your direct dependencies, `publicHoistPattern` matches, and workspace packages) stay resolvable from any store package:
+By default, Bun creates `node_modules/.bun/node_modules`, a fallback folder with a symlink for every dependency. It sits above every store entry, so a package in the store can still import a dependency it never declared. Set [`install.hoist = false`](/runtime/bunfig#install-hoist) (or `hoist=false` in `.npmrc`, as in pnpm) to leave it out, so undeclared imports fail. As in pnpm, the root `node_modules` is above the store too, so your direct dependencies, `publicHoistPattern` matches and workspace packages stay importable from any package:
 
 ```toml bunfig.toml icon="settings"
 [install]
@@ -159,13 +180,6 @@ Enable verbose logging to see what an install is doing:
 bun install --linker isolated --verbose
 ```
 
-The verbose output shows:
-
-- Store entry creation
-- Symlink operations
-- Peer dependency resolution
-- Deduplication decisions
-
 ## Troubleshooting
 
 ### Compatibility issues
@@ -184,37 +198,36 @@ If you encounter issues, you can:
    bun install --linker hoisted
    ```
 
+   Switching linkers in either direction reinstalls `node_modules` from scratch. Bun keeps the folders of other tools, such as `.cache` and `.vite`, and removes another package manager's, such as `.pnpm`. The old tree is moved to `node_modules/.old_modules-<random>` and deleted once the install succeeds. If it fails, [`bun prune`](/pm/cli/prune) removes what's left.
+
+   If `node_modules` is a symlink, Bun clears nothing behind it and prints a warning. Empty the folder yourself before you switch.
+
 2. **Report compatibility issues** to help improve isolated install support
-
-### Performance considerations
-
-- **Install time** — May be slightly slower due to symlink operations
-- **Disk usage** — Similar to hoisted (uses symlinks, not file copies)
-- **Memory usage** — Higher during install due to complex peer resolution
 
 ## Migration guide
 
 ### From npm/Yarn
 
 ```bash terminal icon="terminal"
-# Remove existing node_modules and lockfiles
-rm -rf node_modules package-lock.json yarn.lock
-
-# Install with isolated linker
+rm -rf node_modules
 bun install --linker isolated
 ```
+
+Bun converts `package-lock.json` or `yarn.lock` to `bun.lock` on this first install, so you keep the versions you had.
 
 ### From pnpm
 
 Isolated installs are conceptually similar to pnpm, so migration is direct:
 
 ```bash terminal icon="terminal"
-# Remove pnpm files
-rm -rf node_modules pnpm-lock.yaml
+# Remove pnpm's node_modules
+rm -rf node_modules
 
 # Install with Bun's isolated linker
 bun install --linker isolated
 ```
+
+Keep `pnpm-lock.yaml` for this first install: Bun converts it to `bun.lock`, so you keep the versions pnpm resolved. It also moves the workspace list, catalogs and overrides from `pnpm-workspace.yaml` into the root `package.json`. See [pnpm migration](/pm/cli/install#pnpm-migration).
 
 The layouts are close: Bun hardlinks (clones on macOS) packages from its [global cache](/pm/global-cache) into a per-project store, `node_modules/.bun/`, and symlinks top-level `node_modules` entries into it. With [`install.globalStore`](#global-virtual-store) enabled, those store entries become symlinks into a global virtual store instead.
 

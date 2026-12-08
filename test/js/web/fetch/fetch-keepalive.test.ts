@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tls } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isMacOS, isWindows, tempDir, tls } from "harness";
 import { once } from "node:events";
-import { createServer } from "node:net";
+import { connect, createServer, type AddressInfo, type Socket } from "node:net";
+import { release } from "node:os";
+import { join } from "node:path";
+import { createSecureContext, TLSSocket } from "node:tls";
 
 test("keepalive", async () => {
   using server = Bun.serve({
@@ -14,7 +17,7 @@ test("keepalive", async () => {
     const res = await fetch(`http://localhost:${server.port}`, {
       keepalive: false,
     });
-    const headers = await res.json();
+    const headers: any = await res.json();
     expect(headers.connection).toBeUndefined();
   }
 
@@ -22,7 +25,7 @@ test("keepalive", async () => {
     const res = await fetch(`http://localhost:${server.port}`, {
       keepalive: true,
     });
-    const headers = await res.json();
+    const headers: any = await res.json();
     expect(headers.connection).toBe("keep-alive");
   }
 
@@ -33,7 +36,7 @@ test("keepalive", async () => {
         "Connection": "HELLO!",
       },
     });
-    const headers = await res.json();
+    const headers: any = await res.json();
     expect(headers.connection).toBe("HELLO!");
   }
 });
@@ -254,6 +257,103 @@ test.concurrent.each([
   // ASAN build here; leave room for slower CI runners.
   20_000,
 );
+
+// A small file is read into memory and a large one is sent from its descriptor. Both can be sent from the start again.
+test.concurrent.each([
+  ["small", 1000],
+  ["large", 300_000],
+])("PUT of a %s Bun.file() is sent again when the reused connection drops", async (_, size) => {
+  using dir = tempDir("fetch-keepalive-file", {});
+  const content = Buffer.alloc(size, "0123456789");
+  await Bun.write(join(String(dir), "body"), content);
+
+  const received: Buffer[] = [];
+  let connections = 0;
+  const server = createServer(socket => {
+    const first = ++connections === 1;
+    let buffered = Buffer.alloc(0);
+    socket.on("error", () => {});
+    socket.on("data", (data: Buffer) => {
+      buffered = Buffer.concat([buffered, data]);
+      const headEnd = buffered.indexOf("\r\n\r\n");
+      if (headEnd < 0) return;
+      const isUpload = buffered.toString("latin1", 0, 4) === "PUT ";
+      // The first connection answers the GET and goes away once the upload has started.
+      if (first && isUpload) return void socket.destroy();
+      if (isUpload && buffered.length < headEnd + 4 + size) return;
+      if (isUpload) received.push(buffered.subarray(headEnd + 4));
+      buffered = Buffer.alloc(0);
+      socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    });
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  try {
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+    expect(await (await fetch(url)).text()).toBe("ok");
+    const res = await fetch(url, { method: "PUT", body: Bun.file(join(String(dir), "body")) });
+    expect(await res.text()).toBe("ok");
+    expect({ connections, uploads: received.length, whole: received[0]?.equals(content) }).toEqual({
+      connections: 2,
+      uploads: 1,
+      whole: true,
+    });
+  } finally {
+    server.close();
+  }
+});
+
+// The client is a subprocess so that it runs in parallel with the server. Debug builds are too slow to need many rounds.
+test("PUT of a Bun.file() is delivered once per request while reused connections keep dropping", async () => {
+  const size = 70_000;
+  const rounds = isDebug || isASAN ? 25 : 250;
+  using dir = tempDir("fetch-keepalive-file-drops", {
+    "client.js": `
+      const [url, path, rounds] = process.argv.slice(2);
+      let ok = 0;
+      for (let i = 0; i < +rounds; i++) {
+        await fetch(url, { method: "POST", body: "warm" }).then(res => res.text(), () => {});
+        const res = await fetch(url, { method: "PUT", body: Bun.file(path) });
+        if ((await res.text()) === "ok") ok++;
+      }
+      console.log(ok);
+    `,
+  });
+  await Bun.write(join(String(dir), "body"), Buffer.alloc(size, "0123456789"));
+
+  let uploads = 0;
+  const server = createServer(socket => {
+    let buffered = Buffer.alloc(0);
+    socket.on("error", () => {});
+    socket.on("data", (data: Buffer) => {
+      buffered = Buffer.concat([buffered, data]);
+      const headEnd = buffered.indexOf("\r\n\r\n");
+      if (headEnd < 0) return;
+      const isUpload = buffered.toString("latin1", 0, 4) === "PUT ";
+      if (buffered.length < headEnd + 4 + (isUpload ? size : 4)) return;
+      buffered = Buffer.alloc(0);
+      if (isUpload) uploads++;
+      socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", () => {
+        if (!isUpload) socket.resetAndDestroy();
+      });
+    });
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  try {
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "client.js", url, join(String(dir), "body"), String(rounds)],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), uploads }).toEqual({ stdout: String(rounds), uploads: rounds });
+    expect(exitCode).toBe(0);
+  } finally {
+    server.close();
+  }
+});
 
 // A reused keep-alive connection reset during a streaming PUT must reject with
 // ECONNRESET, not retry: the stream body is already consumed, and the retry
@@ -497,6 +597,7 @@ test("a completed streaming POST keeps its connection in the keep-alive pool", a
 //   /302-body         a 302 that carries a body
 //   /302-http10       the same 302 from an HTTP/1.0 server (socket left open)
 //   /302-http10-ka    ... that says Connection: keep-alive
+//   /307-end          the same 307, then the server closes without Connection: close
 //   anything else     200 whose body is "<method>:<request body length>"
 const redirectServer = `
   import net from "node:net";
@@ -523,12 +624,15 @@ const redirectServer = `
           "/302-http10-ka": "302 Found",
           "/303": "303 See Other",
           "/307": "307 Temporary Redirect",
+          "/307-end": "307 Temporary Redirect",
         }[path];
         if (!redirect) {
           const body = method + ":" + len;
           sock.write("HTTP/1.1 200 OK\\r\\nContent-Length: " + body.length + "\\r\\n\\r\\n" + body);
         } else if (path === "/302-close") {
           sock.end("HTTP/1.1 " + redirect + "\\r\\nLocation: /legit\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n");
+        } else if (path === "/307-end") {
+          sock.end("HTTP/1.1 " + redirect + "\\r\\nLocation: /legit\\r\\nContent-Length: 0\\r\\n\\r\\n");
         } else if (path === "/302-body") {
           sock.write("HTTP/1.1 " + redirect + "\\r\\nLocation: /legit\\r\\nContent-Length: 5\\r\\n\\r\\nmoved");
         } else if (path === "/302-http10") {
@@ -557,7 +661,7 @@ const redirectServer = `
 test.concurrent.each([
   ["GET -> 302", "/302", "{}", "GET:0", 1],
   ["POST -> 303 (hop is a bodyless GET)", "/303", '{ method: "POST", body: "payload" }', "GET:0", 1],
-  ["POST -> 307 (hop resends the body)", "/307", '{ method: "POST", body: "payload" }', "POST:7", 1],
+  ["PUT -> 307 (hop resends the body)", "/307", '{ method: "PUT", body: "payload" }', "PUT:7", 1],
   ["GET -> HTTP/1.0 302 with Connection: keep-alive", "/302-http10-ka", "{}", "GET:0", 1],
   // Not reusable, so every fetch dials once more for the hop; the hop's own
   // connection is pooled and carries the next fetch's 3xx. The HTTP/1.0 row is
@@ -566,6 +670,25 @@ test.concurrent.each([
   ["GET -> 302 with Connection: close", "/302-close", "{}", "GET:0", 5],
   ["GET -> 302 carrying a body", "/302-body", "{}", "GET:0", 5],
   ["GET -> HTTP/1.0 302", "/302-http10", "{}", "GET:0", 5],
+  // A hop that's still a POST can't be retried if the server closed behind the
+  // 3xx, so it always dials.
+  ["POST -> 307", "/307", '{ method: "POST", body: "payload" }', "POST:7", 5],
+  ["POST -> 307, then the server closes", "/307-end", '{ method: "POST", body: "payload" }', "POST:7", 5],
+  ["PUT -> 307, then the server closes (hop is retried)", "/307-end", '{ method: "PUT", body: "payload" }', "PUT:7", 5],
+  [
+    "PUT of a Bun.file() -> 307 (hop resends the file)",
+    "/307",
+    '{ method: "PUT", body: Bun.file(process.execPath).slice(0, 40000) }',
+    "PUT:40000",
+    1,
+  ],
+  [
+    "PUT of a Bun.file() -> 307, then the server closes (hop is retried)",
+    "/307-end",
+    '{ method: "PUT", body: Bun.file(process.execPath).slice(0, 40000) }',
+    "PUT:40000",
+    5,
+  ],
 ])("redirect keep-alive: %s", async (_, path, init, hopBody, connections) => {
   await using proc = Bun.spawn({
     cmd: [
@@ -655,6 +778,8 @@ for (const [label, earlyReply, body, first, onWindows] of earlyReplyCases) {
               if (chunk.includes("GET /legit ")) {
                 sock.write("HTTP/1.1 299 Poisoned\\r\\nContent-Length: 0\\r\\n\\r\\n");
               }
+              // The upload stays unfinished however late the client reads the reply.
+              if (sock.bytesRead > 16 * 1024 * 1024) sock.pause();
               return;
             }
             buf += chunk;
@@ -700,7 +825,140 @@ for (const [label, earlyReply, body, first, onWindows] of earlyReplyCases) {
   });
 }
 
-test.skipIf(isWindows)("a full keep-alive pool evicts the longest-idle connection", async () => {
+// A connection parked in the keep-alive pool is handed to the next request by
+// `HTTPThread::drain_events`, which runs before the event loop polls. So input
+// the origin wrote after its last response can still be unread in the kernel at
+// that moment, and `is_closed`/`is_shutdown`/`get_error` cannot see it. Writing
+// the next request onto that connection makes bun answer the request with bytes
+// that were already on the wire before it: an unsolicited response, or the
+// `HTTP/1.1 408 Request Timeout` plus `Connection: close` that many servers and
+// load balancers use to retire an idle keep-alive connection. The request was
+// never processed, yet `fetch()` resolves with 408 and the origin's timeout
+// body.
+//
+// Every round writes the injected event BEFORE it queues request 2, so the
+// bytes are in bun's kernel buffer before bun can write that request anywhere.
+// Two ballast requests to an origin that never answers are queued first, which
+// takes the HTTP thread out of `poll()`: without them the loop reads the
+// injected bytes on the idle connection and retires it through
+// `Handler::on_data`, which is the behaviour this check extends to the checkout
+// window. Whichever of the two gets there first, request 2 must be answered on
+// a connection the origin accepted later.
+const idleInjections: [label: string, bytes: string][] = [
+  [
+    "408 Request Timeout and Connection: close",
+    "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 5\r\n\r\nT-OUT",
+  ],
+  ["a complete unsolicited response", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nPWNED"],
+  ["one stray CRLF", "\r\n"],
+  ["64 bytes of garbage", Buffer.alloc(64, "!").toString()],
+  ["a FIN", ""],
+];
+// "Before" only holds when write() returns with the bytes already in the
+// peer's receive buffer. An AF_UNIX stream does that everywhere, and TCP
+// loopback does it on Linux and Windows 11. macOS hands a loopback segment to
+// the dlil input thread first, and Windows Server 2019 delivers it later too
+// while other loopback connections are busy. So it can land after the
+// checkout, which no client can tell from an answer: there only the
+// unix-socket pool is checked. fetch() does not pool unix sockets on Windows.
+// Both pools check a socket out through the same code.
+const lateLoopback = isMacOS || (isWindows && release() === "10.0.17763");
+const idleTransports = [...(lateLoopback ? [] : ["tcp"]), ...(isWindows ? [] : ["unix"])];
+
+test.concurrent.each(
+  idleTransports.flatMap(transport => idleInjections.map(([label, bytes]) => [transport, label, bytes])),
+)("%s: a pooled connection the origin answered with %s is not reused", async (transport, _label, bytes) => {
+  const rounds = 12;
+  using dir = tempDir("fetch-ka-idle", {});
+  // Subprocess so the keep-alive pool starts empty and so the origin shares a
+  // thread with the client: the injected write and the next fetch() are then
+  // ordered by the JS thread, not by a timer.
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const bytes = ${JSON.stringify(bytes)};
+        const unix = ${JSON.stringify(transport === "unix" ? join(String(dir), "o.sock") : null)};
+        const misattributed = [];
+
+        // Accepts connections and never answers them.
+        using sink = Bun.listen({
+          hostname: "127.0.0.1",
+          port: 0,
+          socket: { open() {}, data() {}, close() {}, error() {}, drain() {} },
+        });
+
+        let accepted = 0;
+        let idle = null;
+        using server = Bun.listen({
+          ...(unix ? { unix } : { hostname: "127.0.0.1", port: 0 }),
+          socket: {
+            open(socket) {
+              socket.data = { id: ++accepted, buf: "" };
+            },
+            data(socket, chunk) {
+              socket.data.buf += chunk.toString("latin1");
+              let end;
+              while ((end = socket.data.buf.indexOf("\\r\\n\\r\\n")) >= 0) {
+                const path = socket.data.buf.slice(0, end).split(" ")[1];
+                socket.data.buf = socket.data.buf.slice(end + 4);
+                const body = "c" + socket.data.id;
+                socket.write("HTTP/1.1 200 OK\\r\\nX-Conn: " + body + "\\r\\nContent-Length: " + body.length + "\\r\\n\\r\\n" + body);
+                if (path === "/warm") idle = socket;
+              }
+            },
+            close() {}, error() {}, drain() {},
+          },
+        });
+        const origin = unix ? "http://localhost" : "http://127.0.0.1:" + server.port;
+        const init = unix ? { unix } : {};
+
+        for (let round = 0; round < ${rounds}; round++) {
+          const warm = await fetch(origin + "/warm", init);
+          const warmConn = warm.headers.get("x-conn");
+          if ((await warm.text()) !== warmConn) throw new Error("warm body " + warmConn);
+
+          const ac = new AbortController();
+          const ballast = [0, 1].map(b =>
+            fetch("http://127.0.0.1:" + sink.port + "/" + round + "/" + b, { signal: ac.signal }).catch(() => {}),
+          );
+          if (bytes.length === 0) idle.end();
+          else idle.write(bytes);
+          const pending = fetch(origin + "/next", init);
+
+          let got;
+          try {
+            const next = await pending;
+            got = next.status + ":" + (await next.text());
+          } catch (e) {
+            got = "ERR:" + (e.code ?? e.name);
+          }
+          ac.abort();
+          await Promise.all(ballast);
+
+          // The parked connection was written to before this request existed,
+          // so the answer has to be an honest 200 from a connection the origin
+          // accepted later. Anything else means bun read the injected bytes as
+          // the answer.
+          const honest = /^200:c\\d+$/.test(got) && got !== "200:" + warmConn;
+          if (!honest) misattributed.push("round " + round + " -> " + got);
+        }
+        console.log(JSON.stringify({ misattributed }));
+        process.exit(0);
+        `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const result = stdout.startsWith("{") ? JSON.parse(stdout.trim()) : { stdout, stderr };
+  expect({ result, exitCode }).toEqual({ result: { misattributed: [] }, exitCode: 0 });
+});
+
+test("a full keep-alive pool evicts the longest-idle connection", async () => {
   function makeServer() {
     let connections = 0;
     const srv = createServer(sock => {
@@ -732,4 +990,395 @@ test.skipIf(isWindows)("a full keep-alive pool evicts the longest-idle connectio
   } finally {
     for (const s of servers) s.srv.close();
   }
+});
+
+// More concurrent requests to one origin than the pool holds (64). The origin
+// answers none of them until all have arrived, so each request gets its own
+// connection. When the responses complete, 64 connections are parked and the
+// rest are evicted. The origin must see each evicted one end with a clean EOF
+// ('end'), not ECONNRESET. Subprocess so the pool starts empty.
+test.concurrent.each(["http", "https"])(
+  "a full keep-alive pool closes the %s connections it evicts with FIN, not RST",
+  async scheme => {
+    const total = 80;
+    const evicted = total - 64;
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+      import net from "node:net";
+      import tls from "node:tls";
+      const total = ${total};
+      const outcome = { connections: 0, ended: 0, reset: 0, other: [] };
+      const waiting = [];
+      const onConnection = sock => {
+        outcome.connections++;
+        let settled = false;
+        const settle = fn => { if (!settled) { settled = true; fn(); } };
+        sock.on("end", () => settle(() => outcome.ended++));
+        sock.on("error", err => settle(() => (err.code === "ECONNRESET" ? outcome.reset++ : outcome.other.push(String(err.code)))));
+        let buf = "";
+        sock.on("data", d => {
+          buf += d.toString("latin1");
+          let i;
+          while ((i = buf.indexOf("\\r\\n\\r\\n")) >= 0) {
+            buf = buf.slice(i + 4);
+            waiting.push(sock);
+            if (waiting.length === total) {
+              for (const s of waiting) s.write("HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok");
+            }
+          }
+        });
+      };
+      const server = ${scheme === "https" ? `tls.createServer(${JSON.stringify(tls)}, onConnection)` : "net.createServer(onConnection)"};
+      server.listen(0, "127.0.0.1");
+      await new Promise(r => server.on("listening", r));
+      const origin = "${scheme}://127.0.0.1:" + server.address().port;
+
+      const bodies = await Promise.all(
+        Array.from({ length: total }, (_, i) =>
+          fetch(origin + "/" + i, { tls: { rejectUnauthorized: false } }).then(r => r.text()),
+        ),
+      );
+      if (bodies.some(b => b !== "ok")) throw new Error("unexpected body");
+
+      // Every eviction has already issued its close by the time the last
+      // response resolved; wait for the origin side to observe each one.
+      while (outcome.ended + outcome.reset + outcome.other.length < ${evicted}) {
+        await new Promise(r => setImmediate(r));
+      }
+      console.log(JSON.stringify(outcome));
+      process.exit(0);
+      `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const result = stdout.startsWith("{") ? JSON.parse(stdout.trim()) : { stdout, stderr };
+    expect({ result, exitCode }).toEqual({
+      result: { connections: total, ended: evicted, reset: 0, other: [] },
+      exitCode: 0,
+    });
+  },
+);
+
+const NOT_A_TLS_RECORD = "not a tls record at all\r\n";
+// application_data, 32 bytes that no key authenticates.
+const UNAUTHENTICATED_RECORD = Buffer.concat([Buffer.from([0x17, 0x03, 0x03, 0x00, 0x20]), Buffer.alloc(32, 0x42)]);
+
+// Calls `onRequest` for every complete request that arrives on `socket`.
+function eachRequest(socket: Socket, onRequest: () => void) {
+  let buf = "";
+  socket.on("data", chunk => {
+    buf += chunk.toString("latin1");
+    let end: number;
+    while ((end = buf.indexOf("\r\n\r\n")) >= 0) {
+      const length = Number(/^content-length: (\d+)/im.exec(buf.slice(0, end))?.[1] ?? 0);
+      if (buf.length < end + 4 + length) return;
+      buf = buf.slice(end + 4 + length);
+      onRequest();
+    }
+  });
+}
+
+test.concurrent.each([[["0\r\n\r\n"]], [["0\r", "\n\r", "\n"]], [["\r\n"]], [["\r", "\n"]]])(
+  "a chunked body whose origin sends %j once the next request is out: the next response is read",
+  async late => {
+    let connections = 0;
+    const sockets: Socket[] = [];
+    const server = createServer({ noDelay: true }, socket => {
+      connections++;
+      sockets.push(socket);
+      socket.on("error", () => {});
+      let requests = 0;
+      eachRequest(socket, async () => {
+        if (requests++ === 0) {
+          return void socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n");
+        }
+        // One write each, so that they can be reads of their own.
+        for (const bytes of [...late, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext"]) {
+          await new Promise(resolve => socket.write(bytes, () => setImmediate(resolve)));
+        }
+      });
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+      await (await fetch(url)).text();
+      expect({ next: await (await fetch(url)).text(), connections }).toEqual({ next: "next", connections: 1 });
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      server.close();
+    }
+  },
+);
+
+// An https origin that keeps its connections alive. It leaves the second request of its first connection, the one fetch
+// reuses, to `secondRequest`, which gets the TLS session and the TCP socket under it. `requests` is what arrived.
+async function originWithBrokenReuse(secondRequest: (session: TLSSocket, raw: Socket) => void) {
+  const secureContext = createSecureContext(tls);
+  const sockets: Socket[] = [];
+  const requests: string[] = [];
+  const server = createServer(raw => {
+    const connection = sockets.push(raw);
+    let count = 0;
+    const session = new TLSSocket(raw, { isServer: true, secureContext });
+    for (const socket of [raw, session]) socket.on("error", () => {});
+    eachRequest(session, () => {
+      requests.push(`connection ${connection} request ${++count}`);
+      if (connection === 1 && count === 2) return secondRequest(session, raw);
+      session.write("HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok");
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return {
+    url: `https://localhost:${(server.address() as AddressInfo).port}/`,
+    requests,
+    async [Symbol.asyncDispose]() {
+      for (const socket of sockets) socket.destroy();
+      await new Promise(closed => server.close(closed));
+    },
+  };
+}
+
+const bodyOrCode = (url: string, init: BunFetchRequestInit) =>
+  fetch(url, { tls: { ca: tls.cert }, ...init })
+    .then(response => response.text())
+    .catch(e => `${e.code}`);
+
+// A reused connection can be gone by the time the request reaches the origin, so a request that can be sent twice goes
+// out again on a new one when it ends before the response body, however it ends.
+test.concurrent.each<[string, Parameters<typeof originWithBrokenReuse>[0]]>([
+  ["bytes that are not a TLS record", (_session, raw) => raw.end(NOT_A_TLS_RECORD)],
+  ["a record that does not authenticate", (_session, raw) => raw.end(UNAUTHENTICATED_RECORD)],
+  [
+    "half a response head, then bytes that are not a TLS record",
+    (session, raw) => session.write("HTTP/1.1 200 OK\r\nContent-Le", () => raw.end(NOT_A_TLS_RECORD)),
+  ],
+  ["close_notify", session => session.end()],
+  ["FIN", (_session, raw) => raw.end()],
+  ["RST", (_session, raw) => raw.resetAndDestroy()],
+  ["a late last chunk, then close_notify", session => session.end("0\r\n\r\n")],
+  ["a few bytes that are no response, then close_notify", session => session.end("junk\r\n")],
+])("a GET that a reused https connection answers with %s is sent again", async (_label, secondRequest) => {
+  await using origin = await originWithBrokenReuse(secondRequest);
+  const bodies = [await bodyOrCode(origin.url, {}), await bodyOrCode(origin.url, {})];
+  expect({ bodies, requests: origin.requests }).toEqual({
+    bodies: ["ok", "ok"],
+    requests: ["connection 1 request 1", "connection 1 request 2", "connection 2 request 1"],
+  });
+});
+
+test.concurrent.each<[string, BunFetchRequestInit, Parameters<typeof originWithBrokenReuse>[0]]>([
+  ["a POST", { method: "POST", body: "x" }, (_session, raw) => raw.end(NOT_A_TLS_RECORD)],
+  [
+    "a GET whose response body has started",
+    {},
+    (session, raw) => session.write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok", () => raw.end(NOT_A_TLS_RECORD)),
+  ],
+])(
+  "%s on a reused https connection whose TLS session breaks is not sent again",
+  async (_label, init, secondRequest) => {
+    await using origin = await originWithBrokenReuse(secondRequest);
+    const bodies = [await bodyOrCode(origin.url, init), await bodyOrCode(origin.url, init)];
+    expect({ bodies, requests: origin.requests }).toEqual({
+      bodies: ["ok", "EPROTO"],
+      requests: ["connection 1 request 1", "connection 1 request 2"],
+    });
+  },
+);
+
+test.concurrent.each<[string, string]>([
+  ["POST", "junk\r\n"],
+  ["GET", "junk\r\nHTTP/1.1 204 No Content\r\n\r\n"],
+  ["GET", "HTTP/1.1 204 No Content\r\nA : b\r\n\r\n"],
+])("a %s that a reused connection answers with %j is not sent again", async (method, reply) => {
+  await using origin = await originWithBrokenReuse(session => session.write(reply));
+  const init = { method };
+  const bodies = [await bodyOrCode(origin.url, init), await bodyOrCode(origin.url, init)];
+  expect({ bodies, requests: origin.requests }).toEqual({
+    bodies: ["ok", "Malformed_HTTP_Response"],
+    requests: ["connection 1 request 1", "connection 1 request 2"],
+  });
+});
+
+test.concurrent.each<[string, string, string]>([
+  ["GET", "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nA: b\r\n\r\n", "ok"],
+  // https://github.com/oven-sh/bun/issues/36940
+  ["GET", "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n0\r\n\r\n", "ok"],
+  ["HEAD", "304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n", ""],
+  // RFC 9112 6.3 rule 1: a response to HEAD ends at its header section, so it needs no Content-Length to be complete.
+  ["HEAD", "200 OK\r\nConnection: keep-alive\r\n\r\n", ""],
+])("a connection is reused after a %s answered with %j", async (method, reply, body) => {
+  await using origin = await originWithBrokenReuse(session => session.write(`HTTP/1.1 ${reply}`));
+  const bodies = [
+    await bodyOrCode(origin.url, {}),
+    await bodyOrCode(origin.url, { method }),
+    await bodyOrCode(origin.url, {}),
+  ];
+  expect({ bodies, requests: origin.requests }).toEqual({
+    bodies: ["ok", body, "ok"],
+    requests: ["connection 1 request 1", "connection 1 request 2", "connection 1 request 3"],
+  });
+});
+
+// The origin may still send the chunked body that it announced.
+test.concurrent.each(["204 No Content", "304 Not Modified"])(
+  "a connection is not reused after a GET answered with %s and Transfer-Encoding: chunked",
+  async status => {
+    await using origin = await originWithBrokenReuse(session =>
+      session.write(`HTTP/1.1 ${status}\r\nTransfer-Encoding: chunked\r\n\r\n`),
+    );
+    const bodies = [
+      await bodyOrCode(origin.url, {}),
+      await bodyOrCode(origin.url, {}),
+      await bodyOrCode(origin.url, {}),
+    ];
+    expect({ bodies, requests: origin.requests }).toEqual({
+      bodies: ["ok", "", "ok"],
+      requests: ["connection 1 request 1", "connection 1 request 2", "connection 2 request 1"],
+    });
+  },
+);
+
+test.concurrent.each([
+  // They belong to no response.
+  ["that bytes follow", "Connection: keep-alive\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nstray"],
+  // The origin may end its bodies with a close, and still send this one.
+  ["that doesn't say keep-alive", "\r\n"],
+])("a connection is not reused after a HEAD response with no Content-Length %s", async (_, rest) => {
+  await using origin = await originWithBrokenReuse(session => session.write(`HTTP/1.1 200 OK\r\n${rest}`));
+  const bodies = [
+    await bodyOrCode(origin.url, {}),
+    await bodyOrCode(origin.url, { method: "HEAD" }),
+    await bodyOrCode(origin.url, {}),
+  ];
+  expect({ bodies, requests: origin.requests }).toEqual({
+    bodies: ["ok", "", "ok"],
+    requests: ["connection 1 request 1", "connection 1 request 2", "connection 2 request 1"],
+  });
+});
+
+test.concurrent("a connection to Bun.serve is reused after a HEAD response with no Content-Length", async () => {
+  const ports = new Set<number>();
+  const inits: ResponseInit[] = [{}, { headers: { Connection: "keep-alive" } }, { status: 404 }];
+  await using server = Bun.serve({
+    port: 0,
+    fetch: (request, server) => (ports.add(server.requestIP(request)!.port), new Response(null, inits.shift())),
+  });
+  const heads = [];
+  while (inits.length) {
+    const { headers } = await fetch(server.url, { method: "HEAD" });
+    heads.push([headers.get("content-length"), headers.get("connection")]);
+  }
+  expect({ heads, connections: ports.size }).toEqual({ heads: Array(3).fill([null, "keep-alive"]), connections: 1 });
+});
+
+// The session with an https proxy is the one that breaks, under a CONNECT tunnel that fetch reuses.
+test.concurrent(
+  "a GET through a reused tunnel is sent again when the TLS session with the https proxy breaks",
+  async () => {
+    const secureContext = createSecureContext(tls);
+    const clients: Socket[] = [];
+    await using origin = await originWithBrokenReuse(() => clients[0].end(NOT_A_TLS_RECORD));
+    const proxy = createServer(raw => {
+      clients.push(raw);
+      const session = new TLSSocket(raw, { isServer: true, secureContext });
+      for (const socket of [raw, session]) socket.on("error", () => {});
+      let head = "";
+      session.on("data", function onHead(chunk) {
+        head += chunk.toString("latin1");
+        if (!head.includes("\r\n\r\n")) return;
+        session.off("data", onHead);
+        // fetch sends nothing more until it has the reply, so piping right after writing it misses no tunnel bytes.
+        const upstream = connect(Number(new URL(origin.url).port), "127.0.0.1", () => {
+          session.write("HTTP/1.1 200 Connection established\r\n\r\n");
+          session.pipe(upstream).pipe(session);
+        });
+        upstream.on("error", () => {});
+        raw.on("close", () => upstream.destroy());
+      });
+    });
+    proxy.listen(0, "127.0.0.1");
+    await once(proxy, "listening");
+    try {
+      const url = `https://localhost:${(proxy.address() as AddressInfo).port}`;
+      const init = { proxy: { url, respectNoProxy: false } };
+      const bodies = [await bodyOrCode(origin.url, init), await bodyOrCode(origin.url, init)];
+      expect({ bodies, requests: origin.requests, tunnels: clients.length }).toEqual({
+        bodies: ["ok", "ok"],
+        requests: ["connection 1 request 1", "connection 1 request 2", "connection 2 request 1"],
+        tunnels: 2,
+      });
+    } finally {
+      for (const client of clients) client.destroy();
+      await new Promise(closed => proxy.close(closed));
+    }
+  },
+);
+
+async function originThatSendsKeepAlive(keepAlive: string) {
+  const sockets: Socket[] = [];
+  const server = createServer(socket => {
+    sockets.push(socket);
+    socket.on("error", () => {});
+    eachRequest(socket, () => {
+      socket.write(`HTTP/1.1 200 OK\r\nContent-Length: 2\r\nKeep-Alive: ${keepAlive}\r\n\r\nok`);
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+  return {
+    sockets,
+    async post() {
+      expect(await (await fetch(url, { method: "POST", body: "select 1" })).text()).toBe("ok");
+    },
+    async [Symbol.asyncDispose]() {
+      for (const socket of sockets) socket.destroy();
+      await new Promise(closed => server.close(closed));
+    },
+  };
+}
+
+test.concurrent.each([
+  ["timeout=0", 2],
+  ["max=100, timeout=0", 2],
+  ["timeout=0; max=100", 2],
+  ["TIMEOUT = 0", 2],
+  ["timeout=60\r\nKeep-Alive: timeout=0", 2],
+  ["timeout=60", 1],
+  ["timeout=99999999999", 1],
+  ["timeout=soon", 1],
+  ["max=100", 1],
+])("two POSTs to an origin that sends Keep-Alive: %s use %i connection(s)", async (keepAlive, expected) => {
+  await using origin = await originThatSendsKeepAlive(keepAlive);
+  await origin.post();
+  await origin.post();
+  expect(origin.sockets.length).toBe(expected);
+});
+
+// Reuse stops 2 seconds before the timeout, but never earlier than halfway through it. A loaded machine can miss a
+// window, so this only rules out a connection per request.
+test.concurrent.each([1, 2])(
+  "back-to-back POSTs share connections when the origin sends Keep-Alive: timeout=%i",
+  async timeout => {
+    await using origin = await originThatSendsKeepAlive(`timeout=${timeout}`);
+    for (let i = 0; i < 10; i++) await origin.post();
+    expect(origin.sockets.length).toBeLessThan(10);
+  },
+);
+
+// The window of timeout=1 is half a second, and only the clock shows its end.
+test.concurrent("a POST dials a new connection 600 ms after a response with Keep-Alive: timeout=1", async () => {
+  await using origin = await originThatSendsKeepAlive("timeout=1");
+  await origin.post();
+  await Bun.sleep(600);
+  await origin.post();
+  expect(origin.sockets.length).toBe(2);
 });

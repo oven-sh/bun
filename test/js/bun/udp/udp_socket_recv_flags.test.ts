@@ -58,23 +58,15 @@ describe("udpSocket() receive flags", () => {
           error(err: Error & { code?: string }) {
             resolveErr(err);
           },
-        },
+        } as any,
       });
 
-      // Send to a closed port on localhost. The kernel replies with ICMP
-      // port unreachable; with IP_RECVERR the next recv surfaces ECONNREFUSED.
-      let gotError = false;
-      function sendDead() {
-        if (!gotError && !sender.closed) {
-          sender.send("dead", 1, "127.0.0.1");
-          setTimeout(sendDead, 10);
-        }
-      }
-      sendDead();
-
       try {
+        // Send to a closed port on localhost. The kernel replies with ICMP
+        // port unreachable; with IP_RECVERR the next recv surfaces ECONNREFUSED.
+        // Once: a second send() before that recv would throw the error.
+        expect(sender.send("dead", 1, "127.0.0.1")).toBe(true);
         const err = await errPromise;
-        gotError = true;
         expect(err?.code).toBe("ECONNREFUSED");
         // The sender socket must remain usable after an ICMP error.
         expect(sender.closed).toBe(false);

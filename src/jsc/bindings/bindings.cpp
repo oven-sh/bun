@@ -5809,6 +5809,12 @@ static NEVER_INLINE void clearUnusedStack()
         word = 0;
 }
 
+// The request that collectNow() takes lies in its caller's frame. Over an old pointer, its padding would keep a cell alive.
+static NEVER_INLINE void collectInClearedFrame(JSC::Heap& heap)
+{
+    heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+}
+
 size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
 {
     JSC::JSLockHolder lock(vm);
@@ -5828,10 +5834,9 @@ size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
         // A compilation that is under way, or done and not installed yet, holds the values it was started with.
         vm->heap.completeAllJITPlans();
         vm->heap.deleteAllUnlinkedCodeBlocks(JSC::PreventCollectionAndDeleteAllCode);
-        // Not SetForScope: its bool overwrites one byte of a word in this frame, and the collector takes the rest for a pointer.
         WebCore::clientData(*vm)->isForcingCollection = true;
         clearUnusedStack();
-        vm->heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+        collectInClearedFrame(vm->heap);
         WebCore::clientData(*vm)->isForcingCollection = false;
 #if IS_MALLOC_DEBUGGING_ENABLED && OS(DARWIN)
         malloc_zone_pressure_relief(nullptr, 0);

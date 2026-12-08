@@ -502,7 +502,7 @@ impl QuicEndpoint {
         this: Option<&Self>,
         _local: *const c_void,
         sni: Option<bun_core::CStrRef<'_>>,
-    ) -> *mut lsquic::SSL_CTX {
+    ) -> *mut bun_boringssl_sys::SSL_CTX {
         let Some(this) = this else {
             return null_mut();
         };
@@ -510,13 +510,13 @@ impl QuicEndpoint {
             let host = sni.to_cstr().to_bytes();
             let entries = this.sni_contexts.get();
             if let Some(ctx) = match_sni(entries, host) {
-                return ctx.raw().cast();
+                return ctx.raw();
             }
         }
         this.server_tls
             .get()
             .as_ref()
-            .map_or(null_mut(), |tls| tls.raw().cast())
+            .map_or(null_mut(), TlsContext::raw)
     }
 }
 
@@ -844,7 +844,7 @@ impl QuicEndpoint {
 
         let vt = Box::new(lsquic::NqVtable {
             owner: raw,
-            on_new_conn: session::on_new_conn,
+            on_new_conn: Self::on_new_conn,
             on_hsk_done: QuicSession::on_hsk_done,
             on_hsk_confirmed: QuicSession::on_hsk_confirmed,
             on_goaway_received: QuicSession::on_goaway_received,
@@ -864,7 +864,7 @@ impl QuicEndpoint {
             on_path_switch: QuicSession::on_path_switch,
             on_origin: QuicSession::on_origin,
             lookup_cert: Self::lookup_cert,
-            on_new_mini_conn: session::on_new_mini_conn,
+            on_new_mini_conn: Self::on_new_mini_conn,
             on_mini_conn_failed: QuicSession::on_mini_conn_failed,
         });
         // SAFETY: `raw` was just created and nothing else has the wrapper.
@@ -1269,13 +1269,15 @@ impl QuicEndpoint {
     }
 
     /// Makes a new mini conn skip its TLS handshake and answer with CONNECTION_REFUSED.
-    fn refuse_mini_conn(conn: lsquic::MiniConn) -> *mut QuicSession {
+    fn refuse_mini_conn(conn: &lsquic::MiniConn) -> *mut QuicSession {
         conn.refuse(QUIC_TRANSPORT_CONNECTION_REFUSED);
         null_mut()
     }
 
     /// Creates the session that lsquic keeps as a new mini conn's ctx, or refuses the conn.
-    pub(super) fn on_new_mini_conn(&self, conn: lsquic::MiniConn) -> *mut QuicSession {
+    /// SAFETY: lsquic stores the result as the ctx of `conn`, and promotes `conn` or calls `on_mini_conn_failed`
+    /// before it frees `conn`.
+    unsafe extern "C" fn on_new_mini_conn(&self, conn: &lsquic::MiniConn) -> *mut QuicSession {
         let global_ptr = self.global.get();
         // A session accepted during close() would keep `sessions` non-empty, and the close would never finish.
         if global_ptr.is_null() || self.closing.get() {
@@ -1283,7 +1285,7 @@ impl QuicEndpoint {
         }
         // SAFETY: as in `on_data`.
         let global = unsafe { &*global_ptr };
-        let (_, peer) = conn.sockaddrs();
+        let (local, peer) = conn.sockaddrs();
         // As Node.js does: https://github.com/nodejs/node/blob/v26.3.0/src/quic/endpoint.cc#L1503
         if self.refuses_new_session(&peer) {
             self.add_stat(IDX_STATS_SERVER_BUSY_COUNT, 1);
@@ -1300,7 +1302,10 @@ impl QuicEndpoint {
                 if let Err(err) = self.apply_server_session_options(global, session) {
                     crate::dispatch::fold(Err(err));
                 }
-                session.bind_mini_conn(conn);
+                // SAFETY: `on_promoted` or an `on_mini_conn_failed` callback clears `mini_conn`, and only `detach`
+                // uses the handle.
+                unsafe { session.mini_conn.set(conn) };
+                session.cache_sockaddrs((local, peer));
                 let session_ptr = core::ptr::from_ref(session).cast_mut();
                 self.sessions.with_mut(|v| v.push(session_ptr));
                 session_ptr
@@ -1319,7 +1324,12 @@ impl QuicEndpoint {
     }
 
     /// Binds a promoted server conn to its mini conn's session, or drops the conn if that session was destroyed.
-    pub(super) fn on_new_conn(&self, new_conn: lsquic::Conn, session: Option<&QuicSession>) {
+    /// SAFETY: `session` is the ctx of `new_conn`. lsquic calls `on_conn_closed` before it frees `new_conn`.
+    unsafe extern "C" fn on_new_conn(
+        &self,
+        new_conn: &lsquic::Conn,
+        session: Option<&QuicSession>,
+    ) {
         let Some(session) = session else {
             if self.closing.get() {
                 // A code-0 close wouldn't make the client of a closing endpoint reject.
@@ -1334,7 +1344,10 @@ impl QuicEndpoint {
         if session.is_server() {
             // The host's other handshakes can have finished since this one started.
             let refused = self.host_is_at_limit(&session.remote_addr.get());
-            session.bind_conn(new_conn);
+            debug_assert!(session.conn.get().is_none());
+            // SAFETY: an `on_conn_closed` callback clears `conn`. Unchecked invariant: see `QuicSession::conn`.
+            unsafe { session.conn.set(new_conn) };
+            session.on_promoted(new_conn);
             if refused {
                 self.add_stat(IDX_STATS_SERVER_BUSY_COUNT, 1);
                 new_conn.abort_error(false, QUIC_TRANSPORT_CONNECTION_REFUSED, c"");
@@ -1696,15 +1709,15 @@ impl QuicEndpoint {
                 config.servername.as_ptr().cast(),
                 &resume_blob,
             );
-            let conn = conn.cast::<lsquic::lsquic_conn>().as_ref();
-            conn.map(|conn| lsquic::Conn::from_ref(conn))
+            conn.cast::<lsquic::Conn>().as_ref()
         };
         drop(send_scope);
         let Some(conn) = conn else {
             session.teardown(global);
             return Ok(JSValue::UNDEFINED);
         };
-        session.conn.set(Some(conn));
+        // SAFETY: as in `on_new_conn`.
+        unsafe { session.conn.set(conn) };
         session.cache_sockaddrs(conn.sockaddrs());
         // `conn` is set above, so teardown clears its ctx and no late callback reaches the session.
         if let Err(e) = session.apply_options(global, options) {

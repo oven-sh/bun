@@ -2694,6 +2694,14 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                                 self.tokens.push(Token::CmdSubstEnd);
                                 return Ok(());
                             } else {
+                                // An interpolated value is data: it does not join the first word of the substitution.
+                                if self
+                                    .js_string_ranges
+                                    .last()
+                                    .is_some_and(|range| range.end > self.word_start)
+                                {
+                                    self.break_word(AddDelimiter::No)?;
+                                }
                                 self.eat_subshell(SubShellKind::Backtick)?;
                             }
                             fell_through = true;

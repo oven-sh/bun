@@ -339,6 +339,19 @@ describe("lex shell", () => {
     ]);
   });
 
+  test("tilde: an interpolated value stays out of a backtick substitution", () => {
+    expect(JSON.parse(lex({ raw: ["", "`b`c"] }, "~x"))).toEqual([
+      { Text: "~x" },
+      { CmdSubstBegin: {} },
+      { Text: "b" },
+      { Delimit: {} },
+      { CmdSubstEnd: {} },
+      { Text: "c" },
+      { Delimit: {} },
+      { Eof: {} },
+    ]);
+  });
+
   // Text before a backtick is lexed into the substitution (https://github.com/oven-sh/bun/pull/38479).
   test("tilde: the text after it stays with it before a backtick substitution", () => {
     const tokens = JSON.parse(lex({ raw: ["~/a`b`c"] }));

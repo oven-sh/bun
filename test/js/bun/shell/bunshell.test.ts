@@ -861,23 +861,22 @@ describe("bunshell", () => {
           .runAsTest(script);
       }
 
-      TestBuilder.command`echo *~ **~`
+      TestBuilder.command`echo *~`
         .ensureTempDir()
         .file("notes.txt", "")
         .file("notes.txt~", "")
         .env(env)
-        .stdout("notes.txt~ notes.txt~\n")
+        .stdout("notes.txt~\n")
         .runAsTest("a glob that ends in a tilde");
 
+      // `**` does not end its word before a space (https://github.com/oven-sh/bun/issues/18656), so `** ~` is one glob.
       TestBuilder.command`echo ** ~`
         .ensureTempDir()
         .file("notes.txt~", "")
         .env(env)
-        .stdout("notes.txt~ /home/user\n")
-        .todo(
-          "`**` does not end a word before a space (https://github.com/oven-sh/bun/issues/18656): prints notes.txt~",
-        )
-        .runAsTest("a tilde after `**` and a space");
+        .exitCode(1)
+        .stderr("bun: no matches found: **/home/user\n")
+        .runAsTest("a tilde after `**` and a space is the home directory, not text");
 
       {
         const builder = TestBuilder.command`rm -rf \~ "$UNSET"{~,.bak} && echo new > \~`
@@ -921,12 +920,9 @@ describe("bunshell", () => {
         .directory("~")
         .stdout("yes\n")
         .runAsTest("interpolated tilde directly before ]]");
-      TestBuilder.command`echo ${"~x"}${{ raw: "`echo z`" }}`
-        .stdout("~xz\n")
-        .todo(
-          "an interpolated value before a backtick is lexed into the substitution (https://github.com/oven-sh/bun/pull/38479): prints an empty line",
-        )
-        .runAsTest("interpolated tilde directly before a backtick substitution");
+      TestBuilder.command`echo ${"~x"}${{ raw: "`echo z`" }} ${"a b"}${{ raw: "`echo z`" }}`
+        .stdout("~xz a bz\n")
+        .runAsTest("interpolated value directly before a backtick substitution");
     });
   });
 

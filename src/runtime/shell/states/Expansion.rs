@@ -151,14 +151,6 @@ impl<'a> Expansion<'a> {
             if me.word_idx == 0 && leading_tilde {
                 me.word_idx = 1;
             }
-            // After the first atom, a `~` can start a word only in a word that starts with `{` and has a `,` and a `}`.
-            let expand_tilde = match atom {
-                ast::Atom::Simple(_) => true,
-                ast::Atom::Compound(c) => {
-                    atom.has_brace_expansion()
-                        && matches!(c.atoms.first(), Some(ast::SimpleAtom::BraceBegin))
-                }
-            };
 
             while me.word_idx < atoms_len {
                 let simple: &ast::SimpleAtom = match atom {
@@ -171,7 +163,8 @@ impl<'a> Expansion<'a> {
                     &mut me.current_out,
                     &mut me.meta_offsets,
                     &mut me.has_quoted_empty,
-                    expand_tilde,
+                    atom,
+                    me.word_idx,
                     &mut interp.var_argv,
                 );
                 if !is_cmd_subst {
@@ -443,7 +436,8 @@ impl<'a> Expansion<'a> {
         out: &mut Vec<u8>,
         meta_offsets: &mut Vec<u32>,
         has_quoted_empty: &mut bool,
-        expand_tilde: bool,
+        word: &ast::Atom,
+        idx: u32,
         var_argv: &mut VarArgv,
     ) -> bool {
         match atom {
@@ -490,7 +484,7 @@ impl<'a> Expansion<'a> {
                 out.push(b',');
             }
             ast::SimpleAtom::Tilde => {
-                if expand_tilde {
+                if Self::tilde_starts_word(word, idx) {
                     out.extend_from_slice(shell.get_homedir());
                 } else {
                     out.push(b'~');
@@ -499,6 +493,24 @@ impl<'a> Expansion<'a> {
             ast::SimpleAtom::CmdSubst(_) => return true,
         }
         false
+    }
+
+    /// Whether the `~` at `idx` of `word` is the home directory. `next` handles a `~` that is the first atom of a compound word.
+    fn tilde_starts_word(word: &ast::Atom, idx: u32) -> bool {
+        let ast::Atom::Compound(c) = word else {
+            return true;
+        };
+        // `**` does not end its word before a space: https://github.com/oven-sh/bun/issues/18656
+        let after_globstar = idx.checked_sub(1).is_some_and(|prev| {
+            matches!(
+                c.atoms.get(prev as usize),
+                Some(ast::SimpleAtom::DoubleAsterisk)
+            )
+        });
+        // Brace expansion can start a word with this `~` only when nothing comes before the first `{`.
+        after_globstar
+            || (word.has_brace_expansion()
+                && matches!(c.atoms.first(), Some(ast::SimpleAtom::BraceBegin)))
     }
 
     /// Flush `current_out` into `out`

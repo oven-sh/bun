@@ -218,9 +218,11 @@ If the build step of the service needs `devDependencies`, install everything and
 ```docker Dockerfile icon="docker"
 RUN bun install --frozen-lockfile --linker hoisted
 RUN bun run --filter api build
-RUN bun prune --production --filter api
+RUN bun prune --production --filter 'api...'
 RUN rsync -a --copy-unsafe-links apps/api/ /out/
 ```
+
+The [`api...` pattern](/pm/filter) selects `api` and the workspace packages it depends on. A workspace package can have a `node_modules` folder of its own, and `rsync` copies that folder with the package. With `--filter api`, Bun leaves the `devDependencies` in that folder and they reach the image.
 
 ### Export outside Docker
 
@@ -267,13 +269,13 @@ A service that needs no `node_modules` folder at run time can ship as one file. 
 
 Each of these gives an image that fails at run time or is larger than it needs to be:
 
-| Command                                                         | Result                                                                                                                                                            |
-| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cp -r apps/api /out`                                           | The `@acme/database` symlink points outside `/out`. The service fails with `Cannot find module '@acme/database'`.                                                 |
-| `cp -rL apps/api /out` after a full install                     | `/out` has the `devDependencies` of `api`. With the isolated linker, a copied package can't find its own dependencies.                                            |
-| `cp -rL apps/api /out` in place of `rsync` in the export stage  | The entries of `node_modules/.bin` become copies that can't find their package. `cp` stops with an error when `api` and a workspace package depend on each other. |
-| The export stage without `--linker hoisted`                     | With the isolated linker, the dependencies of `@acme/database` are symlinks into the root `node_modules/.bun`. In `/out` they point at nothing.                   |
-| `bun prune --production --filter api` in your working directory | Bun removes the `devDependencies` of `api` from the checkout you develop in. Run `bun prune` in a build stage or in a copy.                                       |
+| Command                                                              | Result                                                                                                                                                            |
+| -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cp -r apps/api /out`                                                | The `@acme/database` symlink points outside `/out`. The service fails with `Cannot find module '@acme/database'`.                                                 |
+| `cp -rL apps/api /out` after a full install                          | `/out` has the `devDependencies` of `api`. With the isolated linker, a copied package can't find its own dependencies.                                            |
+| `cp -rL apps/api /out` in place of `rsync` in the export stage       | The entries of `node_modules/.bin` become copies that can't find their package. `cp` stops with an error when `api` and a workspace package depend on each other. |
+| The export stage without `--linker hoisted`                          | With the isolated linker, the dependencies of `@acme/database` are symlinks into the root `node_modules/.bun`. In `/out` they point at nothing.                   |
+| `bun prune --production --filter 'api...'` in your working directory | Bun removes the `devDependencies` of `api` and `@acme/database` from the checkout you develop in. Run `bun prune` in a build stage or in a copy.                  |
 
 ---
 

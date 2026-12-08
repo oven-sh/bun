@@ -470,12 +470,14 @@ describe("a self-contained workspace exported to a folder of its own", () => {
 
   // `api` and `worker` share the workspace package `@acme/database`, which reads a file of
   // its own at run time and has a registry dependency. `baz` has a bin. `qux` is dev-only
-  // and `@barn/moo` is worker-only.
+  // and `@barn/moo` is worker-only. `@acme/database` has a dev-only `baz` at another
+  // version than `api`, which a full install nests in packages/database/node_modules.
   async function writeMonorepo() {
     setHandler(
       dummyRegistry([], {
         "0.0.2": {},
         "0.0.3": { bin: { "baz-run": "index.js" } },
+        "0.0.5": {},
         "0.1.0": { dependencies: { bar: "0.0.2" } },
       }),
     );
@@ -507,6 +509,7 @@ describe("a self-contained workspace exported to a folder of its own", () => {
         version: "1.0.0",
         main: "index.js",
         dependencies: { bar: "0.0.2" },
+        devDependencies: { baz: "0.0.5" },
       }),
       "packages/database/index.js": [
         `const { readFileSync } = require("fs");`,
@@ -552,9 +555,11 @@ describe("a self-contained workspace exported to a folder of its own", () => {
     "a full install, then bun prune --production --filter": async (repo: string) => {
       const full = await install(repo, ["--frozen-lockfile", "--linker", "hoisted"]);
       if (full.code !== 0) return full;
-      // the full install has what the prune is there to remove
+      // the full install has what the prune is there to remove: the dev-only packages of
+      // `api`, and those of `@acme/database` in the folder that the copy takes with it
       expect(existsSync(join(repo, "apps", "api", "node_modules", "qux", "package.json"))).toBeTrue();
-      return await run([bunExe(), "prune", "--production", "--filter", "api"], repo);
+      expect(existsSync(join(repo, "packages", "database", "node_modules", "baz", "package.json"))).toBeTrue();
+      return await run([bunExe(), "prune", "--production", "--filter", "api..."], repo);
     },
   };
   const copies = {
@@ -597,7 +602,13 @@ describe("a self-contained workspace exported to a folder of its own", () => {
         expect(await readdirSorted(join(out, "node_modules"))).toEqual([".bin", "@acme", "bar", "baz"]);
         const database = join(out, "node_modules", "@acme", "database");
         expect(lstatSync(database).isSymbolicLink()).toBeFalse();
-        expect(await readdirSorted(database)).toEqual(["index.js", "package.json", "schema.sql"]);
+        expect(existsSync(join(database, "schema.sql"))).toBeTrue();
+        // at any depth: `baz@0.0.5` is dev-only for `@acme/database`
+        const packages = readdirSync(out, { recursive: true, withFileTypes: true })
+          .filter(entry => entry.name === "package.json")
+          .map(entry => JSON.parse(readFileSync(join(entry.parentPath, entry.name), "utf8")))
+          .map(({ name, version }) => `${name}@${version}`);
+        expect(packages.sort()).toEqual(["@acme/database@1.0.0", "api@1.0.0", "bar@0.0.2", "baz@0.0.3"]);
 
         // the links that are left point into the folder
         const links = readdirSync(out, { recursive: true, withFileTypes: true })

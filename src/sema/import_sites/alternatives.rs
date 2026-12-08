@@ -359,6 +359,8 @@ pub(super) struct WrittenNames(
     OnceCell<MembersByName>,
     /// The second field's, where wrappers of modules are passed.
     MembersBehindNames,
+    /// `writes_url_path()`
+    OnceCell<FxHashSet<(Binding, Atom)>>,
 );
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -665,6 +667,23 @@ impl WrittenNames {
         let first = all.partition_point(|it| it.0.0 < name.0);
         let count = all[first..].partition_point(|it| it.0 == name);
         &all[first..first + count]
+    }
+
+    fn names_whose_path_is_written(
+        &self,
+        hir: &File<'_>,
+        bound: &Bound<'_>,
+    ) -> &FxHashSet<(Binding, Atom)> {
+        self.9.get_or_init(|| {
+            let names = (0..).map(ExprId).zip(hir.exprs.iter());
+            let written = names.filter_map(|(e, written)| match written.kind {
+                ExprKind::Ident(name) if writes_path_through(hir, bound, e) => {
+                    Some((bound.binding(e), name))
+                }
+                _ => None,
+            });
+            written.collect()
+        })
     }
 
     pub(super) fn find_expressions(&self, hir: &File<'_>, name: Atom) -> Vec<ExprId> {
@@ -1101,6 +1120,13 @@ pub(super) fn writes_url_path(
     let &ExprKind::Ident(written) = &hir[name].kind else {
         return false;
     };
+    written_names
+        .names_whose_path_is_written(hir, bound)
+        .contains(&(holder, written))
+}
+
+/// Returns true if `mention` is an object that is stored to, at a member that changes which file a URL names.
+fn writes_path_through(hir: &File<'_>, bound: &Bound<'_>, mention: ExprId) -> bool {
     let outermost = |mut e: ExprId| {
         while let Parent::Expr(above) = bound.parent_of_expr(e)
             && hir.type_assertion_operand(above).is_some()
@@ -1109,25 +1135,21 @@ pub(super) fn writes_url_path(
         }
         e
     };
-    let mut mentions = written_names.find(hir, written).iter();
-    mentions.any(|&(_, mention)| {
-        let object = outermost(mention);
-        let Parent::Expr(member) = bound.parent_of_expr(object) else {
-            return false;
-        };
-        let keeps_path = match hir.member_key(member) {
-            Some((it, MemberKey::Name(name))) => {
-                it != object || matches!(name, known::search | known::hash)
-            }
-            Some((it, _)) => it != object,
-            None => true,
-        };
-        !keeps_path
-            && bound.binding(mention) == holder
-            && bound
-                .get_assignment_target(hir, outermost(member))
-                .is_some()
-    })
+    let object = outermost(mention);
+    let Parent::Expr(member) = bound.parent_of_expr(object) else {
+        return false;
+    };
+    let keeps_path = match hir.member_key(member) {
+        Some((it, MemberKey::Name(name))) => {
+            it != object || matches!(name, known::search | known::hash)
+        }
+        Some((it, _)) => it != object,
+        None => true,
+    };
+    !keeps_path
+        && bound
+            .get_assignment_target(hir, outermost(member))
+            .is_some()
 }
 
 /// Returns true if every value of `argument` is a constant, so `find_known_alternatives()` skips none and none has an unknown part.

@@ -10,6 +10,8 @@ use crate::hir::{
 use crate::util::FxHashMap;
 use smallvec::SmallVec;
 
+use super::made_requires::find_identifiers_written;
+
 pub fn is_exported(hir: &File<'_>, bound: &Bound<'_>, symbol: SymbolId) -> bool {
     let mut declarations = bound.symbol(symbol).decls.iter();
     declarations.any(|&it| bound.modifier_flags(hir, it).contains(Flags::EXPORT))
@@ -269,9 +271,7 @@ pub fn find_values_of_parameter(
     mention: ExprId,
 ) -> Option<SmallVec<[ExprId; 4]>> {
     find_values_passed_for(hir, bound, decisions, mention, &|name| {
-        let all = (0..hir.exprs.len() as u32).map(ExprId);
-        all.filter(|&e| matches!(hir[e].kind, ExprKind::Ident(it) if it == name))
-            .collect()
+        find_identifiers_written(hir, name)
     })
 }
 

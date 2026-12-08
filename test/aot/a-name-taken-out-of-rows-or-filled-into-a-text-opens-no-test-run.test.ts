@@ -69,6 +69,21 @@ const ways: Record<string, { text: string; seen: string[]; anyName: boolean }> =
     seen: both,
     anyName: true,
   },
+  "a name that an array pattern stores into its list": {
+    text: `const ROWS = ["logHalf"]; [ROWS[0]] = ["logAdd"]; test("t", () => { const name = ROWS[0]; ${spy} });`,
+    seen: both.slice(1),
+    anyName: true,
+  },
+  "a name that an object pattern stores into its list": {
+    text: `const ROWS = ["logHalf"]; ({ it: ROWS[0] } = { it: "logAdd" }); test("t", () => { const name = ROWS[0]; ${spy} });`,
+    seen: both.slice(1),
+    anyName: true,
+  },
+  "a name that the head of a loop stores into its list": {
+    text: `const ROWS = ["logHalf"]; for (ROWS[0] of ["logAdd"]); test("t", () => { const name = ROWS[0]; ${spy} });`,
+    seen: both.slice(1),
+    anyName: true,
+  },
 };
 
 for (const [name, { text, seen, anyName }] of Object.entries(ways))

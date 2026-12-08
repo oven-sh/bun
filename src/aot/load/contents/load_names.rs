@@ -1024,7 +1024,7 @@ fn add_names_in(
     let decisions = &request.analysis.decisions;
     let names = &mut scan.found.names;
     let mut has_unknown_name = false;
-    let mut followed: SmallVec<[SymbolId; 2]> = SmallVec::new();
+    let mut followed: FxHashSet<SymbolId> = FxHashSet::default();
     let mut pending: SmallVec<[(ExprId, bool); 4]> = smallvec![(argument, false)];
     while let Some((expression, is_passed)) = pending.pop() {
         let expression = hir.skip_type_assertions(expression);
@@ -1054,7 +1054,7 @@ fn add_names_in(
                 (ExprKind::Ident(_), Binding::Symbol(parameter))
                     if follows_parameters && followed.contains(&parameter) => {}
                 (ExprKind::Ident(_), Binding::Symbol(parameter)) if follows_parameters => {
-                    followed.push(parameter);
+                    followed.insert(parameter);
                     match find_values_of_parameter(hir, bound, decisions, expression) {
                         Some(values) => pending.extend(values.iter().map(|&it| (it, true))),
                         None => has_unknown_name = true,

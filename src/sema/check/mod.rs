@@ -1049,6 +1049,7 @@ impl<'s> Program<'s> {
             left_a_cycle: false,
             stale_resolutions: Vec::new(),
             cached_in_cycles: Vec::new(),
+            checked_for_predicates: Default::default(),
             provisional_aliases: Default::default(),
             unpopped_resolutions: Default::default(),
             popped_for_symbol: None,
@@ -1939,6 +1940,14 @@ impl OutermostRanges {
     }
 }
 
+/// See `Checker::cached_in_cycles`.
+#[derive(Copy, Clone)]
+enum CachedInCycle {
+    Expr(ExprId),
+    /// A member of an object literal.
+    Member(PropId),
+}
+
 /// Metadata for an entry of `Checker::stack`.
 #[derive(Copy, Clone)]
 struct QueryFrame {
@@ -2816,7 +2825,10 @@ pub struct Checker<'p, 's> {
     /// The expressions of JavaScript files for which `checkExpressionCached` has stored a type in a
     /// cycle that's in progress, with the serial of their frame. This checker checks them again
     /// instead, which gives the same type unless an alias gets another one (`reassign_type_of_alias`).
-    cached_in_cycles: Vec<(u64, FileId, ExprId, TypeId)>,
+    cached_in_cycles: Vec<(u64, FileId, CachedInCycle, TypeId)>,
+    /// The functions whose return type is being resolved and whose body `getTypePredicateFromBody` has checked where that
+    /// resolution isn't found.
+    checked_for_predicates: crate::util::FxHashSet<(FileId, FnId)>,
     /// The aliases in JavaScript files whose type was once provisional. `getTypeOfAlias` assigned that type, so it
     /// doesn't resolve them again.
     provisional_aliases: crate::util::FxHashSet<Sym>,
@@ -6369,8 +6381,21 @@ impl<'p, 's> Checker<'p, 's> {
             let (height, circular) = (self.frames.len() - 1, frame.circular);
             let above = (self.stale_resolutions).partition_point(|stale| stale.0 <= height);
             self.stale_resolutions.insert(above, (height, circular));
+            // Which of the resolutions around it are circular depends on which file gets here first.
+            let mut around = self.stack[..height].iter();
+            if let Some(outermost) = around.position(|&q| self.is_popped_resolution(q)) {
+                self.close_cycle(outermost);
+            }
         }
         self.leave(Query::Symbol(symbol))
+    }
+
+    /// True if TypeScript calls `popTypeResolution` for `q`.
+    #[cold]
+    fn is_popped_resolution(&self, q: Query) -> bool {
+        let is_module_exports = matches!(q, Query::Symbol(symbol)
+            if self.files().flags(symbol).contains(SymFlags::MODULE_EXPORTS));
+        !is_module_exports && self.is_resolution(q)
     }
 
     /// `popTypeResolution` for the frame of `q`, which `leave` has just popped, while there are
@@ -6386,12 +6411,9 @@ impl<'p, 's> Checker<'p, 's> {
             stale.0 = height;
         }
         let pat_result = self.popped_for_symbol.take();
-        let is_module_exports = matches!(q, Query::Symbol(symbol)
-            if self.files().flags(symbol).contains(SymFlags::MODULE_EXPORTS));
         let mut popped = pat_result.unwrap_or(circular);
         if pat_result.is_none()
-            && !is_module_exports
-            && self.is_resolution(q)
+            && self.is_popped_resolution(q)
             && above < self.stale_resolutions.len()
             && let Some((_, last)) = self.stale_resolutions.pop()
         {
@@ -6758,14 +6780,12 @@ impl<'p, 's> Checker<'p, 's> {
             Some(from) if !flow => depth.max(from.saturating_sub(1)),
             _ => depth,
         });
-        // `checkExpressionCached` doesn't check it again, so it's valid until the query at which the cycle closed ends. With
-        // stale entries on `typeResolutions`, it's another query that finds the cycle.
+        // `checkExpressionCached` doesn't check it again, so it's valid until the query at which the cycle closed ends.
         let scope = match from {
             Some(from)
                 if !flow
                     && from != 0
                     && self.rejected_at < frame.serial
-                    && self.stale_resolutions.is_empty()
                     && scope == Some(from)
                     && self.is_assigned_in_expression(q) =>
             {

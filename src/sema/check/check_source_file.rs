@@ -81,6 +81,7 @@ impl<'s> Checker<'_, 's> {
         self.return_types_assigned_within.clear();
         self.literal_members_assigned_within.clear();
         self.cached_in_cycles.clear();
+        self.checked_for_predicates.clear();
         self.provisional_aliases.clear();
         self.signature_return_types_assigned_within.clear();
     }

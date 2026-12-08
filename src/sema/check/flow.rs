@@ -10999,6 +10999,12 @@ impl<'p, 's> Checker<'p, 's> {
             self.close_cycle_above(height);
             return None;
         }
+        if let Some(at) = self.innermost_in_flight(Query::Return(file, func))
+            && (at < self.resolution_start || self.is_below_stale_resolution(at))
+        {
+            cold_path();
+            self.checked_for_predicates.insert((file, func));
+        }
         self.resolve_return_type_before_predicate(file, func);
         let height = self.stack.len();
         (self.flow_memo.type_predicates_in_progress).insert((file, func), height);

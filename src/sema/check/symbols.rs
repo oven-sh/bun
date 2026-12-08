@@ -4936,7 +4936,14 @@ impl<'p, 's> Checker<'p, 's> {
             };
         }
         let ty = self.return_type_of_fn_uncached(file, func, CheckMode::empty());
+        let closed_a_cycle = self.frames.last().filter(|frame| frame.circular);
+        let closed_a_cycle = closed_a_cycle.map(|frame| frame.serial);
         let left = self.leave(Query::Return(file, func));
+        if let Some(serial) = closed_a_cycle
+            && self.hir(file).is_js
+        {
+            self.keep_types_found_in_cycle(file, func, ty, serial, left.is_err());
+        }
         if self.left_a_cycle {
             return self.store_circular_return_type(file, func);
         }
@@ -4980,6 +4987,42 @@ impl<'p, 's> Checker<'p, 's> {
                 ),
                 _ => false,
             }
+    }
+
+    /// Call after `leave` for the return type `ty` of a function in a JavaScript file, if a cycle closed there. The expressions
+    /// that it returns are checked once, in the cycle. `serial` is that of its frame, and `is_open` is true if `leave` returned
+    /// `Err`.
+    #[cold]
+    #[inline(never)]
+    fn keep_types_found_in_cycle(
+        &mut self,
+        file: FileId,
+        func: FnId,
+        ty: TypeId,
+        serial: u64,
+        is_open: bool,
+    ) {
+        // As in `cycle_result`.
+        self.task.stop_writing_immediately();
+        if self.is_in_flight(Query::Return(file, func))
+            || self.checked_for_predicates.remove(&(file, func))
+        {
+            // They're checked once more: in the resolution around it, which overwrites `links.resolvedType`, or here after
+            // the cycle, with the types that `getTypePredicateFromBody` found.
+            return self
+                .cached_in_cycles
+                .retain(|it| it.0 <= serial || it.1 != file);
+        }
+        self.cache_types_of_exprs_in_cycle(file, serial);
+        // `popTypeResolution` has popped one of the `stale_resolutions`, so it isn't circular.
+        if is_open
+            && !self.left_a_cycle
+            && ty != TypeId::UNRESOLVED
+            && let Some(stored) = self.stored_in_cycle()
+        {
+            let ty = self.return_type_assigned_within(file, func).unwrap_or(ty);
+            (self.p.fn_return_types).insert(&self.task, (file, func), (ty, false), stored);
+        }
     }
 
     /// Call when a resolution of the return type of `func` ends that depends on queries in progress. If another one encloses it,

@@ -347,7 +347,21 @@ impl<'p, 's> Checker<'p, 's> {
         if (self.cached_in_cycles.last()).is_some_and(|it| it.0 < outermost) {
             self.cached_in_cycles.clear();
         }
-        self.cached_in_cycles.push((serial, file, e, ty));
+        (self.cached_in_cycles).push((serial, file, CachedInCycle::Expr(e), ty));
+    }
+
+    /// `note_cached_in_cycle` for a member of an object literal in a JavaScript file.
+    #[cold]
+    fn note_member_cached_in_cycle(&mut self, file: FileId, p: PropId, ty: TypeId) {
+        let hir = self.hir(file);
+        if let Some(serial) = self.left_frame.as_ref().map(|frame| frame.serial)
+            && hir.is_js
+            && matches!(hir[p].kind, PropKind::Init | PropKind::Shorthand)
+            && hir[p].value.is_some()
+            && self.is_in_cached_expression(file, hir[p].value)
+        {
+            (self.cached_in_cycles).push((serial, file, CachedInCycle::Member(p), ty));
+        }
     }
 
     /// True if `checkExpressionCached` stores the type of `e` or of an expression around it, so that nothing checks `e`
@@ -398,12 +412,24 @@ impl<'p, 's> Checker<'p, 's> {
     /// Stores the `cached_in_cycles` of `file` whose frames began after `serial`. The first type wins.
     pub(super) fn cache_types_of_exprs_in_cycle(&mut self, file: FileId, serial: u64) {
         for i in 0..self.cached_in_cycles.len() {
-            let (at, of, e, ty) = self.cached_in_cycles[i];
-            if at > serial
-                && of == file
-                && (self.task.file == Some(file) || !self.has_side_effect_for_check_file(file, e))
-            {
-                (self.p.expr_types).insert(&self.task, (file, e), ty, Stored::new());
+            let (at, of, node, ty) = self.cached_in_cycles[i];
+            if at <= serial || of != file {
+                continue;
+            }
+            let e = match node {
+                CachedInCycle::Expr(e) => e,
+                CachedInCycle::Member(p) => self.hir(file)[p].value,
+            };
+            if self.task.file != Some(file) && self.has_side_effect_for_check_file(file, e) {
+                continue;
+            }
+            match node {
+                CachedInCycle::Expr(e) => {
+                    (self.p.expr_types).insert(&self.task, (file, e), ty, Stored::new());
+                }
+                CachedInCycle::Member(p) => {
+                    (self.p.literal_prop_types).insert(&self.task, (file, p), ty, Stored::new());
+                }
             }
         }
     }
@@ -5936,6 +5962,9 @@ impl<'p, 's> Checker<'p, 's> {
                 (self.p.literal_prop_types).rewrite(&self.task, (file, p), ty, stored)
             }
             Err(open) => {
+                if !self.is_left_with_errors() {
+                    self.note_member_cached_in_cycle(file, p, ty);
+                }
                 self.cache_provisionally(Query::LiteralProp(file, p), u64::from(ty.0), open);
                 ty
             }

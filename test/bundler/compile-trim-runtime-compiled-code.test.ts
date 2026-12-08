@@ -1,11 +1,12 @@
 // --compile --aot --trim: what an executable that only runs code that was compiled into it keeps, removes and says.
 // What it says without --trim: ../aot/cli/admitted-code.test.ts.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, isWindows } from "harness";
+import { bunEnv, isWindows, normalizeBunSnapshot } from "harness";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/compiler";
 import { run } from "../aot/harness/run";
-import { sharedBuilds, sizeOf, type Build } from "../aot/harness/shared-builds";
+import { inTurn, sharedBuilds, sizeOf, type Build } from "../aot/harness/shared-builds";
 import { readRemovedFeatures } from "../aot/trimmed-against-whole/removed-features";
 import {
   canTrim,
@@ -105,8 +106,38 @@ const shared = sharedBuilds("compile-trim-runtime-compiled-code", {
   "installs/bunfig.toml": `[install]\nauto = "force"\n`,
 });
 const { folder } = shared;
-const build = (entry: string, ...flags: string[]) => shared.build(entry, "--aot", ...flags);
 const saysHello = { stdout: "hello world\n", stderr: "", exitCode: 0 };
+
+/** `bun build --compile --aot <flags> <entry>`. The build says how much it trimmed, and only with --trim. */
+async function build(entry: string, ...flags: string[]) {
+  const built = await shared.build(entry, "--aot", ...flags);
+  expect({ stdout: built.stdout, saysHowMuchItTrimmed: /\(\d+\.\d MB trimmed\)/.test(built.stdout) }).toEqual({
+    stdout: built.stdout,
+    saysHowMuchItTrimmed: flags.includes("--trim"),
+  });
+  return built;
+}
+
+/** A command as `run` takes it: its words, its folder, its environment. */
+type Start = Parameters<typeof run>;
+
+/**
+ * Starts the commands side by side and gives what each says, in their order. They take turns like the builds: one child for each core at most.
+ * macOS looks at a new executable when it first starts, one executable at a time. So the first start of an executable ends before its other
+ * starts begin: it stands in that line once.
+ */
+function started(...starts: Start[]) {
+  const firstStarts = new Map<string, Promise<unknown>>();
+  return Promise.all(
+    starts.map(start => {
+      const [executable] = start[0];
+      const first = firstStarts.get(executable);
+      const said = (first ?? Promise.resolve()).then(() => inTurn(() => run(...start)));
+      if (!first) firstStarts.set(executable, Promise.allSettled([said]));
+      return said;
+    }),
+  );
+}
 
 function removedFeaturesOf(executable: Build) {
   const removed = readRemovedFeatures(executable.file);
@@ -122,62 +153,66 @@ function removedFeaturesOf(executable: Build) {
     const withoutEvaluation = "--disallow-code-generation-from-strings";
 
     test("a program that reads the constructor of a function can still run code from strings; with the interpreter forced out, the error says why", async () => {
-      const byUse = await build("reads-the-constructor-of-a-function.ts", "--trim");
-      expect(await run([byUse.executable], folder)).toEqual({ stdout: "made 2\n[]\n", stderr: "", exitCode: 0 });
-      const forced = await build(
-        "reads-the-constructor-of-a-function.ts",
-        "--trim",
-        ...withoutFeatures(["Interpreter"]),
-      );
-      const asked = await run([forced.executable], folder);
-      expect(asked).toMatchObject({ stderr: "", exitCode: 0 });
-      expect(asked.stdout).toStartWith("ERR_FEATURE_REMOVED: Function was removed by --trim ");
+      const [byUse, forced] = await Promise.all([
+        build("reads-the-constructor-of-a-function.ts", "--trim"),
+        build("reads-the-constructor-of-a-function.ts", "--trim", ...withoutFeatures(["Interpreter"])),
+      ]);
+      expect(await started([[byUse.executable], folder], [[forced.executable], folder])).toEqual([
+        { stdout: "made 2\n[]\n", stderr: "", exitCode: 0 },
+        {
+          stdout:
+            'ERR_FEATURE_REMOVED: Function was removed by --trim because your code never uses it by name. A name known only at run time, as in object[key]() or eval(text), does not count. To keep it, add "interpreter" to compile.trim.allow in Bun.build().\n' +
+            "[]\n",
+          stderr: "",
+          exitCode: 0,
+        },
+      ]);
     });
 
     test.each([
       ["BUN_JSC_functionOverrides", isWindows ? "NUL" : "/dev/null"],
       ["BUN_JSC_validateBytecode", "true"],
     ])("without the interpreter, %s in the environment changes nothing", async (name, value) => {
-      for (const trims of [[], ["--trim"]]) {
-        const { executable } = await build("hello.ts", withoutEvaluation, ...trims);
-        expect(await run([executable, "options"], folder, { ...bunEnv, [name]: value })).toEqual({
-          ...saysHello,
-          stdout: `hello world\n["${withoutEvaluation}"]\n`,
-        });
-      }
+      const [whole, trimmed] = await Promise.all([
+        build("hello.ts", withoutEvaluation),
+        build("hello.ts", withoutEvaluation, "--trim"),
+      ]);
+      expect(removedFeaturesOf(trimmed)).toContain("Interpreter");
+      const env = { ...bunEnv, [name]: value };
+      const saysItsOptions = { ...saysHello, stdout: `hello world\n["${withoutEvaluation}"]\n` };
+      expect(
+        await started([[whole.executable, "options"], folder, env], [[trimmed.executable, "options"], folder, env]),
+      ).toEqual([saysItsOptions, saysItsOptions]);
     });
 
     test("--preload and --inspect in BUN_OPTIONS fail at startup, and BUN_INSPECT is ignored: all need --compile-inspector", async () => {
       const { executable } = await build("hello.ts", "--trim");
-      expect(await run([executable], folder, { ...bunEnv, BUN_OPTIONS: "--preload ./preloaded.js" })).toEqual({
-        stdout: "",
-        stderr: `error: --preload ${runsOnlyCompiledCode}\n`,
-        exitCode: 1,
-      });
-      expect(await run([executable], folder, { ...bunEnv, BUN_OPTIONS: "--inspect=127.0.0.1:0" })).toEqual({
-        stdout: "",
-        stderr: `error: --inspect ${cantBeUsed}. Rebuild it with --compile-inspector\n`,
-        exitCode: 1,
-      });
       const inAnEditor = {
         ...bunEnv,
         BUN_INSPECT: "ws://127.0.0.1:0/own",
         BUN_INSPECT_CONNECT_TO: "unix:///nowhere.sock",
       };
-      expect(await run([executable, "options"], folder, inAnEditor)).toEqual({
-        ...saysHello,
-        stdout: "hello world\n[]\n",
-      });
+      expect(
+        await started(
+          [[executable], folder, { ...bunEnv, BUN_OPTIONS: "--preload ./preloaded.js" }],
+          [[executable], folder, { ...bunEnv, BUN_OPTIONS: "--inspect=127.0.0.1:0" }],
+          [[executable, "options"], folder, inAnEditor],
+        ),
+      ).toEqual([
+        { stdout: "", stderr: `error: --preload ${runsOnlyCompiledCode}\n`, exitCode: 1 },
+        { stdout: "", stderr: `error: --inspect ${cantBeUsed}. Rebuild it with --compile-inspector\n`, exitCode: 1 },
+        { ...saysHello, stdout: "hello world\n[]\n" },
+      ]);
     });
 
     test("built with --disallow-code-generation-from-strings, it starts no debugger either", async () => {
       const { executable } = await build("hello.ts", withoutEvaluation, "--trim");
-      expect(await run([executable], folder, { ...bunEnv, BUN_INSPECT: "ws://127.0.0.1:0/trimmed" })).toEqual(
-        saysHello,
-      );
-      expect(await run([executable], folder, { ...bunEnv, BUN_INSPECT_CONNECT_TO: "unix:///nowhere.sock" })).toEqual(
-        saysHello,
-      );
+      expect(
+        await started(
+          [[executable], folder, { ...bunEnv, BUN_INSPECT: "ws://127.0.0.1:0/trimmed" }],
+          [[executable], folder, { ...bunEnv, BUN_INSPECT_CONNECT_TO: "unix:///nowhere.sock" }],
+        ),
+      ).toEqual([saysHello, saysHello]);
     });
 
     // Every option in each of its forms: compile-trim-bun-options.test.ts.
@@ -188,82 +223,107 @@ function removedFeaturesOf(executable: Build) {
     ])(
       "%s in %j fails at startup in BUN_OPTIONS and fails the build in --compile-exec-argv; as arguments it belongs to the program",
       async (option, options) => {
-        const hello = await build("hello.ts", "--trim");
-        expect(await run([hello.executable], folder, { ...bunEnv, BUN_OPTIONS: options })).toEqual({
+        const [hello, refused] = await Promise.all([
+          build("hello.ts", "--trim"),
+          shared.tryBuild("hello.ts", "--aot", "--trim", "--compile-exec-argv=" + options),
+        ]);
+        expect({
+          stdout: refused.stdout,
+          stderr: refused.stderr,
+          exitCode: refused.exitCode,
+          wroteAnExecutable: existsSync(refused.file),
+        }).toEqual({
           stdout: "",
-          stderr: `error: ${option} ${runsOnlyCompiledCode}\n`,
+          stderr: `error: --aot does not support ${option} in --compile-exec-argv because the executable only runs code that was compiled into it\n`,
           exitCode: 1,
+          wroteAnExecutable: false,
         });
-        expect(await shared.tryBuild("hello.ts", "--aot", "--trim", "--compile-exec-argv=" + options)).toMatchObject({
-          stderr: expect.stringContaining(
-            `error: --aot does not support ${option} in --compile-exec-argv because the executable only runs code that was compiled into it`,
+        expect(
+          await started(
+            [[hello.executable], folder, { ...bunEnv, BUN_OPTIONS: options }],
+            [[hello.executable, ...options.split(" ")], folder],
           ),
-          exitCode: 1,
-        });
-        expect(await run([hello.executable, ...options.split(" ")], folder)).toEqual(saysHello);
+        ).toEqual([{ stdout: "", stderr: `error: ${option} ${runsOnlyCompiledCode}\n`, exitCode: 1 }, saysHello]);
       },
     );
 
     test("in a bunfig.toml that the executable was built to read, preload is ignored and install.auto fails at startup", async () => {
-      const readsIt = await build("hello.ts", "--trim", "--compile-autoload-bunfig");
-      // The file may be there for `bun run`.
-      expect(await run([readsIt.executable], join(folder, "preloads"))).toEqual(saysHello);
-      expect(await run([readsIt.executable], join(folder, "installs"))).toEqual({
-        stdout: "",
-        stderr: `error: "install.auto" in bunfig.toml ${cantBeUsed} because it doesn't include the Bun command line. Run bun instead\n`,
-        exitCode: 1,
-      });
-      const hello = await build("hello.ts", "--trim");
-      for (const besideTheFile of ["preloads", "installs"])
-        expect(await run([hello.executable], join(folder, besideTheFile))).toEqual(saysHello);
+      const [readsIt, hello] = await Promise.all([
+        build("hello.ts", "--trim", "--compile-autoload-bunfig"),
+        build("hello.ts", "--trim"),
+      ]);
+      const [preloads, installs] = [join(folder, "preloads"), join(folder, "installs")];
+      expect(
+        await started(
+          // The file may be there for `bun run`.
+          [[readsIt.executable], preloads],
+          [[readsIt.executable], installs],
+          [[hello.executable], preloads],
+          [[hello.executable], installs],
+        ),
+      ).toEqual([
+        saysHello,
+        {
+          stdout: "",
+          stderr: `error: "install.auto" in bunfig.toml ${cantBeUsed} because it doesn't include the Bun command line. Run bun instead\n`,
+          exitCode: 1,
+        },
+        saysHello,
+        saysHello,
+      ]);
     });
 
     test("BUN_INSPECT_PRELOAD fails at startup, and a preload in the file that --config points to is ignored", async () => {
       const { executable } = await build("hello.ts", "--trim");
-      const startedWith = (env: Record<string, string>) => run([executable], folder, { ...bunEnv, ...env });
-      expect(await startedWith({ BUN_OPTIONS: "--smol", BUN_INSPECT_PRELOAD: "./preloaded.js" })).toEqual({
-        stdout: "",
-        stderr: `error: BUN_INSPECT_PRELOAD ${runsOnlyCompiledCode}\n`,
-        exitCode: 1,
-      });
-      expect(await startedWith({ BUN_OPTIONS: "--config=own.toml" })).toEqual({
-        ...saysHello,
-        stderr: `warn: "preload" in own.toml is ignored by this executable because it only runs code that was compiled into it. Rebuild it with --compile-inspector to load other code\n`,
-      });
-      expect(await startedWith({ BUN_INSPECT_PRELOAD: "./preloaded.js" })).toEqual(saysHello);
+      const withEnv = (env: Record<string, string>): Start => [[executable], folder, { ...bunEnv, ...env }];
+      expect(
+        await started(
+          withEnv({ BUN_OPTIONS: "--smol", BUN_INSPECT_PRELOAD: "./preloaded.js" }),
+          withEnv({ BUN_OPTIONS: "--config=own.toml" }),
+          withEnv({ BUN_INSPECT_PRELOAD: "./preloaded.js" }),
+        ),
+      ).toEqual([
+        { stdout: "", stderr: `error: BUN_INSPECT_PRELOAD ${runsOnlyCompiledCode}\n`, exitCode: 1 },
+        {
+          ...saysHello,
+          stderr: `warn: "preload" in own.toml is ignored by this executable because it only runs code that was compiled into it. Rebuild it with --compile-inspector to load other code\n`,
+        },
+        saysHello,
+      ]);
     });
 
     test("a program that calls eval() can still run code from strings, and fails the same options: eval() runs text that the program made, not files that the compiler never saw", async () => {
       const { executable } = await build("names-eval.ts", "--trim");
-      expect(await run([executable], folder)).toEqual({ stdout: "2 2\n[]\n", stderr: "", exitCode: 0 });
-      for (const [option, options] of [
+      const refused = [
         ["--preload", "--preload ./preloaded.js"],
         ["--require", "--require ./preloaded.js"],
         ["--import", "--import ./preloaded.js"],
         ["--eval", "-e 1"],
         ["--print", "-p 1"],
-      ])
-        expect(await run([executable], folder, { ...bunEnv, BUN_OPTIONS: options })).toEqual({
+      ];
+      expect(
+        await started(
+          [[executable], folder],
+          ...refused.map(([, options]): Start => [[executable], folder, { ...bunEnv, BUN_OPTIONS: options }]),
+        ),
+      ).toEqual([
+        { stdout: "2 2\n[]\n", stderr: "", exitCode: 0 },
+        ...refused.map(([option]) => ({
           stdout: "",
           stderr: `error: ${option} ${runsOnlyCompiledCode}\n`,
           exitCode: 1,
-        });
+        })),
+      ]);
     });
 
     test("a feature is kept when the program uses it and removed when it doesn't", async () => {
-      const trimmed = await build("names-html-rewriter.ts", "--trim");
-      expect(await run([trimmed.executable], folder)).toEqual({
-        stdout: '<p class="seen">hello</p>\n',
-        stderr: "",
-        exitCode: 0,
-      });
+      const [trimmed, takenAway, hello] = await Promise.all([
+        build("names-html-rewriter.ts", "--trim"),
+        build("names-html-rewriter.ts", "--trim", ...withoutFeatures([featureOf("HTMLRewriter")])),
+        build("hello.ts", "--trim"),
+      ]);
       expect(removedFeaturesOf(trimmed)).not.toContain(featureOf("HTMLRewriter"));
-
-      const takenAway = await build(
-        "names-html-rewriter.ts",
-        "--trim",
-        ...withoutFeatures([featureOf("HTMLRewriter")]),
-      );
+      expect(removedFeaturesOf(hello)).toContain(featureOf("HTMLRewriter"));
       const saved = sizeOf(trimmed) - sizeOf(takenAway);
       // No machine that runs one of these lanes can be asked afterwards.
       if (saved < 65536) {
@@ -271,17 +331,20 @@ function removedFeaturesOf(executable: Build) {
         console.error(`${saved} bytes saved\n${describeBytesRemovedWith(featureOf("HTMLRewriter"), removed)}`);
       }
       expect(saved).toBeGreaterThanOrEqual(65536);
-      const asked = await run([takenAway.executable], folder);
+
+      const [kept, asked, neverUsed] = await started(
+        [[trimmed.executable], folder],
+        [[takenAway.executable], folder],
+        [[hello.executable], folder],
+      );
+      expect(kept).toEqual({ stdout: '<p class="seen">hello</p>\n', stderr: "", exitCode: 0 });
       expect({
         stderr: asked.stderr,
         saysSo: saysFeatureWasRemoved(asked.stderr, featureOf("HTMLRewriter")),
       }).toEqual({ stderr: asked.stderr, saysSo: true });
       expect(asked.stdout).toBe("");
       expect([70, 1]).toContain(asked.exitCode);
-
-      const hello = await build("hello.ts", "--trim");
-      expect(removedFeaturesOf(hello)).toContain(featureOf("HTMLRewriter"));
-      expect(await run([hello.executable], folder)).toEqual(saysHello);
+      expect(neverUsed).toEqual(saysHello);
     });
 
     test("the error for a removed feature says how to keep it: by compile.trim.allow if the feature has a public name, by using it otherwise; loading a removed built-in module fails like a package that is not installed", async () => {
@@ -313,14 +376,22 @@ function removedFeaturesOf(executable: Build) {
     test("with --disallow-code-generation-from-strings, calls to Function and eval and a dynamic require keep no unused feature, and the require of a built-in module that the program never imports fails like a package that is not installed", async () => {
       const evaluates = await build("evaluates-and-requires.ts", "--trim", withoutEvaluation);
       expect(removedFeaturesOf(evaluates)).toContain(featureOf("bun:sqlite"));
-      expect(await run([evaluates.executable], folder)).toEqual({
+      const [alone, asked] = await started(
+        [[evaluates.executable], folder],
+        [[evaluates.executable, "bun:sqlite"], folder],
+      );
+      expect(alone).toEqual({ stdout: "EvalError\nEvalError\n", stderr: "", exitCode: 0 });
+      expect(normalizeBunSnapshot(asked.stderr)).toMatchInlineSnapshot(`
+        "error: Cannot load 'bun:sqlite': it isn't in this executable. Import it by name somewhere in your program to keep it. (bun compile differs from bun run here: https://bun.com/docs/compiler/compatibility)
+         code: "MODULE_NOT_FOUND"
+            at <anonymous> (file:NN:NN)
+
+        Bun v<bun-version>"
+      `);
+      expect({ stdout: asked.stdout, exitCode: asked.exitCode }).toEqual({
         stdout: "EvalError\nEvalError\n",
-        stderr: "",
-        exitCode: 0,
+        exitCode: 1,
       });
-      const asked = await run([evaluates.executable, "bun:sqlite"], folder);
-      expect(asked.stderr).toContain('code: "MODULE_NOT_FOUND"');
-      expect(asked).toMatchObject({ stdout: "EvalError\nEvalError\n", exitCode: 1 });
     });
   },
 );

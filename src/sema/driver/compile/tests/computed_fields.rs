@@ -41,6 +41,19 @@ fn ask_main<T: Send>(
     })
 }
 
+fn names_of_first_class(files: &[(&str, &str)]) -> Vec<&'static str> {
+    ask_main(files, |queries, file| {
+        let class = ClassId(0);
+        let members = queries.class_shape(ClassRef { file, class }).members;
+        let names = members.iter().map(|member| match member.name {
+            MemberName::Symbol(_) => "symbol",
+            MemberName::Private(_) => "private",
+            MemberName::String(_) => "string",
+        });
+        names.collect::<Vec<_>>()
+    })
+}
+
 #[test]
 fn a_computed_field_is_listed_if_its_key_names_the_symbol() {
     let main = "import { away } from \"./away\";
@@ -57,15 +70,24 @@ export function make(handed: typeof other) {
         ("away.ts", "export declare const away: unique symbol;\n"),
         ("declared.d.ts", "export const foreign: unique symbol;\n"),
     ];
-    let names = ask_main(&files, |queries, file| {
-        let class = ClassId(0);
-        let members = queries.class_shape(ClassRef { file, class }).members;
-        let names = members.iter().map(|member| match member.name {
-            MemberName::Symbol(_) => "symbol",
-            MemberName::Private(_) => "private",
-            MemberName::String(_) => "string",
-        });
-        names.collect::<Vec<_>>()
-    });
+    let names = names_of_first_class(&files);
     assert_eq!(names, ["symbol", "symbol", "symbol", "symbol", "string"]);
+}
+
+#[test]
+fn a_computed_field_is_listed_if_its_key_is_a_constant_with_a_written_type() {
+    let main = "import { foreign } from \"./away\";
+declare const one: unique symbol;
+declare const two: unique symbol;
+declare const three: unique symbol;
+declare const all: { one: typeof one; two: typeof two };
+const copy: typeof all.one = all.one;
+const inferred = all.two;
+export function make(handed: typeof three) {
+    return class { [copy] = 1; [foreign] = 2; [inferred] = 3; [handed] = 4; last = 5; };
+}
+";
+    let away = "declare const it: unique symbol;\nexport const foreign: typeof it = it;\n";
+    let names = names_of_first_class(&[("main.ts", main), ("away.ts", away)]);
+    assert_eq!(names, ["symbol", "symbol", "string"]);
 }

@@ -5,7 +5,7 @@ use super::answers::{
 use super::queries::Queries;
 use crate::atom::{Atom, SymbolNameKind};
 use crate::bind::{Decl, MemberOwner, PatParent};
-use crate::hir::{ExprId, ExprKind, MemberKind, TypeNodeId};
+use crate::hir::{ExprId, ExprKind, MemberKind, TypeNodeId, VarKind};
 use crate::program::{FileId, Sym};
 use crate::types::{
     ComponentsId, IndexInfo, MapperId, Prop, PropFlags, PropSource, TypeData, TypeId,
@@ -112,10 +112,23 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         };
         let names_symbol = self.canonical_symbol(named.file, named.id)
             == self.canonical_symbol(variable.file, variable.id);
-        match names_symbol {
+        match names_symbol || self.is_constant_with_written_type(named) {
             true => self.c.property_name_of_type(ty),
             false => None,
         }
+    }
+
+    /// `const key: typeof symbols.key = symbols.key;`
+    fn is_constant_with_written_type(&self, named: Sym) -> bool {
+        let (hir, bound) = (self.c.hir(named.file), self.c.bound(named.file));
+        let &[Decl::Var(pattern)] = bound.symbol(named.id).decls else {
+            return false;
+        };
+        let PatParent::Var(declaration) = bound.pat_parent[pattern.idx()] else {
+            return false;
+        };
+        let declaration = &hir[declaration];
+        !hir.is_js && declaration.kind == VarKind::Const && declaration.ty.is_some()
     }
 
     pub fn member_of_symbol_constructor(&mut self, name: Atom) -> Option<Atom> {

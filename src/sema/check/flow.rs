@@ -5273,7 +5273,8 @@ impl<'p, 's> Checker<'p, 's> {
                     None => {
                         let begun = self.begin_effects_signature();
                         let mut required_resolution = false;
-                        let receiver = self.non_nullable(ty);
+                        let receiver = self.type_of_narrowed_receiver(reference, ty, obj);
+                        let receiver = self.non_nullable(receiver);
                         let declared = self.type_of_property(receiver, name);
                         let sig = match declared {
                             Some(declared) if !self.is_any(declared) => {
@@ -5316,6 +5317,33 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         Some(self.apply_predicate(reference, ty, sig, predicate, c, sense))
+    }
+
+    /// `checkExpression(receiver)`, where `receiver` is the reference that's being narrowed and `ty` is the type narrowed so
+    /// far. An array without a type annotation is checked again: in a loop its type may not be known yet, which is an error.
+    fn type_of_narrowed_receiver(
+        &mut self,
+        reference: &Reference,
+        ty: TypeId,
+        mut receiver: ExprId,
+    ) -> TypeId {
+        let file = reference.file;
+        let hir = self.hir(file);
+        while let ExprKind::NonNull(operand) = hir[receiver].kind {
+            receiver = operand;
+        }
+        let Root::Symbol(symbol) = reference.root else {
+            return ty;
+        };
+        if !reference.path.is_empty() || !matches!(hir[receiver].kind, ExprKind::Ident(_)) {
+            return ty;
+        }
+        let sym = self.files().sym(file, symbol);
+        let declared = self.type_of_symbol(sym);
+        if !self.is_automatic_type(declared) {
+            return ty;
+        }
+        self.narrow_reference(file, receiver, sym, declared)
     }
 
     /// `hasMatchingArgument`

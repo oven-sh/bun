@@ -13,9 +13,6 @@ impl Checker<'_, '_> {
     /// Runs `check_plain_assignment` for every `a = b`.
     pub(super) fn check_plain_assignments(&mut self, file: FileId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        if hir.kind == FileKind::Declaration {
-            return;
-        }
         let index = self.exprs_by_kind(file);
         for &e in index.of(ExprTag::Assign) {
             if let ExprKind::Assign {
@@ -181,6 +178,7 @@ pub(super) fn check_satisfies(
     expr: ExprId,
     source: TypeId,
     ty: TypeNodeId,
+    diagnostic_output: Option<&mut Vec<Reported>>,
 ) {
     let target = c.type_from_node(file, ty);
     if c.is_assignable(source, target) {
@@ -194,7 +192,7 @@ pub(super) fn check_satisfies(
         Some((file, expr)),
         false,
         Some(1360),
-        None,
+        diagnostic_output,
     );
 }
 

@@ -2,7 +2,7 @@ use bun_core::fmt::pow10_exp_1e4_to_1e9;
 use bun_core::identifier::is_identifier;
 use bun_core::printer::write_pre_quoted_string;
 use bun_core::strings::{CodepointIterator, Cursor, Encoding, index_of, index_of_char_usize};
-use bun_sema::atom::{Atom, known, written_name};
+use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{FnOwner, Parent, PatParent};
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{
@@ -792,10 +792,8 @@ impl Printer<'_, '_, '_, '_, '_> {
             if let ExprKind::PrivateIdentifier(name) = hir[left].kind
                 && op == BinOp::In
             {
-                append_printed_name(
-                    written_name(self.file.queries.atom_bytes(name)),
-                    &mut self.text,
-                );
+                let shown = self.file.name_shown_at(left, name);
+                append_printed_name(&shown, &mut self.text);
                 break;
             }
             (expression, level, around) = (left, left_level, beside);
@@ -939,7 +937,8 @@ impl Printer<'_, '_, '_, '_, '_> {
                 let wraps = self.begin_link(chain, &mut around);
                 let start = around.start_of_new.unwrap_or(self.text.len());
                 self.expression(obj, Level::Postfix, around);
-                let name = written_name(self.file.queries.atom_bytes(name));
+                let shown = self.file.name_shown_at(expression, name);
+                let name = &*shown;
                 let is_of_import_meta = chain == Chain::No
                     && matches!(hir[obj].kind, ExprKind::ImportMeta)
                     && name.is_ascii()

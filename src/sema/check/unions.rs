@@ -974,6 +974,16 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let by_prefix = (patterns.len() >= PatternsByPrefix::MIN_PATTERNS)
             .then(|| PatternsByPrefix::new(self, &patterns));
+        // The first and the last text of a template literal type.
+        let atoms = self.atoms();
+        let ends: Vec<[&[u8]; 2]> = (patterns.iter())
+            .map(|&pattern| match self.data(pattern) {
+                TypeData::Template { texts, .. } => {
+                    [texts[0], texts[texts.len() - 1]].map(|text| atoms.bytes(text))
+                }
+                _ => [b"".as_slice(); 2],
+            })
+            .collect();
         let mut candidates: Vec<u32> = Vec::new();
         for m in std::mem::take(members) {
             // For a type with `TypeFlagsStringLiteral`: its value, and whether it's the plain string literal type of
@@ -1004,12 +1014,20 @@ impl<'p, 's> Checker<'p, 's> {
                     ),
                 _ => is_plain && self.is_assignable(m, pattern),
             };
+            // FOR SPEED: the first test in `inferFromLiteralPartsToTemplateLiteral`, which most literals fail.
+            let mut is_matched_at = |at: usize| {
+                let [start, end] = ends[at];
+                text.len() >= start.len() + end.len()
+                    && text.starts_with(start)
+                    && text.ends_with(end)
+                    && is_matched_by(patterns[at])
+            };
             let matched = match &by_prefix {
                 Some(index) => {
                     index.candidates(text, &mut candidates);
-                    (candidates.iter()).any(|&at| is_matched_by(patterns[at as usize]))
+                    (candidates.iter()).any(|&at| is_matched_at(at as usize))
                 }
-                None => patterns.iter().any(|&pattern| is_matched_by(pattern)),
+                None => (0..patterns.len()).any(is_matched_at),
             };
             if !matched {
                 members.push(m);
@@ -2711,7 +2729,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
             TypeData::Synth(shape) => matches!(
                 shape.literal,
-                Literalness::EmptyTypeLiteral | Literalness::SyntheticDefault
+                Literalness::EmptyTypeLiteral
+                    | Literalness::SyntheticDefault
+                    | Literalness::SyntheticDefaultLiteral
             )
             .then_some(&b"\xFEtype"[..]),
             TypeData::Anon {
@@ -2768,15 +2788,6 @@ impl<'p, 's> Checker<'p, 's> {
                 .find(|o| o.is_ne())
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
-    }
-
-    /// `compareSymbols`, limited to comparing the first declarations.
-    pub(super) fn compare_symbols(&self, s: Sym, t: Sym) -> std::cmp::Ordering {
-        let program_position = |symbol: Sym| {
-            let (_, file, pos) = self.symbol_position(symbol)?;
-            Some(self.position_in_program_order(file, pos))
-        };
-        some_first(program_position(s), program_position(t))
     }
 
     /// `compareTypeNames`

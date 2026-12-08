@@ -4,6 +4,7 @@ use bun_alloc::ArenaVecExt as _;
 use bun_options_types::TargetExt as _;
 use core::cell::Cell;
 use std::io::Write as _;
+use std::sync::Arc;
 
 use crate::Error;
 use crate::generated_bindgen::transpiler::{
@@ -896,7 +897,7 @@ impl JSTranspiler {
         }
 
         let vm = VirtualMachine::get();
-        let transpiler = match vm.log.redirect_to(&config.log, || {
+        let mut transpiler = match vm.log.redirect_to(&config.log, || {
             Transpiler::Transpiler::init(
                 arena_ref,
                 vm.log,
@@ -915,6 +916,7 @@ impl JSTranspiler {
                 return Err(global.throw_error(err, "Failed to create the transpiler"));
             }
         };
+        transpiler.options.cli_args = Some(Arc::clone(vm.transpiler.get().options.cli_args()));
 
         let mut this: Box<JSTranspiler> = Box::new(JSTranspiler {
             config,

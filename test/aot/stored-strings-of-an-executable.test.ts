@@ -165,6 +165,7 @@ test("the strings are printed with their places in the file as lines of JSON", a
       } catch (error) {
         console.log(String(describe).length > 0, String((error as Error).message).length > 0);
       }
+      console.log(process.argv[2] === "inlined");
       ${texts.map(text => `console.log(${JSON.stringify(text)});\n`).join("")}
       console.log("\\ud800 alone".length);
       console.log(["\\ud800 alone"]);
@@ -193,6 +194,7 @@ test("the strings are printed with their places in the file as lines of JSON", a
   expect(ranges.filter(range => range.type === "section").map(range => range.section)).toEqual([
     "Text",
     "coded text",
+    "inlined text",
     "quoted text",
     "function text",
   ]);
@@ -208,6 +210,9 @@ test("the strings are printed with their places in the file as lines of JSON", a
   }
   const coded = strings.filter(range => range.section === "coded text");
   expect(coded.length).toBeGreaterThan(0);
+  expect(strings).toContainEqual(
+    expect.objectContaining({ section: "inlined text", encoding: "coded", text: "inlined" }),
+  );
   expect(coded.every(range => range.encoding === "coded")).toBeTrue();
 
   expect(file[offset]).toBe(0);
@@ -226,7 +231,7 @@ test("the strings are printed with their places in the file as lines of JSON", a
   expect(refused.stderr).toContain("--aot-stored-strings-json takes a finished executable and nothing else");
 }, 240_000);
 
-// A switch and a comparison have the characters in the machine code, up to eight in an instruction. The image has no entry for them.
+// A switch and a comparison have the characters in the machine code, up to eight in an instruction.
 test("the metafile lists the strings that are in the machine code alone", async () => {
   const labels = ["aardvark", "bandicoot", "dik-dik", "wörterbuch", "ωμέγα"];
   const compared = ["q", "zq", "quokka", "quokka of Rottnest Island", "κακαποε"];
@@ -301,11 +306,154 @@ test("the metafile lists the strings that are in the machine code alone", async 
   // The source of a function has every string that the function has.
   const stored = new Set(ranges.filter(range => /^(Text|coded text)$/.test(range.section)).map(range => range.text));
   expect(inlinedStrings.filter(text => stored.has(text))).toEqual([]);
+  const listed = ranges.filter(range => range.section === "inlined text" && range.type === "string");
+  expect(listed.map(range => range.text)).toEqual(inlinedStrings);
   const words = [...labels, ...compared, ...prefixes, ...parts, bytes, folded.join("")];
   expect(words.filter(word => !stored.has(word) && !inlinedStrings.includes(word))).toEqual([]);
   expect(inlined.filter(word => !inlinedStrings.includes(word))).toEqual([]);
   expect(stored.has(unreached) || inlinedStrings.includes(unreached)).toBeFalse();
 }, 240_000);
+
+// Each way of using a string has words of its own.
+const wordsOfKinds = {
+  literals: ["wombat", "a wombat and its long sentence", "wörtlich", "ωμβατ"],
+  names: ["dugong", "manatee", "sea cow"],
+  labels: ["ocelot", "marmoset", "xerus", "kinkajou", "a label longer than any other", "μαρμοτα"],
+  labelsAtTopLevel: ["civet", "binturong", "linsang"],
+  compared: ["gnu", "ibex", "aardwolf", "fossa of Madagascar", "quoll\0dunnart"],
+  comparedAtTopLevel: ["okapi", "bongo of the mountains"],
+  starts: ["serval", "se", "sand cat of the desert"],
+  ends: ["caracal", "al", "lynx of the far north"],
+  sought: ["margay", "kodkod and its tail"],
+  separators: ["potto", "|loris|"],
+  listed: ["oncilla", "jaguarundi"],
+  members: ["pika", "hyrax", "tenrec"],
+  pieces: ["<li class=genet>", "</li>", " of the genus Genetta "],
+  patterns: ["^coati[0-9]+$", "(?<tamarin>tarsier|colugo)\\s+", "bilby", "^numbat"],
+  replacements: ["bandicoot"],
+  messages: ["the zoo has no such animal"],
+  bytes: ["springhare in a buffer"],
+};
+const wordsBuiltByTheCompiler = [
+  { source: `"sugar" + "glider"`, words: ["sugarglider"], parts: ["sugar", "glider"] },
+  { source: `"bush".concat("baby")`, words: ["bushbaby"], parts: ["bush", "baby"] },
+  { source: `\`\${"tree"}shrew\``, words: ["treeshrew"], parts: ["tree", "shrew"] },
+  { source: `["honey", "badger"].join("--")`, words: ["honey--badger"], parts: ["honey", "badger", "--"] },
+  { source: `"PANGOLIN".toLowerCase()`, words: ["pangolin"], parts: ["PANGOLIN"] },
+  { source: `"one gerenuk".slice(4)`, words: ["gerenuk"], parts: ["one gerenuk"] },
+  {
+    source: `Buffer.from(${JSON.stringify(btoa("saola"))}, "base64").toString()`,
+    words: ["saola"],
+    parts: [btoa("saola")],
+  },
+];
+
+for (const flags of [[], ["--minify", "--obfuscate"]]) {
+  test(`every string of a program is printed (${flags.join(" ") || "no flags"})`, async () => {
+    const kinds = wordsOfKinds;
+    const quoted = (word: string) => JSON.stringify(word);
+    const list = (words: string[], each: (word: string, index: number) => string) =>
+      words.map((word, index) => each(quoted(word), index)).join("\n");
+    using dir = tempDir("aot-every-string-of-a-program", {
+      "main.ts": `
+        const animals: string[] = process.argv.slice(2);
+        const [first = ""] = animals;
+        ${list(kinds.literals, word => `console.log(${word});`)}
+        class Burrow {
+          #vole = 1;
+          static read(burrow: any): number {
+            return burrow.#vole;
+          }
+        }
+        console.log(Burrow.read(animals.length > 99 ? {} : new Burrow()));
+        console.log(JSON.stringify({ ${kinds.names.map(name => `${quoted(name)}: first`).join(", ")} }));
+
+        function choose(animal: string): number {
+          switch (animal) {
+            ${list(kinds.labels, (word, index) => `case ${word}: return ${index + 1};`)}
+          }
+          return 0;
+        }
+        function compare(animal: unknown): number {
+          ${list(kinds.compared, (word, index) => `if (animal === ${word}) return ${index + 1};`)}
+          return 0;
+        }
+        function test(animal: string): number {
+          let sum = 0;
+          ${list(kinds.starts, word => `if (animal.startsWith(${word})) sum += 1;`)}
+          ${list(kinds.ends, word => `if (animal.endsWith(${word})) sum += 10;`)}
+          ${list(kinds.sought, word => `if (animal.includes(${word})) sum += 100;`)}
+          ${list(kinds.separators, word => `sum += 1000 * (animal.split(${word}).length - 1);`)}
+          if ([${kinds.listed.map(quoted).join(", ")}].includes(animal)) sum += 10000;
+          return sum;
+        }
+        const members = new Set([${kinds.members.map(quoted).join(", ")}]);
+        function match(animal: string): number {
+          let sum = 0;
+          if (/${kinds.patterns[0]}/.test(animal)) sum += 1;
+          if (/${kinds.patterns[1]}/.exec(animal)?.groups?.tamarin) sum += 10;
+          if (animal.replace(/${kinds.patterns[2]}/g, ${quoted(kinds.replacements[0])}) !== animal) sum += 100;
+          if (/${kinds.patterns[3]}/.test(animal)) sum += 1000;
+          return sum;
+        }
+        function render(animals: string[]): string {
+          let html = "";
+          for (const animal of animals) html += \`${kinds.pieces[0]}\${animal}${kinds.pieces[2]}\${animal.length}${kinds.pieces[1]}\`;
+          return html;
+        }
+        function refuse(animal: string): never {
+          throw new Error(${quoted(kinds.messages[0])} + animal);
+        }
+        function neverCalled(animal: string): boolean {
+          return animal === "thylacine" || animal.startsWith("quagga");
+        }
+
+        switch (first) {
+          ${list(kinds.labelsAtTopLevel, (word, index) => `case ${word}: console.log(${index}); break;`)}
+        }
+        ${list(kinds.comparedAtTopLevel, (word, index) => `if (first === ${word}) console.log(${index});`)}
+        for (const animal of animals) {
+          console.log(choose(animal), compare(animal), test(animal), members.has(animal), match(animal));
+        }
+        console.log(render(animals), Buffer.from(${quoted(kinds.bytes[0])}).length);
+        ${wordsBuiltByTheCompiler.map(({ source }) => `console.log(${source});`).join("\n")}
+        if (animals.length > 5) refuse(first);
+      `,
+    });
+    const directory = String(dir);
+    const executable = join(directory, `main${isWindows ? ".exe" : ""}`);
+    const built = await run(
+      [bunExe(), "build", "--compile", "--aot", "main.ts", "--outfile", executable, ...flags],
+      directory,
+    );
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toMatchObject({ exitCode: 0 });
+    const ran = await run([executable, "xerus", "ibex", "se bilby al", "numbat", "pika"], directory);
+    expect(linesOf(ran.stdout).slice(kinds.literals.length + 2)).toEqual([
+      "3 0 0 false 0",
+      "0 2 0 false 0",
+      "0 0 11 false 100",
+      "0 0 0 false 1000",
+      "0 0 0 true 0",
+      `${["xerus", "ibex", "se bilby al", "numbat", "pika"].map(animal => `${kinds.pieces[0]}${animal}${kinds.pieces[2]}${animal.length}${kinds.pieces[1]}`).join("")} ${kinds.bytes[0].length}`,
+      ...wordsBuiltByTheCompiler.map(({ words }) => words[0]),
+    ]);
+
+    const { ranges, exitCode } = await printRanges(directory, executable);
+    expect(exitCode).toBe(0);
+    // The source of a function has every string that the function has.
+    const printed = new Set(ranges.filter(range => range.section !== "function text").map(range => range.text));
+    const missing = (words: string[]) => words.filter(word => !printed.has(word));
+    expect(Object.fromEntries(Object.entries(kinds).map(([kind, words]) => [kind, missing(words)]))).toEqual(
+      Object.fromEntries(Object.keys(kinds).map(kind => [kind, []])),
+    );
+    for (const { source, words, parts } of wordsBuiltByTheCompiler) {
+      if (missing(words).length > 0) expect({ source, missing: missing(parts) }).toEqual({ source, missing: [] });
+    }
+    // An obfuscated executable may have another name in its place.
+    expect(printed.has("#vole")).toBe(readFileSync(executable).includes("#vole"));
+    expect([...printed].filter(text => /thylacine|quagga/.test(text ?? ""))).toEqual([]);
+  }, 240_000);
+}
 
 test("the text of a function and the text that an error quotes are printed too", async () => {
   using dir = tempDir("aot-stored-strings-beside-the-section-of-text", {
@@ -350,3 +498,33 @@ test("the text of a function and the text that an error quotes are printed too",
     expect(beside).toBe(0);
   }
 }, 240_000);
+
+test("the texts that code for Decimals does without are printed", async () => {
+  using dir = tempDir("aot-stored-strings-of-decimals", {
+    "main.js": `
+      let result;
+      function compute(turns) {
+        for (let i = 0; i < turns; i++)
+          result = new Decimal("13579.2425").add(24680.1425m).round(2, "halfExpand").toFixed({ digits: 3 });
+      }
+      compute(process.argv.length);
+      console.log(result);
+    `,
+  });
+  const directory = String(dir);
+  const executable = join(directory, `main${isWindows ? ".exe" : ""}`);
+  const built = await run(
+    [bunExe(), "build", "--compile", "--aot", "--explain=statistics", "main.js", "--outfile", executable],
+    directory,
+    { ...bunEnv, NO_COLOR: "1", BUN_JSC_useDecimal: "1", BUN_JSC_useDecimalLiterals: "1" },
+  );
+  expect(built.stderr).toMatch(/^DecimalRuns [1-9]/m);
+  expect(built.exitCode).toBe(0);
+  expect(await run([executable], directory)).toEqual({ stdout: "38259.390\n", stderr: "", exitCode: 0 });
+
+  const { stdout, stderr, exitCode } = await print(directory, executable);
+  expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+  const records = stdout.split("\0");
+  const words = ["13579.2425", "24680.1425", "halfExpand", "digits", "halfEven"];
+  expect(words.filter(word => !records.includes(word))).toEqual(["halfEven"]);
+});

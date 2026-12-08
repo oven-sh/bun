@@ -1,27 +1,29 @@
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ffi::{CStr, c_int, c_void};
-use core::marker::{PhantomData, PhantomPinned};
 use core::ptr;
 use core::sync::atomic::AtomicUsize;
 use std::rc::Rc;
 
 use bun_boringssl_sys::OwnedSslCtx;
-use bun_core::{ZBox, ZStr};
+use bun_core::{CStrRef, ZBox, ZStr};
 use bun_http_types::Method::Method;
 use bun_http1::request::RequestOptions;
+use bun_ptr::BackRef;
 
 use crate::http1::events::{NODE_TCP, NODE_TLS, TCP, TLS};
-use crate::http1::{Connection, Routes};
+use crate::http1::{self, Connection};
 use crate::request::Handler;
 use crate::response::Response;
+use crate::router::sealed::Sealed;
+use crate::router::{Router, Routes};
 use crate::socket_group::VTable;
-use crate::web_socket::{UpgradeRoute, WebSocketHandler, WebSocketUpgradeServer, WebSockets};
+use crate::thunk::{self, OpaqueHandle as _};
+use crate::web_socket::{UpgradeRoute, WebSocketHandler, WebSockets};
 use crate::{
-    AnyRequest, AnyResponse, CloseCode, LIBUS_LISTEN_DEFER_ACCEPT, LIBUS_SOCKET_DESCRIPTOR,
-    ListenTarget, Loop, OwnedListenSocket, Request, SocketGroup, SocketKind, WebSocketBehavior,
-    thunk, us_socket_t, uws_res,
+    CloseCode, LIBUS_LISTEN_DEFER_ACCEPT, LIBUS_SOCKET_DESCRIPTOR, ListenTarget, Loop,
+    OwnedListenSocket, Request, SocketGroup, SocketKind, WebSocketBehavior,
+    WebSocketUpgradeContext, h2, us_socket_t, uws_res,
 };
-use bun_ptr::{AnyRefCounted, RefPtr};
 
 #[derive(Clone, Copy)]
 pub enum ConnectionChange {
@@ -59,7 +61,7 @@ pub(crate) struct Context {
     pub(crate) allows_half_open: Cell<bool>,
     pub(crate) idle_timeout: Cell<u8>,
     pub(crate) max_request_body_size: Cell<u64>,
-    pub(crate) routes: Routes,
+    pub(crate) routes: http1::Routes,
     pub(crate) http2: OnceCell<Http2>,
     on_connection_change: Cell<Option<(OnConnectionChange, *mut c_void)>>,
     pub(crate) on_accept: Cell<Option<(OnAccept, *mut c_void)>>,
@@ -94,7 +96,7 @@ impl Context {
         let owner = ptr::from_ref(self).cast_mut().cast();
         // SAFETY: only the pointee types of the `unsafe fn` entries differ.
         let vtable = unsafe { &*ptr::from_ref(vtable).cast() };
-        // SAFETY: its server drops it after its listeners, outside of a tick or at exit, once it has closed the sockets.
+        // SAFETY: it outlives its sockets and their events by the contracts of `App::listen` and `with_router`.
         unsafe { self.group.init(Loop::get(), Some(vtable), owner) };
     }
 
@@ -152,20 +154,21 @@ impl Context {
     }
 }
 
-/// Opaque handle to the [`Context`] of an [`OwnedApp`]. Always used via `*mut App<SSL>`.
-#[repr(C)]
+/// Owns the HTTP/1 connections, the WebSockets and the HTTP/2 app of a server.
 pub struct App<const SSL: bool> {
-    _p: core::cell::UnsafeCell<[u8; 0]>,
-    _m: PhantomData<(*mut u8, PhantomPinned)>,
+    /// It has to go before `context`.
+    http2: Option<h2::OwnedApp>,
+    context: Rc<Context>,
 }
 
-pub struct OwnedApp<const SSL: bool>(Rc<Context>);
+/// An `App` that cannot listen yet.
+pub struct AppBuilder<const SSL: bool>(App<SSL>);
 
-impl<const SSL: bool> OwnedApp<SSL> {
+impl<const SSL: bool> AppBuilder<SSL> {
     /// `ctx` is what every accepted socket starts from, verify mode included. `Some` exactly when `SSL`.
     #[inline(never)] // test/leaksan.supp matches this frame by its full name, which an inlined one lacks.
     pub fn new(ctx: Option<&OwnedSslCtx>) -> Self {
-        debug_assert_eq!(SSL, ctx.is_some());
+        assert!(SSL == ctx.is_some());
         let context = Rc::new(Context {
             group: SocketGroup::default(),
             request_options: Cell::new(RequestOptions {
@@ -179,7 +182,7 @@ impl<const SSL: bool> OwnedApp<SSL> {
             allows_half_open: Cell::new(false),
             idle_timeout: Cell::new(0),
             max_request_body_size: Cell::new(u64::MAX),
-            routes: Routes::default(),
+            routes: http1::Routes::default(),
             http2: OnceCell::new(),
             on_connection_change: Cell::new(None),
             on_accept: Cell::new(None),
@@ -189,11 +192,27 @@ impl<const SSL: bool> OwnedApp<SSL> {
             server_names: RefCell::default(),
         });
         context.init_group(if SSL { &TLS } else { &TCP });
-        Self(context)
+        Self(App {
+            http2: None,
+            context,
+        })
     }
 
-    pub fn as_ptr(&self) -> *mut App<SSL> {
-        Rc::as_ptr(&self.0).cast_mut().cast()
+    /// The returned app serves connections that negotiate "h2" via ALPN or start with the cleartext HTTP/2 preface.
+    pub fn attach_http2(
+        &mut self,
+        allow_http1: bool,
+        idle_timeout_s: u8,
+        max_request_body_size: u64,
+    ) -> &h2::App {
+        let App { http2, context } = &mut self.0;
+        http2.get_or_insert_with(|| {
+            h2::OwnedApp::new(context, allow_http1, idle_timeout_s, max_request_body_size)
+        })
+    }
+
+    pub fn build(self) -> App<SSL> {
+        self.0
     }
 }
 
@@ -203,42 +222,32 @@ impl<const SSL: bool> App<SSL> {
         false => SocketKind::UwsHttp,
     };
 
-    fn context(&self) -> &Context {
-        // SAFETY: from `OwnedApp::as_ptr`, which its holder keeps for as long as it uses this.
-        unsafe { &*self._p.get().cast() }
-    }
-
     /// All but the listeners.
-    pub fn close(&mut self) {
-        self.context().close(false);
+    pub fn close(&self) {
+        self.context.close(false);
     }
 
     /// [`close`](Self::close) for a thread that ends: see `thread_ends` in libusockets.h.
-    pub fn close_as_thread_ends(&mut self) {
-        self.context().close(true);
+    pub fn close_as_thread_ends(&self) {
+        self.context.close(true);
     }
 
-    pub fn web_sockets(&mut self) -> &WebSockets {
-        &self.context().web_sockets
+    pub fn web_sockets(&self) -> &WebSockets {
+        &self.context.web_sockets
     }
 
-    fn routes(&mut self) -> &Routes {
-        &self.context().routes
+    pub fn http2(&self) -> Option<&h2::App> {
+        self.http2.as_deref()
     }
 
-    pub fn enable_node_http(&mut self) {
-        (self.context()).init_group(if SSL { &NODE_TLS } else { &NODE_TCP });
-        (self.context()).update_request_options(|options| options.requires_host = false);
+    pub fn enable_node_http(&self) {
+        assert!(self.http2.is_none());
+        (self.context).init_group(if SSL { &NODE_TLS } else { &NODE_TCP });
+        (self.context).update_request_options(|options| options.requires_host = false);
     }
 
-    pub fn set_using_custom_expect_handler(&mut self, value: bool) {
-        self.context().answers_expect.set(!value);
-    }
-
-    pub(crate) fn attach_http2(&mut self, http2: Http2) {
-        let context = self.context();
-        debug_assert!(context.http2.get().is_none() && context.group.is_empty());
-        context.http2.get_or_init(|| http2);
+    pub fn set_using_custom_expect_handler(&self, value: bool) {
+        self.context.answers_expect.set(!value);
     }
 
     /// Close every HTTP connection that is idle (no request being received, no
@@ -246,170 +255,65 @@ impl<const SSL: bool> App<SSL> {
     /// right now are additionally marked to close as soon as their in-flight
     /// work completes. Never touches WebSockets or the listen socket.
     /// Returns the number of connections closed.
-    pub fn close_idle_connections(&mut self, close_when_idle: bool) -> usize {
-        self.context().close_idle_connections(close_when_idle)
+    pub fn close_idle_connections(&self, close_when_idle: bool) -> usize {
+        self.context.close_idle_connections(close_when_idle)
     }
 
-    pub fn set_flags(&mut self, lenient_http_flags: u8, http_allow_half_open: bool) {
-        self.context().update_request_options(|options| {
+    pub fn set_flags(&self, lenient_http_flags: u8, http_allow_half_open: bool) {
+        self.context.update_request_options(|options| {
             options.has_lenient_values = lenient_http_flags & 1 != 0;
             options.has_lenient_transfer_encoding = lenient_http_flags & 2 != 0;
         });
-        self.context().allows_half_open.set(http_allow_half_open);
+        self.context.allows_half_open.set(http_allow_half_open);
     }
 
     /// Seconds a connection may stay silent before it is closed, 0 for never. `Response::timeout` overrides it for one request.
-    pub fn set_idle_timeout(&mut self, seconds: u8) {
-        self.context().idle_timeout.set(seconds);
+    pub fn set_idle_timeout(&self, seconds: u8) {
+        self.context.idle_timeout.set(seconds);
     }
 
-    pub fn set_max_request_body_size(&mut self, max_request_body_size: u64) {
-        (self.context().max_request_body_size).set(max_request_body_size);
+    pub fn set_max_request_body_size(&self, max_request_body_size: u64) {
+        (self.context.max_request_body_size).set(max_request_body_size);
     }
 
-    pub fn set_max_http_header_size(&mut self, max_header_size: u64) {
-        (self.context()).update_request_options(|options| options.max_header_size = max_header_size)
+    pub fn set_max_http_header_size(&self, max_header_size: u64) {
+        (self.context).update_request_options(|options| options.max_header_size = max_header_size)
     }
 
-    pub fn set_max_headers_count(&mut self, max_headers_count: u32) {
-        (self.context())
+    pub fn set_max_headers_count(&self, max_headers_count: u32) {
+        (self.context)
             .update_request_options(|options| options.max_headers_count = max_headers_count)
     }
 
-    pub fn clear_routes(&mut self) {
-        let routes = self.routes();
-        routes.requests.clear();
-        routes.upgrades.take();
+    pub fn clear_routes(&self) {
+        self.context.routes.requests.clear();
+        self.context.routes.upgrades.take();
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // RouteHandler
-    //
-    // Rust cannot accept a `fn` as a const-generic parameter, so a type-safe
-    // shim cannot be monomorphized here without a macro. We expose the raw
-    // C handler type directly; callers supply their own `extern "C" fn` (or a
-    // future `route_handler!` macro generates one). The shape of that shim is:
-    //
-    //   extern "C" fn handle<U, const SSL: bool>(
-    //       res: *mut uws_res,
-    //       req: *mut Request,
-    //       user_data: *mut c_void,
-    //   ) {
-    //       let user_data = unsafe { &mut *(user_data as *mut U) };
-    //       HANDLER(user_data, unsafe { &mut *req }, unsafe { &mut *(res as *mut Response<SSL>) });
-    //   }
-    // ─────────────────────────────────────────────────────────────────────
-
-    pub fn any(
-        &mut self,
-        pattern: &[u8],
-        handler: Handler<uws_res, Request>,
-        user_data: *mut c_void,
-    ) {
-        (self.routes().requests).add(None, pattern, handler, user_data);
-    }
-
-    pub fn method(
-        &mut self,
-        method_: Method,
-        pattern: &[u8],
-        handler: Handler<uws_res, Request>,
-        user_data: *mut c_void,
-    ) {
-        (self.routes().requests).add(Some(method_), pattern, handler, user_data);
-    }
-
-    /// [`method`](Self::method) with an intrusively-refcounted `U` as the
-    /// route userdata. The registrant keeps a ref on `owner` for as long as the
-    /// route is registered, so the trampoline can hand the handler a ref of its own.
-    pub fn method_ref<U: AnyRefCounted + 'static, H>(
-        &mut self,
-        method_: Method,
-        pattern: &[u8],
-        _handler: H,
-        owner: &RefPtr<U>,
-    ) where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        self.method(
-            method_,
-            pattern,
-            Self::route_ref_thunk::<U, H>,
-            owner.as_ptr().cast(),
-        );
-    }
-
-    /// [`any`](Self::any) counterpart of [`method_ref`](Self::method_ref).
-    pub fn any_ref<U: AnyRefCounted + 'static, H>(
-        &mut self,
-        pattern: &[u8],
-        _handler: H,
-        owner: &RefPtr<U>,
-    ) where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        self.any(
-            pattern,
-            Self::route_ref_thunk::<U, H>,
-            owner.as_ptr().cast(),
-        );
-    }
-
-    extern "C" fn route_ref_thunk<U: AnyRefCounted + 'static, H>(
-        resp: *mut uws_res,
-        req: *mut Request,
-        user_data: *mut c_void,
-    ) where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        let resp = Response::<SSL>::res_to_any(resp);
-        // SAFETY: `user_data` is the pointer registered with this thunk; the registrant holds a ref on it while the route is registered.
-        let owner = unsafe { RefPtr::init_ref(user_data.cast::<U>()) };
-        thunk::zst::<H>()(owner, AnyRequest::H1(req), resp)
-    }
-
-    /// Only for `node:http`.
-    pub fn on_client_error(&mut self, handler: OnClientError, user_data: *mut c_void) {
-        (self.context().on_client_error).set(Some((handler, user_data)));
-    }
-
-    pub fn listen(
-        &mut self,
-        host: Option<&ZStr>,
-        port: u16,
-        options: c_int,
-    ) -> Result<OwnedListenSocket, ListenError> {
-        let target = ListenTarget::Host(host.filter(|host| !host.is_empty()), port.into());
-        // The client speaks first.
-        self.listen_at(target, options | LIBUS_LISTEN_DEFER_ACCEPT)
-    }
-
-    pub fn listen_on_unix_socket(
-        &mut self,
-        path: &ZStr,
-        options: c_int,
-    ) -> Result<OwnedListenSocket, ListenError> {
-        self.listen_at(ListenTarget::Unix(path.as_bytes()), options)
-    }
-
-    /// Listens on a descriptor the caller already bound. On failure the caller keeps `fd`.
-    pub fn listen_fd(
-        &mut self,
-        fd: LIBUS_SOCKET_DESCRIPTOR,
-        options: c_int,
-    ) -> Result<OwnedListenSocket, ListenError> {
-        // Node's default.
-        let target = ListenTarget::Fd { fd, backlog: 511 };
-        self.listen_at(target, options | LIBUS_LISTEN_DEFER_ACCEPT)
-    }
-
-    fn listen_at(
+    /// SAFETY: the app is dropped after the returned socket is closed, with no open socket, outside of a tick or at
+    /// exit. The returned socket is neither used nor dropped after the tick in which it is closed. On success it owns
+    /// an `Address::Fd` descriptor.
+    pub unsafe fn listen(
         &self,
-        target: ListenTarget<'_>,
+        address: Address<'_>,
         options: c_int,
     ) -> Result<OwnedListenSocket, ListenError> {
-        let context = self.context();
-        let group = context.group.initialized().expect("by `OwnedApp::new`");
+        let (target, options) = match address {
+            Address::Tcp { port, host } => {
+                let host = host.map(|host| ZStr::from_cstr(host.to_cstr()));
+                let target = ListenTarget::Host(host.filter(|host| !host.is_empty()), port.into());
+                // The client speaks first.
+                (target, options | LIBUS_LISTEN_DEFER_ACCEPT)
+            }
+            Address::Unix(path) => (ListenTarget::Unix(path), options),
+            Address::Fd(fd) => {
+                // Node's default.
+                let target = ListenTarget::Fd { fd, backlog: 511 };
+                (target, options | LIBUS_LISTEN_DEFER_ACCEPT)
+            }
+        };
+        let context = &*self.context;
+        let group = context.group.initialized().expect("by `AppBuilder::new`");
         let (kind, ssl_ctx) = (Self::SOCKET_KIND, context.ssl_ctx.as_deref());
         let (mut error, mut dns_error) = (0, 0);
         // SAFETY: the kind leads to the vtable from `init_group`, whose open event writes the ext.
@@ -443,12 +347,12 @@ impl<const SSL: bool> App<SSL> {
 
     /// With `own_client_auth`, a connection that names `hostname_pattern` adds `ctx`'s verify mode to the app's.
     pub fn add_server_name(
-        &mut self,
+        &self,
         hostname_pattern: &CStr,
         ctx: &OwnedSslCtx,
         own_client_auth: bool,
     ) {
-        let context = self.context();
+        let context = &*self.context;
         debug_assert!(SSL && context.group.is_empty());
         context.server_names.borrow_mut().push(ServerName {
             pattern: ZBox::from_bytes(hostname_pattern.to_bytes()),
@@ -457,29 +361,118 @@ impl<const SSL: bool> App<SSL> {
         });
     }
 
-    pub fn on_connection_change(&mut self, handler: OnConnectionChange, user_data: *mut c_void) {
-        (self.context().on_connection_change).set(Some((handler, user_data)));
+    /// SAFETY: `data` outlives the app, and the app is not dropped while `handler` is running.
+    pub unsafe fn on_connection_change<U, H>(&self, data: &U, _handler: H)
+    where
+        H: Fn(&U, ConnectionChange) + Copy + 'static,
+    {
+        let handler: OnConnectionChange = |data, change| {
+            // SAFETY: `data` is live by the contract of `on_connection_change`.
+            thunk::zst::<H>()(unsafe { &*data.cast() }, change)
+        };
+        let data = ptr::from_ref(data).cast_mut().cast();
+        (self.context.on_connection_change).set(Some((handler, data)));
     }
 
     /// Only for `node:http`. With TLS, before the handshake.
-    pub fn on_accept(&mut self, handler: OnAccept, user_data: *mut c_void) {
-        self.context().on_accept.set(Some((handler, user_data)));
+    /// SAFETY: as [`on_connection_change`](Self::on_connection_change).
+    pub unsafe fn on_accept<U, H>(&self, data: &U, _handler: H)
+    where
+        H: Fn(&U, &us_socket_t) + Copy + 'static,
+    {
+        let handler: OnAccept = |data, socket| {
+            // SAFETY: `data` is live by the contract of `on_accept`.
+            thunk::zst::<H>()(unsafe { &*data.cast() }, socket)
+        };
+        let data = ptr::from_ref(data).cast_mut().cast();
+        self.context.on_accept.set(Some((handler, data)));
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Address<'a> {
+    Tcp {
+        port: u16,
+        host: Option<CStrRef<'a>>,
+    },
+    Unix(&'a [u8]),
+    /// A descriptor the caller already bound. On failure the caller keeps it.
+    Fd(LIBUS_SOCKET_DESCRIPTOR),
+}
+
+impl<const SSL: bool> Sealed for Router<'_, App<SSL>> {}
+impl<'r, const SSL: bool> Routes<'r> for Router<'r, App<SSL>> {
+    type Request = Request;
+    type Response<'a> = &'a mut Response<SSL>;
+
+    fn route_raw<U, H>(self, method: Option<Method>, pattern: &[u8], data: *mut U, _handler: H)
+    where
+        H: Fn(*mut U, &Request, &mut Response<SSL>) + Copy + 'static,
+    {
+        let handler: Handler<uws_res, Request> = |res, req, data| {
+            let res = Response::as_handle(res.as_mut_ptr().cast());
+            thunk::zst::<H>()(data.cast(), req, res)
+        };
+        (self.0.context.routes.requests).add(method, pattern, handler, data.cast())
+    }
+}
+
+impl<'r, const SSL: bool> Router<'r, App<SSL>> {
+    /// Only for `node:http`.
+    pub fn on_client_error<U, H>(self, data: &'r U, _handler: H)
+    where
+        H: Fn(&U, &us_socket_t, u8, &[u8]) + Copy + 'static,
+    {
+        let handler: OnClientError = |data, socket, error_code, raw_packet| {
+            // SAFETY: `data` is live by clause 1 of the contract of `with_router`.
+            thunk::zst::<H>()(unsafe { &*data.cast() }, socket, error_code, raw_packet)
+        };
+        let data = ptr::from_ref(data).cast_mut().cast();
+        self.0.context.on_client_error.set(Some((handler, data)));
     }
 
     /// Calls with the same `context_key` share one context. It keeps the first call's `T` and
     /// the last call's settings. The key is only compared, never dereferenced.
-    #[inline(never)]
-    pub fn ws<Server: WebSocketUpgradeServer<SSL>, T: WebSocketHandler>(
-        &mut self,
-        pattern: &[u8],
-        ctx: *mut c_void,
-        id: usize,
+    pub fn for_web_sockets<T: WebSocketHandler>(
+        self,
         behavior: WebSocketBehavior,
         context_key: *const c_void,
-    ) {
-        let context = self.web_sockets().context::<T>(context_key, behavior);
-        let route = UpgradeRoute::new::<Server, SSL>(ctx, context, id);
-        (self.routes().upgrades.borrow_mut()).add(Some(Method::GET), pattern, route);
+    ) -> WebSocketRouter<'r, SSL> {
+        WebSocketRouter {
+            router: self,
+            context: self.0.web_sockets().context::<T>(context_key, behavior),
+        }
+    }
+}
+
+pub type WebSocketUpgrade<'a, const SSL: bool> =
+    (&'a mut Response<SSL>, &'a WebSocketUpgradeContext);
+
+/// Routes WebSocket handshakes. Each is a GET, so `method` is ignored.
+#[derive(Clone, Copy)]
+pub struct WebSocketRouter<'r, const SSL: bool> {
+    router: Router<'r, App<SSL>>,
+    context: BackRef<WebSocketUpgradeContext>,
+}
+
+impl<const SSL: bool> Sealed for WebSocketRouter<'_, SSL> {}
+impl<'r, const SSL: bool> Routes<'r> for WebSocketRouter<'r, SSL> {
+    type Request = Request;
+    type Response<'a> = WebSocketUpgrade<'a, SSL>;
+
+    fn route_raw<U, H>(self, _method: Option<Method>, pattern: &[u8], data: *mut U, _handler: H)
+    where
+        H: Fn(*mut U, &Request, WebSocketUpgrade<'_, SSL>) + Copy + 'static,
+    {
+        let route = UpgradeRoute {
+            handler: |res, req, context, data| {
+                let res = Response::as_handle(res.as_mut_ptr().cast());
+                thunk::zst::<H>()(data.cast(), req, (res, context))
+            },
+            context: self.context,
+            user_data: data.cast(),
+        };
+        self.router.0.context.routes.add_upgrade(pattern, route);
     }
 }
 

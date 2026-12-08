@@ -19,9 +19,7 @@ use bun_websocket::topics::{self, SubscriberId, Topics};
 
 use crate::async_socket::{Appended, AsyncSocket, MAX_CORKED_WRITE_LEN};
 use crate::http1::{VACATED_LEN, VACATED_OFFSET, node};
-use crate::response::Response;
 use crate::socket_group::VTable;
-use crate::thunk::OpaqueHandle;
 use crate::{
     CloseCode, Loop, Opcode, Request, SendStatus, SocketGroup, SocketKind, us_socket_t, uws_res,
 };
@@ -133,57 +131,19 @@ pub trait WebSocketHandler: Sized + 'static {
     unsafe fn on_event(this: *mut Self, ws: AnyWebSocket, event: Event<'_>);
 }
 
-/// Server type that handles the HTTP→WS upgrade.
-pub trait WebSocketUpgradeServer<const SSL: bool>: Sized + 'static {
-    /// # Safety
-    /// `this` is the raw user-data pointer passed to `App::ws()` at registration
-    /// time, cast to `*mut Self`. **Its actual pointee type is discriminated by
-    /// `id`** — `Bun.serve` registers `*mut UserRoute` for `id == 1` and
-    /// `*mut Self` for `id == 0` (see `runtime/server/mod.rs`). Implementers
-    /// MUST dispatch on `id` *before* dereferencing `this`; the trampoline
-    /// deliberately forwards the raw pointer (no `&mut Self` is ever
-    /// materialized) so that the wrong-typed reference is never created when
-    /// `id != 0`.
-    unsafe fn on_websocket_upgrade(
-        this: *mut Self,
-        res: &mut Response<SSL>,
-        req: &mut Request,
-        context: &WebSocketUpgradeContext,
-        id: usize,
-    );
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct UpgradeRoute {
-    handler: fn(Self, *mut uws_res, &mut Request),
-    server: *mut c_void,
-    context: BackRef<WebSocketUpgradeContext>,
-    id: usize,
+    pub(crate) handler: fn(&uws_res, &Request, &WebSocketUpgradeContext, *mut c_void),
+    pub(crate) context: BackRef<WebSocketUpgradeContext>,
+    pub(crate) user_data: *mut c_void,
 }
 
 impl UpgradeRoute {
-    pub(crate) fn new<Server: WebSocketUpgradeServer<SSL>, const SSL: bool>(
-        server: *mut c_void,
-        context: BackRef<WebSocketUpgradeContext>,
-        id: usize,
-    ) -> Self {
-        Self {
-            // SAFETY: as it was passed to `App::ws`.
-            handler: |this, res, req| unsafe {
-                let res = Response::as_handle(res.cast());
-                Server::on_websocket_upgrade(this.server.cast(), res, req, &this.context, this.id)
-            },
-            server,
-            context,
-            id,
-        }
-    }
-
-    pub(crate) fn run(self, res: *mut uws_res, req: &mut Request) {
+    pub(crate) fn run(self, res: &uws_res, req: &Request) {
         if handshake::has_broken_compression(req.header(b"user-agent").unwrap_or_default()) {
             req.parsed().clear_field(b"sec-websocket-extensions");
         }
-        (self.handler)(self, res, req);
+        (self.handler)(res, req, &self.context, self.user_data);
     }
 }
 

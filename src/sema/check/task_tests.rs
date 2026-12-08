@@ -315,20 +315,20 @@ fn one_and_two_bit_file_local_values_share_a_word() {
             assert_eq!(set.get(&task, &(file, index)), None);
             assert_eq!(flags.get(&task, &(file, index)), None);
         }
-        set.insert(&task, (file, 63), ());
-        set.insert(&task, (file, 1000), ());
-        assert!(flags.insert(&task, (file, 31), true));
-        assert!(!flags.insert(&task, (file, 32), false));
+        set.insert(&mut task, (file, 63), ());
+        set.insert(&mut task, (file, 1000), ());
+        assert!(flags.insert(&mut task, (file, 31), true));
+        assert!(!flags.insert(&mut task, (file, 32), false));
         // `insert` keeps the existing value, `rewrite` replaces it.
-        assert!(flags.insert(&task, (file, 31), false));
-        flags.rewrite(&task, (file, 32), true);
+        assert!(flags.insert(&mut task, (file, 31), false));
+        flags.rewrite(&mut task, (file, 32), true);
         let in_set = [62, 63, 64, 999, 1000, 1001].map(|index| set.get(&task, &(file, index)));
         assert_eq!(in_set, [None, Some(()), None, None, Some(()), None]);
         let known = [30, 31, 32, 33].map(|index| flags.get(&task, &(file, index)));
         assert_eq!(known, [None, Some(true), Some(true), None]);
     }
     // `u32::MAX` isn't a node, so nothing is stored.
-    set.insert(&task, (FileId(3), u32::MAX), ());
+    set.insert(&mut task, (FileId(3), u32::MAX), ());
     assert_eq!(set.get(&task, &(FileId(3), u32::MAX)), None);
     // The entries are dropped at the end of the file.
     task.begin_file(FileId(4), true);
@@ -821,7 +821,7 @@ fn is_like_new(task: &mut Task) -> bool {
         && !commits_only_between_files.get()
         && own.is_like_new()
         && buffer.get_mut().is_like_new()
-        && file_local.get_mut().is_like_new()
+        && file_local.is_like_new()
 }
 
 /// Applies `change` to a new task, checks that the task no longer looks new, ends it, and checks that it looks new
@@ -895,7 +895,7 @@ fn ended_task_is_like_new() {
     // The task-local parts of the tables.
     check(&|task| task.buffer().begin_log());
     check(&|task| task.buffer().begin_file(A.0, false));
-    check(&|task| task.file_local().begin_file(A.0));
+    check(&|task| task.file_local.begin_file(A.0));
 }
 
 #[test]
@@ -921,7 +921,7 @@ fn ended_task_has_no_records_or_entries() {
         assert!(tables.this_of(task, C).is_local());
     });
     // One entry of each kind at a time: in a row, in a page, under an id, an indirect value, under a key.
-    type Store<'a, 's> = &'a dyn Fn(&Task<'s>);
+    type Store<'a, 's> = &'a dyn Fn(&mut Task<'s>);
     let stores: [Store; 8] = [
         &|task| _ = tables.by_node.insert(task, (A, 1), STRING, stored()),
         &|task| _ = tables.by_node.insert(task, (B, 2), NUMBER, stored()),

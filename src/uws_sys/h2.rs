@@ -13,20 +13,21 @@ use std::time::Instant;
 use bun_core::ffi::slice;
 use bun_http_types::Method::Method;
 use bun_http2::server::{self, Close, Socket as _};
-use bun_opaque::opaque_deref_mut;
-use bun_ptr::{AnyRefCounted, BackRef, RefPtr};
+use bun_ptr::BackRef;
 
 use crate::app::{self, BUN_DEFAULT_MAX_HTTP_HEADER_SIZE, ConnectionChange, Http2, Http2App};
 use crate::h3::Head;
 use crate::http1::{VACATED_LEN, VACATED_OFFSET};
 use crate::idle_timeout::{IdleTimeout, seconds_after_stop};
 use crate::quic::Header;
-use crate::request::Routes;
+use crate::request::{self, Handler};
 use crate::response::{State, WriteResult};
+use crate::router::sealed::Sealed;
+use crate::router::{Router, Routes};
 use crate::socket_group::VTable;
+use crate::thunk::{self, OpaqueHandle as _};
 use crate::{
-    AnyRequest, AnyResponse, CloseCode, Loop, SocketAddress, SocketGroup, SocketKind, thunk,
-    us_socket_t, uws_res,
+    AnyResponse, CloseCode, Loop, SocketAddress, SocketGroup, SocketKind, us_socket_t, uws_res,
 };
 
 pub use crate::h3::Request;
@@ -43,7 +44,7 @@ bun_opaque::opaque_ffi! { pub struct Response; }
 
 impl Response {
     fn of<'a>(stream: &Rc<Stream>) -> &'a mut Self {
-        opaque_deref_mut(Rc::as_ptr(stream).cast_mut().cast())
+        Self::as_handle(Rc::as_ptr(stream).cast_mut().cast())
     }
     fn stream(&self) -> ManuallyDrop<Rc<Stream>> {
         // SAFETY: from `of`. Its connection holds it for as long as a handler may.
@@ -233,8 +234,6 @@ unsafe extern "C" fn uws_h2_res_write_header(
 // App
 // ──────────────────────────────────────────────────────────────────────────
 
-bun_opaque::opaque_ffi! { pub struct App; }
-
 #[derive(Clone, Copy)]
 struct Socket(*mut us_socket_t);
 
@@ -305,9 +304,9 @@ impl server::Socket for Socket {
 }
 
 struct Host {
-    routes: Routes<Response, Request>,
+    routes: request::Routes<Response, Request>,
     date: &'static Cell<[u8; 29]>,
-    schedule_drain: Cell<Option<(fn(*mut App), *mut App)>>,
+    schedule_drain: Cell<Option<(fn(&App), BackRef<App>)>>,
 }
 
 impl server::Host for Host {
@@ -334,7 +333,7 @@ impl server::Host for Host {
     }
     fn schedule_drain(&self) {
         if let Some((cb, app)) = self.schedule_drain.get() {
-            cb(app);
+            cb(&app);
         }
     }
     fn now(&self) -> Instant {
@@ -342,25 +341,25 @@ impl server::Host for Host {
     }
 }
 
-struct Context {
+pub struct App {
     group: SocketGroup,
     server: Rc<Server>,
 }
 
-impl Context {
+impl App {
     fn new(idle_timeout_s: u8, max_request_body_size: u64) -> Rc<Self> {
         let host = Host {
-            routes: Routes::default(),
+            routes: request::Routes::default(),
             date: &Loop::get().data().date,
             schedule_drain: Cell::new(None),
         };
-        let context = Rc::new(Self {
+        let app = Rc::new(Self {
             group: SocketGroup::default(),
             server: Server::new(host, idle_timeout_s, max_request_body_size),
         });
         // SAFETY: the parent holds it, and `OwnedApp` closes its sockets.
-        unsafe { (context.group).init(Loop::get(), Some(&VTABLE), ptr::null_mut()) };
-        context
+        unsafe { (app.group).init(Loop::get(), Some(&VTABLE), ptr::null_mut()) };
+        app
     }
 
     fn connections(&self) -> impl Iterator<Item = Rc<Connection>> {
@@ -369,7 +368,7 @@ impl Context {
     }
 }
 
-impl Http2App for Context {
+impl Http2App for App {
     fn adopt(&self, res: &uws_res, parent: &app::Context, preface_len: usize, data: &[u8]) {
         if res.has_ended() {
             return;
@@ -460,136 +459,71 @@ extern "C" fn on_end(socket: &us_socket_t) -> *mut us_socket_t {
 }
 
 /// It has to go right before its parent.
-pub struct OwnedApp(Rc<Context>);
+pub(crate) struct OwnedApp(Rc<App>);
 
 impl OwnedApp {
-    /// Attach an HTTP/2 context to `parent`: its connections that negotiate
-    /// "h2" via ALPN (or, without TLS, open with the prior-knowledge preface)
-    /// are served by this app's routes. With `allow_http1 == false` the
-    /// parent stops serving HTTP/1.x.
-    pub fn new<const SSL: bool>(
-        parent: &mut crate::app::App<SSL>,
-        allow_http1: bool,
+    pub(crate) fn new(
+        parent: &app::Context,
+        allows_http1: bool,
         idle_timeout_s: u8,
         max_request_body_size: u64,
     ) -> Self {
-        let context = Context::new(idle_timeout_s, max_request_body_size);
-        parent.attach_http2(Http2 {
-            app: Rc::<Context>::clone(&context),
-            allows_http1: allow_http1,
+        let app = App::new(idle_timeout_s, max_request_body_size);
+        parent.http2.get_or_init(|| Http2 {
+            app: Rc::<App>::clone(&app),
+            allows_http1,
         });
-        Self(context)
+        Self(app)
     }
+}
 
-    pub fn as_ptr(&self) -> *mut App {
-        Rc::as_ptr(&self.0).cast_mut().cast()
+impl core::ops::Deref for OwnedApp {
+    type Target = App;
+
+    fn deref(&self) -> &App {
+        &self.0
     }
 }
 
 impl Drop for OwnedApp {
     #[inline(never)]
     fn drop(&mut self) {
-        self.0.close_all(false);
-        self.0.server.cancel_drain();
+        // First: what closing runs can ask for a drain.
+        self.server.host.schedule_drain.take();
+        self.close_all(false);
+        self.server.cancel_drain();
     }
 }
 
 impl App {
-    fn server(&self) -> &Rc<Server> {
-        // SAFETY: from `OwnedApp::as_ptr`, which its holder keeps for as long as it uses this.
-        &unsafe { &*self.as_mut_ptr().cast::<Context>() }.server
-    }
-    fn routes(&self) -> &Routes<Response, Request> {
-        &self.server().host.routes
-    }
     /// Streams parked on backpressure need another drain pass outside the
-    /// current call; `cb` should arrange for [`drain`] to run soon.
-    pub fn on_schedule_drain(&mut self, cb: fn(*mut App)) {
-        (self.server().host.schedule_drain).set(Some((cb, self.as_mut_ptr())))
+    /// current call; `cb` should arrange for [`drain`] to run soon. It is not called once the drop has begun.
+    /// SAFETY: `cb` neither drains nor drops the app.
+    pub unsafe fn on_schedule_drain(&self, cb: fn(&App)) {
+        (self.server.host.schedule_drain).set(Some((cb, BackRef::new(self))))
     }
-    /// True if it has to run again, with no event to wait for.
-    pub fn drain(&mut self) -> bool {
-        Rc::clone(self.server()).drain()
+    /// The pass, which borrows nothing while it runs script. True if it has to run again, with no event to wait for.
+    pub fn drain(&self) -> impl FnOnce() -> bool + use<> {
+        let server = Rc::clone(&self.server);
+        move || server.drain()
     }
-    pub fn clear_routes(&mut self) {
-        self.routes().clear()
+    pub fn clear_routes(&self) {
+        self.server.host.routes.clear()
     }
+}
 
-    fn route<UD, H>(&mut self, method: Option<Method>, pattern: &[u8], ud: *mut UD, _handler: H)
+impl Sealed for Router<'_, App> {}
+impl<'r> Routes<'r> for Router<'r, App> {
+    type Request = Request;
+    type Response<'a> = &'a mut Response;
+
+    fn route_raw<U, H>(self, method: Option<Method>, pattern: &[u8], data: *mut U, _handler: H)
     where
-        H: Fn(&UD, &mut Request, &mut Response) + Copy + 'static,
+        H: Fn(*mut U, &Request, &mut Response) + Copy + 'static,
     {
-        extern "C" fn cb<UD, H>(res: *mut Response, req: *mut Request, p: *mut c_void)
-        where
-            H: Fn(&UD, &mut Request, &mut Response) + Copy + 'static,
-        {
-            // SAFETY: `p` is the registered `*mut UD` (non-null by route registration).
-            let Some(ud) = (unsafe { p.cast::<UD>().as_ref() }) else {
-                return;
-            };
-            thunk::zst::<H>()(ud, opaque_deref_mut(req), opaque_deref_mut(res));
-        }
-        self.routes().add(method, pattern, cb::<UD, H>, ud.cast());
-    }
-
-    /// `route` for an intrusively-refcounted `U` as the route userdata; see
-    /// [`method_ref`](Self::method_ref).
-    fn route_ref<U: AnyRefCounted + 'static, H>(
-        &mut self,
-        method: Option<Method>,
-        pattern: &[u8],
-        owner: &RefPtr<U>,
-    ) where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        extern "C" fn cb<U: AnyRefCounted + 'static, H>(
-            res: *mut Response,
-            req: *mut Request,
-            p: *mut c_void,
-        ) where
-            H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-        {
-            // SAFETY: `p` is the pointer registered with this thunk; the registrant holds a ref on it while the route is registered.
-            let owner = unsafe { RefPtr::init_ref(p.cast::<U>()) };
-            thunk::zst::<H>()(owner, AnyRequest::H3(req), AnyResponse::H2(res));
-        }
-        (self.routes()).add(method, pattern, cb::<U, H>, owner.as_ptr().cast());
-    }
-
-    pub fn any<UD, H>(&mut self, p: &[u8], ud: *mut UD, h: H)
-    where
-        H: Fn(&UD, &mut Request, &mut Response) + Copy + 'static,
-    {
-        self.route(None, p, ud, h);
-    }
-
-    pub fn method<UD, H>(&mut self, m: Method, p: &[u8], ud: *mut UD, h: H)
-    where
-        H: Fn(&UD, &mut Request, &mut Response) + Copy + 'static,
-    {
-        self.route(Some(m), p, ud, h);
-    }
-
-    /// [`method`](Self::method) with an intrusively-refcounted `U` as the
-    /// route userdata. The registrant keeps a ref on `owner` for as long as the
-    /// route is registered, so the trampoline can hand the handler a ref of its own.
-    pub fn method_ref<U: AnyRefCounted + 'static, H>(
-        &mut self,
-        m: Method,
-        p: &[u8],
-        _h: H,
-        owner: &RefPtr<U>,
-    ) where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        self.route_ref::<U, H>(Some(m), p, owner);
-    }
-
-    /// [`any`](Self::any) counterpart of [`method_ref`](Self::method_ref).
-    pub fn any_ref<U: AnyRefCounted + 'static, H>(&mut self, p: &[u8], _h: H, owner: &RefPtr<U>)
-    where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        self.route_ref::<U, H>(None, p, owner);
+        let handler: Handler<Response, Request> = |res, req, data| {
+            thunk::zst::<H>()(data.cast(), req, Response::as_handle(res.as_mut_ptr()))
+        };
+        (self.0.server.host.routes).add(method, pattern, handler, data.cast())
     }
 }

@@ -1,6 +1,8 @@
 //! Handles to the response of a request. The methods for HTTP/1 are in `http1`.
 
+use core::cell::Cell;
 use core::ffi::c_void;
+use core::marker::PhantomData;
 
 use crate::WebSocketUpgradeContext;
 use crate::http1::{OnData, OnWritable};
@@ -68,14 +70,8 @@ impl<const SSL: bool> core::ops::Deref for Response<SSL> {
 }
 
 impl<const SSL: bool> Response<SSL> {
-    /// The `AnyResponse` variant for this `SSL` flag.
-    #[inline]
-    pub(crate) fn res_to_any(res: *mut uws_res) -> AnyResponse {
-        if SSL {
-            AnyResponse::SSL(res.cast())
-        } else {
-            AnyResponse::TCP(res.cast())
-        }
+    fn to_any(res: &uws_res) -> AnyResponse {
+        res.as_mut_ptr().cast::<Self>().into()
     }
 
     /// Register an on-writable callback.
@@ -90,8 +86,7 @@ impl<const SSL: bool> Response<SSL> {
         H: Fn(*mut U, u64, AnyResponse) -> bool + Copy + 'static,
     {
         let handler: OnWritable = |res, offset, data| {
-            let res = Self::res_to_any(res.as_mut_ptr());
-            data.is_null() || thunk::zst::<H>()(data.cast(), offset, res)
+            data.is_null() || thunk::zst::<H>()(data.cast(), offset, Self::to_any(res))
         };
         self.set_on_writable(handler, user_data.cast());
     }
@@ -101,7 +96,7 @@ impl<const SSL: bool> Response<SSL> {
         H: Fn(*mut U, AnyResponse) + Copy + 'static,
     {
         if !user_data.is_null() {
-            thunk::zst::<H>()(user_data.cast(), Self::res_to_any(res.as_mut_ptr()));
+            thunk::zst::<H>()(user_data.cast(), Self::to_any(res));
         }
     }
 
@@ -125,8 +120,7 @@ impl<const SSL: bool> Response<SSL> {
     {
         let handler: OnData = |res, chunk, is_last, user_data| {
             if !user_data.is_null() {
-                let res = Self::res_to_any(res.as_mut_ptr());
-                thunk::zst::<H>()(user_data.cast(), res, chunk, is_last);
+                thunk::zst::<H>()(user_data.cast(), Self::to_any(res), chunk, is_last);
             }
         };
         self.set_on_data(Some(handler), optional_data.cast());
@@ -157,8 +151,84 @@ impl uws_res {
     }
 }
 
-pub type TCPResponse = Response<false>;
-pub type TLSResponse = Response<true>;
+// C passes the response as `&mut Raw`, and its concrete type is `R`. Null user data is always a no-op.
+pub(crate) extern "C" fn on_writable_thunk<Raw, R, U, H>(
+    res: &mut Raw,
+    offset: u64,
+    user_data: *mut c_void,
+) -> bool
+where
+    AnyResponse: From<*mut R>,
+    H: Fn(*mut U, u64, AnyResponse) -> bool + Copy + 'static,
+{
+    let res = std::ptr::from_mut(res).cast::<R>();
+    user_data.is_null() || thunk::zst::<H>()(user_data.cast(), offset, res.into())
+}
+
+pub(crate) extern "C" fn on_aborted_or_timeout_thunk<Raw, R, U, H>(
+    res: &mut Raw,
+    user_data: *mut c_void,
+) where
+    AnyResponse: From<*mut R>,
+    H: Fn(*mut U, AnyResponse) + Copy + 'static,
+{
+    if !user_data.is_null() {
+        thunk::zst::<H>()(user_data.cast(), std::ptr::from_mut(res).cast::<R>().into())
+    }
+}
+
+pub(crate) type OnDataCallback<Raw> =
+    unsafe extern "C" fn(&mut Raw, *const u8, usize, bool, *mut c_void);
+
+pub(crate) fn on_data_thunk<Raw, R, U, H>() -> OnDataCallback<Raw>
+where
+    AnyResponse: From<*mut R>,
+    H: Fn(*mut U, AnyResponse, &[u8], bool) + Copy + 'static,
+{
+    extern "C" fn handle<Raw, R, U, H>(
+        res: &mut Raw,
+        chunk_ptr: *const u8,
+        len: usize,
+        last: bool,
+        user_data: *mut c_void,
+    ) where
+        AnyResponse: From<*mut R>,
+        H: Fn(*mut U, AnyResponse, &[u8], bool) + Copy + 'static,
+    {
+        if !user_data.is_null() {
+            // SAFETY: uWS callback contract — `chunk_ptr[..len]` is valid for the call.
+            let chunk = unsafe { thunk::c_slice(chunk_ptr, len) };
+            let res = std::ptr::from_mut(res).cast::<R>();
+            thunk::zst::<H>()(user_data.cast(), res.into(), chunk, last)
+        }
+    }
+    handle::<Raw, R, U, H>
+}
+
+/// A type-erased pointer to the closure that `cork` runs. A unique, invariant `'f` pairs it with its `CorkCallback`.
+#[repr(transparent)]
+pub(crate) struct CorkContext<'f>(*mut c_void, PhantomData<Cell<&'f ()>>);
+
+pub(crate) type CorkCallback<'f> = extern "C" fn(CorkContext<'f>);
+
+impl CorkContext<'_> {
+    pub(crate) fn with<F: FnOnce()>(
+        f: F,
+        cork: impl for<'f> FnOnce(CorkContext<'f>, CorkCallback<'f>),
+    ) {
+        extern "C" fn callback<F: FnOnce()>(ctx: CorkContext<'_>) {
+            // SAFETY: this function is only exposed as the `CorkCallback<'f>` of the context created below, and
+            // a call consumes that context.
+            let f = unsafe { ctx.0.cast::<F>().read() };
+            f();
+        }
+        let mut f = core::mem::ManuallyDrop::new(f);
+        cork(CorkContext((&raw mut f).cast(), PhantomData), callback::<F>)
+    }
+}
+
+type TCPResponse = Response<false>;
+type TLSResponse = Response<true>;
 
 // SAFETY: `Response<SSL>` is a `#[repr(C)]` ZST (`UnsafeCell<[u8; 0]>`) with
 // align 1; uSockets owns the real bytes.
@@ -350,11 +420,9 @@ impl AnyResponse {
 
     pub fn on_data<U: 'static, H>(self, handler: H, optional_data: *mut U)
     where
-        H: Fn(*mut U, &[u8], bool) + Copy + 'static,
+        H: Fn(*mut U, AnyResponse, &[u8], bool) + Copy + 'static,
     {
-        variant_dispatch!(self, |r| {
-            r.on_data(move |u, _, d, l| handler(u, d, l), optional_data)
-        })
+        variant_dispatch!(self, |r| r.on_data(handler, optional_data))
     }
 
     pub fn write_status(self, status: &[u8]) {
@@ -585,16 +653,14 @@ impl AnyResponse {
     }
 }
 
-impl From<*mut TLSResponse> for AnyResponse {
+impl<const SSL: bool> From<*mut Response<SSL>> for AnyResponse {
     #[inline]
-    fn from(r: *mut TLSResponse) -> Self {
-        AnyResponse::SSL(r)
-    }
-}
-impl From<*mut TCPResponse> for AnyResponse {
-    #[inline]
-    fn from(r: *mut TCPResponse) -> Self {
-        AnyResponse::TCP(r)
+    fn from(r: *mut Response<SSL>) -> Self {
+        if SSL {
+            AnyResponse::SSL(r.cast())
+        } else {
+            AnyResponse::TCP(r.cast())
+        }
     }
 }
 impl From<*mut H3Response> for AnyResponse {
@@ -607,6 +673,14 @@ impl From<*mut H2Response> for AnyResponse {
     #[inline]
     fn from(r: *mut H2Response) -> Self {
         AnyResponse::H2(r)
+    }
+}
+impl<R> From<&mut R> for AnyResponse
+where
+    AnyResponse: From<*mut R>,
+{
+    fn from(r: &mut R) -> Self {
+        std::ptr::from_mut(r).into()
     }
 }
 

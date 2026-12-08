@@ -28,8 +28,6 @@ extern "C" {
 typedef struct uws_h3_app_s uws_h3_app_t;
 typedef struct uws_h3_res_s uws_h3_res_t;
 
-typedef void (*uws_h3_listen_handler)(us_quic_udp_t*, void*);
-
 /* ───── app ───── */
 
 uws_h3_app_t* uws_h3_create_app(struct us_bun_socket_context_options_t options, unsigned int idle_timeout_s, uint64_t max_request_body_size, const void* routes)
@@ -49,19 +47,18 @@ bool uws_h3_app_add_server_name(uws_h3_app_t* app, const char* hostname,
     return ((H3App*)app)->addServerNameWithOptions(hostname, options);
 }
 
-void uws_h3_app_listen_with_config(uws_h3_app_t* app, const char* host, uint16_t port,
-    int32_t options, uws_h3_listen_handler handler, void* user_data)
+us_quic_udp_t* uws_h3_app_listen_with_config(uws_h3_app_t* app, const char* host, uint16_t port, int32_t options)
 {
     std::string h = host && host[0] ? std::string(host) : std::string {};
-    ((H3App*)app)->listen(h, port, options, [handler, user_data](us_quic_udp_t* ls) {
-        handler(ls, user_data);
-    });
+    us_quic_udp_t* socket;
+    ((H3App*)app)->listen(h, port, options, [&](us_quic_udp_t* ls) { socket = ls; });
+    return socket;
 }
 
 int uws_h3_listen_socket_port(us_quic_udp_t* ls) { return us_quic_listen_socket_port(ls); }
-int uws_h3_listen_socket_local_address(us_quic_udp_t* ls, char* buf, int len)
+int uws_h3_listen_socket_local_address(us_quic_udp_t* ls, char (&buf)[16])
 {
-    return us_quic_listen_socket_local_address(ls, buf, len);
+    return us_quic_listen_socket_local_address(ls, buf, sizeof(buf));
 }
 void uws_h3_listen_socket_close(us_quic_udp_t* ls) { us_quic_listen_socket_close(ls); }
 

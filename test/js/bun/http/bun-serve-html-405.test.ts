@@ -156,7 +156,7 @@ describe.skipIf(!isASAN || isWindows)("VM teardown frees", () => {
   ])(
     "%s",
     async (_, script) => {
-      const entry = "leak:bun_uws_sys::app::OwnedApp<*>::new";
+      const entry = "leak:bun_uws_sys::app::AppBuilder<*>::new";
       const entries = (await Bun.file(join(import.meta.dirname, "../../../leaksan.supp")).text())
         .split("\n")
         .map(line => line.trim());

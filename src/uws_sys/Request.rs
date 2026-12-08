@@ -11,66 +11,68 @@ use crate::h3::Request as H3Request;
 /// take this so the same handler body serves HTTP/1.1 and HTTP/3 without
 /// `anytype` — `inline else` keeps dispatch monomorphic.
 #[derive(Clone, Copy)]
-pub enum AnyRequest {
-    H1(*mut Request),
-    H3(*mut H3Request),
+pub enum AnyRequest<'a> {
+    H1(&'a Request),
+    H3(&'a H3Request),
 }
 
-impl AnyRequest {
-    // S008: variant payloads are `opaque_ffi!` ZST handles (`Request` /
-    // `h3::Request`); route the per-arm `*mut → &mut` deref through the
-    // const-asserted `bun_opaque::opaque_deref_mut` so dispatch is `unsafe`-free.
+impl AnyRequest<'_> {
     #[inline]
     pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
         match self {
-            Self::H1(r) => bun_opaque::opaque_deref_mut(*r).header(name),
-            Self::H3(r) => bun_opaque::opaque_deref_mut(*r).header(name),
+            Self::H1(r) => r.header(name),
+            Self::H3(r) => r.header(name),
         }
     }
     pub fn method(&self) -> Method {
         match self {
-            Self::H1(r) => bun_opaque::opaque_deref_mut(*r).method(),
-            Self::H3(r) => bun_opaque::opaque_deref_mut(*r).method(),
+            Self::H1(r) => r.method(),
+            Self::H3(r) => r.method(),
         }
     }
     pub fn url(&self) -> &[u8] {
         match self {
-            Self::H1(r) => bun_opaque::opaque_deref_mut(*r).url(),
-            Self::H3(r) => bun_opaque::opaque_deref_mut(*r).url(),
+            Self::H1(r) => r.url(),
+            Self::H3(r) => r.url(),
         }
     }
-    pub fn set_yield(&mut self, y: bool) {
+    pub fn set_yield(&self, y: bool) {
         match self {
-            Self::H1(r) => bun_opaque::opaque_deref_mut(*r).set_yield(y),
-            Self::H3(r) => bun_opaque::opaque_deref_mut(*r).set_yield(y),
+            Self::H1(r) => r.set_yield(y),
+            Self::H3(r) => r.set_yield(y),
         }
     }
     /// The HTTP/1 parser's verdict, not a header lookup. HTTP/2 and HTTP/3 have no transfer codings (RFC 9114 4.2).
     pub fn has_transfer_encoding(&self) -> bool {
         match self {
-            Self::H1(r) => bun_opaque::opaque_deref_mut(*r).has_transfer_encoding(),
+            Self::H1(r) => r.has_transfer_encoding(),
             Self::H3(_) => false,
         }
     }
     /// The number uWS parsed and frames the body by.
     pub fn content_length(&self) -> Option<u64> {
         match self {
-            Self::H1(r) => bun_opaque::opaque_deref_mut(*r).content_length(),
-            Self::H3(r) => bun_opaque::opaque_deref_mut(*r).content_length(),
+            Self::H1(r) => r.content_length(),
+            Self::H3(r) => r.content_length(),
         }
     }
     pub fn parameters(&self) -> &Parameters<'_> {
         match self {
-            Self::H1(r) => bun_opaque::opaque_deref_mut(*r).parameters(),
-            Self::H3(r) => bun_opaque::opaque_deref_mut(*r).parameters(),
+            Self::H1(r) => r.parameters(),
+            Self::H3(r) => r.parameters(),
         }
     }
-    /// The request as C++ takes it.
-    pub fn as_ptr(&self) -> *mut core::ffi::c_void {
-        match self {
-            Self::H1(r) => r.cast(),
-            Self::H3(r) => r.cast(),
-        }
+}
+
+impl<'a> From<&'a Request> for AnyRequest<'a> {
+    fn from(req: &'a Request) -> Self {
+        Self::H1(req)
+    }
+}
+
+impl<'a> From<&'a H3Request> for AnyRequest<'a> {
+    fn from(req: &'a H3Request) -> Self {
+        Self::H3(req)
     }
 }
 
@@ -94,7 +96,12 @@ impl<H> Routed<'_, H> {
     }
 }
 
-pub(crate) type Handler<Res, Req> = extern "C" fn(*mut Res, *mut Req, *mut c_void);
+/// A request without lifetimes in its type.
+pub(crate) trait Handle<H> {
+    fn of<'r>(request: &'r Routed<'_, H>) -> &'r Self;
+}
+
+pub(crate) type Handler<Res, Req> = fn(&Res, &Req, *mut c_void);
 
 /// Not borrowed while a handler runs, which may change them.
 pub(crate) struct Routes<Res, Req>(RefCell<Router<(Handler<Res, Req>, *mut c_void)>>);
@@ -120,14 +127,17 @@ impl<Res, Req> Routes<Res, Req> {
         self.0.take();
     }
 
-    /// False if no handler took it. `Req` is the handle of `request`.
+    /// False if no handler took it.
     pub(crate) fn dispatch<'a, H>(
         &self,
         path: &'a [u8],
-        response: *mut Res,
+        response: &Res,
         request: &mut Routed<'a, H>,
         before_first_handler: impl Fn(),
-    ) -> bool {
+    ) -> bool
+    where
+        Req: Handle<H>,
+    {
         let mut skip = 0;
         loop {
             let found = (self.0.borrow()).find(request.method, path, skip, &mut request.parameters);
@@ -137,7 +147,7 @@ impl<Res, Req> Routes<Res, Req> {
             if skip == 0 {
                 before_first_handler();
             }
-            handler(response, ptr::from_mut(request).cast(), user_data);
+            handler(response, Req::of(request), user_data);
             if !request.has_yielded.replace(false) {
                 return true;
             }
@@ -146,18 +156,25 @@ impl<Res, Req> Routes<Res, Req> {
     }
 }
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// `uWS::HttpRequest`
     pub struct Request;
 }
 
+impl Handle<&bun_http1::request::Request<'_>> for Request {
+    fn of<'r>(request: &'r Routed<'_, &bun_http1::request::Request<'_>>) -> &'r Self {
+        // SAFETY: it has no bytes, and `request` is aligned for it.
+        unsafe { &*ptr::from_ref(request).cast() }
+    }
+}
+
 impl Request {
     fn routed(&self) -> &Routed<'_, &bun_http1::request::Request<'_>> {
-        // SAFETY: `http1::Routes::dispatch` lent it to the handler that has `self` on its stack.
+        // SAFETY: from `of`.
         unsafe { &*self.as_mut_ptr().cast() }
     }
     /// The next route gets it.
-    pub fn set_yield(&mut self, yield_: bool) {
+    pub fn set_yield(&self, yield_: bool) {
         self.routed().has_yielded.set(yield_)
     }
     pub fn parsed(&self) -> &bun_http1::request::Request<'_> {

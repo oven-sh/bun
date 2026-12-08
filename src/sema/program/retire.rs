@@ -1,7 +1,8 @@
 use super::{FileId, Files, Module, ModuleTrees, ModuleWithTrees};
 use crate::check::aot::BuiltinTypeSymbols;
 use crate::hir::ListBlock;
-use crate::session::ArenaBox;
+use crate::session::{ArenaBox, Session};
+use crate::util::memory::ReplacedBlock;
 use bun_threading::Guarded;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -266,10 +267,6 @@ impl<'s> ModuleCell<'s> {
                 block.bytes().fill(0xA5);
             }
         }
-        if trees.hir.owns_its_lists() {
-            // SAFETY: as above, and no other program shares the cells of a file that owns its lists.
-            unsafe { trees.hir.clear_caches() };
-        }
         trees.hir.free_long_lists();
         trees.bound.free_long_lists();
         self.state.store(GONE, SeqCst);
@@ -506,12 +503,14 @@ impl Drop for ReadingWithoutKeeping {
     }
 }
 
-/// Frees `block` when every task that has begun by now has ended.
-///
-/// # Safety
-/// `block` was allocated in an arena of the session with this number, and only tasks that have begun by now may still be
-/// reading it.
-pub(crate) unsafe fn free_after_tasks(session: u64, block: NonNull<u8>) {
+/// Frees `block` after the tasks running now have ended. Returns `block` unless `set_readers_are_tasks` is in effect.
+pub(crate) fn free_after_tasks<'a, 's>(
+    block: ReplacedBlock<'a, &'s Session>,
+) -> Result<(), ReplacedBlock<'a, &'s Session>> {
+    let Some(session) = block.allocator().number_if_readers_are_tasks() else {
+        return Err(block);
+    };
+    let block = block.into_non_null();
     let mut tasks = TASKS.lock();
     let time = tasks.time;
     tasks.time += 1;
@@ -521,6 +520,7 @@ pub(crate) unsafe fn free_after_tasks(session: u64, block: NonNull<u8>) {
         block,
     });
     HAS_UNREAD_BLOCKS.store(true, SeqCst);
+    Ok(())
 }
 
 static HAS_UNREAD_BLOCKS: AtomicBool = AtomicBool::new(false);
@@ -610,7 +610,8 @@ impl Drop for ReadingTask {
             (ripe, unread)
         };
         for UnreadBlock { block, .. } in unread {
-            // SAFETY: `free_after_tasks`: every task that could read it has ended, and its session hasn't.
+            // SAFETY: `block` was owned by a `ReplacedBlock`, and a session allocates with mimalloc. Every task that
+            // could read it has ended (`set_readers_are_tasks`), and its session hasn't (`forget_blocks_of`).
             unsafe { bun_alloc::mimalloc::mi_free(block.as_ptr().cast()) };
         }
         for (_, module) in ripe {

@@ -2,48 +2,45 @@
 //! (including the AnyResponse dispatch arms) see the same surface regardless
 //! of transport.
 
-use core::ffi::{c_char, c_int, c_uint, c_void};
-use core::ptr;
+use core::cell::{Cell, OnceCell};
+use core::ffi::{c_int, c_uint, c_void};
+use core::ptr::{self, NonNull};
 use std::rc::Rc;
 
+use bun_core::CStrRef;
 use bun_http_types::Method::Method;
 use bun_http_types::router::Parameters;
 use bun_http1::byte_sets::NOT_QUESTION_MARK;
 use bun_http2::server::is_valid_trailer;
-use bun_opaque::opaque_deref_mut;
 
-use crate::SocketAddress;
 use crate::http1::Out;
 use crate::quic::Header;
-use crate::request::Routed;
-use crate::response::{State, WriteResult};
+use crate::request::{self, Handle, Handler, Routed};
+use crate::response::{
+    CorkCallback, CorkContext, OnDataCallback, State, WriteResult, on_aborted_or_timeout_thunk,
+    on_data_thunk, on_writable_thunk,
+};
+use crate::router::sealed::Sealed;
+use crate::router::{Router, Routes};
 use crate::socket_context::BunSocketContextOptions;
-use crate::thunk;
-use crate::{AnyRequest, AnyResponse};
-use bun_ptr::{AnyRefCounted, RefPtr};
+use crate::thunk::{self, OpaqueHandle as _};
+use crate::{AnyResponse, SocketAddress};
 
 // ──────────────────────────────────────────────────────────────────────────
 // ListenSocket
 // ──────────────────────────────────────────────────────────────────────────
 
-bun_opaque::opaque_ffi! { pub struct ListenSocket; }
+bun_opaque::opaque_handle! {
+    /// Lives as long as its app, even after it is closed.
+    pub struct ListenSocket;
+}
 
 impl ListenSocket {
-    pub fn close(&mut self) {
-        c::uws_h3_listen_socket_close(self)
-    }
-    pub fn get_local_port(&mut self) -> Option<u16> {
+    pub fn get_local_port(&self) -> Option<u16> {
         u16::try_from(c::uws_h3_listen_socket_port(self)).ok()
     }
-    pub fn get_local_address<'a>(&mut self, buf: &'a mut [u8]) -> Option<&'a [u8]> {
-        // SAFETY: self is a live FFI handle; buf ptr/len valid for write
-        let n = unsafe {
-            c::uws_h3_listen_socket_local_address(
-                self,
-                buf.as_mut_ptr(),
-                c_int::try_from(buf.len()).expect("int cast"),
-            )
-        };
+    pub fn get_local_address<'a>(&self, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
+        let n = c::uws_h3_listen_socket_local_address(self, buf);
         if n <= 0 {
             return None;
         }
@@ -77,22 +74,29 @@ impl<'a> Head<'a> {
     pub(crate) fn dispatch<Res>(
         self,
         method: Method,
-        routes: &crate::request::Routes<Res, Request>,
-        response: *mut Res,
+        routes: &request::Routes<Res, Request>,
+        response: &Res,
     ) -> bool {
         let path = &self.target[..NOT_QUESTION_MARK.prefix_len(self.target)];
         routes.dispatch(path, response, &mut Routed::new(method, self), || {})
     }
 }
 
-bun_opaque::opaque_ffi! { pub struct Request; }
+bun_opaque::opaque_handle! { pub struct Request; }
+
+impl Handle<Head<'_>> for Request {
+    fn of<'r>(request: &'r Routed<'_, Head<'_>>) -> &'r Self {
+        // SAFETY: it has no bytes, and `request` is aligned for it.
+        unsafe { &*ptr::from_ref(request).cast() }
+    }
+}
 
 impl Request {
     fn routed(&self) -> &Routed<'_, Head<'_>> {
-        // SAFETY: `Head::dispatch` lent it to the handler that has `self` on its stack.
+        // SAFETY: from `of`.
         unsafe { &*self.as_mut_ptr().cast() }
     }
-    pub fn set_yield(&mut self, y: bool) {
+    pub fn set_yield(&self, y: bool) {
         self.routed().has_yielded.set(y)
     }
     pub fn url(&self) -> &[u8] {
@@ -139,12 +143,12 @@ extern "C" fn Bun__MuxRequest__nextField(
     true
 }
 
-type Routes = crate::request::Routes<Response, Request>;
+type RouteTable = request::Routes<Response, Request>;
 
 /// SAFETY: there are `len` of the `fields`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn uws_h3_dispatch(
-    routes: &Routes,
+    routes: &RouteTable,
     response: &mut Response,
     fields: *const Header,
     len: c_uint,
@@ -311,16 +315,7 @@ impl Response {
     where
         H: Fn(*mut UD, u64, AnyResponse) -> bool + Copy + 'static,
     {
-        extern "C" fn cb<UD, H>(r: &mut Response, off: u64, p: *mut c_void) -> bool
-        where
-            H: Fn(*mut UD, u64, AnyResponse) -> bool + Copy + 'static,
-        {
-            if p.is_null() {
-                return true;
-            }
-            thunk::zst::<H>()(p.cast::<UD>(), off, AnyResponse::H3(r))
-        }
-        c::uws_h3_res_on_writable(self, Some(cb::<UD, H>), ud.cast())
+        c::uws_h3_res_on_writable(self, Some(on_writable_thunk::<_, Self, UD, H>), ud.cast())
     }
     pub(crate) fn clear_on_writable(&mut self) {
         c::uws_h3_res_clear_on_writable(self)
@@ -329,16 +324,11 @@ impl Response {
     where
         H: Fn(*mut UD, AnyResponse) + Copy + 'static,
     {
-        extern "C" fn cb<UD, H>(r: &mut Response, p: *mut c_void)
-        where
-            H: Fn(*mut UD, AnyResponse) + Copy + 'static,
-        {
-            if p.is_null() {
-                return;
-            }
-            thunk::zst::<H>()(p.cast::<UD>(), AnyResponse::H3(r))
-        }
-        c::uws_h3_res_on_aborted(self, Some(cb::<UD, H>), ud.cast())
+        c::uws_h3_res_on_aborted(
+            self,
+            Some(on_aborted_or_timeout_thunk::<_, Self, UD, H>),
+            ud.cast(),
+        )
     }
     pub(crate) fn clear_aborted(&mut self) {
         c::uws_h3_res_on_aborted(self, None, ptr::null_mut())
@@ -347,16 +337,11 @@ impl Response {
     where
         H: Fn(*mut UD, AnyResponse) + Copy + 'static,
     {
-        extern "C" fn cb<UD, H>(r: &mut Response, p: *mut c_void)
-        where
-            H: Fn(*mut UD, AnyResponse) + Copy + 'static,
-        {
-            if p.is_null() {
-                return;
-            }
-            thunk::zst::<H>()(p.cast::<UD>(), AnyResponse::H3(r))
-        }
-        c::uws_h3_res_on_timeout(self, Some(cb::<UD, H>), ud.cast())
+        c::uws_h3_res_on_timeout(
+            self,
+            Some(on_aborted_or_timeout_thunk::<_, Self, UD, H>),
+            ud.cast(),
+        )
     }
     pub(crate) fn clear_timeout(&mut self) {
         c::uws_h3_res_on_timeout(self, None, ptr::null_mut())
@@ -365,25 +350,7 @@ impl Response {
     where
         H: Fn(*mut UD, AnyResponse, &[u8], bool) + Copy + 'static,
     {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD, H>(
-            r: &mut Response,
-            chunk_ptr: *const u8,
-            len: usize,
-            last: bool,
-            p: *mut c_void,
-        ) where
-            H: Fn(*mut UD, AnyResponse, &[u8], bool) + Copy + 'static,
-        {
-            if p.is_null() {
-                return;
-            }
-            // SAFETY: uWS callback contract — `chunk_ptr[..len]` is valid for the call.
-            let chunk = unsafe { thunk::c_slice(chunk_ptr, len) };
-            thunk::zst::<H>()(p.cast::<UD>(), AnyResponse::H3(r), chunk, last);
-        }
-        c::uws_h3_res_on_data(self, Some(cb::<UD, H>), ud.cast())
+        c::uws_h3_res_on_data(self, Some(on_data_thunk::<_, Self, UD, H>()), ud.cast())
     }
     pub(crate) fn clear_on_data(&mut self) {
         c::uws_h3_res_on_data(self, None, ptr::null_mut())
@@ -394,19 +361,10 @@ impl Response {
         handler();
     }
     pub(crate) fn run_corked_with_type<UD>(&mut self, handler: fn(&UD), ud: &UD) {
-        // cork is synchronous, so we stack-allocate the (handler, ud) pair and
-        // recover it inside the trampoline — same shape as H1's
-        // `Response::run_corked_with_type` so `AnyResponse` can dispatch uniformly.
-        type Ctx<'a, UD> = (fn(&UD), &'a UD);
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD>(p: *mut c_void) {
-            // SAFETY: p points at a stack Ctx<UD> valid for this synchronous call.
-            let ctx = unsafe { &*p.cast::<Ctx<'_, UD>>() };
-            (ctx.0)(ctx.1);
-        }
-        let mut ctx: Ctx<'_, UD> = (handler, ud);
-        c::uws_h3_res_cork(self, (&raw mut ctx).cast(), cb::<UD>)
+        CorkContext::with(
+            move || handler(ud),
+            |ctx, callback| c::uws_h3_res_cork(self, ctx, callback),
+        )
     }
 }
 
@@ -414,7 +372,7 @@ impl Response {
 // App
 // ──────────────────────────────────────────────────────────────────────────
 
-bun_opaque::opaque_ffi! { pub struct App; }
+bun_opaque::opaque_handle! { pub struct App; }
 
 #[derive(Debug, strum::IntoStaticStr)]
 pub enum AddServerNameError {
@@ -422,199 +380,156 @@ pub enum AddServerNameError {
 }
 bun_core::impl_tag_error!(AddServerNameError);
 
-/// Never made when `!SSL`, so that a server without TLS links none of this.
-pub struct OwnedApp<const SSL: bool> {
-    app: ptr::NonNull<App>,
-    _routes: Rc<Routes>,
+use c::uws_h3_app_destroy;
+bun_opaque::owned_handle! { OwnedHandle(App) => uws_h3_app_destroy; }
+
+pub struct OwnedApp {
+    app: OwnedHandle,
+    _routes: Rc<RouteTable>,
 }
 
-impl<const SSL: bool> OwnedApp<SSL> {
+impl OwnedApp {
     pub fn new(
         opts: &BunSocketContextOptions,
         idle_timeout_s: u32,
         max_request_body_size: u64,
     ) -> Option<Self> {
-        if !SSL {
-            return None;
-        }
-        let routes = Rc::<Routes>::default();
+        let routes = Rc::<RouteTable>::default();
         // SAFETY: `routes` is dropped after the app is destroyed.
-        let p = unsafe {
+        let app = unsafe {
             let routes = Rc::as_ptr(&routes).cast();
             c::uws_h3_create_app(*opts, idle_timeout_s, max_request_body_size, routes)
         };
         Some(Self {
-            app: ptr::NonNull::new(p)?,
+            app: app?,
             _routes: routes,
         })
     }
+}
 
-    pub fn as_ptr(&self) -> *mut App {
-        self.app.as_ptr()
+impl core::ops::Deref for OwnedApp {
+    type Target = App;
+
+    fn deref(&self) -> &App {
+        &self.app
     }
 }
 
-impl<const SSL: bool> Drop for OwnedApp<SSL> {
-    fn drop(&mut self) {
-        if SSL {
-            // SAFETY: created in `new`, destroyed once.
-            unsafe { c::uws_h3_app_destroy(self.as_ptr()) }
+/// An HTTP/3 app, initialized by `set_app`, and its listen socket.
+#[derive(Default)]
+pub struct Endpoint {
+    app: OnceCell<OwnedApp>,
+    listener: Listener,
+    /// A graceful stop moves `listener` here, so that a later abrupt stop can close it.
+    draining_listener: Listener,
+}
+
+#[derive(Default)]
+struct Listener(Cell<Option<NonNull<ListenSocket>>>);
+
+impl Listener {
+    fn get(&self) -> Option<&ListenSocket> {
+        // SAFETY: the socket lives as long as its app, which is a field of the same `Endpoint` as `self`.
+        self.0.get().map(|socket| unsafe { socket.as_ref() })
+    }
+
+    fn take(&self) -> Option<&ListenSocket> {
+        self.get().inspect(|_| self.0.set(None))
+    }
+}
+
+impl Endpoint {
+    pub fn set_app(&self, app: OwnedApp) {
+        self.app.get_or_init(|| app);
+    }
+
+    pub fn app(&self) -> Option<&App> {
+        self.app.get().map(|app| &**app)
+    }
+
+    pub fn listener(&self) -> Option<&ListenSocket> {
+        self.listener.get()
+    }
+
+    pub fn listen(
+        &self,
+        host: Option<CStrRef<'_>>,
+        port: u16,
+        options: i32,
+    ) -> Option<&ListenSocket> {
+        let socket = c::uws_h3_app_listen_with_config(self.app()?, host, port, options)?;
+        self.listener.0.set(Some(socket.into()));
+        Some(socket)
+    }
+
+    pub fn stop(&self, abrupt: bool) {
+        let listener = self.listener.take();
+        if !abrupt {
+            if let (Some(listener), Some(app)) = (listener, self.app()) {
+                c::uws_h3_app_close(app);
+                self.draining_listener.0.set(Some(listener.into()));
+            }
+        } else if let Some(listener) = listener.or_else(|| self.draining_listener.take()) {
+            c::uws_h3_listen_socket_close(listener);
         }
     }
 }
 
 impl App {
     pub fn add_server_name_with_options(
-        &mut self,
+        &self,
         hostname: &bun_core::ZStr,
         opts: &BunSocketContextOptions,
     ) -> Result<(), AddServerNameError> {
-        // SAFETY: self is a live FFI handle; hostname is NUL-terminated; opts passed by value
-        if !unsafe { c::uws_h3_app_add_server_name(self, hostname.as_ptr().cast(), *opts) } {
+        if !c::uws_h3_app_add_server_name(self, hostname.into(), *opts) {
             return Err(AddServerNameError::FailedToAddServerName);
         }
         Ok(())
     }
-    pub fn close(&mut self) {
-        c::uws_h3_app_close(self)
-    }
     /// Returns true if the app has no open UDP socket and no QUIC connection left.
-    pub fn is_released(&mut self) -> bool {
+    pub fn is_released(&self) -> bool {
         c::uws_h3_app_is_released(self)
     }
-    /// `cb(user)` runs when [`Self::is_released`] becomes true. It must not enter the QUIC engine or destroy the app.
-    pub fn on_released(&mut self, cb: unsafe extern "C" fn(user: *mut c_void), user: *mut c_void) {
-        // SAFETY: live handle; cb/user are stored and invoked on this thread.
-        unsafe { c::uws_h3_app_on_released(self, cb, user) }
+    /// `handler` runs when [`Self::is_released`] becomes true.
+    /// SAFETY: `data` outlives the app, and `handler` neither enters the QUIC engine nor drops the app.
+    pub unsafe fn on_released<U, H>(&self, data: &U, _handler: H)
+    where
+        H: Fn(&U) + Copy + 'static,
+    {
+        extern "C" fn cb<U, H>(data: *mut c_void)
+        where
+            H: Fn(&U) + Copy + 'static,
+        {
+            // SAFETY: `data` is live by the contract of `on_released`.
+            thunk::zst::<H>()(unsafe { &*data.cast() })
+        }
+        let data = ptr::from_ref(data).cast_mut().cast();
+        // SAFETY: guaranteed by the caller.
+        unsafe { c::uws_h3_app_on_released(self, cb::<U, H>, data) }
     }
-    fn routes(&mut self) -> &Routes {
+    fn routes(&self) -> &RouteTable {
         // SAFETY: `OwnedApp` owns both.
         unsafe { &*c::uws_h3_app_routes(self).cast() }
     }
-    pub fn clear_routes(&mut self) {
+    pub fn clear_routes(&self) {
         self.routes().clear()
-    }
-
-    fn route<UD, H>(&mut self, method: Option<Method>, pattern: &[u8], ud: *mut UD, _handler: H)
-    where
-        H: Fn(&UD, &mut Request, &mut Response) + Copy + 'static,
-    {
-        extern "C" fn cb<UD, H>(res: *mut Response, req: *mut Request, p: *mut c_void)
-        where
-            H: Fn(&UD, &mut Request, &mut Response) + Copy + 'static,
-        {
-            // SAFETY: `p` is the registered `*mut UD` (non-null by route registration).
-            let Some(ud) = (unsafe { p.cast::<UD>().as_ref() }) else {
-                return;
-            };
-            thunk::zst::<H>()(ud, opaque_deref_mut(req), opaque_deref_mut(res));
-        }
-        self.routes().add(method, pattern, cb::<UD, H>, ud.cast());
-    }
-
-    /// `route` for an intrusively-refcounted `U` as the route userdata; see
-    /// [`method_ref`](Self::method_ref).
-    fn route_ref<U: AnyRefCounted + 'static, H>(
-        &mut self,
-        method: Option<Method>,
-        pattern: &[u8],
-        owner: &RefPtr<U>,
-    ) where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        extern "C" fn cb<U: AnyRefCounted + 'static, H>(
-            res: *mut Response,
-            req: *mut Request,
-            p: *mut c_void,
-        ) where
-            H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-        {
-            // SAFETY: `p` is the pointer registered with this thunk; the registrant holds a ref on it while the route is registered.
-            let owner = unsafe { RefPtr::init_ref(p.cast::<U>()) };
-            thunk::zst::<H>()(owner, AnyRequest::H3(req), AnyResponse::H3(res));
-        }
-        (self.routes()).add(method, pattern, cb::<U, H>, owner.as_ptr().cast());
-    }
-
-    pub fn any<UD, H>(&mut self, p: &[u8], ud: *mut UD, h: H)
-    where
-        H: Fn(&UD, &mut Request, &mut Response) + Copy + 'static,
-    {
-        self.route(None, p, ud, h);
-    }
-
-    pub fn method<UD, H>(&mut self, m: Method, p: &[u8], ud: *mut UD, h: H)
-    where
-        H: Fn(&UD, &mut Request, &mut Response) + Copy + 'static,
-    {
-        self.route(Some(m), p, ud, h);
-    }
-
-    /// [`method`](Self::method) with an intrusively-refcounted `U` as the
-    /// route userdata. The registrant keeps a ref on `owner` for as long as the
-    /// route is registered, so the trampoline can hand the handler a ref of its own.
-    pub fn method_ref<U: AnyRefCounted + 'static, H>(
-        &mut self,
-        m: Method,
-        p: &[u8],
-        _h: H,
-        owner: &RefPtr<U>,
-    ) where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        self.route_ref::<U, H>(Some(m), p, owner);
-    }
-
-    /// [`any`](Self::any) counterpart of [`method_ref`](Self::method_ref).
-    pub fn any_ref<U: AnyRefCounted + 'static, H>(&mut self, p: &[u8], _h: H, owner: &RefPtr<U>)
-    where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        self.route_ref::<U, H>(None, p, owner);
-    }
-
-    pub fn listen_with_config<UD, H>(&mut self, ud: *mut UD, _handler: H, config: &ListenConfig)
-    where
-        H: Fn(&UD, Option<&mut ListenSocket>) + Copy + 'static,
-    {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD, H>(ls: *mut ListenSocket, p: *mut c_void)
-        where
-            H: Fn(&UD, Option<&mut ListenSocket>) + Copy + 'static,
-        {
-            // SAFETY: uWS callback contract — `p` is the registered `*mut UD`;
-            // `ls` (when non-null) is a live listen-socket for this call.
-            unsafe {
-                let Some(ud) = p.cast::<UD>().as_ref() else {
-                    return;
-                };
-                thunk::zst::<H>()(ud, ls.as_mut());
-            }
-        }
-        // SAFETY: self is a live FFI handle; config fields valid; trampoline is `extern "C"`
-        unsafe {
-            c::uws_h3_app_listen_with_config(
-                self,
-                config.host,
-                config.port,
-                config.options,
-                Some(cb::<UD, H>),
-                ud.cast(),
-            )
-        }
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// ListenConfig
-// ──────────────────────────────────────────────────────────────────────────
+impl Sealed for Router<'_, App> {}
+impl<'r> Routes<'r> for Router<'r, App> {
+    type Request = Request;
+    type Response<'a> = &'a mut Response;
 
-#[repr(C)]
-pub struct ListenConfig {
-    pub port: u16,
-    pub host: *const c_char,
-    pub options: i32,
+    fn route_raw<U, H>(self, method: Option<Method>, pattern: &[u8], data: *mut U, _handler: H)
+    where
+        H: Fn(*mut U, &Request, &mut Response) + Copy + 'static,
+    {
+        let handler: Handler<Response, Request> = |res, req, data| {
+            thunk::zst::<H>()(data.cast(), req, Response::as_handle(res.as_mut_ptr()))
+        };
+        self.0.routes().add(method, pattern, handler, data.cast())
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -624,31 +539,28 @@ pub struct ListenConfig {
 mod c {
     use super::*;
 
-    pub(super) type ListenHandler = Option<unsafe extern "C" fn(*mut ListenSocket, *mut c_void)>;
-
-    // Opaque handles in this module are `#[repr(C)]` with `UnsafeCell<[u8; 0]>`,
+    // Opaque handles in this module are `#[repr(C)]` with a zero-sized `UnsafeCell`,
     // so `&T`/`&mut T` are ABI-identical to a non-null pointer. Shims whose
     // only pointer arg is the opaque handle (plus value types) are `safe fn`.
-    // Shims with (ptr,len), nullable raw, *mut c_void ctx stay unsafe.
     unsafe extern "C" {
         pub(super) fn uws_h3_create_app(
             opts: BunSocketContextOptions,
             idle_timeout_s: u32,
             max_request_body_size: u64,
             routes: *const c_void,
-        ) -> *mut App;
+        ) -> Option<OwnedHandle>;
         pub(super) fn uws_h3_app_destroy(app: *mut App);
-        pub(super) safe fn uws_h3_app_close(app: &mut App);
-        pub(super) safe fn uws_h3_app_is_released(app: &mut App) -> bool;
+        pub(super) safe fn uws_h3_app_close(app: &App);
+        pub(super) safe fn uws_h3_app_is_released(app: &App) -> bool;
         pub(super) fn uws_h3_app_on_released(
-            app: *mut App,
-            cb: unsafe extern "C" fn(user: *mut c_void),
+            app: &App,
+            cb: extern "C" fn(user: *mut c_void),
             user: *mut c_void,
         );
-        pub(super) safe fn uws_h3_app_routes(app: &mut App) -> *const c_void;
-        pub(super) fn uws_h3_app_add_server_name(
-            app: *mut App,
-            hostname: *const c_char,
+        pub(super) safe fn uws_h3_app_routes(app: &App) -> *const c_void;
+        pub(super) safe fn uws_h3_app_add_server_name(
+            app: &App,
+            hostname: CStrRef<'_>,
             opts: BunSocketContextOptions,
         ) -> bool;
         pub(super) safe fn uws_h3_res_begin_request_body(
@@ -656,21 +568,18 @@ mod c {
             content_length: u64,
             expects_continue: bool,
         );
-        pub(super) fn uws_h3_app_listen_with_config(
-            app: *mut App,
-            host: *const c_char,
+        pub(super) safe fn uws_h3_app_listen_with_config<'a>(
+            app: &'a App,
+            host: Option<CStrRef<'_>>,
             port: u16,
             options: i32,
-            h: ListenHandler,
-            ud: *mut c_void,
-        );
-        pub(super) safe fn uws_h3_listen_socket_port(ls: &mut ListenSocket) -> i32;
-        pub(super) fn uws_h3_listen_socket_local_address(
-            ls: *mut ListenSocket,
-            buf: *mut u8,
-            len: c_int,
+        ) -> Option<&'a ListenSocket>;
+        pub(super) safe fn uws_h3_listen_socket_port(ls: &ListenSocket) -> i32;
+        pub(super) safe fn uws_h3_listen_socket_local_address(
+            ls: &ListenSocket,
+            buf: &mut [u8; 16],
         ) -> c_int;
-        pub(super) safe fn uws_h3_listen_socket_close(ls: &mut ListenSocket);
+        pub(super) safe fn uws_h3_listen_socket_close(ls: &ListenSocket);
 
         pub(super) safe fn uws_h3_res_state(res: &mut Response) -> State;
         pub(super) fn uws_h3_res_end(res: *mut Response, p: *const u8, n: usize, close: bool);
@@ -729,16 +638,13 @@ mod c {
         );
         pub(super) safe fn uws_h3_res_on_data(
             res: &mut Response,
-            cb: Option<unsafe extern "C" fn(&mut Response, *const u8, usize, bool, *mut c_void)>,
+            cb: Option<OnDataCallback<Response>>,
             ud: *mut c_void,
         );
-        // safe: cork is synchronous — `ud` is passed straight back to `cb`
-        // without being dereferenced by the C++ shim itself, so the call has
-        // no preconditions beyond the live opaque handle.
-        pub(super) safe fn uws_h3_res_cork(
+        pub(super) safe fn uws_h3_res_cork<'f>(
             res: &mut Response,
-            ud: *mut c_void,
-            cb: unsafe extern "C" fn(*mut c_void),
+            ctx: CorkContext<'f>,
+            callback: CorkCallback<'f>,
         );
         // Out-params are `&mut` (non-null, valid for write); the C shim only
         // stores into them and returns a length — no read-through precondition.

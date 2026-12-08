@@ -16,7 +16,7 @@ use bun_http1::request::{Request, RequestError, RequestParser};
 use crate::app::{ConnectionChange, Context};
 use crate::async_socket::{AsyncSocket, SocketData};
 use crate::idle_timeout::IdleTimeout;
-use crate::request::{self, Routed};
+use crate::request::{self, Handle as _, Routed};
 use crate::response::State;
 use crate::web_socket::UpgradeRoute;
 use crate::{SocketKind, us_socket_t, uws_res};
@@ -453,6 +453,11 @@ pub(crate) struct Routes {
 }
 
 impl Routes {
+    #[inline(never)]
+    pub(crate) fn add_upgrade(&self, pattern: &[u8], route: UpgradeRoute) {
+        (self.upgrades.borrow_mut()).add(Some(Method::GET), pattern, route);
+    }
+
     fn find_upgrade<'a>(
         &self,
         path: &'a [u8],
@@ -487,11 +492,10 @@ impl Routes {
             && let Some(upgrade) = self.find_upgrade(path, &mut request)
         {
             write_continue();
-            let handle = bun_opaque::opaque_deref_mut(ptr::from_mut(&mut request).cast());
-            upgrade.run(response.as_mut_ptr(), handle);
+            upgrade.run(response, crate::Request::of(&request));
             debug_assert!(!request.has_yielded.get());
             return true;
         }
-        (self.requests).dispatch(path, response.as_mut_ptr(), &mut request, write_continue)
+        (self.requests).dispatch(path, response, &mut request, write_continue)
     }
 }

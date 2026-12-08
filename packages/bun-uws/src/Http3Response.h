@@ -12,7 +12,7 @@
 namespace uWS {
 
 struct Http3ContextData {
-    /* Routes in src/uws_sys/h3.rs, which OwnedApp owns. */
+    /* RouteTable in src/uws_sys/h3.rs, which OwnedApp owns. */
     const void *routes;
     uint64_t maxRequestBodySize;
     /* H3App::onReleased */

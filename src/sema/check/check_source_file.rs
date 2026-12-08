@@ -36,8 +36,8 @@ const WORKER_STACK_LEFT_OVER: usize = 4 << 20;
 
 impl<'s> Checker<'_, 's> {
     /// Call this before `begin_stack_budget`. A ring that starts over holds more memory than one that's given up.
-    pub fn set_memory_for_stack_of_rings(&mut self, bytes: usize) {
-        self.memory_for_stack_of_rings = bytes;
+    pub fn set_has_little_memory(&mut self, has_little_memory: bool) {
+        self.has_little_memory = has_little_memory;
     }
 
     /// Call this before the checker is used. See `TASK_STACK`.
@@ -51,20 +51,14 @@ impl<'s> Checker<'_, 's> {
         let has = |limit: &usize| left >= limit + WORKER_STACK_LEFT_OVER;
         let mut limits = [TASK_STACK_OF_LAST_ROUND, TASK_STACK_OF_WORKER].into_iter();
         self.stack_limit = limits.find(has).unwrap_or(TASK_STACK);
-        self.most_stack_of_rings = match self.has_stack_of_last_round() {
-            true => RING_STACK_OF_LAST_ROUND
-                .min(left - WORKER_STACK_LEFT_OVER)
-                .min(self.memory_for_stack_of_rings)
-                .max(self.stack_limit),
+        let has_stack_of_rings = self.has_stack_of_last_round() && has(&RING_STACK_OF_LAST_ROUND);
+        self.most_stack_of_rings = match has_stack_of_rings {
+            true => RING_STACK_OF_LAST_ROUND,
             false => self.stack_limit,
         };
         self.begin_stack_of_file();
         self.has_stack_for_questions =
             self.stack_limit != TASK_STACK && has(&(2 * self.most_stack_of_rings));
-    }
-
-    pub(super) fn has_little_memory_for_rings(&self) -> bool {
-        self.memory_for_stack_of_rings <= TASK_STACK_OF_LAST_ROUND
     }
 
     pub(super) fn has_stack_of_last_round(&self) -> bool {

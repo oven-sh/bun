@@ -457,27 +457,45 @@ pub const WORKER_STACK_SIZE: u32 = 8 * bun_threading::thread_pool::DEFAULT_THREA
 pub const LOWERING_STACK_SIZE: u32 = 2 * WORKER_STACK_SIZE;
 
 /// For the last round, if a file in it needs more stack than a thread of the pool has. TypeScript's stack grows to 1 GB. A
-/// frame of ours is larger, and there is as much again for a question. The others are for a process that can't reserve that.
-const LAST_ROUND_STACK_SIZES: [usize; 4] = [2048 << 20, 1280 << 20, 768 << 20, 512 << 20];
+/// frame of ours is larger, and there is as much again for a question. The second is for a process that can't reserve that.
+const LAST_ROUND_STACK_SIZES: [usize; 2] = [2048 << 20, 512 << 20];
+
+/// For each of the last rounds that run now. A ring may use half of this. A process with less memory gets the second size, so
+/// that it says that it ran out of stack and isn't killed.
+const MEMORY_FOR_FIRST_STACK_SIZE: usize = 2 << 30;
 
 static LAST_ROUNDS_NOW: AtomicUsize = AtomicUsize::new(0);
 
-/// How much stack a ring may use in each of the last rounds that run now. The other half of the memory is for what the
-/// checker allocates.
-fn memory_for_stack_of_rings(memory: usize) -> usize {
-    memory / LAST_ROUNDS_NOW.load(Ordering::Relaxed).max(1) / 2
+/// A ring uses half of the stack at most. Where address space is limited, the rest of the stack counts too.
+fn memory_for_last_rounds() -> usize {
+    use bun_sys::memory_limit::{of_address_space, of_machine_or_container};
+    of_machine_or_container().min(of_address_space() / 2)
 }
 
-/// True if a thread can have that much stack. Where address space is limited, the whole stack counts, and there has to be as
-/// much again for what the checker allocates.
-fn leaves_room_for_heap(stack_size: usize) -> bool {
-    if bun_sys::memory_limit::of_address_space() == usize::MAX {
-        return true;
+/// True if even the only last round has the second size.
+fn has_little_memory() -> bool {
+    memory_for_last_rounds() < MEMORY_FOR_FIRST_STACK_SIZE
+}
+
+fn last_round_stack_sizes(memory: usize, last_rounds: usize) -> &'static [usize] {
+    match memory / last_rounds < MEMORY_FOR_FIRST_STACK_SIZE {
+        true => &LAST_ROUND_STACK_SIZES[1..],
+        false => &LAST_ROUND_STACK_SIZES,
     }
-    let mut stack_and_heap = Vec::<u8>::new();
-    let is_reserved = stack_and_heap.try_reserve_exact(2 * stack_size).is_ok();
-    std::hint::black_box(&stack_and_heap);
-    is_reserved
+}
+
+#[test]
+fn a_last_round_has_the_smaller_stack_if_there_is_little_memory() {
+    assert_eq!(last_round_stack_sizes(1 << 30, 1), [512 << 20]);
+    assert_eq!(last_round_stack_sizes((2 << 30) - 1, 1), [512 << 20]);
+    assert_eq!(last_round_stack_sizes(2 << 30, 1), LAST_ROUND_STACK_SIZES);
+    assert_eq!(last_round_stack_sizes(2 << 30, 2), [512 << 20]);
+    assert_eq!(last_round_stack_sizes(8 << 30, 4), LAST_ROUND_STACK_SIZES);
+    assert_eq!(last_round_stack_sizes(8 << 30, 5), [512 << 20]);
+    assert_eq!(
+        last_round_stack_sizes(usize::MAX, 64),
+        LAST_ROUND_STACK_SIZES
+    );
 }
 
 static INLINE_REGION_THREADS: Guarded<Vec<ThreadId>> = Guarded::new(Vec::new());
@@ -514,17 +532,17 @@ fn runs_regions_inline() -> bool {
         .contains(&std::thread::current().id())
 }
 
-/// Counts a last round among the ones that run now. Nothing waits for the others: what waits may be what they wait for.
-struct LastRound;
+/// The place of a last round among the ones that run now, from 1. Nothing waits for a place: what waits may be what the others
+/// wait for.
+struct PlaceOfThread(usize);
 
-impl LastRound {
-    fn begin() -> Self {
-        LAST_ROUNDS_NOW.fetch_add(1, Ordering::Relaxed);
-        Self
+impl PlaceOfThread {
+    fn take() -> Self {
+        Self(LAST_ROUNDS_NOW.fetch_add(1, Ordering::Relaxed) + 1)
     }
 }
 
-impl Drop for LastRound {
+impl Drop for PlaceOfThread {
     fn drop(&mut self) {
         LAST_ROUNDS_NOW.fetch_sub(1, Ordering::Relaxed);
     }
@@ -532,10 +550,9 @@ impl Drop for LastRound {
 
 /// Runs `work` on a thread with one of the `LAST_ROUND_STACK_SIZES`, or on a thread of the pool if there can be no such thread.
 fn run_with_stack_of_last_round(host: &dyn Host, work: &(dyn Fn() + Sync)) {
-    let _last_round = LastRound::begin();
-    let (least, larger) = LAST_ROUND_STACK_SIZES.split_last().unwrap();
-    let larger = larger.iter().filter(|&&size| leaves_room_for_heap(size));
-    let started = larger.chain([least]).any(|&size| {
+    let place = PlaceOfThread::take();
+    let sizes = last_round_stack_sizes(memory_for_last_rounds(), place.0);
+    let started = sizes.iter().any(|&size| {
         std::thread::scope(|scope| {
             let thread = std::thread::Builder::new().stack_size(size);
             let started = thread.spawn_scoped(scope, || {
@@ -5600,13 +5617,13 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         true => Requested::Types,
         false => Requested::All,
     };
-    let memory = bun_sys::memory_limit::of_machine_or_container();
+    let has_little_memory = has_little_memory();
     let new_checker = |expected: Requested, spare| {
         let mut checker = boxed_checker(spare);
         checker.set_requested(expected);
         checker.set_left_out_bodies(file_work.and_then(|work| work.left_out_bodies));
         checker.set_files_left_to_loader(files_left_to_loader);
-        checker.set_memory_for_stack_of_rings(memory_for_stack_of_rings(memory));
+        checker.set_has_little_memory(has_little_memory);
         checker.begin_stack_budget();
         checker
     };

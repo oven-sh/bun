@@ -16,7 +16,9 @@ async function check(main: string, threads: number) {
   return { errors: errors.sort(), exitCode };
 }
 
-const inject = "declare function inject<T>(type: new () => T): T;\n";
+const declarations = `declare function inject<T>(type: new () => T): T;
+declare function signal<T>(value: T): () => T;
+`;
 
 // Comparing two types `Billing<T>` reads the members of both classes, among them the one that's being resolved.
 test.each([
@@ -66,6 +68,23 @@ class Billing<T> {
     [],
   ],
   [
+    "a field that is made from an instance type",
+    `function start() {
+  inject(Orders);
+}
+class Billing<T> {
+  item!: T;
+  orders!: Orders<T>;
+  total = 1;
+}
+class Orders<T> {
+  item!: T;
+  total = signal((null! as InstanceType<typeof Billing>).total);
+}
+`,
+    [],
+  ],
+  [
     "fields that are made from each other",
     `class Orders<T> {
   item!: T;
@@ -77,10 +96,10 @@ class Billing<T> {
   total = inject(Orders).total;
 }
 `,
-    ["4 TS7022: 'total'", "9 TS7022: 'total'"],
+    ["10 TS7022: 'total'", "5 TS7022: 'total'"],
   ],
 ])("%s", async (_, main, errors) => {
   for (const threads of [1, 8]) {
-    expect(await check(inject + main, threads)).toEqual({ errors, exitCode: errors.length ? 1 : 0 });
+    expect(await check(declarations + main, threads)).toEqual({ errors, exitCode: errors.length ? 1 : 0 });
   }
 });

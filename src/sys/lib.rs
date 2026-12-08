@@ -1786,6 +1786,7 @@ mod posix_impl {
         openat(Fd::cwd(), path, flags, mode)
     }
     /// Always `O_CLOEXEC`. A child gets a descriptor only through the spawn path.
+    #[inline]
     pub fn openat(dir: impl AsFd, path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
         let dir = dir.as_fd();
         if let Some(pinned) = super::permission::pin_at(dir, path.as_bytes()) {

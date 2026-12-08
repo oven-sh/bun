@@ -170,6 +170,7 @@ impl TimeoutObject {
     }
 
     /// `cancel` on behalf of script.
+    #[inline(always)]
     pub(super) fn clear(&self, vm: &VirtualMachine) {
         let live = match self.phase.get() {
             Phase::Live(armed) => Some(armed.this()),

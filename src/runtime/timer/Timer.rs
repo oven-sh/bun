@@ -202,6 +202,7 @@ impl All {
         Ok(immediate)
     }
 
+    #[inline(always)]
     pub(crate) fn set_timeout(
         cx: &bun_jsc::JsThread<'_>,
         callback: JSValue,
@@ -239,6 +240,7 @@ impl All {
         Ok(timeout.to_js())
     }
 
+    #[inline(always)]
     pub(crate) fn set_interval(
         cx: &bun_jsc::JsThread<'_>,
         callback: JSValue,

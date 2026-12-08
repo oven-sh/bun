@@ -713,7 +713,8 @@ describe("bundler", async () => {
     expect((await build.stderr.text()).slice(0, warning.length || undefined)).toBe(warning);
     expect(await build.exited).toBe(0);
     await using run = Bun.spawn({ cmd: [join(String(dir), isWindows ? "out.exe" : "out")], ...options });
-    expect(await run.stdout.text()).toBe(embedded);
+    const [stdout, stderr, exitCode] = await Promise.all([run.stdout.text(), run.stderr.text(), run.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: embedded, stderr: "", exitCode: 0 });
   });
   itBundled("browser/loader-proto-service", {
     target: "browser",

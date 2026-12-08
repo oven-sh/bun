@@ -53,7 +53,7 @@ Bun compiles the schema to a TypeScript module with an encoder and a decoder for
 
 ## Server
 
-`routes(server, options)` returns an object for [`routes`](/runtime/http/routing). The server needs [`http2: true`](/runtime/http/server). Spread the object to serve several services, or other routes, on one port.
+`routes(server, options)` returns an object for [`routes`](/runtime/http/routing). The server needs [`http2: true`](/runtime/http/server). The development server for HTML imports ignores that option with a warning, and gRPC calls to it fail; `development: { hmr: false }` turns it off. Spread the object to serve several services, or other routes, on one port.
 
 ```ts
 Bun.serve({

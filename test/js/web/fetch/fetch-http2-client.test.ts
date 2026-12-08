@@ -2773,6 +2773,7 @@ describe.concurrent("fetch() over HTTP/2 (BUN_FEATURE_FLAG_EXPERIMENTAL_HTTP2_CL
         socket.shutdown(true);
         socket.write(Buffer.from("${frame(4, 0, 0).toString("hex")}", "hex"));
         const before = process.cpuUsage(), start = performance.now();
+        // A thread that spins on send() raises no event: only the CPU time it takes shows it.
         await Bun.sleep(500);
         const { user, system } = process.cpuUsage(before);
         console.log((user + system) / 1000 < (performance.now() - start) / 2 ? "idle" : "busy");

@@ -51840,6 +51840,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/conditional-types-evaluated-again-in-a-cycle.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/conditions-on-results-of-calls-in-cycles.test.ts": {
     "default": 1500,
     "asan": 6000

@@ -881,6 +881,14 @@ impl<'p, 's> Checker<'p, 's> {
             self.type_and_write_type_of_prop(prop);
         }
         flags |= self.non_uniform_and_literal(&prop_set);
+        let optionality = PropFlags::OPTIONAL | PropFlags::WITHOUT_OPTIONALITY;
+        if flags.contains(PropFlags::OPTIONAL)
+            && prop_set
+                .iter()
+                .all(|prop| prop.flags & optionality != PropFlags::OPTIONAL)
+        {
+            flags |= PropFlags::WITHOUT_OPTIONALITY;
+        }
         // `links.nameType`
         if self.is_numeric_name(name)
             && self

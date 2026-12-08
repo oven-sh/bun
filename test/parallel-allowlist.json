@@ -1905,6 +1905,9 @@
     "aot/typescript-that-tsc-rejects.test.ts",
     "aot/values-held-across-many-calls.test.ts",
     "aot/cli/frames-of-built-in-modules.test.ts",
+    "aot/cli/private-names-in-minified-executables.test.ts",
+    "aot/keys-that-are-symbols-of-declaration-files.test.ts",
+    "aot/methods-of-objects-that-never-arrive-with-proof-checks.test.ts",
     "aot/test-runs-without-function-source.test.ts",
     "aot/options-of-the-run-that-need-nothing.test.ts",
     "aot/a-constructor-inside-what-an-entry-exports-keeps-its-features.test.ts",
@@ -1968,6 +1971,11 @@
     "aot/an-import-by-name-waits-for-a-pending-factory.test.ts",
     "aot/the-actual-file-after-a-mock-over-a-hooks-mock.test.ts",
     "aot/the-end-of-a-mock-over-a-preloads-mock.test.ts",
-    "aot/what-another-file-lays-on-a-module-object-is-what-require-answers.test.ts"
+    "aot/what-another-file-lays-on-a-module-object-is-what-require-answers.test.ts",
+    "aot/long-rings-and-deep-chains-of-functions-build-in-seconds.test.ts",
+    "aot/a-long-chain-of-generic-functions-builds-in-seconds.test.ts",
+    "aot/query-beside-data-in-test-run.test.ts",
+    "aot/code-import-with-type-by-computed-name.test.ts",
+    "aot/a-project-lists-a-file-that-imports-with-attributes.test.ts"
   ]
 }

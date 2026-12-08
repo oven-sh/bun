@@ -268,7 +268,19 @@ impl<'p, 's> Checker<'p, 's> {
         mapper: MapperId,
     ) -> bool {
         let constraint = self.mapped_keys(ty);
-        if self.is_generic_index_type(constraint) {
+        let is_generic = if self.types().member_flags(constraint) & tf::OBJECT == 0 {
+            self.is_generic_index_type(constraint)
+        } else if self.mapped_types_with_object_keys.contains(&ty) {
+            // The keys of `ty` are `ty` itself, as in `type A = [...[{ [P in A[0]]: 1 }]]`.
+            // `isGenericMappedType` has no guard.
+            false
+        } else {
+            self.mapped_types_with_object_keys.push(ty);
+            let is_generic = self.is_generic_index_type(constraint);
+            self.mapped_types_with_object_keys.pop();
+            is_generic
+        };
+        if is_generic {
             return true;
         }
         // It's also generic if its `as` clause mentions something generic other than the key, so
@@ -622,6 +634,13 @@ impl<'p, 's> Checker<'p, 's> {
                 )) => {
                     let key = self.key_of_assignment_declaration(file, e);
                     (file, (key, Default::default()))
+                }
+                // `export = x` is keyed by "x".
+                Some((file, Decl::ExportExpr(statement)))
+                    if let StmtKind::ExportAssign(e) = self.hir(file)[statement].kind
+                        && let ExprKind::Ident(name) = self.hir(file)[e].kind =>
+                {
+                    return Some(self.string_literal(name, false));
                 }
                 // An alias: `export { x as "0" }`.
                 None if !text.starts_with(crate::atom::SYMBOL_NAME_PREFIX) => {
@@ -1385,7 +1404,9 @@ impl<'p, 's> Checker<'p, 's> {
                     && !access_flags.contains(AccessFlags::SUPPRESS_NO_IMPLICIT_ANY_ERROR)
                 {
                     let printed = self.apparent_type_of_intersection(object);
+                    let from = self.reported.len();
                     self.report_implicit_any_element((file, e), printed, (index, full_index), name);
+                    self.keep_reported_about_early_members(object, from);
                 }
                 return None;
             }
@@ -2607,9 +2628,7 @@ impl<'p, 's> Checker<'p, 's> {
             match mapped.optional {
                 // `getTemplateTypeFromMappedType` adds the optionality to the declared template type.
                 MappedModifier::Add => c.optional_property(ty),
-                MappedModifier::Remove if is_optional => {
-                    c.filter(ty, |_, m| !m.is_undefined() && m != TypeId::VOID)
-                }
+                MappedModifier::Remove if is_optional => c.type_with_ne_undefined(ty),
                 _ => ty,
             }
         };
@@ -3178,8 +3197,13 @@ impl<'p, 's> Checker<'p, 's> {
                 (self.p.mapped_prop_types).insert(&self.task, (of, prop.name), ty, stored)
             }
             Err(open) => {
-                self.cache_provisionally(q, u64::from(ty.0), open);
-                ty
+                // `if links.resolvedType == nil`: the type that an inner evaluation above a `resolution_start` barrier has
+                // assigned stays.
+                let assigned = (self.p.mapped_prop_types).get(&self.task, &(of, prop.name));
+                assigned.unwrap_or_else(|| {
+                    self.cache_provisionally(q, u64::from(ty.0), open);
+                    ty
+                })
             }
         }
     }

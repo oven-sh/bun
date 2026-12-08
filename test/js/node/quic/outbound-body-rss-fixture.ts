@@ -13,7 +13,9 @@ const cert = readFileSync(join(keysDir, "agent1-cert.pem"));
 
 // On Linux ru_maxrss survives exec. It starts at the peak of the process that
 // spawned this one and hides what this process adds below that. VmHWM starts
-// with this process.
+// with this process. gVisor has it since google/gvisor 7a15e40b2be3 (2026-11).
+// Without it the peak is ru_maxrss, so the test spawns this from a small
+// process.
 function peakRSS(): number {
   if (process.platform === "linux") {
     const peak = /^VmHWM:\s+(\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"));

@@ -2,7 +2,16 @@
 // `onwanttrailers`, records `trailers_pending` rather than `fin_pending`)
 // must deliver it with a FIN, never retract it with a RESET_STREAM.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow, isASAN, isDebug, tempDir, withoutAsanQuarantine } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  expectRssDeltaBelow,
+  isASAN,
+  isDebug,
+  runCommandMaxRSS,
+  tempDir,
+  withoutAsanQuarantine,
+} from "harness";
 import { createPrivateKey } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { once } from "node:events";
@@ -2598,13 +2607,12 @@ describe.concurrent("a queued body", () => {
   test.each(["open", "setBody", "writer"])(
     "is held once natively while lsquic drains it (%s)",
     async mode => {
-      await using proc = Bun.spawn({
+      // Where the fixture has to read ru_maxrss, the peak starts at that of the process it is spawned from.
+      // runCommandMaxRSS spawns from a small one.
+      const { stdout, stderr, exitCode } = await runCommandMaxRSS({
         cmd: [bunExe(), "--no-warnings", join(import.meta.dir, "outbound-body-rss-fixture.ts"), mode, String(bodyMiB)],
         env: withoutAsanQuarantine(bunEnv),
-        stdout: "pipe",
-        stderr: "pipe",
       });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
       const { bodyBytes, bytesSent, peakGrowth } = JSON.parse(stdout);
       expect(bytesSent).toBeGreaterThan(0);

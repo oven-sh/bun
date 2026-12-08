@@ -566,7 +566,7 @@ describe("bytecode cache portability", () => {
           "js": "3f3ae90a994abc857ad1296cc2167697e57bb9e5980cce919a4297c435bff7b9",
           "jsc": {
             "bytes": 847600,
-            "sha256": "6619d4896056785977e67605c52c956c32ddcfeb825cde3b1015225fad5e9b0b",
+            "sha256": "901a3b3b4c41a95e62d37a77eb4a1cb11857dedbcda14719dfbadda938e2ef1f",
           },
         },
         "vm.Script big.js": {

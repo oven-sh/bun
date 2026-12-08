@@ -915,11 +915,15 @@ describe("bunshell", () => {
       TestBuilder.command`echo ${"~"}~bak ${""}~bak ${"~"}{~,a}`
         .stdout("~~bak ~bak ~~ ~a\n")
         .runAsTest("literal tilde after an interpolated tilde or an empty value");
-      TestBuilder.command`[[ -d ${"~"}]] && echo yes`
-        .ensureTempDir()
-        .directory("~")
-        .stdout("yes\n")
-        .runAsTest("interpolated tilde directly before ]]");
+      {
+        const builder = TestBuilder.command`[[ -d ${"~"}]] && echo yes`.ensureTempDir().directory("~");
+        // No directory is at this path, so only the directory named `~` gives `yes`.
+        const home = join(builder.getTempDir(), "no-home").replaceAll("\\", "/");
+        builder
+          .env({ ...bunEnv, HOME: home, USERPROFILE: home })
+          .stdout("yes\n")
+          .runAsTest("interpolated tilde directly before ]]");
+      }
       TestBuilder.command`echo ${"~x"}${{ raw: "`echo z`" }} ${"a b"}${{ raw: "`echo z`" }}`
         .stdout("~xz a bz\n")
         .runAsTest("interpolated value directly before a backtick substitution");

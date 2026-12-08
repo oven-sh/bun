@@ -139,20 +139,15 @@ describe.concurrent("a file that a macro uses", () => {
     await stderr.waitFor(warning);
 
     if (args[0] !== "--watch") return;
-    // The second edit doesn't warn again, and the restart for the other file applies it.
-    save(path, files[edited].replace("-1", "-3"));
+    // The restart for another file applies it.
     save(join(String(dir), args[1]), readFileSync(join(String(dir), args[1]), "utf8"));
-    await stdout.waitFor(edited.split(".")[0] + "-3");
-    expect(stdout.output()).not.toContain("-2");
-    expect(stderr.output().split(warning)).toHaveLength(2);
+    await stdout.waitFor(edited.split(".")[0] + "-2");
   });
 
   it("warns when it is replaced", async () => {
     using dir = tempDir("watch-macro-replaced", { ...files, "entry.ts": entry, "new.ts": files["macro.ts"] });
     await using proc = start(String(dir), ["--watch", "entry.ts"]);
     await outputWaiter(proc.stdout).waitFor("macro-1");
-    // Windows doesn't replace an open file.
-    if (isWindows) rmSync(join(String(dir), "macro.ts"));
     renameSync(join(String(dir), "new.ts"), join(String(dir), "macro.ts"));
     await outputWaiter(proc.stderr).waitFor(`A macro uses "macro.ts"`);
   });

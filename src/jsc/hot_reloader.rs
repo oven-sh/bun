@@ -61,7 +61,7 @@ static RELOADS: AtomicBool = AtomicBool::new(false);
 
 /// For the VM that runs macros, if the program or the build reloads. It only tells the user to restart.
 pub fn watch_macros() -> Option<OwnedWatcher> {
-    if !RELOADS.load(Ordering::Relaxed) {
+    if !RELOADS.load(Ordering::SeqCst) {
         return None;
     }
     let top_level_dir = FileSystem::get().top_level_dir();
@@ -78,37 +78,19 @@ impl bun_watcher::WatcherContext for MacroWatcher {
     fn on_file_update(
         &mut self,
         events: &[bun_watcher::WatchEvent],
-        changed_files: &[&[u8]],
+        _: &[&[u8]],
         watchlist: &bun_watcher::WatchList,
         evictions: &mut bun_watcher::Evictions,
     ) {
         let paths = watchlist.items_file_path();
-        // Each file warns once.
-        let mut evict = |index: usize| {
-            let index = index as bun_watcher::WatchItemIndex;
-            if !evictions.as_slice().contains(&index) {
-                evictions.append_assume_capacity(index);
-            }
-        };
         for event in events {
-            let index = event.index as usize;
             // See `HotReloader::on_file_update`.
-            let Some(path) = paths.get(index) else {
-                continue;
-            };
-            if watchlist.items_kind()[index] == bun_watcher::Kind::File {
-                if (event.op).intersects(WatchOp::WRITE | WatchOp::DELETE | WatchOp::RENAME) {
-                    evict(index);
-                }
-                continue;
-            }
-            // While a file is open, inotify sends it no event if another one is renamed to its path.
-            for name in event.names(changed_files) {
-                let mut file = Path::from(&**path);
-                file.push(name);
-                if let Some(index) = paths.iter().position(|it| **it == *file.as_bytes()) {
-                    evict(index);
-                }
+            if (watchlist.items_kind().get(event.index as usize)) == Some(&bun_watcher::Kind::File)
+                && (event.op).intersects(WatchOp::WRITE | WatchOp::DELETE | WatchOp::RENAME)
+                && !evictions.as_slice().contains(&event.index)
+            {
+                // Each file warns once.
+                evictions.append_assume_capacity(event.index);
             }
         }
         if evictions.as_slice().is_empty() {
@@ -403,7 +385,7 @@ impl HotReloader {
             Output::flush();
             bun_core::Global::exit(1);
         }
-        RELOADS.store(true, Ordering::Relaxed);
+        RELOADS.store(true, Ordering::SeqCst);
         watcher
     }
 

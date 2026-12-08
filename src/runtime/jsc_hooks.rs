@@ -2733,6 +2733,10 @@ fn maybe_watch_file(
     {
         return;
     }
+    if jsc_vm.runs_macros() {
+        // An open file can't be replaced on Windows, and inotify has no event for one that is.
+        return auto_watch_file(jsc_vm, path.text);
+    }
     let _ = watcher.add_file(input_file.take(), path.text, hash);
 }
 

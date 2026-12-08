@@ -389,6 +389,27 @@ test.concurrent.each([
   expect(result).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
 });
 
+test
+  .skipIf(!!unsupported || !canTrim || isMacOS || locksEnvironment)
+  .concurrent("an --aot executable without the code of Decimal rejects bytes with one", async () => {
+    const cloning = { ...env, BUN_JSC_useDecimalStructuredClone: "1" };
+    const write = `console.write(Buffer.from(require("bun:jsc").serialize([new Decimal("1.5")])).toString("hex"))`;
+    const { stdout: bytes } = await spawn([bunExe(), "-e", write], import.meta.dir, cloning);
+    expect(bytes.length).toBeGreaterThan(20);
+    using dir = tempDir("decimal-executable", {
+      "main.js": `
+        try { require("bun:jsc").deserialize(Buffer.from("${bytes}", "hex")); } catch (error) { console.write(String(error)); }
+      `,
+    });
+    await compile(["--aot"], String(dir), off);
+    expect(lacksDecimal(String(dir))).toBe(true);
+    expect(await spawn([path.join(String(dir), executable)], String(dir), cloning)).toEqual({
+      stdout: "TypeError: Unable to deserialize data.",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
 // Compiled code has no operators, so == would compare identity where bun run compares values.
 test.skipIf(!!unsupported).concurrent.each([
   ["--aot", ["build", "--compile", "--aot", "main.js"]],

@@ -68,7 +68,7 @@ pub use self::module::{
 pub use self::said_types::SaidTypes;
 pub use self::tables::{SharedTables, TableLengths, UnitTables};
 
-pub(crate) use self::context::{FileLowering, FunctionLowering};
+pub(crate) use self::context::{FileLowering, FunctionLowering, MARK_OF_MINIFIED_NAME};
 pub(crate) use self::convert::FamilyFacts;
 #[cfg(test)]
 pub(crate) use self::fragment::FragmentBuilder;

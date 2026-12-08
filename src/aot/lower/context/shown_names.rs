@@ -17,7 +17,7 @@ pub(super) struct ShownNames {
     shortens_bindings: bool,
     scopes_around_evals: Vec<ScopeId>,
     short_binding_names: Vec<Option<StringId>>,
-    short_function_names: Option<FxHashMap<SymbolId, StringId>>,
+    short_function_names: Option<FxHashMap<SymbolId, Option<StringId>>>,
     pub(super) written_function_names: Vec<u8>,
     pub(super) private_names: FxHashMap<(FileId, PrivateNameId), StringId>,
 }
@@ -52,6 +52,9 @@ impl ShownNames {
         }
     }
 }
+
+/// In front of the name that a minified build shows for a function, in the list of an obfuscated build, which shows none.
+pub(crate) const MARK_OF_MINIFIED_NAME: u8 = 1;
 
 const FIRST_CHARACTERS: &[u8; 54] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$";
 const LATER_CHARACTERS: &[u8; 64] =
@@ -164,18 +167,22 @@ impl FileLowering<'_, '_, '_, '_> {
         let names = self.shown_names.short_function_names.as_ref()?;
         let symbol = self.find_shortened_symbol(binding)?;
         if let Some(&name) = names.get(&symbol) {
-            return Some(name);
+            return name;
         }
+        let shows_names = !self.inputs.options.obfuscates;
         let mut text = SmallVec::new();
+        if !shows_names {
+            text.push(MARK_OF_MINIFIED_NAME);
+        }
         append_number(
             symbol.idx() * self.inputs.files.len() + self.file.idx(),
             &mut text,
         );
-        let name = self.intern_bytes(&text);
+        let name = shows_names.then(|| self.intern_bytes(&text));
         let written = self.queries.atom_bytes(self.bound.symbol(symbol).name);
         self.list_written_name(&text, written_name_of_local(written));
         let names = self.shown_names.short_function_names.as_mut()?;
         names.insert(symbol, name);
-        Some(name)
+        name
     }
 }

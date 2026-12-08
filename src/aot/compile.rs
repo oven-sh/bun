@@ -14,6 +14,7 @@ mod lower_stage;
 mod module_list;
 #[cfg(test)]
 mod module_reach_tests;
+mod order_names;
 #[cfg(test)]
 mod paths;
 mod program_reach;
@@ -656,6 +657,13 @@ impl<'a> Build<'a> {
         let leftovers = core::mem::take(&mut self.leftovers);
         let beside = self.beside_runner();
         let order_files = self.options.aot.order_files.as_slice();
+        let order_files = if order_files.is_empty() {
+            Vec::new()
+        } else if self.options.aot.hides_names() {
+            order_names::put_written_names(order_files, &output.texts)
+        } else {
+            order_names::put_short_names(order_files, &output.texts)
+        };
         let clock = &mut self.clock;
         let provider = self.provider;
         let paths = PathsOfProgram {
@@ -672,7 +680,8 @@ impl<'a> Build<'a> {
             || {
                 clock.stop();
                 let entered = Instant::now();
-                let engine = engine::compile(bytes, engine_options, &mut output.texts, order_files);
+                let engine =
+                    engine::compile(bytes, engine_options, &mut output.texts, &order_files);
                 (engine, entered.elapsed())
             },
         );

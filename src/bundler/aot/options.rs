@@ -75,10 +75,8 @@ pub(crate) fn options_from_bundler<'r>(
                 && !input.bundle_options.is_library,
         },
         lists_modules: input.bundle_options.metafile,
-        // An obfuscated executable shows no name.
         minifies_identifiers: input.bundle_options.minify_identifiers
-            && !input.bundle_options.keep_names
-            && !input.aot.hides_names(),
+            && !input.bundle_options.keep_names,
     })
 }
 

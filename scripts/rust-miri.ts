@@ -25,10 +25,11 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
+import { parseArgs } from "node:util";
 
 const repo = resolve(import.meta.dirname, "..");
 
-// Crates that pass `cargo miri test` under Tree Borrows. To add one it must
+// Crates that pass `cargo miri test` with the flags of `envFor`. To add one it must
 // (a) have at least one `#[test]`, (b) compile under `--cfg test`, (c) at test
 // runtime only call `extern "C"` functions Miri has shims for (libc's futex and
 // thread APIs are; vendored C is not) — otherwise Miri reports
@@ -43,6 +44,7 @@ const MIRI_CRATES = [
   "bun_ast",
   "bun_paths",
   "bun_icu",
+  "bun_malloc",
   "bun_hash",
   "bun_base64",
   "bun_bundler",
@@ -102,21 +104,29 @@ if (!existsSync(buildOptionsRs) || !existsSync(lolhtmlCargo) || !existsSync(argo
   }
 }
 
-const env = {
-  ...process.env,
-  MIRIFLAGS: ["-Zmiri-tree-borrows", process.env.MIRIFLAGS ?? ""].join(" ").trim(),
-};
+function envFor(crate?: string) {
+  // The allocator is too slow with aliasing checks, keeps addresses as integers, and never frees its records.
+  const flags =
+    crate === "bun_malloc"
+      ? "-Zmiri-disable-stacked-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks"
+      : "-Zmiri-tree-borrows";
+  return { ...process.env, MIRIFLAGS: [flags, process.env.MIRIFLAGS ?? ""].join(" ").trim() };
+}
 
 // Explicit args: one plain `cargo miri test`, output straight through.
 const extraArgs = process.argv.slice(2);
 if (extraArgs.length > 0) {
   console.log(`\x1b[36m[miri]\x1b[0m cargo miri test ${extraArgs.join(" ")}`);
+  const options = { package: { type: "string", short: "p", multiple: true } } as const;
+  const crates = parseArgs({ args: extraArgs, options, strict: false }).values.package;
+  const env = envFor(crates?.length === 1 ? String(crates[0]) : undefined);
   process.exit(run("cargo", ["miri", "test", ...extraArgs], { env }).status ?? 1);
 }
 
 // Default set: Miri interprets one test at a time per process, so a single
 // `cargo miri test -p a -p b ...` is serial end to end. Build everything once,
 // then run one `cargo miri test -p <crate>` per crate concurrently.
+const env = envFor();
 const allCrates = MIRI_CRATES.flatMap(c => ["-p", c]);
 console.log(`\x1b[36m[miri]\x1b[0m cargo miri test --no-run ${allCrates.join(" ")}`);
 if (run("cargo", ["miri", "test", "--no-run", ...allCrates], { env }).status !== 0) process.exit(1);
@@ -133,7 +143,10 @@ function testCrate(crate: string): Promise<Result> {
     const chunks: Buffer[] = [];
     const paths = MIRI_UNIT_TESTS[crate];
     const only = paths ? ["--lib", "--", ...paths] : [];
-    const child = spawn("cargo", ["miri", "test", "-p", crate, "--color", "always", ...only], { cwd: repo, env });
+    const child = spawn("cargo", ["miri", "test", "-p", crate, "--color", "always", ...only], {
+      cwd: repo,
+      env: envFor(crate),
+    });
     child.stdout.on("data", chunk => chunks.push(chunk));
     child.stderr.on("data", chunk => chunks.push(chunk));
     child.on("close", code => {

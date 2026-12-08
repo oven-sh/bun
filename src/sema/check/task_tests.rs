@@ -1453,6 +1453,7 @@ fn log_range_of_a_cycle_ends_when_the_query_below_its_lowest_member_has_left() {
 
 #[test]
 fn query_is_added_to_cycle_members_once_while_it_is_in_progress() {
+    const STEPS: usize = if cfg!(miri) { 500 } else { 50_000 };
     let mut seed = 7;
     let mut next = |below: usize| {
         seed = seed * 48_271 % 2_147_483_647;
@@ -1462,7 +1463,7 @@ fn query_is_added_to_cycle_members_once_while_it_is_in_progress() {
     let (mut stack, mut pushed) = (Vec::new(), 0);
     let mut in_progress = RangesInProgress::default();
     let (mut added, mut members) = (Vec::new(), Vec::new());
-    for _ in 0..50_000 {
+    for _ in 0..STEPS {
         match next(5) {
             0..=2 => {
                 pushed += 1;
@@ -1482,7 +1483,7 @@ fn query_is_added_to_cycle_members_once_while_it_is_in_progress() {
     }
     members.sort_unstable();
     members.dedup();
-    assert!(members.len() > 10_000);
+    assert!(members.len() > STEPS / 5);
     added.sort_unstable();
     assert_eq!(added, members);
 }

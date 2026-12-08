@@ -109,7 +109,6 @@ annotations and the many aliases. `MIMALLOC_PROFILE` writes the text format of `
 ```sh
 cargo test -p bun_malloc                             # also with RUSTFLAGS=--cfg=bun_debug or --cfg=bun_hardened
 STRESS=100 cargo test -p bun_malloc --release
-MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks" \
-  cargo miri test -p bun_malloc --test allocator
+bun run rust:miri -p bun_malloc                      # without aliasing checks
 bun bench/malloc/run.ts <checkout of oven-sh/mimalloc>
 ```

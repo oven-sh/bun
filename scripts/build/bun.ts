@@ -113,6 +113,7 @@ function systemLibs(cfg: Config): string[] {
       "ole32.lib",
       "oleaut32.lib",
       "shell32.lib",
+      "synchronization.lib", // WaitOnAddress, for the locks of Rust's std
       "user32.lib",
       "wsock32.lib", // ws2_32 + wsock32 — wsock32 has TransmitFile (sendfile equiv)
       "ws2_32.lib",

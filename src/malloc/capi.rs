@@ -8,7 +8,7 @@ use core::ptr;
 use crate::arena::{self, Traits};
 use crate::block::{self, EINVAL, ENOMEM, Target};
 use crate::heap::MAIN;
-use crate::options::{self, Opt, Source};
+use crate::options::{Opt, Source};
 use crate::page::Page;
 use crate::report::{Misuse, Text, misuse};
 use crate::thread;
@@ -421,8 +421,9 @@ extern "C" fn mi_option_set_default(option: u32, value: c_long) {
 }
 
 /// False for a `MIMALLOC_*` variable that a build with a locked environment ignores.
+#[cfg(bun_locked_environment)]
 pub fn mi_is_read_from_environment(name: &[u8]) -> bool {
-    options::is_read_from_environment(name)
+    crate::options::is_read_from_environment(name)
 }
 
 #[unsafe(no_mangle)]

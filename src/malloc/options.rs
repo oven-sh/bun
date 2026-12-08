@@ -13,13 +13,6 @@ enum Unit {
     KiB,
 }
 
-struct Description {
-    option: Opt,
-    name: &'static str,
-    unit: Unit,
-    default: isize,
-}
-
 macro_rules! options {
     ($($option:ident = $number:literal, $name:literal, $unit:ident, $default:expr;)*) => {
         /// `mi_option_t`.
@@ -27,9 +20,23 @@ macro_rules! options {
         #[repr(u32)]
         pub enum Opt { $($option = $number,)* }
 
-        const ALL: &[Description] = &[$(
-            Description { option: Opt::$option, name: $name, unit: Unit::$unit, default: $default },
-        )*];
+        const ALL: &[Opt] = &[$(Opt::$option,)*];
+
+        impl Opt {
+            fn name(self) -> &'static str {
+                match self { $(Opt::$option => $name,)* }
+            }
+
+            fn unit(self) -> Unit {
+                match self { $(Opt::$option => Unit::$unit,)* }
+            }
+        }
+
+        static VALUES: [AtomicIsize; 64] = {
+            let mut values = [const { AtomicIsize::new(0) }; 64];
+            $(values[$number] = AtomicIsize::new($default);)*
+            values
+        };
     };
 }
 
@@ -102,24 +109,11 @@ pub(crate) enum Source {
     Program,
 }
 
-static VALUES: [AtomicIsize; 64] = {
-    let mut values = [const { AtomicIsize::new(0) }; 64];
-    let mut index = 0;
-    while index < ALL.len() {
-        values[ALL[index].option as usize] = AtomicIsize::new(ALL[index].default);
-        index += 1;
-    }
-    values
-};
 static SOURCES: [AtomicU8; 64] = [const { AtomicU8::new(Source::Default as u8) }; 64];
-
-fn describe(number: u32) -> Option<&'static Description> {
-    ALL.iter().find(|it| it.option as u32 == number)
-}
 
 impl Opt {
     pub(crate) fn from_number(number: u32) -> Option<Opt> {
-        describe(number).map(|it| it.option)
+        ALL.iter().copied().find(|&it| it as u32 == number)
     }
 
     #[inline]
@@ -134,7 +128,7 @@ impl Opt {
 
     /// In bytes if it is a size. 0 if it is negative.
     pub(crate) fn amount(self) -> usize {
-        let in_kib = describe(self as u32).is_some_and(|it| it.unit == Unit::KiB);
+        let in_kib = self.unit() == Unit::KiB;
         (self.get().max(0) as usize).saturating_mul(if in_kib { 1024 } else { 1 })
     }
 
@@ -198,21 +192,19 @@ pub(crate) fn read_environment() {
         if is_named("profile") {
             return profile::start(value);
         }
-        let description = match OTHER_NAMES.iter().find(|it| is_named(it.0)) {
-            Some(&(_, option)) => describe(option as u32),
-            None => ALL.iter().find(|it| is_named(it.name)),
+        let mut names = ALL.iter().map(|&it| (it.name(), it)).chain(OTHER_NAMES);
+        let Some((name, it)) = names.find(|it| is_named(it.0)) else {
+            return;
         };
-        let Some(it) = description else { return };
-        match parse(value, it.unit) {
-            Some(value) => it.option.set_from(Source::Environment, value),
-            None => report::warn(format_args!("mimalloc_{} has an invalid value", it.name)),
+        match parse(value, it.unit()) {
+            Some(value) => it.set_from(Source::Environment, value),
+            None => report::warn(format_args!("mimalloc_{name} has an invalid value")),
         }
     });
     if Opt::Verbose.is_on() {
         for it in ALL {
-            let unit = if it.unit == Unit::KiB { " KiB" } else { "" };
-            let value = it.option.get();
-            report::print(format_args!("option '{}': {value}{unit}", it.name));
+            let unit = if it.unit() == Unit::KiB { " KiB" } else { "" };
+            report::print(format_args!("option '{}': {}{unit}", it.name(), it.get()));
         }
         let level = u8::from(cfg!(bun_hardened));
         report::print(format_args!("secure level: {level}"));

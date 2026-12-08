@@ -4,7 +4,6 @@ import { beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isLinux, isRoot, isWindows, tempDir, tmpdirSync } from "harness";
 import { dirname, join } from "path";
-import { npmAtOneMoment } from "../../_util/npm-at-one-moment";
 
 let cwd: string;
 
@@ -214,7 +213,7 @@ test("workspace with ./ should not crash", () => {
   const { stderr, exitCode } = spawnSync({
     cmd: [bunExe(), "install"],
     cwd,
-    env: { ...bunEnv, ...npmAtOneMoment() },
+    env: bunEnv,
     stderr: "pipe",
     stdout: "pipe",
   });
@@ -257,7 +256,7 @@ test("workspace with .\\ should not crash", () => {
   const { stderr, exitCode } = spawnSync({
     cmd: [bunExe(), "install"],
     cwd,
-    env: { ...bunEnv, ...npmAtOneMoment() },
+    env: bunEnv,
     stderr: "pipe",
     stdout: "pipe",
   });

@@ -876,10 +876,19 @@ function fill_besideWhatTheCatchReads(): string {
   }
   return "never";
 }
+// The pair is made in front of the try, so it must not be what is told that the range is full. No other size of cell gets these blocks, and the loop allocates
+// too much until their holes are used up for that collection to count as barren (MarkedBlockCage::didFindNoRoom()).
+const pairs: ({ first: number; second: number } | null)[] = [];
+function leaveRoomForPairs() {
+  for (let i = 0; i < 200_000; i++) pairs.push({ first: i, second: 0 });
+  for (let i = 0; i < pairs.length; i++) if (i % 16) pairs[i] = null;
+  Bun.gc(true);
+}
 const answers: string[] = [];
 const all: Record<string, () => string> = { instances: fill_instances, instancesOfHeir: fill_instancesOfHeir, closures: fill_closures, closuresOfTwo: fill_closuresOfTwo, lists: fill_lists, listsOfLists: fill_listsOfLists, texts: fill_texts, templates: fill_templates, spreads: fill_spreads, listSpreads: fill_listSpreads, bigints: fill_bigints, generators: fill_generators, asyncResults: fill_asyncResults, rests: fill_rests, holes: fill_holes, created: fill_created, regexps: fill_regexps, wide: fill_wide, boundMethods: fill_boundMethods, weak: fill_weak, proxies: fill_proxies, mapsOfPairs: fill_mapsOfPairs, views: fill_views, substrings: fill_substrings, numbersAsText: fill_numbersAsText, classes: fill_classes, getters: fill_getters, symbolsFor: fill_symbolsFor, boundConstructs: fill_boundConstructs, proxyConstructs: fill_proxyConstructs, heirsOfError: fill_heirsOfError, heirsOfMap: fill_heirsOfMap, copiesWithOneMore: fill_copiesWithOneMore, changedOnOneWay: fill_changedOnOneWay, holders: fill_holders, besideWhatTheCatchReads: fill_besideWhatTheCatchReads };
 for (const name of Object.keys(all)) {
   const fill = all[name];
+  if (fill === fill_besideWhatTheCatchReads) leaveRoomForPairs();
   let answer = "";
   try {
     answer = fill();
@@ -894,12 +903,7 @@ console.log(answers.join("\\n"));
 `,
         });
         const { stdout, stderr, exitCode } = await run([await build(String(folder))], String(folder), smallHeap);
-        // fill_besideWhatTheCatchReads() makes its pair in front of the try. Where that allocation is the one that finds the range full, the error is thrown
-        // at the poll of the loop, outside the try, as the text of the program has it. Behind the 35 other fills, with red zones, 4 to 8 of 13 such fills end so.
-        const answers = everyOtherCellIsRedZone
-          ? stdout.replace("besideWhatTheCatchReads outside", "besideWhatTheCatchReads inside")
-          : stdout;
-        expect({ stdout: answers.replace("generators outside", "generators inside"), stderr, exitCode }).toEqual({
+        expect({ stdout: stdout.replace("generators outside", "generators inside"), stderr, exitCode }).toEqual({
           stdout: [
             "instances",
             "instancesOfHeir",

@@ -156,7 +156,8 @@ mod tests {
     fn footer_in_front_of_the_tail_stays_in_the_body() {
         let mark = "// @bun @bun-cjs\n";
         let blanks = " ".repeat(HEAD_TEXT.len());
-        let rest = "\n\n//# debugId=24CCD3B14829007064756E2164756E21\n//# sourceMappingURL=a.js.map\n";
+        let rest =
+            "\n\n//# debugId=24CCD3B14829007064756E2164756E21\n//# sourceMappingURL=a.js.map\n";
         for footer in ["console.log(\"footer\");", "// license"] {
             let body = format!("exports.a = 1;\n\n{footer}\n");
             assert_eq!(

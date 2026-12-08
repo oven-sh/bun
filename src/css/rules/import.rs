@@ -165,9 +165,6 @@ impl<'bump> ImportRule<'bump> {
     }
 
     pub fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
-
         rule_to_css(self.url, Some(&self.conditions), dest)
     }
 }

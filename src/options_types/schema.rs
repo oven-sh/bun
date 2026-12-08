@@ -133,6 +133,10 @@ pub mod api {
         pub allow_ffi_cc: Option<bool>,
         /// from `--unhandled-rejections`; default is `Bun`.
         pub unhandled_rejections: Option<UnhandledRejections>,
+        /// from `--console-depth` or `console.depth` in bunfig.toml.
+        pub console_depth: Option<u16>,
+        /// from `--silent` or `run.silent` in bunfig.toml.
+        pub silent: bool,
         /// from `--enable-source-maps`, or from a Worker's `execArgv`.
         pub enable_source_maps: bool,
 

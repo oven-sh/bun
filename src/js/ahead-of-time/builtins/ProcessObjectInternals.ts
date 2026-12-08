@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9bd498f19518944a88322371f85b24b34f57c01027940dba8ff8b4d75cd46ee7.
+// Written against that file with the SHA-256 3b94ae946cfb878a543b161cfa0958cecf8f61492de82b9b3d548fe1af9fb760.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -41,7 +41,7 @@ interface StdioWriteStream extends $Node.Writable {
   fd: number;
   _type: "tty" | "fs";
   _isStdio: boolean;
-  _handle?: { fd: number; setBlocking(blocking: boolean): number };
+  _handle?: { fd: number; setBlocking(blocking: boolean): number; ref(): void; unref(): void; hasRef(): boolean };
   ref?(): this;
   unref?(): this;
   /** `tty.WriteStream` only. */
@@ -137,7 +137,16 @@ export function getStdioWriteStream(
   // Node's is a TTY, a Pipe or a TCP. Command-line tools call setBlocking(true) before native code writes to the descriptor.
   if (isTTY || fdType !== BunProcessStdinFdType.file) {
     const setStdioBlocking = $bindgen("node_process.bind.ts", "setStdioBlocking");
-    stream._handle = { fd, setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking) };
+    let hasRef = true;
+    stream._handle = {
+      fd,
+      setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking),
+      // Dummies, so that code written for Node does not throw: they only keep the flag that hasRef() returns, and nothing else
+      // reads it. An idle stream never holds the event loop, and a pending write always does.
+      ref: () => void (hasRef = true),
+      unref: () => void (hasRef = false),
+      hasRef: () => hasRef,
+    };
     // A handle that is only written to holds the loop while a write is under way, whatever these say.
     stream.ref = stream.unref = function (this: StdioWriteStream) {
       return this;

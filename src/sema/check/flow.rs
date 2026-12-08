@@ -10550,7 +10550,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         while let Some((flow, begun)) = shared.pop() {
             if self.end_memoizable(begun).is_some() {
-                (self.p.flow_node_reachable).rewrite(&self.task, (file, flow), reachable);
+                (self.p.flow_node_reachable).rewrite(&mut self.task, (file, flow), reachable);
             }
         }
         reachable

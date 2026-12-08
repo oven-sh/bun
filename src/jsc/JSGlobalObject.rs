@@ -1059,6 +1059,10 @@ impl JSGlobalObject {
     /// Runs the `unhandledRejection` machinery, which catches and reports its own exceptions; what
     /// can come back is the VM's termination (taken at this boundary when at loop level).
     pub fn handle_rejected_promises(&self) -> JsResult<()> {
+        // A job of that checkpoint may still attach a handler.
+        if self.bun_vm().event_loop().defers_checkpoint() {
+            return Ok(());
+        }
         crate::from_js_host_call_generic(self, || JSC__JSGlobalObject__handleRejectedPromises(self))
     }
 

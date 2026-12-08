@@ -277,6 +277,35 @@ const _appendFile = fs.appendFile.bind(fs);
 
 type TailParameters<F> = F extends (first: any, ...rest: infer Rest) => any ? Rest : never;
 
+// The native call takes the number alone. A collected handle closes it.
+async function withHandle(fn, handle, args) {
+  try {
+    return await fn(handle[kFd], ...args);
+  } finally {
+    // Reading it here keeps the handle in this function's frame across the await.
+    void handle[kFd];
+  }
+}
+
+function appendFileTo(fdOrPath, ...args: TailParameters<typeof _appendFile>) {
+  if (isCustomIterable(args[0])) return writeFileAsyncIterator(fdOrPath, args[0], args[1], "a", undefined);
+  return request(_appendFile(fdOrPath, ...args));
+}
+
+function readFileFrom(fdOrPath, ...args: TailParameters<typeof _readFile>) {
+  return request(_readFile(fdOrPath, ...args));
+}
+
+function writeFileTo(fdOrPath, ...args: TailParameters<typeof _writeFile>) {
+  if (isCustomIterable(args[0])) {
+    $debug("fs.promises.writeFile async iterator slow path!");
+    // Node accepts an arbitrary async iterator here
+    // @ts-expect-error
+    return writeFileAsyncIterator(fdOrPath, ...args);
+  }
+  return request(_writeFile(fdOrPath, ...args));
+}
+
 // Argument validation must run at the first .next(), not at call time: Node's
 // fs/promises glob is an async generator whose body constructs Glob lazily.
 async function* glob(pattern, options) {
@@ -327,11 +356,8 @@ const lstatNamingResource = async function (path, options?) {
 const exports = {
   access: asyncWrap(fs.access, "access"),
   appendFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _appendFile>) {
-    fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
-    if (isCustomIterable(args[0])) {
-      return writeFileAsyncIterator(fileHandleOrFdOrPath, args[0], args[1], "a", undefined);
-    }
-    return request(_appendFile(fileHandleOrFdOrPath, ...args));
+    if (fileHandleOrFdOrPath?.[kFd] !== undefined) return withHandle(appendFileTo, fileHandleOrFdOrPath, args);
+    return appendFileTo(fileHandleOrFdOrPath, ...args);
   },
   close: asyncWrap(fs.close, "close"),
   copyFile: asyncWrap(fs.copyFile, "copyFile"),
@@ -390,22 +416,17 @@ const exports = {
   write: asyncWrap(fs.write, "write"),
   readdir: asyncWrap(fs.readdir, "readdir"),
   readFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _readFile>) {
-    fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
-    if (typeof fileHandleOrFdOrPath === "number" && (args[0] as any)?.signal?.aborted === false) {
+    const isHandle = fileHandleOrFdOrPath?.[kFd] !== undefined;
+    if ((isHandle || typeof fileHandleOrFdOrPath === "number") && (args[0] as any)?.signal?.aborted === false) {
       // Node asks for the size first, so what aborts in this turn of the event loop comes before the read.
       await new Promise(resolve => setImmediate(resolve));
     }
-    return request(_readFile(fileHandleOrFdOrPath, ...args));
+    if (isHandle) return withHandle(readFileFrom, fileHandleOrFdOrPath, args);
+    return readFileFrom(fileHandleOrFdOrPath, ...args);
   },
   writeFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _writeFile>) {
-    fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
-    if (isCustomIterable(args[0])) {
-      $debug("fs.promises.writeFile async iterator slow path!");
-      // Node accepts an arbitrary async iterator here
-      // @ts-expect-error
-      return writeFileAsyncIterator(fileHandleOrFdOrPath, ...args);
-    }
-    return request(_writeFile(fileHandleOrFdOrPath, ...args));
+    if (fileHandleOrFdOrPath?.[kFd] !== undefined) return withHandle(writeFileTo, fileHandleOrFdOrPath, args);
+    return writeFileTo(fileHandleOrFdOrPath, ...args);
   },
   readlink: asyncWrap(fs.readlink, "readlink"),
   realpath: asyncWrap(fs.realpathNative, "realpath"),
@@ -1746,7 +1767,7 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
     throw new TypeError(`Unknown encoding: ${encoding}`);
   }
 
-  let mustClose = typeof fdOrPath === "string";
+  let mustClose = typeof fdOrPath !== "number";
   if (mustClose) {
     // Rely on fs.open for further argument validaiton.
     fdOrPath = await fs.open(fdOrPath, flag, mode);

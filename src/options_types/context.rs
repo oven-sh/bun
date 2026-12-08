@@ -6,9 +6,6 @@
 
 use crate::schema::api;
 use bun_collections::ArrayHashMap;
-use bun_core::AtomicCell;
-use core::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::Arc;
 
 use crate::bundle_enums;
 use crate::code_coverage_options::CodeCoverageOptions;
@@ -229,27 +226,6 @@ impl Default for BundlerOptions {
 }
 
 pub type Context<'a> = &'a mut ContextData;
-
-const DEFAULT_CONSOLE_LOG_DEPTH: u16 = 2;
-/// `--console-depth`, `console.depth` in bunfig.toml
-pub static CONSOLE_DEPTH: AtomicCell<u16> = AtomicCell::new(DEFAULT_CONSOLE_LOG_DEPTH);
-/// `--silent`, `run.silent` in bunfig.toml
-pub static SILENT: AtomicCell<bool> = AtomicCell::new(false);
-static SHARED_ARGS: AtomicPtr<api::TransformOptions> = AtomicPtr::new(core::ptr::null_mut());
-
-/// Publishes a copy of [`ContextData::args`]. Call it before a macro can run or an HTML route can be built.
-pub fn set_shared_args(args: Arc<api::TransformOptions>) {
-    SHARED_ARGS.store(Arc::into_raw(args).cast_mut(), Ordering::Release);
-}
-
-/// The last value passed to [`set_shared_args`].
-pub fn shared_args() -> &'static api::TransformOptions
-where
-    api::TransformOptions: Sync,
-{
-    // SAFETY: null, or the value of an `Arc` whose ref `set_shared_args` never releases.
-    unsafe { SHARED_ARGS.load(Ordering::Acquire).as_ref() }.expect("set by the command")
-}
 
 pub struct DebugOptions {
     pub hot_reload: HotReload,

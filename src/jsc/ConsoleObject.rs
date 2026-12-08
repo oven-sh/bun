@@ -15,7 +15,6 @@ use bun_core::io::WriterStorage;
 use bun_core::output::Destination;
 use bun_core::{EncodedSlice, String as BunString, strings};
 use bun_core::{Output, StackCheck};
-use bun_options_types::context::CONSOLE_DEPTH;
 
 /// Thin facade over `bun_js_parser::lexer` / `bun_js_printer` so the call
 /// sites below can use the `JSLexer.isLatin1Identifier` /
@@ -81,11 +80,14 @@ macro_rules! pfmt {
 
 type Counter = HashMap<u64, u32>;
 
+const DEFAULT_CONSOLE_LOG_DEPTH: u16 = 2;
+
 pub struct ConsoleObject {
     error_writer: WriterStorage<4096>,
     writer: WriterStorage<4096>,
 
     default_indent: Cell<u16>,
+    max_depth: u16,
 
     counts: JsCell<Counter>,
 }
@@ -98,13 +100,18 @@ impl core::fmt::Display for ConsoleObject {
 }
 
 impl ConsoleObject {
-    pub(crate) fn new(error_writer: Output::StreamType, writer: Output::StreamType) -> Box<Self> {
+    pub(crate) fn new(
+        error_writer: Output::StreamType,
+        writer: Output::StreamType,
+        max_depth: Option<u16>,
+    ) -> Box<Self> {
         Box::write(
             Box::new_uninit(),
             ConsoleObject {
                 error_writer: WriterStorage::new(error_writer.0),
                 writer: WriterStorage::new(writer.0),
                 default_indent: Cell::new(0),
+                max_depth: max_depth.unwrap_or(DEFAULT_CONSOLE_LOG_DEPTH),
                 counts: JsCell::default(),
             },
         )
@@ -548,15 +555,13 @@ fn write_message(
     }
 
     let mut print_length = vals.len();
-    // Get console depth from CLI options or bunfig, fallback to default.
-    let console_depth = CONSOLE_DEPTH.load();
 
     let mut print_options = FormatOptions {
         enable_colors,
         add_newline: true,
         flush: true,
         default_indent,
-        max_depth: console_depth,
+        max_depth: vm_console(global).max_depth,
         error_display_level: match level {
             MessageLevel::Error => ErrorDisplayLevel::Full,
             MessageLevel::Warning => ErrorDisplayLevel::Warn,
@@ -5819,7 +5824,7 @@ pub(crate) extern "C" fn Bun__ConsoleObject__timeLog(
         write_elapsed(writer, elapsed, slice);
 
         let mut fmt = Formatter::new(global);
-        fmt.max_depth = CONSOLE_DEPTH.load();
+        fmt.max_depth = vm_console(global).max_depth;
         fmt.can_throw_stack_overflow = true;
         for &arg in args {
             let tag = formatter::Tag::get(arg, global)?;

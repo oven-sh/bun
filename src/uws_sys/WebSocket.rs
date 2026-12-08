@@ -22,7 +22,6 @@ use crate::socket_group::VTable;
 use crate::us_socket::c::us_socket_adopt;
 use crate::{
     CloseCode, Loop, Opcode, Request, SendStatus, SocketGroup, SocketKind, UsIoVec, us_socket_t,
-    uws_res,
 };
 
 pub const SHARED_COMPRESSOR: i32 = 1;
@@ -138,43 +137,8 @@ pub trait WebSocketHandler: Sized + 'static {
     unsafe fn on_event(this: *mut Self, ws: AnyWebSocket, event: Event<'_>);
 }
 
-/// Server type that handles the HTTP→WS upgrade.
-pub trait WebSocketUpgradeServer<const SSL: bool>: Sized + 'static {
-    /// # Safety
-    /// `this` is the raw user-data pointer passed to `App::ws()` at registration
-    /// time, cast to `*mut Self`. **Its actual pointee type is discriminated by
-    /// `id`** — `Bun.serve` registers `*mut UserRoute` for `id == 1` and
-    /// `*mut Self` for `id == 0` (see `runtime/server/mod.rs`). Implementers
-    /// MUST dispatch on `id` *before* dereferencing `this`; the trampoline
-    /// deliberately forwards the raw pointer (no `&mut Self` is ever
-    /// materialized) so that the wrong-typed reference is never created when
-    /// `id != 0`.
-    unsafe fn on_websocket_upgrade(
-        this: *mut Self,
-        res: &mut Response<SSL>,
-        req: &mut Request,
-        context: &WebSocketUpgradeContext,
-        id: usize,
-    );
-}
-
-pub(crate) extern "C" fn on_upgrade<Server: WebSocketUpgradeServer<SSL>, const SSL: bool>(
-    server: *mut c_void,
-    res: *mut uws_res,
-    req: &mut Request,
-    context: *const c_void,
-    id: usize,
-) {
-    // SAFETY: `App::<SSL>::ws` registered `context`, which lasts as long as the app.
-    let context = unsafe { &*context.cast::<WebSocketUpgradeContext>() };
-    if prepare_upgrade(req, context) {
-        // SAFETY: `App::<SSL>::ws` registered `server`, and uWS passes a response of that app.
-        unsafe { Server::on_websocket_upgrade(server.cast(), &mut *res.cast(), req, context, id) }
-    }
-}
-
 /// False if the request is for the next route.
-fn prepare_upgrade(req: &mut Request, context: &WebSocketUpgradeContext) -> bool {
+pub(crate) fn prepare_upgrade(req: &Request, context: &WebSocketUpgradeContext) -> bool {
     let key_len = req.header(b"sec-websocket-key").unwrap_or_default().len();
     if key_len != 24 && (key_len == 0 || !context.behavior.get().allow_any_key) {
         req.set_yield(true);

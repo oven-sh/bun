@@ -1844,3 +1844,26 @@ describe.concurrent("the console of node", () => {
     expect(stdout.split("\n", 2000).map(Number)).toEqual(Array.from({ length: 2000 }, (_, i) => i));
   });
 });
+
+describe.concurrent("a native call runs no tick in the middle of", () => {
+  const body = `process.nextTick(() => console.log("tick")); require("fs").watch(".").close(); console.log("end");`;
+  test.each([
+    ["-e", body],
+    ["an eval Worker", `new (require("worker_threads").Worker)(${JSON.stringify(body)}, { eval: true })`],
+    [
+      "an 'unhandledRejection' listener",
+      `process.on("unhandledRejection", () => { ${body} }); setTimeout(() => void Promise.reject(1));`,
+    ],
+  ])("%s", async (_, source) => {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], argv0: "node", env: bunEnv });
+    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["end\ntick\n", 0]);
+  });
+});
+
+test.concurrent("an eval Worker runs its ticks ahead of the error of its script", async () => {
+  const worker = `process.nextTick(() => require("worker_threads").parentPort.postMessage("tick")); throw "error";`;
+  const source = `new (require("worker_threads").Worker)(${JSON.stringify(worker)}, { eval: true })
+    .on("message", console.log).on("error", () => {})`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], argv0: "node", env: bunEnv });
+  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["tick\n", 0]);
+});

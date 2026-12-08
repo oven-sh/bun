@@ -498,3 +498,33 @@ test("the text of a function and the text that an error quotes are printed too",
     expect(beside).toBe(0);
   }
 }, 240_000);
+
+test("the texts that code for Decimals does without are printed", async () => {
+  using dir = tempDir("aot-stored-strings-of-decimals", {
+    "main.js": `
+      let result;
+      function compute(turns) {
+        for (let i = 0; i < turns; i++)
+          result = new Decimal("13579.2425").add(24680.1425m).round(2, "halfExpand").toFixed({ digits: 3 });
+      }
+      compute(process.argv.length);
+      console.log(result);
+    `,
+  });
+  const directory = String(dir);
+  const executable = join(directory, `main${isWindows ? ".exe" : ""}`);
+  const built = await run(
+    [bunExe(), "build", "--compile", "--aot", "--explain=statistics", "main.js", "--outfile", executable],
+    directory,
+    { ...bunEnv, NO_COLOR: "1", BUN_JSC_useDecimal: "1", BUN_JSC_useDecimalLiterals: "1" },
+  );
+  expect(built.stderr).toMatch(/^DecimalRuns [1-9]/m);
+  expect(built.exitCode).toBe(0);
+  expect(await run([executable], directory)).toEqual({ stdout: "38259.390\n", stderr: "", exitCode: 0 });
+
+  const { stdout, stderr, exitCode } = await print(directory, executable);
+  expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+  const records = stdout.split("\0");
+  const words = ["13579.2425", "24680.1425", "halfExpand", "digits", "halfEven"];
+  expect(words.filter(word => !records.includes(word))).toEqual(["halfEven"]);
+});

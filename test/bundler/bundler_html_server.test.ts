@@ -140,9 +140,9 @@ describe.concurrent("bundler", () => {
 
           using server = Bun.serve({ port: 0, routes: { "/": index } });
           const page = await fetch(server.url).then(res => res.text());
-          const script = await fetch(new URL(page.match(/<script[^>]*src="([^"]+)"/)[1], server.url)).then(res => res.text());
+          const script = await fetch(new URL(page.match(/<script[^>]*src="([^"]+)"/)![1], server.url)).then(res => res.text());
           console.log("server:", custom, rsc, runtime);
-          console.log("client:", ...script.match(/(custom|rsc|runtime)=[a-z-]+/g).sort());
+          console.log("client:", ...script.match(/(custom|rsc|runtime)=[a-z-]+/g)!.sort());
         `,
           "/src/index.html": /* html */ `<!DOCTYPE html><html><head><script type="module" src="./app.js"></script></head><body></body></html>`,
           "/src/app.js": /* js */ `

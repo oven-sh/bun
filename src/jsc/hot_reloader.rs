@@ -24,11 +24,18 @@ bun_core::declare_scope!(hot_reloader, visible);
 
 use bun_core::env::IS_KQUEUE;
 
-static WATCHER_OF_PROGRAM: OnceLock<Arc<Watcher>> = OnceLock::new();
+static WATCHER_OF_MACROS: OnceLock<Arc<Watcher>> = OnceLock::new();
 
-/// Whether it is the one of `bun run --watch` or `bun test --watch`.
-pub fn restarts_program(watcher: &Arc<Watcher>) -> bool {
-    WATCHER_OF_PROGRAM
+/// Makes an edit of a macro that the program's own modules call restart the program. Call it after
+/// `enable_hot_module_reloading`.
+pub fn watch_macros(vm: &VirtualMachine) {
+    if let Some(watcher) = vm.bun_watcher.get() {
+        let _ = WATCHER_OF_MACROS.set(Arc::clone(watcher));
+    }
+}
+
+pub fn watches_macros(watcher: &Arc<Watcher>) -> bool {
+    WATCHER_OF_MACROS
         .get()
         .is_some_and(|program| Arc::ptr_eq(program, watcher))
 }
@@ -53,11 +60,7 @@ pub fn enable_hot_module_reloading(
         },
         ..HotReloader::new(vm.transpiler.get())
     };
-    let reloads_immediately = reloader.reload_immediately;
     let watcher = reloader.start();
-    if reloads_immediately {
-        let _ = WATCHER_OF_PROGRAM.set(Arc::clone(&watcher));
-    }
     vm.transpiler
         .with_mut(|t| t.resolver.watcher = Some(Arc::clone(&watcher)));
     vm.bun_watcher.set(Some(watcher));

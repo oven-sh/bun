@@ -631,6 +631,40 @@ describe.skipIf(isWindows)("bun test --changed --watch", () => {
     expect(await nextSummary()).toBe("Ran 12 tests across 12 files.");
   });
 
+  test("does not restart for a macro, which no test file imports", async () => {
+    using dir = tempDir("test-changed-watch-macro", {
+      "package.json": JSON.stringify({ name: "watch", type: "module" }),
+      "macro.ts": `export const value = () => 1;\n`,
+      "wa.test.ts": `import { test, expect } from "bun:test";\nimport { value } from "./macro" with { type: "macro" };\ntest("wa", () => expect(value()).toBe(1));\n`,
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "wa.test.ts"), "// dirty\n");
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--changed", "--watch", "--no-clear-screen"],
+      cwd: String(dir),
+      env: gitEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+      stdin: "ignore",
+      killSignal: "SIGKILL",
+    });
+    const lines = forEachLine(proc.stderr);
+    async function nextSummary() {
+      while (true) {
+        const { value, done } = await lines.next();
+        if (done || value.startsWith("Ran ")) return value?.replace(/ \[.*/, "");
+      }
+    }
+    expect(await nextSummary()).toBe("Ran 1 test across 1 file.");
+
+    // A restart for it would run no tests.
+    appendFileSync(join(String(dir), "macro.ts"), "// touched\n");
+    await Bun.sleep(1000);
+    appendFileSync(join(String(dir), "wa.test.ts"), "// touched\n");
+    expect(await nextSummary()).toBe("Ran 1 test across 1 file.");
+  });
+
   test("trigger file path handed to restarted runs has a 128-bit random hex suffix", async () => {
     using dir = tempDir("test-changed-watch-trigger-name", {
       "package.json": JSON.stringify({ name: "watch", type: "module" }),

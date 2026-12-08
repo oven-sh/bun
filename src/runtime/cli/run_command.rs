@@ -1451,6 +1451,7 @@ impl Run<'_> {
             cli::command::HotReload::Watch => {
                 bun_removable_features::removable_body!(HotReload, Abort, {
                     bun_jsc::hot_reloader::enable_hot_module_reloading(vm, entry, None);
+                    bun_jsc::hot_reloader::watch_macros(vm);
                     bun_jsc::posix_signal_handle::enable_watch_mode_signals(
                         ctx.debug.watch_kill_signal,
                     );

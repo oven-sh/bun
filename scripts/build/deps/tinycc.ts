@@ -82,6 +82,9 @@ export const tinycc: Dependency = {
       },
     };
 
+    // Half the size of -O3. The code that TinyCC generates is the same.
+    if (cfg.release) spec.cflags!.push("-Os");
+
     // clang-cl is noisy about tinycc's old-C idioms.
     if (cfg.windows) spec.cflags!.push("-w");
 

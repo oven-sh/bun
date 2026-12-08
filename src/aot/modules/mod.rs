@@ -13,7 +13,6 @@ mod kept_frames_tests;
 mod known_members;
 mod link_lookups;
 mod module_set;
-mod names_of_import_calls;
 mod names_of_mocks;
 mod namespace_members;
 mod order;
@@ -785,7 +784,6 @@ fn bind_scanned_modules(
             evaluating_sites,
             unread_sites: imports.unread_sites,
             destructured_holders: imports.destructured_holders,
-            patterns_of_import_calls: imports.patterns_of_import_calls,
             holders: imports.holders,
             holders_by_call: OnceLock::new(),
             answer_members: imports.answer_members,

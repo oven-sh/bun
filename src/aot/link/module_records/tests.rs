@@ -800,9 +800,6 @@ fn export_has_an_entry_where_the_object_of_the_module_is_asked_for_it() {
     assert!(record_named(&program, "library.js").exports.is_empty());
     let main = "import * as library from './library.js';\nconsole.log(library.read);\n";
     let program = link_program_without_bun_modules(&[("main.js", main), library]);
-    assert!(record_named(&program, "library.js").exports.is_empty());
-    let main = "import * as library from './library.js';\nconst copy = library;\nconsole.log(copy.read);\n";
-    let program = link_program_without_bun_modules(&[("main.js", main), library]);
     let record = record_named(&program, "library.js");
     assert_eq!(export_names(&program, record), [b"read"]);
     for export in &record.exports {

@@ -132,6 +132,8 @@ Bun supports npm's `"overrides"` and Yarn's `"resolutions"` in `package.json`. B
 }
 ```
 
+To add a dependency or peer dependency that a third-party package forgot to declare, use pnpm's and Yarn's `"packageExtensions"`. See [package extensions](/pm/package-extensions).
+
 ---
 
 ## Global packages
@@ -164,19 +166,24 @@ To install in production mode (without `devDependencies`):
 bun install --production
 ```
 
-`--production` implies `--frozen-lockfile`. It only controls what gets installed. `devDependencies` already in `node_modules` from an earlier install stay there. Use [`bun prune --production`](/pm/cli/prune) to remove them.
+`--production` implies `--frozen-lockfile`. It only changes what gets installed: `devDependencies` already in `node_modules` from an earlier install stay there. Use [`bun prune --production`](/pm/cli/prune) to remove them.
 
-For reproducible installs, use `--frozen-lockfile`. Bun installs the exact versions specified in the lockfile and does not update it. If your `package.json` disagrees with `bun.lock`, Bun exits with an error.
+For reproducible installs, use `--frozen-lockfile`. Bun installs the exact versions in `bun.lock` and doesn't update it.
 
 ```bash terminal icon="terminal"
 bun install --frozen-lockfile
 ```
 
-Bun does not enable `--frozen-lockfile` automatically in CI; pass the flag or use `bun ci`. If there is no lockfile at all, `--frozen-lockfile` installs from `package.json` without writing one.
+The install fails when an edit to `package.json` adds a package, removes one or changes a version. The error names the first dependency that changed. Run `bun install` and commit the new `bun.lock` to fix it. Edits that keep every package at its locked version are fine, such as changing `^1.0.0` to `>=1.0.0`, moving a dependency to another group, or changing a workspace's `version` or `scripts`.
 
-`--frozen-lockfile` works on a pruned monorepo checkout (e.g. `turbo prune` output, or a Docker context with only some workspace folders copied in). If a workspace listed in `bun.lock` is missing its `package.json` on disk, Bun skips it with a `note:` and does not install its exclusive dependencies. If a remaining workspace depends on a skipped one, the install fails.
+Bun doesn't turn on `--frozen-lockfile` in CI by itself. Pass the flag or use `bun ci`. To check the lockfile without installing anything, run `bun install --frozen-lockfile --dry-run`.
 
-To validate the lockfile without installing, use `bun install --frozen-lockfile --dry-run`.
+| Situation                                                                       | What `--frozen-lockfile` does                                                                                                                          |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| No lockfile                                                                     | Installs from `package.json` and writes no lockfile                                                                                                    |
+| A `package-lock.json`, `yarn.lock` or `pnpm-lock.yaml`, but no `bun.lock`       | Migrates it in memory, and fails if it doesn't match `package.json`. It writes nothing, so run `bun install` once without the flag to write `bun.lock` |
+| A workspace in `bun.lock` has no `package.json` on disk, as after `turbo prune` | Skips that workspace with a `note:`, and fails if another workspace depends on it                                                                      |
+| A `file:` folder's dependencies changed                                         | Prints a warning and installs what's locked                                                                                                            |
 
 ### Offline installs
 
@@ -190,7 +197,11 @@ bun install --prefer-offline
 bun install --offline
 ```
 
-`--prefer-offline` is also what `install.prefer = "offline"` in `bunfig.toml` selects; `install.offline = true` is the config form of `--offline`. With a complete restored cache, `--offline --frozen-lockfile` makes a CI install fully deterministic and network-free; `--prefer-offline` still fetches whatever the cache is missing.
+In `bunfig.toml`, `install.prefer = "offline"` is `--prefer-offline` and `install.offline = true` is `--offline`.
+
+With a complete cache from an earlier run, `--offline --frozen-lockfile` installs without the network. `--prefer-offline` still downloads what the cache is missing.
+
+An install is only sure to cache the packages it puts in `node_modules`, so an install with `--production` or `--omit` can leave the rest out. To warm the cache for `--offline`, run an install that installs at least the same packages, on the same platform. `--offline` skips an optional dependency that isn't cached.
 
 See [lockfile](/pm/lockfile) for more on `bun.lock`.
 
@@ -210,6 +221,8 @@ bun install --omit dev
 bun install --omit=dev --omit=peer --omit=optional
 ```
 
+A package listed under both `devDependencies` and optional `peerDependencies` is left out by `--omit dev` and `--production`, unless an installed package still depends on it.
+
 ---
 
 ## Dry run
@@ -219,6 +232,15 @@ To perform a dry run, without installing anything:
 ```bash terminal icon="terminal"
 bun install --dry-run
 ```
+
+Bun resolves the dependency tree and lists every package in it, installed already or not. During a dry run, Bun does not:
+
+- install packages into `node_modules`
+- change an existing `package.json`
+- write `bun.lock` or `yarn.lock`
+- run your project's lifecycle scripts
+
+To write `yarn.lock`, run `bun install --yarn` without `--dry-run`.
 
 ---
 
@@ -282,7 +304,14 @@ To protect against supply chain attacks where malicious packages are quickly pub
 ```bash terminal icon="terminal"
 # Only install package versions published at least 3 days ago
 bun add @types/bun --minimum-release-age 259200 # seconds
+
+# Exempt packages from the age gate (comma-separated, or repeat the flag)
+bun install --minimum-release-age 259200 --minimum-release-age-excludes @types/node,typescript@5.4.5
 ```
+
+A number is in seconds. The flag and `minimumReleaseAge` also take a number with a unit: `90m`, `12 hours`, `3d`, `2 weeks`.
+
+`--minimum-release-age-excludes` takes the same entries as `minimumReleaseAgeExcludes` below and replaces that list.
 
 You can also configure this in `bunfig.toml`:
 
@@ -291,19 +320,20 @@ You can also configure this in `bunfig.toml`:
 # Only install package versions published at least 3 days ago
 minimumReleaseAge = 259200 # seconds
 
-# Exclude trusted packages from the age gate
-minimumReleaseAgeExcludes = ["@types/node", "typescript"]
+# Exclude trusted packages, or individual versions you have vetted, from the age gate
+minimumReleaseAgeExcludes = ["@types/node", "typescript@5.4.5", "esbuild@0.21.4 || 0.21.5"]
 ```
 
-When the minimum age filter is active:
+`minimumReleaseAgeExcludes` takes two kinds of entries:
 
-- It only affects new package resolution; existing packages in `bun.lock` remain unchanged
-- Bun filters all dependencies (direct and transitive) to meet the age requirement when resolving them
-- When the age gate blocks versions, a stability check detects rapid bugfix patterns
-  - If multiple versions were published close together just outside your age gate, Bun extends the filter to skip those potentially unstable versions and selects an older, more mature version
-  - The check searches up to 7 days past the age gate; if releases are still rapid beyond that, Bun ignores the stability check
-  - Exact version requests (like `package@1.1.1`) still respect the age gate but bypass the stability check
-- Bun treats versions without a `time` field as passing the age check (the npm registry should always provide timestamps)
+- A package name, such as `"typescript"`, exempts every version of the package.
+- A name with exact versions, such as `"typescript@5.4.5"` or `"esbuild@0.21.4 || 0.21.5"`, exempts only those versions, so you can take one release early. An entry with a range, such as `"typescript@^5"`, is ignored with a warning.
+
+The gate applies to direct and transitive dependencies when Bun resolves a version. Versions already in `bun.lock` stay as they are.
+
+When the gate holds back the newest versions and several releases came out close together just before the cutoff, Bun skips those too and picks an older version, because releases in quick succession are often bug fixes. It looks at most 7 days further back, and ignores the check if releases are still that close together. An exact version request, such as `package@1.1.1`, and an exempted version skip this check.
+
+A version that has no `time` in the registry passes the gate. A version whose `time` isn't a valid date is blocked.
 
 For more advanced security scanning, including integration with services and custom filtering, see the [Security Scanner API](/pm/security-scanner-api).
 
@@ -373,12 +403,16 @@ Environment variables take priority over `bunfig.toml`.
 | `BUN_CONFIG_SKIP_SAVE_LOCKFILE`    | Don’t save a lockfile                                     |
 | `BUN_CONFIG_SKIP_LOAD_LOCKFILE`    | Don’t load a lockfile                                     |
 | `BUN_CONFIG_SKIP_INSTALL_PACKAGES` | Don’t install any packages                                |
+| `BUN_CONFIG_HTTP_RETRY_COUNT`      | How often a failed request is retried (default: 5)        |
+| `BUN_CONFIG_HTTP_RETRY_BACKOFF`    | Wait before the first retry, in ms (default: 50)          |
+
+Bun retries a request after a connection failure or a 408, 429 or 5xx response. The wait doubles each time, up to 40 times the first wait, and a longer `Retry-After` is honored up to 60 seconds. `bun info`, `bun pm whoami`, `bun pm diff`, `bun audit` and [auto-install](/runtime/auto-install) don't retry a timeout or a 501. `bun publish` never retries an upload.
 
 Bun uses the fastest installation method available on the target platform: `clonefile` on macOS and `hardlink` on Linux and Windows. You can change the installation method with the `--backend` flag. When unavailable or on error, `clonefile` and `hardlink` fall back to a platform-specific implementation of copying files.
 
 Bun stores installed packages from npm in `~/.bun/install/cache/${name}@${version}`. If the semver version has a `build` or a `pre` tag, Bun replaces it with a hash of that value. This reduces the chances of errors from long file paths, but complicates figuring out where a package was installed on disk.
 
-When the `node_modules` folder exists, Bun decides whether to install a package by checking that the `"name"` and `"version"` in its `package.json` at the expected `node_modules` location match the expected name and version. It uses a custom JSON parser which stops parsing as soon as it finds `"name"` and `"version"`.
+When the `node_modules` folder exists, Bun decides whether to install a package from what is already there. The hoisted linker checks that the `"name"` and `"version"` in the `package.json` at the expected `node_modules` location match the expected name and version. The isolated linker checks only that the package's [store entry](/pm/isolated-installs#resolution-algorithm) exists.
 
 When a `bun.lock` doesn’t exist or `package.json` has changed dependencies, Bun downloads and extracts tarballs eagerly while resolving.
 
@@ -434,25 +468,49 @@ jobs:
 
 ## Platform-specific dependencies?
 
-Bun stores normalized `cpu` and `os` values from npm in the lockfile, along with the resolved packages. It skips downloading, extracting, and installing packages disabled for the current target at runtime. This means the lockfile doesn't change between platforms/architectures even if the packages ultimately installed do change.
+Bun stores normalized `cpu`, `os` and `libc` values from npm in the lockfile, along with the resolved packages. It skips downloading, extracting, and installing packages disabled for the current target at runtime. This means the lockfile doesn't change between platforms/architectures even if the packages ultimately installed do change.
 
-### `--cpu` and `--os` flags
+Native packages such as `@rollup/rollup-linux-x64-gnu` and `@rollup/rollup-linux-x64-musl` use the `libc` field (`"glibc"` or `"musl"`) to tell the two Linux variants apart. Bun checks it only in `optionalDependencies`, where these variants are listed. npm only sends `libc` in a package's full metadata, which Bun requests for names that contain `linux`, `musl` or `glibc`.
+
+On Linux, Bun installs the variant for the libc it was built for: glibc for the regular build, musl for the `-musl` build. On other operating systems it doesn't check `libc`. The `--libc` flag below picks another target, for example to install for Alpine from macOS.
+
+### `--cpu`, `--os` and `--libc` flags
 
 You can override the target platform for package selection:
 
 ```bash
-bun install --cpu=x64 --os=linux
+bun install --cpu=x64 --os=linux --libc=musl
 ```
 
-These flags install packages for the specified platform instead of the current system. Use them for cross-platform builds or when preparing deployments for different environments.
+These flags install packages for the specified platform instead of the current system. Use them for cross-platform builds or when preparing deployments for different environments, for example installing on a glibc machine for an Alpine image.
 
 **Accepted values for `--cpu`**: `arm`, `arm64`, `ia32`, `mips`, `mipsel`, `ppc`, `ppc64`, `s390`, `s390x`, `x32`, `x64`
 
 **Accepted values for `--os`**: `aix`, `darwin`, `freebsd`, `linux`, `openbsd`, `sunos`, `win32`, `android`
 
+**Accepted values for `--libc`**: `glibc`, `musl`
+
+Each flag can be repeated, takes `*` to allow every value, and takes `!name` to exclude one: `--libc='*'` installs both the glibc and the musl variant.
+
 ## Peer dependencies?
 
-Bun handles peer dependencies like Yarn: `bun install` installs them automatically. If the dependency is marked optional in `peerDependenciesMeta`, Bun uses an existing dependency if possible.
+`bun install` installs peer dependencies automatically, and picks versions much like pnpm does:
+
+1. If a package above the one with the peer dependency depends on that name, the peer uses that version. "Above" means its parent, its parent's parent, and so on up to your workspace and the root `package.json`. This applies even if the version is out of range: if your app depends on `react@17`, every library that it uses gets `react@17`.
+2. Otherwise, Bun picks one version that satisfies every package with a peer dependency on that name. It prefers a version that's already installed, then the newest matching version in the registry.
+3. If no version satisfies all of them, Bun doesn't install a copy for each one, because packages like `react` or `graphql` break when two copies are loaded. Each package uses an installed version that satisfies its range if there is one. Otherwise, it shares the version that the others use, which is out of its range.
+
+The isolated linker applies these rules everywhere a package is used. The hoisted linker usually installs a package once, and that copy loads whichever version of the peer is nearest to it in `node_modules`. If another version of the peer is at the top of `node_modules`, the packages that need the peer can each get their own copy of it.
+
+If a peer dependency is marked optional in `peerDependenciesMeta`, Bun doesn't install it, but uses a version that's already installed if there is one.
+
+With `--verbose`, an install that resolves dependencies prints every peer dependency that ended up out of range:
+
+```txt
+warn: incorrect peer dependency "react@17.0.2": "react-dom@18.3.1" requires "react@^18.3.1"
+```
+
+To choose the version, add the peer to the `dependencies` in your `package.json`.
 
 ## Lockfile
 
@@ -462,6 +520,18 @@ Before Bun 1.2, the lockfile was binary and called `bun.lockb`. To upgrade an ol
 
 ## Cache
 
+Bun caches registry metadata (the manifest of each package) for 5 minutes. To fetch fresh metadata before that, for example after you publish a new version, use `--force`. For every range or tag that Bun has to resolve, it asks the registry again and rewrites the cached manifest:
+
+```bash
+bun add <pkg> --force
+# or, in a project without a lockfile
+bun install --force
+```
+
+Bun does not resolve a version that `bun.lock` already holds, and it takes an exact version such as `1.2.3` from the cached manifest, so `--force` sends no request for those. To move a package in `bun.lock` to the new version, run `bun update <pkg>`, which never reads the manifest cache.
+
+`bun install --no-cache` skips the manifest cache for one run. To turn the manifest cache off for a project, set `disableManifest = true` under `[install.cache]` in `bunfig.toml`. See [Global cache](/pm/global-cache).
+
 To delete the cache:
 
 ```bash
@@ -469,6 +539,14 @@ bun pm cache rm
 # or
 rm -rf ~/.bun/install/cache
 ```
+
+<Warning>
+  This also deletes the [global store](/pm/global-store) at `<cache>/links/`. Every project with `globalStore = true`
+  symlinks into that directory. Run `bun install` again in each of them afterwards. To refresh stale metadata, use
+  `--force` instead.
+</Warning>
+
+To delete only the packages that are older than 30 days, see [`bun pm cache prune`](/pm/cli/pm#cache).
 
 ## Platform-specific backends
 
@@ -502,7 +580,7 @@ rm -rf node_modules
 bun install --backend copyfile
 ```
 
-**`symlink`** is typically only used for `file:` dependencies internally (for example `file:../foo` and transitive `file:` dependencies). `link:` dependencies do not use this backend; Bun installs them as a single symlink to the linked directory.
+**`symlink`** symlinks each file instead of copying it. Without the flag, Bun uses it only for a package that depends on itself (`"pkg": "file:."`). Other `file:` folders are hardlinked, so their files resolve dependencies from the project's `node_modules`. A `link:` dependency is installed as one symlink to its folder.
 
 If you install with `--backend=symlink`, Node.js won't resolve node_modules of dependencies unless each dependency has its own node_modules folder or you pass `--preserve-symlinks` to `node` or `bun`. See [Node.js documentation on `--preserve-symlinks`](https://nodejs.org/api/cli.html#--preserve-symlinks).
 
@@ -520,6 +598,39 @@ These files live in `~/.bun/install/cache/*.npm`. The filename pattern is `${has
 
 Bun's usage of `Cache-Control` ignores `Age`. This improves performance, but means Bun may be about 5 minutes behind the latest package version metadata from npm.
 
+## Flags from npm, Yarn and pnpm
+
+Command lines written for npm, Yarn or pnpm keep working. `bun install`, `bun ci`, `bun add`, `bun remove` and `bun update` translate these flags:
+
+| Flag                                                           | What Bun does                                   |
+| -------------------------------------------------------------- | ----------------------------------------------- |
+| `--save-dev`, `--save-exact`, `--save-optional`, `--save-peer` | `--dev`, `--exact`, `--optional`, `--peer`      |
+| `--no-optional`, `--ignore-optional`                           | `--omit=optional`                               |
+| `--only=production`, `--only=prod`                             | `--omit=dev`                                    |
+| `--production=true`                                            | `--production`                                  |
+| `--package-lock-only`                                          | `--lockfile-only`                               |
+| `--immutable`                                                  | `--frozen-lockfile`                             |
+| `--location=global`                                            | `--global`                                      |
+| `--save-catalog`                                               | `--catalog`                                     |
+| `--shamefully-hoist`                                           | `--linker=hoisted`                              |
+| `--node-linker=hoisted`, `--install-strategy=hoisted`          | `--linker=hoisted`                              |
+| `--node-linker=isolated`, `--install-strategy=linked`          | `--linker=isolated`                             |
+| `--progress=false`                                             | `--no-progress`                                 |
+| `--loglevel=silent`                                            | `--silent`                                      |
+| `--loglevel=error`, `--loglevel=warn`                          | `--quiet`: hides the progress bar, not warnings |
+| `--loglevel=verbose`, `--loglevel=silly`                       | `--verbose`                                     |
+| `--loglevel=notice`, `--loglevel=http`, `--loglevel=info`      | Nothing: the default output                     |
+| `--no-audit`, `--no-fund`, `--no-update-notifier`              | Nothing: an install does none of these          |
+| `--legacy-peer-deps`                                           | Nothing: peers that conflict are not an error   |
+| `--ignore-engines`                                             | Nothing: `engines` is not checked               |
+| `--unsafe-perm`                                                | Nothing: scripts run as the current user        |
+| `--non-interactive`                                            | Nothing: an install asks no questions           |
+| `--prefer-frozen-lockfile`                                     | Nothing: the default                            |
+
+`--name value` works like `--name=value`. With `--legacy-peer-deps`, Bun still installs peer dependencies; use `--omit=peer` to skip them. Other flags of those tools that Bun has no equivalent for are ignored, such as `--ci`, `--no-color`, `--no-package-lock` and `--reporter=silent`. A flag that none of them has is an error, so a typo like `--frozen-lockfil` doesn't go unnoticed.
+
+`bun update` uses `--dev`, `--production` and `--no-optional` to choose what to update, so it reads some rows differently. There, `--save-exact` is `--exact` and the other `--save-*` flags do nothing, `--production=true` is an error, and `--no-optional` skips updating `optionalDependencies` but still installs them.
+
 ## pnpm migration
 
 Bun migrates projects from pnpm automatically. When Bun detects a `pnpm-lock.yaml` file and no `bun.lock` file exists, it converts the lockfile to `bun.lock` during installation. The original `pnpm-lock.yaml` file remains unmodified.
@@ -530,6 +641,8 @@ bun install
 
 Migration only runs when `bun.lock` is absent. There is currently no opt-out flag for pnpm migration.
 
+Bun writes the migrated `bun.lock` and the `package.json` changes below together, on a command that saves a lockfile, such as `bun install`, `bun add` or `bun pm migrate`. Commands that don't, such as `bun ci`, `bun install --frozen-lockfile`, `--dry-run`, `--no-save` and `bun outdated`, migrate in memory and change no files.
+
 The migration process handles:
 
 ### Lockfile Migration
@@ -537,6 +650,8 @@ The migration process handles:
 - Converts `pnpm-lock.yaml` (lockfile versions 7–9, including pnpm 11's multi-document files) to `bun.lock`
 - Preserves resolved versions and integrity hashes
 - Preserves peer dependency ranges and `peerDependenciesMeta`, so the next `bun install` leaves the migrated lockfile unchanged
+- Writes every catalog entry declared in `pnpm-workspace.yaml` to `bun.lock`, including entries no workspace uses yet (`pnpm-lock.yaml` lists only the entries in use), so the next `bun install` leaves the catalog unchanged
+- Keeps `catalog:` and `workspace:` specifiers as written and records each workspace package's version, so `bun install --frozen-lockfile` accepts the migrated lockfile and the versions pnpm locked for each workspace are the ones installed
 - Migrates git, GitHub, tarball URL, `file:`, and `npm:` alias dependencies, including transitive ones
 - Resolves pnpm named registries (`name@registry:version`) via `namedRegistries` in `pnpm-workspace.yaml`
 - Converts injected workspace packages (`dependenciesMeta.*.injected`) to ordinary workspace dependencies
@@ -545,7 +660,7 @@ The migration process handles:
 
 ### Workspace Configuration
 
-When a `pnpm-workspace.yaml` file exists, Bun migrates workspace settings to your root `package.json`:
+Bun moves the settings in `pnpm-workspace.yaml` to your root `package.json`. It does this without a `pnpm-lock.yaml` too, as long as there's no `bun.lock` yet and the root `package.json` has no `workspaces` field:
 
 ```yaml pnpm-workspace.yaml icon="file-code"
 packages:
@@ -597,11 +712,16 @@ Bun preserves dependencies that use pnpm's `catalog:` protocol:
 
 ### Configuration Migration
 
-Bun migrates the following pnpm configuration from both `pnpm-lock.yaml` and `pnpm-workspace.yaml`:
+Bun copies the following pnpm configuration into the root `package.json`:
 
-- **Overrides**: Moved from `pnpm.overrides` to root-level `overrides` in `package.json`
-- **Patched Dependencies**: Moved from `pnpm.patchedDependencies` to root-level `patchedDependencies` in `package.json`
-- **Workspace Overrides**: Applied from `pnpm-workspace.yaml` to root `package.json`
+- **Overrides**: Copied from `pnpm.overrides` to root-level `overrides` in `package.json`
+- **Patched Dependencies**: Copied from `pnpm.patchedDependencies` to root-level `patchedDependencies` in `package.json`. A key that is a bare name (`foo`) or a version range (`foo@^1.0.0`) becomes one `foo@<version>` entry for each version that `pnpm-lock.yaml` patches with it
+- **Package Extensions**: Copied from `pnpm.packageExtensions` to root-level [`packageExtensions`](/pm/package-extensions) in `package.json`
+- **Workspace Overrides**: Copied from `overrides`, `patchedDependencies` and `packageExtensions` in `pnpm-workspace.yaml` to the same root-level fields
+
+Bun leaves the `pnpm` field of `package.json` as it is. pnpm reads its configuration from that field and ignores the root-level fields, so `pnpm install --frozen-lockfile` keeps working for teammates who still use pnpm. Bun reads the root-level fields and ignores the `pnpm` field.
+
+- **Allowed build scripts**: `onlyBuiltDependencies` (from `pnpm-workspace.yaml` or `pnpm.onlyBuiltDependencies` in `package.json`) is added to [`trustedDependencies`](/pm/lifecycle) in `package.json`, so the same packages keep running their lifecycle scripts
 
 ### Requirements and limitations
 
@@ -609,10 +729,43 @@ Bun migrates the following pnpm configuration from both `pnpm-lock.yaml` and `pn
 - Workspace packages must have a `name` field in their `package.json`
 - All catalog entries referenced by dependencies must exist in the catalogs definition
 - Every workspace in `pnpm-lock.yaml` must have its `package.json` on disk (in Docker, copy them in before `bun install`)
-- Relative `link:` dependencies and git dependencies with a sub-directory (`resolution.path`) are not supported
-- If migration fails for any of these reasons, Bun prints why and resolves from scratch instead
+- Git dependencies with a sub-directory (`resolution.path`) are not supported
+- If migration fails for any of these reasons, Bun prints why and resolves from scratch instead. The `pnpm-workspace.yaml` settings above are still migrated, so workspaces, catalogs and overrides are not lost
 
-After migration, you can safely remove `pnpm-lock.yaml` and `pnpm-workspace.yaml` files.
+Once nobody on the repository uses pnpm anymore, you can remove `pnpm-lock.yaml`, `pnpm-workspace.yaml`, and the `pnpm` field of `package.json`.
+
+## Yarn migration
+
+Bun migrates a `yarn.lock` the same way when no `bun.lock` exists. Yarn v1 lockfiles and Yarn 2+ ("Berry") lockfiles, the YAML format with a `__metadata` header, are converted to `bun.lock` during `bun install` or `bun pm migrate`, and every locked version is kept. The original `yarn.lock` is left in place.
+
+A Yarn v1 lockfile that is older than `package.json` is still migrated: Bun resolves the dependencies it has no entry for and prints a warning that names them.
+
+A Yarn Berry lockfile is migrated only when Bun can keep everything it pins. If one package, patch, workspace or dependency cannot be carried over exactly, Bun prints the reason, does not migrate, and resolves from `package.json` instead (`bun pm migrate` exits with an error).
+
+For Yarn Berry lockfiles the migration handles:
+
+- npm packages, including `npm:` aliases, dist-tags, and per-package tarball URLs (`__archiveUrl`). Integrity hashes are taken from the registry, because Berry's `checksum` is a hash of Yarn's own cache archive
+- ranges in `package.json` that spell out Yarn's default protocol: `npm:^1.0.0` and `npm:next` are rewritten to `^1.0.0` and `next`
+- workspaces (from the `workspaces` globs of the root `package.json`) and `workspace:` ranges
+- `patch:` dependencies: patches in your project (for example `.yarn/patches`) are added to `patchedDependencies` in `package.json` for npm, git and tarball packages, and `patch:` ranges in `package.json` are rewritten to the plain range they patch. Yarn's builtin compatibility patches are dropped
+- `file:` folders and tarballs, tarball URLs, and git / `github:` dependencies (pinned to the locked commit)
+- `link:` dependencies, which stay links. `link:dir` is rewritten to `link:./dir`, because to Bun a bare name after `link:` is a package registered with [`bun link`](/pm/cli/link)
+- `portal:` dependencies, which are installed like `file:` dependencies. Bun does not have this protocol, so the ranges are rewritten to `file:` and a warning reports that the folder is now copied instead of linked
+- optional dependencies and peer dependencies (`dependenciesMeta` / `peerDependenciesMeta`), and `conditions` (`os` / `cpu` / `libc`)
+- `resolutions` in the root `package.json`, applied the way Yarn applies them: the first matching entry wins, and `parent@version/name` names the version the parent is locked to
+- `catalog:` ranges, read from `catalog` / `catalogs` in `.yarnrc.yml` and copied into the `workspaces` object of `package.json`
+- `packageExtensions` in `.yarnrc.yml`: the `dependencies` and `peerDependencies` they add become part of the extended packages in `bun.lock`, and the extensions are copied to `packageExtensions` in `package.json`
+- Yarn 2 and 3 lockfiles, which write ranges without quotes (`wrappy: 1`)
+
+Limitations:
+
+- a package extension built into Yarn is applied when `yarn.lock` has the entry it adds; the list is the one of Yarn 4, and the `peerDependencies` it adds are left out
+- Yarn settings such as `nodeLinker` and `supportedArchitectures` are not migrated
+- integrity hashes come from the registry manifest; Yarn's `checksum` is not checked
+
+If Yarn uses a registry of its own (`npmRegistryServer` or `npmScopes` in `.yarnrc.yml`, or `YARN_NPM_REGISTRY_SERVER`), configure the same registry in `bunfig.toml` or `.npmrc` and run the migration again. Bun reads every package's integrity hash from the registry it's configured with. Yarn fetches the `@jsr` scope from `npm.jsr.io` by default, so that scope needs the same setting.
+
+The edits to `package.json` files (rewritten ranges, `patchedDependencies`, catalogs, `packageExtensions`) are written just before `bun.lock`, by the same commands that write them for a [pnpm migration](#pnpm-migration). Every other command migrates in memory and leaves the files untouched.
 
 ---
 

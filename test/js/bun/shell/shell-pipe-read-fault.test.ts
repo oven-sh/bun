@@ -3,7 +3,7 @@
 // surfaces synchronously from inside the spawn call. The command must finish
 // with the syscall errno as its exit code, not tear state down under the spawn.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
@@ -210,7 +210,7 @@ console.log(JSON.stringify({ exitCode: r.exitCode }));
 
 // For SHELL_RECV_ONE_CHUNK + SHELL_FAIL_EPOLL_AFTER: the eager read gets one
 // chunk, then an EAGAIN whose poll re-registration fails. That error closes the
-// stream (PipeReader::detach sets process = None), and the reader then still
+// stream (PipeReader::detach sets cmd = None), and the reader then still
 // delivers the drained chunk and retries the poll, signalling the already
 // detached Cmd a second time. The child just has to stay alive long enough for
 // the (faked) EAGAIN to be plausible; the shell kills it once the Cmd finishes.
@@ -398,9 +398,9 @@ test.concurrent.skipIf(!isLinux || !cc)(
 );
 
 // Regression: the re-registration failing AFTER the eager read made progress
-// closes the stream and detaches the PipeReader (process = None), and the
+// closes the stream and detaches the PipeReader (cmd = None), and the
 // reader then still delivers the drained chunk and retries the poll, so the
-// already detached reader reaches try_signal_done_to_cmd a second time.
+// already detached reader reaches signal_done_to_cmd a second time.
 // Panicked with "assertion failed: process.is_some()".
 test.concurrent.skipIf(!isLinux || !cc)(
   "shell survives a poll re-registration failure after the eager read drained a chunk",
@@ -410,7 +410,7 @@ test.concurrent.skipIf(!isLinux || !cc)(
 );
 
 // Same re-registration failure, but raised from the poll-driven read instead
-// of the eager spawn-time one. `Readable::start_pipe_reader` holds an Arc
+// of the eager spawn-time one. The caller of `PipeReader::start` holds an Rc
 // across the eager read, but the epoll dispatch holds nothing, so when the
 // failed register_poll's on_reader_error dropped the last reference to the
 // PipeReader, read_with_fn's EAGAIN arm delivered the drained chunk to the
@@ -572,6 +572,32 @@ test.concurrent.skipIf(!isLinux || !cc)(
     expect(await runStdinBlobFixture(["SHELL_FAIL_EPOLL_IN"], "pipeline")).toEqual({
       parsed: { exitCode: ENOMEM, stderr: "", leaked: [] },
       stderr: expect.any(String),
+      exitCode: 0,
+    });
+  },
+);
+
+// JS can't make a pipe reader fail to start, so this uses the same debug-only flag as spawn-pipe-start-error.test.ts.
+test.concurrent.skipIf(!isWindows || !isDebug)(
+  "the command exits with the errno when its stdout and stderr readers fail to start",
+  async () => {
+    const fixture = /* js */ `
+import { $ } from "bun";
+const r = await $\`\${process.execPath} -e 1\`.quiet().nothrow();
+// Wait for a second child so the first child's exit callback has run. Its stdio is ignored, so it has no pipe reader.
+await Bun.spawn({ cmd: [process.execPath, "-e", "1"], stdio: ["ignore", "ignore", "ignore"] }).exited;
+console.log(JSON.stringify({ exitCode: r.exitCode, stderr: r.stderr.toString() }));
+`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", fixture],
+      env: { ...bunEnv, BUN_INTERNAL_FAIL_PIPE_READER_START: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({ exitCode: 22, stderr: "" }) + "\n",
+      stderr: "",
       exitCode: 0,
     });
   },

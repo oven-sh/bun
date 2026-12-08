@@ -1,9 +1,17 @@
 // Hardcoded module "node:_http_client"
 // This is a port of Node.js's lib/_http_client.js built on top of node:net /
-// node:tls sockets and the llhttp HTTPParser binding, matching the upstream
+// node:tls sockets and the HTTPParser binding, matching the upstream
 // implementation as closely as possible.
 // https://github.com/nodejs/node/blob/v26.3.0/lib/_http_client.js
-const { kEmptyObject, once, ConnResetException, hasObserver, startPerf, stopPerf } = require("internal/shared");
+const {
+  kEmptyObject,
+  once,
+  ConnResetException,
+  hasObserver,
+  startPerf,
+  stopPerf,
+  builtinChannel,
+} = require("internal/shared");
 const kClientRequestStatistics = Symbol("ClientRequestStatistics");
 const {
   _checkIsHttpToken: checkIsHttpToken,
@@ -16,13 +24,18 @@ const {
 } = require("node:_http_common");
 const { kUniqueHeaders, parseUniqueHeadersOption, OutgoingMessage } = require("node:_http_outgoing");
 const Agent = require("node:_http_agent");
-const { urlToHttpOptions } = require("internal/url");
-const { kOutHeaders, kNeedDrain, kProxyConfig, checkShouldUseProxy } = require("internal/http");
+const { isURL, urlToHttpOptions } = require("internal/url");
+const {
+  kOutHeaders,
+  kNeedDrain,
+  kProxyConfig,
+  checkShouldUseProxy,
+  kPerRequestCheckServerIdentity,
+} = require("internal/http");
 const { validateInteger, validateBoolean, validateString, validateOneOf } = require("internal/validators");
 const { getTimerDuration } = require("internal/timers");
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
 const finished = require("internal/streams/end-of-stream");
-const dc = require("node:diagnostics_channel");
 
 const ObjectAssign = Object.assign;
 const ObjectDefineProperty = Object.defineProperty;
@@ -30,10 +43,10 @@ const ObjectKeys = Object.keys;
 const NumberIsFinite = Number.isFinite;
 const ArrayIsArray = Array.isArray;
 
-const onClientRequestCreatedChannel = dc.channel("http.client.request.created");
-const onClientRequestStartChannel = dc.channel("http.client.request.start");
-const onClientRequestErrorChannel = dc.channel("http.client.request.error");
-const onClientResponseFinishChannel = dc.channel("http.client.response.finish");
+const onClientRequestCreatedChannel = builtinChannel("http.client.request.created");
+const onClientRequestStartChannel = builtinChannel("http.client.request.start");
+const onClientRequestErrorChannel = builtinChannel("http.client.request.error");
+const onClientResponseFinishChannel = builtinChannel("http.client.response.finish");
 
 function emitErrorEvent(request, error) {
   if (onClientRequestErrorChannel.hasSubscribers) {
@@ -57,6 +70,7 @@ function onCreateConnection(this: any, err, socket) {
 }
 
 const INVALID_PATH_REGEX = /[^\u0021-\u00ff]/;
+let perRequestCheckServerIdentityIndex = 0;
 const kError = Symbol("kError");
 const kPath = Symbol("kPath");
 // Chunks queued while parser.execute() is already running on this socket
@@ -93,10 +107,6 @@ function closeRequest(req) {
   if (req[kClientAsyncContext] !== undefined) req[kClientAsyncContext] = undefined;
   req._closed = true;
   req.emit("close");
-}
-
-function isURLInstance(input) {
-  return input != null && typeof input === "object" && input instanceof URL;
 }
 
 // When proxying a HTTP request, the following needs to be done:
@@ -152,7 +162,7 @@ function rewriteForProxiedHttp(req, reqOptions) {
 // 'e' across the response/error/destroy/close paths. Near-zero cost when off.
 const kHttpTraceCat = "node,node.http";
 const kTraceRequestActive = Symbol("kTraceRequestActive");
-let traceEvents = null;
+let traceEvents: typeof import("internal/trace_events").default;
 function traceClientResponseEnd(req) {
   if (req[kTraceRequestActive]) {
     req[kTraceRequestActive] = false;
@@ -160,7 +170,7 @@ function traceClientResponseEnd(req) {
   }
 }
 
-function ClientRequest(input, options, cb) {
+function ClientRequest(input?, options?, cb?): void {
   if (!(this instanceof ClientRequest)) {
     return new (ClientRequest as any)(input, options, cb);
   }
@@ -169,7 +179,7 @@ function ClientRequest(input, options, cb) {
   if (typeof input === "string") {
     const urlStr = input;
     input = urlToHttpOptions(new URL(urlStr));
-  } else if (isURLInstance(input)) {
+  } else if (isURL(input)) {
     // url.URL instance
     input = urlToHttpOptions(input);
   } else {
@@ -222,6 +232,17 @@ function ClientRequest(input, options, cb) {
 
   if (protocol !== expectedProtocol) {
     throw $ERR_INVALID_PROTOCOL(protocol, expectedProtocol);
+  }
+
+  // Port of nodejs/node 52a8ace880 (CVE-2026-58040), here and not in https.request() so that no route to an Agent skips it.
+  const checkServerIdentity = options.checkServerIdentity;
+  if (
+    checkServerIdentity !== undefined &&
+    protocol === "https:" &&
+    checkServerIdentity !== require("node:tls").checkServerIdentity &&
+    this.agent?.options?.checkServerIdentity === undefined
+  ) {
+    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
   }
 
   const defaultPort = options.defaultPort || this.agent?.defaultPort;

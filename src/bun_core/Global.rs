@@ -1,17 +1,17 @@
 #![allow(non_upper_case_globals, non_snake_case)]
 
-use core::ffi::{c_char, c_int};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::ffi::{CStr, c_int};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use const_format::{concatcp, formatcp};
 
 use crate::env;
 use crate::env::version_string;
 use crate::output as Output;
+#[cfg(unix)]
+use crate::signal::{DefaultAction, sigaction};
 
 use crate::USE_MIMALLOC;
-#[cfg(debug_assertions)]
-use crate::debug_allocator_data;
 // MOVE_DOWN: bun_core::ZStr → bun_core (move-in pass).
 use crate::ZStr;
 
@@ -43,6 +43,26 @@ pub fn top_level_dir() -> &'static [u8] {
     *TOP_LEVEL_DIR.read()
 }
 
+static HAS_WORKING_DIRECTORY_IN_EXECUTABLE: AtomicBool = AtomicBool::new(false);
+static WORKING_DIRECTORY_IN_EXECUTABLE: crate::RwLock<Option<&'static [u8]>> =
+    crate::RwLock::new(None);
+
+/// `process.chdir()` into a folder that only the executable holds, without a separator at its end.
+pub fn set_working_directory_in_executable(directory: Option<&'static [u8]>) {
+    let mut current = WORKING_DIRECTORY_IN_EXECUTABLE.write();
+    *current = directory;
+    HAS_WORKING_DIRECTORY_IN_EXECUTABLE.store(directory.is_some(), Ordering::Release);
+}
+
+/// Where `process.cwd()`, `path.resolve()` and the path arguments of `node:fs` and `Bun.file()` start, if not in the system's working directory.
+#[inline]
+pub fn working_directory_in_executable() -> Option<&'static [u8]> {
+    if !HAS_WORKING_DIRECTORY_IN_EXECUTABLE.load(Ordering::Acquire) {
+        return None;
+    }
+    *WORKING_DIRECTORY_IN_EXECUTABLE.read()
+}
+
 /// Set by `bun_crash_handler::init()` once it has installed its segfault
 /// handlers. `raise_ignoring_panic_handler` consults this to decide whether
 /// the crash signals need resetting to `SIG_DFL` before re-raising.
@@ -72,13 +92,6 @@ pub static WINDOWS_SEGFAULT_HANDLE: core::sync::atomic::AtomicPtr<core::ffi::c_v
 // platform-specific symbolication / SEH bits stay in bun_crash_handler (T>core).
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Slice of return addresses + cursor.
-#[derive(Clone, Copy)]
-pub struct StackTrace<'a> {
-    pub index: usize,
-    pub instruction_addresses: &'a [usize],
-}
-
 /// Fixed 31-frame stack-trace buffer.
 #[derive(Clone, Copy)]
 pub struct StoredTrace {
@@ -92,11 +105,8 @@ impl StoredTrace {
     };
 
     #[inline]
-    pub fn trace(&self) -> StackTrace<'_> {
-        StackTrace {
-            index: self.index,
-            instruction_addresses: &self.data,
-        }
+    pub fn trace(&self) -> &[usize] {
+        &self.data[..self.index.min(self.data.len())]
     }
 
     /// Capture the current call stack starting at `begin` (or the caller's return addr).
@@ -120,21 +130,6 @@ impl StoredTrace {
             }
         }
         stored
-    }
-
-    pub fn from(stack_trace: Option<&StackTrace<'_>>) -> StoredTrace {
-        match stack_trace {
-            None => StoredTrace::EMPTY,
-            Some(stack) => {
-                let mut data = [0usize; 31];
-                let items = core::cmp::min(stack.instruction_addresses.len(), 31);
-                data[..items].copy_from_slice(&stack.instruction_addresses[..items]);
-                StoredTrace {
-                    data,
-                    index: core::cmp::min(items, stack.index),
-                }
-            }
-        }
     }
 }
 
@@ -170,13 +165,9 @@ impl Default for DumpStackTraceOptions {
 /// `limits.stop_at_jsc_llint` / `skip_stdlib` / `skip_*_patterns` are accepted
 /// for signature parity but **ignored** here (they require symbol names to
 /// match against). Only `frame_count` is honoured.
-pub fn dump_stack_trace(trace: &StackTrace<'_>, limits: DumpStackTraceOptions) {
+pub fn dump_stack_trace(trace: &[usize], limits: DumpStackTraceOptions) {
     crate::output::flush();
-    let n = trace
-        .index
-        .min(trace.instruction_addresses.len())
-        .min(limits.frame_count);
-    for &addr in &trace.instruction_addresses[..n] {
+    for &addr in trace.iter().take(limits.frame_count) {
         if addr == 0 {
             break;
         }
@@ -186,9 +177,17 @@ pub fn dump_stack_trace(trace: &StackTrace<'_>, limits: DumpStackTraceOptions) {
     }
 }
 
+#[cfg(not(test))]
+bun_dispatch::declare_linked! {
+    fn __bun_crash_handler_dump_stack_trace(
+        first_address: Option<usize>,
+        limits: DumpStackTraceOptions,
+    );
+}
+
 /// Capture and dump the current call stack. Dispatches to
 /// `bun_crash_handler::dump_current_stack_trace`.
-/// The upward call is routed through a link-time `extern "Rust"`
+/// The upward call is routed through a `declare_linked!`
 /// symbol defined by `bun_crash_handler` so the function pointer lives in
 /// read-only `.text` instead of a writable `AtomicPtr` slot — memory corruption
 /// cannot redirect it. Under `cfg(test)` (this crate's standalone test binary
@@ -196,15 +195,6 @@ pub fn dump_stack_trace(trace: &StackTrace<'_>, limits: DumpStackTraceOptions) {
 pub fn dump_current_stack_trace(first_address: Option<usize>, limits: DumpStackTraceOptions) {
     #[cfg(not(test))]
     {
-        unsafe extern "Rust" {
-            // Defined `#[no_mangle] extern "Rust"` in `bun_crash_handler` and
-            // linked into every binary that depends on this crate; all args
-            // by-value, no unsafe preconditions.
-            safe fn __bun_crash_handler_dump_stack_trace(
-                first_address: Option<usize>,
-                limits: DumpStackTraceOptions,
-            );
-        }
         __bun_crash_handler_dump_stack_trace(first_address, limits)
     }
     #[cfg(test)]
@@ -236,56 +226,100 @@ pub fn sleep_forever_if_another_thread_is_crashing() {
 }
 
 // ─── SignalCode — single source of truth ──────────────────────────────────
-// Rust has no enum reflection, so the 31
+// Rust has no enum reflection, so this platform's
 // (name,number) pairs live in ONE X-macro below; every consumer — the closed
-// enum here, the open newtype in `bun_sys`, `SIGNAL_NAMES`, `from_raw`,
+// enum here (a discriminant is the platform's own number), `ALL`, `name`, `description`,
 // `from_name` — is generated from it. Never re-spell a signal pair elsewhere.
-#[macro_export]
+#[cfg(unix)]
 macro_rules! for_each_signal {
     ($cb:ident) => {
         $cb! {
-            SIGHUP = 1, SIGINT = 2, SIGQUIT = 3, SIGILL = 4, SIGTRAP = 5, SIGABRT = 6,
-            SIGBUS = 7, SIGFPE = 8, SIGKILL = 9, SIGUSR1 = 10, SIGSEGV = 11, SIGUSR2 = 12,
-            SIGPIPE = 13, SIGALRM = 14, SIGTERM = 15, SIG16 = 16, SIGCHLD = 17, SIGCONT = 18,
-            SIGSTOP = 19, SIGTSTP = 20, SIGTTIN = 21, SIGTTOU = 22, SIGURG = 23, SIGXCPU = 24,
-            SIGXFSZ = 25, SIGVTALRM = 26, SIGPROF = 27, SIGWINCH = 28, SIGIO = 29, SIGPWR = 30,
-            SIGSYS = 31,
+            SIGHUP = libc::SIGHUP, "Terminal hung up";
+            SIGINT = libc::SIGINT, "Quit request";
+            SIGQUIT = libc::SIGQUIT, "Quit request";
+            SIGILL = libc::SIGILL, "Illegal instruction";
+            SIGTRAP = libc::SIGTRAP, "Trace or breakpoint trap";
+            SIGABRT = libc::SIGABRT, "Abort";
+            SIGBUS = libc::SIGBUS, "Misaligned address error";
+            SIGFPE = libc::SIGFPE, "Floating point exception";
+            SIGKILL = libc::SIGKILL, "Forced quit";
+            SIGUSR1 = libc::SIGUSR1, "User defined signal 1";
+            SIGSEGV = libc::SIGSEGV, "Address boundary error";
+            SIGUSR2 = libc::SIGUSR2, "User defined signal 2";
+            SIGPIPE = libc::SIGPIPE, "Broken pipe";
+            SIGALRM = libc::SIGALRM, "Timer expired";
+            SIGTERM = libc::SIGTERM, "Polite quit request";
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            SIGSTKFLT = libc::SIGSTKFLT, "Stack fault";
+            SIGCHLD = libc::SIGCHLD, "Child process status changed";
+            SIGCONT = libc::SIGCONT, "Continue previously stopped process";
+            SIGSTOP = libc::SIGSTOP, "Forced stop";
+            SIGTSTP = libc::SIGTSTP, "Stop request from job control (^Z)";
+            SIGTTIN = libc::SIGTTIN, "Stop from terminal input";
+            SIGTTOU = libc::SIGTTOU, "Stop from terminal output";
+            SIGURG = libc::SIGURG, "Urgent socket condition";
+            SIGXCPU = libc::SIGXCPU, "CPU time limit exceeded";
+            SIGXFSZ = libc::SIGXFSZ, "File size limit exceeded";
+            SIGVTALRM = libc::SIGVTALRM, "Virtual timer expired";
+            SIGPROF = libc::SIGPROF, "Profiling timer expired";
+            SIGWINCH = libc::SIGWINCH, "Window size change";
+            SIGIO = libc::SIGIO, "I/O on asynchronous file descriptor is possible";
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            SIGPWR = libc::SIGPWR, "Power failure";
+            SIGSYS = libc::SIGSYS, "Bad system call";
+        }
+    };
+}
+
+// Windows: the CRT's <signal.h>, plus SIGHUP, SIGQUIT, SIGKILL and SIGWINCH from libuv's uv/win.h.
+#[cfg(not(unix))]
+macro_rules! for_each_signal {
+    ($cb:ident) => {
+        $cb! {
+            SIGHUP = 1, "Terminal hung up";
+            SIGINT = 2, "Quit request";
+            SIGQUIT = 3, "Quit request";
+            SIGILL = 4, "Illegal instruction";
+            SIGABRT = 22, "Abort";
+            SIGFPE = 8, "Floating point exception";
+            SIGKILL = 9, "Forced quit";
+            SIGSEGV = 11, "Address boundary error";
+            SIGTERM = 15, "Polite quit request";
+            SIGWINCH = 28, "Window size change";
         }
     };
 }
 
 macro_rules! __define_signal_code {
-    ($($name:ident = $n:literal),* $(,)?) => {
-        /// Signal name table. Index = POSIX signal number; `[0]` is "" sentinel
-        /// (callers range-check `1..=31`). Generated from `for_each_signal!`.
-        pub const SIGNAL_NAMES: [&str; 32] = ["", $(stringify!($name),)*];
-
-        /// Closed `#[repr(u8)]` enum over `1..=31` (the open newtype lives in
-        /// `bun_sys::SignalCode`). Generated from `for_each_signal!`.
-        #[repr(u8)]
+    ($($(#[$cfg:meta])* $name:ident = $n:expr, $desc:literal;)*) => {
+        /// This platform's named signals and their numbers; `bun_sys::SignalCode` holds any number.
+        #[repr(i32)]
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         #[allow(clippy::upper_case_acronyms)]
-        pub enum SignalCode { $($name = $n,)* }
+        pub enum SignalCode { $($(#[$cfg])* $name = $n,)* }
 
         impl SignalCode {
             pub const DEFAULT: SignalCode = SignalCode::SIGTERM;
 
-            /// Raw signal number → variant for the closed `1..=31` range;
-            /// `None` for `0` or anything outside it.
-            #[inline]
-            pub const fn from_raw(n: u8) -> Option<SignalCode> {
-                match n { $($n => Some(Self::$name),)* _ => None }
-            }
+            /// Every variant, in table order.
+            pub const ALL: &'static [SignalCode] = &[$($(#[$cfg])* Self::$name,)*];
 
             /// Signal name — every variant is named (enum is exhaustive).
             #[inline]
-            pub fn name(self) -> &'static str { SIGNAL_NAMES[self as u8 as usize] }
+            pub fn name(self) -> &'static str {
+                match self { $($(#[$cfg])* Self::$name => stringify!($name),)* }
+            }
+
+            /// From https://github.com/fish-shell/fish-shell/blob/00ffc397b493f67e28f18640d3de808af29b1434/fish-rust/src/signal.rs#L420
+            pub fn description(self) -> &'static str {
+                match self { $($(#[$cfg])* Self::$name => $desc,)* }
+            }
 
             /// Name-bytes → variant.
             /// 31-arm match; the optimizer turns it into a small string switch.
             #[inline]
             pub fn from_name(s: &[u8]) -> Option<SignalCode> {
-                match s { $(_ if s == stringify!($name).as_bytes() => Some(Self::$name),)* _ => None }
+                match s { $($(#[$cfg])* _ if s == stringify!($name).as_bytes() => Some(Self::$name),)* _ => None }
             }
         }
     };
@@ -293,69 +327,9 @@ macro_rules! __define_signal_code {
 for_each_signal!(__define_signal_code);
 
 impl SignalCode {
-    /// This table uses Linux numbering; returns the current platform's number
-    /// (they differ on macOS/BSD), or `None` when the platform lacks the signal.
-    pub fn platform_number(self) -> Option<i32> {
-        #[cfg(unix)]
-        {
-            use SignalCode as S;
-            Some(match self {
-                S::SIGHUP => libc::SIGHUP,
-                S::SIGINT => libc::SIGINT,
-                S::SIGQUIT => libc::SIGQUIT,
-                S::SIGILL => libc::SIGILL,
-                S::SIGTRAP => libc::SIGTRAP,
-                S::SIGABRT => libc::SIGABRT,
-                S::SIGBUS => libc::SIGBUS,
-                S::SIGFPE => libc::SIGFPE,
-                S::SIGKILL => libc::SIGKILL,
-                S::SIGUSR1 => libc::SIGUSR1,
-                S::SIGSEGV => libc::SIGSEGV,
-                S::SIGUSR2 => libc::SIGUSR2,
-                S::SIGPIPE => libc::SIGPIPE,
-                S::SIGALRM => libc::SIGALRM,
-                S::SIGTERM => libc::SIGTERM,
-                S::SIG16 => return None,
-                S::SIGCHLD => libc::SIGCHLD,
-                S::SIGCONT => libc::SIGCONT,
-                S::SIGSTOP => libc::SIGSTOP,
-                S::SIGTSTP => libc::SIGTSTP,
-                S::SIGTTIN => libc::SIGTTIN,
-                S::SIGTTOU => libc::SIGTTOU,
-                S::SIGURG => libc::SIGURG,
-                S::SIGXCPU => libc::SIGXCPU,
-                S::SIGXFSZ => libc::SIGXFSZ,
-                S::SIGVTALRM => libc::SIGVTALRM,
-                S::SIGPROF => libc::SIGPROF,
-                S::SIGWINCH => libc::SIGWINCH,
-                S::SIGIO => libc::SIGIO,
-                #[cfg(target_os = "linux")]
-                S::SIGPWR => libc::SIGPWR,
-                #[cfg(not(target_os = "linux"))]
-                S::SIGPWR => return None,
-                S::SIGSYS => libc::SIGSYS,
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            // Windows numbering: CRT <signal.h> plus libuv's synthetic SIGHUP/SIGQUIT/SIGKILL/
-            // SIGWINCH (vendor/libuv/include/uv/win.h). The enum discriminants are Linux numbers
-            // and must not leak here (SIGABRT is 22 on Windows, not 6).
-            use SignalCode as S;
-            match self {
-                S::SIGHUP => Some(1),
-                S::SIGINT => Some(2),
-                S::SIGQUIT => Some(3),
-                S::SIGILL => Some(4),
-                S::SIGABRT => Some(22),
-                S::SIGFPE => Some(8),
-                S::SIGKILL => Some(9),
-                S::SIGSEGV => Some(11),
-                S::SIGTERM => Some(15),
-                S::SIGWINCH => Some(28),
-                _ => None,
-            }
-        }
+    /// `None` when this platform has no name for `n` (Linux real-time signals, macOS SIGEMT, 0).
+    pub fn from_number(n: i32) -> Option<SignalCode> {
+        Self::ALL.iter().copied().find(|signal| *signal as i32 == n)
     }
 }
 
@@ -611,14 +585,14 @@ pub fn set_thread_name(name: &ZStr) {
     {
         // SAFETY: macOS pthread_setname_np takes the current thread implicitly.
         unsafe {
-            let _ = libc::pthread_setname_np(name.as_ptr().cast::<c_char>());
+            let _ = libc::pthread_setname_np(name.as_ptr());
         }
     }
     #[cfg(target_os = "freebsd")]
     {
         // SAFETY: FreeBSD signature is (pthread_t, const char*).
         unsafe {
-            libc::pthread_set_name_np(libc::pthread_self(), name.as_ptr().cast::<c_char>());
+            libc::pthread_set_name_np(libc::pthread_self(), name.as_ptr());
         }
     }
     #[cfg(windows)]
@@ -676,49 +650,36 @@ fn run_exit_callbacks() {
     }
 }
 
-static IS_EXITING: AtomicBool = AtomicBool::new(false);
-
-#[unsafe(no_mangle)]
-extern "C" fn bun_is_exiting() -> c_int {
-    is_exiting() as c_int
-}
-
-fn is_exiting() -> bool {
-    IS_EXITING.load(Ordering::Relaxed)
-}
-
-// libc process-termination entry points used by `exit` /
+// libc's ways to end or signal this process, for other crates and `exit` /
 // `raise_ignoring_panic_handler_raw` below. All take by-value `c_int` or no
 // args and are `noreturn`/kernel-validated — no memory-safety preconditions,
 // so `safe fn` discharges the link-time proof and the call sites are plain
 // calls. `#[link_name]` avoids colliding with this module's own `pub fn exit`.
 #[allow(suspicious_runtime_symbol_definitions)] // signatures are ABI-identical; `safe fn` is intentional (above)
 unsafe extern "C" {
+    #[cfg(windows)]
     #[link_name = "abort"]
     safe fn libc_abort() -> !;
+    #[cfg(windows)]
     #[link_name = "raise"]
     safe fn libc_raise(sig: c_int) -> c_int;
     #[cfg(unix)]
     #[link_name = "exit"]
     safe fn libc_exit(code: c_int) -> !;
+    #[cfg(not(windows))]
+    pub safe fn _exit(code: c_int) -> !;
     #[cfg(all(unix, not(target_os = "macos")))]
     safe fn quick_exit(code: c_int) -> !;
 }
 
 /// Flushes stdout and stderr (in exit/quick_exit callback) and exits with the given code.
 pub fn exit(code: u32) -> ! {
-    IS_EXITING.store(true, Ordering::Relaxed);
     // MOVE_DOWN: bun_analytics::features → bun_core (move-in pass).
     crate::features::EXITED.fetch_add(1, Ordering::Relaxed);
 
     // If we are crashing, allow the crash handler to finish it's work.
     // MOVE_DOWN: bun_crash_handler::sleep_forever_if_another_thread_is_crashing → bun_core.
     crate::sleep_forever_if_another_thread_is_crashing();
-
-    #[cfg(debug_assertions)]
-    {
-        debug_assert!(debug_allocator_data::deinit_ok());
-    }
 
     // Flush output before exiting to ensure all messages are visible
     Output::flush();
@@ -766,51 +727,54 @@ pub fn raise_ignoring_panic_handler_raw(sig: c_int) -> ! {
     // signals (we never installed over them); on Windows remove the VEH.
     #[cfg(unix)]
     if CRASH_HANDLER_INSTALLED.load(Ordering::Relaxed) && !crate::env::ENABLE_ASAN {
-        // SAFETY: zeroed sigaction with SIG_DFL is a valid disposition.
-        unsafe {
-            let mut act: libc::sigaction = crate::ffi::zeroed();
-            act.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&raw mut act.sa_mask);
-            for s in CRASH_HANDLER_SIGNALS {
-                let _ = libc::sigaction(s, &raw const act, core::ptr::null_mut());
-            }
+        let act = DefaultAction::default();
+        for s in CRASH_HANDLER_SIGNALS {
+            let _ = sigaction(s, Some(&act), None);
         }
     }
     #[cfg(windows)]
     if CRASH_HANDLER_INSTALLED.load(Ordering::Relaxed) && !crate::env::ENABLE_ASAN {
         let handle = WINDOWS_SEGFAULT_HANDLE.swap(core::ptr::null_mut(), Ordering::Relaxed);
         if !handle.is_null() {
-            // `Handle` is an opaque cookie returned by
-            // `AddVectoredExceptionHandler`; the kernel validates it and
-            // returns 0 on a stale/garbage value — no memory-safety
-            // preconditions, so `safe fn` discharges the link-time proof.
-            unsafe extern "system" {
-                safe fn RemoveVectoredExceptionHandler(Handle: *mut core::ffi::c_void) -> u32;
-                safe fn SetUnhandledExceptionFilter(
-                    f: Option<unsafe extern "system" fn(*mut core::ffi::c_void) -> i32>,
-                ) -> Option<unsafe extern "system" fn(*mut core::ffi::c_void) -> i32>;
+            use crate::windows_sys::kernel32;
+            // SAFETY: the handlers are the crash handler's, and nothing relies on them to resume.
+            unsafe {
+                let _ = kernel32::RemoveVectoredExceptionHandler(handle);
+                let _ = kernel32::SetUnhandledExceptionFilter(None);
             }
-            let _ = RemoveVectoredExceptionHandler(handle);
-            let _ = SetUnhandledExceptionFilter(None);
         }
     }
 
-    // clear signal handler
     #[cfg(not(windows))]
-    {
-        // SAFETY: zeroed sigset + SIG_DFL handler is a valid Sigaction.
-        unsafe {
-            let mut sa: libc::sigaction = crate::ffi::zeroed();
-            sa.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&raw mut sa.sa_mask);
-            sa.sa_flags = libc::SA_RESETHAND;
-            let _ = libc::sigaction(sig, &raw const sa, core::ptr::null_mut());
-        }
-    }
+    raise_default_action(sig);
 
-    // kill self — `raise`/`abort` have no preconditions (see `safe fn` decls above).
-    let _ = libc_raise(sig);
-    libc_abort();
+    #[cfg(windows)]
+    {
+        // kill self; `raise` has no preconditions (see the `safe fn` decl above).
+        let _ = libc_raise(sig);
+        // The CRT's raise() returns for SIGTERM and for signals it doesn't recognize.
+        libc_abort()
+    }
+}
+
+/// Kills the process with `sig`'s default action. Exits with 128 + `sig` if the kernel discards
+/// the signal (PID 1 in a pid namespace). Async-signal-safe.
+#[cfg(not(windows))]
+pub fn raise_default_action(sig: c_int) -> ! {
+    let _ = sigaction(sig, Some(&DefaultAction::default()), None);
+
+    // raise() only makes a blocked signal pending, and `sig` is blocked inside its own handler.
+    crate::signal::unblock(sig);
+
+    crate::signal::raise(sig);
+    _exit(128 + sig)
+}
+
+/// Exposes `raise_default_action` to C++ (`onExitSignal` in c-bindings.cpp).
+#[cfg(not(windows))]
+#[unsafe(no_mangle)]
+extern "C" fn Bun__raiseDefaultAction(sig: c_int) -> ! {
+    raise_default_action(sig)
 }
 
 #[derive(Default)]
@@ -847,12 +811,76 @@ pub fn crash() -> ! {
 
 pub const user_agent: &str = concatcp!("Bun/", package_json_version);
 
-#[repr(transparent)]
-pub struct SyncCStr(pub *const c_char);
-// SAFETY: points into a `'static` string literal; the pointer is never mutated.
-unsafe impl Sync for SyncCStr {}
+const USER_AGENT_Z: &str = concatcp!(user_agent, "\0");
+/// A `const char*` to C++: a reference to an array is one pointer wide.
 #[unsafe(no_mangle)]
-static Bun__userAgent: SyncCStr = SyncCStr(concatcp!(user_agent, "\0").as_ptr().cast::<c_char>());
+static Bun__userAgent: &[u8; USER_AGENT_Z.len()] = USER_AGENT_Z.as_bytes().as_array().unwrap();
+
+const CA_STORE_FLAGS: [&CStr; 3] = [c"--use-system-ca", c"--use-openssl-ca", c"--use-bundled-ca"];
+
+pub fn is_ca_store_flag(arg: &[u8]) -> bool {
+    CA_STORE_FLAGS.iter().any(|flag| flag.to_bytes() == arg)
+}
+
+/// Index into `CA_STORE_FLAGS`, or its length. `Relaxed` is enough: it is written while the arguments are parsed, before there is another thread.
+static PASSED_CA_STORE_FLAG: AtomicU8 = AtomicU8::new(CA_STORE_FLAGS.len() as u8);
+
+/// The one of `CA_STORE_FLAGS` that was passed, to pass on to a `bun` that this process spawns.
+pub fn ca_store_flag() -> Option<&'static ZStr> {
+    let index = PASSED_CA_STORE_FLAG.load(Ordering::Relaxed);
+    CA_STORE_FLAGS
+        .get(usize::from(index))
+        .copied()
+        .map(ZStr::from_cstr)
+}
+
+/// Handles `CA_STORE_FLAGS`. Exits with an error if more than one is passed.
+pub fn set_ca_store_from_flags(has_flag: impl Fn(&'static [u8]) -> bool) {
+    let passed = CA_STORE_FLAGS.map(|flag| has_flag(flag.to_bytes()));
+    let count = passed.iter().filter(|&&passed| passed).count();
+    if count > 1 {
+        crate::pretty_errorln!(
+            "<r><red>error<r>: choose exactly one of --use-system-ca, --use-openssl-ca, or --use-bundled-ca"
+        );
+        exit(1);
+    }
+    let index = passed.iter().position(|&passed| passed);
+    PASSED_CA_STORE_FLAG.store(index.unwrap_or(passed.len()) as u8, Ordering::Relaxed);
+}
+
+/// The roots in the default certificate store, besides `NODE_EXTRA_CA_CERTS` and OpenSSL's default paths.
+#[repr(C)]
+struct DefaultCASources {
+    bundled: bool,
+    system: bool,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__defaultCASources() -> DefaultCASources {
+    let (bundled, system) = match ca_store_flag().map(ZStr::as_bytes) {
+        Some(b"--use-system-ca") => (true, true),
+        // Node exits if `NODE_USE_SYSTEM_CA=1` comes with this flag. Here a `.env` file can set the variable for the processes that this one spawns, which get the flag too.
+        Some(b"--use-openssl-ca") => (false, false),
+        // Read when asked, not at startup: a compiled executable parses no flags.
+        _ => (
+            true,
+            crate::env_var::NODE_USE_SYSTEM_CA.get().unwrap_or(false),
+        ),
+    };
+    DefaultCASources { bundled, system }
+}
+
+/// The `tls.getCACertificates()` types that are part of `"default"`. OpenSSL's default paths have no type, as in Node.
+pub fn default_ca_certificate_types() -> impl Iterator<Item = &'static str> {
+    let sources = Bun__defaultCASources();
+    [
+        (sources.bundled, "bundled"),
+        (sources.system, "system"),
+        (true, "extra"),
+    ]
+    .into_iter()
+    .filter_map(|(used, name)| used.then_some(name))
+}
 
 /// Prevent the linker from dead-code-eliminating `#[no_mangle]` symbols that are
 /// only ever called from C/C++ (so rustc sees no Rust caller). Expands to one
@@ -876,6 +904,8 @@ extern "C" fn Bun__onExit() {
     run_exit_callbacks();
     Output::flush();
     crate::keep_symbols!(Bun__atexit);
+    #[cfg(not(windows))]
+    crate::keep_symbols!(Bun__raiseDefaultAction);
 
     Output::source::stdio::restore();
 }

@@ -401,7 +401,11 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
             return Ok(Err(name_too_long(root_path)));
         }
         let opened = match self.walker.bound_root.take() {
-            Some(bound) => A::open(&bound)?,
+            Some(bound) => match A::open(&bound)? {
+                // A directory above the working directory that the process cannot search: `cwd` opens without going through it.
+                Err(err) if err.get_errno() == E::EACCES => A::open(&Path::from(root_path))?,
+                opened => opened,
+            },
             None => A::open(&Path::from(root_path))?,
         };
         let cwd_fd = match opened {

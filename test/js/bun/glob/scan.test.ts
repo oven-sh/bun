@@ -1467,6 +1467,19 @@ describe.concurrent("scan() with a relative cwd", () => {
           return await list(new Bun.Glob("*").scan({ cwd: "sub" }));
         },
 
+        // The working directory is below a directory that the process cannot search.
+        async unsearchable() {
+          fs.mkdirSync("above/below/sub", { recursive: true });
+          fs.writeFileSync("above/below/sub/in-sub.txt", "");
+          process.chdir("above/below");
+          fs.chmodSync(path.join(root, "above"), 0o000);
+          try {
+            return await list(new Bun.Glob("*").scan({ cwd: "sub" }));
+          } finally {
+            fs.chmodSync(path.join(root, "above"), 0o755);
+          }
+        },
+
         // A relative cwd that exists, and that is too long once the working directory is in front of it.
         async long() {
           let relative = "";
@@ -1544,7 +1557,7 @@ describe.concurrent("scan() with a relative cwd", () => {
 
   // The ones below are what resolving the cwd at the call must not change.
 
-  // A removed directory has no path, and ".." still resolves from it.
+  // A removed directory has no path. Only Linux is known to resolve ".." from one.
   test.skipIf(!isLinux)("lists the parent of a working directory that is removed", async () => {
     expect(await run(["removed"], { holdPool: true })).toEqual({
       result: Array(6).fill("fixture.js,worker.js"),
@@ -1556,6 +1569,15 @@ describe.concurrent("scan() with a relative cwd", () => {
   // Windows does not rename the working directory of a process.
   test.skipIf(isWindows)("lists below the working directory after another directory took its name", async () => {
     expect(await run(["renamed"], { holdPool: false })).toEqual({ result: "in-a.txt", stderr: "", exitCode: 0 });
+  });
+
+  // Root ignores the mode bits, and chmod on Windows cannot make a directory unsearchable.
+  test.skipIf(isWindows || isRoot)("lists below a working directory that has an unsearchable ancestor", async () => {
+    expect(await run(["unsearchable"], { holdPool: false })).toEqual({
+      result: "in-sub.txt",
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   // Only Linux opens a relative path of 4,000 bytes.

@@ -1531,7 +1531,7 @@ describe("RSA spki/pkcs8 import with bytes after the DER structure", () => {
     ]);
     const gcmParams = () => ({ name: "AES-GCM", iv: crypto.getRandomValues(new Uint8Array(12)) });
     const kwKey = await crypto.subtle.generateKey({ name: "AES-KW", length: 256 }, false, ["wrapKey", "unwrapKey"]);
-    // AES-KW wraps a multiple of 8 bytes, so a caller without AES-KWP pads the DER with zeros.
+    // AES-KW wraps a multiple of 8 bytes. PKCS #11 CKM_AES_KEY_WRAP pads a private key with zeros to get there.
     const wrapZeroPadded = async (bytes: Uint8Array) => {
       const padded = withTail(bytes, new Uint8Array(8 - (bytes.length % 8)));
       const carrier = await crypto.subtle.importKey("raw", padded, { name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
@@ -1569,21 +1569,27 @@ describe("RSA spki/pkcs8 import with bytes after the DER structure", () => {
 
   it("checks the usages first, then the key data, then the key type and empty usages", async () => {
     const ed = (await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"])) as CryptoKeyPair;
-    const ed25519 = new Uint8Array(await crypto.subtle.exportKey("spki", ed.publicKey));
+    const ed25519 = {
+      spki: new Uint8Array(await crypto.subtle.exportKey("spki", ed.publicKey)),
+      pkcs8: new Uint8Array(await crypto.subtle.exportKey("pkcs8", ed.privateKey)),
+    };
     expect({
       tailAndWrongUsage: await outcome(
         crypto.subtle.importKey("spki", withTail(der.spki, [0x00]), oaep, true, ["sign"]),
       ),
       tailAndNoUsages: await outcome(crypto.subtle.importKey("pkcs8", withTail(der.pkcs8, [0x00]), oaep, true, [])),
-      otherKeyType: await outcome(crypto.subtle.importKey("spki", ed25519, oaep, true, ["encrypt"])),
-      otherKeyTypeAndTail: await outcome(
-        crypto.subtle.importKey("spki", withTail(ed25519, [0x00]), oaep, true, ["encrypt"]),
-      ),
+      otherKeyType: await outcome(crypto.subtle.importKey("spki", ed25519.spki, oaep, true, ["encrypt"])),
+      otherKeyTypeAndTail: {
+        spki: await outcome(crypto.subtle.importKey("spki", withTail(ed25519.spki, [0x00]), oaep, true, ["encrypt"])),
+        pkcs8: await outcome(
+          crypto.subtle.importKey("pkcs8", withTail(ed25519.pkcs8, [0x00]), oaep, true, ["decrypt"]),
+        ),
+      },
     }).toEqual({
       tailAndWrongUsage: "SyntaxError: Unsupported key usage for an RSA-OAEP key",
       tailAndNoUsages: rejected,
       otherKeyType: "DataError: Invalid key type",
-      otherKeyTypeAndTail: rejected,
+      otherKeyTypeAndTail: { spki: rejected, pkcs8: rejected },
     });
   });
 

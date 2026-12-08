@@ -241,9 +241,7 @@ RefPtr<CryptoKeyRSA> CryptoKeyRSA::importSpki(CryptoAlgorithmIdentifier identifi
     auto pkey = EvpPKeyPtr(d2i_PUBKEY(nullptr, &ptr, keyData.size()));
     if (!pkey)
         return nullptr;
-    // The spec parses spki and pkcs8 with exactData set: bytes after the structure are a
-    // DataError (https://w3c.github.io/webcrypto/#concept-parse-an-asn1-structure). Chrome
-    // rejects them too. Node.js accepts them.
+    // Unlike Node.js, no bytes after the structure: exactData in https://w3c.github.io/webcrypto/#concept-parse-an-asn1-structure.
     if (ptr - keyData.begin() != (ptrdiff_t)keyData.size())
         return nullptr;
     if (EVP_PKEY_id(pkey.get()) != EVP_PKEY_RSA) {
@@ -264,8 +262,6 @@ RefPtr<CryptoKeyRSA> CryptoKeyRSA::importPkcs8(CryptoAlgorithmIdentifier identif
     auto p8inf = PKCS8PrivKeyInfoPtr(d2i_PKCS8_PRIV_KEY_INFO(nullptr, &ptr, keyData.size()));
     if (!p8inf)
         return nullptr;
-    // As in importSpki. The template parse above also rejects bytes after privateKey that are
-    // not attributes. EVP_parse_private_key() alone ignores them.
     if (ptr - keyData.begin() != (ptrdiff_t)keyData.size())
         return nullptr;
 

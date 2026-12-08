@@ -33,7 +33,13 @@ function generate(tables: string): string {
   using dir = tempDir("generated-guards", { "tables.cpp": `/* Source for tables.lut.h\n${tables}\n*/\n` });
   const output = join(String(dir), "tables.lut.h");
   const { exitCode } = Bun.spawnSync({
-    cmd: [bunExe(), createHashTable, join(String(dir), "tables.cpp"), output],
+    cmd: [
+      bunExe(),
+      createHashTable,
+      `--input=${join(String(dir), "tables.cpp")}`,
+      `--output=${output}`,
+      "--platform=linux",
+    ],
     env: bunEnv,
     stdout: "ignore",
     stderr: "inherit",

@@ -16,7 +16,7 @@ use bun_jsc::{
 };
 use bun_ptr::RefPtr;
 use bun_removable_features::removable_definition;
-use bun_uws_sys::response::WriteResult;
+use bun_uws_sys::response::{StoredResponse, WriteResult};
 use bun_uws_sys::{AnyResponse, h2};
 use bun_zlib::inflate::{Container, Status as InflateStatus};
 use bun_zlib::{GZIP_ID, Inflater};
@@ -105,10 +105,19 @@ enum Next<'a> {
 }
 
 struct Stream {
-    response: *mut h2::Response,
+    response: StoredResponse,
     server: PendingRequest,
     /// For the callbacks of `response` and for the timer.
     _call: RefPtr<GrpcCall>,
+}
+
+impl Stream {
+    fn response(&self) -> &h2::Response {
+        match self.response.get() {
+            AnyResponse::H2(response) => response,
+            _ => unreachable!(),
+        }
+    }
 }
 
 #[derive(bun_ptr::CellRefCounted)]
@@ -144,7 +153,7 @@ impl GrpcCall {
         method: GrpcMethod,
         start: JSValue,
         request: &h2::Request,
-        response: &mut h2::Response,
+        response: &h2::Response,
     ) {
         removable_definition!(ServeHttp2, GrpcCall::accept);
         if !is_grpc(request) {
@@ -227,14 +236,20 @@ impl GrpcCall {
             }
         }
 
-        let response = core::ptr::from_mut(response);
+        let response = AnyResponse::H2(response);
         call.stream.set(Some(Stream {
-            response,
+            // SAFETY: `detach` takes the `Stream` when the response aborts and before it ends.
+            response: unsafe { StoredResponse::new(response) },
             server: PendingRequest::new(server),
             _call: call.clone(),
         }));
-        let response = AnyResponse::H2(response);
-        response.on_aborted_ref(|call: RefPtr<Self>, _| call.on_aborted(), &call);
+        response.on_aborted(
+            |call: *mut Self, _| {
+                // SAFETY: `Stream` holds a ref until `detach` has cleared this handler.
+                unsafe { RefPtr::init_ref(call) }.on_aborted();
+            },
+            call.as_ptr(),
+        );
         response.on_data(
             |call: *mut Self, _, chunk: &[u8], is_last| {
                 // SAFETY: `Stream` holds a ref until `detach` has cleared this handler.
@@ -248,9 +263,8 @@ impl GrpcCall {
         }
     }
 
-    fn response(&self) -> Option<AnyResponse> {
-        let stream = self.stream.get().as_ref();
-        stream.map(|it| AnyResponse::H2(it.response))
+    fn response(&self) -> Option<AnyResponse<'_>> {
+        self.stream.get().as_ref().map(|it| it.response.get())
     }
 
     fn start(&self, request: JSValue) {
@@ -420,7 +434,7 @@ impl GrpcCall {
         };
         let is_full = self.unread().len() >= HIGH_WATER_MARK && self.has_next();
         if self.holds_window.replace(is_full) != is_full {
-            bun_opaque::opaque_deref_mut(stream.response).hold_request_window(is_full);
+            stream.response().hold_request_window(is_full);
         }
     }
 
@@ -448,7 +462,7 @@ impl GrpcCall {
     /// The caller holds a ref.
     fn detach(&self) -> Option<Stream> {
         let stream = self.stream.take()?;
-        let response = AnyResponse::H2(stream.response);
+        let response = stream.response.get();
         response.clear_aborted();
         response.clear_on_data();
         response.clear_on_writable();
@@ -469,13 +483,13 @@ impl GrpcCall {
         let Some(stream) = self.detach() else {
             return false;
         };
-        let response = bun_opaque::opaque_deref_mut(stream.response);
+        let response = stream.response();
         if self.holds_window.get() {
             response.hold_request_window(false);
         }
         let is_trailers_only = !self.write_headers(this, response) && frame.is_none();
         if let Some(frame) = frame {
-            AnyResponse::H2(stream.response).write(frame);
+            AnyResponse::H2(response).write(frame);
         }
         let write = match is_trailers_only {
             true => h2::Response::write_header,
@@ -493,7 +507,7 @@ impl GrpcCall {
     }
 
     /// False if nothing calls for the headers to be apart from the trailers.
-    fn write_headers(&self, this: Option<JSValue>, response: &mut h2::Response) -> bool {
+    fn write_headers(&self, this: Option<JSValue>, response: &h2::Response) -> bool {
         if self.wrote_headers.replace(true) {
             return true;
         }
@@ -548,7 +562,7 @@ impl GrpcCall {
     pub(crate) fn request_ip(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let stream = self.stream.get().as_ref();
         let stream = stream.filter(|it| !it.server.config().address.is_unix());
-        let response = stream.map(|it| AnyResponse::H2(it.response));
+        let response = stream.map(|it| it.response.get());
         let response = response.filter(|it| !it.is_closed());
         match response.and_then(AnyResponse::get_remote_socket_info) {
             Some(it) => SocketAddress::create_dto(cx.global(), it.ip(), it.port as u16, it.is_ipv6),
@@ -603,8 +617,8 @@ impl GrpcCall {
             return false;
         };
         let this = self.this_value.get().try_get();
-        self.write_headers(this, bun_opaque::opaque_deref_mut(stream.response));
-        let response = AnyResponse::H2(stream.response);
+        self.write_headers(this, stream.response());
+        let response = stream.response.get();
         if let WriteResult::WantMore(_) = response.write(frame) {
             return true;
         }
@@ -653,7 +667,7 @@ impl Encoding {
 const NOT_IMPLEMENTED: &[u8] = b"The method is not implemented";
 
 #[inline(never)]
-pub(crate) fn on_unknown_method(request: &h2::Request, response: &mut h2::Response) {
+pub(crate) fn on_unknown_method(request: &h2::Request, response: &h2::Response) {
     removable_definition!(ServeHttp2, on_unknown_method);
     match request.method() == b"post" && is_grpc(request) {
         true => end_with_status(response, status::UNIMPLEMENTED, NOT_IMPLEMENTED),
@@ -720,21 +734,21 @@ fn parse_timeout(value: &[u8]) -> Result<u64, Failure> {
     })
 }
 
-type WriteField = fn(&mut h2::Response, &[u8], &[u8]);
+type WriteField = fn(&h2::Response, &[u8], &[u8]);
 
-fn write_protocol_headers(response: &mut h2::Response) {
+fn write_protocol_headers(response: &h2::Response) {
     response.omit_date_header();
     response.write_header(b"content-type", b"application/grpc");
     response.write_header(b"grpc-accept-encoding", b"identity,gzip,deflate");
 }
 
-fn end_with_status(response: &mut h2::Response, code: u8, message: &[u8]) {
+fn end_with_status(response: &h2::Response, code: u8, message: &[u8]) {
     write_protocol_headers(response);
     write_status(response, h2::Response::write_header, code, message);
     response.end_without_body(false);
 }
 
-fn write_status(response: &mut h2::Response, write: WriteField, code: u8, message: &[u8]) {
+fn write_status(response: &h2::Response, write: WriteField, code: u8, message: &[u8]) {
     let mut digits = bun_core::fmt::ItoaBuf::new();
     write(
         response,
@@ -747,11 +761,7 @@ fn write_status(response: &mut h2::Response, write: WriteField, code: u8, messag
 }
 
 /// False if there was nothing to write.
-fn write_metadata(
-    metadata: Option<JSValue>,
-    response: &mut h2::Response,
-    write: WriteField,
-) -> bool {
+fn write_metadata(metadata: Option<JSValue>, response: &h2::Response, write: WriteField) -> bool {
     let Some(metadata) = metadata.as_ref().and_then(FetchHeaders::cast) else {
         return false;
     };

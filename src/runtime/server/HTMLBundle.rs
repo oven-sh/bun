@@ -14,7 +14,7 @@ use bun_http::Headers;
 use bun_http_types::Method::Method;
 use bun_jsc::JsCell;
 use bun_ptr::{RefCount, RefPtr};
-use bun_uws::{AnyRequest, AnyResponse};
+use bun_uws::{AnyRequest, AnyResponse, StoredResponse};
 
 use crate::api::js_bundle_completion_task::{BuildOwner, JSBundleCompletionTask};
 use crate::api::js_bundler::js_bundler::{self as JSBundler, Config as JSBundlerConfig};
@@ -241,14 +241,26 @@ impl Route {
                         resp.end_without_body(true);
                         return;
                     };
+                    // An abort handler that is registered after the connection has closed is never called.
+                    if resp.is_closed() {
+                        return;
+                    }
                     let pending = PendingResponse {
                         method,
-                        resp,
+                        // SAFETY: `resp` is not closed (checked above). An abort removes `pending` from the list, and
+                        // `resume_pending_responses`, which empties the list, responds without running script.
+                        resp: unsafe { StoredResponse::new(resp) },
                         _route: self.clone(),
                         is_response_pending: Cell::new(true),
                     };
                     self.pending_responses.with_mut(|v| v.push(pending));
-                    resp.on_aborted_ref(Self::on_pending_response_aborted, &self);
+                    resp.on_aborted(
+                        |route: *mut Self, resp| {
+                            // SAFETY: `pending` owns a ref on `route` until this handler is cleared or has run.
+                            unsafe { RefPtr::init_ref(route) }.on_pending_response_aborted(resp)
+                        },
+                        self.as_ptr(),
+                    );
                     resp.suspend_timeout();
                     req.set_yield(false);
                 }
@@ -604,7 +616,7 @@ impl Route {
         // into `self.pending_responses`.
         let pending = self.pending_responses.replace(Vec::new());
         for pending_response in pending {
-            let resp = pending_response.resp;
+            let resp = pending_response.resp.get();
             let method = pending_response.method;
             if !pending_response.is_response_pending.get() {
                 // Aborted
@@ -650,7 +662,7 @@ impl Drop for Route {
 /// Represents an in-flight response before the bundle has finished building.
 pub(crate) struct PendingResponse {
     method: Method,
-    resp: AnyResponse,
+    resp: StoredResponse,
     is_response_pending: Cell<bool>,
     /// Keeps the route alive while this response waits on it.
     _route: RefPtr<Route>,
@@ -659,9 +671,10 @@ pub(crate) struct PendingResponse {
 impl Drop for PendingResponse {
     fn drop(&mut self) {
         if self.is_response_pending.get() {
-            self.resp.clear_aborted();
-            self.resp.clear_on_writable();
-            self.resp.end_without_body(true);
+            let resp = self.resp.get();
+            resp.clear_aborted();
+            resp.clear_on_writable();
+            resp.end_without_body(true);
         }
     }
 }
@@ -674,7 +687,7 @@ impl Route {
         // `with_mut` borrow.
         let removed = self.pending_responses.with_mut(|v| {
             v.iter()
-                .position(|p| p.resp == resp)
+                .position(|p| p.resp.get() == resp)
                 .map(|index| v.remove(index))
         });
         if let Some(pending_response) = removed {

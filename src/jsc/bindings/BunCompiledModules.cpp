@@ -2750,11 +2750,11 @@ extern "C" void Bun__AOT__forEachFilePathStartingWith(BunAOTBytes start, void* c
 }
 
 // For `bun test --aot --coverage`, on the thread of the VM.
-extern "C" void Bun__AOT__forEachCountedFile(JSC::VM* vm, void* context, void (*each)(void* context, BunAOTBytes description, const uint64_t* counts, size_t count))
+extern "C" void Bun__AOT__forEachCountedFile(JSC::VM* vm, void* context, void (*each)(void* context, BunAOTBytes description, FfiSlice<uint64_t> counts))
 {
     JSC::AOT::forEachCountedFile(*vm, [&](const String& description, std::span<const uint64_t> counts) {
         CString bytes = makeUTF8CString(description);
-        each(context, BunAOTBytes { byteCast<uint8_t>(bytes.span().data()), bytes.length() }, counts.data(), counts.size());
+        each(context, BunAOTBytes { byteCast<uint8_t>(bytes.span().data()), bytes.length() }, { counts.data(), counts.size() });
     });
 }
 

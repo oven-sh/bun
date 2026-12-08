@@ -106,12 +106,17 @@ pub mod fs {
                 pub fn append_parts(&self, parts: &[&[u8]]) -> crate::CrateResult<&'static [u8]> {
                     $backing().append(&parts).map_err(crate::Error::Alloc)
                 }
-                /// Format directly into the store's tail; no intermediate `String`.
+                /// Format into the store; no intermediate `String`.
                 pub fn print(
                     &self,
                     args: core::fmt::Arguments<'_>,
                 ) -> core::result::Result<&'static [u8], bun_alloc::AllocError> {
-                    $backing().print(args)
+                    // The stack buffer avoids the length-counting pass unless the output is longer.
+                    let mut scratch = bun_core::BoundedArray::<u8, 512>::new();
+                    match core::fmt::write(&mut scratch, args) {
+                        Ok(()) => $backing().append(&scratch.as_slice()),
+                        Err(_) => $backing().append(&args),
+                    }
                 }
                 /// `value` with the store's lifetime, if it already points into the store.
                 #[inline]

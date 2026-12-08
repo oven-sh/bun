@@ -329,7 +329,7 @@ impl crate::Resolver<'_> {
             if it.package_json.is_some() {
                 return it.package_json;
             }
-            folder = it.get_parent();
+            folder = it.parent;
         }
         None
     }

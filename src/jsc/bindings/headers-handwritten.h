@@ -76,7 +76,7 @@ enum class BunErrorKind : uint8_t {
     RangeError = 3,
 };
 
-/// Mirrors `ResponseKind` in src/uws/lib.rs.
+/// Mirrors `Kind` in src/uws_sys/Response.rs.
 enum class UWSResponseKind : int32_t {
     TCP = 0,
     SSL = 1,
@@ -84,12 +84,14 @@ enum class UWSResponseKind : int32_t {
     H3 = 3,
 };
 
-// `bun_core::ffi::FfiSlice`
+// `bun_core::ffi::FfiSlice`. An argument for Rust is `{}`, or aligned and not written or freed during the call.
 template<typename T>
 struct FfiSlice {
     const T* ptr;
     size_t len;
 };
+static_assert(sizeof(FfiSlice<uint8_t>) == 2 * sizeof(void*) && alignof(FfiSlice<uint8_t>) == alignof(void*));
+static_assert(std::is_aggregate_v<FfiSlice<uint8_t>> && std::is_trivially_copyable_v<FfiSlice<uint8_t>>);
 #endif
 
 typedef struct BunString {

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use bun_collections::VecExt;
 use bun_collections::bit_set::DynamicBitSet;
+use bun_core::ffi::FfiSlice;
 use bun_core::{self, Utf8Bytes};
 use bun_jsc::{JSGlobalObject, JSValue, VM, bun_string_jsc};
 use bun_sourcemap::{InternalSourceMap, Ordinal, ParsedSourceMap};
@@ -544,7 +545,7 @@ unsafe extern "C" {
         source_id: i32,
         with_gaps: bool,
         ctx: *mut c_void,
-        cb: extern "C" fn(&mut Generator, *const BasicBlockRange, usize, usize),
+        cb: extern "C" fn(&mut Generator, FfiSlice<'_, BasicBlockRange>, usize),
     ) -> bool;
 }
 
@@ -560,21 +561,12 @@ struct Generator {
 impl Generator {
     extern "C" fn do_(
         this: &mut Generator,
-        blocks_ptr: *const BasicBlockRange,
-        blocks_len: usize,
+        all: FfiSlice<'_, BasicBlockRange>,
         function_start_offset: usize,
     ) {
-        // The C++ side (CodeCoverage.cpp) invokes this callback with `(nullptr, 0, 0)` when
-        // basicBlocks is empty. `core::slice::from_raw_parts` requires a non-null, aligned
-        // pointer even for zero-length slices, so we must bail before constructing the slice.
-        if blocks_len == 0 {
-            return;
-        }
-        // SAFETY: blocks_len != 0, so blocks_ptr[0..blocks_len] is a valid contiguous C array
-        // provided by JSC for the duration of this synchronous callback.
-        let all = unsafe { core::slice::from_raw_parts(blocks_ptr, blocks_len) };
+        let all = all.as_slice();
         let blocks: &[BasicBlockRange] = &all[0..function_start_offset];
-        let function_blocks: &[BasicBlockRange] = &all[function_start_offset..blocks_len];
+        let function_blocks: &[BasicBlockRange] = &all[function_start_offset..];
 
         if blocks.is_empty() {
             return;

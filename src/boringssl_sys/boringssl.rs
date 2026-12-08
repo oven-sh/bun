@@ -10,21 +10,6 @@ use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::mem::MaybeUninit;
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Opaque-type helper — pointer-aligned, so that `bun_opaque::opaque_deref` cannot forge a reference
-// ═══════════════════════════════════════════════════════════════════════════
-
-macro_rules! opaque {
-    ($(#[$m:meta])* $name:ident) => {
-        $(#[$m])*
-        #[repr(C)]
-        pub struct $name {
-            _p: core::cell::UnsafeCell<[usize; 0]>,
-            _m: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
-        }
-    };
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
 // Constants
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -88,99 +73,59 @@ impl Drop for OwnedRsaPssParams {
 // Opaque handles
 // ═══════════════════════════════════════════════════════════════════════════
 
-opaque!(
+bun_opaque::opaque_handle! {
     /// `struct engine_st` (`typedef ... ENGINE`).
-    ENGINE
-);
-/// `struct env_md_st` (`typedef ... EVP_MD`). An immutable static that only C hands out, so it is `Sync`.
+    pub struct ENGINE;
+}
+/// `struct env_md_st` (`typedef ... EVP_MD`). `Sync`, because every value is an immutable static returned by C.
 #[repr(C)]
 pub struct EVP_MD {
     _p: [usize; 0],
 }
-opaque!(
+bun_opaque::opaque_handle! {
     /// `struct evp_cipher_st` (`typedef ... EVP_CIPHER`).
-    EVP_CIPHER
-);
-opaque!(
+    pub struct EVP_CIPHER;
     /// `struct evp_cipher_ctx_st` (`typedef ... EVP_CIPHER_CTX`).
-    EVP_CIPHER_CTX
-);
-opaque!(
-    /// `struct ssl_st` (`typedef ... SSL`). A `&SSL` can change under its holder, so getters that lend take `&mut SSL`.
-    SSL
-);
-opaque!(
+    pub struct EVP_CIPHER_CTX;
+    /// `struct ssl_st` (`typedef ... SSL`). `&SSL` allows mutation, so getters that return a borrow take `&mut SSL`.
+    pub struct SSL;
     /// `struct ssl_cipher_st` (`typedef ... SSL_CIPHER`).
-    SSL_CIPHER
-);
-opaque!(
+    pub struct SSL_CIPHER;
     /// `struct ssl_ctx_st` (`typedef ... SSL_CTX`).
-    SSL_CTX
-);
-opaque!(
+    pub struct SSL_CTX;
     /// `struct crypto_buffer_pool_st` (`typedef ... CRYPTO_BUFFER_POOL`).
-    CRYPTO_BUFFER_POOL
-);
-opaque!(
+    pub struct CRYPTO_BUFFER_POOL;
     /// `struct crypto_buffer_st` (`typedef ... CRYPTO_BUFFER`).
-    CRYPTO_BUFFER
-);
-opaque!(
+    pub struct CRYPTO_BUFFER;
     /// `struct x509_lazy_cert_set_st` (`typedef ... X509_LAZY_CERT_SET`, oven-sh/boringssl).
-    X509_LAZY_CERT_SET
-);
-opaque!(
+    pub struct X509_LAZY_CERT_SET;
     /// `struct x509_st` (`typedef ... X509`).
-    X509
-);
-opaque!(
+    pub struct X509;
     /// `struct X509_name_st` (`typedef ... X509_NAME`).
-    X509_NAME
-);
-opaque!(
+    pub struct X509_NAME;
     /// `struct X509_name_entry_st` (`typedef ... X509_NAME_ENTRY`).
-    X509_NAME_ENTRY
-);
-opaque!(
+    pub struct X509_NAME_ENTRY;
     /// `struct X509_extension_st` (`typedef ... X509_EXTENSION`).
-    X509_EXTENSION
-);
-opaque!(
+    pub struct X509_EXTENSION;
     /// `struct v3_ext_method` (`typedef ... X509V3_EXT_METHOD`).
-    X509V3_EXT_METHOD
-);
-opaque!(
+    pub struct X509V3_EXT_METHOD;
     /// `struct asn1_object_st` (`typedef ... ASN1_OBJECT`).
-    ASN1_OBJECT
-);
-opaque!(
+    pub struct ASN1_OBJECT;
     /// `struct asn1_type_st` (`typedef ... ASN1_TYPE`).
-    ASN1_TYPE
-);
-opaque!(
+    pub struct ASN1_TYPE;
     /// `struct X509_algor_st` (`typedef ... X509_ALGOR`).
-    X509_ALGOR
-);
-opaque!(
+    pub struct X509_ALGOR;
     /// `struct evp_pkey_ctx_st`.
-    EVP_PKEY_CTX
-);
-opaque!(
+    pub struct EVP_PKEY_CTX;
     /// `struct evp_md_pctx_ops` (private vtable).
-    evp_md_pctx_ops
-);
-opaque!(
+    pub struct evp_md_pctx_ops;
     /// `STACK_OF(X509)` — opaque stack handle.
-    struct_stack_st_X509
-);
-opaque!(
+    pub struct struct_stack_st_X509;
     /// `STACK_OF(GENERAL_NAME)` — opaque stack handle.
-    struct_stack_st_GENERAL_NAME
-);
-opaque!(
+    pub struct struct_stack_st_GENERAL_NAME;
     /// `struct crypto_ex_data_st` (`typedef ... CRYPTO_EX_DATA`).
-    CRYPTO_EX_DATA
-);
+    pub struct CRYPTO_EX_DATA;
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // EVP digest context (by-value layout — stored inline by callers)
@@ -1011,10 +956,10 @@ pub(crate) type ossl_ssize_t = isize;
 pub struct BIO_METHOD {
     _p: [usize; 0],
 }
-opaque!(
+bun_opaque::opaque_handle! {
     /// `struct bio_st` (`typedef ... BIO`).
-    BIO
-);
+    pub struct BIO;
+}
 
 /// `#define BIO_CTRL_FLUSH 11`
 pub const BIO_CTRL_FLUSH: c_int = 11;
@@ -1025,18 +970,14 @@ pub const BIO_TYPE_SOURCE_SINK: c_int = 0x0400;
 // Additional opaque handles
 // ═══════════════════════════════════════════════════════════════════════════
 
-opaque!(
+bun_opaque::opaque_handle! {
     /// `struct x509_store_st` (`typedef ... X509_STORE`).
-    X509_STORE
-);
-opaque!(
+    pub struct X509_STORE;
     /// `struct x509_store_ctx_st` (`typedef ... X509_STORE_CTX`).
-    X509_STORE_CTX
-);
-opaque!(
+    pub struct X509_STORE_CTX;
     /// `struct rsa_st` (`typedef ... RSA`).
-    RSA
-);
+    pub struct RSA;
+}
 
 /// `int (*SSL_verify_cb)(int preverify_ok, X509_STORE_CTX *ctx)` — verify
 /// callback type for `SSL_set_verify` / `SSL_CTX_set_verify`.
@@ -1294,10 +1235,10 @@ unsafe extern "C" {
 // Extern functions — TLS context/session setup for QUIC (node:quic)
 // ═══════════════════════════════════════════════════════════════════════════
 
-opaque!(
+bun_opaque::opaque_handle! {
     /// `struct ssl_session_st` (`typedef ... SSL_SESSION`).
-    SSL_SESSION
-);
+    pub struct SSL_SESSION;
+}
 
 /// `TLS1_3_VERSION` (`openssl/tls1.h`).
 pub const TLS1_3_VERSION: u16 = 0x0304;

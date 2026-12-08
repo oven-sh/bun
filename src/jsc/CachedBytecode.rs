@@ -3,6 +3,7 @@ use core::ptr::NonNull;
 use bun_bundler::bytecode_order::CodeNamesRef;
 use bun_bundler::dispatch::{BytecodeLinkEncoder, EncoderStringTable};
 use bun_core::String as BunString;
+use bun_core::ffi::FfiSlice;
 use bun_core::vec::BorrowedBuf;
 use bun_options_types::Format;
 use bun_simdutf_sys::simdutf::{self, WithUtf16Len};
@@ -71,12 +72,13 @@ unsafe extern "C" {
     // safe: no arguments; C++ never returns null from `new`.
     safe fn Bun__EncoderStringTable__create() -> NonNull<EncoderStringTable>;
     fn Bun__EncoderStringTable__destroy(this: *mut EncoderStringTable);
+    #[expect(improper_ctypes, reason = "C++ only passes `ctx` back to `append`")]
     fn Bun__EncoderStringTable__serialize(
         this: *mut EncoderStringTable,
         hot_string_hashes: *const u64,
         hot_string_hash_count: usize,
-        ctx: *mut core::ffi::c_void,
-        append: unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize),
+        ctx: &mut Vec<u8>,
+        append: extern "C" fn(&mut Vec<u8>, FfiSlice<'_>),
     );
     fn Bun__EncoderStringTable__slotForLatin1(
         this: *mut EncoderStringTable,
@@ -448,20 +450,16 @@ pub(crate) fn __bun_jsc_encoder_string_table_take(
     hot_strings: &[u64],
 ) -> Box<[u8]> {
     let mut out = Vec::<u8>::new();
-    unsafe extern "C" fn append(ctx: *mut core::ffi::c_void, bytes: *const u8, len: usize) {
-        // SAFETY: `ctx` is `&mut Vec<u8>`; `bytes` valid for `len`.
-        unsafe {
-            (*ctx.cast::<Vec<u8>>()).extend_from_slice(core::slice::from_raw_parts(bytes, len))
-        };
+    extern "C" fn append(out: &mut Vec<u8>, bytes: FfiSlice<'_>) {
+        out.extend_from_slice(bytes.as_slice());
     }
-    // SAFETY: `EncoderStringTableHandle`, the only caller, owns `table` and does not use it again. `append` receives
-    // `&mut out`.
+    // SAFETY: `EncoderStringTableHandle`, the only caller, owns `table` and does not use it again.
     unsafe {
         Bun__EncoderStringTable__serialize(
             table.as_ptr(),
             hot_strings.as_ptr(),
             hot_strings.len(),
-            (&raw mut out).cast(),
+            &mut out,
             append,
         );
         Bun__EncoderStringTable__destroy(table.as_ptr());

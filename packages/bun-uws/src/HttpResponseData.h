@@ -80,6 +80,14 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
     using OnTimeoutCallback = void (*)(uWS::HttpResponse<SSL>*, void*);
     using OnDataCallback = void (*)(uWS::HttpResponse<SSL>* response, const char* chunk, size_t chunk_length, bool, void*);
 
+    /* Must free every allocation: onClose calls this instead of the destructor. */
+    void releaseBuffers() {
+        this->buffer.clear();
+        HttpParser::releaseBuffers();
+        parkedRequestBytes.clear();
+        parkedRequestBytesStart = 0;
+    }
+
     /* When we are done with a response we mark it like so */
     void markDone(uWS::HttpResponse<SSL> *uwsRes) {
         onAborted = nullptr;
@@ -120,7 +128,7 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
         /* Run borrowed onWritable */
         bool ret = borrowedOnWritable(response, offset, writableUserData);
 
-        /* The callback runs application code; if it closed or upgraded the socket, this object is destructed. */
+        /* The callback runs application code; if it upgraded the socket, this object is destructed. */
         if (HttpContext<SSL>::isClosedOrUpgraded((us_socket_t *) response)) {
             return ret;
         }
@@ -387,6 +395,12 @@ struct HttpResponseData<SSL, true> : HttpResponseData<SSL, false> {
     bool requestTimeoutReported = false;
     /* The parse error that set HTTP_NODE_PARSING_STOPPED, if one did. */
     HttpParserError parseError = HTTP_PARSER_ERROR_NONE;
+
+    void releaseBuffers() {
+        HttpResponseData<SSL, false>::releaseBuffers();
+        std::string().swap(nodeHttpResponseTrailers);
+        this->state &= ~HttpResponseData<SSL>::HTTP_NODE_HAS_RESPONSE_TRAILERS;
+    }
 };
 
 /* Readable name for the IsNodeHttp=true specialization (used by the node:http

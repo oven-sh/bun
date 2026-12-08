@@ -6,7 +6,7 @@ use bun_boringssl_sys::{
 };
 use bun_core::CStrRef;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     pub(super) struct SSL_METHOD;
     pub(super) struct EVP_PKEY;
     pub(super) struct EVP_CIPHER;

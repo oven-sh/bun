@@ -6,6 +6,7 @@
 //! region of the payload they are in (`bytecodeOrderStats()` of `bun:jsc`).
 
 use bun_bundler::bytecode_order::{self, CodeNames, RecordedFunction, RecordedSource, Recording};
+use bun_core::ffi::FfiSlice;
 
 use crate::generated_bindgen::bytecode_order_recorder::{
     BytecodeOrderNames, BytecodeOrderTextKind,
@@ -22,20 +23,16 @@ unsafe extern "C" {
         region_ends: *const u32,
         region_count: usize,
     );
+    #[expect(improper_ctypes, reason = "C++ only passes `ctx` back to `take`")]
     fn Bun__BytecodeOrder__takeRecording(
-        ctx: *mut core::ffi::c_void,
-        take: unsafe extern "C" fn(
-            ctx: *mut core::ffi::c_void,
-            sources: *const RecordedSource,
-            source_count: usize,
-            functions: *const RecordedFunction,
-            function_count: usize,
-            evaluated_sources: *const u32,
-            evaluated_source_count: usize,
-            rejected_sources: *const u32,
-            rejected_source_count: usize,
-            strings: *const u64,
-            string_count: usize,
+        ctx: &mut RecordingContext<'_>,
+        take: extern "C" fn(
+            ctx: &mut RecordingContext<'_>,
+            sources: FfiSlice<'_, RecordedSource>,
+            functions: FfiSlice<'_, RecordedFunction>,
+            evaluated_sources: FfiSlice<'_, u32>,
+            rejected_sources: FfiSlice<'_, u32>,
+            strings: FfiSlice<'_, u64>,
         ),
     );
     fn Bun__BytecodeOrder__digestInternalModule(
@@ -178,6 +175,13 @@ pub(crate) fn write_at_exit(
     write_digests(vm, graph);
 }
 
+struct RecordingContext<'a> {
+    bytecode: &'a [RecordedSource],
+    names: &'a [Option<CodeNames>],
+    text: Vec<u8>,
+    functions_without_name: usize,
+}
+
 /// What every VM of the process recorded, as an order file names it: JavaScriptCore knows the code it saw run by where
 /// it starts in which of the executable's bytecode, and the names come from parsing the text all of it was compiled from.
 #[inline(never)]
@@ -254,36 +258,18 @@ fn write_order_file(graph: &'static bun_standalone_graph::Graph) {
         }
     }
 
-    struct Context<'a> {
-        bytecode: &'a [RecordedSource],
-        names: &'a [Option<CodeNames>],
-        text: Vec<u8>,
-        functions_without_name: usize,
-    }
-    unsafe extern "C" fn take(
-        ctx: *mut core::ffi::c_void,
-        sources: *const RecordedSource,
-        source_count: usize,
-        functions: *const RecordedFunction,
-        function_count: usize,
-        evaluated_sources: *const u32,
-        evaluated_source_count: usize,
-        rejected_sources: *const u32,
-        rejected_source_count: usize,
-        strings: *const u64,
-        string_count: usize,
+    extern "C" fn take(
+        ctx: &mut RecordingContext<'_>,
+        sources: FfiSlice<'_, RecordedSource>,
+        functions: FfiSlice<'_, RecordedFunction>,
+        evaluated_sources: FfiSlice<'_, u32>,
+        rejected_sources: FfiSlice<'_, u32>,
+        strings: FfiSlice<'_, u64>,
     ) {
-        // SAFETY: `ctx` is the `Context` below; each array is valid for its count for the duration of the call.
-        let (ctx, sources, functions, evaluated_sources, rejected_sources, strings) = unsafe {
-            (
-                &mut *ctx.cast::<Context<'_>>(),
-                bun_core::ffi::slice(sources, source_count),
-                bun_core::ffi::slice(functions, function_count),
-                bun_core::ffi::slice(evaluated_sources, evaluated_source_count),
-                bun_core::ffi::slice(rejected_sources, rejected_source_count),
-                bun_core::ffi::slice(strings, string_count),
-            )
-        };
+        let (sources, functions) = (sources.as_slice(), functions.as_slice());
+        let (evaluated_sources, rejected_sources) =
+            (evaluated_sources.as_slice(), rejected_sources.as_slice());
+        let strings = strings.as_slice();
         // Bytecode that is not one of the executable's modules is the runtime's own.
         let names_of_source: Vec<Option<&CodeNames>> = sources
             .iter()
@@ -321,14 +307,14 @@ fn write_order_file(graph: &'static bun_standalone_graph::Graph) {
             },
         );
     }
-    let mut context = Context {
+    let mut context = RecordingContext {
         bytecode: &bytecode,
         names: &names,
         text: Vec::new(),
         functions_without_name: 0,
     };
     // SAFETY: `take` gets our `&mut context`, during the call only.
-    unsafe { Bun__BytecodeOrder__takeRecording((&raw mut context).cast(), take) };
+    unsafe { Bun__BytecodeOrder__takeRecording(&mut context, take) };
     if context.functions_without_name != 0 {
         bun_core::warn!(
             "the bytecode order file does not list {} functions the program ran: they have no names",

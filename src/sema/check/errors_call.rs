@@ -990,7 +990,8 @@ impl Checker<'_, '_> {
                         (None, Some(decorator_span)) => {
                             (file, decorator_span.at_sign, decorator_span.end)
                         }
-                        _ => self.span_of_parenthesized_expr(file, this_arg.unwrap_or(e)),
+                        (None, None) => self.span_of_expr(file, e),
+                        (Some(this_arg), _) => self.span_of_parenthesized_expr(file, this_arg),
                     };
                     // 2684, or a more specific error.
                     self.report_this_not_assignable(actual, expected, at);

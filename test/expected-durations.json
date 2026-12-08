@@ -53255,6 +53255,10 @@
     "windows": 150,
     "windows-aarch64": 190
   },
+  "cli/check/this-of-calls-in-parentheses.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/type-predicates-in-cycles.test.ts": {
     "default": 500,
     "asan": 2000

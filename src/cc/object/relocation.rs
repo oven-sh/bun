@@ -130,6 +130,11 @@ impl Link {
     fn apply(&mut self, it: Relocation) -> bool {
         let Relocation { at, kind, .. } = it;
         let address = self.final_address(it.symbol);
+        if kind == Kind::Address32 && self.syms[self.aliased(it.symbol)].is_number {
+            let number = address.wrapping_add(it.addend as u64);
+            self.write(at, &(number as u32).to_le_bytes());
+            return true;
+        }
         let offset = address.wrapping_sub(self.base);
         let is_near = offset < BYTES_OF_PROGRAM as u64;
         let mut target = (offset as i64).wrapping_add(it.addend);

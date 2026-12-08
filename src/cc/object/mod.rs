@@ -114,7 +114,7 @@ pub(crate) enum Place {
     /// The symbol with this index, if nothing defines this one.
     OrElse(usize),
     /// The symbol with this index, which is a lower one.
-    SameAs(usize),
+    SameAs(usize, i64),
     /// A symbol of the program, and what to add to its address.
     InProgram(u32, u32),
     /// These two are told by the function in which assembly lies.
@@ -353,7 +353,7 @@ impl Link {
     }
 
     pub(crate) fn define_ahead_of_host(&mut self, g: u32) {
-        if self.defines(g) {
+        if self.defines(g) || self.syms[g].is_number {
             return;
         }
         if let Some(&[_, to]) = self.objects.defaults.iter().find(|it| it[0] == g) {
@@ -496,18 +496,28 @@ impl Link {
             symbol.binding == Binding::Weak,
         );
         let (section, offset) = match symbol.place {
-            Place::Absolute(number) => return Ok(Resolved::Number(number)),
+            Place::Absolute(number) => {
+                if !is_local {
+                    let g = self.global(symbol.name, false);
+                    self.define_as(g, Resolved::Number(number), false);
+                }
+                return Ok(Resolved::Number(number));
+            }
             Place::Undefined if is_local => return Ok(Resolved::Dropped),
             Place::Undefined if symbol.name == b"__ImageBase" => {
                 return Ok(Resolved::At(self.symbol_at(0), 0));
             }
             Place::InProgram(g, offset) => return Ok(Resolved::At(g, offset as i64)),
-            Place::SameAs(other) => {
+            Place::SameAs(other, more) => {
+                let what = match ahead[other] {
+                    Resolved::At(to, offset) => Resolved::At(to, offset.wrapping_add(more)),
+                    what => what,
+                };
                 if !is_local {
                     let g = self.global(symbol.name, false);
-                    self.define_as(g, ahead[other], false);
+                    self.define_as(g, what, false);
                 }
-                return Ok(ahead[other]);
+                return Ok(what);
             }
             Place::In { section, offset } => (section, offset),
             place => {
@@ -579,7 +589,22 @@ impl Link {
                 self.define_at(g, at as u32, is_code);
                 self.syms[g].fl |= G_YIELDS;
             }
-            Resolved::At(to, _) => self.alias(g, to),
+            Resolved::At(to, 0) => self.alias(g, to),
+            Resolved::At(mut to, offset) => {
+                if let Some(&[_, other]) = self.objects.defaults.iter().find(|it| it[0] == to) {
+                    to = other;
+                }
+                to = self.aliased(to);
+                if self.syms[to].fl & (G_DEFINED | G_FUNC) == G_DEFINED {
+                    let at = (self.syms[to].addr - self.base).wrapping_add_signed(offset);
+                    self.define_at(g, at as u32, false);
+                    self.syms[to].has_neighbours = true;
+                }
+            }
+            Resolved::Number(number) => {
+                let s = &mut self.syms[g];
+                (s.addr, s.fl, s.is_number) = (number, s.fl | G_IMPORT, true);
+            }
             _ => {}
         }
     }

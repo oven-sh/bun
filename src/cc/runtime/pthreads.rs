@@ -103,6 +103,7 @@ unsafe extern "C" fn run(note: *mut c_void) -> usize {
 fn count(start: Start, argument: *mut c_void, create: &dyn Fn(*mut c_void) -> c_int) -> c_int {
     key();
     aides::engage();
+    crate::program::ahead::of_thread();
     let layout = Layout::new::<(Start, *mut c_void)>();
     // SAFETY: returns null or that many bytes.
     let note = unsafe { libc::malloc(layout.size()) };
@@ -237,19 +238,40 @@ unsafe extern "C" fn signal<const KIND: usize>(signal: c_int, handler: usize) ->
 #[cfg(target_os = "linux")]
 mod unannounced {
     use super::*;
-    use crate::stack::stop_working_aside;
+    use crate::program::ahead;
+    use crate::stack::{after_fork, before_fork, stop_working_aside};
 
     pub(super) static FORK: AtomicUsize = AtomicUsize::new(0);
 
     /// As many arguments as any of them takes.
     type Function = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize) -> usize;
 
-    pub(super) unsafe extern "C" fn fork() -> c_int {
+    fn prepare() {
+        ahead::of_copy();
         stop_working_aside();
+    }
+
+    /// The copy has to come by `after_fork` as well.
+    fn announce(copy: impl FnOnce() -> usize) -> usize {
+        prepare();
+        before_fork();
+        let result = copy();
+        after_fork();
+        result
+    }
+
+    pub(super) unsafe extern "C" fn fork() -> c_int {
         // SAFETY: `replacement_of` has stored the function of this name.
-        unsafe {
+        announce(|| unsafe {
             core::mem::transmute::<usize, unsafe extern "C" fn() -> c_int>(FORK.load(SeqCst))()
-        }
+                as usize
+        }) as c_int
+    }
+
+    unsafe extern "C" fn start_copy(note: &[usize; 2]) -> usize {
+        after_fork();
+        // SAFETY: as `clone` has been given them.
+        unsafe { core::mem::transmute::<usize, Start>(note[0])(note[1] as *mut c_void) }
     }
 
     pub(super) unsafe extern "C" fn clone(
@@ -261,15 +283,17 @@ mod unannounced {
         b: usize,
         c: usize,
     ) -> usize {
-        if flags & libc::CLONE_VM as usize == 0 {
-            stop_working_aside();
-        }
         // SAFETY: integers are passed alike, whether they are named or not.
-        unsafe {
+        let call = |start, argument| unsafe {
             core::mem::transmute::<*const (), Function>(libc::clone as *const ())(
                 start, stack, flags, argument, a, b, c,
             )
+        };
+        if flags & libc::CLONE_VM as usize != 0 || start == 0 {
+            return call(start, argument);
         }
+        let note = [start, argument];
+        announce(|| call(start_copy as *const () as usize, note.as_ptr() as usize))
     }
 
     pub(super) unsafe extern "C" fn syscall(
@@ -281,20 +305,24 @@ mod unannounced {
         e: usize,
         f: usize,
     ) -> usize {
-        match number as libc::c_long {
-            libc::SYS_clone if a & libc::CLONE_VM as usize != 0 => {}
-            libc::SYS_clone | libc::SYS_clone3 => stop_working_aside(),
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_fork => stop_working_aside(),
-            libc::SYS_unshare => return unshare(a as c_int) as usize,
-            libc::SYS_setns => return setns(a as c_int, b as c_int) as usize,
-            _ => {}
-        }
         // SAFETY: as above.
-        unsafe {
+        let call = || unsafe {
             core::mem::transmute::<*const (), Function>(libc::syscall as *const ())(
                 number, a, b, c, d, e, f,
             )
+        };
+        match number as libc::c_long {
+            libc::SYS_clone if a & libc::CLONE_VM as usize != 0 => call(),
+            libc::SYS_clone if b == 0 => announce(call),
+            libc::SYS_clone | libc::SYS_clone3 => {
+                prepare();
+                call()
+            }
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_fork => announce(call),
+            libc::SYS_unshare => unshare(a as c_int) as usize,
+            libc::SYS_setns => setns(a as c_int, b as c_int) as usize,
+            _ => call(),
         }
     }
 

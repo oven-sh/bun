@@ -327,7 +327,9 @@ impl<'a> Objects<'a> {
         }
         let is_named = |v: V| f.is_local(v) || f.at(v).op == GADDR;
         let is_older = |v: V| f.at(v).op == PARAM;
-        (is_named(a) && is_named(b))
+        // A library may have several names for it.
+        let is_imported = |v: V| f.at(v).op == GADDR && f.at(v).x & THROUGH_WORD != 0;
+        (is_named(a) && is_named(b) && !(is_imported(a) && is_imported(b)))
             || (f.is_local(a) && is_older(b))
             || (f.is_local(b) && is_older(a))
             || self.is_hidden(f, a)
@@ -389,10 +391,14 @@ impl<'a> Objects<'a> {
     }
     fn is_reached_by_instruction(&self, f: &Func, v: V, place: &Place) -> bool {
         let is_statement = f.at(v).x as u32 & P_IS_STATEMENT != 0;
+        // The lanes of a vector may have whole addresses, which are added to null.
+        let leads_there = |it: V| match self.root(f, it) {
+            0 => !self.is_hidden(f, place.root),
+            _ => self.touches(f, it, ANY_SIZE, place),
+        };
         (is_statement && self.is_shared(f, place))
             || f.operands(v).all(|it| f.ty(it) != I64)
-            || f.operands(v)
-                .any(|it| f.ty(it) == I64 && self.touches(f, it, ANY_SIZE, place))
+            || f.operands(v).any(|it| f.ty(it) == I64 && leads_there(it))
     }
     /// Other threads may have a say.
     fn is_shared(&self, f: &Func, place: &Place) -> bool {

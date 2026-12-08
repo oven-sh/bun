@@ -2,7 +2,8 @@
 use super::{Assembled, Contents};
 use crate::decl::Section;
 use crate::link::{
-    AREAS, ASIDE, BSS, DATA, G_DEFINED, G_FUNC, G_IMPORT, G_LOCAL, LITERALS, Link, SLOTS, area_of,
+    AREAS, ASIDE, BSS, DATA, G_DEFINED, G_FUNC, G_IMPORT, G_LOCAL, G_OF_OBJECT, LITERALS, Link,
+    SLOTS, area_of,
 };
 use crate::target::System;
 use crate::util::lossy;
@@ -240,7 +241,11 @@ impl Link {
         if self.syms[g].fl & (G_DEFINED | G_FUNC | G_IMPORT) == 0 && g != 0 {
             self.define_if_linker_does(g);
         }
-        self.syms[self.aliased(g)].has_neighbours
+        let s = &self.syms[self.aliased(g)];
+        let may_be_of_object = s.fl & G_DEFINED == 0 && g != 0 && self.objects.may_define_more();
+        s.has_neighbours
+            || s.is_number
+            || (s.fl & G_FUNC == 0 && (s.fl & G_OF_OBJECT != 0 || may_be_of_object))
     }
 
     /// Those by which a program tells itself from others, and finds all of its variables.

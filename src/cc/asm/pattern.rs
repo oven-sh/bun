@@ -354,7 +354,7 @@ impl Encoder {
         it.shared = Shared::with_tables_of(used.shared);
         let assembled = result?;
         match &assembled.sections[..] {
-            [code] if code.relocations.is_empty() && !assembled.names_code() => {
+            [code] if code.relocations.is_empty() && !assembled.defines_for_others() => {
                 self.bytes.extend(&code.bytes);
                 Ok(())
             }

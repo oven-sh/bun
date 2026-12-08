@@ -99,13 +99,17 @@ pub(crate) struct Tu {
     pub(crate) xout: UVec<Tok>,
     pub(crate) ptok: Tok,
     pub(crate) frames: UVec<Frame>,
+    /// Those that had been there for the body that is read late.
+    pub(crate) levels_left: u32,
     pub(crate) conds: UVec<u8>,
     /// Around the part of an `#if` that is being read, so that its value does not count.
     pub(crate) conditions_decided: u32,
     pub(crate) builtins_being_read: u32,
     /// The names of functions that are not static.
     pub(crate) declared_inline: Vec<u32>,
-    pub(crate) packs: UVec<u8>,
+    /// All that have ever been pushed, each with the number of the one below it.
+    pub(crate) packs: UVec<(u8, u32)>,
+    pub(crate) pack_pushed: u32,
     pub(crate) once: UVec<u32>,
     pub(crate) once_hidden: [u32; 2],
     pub(crate) unbalanced: UVec<u32>,
@@ -161,6 +165,8 @@ pub(crate) struct Tu {
     pub(crate) unwind: UVec<stmt::Unwind>,
     pub(crate) gotos: UVec<[u32; 3]>,
     pub(crate) captured: UVec<Tok>,
+    /// Those of the body that has been skipped last follow if it is read again from the text.
+    pub(crate) tokens_of_bodies: u32,
     pub(crate) subst: UVec<u32>,
     pub(crate) cuts: UVec<sroa::Cut>,
     pub(crate) pieces: UVec<sroa::Piece>,
@@ -233,8 +239,10 @@ impl Tu {
             xout: UVec::new(256),
             ptok: Tok::END,
             frames: UVec::new(16),
+            levels_left: 0,
             conds: UVec::new(32),
             packs: UVec::new(4),
+            pack_pushed: 0,
             once: UVec::new(4),
             once_hidden: [0; 2],
             unbalanced: UVec::new(4),
@@ -281,6 +289,7 @@ impl Tu {
             local_labels: UVec::new(4),
             unwind: UVec::new(4),
             gotos: UVec::new(4),
+            tokens_of_bodies: 0,
             captured: UVec::default(),
             subst: UVec::new(64),
             cuts: UVec::new(8),

@@ -27,6 +27,7 @@ pub(crate) const B_COLD: u8 = 16;
 /// For the optimizer, ahead of the first call.
 pub(crate) const B_WAITS: u8 = 32;
 pub(crate) const B_HAS_WAITED: u8 = 64;
+pub(crate) const B_SERVES_HANDLER: u8 = 128;
 
 /// For the operands in the order of their evaluation. The body may change all but `$d`.
 macro_rules! each_child {

@@ -236,12 +236,15 @@ impl Global {
             return (known.1 != u32::MAX).then_some(known.1);
         }
         let own = path.strip_prefix(OWN_HEADERS).map(own_header);
-        let loaded = self.text.add_file(|text| match contents.map(Some).or(own) {
-            None => self.link.host.read_file(path, Sink(text)),
-            Some(at_hand) => at_hand.is_some_and(|contents| {
-                let room = Sink(text).with_room(contents.len());
-                room.map(|it| it.extend_from_slice(contents)).is_some()
-            }),
+        let loaded = self.text.add_file(|text| {
+            let into = Sink::new(text, &self.link.has_read_stream);
+            match contents.map(Some).or(own) {
+                None => self.link.host.read_file(path, into),
+                Some(at_hand) => at_hand.is_some_and(|contents| {
+                    let room = into.with_room(contents.len());
+                    room.map(|it| it.extend_from_slice(contents)).is_some()
+                }),
+            }
         });
         let f = loaded.map(|(start, len)| {
             self.bytes_read += len as u64;
@@ -253,8 +256,7 @@ impl Global {
                 lines: Vec::new(),
             };
             // `__COUNTER__` counts in the order of the text. Its end is faster to look for.
-            self.captures_bodies |=
-                bun_highway::memmem(file.text(&self.text), b"UNTER__").is_some();
+            self.expands_bodies |= bun_highway::memmem(file.text(&self.text), b"UNTER__").is_some();
             self.files.push(file);
             self.files.len() as u32 - 1
         });
@@ -338,6 +340,7 @@ impl Tu {
             line,
             column: (off - start) as u32 + 1,
             line_text: text[start..end].to_vec(),
+            remedy: None,
         };
     }
     #[inline(always)]
@@ -1049,7 +1052,7 @@ impl Tu {
                 self.counter += 1;
                 self.num_tok(self.counter - 1, t)
             }
-            B_INCLUDE_LEVEL => self.num_tok(self.frames.n(), t),
+            B_INCLUDE_LEVEL => self.num_tok(self.levels_left + self.frames.n(), t),
             B_FILE if self.presumed.name != 0 => {
                 *t = t.with_k(STR).with_v(self.presumed.name);
                 false
@@ -1167,7 +1170,7 @@ impl Tu {
         self.p = saved;
         result?;
         if macros != (self.macros.n(), self.pushed.len(), self.mac_limit) {
-            if self.depth != 0 {
+            if self.depth != 0 && !self.g.expands_bodies {
                 return self.err_at(At::Macro, "unsupported: this _Pragma in a function");
             }
             self.forget_batch();
@@ -1790,13 +1793,13 @@ impl Tu {
                             t = value;
                             continue;
                         } else if t.k() == IDENT && self.idents[t.v()].special == S_PUSH {
-                            self.packs.push(self.pack);
+                            self.packs.push((self.pack, self.pack_pushed));
+                            self.pack_pushed = self.packs.n();
                             set = false;
                         } else if t.k() == IDENT && self.idents[t.v()].special == S_POP {
-                            self.pack = if !self.packs.is_empty() {
-                                self.packs.pop()
-                            } else {
-                                self.g.options.pack
+                            (self.pack, self.pack_pushed) = match self.pack_pushed {
+                                0 => (self.g.options.pack, 0),
+                                number => self.packs[number - 1],
                             };
                             set = false;
                         }

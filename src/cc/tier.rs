@@ -605,7 +605,7 @@ impl Tu {
         self.check_linking()?;
         Ok(job)
     }
-    fn library(&mut self) -> opt::Library {
+    pub(crate) fn library(&mut self) -> opt::Library {
         let (l, kept) = (&mut self.g.link, &mut self.g.tier.kept);
         opt::library(l.target, |name, is_needed| {
             let g = l.global(name, true);
@@ -629,9 +629,14 @@ impl Tu {
                     next += 1;
                     l.wanted[next - 1]
                 });
-                // A member of an archive may want more.
-                if !l.defines(g) && l.objects.may_define_more() {
-                    l.final_address(g);
+                // A member of an archive may want more. Assembly in a function may yet define it.
+                let mut meant = l.aliased(g);
+                while !l.defines(meant)
+                    && l.objects.may_define_more()
+                    && l.search_for(meant).is_none()
+                    && l.aliased(meant) != meant
+                {
+                    meant = l.aliased(meant);
                 }
                 if l.syms[g].body == 0 || l.syms[g].fl & G_DEFINED != 0 {
                     continue;
@@ -821,6 +826,10 @@ impl Tu {
             }
         }
         Err(SOON)
+    }
+    pub(crate) fn count_again(&mut self, at: &Interrupted<'_>) {
+        let l = &mut self.g.link;
+        l.store(l.syms[at.function].slot + 8, SOON);
     }
     pub(crate) fn heat(&mut self, at: &mut Interrupted<'_>) -> u64 {
         let sym = self.g.link.syms[at.function];

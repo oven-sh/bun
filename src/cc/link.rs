@@ -1,11 +1,13 @@
-use crate::inline::B_WAITS;
+use crate::inline::{B_HAS_WAITED, B_SERVES_HANDLER, B_WAITS, each_child};
+use crate::ir::*;
 use crate::program::{Failed, Host, Memory, Res, Sink};
 use crate::target::{Arch, Target};
 use crate::unit::Tu;
 use crate::util::*;
 use crate::{arm64, asm, library, object, x64};
 use core::ops::Range;
-use std::collections::BTreeMap;
+use core::sync::atomic::AtomicBool;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const G_DEFINED: u16 = 1;
 pub(crate) const G_INIT: u16 = 2;
@@ -38,6 +40,8 @@ pub(crate) struct GSym {
     pub(crate) fl: u16,
     /// To which its address leads.
     pub(crate) has_neighbours: bool,
+    /// In place of an address, which an object file has given it. It is treated as an import that needs no host.
+    pub(crate) is_number: bool,
     pub(crate) size: u32,
     pub(crate) align: u32,
     pub(crate) slot: u32, // holds the address
@@ -227,6 +231,7 @@ pub(crate) struct Provisional {
 #[derive(Default)]
 pub(crate) struct Link {
     pub(crate) host: Box<dyn Host>,
+    pub(crate) has_read_stream: AtomicBool,
     pub(crate) target: Target,
     memory: Option<Box<dyn Memory>>,
     pub(crate) base: u64,
@@ -578,7 +583,9 @@ impl Link {
     }
     pub(crate) fn read_file(&self, path: &[u8]) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
-        self.host.read_file(path, Sink(&mut bytes)).then_some(bytes)
+        let into = Sink::new(&mut bytes, &self.has_read_stream);
+        let is_there = self.host.read_file(path, into);
+        is_there.then_some(bytes)
     }
     /// False if it cannot be loaded. It may not be needed.
     pub(crate) fn link_with_shared(&mut self, library: &[u8], directories: &[&[u8]]) -> bool {
@@ -665,6 +672,7 @@ impl Link {
             len: name.len() as u32,
             fl: G_LOCAL | if is_fn { G_FUNC } else { 0 },
             has_neighbours: false,
+            is_number: false,
             size: 0,
             align: 0,
             slot: 0,
@@ -1042,7 +1050,17 @@ impl Link {
             false => 0,
         }
     }
-    pub(crate) fn import(&mut self, g: u32) -> u64 {
+    fn needs_no_host(&self, g: u32) -> bool {
+        self.defines(g) || self.syms[g].alias != 0 || self.syms[g].is_number
+    }
+    fn note_import(&mut self, at: u32, g: u32) {
+        let g = self.aliased(g);
+        if !self.syms[g].is_number {
+            self.imports.push([at, g]);
+        }
+    }
+    /// Returns what the host has, unless objects define it.
+    pub(crate) fn search_for(&mut self, g: u32) -> Option<u64> {
         if self.target.follows_microsoft() {
             self.define_if_word_for_objects(g);
         }
@@ -1050,18 +1068,24 @@ impl Link {
             self.define_ahead_of_host(g);
         }
         self.define_if_linker_does(g);
-        let mut a = if self.defines(g) || self.syms[g].alias != 0 {
-            return self.final_address(g);
-        } else {
-            self.ask_host_for(g)
-        };
+        if self.needs_no_host(g) {
+            return None;
+        }
+        let a = self.ask_host_for(g);
         if a == 0 && self.define_as_last_resort(g) {
             self.link_with_what_objects_name();
-            if self.defines(g) || self.syms[g].alias != 0 {
-                return self.final_address(g);
-            }
-            a = self.ask_host_for(g);
+            return (!self.needs_no_host(g)).then(|| self.ask_host_for(g));
         }
+        Some(a)
+    }
+    pub(crate) fn is_missing(&mut self, g: u32) -> bool {
+        let g = self.aliased(g);
+        !self.defines(g) && self.syms[g].addr == 0 && self.search_for(g) == Some(0)
+    }
+    pub(crate) fn import(&mut self, g: u32) -> u64 {
+        let Some(a) = self.search_for(g) else {
+            return self.final_address(g);
+        };
         // So does what a library has, to load which is to run it.
         let is_known =
             self.target == Target::HOST && (self.runs_here() || self.libraries.is_empty());
@@ -1119,7 +1143,7 @@ impl Link {
         if slot != 0 && self.syms[g].stub == 0 {
             self.store(slot, a);
             if foreign {
-                self.imports.push([slot, self.aliased(g)])
+                self.note_import(slot, g)
             } else {
                 self.note_address(slot, g, a)
             }
@@ -1160,7 +1184,7 @@ impl Link {
                 let a = self.final_address(g);
                 self.add_to_word(at, a);
                 if a.wrapping_sub(self.base) >= BYTES_OF_PROGRAM as u64 {
-                    self.imports.push([at, self.aliased(g)])
+                    self.note_import(at, g)
                 } else {
                     self.note_address(at, g, a)
                 }
@@ -1239,5 +1263,122 @@ impl Tu {
             i += 1;
         }
         Ok(())
+    }
+    /// And those that lead there, among all that is reached from these functions and from variables.
+    pub(crate) fn leave_to_optimizer_what_names_missing_symbols(&mut self, roots: &[u32]) -> Res {
+        let (mut all, mut i) = (roots.to_vec(), 0);
+        let (mut is_read, mut callers, mut left) = (BTreeSet::new(), Vec::new(), Vec::new());
+        let mut pending = 0;
+        while let Some(&g) = all.get(i) {
+            i += 1;
+            let l = &self.g.link;
+            all.extend(
+                l.pending
+                    .slice(pending, l.pending.n())
+                    .iter()
+                    .map(|it| it[1]),
+            );
+            pending = l.pending.n();
+            let s = l.syms[l.aliased(g)];
+            if s.body == 0 || s.fl & G_DEFINED != 0 || !is_read.insert(s.body) {
+                continue;
+            }
+            self.check_body(s.body)?;
+            all.push(g);
+            let l = &mut self.g.link;
+            for it in self.ir.symbols_named().filter(|&it| it != 0) {
+                if l.is_missing(it) && !l.may_be_null(it) {
+                    left.push(s.body);
+                }
+                callers.push([l.syms[l.aliased(it)].body, s.body]);
+                all.push(it);
+            }
+        }
+        callers.sort_unstable();
+        while let Some(body) = left.pop() {
+            let state = &mut self.g.bodies[body].state;
+            if *state & B_HAS_WAITED == 0 {
+                *state |= B_WAITS | B_HAS_WAITED;
+                let rest = &callers[callers.partition_point(|it| it[0] < body)..];
+                left.extend(rest.iter().take_while(|it| it[0] == body).map(|it| it[1]));
+            }
+        }
+        Ok(())
+    }
+    /// What is missing is left to its first call.
+    fn settle_if_found(&mut self, g: u32) -> Res {
+        if !self.g.link.is_missing(g) {
+            self.g.link.stub(g);
+            self.settle(g)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn compile_what_is_left(&mut self) -> Res {
+        let mut library = self.library().into_iter().filter(|&it| it != 0);
+        library.try_for_each(|g| self.settle_if_found(g))?;
+        let mut i = 0;
+        while i < self.g.link.stubbed.n() {
+            self.settle_if_found(self.g.link.stubbed[i])?;
+            i += 1;
+        }
+        self.g.lazy = false;
+        Ok(())
+    }
+    /// False if there is a call through a pointer.
+    fn note_functions_in(&self, n: u32, all: &mut Vec<u32>) -> bool {
+        let (d, l) = (self.nd(n), &self.g.link);
+        let mut is_known = d.op != CALL || d.x & CALL_DIRECT != 0;
+        // No code has been made for what leads to the others.
+        let has_stub = |g: u32| l.syms[g].stub | l.syms[l.aliased(g)].stub != 0;
+        if is_known && matches!(d.op, CALL | GADDR) && has_stub(d.a) {
+            all.push(d.a);
+        }
+        each_child!(d, self.ir.extra, |c| is_known &=
+            self.note_functions_in(c, all));
+        is_known
+    }
+    /// False if there is no telling what it calls.
+    pub(crate) fn compile_what_handler_calls(&mut self, address: u64) -> Res<bool> {
+        let l = &self.g.link;
+        let is_there = |g: &&u32| l.base + l.syms[**g].stub as u64 == address;
+        let Some(&handler) = l.stubbed.all().iter().find(is_there) else {
+            return Ok(address.wrapping_sub(l.base) >= BYTES_OF_PROGRAM as u64);
+        };
+        let state = self.g.bodies[l.syms[l.aliased(handler)].body].state;
+        if state & B_SERVES_HANDLER != 0 {
+            return Ok(true);
+        }
+        let library = self.library().into_iter().filter(|&it| it != 0);
+        let (mut all, mut i) = (Vec::from_iter(library.chain([handler])), 0);
+        while let Some(&g) = all.get(i) {
+            i += 1;
+            self.settle_if_found(g)?;
+            let l = &self.g.link;
+            let body = l.syms[l.aliased(g)].body;
+            let state = self.g.bodies[body].state;
+            if (body == 0 && l.defines(g)) || state & B_HAS_WAITED != 0 {
+                return Ok(false);
+            } else if body == 0 || state & B_SERVES_HANDLER != 0 {
+                continue;
+            }
+            self.g.bodies[body].state |= B_SERVES_HANDLER;
+            if !self.g.lazy {
+                continue;
+            }
+            if self.check_body(body)? & FN_ASM != 0 {
+                return Ok(false);
+            }
+            let is_known = self.ir.stmts.all().iter().all(|s| match s.op {
+                S_NOP | S_LABEL | S_JMP | S_SCOPE => true,
+                op => {
+                    self.note_functions_in(s.a, &mut all)
+                        && (op != S_RET2 || self.note_functions_in(s.b, &mut all))
+                }
+            });
+            if !is_known {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }

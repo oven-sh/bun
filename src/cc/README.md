@@ -36,7 +36,7 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
 
 Everything is an index: a token holds a place in the one buffer that has the text of all files, a node the number of another. `Tu` is a translation unit, and `Tu::g` what they share, which the unit holds whose turn it is.
 
-One thread at a time is in the compiler, on a stack that the runtime gives it. What may be the handler of a signal, which may have interrupted an allocator, leaves that to another thread (`aides` in `runtime/stack.rs`). `Work` is what the optimizer does outside of it, with a copy of what it needs to know. What calls itself for nested text looks at how much of the stack is left. What walks the IR does not have to, since `function_body` has looked at the depth.
+One thread at a time is in the compiler, on a stack that the runtime gives it. What may be the handler of a signal, which may have interrupted an allocator, leaves that to another thread (`aides` in `runtime/stack.rs`). What a handler calls is compiled when it is set, and all that is left if there is no telling and the program has threads (`ahead` in `runtime/program.rs`). `Work` is what the optimizer does outside of it, with a copy of what it needs to know. What calls itself for nested text looks at how much of the stack is left. What walks the IR does not have to, since `function_body` has looked at the depth.
 
 ## The optimizer
 
@@ -92,8 +92,10 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 ## Debt
 
 - An index that is out of bounds is a panic, which ends the process.
-- The compiler looks up symbols, so it waits for a `dlopen` on another thread, which may be waiting for the compiler if a constructor calls back.
+- The compiler looks up symbols, so it waits for a `dlopen` on another thread, which may be waiting for the compiler if a constructor calls back. So may a function of `fopencookie` while another thread forks.
+- The compiler has threads, so the C library takes locks that it would leave alone in a program without any, as in a `fork` in the handler of a signal.
 - The loaders of musl and macOS call `malloc` if they do not find a symbol, so a handler of a signal that has interrupted `malloc` cannot be the first to need a weak symbol that is missing, or one of a second library.
+- Threads that a shared library starts are not counted, and `_Fork` in a handler waits for a `fork` on another thread.
 - The child of a system call that forks, if it is made in assembly, cannot compile if the thread that optimizes has been in the compiler.
 - On Apple's processors a thread cannot run such code while it writes some, and a signal may find a thread of JavaScriptCore doing that.
 - A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable.

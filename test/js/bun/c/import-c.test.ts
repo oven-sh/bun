@@ -305,6 +305,75 @@ describe.skipIf(!isSupported).concurrent("import", () => {
     expect(result).toMatchObject({ stderr: "", exitCode: 9 });
   });
 
+  test.skipIf(isWindows).each([`#include "pipe"`, `#embed "pipe"`])("%s is read once", async directive => {
+    using dir = tempDir("c-from-pipe", {
+      "main.c": `int absent(void); int main(void) { return absent(); }\n${directive}`,
+    });
+    mkfifo(join(String(dir), "pipe"));
+    const [result] = await Promise.all([
+      spawn([bunExe(), "main.c"], String(dir)),
+      writeFile(join(String(dir), "pipe"), ""),
+    ]);
+    expect(result.stderr).toContain(`undefined symbol "absent"`);
+    expect(result.exitCode).toBe(1);
+  });
+
+  test.each([
+    ["defined in it", "\n#define OPEN(n) { if (n < x) { x += n;\nOPEN(1) OPEN(2) }} }}"],
+    ["defined in it that ends it", "if (x) {\n#define END return 7; } return 8; } static int other(int x) {\nEND"],
+    ["that drops one", "DROP({) x = 7;"],
+    ["that makes a string of one", "x += sizeof STRING({) + 1;"],
+    ["that doubles one", "TWICE({) x = 7; } }"],
+    ["that brings back another", `x = 7;\n#define BACK _Pragma("pop_macro(\\"DROP\\")")\nBACK DROP({)`],
+  ])("the braces of a function pair up with a macro %s", async (_, statements) => {
+    const source = `
+      #define DROP(it)
+      #define STRING(it) #it
+      #define TWICE(it) it it
+      static inline int f(int x) { ${statements} return x; }
+      int main(void) { return f(4); }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 7 });
+  });
+
+  test.each([
+    ["a loop", "while (0) absent(); for (; 0;) absent();", `__attribute__((optimize("O0")))`],
+    ["a switch", "switch (sizeof(int)) { case 3 ... 4: break; default: absent(); }", `__attribute__((optimize("O0")))`],
+    ["a variable", "int off = 0; if (off) absent();", ""],
+    ["a call", "if (no()) absent();", ""],
+    ["an argument", "unless(1);", ""],
+    ["a function in a table", "table[0]();", ""],
+  ])("what is never called may be missing, as %s tells", async (_, statements, attribute) => {
+    const source = `
+      void absent(void);
+      static int no(void) { return 0; }
+      static void unless(int is_fine) { if (!is_fine) absent(); }
+      static void listed(void) { unless(1); }
+      void (*table[])(void) = { listed };
+      ${attribute} int main(void) { ${statements} return 7; }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 7 });
+  });
+
+  test("a variable that is never read may be missing from a large file", async () => {
+    const source = `extern int absent; int main(void) { int off = 0; return off ? absent : 7; }${Buffer.alloc(1 << 20, "\n")}`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 7 });
+  });
+
+  test("a function may begin in one header and end in another", async () => {
+    const files = {
+      "begin.h": "static inline int f(void) { int level = __INCLUDE_LEVEL__;",
+      "end.h": "return level; }\nstatic inline int g(void) { return __INCLUDE_LEVEL__; }",
+      "main.c": `#include "begin.h"\n#include "end.h"\nint main(void) { return f() * 3 + g() * 4; }`,
+    };
+    expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 7 });
+  });
+
+  test("an error has its place in a function whose macros have been counted", async () => {
+    const source = `int a = __COUNTER__;\nstatic inline int f(void) {\n  return missing;\n}\nint main(void) { return f(); }`;
+    const { stderr, exitCode } = await run({ "main.c": source }, "main.c");
+    expect(stderr).toContain("main.c:3:10");
+    expect(exitCode).toBe(1);
+  });
+
   test("a file is compiled again if it or a header has changed", async () => {
     const { stdout, exitCode } = await run(
       {
@@ -1399,13 +1468,12 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
 
   test.skipIf(!isLinux || isMusl || isASAN).each([
     ["gets hot", "for (int i = 0; i < 100000; i++) x = f(x);", 0, ""],
-    ["is compiled", "x = f(1);", 1 << 20, ""],
-    ["is compiled in a child", "x = f(1);", 1 << 20, "if (fork()) return status_of_child(); start();"],
+    ["is compiled", "x = g(1);", 1 << 20, ""],
+    ["is compiled in a child", "x = g(1);", 1 << 20, "if (fork()) return status_of_child(); start();"],
   ])("a signal arrives while malloc is locked, and the handler %s", async (_, statement, padding, fork) => {
     const source = `
       #define _GNU_SOURCE
       #include <malloc.h>
-      #include <pthread.h>
       #include <signal.h>
       #include <stdio.h>
       #include <sys/prctl.h>
@@ -1414,15 +1482,12 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
       static volatile unsigned x;
       extern int absent __attribute__((weak));
       __attribute__((noinline)) static unsigned f(unsigned x) { return x * 31 + !&absent; }
+      static unsigned (*volatile g)(unsigned) = f;
       static void handle(int number) { ${statement} }
       static ssize_t interrupt(void *unused, const char *text, size_t size) { raise(SIGUSR1); return size; }
-      static void *nothing(void *it) { return it; }
       __attribute__((noinline)) static void start(void) { x = 0; }
       static int status_of_child(void) { int status; prctl(PR_SET_PDEATHSIG, SIGKILL); wait(&status); return WEXITSTATUS(status); }
       int main(void) {
-        pthread_t thread;
-        pthread_create(&thread, 0, nothing, 0);
-        pthread_join(thread, 0);
         signal(SIGUSR1, handle);
         ${fork}
         FILE *former = stderr;
@@ -1433,6 +1498,59 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
         stderr = former;
         return 3;
       }${Buffer.alloc(padding, "\n")}`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
+  test.skipIf(!isLinux || isMusl || isASAN).each([
+    ["by name", "f", "signal(SIGUSR1, handle); start();"],
+    ["through a pointer", "g", "signal(SIGUSR1, handle); start();"],
+    ["through a pointer, and is set later", "g", "start(); signal(SIGUSR1, handle);"],
+  ])("fork waits for malloc, which a signal has interrupted, and the handler calls %s", async (_, callee, order) => {
+    const source = `
+      #define _GNU_SOURCE
+      #include <fcntl.h>
+      #include <malloc.h>
+      #include <pthread.h>
+      #include <signal.h>
+      #include <stdio.h>
+      #include <string.h>
+      #include <sys/prctl.h>
+      #include <unistd.h>
+      #pragma GCC optimize("O0")
+      struct large { char bytes[300]; } from, to;
+      static volatile int may_fork, forks, status = -1;
+      __attribute__((noinline)) static int f(void) { to = from; return getppid(); }
+      static int (*volatile g)(void) = f;
+      static void handle(int number) { ${callee}(); }
+      static int sleeps(void) { char text[300] = { 0 }; pread(status, text, 299, 0); return strrchr(text, ')')[2] == 'S'; }
+      static ssize_t interrupt(void *unused, const char *text, size_t size) {
+        if (may_fork) return size;
+        sleeps(), raise(0);
+        for (may_fork = 1; !forks || !sleeps(););
+        raise(SIGUSR1);
+        return size;
+      }
+      static void note(void) { forks = 1; }
+      static void *work(void *unused) {
+        status = open("/proc/thread-self/stat", O_RDONLY);
+        while (!may_fork);
+        if (!fork()) _exit(0);
+        return 0;
+      }
+      static pthread_t thread;
+      static void start(void) { pthread_create(&thread, 0, work, 0); }
+      int main(void) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        pthread_atfork(note, 0, 0);
+        ${order}
+        FILE *former = stderr;
+        stderr = fopencookie(0, "w", (cookie_io_functions_t){ .write = interrupt });
+        setvbuf(stderr, 0, _IONBF, 0);
+        while (status < 0);
+        malloc_stats();
+        stderr = former;
+        return pthread_join(thread, 0) + 3;
+      }${Buffer.alloc(1 << 20, "\n")}`;
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 3 });
   });
 
@@ -1536,12 +1654,53 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
   });
 
-  test.skipIf(!isLinux).each([
+  const unannounced = [
     ["_Fork", "extern int _Fork(void) __attribute__((weak)); int child = (_Fork ? _Fork : fork)();"],
     ["syscall", "int child = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);"],
     ["clone", "static char stack[1 << 16]; int child = clone(cold, stack + sizeof stack, SIGCHLD, 0);"],
-  ])("the child of %s compiles while the parent reads what is hot", async (_, start) => {
+  ];
+
+  test.skipIf(!isLinux).each(unannounced)("the child of %s runs while another thread compiles", async (_, start) => {
     const source = `
+      #define _GNU_SOURCE
+      #include <pthread.h>
+      #include <sched.h>
+      #include <signal.h>
+      #include <sys/syscall.h>
+      #include <sys/wait.h>
+      #include <time.h>
+      #include <unistd.h>
+      #pragma GCC optimize("O0")
+      static volatile int is_done;
+      static long busy(clockid_t clock) { struct timespec t = { 1 }; clock_gettime(clock, &t); return t.tv_sec * 1000000 + t.tv_nsec / 1000; }
+      __attribute__((noinline)) void slow(void) { ${Buffer.alloc(isDebug || isASAN ? 1 << 19 : 1 << 22, ";")} }
+      __attribute__((noinline)) int cold(void *p) { return 7; }
+      static void *work(void *unused) { slow(); is_done = 1; return 0; }
+      int main(void) {
+        pthread_t thread;
+        __typeof__(clone) *volatile to_clone = clone;
+        __typeof__(syscall) *volatile to_syscall = syscall;
+      #define clone to_clone
+      #define syscall to_syscall
+        clockid_t clock;
+        pthread_getcpuclockid(pthread_self(), &clock), busy(clock);
+        pthread_create(&thread, 0, work, 0);
+        pthread_getcpuclockid(thread, &clock);
+        while (!is_done && busy(clock) < 500);
+        ${start}
+        if (child == 0) _exit(cold(0));
+        int status = 0;
+        time_t end = time(0) + 30;
+        while (waitpid(child, &status, WNOHANG) == 0) if (time(0) > end) kill(child, SIGKILL);
+        return status == 7 << 8 ? 5 : 1;
+      }${Buffer.alloc(1 << 20, "\n")}`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test.skipIf(!isLinux).each(unannounced)(
+    "the child of %s compiles while the parent reads what is hot",
+    async (_, start) => {
+      const source = `
       #define _GNU_SOURCE
       #include <sched.h>
       #include <signal.h>
@@ -1563,8 +1722,9 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
         }
         return 5;
       }${Buffer.alloc(1 << 20, "\n")}`;
-    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
-  });
+      expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+    },
+  );
 
   test("an address may be a constant", async () => {
     const files = {

@@ -97,7 +97,7 @@ pub mod compiler {
     use bun_core::{Mutex, ZStr, env_var, strings};
     use bun_options_types::compile_target::{CompileTarget, Libc};
     use bun_paths::Path;
-    use bun_sys::DynLib;
+    use bun_sys::{DynLib, FileKind};
     use core::ffi::{CStr, c_void};
     use core::mem::ManuallyDrop;
     use core::sync::atomic::Ordering::Relaxed;
@@ -143,6 +143,9 @@ pub mod compiler {
         let read = || {
             let file =
                 bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0).ok()?;
+            if !matches!(file.kind().ok()?, FileKind::File | FileKind::Directory) {
+                into.note_stream();
+            }
             Some(match file.get_end_pos().ok()? {
                 0 => into.fill(|piece| file.read(piece).ok()),
                 size => {

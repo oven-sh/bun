@@ -55,7 +55,7 @@ fn lock_work() -> MutexGuard<'static, ()> {
     WORK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-extern "C" fn before_fork() {
+pub(crate) extern "C" fn before_fork() {
     // The report of a crash is sent by a child.
     if IS_IN_THE_COMPILER.get() {
         return;
@@ -66,7 +66,7 @@ extern "C" fn before_fork() {
     unsafe { *HELD_ACROSS_FORK.0.get() = Some(held) };
 }
 
-extern "C" fn after_fork() {
+pub(crate) extern "C" fn after_fork() {
     // SAFETY: as above.
     let mut held = unsafe { (*HELD_ACROSS_FORK.0.get()).take() };
     held.iter_mut().for_each(|it| it.2.keep_latest_error());
@@ -277,6 +277,7 @@ pub(crate) mod aides {
             crate::os::keep_copies(crate::os::copies());
             engage();
         }
+        crate::program::ahead::of_handler(handler);
     }
 
     #[cfg(target_os = "linux")]
@@ -397,6 +398,19 @@ pub(crate) fn enter_unless_occupied<R: Default>(
         Err(TryLockError::Poisoned(it)) => run_with(it.into_inner(), &undisturbed, work),
         Err(TryLockError::WouldBlock) => Ok(R::default()),
     }
+}
+
+/// A handler waits but a moment, for the one who is in may be waiting for the thread that it has interrupted.
+#[cfg(unix)]
+pub(crate) fn enter_if_that_is_safe<R>(work: &dyn Fn(usize) -> R) -> Option<R> {
+    let work = |stack_limit| Ok(Some(work(stack_limit)));
+    if !aides::may_be_in_handler(&Undisturbed::begin()) {
+        return enter(work).ok()?;
+    }
+    (0..50).find_map(|turn| {
+        std::thread::sleep(core::time::Duration::from_millis(turn.min(1)));
+        enter_unless_occupied(work).ok()?
+    })
 }
 
 fn run_with<R>(

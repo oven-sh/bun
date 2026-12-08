@@ -13,33 +13,49 @@ use crate::types::*;
 use crate::unit::{MOST_BYTES_OF_TEXT, Tu};
 use crate::util::{UVec, lossy};
 use crate::{arm64, inline, stmt, tier, x64};
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// Where the text of a file is appended.
-pub struct Sink<'a>(pub(crate) &'a mut Vec<u8>);
+pub struct Sink<'a> {
+    text: &'a mut Vec<u8>,
+    is_from_stream: &'a AtomicBool,
+}
 
 impl<'a> Sink<'a> {
+    pub(crate) fn new(text: &'a mut Vec<u8>, is_from_stream: &'a AtomicBool) -> Sink<'a> {
+        Sink {
+            text,
+            is_from_stream,
+        }
+    }
+
+    /// There is no reading it again.
+    pub fn note_stream(&self) {
+        self.is_from_stream.store(true, Relaxed);
+    }
+
     /// None if the file is too large. Leaves room for what follows it, for whose sake the text is not to move.
     pub fn with_room(self, bytes: usize) -> Option<&'a mut Vec<u8>> {
         if bytes > MOST_BYTES_OF_TEXT {
             return None;
         }
-        if self.0.capacity() - self.0.len() < bytes + 4096 {
-            self.0.try_reserve(bytes + bytes / 4 + (1 << 20)).ok()?;
+        if self.text.capacity() - self.text.len() < bytes + 4096 {
+            self.text.try_reserve(bytes + bytes / 4 + (1 << 20)).ok()?;
         }
-        Some(self.0)
+        Some(self.text)
     }
 
     /// For a file that does not tell its size. `read` returns zero at the end. False if it fails, or does not come to an end.
     pub fn fill(self, mut read: impl FnMut(&mut [u8]) -> Option<usize>) -> bool {
-        let (mut piece, most) = ([0; 1 << 14], self.0.len() + MOST_BYTES_OF_TEXT);
-        while self.0.len() <= most
+        let (mut piece, most) = ([0; 1 << 14], self.text.len() + MOST_BYTES_OF_TEXT);
+        while self.text.len() <= most
             && let Some(n) = read(&mut piece)
         {
             if n == 0 {
                 return true;
             }
-            self.0.extend_from_slice(&piece[..n]);
+            self.text.extend_from_slice(&piece[..n]);
         }
         false
     }
@@ -102,12 +118,14 @@ pub struct Diagnostic {
     pub line: u32,
     pub column: u32,
     pub line_text: Vec<u8>,
+    pub(crate) remedy: Option<Remedy>,
 }
 
-impl Diagnostic {
-    pub fn is_about_undefined_symbol(&self) -> bool {
-        self.message.starts_with("undefined ")
-    }
+/// It takes longer, and is hardly ever called for.
+#[derive(Debug, Copy, Clone)]
+pub(crate) enum Remedy {
+    OptimizeToLink,
+    ExpandWhatIsSkipped,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -191,10 +209,24 @@ pub struct Options {
     /// Where the counter of every function starts, whatever its size.
     pub optimizes_after: Option<u32>,
     pub waits_for_optimizer: bool,
-    /// Among the `static` functions. That takes longer.
-    pub leaves_out_what_is_unused: bool,
+    /// Only code that is never run names what is missing.
+    pub(crate) needs_optimizer_to_link: bool,
+    /// The braces in the text of a function need not pair up.
+    pub(crate) expands_what_is_skipped: bool,
     /// For `Export::entry`.
     pub entries_for: Option<Engine>,
+}
+
+impl Options {
+    /// False if another attempt would end the same way.
+    pub fn change_after(&mut self, error: &Diagnostic) -> bool {
+        match error.remedy {
+            Some(Remedy::OptimizeToLink) => self.needs_optimizer_to_link = true,
+            Some(Remedy::ExpandWhatIsSkipped) => self.expands_what_is_skipped = true,
+            None => {}
+        }
+        error.remedy.is_some()
+    }
 }
 
 #[derive(Clone)]
@@ -285,7 +317,7 @@ pub(crate) struct Global {
     pub(crate) tuning: Tuning,
     pub(crate) lazy: bool,
     /// Keeps the tokens of a skipped body instead of pairing up braces in the text.
-    pub(crate) captures_bodies: bool,
+    pub(crate) expands_bodies: bool,
     /// Bodies that have been skipped.
     pub(crate) to_check: Vec<u32>,
     pub(crate) stack_limit: usize,
@@ -486,6 +518,7 @@ impl Compiler {
         let mut g = Global {
             features_of_machine: ways.map_or(0, |_| features::of_this_machine()),
             link: Link::new(host, options.target, memory),
+            expands_bodies: options.expands_what_is_skipped,
             options,
             stack_limit,
             text: Text::new(),
@@ -557,7 +590,8 @@ impl Compiler {
             }
         }
         if let Some((context, first_call, counter_ran_out, optimizes_meanwhile)) = ways {
-            g.lazy = g.bytes_read > MOST_BYTES_COMPILED_AT_ONCE && g.options.asked_for.is_empty();
+            g.lazy = g.options.needs_optimizer_to_link
+                || (g.bytes_read > MOST_BYTES_COMPILED_AT_ONCE && g.options.asked_for.is_empty());
             g.tuning.counts = true;
             g.tuning.optimizes_after = g.options.optimizes_after;
             g.tuning.turns_per_node = if optimizes_meanwhile { 100 } else { 400 };
@@ -566,7 +600,6 @@ impl Compiler {
         } else {
             g.tuning = Tuning::WHEN_IT_RUNS_ELSEWHERE;
             g.lazy = g.optimizes_ahead();
-            g.options.leaves_out_what_is_unused = true;
         }
 
         let bytes = files.first().map_or(0, |it| it.1);
@@ -592,10 +625,10 @@ impl Compiler {
                 true => tu.file_of_assembly(),
                 false => tu.translation_unit(),
             };
-            tu.report(result)?;
+            tu.report_with_remedy(result)?;
         }
         let result = compiler.tu.link_program();
-        compiler.interface = compiler.tu.report(result)?;
+        compiler.interface = compiler.tu.report_with_remedy(result)?;
         Ok(compiler)
     }
 
@@ -606,9 +639,27 @@ impl Compiler {
         self.tu.report(result)
     }
 
+    /// So that it gets by without the compiler. False if that takes all that is left.
+    pub fn expect_handler(&mut self, at: usize, stack_limit: usize) -> Result<bool, Diagnostic> {
+        self.tu.g.stack_limit = stack_limit;
+        let result = self.tu.compile_what_handler_calls(at as u64);
+        self.tu.report(result)
+    }
+
+    pub fn compile_what_is_left(&mut self, stack_limit: usize) -> Result<(), Diagnostic> {
+        self.tu.g.stack_limit = stack_limit;
+        let result = self.tu.compile_what_is_left();
+        self.tu.report(result)
+    }
+
     /// Returns the address of the code that runs the rest of the call, or zero.
     pub fn counter_ran_out(&mut self, at: &mut Interrupted<'_>) -> u64 {
         self.tu.heat(at)
+    }
+
+    /// Allocates nothing.
+    pub fn count_again(&mut self, at: &Interrupted<'_>) {
+        self.tu.count_again(at);
     }
 
     pub fn has_work(&self) -> bool {
@@ -683,7 +734,10 @@ impl Compiler {
                         now.extend_from_slice(contents);
                         true
                     }
-                    _ => g.link.host.read_file(path, Sink(&mut now)),
+                    _ => g
+                        .link
+                        .host
+                        .read_file(path, Sink::new(&mut now, &g.link.has_read_stream)),
                 };
                 tidy(&mut now, 0);
                 g.files.get(*file as usize).map(|file| file.text(&g.text))
@@ -701,6 +755,19 @@ impl Compiler {
 impl Tu {
     fn report<T>(&mut self, result: Res<T>) -> Result<T, Diagnostic> {
         result.map_err(|Failed| core::mem::take(&mut self.g.error))
+    }
+    fn report_with_remedy<T>(&mut self, result: Res<T>) -> Result<T, Diagnostic> {
+        self.report(result).map_err(|mut error| {
+            let g = &self.g;
+            error.remedy = match error.message.starts_with("undefined ") {
+                _ if g.link.has_read_stream.load(Relaxed) => None,
+                true if g.options.needs_optimizer_to_link || g.optimizes_ahead() => None,
+                true => Some(Remedy::OptimizeToLink),
+                false if g.expands_bodies || error.path.is_empty() => None,
+                false => Some(Remedy::ExpandWhatIsSkipped),
+            };
+            error
+        })
     }
     fn choose_among_weak_definitions(&mut self) {
         for it in core::mem::take(&mut self.g.link.provisional) {
@@ -766,8 +833,11 @@ impl Tu {
         for &g in &asked_for {
             self.g.link.define_ahead_of_host(g);
         }
-        let is_complete =
-            !self.g.lazy || !self.g.link.runs_here() || self.g.link.objects.may_add_constructors();
+        let is_complete = !self.g.lazy
+            || !self.g.link.runs_here()
+            || self.g.options.needs_optimizer_to_link
+            || self.g.link.objects.may_add_constructors();
+        self.g.lazy &= !is_complete;
         if is_complete {
             let l = &mut self.g.link;
             let listed = [&l.ctors, &l.dtors].into_iter().flatten().map(|it| it.1);
@@ -775,6 +845,10 @@ impl Tu {
             let mut roots: Vec<u32> = listed.chain(exported).chain(asked_for).collect();
             roots.extend(entries.iter().filter(|&&it| it != 0));
             roots.retain(|&f| l.defines(f));
+            if self.g.options.needs_optimizer_to_link {
+                self.leave_to_optimizer_what_names_missing_symbols(&roots)?;
+            }
+            let l = &mut self.g.link;
             for f in roots {
                 l.want(f);
                 if l.runs_here() {

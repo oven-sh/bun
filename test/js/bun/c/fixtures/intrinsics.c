@@ -126,6 +126,13 @@ NOINLINE static void without_target(void) {
   CHECK(float, sum, 0);
 }
 
+TARGET("avx2") NOINLINE static long long through_whole_addresses(long long *p) {
+  *p = 3;
+  __m256i got = _mm256_i64gather_epi64(0, _mm256_set1_epi64x((long long)p), 1);
+  *p = 8;
+  return _mm256_extract_epi64(got, 2);
+}
+
 TARGET("avx2,fma,bmi,bmi2,f16c,lzcnt") static void avx2(void) {
   __m256i x = _mm256_load_si256((__m256i *)&a), y = _mm256_loadu_si256((__m256i *)&b);
   __m256 f = _mm256_load_ps(fa), g = _mm256_loadu_ps(fb);
@@ -136,6 +143,7 @@ TARGET("avx2,fma,bmi,bmi2,f16c,lzcnt") static void avx2(void) {
   CHECK(uint64_t, _mm256_permute2x128_si256(x, y, 0x21), i < 2 ? a.u64[i + 2] : b.u64[i - 2]);
   CHECK(uint32_t, _mm256_sllv_epi32(x, _mm256_and_si256(y, _mm256_set1_epi32(31))), a.u32[i] << (b.u32[i] & 31));
   CHECK(int32_t, _mm256_i32gather_epi32(a.i32, _mm256_srli_epi32(y, 28), 4), a.i32[b.u32[i] >> 28]);
+  CHECK(long long, through_whole_addresses(&(long long){ 0 }), 3);
   CHECK(int32_t, _mm256_maskload_epi32(a.i32, y), b.i32[i] < 0 ? a.i32[i] : 0);
   CHECK(int32_t, _mm256_cvtepu8_epi32(_mm256_castsi256_si128(x)), a.u8[i]);
   CHECK(int64_t, _mm256_set_m128i(_mm256_castsi256_si128(x), _mm256_castsi256_si128(y)), i < 2 ? b.i64[i] : a.i64[i - 2]);

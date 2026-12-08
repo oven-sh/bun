@@ -754,6 +754,8 @@ mod platform {
         // The thread that gives memory back after a delay would take signals that are meant for the program.
         #[cfg(unix)]
         bun_alloc::mimalloc::mi_option_set(bun_alloc::mimalloc::Option::purge_delay, 0);
+        #[cfg(unix)]
+        bun_cc_runtime::note_that_there_is_one_thread();
         c_process::give_back_descriptors();
         loaded.start(Some(arguments));
         c_process::exit(call_main_alone(main, arguments, alone))

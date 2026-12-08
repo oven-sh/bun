@@ -58,12 +58,6 @@ fn read_file(g: &mut Global, beside: u32, name: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// By `%=`.
-fn is_unique(name: &[u8]) -> bool {
-    name.chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit())
-        .any(|it| it.len() >= 8 && it[0].is_ascii_digit())
-}
-
 impl Tu {
     pub(super) fn place_in_text(&self) -> u32 {
         (if self.ctxs.is_empty() {
@@ -100,7 +94,7 @@ impl Tu {
 
     fn connect_with_c(&mut self, it: &mut Assembled) {
         for (i, symbol) in it.symbols.iter_mut().enumerate() {
-            if symbol.name.is_empty() || is_unique(&symbol.name) {
+            if !symbol.may_be_named_elsewhere() {
                 continue;
             }
             let declared = self.declared_at_file_scope(&symbol.name);
@@ -117,11 +111,12 @@ impl Tu {
                         self.asm.undeclared.push((symbol.name.clone(), g));
                     }
                 }
-                (Place::In { .. } | Place::SameAs(_), _) if symbol.binding == Binding::Local => {
+                (Place::In { .. } | Place::SameAs(..), _) if symbol.binding == Binding::Local => {
                     it.known_as
                         .push((i, self.g.link.symbol_of_unit(&symbol.name, self.index)));
                     it.known_as.extend(declared.map(|s| (i, self.gsym_of(s))));
                 }
+                (Place::Absolute(_), Some(s)) => it.known_as.push((i, self.gsym_of(s))),
                 (Place::In { section, .. }, Some(s)) => {
                     let (g, ty) = (self.gsym_of(s), self.syms[s].ty);
                     if self.syms[s].fl & SF_STATIC != 0 {

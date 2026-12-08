@@ -103,7 +103,21 @@ static inline __attribute__((always_inline)) void note(int what) { __asm__ volat
 NOINLINE void notes(void) { note(3); note(40); }
 __asm__(".pushsection places, \"aw\"\n.balign 8\n.quad 0, 500\n.popsection");
 static u64 from_assembly(void) { u64 sum = 0; notes(); for (u64 *it = __start_places; it < __stop_places; it += 2) sum += it[1]; return sum; }
+
+int pair[2] = { 1, 2 };
+extern int second, ahead[], behind[];
+extern char small[], negative[], size[], late[], label[];
+__asm__(".set second, pair + 4\n.set small, 5\n.globl negative, size\n.set negative, -7\n"
+        ".pushsection .data\n.balign 4\nahead: .long 1\nbehind: .long 2\n.set size, behind - ahead\n.popsection");
+void defines_late(void) { __asm__(".globl late\n.set late, %c0" :: "i"(sizeof pair)); }
+void has_label(void) { __asm__ volatile("label: nop"); }
+static char *const with_number = negative + 9;
+static u64 names_from_assembly(void) {
+  pair[1] = 3, second++, ahead[1] = 5, behind[0] = 6;
+  return pair[1] * 100000 + ahead[1] * 10000 + ((u64)small < 100) * 1000 + (u64)size * 100 + (u64)late * 10 + (u64)with_number + !*(volatile int *)label;
+}
 #else
+static u64 names_from_assembly(void) { return 461482; }
 static u64 finds_variables(void) { return 51; }
 static u64 asks_loader(void) { return 0x22222210; }
 static u64 versions(void) { return 23; }
@@ -114,5 +128,5 @@ int main(void) {
   printf("%llu %llu %d\n", walks(), counts(), between);
   REPEAT(walks); REPEAT(writes_by_bound); REPEAT(writes_by_name); REPEAT(is_wiped);
   printf("%llu\n", finds_variables());
-  REPEAT(asks_loader); REPEAT(versions); REPEAT(from_assembly);
+  REPEAT(asks_loader); REPEAT(versions); REPEAT(from_assembly); REPEAT(names_from_assembly);
 }

@@ -35,7 +35,24 @@ pub(crate) struct Surroundings<'a> {
     pub(crate) given: &'a dyn Fn(Place) -> Place,
 }
 
+impl OwnSymbol {
+    /// Not if `%=` has made it unique.
+    pub(crate) fn may_be_named_elsewhere(&self) -> bool {
+        let mut parts = (self.name).chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit());
+        !self.name.is_empty() && !parts.any(|it| it.len() >= 8 && it[0].is_ascii_digit())
+    }
+}
+
 impl Assembled {
+    pub(crate) fn defines_for_others(&self) -> bool {
+        let is_meant = |it: &OwnSymbol| match it.place {
+            Place::Undefined => false,
+            Place::In { .. } => it.may_be_named_elsewhere(),
+            _ => it.binding != Binding::Local,
+        };
+        self.symbols.iter().any(is_meant) || !self.alternates.is_empty()
+    }
+
     pub(crate) fn names_code(&self) -> bool {
         let is_code = |it: &OwnSymbol| matches!(it.place, Place::In { section: 0, .. });
         (self.known_as.iter()).any(|it| is_code(&self.symbols[it.0]))

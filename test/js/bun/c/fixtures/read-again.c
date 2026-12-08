@@ -21,6 +21,15 @@ static u64 constants(void) {
   return mix(sizeof a + sizeof b, IS_CONSTANT(sizeof a) | IS_CONSTANT(sizeof b) << 1 | IS_CONSTANT(four()) << 2
     | _Generic(never ? p : null(), void *: 8, int *: 0) | _Generic(never ? null() : p, void *: 16, int *: 0) | _Generic(never ? p : (void *)0, void *: 32, int *: 0));
 }
+#pragma pack(push, 2)
+#pragma pack(push, 1)
+static u64 packed(void) {
+  struct { char a; int b; } before;
+#pragma pack(pop)
+  struct { char a; int b; } behind;
+  return sizeof before * 16 + sizeof behind;
+}
+#pragma pack(pop)
 static long in_loop(void) {
   __auto_type step = __builtin_choose_expr(IS_CONSTANT(four()), 1.5, 2);
   long sum = 0;
@@ -29,6 +38,6 @@ static long in_loop(void) {
 }
 
 int main(void) {
-  REPEAT(without_prototypes); REPEAT(constants);
+  REPEAT(without_prototypes); REPEAT(constants); REPEAT(packed);
   printf("%ld\n", in_loop());
 }

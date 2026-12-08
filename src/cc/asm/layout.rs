@@ -357,8 +357,8 @@ impl Assembler {
                             offset,
                         }
                     }
-                    (_, Meaning::Unknown) if value.number == 0 => {
-                        PlaceInObject::SameAs(self.describe(value.plus, into)?)
+                    (_, Meaning::Unknown) => {
+                        PlaceInObject::SameAs(self.describe(value.plus, into)?, value.number)
                     }
                     _ => return Err(self.unknown(symbol)),
                 }
@@ -564,10 +564,16 @@ impl Assembler {
         }
         for symbol in 1..self.symbols.len() as u32 {
             let it = &self.symbols[symbol as usize];
-            let is_label = self.within != Within::File
-                && it.name[1] != 0
-                && matches!(it.meaning, Meaning::Label(_));
-            if is_label || (it.binding != Binding::Local && !matches!(it.meaning, Meaning::Unknown))
+            let is_for_c = it.name[1] != 0
+                && match it.meaning {
+                    Meaning::Label(_) => self.within != Within::File,
+                    Meaning::Equal(_) if self.within == Within::Unit => {
+                        let value = self.resolve(Value::of_symbol(symbol));
+                        value.known().is_some() || (value.minus == 0 && value.plus != symbol)
+                    }
+                    _ => false,
+                };
+            if is_for_c || (it.binding != Binding::Local && !matches!(it.meaning, Meaning::Unknown))
             {
                 self.describe(symbol, &mut output)?;
             }

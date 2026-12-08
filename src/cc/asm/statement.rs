@@ -1363,10 +1363,10 @@ impl Tu {
         &[]
     }
 
-    /// Notes whether a function that has been skipped has to be inlined, or may define labels, as far as its text tells.
+    /// Notes whether the function that has just been skipped has to be inlined, or may define labels, as far as its text tells.
     pub(crate) fn look_for_asm(&mut self, body: u32, is_inline: bool) {
         let b = self.g.bodies[body];
-        let tokens = self.captured.slice(b.toks, b.toks + b.ntoks);
+        let tokens = self.captured.slice(b.toks, self.captured.n());
         let mut text = if b.ntoks == 0 {
             self.text_from_asm_on(&b)
         } else {

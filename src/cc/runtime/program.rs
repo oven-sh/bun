@@ -176,6 +176,11 @@ extern "C" fn compile_what_is_hot(context: &Context, saved: &mut cpu::Saved) -> 
     let mut at = saved.interrupted();
     let result = enter_unless_occupied(|stack_limit| {
         context.with_compiler(|it| {
+            #[cfg(unix)]
+            if !ahead::may_allocate() {
+                it.count_again(&at);
+                return Ok(0);
+            }
             let code = it.counter_ran_out(&mut at);
             if !it.has_work() || (context.optimizes_meanwhile && context.set_to_work()) {
                 return Ok(code);
@@ -190,6 +195,95 @@ extern "C" fn compile_what_is_hot(context: &Context, saved: &mut cpu::Saved) -> 
         })
     });
     result.unwrap_or_else(|error| context.system.fail(&error))
+}
+
+/// Compiles what could not wait for the compiler. A signal may find a thread with a lock for which the one waits that is in there.
+#[cfg(unix)]
+pub(crate) mod ahead {
+    use super::*;
+    use crate::stack::enter_if_that_is_safe;
+    use core::sync::atomic::{AtomicBool, AtomicUsize};
+
+    type Failure = Option<(Arc<Context>, Diagnostic)>;
+
+    /// For those who are in the compiler.
+    static PROGRAMS: Guarded<Vec<Weak<Context>>> = Guarded::new(Vec::new());
+    static HAS_PROGRAMS: AtomicBool = AtomicBool::new(false);
+    static NEEDS_ALL: AtomicBool = AtomicBool::new(false);
+    static HAS_THREADS: AtomicBool = AtomicBool::new(true);
+    static HANDLERS_SEEN_TO: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
+
+    pub fn note_that_there_is_one_thread() {
+        HAS_THREADS.store(false, Relaxed);
+    }
+
+    pub(super) fn note(program: &Arc<Context>) {
+        let mut all = PROGRAMS.lock();
+        all.retain(|it| it.strong_count() != 0);
+        all.push(Arc::downgrade(program));
+        HAS_PROGRAMS.store(true, Relaxed);
+        HANDLERS_SEEN_TO.iter().for_each(|it| it.store(0, Relaxed));
+    }
+
+    fn compile(handler: Option<usize>, stack_limit: usize) -> Failure {
+        let mut all = PROGRAMS.lock();
+        let each = |step: &dyn Fn(&mut Compiler) -> Result<(), Diagnostic>| {
+            let mut living = all.iter().filter_map(Weak::upgrade);
+            living.find_map(|it| it.with_compiler(step).err().map(|error| (it, error)))
+        };
+        let failure = handler.and_then(|at| {
+            each(&|it| {
+                NEEDS_ALL.fetch_or(!it.expect_handler(at, stack_limit)?, Relaxed);
+                Ok(())
+            })
+        });
+        if failure.is_some() || !NEEDS_ALL.load(Relaxed) || !HAS_THREADS.load(Relaxed) {
+            return failure;
+        }
+        let failure = each(&|it| it.compile_what_is_left(stack_limit));
+        all.clear();
+        HAS_PROGRAMS.store(false, Relaxed);
+        failure
+    }
+
+    fn enter_for(handler: Option<usize>) {
+        if !HAS_PROGRAMS.load(Relaxed) {
+            return;
+        }
+        match enter_if_that_is_safe(&|stack_limit| compile(handler, stack_limit)) {
+            Some(Some((program, error))) => program.system.fail(&error),
+            Some(None) => {}
+            None => NEEDS_ALL.store(true, Relaxed),
+        }
+    }
+
+    pub(crate) fn of_handler(handler: usize) {
+        let place = &HANDLERS_SEEN_TO[handler / 16 % HANDLERS_SEEN_TO.len()];
+        if place.load(Relaxed) != handler {
+            enter_for(Some(handler));
+            place.store(handler, Relaxed);
+        }
+    }
+
+    pub(crate) fn of_thread() {
+        HAS_THREADS.store(true, Relaxed);
+        if NEEDS_ALL.load(Relaxed) {
+            enter_for(None);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn of_copy() {
+        if HAS_THREADS.load(Relaxed) {
+            NEEDS_ALL.store(true, Relaxed);
+            enter_for(None);
+        }
+    }
+
+    /// Not in a copy of the process in which locks have stayed with threads that it does not have.
+    pub(super) fn may_allocate() -> bool {
+        !HAS_THREADS.load(Relaxed) || this_process().is_some()
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -219,11 +313,9 @@ impl Program {
         purpose: Purpose,
         sources: &[Source<'_>],
     ) -> Result<Program, Diagnostic> {
-        let (same, former) = (Arc::clone(&system), options.clone());
-        match Program::compile_once(same, former, purpose, sources) {
-            Err(error) if error.is_about_undefined_symbol() && matches!(purpose, Purpose::Run) => {
-                options.leaves_out_what_is_unused = true;
-                Program::compile_once(system, options, purpose, sources)
+        match Program::compile_once(Arc::clone(&system), options.clone(), purpose, sources) {
+            Err(error) if options.change_after(&error) => {
+                Program::compile(system, options, purpose, sources)
             }
             result => result,
         }
@@ -279,6 +371,10 @@ impl Program {
                 Interface::default()
             };
             *context.compiler.lock() = Some(compiler);
+            #[cfg(unix)]
+            if runs {
+                ahead::note(&context);
+            }
             Ok(interface)
         })?;
         Ok(Program {

@@ -105,11 +105,13 @@ pub(crate) struct Body {
     pub(crate) ntoks: u32,
     pub(crate) file: u32,
     pub(crate) dir: i32,
+    pub(crate) level: u32,
     pub(crate) macros: u32,
     pub(crate) syms: u32,
     pub(crate) once: u32,
     pub(crate) presumed: pp::Presumed,
     pub(crate) pack: u8,
+    pub(crate) pack_pushed: u32,
     pub(crate) state: u8,
     pub(crate) bytes: u32,
     /// For the baseline, and for the optimizing code generator.
@@ -144,6 +146,7 @@ impl Body {
         ntoks: 0,
         file: 0,
         dir: 0,
+        level: 0,
         macros: 0,
         syms: 0,
         once: 0,
@@ -152,6 +155,7 @@ impl Body {
             name: 0,
         },
         pack: 0,
+        pack_pushed: 0,
         state: 0,
         bytes: 0,
         templates: [0; 2],
@@ -174,7 +178,8 @@ pub(crate) struct Reading {
     tokens: (u32, u32, u32, u32, u32, Tok),
     limits: (u32, u32, u32, [u32; 2]),
     file: (u32, i32, u32, pp::Presumed),
-    pragmas: (UVec<u8>, Vec<[u32; 2]>),
+    levels_left: u32,
+    pragmas: (u32, Vec<[u32; 2]>),
     counts: (u32, u32, u32, u32, u32, u32, u16),
     bytes: (u8, u8, u8),
     f: FnState,
@@ -710,11 +715,11 @@ impl Tu {
         let (top, cont, end) = (self.label(), self.label(), self.label());
         let weight = self.f.weight;
         self.f.weight = (weight * 8).min(60000);
-        let at = self.ir.stmts.n();
+        let (at, mut may_hold) = (self.ir.stmts.n(), true);
         if is_for && self.tok.k() == SEMI {
             self.jmp(top);
         } else {
-            self.condition(true, top)?;
+            may_hold = self.condition(true, top)? != Some(false);
         }
         let test = self.hold_from(at);
         let mut step = self.held.n();
@@ -749,7 +754,7 @@ impl Tu {
             // All ways into the loop lead through this jump.
             self.stmt(S_JMP, 0, 0, entry);
         }
-        self.loop_head(top, entry);
+        self.loop_head(top, may_hold as u32 * entry);
         self.f.flags |= FN_LOOPS | ((only.op == S_JMP) as u32 * FN_MAY_NOT_END);
         let nlabels = self.f.nlabels;
         self.loop_body(end, cont)?;
@@ -821,6 +826,14 @@ impl Tu {
             self.jmp(default);
             self.release_from(held);
             self.f.choice = [0; 3];
+        } else if let d @ Node { op: CONST, .. } = self.ir.nodes[e.n] {
+            let bits = u64::MAX >> ((d.ty == I32) as u32 * 32);
+            let is_hit = |it: &&Case| {
+                (d.imm() as u64).wrapping_sub(it.lo as u64) & bits <= (it.hi - it.lo) as u64
+            };
+            let s = &mut self.ir.stmts[slot];
+            (s.op, s.x, s.a) = (S_JMP, 0, 0);
+            s.b = cases.iter().find(is_hit).map_or(default, |it| it.label);
         } else {
             let at = self.ir.extra.add(cases.len() as u32);
             for &Case { lo, hi, label } in cases.iter() {
@@ -1614,7 +1627,7 @@ impl Tu {
         if is_second {
             return self.redefinition(s.ident);
         }
-        let on_demand = ((inline || self.g.options.leaves_out_what_is_unused)
+        let on_demand = (inline
             && self.syms[sym].fl & (SF_STATIC | SF_INLINE_ONLY) != 0
             && at.fl & A_USED == 0)
             || self.g.lazy;
@@ -1711,11 +1724,13 @@ impl Tu {
             p: self.p,
             file: self.file,
             dir: self.dir,
+            level: self.levels_left + self.frames.n(),
             macros: self.macros.n() - 1,
             syms: self.syms.n(),
             once: self.once.n(),
             presumed: self.presumed,
             pack: self.pack,
+            pack_pushed: self.pack_pushed,
             counter: self.counter,
             ..Body::NONE
         }
@@ -1730,6 +1745,9 @@ impl Tu {
         self.g.bodies[body].size = self.ir.nodes.n() + self.ir.stmts.n();
         if self.g.tuning.counts && fir.flags & (FN_FRAME | FN_COMPARES_WORDS) != 0 {
             self.look_for_comparison_of_depths(&mut fir);
+        }
+        if self.g.tuning.counts && self.g.lazy && self.g.link.sealed {
+            fir.flags |= self.has_address_of_what_is_missing() as u32 * FN_ONE_CODE;
         }
         if fir.flags & (FN_ONE_CODE | FN_NO_TIER | FN_TRY) == FN_ONE_CODE && self.g.tuning.counts {
             let state = &mut self.g.bodies[body].state;
@@ -1761,6 +1779,11 @@ impl Tu {
         }
         Ok(())
     }
+    /// In code that may turn out to be dead.
+    fn has_address_of_what_is_missing(&mut self) -> bool {
+        let (l, mut nodes) = (&mut self.g.link, self.ir.nodes.all().iter());
+        nodes.any(|d| d.op == GADDR && d.a != 0 && l.is_missing(d.a) && !l.may_be_null(d.a))
+    }
     /// Remembers where a body starts and moves on to its `}`.
     fn skip_body(&mut self, sym: u32, ty: Ty) -> Res<u32> {
         // A brace that a macro stands for has no place in the text.
@@ -1771,24 +1794,14 @@ impl Tu {
             self.cp = self.ce;
         }
         let mut b = self.body_here(sym, ty);
-        let mut depth = 1;
-        if from_text && self.unbalanced.is_empty() && !self.g.captures_bodies {
-            let frames = self.frames.n();
-            loop {
-                self.p = skip_nested(&self.g.text, self.p, b'{', b'}', &mut depth);
-                if depth == 0 {
-                    break;
-                }
-                if self.g.text[self.p] != 0 {
-                    self.directive()?;
-                } else if self.frames.n() <= frames || !self.pop_file()? {
-                    return self.err_at(At::Text, "unexpected end");
-                }
-            }
-            b.bytes = self.p.wrapping_sub(b.p) as u32;
-        } else {
-            let base = self.captured.n();
-            while depth != 0 {
+        self.captured.truncate(self.tokens_of_bodies);
+        let (frames, mut depth, mut end) = (self.frames.n(), 1, 0);
+        let (mut has_all_tokens, mut is_in_file) = (true, from_text);
+        let included_at =
+            |it: &Tu| Some(it.frames.all().get(..frames as usize)?.last().map(|f| f.p));
+        let from_where = included_at(self);
+        while depth != 0 {
+            if !from_text || !self.unbalanced.is_empty() || self.g.expands_bodies {
                 self.check_sizes()?;
                 let pack = self.pack;
                 let t = self.next_x()?;
@@ -1796,13 +1809,33 @@ impl Tu {
                     self.captured.push(Tok::new(PACK, 0, self.pack as u32));
                 }
                 depth += (t.k() == LC) as i32 - (t.k() == RC) as i32;
-                if t.k() == EOF {
+                is_in_file &= included_at(self) == from_where;
+                if t.k() == EOF || !(is_in_file || has_all_tokens) {
                     return self.err_at(At::Text, "unexpected end");
                 }
                 self.captured.push(t.plus(NOEXP));
+                end = match self.ctxs.is_empty() {
+                    true => self.place_of(t) + 1,
+                    false => self.p,
+                };
+                continue;
             }
-            b.toks = base;
-            b.ntoks = self.captured.n() - base;
+            has_all_tokens = false;
+            self.p = skip_nested(&self.g.text, self.p, b'{', b'}', &mut depth);
+            end = self.p;
+            if depth == 0 {
+            } else if self.g.text[self.p] != 0 {
+                self.directive()?;
+            } else if self.frames.n() <= frames || !self.pop_file()? {
+                return self.err_at(At::Text, "unexpected end");
+            }
+        }
+        b.toks = self.tokens_of_bodies;
+        if is_in_file {
+            b.bytes = end.wrapping_sub(b.p) as u32;
+        } else {
+            self.tokens_of_bodies = self.captured.n();
+            b.ntoks = self.tokens_of_bodies - b.toks;
             b.bytes = b.ntoks * 4;
         }
         self.tok = self.tok.with_k(RC);
@@ -1851,7 +1884,11 @@ impl Tu {
                 take(&mut self.guard),
                 replace(&mut self.presumed, b.presumed),
             ),
-            pragmas: (take(&mut self.packs), take(&mut self.pushed)),
+            levels_left: replace(&mut self.levels_left, b.level),
+            pragmas: (
+                replace(&mut self.pack_pushed, b.pack_pushed),
+                take(&mut self.pushed),
+            ),
             counts: (
                 replace(&mut self.named_base, self.named.n()),
                 replace(&mut self.counter, b.counter),
@@ -1881,7 +1918,7 @@ impl Tu {
         self.drop_ctxs();
         self.conds.clear();
         self.frames.clear();
-        (self.packs, self.pushed) = outer.pragmas;
+        (self.pack_pushed, self.pushed) = outer.pragmas;
         self.named.truncate(self.named_base);
         self.once.truncate(self.once_hidden[1]);
         self.toks.truncate(self.batch);
@@ -1902,6 +1939,7 @@ impl Tu {
         ) = outer.tokens;
         (self.mac_limit, self.hide0, self.hide_n, self.once_hidden) = outer.limits;
         (self.file, self.dir, self.guard, self.presumed) = outer.file;
+        self.levels_left = outer.levels_left;
         (
             self.named_base,
             self.counter,
@@ -1951,7 +1989,7 @@ impl Tu {
         Ok(())
     }
     /// Returns the flags of the function.
-    fn check_body(&mut self, body: u32) -> Res<u32> {
+    pub(crate) fn check_body(&mut self, body: u32) -> Res<u32> {
         let b = self.g.bodies[body];
         self.turn_into(b.tu);
         let outer = self.begin_late(&b)?;

@@ -870,6 +870,21 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "b.ts(3,35): error TS7022: 'first' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
     ],
   },
+  "a variable whose type leads to itself through a call in an earlier file": {
+    files: {
+      "a.ts":
+        'import type { First } from "./b";\nexport const db = { find(n: number) { return { id: n }; }, wrap(v: First) { return v; } };\n',
+      "b.ts": `import { query } from "./lib";\nimport { db } from "./a";\n${statements}\nexport const first = query(o => { const row = db.find(o.input); return { row }; });\nexport type First = typeof first["output"];\n`,
+      "lib.ts": "export declare function query<T>(f: (o: { input: number }) => T): { output: T };\n",
+    },
+    errors: [
+      "a.ts(2,14): error TS7022: 'db' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+      "b.ts(4,14): error TS7022: 'first' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+      "b.ts(4,28): error TS7024: Function implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "b.ts(4,41): error TS7022: 'row' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+      "b.ts(5,13): error TS2456: Type alias 'First' circularly references itself.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

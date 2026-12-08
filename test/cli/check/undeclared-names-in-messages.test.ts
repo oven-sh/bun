@@ -60,3 +60,20 @@ export declare const internal: Filter<typeof all, Reference>;
     "posts.ts(5,55): error TS18004: No value exists in scope for the shorthand property 'absent'. Either declare one or provide an initializer.",
   ]);
 });
+
+// Printing the type of `f` inside two messages finds that `missing` isn't declared. The search for a similar name to suggest used to resolve `other` there,
+// where errors are discarded.
+test.concurrent.each([1, 2, 8, 64])("an alias in reach of a name that isn't declared, on %d threads", async threads => {
+  const program = `class C { static { function f<T extends string = (typeof f)["a"]>(x: T) { return missing; } import other = nothing.a; } }`;
+  using dir = tempDir("check-alias-in-reach-of-undeclared-name", {
+    "tsconfig.json": JSON.stringify({ compilerOptions, files: ["a.ts"] }),
+    "a.ts": program,
+  });
+  const { stdout } = await run([bunExe(), "check", "--no-pretty", `--threads=${threads}`, "-p", "."], String(dir), {
+    ...bunEnv,
+    NO_COLOR: "1",
+  });
+  expect(stdout.split("\n")).toContain(
+    `a.ts(1,${program.indexOf("nothing") + 1}): error TS2503: Cannot find namespace 'nothing'.`,
+  );
+});

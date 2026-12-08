@@ -1629,7 +1629,10 @@ impl Checker<'_, '_> {
             }
         }
         self.unresolved_identifiers.push((file, e, name));
-        self.resolve_aliases_in_reach(file, e, name);
+        // Inside two messages, the errors of the aliases would be discarded.
+        if self.serialization_level < MAX_SERIALIZATION_LEVEL {
+            self.resolve_aliases_in_reach(file, e, name);
+        }
     }
 
     /// `getSuggestedSymbolForNonexistentSymbol` resolves the aliases in reach of the identifier `e`, while the query

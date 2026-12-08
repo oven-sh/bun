@@ -277,6 +277,8 @@ pub struct Sources {
     entry_points_found_by_computed_names: Vec<FileId>,
     found_entry_point_count: usize,
     manifest: &'static Manifest,
+    /// `--obfuscate`: the program sees the paths that its files have in the executable, and no path of the machine that built it.
+    hides_source_paths: bool,
     holds_source_paths: Arc<AtomicBool>,
 }
 
@@ -361,7 +363,7 @@ impl Sources {
 
     fn find_source_path(&self, file: FileId) -> Option<Vec<u8>> {
         let entry = &self.entries[file.idx()];
-        if is_name_of_text(&entry.diagnostic_path) {
+        if self.hides_source_paths || is_name_of_text(&entry.diagnostic_path) {
             return None;
         }
         let path = bun_paths::to_native(&entry.diagnostic_path).into_owned();
@@ -379,7 +381,8 @@ impl Sources {
     }
 
     pub fn note_source_paths_at_run_time(&self) {
-        self.holds_source_paths.store(true, Ordering::Relaxed);
+        self.holds_source_paths
+            .store(!self.hides_source_paths, Ordering::Relaxed);
     }
 
     pub fn holds_source_paths(&self) -> bool {

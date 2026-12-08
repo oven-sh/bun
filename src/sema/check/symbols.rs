@@ -2897,10 +2897,6 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        let entry = self.p.pat_types.get(&self.task, &(file, pat));
-        if entry.is_some_and(|(assigned, _)| assigned != ty) {
-            self.keep_errors_about_unassigned_type();
-        }
         ty
     }
 

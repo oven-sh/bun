@@ -106,3 +106,70 @@ test.concurrent.each(Object.keys(programs))("%s", async name => {
     expect({ threads, errors: found, exitCode }).toEqual({ threads, errors, exitCode: errors.length ? 1 : 0 });
   }
 });
+
+// `files` has a type in the cycle that has no property `id`, but by then `id` has another one.
+test.concurrent.each([1, 8])("a pattern that is resolved twice, at %d threads", async threads => {
+  using dir = tempDir("check-pattern-that-is-resolved-twice", {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, noImplicitAny: false } }),
+    "api.ts": `interface Query<R, A> {}
+interface Api<E> { use(key: string): [] extends Query<infer R, any> ? R : never }
+interface Builder { query<R, A>(options: { load: (a: any) => Promise<R> }): Query<R, A> }
+export declare function createApi<E extends Record<string, Query<any, any>>>(endpoints: (b: Builder) => E): Api<E>;
+`,
+    "billing.ts": `import { createApi } from "./api";
+import { files } from "./files";
+import { teams } from "./teams";
+export const billing = createApi(b => ({
+  find: b.query({
+    load: async () => {
+      const { id } = files.use("get")!;
+      return { ...teams, id };
+    },
+  }),
+}));
+`,
+    "files.ts": `import { createApi } from "./api";
+import { billing } from "./billing";
+import "./teams";
+export const files = createApi(b => ({
+  find: b.query({
+    load: async () => {
+      return { files };
+    },
+  }),
+  get: b.query({
+    load: async () => {
+      const value = billing;
+      return { value };
+    },
+  }),
+}));
+`,
+    "teams.ts": `import { createApi } from "./api";
+import { orders } from "./orders";
+export const teams = createApi(b => ({
+  list: b.query({
+    load: async () => {
+      return { orders };
+    },
+  }),
+}));
+`,
+    "orders.ts": `import { createApi } from "./api";
+import { billing } from "./billing";
+export const orders = createApi(b => ({
+  list: b.query({
+    load: async () => {
+      return { billing };
+    },
+  }),
+}));
+`,
+  });
+  const command = [bunExe(), "check", "--no-pretty", "--all", `--threads=${threads}`, "-p", "."];
+  const { stdout, exitCode } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
+  expect({ errors: stdout.split("\n").filter(line => line.includes("error TS")), exitCode }).toEqual({
+    errors: [],
+    exitCode: 0,
+  });
+});

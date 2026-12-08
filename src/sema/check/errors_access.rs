@@ -954,12 +954,17 @@ impl<'p> Checker<'p, '_> {
             (it.file, it.start) == (at.0, at.1)
                 && matches!(it.code, 2339 | 2550 | 2551 | 2568 | 2576 | 2812)
         };
-        if created.is_some()
-            && !self.is_in_flow_loop()
-            && let Some(first) = self.reported.iter().find(is_first).cloned()
-        {
-            self.add_diagnostic(first);
-            return;
+        if created.is_some() && !self.is_in_flow_loop() {
+            if let Some(first) = self.reported.iter().find(is_first).cloned() {
+                self.add_diagnostic(first);
+                return;
+            }
+            // A query that has stored its result has reported it.
+            let mut kept = self.task.diagnostics.iter();
+            if self.task.file == Some(file) && kept.any(|(_, it)| is_first(&it)) {
+                self.non_existent_properties.insert((file, e), true);
+                return;
+            }
         }
         self.reporting_nonexistent.push((file, e, self.stack.len()));
         let dropped = self.save_drops_reported();

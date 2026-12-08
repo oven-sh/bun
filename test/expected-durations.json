@@ -53004,6 +53004,10 @@
     "default": 1000,
     "asan": 5000
   },
+  "cli/check/misspelled-exports.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/module-exports-in-cycles.test.ts": {
     "default": 1500,
     "asan": 6000

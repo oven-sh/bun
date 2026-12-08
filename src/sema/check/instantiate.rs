@@ -1192,6 +1192,14 @@ impl<'p, 's> Checker<'p, 's> {
         (self.p.instantiated_symbol_types).get(&self.task, &(sym, mapper))
     }
 
+    /// True if `resolveObjectTypeMembers` calls `instantiateSymbol` for `sym`. It doesn't if every type argument is the type
+    /// parameter itself, as in `this.p`.
+    fn is_member_instantiated(&mut self, sym: Sym, mapper: MapperId) -> bool {
+        let mut mapping = self.types().mapping(mapper).iter();
+        mapping.any(|&(parameter, argument)| parameter != argument)
+            && !self.is_thisless_for_this_mapper(sym)
+    }
+
     /// True if `link_of_instantiated_symbol` may find something.
     #[inline]
     pub(super) fn has_links_of_instantiated_symbols(&self) -> bool {
@@ -1217,7 +1225,7 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         }
         let mapper = self.compose(prop.mapper, outer);
-        if mapper == MapperId::IDENTITY || self.is_thisless_for_this_mapper(sym) {
+        if !self.is_member_instantiated(sym, mapper) {
             return;
         }
         let ty = self.instantiate(target_type, mapper);
@@ -1250,12 +1258,7 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         }
         let mapper = self.compose(prop.mapper, outer);
-        // `resolveObjectTypeMembers` doesn't instantiate the members if every type argument is the type parameter itself, as in
-        // `this.p`.
-        let mut mapping = self.types().mapping(mapper).iter();
-        if mapping.all(|&(parameter, argument)| parameter == argument)
-            || self.is_thisless_for_this_mapper(sym)
-        {
+        if !self.is_member_instantiated(sym, mapper) {
             return;
         }
         // If `sym`'s type is assigned, the link is just its instantiation, so drop whatever a

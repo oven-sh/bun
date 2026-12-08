@@ -4823,10 +4823,19 @@ impl<'p, 's> Checker<'p, 's> {
                     // resolution.
                     if stored.is_none() {
                         self.left_frame = left_frame;
-                        let returned = Query::Return(file, func);
-                        self.cache_provisionally(returned, u64::from(ty.0), open);
+                        // `signature.resolvedReturnType` is assigned in a cycle as well.
+                        if ty != TypeId::UNRESOLVED
+                            && let Some(stored) = self.stored_in_cycle()
+                        {
+                            Some(stored)
+                        } else {
+                            let returned = Query::Return(file, func);
+                            self.cache_provisionally(returned, u64::from(ty.0), open);
+                            None
+                        }
+                    } else {
+                        stored
                     }
-                    stored
                 }
             };
             // `if signature.resolvedReturnType == nil`: the first value wins.

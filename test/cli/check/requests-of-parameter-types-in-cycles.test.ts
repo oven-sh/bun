@@ -763,6 +763,30 @@ export const users = {
   },
 );
 
+test.concurrent.each([1, 8])("a method that returns null in a callback, at %d threads", async threads => {
+  const files = {
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, strict: false, noImplicitAny: true },
+    }),
+    "a.ts": `type Methods = Record<string, (...args: any[]) => any>;
+type Model<M> = { model: { user: M } };
+declare function extend<M extends Methods>(extension: Model<M> | ((client: number) => Model<M>)): M;
+export const db = extend(client => ({
+  model: {
+    user: {
+      first() { return { id: 2 }; },
+      second() {
+        const user = db.first();
+        return { name: null, id: user.id };
+      },
+    },
+  },
+}));
+`,
+  };
+  expect(await check(files, threads)).toEqual({ errors: [], exitCode: 0 });
+});
+
 // Each file enters the cycle elsewhere, so only the first one in order may keep what it finds.
 test.concurrent.each([1, 2, 8])("a cycle through two files at %d threads", async threads => {
   const files = {

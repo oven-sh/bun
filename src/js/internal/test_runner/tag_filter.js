@@ -301,6 +301,7 @@ function parseTagFilterExpression(expr, name) {
     return tokens[pos++];
   }
 
+  /** @returns {any} */
   function parseExpr() {
     return parseOr();
   }
@@ -325,6 +326,7 @@ function parseTagFilterExpression(expr, name) {
     return left;
   }
 
+  /** @returns {any} */
   function parseNot() {
     if (peek().type === T_NOT) {
       const { pos: notPos } = consume();
@@ -367,6 +369,7 @@ function parseTagFilterExpression(expr, name) {
   return ast;
 }
 
+/** @returns {boolean} */
 function evaluateTagFilter(ast, tags) {
   const { type } = ast;
 

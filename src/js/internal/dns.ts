@@ -328,19 +328,6 @@ function parseLookupOptions(options: any): LookupOptions {
   return { family, hints, all, order };
 }
 
-let invalidHostnameWarningEmitted = false;
-
-// Node.js 25 throws ERR_INVALID_ARG_VALUE instead. fastify up to 4.28.1 and hot-shots 17 pass no host, so Bun answers as Node.js 24 does.
-function emitInvalidHostnameWarning(hostname: unknown) {
-  if (invalidHostnameWarningEmitted) return;
-  invalidHostnameWarningEmitted = true;
-  process.emitWarning(
-    `The provided hostname "${String(hostname)}" is not a valid hostname, and is supported in the dns module solely for compatibility.`,
-    "DeprecationWarning",
-    "DEP0118",
-  );
-}
-
 function stopObserving(req: ReqWrap, detail: object) {
   if (hasObserver("dns")) stopPerf(req, kPerfHooksContext, { detail });
 }
@@ -506,7 +493,6 @@ export default {
   cares,
   createResolverClass,
   defaultResolverSetServers,
-  emitInvalidHostnameWarning,
   errorCodes,
   getDefaultResultOrder,
   parseLookupOptions,

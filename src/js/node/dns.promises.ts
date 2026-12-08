@@ -4,7 +4,6 @@ const {
   bindDefaultResolver,
   createResolverClass,
   defaultResolverSetServers,
-  emitInvalidHostnameWarning,
   errorCodes,
   getDefaultResultOrder,
   parseLookupOptions,
@@ -38,10 +37,7 @@ function lookup(hostname: string | null | undefined, options?: unknown) {
   if (hostname) validateStringWithoutNullBytes(hostname, "hostname");
   const parsed = parseLookupOptions(options);
 
-  if (!hostname) {
-    emitInvalidHostnameWarning(hostname);
-    return Promise.$resolve(parsed.all ? [] : { address: null, family: parsed.family === 6 ? 6 : 4 });
-  }
+  if (!hostname) return Promise.$reject($ERR_INVALID_ARG_VALUE("hostname", hostname, "must be a non-empty string"));
 
   const matchedFamily = isIP(hostname);
   if (matchedFamily !== 0) {

@@ -19,12 +19,11 @@ use crate::local::{
 use crate::program::{FileId, Sym};
 use crate::session::Session;
 use crate::types::{Follow, OwnStore, Visitor};
-use crate::util::memory::{Cells, FixedCells, Zeroed};
+use crate::util::memory::{Cells, FixedCells, ReplacedBlock, Zeroed};
 use crate::util::{AppendVec, Windowed, WindowedMap, spread_hash, spread_in_window};
-use std::alloc::{Allocator, Global, Layout};
+use std::alloc::{Allocator, Global};
 use std::hash::Hash;
 use std::marker::PhantomData;
-use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -34,11 +33,8 @@ pub trait Alloc: Allocator + Clone + Send + Sync {
     /// A list of numbers, allocated from it, that several tables share.
     type Shared: std::ops::Deref<Target = [u32]> + Clone + Send + Sync;
     fn share(&self, list: &[u32]) -> Self::Shared;
-    /// Frees `block` once no thread reads it, and returns true. Returns false if that cannot be known.
-    ///
-    /// # Safety
-    /// `block` was allocated here with `layout`. From now on no thread finds it anymore.
-    unsafe fn free_when_unread(&self, block: NonNull<u8>, layout: Layout) -> bool;
+    /// Frees `block` once no thread reads it. Returns it if that cannot be known.
+    fn free_when_unread(block: ReplacedBlock<'_, Self>) -> Result<(), ReplacedBlock<'_, Self>>;
 }
 
 impl Alloc for Global {
@@ -46,8 +42,8 @@ impl Alloc for Global {
     fn share(&self, list: &[u32]) -> Arc<[u32]> {
         list.into()
     }
-    unsafe fn free_when_unread(&self, _: NonNull<u8>, _: Layout) -> bool {
-        false
+    fn free_when_unread(block: ReplacedBlock<'_, Self>) -> Result<(), ReplacedBlock<'_, Self>> {
+        Err(block)
     }
 }
 
@@ -58,9 +54,8 @@ impl<'s> Alloc for &'s Session {
         let session: &'s Session = self;
         session.arena().alloc_slice_copy(list)
     }
-    unsafe fn free_when_unread(&self, block: NonNull<u8>, _: Layout) -> bool {
-        // SAFETY: caller contract.
-        unsafe { Session::free_when_unread(self, block) }
+    fn free_when_unread(block: ReplacedBlock<'_, Self>) -> Result<(), ReplacedBlock<'_, Self>> {
+        crate::program::free_after_tasks(block)
     }
 }
 
@@ -1797,13 +1792,13 @@ impl<K: NodeKey, V: Packed, A: Alloc> ByNode<K, V, FileLocal, A> {
     #[inline]
     pub fn get(&self, task: &Task, key: &K) -> Option<V> {
         let WordAndShift { word, shift } = Self::word_and_shift(key.index());
-        let raw = task.file_local().cell(self.slot, key.file().0, word) >> shift & Self::MASK;
+        let raw = task.file_local.cell(self.slot, key.file().0, word) >> shift & Self::MASK;
         (raw != 0).then(|| V::unpack(V::Cell::narrow(raw)))
     }
 
     /// Doesn't overwrite an existing value. Returns the stored value.
     #[inline]
-    pub fn insert(&self, task: &Task, key: K, value: V) -> V {
+    pub fn insert(&self, task: &mut Task, key: K, value: V) -> V {
         // Callers occasionally pass `NONE`.
         if key.index() == u32::MAX {
             return value;
@@ -1816,13 +1811,13 @@ impl<K: NodeKey, V: Packed, A: Alloc> ByNode<K, V, FileLocal, A> {
             return value;
         }
         let raw = V::Cell::widen(value.pack());
-        let current = (task.file_local()).put_if_empty(self.slot, key.file().0, key.index(), raw);
+        let current = (task.file_local).put_if_empty(self.slot, key.file().0, key.index(), raw);
         V::unpack(V::Cell::narrow(current))
     }
 
     /// Stores `value`, overwriting any existing value.
     #[inline]
-    pub fn rewrite(&self, task: &Task, key: K, value: V) {
+    pub fn rewrite(&self, task: &mut Task, key: K, value: V) {
         if key.index() == u32::MAX {
             return;
         }
@@ -1831,10 +1826,9 @@ impl<K: NodeKey, V: Packed, A: Alloc> ByNode<K, V, FileLocal, A> {
         let raw = match V::BITS {
             0 => raw,
             _ => {
-                task.file_local().cell(self.slot, file, word) & !(Self::MASK << shift)
-                    | raw << shift
+                task.file_local.cell(self.slot, file, word) & !(Self::MASK << shift) | raw << shift
             }
         };
-        task.file_local().store(self.slot, file, word, raw);
+        task.file_local.store(self.slot, file, word, raw);
     }
 }

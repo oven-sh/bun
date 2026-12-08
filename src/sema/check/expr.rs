@@ -3356,6 +3356,7 @@ impl<'p, 's> Checker<'p, 's> {
             return TypeId(raw as u32);
         }
         let error = TypeId::ERROR;
+        let serial = self.work;
         if !self.enter(Query::Pat(file, pat)) {
             if !self.found_cycle {
                 return TypeId::UNRESOLVED;
@@ -3368,7 +3369,17 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = self.type_from_node(file, declared);
         let left = self.leave(Query::Pat(file, pat));
         if !self.left_a_cycle {
-            if let Err(open) = left {
+            // `getTypeOfVariableOrParameterOrProperty` assigns `links.type` unless it has been assigned meanwhile.
+            if self.innermost_in_flight(Query::Pat(file, pat)).is_some()
+                && ty != TypeId::UNRESOLVED
+                && self.assigns_links_since(serial)
+            {
+                cold_path();
+                self.task.stop_writing_immediately();
+                self.note_result(Query::Pat(file, pat));
+                let stored = Stored::new();
+                (self.p.pat_types).insert(&self.task, (file, pat), (ty, false), stored);
+            } else if let Err(open) = left {
                 self.cache_provisionally(Query::Pat(file, pat), u64::from(ty.0), open);
             }
             return ty;

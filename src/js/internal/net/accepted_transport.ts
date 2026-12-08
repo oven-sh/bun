@@ -4,13 +4,14 @@ const writeBypassingTLS = $bindgen("socket_body.bind.ts", "writeBypassingTLS");
 const { UV_EBADF, UV_ECANCELED, UV_ENOBUFS, UV_EPIPE } = process.binding("uv");
 
 const US_PLAINTEXT_CLOSED = -1;
-const statusOf = (failure: number) => (failure === US_PLAINTEXT_CLOSED ? UV_EPIPE : UV_ENOBUFS);
 
 class TCP {
   #tlsSocket: any;
   #unsent: { req: any; data: Uint8Array; frame: unknown; onClose: () => void } | undefined;
   #isUnrefed = false;
   reading = false;
+  readStop = this.readStart;
+  writeAsciiString = this.writeLatin1String;
 
   constructor(tlsSocket: any) {
     this.#tlsSocket = tlsSocket;
@@ -29,18 +30,15 @@ class TCP {
   readStart() {
     return 0;
   }
-  readStop() {
-    return 0;
-  }
 
   writeBuffer(req: any, data: Uint8Array) {
     const tlsSocket = this.#tlsSocket;
     if (!tlsSocket._handle) return UV_EBADF;
     const written = writeBypassingTLS(tlsSocket._handle, data);
-    if (written < 0) return statusOf(written);
+    if (written < 0) return written === US_PLAINTEXT_CLOSED ? UV_EPIPE : UV_ENOBUFS;
     if (written < data.length) {
       req.async = true;
-      const onClose = () => process.nextTick(() => this.#cancelWrite());
+      const onClose = () => process.nextTick(TCP.resumeWrite, this, UV_ECANCELED);
       // A copy, because the program can transfer or shrink its buffer.
       this.#unsent = { req, data: new Uint8Array(data.subarray(written)), frame: AsyncContextFrame.current(), onClose };
       tlsSocket.prependListener("close", onClose);
@@ -48,24 +46,26 @@ class TCP {
     }
     return 0;
   }
-  resumeWrite() {
-    const unsent = this.#unsent;
-    const handle = this.#tlsSocket._handle;
-    if (!unsent || !handle) return;
-    const written = writeBypassingTLS(handle, unsent.data);
-    if (written < 0) return this.#completeWrite(statusOf(written));
-    if (written === unsent.data.length) return this.#completeWrite(0);
-    unsent.data = unsent.data.subarray(written);
-    if (written > 0) this.#tlsSocket._parent._unrefTimer();
-  }
-  #cancelWrite() {
-    if (this.#unsent) this.#completeWrite(UV_ECANCELED);
-  }
-  #completeWrite(status: number) {
-    const { req, frame, onClose } = this.#unsent!;
-    this.#unsent = undefined;
-    this.#tlsSocket.removeListener("close", onClose);
-    if (this.#isUnrefed) this.#tlsSocket.unref();
+  // Writes more, unless `status` ends the write.
+  static resumeWrite(handle: TCP, status?: number) {
+    const unsent = handle.#unsent;
+    if (!unsent) return;
+    const tlsSocket = handle.#tlsSocket;
+    if (status === undefined) {
+      if (!tlsSocket._handle) return;
+      const { data } = unsent;
+      const written = writeBypassingTLS(tlsSocket._handle, data);
+      if (written >= 0 && written < data.length) {
+        unsent.data = data.subarray(written);
+        if (written > 0) tlsSocket._parent._unrefTimer();
+        return;
+      }
+      status = written >= 0 ? 0 : written === US_PLAINTEXT_CLOSED ? UV_EPIPE : UV_ENOBUFS;
+    }
+    const { req, frame, onClose } = unsent;
+    handle.#unsent = undefined;
+    tlsSocket.removeListener("close", onClose);
+    if (handle.#isUnrefed) tlsSocket.unref();
     AsyncContextFrame.run(frame, req.oncomplete, req, status);
   }
   writeUtf8String(req: unknown, data: string) {
@@ -73,9 +73,6 @@ class TCP {
   }
   writeLatin1String(req: unknown, data: string) {
     return this.writeBuffer(req, Buffer.from(data, "latin1"));
-  }
-  writeAsciiString(req: unknown, data: string) {
-    return this.writeBuffer(req, Buffer.from(data, "ascii"));
   }
   writeUcs2String(req: unknown, data: string) {
     return this.writeBuffer(req, Buffer.from(data, "ucs2"));
@@ -96,16 +93,14 @@ class TCP {
   }
   close(callback: () => void) {
     this.#tlsSocket.destroy();
-    this.#finishClose(callback);
+    if (this.#unsent) setImmediate(TCP.resumeWrite, this, UV_ECANCELED);
+    setImmediate(callback);
   }
   reset(callback: () => void) {
     this.#tlsSocket._reset();
-    this.#finishClose(callback);
-    return 0;
-  }
-  #finishClose(callback: () => void) {
-    if (this.#unsent) setImmediate(() => this.#cancelWrite());
+    if (this.#unsent) setImmediate(TCP.resumeWrite, this, UV_ECANCELED);
     setImmediate(callback);
+    return 0;
   }
 
   getpeername(out: object) {

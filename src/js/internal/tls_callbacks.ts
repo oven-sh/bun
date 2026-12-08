@@ -157,7 +157,8 @@ function dispatch(socket, handle, kind: Kind, a?: Uint8Array, b?: Uint8Array) {
       }
       break;
     case Kind.PlaintextWritable:
-      socket._parent?._handle?.resumeWrite();
+      const rawHandle = socket._parent?._handle;
+      if (rawHandle) require("internal/net/accepted_transport").TCP.resumeWrite(rawHandle);
       break;
   }
   return false;

@@ -377,6 +377,7 @@ test.concurrent("bun bake --help", async () => {
   await using proc = spawnBake(String(dir), ["bake", "--help"]);
   const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
+  expect(stdout.trimStart()).toStartWith(`Bun v${Bun.version} (bake)`);
   expect(normalizeBunSnapshot(stdout)).toMatchInlineSnapshot(`
     "Bun v<bun-version>
 

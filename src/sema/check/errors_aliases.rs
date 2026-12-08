@@ -18,11 +18,11 @@ use super::explain::NOWHERE;
 use super::sink::{NO_DIRECTIVE, held};
 use super::*;
 use crate::bind::{ClassOwner, Decl, Parent, PatParent, SymbolId};
-use crate::program::{TypeOnlyDeclaration, source_file_may_be_emitted};
+use crate::program::{TypeOnlyDeclaration, referenced_path, source_file_may_be_emitted};
 use crate::resolve::{
     ModuleKind, Options, ScriptTarget, file_extension_is, get_relative_path_from_directory,
-    has_ts_implementation_extension, is_declaration_file_name, join, parent_directory,
-    path_is_relative, try_extract_ts_extension,
+    has_ts_implementation_extension, is_declaration_file_name, parent_directory, path_is_relative,
+    try_extract_ts_extension,
 };
 use crate::util::SharedSort;
 use crate::verify::relative_from_file;
@@ -136,7 +136,7 @@ impl Checker<'_, '_> {
         let path = files.module(file).file_name();
         for &(kind, value, start, _) in &self.hir(file).references {
             if kind == ReferenceKind::Path
-                && join(parent_directory(path), self.atoms().bytes(value)) == path
+                && referenced_path(self.atoms().bytes(value), path) == path
             {
                 let end = start + self.atoms().bytes(value).len() as u32;
                 self.error_at((file, start, end), 1006, &[]);
@@ -384,14 +384,14 @@ impl Checker<'_, '_> {
         // Diagnostics at the same position are ordered by message.
         let mut reported: Vec<(StmtId, Vec<Vec<u8>>)> = Vec::new();
         let links = modules.iter().map(|&module| files.module_links(module));
-        for collision in links.flat_map(|links| links.export_collisions.iter()) {
+        let collisions = links.flat_map(|links| links.export_collisions.iter());
+        for collision in collisions.chain(files.export_collisions_at_merge.iter()) {
             if collision.duplicate.0 != file {
                 continue;
             }
             // `extendExportSymbols`
-            if let Some((target, source)) = collision.symbols
-                && self.resolve_symbol(target) == self.resolve_symbol(source)
-            {
+            let (target, source) = collision.symbols;
+            if collision.needs_types && self.resolve_symbol(target) == self.resolve_symbol(source) {
                 continue;
             }
             let (of, first) = collision.first;
@@ -1316,8 +1316,10 @@ impl Checker<'_, '_> {
             let code = if uses_wildcard_types { 2580 } else { 2591 };
             self.error_at(at, code, &[Arg::Atom(spec)]);
         } else {
-            self.error_at(at, 2307, &[Arg::Atom(spec)]).subject =
-                DiagnosticSubject::ModuleSpecifier(spec);
+            let is_js = self.hir(file).is_js;
+            let reported = self.error_at(at, 2307, &[Arg::Atom(spec)]);
+            reported.subject = DiagnosticSubject::ModuleSpecifier(spec);
+            reported.is_dropped_by_first = is_js;
         }
         false
     }

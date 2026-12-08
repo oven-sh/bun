@@ -254,6 +254,16 @@ unsafe extern "C" {
         body: *const u8,
         body_len: usize,
     ) -> bool;
+    safe fn NodeHTTPServer__writeFirstChunk(
+        response: &uws::uws_res,
+        status: *const u8,
+        status_len: usize,
+        headers: JSValue,
+        auto_header_bits: u32,
+        keep_alive_timeout_secs: u32,
+        body: *const u8,
+        body_len: usize,
+    ) -> bool;
 }
 
 /// `globalObject.ERR(.CODE, msg, .{}).throw()` — the actual error-construction
@@ -986,6 +996,54 @@ impl NodeHTTPResponse {
         cx: &mut JsScope<'_>,
         arguments: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
+        let Some(usual) = self.usual_arguments(arguments) else {
+            return Ok(JSValue::UNDEFINED);
+        };
+        Ok(self
+            .write_whole_response(
+                this_value.to_js(),
+                cx.global(),
+                usual.status_code,
+                usual.status_message,
+                usual.headers,
+                usual.body,
+                usual.strict_content_length,
+                usual.auto_header_bits,
+                usual.keep_alive_timeout_secs,
+            )
+            .unwrap_or(JSValue::UNDEFINED))
+    }
+
+    pub(crate) fn write_first_chunk_as_given(
+        &self,
+        _: &mut JsScope<'_>,
+        arguments: &[JsLocal<'_>],
+    ) -> JsResult<JSValue> {
+        let Some(usual) = self.usual_arguments(arguments) else {
+            return Ok(JSValue::UNDEFINED);
+        };
+        // Node sends the head for an empty chunk too.
+        if usual.body.is_empty()
+            || self
+                .write_head_and_body::<false>(
+                    usual.status_code,
+                    usual.status_message,
+                    usual.headers,
+                    usual.body,
+                    usual.strict_content_length,
+                    usual.auto_header_bits,
+                    usual.keep_alive_timeout_secs,
+                )
+                .is_none()
+        {
+            return Ok(JSValue::UNDEFINED);
+        }
+        Ok(JSValue::js_number_from_uint64(usual.body.len() as u64))
+    }
+
+    /// The arguments of `writeHeadAndEnd` and `writeHeadAndWrite`, if nothing has to be converted.
+    #[inline(always)]
+    fn usual_arguments<'a>(&self, arguments: &[JsLocal<'a>]) -> Option<UsualArguments<'a>> {
         let &[
             status_code,
             status_message,
@@ -997,7 +1055,7 @@ impl NodeHTTPResponse {
             keep_alive_timeout_secs,
         ] = arguments
         else {
-            return Ok(JSValue::UNDEFINED);
+            return None;
         };
         let (status_code, auto_header_bits, keep_alive_timeout_secs) = (
             status_code.to_js(),
@@ -1008,7 +1066,7 @@ impl NodeHTTPResponse {
             || !auto_header_bits.is_int32()
             || !keep_alive_timeout_secs.is_int32()
         {
-            return Ok(JSValue::UNDEFINED);
+            return None;
         }
         let (status_code, auto_header_bits, keep_alive_timeout_secs) = (
             status_code.as_int32(),
@@ -1019,55 +1077,101 @@ impl NodeHTTPResponse {
             || auto_header_bits < 0
             || keep_alive_timeout_secs < 0
         {
-            return Ok(JSValue::UNDEFINED);
+            return None;
         }
         let status_message = if status_message.to_js().is_undefined_or_null() {
             None
         } else if !status_message.to_js().is_string() {
-            return Ok(JSValue::UNDEFINED);
+            return None;
         } else {
-            match bytes_of_short_chunk(status_message) {
-                Some(bytes) => Some(bytes),
-                None => return Ok(JSValue::UNDEFINED),
-            }
+            Some(bytes_of_short_chunk(status_message)?)
         };
         let body: &[u8] = if chunk.to_js().is_undefined_or_null() {
             &[]
         } else {
-            match bytes_of_short_chunk(chunk) {
-                Some(bytes) => bytes,
-                None => return Ok(JSValue::UNDEFINED),
-            }
+            bytes_of_short_chunk(chunk)?
         };
-        let strict_content_length = strict_content_length.to_js();
-        let strict_content_length = if strict_content_length.is_undefined() {
-            None
-        } else if strict_content_length.is_number() {
-            Some(strict_content_length.as_number())
-        } else {
-            return Ok(JSValue::UNDEFINED);
-        };
+        let strict_content_length = strict_content_length_as_given(strict_content_length)?;
         let flags = self.flags.get();
         if flags.contains(Flags::REQUEST_HAS_COMPLETED)
             || flags.contains(Flags::SOCKET_CLOSED)
             || !encoding.to_js().is_undefined_or_null()
         {
-            return Ok(JSValue::UNDEFINED);
+            return None;
         }
+        Some(UsualArguments {
+            status_code: status_code as u16,
+            status_message,
+            headers: headers.to_js(),
+            body,
+            strict_content_length,
+            auto_header_bits: auto_header_bits as u32,
+            keep_alive_timeout_secs: keep_alive_timeout_secs as u32,
+        })
+    }
 
-        Ok(self
-            .write_whole_response(
-                this_value.to_js(),
-                cx.global(),
-                status_code as u16,
-                status_message,
-                headers.to_js(),
-                body,
-                strict_content_length,
-                auto_header_bits as u32,
-                keep_alive_timeout_secs as u32,
-            )
-            .unwrap_or(JSValue::UNDEFINED))
+    pub(crate) fn end_written_body(
+        &self,
+        this_value: JsWrapper<'_, Self>,
+        cx: &mut JsScope<'_>,
+        strict_content_length: JsLocal<'_>,
+    ) -> JsResult<JSValue> {
+        let result = strict_content_length_as_given(strict_content_length)
+            .and_then(|length| self.try_end_written_body(this_value.to_js(), cx.global(), length));
+        Ok(result.unwrap_or(JSValue::UNDEFINED))
+    }
+
+    /// `None`: nothing was done.
+    fn try_end_written_body(
+        &self,
+        this_value: JSValue,
+        global_object: &JSGlobalObject,
+        strict_content_length: Option<f64>,
+    ) -> Option<JSValue> {
+        let raw_response = self.writer()?;
+        if self.flags.get().is_requested_completed_or_ended()
+            || self.is_socket_closed_or_closing()
+            || self.pending_pinned_write.get().is_some()
+        {
+            return None;
+        }
+        let state = raw_response.state();
+        if !state.is_response_pending()
+            || !state.is_http_write_called()
+            || !state.is_body_counted_by_length()
+            || state.is_http_connection_close()
+            || raw_response.get_buffered_amount() != 0
+        {
+            return None;
+        }
+        let response = raw_response.http1()?;
+        if strict_content_length
+            .is_some_and(|length| self.bytes_written.get() as u64 != (length as i64).max(0) as u64)
+        {
+            return None;
+        }
+        Some(self.finish_in_cork_buffer(this_value, global_object, response, 0))
+    }
+}
+
+struct UsualArguments<'a> {
+    status_code: u16,
+    status_message: Option<&'a [u8]>,
+    headers: JSValue,
+    body: &'a [u8],
+    strict_content_length: Option<f64>,
+    auto_header_bits: u32,
+    keep_alive_timeout_secs: u32,
+}
+
+/// `None`: it would have to be converted.
+#[inline(always)]
+fn strict_content_length_as_given(length: JsLocal<'_>) -> Option<Option<f64>> {
+    let length = length.to_js();
+    if length.is_undefined() {
+        Some(None)
+    } else {
+        length.is_number().then(|| Some(length.as_number()))
     }
 }
 
@@ -1100,6 +1204,30 @@ impl NodeHTTPResponse {
         auto_header_bits: u32,
         keep_alive_timeout_secs: u32,
     ) -> Option<JSValue> {
+        let response = self.write_head_and_body::<true>(
+            status_code,
+            status_message,
+            headers,
+            bytes,
+            strict_content_length,
+            auto_header_bits,
+            keep_alive_timeout_secs,
+        )?;
+        Some(self.finish_in_cork_buffer(this_value, global_object, response, bytes.len()))
+    }
+
+    /// Writes the head and the body, or its first chunk.
+    #[inline(always)]
+    fn write_head_and_body<const IS_WHOLE: bool>(
+        &self,
+        status_code: u16,
+        status_message: Option<&[u8]>,
+        headers: JSValue,
+        bytes: &[u8],
+        strict_content_length: Option<f64>,
+        auto_header_bits: u32,
+        keep_alive_timeout_secs: u32,
+    ) -> Option<&uws::uws_res> {
         let mut written_status = [0u8; 128];
         let status: &[u8] = match status_message {
             None => HTTPStatusText::get(status_code)?,
@@ -1135,13 +1263,24 @@ impl NodeHTTPResponse {
         let response = raw_response.http1()?;
 
         let bytes_written = self.bytes_written.get().saturating_add(bytes.len());
-        if strict_content_length
-            .is_some_and(|length| bytes_written as u64 != (length as i64).max(0) as u64)
-        {
+        let is_mismatch = |length: f64| {
+            let length = (length as i64).max(0) as u64;
+            if IS_WHOLE {
+                bytes_written as u64 != length
+            } else {
+                bytes_written as u64 > length
+            }
+        };
+        if strict_content_length.is_some_and(is_mismatch) {
             return None;
         }
 
-        if !NodeHTTPServer__writeWholeResponse(
+        let write = if IS_WHOLE {
+            NodeHTTPServer__writeWholeResponse
+        } else {
+            NodeHTTPServer__writeFirstChunk
+        };
+        if !write(
             response,
             status.as_ptr(),
             status.len(),
@@ -1154,21 +1293,36 @@ impl NodeHTTPResponse {
             return None;
         }
 
-        self.resume_socket();
+        if !IS_WHOLE {
+            raw_response.reset_timeout();
+        }
         self.bytes_written.set(bytes_written);
+        Some(response)
+    }
+
+    /// Ends a response of which every byte is in the cork buffer. `length` is what the last write added.
+    #[inline(always)]
+    fn finish_in_cork_buffer(
+        &self,
+        this_value: JSValue,
+        global_object: &JSGlobalObject,
+        response: &uws::uws_res,
+        length: usize,
+    ) -> JSValue {
+        self.resume_socket();
         if !this_value.is_empty() {
             js::on_aborted_set_cached(this_value, global_object, JSValue::ZERO);
         }
         self.update_flags(|f| f.insert(Flags::ENDED));
-        let is_draining = response.finish_corked_response(bytes.len());
+        let is_draining = response.finish_corked_response(length);
         if is_draining && !self.flags.get().contains(Flags::SOCKET_CLOSED) {
             if let Some(raw_response) = self.writer() {
                 raw_response.on_writable(on_drain_shim, self.as_ctx_ptr());
-                return Some(JSValue::js_number(-(bytes.len() as f64) - 1.0));
+                return JSValue::js_number(-(length as f64) - 1.0);
             }
         }
         self.on_request_complete();
-        Some(JSValue::js_number_from_uint64(bytes.len() as u64))
+        JSValue::js_number_from_uint64(length as u64)
     }
 }
 

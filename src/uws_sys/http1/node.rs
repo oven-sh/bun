@@ -193,7 +193,7 @@ impl uws_res {
         (self.connection()).mark(State::HTTP_NODE_HAS_RESPONSE_TRAILERS);
     }
 
-    /// All of it is corked. True if something is still unsent.
+    /// All of it is corked or sent. True if something is still unsent.
     pub fn finish_corked_response(&self, body_len: usize) -> bool {
         let connection = self.connection();
         connection.mark(State::HTTP_END_CALLED);

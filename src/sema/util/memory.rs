@@ -633,6 +633,12 @@ impl<'a> Placeholders<'a> {
         self.next == self.end
     }
 
+    #[cfg(any(test, feature = "test_support"))]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        (self.end - self.next) as usize
+    }
+
     /// Returns the index of the first remaining placeholder.
     #[inline]
     pub(crate) fn first(&self) -> Option<u32> {

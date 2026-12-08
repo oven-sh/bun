@@ -369,11 +369,7 @@ fn find_receiver(inputs: &ScanInputs<'_, '_>, candidate: Candidate) -> Option<Ex
     }
     let mut e = candidate.operand;
     for _ in 0..LONGEST_CHAIN {
-        e = match bound.parent_of_expr(e) {
-            Parent::Expr(above) => above,
-            Parent::Prop(property) => bound.prop_owner[property.idx()],
-            _ => return None,
-        };
+        e = bound.parent_expr(e)?;
         match hir[e].kind {
             ExprKind::Call(call) | ExprKind::New(call) => return Some(hir[call].callee),
             ExprKind::Object(_)

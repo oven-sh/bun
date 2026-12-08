@@ -774,6 +774,12 @@ impl State {
         self.bits() & State::HTTP_WRITE_CALLED.bits() != 0
     }
 
+    /// For HTTP/1, once the body has been written to.
+    #[inline]
+    pub fn is_body_counted_by_length(self) -> bool {
+        !self.intersects(State::HTTP_BODY_NONE)
+    }
+
     #[inline]
     pub fn is_http_status_called(self) -> bool {
         self.bits() & State::HTTP_STATUS_CALLED.bits() != 0

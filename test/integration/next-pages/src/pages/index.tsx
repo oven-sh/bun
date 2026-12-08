@@ -1,13 +1,14 @@
 import { Counter } from "@/Counter";
-import { Inter } from "next/font/google";
+import localFont from "next/font/local";
 import Head from "next/head";
 import Image from "next/image";
 
-const inter = Inter({ subsets: ["latin"] });
+// Google Fonts does not send the same bytes every time.
+const geist = localFont({ src: "../../node_modules/next/dist/next-devtools/server/font/geist-latin.woff2" });
 
 export default function Home({ bunVersion }: any) {
   return (
-    <main className={`flex min-h-screen flex-col items-center justify-between p-24 ${inter.className}`}>
+    <main className={`flex min-h-screen flex-col items-center justify-between p-24 ${geist.className}`}>
       <Head>
         <meta name="description" content="HEY YOU" />
         <title>Create Next App</title>

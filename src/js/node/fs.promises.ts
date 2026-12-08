@@ -1203,6 +1203,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       let pendingEnd: PromiseWithResolvers<number> | null = null;
       let endingCleanup = false;
       let errored = false;
+      // Not in Node. The position has moved past the bytes of a failed write, so a later write would leave a hole.
+      let failedWrite: { reason: unknown; failsEnd: boolean } | undefined;
       let error: unknown;
       let asyncPending = 0;
       let released = false;
@@ -1326,7 +1328,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
             if (errored) return;
             closing = false;
             closed = true;
-            pendingEnd!.resolve(totalBytesWritten);
+            if (failedWrite?.failsEnd) pendingEnd!.reject(failedWrite.reason);
+            else pendingEnd!.resolve(totalBytesWritten);
             pendingEnd = null;
           },
           error => {
@@ -1344,14 +1347,19 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
       // Run `start` once every previously queued write has settled.
       function enqueueWrite(start, signal) {
+        let started = false;
         const operation = writeQueue.$then(() => {
           // A failed writer must not touch the file again, and a write whose
           // signal aborted while it was queued must not be started.
           if (errored) throw error;
+          if (failedWrite) throw failedWrite.reason;
           signal?.throwIfAborted();
+          started = true;
           return start();
         });
-        writeQueue = operation.$then(ignoreWriteQueueResult, ignoreWriteQueueResult);
+        writeQueue = operation.$then(ignoreWriteQueueResult, reason => {
+          if (started || pos >= 0) failedWrite ??= { reason, failsEnd: !closing };
+        });
         return operation;
       }
 
@@ -1410,6 +1418,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
       function refuseWrite(signal: AbortSignal | undefined) {
         if (errored) return Promise.$reject(error);
+        if (failedWrite) return Promise.$reject(failedWrite.reason);
         if (closed) return Promise.$reject($ERR_INVALID_STATE_TypeError("The writer is closed"));
         if (closing) return Promise.$reject($ERR_INVALID_STATE_TypeError("The writer is closing"));
         if (handle[kFd] === -1) return Promise.$reject($ERR_INVALID_STATE("The FileHandle is closed"));
@@ -1455,7 +1464,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
         writeSync(chunk) {
           chunk = toWriterUint8Array(chunk);
-          if (errored || closed || closing || asyncPending) return false;
+          if (errored || failedWrite || closed || closing || asyncPending) return false;
           if (handle[kFd] === -1) throw $ERR_INVALID_STATE("The FileHandle is closed");
           const length = chunk.byteLength;
           if (length > syncWriteThreshold) return false;
@@ -1492,7 +1501,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
         writevSync(chunks) {
           chunks = convertChunks(chunks);
-          if (errored || closed || closing || asyncPending) return false;
+          if (errored || failedWrite || closed || closing || asyncPending) return false;
           if (handle[kFd] === -1) throw $ERR_INVALID_STATE("The FileHandle is closed");
           let totalSize = 0;
           for (let i = 0; i < chunks.length; i++) {
@@ -1540,7 +1549,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
             return Promise.$reject(error);
           }
           if (closed) {
-            return Promise.$resolve(totalBytesWritten);
+            return failedWrite?.failsEnd ? Promise.$reject(failedWrite.reason) : Promise.$resolve(totalBytesWritten);
           }
           if (closing) {
             return pendingEnd!.promise;
@@ -1555,7 +1564,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         },
 
         endSync() {
-          if (errored) return -1;
+          if (errored || failedWrite) return -1;
           if (closed) return totalBytesWritten;
           if (closing) return -1;
           if (asyncPending) return -1;

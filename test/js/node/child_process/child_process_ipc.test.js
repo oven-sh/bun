@@ -1,8 +1,10 @@
 import { $ } from "bun";
+import { serialize } from "bun:jsc";
 import { bunEnv, bunExe, expectToEndAtThrow, isWindows, nodeExe, tempDir } from "harness";
 import { fork } from "node:child_process";
 import { createSecretKey } from "node:crypto";
 import { once } from "node:events";
+import { symlinkSync } from "node:fs";
 
 test("child_process ipc", async () => {
   const output = await $`${bunExe()} ${import.meta.dir}/fixtures/ipc_fixture.js`.text();
@@ -39,6 +41,36 @@ test.each([bunExe(), nodeExe()].filter(Boolean))('serialization: "advanced" with
   expect(echo).toStrictEqual(message);
   expect(Buffer.isBuffer(echo.buffer)).toBe(true);
   expect(exitCode).toBe(0);
+});
+
+test.skipIf(isWindows)('serialization: "advanced" with a child that only reads the format of Bun', async () => {
+  using dir = tempDir("ipc-advanced-older", {
+    "child.js": `process.send(new Map([[1, 2n]]), () => process.disconnect());`,
+  });
+  const olderBun = { execPath: "env", execArgv: ["-u", "BUN_CHANNEL_V8", bunExe()] };
+  const child = fork(`${dir}/child.js`, { serialization: "advanced", ...olderBun, env: bunEnv });
+  const messages = [];
+  child.on("message", message => messages.push(message));
+  const [exitCode] = await once(child, "close");
+  expect(messages).toEqual([new Map([[1, 2n]])]);
+  expect(exitCode).toBe(0);
+});
+
+test.skipIf(isWindows)('serialization: "advanced" sends a key to a `node` that links to Bun', async () => {
+  using dir = tempDir("ipc-advanced-link", {
+    "child.js": `process.once("message", key => process.send(key.type, () => process.disconnect()));`,
+  });
+  symlinkSync(bunExe(), `${dir}/node`);
+  const options = { serialization: "advanced", execPath: `${dir}/node`, execArgv: [], env: bunEnv };
+  using child = fork(`${dir}/child.js`, options);
+  child.send(createSecretKey(Buffer.alloc(16)));
+  const [[type], [exitCode]] = await Promise.all([once(child, "message"), once(child, "exit")]);
+  expect([type, exitCode]).toEqual(["secret", 0]);
+});
+
+test("a DOMException that leaves the process has the tag that an older Bun reads", () => {
+  const DOMExceptionTag = 51;
+  expect(new Uint8Array(serialize(new DOMException("a", "AbortError")))[4]).toBe(DOMExceptionTag);
 });
 
 test.skipIf(isWindows)('serialization: "advanced" delivers null for an empty frame', async () => {

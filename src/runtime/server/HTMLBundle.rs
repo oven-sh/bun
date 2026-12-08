@@ -180,7 +180,7 @@ impl Route {
     }
 
     #[inline(never)]
-    fn on_any_request(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse, is_head: bool) {
+    fn on_any_request(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse, is_head: bool) {
         bun_removable_features::removable_definition!(Bundler, Self::on_any_request);
 
         let Some(server) = self.server.get() else {
@@ -195,12 +195,7 @@ impl Route {
                 // but stay defensive.
                 match req {
                     AnyRequest::H1(h1) => {
-                        // S008: `uws::Request` is an `opaque_ffi!` ZST — safe deref.
-                        bun_core::handle_oom(dev.respond_for_html_bundle(
-                            &self,
-                            bun_opaque::opaque_deref_mut(h1),
-                            resp,
-                        ));
+                        bun_core::handle_oom(dev.respond_for_html_bundle(&self, h1, resp));
                     }
                     AnyRequest::H3(_) => {
                         resp.write_status(b"503 Service Unavailable");
@@ -364,7 +359,7 @@ impl Route {
         config.target = bun_ast::Target::Browser;
         let is_development = development.is_development();
 
-        let args = bun_options_types::context::shared_args();
+        let args = vm.transpiler.get().options.cli_args();
         if let Some(minify_identifiers) = args.serve_minify_identifiers {
             config.minify.identifiers = minify_identifiers;
         } else if !is_development {

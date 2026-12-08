@@ -240,6 +240,17 @@ impl FileReader {
         this.on_read_result(result);
     }
 
+    /// Does now what the armed poll would do later: the exit of the child can be ahead of it. Returns whether it read.
+    #[cfg(unix)]
+    pub(crate) fn read_before_exit(self: &Source) -> bool {
+        if !self.started.get() || self.reader.is_done() || !self.reader.has_pending_read() {
+            return false;
+        }
+        self.reader.reset_turn_budget();
+        Self::read(&self.ref_guard(), None);
+        true
+    }
+
     fn on_read_result(self: &Source, result: ReadResult) {
         match result {
             ReadResult::Pending => {}
@@ -356,6 +367,9 @@ impl FileReader {
         if file_type == FileType::Socket {
             self.reader.update_flags(|f| f.insert(ReaderFlags::SOCKET));
         }
+
+        #[cfg(unix)]
+        self.reader.update_flags(|f| f.insert(ReaderFlags::PULLED));
 
         self.started.set(true);
 
@@ -496,7 +510,9 @@ impl FileReader {
         self.pending_value
             .with_mut(|p| p.clear_without_deallocation());
         self.reader.update_ref(false);
-        if !self.reader.is_done() {
+        if self.reader.is_done() {
+            self.io_ref.set(None);
+        } else {
             self.on_read_result(self.reader.close());
         }
     }
@@ -842,6 +858,15 @@ impl readable_stream::SourceContext for FileReader {
                     streams::Result::IntoArrayAndDone(into)
                 } else {
                     streams::Result::IntoArray(into)
+                };
+            }
+            // The chunk did not fit.
+            let drained = self.drain();
+            if !drained.is_empty() {
+                return if done {
+                    streams::Result::OwnedAndDone(drained)
+                } else {
+                    streams::Result::Owned(drained)
                 };
             }
             if done || self.reader.is_done() {

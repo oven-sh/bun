@@ -74,6 +74,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             NodeShape::Object => {
                 let module = source.and_then(|source| self.file.find_destructured_module(source));
+                let module = module.or_else(|| match node {
+                    PatternNode::Binding(pattern) => {
+                        let file = &*self.file;
+                        file.inputs.modules.module_of_pattern(file.file, pattern)
+                    }
+                    PatternNode::Assignment(_) => None,
+                });
                 if let Some(module) = module {
                     if self.enter_pattern(node) {
                         self.destructure_exports(node, module);

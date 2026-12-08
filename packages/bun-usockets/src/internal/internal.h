@@ -281,6 +281,14 @@ void us_internal_loop_dispatch(us_loop_r loop);
 /* SSL loop data */
 void us_internal_init_loop_ssl_data(us_loop_r loop);
 void us_internal_free_loop_ssl_data(us_loop_r loop);
+/* 0 if a write is batched. */
+int us_internal_ssl_trim_scratch(us_loop_r loop);
+
+/* How much of a per-loop buffer stays resident between transfers. */
+#define LIBUS_SCRATCH_KEPT_LENGTH (32 * 1024)
+void us_internal_loop_scratch_did_grow(us_loop_r loop);
+/* For a buffer of the size and padding of recv_buf that nothing is reading. */
+void us_internal_discard_grown_scratch(char *buffer);
 
 /* Socket context related */
 void us_internal_socket_group_link_socket(us_socket_group_r group, us_socket_r s);
@@ -468,6 +476,8 @@ struct us_socket_t {
   unsigned char send_rejected : 1;
   /* us_socket_set_owner_holds_tail */
   unsigned char owner_holds_tail : 1;
+  /* A lingering close shut the write side down behind its close_notify, not the owner. */
+  unsigned char ssl_close_sent_fin : 1;
   union {
     /* Consecutive send() failures with an errno that is neither
      * would-block/transient nor a known peer-gone error (see

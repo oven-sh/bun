@@ -1,4 +1,4 @@
-import { setSocketOptions } from "bun:internal-for-testing";
+import { fakeLibraryTimers, setSocketOptions } from "bun:internal-for-testing";
 import { heapStats } from "bun:jsc";
 import { afterEach, describe, expect, it, jest } from "bun:test";
 import { once } from "events";
@@ -901,6 +901,35 @@ it("setSession() after the handshake started is ignored on every node:tls door",
   expect(stderr).toBe("");
   expect(JSON.parse(stdout)).toEqual(expected);
   expect(exitCode).toBe(0);
+});
+
+it.each([
+  ["nothing", 1, (_socket: TLSSocket) => {}],
+  ["a write made before 'connect'", 2, (socket: TLSSocket) => void socket.write("x")],
+  ["a write made in 'connect'", 2, (socket: TLSSocket) => void socket.once("connect", () => socket.write("x"))],
+])("with %s behind a handshake that stalls, 'timeout' takes %d period(s), like in Node", async (_, expected, act) => {
+  jest.useFakeTimers();
+  // A socket's timeout is a timer of node:net, which fake timers leave on the real clock.
+  fakeLibraryTimers(true);
+  const server = net.createServer();
+  try {
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const socket = tlsConnect({ port: (server.address() as AddressInfo).port, host: "127.0.0.1" });
+    act(socket);
+    let timedOut = false;
+    socket.setTimeout(60_000, () => (timedOut = true));
+    const [[accepted]] = await Promise.all([once(server, "connection"), once(socket, "connect")]);
+    await once(accepted, "data");
+    let periods = 0;
+    for (; !timedOut && periods < 5; periods++) jest.advanceTimersByTime(60_000);
+    socket.destroy();
+    accepted.destroy();
+    expect(periods).toBe(expected);
+  } finally {
+    fakeLibraryTimers(false);
+    jest.useRealTimers();
+    server.close();
+  }
 });
 
 describe("a fatal post-handshake SSL error over a Duplex", () => {
@@ -3869,6 +3898,7 @@ it("a write to a second TLS socket from inside secureConnect keeps both streams 
 
     const client1 = tlsConnect({ ...connectOptions, port: (server1.address() as AddressInfo).port });
     client1.on("error", () => {});
+    const closed = Promise.all([once(client1, "close"), once(client2, "close")]);
     client1.on("secureConnect", () => {
       // Foreign-owner write while client1's flight is held in the batch.
       client2.write("to-second");
@@ -3877,7 +3907,7 @@ it("a write to a second TLS socket from inside secureConnect keeps both streams 
 
     expect(await first.promise).toBe("to-first");
     expect(await second.promise).toBe("to-second");
-    await Promise.all([once(client1, "close"), once(client2, "close")]);
+    await closed;
   } finally {
     server1.close();
     server2.close();

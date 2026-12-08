@@ -16,16 +16,17 @@
 // `redis-server` so the gate runs it without docker.
 
 import { describe, expect, test } from "bun:test";
-import { bunEnv, isWindows, randomPort } from "harness";
+import { bunEnv, isWindows } from "harness";
+import { reservedPort } from "../../_util/reserved-port";
 
 const REDIS_SERVER = Bun.which("redis-server");
 const REDIS_CLI = Bun.which("redis-cli");
 const redisAvailable = !isWindows && !!REDIS_SERVER && !!REDIS_CLI;
 
 async function spawnRedis(): Promise<{ port: number; stop: () => void }> {
-  const port = randomPort();
+  const port = await reservedPort();
   const proc = Bun.spawn({
-    cmd: [REDIS_SERVER!, "--port", String(port), "--save", "", "--appendonly", "no"],
+    cmd: [REDIS_SERVER!, "--bind", "127.0.0.1", "--port", String(port), "--save", "", "--appendonly", "no"],
     stdout: "pipe",
     stderr: "pipe",
     env: bunEnv,

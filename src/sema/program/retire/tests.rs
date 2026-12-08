@@ -4,9 +4,8 @@ use super::*;
 use crate::hir::StmtId;
 use crate::program::code_test_host::{StatementsHost, TestBuild, load_files};
 use crate::program::few_in;
-use crate::session::Session;
+use crate::util::memory::Newest;
 use bun_alloc::{BlockChunk, MimallocArena};
-use std::alloc::{Allocator, Layout};
 use std::sync::Barrier;
 
 static ONE_TEST_AT_A_TIME: Guarded<()> = Guarded::new(());
@@ -37,10 +36,10 @@ const SOURCES: &[(&str, &str)] = &[
 ];
 
 fn free_block_of(session: &Session) {
-    let block = session.allocate(Layout::new::<[u64; 32]>());
-    let block = block.expect("there is memory").cast();
-    // SAFETY: nothing refers to it.
-    assert!(unsafe { session.free_when_unread(block) });
+    let slices = Newest::<AtomicU64, _>::new_in(session);
+    for _ in 0..2 {
+        slices.replace_and_free(0, 32, free_after_tasks, |_| {});
+    }
 }
 
 fn count_unread_blocks() -> usize {
@@ -51,7 +50,8 @@ fn count_unread_blocks() -> usize {
 fn block_is_freed_after_readers() {
     let _alone = ONE_TEST_AT_A_TIME.lock();
     let session = Session::new();
-    session.set_readers_are_tasks(true);
+    // SAFETY: `free_block_of` reads no slice that it has replaced.
+    unsafe { session.set_readers_are_tasks() };
     let early = ReadingTask::begin();
     free_block_of(&session);
     let late = ReadingTask::begin();
@@ -66,7 +66,8 @@ fn block_is_freed_after_readers() {
 fn ended_session_drops_blocks() {
     let _alone = ONE_TEST_AT_A_TIME.lock();
     let session = Session::new();
-    session.set_readers_are_tasks(true);
+    // SAFETY: `free_block_of` reads no slice that it has replaced.
+    unsafe { session.set_readers_are_tasks() };
     let reading = ReadingTask::begin();
     free_block_of(&session);
     drop(session);

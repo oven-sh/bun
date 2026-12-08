@@ -27,6 +27,7 @@ use bun_sort_by_number::{SortByNumber, number_of_pair};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
+use self::loaded_objects::{Holds, ReferencesOfFile};
 use super::removable::{ClassChecks, Removable};
 use crate::builtins::RuntimeModule;
 use crate::builtins::resolve::{ModuleField, ModuleObjectOwner, ModuleObjectUse};
@@ -36,9 +37,11 @@ use crate::ir::{InParallel, drop_each, for_each_mut};
 use crate::known_helpers::{self, Helper, KnownHelpers, resolve_callee};
 use crate::link::{Beside, run_steps_beside};
 use crate::load::Sources;
+use crate::load::loaders::{HostLoaderKind, host_loader_kind};
 use crate::load::react_compiler::POSITION;
 use crate::load::sources::{ParsedSource, SourceKind, may_evaluate_text, parsed_source};
 use crate::lower::LeftOutDeclarations;
+use crate::module_keys::is_code;
 use crate::modules::{
     Candidates, ExportBinding, ExportLookup, ExportUse, ImportBinding, KnownMemberValues,
     KnownObjects, Member, ModuleExport, ModuleGraph, ModuleKind, ModuleRef, ModuleRequest,
@@ -52,6 +55,7 @@ mod elements;
 #[cfg(test)]
 mod function_tests;
 mod functions;
+mod loaded_objects;
 #[cfg(test)]
 mod tests;
 
@@ -67,6 +71,8 @@ pub(crate) struct ProgramReachInput<'a, 's> {
     pub admits_inspector: bool,
     pub isolates_code_from_disk: bool,
     pub mocks_any_module: bool,
+    /// Not a test run.
+    pub makes_executable: bool,
     pub files_started_by_runner: &'a [FileId],
     /// Sorted. What these files import runs, though its package declares no side effects.
     pub files_with_kept_imports: &'a [FileId],
@@ -107,6 +113,8 @@ enum Interest {
     RequiredName(FileId, Atom),
     Export(ModuleRef, Atom),
     CalledExport(ModuleRef, Atom),
+    BoundExport(ModuleRef, Atom),
+    CalledBoundExport(ModuleRef, Atom),
     EveryExport(ModuleRef),
     Name(SyntheticExportId, ModuleRef),
     CalledName(SyntheticExportId, ModuleRef),
@@ -379,6 +387,7 @@ struct FileScan<'a, 's> {
     units_placed_by_text: Vec<(u32, u32)>,
     units_of_private_names: FxHashMap<PrivateNameId, u32>,
     units_of_references: RefCell<Vec<u32>>,
+    references: ReferencesOfFile,
     has_compiled_components: bool,
 }
 
@@ -407,6 +416,7 @@ impl<'a, 's> FileScan<'a, 's> {
             units_placed_by_text: Vec::new(),
             units_of_private_names: FxHashMap::default(),
             units_of_references: RefCell::new(Vec::new()),
+            references: ReferencesOfFile::default(),
             has_compiled_components: parsed_source(input.files, file)
                 .is_some_and(|source| source.has_compiled_components),
         }
@@ -1122,9 +1132,25 @@ impl<'a, 's> FileScan<'a, 's> {
 
     fn interest_in_module_object(&self, module: ModuleRef, holder: ExprId) -> Interest {
         match self.find_member_read_from(holder) {
-            Some((member, name)) if self.is_called(member) => Interest::CalledExport(module, name),
-            Some((_, name)) => Interest::Export(module, name),
+            Some((member, name)) => self.interest_in_member_of_module(module, member, name),
             None => Interest::EveryExport(module),
+        }
+    }
+
+    fn interest_in_member_of_module(
+        &self,
+        module: ModuleRef,
+        member: ExprId,
+        name: Atom,
+    ) -> Interest {
+        let binding = self.input.graph.member_binding(self.file, member);
+        let is_variable =
+            self.input.makes_executable && matches!(binding, Some(ImportBinding::Variable(_)));
+        match (self.is_called(member), is_variable) {
+            (false, false) => Interest::Export(module, name),
+            (true, false) => Interest::CalledExport(module, name),
+            (false, true) => Interest::BoundExport(module, name),
+            (true, true) => Interest::CalledBoundExport(module, name),
         }
     }
 
@@ -1457,6 +1483,7 @@ impl<'a, 's> FileScan<'a, 's> {
             }
             if let Some(interest) =
                 self.interest_in_symbol_bound_as(symbol, binding, Some(reference))
+                && !self.add_names_read_off_namespace((symbol, reference), binding, interest)
             {
                 match self.split_interest_of_heritage(reference, interest) {
                     Some((extending, needed_by_definition)) => {
@@ -1469,6 +1496,8 @@ impl<'a, 's> FileScan<'a, 's> {
                 }
                 if let Interest::Export(module, _)
                 | Interest::CalledExport(module, _)
+                | Interest::BoundExport(module, _)
+                | Interest::CalledBoundExport(module, _)
                 | Interest::EveryExport(module) = interest
                     && let Some(imported_from) = self.find_module_imported_from(symbol)
                     && module_with_code(imported_from) != module_with_code(module)
@@ -1535,6 +1564,8 @@ impl<'a, 's> FileScan<'a, 's> {
     fn add_members(&mut self) {
         let (hir, graph) = (self.hir, self.input.graph);
         let decisions = &self.input.files.analysis(self.file).decisions;
+        // The calls of `import()` say which names are read off what they load.
+        let read_off_import_calls = graph.members_of_import_calls(self.file);
         for access in self.expressions() {
             match hir[access].kind {
                 ExprKind::Dot { .. } | ExprKind::Index { .. }
@@ -1542,6 +1573,9 @@ impl<'a, 's> FileScan<'a, 's> {
                 _ => continue,
             }
             self.add_private_name_of_access(access);
+            if read_off_import_calls.binary_search(&access).is_ok() {
+                continue;
+            }
             let interest = match graph.member(self.file, access) {
                 Some(Member::Variable(export) | Member::Copy(export)) => {
                     if self.is_plain_store(access) {
@@ -1947,12 +1981,31 @@ impl<'a, 's> FileScan<'a, 's> {
                     self.add_file_loaded_by_call(target);
                     self.units.interests[region].push(Interest::Evaluation(target));
                     if let ImportSiteKind::ImportCall(call) = site.kind {
-                        let mut interests = take(&mut self.units.interests[region]);
-                        let is_read_by_names =
-                            self.add_names_read_from_awaited_import(target, call, &mut interests);
-                        self.units.interests[region] = interests;
-                        if is_read_by_names {
+                        // The loader finds it by its path and type.
+                        if let ModuleRef::File(file) = target
+                            && !self.is_written_out(site.specifier_node)
+                            && is_code_form(self.input.files, file)
+                        {
+                            self.units.interests[region].push(Interest::FileLeftToLoader(file));
+                        }
+                        let names = self.find_names_read_off(call, Holds::Promise);
+                        if let Some(names) = names {
+                            let resolves = Interest::CalledExport(target, known::then);
+                            self.units.interests[region].push(resolves);
+                            self.add_names_read(call, target, &names);
                             continue;
+                        }
+                        if !self.input.makes_executable {
+                            let mut interests = take(&mut self.units.interests[region]);
+                            let is_read_by_names = self.add_names_read_from_awaited_import(
+                                target,
+                                call,
+                                &mut interests,
+                            );
+                            self.units.interests[region] = interests;
+                            if is_read_by_names {
+                                continue;
+                            }
                         }
                     }
                     let interest = match call {
@@ -1985,10 +2038,32 @@ impl<'a, 's> FileScan<'a, 's> {
                         });
                         self.units.interests[region].extend(required);
                     }
-                    let exports = candidates.iter().map(|it| Interest::EveryExport(it.module));
-                    self.units.interests[region].extend(exports);
+                    let names = match site.kind {
+                        ImportSiteKind::ImportCall(call) => {
+                            self.find_names_read_off(call, Holds::Promise)
+                        }
+                        _ => None,
+                    };
+                    for candidate in candidates {
+                        let module = candidate.module;
+                        let (Some(names), Some(at)) = (&names, call) else {
+                            self.units.interests[region].push(Interest::EveryExport(module));
+                            continue;
+                        };
+                        let loaded = [
+                            Interest::Evaluation(module),
+                            Interest::CalledExport(module, known::then),
+                        ];
+                        self.units.interests[region].extend(loaded);
+                        self.add_names_read(at, module, names);
+                    }
+                    let files = self.input.files;
+                    let is_import_call = matches!(site.kind, ImportSiteKind::ImportCall(_));
                     let left_to_loader = candidates.iter().filter_map(|it| match it.module {
-                        ModuleRef::File(file) if it.is_left_to_loader => {
+                        ModuleRef::File(file)
+                            if it.is_left_to_loader
+                                || (is_import_call && is_code_form(files, file)) =>
+                        {
                             Some(Interest::FileLeftToLoader(file))
                         }
                         _ => None,
@@ -2012,6 +2087,13 @@ impl<'a, 's> FileScan<'a, 's> {
                 | None => {}
             }
         }
+    }
+
+    fn is_written_out(&self, specifier: ExprId) -> bool {
+        matches!(
+            self.input.files.hir(self.file)[specifier].kind,
+            ExprKind::String(_)
+        )
     }
 
     fn is_folded_away(&self, expression: ExprId) -> bool {
@@ -3472,11 +3554,15 @@ impl Reacher<'_, '_, '_> {
     }
 
     fn reach_export(&mut self, module: ModuleRef, name: Atom) -> bool {
-        let walk = self.walk;
-        let module = module_with_code(module);
-        if let ModuleRef::File(file) = module {
+        if let ModuleRef::File(file) = module_with_code(module) {
             self.read_name_from_object(file, name);
         }
+        self.reach_bound_export(module, name)
+    }
+
+    fn reach_bound_export(&mut self, module: ModuleRef, name: Atom) -> bool {
+        let walk = self.walk;
+        let module = module_with_code(module);
         if walk.has_stored_names(module) {
             return self.reach_named_member(module, name);
         }
@@ -3812,6 +3898,14 @@ impl Reacher<'_, '_, '_> {
                     self.reach_every_export(module);
                 }
             }
+            Interest::BoundExport(module, name) => {
+                self.reach_bound_export(module, name);
+            }
+            Interest::CalledBoundExport(module, name) => {
+                if self.reach_bound_export(module, name) {
+                    self.reach_every_export(module);
+                }
+            }
             Interest::EveryExport(module) => self.reach_every_export(module),
             Interest::Name(export, accessed) => {
                 self.evaluate(accessed);
@@ -3925,6 +4019,12 @@ fn count_root_folders_spelled(files: &Files<'_>, file: FileId, folders_of_root: 
         }
     }
     most
+}
+
+fn is_code_form(files: &Files<'_>, file: FileId) -> bool {
+    let compiled = files.compiled(file);
+    let kind = compiled.and_then(|it| host_loader_kind(it.loader));
+    matches!(kind, Some(HostLoaderKind::Loader(loader)) if is_code(loader))
 }
 
 struct FilesNamedAtRunTime<'a> {

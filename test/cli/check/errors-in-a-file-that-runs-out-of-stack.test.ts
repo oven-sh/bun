@@ -16,7 +16,7 @@ const ring = (size: number) =>
       `export function g${i}<T>(v: T, left: number) { const r = left > 0 ? g${(i + 1) % size}(v, left - 1) : v; return r; }\n`,
   ).join("") + "const a: boolean = g0(3 as number, 5);\n";
 
-/** `addressSpace`: in kilobytes. No thread can have the stack for a ring in 2,250,000 of them. */
+/** `addressSpace`: in kilobytes. No thread can have the whole stack for a ring in 2,250,000 of them. */
 async function check(files: Record<string, string>, addressSpace?: number, args: string[] = []) {
   using dir = tempDir("check-ring-out-of-stack", { "tsconfig.json": tsconfig, ...files });
   const limited = ["sh", "-c", `ulimit -v ${addressSpace}; exec "$0" "$@"`];
@@ -72,8 +72,8 @@ test.skipIf(!isRead)(
   },
 );
 
-test.skipIf(!isRead)("a ring of 12,000 generic functions in little address space", async () => {
-  const { counts, told, exitCode } = await check({ "main.ts": ring(12_000) }, 2_000_000);
+test.skipIf(!isRead)("a ring of 40,000 generic functions in little address space", async () => {
+  const { counts, told, exitCode } = await check({ "main.ts": ring(40_000) }, 2_000_000);
   expect({ others: codesOtherThanCircular(counts["main.ts"] ?? {}), told, exitCode }).toEqual({
     others: [],
     told: ["main.ts"],

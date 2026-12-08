@@ -16,7 +16,7 @@ export declare function wrap<T>(f: () => T): T;
 // No other platform has been read.
 const isRead = isGlibc && process.arch === "x64" && !isDebug && !isASAN;
 
-/** `addressSpace`: in kilobytes. No thread can have the stack for a ring in 2,250,000 of them. */
+/** `addressSpace`: in kilobytes. No thread can have the whole stack for a ring in 2,250,000 of them. */
 async function check(main: string, threads: number, addressSpace?: number) {
   const compilerOptions = { strict: true, noEmit: true, target: "esnext", module: "preserve" };
   const tsconfig = JSON.stringify({ compilerOptions });
@@ -57,8 +57,8 @@ test.skipIf(!isRead).each(rings)("%d functions with two calls each, %d threads",
 });
 
 // The smaller stack doesn't answer it, and nothing said so.
-test.skipIf(!isRead)("1,400 functions with two calls each in little address space", async () => {
-  const { isTold, exitCode } = await check(ringOfCalls(1400), 1, 2_000_000);
+test.skipIf(!isRead)("3,000 functions with two calls each in little address space", async () => {
+  const { isTold, exitCode } = await check(ringOfCalls(3000), 1, 2_000_000);
   expect({ isTold, exitCode }).toEqual({ isTold: true, exitCode: 1 });
 });
 

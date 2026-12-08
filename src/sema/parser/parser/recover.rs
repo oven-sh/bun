@@ -423,6 +423,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             if self.first_parse.is_in_span {
                 self.leave_span();
             }
+            self.s.truncate(&before.stacks);
             self.discard_nodes(&before);
         }
         self.lx.seek(self.f.source_len);

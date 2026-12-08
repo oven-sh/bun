@@ -28,7 +28,7 @@ use crate::load::{PerProject, ProjectId};
 use crate::module_keys::type_attribute_of;
 use crate::modules::{
     self, BindInput, BoundModules, DeferredExports, ImportBinding, LinkedProject, ModuleGraph,
-    ModuleKind, ModuleRef, ModuleRequest, Shape,
+    ModuleKind, ModuleRef, ModuleRequest, Shape, SiteAnswer,
 };
 use crate::statistics::{Stage, StepClock};
 use bun_ast::{Loader, Log};
@@ -36,8 +36,8 @@ use bun_options_types::aot_options::ExplainSet;
 use bun_paths::is_absolute;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{
-    Binding, CommonJsVariable, Decl, FnOwner, FunctionFlags, Parent, ReferentCertainty,
-    ResolvedReferent, StaticReferent, static_referent,
+    Binding, BindingInitializer, CommonJsVariable, Decl, FnOwner, FunctionFlags, Parent,
+    ReferentCertainty, ResolvedReferent, StaticReferent, static_referent,
 };
 use bun_sema::check::aot::{BuiltinTypeSymbols, FunctionRef};
 use bun_sema::file_analysis::FileAnalysis;
@@ -790,6 +790,7 @@ fn warn_about_unembedded_reads(
     }
     let mut noted: FxHashSet<Vec<u8>> = FxHashSet::default();
     let (mut created, mut listers) = (None, None);
+    let mut manifests: FxHashSet<Vec<u8>> = FxHashSet::default();
     for &file in &files_that_name_paths {
         let folder = parent_directory(files.module(file).file_name());
         let mut names_build_paths = None;
@@ -880,7 +881,12 @@ fn warn_about_unembedded_reads(
         let analysis = files.analysis(file);
         let mut named = find_excluded_named_paths(view, graph, left_out, file, &reads, provider);
         named.extend(find_searches_missing_manifests(
-            files, graph, left_out, file, provider,
+            files,
+            graph,
+            left_out,
+            file,
+            provider,
+            &mut manifests,
         ));
         let listers = listers.get_or_insert_with(|| find_listers(files, left_out, provider));
         named.extend(find_folders_listed_in_part(
@@ -1040,6 +1046,57 @@ fn is_assigned_to_variable(files: &Files<'_>, file: FileId, operand: ExprId) -> 
         if value == operand && matches!(hir[target].kind, ExprKind::Ident(_)))
 }
 
+/// `start` is passed to a function of a file that looks for a `package.json`: `readPackageUp({ cwd: start })`.
+fn may_search_from(files: &Files<'_>, graph: &ModuleGraph, file: FileId, start: ExprId) -> bool {
+    let (hir, bound) = (files.hir(file), files.bound(file));
+    let around = match bound.parent_of_expr(start) {
+        Parent::Prop(property) => bound.parent_of_expr(bound.prop_owner[property.idx()]),
+        around => around,
+    };
+    let Parent::Expr(around) = around else {
+        return false;
+    };
+    let (ExprKind::Call(call) | ExprKind::New(call)) = hir[around].kind else {
+        return false;
+    };
+    let mut name = hir[call].callee;
+    while let ExprKind::Dot { obj, .. } = hir[name].kind {
+        name = obj;
+    }
+    let (mut called, mut value) = (None, name);
+    if let Binding::Symbol(symbol) = bound.binding(name) {
+        use ImportBinding::{Exports, Local, Namespace, NamespaceRead, Synthetic, Variable};
+        called = match graph.import_binding(file, symbol) {
+            Variable(function) => Some(ModuleRef::File(function.file)),
+            Namespace { module, .. } | NamespaceRead { module, .. } | Exports { module } => {
+                Some(module)
+            }
+            Synthetic(id) => Some(graph.synthetic_export(id).module),
+            Local if name == hir[call].callee => Some(ModuleRef::File(file)),
+            _ => None,
+        };
+        use BindingInitializer::{Expression, PatternProperty};
+        if let Expression(source) | PatternProperty { source, .. } =
+            bound.binding_initializer(hir, symbol)
+        {
+            value = source;
+        }
+    }
+    let required = graph.find_site_answer(file, ImportSiteKind::Require(value));
+    if let Some(SiteAnswer::Module(required)) = required {
+        called = Some(required);
+    }
+    let (Some(ModuleRef::File(called)) | Some(ModuleRef::Facade(called))) = called else {
+        return false;
+    };
+    let written = &hir.text[hir[around].pos as usize..hir[around].end as usize];
+    // What finds an addon does without a `package.json`.
+    [written, &files.hir(called).text].iter().any(|text| {
+        bun_core::strings::contains(text, b"package.json")
+            && !bun_core::strings::contains(text, b".node")
+    })
+}
+
 /// Folders that a file of a package hands to code which may search from them and would find another `package.json` in the executable: `find(path.join(__dirname, ".."))`.
 fn find_searches_missing_manifests(
     files: &Files<'_>,
@@ -1047,6 +1104,7 @@ fn find_searches_missing_manifests(
     left_out: &LeftOutCode,
     file: FileId,
     provider: &dyn SourceProvider,
+    manifests: &mut FxHashSet<Vec<u8>>,
 ) -> Vec<(ExprId, Vec<u8>, Code)> {
     let module = files.module(file).file_name();
     let folder = parent_directory(module);
@@ -1070,6 +1128,33 @@ fn find_searches_missing_manifests(
             && seen.insert(named.path)
         {
             found.push((named.operand, path, Code::SearchMissesPackageJson));
+        }
+    }
+    // A search that starts in the file's own folder finds the `package.json` of its package.
+    let analysis = files.analysis(file);
+    let climbs = analysis.module_relative_reads.iter().filter(|it| {
+        analysis.unknown_path_reads.binary_search(&it.0).is_ok()
+            && files.atoms.bytes(it.1).ends_with(b"package.json")
+    });
+    let is_named = |operand: ExprId| {
+        let mut named = analysis
+            .named_paths
+            .iter()
+            .filter(|it| it.operand == operand);
+        named.any(|it| from_argument(folder, files.atoms.bytes(it.path)) != module)
+    };
+    let passed = analysis.own_folder_arguments.iter().map(|it| it.0);
+    let passed = passed.filter(|&it| !is_named(it) && may_search_from(files, graph, file, it));
+    let mut starts = climbs.map(|it| it.0).chain(passed);
+    if let Some(start) = starts.find(|&it| !is_in_left_out_code(files, left_out, file, it))
+        && let Some(package) = provider.find_package_folder(to_native(module))
+    {
+        let manifest = [&from_native(&package)[..], b"/package.json"].concat();
+        if provider.is_embeddable_only_by_asset(to_native(module), to_native(&manifest))
+            && !provider.is_embedded_implicitly(to_native(&manifest))
+            && manifests.insert(manifest)
+        {
+            found.push((start, folder.to_vec(), Code::SearchMissesPackageJson));
         }
     }
     found

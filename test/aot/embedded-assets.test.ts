@@ -981,6 +981,7 @@ console.log(tester.exists(), tester.size(), await tester.start(), tester.name(),
     expect(compiled).toEqual({ ...plain, stdout: "false undefined false none read\n" });
     expect(warnings(built).filter(it => /TS100098|TS100166|TS10017\d/.test(it))).toEqual([
       "note TS100166 node_modules/tester/read.txt",
+      "warn TS100174 node_modules/tester",
     ]);
     const { inputs } = JSON.parse(readFileSync(metafile, "utf8"));
     const listed = Object.keys(inputs).map(name => name.replaceAll("\\", "/"));

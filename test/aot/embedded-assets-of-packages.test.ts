@@ -1287,6 +1287,7 @@ exports.up = start => {
   }
   return "none";
 };
+exports.readUp = ({ cwd }) => exports.up(cwd);
 `,
   };
   test.each([[false], [true]])(
@@ -1365,6 +1366,142 @@ module.exports = () => require("finder").up(path.join(__dirname, ".."));
         it => it[1],
       ),
     ).toEqual(["asks"]);
+  }, 120_000);
+
+  const loop = (
+    start: string,
+    name: string,
+  ) => `for (let folder = ${start}, steps = 0; steps < 8; folder = path.dirname(folder), steps++) {
+    const file = path.join(folder, ${name});
+    if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, "utf8")).name;
+  }
+  return "none";`;
+  test.each([
+    ["__dirname", "index.cjs", `module.exports = () => require("finder").up(__dirname);`],
+    ["import.meta.dirname", "index.mjs", `import { up } from "finder";\nexport default () => up(import.meta.dirname);`],
+    [
+      "fileURLToPath(import.meta.url)",
+      "index.mjs",
+      `import * as finder from "finder";
+import { fileURLToPath } from "node:url";
+export default () => finder.up(fileURLToPath(import.meta.url));
+`,
+    ],
+    [
+      "import.meta.url",
+      "index.mjs",
+      `import { readUp } from "finder";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+const here = path.dirname(fileURLToPath(import.meta.url));
+export default () => readUp({ cwd: here });
+`,
+    ],
+    [
+      "__dirname and the name of the file",
+      "index.cjs",
+      `const { findUp } = require("finds-any-file");
+module.exports = () => findUp("package.json", { cwd: __dirname });
+`,
+    ],
+    [
+      "__dirname, passed to a function of the file",
+      "index.cjs",
+      `const fs = require("node:fs"), path = require("node:path");
+function up(start) {
+  ${loop("start", `"package.json"`)}
+}
+module.exports = () => up(__dirname);
+`,
+    ],
+    [
+      "__dirname, in a loop",
+      "index.cjs",
+      `const fs = require("node:fs"), path = require("node:path");
+module.exports = () => {
+  ${loop("__dirname", `"package.json"`)}
+};
+`,
+    ],
+  ])(
+    "a warning names the folder that a package searches for its own package.json from: %s",
+    async (_, name, code) => {
+      for (const flags of [[], ["--asset", "./node_modules/asks/package.json"]]) {
+        using dir = tempDir("aot-search-for-own-manifest", {
+          "app/package.json": `{ "name": "server" }`,
+          "app/main.mjs": `import asks from "asks";\nconsole.log(asks());\n`,
+          "app/node_modules/asks/package.json": `{ "name": "asks", "main": "lib/${name}" }`,
+          [`app/node_modules/asks/lib/${name}`]: code,
+          "app/node_modules/finds-any-file/package.json": `{ "name": "finds-any-file", "main": "index.js" }`,
+          "app/node_modules/finds-any-file/index.js": `const fs = require("node:fs"), path = require("node:path");
+exports.findUp = (name, { cwd }) => {
+  ${loop("cwd", "name")}
+};
+`,
+          ...finder,
+        });
+        const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs", ...flags);
+        expect(plain).toEqual({ stdout: "asks\n", stderr: "", exitCode: 0 });
+        const isEmbedded = flags.length > 0;
+        expect(warnings(built)).toEqual(isEmbedded ? [] : ["warn TS100174 node_modules/asks/lib"]);
+        expect(compiled).toEqual(isEmbedded ? plain : { ...plain, stdout: "none\n" });
+      }
+    },
+    120_000,
+  );
+
+  test("no warning where a package passes its folder to code that needs no package.json", async () => {
+    using dir = tempDir("aot-folder-of-package-without-search", {
+      "app/package.json": `{ "name": "server" }`,
+      "app/main.mjs": `import addon from "addon";
+import joins from "joins";
+import reads from "reads";
+import { used } from "unused";
+console.log(typeof addon(), joins(), reads(), used);
+`,
+      "app/node_modules/addon/package.json": `{ "name": "addon", "main": "lib/index.js" }`,
+      "app/node_modules/addon/lib/index.js": `module.exports = () => require("bindings")(__dirname) + require("node-gyp-build")(__dirname);
+`,
+      "app/node_modules/bindings/package.json": `{ "name": "bindings", "main": "index.js" }`,
+      "app/node_modules/bindings/index.js": `const fs = require("node:fs"), path = require("node:path");
+module.exports = start => {
+  for (let folder = start, steps = 0; steps < 8; folder = path.dirname(folder), steps++)
+    if (fs.existsSync(path.join(folder, "package.json"))) return path.join(folder, "addon" + ".node");
+  return "none";
+};
+`,
+      "app/node_modules/node-gyp-build/package.json": `{ "name": "node-gyp-build", "main": "index.js" }`,
+      "app/node_modules/node-gyp-build/index.js": `const fs = require("node:fs"), path = require("node:path");
+module.exports = folder => {
+  let name = "";
+  try { name = JSON.parse(fs.readFileSync(path.join(folder, "package.json"), "utf8")).name; } catch {}
+  return /\\.node$/.test(name) ? name : "none";
+};
+`,
+      "app/node_modules/joins/package.json": `{ "name": "joins", "main": "lib/index.js" }`,
+      "app/node_modules/joins/lib/index.js": `const path = require("node:path");
+module.exports = () => require("takes")(__dirname, path.join(__dirname, "data"));
+`,
+      "app/node_modules/takes/package.json": `{ "name": "takes", "main": "index.js" }`,
+      "app/node_modules/takes/index.js": `const path = require("node:path");
+module.exports = (...folders) => folders.map(it => path.basename(it)).join();
+`,
+      "app/node_modules/reads/package.json": `{ "name": "reads", "main": "lib/index.js" }`,
+      "app/node_modules/reads/lib/index.js": `const fs = require("node:fs"), path = require("node:path");
+exports.version = JSON.parse(fs.readFileSync(path.join(__dirname, "../package.json"), "utf8")).version;
+module.exports = () => require("finder").up(__dirname);
+`,
+      "app/node_modules/unused/package.json": `{ "name": "unused", "main": "lib/index.mjs", "sideEffects": false }`,
+      "app/node_modules/unused/lib/index.mjs": `import { up } from "finder";
+export const used = 1;
+export const unused = () => up(import.meta.dirname);
+`,
+      ...finder,
+    });
+    const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
+    expect(plain).toEqual({ stdout: "string lib,data reads 1\n", stderr: "", exitCode: 0 });
+    expect(compiled).toEqual(plain);
+    expect(warnings(built)).toEqual([]);
   }, 120_000);
 
   test.each([

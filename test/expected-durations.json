@@ -53124,6 +53124,10 @@
     "default": 600,
     "asan": 3000
   },
+  "cli/check/overloads-in-loops.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/parameters-in-cycles-of-compared-signatures.test.ts": {
     "default": 1500,
     "asan": 6000

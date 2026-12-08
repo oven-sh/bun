@@ -823,9 +823,11 @@ impl Checker<'_, '_> {
             _ => None,
         };
         if let Some(&last) = s.candidates_for_argument_error.last() {
-            let from = self.reported.len();
-            self.is_signature_applicable(s, last, Relation::Assignable, CheckMode::empty(), true);
-            let reported = self.take_reported_from(from);
+            let mut from = usize::MAX;
+            let (relation, check_mode) = (Relation::Assignable, CheckMode::empty());
+            self.is_signature_applicable(s, last, relation, check_mode, Some(&mut from));
+            // `addDiagnostic` already has the errors in the arguments.
+            let reported = self.take_reported_from(from.min(self.reported.len()));
             let is_overloaded = s.candidates_for_argument_error.len() > 1;
             let related = if reported.is_empty() {
                 Vec::new()
@@ -952,13 +954,15 @@ impl Checker<'_, '_> {
     }
 
     /// `isSignatureApplicable`. If something couldn't be determined the result is true, except in the subtype pass.
+    /// `report` is `diagnosticOutput`: it's set to the index in `self.reported` of the first error about `sig`, which
+    /// follows the errors in the arguments.
     pub(super) fn is_signature_applicable(
         &mut self,
         s: &CallState<'_>,
         sig: SigId,
         relation: Relation,
         check_mode: CheckMode,
-        report: bool,
+        report: Option<&mut usize>,
     ) -> bool {
         if let CallLike::Jsx(_) = s.node {
             return self.check_applicable_signature_for_jsx_call_like_element(
@@ -976,7 +980,7 @@ impl Checker<'_, '_> {
         // A decorator's arguments are synthetic (`createSyntheticExpression`), so an error about one is reported at the
         // decorator expression.
         let decorator = match node {
-            CallLike::Decorator(_) if report => Some(self.decorator_position(file, e)),
+            CallLike::Decorator(_) if report.is_some() => Some(self.decorator_position(file, e)),
             _ => None,
         };
         if let Some(expected) = self.sig_this_type(sig)
@@ -985,7 +989,8 @@ impl Checker<'_, '_> {
         {
             let actual = self.this_argument_type(file, this_arg);
             if !self.related(actual, expected, relation) {
-                if report {
+                if let Some(from) = report {
+                    *from = self.reported.len();
                     let at = match (this_arg, decorator) {
                         (None, Some(decorator_span)) => {
                             (file, decorator_span.at_sign, decorator_span.end)
@@ -1039,7 +1044,7 @@ impl Checker<'_, '_> {
                 continue;
             }
             self.note_parameter_types_resolved(sig, &params, i + 1);
-            if report {
+            if let Some(from) = report {
                 let check_node = self.effective_check_node(file, node);
                 let error_node = match decorator {
                     Some(decorator_span) => (file, decorator_span.start, decorator_span.end),
@@ -1072,6 +1077,7 @@ impl Checker<'_, '_> {
                         Some(&mut diagnostics),
                     );
                 }
+                *from = self.reported.len();
                 self.reported.extend(diagnostics);
                 let error_span = self.span_of_parenthesized_expr(file, node);
                 self.maybe_add_missing_await_info(error_span, actual, expected, reported);
@@ -1082,7 +1088,7 @@ impl Checker<'_, '_> {
         if let Some(rest) = rest {
             let actual = self.spread_argument_type(file, args, count, rest, None, check_mode);
             if !self.related(actual, rest, relation) {
-                if report {
+                if let Some(from) = report {
                     let (at, end) = match decorator {
                         Some(decorator_span) if count == args.len() => {
                             (decorator_span.at_sign, decorator_span.end)
@@ -1106,6 +1112,7 @@ impl Checker<'_, '_> {
                         },
                     };
                     let reported = self.reported.len();
+                    *from = reported;
                     self.check_assignable_with_end(file, actual, rest, at, end, ExprId::NONE, 2345);
                     self.maybe_add_missing_await_info((file, at, end), actual, rest, reported);
                 }

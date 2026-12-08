@@ -1444,12 +1444,13 @@ extern "C" JSC::EncodedJSValue Bun__noSideEffectsToString(JSC::VM& vm, JSC::JSGl
     return JSC::JSValue::encode(vm.smallStrings.objectObjectString());
 }
 
-extern "C" void Bun__promises__emitUnhandledRejectionWarning(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue reason, JSC::EncodedJSValue promise)
+extern "C" void Bun__promises__emitUnhandledRejectionWarning(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue reason, JSC::EncodedJSValue promise, JSC::EncodedJSValue asyncContext)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     if (vm.hasPendingTerminationException()) [[unlikely]]
         return;
+    Bun::ErrorHandlerContextScope inRealmsContext(defaultGlobalObject(globalObject), nullptr, JSValue::decode(asyncContext));
     auto warning = JSC::createError(globalObject, "Unhandled promise rejection. This error originated either by "
                                                   "throwing inside of an async function without a catch block, "
                                                   "or by rejecting a promise which was not handled with .catch(). "

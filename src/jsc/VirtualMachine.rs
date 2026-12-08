@@ -3653,6 +3653,7 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         reason: JSValue,
         promise: JSValue,
+        async_context: JSValue,
     );
     safe fn Bun__noSideEffectsToString(
         vm: &VM,
@@ -3976,7 +3977,12 @@ impl VirtualMachine {
         };
         let emit_warning = |this: &Self| {
             let r = jsc::from_js_host_call_generic(global_object, || {
-                Bun__promises__emitUnhandledRejectionWarning(global_object, reason, promise)
+                Bun__promises__emitUnhandledRejectionWarning(
+                    global_object,
+                    reason,
+                    promise,
+                    rejected_in,
+                )
             });
             if let Err(e) = r {
                 let exc = global_object.take_exception(e);

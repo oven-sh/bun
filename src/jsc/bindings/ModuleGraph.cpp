@@ -479,8 +479,15 @@ ErrorHandlerContextScope::ErrorHandlerContextScope(Zig::GlobalObject* globalObje
     , m_previous(globalObject->m_asyncContextData.get()->getInternalField(0))
     , m_previousEntered(Bun__VirtualMachine__replaceEnteredContext(globalObject->bunVM(), (owner ? owner->context() : *globalObject->scriptExecutionContext()).identifier()))
 {
-    if (asyncContext)
-        globalObject->m_asyncContextData.get()->putInternalField(globalObject->vm(), 0, asyncContext);
+    if (!asyncContext)
+        asyncContext = m_previous;
+    // What the handler starts must not keep the graph that failed.
+    if (globalObject->hasModuleGraphs() && asyncContext.isObject() && moduleGraphOfFrame(globalObject, asyncContext) != owner) {
+        JSObject* frame = createModuleGraphFrame(globalObject, owner, asyncContext);
+        frame->putDirectOffset(globalObject->vm(), FramePrev, asyncContextWithoutModuleGraphs(globalObject, asyncContext));
+        asyncContext = frame;
+    }
+    globalObject->m_asyncContextData.get()->putInternalField(globalObject->vm(), 0, asyncContext);
     makeContextCurrent(globalObject, owner);
 }
 

@@ -112,6 +112,10 @@ const dir = String(
 );
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const file = (name: string) => join(dir, name);
+const boom = () => {
+  throw new Error("thrown");
+};
+const startInterval = () => setInterval(boom, 1_000_000);
 
 const count = (type: string) => heapStats().objectTypeCounts[type] ?? 0;
 /** Collects until the count of each type is at most its limit (bounded); returns the counts. When
@@ -543,6 +547,17 @@ describe("ModuleGraph GC: what the graph's context owns", () => {
       expect(await lifetimes.stillAlive("graph")).toEqual([]);
     });
   }
+
+  test.each([
+    ["a microtask", () => queueMicrotask(boom)],
+    ["a timer", () => void setTimeout(boom, 0)],
+  ])("what onError starts when %s throws does not keep the graph", async (_, fail) => {
+    const lifetimes = new Lifetimes();
+    const started = Promise.withResolvers<Timer>();
+    lifetimes.track("graph", new ModuleGraph({ onError: () => started.resolve(startInterval()) })).run(fail);
+    using timer = await started.promise;
+    expect(await lifetimes.stillAlive("graph")).toEqual([]);
+  });
 
   test("run(): what the host opens inside the graph's context keeps the graph alive until it is closed", async () => {
     const lifetimes = new Lifetimes();

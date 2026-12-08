@@ -53299,6 +53299,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/variances-measured-by-several-threads.test.ts": {
+    "default": 2500,
+    "asan": 9000
+  },
   "cli/check/values-made-in-one-loop.test.ts": {
     "default": 650,
     "asan": 890,

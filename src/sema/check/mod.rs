@@ -300,6 +300,8 @@ pub struct Program<'s> {
     /// symbol. Written at a commit and by `share_variances`, read on a cache miss in `variances_worker`. Any thread
     /// can add to this map, so it's on the regular heap. See `release`.
     serial_variances: Guarded<FxHashMap<Sym, &'s [u8]>>,
+    /// The symbols whose variances were measured in a cycle of several symbols.
+    variances_of_cycles: Guarded<crate::util::FxHashSet<Sym>>,
     /// See `Checker::measures_again`.
     variances_of_discarded_visits: Guarded<FxHashMap<Sym, FileId>>,
     /// See `commit`.
@@ -757,6 +759,7 @@ impl<'s> Program<'s> {
         let mut program = Program {
             session,
             serial_variances: Guarded::default(),
+            variances_of_cycles: Guarded::default(),
             variances_of_discarded_visits: Guarded::default(),
             commits: commit::Commits::new_in(session.arena())
                 .for_files(files.ranks(), session.arena()),
@@ -881,6 +884,7 @@ impl<'s> Program<'s> {
         self.types.release();
         self.commits.release();
         *self.serial_variances.get_mut() = FxHashMap::default();
+        *self.variances_of_cycles.get_mut() = Default::default();
         *self.variances_of_discarded_visits.get_mut() = FxHashMap::default();
         *self.properties_referenced_before.get_mut() = Default::default();
         *self.imports_referenced_before.get_mut() = Default::default();

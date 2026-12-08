@@ -3164,6 +3164,9 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(variances) = serial
             && !measures_again
         {
+            if self.in_variance_computation && self.task.commits() {
+                self.discard_task_if_measured_in_cycle(sym);
+            }
             return self.take_shared_variances(sym, variances);
         }
         let (cuts, outermost) = (self.cuts(), self.serial_of_outermost());
@@ -3310,6 +3313,17 @@ impl<'p, 's> Checker<'p, 's> {
         variances
     }
 
+    /// Call when a measurement takes the variances of `sym` from another task. If that measured them in a cycle, it has
+    /// compared marker types with variances that weren't final. A measurement that finds those comparisons can get another
+    /// result.
+    #[cold]
+    #[inline(never)]
+    fn discard_task_if_measured_in_cycle(&self, sym: Sym) {
+        if self.p.variances_of_cycles.lock().contains(&sym) {
+            self.task.discard_unless_first(|| false);
+        }
+    }
+
     /// Stores `variances`, which this task didn't measure, as the variances of `sym`.
     /// They're stored like one of this task's own results, so from now on `are_marker_arguments`
     /// recognizes the marker types of `sym`, as after a measurement.
@@ -3322,14 +3336,13 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// Returns the counters that a measurement must leave unchanged to be shared immediately: the
-    /// diagnostics reported, the diagnostics settled, the uses of order-dependent variances, the reads of variances
-    /// that were being measured, and `measurements_crossed`.
-    fn sharing_blockers(&self) -> (usize, usize, u64, u64, u64) {
+    /// diagnostics reported, the diagnostics settled, the uses of order-dependent variances, and
+    /// `measurements_crossed`.
+    fn sharing_blockers(&self) -> (usize, usize, u64, u64) {
         (
             self.reported.len(),
             self.task.diagnostics.len(),
             self.order_dependent_uses,
-            self.in_progress_variance_reads,
             self.measurements_crossed,
         )
     }
@@ -3349,7 +3362,7 @@ impl<'p, 's> Checker<'p, 's> {
     ///   in the cycle with them and closes no cycle, so they wait for the commit that has the query's result.
     ///   `share_variances_awaiting_commit` is the exception: if a limit discards the visit of the first file in program
     ///   order that isn't checked yet, its commit won't come, and it shares the measurements that it has finished.
-    /// - No variances were read while they were being measured, or no symbol's measurement depended on that of another that
+    /// - No symbol's measurement depended on that of another that
     ///   was in progress (`measurements_crossed`). The results of a cycle of several symbols can depend on where it was
     ///   entered, and then the first task in program order decides them (`Program::is_invalid`). That task can share them,
     ///   and any task can if they're the same from everywhere (`are_variances_order_independent`).
@@ -3376,11 +3389,11 @@ impl<'p, 's> Checker<'p, 's> {
     fn share_measured_variances(
         &mut self,
         (sym, has_claim): (Sym, bool),
-        before: (usize, usize, u64, u64, u64),
+        before: (usize, usize, u64, u64),
         is_open: bool,
     ) {
         let now = self.sharing_blockers();
-        let has_crossed = now.3 != before.3 && now.4 != before.4;
+        let has_crossed = now.3 != before.3;
         let decides = self.task.decides_variances();
         let has_notes = !self.task.order_dependent_variances.is_empty();
         let depends_on_entry = !decides
@@ -3408,6 +3421,10 @@ impl<'p, 's> Checker<'p, 's> {
             self.note_variances_awaiting_commit();
         }
         let measured = &self.variances_measured[..];
+        if has_crossed {
+            let in_cycles = measured[self.measured_before_crossing..].iter();
+            (self.p.variances_of_cycles.lock()).extend(in_cycles.map(|it| it.0));
+        }
         let may_share = reason.is_none();
         // What was measured inside can be complete even if the outermost result isn't.
         let reason = reason.or_else(|| is_open.then_some(NotShared::Open));
@@ -3437,6 +3454,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// Each measurement is made in a task of its own, which finds what is published and nothing else of this one. It's
     /// dropped with everything it stored and reported.
     ///
+    /// A measurement that begins at another of them can reach more symbols, whose variances depend on it in turn. If this task
+    /// shared its own, the first task in program order wouldn't get there. So those are measured first as well.
+    ///
     /// What ended before a measurement in progress was crossed depends on none, so measuring it first changes nothing. What
     /// ended later may have used the results of a cycle. So that's as many symbols as were measured, from each of the latter. For
     /// a large cycle a thrown-away visit is cheaper.
@@ -3446,9 +3466,11 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         }
         let mut spare = self.spare_of_probes.take();
-        let measured = &self.variances_measured;
-        let mut entries = measured[self.measured_before_crossing..].iter();
-        let is_independent = entries.all(|&(first, _)| {
+        let mut measured = self.variances_measured.clone();
+        let mut entry = self.measured_before_crossing;
+        let mut is_independent = true;
+        while is_independent && let Some(&(first, _)) = measured.get(entry) {
+            entry += 1;
             let mut checker = Box::new(self.p.checker_reusing(spare.take()));
             checker.set_requested(self.expected);
             checker.copy_left_out_from(self);
@@ -3463,17 +3485,23 @@ impl<'p, 's> Checker<'p, 's> {
             // Inside another measurement a task neither claims nor shares.
             checker.in_variance_computation = true;
             checker.variances_of(first);
-            for &(sym, _) in measured {
+            let reached = checker.measured_before_crossing..checker.variances_measured.len();
+            for &(sym, _) in &measured {
                 checker.variances_of(sym);
             }
-            let has_same_variances = !checker.task.was_discarded()
-                && checker.task.order_dependent_variances.is_empty()
-                && (checker.variances_measured.iter()).all(|&(sym, variances)| {
-                    (measured.iter().find(|it| it.0 == sym)).is_none_or(|it| it.1 == variances)
-                });
+            let known = measured.len();
+            for (i, &(sym, variances)) in checker.variances_measured.iter().enumerate() {
+                match measured[..known].iter().find(|it| it.0 == sym) {
+                    Some(it) => is_independent &= it.1 == variances,
+                    None if reached.contains(&i) => measured.push((sym, variances)),
+                    None => {}
+                }
+            }
+            is_independent &= measured.len() <= LARGEST_CYCLE
+                && !checker.task.was_discarded()
+                && checker.task.order_dependent_variances.is_empty();
             spare = Some(checker.end_probe());
-            has_same_variances
-        });
+        }
         self.spare_of_probes = spare;
         is_independent
     }
@@ -5120,6 +5148,12 @@ impl<'p, 's> Checker<'p, 's> {
             self.relations_of_this_task.entry(key).or_insert(entry);
             return;
         }
+        // A task that finds a comparison of marker types doesn't measure the variances that it's part of. So they're
+        // published together, by the commit.
+        let stored = match self.in_variance_computation {
+            true => stored.held_back(),
+            false => stored,
+        };
         self.p.relations.insert(&self.task, key, entry, stored);
     }
 

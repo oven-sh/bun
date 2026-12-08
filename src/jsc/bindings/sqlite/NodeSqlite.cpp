@@ -74,6 +74,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #include <JavaScriptCore/JSDestructibleObjectHeapCellType.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSIteratorPrototype.h>
+#include <wtf/BitVector.h>
 #include <wtf/Lock.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/StdLibExtras.h>
@@ -2272,11 +2273,12 @@ bool JSStatementSync::bindValue(JSGlobalObject* globalObject, ThrowScope& scope,
 bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope, CallFrame* callFrame)
 {
     auto& vm = getVM(globalObject);
-    sqlite3_clear_bindings(m_stmt.get());
 
     size_t anonStart = 0;
     size_t argc = callFrame->argumentCount();
     int paramCount = sqlite3_bind_parameter_count(m_stmt.get());
+    // Bit i: the object of named parameters gave parameter i a value. Inline up to 62 parameters.
+    WTF::BitVector boundByName;
 
     // Named parameters: Node treats any non-ArrayBufferView object in the
     // first slot as a named-params bag (V8's IsObject() && !IsArrayBufferView()).
@@ -2312,6 +2314,7 @@ bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope
             PropertyNameArrayBuilder keys(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
             named->methodTable()->getOwnPropertyNames(named, globalObject, keys, DontEnumPropertiesMode::Exclude);
             RETURN_IF_EXCEPTION(scope, false);
+            boundByName.ensureSize(static_cast<size_t>(paramCount) + 1);
             for (auto& key : keys) {
                 WTF::String keyStr = key.string();
                 auto keyUtf8 = tryUTF8(globalObject, scope, keyStr);
@@ -2341,6 +2344,7 @@ bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope
                     return false;
                 }
                 if (!bindValue(globalObject, scope, index, v)) return false;
+                boundByName.quickSet(static_cast<size_t>(index));
             }
             anonStart = 1;
         }
@@ -2352,14 +2356,32 @@ bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope
     // "?2", …) but Node treats those as positional — only `$foo` /
     // `:foo` / `@foo` are skipped here.
     int anonIdx = 1;
+    bool skippedNamed = false;
     for (size_t i = anonStart; i < argc; ++i) {
         while (true) {
             const char* name = sqlite3_bind_parameter_name(m_stmt.get(), anonIdx);
             if (name == nullptr || name[0] == '?') break;
+            skippedNamed = true;
             ++anonIdx;
         }
         if (!bindValue(globalObject, scope, anonIdx, callFrame->argument(i))) return false;
         ++anonIdx;
+    }
+
+    // A parameter this call gave no value is NULL. Not with sqlite3_clear_bindings() before the binds: it expires a
+    // statement whose plan read a bound value, and every call then compiles the SQL again. As Statement::BindParams in
+    // https://github.com/nodejs/node/blob/eb663fe6f4/src/node_sqlite.cc, without its record for a call that has no
+    // object: the positional values went, in order, to the anonymous parameters below `anonIdx`.
+    for (int i = (anonStart || skippedNamed) ? 1 : anonIdx; i <= paramCount; ++i) {
+        if (anonStart && boundByName.quickGet(static_cast<size_t>(i))) continue;
+        if (i < anonIdx) {
+            const char* name = sqlite3_bind_parameter_name(m_stmt.get(), i);
+            if (name == nullptr || name[0] == '?') continue;
+        }
+        if (sqlite3_bind_null(m_stmt.get(), i) != SQLITE_OK) [[unlikely]] {
+            throwSqliteError(globalObject, scope, connection());
+            return false;
+        }
     }
 
     return true;
@@ -3363,9 +3385,9 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
     sqlite3_stmt* stmt = stmtObj->statement();
     stmtObj->reset();
     RETURN_IF_EXCEPTION(scope, nullptr);
-    sqlite3_clear_bindings(stmt);
     int paramCount = sqlite3_bind_parameter_count(stmt);
-    for (int i = 0; i < static_cast<int>(nParams) && i < paramCount; ++i) {
+    int i = 0;
+    for (; i < static_cast<int>(nParams) && i < paramCount; ++i) {
         JSValue v = callFrame->argument(static_cast<size_t>(i) + 1);
         // Reuse StatementSync's canonical JS→SQLite bridge so BigInt
         // overflow, int32 fast path, and undefined rejection stay in
@@ -3374,6 +3396,9 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
         if (!stmtObj->bindValue(globalObject, scope, i + 1, v))
             return nullptr;
     }
+    // With a `?` in the text of the template there are more parameters than values. The rest is NULL.
+    for (; i < paramCount; ++i)
+        sqlite3_bind_null(stmt, i + 1);
     return stmtObj;
 }
 

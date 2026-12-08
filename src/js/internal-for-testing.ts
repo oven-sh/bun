@@ -94,6 +94,15 @@ export const setSQLiteColumnNameTransform = (
   transform: ((name: string) => string) | null | undefined,
 ) => statement.native.$setColumnNameTransform(transform);
 
+const sqliteReprepareCount: (native: unknown) => number = $newCppFunction(
+  "JSSQLStatement.cpp",
+  "jsSQLStatementReprepareCountForTesting",
+  1,
+);
+/** How often SQLite compiled the SQL of the statement again, since its last run that returned a row. */
+export const sqliteStatementReprepareCount = (statement: InstanceType<$BunModules["bun:sqlite"]["Statement"]>) =>
+  sqliteReprepareCount(statement.native);
+
 export const patchInternals = {
   parse: $bindgen("patch_testing.bind.ts", "parse"),
   apply: $bindgen("patch_testing.bind.ts", "apply"),

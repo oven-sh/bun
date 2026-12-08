@@ -16,6 +16,10 @@
 #include <span>
 #include <wtf/SetForScope.h>
 
+// It expires a statement whose plan read a bound value, and the next sqlite3_step() compiles the SQL again. Bind NULL
+// to the parameters that get no value.
+#pragma GCC poison sqlite3_clear_bindings
+
 // JSSQLStatement.cpp: the one-time sqlite3_config() calls of the process.
 extern "C" void Bun__initializeSQLite();
 

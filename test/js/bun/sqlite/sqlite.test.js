@@ -4494,6 +4494,127 @@ describe("binding values", () => {
       { a: null },
     ]);
   });
+
+  // sqlite3_clear_bindings() before the binds expired every statement whose plan had read a bound value. Since
+  // SQLite 3.54 the plan of `g = ?` under an ORDER BY does that, and each call compiled the SQL again (#50273).
+  describe("a call with values does not make SQLite compile the statement again", () => {
+    const compiledAgain = internalForTesting.sqliteStatementReprepareCount;
+    const ORDERED = "SELECT id FROM t WHERE g = ? ORDER BY pos";
+
+    function open(options) {
+      const db = new Database(":memory:", options);
+      db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, g, pos INTEGER NOT NULL, x)");
+      db.run("CREATE UNIQUE INDEX t_g_pos ON t (g, pos)");
+      return db;
+    }
+
+    // run(), because a run that returns a row sets the count back to 0.
+    function compiledAgainIn100Calls(db, statement, args) {
+      statement.run(...args(0));
+      const before = compiledAgain(statement);
+      for (let i = 1; i <= 100; i++) statement.run(...args(i));
+      return compiledAgain(statement) - before;
+    }
+
+    it.each([
+      ["numbers", ORDERED, i => [i + 2]],
+      ["the number 0", ORDERED, () => [0]],
+      ["the number 1", ORDERED, () => [1]],
+      ["true", ORDERED, () => [true]],
+      ["0 and 1 in turns", ORDERED, i => [i & 1]],
+      ["bigints", ORDERED, i => [BigInt(i + 2)]],
+      ["strings", ORDERED, i => ["g" + i]],
+      ["a list", ORDERED, i => [[i + 2]]],
+      ["ORDER BY the rowid", "SELECT id FROM t WHERE g = ? ORDER BY id", i => [i + 2]],
+      ["GROUP BY", "SELECT count(*) FROM t WHERE g = ? GROUP BY pos", i => [i + 2]],
+      ["a named parameter", "SELECT id FROM t WHERE g = $g ORDER BY pos", i => [{ $g: i + 2 }]],
+      ["a named parameter without its prefix", "SELECT id FROM t WHERE g = $g ORDER BY pos", i => [{ g: i + 2 }]],
+      ["a named parameter and one that gets no value", "SELECT id FROM t WHERE g = $g AND x IS $x ORDER BY pos", i => [{ $g: i + 2 }]], // prettier-ignore
+    ])("%s", (_, sql, args) => {
+      using db = open();
+      expect({
+        "db.query()": compiledAgainIn100Calls(db, db.query(sql), args),
+        "db.prepare()": compiledAgainIn100Calls(db, db.prepare(sql), args),
+      }).toEqual({ "db.query()": 0, "db.prepare()": 0 });
+    });
+
+    it("strict and safeIntegers", () => {
+      using db = open({ strict: true, safeIntegers: true });
+      const statement = db.query("SELECT id FROM t WHERE g = $g ORDER BY pos");
+      expect(compiledAgainIn100Calls(db, statement, i => [{ g: BigInt(i + 2) }])).toBe(0);
+    });
+
+    it("the rows are those of the values of each call", () => {
+      using db = open();
+      db.run("INSERT INTO t (g, pos) VALUES (0, 0), (1, 0), (1, 1), (5, 0), ('five', 0)");
+      const statement = db.query(ORDERED);
+      expect([5, 1, 0, true, false, "five", 5n, 6, 1].map(g => statement.values(g).flat())).toEqual([
+        [4],
+        [2, 3],
+        [1],
+        [2, 3],
+        [1],
+        [5],
+        [4],
+        [],
+        [2, 3],
+      ]);
+    });
+  });
+
+  // What sqlite3_clear_bindings() before the binds did for a later call without values.
+  describe("a parameter that a call gives no value is NULL, also after a call that gave it one", () => {
+    it("a named parameter that the object does not have", () => {
+      using db = new Database(":memory:");
+      const query = db.query("SELECT $a AS a, $b AS b, $c AS c");
+      expect([query.get({ $a: 1, $b: "two", $c: 3 }), query.get({ $b: 4 }), query.get(), query.get({})]).toEqual([
+        { a: 1, b: "two", c: 3 },
+        { a: null, b: 4, c: null },
+        { a: null, b: 4, c: null },
+        { a: null, b: null, c: null },
+      ]);
+    });
+
+    it("a list with the wrong number of values", () => {
+      using db = new Database(":memory:");
+      const query = db.query("SELECT ? AS a, ? AS b");
+      expect(query.get(1, "two")).toEqual({ a: 1, b: "two" });
+      expect(() => query.get(3)).toThrow("SQLite query expected 2 values, received 1");
+      expect(query.get()).toEqual({ a: null, b: null });
+    });
+
+    const getterAt1 = () => Object.defineProperty([3, 4, 5], 1, { get() { throw new Error("from the getter"); } }); // prettier-ignore
+    it.each([
+      ["a value that cannot be bound", {}, q => q.get(3, Symbol(), 5), "Binding expected", { a: 3, b: null, c: null }],
+      ["a getter that throws", {}, q => q.get(getterAt1()), "from the getter", { a: 3, b: null, c: null }],
+      ["a BigInt out of range", { safeIntegers: true }, q => q.get(3n, 4n, 2n ** 64n), "is out of range", { a: null, b: null, c: null }], // prettier-ignore
+      ["a named parameter that strict mode misses", { strict: true }, q => q.get({ a: 3, c: 5 }), 'Missing parameter "b"', { a: 3, b: null, c: null }], // prettier-ignore
+    ])("the values after %s", (_, options, bind, message, left) => {
+      using db = new Database(":memory:", options);
+      const query = db.query("SELECT $a AS a, $b AS b, $c AS c");
+      expect(query.get({ $a: "one", $b: "two", $c: "three", a: "one", b: "two", c: "three" })).toEqual({ a: "one", b: "two", c: "three" }); // prettier-ignore
+      expect(() => bind(query)).toThrow(message);
+      expect(query.get()).toEqual(left);
+    });
+  });
+
+  // SQLite before 3.55.0 gave the compiled-again statement the old one's record of which parameters its plan had read.
+  // macOS loads the system's SQLite.
+  it.skipIf(isMacOS)("a cached statement sees a partial index that is created on the value of its parameter", () => {
+    using db = new Database(":memory:");
+    db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, pos INTEGER NOT NULL)");
+    db.run("INSERT INTO t (id, g, pos) VALUES (1, 5, 10), (2, 5, 11), (3, 6, 12), (4, 6, 13)");
+    const statement = db.query("SELECT id FROM t WHERE g = ? ORDER BY pos");
+    const ids = g => statement.values(g).flat();
+    expect(ids(5)).toEqual([1, 2]);
+    db.run("CREATE INDEX t_pos_of_5 ON t (pos) WHERE g = 5");
+    expect([ids(5), ids(6), ids(5), ids(6)]).toEqual([
+      [1, 2],
+      [3, 4],
+      [1, 2],
+      [3, 4],
+    ]);
+  });
 });
 
 describe("named parameters", () => {

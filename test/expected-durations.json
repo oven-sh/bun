@@ -53120,6 +53120,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/object-literals-as-defaults-in-patterns.test.ts": {
+    "default": 600,
+    "asan": 3000
+  },
   "cli/check/parameters-in-cycles-of-compared-signatures.test.ts": {
     "default": 1500,
     "asan": 6000

@@ -4678,9 +4678,12 @@ CPP_DECL JSC::EncodedJSValue JSC__JSValue__createEmptyArray(JSC::JSGlobalObject*
 }
 CPP_DECL void JSC__JSValue__putIndex(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, uint32_t arg2, JSC::EncodedJSValue JSValue3)
 {
-    JSC::JSValue value = JSC::JSValue::decode(JSValue0);
-    JSC::JSValue value2 = JSC::JSValue::decode(JSValue3);
-    asObject(value)->putDirectIndex(arg1, arg2, value2);
+    JSC::JSObject* object = asObject(JSC::JSValue::decode(JSValue0));
+    JSC::JSValue value = JSC::JSValue::decode(JSValue3);
+    if (object->indexingMode() == JSC::ArrayWithContiguous && arg2 < object->butterfly()->publicLength())
+        object->butterfly()->contiguous().at(object, arg2).set(JSC::getVM(arg1), object, value);
+    else
+        object->putDirectIndex(arg1, arg2, value);
 }
 
 CPP_DECL void JSC__JSValue__push(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue3)

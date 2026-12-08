@@ -10612,8 +10612,9 @@ describe("flush: true", () => {
   });
 });
 
-it.skipIf(isWindows)("readdirSync sorts names by their bytes, wherever they first differ", () => {
-  const names = Array.from({ length: 14 }, (_, length) => Buffer.alloc(length, "m").toString()).flatMap(prefix =>
+// More than 255 names leave the sort one byte less of each at a time.
+it.skipIf(isWindows).each([14, 40])("readdirSync sorts names by their bytes, with prefixes of %d lengths", count => {
+  const names = Array.from({ length: count }, (_, length) => Buffer.alloc(length, "m").toString()).flatMap(prefix =>
     ["m", "0", "z", "0a", "\u4e2d", "\u{1f600}", "\uff5e"].map(end => prefix + end),
   );
   using dir = tempDir("readdir-order", Object.fromEntries(names.map(name => [name, ""])));

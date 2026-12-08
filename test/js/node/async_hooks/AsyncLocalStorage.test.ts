@@ -1626,10 +1626,90 @@ test("exit() and nested run() release the shadowed outer store", async () => {
   for (const t of timers) clearTimeout(t);
 });
 
+test.concurrent.each(["throw", "strict"])(
+  "--unhandled-rejections=%s: an uncaughtException handler reads the store of the rejection",
+  async mode => {
+    const script = `
+      const als = new (require("node:async_hooks").AsyncLocalStorage)();
+      process.on("uncaughtException", () => console.log(als.getStore()));
+      als.run("a", () => Promise.reject(new Error()));
+      Promise.reject(new Error());
+      als.run("b", () => Promise.reject(new Error()));`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--no-warnings", "--unhandled-rejections=" + mode, "-e", script],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([
+      "a\nundefined\nb\n",
+      "",
+      0,
+    ]);
+  },
+);
+
+test.concurrent("--unhandled-rejections=warn: a warning handler reads the store of the rejection", async () => {
+  const script = `
+    const als = new (require("node:async_hooks").AsyncLocalStorage)();
+    process.on("warning", () => console.log(als.getStore()));
+    als.run("a", () => Promise.reject(new Error()));`;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--unhandled-rejections=warn", "-e", script],
+    env: bunEnv,
+    stderr: "ignore",
+  });
+  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["a\na\n", 0]);
+});
+
+test.concurrent(
+  "an uncaughtException handler reads the store a microtask was queued in, not one it entered",
+  async () => {
+    const script = `
+    const als = new (require("node:async_hooks").AsyncLocalStorage)();
+    process.on("uncaughtException", () => console.log(als.getStore()));
+    als.run("queued", () => queueMicrotask(() => { als.enterWith("entered"); throw new Error(); }));
+    queueMicrotask(() => console.log(als.getStore()));
+    process.on("beforeExit", () => console.log(als.getStore()));`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([
+      "queued\nundefined\nundefined\n",
+      "",
+      0,
+    ]);
+  },
+);
+
+test.concurrent("an unhandledRejection handler reads the store of what passed the rejection on", async () => {
+  const script = `
+    const als = new (require("node:async_hooks").AsyncLocalStorage)();
+    const names = new Map();
+    process.on("unhandledRejection", (_, promise) => names.get(promise) === als.getStore() && names.delete(promise));
+    process.on("exit", () => console.log(JSON.stringify([...names.values()])));
+    const forms = {
+      then: p => p.then(() => {}),
+      resolve: p => new Promise(resolve => resolve(p)),
+      return: async p => p,
+      finally: p => Promise.resolve().finally(() => p),
+      all: p => Promise.all([p]),
+      race: p => Promise.race([p]),
+      any: p => Promise.any([p]),
+      compileStreaming: p => WebAssembly.compileStreaming(p),
+      instantiateStreaming: p => WebAssembly.instantiateStreaming(p),
+    };
+    const pending = Promise.withResolvers();
+    const sources = { pending: pending.promise, rejected: als.run("other", () => Promise.reject(new Error())) };
+    const add = (name, make) => names.set(als.run(name, make), name);
+    for (const form in forms) for (const source in sources) add(form + " " + source, () => forms[form](sources[source]));
+    add("fs.promises", () => require("node:fs").promises.stat(__filename + "/missing"));
+    setImmediate(() => als.run("other", pending.reject, new Error()));`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["[]\n", "", 0]);
+});
+
 // node runs 'uncaughtException' handlers inside the async context the failing callback was STARTED in:
 // not whatever was current where the exception is finally reported, and not a context the callback
 // entered itself before it threw.
-test("an uncaughtException handler reads the store the callback that threw was started in", async () => {
+test("an uncaughtException or unhandledRejection handler reads the store the callback that threw was started in", async () => {
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
@@ -1643,16 +1723,25 @@ test("an uncaughtException handler reads the store the callback that threw was s
         // How each callback is scheduled; every one is scheduled inside als.run("outer").
         const sources = {
           "process.nextTick": boom => process.nextTick(boom),
+          queueMicrotask: boom => queueMicrotask(boom),
           setTimeout: boom => setTimeout(boom, 1),
           setImmediate: boom => setImmediate(boom),
           "fs.readFile callback": boom => fs.readFile(__filename, boom),
           "an EventEmitter listener, emitted from a timer": boom => { const e = new EventEmitter(); e.on("x", boom); setTimeout(() => e.emit("x"), 1); },
+          "crypto.randomBytes callback": boom => require("node:crypto").randomBytes(1, boom),
+          "zlib 'data' listener": boom => require("node:zlib").createGzip().once("data", boom).write("a"),
+          "http 'request' listener": boom => {
+            const server = require("node:http").createServer(boom);
+            server.listen(0, "127.0.0.1", () => fetch("http://127.0.0.1:" + server.address().port).catch(() => {}));
+          },
+          "then() callback": boom => { Promise.resolve().then(boom); },
+          "after await": async boom => { await null; boom(); },
         };
         const names = [];
         for (const name of Object.keys(sources)) names.push(name + ": throws", name + ": throws inside its own run()");
         // A timer made with no store at all, whose callback enters one and throws there.
         names.push("setTimeout with no store: throws inside its own run()");
-        process.on("uncaughtException", error => {
+        for (const event of ["uncaughtException", "unhandledRejection"]) process.on(event, error => {
           seen[error.message] = String(als.getStore());
           if (Object.keys(seen).length === names.length) {
             console.log(JSON.stringify(seen));
@@ -1674,10 +1763,16 @@ test("an uncaughtException handler reads the store the callback that threw was s
   const expected: Record<string, string> = {};
   for (const name of [
     "process.nextTick",
+    "queueMicrotask",
     "setTimeout",
     "setImmediate",
     "fs.readFile callback",
     "an EventEmitter listener, emitted from a timer",
+    "crypto.randomBytes callback",
+    "zlib 'data' listener",
+    "http 'request' listener",
+    "then() callback",
+    "after await",
   ]) {
     expected[name + ": throws"] = "outer";
     expected[name + ": throws inside its own run()"] = "outer";

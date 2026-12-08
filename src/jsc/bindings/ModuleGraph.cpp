@@ -8,6 +8,7 @@
 #include "isBuiltinModule.h"
 #include "JSCommonJSModule.h"
 #include "JSDOMExceptionHandling.h"
+#include "AsyncContextFrame.h"
 #include "NodeAsyncHooks.h"
 #include "NodeValidator.h"
 #include "PathInlines.h"
@@ -255,7 +256,7 @@ extern "C" bool Bun__ModuleGraph__handleUncaughtException(JSGlobalObject* lexica
     JSValue asyncContext;
     if (auto* exception = error.isCell() ? dynamicDowncast<JSC::Exception>(error.asCell()) : nullptr) {
         error = exception->value();
-        asyncContext = exception->asyncContext();
+        asyncContext = AsyncContextFrame::contextOfFirstThrow(exception);
     }
     if (!asyncContext)
         asyncContext = globalObject->m_asyncContextData.get()->getInternalField(0);
@@ -473,11 +474,20 @@ static JSValue makeContextCurrent(Zig::GlobalObject* globalObject, JSModuleGraph
 // returns the one to put back.
 extern "C" uint32_t Bun__VirtualMachine__replaceEnteredContext(void* bunVM, uint32_t context);
 
-ErrorHandlerContextScope::ErrorHandlerContextScope(Zig::GlobalObject* globalObject, JSModuleGraph* owner)
+ErrorHandlerContextScope::ErrorHandlerContextScope(Zig::GlobalObject* globalObject, JSModuleGraph* owner, JSValue asyncContext)
     : m_globalObject(globalObject)
     , m_previous(globalObject->m_asyncContextData.get()->getInternalField(0))
     , m_previousEntered(Bun__VirtualMachine__replaceEnteredContext(globalObject->bunVM(), (owner ? owner->context() : *globalObject->scriptExecutionContext()).identifier()))
 {
+    if (!asyncContext)
+        asyncContext = m_previous;
+    // What the handler starts must not keep the graph that failed.
+    if (globalObject->hasModuleGraphs() && asyncContext.isObject() && moduleGraphOfFrame(globalObject, asyncContext) != owner) {
+        JSObject* frame = createModuleGraphFrame(globalObject, owner, asyncContext);
+        frame->putDirectOffset(globalObject->vm(), FramePrev, asyncContextWithoutModuleGraphs(globalObject, asyncContext));
+        asyncContext = frame;
+    }
+    globalObject->m_asyncContextData.get()->putInternalField(globalObject->vm(), 0, asyncContext);
     makeContextCurrent(globalObject, owner);
 }
 

@@ -2355,7 +2355,8 @@ describe.concurrent("the callback of a convenience method", () => {
       const storage = new (require("async_hooks").AsyncLocalStorage)();
       run = (it, fn) => storage.run(it, fn);
       callback = () => { throw new Error("thrown"); };
-      process.on("uncaughtException", () => seen(storage.getStore()));`;
+      process.on("uncaughtException", () => seen(storage.getStore()));
+      limits.push(5);`;
     expect(await lost(setup)).toEqual(["36\n", 0]);
   });
 

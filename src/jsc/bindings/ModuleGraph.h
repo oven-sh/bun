@@ -175,7 +175,8 @@ class ErrorHandlerContextScope {
     WTF_FORBID_HEAP_ALLOCATION;
 
 public:
-    ErrorHandlerContextScope(Zig::GlobalObject*, JSModuleGraph* owner);
+    // `asyncContext`: where the error comes from, if the reporter has left it already.
+    ErrorHandlerContextScope(Zig::GlobalObject*, JSModuleGraph* owner, JSC::JSValue asyncContext = {});
     ~ErrorHandlerContextScope();
 
 private:

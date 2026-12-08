@@ -453,11 +453,14 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         err: JSValue,
         is_rejection: c_int,
+        async_context: JSValue,
     ) -> c_int;
+    safe fn AsyncContextFrame__contextLeftBy(thrown: JSValue) -> JSValue;
     safe fn Bun__handleUnhandledRejection(
         global: &JSGlobalObject,
         reason: JSValue,
         promise: JSValue,
+        async_context: JSValue,
     ) -> c_int;
     safe fn Bun__emitHandledPromiseEvent(global: &JSGlobalObject, promise: JSValue) -> bool;
     /// ModuleGraph.cpp: the context of the innermost `Bun.ModuleGraph` the
@@ -1815,6 +1818,29 @@ impl VirtualMachine {
         err: JSValue,
         is_rejection: bool,
     ) -> bool {
+        let async_context = AsyncContextFrame__contextLeftBy(err);
+        self.uncaught_exception_in(global_object, err, is_rejection, async_context)
+    }
+
+    /// Prints the value inside of an exception, with its properties.
+    pub fn uncaught_exception_value(
+        &self,
+        global_object: &JSGlobalObject,
+        thrown: JSValue,
+    ) -> bool {
+        let async_context = AsyncContextFrame__contextLeftBy(thrown);
+        let err = thrown.to_error().unwrap_or(thrown);
+        self.uncaught_exception_in(global_object, err, false, async_context)
+    }
+
+    /// `async_context`: what the process's handlers run in. Empty: the current one.
+    fn uncaught_exception_in(
+        &self,
+        global_object: &JSGlobalObject,
+        err: JSValue,
+        is_rejection: bool,
+        async_context: JSValue,
+    ) -> bool {
         // A VM that has stopped (or is being torn down) has nobody to report to; and what a caller took
         // to be an error may be its termination.
         if self.is_shutting_down() || !self.script_allowed() || err.is_termination_exception() {
@@ -1836,6 +1862,7 @@ impl VirtualMachine {
                     global_object,
                     err.to_error().unwrap_or(err),
                     if is_rejection { 1 } else { 0 },
+                    async_context,
                 ) > 0;
                 if handled {
                     return true;
@@ -1868,6 +1895,7 @@ impl VirtualMachine {
             global_object,
             err.to_error().unwrap_or(err),
             if is_rejection { 1 } else { 0 },
+            async_context,
         ) > 0;
         if !handled {
             // `beforeExit` has already been dispatched, so the run is winding
@@ -3629,6 +3657,7 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         reason: JSValue,
         promise: JSValue,
+        async_context: JSValue,
     );
     safe fn Bun__noSideEffectsToString(
         vm: &VM,
@@ -3900,17 +3929,19 @@ impl VirtualMachine {
     ) {
         // Reported as it happens: it belongs to the context that is current.
         let owner = Bun__ModuleGraph__rejecting(global_object);
-        self.unhandled_rejection_owned(global_object, reason, promise, owner);
+        self.unhandled_rejection_owned(global_object, reason, promise, owner, JSValue::ZERO);
     }
 
     /// `owner`: the `Bun.ModuleGraph` in whose context the promise was rejected (its `onError`
     /// takes it), or null. The tracker queue reports after the fact, so it decided when it happened.
+    /// `rejected_in`: the async context it was rejected in. Empty: the current one.
     pub fn unhandled_rejection_owned(
         &self,
         global_object: &JSGlobalObject,
         reason: JSValue,
         promise: JSValue,
         owner: JSValue,
+        rejected_in: JSValue,
     ) {
         use bun_options_types::schema::api::UnhandledRejections as Mode;
 
@@ -3928,7 +3959,7 @@ impl VirtualMachine {
 
         if isBunTest.load(core::sync::atomic::Ordering::Relaxed) {
             if self.is_running_vitest_entry.get()
-                && Bun__handleUnhandledRejection(global_object, reason, promise) > 0
+                && Bun__handleUnhandledRejection(global_object, reason, promise, rejected_in) > 0
             {
                 let _ = self.event_loop().drain_microtasks();
                 return;
@@ -3945,11 +3976,17 @@ impl VirtualMachine {
         // Wrapper over the `Bun__handleUnhandledRejection` FFI call (returns
         // whether a JS handler claimed it). Captures `global_object` / `reason`
         // / `promise` so the six branches below stay concise.
-        let handle_unhandled =
-            || -> bool { Bun__handleUnhandledRejection(global_object, reason, promise) > 0 };
+        let handle_unhandled = || -> bool {
+            Bun__handleUnhandledRejection(global_object, reason, promise, rejected_in) > 0
+        };
         let emit_warning = |this: &Self| {
             let r = jsc::from_js_host_call_generic(global_object, || {
-                Bun__promises__emitUnhandledRejectionWarning(global_object, reason, promise)
+                Bun__promises__emitUnhandledRejectionWarning(
+                    global_object,
+                    reason,
+                    promise,
+                    rejected_in,
+                )
             });
             if let Err(e) = r {
                 let exc = global_object.take_exception(e);
@@ -3990,7 +4027,7 @@ impl VirtualMachine {
             }
             Mode::Strict => {
                 let wrapped = unhandled_rejection_as_uncaught_error(global_object, reason);
-                let _ = self.uncaught_exception(global_object, wrapped, true);
+                let _ = self.uncaught_exception_in(global_object, wrapped, true, rejected_in);
                 let handled = handle_unhandled();
                 if !handled {
                     emit_warning(self);
@@ -4004,7 +4041,7 @@ impl VirtualMachine {
                     return;
                 }
                 let wrapped = unhandled_rejection_as_uncaught_error(global_object, reason);
-                if self.uncaught_exception(global_object, wrapped, true) {
+                if self.uncaught_exception_in(global_object, wrapped, true, rejected_in) {
                     drain(self);
                     return;
                 }

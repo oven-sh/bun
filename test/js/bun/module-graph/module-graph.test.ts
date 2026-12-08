@@ -6,6 +6,7 @@ import { heapStats, numberOfDFGCompiles } from "bun:jsc";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { renameSync, rmSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { join } from "path";
 import { Lifetimes } from "./module-graph-lifetimes";
@@ -1627,6 +1628,35 @@ describe("Bun.ModuleGraph — an error belongs to the context it happens in, wha
       "the inner graph's onError ran in the outer graph's context | the outer graph's onError: from the inner graph's onError";
     expect(JSON.parse(stdout)).toEqual(expected);
     expect(exitCode).toBe(0);
+  });
+
+  test("a rejection that the graph's code passes on is the graph's", async () => {
+    using d = tempDir("module-graph-passed-on", {
+      "main.mjs": `
+        process.on("unhandledRejection", () => console.log("host"));
+        const graph = new Bun.ModuleGraph({ onError: () => console.log("graph") });
+        const { promise, reject } = Promise.withResolvers();
+        graph.run(() => [promise.then(() => {}), (async () => promise)(), Promise.all([promise])]);
+        setImmediate(reject, new Error("rejected by the host"));
+      `,
+    });
+    expect(await runBun(["main.mjs"], { cwd: String(d) })).toEqual({
+      stdout: "graph\ngraph\ngraph",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("onError reads the stores of the microtask that threw, but for one it disabled", async () => {
+    const [kept, disabled] = [new AsyncLocalStorage(), new AsyncLocalStorage()];
+    const { promise, resolve } = Promise.withResolvers();
+    using graph = new ModuleGraphClass({ onError: () => resolve([kept.getStore(), disabled.getStore()]) });
+    const fail = () => {
+      disabled.disable();
+      throw new Error("thrown");
+    };
+    kept.run(1, () => disabled.run(2, () => graph.run(() => queueMicrotask(fail))));
+    expect(await promise).toEqual([1, undefined]);
   });
 
   test("what escapes onError goes on to the handler's owner once, even thrown inside the graph's own run()", async () => {

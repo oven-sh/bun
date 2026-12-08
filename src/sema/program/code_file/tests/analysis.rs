@@ -59,6 +59,7 @@ fn file_without_module_syntax_is_module_by_decree() {
     let host = host_of(&[
         ("/p/plain.ts", "a"),
         ("/p/meta.ts", "import.meta"),
+        ("/p/meta-of-bundle.js", "// @bun @bun-cjs\nimport.meta"),
         ("/p/import.ts", "import \"./plain\""),
     ]);
     with_context(&host, |context| {
@@ -68,6 +69,7 @@ fn file_without_module_syntax_is_module_by_decree() {
         };
         assert_eq!(marks("/p/plain.ts"), (true, true));
         assert_eq!(marks("/p/meta.ts"), (true, false));
+        assert_eq!(marks("/p/meta-of-bundle.js"), (true, true));
         assert_eq!(marks("/p/import.ts"), (true, false));
     });
 }
@@ -77,7 +79,7 @@ fn declaration_tree_is_not_marked_as_module() {
     let session = Session::new();
     let mut hir = hir::File::empty_in(session.arena(), &session);
     hir.kind = FileKind::Declaration;
-    mark_as_module(&mut hir);
+    mark_as_module(&mut hir, false);
     assert!(!hir.has_module_syntax);
     assert!(!hir.is_forced_module);
 }

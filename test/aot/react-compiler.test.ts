@@ -20,6 +20,7 @@ describe.skipIf(!!unsupported)("compile/aot/react-compiler", () => {
     "getter-literal-exported-by-component-file",
     "component-file-without-cache",
     "component-file-loaded-by-require",
+    "component-in-a-bundle-in-commonjs-format-that-reads-import-meta",
     "names-that-only-types-in-a-component-use",
     "outside-variables-that-a-component-only-assigns",
     "list-of-two-spreads-in-a-component",

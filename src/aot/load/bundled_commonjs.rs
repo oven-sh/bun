@@ -2,7 +2,10 @@ use std::ops::Range;
 
 use bun_ast::E::ImportMeta;
 use bun_core::strings;
-use bun_sema::hir::{Expr, ExprId, File, find_transpiled_mark, is_marked_as_commonjs};
+use bun_sema::atom::Interner;
+use bun_sema::hir::{
+    Expr, ExprId, ExprKind, File, find_transpiled_mark, is_marked_as_commonjs, rare,
+};
 
 const HEAD: [&[u8]; 12] = [
     b"(",
@@ -26,6 +29,18 @@ pub(crate) fn written_import_meta(hir: &File<'_>, import_meta: ExprId) -> &'stat
     match hir.text.get(pos as usize..end as usize) == Some(ImportMeta::CJS_WRAPPER_ARG) {
         true => ImportMeta::CJS_WRAPPER_ARG,
         false => b"import.meta",
+    }
+}
+
+/// `bun build --format=cjs --target=bun` prints `import.meta` as this parameter of the function and lets no
+/// binding of the chunk have the name. For every tree that is made from the text of a file with `Body::names_import_meta`.
+pub(crate) fn read_wrapper_parameter_as_import_meta(hir: &mut File<'_>, atoms: &Interner<'_>) {
+    let parameter = atoms.intern(ImportMeta::CJS_WRAPPER_ARG);
+    for expression in hir.exprs.iter_mut() {
+        if matches!(expression.kind, ExprKind::Ident(name) if name == parameter) {
+            expression.kind = ExprKind::ImportMeta;
+            hir.rare_syntax |= rare::IMPORT_META;
+        }
     }
 }
 

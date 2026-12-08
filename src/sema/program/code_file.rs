@@ -110,7 +110,12 @@ pub(super) fn load_code_file<'s, 'r>(
             && (tree.hir.exprs.iter()).any(|e| matches!(e.kind, ExprKind::Jsx(_)));
         let was_script =
             is_script_for_project && !tree.hir.has_module_syntax && !imports_jsx_factory;
-        mark_as_module(&mut tree.hir);
+        let text = match tree.hir.text.is_empty() {
+            true => &tree.text,
+            false => &tree.hir.text,
+        };
+        let is_marked_as_commonjs = find_marked_format(text) == Some(ModuleFormat::CommonJs);
+        mark_as_module(&mut tree.hir, is_marked_as_commonjs);
         tree.hir.is_script_for_project = was_script && tree.hir.is_forced_module;
         tree.hir.is_script_with_code =
             tree.hir.is_script_for_project && tree.hir.declares_beside_code();
@@ -377,11 +382,12 @@ fn declared_module_type_of(
     }
 }
 
-fn mark_as_module(hir: &mut hir::File<'_>) {
+/// The `import.meta` of a bundle in the commonjs format is a parameter of its function, so `is_marked_as_commonjs`
+/// keeps it from saying that the file is a module.
+fn mark_as_module(hir: &mut hir::File<'_>, is_marked_as_commonjs: bool) {
     if !hir.has_module_syntax && hir.kind != FileKind::Declaration {
-        // The `import.meta` of a bundle in the commonjs format is a parameter of its function.
         let has_import_meta = hir.rare_syntax & rare::IMPORT_META != 0
-            && find_marked_format(&hir.text) != Some(ModuleFormat::CommonJs)
+            && !is_marked_as_commonjs
             && (hir.exprs.iter()).any(|e| matches!(e.kind, ExprKind::ImportMeta));
         hir.has_module_syntax = true;
         hir.is_forced_module = !has_import_meta;

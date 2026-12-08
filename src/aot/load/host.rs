@@ -43,6 +43,7 @@ use crate::load::builtin_uses::{self, BuiltinUseInput};
 use crate::load::bun_run_parser::parses_in_bun_run;
 use crate::load::bundled_commonjs::{
     blank_commonjs_wrapper, blank_commonjs_wrapper_with_tail, is_bundled_commonjs,
+    read_wrapper_parameter_as_import_meta,
 };
 use crate::load::compiler_declarations;
 use crate::load::contents::worker_entries::{
@@ -320,18 +321,6 @@ fn is_javascript_too(typescript_options: &CompileParseOptions<'_>, text: &[u8]) 
     !hir.has_errors
         && !hir.ran_out_of_stack
         && diagnostics.all(|it| it.class != hir::DiagnosticClass::EarlyError)
-}
-
-/// `bun build --format=cjs --target=bun` prints `import.meta` as this parameter of the function and lets no
-/// binding of the chunk have the name.
-fn read_wrapper_parameter_as_import_meta(hir: &mut File<'_>, atoms: &Interner<'_>) {
-    let parameter = atoms.intern(bun_ast::E::ImportMeta::CJS_WRAPPER_ARG);
-    for expression in hir.exprs.iter_mut() {
-        if matches!(expression.kind, ExprKind::Ident(name) if name == parameter) {
-            expression.kind = ExprKind::ImportMeta;
-            hir.rare_syntax |= hir::rare::IMPORT_META;
-        }
-    }
 }
 
 fn find_tail_of_bundled_function(

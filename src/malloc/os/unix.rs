@@ -47,9 +47,13 @@ pub(crate) fn set_errno(value: c_int) {
 
 pub(crate) fn init() {
     unsafe extern "C" fn thread_exits(thread: *mut c_void) {
-        // SAFETY: `set_exit_value` stored it, and this is not called for null.
+        // SAFETY: `call_at_thread_exit` stored it, and this is not called for null.
         let thread = unsafe { &*thread.cast::<Thread>() };
-        thread.end();
+        match thread.is_started() {
+            true => thread.end(),
+            // On Android this key also says that the thread ended, and each round of destructors clears it.
+            false => super::tls::set(thread),
+        }
     }
     let mut key = 0;
     // SAFETY: `key` is writable.
@@ -66,15 +70,11 @@ pub(super) fn exit_key() -> Option<libc::pthread_key_t> {
     Some(EXIT_KEY.get().checked_sub(1)? as libc::pthread_key_t)
 }
 
-pub(super) fn set_exit_value(thread: Option<&'static Thread>) {
+pub(crate) fn call_at_thread_exit(thread: &'static Thread) {
     if let Some(key) = exit_key() {
         // SAFETY: `init` created the key.
-        unsafe { libc::pthread_setspecific(key, thread.map_or(ptr::null(), ptr::from_ref).cast()) };
+        unsafe { libc::pthread_setspecific(key, ptr::from_ref(thread).cast()) };
     }
-}
-
-pub(crate) fn call_at_thread_exit(thread: &'static Thread) {
-    set_exit_value(Some(thread));
 }
 
 pub(crate) fn at_fork(prepare: extern "C" fn(), parent: extern "C" fn(), child: extern "C" fn()) {

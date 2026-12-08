@@ -192,6 +192,8 @@ enum Want {
 }
 
 static FIRST: Link<Arena> = Link::none();
+/// Only for slabs, once all else fails: a program can catch the failure of a large block, but not of most small ones.
+static LAST_RESORT: Link<Arena> = Link::none();
 pub(crate) static GROW_LOCK: Lock = Lock::new();
 pub(crate) static PURGE_LOCK: Lock = Lock::new();
 
@@ -320,11 +322,19 @@ impl Arena {
             is_zero: true,
             is_exclusive: false,
         };
-        let Some(arena) = Arena::add(start, size, traits) else {
+        let set_aside = GROUP * usize::from(LAST_RESORT.get().is_none() && size >= 8 * GROUP);
+        let Some(arena) = Arena::add(start, size - set_aside, traits) else {
             // SAFETY: the mapping was just made.
             unsafe { os::release(start, size) };
             return None;
         };
+        if set_aside != 0 {
+            let traits = Traits {
+                is_exclusive: true,
+                ..traits
+            };
+            LAST_RESORT.set(Arena::add(start + size - set_aside, set_aside, traits));
+        }
         if Opt::AllowThp.is_on() {
             os::prefer_huge_pages(start, size);
         }
@@ -676,6 +686,11 @@ pub(crate) fn claim(
         None if only.is_some() => None,
         None => map(least, SLICE),
     }
+}
+
+#[cold]
+pub(crate) fn claim_as_last_resort() -> Option<Claim> {
+    claim(Some(LAST_RESORT.get()?), 1, 1, false)
 }
 
 /// `align` is more than a slice.

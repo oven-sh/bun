@@ -53,6 +53,11 @@ The scavenger's thread purges slices that have been free for `purge_delay`. A th
 `mi_on_thread_idle_start`, and the scavenger _sweeps_ it while it sleeps: it releases the thread's empty pages and discards
 the free parts of the others (`sweep.rs`).
 
+## Running out of address space
+
+4 MiB of the first arena are kept for slabs, and used when nothing else is left. JavaScript can catch the failure of a large
+buffer, and the garbage collector then needs small blocks that it cannot do without.
+
 ## Locks
 
 No fast path takes one. `thread::fork` has all of them in the order in which they nest.

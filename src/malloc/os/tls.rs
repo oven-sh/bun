@@ -26,7 +26,7 @@ cfg_select! {
 
         pub(crate) fn set(thread: &'static Thread) {
             // SAFETY: as in `get`.
-            unsafe { slot().write(Some(thread).filter(|it| it.is_started())) };
+            unsafe { slot().write(Some(thread)) };
         }
     }
     all(target_os = "macos", target_arch = "x86_64", not(miri)) => {
@@ -41,8 +41,7 @@ cfg_select! {
         }
 
         pub(crate) fn set(thread: &'static Thread) {
-            let thread = Some(thread).filter(|it| it.is_started());
-            let thread = thread.map_or(core::ptr::null(), core::ptr::from_ref);
+            let thread = core::ptr::from_ref(thread);
             // SAFETY: as in `get`.
             unsafe {
                 core::arch::asm!("mov gs:[{}], {}", const SLOT * 8, in(reg) thread, options(nostack, preserves_flags))
@@ -62,7 +61,7 @@ cfg_select! {
         }
 
         pub(crate) fn set(thread: &'static Thread) {
-            super::set_exit_value(Some(thread).filter(|it| it.is_started()));
+            super::call_at_thread_exit(thread);
         }
     }
     _ => {

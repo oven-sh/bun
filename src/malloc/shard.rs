@@ -168,7 +168,10 @@ impl Shard {
         let (span, contents) = match spare.flatten() {
             Some(spare) => spare,
             None => {
-                arena::claim(arena, least, most, may_stay_empty).map(|it| (it.span, it.contents))?
+                let has_last_resort = class < SLAB_CLASSES && arena.is_none();
+                let claim = arena::claim(arena, least, most, may_stay_empty)
+                    .or_else(|| has_last_resort.then(arena::claim_as_last_resort)?)?;
+                (claim.span, claim.contents)
             }
         };
         if contents.resident == 0 && most > 1 {

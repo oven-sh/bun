@@ -1435,10 +1435,12 @@ describe.skipIf(isWindows).concurrent("the question after a warning takes one li
         }
         if (/NEXT=.*;/.test(output)) done.resolve();
       },
+      exit: () => done.resolve(),
     });
     if (raw) terminal.setRawMode(true);
     await using proc = Bun.spawn({ cmd: [bunExe(), "-e", shell], cwd: String(dir), env: bunEnv, terminal });
-    await Promise.race([done.promise, proc.exited]);
+    await done.promise;
+    await proc.exited;
     return {
       exitCode: Number(output.match(/EXIT=(\d+);/)?.[1]),
       next: JSON.parse(output.match(/NEXT=(.*);/)?.[1] ?? "null"),

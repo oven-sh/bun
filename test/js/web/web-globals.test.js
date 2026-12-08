@@ -642,8 +642,9 @@ describe("confirm reads one line", () => {
           step = 2;
           terminal.write("REST\n");
         }
-        if (output.includes("RESULT=")) done.resolve();
+        if (/RESULT=.*;/.test(output)) done.resolve();
       },
+      exit: () => done.resolve(),
     });
     terminal.setRawMode(true);
     await using proc = spawn({
@@ -659,7 +660,7 @@ describe("confirm reads one line", () => {
       env: bunEnv,
       terminal,
     });
-    await Promise.race([done.promise, proc.exited]);
+    await done.promise;
     expect(output.match(/RESULT=(.*);/)?.[1]).toBe(JSON.stringify([false, "REST\n"]));
     expect(await proc.exited).toBe(0);
   });

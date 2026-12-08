@@ -106,6 +106,8 @@ impl Checker<'_, '_> {
                 || unchecked.contain(hir[pat].pos)
                 || self.is_never_checked(hir[pat].pos)
                 || self.returns_before_type_of_symbol(file, pat)
+                // "For a commonjs `const x = require`, validate the alias and exit"
+                || bound.required_by(hir, pat).is_some()
             {
                 continue;
             }

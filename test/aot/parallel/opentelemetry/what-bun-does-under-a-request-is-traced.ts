@@ -13,7 +13,9 @@ Bun.otel.start({ exporters: [{ export: batch => void spans.push(...batch) }] });
 const seen: unknown[] = [];
 const downstream = http.createServer((request, response) => {
   seen.push(request.headers.tracestate, request.headers.baggage, Bun.otel.activeSpan()?.name);
-  response.writeHead(201).end("made");
+  if (request.url === "/get") return void response.writeHead(201).end("made");
+  response.writeHead(203, { "content-length": 4 }).write("made");
+  response.end();
 });
 await new Promise<void>(resolve => downstream.listen(0, "127.0.0.1", resolve));
 const { port } = downstream.address() as { port: number };

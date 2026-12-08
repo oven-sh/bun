@@ -92,6 +92,17 @@ export function read(a: number, { p = value(1), q = p } = {}) {
 `,
     [],
   ],
+  [
+    "a constructor's parameter, through the types of the constructor's parameters",
+    `export const list = (from = create() ?? "start") => 1;
+export class Page {
+  constructor({ size = load(), limit = size } = {}) {}
+}
+const create = (...args: ConstructorParameters<typeof Page>) => 1;
+const load = (first = list(1)) => 1;
+`,
+    [],
+  ],
 ])("%s", async (_, text, errors) => {
   using dir = tempDir("check-names-of-patterns-in-cycles", {
     "a.ts": text,

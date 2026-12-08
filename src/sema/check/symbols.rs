@@ -3465,8 +3465,9 @@ impl<'p, 's> Checker<'p, 's> {
                     && hir[p].default.is_some()
                     && hir[bound.param_fn[p.idx()]].kind != FnKind::Setter
                     && (is_rest
-                        || (self.is_in_flight(Query::Pat(file, parent))
-                            || self.is_in_flight(Query::ParameterSymbol(file, parent)))
+                        || !self.is_resolved_on_request(file, p)
+                            && (self.is_in_flight(Query::Pat(file, parent))
+                                || self.is_in_flight(Query::ParameterSymbol(file, parent)))
                             && !self.is_circular_parameter(file, parent))
                     && {
                         let func = bound.param_fn[p.idx()];
@@ -4312,7 +4313,10 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             Stored::new()
         };
-        (self.p.resolved_parameter_symbols).insert(&self.task, (file, p), (), stored);
+        // Behind a barrier (`eager`), tsgo doesn't request it.
+        if self.eager.len() <= self.loop_values.len() {
+            (self.p.resolved_parameter_symbols).insert(&self.task, (file, p), (), stored);
+        }
         ty
     }
 

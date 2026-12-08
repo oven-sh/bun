@@ -884,7 +884,7 @@ the program's manifest 7.8.9
     ]);
   }, 120_000);
 
-  test("--explain and the metafile list the files that a package reads", async () => {
+  test("--explain and the metafile list the files that a package reads or names", async () => {
     using dir = tempDir("aot-named-package-files-listed", {
       "app/package.json": `{ "name": "app" }`,
       "app/node_modules/named/package.json": `{ "name": "named", "version": "1.0.0", "main": "index.cjs" }`,
@@ -917,12 +917,14 @@ console.log(path.basename(named.helper), named.list(), named.part("a"), named.re
     const notes = [...(built.stdout + built.stderr).matchAll(/note: TS100176: [^:\n]*: ([^\r\n]+)/g)];
     const below = "node_modules/named/";
     expect(notes.map(it => slashes(it[1])).sort()).toEqual([
+      below + "helper",
       `${below}list/a.txt, ${below}list/b.txt`,
       below + "parts/a.txt",
     ]);
     const inputs: Record<string, { bytes: number }> = JSON.parse(readFileSync(metafile, "utf8")).inputs;
     const sizes = Object.keys(inputs).map(name => `${slashes(name)} ${inputs[name].bytes}`);
     expect(sizes.filter(it => it.startsWith(below) && !/(index\.cjs|package\.json) /.test(it))).toEqual([
+      below + "helper 8",
       below + "list/a.txt 1",
       below + "list/b.txt 1",
       below + "parts/a.txt 6",

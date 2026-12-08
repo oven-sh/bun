@@ -80,9 +80,9 @@ impl Drop for RawModeGuard {
     }
 }
 
-/// Whether `fd` is a terminal that hands over each key as it is typed. Enter is a CR there, and
-/// no LF follows it.
-pub fn is_raw(fd: crate::Fd) -> bool {
+/// Whether a read of `fd` gets a CR for Enter with no LF after it. That is a terminal in raw mode.
+/// It is also a Windows console in line mode without processed input, which ends a line with CR.
+pub fn enter_is_cr(fd: crate::Fd) -> bool {
     #[cfg(unix)]
     {
         let mut termios: libc::termios = crate::ffi::zeroed();
@@ -93,8 +93,10 @@ pub fn is_raw(fd: crate::Fd) -> bool {
     #[cfg(windows)]
     {
         use crate::windows_sys as w;
+        const ENDS_LINE_WITH_LF: w::DWORD = w::ENABLE_LINE_INPUT | w::ENABLE_PROCESSED_INPUT;
         let mut mode: w::DWORD = 0;
-        w::kernel32::GetConsoleMode(fd.native(), &mut mode) != 0 && mode & w::ENABLE_LINE_INPUT == 0
+        w::kernel32::GetConsoleMode(fd.native(), &mut mode) != 0
+            && mode & ENDS_LINE_WITH_LF != ENDS_LINE_WITH_LF
     }
 }
 

@@ -2476,10 +2476,10 @@ impl StdinReader {
         }
     }
 
-    /// A line ends at its LF. A terminal in raw mode sends a lone CR for
-    /// Enter, so there the line ends at the CR.
+    /// A line ends at its LF. Where Enter is a lone CR, as on a terminal in
+    /// raw mode, the line ends at the CR.
     fn ends_line(&self, byte: u8) -> bool {
-        byte == b'\n' || (byte == b'\r' && crate::tty::is_raw(self.fd))
+        byte == b'\n' || (byte == b'\r' && crate::tty::enter_is_cr(self.fd))
     }
 
     /// Consume one line, through its end. Stops early on EOF or an I/O error.

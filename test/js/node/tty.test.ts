@@ -984,6 +984,17 @@ describe.concurrent("stdio in a terminal", () => {
       expect(await child.receive()).toEqual([false, true, null, false, true]);
     });
 
+    // Without processed input a Windows console ends a line with CR, and no LF follows.
+    it.skipIf(!isWindows)("a line that the console ends with a lone CR is one answer", async () => {
+      await using child = await spawnChild(`
+        k32.SetConsoleMode(k32.GetStdHandle(STD_INPUT_HANDLE), 0x2 | 0x4 /* ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT */);
+        ${ready} send([confirm("Q1?"), confirm("Q2?")]);
+      `);
+      expect(await child.receive()).toBe("ready");
+      child.type("n\ry\r");
+      expect(await child.receive()).toEqual([false, true]);
+    });
+
     // In raw mode Enter is a lone CR, and the keys after it are not part of the answer.
     it.each([
       ["n", false],

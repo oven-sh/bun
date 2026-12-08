@@ -17,6 +17,7 @@ pub const STD_OUTPUT_HANDLE: DWORD = (-11i32) as DWORD;
 pub const STD_ERROR_HANDLE: DWORD = (-12i32) as DWORD;
 
 // Console mode flags (consoleapi.h).
+pub(crate) const ENABLE_PROCESSED_INPUT: DWORD = 0x0001;
 pub(crate) const ENABLE_LINE_INPUT: DWORD = 0x0002;
 pub(crate) const ENABLE_PROCESSED_OUTPUT: DWORD = 0x0001;
 pub(crate) const ENABLE_WRAP_AT_EOL_OUTPUT: DWORD = 0x0002;

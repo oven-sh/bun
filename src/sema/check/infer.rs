@@ -2827,15 +2827,13 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // tsc stored the type parameters when it checked the function, so a cycle through this
         // lookup isn't an error.
+        self.adopting_type_params.push((file, func));
         self.eager.push(self.stack.len());
         let contextual = self.assigned_contextual_signature(file, func);
         self.eager.pop();
-        let Some(contextual) = contextual else {
-            return Vec::new();
-        };
-        self.adopting_type_params.push((file, func));
-        let mut params = self.sig_type_params(contextual).into_vec();
+        let params = contextual.map(|contextual| self.sig_type_params(contextual).into_vec());
         self.adopting_type_params.pop();
+        let mut params = params.unwrap_or_default();
         params.retain(|&param| {
             self.types()
                 .map(mapper, param)

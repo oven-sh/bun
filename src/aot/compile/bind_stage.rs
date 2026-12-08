@@ -28,7 +28,7 @@ use crate::load::{PerProject, ProjectId};
 use crate::module_keys::type_attribute_of;
 use crate::modules::{
     self, BindInput, BoundModules, DeferredExports, ImportBinding, LinkedProject, ModuleGraph,
-    ModuleKind, ModuleRef, ModuleRequest, Shape, SiteAnswer,
+    ModuleKind, ModuleRef, ModuleRequest, Shape,
 };
 use crate::statistics::{Stage, StepClock};
 use bun_ast::{Loader, Log};
@@ -36,8 +36,8 @@ use bun_options_types::aot_options::ExplainSet;
 use bun_paths::is_absolute;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{
-    Binding, BindingInitializer, CommonJsVariable, Decl, FnOwner, FunctionFlags, Parent,
-    ReferentCertainty, ResolvedReferent, StaticReferent, static_referent,
+    Binding, CommonJsVariable, Decl, FnOwner, FunctionFlags, Parent, ReferentCertainty,
+    ResolvedReferent, StaticReferent, static_referent,
 };
 use bun_sema::check::aot::{BuiltinTypeSymbols, FunctionRef};
 use bun_sema::file_analysis::FileAnalysis;
@@ -400,57 +400,6 @@ fn is_builtin_function(
     )
 }
 
-/// Where `file` hands its own folder to code that may search from it. Only a built-in function is known not to: a variable may hold any function, and a function of the file may hand on what it is given.
-fn find_forwarded_folder(
-    files: &Files<'_>,
-    graph: &ModuleGraph,
-    left_out: &LeftOutCode,
-    file: FileId,
-) -> Option<ExprId> {
-    let analysis = files.analysis(file);
-    let is_run = |operand: ExprId| !is_in_left_out_code(files, left_out, file, operand);
-    let is_builtin = |callee: ExprId| is_builtin_function(files, graph, file, callee);
-    let mut handed = analysis.own_folder_arguments.iter();
-    let mut urls = analysis.own_url_arguments.iter().map(|it| it.argument);
-    let may_search = |&&(argument, callee): &&(ExprId, Option<ExprId>)| {
-        is_run(argument) && !callee.is_some_and(is_builtin)
-    };
-    let folder = handed.find(may_search).map(|it| it.0);
-    folder.or_else(|| urls.find(|&it| is_run(it)))
-}
-
-/// The folder of the package that `path` lies in.
-fn find_package_folder(path: &[u8]) -> Option<&[u8]> {
-    const FOLDER: &[u8] = b"/node_modules/";
-    let start = bun_core::strings::last_index_of(path, FOLDER)? + FOLDER.len();
-    let slash_after = |from: usize| {
-        let slash = bun_core::strings::index_of_char_usize(&path[from..], b'/');
-        slash.map(|it| from + it)
-    };
-    let first = slash_after(start)?;
-    let end = match path[start] {
-        b'@' => slash_after(first + 1)?,
-        _ => first,
-    };
-    Some(&path[..end])
-}
-
-/// The texts in `file` that can be the name of a file, where `is_meant` by their place.
-fn list_file_names<'f>(
-    files: &'f Files<'_>,
-    file: FileId,
-    is_meant: impl Fn(u32) -> bool + 'f,
-) -> impl Iterator<Item = &'f [u8]> {
-    let hir = files.hir(file);
-    let expressions = (0..hir.exprs.len() as u32).map(ExprId);
-    let texts = expressions.filter_map(move |e| match hir[e].kind {
-        ExprKind::String(text) if is_meant(hir[e].pos) => Some(files.atoms.bytes(text)),
-        _ => None,
-    });
-    let names = texts.map(bun_paths::basename);
-    names.filter(|it| bun_core::strings::contains_char(it, b'.'))
-}
-
 #[derive(Default)]
 struct NamedFiles {
     found: Vec<(FileId, ExprId, Vec<u8>)>,
@@ -474,7 +423,7 @@ impl NamedFiles {
             let (file, operand, _) = of_operand[0];
             let embedded = of_operand.iter().map(|it| &it.2);
             let names: Vec<Box<[u8]>> = embedded
-                .filter(|&it| provider.is_embedded_implicitly(it, true) && noted.insert(it.clone()))
+                .filter(|&it| provider.is_embedded_implicitly(it) && noted.insert(it.clone()))
                 .map(|it| compute_display_path(project_root, it))
                 .collect();
             if names.is_empty() {
@@ -484,85 +433,6 @@ impl NamedFiles {
             let code = Code::NamedFilesEmbedded;
             let note = Diagnostic::new(code, Some(span), &[&names.join(&b", "[..])]);
             diagnostics.add(Some(view), note);
-        }
-    }
-}
-
-/// A package hands its own folder to code that reads there at paths that aren't known, as in `find(__dirname)` with `for (const name of ["package.json5", "package.json"])`. The files of the folder that this code names come along.
-fn embed_files_asked_by_name(
-    view: ProgramView<'_, '_>,
-    graph: &ModuleGraph,
-    left_out: &LeftOutCode,
-    provider: &dyn SourceProvider,
-    entry: Option<&[u8]>,
-    files_that_name_paths: &[FileId],
-    named: &mut NamedFiles,
-) {
-    let (files, sources) = (view.files(), view.sources);
-    let Some(entry) = entry else {
-        return;
-    };
-    let mut names_by_package: FxHashMap<&[u8], Vec<(FileId, FxHashSet<&[u8]>)>> =
-        FxHashMap::default();
-    let mut files_that_hand_on = Vec::new();
-    for &file in files_that_name_paths {
-        let Some(package) = find_package_folder(files.module(file).file_name()) else {
-            continue;
-        };
-        if let Some(argument) = find_forwarded_folder(files, graph, left_out, file) {
-            files_that_hand_on.push((file, package, argument));
-        }
-        let mut unknown = files.analysis(file).unknown_path_reads.iter();
-        if unknown.any(|&it| !is_in_left_out_code(files, left_out, file, it)) {
-            let names = list_file_names(files, file, |_| true).collect();
-            (names_by_package.entry(package).or_default()).push((file, names));
-        }
-    }
-    for (file, package, argument) in files_that_hand_on {
-        let sites = files.analysis(file).import_sites.iter();
-        let loaded = sites.filter_map(|site| match graph.find_site_answer(file, site.kind)? {
-            SiteAnswer::Module(ModuleRef::File(loaded) | ModuleRef::Facade(loaded)) => {
-                find_package_folder(files.module(loaded).file_name())
-            }
-            _ => None,
-        });
-        // What the file itself reads is known of its own text.
-        let mut asked: Vec<&FxHashSet<&[u8]>> = Vec::new();
-        for package in loaded.chain([package]) {
-            let named = names_by_package.get(package).into_iter().flatten();
-            asked.extend(named.filter(|it| it.0 != file).map(|it| &it.1));
-        }
-        // `find(__dirname, "a.json")`, and the names in a variable.
-        let (hir, bound) = (files.hir(file), files.bound(file));
-        let mut beside = Vec::new();
-        if let Parent::Expr(call) = bound.parent_of_expr(argument) {
-            beside.push(hir[call].pos..hir[call].end);
-            for e in (0..hir.exprs.len() as u32).map(ExprId) {
-                if beside[0].contains(&hir[e].pos)
-                    && matches!(hir[e].kind, ExprKind::Ident(_))
-                    && let Binding::Symbol(variable) = bound.binding(e)
-                    && let BindingInitializer::Expression(value) =
-                        bound.binding_initializer(hir, variable)
-                {
-                    beside.push(hir[value].pos..hir[value].end);
-                }
-            }
-        }
-        let is_beside = |place: u32| beside.iter().any(|it| it.contains(&place));
-        let named_beside: FxHashSet<&[u8]> = list_file_names(files, file, is_beside).collect();
-        asked.push(&named_beside);
-        let module = to_native(files.module(file).file_name());
-        let mut folder = parent_directory(files.module(file).file_name());
-        while folder.len() >= package.len() && asked.iter().any(|it| !it.is_empty()) {
-            for listed in provider.list_files_to_embed(to_native(folder), false) {
-                let name = bun_paths::basename(&listed);
-                if asked.iter().any(|it| it.contains(name))
-                    && embed_unless_code(files, sources, provider, (entry, module), &listed, false)
-                {
-                    named.add(file, argument, listed);
-                }
-            }
-            folder = parent_directory(folder);
         }
     }
 }
@@ -703,7 +573,7 @@ fn is_excluded_folder(
     let is_there = |path: &Vec<u8>| {
         let is_code = |found: FileId| !sources.is_data(found);
         files.by_path.get(&from_native(path)).is_some_and(is_code)
-            || provider.is_embedded_implicitly(path, false)
+            || provider.is_embedded_implicitly(path)
     };
     let Some(mut left_out) = provider.list_excluded_folder(to_native(folder)) else {
         return false;
@@ -845,54 +715,31 @@ fn warn_about_unembedded_reads(
     let entry = files.entry_points().first().map(|&file| path_of(file));
     let names_paths = |file: FileId| is_kept(file) && names_paths(files.analysis(file));
     let files_that_name_paths = filter_each(files.compiled_files(), in_parallel, &names_paths);
-    let mut searched = Vec::new();
-    for &file in &files_that_name_paths {
-        let mut unknown = files.analysis(file).unknown_path_reads.iter().copied();
-        let is_run = |&operand: &ExprId| !is_in_left_out_code(files, left_out, file, operand);
-        let find_handed_on = || find_forwarded_folder(files, graph, left_out, file);
-        let unknown = unknown.find(is_run);
-        if unknown.is_some() {
-            provider.note_reads_of_unknown_paths();
-        }
-        if let Some(operand) = unknown.or_else(find_handed_on) {
-            let added = provider.embed_package_json_files(path_of(file));
-            searched.extend(added.into_iter().map(|path| (file, operand, path)));
-        }
-    }
     let mut named_files = NamedFiles::default();
-    embed_files_asked_by_name(
-        view,
-        graph,
-        left_out,
-        provider,
-        entry,
-        &files_that_name_paths,
-        &mut named_files,
-    );
     let folders_entered = find_folders_entered(files, left_out, in_parallel);
     let list_reads = |file: FileId| list_file_reads(files, graph, &folders_entered, file);
     // By the folder of the module.
     let mut folders_embedded: FxHashSet<(Vec<u8>, Vec<u8>)> = FxHashSet::default();
-    let mut patterns_embedded: FxHashSet<((Vec<u8>, Vec<u8>), Vec<u8>, bool)> =
-        FxHashSet::default();
-    // A file that is only asked about is embedded without its bytes. One that another call reads has them, wherever that call stands.
+    let mut patterns_embedded: FxHashSet<((Vec<u8>, Vec<u8>), Vec<u8>)> = FxHashSet::default();
+    // A file that the program only asks about isn't embedded: `fs.existsSync(path.join(__dirname, "tool"))`.
     for &file in &files_that_name_paths {
         let folder = parent_directory(files.module(file).file_name());
+        let mut asked_about: FxHashSet<Vec<u8>> = FxHashSet::default();
         for read in list_reads(file) {
             let path = read.path;
-            let is_query = read.is_query && !provider.is_searched_for(to_native(&path));
-            // `node:fs` says of compiled code that it is there, and doesn't have its text.
-            let is_code = (is_query || read.is_listing)
-                && (files.by_path.get(&path)).is_some_and(|found| !sources.is_data(found));
-            if let (false, Some(entry)) = (is_code, entry)
+            if read.is_query {
+                asked_about.insert(path);
+                continue;
+            }
+            if let Some(entry) = entry
                 && !is_in_left_out_code(files, left_out, file, read.operand)
             {
                 let module = path_of(file);
-                provider.embed_file_implicitly(entry, module, to_native(&path), is_query);
+                provider.embed_file_implicitly(entry, module, to_native(&path));
                 if read.is_listing && folders_embedded.insert((folder.to_vec(), path.clone())) {
                     for listed in provider.list_files_to_embed(to_native(&path), true) {
                         let from = (entry, module);
-                        if embed_unless_code(files, sources, provider, from, &listed, false) {
+                        if embed_unless_code(files, sources, provider, from, &listed) {
                             named_files.add(file, read.operand, listed);
                         }
                     }
@@ -900,9 +747,15 @@ fn warn_about_unembedded_reads(
             }
         }
         let analysis = files.analysis(file);
+        let started = (analysis.named_paths.iter()).filter(|it| it.is_needed_on_disk);
+        let started: FxHashSet<Atom> = started.map(|it| it.path).collect();
         for named in analysis.named_paths {
             let path = from_argument(folder, files.atoms.bytes(named.path));
-            if files.by_path.get(&path).is_none()
+            // `if (fs.existsSync(tool)) command = tool;` names a program to start.
+            let may_be_program = started.contains(&named.path)
+                || (named.callee.is_none() && asked_about.contains(&path));
+            if !may_be_program
+                && files.by_path.get(&path).is_none()
                 && !is_in_left_out_code(files, left_out, file, named.operand)
                 && provider.embed_named_file(path_of(file), to_native(&path))
             {
@@ -921,58 +774,38 @@ fn warn_about_unembedded_reads(
             }
             let is_query = analysis.path_queries.binary_search(&operand).is_ok();
             let start = (folder.to_vec(), pattern.start.clone());
-            if !patterns_embedded.insert((start, suffix.to_vec(), is_query)) {
+            if is_query || !patterns_embedded.insert((start, suffix.to_vec())) {
                 continue;
             }
             let from = (entry, path_of(file));
             let below = pattern.names_folder;
             for found in provider.list_files_to_embed(to_native(&pattern.folder), below) {
                 if pattern.matches(&found)
-                    && embed_unless_code(files, sources, provider, from, &found, is_query)
+                    && embed_unless_code(files, sources, provider, from, &found)
                 {
                     named_files.add(file, operand, found);
                 }
             }
         }
     }
-    let kept = files.compiled_files().iter().filter(|&&file| is_kept(file));
-    let module_paths: Vec<&[u8]> = kept.map(|&file| path_of(file)).collect();
-    let nearer = provider.fill_package_json_gaps(&module_paths);
-    // What is noted is still embedded: a `package.json` goes out again where a nearer one can't be embedded.
-    let is_noted = |path: &[u8]| lists_files && provider.is_embedded_implicitly(path, false);
-    for (file, operand, path) in searched.iter().filter(|it| is_noted(&it.2)) {
-        let span = Span::of_node(files.hir(*file), *file, NodeData::Expr(*operand));
-        let name = compute_display_path(project_root, path);
-        let code = Code::PackageJsonEmbeddedImplicitly;
-        diagnostics.add(Some(view), Diagnostic::new(code, Some(span), &[&name]));
-    }
-    for (path, found) in nearer.iter().filter(|it| is_noted(&it.0)) {
-        let name = compute_display_path(project_root, path);
-        let found = compute_display_path(project_root, found);
-        let code = Code::NearerPackageJsonEmbedded;
-        diagnostics.add(Some(view), Diagnostic::new(code, None, &[&name, &found]));
-    }
-    let manifests = searched.into_iter().map(|it| it.2);
-    let manifests = manifests.chain(nearer.into_iter().map(|it| it.0));
-    let mut noted: FxHashSet<Vec<u8>> = manifests.collect();
+    let mut noted: FxHashSet<Vec<u8>> = FxHashSet::default();
     let (mut created, mut listers) = (None, None);
     for &file in &files_that_name_paths {
         let folder = parent_directory(files.module(file).file_name());
         let mut names_build_paths = None;
         let reads = list_reads(file);
         let mut read_by = None;
+        let is_of_package = !provider.is_own_module_of_project(path_of(file));
         for read in &reads {
-            let (operand, path) = (read.operand, &read.path);
-            let is_query = read.is_query && !provider.is_searched_for(to_native(path));
+            let (operand, path, is_query) = (read.operand, &read.path, read.is_query);
             let code = files.by_path.get(path).filter(|it| !sources.is_data(*it));
             let is_code = code.is_some();
             let is_text = !(is_code && (is_query || read.is_listing));
-            if is_text && provider.is_embedded_implicitly(to_native(path), is_query) {
-                if !lists_files || is_in_left_out_code(files, left_out, file, operand) {
-                    continue;
-                }
-                if is_query {
-                    named_files.add(file, operand, to_native(path).to_vec());
+            if is_query && is_of_package {
+                continue;
+            }
+            if is_text && provider.is_embedded_implicitly(to_native(path)) {
+                if is_query || !lists_files || is_in_left_out_code(files, left_out, file, operand) {
                     continue;
                 }
                 let span = Span::of_node(files.hir(file), file, NodeData::Expr(operand));
@@ -1174,7 +1007,7 @@ fn find_folders_listed_in_part(
     let is_there = |path: &Vec<u8>| {
         let is_code = |found: FileId| !sources.is_data(found);
         files.by_path.get(&from_native(path)).is_some_and(is_code)
-            || provider.is_embedded_implicitly(path, false)
+            || provider.is_embedded_implicitly(path)
     };
     let is_in_part = |path: &[u8]| {
         let listed = provider
@@ -1357,11 +1190,10 @@ fn embed_unless_code(
     provider: &dyn SourceProvider,
     from: (&[u8], &[u8]),
     path: &[u8],
-    is_query: bool,
 ) -> bool {
     let found = files.by_path.get(&from_native(path));
     found.is_none_or(|found| sources.is_data(found))
-        && provider.embed_file_implicitly(from.0, from.1, path, is_query)
+        && provider.embed_file_implicitly(from.0, from.1, path)
 }
 
 /// In the executable `node:fs` lists every compiled file.

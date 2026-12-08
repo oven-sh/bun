@@ -99,8 +99,6 @@ diagnostic_codes! {
         WorkerFileFoundByName = 100167, Note, "The executable includes \"{0}\", which is named here, because a Worker may start from it";
         WorkerFilesFoundByName = 100168, Note, "The build can't tell which file each Worker starts from, so the executable includes these files that the program names: {0}";
         WorkerFileIsRefused = 100169, Warning, "\"{0}\" is compiled only because a Worker may start from it, and it can't be compiled: {1}. A Worker that loads it fails";
-        PackageJsonEmbeddedImplicitly = 100170, Note, "The executable embeds \"{0}\" because this reads a path that isn't known at build time";
-        NearerPackageJsonEmbedded = 100171, Note, "The executable embeds \"{0}\" because a search for the nearest package.json would otherwise find \"{1}\"";
         NamedPathNotEmbedded = 100172, Warning, "This passes \"{0}\" on to other code, but once the executable is moved, there is nothing at that path. Embed it with --asset {0}, or ship it next to the executable and find it through process.execPath";
         PathNeededOnDisk = 100173, Warning, "This looks for \"{0}\" on disk, and once the executable is moved, there is nothing there. Ship it next to the executable and find it through process.execPath";
         SearchMissesPackageJson = 100174, Warning, "This passes \"{0}\" on to other code, and the executable doesn't contain the nearest package.json above that path. Once the executable is moved, a search from there finds a different package.json, or none";

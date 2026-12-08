@@ -884,7 +884,7 @@ the program's manifest 7.8.9
     ]);
   }, 120_000);
 
-  test("--explain and the metafile list the files that a package's paths lead to", async () => {
+  test("--explain and the metafile list the files that a package reads", async () => {
     using dir = tempDir("aot-named-package-files-listed", {
       "app/package.json": `{ "name": "app" }`,
       "app/node_modules/named/package.json": `{ "name": "named", "version": "1.0.0", "main": "index.cjs" }`,
@@ -912,21 +912,17 @@ console.log(path.basename(named.helper), named.list(), named.part("a"), named.re
     const flags = ["--explain", "--metafile=" + metafile];
     const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs", ...flags);
     expect(plain.stdout).toBe("helper a.txt,b.txt part a read true\n");
-    expect(compiled).toEqual(plain);
+    expect(compiled).toEqual({ ...plain, stdout: "helper a.txt,b.txt part a read false\n" });
     const slashes = (text: string) => text.replaceAll("\\", "/");
     const notes = [...(built.stdout + built.stderr).matchAll(/note: TS100176: [^:\n]*: ([^\r\n]+)/g)];
     const below = "node_modules/named/";
     expect(notes.map(it => slashes(it[1])).sort()).toEqual([
-      below + "asked.txt",
-      below + "helper",
       `${below}list/a.txt, ${below}list/b.txt`,
       below + "parts/a.txt",
     ]);
     const inputs: Record<string, { bytes: number }> = JSON.parse(readFileSync(metafile, "utf8")).inputs;
     const sizes = Object.keys(inputs).map(name => `${slashes(name)} ${inputs[name].bytes}`);
     expect(sizes.filter(it => it.startsWith(below) && !/(index\.cjs|package\.json) /.test(it))).toEqual([
-      below + "asked.txt 5",
-      below + "helper 8",
       below + "list/a.txt 1",
       below + "list/b.txt 1",
       below + "parts/a.txt 6",
@@ -934,53 +930,62 @@ console.log(path.basename(named.helper), named.list(), named.part("a"), named.re
     ]);
   }, 120_000);
 
-  test("--explain and the metafile list the files that a package only tests for", async () => {
-    using dir = tempDir("aot-queried-package-files-listed", {
+  test("a file that a package doesn't read is neither embedded nor in the metafile", async () => {
+    using dir = tempDir("aot-unread-package-files", {
       "app/package.json": `{ "name": "app" }`,
       "app/node_modules/tester/package.json": `{ "name": "tester", "version": "1.0.0", "main": "index.cjs" }`,
       "app/node_modules/tester/index.cjs": `const fs = require("node:fs"), path = require("node:path");
 exports.exists = () => fs.existsSync(path.join(__dirname, "tested.txt"));
-exports.existsToo = () => fs.existsSync(path.join(__dirname, "tested.txt"));
-exports.size = () => fs.statSync(path.join(__dirname, "sized.txt")).size;
-exports.isReadable = () => !fs.accessSync(path.join(__dirname, "readable.txt"));
+exports.size = () => fs.statSync(path.join(__dirname, "sized.txt"), { throwIfNoEntry: false })?.size;
+const tool = path.join(__dirname, "xdg-open");
+exports.hasTool = async () => {
+  try {
+    await fs.promises.access(tool);
+    return true;
+  } catch {
+    return false;
+  }
+};
+let command;
+exports.start = async () => {
+  command = (await exports.hasTool()) ? tool : "xdg-open";
+  return path.isAbsolute(command);
+};
+exports.name = () => require("finder")(__dirname);
 exports.read = () => fs.existsSync(path.join(__dirname, "read.txt")) && fs.readFileSync(path.join(__dirname, "read.txt"), "utf8");
 `,
       "app/node_modules/tester/tested.txt": "tested",
       "app/node_modules/tester/sized.txt": "sized",
-      "app/node_modules/tester/readable.txt": "readable",
+      "app/node_modules/tester/xdg-open": "a tool",
+      "app/node_modules/finder/package.json": `{ "name": "finder", "main": "index.cjs" }`,
+      "app/node_modules/finder/index.cjs": `const fs = require("node:fs"), path = require("node:path");
+module.exports = folder => {
+  for (let current = folder; ; current = path.dirname(current)) {
+    const manifest = path.join(current, "package.json");
+    if (fs.existsSync(manifest)) return JSON.parse(fs.readFileSync(manifest, "utf8")).name;
+    if (current === path.dirname(current)) return "none";
+  }
+};
+`,
       "app/node_modules/tester/read.txt": "read",
-      "app/node_modules/tester/unnamed.txt": "nobody names it",
       "app/main.mjs": `import tester from "tester";
-console.log(tester.exists(), tester.existsToo(), tester.size(), tester.isReadable(), tester.read());
+console.log(tester.exists(), tester.size(), await tester.start(), tester.name(), tester.read());
 `,
     });
     const metafile = join(String(dir), "meta.json");
     const flags = ["--explain", "--metafile=" + metafile];
     const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs", ...flags);
-    expect(plain.stdout).toBe("true true 5 true read\n");
-    expect(compiled).toEqual(plain);
-    const slashes = (text: string) => text.replaceAll("\\", "/");
-    const notes = [...(built.stdout + built.stderr).matchAll(/note: TS100176: [^:\n]*: ([^\r\n]+)/g)];
-    const below = "node_modules/tester/";
-    expect(notes.map(it => slashes(it[1])).sort()).toEqual([
-      below + "readable.txt",
-      below + "sized.txt",
-      below + "tested.txt",
+    expect(plain.stdout).toBe("true 5 true tester read\n");
+    expect(compiled).toEqual({ ...plain, stdout: "false undefined false none read\n" });
+    expect(warnings(built).filter(it => /TS100098|TS100166|TS10017\d/.test(it))).toEqual([
+      "note TS100166 node_modules/tester/read.txt",
     ]);
-    type Metafile = {
-      inputs: Record<string, { bytes: number }>;
-      outputs: Record<string, { bytes: number; inputs: Record<string, { bytesInOutput: number }> }>;
-    };
-    const { inputs, outputs }: Metafile = JSON.parse(readFileSync(metafile, "utf8"));
-    const [output] = Object.values(outputs);
-    const sizes = Object.keys(inputs).map(
-      name => `${slashes(name)} ${inputs[name].bytes} ${output.inputs[name].bytesInOutput}`,
-    );
-    expect(sizes.filter(it => it.startsWith(below) && it.includes(".txt "))).toEqual([
-      below + "read.txt 4 0",
-      below + "readable.txt 8 0",
-      below + "sized.txt 5 0",
-      below + "tested.txt 6 0",
+    const { inputs } = JSON.parse(readFileSync(metafile, "utf8"));
+    const listed = Object.keys(inputs).map(name => name.replaceAll("\\", "/"));
+    expect(listed.filter(name => name.startsWith("node_modules/")).sort()).toEqual([
+      "node_modules/finder/index.cjs",
+      "node_modules/tester/index.cjs",
+      "node_modules/tester/read.txt",
     ]);
   }, 120_000);
 
@@ -1088,7 +1093,7 @@ the application's file by a link in a package ENOENT
     120_000,
   );
 
-  test("a file that is only asked about has its bytes where a path is unknown, and one read on another platform is not there", async () => {
+  test("a file that is only asked about or read on another platform is not there", async () => {
     const elsewhere = isWindows ? "linux" : "win32";
     using dir = tempDir("aot-package-files-only-asked-about", {
       "app/node_modules/starter/package.json": `{ "name": "starter", "main": "index.cjs" }`,
@@ -1132,20 +1137,19 @@ console.log("imported, it answers as a file that is left out", (await load("clie
 `,
     });
     const { plain, built, compiled } = await bothWays(String(dir), "./main.mjs");
-    const read = `a script that is tested for true\na library asked about in front of the read true\nand read 14\nopened yes\nread on another platform not here\n`;
-    const asked = `a program that is tested for true\nits size 12\nmay it be read yes\n${read}`;
+    const read = `a library asked about in front of the read true\nand read 14\nopened yes\nread on another platform not here\n`;
+    const asked = `a program that is tested for true\nits size 12\nmay it be read yes\na script that is tested for true\n${read}`;
     // Windows has no Bun.mmap(), whose error has no code.
     const mapped = (answer: string) => `the program, mapped ${isWindows ? undefined : answer}`;
     expect(plain.stdout).toBe(
       `${asked}is that file there true\nthe program's bytes MZ a program\nthe script's bytes a script\n${mapped("12")}\nit is listed helper.bin\nimported, it answers as a file that is left out false\n`,
     );
-    // The program reads paths that aren't known, so what it finds there can be read. A program of machine code isn't there, and that is told.
     expect(compiled).toEqual({
-      stdout: `a program that is tested for false\nits size ENOENT\nmay it be read ENOENT\n${read}is that file there false\nthe program's bytes ENOENT\nthe script's bytes a script\n${mapped("ENOENT")}\nit is listed ENOENT\nimported, it answers as a file that is left out false\n`,
+      stdout: `a program that is tested for false\nits size ENOENT\nmay it be read ENOENT\na script that is tested for false\n${read}is that file there false\nthe program's bytes ENOENT\nthe script's bytes ENOENT\n${mapped("ENOENT")}\nit is listed ENOENT\nimported, it answers as a file that is left out true\n`,
       stderr: "",
       exitCode: 0,
     });
-    expect(warnings(built)).toEqual(Array(3).fill("warn TS100098 node_modules/starter/vendor/helper.bin"));
+    expect(warnings(built)).toEqual([]);
   }, 120_000);
 
   // Whoever may open every file sees no difference.
@@ -1177,7 +1181,7 @@ say("and read", keeper.readOther);
       const { plain, built, compiled } = await bothWays(String(dir), "./main.mjs");
       expect(plain.stdout).toBe("asked about true\nread EACCES\nanother asked about true\nand read EACCES\n");
       expect(compiled).toEqual({
-        stdout: "asked about true\nread ENOENT\nanother asked about true\nand read ENOENT\n",
+        stdout: "asked about false\nread ENOENT\nanother asked about false\nand read ENOENT\n",
         stderr: "",
         exitCode: 0,
       });
@@ -1611,7 +1615,13 @@ exports.save = text => Bun.write(Bun.file(path.join(__dirname, "saved.txt")), te
 import path from "node:path";
 import served from "served";
 ${say}
-for (const [label, ask] of Object.entries(served.asks)) console.log(label, await ask());
+for (const [label, ask] of Object.entries(served.asks)) {
+  try {
+    console.log(label, await ask());
+  } catch (error) {
+    console.log(label, error.code);
+  }
+}
 const page = new Response(Bun.file(path.join(import.meta.dirname, "page.html")));
 console.log("the program's own page", await page.text().catch(error => error.code));
 // The build cannot see these names, so they are no reads that it knows.
@@ -1623,12 +1633,13 @@ say("the program's own file by its real path", () => fs.readFileSync(fs.realpath
 `,
     });
     const { plain, built, compiled } = await bothWays(String(dir), "./main.mjs");
-    const asked = `the size of a file object 5\na slice of one slic\na response made of one sent\nthe real path real.txt\nthe first of two that is there present.txt\nthe first of a named list named.txt\nthe first of a list that grows pushed.txt\na read of the first that is there first\nreads of all that are there every\nthe first of a list of joined names joined.txt\na read of the real path resolved\nof one asked for as text as text\nof the native one native\nof a URL's url\n`;
+    const answers = (real: string, present: string, named: string, joined: string) =>
+      `the size of a file object 5\na slice of one slic\na response made of one sent\nthe real path ${real}\nthe first of two that is there ${present}\nthe first of a named list ${named}\nthe first of a list that grows pushed.txt\na read of the first that is there first\nreads of all that are there every\nthe first of a list of joined names ${joined}\na read of the real path resolved\nof one asked for as text as text\nof the native one native\nof a URL's url\n`;
     expect(plain.stdout).toBe(
-      `${asked}the program's own page a page\nis what is only written there true\nthe bytes of what is only asked about real\nit can save function\nthe program's own file by its real path own\n`,
+      `${answers("real.txt", "present.txt", "named.txt", "joined.txt")}the program's own page a page\nis what is only written there true\nthe bytes of what is only asked about real\nit can save function\nthe program's own file by its real path own\n`,
     );
     expect(compiled).toEqual({
-      stdout: `${asked}the program's own page ENOENT\nis what is only written there false\nthe bytes of what is only asked about real\nit can save function\nthe program's own file by its real path ENOENT\n`,
+      stdout: `${answers("ENOENT", "none", "none", "none")}the program's own page ENOENT\nis what is only written there false\nthe bytes of what is only asked about ENOENT\nit can save function\nthe program's own file by its real path ENOENT\n`,
       stderr: "",
       exitCode: 0,
     });

@@ -6706,12 +6706,14 @@ impl<'p, 's> Checker<'p, 's> {
             Some(from) if !flow => depth.max(from.saturating_sub(1)),
             _ => depth,
         });
-        // `checkExpressionCached` doesn't check it again, so it's valid until the query at which the cycle closed ends.
+        // `checkExpressionCached` doesn't check it again, so it's valid until the query at which the cycle closed ends. With
+        // stale entries on `typeResolutions`, it's another query that finds the cycle.
         let scope = match from {
             Some(from)
                 if !flow
                     && from != 0
                     && self.rejected_at < frame.serial
+                    && self.stale_resolutions.is_empty()
                     && scope == Some(from)
                     && self.is_assigned_in_expression(q) =>
             {

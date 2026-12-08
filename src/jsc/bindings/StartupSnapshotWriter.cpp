@@ -604,10 +604,13 @@ public:
         JSValue first = callFrame->argument(0);
         JSValue subject = call.thisValue.isObject() && !nameOf.contains(call.thisValue.asCell()) ? call.thisValue : first.inherits<WebCore::JSEventTarget>() ? first
                                                                                                                                                              : JSValue();
-        for (auto value : call.arguments) {
+        auto keep = [&](JSValue value) {
             if (value.isCell() && value != subject && keptByRecorder.add(value.asCell()).isNewEntry)
                 gcProtect(value);
-        }
+        };
+        keep(call.thisValue);
+        for (auto value : call.arguments)
+            keep(value);
         if ((call.hasSubject = !!subject))
             call.subject = asObject(subject);
         calls.append(WTF::move(call));
@@ -2306,6 +2309,13 @@ private:
             putFields(operations, state);
         } else if (!std::exchange(m_items[item].hasWaited, true) && (cell->inherits<WebCore::JSAbortSignal>() || cell->inherits<WebCore::JSURLSearchParams>() || cell->inherits<WebCore::JSMIMEParams>())) {
             // How it is made depends on whether the object it is a part of is there.
+            // What it holds may be all that leads to that object. These operations are only made to get there.
+            for (auto& slot : state.properties) {
+                if (!(slot.attributes & PropertyAttribute::CustomAccessor))
+                    putProperty(operations, slot);
+            }
+            putElements(operations, cell, state);
+            putListeners(operations, {}, state.inner);
             return m_parts.append(item);
         } else {
             isSupported = isNative = cell->isObject() && describeNative(item, record, needs);

@@ -275,6 +275,27 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
       `timer.ref(); return new Promise(resolve => (fire = resolve)).finally(() => timer.close())`,
       ["a", null, "c"],
     ],
+    [
+      "calls a native setter on a string, a symbol and a BigInt",
+      `let count = 0;
+      for (const make of [String, Symbol, BigInt])
+        process.addUncaughtExceptionCaptureCallback.call(make(2 ** 70), () => ++count === 3);`,
+      `setImmediate(() => { throw new Error("a"); }); await new Promise(setImmediate); return count`,
+      3,
+    ],
+    [
+      "keeps an object only through a part of it",
+      `const signal = (() => {
+        const controller = new AbortController();
+        controller.signal.addEventListener("stop", () => controller.abort(1));
+        return controller.signal;
+      })();
+      const query = (url => Object.assign(url.searchParams, { url }))(new URL("http://a/?b=1"));
+      const params = (type => Object.assign(type.params, [type]))(new (require("util").MIMEType)("a/b;c=1"));`,
+      `signal.dispatchEvent(new Event("stop")); query.set("b", 2); params.set("c", 2);
+      return [signal.reason, query.url.href, String(params[0])]`,
+      [1, "http://a/?b=2", "a/b;c=2"],
+    ],
   ])("a builder that %s", async (_, builder, main, expected) => {
     using dir = tempDir("snapshot", { "builder.js": withMain(builder, main) });
     expect(await build(String(dir))).toMatchObject({ stderr: "", exitCode: 0 });

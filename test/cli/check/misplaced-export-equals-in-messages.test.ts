@@ -1,5 +1,5 @@
 // Whatever resolves a misplaced `export =` first reports its missing name, and a missing name elsewhere does, where TypeScript
-// looks for names like it. Two messages deep, where an error is discarded, the name of the `export =` is never reported.
+// looks for names like it. Two messages deep, TypeScript 7.0 discards the error. A missing name that's looked up there is reported here.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -15,7 +15,7 @@ const compilerOptions = {
 };
 
 type Case = { name: string; text: string; errors: string[] };
-// The errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.0.2, and those that it discards.
 const cases: Case[] = [
   {
     name: "a function with a `with` statement",
@@ -210,6 +210,7 @@ class C {
     errors: [
       "a.ts(5,19): error TS2577: Return type annotation circularly references itself.",
       "a.ts(5,30): error TS2339: Property 'a' does not exist on type '{ (): any; (x: any): any; }'.",
+      "a.ts(6,26): error TS2693: 'I' only refers to a type, but is being used as a value here.",
       "a.ts(11,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(11,12): error TS2304: Cannot find name 'absent'.",
     ],
@@ -330,6 +331,7 @@ function f<T extends (typeof f)[''] = import('./a')>() {}
 `,
     errors: [
       "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,12): error TS2304: Cannot find name 'y'.",
       "b.ts(2,22): error TS2313: Type parameter 'T' has a circular constraint.",
       "b.ts(2,33): error TS2339: Property '' does not exist on type '<T = any>() => void'.",
     ],
@@ -406,6 +408,7 @@ function f<T extends (typeof f)[''] = import('./a')>() {}
 `,
     errors: [
       "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,12): error TS2304: Cannot find name 'y'.",
       "b.ts(2,22): error TS2313: Type parameter 'T' has a circular constraint.",
       "b.ts(2,33): error TS2339: Property '' does not exist on type '<T = any>() => void'.",
     ],
@@ -420,6 +423,7 @@ export { x } from './a';
 `,
     errors: [
       "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,12): error TS2304: Cannot find name 'y'.",
       "b.ts(1,22): error TS2313: Type parameter 'T' has a circular constraint.",
       "b.ts(1,33): error TS2339: Property '' does not exist on type '<T = any>() => void'.",
       `b.ts(2,10): error TS2305: Module '"./a"' has no exported member 'x'.`,
@@ -435,6 +439,7 @@ import x = require('./a');
 `,
     errors: [
       "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,12): error TS2304: Cannot find name 'y'.",
       "b.ts(1,22): error TS2313: Type parameter 'T' has a circular constraint.",
       "b.ts(1,33): error TS2339: Property '' does not exist on type '<T = any>() => void'.",
       `b.ts(2,1): error TS1202: Import assignment cannot be used when targeting ECMAScript modules. Consider using 'import * as ns from "mod"', 'import {a} from "mod"', 'import d from "mod"', or another module format instead.`,
@@ -460,6 +465,7 @@ export {};
     errors: [
       "a.ts(4,19): error TS2577: Return type annotation circularly references itself.",
       "a.ts(4,30): error TS2339: Property 'a' does not exist on type '{ (): any; (x: any): any; }'.",
+      "a.ts(5,26): error TS2304: Cannot find name 'missing'.",
       "a.ts(10,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(10,12): error TS2304: Cannot find name 'absent'.",
     ],
@@ -483,6 +489,7 @@ class C {
     errors: [
       "a.ts(4,19): error TS2577: Return type annotation circularly references itself.",
       "a.ts(4,30): error TS2339: Property 'a' does not exist on type '{ (): any; (x: any): any; }'.",
+      "a.ts(5,26): error TS2304: Cannot find name 'missing'.",
       "a.ts(10,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(10,12): error TS2304: Cannot find name 'absent'.",
     ],
@@ -506,6 +513,7 @@ class C {
     errors: [
       "a.ts(4,19): error TS2577: Return type annotation circularly references itself.",
       "a.ts(4,30): error TS2339: Property 'a' does not exist on type '{ (): any; (x: any): any; }'.",
+      "a.ts(5,26): error TS2304: Cannot find name 'missing'.",
       "a.ts(10,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(10,12): error TS2304: Cannot find name 'absent'.",
       `b.ts(1,1): error TS1202: Import assignment cannot be used when targeting ECMAScript modules. Consider using 'import * as ns from "mod"', 'import {a} from "mod"', 'import d from "mod"', or another module format instead.`,
@@ -530,6 +538,7 @@ class C {
     errors: [
       "a.ts(4,19): error TS2577: Return type annotation circularly references itself.",
       "a.ts(4,30): error TS2339: Property 'a' does not exist on type '{ (): any; (x: any): any; }'.",
+      "a.ts(5,26): error TS2304: Cannot find name 'missing'.",
       "a.ts(10,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(10,12): error TS2304: Cannot find name 'absent'.",
       `b.ts(1,10): error TS2305: Module '"./a"' has no exported member 'x'.`,

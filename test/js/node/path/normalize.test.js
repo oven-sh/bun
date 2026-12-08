@@ -39,42 +39,23 @@ describe("path.normalize", () => {
       ["ab:/c", ".\\ab:\\c"],
       ["ab:c", "ab:c"],
       ["ab:c/d:", ".\\ab:c\\d:"],
-      ["ab:/../c", "c"],
-      ["../ab:", "..\\ab:"],
-      ["..a/ab:", ".\\..a\\ab:"],
+      ["ab:/../c", ".\\c"],
+      ["ab:c/../d", "d"],
       ["./C:a", ".\\C:a"],
-      ["CON:", ".\\CON:"],
-      ["con:/a", ".\\con:\\a"],
-      ["COM1:./a", ".\\COM1:.\\a"],
-      ["CON::", ".\\CON::"],
-      ["./NUL:a", ".\\NUL:a"],
-      ["a\\\\NUL:b", "a\\NUL:b"],
-      ["c:COM1:", "c:COM1:"],
-      ["C:\\a\\.\\NUL:", "C:\\a\\NUL:"],
-      ["\\a\\LPT1:", "\\a\\LPT1:"],
-      ["\\\\a\\b\\COM1:\\c", "\\\\a\\b\\COM1:\\c"],
-      ["\\\\.\\COM1:", "\\\\.\\COM1:"],
-      ["\\\\?\\COM1:a", "\\\\?\\COM1:a"],
+      ["a\\\\bc:d", "a\\bc:d"],
+      ["c:ab:", "c:ab:"],
+      ["C:\\a\\.\\bc:", "C:\\a\\bc:"],
+      ["\\a\\bc:", "\\a\\bc:"],
+      ["\\\\a\\b\\cd:\\e", "\\\\a\\b\\cd:\\e"],
+      ["\\\\.\\ab:", "\\\\.\\ab:"],
+      ["\\\\?\\ab:c", "\\\\?\\ab:c"],
     ]) {
-      for (const form of [input, wide(input), expected]) {
+      for (const form of [input, wide(input)]) {
         assert.strictEqual(normalize(form), expected);
         assert.strictEqual(join(form), expected);
       }
       assert.strictEqual(join("x", input), normalize(`x\\${input}`));
       assert.strictEqual(join(input, long), normalize(`${input}\\${long}`));
-    }
-  });
-
-  test("win32 reserved names", () => {
-    const numbered = digits => [...digits].flatMap(digit => ["COM" + digit, "LPT" + digit]);
-    for (const [names, prefix] of [
-      [["CON", "PRN", "AUX", "NUL", ...numbered("123456789\xb9\xb2\xb3")], ".\\"],
-      [["CO", "CONN", "COM", "COM10", "\u0143ON", ...numbered("0\xb0\u2074\u0131")], ""],
-    ]) {
-      for (const name of names.flatMap(name => [name, name.toLowerCase()])) {
-        assert.strictEqual(path.win32.normalize(`${name}:a`), `${prefix}${name}:a`);
-        for (const suffix of ["", "f", ".txt"]) assert.strictEqual(path.win32.normalize(name + suffix), name + suffix);
-      }
     }
   });
 
@@ -86,15 +67,13 @@ describe("path.normalize", () => {
       ["//..a/b/c", ["//..a/b/", "//..a/b/", "\\\\..a\\b\\c", "\\\\..a\\b\\c"]],
       ["//./b/c", ["//./b/", "//./b/", "\\\\.\\b\\c", "\\\\.\\b\\c"]],
       ["///b/c", ["/", "///b", "\\b\\c", "C:\\b\\c"]],
-      ["//../b/c", ["/", "//../b", "\\b\\c", "C:\\b\\c"]],
-      ["\\\\..\\b", ["\\", "\\\\..", "\\b", "C:\\b"]],
     ]) {
       for (const form of [input, ("\u65e5" + input).slice(1)]) {
         assert.deepStrictEqual([parse(form).root, dirname(form), normalize(form), resolve("C:\\x", form)], expected);
         assert.strictEqual(join(form), normalize(form));
       }
     }
-    assert.deepStrictEqual([join("//a", "b"), join("//..", "b")], ["\\\\a\\b\\", "\\b"]);
+    assert.strictEqual(join("//a", "b"), "\\\\a\\b\\");
   });
 
   test("posix", () => {

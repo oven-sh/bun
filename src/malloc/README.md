@@ -53,14 +53,19 @@ The scavenger's thread purges slices that have been free for `purge_delay`. A th
 `mi_on_thread_idle_start`, and the scavenger _sweeps_ it while it sleeps: it releases the thread's empty pages and discards
 the free parts of the others (`sweep.rs`).
 
+A purge of many slices also discards their bitmaps and page records. They stay mapped, and a stale reference reads
+zeros. The records of heaps and threads are only kept for reuse.
+
 ## Running out of address space
 
 4 MiB of the first arena are kept for slabs, and used when nothing else is left. JavaScript can catch the failure of a large
-buffer, and the garbage collector then needs small blocks that it cannot do without.
+buffer, and the garbage collector then needs small blocks that it cannot do without. New records then come from free
+slices, between guard pages.
 
 ## Locks
 
-No fast path takes one. `thread::fork` has all of them in the order in which they nest.
+No fast path takes one. `thread::fork` has all of them in the order in which they nest. The first allocation of
+the process registers its handlers, so no other thread may `fork` during that one.
 
 ## `unsafe`
 

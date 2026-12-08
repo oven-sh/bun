@@ -153,9 +153,12 @@ pub(crate) fn sweep_again(thread: &Thread) {
 pub(crate) fn sweep_this_thread() {
     let thread = os::tls::get();
     if thread.is_started() {
+        let is_busy = os::now() < thread.next_epoch_at.get() + interval();
         sweep::run(thread, false, &|| false);
-        if STATE.get() != STARTED {
-            purge_at_once();
+        match STATE.get() {
+            STARTED => {}
+            _ if is_busy => purge_if_due(),
+            _ => purge_at_once(),
         }
     }
 }

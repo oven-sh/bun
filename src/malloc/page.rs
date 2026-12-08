@@ -19,7 +19,7 @@ use crate::{bits, huge, map, os, slab};
 pub(crate) struct Page {
     /// Has the page in a shard, and frees in it with plain stores. None for an orphan.
     pub(crate) thread: Link<Thread>,
-    /// Stays with the record between pages, its words all zeros.
+    /// Stays with the record until its slice is purged, its words all zeros between pages.
     bitmap: Link<Bitmap>,
     slice: AtomicU32,
     /// 0 unless this is a slab, which keeps `free` off its fast path.
@@ -98,6 +98,21 @@ impl Page {
             self.bitmap.set(Some(new));
         }
         true
+    }
+
+    /// For the record of a slice that the caller took and that has no page. Returns whether it has none now.
+    pub(crate) fn give_back_bitmap(&self) -> bool {
+        let bitmap = self.bitmap.get_relaxed();
+        if bitmap.is_some_and(|it| bitmap::give_back(it, self.bitmap_order())) {
+            self.bitmap.set_relaxed(None);
+        }
+        self.bitmap.get_relaxed().is_none()
+    }
+
+    /// The record of a page that ended may have lost its own.
+    #[inline(always)]
+    fn bitmap(&self) -> &'static Bitmap {
+        self.bitmap.get().unwrap_or(&bitmap::EMPTY)
     }
 
     #[inline]
@@ -281,20 +296,20 @@ impl Page {
 
     #[inline(always)]
     pub(crate) fn words(&self) -> &'static Words {
-        let [_, _, words @ ..] = self.bitmap.get().expect("a page has a bitmap");
+        let [_, _, words @ ..] = self.bitmap();
         words
     }
 
     /// Frees by `thread` until the page may belong on another list. For an orphan, see `abandon_for_now`.
     #[inline(always)]
     pub(crate) fn countdown(&self) -> &'static AtomicU64 {
-        self.countdown_and_words().expect("a page has a bitmap").0
+        &self.bitmap()[0]
     }
 
     /// The units of a slab that may be resident.
     #[inline(always)]
     pub(crate) fn resident(&self) -> &'static AtomicU64 {
-        &self.bitmap.get().expect("a page has a bitmap")[1]
+        &self.bitmap()[1]
     }
 
     #[inline(always)]

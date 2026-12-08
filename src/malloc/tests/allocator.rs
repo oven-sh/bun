@@ -254,6 +254,29 @@ fn threads_free_each_others_blocks_in_a_heap() {
     });
 }
 
+/// A batch is long enough for its records and bitmaps to go back to the system.
+#[test]
+#[cfg(not(miri))]
+fn threads_free_each_others_batches_and_purge() {
+    let shared = AtomicPtr::new(Box::into_raw(Box::<Vec<Block>>::default()));
+    let replace = |new| {
+        // SAFETY: it holds a box until the last call, and the swap gave that to this thread alone.
+        let old = unsafe { Box::from_raw(shared.swap(new, AcqRel)) };
+        old.into_iter().for_each(Block::free);
+    };
+    let lane = &|seed| {
+        let mut random = Random(seed);
+        for _ in 0..steps() / 2000 {
+            let size = [2000, 9000, 30_000, 200_000, 700_000][random.below(5)];
+            let batch = (0..12 * MIB / size).map(|_| Block::mark(mi_malloc(size), 1000));
+            replace(Box::into_raw(Box::new(batch.collect())));
+            mi_collect(true);
+        }
+    };
+    thread::scope(|scope| (0..4).for_each(|seed| drop(scope.spawn(move || lane(seed)))));
+    replace(ptr::null_mut());
+}
+
 #[test]
 fn freeing_the_blocks_of_ended_threads_releases_every_page() {
     let size = if cfg!(miri) { 2 * MIB } else { 256 * MIB };
@@ -713,6 +736,8 @@ mod system {
 
     #[test]
     fn a_forked_child_can_use_what_other_threads_were_using() {
+        // The first allocation of the process registers the fork handlers.
+        free(mi_malloc(8));
         let slots = slots();
         thread::scope(|scope| {
             let others = scope.spawn(|| exchange_on_threads(mi_heap_main(), &slots));
@@ -734,6 +759,35 @@ mod system {
             }
         });
         free_all(slots);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn purged_memory_can_be_reused_without_any_address_space_left() {
+        let body = || {
+            let blocks: Vec<_> = (0..12_000).map(|_| mi_malloc(16_000)).collect();
+            let nothing = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: the pointer outlives the call.
+            unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const nothing) };
+            // Uses up the room for records.
+            _ = (0..2000).all(|_| mi_heap_new().is_some());
+            blocks.iter().copied().for_each(free);
+            mi_collect(true);
+            (0..blocks.len() * 9 / 10).all(|_| !mi_malloc(16_000).is_null())
+        };
+        free(mi_malloc(8));
+        let mut status = -1;
+        // SAFETY: the child exits without unwinding.
+        unsafe {
+            match libc::fork() {
+                0 => libc::_exit((!body()).into()),
+                child => libc::waitpid(child, &raw mut status, 0),
+            }
+        };
+        assert_eq!(status, 0);
     }
 
     #[cfg(target_os = "linux")]

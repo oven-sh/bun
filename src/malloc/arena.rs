@@ -8,7 +8,8 @@ use crate::class::SLICE;
 use crate::lock::Lock;
 use crate::meta::{self, Record};
 use crate::options::Opt;
-use crate::{bits, os, report, scavenger, stats};
+use crate::page::Page;
+use crate::{bitmap, bits, map, os, report, scavenger, stats};
 
 /// A page's record has 32 bits for the number of its slice.
 pub(crate) const ADDRESS_LIMIT: usize = SLICE << 32;
@@ -42,9 +43,50 @@ impl Record for Group {}
 struct Summary {
     may_be_dirty: AtomicU64,
     full: AtomicU64,
+    misses: Misses,
 }
 
 impl Record for Summary {}
+
+/// For each `Want`, a length of which no run starts in a summary's groups, or 0. Above those, a flag and a version.
+#[repr(align(64))]
+struct Misses(AtomicU64);
+
+impl Misses {
+    /// A longer run could be completed by a release beyond the next summary.
+    const LONGEST: usize = 64 * 64;
+    const BITS: usize = 13;
+    const IS_WATCHED: u64 = 1 << (3 * Misses::BITS);
+
+    /// Does not call `search` if that failed twice since the last `forget`.
+    #[inline]
+    fn find(&self, count: usize, want: Want, search: impl Fn() -> Option<usize>) -> Option<usize> {
+        let shift = want as usize * Misses::BITS;
+        let (state, mask) = (self.0.load(SeqCst), bits::below(Misses::BITS) << shift);
+        if (1..=count as u64).contains(&((state & mask) >> shift)) {
+            return None;
+        }
+        let found = search();
+        if found.is_none() && count <= Misses::LONGEST {
+            // A release during the search only changed the version if the flag was already set.
+            let next = match state & Misses::IS_WATCHED {
+                0 => state | Misses::IS_WATCHED,
+                _ => (state & !mask) | ((count as u64) << shift),
+            };
+            _ = self.0.compare_exchange(state, next, SeqCst, Relaxed);
+        }
+        found
+    }
+
+    #[inline]
+    fn forget(&self) {
+        let next_version = |state: u64| {
+            let low = 2 * Misses::IS_WATCHED - 1;
+            (state & Misses::IS_WATCHED != 0).then(|| (state | low).wrapping_add(1))
+        };
+        _ = self.0.try_update(SeqCst, SeqCst, next_version);
+    }
+}
 
 pub struct Arena {
     start: usize,
@@ -156,9 +198,6 @@ impl Home {
             let move_to = |arena: &'static Arena, index: usize| {
                 let group = &arena.groups[index];
                 let available = group.available(want);
-                if available == 0 {
-                    arena.skip_from_now_on(index, want);
-                }
                 bits::first(bits::run_starts(available, least))?;
                 if group.is_a_home.get() || group.is_a_home.swap(true, Relaxed) {
                     let is_worth_it =
@@ -170,13 +209,24 @@ impl Home {
                 self.group.set(index);
                 take(arena, index)
             };
+            let search = |arena: &'static Arena, summary: usize| {
+                let first = arena.find_from(summary, least, want)?;
+                let mut groups = arena
+                    .candidates(summary, want)
+                    .filter(|&it| it >= first / 64);
+                groups.find_map(|it| move_to(arena, it)).or_else(|| {
+                    // Nothing else would take a run across two groups, and every search would stop at it.
+                    let is_taken = first % 64 + least > 64 && arena.try_take(first, least);
+                    is_taken.then_some((arena, (first, least)))
+                })
+            };
             let at_home = self
                 .arena
                 .get()
                 .and_then(|arena| take(arena, self.group.get()));
             let mut shared = all().filter(|arena| !arena.is_exclusive);
             at_home.or_else(|| {
-                shared.find_map(|arena| arena.candidates(want).find_map(|it| move_to(arena, it)))
+                shared.find_map(|arena| (0..arena.summaries.len()).find_map(|it| search(arena, it)))
             })
         })
     }
@@ -278,8 +328,8 @@ impl Arena {
         let end = start.checked_add(size).filter(|&it| it <= ADDRESS_LIMIT)?;
         let start = start.next_multiple_of(SLICE);
         let slices = Some(end.checked_sub(start)? / SLICE).filter(|&it| it > 0)?;
-        let groups = meta::zeroed_slice::<Group>(slices.div_ceil(64))?;
-        let summaries = meta::zeroed_slice::<Summary>(groups.len().div_ceil(64))?;
+        let groups = meta::zeroed_slice::<Group>(slices.div_ceil(64), 1)?;
+        let summaries = meta::zeroed_slice::<Summary>(groups.len().div_ceil(64), 1)?;
         let beyond = |count: usize| !bits::below((count - 1) % 64 + 1);
         groups.last()?.used.set(beyond(slices));
         summaries.last()?.full.set(beyond(groups.len()));
@@ -354,15 +404,12 @@ impl Arena {
     }
 
     #[inline]
-    fn candidates(&self, want: Want) -> impl Iterator<Item = usize> {
-        let summaries = self.summaries.iter().enumerate();
-        summaries.flat_map(move |(index, summary)| {
-            let groups = match want {
-                Want::Dirty => summary.may_be_dirty.load(SeqCst),
-                Want::Sparse | Want::Any => !summary.full.load(SeqCst),
-            };
-            bits::ones(groups).map(move |bit| index * 64 + bit)
-        })
+    fn candidates(&self, summary: usize, want: Want) -> impl Iterator<Item = usize> {
+        let groups = match want {
+            Want::Dirty => self.summaries[summary].may_be_dirty.load(SeqCst),
+            Want::Sparse | Want::Any => !self.summaries[summary].full.load(SeqCst),
+        };
+        bits::ones(groups).map(move |bit| summary * 64 + bit)
     }
 
     /// Takes the group out of the summary, unless a slice was freed meanwhile.
@@ -391,21 +438,38 @@ impl Arena {
             set_bits(&summary.may_be_dirty, bit);
             scavenger::schedule_purge();
         }
+        let with_previous = &self.summaries[(group / 64).saturating_sub(1)..=group / 64];
+        with_previous.iter().for_each(|it| it.misses.forget());
     }
 
     #[inline]
     fn find(&self, count: usize, want: Want) -> Option<usize> {
+        (0..self.summaries.len()).find_map(|summary| self.find_from(summary, count, want))
+    }
+
+    /// `None` only if no run of `count` slices starts in the summary's groups.
+    #[inline]
+    fn find_from(&self, summary: usize, count: usize, want: Want) -> Option<usize> {
+        self.candidates(summary, want).next()?;
+        (self.summaries[summary].misses).find(count, want, || self.scan(summary, count, want))
+    }
+
+    fn scan(&self, summary: usize, count: usize, want: Want) -> Option<usize> {
         // The available slices that reach the end of the last group looked at.
         let mut run = 0..0;
-        for group in self.candidates(want) {
+        let end = (summary + 1) * 64;
+        for group in self.candidates(summary, want).chain(end..self.groups.len()) {
+            let base = group * 64;
+            if run.end != base {
+                run = base..base;
+            }
+            if run.start >= end * 64 {
+                break;
+            }
             let available = self.groups[group].available(want);
             if available == 0 {
                 self.skip_from_now_on(group, want);
                 continue;
-            }
-            let base = group * 64;
-            if run.end != base {
-                run = base..base;
             }
             if run.len() + available.trailing_ones() as usize >= count {
                 return Some(run.start);
@@ -542,6 +606,7 @@ impl Arena {
             clean += bits::count(part.mask & !dirty);
             if Opt::PurgeDelay.get() == 0 && !self.is_pinned {
                 self.purge_taken(part.group, dirty);
+                bitmap::purge();
             }
         }
         stats::COMMITTED.sub(clean * SLICE);
@@ -551,11 +616,16 @@ impl Arena {
     /// `mask` has dirty slices that the caller took and that hold no block.
     fn purge_taken(&self, index: usize, mask: u64) {
         let group = &self.groups[index];
+        // A few bitmaps free no system page, and their next thread would compete with their last for cache lines.
+        let takes_bitmaps = bits::count(mask) >= 16 || Opt::PurgeDelay.get() == 0;
         for run in bits::runs(mask) {
             let start = self.start + index * GROUP + run.start * SLICE;
             let (size, mask) = (run.len() * SLICE, bits::range(run.start, run.end));
             // SAFETY: the slices are in the arena, and only the caller can hand them out.
             let purged = unsafe { os::purge(start, size, Opt::PurgeDecommits.is_on()) };
+            if takes_bitmaps {
+                map::records(start, run.len()).for_each(|it| _ = it.give_back_bitmap());
+            }
             clear_bits(&group.dirty, mask);
             clear_bits(&group.aged, mask);
             match purged {
@@ -571,8 +641,23 @@ impl Arena {
         }
     }
 
+    /// Gives the system the page that has the record of a slice, if all of its records are of purged slices.
+    fn purge_records(&self, slice: usize) -> Option<()> {
+        let (start, records) = map::records_in_system_page(self.start + slice * SLICE)?;
+        let (index, count) = (self.index_of(start), records.len());
+        let is_clean = |it: Part| self.groups[it.group].dirty.get() & it.mask == 0;
+        let is_unused = index + count <= self.slices && parts(index, count).all(is_clean);
+        (is_unused && self.try_take(index, count)).then(|| {
+            if records.iter().all(Page::give_back_bitmap) {
+                meta::discard(records);
+            }
+            self.put_back(index, count);
+        })
+    }
+
     fn purge(&self, everything: bool, granule: usize) {
-        for index in self.candidates(Want::Dirty) {
+        let summaries = 0..self.summaries.len();
+        for index in summaries.flat_map(|it| self.candidates(it, Want::Dirty)) {
             let group = &self.groups[index];
             let aged = if everything { !0 } else { group.aged.get() };
             let due = bits::whole_groups(group.purgeable() & aged, granule);
@@ -581,6 +666,8 @@ impl Arena {
                 self.purge_taken(index, taken & group.dirty.get());
                 group.used.fetch_and(!taken, SeqCst);
                 self.announce(index);
+                self.purge_records(index * 64);
+                self.purge_records(index * 64 + 63);
             }
             let left = group.purgeable();
             group.aged.set(left);
@@ -607,6 +694,7 @@ pub(crate) fn purge(everything: bool) {
     for arena in all().filter(|arena| !arena.is_pinned) {
         arena.purge(everything, granule / SLICE);
     }
+    bitmap::purge();
 }
 
 pub(crate) fn reserve_at_start() {
@@ -691,6 +779,15 @@ pub(crate) fn claim(
 #[cold]
 pub(crate) fn claim_as_last_resort() -> Option<Claim> {
     claim(Some(LAST_RESORT.get()?), 1, 1, false)
+}
+
+/// Takes no lock, since it maps nothing.
+#[cold]
+pub(crate) fn claim_for_records(size: usize) -> Option<Claim> {
+    let slices = size.div_ceil(SLICE);
+    let take = |only| search(only, slices, slices);
+    let (arena, (index, _)) = take(None).or_else(|| take(LAST_RESORT.get()))?;
+    arena.prepare(index, slices)
 }
 
 /// `align` is more than a slice.
@@ -796,4 +893,97 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> bool {
     stats::did_purge(size);
     // SAFETY: caller contract.
     unsafe { os::discard(start, size) != os::Purged::Undefined }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use std::vec::Vec;
+
+    #[test]
+    fn a_search_skips_no_run_that_fits() {
+        let traits = Traits {
+            is_committed: true,
+            is_pinned: true,
+            is_zero: true,
+            is_exclusive: true,
+        };
+        // SAFETY: nothing touches the slices of an arena that no heap has.
+        let arena = unsafe { Arena::adopt(1 << 45, 200 * GROUP, traits) }.unwrap();
+        let length = |random: u64| 1 + (random >> 8) as usize % (2 << (random % 13));
+        let replace = |taken: &mut Vec<(usize, usize)>, random: u64| match arena.take(
+            length(random),
+            length(random),
+            Want::Any,
+        ) {
+            Some(run) => taken.push(run),
+            None if taken.is_empty() => {}
+            None => {
+                let (index, count) = taken.swap_remove((random >> 32) as usize % taken.len());
+                arena.put_back(index, count);
+            }
+        };
+        let mut lanes = [const { Vec::new() }; 4];
+        for round in 0..400 {
+            std::thread::scope(|scope| {
+                for (taken, lane) in lanes.iter_mut().zip(round * 4..) {
+                    scope.spawn(move || {
+                        (0..64).for_each(|it| replace(taken, bits::mix(lane * 64 + it)))
+                    });
+                }
+            });
+            let (mut run, mut longest) = (0, 0);
+            for index in 0..arena.slices {
+                run = (run + 1) * arena.free_from(index, 1);
+                if run > longest {
+                    longest = run;
+                    assert_eq!(arena.find(run, Want::Any), Some(index + 1 - run));
+                }
+            }
+            assert_eq!(arena.find(longest + 1, Want::Any), None);
+        }
+    }
+
+    #[test]
+    fn a_search_that_failed_is_only_repeated_after_a_release() {
+        let misses = Misses(AtomicU64::new(0));
+        (0..2).for_each(|_| assert_eq!(misses.find(9, Want::Any, || None), None));
+        assert_eq!(misses.find(9, Want::Any, || Some(1)), None);
+        assert_eq!(misses.find(9, Want::Dirty, || Some(1)), Some(1));
+        let overtaken_by_a_release = || {
+            misses.forget();
+            misses.find(99, Want::Any, || None)
+        };
+        assert_eq!(misses.find(8, Want::Any, overtaken_by_a_release), None);
+        assert_eq!(misses.find(9, Want::Any, || Some(1)), Some(1));
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn a_purge_gives_back_records_and_bitmaps() {
+        let is_resident = |address: usize| {
+            let (page, mut state) = (core::ptr::without_provenance_mut(address & !4095), 0);
+            // SAFETY: the range is one page.
+            unsafe { libc::mincore(page, 1, &raw mut state) == 0 && state & 1 != 0 }
+        };
+        let heap = crate::mi_heap_new().unwrap();
+        let blocks = (0..8000).map(|_| crate::mi_heap_malloc(heap, 16_000).addr());
+        let pages = blocks.map(|it| Page::containing(it).unwrap());
+        let places: Vec<_> = pages
+            .map(|it| [core::ptr::from_ref(it).addr(), it.words().as_ptr().addr()])
+            .collect();
+        let resident =
+            || [0, 1].map(|kind| places.iter().filter(|it| is_resident(it[kind])).count());
+        assert_eq!(resident(), [places.len(); 2]);
+        // SAFETY: the blocks are not used.
+        unsafe { crate::mi_heap_destroy(heap) };
+        crate::mi_collect(true);
+        assert!(
+            resident().iter().all(|&it| it < places.len() / 4),
+            "{:?}",
+            resident()
+        );
+    }
 }

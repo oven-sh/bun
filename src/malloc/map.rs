@@ -44,14 +44,33 @@ pub(crate) fn guess(address: usize) -> &'static Page {
     &DIRECT.as_flattened()[(address >> SLICE_SHIFT) % (PAGES * DIRECT_REGIONS)]
 }
 
-#[inline]
-pub(crate) fn find(address: usize) -> Option<&'static Page> {
+#[inline(always)]
+fn find_in_region(address: usize) -> Option<(&'static Records, usize)> {
     let number = address >> REGION_SHIFT;
     let mut region = REGIONS[number % BUCKETS].get()?;
     while region.number != number {
         region = region.next.get()?;
     }
-    Some(&region.records[(address >> SLICE_SHIFT) % PAGES])
+    Some((region.records, (address >> SLICE_SHIFT) % PAGES))
+}
+
+#[inline]
+pub(crate) fn find(address: usize) -> Option<&'static Page> {
+    find_in_region(address).map(|(records, index)| &records[index])
+}
+
+/// Of those slices that have one.
+pub(crate) fn records(start: usize, slices: usize) -> impl Iterator<Item = &'static Page> {
+    (0..slices).filter_map(move |slice| find(start + (slice << SLICE_SHIFT)))
+}
+
+/// The records that share one with that of `address`, and the first one's slice. `None` at the edge of a region.
+pub(crate) fn records_in_system_page(address: usize) -> Option<(usize, &'static [Page])> {
+    let (records, index) = find_in_region(address)?;
+    let before = records[index..].as_ptr().addr() % os::page_size() / size_of::<Page>();
+    let records =
+        records[index.checked_sub(before)?..].get(..os::page_size() / size_of::<Page>())?;
+    Some((address - (before << SLICE_SHIFT), records))
 }
 
 #[inline]

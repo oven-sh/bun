@@ -62,6 +62,7 @@ unsafe extern "system" {
     fn GetModuleHandleA(name: *const c_char) -> Handle;
     fn GetProcAddress(module: Handle, name: *const c_char) -> *const c_void;
     safe fn GetStdHandle(which: i32) -> Handle;
+    fn DeleteFileA(path: *const c_char) -> i32;
     fn CreateFileA(
         path: *const c_char,
         access: u32,
@@ -400,11 +401,23 @@ pub(crate) struct File(Handle);
 impl File {
     pub(crate) fn create(path: &CStr) -> Option<File> {
         const GENERIC_WRITE: u32 = 0x4000_0000;
-        const CREATE_ALWAYS: u32 = 2;
+        const CREATE_NEW: u32 = 1;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x20_0000;
         let _error = keep_last_error();
         // SAFETY: the path is a C string.
-        let file =
-            unsafe { CreateFileA(path.as_ptr(), GENERIC_WRITE, 0, None, CREATE_ALWAYS, 0, 0) };
+        let file = unsafe {
+            // Replaces a symbolic link instead of following it.
+            DeleteFileA(path.as_ptr());
+            CreateFileA(
+                path.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                None,
+                CREATE_NEW,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        };
         (file != -1).then(|| File(file))
     }
 

@@ -125,15 +125,26 @@ type Start = Parameters<typeof run>;
  * Starts the commands side by side and gives what each says, in their order. They take turns like the builds: one child for each core at most.
  * macOS looks at a new executable when it first starts, one executable at a time. So the first start of an executable ends before its other
  * starts begin: it stands in that line once.
+ * When `run` throws for one of the commands, the test has failed: none of the others begins after that.
  */
 function started(...starts: Start[]) {
   const firstStarts = new Map<string, Promise<unknown>>();
+  const failures: unknown[] = [];
+  const startUnlessOneFailed = async (start: Start) => {
+    if (failures.length) throw failures[0];
+    try {
+      return await run(...start);
+    } catch (error) {
+      failures.push(error);
+      throw error;
+    }
+  };
   return Promise.all(
     starts.map(start => {
       const [executable] = start[0];
       const first = firstStarts.get(executable);
-      const said = (first ?? Promise.resolve()).then(() => inTurn(() => run(...start)));
-      if (!first) firstStarts.set(executable, Promise.allSettled([said]));
+      const said = (first ?? Promise.resolve()).then(() => inTurn(() => startUnlessOneFailed(start)));
+      if (!first) firstStarts.set(executable, said);
       return said;
     }),
   );

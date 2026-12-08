@@ -286,9 +286,11 @@ impl<S: Storage> BoundIn<S> {
     /// The symbol under which the value of a local is exported. A type of the same name that conflicts with the value may have replaced the local's `export_symbol`.
     #[inline]
     pub fn exported_value(&self, local: SymbolId) -> SymbolId {
-        let replaced = &self.runtime.declarations.exported_values;
-        find_symbol(replaced, local)
-            .unwrap_or_else(|| self.export_symbol_of_value_symbol_if_exported(local))
+        let replaced = match self.runtime.is_computed() {
+            true => find_symbol(&self.runtime.declarations.exported_values, local),
+            false => None,
+        };
+        replaced.unwrap_or_else(|| self.export_symbol_of_value_symbol_if_exported(local))
     }
 
     #[inline(never)]
@@ -799,8 +801,10 @@ impl Bound<'_> {
     }
 
     pub fn is_appended_symbol(&self, symbol: SymbolId) -> bool {
-        let runtime = &self.runtime;
-        (runtime.first_appended_symbol..runtime.appended_symbol_end).contains(&symbol.0)
+        self.runtime.is_computed() && {
+            let runtime = &self.runtime;
+            (runtime.first_appended_symbol..runtime.appended_symbol_end).contains(&symbol.0)
+        }
     }
 
     pub fn is_early_error_redeclaration(&self, redeclaration: usize) -> bool {

@@ -44,16 +44,18 @@ fn ask_main<T: Send>(
 #[test]
 fn a_computed_field_is_listed_if_its_key_names_the_symbol() {
     let main = "import { away } from \"./away\";
+import { foreign } from \"./declared\";
 declare const own: unique symbol;
 export declare const shown: unique symbol;
 export declare const other: unique symbol;
 export function make(handed: typeof other) {
-    return class { [own] = 1; [shown] = 2; [away] = 3; [handed] = 4; last = 5; };
+    return class { [own] = 1; [shown] = 2; [away] = 3; [foreign] = 4; [handed] = 5; last = 6; };
 }
 ";
     let files = [
         ("main.ts", main),
         ("away.ts", "export declare const away: unique symbol;\n"),
+        ("declared.d.ts", "export const foreign: unique symbol;\n"),
     ];
     let names = ask_main(&files, |queries, file| {
         let class = ClassId(0);
@@ -65,5 +67,5 @@ export function make(handed: typeof other) {
         });
         names.collect::<Vec<_>>()
     });
-    assert_eq!(names, ["symbol", "symbol", "symbol", "string"]);
+    assert_eq!(names, ["symbol", "symbol", "symbol", "symbol", "string"]);
 }

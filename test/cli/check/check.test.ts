@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isRoot, isWindows, runCommandMaxRSS, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isRoot, isWindows, tempDir } from "harness";
 import {
   chmodSync,
   existsSync,
@@ -3993,74 +3993,8 @@ const kind: number = Shape.kind;
   });
 
   describe("files that aren't imported", () => {
-    // With 32 MB of them behind as much imported source, their trees are freed and they're parsed again in their turn.
-    const padding = (megabytes: number) => `/*${repeat(" ", megabytes << 20)}*/\n`;
-    const leaves = Array.from({ length: 33 }, (_, i) => `leaf${i}.ts`);
     const listing = (files: string[], options = {}) =>
       JSON.stringify({ compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, ...options }, files });
-
-    test(
-      "report the same errors when they're parsed again",
-      async () => {
-        const files = (megabytes: number) => ({
-          "tsconfig.json": listing(["names.ts", "clean.ts", "typed.js", ...leaves], { allowJs: true, checkJs: true }),
-          "imported.ts": `export const one = 1;\n${padding(34 * megabytes)}`,
-          "callable.d.cts": `declare function f(): void;\ndeclare namespace f { const n: number }\nexport = f;\n`,
-          "names.ts": [
-            `import { one } from "./imported";`,
-            `import * as callable from "./callable.cjs";`,
-            `callable();`,
-            `class A { #x = one; read(): string { return this.#x; } }`,
-            `class B { #x = one; read = () => ""; }`,
-            `export const a: A = new B();`,
-            `// @ts-expect-error`,
-            `callable.n.toFixed();`,
-          ].join("\n"),
-          "clean.ts": `import { one } from "./imported";\n// @ts-expect-error\nexport const s: string = one;\n`,
-          "typed.js": `import { one } from "./imported";\n/** @type {string} */\nexport const s = one;\n`,
-          ...Object.fromEntries(leaves.map(name => [name, `export {};\n${padding(megabytes)}`])),
-        });
-        using once = project(files(0));
-        using twice = project(files(1));
-        const [expected, actual] = await Promise.all([check(once), check(twice)]);
-        expect(expected.stdout.match(/^\S+ error TS\d+/gm)).toEqual([
-          "names.ts(3,1): error TS2349",
-          "names.ts(4,38): error TS2322",
-          "names.ts(6,14): error TS2322",
-          "names.ts(7,1): error TS2578",
-          "typed.js(3,14): error TS2322",
-        ]);
-        expect(actual).toEqual(expected);
-        expect(actual.exitCode).toBe(1);
-      },
-      longLimit,
-    );
-
-    // A debug or sanitized build is too slow for this many types, and holds on to freed memory.
-    test.skipIf(isDebug || isASAN)(
-      "don't hold their trees while what they import is checked",
-      async () => {
-        const digits = repeat("${D}", 4);
-        const unions = Array.from({ length: 160 }, (_, i) => `export type U${i} = \`${i}-${digits}\`;\n`);
-        async function peakMegabytes(statements: number) {
-          const leaf = `import { one } from "./imported";\n${repeat("one;", statements)}\n${padding(1)}`;
-          using dir = project({
-            "tsconfig.json": listing(leaves),
-            "imported.ts": `export const one = 1;\ntype D = 0|1|2|3|4|5|6|7|8|9;\n${unions.join("")}${padding(48)}`,
-            ...Object.fromEntries(leaves.map(name => [name, leaf])),
-          });
-          const cmd = [bunExe(), "check", "--threads", "1"];
-          const { stdout, exitCode, maxRSS } = await runCommandMaxRSS({ cmd, cwd: String(dir), env });
-          expect(stdout).toBe("");
-          expect(exitCode).toBe(0);
-          return maxRSS / 1024 / 1024;
-        }
-        const [small, large] = await Promise.all([peakMegabytes(1), peakMegabytes(50_000)]);
-        // The trees of all the leaves take about 130 MB.
-        expect(large - small).toBeLessThan(65);
-      },
-      longLimit,
-    );
 
     test("are quoted by an error in another file, though they have none themselves", async () => {
       using dir = project({

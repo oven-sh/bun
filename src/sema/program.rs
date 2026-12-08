@@ -7776,62 +7776,6 @@ impl<'s> Files<'s> {
         }
     }
 
-    /// True if `file` is a leaf whose trees are this program's own and can be made again from its text.
-    pub fn can_parse_again(&self, file: FileId) -> bool {
-        let hir = self.hir(file);
-        self.module(file).is_leaf
-            && hir.owns_its_lists()
-            && !hir.text.is_empty()
-            && !hir.ran_out_of_stack
-    }
-
-    /// Frees most of the trees of `file`, which `can_parse_again`.
-    ///
-    /// # Safety
-    /// No reference into the `ModuleTrees` of `file` may be alive on any thread.
-    pub unsafe fn free_until_parsed_again(&self, file: FileId) {
-        debug_assert!(self.can_parse_again(file));
-        // SAFETY: caller contract.
-        let trees = unsafe { &mut *self.modules[file.idx()].module.trees.get() };
-        // SAFETY: caller contract, and no other program shares the cells of a file that owns its lists.
-        unsafe { trees.hir.clear_caches() };
-        trees.hir.free_long_lists();
-        trees.bound.free_long_lists();
-    }
-
-    /// Undoes `free_until_parsed_again`. Every node and symbol gets the id that it had.
-    /// Returns false, and changes nothing, if the stack runs out.
-    ///
-    /// # Safety
-    /// No reference into the `ModuleTrees` of `file` may be alive on any thread.
-    #[inline(never)]
-    #[must_use]
-    pub unsafe fn parse_again(&self, host: &dyn Host, file: FileId) -> bool {
-        let cell = &self.modules[file.idx()];
-        // SAFETY: caller contract.
-        let trees = unsafe { &mut *cell.module.trees.get() };
-        let (mut hir, mut bound) = Self::parse_and_bind(
-            self.thread_arena(),
-            host,
-            self.options.for_parsing(),
-            &self.atoms,
-            cell.file_name(),
-            cell.is_lib,
-            cell.specifies_esm,
-            std::mem::take(&mut trees.hir.text),
-            BindTime::Now,
-        );
-        if hir.ran_out_of_stack {
-            trees.hir.text = std::mem::take(&mut hir.text);
-            return false;
-        }
-        rename_private_names(&mut hir, &bound, &self.atoms, cell.file_name());
-        // The load has added to them (`add_transient_symbols`).
-        std::mem::swap(&mut bound.symbols, &mut trees.bound.symbols);
-        (trees.hir, trees.bound) = (hir, bound);
-        true
-    }
-
     /// Frees most of the HIR and of the binder's tables of every file. What is small waits for the end of the session.
     ///
     /// # Safety

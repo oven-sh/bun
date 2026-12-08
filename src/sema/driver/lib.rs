@@ -946,39 +946,6 @@ const RUNS_PER_THREAD: usize = 4;
 /// `RUNS_PER_THREAD` where the files are lowered. A task ends with its run where the next run lies behind it.
 const RUNS_PER_THREAD_OF_A_BUILD: usize = 2;
 
-/// With less source than this to gain, no file is parsed twice. The trees take about five times as much.
-const MIN_BYTES_PARSED_AGAIN: usize = 32 << 20;
-/// A longer file is likely to be heavy, so it's checked first. And a thread keeps the buffers of its longest parse.
-const LONGEST_FILE_PARSED_AGAIN: usize = 2 << 20;
-
-/// Returns the leaves, as indexes into `to_check`, whose trees are freed before the check and made again when their
-/// turn comes. Tests are leaves, and wait behind the code that they import while its types pile up.
-///
-/// That only lowers the peak as far as those types need the room. So the last leaves are chosen, with no more source
-/// than the other files in front of them have.
-fn leaves_to_parse_again(files: &Files<'_>, to_check: &[FileId]) -> Vec<usize> {
-    let size = |file: FileId| files.module(file).facts.source_len as usize;
-    let is_leaf = |file: FileId| files.module(file).is_leaf;
-    let others = to_check.iter().filter(|&&file| !is_leaf(file));
-    let mut others_in_front: usize = others.map(|&file| size(file)).sum();
-    let (mut chosen, mut bytes) = (Vec::new(), 0);
-    for (index, &file) in to_check.iter().enumerate().rev() {
-        if !is_leaf(file) {
-            others_in_front -= size(file);
-        } else if size(file) <= LONGEST_FILE_PARSED_AGAIN
-            && bytes + size(file) <= others_in_front
-            && files.can_parse_again(file)
-        {
-            bytes += size(file);
-            chosen.push(index);
-        }
-    }
-    match bytes >= MIN_BYTES_PARSED_AGAIN {
-        true => chosen,
-        false => Vec::new(),
-    }
-}
-
 /// A thread calls this after each file it has checked. `files_left` is the number of files no thread has finished.
 ///
 /// What a thread frees after a file lies between blocks that stay until the end of the check, so the pages stay
@@ -1030,7 +997,6 @@ pub struct PlanOptions {
     /// on it, and tests use this and `discards_first_visits` to verify that.
     pub task_size: TaskSize,
     /// The first visit of every file is discarded like one that ends with an invalid commit, so the file is rechecked.
-    /// The first parse of every leaf is discarded too, however small the program (`leaves_to_parse_again`).
     pub discards_first_visits: bool,
     /// `Request::after_file` is only called for the files that are checked, not at the end for the declaration files
     /// and JSON files that aren't. The project's own declaration files, which aren't in the default library or in
@@ -5442,32 +5408,6 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             .take_while(|&it| it < index)
             .all(|before| is_checked[before])
     };
-    // See `leaves_to_parse_again`.
-    let awaits_parse: Vec<AtomicBool> = to_check.iter().map(|_| AtomicBool::new(false)).collect();
-    let free_trees_until_checked = || {
-        let leaves = match request.plan_options.discards_first_visits {
-            true => (0..to_check.len())
-                .filter(|&index| program.files.can_parse_again(to_check[index]))
-                .collect(),
-            false => leaves_to_parse_again(program.files, &to_check),
-        };
-        host.parallel(leaves.len(), &|at| {
-            let index = leaves[at];
-            // SAFETY: no task has begun, and the only one that reads a leaf calls `restore_trees` first.
-            unsafe { program.files.free_until_parsed_again(to_check[index]) };
-            awaits_parse[index].store(true, Ordering::Relaxed);
-        });
-    };
-    let restore_trees = |index: usize| {
-        // SAFETY: only the task that checks a leaf reads it, and this comes before its first visit.
-        let parse = || unsafe { program.files.parse_again(host, to_check[index]) };
-        if awaits_parse[index].swap(false, Ordering::Relaxed) && !parse() {
-            // The first parse had a little more stack left than this task has.
-            run_with_stack_of_last_round(host, &|| {
-                assert!(parse(), "no thread has the stack to parse a file again")
-            });
-        }
-    };
     // A task that starts with a rechecked file gets its own round number, starting here, so task numbers stay unique.
     const FIRST_RECHECK_ROUND: usize = 2;
     // Every thread takes files from one queue until it's empty. `files`: in program order. `is_last_round`: one thread
@@ -5759,7 +5699,6 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let (mut spent, mut index) = (0, first);
             let upcoming = loop {
                 let file = to_check[index];
-                restore_trees(index);
                 {
                     let visit = &mut visits.lock()[index];
                     visit.commits_compared = program.last_commit();
@@ -6280,9 +6219,6 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let all: Vec<usize> = (0..to_check.len()).collect();
         let session = program.types.session();
         session.set_readers_are_tasks(file_work.is_some());
-        if file_work.is_none() && expected == Requested::All {
-            free_trees_until_checked();
-        }
         run_tasks(0, &all, expected, false);
         let mut again = std::mem::take(&mut *lost.lock());
         if !again.is_empty() {

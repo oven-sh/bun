@@ -39,7 +39,9 @@ impl Checker<'_, '_> {
                 && !bound.is_unchecked(e.idx())
                 && !self.is_name_with_object_assignment_initializer(file, e)
             {
-                let result = self.files().sym(file, local);
+                let result = self
+                    .value_of_other_declaration(file, e)
+                    .unwrap_or_else(|| self.files().sym(file, local));
                 self.check_resolved_block_scoped_variable(file, result, hir.node(e));
             }
         }

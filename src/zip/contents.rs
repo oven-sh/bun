@@ -358,10 +358,7 @@ impl Position {
     #[cold]
     fn error(&self, problem: Problem) -> Error {
         match (self.contents.encryption, problem.kind()) {
-            // One in 128 gets past the check.
-            (Some(Encryption::Traditional { .. }), Kind::CorruptEntry) => {
-                Problem::DamagedOrWrongPassword.into()
-            }
+            (Some(_), Kind::CorruptEntry) => Problem::DamagedOrWrongPassword.into(),
             _ => problem.into(),
         }
     }

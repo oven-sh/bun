@@ -141,6 +141,7 @@ pub(crate) fn freeze_sources(
         entry_points_found_by_computed_names: find_entry_points_found_by_computed_names(input),
         found_entry_point_count: input.found_entry_points.len(),
         manifest: input.manifest,
+        hides_source_paths: input.options.aot.hides_names(),
         holds_source_paths: Default::default(),
     };
     let linkable_files = || file_ids(file_count).filter(|&file| is_linkable(files, file));
@@ -289,6 +290,7 @@ fn freeze_file(
         loader,
         byte_count: payload.map_or(0, |payload| payload.byte_count as u64),
         depends_on_more_than_source: payload.is_some_and(|it| it.depends_on_more_than_source),
+        is_second_form: context.maps.is_second_form(file, module.path.text),
         public_path,
         display_path,
         diagnostic_path,

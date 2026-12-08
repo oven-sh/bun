@@ -10346,33 +10346,28 @@ declare module "bun" {
 
     /** Set output format to JPEG. */
     jpeg(options?: {
-      /** 1–100, default 80. */
-      quality?: number;
-      /** Emit a progressive (multi-scan) JPEG. Default `false`. */
-      progressive?: boolean;
-    }): this;
-    /**
-     * Set output format to JPEG, at a quality that is looked for with one decode.
-     * After a try at `quality`, the qualities below it are bisected in at most
-     * five encodes, which need not reach either end. The result is the last
-     * encode that fits `maxBytes`, or else the smallest, **which is over it**.
-     *
-     * As the body of a `Response` or `Request`, the image is encoded on the
-     * calling thread, and so is every encode of this search. Await `bytes()` or
-     * `blob()` first to keep it off that thread.
-     */
-    jpegWithin(options: {
-      /** The limit on the encoded bytes, before any base64. */
-      maxBytes: number;
-      /** The top of the range. 1–100, default 80. */
-      quality?: number;
       /**
-       * Encode at `quality` first, and stop there if that fits. With `false`,
-       * `quality` is only the top of the bisected range. Default `true`.
+       * 1–100, default 80.
+       *
+       * With `maxBytes`, this is the highest quality to use: a lower one is
+       * used if the image would be over the limit.
        */
-      tryQualityFirst?: boolean;
+      quality?: number;
       /** Emit a progressive (multi-scan) JPEG. Default `false`. */
       progressive?: boolean;
+      /**
+       * The size to fit the encoded image into, in bytes (before any base64),
+       * by lowering `quality`. If `quality` itself does not fit, up to five
+       * lower qualities are tried, without decoding the source again.
+       *
+       * This is not a hard limit: if none of those fits, the result is the
+       * smallest of them, **which is over `maxBytes`**.
+       *
+       * As the body of a `Response` or `Request`, the image is encoded on the
+       * calling thread, every try included. Await `bytes()` or `blob()` first
+       * to keep that off the thread.
+       */
+      maxBytes?: number;
     }): this;
     /** Set output format to PNG. */
     png(options?: {

@@ -425,8 +425,8 @@ pub(crate) struct EncodeOptions {
     pub(crate) dither: bool,
     /// JPEG only: emit a progressive scan script (coarse-to-fine render).
     pub(crate) progressive: bool,
-    /// JPEG only: look for a quality, up to `quality`, that fits a size.
-    pub(crate) within: Option<jpeg::Within>,
+    /// JPEG only: lower the quality from `quality` to fit this size.
+    pub(crate) max_bytes: Option<u64>,
 }
 
 impl Default for EncodeOptions {
@@ -440,7 +440,7 @@ impl Default for EncodeOptions {
             colors: 256,
             dither: false,
             progressive: false,
-            within: None,
+            max_bytes: None,
         }
     }
 }
@@ -460,8 +460,8 @@ pub(crate) fn encode(
     match opts.format {
         Format::Jpeg => {
             let at = |quality| jpeg::encode(rgba, width, height, quality, opts.progressive, icc);
-            match opts.within {
-                Some(within) => within.search(opts.quality, at),
+            match opts.max_bytes {
+                Some(max_bytes) => jpeg::encode_within(max_bytes, opts.quality, at),
                 None => at(opts.quality),
             }
         }

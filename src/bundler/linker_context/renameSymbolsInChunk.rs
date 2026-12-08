@@ -57,6 +57,10 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
     };
 
     let mut reserved_names = renamer::compute_initial_reserved_names(c.options.output_format)?;
+    if c.chunk_has_bun_cjs_wrapper(chunk) {
+        // The printer refers to this wrapper parameter by name.
+        reserved_names.put(bun_ast::E::ImportMeta::CJS_WRAPPER_ARG, 1)?;
+    }
     // Under the dev server each module reserves its own names (`run_nested_rename_task`).
     if c.dev_server.is_none() {
         for &source_index in files_in_order {

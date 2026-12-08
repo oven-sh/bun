@@ -84,6 +84,7 @@ pub(crate) fn generate_compile_result_for_js_chunk(
         to_common_js_ref,
         to_esm_ref,
         runtime_require_ref,
+        c.chunk_has_bun_cjs_wrapper(chunk),
         stmt_list,
         worker_alloc,
         &**arena,

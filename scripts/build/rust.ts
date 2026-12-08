@@ -332,6 +332,14 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
     // crash traces out of process, so nothing reads it.
     args.push("-Zbuild-std-features=panic-unwind,default");
   }
+  if (cfg.release) {
+    // bun_aot is at opt-level z (Cargo.toml), whose inline threshold of 5 leaves one-line accessors as calls.
+    args.push(
+      "-Zprofile-rustflags",
+      "--config",
+      `profile.release.package.bun_aot.rustflags=["-Cllvm-args=-inline-threshold=25"]`,
+    );
+  }
 
   // ─── rustflags ───
   // CARGO_ENCODED_RUSTFLAGS: U+001F-separated so multi-arg flags survive.

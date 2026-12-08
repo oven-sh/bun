@@ -73,6 +73,7 @@ fn is_made_from_data(hir: &File<'_>) -> bool {
 }
 
 impl ContentsScan<'_, '_> {
+    #[optimize(speed)]
     fn look_at_folded_text(&mut self, expression: ExprId) {
         let &FinishedFile { hir, analysis, .. } = self.request;
         match analysis.decisions.constant(hir, expression) {

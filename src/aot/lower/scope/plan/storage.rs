@@ -9,6 +9,7 @@ use crate::lower::captures::CapturePlan;
 use crate::lower::scope::analysis::{SlotKey, find_by_key, sort_unique};
 use crate::lower::scope::{BindingForm, BindingRef, Placement, Storage};
 
+#[optimize(speed)]
 pub(super) fn place_bindings(
     context: &Context<'_, '_>,
     forms: &[BindingForm],

@@ -242,6 +242,7 @@ struct Run {
 }
 
 impl Run {
+    #[optimize(speed)]
     fn new(run: u32, cut: Cut<'_>, types: Types<'_>, map: &IdMap<'_>, hashing: Hashing) -> Run {
         let count = cut.numbers.len();
         let mut numbers = Vec::with_capacity(count);
@@ -285,6 +286,7 @@ impl Run {
     }
 }
 
+#[optimize(speed)]
 fn row_at(runs: &[Run], entry: Entry) -> &[u32] {
     runs[entry.run as usize].row(entry.place)
 }
@@ -813,6 +815,7 @@ fn merge_type_lists(
     (merged, program_ids)
 }
 
+#[optimize(speed)]
 fn make_records_of_lists<'a>(
     lists: &[Types<'_>],
     merged: &MergedTypes,

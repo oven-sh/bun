@@ -469,6 +469,7 @@ impl<'x, 's> Walker<'x, 's> {
         }
     }
 
+    #[optimize(speed)]
     fn run_task(&mut self, task: Task, context: Context) {
         match task {
             Task::Statement(statement) => {
@@ -556,6 +557,7 @@ impl<'x, 's> Walker<'x, 's> {
         }
     }
 
+    #[optimize(speed)]
     pub(super) fn push_expressions(
         &mut self,
         expressions: impl IntoIterator<Item = ExprId>,

@@ -47,6 +47,7 @@ pub(in crate::lower) fn function_held_by(
     is_only_a_name.then_some(function)
 }
 
+#[optimize(speed)]
 pub(in crate::lower) fn function_named_by_call(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,

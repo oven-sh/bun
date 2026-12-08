@@ -466,6 +466,7 @@ impl<'a, 's> FileText<'a, 's> {
         }
     }
 
+    #[optimize(speed)]
     fn locate(&self, node: Node, start: u32) -> (ModuleRef, SitePosition) {
         let Some((unit, position)) = self.find_body(node, false) else {
             let fallback = match node {

@@ -113,6 +113,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
+    #[optimize(speed)]
     pub(crate) fn emit_get(&mut self, object: ValueId, name: PropertyName) -> ValueId {
         match self.resolve_access(name) {
             PropertyName::Constant(key) => {
@@ -376,6 +377,7 @@ fn warn_of_function_introspection(
     }
 }
 
+#[optimize(speed)]
 pub(in crate::lower) fn emit_member_read(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     access: ExprId,

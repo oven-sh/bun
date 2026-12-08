@@ -61,6 +61,7 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
+    #[optimize(speed)]
     pub(in crate::lower) fn last_token_position_of(&self, expression: ExprId) -> u32 {
         let hir = self.hir;
         if self.is_in_known_evaluation(expression) {

@@ -703,6 +703,7 @@ impl ContentsScan<'_, '_> {
         }
     }
 
+    #[optimize(speed)]
     pub(super) fn find_builtin_that_may_be_named(&self, expression: ExprId) -> Option<BuiltinId> {
         match self.builtins.of_expr(expression) {
             Some(Resolved::Builtin(path) | Resolved::DynamicGlobal(path)) => Some(path.id),

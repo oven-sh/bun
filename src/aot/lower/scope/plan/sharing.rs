@@ -183,6 +183,7 @@ fn hold_in_every_closure(
     }
 }
 
+#[optimize(speed)]
 fn describe_captured_binding(
     context: &Context<'_, '_>,
     binding: BindingRef,
@@ -313,6 +314,7 @@ fn drop_users_behind_initialization(
     });
 }
 
+#[optimize(speed)]
 pub(super) fn is_immutable(context: &Context<'_, '_>, binding: BindingRef) -> bool {
     let (scope, slot) = match binding {
         BindingRef::Symbol(id) => {

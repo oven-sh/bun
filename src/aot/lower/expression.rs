@@ -97,6 +97,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
+    #[optimize(speed)]
     fn lower_for_effect(&mut self, expression: ExprId, usage: ResultUsage) {
         let position = self.file.hir[expression].pos;
         debug_assert!(
@@ -260,6 +261,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
+    #[optimize(speed)]
     pub(in crate::lower) fn lower_expression_in(
         &mut self,
         expression: ExprId,
@@ -342,6 +344,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
+    #[optimize(speed)]
     fn lower_by_decision(&mut self, expression: ExprId, evaluation: Evaluation<'_>) -> ValueId {
         match self.file.decisions().decision(expression) {
             Decision::Constant(constant) => return self.emit_constant(constant),
@@ -555,6 +558,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         Some(operand)
     }
 
+    #[optimize(speed)]
     fn lower_unless_constant(
         &mut self,
         expression: ExprId,
@@ -713,6 +717,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
 impl FileLowering<'_, '_, '_, '_> {
     #[inline]
+    #[optimize(speed)]
     pub(crate) fn skip_type_syntax(&self, expression: ExprId) -> ExprId {
         self.hir.skip_type_assertions(expression)
     }
@@ -725,6 +730,7 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
+    #[optimize(speed)]
     pub(in crate::lower) fn is_statically_resolved(&self, expression: ExprId) -> bool {
         is_decided(self, expression) || self.builtins.of_expr(expression).is_some()
     }
@@ -778,6 +784,7 @@ impl FileLowering<'_, '_, '_, '_> {
         self.reads_only_what_is_left_out(test, true, truth_is_never_known)
     }
 
+    #[optimize(speed)]
     fn reads_only_what_is_left_out(
         &self,
         expression: ExprId,
@@ -935,6 +942,7 @@ pub(in crate::lower) fn is_decided(
     !matches!(file.decisions().decision(expression), Decision::Unknown)
 }
 
+#[optimize(speed)]
 pub(in crate::lower) fn find_constant(
     file: &FileLowering<'_, '_, '_, '_>,
     expression: ExprId,

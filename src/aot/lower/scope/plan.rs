@@ -249,6 +249,7 @@ impl<'x, 's> Context<'x, 's> {
     /// The scope whose environment holds a binding. The file's environment also holds the bindings of scopes that are
     /// entered once per instance, so module-level functions capture no other environment.
     #[inline]
+    #[optimize(speed)]
     fn storage_scope(&self, binding: BindingRef) -> ScopeId {
         let scope = self.scope_of(binding);
         match self.is_entered_once_per_instance(scope) {

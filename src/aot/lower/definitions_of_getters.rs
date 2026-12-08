@@ -29,6 +29,7 @@ impl FileLowering<'_, '_, '_, '_> {
         Some(known.shape)
     }
 
+    #[optimize(speed)]
     fn find_plain_call(&self, expression: ExprId) -> Option<hir::Call> {
         let ExprKind::Call(call) = self.hir[self.skip_type_syntax(expression)].kind else {
             return None;

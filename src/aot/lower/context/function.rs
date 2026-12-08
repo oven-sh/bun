@@ -132,6 +132,7 @@ impl<'f, 'a, 'c, 'p, 's> FunctionLowering<'f, 'a, 'c, 'p, 's> {
     }
 
     #[inline]
+    #[optimize(speed)]
     pub(crate) fn set_position(&mut self, position: u32) {
         let position = self.file.hir.written_position(position);
         self.position = position;
@@ -238,6 +239,7 @@ impl<'f, 'a, 'c, 'p, 's> FunctionLowering<'f, 'a, 'c, 'p, 's> {
     }
 
     #[inline]
+    #[optimize(speed)]
     pub(crate) fn enter_nesting(&mut self, position: u32) -> bool {
         if !self.file.queries.is_stack_low() && bun_core::StackCheck::init().is_safe_to_recurse() {
             self.nesting_depth += 1;

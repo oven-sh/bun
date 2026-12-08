@@ -203,6 +203,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.resolve_dynamic_identifier(identifier)
     }
 
+    #[optimize(speed)]
     fn read_identifier(&mut self, identifier: ExprId, read: BindingRead) -> ValueId {
         match self.find_dynamic_identifier(identifier) {
             Some(DynamicIdentifier::Name(found)) => {
@@ -288,6 +289,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 }
 
+#[optimize(speed)]
 pub(crate) fn find_tested_local(
     lowering: &FunctionLowering<'_, '_, '_, '_, '_>,
     expression: ExprId,
@@ -334,6 +336,7 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
+    #[optimize(speed)]
     pub(in crate::lower) fn find_member_container(&self, identifier: ExprId) -> Option<SymbolId> {
         let symbol = match self.bound.binding(identifier) {
             Binding::Symbol(symbol) => symbol,

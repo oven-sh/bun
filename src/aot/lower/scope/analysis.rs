@@ -38,6 +38,7 @@ impl PartialOrd for BindingRef {
 
 impl BindingRef {
     #[inline(never)]
+    #[optimize(speed)]
     fn compare_with_slot(&self, other: &BindingRef) -> Ordering {
         match (self, other) {
             (BindingRef::Symbol(symbol), BindingRef::Symbol(other)) => symbol.cmp(other),
@@ -219,6 +220,7 @@ pub(crate) struct ScopeAnalysis {
     pub(super) wrapper_slots: WrapperSlots,
 }
 
+#[optimize(speed)]
 pub(super) fn find_by_key<K: Copy + Ord, V: Copy>(list: &[(K, V)], key: K) -> Option<V> {
     let index = list.binary_search_by_key(&key, |entry| entry.0).ok()?;
     Some(list[index].1)

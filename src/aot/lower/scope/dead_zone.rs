@@ -79,6 +79,7 @@ pub(super) fn has_dead_zone(file: &FileLowering<'_, '_, '_, '_>, binding: Bindin
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
+    #[optimize(speed)]
     pub(super) fn get_checked(&mut self, symbol: SymbolId, name: Atom) -> ValueId {
         let binding = BindingRef::Symbol(symbol);
         let Some(local) = self.scopes.find_local(binding) else {

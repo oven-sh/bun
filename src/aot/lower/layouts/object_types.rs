@@ -313,6 +313,7 @@ pub(super) struct ListedFields {
 }
 
 impl ListedFields {
+    #[optimize(speed)]
     pub(super) fn find(
         &self,
         file: &FileLowering<'_, '_, '_, '_>,
@@ -657,6 +658,7 @@ impl FileLowering<'_, '_, '_, '_> {
         Some(order)
     }
 
+    #[optimize(speed)]
     fn describe_in_order(&mut self, members: &[ListedMember], described: &mut DescribedNames) {
         described.clear();
         for (place, &listed_member) in (0..).zip(members) {
@@ -1370,6 +1372,7 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
+    #[optimize(speed)]
     fn describe_key(&self, key: PropertyKeyId) -> Option<KeyDescription> {
         let key = self.fragment.property_keys.get(key);
         let mut description = KeyDescription::new();
@@ -2010,6 +2013,7 @@ impl FileLowering<'_, '_, '_, '_> {
         layout
     }
 
+    #[optimize(speed)]
     fn number_object_type(
         &mut self,
         ty: CheckerTypeId,

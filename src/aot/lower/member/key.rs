@@ -15,6 +15,7 @@ use crate::lower::{FileLowering, FunctionLowering, expression};
 use crate::modules::ModuleRef;
 
 impl FileLowering<'_, '_, '_, '_> {
+    #[optimize(speed)]
     pub(crate) fn name_key(&mut self, name: Atom) -> PropertyKeyId {
         match self.source.dialect() {
             SourceDialect::Program => self.atom_key(name),
@@ -168,6 +169,7 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
+    #[optimize(speed)]
     pub(in crate::lower) fn find_element_index(&self, key: PropertyKeyId) -> Option<u32> {
         let key = self.fragment.property_keys.get(key);
         let text = match key.kind {

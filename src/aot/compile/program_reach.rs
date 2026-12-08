@@ -1317,6 +1317,7 @@ impl<'a, 's> FileScan<'a, 's> {
         self.interest_in_symbol_bound_as(symbol, binding, reference)
     }
 
+    #[optimize(speed)]
     fn interest_in_symbol_bound_as(
         &self,
         symbol: SymbolId,

@@ -201,6 +201,7 @@ impl ClassText<'_, '_> {
     }
 }
 
+#[optimize(speed)]
 pub(in crate::lower) fn find_this_super_returns(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,

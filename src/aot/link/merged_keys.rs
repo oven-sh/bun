@@ -178,6 +178,7 @@ fn sort_distinct_keys<K: OrderedKey>(
     (splitters, parts)
 }
 
+#[optimize(speed)]
 fn find_place<K: OrderedKey>(
     splitters: &[K],
     parts: &[Vec<K>],
@@ -190,6 +191,7 @@ fn find_place<K: OrderedKey>(
     Some((part, place.ok()?))
 }
 
+#[optimize(speed)]
 pub(super) fn merge_keys<'a, K: OrderedKey>(
     lists: &[&[K]],
     atoms: &'a Interner<'a>,

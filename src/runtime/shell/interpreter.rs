@@ -110,8 +110,8 @@ impl fmt::Display for NodeId {
 /// live as enum variants in a single `Vec<Node>` so the only outstanding
 /// borrow at any time is `&mut Interpreter`.
 pub(crate) enum Node<'a> {
-    /// Freed slot, available for reuse by `alloc_node`.
-    Free,
+    /// Freed slot, available for reuse by `alloc_node`. Stores the next free slot, or `NodeId::NONE`.
+    Free(NodeId),
     Script(Script<'a>),
     Stmt(Stmt<'a>),
     Binary(Binary<'a>),
@@ -128,7 +128,7 @@ pub(crate) enum Node<'a> {
 impl Node<'_> {
     pub(crate) fn kind(&self) -> StateKind {
         match self {
-            Node::Free => StateKind::Free,
+            Node::Free(_) => StateKind::Free,
             Node::Script(_) => StateKind::Script,
             Node::Stmt(_) => StateKind::Stmt,
             Node::Binary(_) => StateKind::Binary,
@@ -147,7 +147,7 @@ impl Node<'_> {
     /// hoisted accessor.
     pub(crate) fn base(&self) -> Option<&Base> {
         match self {
-            Node::Free => None,
+            Node::Free(_) => None,
             Node::Script(s) => Some(&s.base),
             Node::Stmt(s) => Some(&s.base),
             Node::Binary(s) => Some(&s.base),
@@ -164,7 +164,7 @@ impl Node<'_> {
 
     fn base_mut(&mut self) -> Option<&mut Base> {
         match self {
-            Node::Free => None,
+            Node::Free(_) => None,
             Node::Script(s) => Some(&mut s.base),
             Node::Stmt(s) => Some(&mut s.base),
             Node::Binary(s) => Some(&mut s.base),
@@ -271,9 +271,9 @@ pub(crate) type Rejection = (crate::jsc::JSValue, crate::jsc::JSValue);
 /// that execution can be suspended and resumed to support async.
 pub(crate) struct Interpreter<'a> {
     /// Flat arena of state-machine nodes. Indices are `NodeId`s; freed slots
-    /// are recycled via `free_list`.
+    /// are recycled via `free_head`.
     pub(crate) nodes: Vec<Node<'a>>,
-    free_list: Vec<u32>,
+    free_head: NodeId,
 
     root_io: IO,
     pub(crate) envs: ShellExecEnvs<'a>,
@@ -469,7 +469,7 @@ impl ShellInterpreter {
         let interpreter = ShellInterpreter {
             interp: RefCell::new(Some(Interpreter {
                 nodes: Vec::new(),
-                free_list: Vec::new(),
+                free_head: NodeId::NONE,
                 root_io: IO {
                     stdin: crate::shell::io::InKind::Fd(stdin_reader),
                     // `setup_io_before_run()` upgrades these to IOWriters if `!quiet`.
@@ -742,9 +742,13 @@ impl<'a> Interpreter<'a> {
     /// Allocate a fresh slot in the node arena and return its id. Reuses
     /// freed slots when available.
     pub(crate) fn alloc_node(&mut self, node: Node<'a>) -> NodeId {
-        if let Some(slot) = self.free_list.pop() {
-            self.nodes[slot as usize] = node;
-            return NodeId(slot);
+        let id = self.free_head;
+        if let Some(slot) = self.nodes.get_mut(id.idx())
+            && let Node::Free(next) = *slot
+        {
+            *slot = node;
+            self.free_head = next;
+            return id;
         }
         let id = NodeId(self.nodes.len() as u32);
         self.nodes.push(node);
@@ -760,10 +764,13 @@ impl<'a> Interpreter<'a> {
         if id == NodeId::NONE || id == NodeId::INTERPRETER {
             return;
         }
-        debug_assert!(!matches!(self.node(id), Node::Free), "double-free of {id}");
-        self.nodes[id.idx()] = Node::Free;
+        debug_assert!(
+            !matches!(self.node(id), Node::Free(_)),
+            "double-free of {id}"
+        );
+        self.nodes[id.idx()] = Node::Free(self.free_head);
         self.envs.remove(id);
-        self.free_list.push(id.0);
+        self.free_head = id;
     }
 
     /// Gives a subshell or pipeline member its env.
@@ -1311,7 +1318,7 @@ impl ShellInterpreter {
 
     /// Drops the `Interpreter` without waiting for the wrapper to be collected.
     fn drop_interp(&self) {
-        debug_assert!(self.with_mut(|interp| interp.free_list.len() == interp.nodes.len()));
+        debug_assert!(self.with_mut(|it| it.nodes.iter().all(|n| matches!(n, Node::Free(_)))));
         // Note: free the parse arena eagerly. `bun_alloc::Arena` is
         // a `MimallocArena` (a full `mi_heap_t`): every shell parse pulls
         // several fresh 64 KiB pages, and with `MI_DEBUG=3` each page-init
@@ -1422,9 +1429,7 @@ impl Drop for ShellInterpreter {
             "Interpreter(0x{:x}) drop",
             std::ptr::from_ref(self) as usize
         );
-        if let Some(interp) = self.interp.get_mut()
-            && interp.free_list.len() != interp.nodes.len()
-        {
+        if let Some(interp) = self.interp.get_mut() {
             for node in &mut interp.nodes {
                 if let Node::Cmd(cmd) = node {
                     cmd.deinit_from_finalizer();

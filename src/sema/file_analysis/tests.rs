@@ -311,7 +311,7 @@ fn empty_file_format() {
         (DeclaredModuleType::CommonJs, ModuleFormat::CommonJs),
         (DeclaredModuleType::Esm, ModuleFormat::Esm),
     ];
-    let mut hir = File::empty_in(workspace.arena, &session);
+    let mut hir = File::empty_in(workspace.arena);
     hir.finish_nodes();
     for (declared_module_type, format) in cases {
         let file = FileInputs {

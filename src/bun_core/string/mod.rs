@@ -9,8 +9,6 @@ pub use crate::w;
 
 #[path = "escapeRegExp.rs"]
 pub mod escape_reg_exp;
-#[path = "HashedString.rs"]
-pub mod hashed_string;
 #[path = "StringBuilder.rs"]
 pub mod string_builder;
 #[path = "StringJoiner.rs"]
@@ -1668,7 +1666,6 @@ pub use crate::{WStr, ZStr};
 
 pub use crate::StringPointer;
 
-pub use hashed_string::HashedString;
 pub use mutable_string::MutableString;
 pub use string_builder::StringBuilder;
 

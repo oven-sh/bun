@@ -672,7 +672,7 @@ impl JSBundleCompletionTask {
                 ..
             } => {
                 if deliver {
-                    route.on_complete(self.result, self.log, *started_at_ns);
+                    route.on_complete(self.result, &self.log, *started_at_ns);
                 } else {
                     route.on_build_abandoned();
                 }
@@ -1152,7 +1152,6 @@ impl JSBundleCompletionTask {
             } else {
                 None
             },
-            inject: Vec::new(),
             external: config.external.keys().to_vec(),
             loaders: config.loaders.clone(),
             main_fields: Vec::new(),

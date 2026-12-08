@@ -2625,8 +2625,6 @@ pub(crate) struct ThreadSafeFunction {
     /// Its handle is weak: addon threads hold the function for as long as they like, so the VM cannot wait for it.
     js: VmBound<TsfnJsSide>,
     tracker: Debugger::AsyncTaskTracker,
-    /// The context whose script created the function: its calls run in it.
-    context: bun_jsc::ContextId,
     /// Zero means the size is unlimited.
     max_queue_size: usize,
     ctx: AddonData,
@@ -2659,6 +2657,8 @@ struct TsfnJsSide {
     /// functions as able to be destroyed nor does napi_ref_threadsafe_function
     /// prevent it from being destroyed.
     poll_ref: KeepAlive,
+    /// The context whose script created the function: its calls run in it.
+    context: bun_jsc::ContextId,
     /// Armed in the function's context until the JS thread lets go of the function (`finalize`,
     /// `env_teardown`): once the context has stopped, the function no longer keeps the loop
     /// alive, whoever asked it to. Addon threads can still call it and it is finalized as usual.
@@ -2895,14 +2895,14 @@ impl ThreadSafeFunction {
                 // env torn down; nothing to call into.
                 return Ok(());
             };
-            self.deliver(target, item)
+            self.deliver(js, target, item)
                 .or_else(|err| bun_jsc::task::report_error_or_terminate(target.env.to_js(), err))
         })
     }
 
     /// One queued call: a JS entry of its own, so what it leaves pending is
     /// the `Err`, for the caller's landing frame to fold.
-    fn deliver(&self, target: &TsfnTarget, item: AddonData) -> JsResult<()> {
+    fn deliver(&self, js_side: &TsfnJsSide, target: &TsfnTarget, item: AddonData) -> JsResult<()> {
         let env: &NapiEnv = &target.env;
         let global_object = env.to_js();
         let _dispatch = self.tracker.dispatch(global_object);
@@ -2922,7 +2922,7 @@ impl ThreadSafeFunction {
             Some(v) => napi_value::create(env, v),
             None => napi_value(0),
         };
-        env.complete_in_context(self.context, || {
+        env.complete_in_context(js_side.context, || {
             // SAFETY: the addon's callback, with its context and an item it queued.
             unsafe { call_js(env.as_mut_ptr(), js, self.ctx, item) }
         });
@@ -3072,7 +3072,7 @@ impl ThreadSafeFunction {
                 Some(target) if !was_closing => {
                     while let Some(item) = queued.read_item() {
                         // The env's cleanup hook is each delivery's landing frame.
-                        crate::dispatch::fold(self.deliver(target, item));
+                        crate::dispatch::fold(self.deliver(js, target, item));
                     }
                 }
                 _ => self.hand_back(queued),
@@ -3207,6 +3207,7 @@ unsafe extern "C" fn napi_create_threadsafe_function(
             vm,
             TsfnJsSide {
                 poll_ref: KeepAlive::init(),
+                context: vm.context_of_caller().id(),
                 abort_handle: bun_jsc::AbortHandle::for_owner::<TsfnJsSide>(),
                 target: Cell::new(None),
                 finalizer_fun: Cell::new(thread_finalize_cb),
@@ -3214,7 +3215,6 @@ unsafe extern "C" fn napi_create_threadsafe_function(
             },
         ),
         tracker: Debugger::AsyncTaskTracker::init(vm),
-        context: vm.context_of_caller().id(),
         max_queue_size,
         ctx: context,
         call_js: call_js_cb,

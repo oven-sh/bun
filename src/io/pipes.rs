@@ -2,7 +2,7 @@
 use core::cell::Cell;
 
 #[cfg(not(windows))]
-use bun_ptr::{CellExt as _, OptionCellExt as _};
+use bun_ptr::CellExt as _;
 #[cfg(not(windows))]
 use bun_sys::{self as sys, Fd, MaybeOwnedFile};
 
@@ -16,9 +16,22 @@ use crate::{EventLoopHandle, FilePoll, FilePollFlag, OwnedFilePoll, Owner};
 pub(crate) struct PipeHandle {
     /// `INVALID` when closed.
     file: Cell<MaybeOwnedFile>,
+    poll: Cell<PollOrOwner>,
+}
+
+/// The owner is stored in the poll while there is one.
+#[cfg(not(windows))]
+enum PollOrOwner {
     /// Forced: the kernel keeps a fired poll for as long as the file is open.
-    poll: Cell<Option<OwnedFilePoll<true>>>,
-    owner: Cell<Owner>,
+    Poll(OwnedFilePoll<true>),
+    Owner(Owner),
+}
+
+#[cfg(not(windows))]
+impl Default for PollOrOwner {
+    fn default() -> Self {
+        Self::Owner(Owner::NULL)
+    }
 }
 
 #[cfg(not(windows))]
@@ -26,27 +39,42 @@ impl PipeHandle {
     pub(crate) const fn closed() -> Self {
         Self {
             file: Cell::new(MaybeOwnedFile::INVALID),
-            poll: Cell::new(None),
-            owner: Cell::new(Owner::NULL),
+            poll: Cell::new(PollOrOwner::Owner(Owner::NULL)),
         }
     }
 
-    /// `None` without a poll. The cell is empty while `f` runs.
+    /// `None` without a poll. The cell is empty and `owner()` is NULL while `f` runs.
     pub(crate) fn with_poll<R>(&self, f: impl FnOnce(&FilePoll) -> R) -> Option<R> {
-        self.poll.with_taken(|poll| poll.as_deref().map(f))
+        self.poll.with_taken(|poll| match poll {
+            PollOrOwner::Poll(poll) => Some(f(poll)),
+            PollOrOwner::Owner(_) => None,
+        })
+    }
+
+    fn take_poll(&self) -> Option<OwnedFilePoll<true>> {
+        let owner = PollOrOwner::Owner(self.owner());
+        match self.poll.replace(owner) {
+            PollOrOwner::Poll(poll) => Some(poll),
+            PollOrOwner::Owner(_) => None,
+        }
     }
 
     /// # Safety
     /// `owner.ptr` points to a live value of the type `__bun_run_io` casts `owner.tag` to, until `self`
     /// is dropped or has another owner.
     pub(crate) unsafe fn set_owner(&self, owner: Owner) {
-        self.owner.set(owner);
-        // SAFETY: caller contract. The poll leaves `self` by `take_from` alone, which replaces its owner.
-        self.with_poll(|poll| unsafe { poll.set_owner(owner) });
+        self.poll.with_taken(|poll| match poll {
+            // SAFETY: caller contract. The poll leaves `self` by `take_from` alone, which replaces its owner.
+            PollOrOwner::Poll(poll) => unsafe { poll.set_owner(owner) },
+            PollOrOwner::Owner(previous) => *previous = owner,
+        });
     }
 
     pub(crate) fn owner(&self) -> Owner {
-        self.owner.get()
+        self.poll.with_taken(|poll| match poll {
+            PollOrOwner::Poll(poll) => poll.owner(),
+            PollOrOwner::Owner(owner) => *owner,
+        })
     }
 
     pub(crate) fn get_fd(&self) -> Fd {
@@ -62,7 +90,7 @@ impl PipeHandle {
     }
 
     pub(crate) fn has_poll(&self) -> bool {
-        self.poll.is_some()
+        self.with_poll(|_| ()).is_some()
     }
 
     pub(crate) fn is_watching(&self) -> bool {
@@ -81,22 +109,24 @@ impl PipeHandle {
 
     /// Releases the poll.
     pub(crate) fn take_file(&self) -> MaybeOwnedFile {
-        self.poll.set(None);
+        drop(self.take_poll());
         self.file.take()
     }
 
     pub(crate) fn add_poll(&self, ev: EventLoopHandle) {
         // SAFETY: `set_owner`'s contract. Nothing is dispatched to `Owner::NULL`.
-        let poll = unsafe { OwnedFilePoll::new(ev, self.get_fd(), self.owner.get()) };
-        self.poll.set(Some(poll));
+        let poll = unsafe { OwnedFilePoll::new(ev, self.get_fd(), self.owner()) };
+        self.poll.set(PollOrOwner::Poll(poll));
     }
 
     /// Leaves `other` closed. Both keep their owner.
     pub(crate) fn take_from(&self, other: &PipeHandle) {
         self.set_file(other.file.take());
-        self.poll.set(other.poll.take());
-        // SAFETY: `set_owner`'s contract.
-        self.with_poll(|poll| unsafe { poll.set_owner(self.owner.get()) });
+        if let Some(poll) = other.take_poll() {
+            // SAFETY: `set_owner`'s contract.
+            unsafe { poll.set_owner(self.owner()) };
+            self.poll.set(PollOrOwner::Poll(poll));
+        }
     }
 
     /// Asks for one event. Does nothing without a poll.

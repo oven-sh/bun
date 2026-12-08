@@ -729,7 +729,7 @@ impl JSValkeyClient {
     fn dial(self: &RefPtr<Self>, object: Object<'_>, attempt: Attempt) {
         self.update_poll_ref(object);
         let hold = RefPtr::new(Hold::new(self, object));
-        let mut dial = Dial {
+        let dial = Dial {
             hold: hold.as_non_null(),
             attempt,
             failure: None,
@@ -738,10 +738,9 @@ impl JSValkeyClient {
             self.dial.set(dial);
             return self.reset_connection_timeout();
         };
-        dial.failure = failure;
         self.client.with_mut(Client::dial_failed);
         // A turn later: `onclose` may dial, and fail the same way.
-        let task = Box::new(ValkeyDeferredClose(hold, dial));
+        let task = Box::new(ValkeyDeferredClose(hold, dial.attempt, failure));
         self.vm
             .event_loop()
             .enqueue_task(jsc::Task::from_boxed(task));
@@ -1536,16 +1535,16 @@ impl Options {
 }
 
 /// The close event of a dial that gave no socket.
-pub(crate) struct ValkeyDeferredClose(RefPtr<Hold>, Dial);
+pub(crate) struct ValkeyDeferredClose(RefPtr<Hold>, Attempt, Option<Strong>);
 
 impl ValkeyDeferredClose {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
     pub(crate) fn run(self: Box<Self>) {
-        let Self(hold, dial) = *self;
+        let Self(hold, attempt, failure) = *self;
         let this = &hold.client;
         // (A socket's close event arrives inside the client's context; so does this one.)
         let _context = this.vm.enter_context(this.context);
-        fold(this.on_lost(hold.object(), dial.attempt, dial.failure.as_ref()));
+        fold(this.on_lost(hold.object(), attempt, failure.as_ref()));
     }
 }
 

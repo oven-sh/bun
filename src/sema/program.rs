@@ -477,7 +477,7 @@ fn stub_of<'s>(hir: &mut hir::File<'s>) -> hir::File<'s> {
         has_errors: hir.has_errors,
         ran_out_of_stack: hir.ran_out_of_stack,
         has_parse_diagnostics: hir.has_parse_diagnostics || hir.has_parse_or_grammar_diagnostics(),
-        ..hir::File::empty_in(hir.arena(), hir.lazy.session)
+        ..hir::File::empty_in(hir.arena())
     }
 }
 
@@ -1844,7 +1844,7 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                                 };
                                 let parse = run.parse(host, path, key, Some(text));
                                 Parse {
-                                    hir: parse.hir.share(arena, session),
+                                    hir: parse.hir.share(arena),
                                     bound: parse.bound.share(arena),
                                     is_shared: true,
                                 }
@@ -1878,7 +1878,6 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                         loaded
                     }
                     _ => Files::load_one(
-                        session,
                         arena,
                         run,
                         host,
@@ -6410,7 +6409,6 @@ impl<'s> Files<'s> {
                                 let is_part = is_read_in_part(host, build.is_some(), paths[at]);
                                 let text = read_types_file(host, is_part, paths[at]);
                                 *results[at].lock() = Some(Box::new(Self::load_one(
-                                    session,
                                     session.arena(),
                                     run,
                                     host,
@@ -7717,7 +7715,7 @@ impl<'s> Files<'s> {
             };
             let parse = run.parse(host, path, key, None);
             debug_assert!(parse.bound.specifiers[..] == trees.bound.specifiers[..]);
-            module.set_trees(parse.hir.share(arena, session), parse.bound.share(arena));
+            module.set_trees(parse.hir.share(arena), parse.bound.share(arena));
             return;
         }
         // A module that waits has given up its tree, and its text unless other programs share it.
@@ -7878,9 +7876,8 @@ impl<'s> Files<'s> {
         }
     }
 
-    /// `arena`: the calling thread's arena in `session`. `text`: `None` if the file hasn't been read yet.
+    /// `arena`: the calling thread's arena in the session. `text`: `None` if the file hasn't been read yet.
     fn load_one<'r, 'u: 's>(
-        session: &'s Session,
         arena: &'s Arena,
         run: Option<&'s Run<'u>>,
         host: &dyn Host,
@@ -7912,7 +7909,7 @@ impl<'s> Files<'s> {
                 };
                 let parse = run.parse(host, path, key, text);
                 Parse {
-                    hir: parse.hir.share(arena, session),
+                    hir: parse.hir.share(arena),
                     bound: parse.bound.share(arena),
                     is_shared: true,
                 }
@@ -8391,8 +8388,8 @@ impl<'s> Files<'s> {
             && hir.has_module_syntax;
         let (type_resolutions_trace, resolutions_trace) =
             (types_tracer.into_traces(), tracer.into_traces());
-        let parse = parsed.unwrap_or_else(|parse| Parse {
-            hir: hir::File::empty_in(arena, parse.hir.lazy.session),
+        let parse = parsed.unwrap_or_else(|_| Parse {
+            hir: hir::File::empty_in(arena),
             bound: Bound::empty_in(arena),
             is_shared: false,
         });

@@ -51,10 +51,10 @@ impl Host for Bare {
         arena: &'s Arena,
         path: &[u8],
         text: &[u8],
-        atoms: &Interner<'s>,
+        _atoms: &Interner<'s>,
         options: ParseOptions,
     ) -> File<'s> {
-        let mut file = File::empty_in(arena, atoms.session());
+        let mut file = File::empty_in(arena);
         file.is_js = is_javascript(path);
         file.source_len = text.len() as u32;
         file.legacy_decorators = options.experimental_decorators;

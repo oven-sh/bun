@@ -47,7 +47,7 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
     ) -> (Box<Loaded<'s, 'r>>, Box<LoadedCode<'s, 'r>>) {
         let mut module = loaded.module;
         let trees = module.trees.get_mut();
-        let no_tree = hir::File::empty_in(arena, trees.hir.lazy.session);
+        let no_tree = hir::File::empty_in(arena);
         let parse = Parse {
             hir: std::mem::replace(&mut trees.hir, no_tree),
             bound: std::mem::replace(&mut trees.bound, Bound::empty_in(arena)),

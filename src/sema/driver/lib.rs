@@ -462,15 +462,21 @@ pub const LOWERING_STACK_SIZE: u32 = 2 * WORKER_STACK_SIZE;
 /// frame of ours is larger, and there is as much again for a question. The second is for a process that can't reserve that.
 const LAST_ROUND_STACK_SIZES: [usize; 2] = [2048 << 20, 512 << 20];
 
-/// For each of the last rounds that run now. A ring may use a quarter of this. A process with less memory gets the second size, so
+/// For each of the last rounds that run now. A ring may use half of this. A process with less memory gets the second size, so
 /// that it says that it ran out of stack and isn't killed.
-const MEMORY_FOR_FIRST_STACK_SIZE: usize = 4 << 30;
+const MEMORY_FOR_FIRST_STACK_SIZE: usize = 2 << 30;
 
 static LAST_ROUNDS_NOW: AtomicUsize = AtomicUsize::new(0);
 
+/// A ring uses half of the stack at most. Where address space is limited, the rest of the stack counts too.
+fn memory_for_last_rounds() -> usize {
+    use bun_sys::memory_limit::{of_address_space, of_machine_or_container};
+    of_machine_or_container().min(of_address_space() / 2)
+}
+
 /// True if even the only last round has the second size.
 fn has_little_memory() -> bool {
-    bun_sys::memory_limit::of_process() < MEMORY_FOR_FIRST_STACK_SIZE
+    memory_for_last_rounds() < MEMORY_FOR_FIRST_STACK_SIZE
 }
 
 fn last_round_stack_sizes(memory: usize, last_rounds: usize) -> &'static [usize] {
@@ -483,11 +489,11 @@ fn last_round_stack_sizes(memory: usize, last_rounds: usize) -> &'static [usize]
 #[test]
 fn a_last_round_has_the_smaller_stack_if_there_is_little_memory() {
     assert_eq!(last_round_stack_sizes(1 << 30, 1), [512 << 20]);
-    assert_eq!(last_round_stack_sizes((4 << 30) - 1, 1), [512 << 20]);
-    assert_eq!(last_round_stack_sizes(4 << 30, 1), LAST_ROUND_STACK_SIZES);
-    assert_eq!(last_round_stack_sizes(4 << 30, 2), [512 << 20]);
-    assert_eq!(last_round_stack_sizes(16 << 30, 4), LAST_ROUND_STACK_SIZES);
-    assert_eq!(last_round_stack_sizes(16 << 30, 5), [512 << 20]);
+    assert_eq!(last_round_stack_sizes((2 << 30) - 1, 1), [512 << 20]);
+    assert_eq!(last_round_stack_sizes(2 << 30, 1), LAST_ROUND_STACK_SIZES);
+    assert_eq!(last_round_stack_sizes(2 << 30, 2), [512 << 20]);
+    assert_eq!(last_round_stack_sizes(8 << 30, 4), LAST_ROUND_STACK_SIZES);
+    assert_eq!(last_round_stack_sizes(8 << 30, 5), [512 << 20]);
     assert_eq!(
         last_round_stack_sizes(usize::MAX, 64),
         LAST_ROUND_STACK_SIZES
@@ -547,8 +553,7 @@ impl Drop for PlaceOfThread {
 /// Runs `work` on a thread with one of the `LAST_ROUND_STACK_SIZES`, or on a thread of the pool if there can be no such thread.
 fn run_with_stack_of_last_round(host: &dyn Host, work: &(dyn Fn() + Sync)) {
     let place = PlaceOfThread::take();
-    let memory = bun_sys::memory_limit::of_process();
-    let sizes = last_round_stack_sizes(memory, place.0);
+    let sizes = last_round_stack_sizes(memory_for_last_rounds(), place.0);
     let started = sizes.iter().any(|&size| {
         std::thread::scope(|scope| {
             let thread = std::thread::Builder::new().stack_size(size);

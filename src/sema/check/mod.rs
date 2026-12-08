@@ -4239,13 +4239,15 @@ impl<'p, 's> Checker<'p, 's> {
         // Every one of them is in progress twice: `resolutionStart` of a call hid the first one, and the second one ends at what
         // it finds above that. From a lower height it would end somewhere else.
         let mut above = outermost..self.stack.len();
-        let cannot_be_twice =
-            self.task.was_discarded() || self.answers_lowering || self.lacks_stack_of_rings;
-        let twice = match cannot_be_twice {
+        let twice = match self.task.was_discarded() || self.answers_lowering {
             true => None,
             false => above.find(|&at| self.is_in_progress_below(at)),
         };
+        if self.lacks_stack_of_rings && twice.is_some_and(|at| at < resolution_start) {
+            self.ran_out_of_stack.set(true);
+        }
         if let Some(at) = twice
+            && !self.lacks_stack_of_rings
             && !self.is_most_of_stack_of_rings_in_use()
         {
             self.failed_restart_search = FailedRestartSearch {

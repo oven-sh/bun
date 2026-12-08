@@ -53,9 +53,9 @@ pub fn of_machine_or_container() -> usize {
 }
 
 /// The same, or what `ulimit` lets this process reserve if that's less.
-pub fn of_process() -> usize {
-    let machine = of_machine_or_container();
-    resource_limit().map_or(machine, |it| it.min(machine))
+/// What `ulimit` sets. What's reserved counts as well as what's used.
+pub fn of_address_space() -> usize {
+    resource_limit().unwrap_or(usize::MAX)
 }
 
 #[cfg(unix)]

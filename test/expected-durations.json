@@ -51747,6 +51747,10 @@
     "windows": 100,
     "windows-aarch64": 100
   },
+  "aot/a-compiled-http-server-sends-a-body-in-parts-as-plain-bun-does.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
   "aot/a-program-that-a-signal-ends-is-judged-at-once.test.ts": {
     "default": 5800,
     "asan": 37700,

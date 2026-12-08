@@ -3926,6 +3926,8 @@ const enum ExchangeFlags {
   was_implicit_from_end = 1 << 19,
   // Somebody has reached one of those names with a key that is a value.
   is_looked_at = 1 << 20,
+  // The first write() went out with a head that has a Content-Length.
+  has_counted_body = 1 << 21,
   may_have_taken_head = took_head | is_looked_at | has_stand_in,
   may_be_detached = is_detached | is_looked_at | has_stand_in,
   may_count_bytes = counts_bytes | is_looked_at | has_stand_in,
@@ -5681,8 +5683,16 @@ ServerResponse.prototype.end = function (
       !(!chunk && handleFlags & NodeHTTPResponseFlags.ended) &&
       !(handleFlags & NodeHTTPResponseFlags.socket_closed)
     ) {
-      isQueued = handle.bufferedAmount > 0;
-      draining = handle.end(chunk, encoding, undefined, strictContentLength(this, true, true))! < 0;
+      const strict = strictContentLength(this, true, true);
+      let ended =
+        chunk == null && (exchange.flags & ExchangeFlags.has_counted_body) !== 0
+          ? handle.endWrittenBody(strict)
+          : undefined;
+      if (ended === undefined) {
+        isQueued = handle.bufferedAmount > 0;
+        ended = handle.end(chunk, encoding, undefined, strict)!;
+      }
+      draining = ended < 0;
     }
   }
   this._header = " ";
@@ -6074,17 +6084,37 @@ function writeToHandle(
   strict: number | undefined,
 ): number {
   if (res._headerSent) return handle.write(chunk, encoding, undefined, strict);
-  const renderedHeaders = renderNativeHeaders(res, exchange, exchange !== undefined && exchange.response === res);
-  const result = handle.writeHeadAndWrite(
-    statusCodeToSend(res),
-    statusMessageToSend(res),
-    renderedHeaders as string[],
+  const isOfExchange = exchange !== undefined && exchange.response === res;
+  const renderedHeaders = renderNativeHeaders(res, exchange, isOfExchange) as string[];
+  const statusCode = statusCodeToSend(res);
+  const statusMessage = statusMessageToSend(res);
+  const autoHeaders = renderedAutoHeaders;
+  const keepAliveSecs = renderedKeepAliveSecs;
+  let result: number | undefined;
+  // The higher bits are for bodies that no Content-Length counts.
+  if (autoHeaders < AutoHeaders.transfer_encoding_chunked) {
+    result = handle.writeFirstChunk(
+      statusCode,
+      statusCode === 200 && statusMessage === "OK" ? undefined : statusMessage,
+      renderedHeaders,
+      chunk,
+      encoding,
+      strict,
+      autoHeaders,
+      keepAliveSecs,
+    );
+    if (result !== undefined && isOfExchange) exchange.flags |= ExchangeFlags.has_counted_body;
+  }
+  result ??= handle.writeHeadAndWrite(
+    statusCode,
+    statusMessage,
+    renderedHeaders,
     chunk,
     encoding,
     undefined,
     strict,
-    renderedAutoHeaders,
-    renderedKeepAliveSecs,
+    autoHeaders,
+    keepAliveSecs,
   );
   res._header = " ";
   res._headerSent = true;

@@ -1788,11 +1788,22 @@ mod posix_impl {
     /// Always `O_CLOEXEC`. A child gets a descriptor only through the spawn path.
     #[inline]
     pub fn openat(dir: impl AsFd, path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
-        let dir = dir.as_fd();
+        if super::permission::is_enabled() {
+            return openat_if_permitted(dir.as_fd(), path, flags, mode);
+        }
+        openat_unchecked(dir.as_fd(), path, flags, mode)
+    }
+    #[cold]
+    fn openat_if_permitted(dir: Fd, path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
         if let Some(pinned) = super::permission::pin_at(dir, path.as_bytes()) {
-            return openat(dir, &pinned, flags, mode).map_err(|e| e.with_path(path.as_bytes()));
+            return openat_if_permitted(dir, &pinned, flags, mode)
+                .map_err(|e| e.with_path(path.as_bytes()));
         }
         super::permission::check_open(dir, path.as_bytes(), flags)?;
+        openat_unchecked(dir, path, flags, mode)
+    }
+    #[inline]
+    fn openat_unchecked(dir: Fd, path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
         let flags = flags | O::CLOEXEC;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {

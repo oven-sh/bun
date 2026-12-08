@@ -55,6 +55,7 @@ pub trait StringJsc {
     fn to_type_error_instance(&self, global: &JSGlobalObject) -> JSValue;
 }
 impl StringJsc for String {
+    #[inline]
     #[track_caller]
     fn from_js(value: JSValue, global_object: &JSGlobalObject) -> JsResult<String> {
         crate::validation_scope!(scope, global_object);

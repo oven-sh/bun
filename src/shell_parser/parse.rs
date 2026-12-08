@@ -874,6 +874,7 @@ impl<'bump> Parser<'bump> {
                 }
             };
 
+            self.skip_linebreak_after_operator()?;
             let right = self.parse_pipeline()?;
 
             let binary = self.allocate(ast::Binary { op, left, right });
@@ -898,6 +899,7 @@ impl<'bump> Parser<'bump> {
             pipeline_items.push(item);
 
             while self.r#match(TokenTag::Pipe) {
+                self.skip_linebreak_after_operator()?;
                 expr = self.parse_compound_cmd()?;
                 let item = match expr.as_pipeline_item() {
                     Some(i) => i,
@@ -958,6 +960,24 @@ impl<'bump> Parser<'bump> {
         while self.r#match(TokenTag::Newline) {}
     }
 
+    /// POSIX `linebreak`: the command after `&&`, `||` or `|` may start on a later line.
+    #[inline]
+    fn skip_linebreak_after_operator(&mut self) -> ParseResult<()> {
+        if !self.check(TokenTag::Newline) {
+            return Ok(());
+        }
+        self.skip_newlines();
+        // These words close the enclosing clause, so the operator has no command.
+        if matches!(
+            IfClauseTok::from_tok(self, self.peek()),
+            Some(IfClauseTok::Then | IfClauseTok::Elif | IfClauseTok::Else | IfClauseTok::Fi)
+        ) {
+            self.add_error(format_args!("expected a command or assignment"))?;
+            return Err(ParseError::Expected.into());
+        }
+        Ok(())
+    }
+
     fn parse_compound_cmd(&mut self) -> ParseResult<ast::Expr<'bump>> {
         // Placeholder for when we fully support subshells
         if self.peek().tag() == TokenTag::OpenParen {
@@ -1016,6 +1036,7 @@ impl<'bump> Parser<'bump> {
 
     fn parse_cond_expr(&mut self) -> ParseResult<ast::CondExpr<'bump>> {
         let _ = self.expect(TokenTag::DoubleBracketOpen);
+        self.skip_newlines();
 
         // Quick check to see if it's a single operand operator
         // Operators are not allowed to be expanded (i.e. `FOO=-f; [[ $FOO package.json ]]` won't work)
@@ -1054,6 +1075,7 @@ impl<'bump> Parser<'bump> {
                             }
                         };
 
+                        self.skip_newlines();
                         if !self.r#match(TokenTag::DoubleBracketClose) {
                             self.add_error(format_args!(
                                 "Expected \"]]\" but got: {}",
@@ -1133,6 +1155,7 @@ impl<'bump> Parser<'bump> {
                     }
                 };
 
+                self.skip_newlines();
                 if !self.r#match(TokenTag::DoubleBracketClose) {
                     self.add_error(format_args!(
                         "Expected \"]]\" but got: {}",
@@ -1180,6 +1203,15 @@ impl<'bump> Parser<'bump> {
         Ok(ret)
     }
 
+    /// The commands after `then` or `else`. An empty branch can span lines.
+    fn parse_branch_body(
+        &mut self,
+        until: &[IfClauseTok],
+    ) -> ParseResult<SmolList<'bump, ast::Stmt<'bump>>> {
+        self.skip_newlines();
+        self.parse_if_body(until)
+    }
+
     fn parse_if_clause(&mut self) -> ParseResult<ast::If<'bump>> {
         let _ = self.expect_if_clause_text_token(IfClauseTok::If);
 
@@ -1193,7 +1225,8 @@ impl<'bump> Parser<'bump> {
             return Err(ParseError::Expected.into());
         }
 
-        let then = self.parse_if_body(&[IfClauseTok::Else, IfClauseTok::Elif, IfClauseTok::Fi])?;
+        let then =
+            self.parse_branch_body(&[IfClauseTok::Else, IfClauseTok::Elif, IfClauseTok::Fi])?;
 
         let mut else_parts: SmolList<'bump, SmolList<'bump, ast::Stmt<'bump>>> = SmolList::EMPTY;
 
@@ -1218,7 +1251,7 @@ impl<'bump> Parser<'bump> {
             }
             IfClauseTok::Else => {
                 let _ = self.expect_if_clause_text_token(IfClauseTok::Else);
-                let else_ = self.parse_if_body(&[IfClauseTok::Fi])?;
+                let else_ = self.parse_branch_body(&[IfClauseTok::Fi])?;
                 if !self.match_if_clausetok(IfClauseTok::Fi) {
                     self.add_error(format_args!(
                         "Expected \"fi\" but got: {}",
@@ -1244,7 +1277,7 @@ impl<'bump> Parser<'bump> {
                         ))?;
                         return Err(ParseError::Expected.into());
                     }
-                    let then_part = self.parse_if_body(&[
+                    let then_part = self.parse_branch_body(&[
                         IfClauseTok::Elif,
                         IfClauseTok::Else,
                         IfClauseTok::Fi,
@@ -1257,7 +1290,7 @@ impl<'bump> Parser<'bump> {
                         Some(IfClauseTok::Elif) => continue,
                         Some(IfClauseTok::Else) => {
                             let _ = self.expect_if_clause_text_token(IfClauseTok::Else);
-                            let else_part = self.parse_if_body(&[IfClauseTok::Fi])?;
+                            let else_part = self.parse_branch_body(&[IfClauseTok::Fi])?;
                             else_parts.append(else_part, self.alloc);
                             break;
                         }
@@ -2192,6 +2225,8 @@ pub struct Lexer<'bump, 'src, const ENCODING: StringEncoding> {
     pub(crate) tokens: bun_alloc::ArenaVec<'bump, Token>,
     pub(crate) delimit_quote: bool,
     pub(crate) in_subshell: Option<SubShellKind>,
+    /// True inside a backtick substitution, at any depth below it.
+    pub(crate) in_backquote: bool,
     pub(crate) subshell_depth: u32,
     pub(crate) errors: bun_alloc::ArenaVec<'bump, LexError>,
 
@@ -2226,6 +2261,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             j: 0,
             delimit_quote: false,
             in_subshell: None,
+            in_backquote: false,
             subshell_depth: 0,
             string_refs: strings_to_escape,
             jsobjs_len,
@@ -2268,6 +2304,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 bun_alloc::ArenaVec::new_in(bump),
             ),
             in_subshell: Some(kind),
+            in_backquote: self.in_backquote || kind == SubShellKind::Backtick,
             subshell_depth: self.subshell_depth + 1,
             word_start: self.word_start,
             j: self.j,
@@ -2614,7 +2651,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             if self.in_subshell == Some(SubShellKind::Backtick) {
                                 self.break_word(AddDelimiter::AfterWord)?;
                                 if let Some(toktag) = self.last_tok_tag() {
-                                    if toktag != TokenTag::Delimit {
+                                    if !matches!(toktag, TokenTag::Delimit | TokenTag::Newline) {
                                         self.tokens.push(Token::Delimit);
                                     }
                                 }
@@ -3461,15 +3498,33 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         self.chars.peek()
     }
 
+    /// Stops at the newline that ends the comment and leaves it for the `\n` arm of `lex`.
+    // Not inlined: inside `lex` it costs the WTF-8 loop about 2 instructions for each character of a script.
+    #[inline(never)]
     fn eat_comment(&mut self) {
-        while let Some(peeked) = self.eat() {
-            if peeked.escaped {
-                continue;
+        let rest = self.chars.src_bytes_at_cursor();
+        let len = if self.in_backquote {
+            Self::backquoted_comment_len(rest)
+        } else {
+            strings::index_of_char_usize(rest, b'\n').unwrap_or(rest.len())
+        };
+        self.bump_cursor_ascii(self.chars.cursor_pos() + len, None, b'#');
+        debug_assert!(
+            self.peek()
+                .is_none_or(|next| !next.escaped && next.char == u32::from(b'\n'))
+        );
+    }
+
+    /// bash and dash remove a backslash-newline pair inside backquotes, so there it continues a comment.
+    fn backquoted_comment_len(rest: &[u8]) -> usize {
+        let mut i = 0;
+        while let Some(at) = strings::index_of_any_pos(rest, b"\\\n", i) {
+            if rest[at] == b'\n' {
+                return at;
             }
-            if peeked.char == u32::from(b'\n') {
-                break;
-            }
+            i = at + 2;
         }
+        rest.len()
     }
 }
 

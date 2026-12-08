@@ -99,6 +99,103 @@ describe("lex shell", () => {
     expect(result).toEqual(expected);
   });
 
+  // A comment ends before the newline that ends its line. That newline still
+  // ends the command, like a newline with no comment in front of it.
+  const echoTwo = [{ Text: "echo" }, { Delimit: {} }, { Text: "two" }, { Delimit: {} }, { Eof: {} }];
+  const echoOe = [{ Text: "echo" }, { Delimit: {} }, { Text: "ö" }, { Delimit: {} }];
+  test.each([
+    [
+      "after a command",
+      "echo one # note\necho two",
+      [{ Text: "echo" }, { Delimit: {} }, { Text: "one" }, { Delimit: {} }, { Newline: {} }, ...echoTwo],
+    ],
+    ["on a line of its own", "# note\necho two", [{ Newline: {} }, ...echoTwo]],
+    [
+      "on the last line",
+      "echo one # note",
+      [{ Text: "echo" }, { Delimit: {} }, { Text: "one" }, { Delimit: {} }, { Eof: {} }],
+    ],
+    ["an interpreter line", "#!/bin/sh\necho two", [{ Newline: {} }, ...echoTwo]],
+    // A character outside ASCII selects the other lexer.
+    ["at the start, other lexer", "# note\necho ö", [{ Newline: {} }, ...echoOe, { Eof: {} }]],
+    ["with no text, other lexer", "echo ö #\necho two", [...echoOe, { Newline: {} }, ...echoTwo]],
+    ["to the end of the script, other lexer", "echo ö # note", [...echoOe, { Eof: {} }]],
+    ["with no text at the end of the script, other lexer", "echo ö #", [...echoOe, { Eof: {} }]],
+  ])("comment: %s", (_name, source, expected) => {
+    expect(JSON.parse(lex({ raw: [source] }))).toEqual(expected);
+  });
+
+  // The tokens are those of the same script with the comment text removed.
+  test.each([
+    ["after a word", "echo one # note\necho two", "echo one \necho two"],
+    ["with no text", "echo one #\necho two", "echo one \necho two"],
+    ["after a variable", "echo $X # note\necho two", "echo $X \necho two"],
+    ["after a closing quote", 'echo "a" # note\necho b', 'echo "a" \necho b'],
+    ["after an assignment", "FOO=bar # note\necho $FOO", "FOO=bar \necho $FOO"],
+    ["with a quote in it", "echo one # it's \"here\necho two", "echo one \necho two"],
+    ["with a carriage return in it", "echo one # note\r\necho two", "echo one \necho two"],
+    [
+      "after `fi`, before `else`",
+      "if a; then\nif b; then\nc\nfi # note\nelse\nd\nfi",
+      "if a; then\nif b; then\nc\nfi \nelse\nd\nfi",
+    ],
+    ["after `then`", "if a; then # note\nb\nfi", "if a; then \nb\nfi"],
+    ["after `else`", "if a; then b\nelse # note\nc\nfi", "if a; then b\nelse \nc\nfi"],
+    ["after `&&`", "echo a && # note\necho b", "echo a && \necho b"],
+    ["after `||`", "echo a || # note\necho b", "echo a || \necho b"],
+    ["after `|`", "echo a | # note\ncat", "echo a | \ncat"],
+    ["after `[[`", "[[ # note\na == a ]]", "[[ \na == a ]]"],
+    ["before `]]`", "[[ a == a # note\n]]", "[[ a == a \n]]"],
+    ["a comment line in a continued command", "echo a \\\n# note\nb", "echo a \\\n\nb"],
+    ["in `( )`", "(echo a # note\necho b)", "(echo a \necho b)"],
+    ["in `$( )`", "echo $(echo a # note\necho b)", "echo $(echo a \necho b)"],
+    ["in a quoted `$( )`", 'echo "$(echo a # note\necho b)"', 'echo "$(echo a \necho b)"'],
+    ["`)` is comment text in `$( )`", "echo $(echo a # note)\n)", "echo $(echo a \n)"],
+    ["in backquotes", "echo `echo a # note\necho b`", "echo `echo a \necho b`"],
+    ["in backquotes, before the closing backquote", "echo `echo a # note\n`", "echo `echo a \n`"],
+    ["a backquote is comment text in backquotes", "echo `echo a # note ` more\n`", "echo `echo a \n`"],
+    // bash and dash remove a backslash-newline pair inside backquotes before they read the comment.
+    ["backslash-newline continues a comment in backquotes", "echo `echo a # note \\\nmore\n`", "echo `echo a \n`"],
+    [
+      "backslash-newline continues a comment in `$( )` in backquotes",
+      "echo `echo $(echo a # note \\\nmore\n)`",
+      "echo `echo $(echo a \n)`",
+    ],
+    ["two backslashes and a newline end a comment in backquotes", "echo `echo a # note \\\\\n`", "echo `echo a \n`"],
+    // Anywhere else a backslash is comment text.
+    ["backslash-newline ends the comment", "echo one # note \\\necho two", "echo one \necho two"],
+    ["backslash-newline ends the comment in `( )`", "(echo a # note \\\necho b)", "(echo a \necho b)"],
+    ["backslash-newline ends the comment in `$( )`", "echo $(echo a # note \\\necho b)", "echo $(echo a \necho b)"],
+    [
+      "backslash-newline ends the comment in a quoted `$( )`",
+      'echo "$(echo a # note \\\necho b)"',
+      'echo "$(echo a \necho b)"',
+    ],
+  ])("comment: %s", (_name, commented, plain) => {
+    expect(JSON.parse(lex({ raw: [commented] }))).toEqual(JSON.parse(lex({ raw: [plain] })));
+    // A character outside ASCII selects the other lexer. `\ö` covers a backslash in front of one.
+    const other = (script: string) => "echo ö\n" + script.replaceAll("note", "nöte \\ö");
+    expect(JSON.parse(lex({ raw: [other(commented)] }))).toEqual(JSON.parse(lex({ raw: [other(plain)] })));
+  });
+
+  // A newline before the closing backquote needs no delimiter, as before the `)` of `$( )`.
+  test("no delimiter between a newline and the closing backquote", () => {
+    const expected = [
+      { Text: "echo" },
+      { Delimit: {} },
+      { CmdSubstBegin: {} },
+      { Text: "echo" },
+      { Delimit: {} },
+      { Text: "a" },
+      { Delimit: {} },
+      { Newline: {} },
+      { CmdSubstEnd: {} },
+      { Eof: {} },
+    ];
+    expect(JSON.parse(lex({ raw: ["echo `echo a\n`"] }))).toEqual(expected);
+    expect(JSON.parse(lex({ raw: ["echo $(echo a\n)"] }))).toEqual(expected);
+  });
+
   test("single_quote", () => {
     const expected = [
       { "Text": "next" },

@@ -296,6 +296,11 @@ function readFileFrom(fdOrPath, ...args: TailParameters<typeof _readFile>) {
   return request(_readFile(fdOrPath, ...args));
 }
 
+async function readFileInNextTurn(fileHandleOrFd, isHandle: boolean, args: TailParameters<typeof _readFile>) {
+  await new Promise(resolve => setImmediate(resolve));
+  return isHandle ? withHandle(readFileFrom, fileHandleOrFd, args) : readFileFrom(fileHandleOrFd, ...args);
+}
+
 function writeFileTo(fdOrPath, ...args: TailParameters<typeof _writeFile>) {
   if (isCustomIterable(args[0])) {
     $debug("fs.promises.writeFile async iterator slow path!");
@@ -419,7 +424,7 @@ const exports = {
     const isHandle = fileHandleOrFdOrPath?.[kFd] !== undefined;
     if ((isHandle || typeof fileHandleOrFdOrPath === "number") && (args[0] as any)?.signal?.aborted === false) {
       // Node asks for the size first, so what aborts in this turn of the event loop comes before the read.
-      await new Promise(resolve => setImmediate(resolve));
+      return readFileInNextTurn(fileHandleOrFdOrPath, isHandle, args);
     }
     if (isHandle) return withHandle(readFileFrom, fileHandleOrFdOrPath, args);
     return readFileFrom(fileHandleOrFdOrPath, ...args);

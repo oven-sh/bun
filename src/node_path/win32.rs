@@ -15,6 +15,7 @@ const QUESTION_MARK: u8 = b'?';
 pub(crate) const DRIVE_LEN: usize = "C:".len();
 const DRIVE_ROOT_LEN: usize = r"C:\".len();
 const UNC_SERVER_START: usize = r"\\".len();
+const NAMESPACE_LEN: usize = r"\\?\".len();
 
 #[inline(always)]
 pub(crate) fn is_sep_at<U: CodeUnit>(path: &[U], index: usize) -> bool {
@@ -89,31 +90,20 @@ impl Root {
     }
 }
 
-/// `\\.\name` or `\\?\name` and no more: the device, whose root directory has a separator after it.
 #[inline(always)]
-fn is_bare_device<U: CodeUnit>(path: &[U], server: &Range<usize>, share: &Range<usize>) -> bool {
-    share.end == path.len()
-        && server.len() == 1
-        && matches!(byte_at(path, server.start), DOT | QUESTION_MARK)
+fn has_namespace<U: CodeUnit>(path: &[U], server: &Range<usize>) -> bool {
+    server.len() == 1 && matches!(byte_at(path, server.start), DOT | QUESTION_MARK)
 }
 
-/// <https://github.com/nodejs/node/blob/v26.12.1/lib/path.js#L73-L84>
-fn is_reserved_name<U: CodeUnit>(name: &[U]) -> bool {
-    const SHORT_LEN: usize = "CON".len();
-    const LONG_LEN: usize = "COM1".len();
-    const SUPERSCRIPT_1: u8 = 0xB9;
-    const SUPERSCRIPT_2: u8 = 0xB2;
-    const SUPERSCRIPT_3: u8 = 0xB3;
-    // `toUpperCase()` maps no character outside ASCII to one of these letters.
-    let upper_at = |at: usize| byte_at(name, at).to_ascii_uppercase();
-    match (name.len(), &[upper_at(0), upper_at(1), upper_at(2)]) {
-        (SHORT_LEN, b"CON" | b"PRN" | b"AUX" | b"NUL") => true,
-        (LONG_LEN, b"COM" | b"LPT") => matches!(
-            byte_at(name, 3),
-            b'1'..=b'9' | SUPERSCRIPT_1 | SUPERSCRIPT_2 | SUPERSCRIPT_3
-        ),
-        _ => false,
-    }
+#[inline(always)]
+fn is_namespace_root<U: CodeUnit>(path: &[U], server: &Range<usize>, share: &Range<usize>) -> bool {
+    has_namespace(path, server) && !has_drive(&path[share.start..])
+}
+
+/// `\\.\name` or `\\?\name` and no more.
+#[inline(always)]
+fn is_bare_device<U: CodeUnit>(path: &[U], server: &Range<usize>, share: &Range<usize>) -> bool {
+    share.end == path.len() && has_namespace(path, server)
 }
 
 #[inline(always)]
@@ -246,6 +236,9 @@ impl<'s, U: CodeUnit> Padded<'s, U> {
                 is_absolute = is_drive_absolute;
                 tail_start += DRIVE_LEN + usize::from(is_drive_absolute);
             }
+            Root::UncOrDevice { server, share } if is_namespace_root(path, &server, &share) => {
+                tail_start += NAMESPACE_LEN;
+            }
             Root::UncOrDevice { server, share } => {
                 let is_bare_device = is_bare_device(path, &server, &share);
                 let extra_seps = share.start - server.end - 1;
@@ -262,6 +255,7 @@ impl<'s, U: CodeUnit> Padded<'s, U> {
         }
 
         let tail = &mut padded[tail_start.min(end)..end];
+        let had_colon_at_segment_end = !has_root && has_colon_before_sep_or_end(tail);
         let mut written = tail_start + normalize_string::<U, BACKSLASH>(tail, None, !is_absolute);
         if written == tail_start && !is_absolute {
             padded[written] = U::from_u8(DOT);
@@ -271,7 +265,7 @@ impl<'s, U: CodeUnit> Padded<'s, U> {
             padded[written] = backslash;
             written += 1;
         }
-        if !has_root && needs_dot_prefix(&padded[Self::START..written]) {
+        if !has_root && needs_dot_prefix(&padded[Self::START..written], had_colon_at_segment_end) {
             start = 0;
             padded[..Self::START].copy_from_slice(&DOT_PREFIX.map(U::from_u8));
         }
@@ -299,15 +293,10 @@ impl<'s, U: CodeUnit> Padded<'s, U> {
     }
 }
 
-/// `.\C:a`, `.\CON:a` and `.\ab:`. Only the result counts, so that the spellings of a path normalize alike.
 #[inline(always)]
-fn needs_dot_prefix<U: CodeUnit>(normalized: &[U]) -> bool {
-    scan::index_of(normalized, COLON).is_some_and(|colon| {
-        dot_segment_len::<U, BACKSLASH>(normalized) == 0
-            && (has_drive(normalized)
-                || is_reserved_name(&normalized[..colon])
-                || has_colon_before_sep_or_end(&normalized[colon..]))
-    })
+fn needs_dot_prefix<U: CodeUnit>(normalized: &[U], had_colon_at_segment_end: bool) -> bool {
+    (had_colon_at_segment_end || has_drive(normalized))
+        && !normalized.starts_with(&[DOT, DOT].map(U::from_u8))
 }
 
 fn has_colon_before_sep_or_end<U: CodeUnit>(path: &[U]) -> bool {
@@ -362,6 +351,8 @@ fn concat_args<'s, U: CodeUnit, P: PathArgs>(
 enum Device {
     None,
     Drive(u8),
+    /// The `.` of `\\.` or the `?` of `\\?`.
+    Namespace(u8),
     Unc {
         server: Range<usize>,
         share: Range<usize>,
@@ -402,6 +393,10 @@ impl<'p> RootAndTail<'p> {
             Root::Rooted => (Device::None, true, 1),
             Root::Drive { is_absolute } => {
                 (Device::Drive(byte_at(path, 0)), is_absolute, DRIVE_LEN)
+            }
+            Root::UncOrDevice { server, share } if is_namespace_root(path, &server, &share) => {
+                let device = Device::Namespace(byte_at(path, server.start));
+                (device, true, NAMESPACE_LEN)
             }
             Root::UncOrDevice { server, share } => {
                 let root_end = share.end;
@@ -473,6 +468,7 @@ impl ResolveState<'_> {
         match self.device {
             Device::None => {}
             Device::Drive(letter) => to.append(&[letter, COLON].map(U::from_u8)),
+            Device::Namespace(kind) => to.append(&[BACKSLASH, BACKSLASH, kind].map(U::from_u8)),
             Device::Unc {
                 ref server,
                 ref share,
@@ -669,7 +665,6 @@ pub(crate) fn relative_latin1(from: &[u8], to: &[u8]) -> Relative {
     relative_ignoring_case(from, to)
 }
 
-/// Of ASCII letters. Which other names are the same is up to the volume.
 #[inline(always)]
 fn relative_ignoring_case<U: CodeUnit>(from: &[U], to: &[U]) -> Relative {
     relative_units(from, to, |from, to| {
@@ -708,7 +703,6 @@ fn relative_units<U: CodeUnit>(
     common_prefix_length_ignoring_case: impl FnOnce(&[U], &[U]) -> usize,
 ) -> Relative {
     let (from_range, to_range) = (trim_backslashes(from_orig), trim_backslashes(to_orig));
-    // `resolve` keeps a device apart from its root directory.
     let is_device = from_range.start == UNC_SERVER_START
         && matches!(byte_at(from_orig, UNC_SERVER_START), DOT | QUESTION_MARK)
         && byte_at(from_orig, UNC_SERVER_START + 1) == BACKSLASH;

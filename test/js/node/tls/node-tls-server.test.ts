@@ -17,6 +17,7 @@ import http2 from "http2";
 import https from "https";
 import net, { AddressInfo } from "net";
 import { createTest } from "node-harness";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { once } from "node:events";
 import { Duplex, duplexPair } from "node:stream";
 import { tmpdir } from "os";
@@ -6969,4 +6970,81 @@ it("'resumeSession' loads what 'newSession' stored", async () => {
   }
   server.close();
   expect(events).toEqual(["stored", "secureConnection false", "secureConnection true"]);
+});
+
+describe.concurrent.each([
+  ["tls", tls],
+  ["https", https],
+])("%s: writes to the socket of 'connection' that the kernel does not take at once", (_, module) => {
+  // Winsock takes the first few whole.
+  const makeParts = () => [..."abcde"].map(fill => Buffer.alloc(6 << 20, fill));
+  const total = 30 << 20;
+  async function accept(options: tls.TlsOptions = cert1) {
+    const server = module.createServer(options).on("tlsClientError", () => {});
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1").on("error", () => {});
+    const [[socket]] = await Promise.all([once(server, "connection"), once(client, "connect")]);
+    socket.on("error", () => {});
+    return { server, client, socket, [Symbol.dispose]: () => void (client.destroy(), server.close()) };
+  }
+  function write(socket: net.Socket, parts = makeParts(), result = (error?: any) => error?.code) {
+    for (const part of parts.slice(0, -1)) socket.write(part);
+    return new Promise(resolve => socket.write(parts.at(-1)!, error => resolve(result(error))));
+  }
+  async function readAll(client: net.Socket) {
+    let received = 0;
+    for await (const chunk of client.iterator({ destroyOnReturn: false })) {
+      if ((received += chunk.length) >= total) break;
+    }
+    return received;
+  }
+
+  it("arrive whole and in order, and call back in their context", async () => {
+    using t = await accept();
+    const storage = new AsyncLocalStorage();
+    const parts = makeParts();
+    const expected = Buffer.concat(parts);
+    const written = storage.run("store", write, t.socket, parts, error => [error?.code, storage.getStore()]);
+    structuredClone(parts[0].buffer, { transfer: [parts[0].buffer] });
+    t.socket.end();
+    const received = Buffer.concat(await t.client.toArray());
+    expect([received.length, await written]).toEqual([total, [undefined, "store"]]);
+    expect(received.equals(expected)).toBe(true);
+  });
+
+  it("can be followed by a handshake", async () => {
+    using t = await accept();
+    const written = write(t.socket);
+    expect(await readAll(t.client)).toBe(total);
+    const secure = connect({ socket: t.client, rejectUnauthorized: false });
+    await Promise.all([once(secure, "secureConnect"), once(t.server, "secureConnection")]);
+    secure.destroy();
+    expect(await written).toBeUndefined();
+  });
+
+  it("are canceled by destroy()", async () => {
+    using t = await accept();
+    const written = write(t.socket);
+    t.socket.destroy();
+    expect(await written).toBe("ECANCELED");
+  });
+
+  it("fail after a reset", async () => {
+    using t = await accept();
+    const written = write(t.socket);
+    t.client.resetAndDestroy();
+    // By whether the poll or the next send() reports it.
+    expect(await written).toBeOneOf(["ECANCELED", "EPIPE"]);
+  });
+
+  it("fail the handshake that would finish in the middle of them", async () => {
+    const psk = Buffer.alloc(16, 1);
+    const options = { ciphers: "PSK-AES128-CBC-SHA", maxVersion: "TLSv1.2" } as const;
+    const written = Promise.withResolvers();
+    using t = await accept({ ...options, pskCallback: () => (written.resolve(write(t.socket)), psk) });
+    let isSecure = false;
+    t.server.on("secureConnection", () => (isSecure = true));
+    connect({ ...options, socket: t.client, pskCallback: () => ({ psk, identity: "a" }) }).on("error", written.reject);
+    expect([await written.promise, isSecure]).toEqual(["ECANCELED", false]);
+  });
 });

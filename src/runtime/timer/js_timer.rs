@@ -118,7 +118,7 @@ pub(super) fn did_cancel(vm: &VirtualMachine, id: u64) {
 }
 
 /// See [`Bun__JSTimeout__call`].
-#[inline]
+#[inline(always)]
 pub(super) fn call(
     vm: &VirtualMachine,
     id: u64,

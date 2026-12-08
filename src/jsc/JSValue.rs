@@ -799,6 +799,7 @@ impl JSValue {
             })
         }
     }
+    #[inline]
     pub fn to_bun_string(self, global: &JSGlobalObject) -> JsResult<bun_core::String> {
         bun_core::String::from_js(self, global)
     }

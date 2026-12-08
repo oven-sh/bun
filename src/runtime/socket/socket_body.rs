@@ -3875,12 +3875,11 @@ pub(crate) fn answer_tls_callback(socket: SocketHandle<'_>, kind: i32, data: &[u
     })
 }
 
-pub(crate) fn write_bypassing_tls(socket: SocketHandle<'_>, data: &[u8]) -> bool {
-    let SocketHandle::Tls(this) = socket else {
-        return false;
-    };
-    this.takes_writes()
-        && i32::try_from(data.len()).is_ok_and(|len| this.socket.get().raw_write(data) == len)
+pub(crate) fn write_bypassing_tls(socket: SocketHandle<'_>, data: &[u8]) -> i32 {
+    match socket {
+        SocketHandle::Tls(this) if this.takes_writes() => this.socket.get().write_plaintext(data),
+        _ => -1,
+    }
 }
 
 /// `tls.connect()`'s first 'connect' listener, where node sends the ClientHello.

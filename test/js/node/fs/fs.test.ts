@@ -10611,3 +10611,11 @@ describe("flush: true", () => {
     });
   });
 });
+
+it.skipIf(isWindows)("readdirSync sorts names by their bytes, wherever they first differ", () => {
+  const names = Array.from({ length: 14 }, (_, length) => Buffer.alloc(length, "m").toString()).flatMap(prefix =>
+    ["m", "0", "z", "0a", "\u4e2d", "\u{1f600}", "\uff5e"].map(end => prefix + end),
+  );
+  using dir = tempDir("readdir-order", Object.fromEntries(names.map(name => [name, ""])));
+  expect(fs.readdirSync(String(dir))).toEqual(names.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))));
+});

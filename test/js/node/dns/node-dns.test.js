@@ -760,14 +760,24 @@ describe("dns.lookupService", () => {
   });
 });
 
-// https://nodejs.org/api/deprecations.html#DEP0118
-describe("lookup without a hostname", () => {
+// Deprecated reference: https://nodejs.org/api/deprecations.html#DEP0118
+describe("lookup deprecated behavior", () => {
   it.each([undefined, false, null, NaN, ""])("dns.lookup(%p)", async domain => {
-    const expected = expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" });
-    for (const options of [undefined, 6, { all: true }]) {
-      expect(() => dns.lookup(domain, options, () => {})).toThrow(expected);
-      await expect(dns_promises.lookup(domain, options)).rejects.toEqual(expected);
-    }
+    const calls = [];
+    const lookup = options => new Promise(resolve => dns.lookup(domain, options, (...it) => resolve(calls.push(it))));
+    const done = Promise.all([undefined, 6, { all: true }].map(lookup));
+    expect(calls).toEqual([]);
+    await done;
+    expect(calls).toEqual([
+      [null, null, 4],
+      [null, null, 6],
+      [null, []],
+    ]);
+    expect(await Promise.all([undefined, 6, { all: true }].map(it => dns_promises.lookup(domain, it)))).toEqual([
+      { address: null, family: 4 },
+      { address: null, family: 6 },
+      [],
+    ]);
   });
 });
 

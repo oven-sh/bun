@@ -6443,6 +6443,7 @@ impl NodeFS {
         let encoding = args.entry_encoding();
 
         let mut iterator = Scandir::new(fd);
+        entries.reserve_exact(iterator.entries.len());
         loop {
             let current = match iterator.next() {
                 Err(err) => return Err(err.with_path(args.path.slice())),
@@ -9113,13 +9114,13 @@ impl MkdirCtx for () {}
 struct Scandir {
     /// Each with its NUL.
     names: Vec<u8>,
-    entries: std::vec::IntoIter<ScannedName>,
+    entries: Vec<ScannedName>,
+    /// The low half of each is an index into `entries`.
+    order: std::vec::IntoIter<u64>,
     error: Option<sys::Error>,
 }
 
 struct ScannedName {
-    /// The first bytes, big-endian: they decide most comparisons.
-    prefix: u128,
     start: usize,
     len: u32,
     kind: sys::FileKind,
@@ -9139,17 +9140,13 @@ struct ScandirEntry<'a> {
 impl Scandir {
     fn new(fd: FD) -> Self {
         let mut names = Vec::with_capacity(1024);
-        let mut entries = Vec::with_capacity(32);
+        let mut entries = Vec::with_capacity(64);
         let mut iterator = DirIterator::iterate(fd);
         let error = loop {
             match iterator.next() {
                 Ok(Some(entry)) => {
                     let name = entry.name.slice_u8();
-                    let mut prefix = [0; 16];
-                    let prefix_len = name.len().min(prefix.len());
-                    prefix[..prefix_len].copy_from_slice(&name[..prefix_len]);
                     entries.push(ScannedName {
-                        prefix: u128::from_be_bytes(prefix),
                         start: names.len(),
                         len: name.len() as u32 + 1,
                         kind: entry.kind,
@@ -9161,27 +9158,56 @@ impl Scandir {
                 Err(err) => break Some(err),
             }
         };
+        let mut order: Vec<u64> = (0..entries.len() as u64).collect();
         if !cfg!(windows) {
-            entries.sort_unstable_by(|a, b| {
-                (a.prefix.cmp(&b.prefix)).then_with(|| a.of(&names).cmp(b.of(&names)))
-            });
+            Self::sort(&mut order, &entries, &names, 0);
         }
         Self {
             names,
-            entries: entries.into_iter(),
+            entries,
+            order: order.into_iter(),
             error,
         }
     }
 
-    fn next(&mut self) -> Maybe<Option<ScandirEntry<'_>>> {
-        match self.entries.next() {
-            Some(entry) => Ok(Some(ScandirEntry {
-                name: ZStr::from_slice_with_nul(entry.of(&self.names)),
-                kind: entry.kind,
-            })),
-            None => self.error.take().map_or(Ok(None), Err),
+    /// Sorts names that agree before `offset`, four bytes at a time: integers sort much faster than slices.
+    fn sort(order: &mut [u64], entries: &[ScannedName], names: &[u8], offset: usize) {
+        for key in order.iter_mut() {
+            let index = *key as u32;
+            let bytes = match entries[index as usize].of(names)[offset..] {
+                [a, b, c, d, ..] => [a, b, c, d],
+                [a, b, _] => [a, b, 0, 0],
+                [a, _] => [a, 0, 0, 0],
+                _ => [0; 4],
+            };
+            *key = u64::from(u32::from_be_bytes(bytes)) << 32 | u64::from(index);
+        }
+        order.sort_unstable();
+        for run in order.chunk_by_mut(|a, b| a >> 32 == b >> 32) {
+            let has_ended = (run[0] >> 32) as u8 == 0;
+            if run.len() > 1 && !has_ended {
+                Self::sort(run, entries, names, offset + 4);
+            }
         }
     }
+
+    fn next(&mut self) -> Maybe<Option<ScandirEntry<'_>>> {
+        let Some(key) = self.order.next() else {
+            return self.error.take().map_or(Ok(None), Err);
+        };
+        let entry = &self.entries[key as u32 as usize];
+        Ok(Some(ScandirEntry {
+            name: ZStr::from_slice_with_nul(entry.of(&self.names)),
+            kind: entry.kind,
+        }))
+    }
+}
+
+fn entry_name(name: &[u8], encoding: Encoding) -> BunString {
+    if encoding == Encoding::Utf8 && name.is_ascii() {
+        return BunString::clone_latin1(name);
+    }
+    webcore::encoding::to_bun_string(name, encoding)
 }
 
 /// Trait abstracting over the three readdir entry types.
@@ -9243,7 +9269,7 @@ impl ReaddirEntry for BunString {
         _kind: sys::FileKind,
         encoding: Encoding,
     ) {
-        entries.push(webcore::encoding::to_bun_string(utf8_name, encoding));
+        entries.push(entry_name(utf8_name, encoding));
     }
     #[cfg(windows)]
     fn append_entry_w(
@@ -9290,7 +9316,7 @@ impl ReaddirEntry for Dirent {
         encoding: Encoding,
     ) {
         entries.push(Dirent {
-            name: webcore::encoding::to_bun_string(utf8_name, encoding),
+            name: entry_name(utf8_name, encoding),
             path: dirent_path.clone(),
             kind,
         });
@@ -9320,7 +9346,7 @@ impl ReaddirEntry for Dirent {
         encoding: Encoding,
     ) {
         entries.push(Dirent {
-            name: webcore::encoding::to_bun_string(utf8_name, encoding),
+            name: entry_name(utf8_name, encoding),
             path: dirent_path.clone(),
             kind,
         });

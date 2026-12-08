@@ -2156,8 +2156,8 @@ function formatError(err, constructor: string | null, tag: string, ctx: Context,
   name ??= "Error";
 
   //! temp fix for Bun losing the error name from inherited errors + extraneous ": " with no message
-  if (typeof name === "string") {
-    stack = StringPrototypeReplace.$call(stack, /^Error: /, () => `${name}${message ? ": " : ""}`);
+  if (typeof name === "string" && (name !== "Error" || !message) && StringPrototypeStartsWith.$call(stack, "Error: ")) {
+    stack = `${name}${message ? ": " : ""}${StringPrototypeSlice.$call(stack, "Error: ".length)}`;
   }
 
   if (

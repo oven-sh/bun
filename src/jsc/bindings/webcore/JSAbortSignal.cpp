@@ -252,7 +252,8 @@ static inline JSC::EncodedJSValue jsAbortSignalConstructorFunction_anyBody(JSC::
 
     // manual conversion to nodejs error handling
     Vector<RefPtr<AbortSignal>> signals;
-    bool isSequence = argument0.value().isObject() && hasIteratorMethod(lexicalGlobalObject, argument0.value());
+    auto* array = dynamicDowncast<JSArray>(argument0.value());
+    bool isSequence = (array && array->isIteratorProtocolFastAndNonObservable()) || (argument0.value().isObject() && hasIteratorMethod(lexicalGlobalObject, argument0.value()));
     RETURN_IF_EXCEPTION(throwScope, {});
     if (!isSequence)
         return Bun::ERR::INVALID_ARG_TYPE(throwScope, lexicalGlobalObject, "signals cannot be converted to sequence."_s);

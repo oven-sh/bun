@@ -445,6 +445,7 @@ enum {
   /* The answer: the result in one byte, 16 bytes each of AES key, name and IV, and the HMAC key. */
   US_TLS_CALLBACK_TICKET_ENCRYPT = 6,
   US_TLS_CALLBACK_TICKET_DECRYPT = 7,
+  US_TLS_CALLBACK_PLAINTEXT_WRITABLE = 8,
 };
 /* Before the handshake starts. us_dispatch_tls_callback then asks, and us_ssl_answer_tls_callback takes the answers. */
 void us_ssl_enable_trace(struct ssl_st *ssl);
@@ -671,6 +672,10 @@ int us_socket_raw_writev(us_socket_r s, const struct us_iovec_t *iov, int count)
 int us_socket_writev(us_socket_r s, const struct us_iovec_t *iov, int count) nonnull_fn_decl;
 
 int us_socket_raw_write(us_socket_r s, const char *data, int length);
+enum { US_PLAINTEXT_CLOSED = -1, US_PLAINTEXT_CANNOT_WAIT = -2 };
+/* A raw write on a TLS socket. After a short one, US_TLS_CALLBACK_PLAINTEXT_WRITABLE says when to write the rest. Until then
+ * input or output of the handshake closes the socket. Returns US_PLAINTEXT_* if the rest can never be written. */
+int us_socket_write_plaintext(us_socket_r s, const char *data, int length);
 /* Like us_socket_write, but additionally reports a fatal (non-would-block)
  * send error through *fatal_write_error so opted-in callers can fail the
  * write instead of retrying forever. A TLS socket reports the failed send of

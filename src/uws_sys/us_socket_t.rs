@@ -417,6 +417,12 @@ impl us_socket_t {
         }
     }
 
+    pub(crate) fn write_plaintext(&self, data: &[u8]) -> i32 {
+        let length = i32::try_from(data.len()).expect("int cast");
+        // SAFETY: data.as_ptr() valid for data.len() bytes
+        unsafe { c::us_socket_write_plaintext(self, data.as_ptr(), length) }
+    }
+
     /// Bypass TLS — raw bytes to the fd even if `is_tls()`.
     pub(crate) fn raw_write(&self, data: &[u8]) -> i32 {
         bun_core::scoped_log!(uws, "us_socket_raw_write({:p}, {})", self, data.len());
@@ -578,6 +584,11 @@ pub(crate) mod c {
             count: i32,
         ) -> i32;
         pub(super) fn us_socket_raw_write(s: &us_socket_t, data: *const u8, length: i32) -> i32;
+        pub(super) fn us_socket_write_plaintext(
+            s: &us_socket_t,
+            data: *const u8,
+            length: i32,
+        ) -> i32;
         pub(super) safe fn us_socket_flush(s: &us_socket_t);
 
         pub(super) safe fn us_socket_pause(s: &us_socket_t);

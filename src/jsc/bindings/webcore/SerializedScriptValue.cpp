@@ -661,7 +661,7 @@ static constexpr auto unsupportedTypeMessage = "Cannot clone object of unsupport
 static constexpr auto transferNeededMessage = "Object that needs transfer was found in message but not listed in transferList"_s;
 
 // The modules that implement the protocol are not exposed to native code in an executable that is compiled ahead of time.
-static std::optional<int32_t> jsTransferMode(JSGlobalObject& lexicalGlobalObject, JSObject& object)
+static ALWAYS_INLINE std::optional<int32_t> jsTransferMode(JSGlobalObject& lexicalGlobalObject, JSObject& object)
 {
     auto& vm = lexicalGlobalObject.vm();
     if (vm.hasCompiledCode())

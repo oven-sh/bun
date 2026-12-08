@@ -178,48 +178,46 @@ test.concurrent.each([
   ["HTTP/1.1", "later"],
   ["HTTP/2", "at once"],
   ["HTTP/2", "later"],
-])(
-  "an HTML route finishes its build when its connection is already closed (%s, %s)",
-  async (protocol, returns) => {
-    using dir = tempDir("serve-html-closed", {
-      "bunfig.toml": fixture["bunfig.toml"],
-      "index.html": `<!DOCTYPE html><p>page</p>`,
-      "plugin.ts": `export default { name: "stop", setup: () => (globalThis as any).__setup() };`,
-      "run.ts": /* ts */ `
-        import http2 from "node:http2";
-        import html from "./index.html";
-        // Loaded here, so that setup() runs while the first request is dispatched.
-        import "./plugin.ts";
+])("an HTML route finishes its build when its connection is already closed (%s, %s)", async (protocol, returns) => {
+  using dir = tempDir("serve-html-closed", {
+    "bunfig.toml": fixture["bunfig.toml"],
+    "index.html": `<!DOCTYPE html><p>page</p>`,
+    "plugin.ts": `export default { name: "stop", setup: () => (globalThis as any).__setup() };`,
+    "run.ts": /* ts */ `
+      import http2 from "node:http2";
+      import html from "./index.html";
+      // Loaded here, so that setup() runs while the first request is dispatched.
+      import "./plugin.ts";
 
-        const server = Bun.serve({ port: 0, development: false, http2: true, routes: { "/": html } });
-        const closed = Promise.withResolvers<void>();
-        (globalThis as any).__setup = () => {
-          server.stop(true);
-          if (${returns === "later"}) return closed.promise;
-        };
+      const server = Bun.serve({ port: 0, development: false, http2: true, routes: { "/": html } });
+      const closed = Promise.withResolvers<void>();
+      const answered = (status: unknown) => closed.reject(new Error("status " + status));
+      (globalThis as any).__setup = () => {
+        server.stop(true);
+        if (${returns === "later"}) return closed.promise;
+      };
 
-        if (${protocol === "HTTP/2"}) {
-          const session = http2.connect(server.url.origin).on("error", () => {});
-          session.on("close", closed.resolve).request({ ":path": "/" }).on("error", () => {}).end();
-        } else {
-          fetch(server.url).catch(() => closed.resolve());
-        }
-        await closed.promise;
-        console.log("closed");
-        while (server.pendingRequests > 0) await new Promise(setImmediate);
-        console.log("built");
-      `,
-    });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "run.ts"],
-      env: bunEnv,
-      cwd: String(dir),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      if (${protocol === "HTTP/2"}) {
+        const session = http2.connect(server.url.origin).on("error", () => {});
+        const request = session.on("close", closed.resolve).request({ ":path": "/" });
+        request.on("error", () => {}).on("response", headers => answered(headers[":status"])).end();
+      } else {
+        fetch(server.url).then(res => answered(res.status), () => closed.resolve());
+      }
+      await closed.promise;
+      console.log("closed");
+      while (server.pendingRequests > 0) await new Promise(setImmediate);
+      console.log("built");
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "run.ts"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "closed\nbuilt\n", stderr: "", exitCode: 0 });
-  },
-  30_000,
-);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "closed\nbuilt\n", stderr: "", exitCode: 0 });
+});

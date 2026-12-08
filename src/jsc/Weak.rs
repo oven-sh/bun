@@ -27,7 +27,7 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         value: JSValue,
         ref_type: WeakRefType,
-        ctx: *const c_void,
+        ctx: *mut c_void,
     ) -> OwnedWeakImpl;
     safe fn Bun__WeakRef__get(this: &WeakImpl) -> JSValue;
     safe fn Bun__WeakRef__clear(this: &WeakImpl);
@@ -59,7 +59,7 @@ impl<T> Weak<T> {
                 global_this,
                 value,
                 WeakRefType::None,
-                core::ptr::null(),
+                core::ptr::null_mut(),
             )),
             _ctx: PhantomData,
         }
@@ -79,7 +79,7 @@ impl<T> Weak<T> {
                 global_this,
                 value,
                 ref_type,
-                core::ptr::from_ref(ctx).cast(),
+                core::ptr::from_mut(ctx).cast(),
             )),
             _ctx: PhantomData,
         }

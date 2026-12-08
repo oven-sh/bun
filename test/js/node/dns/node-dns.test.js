@@ -1,6 +1,6 @@
 import { dnsGetaddrinfoError } from "bun:internal-for-testing";
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, bunRun, isASAN, isLinux, isWindows, runWithError, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, isASAN, isLinux, isWindows, nodeExe, runWithError, tempDir } from "harness";
 import { internalBinding } from "internal/test/binding";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as dgram from "node:dgram";
@@ -15,6 +15,52 @@ import * as util from "node:util";
 
 beforeAll(() => {
   setDefaultTimeout(1000 * 60 * 5);
+});
+
+// The default resolver asks a name server of this file, which knows these records and no other name.
+const u16 = (...numbers) => Buffer.from(numbers.flatMap(n => [n >> 8, n & 0xff]));
+const u32 = (...numbers) => u16(...numbers.flatMap(n => [n >>> 16, n & 0xffff]));
+const text = string => Buffer.concat([Buffer.from([string.length]), Buffer.from(string)]);
+const types = { 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX", 16: "TXT", 33: "SRV", 35: "NAPTR", 257: "CAA" };
+const cloudflare6 = "0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.7.4.0.0.7.4.6.0.6.2.ip6.arpa";
+const zone = {
+  "SRV _test._tcp.test.socketify.dev": [[u16(10, 50, 80), "_dc-srv.130c90ab9de1._test._tcp.test.socketify.dev"]],
+  "TXT txt.socketify.dev": [[text("bun_test;test")]],
+  "SOA bun.sh": [["hans.ns.cloudflare.com", "dns.cloudflare.com", u32(2370000000, 10000, 2400, 604800, 1800)]],
+  "SOA ": [["a.root-servers.net", "nstld.verisign-grs.com", u32(2024010100, 1800, 900, 604800, 86400)]],
+  "NAPTR naptr.socketify.dev": [[u16(1, 12), text("S"), text("test"), text(""), ""]],
+  "CAA caa.socketify.dev": [[Buffer.from([0]), text("issue"), Buffer.from("bun.sh")]],
+  "MX bun.sh": [[u16(1), "aspmx.l.google.com"]],
+  "NS bun.sh": [["hans.ns.cloudflare.com"]],
+  "NS ": [..."abcdefghijklm"].map(letter => [letter + ".root-servers.net"]),
+  "PTR ptr.socketify.dev": [["bun.sh"]],
+  "CNAME cname.socketify.dev": [["bun.sh"]],
+  "PTR 8.8.8.8.in-addr.arpa": [["dns.google"]],
+  "PTR 1.1.1.1.in-addr.arpa": [["one.one.one.one"]],
+  ["PTR 1.1.1.1." + cloudflare6]: [["one.one.one.one"]],
+  ["PTR 1.0.0.1." + cloudflare6]: [["one.one.one.one"]],
+};
+const systemServers = dns.getServers();
+const nameServer = dgram.createSocket("udp4", (query, from) => {
+  const labels = [];
+  let off = 12;
+  for (; query[off] !== 0; off += query[off] + 1) labels.push(query.toString("latin1", off + 1, off + 1 + query[off]));
+  const type = query.readUInt16BE(off + 1);
+  const records = zone[`${types[type]} ${labels.join(".")}`] ?? [];
+  const answers = records.flatMap(parts => {
+    const rdata = Buffer.concat(parts.map(part => (typeof part === "string" ? encodeName(part) : part)));
+    return [u16(0xc00c, type, 1, 0, 60, rdata.length), rdata];
+  });
+  const header = u16(query.readUInt16BE(0), records.length ? 0x8180 : 0x8183, 1, records.length, 0, 0);
+  nameServer.send(Buffer.concat([header, query.subarray(12, off + 5), ...answers]), from.port, from.address);
+});
+beforeAll(async () => {
+  await once(nameServer.bind(0, "127.0.0.1"), "listening");
+  dns.setServers(["127.0.0.1:" + nameServer.address().port]);
+});
+afterAll(() => {
+  dns.setServers(systemServers);
+  nameServer.close();
 });
 
 const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
@@ -544,9 +590,8 @@ test("dns.getServers", () => {
   }
 
   const expectServers = parseResolvConf();
-  const actualServers = dns.getServers();
   for (const server of expectServers) {
-    expect(actualServers).toContain(server);
+    expect(systemServers).toContain(server);
   }
 });
 
@@ -684,13 +729,21 @@ describe("a third argument shifts the callback", () => {
 });
 
 describe("dns.lookupService", () => {
-  it.each([
-    ["1.1.1.1", 53, ["one.one.one.one", "domain"]],
-    ["2606:4700:4700::1111", 53, ["one.one.one.one", "domain"]],
-    ["2606:4700:4700::1001", 53, ["one.one.one.one", "domain"]],
-    ["1.1.1.1", 80, ["one.one.one.one", "http"]],
-    ["1.1.1.1", 443, ["one.one.one.one", "https"]],
-  ])("lookupService(%s, %d)", (address, port, expected) => {
+  // getnameinfo() takes no name server, and what a machine calls itself is its own matter.
+  function nameInNode(address) {
+    if (!nodeExe()) return expect.stringMatching(/./);
+    const script = `dns.lookupService("${address}", 80, (err, name) => console.log(name ?? err.code))`;
+    return Bun.spawnSync([nodeExe(), "-e", script], { env: bunEnv }).stdout.toString().trim();
+  }
+  const [name4, name6] = [nameInNode("127.0.0.1"), nameInNode("::1")];
+  const services = [
+    ["127.0.0.1", 53, [name4, "domain"]],
+    ["::1", 53, [name6, "domain"]],
+    ["127.0.0.1", 80, [name4, "http"]],
+    ["127.0.0.1", 443, [name4, "https"]],
+  ];
+
+  it.each(services)("lookupService(%s, %d)", (address, port, expected) => {
     const { promise, resolve, reject } = Promise.withResolvers();
     dns.lookupService(address, port, (err, hostname, service) => {
       try {
@@ -731,13 +784,7 @@ describe("dns.lookupService", () => {
     });
   });
 
-  it.each([
-    ["1.1.1.1", 53, ["one.one.one.one", "domain"]],
-    ["2606:4700:4700::1111", 53, ["one.one.one.one", "domain"]],
-    ["2606:4700:4700::1001", 53, ["one.one.one.one", "domain"]],
-    ["1.1.1.1", 80, ["one.one.one.one", "http"]],
-    ["1.1.1.1", 443, ["one.one.one.one", "https"]],
-  ])("promises.lookupService(%s, %d)", async (address, port, expected) => {
+  it.each(services)("promises.lookupService(%s, %d)", async (address, port, expected) => {
     const { hostname, service } = await dns.promises.lookupService(address, port);
     expect(hostname).toStrictEqual(expected[0]);
     expect(service).toStrictEqual(expected[1]);

@@ -3676,6 +3676,10 @@ declare module "bun" {
      * Add a footer to the bundled code such as a comment block like
      *
      * `// made with bun!`
+     *
+     * The footer can also be code. With `format: "cjs"` and `target: "bun"`,
+     * the banner and the footer go inside the function that wraps each output
+     * file, so footer code runs after the module.
      */
     footer?: string;
 

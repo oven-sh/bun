@@ -1280,6 +1280,8 @@ A footer added to the final bundle. This can be a comment block for a license or
   </Tab>
 </Tabs>
 
+The footer can also be code. With `format: "cjs"` and `target: "bun"`, Bun wraps each output file in a function, and the banner and the footer go inside that function. Footer code runs after the module and can use `module`, `exports` and `require`.
+
 ### drop
 
 Removes function calls from a bundle. For example, `--drop=console` removes all calls to `console.log`. Bun also removes the arguments to dropped calls, even if they have side effects. Dropping `debugger` removes all `debugger` statements.

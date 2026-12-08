@@ -420,8 +420,9 @@ pub(crate) fn post_process_js_chunk(
 
     // Add @bun comments and CJS wrapper start for each chunk when targeting Bun.
     let is_bun = c.graph.ast.items_target()[chunk.entry_point.source_index() as usize].is_bun();
+    let is_bun_cjs = is_bun && output_format == options::OutputFormat::Cjs;
     if is_bun {
-        if c.options.generate_bytecode_cache && output_format == options::OutputFormat::Cjs {
+        if c.options.generate_bytecode_cache && is_bun_cjs {
             const INPUT: &[u8] =
                 b"// @bun @bytecode @bun-cjs\n(function(exports, require, module, __filename, __dirname) {";
             j.push_static(INPUT);
@@ -429,7 +430,7 @@ pub(crate) fn post_process_js_chunk(
         } else if c.options.generate_bytecode_cache {
             j.push_static(b"// @bun @bytecode\n");
             line_offset.advance(b"// @bun @bytecode\n");
-        } else if output_format == options::OutputFormat::Cjs {
+        } else if is_bun_cjs {
             const INPUT: &[u8] =
                 b"// @bun @bun-cjs\n(function(exports, require, module, __filename, __dirname) {";
             j.push_static(INPUT);
@@ -744,13 +745,8 @@ pub(crate) fn post_process_js_chunk(
         _ => {}
     }
 
-    // Bun's loader evaluates a `@bun-cjs` file and takes its completion value as
-    // the module function, so the wrapper's `})` has to come last. That puts the
-    // footer inside the wrapper, the same as the banner.
-    let close_bun_cjs_wrapper = is_bun && output_format == options::OutputFormat::Cjs;
-
-    // With no footer, minified output keeps `})` right after the last statement.
-    if !close_bun_cjs_wrapper || !c.options.footer.is_empty() {
+    // With no footer, minified `@bun-cjs` output keeps `})` right after the last statement.
+    if !is_bun_cjs || !c.options.footer.is_empty() {
         j.ensure_newline_at_end();
     }
     // TODO: maybeAppendLegalComments
@@ -766,7 +762,9 @@ pub(crate) fn post_process_js_chunk(
         line_offset.advance(b"\n");
     }
 
-    if close_bun_cjs_wrapper {
+    // The loader calls the completion value of a `@bun-cjs` file as the module function, so
+    // the wrapper closes after the footer: code behind `})` would replace that value.
+    if is_bun_cjs {
         j.push_static(b"})\n");
         line_offset.advance(b"})\n");
     }

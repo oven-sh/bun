@@ -1,6 +1,6 @@
 // The server answers each of argv[2] streams with a 4 MiB setBody(). Both ends
 // keep every stream object, so the GC can't free a finished stream's queue.
-// Prints the RSS growth after the first stream as { deltaMiB }.
+// Prints the growth in resident memory after the first stream as { deltaMiB }.
 import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -39,17 +39,34 @@ async function fetchOne() {
   if (arrived !== body.byteLength) throw new Error(`got ${arrived} of ${body.byteLength} bytes`);
 }
 
-// Bun.gc(true) leaves returning freed pages to the OS to background scavengers. Bun.shrink() does it as soon as the VM is idle.
-async function rss() {
-  Bun.gc(true);
-  Bun.shrink();
-  await new Promise(resolve => setImmediate(resolve));
+// A queue is anonymous memory. On Linux the RSS also counts the pages of the
+// bun binary that are mapped, and code that runs for the first time maps more
+// of them. In a debug build the first FTL compilation maps about 16 MiB, and
+// most runs get to it after the first stream. RssAnon leaves them out.
+//
+// smaps_rollup has the same number, but Linux 6.1 to 6.9 leave out a mapping
+// when another thread waits for the mmap lock during the read (fixed by
+// torvalds/linux 6d065f507d82). On a busy machine an ASAN build then reads
+// about 160 MiB too little.
+function residentBytes(): number {
+  if (process.platform === "linux") {
+    const status = readFileSync("/proc/self/status", "utf8");
+    return Number(/^RssAnon:\s+(\d+) kB$/m.exec(status)![1]) * 1024;
+  }
   return process.memoryUsage.rss();
 }
 
+// Bun.gc(true) leaves returning freed pages to the OS to background scavengers. Bun.shrink() does it as soon as the VM is idle.
+async function resident() {
+  Bun.gc(true);
+  Bun.shrink();
+  await new Promise(resolve => setImmediate(resolve));
+  return residentBytes();
+}
+
 await fetchOne();
-const before = await rss();
+const before = await resident();
 for (let i = 0; i < Number(process.argv[2]); i++) await fetchOne();
-console.log(JSON.stringify({ deltaMiB: ((await rss()) - before) / (1024 * 1024) }));
+console.log(JSON.stringify({ deltaMiB: ((await resident()) - before) / (1024 * 1024) }));
 client.destroy();
 server.destroy();

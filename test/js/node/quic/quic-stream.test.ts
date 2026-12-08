@@ -2,7 +2,7 @@
 // `onwanttrailers`, records `trailers_pending` rather than `fin_pending`)
 // must deliver it with a FIN, never retract it with a RESET_STREAM.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow, runCommandMaxRSS, tempDir, withoutAsanQuarantine } from "harness";
+import { bunEnv, bunExe, expectRssDeltaBelow, tempDir, withoutAsanQuarantine } from "harness";
 import { createPrivateKey } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { once } from "node:events";
@@ -2590,23 +2590,21 @@ test("a stream that reuses a destroyed stream's allocation doesn't get its queue
 }, 30_000);
 
 describe.concurrent("a queued body", () => {
-  async function peakRSS(mode: string) {
-    const { stdout, stderr, exitCode, maxRSS } = await runCommandMaxRSS({
-      cmd: [bunExe(), "--no-warnings", join(import.meta.dir, "outbound-body-rss-fixture.ts"), mode],
-      env: withoutAsanQuarantine(bunEnv),
-    });
-    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-    return { maxRSS, ...(JSON.parse(stdout) as { bodyBytes: number; bytesSent: number }) };
-  }
-  let baseline: ReturnType<typeof peakRSS> | undefined;
-
   test.each(["open", "setBody", "writer"])(
     "is held once natively while lsquic drains it (%s)",
     async mode => {
-      const [none, queued] = await Promise.all([(baseline ??= peakRSS("none")), peakRSS(mode)]);
-      expect(queued.bytesSent).toBeGreaterThan(0);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "--no-warnings", join(import.meta.dir, "outbound-body-rss-fixture.ts"), mode],
+        env: withoutAsanQuarantine(bunEnv),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      const { bodyBytes, bytesSent, peakGrowth } = JSON.parse(stdout);
+      expect(bytesSent).toBeGreaterThan(0);
       // About 1 with one queue, about 2 if each write copies the queue first.
-      expect((queued.maxRSS - none.maxRSS) / queued.bodyBytes).toBeLessThan(1.5);
+      expect(peakGrowth / bodyBytes).toBeLessThan(1.5);
     },
     20_000,
   );

@@ -791,6 +791,14 @@ impl<'p, 's> Checker<'p, 's> {
     /// `pushCachedContextualType`
     pub(super) fn push_cached_contextual_type(&mut self, file: FileId, node: ExprId) {
         let t = self.contextual_type(file, node, ContextFlags::empty());
+        // `isConstContext` also requests the contextual type of the parentheses around `node`. No type is cached for those, so
+        // what it depends on is checked again, even if `node` is already being checked further down the stack.
+        if is_parenthesized(self.hir(file), node)
+            && self.find_contextual_node(file, node, true).is_some()
+        {
+            cold_path();
+            self.contextual_type_from_parent(file, node, ContextFlags::empty());
+        }
         self.push_contextual_type(file, node, t, true);
     }
 

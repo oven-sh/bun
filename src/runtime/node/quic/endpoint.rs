@@ -1302,8 +1302,8 @@ impl QuicEndpoint {
                 if let Err(err) = self.apply_server_session_options(global, session) {
                     crate::dispatch::fold(Err(err));
                 }
-                // SAFETY: `on_promoted` or an `on_mini_conn_failed` callback clears `mini_conn`, and only `detach`
-                // uses the handle.
+                // SAFETY: `on_promoted` or an `on_mini_conn_failed` callback clears `mini_conn`. `refuse` and `detach`
+                // pass the handle to one call that does not drive the engine. Other readers only check `is_some`.
                 unsafe { session.mini_conn.set(conn) };
                 session.cache_sockaddrs((local, peer));
                 let session_ptr = core::ptr::from_ref(session).cast_mut();

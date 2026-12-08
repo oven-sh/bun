@@ -373,11 +373,19 @@ fn is_in_left_out_code(files: &Files<'_>, left_out: &LeftOutCode, file: FileId, 
     }
 }
 
-/// `__dirname` and `__filename` are paths of the build machine in an ES module too, and those lead to every embedded file.
-fn names_build_machine_paths(files: &Files<'_>, file: FileId) -> bool {
+/// Without --obfuscate, `__dirname` and `__filename` are paths of the build machine, in an ES module too. Those lead to every
+/// embedded file.
+fn may_name_build_machine_paths(
+    files: &Files<'_>,
+    sources: &Sources,
+    graph: &ModuleGraph,
+    file: FileId,
+) -> bool {
     use CommonJsVariable::{Dirname, Filename};
     let mut names = files.bound(file).ident_bindings().iter();
-    names.any(|it| matches!(it.1, Binding::CommonJs(Filename | Dirname)))
+    sources.has_source_path(file)
+        && (graph.kind(file) != ModuleKind::SourceText
+            || names.any(|it| matches!(it.1, Binding::CommonJs(Filename | Dirname))))
 }
 
 fn is_builtin_function(
@@ -836,10 +844,10 @@ fn warn_about_unembedded_reads(
             if !is_not_embedded && !may_not_be_embedded {
                 let module = to_native(files.module(file).file_name());
                 let is_unreachable_asset = !is_code
-                    && graph.kind(file) == ModuleKind::SourceText
                     && provider.is_asset_unreachable(module, to_native(path))
-                    && !*names_build_paths
-                        .get_or_insert_with(|| names_build_machine_paths(files, file))
+                    && !*names_build_paths.get_or_insert_with(|| {
+                        may_name_build_machine_paths(files, sources, graph, file)
+                    })
                     && !is_in_left_out_code(files, left_out, file, operand);
                 if is_unreachable_asset {
                     let span = Span::of_node(files.hir(file), file, NodeData::Expr(operand));

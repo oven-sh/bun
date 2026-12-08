@@ -578,6 +578,15 @@ say("CommonJS", path.join(__dirname, "..", "..", "far", "a.txt"));
       `This reads "../../far/a.txt", which is in the executable, but this path doesn't reach it`,
     );
     expect(warned.length === 0 || warned.every(it => /main\.mjs|below\.mjs|own-dirname\.mjs/.test(it))).toBe(true);
+
+    const obfuscated = await bothWaysIn(String(dir), "app/middle/server", "./main.mjs", ...flags, "--obfuscate");
+    const isHidden = (label: string) => isOutOfReach(label) || ["__dirname", "CommonJS"].includes(label);
+    expect(obfuscated.compiled).toEqual({
+      stdout: order.map(label => `${label} ${isHidden(label) ? "ENOENT" : text(label)}\n`).join(""),
+      stderr: "",
+      exitCode: 0,
+    });
+    expect((obfuscated.built.stdout + obfuscated.built.stderr).split("TS100087").length - 1).toBe(5);
   }, 120_000);
 
   test.skipIf(isWindows)(

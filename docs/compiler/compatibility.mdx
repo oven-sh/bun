@@ -113,7 +113,7 @@ To check whether a file is the entry point, use `import.meta.main` or `require.m
 
 More entry points, and `--asset` paths inside the working directory, move the root up to the folder they all share. Anything still above the root, like a `node_modules` next to `src`, lives under `/$bunfs/_.._`.
 
-A path that starts from `import.meta.dir` can only go one folder above the root. To reach further up, pass a higher `--root` or start from `__dirname`.
+A path that starts from `import.meta.dir` can only go one folder above the root. To reach further up, pass a higher `--root` or start from `__dirname`. With `--obfuscate`, `__dirname` can't reach further up either.
 
 ### Start a copy of your program
 

@@ -694,41 +694,50 @@ private:
         return isResizable ? globalObject->JSResizableOrGrowableSharedBufferSubclassStructure() : globalObject->JSBufferSubclassStructure();
     }
 
-    template<typename View> JSCell* createView(TypedArrayType type, unsigned flags, size_t length)
-    {
-        if (!(flags & ownsBytesFlag)) {
-            size_t offset = readBelow(MAX_ARRAY_BUFFER_SIZE + 1);
-            auto* buffer = dynamicDowncast<JSArrayBuffer>(readValue());
-            if (!buffer || hasFailed() || offset % elementSize(type) || ((flags & tracksLengthFlag) && !buffer->isResizableOrGrowableShared()))
-                return fail();
-            // These check the range.
-            return View::create(globalObject, structureOfView(type, flags, buffer->isResizableOrGrowableShared()), buffer->impl(), offset, flags & tracksLengthFlag ? std::nullopt : std::optional { length });
-        }
-        if constexpr (std::is_same_v<View, JSDataView>)
-            return fail();
-        else {
-            auto bytes = readBytes(length * elementSize(type));
-            auto* view = hasFailed() ? nullptr : View::createUninitialized(globalObject, structureOfView(type, flags, false), length);
-            if (view && length)
-                memcpy(view->vector(), bytes.data(), bytes.size());
-            return view;
-        }
-    }
-
     JSCell* createView()
     {
         auto type = typedArrayType(static_cast<JSC::JSType>(FirstTypedArrayType + readBelow(NumberOfTypedArrayTypes)));
         unsigned flags = readBelow(8);
         size_t length = readBelow(MAX_ARRAY_BUFFER_SIZE + 1);
-        switch (type) {
+        if (!(flags & ownsBytesFlag)) {
+            size_t offset = readBelow(MAX_ARRAY_BUFFER_SIZE + 1);
+            auto* buffer = dynamicDowncast<JSArrayBuffer>(readValue());
+            if (!buffer || hasFailed() || offset % elementSize(type) || ((flags & tracksLengthFlag) && !buffer->isResizableOrGrowableShared()))
+                return fail();
+            Structure* structure = structureOfView(type, flags, buffer->isResizableOrGrowableShared());
+            auto fixedLength = flags & tracksLengthFlag ? std::nullopt : std::optional { length };
+            // These check the range.
+            switch (type) {
 #define CASE(name)   \
     case Type##name: \
-        return createView<JS##name##Array>(type, flags, length);
+        return JS##name##Array::create(globalObject, structure, buffer->impl(), offset, fixedLength);
+                FOR_EACH_TYPED_ARRAY_TYPE_EXCLUDING_DATA_VIEW(CASE)
+#undef CASE
+            default:
+                return JSDataView::create(globalObject, structure, buffer->impl(), offset, fixedLength);
+            }
+        }
+
+        if (type == TypeDataView)
+            return fail();
+        auto bytes = readBytes(length * elementSize(type));
+        if (hasFailed())
+            return nullptr;
+        Structure* structure = structureOfView(type, flags, false);
+        JSArrayBufferView* view = nullptr;
+        switch (type) {
+#define CASE(name)                                                                    \
+    case Type##name:                                                                  \
+        view = JS##name##Array::createUninitialized(globalObject, structure, length); \
+        break;
             FOR_EACH_TYPED_ARRAY_TYPE_EXCLUDING_DATA_VIEW(CASE)
 #undef CASE
         default:
-            return createView<JSDataView>(type, flags, length);
+            break;
         }
+        if (view && length)
+            memcpy(view->vector(), bytes.data(), bytes.size());
+        return view;
     }
 
     JSCell* createBoundFunction()

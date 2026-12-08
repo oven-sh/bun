@@ -84,6 +84,8 @@
 extern "C" uint64_t highway_xxhash3_64(const uint8_t*, size_t, uint64_t);
 
 namespace Bun::StartupSnapshot {
+// Only `--build-snapshot` runs this.
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 
 // MARK: - The state of a cell
 
@@ -2558,4 +2560,5 @@ bool write(Zig::GlobalObject* globalObject, bool withCodeCache, Vector<uint8_t>&
     return Writer(*recorder, withCodeCache).run(roots, out);
 }
 
+#pragma clang attribute pop
 } // namespace Bun::StartupSnapshot

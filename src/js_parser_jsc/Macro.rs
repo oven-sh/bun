@@ -12,6 +12,7 @@ use bun_core::Output;
 use bun_core::strings;
 use bun_dotenv::Loader as DotEnvLoader;
 use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
+use bun_options_types::schema::api::TransformOptions;
 
 use crate::Error;
 use bun_js_parser::Macro::MacroContext;
@@ -42,7 +43,7 @@ fn call_macro(
     bump: &bun_alloc::Arena,
     import_record_path: &[u8],
     source_dir: &[u8],
-    log: &mut Log,
+    log: &Log,
     source: &Source,
     import_range: Range,
     caller: Expr,
@@ -97,11 +98,13 @@ fn call_macro(
 
         // SAFETY: the contract of `MacroContext::new`. Resolving runs no script.
         let resolver = unsafe { &mut (*transpiler).resolver };
-        let resolve_result = match resolver.resolve(
-            source_dir,
-            import_record_path_without_macro_prefix,
-            bun_ast::ImportKind::Stmt,
-        ) {
+        let resolve_result = match resolver.log.redirect_to(ctx.resolver_log, || {
+            resolver.resolve(
+                source_dir,
+                import_record_path_without_macro_prefix,
+                bun_ast::ImportKind::Stmt,
+            )
+        }) {
             Ok(r) => r,
             Err(bun_resolver::Error::ModuleNotFound) => {
                 log.add_resolve_error(
@@ -153,7 +156,9 @@ fn call_macro(
     static THREAD: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         // SAFETY: the contract of `MacroContext::new`.
-        start_thread(unsafe { &*transpiler }.env().clone_loaded()?)
+        let transpiler = unsafe { &*transpiler };
+        let cli_args = TransformOptions::clone(transpiler.options.cli_args());
+        start_thread(transpiler.env().clone_loaded()?, cli_args)
     });
     let thread = thread.as_ref().map_err(|err| *err)?;
 
@@ -174,20 +179,18 @@ fn call_macro(
 }
 
 // `bun_js_parser` cannot name `Transpiler` or JSC types, so it calls this, which is resolved at link time.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_js_parser)]
 fn __bun_macro_context_call(
     ctx: MacroContext<'_>,
     bump: &bun_alloc::Arena,
     import_record_path: &[u8],
     source_dir: &[u8],
-    log: &mut Log,
+    log: &Log,
     source: &Source,
     import_range: Range,
     caller: Expr,
     function_name: &[u8],
 ) -> Result<Expr, bun_js_parser::Error> {
-    // ABI: the `extern "Rust"` declaration in bun_js_parser names
-    // `bun_js_parser::Error`; keep both sides byte-identical.
     let caller_loc = caller.loc;
     call_macro(
         ctx,
@@ -238,7 +241,7 @@ enum Failure {
     Message(String),
 }
 
-fn start_thread(mut env: DotEnvLoader) -> crate::Result<VmHandle> {
+fn start_thread(mut env: DotEnvLoader, cli_args: TransformOptions) -> crate::Result<VmHandle> {
     let (started, has_started) = sync_channel(1);
     let thread = std::thread::Builder::new()
         .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
@@ -246,8 +249,7 @@ fn start_thread(mut env: DotEnvLoader) -> crate::Result<VmHandle> {
             // LSan does not scan the JS heap, and this VM is alive when the program exits.
             bun_core::asan::disable_leak_checks_on_current_thread();
             Output::Source::configure_named_thread(bun_core::zstr!("Bun Macros"));
-            let mut log = Log::init();
-            match init_vm(&mut log, &mut env) {
+            Log::init().with_static(|log| match init_vm(log, &mut env, cli_args) {
                 Ok(vm) => {
                     let _ = started.send(Ok(vm.handle()));
                     vm.run_with_api_lock(|| {
@@ -266,15 +268,17 @@ fn start_thread(mut env: DotEnvLoader) -> crate::Result<VmHandle> {
                         std::thread::park();
                     }
                 }
-            }
+            })
         });
     drop(thread.map_err(|_| Error::MacroLoadError)?);
     has_started.recv().expect("sent above")
 }
 
-fn init_vm(log: &mut Log, env: &mut DotEnvLoader) -> crate::Result<&'static VirtualMachine> {
-    let cli = bun_options_types::context::try_get().expect("the CLI has started");
-    let mut transform_options = cli.args.clone();
+fn init_vm(
+    log: &'static Log,
+    env: &mut DotEnvLoader,
+    mut transform_options: TransformOptions,
+) -> crate::Result<&'static VirtualMachine> {
     // Build-only flags about the output bundle. The macro module's own
     // imports must still resolve.
     transform_options.external = Vec::new();
@@ -667,7 +671,7 @@ impl Conversion {
 fn expr_from_nodes(
     nodes: &[Node],
     bump: &bun_alloc::Arena,
-    log: &mut Log,
+    log: &Log,
     caller: Expr,
 ) -> crate::Result<Expr> {
     let loc = caller.loc;
@@ -743,7 +747,7 @@ fn expr_from_blob(
     bytes: &[u8],
     bump: &bun_alloc::Arena,
     content_type: &[u8],
-    log: &mut Log,
+    log: &Log,
     loc: Loc,
 ) -> crate::Result<Expr> {
     use bun_ast::{E, ExprData, StoreStr as Str};

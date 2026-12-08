@@ -596,6 +596,9 @@ fn locator_that_leads_to_another_record() {
     for (count, len, offset) in [(0, 47, 31), (1, 46, 31), (1, 79, 31), (1, 47, 30)] {
         assert_eq!(signposted(count, len, offset), AMBIGUOUS);
     }
+    let records = bytes![end64(1, 47, 1 + 31, b""), locator(1 + 31 + 47), "-"];
+    let moved = archive(&[Raw::stored("a", "").with(|it| it.comment = records)]);
+    assert_eq!(names(&bytes!["-", moved]), AMBIGUOUS);
     let records = |len| bytes![end64(2, len, 62, b""), locator(62 + len), "-"];
     let [a, b] = ["a", "b"].map(|name| Raw::stored(name, ""));
     let in_comment = |entry: &Raw, len| entry.clone().with(|it| it.comment = records(len));

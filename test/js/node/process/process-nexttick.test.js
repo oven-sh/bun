@@ -271,7 +271,8 @@ it("the ticks of a burst are let go as they run", async () => {
       `
         const { heapStats } = require("bun:jsc");
         const size = () => (Bun.gc(true), heapStats().heapSize);
-        const count = 200_000;
+        // Many, beside the 8,192 nodes that the ring keeps.
+        const count = 400_000;
         let ran = 0, whenHalfRan = 0;
         function tick() { if (++ran === count / 2) whenHalfRan = size(); }
         process.nextTick(async () => {
@@ -291,7 +292,7 @@ it("the ticks of a burst are let go as they run", async () => {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toBe("");
   const bytesATick = JSON.parse(stdout);
-  expect(bytesATick.ran).toBe(200_000);
+  expect(bytesATick.ran).toBe(400_000);
   expect(bytesATick.waiting).toBeLessThan(105);
   expect(bytesATick.whenHalfRan).toBeLessThan(bytesATick.waiting * 0.6);
   expect(bytesATick.after).toBeLessThan(5);

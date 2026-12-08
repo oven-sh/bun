@@ -191,10 +191,6 @@ impl FileRoute {
                 let blob = body_value.use_();
 
                 blob.set_global_this(global);
-                debug_assert!(
-                    !blob.is_heap_allocated(),
-                    "expected blob not to be heap-allocated"
-                );
                 *body_value = BodyValue::Blob(blob.dupe());
                 let headers = headers_from(global, response.get_init_headers(), &blob)?;
                 let status_code = response.status_code();
@@ -211,10 +207,6 @@ impl FileRoute {
             if blob.needs_to_read_file() {
                 let b = blob.dupe();
                 b.set_global_this(global);
-                debug_assert!(
-                    !b.is_heap_allocated(),
-                    "expected blob not to be heap-allocated"
-                );
                 let headers = headers_from(global, None, &b)?;
                 return Ok(Some(RefPtr::new(FileRoute::new(b, headers, None, 200))));
             }
@@ -245,7 +237,7 @@ impl FileRoute {
         self.on(req, resp, method);
     }
 
-    pub(crate) fn on(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse, method: Method) {
+    pub(crate) fn on(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse, method: Method) {
         debug_assert!(self.server.get().is_some());
         let route = PendingRequest::new(self);
         let store = route.blob.store().unwrap().clone();
@@ -264,7 +256,7 @@ impl FileRoute {
         };
         let fd = StreamFd::from(bun_sys::File::from_fd(fd));
 
-        match route.serve(fd.get(), path, &mut req, resp, method) {
+        match route.serve(fd.get(), path, &req, resp, method) {
             Serve::Done => {}
             Serve::Stream {
                 file_type,
@@ -291,7 +283,7 @@ impl FileRoute {
         &self,
         fd: Fd,
         path: &[u8],
-        req: &mut AnyRequest,
+        req: &AnyRequest,
         resp: AnyResponse,
         method: Method,
     ) -> Serve {

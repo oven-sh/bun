@@ -2413,6 +2413,19 @@ declare namespace $Node {
       autoHeaderBits: number,
       keepAliveTimeoutSecs: number,
     ): number | undefined;
+    /** `writeHeadAndWrite` where the arguments are the usual ones. `undefined`: nothing was written. */
+    writeFirstChunk(
+      statusCode: number,
+      statusMessage: string | undefined,
+      headers: string[],
+      chunk: HttpChunk | null | undefined,
+      encoding: string | null | undefined,
+      strictContentLength: number | undefined,
+      autoHeaderBits: number,
+      keepAliveTimeoutSecs: number,
+    ): number | undefined;
+    /** `end()` behind a body that has been written whole. `undefined`: nothing was done. */
+    endWrittenBody(strictContentLength: number | undefined): number | undefined;
     /** `NodeHTTPBodyReadState` */
     readonly hasBody: number;
     /** `event` is a `NodeHTTPResponseAbortEvent`. */
@@ -2434,7 +2447,7 @@ declare namespace $Node {
   /** The native class `NodeHTTPServerSocket` (src/jsc/bindings/node/JSNodeHTTPServerSocket.cpp): one connection. */
   interface NodeHTTPServerSocket {
     /** With the socket: the connection is open, and it's the socket's from here on. */
-    onclose: ((left?: HttpServerSocket) => void) | undefined;
+    onclose: ((left?: HttpServerSocket, head?: Buffer) => void) | undefined;
     duplex: HttpServerSocket | null;
     readonly closed: boolean;
     readonly response: NodeHTTPResponse | null;

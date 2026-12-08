@@ -604,7 +604,6 @@ fn build_program(
         module_prefix,
         outfile: outfile.as_deref(),
         replaced_file: replaced_file.as_deref(),
-        log: request.log,
         arena: bundler.arena,
         event_loop: bundler.event_loop,
         worker_pool: bundler.worker_pool,
@@ -613,8 +612,7 @@ fn build_program(
         typescript_libs: bun_sema_driver::Libs::Bundled(crate::cli::typescript_libs::BUNDLED),
     });
     built.map_err(|failure| {
-        // SAFETY: the log outlives the request, and the build, which writes to it, has ended.
-        let log = unsafe { &mut *request.log };
+        let log = request.log;
         if !log.has_errors() {
             log.add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("the build failed"));
         }
@@ -641,16 +639,13 @@ fn add_assets(
             .map_err(CompileFailure::Assets);
     }
     let entry_name = outfile.map_or(&b""[..], configuration::compile_outfile);
-    // SAFETY: the log outlives the request, and the build, which writes to it, has ended.
-    let log = unsafe { &mut *request.log };
+    let log = request.log;
     let implicit = &files_for_file_system.implicitly_embedded[..];
-    let asked_about = &files_for_file_system.asked_about[..];
-    let (named_at_root, asset_paths) = match (assets, implicit, asked_about) {
-        ([], [], []) => (Vec::new(), Vec::new()),
+    let (named_at_root, asset_paths) = match (assets, implicit) {
+        ([], []) => (Vec::new(), Vec::new()),
         _ => add_assets_under_root(
             assets,
             implicit,
-            asked_about,
             entry_name,
             root_directory,
             output_files,
@@ -684,7 +679,7 @@ fn add_assets(
 fn warn_about_shared_asset_names(
     named_at_root: &[u8],
     output_files: &[OutputFile],
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) {
     // Each path has its layer: 0 for the root, then the folders in order.
     let mut paths_by_name: PathsByName = Default::default();
@@ -763,7 +758,7 @@ fn emit_not_embedded_warnings(
     root_directory: &[u8],
     fs_only_paths: &[PathForFileSystemAlone],
     output_files: &[OutputFile],
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) {
     let root = to_portable(trim_trailing_separators(root_directory));
     let fs_only_paths = fs_only_paths.iter().filter(|it| !it.is_folder);
@@ -776,7 +771,7 @@ fn emit_not_embedded_warnings(
     for (path, warning) in &files_for_file_system.warnings_if_not_embedded {
         let spelled = to_portable(path);
         if !found.contains(spelled.get(root.len() + 1..).unwrap_or_default()) {
-            log.warnings += 1;
+            log.warnings.update(|n| n + 1);
             log.add_msg(warning.clone());
         }
     }
@@ -977,7 +972,6 @@ fn add_data_files_under_root(
             modified_at: modified_at(&spelled).unwrap_or(0),
             is_folder: false,
             is_asset: false,
-            size_without_bytes: None,
         });
         file.dest_path = under_root.into_boxed_slice();
         add_asset(file, &mut modules_without_text, output_files);
@@ -999,7 +993,6 @@ fn add_data_files_under_root(
         modified_at: 0,
         is_folder: true,
         is_asset: false,
-        size_without_bytes: None,
     }));
     fs_only_paths
 }
@@ -1051,18 +1044,16 @@ fn add_asset(
 enum AssetOrigin {
     Explicit,
     Implicit,
-    AskedAbout,
 }
 
-/// `implicit` is `FilesForFileSystem::implicitly_embedded`, and `asked_about` is the list of that name. Such a file is embedded at its own path only and yields to whatever is already there. One that is only asked about is embedded without its bytes.
+/// `implicit` is `FilesForFileSystem::implicitly_embedded`. Such a file is embedded at its own path only and yields to whatever is already there.
 fn add_assets_under_root(
     assets: &[Box<[u8]>],
     implicit: &[Box<[u8]>],
-    asked_about: &[Box<[u8]>],
     entry_name: &[u8],
     root_directory: &[u8],
     output_files: &mut Vec<OutputFile>,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> Result<(Vec<u8>, Vec<PathForFileSystemAlone>), AssetError> {
     let working_directory =
         bun_sys::getcwd_alloc().map_err(AssetError::WorkingDirectoryUnreadable)?;
@@ -1083,26 +1074,10 @@ fn add_assets_under_root(
         .collect();
     let explicit = assets.iter().map(|asset| (asset, AssetOrigin::Explicit));
     let implicit = implicit.iter().map(|path| (path, AssetOrigin::Implicit));
-    let asked_about = asked_about
-        .iter()
-        .map(|path| (path, AssetOrigin::AskedAbout));
-    for (asset, origin) in explicit.chain(implicit).chain(asked_about) {
+    for (asset, origin) in explicit.chain(implicit) {
         let is_explicit = origin == AssetOrigin::Explicit;
         let mut files = Vec::new();
-        let mut size_without_bytes = None;
-        let collected = match origin {
-            AssetOrigin::AskedAbout => {
-                let Ok(stat) = bun_sys::stat(&ZBox::from_bytes(asset)) else {
-                    continue;
-                };
-                size_without_bytes = Some(stat.st_size as u64);
-                let name = to_embedded_name(bun_paths::basename(asset));
-                files.push(asset_output_file(name, Vec::new()));
-                Ok(())
-            }
-            _ => collect_compile_assets(core::slice::from_ref(asset), b"", &mut files),
-        };
-        match collected {
+        match collect_compile_assets(core::slice::from_ref(asset), b"", &mut files) {
             Err(_) if !is_explicit => continue,
             collected => collected.map_err(AssetError::NotCollected)?,
         }
@@ -1165,13 +1140,7 @@ fn add_assets_under_root(
             if is_file_given && is_explicit {
                 paths_of_files_given.push(file.dest_path.clone());
             }
-            push_asset_paths(
-                &file.dest_path,
-                &path_on_disk,
-                is_explicit,
-                size_without_bytes,
-                &mut paths,
-            );
+            push_asset_paths(&file.dest_path, &path_on_disk, is_explicit, &mut paths);
             let Some(earlier) = taken.insert(file.dest_path.clone(), None) else {
                 add_asset(file, &mut modules_without_text, output_files);
                 continue;
@@ -1197,23 +1166,19 @@ fn push_asset_paths(
     path_below_root: &[u8],
     path_on_disk: &[u8],
     is_explicit: bool,
-    size_without_bytes: Option<u64>,
     paths: &mut Vec<PathForFileSystemAlone>,
 ) {
     let path_below_root = bun_paths::without_leading_dot_slash(path_below_root);
     let is_above_root = path_below_root.starts_with(b"../");
-    // `stat()` has a time for a file above the root only where the program does nothing but ask about the file.
-    let has_time = !is_above_root || size_without_bytes.is_some();
     paths.push(PathForFileSystemAlone {
         path_below_root: path_below_root.to_vec(),
-        modified_at: has_time
+        modified_at: (!is_above_root)
             .then(|| modified_at(path_on_disk))
             .flatten()
             .unwrap_or(0),
         is_folder: false,
         // `Bun.embeddedFiles` lists only explicit assets.
         is_asset: is_explicit,
-        size_without_bytes,
     });
     if is_above_root {
         return;
@@ -1224,7 +1189,6 @@ fn push_asset_paths(
             modified_at: 0,
             is_folder: true,
             is_asset: true,
-            size_without_bytes: None,
         }),
     );
 }

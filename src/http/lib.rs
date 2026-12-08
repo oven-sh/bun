@@ -5,6 +5,9 @@
 #![feature(core_io_borrowed_buf)]
 pub mod error;
 pub use error::{CertError, Error, Result};
+
+pub enum LinkedSignatures {}
+
 #[path = "AsyncHTTP.rs"]
 pub mod async_http;
 #[path = "CertificateInfo.rs"]

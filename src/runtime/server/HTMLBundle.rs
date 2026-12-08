@@ -68,7 +68,7 @@ impl HTMLBundle {
 
     /// For `Route::on_complete` and the dev server's `finalize_bundle`, when a build has no page for the file.
     pub(crate) fn no_html_page_log(&self) -> Log {
-        let mut log = Log::init();
+        let log = Log::init();
         log.add_error_fmt(
             None,
             bun_ast::Loc::EMPTY,
@@ -180,7 +180,7 @@ impl Route {
     }
 
     #[inline(never)]
-    fn on_any_request(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse, is_head: bool) {
+    fn on_any_request(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse, is_head: bool) {
         bun_removable_features::removable_definition!(Bundler, Self::on_any_request);
 
         let Some(server) = self.server.get() else {
@@ -195,12 +195,7 @@ impl Route {
                 // but stay defensive.
                 match req {
                     AnyRequest::H1(h1) => {
-                        // S008: `uws::Request` is an `opaque_ffi!` ZST — safe deref.
-                        bun_core::handle_oom(dev.respond_for_html_bundle(
-                            &self,
-                            bun_opaque::opaque_deref_mut(h1),
-                            resp,
-                        ));
+                        bun_core::handle_oom(dev.respond_for_html_bundle(&self, h1, resp));
                     }
                     AnyRequest::H3(_) => {
                         resp.write_status(b"503 Service Unavailable");
@@ -364,20 +359,20 @@ impl Route {
         config.target = bun_ast::Target::Browser;
         let is_development = development.is_development();
 
-        let cli = crate::cli::Command::get();
-        if let Some(minify_identifiers) = cli.args.serve_minify_identifiers {
+        let args = vm.transpiler.get().options.cli_args();
+        if let Some(minify_identifiers) = args.serve_minify_identifiers {
             config.minify.identifiers = minify_identifiers;
         } else if !is_development {
             config.minify.identifiers = true;
         }
 
-        if let Some(minify_whitespace) = cli.args.serve_minify_whitespace {
+        if let Some(minify_whitespace) = args.serve_minify_whitespace {
             config.minify.whitespace = minify_whitespace;
         } else if !is_development {
             config.minify.whitespace = true;
         }
 
-        if let Some(minify_syntax) = cli.args.serve_minify_syntax {
+        if let Some(minify_syntax) = args.serve_minify_syntax {
             config.minify.syntax = minify_syntax;
         } else if !is_development {
             config.minify.syntax = true;
@@ -397,7 +392,7 @@ impl Route {
         config.define.put(b"import.meta.env.SSR", b"false")?;
         config.define.put(b"import.meta.env.STATIC", b"false")?;
 
-        if let Some(define) = &cli.args.serve_define {
+        if let Some(define) = &args.serve_define {
             debug_assert_eq!(define.keys.len(), define.values.len());
             // `StringMap` exposes only put/insert (no bulk re-index);
             // profile if hot.
@@ -416,7 +411,7 @@ impl Route {
             config.jsx.development = true;
         }
         // Production defaults to no sourcemaps so original sources are not served publicly.
-        config.source_map = if let Some(mode) = cli.args.serve_sourcemap {
+        config.source_map = if let Some(mode) = args.serve_sourcemap {
             bundler_options::SourceMapOption::from_api(Some(mode))
         } else if is_development {
             bundler_options::SourceMapOption::Linked

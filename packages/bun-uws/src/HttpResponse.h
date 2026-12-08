@@ -579,7 +579,7 @@ public:
 
     /* The socket must be corked, with the 101 already written. The caller adopts it in place: onData tells the upgrade by the kind of its socket. */
     void destroyForUpgrade() {
-        static_assert(sizeof(UpgradedSocketData) + 128 <= sizeof(HttpResponseData<SSL>));
+        static_assert(sizeof(UpgradedSocketData) + 144 <= sizeof(HttpResponseData<SSL>));
         BackPressure backpressure = leaveHttp().backpressure;
         new (us_socket_ext((us_socket_t *) this)) UpgradedSocketData{{std::move(backpressure)}, nullptr, nullptr};
     }
@@ -929,7 +929,7 @@ public:
 
             /* If we're no longer in a cork slot, either: (a) the handler wrote
              * large data that triggered an internal uncork, (b) our empty slot
-             * was stolen by another request during an await, or (c) we were
+             * was taken by a write to another socket, or (c) we were
              * upgraded to a WebSocket (upgrade() uncorked it). In all cases
              * our data (if any) was already flushed; nothing to do. After an
              * upgrade HttpResponseData is already destructed, so don't read it. */

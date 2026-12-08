@@ -1044,6 +1044,7 @@ pub mod O {
 pub mod close_on_fork;
 pub mod file;
 mod iovec;
+pub mod memory_limit;
 pub use iovec::{IoVec, IoVecMut};
 mod mmap;
 pub use mmap::Mmap;
@@ -2837,10 +2838,13 @@ mod posix_impl {
         Ok(())
     }
     pub fn lutimens(path: &ZStr, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
+        lutimensat(Fd::cwd(), path, atime, mtime)
+    }
+    pub(crate) fn lutimensat(dir: Fd, path: &ZStr, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
         let ts = [atime.to_timespec(), mtime.to_timespec()];
         check_p!(
             safe_libc::utimensat(
-                libc::AT_FDCWD,
+                dir.native(),
                 path.into(),
                 Some(&ts),
                 libc::AT_SYMLINK_NOFOLLOW,
@@ -3088,6 +3092,21 @@ mod posix_impl {
     }
     pub(crate) fn recv_non_block_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>]) -> Maybe<usize> {
         recv_uninit(fd, buf, MSG_DONTWAIT)
+    }
+    /// What a `recv` of one byte would return, with the byte left in the socket.
+    pub fn peek_non_block(fd: Fd) -> Maybe<usize> {
+        let mut byte = [MaybeUninit::uninit()];
+        recv_uninit(fd, &mut byte, MSG_DONTWAIT | libc::MSG_PEEK)
+    }
+    /// `FIONREAD`.
+    pub fn readable_bytes(fd: Fd) -> Maybe<usize> {
+        let mut count: libc::c_int = 0;
+        check!(
+            // SAFETY: FIONREAD writes one `int`.
+            unsafe { libc::ioctl(fd.native(), libc::FIONREAD, &raw mut count) },
+            Tag::ioctl
+        );
+        Ok(usize::try_from(count).unwrap_or(0))
     }
     /// `MSG_DONTWAIT | MSG_NOSIGNAL` so a broken-pipe write
     /// returns EPIPE instead of raising SIGPIPE.
@@ -3757,9 +3776,21 @@ fn pread_no_restore_buf(fd: Fd, mut cursor: BorrowedCursor<'_, u8>, off: i64) ->
 }
 
 #[cfg(unix)]
-pub fn recv_non_block_buf(fd: Fd, mut cursor: BorrowedCursor<'_, u8>) -> Maybe<usize> {
+pub fn recv_non_block_buf(fd: Fd, cursor: BorrowedCursor<'_, u8>) -> Maybe<usize> {
+    recv_non_block_buf_max(fd, cursor, usize::MAX)
+}
+
+#[cfg(unix)]
+pub fn recv_non_block_buf_max(
+    fd: Fd,
+    mut cursor: BorrowedCursor<'_, u8>,
+    max: usize,
+) -> Maybe<usize> {
+    let len = cursor.capacity().min(max);
     // SAFETY: as in `read_buf`.
-    unsafe { recv_non_block_uninit(fd, cursor.as_mut()).inspect(|&n| _ = cursor.advance(n)) }
+    unsafe {
+        recv_non_block_uninit(fd, &mut cursor.as_mut()[..len]).inspect(|&n| _ = cursor.advance(n))
+    }
 }
 
 /// Shared inner loop for `read_to_end_into` / `read_to_end_with_array_list`:
@@ -4408,6 +4439,7 @@ pub mod linux {
         pub const MOVE_SELF: u32 = libc::IN_MOVE_SELF;
         pub const ONLYDIR: u32 = libc::IN_ONLYDIR;
         pub const EXCL_UNLINK: u32 = libc::IN_EXCL_UNLINK;
+        pub const MASK_ADD: u32 = libc::IN_MASK_ADD;
         pub const ISDIR: u32 = libc::IN_ISDIR;
         pub const IGNORED: u32 = libc::IN_IGNORED;
         pub const Q_OVERFLOW: u32 = libc::IN_Q_OVERFLOW;
@@ -6750,6 +6782,8 @@ pub mod posix {
     #[repr(i32)]
     pub enum RlimitResource {
         NOFILE = libc::RLIMIT_NOFILE as _,
+        AS = libc::RLIMIT_AS as _,
+        DATA = libc::RLIMIT_DATA as _,
         /// FreeBSD changes the protection of the pages between the old limit and the new one.
         #[cfg(not(target_os = "freebsd"))]
         STACK = libc::RLIMIT_STACK as _,
@@ -8015,7 +8049,7 @@ pub fn fetch_cache_directory_path() -> Vec<u8> {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// OUTPUT_SINK — bun_core's stderr vtable, installed by us at init (B-0 hook).
+// The `__bun_sys_*` functions that bun_core declares.
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Writes all of `bytes` to stdout or stderr, for a caller that has to know whether they got there. `Output` doesn't say.
@@ -8041,7 +8075,8 @@ pub fn write_all_to_stdio(fd: Fd, mut bytes: &[u8]) -> Maybe<()> {
 }
 
 #[cfg(unix)]
-fn sink_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
     let mut ws: libc::winsize = bun_core::ffi::zeroed();
     // SAFETY: TIOCGWINSZ writes exactly `sizeof(winsize)` into the stack-local
     // `ws`; `fd` is a plain int (bad fd → ENOTTY/EBADF, never UB).
@@ -8057,7 +8092,8 @@ fn sink_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
     })
 }
 #[cfg(windows)]
-fn sink_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
     let (col, row) = windows::console::window_size(fd.native())?;
     Some(bun_core::Winsize {
         row,
@@ -8067,23 +8103,28 @@ fn sink_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
     })
 }
 #[cfg(not(any(unix, windows)))]
-fn sink_tty_winsize(_fd: Fd) -> Option<bun_core::Winsize> {
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_tty_winsize(_fd: Fd) -> Option<bun_core::Winsize> {
     None
 }
 
-// Backs `bun_core::OutputSink[Sys]` — stderr/open/write.
-bun_core::link_impl_OutputSink! {
-    Sys for extern () => |_this| {
-        stderr() => bun_core::output::File(Fd::stderr()),
-        create_file(cwd, path) =>
-            File::make_openat(cwd, path, O::WRONLY | O::CREAT | O::TRUNC, 0o664)
-                .map(File::into_raw)
-                .map_err(|_| bun_core::Error::Unexpected),
-        write_all_quiet(fd, bytes) => write_all_to_stdio(fd, bytes).is_ok(),
-        tty_winsize(fd) => sink_tty_winsize(fd),
-        is_terminal(fd) => isatty(fd),
-        read(fd, buf) => read(fd, buf).map_err(|_| bun_core::Error::Unexpected),
-    }
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_create_file(cwd: Fd, path: &[u8]) -> bun_core::CrateResult<Fd> {
+    File::make_openat(cwd, path, O::WRONLY | O::CREAT | O::TRUNC, 0o664)
+        .map(File::into_raw)
+        .map_err(|_| bun_core::Error::Unexpected)
+}
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_write_all_to_stdio(fd: Fd, bytes: &[u8]) -> bun_core::CrateResult<()> {
+    write_all_to_stdio(fd, bytes).or(Err(bun_core::Error::Unexpected))
+}
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_isatty(fd: Fd) -> bool {
+    isatty(fd)
+}
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_read(fd: Fd, buf: &mut [u8]) -> bun_core::CrateResult<usize> {
+    read(fd, buf).map_err(|_| bun_core::Error::Unexpected)
 }
 
 // (former `__bun_uws_stat_file` provider deleted — body moved DOWN into

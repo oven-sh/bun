@@ -6,9 +6,9 @@ use core::ffi::{c_char, c_int, c_void};
 use std::time::Duration;
 
 macro_rules! not_called_by_tests {
-    ($($name:ident)*) => {
+    ($($name:ident $(@ $krate:ident)?)*) => {
         $(
-            #[unsafe(no_mangle)]
+            #[unsafe(export_name = concat!($(stringify!($krate), ".",)? stringify!($name)))]
             #[linkage = "weak"]
             extern "C" fn $name() -> ! {
                 panic!(concat!(stringify!($name), " has no stand-in in native_test_shims.rs"));
@@ -18,23 +18,23 @@ macro_rules! not_called_by_tests {
 }
 
 not_called_by_tests! {
-    __bun_resolver_parse_dependency
-    __bun_resolver_init_package_manager
-    __bun_macro_context_call
-    __bun_jsc_wtf_string_hash
-    __bun_jsc_host_builtins
-    __bun_jsc_generate_internal_module_bytecode_from_source
-    __bun_jsc_generate_internal_module_bytecode
-    __bun_jsc_generate_cached_bytecode
-    __bun_jsc_encoder_string_table_take
-    __bun_jsc_encoder_string_table_slot
-    __bun_jsc_encoder_string_table_new
-    __bun_jsc_bytecode_link_encoder_new
-    __bun_jsc_bytecode_link_encoder_finish
-    __bun_jsc_bytecode_link_encoder_destroy
-    __bun_jsc_bytecode_link_encoder_add_module
-    __bun_jsc_bytecode_link_encoder_add_internal_module_from_source
-    __bun_jsc_bytecode_link_encoder_add_internal_module
+    __bun_resolver_parse_dependency @ bun_resolver
+    __bun_resolver_init_package_manager @ bun_resolver
+    __bun_macro_context_call @ bun_js_parser
+    __bun_jsc_wtf_string_hash @ bun_bundler
+    __bun_jsc_host_builtins @ bun_bundler
+    __bun_jsc_generate_internal_module_bytecode_from_source @ bun_bundler
+    __bun_jsc_generate_internal_module_bytecode @ bun_bundler
+    __bun_jsc_generate_cached_bytecode @ bun_bundler
+    __bun_jsc_encoder_string_table_take @ bun_bundler
+    __bun_jsc_encoder_string_table_slot @ bun_bundler
+    __bun_jsc_encoder_string_table_new @ bun_bundler
+    __bun_jsc_bytecode_link_encoder_new @ bun_bundler
+    __bun_jsc_bytecode_link_encoder_finish @ bun_bundler
+    __bun_jsc_bytecode_link_encoder_destroy @ bun_bundler
+    __bun_jsc_bytecode_link_encoder_add_module @ bun_bundler
+    __bun_jsc_bytecode_link_encoder_add_internal_module_from_source @ bun_bundler
+    __bun_jsc_bytecode_link_encoder_add_internal_module @ bun_bundler
     __bun_dispatch__JsEventLoop__Jsc__tick
     __bun_dispatch__JsEventLoop__Jsc__js_poster
     __bun_dispatch__JsEventLoop__Jsc__auto_tick

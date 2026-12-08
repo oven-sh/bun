@@ -6,6 +6,7 @@ use bun_collections::StringHashMap;
 use bun_core::strings;
 use bun_ptr::{AnyRefCounted, RefPtr};
 use bun_uws_sys as uws;
+use bun_uws_sys::router::Routes;
 use bun_wyhash::Wyhash;
 
 use bun_http_types::Method as http_method;
@@ -319,30 +320,38 @@ impl ServerConfig {
     }
 }
 
-pub(crate) fn apply_static_route<T: StaticRouteLike, A: StaticRouteApp>(
+pub(crate) fn apply_static_route<'r, T: StaticRouteLike, R: Routes<'r>>(
     server: AnyServer,
-    app: &mut A,
-    entry: &RefPtr<T>,
+    router: R,
+    entry: &'r RefPtr<T>,
     path: &[u8],
     method: http_method::Optional,
     path_has_user_head_route: bool,
-) {
+) where
+    for<'a> &'a R::Request: Into<uws::AnyRequest<'a>>,
+    for<'a> R::Response<'a>: Into<uws::AnyResponse>,
+{
     entry.set_server(server);
 
     // Only answer HEAD from an entry that serves GET (HEAD must mirror GET,
     // RFC 9110 section 9.3.2) or HEAD itself, and never displace an explicit HEAD
     // handler route: uWS keeps the last registration for the same method and path.
     if !path_has_user_head_route && serves_head(&method) {
-        app.method_ref(Method::HEAD, path, T::on_head_request, entry);
+        router.route_ref(Some(Method::HEAD), path, entry, |entry, req, resp| {
+            entry.on_head_request(req.into(), resp.into())
+        });
     }
+    let on_request = |entry: RefPtr<T>, req: &R::Request, resp: R::Response<'_>| {
+        entry.on_request(req.into(), resp.into())
+    };
     match method {
         http_method::Optional::Any => {
-            app.any_ref(path, T::on_request, entry);
+            router.route_ref(None, path, entry, on_request);
         }
         http_method::Optional::Method(m) => {
             let mut iter = m.iter();
             while let Some(method_) = iter.next() {
-                app.method_ref(method_, path, T::on_request, entry);
+                router.route_ref(Some(method_), path, entry, on_request);
             }
         }
     }
@@ -357,44 +366,6 @@ fn serves_head(method: &http_method::Optional) -> bool {
         }
     }
 }
-
-/// The route registration the HTTP/1, HTTP/2 and HTTP/3 apps share. Each hands the handler an `AnyRequest` and an `AnyResponse`.
-pub(crate) trait StaticRouteApp {
-    fn method_ref<U, H>(&mut self, m: Method, p: &[u8], h: H, owner: &RefPtr<U>)
-    where
-        U: AnyRefCounted + 'static,
-        H: Fn(RefPtr<U>, uws::AnyRequest, uws::AnyResponse) + Copy + 'static;
-    fn any_ref<U, H>(&mut self, p: &[u8], h: H, owner: &RefPtr<U>)
-    where
-        U: AnyRefCounted + 'static,
-        H: Fn(RefPtr<U>, uws::AnyRequest, uws::AnyResponse) + Copy + 'static;
-}
-
-macro_rules! impl_static_route_app {
-    ([$($generics:tt)*] $app:ty) => {
-        impl<$($generics)*> StaticRouteApp for $app {
-            #[inline]
-            fn method_ref<U, H>(&mut self, m: Method, p: &[u8], h: H, owner: &RefPtr<U>)
-            where
-                U: AnyRefCounted + 'static,
-                H: Fn(RefPtr<U>, uws::AnyRequest, uws::AnyResponse) + Copy + 'static,
-            {
-                <$app>::method_ref(self, m, p, h, owner)
-            }
-            #[inline]
-            fn any_ref<U, H>(&mut self, p: &[u8], h: H, owner: &RefPtr<U>)
-            where
-                U: AnyRefCounted + 'static,
-                H: Fn(RefPtr<U>, uws::AnyRequest, uws::AnyResponse) + Copy + 'static,
-            {
-                <$app>::any_ref(self, p, h, owner)
-            }
-        }
-    };
-}
-impl_static_route_app!([const SSL: bool] uws::NewApp<SSL>);
-impl_static_route_app!([] uws::h2::App);
-impl_static_route_app!([] uws::h3::App);
 
 /// Per-route trait that `apply_static_route` monomorphizes over
 /// (`StaticRoute`/`FileRoute`/`DirectoryRoute`/`HTMLBundle.Route`). The route

@@ -3,6 +3,7 @@
 // A global leads to its C++ class by ZigGlobalObject.lut.txt (`FormData DOMFormDataConstructorCallback`) and WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DOMFormData): JSDOMFormData.
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
+import { isHidden } from "../helpers.ts";
 import type { Declaration, MemberDeclaration, Problems, Source, SourcedDeclaration } from "./declarations.ts";
 import * as b from "./lib.ts";
 import { compareBytes } from "./paths.ts";
@@ -23,6 +24,7 @@ export interface WebCoreClass {
 
 function listSourceFiles(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+    if (isHidden(entry.name)) return [];
     const path = join(directory, entry.name);
     if (entry.isDirectory()) return listSourceFiles(path);
     return entry.name.endsWith(".cpp") ? [path] : [];

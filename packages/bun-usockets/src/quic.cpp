@@ -119,7 +119,7 @@ struct us_quic_socket_context_s : us_allocated_t {
     /* serverName -> SSL_CTX*, in the tree TCP listeners use (crypto/sni_tree.h). */
     std::unique_ptr<sni_node<us_ssl_ctx_ptr>> sni;
     int closing;
-    /* us_quic_socket_context_shutdown ran while the driver was processing. */
+    /* us_quic_socket_context_shutdown left the rest to the next pass. */
     int shutdown_pending;
     /* us_quic_listen_socket_close ran, or the last UDP fd closed under live conns, while the driver was processing. */
     int abort_pending;
@@ -127,6 +127,7 @@ struct us_quic_socket_context_s : us_allocated_t {
     /* lsquic only advertises es_max_header_list_size. This is what us_quic_hsi_process enforces. */
     unsigned int max_header_set_size;
     unsigned int conn_count;
+    unsigned int stream_count;
     unsigned int conn_ext_size;
     unsigned int stream_ext_size;
     /* Client only: shared UDP endpoint for all outbound conns on this loop. */
@@ -768,6 +769,7 @@ static lsquic_stream_ctx_t *us_quic_on_new_stream(void *if_ctx, lsquic_stream_t 
     if (!s) { lsquic_stream_close(stream); return NULL; }
     s->stream = stream;
     s->ctx = ctx;
+    ctx->stream_count++;
     ctx->driver->called_owner = 1;
     if (ctx->on_stream_open) ctx->on_stream_open(s.get(), ctx->is_client);
     lsquic_stream_wantread(stream, 1);
@@ -835,6 +837,7 @@ static void us_quic_on_close(lsquic_stream_t *stream, lsquic_stream_ctx_t *h) {
     (void) stream;
     std::unique_ptr<us_quic_stream_t> s{(us_quic_stream_t *) h};
     if (!s) return;
+    s->ctx->stream_count--;
     s->ctx->driver->called_owner = 1;
     if (s->ctx->on_stream_close) s->ctx->on_stream_close(s.get());
     s->stream = NULL;
@@ -1052,9 +1055,10 @@ static void us_quic_socket_context_finish_shutdown(us_quic_socket_context_t *ctx
 void us_quic_socket_context_shutdown(us_quic_socket_context_t *ctx) {
     if (!ctx || ctx->closing) return;
     ctx->closing = 1;
-    /* stop() from a request handler, or from a microtask it resolved. */
-    if (ctx->driver->processing) {
+    /* A pass calls the handlers of the open streams. With none open, the port is free when this returns. */
+    if (ctx->driver->processing || ctx->stream_count) {
         ctx->shutdown_pending = 1;
+        ctx->driver->pending = 1;
         return;
     }
     us_quic_socket_context_finish_shutdown(ctx);

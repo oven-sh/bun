@@ -13,6 +13,7 @@ import {
   tls as tlsCerts,
 } from "harness";
 import net from "node:net";
+import { reservedPort } from "../../_util/reserved-port";
 
 test.concurrent("cloneable and transferable equals", async () => {
   const dir = tempDirWithFiles("bun-test", {
@@ -711,10 +712,16 @@ const disconnected = new Promise(function poll(resolve) {
   if (require("node:fs").existsSync("disconnected")) resolve();
   else if (Date.now() < deadline) setImmediate(poll, resolve);
 });`;
+// The end of the channel and the end of the process reach a busy primary in either order, in Node too.
+const exitBehindDisconnect = `
+process.on("exit", () => {
+  const deadline = Date.now() + 120_000;
+  while (!process.getBuiltinModule("node:fs").existsSync("disconnected") && Date.now() < deadline);
+});`;
 
 describe.concurrent("worker.disconnect() right after fork()", () => {
   test("lets the worker say that it is online and send", async () => {
-    const job = { "job.js": `require("node:cluster"); process.send("ready");` };
+    const job = { "job.js": `${exitBehindDisconnect} require("node:cluster"); process.send("ready");` };
     expect(await runWorker(`worker.disconnect();`, job)).toEqual({
       stdout: ["online, ready, disconnect, exit 0"],
       stderr: "",
@@ -724,7 +731,10 @@ describe.concurrent("worker.disconnect() right after fork()", () => {
 
   test.each(["job.js", "job.mjs"])("delivers what was sent before it, to %s without node:cluster too", async name => {
     const send = `worker.send(Buffer.alloc(2 << 20, "x").toString()); worker.disconnect();`;
-    const job = { [name]: `process.on("message", message => console.log(message.length)); process.send("ready");` };
+    const job = {
+      [name]: `${exitBehindDisconnect}
+      process.on("message", message => console.log(message.length)); process.send("ready");`,
+    };
     expect(await runWorker(send, job)).toEqual({
       stdout: [String(2 << 20), "ready, disconnect, exit 0"],
       stderr: "",
@@ -826,16 +836,18 @@ test.concurrent.each([
     worker.send({ cmd: "NODE_example" }, ${handle}, () => server.close());
   });`;
   const job = {
-    "job.js": `
-    setTimeout(() => process.exit(1), 120_000);
+    "job.js": `${exitBehindDisconnect}
+    const timeout = setTimeout(() => process.exit(1), 120_000);
     process.on("internalMessage", (message, handle) => {
       if (message.cmd !== "NODE_example") return;
       console.log(String(handle?.constructor.name));
-      process.exit(0);
+      clearTimeout(timeout);
+      handle?.close();
+      process.disconnect();
     });`,
   };
   const result = await runWorker(send, job);
-  // node:net loads node:cluster. On Windows its 'online' still waits behind the ack when the worker exits.
+  // node:net loads node:cluster. On Windows its 'online' can still wait behind the ack when the worker leaves.
   result.stdout = result.stdout.map(line => line.replace("online, ", ""));
   expect(result).toEqual({ stdout: [received, "disconnect, exit 0"], stderr: "", exitCode: 0 });
 });
@@ -2144,21 +2156,16 @@ const net = require("node:net");
 if (cluster.isPrimary) {
   // One shared round-robin handle on a pre-picked port. "die" registers first, so the first connection
   // is handed to it; it exits on that newconn and the primary must hand the unacked connection to "live".
-  const pick = net.createServer();
-  pick.listen(0, "127.0.0.1", () => {
-    const port = pick.address().port;
-    pick.close(() => {
-      const die = cluster.fork({ ROLE: "die", PORT: port });
-      die.once("listening", () => {
-        const live = cluster.fork({ ROLE: "live", PORT: port });
-        let served = false;
-        live.on("message", m => { served = true; console.log(m); live.send("close"); });
-        live.once("listening", () => {
-          const client = net.connect(port, "127.0.0.1", () => client.write("hi"));
-          client.on("error", () => {});
-          client.on("close", () => { if (!served) { console.log("connection dropped"); live.send("close"); } });
-        });
-      });
+  const port = ${await reservedPort()};
+  const die = cluster.fork({ ROLE: "die", PORT: port });
+  die.once("listening", () => {
+    const live = cluster.fork({ ROLE: "live", PORT: port });
+    let served = false;
+    live.on("message", m => { served = true; console.log(m); live.send("close"); });
+    live.once("listening", () => {
+      const client = net.connect(port, "127.0.0.1", () => client.write("hi"));
+      client.on("error", () => {});
+      client.on("close", () => { if (!served) { console.log("connection dropped"); live.send("close"); } });
     });
   });
 } else if (process.env.ROLE === "die") {
@@ -2510,6 +2517,14 @@ test
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "listening false\nexit 0\n", stderr: "", exitCode: 0 });
   });
 
+// What reservedPort() does, for the port that a server got.
+const keepPort = `
+  function keepPort(server, then) {
+    server.once("connection", socket => socket.destroy());
+    require("node:net").connect(server.address().port, "127.0.0.1").on("error", () => {}).resume().once("close", then);
+  }
+`;
+
 test.concurrent.each(["http", "net"])(
   "an http worker listens on the port that its %s server got for port 0 and closed",
   async first => {
@@ -2526,7 +2541,10 @@ test.concurrent.each(["http", "net"])(
             worker.once("message", message => (console.log(message), worker.disconnect()));
           });
         } else {
-          const probe = require("node:${first}").createServer().listen(0, "127.0.0.1", () => process.send("ready"));
+          ${keepPort}
+          const probe = require("node:${first}").createServer().listen(0, "127.0.0.1", () => {
+            keepPort(probe, () => process.send("ready"));
+          });
           process.once("message", () => {
             const { port } = probe.address();
             probe.close(() => {
@@ -2567,8 +2585,9 @@ test.concurrent.each(["port", "0"])(
           else console.log("listening", told), worker.disconnect();
         });
       } else {
+        ${keepPort}
         const probe = require("node:net").createServer().listen(0, "127.0.0.1", () => {
-          setImmediate(() => {
+          keepPort(probe, () => {
             process.send("begin");
             const { port } = probe.address();
             probe.close();
@@ -2761,7 +2780,7 @@ const queuedHandleSides = [
       first.process.disconnect();
       setImmediate(unblock);
     `,
-    worker: `process.send("blocked", block);`,
+    worker: `process.send("blocked", () => block());`,
   },
   {
     side: "worker",
@@ -2769,14 +2788,17 @@ const queuedHandleSides = [
       first.send("start");
       block();
       const reply = request();
+      await accepted;
+      unblock("handed over");
     `,
     worker: `
       const other = net.createServer().listen({ port: 0, host: "127.0.0.1", exclusive: true }, async () => {
         await fill(process);
         process.send("handle", other);
         process.disconnect();
-        process.on("exit", unblock);
-        setImmediate(unblock);
+        process.on("exit", () => unblock());
+        // Until then the primary of node cannot read the handle, whose answer ends the wait of the close.
+        setImmediate(() => (unblock(), block("handed over")));
       });
     `,
   },
@@ -2796,10 +2818,10 @@ test.concurrent.skipIf(isWindows).each(
       import { once } from "node:events";
       import fs from "node:fs";
       import net from "node:net";
-      const unblock = () => fs.writeFileSync("go", "");
-      const block = () => {
+      const unblock = (file = "go") => fs.writeFileSync(file, "");
+      const block = (file = "go") => {
         const deadline = Date.now() + 120_000;
-        while (!fs.existsSync("go") && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+        while (!fs.existsSync(file) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
       };
       // For a peer that is blocked.
       const fill = async channel => {

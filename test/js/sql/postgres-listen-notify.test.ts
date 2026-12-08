@@ -734,7 +734,6 @@ describe.concurrent("unlisten", () => {
     const unlistening = subscription.unlisten();
     await server.untilQuery(queries => queries.includes('UNLISTEN "ch"'));
     server.dropConnections();
-    // Plain await: this continuation is inside the mock's data callback (see the reconnect suite).
     expect(await unlistening).toBeUndefined();
     expect(server.queries).toEqual(['LISTEN "keep"', 'LISTEN "ch"', 'UNLISTEN "ch"']);
   });
@@ -1014,7 +1013,6 @@ describe.concurrent("close()", () => {
     await using server = await mockServer();
     const sql = client(server.url);
     await sql.listen("keep", () => {});
-    // Plain awaits: this continuation is inside the live connection's data callback (see the reconnect suite).
     const outcome = sql
       .listen("ch", () => {})
       .then(

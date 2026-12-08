@@ -7,8 +7,8 @@ use bun_websocket::handshake::{has_broken_compression, negotiate_compression};
 use bun_websocket::reader::{ControlFrameRoom, Failure, Reader, parse_close};
 use bun_websocket::topics::{Message, Receiver, Topics};
 
-#[unsafe(no_mangle)]
-extern "Rust" fn __bun_crash_handler_out_of_memory() -> ! {
+#[bun_core::define_linked(bun_alloc)]
+fn __bun_crash_handler_out_of_memory() -> ! {
     panic!("out of memory");
 }
 

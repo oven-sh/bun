@@ -3,15 +3,14 @@ import { describe, expect, it, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { reservedPort } from "../../../_util/reserved-port";
 
 // The DNS cache is process-global, so this runs in its own process to get
 // clean counters. Docs promise that a failed connection evicts the host's
 // cache entry; a dead host must never be served as a cache hit.
 test("a failed connect evicts the host's DNS cache entry", async () => {
   const script = `
-    const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-    const port = listener.port;
-    listener.stop();
+    const port = ${await reservedPort()};
 
     const results = [];
     for (let i = 0; i < 3; i++) {
@@ -62,10 +61,7 @@ describe.concurrent("eviction through a completed cache hit", () => {
           },
           error => error.code,
         );
-      // Nothing listens on this port anymore, so connects to it are refused.
-      const closed = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-      const refusedPort = closed.port;
-      closed.stop();
+      const refusedPort = ${await reservedPort()};
       console.log(JSON.stringify(await (async () => { ${body} })()));
     `;
     await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
@@ -102,7 +98,7 @@ describe.concurrent("eviction through a completed cache hit", () => {
   test("a successful connect keeps the entry and releases its reference", async () => {
     expect(
       await run(`
-        const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+        const server = Bun.listen({ hostname: "127.0.0.1", port: refusedPort, socket: { data() {} } });
         dnsCacheSeed("flaky.test", ["127.0.0.1"]);
         const first = await connect("flaky.test", server.port);
         const afterSuccess = stats();

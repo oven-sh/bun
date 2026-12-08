@@ -1165,7 +1165,7 @@ describe("HTMLRewriter", () => {
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       // The rewrite itself succeeds; the detached rejection is reported and
-      // takes the process down, rather than being captured by transform().
+      // takes the process down.
       expect({ stdout: stdout.trim(), reported: stderr.includes("detached"), exitCode }).toEqual({
         stdout: "BODY:<p>ok</p>",
         reported: true,
@@ -3903,6 +3903,62 @@ describe("GC pressure mid-rewrite", () => {
     });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
     expect(stdout).toBe("iteration 0 saw 5\niteration 1 saw 5\niteration 2 saw 5\ndone\n");
+    expect(exitCode).toBe(0);
+  });
+
+  it("pull() stops the server while the rewritten response drains", async () => {
+    const fixture = /* js */ `
+      const chunk = new TextEncoder().encode("<p>" + Buffer.alloc(256 * 1024, "x") + "</p>");
+      let pulls = 0, isArmed = false;
+      const server = Bun.serve({
+        port: 0,
+        fetch() {
+          const pull = controller => {
+            pulls++;
+            if (isArmed) {
+              isArmed = false;
+              server.stop(true);
+              Bun.gc(true);
+              console.log("stopped");
+            }
+            controller.enqueue(chunk);
+          };
+          const input = new Response(new ReadableStream({ pull }, { highWaterMark: 0 }));
+          return new HTMLRewriter().on("p", { element() {} }).transform(input);
+        },
+      });
+      const closed = Promise.withResolvers();
+      const socket = await Bun.connect({
+        hostname: "127.0.0.1",
+        port: server.port,
+        socket: {
+          open(socket) {
+            socket.write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
+            socket.pause();
+          },
+          data() {},
+          close: closed.resolve,
+        },
+      });
+      // Wait until the socket buffers are full and pull() is no longer called.
+      for (let idle = 0, seen = 0; idle < 50; idle = seen > 0 && seen === pulls ? idle + 1 : 0) {
+        if (pulls > 2000) throw new Error("no backpressure");
+        seen = pulls;
+        await new Promise(setImmediate);
+      }
+      isArmed = true;
+      socket.resume();
+      await closed.promise;
+      console.log("closed");
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", fixture],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("stopped\nclosed\n");
     expect(exitCode).toBe(0);
   });
 

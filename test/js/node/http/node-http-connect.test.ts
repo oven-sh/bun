@@ -230,10 +230,16 @@ describe("HTTP server CONNECT", () => {
 
     // A loopback port with no listener, so the upstream connect is refused
     // without DNS. The established connection keeps the port bound, so a
-    // concurrent listen(0) can't claim it during the test.
+    // concurrent listen(0) can't claim it during the test. localAddress has
+    // bind() choose it: a port that connect() chose, Linux may also choose for
+    // the upstream socket, which then connects to itself.
     await using sink = net.createServer();
     await once(sink.listen(0, "127.0.0.1"), "listening");
-    const holder = net.connect((sink.address() as AddressInfo).port, "127.0.0.1");
+    const holder = net.connect({
+      port: (sink.address() as AddressInfo).port,
+      host: "127.0.0.1",
+      localAddress: "127.0.0.1",
+    });
     await once(holder, "connect");
     const target = `127.0.0.1:${holder.localPort}`;
 
@@ -1028,7 +1034,7 @@ describe("HTTP server CONNECT", () => {
     });
 
     test("should apply headersTimeout while the header block is incomplete", async () => {
-      await using proxyServer = http.createServer({ headersTimeout: 100, connectionsCheckingInterval: 25 });
+      await using proxyServer = http.createServer({ connectionsCheckingInterval: 25 });
       let connectEvents = 0;
       proxyServer.on("connect", (req, socket) => {
         connectEvents++;
@@ -1039,12 +1045,17 @@ describe("HTTP server CONNECT", () => {
 
       const { promise: clientReceived, resolve, reject } = Promise.withResolvers<string>();
       const received: string[] = [];
+      const accepted = once(proxyServer, "connection");
       const client = net.connect(proxyAddress.port, proxyAddress.address, () => {
         client.write("CONNECT example.com:80 HTTP/1.1\r\nHost: example.com:80\r\nX-Slow: ");
       });
       client.on("data", data => received.push(data.toString()));
       client.on("error", reject);
       client.on("close", () => resolve(received.join("")));
+      // A close over bytes that are not read is a reset, which can drop the response.
+      const [serverSide] = await accepted;
+      while (serverSide.bytesRead === 0) await new Promise(resolve => setImmediate(resolve));
+      proxyServer.headersTimeout = 100;
 
       expect(await clientReceived).toBe("HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n");
       expect(connectEvents).toBe(0);

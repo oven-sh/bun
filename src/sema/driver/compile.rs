@@ -102,7 +102,7 @@ pub(crate) struct WithoutBunTypes {
 unsafe impl Sync for LoadedProgram<'_> {}
 
 impl<'s> LoadedProgram<'s> {
-    pub fn program(&self) -> &Program<'s> {
+    fn program(&self) -> &Program<'s> {
         debug_assert!(!self.is_checker_freed.load(Ordering::Relaxed));
         // SAFETY: see `Sync`.
         unsafe { &*self.program.get() }

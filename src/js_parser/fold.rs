@@ -572,11 +572,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         });
                     }
 
-                    // Inline import.meta properties for Bake
-                    if p.options.framework.is_some()
-                        || (p.options.bundle
-                            && p.options.output_format == js_parser::options::Format::Cjs)
-                    {
+                    if p.options.inline_import_meta_paths {
                         if name == b"dir" || name == b"dirname" {
                             // Inline import.meta.dir
                             return Some(
@@ -587,7 +583,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                             return Some(
                                 p.new_expr(e_string_init(p.source.path.name().filename), name_loc),
                             );
-                        } else if name == b"path" {
+                        } else if name == b"path" || name == b"filename" {
                             // Inline import.meta.path (full path)
                             return Some(p.new_expr(e_string_init(p.source.path.text), name_loc));
                         } else if name == b"url" {

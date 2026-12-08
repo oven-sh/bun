@@ -25,6 +25,7 @@ pub(crate) use self::module_items::POSITION;
 use self::names_bound_again::find_name_bound_elsewhere;
 use self::writer::{TreeWriter, UnsupportedNode};
 use crate::diagnostics::LoadMessages;
+use crate::load::bundled_commonjs::read_wrapper_parameter_as_import_meta;
 use crate::load::is_in_node_modules;
 use crate::load::source_provider::{ComponentFile, ModuleName, SourceProvider};
 use crate::load::sources::{ParsedSource, SourceKind};
@@ -103,9 +104,12 @@ impl<'a> ReactCompiler<'a> {
             },
         };
         let compiled_tree = self.compile_components(arena, atoms, request, module, source.loader);
-        let Some(compiled_tree) = compiled_tree else {
+        let Some(mut compiled_tree) = compiled_tree else {
             return TreeChange::Unchanged;
         };
+        if source.is_passed_import_meta {
+            read_wrapper_parameter_as_import_meta(&mut compiled_tree, atoms);
+        }
         if self.binds_names_again
             && let Some((position, name)) =
                 find_name_bound_elsewhere(request.hir, &compiled_tree, atoms, arena)

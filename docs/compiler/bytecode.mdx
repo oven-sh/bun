@@ -26,6 +26,8 @@ At runtime, Bun automatically detects and uses the `.jsc` file:
 bun ./dist/index.js  # Automatically uses index.js.jsc
 ```
 
+In the output, `import.meta.dir`, `import.meta.path`, `import.meta.file` and `import.meta.url` describe the output file at runtime, as in ESM output. They do not describe the source file. This applies to every bundled file, dependencies included: `createRequire(import.meta.url)` and `new URL("./asset", import.meta.url)` resolve from `dist/`. If your code reads files next to its source, copy those files into the output directory. Pass `--external` for a dependency that must resolve from its own folder.
+
 ### With standalone executables
 
 When you create an executable with `--compile`, Bun embeds the bytecode in the binary. Both ESM and CommonJS work:

@@ -213,7 +213,7 @@ describe("bundler", () => {
 
     // No top-level await: the bytecode variant is CommonJS output.
     async function main() {
-      // The embedded root. \`import.meta.dir\` is inlined at build time in CommonJS output.
+      // The embedded root.
       const root = dirname(Bun.main);
       const expected = {
         ascii: "hello world\\nline 2\\n",

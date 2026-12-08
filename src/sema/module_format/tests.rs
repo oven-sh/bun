@@ -318,6 +318,24 @@ fn esm_syntax() {
     ];
     let syntax = with_file(file, &body, file_esm_syntax);
     assert_eq!(syntax, EsmSyntax::ExportOrTopLevelAwait);
+
+    for (mark, syntax_of_mark) in [
+        ("// @bun @bun-cjs\n", EsmSyntax::None),
+        ("// @bun @bytecode @bun-cjs\n", EsmSyntax::None),
+        ("// @bun\n", EsmSyntax::ExportOrTopLevelAwait),
+    ] {
+        let mut file = FileBuilder {
+            text: mark.as_bytes().into(),
+            ..FileBuilder::default()
+        };
+        let import_meta = file.expr(ExprKind::ImportMeta, 0, 0);
+        let body = [file.stmt(StmtKind::Expr(import_meta), 0)];
+        assert_eq!(
+            with_file(file, &body, file_esm_syntax),
+            syntax_of_mark,
+            "{mark}"
+        );
+    }
 }
 
 #[test]

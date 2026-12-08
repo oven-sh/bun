@@ -11,6 +11,7 @@ use bun_sema::resolve::ScriptKind;
 use bun_sema::session::Session;
 use bun_sema_parser::{CompileParseOptions, parse_for_compile};
 
+use crate::load::bundled_commonjs::written_import_meta;
 use crate::load::objects_created_below::is_created_below;
 use crate::load::test_runner_names::{skip_to_written_use, written_name_of_local};
 
@@ -180,9 +181,19 @@ fn find_operand_under_types(file: &File<'_>, mut expression: ExprId) -> ExprId {
     expression
 }
 
+/// The text has a name where a chunk of `bun build` reads `import.meta` as a parameter of its function.
+fn is_import_meta_written_as_name(file: &File<'_>, expression: ExprId) -> bool {
+    matches!(file[expression].kind, ExprKind::ImportMeta)
+        && written_import_meta(file, expression) != b"import.meta"
+}
+
 fn find_name<'t>(file: &File<'_>, atoms: &'t Interner<'_>, expression: ExprId) -> &'t [u8] {
-    match file[find_operand_under_types(file, expression)].kind {
+    let expression = find_operand_under_types(file, expression);
+    match file[expression].kind {
         ExprKind::Ident(name) | ExprKind::Dot { name, .. } => name_as_written(atoms.bytes(name)),
+        ExprKind::ImportMeta if is_import_meta_written_as_name(file, expression) => {
+            written_import_meta(file, expression)
+        }
         _ => b"",
     }
 }
@@ -197,6 +208,7 @@ fn asks_for_type_of_name(file: &File<'_>, expression: ExprId) -> bool {
     };
     let operand = find_operand_under_types(file, operand);
     matches!(file[operand].kind, ExprKind::Ident(_))
+        || is_import_meta_written_as_name(file, operand)
 }
 
 fn describe_expression<'t>(
@@ -229,6 +241,9 @@ fn describe_expression<'t>(
         },
         ExprKind::Await(_) => (What::Await, None),
         ExprKind::Ident(_) => (What::Name, Some(expression)),
+        ExprKind::ImportMeta if is_import_meta_written_as_name(file, expression) => {
+            (What::Name, Some(expression))
+        }
         ExprKind::Yield { .. } => (What::Yield, None),
         _ => return None,
     };

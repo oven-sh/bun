@@ -52,7 +52,7 @@ impl FileLowering<'_, '_, '_, '_> {
         lowering.note_first_load();
         let first_exports = lowering.emit_first_exports(own_module);
         let first_exports = first_exports.unwrap_or_else(|| lowering.builder.undefined());
-        let mut values: SmallVec<[ValueId; 5]> = SmallVec::new();
+        let mut values: SmallVec<[ValueId; 6]> = SmallVec::new();
         for variable in WRAPPER_PARAMETERS {
             values.push(match variable {
                 CommonJsVariable::Exports => first_exports,
@@ -61,6 +61,9 @@ impl FileLowering<'_, '_, '_, '_> {
                 }
                 _ => lowering.builder.undefined(),
             });
+        }
+        if lowering.file.is_passed_import_meta() {
+            values.push(lowering.lower_import_meta());
         }
         let arguments = EntryArguments {
             this: Some(first_exports),
@@ -208,10 +211,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.jump(own_run);
         self.builder.switch_to(split.not_taken);
         let exports = split.not_taken_value;
-        let mut values: SmallVec<[ValueId; 5]> = SmallVec::new();
+        let mut values: SmallVec<[ValueId; 6]> = SmallVec::new();
         values.push(exports);
         for index in 1..WRAPPER_PARAMETERS.len() as u32 {
             values.push(self.builder.original_argument(module, index));
+        }
+        if self.file.is_passed_import_meta() {
+            values.push(self.lower_import_meta());
         }
         let arguments = EntryArguments {
             this: Some(exports),
@@ -355,8 +361,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     fn enter_wrapped_file_scope(&mut self, scope: ScopeId) {
         let mut entry_values = EntryValues::new();
-        let indexes = 0..WRAPPER_PARAMETERS.len() as u32;
-        let values: SmallVec<[ValueId; 5]> =
+        let indexes = 0..count_wrapper_parameters(self.file) as u32;
+        let values: SmallVec<[ValueId; 6]> =
             indexes.map(|index| self.builder.parameter(index)).collect();
         let object = self.create_arguments_object(CodeUnit::File, &values);
         if let Some(object) = object {
@@ -402,7 +408,11 @@ fn create_wrapped_header(file: &mut FileLowering<'_, '_, '_, '_>) -> Function {
     if !file.hir.is_strict {
         header.flags |= FunctionFlags::IS_SLOPPY;
     }
-    header.length = WRAPPER_PARAMETERS.len() as u32;
-    header.parameters = vec![DeclaredType::untyped(); WRAPPER_PARAMETERS.len()];
+    header.length = count_wrapper_parameters(file) as u32;
+    header.parameters = vec![DeclaredType::untyped(); count_wrapper_parameters(file)];
     header
+}
+
+fn count_wrapper_parameters(file: &FileLowering<'_, '_, '_, '_>) -> usize {
+    WRAPPER_PARAMETERS.len() + usize::from(file.is_passed_import_meta())
 }

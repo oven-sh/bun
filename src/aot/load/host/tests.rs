@@ -1233,6 +1233,27 @@ fn body_of_bundled_commonjs_is_parsed() {
 }
 
 #[test]
+fn parameter_of_bundled_commonjs_for_import_meta_is_read_as_import_meta() {
+    let six = "// @bun @bun-cjs\n\
+        (function(exports, require, module, __filename, __dirname, $Bun_import_meta) {\"use strict\";\n\
+        module.exports = () => [$Bun_import_meta.url, \"$Bun_import_meta\"];\n})";
+    let five = six.replace(", $Bun_import_meta)", ")");
+    with_host(&[("six.js", six), ("five.js", &five)], |fixture| {
+        let count_import_meta = |parsed: &ParsedCode<'_>| {
+            let is_import_meta = |it: &&hir::Expr| matches!(it.kind, ExprKind::ImportMeta);
+            parsed.hir.exprs.iter().filter(is_import_meta).count()
+        };
+        let six = fixture.parse(b"/project/six.js", BY_NAME);
+        assert_eq!(count_import_meta(&six), 1);
+        assert!(six.hir.is_strict);
+        assert!(fixture.take_messages().is_empty());
+        let five = fixture.parse(b"/project/five.js", BY_NAME);
+        assert_eq!(count_import_meta(&five), 0);
+        assert!(fixture.take_messages().is_empty());
+    });
+}
+
+#[test]
 fn bundled_function_may_end_behind_a_template_or_before_a_comment() {
     let head = "// @bun @bun-cjs\n(function(exports, require, module, __filename, __dirname) {";
     let whole = format!("{head}f(`a\n// ${{b}}`, \"`\");}});\n");

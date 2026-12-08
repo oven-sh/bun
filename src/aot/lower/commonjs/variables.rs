@@ -386,6 +386,11 @@ impl FileLowering<'_, '_, '_, '_> {
         self.modules.commonjs.has_source_path
     }
 
+    /// The run time passes `import.meta` behind `WRAPPER_PARAMETERS` to the function of a bundle that names it.
+    pub(in crate::lower) fn is_passed_import_meta(&self) -> bool {
+        parsed_source(self.queries.files(), self.file).is_some_and(|it| it.is_passed_import_meta)
+    }
+
     fn find_source_path_text(&self, variable: CommonJsVariable) -> Option<Vec<u8>> {
         let is_folder = match variable {
             CommonJsVariable::Filename => false,

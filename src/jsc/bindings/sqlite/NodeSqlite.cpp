@@ -2251,6 +2251,7 @@ GCClient::IsoSubspace* JSStatementSync::subspaceForImpl(VM& vm)
 bool JSStatementSync::bindValue(JSGlobalObject* globalObject, ThrowScope& scope, int index, JSValue value)
 {
     int r = SQLITE_OK;
+    m_mayHaveBindings = true;
     switch (sqliteFromJS(globalObject, scope, SqliteParameter { m_stmt.get(), index }, value, r)) {
     case SqliteFromJS::Done:
         break;
@@ -2277,7 +2278,10 @@ bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope
     size_t anonStart = 0;
     size_t argc = callFrame->argumentCount();
     int paramCount = sqlite3_bind_parameter_count(m_stmt.get());
-    // Bit i: the object of named parameters gave parameter i a value. Inline up to 62 parameters.
+    // The parameters that the object of named parameters gave a value: those below `namedEnd` while its keys come
+    // in the order of the parameters, and the bits of `boundByName` from the first key that does not.
+    int namedEnd = 1;
+    bool keysInOrder = true;
     WTF::BitVector boundByName;
 
     // Named parameters: Node treats any non-ArrayBufferView object in the
@@ -2314,7 +2318,6 @@ bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope
             PropertyNameArrayBuilder keys(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
             named->methodTable()->getOwnPropertyNames(named, globalObject, keys, DontEnumPropertiesMode::Exclude);
             RETURN_IF_EXCEPTION(scope, false);
-            boundByName.ensureSize(static_cast<size_t>(paramCount) + 1);
             for (auto& key : keys) {
                 WTF::String keyStr = key.string();
                 auto keyUtf8 = tryUTF8(globalObject, scope, keyStr);
@@ -2344,7 +2347,17 @@ bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope
                     return false;
                 }
                 if (!bindValue(globalObject, scope, index, v)) return false;
-                boundByName.quickSet(static_cast<size_t>(index));
+                if (keysInOrder && index == namedEnd) [[likely]] {
+                    ++namedEnd;
+                } else {
+                    if (keysInOrder) {
+                        keysInOrder = false;
+                        boundByName.ensureSize(static_cast<size_t>(paramCount) + 1);
+                        for (int i = 1; i < namedEnd; ++i)
+                            boundByName.quickSet(static_cast<size_t>(i));
+                    }
+                    boundByName.quickSet(static_cast<size_t>(index));
+                }
             }
             anonStart = 1;
         }
@@ -2370,10 +2383,13 @@ bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope
 
     // A parameter this call gave no value is NULL. Not with sqlite3_clear_bindings() before the binds: it expires a
     // statement whose plan read a bound value, and every call then compiles the SQL again. As Statement::BindParams in
-    // https://github.com/nodejs/node/blob/eb663fe6f4/src/node_sqlite.cc, without its record for a call that has no
-    // object: the positional values went, in order, to the anonymous parameters below `anonIdx`.
-    for (int i = (anonStart || skippedNamed) ? 1 : anonIdx; i <= paramCount; ++i) {
-        if (anonStart && boundByName.quickGet(static_cast<size_t>(i))) continue;
+    // https://github.com/nodejs/node/blob/eb663fe6f4/src/node_sqlite.cc, with a record only for keys out of order:
+    // the positional values went, in order, to the anonymous parameters below `anonIdx`.
+    if (!m_mayHaveBindings)
+        return true;
+    int first = keysInOrder && !skippedNamed ? std::max(namedEnd, anonIdx) : 1;
+    for (int i = first; i <= paramCount; ++i) {
+        if (keysInOrder ? i < namedEnd : boundByName.quickGet(static_cast<size_t>(i))) continue;
         if (i < anonIdx) {
             const char* name = sqlite3_bind_parameter_name(m_stmt.get(), i);
             if (name == nullptr || name[0] == '?') continue;
@@ -2383,6 +2399,9 @@ bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope
             return false;
         }
     }
+    // This call bound nothing, so every parameter is NULL now.
+    if (keysInOrder && namedEnd == 1 && anonIdx == 1)
+        m_mayHaveBindings = false;
 
     return true;
 }

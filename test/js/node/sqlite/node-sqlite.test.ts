@@ -1253,6 +1253,7 @@ describe("binding without sqlite3_clear_bindings()", () => {
     expect([
       all(),
       statement.get(),
+      statement.get(),
       all(),
       statement.get(5),
       all(),
@@ -1265,6 +1266,7 @@ describe("binding without sqlite3_clear_bindings()", () => {
       statement.get({}),
     ]).toEqual([
       row(1, 2, 3, 4),
+      row(null, null, null, null),
       row(null, null, null, null),
       row(1, 2, 3, 4),
       row(null, 5, null, null),
@@ -1280,16 +1282,42 @@ describe("binding without sqlite3_clear_bindings()", () => {
     db.close();
   });
 
-  // More parameters than the record of a call keeps inline.
-  test.each([62, 63, 64, 200])("a call that names some of %d parameters leaves the others NULL", count => {
-    const db = new DatabaseSync(":memory:");
+  // A call keeps a record of what it bound from the first key that is not the next parameter. 62 parameters fit inline.
+  describe.each([62, 63, 64, 200])("a statement with %d named parameters", count => {
     const names = Array.from({ length: count }, (_, i) => `p${i}`);
-    const statement = db.prepare(`SELECT ${names.map(name => `$${name} AS ${name}`).join(", ")}`);
-    statement.setReturnArrays(true);
-    const every = Object.fromEntries(names.map((name, i) => [name, i]));
-    const some = Object.fromEntries(names.filter((_, i) => i % 3 === 0 || i === count - 1).reverse().map(name => [name, "some"])); // prettier-ignore
-    expect(statement.get(every)).toEqual(names.map((_, i) => i));
-    expect(statement.get(some)).toEqual(names.map((_, i) => (i % 3 === 0 || i === count - 1 ? "some" : null)));
+    const isSome = (i: number) => i % 3 === 0 || i === count - 1;
+    const some = names.filter((_, i) => isSome(i));
+
+    test.each([
+      ["in the order of the parameters", some],
+      ["in another order", some.toReversed()],
+      ["with two spellings of one", ["$p0", ...some]],
+    ])("a call that names some of them %s leaves the others NULL", (_, keys) => {
+      const db = new DatabaseSync(":memory:");
+      const statement = db.prepare(`SELECT ${names.map(name => `$${name} AS ${name}`).join(", ")}`);
+      statement.setReturnArrays(true);
+      expect(statement.get(Object.fromEntries(names.map((name, i) => [name, i])))).toEqual(names.map((_, i) => i));
+      expect(statement.get(Object.fromEntries(keys.map(name => [name, "some"])))).toEqual(
+        names.map((_, i) => (isSome(i) ? "some" : null)),
+      );
+      db.close();
+    });
+  });
+
+  test("a getter that runs the statement with other values does not leave them in the call that reads it", () => {
+    const db = new DatabaseSync(":memory:");
+    const statement = db.prepare("SELECT $a AS a, ? AS b, $c AS c, ? AS d");
+    let inner;
+    const outer = statement.get({
+      get c() {
+        inner = statement.get({ a: "inner a" }, "inner b", "inner d");
+        return "outer c";
+      },
+    });
+    expect({ inner, outer }).toEqual({
+      inner: { __proto__: null, a: "inner a", b: "inner b", c: null, d: "inner d" },
+      outer: { __proto__: null, a: null, b: null, c: "outer c", d: null },
+    });
     db.close();
   });
 

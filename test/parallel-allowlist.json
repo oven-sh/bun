@@ -1907,6 +1907,7 @@
     "aot/cli/frames-of-built-in-modules.test.ts",
     "aot/cli/private-names-in-minified-executables.test.ts",
     "aot/keys-that-are-symbols-of-declaration-files.test.ts",
+    "aot/methods-of-objects-that-never-arrive-with-proof-checks.test.ts",
     "aot/test-runs-without-function-source.test.ts",
     "aot/options-of-the-run-that-need-nothing.test.ts",
     "aot/a-constructor-inside-what-an-entry-exports-keeps-its-features.test.ts",

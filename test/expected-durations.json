@@ -1533,8 +1533,8 @@
     "asan": 900
   },
   "aot/builds-on-one-thread-and-on-several-give-the-same-bytes.test.ts": {
-    "default": 14800,
-    "asan": 27200
+    "default": 18000,
+    "asan": 33000
   },
   "aot/built-ins-from-packages.test.ts": {
     "default": 3800,
@@ -3544,8 +3544,8 @@
     "asan": 1500
   },
   "aot/stored-strings-of-an-executable.test.ts": {
-    "default": 9900,
-    "asan": 38700
+    "default": 13500,
+    "asan": 52000
   },
   "aot/strict-functions.test.ts": {
     "default": 2700,
@@ -51797,6 +51797,10 @@
     "default": 1700,
     "asan": 21800
   },
+  "aot/methods-of-objects-that-never-arrive-with-proof-checks.test.ts": {
+    "default": 12000,
+    "asan": 48000
+  },
   "aot/the-driver-of-generated-programs-judges-what-waits.test.ts": {
     "default": 30500,
     "asan": 33200
@@ -52516,6 +52520,10 @@
   "aot/types-after-loops-on-any-number-of-threads.test.ts": {
     "default": 2000,
     "asan": 9000
+  },
+  "aot/values-of-other-types-in-fields-for-numbers.test.ts": {
+    "default": 1000,
+    "asan": 4000
   },
   "aot/what-a-preload-stores-on-built-in-objects.test.ts": {
     "default": 1500,

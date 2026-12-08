@@ -60,18 +60,18 @@ bun compile --obfuscate ./repo.ts
 
 ### List the strings in the executable
 
-To check whether a word ended up in your executable, list its strings. Searching the raw bytes is unreliable, because Bun overlaps and compresses strings in the file.
+To check whether a word ended up in your executable, list its strings. Searching the raw bytes is unreliable, because Bun overlaps and compresses strings in the file, and turns some of them into machine code.
 
 ```bash terminal icon="terminal"
-bun compile --metafile=meta.json ./repo.ts
+bun compile ./repo.ts
 bun build --aot-stored-strings ./repo > strings.bin
 bun build --aot-stored-strings-json ./repo > strings.jsonl
-jq '.outputs[].inlinedStrings' meta.json
 ```
 
 - `--aot-stored-strings` prints each string as UTF-8, followed by a zero byte.
 - `--aot-stored-strings-json` prints one JSON object per line, with the position of each string in the file.
-- `inlinedStrings` in the metafile lists strings that only exist inside machine code, like a `case` label or the other side of a `===`. The two commands can't print those.
+
+Both lists include strings that only exist inside machine code, like a `case` label or the other side of a `===`.
 
 The JSON output looks like this:
 

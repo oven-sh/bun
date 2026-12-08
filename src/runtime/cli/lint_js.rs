@@ -16,7 +16,7 @@
 //!
 //! The program is `bun_lint::js_plugin::program()`: the body of a function that receives the native functions of
 //! src/jsc/bindings/Lint*.cpp and returns the function that [`ThreadVm::call`] calls. Those native functions query Rust
-//! through [`Bun__Lint__ask`].
+//! through [`ask`].
 
 use core::cell::{Cell, RefCell};
 use core::ptr::NonNull;
@@ -48,7 +48,7 @@ pub(crate) struct LintVm {
     handle: Strong,
     /// Set while `handle` runs.
     call: Cell<Option<NonNull<Call<'static, 'static>>>>,
-    /// The answers to [`Bun__Lint__ask`] during this call.
+    /// The answers to [`ask`] during this call.
     answers: RefCell<KeptAnswers>,
     /// See [`Bun__Lint__collectBetweenFiles`]
     allocated: Cell<u64>,
@@ -141,7 +141,7 @@ fn message_of(global: &JSGlobalObject, error: JSValue) -> Vec<u8> {
 
 /// Bytes that don't change or move until the current call is over.
 #[repr(C)]
-struct LintSpan {
+pub(crate) struct LintSpan {
     ptr: *const u8,
     len: usize,
 }
@@ -190,18 +190,12 @@ fn ask_and_keep(kind: u32, details: &[u8]) -> Option<LintSpan> {
 /// Answers the program's queries, for src/jsc/bindings/LintHost.h, without a copy. `details` are bytes, so a kind can
 /// take raw numbers. Every answer is kept until the call is over, so this is for tables, not for one small query per
 /// node. Returns null if no file is being linted.
-#[unsafe(no_mangle)]
-extern "C" fn Bun__Lint__ask(
+// HOST_EXPORT(Bun__Lint__ask, c)
+pub(crate) fn ask(
     _global: &JSGlobalObject,
     kind: u32,
-    details: *const u8,
-    details_len: usize,
-) -> LintSpan {
-    let details = match details.is_null() {
-        true => &[][..],
-        // SAFETY: the caller owns them and keeps them alive until this returns.
-        false => unsafe { core::slice::from_raw_parts(details, details_len) },
-    };
+    details: &[u8],
+) -> crate::cli::lint_js::LintSpan {
     ask_and_keep(kind, details).unwrap_or(LintSpan {
         ptr: core::ptr::null(),
         len: 0,

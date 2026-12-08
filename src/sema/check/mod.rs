@@ -3403,8 +3403,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn look_up_trees(&self, file: FileId) -> &'s ModuleTrees<'s> {
+        self.trees_of_any_file(file)
+    }
+
+    /// FOR SPEED: `module_trees` where `file` is rarely the visited one.
+    #[inline(always)]
+    fn trees_of_any_file(&self, file: FileId) -> &'s ModuleTrees<'s> {
         self.modules[file.idx()].trees()
     }
 

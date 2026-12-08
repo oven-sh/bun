@@ -3273,8 +3273,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// Uses the declared type if there is one. Otherwise tries the getter's type (for a setter),
     /// then `getContextualThisParameterType`, then falls back to `any`.
     pub(super) fn type_of_this_parameter(&mut self, file: FileId, func: FnId) -> TypeId {
-        let f = self.hir(file)[func];
-        let declared = f.this_ty(self.hir(file));
+        let hir = &self.trees_of_any_file(file).hir;
+        let f = &hir[func];
+        let declared = f.this_ty(hir);
         if declared.is_some() {
             return self.declared_type_of_this_parameter(file, f.this_param, declared);
         }
@@ -3344,7 +3345,7 @@ impl<'p, 's> Checker<'p, 's> {
         p: ParamId,
         declared: TypeNodeId,
     ) -> TypeId {
-        let pat = self.hir(file)[p].pat;
+        let pat = self.trees_of_any_file(file).hir[p].pat;
         if let Some((known, _)) = self.p.pat_types.get(&self.task, &(file, pat)) {
             return known;
         }

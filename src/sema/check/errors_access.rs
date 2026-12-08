@@ -746,7 +746,8 @@ impl<'p> Checker<'p, '_> {
         member: MemberId,
         name: Atom,
     ) -> Option<(FileId, u32)> {
-        let (hir, bound) = (self.hir(file), self.bound(file));
+        let trees = self.trees_of_any_file(file);
+        let (hir, bound) = (&trees.hir, &trees.bound);
         let type_params = match bound.member_owner[member.idx()] {
             MemberOwner::Class(c) => hir[c].type_params,
             MemberOwner::Interface(i) => hir[i].type_params,

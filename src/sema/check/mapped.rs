@@ -2146,7 +2146,7 @@ impl<'p, 's> Checker<'p, 's> {
     // ───────────────────────────── mapped types ─────────────────────────────
 
     pub(super) fn mapped_decl(&self, file: FileId, node: TypeNodeId) -> &'p Mapped {
-        let hir = self.hir(file);
+        let hir = &self.trees_of_any_file(file).hir;
         let TypeNodeKind::Mapped(m) = hir[node].kind else {
             unreachable!("not a mapped type node")
         };

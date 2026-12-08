@@ -2953,7 +2953,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `isStaticPrivateIdentifierProperty`
     pub(super) fn is_static_private_name(&self, prop: &Prop) -> bool {
         matches!(self.value_declaration_of_prop(prop), Some((file, Decl::Member(m))) if {
-            let member = &self.hir(file)[m];
+            let member = &self.trees_of_any_file(file).hir[m];
             matches!(member.key, PropKey::Private(_)) && member.flags.contains(Flags::STATIC)
         })
     }
@@ -6598,7 +6598,8 @@ impl<'p, 's> Checker<'p, 's> {
         let Some((file, Decl::Member(m))) = self.files().value_declaration(sym) else {
             return false;
         };
-        let (hir, bound) = (self.hir(file), self.bound(file));
+        let trees = self.trees_of_any_file(file);
+        let (hir, bound) = (&trees.hir, &trees.bound);
         let (type_params, owner) = match bound.member_owner[m.idx()] {
             MemberOwner::Class(c) => (hir[c].type_params, bound.class_symbol[c.idx()]),
             MemberOwner::Interface(i) => (hir[i].type_params, bound.interface_symbol[i.idx()]),

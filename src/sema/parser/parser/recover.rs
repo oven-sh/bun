@@ -204,7 +204,7 @@ pub(super) fn oxc_token_name(token: T, text: &[u8]) -> Vec<u8> {
     }
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseErrorAtRange`. Without recovery: `fail`.
     #[cold]
     #[inline(never)]
